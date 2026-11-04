@@ -22,6 +22,18 @@ needed the operator.
 
 
 ---
+## 2026-11-04 14:35Z -- the audit found the way out still wedged; the first run
+
+**First contact with the compiler and the checker, at f7b 38e3931.** The build is clean under -Werror. All 18 buggy cfgs were violated. The clean cfg did not finish at 3 blocks, 3 snapshots, 6 generations: 107M distinct states with 52M queued after 21 minutes, so I stopped it and owe a smaller bound, stated. test_bootstrap and test_fs_snapshot_capacity pass. Four legs were red and each was mine, not the code's: a loop past the end of an array so every chmod answered EINVAL, a flipped byte in a node the unmount's own commit had just left, a pool left too small to commit at all, and a false cost for a CAS deref that stopped a delete early. test_fs_snapshot_lists then timed out inside the node-tight delete leg, cause not read yet, so every leg past it has never run and the whole suite has not run.
+
+**Audit round 2 read the unbuilt code while I queued for the Mac, and found what a test of mine would not have.** Safety held: it found no path that frees a block a view names, but for one narrow case on upgraded pools. Node accounting did not hold. I had priced a commit's rest at 32 single nodes, and a commit's fixed cost is whole-tree rewrites, each node a run of 8 contiguous nodes, before the last generation's nodes have settled if that tree was quiet. So the wedge vote 63 was meant to end was still there, and a durable item would repeat it at every mount with no operator action. A count of free nodes also said nothing about runs, so a fragmented floor could not commit. My claim that a CAS deref rewrites a leaf was simply wrong: that tree is written whole. And a writer at ENOSPC could never reach a step at all, which is the state in which the space is most wanted.
+
+**One of the audit's fixes was wrong, and I did not take it.** It suggested a step may run when the drain fails. The step can, but its frees need a commit, and a commit without a drain tears an inode, by a comment in that very function that records 308 of 700 files reading back as zeros. A failed drain still wedges.
+
+**What changed.** The pool counts the units in use from what passes through it, so no tree has to report and none can be forgotten. The floor is one run for each and eight more, up only while a snapshot or an item exists, so a pool with neither loses nothing. A commit may spend it only if it carries removals and measures as fitting. An item now carries how far it has got. A writer out of space takes a step itself. This is written and committed at 8fa3b52, and none of it has been built. By reading only.
+
+**Deviation to tell the operator:** vote 63 said a small reserve. A fixed small number cannot pay for an allocator rewrite, so it is now sized by the trees. Same purpose, same format.
+
 ## 2026-11-04 13:32Z -- the operator chose deletes in steps; written, nothing run yet
 
 **The operator's decision (vote 63):** a snapshot delete takes the snapshot at once and frees its list across commits, with a small node reserve only such a commit may spend, and a rollback that refuses up front with ENOSPC. That answers audit round 1's one P1: a pool short of nodes could not commit the very delete that would give nodes back, and a remount brought the snapshot back to fail the same way.
