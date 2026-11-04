@@ -22,6 +22,19 @@ needed the operator.
 
 
 ---
+## 2026-11-05 23:54Z -- audit round 3: the rewrite's central claim was false, and the fix is smaller than what it replaces
+
+**Audit round 3 (Stratum f7b 9dafd43, Opus, read only): safety untouched, 1 P0, 1 P1, 4 P2, 10 P3.** The floor opened when a forecast said a commit fitted. A step needs 8 nodes more than that, and what a writer's commit retains for a view does not come back. So a commit that fitted could land at a room of 17 to 23, where no step moves and rollback refuses, with nothing able to free, across any number of mounts. I checked the chain by reading and it holds. It has not been run: leg `fs_a_writers_commits_leave_the_way_out_a_step` is written for it, on real nodes with no fixture filling, and it is queued against the code the audit read. That leg can still refute the audit.
+
+**The P1 is why I did not patch the number.** `fits` measured the engines' dirty nodes before their flush. It sees neither messages on a chain nor what a flush will dirty nor spill chains, so no margin makes it right.
+
+**So there is no forecast now (04f280d, syntax-checked only, nothing built).** A reserve refuses nothing. A commit a dataset engine wrote into is asked, past all its writes, whether it leaves free and pending runs for the trees written whole and a margin, 8 runs or 4 while a delete is owed. If not it answers ENOSPC and wedges, which is safe: nothing is durable and the mount has no writer. A commit no engine wrote into retains nothing, so it is the way out and is never refused. That design is mine and unaudited; it costs the floor 8L + 64 nodes instead of 16L + 88, and it deletes the spender count, the fits check and a stat.
+
+**Self-found from a line the auditor marked unchecked:** the dirty count, written for a commit's private shadow, has a new caller on the published tree, where readers link children with atomics. It read them plainly. It uses the acquire helper now.
+
+**Not done:** docs for this change, the sabotage list's anchors, any run. Audit round 4 follows a green run.
+
+---
 ## 2026-11-04 23:05Z -- the whole suite on the rewritten accounting, and the test that had never failed
 
 **ctest 80 of 80 at Stratum f7b ca87ee8, the first whole run on this tree.** The list suite's 70 legs pass. That is Debug on macOS with no sanitizers, and the audit of this rewrite was not back when it ran.
