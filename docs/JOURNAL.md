@@ -22,6 +22,23 @@ needed the operator.
 
 
 ---
+## 2026-11-04 13:32Z -- the operator chose deletes in steps; written, nothing run yet
+
+**The operator's decision (vote 63):** a snapshot delete takes the snapshot at once and frees its list across commits, with a small node reserve only such a commit may spend, and a rollback that refuses up front with ENOSPC. That answers audit round 1's one P1: a pool short of nodes could not commit the very delete that would give nodes back, and a remount brought the snapshot back to fail the same way.
+
+**State of the claim: none of this has been built.** Stratum's f7b is at db0f32b. Every statement below is by reading, and the commits say "not built".
+
+**What reading the code changed in the design.**
+- I had recorded the delete as insert-an-item-then-step. Written that way, every short delete would churn the tree and the removal counts would be off by one for no reason. It walks its own range first and only makes an item if the walk stopped.
+- I had the floor set by stm_fs_commit_inner. The reclaim commits go straight to stm_sync_commit, and one of those could carry a delete's removals into a commit that may not spend the floor. It moved into the sync's commit.
+- A range open at the top for the newest snapshot would let a heavy writer keep an item alive forever, since the cursor chases new entries. So an item ends at its delete's generation, and stm_snapshot_delete takes the generation.
+- That cap has a consequence I had not seen when I wrote the design: my planned "step trusts a stale prev" bug is not a bug under the cap. Every entry in a capped range died before any capture made after the delete, and a prev that has since gone only makes the stale answer more cautious. The spec's buggy cfg therefore has to open the range as well to show a violation. Noted here so that nobody reads that cfg as evidence the cap is unnecessary.
+- The allocator tree is rewritten whole on each dirty commit, so my worry about frees dirtying it was wrong, and a CAS deref's leaf is the one cost the tree's own dirty count cannot see. Both from reading alloc.c and the commit order.
+
+**A check of mine that passed while being wrong.** Staging from `git status --untracked-files=no` cannot see a new file, so the steps commit left out the five new buggy cfgs while the file count looked plausible. Caught because I went back to the staged list. They are in the next commit, and the tracked and on-disk cfg counts now agree at 19.
+
+**What the first run has to show**, written down before it runs: the spec clean with all 18 buggy cfgs violated, each on an invariant that fits; whole ctest under -Werror; the node-tight leg red with the budget off, which is the old behaviour. I expect some of my own new legs to fail on wrong guesses about node use, and those are named in design_f7_dead_lists.md.
+
 ## 2026-11-04 10:46Z -- the sanitizers report, Linux links, and reading the list tree beat running it
 
 **Stratum links on Linux again: main 471a339 (GitHub; Codeberg behind, quota).** Shown by the ASan and TSan builds on the VM and nothing else. Nothing builds Stratum on Linux regularly, so it can break again unseen.
