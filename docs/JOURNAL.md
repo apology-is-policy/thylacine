@@ -22,6 +22,25 @@ needed the operator.
 
 
 ---
+## 2026-11-04 23:05Z -- the whole suite on the rewritten accounting, and the test that had never failed
+
+**ctest 80 of 80 at Stratum f7b ca87ee8, the first whole run on this tree.** The list suite's 70 legs pass. That is Debug on macOS with no sanitizers, and the audit of this rewrite was not back when it ran.
+
+**The regression for the audit's P0 has now been seen to fail.** It passed on its first run, which proved little: a leg that has never gone red is not a witness. With the floor back at a flat 8 runs, it reads floor=64 against 136, the delete's commit answers ENOSPC and the pool wedges. That is the round 2 wedge, reproduced by removing its fix. The sibling sabotage on the room (the trees written whole left out) fails `fs_a_commit_that_does_not_fit_stops_at_the_floor` the same way. I had predicted in the resume note that the floor sabotage might survive, since 9 units against 8 may just fit. It did not; the prediction was wrong and the note told me not to claim either way, which was the useful part.
+
+**One of the 5 reds I had called fixed was not.** `fs_a_writer_out_of_space_gets_past_a_kept_stretch` still wrote 3 of 1200. A theory would have been easy and I nearly had one (a node-short pool). One trace line said otherwise: `blocks=0 reached=0` with work pending and 800 nodes free. A delete's walk spends its commit's budget, the next step reaches nothing and hands the budget back, and my loop read a step that reached nothing as nothing being left. So a writer between a delete and any commit got ENOSPC with the whole list untouched. Only a step after that one can say there is no room (ca87ee8).
+
+**The fix I had made for that leg was then not pinned.** "A freed node stops a writer looking" survived, because the leg's budget of 100 meant the delete had walked every node entry before the writer arrived. A budget of 20 leaves nodes next, the leg asserts that as a premise, and the sabotage now reads wrote 3 of 1200 (9dafd43). That one was run by hand in the worktree and the source restored, status clean.
+
+**A check does not stop a leg, which cost 10 GB.** Under the floor sabotage a wedged pool sent a test helper round its loop until ctest's timeout, 25 minutes, logging each failed check. The one assert meant to end it does not end anything in this harness. I deleted the log, keeping its head, and the harness now stops a suite at 1000 failed checks. The same shape is in test_snapshot's step loops; the cap covers them too.
+
+**Self-audit while queued for the machine, both fixed with a leg and a sabotage that goes red:** a free-space count's credit survived a period with the floor off, so a pool whose snapshots had gone, then filled and took a new one, could spend past the floor; and a reconcile that aborted left the count of units at nothing for that mount. A pass that aborts in the first tree is still low, and that is put to the audit rather than called fine.
+
+**A slip of mine.** I typed a time into the memory block by estimate, 23:10Z, when the clock said 23:04Z. Corrected. The rule is not to type one.
+
+**Not run:** the other sabotages of the 169, any sanitizer on this tree. Audit round 3 is running on 9dafd43.
+
+---
 ## 2026-11-04 17:18Z -- the rewritten accounting's first runs: the way out gets out, and two things it had wrong
 
 **The regression the audit asked for passed on its first run at f7b d3efece.** A delete past a mount, with nothing settled and the pool filled to the floor, took 8568 of 30000 entries in the call and finished in 2 more commits. The floor there is 136 nodes for 9 units in use. That wedge is the one vote 63 was meant to end. It has not yet been shown to go red on the old margin: the mutants that would show it have not run.
