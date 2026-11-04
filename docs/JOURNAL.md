@@ -22,6 +22,18 @@ needed the operator.
 
 
 ---
+## 2026-11-04 09:48Z -- b3i landed; the list tree's first run
+
+**b3i is on main at 26f738f5a (GitHub; Codeberg refused, quota, stays at a0128885b).** Operator's vote 54, "SMP subset, then land": default-smp4 and ubsan-smp4 10/10 each, 0 corruption, mean 74 s and 77 s a boot, then the suite 2156/2156 on the same head, Stratum e127378. These are the first guest boots on Stratum's snapshot fix. Not run: the full CI gate (operator's standing word), and any sanitizer on that Stratum commit.
+
+**The list tree's spec is checked.** dead_tree.cfg clean, 1,504,509 states generated, and all 14 buggy cfgs violated (TLC 2.19). That run named only the conjunction `Invariants`, so which invariant each breaks is not known from it: the cfgs now list them apart and the next run will say.
+
+**The list tree's first build.** -Werror clean at f2ad7e6. test_snapshot passed on its first run with every new leg, which proves little until the mutants run, and test_fs_snapshot_capacity passed. test_fs_snapshot_lists failed, and every failure traced so far is a wrong premise in my own fixtures, not the code: names passed one byte short, a chmod that lands in a buffer and copies no leaf (the Be format, so one root per commit, not one leaf per file), a tree root I assumed still under a churn that drops old nodes, and two F7a legs whose fixture relied on the old delete moving everything down. Those two now forget births first, which is the only way an entry can pass below its view now. Fixes not yet run.
+
+**A real finding from those failures.** A refused-entry leg wedged straight after stm_fs_create_snapshot, and the remount had no snapshot: the slot is made after the wrapper's commit, so an OK from the create does not mean durable. Same on Stratum main. Enqueued, undecided.
+
+**The sanitizer VM lost a whole run to my script.** Attempt 2 reached VMDONE after 2413 s and one scp reset (rc=255) lost every log, because the script deleted the VM on exit with no retry. So no build result and no test result exist for da4ab86 or e127378. Attempt 3, approved by the operator ("Re-run pre-approved.", vote 62), died on the upload the same way inside two minutes, so resets recur on this path; I did not establish why. Every remote step now retries and verifies on the VM, and a retry cannot start a second run. Attempt 4 is running. The Linux build fix stays unlanded until a build proves it.
+
 ## 2026-11-03 (main, Opus 5.5) -- Stratum snapshots: a P0 that kept growing, and a fix that made one of its own
 
 The chunk was one line in OPEN-BUGS: a snapshot's dead list wedges at the 257th overwrite. It went on to be the sole work of the day, on a private Stratum clone (`stratum-private/f7`, branch `f7next`, 801a286 over Stratum main 20b45ce). Nothing of it has landed. No tracked Thylacine code creates a snapshot: `git grep` finds no writer of the verb in `usr` or `tools`, so only an operator or a tool writing `/ctl` reaches any of this. That is the only comfort in it.
