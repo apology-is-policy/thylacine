@@ -22,6 +22,20 @@ needed the operator.
 
 
 ---
+## 2026-11-04 17:18Z -- the rewritten accounting's first runs: the way out gets out, and two things it had wrong
+
+**The regression the audit asked for passed on its first run at f7b d3efece.** A delete past a mount, with nothing settled and the pool filled to the floor, took 8568 of 30000 entries in the call and finished in 2 more commits. The floor there is 136 nodes for 9 units in use. That wedge is the one vote 63 was meant to end. It has not yet been shown to go red on the old margin: the mutants that would show it have not run.
+
+**The long delete's time was not what I feared.** It took 532 s. A sample at 240 s has every main-thread frame under stm_fs_write, 1915 of 3820 in stm_alloc_lookup, nearly all rebuilding the allocator's filter: an overwrite costs time in the number of records in the allocator. That is older than this arc (the filter since Phase 3, the lookup per drop since P7-16), and it is in OPEN-BUGS as ours, to fix before SQLite overwrites pages through it. The suite's own 300 s TIMEOUT had overridden `ctest --timeout`, which is why no leg past it had ever run.
+
+**With that fixed, all 70 legs ran for the first time at acd1e1b: 65 passed, 5 red. Two reds were the code.** An ordinary commit wedged with 840 nodes free, 18 runs and a floor of 15: the engines' single nodes went first-fit through the runs that commit's later trees were counting on, with hundreds of other nodes free. And a writer out of space stopped looking at a step that freed only nodes, retried once and answered ENOSPC, having written 3 of 1200, with the garbage behind a kept stretch unreached. Both fixed at bbb169f, neither re-run. The other three were my legs, one on a fixture that did not fit: I derived about 8 KiB of data space per one-block write from two fills, and have not measured it directly.
+
+**The spec.** TLC found a parse error of mine first. Then at acd1e1b: clean at 2 blocks, 3 snapshots, 6 generations (4,867,132 distinct) and 3, 2, 6 (29,518,163); liveness clean at 2, 2, 4 (35,397), with a control that fails it; all 19 buggy cfgs violated, the 18 at 3, 3, 6 again at 2, 3, 6. No clean run has three blocks across three snapshots, and the header says so. No node accounting is modelled.
+
+**A slip of mine.** A patch script died midway and my next command committed anyway, so f7340d9 says it holds four things and holds one. The next commit says so.
+
+**Not run:** the whole ctest on this tree, any mutant, any sanitizer, audit round 3.
+
 ## 2026-11-04 14:35Z -- the audit found the way out still wedged; the first run
 
 **First contact with the compiler and the checker, at f7b 38e3931.** The build is clean under -Werror. All 18 buggy cfgs were violated. The clean cfg did not finish at 3 blocks, 3 snapshots, 6 generations: 107M distinct states with 52M queued after 21 minutes, so I stopped it and owe a smaller bound, stated. test_bootstrap and test_fs_snapshot_capacity pass. Four legs were red and each was mine, not the code's: a loop past the end of an array so every chmod answered EINVAL, a flipped byte in a node the unmount's own commit had just left, a pool left too small to commit at all, and a false cost for a CAS deref that stopped a delete early. test_fs_snapshot_lists then timed out inside the node-tight delete leg, cause not read yet, so every leg past it has never run and the whole suite has not run.
