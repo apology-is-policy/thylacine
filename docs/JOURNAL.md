@@ -22,6 +22,68 @@ needed the operator.
 
 
 ---
+## 2026-11-06: Stratum round 6 closed, round 7 clean, and a check that proved nothing at first
+
+Picked up after the second 400k compaction with round 6 half fixed.
+
+**Round 6, part 2 (tidy-mgr 1a85c1f).** F5: the host panel's walk resolved a
+child twice (lstat, then realpath) from the root, so a symlink among the
+parent's components flipped between the two could bind a file outside; a leaf
+that is no link must now be the file its realpath names. F9: the 9P client
+header still described the counter that refused at NOTAG; a new leg has a mock
+server record every tag over 70000 Tclunks (none NOTAG, none 0, none repeating
+its predecessor, exactly one wrap). F12: three test_host_fs legs, each run here
+against its own sabotage and red at the designed line: readdir's identity
+check removed, the eviction window set to 1, the open-fid pin removed, the
+UTF-8 step back removed. The pin sabotage first failed to BUILD, not to pass:
+removing the call left the function unused under -Werror. A build failure is
+not a red test, so it was rebuilt with that warning off and then went red.
+F4 and F7 closed with reasons as plan rows T0.62 (birth time in the identity)
+and T0.63 (a pin behind every bound fid needs an lp9 hook).
+
+**Pi at 1a85c1f: all green, and the round 6 Rust compiled first time there.**
+-Werror build with 0 warnings, ctest 81/81, cargo 109 + 2 + 33, smoke, stop 26,
+keys including the new Stop/Go-on legs (Enter on the default stops after the
+item in hand; Go on over two items; the copy question).
+
+**Round 7 (opus) over 54a9c03..1a85c1f: 0 P0, 0 P1, 0 P2, 7 P3,** all fixed in
+eeac7f2. The round 6 question fix held. The residuals: a /ctl job's result
+held under a dialog was dropped by the next job started from that dialog (and
+before 1cfd6e5, by any job started while one ran); a result or notice arriving
+over a running batch's progress took the Esc that cancels the batch; a result
+replaced a batch summary, the only report of failed items; the FIFO leg could
+not see a key written into the FIFO; the confirm box was sized by line count
+though it wraps, so at 62 columns the stop question's buttons fell out of it;
+the walk check skipped a link leaf; dist.sh shipped the test hooks. Each new
+unit test was run red against its own sabotage (cargo test 114 passed on the
+fix), the FIFO leg against a write-then-fail sabotage ("the FIFO held 7 bytes"),
+the link control against a refused link leaf.
+
+**Seven orphaned daemons on the Mac, from my own key-test runs.** Six came from
+the pre-lifeline base tree, the defect T5.12 already fixed. The seventh was the
+harness's own `stratum serve`, started with no lifeline, left behind when a
+timeout killed the harness before its finally ran. All seven stopped; both test
+drivers now pass their daemons the read end of a pipe the harness holds.
+
+**The wrong turn.** The first trial of that lifeline, a harness-like parent
+killed by SIGKILL with and without the pipe, said "daemon gone" both times: the
+control did not discriminate. The second run, with a check that the daemon was
+up first, showed why: the socket never appeared. Its path in the scratchpad was
+longer than macOS's 104-byte sun_path, so neither daemon ever listened and both
+exited on their own. With a relative socket name the trial discriminates:
+without the pipe the daemon is still running 10 s after the harness died; with
+it, gone. A reading of "gone" is satisfied by "never started".
+
+**A slip of mine, no effect.** I ran one `git status` with a one-off
+`-c core.hooksPath=` in a directory that is not a repository, its output
+discarded. Nothing was persisted; it should not have been typed.
+
+**Open:** the Mac run (first macOS compile of the round 6 and 7 Rust, then the
+sabotage sets sab5, sab6 with the new tag legs, and sab4) waits for the lease;
+round 8, on the round 7 fixes themselves, is running; T0.60 (a stop on
+Thylacine wakes no client) and T0.61-T0.63 stay open as plan rows. Nothing is
+pushed yet.
+
 ## 2026-11-05: Stratum's first compile of the round 5 Rust, a cutover blocker, round 6
 
 Picked up after the 400k compaction with three jobs in flight. What they said:
