@@ -22,6 +22,22 @@ needed the operator.
 
 
 ---
+## 2026-11-05: Stratum's audit, mkfs, and what macOS does to a dead terminal
+
+Audit round 1 over the Stratum fix series (24c35ae..047ead9, Opus on Opus, context independence only) came back 0 P0, 0 P1, 6 P2, 12 P3: a dirty close, so round 2 is owed on the fixes. I read each of the six chains in the code before fixing them. Fixes are on the private branch `tidy-mgr`, now e3f2e07, six commits past the audited tip, not pushed.
+
+**Found by me before the report arrived, and independently by the reviewer as F5:** `stratum mkfs` on an existing volume answered 0 and reformatted it. Seen at 24c35ae: second run rc=0, image hash changed. By reading, with a passphrase it replaced the key first, so naming another volume's key loses that volume. Enqueued in OPEN-BUGS, fixed in 2a590b9: a refusal, `--force`, and no `--force` past a running daemon. Thylacine's bake removes its pool and key first (`tools/build.sh`), so a refusal does not reach it.
+
+**What the other findings were.** A number reused one generation on read as corruption during a rename (F1): sabotage `ino-only` reproduces the exact symptom, STM_ECORRUPT at test_fs_phase8.c:7569. The walk could stall a pool for O(n^2/1024) record visits (F2): read in the code and derived, with the measurement still owed. A daemon was stopped before the slate that was its client (F3): read; its timed leg has not yet run green. ENOMEM ended the io_uring ring silently (F4): from the reviewer's memory of the kernel and mine, not read from a kernel tree. My own test's F10 check sampled after its own cleanup (F6).
+
+**Mac run at 71e6a41.** ctest 80 of 80, dist, cargo 99 + 2 + 33, volume_smoke rc=0 with all the new mkfs legs. Sabotage: each of `no-mutex`, `cross-only`, `ino-only`, `no-moves-dst` went red on its own leg and the fixed control stayed green. The manager legs: 34 ok, 5 failed.
+
+**The manager's reds, in three kinds.** One real and new: on macOS the watchdog for a dead terminal cannot fire, because `tcgetattr` still answers. I probed a pty with its other end closed: tcgetattr and isatty answer, a read gives EOF, only a write fails, EIO, including an empty one. So on macOS a closed terminal left the manager running and the volume unlocked. Fixed in e3f2e07, not yet seen green. One half-real: the daemon's reason was hidden behind its generic last log line, so the leg never saw "already open"; fixed, not yet seen green. One mine: in a read-only editor Escape closes it, and my leg's Escape then let Enter reopen the file; I stepped it by hand to see this rather than guess.
+
+**Wrong turns, all mine.** Every sabotage script passed `STM_TEST_ONLY` and nothing read it, so each run was the whole binary; the results stand, since a FAIL line names its leg, but the name promised a filter that did not exist. The harness reads it now, and a name matching nothing fails. The `dist` sabotage of the lifeline and mkfs failed to build on my flavour's unused variable, so those two and `slate-last` are still owed red. And the one that cost a peer: the Pi's mDNS name stopped resolving at about 16:35Z, my run sat on its first `ssh` for 28 minutes holding the lease with nothing running, and I found out only when a probe failed. I had not checked it started. The scripts now use the tunnel alias, and the run restarted at 17:04Z at 71e6a41.
+
+**What "fixed" covers today:** the C suite on macOS at 71e6a41. Not Linux on the fixes yet, not the manager legs at e3f2e07, not audit round 2.
+
 ## 2026-11-05: Stratum on Linux, the second run, and a stop I caused
 
 All on private `tidy-mgr` @047ead9, not pushed. Pi, gcc 14, io_uring.
