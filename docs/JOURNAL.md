@@ -22,6 +22,18 @@ needed the operator.
 
 
 ---
+## 2026-11-05: Stratum audit rounds 3 and 4, and what the machines said
+
+Round 2's fixes compiled on first build (Mac, 9b4e8f8: C under -Werror, dist, cargo 139/139). The run was not clean: test_sync_multi failed, and that was round 3's F8 (my replace-resume leg could not pass on the fixed tree, so e64fd0d's fix stood unverified). Round 3 (Opus on Opus) returned 1 P0, 2 P1, 4 P2, 16 P3. The P0 predates the series: Esc on the manager's "Delete N items?" deleted every marked item, because the batch was built before the question and only a No cancelled it. The P1s: `stratum fs write` exited 0 after its input failed to read, and `fs read` never flushed stdout, so an Overwrite could install a short file and report it copied. Fixed in bc7b15d, e7a0d99, 1384217, a1656fb, with the copy engine now checking what arrived against the source's size instead of trusting exit statuses, `write -n` (a new file or nothing), O_EXCL host temps written through their own handle, link() for new names, and a refusal to follow a link where a destination directory goes.
+
+The sabotage runs earned their keep. Two sabotages PASSED. lifeline-nocheck passed because the leg named a closed descriptor, which reads EBADF and never reaches the pipe check (a /dev/null leg now). slate-last passed because cfcf51f cures the same hang at the daemon, so one defence's sabotage alone cannot show red (sab4 now runs the pair). Walk cost measured: 1142 ms at 047ead9 against 2.4 ms now, for moving a tree that holds a 100000-file directory.
+
+Wrong turns, mine: I read a copy summary mid-repaint (the dialog was half drawn over the progress box); pick() landed one row short inside a directory and a one-letter name matched the header, which sent one leg to a conflict question for two minutes; a patch script's failed anchor did not stop the shell chain after it. The stop fix for a client that does not read (round 3 F6) was red on the Mac with the fix in place. A `sample` of the hung daemon showed the worker still in write(); a 30-line C test then measured that on macOS shutdown(SHUT_RDWR) after SHUT_RD answers ENOTCONN and wakes nothing, while SHUT_WR wakes the writer with EPIPE (c05029e, three green runs).
+
+Round 4 returned 0 P0, 2 P1, 1 P2, 10 P3: Enter into a directory whose name is not UTF-8 left the panel's path unreadable, and every action then built its paths at the panel root; and Esc during a delete batch is lost while the item in hand runs. Its F3 (/ctl/ had no stop grace) is fixed in c05029e; the rest are planned, not written.
+
+Open and owned: a helper sharing the TUI's terminal fails a slate walk with EOVERFLOW while a directory's copy question is held (reproduces every time with a1656fb's leg; queued in OPEN-BUGS). One talking-client stop took over 15 s once and did not reproduce in 24 legs: UNEXPLAINED. Nothing is pushed; the operator has made no decision this run.
+
 ## 2026-11-05: Stratum's round 2 fixes, written and not yet compiled
 
 Every fix from the second audit is written on the private Stratum branch (tidy-mgr 7c4971d), one commit per group, and none has been compiled or run: the Mac and the Pi are both with peers, and my holds are queued. So nothing below is verified.
