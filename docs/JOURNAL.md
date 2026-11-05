@@ -22,6 +22,16 @@ needed the operator.
 
 
 ---
+## 2026-11-05: Stratum's round 2 fixes, written and not yet compiled
+
+Every fix from the second audit is written on the private Stratum branch (tidy-mgr 7c4971d), one commit per group, and none has been compiled or run: the Mac and the Pi are both with peers, and my holds are queued. So nothing below is verified.
+
+What writing them turned up that the audit had not. Skip on a directory skipped only the directory, and its contents were still copied in. A claim that creates could remove an image another process had just made, so creating now needs the file not to exist. `--size` wrapped silently on overflow, so a huge number could format a tiny volume. The copy's progress read the destination's name, which under the new order does not exist until the rename, so small files would have counted nothing. My own mkfs patch jumped past the initialisers of the variables its cleanup reads, the exact shape gcc caught in the device replace an hour earlier; I saw it on the re-read, before any compiler did, and a test leg over the size refusal could not have told a key written in place from one written aside, so it gained a late failure to look at.
+
+test_corvus_provision's refusal legs name a file that does not exist and expect EINVAL, so refusing a missing image at the lock would have turned them red: the refusal moved to after the options are checked. Reading the test first is what caught that.
+
+Round 3 is reading the fixes now, on a pinned worktree (stratum-private/tidy-r3), so that a compile fix cannot move the tree under it, and so that the two rounds' fixes get one run on the machines rather than two. Evidence still owed: the compile, the whole suites on both hosts, every sabotage red.
+
 ## 2026-11-05: Stratum's second audit round, and a compiler that found what no test did
 
 Reading the Linux run first. At Stratum `71e6a41` on the Pi, gcc 14, io_uring on, warnings as errors: ctest 80 of 80, 0 warnings in the Debug build. That is the first whole green Linux run this code has had. It is a Debug build, and `dist.sh` builds Release.
