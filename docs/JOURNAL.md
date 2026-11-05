@@ -22,6 +22,63 @@ needed the operator.
 
 
 ---
+## 2026-11-05: Stratum round 5, and the host panel's path table
+
+Round 5 over a1656fb..a60c30a returned 0 P0, 1 P1, 7 P3 (Opus on Opus; report
+kept privately as r5-report.md). The P1 is the one that matters: since
+d1c5df5, Ctrl-C, Ctrl-Q and F10 during a batch showed a notice that said "Esc
+stops it after the item in hand". But a batch does not advance while any
+dialog shows, and the notice's Esc only closed the dialog, so the batch then
+ran on and deleted the rest of the selection. 7cf7854 makes it a question that
+says the batch is held while it shows: Stop or Esc posts the same cancel a bare
+Esc posts, and Go on lets it carry on. The leg is the reviewer's recipe:
+Ctrl-C, then exactly one Esc, and the second directory must survive. The seven
+P3s are all fixed:
+- d3de156: a host name over 255 bytes was cut to a sibling's name. APFS
+  limits names to 255 characters, not bytes: a 300-byte and a 510-byte name
+  were created here, and 256 characters was refused.
+- 38fb485: the keyfile path forms wrote into an existing file. They now make
+  a mkstemp file and rename it over the name, and four sabotages each turn
+  their own test red.
+- 54a9c03: a volume copy's mode and bytes came from two separate walks of
+  the name. The source is now stat'd again before anything is committed.
+- 77adb96: three legs could not fail as written.
+
+Two found beside the round, by following the open items from the last entry:
+
+- **host_fs.** The host panel's 9P backend kept one path per (dev, ino): the
+  first name an inode was reached by, never replaced or checked again, in a
+  4096-entry table that every listing filled. So after about 4096 files had
+  been seen, every walk to a new one failed with ENOMEM, which is a second
+  session-long "Error: walk" beside the tag exhaustion. "mv x y; mkdir x"
+  then listed the new x under y. And opening a moved log served the new
+  log's bytes. fe54c65 replaces the stored name on each walk, checks dev and
+  ino on every use (answering ENOENT on a mismatch), and makes the table an
+  evicting cache. lopen also blocked the whole server on a FIFO. host_fs had
+  no tests; test_host_fs.c has five, each run red against the old file (1 of
+  5000 walks, then ENOMEM; y listed "b"; "new" served; the FIFO open hung).
+- **The raw terminal.** Last entry's "an error out of the UI loop is printed
+  over a still-raw terminal" was wrong: run_ui restores the terminal before
+  it returns an Err. The real hole was a panic: there was no hook, so the
+  terminal was left raw. da5add6 adds one, for the UI thread only.
+
+The Linux pass at a60c30a (Pi, -Werror) was all green: ctest 80/80, cargo 140,
+smoke, the 26 stop legs, and every key leg but one. That one was mine. The
+whole-cell matcher I wrote in a60c30a allowed only a directory's '/' before a
+name, and ui.rs draws a link as '@'; bb08cfa fixes it. Two readings were nearly
+misread, and controls caught both:
+- The ASan build of the new host_fs test hung with no output. An empty
+  `main` built with ASan hangs the same way here, so that is this machine.
+  Stratum's sanitizers run on GCP anyway.
+- The first 5000-walk run took 4.1 s, against 0.6 s for the old code. The
+  old code given a large cap took 713 ms against 728 ms for the fix, so the
+  4.1 s was a cold run.
+
+At the break: round 6 auditing 54a9c03; the Mac building and sabotaging
+da5add6; the Pi's Linux pass at bb08cfa. All Rust since d1c5df5 is still
+unbuilt.
+
+---
 ## 2026-11-05: Stratum's round 4 fixes, and a 9P client that ran out of tags
 
 Round 4's findings are fixed in writing on the private Stratum branch, none
