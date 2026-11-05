@@ -22,6 +22,48 @@ needed the operator.
 
 
 ---
+## 2026-11-05: Stratum's round 4 fixes, and a 9P client that ran out of tags
+
+Round 4's findings are fixed in writing on the private Stratum branch, none
+compiled yet (18b5b09, c9febbd, 98661ea, d1c5df5; tests a60c30a). F1: the
+manager read a panel's location strictly as UTF-8, so a directory named
+`caf\xe9` read as "" and every action inside it built paths from the root.
+Both sides now refuse: slate will not descend into a name that is not UTF-8,
+and the manager will not build a path from an unread location. F2: an Esc
+during a delete batch was lost while an item ran; the cancel is now kept on the
+batch. Beside them, three found while writing: slate showed a control byte as
+`?`, so `x\n` read as `x?` and an action could land on a real sibling of that
+name (now U+FFFD, which the manager refuses); a key generated over an existing
+0644 file stayed 0644 (open's mode reaches only a file it creates); and the
+key generators reopened mkfs's exclusive temp file by name, following links
+(now written through mkfs's own descriptor).
+
+The Linux pass on the Pi at 7bc8fb7 was green but for five manager legs, and
+all five were the instrument's fault. The SIGINT leg: the pass runs under
+`nohup setsid bash ... &`, which measured on the Pi starts every process with
+INT, QUIT and HUP ignored (SigIgn 0x7), and the manager keeps an inherited
+ignore by design. The mid-session leg assumed APFS's directory order; ext4's
+is hash order. pick() matched `vol.stm` inside `vol.stm.key`. Fixed in a60c30a.
+An older summary in the same directory showed a `-Werror` dist failure in
+sync.c; it predates e64fd0d, which already fixed it.
+
+The open defect from round 3's runs, "Error: walk / walk: stm_status -75"
+printed over the manager after a copy question was held two minutes, has a
+cause read from code: libstratum-9p's synchronous client never reused a tag
+(alloc_tag returned STM_EOVERFLOW at NOTAG), so the manager's connection to
+slate, and slate's to its backends, both of which live the whole session,
+died at their 65534th request. The header had called 64K per client plenty
+for CLI workflows. 7fc5a68 cycles the counter; it is safe because the client
+has one request outstanding, no read timeout, no Tflush, and a mismatched tag
+poisons the connection. Not yet seen passing, and the a1656fb recipe is owed
+a rerun on the fixed tree. Two more from that hunt are recorded, unchecked: an
+error out of the UI loop is printed over a still-raw terminal, and host_fs's
+qid-to-path map keeps the first path for an inode.
+
+Running at the break: audit round 5 on a60c30a (it does not cover 7fc5a68),
+the Linux pass at a60c30a on the Pi, and a queued Mac run.
+
+---
 ## 2026-11-05: Stratum audit rounds 3 and 4, and what the machines said
 
 Round 2's fixes compiled on first build (Mac, 9b4e8f8: C under -Werror, dist, cargo 139/139). The run was not clean: test_sync_multi failed, and that was round 3's F8 (my replace-resume leg could not pass on the fixed tree, so e64fd0d's fix stood unverified). Round 3 (Opus on Opus) returned 1 P0, 2 P1, 4 P2, 16 P3. The P0 predates the series: Esc on the manager's "Delete N items?" deleted every marked item, because the batch was built before the question and only a No cancelled it. The P1s: `stratum fs write` exited 0 after its input failed to read, and `fs read` never flushed stdout, so an Overwrite could install a short file and report it copied. Fixed in bc7b15d, e7a0d99, 1384217, a1656fb, with the copy engine now checking what arrived against the source's size instead of trusting exit statuses, `write -n` (a new file or nothing), O_EXCL host temps written through their own handle, link() for new names, and a refusal to follow a link where a destination directory goes.
