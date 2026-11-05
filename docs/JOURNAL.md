@@ -22,6 +22,16 @@ needed the operator.
 
 
 ---
+## 2026-11-05: an audit's design vote, then Stratum taken in
+
+Round 4's question was why a snapshot delete buys so few commits. I modelled six answers on the audit's Python model before asking. Two-ended allocation, my own idea, did nothing: 115 and 98 commits on the last cycles against today's 163 and 99. A zone singles may enter last did nothing either, because they fill it at the first real line. A hard ceiling worked, and I recommended it. The operator chose the larger fix instead, moving every tree onto the engine (vote 67). Every number put to them was a model, and they were told so; the engine turned out to have no merge, which the model flattered.
+
+Then the operator asked to take Stratum under our wings: v1 gone, v2 at the root, the manager kept, a specification. Six reading agents found more than the tidy needed. The fact that matters most for a spec asked to brag about locklessness: wait-free reads and lock-free writers do not hold at the filesystem level. I read the mutex myself, dataset.c:1635, held through a commit's flush at :2010-2075. The stall's size is unmeasured. The agents also found CI red since April, a rename that looks able to detach a subtree, and a wizard that can write a plaintext keyfile; all read, none yet run.
+
+A slip: I ran rm -rf on stratum-private/tidy before looking. Nothing records anything there; I cannot prove it was empty.
+
+Fixed by this entry: nothing yet. The tidy is three commits and a spec on a private branch, unbuilt, unpushed.
+
 ## 2026-11-05 03:40Z -- audit round 4: the check holds and the way out it promises does not
 
 **Nothing here has reached main.** f7b is at 9372335. Round 4 read 042479c, with no runs of its own: every number in its report comes from a Python model of pool.c, so none of its chains has been seen on the real code. I have checked only the central premise, by reading: a single node with no spare breaks a whole run while settled pending nodes sit unused (pool.c:991, :1054).
