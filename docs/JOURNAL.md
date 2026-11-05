@@ -22,6 +22,57 @@ needed the operator.
 
 
 ---
+## 2026-11-05: Stratum's first compile of the round 5 Rust, a cutover blocker, round 6
+
+Picked up after the 400k compaction with three jobs in flight. What they said:
+
+- **Pi (Linux, gcc 14) at bb08cfa: all green.** ctest 81/81 under -Werror,
+  test_host_fs included; cargo 105+2+33; smoke; stop 26; keys.
+- **The io_uring sabotage, run for the first time.** pi-sabotage.sh died at once
+  on `local f=$1 ... n=${f}-...`: bash expands every word of one `local` before
+  assigning any, so `$f` was unset under `set -u`. Split, it ran: the fixed file
+  green on every leg; the old reaper SEGV on bdev_many_threads 3 of 3, rc3 and
+  corvus_mount; old submit and no-ENOMEM each red on their own legs. Stratum's
+  plan row T0.29 said the reaper causing the crashes was a hypothesis; it is now
+  seen.
+- **Mac at da5add6: the Rust compiled the first time** (F1 StopBatch, F2
+  re-stat, the panic hook, the cwd unit test), cargo 106+2+33 green. clang
+  -Werror refused `STM_ASSERT_TRUE(!"put")` in test_host_fs, which gcc took, so
+  the build gate failed and the sabotages were skipped. Also: the bare-Esc leg
+  gated itself off because the Mac deletes 20000 files in 0.58 s, so it proved
+  nothing there. Fixed c1bc45f (the calibration doubles the item until a delete
+  is measured at >= 1.5 s). Rerun at f4866cd: everything green, and every
+  sabotage red where designed (sab5 and sab4 in full; f2-old now reds on the
+  bare-Esc leg, 80000 files at 3.54 s). One wrong turn of mine: I edited
+  mac-verify.sh while a bash was executing it; bash reads a script by offset, so
+  the run would have resumed mid-file. Caught at once, the exact bytes restored,
+  the new step parked in a separate file.
+
+**The Thylacine cutover check found a blocker.** Reading pouch's patches for each
+call the tidy added: `dup()` of a live socket answers ENOSYS (0055), and stratumd
+since cfcf51f dups each connection and refused it when the dup failed, so a
+stratumd from this series would have refused every client on Thylacine. And
+`poll(NULL, 0, 100)` as a sleep answers ENOSYS at once (0015), so the EMFILE wait
+would spin. Both fixed 96cd7ff (ENOSYS dup = served untracked; nanosleep), with a
+test hook and leg, syntax-checked, not yet built. Still open and owned
+(OPEN-BUGS): pouch's `shutdown()` on a /srv stream is a no-op returning 0, so on
+Thylacine a stop wakes no client at all (Stratum plan T0.60). This is exactly the
+"unchecked" item round 3's reviewer flagged; checked, it fails closed in the
+worst way.
+
+Docs: Stratum's plan gained T0.40-T0.60 and T5.13-17 with commits and evidence;
+the specification gained how copy and delete behave, read from the code; the CI
+manager job now covers Linux and plays the keys (f8f99b2, not yet run in CI).
+
+**Round 6** over a60c30a..54a9c03: 0 P0, 0 P1, 1 P2, 11 P3. F1 P2: a /ctl job
+finishing replaced the Stop/Go-on question, and the Esc it asked for then closed
+the replacement and let the delete run on: round 5's data loss by another path.
+Fixed 1cfd6e5 with F2, F3, F6, F8, F10 (F6 and F8 legs red on the old code, run
+here; the Rust unbuilt). F11 was already fixed by c1bc45f. F5, F9, F12 are owed;
+F4 and F7 are to be closed with reasons. Round 7 owed over the fixes, da5add6 and
+96cd7ff.
+
+---
 ## 2026-11-05: Stratum round 5, and the host panel's path table
 
 Round 5 over a1656fb..a60c30a returned 0 P0, 1 P1, 7 P3 (Opus on Opus; report
