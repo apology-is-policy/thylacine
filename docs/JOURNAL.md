@@ -22,6 +22,31 @@ needed the operator.
 
 
 ---
+## 2026-11-05: Stratum's manager, read closely while waiting for the Mac
+
+The tidy is written and has still never been built: aux and corona held and queued the Mac ahead of me, so everything here is
+reading and writing. Private tidy @786eb65 adds the README, a CLAUDE.md without v1, the spec's proof-read and a CI job for the manager.
+
+**Reading the manager to write its docs found more than the docs.** "Nothing is durable until a commit", which I had put in the README,
+was wrong: `stratum fs` commits after every mutating command (src/cmd/stratum-fs/run.c:1449), so a manager copy is durable and costs one
+commit per item. Corrected before it went anywhere. A 16-byte tag in a crypto.h comment contradicted its constant, 32.
+
+**A worse bug than the one I went to fix, by reading, not yet run.** The editor's "Saved." before any I/O was already queued. Following
+the save showed the client chunks at 64 KiB (tools/stratum/src/slate.rs write_full) and slate replaces the whole buffer on every write
+(src/slate/slate.c:4243), so saving a file over 64 KiB keeps only its last chunk and truncates the rest. Silent data loss, in the feature the operator
+asked to keep. Enqueued, and a leg written to see it fail.
+
+**No test pressed F5.** All 35 of the crate's integration tests go through `stratum fs`. tests/manager_keys.py drives the real binary through a pty with a small
+terminal emulator, its own controls run both ways. It has never met the real TUI, so its row-finding is a guess until the first run.
+
+**Fixes written, not applied to the branch under test,** so each is seen red first: worktree tidy-mgr, editor, wizard, landing, rename into its own subtree.
+Writing the rename fix showed the check alone is not enough: two concurrent moves can each pass and make a cycle together, so moves across parents now take turns under a new
+lock, as Linux's s_vfs_rename_mutex does. That race has no leg yet.
+
+**Vote 67's design drafted,** unreviewed, in scratch-keep/phase-9.6-impl-5-design.md. Writing it down exposed that the model's "trees shrink" needs real node merge, which is in the
+draft as a dependency, and that deleted files keep their inode and dirent nodes whatever we do (OPEN-BUGS). It goes to the operator for signoff with the real-pool
+measurement, which could still change the case for it.
+
 ## 2026-11-05: an audit's design vote, then Stratum taken in
 
 Round 4's question was why a snapshot delete buys so few commits. I modelled six answers on the audit's Python model before asking. Two-ended allocation, my own idea, did nothing: 115 and 98 commits on the last cycles against today's 163 and 99. A zone singles may enter last did nothing either, because they fill it at the first real line. A hard ceiling worked, and I recommended it. The operator chose the larger fix instead, moving every tree onto the engine (vote 67). Every number put to them was a model, and they were told so; the engine turned out to have no merge, which the model flattered.
