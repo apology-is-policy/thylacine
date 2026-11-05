@@ -22,7 +22,25 @@ needed the operator.
 
 
 ---
-## 2026-11-05 23:54Z -- audit round 3: the rewrite's central claim was false, and the fix is smaller than what it replaces
+## 2026-11-05 02:45Z -- audit round 3's finding seen failing, and the check at a commit's end running
+
+Status first. **Nothing here has reached main.** F7's delete in steps is on Stratum's `f7b` branch at 042479c. The whole test suite passes there as of 13e0751, 80 of 80, macOS Debug with no sanitizers; 042479c adds legs that have not run yet. Audit round 4 is reading that tree now.
+
+**The audit's finding reproduces, and it is worse than the audit said.** Round 3 read the old node accounting and said a writer's commit could land a pool in a band of room 17 to 23 where no delete step could ever move, across any number of mounts. I had checked that by reading only. Run on the tree it read (scratchpad/f7r3red at 7df0045 plus a fixture, uncommitted), with 5, 6 or 7 new files a commit: 1243, 1037 and 882 commits, the room reached 0, the next commit refused, and past a mount **2000 commits left the walk where it was** (f7b-out/r3-sweep.txt). With 9 to 18 files a commit the same code refuses at room 45 and recovers, so the failure depends on the size of the commits.
+
+**Getting there took four wrong fixtures, and each one taught something.** One file a commit across the tree: room fell 3 in 165 commits, because the root's message buffer simply holds them. A premise in the leg said so instead of passing. Neighbours in batches of 4 to 128: either the walk ended first, or a flush dirtied 37 to 65 nodes at once and was refused early. More files at the start: a snapshot's own commit was refused. New files in small steps with a longer walk reached it. So what a commit writes really is spiky, which is the measured case against any forecast.
+
+**Self-found, past the audit.** The new check first read "is there a writer" at the top of the commit. Commits can run under fs->global SH beside writers, so a message arriving between that read and the flush was written by a commit nobody asked (read, not run). It now asks the flush: a new root on any dataset engine (b79f193). `stm_btree_engine_has_writes` went with it. Whether that is exact is on round 4's list.
+
+**A test that leaned on the old design.** The first tip run went to the harness's cap of 1000 failed checks, which stopped the suite: `fs_the_floor_stands_in_runs...` reserved until a reserve refused, and nothing refuses now. The cap added last round is what stopped it writing 10 GB of log again. Fixed in 13e0751. The landing leg I wrote blind had also asked to delete a snapshot that had already gone; I saw that by reading before it ran.
+
+**The sabotages found thin legs, as they are for.** At 4686f9f, 33 run: 22 red, 11 survived. Ten were legs that could not tell, mostly because a test pool was so small that a quarter of it set both lines to the same number; 042479c has a leg for each, unrun. One, a lookup never consulting its filter, changes only speed: dropped from the list. Removing the check itself ("no commit is asked") and "a flush that wrote is no writer" both go red on the way-out leg, so the leg does discriminate on the new code.
+
+**A date I got wrong.** The entry below said 2026-11-05 at 23:54Z. The clock said 2026-11-04. Corrected there.
+
+**Still owed:** the new legs and those 10 sabotages (hold armed), round 4's findings, the rest of the 182 sabotages, then sanitizers on the final tree, which need a new ask.
+
+## 2026-11-04 23:54Z -- audit round 3: the rewrite's central claim was false, and the fix is smaller than what it replaces
 
 **Audit round 3 (Stratum f7b 9dafd43, Opus, read only): safety untouched, 1 P0, 1 P1, 4 P2, 10 P3.** The floor opened when a forecast said a commit fitted. A step needs 8 nodes more than that, and what a writer's commit retains for a view does not come back. So a commit that fitted could land at a room of 17 to 23, where no step moves and rollback refuses, with nothing able to free, across any number of mounts. I checked the chain by reading and it holds. It has not been run: leg `fs_a_writers_commits_leave_the_way_out_a_step` is written for it, on real nodes with no fixture filling, and it is queued against the code the audit read. That leg can still refute the audit.
 
