@@ -22,6 +22,18 @@ needed the operator.
 
 
 ---
+## 2026-11-05: Stratum's first Linux run, and how many of the reds were mine
+
+The Pi built and ran the new layout on Linux (gcc 14, io_uring). The results are real, and getting to them took four corrections to my own instruments first.
+
+**My errors, each caught by reading what actually happened.** pi-run's wait was `tail --pid`, which never returns for a zombie, so I held the Pi idle for 90 minutes after it finished at 10:56Z. It applied gcp-san/fix.patch, which I had recorded as "on no branch"; `git log -S` shows it landed as 471a339, so `patch` REVERSED the fix on every run, and the first "Stratum does not link on Linux" was me. tests/manager_keys.py kept the shell quotes on the socket path, so its F5 failure was mine, and F5 copies correctly. tidy-bench's end-to-end socket path was over 104 bytes, so every e2e number in that bench.txt is void, and its ENOSPC at 20000 files was the harness's fixed 8 MiB bootstrap, not production sizing.
+
+**What is real, seen on the Pi at tidy 24c35ae:** gcc -Werror refuses the tree, 294 errors (260 are (void) casts of must-use results, 26 narrow-type bound checks, 8 real). The manager has never linked on Linux: build.rs's --start-group held nothing, because rustc places its -l flags before every link-arg, then libc and libgcc had to follow the group. Ten suites red, 70 pass. test_sync, test_fs, test_crash_inject, test_durability, test_sync_multi: fault injection and the I/O counters lived in the POSIX backend and Linux picks io_uring, so no crash test has ever exercised Linux's default backend. SEGV in test_rc2_concurrent, test_rc3_concurrent, test_corvus_mount; hang in test_stratum_fs and test_9p_client, whose client sits in recv with only main and iou-wrk alive. io_uring's CQ is reaped by every thread with no lock, a hypothesis for those: not yet seen. Through the real manager: F9 N answers "exit 2: EACCES" on screen.
+
+**A new one, from my test's own cleanup:** a manager ended by SIGKILL or SIGTERM leaves its daemons running with the volume unlocked and served. Closing a terminal window should reach the same by reading; the leg is written. Fixed by a lifeline pipe, unbuilt. My kill of the stranded daemons was refused by the auto-mode classifier twice, Mac and Pi, and not retried; the operator gets the PIDs.
+
+**Vote 67's real-pool measure is still unknown.** The Mac rotation hit its 30-minute alarm printing nothing, since it prints only on stop. The three way-out legs failed their premise and say nothing. A progress line was added; the Pi at 2000 commits shows free 78% to 58%, runs 200 to 102, no stop yet.
+
 ## 2026-11-05: a road to production for Stratum, and its new layout finally built
 
 The operator read the specification and proposed a list and a plan, to work through in pauses. I said yes and wrote it: private tidy docs/PRODUCTION-PLAN.md, a
