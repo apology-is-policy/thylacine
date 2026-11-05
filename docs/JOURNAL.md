@@ -22,6 +22,26 @@ needed the operator.
 
 
 ---
+## 2026-11-05: a road to production for Stratum, and its new layout finally built
+
+The operator read the specification and proposed a list and a plan, to work through in pauses. I said yes and wrote it: private tidy docs/PRODUCTION-PLAN.md, a
+12-point definition of production, then tiers: broken today, the means of trust, format changes, below the state of the art, complexity that has not paid, features, the container, the finish.
+
+**My first draft was wrong, and only because I checked one more thing.** It listed eleven snapshot defects as open, from OPEN-BUGS. A `git merge-base` showed the fix commit e127378 was
+on Stratum main all along: the status words do not flip by themselves. So a subagent classified every Stratum line against 471a339: FIXED 110, OPEN 65, UNCERTAIN 10, NOT-ON-MAIN 9, wrong status words on 30 rows
+(stratum-private/b3h/scratch-keep/stratum-open-triage.md, read not run). I re-read the worst chains myself: O_APPEND server.c:2545, the io_uring drain iouring.c:95 with no lock at :226, snapshot create fs.c:9788 then :9822,
+cold reads sync.c:7517, scrub repair sync.c:11050. All hold, and they went into the plan.
+
+**The operator's decisions:** vote 68, nobody holds format 33 data, "feel free to break format as you wish": no upgrade path or legacy reader until the freeze, so vote 67's design lost impl-5h and format changes can land one at a time.
+Vote 69, a deleted open file stays until its last close. The operator also opened the Pi for builds, and for installing anything on it. My deletion of old fixtures there was refused by the permission check, so the operator ran it.
+
+**A self-audit found a hole in my own unbuilt rename fix.** The check walks down in batches with the index lock dropped between them, so a same-parent rename could move a name behind the cursor and hide a subtree. Every directory rename now takes the mutex
+(scratch-keep/mgr-fix3.py on tidy-mgr), with two hook-driven legs that must go red under each sabotage: not yet built.
+
+**First build of the new layout, Mac, 12:06Z-12:13Z at 4b9627f:** ctest 80/80, dist.sh rc 0, tui and slate-tty build. The rename leg is RED as predicted, and worse than a refusal missing: `a` moved out of reach. Two Rust tests are red with EACCES, and that is real:
+since 320d250 (2026-09-22) /ctl admin must be named with --admin-uid, and the manager never names it, so its snapshot commands have been refused for six weeks, with no CI to say so. volume_smoke.sh failed first through my own error, leaving out --keyfile, which serve does not default and answers only rc=-22;
+corrected at 24c35ae, it passes end to end. tests/manager_keys.py gets through unlock and both panels and fails at F5: whether that is its guessed row-finding or the manager is not yet known.
+
 ## 2026-11-05: Stratum's manager, read closely while waiting for the Mac
 
 The tidy is written and has still never been built: aux and corona held and queued the Mac ahead of me, so everything here is
