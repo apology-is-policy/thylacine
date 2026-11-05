@@ -22,6 +22,28 @@ needed the operator.
 
 
 ---
+## 2026-11-05: Stratum on Linux, the second run, and a stop I caused
+
+All on private `tidy-mgr` @047ead9, not pushed. Pi, gcc 14, io_uring.
+
+**What the reds turned out to be.** Suite at f440879: 77 of 80, against 70 of 80 before. The five fault suites went green with injection moved above the backends. The three SEGV suites went green with one reaper on the completion queue, a hypothesis until the old `iouring.c` is put back and seen to crash (owed). The two hangs were not Stratum: `test_9p_client.c:99` and `test_stratum_fs.c:91` start a thread with a pointer into a local struct and return that struct by value. clang builds it in the caller and gcc at -O0 copies, so macOS could never show it. A search of every C file finds only those two. The third red was my own slate leg closing the editor with a verb it does not have.
+
+**Defects seen for the first time, each seen failing before its fix:**
+- Saving a file over 64 KiB ended the manager and lost the edit. strace showed a 65548-byte Twrite to a slate that takes 65536: the client clamped to its own 128 KiB buffer, not the negotiated size. The plan said such a save "keeps only the last chunk", which I had read in the code and never run. My first leg for it passed unfixed because it dialed at the slate's own size, so I re-dialed it the way the manager does.
+- Nothing stopped two daemons opening one volume. Noticed by accident when a test mounted a volume that an earlier daemon, stuck in shutdown, still held. Now an flock in the daemon, not the block device, because the crash tests reopen images they have not closed.
+- A manager whose terminal closed, with HUP ignored under nohup, ran at full CPU for over an hour. My first fix could not work: crossterm's read loop answers a read error by reading again and never returns, so the input loop cannot notice anything. A watchdog thread does it now.
+- A daemon got one second to unmount, and those started mid-session got SIGKILL at once. Now TERM and 30 s.
+
+**Wrong turns, all mine.**
+- A void run: `dist.sh` failed on "Text file busy", because of my own orphaned daemons, and pi-verify went on to test the old binary. Caught reading the summary. Now it removes the binary first, and `dist.sh` renames over it.
+- My `pkill -f` on the Pi matched its own shell and killed the ssh. Pids only from then on.
+- **The rotation's first stop is void.** A test of mine looped on a failing assert and wrote 1.2 G to `/tmp/ts.out`, on the same tmpfs as the pool, so the pool's own pwrite answered ENOSPC at commits=10696. I read `st=-28 free=20%` as the result and wrote it to memory as one. A build failing a minute later with "No space left" is what showed it. Corrected before it reached a report.
+- I let the Pi lease lapse at about 14:53Z while corona waited in the queue. Corona chose to wait for the measurement rather than stop it, and asked for a quiet machine after.
+
+**vote 67's measure, what stands.** Real pool on tmpfs, 2 GiB, rotation with a 32 MiB metadata start, f7b's tree. Valid to commits=10000: st=0, free 26%, runs 54. Cycle 1 ran partly with /tmp still full. Cycles 2 and 3 ran with /tmp at 37%: stops at free 1% and 3%, room 0. A remount gives back 13%, a drain 38%. The run ended when a snapshot create was refused with free 13%, pending 623. So the Python model's "writers stop with a quarter free" was not seen. Those cycles ran on a pool that had already been through the void stop, so a clean run is owed. Nothing here argues against the move the operator chose.
+
+**Exactly what "fixed" covers:** manager legs on 047ead9, 30 ok, with one left red by my test pressing Enter once too often. Test corrected, not rerun. Whole suite on the final tree, `-Werror`, macOS, all sabotage runs and the audit are all owed.
+
 ## 2026-11-05: Stratum's first Linux run, and how many of the reds were mine
 
 The Pi built and ran the new layout on Linux (gcc 14, io_uring). The results are real, and getting to them took four corrections to my own instruments first.
