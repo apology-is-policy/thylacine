@@ -22,6 +22,16 @@ needed the operator.
 
 
 ---
+## 2026-11-05 03:40Z -- audit round 4: the check holds and the way out it promises does not
+
+**Nothing here has reached main.** f7b is at 9372335. Round 4 read 042479c, with no runs of its own: every number in its report comes from a Python model of pool.c, so none of its chains has been seen on the real code. I have checked only the central premise, by reading: a single node with no spare breaks a whole run while settled pending nodes sit unused (pool.c:991, :1054).
+
+**What it found.** The check at a commit's end is sound: nothing durable before it, every filesystem path wedges on it, no false negative found. The way out is not. A step is funded in nodes and pays in runs, so a commit with no writer, which the check never asks, can dig under what the next step needs, and from there no step moves at any mount (P0). That is round 3's failure reached from the other side. Two P1s: a landing does not count the list growth it causes, and runs do not come back, so past the first line each snapshot delete buys a few dozen commits with about a fifth of the node pool free in pieces. That last one is older than this work in shape (the model's no-snapshot run stops at 31% free) and needs a design vote.
+
+**What I got wrong.** My note said a commit with no writer "cannot dig". I wrote that into a comment and the reference. Round 3's reading had it in the same form, as the room's induction. Twice now the error has been counting nodes where the thing being paid for is runs.
+
+**Round 4's own legs.** The legs I had written for the surviving sabotages have partly run: 73 of 73 list legs and the bootstrap legs pass at 042479c; the copy leg's premise failed twice and its third form has not run, and the 10 sabotages have not been re-run.
+
 ## 2026-11-05 02:45Z -- audit round 3's finding seen failing, and the check at a commit's end running
 
 Status first. **Nothing here has reached main.** F7's delete in steps is on Stratum's `f7b` branch at 042479c. The whole test suite passes there as of 13e0751, 80 of 80, macOS Debug with no sanitizers; 042479c adds legs that have not run yet. Audit round 4 is reading that tree now.
