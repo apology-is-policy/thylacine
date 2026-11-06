@@ -22,6 +22,75 @@ needed the operator.
 
 
 ---
+## 2026-11-06: Stratum rounds 9 and 10, and the audit closes
+
+**Round 9 (opus) over 0fbccda..53f78ad: 0 P0, 0 P1, 1 P2, 8 P3,** all fixed in
+706600e. The P2 was round 8's own P2 fix: the rule that keeps a result off the
+open editor, the editor gate and the dialog drawn over the editor had no test
+that could fail. The P3s: an editor-open failure raised its notice after the
+frame had copied the dialog, so the notice took keys unseen; a result held for
+the editor stayed hidden when another client closed it; a quit key with a
+snapshot or scrub request out quit at once, stopping the volume under the
+request and losing its result (it now asks Wait or Quit); draw tests that
+passed with the layout inverted; a long field showed its start, not where the
+typing is; the mkfs wizard's error was one row cut at 62 columns; build-dist
+kept cache options and stale archives across runs (dist now starts from an
+empty directory); T0.66's evidence claimed more than was built (the tests need
+the hooks, and a configure with tests on and hooks off now says so).
+
+**Round 10 (opus) over 53f78ad..8ace39e: 0 P0, 0 P1, 1 P2, 5 P3,** all fixed in
+3924cf8. The P2 was the same gap one level out: round 9 had moved the rules
+into functions and tested those, but the loop lines that called them could be
+reverted with every test green. The loop's editor steps are now one function
+over plain state, with the slate read passed in, so the tests run what the loop
+runs, the frame's dialog included. A keys-driver leg was also suggested and not
+added, with the reason in the commit: the shipped binary cannot make a request
+outlast Esc then F4 reliably, and a leg that passes when it loses a race proves
+nothing. The P3s: the wizard's layout solver hid every other row below 15
+terminal rows, the focused field included; four tests a broken implementation
+still passed; the conflict answers read back by their words in a third
+hand-kept copy; two texts; and, pre-existing, a quit key in a text field typed
+its letter (Ctrl-C added a 'c' to a path about to be mounted).
+
+**Evidence.** cargo test 124 after round 9 and 130 after round 10. Every new
+test was run red against a sabotage of the line it guards, ten in round 9 and
+twelve in round 10, each restored byte for byte with a green control. Pi at
+8ace39e and at d136a11: all green, dist from an empty directory included. Mac
+at d136a11: build, ctest 81/81, dist, cargo 130 + 2 + 33, smoke, stop 26, keys
+PASS; every sabotage set red or green as designed, and sab5's f1-guard unit leg
+now red at the test's own assertion.
+
+**Open, and blocking the push: a session directory left on a closed
+terminal.** In that Mac run, under the tui-r3 sabotage set (which changes only
+copy code), the leg that closes the manager's terminal found the manager ended
+and its daemons stopped, but the session directory still there. The same leg
+passed under the same set at 53f78ad and in the unsabotaged run. The leftover
+($TMPDIR/stratum-63293) holds the three daemon logs and no sockets: the daemons
+shut down and unlinked their sockets, and no removal ran over it, so the
+manager ended through neither cleanup (the terminal watcher removes the
+directory before it exits 129; the signal path removes it after stopping the
+daemons). My first idea, std's remove_dir_all giving up on an entry a daemon
+unlinked under it, is refuted by std's source: it skips ENOENT children. A
+main-thread panic unwinding past embed.rs's cleanup is the next suspect, not
+confirmed. A ten-run repro under the Mac lease proved nothing yet: my scratch
+driver never got the manager to show the volume (a setup step missing), so all
+ten runs failed before the leg. Queued in OPEN-BUGS; the push waits on it.
+
+**The audit closes after round 10.** Rounds 7, 8, 9 and 10 each found 0 P0 and
+0 P1, the bar the operator set, and round 10's close is not dirty by the
+audit-round skill's rule. Each of the last three rounds found a P2, and each of
+those was a test-coverage gap in the round before's fixes, not a wrong
+behaviour. That pattern is why every fix since round 8 has been run against its
+own sabotage.
+
+**Also this run.** The series' only non-ASCII added line (test data in
+manager_keys.py) is now an escape giving the same string (ad2d88a). Before the
+push: Stratum's remote main is still 471a339, the tidy's base, so the push is a
+fast-forward; third_party is the same tree hash after the move. My harness
+still carries two sabotage flavours whose anchors went several rounds ago
+(sab3); nothing runs them.
+
+---
 ## 2026-11-06: Stratum round 8, a second cutover blocker, and a report that was a copy
 
 Picked up with round 8 running and the Mac lease queued.
