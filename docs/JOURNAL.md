@@ -22,6 +22,72 @@ needed the operator.
 
 
 ---
+## 2026-11-06: Stratum round 8, a second cutover blocker, and a report that was a copy
+
+Picked up with round 8 running and the Mac lease queued.
+
+**The Mac at 0fbccda: build ok, ctest 81/81, then dist.sh failed.** Round 7's
+F7 made dist.sh build with the test hooks off. That is how Thylacine builds
+Stratum (tools/build.sh:3385 and 3476 pass `-DSTRATUM_BUILD_TESTING_HOOKS=OFF`),
+and no gate here had ever built it that way: every ctest, Pi and Mac run
+configured the hooks on. f401da2, earlier in this series, made src/fs/fs.c name
+`enum stm_fs_rename_walk_point`, which include/stratum/fs_testing.h declared
+only inside the hooks guard. So the tidy would not have compiled inside
+Thylacine at all. That is cutover blocker #2, after the pouch dup ENOSYS one
+(96cd7ff). Fixed in 4a56896 by moving the enum above the guard; the whole tree
+then built hooks-off under -Werror with no error and no warning (plan T0.66).
+dist.sh now builds hooks-off every time, and the manager CI job runs dist.sh,
+so the configuration Thylacine uses has a gate once the branch is pushed.
+
+**Round 8 (opus) over eeac7f2..0fbccda: 0 P0, 0 P1, 1 P2, 6 P3,** all fixed in
+661fc09. The P2: a snapshot or scrub result could go up while the editor was
+open. The editor covers the screen, so the dialog was never drawn, but it took
+the editor's keys and the next Enter or Esc closed it unseen. A result now
+waits while the editor is open, as it already did while a batch runs, and any
+dialog is drawn over the editor. The P3s: the editor could open over a batch
+summary or a result, and its failure notice could replace them (it now opens
+only with no dialog up); the confirm and input boxes counted rows with a
+hand-written wrap that undercounted, could wrap the button row, and let the
+height cap clip the buttons or the input field (one `draw_boxed` now measures
+body and tail with ratatui's own `Paragraph::line_count` and gives the tail its
+rows first); three tests that could not fail as written; doc texts; dist.sh
+shared build/ with the README's test steps, so after a dist those steps ran
+ctest over zero tests and reported success (dist now has build-dist); and the
+pty child in manager_keys.py could return into the harness's Python if exec
+failed. Each new Rust test was run red against its own sabotage; cargo test
+116 passed.
+
+**The wrong turn: r7-report.md was a copy of r6-report.md.** Each reviewer's
+report is extracted from its transcript. The extractor took the longest
+matching string, and the round 7 reviewer had read the round 6 report, which is
+longer than its own. I saw that the saved file listed 12 findings where the
+reviewer's summary said 7, and moved on. The fixes in eeac7f2 followed the
+reviewer's actual message, so no finding was lost; only the saved evidence was
+wrong. Reports are now extracted by their own "# Round N" header, from
+MODEL(start) to MODEL(end), and checked against the stated count; r2 to r6
+were re-checked against their transcripts and are correct. A count that
+disagrees with its source is a finding, not a typo.
+
+**Both machines at 53f78ad: all green.** Mac: build, ctest 81/81, dist
+hooks-off, cargo 116 + 2 + 33, smoke, stop 26, keys PASS (98 ok lines). Pi:
+-Werror build with 0 warnings under gcc 14, ctest 81/81, dist hooks-off, cargo
+116 + 2 + 33, smoke, stop 26, keys PASS, the rename leg. So the hooks-off build
+now compiles on both compilers. The sabotage sets on the Mac went red where
+designed: sab6's dup refusal and both tag sabotages red, the fixed files green;
+sab4's two-defence sets green with either defence alone and red with both gone.
+
+**A sabotage leg that did not run, caught on reading the summary.** sab5's
+f1-guard unit test "failed" with rc=101, the same rc as a real red, but the
+panic was in build.rs: cargo could not find the C libraries. Round 8's F6
+moved dist's build to build-dist, and that one cargo call in my harness
+still looked in build/. A build failure is not a red test; the same mistake as
+the pin sabotage in round 6, in a different place. With STM_BUILD_DIR pointed at
+build-dist the leg discriminates: red at the test's own assertion
+(src/tui.rs:4873) with the guard removed, green restored, the tree back at
+53f78ad. Only the leg's rc had been read before; now the panic's location is
+read too.
+
+---
 ## 2026-11-06: Stratum round 6 closed, round 7 clean, and a check that proved nothing at first
 
 Picked up after the second 400k compaction with round 6 half fixed.
