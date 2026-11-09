@@ -22,6 +22,59 @@ needed the operator.
 
 
 ---
+## 2026-11-09: Stratum rounds 13 and 14: one fix taken back, one key policy
+
+**Round 13 (Opus on Opus, over 2d788e7..e277c76): 0 P0, 0 P1, 0 P2, 8 P3,
+closed in tidy-mgr f7740a1.** The P3 that mattered was against my own round 12
+fix: the daemon's self-SIGKILL, 30 s after its lifeline ended, could not tell a
+stuck stop from a slow but sound final commit, and Stratum has no periodic commit
+(its SPEC 6.4), so on slow storage it lost every write since the commit before.
+I took it back (lifeline.rs as at 2d788e7). T0.71 is closed without a fix, saying
+what a stop that never ends leaves (accept loop gone, connections shut, the
+volume unlocked in memory, flock busy), and T5.18 tracks a deadline that waits
+while the commit makes progress, for the manager's own 30 s kill as well, which
+has the same cost. The rest: the passphrase prompt now does what readpassphrase(3)
+does (mode set with TCSAFLUSH before the label, so type-ahead shown in clear is
+dropped; given back with TCSAFLUSH, so a pasted tail does not reach the shell;
+ISIG and IEXTEN off, so Ctrl-C and Ctrl-\ are keys that give up rather than
+signals that left a landing prompt's terminal quiet; job-control signals held off
+on the reading thread), and one key policy for the prompt and the screen's fields,
+which had made different passphrases from the same keys. Mac: 16 sabotages, each
+red on its own check; the Pi green at f7740a1 (scratch-keep/pi-summary-f7740a1.txt),
+its two Linux-only sabotages red (ps without -ww under COLUMNS=80; ISIG left on).
+
+**Round 14 (over e277c76..f7740a1): 0 P0, 0 P1, 2 P2, 8 P3, closed in 9f769d5.**
+Both P2s hit round 13's central claim, which the round's own same-keys test had
+"proved": the test was a table I wrote, and it had no row for ^H. The prompt
+erased on 0x08; crossterm 0.28 decodes 0x08 as Ctrl+H (parse.rs), which the
+screen dropped. And my 255-byte cap in the wizard truncated both of its fields
+alike, so the confirmation agreed and mkfs sealed a prefix the other entry points
+would refuse: a silent truncation introduced by a fix for a visible refusal. Now
+every dialog takes Ctrl+H as Backspace, and past 255 bytes a passphrase is refused
+when submitted at all three entry points, the prompt reading the line to Enter so
+nothing is echoed and run by the shell after a mid-line refusal. Echo now stays
+off after Enter (cooked, signal keys on) until the screen takes the terminal, so a
+passphrase retyped during the up-to-60 s unlock is not shown. HUP and QUIT are
+unblocked at startup and WINCH for the screen, against a parent that blocked them.
+F6 closed with a reason. **F9 needs the operator:** Stratum ARCHITECTURE.md 15.8
+(committed) promises a forced unmount 30 s after SIGTERM that stratumd never had,
+and T0.71 now says so; amending it is a scripture change (OPEN-BUGS, the one ask).
+
+**Wrong turns caught by sabotage.** Two round 14 checks first passed under their
+sabotage. The resize leg resized during the start's last draw, which reads the
+size whether or not WINCH comes (measured: 25 bytes in the first second after the
+screen appears, then 0 for 11 s), so it now waits for quiet. The echo-held
+sabotage did not compile at all, and once it did, the leg failed its precondition
+instead of its check: a terminal given back with TCSAFLUSH waits for its output to
+be read, and the leg was not reading while it waited for stratumd. Both now red
+for the stated reason (scratchpad r14b). The 0x08 gap is the lesson: a hand-built
+oracle table tests my reading of the decoder, not the decoder; its rows now cite
+crossterm's parse.rs.
+
+**Open.** Round 15 over f7740a1..9f769d5; then the final Mac chain and Pi run,
+the push, the one ask (licence, ~/projects/stratum's local files, tui/ removal,
+ARCH 15.8), and the Thylacine cutover. Nothing pushed yet.
+
 ## 2026-11-09: The Pi's headless failure was the test's own screen; round 12
 
 **The hunt.** On the Pi at 0e44ae0, headless_output_gone_leg failed "the screen
