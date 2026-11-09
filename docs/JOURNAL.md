@@ -22,6 +22,47 @@ needed the operator.
 
 
 ---
+## 2026-11-09..10: Stratum round 19: clean by the bar, and four P3s fixed anyway
+
+**The Pi at round 18's close** (`0e03d3b`): warnings-as-errors build clean,
+ctest 81/81, cargo test 159 + 2 + 33, keys suite 233 ok with the core-dump
+leg now real on Linux (its controls both ways), and all 22 Linux sabotages
+red, the new continue-handler unit among them.
+
+**Round 19** (over `0e03d3b`) came back 0 P0 + 0 P1 + 0 P2 + 4 P3, which
+meets the operator's bar. I fixed all four rather than close them,
+because two were real behaviour. Under `stty tostop`, a screen asked to
+stop while behind could stop instead of ending. The terminal watcher's
+empty-write probe raises SIGTTOU from behind like any write, and with a
+volume that could leave stratumd serving it. On Linux, a stop queued
+while the job was stopped could also be taken by a helper thread and
+missed by the main thread's retry loop. Every helper thread now starts
+with the stop and job-control signals blocked, and an end behind stops
+for nothing on its way out. The other two: the wizard took volume names
+mkfs could not name its key after, and landing's mkfs messages missed
+five cases (one closed with its premise stated).
+
+**A memory of mine, wrong.** I was sure Rust's std resets the signal mask
+in a child it spawns. Before relying on that, I read std's
+`sys/process/unix/unix.rs`, which says it keeps it ("Inherit the signal
+mask from the parent rather than resetting it"). A helper's blocked mask
+would have passed to every `stratum fs` client a worker starts. Those
+clients now get the signals back before exec, and a unit test shows it
+through a shell's own behaviour, since macOS `ps` reads every mask as 0.
+
+**Two greens, both explained by measurement.** The SIGCHLD leg (landing's
+New with SIGCHLD ignored by the parent) was green on the unfixed binary on
+macOS. The unit's control shows macOS reaps unseen for an ignore set in the
+process itself, but the leg shows it does not once exec has run, so only
+Linux tells; the Pi runs it. In the batch, removing the never-stop at the
+screen's end behind stayed green: the way out writes nothing today. With a
+line injected there it is red without the never-stop and green with it, so
+it stays, for the teardown's rarer messages. Close committed as tidy-mgr
+`3400471` (bundled, not pushed): Mac dist 0 warnings, cargo 164 + 2 + 33,
+keys PASS 244 ok, 46 of 47 sabotages red and the 47th explained, the
+restored tree builds dist byte for byte. Round 20 runs over `3400471`, and
+the Pi runs its Linux sabotages at it.
+
 ## 2026-11-09: Stratum round 18: a probe of mine that could not pass, and one rule for "in front"
 
 **The Pi at round 17's close** (`bb9adca`): warnings-as-errors build clean,
