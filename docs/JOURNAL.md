@@ -22,6 +22,26 @@ needed the operator.
 
 
 ---
+## 2026-11-09 (corona, 21:55Z-23:25Z): two audit rounds on vote 81, each fix prosecuted in turn, and a lease that ran out
+
+**Round 1's report was lost after its first finding.** The holotype round on vote 81 (Opus 5.5 on Opus 5.5) counted 0 P0, 0 P1, 5 P2, 4 P3, but a safety classifier stopped the report after F1, and the agent could not resend it. F1 stood on its own, re-derived from the code: a chain parked behind an abandoned chain that never retires stayed parked for good. A parked chain has no abandonment clock, it still counted in `fenced_outstanding`, and so tapestryd's poll stayed at 1 ms, the spin audit F6 bounded. f53c963ba releases every parked chain of a context with an abandoned, unretired chain. Its host test is red with the release branch removed, and warp-prove's C-6 gate gained an ABANDON leg.
+
+**Round 2 was run so that nothing could be lost.** A fresh round (same pairing, same scope plus the fix) sent each finding the moment it was confirmed, 1 P2 and 7 P3 in all (a4cbb0ba1 closes them). Two of them were holes in my own fixes:
+- **r2 F1.** A released chain looked like a device error (ok false, not abandoned), so the seam counted it, and the dense count passed the abandoned fence ahead of it. The winsys's wait trusts that count, so a wait on the abandoned chain returned success. aacdd9d8b owed the count until the vindication instead.
+- **r2 F5.** Paying the owed count at the vindication resumed a stream that lacked the released draws, for a client that never waited inside the poisoned window. The root was that `fence_poisoned` carried two meanings: "the device may still run this" and "this stream is over". a4cbb0ba1 splits them. `fence_poisoned` stays device liveness, and a new sticky `released` ends the stream for good. Keeping the poison set was rejected, because destroy's leak arm would then wait for a vindication that had already come and strand the context slot.
+
+The other P3s:
+- the wait metric no longer counts a released readback;
+- parked chains get census rows;
+- DEADLINE's ORDER could read LIVE's leftover pixel and now sentinels first;
+- nothing witnessed a released slot coming back, so ABANDON and CLEAN now read `fenced-free`;
+- the readback say is throttled;
+- a stall met by a leg's own sends published the readback unparked, a false red, so the leg now retries.
+
+Round 3 on these fixes is running.
+
+**Stretch 2 ran out of lease.** The mac lease's 2 h TTL ran out at 23:11Z, and the harness stopped itself before mutant qw, as designed. That left 19 of 29 run: 16 DISCRIMINATED and 3 UNPREDICTED, with 10 unrun. None of the three survived; each was caught one check earlier than predicted. ss and fx were caught by kernel tests that already existed (`account.syscall_refuses_by_name`, `account.handle_is_the_control`), and se by the capacity probe's earlier `account-stale-incarnation` leg on the same syscall check. The predictions were re-derived, and the saved boot logs were re-judged against them, after the fact, and say so. The old predictions still miss on the same logs. ss2/fx2/se2 set the earlier check aside, so each named leg gets its own red. The mac went back to main, which had waited 1.4 h, and corona queued behind it.
+
 ## 2026-11-09 (corona, 21:15Z-21:55Z): vote 81 written and built, and two holes found while building it
 
 **Scripture first (trusted 8e837cf5c).** GPU-DESIGN 4.5.13 gained "Readbacks wait in Lictor, never in QEMU", and dec-2026-11-09-park-readbacks records vote 81. Lictor parks a `TRANSFER_FROM_HOST_3D` while its context has a chain the device may still run, and parks that context's later chains behind it. I read the vote's "fences submitted before it" as the context's own: vrend waits per resource, and C-6 run 2 measured a client-context readback unordered behind another context's work (84 ms against a 1335 ms queue). Waiting on every context's chains would let one client's backlog stall another's pipeline, so that reading was rejected and the reason is recorded. It differs from the quiescence gate 4.5.13 already rejected: a parked readback is never skipped, because the barrier makes the context quiesce at it.
