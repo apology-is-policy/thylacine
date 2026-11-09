@@ -22,6 +22,25 @@ needed the operator.
 
 
 ---
+## 2026-11-09 (corona, 21:15Z-21:55Z): vote 81 written and built, and two holes found while building it
+
+**Scripture first (trusted 8e837cf5c).** GPU-DESIGN 4.5.13 gained "Readbacks wait in Lictor, never in QEMU", and dec-2026-11-09-park-readbacks records vote 81. Lictor parks a `TRANSFER_FROM_HOST_3D` while its context has a chain the device may still run, and parks that context's later chains behind it. I read the vote's "fences submitted before it" as the context's own: vrend waits per resource, and C-6 run 2 measured a client-context readback unordered behind another context's work (84 ms against a 1335 ms queue). Waiting on every context's chains would let one client's backlog stall another's pipeline, so that reading was rejected and the reason is recorded. It differs from the quiescence gate 4.5.13 already rejected: a parked readback is never skipped, because the barrier makes the context quiesce at it.
+
+**The weighing the vote asked for, and one finding it produced.** The egl-headless flush cannot follow the same rule. Its decode blits the scanout and reads it back, and that blit is a new job at the tail of V3D's one queue, which every QEMU context shares through one DRM file. So it waits for every context's queued work, and only a device-wide drain before each flush would bound it; that question goes to the operator in the morning, with a measurement. Uploads into a busy resource are the same class too: mesa's write map waits for the resource's readers. Lictor cannot see which resources an opaque stream names, so parking uploads would drain a context at every upload; they are not parked. The event-driven synchronous probes (import witnesses, conversion, screen and composability probes) run once per event and are not parked either.
+
+**The build (trusted 331795683, not booted).** Tests: Lictor's host tests 79/79 (five new on `must_park`, `unpark_plan` and the tag's wire round trip); clippy shows 0 errors and no warning on a changed line. Three things the design's first draft did not have:
+- **Retirements.** A parked chain names a resource it has not yet touched, so a detach or unref could have freed its backing before it published, and the compositor's readback DMA-writes the client's backing. `retirement_hold` now counts parked reaches as in flight.
+- **The reserved slot.** A compositor readback parked behind a client's abandoned chain would hold the one reserved slot for every surface, so it is released as refused.
+- **The test hold** (self-audit). ROUND F4 exempted the reserved slot from the client-scoped hold so a client could not wedge everyone's readback composition. Parking reopened that: a held client's swallowed retires still read as device work and parked the compositor's readback on the reserved slot. A retire the hold swallowed is now treated as finished.
+
+The C-6 gate changed with it. DEEP's constructed check now reads the fence timeline at issue: none of the round's submits may have retired. DEADLINE now judges four things, with a mutant aimed at each of the first two:
+- PARKED: the readback waited at least 400 ms in Lictor and ran under 150 ms after publication.
+- ORDER: it landed the queue's last draw, not the red of a later submit.
+- BOUND: vote 72a, which can now act.
+- HEALTH: the engine revives and nothing is poisoned.
+
+The audit round (Opus on Opus, read-only) started at 21:53Z. Stretch 2 was at 5 of 29 mutants, all discriminated.
+
 ## 2026-11-09 (corona, 14:45Z-21:15Z): the witness goes green, the audit closes, and a QEMU lock behind the Pi's red (vote 81)
 
 **Vote 80's witness, green (q-tp6, mac, trusted a2bdb7408).** `ls-graphical-sak-chained` passed on its second boot: leg K's bound abandoned the cursor lane 33002 ms from the chord, leg L's killed the engine at 33000 ms, and each time the kernel closed the seat after it. All three mutants went red where predicted. RV80c (the cursor half of the bound gone) failed at leg K, RV80k (the control half gone) at leg L, and RV80f (round 4's clear gone) at leg K's late shot.
