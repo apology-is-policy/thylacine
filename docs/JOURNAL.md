@@ -22,6 +22,45 @@ needed the operator.
 
 
 ---
+## 2026-11-09: The Pi's headless failure was the test's own screen; round 12
+
+**The hunt.** On the Pi at 0e44ae0, headless_output_gone_leg failed "the screen
+never showed 'Passphrase for' in 30 s"; the Mac passed it. Run alone on the Pi it
+passed; after its neighbour (stuck_daemon_leg) it passed; and a whole keys run under
+a capture wrapper passed too (121 ok). So it came and went, which is the signature
+of a race or of something that varies run to run, not something to set aside. The
+capture wrapper's one useful by-product was a line on every passing headless run:
+before the prompt, the pipe had carried host-fs's "serving ... on
+/run/user/1000/stratum-<pid>/host-fs.sock" line (headless, host-fs inherits the
+manager's stderr, which the leg puts on a pipe).
+
+**The cause, read from the harness, then proved.** Term fed the pipe and the
+terminal into one emulated screen (tests/manager_keys.py), and the emulator treats
+LF as a terminal does: down a row, same column. Bytes off a pipe never meet a line
+discipline, so host-fs's line ends in a bare LF and the prompt, written to
+/dev/tty, starts at that line's end column, its length mod 140. The length moves
+with the paths: the failing run's session pids had six digits (stratum-645195 on
+an earlier leg's screen), which puts the column at 127, where 13 of the 14
+characters of "Passphrase for" fit. The Pi had rebooted since, so pids were four
+digits and the column 125, which fits. Proof on the real path: lengthening the
+temporary root (TMPDIR=/tmp/hup-cap, column 133) made it fail every time, and the
+capture showed the screen holding "Passphr" | "ase for vol.stm:". On the Mac the
+TMPDIR paths make the line wrap, ending far from the edge.
+
+**The fix (tidy-mgr 2d788e7, tests only).** The pipe gets a screen of its own whose
+LF also returns to column 0 (what a terminal's output processing would show), and
+expect looks at both. screen_checks runs before any leg and writes the failing
+shapes through real fds and Term.pump; each half of the fix undone turns it red
+(the pipe back on the terminal's screen loses 'Passphrase for'; the left-edge rule
+off loses 'send SIGTERM' to drift across lines). With the fix, under the long root:
+the leg 3 of 3, and the full keys suite PASS (122 ok). The manager's code is
+unchanged: it printed its prompt and waited, as it should.
+
+**What it teaches.** A failure that depends on a path length looks
+nondeterministic from one run to the next; it is deterministic in a variable
+nobody pinned (here, the digit count of a pid). And a harness that merges two
+output streams into one model invents an interleaving that no real reader sees.
+
 ## 2026-11-06..09: Stratum's session-directory leftover, root-caused; round 11
 
 **The hunt.** One Mac run at d136a11 left `$TMPDIR/stratum-<pid>` behind when the
