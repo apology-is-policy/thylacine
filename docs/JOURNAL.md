@@ -22,6 +22,50 @@ needed the operator.
 
 
 ---
+## 2026-11-09: Stratum round 18: a probe of mine that could not pass, and one rule for "in front"
+
+**The Pi at round 17's close** (`bb9adca`): warnings-as-errors build clean,
+ctest 81/81, cargo test 155 + 2 + 33, all 17 Linux sabotages red, the
+SA_RESTART one among them, as the macOS probe had predicted. The keys
+suite gave 227 ok and one FAIL, `core_dumps_off_leg`, which round 18 had
+by then explained.
+
+**Round 18** (over `bb9adca`) came back 0 P0 + 0 P1 + 2 P2 + 6 P3. Both
+P2s were mine. F1: my core-dump leg read "not dumpable" from the owner of
+`/proc/<pid>` itself, a `dr-xr-xr-x` directory that Linux leaves owned by
+the euid whatever the flag (task_dump_owner); the entries inside it go to
+root. So the leg failed on Linux with the fix in, and its control could
+never fail: a check written on a premise I had not tested on the OS it was
+for. It now reads `/proc/<pid>/status`, with a control each way (a
+dumpable process, and a child that makes itself not dumpable). F2, a
+regression from my round 17 fix: the screen read `tcgetpgrp`'s ENOTTY, on
+a terminal that is not its controlling one (`setsid`, `su -c`), as
+"behind", and so left that terminal raw after a normal quit. One rule now
+serves the screen and the passphrase hold: behind only when `tcgetpgrp`
+succeeds and names another group. The P3s: bash up to 5.2 and zsh send no
+SIGCONT at `fg` of a job still running, so the hold's waits now take echo
+back on each tick (the round 17 leg had passed only because my fake job
+shell sent one, which no real shell does; it now behaves like bash); a
+screen started behind now waits for `fg` at its first raw set; an end
+behind after SIGSTOP now writes the alternate-screen, mouse and cursor
+modes back; landing's stop message names a key that was made; the
+wizard's two fields are bounded like the rest.
+
+**A green sabotage, and a hypothesis the measurement refused.** Of the
+batch's 33 sabotages, 32 were red; removing the hold's SIGCONT handler
+stayed green. I guessed the new tick was masking it. With the tick removed
+too, "Ctrl-Z, then fg" still passed: the stop handler itself holds echo
+again once continued, and only "bg, then fg" failed. The real cause was my
+own round 18 change: once the fake shell stopped continuing a running job,
+no leg reached the continue handler at all. A unit test now does
+(`a_continue_in_front_holds_echo_off_again`, raising SIGCONT on a held
+pty). It goes red under that sabotage and under `hold_again` doing
+nothing, and the Pi runs it in place of the leg. Close committed as
+tidy-mgr `0e03d3b` (bundled, not pushed): Mac dist 0 warnings, cargo
+159 + 2 + 33, keys PASS 232 ok, and the restored tree builds dist byte for
+byte. Round 19 runs over `0e03d3b`, and the Pi runs its 22 Linux sabotages
+at it.
+
 ## 2026-11-09: Stratum rounds 15 to 17: the hold learns job control
 
 **Round 15** (Opus on Opus, over the round 14 close 9f769d5) came back 0 P0
