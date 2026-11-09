@@ -22,6 +22,45 @@ needed the operator.
 
 
 ---
+## 2026-11-06..09: Stratum's session-directory leftover, root-caused; round 11
+
+**The hunt.** One Mac run at d136a11 left `$TMPDIR/stratum-<pid>` behind when the
+manager's terminal closed (three daemon logs, no sockets: neither cleanup ran).
+A repro loop of the death legs reproduced it on the clean binary 1 time in 20, exit
+101. A panic hook instrumented to write to a file caught it in a second loop (1 in
+60): `failed printing to stderr: Input/output error`, inside ratatui's
+`<Terminal as Drop>::drop`, on the UI thread, unwinding through tui::run and
+embed::run past the stop and the cleanup. ratatui's Drop shows a cursor it hid and
+reports a failure with `eprintln!`, which panics when stderr has gone. The watcher
+thread wins the race to the dead terminal almost always; when the UI thread won,
+the directory stayed. Made deterministic by closing only the manager's output (a
+pipe the test closes, the tty kept, so the watcher sees nothing): 4/4 red unfixed.
+
+**Fix 9f30120:** the Terminal in ManuallyDrop, dropped only once its cursor shows; a
+SessionDir guard removes the directory on every return and unwind; stop_child's
+line is not eprintln!. 4004dc5 fixed a landing-screen border typo.
+
+**Round 11 (opus) on 9f30120: 0 P0, 1 P1, 2 P2, 5 P3,** all fixed f3681e1. The P1:
+nothing handled HUP before the screen, nor QUIT ever, so the terminal closing at the
+passphrase prompt, or Ctrl-\, still left the directory -- the fix's own claim was
+too wide. Handlers now go in before the directory is made (no mask change: std
+1.97's Command passes the signal mask on to the daemons). F2: headless mode's
+"caught signal" line was eprintln! after the very HUP that means stderr has gone.
+
+**Wrong turns, each caught by a run:** my first fixed binary linked tidy-mgr's
+stale `build/` (C from the day before), and the keys suite failed on a copy; every
+result was re-taken on a from-empty dist build. output_gone_leg pressed Down, which
+on a panel's last entry draws nothing, so it had passed on chance redraws; it
+presses Tab. prompt_end_legs waited without reading the terminal, and on macOS the
+manager's exit sat in state E until its output was read. F6's trailing slash in the
+process search broke the two callers that search by volume path (bcdf91f), which
+only the full suite reached.
+
+**Open, blocking the push:** round 12 died at a usage limit before reading
+anything and is owed; on the Pi, headless_output_gone_leg never saw its passphrase
+prompt (Linux only, unexplained, OPEN-BUGS). Both machines otherwise green at
+0e44ae0, and every sabotage behaves as designed.
+
 ## 2026-11-06: Stratum rounds 9 and 10, and the audit closes
 
 **Round 9 (opus) over 0fbccda..53f78ad: 0 P0, 0 P1, 1 P2, 8 P3,** all fixed in
