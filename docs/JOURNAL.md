@@ -22,6 +22,47 @@ needed the operator.
 
 
 ---
+## 2026-11-09 (corona, 14:45Z-21:15Z): the witness goes green, the audit closes, and a QEMU lock behind the Pi's red (vote 81)
+
+**Vote 80's witness, green (q-tp6, mac, trusted a2bdb7408).** `ls-graphical-sak-chained` passed on its second boot: leg K's bound abandoned the cursor lane 33002 ms from the chord, leg L's killed the engine at 33000 ms, and each time the kernel closed the seat after it. All three mutants went red where predicted. RV80c (the cursor half of the bound gone) failed at leg K, RV80k (the control half gone) at leg L, and RV80f (round 4's clear gone) at leg K's late shot.
+
+**Rounds 5 and 6, and the audit closes** (holotype-reviewer, Opus 5.5 on Opus 5.5, read-only). Round 5 on a2bdb7408 found 0 P0, 0 P1, 0 P2 and 3 P3. The P3 worth telling: my late shot reached FAILED through Lictor's own `fail()`, so it moved Lictor's phase, and a narrower wrong fix (clear the bound once Lictor's phase moves) would have passed it. The kernel fails an expired chord lazily, at the next seat call, including a diagnostic's dropped STATUS, so Lictor can read phase 1 after the chord has failed. 500041612 sets the bound only across the phase-1 reap, the one pump after a STATUS that read QUIESCING, and clears it right after. Round 6 on that commit found 0/0/0/2. 3324d451c makes the late shot send `ep::FAIL` itself, so Lictor's phase stays 1 as it does after the kernel's lazy expiry, and a clear keyed to that phase meets it. The trusted-path audit of votes 70-80 is closed clean. Lictor's host tests: 74/74.
+
+**Toward the landing.** ji-next is join-i32 with trusted and MM-1c merged in (7ca4b7954). Its first default suite (6c912916b, 15:36Z) went red on one probe leg: vote 76 answers a stale record header ESTALE, and the capacity probe still expected EINVAL. That was vote 76's first boot past a syntax check, which is what vote 76 asked for before MM-1c lands. mm1c 4e8a9106b fixed the leg, and the suite passed 2453/2453 with u-test all OK (f00db5fb7, 15:45Z). A census of every mutant anchor on the merged tree found drift the leases would have hit. Vote 50's rows: two retired (vote 72a removed `seat_bound`), five re-anchored, two predictions re-derived under vote 79. i32's rows: four re-anchored after the join's conflict resolutions. MM-1's: four superseded by MM-1c's own rows.
+
+**Landing stretch 1 (mac 15:29Z-17:37Z, ji-next f00db5fb7): green.** It covered:
+- clippy, 0 errors, and host tests for lictor, libutopia and ptyfs, 608 passing;
+- the default suite;
+- the ci scenarios, including haul-post, haul-npxf and spawn-mount-probe against a local npxf-server;
+- both readiness scenarios on the new READINESS_QUAL image;
+- sak-dead, sak-chained and keys-overrun on the session image, with RV80f red at leg K as predicted;
+- ls-ut-paste and ls-nora-stopped-copy on the private-async image;
+- check-production.
+
+The libs image failed its first bake: the env worktree's cache lacked the 12 CHUNK_LIBTESTS sources, ICU first. I seeded them from the main checkout's and b3e's caches, each checked against its pinned sha256 in build-manifest.toml, and ls-libs passed (7ca4b7954).
+
+**The Pi line, and a red that was QEMU's.** On the session image (S6), sak-chain passed twice and keys-behind passed. On the CI image, C6-RB's DEADLINE arm, judged at 900 ms for the first time on a vote 72a image, went red: 10 bystander presents behind the client's own readback, the longest 924 ms, none refused. CRB, the same image with vote 72a undone, went red identically (925 ms). So the arm could not tell vote 72a from its absence. tapestryd's serve pass took 924 ms with no "missed its deadline" line and no new slowest wait, so the time was spent outside the timed wait vote 72a bounds.
+
+The hunt had two wrong turns, and each was caught by a sharper instrument:
+- **MSI-X was the first suspect.** The kernel masks the vector per delivery with an MMIO write and read of the MSI-X table. A diagnostic image (f3cf6a609) timed that access and never saw it over 20 ms.
+- **ioeventfd was the second.** The same image saw Lictor's queue-notify store take 32 ms, and QEMU 10.0.11 reports `ioeventfd` default off for virtio-gpu-gl-pci. A six-run A/B with an ioeventfd lever showed the notify store at 884-905 ms in both arms. That looked like a refutation, but QEMU's own trace later showed the lever never took effect: 737 userspace notify writes in each arm. I had compared one path with itself.
+
+**What the hold is.** A host-side sampler of QEMU's threads and QEMU's MMIO trace settled it (work/nov03-mm1/pi-sample, pi-trace):
+1. QEMU's main thread logs the client's TRANSFER_FROM_HOST_3D. Within 3-7 ms it enters the V3D wait-BO ioctl and stays there 859-907 ms, holding the big QEMU lock.
+2. No vCPU completes a single emulated MMIO write inside any hold.
+3. The queued GPU notify and console writes land within milliseconds after the hold ends.
+
+Lictor's notify comes before its timed wait, so no guest deadline can bound it. Vote 72a is sound, but on this lane it never gets a chance to act.
+
+**Two instrument defects the hunt surfaced:**
+- **warp-prove refused the broker's designed stall.** In the diagnostic run a synchronous chain stalled behind the client's GL draws, as vote 29 and vote 72a intend. warp-prove's `submit_stream` then failed on the EAGAIN that stall answers. trusted 6d4519759 resends through the stall, bounded at 35 s (not yet booted).
+- **DEEP's constructed check passed a drained queue.** DEEP failed in 3 of 6 A/B runs. The holds delayed a round's sends ~800 ms, and the check passed a readback issued after three of four submits had retired. This is owned in OPEN-BUGS.
+
+**Vote 81 (operator): park readbacks, then land.** Lictor will hold a TRANSFER_FROM_HOST_3D, the client's and the compositor's, until the fences submitted before it retire, and queue that context's later submits behind it. QEMU's decode then never waits on the GPU. GPU-DESIGN 4.5.13 changes first, the DEADLINE arm is redesigned, the egl-headless flush is weighed for the same rule, and an audit round follows. The landing waits for it.
+
+Meanwhile, stretch 2 (MM-1c's 29 mutants) started at 21:12Z. Its dry check first refused two rows, qp and gp: replacing `if (reads_pool)` with `if (true)` left the variable set but unused under -Werror. They had only ever been anchor-checked. Each now keeps the variable read.
+
+---
 ## 2026-11-09 (corona, 13:25Z-14:45Z): vote 80 built, its witness's first boot, a bake option the landing needed
 
 **Vote 80 (trusted 9d41edfb9).** Every wait a takeover makes is now bounded from the chord. `gpu_api::stall_verdict` takes the chord's age, and at `TAKEOVER_BOUND_MS` (33 s) a control stall still outstanding is death and a cursor stall is abandonment, whatever the stall's own age. The chord's instant is the seat's first sight of the generation in QUIESCING, stamped in `adopt()`. The kernel starts QUIESCING inside the SEAT_INPUT that completes the chord (proc.c:3155-3165), and Lictor's serve thread makes that call and adopts its reply, so the stamp is the kernel's start to within one call. The seat hands the instant to the device each pass while its takeover is not up and clears it at activation, which keeps the bound off a stall under the trusted scanout. I checked that the only other pump that settles a stall is a client `PollCompletions`, admitted in phase 0 only, after the seat's step has cleared the bound. The host test reads `SEAT_QUIESCE_LIMIT_NS` out of seat.h instead of repeating 35 s in Rust. Lictor's host tests: 73/73.
