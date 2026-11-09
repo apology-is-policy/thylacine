@@ -22,6 +22,51 @@ needed the operator.
 
 
 ---
+## 2026-11-09: Stratum rounds 15 and 16: the hold learns job control
+
+**Round 15** (Opus on Opus, over the round 14 close 9f769d5) came back 0 P0
++ 0 P1 + 0 P2 + 8 P3. One of them (F2) I had found myself while it ran, and
+it was mine: round 14's echo hold spans the landing screen's mkfs, but the
+landing screen runs before the manager installs any handler, so Ctrl-C
+during mkfs ended the manager by the default action with echo left off
+(the s1 sabotage later reproduced it exactly: rc -2, ECHO off). Fixed by
+taking the stop signals from the landing screen's first prompt. The rest:
+headless mode moved behind stopped on SIGTTOU at the hold's drop (F1); the
+wizard dropped keys past 4 x 255 bytes (F4); HUP/QUIT were unblocked before
+their handlers (F5); tests for halves of round 14 (F6); passphrases kept for
+the whole session (F7); a 3 s timer in a leg (F8); docs (F3). Close
+committed as tidy-mgr 177618b.
+
+**The wrong turn round 15 caught in my harness.** The first keys run had
+one red, an exception in my new landing leg: it held mkfs SIGSTOPped and
+sent Ctrl-C expecting the signal to wait for SIGCONT. That is Linux; macOS
+ends a stopped process on a default-terminate signal at once (measured with
+a diagnostic copy: mkfs gone within 100 ms, the manager exiting rc 1, as
+designed). Under the s1 sabotage a second defect showed: a "waits for
+Enter" check read a manager still exiting (state E, waiting on its tty) as
+alive. Both mended; the check was dropped in favour of rc, message and
+terminal mode. A pre-push check script (scratch-keep/push-check.sh, each
+check red under its own sabotage) also found that ad2d88a's commit MESSAGE,
+in this unpushed series, holds a literal e-acute: the reword is rehearsed
+(filter-branch --msg-filter: 16 of 16 commits keep tree, identities and
+dates) and owed before the push.
+
+**Round 16** (over 177618b) came back 0/0/0/6 P3, and three of them say the
+round 15 fix for F1 was a patch, not a design: the release covered only
+headless's success path (every error exit still stopped behind), `stty
+tostop` stopped headless at its banner instead, and behind a shell that
+keeps no terminal state (dash) echo was never given back. The design now
+follows vi and readpassphrase(3): while echo is held a SIGTSTP handler
+gives the terminal back before stopping and holds again on continue only
+in front; dropping the hold releases (restoring only in front, the stop
+signals blocked across check and restore); `give_back` is called only where
+the terminal is used next (the screen, the landing screen's open);
+headless blocks SIGTTOU past its prompt. The passphrase fields now keep the
+prompt's bounded model (at most 255 bytes, past that a count), which also
+ends the quadratic paste (F5). At this writing the Rust half is in the
+tidy-mgr working tree, unit tests green (148); the legs, docs, sabotage
+batch and a round 17 (the close adds a signal handler) are owed.
+
 ## 2026-11-09: Stratum rounds 13 and 14: one fix taken back, one key policy
 
 **Round 13 (Opus on Opus, over 2d788e7..e277c76): 0 P0, 0 P1, 0 P2, 8 P3,
