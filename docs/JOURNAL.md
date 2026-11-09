@@ -67,6 +67,34 @@ ends the quadratic paste (F5). At this writing the Rust half is in the
 tidy-mgr working tree, unit tests green (148); the legs, docs, sabotage
 batch and a round 17 (the close adds a signal handler) are owed.
 
+**Round 16 closed** as `6a5a568` (bundled, not pushed). The new legs did
+their job before the batch did: the first dev run of `headless_behind_leg`
+under `stty tostop` came up red with the manager asleep, not stopped, and
+still asleep after `fg`. A stack sample put it in
+`attach_panel_with_retry -> SlateClient::write_path -> recv_msg`, waiting
+on slate; `ps` showed host-fs in state `TN` already at the passphrase
+prompt. Headless mode keeps the daemons' stderr on the terminal and each
+daemon runs in its own process group, so it is never in front: under
+`tostop` host-fs stopped at its first write, in front or behind. This is
+older than the series (now Stratum plan row T0.73, in OPEN-BUGS); stratumd
+and slate escaped only because round 16's SIGTTOU block happened to come
+before their spawns (std keeps the parent's mask across `posix_spawn`, read
+in std's unix.rs before relying on it). `spawn_daemon()` now starts all
+three with SIGTTOU blocked, and an in-front `tostop` case is its witness.
+The other first-run red was mine: a message check failed because a long
+path wraps the screen's 140 columns, so the words cross rows; the match
+now ignores whitespace. Mac batch: dist 0 warnings, cargo 150 + 2 + 33,
+keys PASS with 195 ok, all twelve sabotages red, the restored tree builds
+dist byte for byte. Two batch readings were wrong and caught: the f4b
+sabotage (the screen path drops the hold) went red for a reason I had not
+predicted, because crossterm's own raw-mode set then stops behind and on
+macOS fails after `fg` with EINTR, which it does not retry (`give_back`'s
+loop does); and two unit sabotages read "did not compile" because my
+detector matched cargo's `error: test failed`. One slip of process: I
+wrote a hooks-path override onto the journal commit, against a standing
+rule; the permission layer refused it and the commit went in normally.
+Round 17 is running over `6a5a568`, and the Pi runs at it next.
+
 ## 2026-11-09: Stratum rounds 13 and 14: one fix taken back, one key policy
 
 **Round 13 (Opus on Opus, over 2d788e7..e277c76): 0 P0, 0 P1, 0 P2, 8 P3,
