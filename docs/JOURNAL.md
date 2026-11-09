@@ -56,6 +56,29 @@ off loses 'send SIGTERM' to drift across lines). With the fix, under the long ro
 the leg 3 of 3, and the full keys suite PASS (122 ok). The manager's code is
 unchanged: it printed its prompt and waited, as it should.
 
+**Round 12** (Opus on Opus, 9f30120..2d788e7): 0 P0, 0 P1, 1 P2, 6 P3. The P2 was
+old: the passphrase prompt reads with canonical mode off, where only a hangup ends
+a read, and it took that end as Enter, so under nohup a terminal closing after the
+passphrase was typed, before Enter, unlocked and mounted the volume with it. All
+seven fixed in e277c76 with three P3s found outside the round: the mkfs wizard's
+unreachable Compress field (and a comment claiming compression the format refuses),
+no SIGKILL backstop once the manager has gone (a daemon now kills itself 30 s after
+its lifeline ends, the constant stop_child uses), and a concurrency test whose
+background clients' failures were thrown away, so it passed with no concurrency.
+
+**Then the sabotage pass caught my own checks.** Each new check was run with its
+fix undone, on both machines. Three did not go red where they should: the unit test
+of a hangup before Enter used an openpty pair, and both macOS and Linux answer that
+read with EIO, never the end-of-file the fix is about, so it passed unfixed on both
+(the real hangup, on the manager's /dev/tty, gives 0 on macOS: the leg went red
+there, rc 129, the volume unlocked; Linux gives EIO, so the P2 was macOS-only in
+practice). The line reading became a function over any reader and is tested with
+bytes. The start-wait leg passed with the wait's own stop check undone, because the
+wait ran to its 60 s timeout and the failure path then named the stop; it now holds
+stratumd stopped and wants the stop to end the wait within 30 s. The headless INT
+leg is red on Linux only, which is where the defect lives. Follow-up 68a090b. Pi at
+e277c76 all green; round 13 reviews the close.
+
 **What it teaches.** A failure that depends on a path length looks
 nondeterministic from one run to the next; it is deterministic in a variable
 nobody pinned (here, the digit count of a pid). And a harness that merges two
