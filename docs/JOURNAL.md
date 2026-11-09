@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-09: Stratum rounds 15 and 16: the hold learns job control
+## 2026-11-09: Stratum rounds 15 to 17: the hold learns job control
 
 **Round 15** (Opus on Opus, over the round 14 close 9f769d5) came back 0 P0
 + 0 P1 + 0 P2 + 8 P3. One of them (F2) I had found myself while it ran, and
@@ -94,6 +94,41 @@ detector matched cargo's `error: test failed`. One slip of process: I
 wrote a hooks-path override onto the journal commit, against a standing
 rule; the permission layer refused it and the commit went in normally.
 Round 17 is running over `6a5a568`, and the Pi runs at it next.
+
+**The Pi at `6a5a568`** was green: the warnings-as-errors build, 42 clean
+checks, and all eight Linux sabotages red, f4b this time for the reason
+its leg predicts (the screen saved the held mode and put it back).
+
+**Round 17** (over `6a5a568`) came back 0 P0 + 0 P1 + 1 P2 + 8 P3. The P2
+is older than this series: Ctrl-\ while the landing screen's mkfs derives
+the key ends mkfs by SIGQUIT's default action, which dumps core with the
+passphrase in it wherever the core limit allows, and a `core_pattern` that
+pipes to a helper ignores the limit. Every `stratum` process now turns core
+dumps off first thing (limit 0/0, and on Linux not dumpable); Stratum plan
+row T0.75. The P3s finished what round 16 began: the hold's handler now
+takes SIGTSTP, SIGTTIN and SIGTTOU and sets the terminal only in front, a
+SIGCONT handler holds echo again after a `bg` then `fg`, the handlers'
+statics are claimed by compare-and-swap, `give_back` can be ended by a kill
+while it waits behind, the screen took no part in job control at all (also
+older than the series, now T0.74, done as vim does it), and the dialogs'
+other text fields are bounded. Two of my own instrument errors were caught
+by the dev runs before any batch: the job shell's stop reports went to the
+screen, where each line overwrote the last on its bottom row, so a
+"continued" line read as never shown; and its `--editor` mode was derived
+from whatever mode it found, here the stopped screen's raw one, which left
+ISIG off and read as the manager's doing. Both mended (a log file; the mode
+saved at start, as bash restores its own). A reading I had to take back:
+I predicted that SA_RESTART on `give_back`'s SIGTTOU handler would hang the
+wait, and on macOS it stayed green. A probed copy of the loop showed why
+(both variants log `set rc=-1 Interrupted system call` after the stop):
+macOS fails a background `tcsetattr` with EINTR whatever SA_RESTART says,
+so only Linux, which restarts the call, can tell; the Pi runs that
+sabotage. Close committed as tidy-mgr `bb9adca` (bundled, not pushed): Mac
+dist 0 warnings, cargo 155 + 2 + 33, keys PASS 227 ok, 25 of 26 sabotages
+red and the 26th explained above, the restored tree builds dist byte for
+byte. The close is invasive (two more handlers and the screen's job
+control), so round 18 runs over `bb9adca`, and the Pi runs its 17 Linux
+sabotages at it.
 
 ## 2026-11-09: Stratum rounds 13 and 14: one fix taken back, one key policy
 
