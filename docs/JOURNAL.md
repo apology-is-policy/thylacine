@@ -22,6 +22,123 @@ needed the operator.
 
 
 ---
+## 2026-11-10 (corona, 09:33Z-15:33Z): P on the Pi, four reds in a row, four different causes
+
+**Run:** autonomous; two self-compactions (09:37Z at the 400k line, 11:19Z at
+360k), and the session moved from Opus 5.5 to Fable 5.2 at about 11:55Z, so
+commits from `1c86ffbcf` on carry Fable's attribution and the audit round
+that follows is Opus on Fable. Trusted branch `corona/trusted`. Mac and Pi
+were each held only for the bakes and runs named below.
+
+**What this was.** Vote 81's audit rounds closed clean at `8786ac5bf`, and the
+landing wanted Pi evidence for P and the mutants. P went red on its first
+device run, and then on the next three, each time somewhere else. The arms
+FREE TAKEN BUSY YIELD APART LIFT had landed after the last boot and had never
+run on a device; it took five bakes to reach them.
+
+**Red 1: the reason was cut off (09:48Z).** `warp-prove: FAIL -- two` and
+nothing more. `lc_run_expect_hardfail_re` ends the scenario at the regex
+match, and the pattern stopped at the token. Fixed in `bbbd69979` (the
+pattern runs to the line end), checked both ways against a fake console. The
+re-run read `two-client: open /srv/warp for free`.
+
+**The wrong turn.** With that one line I wrote a leading hypothesis into the
+bug queue -- tapestryd accepts before it services hang-ups, so a close and an
+open in one pass meet a full pool -- and next to it the sentence "no fd leak
+in the helpers (checked)". The hypothesis turned out to be half of the cause.
+The checked sentence was false: I had checked that every arm closes its root
+fd and never looked at the `map` fds the BO mints open. What stopped me from
+fixing on the guess was the rule that a cause read from code is a hypothesis:
+`f02c10862` made both refusal paths say themselves (the full pool with its
+counts, the spent warp budget once per spell) and made warp-prove's fault say
+the open's rc and how long it waited, and I baked that instead of a fix.
+
+**Red 2: the leg stopped earlier (11:43Z, `f02c10862`).** DEADLINE was
+unconstructed four times of four, with 9, 13, 6 and 1 stall refusals on its
+sends, so the diagnostics never fired. Each stall was the console renderer's
+present: `lictor: gpu synchronous command missed its 500 ms deadline`,
+`tapestryd: gpu TRANSFER submit error`, `aurora: FAIL present`. SYS_PUTS is
+drain-tapped (#76, `kernel/syscall.c:228-250`), so Aurora paints every say of
+every process, and tapestryd says its idle throttle up to two 250 ms present
+buckets after a burst. The leg printed a line before each attempt; the paint
+of it, and of the throttle line that painting caused, landed in the next
+attempt's send window. The retries were feeding the thing that failed them.
+`1c86ffbcf`: a window whose sends must meet no stall opens only after
+tapestryd has served no present for 700 ms, and then on the next present,
+the cursor's flip, so the flip after it is 2 s away.
+
+**Red 3: the rule had been met by interference (12:15Z, `1c86ffbcf`).** DEEP
+now constructed three rounds with no retry, and DEADLINE was unconstructed
+four of four in a new way: no refusal, no present in the window, the console
+settled, and "1 of the 6 submits had retired when the readback was taken".
+Four identical attempts on a quiet console is the leg's own timing: its sends
+take about as long as the queue's first submit runs on V3D. "None retired"
+had held on the 09:48Z and 11:14Z runs because console work in front of the
+queue delayed its head. `f1ea9b958` lets the head have retired (at most one
+of six). What the arm judges did not move -- the readback's measured wait in
+Lictor against a 400 ms floor, its run from publication, the draw it landed
+on -- so the looser rule can let a short queue be judged, which fails loudly,
+and cannot turn a build that does not park green. That is an argument, not a
+measurement: mutants M1 and M2 on the final tip are the measurement.
+
+**Red 4: the refusal, read (12:38Z, `f1ea9b958`).** `tapestryd: warp connect
+refused -- the pool is full (8 of 8, 3 warp; 1 refused so far)`, and the open
+answered -5 after 4 ms. Three warp connections: the leg's own, CREATE's
+(closed just before) and ABANDON's, which warp-prove had closed long before.
+Two causes. The witness: `mint_bo_wh` and `mint_buffer_bo` open the BO's
+`map` file, map it and never close the fd; the weft binding lives on that
+fd's Spoor (`sys_weft_map_for_proc`, `priv->weft`), an open fd keeps the 9P
+session, and tapestryd's conn stands until the process exits. The product:
+the pass accepted, refusing at a full pool, before it serviced the conns
+that had hung up; nocturned has the same shape, netd and diorama gate the
+accept on room and so make such a connect wait a pass instead.
+
+**The fix and its witness (`ec9139c3e`).** tapestryd and nocturned service
+before they accept; warp-prove closes each connection's map fds with it. The
+REOPEN arm fills the pool until a connect is refused (the control), then 32
+times closes one connection and opens another at once. The premise I could
+not read from the tree was whether a client's close is visible to the
+server's next poll, so the arm was built to test it and a mutant to test the
+arm.
+
+**Evidence (Pi, 14:21Z and 14:31Z, `work/nov03-mm1/pi-v81/q.log`).** P at
+`ec9139c3e`: `C6-READBACK DONE`, every arm PASS, the first device run of
+FREE TAKEN BUSY YIELD APART LIFT; REOPEN "the pool filled at 2 more
+connections (the next was refused in 1 ms); 32 times one was closed and
+another opened at once: 0 refused". MR, the same tip with the tapestryd
+change reverse-applied: REOPEN FAIL, 32 of 32 refused, every other arm PASS.
+
+**What "fixed" covers.** P passes C-6 on the Pi once at `ec9139c3e`, and one
+mutant discriminates one arm. It does not cover the 29 mutants of vote 81
+(none has run against the arms that only now run), the S image, or the two
+`warp-host` legs; the full bake and the full Pi spec on the final tip are
+owed. Unread: who holds the fifth tapestry connection of the six that stand
+during the leg. One slip: an incremental `cargo clippy` ran at 12:16Z after
+I had released the mac and before I re-queued for it.
+
+**Round 14 (14:32Z-15:08Z), on the serve pass and the witness changes.** Opus
+5.5 reading Fable's three commits, read-only, same model at start and end: 0
+P0, 0 P1, 0 P2, 4 P3 in the diff, closed in `c4cc0dbbd`. It re-derived the
+premise I had left to the device -- the last close of a session latches both
+EOFs before the client's next connect is queued -- from `srvconn.c`, and it
+found the hole in my promise: a conn that hung up with a partial frame or a
+parking request made `service()` answer true and stood one more pass. Both
+daemons now tear a conn down in the pass that sees its hang-up. That fix has
+no test: a client cannot leave a partial frame behind its own close from one
+thread. It also showed REOPEN would pass a listener left unpolled at a full
+pool (refused at 5 s instead of at once); the arm now wants both refusals
+inside a second. Outside the diff it found what my "netd was left alone"
+sentence had walked past: corvus and netd keep their listener in the poll set
+while their pool is full, so one pending connect spins the loop. I read both
+loops and it is so (`usr/corvus/src/main.rs:5246`, `:5268-5309`;
+`usr/netd/src/main.rs:656-683`). Enqueued as its own chunk (OPEN-BUGS
+2026-11-10T15:10Z) with the first-come pool; not fixed yet.
+
+**Running at the time of writing:** the full vote 81 bake on `c4cc0dbbd`
+(P, M1..M30, S) under the mac lease since 15:33Z.
+
+**Decisions the user made:** none in this stretch.
+
 ## 2026-11-10 (corona, 08:24Z-09:33Z): rounds 12-13, the turn's budget, and a clean close
 
 **Run:** autonomous; one self-compaction at the 400k line (09:03Z). Trusted
