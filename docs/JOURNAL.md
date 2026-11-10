@@ -22,6 +22,73 @@ needed the operator.
 
 
 ---
+## 2026-11-10: Stratum round 25: the first cross-family review, checks that ran nowhere, and names read as options
+
+**The reviewer changed.** The operator recalibrated the reviewer mid-round:
+Fable 5.2 at xhigh by default, Opus 5.5 at max when the session is itself
+Fable (scripture `8c2cb0109`). Round 25 ran on Fable over `7e66b08`, which
+Opus wrote, so it was the first round of this arc with a reviewer of another
+family. I flagged that choice to the operator (Fable rather than Opus max,
+because of who wrote the commit); it is not yet answered.
+
+**Round 25** came back 0 P0 + 0 P1 + 2 P2 + 9 P3, and both P2s were mine,
+from round 24.
+- F1: round 24 made the smoke check's sudo something a run asks for with
+  `STRATUM_TEST_SUDO=1`, and I set it in no gate. The checks of another
+  user's key link, which CI had run until then, ran nowhere. CI sets it now,
+  a run that asks and cannot have sudo fails, and a run that skipped a group
+  says how many on its last line.
+- F2: nothing failed if mkfs stopped asking who owns a key. Every key any
+  check reached was the user's own; only the mode was exercised. The smoke
+  check now has a key another user owns, root over the user's own key (both
+  with sudo) and a directory at the key's name. On the Pi the owner
+  sabotage is red both ways: another user's key reached the format, and
+  root made a volume with the user's key (r25-2a).
+- F3, tracked, not fixed: the rule is asked of a name, and the format and
+  the mount open the name again, so a user who can rename in the key's
+  directory can swap the key in between. The fix is a load through one
+  descriptor, which T0.58 already waits for; T0.58 now names this route.
+- F6: the landing screen's New named `-h` ran a mkfs that printed its usage
+  and ended well, and the screen said Created with nothing made. Names that
+  begin with `-` now reach a child as `./name`.
+- The rest: mkfs asks about the key before it reads the image and says what
+  mends it before `--force`; the docs say "mode" where they said access;
+  stale usage text; two smoke assertions pinned to their own words.
+
+**What my self-audit added.** F6 named one call site. Reading every place
+the manager gives a child a name, I found the same class at four more:
+stratumd and host-fs take ANY argument that begins with `-` for an option.
+`stratum tui --host -h` on a directory so named ended in host-fs's usage and
+"socket never appeared" (measured on the `7e66b08` binary before I changed
+anything), and so did `--help` typed at Shift+F2 and `--vol -v.stm`. All go
+through `spawn::operand` now. Paths inside a volume always begin with `/`
+and were never exposed. A new case, `dashed_host_leg`, drives all four; each
+call site has its own sabotage and each is red.
+
+**A figure that was not a constant.** T5.19 said a pty on Linux takes 11776
+bytes at once, from one run in round 24. The round 25 Pi run took the
+measurement again and got 13824. Forty runs then gave 11776 twelve times,
+13824 twenty-three times, 15360 once and 15872 four times; macOS gave 1022
+forty times. T5.19 now gives the range and says it varies. I did not measure
+why. The lesson is the old one: one sample of an instrument is not its
+reading.
+
+**Evidence** (`34cb3ce`, not pushed). Mac: dist 0 warnings, cargo 176 + 2 +
+33, keys suite PASS with 289 ok, smoke 61 ok with one group skipped and
+said so; 115 sabotages, 105 red, the 10 green each expected and named in
+the commit message. Pi: warnings-as-errors clean, ctest 81/81, the same
+cargo figures, smoke with sudo 71 ok and nothing skipped, keys PASS, the
+`7e66b08` sources red on each new check, 15 sabotages red, the restored
+tree byte for byte the dist binary.
+
+**Not run.** CI. No workflow run was made of `34cb3ce`, so the variable in
+ci.yml is unseen at work, and the sudo cases have run on Linux only: this
+Mac's sudo asks a password and was not tried.
+
+**Open.** Round 26 (Opus 5.5 at max, since Fable wrote these fixes) is
+running over `7e66b08..34cb3ce`. F3 stays open under T0.58.
+
+---
 ## 2026-11-10: Stratum round 24: a key file another user leaves, and a regression of my own in the wizard
 
 **Round 24** (over `6458b61`) came back 0 P0 + 0 P1 + 2 P2 + 7 P3.
