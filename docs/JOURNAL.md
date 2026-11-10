@@ -24,7 +24,7 @@ needed the operator.
 ---
 ## 2026-11-10: Stratum round 27: eight P3s on the new listener, and what fixing them turned up (written, not yet committed)
 
-**State when this was written (21:25Z).** The fixes are in the private
+**State when this was written (committed 21:20Z).** The fixes are in the private
 Stratum clone's working tree on `74080a5`, uncommitted, saved as
 `scratch-keep/r27-wip.patch` (1598 lines). The batch that must run before the
 commit (129 sabotages, the whole ctest suite, the keys suite) needs the Mac
