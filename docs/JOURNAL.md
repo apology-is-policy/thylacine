@@ -22,6 +22,146 @@ needed the operator.
 
 
 ---
+## 2026-11-10: Stratum round 26: a chain of links longer than mkfs reads, and a socket seen before it could be dialed
+
+**The reviewer.** Round 26 ran on Opus 5.5 at max effort over `34cb3ce`,
+which I (Fable) wrote: the operator's calibration, the other family. It came
+back 0 P0 + 0 P1 + 0 P2 + 4 P3, MODEL(start) and MODEL(end) the same. I
+checked each finding against the code before acting on it; all four hold.
+
+**What it found.**
+- F1, docs: T0.58 and T0.79 said the key can be swapped by whoever can
+  rename in the key's directory. A rename of any directory above it does the
+  same. Both rows say so now.
+- F2, the one with code in it. The plan and the specification promised that
+  mkfs asks about every link on the key's way. It asks about the links at
+  the key's NAME, seven at most, and nothing else.
+  (a) A link among the directories above the key is followed as the kernel
+  follows it. I did not change mkfs for this, and the reason is the
+  decision: a directory another user OWNS on the way, with no link at all,
+  puts the key in the same hands, so a check of the links alone there would
+  close nothing. What would is a rule on every directory of the path, which
+  is T0.58's ground and narrows the CLI further. The documents now say what
+  is read and what is outside the rule.
+  (b) Past the seventh link `key_destination` gives up. For a new key that
+  was already a refusal. For a key already there, with no passphrase, the
+  claim's check went on to a `stat`, which follows the rest unasked. It
+  refuses there now, in words of its own, before anything is made. The route
+  is contrived (eight links of the user's own would have to end in a link
+  the user did not make), which is why it is a P3; it changes what mkfs
+  refuses all the same, so round 27 follows.
+- F3, the smoke check: two guards (the key given to another user is seen to
+  have changed hands; the image is seen to be there before the order over
+  it is asked), and a skip is now a `note: skipped:` line that the last line
+  counts, where before any note looked like one.
+- F4, words: the gate line, the operand rule for a reviewer, which child
+  reads what as an option, and `--force` "if it can be read".
+
+**Wrong turns, and what caught them.**
+- My first eight-links case had a control that depended on it: both used one
+  image name, so on the old binary the control failed as a consequence and
+  proved nothing about seven links. The both-ways run on the Mac showed two
+  reds where one was owed. The control has an image name of its own now and
+  is green on both binaries.
+- `r26-check.sh` used a variable before setting it. The dry run (every
+  sabotage applied and compiled on a copy, nothing run) died after the base
+  compile with 0 of 117, which is what the dry run is for. Fixed; 117 of
+  117.
+- r24-2a had gone quietly weaker: with one of the two link asks switched
+  off the other still refuses, in other words. It switches both off now, and
+  is red on Linux.
+- My own re-read while the batch ran found one more comment that was true
+  of the wrong thing: `landing.rs` called the place its link walk gives up
+  "a loop". Corrected in the listener commit.
+
+**The Pi.** The Linux run was made and its lease released (15:19Z to
+16:25Z) before the operator's broadcast at 17:41Z took the Pi out of use
+until further notice. I checked once, read-only, that nothing of mine ran
+there, and wrote the instruction where later sessions load it. What follows
+from it: round 26's Pi run is the Linux evidence for this tree. If round 27
+or anything after it changes code, a Linux run is owed and the Stratum push
+waits on the Pi or on the operator's word. I will not put another host in
+its place without asking.
+
+**A grant I did not see.** The Mac lease was queued from 15:19Z and came at
+17:44:31Z, thirty-five seconds after I had queued my own compaction. The
+wake line was typed into the pane and reached the resumed session only
+after its first turn had ended; that turn began from a summary that still
+said "not granted". I found the grant in the wake tool's log and started
+the batch at 17:46Z. Two minutes of a held, idle machine; the
+habit that would have cost nothing is to read `thyla-wake.sh status` first
+after any compaction with a hold armed (written to memory).
+
+**Evidence for round 26** (`fe004b1`, not pushed). Mac: dist 0 warnings,
+cargo 176 + 2 + 32 of 33 (the one red is the next section), keys suite PASS
+with 289 ok, smoke 63 ok with one group skipped and said so; 117 sabotages,
+108 red, the 9 green each expected and named in the commit message. r24-2a
+is red on the Mac now only by the eight links, which it also switches off;
+its own case is red on the Pi. Pi: warnings-as-errors clean,
+ctest 81/81, cargo 176 + 2 + 33, smoke with sudo 73 ok and nothing skipped,
+stop-with-clients 26 ok, keys PASS, the `34cb3ce` sources red on the eight
+links alone, 18 sabotages red of 18, the restored tree byte for byte the
+dist binary.
+
+**The red in the batch, and what it was.** The batch's `cargo test` failed
+one e2e test, `slate_dial_handshake`, with "Connection refused". It had
+passed on every earlier run of this arc. I did not rerun it and move on.
+Forty reruns of that test binary failed nine times, always that test and
+those words. Reading the code gave a hypothesis: every daemon binds its
+socket and then makes it listen, the name is there from the bind, and the
+test support waits for the name and dials at once. Five lines of Python
+showed that a bound socket that does not listen yet gives exactly that
+error on this Mac. That was still a cause read from code, so I wrote a
+driver that starts slate, looks for the name with no sleep and dials the
+moment it is there: refused in 228 of 300 starts, the daemon alive every
+time, a later dial through within 2.1 ms. The `34cb3ce` and `7e66b08`
+binaries did the same; the sequence dates from the transport's first
+commit in May (`3bb4c9c`).
+
+It is a product defect, not a test's. The manager waits for its daemons by
+the same look. Someone had met it before: the manager's dials of slate at
+its start sit in a retry loop marked R126 P3-3, which covered that one
+site and nothing else; a volume or a host directory opened later is
+dialed by slate once. Why it showed nine times in forty today and never in
+this arc's earlier runs I did not measure.
+
+**The fix** (`74080a5`) is at the listener, so every waiter is right at
+once: the socket is bound under a name of its own (the path, a dot and the
+pid), made to listen, and only then linked to its path. A link refuses a
+name taken meanwhile; a rename is used only where the filesystem has no
+links. stratumd's and janus's listeners each had a copy of the bind, chmod
+and listen; both now call one helper. On Thylacine the bind stays in
+place, where it posts the service and the launcher waits for the daemon's
+line. Two choices I made and would point a reader at: the staged name
+carries the whole path, not a short dot-name, so two daemons' staged names
+collide only if their paths do (containers sharing a socket directory
+have equal pids); and the cost is that a path must leave room for the
+suffix, so one within a few bytes of the socket-address limit, served
+before, is refused as too long. The manager's own longest path comes to
+97 of 103 bytes on macOS.
+
+Tests, each red with its part of the fix switched off: a thread listens
+while the test dials the moment the name is there, 400 times, through each
+listener (372 and 340 refused with the socket bound in place); a taken
+name refused, not replaced; a file at the staged name left, a socket
+cleared; no room refused; and slate and host-fs end to end, 120 starts
+(119 refused on the `fe004b1` binary). The driver on the fixed binary: 0
+of 300.
+
+**Not run.** CI, on any commit of this run. On `74080a5`: the whole ctest
+suite, the keys suite, the older sabotages, and anything on Linux. The
+premise that a dial finds a listening socket through a second name is
+measured on macOS only. The Mac batch waits for the machine (I am fourth
+in its queue, and agreed to run nothing heavy while a guest agent from the
+operator's other repository takes quiet readings); the Linux run waits for
+the Pi or the operator's word. Round 27 (Opus at max) is reading both
+commits meanwhile.
+
+**Decided by the operator this run:** the Pi is not to be used until
+further notice. Everything else here was mine to decide: F2(a) above, and
+the two choices in the listener fix.
+
+---
 ## 2026-11-10: Stratum round 25: the first cross-family review, checks that ran nowhere, and names read as options
 
 **The reviewer changed.** The operator recalibrated the reviewer mid-round:
