@@ -22,6 +22,67 @@ needed the operator.
 
 
 ---
+## 2026-11-10 (corona, 02:25Z-03:20Z): round 6, a pre-existing P1 behind it, and frees taken as debts
+
+**Run:** autonomous; round 6 ran while I waited, then a self-compaction at the
+400k line (02:50Z). Trusted branch `corona/trusted`; Opus 5.5 throughout. The
+mac was free both times I needed it (03:05Z, 03:12Z), a minute each.
+
+**Round 6** (Opus 5.5 on Opus 5.5, MODEL ok) on be303a897: 0 P0, 1 P1, 0 P2,
+4 P3, and every round-5 fix judged correct as built. The P1 (F1) was
+pre-existing and outside the diff, and I verified it by hand before filing it
+(OPEN-BUGS 02:40Z): `Device::execute` refuses a retirement on `Hold::Refused`
+before any ledger change, tapestryd's `wbo_retire` ignores every result and
+leak-parks the BO, and its vindication frees only the guest half and zeroes
+the context's `leaked_bytes`/`leaked_count`. So Lictor's pins, the ledger entry
+and its attachment stayed for the boot while the charge went to zero: a client
+looping poison and destroy pins a backing cap per cycle and spends ledger
+entries toward `MAX_OBJECTS`. Owing the unref alone would not have fixed it:
+`Objects::retired` refuses while any attachment names the resource, and the
+client's `CtxDetachResource` was refused too.
+
+**The fix: take the free, owe it unsent, pay it whole.** `Device::take_unref`
+retires the ledger entry and owes the free without sending it; the owed-free
+pass sends it once `retirement_hold` is Clear, after a `CTX_DETACH_RESOURCE`
+for each link the ledger still records (`Objects::links`, applied back to the
+ledger by `Device` after the Gpu pass). The refused `DetachBacking` needs no
+repeat: QEMU v10.0's unref detaches the guest backing itself, and its ctx
+detach has no error path (both read in the fetched source). I applied the
+links step to every owed free, not only taken ones: a stall-owed free with a
+link left would otherwise wait for its context's destroy. Not taken: a
+presented or display-condemned resource (the drain frees those, and must not
+be bypassed), a dead engine, a full debt.
+
+**The P3s.** F2: the pass moved after `seat.step`, whose first act notices the
+chord, and is bounded by commands (8), time (`SUBMIT_DEADLINE_MS`) and entries
+examined (16, rotating through a `VecDeque`). F3: a bring-up ring teardown no
+longer says "owed". F4: the FREE arm covered one path of several, so the state
+machine went pure into `gpu_api` (`OwedFree`, `Answer`, `unref_frees`) with
+seven host tests, one of them that UNSPEC never reads as gone. F5: three
+doc truths.
+
+**The witness, and a catch in the specs.** TAKEN poisons its ctx (hold,
+submit, abandon), destroys a BO, and passes iff the free is taken, stays unpaid
+300 ms while poisoned, and is paid after the vindication with the id retired
+(`frees-retiring`, new in the census, back to baseline). Mutants M16 (no take),
+M17 (no hold check), M18 (no links). Writing the specs, I found that under M13
+(no repeat) FREE's debt never pays, so TAKEN's zero-owed baseline would have
+aborted the whole leg INCOMPLETE and taken CLEAN with it; past FREE a lingering
+debt is the mechanism failing, so TAKEN now reports FAIL there and M13's spec
+names FREE and TAKEN.
+
+**Wrong turns.** Two clippy runs that proved nothing: one with `2>&1 >file`
+(stderr to the terminal, stdout to the file), and one through
+`--manifest-path` from another directory, which skips `usr/.cargo/config.toml`
+and fails on the host target (rc 101, "unwinding panics are not supported").
+The real run is from `usr/`. My regex check of the bake anchors first missed
+M9's chained `&& mutate` calls; widened, all 20 count once.
+
+**Evidence.** trusted ae4c238f3 (bundled): host lictor 93 (was 85), tapestryd
+124; clippy clean on default features and lictor backend-only, no warning on a
+changed line (206 at file level, the control). Not booted. Round 7 started at
+03:17Z on ae4c238f3.
+
 ## 2026-11-10 (corona, 01:55Z-02:25Z): round 5's fixes -- owed frees, a stall count per request, a shot bound to its connection
 
 **Run:** autonomous, after a self-compaction at the 400k line (01:48Z). Trusted
