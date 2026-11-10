@@ -22,6 +22,66 @@ needed the operator.
 
 
 ---
+## 2026-11-10: Stratum round 22: a volume's name outside the screen, and stuck input the shell would have run
+
+**The Pi at round 21's close** (`68be329`): warnings-as-errors build clean,
+ctest 81/81, cargo test 172 + 2 + 33, keys suite PASS. Round 21's new legs
+on a build of `ce07bb0`'s sources: the 3000-byte paste spun the screen at
+2.00 s of CPU in 2 s. Round 21 had derived that case and only macOS had
+run, where the pty takes 1022 bytes; now it is seen. ESC O, the editor's
+OSC and the U+0085 name were red there too. The key typed while stopped
+was green on Linux, which reads it at `fg`. One sabotage stayed green on
+Linux: dropping the harness's "made since" filter on session directories.
+The cause was in the harness: `helper_checks` ran that control only under
+`sys.platform == 'darwin'`, yet printed "and not one older" on Linux too.
+A pass line for a control that never ran. The control now runs on both,
+under /tmp on Linux.
+
+**Round 22** (over `68be329`) came back 0 P0 + 0 P1 + 1 P2 + 7 P3. The P2
+was the same class as round 21's P1, one step outside the screen. Round 21
+scrubbed every frame, but a volume's file name still reached the terminal
+raw in the passphrase prompt (`embed.rs:173`), in `Error: inspect keyfile
+<name>`, and in stratumd's log tail on a wrong passphrase. A volume named
+with an OSC sequence, opened through a glob, sent it at every open. In
+headless mode the daemons print the paths they are given straight to the
+inherited stderr, where no filter in the manager can reach. So the fix is
+at entry: a volume, keyfile or `--host` path holding a control character,
+or not UTF-8, is refused with the path shown escaped, as SPECIFICATION's
+Names rule already refuses such names in the panels. `main` now prints an
+error through the same filter as the screen. The landing screen refuses
+such a path typed at New or Open and keeps none in its recent list. A
+recent path saved before this fix is shown with `?` standing in. The old
+binary showed that list raw at every launch.
+
+**The P3s that changed behaviour.**
+- F6: on Linux, input stuck past crossterm's 1024-byte read stayed in the
+  terminal when the screen ended by a signal or an error. The shell then
+  read it as typed, so the rest of a paste ran as commands. The screen now
+  notes stuck input and discards it when it leaves in front (`tcflush`).
+  The witness has the job shell report what the terminal still holds
+  after the end: 2 bytes on the old binary, 0 now.
+- F8: after a SIGSTOP and `bg`, the screen stopped behind with the
+  alternate screen and any-motion mouse reporting on, and the shell read
+  mouse movement as keys. It now gives them back before it stops.
+- F2: where the terminal's node cannot be opened (after `su` to another
+  user), OwnInput fell back silently to the shell's blocking descriptor.
+  Linux now opens /dev/tty. macOS cannot watch /dev/tty with kqueue, so
+  there the fallback stays, and T0.78 names it.
+- F3: input_spin_leg recorded passes it could not fail. Each case now shows
+  its input stuck, or prints a note instead of a result. After the measure
+  a key must get an answer, so a wait that hung fails it.
+
+**Close** committed as tidy-mgr `652d2b6` (bundled, not pushed): 0 P0 +
+0 P1 + 1 P2 + 8 P3, the eighth being the harness control above. Mac: dist
+0 warnings, cargo 174 + 2 + 33, keys PASS 273 ok. 80 of 84 sabotages were
+red. The four greens: the shut-node fallback, a case only Linux runs, and
+the three explained before. The restored tree rebuilds the dist binary byte
+for byte. Round 23 is reviewing `652d2b6`, and the Pi runs round 22's Linux
+checks there.
+
+**My slip this round.** I held the Pi lease about 20 minutes past the end
+of its run; nobody was waiting.
+
 ## 2026-11-10: Stratum round 21: a regression of my own fix, and file text that reached the terminal
 
 **The Pi at round 20's close** (`ce07bb0`): warnings-as-errors build clean,
