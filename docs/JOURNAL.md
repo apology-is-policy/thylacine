@@ -22,6 +22,64 @@ needed the operator.
 
 
 ---
+## 2026-11-10: Stratum round 20: the screen stops touching its terminal from behind, and a leftover directory blocks a start
+
+**The Pi at round 19's close** (`3400471`): warnings-as-errors build clean,
+ctest 81/81, cargo test 164 + 2 + 33, keys suite PASS. 29 of its 30 Linux
+sabotages were red. One of them was the SIGCHLD call dropped, which was
+green on macOS, so the macOS explanation holds. The 30th, the end behind's
+never-stop, was green as on macOS, for the reason measured in round 19.
+
+**Round 20** (over `3400471`) came back 0 P0 + 0 P1 + 0 P2 + 3 P3, the
+second round in a row to meet the operator's bar. The main P3 was
+behaviour. After a SIGSTOP and `bg`, the kernel could stop the screen
+inside its own terminal read, or under tostop inside a draw. The stop
+handlers restart the call, so a `kill %1` then could not end it.
+crossterm's poll reads the terminal as soon as input shows, from behind
+too, and it retries both EINTR and EIO. Ignoring SIGTTIN was therefore no
+answer. The screen now waits with a poll of its own (`input_waiting`) and
+asks crossterm only in front. A pass looks before its draw, and a draw
+under way goes through with SIGTTOU blocked. The two other P3s: the
+wizard's one-line Name drew round 19's overflow count out of sight, and a
+unit test assumed INT and HUP were at their defaults.
+
+**A defect from the start of the code, found by a test run.** One leg run
+failed with `mkdir(O_EXCL) .../stratum-74360: File exists`. The manager
+named its session directory from its pid and refused one already there.
+A manager killed by SIGKILL leaves its directory behind (T5.12). This one
+was from Nov 6, and its pid had come round again. In a shared /tmp, another
+user could take those names ahead of time. 205 such directories sit in
+this Mac's temporary directory. The directory is now made with mkdtemp
+(`stratum-<pid>-XXXXXX`, 0700). This is T0.76, rated P2 and fixed in the
+same close. The batch's keys run left no new directory behind.
+
+**What I measured instead of assuming.**
+- The reviewer derived that a key waiting at the continue would break the
+  unfixed binary everywhere. On macOS it did not. A logging build of
+  `3400471` showed crossterm's poll at the continue returning no event,
+  though the key was queued (`poll=false continued=true front=false`).
+  Only Linux can show that case.
+- A build where each draw sleeps 2 s let a STOP land inside the draw. It
+  shows `let_through` is what lets the draw finish, and the HUP end it,
+  under tostop.
+
+**My check gap, caught by the batch.** Three of my sabotages stayed green:
+crossterm's own wait put back, the loop blind to "behind", and the wait's
+last look dropped. Instrumented, the "put behind running" case let the
+screen's own 100 ms look stop it before the key arrived. Under the second
+sabotage, a redraw after the start reached the look before the draw. The
+case now waits for the screen to go quiet, and sends the key the moment
+`tcgetpgrp` on the pty master shows the shell in front. All three then
+went red, for the stated reasons.
+
+**Close** committed as tidy-mgr `ce07bb0` (bundled, not pushed). Mac:
+dist 0 warnings, cargo 166 + 2 + 33, keys PASS 256 ok. 54 of 57 sabotages
+were red. The three greens are explained: one by round 19's measurement,
+one by a double sabotage plus the draw measurement, and one by macOS's
+crossterm, with the Pi to show it on Linux. Round 21 is reviewing
+`ce07bb0`, and the Pi runs its Linux sabotages and the draw measurement
+there.
+
 ## 2026-11-09..10: Stratum round 19: clean by the bar, and four P3s fixed anyway
 
 **The Pi at round 18's close** (`0e03d3b`): warnings-as-errors build clean,
