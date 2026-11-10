@@ -22,6 +22,64 @@ needed the operator.
 
 
 ---
+## 2026-11-10 (corona, 01:55Z-02:25Z): round 5's fixes -- owed frees, a stall count per request, a shot bound to its connection
+
+**Run:** autonomous, after a self-compaction at the 400k line (01:48Z). Trusted
+branch `corona/trusted`; Opus 5.5 throughout. Main held the mac for its Stratum
+batch from 01:40Z; I queued at 01:50Z and wrote the fixes while waiting.
+
+**What I set out to do.** Fix vote 81 audit round 5 (0 P0, 0 P1, 3 P2, 3 P3 on
+aa91abb0c + 1f4e8e72d) as planned in the closed list, then run round 6.
+
+**F2, and where the stall sample has to sit.** The plan was `Stats.stalls_begun`,
+sampled by Lictor's serve loop before each request, so tapestryd reads a failed
+create on the reply's own span as Lictor's `left_nothing` does. Checking the
+plan against F3 turned up a constraint: stalls begin only in synchronous
+waits (`wait_sync_done`, gpu.rs:1755/1807/1830), and F3's planned repeat of
+owed frees was to live in `reap()` -- which also ends every `execute`. A stall
+in that trailing reap would land between Lictor's in-command sample and the
+reply, and tapestryd would owe a destroy for an id Lictor had released: F2
+again, by a new route. So the repeat got its own pass at the loop's top
+(`Device::pay_owed_frees`, NORMAL phase only), and the trailing reap still
+issues no synchronous command (`poll_completions`, `cursor_settle` read).
+
+**F3, read against QEMU.** QEMU v10.0 `virgl_cmd_resource_unref` (fetched
+source) has two errors: INVALID_RESOURCE_ID for an id not in its list, and
+UNSPEC when a mapped blob's finish-unmap fails -- after `res->mr` is already
+NULL, so a repeat runs to completion. And `virgl_cmd_resource_unmap_blob` on a
+NULL `mr` answers OK. So a repeat is safe and convergent: INVALID reads as
+gone (for first frees too, which also frees a stalled create's id when
+tapestryd's undo unrefs it), UNSPEC means retry, and three answered refusals
+give up with everything kept. The owed state lives in the Gpu layer, where
+`drain_condemned`, `drop_host3d_ring` and both mint unwinds reach it; the
+journal already finishes Device's ledger entry. Two holes found while
+writing it: the repeat must wait on the same retirement hold as the first try
+(`pay_owed_frees` takes the ledger's holds relation), and a mint that a stall
+met kept its reservation forever even once its owed free was paid
+(`Device::unreserve` now retires an owed id whichever way the create went).
+Only frees made while serving are owed, so bring-up probes, whose ids a
+later create could reuse, keep their leak-and-say posture.
+
+**F6 and the venus aim.** The shot is now bound to the connection that asked
+and spent at the end of its next request. Making the venus-create aim
+reachable would have needed a VENUS arm, but the readback leg's QEMU runs
+virgl without venus (the venus scenario boots its own `venus=on`), so the arm
+could only read unconstructed. Dropped the dead take site instead and stated
+the venus band unwitnessed by a leg in GPU-DESIGN 4.5.15.
+
+**The witness.** `warp-stall-free` aims a shot at the free of the caller's next
+destroyed BO; the free is the fourth command a BO retire sends, so the proxy
+sends the shot just before it. FREE passes iff frees-incurred +1, frees-paid
++1, frees-leaked +0 and the gauge back. A self-audit catch: exact deltas
+against a baseline with an older debt outstanding could read another free's
+payment as this one's, so the arm first waits for none owed. Pi mutants M13
+(no repeat), M14 (no owing), M15 (INVALID not read as gone).
+
+**Evidence.** trusted be303a897: host lictor 85, tapestryd 124; clippy builds
+clean on default features (test-mode) and lictor backend-only, no warning on a
+changed line (206 at file level, the control). Not booted. Audit round 6
+started on the uncompiled diff at 02:14Z, to overlap the wait for the mac.
+
 ## 2026-11-10 (corona, 00:40Z-01:50Z): round 4's tail, a second wedge under the first, and round 5
 
 **Run:** autonomous, after a self-compaction at the 400k line (00:38Z). Trusted
