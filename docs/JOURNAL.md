@@ -22,6 +22,162 @@ needed the operator.
 
 
 ---
+## 2026-11-10 (corona, 15:33Z-21:17Z): a full pool that ran a core, a probe that was wrong twice, and CPU time nobody was charged
+
+**Run:** autonomous on Fable 5.2; one self-compaction (17:40Z at 385k). Audit
+rounds 15 and 16 are Opus 5.5 at max effort on Fable's work. Trusted branch
+`corona/trusted`, `c4cc0dbbd` -> `ba81ee862`. The mac was held 15:33Z-17:44Z and 19:59Z-21:17Z;
+the Pi was not used.
+
+**What this was.** Round 14 closed with one finding left for its own chunk
+(F5): corvus and netd asked their listener for readiness on every pass of
+their poll loop and accepted only when the table had room. The kernel's
+listener poll is level-triggered on a non-empty backlog
+(`kernel/devsrv.c:1577`), so at a full table one waiting connect made every
+poll return at once, and the server ran a core until a slot freed. The
+connector gives up after 5 s; its backlog entry does not go with it.
+
+**The fix (`fcfc88d60`).** Both servers keep the listener at its index and ask
+it nothing while full (`events: if room { T_POLLIN } else { 0 }`). It rests on
+three kernel properties, each read and then held by a test
+(`poll.devsrv_listener_unasked_parks`): the listener's poll masks its answer
+by what was asked but registers the waiter regardless; a wake that finds
+nothing asked about sleeps again (`poll_total_resleeps()` counts it); and a
+dying service drains its backlog before its pollers wake, so the hang-up still
+arrives. Dropping the listener from the set was the other shape and was
+rejected: corvus addresses its poll slots by fixed index.
+
+**A device witness, wrong twice before it ran once.** A kernel test holds the
+premise, not the servers, so joey got a boot rung, `/bin/srvfull-probe`: fill
+the real pool, leave one connect waiting, and read the server's own CPU time
+across a window. The first boot failed with `FAIL corvus CONNECT -- the
+probe's own connect failed (rc -2)`: I had put the rung in the net ladder, and
+corvus comes up after the pivot. Moved behind `do_login_e2e()`, the second
+boot failed with `FAIL netd SPAWN`: libthyla-rs's `Command` hands down fds
+0..2, and a probe spawned by joey has none. `TSpawnArgs` with an explicit fd
+list fixed it. Neither was a defect in the system; both were mine, and both
+were found by running the thing rather than reading it.
+
+**Both ways, round one (16:37Z-17:14Z, TCG, `tools/test.sh`).** corvus asking
+always: `FAIL corvus SPIN ... 401385 us of CPU in 401 ms`, netd OK. netd
+asking always: corvus OK, `FAIL netd SPIN ... 401475 us ... in 400 ms`. corvus
+never asking again once it had been full: `FAIL corvus REARM`. The kernel mask
+removed: the kernel test red at "unasked, the waiting connect is not an
+event". Unmutated: green.
+
+**The wrong hypothesis.** Auditing the probe myself I asked whether the CPU
+reading could miss a spin, and read `Thread.run_ns` as folded only at
+switch-out. I wrote down that an EL0 spinner with no runnable peer is never
+charged. Round 15 refuted the case: `sched()` picks before it requeues prev,
+so a slice expiry dispatches the idle thread and folds the slice; the mutant
+runs above had already shown 100% charged. The gap is real but elsewhere: a
+loop inside a syscall body is never preempted (`preempt_check_irq` returns on
+`in_syscall`), so it is never switched out and never charged. The fix
+(`2300ad3f7`) folds the running thread's slice in `sched_tick` and moves the
+stamp with it. Its test (`proc.cpu_ns_running_thread`) was red on the unfixed
+kernel at 17:24Z ("a thread that kept its CPU for 3 ms was charged at least 1
+ms of it") and green at 17:35Z.
+
+**Round 15 (Opus 5.5, 0 P0 + 0 P1 + 1 P2 + 4 P3; `6c713df5b`).** The P2: the
+probe paged through `/ctl/procs`, and the kernel renders that table afresh on
+every read at an offset, so two reads are of two tables. The P3s: a timed
+settle that could go red on a slow boot; the CPU reading blind to an
+in-kernel spin (the paragraph above); an assertion that could not fail; four
+wrong sentences. The probe was rewritten: one read per kernel file, the
+holder reports through a pipe, and the "it is waiting now" inference is
+checked afterwards against the two instants the holder reports -- the attempt
+counts only if the waiting connect began before the first reading and
+returned after the probe began to free its slot.
+
+**The Pi went off-limits (17:41Z).** The operator broadcast that every agent
+vacate the Pi and not use it until told. I had a 32-image bake of
+`c4cc0dbbd` for the Pi running under the mac lease, with main (2.4 h) and
+aux (2.0 h) queued behind it. Images with no consumer do not justify the
+lease: I stopped the bake after M17 (P, MR, M1..M17 kept; M18..M30 and S
+unbaked) and the round-two mutant run five minutes in, restored both trees,
+and released the mac at 17:44Z. My first kill killed nothing: zsh does not
+word-split an unquoted variable, so `kill $ALL` was one bad argument with its
+error sent to /dev/null, and the bake baked M17 while I believed it dead.
+`kill -0` afterwards is what showed it.
+
+**Round 16 (Opus 5.5, 0 P0 + 0 P1 + 3 P2 + 5 P3; `ba81ee862`).** The round
+re-derived the fold and found it sound: one writer at a time, no window
+between a switch's fold and its stamp, nothing that depends on `run_ns`
+moving only at a switch. What it found was around it.
+
+- The test I had written for the fold compared clock readings with constants
+  ("no more than it ran": spin plus 1 ms). A window the virtual CPU is not run
+  through overshoots that, and a failed kernel test ends the boot. It now
+  counts its window in ticks charged to the thread -- its slice counts them
+  down -- and asserts relations between values read in one masked section:
+  something was charged, and what was charged is exactly how far the stamp
+  moved. The second is the fold's whole contract in one line, and it is what
+  the first version of the test should have asserted.
+- The reason I had written for the fold, in the code, the design doc and the
+  test header, was the case round 15 had already refuted (a spinner whose
+  `sched()` "finds no peer"). I had corrected the commit message and the
+  memory and left the three places a reader actually meets it.
+- ARCH 25.4's scheduler row, the authoritative prosecution copy, named the
+  switch boundary as the only writer of `run_ns`. It now names the tick. I
+  made that edit without a signoff, as an as-built record under the
+  operator-away grant, and it is listed for ratification.
+- The probe had two ends that blamed the server for the holder's own timing.
+  A holder that stalls between connects looks like a wait; the probe frees
+  its slot, the holder wakes, fills the pool, and its next connect is refused
+  at a pool nobody will free -- verdict `REARM`, terminal. And a waiting
+  connect served a moment before the probe had counted out its quiet read as
+  the holder ending early. What the holder wrote after the quiet tells a wait
+  from a stall, so both are retaken now.
+- `/ctl/procs` is cut by the kernel to the rows that fit 4096 bytes, and the
+  read returns fewer bytes with no sign of it, so the guard round 15 had me
+  add ("a full buffer is unreadable") could never fire. The probe now refuses
+  a table that ends within a row of the bound. The kernel's silent cut is a
+  defect of its own -- `ps` on a box with more than about sixty processes
+  loses rows -- and is queued, undesigned.
+- Outside the two commits, the round found that a kernel thread freed by its
+  joiner took its time out of its Proc's total, so the kernel Proc's `cpu_ns`
+  went backwards at every such free. Fixed, with a test.
+
+One finding was mine, made while the round ran: the fold moves the switch-in
+stamp at every tick, and a test helper (`test_caught_settle`) read a moved
+stamp as "the thread ran again". The round read the same helper and judged
+it still correct, because the stamp is taken while the thread sleeps. Both
+readings hold; the helper now compares the dispatch count, which cannot be
+moved by anything but a dispatch.
+
+**Both ways, round two (20:13Z-21:16Z, TCG, `tools/test.sh`, on `ba81ee862`).**
+Eight mutants, each red where it should be, and the unmutated tree green
+after them:
+
+- corvus asking always: `FAIL corvus SPIN ... 400048 us of CPU in 400 ms`,
+  netd OK. netd asking always: corvus OK, `FAIL netd SPIN ... 400963 us`.
+- corvus never asking again once full: `FAIL corvus REARM`, netd OK.
+- The kernel's mask removed: `poll.devsrv_listener_unasked_parks` red.
+- The tick fold disabled: `proc.cpu_ns_running_thread` red at "a thread that
+  kept its CPU across three ticks was charged".
+- The fold kept but the stamp left where it was:
+  the same test red at "what it was charged is exactly how far the stamp
+  moved".
+- The joiner's fold removed: `proc.cpu_ns_survives_thread_free` red.
+- The holder made to stall 3 s between connects: all three attempts "not
+  judged ... the holder completed 5 more connects after the quiet", then
+  `FAIL corvus UNCONSTRUCTED`. Before this round that boot said `REARM` and
+  blamed corvus.
+
+The pre-commit boot of the same tree (20:12Z) was green with both servers
+judged on the first attempt at 0 us of CPU in 400 ms. aux ran a two-core host
+build under my hold for part of the run, by request; nothing in these
+verdicts is a wall-clock reading.
+
+
+**Open, owned.** The Pi evidence for vote 81 (the 34-leg spec) and a device
+boot of the three commits above wait on the operator lifting the Pi. The
+round-two both-ways run waits on the mac queue. The pools themselves are
+first-come with no per-principal bound, and a 9P-mode connect is admitted for
+any Proc that can see /srv (`devsrv_srv_connect_authorized`): one client can
+hold every corvus slot and deny login. That is a design question with a note
+drafted (`design_pool_budgets.md`), not yet asked.
+
 ## 2026-11-10 (corona, 09:33Z-15:33Z): P on the Pi, four reds in a row, four different causes
 
 **Run:** autonomous; two self-compactions (09:37Z at the 400k line, 11:19Z at
