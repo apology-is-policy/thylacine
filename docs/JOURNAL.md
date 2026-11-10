@@ -22,6 +22,141 @@ needed the operator.
 
 
 ---
+## 2026-11-10 (corona, 06:13Z-08:24Z): rounds 10-11, one flag for the whole debt, a context with two debts, and the barrier's own witness
+
+**Run:** autonomous; self-compactions at the 400k line (06:50Z, 07:50Z).
+Trusted branch `corona/trusted`; Opus 5.5 throughout. The mac was held
+07:12Z-07:13Z and 08:20Z-08:22Z for host tests and clippy.
+
+**Round 10** (Opus 5.5 on Opus 5.5, MODEL ok) on 742206090: 0 P0, 1 P1, 0 P2,
+4 P3, no soundness defect. The P1 was against my round-9 fix again, and it was
+right: `Gpu::owed_stood_down` was one flag for the whole debt, so a stall the
+pass's repeat of ANY free met emptied `barrier_ids` for every free. Owner D,
+kept GPU-bound, holds its own free F1; the pass repeats another client's free
+F2, which queues behind D's work and stalls; the pass stands down and the
+barrier empties, so D's parked chains publish at the revival and D refills the
+queue for the window; at its end F1 parks again and F2 stalls again. Round 9's
+cycle with the pass's own repeat as the slow command. The bound my round-9
+commit claimed was vacuous, since every revival in that cycle follows a pass
+stall. Reading it back, my round-9 argument had been about which stall stands
+the pass down, and never asked which free the barrier stands down for: the two
+were one flag only because I wrote them as one.
+
+The auditor also caught two false sentences of mine. "The pass sends first,
+into a queue the stall emptied": the revival's pump publishes parked chains no
+barrier holds (a readback's run) before the pass sends. And the HOST3D ring
+paragraph's "the venus stream is decoded at submit": commands the ring carries
+are decoded later by the renderer's ring thread; they miss because the free
+empties the context's resource table, not because nothing reads them later.
+Its F3 and F6 it withdrew itself after re-deriving the serve order (reap, seat
+step, pay, requests: no natural stall can start between the client's free and
+the pass's repeat in the leg). I applied both anyway: they cost a loop and a
+counter, and the counter is what the new arms time their checks on.
+
+**The fix** (4dd0b5888): the two halves apart. The pass still stands down
+after a stall any of its commands met, so that window goes to the requests
+(round 8's twin stays closed). A free's barrier stands down only after a stall
+its own command met (`OwedFree::stood_down`, set beside the pass's flag; the
+pure `gpu_api::barrier_ids`, host-tested). A stall at F2 lowers only F2's
+barrier; D's chains stay parked behind F1, drain, and F1 is repaid at the
+window's end. Thinking through what is left: a second context of D's that never
+holds F1 can still make every repeat of F1 stall, but then it stalls everyone's
+synchronous commands, which is the debt's accepted bound (r8 F4), not a cycle
+of the barrier's making.
+
+**Witnesses.** The barrier's half of the stand-down had none (F7). `FreesOwed`
+now counts the pass's stand-downs (`frees-stood-down`, in its own statement so
+M22's anchor leaves it). BUSY's attempt became `rb_busy_attempt(k, Busy)` with
+two new shapes, each needing the vindicated ctx's next chain parked behind its
+deferred free first (read off the warp ctl's `fenced-parked ... ctx=` rows; the
+ctx's own `wctx` row proves the read reached them):
+- APART: another connection's BO free meets a `warp-stall-free` shot and the
+  pass's repeat of it a `stall-repay` shot; once that free is paid a window
+  later, the chain must still be parked. The defer is armed a second time for
+  it, its clock read before the write, and the chain is looked at inside that
+  arm. M25 (the barrier follows the pass's stand-down, round 10's code) reds it.
+- LIFT: `stall-repay` armed on the free's own BO before its taken destroy (the
+  BO's ctl is gone after); with the defer lifted, the free's own repeat meets
+  the shot and the chain must reach the device in that window while the free
+  stays unpaid, read again past the window. M26 (no free's barrier stands down)
+  reds it: there the chain goes only once the free is paid, so "on the device"
+  alone would have passed it, and the unpaid read is what tells the two apart.
+I re-derived APART and LIFT for all 26 mutants before writing a line of the
+arms, which settled two details: LIFT's no-stall case had to be split into
+"the shot had gone" (unconstructed) and "the chain went to the device with no
+stand-down" (FAIL, M21), and APART needed the other free's incurred count, or
+M14 (a stall-met free never owed) would have read as unconstructed.
+
+**Slips.** I stamped UPDATE 211 at 07:17Z with the `date -u` in the same
+command as the write, so the stamp was written before it was measured; the
+output said 07:16Z and I corrected it. The lesson stands as written: measure
+in its own call first.
+
+**Evidence.** lictor host 101 (the new barrier test red under M26's sabotage of
+`gpu_api::barrier_ids`, the only test that catches it), tapestryd 124, clippy
+clean on every changed line (175 at file level, the control). 28 bake anchors
+count once. Not booted.
+
+**Round 11** (Opus 5.5 on Opus 5.5, MODEL ok) on 4dd0b5888: 0 P0, 0 P1, 1 P2,
+3 P3, no soundness defect. The P2 was against round 10's fix, a third time
+running against the fix before it. The barrier parks by context: a stream
+parks if its context holds any listed free. Round 10 took the standing-down
+free out of the list and left every other, so a context holding two owed
+frees stayed listed through the other one: F1 stands down, D is still listed
+through F3, the next pass stalls at F3 and puts F1 back, and the two stand
+down in turn for as long as the load lasts. Two destroys under the load make
+that state. My round-10 text said "the chains held back for that free go",
+which is true only of a context holding one; I had reasoned per free and the
+mechanism releases per context. The fix keeps both units where they belong:
+a free stands down, and every context holding a standing-down free goes
+(`OwedReach::of` takes them out of the list in a statement of its own). Round
+10's F1 stays closed by an argument I checked in the code rather than the
+comment: a free is tried only while no chain on the device can reach it, so
+a context is released only by a stall met at a free it holds while none of
+its chains was on the device.
+
+The addendum was the harder half. Under the load the pass tries one free a
+window, so the order decides who goes, and in rotation another client could
+owe hundreds of cheap frees on an idle context ahead of D's one. I rejected
+two shapes before writing: releasing D at any pass stall while it is parked
+is round 10's F1 again, and preferring frees with parked holders without
+taking turns lets a client with parked contexts of its own dilute D the same
+way. What landed: each pass first tries one free a parked chain waits on,
+taking the contexts with parked chains in turn, then the rest in rotation
+(`gpu_api::OwedPass`), so D waits once per context with a parked chain, and
+the seam's slots bound those. The witness problem took longer than the code.
+I tried to build a leg where rotation and the turn pick different frees and
+could not: a free a stall met goes to the back of the queue, so rotation
+reaches D's free first anyway, and keeping another client's free owed needs
+either the defer (one context at a time) or a held chain that the abandon
+would poison. So the planner drives the pass whole (the pass has no other
+way to reach a free), its order is host-tested, the pass counts the turns
+(`frees-parked-first`), and LIFT requires its stalled repeat to have been the
+parked context's turn, which reds M29 (the pass given no parked chains).
+That no leg shows the turn serving one context among several is in
+GPU-DESIGN.
+
+F3 asked for the end of a window: LIFT now takes two frees on one context,
+and the context's next chain, sent after the window, must park (M28, the
+barrier reading the engine as refusing, reds it; M27, no holder release,
+reds the window itself). F2 made a stall the pass did not meet
+unconstructed. F4, pre-existing: a completed context destroy left the
+births of blobs minted under it, so a context later given the same id held
+the old occupant's debt. I grepped every use of `born_in` before clearing
+it at the destroy: it feeds only the retirement holds and the reach
+(device.rs:208-264, 432), never admission.
+
+**Slips.** The first draft built the planner before the pass's gate, which
+would have scanned the ledger once per parked context on every serve pass of
+a stand-down, debt or none; it is now built only once the gate has passed
+and something is owed.
+
+**Evidence.** e1fa9203f: lictor host 106, each of the five new tests red
+under its own sabotage of the code it covers and green once restored;
+tapestryd 124; clippy clean on every changed line (175 at file level, the
+control); 31 bake anchors count once. Not booted. Round 12 started at
+08:23Z.
+
 ## 2026-11-10 (corona, 03:20Z-06:13Z): rounds 7-9, a debt a busy context never let be paid, a barrier, and a gate that had no bound
 
 **Run:** autonomous; a self-compaction at the 400k line (03:55Z). Trusted
