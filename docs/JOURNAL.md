@@ -22,6 +22,78 @@ needed the operator.
 
 
 ---
+## 2026-11-10 (corona, 00:40Z-01:50Z): round 4's tail, a second wedge under the first, and round 5
+
+**Run:** autonomous, after a self-compaction at the 400k line (00:38Z). Trusted
+branch `corona/trusted`; Opus 5.5 throughout.
+
+**What I set out to do.** Close round 4's open items on vote 81 before round 5:
+the guest witness for r4 F1 (a stalled warp ctx create wedging a slot), the
+vindication-arm follow-up, and the P3s F3-F6.
+
+**The lever.** The only stall shots Lictor had were armed by `TestArmLatch`,
+which also arms the seat, intake and latch shots -- no clean lever. Added
+`Request::TestStallShot` (opcode 70) and, in tapestryd, a test-mode warp ctl
+verb that aims it at the caller's own next device-context create. A stall is
+engine-wide, so #178's rule (a shipped lever acts only on the caller's ctx)
+cannot hold literally; the lever is bounded in count instead (8 per boot, one
+connection at a time), so spending it denies only the lever.
+
+**The plan that was wrong: r4 F4 by (dev, pub).** Round 4 suggested keying
+Lictor's released-stream record on the device context as well as the pub. Writing
+it showed why not: a seam ctx's chains ride two device contexts, GL (slot+1) and
+venus (0x200+slot). A dev-keyed hold lets a venus chain run past a released GL
+chain. Closed it at the seam instead: tapestryd never reissues a pub a slot still
+carries (live, condemned, or owing a destroy), and a slot owing its venus destroy
+is not reused (`warp_ids::next_ctx_pub`, host-tested).
+
+**The second wedge.** Reading the vindication arm for the follow-up turned up a
+larger hole under the first: a destroy a stall MET was final. Lictor's
+`CtxDestroy` retires before the device answers and kept an unknown outcome
+retiring, so a resend answered Busy; tapestryd called it Refused; the
+vindication arm's refusals waited for a vindication that never comes. Eight slots,
+and a sync step stalls at SUBMIT_DEADLINE_MS behind another client's deep queue
+(the C6-RB DEADLINE arm builds exactly that): eight unlucky destroys and no GL for
+the boot. Pre-existing, owned (OPEN-BUGS 01:01Z, P2). The fix rests on one host
+fact, so I read it rather than recalled it: QEMU v10.0's
+`virgl_cmd_context_destroy` has no error path and virglrenderer 1.1.0's
+`virgl_context_remove` is a hash-table remove, so repeating a destroy that ran is
+harmless (the Pi runs QEMU 10.0.11, libvirglrenderer1 1.1.0). Lictor now
+un-retires on any failure but a dead engine; tapestryd owes every failure
+`failure_cause` calls a stall; the vindication arm joins the owed path.
+
+**A witness that would have lied.** The first CREATE arm judged the gauges
+`ctx-owed` / `slots-condemned` (+1, then back). But Lictor revives the engine
+inside the very reply that reports the stall, and tapestryd's fence pump runs
+`warp_destroy_owed` every serve pass -- so the owed destroy can finish before the
+client's next read, and a correct build reads +0 and FAILS. Caught reading the
+serve loop before anything booted. The arms now judge monotone counters
+(`owed-incurred`, `owed-ran`, `destroy-failed`, `gpu-stalls`) -- the M-PIN lesson
+"a gauge reading zero is satisfied by 'it never started'" in its mirror form: a
+gauge back at zero is satisfied by "it already finished".
+
+**Landed:** trusted 1f4e8e72d (host lictor 84/84, tapestryd 124/124; clippy clean
+on changed lines; NOT booted). Arms CREATE and DESTROY; ABANDON's after-submit
+S<n>R<n> (r4 F3); COMPOSE_PROBE_CTX const assert (r4 F6); docs (r4 F5). Pi
+mutants M9-M12 added to q-v81-bake.sh (anchors counted once each).
+
+**Round 5** (Opus on Opus, read-only, every finding sent as found; MODEL ok):
+0 P0, 0 P1, 3 P2, 3 P3. F1 (the M10-M12 Pi specs omitted CLEAN=FAIL, so no build
+could read DISCRIMINATED) converged with my own self-audit an hour earlier and is
+fixed in the spec list. F2: tapestryd judges a failed create against its own stall
+count, which is one reply stale against the sample Lictor decides by; a stall from
+the trusted seat in between makes tapestryd owe a destroy for an id Lictor already
+freed, and that destroy's "Missing" then condemns the slot for good. F3,
+pre-existing: a stall-met ResourceUnref leaves its ledger entry retiring forever
+(4096 entries box-wide) -- the CtxDestroy wedge's sibling, enqueued. F4-F6:
+doc truth, a dead binding kept alive only for a mutant, and a stall shot not bound
+to the command it was aimed at. Fixes are planned (memory
+audit_vote81_closed_list.md) and round 6 follows them.
+
+**Also this run:** stretch 2's follow-up finished at 01:39Z -- m1c2 6/6 and the
+remaining m1c rows 10/10 DISCRIMINATED, rebuilds byte-identical; with the earlier
+16, every MM-1c sabotage row is discriminated. The mac went back at once.
+
 ## 2026-11-09/10 (corona, 23:25Z-00:40Z): rounds 3 and 4 on vote 81, and a pre-existing P1 they turned up
 
 **Round 3 found that the latch lived in the wrong process.** Round 3 (Opus 5.5 on Opus 5.5, every finding sent as confirmed) found F1 [P2]: tapestryd's `released` latch takes effect only when its pump takes the released tag, but Lictor releases a poisoned context's parked chains in the reap that trails any request, including `TakeCompletions` after its tags are serialized. In that pass tapestryd admits the context's next submit from its older view, and Lictor, with nothing of the context parked any more, published it. That submit's completion, plus the abandoned chain's vindication, carried the dense count to the released readback's fence, so `warp_fence_wait` returned success over bytes never written. The in-tree Mesa winsys cannot produce the interleaving (it waits on a readback under its mutex); a raw-seam client can (/srv/warp is 0666). Fixed at the source in e4a8af712: `gpu_api::Released` records a released client chain's context, and every later chain of it parks and is released. The guest cannot open the window on demand (tapestryd reads a connection once per pass, and the synchronous `warp-abandon`'s release is always pumped before the client's next message), so the witness is a host test, red with either check or the record removed. I first considered freezing tapestryd's count at the latch and rejected it: it would drop counts of chains that legitimately ran, and it leaves the late submit running after a readback that never ran.
