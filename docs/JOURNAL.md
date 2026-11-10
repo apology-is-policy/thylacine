@@ -22,6 +22,91 @@ needed the operator.
 
 
 ---
+## 2026-11-10: Stratum round 27: eight P3s on the new listener, and what fixing them turned up (written, not yet committed)
+
+**State when this was written (21:25Z).** The fixes are in the private
+Stratum clone's working tree on `74080a5`, uncommitted, saved as
+`scratch-keep/r27-wip.patch` (1598 lines). The batch that must run before the
+commit (129 sabotages, the whole ctest suite, the keys suite) needs the Mac
+lease, which is queued behind a guest agent's quiet-timing run; nothing of
+mine runs meanwhile. So this entry records the reasoning while it is fresh;
+the figures come with the commit.
+
+**The reviewer.** Round 27 ran on Opus 5.5 at max effort over `fe004b1` and
+the listener fix `74080a5`, both mine (Fable): 0 P0 + 0 P1 + 0 P2 + 8 P3,
+MODEL(start) and MODEL(end) the same. It found round 26's mkfs fix sound on
+every route. I checked all eight against the code; all hold.
+
+**What it found, and the fix for each.**
+- F1. The listener gave its socket its path by a link and fell back to a
+  rename on EPERM. I measured the reviewer's claim with `sandbox-exec`: under
+  a profile that denies links, the link onto a TAKEN name says EPERM, before
+  the name is looked at, so my fallback replaced a live name. An exclusive
+  rename says EEXIST there. New `stm_take_name`: exclusive rename first, a
+  link second, a look and a plain rename last. mkfs uses it for the key too.
+- F2. stratumd showed its FS socket's path before its `/ctl/` socket
+  existed, and everything that waits for it waits for the FS path alone. The
+  listener is now two halves (stage: bind, chmod, listen under another name;
+  publish: take the path), and stratumd publishes last.
+- F7. Every listener took any socket at its path for a dead daemon's and
+  removed it, so a second daemon on a live path stole the first one's name
+  and left it serving nobody; janus removed a plain file too. One rule now:
+  a file refuses, a socket a process still holds refuses, a dead one goes.
+- F3 to F6 and F8 are a leaked test daemon, words, help texts, failure
+  messages (the manager said only "socket never appeared", after five
+  seconds), and evidence that had been in no kept file.
+
+**My first fix for F7 was wrong, and nobody but the self-audit would have
+said so soon.** To tell a live socket from a dead one I dialed it, a stream
+dial like any client's. Re-reading stratumd's options I saw what that is to
+the daemon: a connection. A `--single-session` proxy would take the probe for
+its one session and exit, so starting a second proxy by mistake would have
+killed the first and then refused itself. And on macOS a daemon whose accept
+queue is full refuses a dial exactly as a dead socket does. I measured the
+alternative before writing it (`scratchpad/hunt/probe.py`): a connect() of
+the DATAGRAM kind to a stream socket's path answers EPROTOTYPE while any
+process holds the socket (listening, queue full, bound and not yet
+listening) and ECONNREFUSED once nobody does, and the listener sees nothing.
+That is the look now. On Linux I have only my reading of the kernel's
+`unix_find_bsd`, from memory; it is unmeasured there.
+
+**Three more, found walking the interleavings by hand.**
+- Every daemon ended with close(socket), then unlink(path). A daemon starting
+  between the two took the path and then lost it to that unlink. As old as
+  the daemons; the new rule only made it visible. The path now goes before
+  the close (two calls, `retire` and `closed`, so that Thylacine, where the
+  path is the posted service, keeps its old order untouched).
+- A look that finds the path gone between its lstat and its dial returned
+  ENOENT as an error. It is "nothing there".
+- Two daemons started at once: the loser's publish said "a file is at the
+  path". It says a daemon is there when what took the path is a socket.
+
+**Left open on purpose, and written into T0.81.** The look and the removal
+of a dead socket are two steps. Two daemons started in the same instant on a
+path where a dead socket lies can still end with one holding the other's
+fresh name, which is what ANY second start did before this round. Closing it
+needs a lock file beside every socket or an atomic swap with its own
+fallbacks; I judged both out of proportion to a double start over a crashed
+daemon's leftovers, and said so in the plan rather than leave it unsaid.
+
+**Linux, without a Linux machine.** The Pi is closed to agents by the
+operator's broadcast. I found a cross gcc with a glibc sysroot on the Mac
+(`aarch64-linux-gnu-cc` 13.3) and compiled the changed files with the
+build's own warning flags: `takename.c`'s Linux arm, never compiled before,
+compiles clean and does call `syscall` for renameat2. That is a compile, not
+a run: whether Linux answers as I read it is still owed, and the Stratum
+push still waits on it. The cross gcc also flagged `strncpy` into a socket
+address in two test files at -O2 (an older line and my new ones); I replaced
+them with a bounded copy, but I have NOT yet checked whether CI's own
+configuration (with _FORTIFY_SOURCE) flags the old line too. If it does,
+CI's gcc job was already red before this arc; the batch script now runs that
+check and records the answer.
+
+**What the operator will be asked.** A second daemon on a live socket path
+is now refused where it used to take the name; a socket path must leave room
+for a dot and the pid. Both narrow documented behaviour and go into the one
+question at the end, with how to get a Linux run.
+
 ## 2026-11-10: Stratum round 26: a chain of links longer than mkfs reads, and a socket seen before it could be dialed
 
 **The reviewer.** Round 26 ran on Opus 5.5 at max effort over `34cb3ce`,
