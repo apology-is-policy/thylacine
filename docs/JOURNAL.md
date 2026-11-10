@@ -22,6 +22,69 @@ needed the operator.
 
 
 ---
+## 2026-11-10: Stratum round 24: a key file another user leaves, and a regression of my own in the wizard
+
+**Round 24** (over `6458b61`) came back 0 P0 + 0 P1 + 2 P2 + 7 P3.
+- F1: with no passphrase, mkfs used whatever key file sat at the key's name,
+  whoever owned it. Another user needs no link to hand over a key: a plain
+  file is enough, and the wizard takes that route silently when "Use
+  passphrase" is off. mkfs now uses an existing key as it is only when it is
+  the user's alone (a regular file the user owns, no group or other bits),
+  the rule the corvus token already keeps. It asks at the claim and again at
+  the use, and `--force` uses any. This narrows the documented "If file
+  exists, it's used as-is"; it goes in the one question at the arc's end.
+- F2: round 23's claim-time link check had no test of its own, since the
+  smoke check's planted link dangled and the creation-time check refused it
+  too. The smoke check now links, as another user, to a key of the user's
+  own. On the Pi that is red without the check (r24-2a).
+- The P3s: `--force`'s wider meaning in usage(); lifeline through `tell`; a
+  broken pipe on the passphrase write no longer hides mkfs's reason
+  (`hand_over`); T5.19 measured; add_to_recents keeps none on a failed
+  canonicalize; no root clause on Thylacine, where uid 0 is the invalid
+  principal; round 23's Pi-only evidence kept, and the Pi harness now skips a
+  sabotage whose C build fails instead of reading it as green.
+
+**My regression, caught before the commit.** The first wizard fix refused
+any link at the key's name, `symlink_metadata`. That also refused a link of
+the user's own to where the key should go: the supported feature, and the
+same mistake as round 23's first ADJ fix, now twice. The self-audit found it
+while giving the landing screen's New the same check. The rule is now:
+anything at the volume's name, or a key at the key's name that resolves, is
+taken; a link to nothing is mkfs's to judge. New wizard and landing cases
+pin both sides: the own-link case is red on my first fix and green on
+`6458b61`. Two smaller slips in the same patch: `hand_over` sat between
+`wipe_string` and its doc comment (round 23's F6 class), and the stratumd
+passphrase writes still treated a broken pipe as fatal.
+
+**The harness gaps this round closed.** The dry run never compiled a C
+sabotage (`cargo check` does not), which is how round 23's `-Werror` failure
+reached a real run. It now compiles each with the build's own command; the
+control is a clean file at rc 0 and an injected unused variable failing.
+The smoke check probed `sudo -n` on every run, which logs an incident where
+the user is not in sudoers; it now asks only under `STRATUM_TEST_SUDO=1`
+(a stand-in sudo saw 0 calls unset and 1 set). The batch also turned up
+r22-1g green: F7 made the recent list keep nothing for a path that names
+nothing, which was exactly what the leg typed. The leg now types a name that
+leads to a volume, and r22-1g is red again.
+
+**Linux pty figure.** A pty with no reader takes 11776 bytes at once on
+Linux (1022 on macOS), and 13824 more after a discard; a second discard
+leaves 0. T5.19 now says so.
+
+**Close** committed as tidy-mgr `7e66b08` (bundled, not pushed): 0 P0 + 0 P1
++ 2 P2 + 11 P3, the four self-audit items counted. Mac: dist 0 warnings,
+cargo 175 + 2 + 33, keys PASS 283 ok, smoke 59 ok. 92 of 100 sabotages were
+red, with r22-1g red on its rerun. The seven greens left:
+- r24-1d, the use-time recheck, which only a key planted between the claim
+  and the use reaches;
+- two whose check needs a second user (red on the Pi);
+- one that runs only on Linux;
+- the three explained in earlier rounds.
+
+Pi: everything green on the fixed tree, the old sources red on the new
+cases, nine sabotages red. Round 25 is reviewing `7e66b08`.
+
+---
 ## 2026-11-10: Stratum round 23: mkfs's words, a quit key in a paste, and another user's key link
 
 **The Pi at round 22's close** (`652d2b6`): warnings-as-errors build clean,
