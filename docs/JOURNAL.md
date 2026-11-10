@@ -22,6 +22,143 @@ needed the operator.
 
 
 ---
+## 2026-11-10 (corona, 03:20Z-06:13Z): rounds 7-9, a debt a busy context never let be paid, a barrier, and a gate that had no bound
+
+**Run:** autonomous; a self-compaction at the 400k line (03:55Z). Trusted
+branch `corona/trusted`; Opus 5.5 throughout. The mac was held 04:24Z-04:26Z
+for host tests and clippy.
+
+**Round 7** (Opus 5.5 on Opus 5.5, MODEL ok) on ae4c238f3: 0 P0, 1 P1, 0 P2,
+0 P3. The P1 re-prosecuted my round-6 disposition and found it incomplete.
+After the vindication the context is live again, and the `CtxDetachResource`
+tapestryd sent while it was poisoned was refused, so the ledger still linked
+the context to the taken free's resource. A stream reaches what its context
+holds (`ChainReach::reaches` asks `holds`), so every new chain of that context
+reached the free, and the pass's `retirement_hold` said Parks for as long as one
+was on the device. A client that never let its queue drain held the free off
+for good, after tapestryd had already uncharged it: round 6's F1 again, behind
+one more condition. I checked it in the code before planning. The shortcut,
+having the pass ignore those chains, is unsound: until the detach runs, a new
+chain can name the resource.
+
+**The barrier.** A chain that can reach an owed free now parks, as a readback
+does, with its context's later chains behind it, until the free is paid
+(`gpu_api::OwedReach`, an argument to `must_park` and `unpark_plan`, built by
+`Device::refresh_owed_reach` before every completion pump). The pass's hold
+leaves parked chains out (`Gpu::owed_free_hold`); counting them would have the
+parked chain and the free wait on each other. Two refinements came while
+writing it, not from the plan. First, only frees no poisoned chain reaches
+hold chains back: such a free waits for the vindication anyway, and a chain
+parked behind it would have no abandonment clock, which is round 1's F1 class.
+Second, working out why leaving parked chains out of the pass's hold is safe,
+the argument turned out not to need the barrier to be fresh at all: a parked
+chain is not on the device, and nothing publishes while the pass runs. So the
+barrier's freshness decides only liveness, and the refresh argument shrank to
+"every change is followed by a pump".
+
+**A worry chased and closed.** Halfway through I suspected the barrier could
+park the compositor behind a client's free: the compositor's context does hold
+adopted client BOs (`comp-attach`, tapestryd server.rs:3803). But it puts
+nothing on the fenced lane. Its readback rides the client's context as a
+transfer naming the BO (`transfer_from_3d_comp`), and composition is
+synchronous. So only the owner's chains can park, and GPU-DESIGN now says so.
+
+**Witness and mutants.** The BUSY arm, named so rather than TAKEN-BUSY because
+the Pi script's `grep -F 'C6-RB TAKEN '` would have matched both, uses a new
+test lever, `warp-defer-frees` (opcode 72: the caller's own context, four arms
+a boot of 2 s each), to keep the free owed while the vindicated context's next
+chain goes in. M19 (the reach never set), M20 (the pass counts parked chains),
+M21 (the pump ignores the reach). One slip caught before any run: the judge's
+new "not judged" condition stripped its marker with `${t%~}`, which bash
+tilde-expands to the home directory, so it would never have stripped anything;
+`${t%"~"}`, checked both ways.
+
+**Evidence.** lictor host 98 (93 + 5 new), three of the new ones red with the
+barrier sabotaged in a scratch run; tapestryd 124; clippy clean on every
+changed line (206 at file level, the control). Commit 1cb522692, bundled. Not
+booted.
+
+**Round 8** (Opus 5.5 on Opus 5.5, MODEL ok) on 1cb522692: 0 P0, 0 P1, 0 P2,
+4 P3, and no soundness defect: the barrier and the pass's exclusion of parked
+chains were re-derived and held. Three P3s were doc truths: my refresh comment
+claimed every change ends in a pump (a taken free's request returns before its
+reap, and the seat's restore owes frees); GPU-DESIGN 4.5.13 still stated the
+pre-barrier park rules; and the compositor's readback does wait behind its
+client's parked chains, holding the reserved slot. The fourth (F4) was the
+substantive one: under a load that makes every synchronous command miss its
+deadline, every repeat of the free stalls, an unknown answer never counts
+toward giving up, and the barrier froze the owner's chains for as long as the
+load lasted. Its addendum showed an ordinary destroy under load produces that
+state, no poison needed. Reading the serve loop to check F4, I found its twin,
+worse and older (P2, mine, since the owed-free pass landed in be303a897): the
+loop runs reap (where a stall revives), the seat's step, the pay pass, then the
+requests, so the pass re-stalled the engine at every revival before any
+request ran (OPEN-BUGS 04:58Z). Both fixed in b9ec65365 by one gate: the pass
+and the barrier wait until the engine has run a synchronous deadline since its
+last revival (`gpu_api::owed_quiet`). I rejected the auditor's per-free
+alternative (lift the barrier until an attempt is acknowledged): with the
+owner's chains back on the device the pass's hold parks, no attempt is made,
+and the flag never clears, which is round 7's F1 again. BUSY also now requires
+the waiting chain to run after the hold lifts. Its confidence notes raised a
+pre-existing suspicion, queued unproven (OPEN-BUGS 05:01Z): a parked HOST3D
+ring is freed at reap with no chain check.
+
+**Round 9** on b9ec65365 started at 05:05Z.
+
+**The ring suspicion, read while round 9 ran.** Round 8's confidence note
+asked whether a parked HOST3D ring, freed later at a mint's reap with no
+chain check, could alias a re-minted extent. It cannot, and the reasons are
+in the code: the extent goes back to the allocator only after the unmap and
+the free are both acknowledged (`free_mapped_or_owe`; an owed free returns
+it only when paid), a client mapping or a claimed pin is excluded by the
+total refcount at retire and again at the reap, a re-mint maps a fresh blob,
+and the ledger keeps the old id named until its free is journaled. The ring
+backing is host memory, so a chain still running cannot write guest memory,
+and the venus stream is decoded at submit, so nothing later resolves the id.
+What would read a freed ring is virglrenderer's ring thread, which is the
+trusted host half (I-45), and no chain gate in lictor could cover it, since
+that thread is not a chain. Left over: GPU-DESIGN does not say that a ring's
+first free waits on client maps rather than chains, while its owed repeat
+waits on chains; one sentence, owed. The same reading turned up a witness
+defect of mine: BUSY's construction compared stall counts only from the
+destroy, so a revival just before it would drop the barrier for the quiet
+window and turn a correct build's BUSY red.
+
+**Round 9** (Opus 5.5 on Opus 5.5, MODEL ok) on b9ec65365: 0 P0, 1 P1, 0 P2,
+3 P3, no soundness defect. The P1 was against my round-8 fix, and it was right.
+The quiet gate stood the pass and its barrier down after every stall, with no
+bound. The refresh runs while the engine is still stalled, so at each revival
+the lowered barrier let the owner's held chains go to the device, and one slow
+command queued behind them stalled the engine again before the pass's next
+turn. A workload with one slow command per revival, the owner's own rendering
+included, kept every owed free unpaid and the barrier lifted for good: round
+7's harm back, behind a gate I had added to cure round 8's. My round-8 answer
+had traded one starvation for another because it keyed on the wrong event:
+any stall, rather than a stall the pass itself caused.
+
+**The fix** (742206090): the pass stands down only after a stall one of its
+own commands met, until another stall begins or the engine has run 500 ms
+since that stall revived. Any other stall leaves the pass and the barrier up,
+which is round 7's behaviour at the revival: fenced submissions are refused
+while the engine is stalled, so the held chains stay parked and the pass sends
+first into a queue the stall emptied. The bounds now hold together: the pass
+gets the first turn after every revival except those following its own stall,
+and each of those goes to the requests and the held chains. I rejected the
+auditor's "N revivals or T ms" shape because a count or a clock is something a
+workload can pace. F2 matched the BUSY defect I had queued an hour earlier,
+plus a stall after the chain goes in. F3 was doc truths, including
+`owed_ids`, now `barrier_ids`, since it answers empty while frees are owed. F4
+asked for a runtime witness of the gate; the gate is gone, so the witness is
+for the stand-down. A new lever, `stall-repay` on a BO's ctl (opcode 73, four
+shots a boot, each gone in 2 s), rides one stall shot on the pass's next repeat
+of that BO's free. The new YIELD arm passes only if the free is then paid no
+sooner than a window later. FREE must now be repaid within 300 ms, which is
+what reds the round-9 gate (M24). M22 (the pass never stands down) and M23
+(it stands down until another stall) red YIELD. lictor host 100, tapestryd
+124, clippy clean on every changed line; not booted. Round 10 was running
+at 06:13Z.
+
+---
 ## 2026-11-10 (corona, 02:25Z-03:20Z): round 6, a pre-existing P1 behind it, and frees taken as debts
 
 **Run:** autonomous; round 6 ran while I waited, then a self-compaction at the
