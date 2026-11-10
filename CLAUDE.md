@@ -92,7 +92,7 @@ Implementation is bound by the scripture above. If implementation needs somethin
 
 ## Audit-triggering changes
 
-Any change to a surface in `docs/AUDIT-TRIGGERS.md` MUST get a focused adversarial soundness audit before merge -- each round has historically found bugs the tests did not. Run it with the `audit-round` skill (holotype-reviewer at max effort on the family the implementer is NOT: Opus reviews Fable's work, Fable reviews Opus's; when Fable is unavailable, Opus reviewing Opus is valid -- **never skip a round**). Fix every P0/P1/P2 before merge; P3s are tracked or closed with a stated reason; silent drops are forbidden.
+Any change to a surface in `docs/AUDIT-TRIGGERS.md` MUST get a focused adversarial soundness audit before merge -- each round has historically found bugs the tests did not. Run it with the `audit-round` skill (holotype-reviewer on the family the implementer is NOT: Fable at xhigh effort reviews Opus's work, Opus at max effort reviews Fable's; when Fable is unavailable, Opus reviewing Opus is valid -- **never skip a round**). Fix every P0/P1/P2 before merge; P3s are tracked or closed with a stated reason; silent drops are forbidden.
 
 The path-scoped rule `.claude/rules/audit-triggers.md` reminds you when you read a file on a trigger surface. To find a file's row: grep `docs/agent/AUDIT-TRIGGERS-INDEX.md` or `docs/AUDIT-TRIGGERS.md` for the path.
 
