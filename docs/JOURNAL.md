@@ -22,6 +22,82 @@ needed the operator.
 
 
 ---
+## 2026-11-10: Stratum round 21: a regression of my own fix, and file text that reached the terminal
+
+**The Pi at round 20's close** (`ce07bb0`): warnings-as-errors build clean,
+ctest 81/81, cargo test 166 + 2 + 33, keys suite PASS. Round 20's Linux
+sabotages were red, except r19-1b as before. One result went against my
+prediction. Round 20's close expected the case without the wait's first
+look to fail on Linux, and it passed. An instrumented Pi build showed why.
+At the first look after the continue, crossterm's poll returned a resize
+left pending by the measurement's own setup, without reading the terminal
+(`queued=1 front=false`, poll true, the byte still queued after). The
+pass's look before its draw then saw the job behind. A separate probe
+showed that edge-triggered epoll on a Linux pty does report a byte queued
+while the process was stopped (4 of 4 variants, kernel 6.18). So the first
+look is not redundant; the measurement case masked it.
+
+**Round 21** (over `ce07bb0`) came back 0 P0 + 0 P1 + 1 P2 + 6 P3. The P2
+was a regression of my round 20 fix. crossterm's poll is edge-triggered
+(EPOLLET on Linux, EV_CLEAR on kqueue), and it reads at most 1024 bytes
+before returning an event. The screen's own poll(2) is level-triggered.
+Input that poll(2) saw and crossterm did not report made `input_waiting`
+return at once on every pass, and the loop spun. On the `ce07bb0` binary
+on macOS, a TSTP, a key typed while stopped, then `fg` cost 0.82 s of CPU
+in 2 s (43% of a core) until the next key. The wait now waits out the rest
+of its 100 ms tick. The key itself still waits for the next keypress. That
+is T5.19, open; it needs a reader that drains the terminal.
+
+The reviewer's F2 (P3) was a freeze from the start of the code. crossterm
+reads a blocking fd 0. After an escape prefix it cannot finish (ESC O, an
+Alt+O on many terminals) it blocks in read(2) until the next key, and a
+TERM waits behind it (state `Ss+` after 5 s on `ce07bb0`). For its life
+the screen now puts a non-blocking open of its own terminal on fd 0 with
+dup2, and restores the saved one after. kqueue drops its registration
+when dup2 replaces the descriptor, so the swap must come before
+crossterm's first poll. It does: it is at `run_ui`'s start, and no
+crossterm event call exists outside `run_ui`.
+
+**A P1 of long standing, found while fixing a P2.** Checking whether C1
+controls (U+0080 to U+009F) reach a dialog, I found that ratatui's
+Paragraph writes cell symbols unfiltered (`paragraph.rs:477`), unlike
+`set_stringn`. The editor (F3/F4, tui-textarea) draws through Paragraph.
+On the `ce07bb0` binary, a file containing `ESC ]2;PWNED BEL` sent the
+title sequence and the BEL to the terminal. OSC 52 could write the
+clipboard where the terminal allows it. Every frame is now scrubbed in one
+place before it is drawn (`scrub_controls`): a cell holding a control
+character shows `?`, a tab a space. The editor keeps the file's bytes. It
+went into OPEN-BUGS when found, and this close fixes it.
+
+**C1 names against the spec.** SPECIFICATION's Names paragraph says a name
+with a control character is shown with U+FFFD and acted on nowhere. slate
+and the manager tested C0 and DEL only. slate.c now treats C2 80..C2 9F
+as a control in the listing and in the descent refusal. The manager's
+checks, the new-volume wizard and F7 use `char::is_control`.
+
+**What I measured instead of assuming.**
+- The 3000-byte case cannot tell on macOS: the pty took 1022 bytes. The
+  Pi runs it on a build of `ce07bb0`'s sources.
+- On macOS, turning ICANON off swaps the tty queues without a wakeup
+  (BSD `ttioctl`). kqueue misses a key typed while the terminal was
+  canonical, while a fresh poll(2) sees it. That is the route by which the
+  spin reproduces on macOS.
+
+**Close** committed as tidy-mgr `68be329` (bundled, not pushed): 0 P0 +
+1 P1 + 2 P2 + 9 P3. The P1, one P2 and three P3s were found by me. Mac:
+dist 0 warnings, cargo 172 + 2 + 33, keys PASS 262 ok, no session
+directory left behind. 65 of 68 sabotages were red; the three greens are
+the ones round 20 explained. The restored tree rebuilds the dist binary
+byte for byte. Three things no test witnesses, by their nature: fd 0 put
+back after the screen (nothing reads it after), the daemons' null stdin
+(none reads it), and F5 (a race removed). Round 22 is reviewing `68be329`,
+and the Pi runs its Linux sabotages there.
+
+**My slips this round.** The spin came from my own round 20 fix. My round
+20 prediction about Linux was wrong. My first Pi script for the
+instrumented build lacked the toolchain environment, so it built with the
+system rustc 1.85 and failed to compile; the tree was restored.
+
 ## 2026-11-10: Stratum round 20: the screen stops touching its terminal from behind, and a leftover directory blocks a start
 
 **The Pi at round 19's close** (`3400471`): warnings-as-errors build clean,
