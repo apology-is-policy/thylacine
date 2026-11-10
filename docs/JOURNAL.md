@@ -22,6 +22,89 @@ needed the operator.
 
 
 ---
+## 2026-11-10 (corona, 08:24Z-09:33Z): rounds 12-13, the turn's budget, and a clean close
+
+**Run:** autonomous; one self-compaction at the 400k line (09:03Z). Trusted
+branch `corona/trusted`; Opus 5.5 throughout. The mac was held 09:00Z-09:02Z
+and 09:29Z-09:31Z for host tests and clippy, and from 09:33Z for the Pi
+images.
+
+**Round 12** (Opus 5.5 on Opus 5.5, MODEL ok) on e1fa9203f: 0 P0, 0 P1, 0 P2,
+1 P3, no soundness defect. The P3 was one I had found myself while it ran
+(08:30Z) and queued without editing, since the auditor was reading the file:
+round 11's `OwedPass` let a parked context's turn spend the pass's whole
+examined share. A context whose first sixteen waited frees were all held by
+its own chain on the device ended every pass with no free tried; the rotation
+never ran, so no client's owed free was tried (round 6's box-wide harm: pins
+and retiring entries held), and since the cursor moved only on a pick, no
+other context ever had a turn. I disposed it as P2 because it stops the whole
+debt, not one client. The auditor bounded it by the in-flight chain's life;
+my variant, frees refused by the poison of another of the client's contexts,
+looked unbounded. Round 13 showed that variant cannot arise (below), so the
+P2 rests on the auditor's bound.
+
+**The fix** (3d30547de): the turn has its own sixteen looks. The rotation's
+share is `min(owed.len(), cap)`, set once the turn's pick is out, so the pick,
+put back behind the rest if kept, is never offered twice in one pass. A
+refused repeat counted twice would reach give-up early. Running out of looks
+inside a context moves the cursor past it. Three host tests, red under
+S6 (no cursor move), S7 (rotation spent by the turn) and S8 (share counted
+before the pick).
+
+**Round 13** (Opus 5.5 on Opus 5.5, MODEL ok) on 3d30547de: 0 P0, 0 P1, 0 P2,
+2 P3, no soundness defect. F1 was in the rule I had just written. The sixteen
+looks are one budget across every context the turn visits, so a context
+reached after others had spent most of them ran out early. My rule then moved
+the cursor past it, so it went last in the next pass and was cut short again,
+for as long as an earlier context's frees waited on its chain on the device
+(at most FENCE_ABANDON_MS an episode). The docs said "once per context with a
+parked chain". My r12 test had covered only a context with twenty frees,
+more than the budget, the one case where the rule was right. F2: the cursor
+was still documented as "the context last served".
+
+My self-audit during round 13 found a second gap in round 11's planner: a
+turn counted every free a parked stream's context holds, including one a
+poisoned chain reaches. The barrier drops such a free (`OwedReach::of`), so
+it holds no chain back, yet it can stay unclear as long as the poison does
+and use up the turn's looks. I recorded it as a P2 candidate. The
+auditor's sound list then showed it cannot arise. Poisoning and release are
+keyed by the client's `ctx_pub` (gpu.rs `fslot_poison_ctx`, `ctx_poisoned`,
+checked), which both of a client's device contexts share, so a context whose
+frees a poisoned chain reaches is released with it. And tapestryd links a
+client's resources to no other client's fenced context. The same fact is why
+my round-12 variant was never constructible. I downgraded the item to a
+defensive P3 and fixed it anyway, so the turn's bound no longer rests on
+two premises held in other files.
+
+**The fix** (8786ac5bf): a context cut short sets the cursor to the context
+visited before it, so the next turn starts at it with every look. It cannot
+be cut short there, since it is visited first. A context that had every look
+still moves the cursor past it. `OwedPass::new` takes `bars`; Gpu passes the
+new `OwedReach::bars`, and a turn looks only at frees in the barrier. lictor
+host tests 110 (the auditor's case and a filter test with its control one
+variable away; both red under S9/S6b/S10, restored), tapestryd 124, clippy 0
+on changed lines (57 at file level). 31 bake anchors still count once.
+
+**Why the audit rounds stop here.** Round 13 is a clean close (0 P0/P1/P2),
+and its fixes are a cursor rule and a filter, not a restructure, so the
+audit-round skill's dirty-close re-audit does not apply. Vote 81 said rounds
+run until clean. I re-derived progress for the new cursor myself: the start
+advances on every pick and every exhaustion, and stays only when every
+context was scanned with looks left.
+
+**Wrong turns caught:** (1) the r12 budget rule was tested only above the
+budget, where the property held trivially; the auditor's case is the one the
+rule was for. (2) I named a construction (shared attachments across two of a
+client's contexts, one poisoned) without checking how poison is keyed; it is
+per client, which kills it. The note in round 12's change record that names
+it is corrected by chg-2026-11-10-owed-turn-cursor.
+
+**Open:** not booted. Landing is next: the mac bakes P, M1..M29 and S at
+8786ac5bf (`work/nov03-mm1/q-v81-bake.sh`, started 09:33Z), then the Pi runs
+`q-pi-v81.sh` against the predicted verdicts, then OPEN-BUGS closes on Pi
+evidence.
+
+---
 ## 2026-11-10 (corona, 06:13Z-08:24Z): rounds 10-11, one flag for the whole debt, a context with two debts, and the barrier's own witness
 
 **Run:** autonomous; self-compactions at the 400k line (06:50Z, 07:50Z).
