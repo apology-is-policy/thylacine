@@ -22,6 +22,60 @@ needed the operator.
 
 
 ---
+## 2026-11-10: Stratum round 23: mkfs's words, a quit key in a paste, and another user's key link
+
+**The Pi at round 22's close** (`652d2b6`): warnings-as-errors build clean,
+ctest 81/81, cargo test 174 + 2 + 33, keys suite PASS. On `68be329`'s
+sources the shut-node case froze (the TERM did not end it in 5 s), so
+T0.78's "red without the fix" is now seen rather than derived; the 3000-byte
+paste left 1976 bytes to the shell; and the helper control fixed last round
+is red on Linux now. I released the Pi about a minute after the run.
+
+**Round 23** (over `652d2b6`) came back 0 P0 + 0 P1 + 2 P2 + 8 P3, plus a
+pre-existing P2 outside the range, which I counted.
+- F1: the landing screen printed mkfs's failure text raw, and mkfs names
+  where a key's link points, which no check on the typed path sees. The
+  fix moved the filter into `spawn::tell`, so every line the manager writes
+  to stderr is filtered, rather than each caller remembering to.
+- F2: round 22's discard waited for the screen's wait to find input stuck.
+  A paste whose first 1024 bytes hold Ctrl-Q quits before that, and on
+  Linux the rest (1976 bytes) went to the shell. The screen now discards
+  whatever waits whenever it leaves in front, once it was on.
+- ADJ: mkfs reads a key name's links itself (to make the key where they
+  point), so the kernel's protected_symlinks never asks. Another user's link
+  in /tmp beside the volume's name put the only key in their directory.
+
+**The wrong turn on ADJ.** My first fix refused every key link that leads
+nowhere. The smoke suite's own checks of the documented feature (a key named
+through a link lands where it points) went red at once. The finding was
+about who controls the link, not whether it dangles. The rule now: without
+`--force`, follow a link on the key's way only if the user or root owns it.
+Making another user's link needs root or sudo, so the check runs on the Pi
+(sudo -n) and prints a note on this Mac. On the Pi it is red without the fix.
+
+**My slip.** The Pi snapshot used `rsync --exclude 'build*'`, which also took
+every `build.rs`. The C side built and ctest passed 81/81, but nothing in Rust
+linked, so every leg and sabotage of that run was void. The dry run on the
+Mac copy had the same hole and could not show it, since `cargo check` never
+links. The fix was a snapshot from `git archive HEAD` with the changed files
+laid over it, and anchored excludes in `pi-run.sh`. A second slip of the same
+kind: one C sabotage left mkfs's `force` parameter unused, and `-Werror`
+refused it on both machines; rewritten and rerun.
+
+**Self-audit of the fixes** found one more P3: F8's first fix kept a relative
+path typed inside an OSC-named directory, which names nothing from elsewhere.
+It is now kept nowhere. Fixed after the first batch; the main checks and the
+recent list's sabotages ran again on the committed tree.
+
+**Close** committed as tidy-mgr `6458b61` (bundled, not pushed): 0 P0 + 0 P1
++ 3 P2 + 9 P3. Mac: dist 0 warnings, cargo 174 + 2 + 33, keys PASS 280 ok,
+smoke 56 ok. 86 of 91 sabotages were red. The five greens: one case only
+Linux runs, one whose check notes it cannot make another user's link here,
+and the three explained in earlier rounds. Pi, on the tree before the
+self-audit fix: everything green, the old sources red six ways plus the
+smoke check, and the Linux sabotages red. Round 24 is reviewing `6458b61`.
+
+---
 ## 2026-11-10: Stratum round 22: a volume's name outside the screen, and stuck input the shell would have run
 
 **The Pi at round 21's close** (`68be329`): warnings-as-errors build clean,
