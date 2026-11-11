@@ -22,6 +22,87 @@ needed the operator.
 
 
 ---
+## 2026-11-11 (corona, 17:45Z-20:45Z): a review caught my fix repeating its own mistake; stretch A green on 62bc521e0
+
+**What ran.** Queued for the mac behind aux, main and varro from 17:37Z to 18:57Z. In the wait: a self-audit of
+e8065e27e, a census of the other readers of /ctl and /proc text, and audit round 17 (holotype-reviewer on Opus 5.5,
+start == end, 44 minutes, 186 tool calls) whose report came at 18:25Z: 0 P0, 0 P1, 2 P2, 5 P3. On the grant:
+`q-pre5.sh` (9 s), the commit ji-next **62bc521e0** at 18:59Z, the tear probe on the old image, then stretch A again
+(`q-land5.sh`, 19:02:57Z-20:45:15Z, log `work/nov03-mm1/land5/q.log`). Mac released at 20:45Z, queued again for
+stretch 3 and the fleet.
+
+**The wrong turn, and what caught it.** e8065e27e said "a /proc/<pid> text file is read with one read". My census an
+hour later found five more readers that loop to EOF and I changed all five in the working tree, `ns` and coreutils'
+`mount_realms` among them, on the reasoning "the ns text is under DEVPROC_READ_BUF". I had not read `devproc_read`.
+Round 17's F1: `/proc/<pid>/ns` is served in WINDOWS (devproc.c:1630-1643: the render is asked for at most
+min(n, 2048) bytes from the caller's offset, ends at a line end, `binds:` last), and environ likewise
+(devproc_environ_read, 8192 a call). One read of those is one window. e8065e27e had already moved Halcyon's
+`root_source` onto `io::read_rendered` and so cut a long listing to its first 2048 bytes; my two uncommitted edits
+would have done the same to `ns` and `ls -l`. Neither the host tests, nor clippy, nor my self-audit saw it: the host
+test's mock reader is the reader I imagined, not the kernel's. The review saw it by reading the server. I reverted
+the two edits before anything was committed, put `root_source` back on `read_capped`, and rewrote the doc comment and
+the dossier to say which files are whole renders and which are windowed. The rule is a property of how the SERVER
+serves a file, and is read there.
+
+**F2, the other P2.** diorama's `parse_pid_ppid_list` and `parse_pid_list` parsed the unterminated last piece of
+the text. Until e8065e27e the read window was 2048 bytes against the kernel's 4096, so a table over 2048 bytes ended
+mid-row and "57    41    sh ..." cut to "57    4" parsed as pid 57 with parent 4: a host pid could become a vivarium
+member (visibility; the kernel still gates every read). e8065e27e closed that only by making two hand-kept constants
+equal, and sub-diorama argued it could not happen. Now `whole_lines` takes only rows that end in a newline. Both
+ways before the lease, on the host, with the functions' EXACT text lifted out of server.rs (scratchpad
+`r17/mkharness.py`): fixed, the cut vector gives 2 pairs and 0 members; with the old iteration 3 pairs and 1 member.
+Both ways in a guest: I-viv-run PASS, and the mutant image (MD) dies before login with `diorama: selftest FAIL: a cut
+row parsed as a member` (land5/q.log 19:55:59Z).
+
+**The P3s.** F3: the host tests passed with the buffer shrunk under the kernel's; `KERNEL_RENDER_MAX` is named, a
+4096-byte rendering must come back whole, and a full buffer is `OutOfRange`, not "out of memory". F4: exec-probe
+reads once. F5: pouch-hello-threads read `maps` through stdio in each worker while the other workers' stacks came
+and went, and wanted exactly one guard row; one `read` now (whether the table passes 1 KiB there was not
+established). F6: `root_source` said "/" for a union at / begun with bind -a; it says nothing now. I did NOT take
+the reviewer's fix (skip covered lines): that names the appended member as the root's source. F7: stale text.
+Closed list: memory `audit_rendered_reads_closed_list.md`.
+
+**What my own audit added.** A read over 4096 bytes goes through a kernel bounce buffer charged to the caller, and
+when the charge is refused the kernel SHORTENS the read to 4096 (syscall.c sys_read_handler). Today that still
+holds any whole rendering; a render buffer grown past 4 KiB would be cut without filling read_rendered's 8 KiB, so
+its refusal would not see it. Written into sub-libthyla-rs. Also: `q-fleet.sh` had the broken shared npxf-server
+hard-coded (it now takes the fixed one and hands it to the scenarios that start their own).
+
+**No unbuilt commit.** The fixes sat in the working tree (saved as a patch beside the bundles) until the lease
+rather than going unbuilt into a branch that fast-forwards to main. Under the lease: clippy over the nine touched
+crates 0 errors and no warning on a changed line; io host tests 4 passed; mutants M1 (buffer shrunk to the kernel's
+size), M2 (NoMemory again), M3 (a second read) each red in its own test (`pre5/q.log`, 18:58Z). Then the commit.
+
+**The measurement, both sides (one boot each, 300 rounds, `ps-tear-probe.exp`).** Old readers, ci image of
+a3d7126dc (`repro1/pt-before.full.log`, 19:02Z): `ps` fell back to plain text 5 of 300; `cat /ctl/procs | tail -1`
+was not a row 31 of 300 (13 empty lines, 18 fragments). Fixed, 62bc521e0 (land5 PT: lines, 19:45Z): `ps` rich 300 of
+300; cat's tail not a row 32 of 300. So the reader fix does what it claims and no more: `cat` tears as before.
+
+**Stretch A on 62bc521e0.** clippy (three lines) 0 errors; test-rust 768; default suite 2456/2456, u-test all OK,
+srvfull-probe corvus OK and netd OK; 21 scenarios PASS (ci: ls-session-account, ls-imperium, interaction-seat,
+viv-run, r5f9-ash, service-capacity, service-wire, haul-cape, haul-links, prowl, haul-post, haul-npxf,
+spawn-mount-probe; readiness-qualification, service-readiness-failure; ls-libs; sak-dead, sak-chained,
+keys-overrun; ls-ut-paste, ls-nora-stopped-copy); check-production PASS. Red as predicted: haul-links with the OLD
+npxf-server (`cat: /tmp/links/abs: not a directory`), MD. The kernel mutants were not re-run: no kernel file changed
+since land4 ran them (the script checks).
+
+**Exactly what "fixed" covers.** First-party readers of whole-rendered /ctl and /proc text read once, and the two
+windowed files are read to the end. NOT fixed: `cat`, ported stdio and Go still loop (measured above); nothing
+derives `KERNEL_RENDER_MAX` from the kernel header; no test pins Halcyon's `root_source` (the crate has no host
+tests); pouch-hello-malloc, -mem and -tz still read through stdio; the shared ~/projects/npxf binary is still the
+broken one (fix b1e2bad is local).
+
+**Time stamps.** Three more of mine were estimates and ran two to three minutes fast (17:55 for 17:53, 18:09 for
+18:07, 18:35 for 18:32); each was corrected against `date -u` before it was left standing.
+
+**Decisions by the operator.** None in this window. Six are written up and unasked (memory
+`design_vote_batch_1111.md`): the kernel side of rendered files, the STOPPED word, the Proc-name alphabet, npxf, a
+clippy and rustfmt gate, yip's expired lease.
+
+**Still owed before main moves.** Stretch 3 and the whole interactive fleet on 62bc521e0 (vote 82). Recorded as owed
+after it: sanitizer and SMP matrices, and the Pi legs (the ban stands).
+
+---
 ## 2026-11-11 (corona, 14:39Z-17:45Z): landing stretch A went red three ways -- a spliced table, an OS update, a lint
 
 **What ran.** The mac came at 15:09Z (main's Stratum round 27 ended; the old watcher typed its line). Stretch A
