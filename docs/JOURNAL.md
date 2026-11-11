@@ -22,6 +22,87 @@ needed the operator.
 
 
 ---
+## 2026-11-11 (corona, 14:39Z-17:45Z): landing stretch A went red three ways -- a spliced table, an OS update, a lint
+
+**What ran.** The mac came at 15:09Z (main's Stratum round 27 ended; the old watcher typed its line). Stretch A
+(`work/nov03-mm1/q-land4.sh`, log `land4/q.log`) ran 15:10-17:31Z on ji-next a3d7126dc. Green: test-rust 768 tests;
+the default suite 2456/2456 with u-test all OK and both srvfull-probe verdicts (corvus OK, netd OK: 0 us of server CPU
+in 400 ms with one connect waiting); the three kernel mutants MT MS MF each red in its own test and nowhere else; 15
+scenarios (ci: session-account, imperium, interaction-seat, viv-run, r5f9-ash, service-wire, haul-cape, haul-post,
+haul-npxf, spawn-mount-probe; readiness x2; ls-libs; session: sak-dead, sak-chained, keys-overrun; private-async x2);
+check-production. Red: the clippy line, service-capacity, haul-links. Three reds, three unrelated causes, none of them
+what I first thought.
+
+**Red 1, clippy (rc=101).** `usr/nocturned/src/snd.rs:95` writes row 0 of a page table as `0 * PAGE`; clippy's
+erasing_op is deny-by-default. On main since 562cbe5018 (2026-09-05). The value is right; the damage was to the check:
+a deny error ends the cargo run, so corvus and tapestryd were never looked at (308 warnings against 471 on 11-09). I
+had added nocturned to the line for this stretch, which is the only reason anyone saw it: nothing in tools/ or .github
+runs `cargo clippy`, and `cargo fmt --check` shows 430 diffs in five crates. Fixed with a scoped allow (1bf073b32);
+the line re-run over all seven crates is rc=0, 0 errors. The missing gate is enqueued, not built.
+
+**Red 2, service-capacity: a boot that died before login.** `coreutil-smoke: ps rich table + obj pid FAILED --
+frames/payload missing`, joey exits 1, extinction. First time in about 1390 saved boots. My first reading was the
+/ctl/procs cut (vote 85): enough rows to push joey out of the table. Wrong, and cheaply refuted: the failing boot and
+two passing ones had the same orphan and pid counts up to the smoke. What the code says: `devctl_read` renders a leaf
+afresh on every read at the caller's offset; `ps` used `io::slurp`, which needs a second read to see EOF; if the table
+grew between the two, ps holds table one plus the last bytes of table two, meets a line with fewer than nine fields,
+and falls back to verbatim text with exit 0. The rows are unpadded decimals, and since the tick fold (2300ad3f7, part
+of this landing) a running thread's CPU_NS moves at every tick -- so the reader's own row can go from `0` to six
+digits between its two reads. Latent since the leaves were stateless; made frequent by a change of mine.
+
+Measuring it took three probes, and the first two taught me about my instrument, not the bug. Probe 1 was a 600-line
+`ut` script: it ran one line and stopped, silently -- script mode is fail-fast by design (libutopia `run_script`), and
+`grep -c` with no match exits 1. Probe 2 typed each command, and its positive control (which I had added after probe
+1) said the control `ps` was not rich at all: an interactive session exports the `cells` tier, so `--beacon=always`
+emits no table frames without `BEACON=rich`; its `grep` patterns were also wrong, because the guest's grep takes a
+literal string. What probe 2 did show, by accident of `head -12`, is the splice itself: one of the first twelve
+`cat /ctl/procs | tail -1` results was ` -`, three bytes from the end of a later rendering. The proper count waits
+for probe 3 (in `q-land5.sh`).
+
+The fix (e8065e27e) is the heritage one: Plan 9 keeps such files stateless and its tools read once.
+`libthyla_rs::io::read_rendered` does ONE read into 8 KiB and refuses a read that fills it; ps, prowl
+(`read_ctl_file`), diorama (`read_native`, whose two /ctl/procs buffers were also half the kernel's) and Halcyon use
+it. A host test feeds it a reader whose second read answers from a longer rendering -- `read_rendered` returns the
+first, `slurp` beside it returns the splice -- and two mutants each fail their own test. What "fixed" does NOT cover:
+`cat`, a ported program's stdio and Go still loop, and can still print a stray tail. Whether the kernel should give a
+read-to-EOF reader one rendering (a latched length, a per-open snapshot, or vote 85's one-read rule) is written up for
+the operator in memory `design_rendered_file_reads.md`; I took the heritage answer under the standing grant and it is
+owed a ratification. Nothing here is booted yet. Audit round 17 (Opus, max) is reading the diff.
+
+**Red 3, haul-links: `cat: /tmp/links/abs: not a directory`.** Here I spent forty minutes reading the wrong thing.
+The kernel's 9P and path code had not changed since the last pass (6c912916b, 11-09: only sched.c, thread.c and two
+headers differ), so I took it for a race and read `stalk_expand_served`, the fused-walk fallback and every ENOTDIR
+site, building theories -- an uninitialised byte after the link target, a fallback latch raced by two first walks.
+Then the reproduction I should have started with: 6 of 6 red. Not a race. The server at `-v -v -v` showed the wire:
+the guest's Treadlink on the link's fid, and the HOST answering Rlerror 20. The host had been updated to macOS 27.2.1
+at 09:55Z that morning; on it `readlinkat(symlink_fd, "")` answers ENOTDIR, and npxf-server tried the parent form
+only on ENOENT or EINVAL. Proof without any guest: a twelve-line C program shows the errno, and npxf's own `./test.sh`
+is 115 tests with 6 failures on the old binary and 120 with 0 on the fixed one. The fix is one condition (npxf
+b1e2bad), on a local branch in a private worktree: I did not touch the shared checkout or push; main and aux were
+told (calls 0299, 0300), and the shared binary is still the broken one.
+
+The lesson is about order, and it is the playbook's own first line: reproduce before reading. Six runs cost nine
+minutes and separated "race" from "deterministic", which was the whole question; and when a scenario that passed two
+days ago fails with no relevant guest diff, `last reboot` and `softwareupdate --history` are evidence to collect
+before theories. The host is still never the default culprit -- it took the wire trace and the server's own tests to
+say so -- but "what changed" includes the machine.
+
+**An experiment that did not construct what it claimed.** The pool-denial leg printed UNCONSTRUCTED ("corvus answered
+while the holder lived"). The transcript says otherwise: the holder's own eighth connect failed after 5 s (rc -5) and
+it had exited before imperium was answered. The construction is flawed (the holder must hold N and not try N+1), so
+the pool-budget vote still has no seen defect behind it and is not ready to ask.
+
+**Decisions.** None by the operator in this run. Taken under the operator-away grant and owed a ratification: readers
+read kernel-rendered files once (the heritage answer). Left for the operator: the kernel-side design above; pushing
+npxf; a clippy/rustfmt gate. Not asked, because a lease was held or queued the whole time: pool budgets, the STOPPED
+word, the name alphabet, yip's expired-lease policy.
+
+**State at 17:45Z.** ji-next = e8065e27e (two commits on a3d7126dc), bundled. The mac was released at 17:33Z to aux,
+who had waited four hours; I am queued behind aux, main and varro. Owed on the grant: the tear probe on a3d7126dc's
+image (before) and `q-land5.sh` on the tip (stretch A again, with the fixed server, prowl, the old server as
+haul-links' red leg, the probe; the kernel mutants carry, the script checks no kernel file changed). Then stretch 3,
+the fleet, the landing. The Pi legs stay owed; the ban stands.
+
 ## 2026-11-11 (corona, 13:39Z-14:34Z): reading unbuilt code before the lease, and a waiter that says EXPIRED
 
 **Run:** autonomous on Fable 5.2, resumed from the 13:36Z self-compaction. Main held the
