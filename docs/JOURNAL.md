@@ -45,7 +45,11 @@ Main line, Fable 5.2. Nothing is committed in Stratum yet in this stretch; the r
 
 **macOS.** The update moved the machine from 26.4 to 27.2.1 under the work, so every figure I had measured "on macOS" was a figure about the old system. I retook them all on the new one (the datagram look in each socket state, the directory lock, the sandbox that answers EPERM for a link onto a taken name): the same.
 
-**Now.** One batch on the final tree, started 13:18Z under a lease that ends 15:12Z. Then the round 27 close with the turns in it, and round 28 on Opus at max effort.
+**The batch, and the commit.** One batch on the final tree, 13:18Z to 15:09Z under a lease that ended 15:12Z (ctest alone took 22 minutes; I had allowed for less and the margin was three minutes). Every main leg green: dist 0 warnings, cargo 177 + 2 + 35, forty more runs of the e2e tests with none failed, ctest 82 of 82, the keys suite 292 ok with no session directory left, smoke 63 ok. Of 132 sabotages 123 were red and the nine green ones are exactly the nine explained in earlier rounds; the restored tree rebuilt the shipped binary byte for byte. The round 27 close is `978eda3` in the private clone (bundled, not pushed), with `73fd24c` naming it in the plan row. Round 28 is with the reviewer (Opus 5.5 at max effort, since this session is Fable).
+
+**What the Linux compile leg turned up.** The cross gcc refuses the listener commit's test file as it stood at `74080a5`: two `strncpy` calls into `sun_path`, one of them older than this arc. The Pi never said so because its warnings-as-errors builds were at -O0. That sent me to look at upstream CI for the first time in this arc: every run listed since May has failed, and in the last one (4 November) all three Linux gcc jobs stop at the build step, the Linux clang jobs and two macOS sanitizer jobs at their tests. I have not read why the gcc build stops, so I do not know that it is this. It is enqueued in OPEN-BUGS as owned, with a whole-tree cross compile as the first step, and it sharpens the question already waiting for the operator: the tidied tree has never been through CI, and CI was not green to begin with.
+
+**Next.** Round 28's report; meanwhile my own read of `978eda3` and the whole-tree cross compile. The Stratum push still waits on Linux evidence, which is the operator's to choose a way to.
 
 ## 2026-11-10: Stratum round 27: eight P3s on the new listener, and what fixing them turned up (written, not yet committed)
 
