@@ -22,6 +22,109 @@ needed the operator.
 
 
 ---
+## 2026-11-11 (corona, 13:39Z-14:34Z): reading unbuilt code before the lease, and a waiter that says EXPIRED
+
+**Run:** autonomous on Fable 5.2, resumed from the 13:36Z self-compaction. Main held the
+mac for Stratum round 27 the whole time and I was queued at place 1, so the only compiler
+that ran was `clang -fsyntax-only`. Two branches moved: `corona/procs` (WIP 2,
+`3b65f023b`) and a new `corona/wake-expired` (worktree `thylacine-corona-wk`, off ji-next
+`a3d7126dc`). The landing tree was not touched.
+
+**Reading 825216fe9 before it meets a compiler.** The resume note said to read the diff
+for compile errors. It had none that I found; it had four things worse than that.
+
+1. *A fact I had carried across the compaction was false.* `procs::read_status` treated
+   `Error::NotPermitted` as "the Proc was reaped between the open and the read", and my
+   own summary said "a read on an open fd returns -1, which is `NotPermitted`". It is not:
+   `usr/lib/libthyla-rs/src/err.rs:36` and `from_syscall_return` map the kernel's flat -1
+   to `Error::Io`, precisely because -1 is the kernel's unnamed failure and never EPERM.
+   So the arm never matched, and one Proc ending inside the window would have failed the
+   whole listing: `ps` exit 1, `prowl` an empty table, on a race. I found it only because
+   I opened err.rs to check that `Error` implements `Display`. The fix does not swap one
+   guess for another: after `Err(Io)` the status is opened again, and only `NotFound`
+   (the pid no longer resolves, and pids are never reused) counts as an absence. Anything
+   else stays an error. What this cost: nothing, it had not run. What it would have cost:
+   a `ps` that fails one run in some thousands, which is the kind of red that gets called
+   a flake.
+2. *My rewritten kernel test compared bytes that move.* `test_devctl_procs_rows_whole`
+   rendered the whole table once and required every cut table to be a byte prefix of it.
+   The reader is kproc, kproc is shown `CPU_NS`, and kproc's CPU time advances between two
+   renders (the test itself is a kproc thread). The first digit to change would have
+   turned it red. It now compares the shape: the rows' pids in order, nine columns each,
+   cut line or not. It also brings two Procs of its own, because the leg "some size holds
+   a row and the cut line" needs three rows: with two, the second row fits inside the 64
+   bytes kept for the cut line and is the table's last, so no size is ever cut with a row
+   showing. And it gained the mirror of "silent": a table with every row must carry no
+   cut line.
+3. *`ps-many.exp` asserted a number I had made up* ("at least 80 pids"). It now asserts
+   what follows from the scenario: more pids than sleeps. The copied program is `chmod
+   755`'d before it is run, as `lantern.exp` does.
+4. *The seven host tests in `procs.rs` were run by nothing.* `tools/test-rust.sh` buckets
+   libthyla-rs NO-HOST (its `_start` is guest assembly) and runs a feature pass only after
+   a default pass succeeded. It now takes a `crate:host-test` entry as the only pass of a
+   crate whose default pass is host-impossible, and a failure of that pass is a FAIL
+   whatever the log says, because "could not compile `libthyla-rs`" is one of the NO-HOST
+   signatures and is also what a broken test prints. **Unrun**: it needs host cargo, so
+   the lease.
+
+**What was checked, and what was not.** The six changed kernel files pass
+`clang -fsyntax-only` with the kernel's own flags (`-Wall -Wextra -Werror`, read from the
+env worktree's `flags.make`), with and without `-DKERNEL_TESTS`; a copy with an undeclared
+name fails the same command. Read and confirmed in the code: `fmt_str` fits to exactly
+`cap` (so the cut line fits at `cap - PROCS_CUT_LEN`), `format_status` prints every field
+`Row::parse` needs unconditionally and "0" for zero, init is published once (so a parent
+is always older than its child and diorama's walk needs no depth bound), ut's job table is
+an unbounded `Vec`. **Not checked:** the Rust has not been compiled, nothing has booted,
+no witness has gone red or green.
+
+**Two small wrong turns.** I wrote "14:05Z" into a roadmap note without measuring; the
+clock said 13:58Z. Corrected in the next note. And the first baseline run of the
+thyla-wake harness came back with seven FAILs, all "arm": I had launched it from
+`thylacine-corona-pr`, which is not a checkout on the yip line, so `yip presence` named no
+"(you)". Seven reds with one message is the check, not the tool.
+
+**A waiter that says EXPIRED (`corona/wake-expired`, `f161752d8`).** Last night's
+thirteen idle hours had one mechanical cause I could fix without anyone's vote: a
+watcher's `yip hold` blocks behind an EXPIRED lease exactly as it does behind a held one,
+and nothing tells the holder or the waiter that the state changed. `tools/thyla-wake.sh`
+now reads the resource's line every 300 s while its hold blocks; on EXPIRED under another
+agent it opens one call to the holder (yip's own entry for the resource, and the two ways
+out) and types one line into the waiting pane. Once per expiry; `watch` tells and rings
+nobody; the agent's own expired lease is silent; it never steals. The other half of the
+defect -- whether yip should offer an expired lease to the queue head once the holder's
+runners are dead -- is a design question for the operator and is not built.
+
+The tool already had a harness (48 controls against a fake yip and throwaway tmux panes).
+Baseline on the unmodified tool: 48 of 48. With the change and seventeen new asserts
+(T14-T19): 65 of 65. Then both ways, six mutants, each through the whole harness:
+
+| mutant | red | where |
+|---|---|---|
+| the look removed from `hold` | 10 | T14 T17 T19 |
+| the ring not remembered | 9 | T14 T16 T17 T19 (three rings where one was owed) |
+| a HELD line read as EXPIRED | 9 | T5 T9 T14 T15 T19 |
+| the own-lease exception removed | 1 | T18 |
+| a release added on expiry | 1 | T14 ("nothing released") |
+| a watch that rings | 2 | T16 |
+
+I had first written "each of the seventeen was made to fail" into the manual section after
+four mutants. Counting them against the list showed three asserts that no mutant had
+touched ("nothing released", "a watch rings nobody", "its hold was running"), so the
+sentence was false when I wrote it. Two more mutants cover the first two; the third is the
+liveness control for a silent leg, has no mutant, and the text now says so. The same
+count showed two of my FAIL messages were the same string as another assert's ("T14
+calls:"), so a red did not say which assert it was; both now name their own. The
+committed tree was run once more after that edit: 65 of 65.
+
+**Open, owned.** `corona/procs`: build, suite, clippy, the host-test pass, `ps-many` and
+the reader scenarios, every witness both ways, dossiers, manual, an audit round (owed list
+in `design_ctl_procs_cut.md`). The landing itself: stretches A and 3, the fleet, then the
+ff and push; the Pi legs stay owed under the operator's ban. Unasked: the pool-budget
+vote, with two decisions to ratify (status says STOPPED; the Proc-name alphabet) and the
+yip expired-lease question.
+
+
+---
 ## 2026-11-11 (corona, 13:04Z-13:34Z): the process table from /proc, written while queued
 
 **Run:** autonomous on Fable 5.2, resumed from the 13:04Z self-compaction. The mac was
