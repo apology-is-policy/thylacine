@@ -22,6 +22,52 @@ needed the operator.
 
 
 ---
+## 2026-11-11 (corona, 20:45Z-23:38Z): stretch 3 ran on 62bc521e0; one mutant died a leg earlier than I had written
+
+**What ran.** Queued for the mac from 20:45Z to 21:12Z. Stretch 3 (`q-land3.sh`, 21:13:02Z-23:30:30Z, log
+`work/nov03-mm1/land3/q.log`) on ji-next 62bc521e0, session image: the clean `ls-graphical-sak-chained` PASS
+(21:20Z); round 80's two mutants RV80g and RV80f each red at leg K with the line written for them ("a pump applied
+the takeover's bound to a stall only the restore waits on"); vote 50's table, 15 rows on the mac (its six Pi rows
+skipped, the ban stands): 14 DISCRIMINATED, 1 UNPREDICTED; i32's four rows discriminated. A waiter script released
+the mac at 23:30Z and queued again for the fleet. Self-compaction at 23:34Z (392k).
+
+**The unpredicted row.** `stalltrue` makes `Gpu::stall_pending()` true whenever the device is neither dead nor
+poisoned. I had written its red as leg A's line, "answer: the seat took the device's answer for a stall". It went
+red at leg S, the first leg: "stall: the episode did not end within 30s" (22:35Z). I had written that prediction
+from one caller of the predicate. It has three in `usr/lictor/src/backend/seat.rs`: :250 `takeover_refused`
+(a stall restarts the takeover, anything else fails the seat), :429 the frame arm (`if device.gpu.stall_pending()
+{ return; }`) and :443 a failed paint. The scenario reaches the frame arm first. The row's log agrees
+(`work/nov03-mm1/v50/mut/stalltrue.full.log:5099-5109`): the injected stall, "takeover met a stall, starting over
+generation=1", "engine revived", "trusted scanout active generation=1 chains=0 took_ms=9", the glass witness
+passes, and then lictor says nothing more until the scenario's 30 s bound. A takeover that completes and never
+paints its frame is what an always-true predicate at :429 does. So the red is real and it is the product behaving
+as the mutant dictates; nothing in Lictor is wrong.
+
+**What it cost.** Leg A's rule, "a refusal the device ANSWERED is not a stall", had no red witness of its own. The
+row I had counted as that witness never reached leg A. Fourteen rows discriminated does not cover it.
+
+**What I changed (work files only, nothing in the tree).** In `work/nov03-mm1/v50/sabotage-v50.py` (the copy
+before the change is beside it): `stalltrue`'s prediction is now the line it actually produced, with a comment
+saying it was corrected after its first run so the table does not read as if it had been predicted; a new row
+`answerstall` mutates only `takeover_refused`'s condition (`stall_pending() || !stall_pending()`), so the other
+two callers keep the real predicate and legs S and P pass, and predicts leg A's line; a `V50_ONLY` filter runs
+named rows. `--dry` on the env tree: 22 anchors apply. `answerstall` has NOT run. `q-land3b.sh` runs it first on
+the next grant and starts the fleet only if it is red as predicted.
+
+**The reusable part.** A mutant on a predicate with several callers dies at the first caller the scenario reaches.
+A dry run checks that the anchors apply; it says nothing about the predictions. A prediction that has never run is
+a hypothesis, and this table had carried one since vote 50's first write-up.
+
+**Time stamps.** One more estimate of mine ran seven minutes fast (23:40 written for 23:33) and was corrected
+against `date -u` before it stood.
+
+**Decisions by the operator.** None in this window. The six in memory `design_vote_batch_1111.md` are still
+unasked: a lease of mine has been queued or held since 17:37Z and it is night in CET.
+
+**Still owed before main moves.** The `answerstall` row, then the whole interactive fleet on 62bc521e0 (vote 82).
+Recorded as owed after it: sanitizer and SMP matrices, and the Pi legs.
+
+---
 ## 2026-11-11 (corona, 17:45Z-20:45Z): a review caught my fix repeating its own mistake; stretch A green on 62bc521e0
 
 **What ran.** Queued for the mac behind aux, main and varro from 17:37Z to 18:57Z. In the wait: a self-audit of
