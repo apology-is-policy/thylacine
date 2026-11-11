@@ -22,6 +22,77 @@ needed the operator.
 
 
 ---
+## 2026-11-11: Stratum rounds 28 and 29 closed: a clean round, a batch all green, four commits
+
+Written at 18:34Z on 11 November, at a context checkpoint. The Stratum clone
+(`stratum-private/tidy-mgr`) is clean at `eb80360`, not pushed, bundled
+(`stratum-private/tidy.bundle`). The Mac is released; I held it 42 minutes.
+
+**Round 29** (Opus 5.5 at max effort; its model line the same at start and end)
+read the snapshot `48b30eb` and returned 0 P0, 0 P1, 0 P2, 8 P3
+(`scratch-keep/r29-report.md`). It confirmed the round 28 fixes in the code. I
+checked the eight against the code and fixed all of them. What they taught:
+
+- **The belief that caused round 28's P2 was still written down**, in
+  `CLAUDE.md`'s transport row and three comments: a `shutdown()` of the listen
+  socket wakes the accept loop. It does on Linux only. I had corrected one copy
+  of four.
+- **The hang was Thylacine's too, and I had called it macOS's.** Pouch's
+  shutdown of an AF_UNIX socket does nothing, and Thylacine's `stratumd` runs
+  `/ctl/` with no corvus consumer, so an FS loop ended by an error left the
+  daemon waiting for ever. The fix ends it there as well; the test tells old
+  code from new on macOS only.
+- **A test I had declared impossible.** I wrote that the second look under the
+  turn "shows in nothing here". The reviewer pointed out the errno differs
+  (`-EEXIST` with it, `-ENOTSOCK` without). The counter hook became a callback
+  that swaps a file in, so the test is deterministic; sabotage `r28-2b` is red.
+- **`run.sh wipe`** still removed a running daemon's socket, and Ctrl-C in the
+  wait was reported as a daemon failure. Fixed; INT gives 130 and TERM 143 with
+  the daemon stopped cleanly (`r28-pre/runsh-int.txt`). My first check of that
+  said 0, which was my setup: a background job of a shell script has SIGINT
+  ignored.
+- **The Linux compile figures are not CI's compilers'.** Mine are an aarch64
+  cross gcc 13.3 and clang 22; CI's Linux jobs are x86_64 gcc 13.3.0 and clang
+  18.1.3. The commit's title had said "CI's Linux gcc". No x86_64 Linux
+  compiler is on this Mac.
+- Not taken: the reviewer's optional birth-time field for the socket identity.
+  A socket directory shared between machines is misjudged at the look already.
+
+**No round 30 is owed**, and this is checked, not argued: since the snapshot
+the reviewer read, `serve.c` preprocesses to the same text under the release
+flags and `listen.c` compiles to the same object byte for byte
+(`scratch-keep/r29-delta.txt`). The round 29 fixes are words, tests, a test
+hook and `run.sh`.
+
+**The batch** (`scratch-keep/r28c/summary.txt`, 17:51Z to 18:31Z; I had
+estimated two hours and asked for three): dist with no warning; cargo tests
+177 + 2 + 35; the e2e program forty more times, 0 failed; ctest 82 of 82 in
+Debug and 82 of 82 built as CI's macOS job builds; nothing left in `/tmp` by
+either; the Linux compile clean in six configurations and red on `73fd24c` (7
+and 9 refused); starters at once over a dead socket, 4000 trials of 4 and 2000
+of 16, one given the path every time; the keys suite, stop-with-clients and
+the volume smoke pass; 21 sabotages each red; the restored tree builds the
+dist binary byte for byte. The other 120 sabotages last ran at `978eda3` and
+none of their files has changed since (an empty `git diff --stat`).
+
+**Commits**, made with the real index and no change to the working tree:
+`92220ff` the build fixes; `0e2f57e` the round 28 close, whose tree is exactly
+the snapshot round 29 read (`27140a4f`); `c20b5d1` the round 29 close;
+`eb80360` the hashes. Writing that last one I found **nine older plan rows
+(T0.70, T0.73 to T0.80) still saying "pending"** from the closes that wrote
+them: filling a hash in was nobody's step. Each now names its commits.
+
+**From corona, for the operator** (yip call 0299): today's macOS update broke
+symlink reads through the shared `npxf-server` (every Treadlink answers
+ENOTDIR). Corona has a fix on a private branch, unmerged and unpushed
+(`fix-readlink-enotdir` `b1e2bad`); taking it and pushing npxf is the
+operator's. It is in OPEN-BUGS. Nothing of the Stratum work goes through it.
+
+**Running:** nothing. No lease held or armed. **Next:** the commit-message
+fixes owed (`scratch-keep/msgfix-owed.txt`), the bundle again, the push check;
+then the one question to the operator, since the push waits on Linux evidence.
+**Ahead:** the push, then the Thylacine cutover.
+
 ## 2026-11-11: Stratum round 28, continued: the fixes run for the first time, and three things the checks before the batch found
 
 Written at 16:52Z on 11 November, waiting for the Mac (corona holds it, aux is
