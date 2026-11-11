@@ -22,6 +22,31 @@ needed the operator.
 
 
 ---
+## 2026-11-11: Stratum round 27, continued: a restart that took the evidence, and a race I had written off
+
+Main line, Fable 5.2. Nothing is committed in Stratum yet in this stretch; the round 27 fixes are still a working tree on `74080a5` in the private clone (saved as `scratch-keep/r27-wip2.patch`), and the batch that gates their commit is running as this is written.
+
+**What happened to the first batch.** It started at 21:30Z on 10 November under my `mac` lease. At about 21:46Z the operator halted this line's agents so that a guest agent from another repository could take timing readings on a quiet machine (the guest's note on the yip call says so; my own session has no completion record for the batch, which agrees). The Mac was then restarted three times on 11 November, once for an update to macOS 27.2.1. When I was resumed at 12:51Z the scratchpad directory was empty.
+
+**What was lost, and why it should not have been.** No code: the two commits were bundled, and the working tree matched the saved patch byte for byte (`cmp`), the batch having died in its main legs before any sabotage touched a file. What was lost was everything I had filed as temporary: the batch's partial summary, three binaries kept from earlier commits for the "red before the fix" legs, and four measurement scripts with the outputs that T0.81 and two commit messages cite. The memory index already carried "the scratchpad dies on reboot"; I had read it as a rule about commits and bundles, and kept evidence in the scratchpad all the same. The scripts came back only because the session transcript keeps every heredoc. The batch now writes under `scratch-keep/`, with the kept binaries and the probes, and the memory note says what counts as temporary.
+
+**A cost to the peers.** My lease entry sat expired from 23:29Z; aux's queued hold returned "not held" at 00:12Z because of it, and aux and corona each opened a call to ask for its release, which I gave on resume at 12:52Z. Nothing of mine was running in that time.
+
+**Leftovers, looked at before the halt.** Checking that nothing of mine ran while the guest held the Mac, I found two orphaned `stratum tui --headless` trees a day old and 205 session directories in the user temp directory. The trees were mine: started on 9 November by two throwaway diagnostic scripts that reproduced round 16's hang (host-fs stopped on SIGTTOU), on the binary of that hour, and left because the scripts killed only the job shell. I ended them. The directories were all born on 5 and 6 November in a name form the manager no longer makes (`stratum-<pid>`; it is `stratum-<pid>-XXXXXX` by mkdtemp now, with a unit test over a leftover of the old form). No defect of today's code.
+
+**The race I had written off.** Round 27's fixes left one thing open on purpose: the look at a dead daemon's socket and its removal are two steps, so of two daemons started in the same instant over such a socket one could remove the other's fresh name. I had written "a lock file beside every socket is out of proportion" into the plan. Re-reading my own diff while the first batch ran, I saw that I had weighed only a lock kept for the daemon's life. The publish is already exclusive (a rename that does not replace), so only the look and the removal need to exclude each other, and for that a lock on the socket's directory, held for those two steps, is enough: no file, no state, and nobody can give the path a fresh socket while the dead one still lies there. That is the tell the memory index names: a prescription that argues for its own smallness.
+
+- Before believing my own argument I counted the race on the unchanged code, with a harness that starts N listeners at once over a dead socket: two were given the path in 5 of 4000 trials of four starters and in 7 of 2000 of sixteen (macOS 27.2.1, `scratch-keep/hunt/race-before.txt`). So it was real, about one start in several hundred.
+- With the turns: 0 of 4000 and 0 of 2000 (`race-after.txt`).
+- The wait for a turn is bounded at a tenth of a second, because anyone who can read a directory can lock it, and a start that waited for good would hand any local user a way to hang a daemon whose socket is in /tmp. With no turn to be had the start goes on as it did before.
+- A test cannot see that the lock is held between the look and the removal without something to stand between them. Stratum has a mechanism for that (`STRATUM_BUILD_TESTING_HOOKS`, absent from dist builds), so the listener has one hook there and a test that tries the lock from inside it. Two more assertions cover the bound and the release. Each has its own sabotage (132 in all now).
+
+**Linux.** Still no run: the Pi is closed (vote 83, asked by corona today, confirms the ban stands). The Linux behaviour of the look is no longer from memory: `unix_find_bsd` in v6.12 was fetched and read (EPROTOTYPE for a bound socket of another kind, ECONNREFUSED for a file nothing is bound to, the permission check first, nothing queued on the listener). A lock on a directory is neither read nor run on Linux.
+
+**macOS.** The update moved the machine from 26.4 to 27.2.1 under the work, so every figure I had measured "on macOS" was a figure about the old system. I retook them all on the new one (the datagram look in each socket state, the directory lock, the sandbox that answers EPERM for a link onto a taken name): the same.
+
+**Now.** One batch on the final tree, started 13:18Z under a lease that ends 15:12Z. Then the round 27 close with the turns in it, and round 28 on Opus at max effort.
+
 ## 2026-11-10: Stratum round 27: eight P3s on the new listener, and what fixing them turned up (written, not yet committed)
 
 **State when this was written (committed 21:20Z).** The fixes are in the private
