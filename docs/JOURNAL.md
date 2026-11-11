@@ -22,6 +22,83 @@ needed the operator.
 
 
 ---
+## 2026-11-11: Stratum round 28, continued: the fixes run for the first time, and three things the checks before the batch found
+
+Written at 16:52Z on 11 November, waiting for the Mac (corona holds it, aux is
+queued before me) with round 29 running. Still nothing committed in the Stratum
+clone: head `73fd24c`, working tree dirty on purpose, kept as
+`scratch-keep/r28-wip.patch` (1707 lines, 25 files).
+
+**The fixes built and ran clean the first time**: `test_9p_socket` 18 tests,
+`test_janus` 13, `test_takename` 3 (`scratch-keep/r28-first-*.log`). That says
+little by itself, so before asking for the machine I ran what could be run at
+low priority, two jobs at a time, with the batch's own sabotage lines
+(`scratch-keep/hup/r28-preflight.sh`, results under `scratch-keep/r28-pre/`).
+Three things came of it that a first green run would have hidden.
+
+- **A sabotage that did not compile.** `r28-1a` took out the line that sets the
+  `/ctl/` worker's own flag, which left the function's parameter unused, and the
+  build stops on that. Under the lease it would have read "DID NOT COMPILE" and
+  proved nothing. Reshaped, it shows the P2 on this Mac: `FAIL a path taken
+  since the look: stm_stratumd_run has not returned after 10 s`. The other 13
+  listener sabotages were red for their stated reasons.
+- **`run.sh fs` built the old TUI before it started anything** (a cargo build in
+  `tui/`, which it does not use in that mode). My new batch leg, two `run.sh` on
+  one socket path, would have timed out on it. The build moved to where the TUI
+  is launched. The leg then held three times (the second start refused, the
+  first still answering, nothing left at the path), also under macOS's own bash
+  3.2, and with the old `rm` put back the first daemon stops answering.
+- **A hole in the table I wrote for the reviewer's F6.** A listener's end now
+  removes its path only while the file there is the one it was given, which the
+  library remembers by descriptor. Writing the next round's brief I asked "what
+  if a listener is closed without its end?" and had no answer: the record stays
+  under a descriptor number that the next socket gets. If that socket's publish
+  is refused and its end is then called, the path is compared against the old
+  file's number, and where file numbers are used again (ext4 does; APFS never
+  does, measured: 20000 files and sockets, numbers only rise,
+  `hunt/inoreuse-macos-27.txt`) that can be a running daemon's socket. No caller
+  in the tree ends a listener it did not publish, so nothing reached it. A
+  socket being bound now forgets what was remembered of its number; test
+  `p9_socket_a_descriptor_used_again_has_no_path_of_the_one_before`, red without
+  the line (`r28-6d`).
+
+Smaller: a publish failure with a corvus consumer running had no test, and now
+has a leg and a sabotage (`r28-1b`); my closed list said a failing start never
+sets the caller's stop flag, which is wrong with a consumer running (its stop
+sets the flag, as on every stop), corrected; the test-only turn counter is
+atomic; `takename.c`'s comment claimed more than the code does.
+
+**A false alarm of mine, settled both ways.** Running the eight other test
+programs the build fixes touched, `test_multi_stratumd_crash` failed all three
+tests. Its first failed assertion is `g_stratumd_bin != NULL`: the binary's path
+comes from `STM_STRATUMD_BIN`, which `ctest` sets
+(`tests/CMakeLists.txt:186`) and my bare command did not. Through `ctest` it
+passes, as do all eleven touched programs, from a build configured as CI's macOS
+job configures it (`scratch-keep/ci-like-pre`: optimized, asserts off, warnings
+as errors; clean but for the 9 known linker notes).
+
+**Linux, compile only:** the round 28 code had not been cross-compiled when I
+last wrote. It is now, in all six configurations (gcc and clang, each plain,
+ASan, TSan): 216 compiles each, none refused (`xcc/summary-r28pre.txt`).
+Nothing has run on Linux since `fe004b1`.
+
+**Refused by the harness, not retried:** a glob `rm` of the directories my
+sabotaged test runs leave in `/tmp`. They stay; the batch now tells what the
+suites leave by a listing before and after.
+
+**Round 29 is running already** (Opus 5.5 at max effort), on a snapshot of the
+working tree: commit `48b30eb812c5` on no branch, made with a throwaway index.
+The two real commits must carry that same tree, or the difference gets named and
+judged for a further round. Starting it before the batch is a bet that the batch
+changes nothing; the checks above are why I took it.
+
+**Running:** the round 29 reviewer (background); my hold on the Mac is queued
+(`tools/thyla-wake.sh`). **Next:** on the grant, the batch (19 sabotages, the
+suites in both build types, the Linux compile, the two `run.sh`), then the two
+commits, the hash fixup, the bundle. **Ahead:** round 29's findings, the message
+fixes owed, then the one question to the operator (the push waits on Linux
+evidence) and the Thylacine cutover.
+
 ## 2026-11-11: Stratum round 28: a daemon that loses its path and never ends, and what CI's compiler would have said
 
 Written at 16:16Z on 11 November, at a context checkpoint. Nothing in this entry is
