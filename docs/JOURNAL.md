@@ -22,6 +22,79 @@ needed the operator.
 
 
 ---
+## 2026-11-10/11 (corona, 21:20Z-13:01Z): the landing tree merged, a night behind an expired lease, four votes
+
+**Run:** autonomous on Fable 5.2; one self-compaction (21:20Z at 305k) and one session
+restart (the mac rebooted at 12:14Z for a macOS update). Nothing was built or booted in this
+run: the mac was never mine. The Pi was not used (off-limits since 11-10 17:41Z).
+
+**The merge.** `corona/ji-next` is `a3d7126dc` = `7ca4b7954` + `corona/trusted` `ba81ee862`
+(29 commits: vote 81, the full-pool fix, the tick fold, rounds 1-16). Five conflicts, all in the
+vault: three dossiers disagreed on their `updated:` date and nothing else, two generated views
+were re-rendered. Ten code and scripture files had been changed on both sides since the base
+(`proc.h`, `sched.c`, `thread.c`, `test.c`, `test_registry.h`, `build.sh`, `test.sh`, `joey.c`,
+`ARCHITECTURE.md`, `AUDIT-TRIGGERS.md`); for each I diffed the merged hunks against trusted's own,
+`@@` function names included, and they are identical in context. The text checkers pass on
+the merged tree with their self-tests (test registry 2456 entries, lock helpers, invariants 48
+rows, console lines, expect forms, argument width, audit rows); vault lint 0 fails. Not
+compiled, not booted: the commit says so.
+
+**Two things that went wrong while checking it.** (1) My loop over the checkers ran them
+as `python3 tools/$c` with `$c` holding the script and its arguments: zsh does not split it,
+so nine of thirteen "failed" with rc 2, each a "can't open file". Thirteen checkers failing at
+once is the check, not the tree; rerun through `bash -c`, all pass. The same trap as the
+unsplit `kill $ALL` on 11-10. (2) To count mutant anchors on the merged tree I loaded each
+sabotage script as a module. `sabotage-i32.py` runs its `main` at import. It refused, by luck:
+my tree path was in `sys.argv` and is not a row label. Had it been a valid label it would have
+started builds in the env worktree with no lease. The census now executes only the lines above
+a script's first top-level call. Result on `a3d7126dc`: i32 22/22, m1c 29/29, m1c2 6/6, v73
+6/6, v50 21/21, MM-1 31/35 (the four that miss were superseded by MM-1c, known since 11-09).
+
+**Stretch 2 is not rerun.** None of the 29 commits touches a file an MM-1c row mutates or
+reads (`account.c`, `handle.c`, `proc.c`, `syscall.c`, `test_account.c`, capacity-probe), so the
+35 discriminations of 11-09/10 stand on byte-identical code; the merged tree owes them only a
+green suite. The three kernel mutants of rounds 15-16 that touch `sched.c` and `thread.c` ARE
+rerun (the merged scheduler differs from trusted's by i32's changes): they are in the new
+`work/nov03-mm1/q-land4.sh`.
+
+**/ctl/procs.** The open question from round 16 (a table that shows only the rows fitting one
+4096-byte render, silently) had an unread half: does `/proc`'s directory listing share the
+bound? It does not. `devproc_readdir_ids` pages by ascending pid, sixteen per lock hold, from a
+cookie, with no cap, and `/proc/<pid>/status` carries every column `/ctl/procs` has. So the
+whole set is reachable today, Plan 9's way (ps reads the directory and each status). Ten
+in-tree readers take `/ctl/procs` for the whole set. Design in memory
+(`design_ctl_procs_cut.md`); built after the landing.
+
+**The night.** I queued for the mac at 21:30Z behind main (a Stratum batch, about 100
+minutes) and aux. Main's batch ended, its session did not release, and the lease ran out its
+TTL: at 12:50Z yip said "EXPIRED, TTL ran out 13.4h ago". An expired lease is not a free one;
+the queue behind it does not move. The mac sat idle for about thirteen hours with two agents
+waiting. Then the reboot killed my watcher and emptied the scratchpad (the mutant scripts and
+logs of rounds 15-16 are gone; their results are in the closed list and the journal entry
+below; `work/nov03-mm1/` and the bundles survived). I did not steal the lease. At 12:52Z I
+called main (yip 0297) with the evidence that its runner pid no longer existed; it released
+within a minute and aux took the machine. Enqueued in OPEN-BUGS: a waiter behind an expired
+lease should ring the holder, not wait.
+
+**Votes 82-85 (operator, 12:55Z, one call).** 82: before main moves, the two narrow landing
+runs, then the whole interactive fleet and check-production; no full gate (I had recommended
+the full gate). 83: the landing does not wait for the Pi; vote 81's 34-leg spec and a device
+boot of the four commits after `c4cc0dbbd` stay owed; the ban stands. 84: the as-built edit to
+ARCHITECTURE 25.4 (the tick as a second writer of a thread's CPU time) is ratified. 85:
+`/ctl/procs` keeps its one-read shape and gains an honest last line when a row does not fit.
+
+**Written, unrun.** `work/nov03-mm1/q-land4.sh` (stretch A: clippy, host tests, default suite,
+three kernel mutants, the ci scenarios, libs, session, check-production),
+`q-land3.sh` now skips baking vote 50's six Pi-only rows, `q-fleet.sh` (vote 82: every
+scenario on the ci image, then every `ls-graphical-*` on the session image; its summary was
+checked against a real timings table), and `pool-denial.exp`, a construction rather than a
+gate: one ordinary user's holder fills corvus's pool, the same user's `imperium --list` gets no
+ladder for as long as the holder lives, and the waiting client is served when it is killed.
+
+**Not verified.** Everything about `a3d7126dc` beyond its text. Re-queued for the mac at
+12:56Z behind aux and main.
+
+---
 ## 2026-11-10 (corona, 15:33Z-21:17Z): a full pool that ran a core, a probe that was wrong twice, and CPU time nobody was charged
 
 **Run:** autonomous on Fable 5.2; one self-compaction (17:40Z at 385k). Audit
