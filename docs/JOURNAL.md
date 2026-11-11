@@ -22,6 +22,87 @@ needed the operator.
 
 
 ---
+## 2026-11-11: Stratum's unpushed messages rewritten, and the push check's one red: a file under third_party
+
+**What this stretch was.** The two owed fixes to commit messages, then the
+read-only check that stands before the Stratum push. All of it is in
+the private clone (`stratum-private/tidy-mgr`); nothing is pushed.
+
+**The message rewrite.** `ad2d88a`'s message held one non-ASCII character
+(U+00E9, in a commit about writing that very character as an escape), and
+`fe004b1`'s said "within 2 ms" of a measured 2070 us. Both sat under 33 and 7
+later commits. A message cannot change without its commit's hash changing, and
+every later hash with it, and 30 of the 34 messages name earlier commits of
+the chain. So the 34 commits from `ad2d88a` upward were made again by
+`git commit-tree` (`scratch-keep/msgfix/rewrite.py`): the same tree, author
+line and committer line each, the two words fixed, and each of the 80
+seven-character names of a chain commit replaced by its commit's new name.
+
+What shows it did only that: `verify.sh` there compares the two chains by
+plumbing and not by the rewriter's own map. Position by position the trees are
+equal and the author and committer lines are equal; every changed message line
+(74 lines in 30 messages, `v-msgdiff`) is one of the three kinds, counted by a
+second script that masks them and finds no line left over; no new message
+names an old hash (80 lines did before, the control); every hash a new message
+names is an ancestor of the commit naming it. The verifier is red three ways:
+given the old chain as the new one, given a chain one commit short, given a
+commit with the right message on another tree. The tip's tree is the old
+tip's (`9ba319f`), and the round 28 close is still the tree round 29 read
+(`27140a4f`), so the audit rounds and the batch stand as they were: they are
+about trees.
+
+The branch was moved with `reset --soft` (tree equal, so the working tree was
+clean before and after) and the old chain kept under
+`refs/keep/tidy-mgr-pre-msgfix` (`eb80360`), which the bundle carries too.
+The evidence files and memory lines of the last week call commits by their old
+names; `scratch-keep/msgfix/map.txt` is old, new and subject for all 34. The
+plan's rows named 18 of those commits in 33 words: `815f7b0` replaces them,
+and its message carries the table, because a tree earlier in the series still
+shows the old names.
+
+**The push check found something of mine.** `push-check.sh` at `815f7b0`:
+messages ASCII, added lines ASCII, identities right, and FAIL on "third_party
+tree identical". The Linux build fixes (`7dced31`, was `92220ff`) had changed
+`third_party/CMakeLists.txt`: `XXH_STATIC_LINKING_ONLY` given to xxhash's
+users alone, and clang's `-Wno-macro-redefined` dropped, so gcc would stop
+warning about `xxhash.c`'s own definition of the macro. No vendored source was
+touched (the two vendored trees are identical to the base's), and I had been
+carrying the rule in my notes as "third_party sources stay pristine". The rule
+as written (`docs/agent/STRATUM-COORDINATION.md`) is "`third_party/` stays
+byte-pristine": the directory. My paraphrase was narrower than the rule, the
+round 29 reviewer was briefed from my paraphrase, and only the mechanical
+check, which compares the whole directory's tree hash, read the rule as it is
+written.
+
+**What I did about it, and what I did not.** The change was a tidy-up of one
+warning that gcc has printed in every build since the file was written; no
+build refused over it. So it is taken back: the file is the base's blob again
+(`afa91d1`), and T1.1 gains a sentence saying the warning is there and why.
+Two other ways were open and not taken. The same effect can be had from the
+root `CMakeLists.txt` by editing the xxhash target's properties after it is
+defined; that would honour the rule's letter while describing one library's
+build in two places, which is a workaround, not a fix. And the operator could
+be asked whether the project's own build file under that directory counts;
+the rule is explicit, the gain is one warning, and the question list is long
+already, so it is told, not asked: the one-word fix is theirs to allow.
+
+**Not yet committed, and why.** The restore is in the working tree, with its
+plan sentence, uncommitted. Its commit should say two measured things: that
+the release binary is byte for byte the one the batch tested (the restored
+file adds a definition and a warning flag to one compile, which should change
+no code), and that a gcc cross compile of `xxhash.c` warns and is not
+refused. Both need a compiler run, and the Mac is held by another agent for a
+timing reading that asked for no builds at all until it is released. So the
+commit waits for that; the decisions for the operator do not, and go out
+first.
+
+**Also seen.** The operator's checkout `~/projects/stratum` reads "ahead 2" of
+its `origin/main`: its local `main` is `471a339`, which is what the remote
+has; its remote-tracking ref is two commits stale. Nothing there is unpushed.
+`qemu-system-aarch64` is on this Mac and no container runtime is, so a Linux
+guest under QEMU is one more way to get a Linux run without the Pi or a cloud
+machine; it joins the options put to the operator.
+
 ## 2026-11-11: Stratum rounds 28 and 29 closed: a clean round, a batch all green, four commits
 
 Written at 18:34Z on 11 November, at a context checkpoint. The Stratum clone
