@@ -22,6 +22,84 @@ needed the operator.
 
 
 ---
+## 2026-11-11: Stratum round 28: a daemon that loses its path and never ends, and what CI's compiler would have said
+
+Written at 16:16Z on 11 November, at a context checkpoint. Nothing in this entry is
+committed in the Stratum clone yet: the fixes are in its working tree (kept as
+`scratch-keep/r28-wip.patch`), compiled only as far as a syntax check, and not
+run. The clone's head is still `73fd24c` on `978eda3`.
+
+**Round 28** (the reviewer on Opus 5.5 at max effort, since round 27's close was
+written by Fable; its model line the same at start and end) read `74080a5..978eda3`
+and returned 0 P0, 0 P1, 1 P2, 5 P3. I checked each against the code and each
+stands.
+
+- The P2 is in code I wrote last round. When `stratumd`'s last step, giving its
+  FS socket its path, fails because something took the path since the look, the
+  tear-down joins the `/ctl/` worker; that worker's loop ends only on the
+  daemon's stop flag, and on that way out nobody sets it unless a corvus
+  consumer runs. On macOS a shutdown of a listening socket wakes nothing (the
+  reviewer measured ENOTCONN and a silent poll; my own probe file had the same
+  ENOTCONN and I had not drawn the conclusion), so the daemon that loses the
+  race round 27 was about says it failed and then never ends, its image locked.
+  Three older ways out had the same shape. The fix gives the worker a flag of
+  its own that the stop sets.
+- The turn (the directory lock) was asked for by every start and waited for 100
+  sleeps, which the reviewer timed at 165 to 209 ms, not the tenth of a second
+  my texts and my last report said. Anyone can keep `/tmp`'s lock, and the C
+  test program's roughly 420 listens there would then overrun its minute. Now a
+  start asks for the turn only if it finds a socket, the wait is by the clock,
+  and that program's sockets are in a directory of its own.
+- A daemon's end removed whatever was at its path. This is older than the arc
+  and I had it open from my own reading as well: now the end removes the path
+  only while the file there is the one the socket was given it as. `run.sh`
+  removed the path before every start, a running daemon's too; it no longer
+  does, and it waits for the daemon's own readiness line.
+- The rest are words, and one Linux-only reading of a system-call filter's EPERM
+  that I can compile here and cannot witness.
+
+A follow-up round is owed: these change the stop path, the turn and a
+listener's end.
+
+**While the reviewer ran** I did the two things the last entry left owed.
+
+The whole-tree Linux compile found what the Pi never could, because the Pi's
+warnings-as-errors builds were not optimised and CI's are: gcc at `-O2` refuses
+seven test files (six `strncpy` into a socket address; `test_ctl.c` ends a
+full 4096-byte reply one byte past its buffer, and 26 sites there copied a
+reply's length unbounded), and CI's gcc thread-sanitizer job stops on two
+`atomic_thread_fence` calls. So the tidied tree as it stood would have failed
+CI's Linux gcc jobs at the build. I first copied the flags by hand; then found
+that the project's own CMake configures for Linux with the cross gcc (and with
+clang over the gcc's sysroot), which gives the build's own commands: at
+`73fd24c` gcc refuses 7 of 216 compiles and 9 under tsan; with the fixes gcc
+and clang, each plain, asan and tsan, refuse none. Each fix taken back on a
+copy turns the check red, except the buffer's extra byte, which the bounded
+copy makes invisible to a compiler (said so in the plan row). Nothing was
+linked or run on Linux; that is still owed. One file is not covered: liboqs's
+configure step was refused by the harness as external code and I did not go
+round it.
+
+Upstream CI's reds I had recorded as "cause unread". They are read now from the
+job logs: the gcc build break was `leaf.c`'s indentation, which the tidy tree
+fixed on 5 November, and the test failures are the io_uring injection gap and
+the io_uring reaper, both also fixed in the tidy tree then, with the sanitizer
+reds that the plan's CI row already lists as untriaged. I had lost that across
+compactions and reported it as unknown; the open-bugs file has the correction.
+
+**Wrong turns.** I wrote `tests/tsock.h` with a redirect without looking, and
+the file existed (eleven users); `git status` showed `M` where I expected `??`,
+and it went back from the commit byte for byte before anything else touched it.
+I typed a time ("15:5x") into the closed list and replaced it with the measured
+one (15:32Z). My first script for the reply copies asserted on a pattern that
+was too broad and stopped itself twice before writing anything.
+
+**Running:** nothing. No lease held or armed. **Next:** compile and run the
+three C test programs for the first time, queue the Mac, the batch
+(`scratch-keep/hup/r28-check.sh`: it now also builds and tests with CI's build
+type on this Mac, compiles for Linux through the project's CMake, and runs two
+`run.sh` on one path), two commits, then round 29.
+
 ## 2026-11-11: Stratum round 27, continued: a restart that took the evidence, and a race I had written off
 
 Main line, Fable 5.2. Nothing is committed in Stratum yet in this stretch; the round 27 fixes are still a working tree on `74080a5` in the private clone (saved as `scratch-keep/r27-wip2.patch`), and the batch that gates their commit is running as this is written.
