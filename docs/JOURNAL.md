@@ -22,6 +22,71 @@ needed the operator.
 
 
 ---
+## 2026-11-11 (corona, 13:04Z-13:34Z): the process table from /proc, written while queued
+
+**Run:** autonomous on Fable 5.2, resumed from the 13:04Z self-compaction. The mac was
+held by aux and then main (Stratum round 27, to about 15:00Z); I was queued behind them
+the whole time, so nothing here was compiled or booted. Everything below is on a new
+branch, `corona/procs` (worktree `thylacine-corona-pr`, off ji-next `a3d7126dc`), as one
+WIP commit, `825216fe9`. The landing tree was not touched.
+
+**What was written (vote 85).** `/ctl/procs` now ends with one fixed line when a row
+did not fit its 4096-byte render, and the readers that reason over every Proc read
+`/proc`'s directory and one status per pid through a new `libthyla_rs::procs`: ps,
+prowl, srvfull-probe, halcyon's loaded-systems list, and diorama. The census found
+that `pouch-hello-fs.c` only `stat`s the file, so no C twin was needed.
+
+**Three things the reading turned up, none of which the design note had.**
+1. *Status could not carry the table.* `/proc/<pid>/status` printed the lifecycle word
+   (`state_name(p->state)`, devproc.c), while `/ctl/procs` printed STOPPED for a
+   job-stopped Proc (`procs_state_name`, devctl.c). The design memory said the reader
+   move needed no kernel change; it did. Both files now call one `proc_state_word`
+   (proc.c). Plan 9's status and Linux's `State:` put the stop in the same field. I
+   took that under the standing 2026-09-01 authorization, since a vote cannot be asked
+   while a lease is queued; it is listed for ratification.
+2. *A Proc's name was raw bytes.* `proc_set_name` (proc.c:1501) copied the exec path's
+   basename byte for byte, and every render prints it raw. The name is the first line
+   of a status, so a newline in a file name puts a forged `state:` or `principal:`
+   ahead of the real one; in `/ctl/procs` it forges a row; a space makes ten tokens,
+   and prowl's parser dropped a ten-token line, so a program named `a b` was absent
+   from prowl. Two comments asserted "no embedded spaces" and nothing enforced it. The
+   name now has one alphabet (0x21..0x7E, `?` otherwise). Whether Stratum or devramfs
+   lets a user create a name with a newline I have not checked; a space is enough.
+   Enqueued at 13:15Z before fixing.
+3. *Diorama was the worst reader.* It read `/ctl/procs` through a 2048-byte window,
+   about thirty rows, to decide which pids belong to a container, and listed at most
+   64. A container on a busy box lost members. It now walks parent links per pid
+   through status. The walk has no depth bound and still ends: a parent is always
+   older than its child (ids ascend and are not reused; an orphan goes to init or
+   kproc, proc.c `proc_reparent_children`), so each step must lower the pid, and a
+   link that does not admits nothing.
+
+**Wrong turns, and what caught them.**
+- The first witness I wrote for ps counted `sleep` rows. It would have passed on the
+  broken tree: the old table walks from kproc with children prepended, so seventy new
+  sleeps are among the rows that fit and the old daemons are the ones cut. The
+  scenario now compares ps against two `/proc` listings taken around it: a pid in both
+  was alive throughout the ps, and is owed a row.
+- The scenario's last leg failed on its own end marker after `exp_continue`; found
+  re-reading it, before any run.
+- A format check over the seven edited Rust files failed for all seven. That was the
+  check (`--config-path` named a directory with no config). Rerun, it reports style
+  differences only, no parse error; an unedited file fails it too, so its rc says
+  nothing about my edits beyond "this parses".
+- vault-lint refused the commit: a new scenario that matches `EXTINCTION:` must be
+  declared in `abi-boot-banner`'s mirrors.
+
+**What "written" covers.** Text only. No file has met a compiler, no test has run, no
+witness has gone red or green. The seven host tests in `procs.rs` need a
+`libthyla-rs:host-test` pass in `tools/test-rust.sh` that I have not added or tried.
+The dossiers, the manual and the audit-trigger rows are not written; an audit round is
+owed (proc.c, devproc.c and devctl.c are trigger surfaces). The owed list, in order,
+is at the tail of the `design_ctl_procs_cut` memory.
+
+**Still owed to the mac, unchanged:** landing stretches A and 3 and the fleet on
+`a3d7126dc`, then the fast-forward of main; then a hold for this branch.
+
+---
 ## 2026-11-10/11 (corona, 21:20Z-13:01Z): the landing tree merged, a night behind an expired lease, four votes
 
 **Run:** autonomous on Fable 5.2; one self-compaction (21:20Z at 305k) and one session
