@@ -22,6 +22,114 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 11:50Z-12:09Z): the whole fleet came back with six findings; main did not move
+
+**State.** Fleet 2 ran 08:08:01Z-11:50:38Z on `corona/ji-fix` `0f8e9ff3e`:
+thirteen images, 123 scenarios (`work/nov03-mm1/fleet2/q.log`). 112 passed in
+some image. Six ran nowhere, and those are the six this host cannot run (no
+`virtio-gpu-gl`), as predicted. **Five failed with no pass anywhere, each on
+all three attempts, and two more passed only on a retry.** `main` is where it
+was (`26f738f5a`). The mac is released; I am queued for it again behind main
+and aux. `ji-fix` is now `158aa8f73`, a work-in-progress commit that has not
+been built.
+
+The landing bar (vote 82) is the whole fleet, and the fleet is not green. I
+enqueued the result in the bug list at 11:51Z, before reading any log, and then
+read each failure from its own log.
+
+**The six, in the order of what they say about the system.**
+
+(A) *A kernel test failed on one boot.* `phys.drain_meets_live_owners` printed
+`FAIL: the drainer never drained`, the suite ended 2455/2456 and the boot went
+extinct (`fleet2/F-logs/ls-ci-ls-gfx-session-image.attempt1.log:58-59`). The
+test is mine (the magazine lock's guest twin). 162 other boots of this fleet
+passed it; so did 244 of fleet 1's. Reading the test: three owner kthreads are
+placed on peer CPUs and each runs a fixed 4000 iterations; the drainer then
+loops while any is still running. `drains == 0` means all three had finished
+before the drainer's first pass through its loop. Nothing in the kernel orders
+those, so the assertion encoded a clock. I do not know what kept the drainer
+away for the owners' whole churn on that boot -- the guest scheduler taking the
+thread off its CPU, or the virtual CPU itself not running -- and I have not
+written either down as the cause. The rewrite makes the owners churn until the
+drainer releases them (after 64 drains beside a live owner, with a ceiling so a
+dead drainer fails instead of hanging), and a failure now prints the wait before
+the first drain and the context switches the drainer's CPU made in it, which is
+the measurement that would tell the two apart.
+
+(B) *One boot stopped in `jc-probe`'s mask rung.* The fleet reported it as
+`ls-gfx` timing out on aurora's selftest line. The log says otherwise: its last
+line is `jc-probe: leg maskstop`, and the passing run's next line (`leg exit`)
+never came (`F-logs/ls-ci-ls-gfx.attempt1.log:5006`). That rung sends its `^Z`
+on a clock; I wrote that down from the source at 02:22Z this morning and wrote
+the fix on `corona/fgtick`, which is still unbuilt. It has now been seen, once
+in 163 boots. I cannot show that the late key is what stopped *this* boot: the
+probe does not echo its transcript, and the scenario gave up before the probe's
+own watchdog could name the leg.
+
+(C) *Console-mode inline media is unreachable from a login.* `ls-gfx-jpeg` and
+`ls-gfx-inline-view` on the console-renderer image: `view: /test.jpg decoded
+640x400 ...; not displayed (no /srv/halcyon (renderer not posting))`, although
+`halcyond: /srv/halcyon posted` is in the same log. Since 2026-10-01 (`417c8caeb`,
+"D7") login mounts a private `/srv` with twelve fixed routes
+(`usr/login/src/main.rs`, `private_service_registry`), and `halcyon` is not one
+of them; the design says "No home-*, halcyon-* or boot-test service routes".
+`main` has no such function, and both scenarios are unchanged since `main`. So
+this is a regression the landing would carry onto `main`, in work I merged and
+did not write. It is ours. Nothing ran these two scenarios on a tree with D7
+before today, because they need an image no routine gate bakes.
+
+(D) *A host error was counted as a guest failure.* `ls-halcyon-pointer` reads
+the cursor plane with `tools/interactive/vnc_capture.py`, which imports Pillow;
+neither `python3` on this host has it. The scenario booted, drove the guest and
+reported the traceback three times.
+
+(E) *The DOSBox session scenario fails, cause unknown.* DOSBox starts and runs
+its program (I looked at `build/session-dosbox-pane.png`); after the typed
+`exit` its surfaces retire and the layout goes back to two tiles, but the
+status line the scenario waits for (`exit 0 ... panes 2`) never comes. The
+third attempt did not get as far as the pane. The scenario is unchanged since
+`main`.
+
+(F) *My own scenario failed on its first boot.* `ls-halcyon-paste-flow` got
+through three of its four legs and then said `Nora left another way: nora:
+EXIT path=quit ` (once `path=qu`). The accepted line is `nora: EXIT path=quit
+code=0`; the failure arm was a regex for "any EXIT line" with no line end, so
+it matched the first half of the accepted line when the serial delivered it in
+two reads. That is the hazard I have a pinned memory line about (an unanchored
+capture on a partial chunk), written for a number; I wrote the same thing for a
+line.
+
+**What is fixed, and exactly how far.** `158aa8f73` (unbuilt, unbooted):
+
+- (A) the test, as above. `kernel/test/test_phys.c` compiles with the build's
+  flags (the first try did not: `uart.h` was missing, and the offline check
+  said so).
+- (F) the arm ends on `[\r\n]`, in the scenario and in `ls-halcyon.exp`'s
+  `menu ran:` arm, which had the same shape and was passing on chunk boundaries.
+  A scripted serial shows both states: the old arms say "another way" on the
+  split line and the new ones say "left"; a different exit path is still caught,
+  with its whole line.
+- (D) `lc_require_host_pil` exits 77 before a VM boots. With this host's
+  `python3` it skips; with a stub that imports, it returns.
+
+None of that has met a guest. (C), (E) and what stalled (A)'s and (B)'s boots
+are open.
+
+**What changes in the plan.** Main does not move on this fleet. The mask rung's
+fix has to go *into* the landing, not after it: it is a boot-fatal probe that
+has now failed once in 163. So `corona/fgtick` gets its lease before the
+landing, with one more leg (the late key on the OLD rung must go red). (C)
+needs a decision I should not take alone if it changes login's route policy;
+(E) needs a control on `main` or a diagnostic run. Then the affected images run
+again.
+
+**A wrong turn worth keeping.** At 11:27Z, answering a peer, I looked at the
+fleet's log, saw eleven of thirteen images done with their `PASS` lines in the
+tail, and wrote a marker that read as progress. The five failures were already
+in that file, above the tail I printed.
+
+
+---
 ## 2026-11-12 (corona, 08:43Z-08:56Z): the wait used for reading; the lost stop key gets a proposal; a mutant that needs no weakened test
 
 **State.** Fleet 2 still runs on `corona/ji-fix` `0f8e9ff3e` (runner pid 18777;
