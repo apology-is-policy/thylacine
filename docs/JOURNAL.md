@@ -22,6 +22,68 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 23:38Z-02:21Z): the whole fleet found two things the narrow runs could not; main did not move
+
+**What ran.** Queued behind aux until 00:12Z. In the wait: corona/procs merged with the landing branch
+(547178a0e) and round 17's cut-row rule carried to that branch's status parsers (9608dc4f2), both unbuilt. On the
+grant: the owed mutant row `answerstall` was red at 00:18:10Z with the line written for it ("answer: the seat took
+the device's answer for a stall"), then vote 82's whole interactive fleet on ji-next 62bc521e0, 00:18Z-01:59Z
+(`work/nov03-mm1/fleet/q.log`). ci image, 123 scenarios: 75 PASS, 41 SKIP, 7 FAIL. Six of the seven are the
+session-image scenarios refusing the ci image; they ran in the second half (session image, 14 scenarios: 10 PASS,
+4 SKIP, no retry). The seventh, `cpu-gate`, failed three attempts in three. One scenario, `viv-console-ctrlc`,
+passed only on its second attempt. Mac released 01:59Z by the waiter.
+
+**Finding 1: cpu-gate, deterministic.** It failed at `cat /ctl/9p-sessions`: its pattern for a conn row did not
+match. 041db9e33 (this arc, 2026-10-03) put the admission figures into the row between msize and the kind; the
+per-row-owner wall and this scenario leg came from main on 2026-10-06, written against main's row. The merge had
+no textual conflict and my stretch A list did not contain cpu-gate. Reading the formatter to fix the pattern found
+the other half: the same merge left the admission SUMMARY line outside main's wall, so a reader running as none,
+who is shown no row (vote 2026-10-06, Plan 9's nonone), was still shown how many connections and login sessions
+exist. Fix a81d2432e on corona/ji-fix: `format_9p_admission` returns for a reader the rows are hidden from; the
+kernel test asserts both sides; the two patterns spell the row as printed. The per-row figures stay visible to an
+ordinary reader: they move when a connection is made or freed, not per message, which is what IMPERIUM 11.3
+item 10 withholds.
+
+**A wrong turn inside that.** I checked the new patterns against the kept transcript with Tcl's regex engine and
+they matched nothing. The patterns were right; the saved transcript is script(1)'s capture and ends lines in
+CR CR LF where the live stream has CR LF. Printing the raw bytes showed it. With that allowed for: 13 withheld
+rows and 2 shown match, the old patterns match none, and two altered copies (nothing withheld; everything
+withheld) each leave one pattern with no match.
+
+**Finding 2: a boot went extinct, once.** `viv-console-ctrlc` attempt 1: joey's boot-time job-control probe
+printed `leg stop`, then its watchdog failed it, joey exited non-zero, EXTINCTION
+(`work/nov03-mm1/fleet/vcc1.txt:4940-4964`). Counted over tonight's logs: 1 in 170 boots that reach that leg.
+The leg typed `sleep 30`, slept 400 ms, sent ^Z. The probe's own comment says what that leaves: the shell must
+spawn the job and hand it the terminal first, or the ^Z reaches the shell and no `Stopped` comes, and the 400 ms
+is wall-anchored while the shell's progress is not. In the failing boot tapestryd's pass timer printed a 333 ms
+pass inside that window; no other boot of the 170 has such a line in its stop window. That is a fit, with one
+independent in-guest measurement beside it. It is not proof of what that boot did, and I have not called it one.
+Fix 8d1a82b50: the probe sends no signal on a clock. It polls the pty's foreground group from the master side
+until the job holds the terminal, at all six signal sites; the stoppable job is a new `debug-child tick`, and the
+re-stop leg also waits for a TICK written after the job was stopped, because the shell hands the terminal over
+and then continues the job, and a ^Z between the two is spent. A handoff longer than the old 400 ms now prints
+its duration, so a boot the old probe would have lost says so.
+
+**What "fixed" covers.** Nothing yet: both commits are unbuilt. `work/nov03-mm1/q-fix12.sh` is written and its
+mutant anchors dry-ran on both trees: the suite and cpu-gate at the fixed tip, the none gate removed (the kernel
+test must fail on the summary assert), counters shown to everyone (cpu-gate must fail at the withheld leg), and a
+shell made to sleep 700 ms before the handoff, and between the handoff and the continue, against the OLD probe
+(must hang at `stop` and at `restop` with the fleet's signature) and the new one (must pass). Then the whole
+fleet again on the fixed tip. Audit round 18 (Opus, max) is reading the two commits.
+
+**Still open, recorded.** The 41 SKIPs of the ci half are not enumerated yet: a skipped scenario is lost coverage
+and I have not read each reason. The mask rung's child still unmasks on its own twelfth tick (about 2 s for the
+driver). `tools/interactive/pty-4.exp` sleeps 1 s before each ^Z, the same assumption in a scenario. The shared
+npxf binary, the generic readers, the six unasked votes: unchanged.
+
+**The reusable part.** A narrow list chosen from what a branch touched cannot see what a merge broke elsewhere:
+two branches each correct, no textual conflict, and the only witness was a scenario neither side thought to run.
+The operator's bar (the whole fleet) is what found it. And a saved transcript is not the stream: check a pattern
+against the bytes, then against a control it must not match.
+
+**Decisions by the operator.** None in this window.
+
+---
 ## 2026-11-11 (corona, 20:45Z-23:38Z): stretch 3 ran on 62bc521e0; one mutant died a leg earlier than I had written
 
 **What ran.** Queued for the mac from 20:45Z to 21:12Z. Stretch 3 (`q-land3.sh`, 21:13:02Z-23:30:30Z, log
