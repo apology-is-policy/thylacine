@@ -22,6 +22,98 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 13:37Z-13:50Z): a second queue wait; the route's one loose end written down for the operator; the DOSBox scenario's cure drafted and held back
+
+**State.** No lease, nothing built. Queued for the mac behind aux (main released
+it at about 13:46Z, earlier than its lease said). Audit round 19 (Opus 5.5, max)
+is running over `0f8e9ff3e..8b1ae5a2c` in its own worktree. Main `26f738f5a` has
+not moved. Trees unchanged: ji-fix `b4d4a1b47`, fgtick `8b1ae5a2c`, both unbuilt.
+
+**The route, read again while the reviewer reads it.** Three questions I had
+not asked of `b4d4a1b47` (login routes `halcyon`):
+
+- *Can a test see the new name in a listing?* No: the registry directory is not
+  readable at all (`kernel/devsrv.c` `devsrv_read` returns -1 for anything that
+  is not a connection), and a census of the tree found no `ls /srv` in any
+  scenario or program (0 files; the same pattern's control, `/srv/` in the
+  scenarios, finds 11).
+- *Does anything assert on the manifest?* Nothing outside login names
+  `tapestry-interaction`, the last name before mine, except its own poster and
+  two design docs. So no count of twelve is written down anywhere to go stale.
+- *Who else falls back to the bare name?* `view` (`usr/view/src/main.rs:183-213`):
+  with `/env/HALCYON_PLACE` empty it opens `/srv/halcyon`, and its comment says
+  a session has no such name. With the route that stops being true on one kind
+  of image: one that has BOTH a halcyond console renderer and a session
+  compositor (the two build levers are independent, `tools/build.sh:4390-4437`;
+  no gate bakes that pair). There a session program without the pane's address
+  would place into the console renderer, as it would have before the private
+  registries and has not since. The request is bounded and carries no authority
+  (I-47), and every pane's programs do have the address, so I do not call it a
+  defect; but it is exactly what the narrower option (route only for the console
+  login) would not reopen. It is now in the vote memo under item 13, with one
+  more fact for the other option: `tools/build.sh:4670` already calls that lever
+  "being retired 14.12".
+
+**The DOSBox scenario: the cure is written, and not committed.** The reading
+from 13:29Z (the legacy bar writes its log line only on a condition change)
+predicts the scenario passes on the instrument image; the proof run has two legs
+for it. Until they have run, the cure stays out of the branch
+(`work/nov03-mm1/prep-dosbox-fix.py`, anchors counted on both trees): the
+scenario reads the profile line the way its sibling does and SKIPs on the legacy
+bar naming the lever, and its hint names the right image. Checked without a
+lease:
+
+- the profile line's real form on both images, from real logs, not from the
+  source: `...; profile legacy (System)` (`f2ctl/main-dosbox-1.full.log:4220`)
+  and `...; profile instrument (System)` (fleet 2's `S-logs`, the media
+  scenario, line 5083), each after "session compositor spawned" and before the
+  first status line;
+- the edited scenario against a scripted serial (`work/nov03-mm1/fake-dosbox/`),
+  eight rows: pass, SKIP on the legacy bar, SKIP on the shell image with the
+  corrected hint, and a red with its own message for no profile line, no pane,
+  no exit, exit 1. The unedited scenario on the same serial is the control: it
+  does not skip on the legacy line and its hint lacks the profile lever;
+- `tools/check-expect-forms.py` clean on it (a planted bad form is caught).
+
+**Where the prediction can fail, said before the run.** Re-reading the key
+(`usr/halcyond/src/statusset.rs:347-368`): on the Instrument bar a line is
+written when the pane count or the running flag changes, but the context TEXT is
+in the key on neither bar. The scenario's second wait wants one line carrying
+both `context "DOSBox-X` and `panes 3`. If DOSBox's title reaches the bar after
+the pane is counted, and nothing else in the key moves afterwards, no such line
+is ever written, on any image. On the legacy boots that passed this wait the
+line came from the condition changing with the focus, title already in place
+(`main-dosbox-1.full.log:4291`). So a red on the instrument image at "did not
+publish its titled native pane", with a `panes 3` line whose context is still
+the shell's, would not refute the reading; it would say the wait is unsound on
+both bars and the bar's key is missing what the bar shows. A red anywhere else
+would refute it.
+
+**Smaller things.**
+
+- `q-fleet.sh`: the session+instrument half now runs with the private Pillow
+  interpreter first on PATH (and logs if it is not there). Every Python tool
+  under `tools/interactive` imports only the standard library, the in-tree
+  `gfx_fp`, and (one file) PIL; both interpreters are 3.14.4.
+- That census found `gfx_fp.read_png`, a PNG reader without Pillow that six
+  tools already use. The memo's third option for item 14 (drop Pillow from the
+  capture tool) is about half the size I first wrote.
+- A trial merge of fgtick into `corona/procs` (aborted, tree clean after):
+  one conflict, the generated coverage view, which a render resolves.
+- `q-fgtick1.sh` read whole once more before it costs a lease: every anchor
+  counts once at the tip, and the late-key mutant's at the old tree too; each
+  text a check greps for exists in the scenario it is expected from; the clippy
+  line is the one that ran green on 11-12 07:08Z.
+
+**A wrong turn, small.** I wrote "13:45Z" into the memo for when I re-read
+`view`, without looking at a clock; the measured bounds were 13:38Z and 13:47Z.
+Corrected to the bounds. My sense of elapsed time across a compaction was off by
+a factor of three (I took eleven minutes for thirty-five).
+
+**Open.** Everything from 13:30Z, unchanged: the six findings' proofs
+(`q-f2fix.sh`, then `q-fgtick1.sh`), round 19's report, the whole fleet at the
+final tip, and the operator's vote on the route before main moves.
+
 ## 2026-11-12 (corona, 12:48Z-13:30Z): the controls on main; one finding confirmed a regression, one explained and not ours alone
 
 **State.** One lease, 37 minutes, one script (`work/nov03-mm1/q-f2ctl.sh`,
