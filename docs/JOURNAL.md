@@ -113,9 +113,15 @@ corona_design_index.md. aux's weave-envelope question went to the operator,
 who voted 96 / 192 MiB at 07:24Z on the three conditions; aux starts from
 main after this landing and I owe aux a turn when main moves.
 
-**Owed.** fix12c's MS line and fleet 2's accounting, unread: they are still
-running. The landing. A live red for cpu-gate's withheld pattern if MS dies
-early again. Both side branches' first builds.
+**The corrected leg, 08:08Z (fix12c/q.log).** With all three kernel tests'
+asserts out of its way, the mutant booted to login and cpu-gate failed where
+I had written it would: a 90 s timeout waiting for the withheld row, "a
+system connection's counters are withheld from michael", and no EXTINCTION.
+So the scenario's pattern has now gone red against a live guest and green
+against the real tip. The fleet started at 08:08:01Z on 0f8e9ff3e.
+
+**Owed.** Fleet 2's accounting, unread: it is running. The landing. Both side
+branches' first builds.
 
 
 ---
