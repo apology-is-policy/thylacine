@@ -22,6 +22,76 @@ needed the operator.
 
 
 ---
+## 2026-11-12: the first image built on the tidied Stratum would not boot, and it was my own fix
+
+**The gate.** Before Stratum's `main` moves, the Thylacine image has to be
+built against the tidied tree and booted. It was, for the first time, at
+Stratum `e7e776d` (worktree `thylacine-b3h3` at `82ceb29ec`, under the mac
+lease 13:26Z to 13:41Z), and every leg was red with one cause: `stratumd:
+bound and ready`, then `joey: stratumd-boot t_attach_9p_srv FAILED`, joey
+exits 1, extinction. The control, the same worktree and commit built against
+today's Stratum `main` (`471a339`), attaches and passes `tools/test.sh`. So
+the fault was the series'. Host CI had been green eight runs running; it
+never runs the guest.
+
+**The cause, read.** `kernel/handle.c` (`handle_dup_common`, the
+NoSrvSpoorDup rule) refuses a second handle on a devsrv Spoor with
+`-T_E_ACCES`: a `/srv` connection endpoint is pinned to the one descriptor.
+Pouch's `accept()` returns that raw kernel descriptor, not one of its tagged
+sockets. The series' stratumd dups each connection so a stop can shut it,
+and in `96cd7ff` I had made it tolerate `ENOSYS` from that `dup`, which is
+what pouch answers for a TAGGED socket. I read that from pouch patch 0056's
+note and never ran it on the guest; the host test's hook set `ENOSYS`, so it
+tested my reading and not the kernel. An accepted connection answers
+`EACCES`, the tolerance never applied, and every connection was closed with
+"no room to track it". That line never reached the console: joey's stderr
+drainer is a thread of joey, and joey returns the moment the attach fails.
+
+**What is and is not established.** The mechanism is read from three trees
+and predicts the symptom exactly; it has NOT been seen on a console, and the
+fix has NOT been booted: corona holds the mac and main is next in the queue.
+Until the gate boots green on the fix it is a hypothesis one variable from
+the red `e7e776d`.
+
+**The fix (Stratum `371ce4d`, private clone, not pushed).** Under
+`__thylacine__` a connection is tracked with no second descriptor and `dup`
+is not called at all, so nothing turns on an errno again. The hook is renamed
+for what it does (`stm_stratumd_test_one_descriptor`: it chooses Thylacine's
+arm on a host). The old test could not have told the arms apart, since a
+`dup` succeeds on a host, so it now counts descriptors: two with the arm,
+three for a control connection without it. Red with the hook ignored and red
+with the arm refusing, as the old code did on Thylacine
+(`scratch-keep/dupfix/sab-summary.txt`).
+
+**Owned, not fixed: joey loses the daemon's last words** (OPEN-BUGS
+2026-11-12). A patch that waits for the drainer to go quiet before joey
+returns is written (`scratch-keep/xthyla/joey-words.py`) and will be booted
+against the failing `e7e776d` build as the direct observation of the errno
+(`scratch-keep/xthyla/boota.sh`). `usr/joey/joey.c` is an audit surface and
+a landing on `main` needs the operator's ask.
+
+**Round 34 answered while the lease was queued (Stratum `9f83fd8`, not
+pushed).** F1: a hard-linked link that later has one name again passes the
+second-name rule, so the link says too little and the directory the links
+lead to is asked about itself (the user's or root's, writable by nobody else
+or sticky); a new key is made and takes its name through that directory's
+descriptor. F2: an empty file another user leaves at the image's name was
+formatted into; refused now without `--force`. Five smaller ones. The volume
+smoke is 96 ok; 25 sabotages each red; with the planting library not loaded
+its fourteen checks fail. One judgement the operator should see: a user whose
+own directories are group-writable (umask 002) now has a key link of their
+own into one refused, and is told how to go on.
+
+**A red I do not understand yet.** The one whole run of the manager's keys
+suite on `9f83fd8`'s tree failed its first death leg: SIGTERM to the manager,
+and the three daemons were still there 30 s later (the manager then ended
+with rc 0 and the session directory was gone, so they were stopped or killed
+just after). The leg's cleanup then raised and skipped the legs after it.
+The same legs alone passed three times in a row. Nothing I changed is on a
+daemon's stop, by reading; that is not a measurement. It is the next thing
+hunted, before the gate and before any push.
+
+---
 ## 2026-11-12: Stratum round 33: a hard link forges the owner the key rule asks, measured on this Mac
 
 **CI run 7 (`43206414972`, on `bf04d36`).** As run 6, job by job. The new
