@@ -22,6 +22,115 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 15:16Z-15:52Z): round 20 found the Pouch stop witness blind to a stop that is never applied; the route witness moves to the image where the name is posted; a scripted guest caught a dead poll before any boot
+
+### The round
+
+Round 20 (holotype-reviewer, Opus 5.5 start and end, max effort, read-only at
+c599536cb, scope `git diff 8b1ae5a2c c599536cb`): 0 P0, 1 P1, 1 P2, 4 P3. With
+my own SF1 that is seven items, all fixed and committed, none built: ji-fix
+27b43c61b, fgtick 9be942310, merged at d5a35336b. A P1 in a follow-up round
+means the close is not clean, so round 21 is reading `git diff c599536cb
+d5a35336b` now. Closed list: memory audit_r20_closed_list.md.
+
+### F1, the P1: silence that proved nothing
+
+pty-susp-pouch.exp exists to prove a stop "by its EFFECT rather than by the
+shell's report". Since 81c36977b (mine, the commit that removed the clocked
+premise) its program wrote a tick only while it held the terminal. The
+reviewer put three facts side by side that I had each read and never joined:
+the kernel arms the stop report when the stop is LATCHED, before any thread
+parks (kernel/proc.c, proc_job_stop_one_locked: `job_stop_req`, then
+`stop_report_pending = true`); ut takes the terminal back as soon as its wait
+returns, and only then prints `Stopped`; and a program that does not hold the
+terminal wrote nothing. So a program that was reported stopped and never
+parked went silent too, ticked again after `fg` with a larger number, and the
+scenario passed. The effect it measured was the shell's own `set_fg`. Round
+19 had found the window's one-second allowance "still a clock" and I had
+tightened the count; neither of us asked whether anything could exceed it.
+
+The fix keeps the readiness token and gives back the witness: the program
+writes a counted line every 250 ms whoever holds the terminal and says in it
+whether it does (`SUSP-TICK <n> held` or `away`). The scenario types its keys
+after a `held` line and its stopped window counts lines of either kind, at
+most one. What I could check without a guest, I checked both ways: the
+program built natively says `held` under a pty of its own and `away` in the
+background of a shell without job control; the scenario's own window
+procedure, lifted out and run against scripted writers, passes a parked
+program with zero and with one line in flight and fails a running one at
+its second line, and the committed procedure passes all of them. The guest
+red is a kernel mutant keyed on the program's Proc name (reported, never
+latched; the twin of the mask rung's J5): it compiles with the build's
+flags, and the four host tools that read proc.c pass it, which I ran this
+time BEFORE the lease. q-fgtick1.sh takes it red at the tip and, on the same
+kernel, takes the OLD scenario green: the hole shown, not assumed.
+
+I also read the stop path for the claim the new window rests on. An
+unmasked `tty:susp` stops its target at post time, from the poster's
+context, and the target parks at its next return to EL0 or inside a
+blocking sleep (the stop-of-a-sleeper detour); so one syscall that was
+already in flight can complete, and a second cannot. Round 21 is asked to
+break that.
+
+### F2, the P2: a control two variables away
+
+ls-halcyon-session-route.exp said: a resident route stats from the pane,
+`/srv/halcyon` does not, so the session's view does not route it. On the
+session-only image nobody posts `halcyon` at all. The negative therefore
+rested on "a routed name stats while its service is offline", and the
+control, a live resident, never exercised that. If devsrv ever refused
+offline routes the scenario would pass with the route regressed.
+
+The reviewer offered two cures. The first, a resident route that the image
+leaves offline, has no candidate: I went through the boot log of the
+session image and all twelve residents are served there. The second is the
+honest configuration anyway: an image with BOTH renderers, where the console
+halcyond has posted `halcyon` and serves it while a session pane asks. That
+is also the only image on which the property means anything, since without a
+console renderer there is no channel to reach. The scenario now requires
+joey's `halcyond spawned` line (and SKIPs on an aurora console, naming the
+bake) and the renderer's `/srv/halcyon posted` line. Its readiness wait is
+the bar naming the pane's shell with nothing running, in place of a pane
+count and a sleep I had added myself.
+
+That image has never booted in any gate. What I know from logs: on the
+session-only image the console renderer is aurora and the session compositor
+runs beside it, so two renderers side by side is the shape already running;
+and the console halcyond's bar calls its tile `halcyon`, so it cannot
+satisfy a wait for `context "ut`. Whether the session comes up beside a
+console halcyond is the first thing the next lease will show.
+
+### What the scripted guest caught
+
+My first rewrite looked for the posting line the way ls-gfx-jpeg.exp does:
+read the transcript, sleep half a second, sixteen times. The scripted row
+"late-post" (the line printed two seconds into the poll) failed. expect
+reads nothing while it sleeps, and the transcript holds only what a wait
+has read, so that loop succeeds on its first look or never. Mine now looks
+once and otherwise waits for the line. The two sibling scenarios keep the
+idiom and pass today because their line has always been read already; that
+is a latent false red, enqueued in OPEN-BUGS as mine.
+
+A smaller one in the same hour: a one-line `expect { -re ... }` is one
+pattern, not a list of arms. My host check of the program timed out three
+times in silence before I saw why.
+
+### The rest
+
+F3-F6 and SF1 are wording made true: a master answers anyone and the query
+needs read rights (terminal_fg); two of the background leg's waits fail on
+FGNOTTY, not all; the drain test's failure line prints what it prints; the
+route's rule is "a login that does not start the session compositor", which
+leaves the fallback shell without it and gives it to joey's seeded boot
+logins; and `view` no longer blames the renderer when the name is merely
+not in its login's view.
+
+### State
+
+q-r19.sh has the mac since 15:34Z at 038e6f7aa, the tip before these fixes:
+its session-route legs exercise the scenario's previous form. Round 21
+running. Main unmoved at 26f738f5a.
+
 ## 2026-11-12 (corona, 14:48Z-15:11Z): the first proof run closed; the three predictions that missed were all in my instruments; one more inexact sentence about the route, found by reading login's callers
 
 ### What the run showed
