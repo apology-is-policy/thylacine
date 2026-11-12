@@ -22,6 +22,126 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 15:53Z-16:41Z): the round-19 proof run closed with no missed prediction; round 21 came back clean and its six P3s are closed; the transcript-poll cure is drafted and held back
+
+### The proof run
+
+work/nov03-mm1/r19/q.log, 15:34Z to 16:29Z, ji-fix 038e6f7aa (the tip BEFORE
+round 20's fixes). "0 prediction(s) did not hold". What each leg showed:
+
+- Drain test at the tip: 2456/2456, the failure line silent on a pass.
+- Behind a 300 ms stalled drainer: PASS, `first drain after 300028 us and 100
+  switches`. Unstalled, with the line forced: `first drain after 79 us`. So
+  the clock origin fixed in e7263464d reads what it should (the first proof
+  run printed 0 us there).
+- A drainer that never comes: `FAIL: the drainer never drained`, `no drain in
+  5000154 us`, and the boot reaches its verdict. The owners' ceiling is the
+  five-second clock, as written.
+- The lock-free drain (G1K, the file-scope form the host race model accepts):
+  bakes, and the kernel dies inside the drain test with a translation fault
+  at 0x8. That is the test's own red for the bug it exists to catch; the
+  first proof run never got there because the build refused the mutant.
+- The console route at the NARROWED tip: ls-gfx-jpeg and ls-gfx-inline-view
+  PASS on the console-renderer image.
+- Pillow: ls-halcyon-pointer SKIPs naming PIL on the host python, PASSes with
+  the private venv.
+- The session route, in the scenario's previous form on the session-only
+  image: PASS with both controls; under the RA mutant (login routes the name
+  for every login) RED with `stat /srv/halcyon did not fail` and both controls
+  still passing. This is not the proof of round 20's F2 (that needs the image
+  with both renderers) but it is the first boot of the bar-reading logic, and
+  it shows the route is the variable on that image.
+- DOSBox with its profile requirement: PASS 2 of 2.
+
+Mac released 16:30Z after 55 minutes; aux was waiting.
+
+### Round 21
+
+holotype-reviewer, Opus 5.5 at start and end, max effort, read-only at
+d5a35336b, scope `git diff c599536cb d5a35336b`: 0 P0, 0 P1, 0 P2, 6 P3. Clean,
+so no round 22 is owed. Its answer to the question I most wanted broken: "at
+most one line after `Stopped`" holds on a correct kernel, one CPU or several.
+All six were validated against the tree before I touched anything, and all six
+are disposed (memory audit_r21_closed_list.md):
+
+- F1: view called every failed open of /srv/halcyon "not posted, or not in
+  this login's view", including the denial cases my own design paragraph
+  lists. I read the kernel's error channel before rewording: a missed walk is
+  T_E_NOENT, a failed open is the generic error, and devsrv deliberately keeps
+  T_E_NOENT off its open channel (devsrv_open_connect: "Preserve the legacy
+  error channel"). So view can tell "not in this view" from "in the view and
+  the connect failed", and cannot tell a routed name nobody posted from a
+  taken connection. It now says exactly that much (d946e33c6).
+- F2: the route's rule in prose was wrong for the THIRD time (my SF1, round
+  20's F6, now this). Each time I had described who usually satisfies the
+  rule. The code's condition is: routed unless the image has the session
+  lever and login was not passed --no-session, decided before anyone
+  authenticates. The prose now states the condition and stops claiming its
+  list of logins is complete.
+- F3: the Pouch stop scenario's header claimed the EL0 return tail's stop
+  wiring. It never reaches it: a program with no handler takes the default
+  stop at post time. kernel/test/test_notes.c already says so, in the note
+  over its masked-stop test; the scenario's header had not been re-read
+  against it.
+- F4: the reason one line may follow `Stopped` was incomplete (a thread on
+  another CPU can enter a write after the latch), and the first line after
+  `fg` can carry a `held` from before the stop. The scenario now reads two
+  lines after `fg` (8aaedfa97).
+- F5: the session-route scenario SKIPs on every image a standing recipe
+  bakes. docs/agent/GATES.md now lists the lever sets a whole-fleet run
+  needs. The other half, a reduced leg on the session-only image, is tracked
+  in OPEN-BUGS and not done: my cures in rounds 19 and 20 each carried a
+  defect of their own (a leg that could never pass, a witness that could
+  not fail), so before
+  the landing I took the change with no failure mode and left the one that
+  adds a mode to the scenario for the change that already has to touch it.
+- F6: the profile wait could read the console renderer's theme line. Pinned
+  to the session's (`N inherited); profile`), in the route scenario and in the
+  DOSBox fix. Checked on real transcripts: one match in each of the two
+  DOSBox boots, none in a console-renderer boot that has one theme line.
+
+### Wrong turns, and what caught them
+
+- My draft of the DOSBox commit message said the unedited scenario "times
+  out" on the scripted legacy bar. I re-ran the rows before committing: it
+  PASSES there (the scripted serial writes the bar lines either way). The
+  message now says what the rows show.
+- Eight scripted rows went red at once with the same message. One cause, in
+  my stub: its pixel tool tested `"pos" in name` before `"post"`. Everything
+  failing the same way was the tell.
+- The note to aux first said "twice with the edit below". Those two boots ran
+  the wait before I pinned it; the note says so.
+
+### The transcript-poll cure, drafted and held back
+
+A census of the scenarios that re-read their own transcript found a third
+dead poll (ls-gfx-age.exp, whose comment says the poll "covers a late flush";
+it cannot) and one scenario that already has the right form
+(ls-halcyon-session-instrument.exp:370, "pump the serial until it is there").
+The cure is work/nov03-mm1/prep-gfxpoll.py: a lib.exp helper `lc_logged` (look
+once in the transcript, else wait with an expect arm) and four scenarios moved
+onto it. Shown with the REAL lib.exp sourced and only the VM-facing procs
+replaced, serial lines taken from this morning's logs
+(work/nov03-mm1/fake-gfxpoll/run.py, 50 rows): the edited scenarios pass with
+a line that arrives 1.5 to 2.5 s late and fail when it never comes; the
+unedited ones fail on the late line. Applied to no branch. It goes in after
+the landing, with its runs on the real images.
+
+### The vote, not asked
+
+The route (memo item 13) is the operator's. I had a lease-free moment at
+16:30Z and did not use it: a blocking question keeps me from queueing, aux and
+main both want the mac, and the fgtick run and the fleet do not depend on the
+answer unless it is "retire console-mode inline media". It will be asked at
+the latest when everything else is green, when waiting costs nothing.
+
+### State
+
+ji-fix c89600aaf, fgtick 8aaedfa97 (merge 94afb122c), bundled, unbuilt since
+round 20. Queued for the mac since 16:38Z behind aux, for
+work/nov03-mm1/q-fgtick1.sh. Main unmoved at 26f738f5a.
+
+---
 ## 2026-11-12 (corona, 15:16Z-15:52Z): round 20 found the Pouch stop witness blind to a stop that is never applied; the route witness moves to the image where the name is posted; a scripted guest caught a dead poll before any boot
 
 ### The round
