@@ -22,6 +22,62 @@ needed the operator.
 
 
 ---
+## 2026-11-12, evening: CI's one red leg was a manager that a hung daemon holds for ever
+
+Stratum tidy, still before the push to its `main` (untouched at `471a339`; the work is on the side branch `ci/tidy`).
+
+**What CI said.** Run 15 (43283018238, `a5a4ffa`): the macOS Manager job green, which is the first CI check of the pause fix
+`1a85dac` (its job-control leg passed). The Linux Manager job red, in one leg that had nothing to do with that day's commits:
+`stuck_daemon_leg` stops `host-fs` (SIGSTOP), asks the manager to stop (SIGTERM) and expects it to kill the stuck daemon after
+30 s. The manager had not ended 100 s on, and all three daemons were alive, so it had never begun its stop.
+
+**Hunting it.** The leg had passed in all eighteen earlier runs I keep (`scratch-keep/ci/`), so one red in ten Linux runs: a
+race, to be hunted and not waved at. My reading was that a call to the stopped daemon was in flight at the stop. That was a
+hypothesis until measured, so I made it deterministic on macOS: a scratch copy of the leg with 6 s between stopping `host-fs`
+and the SIGTERM (`scratch-keep/r36fix/stuck/`). It failed at once with CI's signature, and `sample` showed the main thread in
+`tui::run_ui -> read_panel -> slate::read_lines -> stm_9p_lopen -> recv_msg -> read`. So: the manager's calls to its daemons
+wait in a read, no signal ends a read, and a daemon that never answers holds the manager for ever, its daemons running and the
+volume unlocked. Not new at `a5a4ffa`; the leg tested the quiet moment only. A hung daemon with a call in flight is the usual
+case in the field, so the 30 s kill was a guarantee that mostly could not be reached.
+
+**The fix** (`cdf6b36`). The same rule the screen writer got two commits ago, now for daemon calls: the 9P client takes a wait
+rule at its dial; with one, its socket does not wait, a call polls a tick at a time and asks its caller "to leave?" between,
+and ten seconds of nothing sent and nothing received after the asking end the call and poison the client. The manager dials
+every client through one function with the rule. With the fix the 6 s run ends with 0 in 70 s (10 s to give the call up, 30 s
+for `slate`, which waits on the same daemon and has to be killed, 30 s for `host-fs`).
+
+**Wrong turns, and what caught them.**
+- I first put `MSG_DONTWAIT` on each send and receive. My own new test for a daemon that never reads waited 8 s, the fake
+  daemon's hard end. A probe on a socketpair hung outright: on macOS 27.2 a `send` of more than fits waits with that flag all
+  the same. With `O_NONBLOCK` on the socket it takes 8192 bytes, then `write` says EAGAIN and `poll` says no room. The client
+  now sets `O_NONBLOCK`.
+- A test of mine was wrong about its own surroundings. "A process that was stopped has not waited" stopped the test process
+  itself from a child; it read 323 ms where 1200 was expected, as if the stop never happened. It had not, for long: the same
+  probe is stopped 900 ms when run directly and not at all inside a subshell pipeline (given up 1223 ms in against 326), so
+  the invoking shell continues a stopped child of its own at once. The test now makes the call in a child of its own.
+- The plan row I first wrote stated a cause I had not measured. Running the new leg on a binary from before the fix, its
+  FIRST case (no call in flight) ended with 1 where 0 is asked. I read that as a draw in flight when the leg cut the manager's
+  output, wrote it into the plan as fact and prepared a leg change that asks for the stop first. Twelve repeats (six on each
+  build) did not show it again, so it stays unexplained; the plan now says so, with the reading marked as read. And I did not
+  reorder the leg: that would have stopped it testing "leaving the screen with the output gone". It waits for a quiet screen
+  before it cuts instead, so a 1 there seen again refutes my reading.
+
+**Exactly what "fixed" covers.** A stop asked (TERM, INT, HUP, QUIT) or a quit, with a call to a daemon in flight or made
+after: bounded at ten seconds per wait. NOT covered: with nothing asked a hung daemon still freezes the screen (in raw mode
+Ctrl-C is a key, so the way out is closing the terminal or a signal from another shell); `slate` does not stop while its own
+call hangs and is killed at 30 s, so such a stop takes 70 s where 40 would do. Both are in the plan row T0.85.
+
+**Evidence.** `test_9p_client` 71 of 71 (seven new, against a fake daemon); `ctest` 83 of 83; `cargo test --bin stratum` 183;
+the leg green in both cases, and red in the new case on the binary from before the fix (not ended 130 s on). Linux: only a
+cross-compile of the two changed C files so far (gcc, clang, gcc+asan: nothing refused); CI run 16 (43295021982) is not read.
+
+**Not done.** No sabotage has been run for any check added since round 35, this fix's included. The batch script holds 221
+entries and every one applies to the tree (`scratch-keep/r36-dry-3.out`); 50 of them are new or rewritten and have never
+turned red. Then: the last leftover of round 35 (F7), round 36, the batch and the Thylacine gate under the Mac lease, and only
+then Stratum's `main`.
+
+**Decisions by the operator.** None new in this stretch.
+
 ## 2026-11-12, later: the redesign's first green on Linux, a pause of my own on macOS, and mkfs's two races closed
 
 Stratum only (private clone, branch `tidy-mgr`, pushed to `ci/tidy`; Stratum `main` untouched at `471a339`).
