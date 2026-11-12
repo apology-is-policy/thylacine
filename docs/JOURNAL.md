@@ -22,6 +22,83 @@ needed the operator.
 
 
 ---
+## 2026-11-12: Stratum round 33: a hard link forges the owner the key rule asks, measured on this Mac
+
+**CI run 7 (`43206414972`, on `bf04d36`).** As run 6, job by job. The new
+socket test passed in all six Linux jobs and both macOS sanitizer jobs, so
+my reading of what Linux does with a request already queued when the
+reading side is shut was right; its two arms assert values that exclude each
+other, so each passing on its own kernel is the other's control. The manager
+jobs show the link checks as predicted (Linux: seven through the library and
+a note for the unreadable link; macOS: eight). One job did not run at all:
+`macOS / clang / off` was cancelled after exactly 15 minutes with zero steps
+and no runner, and GitHub's own annotation says "The job was not acquired by
+Runner of type hosted even after multiple attempts". None of our code ran, so
+I re-ran that job alone; it passed 82 of 82.
+
+**Round 33 (Opus 5.5 at max): 0 P0, 0 P1, 0 P2, 5 P3 by the reviewer.** I
+hold one of the five to be more than that.
+
+- *The owner the walk asks is the link's, not of whoever put it there.* The
+  reviewer's chain: another user makes a hard link, at a free key name in
+  `/tmp`, to a symlink the victim or root owns whose text is relative, and
+  makes the directories that text names beside it. The walk sees a link owned
+  by a trusted user and follows its text into the attacker's directory. The
+  reviewer could not write outside its report, so it marked the premise
+  unverified and said that if APFS takes the link this rates above P3. I
+  measured it: on macOS 27.2.1 an ordinary user hard-linked root's
+  `/usr/local/bin/prlexec`, and the new name is a symlink owned by uid 0 with
+  two names (`r33fix/hl/measure.txt`). My first candidate, `/Applications/
+  Safari.app`, answered EPERM, which was system integrity protection and said
+  nothing about the rule; I nearly read it as "refused". Linux allows the same
+  only where `fs.protected_hardlinks` is off. So the key rule's own threat was
+  live on macOS. It has never been on `main`, which has no rule at all and
+  follows any link. Fixed in `6b061bd`: without `--force` a link on the key's
+  way with more than one name is refused. What is left is what the kernel's
+  own rule leaves, a link the user or root made where another user can rename
+  it away, and the plan says so.
+- *The name has to reach the key after it is made.* mkfs follows links by
+  their text. Where that is not the path the kernel follows (a forced run
+  through a Linux descriptor link; a link a share serves on Thylacine, should
+  mkfs ever be built there), the key went one way and mkfs printed the name.
+  mkfs now keeps the key's descriptor open and, once the key has taken its
+  place, compares it with what the name reaches; on a mismatch it says where
+  the key was put and exits 2 with the volume and key kept. My first wording
+  said the key "is at" that path. The first check I wrote for it destroyed the
+  key (a link renamed over it), so the message was false in my own test; the
+  wording became "was put at", and the check now uses a name that is the
+  user's own dangling link and leaves the key in place.
+- *Words, and one missing check.* A link to nothing left inside the claim
+  passes it and is asked about later; four texts said otherwise. The claim's
+  device-and-inode comparison had no check that reached it with both sides
+  present and different; one does now, with a sabotage that isolates it.
+
+**Evidence on the final tree (`e7e776d`).** macOS smoke 84 ok, 0 FAIL, one
+group skipped for want of sudo. Seventeen sabotages, each built and smoked,
+each red on the check meant for it, the tree's diff the same after
+(`r33fix/sab-summary-final.txt`); the unreadable link's refusal is red by its
+words alone, because the claim's look through the name refuses that link
+when the walk does not. With the planting library not loaded its ten checks
+fail. The manager's tests (177 + 2 + 35) and keys suite (292 ok) pass on the
+fixed binary. All 161 sabotages in the batch script apply to a fresh copy of
+the tip; my first one-line comparison of that copy against the tip said they
+differed, and it was the comparison that was wrong (two sort orders).
+
+**The lease.** I held the Mac 26 minutes (11:50Z to 12:17Z). I had started
+the whole batch, then saw its Debug `ctest` alone would run 12 to 25 minutes
+and the whole would overrun an hour that cannot be renewed. I stopped it
+during that read-only phase (tree unmodified, nothing left running) and ran
+the fourteen manager-side sabotages instead: twelve red as wanted, and two
+green that were already recorded as green on this Mac (one needs a key
+another user owns and was red on the Pi on 11-10; one is race-only by
+design). The batch's main part is owed again on the fixed tree anyway and
+goes under the next lease, with the Thylacine-side gate.
+
+**Open at this entry.** CI run 8 (`43221711486`) and review round 34 on
+`e7e776d` are running; round 34 is owed because `6b061bd` changes behaviour
+on mkfs's key path. Stratum `main` is untouched at `471a339`. Nothing is
+decided by the operator in this entry and nothing needs to be.
+
 ## 2026-11-12: Stratum round 32: the walk of the key's links rewritten, and what the cutover will break
 
 **CI run 6 (`43195711320`, on `bb70e54`).** As run 5 exactly. Both manager
