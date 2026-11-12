@@ -22,6 +22,88 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 13:56Z-14:47Z): the reviewer found my new leg could never pass; the first proof run found two faults in my own instruments; the route is narrowed
+
+**State.** The mac has been mine since 13:56Z for `work/nov03-mm1/q-f2fix.sh` on
+`corona/ji-fix` `b4d4a1b47` (log `f2fix/q.log`; still running as this is
+written, on its fourth image). Audit round 19 (Opus 5.5, max, cross-family, on
+`git diff 0f8e9ff3e 8b1ae5a2c`) reported at about 14:15Z: 1 P0, 0 P1, 1 P2,
+6 P3. Everything it found is fixed, and nothing of the fixes is built:
+ji-fix `d4737d769`, fgtick `c599536cb`. Round 20 is running on the fixes. Main
+`26f738f5a` has not moved.
+
+**The P0 was in my own cure (F1).** `pty-4.exp`'s new leg starts
+`debug-child fgtick &` and waits for it to write nothing until `fg`. ut gives a
+background job a pipe for fd 0 (`stmt.rs:1055-1058`), and my program asked the
+terminal on fd 0 only: it said `FGNOTTY` and exited on its first pass. The
+leg's two waits had no arm for that word, so the quiet they would have seen was
+a dead job's, and the wait after `fg` could only time out, on every boot. The
+red control I had planned for it could not have gone red for its stated reason
+either. I had argued the leg from the job's side, three times across two
+windows, and never read the shell's background spawn. The reviewer did. The
+fix is in the program (`f044bc883`): it asks through the first of fd 0, 1 and
+2 that answers. A slave answers only its own session (`pts_tty_get_fg`), so
+whichever answers is the controlling terminal; `ptyhold` opens the slave
+read-write for each slot. Both waits now fail on `FGNOTTY` by name. This is
+still reading, not a boot: the first build is `q-fgtick1.sh`'s.
+
+**The P2: the route reached too far (F2, F3).** `b4d4a1b47` routed `halcyon`
+in every login. The place channel has no peer gate and serves one connection,
+so that gave every session the means to hold its slot, fill its backlog or
+paint the console transcript, and my paragraph for the operator said only "what
+every login had before". At 13:45Z I had found one face of this myself (the
+image with both renderers) and filed it as a consideration for the vote; the
+reviewer rated the whole of it, correctly, as something to fix before merge.
+`083c951ff`: login routes the name only when it runs the shell on the console;
+the session lever is read before the view is made. What is left (a process of
+a console-shell login, including one that outlives its login, against the next
+console user) is written into the design paragraph and the dossier, not gated.
+A gate at the place server is a design nobody has made; it is option (d) of
+the vote. The session side had no witness, so I wrote one (`d4737d769`,
+`ls-halcyon-session-route.exp`): `stat` in a pane, the exit status read off the
+Instrument bar's log line, with two controls (`false`, and `stat` of a resident
+route). Seven rows against a scripted serial pass; it has not booted.
+
+**What the proof run has shown so far (b4d4a1b47).**
+
+- Drain test: green at the tip; green behind a drainer stalled 300 ms, where
+  the tree fleet 2 ran is red with `the drainer never drained` (14:14Z, 14:27Z);
+  red with that verdict, not a hang, when the drainer never comes (14:20Z).
+  That is the claim of finding (A), both ways.
+- Paste flow: its first green (7 `Nora left` steps), and the old arm red on the
+  same image with half a line in the message (`EXIT path=qui`), as predicted.
+- **Two faults in my instruments, found by my own mutants.** The failure line
+  printed `first drain after 0 us` behind the 300 ms stall: its clock was read
+  after the owners were placed, and the stall sat between. Fixed in
+  `e7263464d` (read before the first owner can run). And the unlocked-drain
+  mutant never booted: `tools/build.sh` runs `tools/test-magazines.py`, a
+  ThreadSanitizer model of the function bodies, which rejects it at build
+  time. A good guard, and I had not run it on the mutant before the lease; I
+  had only compiled it. The kernel test's own red is now taken with the acquire
+  replaced at file scope (`G1K`), which that model passes (checked) and the
+  kernel does not.
+- My log line "the difference in wall time is the owners' ceiling" was wrong:
+  a failing suite stops before userspace, so the two times are not comparable.
+
+**Also changed, from the reviewer's F4.** An unreleased owner ended after four
+million iterations; under TCG that count outlasts the boot's timeout. It ends
+five seconds after its first run now, and `beside` counts drains, as the
+comment always said. F5-F8: history out of three dossiers, stale `sleep 30`
+comments, the fg-echo waits anchored on real bytes from fleet 2's transcript,
+the Pillow preflight making the tool's own import (three interpreters), the
+pouch scenario counting its in-flight tick instead of timing it.
+
+**A wrong turn worth keeping.** Two windows of self-review on the fgtick branch
+found nothing; one independent reading found a leg that could not pass. The
+difference was not effort: I re-read what I had written, and the fault was in
+what I had not read (the caller). The same shape as the unbooted mutant: I
+checked the thing I changed with the tool I had in hand.
+
+**Open.** The rest of `q-f2fix.sh` (the console image red and green, the
+pointer scenario's first run, the DOSBox prediction); then `q-r19.sh` (the
+fixes above, both ways), `q-fgtick1.sh`, round 20's report, the whole fleet at
+the final tip, and the operator's vote on the route (memo item 13, rewritten).
+
 ## 2026-11-12 (corona, 13:37Z-13:50Z): a second queue wait; the route's one loose end written down for the operator; the DOSBox scenario's cure drafted and held back
 
 **State.** No lease, nothing built. Queued for the mac behind aux (main released
