@@ -22,6 +22,97 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 02:23Z-07:03Z): both fleet fixes proved both ways; an audit found the session rows crowded out; the fleet was never whole
+
+**Model:** Fable 5.2. **Main did not move** (26f738f5a). corona/ji-fix went
+8d1a82b50 -> 0f8e9ff3e. Nothing here is on main.
+
+**The proof run (q-fix12, 02:28-03:11Z, work/nov03-mm1/fix12/q.log).** On
+8d1a82b50: the default image's suite 2456/2456 with the new probe passing at
+boot; the kernel with the none check removed red at exactly the new assert; on
+the gate image cpu-gate green on the live row (the first time the new patterns
+met a real stream) and ls-k green. A shell that sleeps 700 ms before handing
+the terminal over passes the new probe, which prints `stop handoff took 704
+ms`, and hangs the OLD probe (62bc521e0) at `stop`: watchdog, then
+`EXTINCTION: joey: bin/joey exited non-zero`. That is the fleet's failing boot
+line for line, now on demand. A shell that sleeps between the handoff and the
+continue hangs the old probe at `restop` and passes the new one. So the hazard
+the probe's comment named is real and the new wait closes it. It is still not
+shown that the one boot in 170 lost its ^Z this way.
+
+**One prediction was wrong, again of the same kind.** I wrote that a kernel
+showing every reader the counters would fail cpu-gate at "counters are withheld
+from michael". It never got that far: the kernel's own boot test asserts the
+same thing and the image went extinct before login. Red, but a leg earlier
+than written. The rerun removes those two test asserts in the mutant so the
+scenario's own pattern is what has to catch it.
+
+**Fleet 1 was not whole.** Its 41 skips, read one by one: 4 ran later on the
+session image; 6 need a virgl device this host's QEMU does not have; the other
+31 needed only another bake. Among those 31 are every Halcyon clipboard
+scenario (this arc's subject), ten session scenarios, the console renderer's
+five, the default image's manual scenario, and ls-jsc, ls-libs and the DOSBox
+session, which matter because this arc adds seven Pouch patches (0066-0072).
+"The whole interactive fleet" on two images was 85 of 123 scenarios. q-fleet.sh
+v2 bakes thirteen images, runs each scenario on the image its header names, and
+ends with an accounting of every scenario in the tree against every half's
+table. Checked before use: a stub tree for the control flow, and fleet 1's real
+tables for the accounting (85 passed, 1 failed, 37 ran nowhere, as counted by
+hand).
+
+**Audit round 18** (Opus 5.5, max, cross-family, start == end) on the two
+commits: no P0 or P1, one P2, ten P3
+(memory/audit_fleet_fixes_closed_list.md).
+- *The P2.* /ctl/9p-sessions is one 4 KiB render, connection rows first, and a
+  row that does not fit ends the walk. This arc had widened a connection row
+  from about 58 bytes to 144-150 by repeating five global figures on every row.
+  On the gate image the file was already about 3.4 KiB of 4; at the graphical
+  session's designed connection count no session row is printed, silently, and
+  the session rows are what the file exists to show. Fixed in cadb25346: a row
+  carries its own domain's two figures, the summary line keeps the global ones
+  (it had them all), and a render that leaves a row out ends with
+  `(cut: more rows than one read holds)`. The file is still one read; that is
+  the unvoted kernel half of the rendered-files design.
+- *The wall, made structural.* The hole I fixed last night existed because the
+  wall was three per-emitter checks and a merge added a fourth emitter. It is
+  now one check before any emitter runs.
+- *The probe.* The reviewer and my own read beside it found the same thing in
+  the re-stop leg: one TICK after the mark is not proof the job runs again,
+  because a stop is reported when its latch is set and one write can straddle
+  it. Today three properties of the transport keep that write ahead of the
+  report, none of them stated or checked. The leg waits for the second TICK
+  (0f8e9ff3e). Also: the stop leg drains the editor's redraws before waiting
+  (a 4 KiB ring nobody was reading), the wait is bounded by 8 s of time rather
+  than a count of polls, and five comments that were true about the wrong
+  thing are corrected, one of them the mask rung's claim that its ordering
+  "holds by construction". It is a 2 s margin; that rung is still on a clock
+  and still in OPEN-BUGS.
+- *A scripture sentence under the away grant.* IMPERIUM-DESIGN 11.3 item 10
+  listed what every reader may read of a row; the admission figures were not
+  in it. I added the sentence and it is in the vote batch for ratification,
+  with the question the reviewer raised (should none also lose /ctl's
+  whole-system aggregates).
+
+**What I got wrong in process.** The first of last night's two commits carried
+a generated view that did not match its own tree: I rendered while the second
+commit's files sat unstaged. This time each commit was rendered with the
+other's files set aside. And **the session did not act from about 02:42Z to
+06:46Z**: no turn ran, and the waiter's and the reviewer's notifications arrived
+together at 06:46Z. The waiter had released the mac at 03:11Z, so the machine
+was free, not held, for those hours; the cost was time.
+
+**aux's call 0303** (weave envelope 64 -> 96 MiB, shared-map budget 128 ->
+192): answered. No collision with anything of mine; the accounting design calls
+the envelope "a subsequent explicit graphics contract"; I recommend both
+numbers together and said it is the operator's vote, with three conditions
+(derive the budget from the envelope with a static assert, tie the userspace
+copies, test two generations at the bound).
+
+**Running at 07:03Z:** q-fix12b.sh (the round's fixes each both ways, about 50
+min) chaining into the thirteen-image fleet on 0f8e9ff3e, under the mac lease
+taken 06:59Z; its waiter releases the mac. Main moves only after that fleet is
+read.
+
 ## 2026-11-12 (corona, 23:38Z-02:21Z): the whole fleet found two things the narrow runs could not; main did not move
 
 **What ran.** Queued behind aux until 00:12Z. In the wait: corona/procs merged with the landing branch
