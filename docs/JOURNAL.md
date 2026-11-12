@@ -22,6 +22,101 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 08:43Z-08:56Z): the wait used for reading; the lost stop key gets a proposal; a mutant that needs no weakened test
+
+**State.** Fleet 2 still runs on `corona/ji-fix` `0f8e9ff3e` (runner pid 18777;
+at 08:55:23Z its log held the F bake line of 08:11:46Z and nothing after, which
+is what a half in progress looks like). `main` has not moved (`26f738f5a`).
+Nothing here was built or booted. I compacted myself at 08:43Z (321k, a clean
+tree, a three-hour wait ahead) and picked up from the note.
+
+**The lost stop key: the kernel side, read.** The 08:41Z entry left a design
+memo that said in its last paragraph what I had not read. I read it
+(`ji-fix`'s tree):
+
+- A spawn field is added as an *extension tail*: `ext_flags` at offset 44 of
+  the 104-byte record, one bit per tail, tails in bit order, four bits taken
+  (cwd, threads, env, account), a bit outside `SPAWN_EXT_FLAGS_ALL` refused
+  (`kernel/syscall.c:11235`; the tails are read at 11408-11480; two
+  `_Static_assert`s at 10583 pin the offset sums;
+  `tools/check-spawn-args-mirrors.py` holds the two userspace mirrors to it).
+  Bit `1 << 4` is free and old binaries are unaffected.
+- A child is born in its parent's group at `kernel/proc.c:1852-1853`.
+- `proc_setpgid` (`proc.c:1096`) does its whole rule in one hold of the process
+  table lock and takes the pts lock *inside* it
+  (`pts_interaction_invalidate_locked`). `pts_tty_set_fg` (`kernel/pts.c:467`)
+  runs its membership check unlocked first and then takes only the pts lock;
+  `pts.c:499` and `pts.h:158` forbid pts -> process table. So "place the child,
+  then seat its group" under process table -> pts is the nesting that already
+  exists.
+- Pouch's `posix_spawn` ignores `POSIX_SPAWN_SETPGROUP` and reports success
+  (`usr/lib/pouch/patches/0026-pouch-process.patch:306`). That was already in
+  the bug list, parked as "decide with the env tail"; the env tail has landed
+  since, and a job tail is the same question's other half.
+
+The memo now carries a whole proposal (`SPAWN_EXT_JOB`: a 16-byte tail with a
+birth group and a birth foreground seat, each under the rule its syscall
+already applies, both written at the spawn's commit point) and four options,
+the fourth being "leave it and write the window into PTY-DESIGN". It is ready
+to ask; it is a syscall-interface growth, so the operator decides it even
+though the standing grant would accept the design.
+
+**What I had oversold.** Writing the proposal made me measure the window I had
+called a defect. A stop key acts when its byte *arrives* at the line
+discipline, so a key typed ahead of the command's newline goes to the shell on
+every POSIX system, and no option changes that. The window the proposal closes
+costs a key only when the job has run far enough to be answered -- printed,
+been read, a key sent back -- before the shell's two syscalls after the spawn
+returns. The shell has to lose the CPU there for the length of an exec plus a
+terminal round trip. That is real and it is small, and the memo now says so in
+those words, because the 08:41Z entry and the bug-list line both read as if any
+script could hit it. The larger gain of a birth group is in code: the
+failure-and-re-mint dance in `jc_place_in_group` goes away.
+
+**Two things found on the way.**
+
+- `PTY-DESIGN.md` (item 3 of the job-control list) calls the pre-`setpgid`
+  window benign "at v1.0: no TTIN/TTOU exists". It argues the first state only;
+  the second (after `setpgid`, before `set_fg`) is not in scripture at all.
+- TTIN itself is a recorded gap (`PTY-DESIGN.md` "One follow-up remains",
+  task #18: a job blocked in a terminal read takes the shell's input) that had
+  no line in the bug list. It has one now. I did not design it.
+
+**A mutant for the one check that had none.** `jc-probe`'s mask rung ends with a
+quiet window: after `Stopped`, two seconds in which the child must print
+nothing. It had never been made to fail, and I had recorded it as an unknown
+rather than a witness. The obvious mutant -- a kernel that reports a stop and
+does not park -- would die at the kernel's own stop tests before login, as the
+counters mutant did at three tests in turn last night. The new one (`J5` in
+`work/nov03-mm1/fgtick-mutants.py`) is keyed on the Proc's *name*:
+`proc_job_stop_one_locked` latches the stop report for a Proc named
+`susp-mask-child` and does not set `job_stop_req`. No kernel test names such a
+Proc (I grepped `kernel/test`: one hit, a comment; the control grep finds four
+in `jc-probe`), so every kernel stop test meets the unmutated path and the boot
+reaches the probe. Predicted: `ut` prints `Stopped`, `jobs` lists it, the child
+ticks on and prints `MASKDONE` a second later, and the probe says
+`jc-probe: FAIL (a job-stopped child kept ticking) at leg maskstop-quiet`.
+
+What is proved about it: the mutated `kernel/proc.c` compiles with the build's
+flags (the pristine file passes and a planted typo fails, so the check
+discriminates), and all twelve sets' anchors count once on `ae45c7d76`. What is
+not: it has not booted, and the prediction leans on my reading of `wait`'s
+report arm (`want_stops && c->stop_report_pending`, no look at the flag). If it
+goes as predicted, "key the mutant on the scenario's Proc name" is worth a
+memory of its own; until then it is a guess with a compile behind it.
+
+**Also read.** `ps-many` step 4 copies `sleep` to `/tmp/a b` and runs it as
+michael. A session's `/tmp` is `<home>/tmp` bound over `/tmp` with no no-exec
+flag (`usr/utopia/shell/src/main.rs`, `bind_user_tmp`), the 9P device may back
+an exec, and `sleep` is its own binary. So the premise holds by reading; the
+tip leg of `q-procs2.sh` is its first live run.
+
+**Peer.** aux sent a one-way note on call 0303 (tapestryd's tablet mapping
+rounds down twice; aux enqueued it). Nothing owed; aux still waits for my note
+that `main` has moved.
+
+
+---
 ## 2026-11-12 (corona, 08:10Z-08:41Z): fleet 2 runs; a hole in my own unbuilt branch found by reading; two proof runs scripted
 
 **State.** Fleet 2 (the whole interactive fleet, thirteen images) has been
