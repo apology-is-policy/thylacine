@@ -22,6 +22,110 @@ needed the operator.
 
 
 ---
+## 2026-11-12: Stratum: the operator's eight answers carried out, and what CI's first sight of the series found
+
+**The decisions (votes 86 to 93, asked in two sets once no lease of mine was
+armed).** Linux evidence by CI on a side branch; the licence is GPL-3.0, in
+its or-later form; `tui/` and `stratum-slate-tty` go and `run.sh` opens the
+manager; the local files in `~/projects/stratum` are to be set aside on a
+local branch; ARCHITECTURE 15.8 is amended to as-built; `mkfs` keeps its key
+rule and gains a narrow flag, reviewed before the push; the listener's four
+narrowings are accepted. Recorded in `project_votes_1018_b3.md`.
+
+**The third_party restore, measured (`9ebae8d`).** With the base's build file
+back, the release build recompiled one object, relinked, and the binary is
+byte for byte the one the batch had tested (`f127c8dd...`); the cross gcc
+compiles `xxhash.c` with its one old warning and is not refused. The push
+check passes from there on.
+
+**CI did not run on a side branch at all.** The workflow ran on pushes to
+`main` and on pull requests only, so "push a side branch and let CI judge"
+needed either a pull request or a trigger. I added the trigger (`c07d660`: a
+push to `ci/**` runs the same jobs) and pushed the series to `ci/tidy`. The
+first push attempt died with an HTTP 408 from GitHub mid-upload, the second
+went through; I did not establish why the first failed. `main` is untouched.
+
+**The four commits.** `91b407a` `mkfs --key-as-is`: one parameter through
+`key_not_the_users`, which keeps the regular-file refusal ahead of the flag;
+refused together with `--passphrase-stdin` before the passphrase is read;
+`--force` unchanged. Five new checks in `volume_smoke.sh` run here, two more
+need sudo and run only in CI. Each of four sabotages turns its check red.
+`25526db` the 265 SPDX lines, each line 1 of its file, replaced in place:
+93 objects recompiled and the binary is identical. `407ee4f` the two old
+programs removed and `run.sh` rewritten; a pty check (the manager's key bar
+up, a `stratumd` of the manager's on the volume, F10, status 0, nothing left)
+is green, red when the manager's line is taken out, red when the volume is
+left off its command. `89eda4a` section 15.8.
+
+**What CI said (run 43175800622 at `c07d660`), read against main's last run.**
+Linux with gcc 13.3.0 and with clang 18.1.3, no sanitizer: built under
+`-Werror` with io_uring and liboqs on, 82 of 82 suites passed with each. On
+main gcc did not build and clang failed six. That is the first time this
+series has RUN on Linux since `13d0980`, and on CI's own compilers, which my
+cross compilers could only stand in for. The manager job on Linux built
+`dist.sh` and passed cargo's tests, 177 + 2 + 35, the counts the Mac gives.
+
+Then the things that were wrong, all three mine:
+
+- The manager job stopped at `tests/volume_smoke.sh: Permission denied`. The
+  workflow runs the script by name; its mode in git is 100644. I wrote that
+  step in `f8f99b2` and every run of mine went through `bash`, which hides
+  exactly this. The plan had said "written, not yet run in CI" for a week.
+- The thread sanitizer reported 28 data races in the io_uring backend, all
+  the same three reads against the same three writes: the thread that reaps
+  completions read an op's slot before taking the lock, and the slot had
+  been written under the lock by whichever thread submitted the op. I read
+  it as ordered in fact, through the kernel's round trip and liburing's
+  release and acquire, and as invisible to the program: nothing both threads
+  do says so. The reads are inside the critical section now. The design
+  ("one thread at a time reaps") and its many-threads test are this
+  series'; the sanitizer had never seen them, because sanitizers run only
+  in CI and on the disposable VM, and neither had run this code.
+- Two rename tests cleared a test hook before joining the thread of the
+  second rename, which reads the hook as it walks. A real race in the test:
+  a walk that read the function and then a cleared argument would have
+  called the hook on a null pointer.
+
+Fixed in `494a12a` and pushed; the cross compilers accept it and
+`test_fs_phase8` passes here, but only CI's sanitizer job can say the
+reports are gone, so its second run is the check, not my reading.
+
+**Two timeouts I did not wave away, and what the measurement supports.**
+`test_fs_frag` and `test_fs_windows` hit the 180 s limit under the thread
+sanitizer. Neither file is changed by the series. On main they took 146.5 s
+and 172.3 s: 81% and 96% of the limit. In this run the same job, on the same
+runner image and compiler, took 1.25 to 1.8 times longer than main's on
+tests the series changed by a line or not at all (`test_locks` 40.6 s to
+67.2 s, `test_btree_lf` 6.4 to 10.7), while the plain job got faster (210 s
+to 122 s in all). So what is shown is duration, with every finished test
+passing. Why that job ran slower is not shown: one run each is not a
+distribution. And one test in `test_fs_windows` needs about 165 s under the
+sanitizer against under a second without, which is far past what the
+sanitizer costs and is its own question. Both are in OPEN-BUGS under T1.1.
+
+**What stayed red and is owned, not new.** ASan fails four suites and TSan
+eight more on both compilers, every one of them red on main as well
+(lock-order inversions in `test_fs`, `test_fs_snapshot_lists` and
+`test_ctl`; races at `fs.c:3825`, `fs.c:577`, `pool.c:1000`; a SEGV in
+`test_slate_socket`; a race in `btree_engine/node.c`). None is triaged.
+T1.1's list in the plan was shorter than CI's and gets CI's names.
+
+**macOS in CI.** GitHub cancelled all four macOS jobs within a second:
+"The configuration 'macos-14-arm64-us-default' is not supported". Main's run
+eight days earlier had them. The workflow's `runs-on` did not change. Not
+established; if the second run shows the same it goes to the operator.
+
+**A second refusal of the same kind.** A loop removing two directories my own
+failing sabotage runs had left in `/tmp` was refused by the harness, as the
+glob had been the day before. Not retried; they stay, and the check now
+works in a directory under `scratch-keep`.
+
+**Running as this is written.** Review round 30 (Opus at max effort, on
+`89eda4a`); CI's second run (`494a12a`); a hold queued for the Mac for the
+batch (`r30-check.sh`, 18 sabotages: the six new, `run.sh`'s two, and every
+one of `mkfs`'s, because its key code changed and two of the old ones no
+longer applied until re-anchored).
+
 ## 2026-11-11: Stratum's unpushed messages rewritten, and the push check's one red: a file under third_party
 
 **What this stretch was.** The two owed fixes to commit messages, then the
