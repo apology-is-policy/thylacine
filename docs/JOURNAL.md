@@ -22,6 +22,103 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 12:12Z-12:35Z): the wait for the mac spent on the proofs; a diagnostic that was silent in its one case; the console channel gets a route, for the operator to ratify
+
+**State.** Nothing has been built or booted in this window: I am queued for
+the mac (aux holds it, main is queued behind me). `corona/ji-fix` is
+`b4d4a1b47`: fleet 2's tree `0f8e9ff3e` plus three work-in-progress commits,
+none of them compiled as a whole (`158aa8f73`, `3c2020558`, `b4d4a1b47`).
+`corona/fgtick` is `8b1ae5a2c`, with `ji-fix` merged in. `main` is where it was
+(`26f738f5a`). Three proof scripts are written and none has run
+(`work/nov03-mm1/q-f2fix.sh`, `q-f2ctl.sh`, `q-fgtick1.sh`).
+
+**The drain test's failure line was silent in the case it was built for.**
+`158aa8f73` made `phys.drain_meets_live_owners` print, on a failure, how long
+the first drain took to come and how many context switches the CPU made
+meanwhile, so that the next boot like fleet 2's would say whether the drainer
+was preempted in the guest or its vCPU was off its core. I found the hole by
+writing the mutant that keeps the drainer away for good and predicting what its
+boot would print: with no drain at all the wait was never taken, so the line
+would have said "first drain after 0 us and 0 switches". The same reading
+showed a second fault: the count was taken from the CPU the drainer was on at
+its first drain, minus the count the placing CPU had at placement, two
+different counters if the thread had moved. `3c2020558` fixes both (the wait is
+taken when the loop ends undrained and the line says "no drain in N us"; both
+reads name the placing CPU) and rewrites a comment that was true about the
+wrong thing (the ceiling is for an owner that is never released, not for a
+drainer that drains and never releases). None of it is proved until the script
+runs: five legs on the default image, of which the one I cannot predict the
+duration of is the drainer that never comes. The owners then run to their
+ceiling of four million iterations, and whether that is ten seconds or longer
+than the suite's own timeout is not known. If it is longer the ceiling is
+wrong, and that leg will say so.
+
+**The proof script would have reported two false alarms.** Its first version
+counted `phys.drain_meets_live_owners ... PASS` on the two legs that print the
+diagnostic on a pass. The runner prints the test's name, runs it, and then
+prints the verdict (`kernel/test/test.c:3726-3944`), so the diagnostic lands
+between them and the verdict stands alone on the next line. The check now
+reads the line after the diagnostic. I tested the parser on two synthetic logs
+and then read the runner for the real format, because a stub only tests my
+reading of a format.
+
+**`/srv/halcyon` (finding C): a route, proposed.** Read in the code:
+`srv_capture_post` (`kernel/devsrv.c:1125-1150`) refuses a routed name only
+when the source posting was made under a capability; the console renderer is
+spawned by joey with `MAY_POST_SERVICE` (`usr/joey/joey.c:12998-13004`), so its
+posting is a trusted one and a route resolves it. `HALCYON.md` 14.7.2 keeps the
+console channel for console mode, and the registry design says a resident is
+added "only by an intentional login-policy update". `b4d4a1b47` is that update:
+`halcyon` joins login's manifest (13 of 16), the design document carries a
+paragraph marked PROPOSED, and the owning dossier says the same. It gives a
+session what every login had before the private registries; the channel never
+had a peer gate. The alternative, handing the session a place address the way a
+session compositor does, needs login to carry an open transport into the
+session, which the design rules out. **This is a login-policy change, and those
+are the operator's.** I did not ask now because a lease of mine is queued; the
+commit says it awaits ratification, and the branch does not reach main before
+the operator has seen it. What hid the regression from October 1 until today:
+nothing but the whole fleet bakes the console-renderer image.
+
+**DOSBox in the session (finding E), read further, still not diagnosed.** In
+both failed boots, after `exit` DOSBox's surface retires, the layout returns
+to two tiles and halcyond logs the tile fit, and then no
+`halcyond: status bar ... painted` line follows at all for the 25 s the
+scenario waits; the last one is from DOSBox's start
+(`work/nov03-mm1/fleet2/SL-logs/ls-ci-ls-halcyon-session-dosbox.attempt1.log:5157`).
+So the scenario is not seeing a wrong exit code: the bar is not repainted, or
+not logged, after a zoomed native pane exits. That is a reading of two logs.
+The scenario is identical on main, so the control is main on the same image,
+with a screen capture added to the failure (`q-f2ctl.sh`).
+
+**Smaller things.**
+- The pointer scenario (finding D) can now have a first real run: a private
+  Python environment with Pillow at `~/.claude/venvs/thyla-pil`. The gate
+  host's own `python3` still has none; that goes to the operator (install it,
+  or rewrite `vnc_capture.py` without it).
+- `q-fgtick1.sh` gained the leg the last entry promised: the late `^Z` typed at
+  the old rung, whose result is logged and held against the fleet boot that
+  stopped at `jc-probe: leg maskstop`.
+- The merge of `ji-fix` into `fgtick` touched one file on both sides
+  (`tools/interactive/lib.exp`); both helpers are there, the expect-forms
+  checker and the vault lint pass on the merged tree, and all seventeen mutant
+  sets count once on it.
+- A search for other users of `/srv/halcyon` under `tools/` came back empty
+  with my filter on; without the filter it finds exactly the two scenarios, so
+  the empty answer was an answer.
+- Wrong turn, small: I called `deliveries` to look for unread notices and it
+  returned 785 thousand characters; a parser over the saved file found one
+  stale probe from November 9 and nothing owed.
+
+**For the operator.** (1) The `halcyon` route (above) needs a yes or a no.
+(2) Vote 82's bar is the whole fleet green at the landing tip; after these
+fixes I will run it whole again rather than ask to waive it. (3) Pillow on the
+gate host.
+
+**Next.** One script per lease, releasing between, because main is queued
+behind me: `q-f2fix.sh`, then `q-f2ctl.sh`, then `q-fgtick1.sh`; then the audit
+round over fgtick and the three commits; then the fleet.
+
 ## 2026-11-12 (corona, 11:50Z-12:09Z): the whole fleet came back with six findings; main did not move
 
 **State.** Fleet 2 ran 08:08:01Z-11:50:38Z on `corona/ji-fix` `0f8e9ff3e`:
