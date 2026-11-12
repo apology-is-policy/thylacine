@@ -22,6 +22,97 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 17:07Z-19:37Z): corona/fgtick's first build -- every leg at the tip as predicted; the one miss shows the OLD mask rung passes without a deferral, and that fleet 2's red in ls-gfx was a wait bounded by the wrong budget
+
+**The run.** work/nov03-mm1/q-fgtick1.sh at fgtick b5a6d7d19, under my mac lease from
+17:07:51Z to 19:22:47Z (released 19:23Z; log work/nov03-mm1/fgtick1/q.log, 112 lines, read
+whole). It closed "2 prediction(s) did not hold": one miss, counted by two checks.
+
+**What held, leg by leg.**
+- Clippy over jc-probe, debug-child, susp-mask-child: rc 0. Default bake: the first compile
+  of view's two-reason message and of pouch-hello-susp.c since round 20. Suite 2456/2456,
+  jc-probe PASS.
+- The mask rung both ways (default image, one bake each): J1 (the driver types its ^Z three
+  seconds late) PASS; J2 (the child says MASKREADY with no mask) FAIL "saw 'Stopped' first
+  at leg maskstop-held"; J3 (the kernel's tail never applies a deferred stop) FAIL "saw
+  'MASKDONE' first at leg maskstop-stop"; J4 (two ticks between MASKHELD and MASKOFF) FAIL
+  "masked child did not keep running at leg maskstop-armed"; J5 (the kernel reports the
+  child stopped and latches nothing) FAIL "a job-stopped child kept ticking at leg
+  maskstop-quiet". The kernel suite stayed 2456/2456 under J3 and J5: only the probe saw
+  them.
+- ci image at the tip: pty-4, item10-ctrlc, pty-susp-pouch, ls-k PASS.
+- MH (ut sleeps 700 ms before the handoff): the three scenarios PASS; each with its wait
+  removed (X4, X10, XP) FAILS at its own line. MF (MH + programs that tick whoever holds
+  the terminal): the three FAIL. MG: pty-4 passes with its background step; MGm: FAIL "a job
+  started in the background wrote FGTICK before its job line".
+- PS (the kernel reports the Pouch stop program stopped and latches nothing): pty-susp-pouch
+  FAIL "a stopped process emitted SUSP-TICK 4 away, its second since the stop", with
+  `Stopped` in the transcript three times. OLDF-PS (the same kernel under the scenario and
+  program as they were before round 20's fix, 08e065ea8): PASS. That is round 20's P1 on a
+  real kernel: the old witness is green while a stop is reported and never applied.
+- Image SB (both renderers), its first boot in any gate: ls-halcyon-session-route PASS, not a
+  SKIP, the posting and both controls in its steps. Read, not judged: joey spawned the
+  console halcyond once, it posted /srv/halcyon once, login spawned the session compositor
+  once, and both theme lines are there. So the session comes up beside a console halcyond,
+  typed keys reach the pane, and the console renderer is not restarted. RA on that image:
+  FAIL "stat /srv/halcyon did not fail in a session compositor's pane", the three steps
+  still there. Image S: SKIP naming the console renderer.
+- The closing ci bake: rc 0.
+
+**The miss.** OLD-J1: the same late ^Z typed at the OLD mask rung (ji-fix a1f4826b3) was
+predicted RED and came back green, suite 2456/2456, jc-probe PASS. The prediction was
+mine and careless. My own entry of 02:22Z said a late key makes the old leg "prove nothing
+or hang"; I wrote "must go red" into the script without working out which. Worked out now
+from the old sources: the child unmasks after its twelfth 250 ms tick, 3.0 s after it
+starts ticking; the driver waits for two ticks, settles 400 ms, and with J1 sleeps 3 s more,
+so its key is sent at least 3.65 s in, after the unmask. The stop is then immediate, never
+deferred, and every check of the old rung passes anyway: the MASKOFF it waits for "with no
+Stopped before it" was already in the buffer before the key was sent, the tick count is met
+by ticks buffered during the sleep, and `Stopped` arrives. So the old rung cannot fail or
+hang on a late key. It passes without the thing it exists to show having happened. That
+rung is on main today; the new one (the child says MASKHELD only when the kernel shows the
+stop queued behind its mask) replaces it with this landing, and J1 passing there is not
+vacuous for that reason.
+
+**What that does to fleet 2's finding (B).** I had read the ls-gfx red (attempt 1, "timeout
+(90s) waiting for [#129 feed selftest PASS]", the boot's last line `jc-probe: leg
+maskstop`) as the mask rung stalled by a late key, with "NOT PROVEN" beside it. It is now
+refuted as the cause, so the red needed another explanation, and the harness's timing
+tables have one. ls-gfx waits for the selftest line with lc_expect straight after lc_boot,
+which returns at the spawn: the command budget, 30 s x 3 jobs = 90 s, for a line aurora
+prints at the end of bring-up. Measured: a lone HVF boot reaches `joey: aurora spawned`
+(the line before it) at 76 s (today's S-route-skip, the harness's own table); with three
+at a time the scenarios that stop at that line took 83, 85, 84 s in fleet 1 and 87, 86,
+90 s in fleet 2. The bound sat inside the spread; the failing attempt was about ten
+seconds short of the line at 90 s. Not proven for that one boot (its log has no times and
+the probe's transcript is not echoed), so a hang in the rung is not excluded; it is no
+longer needed.
+
+**The fix (ji-fix 802b53bc3, not booted).** The wait takes the boot budget, as pts-probe's
+already does for a line joey prints late, and aurora's own "#129 feed selftest FAIL" line
+ends it by name. With the longer wait a probe that really hangs is reported by its own
+watchdog and the extinction that follows, in whatever scenario it happens, so the fleet
+(about 160 boots of the new rung) is the soak (B) owed. Scripted against the real lib.exp
+(work/nov03-mm1/fake-gfxpoll, 67 rows, all as expected): the line at once and the line
+after the command budget both pass the wait; no line fails at the boot budget; the FAIL
+line and an extinction fail by name; the previous form fails the late line and turns the
+FAIL line into a timeout. A census of the first wait after lc_boot in all 121 scenarios
+that boot finds no other under the command budget (82 lc_login, 37 an expect under the
+boot budget, one lc_within, pts-probe). The commit gate refused the first attempt: the
+scenario now has an arm on the extinction prefix and abi-boot-banner had to list it.
+
+**Branches.** corona/fgtick is merged into corona/ji-fix by fast-forward (b5a6d7d19), then
+802b53bc3 on top. Bundled. Main unmoved at 26f738f5a.
+
+**A decision of mine, for the record.** The route vote (memo item 13) could have been asked
+at 19:35Z, with no lease of mine queued. I queued the fleet instead. A blocking question at
+20:35 CET may sit until morning, and the fleet is four hours of a shared machine that are
+cheapest overnight. The cost I accepted: if the operator answers (b) or (d), the tree
+changes after the fleet has run and part of it runs again.
+
+**Queued.** thyla-wake armed at 19:36Z for the mac (aux holds it): work/nov03-mm1/q-fleet.sh
+at ji-fix 802b53bc3, log directory fleet3 (launch.sh fleet3).
+
 ## 2026-11-12 (corona, 16:43Z-17:00Z): a queue wait -- the route's rule had one more stale copy, in the scenario's own header; the reduced leg and the poll cure's proof are drafted and held back
 
 **Where this starts.** Self-compacted at 16:43Z with the mac queued. aux released it and
