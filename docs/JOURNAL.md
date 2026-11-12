@@ -22,6 +22,75 @@ needed the operator.
 
 
 ---
+## 2026-11-12, toward midnight: Linux said no to my fix; a sabotage of mine that ran no test
+
+Stratum tidy, still round 36's fixes. Stratum's `main` is untouched (`471a339`);
+the side branch `ci/tidy` and the private clone are at `26ed272`, bundled. CI run
+19 (43329769581) is on that commit and had not ended when this was written, so
+the second fix below is a reading, not a result.
+
+**The prediction that was wrong.** The write of a 9P call had been mended in
+`d8c0bae` (tried again each tick, where it waited for the kernel to call the
+socket writable), and I had written that Linux would then be green: the client
+would see something move every 150 ms. CI run 18 (43318783730) said no, in all
+six Linux jobs, at the one test. Its figures say where. In run 17 the test's
+third assertion had failed (the call ended inside twice the limit) and the test
+took 652 ms; in run 18 that assertion held and the test took 1604 ms, the time
+the test daemon needs to read all 512 KiB at 16 KiB each 50 ms. So the message
+now goes out whole, and the call is given up afterwards: once the last byte is in
+the kernel the client has nothing to send and nothing to receive, and the daemon
+reads on out of its sight. On Linux that is what the send buffer holds, 0.6 s of
+this daemon's reading against a limit of 0.3 s. I had reasoned about the write
+and left out everything after it (`scratch-keep/ci/run18-read.txt`).
+
+It is the defect that was being mended, in its other half: a daemon that reads,
+counted as one that takes nothing. Linux says how much of a socket's output is
+still unread; the client now asks at every wait, and less than last time starts
+the count again (`26ed272`). macOS does not say, and holds 8192 bytes there,
+measured two ways. The Linux arm cannot be compiled on this Mac: it was
+syntax-checked against a stub header, no more. Its witness is the unchanged test:
+red without it in run 18, and green in run 19 or the reading is wrong again.
+
+**A sabotage that ran nothing.** Of the 37 sabotages rerun, 33 were red at their
+checks. One, the manager's own words written plainly, said `rc=0` in the same
+second it started. Its log was empty. The entry named its leg through a shell
+variable defined 41 lines further down; under `set -u` the substitution died,
+the test command came out empty, and an empty command succeeds. Had the entry
+been "expected red, got green" I would have gone looking for a defect in the
+manager. The batch's runner now refuses an empty command and says when a run
+printed nothing, and the names are defined above every entry.
+
+**Two more that were not red, each a finding about my own work.** The half of
+the manager's exit mapping that I added last round for "a helper was given up"
+never took part: taking it out left the leg green, and reading the nine places
+that run a helper showed why: none lets the error leave the screen's loop. It is
+removed (`ce7e731`); the other half's sabotage is red, so the control holds. And
+the sabotage of "a reply in pieces resets the count" was red in the first batch
+and green in the second: the slow reply's gaps summed to 360 ms against a 300 ms
+limit, and a client that never reset counted 240 to 360 of them, the part of a
+tick that a byte's coming ends not being counted. A byte each 100 ms now; six of
+six red by hand (`scratch-keep/r36fix/w4-by-hand.txt`).
+
+**Small.** `mkfs` says of a link that leads to no file what it is, where it said
+"File exists" (`38eb1e9`, with a smoke check). The count ceiling in the stopped
+process's test now counts from when the daemon has the message, so the new look
+at the kernel cannot move it.
+
+**The lease.** The Mac came to me at 23:16Z, earlier than expected. The tip was
+not final, a peer was waiting, and the gate has to run on the final tip in any
+case: released after 32 s, nothing run under it. No hold is armed now.
+
+**Verified on macOS at `26ed272`:** `test_9p_client` 73, the manager's unit tests
+188, the smoke 109 ok, the stuck-daemon and stuck-helper legs. Six sabotages of
+the client rerun against the new code, all red; four more (the words, the
+mapping, the helper waited for without end, the new link words) were running
+when this was written. **Not verified:** anything on Linux at this commit.
+
+**Owed:** read run 19 and the four; six client sabotages once more on the changed
+function; the plan's and the specification's text (the scripts are written, the
+figures wait for run 19); push; review round 37; the batch and the Thylacine gate
+under the lease; only then Stratum's `main`.
+
 ## 2026-11-12, late night: mkfs deleted a file it never made; Linux said red before the fix, as asked
 
 Stratum tidy, the fixes that round 36 left open. Stratum's `main` is untouched
