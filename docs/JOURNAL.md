@@ -22,6 +22,92 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 14:48Z-15:11Z): the first proof run closed; the three predictions that missed were all in my instruments; one more inexact sentence about the route, found by reading login's callers
+
+### What the run showed
+
+`work/nov03-mm1/f2fix/q.log`, 13:56:38Z to 15:08:16Z, in the bake worktree at
+b4d4a1b47 (controls: 3c2020558, the tree without the route; 0f8e9ff3e, the tree
+fleet 2 ran). It ended `3 prediction(s) did not hold`. The earlier legs are in
+the entry below; these are the ones that had not run when it was written.
+
+- **(C) the console channel.** Image `THYLACINE_HALCYON=1
+  THYLACINE_HALCYON_SESSION=0 --config ci`. Without the route (3c2020558):
+  ls-halcyon PASS, ls-gfx-jpeg and ls-gfx-inline-view FAIL at `hard-fail line
+  [not displayed]`. With it (b4d4a1b47): all three PASS, 14:54Z to 14:57Z. Red
+  and green on one image lever, one variable apart. b4d4a1b47 routes the name
+  for every login; the narrowed tip (d4737d769) is the next script's to show.
+- **(D) the pointer scenario.** On the host's python3: SKIP, naming PIL. With
+  the private venv first on PATH: PASS at 15:02:07Z, not a SKIP. That is the
+  scenario's first real run in either fleet.
+- **(E) the DOSBox scenario: the prediction held.** PASS twice on the
+  instrument image (15:03:54Z, 15:05:39Z) where main fails it 2 of 2 on the
+  legacy image its hint names. I read both runs' bar lines, not only the
+  verdict. In both, the first `panes 3` line already carried `context
+  "DOSBox-X 2026.08.31: ...`, and a second `panes 3` line followed when the
+  condition went Idle to Ok. So the weak point I named before the run (a pane
+  counted before it is titled writes no line with both) did not occur, 2 of
+  2. That is not the same as cannot: a native pane's name reaches the bar
+  through the chrome set (usr/halcyond/src/session.rs:2707,
+  `chrome.focused()`), which is tapestryd's list, and whether a window can be
+  listed before it is titled is tapestryd's and SDL's order. I have not read
+  it. Recorded as an open point on the scenario, not as a defect.
+  The two runs wrote 7 and 9 `painted` lines (the run's own counter, a
+  looser pattern, logged 8 and 10). The difference is `cp`: in run 2 it
+  wrote `running true` and `running false`; in run 1 it began and ended
+  between two says, the key came back to what was last said, and nothing was
+  written. The scenario does not wait on `cp`, so nothing hangs on it, but it
+  is the legacy bar's fault in small: a wait for a line a short command
+  writes is unsound on this bar too.
+
+### The three misses, all mine
+
+1. DSP printed `first drain after 0 us` behind a 300 ms stall: the line's clock
+   was read after the stall point. Fixed in e7263464d (entry below).
+2. The unlocked-drain mutant never booted: the build's host race model
+   refused it. Replaced by G1K (entry below).
+3. New: on the image without the route, ls-gfx-inline-view failed as
+   predicted and my count of `no /srv/halcyon` in its transcript read 0. The
+   transcript ends `not displayed (no /`: the scenario leaves at its hard-fail
+   arm `not displayed`, and expect's transcript ends where the scenario
+   leaves. I had counted a string that lies past the point where the consumer
+   stops reading. `view` has exactly one reason that starts `no /`
+   (usr/view/src/main.rs:209), so the red is the predicted one.
+   `work/nov03-mm1/q-r19.sh` now counts `not displayed (no /`: 1 and 1 on
+   this run's two red logs, 0 and 0 on the control run's two green ones.
+
+None of the three is a fault in the tree. All three are the same habit: an
+instrument I had checked against my reading of a format and not against a
+real log of the failing case.
+
+### Reading the callers, while round 20 reads the fixes
+
+Round 19's P0 came from never reading the caller, so this time I read
+login's. `private_service_registry(console_shell)` is called with
+`!session_halcyon`, and `session_halcyon` is `read_session_lever() && no
+--no-session flag`. joey starts login with `--no-session` at two sites
+(usr/joey/joey.c:3611-3612, the seeded end-to-end cycle; :3686, the D7
+registry probes), and those run ut on PIPES. So "a login that runs the shell
+on the console routes `halcyon`" -- the sentence I wrote in the design
+paragraph, the dossier and the comment over the constant -- is inexact: the
+code routes it for every login that takes the shell path, and joey's seeded
+boot logins take it without a console. Their shells run a fixed script and no
+user code. login has no way to ask whether it sits on the console
+(`--consctl-fd` goes to the seeded login too), and keying the route on the
+flag would give `--no-session` a second meaning that a later use of it on a
+real console would trip over. So the text and the parameter's name get
+corrected to say what the code does; behaviour stays. Self-found SF1 [P3],
+recorded in the draft round-20 list, to be fixed with whatever the reviewer
+brings.
+
+### State
+
+Mac released 15:09Z (held 1.2 h by yip's count); queued again 15:09:40Z for
+`DOSBOXFIX=1 q-r19.sh` behind main (holding) and aux. The fleet script's
+instrument-image line gained ls-halcyon-session-route, and its Pillow check
+now imports what the harness imports. Round 20 still running. Main unmoved at
+26f738f5a.
+
 ## 2026-11-12 (corona, 13:56Z-14:47Z): the reviewer found my new leg could never pass; the first proof run found two faults in my own instruments; the route is narrowed
 
 **State.** The mac has been mine since 13:56Z for `work/nov03-mm1/q-f2fix.sh` on
