@@ -22,6 +22,88 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 19:42Z-23:20Z): the whole interactive fleet is green at the final landing tip, on first attempts; the landing now waits only on the operator's vote on the route
+
+**The run.** work/nov03-mm1/q-fleet.sh at ji-fix 802b53bc3, under my mac lease from 20:00Z
+(log work/nov03-mm1/fleet3/q.log; start 20:00:23Z, "MAC DONE" 23:15:31Z, released 23:16Z).
+Fourteen bakes, all rc 0. I read it with work/nov03-mm1/read-fleet.sh, written during the
+queue wait and first run on fleet 2 as its control (below).
+
+**What it says.** The accounting line: "124 scenarios in the tree; 118 passed in some half;
+0 failed and passed nowhere; 6 ran nowhere", and "needed more than one attempt: none". No
+row in any of the fourteen timing tables has an attempt number above 1.
+- F (the gate image, all 124): 78 PASS, 40 SKIP, 6 FAIL. The harness classes the six as
+  IMAGE, 0 guest ("this image cannot run the scenario"): ls-graphical-sak-chained, -dead,
+  -refused, -soak, -start, -unread. All six pass in half S.
+- C 2/2, PA 2/2, SQ 4/4, S 16 PASS and 4 SKIP, SB 1/1, SL 4/4, HL 4/4, HI 1/1, DEF 1/1,
+  C4 1/1, R 2/2, B 1/1, JSC 1/1. No UNEXPECTED SKIP line.
+- The six that ran nowhere, with the reason each SKIP prints: ls-graphical-keys-behind,
+  ls-graphical-sak-backlog, ls-graphical-sak-chain, ls-graphical-sak-poison need a virgl
+  device (this host's QEMU has none); ls-gfx-gl and ls-gfx-glquake need a pool baked with
+  /clade. They are owed, as before.
+
+**Against fleet 2** (0f8e9ff3e, the same script, 08:08Z the same day). Its five scenarios
+that failed and passed nowhere all pass here on their first attempt: ls-gfx-jpeg and
+ls-gfx-inline-view on the console-renderer image (login's route), ls-halcyon-paste-flow,
+ls-halcyon-pointer (the private Pillow venv first on PATH), ls-halcyon-session-dosbox (now
+on the Instrument-bar image). Its seven retries are none. Its one extinction (the drain
+test, in a retried boot) is none: no transcript of the 174 holds the extinction prefix.
+ls-halcyon-session-route is new since then: SKIP on the gate image, PASS on the image with
+both renderers (81 s, nine step lines).
+
+**The soak that finding (B) owed.** Every boot runs jc-probe, with the mask rung that waits
+for the kernel to show the stop queued. Of 174 transcripts, 146 reached the probe and all
+146 show its PASS; none shows its FAIL and none ends inside one of its legs. The other 28
+never reach it: 16 skips that end before boot, and the six IMAGE-class scenarios with two
+files each. ls-gfx passed on its first attempt in 82 s with its selftest step, the first
+boot of 802b53bc3's wait. What the run does not show: the probe's watchdog path, since no
+probe hung; and it cannot say what happened in fleet 2's one boot, which stays as the
+entry below left it. For the record of the bound: 25 scenarios in F that boot and skip at
+their first image line took 80 to 85 s, and ls-gfx-chords 96 s.
+
+**check-production** (the other half of vote 82's bar). It ran inside the suite legs of
+the fgtick run at b5a6d7d19 (work/nov03-mm1/fgtick1/D-suite.log: "lean --production shape:
+builds"), in the plain form the landing runs used (q-land5.sh:153). 802b53bc3 differs from
+b5a6d7d19 in tools/interactive/ls-gfx.exp and two vault notes, nothing that check builds.
+I did not run it again.
+
+**During the queue wait (19:42Z-20:00Z), no lease.**
+- corona/procs = 4d414178b: ji-fix 802b53bc3 merged in (WIP unbuilt). One conflict, the
+  generated coverage view, re-rendered. Each side's checks over the other's code: no file
+  ji-fix changed reads /ctl/procs; tools/check-expect-forms.py passes with ps-many.exp in
+  the tree (a one-line block of arms as its control is rc 1); the eleven mutant sets of the
+  second proof run find each anchor once; ps-many's seventy sleeps fit PROC_CHILD_MAX (256)
+  and the shell's job table (a Vec with no cap, libutopia eval/jobs.rs).
+- read-fleet.sh: a q-fleet.sh run's verdict lines, then per transcript whether the boot's
+  probe reached PASS, FAIL or was cut inside a leg, and every extinction by file. On fleet 2
+  it reports 189 transcripts, 160 PASS, one cut (ls-gfx attempt 1, last leg maskstop) and
+  one extinction (ls-gfx-session-image attempt 1), which are the two known ones.
+- aux sent four notes (a scale carried by the larger share, Lictor's trusted screen
+  following its display, their audit's fixes, and the race in the DOSBox scenario's combined
+  wait, which they confirmed in the code and took). I checked each against my branches: no
+  scenario or script of mine reads the lines they change. I told them ls-halcyon-pointer is
+  the one gate that runs under a declared scale without a mode by size.
+
+**Wrong turns, and what caught them.**
+- The reader's extinction hit in fleet 2 read for a moment like a kernel failure nobody had
+  seen ("tests: 2455/2456 FAIL", phys.drain_meets_live_owners). The queue already had it:
+  it is fleet 2's finding A, fixed in ji-fix. Searching the queue before the code settled
+  it in one command.
+- I ran rustfmt --check over the six Rust files of corona/procs and read the head's exit
+  code as its verdict. Its real rc is 1, with 74 differences. Measured before deciding
+  anything: the base copies of the same files differ too, and 10 of 29 libthyla-rs files
+  are rustfmt-clean, so in this tree it is a parser check, not a style gate. A file with
+  child modules also reports its children's differences, so per-file counts do not compare.
+- I read "(vote 34's owed)" in vote 82's text as attached to check-production. It is
+  attached to the fleet (design_vote_batch_1105.md:49).
+
+**State.** Main unmoved at 26f738f5a. By vote 82 the bar is met at 802b53bc3. What still
+stands between it and main is the operator's ratification of login's route (memo item 13),
+which is a login-policy change and not mine to accept. Not asked: it is past midnight in
+CET. Owed and named at the landing: the sanitizer and SMP matrices, the Pi legs, the six
+virgl scenarios.
+
+---
 ## 2026-11-12 (corona, 17:07Z-19:37Z): corona/fgtick's first build -- every leg at the tip as predicted; the one miss shows the OLD mask rung passes without a deferral, and that fleet 2's red in ls-gfx was a wait bounded by the wrong budget
 
 **The run.** work/nov03-mm1/q-fgtick1.sh at fgtick b5a6d7d19, under my mac lease from
