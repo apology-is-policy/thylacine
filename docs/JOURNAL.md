@@ -22,6 +22,80 @@ needed the operator.
 
 
 ---
+## 2026-11-12, late night: mkfs deleted a file it never made; Linux said red before the fix, as asked
+
+Stratum tidy, the fixes that round 36 left open. Stratum's `main` is untouched
+(`471a339`); the side branch `ci/tidy` is at `1a55897`; the private clone is one
+commit further, `b1d2f41`, bundled. Nothing here is on Thylacine's `main`.
+
+**The P2, reproduced before it was touched.** The review had read that `mkfs`
+removes an image it made by its path, in the one exit where it has just found
+that the path leads elsewhere. By hand, on the binary of `ce3c948`: a free name
+in a directory of the user's own, the directory moved away just before `mkfs`'s
+last look and another made at its path with a file under the image's name. `mkfs`
+ended 2, the file at the path was gone, and the image it had formatted lay in the
+directory that was moved (`scratch-keep/r36fix/f2-red-by-hand.txt`). Fixed in
+`8538a8c`: the image's directory is opened as the claim returns and kept only
+where the name there is the file the claim holds; a failed run removes the image
+through that descriptor, and only while the name there is still that file.
+Anywhere else the image is left and `mkfs` says where it is. One behaviour
+changed with it and is said in the commit and the specification: an image that
+could not be locked has no descriptor to be known by, so it is now left, where
+it used to be removed by name.
+
+**A failing test that was a finding about my own change.** The smoke went red at
+two older checks after the fix. They watch a directory with the planting library
+and compare its log exactly, and `mkfs` now opens that directory once more, by
+the same path. The planting moment is unchanged; the expected logs gained the
+open, with a sentence saying whose it is.
+
+**Tests pushed ahead of the fix, because macOS cannot tell.** Two of the P3s are
+Linux-only by reading: a write is tried again only when `poll` calls the socket
+writable, and Linux calls a Unix socket writable only once three quarters of its
+send buffer are free; and a blocking `connect` waits on a full backlog. I worked
+out on paper what a fake daemon would have to do for a 300 ms limit to sit
+between "given up before" and "taken after" (16 KiB each 50 ms; the first plan,
+64 KiB each 150 ms, would have sat on the edge both ways, which the arithmetic of
+Linux's 36 KB socket buffers showed before any run), committed the tests alone
+(`f162a33`) and pushed. CI run 43316068134 on Linux: exactly three failures in
+`test_9p_client`, the three predicted (the tick above INT_MAX accepted; the
+write given up at 652 ms; the dial let in by the test's own listener after
+5.3 s). Then the fix, `d8c0bae`. Whether it is green on Linux is run 18's to say;
+it was in flight when this was written.
+
+**What CI could not say.** GitHub cancelled all four macOS jobs of that run with
+no runner assigned: "The job was not acquired by Runner of type hosted even
+after multiple attempts", with a notice about macOS arm64 capacity. So run 17
+has no macOS reading from CI. The same tests ran on this Mac.
+
+**A figure in the texts was wrong, and the review was right.** The plan and the
+specification say a Linux pty gives room back in steps of at most 512 bytes. That
+was measured with 256-byte writes. With the 32 KiB writes the screen makes, CI
+measured 256 to 3584 bytes (the review had read 3584 off the kernel source). The
+texts are not yet corrected; the correction is written down in
+`scratch-keep/r36fix/fix-plan.md`.
+
+**Two checks for code that had none.** `stratumd`'s one-shot provisioning run
+mounts through its lock's descriptor and no host test asked it to: a sabotage of
+it had stayed green. It serves nothing, so the check uses two volumes under two
+keys and reads which was mounted off how the run fails (tried by hand first:
+`sd-prov-by-hand.txt`). And a stop asked while the manager starts: I had written
+that no leg could stage it. Stopping the volume's daemon the moment its socket
+has its name does, with room to spare, because the manager starts two more
+daemons before it asks anything of the first; the leg checks that it was in time
+(three daemons, no screen). The manager ends with 1 after 70.3 s, twice.
+
+**Found on the way, not fixed yet.** A link at the image's name that leads to no
+file is refused with "cannot open X: File exists". The refusal is right; the
+words say nothing of what is wrong. Queued in the fix plan.
+
+**State when written.** macOS at `1a55897`: 9P client tests 73, manager unit
+tests 188, fs tests 235, smoke 108 ok, every manager leg 338 ok. Thirty-seven
+sabotages, the changed and the new ones, were running in the background; none
+of their results is in this entry. Owed after them: the texts, a push, review
+round 37, the batch and the Thylacine gate under the Mac lease, and only then
+Stratum's `main`.
+
 ## 2026-11-12, night: the review found the stop still waits, behind a helper; three sabotages stayed green
 
 Stratum tidy, still before the push to its `main` (untouched at `471a339`; the side branch `ci/tidy` is at `cdf6b36`,
