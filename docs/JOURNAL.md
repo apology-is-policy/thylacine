@@ -22,6 +22,58 @@ needed the operator.
 
 
 ---
+## 2026-11-12, night: the review found the stop still waits, behind a helper; three sabotages stayed green
+
+Stratum tidy, still before the push to its `main` (untouched at `471a339`; the side branch `ci/tidy` is at `cdf6b36`,
+the private clone ahead of it).
+
+**CI run 16 (43295021982, `cdf6b36`) is the baseline again.** Both Manager jobs green, with the stuck-daemon leg's two
+cases on both systems (Linux 30.1 s and 70.1 s, macOS 30.5 s and 70.6 s); the three jobs without a sanitizer green, which
+is the first Linux run of the 9P client's wait rule and its seven tests. The six sanitizer jobs fail on exactly the tests
+they failed on in run 15, job for job (`scratch-keep/ci/san-43295021982-*.log` against `san-43283018238-*.log`); the new
+tests pass under both sanitizers.
+
+**A thing I had called impossible was not.** Round 35's leftover asked for a leg where the quit key, not a signal, leaves
+the screen with the terminal held. I had written that off: a draw that is held reads no key. The way round it: leave the
+manager idle, fill its terminal through a second open of the pty's other side, as another program's output would, then
+send the key. The first write that finds no room is then the one that leaves the screen. It ends 1 ten seconds on with
+nothing read (`6ad95f1`, with an INT case beside TERM's, and the leg's later checks made only where the held terminal
+ended the manager). Its sabotage (the leaving not said to the writer) is red on exactly that case.
+
+**The sabotage batch: 57 run, 50 red where they should be.** `scratch-keep/r36-sab-1-summary.txt`. Two were red at the
+wrong check (`f4-1`, `f4-2`: the sabotage dropped the passphrase as well, so the smoke test died at its first mkfs and the
+check they were written for never ran). Four stayed green: one expected (stratumd's provisioning mount has no host test),
+and three that are findings. `fs-3`: a guard in fs.c is repeated further down, so removing it changes nothing a test sees.
+`kx-5`: no leg makes the manager speak after its terminal was given up. `dw-2`, mine: the mapping "a call given up for a
+stop asked ends the screen with 0" was switched off and the leg still ended 0, because on that path the given-up call's
+error is swallowed before it leaves the loop. I had run that leg green and taken the mapping for the reason.
+
+**Round 36 (Opus 5.5 at max, pinned `6ad95f1`): 0 P0, 1 P1, 1 P2, 7 P3.** Report `scratch-keep/r36-report.md`.
+- P1: yesterday's fix covered the manager's own 9P clients and not the helper programs it runs for a mkdir, a delete, and
+  a copy's probes, which it waited for on the UI thread in a read no signal ends. Read by the reviewer, then measured here
+  before any fix: the volume's daemon stopped, F7 and a name, SIGTERM, and 100 s on the manager and all three daemons were
+  there (`scratch-keep/r36fix/legs-helper-prefix-1.log`).
+- P2: mkfs's new last look finds that the image's name now reaches another file, and the cleanup then removes, by that
+  name, whatever it reaches. Not fixed yet; designed (`scratch-keep/r36fix/fix-plan.md`).
+- From the P3s, one more hole of the same kind, also measured before the fix: the manager names a daemon it is about to
+  kill by a plain write to standard error, and on a terminal that takes nothing by then the write waited, with the
+  volume's daemon not yet asked to stop (same log, the third case).
+
+**Fixed so far, in the private clone (`ce3c948`), not pushed.** Helpers waited for a tick at a time and killed ten seconds after the
+asking if they said nothing; the manager's own lines written through the screen's non-waiting open; a stop that is pending
+while blocked counts as asked; a killed child waited for five seconds, not for ever. Three new legs, two of them red on
+the binary from before (above) and all green after: 40.4 s, 40.5 s and 81 s.
+
+**A wrong expectation, caught by the leg's own bound.** I expected the helper case to end in 40 s (ten for the helper,
+thirty for the stopped daemon). It took 80.5 s. The screen's loop looked at a stop only after reading its panels again, so
+the given-up helper was followed by one more read through slate, which waited on the same daemon: ten seconds more, and
+slate, caught in it, needed its own thirty. With the look moved to the top of the loop: 40.4 s.
+
+**Open.** The P2; five P3s (ceilings a busy machine cannot move, the Linux pty's real step, a poll that lags the socket, a
+connect that waits, a redundant guard); a host check for the provisioning mount; the two corrected sabotages and a dozen
+new ones; the texts; then a follow-up review round, the batch and the Thylacine gate under the Mac lease, and only then
+Stratum `main`. No decision of the operator's was needed or made in this stretch.
+
 ## 2026-11-12, evening: CI's one red leg was a manager that a hung daemon holds for ever
 
 Stratum tidy, still before the push to its `main` (untouched at `471a339`; the work is on the side branch `ci/tidy`).
