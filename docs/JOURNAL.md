@@ -22,6 +22,103 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 07:03Z-08:00Z): round 18's fixes proved both ways; one mutant died early a second time, and I overrode my own stop rule
+
+**Model:** Fable 5.2. **Main did not move** (26f738f5a). corona/ji-fix stays
+0f8e9ff3e. Two side branches gained unbuilt commits. Nothing here is on main.
+
+**The first start died in seven minutes, at its first mutant.** q-fix12b
+started at 06:59Z. Its first kernel mutant removes the one none check from
+`format_9p_sessions`, which leaves `ctl_9p_row_hidden` with no caller, and the
+kernel builds with -Werror. I had dry-run every anchor (they applied) and had
+compiled none of the mutants. I killed the run, restored the bake tree, kept
+its log as fix12b/q-run1.log, rewrote the mutant as `(false &&
+ctl_9p_row_hidden(&f)) || ...`, and compiled all four kernel mutants offline
+with the build's own flags, with the old mutant as the control (two error
+lines). Restarted 07:08Z. An anchor dry run proves a mutant applies. It does
+not prove it compiles. The same dry run also wrote a STOP line into the
+directory the live waiter was watching; I moved it away in the same command
+and the lease held, but only by seconds.
+
+**The proof run (q-fix12b, 07:08-07:59Z, work/nov03-mm1/fix12b/q.log), on
+0f8e9ff3e.** Default image: suite 2456/2456, `devctl.read_9p_sessions_format`
+PASS, jc-probe PASS at boot. Three kernel mutants, each red at its own
+assert: no none check ("a none reader sees no conn row"), no cut line ("a
+render that left a row out ends with the cut line"), a global figure back on
+the row ("a conn row repeats no global figure"). Gate image: cpu-gate PASS,
+the first time the slimmed row patterns met a live stream, and ls-k PASS. A
+shell that sleeps 700 ms before the handoff passes the probe, which prints
+`stop handoff took 702 ms`; one that sleeps between the handoff and the
+continue passes too. With the probe's wait for two TICKs removed, the same
+slow shell hangs it at `restop`: watchdog, `EXTINCTION: joey`, leg `bg` never
+reached. That last one is round 18's F2 shown red.
+
+**One leg mispredicted, and it is the leg that mispredicted last time.** MS
+shows every connection's counters to every reader. In q-fix12 it died at the
+kernel's boot test, before login, so cpu-gate never judged it. For this run I
+removed the two asserts in test_devctl.c that had caught it, so that the
+scenario would have to. It died at a third test instead: `devsrv.conn_ends`
+("the poster's later principal is not an end", 2455/2456), which reads a real
+connection's row through the same formatter. I predicted from the test I had
+written. The dossier I edited the same night names all three tests that
+assert on the withheld counters; I did not read my own list. What stands: the
+wall has three kernel witnesses, the mutant is red, and the tip is not in
+question. What does not: cpu-gate's withheld-counters pattern has never gone
+red against a live guest. Its evidence is the offline check alone (a kept
+live transcript: 52 withheld and 8 shown rows match, the old format matches
+0, altered copies fail as they should).
+
+**I overrode my own stop rule, and the operator should know that I did.**
+q-fix12b ends "no fleet" on any unpredicted line. The rule is there so that a
+surprise is read before four hours are spent on it. I read this one while the
+run was on its last legs, and it is about the mutant, not the tip. Letting
+the rule fire would have dropped the mac with the fleet unrun. No question can
+be asked while a lease is held. So I stopped the old waiter and wrote
+q-fix12c.sh: it waits for q-fix12b's pid, requires that the ONLY unpredicted
+lines are MS's two (anything else is a stop), runs MS again with
+conn_ends' two asserts weakened as well, and then starts the fleet. It starts
+no fleet if cpu-gate PASSES the mutant, because then the scenario is blind.
+If the mutant dies at a fourth kernel test, it says which and the fleet
+starts: the live red stays owed and is named at the landing. The new mutant
+was compiled offline first (pristine rc 0, mutant rc 0, a planted error rc
+1). It took over at 07:59:49Z (fix12c/q.log); the waiter is wait-fix12c.sh.
+
+**Written during the wait. Both unbuilt, both bundled, neither reaches main.**
+
+- corona/procs 30c10875a, docs only: the cut line, the shared state word and
+  the name alphabet in sub-kernel-devctl, -devproc and -proc; prowl's data
+  source; the host-test gate; manual section 13 (passes the prebuilt
+  manual-check, and a copy with an unclosed fence fails it); one new
+  AUDIT-TRIGGERS row. I re-read the reserved-room logic in `format_procs`
+  while describing it and found nothing.
+- corona/fgtick 81c36977b (new worktree ~/projects/thylacine-corona-fg): the
+  four places that still type a stop or interrupt key after a pause. The mask
+  rung's child unmasked at its twelfth tick, so the driver had about two
+  seconds; now the child asks the kernel what is queued behind its mask
+  (`SYS_NOTE_WAIT`'s pending form), says so, ticks three times and unmasks.
+  `debug-child fgtick` and the Pouch test program write a tick only while
+  they hold the terminal, and pty-4, item10-ctrlc and pty-susp-pouch wait on
+  that. Two things found for no lease: a relayed line ends CR CR LF, so my
+  first token pattern (`FGTICK\r?\n`) matched nothing in the scripted check;
+  and pty-susp-pouch's one-second "drain" drained nothing, since a Tcl sleep
+  leaves the tick in the buffer for the quiet window to find. My first
+  harness for the scripted check failed all nine cases, the good ones
+  included: the spawn id was local to the wrong proc. Everything failing was
+  the check, as usual.
+
+**Smaller things.** usr/ambush-child and usr/bus-probe-child are unowned in
+the quaestor census, like susp-mask-child was (enqueued). MEMORY.md's corona
+line went from 1482 to 531 bytes; its design links moved to
+corona_design_index.md. aux's weave-envelope question went to the operator,
+who voted 96 / 192 MiB at 07:24Z on the three conditions; aux starts from
+main after this landing and I owe aux a turn when main moves.
+
+**Owed.** fix12c's MS line and fleet 2's accounting, unread: they are still
+running. The landing. A live red for cpu-gate's withheld pattern if MS dies
+early again. Both side branches' first builds.
+
+
+---
 ## 2026-11-12 (corona, 02:23Z-07:03Z): both fleet fixes proved both ways; an audit found the session rows crowded out; the fleet was never whole
 
 **Model:** Fable 5.2. **Main did not move** (26f738f5a). corona/ji-fix went
