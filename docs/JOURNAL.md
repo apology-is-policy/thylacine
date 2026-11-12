@@ -22,6 +22,90 @@ needed the operator.
 
 
 ---
+## 2026-11-12: the tidied Stratum boots; one failed test leg turned out to be three defects
+
+**The boot blocker is closed by observation, not by reading.** Under the mac
+lease 15:08Z to 15:28Z the gate ran on Stratum `60e0a9b` (the one-descriptor
+fix `371ce4d` plus round 34's fixes): default bake, the kernel suite
+(`Thylacine boot OK`), the cross-reboot leg, the CI bake and the four
+interactive scenarios, every one rc 0
+(`stratum-private/b3h/scratch-keep/xthyla/run2/summary.txt`). Then boot A: the
+image built on the tree that had failed (`e7e776d`), with joey patched to wait
+for the daemon's output before it exits on a failed attach. Its console says
+`stratumd: refusing connection: no room to track it (errno=13)` and then
+`joey: stratumd-boot t_attach_9p_srv FAILED`
+(`.../xthyla/boota/test-boot.log:3391`). That is the line predicted from the
+kernel's `handle_dup_common`, so the cause is now seen, and the joey patch does
+what it was written for. It is not landed: a new landing on Thylacine `main`
+needs the operator's word.
+
+**Wrong turn, caught by a timestamp.** The first boot A never booted: my joey
+patch used `REAP_PARK_MS`, which exists only inside the boot-probe gate, and
+`tools/test.sh` refuses a joey that does not build lean. My script then copied
+`build/test-boot.log` from an earlier, passing run, and its summary printed
+"attach OK" lines. A build that took 73 s and a test that took 1 s gave it
+away. The script now moves the old console aside and says `NO BOOT` when none
+is written.
+
+**The keys suite's failure, hunted.** One whole run on `9f83fd8` had failed a
+death leg: thirty seconds after TERM the manager's three daemons were still
+there, and then it ended cleanly. The leg alone passed three times; a second
+whole run passed. Nothing in the two new commits is on a stop path, which I
+had from reading only. Measured:
+
+- The leg stops reading the manager's terminal while it waits. A macOS pty
+  holds 1024 bytes with no reader (a non-blocking fill says so). The first
+  frame is 13119 bytes.
+- A manager whose frame is still going out when the leg's 0.1 s read window
+  closes sits in `write()` under `Terminal::draw` (stack samples,
+  `.../keyshunt/stalled-1`, `c-1`), and TERM does nothing until something
+  reads: ten seconds later the manager and all three daemons were there; read
+  again, it ended rc 0 in 0.3 s.
+- With reading stopped at the first sight of the awaited name: 5 of 5 failed
+  (`probe_c.py`). As the suite runs it: 0 of 40 (`probe_b.py`). So the leg's
+  outcome hangs on where in the frame its read window closes.
+
+That is the failed run's signature exactly. It is also the signature of a
+second defect I found by reading on the way: `stratum-slate` and
+`stratum-host-fs` check their stop flag and then wait in a bare `accept()`, so
+a TERM landing between the two is lost and the manager kills the daemon thirty
+seconds later. The old log cannot tell the two apart. The first is by far the
+likelier; both are fixed.
+
+**What "fixed" covers (Stratum `b3cdc55`, not pushed).**
+
+- The leg reads its terminal as it waits, and a stray pid that went before it
+  could be signalled no longer ends a leg (that had hidden four later ends).
+- The manager: once the screen is to be left, a write still in hand ten
+  seconds later counts as held by the terminal, and the watcher that already
+  ends a manager whose terminal has gone ends this one too: mode back, the
+  untaken output dropped, the session directory removed, exit code 143 for
+  TERM (never 0), the daemons stopping on their lifeline.
+- `slate` and `host-fs` wait through a new `stm_unix_accept_or_stop` (a 200 ms
+  poll between looks at the flag).
+
+**Two findings of my own review of that fix.** (1) macOS kept the ended manager
+un-reaped until its terminal was read; a small Python model of the same exit
+did not, in nine variants, so I stopped modelling and tried the cure on the
+binary: dropping the untaken output (`TCOFLUSH`) before `_exit`, 3 of 3 reaped
+with nothing read. Why the model differs I do not know. (2) My first version
+timed the stall by the clock, and would have ended a healthy manager that was
+stopped and continued (or slept through) with a write in hand. It counts the
+watcher's own looks now.
+
+**Evidence.** New legs green; unit tests 180+2+35; `test_accept` 4 passed and
+red with its poll left to wait for ever; eleven sabotages of the new checks, sixteen runs across the legs and the unit tests,
+every one red (`.../keysfix/sab/summary.txt`). The whole suite on the final
+tree: PASS, 302 ok lines (292 before the ten new ones),
+`.../keysfix/keys-whole.log`; volume smoke 96 ok, 0 FAIL, 1 group skipped.
+
+**Owed.** The tip is `ea93197` (the fix and its hash commit). Round 35 on
+`e7e776d..ea93197`; the batch's main part and a second
+gate on the final tip (the fix adds a function to a file the guest's stratumd
+links); CI run 9; then Stratum `main`.
+
+
+---
 ## 2026-11-12: the first image built on the tidied Stratum would not boot, and it was my own fix
 
 **The gate.** Before Stratum's `main` moves, the Thylacine image has to be
