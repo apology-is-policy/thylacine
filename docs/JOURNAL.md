@@ -22,6 +22,74 @@ needed the operator.
 
 
 ---
+## 2026-11-12: Linux said no three times, and the held-terminal fix was redesigned
+
+**Run:** main, Boosty arc, the Stratum tidy sub-arc. Fable 5.2. Stratum private clone
+`tidy-mgr` ea93197 -> 9476963 (six commits), `ci/tidy` pushed at each step, Stratum
+`main` untouched at 471a339. Thylacine b3i: this entry only.
+
+**What the operator's vote 86 bought.** "CI on a side branch before the push" was
+the decision that mattered today. Everything below was green on this Mac and red on
+Linux, in the series' first Linux runs of the code written since run 8.
+
+1. **A build break** (run 43256057342, Linux clang): `#if` between the string
+   literals of an `fprintf` call in mkfs (my 9f83fd8). glibc makes `fprintf` a macro
+   for clang, so that is undefined, and `-Werror` stops there. gcc and macOS call a
+   function and said nothing. Fixed b46e055; the host's message is byte for byte
+   what it was (`scratch-keep/r35fix/m/`). A scan for the pattern is now part of the
+   push check (red on ea93197, three lines; green after).
+2. **My held-terminal fix (b3cdc55) did nothing on Linux.** The leg: manager and
+   daemons still there 25 s after TERM. I read the cause from the Linux tty layer
+   (the watcher's "has the terminal gone" probe is an empty `write`, and Linux takes
+   the terminal's write lock before it looks at the length, so the probe waited
+   behind the very write it was timing) and did NOT fix it on that reading. First a
+   commit that only made the leg say where each thread waits (run 43259277589: all
+   five asleep, exit 0 once read: the watcher never fired), then a unit test of the
+   probe on a pty that holds a write, committed alone and expected red on Linux
+   (run 43261323090: red there in 5.63 s, green on macOS), then the fix (04caf4c:
+   the empty write compiled for macOS only; run 43261724258: that test and the leg
+   green on Linux). Round 35's reviewer reached the same cause independently.
+3. **With the watcher working, Linux ended a manager whose terminal was only slow**
+   (same run: 143 after 10 s at some 500 bytes a second). That leg had been green on
+   Linux for the wrong reason. Read, not measured: a Linux pty wakes a waiting writer
+   only when the reader has all but emptied the buffer, so "one write in hand for ten
+   seconds" cannot tell slow from dead there. No tuning fixes that honestly, so the
+   design changed (9476963): the screen writes through its own non-blocking open of
+   the terminal (as its input already does, T0.78), waits a tenth of a second at a
+   time, and counts only waits in which nothing was taken once the screen is to be
+   left. Giving up is now an ordinary failed draw: the manager stops its daemons
+   itself and removes its session directory, where b3cdc55 killed the process from
+   another thread and left the daemons to their lifeline. That also removes a race
+   the reviewer found in the old end (its F6). macOS: unit 181+2+35, the terminal
+   legs 68 ok. **Its first Linux run (43268879241) had not finished when this was
+   written, and its sabotages are not written yet.**
+
+**Round 35** (Opus 5.5 max, MODEL start == end; `scratch-keep/r35-report.md`):
+2 P0 + 3 P2 + 4 P3. Both P0s and one P2 are items 1-3 above, found by CI first.
+Two P2s are new and OPEN, both in mkfs and both the same shape -- asked through a
+descriptor, used by name: the new key is made through its directory's descriptor
+but the format and mount load it by its text path (an attacker who controls a
+directory on that path can swap in a key of theirs and swap back); and the image's
+owner is asked of the claimed descriptor but the format opens the name again (on
+macOS another user's link at the name passes and is re-pointed). The second of
+round 34's fixes thus still leaves the loss it was written against, behind a race.
+
+**The lease** (16:43Z-17:07Z, 23 min): the gate is GREEN at 04caf4c
+(`scratch-keep/xthyla/run3/summary.txt`). I stopped the sabotage batch in its
+ctest step and gave the machine back early: the two open P2s will change `fs.c`,
+which the guest links, so both the batch and the gate are owed again on the final
+tip, and 40 minutes of a contended machine on a tree I knew would change was waste.
+
+**Wrong turns.** The batch's dry run found three sabotages that no longer matched
+code I had changed two commits earlier (re-pointed; 188, now 189, apply). The first
+thread dump read only names and states: the manager is not dumpable, so `/proc`
+keeps its system call and stack to root; the dump now asks through `sudo -n`.
+I launched a waiter for the gate twelve minutes late and so let the batch start
+that I meant to skip.
+
+**Decisions.** None needed from the operator. The redesign is mine, on the standing
+"highest standard, redo welcome".
+
 ## 2026-11-12: the tidied Stratum boots; one failed test leg turned out to be three defects
 
 **The boot blocker is closed by observation, not by reading.** Under the mac
