@@ -22,6 +22,74 @@ needed the operator.
 
 
 ---
+## 2026-11-12, later: the redesign's first green on Linux, a pause of my own on macOS, and mkfs's two races closed
+
+Stratum only (private clone, branch `tidy-mgr`, pushed to `ci/tidy`; Stratum `main` untouched at `471a339`).
+Tip `a5a4ffa`. No decision was asked of the operator in this stretch, and none was needed.
+
+**CI run 13 (43268879241), the redesigned screen writer's first run on Linux: red, on a test's own premise.**
+The unit test for a slow terminal failed with "all of it went out in 1.369 s, inside the limit: it proves
+nothing". The writer had done the right thing. Linux held the tail of the 32 KB in the pty, so the write
+finished early. Fixed by construction (`5ae8a92`): the test fills the pty first, so every byte waits for the
+reader whatever the system holds. Because the unit test failed first, no leg ran on Linux in that run.
+
+**A wrong reading, caught by the measurement I built beside it.** To explain run 13 I read the Linux pty
+code and concluded that a writer sees its reader's progress in steps of about four thousand bytes. I wrote
+that into the plan row and the commit, marked "read, not measured", and in the same commit added two things
+that measure it: a unit test that bounds the step, and a probe in `manager_keys.py` that prints what a full
+pty holds and after how many bytes read it gives room back. CI run 14 (43275102265) printed: Linux holds
+19712 bytes and gave room back after 256 to 512 bytes read. My reading was wrong by a factor of eight. The
+plan row is corrected in `a5a4ffa`. The slow terminal's pace in the leg is now derived from that measurement
+instead of being a constant.
+
+**Run 14: Linux green for the first time with the redesign; macOS red in a leg the redesign did not touch.**
+Linux: a terminal that takes nothing, the manager ended 143 with nothing read; a slow terminal, ended 0 in
+12 s. macOS: `screen_job_control_leg`, "the screen never showed [behind N]".
+- Not reproduced by running the leg here: 25 runs, 0 failed.
+- The screen dump was the lead: "b" at the end of the key bar and "ehind 1]" under it. The marker's bracket
+  had been read as the end of an escape sequence the manager had begun and not finished, cut by the STOP the
+  leg sends the moment the first screen shows.
+- First hypothesis, refuted by measuring: that the new writer is slow on macOS because poll does not wake
+  for room. 64 KB went through a pty in 1 ms.
+- Then measured directly (`scratch-keep/r36fix/stopcut.py`): a STOP at the first screen, and whether the
+  bytes given to the terminal by then end inside a sequence. The manager before the redesign 0 of 100
+  starts; the redesign 1 of 30 (ending `\x1b[44;`); after the fix 0 of 100.
+- Cause: my writer paused up to a millisecond after every refused write, even when the terminal had just
+  said it had room. The pause was there to keep a misbehaving poll from spinning. It left half a sequence
+  in the terminal for a millisecond at a time. Fixed in `1a85dac`, with a unit test that is red with the
+  pause put back.
+- What "fixed" covers: the measurement above and the unit test. The leg's first macOS run in CI after the
+  fix is run 15 (43283018238), not read when this was written.
+
+**Two checks that caught their own tools.**
+- The sabotage of the new step test did not turn it red: it hung, reading an emptied pty. The test now asks
+  whether anything is left before it reads, and the sabotage is red in two seconds.
+- My new daemon check in the smoke reported "busy" in its control run. I had put a shell function in the
+  background, so the helper's TERM went to the wrapper shell and two test daemons stayed up holding the lock.
+  Fixed in the helper; the two daemons, mine by path, were stopped by pid after a look.
+
+**Round 35's two open findings in mkfs, closed in `a5a4ffa`, and widened while fixing.**
+Both were "asked through a descriptor, used by name". The fix hands the format and the mount the key
+already loaded and the claim's descriptor, so neither name is opened twice.
+- Designing it showed three more instances of the same shape: a key that was already there (asked by stat,
+  loaded by name); a worse end of the image race than the review named (a name led to a file of the user's
+  that holds data would have been formatted over, the look for data having been of another file); and
+  `stratumd`, which locked one open of the image and mounted another. All three are fixed the same way.
+- mkfs now says where a key is by the path its directory has at that moment, and the moved-directory case
+  ends with the volume made and its key kept instead of with nothing.
+- `ae77799`: janus no longer ends on a moment with no descriptors (round 35 F9), with a test that is red
+  without it.
+
+**Exactly what is not done.**
+- No sabotage has been run for the new smoke checks or the new C unit tests. The plan for each is written
+  (`scratch-keep/r36fix/batch-plan.md`). Until they have turned red, those checks are unproven.
+- The batch's held-terminal sabotages still target the old form and do not apply (18 of 189 entries).
+- Round 35's F7 (the held-terminal leg's later checks, an INT variant) is not done.
+- Round 36, the batch and the Thylacine gate on the final tip, and Stratum `main` are all still ahead.
+- Local evidence is macOS only: volume smoke 105 ok, the terminal legs 68 ok, cargo test 183 + 2 + 35,
+  test_fs 235, test_bdev 12, test_keyfile_passphrase 10, test_janus 14.
+
+---
 ## 2026-11-12: Linux said no three times, and the held-terminal fix was redesigned
 
 **Run:** main, Boosty arc, the Stratum tidy sub-arc. Fable 5.2. Stratum private clone
