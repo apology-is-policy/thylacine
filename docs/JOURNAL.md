@@ -22,6 +22,53 @@ needed the operator.
 
 
 ---
+## 2026-11-12: Stratum round 31 clean, and the reviewer's test idea finds the fault next door
+
+**CI runs 4 and 5.** On the macOS 15 runners (`43187334355`) the 82 suites
+pass with no sanitizer and the manager job is green, the smoke under sudo
+included. One suite was newly red under the macOS thread sanitizer:
+`test_dcache_concurrent`, cut off at its 60 s limit. I did not call it
+duration on sight. Its code is unchanged by the series; in the ten
+sanitizer runs where it finished its time is a steady share of `test_locks`'
+time in the same job (0.24 to 0.28 under clang, 0.48 to 0.50 under gcc), and
+`test_locks` took 299 s on the new runner against 144 s on the old. That
+predicts 85 s. The experiment was to give it 240 s (`b5d3d74`, with 600 s
+for two suites that had finished on some runners and been cut off on others):
+in run `43190646918` it finishes in 84.0 s. No timeout is left anywhere, and
+what is red is exactly the set of suites red on `main`.
+
+**Round 31 (Opus 5.5 at max): 0 P0, 0 P1, 0 P2, 5 P3.** The mkfs change and
+the io_uring change both held. The most useful finding was about a sentence
+of mine: "no test can reach the refusal, it needs an actor between two
+system calls". The reviewer's answer was that the actor can be the test's
+own code inside the process: a library loaded into mkfs that leaves a link
+just before a call it is told. I built it (`tests/plant_at_look.c`) and it
+works on macOS as on paper.
+
+**What the instrument found at once.** Trying each moment by hand, a link
+left before mkfs's second look at the key was FOLLOWED on the tree round 31
+had just called sound. Inside the claim, mkfs read the links at the key's
+name and then looked at the key with a `stat` of the name; a link left
+between those two calls was never asked about. The reviewer's table of
+moments began after the claim's last ask, and so had mine. It is the fault
+round 30 closed, one call earlier, and it had been there as long. The fix
+is one call: the claim looks at where the links it read end, with `lstat`,
+and refuses a link it finds there (`fb81e39`). The new checks were red on
+the old binary for that reason, are green now (73 ok), and each is red
+under its own sabotage, as are all four with the library not loaded.
+
+**Other corrections from the round.** T1.1 said CI found four faults "that
+no run on a Mac could have": true of one. The count of 28 sanitizer reports
+was clang's (gcc: 30). A figure, "11 families", was in no log. The
+refusal's advice, "run again to use it", was about a file whose coming it
+had just questioned. All fixed.
+
+**State.** Stratum's clone is at `bb70e54`, pushed to `ci/tidy` only;
+`main` untouched at `471a339`. CI run `43195711320` is the library's first
+run on Linux, where it has only been cross-compiled. Round 32 is reading
+the `lstat` change. The batch still waits for the Mac. No decision of the
+operator's was needed.
+
 ## 2026-11-12: Stratum round 30 answered: CI green on Linux, a retired runner, and one finding fixed in code after all
 
 **CI's third run (43182638499 at `87c2ba0`).** The manager job is green on
