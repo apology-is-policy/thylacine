@@ -22,6 +22,86 @@ needed the operator.
 
 
 ---
+## 2026-11-12: Stratum round 32: the walk of the key's links rewritten, and what the cutover will break
+
+**CI run 6 (`43195711320`, on `bb70e54`).** As run 5 exactly. Both manager
+jobs are green and the four planted-link checks pass on Linux as well as
+macOS, which was the library's first run under glibc (I had only
+cross-compiled it). The sanitizer jobs are red in the suites red on `main`
+and no other; nothing times out.
+
+**Round 32 (Opus 5.5 at max): 0 P0, 0 P1, 0 P2, 4 P3.** The reviewer's
+verdict was that the code holds. Two of the four are about the code all the
+same, and I fixed them in code rather than close them in words.
+
+- *The claim trusted the text of the links.* Round 31's fix looked at the key
+  where the links mkfs had read ended, going by their text. The kernel does
+  not always go by that text. A Linux descriptor link (`/dev/fd/N`) of a pipe
+  or an unlinked file names no file, so an honest key given that way was
+  refused as one that "turned up after the volume was claimed", and with a
+  passphrase the new key was made at the link's text while mkfs reported the
+  name. On macOS a link that cannot be read ended the walk at the link: before
+  round 31's fix the kernel followed such a link with nobody asked, so that
+  fix had closed a hole without my knowing it, in words that were false.
+- *A link was read with one look and its owner asked with another.* As old as
+  the rule itself: another user's link left for the read, a link the user or
+  root owns renamed over it before the owner was asked. Two blind windows of
+  one call each, and it needs such a link to rename; real, and hard to reach.
+
+The fix (`130e053`) rewrites the walk. Each link is looked at, so another
+user's is refused before it is read; read; looked at again, and refused if it
+is not the same link. The walk ends at the first thing that is not a link, and
+the claim then asks what the name itself reaches: it has to be that same file,
+by device and inode, or nothing on both sides. That one check refuses a
+descriptor's link, a link left after it was read (the case round 31's second
+look was for, which is now gone), and a link changed under the walk. What it
+does not cover is said in the plan: a directory another user can rewrite at
+will is outside the rule, and the format and mount still open the key by name
+(T0.58).
+
+**The test the plan said could not exist.** The plan row said no test reaches
+the refusal where a new key's place is asked about. The library can: it now
+also tells mkfs that a link is another user's (it changes what `lstat`
+answers, nothing on disk, since only root can make such a link) and replaces
+a link between mkfs's look at it and its reading. Eight checks where there
+were four. A side effect I had not planned: two older batch sabotages that
+were "green by note" on this Mac, for want of sudo, now have a real check to
+turn red.
+
+**Evidence.** macOS smoke 77 ok, 0 FAIL. Thirteen sabotages of mkfs, each
+built and run, each red on the check meant for it, the tree's diff identical
+after (`scratch-keep/r32fix/sab-summary-final.txt`). With the library not
+loaded the seven checks through it fail. The batch's 155 sabotages apply in
+full on a copy of `bf04d36`; counting them is what showed the list of names
+lacked the two new ones (153 applied, 155 written).
+
+**One sentence turned into a test.** ARCHITECTURE 15.8 hedged what happens to
+a request already sent when the daemon shuts the reading side. I measured
+macOS here (the queued bytes are dropped, and the peer's next write succeeds
+and is dropped too) and wrote the test with the Linux half from two readings
+of the kernel; CI run 7 is its first Linux run. If the reading is wrong the
+test says so and the sentence changes.
+
+**Cutover preparation, and a hazard.** While the review ran I cross-built the
+tidied `stratumd` for Thylacine with the build's own cmake line: no warnings,
+the right ELF layout, for the first time. The image build, boot and suite
+against the tidied tree are still owed, and a spare worktree
+(`thylacine-b3h3`) is ready for them with its own build directory. Reading
+`tools/build.sh` for this showed what the operator's vote 90 would do if
+carried out the moment Stratum's `main` is pushed: 37 worktrees default to
+`~/projects/stratum/v2`, and moving that checkout to the new layout removes
+the directory under every one of them, mid-bake for whoever is baking. So the
+order has to be: push Stratum; land a `build.sh` that takes either layout;
+let it reach the peers' branches; only then move the checkout. Nothing was
+moved.
+
+**What "fixed" covers.** The four findings are fixed at `bf04d36` on the side
+branch `ci/tidy`; Stratum's `main` is untouched at `471a339`. Round 33 reads
+the rewrite. Not yet run: the full batch under the Mac lease, the
+Thylacine-side gate, and the new socket test on Linux.
+
+**Decisions by the operator in this stretch:** none were needed.
+
 ## 2026-11-12: Stratum round 31 clean, and the reviewer's test idea finds the fault next door
 
 **CI runs 4 and 5.** On the macOS 15 runners (`43187334355`) the 82 suites
