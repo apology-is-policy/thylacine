@@ -22,6 +22,90 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 08:10Z-08:41Z): fleet 2 runs; a hole in my own unbuilt branch found by reading; two proof runs scripted
+
+**State.** Fleet 2 (the whole interactive fleet, thirteen images) has been
+running on `corona/ji-fix` `0f8e9ff3e` since 08:08:01Z under my mac lease
+(`work/nov03-mm1/fleet2/q.log`). `main` has not moved (`26f738f5a`). Nothing in
+this entry was built or booted: the lease's cores belong to the fleet, and a
+host cargo run beside it would move the clocked bounds it is measuring.
+
+**What I did with the wait.** Both side branches are unbuilt, and each owes a
+both-ways run before it can merge. I wrote those runs so that the first lease
+after the landing is spent on them and not on writing them:
+
+- `work/nov03-mm1/q-procs2.sh` with `procs-mutants.py` for `corona/procs`
+  (`30c10875a`): three default-suite legs, seven ci scenarios that must pass,
+  four legs that turn `ps-many` red live at one step each, three for diorama,
+  one for the host-test pass.
+- `work/nov03-mm1/q-fgtick1.sh` with `fgtick-mutants.py` for `corona/fgtick`:
+  jc-probe's mask rung four ways, the three clocked-stop scenarios behind a
+  slowed shell, with and without their waits.
+
+Every anchor is counted before any write, and each script has a dry mode that
+counts against a named tree and writes nothing (it passes on its branch and
+fails on `main`'s tree, which is the control). The kernel mutant sets were
+compiled with the build's own flags (`clang -fsyntax-only`; pristine files rc
+0, a planted error rc 1). The Rust mutants were only parsed.
+
+**Predicting from every test, this time.** The 07:03Z entry records the same
+mutant dying early twice because I predicted its red from the test I had
+written. Two places where the same mistake was waiting:
+
+- A cut-line or name mutant that turns `ps-many` red also fails a kernel test,
+  and a failed kernel test ends the boot before login. So the live legs switch
+  off `devctl.procs_rows_whole` (M1, M2) or weaken three name asserts (M4), and
+  the kernel tests get their own legs (A, B, C) with one message per mutant.
+- The commit body of `81c36977b` says the kernel tail-arm sabotage "must still
+  fail at maskstop-stop". It would not reach jc-probe: since the August lesson
+  that named this arm, `rendez.tail_parks_for_the_stop_it_applies`
+  (`kernel/test/test_rendez.c`, the `d_leg` pair) drives a queued `tty:susp`
+  through the real tail and asserts the stop. Leg J3 weakens that test's three
+  asserts so the mutant boots to joey and the rung has to catch it itself.
+
+**The finding.** Writing the "wait removed" mutants for fgtick, I asked what an
+`FGTICK` means in each state of ut's handoff, and found that my own program
+answered wrongly in the first one. ut puts a job in its group after the spawn
+has returned (`jc_place_in_group`, whose comment calls a birth-group spawn
+parameter a later ABI item), so a job is born in the shell's group, and the
+shell's group holds the terminal. "My group is the foreground group" is true
+before the handoff, false between ut's `setpgid` and its `set_fg`, and true
+after. `debug-child fgtick` at `81c36977b` read its group once at start: a child
+that got there before ut's `setpgid` would tick while the shell held the
+terminal and never again afterwards. `pouch-hello-susp` re-read its group but
+made the same claim one state early. `ae45c7d76` (`corona/fgtick`, unbuilt)
+makes both require the group to be the program's own pid, read every tick, and
+gives `pty-4.exp` a leg that holds the token to its meaning: a job started in
+the background writes no `FGTICK` before its job line or for two seconds after,
+then ticks after `fg`. On an unmodified shell that window is a few instructions
+wide, so the leg's red half needs a shell slowed before `setpgid` (legs MG and
+MGm of the script). This is not a fix of anything on `main`; it is a defect I
+wrote yesterday and had not yet compiled.
+
+**A wrong turn, caught by the scripted serial.** The new leg's job-line pattern
+allowed at most two CRs before the LF. I drove the leg's own text against a
+fake serial (ten cases, each fault a red) and one case timed out: the host pty
+added a CR of its own, three in all. Partly an artifact of the harness, but the
+pattern was pinning a count that nothing guarantees; it now ends on either
+line-end byte, as the tick token does.
+
+**Left open, each said where it is owned.**
+
+- The window itself: a `^Z` typed between ut's `setpgid` and its `set_fg`
+  reaches the shell and is lost, for any job, on a real terminal too. Narrow
+  for a hand, not for a script. OPEN-BUGS, top STATE of 08:39Z; not designed
+  (a birth process group on spawn, or ut holding the stop keys until the
+  handoff), so not ready to put to a vote.
+- The mask rung's quiet-window check on `MASKDONE` has no mutant that
+  constructs its state (a Proc reported stopped that keeps running to its
+  end). It has never been red. I am recording it as an unknown, not a witness.
+- `ps-many` step 4 runs a program copied into `/tmp`. No scenario does that
+  today, so whether michael may execute a file there is a premise I have not
+  verified; the first run will say.
+
+**Shell.** An unmatched glob aborted a whole command a third time
+(`usr/joey/src/*.rs`). The rule is in my resume note; I read past it.
+
 ## 2026-11-12 (corona, 07:03Z-08:00Z): round 18's fixes proved both ways; one mutant died early a second time, and I overrode my own stop rule
 
 **Model:** Fable 5.2. **Main did not move** (26f738f5a). corona/ji-fix stays
