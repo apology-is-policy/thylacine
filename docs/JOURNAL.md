@@ -22,6 +22,83 @@ needed the operator.
 
 
 ---
+## 2026-11-12: Stratum round 30 answered: CI green on Linux, a retired runner, and one finding fixed in code after all
+
+**CI's third run (43182638499 at `87c2ba0`).** The manager job is green on
+Linux for the first time: cargo 177, 2 and 35; `volume_smoke.sh` with sudo 80
+ok and 0 failed, the two `--key-as-is` legs that need another user among
+them; `stop_with_clients.py` 26 ok and `manager_keys.py` 295 ok with three
+notes, neither of which had ever run on Linux in CI. gcc and clang with no
+sanitizer pass 82 of 82 again. The sanitizer jobs fail the same suites as
+before, with one difference worth keeping: `test_btree_engine` was reported
+by clang's thread sanitizer in runs 1 and 2 and not in run 3, while gcc's
+reported it in all three. That is one race whose report depends on how the
+threads fall; it is owned and untriaged (plan T1.1), not a thing that went
+away.
+
+**Round 30 (Opus 5.5 at max, same model line at both ends): 0 P0, 1 P1, 1 P2,
+6 P3.** The code held. The P1 was the red manager job, read and fixed after
+the reviewer's snapshot. The P2 was right and I had it wrong: I had filed the
+cancelled macOS jobs as something to tell the operator, and the reviewer
+found the cause, which GitHub's runner-images README confirms: the macOS 14
+images were retired on 2026-11-02. So `main` has had no macOS CI since then,
+and the fix is one word in two places (`macos-15`).
+
+**F3, and a lean I reversed.** The finding: on the route that uses a key
+already there, `mkfs` asks about the links at the key's name only while it
+claims the volume; a link left at a free name after the claim's last question
+is followed by the `stat` at the use. The reviewer offered a code fix (ask
+the links again at the use) or narrower words, and before the compaction I
+leaned to the words. Reading the route again changed that, for a reason
+neither option had: asking again only narrows the window, because at a FREE
+name in a sticky directory another user can leave a link, take it away and
+leave it again at will. What closes it is deciding the route once: the claim
+now reports whether a key was there and passed, and a key that is there at
+the use and was not at the claim is refused with nothing made. What is left
+is exactly what plan T0.58 already says (a swap at a name that was taken).
+I considered carrying the file's device and inode from the claim to the use
+and did not: it closes only what T0.58's one descriptor closes properly, and
+it would refuse honest keys on filesystems without stable inode numbers.
+
+No test can reach the new refusal, since it needs an actor between two
+system calls. It was witnessed with a 3 s pause compiled in between the two
+(`scratch-keep/r30fix/f3-witness.sh`): a link left during the pause is
+REFUSED and the image removed; nothing left there gives a new key (the
+control); with the check taken out the link is FOLLOWED. The link in that
+witness is the user's own, there being no sudo here.
+
+**F5, where the reviewer's suggested sabotage would not have worked.** The
+check that `--key-as-is` is refused beside `--passphrase-stdin` passed for a
+build that read the passphrase first; it now runs with no passphrase to read.
+For the check that the key's bytes are unchanged the reviewer suggested two
+existing sabotages together. They would not replace the key: the rename that
+replaces one is given the real `--force`, which neither touches. The
+sabotage that does (`kai-5`) makes the flag set force as well. All six
+sabotages are red, the restored tree 69 ok.
+
+**F7, checked rather than copied.** The reviewer's text for ARCHITECTURE 15.8
+said `/ctl/` connections are reached only after the filesystem's drain. In
+`serve.c` both kinds are on one tracked list, so the first step shuts the
+reading side of all of them, and `/ctl/` then gets the same again with 2 s
+of its own. The amended text says that.
+
+**Two things of mine the work turned up.** My resume note said a round 31
+was owed only if F3 were fixed in code. That was wrong before F3 came into
+it: `494a12a`, the io_uring locking change CI's first run forced, landed
+after round 30's snapshot and no reviewer had read it. Round 31 is running
+on both. And the batch script's own dry run found that one old sabotage
+(`r24-1c`, two substitutions) had been applying in part since the flag's
+commit changed a signature: the script asked only whether the file changed.
+It now counts hits per substitution and refuses a partial one
+(`scratch-keep/hup/sab-count.pl`, shown telling 0/2, 1/2 and 2/2 apart);
+151 of 151 apply in full on the new tip.
+
+**State.** Stratum's clone is at `0823148` (`17b2883` the fixes, then the
+hash fixup), bundled, the push check green, pushed to `ci/tidy` only; `main`
+is untouched at `471a339`. CI run 43187334355 is the first on `macos-15`.
+Round 31 is running. The batch waits for the Mac. No decision of the
+operator's was needed in this stretch.
+
 ## 2026-11-12: Stratum: the operator's eight answers carried out, and what CI's first sight of the series found
 
 **The decisions (votes 86 to 93, asked in two sets once no lease of mine was
