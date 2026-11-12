@@ -22,6 +22,70 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 12:48Z-13:30Z): the controls on main; one finding confirmed a regression, one explained and not ours alone
+
+**State.** One lease, 37 minutes, one script (`work/nov03-mm1/q-f2ctl.sh`,
+log `f2ctl/q.log`): main `26f738f5a` and `corona/ji-fix` `b4d4a1b47` baked in
+the bake worktree as the session image and the console-renderer image. The mac
+went back to main at 13:26Z and I am queued again for the proofs of the fixes.
+Nothing of the landing branch's own fixes has been built yet. `main` has not
+moved.
+
+**`/srv/halcyon` (finding C) is the landing branch's regression: measured.**
+On the console-renderer image main passes ls-gfx-jpeg and ls-gfx-inline-view,
+with no `no /srv/halcyon` line in either log; `ji-fix` failed both three times
+out of three with that line in fleet 2. Until now that was a reading of
+login's source on the two trees.
+
+**DOSBox in the session (finding E) fails on main too, and I can say why.**
+Main failed it 2 of 2 with the same text as fleet 2
+(`DOSBox did not return a successful shell session`). The script had added a
+screen capture to that failure, and the capture
+(`f2ctl/main-dosbox-1-stuck.png`) shows the opposite of a broken session:
+DOSBox gone, the shell's prompt back, and the bar repainted with the new
+context and `ok`. Only the log line the scenario waits for is absent.
+
+halcyond writes a `status bar ... painted` line when a key changes, not at
+every paint (`usr/halcyond/src/statusset.rs:343-368`), because every such line
+also lands as a row in a transcript that other gates count rows in. On the
+legacy bar profile the key is the workspace and clock slots, the condition
+state, the notice and the mode. The context text, the exit code, the running
+flag and the pane count are not in it (`status.rs`, `Slots::stable`; the
+Instrument profile adds the last two). The scenario waits for a line carrying
+`context "DOSBox-X` with `panes 3`, and later for one carrying `exit 0` with
+`running false panes 2`. On the legacy image the first is written only if the
+condition state happens to change as the pane arrives, which it did in 4 of
+the 7 boots I have (it goes Idle and then Ok), and the second cannot be
+written when the last line said Ok and the shell's result is Ok as well. That
+accounts for both failure texts with one cause. The scenario dates from
+September 17, before the Instrument profile; `configs/ci.config` pins the
+legacy profile, so the bake line in the scenario's own hint produces the
+legacy image; and its sibling from the same commit was later changed to
+require the instrument profile while this one was not. It skips on the gate
+image, so nothing has run it since the legacy key was narrowed.
+
+This is still a reading plus three kinds of evidence, not a demonstration. The
+prediction is that the scenario passes on the session image with the
+instrument profile; `q-f2fix.sh` now runs it there twice. If it does, the cure
+is the scenario's stated requirement and my own fleet script's assignment of
+it to the legacy image, and halcyond is not at fault.
+
+**Wrong turn.** At 12:35Z I wrote that the bar "is not repainted (or not
+logged)" and leaned toward a halcyond defect after a zoomed pane exits. The
+capture showed it was repainted. I had the log's absence and no picture; the
+capture was added to the control on a hunch that the question would be
+pixels against log, and it settled in one look what more log reading would
+not have.
+
+**A change of plan in the proof script.** Its first version ran every leg on
+the commit without login's `halcyon` route and only the console-renderer leg
+with it. That would have left the route unexercised on the session images,
+where the claim is that it stays offline and changes nothing. Every leg now
+runs on `b4d4a1b47`, and the tree without the route is used once, as the red
+control.
+
+**Next.** `q-f2fix.sh` (about 110 minutes of mac), then `q-fgtick1.sh`.
+
 ## 2026-11-12 (corona, 12:12Z-12:35Z): the wait for the mac spent on the proofs; a diagnostic that was silent in its one case; the console channel gets a route, for the operator to ratify
 
 **State.** Nothing has been built or booted in this window: I am queued for
