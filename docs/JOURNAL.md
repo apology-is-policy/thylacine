@@ -22,6 +22,71 @@ needed the operator.
 
 
 ---
+## 2026-11-12 (corona, 16:43Z-17:00Z): a queue wait -- the route's rule had one more stale copy, in the scenario's own header; the reduced leg and the poll cure's proof are drafted and held back
+
+**Where this starts.** Self-compacted at 16:43Z with the mac queued. aux released it and
+main took it at 16:44Z (its runners started 16:44:42Z; its Stratum chain, about an hour);
+I am first in the queue, aux second. Nothing of mine has run on the mac in this window.
+Main unmoved at 26f738f5a.
+
+**A fourth copy of a sentence corrected three times.** Re-reading
+tools/interactive/ls-halcyon-session-route.exp to plan its reduced leg, its header still
+said login gives the bare `halcyon` name "to a login that does not start the session
+compositor and to no other". That is round 20's wording. Round 21 (F2) showed it is not the
+code's predicate (a login that serves `!recover`, or one whose compositor failed, starts no
+compositor and has no route) and I corrected the design paragraph, the session dossier and
+login's comment. I had searched for other copies then, with a line-wise grep, and the
+sentence here breaks across two comment lines ("...does not start the session" / "#
+compositor..."), so the search could not see it. A search that finds nothing must prove it
+searched something: this one searched lines for a phrase that prose wraps. Redone with line
+breaks and comment markers flattened over 1214 files (docs, vault/system, usr/login,
+usr/view, usr/joey, usr/halcyond, tools/interactive, kernel): the header was the only copy.
+Fixed in ji-fix a1f4826b3 (a comment only: the diff changes no line outside the header, the
+scenario's 13 scripted rows pass as before), merged into fgtick as b5a6d7d19. Both bundled;
+work/nov03-mm1/launch.sh now runs q-fgtick1.sh b5a6d7d19 with OLD=a1f4826b3; all thirteen
+mutant sets, RA and J1 count once at the new tips. I moved the tips rather than fold this
+into the later commit because the run had not started and the sentence would otherwise have
+ridden through two long runs and the landing known to be inexact.
+
+**Drafted while waiting, applied to no branch.** Everything below lives in
+work/nov03-mm1 (untracked) and waits for the landing, as decided at 16:09Z.
+
+- *The route scenario's reduced leg* (audit round 21 F5's tracked half). prep-gfxpoll.py
+  now carries it with the poll cure: 19 anchored edits in 8 files. On a session image whose
+  console is aurora's the scenario no longer SKIPs: it records that there is no console
+  renderer, drops the posting requirement and its step, and its pass line reads "session
+  route, reduced (nobody posts /srv/halcyon on this image): ...". The header says what the
+  reduced run shows (the session's view does not route the name; a routed name stats while
+  its service is offline, which the kernel's devsrv test asserts as "offline route reserves
+  stable leaf") and what it does not (a posted channel staying out of reach). GATES.md and
+  the two dossiers say where it runs whole and where reduced. Scripted against the real
+  lib.exp (work/nov03-mm1/fake-gfxpoll, 58 rows, all as expected): on an aurora console it
+  passes reduced with its own step, fails when the name is routed, fails when either control
+  fails, SKIPs on a legacy bar or a ut login; the committed form SKIPs on the same serials.
+- *The poll cure's proof on real images* (work/nov03-mm1/q-poll1.sh, never run). Two
+  halcyond mutants in f2-mutants.py: PL logs "inline image placed" 1.5 s after it answered
+  view, NL never logs it. Predicted: under PL the two console-renderer scenarios pass with
+  the cure and fail "never logged the 640x400 injection" in their present form (the dead poll
+  shown on a real image, not only on a scripted serial); under NL they fail with the cure.
+  The premise of PL is read from the code, not observed: placesrv.rs builds the Rwrite in the
+  same dispatch that completes the picture, and the mutant makes one more pass of the place
+  server before it sleeps so the answer is on its way. The script prints the order of the
+  two lines from each transcript so a wrong premise shows as an order, not as a mystery.
+  Then the route scenario: whole on the both-renderers image and red under RA, reduced on
+  the session image and red under RA.
+
+**What is not known.** Whether the both-renderers image brings the session up beside a
+console halcyond at all (the 09-14 lever memory records only that login spawns the session
+there); the fgtick run's SB leg is that image's first boot in a gate. Whether PL and NL
+compile (Rust in halcyond; no cargo without the lease).
+
+**From aux, read (call 0310, 16:56Z, no reply owed):** a new scenario
+tools/interactive/ls-graphical-sak-scale.exp is coming on their branch (a session image
+with THYLACINE_HIDPI=1). The session half of work/nov03-mm1/q-fleet.sh globs
+ls-graphical-*.exp, so once that reaches a tree I run the fleet on, it joins that half and
+will SKIP or fail there for want of its lever: to read then, not now (it is not on my
+branches).
+
 ## 2026-11-12 (corona, 15:53Z-16:41Z): the round-19 proof run closed with no missed prediction; round 21 came back clean and its six P3s are closed; the transcript-poll cure is drafted and held back
 
 ### The proof run
