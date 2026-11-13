@@ -22,6 +22,78 @@ needed the operator.
 
 
 ---
+## 2026-11-13, small hours: two CI runs, four findings, one of them in Stratum's core
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`); `ci/tidy` and the
+private clone are at `91a177f`, bundled. Review round 37 still runs on
+`e800fb7` and does not cover what follows; CI run 24 (43341032879) is on
+`91a177f` and had not ended when this was written.
+
+Two CI runs on commits that changed no C code each came back with reds outside
+the known sanitizer sets, on tests the tidy never touched. A result that shows
+in one run and not the next is a finding, so everything else stopped.
+
+**A read that says "corrupt" of intact data (Stratum's core; on `main` too).**
+Run 21, Linux, gcc, the address-sanitizer job, no sanitizer report: the hammer
+that rotates a dataset's key, rewrites its extents and sweeps the old key had
+one failed read in 8000, where its own comment says no read may ever fail. I
+read the lock-free read path: it looks the extent record up under one pin,
+takes it by value, leaves the pin, and resolves the record's key under a second
+pin. In between, the rewrite makes the record stale and the sweep, which counts
+references in the live tree, prunes its key. That was a reading, so I staged it:
+a private copy with a hook before the key is resolved, and from the hook a
+rotate, a rewrite and a sweep. The read returned -200, "integrity check failed";
+the same read again was fine (`scratch-keep/rc2/stale-2.log`). The design had
+closed this very window for writes and left the read's open. The fix
+(`fc24bfc`) follows the design's own precedent: a failure of the unlocked fetch
+is not evidence about the data, and the read is made again under the lock,
+where the sweep, a rewrite's indexing and a commit cannot interleave. A staged
+test asks for the read to come back with the extent as rewritten, after
+checking that the key really was pruned; its sabotage is red with the -200.
+What is not shown: that the CI job's one failure was this, because the hammer
+did not record the status. It does now. At the filesystem level a rewrite of
+the same file is shut out by the inode pin for the length of a read, so the
+window is open to callers below that and to anything that rewrites an extent
+without the pin; I have not listed those callers, and the next review round is
+asked to.
+
+**A test that leaned on a pause.** Run 21, macOS, the thread-sanitizer job: the
+control filesystem's lifecycle test failed at a floor on how long destroy took,
+while its three ordering assertions, the property itself, passed. By arithmetic
+the main thread reached the call at least 140 ms into the test, where the test
+allowed 20 ms. Why it was late I do not know, and I claim no cause. The test
+now holds its workers at a gate until the main thread says it is calling
+destroy (`8f2c332`); a destroy that does not wait fails the ordering for all
+three workers under sabotage.
+
+**A fixture that freed what its own threads still used.** Run 23, the plain
+Linux clang job: `test_slate_socket` aborted with a corrupted heap. That test
+fails in every sanitizer job on both systems, and the address sanitizer's
+report in the same run says why: the fixture's connection threads were
+detached, and one was still serving after the fixture had freed the slate. The
+fixture's comment accepted that, and one test's comment said it could pass by a
+stale worker "serving from freed memory". The fixture joins its connections
+first now (`1f6c8a3`), as the daemon itself does. No run of mine can show this
+one fixed, since sanitizers do not run here: CI has to, by the test leaving the
+four failing sets. With the stale worker gone, that test passes only if the
+foreground reconnects to the new backend. It does.
+
+**My own leg, with no margin.** Run 23, the Linux Manager job: the slow-terminal
+case wants the screen to take longer than the 10 s limit to drain. On Linux it
+had taken 11 s in four runs, exactly what the leg asks, and took 8.9 s in the
+fifth. I had counted on how much the manager's frames leave in a pty. The leg
+now fills the terminal from the side first and prints the bytes and the pace
+(`91a177f`); the Linux figure is CI's to give.
+
+**Where that leaves the arc.** Run 23 was not clean, so nothing goes to
+Stratum's `main` on it. Owed, in order: run 24's reading; round 37's report; the
+plan row and design note for the read race; a review round on these four
+commits, which is required because the first changes a soundness surface; then
+the batch and the Thylacine gate under the Mac lease, on the final tip. All four
+are in the open-bugs file with their state. The operator made no decision in
+this stretch.
+
+---
 ## 2026-11-13, after midnight: Linux says yes; the figures measured; a probe that was not the thing it stood for
 
 Stratum tidy, round 36's fixes closed out and round 37 started. Stratum's `main`
