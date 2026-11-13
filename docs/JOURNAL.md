@@ -22,6 +22,127 @@ needed the operator.
 
 
 ---
+## 2026-11-13, midday: a premise a busy runner could not meet, then one the call proves; a set that holds what a line holds; round 43 closed, round 44 out
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`). Two new commits in the
+private clone, pushed to the side branch:
+- `cbc1193`: the storm's pause waited out on the clock, for CI run 32's macOS
+  red.
+- `2585a02`: round 43's fixes.
+
+`ci/tidy` = `2585a02`. Written 2026-11-13T12:48Z. Opus 5.5 wrote these commits, and
+round 44 reviews them on Opus 5.5 at max effort (same family; the brief asks it
+to re-derive every claim).
+
+**CI run 32 (43411437377, `bd2804c`) matched the baseline except for my own new
+test.** test_9p_client failed on all three macOS jobs at the storm test's
+premise, `st.sent > took`: 168, 167 and 117 signals in about 300 ms. A thread
+asked to sleep 0.2 ms slept about 2 ms on those runners. The product held: the
+call was given up at its limit, 300 to 303 ms, with ETIMEDOUT. `cbc1193` waited
+the pause out on the clock, yielding between looks.
+
+**CI run 33 (43415161455, `cbc1193`) did not settle it** (`ci/run33-read.txt`):
+- macOS off went green.
+- macOS ASan failed the same premise: 261 signals in 300 ms.
+- macOS TSan never built: Homebrew failed to download its index, which the log
+  shows.
+- The product held again.
+
+**Round 43: 0 P0, 0 P1, 1 P2, 5 P3** (`scratch-keep/r43-report.md`).
+- The P2 was run 32's macOS premise, already fixed.
+- The P3s:
+  - the premise was a mean rate, not the property the test rests on;
+  - the set from behind had the line's stop but not its hold on the other
+    signals, so a handled stop request taken inside the set's syscall ran its
+    handler after the stop's look;
+  - run_ui asks whether the job is in front of one descriptor and sets
+    another, which could turn a stop into a spin;
+  - the set test's control message named one cause of two;
+  - two texts did not match the code.
+
+**The wrong turn was my first fix for the premise.** I wrote it as the storm
+thread's own gaps, watched over a second. Locally, under nice 19 at a load
+average of 6.4, the same binary sent about 2,000 signals a second with 400 to
+490 whole milliseconds between them. Plain, in the same minute, it sent 4,800
+with none. That fix's reasoning, that a wait lies between two signals, is false
+whenever the client thread itself is off its CPU: its wait then outlasts the gap
+it began in. So no premise about the storm can be sound.
+
+The premise is now a proof about the call the test saw:
+- the test's `to_leave` notes when each look ended;
+- a counted wait is begun after the call's start or a look, and counted just
+  after the next look (`wait_until`: began, poll, look, count);
+- so the whole milliseconds from the call's start to its first look, and
+  between its looks, bound what a count in whole milliseconds could have made of
+  that call's waits;
+- the test asserts that this bound stays under the limit, with a tenth of the
+  limit spared for the instants between a look and the count after it.
+
+Under each wait floored, the client gives up only once its floored count
+reaches the limit, so the test is red whatever the storm does.
+
+**Probe 7 (43419824025) measured the runners** (`ci/probe7-read.txt`):
+- On macOS a storm thread that yields kept 1.1 to 4.9 signals a millisecond; one
+  that spins kept 4.6 to 4.9.
+- The test, still yielding, once saw 31 signals in 300 ms there. The new premise
+  said it proved nothing, and the product gave up at 300 ms.
+- With each wait floored, the test was red in 15 of 15 runs. On macOS ASan it
+  was red only at the new premise: given up at 577 to 929 ms, inside the old
+  three-second bound. The test as it stood before would have been green on the
+  regression there.
+- So the pause is now spun.
+- My probe's own leak stopped its Linux ASan job: LeakSanitizer caught arrays
+  it never freed.
+
+**Probe 8 (43427369420, on `2585a02`)** (`ci/probe8-read.txt`):
+- On macOS: green 10 of 10 on off, ASan and TSan, with 0 to 26 whole ms between
+  the looks against the premise's line at 270. The whole client suite passed
+  75 of 75 on each.
+- The floor regression was red in every run read.
+- On Linux pinned to one CPU: green 5 of 5, spun and yielding. The pin took: the
+  spinning probe used exactly 3.00 s of CPU in 3 s, with about 14,200 involuntary
+  switches as the woken waiter preempted the spinner. macOS has no affinity
+  control, so one CPU there is not measured.
+
+**The set.**
+- `set_when_in_front` now holds every handled signal across its loop, as a line
+  does, so the stop's look sees a stop request that arrives inside the set.
+- An interrupt with a stop asked now gives the set up, whatever `front` says.
+- Red first on `cbc1193`'s code (`r44fix/red-rust.log`): the new hold test said
+  the signal did not wait through the set, and the set test's new third arm
+  spun.
+- Self-audit: the hold defers the SIGCONT handler `held_again` past the
+  give-back's set. That is harmless, because `give_back` frees the echo hold
+  before its set, so the handler returns at once.
+
+**Two defects in my own harness, found on the way.**
+- The batch never restored `tests/test_9p_client.c` after a sabotage: it was not
+  in the batch's file list. No sabotage had touched that file before the new
+  slow-storm one. It is in the list now.
+- My first `batch6.py` appended the name after the list's closing quote. The dry
+  run died at once under `set -u`, having applied nothing.
+
+Also: the dial's Tversion waits in `wait_until` too. A look there would leave
+the client's `asked` true, so the call's first wait would be counted from before
+the test's first noted look. The test now notes looks only from just before the
+call and counts from the call's start, so its bound covers the call exactly.
+
+**Verification of `2585a02`** (`r44fix/chain-4.out`, `sab-8-summary.txt`):
+- 18 sabotages, each as named. The new ones: the slow storm, red at the premise
+  (44 signals in 307 ms, 287 whole ms between the looks); the set's look giving
+  up unasked; the set not holding the others; the interrupt's give-up out; and
+  the look and the give-up both out, red at the screen-behind leg with the
+  manager spinning. The look alone out stays green, as wanted.
+- Suites: cargo 192, 2 and 36; ctest 83 of 83; the leg suite 390 ok;
+  stop_with_clients 26 ok.
+- clippy as before: one deny-level error in a test at `volmap.rs:560`, and none
+  of its warnings in the changed file.
+
+**Running:** CI run 34 (43427278002) on `2585a02`, and round 44
+(`scratch-keep/r44-brief.md`, scope `bd2804c..2585a02`).
+
+**The operator's decisions this stretch:** none.
+
 ## 2026-11-13, late morning: a count floored to milliseconds; a set's stop that did not ask; round 42 closed, round 43 out
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`). One new commit in the
