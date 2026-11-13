@@ -22,6 +22,70 @@ needed the operator.
 
 
 ---
+## 2026-11-12/13 (corona, 23:20Z-01:06Z): corona/procs builds and its kernel witnesses go red as predicted; its first live boot fails on the scenario's own reader, and two things nobody had asked about turn up while the audit reads
+
+**What ran.** corona/procs merged with the landing tip (4d414178b = ji-fix 802b53bc3 merged
+in; one conflict, a generated view). First build, work/nov03-mm1/procs1/q.log, 00:18Z-00:24Z:
+clippy over the six touched crates rc 0, libthyla-rs's twelve host tests pass, the default
+bake, the suite 2456/2456. Second run, work/nov03-mm1/procs2/q.log, 00:30Z-01:04Z under my
+lease: three bakes of the default image with mutants, each suite red with every message
+predicted before the lease (A: no cut line, a raw Proc name, a dying Proc shown STOPPED --
+2453/2456; B: the cut line always, status showing the lifecycle word -- 2454/2456; C: no
+rollback of the row in the cut line's room, the state word never STOPPED -- 2453/2456). Then
+the ci image at the tip: six scenarios PASS (cpu-gate, prowl, ls-session-account,
+ls-imperium, viv-run, r5f9-ash) and ps-many, on its first boot ever, FAILED its second leg.
+The script stops there by design, so none of the live mutant legs ran.
+
+**The red, and why it was the scenario.** ps-many said "/ctl/procs with seventy more Procs
+ends without the cut line". The transcript (procs2/I-ps-many.full.log:5303-5304) shows the
+table ending with the cut line after 63 whole rows, then a line holding one `)`, then the
+scenario's marker. The kernel did what the vote asked. `cat` reads to end of file; a /ctl
+file is rendered again for every read; the second rendering was two bytes longer than the
+first, so cat printed its last two bytes -- the end of that rendering's cut line. I knew
+this behaviour (design memo of 11-11; first-party readers read once since 62bc521e0) and
+still wrote a leg that required the cut line directly before the marker, through cat. A cut
+table makes the splice the common case, not the rare one: a cut rendering always ends near
+the buffer's size, so any digit gained in a row above moves its end. The leg now requires a
+whole nine-column row, then the cut line, and lets only the END of a cut line follow
+(corona/procs 2a64fb32c, 9555f4457). Proof without a boot: work/nov03-mm1/fake-psmany/run.py
+runs legs 1-2 under real expect against a stand-in prompt printing that boot's own table:
+nine rows, none missed, and the leg as it was fails the rig on the boot's bytes as the boot
+did (and had passed a torn last row). The manual now tells an operator what cat shows.
+What stays open is the kernel side, an unvoted fork (leave / length latch / per-open
+snapshot / one-read files): an operator who cats a cut table sees a stray fragment under the
+line that says the table is cut. It goes to the operator with this evidence.
+
+**Found while the audit read (round 22, Opus, on 4d414178b; still running at 01:06Z).**
+1. Nothing in any gate looked at Halcyon's "Loaded systems" list, which this branch moved
+from one read of /ctl/procs to the new reader. The tour is pixels in a tile; the three
+scenarios hosting it would notice a crashed tile only. My owed list named ls-halcyon-manual
+as the witness; it is not one. fe8135371: the tour's one serial line now ends "systems N"
+and ls-gfx-session fails on 0. Unbuilt.
+2. /ctl/kstack is the sibling of the defect this branch fixes, in the same file, and worse:
+format_kstack returned at the first row that did not fit, so the table ended with no sign
+AND without its "peak:" line, under a comment saying the peak survives truncation. Same
+text on main; hostowner only; no reader anywhere yet (0 hits for ctl/kstack in tools/, usr/,
+docs/manual against 35 for ctl/procs), so nothing has been misled. a65d547ce: the end's
+room is reserved, a cut table says so, and the walk goes on past the cut without rendering
+so the peak covers every Proc. That last choice is a judgement the next reviewer must see:
+the buffer was never this walk's designed bound (the gate and the 1 MiB scan budget are),
+and stopping at the cut would make the peak a floor exactly on large systems. Test
+devctl.kstack_ends_whole. Before any lease, a harness cut out of the real devctl.c and the
+real test body (only the Proc walk and the stack scan are stubs) is green for tables of 1
+to 46 rows and red with one distinct message for each of four mutants.
+
+**Wrong turns.** The leg-2 design above. A pass line that counted characters where it said
+bytes (9555f4457). I edited the mutant engine a running script was calling (added a set;
+harmless as it happened, each invocation re-reads the file) -- the next one went into a
+separate file, and the rule is now in my resume note.
+
+**State.** Main unmoved (26f738f5a); the landing waits only on the route vote, to be asked
+in the CET morning. corona/procs = 9555f4457, four unbuilt commits past the audited tip.
+Owed: round 22's report and fixes; work/nov03-mm1/q-procs3.sh under a lease (the tip green
+on the default, ci and session images, then thirteen mutant sets, among them every live leg
+procs2 did not reach); a follow-up audit round on the delta. ps-many's legs 3 and 4 have
+still never run in a guest.
+
 ## 2026-11-12 (corona, 19:42Z-23:20Z): the whole interactive fleet is green at the final landing tip, on first attempts; the landing now waits only on the operator's vote on the route
 
 **The run.** work/nov03-mm1/q-fleet.sh at ji-fix 802b53bc3, under my mac lease from 20:00Z
