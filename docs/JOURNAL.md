@@ -49,6 +49,21 @@ Resumed from a self-compaction. The first item on the note was the operator ques
 
 Running: audit round 29 (Opus 5.5, max effort, same family) on 08ba3e0b1. The mac is queued for the restore chunk's first build and gate (corona/restore 022cbbe52).
 
+**Round 29 (0/0/1/6), closed in code at bfc447d8d.** The P2 was older than the branch and reached every Dev: `spoor_clone` copies `offset`, and `dev_simple_open` never reset it. An `openat` on a `/proc` directory after a readdir read `status` from the cookie's byte, and a mount crossing a read-into `/ctl/procs` read from where its reader stood. Every open now starts at 0 (Plan 9 devopen); `devproc.open_rewinds` is the witness. Two threads sharing the fd could splice two renderings, so every first read now keeps its rendering (Linux seq_file's single_open), and `spoor_read_on`'s cursor is an acquire load plus a release add. The snapshot is exactly one page. The cut-line wording went to the operator.
+
+**The restore gate, and the landing (13:16Z).** q-restore1 at 022cbbe52 ran every leg as predicted, and four predictions did not hold, all four mine:
+- a per-test line `tools/test-rust.sh` never prints (it deletes its per-test logs; the named test, run by hand with its own cargo line plus `--target`, passed);
+- a Rust mutant whose anchor counted and whose file rustfmt parsed, which did not type-check (E0282): its leg was lost inside the lease;
+- that lost DB leg, re-run alone as q-restore1b: refused once, four blank episodes, no seat failure, red at the closing check, as predicted;
+- R2's "seat failed twice": the line appears once at the start of a line; the second match was the scenario's own `LS-CI FAIL:` quoting it. An unanchored count.
+The lesson recurred from 11-12 and is in memory: compile each mutant (cargo check, not rustfmt) before the lease. corona/restore merged into ji-next with both parents' checks (check-invariants, test-rust lictor 113), main fast-forwarded to e28cc34ea and pushed to GitHub (ls-remote). Codeberg refused. Aux told on 0312.
+
+**Round 30 (0/0/1/3).** The P2: the Image cache keeps a mapped Spoor past every close, so mapping an open `/ctl/procs` pinned its snapshot, up to 65536 times per address space. A census of every Dev keeping state in `aux` found the same pin on pipes (their ring; older than the branch), `/srv` endpoints (a connection held open) and `/cap` leaves. My first census regex missed devctl's own CAS on `aux`, so I recounted with plain mentions. Fixed first with the opt-out flag (053e653b0). The reviewer also showed that ps-many 2b cannot catch a per-read kernel, since no row length changes during hexdump's reads. The leg no longer claims it; the kernel test is that witness.
+
+**Votes 112 and 113.** The operator chose Linux's model for mapping: opt-in per Dev, as `may_back_exec` already is. Only dev9p and devramfs set `may_back_mapping`, and `dev_register` refuses exec without it. The cut lines now say "than the table holds". c34cfb1ef. My draft commit message claimed that a Dev without `stat_native` had been mapped by reading it. The core refuses an unknown size with EIO (#194), so I removed the claim before committing. Also enqueued: read, write and lseek on a shared file are not atomic with respect to each other (POSIX 2.9.7).
+
+Running: audit round 31 on c34cfb1ef.
+
 
 **The landing.** Fleet4, the whole interactive fleet at the landing tip
 7da0341f4, ran 08:16Z-11:24Z and came back with fleet3's accounting line
