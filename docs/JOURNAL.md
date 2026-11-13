@@ -22,6 +22,112 @@ needed the operator.
 
 
 ---
+## 2026-11-13 (corona, 04:42Z-06:45Z): the landing stopped twice by Lictor -- a lever my branch would have brought to main ungated, then two older defects in the restore that the reviews dug out
+
+**What ran.** Three proof runs on the mac, each from a script and a mutant table under
+`work/nov03-mm1` (untracked): `label1` (05:02Z-05:17Z, corona/label 5b988b227), `gate1`
+(05:56Z-06:32Z, ji-fix c18b5aac3), `gate2` (from 06:33Z, ji-fix 8fc137bdc; still running as
+this is written). Three audit rounds, all holotype-reviewer on Opus 5.5 at max, read-only in a
+detached worktree, MODEL(start) and MODEL(end) agreeing: round 24 on c18b5aac3, round 25 on
+8fc137bdc, round 26 (narrow, documents only) on 6f7d32160, still reading.
+
+**The session label's fix is built and booted both ways.** `label1` closed with no missed
+prediction (`label1/q.log`): the default suite 2459/2459 with
+`p9_attached.ctl_label_alphabet` among the passes; with the old rule put back
+(`ch >= 0x20`) 2458/2459, the one failing test saying `a session label keeps ASCII graphics
+only`; cpu-gate green on the ci image, where an ordinary login read 4 `sess` rows labelled `/`
+and 56 labelled `srv`, none holding a `?`. Left: the operator's ratification, the merge after
+corona/procs, an audit read of the one kernel line.
+
+**aux's report of a held GPU context, checked.** aux's note 13 said a context held through
+tapestryd's `warp-hold` blocks the trusted takeover on every image. Read against three
+trees: it is my own entry of 2026-11-03 reached through the hold verb, true of main 26f738f5a
+and of aux's base (the seat waits on `all_work_retired`, which reads the fenced slots), and
+cured on the landing branch by vote 50 (`takeover_clear` reads the cursor queue and the
+synchronous lane only). The cure's scenario, ls-graphical-sak-poison, was red and green on
+the Pi on 11-05 and is one of the six that have not run at the landing tip (no virgl device on
+this mac). A chain held and never abandoned has no scenario of its own.
+
+**Then aux found the one that mattered (yip call 0312, 05:16Z).** My landing branch has
+`Request::TestArmLatch` and `Request::TestArmChained`; main has neither. Both armed their
+shots for whoever asked, and only tapestryd read the kernel command line's words. Lictor's
+one client is the designated compositor, and the trusted path exists to hold against it. So
+the landing would have brought main a way for a compositor to fail secure attentions at
+will. Six audit rounds of mine on that code had not seen it; aux's reviewer did, on aux's
+branch. I took the gate into the landing rather than leave it for a port after: c18b5aac3,
+aux's four hunks under the same names plus the chained word, which aux's base does not
+have. Lictor reads `/hw/chosen/bootargs` itself at its start and refuses each arming without
+its own word.
+
+`gate1` closed with no missed prediction (`gate1/q.log`). Lictor's 112 host tests and its
+build without test-mode; on the session image the three scenarios that declare a word still
+arm and the plain one asks nothing, which is also what shows the command line is in
+Lictor's namespace where it starts; a tapestryd made to ask undeclared reads both
+`arm REFUSED by the broker` lines and its scenario passes; the same compositor with
+Lictor's refusals taken out arms on an undeclared boot, four shot lines follow, and
+ls-graphical-sak fails at `timeout (90s) waiting for [corvus: imperium: SAK with nothing
+pending]` -- the hole itself, in a guest; with the two words crossed
+ls-graphical-keys-overrun fails with `the lever never stopped the loop (was it armed?)`.
+aux's own guest run on its base agrees.
+
+**Round 24 read the gate sound and found what it left out.** 0 P0, 1 P1, 1 P2, 3 P3.
+F1: `Request::ArmScanoutDisableRefusal`, the compositor's self-test lever, is in every
+build with no declaration, and `Gpu::set_scanout` spent its arm on the next bind of resource
+0 whoever asked. The seat's own restore asks exactly that when the compositor has left no
+presentation, so a compositor could have an episode fail at its restore, after the operator
+had authenticated, with the grant cancelled. On main too. The lever's comment said
+"deliberately NOT a client verb", true before the broker split. Fixed in 8fc137bdc: only
+`Gpu::set_scanout_client` reads the arm. F2 was three sentences of mine that the code does
+not bear out, written an hour earlier; the worst said tapestryd prints a refusal on an
+undeclared boot, when it asks only on a boot it reads as declared.
+
+**Round 25 read that fix sound and went one layer down.** 0 P0, 1 P1, 1 P2, 3 P3, and
+both real ones are older than this branch and on main. F1: `DetachBacking` of the resource
+on the display is neither refused nor reflected in the presentation; on the 2D device the
+restore's rebind is then refused, RESTORING fails the episode after authentication, and
+FAILED asks the same refused rebind again every pass with no bound, so the seat does not
+come back for the boot. The Lictor half is read from the code on both trees; the device's
+refusal is from QEMU's source and has not been run. F2: RESTORING fails on a stall where
+every other phase waits. Neither is fixed. Their fix changes what the restore does when the
+device says no, on a path six rounds had read, so it is its own chunk; whether the landing
+waits for it is the operator's, and I ask it with the route vote. F3 was document
+sentences again, one of them a rule I had written for Astra that the restore cannot meet as
+written and that would not have caught F1. Corrected in 6f7d32160.
+
+**Wrong turns, and what caught them.**
+- I wrote a vote item saying the ci half of the fleet boots no code the Lictor commits
+  change, and recommended rerunning only the session half. Before asking it I counted:
+  `lictor: accepted compositor peer` is in 105 of the ci half's 124 transcripts of fleet 3.
+  The changed code runs in nearly every boot. The item is withdrawn; the whole fleet reruns
+  at the final tip, which is what vote 82 says anyway.
+- My time sense ran half an hour ahead of the clock twice. `date -u` before each stamp
+  caught both.
+- Document sentences false in two rounds running. The cause is the same each time: a
+  sentence written from what the change was meant to do, not from the lines. Round 26 exists
+  only to read the third set.
+- gate1's host-test and production-compile legs finished in two and three seconds, which
+  reads as a check that did not run. The logs show `Checking lictor` and the driver's own
+  line that every `#[test]` the sources declare compiled into a pass (112).
+
+**What "fixed" covers.** The two arming requests my branch adds are gated and that is
+proven in a guest. The self-test lever no longer reaches the restore; that is written and
+read by a reviewer, and its guest proof (`gate2`: a compositor that disables twice and arms
+after every bind, on this tree and on the old Lictor) is running. Not fixed: the two restore
+defects of round 25, the test-mode feature in every image (#880), and the proof gaps listed
+in the open-bugs entry of 06:06Z (no guest witness for the reader's fail-closed rule; the
+blind key is not pressed on a refused boot).
+
+**Also.** The `/ctl/kstack` walk has a design memo (`design_kstack_walk.md` in the memory
+directory): a cursor walk that drops the table lock between bounded windows, so the peak
+covers every thread and the oldest Procs keep their rows. Not voted, not started.
+
+**Decisions.** Mine, under the standing grant: gate the levers before the landing rather
+than after (aux offered both); one word per lever; the self-test lever scoped rather than
+gated, since tapestryd sends it on every boot with a GL device. The operator's, not yet
+asked: the route vote; whether the landing waits for the restore chunk.
+
+
+---
 ## 2026-11-13 (corona, 02:20Z-04:36Z): corona/procs proven at its tip -- run 3 with four missed predictions, run 4 with none; what /ctl/kstack really shows on a busy login; a third table a program could write into
 
 **What ran.** Two proof runs on the mac, both from scripts and mutant tables under
