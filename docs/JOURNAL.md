@@ -22,6 +22,27 @@ needed the operator.
 
 
 ---
+## 2026-11-13 (corona, 18:44Z-21:12Z): my gate misread itself three ways; a re-run; procs-land reaches main; one mmap lookup
+
+Resumed from a self-compaction with q-procs5 running on corona/procs-land b272c3c54.
+
+**The D leg's "red" was the gate's predicate.** The suite read 2471/2471 PASS, but the gate called `vivarium.mmap_dev_zero_is_anonymous` absent: it counted `<test> ... PASS` on one line, and the test makes all its mmap calls before asserting, so its ENOSYS leg's `vivarium: unserved linux syscall nr=222 ...` line splits the verdict from the start line. This is the memory lesson "a verdict is a state in the log, not a line", in my own script written the same week. `work/nov03-mm1/verdict.py` reads each test's block, and its control is procs4/KS1-boot.log: two FAILs, a PASS, and a missing test. I could not edit q-procs5.sh while it ran (bash reads a script as it goes), so I wrote down beforehand that `dumps()` would misread MZ, MEA and MOP the same way. It did, all three.
+
+**The verdict: "45 prediction(s) did not hold". All of it was the instrument, plus one test-hygiene cascade; none was the tip.**
+- 4 were the verdict-as-a-line misses above.
+- 20 were `red()`'s new "no extinction" check: every red kernel suite ends `EXTINCTION: kernel test suite failed` by design. procs4's KS1 log shows that line, and I never ran the predicate over it.
+- 19 came from `clean()`, which restored `kernel usr` from a hand list after the mutant table had grown `arch/arm64/fault.c` sets. MFX's mutation stayed in the tree through every later boot, and MFS's joined it. The ci boots died at the kernel suite, and the closing tip bake left a mutant kernel in the env's build/. The dirty check beside it named `arch`, and it fired, but it only counted. Of the two witnesses that fault.c contamination hit, MFS and MVX, neither had shown it could fail on its own.
+- 2 were MPV: seven image tests failed where one was predicted. Under MPV the private test's two lookups return one cached Burrow, and its `TEST_ASSERT(b1 != b2)` returns holding both refs. An entry with live refs is not idle, so every later test's eviction leaves it, and their counts fail. Fixed in corona/procs a98801411 (collect, release, assert). The rest of the suite is enqueued as a hygiene sweep (OPEN-BUGS 20:46Z).
+- MV-ci's prediction rested on a premise nobody had tested. The ci image boots the whole kernel suite before login (2472 `[test]` lines in a clean I-leg log), so a mutant that fails a kernel test can never reach ps-many. Dropped; MV's kernel witness already turned red.
+
+**The re-run (q-procs5r, 25 minutes of mac): 0 unpredicted.** Before the lease, its `judge` function ran in a REREAD mode over real logs: MR, MZ, D as the zero control, and a wrong prediction over the contaminated MEA log, which had to read red and did, with exactly two lines. MFS, MVX, MEA and MOP each failed exactly as predicted. M2 failed at ps-many leg (2) after leg (1) passed, and the closing bake was clean. The 16 clean q-procs5 mutant logs re-judge by block: the suite's own extinction once in each, no other extinction, and every named test FAIL.
+
+**Landed.** main = corona/ji-next = 9398942e6 on GitHub (ls-remote verified). It is b272c3c54 plus a docs commit: handoff 055 and sub-lictor's Open item now say the restore ran green in a guest (aux's run 3, and this gate's S half: 16 of 20, 4 skipped for a missing host artifact), while its witnesses are still owed. Codeberg is behind at a0128885b; no credential here.
+
+**While the mac ran: the mapping chunk's first half (OPEN-BUGS 15:37Z), corona/procs 55a67c32f.** Linux's mmap order, read from v6.12 (arm64 `sys_mmap`, `ksys_mmap_pgoff`, `do_mmap`): offset alignment, `fget` (EBADF for nothing or O_PATH), len 0, the window, then FMODE_READ (EACCES). The phenotype now takes its descriptor once and holds it through the /dev/zero decision and every arm. The cores split into window and body, so the native door keeps its length-first order. MAP_ANONYMOUS ignores fd and offset, and a shape no arm serves refuses an unreadable descriptor. Test `vivarium.mmap_order_is_linux`. Unaudited; it waits for the second half.
+
+**The second half needs a decision: vote 118.** A FILE fault charges one leaf, but read-ahead mints up to 64 pages, and a partial unmap refunds the leaf while the page stays. So a narrowed I-32 budget does not bound FILE residency. While reading the code I found the 15:11Z entry's framing too narrow: `image_cache_reclaim` strips only idle images, so a mapped cached image is no more reclaimable than a private one. Brief: `design_vote118_file_posture.md`. I recommend charging private FILE pages to the mapping's payer through the Burrow charge record.
+
 ## 2026-11-13 (corona, 14:32Z-): rounds 32 and 33; protect had voided the I-cache premise; votes 116, 117; the landing on the mac
 
 Resumed from a self-compaction with round 32 running on round 31's fixes (votes 114, 115). Three stamps I had written into memory before the compaction (OPEN-BUGS "15:40Z", the pickup's "15:35Z") were later than the clock: written, not measured. The files' mtimes said 14:23Z and 14:28Z; corrected. I repeated the slip once more in this run (typed 15:27Z for a measured 15:17Z) and caught it at the next read.
