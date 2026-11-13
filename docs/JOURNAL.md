@@ -22,6 +22,96 @@ needed the operator.
 
 
 ---
+## 2026-11-13, dawn: two tests of mine that raced; a kill that did not kill; the second arm of the read race staged
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`); `ci/tidy` and the
+private clone are at `6d9927b`, bundled. In flight as this is written: review
+round 40 (on `1225994..6d9927b`), CI run 28 (43364681077), and a local pass
+(the C suites, the whole leg suite, six sabotages). None has been read.
+Written 2026-11-13T04:22Z.
+
+**What the two CI runs said.** Run 26 (`7f0a6cc`) and run 27 (`1225994`)
+each had one red outside the baseline, in the manager job, each on one
+runner, and each green on the other run of the same code. Both were the
+tests' own. Neither was waved through as one-off: each was reproduced on
+the Mac by making one step late.
+
+- *Run 26, macOS.* The leg I wrote last stretch for the tostop fix failed
+  its own premise: "slate was there before host-fs was stopped: True ... it
+  proves nothing". It held the manager with a signal sent after `pgrep` had
+  shown its first child, and required that the second daemon was not yet
+  started. With the hold made 30 ms late the same line comes out here
+  (`r39fix/leg-old-slow-0.03.log`).
+- *Run 27, Linux.* A cargo end-to-end test wanted the words of a refusal
+  and got "Broken pipe (os error 32)". The harness writes the child's stdin
+  and returned that write's error as the result; a child refused before it
+  reads has ended by then if the writer is late. With the write made 400 ms
+  late the same line comes out (`r39fix/e2e-epipe-red-1.log`). The product
+  already tolerated this in its own writers (`passphrase.rs hand_over`); the
+  harness did not, at seven writes. All seven do now.
+
+**A wrong turn, and what caught it.** My first repair of the leg kept the
+race and tried to win it: watch the socket's name with a stat, hold the
+manager at once, and stage again if the hold came late. It passed. Its own
+note line said the hold landed 20, 30 and 47 ms after the socket's name on
+this machine while another agent's gate had the cores, where the window is
+some tens of ms: a leg that still lost sometimes, with three tries. The
+figure I had asked the leg to print is what showed it. The leg is now staged
+with nothing raced: started with `--print-env-to` a file that is already
+there, a manager behind its shell under `stty tostop` stops *itself* at
+that warning, at one known place, both daemons up and no panel asked for.
+The test stops host-fs there and lets the warning through. The one leg left
+with a window (a manager in front, where nothing stops it) sees a late
+staging and makes it again, three times at most.
+
+**Review round 39** (Opus 5.5 max at both ends; `r39-report.md`): no P0, no
+P1, one P2, five P3. The P2 was the leg above, found from CI before the
+report came. It held my choice of one rule where the manager writes its
+lines over a call at each exit. Its F1 was the find of the round:
+
+- *A kill that did not kill.* My rule blocks the terminal's stop signal
+  before a line once a stop is asked. A line begun *before* the asking was
+  left out. Written from behind under tostop it stops the job in the write;
+  `kill %1` sends TERM and CONT; the kernel made the write again and it
+  stopped again, the TERM never looked at, the daemons serving until `fg`.
+  The reviewer read this from kernel sources and ran nothing. I staged it
+  (the same self-stop as above, then TERM and CONT): red, "stopped behind
+  again (state 'TN') with 2 daemons running", 1 s after the TERM
+  (`r39fix/leg-f1-prefix-1.log`). Fixed in code, not by narrowing the
+  sentence the review offered to narrow: a stop for the terminal now
+  interrupts a line's write and each continue asks first. After: the line
+  written, "asked to stop before the screen", exit 1 in 0.1 s
+  (`leg-f1-fixed-1.log`). Measured on macOS only; Linux is run 28.
+- The rest: a history sentence of mine that was wrong for the shape whose
+  figure it quoted (now marked as read from the old code, not run); the legs
+  did not assert that tostop was set or the manager behind (they do); words
+  in the last commit; an open row's sketch that had lost its bound.
+
+**The second arm of the read race, staged** (`1225994`, done while the
+review ran). Last stretch's plan sentence said one arm of the race fixed in
+`fc24bfc` was within the filesystem's reach on a full pool, and "not
+staged": a claim read from code. It is measured now below the filesystem: a
+hook writes the extent again, commits twice, another file takes the block
+the reader's record names. Without the fallback the read answers -201,
+"aead tag mismatch", for data that is whole; with it, the new version from
+the device. The review then showed my comment in that test was wrong about
+why two commits are needed; the test now commits back to back, as the
+filesystem's reclaim does, and that is measured too. Still not staged: the
+same through a real full pool's reclaim.
+
+**What "fixed" covers.** `eadf1dd` (manager, legs, harness, block test) and
+`6d9927b` (texts). Local: cargo test 188 / 2 / 35, `test_rc2_concurrent`
+6 of 6, the three legs touched green, the new leg red before and green
+after; 261 of 261 sabotages apply. Not yet: the whole leg suite and C
+suites on the tip, the six new or changed sabotages, Linux.
+
+**Open, owned, not fixed** (`OPEN-BUGS.md`): Stratum's plan rows T3.22,
+T0.87, T0.88; a client thread of `tests/stop_with_clients.py` that dies
+with EBADF on macOS in CI while its leg reports ok (seen by the reviewer in
+passing; queued, not yet looked at).
+
+**Decisions the operator made:** none new. Nothing was asked.
+
 ## 2026-11-13, toward dawn: a clean round with a regression of mine in it; a witness that never ran its subject; three problems written down, not fixed
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`); `ci/tidy` and the
