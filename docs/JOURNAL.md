@@ -22,6 +22,103 @@ needed the operator.
 
 
 ---
+## 2026-11-13, toward dawn: a clean round with a regression of mine in it; a witness that never ran its subject; three problems written down, not fixed
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`); `ci/tidy` and the
+private clone are at `7f0a6cc`, bundled. In flight as this is written: review
+round 39 (on `c8ae26f..7f0a6cc`) and CI run 26 (43357829043). Neither has been
+read. Written 2026-11-13T03:19Z.
+
+**The three things that ran across the last compaction all came back as
+hoped.** The seven sabotages of round 37's checks are red at the lines they
+name (`scratch-keep/r37-sab-2-summary.txt`: both stop looks gone 80.6 s, the
+second gone 80.5 s, the start's wait asking only the handler 59.7 s, and so
+on). CI run 25 on `c8ae26f` is run 24's baseline with nothing outside it, and
+gives the Linux figures that were owed: the slow terminal 34 s against the 11 s
+it has to outlast (11.2 s in run 24), the copy probe 40.2 s, a TERM in the
+`stratumd` start 0.1 s (`scratch-keep/ci/run25-read.txt`). Linux clang tsan has
+`test_btree_engine` in its set again; it was absent in runs 19 and 24. That
+report comes and goes and is owned, not chased.
+
+**Round 38 was clean: no P0, P1 or P2, eight P3** (Opus 5.5 at max, the same
+model at both ends; `scratch-keep/r38-report.md`). It re-derived the core read
+fix (`fc24bfc`) from the code and held it. The eight are worth more than their
+rating says, and three of them are about my own work of the last day.
+
+*A regression of mine.* `0a64c86` made the manager's start find a TERM it holds
+blocked. That also made the start's stop exits reachable by a manager started
+behind its shell, and under `stty tostop` the first line it wrote of its end
+stopped it there. I staged it before touching the code: 41 s after the TERM the
+manager sat stopped with `slate` and `host-fs` still running
+(`scratch-keep/r38fix/legs-prefix-1.log`). The reviewer proposed a call at each
+exit. I put one rule where the manager's lines are written instead
+(`say_on_stderr`: once a stop is asked, SIGTTOU is blocked on that thread),
+because a call at each exit is exactly what my own new exits had lacked, and
+the next exit someone adds would lack it too. After: exit code 1 in 70.2 s,
+nothing left running. That choice is the first thing round 39 is asked to
+attack.
+
+*A witness that never ran its subject.* The staged test I wrote for the read
+fix asserted its premise (the reader was in the window, the key was pruned) and
+its outcome (the new version comes back). It did not assert how. The hook's own
+write had left the new version in the cache, so the read's second attempt was a
+cache hit and ran nothing of the locked fetch the fix is about. With the count
+asserted and the cache left alone the test is red: 1 hit, 0 misses
+(`r38fix/rc2-step1-red.log`). The hook now empties the cache and the test
+counts one miss and no hit. Fixing that uncovered the next finding by itself:
+with the locked fetch really running, two older test seams fired inside it,
+under the lock, where a hook that takes the lock would wait on itself
+(`r38fix/rc2-step2-red.log`). Both fire in the unlocked fetch only now. Test
+build only; no production path changes.
+
+*A sentence of mine that was false in the direction that matters.* The plan row
+for the read race said a filesystem read is kept out of the window by the
+per-inode pin, "so which callers reach it there is not established". The
+reviewer read `fs.c`'s own note: a write to another file on a full pool drains
+every file's buffer with no pin, commits twice and can take the freed blocks.
+So the block-reuse arm was within the filesystem's reach, on a pool near full:
+before `fc24bfc`, a read through the filesystem could have answered a tag
+failure for whole data. That arm has not been staged. The row says both things
+now.
+
+**What "fixed" covers, and what it does not.** Fixed in code (`3b0a4a2`): the
+tostop regression, the two seams, the test. Fixed in words (`7f0a6cc`): the
+plan's reachability sentence, a figure ("140 ms late" was neither number the
+evidence has), the specification's sentence on a headless stop, and the
+contract of the scrub step in `sync.h`. Not fixed, on purpose, and written into
+Stratum's plan as open rows with their evidence:
+
+- A read that fails for a true reason now repeats its device reads under the
+  store's lock, and writers wait that long (T3.22). Correct, and slower than it
+  was. The rule that would avoid it has cases of its own to prove: a record
+  that leaves the tree and returns naming the same blocks, a content entry
+  collected and made again. I judged that a proof to make on its own, not a
+  patch at the end of a tidy.
+- Scrub, driven beside writes, can repair from a stale record over a block that
+  now belongs to another extent, and report a repair (T0.87). Nothing steps
+  scrub today; the row stands before anything does.
+- Send of a clone asks for a shared extent's key under the wrong dataset
+  (T0.88). Nothing calls send.
+
+The last two were found because the reviewer went looking for siblings of the
+read's window. Neither is reached by anything that ships. The operator has not
+been asked about pulling any of the three forward; that is theirs to say.
+
+**Two small things caught by looking.** The local leg run printed 371 `ok:`
+lines where CI's macOS log has 513; I compared the two sets instead of assuming
+the suite differs by platform: CI's job runs other scripts too (the `mkfs`
+flags, the `/ctl/` client cases), and the leg suite's own lines agree. And my
+first edit of `sync.h` rewrote a line that held a non-ASCII arrow, which would
+have counted as an added non-ASCII line; the check I run on every diff showed
+it, and the sentence went in as lines of its own.
+
+**Evidence.** `scratch-keep/r38fix/` (the edits as applied, the three red logs,
+the green ones: the C suite 83 of 83, `cargo test` 188 / 2 / 35, the whole leg
+suite PASS); `scratch-keep/r38-sab-1-summary.txt` (the four new sabotages, all
+red); `r38fix/dry-7f0a6cc-1.out` (254 of 254 sabotages apply to the tip).
+
+**Decisions the operator made in this stretch:** none.
+
 ## 2026-11-13, before dawn: a fix of mine that fixed nothing; the review's one P2, staged; a stop held through the start
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`); `ci/tidy` and the
