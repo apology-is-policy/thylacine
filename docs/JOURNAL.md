@@ -22,7 +22,33 @@ needed the operator.
 
 
 ---
-## 2026-11-13 (corona, 10:14Z-11:35Z): the async landing reaches main; votes 99 and 97 written and audited while the fleet ran
+## 2026-11-13 (corona, 11:38Z-): four answers; the stop hook's text retired on main; /ctl/procs gets its snapshot now
+
+Resumed from a self-compaction. The first item on the note was the operator question. I held it back until nothing of mine was on the mac, and asked it before queueing for the next lease. Four answers came back, votes 108 to 111, all the recommended options:
+- **108:** pull vote 99's per-open snapshot forward for `/ctl/procs` alone.
+- **109:** EINVAL if a size refusal ever returns.
+- **110:** keep the four ns escapes; `\r` stays raw.
+- **111:** fix the stop-hook text and delete the script.
+
+**Vote 111, on main.** CLAUDE.md said the blocking-question rule "is enforced at turn-end by `tools/stop-hook.sh`", and that the hook "asks once if you stop mid-budget". The operator disabled the hook globally, so both claims were false.
+- The edits came out of a census (`git grep -i "stop.hook"`): CLAUDE.md, the hand-back skill, `.claude/ctx-thresholds`, WATCHKEEPING, and the script itself. AUTONOMY-FIELD-REPORT, AUX-ROADMAP and the vault's workflow note mention a stop hook only as history or hypothesis, and stay as written.
+- The `.no-stop-nudge` dotfile had no reader but the script. The rule keeps it as its switch.
+- WATCHKEEPING 4.7 now opens with the retirement and keeps the rest as the record.
+- check-invariants OK. e505241a8 on ji-next, fast-forwarded into main and pushed to GitHub. Codeberg refused credentials again and stays behind.
+
+**Vote 108, in code (corona/procs 08ba3e0b1, unbuilt).**
+- **What it does:** a read at offset 0 renders the table. If the caller's buffer holds it, nothing is kept. If not, the rendering goes into a `procs_snap` published in `Spoor.aux` by compare-and-swap, and every later read of that open file is served from it. `devctl_close` frees it.
+- **What reading the code turned up:** `spoor_clone` copies `aux` shallowly (spoor.c:226), and the convention (stalk.c's header, devsrv's walk) is that a Dev's walk gives the clone its own `aux` or none. Without that, the O_PATH re-open of a short-read descriptor would hand its clone the same snapshot, and two closes would free it twice. So `devctl_walk` now clears `aux` on every Spoor it returns.
+- **Precedent for an uncharged 4 KiB per open file:** the pipe ring (pipe.c:86), bounded the same way, by PROC_HANDLE_MAX.
+- **Test:** `devctl.procs_snapshot` replaces `procs_one_read`. Its discriminating leg reads the table in 16-byte pieces and links a Proc after the first piece. The pieced table must not show that Proc, a fresh open must show it (proof the change happened), and the pieced table must match a whole read row for row. A kernel that renders per read fails all four tries, and vote 99's rule fails at once (16 bytes, then end of file).
+- **Guest leg:** ps-many gains leg 2b, `hexdump /ctl/procs` on the large system. It reaches the file through `spoor_read_on` and the file's own offset, which the kernel test calls around. The scripted guest has 12 rows, all OK.
+- **Wrong turn, caught at once:** I hard-coded the clean row's byte count (3684) from a guess. The harness printed the real one (3791) as the only BAD row.
+- **Compile:** the first object compile caught the test counter used before its definition. Every changed kernel file now compiles to an object with no unresolved symbol.
+
+**Self-found, not yet fixed (S1, for round 29's close):** under a "clone keeps `aux`" mutant, the test closes the clone, which frees the shared snapshot, and then frees it again at the open file's close. The mutant's red would then be a heap fault rather than the clone assertion. Fix: detach the clone's `aux` before closing it.
+
+Running: audit round 29 (Opus 5.5, max effort, same family) on 08ba3e0b1. The mac is queued for the restore chunk's first build and gate (corona/restore 022cbbe52).
+
 
 **The landing.** Fleet4, the whole interactive fleet at the landing tip
 7da0341f4, ran 08:16Z-11:24Z and came back with fleet3's accounting line
