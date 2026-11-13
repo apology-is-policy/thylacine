@@ -22,6 +22,99 @@ needed the operator.
 
 
 ---
+## 2026-11-13, after midnight: Linux says yes; the figures measured; a probe that was not the thing it stood for
+
+Stratum tidy, round 36's fixes closed out and round 37 started. Stratum's `main`
+is untouched (`471a339`); the side branch `ci/tidy` and the private clone are at
+`e800fb7`, bundled. Review round 37 (Opus, max effort) runs on that commit as
+this is written; nothing below has been through it yet.
+
+**Linux says yes.** CI run 19 (43329769581, on `26ed272`) is green in both Linux
+non-sanitizer jobs, 83 of 83, at the 9P client test that was red in run 17
+(before any change) and in run 18 (the write mended alone). The test is the same
+but for the line it prints on a red. The sanitizer jobs are red at exactly their
+older sets (Linux asan four, Linux tsan six, macOS asan one, macOS tsan three),
+and the client's test passes inside each; Manager is green on both systems.
+Runs 20, 21 and 22, on the three commits after it, agree. So the second fix,
+`daemon_took` (less unread output than a wait before counts as the daemon
+taking), holds on Linux. Its witness is still that one test, red without it and
+green with it: no sabotage on a Mac can show a Linux-only call, and the plan
+says so.
+
+**The ten reruns.** The four that were in flight (`kx-5`, `dw-2`, `h-1`, the
+new `f2-3`) and the six of the client's that `wait_until`'s change had made
+stale are all red at their intended tests, each with a log that is not empty.
+`kx-5`, which had run no test the time before, now fails where it should: with
+the manager's own lines written plainly, the manager had not ended 100 s after
+the stop at the case of a terminal filled by the time it speaks.
+
+**Reading, then measuring.** While I wrote the reviewer's list of questions about
+my own fix, one of them had an answer I did not like: Linux's unread figure
+should fall only when the daemon has read a whole buffer of the kernel's, which
+I read from the source as some 36 KB. That is a limit of the rule (a daemon
+slower than one buffer per ten seconds is given up as one that does not answer),
+and the plan would have stated it from a reading. The pty's step had been given
+wrongly once already in this arc from too narrow a measure, so I had the keys
+test print the measure in CI instead, in three small commits (`7189288`,
+`1aecb01`, `6dfcd16`). Before run 22's note was read I wrote the line I expected
+into a file (`ci/run22-prediction.txt`). The note matched it word for word: a
+full Unix socket holds 219264 bytes in six pieces of 36544; the unread figure
+falls a piece at a time; a write of any size is taken again after one piece is
+read; the socket is called writable only after five. That last pair is run 17's
+red in two numbers: a daemon reading 16 KiB each 50 ms frees a piece every
+112 to 150 ms and five of them in 560 ms, against a limit of 300.
+
+**The wrong turn: a probe that was not the thing it stood for.** The second of
+those commits tried a write of ONE BYTE against a full socket and reported when
+it was taken, and on macOS that was after 512 bytes read, while the socket was
+called writable only after 2560. I wrote into its commit message that the two
+differ on macOS as well, by less. Then I started to design a macOS test for
+the write tried each tick, and to size it I read how macOS decides to take a
+write: one that fits the free room goes at once, one that does not waits for the
+low-water mark, 2048 bytes, which is also when the socket is called writable.
+The client's write is of all the rest of a message, so it is the second kind.
+Measured with five probe sizes: one byte after 512 read, a megabyte only after
+2048. For the client's write the two do not differ on macOS, and my message was
+wrong. `6dfcd16` makes the note try both kinds, each on a socket of its own, and
+says in its message what `1aecb01`'s got wrong; that message stays in the
+history as it is. The lesson is one this project has already written down (an
+instrument's contract is part of the claim), and I walked into it again: I
+chose the probe for being harmless to the measure, and did not ask whether it
+was the same kind of write.
+
+**A test I decided not to build.** With that known, a macOS test of the write
+tried each tick can only stage a message whose last bytes fit a room under 2048
+bytes, with a daemon timed so that the mended client lives and the old one
+dies. At the tests' 300 ms limit the two margins come to about 50 ms each; at
+600 ms they reach 175 ms with a daemon tuned to this system's two figures. I
+left it out: a test that leans on two measured constants of one kernel and on
+windows that thin is the kind that goes green under its own sabotage, as `w-4`
+did. The plan says instead what was measured and that no check stages it on
+macOS; Linux shows it, in CI.
+
+**The texts (`e800fb7`).** The plan's rows T0.79, T0.82 to T0.85, the
+specification's 'How the daemons stop' and 'Names', the client's reference text,
+its header and two comments. No code changes in it. What is new in substance:
+how long a stop takes and why (10 s, 30 s more for each daemon that does not
+stop, 5 s, and 10 s once for a terminal); what the first form of the rule left
+outside it, each with the run or the leg that showed it; the two limits (Linux
+36.5 KB, macOS 8 KiB, each over the ten seconds); and in each row the list of
+what no check stages. Every sabotage clause was written from one of the five
+summaries, and the script that applies the text refuses a value that is not
+filled.
+
+**Small things.** A count of mine in the run 19 record was wrong (13 model-check
+jobs; there are 12) and is corrected there. The gcc build of the vendored xxhash
+prints a warning about a clang-only flag; it is in older logs too, nothing of
+ours reads it, and it is left with that reason.
+
+**Open.** Round 37's report. Then its fixes, and rounds until one is clean; the
+sabotage batch's main part and the Thylacine gate on the final tip, under the
+Mac lease (no hold is armed: it is armed when a round is clean); Stratum's
+`main`; and then one question to the operator about the Thylacine landings. The
+operator made no new decision in this stretch.
+
+---
 ## 2026-11-12, toward midnight: Linux said no to my fix; a sabotage of mine that ran no test
 
 Stratum tidy, still round 36's fixes. Stratum's `main` is untouched (`471a339`);
