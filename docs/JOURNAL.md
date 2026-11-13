@@ -22,6 +22,136 @@ needed the operator.
 
 
 ---
+## 2026-11-13 (corona, 02:20Z-04:36Z): corona/procs proven at its tip -- run 3 with four missed predictions, run 4 with none; what /ctl/kstack really shows on a busy login; a third table a program could write into
+
+**What ran.** Two proof runs on the mac, both from scripts and mutant tables under
+work/nov03-mm1 (untracked). Run 3 (procs3/q.log, 01:28Z-03:15Z) on corona/procs 1aba0e883
+ended "4 prediction(s) did not hold". Run 4 (procs4/q.log, 03:21Z-04:33Z) on e513aa96a,
+round 23's fixes at their first build, ended "0 prediction(s) did not hold". The mac was
+released between them and after (03:16Z, 04:33Z). main is unmoved at 26f738f5a.
+
+**Run 3, the misses.** The tip was green on all three images (default suite 2457/2457; ci
+image ps-many with all four legs, cpu-gate, prowl, ls-session-account, ls-imperium, viv-run,
+r5f9-ash; session image ls-gfx-session). Fifteen mutant legs ran. Thirteen went red as
+predicted (PT, KS1-KS3, M1, M2, M4, PD1-PD5, and PH's host leg). The four lines that did
+not hold are two legs and two causes:
+
+- KS4 (the kstack table keeps no room for its end) was caught by the right test with a
+  message I had not predicted. I had taken the message from my native harness at its default
+  of six Procs beside kproc; the suite's system has one, and with so few rows no buffer size
+  cuts the table, so an earlier assert in the same test fails first. Reproduced natively at
+  sizes 0 and 1. The lesson was already written down (predict at the suite's real
+  population) and I had not applied it to the harness's own default.
+- M3 (the library's pid list stops at sixteen) accounts for three lines and never reached a
+  login. diorama lists a container's members through that same function, so joey's boot
+  ladder failed first: `viv-probe: FAIL: pid enumeration not exactly self (0 entries)`,
+  `joey: V-7 viv-probe (containered, x2 concurrent) FAILED rc=1`, then `EXTINCTION: joey:
+  bin/joey exited non-zero` (procs3/M3-ps-many.full.log:4732-4746). The mutant is caught, by
+  a witness I had not counted: I predicted its red from the one scenario I wrote and not
+  from every consumer of the function. The consequence mattered more than the miss: ps-many's
+  leg (3) had still never been red in a guest.
+
+**Before run 4, for no lease.** Four things were wrong in what I was about to run, and each
+was found by running the piece against something real before the lease:
+
+- Run 3's listing of failing tests had matched nothing, silently, on every leg. A failing
+  kernel test prints `[test] NAME ...   [runnable-dump MESSAGE]` and then `FAIL: MESSAGE`;
+  there is no `NAME ... FAIL` line. Run 3's verdicts did not depend on that listing (they
+  counted the message), so nothing it reported is wrong, but run 4's per-test checks would
+  have been built on the same pattern. They now use the real form, tried on run 3's own
+  boot logs both ways (KS4's log: 1; the green log: 0; the wrong test: 0).
+- The measurement's parser would have matched no real /ctl/kstack row: a row ends `tid N`,
+  and I had written the pattern from memory. The native harness prints the real formatter's
+  output, which is where I saw it; the fixed parser reads that output's seven rows.
+- The measurement scenario's own wait: a pattern that consumed the peak line's newline left
+  nothing for the next wait, which anchors on a line break before its mark. A scripted guest
+  (work/nov03-mm1/fake-kstack/run.py) showed it as a timeout; four fault rows pass now,
+  among them a refused read and a table with no budget line.
+- That scripted guest also missed one row in sixteen on its own account at first: its stub
+  printed step lines into the transcript the parser reads, where the real library writes
+  them to a file. I did not call it noise; the transcript of a missed run showed the line
+  in the wrong place.
+
+Every KS mutant's failing tests and messages were then predicted natively at system sizes 0
+to 3, which is where the suite lives. KS1, KS2, KS4 and KS7 turn both kstack tests red;
+KS3, KS5, KS6 and KS8 one.
+
+**Run 4.** Default suite 2458/2458, devctl.kstack_says_truncated passing on its first boot.
+ci image: ps-many (four pass lines; leg (2) "ends its table of 63 whole rows with the cut
+line (cat's read to end of file printed 7 more byte(s): 1 cut line end(s), 0 whole row(s), 0
+other line(s))"), cpu-gate, viv-run. KS1-KS8, one boot each: every count (2456 or 2457 of
+2458), every failing test and every message as predicted; KS4 gave the small-system message,
+as predicted this time. M2 red at leg (2) "ends without the cut line". M3b, the same cut made
+inside ps itself, red at leg (3) "ps omitted", with legs (1) and (2) passing and no
+extinction: leg (3) has now been red in a guest. usr/ is byte-identical between the two
+tips (the script checks), so run 3's host legs stand for e513aa96a.
+
+**The measurement.** No login can read /ctl/kstack: the file wants CAP_HOSTOWNER and that
+capability is never clearance-grantable (IMPERIUM-DESIGN.md:682; imperium's words are chown,
+dac, kill, post). So the file's only possible readers are system services, and none reads
+it. To measure it at all the run baked a kernel with that one gate open (mutant KSM, and the
+kernel's own test of the gate switched off so the image boots) and read the file as michael.
+Two predictions, made from the scan code before the run, both held:
+
+- A fresh login (15 Procs, 41 threads) reads whole: 15 rows, no cut line, no budget line.
+- Beside seventy `sleep`s the budget line is there. The table has 70 rows: kproc, joey,
+  login, ut, cat and 65 of the sleeps. No service has a row.
+
+So the suspicion I enqueued at 02:19Z ("may say LOWER BOUND on every normal booted system")
+was wrong as written, and a narrower thing is true and worse in one respect: the walk goes
+kproc, joey, then joey's newest child first, so a login's jobs are scanned before the
+daemons, and when the budget runs out it is the old Procs that fall out of the table. A
+fresh `sleep` has used about 3 KiB of stack and so costs about 1670 words of the 131072;
+sixty-five of them spend it. A hostowner reading the file on a busy system gets a table of
+the busy user's jobs and a peak that is a lower bound. My first figure of "about 58 Procs"
+on a ci image was also wrong (it is 15); the corrected arithmetic is in OPEN-BUGS. A Halcyon
+session is not measured. The cure is a design question (drop the table lock between Procs
+with a pid cursor, or let the reader page, or raise the constant against a measured bound)
+and is not started.
+
+One number from the same read, recorded and not a defect: ut's thread had used 11480 B of
+its 16384 B stack after login, against ARCH 8.12's static worst case of 12368 B and this
+boot's own `boot-kstack: peak=10376`.
+
+**Found while the mac was busy.** Checking which other files print a caller's bytes into a
+table (the question behind vote item 15, the raw mount path in /proc/<pid>/ns):
+
+- /proc/<pid>/cwd and /proc/<pid>/exe are single-value files, the bare path with no
+  terminator, as readlink gives it. A raw path is right there. Item 15 is about `ns` alone.
+- A 9P session's label is the attach aname, the caller's bytes, and it kept spaces
+  (kernel/9p_attach.c:74 on main: `ch >= 0x20`). Its row of /ctl/9p-sessions is split on
+  spaces, so an aname of `a id=0 rx=9` wrote its own words ahead of the real ones. A newline
+  already became `?`, so the reach is the attacher's own row; no program parses the file
+  today. Read from code, not reproduced in a guest. Fixed on a side branch, corona/label
+  5b988b227 (off e513aa96a, unbuilt): the Proc name's alphabet, a kernel test
+  (p9_attached.ctl_label_alphabet), the dossier and the trigger row. The offline compile
+  check refused my first test string: the kernel builds with trigraphs on and -Werror, and
+  the expected label held `??!`. Its proof script is written (q-label1.sh) and queued for
+  the mac. It was taken under the operator-away grant as the Proc-name rule applied to a
+  second name, and goes to the operator with that rule (vote item 18).
+- The sweep of the class: every other non-literal string the kernel's text formatters emit
+  (kernel/devctl.c, kernel/devproc.c) is a kernel word. No fourth instance.
+
+aux's note 13 (04:29Z) reported two Lictor test levers. aux is fixing one. The other, a held
+GPU context that blocks the trusted takeover for as long as any session client holds it, was
+named as main's and mine to weigh and was in nobody's queue; it has an OPEN-BUGS entry now
+(04:30Z). aux read it from code and did not run it; I have not checked it.
+
+A fresh self-read of e513aa96a's kernel diff found nothing. That is not a review: those
+lines have still been read by no reviewer, and the landing note will say so.
+
+**What "proven" covers.** corona/procs e513aa96a: the default suite and three ci scenarios
+green, and every witness the branch added has been red in a guest except the ones a guest
+cannot make (ps-many leg (2)'s later-rendering shapes, which a scripted guest covers with
+eighteen fault rows; diorama's PD6-PD8, native only). Not run at this tip: the session
+image, the whole interactive fleet, any sanitizer or SMP matrix, the Pi. corona/label is
+unbuilt.
+
+**Decisions the operator made.** None in this stretch. The route vote is still unasked
+(overnight in CET, and a lease of mine was held or queued throughout).
+
+
+---
 ## 2026-11-13 (corona, 01:07Z-02:20Z): two audit rounds on corona/procs, each with one P2 -- the gate I had already reworked once, and a claim of mine about the kstack walk that was false
 
 **What ran.** Round 22 (holotype-reviewer, Opus 5.5 at start and end, read-only, on
