@@ -22,6 +22,61 @@ needed the operator.
 
 
 ---
+## 2026-11-13, night: two sabotages gone green, each a real finding; round 46's fixes committed (`6c51bc8`); round 47 out
+
+Stratum tidy. Stratum's `main` is still `471a339`. Round 46's fixes, the
+self-found flag and the two fixes below are committed as `6c51bc8` on the
+side branch `ci/tidy` (bundled `stratum-private/tidy.bundle`).
+
+**The verification run for the self-found flag** (`r47fix/run2.out`): build
+without a warning, the two unit tests, and the held legs 42 ok, the headless
+case with standard output a file ending 143 in 11 s.
+
+**A green sabotage that was a real defect (kx-3u).** The chain I had stopped
+earlier had run kx-3u, the terminal's count set back with nothing asked taken
+out: all 193 unit tests passed (`r30c/kx-3u-...log`; last red 11-12, before
+`c7c9dca`). Since `c7c9dca` the count only grows for a wait that began with a
+stop asked, so the set-back did nothing in any state a test stages, and
+something in the one state they don't: a blocked stop taken by its handler or
+by sigwait and not yet noted is, for that moment, asked of nothing
+(`stop_asked`'s pending branch; the flags are never cleared), and the
+set-back threw away what a held write had waited, the give-up then up to ten
+seconds late. The helper's wait (`spawn.rs` output_until) did the same; the C
+client's call and the dial never did. I had first reached for marking it
+WANT-GREEN with a pair, as for sw-4; reading which states the line could act
+in showed it was wrong where it acted, so it went (`r47fix/apply-r47c.py`).
+Read in the code, not driven: the window is a moment. kx-3u retired, kx-17
+and h-8u re-pinned, h-2u re-pointed; a dry run of all 311 entries then showed
+three more (kx-1, kx-1u, kx-5) no longer applied to code this round had
+rewritten, re-pointed; new h-8a witnesses the helper's "wait the asking came
+in" assertion, which nothing turned red first any more.
+
+**Chain-8** (`r47fix/chain-8.out`, 92 sabotages, 19:48-21:56Z, the Mac held by
+corona meanwhile, nice 19, no boots): 84 red; clippy as before (no warning on a
+changed line); cargo test 194/2/36; ctest 83/83; legs 430 ok; stop_with_clients
+26 ok; tree unchanged. My waiter fired early on the batch summary's own
+`DONE` line, not the chain's; re-armed on the right one. Of the 8 greens, 6
+were marked or standing, two were new:
+- r20-1e (first real run): backed by the look before the draw, measured: the
+  look out (r20-1d) red, "drawn from behind", both out red. Marked WANT-GREEN.
+- **fl-4, red in the two runs before, green now: the round's own fix had moved
+  its witness.** Its case, standard output a file, now writes the line through
+  standard error's own open, so nothing reached the plain write it sabotages.
+  A new case shuts the terminal's node first (`chmod 000 "$(tty)"`, as after su;
+  macOS only, Linux's /dev/tty stands in), its premise checking the mode: there
+  fl-4 is red again, the manager spinning 91 s at a full CPU (`r47fix/run3.out`).
+  The leg's own docstring had still said the file case writes plainly.
+
+**Committed `6c51bc8`** (2026-11-13T22:07:45Z, measured), equal to the verified
+tree. CI run 37 (43516739224) and probe 11 (43517158776; its workflow now
+generated from the batch, `r47fix/gen-probe11.py`, 13 sabotages incl. unit and
+spawn.rs ones) running; round 47 out (Opus 5.5 max, same family:
+`scratch-keep/r47-brief.md`).
+
+Open, owned: T3.22, T0.87, T0.88; the sanitizer jobs' known reds (T1.1); the
+manager not clippy-clean (`volmap.rs:560`); the probe branch on the remote;
+the macOS limit with standard input not a terminal (T0.78).
+
 ## 2026-11-13, evening: which exit waits for its terminal, measured; a held end that dropped others' output; the attached screen's mask; round 46 read, its fixes in the tree
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`); `888192e` is still the
