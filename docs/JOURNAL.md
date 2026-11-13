@@ -22,6 +22,17 @@ needed the operator.
 
 
 ---
+## 2026-11-13 (corona, 21:55Z-): vote 118 answered and built; the record I recommended could not do the job
+
+Resumed from a self-compaction at 386k. The operator answered vote 118 with the recommended option: a private image's pages are charged to the space that created the mapping, through the Burrow charge record, and refunded at the final drop.
+
+**The existing charge record could not carry it, so the code does not use it.** The memo named the record from burrow.c (`charge_as_id` + `charge_pages`, claimed by the drop that frees the region). Reading the drop paths showed two places it fails. First, a fork's child shares the Burrow, and under the vote its mints charge the parent, but the record names the parent by id and nothing turns an id back into a space. Second, the last mapping may be the child's, and a claim keyed on the parent's id would match nothing, so the parent's budget would stay charged for the rest of its life. A pinned AddrSpace pointer would solve both, but a kernel pin keeps a dead space's page tables alive (addrspace.c's pins retain "the descriptor and page tables"), and survivors could chain those across generations. What landed instead: the Burrow keeps a payer pointer under one global leaf lock, the payer keeps a list of the Burrows it pays for, and `addrspace_destroy` unlinks them after its drain. The pointer never outlives the descriptor, and nothing is pinned.
+
+**The leaf rule took the longest.** The vote says the payer's own leaves are not charged again. Deciding "is this space the payer?" at uninstall time breaks once the payer changes: a survivor's leaves were charged while it was a holder, and after it becomes the payer its uninstall would refund nothing. So the decision lives on the mapping (`VMA_FLAG_FILE_PAYER`), set only on a fresh mapping or by an adoption that first uninstalls and refunds that space's leaves. I wrote the derivation into `vma_insert_in` first, then saw it would also flag a split piece whose leaves had been charged, and moved it to the two places a mapping is born.
+
+**Scripture first (5ba873241), then the code (a47262f24), both on corona/procs, unbuilt.** The I-32 row now states the residue a dead payer leaves until a survivor mints: bounded per survivor by the private images it maps, and across generations by the pool. That is the aggregate-quota seam the row already named. Every changed file compiles clean to an object under -Werror. The AddrSpace drift alarm fired (104 bytes, from padding where I had put the pointer), and the field moved to the tail: 96. Five tests. My own pass found that all five take the cluster path, so the single fill's charge has no witness yet, and that the clamp test faults at an aligned slot, where restarting the window changes nothing. Both are owed with round 34's fixes. Audit round 34 (Opus on Opus) is reading 55a67c32f, a98801411 and both vote-118 commits. Eleven vote-118 mutants are drafted in work/nov03-mm1/procs6-mutants.py. A mutant that drops the lapse would be a use-after-free in the guest, so the lapse has a test assertion and no mutant.
+
+---
 ## 2026-11-13 (corona, 18:44Z-21:12Z): my gate misread itself three ways; a re-run; procs-land reaches main; one mmap lookup
 
 Resumed from a self-compaction with q-procs5 running on corona/procs-land b272c3c54.
