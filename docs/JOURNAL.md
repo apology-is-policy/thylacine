@@ -22,6 +22,100 @@ needed the operator.
 
 
 ---
+## 2026-11-13, early afternoon: my own regression, driven; the terminal the screen asks of; a give-back that waited on a terminal reading nothing; round 44 closed, round 45 out
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`). One new commit in the
+private clone, pushed to the side branch: `327d6e9`, round 44's fixes.
+`ci/tidy` = `327d6e9`. Opus 5.5 wrote it, and round 45 reviews it on Opus 5.5
+at max effort (same family; the brief asks it to re-derive every claim).
+
+**Round 44: 0 P0, 0 P1, 1 P2, 2 P3** (`scratch-keep/r44-report.md`).
+
+**The P2 was mine, in `2585a02`.** There I gave the terminal's mode set up at an
+interrupt whenever a stop was asked, whatever `front` said. The premise was that
+in front no SIGTTOU interrupts a set. That is true of where the stop is taken,
+and false of where its interrupt comes back: after `fg`, in front. The reviewer
+read it in code; I drove it first, as a new case of the screen-behind leg:
+- a sealed start stopped behind at the give-back;
+- `SIGINT` with no continue;
+- then `fg`.
+
+On `2585a02` the manager ended rc 1 with the terminal left in the hold's mode:
+ECHO off, ICANON on (`r45fix/red.out`). The set test's new third arm (in front, a
+stop waiting, one interrupt, then done) failed with the same reading.
+
+The give-up had been my answer to round 43's F4: run_ui asked `front` of the
+first standard descriptor that was a terminal, while crossterm sets standard
+input or else `/dev/tty`. The fix closes that at its cause instead. The
+interrupt's arm is empty again, as in `bd2804c`. The screen asks of the terminal
+crossterm sets, which I read in crossterm 0.28.1's `tty_fd()`: standard input
+once `OwnInput` has made it the screen's own, else `/dev/tty`, opened and held.
+
+Driven both ways:
+- a manager started behind with all three standard descriptors on `/dev/null`
+  and asked to stop ends;
+- with the old choice put back and the interrupt's give-up gone, it spins:
+  running, 30 s of CPU in 30 s (`r45fix/green.out`, `sab-desc.log`). That spin
+  was round 43's F4, until then only read.
+
+**The first P3 was pre-existing, and I fixed it rather than enqueue it.** On
+macOS a mode set with TCSAFLUSH waits for the terminal to read what is queued.
+A new leg reads nothing from the passphrase's Enter on, so the line the prompt
+ends with sits unread when the start gives the terminal back. On the old code the
+manager never ended, and its daemons were still serving 19 s after the TERM
+(`r45fix/red-f3.out`).
+
+That location was a hypothesis until measured. My first sampler waited on
+process names that never matched, and sampled a manager that had already gone.
+The second, timed from the manager's start, caught it: 800 of 800 samples of the
+main thread in `EchoHeld::give_back`, in `tcsetattr`, asleep
+(`r45fix/sample-tcsaflush.txt`).
+
+The fix applies to all six sets of the prompt and the echo hold (the give-back,
+the drop, both handlers, the prompt's restore, the prompt's hold). Each now sets
+the mode at once and then drops what was typed: TCSANOW, then
+`tcflush(TCIFLUSH)`. Both stop the job behind exactly as the one set did. The leg
+now ends 143 in 10 s, by the rule for a terminal that takes nothing
+(`r45fix/green-f3.out`). A Linux pty does not wait in TCSAFLUSH, so the leg is a
+witness on macOS only.
+
+**The second P3 was texts**, now fixed:
+- the storm's whole-millisecond claim, now with probe 8's macOS ASan figures:
+  1.1 to 6.1 s, six runs of nine inside the old three-second bound;
+- the look's own reason (a try behind stops the job's whole process group);
+- T0.85's sentences, its sabotage list and its Fixed cell;
+- SPECIFICATION's set sentence;
+- the client reference's tag paragraph, which claimed a refusal no code makes;
+- w-17, which was red only because of this Mac's sleep, now runs one signal each
+  50 ms, slower than the tick.
+
+**The batch, now 293 entries.**
+- New:
+  - fl-22 and fl-23: the give-up put back, red at the leg and at the unit arm.
+  - fl-24: the old descriptor, red as a spin.
+  - dr-1: the drain put back, red at the new leg.
+- f3a17 (the set's look out) is red again.
+- Dropped: fl-21 and f3a17b, which tested the give-up that is gone.
+
+My first dry run caught three entries anchored on the old TCSAFLUSH text, which
+no longer applied. Re-pointed, 293 of 293 apply (`r45fix/dry-5.out`).
+
+**Verification of `327d6e9`** (`r45fix/chain-5.out`, `sab-9-summary.txt`):
+- Sabotages: 58 run: every entry on `passphrase.rs`, the screen's job-control
+  entries on `tui.rs`, and the storm's.
+  - 55 red.
+  - 3 green, each as explained in earlier rounds: r22-2a (Linux only), r20-1f
+    (macOS's kqueue) and r19-1b (nothing written behind).
+- Suites: cargo 192, 2 and 36; ctest 83 of 83; the leg suite 397 ok (390 plus
+  the seven new checks); stop_with_clients 26 ok.
+- clippy as before: the one deny-level error in a test at `volmap.rs:560`, and
+  no warning on a changed line.
+
+**Running:** CI run 35 (43447579959) on `327d6e9`, and round 45
+(`scratch-keep/r45-brief.md`, scope `2585a02..327d6e9`).
+
+**The operator's decisions this stretch:** none.
+
 ## 2026-11-13, midday: a premise a busy runner could not meet, then one the call proves; a set that holds what a line holds; round 43 closed, round 44 out
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`). Two new commits in the
