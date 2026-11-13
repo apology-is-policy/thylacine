@@ -22,6 +22,94 @@ needed the operator.
 
 
 ---
+## 2026-11-13, late morning: a count floored to milliseconds; a set's stop that did not ask; round 42 closed, round 43 out
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`). One new commit in the
+private clone, pushed to the side branch: `bd2804c` (round 42's six fixes, all
+texts); `ci/tidy` = `bd2804c`. Written 2026-11-13T10:50Z. Fable 5.2 is out of
+credits (the operator's yip broadcast at 08:45Z), so the last entry's line that
+fixes from here on go to Fable is superseded: this commit was written by Opus
+5.5, and round 43 reviews it on Opus 5.5 at max effort. That is a same-family
+round. Its brief says that context independence is what it brings, and asks it
+to re-derive every claim rather than agree with constructions it would also
+have written.
+
+**CI run 31 (43394456973, `c7c9dca`) matched the baseline, and both Manager
+jobs were green.** On Linux the stuck-start leg gave 70.2 s in all three cases.
+Probe 5 (43394846230) matched its predictions in every job
+(`scratch-keep/ci/probe5-read.txt`):
+- The old count's measurement gave 291, 251 and 211 ms on Linux, against 391,
+  351 and 311 ms with the fix.
+- The stuck start ran twelve times on the tip: 70.112 to 70.242 s.
+- With the old count it gave 70.076 to 70.136 s, about a tick lower but not
+  below 70 in those twelve. The leg-level red of run 30 was not reproduced
+  there. The mechanism is shown at the client, not at the leg.
+
+**Round 42: 0 P0, 0 P1, 1 P2, 5 P3** (`scratch-keep/r42-report.md`).
+- **The P2 was the sabotage accounting.** With a line's stop now asking:
+  - the sabotage that takes out the end's early look is green, the stop backing
+    it;
+  - the two that take a loop's asking out make the manager spin (state R, 99 %
+    of a CPU, `r42fix/spin-ps-1.log`) instead of stopping it a second time.
+  The batch had already been amended while the round ran. A combined sabotage
+  (the early look and the stop's asking both out) is red. The plan's list and
+  two comments still described the old behaviour; they are fixed in `bd2804c`.
+- **The P3s:**
+  - The client floored each wait to whole milliseconds, so a storm of signals
+    that cut every wait under a millisecond was never given up. Last entry's
+    "exact by construction" was a floor, exact only from below. It now sums
+    nanoseconds.
+  - The terminal's set from behind had a stop of its own that did not ask. It
+    now uses the one stop, which asks, and the set's loop ORs the manager's own
+    flag in.
+  - Five texts were inaccurate.
+  - A control's message called a product failure "proves nothing".
+  - One clippy hit.
+
+**Wrong turns, caught:**
+- **The storm test's first red was for the wrong reason.** A storm of 10 s
+  outlasted the test daemon's 8 s life (`FAKE_HARD_MS`). On the old code the
+  call ended with EPIPE at 8.0 s, not ETIMEDOUT (`r43fix/red-1.out`). Shortened
+  to 6 s, the old code is given up 6310 to 6313 ms on, once the storm has ended,
+  and is red at the assertion the test names. The fix gives up at 300 to 301 ms
+  (`red-2.out`).
+- **The fix plan's re-anchor list missed one batch entry.** f3a17 takes the
+  set's check out whole. The dry run said "DID NOT APPLY", and it is
+  re-anchored and run.
+- **One comment I wrote was false.** It said every interrupt of the terminal
+  writer's write is the line's stop, but the screen's draws use the same
+  writer. It now says "under a line's guard".
+- **Two shell slips.**
+  - A zsh loop variable named `path` emptied PATH. The step failed at once and
+    was redone.
+  - A CI waiter was started detached, so its end would have notified nothing.
+    It was killed and started again as a tracked job.
+
+**Verified on macOS** (`scratch-keep/r43fix/chain-3.out`):
+- cargo 191 / 2 / 36; the C suites 83 of 83; the keys suite 390 ok;
+  `stop_with_clients.py` 26 ok.
+- The stuck start: 70.4, 70.3 and 70.3 s. A line stopped behind: 0.1, 0.1 and
+  0.2 s.
+- 22 sabotages: each red at its own message, the one that should be green
+  green, and the spins named as spins ("running all the while, 90 s of CPU in
+  91 s").
+- All 286 batch entries apply.
+- clippy: nothing on an added line. The crate's one clippy error, a deny-level
+  approximation of pi in a test at `volmap.rs:560`, predates this range; it
+  belongs to the owned item that the manager is not clippy-clean.
+
+**In flight at this writing:**
+- CI run 32 (43411437377, `bd2804c`).
+- Probe 6 (43411691736, `ci/probe-line-in-flight` at `8dd33c3`): Linux runs
+  the new set test and the storm test, a floored count that must be red, and
+  the line leg with each check taken out.
+- Round 43.
+
+Still open and owned: plan rows T3.22, T0.87, T0.88; the sanitizer jobs'
+baseline reds; the manager is not clippy-clean. The probe branch stays on the
+remote until the operator says it may go.
+
+---
 ## 2026-11-13, mid-morning: a limit a tick short that only Linux showed; a line's stop that asks first; round 41 closed, round 42 out
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`). One new commit in the
