@@ -22,6 +22,55 @@ needed the operator.
 
 
 ---
+## 2026-11-13, evening: which exit waits for its terminal, measured; a held end that dropped others' output; the attached screen's mask; round 46 read, its fixes in the tree
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`); `888192e` is still the
+side branch's tip. Round 46's fixes are applied in the private clone's working
+tree, not committed yet: `scratch-keep/r47fix/apply-r47.py`,
+`apply-texts-r47.py` and `apply-r47b.py`, in that order from `888192e`.
+
+**CI run 36 (43478170746, `888192e`) matched the baseline exactly**
+(`ci/run36-read.txt`; manager 193 / 2 / 36). **Probe 10 (43478997462)**: the
+tip passes on Linux, and all five sabotages are red there, the watcher's copy
+among them (`ci/probe10-read.txt`).
+
+**r20-1de, the witness that had stopped turning red, is closed.** First
+measured: with the screen write's stop request out too it is red twice, so
+the write backed the draw's look. Then round 46 pointed out the real gap: the
+mid-pass case looked for a frame drawn from behind only before its HUP, and
+the frame that sabotage lets out comes after it. The case now looks after the
+HUP too, and r20-1de alone is red again on macOS (`r47fix/sab-12-summary.txt`).
+
+**Round 46: 0 P0, 0 P1, 0 P2, 6 P3** (`scratch-keep/r46-report.md`).
+- F1: a headless manager run as a shell's job, its terminal held, dropped the
+  terminal's whole queue at its end, other programs' output with it. Before
+  choosing the rule I measured which exits macOS holds until a full pty drains
+  (`r47fix/exp47/drain.py`): the controlling process's exit is held until the
+  master is read, even with the slave open elsewhere; a process of its session
+  is reaped in 0.10 s; a last close in about a second. So the drop is made only
+  on a terminal the manager controls. My own earlier doc and leg comment said
+  "the terminal's last close": wrong, corrected. Red before: 0 of 1024 bytes
+  kept.
+- F2: headless with standard output a file, the manager's lines were blocking
+  writes, and a held terminal kept a TERM from ever ending it (daemons still
+  serving 19 s after). The lines now go through an open of standard error's
+  own terminal.
+- F6, older than this arc: the screen attached to a running slate kept the
+  mask its parent left, so a TERM was never seen and a resize never drawn. It
+  unblocks what it handles now.
+- F3-F5: texts, sw-4 made a pair, the TSTP case's record, the hangup leg's
+  cleanup, four new sabotages (all red, sab-12).
+- Self-found while writing round 47's brief: my F2 open gave its terminal up
+  by the screen's flag, so a line given up on another terminal than the
+  screen's would have abandoned the healthy screen. It has a flag of its own
+  now, chosen with the open by a unit-tested helper, and the held end drops
+  only the opens that gave up. I stopped the verification chain to make that
+  change, five sabotages in; the tree was checked against the saved diff
+  before going on.
+
+Next: the batch entries for that change, the texts, the whole chain again,
+the commit, CI and a Linux probe, then round 47.
+
 ## 2026-11-13, late afternoon: a stop at fg that the screen ignored; two headless stops the new legs found; round 45 closed, round 46 out
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`). One new commit in the
