@@ -62,7 +62,16 @@ The lesson recurred from 11-12 and is in memory: compile each mutant (cargo chec
 
 **Votes 112 and 113.** The operator chose Linux's model for mapping: opt-in per Dev, as `may_back_exec` already is. Only dev9p and devramfs set `may_back_mapping`, and `dev_register` refuses exec without it. The cut lines now say "than the table holds". c34cfb1ef. My draft commit message claimed that a Dev without `stat_native` had been mapped by reading it. The core refuses an unknown size with EIO (#194), so I removed the claim before committing. Also enqueued: read, write and lseek on a shared file are not atomic with respect to each other (POSIX 2.9.7).
 
-Running: audit round 31 on c34cfb1ef.
+**Round 31 (0/0/1/4) and votes 114, 115.** The P2 broke vote 113's premise, which I had written: "dev9p files are versioned content". dev9p is the client of every userspace 9P server. netd's `/net/tcp/clone` takes one of 16 box-wide connection slots that only the last clunk frees (usr/netd/src/server.rs:4-9, 58-78), and `/net/summary` is re-rendered per read under `qid.version` 0 (:5937-5941). So 16 mappings, held by the Image cache past every close, exhausted netd for every Proc. The reviewer offered two cures, and I found a third already in the tree: the Larder's L1e latch (`p9_client.cacheable`, dev9p.c:1341-1349) already decides, per session, which servers are proven content servers. That is the same question, decided for page caching. I took the choice to the operator, because it changes what a mapping of a netd file answers.
+- **Vote 114, "private maps if unproven":** `Dev.content_versioned` is asked before the cache search. A file that answers no gets its own Burrow, held as long as the mapping, as Linux holds `vm_file`.
+- **Vote 115, "/dev/zero as Linux":** the phenotype rewrites a /dev/zero descriptor into the anonymous call. A shared map still declines, because the phenotype has no shared anonymous memory (VIVARIUM 6.21).
+- The reviewer's narrower cure, non-exec only, would not have held. A native namespace mounts /net without MNOEXEC, and a PROT_EXEC mmap walks no X bit, so an exec map of a netd file reached the cache too.
+- The P3s: the dead QTAPPEND refusal now fires; five stale "one read holds" sentences, plus three dossiers the report missed (a census over "read of ... holds" found them); the ARCH 6.5 floor.
+- One mutant was mine to fix before any lease. MRV first deleted devramfs's slot line, which left the function unused and failed `-Werror`. It now makes the function answer false. That is the 11-12 lesson again: compile every mutant first.
+- Enqueued (OPEN-BUGS 15:40Z): a mapping of a write-only fd answers EBADF where Linux answers EACCES.
+- a168198b2 on corona/procs, merged to procs-land at 1e39bd662. 15 procs5 mutants plus M2 and LB1 were applied, compiled and restored there.
+
+Running: audit round 32 on a168198b2.
 
 
 **The landing.** Fleet4, the whole interactive fleet at the landing tip
