@@ -22,6 +22,84 @@ needed the operator.
 
 
 ---
+## 2026-11-13 (corona, 01:07Z-02:20Z): two audit rounds on corona/procs, each with one P2 -- the gate I had already reworked once, and a claim of mine about the kstack walk that was false
+
+**What ran.** Round 22 (holotype-reviewer, Opus 5.5 at start and end, read-only, on
+4d414178b) came back 0 P0, 0 P1, 1 P2, 8 P3. Its fixes are corona/procs 1aba0e883. Round 23
+(same reviewer setup, on 4d414178b..1aba0e883: my four follow-ups and round 22's fixes) came
+back 0/0/1/6; its fixes are e513aa96a. Both commits are WIP unbuilt. The third proof run
+(work/nov03-mm1/procs3/q.log, the mac held from 01:28Z) is proving 1aba0e883 and at 02:19Z
+had every tip leg green and every mutant leg so far red as predicted, no unpredicted line:
+clippy 0 errors and libthyla-rs's twelve host tests; the default suite 2457/2457; on the ci
+image ps-many (all four legs, the last two for the first time in a guest), cpu-gate, prowl,
+ls-session-account, ls-imperium, viv-run and r5f9-ash; on the session image ls-gfx-session
+with the tour's count; then PT (the tour lists nothing) red, and KS1, KS2, KS3 each one test
+red. KS4, the ps-many, diorama and host legs were still to come when this was written.
+
+**Round 22's P2 was the leg I had reworked the night before, and the reviewer's reading was
+wider than my rework.** I had made ps-many's second leg accept the end of a later rendering's
+cut line after the first, because that is what the first boot printed. The reviewer, reading
+the tip from before that rework, named two more ways a correct kernel fails it: any console
+line landing between cat's last byte and the marker, and a later rendering whose tail holds a
+row. My rework failed both. The leg went through two more shapes in this stretch. After
+round 22: a whole row then the whole cut line; after it fail only on a row no cut line
+follows, or a row followed by part of a cut line. After round 23, which found that I called a
+later rendering's row tail "another program's line" and did not count it: the first table
+must be one rendering (header, whole rows, cut line, nothing between, no pid twice), every
+byte after it is counted by kind, and the scenario's header says the one thing cat cannot
+show -- a first rendering without its cut line when the second rendering supplies exactly
+that line, the same bytes. The kernel test holds every size to that. The scripted guest
+(work/nov03-mm1/fake-psmany, printing the first boot's real table) grew from 9 fault rows to
+18; the scenario before each rework misses 13 of them.
+
+**Round 23's P2 was a sentence of mine that was false.** a65d547ce let /ctl/kstack's walk go
+on past the first row that did not fit, so its peak covers every Proc, and I wrote that the
+scan budget bounds that walk and that "the buffer never was this walk's bound" -- in the
+code, the trigger row and the dossier, and I had flagged it for the next reviewer as a
+judgement to check. The reviewer checked: a scan is charged by the word, and a Proc that has
+reaped every thread has a recorded peak and nothing to scan (kernel/proc.c
+proc_kstack_peak, kernel/thread.c thread_reap_dead). Before my change such a Proc took a row,
+and the buffer ended the walk at about 120 of them. After it, a farm of zombies, which any
+program may leave behind, was walked whole under the Proc-table lock with IRQs masked whenever
+a hostowner read the file. The fix prices the visit: every Proc pays 128 words of the same
+budget before it is looked at, so one read visits at most 1024 Procs and a spent budget ends
+the walk and says the peak is a lower bound. The new kernel test builds the farm.
+
+**Three wrong turns, each caught by a control.** (1) A rig false alarm: after anchoring the
+leg on the table's header, 13 of 18 scripted rows failed the same way. Plain Tcl matched the
+pattern on the same bytes; the rig's stub lacked lib.exp's `match_max 200000`, so the header
+had left expect's default 2000-byte buffer. "Everything failed the same way" was the check,
+not the scenario. (2) A mispredicted mutant: with no room reserved for the budget line I
+predicted "the line is missing"; the native harness showed the first failure is a torn end
+(at sizes where the cut and budget lines fit and the peak line does not). The prediction had
+looked at one buffer size. (3) An unquoted heredoc ran a backticked phrase from my closed
+list as a command (it printed expect's usage and nothing else) and ate the phrase from the
+file; repaired.
+
+**What turned up that nobody had asked about.** `/proc/<pid>/ns` prints a mount point's path
+raw, on main too (kernel/territory.c:936): a directory named with a newline adds lines to
+its namespace's listing as others read it. Not fixed -- it changes a parsed file -- and
+researched for the vote: 9front's kernel quotes every ns path with %q, Linux octal-escapes.
+And a suspicion, not a measurement: /ctl/kstack's scan budget is 131072 words and a thread
+costs about 1750, so about 75 threads spend it, while no program or scenario reads the file
+in a guest. If a normal logged-in system spends it, the file says "lower bound" on every
+read. It is in OPEN-BUGS with the measurement to take first.
+
+**What "fixed" covers.** 1aba0e883 is being proven by the run above. e513aa96a has not been
+compiled or booted: its kernel files pass a syntax check with the build's flags, the real
+format_kstack and both kstack tests run natively green at four system sizes and red under
+eight mutants, and it needs its own short run. Its kernel lines (the visit charge, the
+budget-taking renderer, an early loop exit) were read by no reviewer: round 23 was not a
+dirty close (one P2), so no round 24 is owed by the rule, and the landing note must say so.
+Diorama's listing no longer walks each pid's chain; what is left there is recorded, not
+closed: a container can time which host pids younger than its runner are alive.
+
+**For the operator.** Three items joined the vote batch (design_vote_batch_1111.md 15-17):
+the form a text file gives a path with a space or newline; ratify /ctl/kstack's cut line
+and its walk past the cut; and the rendered-file fork now has guest evidence that on a cut
+/ctl/procs the splice is the common case. Main has not moved; the landing still waits on
+the route vote.
+
 ## 2026-11-12/13 (corona, 23:20Z-01:06Z): corona/procs builds and its kernel witnesses go red as predicted; its first live boot fails on the scenario's own reader, and two things nobody had asked about turn up while the audit reads
 
 **What ran.** corona/procs merged with the landing tip (4d414178b = ji-fix 802b53bc3 merged
