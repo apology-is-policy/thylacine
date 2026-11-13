@@ -22,6 +22,75 @@ needed the operator.
 
 
 ---
+## 2026-11-13, morning: a guard of mine that held off Ctrl-C; the Linux red-first read; round 40 closed, round 41 out
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`). Round 40's fixes are
+committed in the private clone and pushed to the side branch: `74b63f6` (code,
+tests, texts) and `2011674` (the plan row names the commit); `ci/tidy` =
+`2011674`. Written 2026-11-13T06:25Z.
+
+**The two results the last entry waited for, both as predicted.** The local
+run on the uncommitted tree (`scratch-keep/r40fix/verify-3.sh`): cargo 189 / 2
+/ 36, C suites 83 of 83, the leg suite 390 ok, `stop_with_clients.py` 26 ok
+and no traceback, ten sabotages red each at its own pattern and the one that
+cannot be red on macOS green. The job shell's report made half a second late
+fails the old staging's premise and passes the new one, so the race the
+review named is reproduced, not only read. CI probe 2 (run 43371596912, the
+branch `ci/probe-line-in-flight`, `scratch-keep/ci/probe2-read.txt`): on Linux
+the leg's three shapes pass on the tree as it is; with the asking out the base
+and the sealed shape are red; with the interrupt out all three; with the new
+arm out ONLY the sealed shape, three daemons running, which is the red-first
+of the review's finding about a sealed volume's start; with the plain loop's
+asking out only the plain shape. And the reading behind "the other signals
+wait" is a measurement now: of 20000 writes stopped for the terminal, with a
+second signal whose handler restarts sent as fast as it could be, the Linux
+kernel made 97606 and 25357 again in two runs, and none with that signal
+blocked for the write (none either way on macOS).
+
+**A wrong turn of mine, caught by reading my own fix while the runs ran.** To
+keep a restarting handler from being taken with the stop, I had blocked EVERY
+signal for the length of a line's write. `main.rs` says every subcommand's
+last error through that writer. So an interrupt nobody catches, Ctrl-C or a
+TERM at its default action, could no longer end a `stratum` stuck in that
+line (a full pipe, a terminal that takes nothing): it waited for the write.
+No test saw it and the review had asked for less (the four stop signals). The
+tell was the one in my own notes: a fix that argues for its own generality.
+Only a handler can decide whether a write is made again, so only signals
+that have a handler wait now (`scratch-keep/r40fix/apply8.py`); the unit test
+holds a handled signal to wait and one at its default action, one ignored
+and the faults not to; two more sabotages (a default action waits too: red;
+the faults wait: red, which also shows the test's look at SIGSEGV is not
+vacuous). Re-verified on macOS (`verify-4.sh`: 189 / 2 / 36, 390 ok, eight
+sabotages as wanted). NOT yet on Linux: CI run 29 (43378032097) and probe 3
+(43378169003, the new tip under the probe workflow) are in flight.
+
+**What "fixed" covers, exactly.** A manager stopped behind its shell at a
+line of its own ends when it is killed and continued: base, plain write and
+sealed start, on macOS and (the tree before the narrowing) on Linux. What
+stays, said in the plan and the specification: a stop asked in the instant
+between a line's look and its write still finds the manager stopped at that
+line, because the shell saw a running job and sent no continue; the next
+continue ends it. That is read, not driven, and I think it inherent to
+stopping for output unless asked.
+
+**Smaller things.** The specification's test counts were stale and are
+measured now: 83 suites and 2,565 legs in C (the rule: `stm_add_test(` calls
+and lines starting `STM_TEST(`, checked against the commit where the old
+figures were last verified), 36 and 189 in Rust. The manager is not
+clippy-clean (47 style lints, one deny lint on a test's `3.14`; none on a
+line this change touched; nothing gates it): written down as owned, not fixed.
+The batch has 269 entries; all 269 apply to the tip.
+
+**Open, not fixed:** plan rows T3.22, T0.87, T0.88; the sanitizer baseline
+reds; headless lines that wait on a terminal that takes nothing; aux's note
+about a Lictor test lever (read, not run). The probe branch stays on the
+remote until the operator says it may go.
+
+**Decisions the operator made:** none new. **Next:** read run 29, probe 3 and
+round 41; if the round is clean, the Mac lease for the batch's main part and
+the Thylacine gate, CI and a probe on the final tip, then Stratum's `main`.
+
+---
 ## 2026-11-13, early morning: half of a fix that only Linux needs; a leg in which no client left; round 40
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`); `ci/tidy` and the
