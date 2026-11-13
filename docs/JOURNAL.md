@@ -22,6 +22,65 @@ needed the operator.
 
 
 ---
+## 2026-11-13 (corona, 10:14Z-11:35Z): the async landing reaches main; votes 99 and 97 written and audited while the fleet ran
+
+**The landing.** Fleet4, the whole interactive fleet at the landing tip
+7da0341f4, ran 08:16Z-11:24Z and came back with fleet3's accounting line
+for line (work/nov03-mm1/fleet4/q.log:109-113): 118 of 124 scenarios passed
+in some half, none failed and passed nowhere, the same six ran nowhere, and
+none needed a second attempt. The six F-half FAILs are the six session-image
+SAK scenarios, classified IMAGE, each passing in the S half. Per vote 95:
+ji-next fast-forwarded to 7da0341f4, main fast-forwarded in its own worktree,
+pushed to GitHub (26f738f5a..7da0341f4, ls-remote confirms). Codeberg
+refused: no credentials over https; it stays behind at a0128885b, which the
+standing rule reports and does not count as a failure. Then the two small
+follow-ups, also on main: the README's first dated "Latest" entry (bbbf9fbf2,
+the operator's request, written as the finished facility at the operator's
+word) and corona/wake-expired merged (ccfb5c3ca; it shares no file with the
+landing range; check-invariants OK, thyla-wake suite ok=65 bad=0 from a
+registered checkout). main = ccfb5c3ca on GitHub. Aux was told on call 0312;
+the mac went to aux at 11:25Z.
+
+**The README draft had one mechanism wrong.** My first diagram showed the
+timeout as a completion from the ring. The dossiers say the client keeps the
+deadline (sub-libhalcyon interaction_client: "a stopped server costs a
+deadline"); the kernel does not time the request out. The committed diagram
+has the client's deadline. "64 reads in flight" became "arrives as 64 reads":
+the dossier counts records, not concurrency.
+
+**Votes 99 and 97, written while the fleet held the cores.** Vote 99: /ctl/procs
+answers end of file past offset 0 and renders into the caller's buffer
+(corona/procs 1a3a60451). Both of ps-many's boots before it printed 7 bytes of
+a second rendering after the cut line (procs3, procs4). Vote 97: /proc/<pid>/ns
+writes space, tab, newline and backslash as octal escapes; the readers
+unescape (ca3c8e8dd, first on its own branch, since folded into corona/procs).
+A name holding a newline could forge a whole mount line before it; this
+closes round 22's F8. Nothing compiled under cargo (the fleet held the mac):
+clang -fsyntax-only on the C, the Rust decoders and their tests standalone,
+and a scripted guest for ps-many leg 2, which the old leg fails to tell apart
+(it passes the three second-rendering faults).
+
+**Round 28 (Opus 5.5 at max, same-family): 0/0/1/8.** The P2 is a decision,
+not a defect I can fix alone: the small-read corner I added (ERANGE below 145
+bytes) breaks `hexdump` (16-byte reads) and Rust std's `read_to_string` (a
+32-byte first probe), and the reviewer's framing undersold it: under ANY
+end-of-file-past-0 rule such a reader holds no more than its first read. My
+dossier sentence "no first-party program opens the file" was a search for
+the hardcoded path, which cannot find a tool a user points at it. The
+question goes to the operator (OPEN-BUGS 11:16Z) with ERANGE-vs-EINVAL and
+whether a carriage return joins the escape set. The eight P3s are fixed in
+45481d5e5 (unbuilt). One was mine in the plainest way: a dossier edit that
+computed two offsets, made an earlier replacement, then sliced with the stale
+offsets, cutting a sentence and stranding a fragment. Another: one invalid
+UTF-8 name blanked every reader's whole mount list, because each decoded the
+file at once with from_utf8; they now decode lossily and split on newlines.
+The round's prompt called it "round 24", which was already the lever gate.
+
+**Open after this run.** corona/restore 022cbbe52 (round 27, unbuilt): cargo
+check, test-rust and the restore gate under a lease. corona/procs 45481d5e5:
+the operator's ruling on round 28 F1/F2, then build, gate, land. npxf rebuild.
+The two round 27 witnesses owed on a virgl host (OPEN-BUGS 10:11Z).
+
 ## 2026-11-13 (corona, 08:37Z-10:13Z): the restore refined twice by its own tests and once by round 27; yip installed under a running fleet; the stop hook retired
 
 **The model changed under the run.** The operator moved this session to Opus 5.5 at 08:37Z and announced at 08:45Z that Fable is out of credits, so audit round 27 was Opus reviewing Opus: a same-family round, prompted to re-derive every claim (memory `feedback_reviewer_model.md`).
