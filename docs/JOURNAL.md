@@ -121,6 +121,21 @@ blind key is not pressed on a refused boot).
 directory): a cursor walk that drops the table lock between bounded windows, so the peak
 covers every thread and the oldest Procs keep their rows. Not voted, not started.
 
+**Addendum, 07:10Z: gate2 and round 26 are in.** `gate2` (06:33Z-07:07Z, at 8fc137bdc,
+`gate2/q.log`): 43 predictions held and one missed. Held: the host tests, both production
+shapes, check-production; the lever scenarios as before; the undeclared ask now also reads
+Lictor's own line once per lever; and the restore lever both ways by its line -- a
+compositor that disables twice and arms after every bind gets no
+`seat failed: normal scanout restoration` on this tree and exactly one on the old check.
+Missed: I predicted the scenario would fail on the old check, and it passed
+(`gate2/R2-ls-graphical-sak.full.log:5191-5209`: the empty episode ends, the seat fails at
+its restore, the kernel closes it, FAILED restores, and the next episode confers). Round 25's
+F5 had said exactly that an hour before the run. So ls-graphical-sak does not notice a
+trusted episode whose restore failed; that is enqueued as a gate weakness. Round 26 read the
+two-constant change sound and found five more sentences, one of them the rule I had
+restated: it forbade a stall the takeover is built to accept. 519c4cd10 states outcomes
+instead. The landing tip is 519c4cd10; the whole fleet has not run on it.
+
 **Decisions.** Mine, under the standing grant: gate the levers before the landing rather
 than after (aux offered both); one word per lever; the self-test lever scoped rather than
 gated, since tapestryd sends it on every boot with a GL device. The operator's, not yet
