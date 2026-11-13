@@ -22,6 +22,72 @@ needed the operator.
 
 
 ---
+## 2026-11-13, late afternoon: a stop at fg that the screen ignored; two headless stops the new legs found; round 45 closed, round 46 out
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`). One new commit in the
+private clone, pushed to the side branch: `888192e`, round 45's fixes.
+Opus 5.5 wrote it, and round 46 reviews it on Opus 5.5 at max effort (same
+family; the brief asks it to re-derive every claim).
+
+**CI run 35 (43447579959, `327d6e9`) matched the baseline exactly**
+(`ci/run35-read.txt`).
+
+**Round 45: 0 P0, 0 P1, 0 P2, 4 P3** (`scratch-keep/r45-report.md`). All four
+are fixed here.
+- F1 was my own regression from `327d6e9`. Started behind, sent a stop request
+  with no continue (`kill -INT %1`), then brought back by `fg`, the screen's
+  first set is now made in front. The screen flashed up and down, and the
+  manager ended 0 without a word; the plan and the specification promise 1 and
+  "asked to stop before the screen". A new case was red on `327d6e9`'s binary
+  first (`r46fix/red.out`: rc 0, no words, the alternate screen switched on
+  after the `fg`). run_ui now looks once the set is made.
+- F2 is Linux only and older than this arc. With no standard descriptor a
+  terminal (GNU nohup's way), nothing watched the terminal the screen reads. A
+  hangup with HUP ignored would leave crossterm's read loop spinning, a TERM
+  never looked at, the daemons serving. The watcher now holds a copy of that
+  terminal. Its witness can only be red on Linux: probe 9.
+- F3 was texts, and F4 was missing witnesses: a closed standard input, and the
+  drain fix at each of its sites rather than one.
+
+**Measured on the way** (scratchpad `exp45`):
+- On macOS the screen cannot come up where standard input is not a terminal.
+  crossterm reads /dev/tty there, which kqueue cannot watch, and the manager
+  ends at once with 1. It fails clean; recorded in T0.78 and enqueued.
+- FIONREAD on a macOS pty master always reads 0, so a test cannot wait for the
+  screen's first draw that way.
+
+**The wrong prediction, and what it found.** I expected every one of the new
+unread-terminal cases to be green on `327d6e9`, since its sets no longer wait.
+The headless one was red: 15 s after a TERM one daemon still ran. I sampled it
+(scratchpad `exp46/b1.txt`). The manager had taken the TERM and stopped slate
+and stratumd. host-fs sat in `fwrite` to the terminal, on its last line, and
+the manager slept in `stop_child`, which kills only after 30 s. Headless
+daemons wrote to the terminal as it was, blocking. stratumd's accept loop writes
+there too; held there, it would miss its stop until that kill, which comes
+before its unmount. That case is read in the code, not driven. Headless daemons
+now get an open of the terminal of their own that does not wait.
+
+A witness for that fix showed the next defect. That test fills the terminal from
+the side, then sends a TERM. Even with the daemons fixed, the manager's own
+"caught signal" line would have waited for ever: headless takes its stop by
+`sigwait`, so the stop no longer counted as asked. T0.83 had recorded this as
+"left as it was". The stop taken now counts as leaving.
+
+The test's first run then ended 1, not 0 and not 143. The held-terminal end
+exits with "what the signal that asked would have left", and headless had noted
+no signal. It notes it now: 143.
+
+**Verification** (`r46fix/chain-6.out`): 81 sabotages run, 74 red; green as explained before: r22-2a, r20-1f and r19-1b; fl-27 green on macOS by design (the screen cannot come up there), red on Linux by probe. Three greens I did not predict, each measured before the commit:
+- fl-26, SetTerminal's own open not asked of. A trace in a scratch clone showed fd 0 was /dev/null before the screen took it: Rust's runtime opens /dev/null on a closed standard descriptor at the start. The screen then takes the terminal as for /dev/null, so no leg reaches that open, and round 45's premise (and my own reading of `lsof` in part 24) was wrong. A unit test now stages it in a child of its own; fl-26 and a new fl-31 are red there.
+- sw-4, embed's own look for a stop before the screen: green because run_ui's new look sees the same stop. Both out: red, rc 0 and no words.
+- r20-1de, the screen's draw with neither its look nor let_through: green here and on 327d6e9, twice each. It predates this round; its round-27 red is gone. My hypothesis, read and not measured, is that the screen's write now asks for a stop on each interrupt and backs the look. Queued (OPEN-BUGS).
+Suites: cargo 193, 2 and 36; ctest 83 of 83; the leg suite 415 ok; stop_with_clients 26 ok; clippy as before (the one deny-level error in a test at `volmap.rs:560`).
+
+**Running:** CI run 36 on `888192e`, probe 9 (the Linux legs, then each
+sabotage), and round 46 (`scratch-keep/r46-brief.md`).
+
+**The operator's decisions this stretch:** none.
+
 ## 2026-11-13, early afternoon: my own regression, driven; the terminal the screen asks of; a give-back that waited on a terminal reading nothing; round 44 closed, round 45 out
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`). One new commit in the
