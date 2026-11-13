@@ -22,6 +22,118 @@ needed the operator.
 
 
 ---
+## 2026-11-13, early morning: half of a fix that only Linux needs; a leg in which no client left; round 40
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`); `ci/tidy` and the
+private clone's last commit are still `6d9927b`. The fixes described here are
+NOT committed: they sit in the clone's working tree (eight files; the scripts
+that make them are `scratch-keep/r40fix/apply1.py` to `apply7.py`), a local
+verification run and a second CI probe are in flight, and the plan's texts are
+not written yet. Written 2026-11-13T05:25Z.
+
+**What came back.** CI run 28 (43364681077, `6d9927b`): nothing red outside
+the baseline; both manager jobs green; the two legs behind a shell pass on
+Linux and macOS (70.1 s and 0.1 s on Linux), which was the Linux evidence the
+last fix lacked (`scratch-keep/ci/run28-read.txt`). The local pass: C suites
+83 of 83, the whole leg suite PASS with 377 ok lines, and of six sabotages
+four red at their pattern. Two were not, and both are findings. Review round
+40 (Opus 5.5 at max effort at both ends; `scratch-keep/r40-report.md`): no P0,
+no P1, one P2, six P3.
+
+**The sabotage that stayed green.** `fl-2` takes out the guard that makes a
+stop for the terminal interrupt a line's write, and the leg passed without it.
+I had predicted that before the run from XNU's `ttwrite`: on macOS a write
+from behind under tostop fails with EINTR whatever SIGTTOU's action is, so
+there the asking in the writer's EINTR arm is the whole fix, and the guard
+changes nothing the leg can see. On Linux the kernel makes the write again by
+itself unless the stop was taken by a handler that does not restart, so there
+the guard is the fix. That was a reading of two kernels, and the batch runs on
+this Mac only. So I put it to CI: a branch of its own
+(`ci/probe-line-in-flight`, commit `c014256`, never to be merged) whose
+workflow is three Linux jobs that build the manager, take one thing out with
+the batch's own perl expression, and run the one leg. Run 43368817645: the tree
+as it is passes; with the asking out the leg is red ("stopped behind again
+(state 'T') with 2 daemons running"); with the guard out it is red with the
+same line (`scratch-keep/ci/probe1-read.txt`). So on Linux both halves are
+needed, each measured, and on macOS one. The review's P2 was this same gap,
+found independently. Two things I had written were wrong and are owed a
+correction in the plan's text: that "the kernel makes the write again" (true
+of Linux; on macOS, where the defect was first seen, the manager's own loop
+did), and the last round's note that XNU's write "loops after its sleep".
+
+**The sabotage that was red for another reason.** `pt-2` starts the job in
+front, and the leg's premise was to answer "the manager is in front". It
+answered "tostop is not set": in front the manager draws its screen, and on
+macOS the raw mode set for that takes tostop off as well (the BSD
+`cfmakeraw`), and the premise asked about tostop first. It asks about the
+front first now, and `pt-2` is red at its own clause
+(`scratch-keep/r40-sab-1-summary.txt`).
+
+**A leg in which no client left.** The queued item: a client thread of
+`tests/stop_with_clients.py` dying with EBADF on macOS in CI while its leg
+says ok. The leg "a client leaving does not stop the daemon" closed the socket
+under the client thread's own waiting read. Measured with a twenty-line script
+on a connected pair: on macOS the waiting read fails with EBADF and the peer
+is told (`r40fix/close-under-recv-macos-1.log`); on Linux, in the probe run,
+the read goes on waiting and THE PEER IS NOT TOLD. So on Linux the leg had
+passed since it was written with no client having left: a negative assertion
+satisfied by a fixture that did not do its part. The client now stops sending,
+the test waits until the daemon has closed its side (which is what the idle
+read returns on), and only then looks whether the daemon still runs; a close
+ends a waiting read first. Before and after on this Mac: one traceback, then
+none (`r40fix/swc-old-1.log`, `swc-fixed-1.log`). Two sabotages, both red: the
+client never stops sending ("the daemon did not let it go (its read still
+waits, 15 s on): it proves nothing"), and a daemon that ends at a client's end
+of file ("a client leaving stopped the daemon, rc=0").
+
+**The review's F2, a mode the fix did not reach.** From a passphrase's Enter
+until the screen, the echo hold has the stops for the terminal, with a handler
+that restarts; the guard took over only the default action. So in a sealed
+volume's start moved behind (Ctrl-Z, `bg`), on Linux, a line stops the manager
+and each `kill %1` restarts the write into the same stop: the last round's
+defect, with the sealed volume unlocked. Read from code by the reviewer, and
+by me after; not yet measured. The fix, in the working tree: for the length of
+a line's write the echo hold's stop is taken over by a twin that does not
+restart, and every other signal waits, since of two signals taken where a
+write comes back Linux lets the first one's action say whether the write is
+made again, and the manager's own handlers for a stop restart. A stop that
+waits so is seen by the same check that already looks for one held blocked.
+The guard can be asked of any signal, so a unit test asks it of SIGUSR2 and
+checks what it takes over, what it leaves, which signals wait, and that it
+gives back only what it took. The leg has three shapes now: the line through
+the screen's own open of the terminal, standard output a file (the plain
+write's loop, which no leg had entered: the review's F4), and a sealed volume
+unlocked behind. All three pass on this Mac (`r40fix/leg-3shapes-1.log`),
+which says little for the sealed one, since macOS never needed that half. What
+Linux says is the second probe (commit `703cdb8` on the probe branch, run
+43371596912, five jobs, one thing out each): NOT READ as this is written. A
+small C program rides in it to measure the claim about two signals; on macOS
+it reads 20000 writes, 20000 EINTR, none made again
+(`r40fix/two-signals-macos-1.log`).
+
+**A comment the first run of a new test corrected.** The e2e harness has
+passphrase paths no test ran (the review's F6 was about a check on them). I
+added a round trip on a sealed volume, with the premise that the key file
+starts with the sealed magic, and wrote that magic as the header's comment has
+it, 'KFP1'. The test failed: the bytes on disk are 'PFP1' (0x31504650 read
+little-endian). The constant is right and every reader uses it; the comment in
+`keyfile.h`, which documents the wire format, was wrong about the bytes. It is
+corrected, the constant untouched.
+
+**Wrong turns.** The C program took three tries: it sent its signals before
+the writer had its handlers in, twice (the second "fix" used a handshake that
+ordered nothing). And I removed a scratch directory named `probe` after
+looking only at its name; it was in the scratchpad, where nothing is kept, but
+the look was not the look the rule asks for.
+
+**Not done.** The plan's texts for all of this; the commit; CI on it; the
+re-probe of the final tip; review round 41, which this round's changes on the
+manager's signal handling make owed. The probe branch stays on the remote: a
+deletion needs the operator's yes. No decision was asked of the operator in
+this stretch.
+
+
+---
 ## 2026-11-13, dawn: two tests of mine that raced; a kill that did not kill; the second arm of the read race staged
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`); `ci/tidy` and the
