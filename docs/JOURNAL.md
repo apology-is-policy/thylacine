@@ -22,6 +22,92 @@ needed the operator.
 
 
 ---
+## 2026-11-13, before dawn: a fix of mine that fixed nothing; the review's one P2, staged; a stop held through the start
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`); `ci/tidy` and the
+private clone are at `c8ae26f`, bundled. In flight as this is written: review
+round 38 (on `e800fb7..c8ae26f`), CI run 25 (43346015501) and the run of the
+seven new sabotages. None of the three has been read.
+
+**CI run 24 (`91a177f`) said yes to three of the four fixes and showed the
+fourth was no fix.** `test_slate_socket` left all six sanitizer jobs' sets and
+the macOS address-sanitizer job is green for the first time: that is the
+fixture fix's witness, which no local run could give. The staged read test and
+the lifecycle test are green in every job (`scratch-keep/ci/run24-read.txt`).
+The slow terminal passed on Linux, and should not have comforted anyone: 11.2 s
+against the 11 s the case has to outlast. My resume note had said what to look
+for ("N well over 11"), and that line, not the assertion, caught it. The fix in
+`91a177f` topped the terminal up from the side, and its own note in the log
+says how much went in: 512 bytes. The terminal was full already. What the case
+waits out is the part of a frame the manager had not been able to write when
+the terminal filled, and nothing I put into the terminal changes that. I had
+fixed the quantity I could see and not the one the case rests on. Measured
+then: one whole redraw is 13029 bytes at 140 x 44, 21165 at 60 x 200, 31885 at
+80 x 250. The case now fills the terminal first, with the manager idle, and
+asks for one larger frame by one resize, so the whole frame waits: 35 s on
+macOS (22209 bytes at 640 a second). Linux is run 25's to say.
+
+One thing in run 24 that is not a result: the Linux clang thread-sanitizer job
+lacks `test_btree_engine` in its failing set. It lacked it in run 19 too and
+had it in runs 20 to 23. That report comes and goes; it is one of the owned
+sanitizer reds and nothing in the commit touches it. Not a fix.
+
+**Round 37 (Opus 5.5 at max, on `e800fb7`): no P0, no P1, one P2, four P3.**
+The P2 is against my own sentence in the plan, "it looks first now (40.4 s)".
+The screen's loop looks for a stop at its top. The copy batch asks its
+destination whether a name is there through a helper, inside the pass, after
+that look; given up for a stop, the helper says only "not there" and the pass
+went on to read its panels from the same daemon. The reviewer found it by
+reading and said so. I staged it before touching the code: 80.5 s
+(`scratch-keep/r37fix/legs-prefix-1.log`), the same figure `ce3c948` measured
+on another path and said it had cured. A second look after the batches' steps:
+40.3 s. I checked the class and not only the instance: a call of the manager's
+own client that is given up poisons that client (`9p_client.c:236`), so only a
+helper's swallowed give-up can be followed by another call, and every other
+helper the screen's thread runs returns to the loop's top at once. I did not
+read all of the key dispatch (2900 lines); round 38 is told that.
+
+**The start did not look for a stop the manager itself was holding (P3).**
+TERM and INT are blocked from the manager's start until its screen. The calls
+and helpers ask `stop_asked()`, which sees a pending signal; the start's own
+six checks asked the handler's flag, and no handler runs for a blocked signal.
+Both consequences reproduced before the fix: a TERM sent while `stratumd`
+started was waited out for sixty seconds and reported as a daemon that had not
+started (59.7 s), and a TERM sent at the passphrase prompt let the passphrase
+be used and the volume unlocked before the manager stopped. After: 0.1 s and
+named; stopped at the prompt. A stop before the screen ended 1 only where a
+passphrase had been asked and 0 otherwise; it ends 1 either way now. One
+change for an existing user, stated in the commit: a headless run stopped
+during its start now ends 1.
+
+**The rest:** every killed child is waited five seconds and no longer (19 sites
+in the start, 3 for a daemon started from the screen; not driven, nothing here
+can hold a process past a KILL); `mkfs` said "the name no longer leads to it"
+where it had never held the directory; six wording findings taken; one closed
+by words alone (the stopped-manager case shows "no less", not "what was left",
+and only a ceiling in time could tell them apart).
+
+**The read race got its texts** (`c8ae26f`): plan row T0.86, an amendment in
+`docs/rc-design.md` under the stage that made the read lock-free, reference
+32.3. Before writing "a snapshot's read is left as it was" I checked it: the
+filesystem holds its global lock shared across a snapshot read and a
+snapshot's deletion takes it exclusive (`fs.c:10021` on), and the design note
+says the sweep runs entirely under the sync lock.
+
+**A count I did not wave through:** a rebuild of the C tests printed nine
+`warning:` lines. They are the linker's duplicate-library notes, the same nine
+as in an older log (`scratch-keep/r30c/ctest.log`); recompiling the changed
+file alone prints none.
+
+**What "fixed" covers here.** macOS only, on the tree at `0a64c86`: the eight
+legs touched or near, 107 checks and 13 more; `cargo test` 188, 2 and 35. All
+250 sabotages apply to an export of `c8ae26f`. Not yet: Linux for any of it,
+the seven new sabotages' reds, and the review of all six commits. Stratum's
+`main` moves only after a clean round, the batch and gate under the Mac lease,
+and a clean CI run of the final tip.
+
+No decision was asked of the operator in this stretch, and none was needed.
+
 ## 2026-11-13, small hours: two CI runs, four findings, one of them in Stratum's core
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`); `ci/tidy` and the
