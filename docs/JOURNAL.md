@@ -80,10 +80,11 @@ two-signal figures counted remakes; which probe ran which tree; the
 specification's integration count is 38).
 
 **Verified on macOS** (`scratch-keep/r42fix/`): cargo 190 / 2 / 36, the C
-suites 83 of 83, the keys suite 390 ok, `stop_with_clients.py` 26 ok. Of 28
-sabotages run on the client and the unit tests, all red at their own
-messages. Two that the build refused at first (an unused variable) were fixed
-and re-run. The batch has 282 entries, all of which apply.
+suites 83 of 83, the keys suite 390 ok, `stop_with_clients.py` 26 ok. Of 38
+distinct sabotage entries run on the client and the unit tests (the new and
+re-anchored ones and their neighbours, `sab-1-summary.txt` and
+`sab-2-summary.txt`), all are red at their own messages. Two that the build
+refused at first (an unused variable) were fixed and re-run. The batch has 282 entries, all of which apply.
 
 **In flight at this writing:** CI run 31 (43394456973, `c7c9dca`); probe 5
 (43394846230, the branch `ci/probe-line-in-flight` at `63b0b4d`: the tip's
