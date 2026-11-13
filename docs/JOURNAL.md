@@ -128,7 +128,8 @@ the test's first noted look. The test now notes looks only from just before the
 call and counts from the call's start, so its bound covers the call exactly.
 
 **Verification of `2585a02`** (`r44fix/chain-4.out`, `sab-8-summary.txt`):
-- 18 sabotages, each as named. The new ones: the slow storm, red at the premise
+- 16 sabotages, each as named, two of them (the floor and the slow storm) run
+  again after the last edit. The new ones: the slow storm, red at the premise
   (44 signals in 307 ms, 287 whole ms between the looks); the set's look giving
   up unasked; the set not holding the others; the interrupt's give-up out; and
   the look and the give-up both out, red at the screen-behind leg with the
