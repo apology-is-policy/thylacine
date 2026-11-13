@@ -22,6 +22,82 @@ needed the operator.
 
 
 ---
+## 2026-11-13, mid-morning: a limit a tick short that only Linux showed; a line's stop that asks first; round 41 closed, round 42 out
+
+Stratum tidy. Stratum's `main` is untouched (`471a339`). One new commit in the
+private clone, pushed to the side branch: `c7c9dca` (round 41's three fixes, the
+fix of a CI red, all texts); `ci/tidy` = `c7c9dca`. Written 2026-11-13T08:45Z.
+The operator switched this session's model to Opus 5.5 at about 08:37Z: the
+commits of this entry were written by Fable 5.2, so round 42 reviews them on
+Opus at max effort; fixes written from here on go to Fable 5.2 at xhigh.
+
+**CI run 30 (43381112330, `17ccaee`) fixed the macOS red and showed a new one
+on Linux.** The leg "host-fs stuck while a manager with no volume starts"
+failed its floor: the manager ended "70.0 s" after its SIGTERM where ten
+seconds and two thirty-second deadlines are 70 at the least. The product was
+byte for byte the run before's, where the leg was green. Over the kept Linux
+logs that case printed 70.0 once and 70.1 three times before
+(`scratch-keep/ci/run30-read.txt`). I first wrote "70.0 four times, 70.1
+fifteen" as runs; a recount showed those were lines of three cases over
+twelve logs. The case itself exists only since run 25. Corrected before the
+commit.
+
+**The cause was the product, measured, and the leg was right.** Once a stop
+is asked, a call a daemon does not answer is given up after a limit, counted
+a wait of a tick at a time. Every wait whose end found the stop asked was
+counted, and the one the stop came in began before it. A measuring test added
+to a scratch copy of the client's own test binary (limit 300 ms, tick 100 ms)
+gave up a call 294, 256 and 216 ms after a stop asked 10, 50 and 90 percent
+of the way into a wait (`scratch-keep/r42fix/measure-old-1.log`). The
+manager's ten seconds were 9.9 to 10. With two thirty-second floors that is
+69.95 to 70.15, what Linux showed. macOS's waits run long (70.7 s and up), so
+no local run and no macOS job came near the bound. The same count sat in four
+loops: the client's call, its dial, the manager's helpers, the terminal writer.
+A wait now counts only where the look before it said yes. A new client test is
+red on the old code three times of three (`c-red-1.log`) and green after; the
+same measurement gives 396, 356 and 318 ms. Two unit tests had allowed the tick
+in their floors; their floors are exact now, and argued from the code: the
+first look that says yes follows the asking, and each counted wait comes after
+such a look and counts no more than it lasted. The four legs that hold a
+give-up from below now take their start before the signal.
+
+**One exactness that was not a shown defect.** The client took its two clock
+readings in whole milliseconds, which can be one more apart than the wait
+lasted. I made it count the whole milliseconds of a nanosecond difference.
+The old readings were not seen to make a give-up early (0 of 12 runs under a
+signal each 5 ms); a count rounded up is red 12 of 12. Said so in the commit,
+not dressed as a fix of a red.
+
+**Round 41's notes, all fixed in `c7c9dca`.** The guard's unit test now asks
+the mask of the signal itself where it has a handler (the old check could not
+fail), and gives its changes back on a failure. A line's stop, and its twin
+under the echo hold, ask whether a stop is asked before they stop. A unit test
+raises a real SIGTTOU in a forked child: it stops where nothing is asked and
+does not where a stop waits. The reviewer read that on Linux a default stop's
+continue drops the pending SIGTTOU and the kernel makes the write again; that
+is read, not measured, and the plan says so. Five text errors fixed (the
+two-signal figures counted remakes; which probe ran which tree; the
+specification's integration count is 38).
+
+**Verified on macOS** (`scratch-keep/r42fix/`): cargo 190 / 2 / 36, the C
+suites 83 of 83, the keys suite 390 ok, `stop_with_clients.py` 26 ok. Of 28
+sabotages run on the client and the unit tests, all red at their own
+messages. Two that the build refused at first (an unused variable) were fixed
+and re-run. The batch has 282 entries, all of which apply.
+
+**In flight at this writing:** CI run 31 (43394456973, `c7c9dca`); probe 5
+(43394846230, the branch `ci/probe-line-in-flight` at `63b0b4d`: the tip's
+tree under a probe workflow that also measures the give-up on Linux and runs
+the stuck-start leg six times, the tip against the old count); round 42; and
+twelve leg-level sabotages. Expected and to be measured: with a line's stop
+now asking, a sabotage that takes a loop's own asking out should spin rather
+than stop, and one that takes out the early look may be green behind the
+handler. Their expectations follow the measurement, not this guess.
+
+Still open and owned: plan rows T3.22, T0.87, T0.88; the sanitizer jobs'
+baseline reds; the manager is not clippy-clean. The probe branch stays on the
+remote until the operator says it may go.
+
 ## 2026-11-13, morning: a guard of mine that held off Ctrl-C; the Linux red-first read; round 40 closed, round 41 out
 
 Stratum tidy. Stratum's `main` is untouched (`471a339`). Round 40's fixes are
