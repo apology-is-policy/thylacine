@@ -235,6 +235,47 @@ After the maps pin and the reaper fix, it is the only DIRECT space-lock
 wait under the table lock: I checked 52 direct takes in 12 files.
 Indirect takes were not enumerated.
 
+**23:13Z, the gate's end: 14 lines did not hold, and nine were new.**
+MS7 (my prediction, explained) and MS9 (never booted) were known. The
+new nine came from MJ5, the clone making no family. It failed six of its
+eleven tests, then died: `EXTINCTION: unhandled kernel translation
+fault 0x8` at `test_devproc_share_family_rival_fork+0x280`, x19 = 0
+(MJ5-boot.log:1235-1245). The fault was in the TEST.
+- **The cause:** the test ran both publications and read `fa->caps` even
+  when its premise had failed. With no family from the clone, that read
+  dereferenced NULL, the boot died, and the four family tests after it
+  never ran.
+- **What it means:** the kernel did catch the mutant, but by a crash
+  where I had predicted a premise FAIL. A real regression of the same
+  shape would have hidden every later test.
+- **Why my prediction missed it:** round 38c's re-derivation said "MJ5
+  premise" without my reading that the block was unguarded.
+- **The fix is 71ef66358 on the PL.** The block now runs only under the
+  premise. I read the four siblings; each guards its family read.
+
+The landing tip is therefore 71ef66358. It is the gated a6add507f plus
+two files: the checker anchor and this guard. q-procs7c re-runs D, MJ5
+(which must fail exactly its eleven) and ps-many on it.
+
+**Gate verdict, and the landing: main = 71ef66358 (23:37Z).**
+- **procs7** ran 53 mutant sets on a6add507f, plus D and ci ps-many.
+  Every line held except 14, all explained: MS7 (my prediction), MS9
+  (never booted) and MJ5 (the fixture, above).
+- **procs7b**, MS9B, missed 0.
+- **procs7c** on 71ef66358 missed 0. D was 2513/2513. MJ5 failed exactly
+  its eleven, the rival fork now at its premise. ci ps-many PASSED.
+
+The mac was released at 23:36:44Z after a 4.4 h hold. `main` was
+fast-forwarded in its own worktree from c04aa3fb5, which is GitHub's
+`main` and an ancestor of the tip. GitHub's `ls-remote` reads 71ef66358.
+Codeberg refused for lack of a credential and stays behind (a0128885b).
+
+What this lands on main is shared anonymous memory: vote 117, votes
+119-125, rounds 36-38, and the two fixes above. Not yet on main: the side
+branch corona/clone-tail (7435a40ca: the O(N) clone, the maps pin, the
+weft reaper fix for a P1 that is on main, round 39's fixes) and the
+counter branch corona/clamp-count. Both wait for vote 126.
+
 ---
 ## 2026-11-14 (corona, 18:16Z-18:57Z): round 38 -- the witness I strengthened could not pass
 
