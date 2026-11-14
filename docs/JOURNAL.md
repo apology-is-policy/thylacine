@@ -22,6 +22,84 @@ needed the operator.
 
 
 ---
+## 2026-11-14 (corona, 18:16Z-18:57Z): round 38 -- the witness I strengthened could not pass
+
+Round 38 (holotype-reviewer, Opus 5.5 max, same family; MODEL(start) =
+MODEL(end)) audited vote 124 (715c5cf12) and round 37's close
+(11d1c3190). It found no P0, no P1, one P2 and three P3s, and confirmed
+the round-37 fixes themselves sound: the lock-free read never shows
+neither the mapping nor the fold, the carve has no caps-shrink path
+under it, and vote 124 refunds every charge exactly once. Every finding
+is fixed in corona/procs 43deaebd7, merged into PL 41e7ccea9. The close
+is clean, so the gate followed directly.
+
+**F1 is mine and it is embarrassing.** Round 37's P3-2 gave the rival
+child CAP_KILL and added `b_recorded` ("the parent's family holds it").
+The existing control `a_kept` still asserted the same family word LACKS
+CAP_KILL, read at the same point, after both publications. On the
+correct kernel `a_kept` fails, so the clean build was red, and every
+mutant set's verdict on that test was confounded with the clean
+failure. My predictions file said "a_kept and b_moved hold". I never
+read the two assertions against each other. The gate's D leg would have
+caught it, but only after a lease. The fix reads the control's
+CAP_KILL clause right after the first publication. That is also what
+makes `b_recorded` discriminating: only the rival can have put the cap
+there. Recorded as a recurrence in
+bug_215_negative_assert_satisfied_by_broken_fixture.md: a control that
+precedes an act must be READ before the act.
+
+**F2: an arm that refunds correctly but that nothing watches.** A
+private image's fill that finds its slot taken after charging its page
+(fault.c, the single fill's irc == 1, and a cluster slot's) refunds the
+mint. No test drove either arm, so dropping either refund survived. The
+mint probe now fires after the page charge in each cluster slot too.
+Two witnesses race an install into that window through the record:
+`demand_page.file_private_single_fill_loser_refunds` and
+`..._cluster_loser_refunds`. Their premise is the resident page itself
+(the racer's), so a probe that never fired cannot pass them. Mutants MI6
+and MI7 drop each refund.
+
+**F3:** the single fill adopted between its two charges and again
+after. The first adoption could not matter: between it and the second
+there is only the probe and the install, which never reads
+VMA_FLAG_PAYER. Removed. Also fixed: two test comments that called a
+holder's teardown "the last mapping: the free" while the payer still
+mapped the image. Fixing them, a global replace hit a third site, in
+payer_death_hands_over, where the comment is true. I caught that by
+reading each site before committing, and reverted it.
+
+**F4, and my own detour through it.** The reviewer found no violation.
+Its point was that "a fold that reads NULL misses nothing" is
+sequential-consistency reasoning, and on ARMv8 an acquire load does not
+order an earlier user load before it. Chasing the writer's side, I found
+that `devproc_mem_walk_cb` copies FIRST and stamps after. On its face
+that lets a family member read planted bytes and unmap before the
+stamp, which would be an I-39 hole. It is not one: every debugger stop
+needs the debug owner (runctl checks `debug_owner == ctl`, and the
+fault stop needs one), the attach stamps before it takes the slot, and
+the detach clears the stop. So a fully stopped target was always
+stamped before any write. The fold now has its own full fence, so it
+holds without relying on the uninstall's TLBI + DSB in its caller. The
+argument, and the "write path without an attach" it would break on,
+are in vma.c, DEBUG-FS-DESIGN 3.4, AUDIT-TRIGGERS row 130 and
+sub-kernel-vma.
+
+**Alongside:** viv-pheno-probe's eleven rustc warnings (eight fn casts,
+three dead stores; OPEN-BUGS 18:15Z) are fixed in 25bad4804, with no
+behaviour change.
+
+**Evidence, before the gate:**
+- host set 16/16 on PR 18:46Z and on PL 41e7ccea9 18:54Z, the first leg
+  in the lease;
+- TLC payer.tla, all cfgs as claimed, on 007f43ff6 (18:18Z) and on
+  41e7ccea9 (18:55Z);
+- -Werror clean with and without KERNEL_TESTS;
+- the procs7 table is 53 sets, every one compiles on 41e7ccea9, and the
+  predictions were re-derived at 18:50:21Z, before any boot.
+
+The Mac has been held since 18:54Z and q-procs7.sh 41e7ccea9 is running.
+Nothing has booted yet as I write this.
+
 ## 2026-11-14 (corona, 17:42Z-18:13Z): round 37 -- a fork in flight, and a lock the join should not take
 
 Round 37 (holotype-reviewer, Opus 5.5 max, same family; MODEL(start) =
