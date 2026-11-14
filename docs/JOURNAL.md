@@ -87,11 +87,39 @@ They are re-pointed, and every entry applies again. A new rule for me:
 after a refactor of sabotaged code, dry-run every entry, not the
 neighbours.
 
-**In flight:** the 227 manager-side and slate entries on `f3fbf37`, niced,
-no lease. My first filter for that set matched `$MK` as a prefix of
-`$MKR`/`$MK2`, which would have pulled in the C entries for mkfs; caught by
-reading the classification, then fixed. Stratum `main` stays at `471a339`
-until that run is read.
+**The manager-side sabotages on `f3fbf37`**: 227 entries, niced, no lease
+(15:22Z to 18:19Z). My first filter for that set matched `$MK` as a prefix
+of `$MKR`/`$MK2`, which would have pulled in the C entries for mkfs; caught
+by reading the classification, then fixed.
+
+Result: 211 red at their own patterns, none red somewhere else; 16 green.
+Fifteen of the greens are marked or already explained.
+
+**One green was a finding.** r19-1a, red on 11-11 (`r27-batch.out`), is
+green now. Its sabotage removes the end-behind block of SIGTTOU before the
+screen.
+- **First hypothesis**, read from code: since `c7c9dca` the line writer's
+  own ask (ts-1's site) covers it. Refuted: r19-1a and ts-1 together were
+  still green, and the leg did run its 11 cases.
+- **Second hypothesis:** the interrupted write's ask in OwnOutput (fl-1's
+  site) is a third layer. Measured: with all three removed, the leg is red
+  at its own case ("tostop set, sent a TERM while it waits: ended=False ...
+  running all the while (30 s of CPU)").
+
+So the leg still discriminates, and r19-1a's green is defence in depth that
+later code made redundant. r19-1a is now marked with that reason, and a new
+r19-1a2 (all three removed) witnesses the layers together.
+
+**Stratum `main` moved.** The push check passed on `f3fbf37` (190 commits,
+`third_party/` identical, ASCII, no PX or B-3 ids, identity). Pushed
+`471a339..f3fbf37` at 18:26:53Z; `ls-remote` shows `main` = `ci/tidy` =
+`f3fbf37`. aux and corona were told (yip calls 0318, 0319) not to pull in
+`~/projects/stratum`: `build.sh` wants `v2/` until step A lands, and the
+checkout moves only on the operator's vote-90 word.
+
+**Waiting on the operator**, in one question: step A (`82ceb29ec`) on
+Thylacine main, joey's last-words patch, vote 90's move, and deleting the
+probe branch.
 
 ---
 ## 2026-11-14, afternoon: CI 40 green, round 50 clean, its four P3s answered (`0625b10`); a prompt test red once, its trigger measured; round 51 out
