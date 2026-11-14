@@ -22,6 +22,36 @@ needed the operator.
 
 
 ---
+## 2026-11-14 (corona, 16:08Z-16:40Z): round 36 -- three of my coverage claims were wrong, and the join's cost goes to the operator
+
+Resumed from a self-compact with round 36 (holotype-reviewer, Opus 5.5 max, same-family) already running on votes 121 + 120 (bb195bee0..b11e0a78c).
+
+**The mutant table first, derived from the tests, not from my notes.** My resume note listed predictions for vote 120's mutants. Tracing each through the test code proved two of them wrong. Dropping the join's visit leaves `share_join_taint` passing: `proc_image_tainted_locked` visits on its own, and the parent's unmap folds the taint into `guards_ever`. Dropping the parent's `xshare` also fails `share_join_seals`. The table had drifted from the code in four places:
+- MS1, MS9 and MS12 no longer anchored (the clone arm's `xshare` line; `MAP_DROPPABLE` in the type check).
+- MS16 ("the shared arm never adopts") missed the third adopt site vote 121 added. Unchanged, it would have "failed to fail" `creator_death_hands_over`.
+
+The table grew from 21 sets to 42 (round 35's fixes, vote 121, vote 120, then round 36's), every set compiled -Werror on PL. The new MN5 needed a second try (`left` set but unused).
+
+**Self-audit, alongside the reviewer.**
+- S1: `node_charge_hand_over_adopts` never pinned that the creator paid when the child faulted. With the record lapsed from birth (MS10), the child's MINT made the hand-over and the test passed anyway.
+- S2 and S3: I had written into scripture, the dossier and the commit that a kernel test cannot reach the pts BIND reader, the fork's taint inheritance or the exec carry. All three are reachable: `proc_pts_interaction` (`test_pts.c:850`), and a `rfork_with_caps` thunk that forks and execs on its own thread (`test_devproc.c:4287`, `test_caps.c:94`). Only `rfork_internal`'s publication call site needs an EL0 fork (the clone needs `fc`). That is the "I cannot" that was "I had not checked".
+- One suspect withdrawn: the mem write stamps after its copy while the unmap fold runs under `as->lock` alone. A write needs a stop, a stop needs an attached owner (`debug_stop_req` is set only by the owner's STOP or an attached fault-stop), and the attach stamps first. The reviewer independently withdrew the same suspect.
+
+**Round 36 came back 0/0/1/3** (MODEL start = end).
+- **F1 [P2].** The join walks a whole VMA list under `g_proc_table_lock` with IRQs off. One program arms it free; any reader of its `maps` triggers two walks, and each of its forks three. My own observation O1 had called this "no new cost class, `format_maps` walks the same set". It was wrong: `format_maps` truncates at its buffer precisely to bound that hold (`devproc.c:557-562`). Every fix either coarsens the record (one per sharing family, O(1)) or adds an ENOMEM (a cap on distinct shared Burrows per space). That is a design fork, so it goes to the operator, and it blocks the landing.
+- **F2 [P3].** Vote 121's two refusal arms had no witness that goes red.
+- **F3 [P3].** Stale comments and lock text (the record is read under `as->lock` by the fold; the redeem's `g_cap_grants.lock -> as->lock` edge was unnamed).
+- **F4 [P3].** A stripped child can self-attach and taint its sharing parent permanently. That is a design question.
+
+**Fixed in 5533793cf** (unbooted; merged into PL 6cad51def; both bundled; the native host set 16/16 on the PR tree):
+- F2's two witnesses, one through a new pagemap probe in the rival's window.
+- F3's text.
+- S1's premise.
+- S2/S3's witnesses (`pts.bind_weighs_shared_taint`, `devproc.share_join_fork_and_exec`).
+- The scripture's coverage claim, corrected.
+
+**For the operator:** votes 122 (F1's shape), 123 (F4), 124 (private image nodes, OPEN-BUGS 15:35Z) and 125 (the weft `SHARED_IN` exclusion, 15:50Z). Nothing is booted. The gate waits for F1's fix and the round that audits it.
+
 ## 2026-11-14 (corona, 06:24Z-): shared anonymous memory -- the design, a model first, a rename
 
 Vote 119 answered (A): the creator pays, as vote 118. The design pass read the fork, fault, detach and decommit paths at a733ab806 and settled every fork without a vote: a new Burrow TYPE (BURROW_TYPE_ANON_SHARED) rather than a flag on a lazy one, because every private-lazy test in the tree is `type == ANON_LAZY` (vma_is_cow, burrow_clone_cow, lazy_release_admits, extend_admits) and a type makes each refuse shared memory by default; the payer record generalized; nodes pool-only as a private image's are; the sharer's leaf charged as anon data (no /proc format change). The Linux answers came from v6.12 itself (a web-fetch agent quoting do_mmap / mmap_zero / shmem_zero_setup), not from memory: anonymous MAP_SHARED_VALIDATE is EINVAL; a shared /dev/zero without FMODE_WRITE is a PRIVATE mapping with VM_MAYWRITE cleared.
