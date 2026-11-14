@@ -22,6 +22,47 @@ needed the operator.
 
 
 ---
+## 2026-11-14, late morning: CI red on macOS 15, measured to a stretched sleep; round 49 read
+
+Stratum tidy. `f390b0c` stays on `ci/tidy`, NOT merged: CI run 39 is red.
+
+**CI run 39** (43584241627): the five sanitizer reds are run 38's. The new one
+is Manager / macos-15, on exactly the two /dev/tty cases this commit added:
+manager and daemons still there 19 s after the stop, as `5e31d45` was here.
+Every other leg passes there, and so do the 197 unit tests, the /dev/tty exec
+test included. The fix's premise had been measured on this host only (Darwin
+27); probe 16 ran on Linux.
+
+**Round 49** (Opus 5.5 max, same family; `scratch-keep/r49-report.md`): 0 P0,
+1 P1, 0 P2, 3 P3. Its P1 is that CI failure. From the code, it supposed the
+shell-given /dev/tty never reached OwnOutput on macOS 15. The probes refute
+that, so the reviewer's mechanism was wrong while its finding was right. The
+P3s: the /dev/tty fallback has no witness; the held end's call of `asked_by`
+has none either, and its unit test has an unasserted premise (TERM not
+ignored); and texts (110 sabotages, not 111; "the first signal that came").
+
+**Probe 17** (macos-15, 15.8.2): the /dev/tty facts there match this host's
+(`ttyname` is /dev/tty, `tcgetsid` works, a non-blocking write refuses, `poll`
+answers POLLNVAL at once). With a log in the manager, both opens reach
+OwnOutput and both give up. Yet the screen's case took 15 s, and the headless
+manager was sampled in `stop_child`.
+
+**Probe 18** settled it. A 100 ms `nanosleep` takes 139 to 164 ms there
+(median, max 251), while a 100 ms `poll` timeout takes 101 to 102 ms.
+OwnOutput's pause after POLLNVAL is `thread::sleep`, and `waited` counts a tick
+at most per wait, so every oversleep is lost. The give-ups took 15.0, 19.9,
+20.3 and 19.4 s of wall time for 10 s counted, against 10.1 to 10.3 s on a pty,
+where the wait is `poll`'s own timeout. Here the same arithmetic gives 10.7 s
+(a 109 ms sleep), which is why the cases passed on this host. The headless
+manager was in `stop_child` at 19 s only because its lines had given up at
+about 19.5 s. The daemons were never the cause.
+
+**The fix is planned, not written** (fix-plan PART 37): the pause becomes a
+`poll` timeout, rounded up; the exec test bounds the give-up from above; and
+round 49's three P3s get their witnesses. A probe on macOS 15 must show it
+before the commit.
+
+---
 ## 2026-11-14, morning: the job-control leg's red was the suite's own job shell; round 48 answered (`f390b0c`); round 49 out; three hours of cores I left burning
 
 Stratum tidy. `f390b0c` on `ci/tidy` (Stratum `main` still `471a339`); CI run
