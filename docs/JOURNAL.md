@@ -22,6 +22,51 @@ needed the operator.
 
 
 ---
+## 2026-11-14 (corona, 17:05Z-17:40Z): votes 122-125, the share family, and a private image's nodes
+
+The operator answered the four questions round 36 left (votes 122-125, all
+the recommended option, recorded in memory as #122-125). Scripture first
+(corona/procs b0f582e93): DEBUG-FS-DESIGN 3.4 rewritten around a share
+family, the ARCH I-39 cell, the I-32 addendum for vote 124, and the debug
+surface's audit row re-prosecuted.
+
+**Vote 122, the fix for round 36 F1** (353062c12). The record moved off the
+Burrow and onto the family of address spaces a chain of forks joined
+through shared anonymous memory: `struct ShareFamily` (caps, guards, one
+reference per member space), `AddrSpace.family`, and `AddrSpace.shared_maps`
+counted by `vma_insert_in`/`vma_remove_in` -- I checked that those are the
+only two link/unlink sites (`git grep` for `->vmas =` and `prev->next =`
+found nothing else) and that an `mprotect` split shrinks the original before
+inserting pieces, so the count never passes through zero. The join reads
+count, family and the departed-holder record in one `as->lock` hold, O(1).
+One case the design memo had not named turned up while writing the
+publication: two peer threads forking one parent each clone before either
+publishes, so each child gets a NEW family and the second publication must
+move its child onto the parent's and free the spare after the hold (never
+`kfree` under `g_proc_table_lock`). That is now
+`devproc.share_family_rival_fork`; `_counts_every_piece` pins the count
+across a split and `_lifetime` the references.
+
+**Vote 124** (715c5cf12). Both FILE fills install a private image's slot
+through `burrow_record_install`. Reading the cluster path showed the
+vote's "read-ahead skips a page whose nodes it cannot cover" arm is
+unreachable: the cut window never leaves the aligned 64-slot cluster
+(`cend` comes from the aligned window), 64 divides a leaf's 512 slots, and
+the faulting slot installs first -- now a `_Static_assert`, and the skip
+stays as a defensive arm. Six vote-118 witnesses assert exact record
+counts, and each now counts the image's one leaf node (+1); the exempt
+test's two-page cap now holds one page and its node. New:
+`demand_page.file_private_single_fill_pays_its_node` (all or none) and
+`_node_hand_over_adopts` (round 35 F2's shape on the single fill, through a
+new probe).
+
+Compiled -Werror on both trees, host set 16/16; PL merge 3c4c25aa7, its
+three non-trivial files differ from corona/procs only in main's own lines.
+Nothing booted. Round 37 (Opus 5.5 max, same family) is running on vote
+122; vote 124 goes to round 38 with whatever round 37 finds. Owed before
+the gate: the mutant table's compile on PL (48 sets now), the predictions,
+and the payer.tla re-run in the lease.
+
 ## 2026-11-14 (corona, 16:08Z-16:40Z): round 36 -- three of my coverage claims were wrong, and the join's cost goes to the operator
 
 Resumed from a self-compact with round 36 (holotype-reviewer, Opus 5.5 max, same-family) already running on votes 121 + 120 (bb195bee0..b11e0a78c).
