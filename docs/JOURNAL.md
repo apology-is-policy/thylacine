@@ -81,6 +81,69 @@ repaired tests passed with their premise lines holding: the tables were
 built, and the fills built none. Red without the tables, green with
 them: the cause read from the code is now observed.
 
+**Two legs did not go as predicted, and neither miss was the kernel's.**
+- **MS7** (the release admits the shared type) died on the predicted
+  extinction, but in `dontneed_keeps_contents`, one test later than the
+  `unmap_keeps_the_page` I named. I had followed the mutated predicate
+  into the munmap path without reading the gate ahead of it: the range
+  detach checks `ANON_LAZY` itself (vma.c:464). The predicate has two
+  other callers, the whole-mapping `burrow_unmap` (burrow.c:1593) and
+  DONTNEED (burrow.c:1741). The kernel's own symbolized backtrace
+  (procs7/MS7-boot.log:536-540) shows the DONTNEED path, and
+  `unmap_keeps_the_page` passed under the mutant (line 518). The miss
+  also exposed a hole: nothing tested the `burrow_unmap` caller.
+  `shared_anon.detach_keeps_the_page` (corona/clone-tail 93c4c09a0) now
+  does, registered so the same mutant must die in it.
+- **MS9** never booted. Its mutant called the test-only
+  `burrow_lazy_resident_count`. My compile check built only the test
+  shape, while `test.sh` builds the production shape first and refused.
+  Four UNPREDICTED lines record no verdict at all. Every other set
+  passes the production syntax check (nt-mutants.sh). MS9B, the same
+  mutant counting through `pagemap_resident`, re-runs after the gate
+  (q-procs7b.sh). The landing waits on it.
+
+**A real bug on main, found while reading the mem copy's neighbour
+(OPEN-BUGS 19:39:35Z).** The weft reaper skips a Proc in its exit close
+only while the space's lifetime `ref` reads 1 (weft.c:689). The device
+quiesce it must stay out of walks the list unlocked when the owner
+count reads 1 (proc.c:755). A kernel pin raises `ref` and not `owners`,
+and a loom private ring holds one through the close (the quiesce runs
+before the handles close). So a sole owner with a private ring and an
+orphaned weft map gets its list walked unlocked while the reaper reads
+2 and unmaps under the walk. The check (b7486e6b4, 10-08) postdates the
+owners/ref split (fdbf2e6cc, 10-04).
+
+Read, not run. The fix is corona/clone-tail 825f19c66:
+- **It decides from the space, not the Proc.** The quiesce sets
+  `as->quiesced` under the barrier lock it already took, and the reaper
+  unmaps only while that flag is clear, reading it under the same lock.
+- **It no longer waits under the global lock.** The find pins the space
+  under the table lock instead of locking it there, and the sweep locks
+  the space after the walk with interrupts on. That closes the reaper's
+  half of the 17:55:58Z wait.
+- **The witness:** `weft.reap_skips_a_pinned_sole_owner`. MW0 in the
+  q-ct1 table, which is the pre-fix reaper, must fail it.
+
+**The q-ct1 gate is prepared.** It covers the clone tail cursor, the
+maps pin, the reaper and the detach witness: 12 sets, compiled in both
+shapes. Two witnesses were hardened first (e4d28de4a):
+- **The maps test read the pin only after the read.** A read that
+  neither pins nor unpins would pass, so it now also reads the pin
+  inside the window.
+- **The vma fixture would crash under a broken neighbour check.** It
+  re-inserted and freed mappings a broken check had linked; it now acts
+  on each insert's result.
+
+**Vote 126 research is done** (design_vote126_mem_copy_lock.md):
+- **Plan 9** reads Qmem unlocked and unstopped. For a write it holds the
+  per-process `p->debug` qlock and requires Stopped; ctl start/stop takes
+  the same qlock.
+- **Linux** pins the mm and takes the per-mm sleeping read lock, with no
+  stop requirement.
+- **Neither** holds a global lock during the copy.
+
+The question waits until the lease is released.
+
 ---
 ## 2026-11-14 (corona, 18:16Z-18:57Z): round 38 -- the witness I strengthened could not pass
 
