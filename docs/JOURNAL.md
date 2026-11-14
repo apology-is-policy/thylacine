@@ -22,6 +22,50 @@ needed the operator.
 
 
 ---
+## 2026-11-14, early morning: round 48 read; my own refusal of /dev/tty driven red, then undone; a job-control leg red once in the full suite, being hunted
+
+Stratum tidy. Stratum's `main` is still `471a339`; round 48's fixes are in the
+private clone's working tree, NOT committed (`scratch-keep/r49fix/wt-3a.diff`).
+
+**Round 48** (Opus 5.5 max, same family; `scratch-keep/r48-report.md`): no P0
+or P1, one P2, four P3s. The P2 was my own regression in `5e31d45`: to keep
+macOS's poll off /dev/tty, `reopen_terminal` refused a descriptor of /dev/tty,
+and with standard output or standard error given as `/dev/tty` the screen and
+the lines fell back to plain writes, which the handlers restart: a stop held
+for good where the parent had given the terminal up in ten seconds. The
+reviewer read it from the code; I measured the premise
+(`r48fix/devtty-poll.out`: a non-blocking /dev/tty open on a full terminal
+fails the write with EAGAIN, poll answers POLLNVAL in 0.0 ms), then drove it
+before writing the fix: two new leg cases on `5e31d45`'s binary, headless with
+`2>/dev/tty` and the screen with `>/dev/tty`, each with the manager and all
+three daemons still there 19 s after the TERM (`r49fix/leg1.out`, `leg2.out`).
+
+**The fix** (`r49fix/apply-r49.py`): no refusal; `/dev/tty` the fallback on
+both systems; after a poll that answers POLLNVAL the pause grows 1 ms -> the
+tick. A stop waiting blocked (TERM and INT through the start) is now read by
+the held end (`waiting_stop`, `asked_by`). `unwrap_or` for the clippy warning
+my head -8 check had hidden; the new `clippy-new.py` lists every warning on an
+added line and, run on round 48's own case as its control, finds `main.rs:57`.
+The witnesses: the fork test's checks in a grandchild in a group of its own (a
+controlling test against the pid, green before, is now red: fl-46); a NEW unit
+test runs the test binary again in its own session over a full pty (fl-43: 200
+tries in the limit with the backoff out, 27 allowed). Both /dev/tty cases: 143
+in 11 s (macOS), 10 s (Linux, probe 16 = 43549004559, 14 of 15 sabotages red,
+fl-43 green as Linux's poll watches /dev/tty). chain-10: 101 red, 10 green
+(7 marked, 3 standing), cargo 197/2/36, ctest 83/83, stop_with_clients 26.
+fl-4 (the plain write's loop) is now green and marked: no leg reaches a plain
+write to a terminal, since /dev/tty always opens the controlling one.
+
+**Surfaced, not explained:** chain-10's whole leg suite failed once at
+`screen_job_control_leg` ("tostop set, a STOP, bg"): after the STOP the job
+shell's `[behind N]` never reached the terminal in 30 s, and the last raw bytes
+are a complete frame with no `[behind` in them, so this is NOT the earlier
+lost-bracket mechanism. Isolated, 0 of 15. Enqueued in OPEN-BUGS; an
+instrumented copy of the leg (`r49fix/jobctl/mkdbg.py`: ps, wchan, a stack
+sample of the job shell, 30 s more of reading) runs inside the whole suite
+twice. Nothing is committed until it is explained.
+
+---
 ## 2026-11-14, small hours: round 47 answered (`5e31d45`); a C test red at its premise under a busy machine, its mechanism measured on Linux; round 48 out
 
 Stratum tidy. Stratum's `main` is still `471a339`; `5e31d45` is on the side
