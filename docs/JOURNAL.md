@@ -22,6 +22,72 @@ needed the operator.
 
 
 ---
+## 2026-11-14, small hours: round 47 answered (`5e31d45`); a C test red at its premise under a busy machine, its mechanism measured on Linux; round 48 out
+
+Stratum tidy. Stratum's `main` is still `471a339`; `5e31d45` is on the side
+branch `ci/tidy` (bundled `stratum-private/tidy.bundle`).
+
+**Round 47** (Opus 5.5 max, same family; `scratch-keep/r47-report.md`): no
+P0, P1 or P2, seven P3s, all answered in `5e31d45` (`r48fix/apply-r48.py`):
+- **The held end's drop is now macOS-only.** Probe 11 had shown that Linux
+  reaps a session leader whose terminal is full, so on Linux the drop only lost
+  the queue.
+- **main's error line is said before the held end.** Found in the code, not
+  driven.
+- **An open of /dev/tty counts as the controlling terminal** when the lines
+  choose their open, and macOS never polls an open of /dev/tty. A new unit test
+  checks both in a forked child that has a controlling terminal.
+- **Self-found on the way:** the specification still said a start a stop
+  ended exits 1. Where that start's last line gives a held terminal up, the run
+  now exits with the signal's code.
+- **batch18:** `fl-41` did not compile at first, because the closure it
+  bypassed lost the use its type came from.
+
+**Probe 12** (Linux, generated from the batch): round 47's F6 was my
+generator saving a file twice for a two-part sabotage. With that fixed, all
+15 sabotages are red and the tip is green, the side's 19712 bytes all read
+after the held end; with the drop forced back on (`fl-40`) only 4095 survive.
+**Chain-9** (99 sabotages): 92 red, and the 7 greens are the marked or
+standing ones; the suites are green.
+
+**A C test went red three runs in a row at its premise** (the client's
+storm test, run standalone after the C suites at nice 19 while corona held the
+Mac): 156 to 169 signals where some 1500 are sent, the call given up at 336 to
+373 ms, and its bounds held. The storm's thread waits on the clock and blocks
+on nothing, so it was being kept from its CPU. Wrong turns, each caught by
+measuring:
+- I first took it as low priority under load. Then 24 interleaved runs at load
+  17 to 18, at nice 0 and 19, were all green (`r48fix/storm-nice.out`), as were
+  six at background priority.
+- Stopping the process 90% of the time was green too. That supplied the
+  discriminator: a call given up past its limit means the client lost its CPU
+  while running, outside its waits, and a stop that lands in `poll` is counted
+  away.
+- **Probe 13** (one Linux CPU, a nice-0 spin beside the test at nice 19)
+  produced the same signature 5 of 5, and alone or at an equal share every run
+  was green. The mechanism is measured.
+
+So such a run proves nothing, yet it read as a failure. **The fix** makes the
+run again, three times at most, where its bounds held and its premise alone
+failed (`r48fix/apply-r48c.py`):
+- `w-16` (counting whole milliseconds) is still red, at the first run.
+- `w-17` (a storm slower than the tick) is red after the three runs.
+- New `w-18` (the run not made again) is red on Linux in the case with a
+  competitor for the first run only (probe 15b).
+- In probe 14, run 2 passes 5 of 5 with that competitor; with the competitor
+  throughout, the test is still red after three runs.
+
+My own probe 15 died at its own check, whose exit status had the wrong sense.
+
+**Committed `5e31d45`** (2026-11-14T01:55:20Z, measured), equal to the
+verified tree (`r48fix/wt-13.diff`). CI run 38 is 43543425064. Round 48 is out
+(`scratch-keep/r48-brief.md`).
+
+Open, owned: T3.22, T0.87, T0.88; the sanitizer jobs' known reds (T1.1); the
+manager not clippy-clean (`volmap.rs:560`); the probe branch on the remote;
+the macOS limit with standard input not a terminal (T0.78); the storm
+item in OPEN-BUGS, which closes once CI shows `test_9p_client` green.
+
 ## 2026-11-13, night: two sabotages gone green, each a real finding; round 46's fixes committed (`6c51bc8`); round 47 out
 
 Stratum tidy. Stratum's `main` is still `471a339`. Round 46's fixes, the
