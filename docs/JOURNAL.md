@@ -22,6 +22,60 @@ needed the operator.
 
 
 ---
+## 2026-11-14, morning: the job-control leg's red was the suite's own job shell; round 48 answered (`f390b0c`); round 49 out; three hours of cores I left burning
+
+Stratum tidy. `f390b0c` on `ci/tidy` (Stratum `main` still `471a339`); CI run
+39 = 43584241627; round 49 (Opus 5.5 max, same family) is reviewing it.
+
+**The hunt.** The instrumented copy ran inside the whole suite twice: 443 ok,
+PASS, both times (`r49fix/jobctl/full-1.log`, `full-2.log`), so it did not
+recur. Reading the leg again, the job shell (a Python fixture standing in for a
+shell) writes its stop report and goes back to a BLOCKING `waitpid`, and its
+handlers (SIGUSR1 = take the terminal and print `[behind N]`) run between
+bytecodes. A signal that lands after the interpreter's last check and before
+wait4 is entered only sets a flag, and wait4 then sleeps until the job changes,
+which a STOPped manager never does. The leg reads the report right after the
+STOP, so a report written first gets the SIGUSR1 within microseconds, which is
+inside that window. That was a hypothesis until measured:
+- `race.py`, the loop alone: 2 of 20000 handlers not run in 1 s, each run only
+  by a second signal; the signal 5 ms later 0 of 2000; the wakeup-fd form 0 of
+  20000.
+- `race2.py`, the leg's OWN `JOB_SHELL` text, every core busy and the shell at
+  nice 19: late at iteration 19454, no `[behind 1]` 10 s after the signal, a
+  second signal ran it. That is chain-10's symptom exactly.
+- The fix waits in `select` on `signal.set_wakeup_fd` with a SIGCHLD handler and
+  `waitpid(WNOHANG)`. `race3.py` (kqueue on the report file as the trigger, a
+  TERM-safe cleanup), before and after in alternating chunks: before 44 late in
+  181240, after 0 in 200000 (`ab3.out`).
+- The whole suite on the fixed tree: 443 ok, PASS (`legs-all-v11.log`). It is the
+  only Python fixture in Stratum's tests with a handler of its own. Plan T0.83
+  records it beside the leg's earlier failure, and the commit message has a
+  paragraph on it.
+So the failure was the test, not the manager. The change under test was not
+involved, but that is shown by the mechanism, not by attribution: the
+`5e31d45` binary build was prepared and never needed.
+
+**What I got wrong.** `amp2.sh` started 8 `while True: pass` loops, then ran
+`timeout ... race.py ... | tail -3`. timeout killed race.py, its child kept the
+pipe open, and tail never ended, so the script never reached its own `kill` of
+the loops. They burned every core from 06:49Z to 09:43Z, past my 30-minute
+lease, and blocked corona's TLC run until corona called on yip. I killed the
+group and three orphans, released the mac, told corona, and wrote the rule into
+the shell-traps memory: no pipe after a timed-out command, children killed in
+`finally` with TERM turned into SystemExit, every waiter time-bounded, and an
+all-core run checked at its expected end. Two smaller slips: a replace-all in
+my own checker turned its counter into `behinds += behinds`; it read as "late at
+0" and I found it in the source, not as a finding. And I first wrote
+`tidy.bundle` with `tidy-mgr` alone where it had held `main` and `tidy` too. The
+list-heads before the move showed three heads; I rebuilt it.
+
+**Unexplained, harmless direction:** the suite's `cargo build` relinked
+`stratum` although no file in the crate or `build/` was newer than chain-10's
+build. `cargo test --no-run` and clippy were measured not to cause it. Every run
+shows the fix's behaviour in the /dev/tty cases (143 in 11 s, where `5e31d45`'s
+binary was still running 19 s on), so the runs tested the fixed code.
+
+---
 ## 2026-11-14, early morning: round 48 read; my own refusal of /dev/tty driven red, then undone; a job-control leg red once in the full suite, being hunted
 
 Stratum tidy. Stratum's `main` is still `471a339`; round 48's fixes are in the
