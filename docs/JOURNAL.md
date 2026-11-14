@@ -144,6 +144,31 @@ shapes. Two witnesses were hardened first (e4d28de4a):
 
 The question waits until the lease is released.
 
+**Audit round 39 over the side branch: 0 P0, 0 P1, 0 P2, 6 P3, all fixed**
+(ec016da32). The reviewer was holotype-reviewer, Opus 5.5 at max effort,
+reporting the same model at start and end. The round was same-family and
+prompted to re-derive. Four of the six were witnesses that a plausible
+wrong kernel would pass:
+- **F1, the maps recheck:** checking the seal before the render instead of
+  after it passed every leg. A second hook after the render now seals
+  there.
+- **F2, the cursor insert:** a plain overlap test passed the successor
+  check's test. Leg k, past the successor and overlapping nothing, now
+  catches it.
+- **F3, the window bound:** the file arm's bound, or `>=`, passed the
+  window check. Two boundary rows now pin it.
+
+The other three:
+- **F4:** the maps render masked interrupts it no longer needs.
+- **F5:** `addrspace_pin`'s contract did not describe its callers.
+- **F6:** a pre-existing errno fidelity bug. MAP_HUGETLB through a
+  descriptor is EINVAL in Linux, read verbatim from v6.12
+  `ksys_mmap_pgoff`; Thylacine answered EACCES.
+
+I also keyed the test step counter on the witness's thread, from the
+reviewer's observation that any Proc's insert could move it. q-ct1 now
+has 18 sets, all compiled in both shapes.
+
 ---
 ## 2026-11-14 (corona, 18:16Z-18:57Z): round 38 -- the witness I strengthened could not pass
 
