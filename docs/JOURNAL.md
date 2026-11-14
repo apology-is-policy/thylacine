@@ -22,6 +22,84 @@ needed the operator.
 
 
 ---
+## 2026-11-14 (corona, 17:42Z-18:13Z): round 37 -- a fork in flight, and a lock the join should not take
+
+Round 37 (holotype-reviewer, Opus 5.5 max, same family; MODEL(start) =
+MODEL(end)) audited vote 122. It found no P0, one P1, one P2 and four P3s.
+I validated every cited file:line against the tree before fixing anything.
+All of them are fixed in corona/procs 11d1c3190, merged into PL 007f43ff6.
+
+**P1-1, the one I had not seen.** `rfork_internal` takes the child's image
+at the clone (proc.c:1751, under `src->lock`) but takes the parent's caps
+at the carve, later and with no lock (:1797). Vote 122's settled rule
+lets a member that unmapped all its shared memory elevate. Interleave a
+peer thread's unmap and a propagating redeem between those two lines, plus
+a debugger that stamped and wrote the shared page through the first child
+while the family held nothing elevated. The in-flight child then gets the
+raised caps over an image that still maps the debugged page.
+
+The parent's elevation itself is sound. What was wrong was the child's
+carve: the old comment "a child published after the check is bounded by
+the parent the check weighed" assumed the child's image was the parent's
+*current* one. The fix linearizes the fork at its clone. The caps are read
+before the clone, and the child gets their intersection with the caps at
+the carve (`proc_fork_carve`).
+
+I rejected the reviewer's other option, counting clones in flight as
+sharers. It would refuse a racing elevation outright, and it needs a
+decrement on every failure path of `rfork_internal`. The witness calls the
+carve. The read before the clone is EL0-only, so it joins the spare put
+and the publication call site as review-only.
+
+**P2-1: my "O(1)" was O(1) work behind an unbounded wait.** The record
+read took the family space's `as->lock` under `g_proc_table_lock`, and a
+clone holds that lock across its whole copy, so round 36 F1 had become
+waiting instead of walking. The read and the publication's link are now
+lock-free:
+
+- the fold, then a release store of the lowered count;
+- an acquire read of the count before `guards_ever`;
+- the link as a release store.
+
+The new claim that needed proving was that no VMA operation takes the
+count through zero while the bytes stay mapped. A reader now sees
+intermediate states inside one `as->lock` hold. I re-read every
+`vma_remove_in` caller (vma.c:473, 802, 895, 1046; burrow.c:1602):
+
+- a split inserts its pieces first;
+- a merge removes a piece beside a counted survivor;
+- a reprotect rollback removes the piece it inserted;
+- `vma_replace_range_in` is the only path through zero, and it is a
+  munmap followed by an mmap.
+
+There is no mremap. The P2's root cause is older and stays open as its own
+item: the clone is O(N²) in VMAs under `src->lock`, and format_maps and the
+mem copy wait on `as->lock` under the global lock. Both are enqueued
+(OPEN-BUGS 17:55:58Z) for right after this landing.
+
+**P3s.** The clone's adopt arm had no witness, and the reviewer showed its
+get-omission mutant is a silent UAF. The new witness takes an extra
+reference on a short count, so a broken system fails the test, not the
+boot. The rival witness could not see where its ORs landed; the rival
+child now carries CAP_KILL. I also fixed stale text and the lifetime
+witness's unlocked swap.
+
+**Mutants.** procs7 now has 51 sets:
+
+- MJ14 (adopt without the get), MJ15 (the rival ORs into the spare) and
+  MJ16 (the carve without the clone-time bound) are new;
+- MJ1, MJ6, MJ7 and MJ12 were re-anchored on the lock-free code;
+- MJ3 now also fails rival_fork.
+
+Re-deriving vote 124's predictions turned up a set I would have missed:
+MS6 now also fails `share_family_counts_every_piece`, whose split is a
+protect. All 51 sets compile -Werror on PL. The predictions were written
+at 18:06:25Z, before any boot.
+
+The close is dirty, because a lock came out of a read. Round 38 is
+running on vote 124 and these fixes together. Nothing is booted yet.
+
+---
 ## 2026-11-14 (corona, 17:05Z-17:40Z): votes 122-125, the share family, and a private image's nodes
 
 The operator answered the four questions round 36 left (votes 122-125, all
