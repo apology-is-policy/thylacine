@@ -22,6 +22,78 @@ needed the operator.
 
 
 ---
+## 2026-11-14, midday: the pause made poll's timeout, shown on macOS 15 before the commit (`09c6628`); round 50 out
+
+Stratum tidy. `09c6628` is on `ci/tidy`, not merged; CI run 40
+(43594474206) and round 50 are running.
+
+**The fix.** OwnOutput's pause after a poll that cannot watch the descriptor
+is now `poll(NULL, 0, ms)`, not `thread::sleep`. `poll_ms` now rounds up at
+every caller. Rounded down, a pause under a millisecond became 0, and the
+room-said-but-refused path would spin; the sleep had hidden that.
+
+**The /dev/tty unit test.** It now runs at the screen's tick (100 ms) with a
+1 s limit, and bounds the give-up from above at 1.25 s. At the old values
+(20 ms tick, 300 ms limit) the runner's stretch would have been hard to
+separate from noise: a 1 ms sleep took 5 ms there.
+
+**Round 49's three P3s** each got a witness in a child of the test binary,
+leading a session with a pty:
+- the /dev/tty fallback:
+  - its premise: an open by name of the shut node must fail with EACCES;
+  - the controlling pty's open, made again, is /dev/tty's, and its rows
+    show it is the same terminal;
+  - another pty's open gives none;
+- the held end's own reading: 143, or 1 with nothing waiting.
+
+**Six new sabotages.** All six were run here (`r49fix/r50/sab-r50-1.out`).
+Five are red at their checks: the pause half again as long (1.418 s), the
+wait rounded down, the fallback removed, the fallback for any terminal, and
+the end reading only the noted signal. The sixth, the pause a sleep again,
+is green here, as the 9% stretch measured here predicts.
+
+**Probe 19** (43590985815, the tree plus probe-only prints) ran before the
+commit, because only the runner can show the stretch.
+
+On macos-15:
+- whole suite: 443 ok;
+- both /dev/tty cases: 143 in 10.7 to 11.3 s over four runs, the same as
+  its pty cases (10.9 to 11.5 s);
+- the unit test: given up in 1.09 to 1.11 s, with 17 tries;
+- the pause a sleep: red there, given up in 1.904 s.
+
+On ubuntu:
+- whole suite: 449 ok;
+- both /dev/tty cases: 10.3 s;
+- the unit test: 1.0015 s;
+- the backoff's and both pause sabotages are green, because Linux's poll
+  watches /dev/tty.
+
+The runner's sleep stretch grew within the job, from a 146 ms median to
+215 ms for a 100 ms sleep; poll's timeout went from 101 to 106 ms.
+
+**Not explained.** The fixed unit test gives up 1.09 to 1.11 s after the
+asking on macos-15. The arithmetic predicts about 1.03 to 1.08 s: 127 ms of
+ramp, counted in full, then nine 100 ms waits, each losing poll's overshoot.
+The gap of 20 to 30 ms is unmeasured. It sits well inside the bound and
+well clear of the sabotage, but no cause is claimed.
+
+**Local checks:**
+- unit tests: 200/200;
+- leg suite: 443 ok;
+- clippy: no warning on an added line;
+- texts: T0.83, T0.85 and SPECIFICATION.
+
+The commit message also corrects `f390b0c`'s:
+- 110 sabotages, not 111;
+- the SKIP_MAIN "DIFFERS" line means nothing;
+- "143 in 11 s" was this host's figure, not macOS 15's.
+
+**One slip, caught.** `git push origin $C:refs/...` in zsh applied the `:r`
+modifier to `$C`, and the push refused the mangled refspec. Re-run with
+`${C}`. That trap was already in memory; I added this recurrence.
+
+---
 ## 2026-11-14, late morning: CI red on macOS 15, measured to a stretched sleep; round 49 read
 
 Stratum tidy. `f390b0c` stays on `ci/tidy`, NOT merged: CI run 39 is red.
