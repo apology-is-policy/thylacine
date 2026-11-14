@@ -169,6 +169,72 @@ I also keyed the test step counter on the witness's thread, from the
 reviewer's observation that any Proc's insert could move it. q-ct1 now
 has 18 sets, all compiled in both shapes.
 
+**20:57Z-21:35Z, while the gate held the mac: a red host checker on the
+tip I was about to land.** I compiled the overrefund counter (below) and
+ran the one host checker that slices `addrspace.c`. Its clean modes
+passed. Its mutant mode crashed at the first `early-destroy` case:
+`AssertionError ('early-destroy', 'if (pre > 1) return;', 2)`. My vote-122
+commit 353062c12 put a second `if (pre > 1) return;` into the slice
+(`share_family_put`), beside the lifetime guard the mutant means. It is on
+corona/procs and on PL a6add507f; main has one.
+`tools/test-host-checkers.sh` (GATES.md) runs every checker in every
+mode, so it was red on the landing tip. The procs7 gate never runs it.
+This is the 10-22/11-12 lesson again: run every host driver and its
+mutants on the series tree before the lease. Recorded as OPEN-BUGS
+21:19:05Z.
+- **The fix is d693e5684 on the PL, tools only.** Both cases now anchor
+  on the guard plus the owners check that follows only it. 24 PASS: the
+  2 clean modes and all 22 mutants. `kernel/` is the gated a6add507f's, so
+  the kernel gate stands for it.
+- **All 52 host checkers are green for d693e5684's content.** 40 ran in
+  the PL tree. `test-tapestry-payload-borrow` failed there for want of a
+  host libhalcyon build (an environment red, not a source one). It passed
+  4/4 from the gate's env tree: identical checker and libtapestry/libhalcyon
+  sources, and an rlib (11-11) newer than their last change (11-04). The
+  11 Pouch checkers passed against the env's musl tree, built 11-12 from
+  a series last changed 11-05. The run touched 0 files in it.
+- **Wrong turn:** my first run passed 41 checker names as ONE argument,
+  because zsh does not word-split an unquoted variable. The runner said
+  "1 run, 1 not passing", which read as a failure; a split rerun was
+  needed.
+
+**Side branch, test hygiene (7435a40ca, OPEN-BUGS 2026-11-13T20:46Z).**
+Five image tests asserted while holding Burrow refs. They now read every
+value, drop their refs, evict, and only then assert; the assertions are
+unchanged. Two q-ct1 sets witness it both ways, one variable apart:
+- **MH1** drops the `qid.vers` term from `key_match` and must fail
+  exactly the vers test.
+- **MH1O** runs the same mutant over the old test file and must fail
+  five: the vers test strands a live entry, and each later image test
+  counts it.
+
+The rest of that bug's sweep closed by reading. Every other test that
+reads a global count absolutely resets the state at the start of each
+test: devsrv, devcap, the 9P larder client and the kstack cache. The
+runner settles the scheduler between tests (test.c:3786). The limit is
+stated in the entry: only zero-argument getters compared against a
+literal were enumerated. `nt-mutants.sh` now skips `kernel/test/*` files,
+which a production build never compiles (kernel/CMakeLists.txt:12). q-ct1
+has 20 sets, all compiled in both shapes.
+
+**The 00:40Z overrefund counter is written, unbooted, on its own branch**
+(corona/clamp-count d27fa7359, off the side branch). The five space
+uncharges still floor at zero, and now also count each refund they could
+not cover. The count appears on `/ctl/memory`'s new last line,
+`overrefund:`; every reader looks keys up by name. The runner checks it
+per test, as it already does for the accounts' `unpaired`. Fixtures that
+parked a count by hand now put back the value they found instead of
+zero. I read each one: every zero was exact today. It has its own branch
+because the first boot is exploratory. A production path that
+over-refunds would turn a test red there, and that red would be a
+finding, not something to fold into q-ct1's predictions. Its audit is
+owed in round 40.
+
+**Vote 126 is scoped against the code.** The copy is devproc.c:2238-2260.
+After the maps pin and the reaper fix, it is the only DIRECT space-lock
+wait under the table lock: I checked 52 direct takes in 12 files.
+Indirect takes were not enumerated.
+
 ---
 ## 2026-11-14 (corona, 18:16Z-18:57Z): round 38 -- the witness I strengthened could not pass
 
