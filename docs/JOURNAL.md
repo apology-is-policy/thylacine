@@ -22,6 +22,78 @@ needed the operator.
 
 
 ---
+## 2026-11-14, late afternoon: round 51 clean, its three P3s answered (`f3fbf37`); batch and gate green under the lease; seven sabotages found stale
+
+Stratum tidy.
+
+**CI run 41** (43600125313, `0625b10`) matched run 40. The five sanitizer
+jobs failed the same suites as runs 38 and 40 (`scratch-keep/ci/san41/`).
+My first extractor of those suites misread them: it took only the block
+after "The following tests FAILED", and ctest's own error line lands inside
+that block. Checked against the raw lines, then replaced by a pattern over
+the whole log.
+
+**Round 51** (Opus 5.5 max, same family; MODEL start = end) came back clean:
+0 P0, 0 P1, 0 P2, 3 P3. All three are answered in `f3fbf37`, in tests, the
+batch and texts; the manager's code is unchanged, so no round 52 is owed.
+- **The prompt leg.** `prompt_end` typed half a second after it saw the
+  prompt's mode: the same window the unit test was fixed for, closed only by
+  a duration. It now types once the terminal has something to read, looked
+  at with select and never read, and checks its own premise that nothing is
+  written before the set. fl-51c (the old sleep, set and drop 1.5 s apart)
+  is red, and fl-51d (the wait, same widening) is green as wanted.
+- **Witnesses never seen red.** The fallback's checks for O_WRONLY and
+  FD_CLOEXEC, and its give-up half, now have fl-49c, fl-49d and fl-49e. The
+  order the prompt fix rests on, label after drop, has fl-51b. All red.
+- **Texts.** 0625b10's message called its local unit run "this tree", but
+  that run (13:10Z) came before the prompt test's last edit (13:25Z). This
+  is the posture rule's own case, caught by the reviewer from file times. CI
+  41 is now cited for that tree.
+
+The reviewer also noted, without prosecuting it, a moment between a new
+volume's two prompts when echo is on. It is the type-ahead class T0.72
+already states (two readpassphrase calls have it too), so T0.72 now names
+it and the code is unchanged.
+
+**A second red, measured, not dismissed.** fl-51c also left host-fs serving
+19 s after a TERM. Read from the code, that is the documented rule (T0.70,
+T0.83): a stop sent by kill at the prompt takes effect at Enter. Measured
+(`r49fix/r52/hunt/term-at-prompt.out`): the one daemon there is host-fs;
+the manager and it are still alive 19 s after the TERM; Enter ends both at
+once, with "asked to stop at the passphrase prompt" and rc 1.
+
+**CI run 42** (43604282909, `f3fbf37`) is as run 41, with the changed leg
+green on both runners.
+
+**Under the Mac lease** (14:20Z to 15:14Z, released at once):
+- **The batch's main part on `f3fbf37`** is green. It ends "restored tree
+  builds the dist binary byte for byte".
+- **One line read "3 of 6 clean"** where 11-11's read "6 of 6": gcc's
+  `XXH_STATIC_LINKING_ONLY` redefinition in `third_party/xxHash_src/xxhash.c`.
+  This was not new. `9ebae8d` put third_party back byte for byte and
+  measured the warning; T1.1 records it.
+- **The Thylacine gate on a clone of `f3fbf37`** is green: suite,
+  cross-reboot and four interactive scenarios.
+
+**Found: seven sabotages stale since `0625b10`.** A dry run of all 341
+entries said DID NOT APPLY for kx-1, kx-1u, kx-15, kx-15u, kx-16, kx-17 and
+kx-17a. Their patterns named the write's local `waited`, which round 50's
+fix made the field `self.waited`. That commit's chain ran only the entries
+near the change, so for two commits the checks behind those seven were
+unwitnessed. Round 51 called the struct change a pure refactor, and for the
+product it was; for the batch it was not.
+
+They are re-pointed, and every entry applies again. A new rule for me:
+after a refactor of sabotaged code, dry-run every entry, not the
+neighbours.
+
+**In flight:** the 227 manager-side and slate entries on `f3fbf37`, niced,
+no lease. My first filter for that set matched `$MK` as a prefix of
+`$MKR`/`$MK2`, which would have pulled in the C entries for mkfs; caught by
+reading the classification, then fixed. Stratum `main` stays at `471a339`
+until that run is read.
+
+---
 ## 2026-11-14, afternoon: CI 40 green, round 50 clean, its four P3s answered (`0625b10`); a prompt test red once, its trigger measured; round 51 out
 
 Stratum tidy.
