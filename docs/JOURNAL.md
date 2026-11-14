@@ -22,6 +22,66 @@ needed the operator.
 
 
 ---
+## 2026-11-14 (corona, 19:01Z-): the gate's first leg -- two witnesses whose headroom forgot the tables
+
+The procs7 gate on PL 41e7ccea9 stopped at its first leg. The clean
+kernel failed two of 2513 tests (19:01:17Z), both at "the fault is
+served": `demand_page.file_private_single_fill_pays_its_node` (vote 124,
+715c5cf12) and `..._single_fill_loser_refunds` (round 38, 43deaebd7).
+Neither had ever booted. Both are fixtures of mine, so this is the same
+kind of miss as round 38's F1, one round later: a test written, predicted
+PASS and audited, but never run.
+
+**The cause, read from the code first.** Each test tightens the payer's
+cap to exactly what the fill needs: `page_count + 2` (the page and its
+node), and `+ 4` (the fill's page plus the racer's page and node). But
+the faulting space's own L1/L2/L3 tables are charged under the same cap
+when the PTE install builds them (mmu.c, B-1a' audit F1). A refused table
+charge fails the fault after the record install (fault.c:1098-1102). On
+a fresh space, USER_VA (0x10000000) needs three tables, and three is
+more than either budget has left. The numbers fit both reds. They also
+explain why `node_hand_over_adopts` passed on the same budget: its fault
+charges the child's tables, not the tight payer's. And two screens up,
+`readahead_clamps_to_headroom` already builds its tables first and
+asserts "the clamped fault built no table (the headroom is the pages')".
+I copied that test's numbers, not its preparation.
+
+**Swept before fixing.** I checked every tight-budget site in the kernel
+tests for the same hazard. The ones that matter most would be refusal
+legs, which a table charge could satisfy in place of the charge they
+claim to witness:
+- **demand_page.c:2205 and 2260:** they build the tables first.
+- **demand_page.c:2304 and 2627:** they charge the child's tables, not
+  the tight payer's.
+- **The two shared_anon refusal legs (567, 758):** they are refused at
+  the node charge, which comes before any table, and their controls run
+  with the full budget restored.
+
+Only the two reds were affected.
+
+**Fix (corona/procs 6aac12a10, PL a6add507f).** `v124_build_tables`
+faults an anonymous page beside the image, under the same L3 table,
+before the budget is set. Both tests now assert that premise: the tables
+are built, and `pgtable_pages` does not move across the measured fills.
+A fixture whose headroom absorbs a table charge now fails on the premise
+line, not on the property. No mutant set touches the lazy private
+anonymous path, so every prediction stands. The ones for MN1/MI1 ("r1
+HANDLED: the page alone fits") and MI6 ("rec = 3") had silently assumed
+the tables fit; now they do. Recorded as a recurrence in
+bug_222_detector_on_an_untested_premise.md: a tight-budget fixture
+lists every charge on its axis and asserts that the excluded ones did
+not move.
+
+Re-gate armed 19:11Z (mac lease) on a6add507f. The host set and
+compile-m7 were not re-run: the diff from 41e7ccea9 is the test file
+alone, which no host tool reads and no mutant names.
+
+The re-gate's D leg on a6add507f (19:17:01Z): 2513/2513 PASS. Both
+repaired tests passed with their premise lines holding: the tables were
+built, and the fills built none. Red without the tables, green with
+them: the cause read from the code is now observed.
+
+---
 ## 2026-11-14 (corona, 18:16Z-18:57Z): round 38 -- the witness I strengthened could not pass
 
 Round 38 (holotype-reviewer, Opus 5.5 max, same family; MODEL(start) =
