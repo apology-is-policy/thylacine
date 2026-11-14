@@ -22,6 +22,72 @@ needed the operator.
 
 
 ---
+## 2026-11-14, afternoon: CI 40 green, round 50 clean, its four P3s answered (`0625b10`); a prompt test red once, its trigger measured; round 51 out
+
+Stratum tidy.
+
+**CI run 40** (43594474206, `09c6628`) is green on both Manager jobs, macOS 15
+included. The five reds are run 38's sanitizer jobs, and each fails the same
+suites (compared per job, `scratch-keep/ci/san40/`; T1.1).
+
+**Round 50** (Opus 5.5 max, same family) came back clean: 0 P0, 0 P1, 0 P2,
+4 P3. All four are fixed in `0625b10`:
+- **The /dev/tty test's upper bound.** It spent the count's own last tick,
+  27 to 100 ms, out of a budget meant for lateness. OwnOutput now keeps its
+  count as a field, and the test bounds the give-up's time past that count
+  at a quarter of the limit. Every run prints the time, the count and the
+  tries, so CI records the margin.
+- **The fallback's open.** The test checked which terminal the open was,
+  not that the open does not wait. It now asserts O_NONBLOCK, O_WRONLY and
+  FD_CLOEXEC, and gives the open up on the full terminal; new sabotage
+  fl-49b.
+- **`poll_ms`** now rounds nanoseconds up.
+- **Texts:** the Fixed cells of T0.83 and T0.85, and the Seen sentence.
+  With the sleep, the leg had also passed at 15 and 16 s, so it can see a
+  stretch only past 19 s.
+
+The reviewer's design option, counting a late wait above the tick, is
+closed with a reason: the tick cap is the rule that a stopped manager is not
+charged for its stop, and poll's timeout was measured tight.
+
+**Wrong turn, caught.** Probe 20 did not parse. A one-line `run:` value held
+`note: an open`, and YAML reads colon-space as a mapping. A scan for that
+pattern found it in the broken file and nothing in the regenerated one.
+Probe 20b ran (43598449513).
+
+**Found by the probe: a prompt test red once.** On macos-15 the whole unit
+run went 199 of 200. The failure was
+`on_a_terminal_the_mode_is_set_for_the_keys_and_restored_after`, "Ctrl-C
+never reached the prompt", and it had never failed in any earlier log.
+
+It went into OPEN-BUGS first, then I hunted it. The code suggested a
+mechanism. `set_dropping_input` sets the mode, then drops what was typed:
+two calls since `327d6e9`. The test typed as soon as it saw the mode set.
+
+Measured (`r49fix/r51/hunt/`):
+- with a 50 ms sleep between the two calls, the test failed 5 times in 5,
+  with CI's exact message;
+- with the test sending keys once the prompt's label is shown (written after
+  the drop, as a person types after seeing it), it failed 0 times in 5;
+- all 22 prompt tests passed three times, both widened and not.
+
+So the trigger was the test's. The product drops only what came before its
+label. The fix is in the test's helper, with sabotages fl-51 (red) and
+fl-51a (green, marked). Round 51 is asked whether a person's keys could be
+lost the same way.
+
+**On macos-15** (probe 20b, before the prompt test's fix):
+- the /dev/tty test gives up 1.048 to 1.070 s after the asking, 12 to 21 ms
+  past its count;
+- the pause a sleep: 1.63 s, 0.60 s past its count, red.
+
+**Local:** sabotages as wanted; 200 unit tests; leg suite 443 ok; no clippy
+warning on an added line.
+
+**In flight:** CI run 41 (43600125313) and round 51, a follow-up round
+because OwnOutput's count moved on the stop's soundness surface.
+
+---
 ## 2026-11-14, midday: the pause made poll's timeout, shown on macOS 15 before the commit (`09c6628`); round 50 out
 
 Stratum tidy. `09c6628` is on `ci/tidy`, not merged; CI run 40
