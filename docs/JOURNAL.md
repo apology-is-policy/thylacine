@@ -22,6 +22,79 @@ needed the operator.
 
 
 ---
+## 2026-11-15 01:35Z to 03:17Z: step B written and reviewed (branch `stratum-src-b`, not landed); IM-1 freezing joey's drainer measured real
+
+Waiting for aux and corona to confirm their branches carry step A (vote 128's
+gate before `~/projects/stratum` moves), so step B went onto a branch in
+`~/projects/thylacine-b3h3` instead of sitting idle.
+
+**Step B** (`f7c81370a`, `6de73a94b`, review close `9672cd315`).
+- **The change.** `stratum_src_dir` is now `$STRATUM_SRC`, or else
+  `~/projects/stratum`, and nothing more.
+- **The refusal.** A checkout from before the move is refused by a new
+  `stratum_src_ok`, which names the pull.
+  - I first believed such a checkout "silently builds v1". The review measured
+    otherwise: v1's root configures but has no `stratumd` target, so the build
+    fails loudly, with an error that names no fix.
+  - The other claim, "the build dir is kept for after the pull", was also
+    false. A pulled checkout drops its dirs once, because they were configured
+    from its `v2/`.
+  - Both claims were corrected in the dossier and in the close. The first
+    commit's message keeps them.
+- **Pointers.** 64 live `stratum/v2` pointers now name the root. Each target
+  was checked against `f3fbf37` first.
+  - One, `ERRORS.md:610`, was already dead in both layouts (`error.h` never
+    existed). It now names `include/stratum/types.h`.
+- **The review** (holotype-reviewer, Opus at max effort, same family): 0 P0,
+  0 P1, 2 P2, 12 P3, all fixed or closed with a reason.
+  - The P2 that mattered: the refusals the change exists for had no witness.
+    Deleting either builder's refusal left the test at 26/26.
+    `test-stratum-src.sh` now slices the builders out of build.sh, stubs cmake,
+    and asserts: refuse first, no cmake call, nothing touched.
+  - The other P2 is the landing itself. The shared checkout holds uncommitted
+    `v2/` edits, so the printed `pull --ff-only` aborts there. And 37 worktree
+    heads without step A look for `v2/`. Vote 128's move (not a pull) keeps the
+    edits. The annex records what an old branch does.
+  - Real defects fixed on the way:
+    - `CDPATH` made every build cold;
+    - a source named like an option ended the helper silently;
+    - the host tools' stale check ignored `third_party/`;
+    - PRESERVE needed a Stratum source it never uses;
+    - `kernel` and `all` refused only after the kernel and userspace steps.
+      A preflight now refuses first: measured, the kernel ELF's mtime is
+      unchanged.
+- **Tests:** 57 (was 14 before step A) plus forage's 112.
+- **Sabotages** (`xthyla/srcsab/r4`): 41, of which 38 are red. The 3 that
+  survive are the predicted equivalents.
+
+**F4, measured.** OPEN-BUGS 2026-11-14T19:55Z is real.
+- **The probe:** a private stratumd that, on any request naming `f4-burst`,
+  writes 64 KiB of time-stamped stderr 5 s later.
+- **Control (no episode):** 256 lines, largest gap 4 ms.
+- **Under a held 20 s IM-1 episode:** no line reached the console during the
+  hold. The stamps jump 15.0 s between lines 16 and 17, the 4 KiB pipe boundary.
+  The stratumd thread sat blocked in `write` until END. Two runs of two (`xthyla/run8c`).
+- **Two wrong turns before that, both caught by the control leg:**
+  - The first probe hooked `h_walk`. The kernel looks names up with
+    `Twalkgetattr` (`kernel/9p_client.c:2137`), so the probe never fired.
+  - The second time, the harness's BREAK overtook the typed `ls` line. Corvus
+    took its Enter as the empty panel's dismissal: END came 1 ms after the
+    panel, and the `ls` never ran. Ctrl-A b is now sent only after the probe's
+    "armed" line.
+- **Still open:** which real stratumd threads write stderr at runtime, and
+  whether the episode's consumer needs one of them to END. That is the deadlock
+  arm, to trace, not infer.
+- **The fix is a design question.** I-27's freeze of non-attached writers is the
+  anti-spoof property. Joey must keep reading while the console refuses.
+
+**Found and asked about:** `~/projects/stratum` has a linked worktree,
+`~/projects/stratum-astra`. Moving the checkout aside breaks Astra's git link
+unless her one-line `.git` file is repaired. That is a question for the
+operator.
+
+**Not done:** Codeberg is still behind (no credentials).
+
+---
 ## 2026-11-14 evening to 2026-11-15 01:28Z: step A and joey's last words land on Thylacine main (`2586a611a`)
 
 Stratum tidy, the Thylacine side. Operator votes 126 (step A: land after a
