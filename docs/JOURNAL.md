@@ -22,6 +22,97 @@ needed the operator.
 
 
 ---
+## 2026-11-15 03:20Z to 07:30Z: the checkout moved; joey's drainer split (branch `f4-drain`, not landed)
+
+**Two operator votes** (one AskUserQuestion; answered by 06:22Z, after about
+three hours).
+- **130: move, then repair.** `~/projects/stratum` had a linked worktree,
+  astra's `~/projects/stratum-astra`. A plain `mv` breaks its one-line `.git`
+  file.
+- **131: split joey's drainer into a reader and a printer** (in joey only).
+  The alternatives were a non-blocking console write (EAGAIN for a frozen
+  writer) and a kernel buffer for frozen writers. Both would widen
+  `kernel/cons.c`'s I-27 surface.
+
+**The move** (votes 128 and 130).
+- Corona confirmed at 06:23Z, aux at 06:34Z (aux-3-mac-trust `5b08f35d1`).
+- At 06:35:48Z `~/projects/stratum` went whole to `~/projects/stratum-pre-tidy`
+  (`471a339`, 54 status lines kept). A clone of GitHub main `f3fbf375b` took
+  its place.
+- `git worktree repair` rewrote only astra's `.git` file. Her branch is still
+  at `7dd103d`.
+- Peers were told before and after. Her handoff note is `docs/handoffs/059`
+  (`d3cebe0cb`).
+- The clean rebuild at the end of the witness run below built from the new
+  checkout. It dropped the two build dirs configured from the probe tree:
+  step B's `stratum_build_dir_fits`, against the real moved checkout.
+
+**The drainer split** (`5c4c7d28d` on `f4-drain`, which is stacked on step B).
+- **Reader.** Copies the pipe into a 16 KiB SPSC ring and never touches the
+  console.
+- **Printer.** Writes the ring out. An episode parks the printer and nothing
+  else, and a short write is now re-sent.
+  - The old drainer dropped the rest of a short write silently. `sys_puts` is
+    documented to return short (`kernel/syscall.c:290`).
+- **Full ring.** Bytes that don't fit are counted. A line reports the count at
+  the place they were lost, using a 128-byte reserve.
+- **Boot self-test.** A stand-in frozen console checks all of this.
+- **Is an ordinary user able to trigger the drainer?** I looked for a way to
+  make the real stratumd write on demand, for a committed real-path witness.
+  None: the `/srv` connect gate refuses an ordinary user before stratumd sees
+  the dial (`srv-connect-gate.exp`). That also leaves the accept-loop arm of
+  the deadlock hypothesis without an unprivileged trigger.
+
+**Witness run9** (mac lease 06:44-07:3xZ). Evidence is in
+`stratum-private/b3h/scratch-keep/xthyla/run9`. Probe v2 (`0b3117b`, private)
+reports the longest single `write(2)` of the burst 25 s later, because the
+fixed drainer drops stamps along with the rest.
+- **Fixed joey, 2 runs of 2.** SAK leg: longest write 131-203 us. No line
+  during the 20 s hold, so the freeze holds. After the episode, 64 lines and a
+  gap line; the count is byte-exact (65600 - 16256 = 49344).
+- **Main's joey.** Longest write 15.023 s, at line 16. The new reading tells
+  the fix from the bug.
+- **The no-SAK burst ALSO drops** (fixed joey: 49342 of 64 KiB, burst 1 ms).
+  Main's joey printed all 256 lines by slowing stratumd to console speed
+  (247 ms). This is a behaviour change, and it goes to the operator as a
+  question: drop when the ring is full (as voted), or drop only once the
+  console has taken nothing for about 100 ms.
+- **The self-test passes on the boot.**
+- **Sabotages.** s2-s6 each fail the boot with their own message. One message
+  differed from my prediction: s3 says "fewer bytes printed: 6400", the same
+  cause found by a check that runs earlier.
+  - **Wrong turn:** s1 (the reader prints directly) did not compile
+    (`-Werror`: `sd_ring_put` was left unused). test.sh then booted the clean
+    image already in `build/` and read "MISSED". A stale image was standing in
+    for the sabotage. run9b reruns it with the call kept referenced, and
+    refuses to boot after a failed build.
+
+**Review round 1** (holotype-reviewer, Opus at max effort, same family):
+0 P0, 0 P1, 2 P2, 5 P3. None of the findings is in the implementation; they
+are in the witness.
+- **F1.** The self-test never thaws while bytes are still arriving. So the
+  gap-branch success arm, the wrap, the zero-return retry, a count above zero
+  and the newline rule all go unwitnessed.
+- **F2.** The self-test runs while joey is console-attached. A reader calling
+  `t_puts` would pass it.
+- **P3s:**
+  - F3: retry forever on a stalled console;
+  - F4: the settle with no printer;
+  - F5: the settle's ring conjunct has no witness;
+  - F6: four doc sentences;
+  - F7: 3 s budgets.
+- **Drafted, not applied** (`stratum-private/b3h/scratch-keep/xthyla/f4fix`): `fix1.py`, `selftest2.c` (four
+  legs, and a read-back that checks stream continuity) and
+  `check-drain-reader.py`. The last checks the call graph of the built ELF
+  from `sd_reader_main` against a syscall allowlist taken by name from the
+  kernel enum, and fails closed. Its self-test is 10 of 10; on the real joey
+  it reaches 3 functions and 5 allowed syscalls.
+
+Open: the operator's drop-policy answer, then the fixes, a new witness run,
+a follow-up round (the fixes change behaviour on the surface), then step B
+and the split are gated together and landed.
+
+---
 ## 2026-11-15 01:35Z to 03:17Z: step B written and reviewed (branch `stratum-src-b`, not landed); IM-1 freezing joey's drainer measured real
 
 Waiting for aux and corona to confirm their branches carry step A (vote 128's
