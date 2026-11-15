@@ -22,6 +22,83 @@ needed the operator.
 
 
 ---
+## 2026-11-14 evening to 2026-11-15 01:28Z: step A and joey's last words land on Thylacine main (`2586a611a`)
+
+Stratum tidy, the Thylacine side. Operator votes 126 (step A: land after a
+gate) and 127 (joey's last words: audit, then land).
+
+**Step A** (`be1348edd`): 82ceb29ec from b3i, picked onto main. build.sh took
+it cleanly; the build dossier conflicted only with main's new paragraphs on
+the qualification levers, and keeps both.
+
+**joey's fix was widened before it was committed** (`007b036e7`). The patch
+the operator approved (`xthyla/joey-words.py`, booted 11-12) parked only at
+the attach failure. joey's main returns at some 400 places, 283 of them after
+the #370 drainer is up, and every one ends the boot and the drainer with it.
+So main became joey_main, and a wrapper waits (`sd_drain_settle`, bounded at
+100 parks of 10 ms) until the drainer has caught up.
+
+**Wrong turns, each caught before the review returned:**
+- I applied the joey patch while step A's cherry-pick was still open. It was
+  caught at `git status`; the step A commit went in without joey.c.
+- The settle parked `REAP_PARK_MS`, which exists only under
+  `THYLA_BOOT_PROBES`. So the production joey did not compile. Found by
+  compiling joey.c alone in all three shapes (`012a7312b`).
+
+**Review round 1** (Opus 5.5 max, same family): 0/1/0/2, plus 1 P2 outside
+the diff. All closed in `4717c14d3`.
+- F1 [P1], in step A: `stratum_build_dir_fits` ended build.sh without a word
+  when the cached tree is gone, the case it exists for. `was="$(cd ...)"` is a
+  failing plain assignment under `set -euo pipefail`. Its test ran without
+  `-e`, so the gone-tree case passed. The test now calls the helper as
+  build.sh does. Eleven sabotaged copies, each red.
+  - The ten copies made 11-12 were in a scratchpad and were lost. This time
+    they are kept (`xthyla/srcsab`).
+- F2 [P3]: a chunk the drainer had read but not yet counted was invisible to
+  the settle. The drainer now polls, then counts each chunk before the read
+  that takes its bytes out.
+- F3 [P3]: the dossier's rule overreached. A fault, a kill or
+  `__stack_chk_fail` skips the wrapper.
+- F4 [P2, pre-existing]: an IM-1 episode parks the drainer once joey has given
+  up the console, and stratumd's pipe then fills. Read from code, not measured.
+  Queued: OPEN-BUGS 2026-11-14T19:55Z.
+
+**Round 2**: 0/0/0/3 (the helper's `sed` assignment, the test wrapper blind to
+`exit 0`, a dossier sentence). Fixed in `2586a611a`; twelve sabotages red. It
+proved the "one place" claim from the pipe ring lock's acquire and release.
+
+**What the boots showed** (`xthyla/run5`, `run6`):
+- Without an injected delay, the refusing stratumd (e7e776d) printed its reason
+  before joey's FAILED line in 10 of 10 boots on main's tree, WITH the settle
+  and WITHOUT it. That pair does not discriminate on main. On 11-12, b3i's tree
+  lost the line in 2 of 2.
+- What discriminates is a 100 ms park put between the drainer's read and its
+  print:
+  - counting before the read (the code), the reason printed AFTER FAILED,
+    3 of 3 and 1 of 1 on the rebase;
+  - counting after it (the old order), it was lost, 3 of 3 and 1 of 1.
+- A failing `test.sh` takes about 2 min on main: its lean `--production` build
+  guard runs first. That guard also built the production joey for real.
+
+**The narrow Stratum gate passed twice**, on `c04aa3fb5` and on the rebase
+onto `71ef66358`: the image built as every peer finds Stratum (v2/ today),
+both build dirs dropped for the tidied tree, test.sh, cross-reboot, and
+ls-ci, dev-accounts, ls-bghome-stall and srv-connect-gate on the CI image.
+- The prebake dropped 1 dir, not 2. Measured: main's newer pouch patches
+  rebuilt the sysroot, and that rebuild removes `build/pouch`, stratumd's dir
+  included, before stratumd is built.
+
+**Main had moved 30 commits** (corona, kernel memory work, no shared file)
+while the gate ran. The five commits were rebuilt on `71ef66358`, with
+messages rewritten to the new hashes, and gated again. corona was asked to
+hold main pushes. GitHub main = `2586a611a` (ls-remote 01:28Z). Codeberg
+refused the push (no credentials) and is behind.
+
+**Open:** aux and corona to merge main and confirm; then vote 128 moves
+`~/projects/stratum` aside, and step B follows. OPEN-BUGS 19:55Z (the IM-1
+drainer freeze) is next after that.
+
+---
 ## 2026-11-14, late afternoon: round 51 clean, its three P3s answered (`f3fbf37`); batch and gate green under the lease; seven sabotages found stale
 
 Stratum tidy.
