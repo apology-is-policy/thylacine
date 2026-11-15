@@ -22,6 +22,73 @@ needed the operator.
 
 
 ---
+## 2026-11-15 (corona, 06:26Z-): vote 132 -- the mem copy stops waiting under the global lock
+
+Resumed from a self-compaction at 06:26Z with shared anonymous memory
+landed (main 71ef66358, then main's own 2586a611a) and the operator's
+answer to the mem-copy question: "Trylock, retry outside" (asked as
+"vote 126", recorded as vote 132 -- main had used 126-131).
+
+**Scripture first (d7bda6370, corona/clone-tail).** The hold rule turned
+out to live in DEBUG-FS-DESIGN 3.2, not where my notes said: "every /proc
+reader that tests [the seals] runs under that same lock and renders
+there too -- except ns and maps". The new sentence sits there: mem copies
+inside the hold that admitted it, but never waits for the space's lock;
+busy -> pin, drop, wait outside, re-run resolve + gates + copy, eight
+tries, then the not-stopped -1. The same commit fixed 3.3's fast-path
+sentence (OPEN-BUGS 06:25Z): `proc_image_join_locked` (proc.c:3050) asks
+the space's record first, then returns on `addrspace_owner_count <= 1`,
+not on `addrspace_ref_count == 1`.
+
+**The change (8b01d0afd).** `devproc_mem_walk_cb` now `spin_trylock`s the
+space's lock (interrupts are already masked by `proc_for_each`); busy pins
+the space and copies nothing; `devproc_mem_rw` waits with interrupts on
+(as the maps render does), unpins, and walks again. The witness,
+`devproc.mem_waits_outside_the_hold`, makes the contention real: a hook
+takes the space's lock under the hold and gives it back at the wait point.
+The probe for "not under the table lock" is `irqs_masked()` at the wait
+(the table lock is always taken irqsave), with the same probe under the
+hold as its control and the test thread's own state as the premise.
+Mutants MM2-MM5 (pin kept, no retry, nine walks, no pin at all); all 24
+q-ct1 sets compile in both shapes on 8b01d0afd. Two properties the test
+cannot see, said in the commit: the outside wait itself (the test must
+hand the lock back before it), and the old shape (it would hang).
+
+**Wrong turn, caught by the self-audit while round 40 ran.** I put the
+lock-taking hook right before the try, after the stopped gate, and then
+counted walks in it. The stop-lifted leg's second walk is refused AT the
+gate, so it is never counted: the leg asserts 2 walks and would read 1 --
+a red on the tip itself. Caught by re-reading the cb's order against the
+leg, before any boot. Fix: the hook moves to the pid match, before the
+gates (none of which takes the space's lock -- the record read is
+lock-free, the authority and seal checks take no lock); held until the
+round reports, so the reviewer's line numbers stay true.
+
+**Round 40 (Opus 5.5 reviewing Opus 5.5, max; 0 P0, 0 P1, 2 P2, 5 P3,
+clean).** No defect in the kernel mem change. Its F1 was my S1, found
+independently -- two prosecutors converging is the cheap kind of
+confidence. The findings worth keeping:
+- F3: my "pinned across the wait" was read BEFORE the wait, so moving the
+  unpin above the wait -- a use-after-free in production if a reap lands
+  in the gap -- passed every leg. A third hook after the wait (mutant MM6)
+  closes it. A pin taken after the walk instead of inside it stays
+  review-only: seeing it needs a concurrent reap.
+- F2: the overrefund counter's own runner check would have failed
+  `resource.page_charge_caps` on a correct kernel. That test refunds past
+  zero on purpose, and my census of "tests that do" had missed it. F6
+  followed: the check had no deliberate positive control, and its reset
+  was a plain store that could eat a production count. Fixed: the runner
+  takes the count with one exchange, the fixtures forgive only their own
+  counts, and mutant MO1 is the control.
+- F5: the eight-try -1 can be forced by anyone reading the target's maps,
+  because the lock is unfair. Documented. Whether a busy errno should
+  replace it is a candidate vote 133, unasked mid-arc (the voted -1 is
+  sound).
+
+Closes: ca0bab80c (clone-tail) and bc6fd1810 (clamp-count, after merging
+clone-tail as 97607cd82). 25 ct sets compile in both shapes on ca0bab80c.
+
+---
 ## 2026-11-14 (corona, 19:01Z-): the gate's first leg -- two witnesses whose headroom forgot the tables
 
 The procs7 gate on PL 41e7ccea9 stopped at its first leg. The clean
