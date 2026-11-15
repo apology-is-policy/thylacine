@@ -26,6 +26,12 @@ void test_slub_kmem_smoke(void);
 void test_slub_leak_10k(void);
 void test_slub_kmalloc_overflow_guard(void);
 void test_slub_cache_destroy_guards(void);
+void test_slab_refusal_proc(void);
+void test_slab_refusal_territory(void);
+void test_slab_refusal_thread(void);
+void test_slab_refusal_thread_charge(void);
+void test_slab_refusal_vma(void);
+void test_slab_refusal_clone(void);
 void test_gic_init_smoke(void);
 void test_gic_irq_barrier(void);
 void test_gic_its_commands(void);
@@ -196,6 +202,7 @@ void test_pts_tty_signal_routing(void);
 void test_pts_tty_tstp_stop_cont_seam(void);
 void test_pts_teardown_hup_cont(void);
 void test_pts_interaction_wakes_after_the_table_lock(void);
+void test_pts_bind_weighs_shared_taint(void);
 void test_resource_exempt_only_system(void);
 void test_resource_page_charge_caps(void);
 void test_resource_page_peak_high_water(void);
@@ -252,6 +259,7 @@ void test_namespace_cycle_rejected(void);
 void test_namespace_fork_isolated(void);
 void test_territory_clone_copies_root_pheno(void);   // Design D F2/SA-1
 void test_territory_render_root_pheno(void);         // Design D audit F6
+void test_territory_render_escapes_names(void);     // vote 97: \040 \011 \012 \134 in a mount line
 void test_territory_cwd_join(void);
 void test_territory_cwd_dot(void);
 void test_territory_mount_smoke(void);
@@ -353,6 +361,8 @@ void test_vmo_file_create_failure_retains_spoor(void);
 void test_vmo_file_map_unmap_lifecycle(void);
 void test_vmo_file_resident_pages_freed(void);
 void test_image_miss_then_hit_shares(void);
+void test_image_private_unless_versioned(void);
+void test_image_bypass_takes_a_payer(void);
 void test_image_distinct_qid_distinct_entry(void);
 void test_image_qid_vers_bump_new_entry(void);
 void test_image_devno_full_width_distinct_entry(void);
@@ -429,10 +439,37 @@ void test_demand_page_file_smoke(void);
 void test_demand_page_file_nodes_are_the_system_caches(void);
 void test_demand_page_file_pagein_not_note_interruptible(void);
 void test_demand_page_file_pages_charge_the_holder(void);
+void test_demand_page_file_private_single_fill_charges(void);
+void test_demand_page_file_private_charges_its_payer(void);
+void test_demand_page_file_private_readahead_clamps_to_headroom(void);
+void test_demand_page_file_private_read_holds_no_charge(void);
+void test_demand_page_file_private_exempt_payer_binds_holder(void);
+void test_demand_page_file_private_holder_pays_leaves(void);
+void test_demand_page_file_private_payer_death_hands_over(void);
+void test_demand_page_file_private_readahead_hand_over_adopts(void);
+void test_demand_page_file_private_single_fill_pays_its_node(void);
+void test_demand_page_file_private_node_hand_over_adopts(void);
+void test_demand_page_file_private_single_fill_loser_refunds(void);
+void test_demand_page_file_private_cluster_loser_refunds(void);
+void test_demand_page_file_cached_image_takes_no_payer(void);
+// Votes 117 + 119: shared anonymous memory (test_shared_anon.c).
+void test_shared_anon_fork_shares_the_page(void);
+void test_shared_anon_creator_pays_every_mint(void);
+void test_shared_anon_unmap_keeps_the_page(void);
+void test_shared_anon_creator_death_hands_over(void);
+void test_shared_anon_install_loser_refunds(void);
+void test_shared_anon_protect_split_keeps_payer(void);
+void test_shared_anon_dontneed_keeps_contents(void);
+void test_shared_anon_refused_mint_refunds(void);
+void test_shared_anon_nodes_paid_by_record(void);
+void test_shared_anon_node_charge_hand_over_adopts(void);
+void test_shared_anon_node_charge_takes_all_or_none(void);
+void test_shared_anon_node_leftovers_refunded(void);
 void test_demand_page_idle_image_reclaimed_under_pressure(void);
 void test_demand_page_reclaim_asks_for_the_shortfall(void);
 void test_demand_page_alignment_abort_is_bus_not_handled(void);
 void test_demand_page_file_rodata_prot(void);
+void test_demand_page_file_exec_class_syncs_every_fill(void);
 void test_demand_page_file_geometry_shift_bails(void);   // DISTRO D-3 / #190
 void test_demand_page_file_geometry_shift_bails_single(void);
 void test_demand_page_file_read_error_snare_bus(void);
@@ -457,6 +494,8 @@ void test_vdso_publish_updates(void);
 void test_vdso_mono_matches_timer(void);
 void test_vdso_maps_ro_read(void);
 void test_vdso_maps_ro_write_faults(void);
+void test_exec_vma_refused_says_enomem(void);
+void test_exec_load_vma_refused_says_enomem(void);
 void test_exec_setup_smoke(void);
 void test_exec_interp_argv_shape(void);
 void test_exec_from_spoor_rodata_dispatch(void);
@@ -654,6 +693,12 @@ void test_account_blocks_that_exist_are_the_ledger(void);
 void test_account_wrong_order_release_is_counted(void);
 void test_account_grown_node_has_the_maps_sponsor(void);
 void test_account_query_reports_bytes_up_the_chain(void);
+void test_account_child_costs_its_parent_meta(void);
+void test_account_limits_change_whole_or_not_at_all(void);
+void test_account_limit_bounds_the_room(void);
+void test_account_query_stops_at_the_nearest_limit(void);
+void test_account_handle_is_the_control(void);
+void test_account_fork_does_not_copy_the_handle(void);
 void test_account_syscall_refuses_by_name(void);
 void test_vma_range_is_mapped(void);                     // B-1b
 void test_mmap_eager_copy_charge_pairing(void);   // #197
@@ -944,18 +989,22 @@ void test_devproc_attach_returns_dir(void);
 void test_devproc_walk_root_to_kproc_dir(void);
 void test_devproc_walk_unknown_pid_misses(void);
 void test_devproc_walk_to_status_file(void);
+void test_devproc_open_rewinds(void);          // an open starts the cursor at 0, whatever the clone carried
 void test_devproc_walk_dotdot_to_root(void);
 void test_devproc_read_status_format(void);
 void test_devproc_imperium_read_gated(void);   // IM-2: /proc/<pid>/imperium gate
 void test_devproc_account_read_gated(void);    // MM-1: /proc/<pid>/account gate
 void test_devproc_read_imperium_format(void);  // IM-2: /proc/<pid>/imperium line
 void test_proc_cpu_ns_accounting(void);     // prowl-1: name + run_ns substrate
+void test_proc_cpu_ns_running_thread(void);
+void test_proc_cpu_ns_survives_thread_free(void);
 void test_sched_prowl_counters(void);       // prowl-3a: per-thread sched counters + per-CPU idle_ns
 void test_devproc_read_cmdline_kproc(void);
 void test_devproc_read_ns_format(void);
 void test_devproc_read_exe(void);              // VIVARIUM V-4a-0
 void test_devproc_read_cwd(void);              // VIVARIUM V-4b-1
 void test_devproc_maps(void);                  // VIVARIUM V-4b-2
+void test_devproc_maps_shared_anon(void);      // votes 117 + 119
 void test_devproc_maps_code_visible(void);     // B-2b audit F2
 void test_devproc_maps_code_redacted(void);    // B-2b audit F2
 void test_devproc_maps_code_truncated(void);   // B-2b audit F2
@@ -993,6 +1042,16 @@ void test_proc_seal_stamps_the_image(void);
 void test_proc_elevation_ignores_a_zombie_sharer(void);
 void test_proc_debug_taint_refuses_elevation(void);
 void test_proc_debug_taint_crosses_fork(void);
+void test_devproc_share_join_cover(void);
+void test_devproc_share_join_elevation(void);
+void test_devproc_share_join_seals(void);
+void test_devproc_share_join_taint(void);
+void test_devproc_share_join_fork_and_exec(void);
+void test_devproc_share_family_rival_fork(void);
+void test_devproc_share_family_counts_every_piece(void);
+void test_devproc_share_family_lifetime(void);
+void test_devproc_share_family_second_fork_adopts(void);
+void test_devproc_share_family_fork_in_flight(void);
 void test_devproc_debug_attach_detach_lifecycle(void);
 void test_devproc_debug_exitkill_terminates_on_close(void);
 void test_devproc_debug_birth_hold_ctl(void);
@@ -1015,6 +1074,7 @@ void test_spawn_env_block_parse(void);
 void test_spawn_env_install_refills(void);
 void test_spawn_env_child_gets_block(void);
 void test_spawn_env_refusals(void);
+void test_spawn_env_account_tail(void);
 void test_devproc_debug_stop_start_resume(void);
 void test_devproc_debug_mem(void);
 void test_devproc_debug_regs(void);
@@ -1048,15 +1108,21 @@ void test_cons_ring_claim_core_bounded_when_held(void);
 void test_cons_ring_unclaimed_on_clean_boot(void);
 void test_cons_ring_fill_drain(void);
 void test_cons_ring_full_refuses(void);
-void test_cons_rx_can_accept_boundary(void);
 void test_cons_full_line_fits_ring(void);
+void test_cons_read_ends_at_its_line(void);
+void test_cons_feed_intr_behind_refused_line(void);
+void test_cons_control_byte_echoes_as_caret(void);
 void test_cons_full_ring_never_blocks_sak(void);
 void test_cons_feed_write_short_on_full(void);
 void test_cons_refused_byte_is_not_echoed(void);
 void test_cons_serial_silent_gate(void);
 void test_cons_serial_silent_sak_restores(void);
-void test_cons_rx_holdback_reoffer(void);
-void test_cons_rx_holdback_not_stranded(void);
+void test_cons_rx_side_sak_and_intr_behind_full_ring(void);
+void test_cons_rx_side_cooked_intr_in_order(void);
+void test_cons_rx_side_cooked_typing_past_half(void);
+void test_cons_rx_side_literal_intr_stays_data(void);
+void test_cons_rx_side_full_drops_and_counts(void);
+void test_cons_rx_side_discarded_at_begin(void);
 void test_cons_rx_drop_counters(void);
 void test_cons_ctrlc_consumed(void);
 void test_cons_break_sets_sak(void);
@@ -1084,6 +1150,7 @@ void test_cons_episode_gate(void);
 void test_cons_graphical_seat_gate(void);
 void test_cons_graphical_seat_grant_and_failure(void);
 void test_cons_graphical_seat_deadline_and_death(void);
+void test_cons_graphical_seat_renew(void);
 void test_cons_graphical_seat_episode_medium(void);
 void test_cons_graphical_seat_service_death(void);
 void test_cons_graphical_seat_service_death_grant(void);
@@ -1122,6 +1189,11 @@ void test_cons_cook_canonical_poll_edge(void);   // LS-8b audit F2a
 void test_cons_drain_tap_mirrors_output(void);       // G-4
 void test_cons_sys_puts_uses_shared_console_path(void);  // #76
 void test_vivarium_t1_renumbers(void);                   // VIVARIUM V-2
+void test_vivarium_mmap_dev_zero_is_anonymous(void);
+void test_vivarium_mmap_shared_anon(void);              // votes 117 + 119
+void test_vivarium_mmap_shared_dev_zero(void);
+void test_vivarium_mmap_descriptor_errnos(void);
+void test_vivarium_mmap_order_is_linux(void);
 void test_vivarium_rejects_are_deliberate(void);
 void test_vivarium_unknown_forwards(void);
 void test_vivarium_git_chunk_rows(void);
@@ -1137,6 +1209,7 @@ void test_vivarium_mmap_domain(void);                    // VIVARIUM V-2d
 void test_vivarium_mmap_file_domain(void);               // DISTRO D-3
 void test_vivarium_mmap_fixed_domain(void);              // DISTRO D-3b
 void test_vivarium_mmap_arms_disjoint(void);             // DISTRO D-3
+void test_vivarium_mmap_shared_domain(void);            // votes 117 + 119
 void test_vivarium_mprotect_domain(void);                // B-1a
 void test_vivarium_madvise_domain(void);                 // B-1b
 void test_vivarium_nanosleep_domain(void);               // VIVARIUM 6.29
@@ -1248,11 +1321,16 @@ void test_devctl_read_procs_format(void);
 void test_devctl_procs_tables_column(void);
 void test_devctl_counters_gated(void);         // IMPERIUM 11.3 item 10: owner/system-only counters
 void test_devctl_procs_rows_whole(void);       // a /ctl/procs row is committed whole
+void test_devctl_procs_snapshot(void);        // /ctl/procs: one rendering per open file
+void test_devctl_backs_no_mapping(void);      // /ctl: no mapping keeps a snapshot
+void test_dev_mapping_is_opt_in(void);        // vote 113: only dev9p + devramfs map
 void test_devctl_read_memory_format(void);
 void test_devctl_read_devices_format(void);
 void test_devctl_read_kernel_base_format(void);
 void test_devctl_kernel_base_gated(void);
 void test_devctl_kstack_gated(void);
+void test_devctl_kstack_says_truncated(void);  // /ctl/kstack: every Proc's visit is paid for, and a spent budget says so
+void test_devctl_kstack_ends_whole(void);      // /ctl/kstack: a cut table says so and keeps its peak
 void test_devctl_read_sched_format(void);
 void test_devctl_read_cons_format(void);
 void test_devctl_read_cpu_format(void);             // prowl-3b: /ctl/cpu read
@@ -1903,6 +1981,8 @@ void test_larder_downgrade_guards_raced_populate(void);
 void test_larder_gen_scope_qid(void);
 
 void test_dev9p_registered(void);
+void test_dev9p_qid_type_from_wire(void);
+void test_dev9p_content_versioned_follows_latch(void);
 void test_dev9p_attach_client_root_spoor(void);
 void test_dev9p_walk_one_component(void);
 void test_dev9p_walk_clone(void);
@@ -1998,6 +2078,7 @@ void test_p9_attached_root_spoor_walk_read(void);
 void test_p9_attached_query_helpers(void);
 void test_p9_attached_walked_outlives_root_no_uaf(void);
 void test_p9_attached_ctl_registry(void);       // #210: sessions registry + demux counters
+void test_p9_attached_ctl_label_alphabet(void);
 void test_p9_closer_dying_close_delivers_tclunk(void);
 void test_p9_closer_exit_close_hands_off_tclunk(void);
 void test_p9_closer_dying_close_hands_off_staged_run(void);
@@ -2015,6 +2096,15 @@ void test_p9_closer_hand_off_inside_failed_spawn_retried(void);
 void test_p9_closer_hand_off_inside_spawn_no_duplicate(void);
 void test_p9_closer_clunk_killed_while_self_pumping(void);
 void test_p9_closer_orphan_oom_on_dead_session_quiet(void);
+void test_p9_closer_unlock_waits_out_a_reply_oom(void);
+void test_p9_closer_close_unlock_waits_out_a_reply_oom(void);
+void test_p9_closer_exit_close_unlock_sends_once(void);
+void test_p9_closer_exit_close_refused_unlock_is_answered(void);
+void test_p9_closer_closer_unlock_waits_out_a_reply_oom(void);
+void test_p9_closer_closer_unlock_gives_up_loudly(void);
+void test_p9_closer_closer_refused_unlock_is_answered(void);
+void test_p9_closer_lock_ident_waits_out_a_reply_oom(void);
+void test_p9_closer_unlock_ends_when_its_session_dies(void);
 void test_sys_walk_open_max_length_name_nul_terminated(void);
 void test_spoor_transport_init_destroy(void);
 void test_spoor_transport_init_null_rejected(void);
@@ -2083,6 +2173,7 @@ void test_pipe_transport_reads_now_without_sleeping(void);
 void test_pipe_pump_treats_a_closed_transport_as_dead(void);
 void test_pipe_attach_9p_admits_pipes_only(void);
 void test_pipe_fstat_reports_fifo(void);
+void test_pipe_backs_no_mapping(void);
 void test_pipe_blocking_write_wakes_sleeping_reader(void);
 void test_pipe_blocking_read_wakes_sleeping_writer(void);
 void test_pipe_blocking_close_write_end_wakes_reader_with_eof(void);
@@ -2111,6 +2202,7 @@ void test_poll_devsrv_listener_immediate_pollin(void);
 void test_poll_devsrv_listener_empty_not_ready(void);
 void test_poll_devsrv_listener_block_then_wake(void);
 void test_poll_devsrv_listener_pollhup_on_tombstone(void);
+void test_poll_devsrv_listener_unasked_parks(void);
 void test_poll_devsrv_conn_pollin_on_send(void);
 void test_poll_devsrv_conn_pollout_immediate(void);
 void test_poll_devsrv_conn_pollhup_on_teardown(void);
@@ -2397,6 +2489,7 @@ void test_dev9p_wstat_times_permission(void);
 void test_dev9p_wstat_spoor_private(void);
 void test_dev9p_wstat_errnos(void);
 void test_dev9p_create_admits_session_ends(void);
+void test_dev9p_create_into_a_file_is_enotdir(void);
 void test_dev9p_create_refuses_invalid_principal(void);
 void test_dev9p_create_refusal_keeps_eexist(void);
 void test_dev9p_create_refusal_without_rwx_enforcement(void);

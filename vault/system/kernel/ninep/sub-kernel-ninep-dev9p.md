@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-11-05
+updated: 2026-11-09
 ---
 ## The fid a cached open keeps, and locks on it (B-3h3, 2026-11-02)
 
@@ -113,6 +113,22 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
 - A grant drops the qid's Larder attributes and pages. The invalidates log
   the qid, so a fill in flight from before the grant is dropped rather than
   installed after it.
+- Every unlock goes through `p9_client_unlock` ([[sub-kernel-ninep-client]]), which
+  sends again one that never left for want of memory. `lock_unlock_resends` sets the
+  bound: none on a thread a kill reaches (`dev9p_lock`'s unlock: a lock call's own, a
+  close's through the Proc owner, and the one a lock call owes when its descriptor
+  was closed during the call; and `lock_release_all` from the last close), and 0 in an
+  exit's close (`exit_close_active`), whose Proc's memory is freed at reap, after the
+  close, so a wait there for memory could wait on itself. The closer's job passes
+  `P9_RESEND_CLOSER`, about a second. When it gives up on a fid the session still
+  holds, it sets `lock_granted` again and reports `9p: close: unlock of fid N failed
+  rc R` (`p9_close_unlock_lost`, counted); the open keeps the locks until its last
+  reference clunks the fid. A refusal is the server's answer there as at the close
+  (Stratum's ESTALE for a file unlinked under the lock holds nothing). `dev9p_lock_ident` learns the
+  generation with `p9_client_getattr_patient`, so a close's whole-file unlock through
+  the Proc owner is not lost one round trip earlier. Before 2026-11-06 a reply buffer
+  that could not be allocated answered `-T_E_IO` with the range still held (the aux
+  join's round 3 F2); the bounds are its round 1 (2026-11-09).
 - `dev9p_fd_close`, the last descriptor's close (`Dev.fd_close`), flushes the
   open's run, then exchanges `lock_granted` (sticky until then) and, if it was set,
   sends a whole-file unlock and waits for it. `dev9p_close`, the last reference,
@@ -121,8 +137,13 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   wait (`close_may_wait`) queues the flush and the unlock to a closer when another
   reference holds the Spoor (`dev9p_lock_flush_queue` with `release_locks`), and
   otherwise leaves them to the last reference, which follows at once and hands the
-  run to a closer with its clunk. `dev9p_lock_held` tells the handle layer to land
-  every open's run first (ARCH 9.6.11).
+  run to a closer with its clunk. An unlock the server never applied (`-P9_E_UNSENT`:
+  never sent; `-P9_E_INTR` with the call's mark, `wb_note_cancelled`: flushed) on a
+  fid the session still holds stays owed the same way, as does one a death cut short;
+  a server's refusal is an answer, its Rlerror(EAGAIN) and Rlerror(EINTR) included. A job that
+  cannot be allocated for an owed unlock is reported with the unlock line.
+  `dev9p_lock_held` tells the handle layer to land every open's run first (ARCH
+  9.6.11).
 - Every set-lock first lands `c`'s write-behind run (`dev9p_lock_sync`): an
   unlock gives its range up, and a conversion to a read lock admits readers. A
   test lands nothing. A flush a caught note cancelled answers `-T_E_INTR` and
@@ -191,6 +212,12 @@ false still refuses), `dev9p.open_create_refuses_non_end`,
 creator holds CAP_DAC_OVERRIDE, so only M7 can refuse, and each refusal sits
 beside an admitted control one variable away.
 
+A create whose parent descriptor names a file answers ENOTDIR before any RPC,
+whatever the file's mode: `spoor_create_install` tests the parent's QTDIR before
+the W|X check and the clone-walk (#81). `dev9p.create_into_a_file_is_enotdir`
+witnesses it with the session root's QTDIR cleared, beside the same create from
+the directory, which reaches the wire.
+
 F-5 ([[dec-2026-10-19-create-group-from-parent]]): the gid a create carries is
 the parent directory's, which `spoor_create_install` reads from the parent's
 stat ([[sub-kernel-syscall-dispatch]]); `dev9p_create` still replaces it with
@@ -244,6 +271,23 @@ pages; witnesses
 `SYS_LOOM_REGISTER` returning it since B-2b), `dev9p_weft_try_write`/`_read` (the zero-copy data-drive arms),
 `dev9p_priv_of`, `dev9p_create_errno` (#99), the cached-open/write-behind
 budget diagnostics + test bias.
+
+
+**File mappings** (operator votes 113 and 114, 2026-11-13). dev9p sets
+`may_back_mapping` beside `may_back_exec`, but a dev9p session is whatever server
+attached it. Stratum serves versioned content; netd serves stream and control
+files whose open holds a connection slot (`/net/tcp/clone` takes one of the
+box's 16) and whose bytes are rendered per read under a constant `qid.vers` of 0.
+So `content_versioned` answers per session, from the Larder's L1e latch
+(`p9_client.cacheable`, set when the server answers a Twalkgetattr): a latched
+session's images are shared and cached; any other session's mapping is private,
+its own Burrow freed with its last mapping, so it holds a slot no longer than an
+fd would and no mapper reads another's rendering (round 31 F1). A Haul or
+host-share export, which never latches, still maps and executes, unshared.
+`dev9p.content_versioned_follows_latch` holds the answer to the latch. The wire
+qid's append bit reaches the Spoor as `QTAPPEND` (round 31 F5), so both mapping
+cores refuse a Plan 9 server's append-only file; `dev9p.qid_type_from_wire` pins
+the translation.
 
 ## Mechanism
 
@@ -686,8 +730,10 @@ name with and without ` remote`, windows inside the name, short of the
 newline and inside the binds line (the listing is read in windows since the
 dynamic mount table, [[sub-kernel-territory]]), a clone walk carrying no origin and refusing the stamp, a covered entry on a
 stamped root keeping its own name, the root's close releasing the reference,
-a nameless transport's device spec, and a cached-open priv refusing what the
-same priv shaped as a root takes.
+a nameless transport's device spec, an origin named `/srv/a b\c` written as
+`/srv/a\040b\134c` (operator vote 97's escapes, at the origin as at the other
+names), and a cached-open priv refusing what the same priv shaped as a root
+takes.
 
 ## Data structures
 

@@ -22,7 +22,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md", "docs/DEBUGGING-PLAYBOOK.md"]
 created: 2026-08-01
-updated: 2026-10-27
+updated: 2026-11-13
 ---
 ## Purpose
 
@@ -347,6 +347,14 @@ prints, so a check keyed on serving would skip exactly the deterministic
 failure. [[seam-242-selftest-nonfatal]] (the other selftests proceed after a
 FAIL) is narrowed by this capture, not closed.
 
+**The full-pool rung's lines are required by name (2026-11-10).** joey's
+`/bin/srvfull-probe` rung ([[sub-stratum-boot]]) probes netd only where
+`/srv/net` is posted and prints `NOT PROBED` where it is not. On a boot where
+the rung passed (`joey: srvfull PROBE OK`), `tools/test.sh` requires
+`srvfull-probe: corvus OK`, and -- wherever netd printed `netd: serving /net`
+-- `srvfull-probe: netd OK`. Without the second, a service posted under
+another name would read as "not posted" on every boot and pass.
+
 **A readiness fail-safe fails the verdict (2026-09-28, #98).** The poll core
 asks a remote readiness file's server (netd, ptyfs) for a snapshot and waits a
 fixed 1 s for the answer; one left unanswered is reported not ready, counted,
@@ -369,7 +377,10 @@ line and prints it. Its red run injected one refusal at boot: all 1764 kernel
 tests passed and the verdict failed on the line; the clean boot prints none.
 Its sibling `9p: close: flush of fid N failed rc R` (2026-10-07, ARCH 7.9.1
 part C: a last close's staged bytes never reached a live server) fails the
-verdict the same way. The knob, and the collector
+verdict the same way, and so does `9p: close: unlock of fid N failed rc R`
+(2026-11-09: a close's unlock that never reached a live server, so the open
+keeps its locks until its last reference; a refusal is an answer and prints
+nothing). The knob, and the collector
 mode the dev9p tests set, are released by the kernel test runner after every
 test (`kernel/test/test.c`: the registry, one `{name, fn, ...}` row per test,
 run in order at boot, each printing `[test] <name> ... PASS` or a `FAIL:
@@ -472,6 +483,19 @@ feature, where every syscall answers ENOSYS and one that cannot return stops the
 and the guest target refuses that feature at compile time. Those stubs are aarch64
 instructions, so another host skips the pass and reports the tests stranded. Corvus's
 3 run from its new library half, the session table. Nothing is stranded at this point.
+
+libthyla-rs has a `host-test` entry of its own since 2026-11-12, for the tests
+of its `procs` module ([[sub-libthyla-rs]]). The crate has no pass without the
+stubs, because its `_start` is guest assembly, so the gate runs the `host-test`
+pass in place of the default one when the default pass's log carries a
+host-impossible signature. The crates this holds for are named one by one in
+`ONLY_PASS` (libthyla-rs alone): any other crate whose default pass stops
+building against libthyla-rs is NO-HOST with its tests stranded, also when it
+has a `host-test` pass that still builds. A failure of that pass is a FAIL
+whatever its log says: "could not compile `libthyla-rs`" is one of the NO-HOST
+signatures, and
+it is also what a broken test of libthyla-rs prints, so classifying the only
+pass by its log would file a red test under NO-HOST.
 
 **The declared count is anchored at the start of a line**, because a `#[test]`
 that a comment mentions is not a test -- libhalcyon's `theme.rs` has one, and the

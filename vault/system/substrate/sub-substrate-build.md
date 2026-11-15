@@ -23,6 +23,8 @@ code:
   - tools/check-audit-rows.py
   - tools/check-test-registry.py
   - tools/test-host-boundaries.sh
+  - tools/stratum-src.sh
+  - tools/test-stratum-src.sh
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -30,7 +32,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-11-04
+updated: 2026-11-14
 ---
 ## Purpose
 
@@ -105,6 +107,15 @@ release default, and `build.sh` builds that kernel into
 ([[sub-kernel-loom-bridge]]). `test-build-config.sh` pins both the refusal and
 the export.
 
+The compile-group `READINESS_QUAL` bool, default off and in no preset, has the
+environment shim `THYLACINE_READINESS_QUALIFICATION`; the Rust build maps it to
+`kaua-term-probe/readiness-qualification` and logs it. The feature turns on
+libthyla-rs's `poll-worker-test` hooks, which Cargo unifies across the workspace
+build, so every binary in that image carries them: a fixture image, never a
+release. `readiness-qualification.exp` and `service-readiness-failure.exp` boot it
+([[sub-substrate-interactive]]). `test-build-config.sh` pins that no preset sets
+it, that each exports 0, and that an explicit set exports 1.
+
 KASLR (I-16) and the kernel hardening flags are not configuration: every
 image has both ([[dec-2026-10-27-build-knobs]]). The schema has no `KASLR` or
 `HARDENING_FULL` symbol and `build.sh` no `--kaslr` or `--hardening-full`.
@@ -147,6 +158,24 @@ The lever selects a kernel, never a ramfs. `build/ramfs.cpio` is shared by every
 kernel dir, so its contents cannot differ by image. The bridge's EL0 probe,
 `loom-bridge-probe`, therefore sits in the curated `usr_bins` list of every
 image. The kernel test holds it to the verdict its own lever implies.
+
+Stratum's source is the one input found by a rule and not a fixed path.
+`stratum-src.sh` gives `$STRATUM_SRC` when it is set, else the checkout at
+`~/projects/stratum`: its root when the tree is there
+(`src/btree_engine/engine.c`), its `v2/` when the checkout still has the layout
+from before Stratum's tree moved to the repository's root. The second arm exists
+so that the day the shared checkout moves, a worktree whose branch already
+carries this rule keeps building; it goes once no checkout needs it. The same
+file drops a Stratum build directory (`build/host-stratum`,
+`build/pouch/stratumd-cmake`) whose `CMakeCache.txt` names another source tree,
+since CMake refuses to configure it and the directory is only a cache; trees
+are compared by their real paths, and nothing is dropped for a source that is
+not there. A tree that is gone counts as another: build.sh runs under
+`set -euo pipefail`, so a failed `cd` into it is caught, never left to end the
+build without a word, and a cache that cannot be read is kept for CMake to
+report. `test-stratum-src.sh` runs both rules against made-up checkouts, and
+each call of the build-dir rule as build.sh makes it, under errexit, seen to
+return.
 
 An input the manifest does not declare is invisible twice over: `forage.sh
 status` cannot report it missing, and whatever it feeds degrades without a

@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-11-04
+updated: 2026-11-14
 ---
 ## Session registry factory ABI
 
@@ -282,6 +282,14 @@ fork and pouch do not send it yet: the fork is shared by every tree, and a
 kernel without bit 2 refuses the bit, so it waits until every tree carries
 the kernel half. What the tail does is [[sub-kernel-syscall-dispatch]]'s and
 [[sub-kernel-content]]'s (ARCH 9.7).
+
+`SPAWN_EXT_ACCOUNT` (bit 3, 2026-11-04, operator vote 58) announces a `struct
+sys_spawn_ext_account` after the cwd, thread and environment tails whose bits are set, else
+at +104: `account_h` (u32, a `KOBJ_ACCOUNT` handle in the caller's table) and `account_flags`
+(u32, must be 0), 8 bytes. Mirrors: libt `T_SPAWN_EXT_ACCOUNT` + `struct
+t_sys_spawn_ext_account`, libthyla-rs `T_SPAWN_EXT_ACCOUNT` + `TSpawnExtAccount`, sent by
+`Command::account`; joey builds the record by hand. What the tail does is
+[[sub-kernel-syscall-dispatch]]'s.
 
 **`T_CAP_TCB_DIAL` (U, 2026-09-23).** Bit 14 joins the `T_CAP_*` mirror set in
 both userspace copies -- `usr/lib/libthyla-rs/src/lib.rs` and
@@ -1518,3 +1526,13 @@ carries the bits and a `t_wstat` without x6; the Rust mirror
 `t_wstat_times`, which sets x6 ([[sub-libthyla-rs]]). Pouch's front end is patch
 0063 and the vivarium's is Linux `utimensat` (88); go-thylacine follows in
 G12-d.
+
+## The shared anonymous cores are not ABI (2026-11-14, votes 117 + 119)
+
+`syscall.h` declares three more in-kernel cores, `sys_mmap_anon_core`,
+`sys_mmap_fixed_anon_core` and `sys_burrow_dontneed_core`, visible to the
+phenotype's shell and (through `VISIBLE_IF_KERNEL_TESTS`) to the kernel tests.
+None is a syscall: no number, native word or Linux row was added, and the
+native `SYS_BURROW_RESERVE` / `SYS_BURROW_DECOMMIT` keep their words and their
+-1 returns. Shared anonymous memory is reachable from the Linux phenotype only
+([[sub-kernel-syscall-dispatch]], [[sub-kernel-vivarium]]).

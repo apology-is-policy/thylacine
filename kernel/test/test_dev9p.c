@@ -833,6 +833,32 @@ void test_dev9p_registered(void) {
                  "dev9p vtable slots are populated");
 }
 
+void test_dev9p_qid_type_from_wire(void) {
+    TEST_ASSERT(qid_type_p9_to_kernel(P9_QTAPPEND) == QTAPPEND,
+                 "an append-only qid reaches the Spoor as QTAPPEND");
+    TEST_ASSERT(qid_type_p9_to_kernel(P9_QTDIR | P9_QTSYMLINK | P9_QTPOLL) ==
+                 (QTDIR | QTSYMLINK | QTPOLL),
+                 "the other carried bits still map one to one");
+    TEST_ASSERT(qid_type_p9_to_kernel(0x20u) == 0,
+                 "EXCL is not carried");
+}
+
+// Vote 114: a dev9p file is versioned content only once its session has proven
+// it (the Larder's L1e latch); until then, and for a server that never does,
+// every mapping of it is private.
+void test_dev9p_content_versioned_follows_latch(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    TEST_ASSERT(dev9p.content_versioned != NULL, "dev9p answers per session");
+    bool was = __atomic_load_n(&g_client.cacheable, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    TEST_ASSERT(!dev9p.content_versioned(root), "an unproven session is not versioned content");
+    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    TEST_ASSERT(dev9p.content_versioned(root), "a latched session is");
+    __atomic_store_n(&g_client.cacheable, was, __ATOMIC_RELAXED);
+    teardown(root);
+}
+
 void test_dev9p_attach_client_root_spoor(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL,             "root Spoor allocated");
@@ -5099,6 +5125,49 @@ void test_dev9p_create_admits_session_ends(void) {
     TEST_EXPECT_EQ((u64)seen, 0ull, "nothing reached the wire");
 }
 
+// #81: a create whose parent descriptor names a file answers ENOTDIR before any
+// RPC, whatever the file's mode (spoor_create_install's type gate runs before
+// the W|X check and the clone-walk). The base is the session root with QTDIR
+// cleared, the type a descriptor naming a file carries.
+static s64 notdir_create(bool file_base, u32 *seen) {
+    *seen = 0xBADu;
+    struct Spoor *root = make_open_client_and_root();
+    if (!root) return 0x7BAD;
+    hidx_t base = -1;
+    struct Proc *p = oc9_proc(root, &base);
+    if (!p) { teardown(root); return 0x7BAE; }
+    p9_client_set_ends(&g_client, M7_CREATOR, PRINCIPAL_INVALID);
+    struct Spoor *bs = NULL;
+    u8 was = 0;
+    struct Handle h;
+    if (handle_get(p, base, &h) == 0) {
+        bs = (struct Spoor *)h.obj;
+        was = bs->qid.type;
+        if (file_base) bs->qid.type = (u8)(was & ~QTDIR);
+        handle_put(&h);
+    }
+    g_tlcreate_seen  = 0;
+    g_twalk_enoent_n = 1;
+    s64 r = bs ? sys_walk_create_kname_for_proc(p, (u64)base, "nd81file", 8, 1 /*OWRITE*/, 0644)
+               : 0x7BAF;
+    g_twalk_enoent_n = 0;
+    *seen = g_tlcreate_seen;
+    if (bs) bs->qid.type = was;     // still held by p's table
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    teardown(root);
+    return r;
+}
+
+void test_dev9p_create_into_a_file_is_enotdir(void) {
+    u32 seen = 0;
+    TEST_ASSERT(notdir_create(false, &seen) >= 0, "control: the directory base creates");
+    TEST_EXPECT_EQ((u64)seen, 1ull, "control: its create reached the wire");
+    TEST_EXPECT_EQ((u64)notdir_create(true, &seen), (u64)(s64)-T_E_NOTDIR,
+                   "a create whose parent descriptor names a file: ENOTDIR");
+    TEST_EXPECT_EQ((u64)seen, 0ull, "nothing reached the wire");
+}
+
 void test_dev9p_create_refuses_invalid_principal(void) {
     u32 seen = 0;
     TEST_ASSERT(m7_create(M7_CREATOR, PRINCIPAL_INVALID, M7_CREATOR, true, NULL, &seen) >= 0,
@@ -5597,6 +5666,25 @@ void test_dev9p_origin_format_ns(void) {
     TEST_ASSERT(d9_ns_is(buf, "mount /m #-\nbinds: 0\n"), "the root reads the transport's device spec");
     territory_unref(t);
     teardown(root);
+
+    // A transport whose name holds a space and a backslash: the origin writes
+    // them as \040 and \134 (operator vote 97), as the other names do.
+    struct Spoor *odd = spoor_alloc(&devnone);
+    TEST_ASSERT(odd != NULL, "a transport for a name to escape");
+    odd->path = d9_name2("srv", "a b\\c");
+    root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL && odd->path != NULL, "client + root (a name to escape)");
+    dev9p_stamp_origin(root, odd);
+    TEST_ASSERT(dev9p_spoor_origin(root, &on, &od) && on == odd->path, "premise: the root takes that name");
+    t = territory_alloc();
+    TEST_ASSERT(t != NULL, "territory 6");
+    TEST_EXPECT_EQ(mount(t, root, mp, 0), 0, "mount it at /m");
+    d9_ns(t, buf, sizeof(buf) - 1);
+    TEST_ASSERT(d9_ns_is(buf, "mount /m /srv/a\\040b\\134c\nbinds: 0\n"),
+                "the origin's space and backslash are written as their escapes");
+    territory_unref(t);
+    teardown(root);
+    spoor_unref(odd);
 
     // A cached-open priv owns no fid, like the root, but is not one: it refuses
     // the stamp. The same priv shaped as a root takes it (the control).

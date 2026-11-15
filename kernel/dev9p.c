@@ -116,6 +116,15 @@ bool dev9p_spoor_remote(struct Spoor *c) {
     return p && p->client && p->client->remote;
 }
 
+// Vote 114: a session is versioned content once its server has proven it the
+// way the Larder already requires (the L1e latch, set by an answered
+// Twalkgetattr). Before that, and for every server that never answers one
+// (netd, ptyfs, a Haul export), a mapping is private.
+static bool dev9p_content_versioned(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    return p && p->client && __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
+}
+
 void dev9p_stamp_origin(struct Spoor *root, const struct Spoor *transport) {
     struct dev9p_priv *p = priv_of(root);
     if (!p || !transport) return;
@@ -692,20 +701,19 @@ static void wb_patch_stat_size(struct dev9p_priv *p, struct t_stat *out) {
 // Map a 9P qid type to a Plan 9 QT* bit. The wire constants
 // (P9_QT*) and the in-kernel constants (QT*) happen to share the
 // same numeric values for the bits we care about (DIR=0x80, FILE=0x00,
-// SYMLINK=0x02, AUTH=0x08, TMP=0x04). This is the 9P-spec mapping;
-// pinned by inspection. We copy explicitly rather than rely on the
-// numeric coincidence.
-static u8 qid_type_p9_to_kernel(u8 p9) {
-    // The 9P qid type bits we model at v1.0: DIR / SYMLINK / AUTH /
-    // TMP. APPEND-mode + EXCL-mode aren't surfaced in the 9P2000.L
-    // qid type byte directly (Linux v9fs carries those through mode
-    // bits separately). At v1.0 the kernel-side QT* superset only
-    // distinguishes DIR vs FILE for walk-time directory checks; we
-    // can refine if more callers need finer-grained types.
+// SYMLINK=0x02, AUTH=0x08, TMP=0x04, APPEND=0x40). This is the 9P-spec
+// mapping; pinned by test_dev9p_qid_type_from_wire. We copy explicitly
+// rather than rely on the numeric coincidence.
+VISIBLE_IF_KERNEL_TESTS u8 qid_type_p9_to_kernel(u8 p9) {
+    // EXCL is not carried: nothing in the kernel reads it.
     u8 out = 0;
     if (p9 & P9_QTDIR)     out |= QTDIR;
     if (p9 & P9_QTAUTH)    out |= QTAUTH;
     if (p9 & P9_QTTMP)     out |= QTTMP;
+    // A Plan 9 server marks a DMAPPEND file so (9P2000.L reserves the bit with
+    // the same meaning). Both mapping cores refuse it, because a write lands at
+    // the end whatever offset it names; uncarried, that refusal could not fire.
+    if (p9 & P9_QTAPPEND)  out |= QTAPPEND;
     // DISTRO D-1: carry the symlink marker so the resolver can expand
     // (stalk.c; docs/DISTRO.md section 4). A server that never sets it ->
     // links are invisible, which is the pre-D-1 status quo (fail-safe).
@@ -1332,7 +1340,7 @@ static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
         // Rlerror: a miss at the first component, or a one-name walk's failure.
         // Nothing was bound (the session layer binds new_fid only on a FULL
         // walk); nc untouched.
-        dev_walk_failed(rc != 0 ? rc : -T_E_IO);
+        dev_walk_failed(rc);
         kfree(attrs);
         walkqid_free(w);
         return NULL;
@@ -2519,6 +2527,26 @@ static u16 lock_client_id(u32 who, char out[LOCK_CLIENT_ID_MAX]) {
     return n;
 }
 
+// How many times an unlock that never left may be sent again: without bound on
+// a thread a kill reaches, and none in an exit's close, whose Proc's memory is
+// freed at reap, after the close, so a wait there for memory could wait on
+// itself (dev9p_fd_close says what stays owed).
+static u32 lock_unlock_resends(void) {
+    struct Thread *self = current_thread();
+    return self && self->exit_close_active ? 0 : P9_RESEND_UNBOUNDED;
+}
+
+// Give up every lock the open's fid holds, naming what its latest take named.
+// An unlock that never left is sent again up to `resends` times
+// (p9_client_unlock); -P9_E_UNSENT if it still never left.
+static int lock_release_all(struct dev9p_priv *p, u32 resends) {
+    u8   status = P9_LOCK_ERROR;
+    char cid[LOCK_CLIENT_ID_MAX];
+    u16  cid_len = lock_client_id(lock_named(p), cid);
+    return p9_client_unlock(p->client, lock_fid(p), 0, 0, (const u8 *)cid, cid_len,
+                            resends, &status);
+}
+
 // The flush a release owes when its thread may not wait, queued alone on the
 // session's closer, and for a last close that leaves c alive the unlock after
 // it. The job holds c, so c's fid stays bound until it has run.
@@ -2559,12 +2587,16 @@ static int dev9p_lock_flush_job_run(struct p9_close_job *job,
     }
     if (rc != 0 && p9_client_fid_held(p->client, p->fid))
         p9_close_job_lost(p->fid, rc);
+    // A closer waits about a second for memory, as for its own sends, and then
+    // says what it could not send. The open keeps the locks it still holds until
+    // its last reference clunks the fid. A refusal is the server's answer, as at
+    // the close: Stratum's ESTALE for a file unlinked under the lock holds nothing.
     if (__atomic_exchange_n(&p->lock_granted, false, __ATOMIC_SEQ_CST)) {
-        u8   status = P9_LOCK_ERROR;
-        char cid[LOCK_CLIENT_ID_MAX];
-        u16  cid_len = lock_client_id(lock_named(p), cid);
-        (void)p9_client_lock(p->client, lock_fid(p), P9_LOCK_TYPE_UNLCK, 0, 0, 0,
-                             (const u8 *)cid, cid_len, &status);
+        int lr = lock_release_all(p, P9_RESEND_CLOSER);
+        if (lr == -P9_E_UNSENT && p9_client_fid_held(p->client, lock_fid(p))) {
+            __atomic_store_n(&p->lock_granted, true, __ATOMIC_SEQ_CST);
+            p9_close_unlock_lost(lock_fid(p), lr);
+        }
     }
     return rc;
 }
@@ -2737,9 +2769,10 @@ static int dev9p_lock_sync(struct Spoor *c, u32 how) {
 // write through what keeps c alive goes straight through.
 //
 // A thread that may not wait (a death reached it, or reaches it here) cannot
-// send. With nothing else holding c, its last reference follows at once and
-// hands the run to a closer with the clunk, which releases the locks. With a
-// holder that might never let go, a closer does the flush and the unlock now.
+// send, and an exit's close cannot wait for memory. With nothing else holding
+// c, its last reference follows at once and hands the run to a closer with the
+// clunk, which releases the locks. With a holder that might never let go, a
+// closer does the flush and the unlock now.
 //
 // Reads the grant after spoor_fd_drop, as a lock call reads spoor_fd_open after
 // storing it: a grant this close misses, that call sees it missed.
@@ -2767,22 +2800,30 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
         p9_client_fid_held(p->client, p->fid))
         p9_close_job_lost(p->fid, rc);
 
+    // An exit's close sends once (lock_unlock_resends). The server never applied
+    // an unlock that never left or that a caught note's flush cancelled (the mark,
+    // not the value: a server may answer Rlerror(EINTR) itself). On a fid the
+    // session still holds it stays owed, as does one a death cut short, for the
+    // clunk or a closer. Any other answer, a refusal among them, is the server's.
     bool granted = __atomic_exchange_n(&p->lock_granted, false, __ATOMIC_SEQ_CST);
     if (granted && close_may_wait()) {
-        u8   status = P9_LOCK_ERROR;
-        char cid[LOCK_CLIENT_ID_MAX];
-        u16  cid_len = lock_client_id(lock_named(p), cid);
-        int  lr = p9_client_lock(p->client, lock_fid(p), P9_LOCK_TYPE_UNLCK, 0, 0, 0,
-                                 (const u8 *)cid, cid_len, &status);
-        granted = lr == -P9_E_INTR || !close_may_wait();   // cut short: still owed
+        int lr = lock_release_all(p, lock_unlock_resends());
+        granted = ((lr == -P9_E_UNSENT || wb_note_cancelled(lr)) &&
+                   p9_client_fid_held(p->client, lock_fid(p))) ||
+                  !close_may_wait();
     }
     if (!staged && !granted) return rc;
 
     if (granted) __atomic_store_n(&p->lock_granted, true, __ATOMIC_SEQ_CST);
-    // An attach root's clunk never comes: the session owns its fid.
+    // An attach root's clunk never comes: the session owns its fid. A job that
+    // cannot be had for memory leaves the locks until the last reference.
     if (__atomic_load_n(&c->ref, __ATOMIC_ACQUIRE) > 1 ||
-        (!p->fid_owned && !p->cached_open))
-        (void)dev9p_lock_flush_queue(p, c, /*release_locks=*/true, staged);
+        (!p->fid_owned && !p->cached_open)) {
+        int qr = dev9p_lock_flush_queue(p, c, /*release_locks=*/true, staged);
+        if (qr == -T_E_NOMEM && granted &&
+            p9_client_fid_held(p->client, lock_fid(p)))
+            p9_close_unlock_lost(lock_fid(p), qr);
+    }
     return rc;
 }
 
@@ -2837,12 +2878,19 @@ static int dev9p_lock(struct Spoor *c, u32 type, u64 start, u64 len,
     // goes ahead.
     if (wb_note_cancelled(dev9p_lock_sync(c, DEV_LOCK_SYNC_RELEASE))) return -T_E_INTR;
 
+    // An unlock that never left for want of memory is sent again until it is
+    // answered (p9_client_unlock): a lock call's own, a close's, and the one a
+    // lock call owes when its descriptor was closed during the call
+    // (filelock.c), which nothing else would send.
     u32  who = type == SYS_FILE_LOCK_UN ? lock_named(p) : lock_taker(p);
     char cid[LOCK_CLIENT_ID_MAX];
     u16  cid_len = lock_client_id(who, cid);
     u8 status = P9_LOCK_ERROR;
-    int rc = p9_client_lock(p->client, fid, (u8)type, 0, start, len,
-                            (const u8 *)cid, cid_len, &status);
+    int rc = type == SYS_FILE_LOCK_UN
+        ? p9_client_unlock(p->client, fid, start, len, (const u8 *)cid, cid_len,
+                           lock_unlock_resends(), &status)
+        : p9_client_lock(p->client, fid, (u8)type, 0, start, len,
+                         (const u8 *)cid, cid_len, &status);
     if (rc != 0) {
         // A death abandons the take with its outcome unknown, and the server may
         // have granted it. An extra unlock costs a round trip. EINTR is flush(5)'s
@@ -2938,8 +2986,10 @@ static int dev9p_lock_ident(struct Spoor *c) {
     if (__atomic_load_n(&p->lock_ident, __ATOMIC_ACQUIRE) != DEV9P_IDENT_UNKNOWN)
         return 0;
     if (p->fid == P9_NOFID) return 0;
+    // A close's whole-file unlock waits on this answer, so a Tgetattr that never
+    // left for want of memory is sent again.
     struct p9_attr a;
-    int rc = p9_client_getattr(p->client, p->fid, P9_GETATTR_GEN, &a);
+    int rc = p9_client_getattr_patient(p->client, p->fid, P9_GETATTR_GEN, &a);
     if (rc != 0) return lock_wire_errno(rc);
     if (a.valid & P9_GETATTR_GEN) {
         __atomic_store_n(&p->lock_gen, a.gen, __ATOMIC_RELAXED);
@@ -3270,6 +3320,7 @@ void dev9p_init(void) {
 VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     // #217 F1: serves real file content -- may back executable pages.
     .may_back_exec = true,
+    .may_back_mapping = true,
     .dc       = DEV9P_DC,
     .name     = "9p",
     // A-3b: rwx enforcement ACTIVE. The reconciliation A-2d deferred is in place
@@ -3321,6 +3372,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .lock_ident     = dev9p_lock_ident,
     .lock_held      = dev9p_lock_held,
     .remote   = dev9p_spoor_remote,   // DISTRO 4.6: served-link containment
+    .content_versioned = dev9p_content_versioned,
 
     .remove   = dev9p_remove,
     .wstat    = dev9p_wstat,

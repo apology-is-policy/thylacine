@@ -130,6 +130,13 @@ segment or an executable stack reads `T_E_ACCES`, whoever's image it is: it may 
 which is not the same as being no image (`dec-2026-11-05-policy-refusal`). A dynamic program
 whose own segments break those rules passes here, because `elf_load` stops at its `PT_INTERP`:
 its interpreter maps it.
+
+A slab shortfall on a segment's, the stack's or its guard's Vma reads `-T_E_NOMEM` on
+both arms: `exec.vma_refused_says_enomem` walks each on the boot blob's arm and
+`exec.load_vma_refused_says_enomem` on the file's, the one `sys_execve` takes, with the
+slab's own lever, and `exec.setup_says_nomem_on_a_refused_vma` refuses at `vma_alloc`. A
+refused header buffer says ENOMEM too; it sits above the slab, so no lever drives it. The
+vDSO stays best-effort.
 `execve.load_refuses_nomem_at_the_pool_edge` parks the pool full and loads.
 
 That is worth stating as a shape rather than a fact, because it is the better
@@ -431,7 +438,9 @@ literal now.
 On any change: that the Spoor ref ledger balances on every path — the Image
 lookup consumes a ref, the thunk keeps the borrow, and a NULL return consumed
 nothing; that the dispatch gate keeps all three conjuncts, and in particular
-that `PF_W` never becomes shareable; that the I-cache sync stays over the
+that `PF_W` never becomes shareable; that a file-backed segment's Image
+lookup passes `PF_X` as the exec class its mapping prot implies (`vma_args_ok`
+refuses an executable map of any other FILE Burrow); that the I-cache sync stays over the
 **page-rounded** span and stays ungated on `filesz > 0`, because a pure-bss
 executable segment is exactly the case that has no copied bytes; that
 `exec_read_header`'s phdr bound stays ahead of `elf_load`'s deref; that the
@@ -553,6 +562,14 @@ refusal is `-T_E_NOMEM` ([[sub-kernel-vma]]), `burrow_map_in` propagates it
 `-T_E_NOMEM` when the frame's populate or its `kzalloc` is refused, -1
 otherwise; 0 stays the unambiguous failed sp) carry it to `exec_load_into`
 and the blob entry.
+
+**A private image's payer is the space being built (operator vote 118,
+2026-11-13).** `map_file_backed` passes `image_lookup_or_create` the detached
+address space and its I-32 verdict, so a segment read from a file whose Dev
+does not version its content ([[sub-kernel-image]]) charges every page a fault
+mints into it to the image the exec builds, not to the caller's outgoing one.
+A load that fails destroys that space, whose drain frees the image and whose
+teardown lapses any record left ([[sub-kernel-burrow]]).
 
 ## B-1b: the 8 MiB stack and its extent in the auxv (2026-09-23)
 

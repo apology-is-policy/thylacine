@@ -12,7 +12,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-11-02
+updated: 2026-11-14
 ---
 ## Session factory handoff
 
@@ -125,7 +125,40 @@ fall back to within dlmalloc's kept top of the base with no trim asked for and
 to the base after one; a 32 MiB block returns every page while a small block
 stays live; a reservation switch releases the emptied first reservation; and the
 churn is timed on either side of dlmalloc's trim threshold. Boot-fatal
-(`joey: /heap-probe FAILED`). The CL-5 probe (`probe_cl5_page_budget`)
+(`joey: /heap-probe FAILED`). **The full-pool rung (2026-11-10).** After the
+login E2E, under `THYLA_BOOT_PROBES`, joey spawns `/bin/srvfull-probe` and
+requires status 0. Per server (`/srv/corvus` always; `/srv/net` wherever it is
+posted, else a `NOT PROBED` line -- and `tools/test.sh` requires netd's OK line
+on every boot where netd served `/net`) the probe opens one
+connection of its own and starts a holder child with a pipe at its fd 0. The
+holder writes a byte when it starts and one per connect that returns; when no
+byte has come for 250 ms the probe takes it to be waiting at a full pool and
+reads the server's `cpu_ns` from `/proc/<pid>/status` twice, 400 ms apart (one
+read call each: the kernel renders these files afresh on every read, so a
+paged read stitches two renders). It then closes its own connection, the
+holder's waiting connect must be served, and the holder reports the instants
+that connect began and returned. The inference is checked against that
+report: the attempt is judged only if the connect began before the first
+reading, returned after the probe began to free its slot, and returned within
+one quiet of it; and only if the holder completed no further connect after the
+quiet (one that did had stalled between connects, and nothing was waiting).
+An attempt that fails a check is taken again with twice the quiet (three
+attempts), and so is one whose waiting connect was served before the quiet had
+passed. Two ends are not retaken: a holder whose waiting connect is refused
+with no later connect (`REARM`: the server did not serve it once a slot
+freed), and a holder that ends any other way. The probe cannot see the pool's
+size; "one waiting at a full pool" is a connect that outlasts the quiet and
+the window after every earlier one returned inside the quiet, and that the
+probe's own free then serves at once. The server's pid comes from the process
+set read from `/proc` (libthyla-rs's `procs::list`, whole at any number of
+Procs): no Proc of that name, or two, fails the probe. The waiting connect
+waits about 650 ms
+however long the holder took to start. The bar is a quarter of the window: a server
+that keeps asking about a listener it cannot accept from never sleeps and
+takes all of it ([[sub-corvus]], [[sub-netd-nic]]). It runs in joey's ladder
+because only the system principal or a hostowner reads another Proc's CPU
+time. Boot-fatal (`joey: srvfull PROBE FAILED`); it adds about a second per
+server to the boot. The CL-5 probe (`probe_cl5_page_budget`)
 reads joey's OWN `budget:` from its status file (`proc_status_field`) rather
 than restating a constant, asks for one page more (refused: a raise without
 authority) and for `0xFFFFFFFF` (refused at validation: over the hard maximum
@@ -259,6 +292,20 @@ later writes fail fast with EPIPE: the degraded mode is silenced
 diagnostics, never an FS wedge. Same failure shape as the LS-CI relay's
 back-pressure bug — see [[haz-unread-pipe-wedge]].
 
+**joey's exit waits for the drainer to catch up.** Every return of joey's
+`main` ends the boot, and joey's exit ends the drainer thread with it, so what
+stratumd wrote last -- why it refused the boot attach, say -- never reached the
+console: on 2026-11-12 a failed attach extincted with no cause, and finding it
+meant reading three trees. `main` now wraps `joey_main`. Once the drainer is up,
+`sd_drain_settle` parks 10 ms at a time until three parks in a row find the
+pipe empty (a zero-timeout poll, which takes nothing from the drainer), every
+chunk the drainer has woken for also handled, and the count handled unmoved; or
+until the drainer has read the end of the pipe. The drainer waits in a poll and
+counts a chunk as woken before the read that takes its bytes out of the pipe,
+so a chunk is always in one place the settle looks: still in the pipe, or woken
+and not yet handled. It gives up after 100 parks, so a daemon that keeps writing
+holds the end of the boot for about a second.
+
 **The attach opts into loose cache mode, and the premise is written down.**
 `T_ATTACH_9P_LOOSE` on the SYSTEM mount asserts: this pool's block device
 is exclusively guest-owned, concurrent sessions reach disjoint datasets,
@@ -347,6 +394,12 @@ root; its post-pivot spawns name `/bin/<prog>`, which also resolves before the
 pivot. A pre-pivot probe therefore sees `/bin` as its working directory (the
 `coreutil-smoke` `pwd` leg).
 
+**The resident services share a memory account (MM-1c, vote 58).** Joey makes it in `main`
+before its probes, and a failure is fatal. Corvus, ptyfs, diorama and the console renderer are
+born under it through `joey_spawn_service`, and `stratumd` through its own record. Under
+`THYLA_BOOT_PROBES`, `joey_service_is_on_its_account` checks that on ptyfs and is boot-fatal
+([[sub-kernel-accounts]]).
+
 **`/dev/pts` is grafted separately, after the swap, once ptyfs is up** — it is
 not one of the carried handles because its tree does not exist until joey
 spawns `/bin/ptyfs`. After the spawn and a liveness connect, joey does a fresh
@@ -412,13 +465,17 @@ line. dap-probe leaves one orphan on purpose, its abandoned debuggee
 ## Data structures
 
 The spawn is one `t_sys_spawn_args`: flat NUL-separated argv (14 strings,
-173 bytes) plus an fd list installing one pipe write-end as fds 0, 1 and 2.
+177 bytes) plus an fd list installing one pipe write-end as fds 0, 1 and 2.
 
 ## Concurrency
 
 Sequential until the drainer thread is spawned. The drainer then runs for
 the daemon's lifetime, forwarding to the console; it exits when stratumd
-does.
+does. It advances its two counts and sets its end flag with release atomics,
+with a full fence between the woken count and its read; joey's exit path reads
+them with acquire loads (`sd_drain_settle`), and only polls the pipe, never
+reads it. A poll of the drainer's that fails is only a wait cut short: it still
+reads, so the pipe is never left unread.
 
 ## Invariants enforced
 
@@ -439,8 +496,9 @@ surface is unswept).
 
 ## Error paths
 
-Every step returns 1 and fails the boot. The one deliberate non-fatality is
-the drainer spawn.
+Every step returns 1 and fails the boot, and every return first waits for
+the drainer to catch up (above). The one deliberate non-fatality is the
+drainer spawn.
 
 **The `/bin/system.key` metadata probe asserts each refusal's errno
 (2026-10-22, G12).** On the read-only boot FS it checks that SYS_WSTAT
@@ -489,6 +547,10 @@ event-driven; no timing constant appears in this path.
   it here.
 - The readiness read must keep draining, and the drainer must keep owning
   the pipe. A reader that stops reading wedges the FS.
+- joey's own code ends joey only by returning from `joey_main`. A fault, a
+  kill, or a stack-canary failure (libt's `__stack_chk_fail` calls SYS_EXITS
+  directly) skips `main`'s wrapper, and stratumd's last words are lost then;
+  an exit added that skips it loses them again.
 - A blocking reap (`wait_pid_for`) must not be reintroduced on the daemon path.
 
 ## Seams

@@ -156,6 +156,7 @@ set(KERNEL_TEST_SRCS
     test/test_dtb.c
     test/test_phys.c
     test/test_slub.c
+    test/test_slab_refusal.c
     test/test_gic.c
     test/test_timer.c
     test/test_clock.c
@@ -197,6 +198,7 @@ set(KERNEL_TEST_SRCS
     test/test_cow.c
     test/test_burrow_map_proc.c
     test/test_demand_page.c
+    test/test_shared_anon.c
     test/test_vdso.c
     test/test_exec.c
     test/test_fork.c
