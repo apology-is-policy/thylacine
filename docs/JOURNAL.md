@@ -22,6 +22,74 @@ needed the operator.
 
 
 ---
+## 2026-11-15 08:03Z to 2026-11-16 09:30Z: the drainer's drop policy voted; two review rounds closed; run10 under way (branch `f4-drain`, not landed)
+
+**Vote 133** (one AskUserQuestion, answered 08:03Z on 11-15): drop when full,
+as built. With no SAK at all, a 65,600-byte burst from the probe stratumd lost
+49,342 bytes, counted on a line. Main's joey lost nothing, but only by slowing
+stratumd to console speed (247 ms). The rejected option, "drop only after
+~100 ms of no console progress", would have made the reader wait on the
+printer again. The session then sat idle for about a day: the next message
+came 11-16.
+
+**Round-1 fixes** (`66510a0d1`).
+- **The selftest** became four legs. A thaw mid-stream, a wrap, and a sink
+  that takes nothing are now constructed, and a general read-back checks
+  every leg.
+- **The build check.** `tools/check-drain-reader.py` reads the built joey and
+  fails if `sd_reader_main` can reach any system call outside poll, read,
+  futex wake, thread exit and exit. `build_ramfs` runs it.
+- **A wrong turn that the measurement caught.** The check went red on the
+  restored, correct joey. The cause was a stale binary. The source and object
+  were written in the same second, and make 3.81 compares whole seconds, so
+  the "restored" build kept the `t_puts` sabotage (`cmp` against the first
+  fixed ELF said DIFFERENT; the disassembly still had `mov w8, #0x1`).
+- **What the same run showed.** The compiler had put `mov x1, x21` between
+  the number load and the `svc`. The check had caught the console write only
+  through its fail-closed arm, with a misleading message. Hence the
+  straight-run rule.
+- **Discipline since then.** Every sabotage build deletes the object first
+  and checks the ELF's mtime.
+
+**Round 2** (Opus 5.5 max on Opus, same family; 0 P0, 0 P1, 1 P2, 4 P3; fixed
+in `d7dff2d67`).
+- **The P2.** Leg 3's exact counts rested on an ordering that nothing
+  enforced. The sink's own count runs ahead of the consumer's tail store, so
+  a descheduled printer could leave the reader with a stale tail. That gives
+  a gap of 16,568 instead of 16,512: a boot-fatal false failure on a correct
+  drainer. The writer now paces on `d.tail`.
+- **The P3s.**
+  - The no-printer settle could print forever while stratumd kept writing;
+    it now snapshots the head and has a 16 KiB budget.
+  - The checker keyed functions by NAME. Two static functions with one name
+    hid a console write, and so did an unannotated branch. It is now keyed by
+    address, branch by target address.
+  - Unwitnessed settle paths are now covered: legs 2 and 4 are reshaped, and
+    the sink takes 40 bytes a call so the final line goes in pieces.
+  - Five doc claims were wrong, including my own "keeps 16,256, drops 49,342"
+    (those figures came from different legs).
+- **Found by me while it ran.** A deterministic newline-after-newline gap in
+  leg 1; the read-back now reports where the output parts from the stream;
+  leg 3's capture buffer is derived from a bound; and `no_printer` is set on
+  spawn FAILURE, so a forgotten store fails safe.
+
+**The ramfs residue** (`0fa68e5a2`, OPEN-BUGS 11-15 02:31Z). `bin/stratumd`
+joined mkcpio's require list. Red: with stratumd moved aside, `tools/build.sh
+ramfs` gave rc=1 "lacks required file(s): bin/stratumd -- archive deleted".
+Green: rc=0.
+
+**Before the lease.** All 18 sabotages in `sab10.py` were compiled alone,
+niced (all rc=0). The restored ELF is byte-identical to the fixed one.
+
+**Under way at 09:30Z (11-16).** run10, under the Mac lease (09:28Z):
+- the fixed joey with the probe stratumd, twice under a held SAK episode;
+- the four-leg selftest on a real boot;
+- 18 sabotages, each of which must fail the boot (or the build) with its own
+  message;
+- a rebuild from the default source.
+
+Review round 3 runs alongside it, on the committed state `d7dff2d67`.
+
 ## 2026-11-15 03:20Z to 07:30Z: the checkout moved; joey's drainer split (branch `f4-drain`, not landed)
 
 **Two operator votes** (one AskUserQuestion; answered by 06:22Z, after about
