@@ -22,6 +22,69 @@ needed the operator.
 
 
 ---
+## 2026-11-16 16:03Z to 17:24Z: Stratum T0.87 fixed and reviewed (not landed); T0.88's key half; a disk I filled
+
+**T0.87, scrub repairing from a stale record.** Private branch `t087` @`31334ee`
+(stratum-private/tidy-mgr; parent Stratum main `f3fbf37`; not pushed).
+- **Measured first, on the old callback.** A test seam between the
+  callback's record and its reads overwrites the extent, commits twice, pins
+  device 0's old block, and writes other files until one takes device 1's.
+  The step that met the extent then reported one repair, and the other file's
+  replica held stale ciphertext. It healed later in the same pass only because
+  that file's own first block came later in the scan. With nothing pinned, the
+  result was a false "unrepairable".
+- **The fix.** The unlocked first look answers only "every replica verified".
+  Anything else is judged again under `s->lock`. Seven tests, six sabotages
+  red, ctest 83/83.
+- **Round 1** (holotype, Opus 5.5 max, same family): 0 P0, 1 P1, 2 P2, 2 P3.
+  - **F1 [P1], measured by the reviewer.** A device evacuation frees the range
+    it moved without rewriting the records that name it (sync.c:4792-4796,
+    pre-existing, library only). A new write takes the block, and the second
+    look, trusting the unchanged record, repaired over it: T0.87's symptom,
+    surviving the fix.
+  - **F2 [P2].** On a degraded mirror every extent takes the second look,
+    whose reads, including from FAULTED devices, and whose per-inode lookup
+    all run under the lock.
+  - **F3 [P2].** No test fails when the lock is removed. A "moved back onto
+    its own base" arm was missing.
+- **Redesign drafted, not applied** (stratum-private/t087w/cb-new2.c):
+  - under the lock, check only that the record is still the copy's write,
+    using a lock-free lookup;
+  - rewrite from the replica the first look verified;
+  - write only where the allocator holds a live run starting at that block,
+    on a device that takes writes.
+  Report: t087w/r1-report.md.
+
+**T0.88, the key half.** Private branch `t088` @`59d0129`.
+- Send resolved a record's key by the dataset being sent rather than the
+  record's origin, so a clone's shared extent failed its tag check (-201,
+  measured).
+- Fixed by keying one slot per (origin dataset, key id); test red on the old
+  code, three sabotages red, test_send_recv 43/43.
+- Still open in T0.88: a live send's records hold no blocks. Found while
+  reading: a snapshot send takes no hold on its snapshot either (OPEN-BUGS
+  17:10Z). Both need the operator.
+
+**The disk filled, and part of it was mine.** Every tool failed with ENOSPC.
+- My red-expected run of the clone-send test looped for ever. The
+  send/recv helper kept calling `stm_send_next` after a failure, because the
+  harness's asserts do not end a test. It wrote a 19 GB log before I found it
+  and killed it.
+- The operator freed space; Codex's own 101 GB cleanup is the operator's.
+- Fixed: the helper and three sibling loops stop at their first failure.
+- Owed: a sweep of the 12 other test files with `for (;;)` loops.
+- Lesson: run a test expected to fail with its output capped and a timeout.
+
+**Still open:**
+- T0.87's redesign, then round 2.
+- T0.88's live-send half and the snapshot hold (operator).
+- Evacuation's unrewritten records and LiveReplicasDisjoint's start-only
+  check (OPEN-BUGS 17:10Z).
+- T3.22, T0.78, T1.1, clippy volmap.rs:560 (an approx-PI literal), the xxhash
+  warning.
+
+---
+
 ## 2026-11-16 09:30Z to 15:59Z: four more review rounds, main merged in, runs 11-13; landed on main `22dbe2a01` (vote 135)
 
 **run10 was cut short.** A Claude Code restart killed it at about 10:27Z,
