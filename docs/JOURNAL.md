@@ -22,6 +22,97 @@ needed the operator.
 
 
 ---
+## 2026-11-15/16 (corona, 07:37Z-08:46Z): the gate, a prose sweep that found stale scripture, and the land
+
+Main is now c5be8c605 (a fast-forward from 2586a611a, checked on GitHub;
+Codeberg refused for lack of credentials and stays at a0128885b). It carries
+three branches:
+- clone-tail ca0bab80c: vote 132's mem copy, the O(N) clone, the maps pin and
+  the weft reaper pin.
+- lock-prose 8c1c99c98: comments, vault and scripture only.
+- clamp-count bc6fd1810: the address-space overrefund counter.
+
+**The gate** (q-ct1-all, one mac lease from 07:35Z):
+- Leg 1, clone-tail ca0bab80c: the clean suite passed 2519/2519, including
+  devproc.mem_waits_outside_the_hold on its first boot. All 25 mutant sets and
+  the CI ps-many leg ran, and 0 predictions missed.
+- Leg 2, clamp-count bc6fd1810: the counter's first boot. The clean suite
+  passed 2520/2520 with zero ADDRSPACE-OVERREFUND lines, so nothing refunds an
+  address-space count past zero. The positive control MO1 failed exactly
+  addrspace.overrefund_is_counted, by the runner.
+- One prediction missed: the marker count read 2 instead of 1. That was my
+  check. It counted lines containing the token, and the suite's FAIL summary
+  (cc1/MO1-boot.log:712) repeats the test's message "(see
+  ADDRSPACE-OVERREFUND)". The runner printed its marker once (:710). This is
+  the same family as the 11-13 lesson: a test's own diagnostic carries the
+  gate's token. The check now matches "... ADDRSPACE-OVERREFUND", and reads 1
+  on that log (the old one read 2) and 0 on the clean suite's.
+
+**The lease ran 24.9 hours, not 2.5.** The gate ended at 2026-11-15T09:55:56Z.
+Its completion notification reached me at 2026-11-16T08:31Z, and I released
+the mac on reading it. Nobody was queued (yip: "nobody is waiting"). I do not
+know where the notification waited. The watcher (bjaka8uqb) printed 09:56:07Z,
+so it fired on time; the delay was after it.
+
+**While the gate ran: the vma_lock sweep turned into a scripture fix.** The
+sweep was queued as comments only (OPEN-BUGS 2026-11-15T06:43:44Z). Sizing it
+turned up three descriptions that clone-tail had made wrong in meaning, not
+just in name:
+- vault/locks/lock-vma.md said the mem copy, the maps render and "the
+  hardware-driver map paths" take the space's lock under the table lock. Since
+  clone-tail none of them waits under it. My enumeration of production as->lock
+  sites in proc.c, devcap.c, syscall.c, vma.c and weft.c found none under a
+  table-lock hold. The note also said "taken with interrupts off"; spin_lock
+  only stops preemption.
+- weft.h's reaper lock order, and the weft rows of ARCHITECTURE and
+  AUDIT-TRIGGERS, still described find-and-LOCK. The AUDIT-TRIGGERS row told
+  prosecutors to check that "the reaper takes NO reference". Since 825f19c66
+  the find pins the space. A future round following that row would have
+  "verified" a property the code no longer has, so this is the finding that
+  mattered.
+- ARCHITECTURE section 28's I-39 cell, in two places, still said the
+  cross-Proc walk runs "under the target vma_lock". Round 40 fixed
+  DEBUG-FS-DESIGN and missed ARCHITECTURE.
+
+Rounds 39 and 40 both passed over these. They were scoped to code and to the
+design doc, not to the binding rows that quote it.
+
+**Landing 8c1c99c98 on ca0bab80c's gate needed the "objects match" claim
+measured, not asserted.** I preprocessed every kernel, arch and mm C file at
+both commits with the corona-env KERNEL_TESTS flags: 271 of 271 identical. The
+control: the same comparison, on a full tree copy differing only in
+burrow.c:1962's extinction string, catches exactly that one line. I took that
+string change back out of the commit to keep the image identical, and queued it
+for the next code commit.
+
+The first two comparison runs were broken. The first ran with an empty
+compiler path, so every file "differed". The second extracted only kernel/ and
+arch/, so the 93 files that include ../mm/ failed in both trees and "differed".
+Both times the output said "everything differs", which pointed at the check,
+not the code.
+
+The landing merge (c5be8c605) was compared the same way against bc6fd1810:
+271/271. Host checkers on c5be8c605: 52/52. The tapestry checker ran from the
+env tree (no host libhalcyon build here), with 0 input diff.
+
+**Also done:**
+- Vote 103: the shared ~/projects/npxf was fast-forwarded to b1e2bad and
+  rebuilt. Its tests pass 2/2; the control at b8854ee fails readlink with
+  Rlerror 20 on macOS 27.2.1. Haul gates no longer need NPXF_SERVER. main was
+  told (yip 0322).
+- Vote 104: already done on main (no lint sentence in CLAUDE.md).
+- Candidate vote 133: heritage research filed in its memo. Linux sleeps,
+  killable, and answers -EIO on a fatal signal; 9front's eqlock sleeps; no
+  shipped program reads /proc/<pid>/mem.
+
+**Open:**
+- Vote 133 (unasked).
+- The I-44 cell's "the tree does not yet have" tense (OPEN-BUGS
+  2026-11-15T08:03:12Z).
+- burrow.c:1962's extinction body.
+- Votes 96 and 97.
+
+---
 ## 2026-11-15 (corona, 06:26Z-): vote 132 -- the mem copy stops waiting under the global lock
 
 Resumed from a self-compaction at 06:26Z with shared anonymous memory
