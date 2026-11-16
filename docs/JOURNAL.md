@@ -22,6 +22,98 @@ needed the operator.
 
 
 ---
+## 2026-11-16 (corona, 08:49Z-16:45Z): vote 134 lands; the transcript-poll cure half-gated; a disk floor and the #880 gap
+
+**What landed.** main is 3d42230ce (GitHub ls-remote verified; Codeberg
+behind, no credentials). It is vote 134, /proc/<pid>/mem answering -T_E_BUSY
+after its eight busy tries, merged onto main's own 22dbe2a01. Round 41 closed
+clean (0/0/1/4; memory audit_r41_mem_ebusy_closed_list.md). The operator
+answered the vote (asked labelled 133; main had taken 133). The ARCH I-44
+tense line (3625c7deb) rode along.
+
+**Gates, every one judged against predictions written before the boot.**
+- f4a2284f3: D 2520/2520, ME1 + ME2 as predicted. The one miss was ME3, which
+  I added to the sets file while that run went (its anchor exists only in the
+  close commit).
+- 3625c7deb (the close plus the docs line): 0 missed. D 2520/2520. ME1 failed
+  at "busy always: the read answers EBUSY", ME2 at "stop lifted: the second
+  walk's gate refuses", ME3 at "gone in the gap: the read answers -1, not
+  EBUSY".
+- 3d42230ce, the merge itself: 0 missed, the same three lines, and main's
+  drainer selftest PASS in the same boot. That run is what landed.
+
+**Wrong turns, and what caught them.**
+- My resume note listed votes 96 and 97 as next. Both had been on main since
+  11-13: 5bef77b98 and handoff 056, and ca3c8e8dd. Reading the tree before
+  writing code caught it. procs5/S.log has ls-halcyon-pointer PASS with
+  neither host python3 able to import PIL (vote 96 proven in a guest).
+- A read-only survey agent reported AS-4's paste-flow scenario "written and
+  never booted", quoting the docs. The fleet log refutes the docs:
+  work/nov03-mm1/fleet4 shows ls-halcyon-paste-flow PASS 265 s and
+  ls-halcyon-clipboard-async PASS 586 s at 7da0341f4, which is on main. The
+  docs were stale. They are corrected in 69e8aefdc (ASYNC-SERVICE-STATUS,
+  -LIFECYCLE, sub-utopia-interactive). Paste latency is still owed and
+  unmeasured.
+- The queue was lost to a restart. Every Claude session restarted around
+  10:28Z (client 2.1.322 -> 2.1.325). The thyla-wake log shows my hold
+  "cancelled TERM while waiting" at 10:27:16Z, and my session came back only
+  at 14:48Z. A waiter dying with its pane is right. The lesson is to read
+  `thyla-wake.sh status` after any restart and re-arm.
+- main moved mid-lease (vote 135, 22dbe2a01). I killed the chain's outer
+  script before q-poll1 could gate a stale tip, merged (both clean;
+  ARCHITECTURE.md and ERRORS.md placement checked against each parent), and
+  re-gated the merges.
+- The restart had also wiped the scratchpad, taking the compile helpers that
+  nt-mutants.sh and me-compile.sh call. I recovered them from this session's
+  transcript into work/nov03-mm1/helpers/, where a wipe cannot reach. Each was
+  shown to fail on a deliberately broken copy, in both shapes. My first
+  control read "rc=0" because `echo $?` reported a pipe's head; run without
+  the pipe, it was rc=1.
+
+**The transcript-poll cure (corona/gfxpoll, 1b83e0fcf; NOT landed).**
+6b5bc3388 applies prep-gfxpoll.py (19 edits, drafted 11-12). lib.exp gains
+`lc_logged`: look in what has been read, then wait with an expect arm. It
+replaces the dead `after` polls in ls-gfx-jpeg, ls-gfx-inline-view and
+ls-gfx-age. ls-halcyon-session-route moves onto it and runs reduced on an
+aurora-console session image. Dossier rule 9 records the rule.
+- Scripted serial (fake-gfxpoll/run.py): 64 of 67 rows OK. The 3 bad rows are
+  `prev` controls with PREV=HEAD, comparing the current form with itself.
+- Census: 6 poll loops in main's copies, 0 after the cure.
+- q-poll1 on the merge: the HL leg is GREEN. ls-gfx-jpeg and
+  ls-gfx-inline-view PASS at the tip. halcyond's injection line came one
+  transcript line before view's, so the look arm served.
+- Every later bake, PL / NL / I / SB / S / Z, was REFUSED by build.sh's disk
+  floor ("4858 MB free ... below the 6 GB floor"). The data volume had 3.2 GiB
+  free at 16:42Z. So the late-line red/green, the never-logged red, ls-gfx-age
+  and both route legs are UNRUN. This is an infrastructure stop, measured.
+  It is not a verdict on the cure. The env tree's build/ holds 33 keep-*
+  builds from 11-05..11-10, cited by open Pi entries. Deleting them is the
+  operator's call.
+
+**Found and enqueued: #880 is wider than Lictor.** No build strips the
+`test-mode` cargo feature:
+- tools/build.sh:1371 runs one `cargo build --release`.
+- configs/production.config sets no userspace feature.
+- AURORA-CONFIG keeps tapestryd's determinism verbs outside the renderer gate
+  because production would strip them. Nothing does.
+- In every image, any tapestryd connection can freeze the frame clock of every
+  surface (`test-mode on`, server.rs:19853) and read composed-screen texels
+  (`probe-screen`, not gated on test_mode).
+- tapestryd admits every connection, and devsrv's connect check gates only
+  byte posts (devsrv.c:1197-1201). So session panes and system services reach
+  it. Whether `none` does is not settled.
+- OPEN-BUGS 2026-11-16T14:58:31Z. aux (call 0323) prefers both cures, the gate
+  and the production strip, and asked that it go to the operator. The vote is
+  drafted in memory design_vote_880_testmode_verbs.md.
+
+**Open.**
+- The poll gate's seven legs (after disk space).
+- The #880 vote.
+- The paste-latency instrument (survey done: no clock is sampled at input,
+  ingest or present).
+- The kstack walk, votes 101/102.
+
+---
 ## 2026-11-15/16 (corona, 07:37Z-08:46Z): the gate, a prose sweep that found stale scripture, and the land
 
 Main is now c5be8c605 (a fast-forward from 2586a611a, checked on GitHub;
