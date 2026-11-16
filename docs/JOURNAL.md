@@ -22,6 +22,140 @@ needed the operator.
 
 
 ---
+## 2026-11-16 09:30Z to 15:59Z: four more review rounds, main merged in, runs 11-13; landed on main `22dbe2a01` (vote 135)
+
+**run10 was cut short.** A Claude Code restart killed it at about 10:27Z,
+during t17's boot. By then 10 of its 18 sabotages had been read, all red. Two
+failed through a check other than the one predicted, and each was explained
+from its number:
+- t9: at tail == SIZE the cap is SIZE minus the offset, which is 0. The printer
+  stalls and the paced phase never finishes (it wrote 16,640).
+- t16: d7dff2d67's leg 1 checked the gap's growth (exactly 256) before the
+  read-back. A count inflated by one showed up there as 257.
+
+joey.c held exactly t17's diff; it was put back by hand and the lease
+released. The remaining sabotages moved to run11, on the fixed selftest.
+
+**Round 3** (Opus 5.5 max on Opus, same family; 0 P0, 0 P1, 1 P2, 4 P3;
+`e316d7ef9`). The drainer itself was not at fault.
+- **The P2.** Leg 1 read the gap between the reader's two quiet-close stores.
+  The reader publishes head and only then zeroes the gap; that order is
+  deliberate. A correct drainer could therefore report "grew the gap by
+  18446744073709502592" and fail the boot. Leg 1 now checks head unchanged and
+  gap >= 256, and leaves the count to the read-back.
+- **The P3s.**
+  - Leg 4 was reshaped to witness the settle's budget.
+  - The checker follows a function's fall-through into the next one.
+  - Leg 3's first thawed line waits for room.
+  - Docs.
+
+**A wrong turn in applying it.** The three reader sabotages were restored with
+`git checkout -- joey.c`, which put back the COMMITTED file and silently
+reverted the uncommitted selftest. Caught because the restored ELF differed
+from the good one (`cmp`: byte 41). Redone, restoring from a saved copy: the
+restored ELF is byte-identical, and the source is reproducible.
+
+**The merge of main** (`46cc482ef`, c5be8c605, corona's work). Main had changed
+none of the drainer's files. In the two files both sides touched,
+ARCHITECTURE.md and SPEC-TO-CODE.md, each side's hunks kept their places (the
+diff per side checked). The fourth review confirmed:
+- the merge equals git merge-tree's automatic result;
+- main's checkers pass on the merged tree.
+
+**run11** (Mac lease from 11:15Z, on the merged tree).
+- The selftest PASSED on its boot.
+- Under a held 20 s SAK, the longest write was 0.000 s and nothing printed
+  during the hold; the gap counts were 49,342 and 49,344.
+- 20 of 20 sabotages were red. t15 failed the build check; the other 19 failed
+  the boot, each with its own message except t17. Without the reserve, t17
+  fills the ring to 16,384, which passes the "past 16,256" wait on data. The
+  kept-bytes check then fires.
+- A watcher stopped run11 before its gate legs, because the code was about to
+  change.
+
+**Round 4** (same tier; 0 P0, 0 P1, 1 P2, 4 P3; `8289ce113`).
+- **The P2,** which I also found in the self-audit run alongside the review.
+  Leg 4 asserted that a no-printer settle returns "not caught up" while a writer
+  thread trickled. A correct settle legitimately returns "caught up" after
+  three clear parks, so a writer stalled about 30 ms before the budget was
+  spent failed the boot. This was the third timing-fragile assertion in a row
+  in this selftest, after round 2's paced writer and round 3's gap read.
+  - Fix: the sink itself feeds the pipe, one line per call, on the settle's own
+    thread. Something is then always in flight until the budget is spent, and
+    after that nothing prints. The assertion no longer depends on timing.
+- **The P3s.**
+  - Leg 1 lost its witness of the settle's "ring printed" conjunct when
+    d7dff2d67 put the extra line, which opens a gap, before the settle. It now
+    runs the settle before the extra line too; new sabotage t28 covers it.
+  - Two fall-through rules of the checker had no discriminating case. Mutants
+    that treat every svc, or every non-bl branch, as terminal passed all 24
+    cases. Two cases were added, so 27 now, with the zero-register case below;
+    run against the unfixed checker, both mutants pass.
+  - Docs.
+  - **The drainer had no audit-trigger row.** It has one now.
+- **From the review's notes.** The checker refused `mov w8, wzr`, yet SYS_EXITS
+  is 0. It now reads the zero register as 0, pinned by a self-test case.
+
+**run12** (Mac lease from 13:10Z, on `8289ce113`).
+- Two witness boots: selftest PASS; longest write 0.000 s; 49,342 and 49,344
+  dropped.
+- 21 of 21 sabotages red, each with its own message:
+  - t7 and the new t28 were caught at leg 1's new look;
+  - t25 printed 294,992 bytes through the feed.
+- Stopped before its gate legs.
+
+**Round 5** (same tier; 0 P0, 0 P1, 0 P2, 4 P3; `7a096a49d`). It re-derived
+that the feed and leg 1's look can fail no correct drainer.
+- **F1.** When leg 1's look is skipped (a quiet close mid-burst), t28 passed
+  silently. Leg 4 now looks too, deterministically: after the seed lines,
+  with no gap and a console that takes nothing. The PASS line names a skip,
+  and new sabotage t29 covers leg 4's look alone.
+- **F2.** Six sibling checker mutants survived. The cases are now generated,
+  34 in all.
+- **F3 and F4.** Wording, and the audit row's rule.
+
+**run13** (Mac lease 14:50Z to 15:54Z, on `7a096a49d`).
+- Two witness boots PASS, the same numbers again.
+- 7 of 7 sabotages red. t29 failed at leg 4's new look with its own message.
+- R: the old checkout was refused twice, named, and no build dir was touched.
+- B: the default build (the 2 derived drops done); suite 2520/2520;
+  cross-reboot; CI image; ls-ci, dev-accounts, ls-bghome-stall and
+  srv-connect-gate all PASS; tree clean.
+
+**Round 6** (narrow, same tier; 0 P0, 0 P1, 0 P2, 6 P3; `22dbe2a01`). This was
+the second round in a row with nothing above P3.
+- **F1 and F2.** Six more checker mutants survived (never_returns'
+  disqualifiers; cbz, cbnz, tbz or tbnz dropped from the branch set). Six cases
+  were added, 40 in all. Every one of the 18 mutants now fails its own case,
+  and the previous checker passes the new six.
+- **F3, closed with a reason.** A clause of leg 4's look can never fail: the
+  sink refuses before it captures. It is dead but harmless. The look's real
+  witness is the settle's answer.
+- **F4 to F6.** Wording.
+- **The joey.c edits were comment-only, with the line count kept.** The
+  stripped joey built from `22dbe2a01` is byte-identical to the one run13
+  booted, so run13's gate covers the landed code exactly.
+
+**Landed** (vote 135, "Land and push").
+- Main was fast-forwarded `c5be8c605` -> `22dbe2a01` (13 commits) through
+  ~/projects/thylacine-main.
+- GitHub: `ls-remote` shows `22dbe2a01`.
+- Codeberg refused, for lack of credentials, and stays behind at
+  `a0128885b`.
+- aux and corona were told (yip 0324, 0325).
+- The full CI/SMP gate was not run; the 11-02 hold is kept.
+
+**What it cost.** Six review rounds on one witness. Three of the P2s were
+timing-fragile assertions in the selftest itself. The drainer was never at
+fault after round 1.
+
+**Still open:**
+- Stratum: T3.22, T0.87, T0.88 and T0.78; the T1.1 sanitizer reds; clippy at
+  volmap.rs:560; the xxhash warning.
+- Unexplained: the cargo relink, and /dev/tty at 15-21 ms on macos-15.
+- Codeberg is behind.
+
+---
 ## 2026-11-15 08:03Z to 2026-11-16 09:30Z: the drainer's drop policy voted; two review rounds closed; run10 under way (branch `f4-drain`, not landed)
 
 **Vote 133** (one AskUserQuestion, answered 08:03Z on 11-15): drop when full,
