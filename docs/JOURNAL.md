@@ -112,13 +112,20 @@ ASYNC-SERVICE-LIFECYCLE AS-4f, sub-halcyond.md). q-ld1 at 1bcfc1b56:
 default image baked, tools/test.sh 2520/2520 (work/nov03-mm1/ld1). The
 split line stays on corona/lat-split, unlanded: it owes the scenario's
 RECORD of it and an audit. "Fixed" covers the worker's half of the idle
-wakes only; the UI thread's frame ticks remain (vote 141).
+wakes only; the UI thread's frame ticks remain (vote 144, below).
+main then took two docs-only commits, f5270d533 and 19027ea8d (the vote
+number and a stale status line); main is at 19027ea8d.
 
 **Still open, all owned:** the slow present in tapestryd's compose path
 and the weak echo shift (OPEN-BUGS 15:10Z; the kernel wake-latency
 telemetry is the next instrument); the lat-b quit (16:58Z); the
 guest-shape build failure whose log my own script overwrote (13:07Z,
-UNEXPLAINED); the UI thread's frame-tick wakes, which need vote 141.
+UNEXPLAINED); the UI thread's frame-tick wakes. **Vote 144 answered at
+17:12Z: A, TEV_FRAME opt-in per surface** (TAPESTRY 18.4's own word;
+aurora, tapestry-demo and the SDL2 port arm). It was drafted and asked
+as "vote 141", but 141-143 were already main's (the Stratum user seal,
+12:40Z): a number taken from my own memo, never checked against the
+shared log. Recorded as 144; not built.
 
 ---
 ## 2026-11-17 (corona, 10:00Z-14:20Z): the paste latency record lands, four gates, and what wakes an idle session
