@@ -22,6 +22,58 @@ needed the operator.
 
 
 ---
+## 2026-11-17 19:15Z to 19:58Z: Stratum round 3 fixed (`9d8b7b5`); the sabotages caught three mistakes of mine; round 4 running
+
+Nothing landed: Stratum main is still `d0b043e`. Branch `x6` in `x6-probe` is
+now `9d8b7b5` over `1ed5f10`, bundled in `stratum-private/t087w/x6.bundle`
+(`d0b043e..x6`, verified).
+
+**Commit `9d8b7b5` closes round 3 (0 P0, 1 P1, 1 P2, 5 P3).**
+- **F1:** a cover promotes an older pool's COLD record over the recordsize at
+  either edge, and its split promotes one it meets inside.
+- **F2:** each off-grid dead end answers STM_ECORRUPT, which X6 drops and
+  reports per file.
+- **F3, F4:** the multi-piece promote's failures and the send's baseline read
+  have witnesses.
+- **F5:** a failed record counts against the budget, and the steps resume past it.
+- **F6:** enqueued with X3.
+- **F7:** the texts.
+- **Gate:** ctest 84/84, cargo 238, clippy 46. The build with hooks off is clean
+  under -Werror.
+- **Sabotages:** `x6w/r3sab.py` 21/21 as wanted (17 red, 4 masked by design).
+  `t088w/t094sab3.py` 53/53 (51 red, 2 masked).
+
+**Three mistakes of mine, each caught on the way.**
+- **A starvation I introduced.** Writing F5's witness showed that counting a
+  failed record against the budget, with every pass starting at the first file,
+  lets one file of unreadable records the size of a budget keep every login from
+  every file after it. Now the pass starts where the last one on the dataset
+  stopped: a RAM resume point, the last 64 datasets, in ino order, wrapping.
+- **A promote I had wrongly concluded was redundant.** The split's own promote
+  first looked redundant: sabotage R5 stayed green against a direct write over a
+  whole big record. The write path drops every record a write overlaps, whole
+  (`sync.c`, the `extent_overwrite` comment above `cold_overlap_ctx`). So a piece
+  ending inside a record takes its tail along, and the next piece rewrites it,
+  which is why the whole-write witness could not see the difference. When a later
+  piece fails, that tail is lost, and a failed write must leave the old bytes
+  readable. A new test fails the third piece through the phase-2 hook and the
+  device counter, and R5 is red against it.
+- **A sort that hid a guard.** The per-step sort I had added was redundant:
+  `stm_extent_iter` has sorted a file's records by offset since round 1's X1 fix
+  (`extent_index.c:2770`). Worse, it masked round 2's SX1b, which reverses that
+  sort: SX1b went green. The sort is dropped, and SX1b is red again. A new test
+  (17 records up to 16 MiB, where the key order is not the offset order) shows
+  the iterator's sort is load-bearing for the resume: without it a pass moved
+  1 MiB of 8.5 MiB.
+- Two sabotages (R11, N5) did not build under -Werror at first. Both were
+  rewritten and rerun on the final tree.
+
+**Round 4 spawned at 19:58Z** (holotype-reviewer, Opus 5.5 at max effort, same
+family). It covers `1ed5f10` and `9d8b7b5`. The brief is
+`t088w/review-brief-r4.md`, and the report goes to `t088w/review-report-r4.md`.
+The brief's sharpest question: can any write-side STM_ECORRUPT be reached with
+every record on the grid? X6 would drop such a run, losing a legitimate write.
+
 ## 2026-11-17 18:23Z to 19:14Z: Stratum X6 coded (`1ed5f10`); round 3 back, 0/1/1/5; its fixes written, not committed
 
 Nothing landed: Stratum main is still `d0b043e`. Unlanded commits are bundled in
