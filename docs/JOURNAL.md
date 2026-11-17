@@ -22,6 +22,62 @@ needed the operator.
 
 
 ---
+## 2026-11-17 18:23Z to 19:14Z: Stratum X6 coded (`1ed5f10`); round 3 back, 0/1/1/5; its fixes written, not committed
+
+Nothing landed: Stratum main is still `d0b043e`. Unlanded commits are bundled in
+`stratum-private/t087w/x6.bundle` (`d0b043e..x6`, verified).
+
+**X6 coded as the operator chose it (vote 145: drop and report).** Commit
+`1ed5f10` on branch `x6` in the scratch clone `x6-probe`, on top of `ed7e3e7`. A
+drain write that answers STM_EBADTAG or STM_ECORRUPT now drops exactly that
+run, records (dataset, ino, si_gen), and tells the event sink. The pool commits.
+The file's next `stm_fs_fsync` (9P Tfsync) answers STM_EIO once, and
+`/ctl/events` logs a line. Every other drain error keeps its run buffered, as
+before.
+- **Model:** `writeback.tla` gained FlushFails, Fsync and DroppedIsReported.
+  The clean cfg checks clean (47,466,504 distinct states, depth 12); a new buggy
+  cfg (a drop with no report) fails.
+- **Tests:** 8 new across `test_fs`, `test_9p` and `test_ctl`.
+- **Sabotages:** 18/18 as wanted, 17 red. X5 is MASKED by design: the drain's
+  own end already starts at the run's end.
+- **Gate:** ctest 84/84, cargo 238, clippy 46. The build with hooks off is clean
+  under -Werror.
+
+**Two wrong turns, both caught by the first run.**
+- The seam-driven X6 tests first wrote 8 and 100 bytes into empty files. Those
+  writes go inline into the inode, never into the dirty buffer, so nothing drained
+  and the tests measured nothing. They now write into extent files and assert the
+  write was buffered.
+- One sabotage (X6: "the fsync ignores the incarnation") did not build under
+  -Werror. It was rewritten and rerun red (`sab-x6b.txt`).
+
+**Round 3 of T0.94 + T0.96 came back dirty: 0 P0, 1 P1, 1 P2, 5 P3.** Same
+family: Opus 5.5, and the reviewer's model was the same at start and end. Full
+dispositions are in `audit_t094_closed_list.md` and `audit_t096_closed_list.md`.
+- **F1 [P1]:** an older pool's COLD records over the recordsize, at both edges of
+  a buffered run, still made the drain answer ERANGE at every commit, and another
+  file was lost. The X2 fix in `361a564` had missed this layout. In a home, the
+  logout's drain failed too, so the key stayed installed after logout.
+- **F2 [P2]:** an off-grid record at a split point made the drain answer EINVAL
+  at every commit. The T0.96 claim "rewrites it on the grid" holds only within one
+  recordsize.
+
+**The round-3 fixes are written, built and tested, not yet committed.** They sit
+in `x6-probe`'s working tree, on top of `1ed5f10`. A durable copy is
+`stratum-private/x6w/r3-wip.diff`, and the scripts are `x6w/apply-r3-a`..`d.py`.
+- **F1:** the cover promotes a COLD record over the recordsize that straddles an
+  edge, then looks again.
+- **F2:** each off-grid dead end answers STM_ECORRUPT, which X6 drops and reports.
+- **F5:** the login promote resumes past what a step tried, in offset order, and a
+  failed record counts against its budget.
+- **F4:** a new send-init hook stage gives the evict baseline read a witness.
+- **Tests:** 10 from the reviewer's probes. `test_fs` 256 passed, and
+  `test_corvus_mount` 54 passed.
+- **Probe dropped:** the reviewer's oversized off-grid probe cannot be set up,
+  because the receive refuses a record over 8 MiB. That check is defensive only.
+- **Still owed:** the sabotages, the F7 texts, the gate and the commit. Then one
+  round 4 over `x6` plus the round-3 fixes, before landing.
+
 ## 2026-11-17 17:20Z to 17:58Z: Stratum T0.96 round 1 fixed (`ed7e3e7`); the plan's premise was false; round 3 running
 
 **What landed on the branch (not on Stratum main).** `ed7e3e7` on readhole
