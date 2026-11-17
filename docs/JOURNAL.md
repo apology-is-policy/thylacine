@@ -22,6 +22,58 @@ needed the operator.
 
 
 ---
+## 2026-11-16 17:27Z to 2026-11-17 06:55Z: Stratum T0.87 redesigned, reviewed again and landed (`224c2c7`); votes 136-139
+
+**T0.87 redesign** (`642bf90`, on `31334ee`). Round 1's P1 (an evacuation
+leaves records naming freed blocks) made the second look's trust in an
+unchanged record unsound. The second look now reads nothing. It requires the
+record at the copy's coordinates to be the same write (kind, replica count,
+every block, generation, length, key, origin), found by the lock-free lookup
+only: the locked fallback I had drafted borrowed a dataset engine outside
+`fs->global` with no EBR pin, which `extent_index.c`'s header forbids. Each
+failed replica is rewritten from the first look's verified copy, and only
+where its device is ONLINE and the allocator has a run starting at the block.
+- **A wrong turn caught before applying it.** The draft trusted the allocator
+  check alone. But a write in flight can reserve exactly the freed block, and
+  the allocator cannot tell that reservation from the record's own run. ONLINE
+  closes the evacuation case outright: an EVACUATING device only goes on to
+  REMOVED (`pool.c`). Each check got its own red witness (a reservation sat
+  exactly on the evacuated block; a faulted device).
+- 7 new tests, 12 sabotages, each red on its own test, ctest 83/83.
+
+**Round 2** (Opus 5.5 max, same family): 0 P0, 1 P1, 1 P2, 2 P3; closed in
+`d2819ad`.
+- **F1 [P1], measured; its root is outside scrub.** A device FAULTED across a
+  commit, then remounted and rejoined, has a stale allocator. Commits skip a
+  FAULTED allocator, and rejoin never reconciles it. Writes and CAS place
+  replicas there regardless of device state. So live blocks are handed out
+  again: the first write after the rejoin overwrites a live replica, then
+  fails EEXIST. Scrub then "repaired" over a CAS chunk. The texts now name
+  this; it is owned in OPEN-BUGS, with the reviewer's reproducers kept.
+- **F2 [P2].** Dropping the lock across the rewrite left everything green.
+  The seam moved inside the rewrite, and the length and refcount halves of
+  the ownership check got witnesses. 15 sabotages, each red; 53 tests.
+- **F3, F4 [P3].** Texts: the lookup scans the inode, not one record; the
+  lock set. Plus a missing `sched_yield` in the EBUSY retry.
+
+**Operator votes**, recorded by number: 136 send holds = in-RAM run pins;
+137 evacuation = rehome the records (replica 0 is rewritten fresh, since the
+nonce binds it to its block); 138 fault/rejoin = place replicas only on
+ONLINE devices, and rejoin refuses until a reconcile exists; 139 T0.87 = land
+now, with those roots owned as their own chunks. Stratum main `f3fbf37` ->
+`d2819ad` -> `224c2c7` (plan-row hashes), on GitHub, verified by `ls-remote`.
+
+**Also.** The unbounded-loop sweep (my disk incident's follow-up):
+- A helper agent read all 33 unbounded test loops; I checked its six
+  runaways against the code.
+- Fixed in `615ff99` (private, on t088): two more runaway loops, a send
+  ERANGE retry, 22 fake-server joins, and three joins of threads that never
+  started.
+- Witnessed both ways for the two loops: the fixed loop ends red; the old one
+  hits the output cap and times out.
+
+T0.88's key half was rebased to `8d9df2e`, not yet reviewed.
+
 ## 2026-11-16 16:03Z to 17:24Z: Stratum T0.87 fixed and reviewed (not landed); T0.88's key half; a disk I filled
 
 **T0.87, scrub repairing from a stale record.** Private branch `t087` @`31334ee`
