@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-11-17 20:39Z to 21:11Z: Stratum round 4 verified and its fixes written (uncommitted); a direct-write bug found on the way
+
+Round 4 (holotype, Opus 5.5 max, same family) came back 0 P0, 1 P1, 2 P2,
+6 P3 on x6 (`1ed5f10` X6 + `9d8b7b5` round 3's fixes). I read every cited
+site before planning (trust but verify), then applied the probes I could
+build against the old API as tests in a throwaway clone: 13 of 14 went red
+on `9d8b7b5`, which confirms F1, F2 (both widening loops: the reviewer
+measured only the lower), F3 (the transition run and a metadata failure),
+F6a, F6c, F6d and my own S1. The fourteenth, removing the event sink while
+a call into it is running, stays green there by design: it witnesses a
+guard that exists, and has to go red under the reviewer's S-a sabotage.
+
+What the fixes are, in a sentence each: the drain's promote of an older
+pool's big cold record now reserves its parts the way a write does (one run,
+else pieces), so a fragmented pool can still promote (F1); the cover's bound
+is checked at every widening step, the step an edge stops at too (F2); a
+drain drops a run only on a failure that is one of its file's own records,
+classified where it happens (the read and the promote now say so through
+`stm_sync_read_extent_ex` and an out flag), and never a run holding bytes an
+inline file's committed state keeps nowhere else (the dirty buffer marks
+them) (F3); a replica loop answers a device's error rather than a later
+replica's tag failure (F4); the fsync report is Linux's errseq per 9P fid,
+which vote 145's "Linux shape" already asked for, so I implemented it rather
+than correct the text (no vote 146) (F6b).
+
+Found on the way, pre-existing: an unaligned direct write whose rounded span
+is over 4 recordsizes answered `STM_ERANGE` (a 40 MiB pwrite at offset 1 on a
+fresh file). The direct path now goes a recordsize at a time, ending each
+chunk where no record straddles; that also makes every caller's own span at
+most a recordsize, so F2's bound can only be passed by off-grid records.
+X7, red on `9d8b7b5`, fixed in this round.
+
+Wrong turn: my reflink helper landed after the first function following
+`fs_flush_ino_locked`'s prototype rather than its definition (a `find` that
+matched the prototype); the build caught it, and a second script moves it.
+Nothing is committed in Stratum yet: the working tree and
+`stratum-private/x6w/r4-wip.diff` hold it, and the apply scripts redo it.
+Still owed: the build and the test fallout, `specs/writeback.tla` (F7), the
+texts (F9), the sabotages, the gate, the commit, then round 5.
+
 ## 2026-11-17 19:15Z to 19:58Z: Stratum round 3 fixed (`9d8b7b5`); the sabotages caught three mistakes of mine; round 4 running
 
 Nothing landed: Stratum main is still `d0b043e`. Branch `x6` in `x6-probe` is
