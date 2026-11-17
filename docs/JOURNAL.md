@@ -22,6 +22,32 @@ needed the operator.
 
 
 ---
+## 2026-11-17 11:35Z to 12:16Z: Stratum T0.92 and T0.93 built (`5a4c821`, `f554a40` on branch t092), in review
+
+**Run:** the autonomous Boosty run, Stratum tidy sub-arc, picked up from a self-compaction at 11:35Z. Model Opus 5.5. No operator input this stretch; standing grant "You can proceed on standard work."
+
+**What this closes, once it lands.** T0.91's review found the user seal open on four older paths (OPEN-BUGS 11:26Z). This chunk closes three; the fourth is a format question for the operator (vote 141).
+- **T0.92 (review F1, F3).** A logged-out home now refuses every file op with `STM_ELOCKED`, as ZFS refuses a dataset whose key is not loaded. Before, it served names, small files, xattrs and symlinks, which sit in records the pool's key opens, and a single buffered write into it failed every later commit of every dataset. Also: the buffered insert checks again under `fs->global`; a logout drains only its own dataset; a disconnect whose evict fails keeps an orphan lease that is retried; the 9P `ds:` attach refuses; `ELOCKED` reads as EACCES over 9P instead of EIO.
+- **T0.93 (review F2, F7).** Cold-tier migration (reachable through Tfadvise) and the receive's cold records refuse a sealed dataset. A pool-keyed child or clone under a sealed home is refused.
+
+**The design choice.** A locked dataset was only an absence in the in-RAM key map, which only the data paths noticed. It is now an explicit keyless slot in the same published map, so "is it locked" is a lock-free lookup on the source of truth. The alternative was a locked set kept by the fs. It was rejected for two reasons: it is a second copy of the truth, and recomputing it after an evict could fail with the key already gone. The new risk is a key lookup that returns the keyless slot's zero key. Three sabotages pin that: the locked lookup, the lock-free lookup and the dcache gate. Each turns a test red; two of those tests already existed.
+
+**Wrong turns caught by the sabotages.**
+- My early refusal in `stm_send_init` never turned red: send already refuses a locked dataset when it resolves each record's key. The check was dropped; the test leg now pins the existing behaviour.
+- The orphan-is-not-a-holder rule is masked by the retry, which clears an orphan whenever a live lease holds its dataset. It is kept and documented as masked, as is the 9P attach check, which the stat's gate backs.
+
+**Evidence.**
+- Sabotages: 23 (t088w/t092sab.py, results in sab-t092.txt and sab-t092b.txt). 21 turn their test red as wanted; 2 are masked by design. The restored tree builds green and is byte-identical.
+- ctest: 83 of 83.
+- Thylacine's login installs the key before it attaches the home and unbinds the home before it evicts (`usr/login/src/main.rs:1242`, `1265`, `1500`), so the stricter gate fits its order.
+
+**Open.**
+- Review round 1 is running.
+- Vote 141 (F4: per-dataset metadata keys, a format change) comes after heritage research.
+- Then T0.89, T0.90, T3.22, F7 and B-3i.
+- Thylacine's Stratum pin is not bumped (vote 32).
+
+---
 ## 2026-11-17 10:47Z to 2026-11-17T11:32Z: Stratum T0.91 landed (`e12d8d9`); its review found the user seal open on four older paths
 
 **The chunk.** Round 3 of T0.88 had named a sibling of the rotation refusal: `stm_fs_create_clone` gave every clone a key the pool seals. For a clone of a user's corvus-sealed home, the user's new data would leave the seal.
