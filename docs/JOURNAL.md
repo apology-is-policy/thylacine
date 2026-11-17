@@ -22,6 +22,35 @@ needed the operator.
 
 
 ---
+## 2026-11-17 10:47Z to 2026-11-17T11:32Z: Stratum T0.91 landed (`e12d8d9`); its review found the user seal open on four older paths
+
+**The chunk.** Round 3 of T0.88 had named a sibling of the rotation refusal: `stm_fs_create_clone` gave every clone a key the pool seals. For a clone of a user's corvus-sealed home, the user's new data would leave the seal.
+
+The fix fails closed, like the rotation refusal. A clone whose origin dataset has a corvus CURRENT key is refused `STM_ENOTSUPPORTED` before anything is minted. The check goes through a new accessor, `stm_sync_dataset_key_user_sealed`, which reads the keyschema under the sync lock. A clone sealed for the same user would need the caller to carry the user's session and a corvus path. Nothing asks for one, so it stays unbuilt. Commits: `583182b`, then the review fixes `ed79eac`, then the plan hashes `e12d8d9`.
+
+**The review (Opus 5.5 at max effort, same family; t088w/review-report-t091.md).**
+
+On the change itself the count was 0/0/0/2, a clean close. The test could not see two regressions, both measured passing it:
+- the refusal moved after the clone's key is made;
+- an accessor that answers "sealed" only while the key is in RAM.
+
+The test now also refuses after an evict and after a remount with no session. It asserts that no id, key or hold is left, and its control is a pool-keyed sibling of the home. All four sabotages (t088w/t091sab.py) are red on the leg meant for each. My message on `583182b` had credited fs->global with keeping the origin's wrapper fixed. The true reason is that a dataset's wrapper class never changes once it has a key; `ed79eac`'s message corrects it.
+
+**What the review's hunt found beyond the chunk.** I asked it to hunt the whole invariant: a user's data never lands where the pool unwraps it without that user's session. It found four P1s in older code, each measured and each reachable in production:
+
+1. **A buffered write into a locked home.** It is admitted, and from then on every commit of every dataset fails `ELOCKED`. Another user's logout also fails, silently: evict drains the whole pool first, and the disconnect path drops the lease anyway.
+2. **Cold migration.** `Tfadvise(DONTNEED)` moves a sealed file into the cold tier under the pool's key. T0.22's "library only" was false.
+3. **A locked home's 9P attach.** The "third access gate" was a stat that metadata answers without the user's key.
+4. **Metadata under the pool's key.** Names, small files (inline, up to 100 bytes), xattrs and symlink targets all sit under the pool's key.
+
+All four are owned in OPEN-BUGS 11:26Z. F4 needs a format vote, since per-dataset metadata keys are the cure ZFS uses.
+
+On F1's severity: Thylacine's login evicts only after the shell exits and the home's single-session proxy is reaped (usr/login/src/main.rs:1499-1500). So the normal path writes nothing after the evict, and F1 stays P1.
+
+**Evidence.** ctest 83/83 twice. Sabotages 4/4, with the restored tree identical. The push was a fast-forward, verified by ls-remote.
+
+**Next.** F1, F2 and F3, none needing a format change. Then vote 141 for F4, with the heritage research. Then T0.89.
+
 ## 2026-11-17 10:20Z to 10:46Z: Stratum T0.88 landed on main (`e3be5eb`); round 3's P2 fixed by wedging
 
 **Run:** the autonomous Boosty run, Stratum tidy sub-arc, picked up from a self-compaction at 10:20Z. Model Opus 5.5. No operator input this stretch; standing grant "You can proceed on standard work."
