@@ -22,6 +22,35 @@ needed the operator.
 
 
 ---
+## 2026-11-17 10:20Z to 10:46Z: Stratum T0.88 landed on main (`e3be5eb`); round 3's P2 fixed by wedging
+
+**Run:** the autonomous Boosty run, Stratum tidy sub-arc, picked up from a self-compaction at 10:20Z. Model Opus 5.5. No operator input this stretch; standing grant "You can proceed on standard work."
+
+**Round 3's P2, and the fix chosen.** The round-3 review (0 P0, 0 P1, 1 P2, 3 P3) showed that 18b08e1's comment "a refusal here only leaks" was false. A rollback whose newer snapshot's delete refuses after the checks left that snapshot in the index, and its lists named blocks the swap had made live again. The reviewer measured both consequences: an overwrite of such a block wedges the fs (-22, then -204), and deleting that snapshot, then the older one, frees a live block (refcount 0, 64 of 64 later writes EEXIST, the file's read a tag failure). Nothing reaches it today: only a hold or a clone refuses, and both are refused before the drain, under fs->global EX.
+
+The fix stops the rollback at the detach, wedged, answering STM_EBUSY. That is crash-equivalent because nothing since the first commit is durable and nothing has been freed. The other option was to filter each refused snapshot's lists by the target's view, as the cascade does. It would keep the fs writable, but it adds a list walk for a path nothing reaches. A future refusal mode belongs before the drain, and the comment now says so.
+
+The regression test remounts: s2 is present and unheld (the hold made after the first commit was never durable), x is on s3's list and counted once, the file holds what it held, and the rollback made again goes through and frees x.
+
+**The P3s.**
+- Both rollback-waits tests now wait for a new seam just before the swap (`stm_fs_set_rollback_swap_hook_for_test`). Before, a slow rollback could pass them on an unfenced build. Sabotage P24 is now red at any speed.
+- The clone of a user-sealed dataset getting a pool-sealed key is in OPEN-BUGS as its own chunk.
+- The texts are fixed: the serial-walk hook doc, dataset.c and dataset.h, the 05 doc, the test comment and fs.h.
+- The scrub test's condition wait is now bounded.
+
+**Evidence.**
+- Sabotages: 29 of 29 red on their intended assertions (t088w/sab3-r3.txt): P23 lets a refused detach go on, and P29, new, returns unwedged. The restored tree is green and byte-identical.
+- ctest: 83 of 83.
+- Rust tool: clippy and cargo test re-run on the combined tree, clippy rc 0 and cargo test 200 + 2 + 36 passed (the first try failed for want of STM_BUILD_DIR, a harness slip, not a result).
+
+**Landed.**
+- Commits: `10b04b7` (round 3), then the clippy fix cherry-picked as `b455e9e`, then the plan row's hashes (`e3be5eb`).
+- Push: fast-forward from `224c2c7`, verified by ls-remote.
+- T0.88 on Stratum main is now: key by origin, the loop fixes, in-RAM send holds (vote 136), the rollback detach, the locked-key rule, round 2's fence, and round 3's wedge.
+- Thylacine's Stratum pin is not bumped (vote 32: that needs its own ask).
+
+**Open after this.** The clone-of-CORVUS-origin chunk (OPEN-BUGS 10:19Z). T0.89 evacuation (votes 137 and 140, plus the refcount>1 leak). Then T0.90, T3.22, F7, B-3i.
+
 ## 2026-11-17 08:45Z to 10:19Z: Stratum T0.88 review rounds 2 and 3; an engine use-after-free fenced (`18b08e1`)
 
 - **What ran**: round 2 of the holotype review (Opus 5.5 max, same
