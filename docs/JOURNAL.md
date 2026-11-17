@@ -22,6 +22,54 @@ needed the operator.
 
 
 ---
+## 2026-11-17 17:20Z to 17:58Z: Stratum T0.96 round 1 fixed (`ed7e3e7`); the plan's premise was false; round 3 running
+
+**What landed on the branch (not on Stratum main).** `ed7e3e7` on readhole
+closes T0.96's review round 1 (0 P0, 0 P1, 2 P2, 4 P3) and the older defect
+with F1's root. The receive refuses an extent off the 4 KiB grid (recv.c:
+STM_ECORRUPT; the two sync calls STM_EINVAL, with a test seam). The read
+reads each piece from its own offset, at most 64 pieces a call. The write's
+read-modify-write jumps each hole to the next extent's start, and each edge
+of its cover widens until no record straddles it. So a pool that took an
+off-grid record before this fix reads it whole, and a write into it keeps
+every byte and rewrites it on the grid. Evidence: 8 new tests; sabotages 29
+of 29 (23 red, 6 masked by design, t088w/sab-rh2.txt + sab-rh2b.txt); ctest
+84/84; cargo 238.
+
+**Wrong turn: a plan whose premise I had not checked.** The 17:15Z plan said
+the RMW would "jump to the record's exact start and read it whole". Writing
+it, I found `stm_sync_read_extent` refuses any offset not a multiple of 4096
+(sync.c, the MVP check), and no aligned offset falls inside [100, 4096). The
+plan could not work. I checked what that refusal guarded: the lookup, slice
+bounds, the whole-blob decrypt (memcpy at slice_off) and the decrypt cache
+all take any offset. So the check was a leftover, and both read primitives
+now take any offset. That also removed the read's mid-block scratch helper.
+A second read entry taking a record by value was the alternative; it would
+have had to repeat the locked-dataset and origin refusals. Recorded as a
+deviation in audit_t096_closed_list.md (17:39Z).
+
+**Self-found cost regression, fixed before the commit.** My first widening
+loop looked again at both rounded edges whenever a write's edge was
+unaligned, so every unaligned write into a hole paid two extra extent
+lookups (each a scan of the file, X4) even in a pool with no off-grid
+record. Now each edge loops on its own and its first look is at the rounded
+edge, which an on-grid record covering the write's edge covers too: the old
+two lookups. A test for the mirror case at the cover's end came with it.
+
+**A harness bug of mine, caught by its own NOTE line.** Three sabotages
+first read "red none, no summary line". By hand, R15 was red. Cause: an
+older snapshot test prints 8192 assertion lines under it (1.6 MB), and the
+script capped its capture at 400 KB, losing the later FAIL lines. Cap
+raised; all three red.
+
+**Enqueued (OPEN-BUGS 17:44Z, X6), not yet reproduced:** a write-side error
+that recurs at every drain keeps its range buffered, so every later commit
+of the pool fails. X2 measured this for one case; I suspect a damaged extent
+under a partial overwrite does it too. Verify right after T0.96 lands.
+
+**Running:** round 3 (holotype-reviewer, Opus at max effort, same family),
+over both fix commits (7e2ba04..361a564 and 6c825fa..ed7e3e7).
+
 ## 2026-11-17 16:31Z to 17:17Z: Stratum T0.94 round 2 fixed (`361a564`); a budget bug of my own found by its test; X5 enqueued
 
 **What landed on the branch (not on Stratum main).** `361a564` on t094 closes
