@@ -22,6 +22,40 @@ needed the operator.
 
 
 ---
+## 2026-11-17 12:18Z to 13:18Z: Stratum T0.92 and T0.93 landed (`d0b043e`); votes 141 to 143 on sealing a home's metadata
+
+**Run:** the same autonomous run, after a self-compaction at 12:16Z. Model Opus 5.5. The operator answered votes 141 to 143 at about 12:25Z; nothing else came from them.
+
+**Landed.** Stratum main went from `e12d8d9` to `d0b043e` as a fast-forward, confirmed with `ls-remote`: `5a4c821` and `f554a40` (the build), `f6558b1` (the review close), `d0b043e` (plan hashes). Thylacine's Stratum pin is not bumped (vote 32).
+
+**Votes 141 to 143.** All three took the recommended option.
+- **141.** A sealed home's file names, small files, xattrs and symlink targets get the ZFS treatment: a per-dataset metadata key seals them, and the pool key keeps only the tree's shape and the block map, so maintenance still runs on a locked home. This is a format change; it becomes plan row T0.95, and T2.18 moves into it.
+- **142.** As an interim with no format change, a new small file in a sealed home is no longer stored inside its inode (T0.94).
+- **143.** T0.95 is built before the T0.89 evacuation.
+- **Heritage behind 141.** ZFS's `zfs-load-key` encrypts file data, attributes, ACLs, permissions and directory listings, but not dataset names, file sizes or holes. fscrypt encrypts contents, names and symlink targets, but not xattrs, sizes or times. 9front has only whole-partition encryption.
+
+**Review round 1:** holotype, Opus 5.5 at max effort, the same family as the author. `MODEL(start)` matched `MODEL(end)`. It found 0 P0, 0 P1, 2 P2 and 3 P3, all fixed in `f6558b1`.
+- **F1 [P2], orphan leases piled up.** A user whose logout kept failing left one orphan lease per login. After 64 cycles the lease table refused every login for every user; the reviewer measured exactly 64. Now an install takes over its dataset's orphan, so a dataset has at most one, and the ctl's destroy retries orphans once more.
+- **F2 [P2], cold-tier files of a locked home were still served.** The sync read and a send still served a locked home's files already in the cold tier, which a pool written before T0.93 can hold. The reviewer measured plaintext from a pool image made at `e12d8d9`. Both sync reads and `stm_send_init` now refuse a locked dataset at their top. Those files stay at rest under the pool key until T0.94 moves them back at login.
+- **F3 [P3], the lease model was broken.** `tools/test-dek-leases.py` no longer compiled, and nothing ran it. It is repaired, has four new mutants and now runs in CTest.
+- **F4 [P3], xattr fid.** An xattr fid walked before a logout still answered after it. Its read is now gated.
+- **F5 [P3]:** stale texts.
+
+**Wrong turns, and what caught them.**
+- **The send claim.** The 12:16Z entry said a send of a locked dataset "already refused", and I had dropped my explicit check as redundant. That was true only because the test's home always held a file in blocks; my own fixture masked the case that mattered. My self-audit caught it while the review ran, and the reviewer measured the same thing independently (F2).
+- **Two masked sabotages.** The sabotage rerun after the fix turned S11 and S12 green. The new refusal at the top of the sync reads sits in front of the inner guards they sabotage. Those guards still matter when a logout lands inside a read, so they got new witnesses. S11 is now red in a snapshot read where the logout lands mid-read: the zero key gave "aead tag mismatch" instead of ELOCKED. S12 is red in the RC-3 and RC-6 tests, which now look in the cache directly and find 4096 bytes of plaintext left after the logout.
+
+**Evidence.**
+- Sabotages: 29 of 29 as wanted, 27 red plus S5 and S22 masked by design (`t088w/sab-t092r1.txt`, `sab-t092r1b.txt`). The restored tree is byte-identical.
+- ctest: 84 of 84.
+- `tools/stratum`: cargo test 238 passed. `cargo clippy --all-targets` builds; its 46 warnings are style lints in files this chunk did not touch.
+
+**Open.**
+- T0.94 is next: no inline storage for new small files in sealed homes, plus promoting a sealed home's leftover cold-tier files at login.
+- A send handle opened before a logout keeps its keys after it: a new P3 (OPEN-BUGS 13:18Z).
+- Then T0.95, T0.89, T0.90, T3.22, F7 and B-3i.
+
+---
 ## 2026-11-17 11:35Z to 12:16Z: Stratum T0.92 and T0.93 built (`5a4c821`, `f554a40` on branch t092), in review
 
 **Run:** the autonomous Boosty run, Stratum tidy sub-arc, picked up from a self-compaction at 11:35Z. Model Opus 5.5. No operator input this stretch; standing grant "You can proceed on standard work."
