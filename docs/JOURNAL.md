@@ -22,6 +22,59 @@ needed the operator.
 
 
 ---
+## 2026-11-17 07:45Z to 08:44Z: Stratum T0.88's review closed (a P1 in rollback), fixes and the locked-key chunk; vote 140
+
+Private branch t088, still not on Stratum main.
+
+- **The review** (holotype, Opus 5.5 max, same family; MODEL start and
+  end the same) found 0 P0, 1 P1, 1 P2, 5 P3 in 8d9df2e + 615ff99 +
+  798ec08. The P1 was in code the send hold relied on, not in the hold:
+  a rollback freed the old tree's diverged blocks while the newer
+  snapshots naming them were still in the index, and deleted them only
+  after (its cascade, `fs.c`). A send of a newer snapshot looked up
+  between the two had no barrier cover. The reviewer measured both
+  outcomes on a scratch test (init OK then stream -201, or init -200
+  for a snapshot that was simply gone), beside a control. The cascade's
+  own header already named the safe order as the spec's and had not
+  followed it. My barrier argument listed "rollback swaps the tree, then
+  reclaims" as safe without reading the cascade's order: a premise
+  asserted, not checked.
+- **Fixed**, `51b400b`: `fs_rollback_detach_newer_snaps` takes every
+  newer snapshot out of the index before the first free (after the view
+  counts, which never reach zero). A seam after the reclaim drives a
+  threaded test: a send of the newer snapshot started from it finds the
+  snapshot gone (-2) while the block is given out; the control, a send
+  that found it first, keeps the block through the rollback and a
+  commit and streams. With the old order (sabotage P16) the seam test
+  reads init 0, not -2.
+- **The spec had assumed the premise** (P2): `SendCollect` took only
+  ALLOCATED ranges. Now `DeindexBeforeFree`, with `stale` and `Deindex`.
+  The fixed cfg kept exactly 24501221 states. The new buggy cfg's first
+  trace was degenerate (an unwritten, already FREE range collected),
+  which the code would refuse at the pin; restricted to written ranges
+  collected while PENDING, it gives the review's 8-state trace. Each
+  buggy cfg, invariants listed one by one, names its own invariant.
+- **P3s**: texts (two commits after a free, not one; the live engine
+  reads nodes from disk too; the ECORRUPT refusal is best-effort once
+  another write has the block), three tests, sabotages P17/P18 for the
+  two barrier placements that had no witness. F7 withdrawn (cost).
+- **Locked key**, `1d5a231` (F6 plus the reviewer's side lead): a
+  locked dataset's missing key answered STM_EBUSY (retry, forever) in
+  send and STM_ECORRUPT on the read path; the write path already said
+  STM_ELOCKED. Now both do, through a "keyslot present, no key"
+  check; `stm_sync_get_dek` keeps its STM_ENOENT because about ten tests
+  use it as a map probe. Scrub already skipped such records.
+- **Evidence**: test_send_recv 57; 21 sabotages red in two runs
+  (`t088w/sab3-run2.txt` 18/18, `sab3-locked.txt` 3/3), the restored
+  trees byte-identical; TLC as above (`t088w/tlc-f2b.log`); ctest 83 of
+  83 after each commit.
+- **Vote 140** (operator, 08:43Z): T0.89's snapshot-only blocks go
+  through a per-removed-device indirection map (ZFS's answer for
+  immutable checksummed snapshots); live records are rehomed per vote
+  137. A format change, signed off by the vote.
+- **Running at the end**: round 2 of the review over 51b400b + 1d5a231
+  (batched, as the dirty-close rule allows; brief `t088w/review-brief-r2.md`).
+
 ## 2026-11-17 07:00Z to 07:45Z: Stratum T0.88's send holds built (vote 136), in review
 
 Private branch t088 (stratum-private/tidy-t088), not on Stratum main yet.
