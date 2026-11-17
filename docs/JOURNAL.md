@@ -22,6 +22,105 @@ needed the operator.
 
 
 ---
+## 2026-11-17 (corona, 14:20Z-17:10Z): the owner-wake fix, an outlier that was not its, and a race in the harness's own listener
+
+**The worker's half of the idle wakes had one cause.** halcyond's place
+service worker woke on its control channel on 88-90% of its polls
+(gate 3's owner tally). paneplace.rs `take_completed` woke the owner on
+every session pass, and the session loop calls it on every pass. 76bd5710b
+wakes it only when a completion slot was freed -- the one mailbox change
+it makes that the owner's admission reads. Round 47 (Opus 5.5 max,
+same-family, MODEL start == end) found what the per-pass wake had been
+hiding: a flight parked across a seat episode got ADMISSION_MS minus the
+time since its last parked pass back, not its full time (F1, P3), because
+`Interaction::age` reset only on parked passes. Fixed on the parked ->
+normal edge, the host test rewritten and shown red on the old rule;
+8352efe6f, clean close, no round 48.
+
+**q-ow1 held every prediction** (work/nov03-mm1/ow1-judgement.txt): owner
+control wakes 0-1% (88-90% before), the worker thread's 10 s idle window
++141..+155 (465-633 before), idle halcyond +604..+749 dispatches per
+10 s (+1065..+1412 before); ls-gfx-session-image and ls-halcyon-lantern
+pass. **But it carried one thing nobody predicted:** ut-typing
+first-output max 15.1 ms (halcyond not busy) and 19.3 ms (a 17.7 ms
+frame), against <= 6.6 ms in gates 3-4. q-ow2 (3 runs each side) made it
+look like the fix's: 3 of 4 fix runs carried one sample past 15 ms, 0 of
+7 runs without. The labels within reach -- jitter, cold caches, the host
+parking an idle vCPU -- were refused; the fix was held.
+
+**The instrument came first.** The burst line has only totals, so
+61fe2e14f (corona/lat-split, WIP, measurement only) adds a test-mode
+`halcyond: latency split:` line: render and present apart, and for the
+slowest first-output sample its legs -- queue, echo, wait, render,
+present -- with its index and time in the burst. Two host tests; 5
+mutants, 4 killed at once, the fifth (always replace the slowest frame)
+killed after the test gained a quicker frame after the slow one.
+
+**q-ow3 was built not to need trusting.** Ten rounds ABBA, fix against
+base, two complete build dirs (APFS clones) renamed into build/ per run,
+so the sides interleave in time without rebakes; every run names its side
+by the owner's control share (fix 0-1%, base 90-91%: P1 held 20 of 20);
+host load and the top CPU consumers logged around every run; a stub
+repository dry-ran the swap logic first. q-ow2's fix3 rows had been a
+stale copy of fix2's transcript, so each run now deletes the transcript
+before it starts.
+
+**H1 refuted.** Typing samples past 15 ms: 0 of 10 runs with the fix, 1 of
+10 without (base3 nora-typing 32.9 ms). The split line says where: 30.8 ms
+of that sample was PRESENT -- the synchronous write to tapestryd, inside
+which tapestryd composes. Presents past 10 ms: 4 base bursts, 2 fix. Not
+halcyond's, not the fix's; pre-existing, owned (OPEN-BUGS 15:10Z).
+
+**Three wrong turns, each caught by the data.** (1) P2 "missed" in 14
+runs: splits fewer than bursts. The data was whole; the scenario's
+send_user RECORD line lands in the transcript in the middle of the guest's
+split line ("ha" / RECORD / "lcyond: latency split: ..."), and only on the
+recorded legs. The reader rejoins the halves now; a landing of the split
+line must RECORD it, so the record never depends on that. (2) fix6's 111 ms
+"echo" was the :wq Enter of a merged 22-key burst (esc :wq + nora
+~/lat-b.txt): its first output is Nora saving and exiting. (3) "It follows
+the fix" had come from runs at different times; interleaved, it went.
+What is left on the fix side is weak: mid-typing echoes past 5 ms in 3 of
+76 fix bursts (11.0, 9.2, 5.0 ms) against 0 of 79 base (max 4.9), plus
+ow1 A's 15.1 ms. A hypothesis, not a finding: fewer incidental worker
+wakes, more vCPUs in WFI, wake-from-idle on every hop of the echo chain.
+Userspace cannot tell never-woken from woken-late from IPI-sent-vCPU-late;
+the kernel telemetry that can is designed, not built (memory
+design_wakelat_instrument.md). Designed, not a defect: every `esc :wq`
+answers at ~51 ms -- kaua's ESC_HOLDOFF_MS 50 (usr/lib/kaua/src/
+intake.rs:34). Unread, enqueued: the second Nora session's quit waits
+0.8-1.2 s for its first output, both sides (OPEN-BUGS 16:58Z).
+
+**A race in the harness's own listener.** q-ow2's fix3 never booted:
+test-serial-bridge.py's 8 KiB capacity leg got ConnectionRefusedError.
+The preflight waits for the socket file, then connects -- and
+serial-listen.py bound at the published path and listened a moment later.
+The same window reaches real boots: lib.exp polls for the path, then the
+relay connects, and a refused connect reads `connect-refused`, the
+signature of a qemu that died at startup. 115501f55 fixes the source:
+bind a private name, listen, rename onto the path. Preflight arm [5] holds
+bind and listen 0.5 s apart and demands a connect at first sight after
+the hold: the fix connected at 0.55 s (PASS); the old order, as a mutant,
+was refused at 0.05 s (FAIL). One real lib.exp boot on it passed
+(ls-halcyon-paste-latency 166 s, arm [5] at 0.56 s).
+
+**Landed: main 898d0fc73..1bcfc1b56** (GitHub verified by ls-remote;
+Codeberg refused, no credentials, behind): 76bd5710b + 8352efe6f
+(owner wake + round 47), a5952c741 (the serial-listen fix, cherry-picked
+from 115501f55), 1bcfc1b56 (the numbers into ASYNC-SERVICE-STATUS AS-4,
+ASYNC-SERVICE-LIFECYCLE AS-4f, sub-halcyond.md). q-ld1 at 1bcfc1b56:
+default image baked, tools/test.sh 2520/2520 (work/nov03-mm1/ld1). The
+split line stays on corona/lat-split, unlanded: it owes the scenario's
+RECORD of it and an audit. "Fixed" covers the worker's half of the idle
+wakes only; the UI thread's frame ticks remain (vote 141).
+
+**Still open, all owned:** the slow present in tapestryd's compose path
+and the weak echo shift (OPEN-BUGS 15:10Z; the kernel wake-latency
+telemetry is the next instrument); the lat-b quit (16:58Z); the
+guest-shape build failure whose log my own script overwrote (13:07Z,
+UNEXPLAINED); the UI thread's frame-tick wakes, which need vote 141.
+
+---
 ## 2026-11-17 (corona, 10:00Z-14:20Z): the paste latency record lands, four gates, and what wakes an idle session
 
 **The station was a record, not a threshold.** AS-4f owed "rendering and
