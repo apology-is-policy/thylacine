@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-17 (corona, 10:00Z-12:56Z, in flight): the paste latency record, three gates, and what wakes an idle session
+## 2026-11-17 (corona, 10:00Z-14:20Z): the paste latency record lands, four gates, and what wakes an idle session
 
 **The station was a record, not a threshold.** AS-4f owed "rendering and
 input latency under a paste"; HALCYON-INTERACTION 12 says to record render
@@ -66,10 +66,73 @@ say why they woke. Gate 3 (550564b07, work/nov03-mm1/pl3): A and B pass;
 the service worker's ~50 wakes a second are its control fd
 (control=448 of 494 polls in 5 s) -- the UI loop pokes it on most passes.
 
-**Round 46 returned 0/0/2/3, fixes owed** (memory
-audit_r46_paste_latency_findings.md): the new ut-line burst can absorb
+**Round 46 returned 0/0/2/3** (memory
+audit_r46_paste_latency_closed_list.md): the new ut-line burst can absorb
 the fill-ut command's 2 s tail, and the stretch-end idle line is written
 before the burst's first key is drained.
+
+**Gate 3's one miss was round 46's F1, on a real image, before I had
+written the fix.** LAT1 (150 ms spin per key) went red at ut-line: its
+transcript holds one burst of keys=114 (pl3/LAT1.full.log:5609) -- Nora's
+:wq (5) + the fill-ut command (54) + the prefix (55), merged because the
+queue never drained between them. The reviewer had predicted keys=109;
+the real merge also swallowed leave's keys. Everything else held, and
+LAT2 failed by its own deadline with 21 idle lines passing through it,
+which is round 45's SF2 fix proven where gate 2 hung. The watcher's
+notice reached me 10 minutes after MAC DONE because I was in a long
+foreground sim batch; nobody was waiting, but that is the wrong shape:
+a long foreground call holds every notification behind it.
+
+**Round 46 closed in e6e723cf9.** F1: `verdict` records its command's
+burst (at least its typed keys), waiting for it after the PASS when it
+has not ended, and every burst timeout names the count it wanted and
+the counts it passed over. F2: the burst-end idle line is held and said
+after the burst's own line. F3: the idle line ends in
+`said=polls|time|burst` and the scenario counts only the first two;
+proven both ways on the scripted guest (the round 45 count passes a
+guest that says only burst lines). F4: qmp-sendtext's chord() fails on
+a failed release (it used to exit 0, and -c went on to type) and names
+the held keys when there is no session; old vs new against a fake QMP
+server. F5: docs, a login deadline, SETTLE_SECS 3. The OUT-OUTSIDE
+mutant round 45 had called equivalent is host-reachable (caller-guarded
+only), so a test kills it now: 29 of 29 latency mutants killed.
+
+**An unexplained build failure, logged instead of passed.** One
+guest-shape halcyond build in my check run failed (rc=1, one `^error`
+line) and my own script wrote the next build's log over it. Three
+reruns, then six more beside gate 4's first bake (the condition I
+suspected), were clean. It stays OPEN-BUGS 2026-11-17T13:07Z as
+UNEXPLAINED; the fix that is mine is the script: every log kept.
+
+**Gate 4 (e6e723cf9, work/nov03-mm1/pl4) held every prediction.** LAT1
+is green with its stall in the record (fill-ut and ut-line first output
+8.1 s and 8.3 s); 14 of 14 burst-end idle lines (10 of 10 on the control)
+follow their burst's line, and the first burst line comes first -- the
+check reds the old order on the scripted guest. Recorded: typing first
+output p50 2.4-3.5 ms in both images; the 24,399-byte Nora paste p50
+3.2 ms, settle 3.4 ms; the 4,000-byte ut paste p50 10.2 ms, settle
+84.5 ms, frames up to 37.0 ms. Idle halcyond across all four gates' A/B
+legs: +878..+1412 dispatches per 10 s, no difference between images. The
+numbers went into AS-4, AS-4f, HALCYON-INTERACTION-STATUS and
+sub-halcyond (898d0fc73). I first wrote 99-141 for that range from
+memory; gate 3's control read +878, so it is 88-141.
+
+**The worker's cause, read:** PanePlaceServer::take_completed
+(paneplace.rs:1177) wakes the owner unconditionally, and the session
+loop calls it on every pass, so every frame-tick wake of the UI thread
+is also a worker wake. A full completion budget refuses a request with
+EBUSY rather than parking it, and the worker's poll timeout already
+carries the pool and seat deadlines, so nothing needs the per-pass
+wake; the fix (wake only when a slot was freed, including a slot whose
+stale-route image is dropped) is written in its own worktree and gets
+its own audit, measured before and after by this record.
+
+**Landed.** The default build and suite on 898d0fc73 (work/nov03-mm1/pl5):
+2520/2520, the usual 29 deliberate snares. main 41acde4bd..898d0fc73,
+fast-forward in thylacine-main; GitHub verified by ls-remote; Codeberg
+refused (no credentials) and stays behind. aux told that qmp-sendtext's
+chord() and -c changed (yip call 0328). Still owed: the owner-wake fix
+(next), and vote 141 on the frame ticks, asked with the mac free.
 
 ## 2026-11-16/17 (corona, 16:47Z-10:00Z): the disk fills, vote 136, the transcript-poll cure lands, #880 lands
 
