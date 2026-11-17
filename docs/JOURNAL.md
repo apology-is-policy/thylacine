@@ -22,6 +22,71 @@ needed the operator.
 
 
 ---
+## 2026-11-16/17 (corona, 16:47Z-): the disk fills, vote 136, the transcript-poll cure lands, #880 cut
+
+**The disk filled.** At 16:47Z the data volume fell from 710 MB to 411 MB
+free in 30 s (df, measured twice). The writer was pid 57016, main's Stratum
+`test_send_recv`, whose output had grown stratum-private/t087w/t088-old.log
+to 18,840,687,896 bytes. The auto-mode classifier refused my SIGSTOP of
+another session's process, and a yip call to main failed with ENOSPC, so I
+told the operator and stopped. The operator freed the space (84.9 GB free at
+17:29Z). Main had already owned it (OPEN-BUGS 2026-11-16T17:10Z: the test's
+pipe helper kept calling stm_send_next after a failure; fixed in its t088).
+The disk-cleanup question I had prepared became moot and was not asked.
+
+**Vote 136 (#880): "Both".** Asked at the Opus stop with no lease held;
+answered 2026-11-17T06:53Z. Gate tapestryd's determinism verbs in every image
+AND strip the test levers in production with a by-content proof. aux (call
+0323) had the same preference and handed me the tapestryd cut.
+
+**The transcript-poll cure landed: main = 1b83e0fcf** (ff from 3d42230ce,
+GitHub verified, Codeberg behind). Gate run 2 (work/nov03-mm1/poll2/q.log):
+0 predictions missed. The discriminating leg: PL (halcyond logs the
+injection 1.5 s after view answers) passes with the cure, with view's line
+(5171) before halcyond's (5173), and fails "never logged the 640x400
+injection" under the old polling scenarios, whose transcript holds only
+view's line (5164). NL red both ways; ls-gfx-age green and the route SKIP
+naming the ut login on the ci image; the route whole on the both-renderers
+image, reduced on the session image, red under RA on both.
+
+**#880 cut (corona/testmode; d16b5682a scripture, 780b6759d code).** The
+axis I found for the gate: SRV_PEER_FLAG_CONSOLE_OWNER, which the kernel
+already stamps per connection (kernel/syscall.c ~12485, from
+proc_console_owner_in_session, sid-keyed) and nocturned already gates audio
+on. The only sender of the verbs is tapestry-battery, run from the
+logged-in shell, so "the person at the keyboard" admits it and nothing
+else. Two things I nearly got wrong:
+- The negative witness first planned setsid in the battery itself. SYS_SETSID
+  returns -13 for a process-group leader (libthyla-rs lib.rs:3062), and ut's
+  job control makes the battery one, so the leg runs in a child the battery
+  spawns as `--not-console-owner`. tapestryd reads the peer per write, so the
+  same conn's write is admitted before setsid and refused after: one
+  variable.
+- The scenario's wait: two arms (refusal line, verdict line) can consume one
+  line unseen when the other process's line arrives first. One regex
+  alternation with groups instead.
+The principal half of the predicate (refuse SYSTEM/none inside the console
+session) is unconstructed: spawning as none needs CAP_SET_IDENTITY
+(syscall.c ~11184) and spawn cannot stamp SYSTEM, so no mutant is run
+against it; the dossier says so.
+The strip: a TEST_LEVERS build symbol (n only in production); build.sh
+rebuilds the three crates without default features and, after every Rust
+build, greps them for "test levers compiled in" (each crate says it at
+startup under the feature): absent when stripped, present otherwise.
+Compiled both shapes (markers 1/1/1 default, 0/0/0 stripped); TM1/TM2 compile
+both shapes.
+
+**A bug found on the way: tools/test-build-config.sh has failed on main
+since be1348edd** (build.sh sources tools/stratum-src.sh; the test's copy
+did not). Shown on the base 1b83e0fcf by running a copy of its build.sh
+(rc=1, "stratum-src.sh: No such file"); fixed in 780b6759d; OPEN-BUGS
+2026-11-17T07:11:00Z. Also: the doc block for is_ungated_ctl was attached
+to fn actor(); moved.
+
+**Open now:** round 42 (Opus 5.5 max, same-family) on d16b5682a +
+780b6759d; then the q-tm1.sh gate (predictions work/nov03-mm1/
+tm-PREDICTIONS.txt, written before any run).
+
 ## 2026-11-16 (corona, 08:49Z-16:45Z): vote 134 lands; the transcript-poll cure half-gated; a disk floor and the #880 gap
 
 **What landed.** main is 3d42230ce (GitHub ls-remote verified; Codeberg
