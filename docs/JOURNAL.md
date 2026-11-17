@@ -83,9 +83,42 @@ did not). Shown on the base 1b83e0fcf by running a copy of its build.sh
 2026-11-17T07:11:00Z. Also: the doc block for is_ungated_ctl was attached
 to fn actor(); moved.
 
-**Open now:** round 42 (Opus 5.5 max, same-family) on d16b5682a +
-780b6759d; then the q-tm1.sh gate (predictions work/nov03-mm1/
-tm-PREDICTIONS.txt, written before any run).
+**Round 42 (Opus 5.5 max, same-family; MODEL start == end): 1 P0 + 7
+P3, DIRTY.** F1 [P0]: the gate leg could never pass. Expect 5.45 keeps a
+numbered group that took no part in a match at its previous value, so
+`expect_out(1,string) ne ""` was always true and the verdict branch never
+ran. My scenario had been written to the "one regex alternation" lesson and
+still broke one level down: the alternation was right, the classification
+read the wrong thing. Fixed by classifying on expect_out(0,string). My first
+simulation of the fix misfired (a pty turned the harness's \r\n into
+\r\r\n, the primer regex never matched, and whether EOF or the timeout
+ended its wait depended on startup time); after fixing the harness the
+result is deterministic both ways. My own self-audit found SF1: probe-screen
+SAYS the texel on tapestryd's console and returns nothing to the caller, so
+the vote question I asked the operator overstated the exposure ("reads
+pixels back to the caller"). The answer stands; the operator is owed the
+correction. Close part 1 d08755f43 (F1, F2, F3 release whole-word, F6 a
+Comp-wide refusal cap of 8, F8 the mode ends with the conn that turned it
+on). Close part 2 44f2c5d6e: F4 -- resolver 2 unified test-mode into the
+lictor LIBRARY that corvus and caps-probe link, which the by-content verdict
+(a string in lictor's main.rs) cannot see; the workspace build now excludes
+the lever crates under n, and cargo's own resolver (cargo tree) must report
+no test-mode crate under n and every lever crate under y. F5 -- the verdict
+also runs in build_ramfs on the staged binaries. F7 + SF1 -- the doc
+sentences. A finding while checking F7: on the Halcyon session image no
+session owns the console, so the verbs are renderer-only there; I checked
+no gate drives them from a pane (composed-screen declares the shell image).
+Host: tl-host.sh 18/18, test-build-config ALL PASS, checkers 52/52 (40 PR
+tree + 12 env tree), TM3 compiles both shapes. One near-miss caught by the
+auto-mode classifier: I was about to revert a mutant in the PR worktree with
+`git checkout -- tools/build.sh`, which would have discarded the uncommitted
+F4/F5 edits; mutants are now emitted to a scratch copy.
+
+**Open now:** round 43 on the close; q-tm1 on the mac from 08:44Z
+(predictions re-stamped 08:29:52Z, before the run: TM3, R/SR1 and SM2
+added). Self-found for round 43's close: SF3 (the cargo tree parse leans
+on cargo printing a package's first occurrence without its " (*)"
+marker), SF4 (the retire line can interleave with a prompt; considered).
 
 ## 2026-11-16 (corona, 08:49Z-16:45Z): vote 134 lands; the transcript-poll cure half-gated; a disk floor and the #880 gap
 
