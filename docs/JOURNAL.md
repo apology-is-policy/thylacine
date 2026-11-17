@@ -67,6 +67,16 @@ that recurs at every drain keeps its range buffered, so every later commit
 of the pool fails. X2 measured this for one case; I suspect a damaged extent
 under a partial overwrite does it too. Verify right after T0.96 lands.
 
+**X6 reproduced, then decided (18:20Z).** In a scratch clone: an extent
+damaged on every replica, a 10-byte write into it, then a write to ANOTHER
+file. Every commit answered STM_EBADTAG (-201), unmount too, and after a
+remount the other file's 4 KiB write was gone. The commit drains every
+inode and refuses if any failed, so one unwritable inode holds the pool.
+Vote 145 (operator): drop and report, the Linux shape. The failed run's
+bytes are dropped, the file keeps the error for its next fsync, the ctl
+log records it, and the pool commits. Plan in memory
+design_x6_drain_isolation.md; not coded yet.
+
 **Running:** round 3 (holotype-reviewer, Opus at max effort, same family),
 over both fix commits (7e2ba04..361a564 and 6c825fa..ed7e3e7).
 
