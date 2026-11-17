@@ -22,6 +22,40 @@ needed the operator.
 
 
 ---
+## 2026-11-17 13:20Z to 14:30Z: Stratum T0.94 built (`18792e3` on branch t094); review round 1 back, 0/0/1/6
+
+**Run:** the same autonomous run, after a self-compaction at 13:20Z. Model Opus 5.5. Nothing came from the operator.
+
+**Built.** `18792e3` on branch t094, over Stratum main `d0b043e`, with no format change (vote 142's interim):
+- A regular file made in a user-sealed home, by create or O_TMPFILE, starts as an extent file, so its bytes go under the home's key however small.
+- A write to an older inline file there cuts it over first, and its old bytes move with it.
+- At login the home's files left in the cold tier by a pool written before T0.93 move back to the hot tier under its key, best effort.
+- A send handle opened before a logout stops at it with `STM_ELOCKED`. Its captured keys are wiped, and the stop holds through a later login.
+
+**Found on the way, and fixed in the same commit.** `stm_fs_promote_policy_step` treated `min_recency_txgs` 0 as "read in the current txg". fs.h documents 0 as "no recency filter", so the one-shot mass promote skipped every file not read since the last commit. It showed up when the login promote moved nothing: a debug line read `visited=2 eligible=0`. The existing test passed only because it read in the same txg (OPEN-BUGS 13:35Z).
+
+**Evidence.**
+- Sabotages: `t088w/t094sab.py`, 10 of 10 as wanted: 9 red, and the empty-CAS shortcut masked by design.
+- The first run had S4 fail to build: dropping the call left its helper unused under `-Werror`. Rewritten to `if (0)`, it went red (`sab-t094b.txt`).
+- ctest: 84 of 84.
+- cargo test: 238 passed.
+
+**Review round 1:** holotype, Opus 5.5 at max effort, the same family as the author. `MODEL(start)` matched `MODEL(end)`. It found 0 P0, 0 P1, 1 P2 and 6 P3, plus one pre-existing P2 outside the diff (report `t088w/review-report-t094.md`).
+- **F1 [P2], the login promote.** Its gate was pool-wide ("the CAS holds any chunk"), so every login walked the whole home under `fs->global` EX. The walk is quadratic because of an insertion sort in the extent iterator. Measured: 3.9 s at 60,000 files, stalling the whole pool, and on every connection's proof too. My commit body said the residue "empties on the first good login": true of the residue, but the walk was not triggered by the residue.
+- **X1 [P2, pre-existing]:** the same insertion sort sits under 9P per-file fadvise, fallocate and reflink: 472 ms for one WILLNEED at 20,000 files (OPEN-BUGS 14:29Z).
+- **P3s:**
+  - F2: the seal check takes `s->lock` on every inline write and create.
+  - F3: the send revocation is polled, so a logout followed by a login between two calls is missed.
+  - F4: two unwitnessed legs. A cold-only home's send has no captured key, and an emptied older inline file is the O_TRUNC case.
+  - F5: T0.94 voided T0.92's inline-file witnesses. The home's "small" file is now an extent file, so a sabotage moving `fs_read`'s gate below the inline arm went green.
+  - F6, pre-existing: an older pool's clone of a home serves the home's cold-shared content after logout (OPEN-BUGS 14:29Z).
+  - F7: texts, including Stratum's own spec and reference docs.
+
+**Wrong turn.** I sized the login promote's cost by the residue it moves, not by the walk that finds it. The fix plan is in `memory/audit_t094_closed_list.md`: a per-home cold check, a bounded promote outside the ctl's `dek_mu` and outside EX, and a per-inode collect. A round 2 is owed on that restructure.
+
+**Open.** The T0.94 fix round, then round 2, then landing. After that, T0.95.
+
+---
 ## 2026-11-17 12:18Z to 13:18Z: Stratum T0.92 and T0.93 landed (`d0b043e`); votes 141 to 143 on sealing a home's metadata
 
 **Run:** the same autonomous run, after a self-compaction at 12:16Z. Model Opus 5.5. The operator answered votes 141 to 143 at about 12:25Z; nothing else came from them.
