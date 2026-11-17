@@ -22,6 +22,48 @@ needed the operator.
 
 
 ---
+## 2026-11-17 21:13Z to 21:53Z: Stratum round 4's fallout fixed; my self-audit found three more defects in my own fixes, and X8
+
+The round-4 test run came back with four reds. Three were test errors of
+mine, not code: the eviction test assumed the drain visits inodes in ino
+order (it uses its hash order, so "x1 is the oldest" was false; x1 now
+drops alone first), the errseq test contradicted itself (it wanted an
+unsampled fsync to report a drop that two samples had already seen), and
+the login test gave a 32 MiB budget to a 64 MiB file. The fourth was real:
+X7's fix left a pre-check in the inline cutover that still refused an
+unaligned write over 4 recordsizes. An older test asserted that refusal,
+and the gate showed it; that test now asserts the landing.
+
+Found on the way, older (OPEN-BUGS 21:2xZ): X8, a read over 4 recordsizes
+of a file holding any buffered bytes answered `STM_ERANGE` (the buffered
+fill's scratch cap; a 40 MiB read with 10 bytes buffered). Red first, then
+fixed: the fill goes a recordsize at a time.
+
+Self-audit before the sabotages, because the first two came from the errseq
+code I had just written: S3, a full report table evicted an entry an fsync
+had already made and logged it as "evicted unmade"; it now evicts the
+oldest made report first and says which kind went. S4, the reflink's
+source check compared the report's sequence number, which errseq leaves
+unchanged when an unseen report drops again, so a reflink after an
+unreported drop copied stale bytes (red, then fixed with a drop count that
+moves on every drop). S5, the cutover set its hold after inserting its run,
+outside the buffer's lock; my own comment claimed the pin excluded a drain,
+but a peer's cross-inode flush takes no pin (ref 26 says so), so the run
+could be dropped in that window. The insert now sets the hold itself. No
+seam can schedule that window, so S5 has no red test; two sabotages cover
+the marking. F4's other two replica loops (a cold chunk, the promote) got a
+mirror witness.
+
+The model: `writeback.tla` now has the report bound (an eviction's event is
+the victim's report), the cutover's held run, and two new buggy cfgs; all
+five buggy cfgs violate, and I checked each trace's last state for which
+conjunct fires (HeldIsNeverDropped for the held drop, DroppedIsReported
+for the silent eviction). The clean run is going. Gate on the tree after
+S5: ctest 84/84, cargo 238, clippy 46; the hooks-off -Werror build is
+clean. Sabotages are running: 33 new (`x6w/r4sab.py`), and round 3's and
+X6's sets with 15 anchors re-pointed. Nothing is committed in Stratum yet;
+`stratum-private/x6w/r4-wip.diff` and the apply scripts hold it.
+
 ## 2026-11-17 20:39Z to 21:11Z: Stratum round 4 verified and its fixes written (uncommitted); a direct-write bug found on the way
 
 Round 4 (holotype, Opus 5.5 max, same family) came back 0 P0, 1 P1, 2 P2,
