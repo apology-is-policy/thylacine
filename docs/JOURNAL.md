@@ -34,7 +34,7 @@ X7's fix left a pre-check in the inline cutover that still refused an
 unaligned write over 4 recordsizes. An older test asserted that refusal,
 and the gate showed it; that test now asserts the landing.
 
-Found on the way, older (OPEN-BUGS 21:2xZ): X8, a read over 4 recordsizes
+Found on the way, older (OPEN-BUGS 21:18Z): X8, a read over 4 recordsizes
 of a file holding any buffered bytes answered `STM_ERANGE` (the buffered
 fill's scratch cap; a 40 MiB read with 10 bytes buffered). Red first, then
 fixed: the fill goes a recordsize at a time.
