@@ -22,6 +22,55 @@ needed the operator.
 
 
 ---
+## 2026-11-17 15:20Z to 16:30Z: a Stratum read bug found and fixed (T0.96, `17ebcbc`); both reviews back; T0.94 round-2 fixes half written
+
+**A read from a hole answered zeros over the data after it.** Triaging my own
+queued short read (OPEN-BUGS 15:02Z) in a scratch clone, a probe showed worse:
+`stm_sync_read_extent` zero-filled the whole requested length at a hole, and
+`stm_fs_read`'s unbuffered path made one call, so a read starting in a hole of a
+sparse file answered zeros for the next extent's bytes with a full count (data
+only at 8192: `read(0, 12288)` gave 12288 zeros). Every 9P read of a committed
+sparse file was exposed. The write side had already met this class (its RMW
+comment names the hole contract); the read side's reference doc called the
+unbuffered path correct because "the caller loops", which no loop repairs. The
+snapshot read had the same arm and also answered EINVAL at any offset not a
+multiple of 4 KiB (found when my own snapshot leg failed). Fixed as T0.96
+(`17ebcbc`, branch readhole of a scratch clone, bundle t087w/readhole.bundle):
+every hole arm stops at the next extent (new `stm_extent_lookup_or_next` and
+twins), `stm_fs_read` fills the whole range live and on a snapshot. rhsab.py 13
+of 13 (one sabotage first failed to build), ctest 84/84, cargo 238.
+
+**The T0.96 review** (Opus, same family): 0/0/2/4. The fix holds for aligned
+records, but my "MASKED, unreachable" zero-progress stop is reachable: receive
+accepts records not aligned to 4 KiB, and then the read answers a silent short
+count and a 0-byte read (EOF to 9P). And no test proved an unaligned snapshot
+read reads the snapshot (my legs never changed the live file). Two older defects
+enqueued (receive accepts unaligned records; the write RMW drops the head of
+one). Dispositions: memory/audit_t096_closed_list.md.
+
+**T0.94 round 2** (Opus, same family): 0/0/2/5 on 7e2ba04, plus a pre-existing
+P0 (X2): a small write into a cold record longer than the 8 MiB recordsize makes
+every later commit of the pool fail, and the chunker makes such records (8 MiB
+average, up to 16 MiB stored). Same root as its F2: the login promote could never
+move them. F1 is a regression I introduced in round 1: the evict moved its count
+before publishing the locked map, so a send started inside a logout streamed a
+cold-only home afterwards. Dispositions and plan: memory/audit_t094_closed_list.md.
+I folded X2 into the round-2 fix rather than ask to defer it, since T0.94's claim
+that the next login takes up the rest depends on it.
+
+**Written so far (uncommitted, tidy-t088 on t094, backup t088w/t094g-wip-a.diff,
+script apply-t094g-a.py):** the evict publishes before the count; a cold record
+over the recordsize is promoted as HOT pieces in one index step (new
+`stm_extent_promote_swap_to_hot_pieces`); new chunks are capped at the
+recordsize; the covering write and truncate promote such a record first (new
+`stm_sync_promote_cold_at`); bounded promote passes over a failed extent; raw
+drain (no reclaim); SH and the pin per step; no promote of a sealed origin's
+record; the ctl logs what could not move. ctest 83 of 84 green with it; the
+84th was the lease checker's stub harness, now fixed (its mutants fire). Tests,
+sabotages and texts are next, then T0.96's fixes, then one round 3 over both.
+
+Stratum main is still `d0b043e`. Nothing landed this stretch.
+
 ## 2026-11-17 14:35Z to 15:20Z: Stratum T0.94 review round 1 fixed (`7e2ba04` on branch t094); round 2 in flight
 
 **Run:** the same autonomous run, after a self-compaction at 14:31Z. Model Opus 5.5. Nothing came from the operator.
