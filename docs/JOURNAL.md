@@ -22,6 +22,48 @@ needed the operator.
 
 
 ---
+## 2026-11-17 16:31Z to 17:17Z: Stratum T0.94 round 2 fixed (`361a564`); a budget bug of my own found by its test; X5 enqueued
+
+**What landed on the branch (not on Stratum main).** `361a564` on t094 closes
+T0.94's review round 2 (0 P0, 0 P1, 2 P2, 5 P3, plus the pre-existing X2 P0):
+the logout publishes the locked slot before it moves the evict count (F1, a
+regression of my round-1 fix); cold records over the 8 MiB recordsize are
+promoted as up to four HOT pieces in one index step, new chunks are capped,
+and the covering write and truncate split such a record first (F2 + X2: a
+2-byte write into one used to stop every later commit of the pool); a bounded
+promote passes over a failed extent; no reclaim (F3); a sealed origin's record
+is never re-keyed (F4); SH and the pin per step (F5); the ctl logs what could
+not move. Evidence: 11 new tests; sabotages 51 of 51 (47 red, 4 masked by
+design, t088w/sab-t094g.txt) and T0.92's 29 of 29; ctest 84/84; cargo 238.
+
+**Wrong turn caught by a test.** The 24 MiB test's first run moved the whole
+file in one pass of an 8 MiB budget. Cause, in my own round-1 code
+(sync_promote_ino): `len > max_bytes - *out_bytes` wrapped once a step's first
+record had passed the step, so the rest of the file joined that step, under
+one s->lock hold. The budget test had used 4 KiB records and could not see it.
+Fixed (`*out_bytes >= max_bytes ||`); sabotage N16 turns the test red.
+
+**Two test bugs, not code bugs**, and how they showed: the reclaim test's
+buffered write landed inside the cold record, so the drain rewrote it HOT and
+the control pass had nothing to move (inos_promoted 0); the step test's 2 MiB
+pass met the free floor on the 16 MiB pool (ENOSPC, the floor working).
+
+**Found, enqueued (OPEN-BUGS 16:38Z, X5):** auditing every "len > recordsize"
+guard, a send of an older pool's cold record over 8 MiB fails STM_ECORRUPT at
+the CHUNK record's body cap (send.c:895). Same root as X2. Its own chunk, right
+after T0.96.
+
+**A plan corrected before it was coded (OPEN-BUGS 17:17Z).** My 16:19Z entry
+said the write RMW would fail closed on an off-grid record. A drain-time
+STM_ECORRUPT keeps the range buffered and fails every later commit: the X2
+class again. The fix will instead read such a record whole and widen the cover
+until no record straddles it.
+
+**State.** T0.96 (`6c825fa`, readhole) rebased onto `361a564` cleanly; its fix
+round is next, then one round-3 review over both fix commits, then both land
+ff on Stratum main. Stratum main is still `d0b043e`.
+
+---
 ## 2026-11-17 15:20Z to 16:30Z: a Stratum read bug found and fixed (T0.96, `17ebcbc`); both reviews back; T0.94 round-2 fixes half written
 
 **A read from a hole answered zeros over the data after it.** Triaging my own
