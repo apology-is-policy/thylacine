@@ -22,6 +22,61 @@ needed the operator.
 
 
 ---
+## 2026-11-17 07:00Z to 07:45Z: Stratum T0.88's send holds built (vote 136), in review
+
+Private branch t088 (stratum-private/tidy-t088), not on Stratum main yet.
+
+- **Built**, `798ec08`: a send now holds the blocks it reads, in RAM.
+  Before it looks anything up, a barrier goes up on every attached
+  allocator. Once the collect is done, every run the stream reads is
+  pinned (counted) and the barriers drop; close drops the pins. The
+  sweep in `stm_alloc_commit` skips a held PENDING entry and nothing
+  else changes. A record naming no block its allocator holds is refused
+  (`STM_ECORRUPT`). The reclaim-on-ENOSPC gate counts only unheld
+  blocks.
+- **Wrong turn caught by the spec.** The design memo (written before
+  code) kept by `free_gen >= barrier gen`. The evacuation paths stamp
+  the authoritative gen, below the current one, so they would get past.
+  The extended `allocator.tla` (send model, `SendBlocksKept`) shows it
+  in `allocator_send_barrier_by_free_gen_buggy.cfg`: barrier at gen 2, a
+  free stamped 1, swept in one commit. The code keeps by the order of
+  the frees (a sequence number per PENDING entry). The model's own first
+  run also failed on the fixed cfg: it let a send collect an unwritten
+  reservation that was then unreserved. Code check: only reservations
+  nothing was written to are unreserved (`sync_alloc_unreserve_locked`),
+  so the model now collects written ranges only. Fixed cfg: 24501221
+  distinct states, no error. All four buggy cfgs fail on the intended
+  invariant (traces read).
+- **Wrong claim caught in self-audit.** I first wrote that tree nodes
+  (the bootstrap tier) need no barrier, because a snapshot's scan holds
+  the dataset index's lock, which blocks a commit at
+  `stm_dataset_index_commit` (measured: `dataset.c:2304`;
+  `target_gen = s->current_gen`, `sync.c:2913`). That holds during the
+  scan, not before it. A delete of the snapshot plus two commits
+  between init's lookup and the scan can reuse its nodes; the scan then
+  failed its check and init would have said `STM_ECORRUPT` of whole
+  data. Now init looks the snapshot up again and answers `STM_ENOENT`
+  if it's gone. Two tests, one per answer: deleted gives -2, kept and
+  damaged gives -200.
+- **Evidence**: test_send_recv 53 (10 new), test_alloc 49 (4),
+  test_sync_multi 49 (1); 15 sabotages each red, the restored tree
+  byte-identical (`t088w/sab3-summary.txt`, one complete run; P11 first
+  failed to build on `-Werror` unused-variable and was re-anchored);
+  ctest 83 of 83.
+- **Found while there.** Evacuation and fault/rejoin had no plan rows,
+  only prose in T0.87's row; they are now T0.89 and T0.90. Reading the
+  evacuation step for T0.89: a reflinked run (refcount > 1) is copied
+  again on every step and leaks a survivor reservation each time (read,
+  not measured; OPEN-BUGS). Option A of vote 137 never said what
+  happens to snapshot trees' records. Snapshots are immutable roots, so
+  a vote 140 is owed before T0.89 code (memory `design_t089_evacuation.md`).
+- **Also**: Stratum `5dfbb7d` (side branch, lands with t088). clippy's
+  deny-level `approx_constant` read a test's 3.14 as pi, so
+  `cargo clippy --all-targets` failed on the parent at `volmap.rs:560`.
+  It passes here, and the warning counts are unchanged.
+- **Running at the end**: the review round over 8d9df2e + 615ff99 +
+  798ec08 (holotype, Opus max, same-family brief `t088w/review-brief.md`).
+
 ## 2026-11-16 17:27Z to 2026-11-17 06:55Z: Stratum T0.87 redesigned, reviewed again and landed (`224c2c7`); votes 136-139
 
 **T0.87 redesign** (`642bf90`, on `31334ee`). Round 1's P1 (an evacuation
