@@ -22,6 +22,28 @@ needed the operator.
 
 
 ---
+## 2026-11-17 14:35Z to 15:20Z: Stratum T0.94 review round 1 fixed (`7e2ba04` on branch t094); round 2 in flight
+
+**Run:** the same autonomous run, after a self-compaction at 14:31Z. Model Opus 5.5. Nothing came from the operator.
+
+**Fixed, in one commit over `18792e3`** (every round-1 finding, and the pre-existing P2 it surfaced):
+- **F1, the login promote.** `stm_fs_install_dek` installs only. The /ctl/ driver calls a new `stm_fs_promote_sealed_cold` after it publishes the lease and unlocks `dek_mu`. A home with no cold record costs one scan that stops at the first (no sort). A home with residue moves about 32 MiB per login, a file at a time under `fs->global` SH, at most 1 MiB per hold of `s->lock`, with no reclaim on a full pool and a free-space floor; the next login takes up the rest.
+- **X1, pre-existing:** the extent iterator's insertion sort is qsort; the per-file promote scans only its file.
+- **F2:** each DEK-map slot carries its key's wrapper class, so the sealed check is lock-free.
+- **F3:** an evict counter plus a per-slot stamp lets a send see a logout even when a login followed it.
+- **F6, pre-existing:** a clone's cold record whose origin is a locked home is refused by reads (cache probe and fetch) and sends.
+- **F4, F5, F7:** the reviewer's probes as tests; T0.92's inline fixtures restored; texts, including Stratum's spec, reference and architecture docs.
+
+**Evidence.** `t094sab.py` 29 of 29 (28 red; the revocation flag's own stickiness is now masked by design, since the evict stamp only grows). T0.92's set rerun against a refreshed good copy, 29 of 29. ctest 84 of 84, cargo test 238, clippy builds. The lease checker: 10 of 10 mutants fire, 2 of them new.
+
+**Wrong turns, each caught by a sabotage or a test:**
+- Three of my new tests first left a guard unwitnessed. A loop bound masked the per-file budget; a hot file in the test clone let the key capture refuse before the new cold-origin check; and my extent "small2" file gave T0.92's legacy-cold home a hot record, masking T0.92's S25. All three tests now isolate their guard.
+- A budget leg assumed a re-migrated two-block file keeps two cold records. It gets one 8 KiB record, so the pass overshot by less than one extent, which the docs now state.
+
+**Found on the way:** `stm_fs_read` returns one extent's bytes for a read that spans two (measured before any change). It is undocumented, and Tread passes the short count on. OPEN-BUGS 15:02Z, triage owed.
+
+**Round 2:** spawned at 15:19Z, same-family Opus at max effort, focused on the restructured promote, the lock-free seal answer, the evict counter and the origin refusals. The close was dirty by invasiveness, so round 2 is owed before landing.
+
 ## 2026-11-17 13:20Z to 14:30Z: Stratum T0.94 built (`18792e3` on branch t094); review round 1 back, 0/0/1/6
 
 **Run:** the same autonomous run, after a self-compaction at 13:20Z. Model Opus 5.5. Nothing came from the operator.
