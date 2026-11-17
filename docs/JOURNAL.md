@@ -22,6 +22,55 @@ needed the operator.
 
 
 ---
+## 2026-11-17 (corona, 10:00Z-12:56Z, in flight): the paste latency record, three gates, and what wakes an idle session
+
+**The station was a record, not a threshold.** AS-4f owed "rendering and
+input latency under a paste"; HALCYON-INTERACTION 12 says to record render
+latency and idle wakeups before and after rather than call a still image
+smooth. So no design fork: corona/paste-lat (PR worktree, from main
+41acde4bd) adds halcyond's test-mode latency record (usr/halcyond/src/
+latency.rs), a probe verb set (kaua-term-probe --paste-latency), and
+ls-halcyon-paste-latency on the paste image and a control image.
+Commits: 8fe41cb57, a81b03316 (round 44), 6a2dda6d6 (idle tally),
+550564b07 (round 45).
+
+**Gate 1 (8fe41cb57) missed 15 predictions, all mine.** lc_step writes
+only to $LS_CI_STEPS, never the transcript the gate greps
+(tools/interactive/lib.exp:164); the scenario now says its record with
+send_user "LS-CI RECORD:". The substance held: ut typing p50 2.5 ms, a
+24,399-byte Nora paste then 40 keys p50 3.3 ms / p99 9.3 ms, a 4,000-byte
+ut paste p50 10.1 ms with frames up to 22.7 ms; a 150 ms per-key stall
+read as 6.06 s.
+
+**The finding nobody planned: an idle halcyond wakes ~110 times a
+second, in both images** (OPEN-BUGS 2026-11-17T11:10Z). I first wrote
+that every other process read +0; the probe's own summary said
+skipped=12 (tapestryd among them), so that held only for what the
+session user may read. Corrected in OPEN-BUGS and the docs.
+
+**Gate 2 (6a2dda6d6) split it per thread and per cause.** UI thread:
+polls=1000 in 14,336 ms, ring=972, kinds=5:863 -- TEV_FRAME on tile
+surfaces, which halcyond drops (work/nov03-mm1/pl2, B). tapestryd's
+frame_tick pushes FRAME to every visible surface (server.rs ~9693); its
+idle throttle does reach 15 Hz. TAPESTRY 18.4 says a pacing client
+"arms it", but nothing arms anything: drafted as vote 141 (not asked;
+memory design_vote141_frame_ticks.md). Gate 2's one miss was my
+scenario: a wait whose loop re-armed lc_within on every idle line never
+expired, so LAT2 sat 7+ minutes until I stopped it (expect pid 84396).
+
+**Round 45 (0/0/3/8 + 2 self-found) closed in 550564b07:** bursts no
+longer end early under a backlog (2 s output quiet on tiles that took
+the keys, queued-tiles), the ut paste is checked end to end by the
+probe, every looping wait has one deadline, and both halcyond threads
+say why they woke. Gate 3 (550564b07, work/nov03-mm1/pl3): A and B pass;
+the service worker's ~50 wakes a second are its control fd
+(control=448 of 494 polls in 5 s) -- the UI loop pokes it on most passes.
+
+**Round 46 returned 0/0/2/3, fixes owed** (memory
+audit_r46_paste_latency_findings.md): the new ut-line burst can absorb
+the fill-ut command's 2 s tail, and the stretch-end idle line is written
+before the burst's first key is drained.
+
 ## 2026-11-16/17 (corona, 16:47Z-10:00Z): the disk fills, vote 136, the transcript-poll cure lands, #880 lands
 
 **The disk filled.** At 16:47Z the data volume fell from 710 MB to 411 MB
