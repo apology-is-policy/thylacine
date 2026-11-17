@@ -22,6 +22,62 @@ needed the operator.
 
 
 ---
+## 2026-11-17 21:55Z to 23:32Z: Stratum round 4 committed (`cb04005`); the sabotages found two guards with no witness, and a test race
+
+The sabotage sets came back with four results not as wanted, and each was
+worth having. Q2 (the lower edge checks its bound after its break) stayed
+green because the upper loop's first step checks the same bound over the
+lower edge's start: a true equivalent, now marked masked. Q7 (the cutover's
+hold never clears) stayed green because a fully drained inode entry is
+destroyed, and the hold goes with it; the clear rule only matters when the
+held run lands while a later run of the file stays buffered, and nothing
+tested that. A hooks-only seam (`stm_fs_fail_drains_after_for_test`) now
+lets the first drain writes run before the injected failure, and
+`fs_a_landed_hold_clears_while_a_later_run_stays_buffered` goes red under
+Q7 at the commit it expects to succeed.
+
+Round 3's R5 (the split does not promote a big record) stayed green on the
+round-4 tree. Round 3 had marked R2 and R3 (one edge not promoting) masked
+because the split promotes; with X7's chunks the edges promote before the
+split sees the record, so the two only mask each other. I added the pairs
+(an edge and the split together) and they stayed green too: no test failed
+a later piece of a write whose edge sits inside a big COLD record, which is
+exactly where losing the promote loses the record's old bytes. Two new
+tests (a direct write from inside one, a buffered write ending inside one,
+a later piece failing) judge by content and accept an EIO with nothing
+written; the pairs now go red at the content check, R2/R3/R5 stay masked.
+My prediction that the chunker's own promote (Q35) would be caught by the
+old direct-write test was wrong: the chunk pulls back to the record's start
+instead, so that one is an equivalent too.
+
+Self-audit while they ran found S6: the reflink's source check compared the
+drop count with `!=`, so a peer writer's eviction of the source's report
+(the count reads 0) answered a spurious EIO; it asks for a count above the
+one before. Not fixed, noted for round 5: two threads fsyncing one 9P fid
+both answer EIO, where Linux reports once.
+
+The gate after S6 showed cargo failing one test it never touched:
+`passphrase::hand_over_tests`'s control (a write to a pipe whose reader was
+dropped) returned Ok. I did not call it a flake. Unwidened it never came
+back (0 of 40 full runs, 0 of 200 alone); with the window between `pipe()`
+and `drop(r)` widened to 50 ms in a scratch copy it failed 5 of 10 beside
+the tests that call plain `fork()` and 0 of 20 alone, 0 of 8 beside
+threaded tests that do not fork: a peer's child holds the read end. The
+test now retries fresh pipes until the control sees BrokenPipe (none can
+regain a reader once the read end is dropped); widened, 0 of 10, and with
+`hand_over`'s BrokenPipe arm removed it is red. Committed alone as
+`93e2de4` (OPEN-BUGS R1).
+
+Committed on x6: `cb04005` (31 files). Gate on that tree: ctest 84/84,
+cargo 238, clippy 46, hooks-off -Werror clean. Sabotages: round 4's 35 of
+35 (25 red, 10 masked), round 3's 23 of 23 (18 red, 5 masked), X6's 18 of
+18. The clean `writeback.cfg` TLC run had found no violation in
+185,857,624 distinct states at depth 13 (23:30Z), four times round 3's
+state space; it is still running, and its end goes into the plan rows
+before the merge. Round 5 (holotype, Opus at max, same family) is running.
+Stratum main is still `d0b043e`.
+
+---
 ## 2026-11-17 21:13Z to 21:53Z: Stratum round 4's fallout fixed; my self-audit found three more defects in my own fixes, and X8
 
 The round-4 test run came back with four reds. Three were test errors of
