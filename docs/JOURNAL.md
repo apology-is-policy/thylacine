@@ -22,6 +22,54 @@ needed the operator.
 
 
 ---
+## 2026-11-17 08:45Z to 10:19Z: Stratum T0.88 review rounds 2 and 3; an engine use-after-free fenced (`18b08e1`)
+
+- **What ran**: round 2 of the holotype review (Opus 5.5 max, same
+  family; MODEL start == end) over 51b400b + 1d5a231 and the areas round
+  1 covered less deeply; a self-audit beside it; the fixes as one commit,
+  `18b08e1` on t088; round 3 over that commit.
+- **Round 2: 0 P0, 1 P1, 3 P2, 2 P3.** F1 [P1], older than T0.88: a live
+  send's collect (`stm_extent_iter_ds`) walks the dataset's live engine
+  under the extent index's lock and no EBR pin, outside the fs, while a
+  rollback's `stm_dataset_index_set_engine_root` (dataset lock only)
+  retires that engine; the reviewer measured EBR freeing it with the walk
+  parked inside. Fixed: `stm_extent_index_set_engine_root` runs the set
+  under the extent index's lock. F2: the cascade still freed when a newer
+  delete refused -- gated. F3: round 1's seam fired too late to witness
+  the order -- moved after the data frees. F4 = my own S1: 1d5a231 called
+  any key the keyschema has and RAM lacks "locked", including a RETIRED
+  key whose unwrap failed (tamper read as locked; send still a retry).
+  Fixed: only a missing CURRENT key is STM_ELOCKED (the write path's
+  rule), others STM_ECORRUPT. Self-found S2 (older, latent): rotating a
+  user-sealed dataset re-wrapped its new key under the pool key --
+  refused STM_ENOTSUPPORTED.
+- **A wrong turn caught by the gate**: ctest after the fixes was 82/83 --
+  `fs_scrub_extent_walk_keeps_a_retired_engine_alive` used the very race
+  F1 closes (a rollback retiring the engine under the scrub's paddr walk)
+  to prove that walk's EBR pin. Not noise: the premise became
+  unreachable. Split into "the rollback waits for the walk" and "the pin
+  keeps alive an engine `stm_dataset_index_close_engine` retires under
+  it"; both witnessed (P24 red on both; the unpinned walk by hand: freed
+  under the walk).
+- **Evidence (`18b08e1`)**: sab3 28 of 28 red on their tests, restored
+  tree identical (`t088w/sab3-r2.txt`, `sab3-r2-p24.txt`); ctest 83 of 83;
+  TLC allocator.cfg 24501221 states clean, each buggy cfg on its named
+  invariant (`t088w/tlc-r2.log`). Corrected: 51b400b's message said
+  test_sync_multi 49 (it has 48) and quoted the unchanged state count as
+  a result (with DeindexBeforeFree TRUE, `stale` never grows).
+- **Round 3 (over 18b08e1): 0 P0, 0 P1, 1 P2, 3 P3.** F1 [P2]: after a
+  refused newer delete the snapshot stays in the index with lists naming
+  blocks the swap made live again; its later deletes free live blocks
+  and the next overwrite wedges -- "only leaks" was false (measured,
+  unreachable today). Planned fix: a refusal at the detach wedges
+  (crash-equivalent, durable state the first commit's), test with a
+  remount. F2 [P3]: the rollback-waits tests never see the rollback
+  reach its swap (a slow rollback passes an unfenced build) -- add a
+  seam before the swap. F3 [P3]: a clone of a user-sealed dataset gets a
+  pool-sealed key (S2's sibling; library only) -- enqueued. F4: texts.
+- **Running at the end**: nothing. Round-3 fixes not started; the tree
+  is clean at 18b08e1 (bundle `t087w/t088.bundle`).
+
 ## 2026-11-17 07:45Z to 08:44Z: Stratum T0.88's review closed (a P1 in rollback), fixes and the locked-key chunk; vote 140
 
 Private branch t088, still not on Stratum main.
