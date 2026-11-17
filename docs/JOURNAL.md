@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-16/17 (corona, 16:47Z-): the disk fills, vote 136, the transcript-poll cure lands, #880 cut
+## 2026-11-16/17 (corona, 16:47Z-10:00Z): the disk fills, vote 136, the transcript-poll cure lands, #880 lands
 
 **The disk filled.** At 16:47Z the data volume fell from 710 MB to 411 MB
 free in 30 s (df, measured twice). The writer was pid 57016, main's Stratum
@@ -114,11 +114,51 @@ auto-mode classifier: I was about to revert a mutant in the PR worktree with
 `git checkout -- tools/build.sh`, which would have discarded the uncommitted
 F4/F5 edits; mutants are now emitted to a scratch copy.
 
-**Open now:** round 43 on the close; q-tm1 on the mac from 08:44Z
-(predictions re-stamped 08:29:52Z, before the run: TM3, R/SR1 and SM2
-added). Self-found for round 43's close: SF3 (the cargo tree parse leans
-on cargo printing a package's first occurrence without its " (*)"
-marker), SF4 (the retire line can interleave with a prompt; considered).
+**q-tm1 on 44f2c5d6e (08:44Z-09:15Z): three predictions did not hold.**
+Two were my own prediction errors: build.sh's `ledger` prints each line
+live AND again in the end-of-run SUMMARY (build.sh:246-250), so "eq 1"
+counted half -- the instrument's contract was never consulted when the
+prediction was written. The third was real: TM1 failed at the right leg but
+reported "the console-owner gate leg failed: tapestry-battery: FAIL co".
+My round 42 fix for the gate loop's FAIL arm, `tapestry-battery:
+FAIL[^\r\n]*`, had no line end, so expect matched the instant the prefix
+arrived and kept only the buffered bytes -- the memory lesson about an
+unanchored capture on a partial chunk, recurred. My F1 simulation had fed
+whole lines, so it could not see it. Everything else held, both ways: T
+PASS; TM2 and TM3 red with their reasons; R refused by the ramfs verdict and
+SR1 (the verdict off) rc 0; P (production build + boot) stripped; SM1
+refused by content, SM2 by cargo's resolver. Mac released at 09:15Z.
+
+**Round 43 (Opus 5.5 max, same-family): 0 P0 + 0 P1 + 0 P2 + 6 P3, clean.**
+Its F1 was the same lost reason (it simulated a two-chunk line), found
+independently of the gate. F2: the Comp-wide cap of 8 was a boot-lifetime
+budget any refused client could spend, silencing everything after; replaced
+by the rule tapestryd's connect-refused path already follows (say at
+power-of-two counts, with the total). F3: the y resolver control passed on
+selected crates alone; now lictor must also show with lictor left out of the
+selection. F4/F5: doc sentences and a stranded doc comment. F6: no durable
+regression tests -- answered with tools/test-test-levers.py (the Rust step
+moved into build_userspace_rust so a stub cargo can drive it; the real cargo
+is the oracle; --mutants kills 7) and two battery assertions (`released`
+gets E_PERM; the boot's first eight refusals print exactly 1, 2, 4, 8).
+Two traps on the way, both caught: making build_userspace_rust a `|| return
+1` call would have switched off set -e inside it, leaving the workspace
+build's failure unchecked (now called plainly, with an explicit return too,
+and a mutant for it); and my split-write simulation was VOID twice because
+the primer waited out its timeout while the "split" line arrived whole --
+exp_internal showed it. After the fix the old loop loses the reason on the
+same input and the new one keeps it. Close 41acde4bd.
+
+**q-tm2 on 41acde4bd (09:27Z-09:58Z): 0 predictions did not hold.** T PASS
+with refusal lines carrying exactly 1, 2, 4, 8; TM1 red with its WHOLE
+reason; RL1 (every refusal said) red on the count; RC1 (release as a prefix)
+red on `released` rc -22; P stripped. Mac released at once.
+
+**Landed: main 1b83e0fcf..41acde4bd** (d16b5682a, 780b6759d, d08755f43,
+44f2c5d6e, 41acde4bd), GitHub verified, Codeberg behind (no credentials).
+Aux told (call 0327). The operator is owed SF1: the vote question said
+probe-screen reads pixels back to the caller; it says them on tapestryd's
+console. The answer (both layers) stands.
 
 ## 2026-11-16 (corona, 08:49Z-16:45Z): vote 134 lands; the transcript-poll cure half-gated; a disk floor and the #880 gap
 
