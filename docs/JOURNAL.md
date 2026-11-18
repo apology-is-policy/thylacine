@@ -22,6 +22,63 @@ needed the operator.
 
 
 ---
+## 2026-11-18 16:55Z to 18:45Z: Stratum X9's review round 2, closed on the scratch branch (`9916471`)
+
+Round 2 (holotype, Opus 5.5 at max, same family; report
+`stratum-private/o1cw/review-report-o1c-r2.md`) found 0 P0, 0 P1, 2 P2 and
+4 P3 in round 1's close (`380daae`). Nothing is on Stratum main yet (still
+`1f224b0`).
+
+- **F1 [P2], round 1's own fix over-refused.** Round 1 refused a mount
+  whenever slot(best+1) or slot(best+2) stayed unreadable. The reviewer
+  measured one unreadable label refusing 3 of its 4 positions, only one of
+  which could hide anything, and a refused mount writes nothing, so it was
+  permanent. The new rule (`stm_sb_mount_scan_ex`, one device) rests on two
+  facts re-derived from `sync.c`: one device's generations are contiguous,
+  and a reservation or a claim carries its predecessor's `ub_merkle_root`
+  (the reservation copies `s->merkle_root`, which changes only at publish,
+  `sync.c:3597`). So it refuses at best+1 only when best may be a
+  reservation, and at best+2 only when best+1 neither decoded nor read blank.
+  Multi-device pools keep the strict rule. A refusal now names the slot;
+  `stratumd` prints it.
+- **F2 [P2], pre-existing driver bug.** A re-init left the ring page stale,
+  and QEMU kicks the queue as DRIVER_OK starts ioeventfd. The fix zeroes the
+  ring and rebuilds the descriptors before DRIVER_OK, and the IRQ wait now
+  times out (30 x 1 s, arm 6).
+- **F3 [P3], tracked for a vote.** Multi-device, a refusing device drops out
+  of the quorum and an acknowledged commit rolls back. The reviewer measured
+  it. My own self-audit had found it 40 minutes earlier and enqueued it
+  (OPEN-BUGS 16:55Z), with the reason `quorum.tla` misses it: its Mount
+  reads faulted devices too.
+- **F4 [P3], fixed.** An unreadable bootstrap now answers EIO, not
+  ECORRUPT or EBADVERSION.
+- **F5 and F6 [P3].** Witnesses and texts.
+
+**Evidence.**
+- **Gate** (fresh clone): ctest 84/84, cargo 238, clippy 46, nohooks 0
+  warnings.
+- **Sabotages:** 14 of 14 red as wanted. S3's first form failed to *build*
+  (`-Wtautological-overlap-compare` caught an always-true condition); I
+  rewrote it, it ran red, and that is recorded rather than counted silently.
+- **Thylacine legs** (mac lease 18:25Z to 18:44Z):
+  - the newest-slot fault prints the named refusal (gen 159, label 3 slot
+    33) and stops;
+  - write faults heal once, and stop when every write fails;
+  - leg-only driver copies drive the re-init, flush-lost and IRQ-timeout
+    paths, all as designed.
+
+**Honest gap.** The same forced re-init on the round-1 driver still reached
+login, so F2's stale-ring replay was not reproduced. The fix rests on VIRTIO
+1.2 4.2.3.2 and QEMU's sources.
+
+**Wrong turn.** I typed a time stamp into an OPEN-BUGS line (18:20Z) before
+measuring it (18:05Z); I corrected it within the minute.
+
+**Next.** Round 3 is running, because the narrowed rule touches the rollback
+surface again. Then land the three commits ff on Stratum main, and put the
+votes to the operator: F1c, the opt-in rewind, the multi-device quorum, and
+the uncached probe.
+
 ## 2026-11-18 09:30Z to 16:50Z: Stratum's virtio-blk error fix (X9) and its review round 1, closed on a scratch branch
 
 Stratum main is still `1f224b0`; nothing in this entry has landed. Branch
