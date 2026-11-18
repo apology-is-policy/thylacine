@@ -12,7 +12,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md"]
 created: 2026-08-01
-updated: 2026-09-17
+updated: 2026-11-18
 ---
 ## Purpose
 
@@ -32,6 +32,10 @@ inconsistencies" (TOOLING.md §3).
 - Prints `==> qemu: accel=<a> cpu=<c> gic=v<n> smp=<n>` — the line
   downstream harnesses read back rather than re-deriving.
 - Every device group is disable-able by env (`THYLACINE_NO_{NET,INPUT,GPU,QMP,SHARE}`).
+- `THYLACINE_POOL_BLKDEBUG=<config>` puts QEMU's blkdebug filter under the
+  pool drive, so the config's I/O errors (one bad sector, say) reach
+  stratumd's virtio-blk driver; run-vm says so when it boots. Pair it with
+  `THYLACINE_POOL_IMG` on a copy: the boot writes the pool.
 
 ## Mechanism
 
@@ -189,7 +193,8 @@ is what makes the I-18 IPI path reachable under HVF at all.
 ## Error paths
 
 Missing `thylacine.bin` → refuse with a build hint. Unknown
-`THYLACINE_DISPLAY` → exit 2. A missing pool/disk/ramfs is a *soft* absence:
+`THYLACINE_DISPLAY`, or a `THYLACINE_POOL_BLKDEBUG` that names no file, exits 2.
+A missing pool/disk/ramfs is a *soft* absence:
 the flag group is simply omitted and the guest degrades (no
 `/srv/stratum-fs`), which is why run-vm announces which pool it is booting.
 

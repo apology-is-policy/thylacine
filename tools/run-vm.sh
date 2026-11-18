@@ -148,8 +148,20 @@ fi
 POOL_IMG="${THYLACINE_POOL_IMG:-$REPO_ROOT/build/fixtures/pool.img}"
 pool_flags=()
 if [[ -f "$POOL_IMG" ]]; then
+    pool_drive="if=none,id=pool0,format=raw,file=$POOL_IMG,cache=writeback"
+    # THYLACINE_POOL_BLKDEBUG=<config>: QEMU's blkdebug filter sits under the
+    # pool drive and injects the I/O errors its config names (one bad sector,
+    # say) into stratumd's virtio-blk device.
+    if [[ -n "${THYLACINE_POOL_BLKDEBUG:-}" ]]; then
+        if [[ ! -f "$THYLACINE_POOL_BLKDEBUG" ]]; then
+            echo "run-vm: THYLACINE_POOL_BLKDEBUG=$THYLACINE_POOL_BLKDEBUG is not a file" >&2
+            exit 2
+        fi
+        pool_drive="if=none,id=pool0,driver=raw,file.driver=blkdebug,file.config=$THYLACINE_POOL_BLKDEBUG,file.image.driver=file,file.image.filename=$POOL_IMG,cache=writeback"
+        echo "==> run-vm: pool errors injected per $THYLACINE_POOL_BLKDEBUG" >&2
+    fi
     pool_flags=(
-        -drive "if=none,id=pool0,format=raw,file=$POOL_IMG,cache=writeback"
+        -drive "$pool_drive"
         -device virtio-blk-device,drive=pool0
     )
     # #101: say WHICH pool is being booted. run-vm does not produce the image,
