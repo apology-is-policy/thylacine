@@ -22,6 +22,56 @@ needed the operator.
 
 
 ---
+## 2026-11-18 18:48Z to 20:25Z: Stratum X9's review round 3, closed on the scratch branch (`6a6b7d4`)
+
+Round 3 (holotype, Opus 5.5 at max, same family; report
+`stratum-private/o1cw/review-report-o1c-r3.md`, written 19:32Z) found 0 P0,
+0 P1, 2 P2 and 5 P3 in round 2's close (`9916471`). Nothing is on Stratum
+main yet (still `1f224b0`). The close is dirty (it changes the driver's wait
+and the scan's proof of a final), so round 4 is running on it.
+
+- **F1 [P2], a no-op final read as a reservation.** A read-write session that
+  writes nothing still commits at unmount, and that final carries its
+  reservation's merkle root, so round 2's test called it a reservation and
+  one unreadable slot after it refused every mount (measured by the reviewer
+  on the fs path). The reviewer found the discriminator I had missed: every
+  final stamps `ub_repair_log_root_gen` with its own generation; a
+  reservation and a claim carry an older one. I re-read the writers
+  (`sync.c` 3436 final, 3103 reservation, 2889 claim, set at 3582 and 2786)
+  before using it. The scan now takes that mark first, on a v33 uberblock
+  only, with a `_Static_assert` on the version.
+- **F2 [P2], two paths unwitnessed** (the fs peek's one-device rule, the
+  best+2 re-read): the reviewer's probes are tests now, and a Thylacine leg
+  faults the slot after the newest final (generation 160): login on 159,
+  where round 1's rule refused.
+- **F3 [P3], my 30 s IRQ bound was wrong.** It turned a slow host into a
+  failed commit or a latched device, and the precedent I cited (blk-mq's
+  NVMe timeout) does not apply: Linux's virtio-blk has no timeout handler.
+  The wait now has no end. Each 1 s timed wait checks for
+  DEVICE_NEEDS_RESET and for a used ring that moved without an interrupt,
+  and a request outstanding 30 s gets one line.
+- **F4-F7 [P3]:** blank only when the slot reads back zero, and an undecoded
+  slot read once more; witnesses for the generation check and the
+  multi-device strict rule (a three-device test where the one-device rule
+  would form a false quorum); `stm_sync_open_ex` so the open's own refusal
+  is named; texts.
+
+Wrong turn, caught by a leg: the needsreset leg (a head published out of
+range) re-inited and reached login, but its line said `arm=used-idx`. QEMU
+did log "Guest says index 16 is available"; its notification of the reset
+arrives with the used-buffer bit set, so the driver took it for a
+completion. A used ring that did not move now asks the status first; the
+re-run (`legs-r3b.sh`) named it `needs-reset`. Also: the resume note said
+vote 147 was next, but corona had taken 147-149 today; the next free vote is
+150 (read from `project_votes_1018_b3.md`, as the note told me to).
+
+Evidence: red-first run `o1cw/r3-red.txt` (6 new tests red on the old rule);
+`r3sab.py` 27 of 27 (restored green: test_sb 27, test_sync 44, test_fs 291,
+test_bootstrap 36, test_sync_multi 54; byte-identical); gate on a fresh
+clone: ctest 84/84, cargo 238, clippy 46, hooks-off 0 warnings; Thylacine
+legs `leg-r3-*.txt` (11) and `leg-r3b-*.txt` (3), all as designed. Mac lease
+19:52-20:15Z and 20:18-20:22Z, released.
+
 ## 2026-11-18 16:55Z to 18:45Z: Stratum X9's review round 2, closed on the scratch branch (`9916471`)
 
 Round 2 (holotype, Opus 5.5 at max, same family; report
