@@ -22,6 +22,93 @@ needed the operator.
 
 
 ---
+## 2026-11-18 (corona, 09:51Z-11:50Z): vote 144 lands -- FRAME is opt-in per surface
+
+**What it fixes.** tapestryd pushed a TEV_FRAME to every visible surface on
+every tick (60 Hz, 15 Hz once input went quiet), whether or not the client
+paced on it. An idle halcyond's UI thread dispatched +569 times per 10 s
+(q-ow3), most of it for ticks it drops (UI idle record: kinds=5:150 per 5 s). TAPESTRY 18.4
+already said "a client that paces (video) arms it" -- but there was no arm.
+Vote 144 (answered A, 2026-11-17T17:12Z) makes the scripture's sentence a
+mechanism: `frame on|off` on the surface ctl fid, default off.
+
+**Built** on corona/frame-optin (~/projects/thylacine-corona-ow):
+f81186155 scripture (TAPESTRY 18.4 names the verb and its two axes --
+intent sets the throttle RATE, the arm sets DELIVERY; a backgrounded SYSTEM
+leaf still gets none, so the arm only ever adds a condition), 4a85b34c4
+code (tapestryd `frame_armed`, false at mint; `frame off` purges the queued
+FRAME; frame_tick filters hosted and chrome surfaces by it; libtapestry
+`Surface::frame`; aurora arms and treats a refusal as fatal, SDL arms at both
+open paths, tapestry-demo arms unless `idle`, the battery arms A and B).
+Consumers that do not arm, each checked in code: halcyond (its own deadlines),
+gallery and cursor_demo (event-driven), kaua-term-probe (deadline polls),
+warp-prove, usr/halcyon, joey, kaua-term (read no events).
+
+**Round 48** (Opus 5.5 max, same-family -- Fable out of credits -- MODEL
+start == end): 0 P0, 0 P1, 1 P2, 4 P3, all fixed in d3e786300, clean close.
+F1 was the one the old ticks had hidden: halcyond's menus, tiles and chrome
+share ONE ring, and every poll pumps the whole ring into each slot's local
+queue -- so a poll for surface B can reap surface A's event after A's turn in
+the pass, and the pre-block check (dirty tiles, layout_hint) cannot see it.
+A 15-60 Hz FRAME had always bounded that sleep. Fixed in libtapestry: a slot
+drained to empty and then routed into is marked late; `take_stranded` reports
+it once, and both halcyond loops run one more pass before blocking. Two host
+tests, three mutants of the marks killed (one survived until the test took one
+of two queued events instead of the only one). F2: a status notice raised
+after the bar's refresh was owed a pass nothing scheduled (`notice_owed`).
+F3: the battery leg's bound was a FOCUS event, which coalesces in place --
+replaced by keys the gate types at each sentinel; the purge is now tested.
+F4: the quake fps floor was the only SDL-arm witness; test-mode tapestryd now
+says `surface N frame on|off` and the gate judges both. F5: scripture drift.
+
+**Wrong turn.** The first gate launch never ran: q-fo1.sh had no execute bit,
+`nohup` said Permission denied, and my monitor waited for q.log to exist --
+so "never started" read as "running". The mac sat idle under my lease 24
+minutes from 10:19Z (nobody was queued). Lesson saved as
+feedback_confirm_a_launch_started: launch with `bash`, check the pid and the
+START line in the same step, and give the monitor a died-without-done arm.
+
+**q-fo1 held every prediction about the system** (work/nov03-mm1/
+fo1-judgement.txt; predictions stamped 10:08:15Z plus two addenda, all
+before the run; mac 10:53Z-11:44Z, released at MAC DONE). The CI image
+passed panes (the new leg: unarmed A got 0 FRAMEs, re-armed exactly 1,
+`frame off` dropped the queued tick), quake and throttle. Each mutant
+failed with the predicted message: tapestryd ignoring the arm -> "disarmed
+A got 1 FRAME(s)" at t0+3; SDL never arming -> 'frame on' = 0 AND 18.5 fps;
+no purge -> the same leg at t0+1 -- one leg, two faults, two ticks. The
+control image passed paste-latency and lantern; idle halcyond per 10 s:
+UI thread +54 (was +569), worker +141..+148 (unchanged), process
++195..+202 (was +638..+780, and +1065..+1412 before the owner-wake fix);
+no TEV_FRAME in any idle record. The UI's +54 adds up: 20 caret-deadline
+polls plus ~36 presents, each a synchronous write to tapestryd. The
+default image: 2520/2520.
+
+**Two misses, both mine.** Quake read 62.5 fps against my 55..61 band,
+and Nora's typing p50 2.45 ms sat 0.05 ms under my 2.5 floor. Both bands
+were written without the record: every earlier mac quake run reads
+62.4-62.5, and pl4's typing p50 is 2.4-3.5 ms. The first was worth
+reading anyway: 62.5 fps is exactly a 16 ms period, and tapestryd's tick
+is `period_ms = 1000 / cur_hz` in integer milliseconds -- its "60 Hz"
+clock ticks at 62.5 Hz (15 Hz idle at 15.15), against TAPESTRY.md's
+"60 Hz default". Quake has always been paced exactly by a clock 4.2%
+fast; a video client trusting 60 Hz would play 4% fast. Enqueued, owned:
+OPEN-BUGS 2026-11-18T11:06Z, its own small tapestryd chunk and audit.
+
+**Landed.** 4363442f4 carries the measured wakes into the status lines
+(HALCYON-INTERACTION-STATUS, ASYNC-SERVICE-LIFECYCLE, ASYNC-SERVICE-STATUS
+AS-4). main 19027ea8d -> 4363442f4 by ff in ~/projects/thylacine-main;
+GitHub verified with ls-remote; Codeberg behind (no credentials).
+OPEN-BUGS 2026-11-17T11:10Z is FIXED: both halves of the idle wakes are
+on main, and what remains (~20 a second) is the caret blink, its presents
+and the seat. The operator's decision in this run: "So we can proceed?"
+-> build vote 144 (answered A the day before).
+
+**Left open, owned:** the 62.5 Hz clock (11:06Z); the slow present and
+weak echo shift (15:10Z; the wake-latency instrument is designed, not
+built); the second Nora session's ~1 s quit (16:58Z); the unexplained
+guest-shape build failure (13:07Z); corona/lat-split 61fe2e14f unlanded.
+
+---
 ## 2026-11-17 (corona, 14:20Z-17:10Z): the owner-wake fix, an outlier that was not its, and a race in the harness's own listener
 
 **The worker's half of the idle wakes had one cause.** halcyond's place
