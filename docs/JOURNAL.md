@@ -22,6 +22,47 @@ needed the operator.
 
 
 ---
+## 2026-11-17 23:36Z to 2026-11-18 00:06Z: Stratum X5 fixed on its own branch (`340f1d2`); a short read that was not a bug
+
+This stretch ran while round 5 (holotype, Opus at max, over `9d8b7b5..cb04005`)
+and the clean `writeback.cfg` TLC run worked in the background. Neither had
+reported by the end of it.
+
+X5: a send of a dataset holding a COLD record over 8 MiB answered
+`STM_ECORRUPT` at `emit_chunk_locked` (send.c:898). The wire caps a CHUNK
+record at `STM_SEND_CHUNK_PLAIN_MAX` (8 MiB, a format constant), and an older
+pool's whole-file migrate did not cap its CDC chunks, so its records reach
+16 MiB. The fix cuts such a record at `send_init`, after the pins, where
+`cap_chunk_boundaries` cuts a capped migrate's chunk (its start + k x 8 MiB).
+Each piece goes as a COLD EXTENT with its own CHUNK and BLAKE3 hash, and the
+chunk plan is remade over the pieces. No format change. The dedupe of the
+pieces is required for correctness, not just for speed: the receiver refuses
+a second CHUNK of one hash, and the same bytes migrated capped make chunks
+equal to the uncapped record's pieces. The second test is built on exactly
+that case.
+
+Red first: both new `test_send_recv` tests answered -200 at the 14.9 MiB
+record on `cb04005`. With the fix, the target reads came back short at the
+record boundary 15622144 with `STM_OK`. That looked like a read defect until
+the source read the same way. The files have no inode (written through the
+legacy seam, and a received file never has one: the stream carries extents
+only, PRODUCTION-PLAN T4.4), and fs.h documents that such an ino answers one
+extent a call. The test now reads on from the count, and the source read stays
+in it as a positive control.
+
+The first hooks-off build failed to configure. My invocation was wrong, not
+the tree: tests need the hooks (CMakeLists.txt:306), and `-Werror` is already
+the default (`STM_WERROR`). Rerun with the tests off, it is clean.
+
+Posture on `340f1d2`'s tree: ctest 84/84, cargo 238, clippy 46, hooks-off
+`-Werror` build clean. Sabotages (`x5w/x5sab.py`): 11 of 11 as wanted. Eight
+are red: the plan's piece dedupe, the copied hashes' index, the cut size, the
+slice offset, the cache key, the wipe at a logout, the release after the
+CHUNKs, and no split at all. Three are masked: two only cost time, and a
+slice check the split keeps in bounds. Bundle `t087w/x5.bundle`. Not landed:
+X5's own review round 1 is running, and it lands after x6.
+
+---
 ## 2026-11-17 21:55Z to 23:32Z: Stratum round 4 committed (`cb04005`); the sabotages found two guards with no witness, and a test race
 
 The sabotage sets came back with four results not as wanted, and each was
