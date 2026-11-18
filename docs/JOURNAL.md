@@ -22,6 +22,61 @@ needed the operator.
 
 
 ---
+## 2026-11-18 09:30Z to 16:50Z: Stratum's virtio-blk error fix (X9) and its review round 1, closed on a scratch branch
+
+Stratum main is still `1f224b0`; nothing in this entry has landed. Branch
+`o1c` in a scratch clone carries `fe6b0e6` (X9) and `380daae` (its review
+round 1 close), bundled in `stratum-private/t087w/o1c.bundle`. Thylacine
+`b3i` gained `e70ec3777`: `tools/run-vm.sh` takes `THYLACINE_POOL_BLKDEBUG`,
+QEMU's blkdebug filter under the pool drive, which every leg below used.
+
+**X9.** The Thylacine virtio-blk driver treated a request the device
+completed with an error status (a bad sector) like a lost interrupt:
+re-init twice, then latch the device dead for the life of stratumd. One
+bad sector ended the filesystem, and O1's device probe (vote 146) always
+found the device latched. `fe6b0e6` makes such a completion that request's
+own failure: the ring advances, no re-init, no latch. Witness on Thylacine
+with one sector failing every read: the fixed driver boots to login; the
+old one latches and stratumd's mount fails (`rc=-5`); a sabotage without
+the ring advance hangs.
+
+**Round 1 found what the fix exposed.** Holotype (Opus at max, same
+family, MODEL start == end): 0 P0, 1 P1, 3 P2, 5 P3. The P1 predates X9 on
+the host backends: each generation's uberblock lives in one ring slot, the
+mount scan skipped a slot whose read failed as if it were torn, mounted the
+generation before, and the mount's claim then overwrote the lost slot. The
+reviewer measured a commit that answered STM_OK reading back as the older
+bytes after one EIO at mount. X9 made it reachable on Thylacine, and turned
+its transient case (healed by the old re-init) into loss. My X9 text was
+also wrong: "a re-submit cannot help a request the device answered" is
+false for a read, and ZFS's `zio_vdev_io_assess` does retry once; my own
+citation cut against me. Lesson: a fix that removes a retry has to ask which
+callers were leaning on it; I checked the latch's callers, not the retry's.
+
+**The close (`380daae`).** The scan now fails closed when the slot of best+1
+or best+2 (the only places a newer commit can be) stays unreadable after two
+re-reads; a ring that reads nothing is EIO, not "fresh". The driver
+re-submits a failed read or write twice on the consistent ring and never
+re-submits a flush on any path. The bootstrap says when it cannot confirm
+its bitmap is the newest, and the mount then requires the reconcile to
+complete (the reviewer had shown a stale bitmap handing out live nodes).
+Host: new tests red first, ctest 84/84, cargo 238, clippy 46, hooks-off
+clean; 12 of 12 sabotages red. Thylacine legs (`stratum-private/o1cw/leg-r1-*.txt`):
+the newest generation's slot failing every read refuses the mount and
+leaves the pool untouched; failing once, the driver's re-submit reads it
+and the newest generation mounts (its slot's bytes unchanged after the
+boot, which a rollback's claim would have overwritten); with the re-submit
+sabotaged, the scan's own re-read still mounts it; every flush failing
+writes one flush line, never re-submitted.
+
+**The price, stated.** With one copy per generation, a ring slot at best+1
+that stays unreadable now refuses every mount, even when it held only an
+old generation. Writing each generation to two or more labels (ZFS writes
+all four) would remove that, but it is a commit protocol change: enqueued
+for the operator (F1c), with F3 (an uncached device-probe read; under
+QEMU's writeback cache the guest cannot bypass the host cache at all).
+Round 2 (the close is dirty) is running.
+
 ## 2026-11-18 07:48Z to 09:25Z: Stratum's bad-sector fix lands on main (`1f224b0`); its review narrows the drop to a bad sector
 
 Stratum main went `36d60c0` -> `1f224b0` (fast-forward, checked with `git
