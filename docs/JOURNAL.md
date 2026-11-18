@@ -22,6 +22,118 @@ needed the operator.
 
 
 ---
+## 2026-11-18 (corona, 11:50Z-18:40Z): the 60 Hz clock that ran 62.5, and the broker the compositor polled 372 times a second
+
+**Found by a missed band.** q-fo1's quake timedemo read 62.5 fps against my
+55..61 prediction. The band was wrong -- every earlier mac run reads 62.4-62.5
+-- but 62.5 is exactly a 16 ms period, and tapestryd's tick was
+`period_ms = 1000 / cur_hz` in integer milliseconds: the "60 Hz" FRAME clock
+TAPESTRY 18.4 promises ran 62.5 (15.15 at the idle rate, 250 at 240). Enqueued
+as OPEN-BUGS 2026-11-18T11:06Z and taken next.
+
+**FC-1** (corona/frame-clock): db94e3b0a moves the schedule into the
+host-tested lib (`frame_clock.rs`): ticks fall due at floor(elapsed x hz / 1 s)
+from the anchor. Round 49 (Opus 5.5 max, same-family, MODEL start == end):
+0 P0, 0 P1, 1 P2, 3 P3, closed in 6e9dc9224. The P2 was mine and in the test:
+the "never late" assertion allowed a whole skipped tick, and two of the
+reviewer's mutants survived the suite. The strict form (exactly one more tick
+due at every wake, none a millisecond earlier, in a walk and a phase sweep)
+kills ten. F3 was worth taking although the old code had it too: the timeout
+came from the step (2) sample, so the pass's own work delayed every tick; it
+now aims at the next unfired tick from a fresh read.
+
+**The first witness failed open.** FC-1 added a 61 fps ceiling to
+ls-gfx-quake. q-fc1's mutant stage restored the old tick exactly (its tapestryd
+hashed the same as main's) and the timedemo read 60.9 -- PASS. A game presents
+once per tick it makes; at 62.5 Hz ~24 of ~993 ticks were missed by frames over
+16 ms (fleet2 had read 60.8 the same way). The fix's own reading was 60.0, so
+the gate could not tell the defect from the fix. Removed (86637bec0).
+
+**The second witness could be fooled by the serial line.** 86637bec0 read the
+compositor's `tick` counter twice, ten seconds apart, in ls-gfx-throttle's
+pinned leg, timed on the host. Round 50 (Opus 5.5, same-family): 0 P0, 0 P1,
+2 P2, 6 P3. Its reviewer drove the leg against a fake serial built from real
+transcript bytes: ~0.2 s of latency asymmetry between the two reads read a
+correct clock at 61.3 and the 62.5 Hz clock at 60.9 -- a false green that the
+harness's retries would offer three times. Closed in 2a91550d5 by timing the
+window in the guest: a test build's ctl renders `clock-ns` and `coalesced`
+beside `tick` in one render, and the rate is (tick + coalesced) over clock-ns.
+The adapted harness ran eleven cases before any VM (60 Hz 59.997 PASS, 62.5
+FAIL, 59.5 FAIL, both latency asymmetries now right, coalescing, a dip, EOF, a
+stale dump, a missing key, byte-at-a-time).
+
+**The gates, each judged against predictions stamped before it ran.** q-fc1
+(6e9dc9224): the timedemo read 60.0 fps (every earlier mac run 62.4-62.5),
+panes and throttle passed, and the default suite 2520/2520; its mutant stage is
+the ceiling finding above. q-fc2 (2a91550d5): the rate leg read 59.949 Hz
+(due=602 over 10.04 s of guest time; the host-timed cross-check 59.93) and
+passed; the old clock read 62.480 Hz and failed; a clock slowed to 57/60 read
+57.074 Hz and failed. So the leg turns red in both directions in the VM. My
+"~60.0 fps" for quake on the fixed clock missed: 58.3, about 27 missed ticks of
+~996 against ~3 in q-fc1 -- a per-run spread nothing measures yet, filed as a
+possible second face of OPEN-BUGS 2026-11-17T15:10Z, not confirmed.
+
+**Why it did not land at once.** The tapestryd row requires the strict idle
+gate (20%) on any idle-throttle change. q-fc2's reading was 15.5% and passed;
+q-fc2b, an ABBA of the old and fixed clocks, read old 29.3 and 21.6, fixed 21.5
+and 23.4, all four failing. The fix does not raise idle CPU (the old clock read
+higher), and tapestryd was throttled to 15 Hz in every boot, so the gate's own
+"unthrottled compositor" message did not apply: something else in the guest
+costs 5-15 points, differently on each boot. Enqueued as OPEN-BUGS
+2026-11-18T13:47Z and hunted before landing.
+
+**The idle floor was the broker, polled.** Host side first (q-ih1, six boots on
+one bake; nothing in the guest changed): all the guest CPU was in the four vCPU
+threads, which sat in WFI 78-90% of the time while the guest wrote GICD_SGIR
+2409-2567 times a second in every boot. q-ih2's GIC trace showed every write
+was SGI 0, the scheduler's resched kick. The event rate held within 3% while
+host CPU ran 18-36%, so the swing is the host's cost per wake (not measured, no
+claim made) and the floor is the storm. A kernel probe (ready_on counted by
+woken thread, waker and outcome; never committed) named it: 95% of the readies
+were a tapestryd <-> lictor 9P ping-pong. A lictor request census (never
+committed) counted it: per second at idle, 30.3 serve passes each asking seat
+state, three input drains and five fence facts, plus the seat coordinator's
+seat-state poll every 10 ms -- ~372 broker calls, each three 9P round trips.
+The strict gate last passed in August (10.3%), before the Lictor split made
+tapestryd a broker client (db88cf71f, 2026-09-21). Votes 147 (an event-driven
+broker: a waitable file per client, one read per reply) and 148 (FC-1 holds
+until the strict leg passes).
+
+**EB-1, the broker that says when to ask** (129d1acd5 on corona/news-broker).
+Lictor serves `/srv/lictor/news`: a read whose offset names SEAT/INPUT/GPU
+parks until one has news. The first design would have used a pollable (QTPOLL)
+file; reading the poll core showed it samples a remote file with a round trip
+on every pass, so a watcher thread parks the read and wakes a local pipe
+instead. The second choice was caught by reading seat.rs before writing the
+rule: Lictor pushes a key pressed at a trusted screen and removes it in the
+same pass, so counting arrivals would have told the compositor when a password
+was typed; news is judged at the end of the pass from what a drain would
+return, and a queue rearms on a take, not a reply. Self-found S1 before any
+run: I had gated all of `warp_service_fences` on news, but its tail runs
+per-pass pumps, and its per-pass invokes were what refreshed the engine state
+`warp_destroy_owed` waits on -- only the takes are gated now, and the engine's
+(state, stalls) is news. Round 51 (Opus on Opus): 0/0/0/4, all closed (no 1 ms
+pace and no queue news in an episode -- a late vindication's time would
+otherwise leak; a dead poll; a spawn-failure leak). q-eb1: ~3 calls/s at idle
+(was ~372), strict idle 8.4% and 9.5% (was 15-36%, all red), quake 60.0 fps,
+throttle 60.04 Hz, dosbox input and the SAK episodes pass. Two gates skipped
+on levers (chords, keys-behind) and are not counted. The fenced half of GPU
+news has no guest witness: it needs virgl, and neither GL host is usable.
+q-eb2 on the commit (52 min of mac): strict idle 7.9% and 9.2%, throttle
+59.94 Hz, quake 60.0 fps, dosbox input, gpu-dead, ls-gfx, chords (run this
+time), graphical-sak, sak-recover and keys-overrun all pass; tools/test.sh
+2520/2520. Each news path was then broken on purpose and its gate went red at
+the expected place: no input readiness -> the DOS program never saw the key; a
+coordinator that never re-asks -> the first episode never ends; a serve loop
+that asks once -> the grant leg times out. The one leg the mac cannot
+run -- the Warp fence half of GPU news, which needs virgl -- went to the
+operator: vote 149, land now with that leg owed (OPEN-BUGS 18:35Z; thyla-gl's
+VM reads "invalid" and the Pi is off-limits). main fast-forwarded 4363442f4 ->
+129d1acd5, GitHub verified; Codeberg refused (no credentials). What is left of
+the idle floor, 8-10%, is the next layer of polling -- Lictor's 100 Hz loop,
+its 4 ms input poll, the kernel's 4 ms backstop -- enqueued unsplit
+(OPEN-BUGS 17:35Z).
+
 ## 2026-11-18 (corona, 09:51Z-11:50Z): vote 144 lands -- FRAME is opt-in per surface
 
 **What it fixes.** tapestryd pushed a TEV_FRAME to every visible surface on
