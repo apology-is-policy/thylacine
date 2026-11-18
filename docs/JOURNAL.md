@@ -22,6 +22,66 @@ needed the operator.
 
 
 ---
+## 2026-11-18 07:48Z to 09:25Z: Stratum's bad-sector fix lands on main (`1f224b0`); its review narrows the drop to a bad sector
+
+Stratum main went `36d60c0` -> `1f224b0` (fast-forward, checked with `git
+ls-remote` at 09:24:52Z): `176ae4a` (O1 per vote 146, plus round 5's F1, F2,
+F4, F5), `991278d` (its review round 1), `1f224b0` (the T0.99 row's hashes).
+Thylacine's Stratum pin is not bumped (vote 32).
+
+**Sabotages first.** `o1sab.py`'s 33 ran in a fresh APFS clone: 31 of 33 as
+wanted on the first pass. The two misses were my sabotage edits, not the
+tests: each left a parameter unused, which `-Werror` refuses, so they never
+built. Fixed (`(void)` the parameter) and rerun, both red. A sabotage that
+fails to build reads like a gap until you read the line; the runner prints
+BUILD FAILED, which is the tell.
+
+**The review found the premise gap.** Holotype round 1 (Opus at max, same
+family, MODEL start == end): 0 P0, 0 P1, 2 P2, 7 P3. Its F1 is the one worth
+remembering. STM_EIO is not a sector's answer in this tree; it is every
+backend's catch-all (posix maps unknown errnos and short reads to it,
+`src/block/posix.c:103,116`; io_uring answers it once its ring is dead; the
+Thylacine backend once it latches). The second read runs straight after the
+first, so a three-read device outage dropped a write into a good record (its
+probe R3). The vote's literal text ("re-read once, then drop") allowed that;
+its premise, a bad sector, did not. The fix follows ZFS's `vdev_probe`: on the
+last pass, an EIO is the record's own only if its device still reads one of
+its four labels' mirror slots; a device that reads none is down, and the run
+stays buffered as before the vote. I did not put it back to the operator: it
+narrows the vote's drop to the vote's own premise, and it errs toward
+keeping data. Measured: the device-down case now keeps the run (commit -5,
+7 faulted reads, then commit 0, the write survives a remount), and the bad
+sector still drops (3 faulted reads per replica).
+
+**Also from the round.** F2: nothing tested the one conjunct that keeps a
+failed commit from answering Rfsync (`server.c` h_fsync's `since > since0`):
+its probe landed as a test. F3: the fs asked for a verdict on readers that
+drop nothing, so a buffered read read a failing replica three times, not
+twice. F6: F1k's MASKED reason ("no removal seam") was false;
+`stm_pool_remove_device` is public, and its probe is now a test. F7: the
+copy mark is stricter than Linux (Linux's fsync clears `AS_EIO`), kept and
+stated. F8: stderr now takes 32 write-error lines a mount, since they go out
+under the fs locks. F9: `176ae4a`'s message said 12 of 17 new tests failed
+first; there were 18 (one was written after the red-first run), and run on
+`36d60c0` now it is red: 13 of 18. My own pass added S1: a full report table
+could evict a report no copy had heard.
+
+**Wrong turn.** The first gate on the fixes ran beside the sabotage pass and
+timed `test_corvus_mount` out at 60 s, with 64 of its 74 tests done, all
+passing. Rather than call that load, I measured: alone it ran 74/74 in
+13.5 s, and the 15-minute load average had been 7.76 on 8 cores. The gate,
+rerun alone, was green: a duration stretched by contention, not a changed
+result. The lesson stands from before: two heavy runs at once buy a rerun.
+
+**Posture.** Gate on `991278d`: ctest 84/84, cargo 238, clippy 46
+(baseline), hooks-off build clean; `o1sab.py` 44 of 44 (43 red, F1j MASKED
+with its reason re-checked by the reviewer). Still open, owned (OPEN-BUGS):
+X9, Thylacine's own block backend latches a whole device dead on one IOERR
+completion, so O1 is NOT fixed on Thylacine yet (next, o1c); F3, the
+promote's lock hold (o1b); X10, a read-only cached open's fsync sends no
+Tfsync.
+
+---
 ## 2026-11-18 07:03Z to 07:46Z: Stratum's bad-sector fix (O1, vote 146) and round 5's P3s, committed on a scratch branch
 
 **What.** One chunk on Stratum main `36d60c0`, split in two. o1a (committed
