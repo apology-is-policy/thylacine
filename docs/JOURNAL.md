@@ -22,6 +22,87 @@ needed the operator.
 
 
 ---
+## 2026-11-18 00:26Z to 07:00Z: Stratum x6 and X5 land on main (`36d60c0`); a bad sector wedges the pool (vote 146)
+
+Stratum main went `d0b043e` -> `cb04005` (x6: T0.94 rounds 1-4, T0.96, X6,
+X7, X8, R1) -> `d19d49f` (X5 and its review round) -> `36d60c0` (the plan
+rows' hashes), each a fast-forward checked with `git ls-remote`. The
+Thylacine pin was not bumped (vote 32: its own ask).
+
+**Round 5 over x6 was clean**: 0 P0, 0 P1, 0 P2, 5 P3 (holotype, Opus at
+max, same family; MODEL start == end). I checked every cited line at
+`cb04005` before accepting it: the two record-bad drop routes with no
+witness (fs.c:2337, sync.c:8084-8085), the reflink check that sees only a
+drop inside its own flush (fs.c:2086-2099), the promote encrypting under
+`s->lock` (sync.c:10809, about 640 ms in one hold on a pool cut into
+2-block holes), the errseq edges (server.c:3721, 1793; fs.c:1934). Its
+F4(b), two Tfsyncs on one fid both answering EIO, is the P3 I had noted at
+22:00Z. All five are queued as one follow-up chunk.
+
+**O1, a bad sector, was real.** The reviewer flagged, without measuring,
+that a permanent device read error under a record keeps its run forever,
+since vote 145 left device EIO pool-wide. I measured it before asking: a
+hooks-only persistent read fault over one 4 KiB record's only replica
+(`stratum-private/o1w/apply-o1-probe.py`, a scratch clone), then a 10-byte
+write into it: commit -5, another file's write and two more commits -5,
+both fsyncs -5, unmount -5, and after a remount the other file's 4 KiB
+write was gone. That is X6 again, for the commonest kind of media error.
+Vote 146 (operator): retry once, then drop and report as vote 145 does;
+device write and flush errors and ENOSPC stay pool-wide. The question
+blocked the turn for about six hours (asked about 00:35Z, answered about
+06:40Z by `date -u` after the answer); the TLC run and the X5 review
+finished in the background meanwhile, and nothing landed in that window.
+
+**The clean `writeback.cfg` run ended with no error**: 859,291,086 states
+generated, 224,683,205 distinct, depth 15, 3 h 07 min, at 00:34:11Z. That
+and round 5 let x6 land (06:41Z). Its all-green evidence on that code: the
+round-5 reviewer's ctest 84/84 on `cb04005` plus probe tests, and the X5
+gate, whose tree contains all of x6.
+
+**X5's review round 1**: 0 P0, 0 P1, 1 P2, 7 P3, and the reviewer's own
+summary was right: the mechanism held and the witnesses were missing.
+Unpinning the long parents left every X5 test green (the P2); a logout
+inside the init still let the split unwrap the home's chunks under the
+pool key (measured: one injected read fired); the parent's wipe and its
+release at the close, the init's failure path and both buffers' growth were
+reached by no test, and one growth regression was a silent 2.5 MB heap
+overflow. All fixed (`d19d49f`): the reviewer's probes became tests, the
+split returns at once on a revoked handle (witness plus a control that
+does read), a hooks-only count of releases whose buffer reads all zero
+before its free, and a fit check after every record. A pre-existing one on
+the way: `stm_blake3_free` freed the hasher unwiped while its comment said
+it held nothing sensitive; it holds the last input bytes and, for a KDF
+hasher, derived words. My own self-audit while the review ran found no
+defect: the split's allocation from an on-disk length is bounded by the
+extent encoding's 24-bit length (extent_index.c:134), which the reviewer
+confirmed independently.
+
+Three wrong turns, each caught by a check:
+- The fix script's rename check aborted after `edit()` had already
+  written four files. I restored them with `git checkout` and reran. The
+  lesson: a script should validate every anchor before it writes any file.
+- The new corvus test went in mid-file: `test_corvus_mount.c` has its
+  `STM_TEST_MAIN` at line 1429 of 4786, so the helpers it calls were not
+  yet declared there, and the build failed. Moved to the file end, in its
+  own script (`apply-x5r1-corvus.py`).
+- Two sabotages (the buffers never growing) read "red none, no summary
+  line". The test binary had died inside the growth test, and the runner
+  counted only FAIL lines. The runner now counts a test that started and
+  never ended as red; rerun, both died in that test again (2 of 2). Set:
+  19 of 19 as wanted, 16 red, 3 masked by design.
+
+X5 gate on the committed code: ctest 84/84, cargo 238, clippy 46
+(baseline), hooks-off -Werror clean; the T0.98 row text came after it.
+The first push of the hash fixup was refused and I did not keep its error
+text (`tail -1` dropped it); the identical retry went through.
+
+"Fixed" for X5 covers a send of an older pool's COLD record over 8 MiB. It
+does not cover a HOT record over 8 MiB, which only a corrupt pool holds;
+the receiver's record cap refuses it.
+
+Open, next: O1's fix (vote 146) and round 5's five P3s, one chunk with its
+own review; then T0.95.
+
 ## 2026-11-17 23:36Z to 2026-11-18 00:06Z: Stratum X5 fixed on its own branch (`340f1d2`); a short read that was not a bug
 
 This stretch ran while round 5 (holotype, Opus at max, over `9d8b7b5..cb04005`)
