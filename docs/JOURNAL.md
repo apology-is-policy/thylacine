@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-11-18 07:03Z to 07:46Z: Stratum's bad-sector fix (O1, vote 146) and round 5's P3s, committed on a scratch branch
+
+**What.** One chunk on Stratum main `36d60c0`, split in two. o1a (committed
+`176ae4a` on branch `o1` of the scratch clone `o1-work`, bundled, not landed):
+the bad-sector fix the operator voted (read once more, then drop) plus round
+5's F1, F2, F4 and F5. o1b, F3 alone, follows: letting the promote encrypt its
+parts outside the sync lock needs RC-3's whole guard set (the parts' write
+generation against the swap's, the key's liveness, a wedge, the record's
+identity), and one caller sits inside truncate's locked compound, so it gets
+its own review.
+
+**The fix.** The three replica loops (COLD fetch, HOT fetch, promote) now go
+over the replicas once per pass; a reader that drops a run on its record's own
+failure passes two. What no replica gives on the second pass is the record's
+own, a sector answering EIO included; other device read errors stay the pool's.
+The drain drops an EIO run marked unwritable. Red first on `36d60c0`: the
+persistent bad sector failed every commit (-5), a one-time EIO failed it too,
+and a one-time garbled read lost the write; with the fix all pass.
+
+**What the gate caught.** Two existing eviction tests asserted an OK unmount
+after a report was evicted unmade: that is exactly F4a's change (the unmount
+now answers EIO for those bytes), so they now expect it. The hooks-off build
+caught two new seams outside the hooks-only region. Two sync_multi tests
+encoded round 4's rule that a replica the device did not answer makes the read
+answer that device error; with the second pass a one-time error clears, so they
+were rewritten around vote 146, and the range fault grew a status argument so
+a device error that may clear (ENOMEM) keeps a witness. An existing 9P test
+Tfsync'd a fid it had only walked; 9P2000.L's Tfsync names an opened fid, and
+F4c now gives a never-opened fid no report, so the test opens its fid.
+
+**Wrong turn.** A background build was launched with a stray `&` inside the
+backgrounded command, so its completion notice came at once while the work ran
+detached; a wait on the log's closing time stamp recovered it. The writeback
+buggy cfgs first "failed" in seconds: no Java on this shell's PATH, not a
+violation; rerun with the Homebrew JDK, all five fire (TLC exit 12).
+
+**Posture.** Gate on `176ae4a`: ctest 84/84, cargo 238, clippy 46 (baseline),
+hooks-off build clean. Owed before landing: the sabotage set (`o1sab.py`, 33)
+and a holotype round. Thylacine's Stratum pin is not bumped (vote 32).
+
 ## 2026-11-18 00:26Z to 07:00Z: Stratum x6 and X5 land on main (`36d60c0`); a bad sector wedges the pool (vote 146)
 
 Stratum main went `d0b043e` -> `cb04005` (x6: T0.94 rounds 1-4, T0.96, X6,
