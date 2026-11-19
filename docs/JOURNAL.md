@@ -22,6 +22,110 @@ needed the operator.
 
 
 ---
+## 2026-11-18/19 (corona, 18:25Z-07:15Z): the idle floor was the emulator refusing to sleep, and our own deadlines feeding it
+
+**The question.** After EB-1 the ci image idled at 8-10% (OPEN-BUGS 17:35Z). I
+expected the split to read like the code: Lictor's 100 Hz serve loop, the 4 ms
+input poll (vote 72), the 4 ms tickless backstop (TI-4e, voted), tapestryd's
+idle clock. One lease, two instruments: the q-ih3 ready_on census extended with
+a per-CPU count of how each idle park ended (ih5.patch: IPI / deadline /
+backstop / periodic), and switch-off stages that each stretch one source to
+100 ms or 1 s, measured by exact qemu cputime over boot OK+12..+32 s (3 boots
+each; the gate's own `ps %cpu` mean is a decayed average and read up to 2.4
+points off the exact figure early in a window). Predictions first
+(ih5/PREDICTIONS.txt, 18:31Z).
+
+**The census missed by twenty times.** Threads were readied ~375 times a second,
+as predicted -- Lictor's intake 180/s, its serve loop 95/s, tapestryd 37/s,
+aurora 30/s. But the idle CPUs left WFI 17,000-23,000 times a second, 96% of
+them before the one-shot they had armed (171,388 and 228,145 per 10 s; I had
+predicted 7-11k, mostly backstop). Something other than our IPIs was ending the
+parks. QEMU is 10.0.2 (Homebrew); its `hvf_wfi` (target/arm/hvf/hvf.c:1857)
+returns without sleeping when the vtimer is due in under 2 ms -- "Measurements
+on M1 show the sweet spot to be ~2ms". Our `sched_idle_park` then reads the
+early return as an IPI wake, re-arms the tick, runs timerwait_tick, sched()s and
+parks again: a full pass per trap through the last 2 ms before every deadline a
+CPU is awake near.
+
+**A hypothesis, so a discriminating test before any claim.** ih6.patch split
+each early exit by the time left to the deadline at the arm (under 2 ms or not)
+and the park's length (under 20 us or not), and counted the IRQs actually
+dispatched per CPU (predictions ih6/PREDICTIONS.txt, written before the run).
+Two boots: 98.4-98.7% of early exits had a deadline under 2 ms away, 99.9% of
+those lasted under 20 us (about 1.1 us in WFI each -- the trap round trip), and
+IRQs were 1.2-1.5% of early exits, SGIs matching the cross-CPU readies. The
+virtual timer IRQ itself was dispatched twice in 10 s: the idle loop's own
+timerwait_tick serves every deadline. Proven, on the version in use; it was a
+q-ih6 patch that first failed to apply because I had copied its "before" side
+from the env tree while q-ih5's backstop stage had that tree patched -- rebuilt
+from `git show`, rechecked every patch, relaunched in the same lease.
+
+**The split** (exact, base 9.40%): backstop 4 -> 100 ms -2.8; intake 4 -> 100 ms
+-1.1; Lictor's idle timeout 10 -> 1000 ms -2.0; all three -7.6, to 1.8% --
+super-additive, because the backstop is what keeps CPUs awake inside
+pre-deadline windows. TI-4e's "the 4 ms backstop costs ~5% HVF idle" was very
+likely this same spin, never identified then.
+
+**Unexplained, owned (OPEN-BUGS 19:50Z).** The ih6 probe build itself idled at
+6.4 / 5.9% against 9.25-9.40% for the base and the ih5 probe, with the same
+deadlines and MORE spin passes (244-301k per 10 s). Host cost does not track the
+pass count. Not judged noise (3 points against a 0.9-point bake span); not
+explained.
+
+**Upstream.** QEMU 11.1.0+ halts the vCPU on WFI and arms a host timer for the
+vtimer deadline (`hvf_wfi_timer_cb`), no 2 ms rule; 10.2.0 keeps the rule;
+11.0.0 halts without arming the wake. Homebrew stable is 11.1.3. **Vote 150**
+(operator): A/B 11.1.3 from a private prefix -- the shared install untouched --
+and bring the upgrade back as a go/no-go with numbers.
+
+**The A/B** (q-qab, predictions qab/PREDICTIONS.txt). The Homebrew bottle,
+relocated to the installed libraries and re-signed with the hypervisor
+entitlement, ran from a private folder behind a PATH wrapper. Its first boot
+died in two seconds: 11.1 puts HVF's GIC in the host kernel (Apple's vGIC, v3
+only) and refuses our GICv2 machine. `-accel hvf,kernel-irqchip=off` gives the
+userspace irqchip back; the wrapper made that one change and every run logged
+which binary it saw. The first 10.0.2 control read 14.1% against last night's
+9.4% on the same image -- the mac was now on battery with WindowServer at 44%
+-- so the band was withdrawn in an addendum before the rerun, and the A/B was
+judged only on boots alternated inside one lease. 10.0.2: 12.8, 14.6, 12.7;
+11.1.3: 5.4, 4.0, 5.2 (-64%). The strict gate read 4.4%; throttle 59.990 Hz,
+quake 60.0 fps, DOSBox input, GPU death, fbcon, the three SAK gates and
+tools/test.sh 2520/2520 all passed. The census: early WFI exits 1.8k per 10 s
+on 11.1.3 against 307k on 10.0.2 in the same lease, and 11.1.3's total park
+wakes landed inside the 7-11k I had first predicted for a WFI that sleeps. The
+10.0.2 control also reproduced the ih6-probe anomaly within one session (7.7%
+against 13.4%). The in-kernel GICv3 arm still asserts `isv` -- the reason the
+fleet runs v2 on HVF.
+
+**Vote 155** (asked as "151": main had taken 151-154 overnight; I numbered
+from my own last entry instead of reading the file's tail -- caught when the
+index read #1-154): stage it. corona/qemu-11 f22b3aac4 makes run-vm.sh pass
+the 11.1 spelling under HVF + GICv2 + QEMU >= 11.1 and nothing else. My first
+placement of the version probe broke test-skip-verdict.py (42/43): its stand-in
+qemu counts any call but `-accel help` as a start, so the refused `-nic`
+extra read as started; the base copy passes 43/43, and the probe now sits just
+before the exec, after every refusal. q-q11 verifies the commit on both
+QEMUs before main: 10.0.2 tools/test.sh 2520/2520 with the old banner,
+11.1.3 (wrapper rewrite off, so run-vm.sh's own spelling) 2520/2520 with the
+new one, ls-gfx-throttle 60.069 / 59.998 Hz. My in-script argv sampler lost
+the D10 leg -- it piped into a grep that block-buffered to the file and was
+killed -- so an unbuffered sampler, started mid-run, carried the rest: 133
+samples of the private binary with the flag, 95 of the shared one with the old
+line, no mismatch. main ff 129d1acd5 -> ee7271715, GitHub verified; Codeberg
+still refuses (behind at a0128885b7e3). aux and main asked on yip (calls
+0333/0334) to merge it; the shared `brew upgrade qemu` waits for them.
+
+**What "fixed" covers.** Nothing in the guest changed. The floor's mechanism is
+named and proven, its parts are measured, and the host fix is verified on a
+private copy; the shared mac still runs 10.0.2 until aux and main carry
+f22b3aac4. Owned and open: the ih6-probe anomaly (OPEN-BUGS 19:50Z), the 10.0.2
+morning-vs-night difference (13.4 against 9.4, host on battery), and the
+guest's periodic wakers (backstop, Lictor's 100 Hz loop, the 4 ms poll), which
+still cost wakes on every host and are the next design votes.
+
+Evidence: work/nov03-mm1/ih5/JUDGEMENT.txt, ih5/, ih6/, qab/;
+memory finding_hvf_wfi_2ms_spin.md.
+
 ## 2026-11-18 (corona, 11:50Z-18:40Z): the 60 Hz clock that ran 62.5, and the broker the compositor polled 372 times a second
 
 **Found by a missed band.** q-fo1's quake timedemo read 62.5 fps against my
