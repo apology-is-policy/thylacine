@@ -64,9 +64,9 @@ it. Stratum main is still `1f224b0`.
   shows no change to the mark's writers; the slow and late lines are capped
   apart, with an uncapped line every 300 s; texts.
 
-Wrong turn, caught by the reviewer: the v32 claim. I had read it off a
-`git log -S` that stopped at the move commit and repeated it in the round-3
-commit message as fact. The lesson is the one in MEMORY's "PROMOTION NEVER
+Wrong turn, caught by the reviewer: the v32 claim. Round 3's report had
+read it off a `git log -S` that stops at the move commit, and I repeated it
+in the round-3 commit message as fact without re-deriving it. The lesson is the one in MEMORY's "PROMOTION NEVER
 ANNOUNCES ITSELF" line: a history search that ends at a move has not
 searched the history. Caught by me: the first draft of the cap test counted
 "still waiting" and matched round 3's slow line text, which contains those
