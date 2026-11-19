@@ -22,6 +22,43 @@ needed the operator.
 
 
 ---
+## 2026-11-19 (corona, 07:15Z-): the late wakes were QEMU's main loop, on both versions
+
+**What stopped the upgrade.** With aux and main asked to carry f22b3aac4 (yip 0333/0334), I re-read my own vote-150
+serials before touching the shared install. The boot-wc banners of private 11.1.3 showed a STARVED tickless park of
+447, 76 and 48 ms in 3 of 19 boots against a 4 ms backstop; 10.0.2's worst was 14 ms in 21. I had judged the A/B on
+verdicts and idle CPU and never read that column. A park that long means a timer wake came ~440 ms late. Enqueued
+(OPEN-BUGS 07:20Z) and told aux, then main, that the upgrade waits; both plan their leases on 10.0.2 meanwhile.
+
+**The suspect, from 11.1.3's source.** `hvf_wfi` halts the vCPU and arms `hvf_wfi_timer_cb` on QEMU_CLOCK_VIRTUAL --
+a timer the MAIN LOOP runs under the BQL; the halted thread waits on halt_cond. So an idle vCPU's wake now rides the
+main loop. A hypothesis, so q-pk measured it (predictions pk/PREDICTIONS.txt first): a guest probe timing every
+tickless park's one-shot lateness (pk.patch, never committed), and a host pinger sending QMP query-status every 5 ms
+(QMP dispatches on the main loop) that also times its own sleep, so a host-wide pause is told apart from QEMU's.
+Nine boots alternated, 07:32-07:56Z.
+
+**What it showed.** Every late wake of 40 ms or more in a pinger boot sat inside a QMP stall of the same length, all
+CPUs late together (14 clusters, 0 misses): 530 ms in K1, 301 and 148 ms in K4 -- and 125, 62, 51 ms in K5 on
+10.0.2. P1 ("10.0.2 never past 12 ms") was refuted: the old 14 ms figure came from a column that counts STARVED parks
+only, and on 10.0.2 a vCPU waking from its pselect still needs the BQL. The pinger was punctual around every stall
+of 50 ms or more, so those are QEMU's own; the 10-25 ms ones came with the pinger late too (the host). All during
+boot; none after boot OK. Whether 11.1.3 makes them worse stays suggestive (6 of 23 vs 1 of 22 boots past 40 ms on
+the starved column, counted from the serials). Typical lateness: 1-2 ms on 10.0.2, 0.5-1 or 2-5 ms on 11.1.3.
+
+**My probe's own fault.** CPU 0's idle loop printed its first table the moment boot_mark_complete armed it -- while
+another CPU was printing the banner, without the console writer role. Two boots shredded "Thylacine boot OK" and read
+as NO BOOT OK; both had booted. The banner is tooling ABI: a diagnostic print must wait for the writer role.
+
+**Re-scoped, not closed.** OPEN-BUGS 08:00Z: QEMU's main loop / BQL goes unresponsive for 50-530 ms during boot on
+both versions, and every vCPU's wake waits it out. q-pk2 (queued behind aux's lease) maps each stall to the serial
+line being written and `sample`s QEMU's threads 40 ms into a stall to see who holds the lock.
+
+**Closed by reading.** OPEN-BUGS 16:58Z (the second Nora session's quit "waits ~1 s"): in lat-b Nora is never put in
+Insert mode, so `leave`'s Esc has no output; `key` settles 1 s before `:wq`, and the burst record's lower-bound rule
+charges the `:` echo to the Esc -- all 20 q-ow3 runs, ~1.08 s, answered 4 of 5. My q-ow3 parse misread it.
+
+Evidence: work/nov03-mm1/pk/JUDGEMENT.txt, pk/; OPEN-BUGS 07:20Z (re-scoped), 08:00Z, 16:58Z (closed).
+
 ## 2026-11-18/19 (corona, 18:25Z-07:15Z): the idle floor was the emulator refusing to sleep, and our own deadlines feeding it
 
 **The question.** After EB-1 the ci image idled at 8-10% (OPEN-BUGS 17:35Z). I
