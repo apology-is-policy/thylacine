@@ -22,6 +22,67 @@ needed the operator.
 
 
 ---
+## 2026-11-19 07:35Z to 10:57Z: Stratum X9's review round 5, closed on the scratch branch (`5ceda2d`), and landed on Stratum main
+
+Round 5 (holotype, Opus 5.5 at max, same family; report
+`stratum-private/o1cw/review-report-o1c-r5.md`) found 0 P0, 0 P1, 0 P2 and
+4 P3 in round 4's close (`0414a14`): the round is clean, so the fixes are
+P3-scoped and no round 6 runs (the scan is reviewed again in vote 151's
+chunk, which moves uberblocks to all four labels anyway).
+
+- **F1, one silent wrong read still rolled back a durable final.** Round 4
+  re-read a successor slot only when it came back non-zero and did not
+  decode. An all-zero read (a lost mapping) settled it blank, and a
+  misdirected read (another slot's valid uberblock) settled it valid, "the
+  ring came round", an inference the code never checked. My own self-audit
+  during the round had found the zero half (SA-1); the reviewer found the
+  misdirected half and measured both (probes Z and M: mount 42 over a
+  durable 43). Now a decode counts only in its generation's ring slot (every
+  writer puts gen at ring(gen): the claim, the reservation, the final), and a
+  successor settles blank only after two zero reads, torn after two wrong
+  ones. A device holding only misplaced uberblocks answers STM_ECORRUPT,
+  because STM_ENOENT is the fresh device's answer and invites a format: the
+  placement check would otherwise have created that hazard.
+- **F2, a green control that was green for the wrong reason.** The fake
+  raised a configuration change as status 0x2; QEMU raises 0x3. At 0x3, round
+  3's driver fails a flush (`fsync -5`, a re-init): round 4's commit called
+  that test a green control on round 3's driver only because the fake
+  differed from QEMU. This is MEMORY's "a mock is the upstream neighbour":
+  I wrote the fake from QEMU's order of completion and checked that, but not
+  the value of the one interrupt I took from the spec instead.
+- **F3, F4:** four ways a request ends got tests (NEEDS_RESET with a lost
+  edge, the spurious cap, a failed wait, a ring moved by two); texts.
+- **O1 (outside the diff):** a successor of a newer version counts as
+  wrong, so a downgrade mount would roll back once v34 exists. Enqueued as a
+  prerequisite of vote 151 (the v34 bump).
+
+Caught by me: three test fixtures placed generations off their ring slots
+(they would have gone red for the wrong reason under the placement check);
+the first draft of the new scan test could not tell "zero plus garbled
+settles torn" from "settles blank" (both mount 42 when best+2 is blank), so
+a sabotage of that line would have survived; cases with best+2 unreadable
+make the difference visible. The cost text said one extra read a mount; the
+strict rule pays two.
+
+Corona's QEMU upgrade (yip call 0333, vote 155): main's `f22b3aac4` was
+cherry-picked onto the o1c leg tree (`2c11b15fe`) and onto b3i
+(`3ef7e8b7d`), not merged: main is 1313 commits past b3i's base, several
+UNBUILT, and that merge needs its own gates.
+
+Evidence: red-first `o1cw/r5-red.txt` (on 0414a14's mount.c both new scan
+tests red but their two controls; on 6a6b7d4's driver the 0x3 leg and the
+storm cap red); `r5sab.py` 48 of 48 (restored green: test_sb 30, test_sync
+44, test_fs 291, test_bootstrap 36, test_sync_multi 54,
+test_bdev_thylacine 12; byte-identical); gate on a fresh clone: ctest
+85/85, cargo 238, clippy 46, hooks-off 0 warnings; Thylacine legs
+`leg-r5-*.txt` (4, QEMU 10.0.2), each as in round 4. Mac lease
+10:37-10:54Z, released. Then o1c landed ff on Stratum main, `1f224b0` ->
+`5ceda2d` (6 commits: X9 `fe6b0e6` and the five closes; ls-remote
+verified), and the leg worktree was removed (branch `o1c-verify` kept:
+deleting it needs the operator). Thylacine still pins the Stratum before
+X9: the pin bump is its own ask (vote 32).
+
+---
 ## 2026-11-18 20:25Z to 2026-11-19 06:50Z: Stratum X9's review round 4, closed on the scratch branch (`0414a14`)
 
 Round 4 (holotype, Opus 5.5 at max, same family; report
