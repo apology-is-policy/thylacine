@@ -22,6 +22,45 @@ needed the operator.
 
 
 ---
+## 2026-11-19 20:37Z to 21:45Z: Thylacine's Stratum pin moved f3fbf37 -> 5ceda2d (vote 156)
+
+The operator chose (vote 156, 20:37Z) to bump the pin after a narrow gate,
+not to hold it until votes 151-154 nor to bump first and gate after. Every
+Thylacine bake builds Stratum from the shared checkout `~/projects/stratum`
+(`tools/stratum-src.sh`), so the pin IS that checkout's HEAD: it sat at
+`f3fbf37`, 41 commits behind Stratum main (T0.87-T0.98, O1, X9/o1c).
+
+**The gate** (vote 126's narrow set) ran in a fresh worktree at main
+`ee7271715` with an APFS-cloned build dir, `STRATUM_SRC` pointing at a
+Stratum checkout of `5ceda2d`, exported for every leg (test.sh's own
+production guard builds too). Mac lease 21:14Z to 21:41Z; script
+`stratum-private/o1cw/pin-gate.sh`, results `o1cw/pin/`:
+- default bake (21:15:42Z to 21:23:44Z); test.sh: `tests: 2520/2520 PASS`;
+  cross-reboot PASS;
+- the CI image's bake; ls-ci (47 steps), dev-accounts (23),
+  ls-bghome-stall (15), srv-connect-gate (27): all PASS, 0 failed steps;
+- the baked stratumd is 5ceda2d's by content: o1c's new line "irq-late
+  (completion found on a timed-out wait)" is in both images' stratumd and
+  ramfs.cpio (absent from f3fbf37's source), and the stratumd build dir
+  was configured from the 5ceda2d checkout;
+- everything booted under HVF (`accel=hvf ... gic=v2`; the timings table
+  names hvf) on the shared QEMU 11.1.3 corona installed at 20:43Z (vote
+  158), so this was also the first check of main's `f22b3aac4` run-vm.sh
+  line on the shared install.
+
+The four interactive legs took 90 s each to the second, which looked like
+a gate that never ran. Read before believing: each scenario's own row says
+82-84 s with its PASS line, the step records count 47/23/15/27 with no
+failure, and boot dominates every one of them.
+
+**The move.** Corona (holding the mac next) was compiling stratumd in a CI
+bake when I asked, and a move mid-compile could have built a mix of two
+trees; it said clear at 21:44:34Z (yip 0341), and aux's queued lease waits
+for the move (0342). `git -C ~/projects/stratum pull --ff-only` at
+21:45:22Z: HEAD `5ceda2d`, tree clean. Peers merge nothing; their next bake
+reconfigures stratumd cold. Both gate worktrees removed.
+
+---
 ## 2026-11-19 07:35Z to 10:57Z: Stratum X9's review round 5, closed on the scratch branch (`5ceda2d`), and landed on Stratum main
 
 Round 5 (holotype, Opus 5.5 at max, same family; report
