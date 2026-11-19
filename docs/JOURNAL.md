@@ -22,6 +22,63 @@ needed the operator.
 
 
 ---
+## 2026-11-18 20:25Z to 2026-11-19 06:50Z: Stratum X9's review round 4, closed on the scratch branch (`0414a14`)
+
+Round 4 (holotype, Opus 5.5 at max, same family; report
+`stratum-private/o1cw/review-report-o1c-r4.md`, written 20:57Z) found 0 P0,
+0 P1, 1 P2 and 4 P3 in round 3's close (`6a6b7d4`). Between the report and
+the fixes the operator answered the four queued questions (recorded as votes
+151-154: F1c writes each uberblock to all 4 labels, an opt-in rewind mount
+with a dry run, the multi-device quorum spec first, an uncached probe read;
+corona had taken 150 while they were open), and the session compacted. The
+close is dirty again (the wait loop restructured), so round 5 is running on
+it. Stratum main is still `1f224b0`.
+
+- **F1 [P2], a bug my round-3 fix introduced.** Round 3's wait broke on the
+  used-buffer bit and looked at the used ring only on a timeout. QEMU
+  publishes `used.idx` before it sets that bit, so a completion that lands
+  between the driver's status read and its ring read on a timed-out wait
+  completes as late and leaves its bit, and the kernel's count of its edge,
+  for the next request. That request's first wake sees the stale bit and an
+  unmoved ring, takes arm 3, re-inits, and a flush answers `flush-lost`: the
+  commit wedges. The reviewer showed it with a host harness compiling the
+  driver against a scripted device. The wait now has Linux's shape
+  (`vring_interrupt` tests the used ring, not the bit): every wake asks the
+  ring first, then NEEDS_RESET, then waits on or counts a spurious wake.
+- **The driver has host tests now.** I turned the reviewer's harness into
+  `tests/test_bdev_thylacine.c` behind a two-`#ifndef` seam
+  (`THYLA_BDEV_FAKE_DEVICE`): 8 tests, 5 red on round 3's driver as
+  predicted, 3 green controls. It also made the driver sabotageable on the
+  host: D1-D7 in `r4sab.py`, where every earlier round could only test the
+  driver by booting Thylacine.
+- **F1 on real QEMU too.** A leg-only "stale" driver forces F1's state
+  (until the first flush, a write leaves its bit unacked and the next wait
+  answers a stale count of 1). On round 3's driver: `io-fail` and
+  `flush-lost`, `arm=used-idx`, the mount fails `rc=-5`. On round 4's: login,
+  no line.
+- **F2-F5 [P3]:** a slot with one device error and one silent garble is torn
+  only after two garbled reads (both orders had rolled back a durable final);
+  the mark is trusted on v32 too, because my round-3 reason for the v33 gate
+  ("v32 was written by code not in this tree") was false: `b083632` moved
+  `v2/` to the root, and `git log -G` over the v32 era (`7e67ded..4dd19bd`)
+  shows no change to the mark's writers; the slow and late lines are capped
+  apart, with an uncapped line every 300 s; texts.
+
+Wrong turn, caught by the reviewer: the v32 claim. I had read it off a
+`git log -S` that stopped at the move commit and repeated it in the round-3
+commit message as fact. The lesson is the one in MEMORY's "PROMOTION NEVER
+ANNOUNCES ITSELF" line: a history search that ends at a move has not
+searched the history. Caught by me: the first draft of the cap test counted
+"still waiting" and matched round 3's slow line text, which contains those
+words; the red run's count (32 against 2) showed it.
+
+Evidence: red-first `o1cw/r4-red.txt`; `r4sab.py` 37 of 37 (restored green:
+test_sb 28, test_sync 44, test_fs 291, test_bootstrap 36, test_sync_multi
+54, test_bdev_thylacine 8; byte-identical); gate on a fresh clone: ctest
+85/85, cargo 238, clippy 46, hooks-off 0 warnings; Thylacine legs
+`leg-r4-*.txt` (13), all as designed. Mac lease 06:17-06:47Z, released.
+
+---
 ## 2026-11-18 18:48Z to 20:25Z: Stratum X9's review round 3, closed on the scratch branch (`6a6b7d4`)
 
 Round 3 (holotype, Opus 5.5 at max, same family; report
