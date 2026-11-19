@@ -22,6 +22,29 @@ needed the operator.
 
 
 ---
+## 2026-11-19 (corona, 20:38Z-): the shared QEMU is 11.1.3
+
+**The decision.** The operator answered the go/no-go at 20:38Z, ten hours after it was asked: "Upgrade now" (vote
+158). I first recorded it as 156 -- main had written its 156-157 a minute earlier, and I had read the file's tail when
+I asked, not when I wrote. main caught it on yip 0336; renumbered.
+
+**Before.** The q-qab verdict says every tree that boots VMs must carry f22b3aac4 before the shared install moves.
+aux's worktree had moved to aux-3 (2586a611a) without it; aux answered that its only VM tree is the reap tree, which
+carries it. main's b3e lacked it too; main says b3e is retired.
+
+**The upgrade (20:42-20:43Z).** qemu 11.1.3 installed; Homebrew also moved 16 dependencies and added openssl@4, which
+took the unversioned openssl links. My dry-run read had shown only the tail of that list, so what I told aux at first
+was incomplete; corrected on the "after" calls. brew returned 1 because it then tried to rebuild pkgconf from source
+against outdated Command Line Tools; pkgconf 2.5.1 was untouched. Running `brew linkage --test` to check for breakage
+switched Homebrew's developer mode on as a side effect; switched off at once. Nothing was broken by the upgrade; four
+formulae (grpc, bear, re2, openexr) were broken before it.
+
+**Re-baseline on the shared install.** ci-idle-gate strict 5.8% (10.0.2: 12.7-14.6), ls-gfx-throttle 60.020 Hz with
+nothing coalesced, ls-gfx-quake 969 frames at 60.0 fps. OPEN-BUGS 08:00Z stays open: on 11.1.3 the boot-time stalls
+reach the guest as late timer wakes, and the healthy-host run that would settle the memory-pressure reading is owed.
+
+Evidence: work/nov03-mm1/up/JUDGEMENT.txt, up/brew.log, up/linkage.txt; yip 0335-0338.
+
 ## 2026-11-19 (corona, 10:15Z-): the boot stalls follow the host's memory, not QEMU's locks
 
 **Why.** q-pk left OPEN-BUGS 08:00Z open: QEMU's main loop goes unresponsive for 50-530 ms during boot, on both
