@@ -22,6 +22,40 @@ needed the operator.
 
 
 ---
+## 2026-11-19 (corona, 10:15Z-): the boot stalls follow the host's memory, not QEMU's locks
+
+**Why.** q-pk left OPEN-BUGS 08:00Z open: QEMU's main loop goes unresponsive for 50-530 ms during boot, on both
+10.0.2 and 11.1.3. q-pk2 (10:18-10:37Z, 10 plain-ci boots alternating the two) was built to say who holds it: the QMP
+pinger now logs the serial file's size, and `sample`s QEMU's threads when a reply is 40 ms overdue.
+
+**The leading guess died.** I predicted one vCPU making back-to-back exits (console output) and starving the main
+loop of the first-fit BQL. Seven call graphs said no: the main loop sat in select, BQL waits were 1-6% of samples, no
+vCPU was in an MMIO handler, nothing was busy. A mutex test (pk/mtx-fair.c) found 4-25 ms worst waits under every
+policy alike, nothing like the stalls. Stall starts fell at unrelated phases.
+
+**What fit instead.** The boots were slow and the samples looked idle, so I checked the host: 8 GB of RAM, swap at
+3.1-3.4 of 4 GB, under 0.2 GB unused, load15 11.6-18.6, QEMU resident at 16-124 MB of a ~760 MB footprint -- and the
+largest user a 2.36 GB Python job of another project, outside the yip leases. A sampler added mid-run (pk/memsamp.py:
+free pages, faults, (de)compressions, swap-ins, QEMU rss every ~12 ms, aligned to the pinger by serial size) caught
+three stalls: B5's 212 ms one began as free pages hit the floor (~890) and ended as they recovered, with ~4,600
+swap-ins across it; B8's 64 ms one had the boot's p97 fault rate and QEMU's rss jumping 16->55 MB inside it; B10's
+483 ms one overlapped the boot's highest decompression window (free not low). The three boots with stalls were the
+three with the most swap-ins (88.6k, 66.9k, 24.9k against 17-21k), in the order of their stall sizes.
+
+**What it does not prove.** No page-fault wait was observed -- `sample` reads a thread blocked in a fault as the
+syscall it just left -- and memory peaks without stalls exist. So: strongly implicated, not proven. The decisive test
+is the same run on a healthy host; a deliberate memory hog would decide it too, but would push a nearly-full shared
+swap, so it was not run.
+
+**Version.** Main-loop stalls hit both QEMUs (pinger boots: 11.1.3 4 of 10, 10.0.2 4 of 7). What differs is the
+guest: 11.1.3 wakes a halted vCPU from a main-loop timer, so a main-loop stall becomes a late timer wake on every
+halted CPU (B1/B3: 346/386 ms); 10.0.2's vCPU wakes in its own pselect (B10: a 483 ms stall, guest max 17 ms).
+
+**Coordination.** main merged f22b3aac4's run-vm.sh change into o1c-verify and b3i (yip 0333, "IN"); the shared
+upgrade still waits for the operator's go/no-go.
+
+Evidence: work/nov03-mm1/pk2/JUDGEMENT.txt, PREDICTIONS.txt, memsamp2.txt; OPEN-BUGS 08:00Z addendum 10:40Z.
+
 ## 2026-11-19 (corona, 07:15Z-): the late wakes were QEMU's main loop, on both versions
 
 **What stopped the upgrade.** With aux and main asked to carry f22b3aac4 (yip 0333/0334), I re-read my own vote-150
