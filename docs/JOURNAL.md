@@ -22,6 +22,57 @@ needed the operator.
 
 
 ---
+## 2026-11-19 21:48Z to 23:50Z: Stratum o1b (the promote writes with s->lock free), review rounds 1 and 2
+
+**What o1b is.** x6 review round 5 F3: the COLD->HOT promote ran its chunk read,
+decrypt, encrypt and every replica write (up to 32 MiB) under `s->lock`, so one
+promote stalled every other sync op. o1b gives `sync_promote_ino` the write
+path's RC-3 shape: decide under the lock, read and write unlocked, publish under
+the lock. Uncommitted in `stratum-private/o1b-work` (branch `o1b` on Stratum
+`5ceda2d`); nothing landed yet.
+
+**Round 1 (holotype, Opus 5.5 same-family): 0 P0 / 0 P1 / 0 P2 / 7 P3.** Three
+of the seven were real gaps in my reasoning, each checked at the cited lines
+before fixing:
+- My epilogue re-found the record and then swapped, believing every extent
+  mutator holds `s->lock`. `stm_extent_shift_range_keys` (COLLAPSE/INSERT_RANGE)
+  holds only the index lock, so a same-length COLD record could be shifted into
+  the slot between the find and the swap and take the promoted bytes. The fix
+  moves the identity check into both swap primitives, under the index lock
+  (`stm_extent_same_record`, `STM_ESTALE`). The hole was older than o1b and
+  wider before it.
+- My self-audit said no fs commit can land inside a fs-mediated promote. The
+  CF-4 C reclaim commits twice under fs->global SH; a crash after its commit
+  leaks the promote's reserved blocks for good. Fixed with a txn read span
+  around the fs promote calls; the same class for ordinary RC-3 drain writes
+  is older and enqueued (OPEN-BUGS 2026-11-19T23:00Z (a)).
+- The cold read used device pointers after the hold that resolved them; it
+  now reads under the pool's shared lock.
+A commit in the window also left records stamped with an older gen (a snapshot
+in between would dead-list a block it never held): the promote now rolls back
+and goes again in the new gen. The lock-free property itself had no witness
+that could fail on it (my probe sat after the writes): a block-layer I/O
+observer now checks every chunk read and piece write, with the fully locked
+promote as its control.
+
+**Measured (round 1's close).** o1b tests 10/10; on `5ceda2d` the lock-free
+test reads 8 of 8 device ops under `s->lock` and the failed-read test answers
+EIO (red first); gate ctest 85/85, cargo 238, clippy 46, hooks-off 0; 19 of 19
+sabotages red as wanted. Two of my own mistakes along the way: the red-first
+run first hung, because the test hook called `stm_sync_current_gen`, which
+takes `s->lock`, inside the old locked body; and the rewritten sabotage
+runner's first run refused itself, its per-test control reading every pass as
+a dead run (its regex did not allow the harness's "(N ms)" suffix). The
+control I added on the reviewer's advice caught its own checker.
+
+**Round 2: 0 / 0 / 0 / 6 P3.** The round-1 fixes held. The finding that matters:
+the drain's covering promote (`stm_sync_promote_cold_at`) runs under fs->global
+SH and the inode pin, not EX as my design assumed. Its whole-record hold is in
+F3's own scope, so it becomes sub-chunk o1b2, next after o1b lands. The rest:
+witnesses for two rollbacks and the pool lock, a whole-file txn span to step,
+texts. Dispositions are decided (memory `design_x6r5_o1_chunk.md`); the fixes,
+another lease and a small round 3 follow.
+
 ## 2026-11-19 20:37Z to 21:45Z: Thylacine's Stratum pin moved f3fbf37 -> 5ceda2d (vote 156)
 
 The operator chose (vote 156, 20:37Z) to bump the pin after a narrow gate,
