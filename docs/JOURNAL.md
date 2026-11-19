@@ -22,6 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-11-19 (corona, 20:58Z-22:00Z): the boot stalls follow the host, and the mechanism stays inside macOS
+
+**Why.** After the upgrade, OPEN-BUGS 08:00Z still read "memory strongly implicated, not proven" -- and `sample` could
+not see a thread blocked in a page fault. I wanted to SEE QEMU's threads inside a stall.
+
+**The instrument.** pk/pk-thr.py reads every QEMU thread's run state and cpu time through proc_pidinfo every ~6 ms. A
+positive control first: a thread doing uncached preads showed state 4 (uninterruptible) with system time growing,
+so a swap-in wait would be visible. What it cannot do: a user page-fault wait is abort-safe and reads as state 3,
+the same as an idle select.
+
+**q-pk3 (8 boots, 21:00-21:14Z, a lighter host).** One stall boot. Its first stall (85 ms, during the guest's
+heap-probe churn, host compressions and faults at p99): no QEMU thread got cpu for ~60 ms while a vCPU was runnable.
+Its second (127 ms) and the ~520 ms after it: both of my samplers -- the two processes that call into QEMU's task --
+stopped, while the QMP pinger, which only talks to QEMU's socket, kept getting replies. Something held QEMU's task
+while its main loop ran, or a host-wide cause the pinger escaped.
+
+**q-pk4 (10 boots, 21:42-21:58Z) to split those.** Every sampler call timed, plus a control sampler that never
+touches QEMU. Nothing to split: zero stalls, guest max 6-20 ms, the control sampler's worst gap 21 ms in 125k ticks,
+and every slow call was the samplers' own pgrep spawn.
+
+**The count.** Pinger boots on the heavy morning host (swap nearly full, load15 11-18, a foreign 2.36 GB job): 8 of 17
+stalled, on both QEMUs. On the lighter evening host: 1 of 18. Fisher one-sided p 0.0065. Memory pressure and CPU load
+moved together between the halves, so this does not say which host variable it is.
+
+**Closed, with its residual named.** OPEN-BUGS 08:00Z: host-conditional, not a Thylacine or QEMU defect -- by the
+count, by both versions showing it, by the stalls landing at unrelated guest phases, by QEMU's threads being idle or
+held off-cpu inside them, and by no test failing in 35 boots. What held QEMU's threads inside macOS is unnamed; it
+needs root (spindump, fs_usage) during a stall. The working rule: a timing gate whose window covers boot gets free
+memory, swap-ins and load recorded beside it.
+
+**Coordination.** main's Stratum pin-bump gate went green on the shared 11.1.3 (the first check of main's picked
+run-vm.sh line); it moved ~/projects/stratum to 5ceda2d at 21:45:22Z after my "clear" (q-pk4's bake had finished).
+
+Evidence: work/nov03-mm1/pk3/, pk4/ (JUDGEMENT.txt, PREDICTIONS.txt, thr.txt, mem.txt, ctl.txt); pk/pk-thr.py,
+pk/pk-ctl.py, pk/pk3-judge.py; OPEN-BUGS 08:00Z (closed 22:00Z).
+
 ## 2026-11-19 (corona, 20:38Z-): the shared QEMU is 11.1.3
 
 **The decision.** The operator answered the go/no-go at 20:38Z, ten hours after it was asked: "Upgrade now" (vote
