@@ -16,7 +16,7 @@
 //        responder loop reads framed Tmsgs from rx, builds Rmsgs,
 //        writes them to tx. Loop exits on rx EOF (when the probe
 //        closes its tx_fd).
-//     3. rfork(RFPROC, probe_exec_thunk, &args) — userspace probe
+//     3. rfork(RFPROC, probe_exec_thunk, args) — userspace probe
 //        Proc. The thunk INSTALLS c2s_wr as KOBJ_SPOOR fd 0 and
 //        s2c_rd as fd 1 in the probe's handle table BEFORE
 //        exec_setup → the probe's main() finds the transport fds
@@ -375,6 +375,8 @@ void test_attach_probe_round_trip(void) {
 
     int rc = test_probe_stage("bin/attach-probe", &staged, &size);
     if (rc != 0) return;
+    struct attach_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /attach-probe size=");
     uart_putdec((u64)size);
@@ -428,14 +430,14 @@ void test_attach_probe_round_trip(void) {
 
     // 3. rfork the probe Proc + exec. Handle_alloc inside the thunk
     //    consumes the c2s_wr / s2c_rd refs.
-    struct attach_probe_exec_args args = {
+    *args = (struct attach_probe_exec_args){
         .blob         = staged,
         .size         = size,
         .tx_for_probe = c2s_wr,
         .rx_for_probe = s2c_rd,
     };
 
-    int pid = rfork(RFPROC, attach_probe_exec_thunk, &args);
+    int pid = rfork(RFPROC, attach_probe_exec_thunk, args);
     TEST_ASSERT(pid > 0, "rfork failed for /attach-probe");
 
     int status = -42;

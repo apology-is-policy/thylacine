@@ -104,11 +104,12 @@ int test_probe_lookup(const char *path, const void **blob, size_t *size);
 // child only, never to a kernel thread that can outlive the test. NULL, with the
 // test failed, when the heap refuses or the test already holds
 // TEST_SCRATCH_MAX.
-#define TEST_SCRATCH_MAX 4u
+#define TEST_SCRATCH_MAX 8u
 void *test_scratch(size_t n);
 
 // test_probe_lookup, then a copy into test scratch: a ramfs file's bytes are
-// only 4-byte aligned, and the ELF loader wants more.
+// only 4-byte aligned, and the ELF loader wants more. -1 as test_probe_lookup;
+// -2 when the binary is present but could not be staged (the test is failed).
 int test_probe_stage(const char *path, const void **blob, size_t *size);
 
 // What a test needs from the machine, named by the bootargs word the launcher

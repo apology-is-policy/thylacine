@@ -57,16 +57,18 @@ void test_pipe_probe_round_trip(void) {
 
     int rc = test_probe_stage("bin/pipe-probe", &staged, &size);
     if (rc != 0) return;
+    struct pipe_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /pipe-probe size=");
     uart_putdec((u64)size);
     uart_puts(" bytes → rfork + exec\n");
 
-    struct pipe_probe_exec_args args = {
+    *args = (struct pipe_probe_exec_args){
         .blob = staged, .size = size
     };
 
-    int pid = rfork(RFPROC, pipe_probe_exec_thunk, &args);
+    int pid = rfork(RFPROC, pipe_probe_exec_thunk, args);
     TEST_ASSERT(pid > 0, "rfork failed for /pipe-probe");
 
     int status = -42;

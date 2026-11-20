@@ -152,6 +152,10 @@ void test_stratumd_stub_round_trip(void) {
     if (rc != 0) return;
     rc = test_probe_stage("bin/attach-probe", &client_blob, &client_size);
     if (rc != 0) return;
+    struct stub_exec_args *stub_args = test_scratch(sizeof *stub_args);   // the child reads it after rfork returns
+    if (!stub_args) return;
+    struct stub_exec_args *client_args = test_scratch(sizeof *client_args);   // the child reads it after rfork returns
+    if (!client_args) return;
 
     uart_puts("    /stratumd-stub size=");
     uart_putdec((u64)stub_size);
@@ -171,24 +175,24 @@ void test_stratumd_stub_round_trip(void) {
     // required (the c2s ring buffers up to PIPE_BUF_SIZE) but feels
     // closer to production sequencing where the server is ready before
     // the client connects.
-    struct stub_exec_args stub_args = {
+    *stub_args = (struct stub_exec_args){
         .blob       = stub_blob,
         .size       = stub_size,
         .fd0_spoor  = c2s_rd,
         .fd1_spoor  = s2c_wr,
         .diag_label = "stratumd-stub",
     };
-    int stub_pid = rfork(RFPROC, stub_exec_thunk, &stub_args);
+    int stub_pid = rfork(RFPROC, stub_exec_thunk, stub_args);
     TEST_ASSERT(stub_pid > 0, "rfork for /stratumd-stub failed");
 
-    struct stub_exec_args client_args = {
+    *client_args = (struct stub_exec_args){
         .blob       = client_blob,
         .size       = client_size,
         .fd0_spoor  = c2s_wr,
         .fd1_spoor  = s2c_rd,
         .diag_label = "attach-probe",
     };
-    int client_pid = rfork(RFPROC, stub_exec_thunk, &client_args);
+    int client_pid = rfork(RFPROC, stub_exec_thunk, client_args);
     TEST_ASSERT(client_pid > 0, "rfork for /attach-probe failed");
 
     // Reap both children. wait_pid returns whichever zombie is ready
@@ -250,6 +254,10 @@ void test_stratumd_stub_fs_round_trip(void) {
     if (rc != 0) return;
     rc = test_probe_stage("bin/stub-fs-probe", &client_blob, &probe_size);
     if (rc != 0) return;
+    struct stub_exec_args *stub_args = test_scratch(sizeof *stub_args);   // the child reads it after rfork returns
+    if (!stub_args) return;
+    struct stub_exec_args *probe_args = test_scratch(sizeof *probe_args);   // the child reads it after rfork returns
+    if (!probe_args) return;
 
     uart_puts("    /stratumd-stub size=");
     uart_putdec((u64)stub_size);
@@ -264,24 +272,24 @@ void test_stratumd_stub_fs_round_trip(void) {
     TEST_EXPECT_EQ(pipe_create(&s2c_rd, &s2c_wr), 0,
         "pipe_create s2c (stub → probe)");
 
-    struct stub_exec_args stub_args = {
+    *stub_args = (struct stub_exec_args){
         .blob       = stub_blob,
         .size       = stub_size,
         .fd0_spoor  = c2s_rd,
         .fd1_spoor  = s2c_wr,
         .diag_label = "stratumd-stub",
     };
-    int stub_pid = rfork(RFPROC, stub_exec_thunk, &stub_args);
+    int stub_pid = rfork(RFPROC, stub_exec_thunk, stub_args);
     TEST_ASSERT(stub_pid > 0, "rfork for /stratumd-stub failed");
 
-    struct stub_exec_args probe_args = {
+    *probe_args = (struct stub_exec_args){
         .blob       = client_blob,
         .size       = probe_size,
         .fd0_spoor  = c2s_wr,
         .fd1_spoor  = s2c_rd,
         .diag_label = "stub-fs-probe",
     };
-    int probe_pid = rfork(RFPROC, stub_exec_thunk, &probe_args);
+    int probe_pid = rfork(RFPROC, stub_exec_thunk, probe_args);
     TEST_ASSERT(probe_pid > 0, "rfork for /stub-fs-probe failed");
 
     int first_pid = -1,  first_status  = -42;
@@ -331,6 +339,10 @@ void test_stratumd_stub_walk_round_trip(void) {
     if (rc != 0) return;
     rc = test_probe_stage("bin/stub-walk-probe", &client_blob, &probe_size);
     if (rc != 0) return;
+    struct stub_exec_args *stub_args = test_scratch(sizeof *stub_args);   // the child reads it after rfork returns
+    if (!stub_args) return;
+    struct stub_exec_args *probe_args = test_scratch(sizeof *probe_args);   // the child reads it after rfork returns
+    if (!probe_args) return;
 
     uart_puts("    /stratumd-stub size=");
     uart_putdec((u64)stub_size);
@@ -345,24 +357,24 @@ void test_stratumd_stub_walk_round_trip(void) {
     TEST_EXPECT_EQ(pipe_create(&s2c_rd, &s2c_wr), 0,
         "pipe_create s2c (stub → probe)");
 
-    struct stub_exec_args stub_args = {
+    *stub_args = (struct stub_exec_args){
         .blob       = stub_blob,
         .size       = stub_size,
         .fd0_spoor  = c2s_rd,
         .fd1_spoor  = s2c_wr,
         .diag_label = "stratumd-stub",
     };
-    int stub_pid = rfork(RFPROC, stub_exec_thunk, &stub_args);
+    int stub_pid = rfork(RFPROC, stub_exec_thunk, stub_args);
     TEST_ASSERT(stub_pid > 0, "rfork for /stratumd-stub failed");
 
-    struct stub_exec_args probe_args = {
+    *probe_args = (struct stub_exec_args){
         .blob       = client_blob,
         .size       = probe_size,
         .fd0_spoor  = c2s_wr,
         .fd1_spoor  = s2c_rd,
         .diag_label = "stub-walk-probe",
     };
-    int probe_pid = rfork(RFPROC, stub_exec_thunk, &probe_args);
+    int probe_pid = rfork(RFPROC, stub_exec_thunk, probe_args);
     TEST_ASSERT(probe_pid > 0, "rfork for /stub-walk-probe failed");
 
     int first_pid = -1,  first_status  = -42;

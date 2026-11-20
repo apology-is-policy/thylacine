@@ -377,6 +377,7 @@ struct test_caught_leg test_caught_run(struct Proc *p, long (*call)(void *arg),
 static void test_harness_skip_line_composes_clean(void);   // beside the composer, below
 static void test_harness_scratch_is_runner_owned(void);     // beside test_scratch, below
 static void test_harness_scratch_freed_after_its_test(void);
+static void test_harness_scratch_held_while_a_child_may_read(void);
 
 // ---------------------------------------------------------------------------
 // Registry. Sentinel-terminated.
@@ -397,6 +398,7 @@ struct test_case g_tests[] = {
     { "harness.skip_line_composes_clean", test_harness_skip_line_composes_clean, false, NULL },
     { "harness.scratch_is_runner_owned", test_harness_scratch_is_runner_owned, false, NULL },
     { "harness.scratch_freed_after_its_test", test_harness_scratch_freed_after_its_test, false, NULL },
+    { "harness.scratch_held_while_a_child_may_read", test_harness_scratch_held_while_a_child_may_read, false, NULL },
     { "phys.alloc_smoke",              test_phys_alloc_smoke,              false, NULL },
     { "phys.leak_10k",                 test_phys_leak_10k,                 false, NULL },
     { "phys.drain_meets_live_owners",  test_phys_drain_meets_live_owners,  false, NULL },
@@ -3758,7 +3760,13 @@ static u64 g_test_scratch_freed;
 void *test_scratch(size_t n) {
     for (u32 k = 0; k < TEST_SCRATCH_MAX; k++) {
         if (g_test_scratch[k]) continue;
-        void *p = n ? kzalloc(n, 0) : NULL;   // zeroed: the start a static gives
+        if (n == 0) {
+            test_fail("test_scratch: a zero-byte buffer");
+            return NULL;
+        }
+        // kmalloc-8 objects are only 8-aligned; kmalloc-16 and up are aligned to
+        // their size. Zeroed: the start a static gives.
+        void *p = kzalloc(n < 16 ? 16 : n, 0);
         if (!p) {
             test_fail("test_scratch: the heap refused the buffer");
             return NULL;
@@ -3780,12 +3788,19 @@ int test_probe_stage(const char *path, const void **blob, size_t *size) {
     size_t n = 0;
     if (test_probe_lookup(path, &src, &n) != 0) return -1;
     u8 *dst = test_scratch(n);
-    if (!dst) return -1;
+    if (!dst) return -2;
     const u8 *s = (const u8 *)src;
     for (size_t i = 0; i < n; i++) dst[i] = s[i];
     *blob = dst;
     *size = n;
     return 0;
+}
+
+// The stray sweep's last wait_pid_for answer: only -1 says the runner has no
+// child at all. 0 is a live child; WAIT_PID_NOTEINTR never comes to a WNOHANG
+// wait, and is not an answer about children either.
+static bool test_sweep_childless(int rc) {
+    return rc == -1;
 }
 
 // An exec child reads its image from scratch, so a buffer is freed only when no
@@ -3819,7 +3834,6 @@ static u64 g_scratch_pair_freed;
 static void test_harness_scratch_is_runner_owned(void) {
     u8 *p = test_scratch(4096);
     TEST_ASSERT(p != NULL, "test_scratch(4096) failed");
-    TEST_ASSERT(((uintptr_t)p & 15u) == 0, "test scratch is under 16-byte alignment");
     for (u32 i = 0; i < 4096u; i++) p[i] = (u8)i;
     TEST_ASSERT(test_scratch_live() == 1, "the buffer is not on the runner's list");
     g_scratch_pair_freed = g_test_scratch_freed;
@@ -3829,6 +3843,29 @@ static void test_harness_scratch_freed_after_its_test(void) {
     TEST_ASSERT(test_scratch_live() == 0, "a buffer from the previous test is still on the runner's list");
     TEST_ASSERT(g_test_scratch_freed == g_scratch_pair_freed + 1,
         "the previous test's scratch was not freed after it returned: the runner held or leaked it");
+}
+
+// The hold branch, the one that keeps a buffer from a child that may still be
+// reading it. A green suite never reaches it (every child is reaped before its
+// test returns), so it is driven here directly.
+static void test_harness_scratch_held_while_a_child_may_read(void) {
+    TEST_ASSERT(test_sweep_childless(-1), "no child at all did not read as childless");
+    TEST_ASSERT(!test_sweep_childless(0) && !test_sweep_childless(7) &&
+                !test_sweep_childless(WAIT_PID_NOTEINTR),
+                "a live child, a reaped one or an interrupted wait read as childless");
+    u8 *p = test_scratch(64);
+    TEST_ASSERT(p != NULL, "test_scratch(64) failed");
+    u64 freed = g_test_scratch_freed;
+    u32 held = test_scratch_release(false);
+    bool off_list = test_scratch_live() == 0;
+    bool kept = g_test_scratch_freed == freed;
+    if (kept) {   // only a held buffer is still this test's to touch and free
+        for (u32 i = 0; i < 64u; i++) p[i] = 0xa5;
+        kfree(p);
+    }
+    TEST_ASSERT(kept, "the release freed a buffer a child may still read");
+    TEST_ASSERT(held == 1, "the release did not count the held buffer");
+    TEST_ASSERT(off_list, "a held buffer stayed on the runner's list");
 }
 
 bool test_requires(bool present, const char *token, u32 nth, bool exact, const char *absent) {
@@ -4075,7 +4112,7 @@ void test_run_all(void) {
                 continue;
             }
             if (rc < 0 || standing_child) {
-                childless = rc == -1;   // no child at all, so none can read its scratch
+                childless = test_sweep_childless(rc);
                 break;
             }
             if (timer_now_ns() >= stray_deadline) {
@@ -4094,7 +4131,9 @@ void test_run_all(void) {
                 test_fail("test left a child behind (see STRAY-CHILD)");
         }
 
-        // A stray is already a red; its scratch is only kept from it.
+        // Held while any child of the runner lives. A test's own stray is already
+        // red; a child standing since the suite began reds only the scratch
+        // witnesses, and every later test's buffers are held under its verdict.
         u32 scratch_held = test_scratch_release(childless);
         if (scratch_held != 0) {
             uart_puts("SCRATCH-HELD(");

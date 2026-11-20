@@ -125,10 +125,10 @@ Generated — do not edit between the markers (`quaestor render`).
 
 - 2026-11-20 [[chg-2026-11-20-arm-on-ipi]] — A secondary's first IPI after the preemption flag arms its tick: the boot-transition window closed
 - 2026-11-20 [[chg-2026-11-20-newidle-pull]] — An idle CPU steals before it parks: the newidle pull, the one path TI-4 left with no steal
+- 2026-11-20 [[chg-2026-11-20-ubsan-headroom-close]] — Test scratch and the 256 KiB link floor, as closed: the measured headroom, the audit, the args structs
 - 2026-11-20 [[chg-2026-11-20-ubsan-headroom]] — Large test buffers move to runner-owned heap scratch, and the link fails 256 KiB under the 8 MiB window
 - 2026-11-10 [[chg-2026-11-10-full-pool-waits]] — corvus and netd ask about their listener only while they have room, so a full pool waits instead of running
 - 2026-11-10 [[chg-2026-11-10-owed-barrier-holders]] — A free's stand-down lets every context holding it go, the owed-free pass serves contexts with parked chains in turn, and a destroyed context's blob births are cleared
 - 2026-11-10 [[chg-2026-11-10-owed-barrier-per-free]] — A free's barrier stands down only after a stall its own repeat met; the owed-free pass still stands down after any of its stalls
 - 2026-11-10 [[chg-2026-11-10-owed-barrier]] — A chain that can reach an owed free parks until the free is paid, so a busy context cannot hold its taken free off
-- 2026-11-10 [[chg-2026-11-10-owed-frees]] — A free the device has not acknowledged is owed and repeated; replies carry the stall count their request began at; the stall shot is bound to its connection
 <!-- generated:end -->

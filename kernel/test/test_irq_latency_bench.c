@@ -202,9 +202,11 @@ static void run_irq_latency_bench(bool force_failure) {
     size_t size = 0;
     int rc = test_probe_stage("bin/irq-bench", &staged, &size);
     if (rc != 0) {
-        TEST_ASSERT(!force_failure, "forced failure control requires /irq-bench");
+        if (rc == -1) TEST_ASSERT(!force_failure, "forced failure control requires /irq-bench");
         return;
     }
+    struct irq_bench_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /irq-bench size=");
     uart_putdec((u64)size);
@@ -245,14 +247,14 @@ static void run_irq_latency_bench(bool force_failure) {
     // value is recorded but later excluded from p50/p99/max.
     g_kernel_t_arm[0] = timer_get_counter();
 
-    struct irq_bench_exec_args args = {
+    *args = (struct irq_bench_exec_args){
         .blob = staged,
         .size = size,
         .shared_burrow = burrow,
         .force_failure = force_failure,
     };
 
-    int pid = rfork_with_caps(RFPROC, irq_bench_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, irq_bench_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /irq-bench");
 

@@ -156,6 +156,8 @@ void test_irq_probe_rfork_with_caps(void) {
 
     int rc = test_probe_stage("bin/irq-probe", &staged, &size);
     if (rc != 0) return;
+    struct irq_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /irq-probe size=");
     uart_putdec((u64)size);
@@ -172,13 +174,13 @@ void test_irq_probe_rfork_with_caps(void) {
     bool pended = gic_set_pending_spi(intid);
     TEST_ASSERT(pended, "gic_set_pending_spi failed for selected SPI");
 
-    struct irq_probe_exec_args args = {
+    *args = (struct irq_probe_exec_args){
         .blob = staged, .size = size, .intid = intid
     };
 
     // Grant the child CAP_HW_CREATE (kproc has CAP_ALL = CAP_HW_CREATE
     // at v1.0; AND-with-parent yields CAP_HW_CREATE on the child).
-    int pid = rfork_with_caps(RFPROC, irq_probe_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, irq_probe_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /irq-probe");
 

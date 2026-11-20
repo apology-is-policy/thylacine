@@ -102,6 +102,8 @@ void test_virtio_gpu_probe_rfork_with_caps(void) {
 
     int rc = test_probe_stage("bin/virtio-gpu", &staged, &size);
     if (rc != 0) return;
+    struct virtio_gpu_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     struct virtio_mmio_dev *gpu_dev =
         test_virtio_device(VIRTIO_DEVICE_ID_GPU, "thylacine.virtio-gpu");
@@ -113,11 +115,11 @@ void test_virtio_gpu_probe_rfork_with_caps(void) {
     uart_puthex64((u64)gpu_dev->pa);
     uart_puts(" → rfork_with_caps(CAP_HW_CREATE)\n");
 
-    struct virtio_gpu_probe_exec_args args = {
+    *args = (struct virtio_gpu_probe_exec_args){
         .blob = staged, .size = size
     };
 
-    int pid = rfork_with_caps(RFPROC, virtio_gpu_probe_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, virtio_gpu_probe_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /virtio-gpu");
 

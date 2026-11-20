@@ -122,6 +122,8 @@ void test_virtio_blk_probe_rfork_with_caps(void) {
 
     int rc = test_probe_stage("bin/virtio-blk-probe", &staged, &size);
     if (rc != 0) return;
+    struct virtio_blk_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     // Verify the kernel-side virtio_init at boot saw a block device. A boot
     // whose launcher declared none (no disk.img and no pool.img) skips; one
@@ -137,13 +139,13 @@ void test_virtio_blk_probe_rfork_with_caps(void) {
     uart_puthex64((u64)blk_dev->pa);
     uart_puts(" → rfork_with_caps(CAP_HW_CREATE)\n");
 
-    struct virtio_blk_probe_exec_args args = {
+    *args = (struct virtio_blk_probe_exec_args){
         .blob = staged, .size = size
     };
 
     // Grant the child CAP_HW_CREATE (kproc has CAP_ALL = CAP_HW_CREATE
     // at v1.0; AND-with-parent yields CAP_HW_CREATE on the child).
-    int pid = rfork_with_caps(RFPROC, virtio_blk_probe_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, virtio_blk_probe_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /virtio-blk-probe");
 

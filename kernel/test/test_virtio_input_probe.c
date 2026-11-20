@@ -88,6 +88,8 @@ void test_virtio_input_probe_rfork_with_caps(void) {
 
     int rc = test_probe_stage("bin/virtio-input", &staged, &size);
     if (rc != 0) return;
+    struct virtio_input_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     struct virtio_mmio_dev *input_dev =
         test_virtio_device(VIRTIO_DEVICE_ID_INPUT, "thylacine.virtio-input");
@@ -128,11 +130,11 @@ void test_virtio_input_probe_rfork_with_caps(void) {
     bool pended = gic_set_pending_spi(input_intid);
     TEST_ASSERT(pended, "gic_set_pending_spi failed for virtio-input SPI (out of GIC range?)");
 
-    struct virtio_input_probe_exec_args args = {
+    *args = (struct virtio_input_probe_exec_args){
         .blob = staged, .size = size
     };
 
-    int pid = rfork_with_caps(RFPROC, virtio_input_probe_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, virtio_input_probe_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /virtio-input");
 

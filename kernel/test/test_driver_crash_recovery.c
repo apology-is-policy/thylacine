@@ -146,6 +146,8 @@ void test_driver_crash_recovery(void) {
 
     int rc = test_probe_stage("bin/virtio-blk-probe", &staged, &size);
     if (rc != 0) return;
+    struct crash_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     struct virtio_mmio_dev *blk_dev =
         test_virtio_device(VIRTIO_DEVICE_ID_BLOCK, "thylacine.virtio-blk");
@@ -175,12 +177,12 @@ void test_driver_crash_recovery(void) {
     TEST_ASSERT(!kobj_irq_intid_claimed(blk_intid),
                 "virtio-blk INTID already claimed before first spawn");
 
-    struct crash_exec_args args = {
+    *args = (struct crash_exec_args){
         .blob = staged, .size = size
     };
 
     // --- Round 1: spawn child A, run, reap, verify release. ---
-    int status_a = spawn_blk_probe_and_reap(&args, "A");
+    int status_a = spawn_blk_probe_and_reap(args, "A");
     TEST_EXPECT_EQ(status_a, 0, "child A exit status (expected: 0 = block 0 verified)");
 
     // After A reaped, the release path must have cleared every claim
@@ -208,7 +210,7 @@ void test_driver_crash_recovery(void) {
     // returns -1 inside the probe, and B exits with status 1. The
     // preceding TEST_ASSERTs catch the leak before we get here, but
     // the round-2 spawn is the end-to-end proof that recovery works.
-    int status_b = spawn_blk_probe_and_reap(&args, "B");
+    int status_b = spawn_blk_probe_and_reap(args, "B");
     TEST_EXPECT_EQ(status_b, 0,
                    "child B exit status (expected: 0 = same hardware re-claimed after A exit)");
 

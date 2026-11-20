@@ -128,7 +128,7 @@ spillover — I-12 (W^X) begins as a *layout* property here, before any PTE
 exists; its enforcement home is the MMU, unswept. The boot stack lives in BSS with a guard page immediately below it, so an
 overflow takes a translation fault instead of quietly eating BSS.
 
-The image, with the firmware's reservation in front of it, must fit the 8 MiB region the MMU maps at page grain (ARCH 6.2), and one assertion fails a link that overflows it. A second fails 256 KiB earlier. The UBSan test image is the largest, every test static grows it, and the gates that build it run rarely, so without the floor the first warning was every sanitizer build failing at once. The remedy the floor's message names is moving large test buffers to the heap through the harness's `test_scratch` ([[sub-substrate-kernel-suite]]), not lowering the floor.
+The image, with the firmware's reservation in front of it, must fit the 8 MiB region the MMU maps at page grain (ARCH 6.2), and one assertion fails a link that overflows it. A second fails 256 KiB earlier. The UBSan test image is the largest, every test static grows it, and the gates that build it run rarely, so without the floor the first warning was every sanitizer build failing at once. The floor is a build-policy margin, not the limit ARCH 6.2 names: that stays the window assertion. The remedy the floor's message names is moving large test buffers to the heap through the harness's `test_scratch` ([[sub-substrate-kernel-suite]]), as ARCH 6.2 already asks, not lowering the floor.
 
 Read-only metadata tables — the uaccess fixup table, the alternatives table and
 its replacements — are placed inside `.rodata` with bracketing symbols. All three

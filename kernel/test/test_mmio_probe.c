@@ -106,12 +106,14 @@ void test_mmio_probe_rfork_with_caps(void) {
 
     int rc = test_probe_stage("bin/mmio-probe", &staged, &size);
     if (rc != 0) return;
+    struct mmio_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /mmio-probe size=");
     uart_putdec((u64)size);
     uart_puts(" bytes → rfork_with_caps(CAP_HW_CREATE)\n");
 
-    struct mmio_probe_exec_args args = {
+    *args = (struct mmio_probe_exec_args){
         .blob = staged, .size = size
     };
 
@@ -120,7 +122,7 @@ void test_mmio_probe_rfork_with_caps(void) {
     // AND in rfork_internal yields CAP_HW_CREATE on the child). The
     // child then has the cap it needs for SYS_MMIO_CREATE +
     // SYS_MMIO_MAP.
-    int pid = rfork_with_caps(RFPROC, mmio_probe_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, mmio_probe_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /mmio-probe");
 

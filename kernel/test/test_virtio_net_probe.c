@@ -82,6 +82,8 @@ void test_virtio_net_probe_rfork_with_caps(void) {
 
     int rc = test_probe_stage("bin/virtio-net-probe", &staged, &size);
     if (rc != 0) return;
+    struct virtio_net_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     struct virtio_mmio_dev *net_dev =
         test_virtio_device(VIRTIO_DEVICE_ID_NET, "thylacine.virtio-net");
@@ -93,11 +95,11 @@ void test_virtio_net_probe_rfork_with_caps(void) {
     uart_puthex64((u64)net_dev->pa);
     uart_puts(" → rfork_with_caps(CAP_HW_CREATE)\n");
 
-    struct virtio_net_probe_exec_args args = {
+    *args = (struct virtio_net_probe_exec_args){
         .blob = staged, .size = size
     };
 
-    int pid = rfork_with_caps(RFPROC, virtio_net_probe_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, virtio_net_probe_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /virtio-net-probe");
 

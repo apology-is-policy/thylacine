@@ -78,13 +78,15 @@ void test_stub_driver_round_trip(void) {
 
     int rc = test_probe_stage("bin/stub-driver", &staged, &size);
     if (rc != 0) return;
+    struct stub_driver_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /stub-driver size=");
     uart_putdec((u64)size);
     uart_puts(" → exec; driver orchestrates stratumd-stub itself\n");
 
-    struct stub_driver_args args = { .blob = staged, .size = size };
-    int pid = rfork(RFPROC, stub_driver_thunk, &args);
+    *args = (struct stub_driver_args){ .blob = staged, .size = size };
+    int pid = rfork(RFPROC, stub_driver_thunk, args);
     TEST_ASSERT(pid > 0, "rfork for /stub-driver failed");
 
     int status = -42;

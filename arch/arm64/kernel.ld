@@ -245,7 +245,7 @@ ASSERT((_kernel_end - _kernel_start)
  * to move large test statics to the heap (test_scratch, kernel/test/test.h). */
 ASSERT((_kernel_end - _kernel_start)
        + (KERNEL_LOAD_PA & (0x800000 - 1)) + 0x40000 <= 0x800000,
-       "Kernel image within 256 KiB of the 8 MiB L3 mapping: move large test statics to the heap (test_scratch in kernel/test/test.h), or see the assert above for widening the mapping.")
+       "Kernel image + firmware reservation within 256 KiB of the 8 MiB L3 mapping: move large test statics to the heap (test_scratch in kernel/test/test.h), or see the assert above for widening the mapping.")
 
 /* The 8 MiB L3 region must lie within a single 1 GiB L2 table.
  * build_page_tables wires its 2 MiB slices as KERNEL_L3_TABLES
