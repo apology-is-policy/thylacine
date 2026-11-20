@@ -22,6 +22,47 @@ needed the operator.
 
 
 ---
+## 2026-11-20 (corona, 01:30Z-02:10Z): the trace clock drifted, and the trace was loud enough to move what it watched
+
+**What q-ps4 was for.** q-ps3 left slow wakes as idle vCPUs that resumed late on both their IPI and their own
+one-shot, in VM-wide clusters. q-ps4 put QEMU's own trace on the wall clock (every GIC raise and acknowledge, the
+virtqueue notifies, two GPU commands) beside 1-2 ms host probes, to split each late wake into QEMU main loop, host, or
+one vCPU thread. 10 runs of 9c391f6a2 on the shared 11.1.3, 01:30:35-02:00:00Z; mac released 02:00:25Z
+(work/nov03-mm1/ps4/JUDGEMENT.txt).
+
+**Wrong turn 1: "the premise failed".** Before compacting I could not match the guest's IPI stamps to the traced
+GICD_SGIR writes at any constant offset, and wrote that either guest time was non-linear or the stamp-to-write
+premise was wrong. The code (9c391f6a2: sched.c 837/861/1005, gic.c 738-766) says the stamp is taken immediately
+before one SGIR store per target, so the premise stood. The two best constant offsets each matched the same three
+events -- periodic structure, not alignment. What was wrong was my clock model: the trace stamps gettimeofday,
+which macOS slews; the guest stamps the host counter. A drift-rate search finds +1.9 to +2.5 ppm in all ten runs,
+significant in each (15-58 distinct stamps in one 40 us bin against 7-16 elsewhere); 2 ppm over 70 s is 140 us,
+wider than the bin. R2's offset also bent by ~22 ppm after 130 s, so ps4-trace.py now fits a line and then a local
+baseline from exactly-matched stamps.
+
+**Wrong turn 2: a tally that read zero.** The first hop tally showed no ACK-LATE at all. The cause was my regex: a
+lazy `.*?` before an optional group lets the group match empty. Pulling each field with its own search gave
+ACK-LATE 91 of 193, checked against a count of the rows carrying the field (193 = 193).
+
+**The instrument moved the effect.** P1 guarded against the trace SILENCING the slow wakes. It did the opposite:
+508 post-boot slow-wake lines in 10 runs against q-ps3's 49 in 18 (6-35x per run). QEMU 11.1.3's log backend
+fflushes every line (util/log.c, qemu_log_unlock), so each traced event is one write(2) by the thread that hit it,
+and for GIC events that thread holds the BQL -- ~3.8k a second. So the per-event shares (ACK-LATE 47%, EXIT-TO-RUN
+30%, WRITE-LATE 18%: the waker's SGIR write reaching the GIC up to 5.6 ms after its stamp) describe the traced
+system. That it amplified so strongly is itself a pointer at BQL-holder blocking, not proof.
+
+**What survives the perturbation.** (a) A code fact: QEMU 11.1.0+ arms a halted vCPU's WFI wake as a
+QEMU_CLOCK_VIRTUAL timer on the main loop (hvf.c v11.1.3 2251-2269; v11.0.0 and v10.2.0 slept the vCPU thread in
+pselect with a nanosecond timespec), and on macOS the main loop polls with a millisecond timeout rounded up
+(qemu-timer.c 303-346; the binary imports no _ppoll). The traced vtimer rose a median 1.9 ms after its armed
+deadline; the untraced size is unmeasured. (b) A guest fact: 29% of the slow wakes had no kick at the wake, 11% with
+the thread queued on a busy CPU while another CPU parked starved. That latency is ours; enqueued in OPEN-BUGS
+2026-11-20T02:05Z. A cross-CPU placement kicks only its target (sched.c ~993-1006).
+
+**Next.** q-ps5 without the QEMU trace: guest-side hop stamps (one-shot overshoot histogram, the SGIR store's own
+duration, IPI delivery, the idle mask and chosen target at ready_on), host probes on time.monotonic_ns (the guest's
+own counter, zero drift), and the same image A/B on 10.0.2 against 11.1.3 to prove or refute the QEMU timer half.
+
 ## 2026-11-20 (corona, 00:21Z-): the late wakes were halted vCPUs standing still, and my two-way table was wrong
 
 **What q-ps3 was for.** The 8f7f17c4e wake line was built to choose between two readings of a slow wake on an idle
