@@ -22,6 +22,60 @@ needed the operator.
 
 
 ---
+## 2026-11-20 (corona, 02:10Z-03:05Z): the 11.1 timer cost nothing; the host stopped, and one idle park never looked for work
+
+**What q-ps5 was for.** q-ps4 showed that its own trace had moved the effect (one flushed write per event under the
+BQL). Two readings survived it, and q-ps5 tested both without any trace. The first was that QEMU 11.1 wakes a halted
+vCPU's timer from a main loop that polls in whole milliseconds. The second was that a woken thread waits on a busy CPU
+while another CPU parks. The guest measured its own hops (instrument f82ca6c48): how late each one-shot exit was, how
+long each IPI took to arrive, how long each GICD_SGIR store took, and which CPUs were idle at each wake. The same image
+ran alternately on 11.1.3 and 10.0.2: 12 runs, then 2 on GICv3 with Apple's in-kernel vGIC.
+Run 02:18:59-02:55:14Z; mac released 02:55:59Z (work/nov03-mm1/ps5/JUDGEMENT.txt; predictions 02:17:26Z).
+
+**Two of my instrument checks could not have worked, and R1 said so.** P1 read the QEMU binary from `ps` argv, which is
+the bare name, and run-vm.sh's irqchip line from the run log, which never sees run-vm.sh's stderr. R1 counted 0. The
+arms were right: R1's arguments carried `kernel-irqchip=off`, and lsof showed R2 on the 10.0.2 binary. I replaced
+both checks with the argument spelling, which run-vm.sh derives from the binary's version, plus an lsof sampler. I ran
+each new check red and green on a scratch copy, and stamped the change in the predictions file before any tally was
+read. Same lesson as bug_222: a detector on an untested premise.
+
+**The 11.1 timer: refuted.** One-shot exits at least 1 ms past the deadline were 44.9% on 11.1.3 and 43.5% on 10.0.2.
+That is separable (every 11.1.3 run above every 10.0.2 run, exact p 0.0022) but only by 1.3 points. The shapes differ:
+10.0.2 returns at once for deadlines under 2 ms (a < 50 us mode), while 11.1.3 shows its whole-millisecond poll. Either
+way, a halted vCPU's timer is late in nearly half of all parks on both versions. That is the host's sleep timeout, not
+11.1's main-loop timer. IPI wakes that beat the timer arrive with p99 under 100 us, and the SGIR store takes p50 under
+50 us. The ipi histogram is censored, though: an exit after the timer is counted as timer-late even when an IPI came
+first. I found that while reading the R4 rows, and it is disclosed in the judgement.
+
+**Placement: no defect.** One qualifying wake in 43, and every slow wake had a CPU idle. q-ps4's 21 queued-elsewhere
+wakes came from the trace.
+
+**What the slow frames sit in.** 27 of the 43 slow wakes are a vCPU halted in WFI with its own wake already due that
+did not resume for 2-9 ms. Some episodes stall all four vCPUs together. The guest runs nothing between WFI and its exit
+stamp. ps5-align.py (written after reading) set those episodes against gaps in an unrelated host process (the 1 ms
+pk-ctl3 loop) on the shared host counter, so with zero drift. In 7 of 9 runs, every episode of the run overlaps a gap
+at a single offset. The summed best is 15, against 3-4 with the host data shifted to unrelated times. All 3 slow frames
+and the 1 slow echo sit inside those episodes. The offset is not pinned independently: the pinger connects 0-200 ms
+after the socket appears. So this is coincidence evidence at about 4x its null, not an alignment proof, and I have not
+named a macOS mechanism. Memory pressure is measured (min free 13-31 MB), not shown to be the cause. Next time: a 1 ms
+serial-size logger plus a guest us stamp, where the minimum transit pins the offset.
+
+**The guest defect it did name.** While the runs went, I read sched_idle_park. When a CPU's real thread blocks,
+pick_next returns the CPU's in-tree idle, so sched() never calls balance_pull. The idle then resumes straight into its
+one-shot and WFI, with starved=1: it parks over a peer's backlog without trying to steal. Linux pulls at this point
+(newidle balance). Plan 9's shared queue cannot strand a thread this way. I added a tally for this before reading the
+data (P5b). It found 4 of 43 slow wakes. In three, the thread had been placed on an idle CPU that sat host-stalled for
+5.5-6.2 ms, while another CPU went idle 7-820 us after the wake and parked over the backlog until its 4 ms backstop
+ran. A steal at that park would have cut about 5 ms from each. This is ours, and it is the next fix (OPEN-BUGS
+2026-11-20T02:05Z addendum).
+
+**GICv3 + the in-kernel vGIC does not boot.** Both runs: the guest prints `ram:`, then the QEMU process exits. QEMU's
+stderr was not captured. I enqueued it (OPEN-BUGS 2026-11-20T03:01Z) and did not chase it inside the lease.
+
+**What "decomposed" covers.** The slow present and the echo tail now split into three parts. The largest is host stalls
+that stop the whole VM, which is evidence, not a mechanism. Next is the host timer's lateness, which is the same on both
+QEMU versions. Last is one guest park that never steals. Nothing in the guest is fixed yet.
+
 ## 2026-11-20 (corona, 01:30Z-02:10Z): the trace clock drifted, and the trace was loud enough to move what it watched
 
 **What q-ps4 was for.** q-ps3 left slow wakes as idle vCPUs that resumed late on both their IPI and their own
