@@ -22,6 +22,68 @@ needed the operator.
 
 
 ---
+## 2026-11-20 02:04Z to 03:55Z: Stratum o1b2 reviewed twice, landed on Stratum main (`378900a`)
+
+**Landed.** Stratum main `6013671` -> `378900a` (one commit, fast-forward,
+GitHub; bundle `stratum-private/t087w/o1b2.bundle` verified). The drain's
+covering promote (`stm_sync_promote_cold_at`) now takes o1b's unlocked try:
+chunk read, encrypt and device writes with `s->lock` free, the fully locked
+body only for what the try cannot settle. Closes OPEN-BUGS 2026-11-19T23:49Z
+(g); its residual is the new (j) (below).
+
+**First lease (02:04-02:11Z).** 26/26 tests alone, gate green, sabotages
+36/37. The 37th (S1 in COVREPL) printed FAIL with no assertion line. Read
+before theorizing: the runner kept only lines containing `expected ` or
+`assertion failed`, and `STM_ASSERT_MEM_EQ` prints `memory mismatch of N
+bytes` (tharness.h:124). A checker bug, fixed and checked both ways on five
+sample lines; the second run showed exactly that line
+(`test_corvus_mount.c:3314: memory mismatch of 262144 bytes`).
+
+**Round 1 (Opus 5.5 max, same family; 0/0/0/6), all adopted.** The central
+claim -- no commit lands in the cover's unlocked span under fs traffic, so it
+needs no txn span (one would deadlock against the reclaim) -- held, but the
+reason the texts gave ("the reclaim drains, needing the dirty buffer's
+mutex, before it commits") was incomplete: the mutex is free during the
+reclaim's commits. The full argument is a conjunction: the reclaim holds txn
+WR across its drain AND both commits, every buffered insert takes txn RD, and
+a successful drain empties the buffer. The insert premise is now counted (a
+hooks-only txn order violation, COVRC asserts none; sabotage SX-INSERT 2 ->
+3). Also adopted: o1b2's own unlocked read had consumed the one-shot fault in
+`sync_multi_a_bad_record_is_judged_on_its_second_pass`, hollowing the only
+witness of the promote read's per-pass reset (restored; SX-RESET); a refused
+reservation read the whole record under `s->lock` on every full-pool flush
+(now read unlocked first: a readable record answers the reservation's error);
+COVRC's no-commit check was a timed negative (the reclaim's drains now
+counted: 0 in the window, 1 after).
+
+**Round 2 (0/0/0/3).** F6's new assertion had never been seen red (the
+runner printed only the first matching line, and SX-PREDRAIN's alternation
+accepted an older one): EXPECTs narrowed, rerun -- red at
+`r.drains_in_window == 0u, got 1 vs 0`. The fifth try's lock and a refused
+part's give-back got witnesses (SC-FIFTH; SC-PARTGIVE red at +2049 blocks).
+Its F3(d) was withdrawn: it read `o1b2sab-r0.py`, the copy taken AFTER my
+first filter fix, not the first run's runner. Its F3(c) was right and caught
+a false line in my commit draft: where the unlocked read fails and the locked
+re-read succeeds (a transient error), the locked body runs the WHOLE promote
+under `s->lock`. Owned as OPEN-BUGS 2026-11-20T03:25Z (j), the next
+sub-chunk.
+
+**The gate turned red once (wrong turn caught).** The r2 gate timed
+`test_corvus_mount` out at ctest's 60 s with 85 of 97 tests done (58.2 s in
+the binary). Not waved away: no test was slower than under o1b when run alone
+(o1b-tests-r3 vs o1b2-tests-r2, e.g. 822.9 vs 818.1 ms); the binary had
+outgrown the default budget (o1b +14 tests, o1b2 +9). TIMEOUT 180 s as
+test_fs's; whole binary 19.7 s alone, 41.2 s under ctest -j4; gate green
+(ctest 85/85, cargo 238, clippy 46, nohooks 0).
+
+**Final evidence.** 28/28 tests alone (`o1b2w/o1b2-tests-r2.txt`); 44/44
+sabotages red at their named assertions, restored byte-identical with every
+suite green (`o1b2sab-result-r2.txt`); gate `gate-o1b2-r3.txt`. OPEN-BUGS
+(a) amended: refuted for fs traffic by the conjunction above (sync-direct
+residual). Still open: (j); (i), the musl writer-preferring rwlock (design
+memo `design_stm_rwlock_writer_pref.md`). Thylacine's Stratum pin stays
+`5ceda2d` (a move is a vote).
+
 ## 2026-11-20 01:22Z to 01:49Z: Stratum o1b2 (the drain's covering promote with s->lock free), written, waiting for the Mac
 
 **What o1b2 is.** o1b left one promote holding `s->lock` across a whole
