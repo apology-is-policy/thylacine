@@ -22,6 +22,62 @@ needed the operator.
 
 
 ---
+## 2026-11-20 03:56Z to 2026-11-20T05:07Z: Stratum o1b3 (a promote's re-read holds s->lock, its writes do not), landed (`3a67bfa`)
+
+**Landed.** Stratum main `378900a` -> `3a67bfa` (one commit, fast-forward,
+GitHub; bundle `stratum-private/t087w/o1b3.bundle` verified). Closes OPEN-BUGS
+2026-11-20T03:25Z (j), o1b2's own residual: where a promote's unlocked chunk
+read failed and the locked re-read then succeeded (a transient EIO, or a tag
+that fails once), the locked body ran the whole promote under `s->lock` --
+re-read, reserve, encrypt, up to four 8 MiB device writes. Now only the
+verdict (the locked checks, re-read and reserve, `promote_verdict_locked`)
+holds the lock; a record that reads there is written and published unlocked
+(`promote_publish`, factored out of `promote_span`), in both the covering
+promote and o1b's `promote_one_extent`. The cover's changed record (ESTALE) now
+goes round again, read unlocked, where it used to run the locked body. The
+fifth try stays fully locked: it is the bound. Vote 146 unchanged (only a
+locked read calls a record bad, two passes in a drain).
+
+**Witnesses.** READ and COVREAD gained io observers (once: two chunk reads,
+the re-read the only one held, the record's write free, one seam call with
+the lock free); COVREPL (two seam calls, the replacement read unheld); new
+COVCLEAR (a commit's drain covers a big COLD record whose read fails once, EIO
+and tag legs: 2 chunk reads, 1 held, 2 piece writes, 0 held), COVWEDGE /
+WEDGEREAD (the io observer wedges the handle inside the failed read: no second
+read, no write, EWEDGED). Red first in the runner (R0 = the pre-o1b3 sync.c
+with the new tests): READ and COVREAD red at `t.held_writes == 0` (got 1),
+COVREPL at `t.held_reads == 0`, COVCLEAR at `gt.held_writes == 0`.
+
+**Review round 1** (Opus 5.5 max, same family; 0/0/0/2, clean close). F1 caught
+a false claim in my commit draft: I had written that the verdict holds'
+re-find (one extent) and re-lookup (cover) were backed by the swap's identity
+check, so could stay unwitnessed. False for a stale record that does NOT read:
+a re-read of its old chunk fails under the lock and, with rec_bad, calls it
+bad (a drain drops the run) before any swap is reached. The reviewer also
+showed the "missing seam" exists -- the io observer runs inside the failed
+read with `s->lock` free -- and handed a probe: two tests now replace the
+record from inside that read (REFINDC, REFINDP) and two sabotages (SV-RELOOKUP,
+SV-REFIND) turn them red. F2: texts. O1 (going round again costs PENDING
+rollbacks, sync-direct only) is a paragraph in the commit; O2 is a note on
+OPEN-BUGS (d).
+
+**Lease (04:53-05:02Z).** 39/39 named tests alone, gate green (ctest 85/85,
+cargo 238, clippy 46, hooks-off 0 warnings), 53/53 sabotages red at their
+EXPECT assertions, restored tree byte-identical. But the runner exited 1:
+its end check read test_corvus_mount as (0, -1). Not explained away: two causes
+give that reading (the summary outside the check's `tail -c 4000`, or a run
+that died before printing it), so I re-took the Mac and ran the runner's exact
+command four times: exit 0, `102 passed, 0 failed`, and the summary 4618 bytes
+from the end every time -- block-buffered stdout flushes after the summary that
+unbuffered stderr printed, and the new tests' printf lines pushed that tail
+past 4000 bytes. (A first re-run redirected to a file put it within 600 bytes:
+different buffering, which is why one run could not settle it.) The check now
+reads the whole output; checked both ways on the four captures.
+
+**Not witnessed:** nothing new; the verdict holds' guards and re-finds are now
+all witnessed. Thylacine's Stratum pin stays `5ceda2d` (a move is a vote).
+
+---
 ## 2026-11-20 02:04Z to 03:55Z: Stratum o1b2 reviewed twice, landed on Stratum main (`378900a`)
 
 **Landed.** Stratum main `6013671` -> `378900a` (one commit, fast-forward,
