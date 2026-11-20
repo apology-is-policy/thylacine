@@ -22,6 +22,69 @@ needed the operator.
 
 
 ---
+## 2026-11-19 23:52Z to 2026-11-20 01:19Z: Stratum o1b, review rounds 2 and 3 closed, landed on Stratum main (`6013671`)
+
+**Round 2's fixes, and one I changed.** Round 2 (0/0/0/6) asked, among texts
+and witnesses, that the whole-file fs promote stop holding its txn span across
+the whole file, by stepping it through `stm_sync_promote_to_hot_bounded` 1 MiB
+at a time. Reading `sync_promote_ino` to write that, I found every call lists
+and qsorts every record of the ino under `s->lock` (the index key stores the
+offset little-endian, so there is no seek) before skipping the ones below
+`from`: stepping would cost quadratic time on a big file, with an
+O(N log N) `s->lock` hold per step. So instead `sync_promote_ino` takes a
+`between` callback (new `stm_sync_promote_to_hot_yielding`), and the fs passes
+one that ends and retakes the txn span between records. The login pass's
+bounded steps already pay that relist cost; enqueued, OPEN-BUGS
+2026-11-20T00:02Z (h).
+
+**Round 3 (holotype, Opus 5.5 same-family): 0 P0 / 0 P1 / 1 P2 / 5 P3.**
+- F1 [P2]: one of round 2's new tests could never pass. Its device observer
+  called `stm_sync_pool`, which takes `s->lock`, from inside a read the locked
+  body makes under `s->lock`: a self-deadlock on the first observed read. The
+  test was round 2's reviewer probe, marked "traced, not run", and I adopted it
+  having only syntax-checked it. Run as queued, the lease would have hung that
+  test for 600 s, turned ctest red and stopped the sabotage runner at its
+  control. Caught before the lease; the observer now resolves the pool before
+  it is armed. A probe someone traced but did not run is a hypothesis, like
+  any other code that has never run.
+- F2: the yield only lets a queued reclaim in where the txn lock prefers
+  writers (glibc with the attribute, macOS: the reviewer measured 20 of 20 on
+  this host). Stratum on Thylacine is musl, whose rwlock prefers readers: the
+  yielding thread re-takes the read lock before the woken writer runs, so
+  there the reclaim still waits for the file, as it did before o1b. The same
+  posture lets a steady stream of fs traffic starve commit, fsync, snapshot
+  and the reclaim on Thylacine; the fs comments called it a "musl residual"
+  of scheduler fairness, which does nothing against one thread's back-to-back
+  unlock and relock. Owned as OPEN-BUGS 2026-11-20T00:49Z (i), after o1b2;
+  the texts now say it.
+- F3/F4: the reclaim test's positive control fired before the reclaim was
+  queued (S11 could pass with a late thread); the yield's retake, its order
+  and `between`'s no-lock contract had no witness. Now the test checks the
+  reclaim is queued at the lock (a tryrdlock probe), that every seam runs
+  inside exactly one span and none is left after, and a new test checks
+  `between` holds no lock and leaves nothing reserved, and that the fs yield
+  counts no txn order violation.
+- F5: the sabotage runner took any FAIL line as the wanted red. It now names,
+  per sabotage and test, the assertion that must be among the failing lines
+  (checked against all 21 of round 1's red lines first).
+
+**Measured on the commit's tree** (`stratum-private/o1bw/`, one mac lease
+01:12Z to 01:17Z): the 15 o1b tests each run alone, 15 of 15 (the multi-record
+leg: the reclaim queued in record 1's window, committed by record 2's seam);
+gate ctest 85/85, cargo 238, clippy 46 (the baseline), hooks-off build 0
+warnings; 28 of 28 sabotages red at their named assertions, every control
+green first, the restored tree whole and byte-identical. Round 3's fixes are
+tests, hooks-only probes and texts, so the close is clean without a round 4.
+Not witnessed, and said so in the commit: the locked fallback's same-record
+guard and its ESTALE mapping, and the span on the promote's retry after its
+own reclaim.
+
+**Landed.** Stratum `5ceda2d -> 6013671` (one commit, ff, GitHub), bundled
+first to `stratum-private/t087w/o1b.bundle`. Thylacine's pin stays at
+`5ceda2d` (moving it is a vote). Next: o1b2, the drain's cover path (still
+fully locked under fs->global SH: round 2 found the design's "under EX"
+premise false), then (i).
+
 ## 2026-11-19 21:48Z to 23:50Z: Stratum o1b (the promote writes with s->lock free), review rounds 1 and 2
 
 **What o1b is.** x6 review round 5 F3: the COLD->HOT promote ran its chunk read,
