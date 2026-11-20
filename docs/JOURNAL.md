@@ -22,6 +22,70 @@ needed the operator.
 
 
 ---
+## 2026-11-20 (corona, 03:05Z-04:58Z): the idle steals before it parks, and my first witness could not fail
+
+**The fix.** q-ps5 named one guest defect. A CPU whose real thread blocks reaches its idle through `pick_next`,
+because the pinned in-tree idle sits in `BAND_IDLE`, so that `sched()` never calls `balance_pull`. When the idle
+resumes inside `sched_idle_park` past its own `sched()`, it parks over a peer's queued thread until its one-shot. On
+corona/newidle-pull, off main ee7271715, the park's #363 loop gained one more `sched()` with the idle current. It runs
+when the production flag is on and a peer has queued work. With its own tree empty, that `sched()` finds nothing
+local and steals; an unchanged per-CPU switch count (`nctxt`) breaks to the park (79357ca59). This is Linux's
+newidle balance. Plan 9's single run queue never needed it.
+
+**My witness passed with the fix sabotaged, and that was the finding.** q-ni1 (work/nov03-mm1/ni1) ran the new
+`scheduler.idle_park_steals_before_parking` on a tree whose pull guard was forced to break (2745edeca). It PASSED.
+My blocker reached its secondary by push placement, so the IPI's IRQ-return preemption dispatched it, not the park's
+own `sched()`: `spin_unlock_irqrestore` at the park's end, then `preempt_check_irq`, then `sched()`. When the blocker
+exited, the idle therefore resumed outside the park. The next park's top `sched()` then stole the victim on the path
+that already existed. The no-steal park needs the idle's last switch-out to be inside the park. 81e11e87b makes the
+blocker yield first, so the park's own `sched()` dispatches it. q-ni1b ran it both ways. On the sabotage tree
+7e9e51c65 it FAILED with "an idle CPU parked over a peer's stealable thread", then `EXTINCTION: kernel test suite
+failed`, as designed. On 81e11e87b it PASSED, with 2388 PASS / 0 FAIL (03:36:15Z).
+
+**The audit agreed, independently.** The prosecutor ran Opus 5.5 at max effort, same family because Fable is out of
+credits, with MODEL start == end. It reported 0 P0 / 1 P1 / 0 P2 / 3 P3 and found the kernel change sound, re-deriving
+14 items from the code. Its F1 derived the same IRQ-return chain without seeing mine. F2 was my docs: I had written the
+premise as "a blocking thread lands the idle in the no-steal path", and the dossier claimed the test phase does "no
+stealing". Stealing is not gated. Only the absence of wakes keeps a secondary quiet, and that false premise was the
+root of my first witness. F3: the TLC re-runs I owed could not fail, because no spec had changed. F4: a test leak on a
+failure path.
+
+**Pull in the spec, and one guard the model cannot see.** 4992e3758 adds `Pull(i, b)` to `sched_rebalance.tla`. A
+registered, unparked, unpending idle CPU takes a running peer's surplus and runs it. The action is optional and
+unfair, so the kick stays the guaranteed rebalance. It writes neither `parked` nor `pending`, which is the whole
+safety argument. A new `RunningImpliesNotParked` pins its unparked guard. The clean model still has 117 distinct
+states (295 generated, against 289 before), because Overload + Dispatch already reach every state `Pull` reaches. I
+then ran three throwaway mutants to see whether the re-run could fail:
+- Dropping `~parked[i]` violated `ParkedImpliesRegistered`, and violated `RunningImpliesNotParked` with that
+  invariant removed.
+- An `OnlyProducerRuns` invariant under `BUGGY_NO_KICK` was violated, so `Pull` is reachable.
+- Dropping `~pending[i]` stayed GREEN. The model holds one unit of surplus, so a CPU with pushed work never coexists
+  with stealable surplus. The guard stays, because it matches the code (`pick_next` runs before `balance_pull`), and
+  SPEC-TO-CODE now says the model cannot see it.
+
+**The prosecutor's aside, and why its obvious fix is not enough.** kernel/main.c turns notify on (:956) before
+`smp_enable_secondary_preemption()` (:965). A secondary arms its tick only at the top of `per_cpu_main`'s idle loop
+(smp.c:575-583). A thread pushed into that gap is dispatched at the park's end, before the loop top, and runs with no
+tick until it blocks. Swapping the two calls narrows the window but does not close it: a secondary that has not yet
+taken its resched IPI can take a coalesced push IPI first. The fix shape is to wait for every online secondary's
+`tick_armed` before turning notify on. Enqueued: OPEN-BUGS 2026-11-20T03:47Z, read in code, not measured.
+
+**The gate, and 32 KiB.** I split the subset gate into two invocations before the lease. `tools/ci-smp-gate.sh` builds
+both kernels before any boot, so a UBSan link failure would have cost the default rows too; aux's branch already fails
+that link. q-ni2 ran on 4992e3758 from 03:50:50 to 04:53:38Z. default-smp4 and ubsan-smp4 each passed 10 of 10 boots,
+with 0 corruption. The last boot's log shows the witness PASS and 2388 / 0. The mac was released at 04:53:4xZ. The
+UBSan image linked with 32 KiB to spare: `_kernel_end - _kernel_start` = 0x778000 against kernel.ld's 0x780000; the
+default image is 0x713000, 436 KiB under. Main's lineage is a few tests away from the same link failure. That is now
+an addendum to OPEN-BUGS 2026-11-06, item (1), made urgent.
+
+**Landed.** main fast-forwarded from ee7271715 to 924e7ec23 (79357ca59, 81e11e87b, 4992e3758, and the records commit
+924e7ec23: the trigger-row addendum, the phase-7 section, chg-2026-11-20-newidle-pull). It is pushed to GitHub.
+Codeberg refused ("could not read Username") and stays behind at a0128885b. "Fixed" covers the no-steal park on the
+blocking path. A pull can still miss work that is pinned, behind a contended peer lock, or announced after its look to
+another idle peer; the busy-side kick covers the contended case. The whole-VM host stalls q-ps5 found are not this,
+and they stay open. No user decisions this stretch; the standing rules held (narrow gates only, same-family reviewer).
+
+---
 ## 2026-11-20 (corona, 02:10Z-03:05Z): the 11.1 timer cost nothing; the host stopped, and one idle park never looked for work
 
 **What q-ps5 was for.** q-ps4 showed that its own trace had moved the effect (one flushed write per event under the
