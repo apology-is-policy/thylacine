@@ -22,6 +22,52 @@ needed the operator.
 
 
 ---
+## 2026-11-20 (corona, 00:21Z-): the late wakes were halted vCPUs standing still, and my two-way table was wrong
+
+**What q-ps3 was for.** The 8f7f17c4e wake line was built to choose between two readings of a slow wake on an idle
+CPU: a lost kick (the platform's) or a starved park that only stole the thread at its 4 ms backstop (ours). 18 runs
+of ls-halcyon-paste-latency on the shared QEMU 11.1.3, 00:21:48-01:12:11Z (work/nov03-mm1/ps3/JUDGEMENT.txt).
+
+**The table did not fit.** Of 49 post-boot slow wakes (>= 2 ms), one was a starved park (R16, 2.4 ms) and one read
+as a lost kick (R17). The common shape, 24 of 49, was neither: the idle CPU had an IPI sent to it at the wake
+(ipi-us=0) AND its WFI outlasted its own one-shot, which the park arms at most 4 ms out -- R1's kproc:7 sat in WFI
+19.0 ms. The second axis came from the line itself (enter-us + the backstop bounds the timer), and it is what turned
+"which wake source failed" into "the vCPU did not resume on either". The IPIs were not lost in the guest: R2's cpu2
+woke three threads within 15 us, so each GICD_SGIR write had already returned when the next ready_on stamped.
+
+**Clusters.** The slow wakes come together across CPUs -- R2 at 117283 ms, 8 threads on all four CPUs over 15.4 ms;
+R6 at 121731 ms, four CPUs over 21 ms -- and inside one, a CPU kicked at the start resumes about when a CPU kicked
+at the end does, the late kick answered in ~100 us. The VM's halted vCPUs stood still and then moved together.
+
+**Host side, coarsely.** With guest time mapped to the pinger's by the boot banner (+-~100 ms), 6 of the 7 clusters
+that have a probe event nearby sit at a consistent -89..-139 ms: four QMP stalls of 11-19 ms (QEMU's main loop
+answering late) and two pinger oversleeps of 14.5 and 18.7 ms (the host not running the probe). The clusters under
+~9 ms are below both probes' 10 ms thresholds, so they stay unattributed. Runs R1-R8, with 5-17 host events each,
+carry 41 of the 49 slow wakes; R12-R16 and R18, with 0-1, carry 8.
+
+**What I had said wrong.** q-ps1 called the slow present "suggestive it was 10.0.2's" (0 of 99, p 0.075). q-ps3 has
+3 of 176 at or past 10 ms (16.9 and 13.0 ms in R2, 11.3 ms in R8): the reading is refuted. R2's two frames sit in
+wake clusters. R8's has no slow wake at all: Lictor's transfer-then-flush spent 7.6 ms waiting on the device, against
+~2.3 ms in every present before -- QEMU serving the GPU command. The genuine slow echoes (2 in 18 runs) include R5's
+11.2 ms, where the pty server and the shell were kicked on two parked CPUs at once and both resumed 3.3-3.5 ms later.
+
+**Found on the way, owned.** The boot banners' all-parks starved max reads 1548-5057 ms in 5 of 18 boots while the
+tickless column never passes 27 ms. Every earlier run directory has the same values, on both QEMU versions, and
+they step: ~1.55, ~3.08, ~5.1 s. A step pattern is a fixed wait, not a race; the untested lead is a timerless park
+in the in-kernel test phase counting a peer's pinned thread as work it could have run. Enqueued (OPEN-BUGS 01:15Z).
+
+**Next instrument.** Neither probe resolves a 3 ms freeze, and the guest's clock is only tied to the host's by the
+boot banner. q-ps4 asks QEMU itself: `-msg timestamp=on` stamps each trace line on the wall clock, and THYLACINE_QEMU_EXTRA
+reaches run-vm.sh from the interactive harness. It traces every GIC raise and acknowledge, the virtqueue notifies and
+the two GPU commands. The pinger switches the trace on at boot OK, and it and a new 1 ms host sampler log every 1-2 ms
+lateness on the same clock. 9c391f6a2 adds the park's exact one-shot target (armed-us=) to the wake line. Per freeze,
+the trace then says whether no vCPU took any interrupt (QEMU's lock held), the host ran no probe (macOS), or only the
+woken vCPU was late. All seven trace names were checked on a CPU-less QEMU; the analyser (ps4-trace.py) only on
+synthetic data so far. Predictions ps4-PREDICTIONS.txt (00:42:45Z, before any run). Queued for the mac.
+
+No operator decision this stretch. Evidence: work/nov03-mm1/ps3/ (JUDGEMENT.txt, judge.txt, wakes.txt); OPEN-BUGS
+2026-11-17T15:10Z addendum 01:15Z and the new 01:15Z entry.
+
 ## 2026-11-19 (corona, 22:03Z-): the slow present did not come back on 11.1.3; the slow echo did
 
 **Why.** OPEN-BUGS 2026-11-17T15:10Z kept two typing-latency tails open after owner-wake landed: a slow PRESENT
