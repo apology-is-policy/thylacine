@@ -22,6 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-11-19 (corona, 22:03Z-): the slow present did not come back on 11.1.3; the slow echo did
+
+**Why.** OPEN-BUGS 2026-11-17T15:10Z kept two typing-latency tails open after owner-wake landed: a slow PRESENT
+(halcyond's synchronous frame write took 12-31 ms in 6 of 186 bursts, render never past 3.3 ms) and a slow ECHO
+(a key's round trip through kaua-term, the pty and the child, > 5 ms in 3 of 76 bursts). Both were measured on QEMU
+10.0.2; the shared QEMU is now 11.1.3, whose vCPUs halt instead of spinning, so both had to be re-measured first.
+
+**Reading the present path.** A present is one 9P write; tapestryd composes inside the write's dispatch. With
+virgl=0 (the mac) that is the CPU arm: compose, then upload + flush as Lictor GPU-broker requests, each a virtio-gpu
+round trip QEMU serves in its main loop, Lictor waiting on the GPU interrupt. tapestryd's cost census already times
+every step, but cumulatively since boot -- it cannot split one frame.
+
+**The instrument (corona/present-split, measurement only).** b0d4b4139: test-build lines at >= 3 ms, each said only
+after the step's reply went out -- tapestryd's slow present with the census cells that moved inside it, its slow
+serve-loop passes by phase, Lictor's slow requests (wait / exec / the device sync inside) and slow seat passes --
+and the frame's guest-clock time in halcyond's split line. Every family fired in the run (positive controls), and the
+two sides reconcile: a boot full-screen present of 5658 us held a 5231 us transfer, which Lictor saw as 4826 us of
+device wait.
+
+**q-ps1 (10 runs, 23:17-23:46Z).** No present >= 8 ms in 99 bursts (max 5.0 ms; every present >= 3 ms was ~0.5-0.9
+ms compose + ~2.5 ms broker round trip). Against 6 of 186 on 10.0.2 that is Fisher p 0.075 -- suggestive, not
+established. The echo tail came back at the same rate: 3 of 78 typing samples > 5 ms (12.0, 7.3, 14.5 ms -- the last
+on the first key after an idle window), all in one run, with no compositor or broker line near any. My parser
+first counted 91 bursts: a harness verdict line ("LS-CI PASS") had landed inside a guest line, and my rejoin only
+knew RECORD lines; 99 after the fix.
+
+**The kernel half.** 9a112732e (design_wakelat_instrument.md): ready_on stamps the wake; the switch-in measures
+runnable-to-running and keeps the first one >= 2 ms after the boot banner, with the CPU, whether it was idle, and when
+that CPU's WFI returned; the thread says it at its next sleep through the console's TX ring. q-ps2's first two runs:
+3-4 such wakes per run, and the ones that matter read idle=1 with the WFI exit ~ the delay -- 4.1 ms twice, which is
+TICKLESS_IDLE_BACKSTOP_NS. Either a kick reached a parked CPU and did not wake it (the platform's), or the thread
+queued on a busy CPU while an idle one parked starved and only stole it at its backstop (ours). 8f7f17c4e makes the
+line say which: where ready_on placed the thread, which CPU woke it, whether the idle CPU's WFI ended before or at its
+one-shot, whether that park began starved, and when it last received an IPI. q-ps2 stopped after R2 for it; q-ps3
+(18 runs) is running.
+
 ## 2026-11-19 (corona, 20:58Z-22:00Z): the boot stalls follow the host, and the mechanism stays inside macOS
 
 **Why.** After the upgrade, OPEN-BUGS 08:00Z still read "memory strongly implicated, not proven" -- and `sample` could
