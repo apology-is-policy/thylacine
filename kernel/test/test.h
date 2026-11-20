@@ -97,6 +97,20 @@ int test_image_lookup(const char *path, const char *key, const void **blob, size
 // from reading as a failure per probe.
 int test_probe_lookup(const char *path, const void **blob, size_t *size);
 
+// A heap buffer the runner owns, at least 16-byte aligned, so a large test
+// buffer costs the kernel image nothing (every static counts against its 8 MiB
+// window, ARCH 6.2). Valid until the test returns; the runner frees it once no
+// child is left to read it, and otherwise holds it for good. Hand it to a forked
+// child only, never to a kernel thread that can outlive the test. NULL, with the
+// test failed, when the heap refuses or the test already holds
+// TEST_SCRATCH_MAX.
+#define TEST_SCRATCH_MAX 4u
+void *test_scratch(size_t n);
+
+// test_probe_lookup, then a copy into test scratch: a ramfs file's bytes are
+// only 4-byte aligned, and the ELF loader wants more.
+int test_probe_stage(const char *path, const void **blob, size_t *size);
+
 // What a test needs from the machine, named by the bootargs word the launcher
 // (tools/run-vm.sh) adds once per instance it attached: thylacine.virtio-<kind>
 // per virtio-mmio device, thylacine.virtio-pci-<kind> per virtio PCI function,

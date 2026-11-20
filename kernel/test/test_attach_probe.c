@@ -69,11 +69,6 @@
 
 #include <thylacine/9p_wire.h>
 
-// attach-probe ≈ 15 KiB at the current libt + inline-stub footprint.
-// 32 KiB cap matches the /pipe-probe headroom.
-#define ATTACH_PROBE_BLOB_MAX 32768
-static _Alignas(16) u8 g_attach_probe_blob[ATTACH_PROBE_BLOB_MAX];
-
 // =============================================================================
 // Kernel-thread 9P responder.
 // =============================================================================
@@ -375,17 +370,11 @@ static void attach_probe_exec_thunk(void *arg) {
 // =============================================================================
 
 void test_attach_probe_round_trip(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = test_probe_lookup("bin/attach-probe", &cpio_blob, &size);
+    int rc = test_probe_stage("bin/attach-probe", &staged, &size);
     if (rc != 0) return;
-
-    TEST_ASSERT(size <= ATTACH_PROBE_BLOB_MAX,
-                "attach-probe binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_attach_probe_blob[i] = src[i];
 
     uart_puts("    /attach-probe size=");
     uart_putdec((u64)size);
@@ -440,7 +429,7 @@ void test_attach_probe_round_trip(void) {
     // 3. rfork the probe Proc + exec. Handle_alloc inside the thunk
     //    consumes the c2s_wr / s2c_rd refs.
     struct attach_probe_exec_args args = {
-        .blob         = g_attach_probe_blob,
+        .blob         = staged,
         .size         = size,
         .tx_for_probe = c2s_wr,
         .rx_for_probe = s2c_rd,

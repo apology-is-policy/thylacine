@@ -375,6 +375,8 @@ struct test_caught_leg test_caught_run(struct Proc *p, long (*call)(void *arg),
 // ---------------------------------------------------------------------------
 
 static void test_harness_skip_line_composes_clean(void);   // beside the composer, below
+static void test_harness_scratch_is_runner_owned(void);     // beside test_scratch, below
+static void test_harness_scratch_freed_after_its_test(void);
 
 // ---------------------------------------------------------------------------
 // Registry. Sentinel-terminated.
@@ -393,6 +395,8 @@ struct test_case g_tests[] = {
     { "dtb.pci_mem_window64",          test_dtb_pci_mem_window64,          false, NULL },
     { "dtb.bootargs_whole_words",      test_dtb_bootargs_whole_words,      false, NULL },
     { "harness.skip_line_composes_clean", test_harness_skip_line_composes_clean, false, NULL },
+    { "harness.scratch_is_runner_owned", test_harness_scratch_is_runner_owned, false, NULL },
+    { "harness.scratch_freed_after_its_test", test_harness_scratch_freed_after_its_test, false, NULL },
     { "phys.alloc_smoke",              test_phys_alloc_smoke,              false, NULL },
     { "phys.leak_10k",                 test_phys_leak_10k,                 false, NULL },
     { "phys.drain_meets_live_owners",  test_phys_drain_meets_live_owners,  false, NULL },
@@ -3748,6 +3752,85 @@ int test_probe_lookup(const char *path, const void **blob, size_t *size) {
     return test_image_lookup(path, "bin/joey", blob, size);
 }
 
+static void *g_test_scratch[TEST_SCRATCH_MAX];
+static u64 g_test_scratch_freed;
+
+void *test_scratch(size_t n) {
+    for (u32 k = 0; k < TEST_SCRATCH_MAX; k++) {
+        if (g_test_scratch[k]) continue;
+        void *p = n ? kzalloc(n, 0) : NULL;   // zeroed: the start a static gives
+        if (!p) {
+            test_fail("test_scratch: the heap refused the buffer");
+            return NULL;
+        }
+        if (((uintptr_t)p & 15u) != 0) {
+            kfree(p);
+            test_fail("test_scratch: the heap returned a buffer under 16-byte alignment");
+            return NULL;
+        }
+        g_test_scratch[k] = p;
+        return p;
+    }
+    test_fail("test_scratch: the test already holds TEST_SCRATCH_MAX buffers");
+    return NULL;
+}
+
+int test_probe_stage(const char *path, const void **blob, size_t *size) {
+    const void *src = NULL;
+    size_t n = 0;
+    if (test_probe_lookup(path, &src, &n) != 0) return -1;
+    u8 *dst = test_scratch(n);
+    if (!dst) return -1;
+    const u8 *s = (const u8 *)src;
+    for (size_t i = 0; i < n; i++) dst[i] = s[i];
+    *blob = dst;
+    *size = n;
+    return 0;
+}
+
+// An exec child reads its image from scratch, so a buffer is freed only when no
+// child of the suite is left alive; while one may be, it is held, never reused.
+static u32 test_scratch_release(bool childless) {
+    u32 held = 0;
+    for (u32 k = 0; k < TEST_SCRATCH_MAX; k++) {
+        if (!g_test_scratch[k]) continue;
+        if (childless) {
+            kfree(g_test_scratch[k]);
+            g_test_scratch_freed++;
+        } else {
+            held++;
+        }
+        g_test_scratch[k] = NULL;
+    }
+    return held;
+}
+
+static u32 test_scratch_live(void) {
+    u32 live = 0;
+    for (u32 k = 0; k < TEST_SCRATCH_MAX; k++) live += g_test_scratch[k] != NULL;
+    return live;
+}
+
+// harness.scratch_is_runner_owned, then harness.scratch_freed_after_its_test:
+// the second row must follow the first. The first returns holding a buffer; with
+// no child alive, the runner frees it before the second runs.
+static u64 g_scratch_pair_freed;
+
+static void test_harness_scratch_is_runner_owned(void) {
+    u8 *p = test_scratch(4096);
+    TEST_ASSERT(p != NULL, "test_scratch(4096) failed");
+    TEST_ASSERT(((uintptr_t)p & 15u) == 0, "test scratch is under 16-byte alignment");
+    for (u32 i = 0; i < 4096u; i++) p[i] = (u8)i;
+    TEST_ASSERT(test_scratch_live() == 1, "the buffer is not on the runner's list");
+    g_scratch_pair_freed = g_test_scratch_freed;
+}
+
+static void test_harness_scratch_freed_after_its_test(void) {
+    TEST_ASSERT(test_scratch_live() == 0, "a buffer from the previous test is still on the runner's list");
+    TEST_ASSERT(g_test_scratch_freed == g_scratch_pair_freed + 1,
+        "the previous test's scratch was not freed after it returned: the runner held or leaked it");
+}
+
 bool test_requires(bool present, const char *token, u32 nth, bool exact, const char *absent) {
     u32 declared = dtb_bootargs_count(token);
     struct composer c = { g_composed_fail_msg, sizeof(g_composed_fail_msg), 0 };
@@ -3982,7 +4065,7 @@ void test_run_all(void) {
         // every later wait is one behind and the reds land far from the cause. A
         // dying one gets a moment to finish; one that stays alive is reported once.
         u32 strays = 0;
-        bool stray_alive = false;
+        bool stray_alive = false, childless = false;
         u64 stray_deadline = timer_now_ns() + TEST_STRAY_WAIT_NS;
         for (;;) {
             int stray_status = -1;
@@ -3991,7 +4074,10 @@ void test_run_all(void) {
                 strays++;
                 continue;
             }
-            if (rc < 0 || standing_child) break;
+            if (rc < 0 || standing_child) {
+                childless = rc == -1;   // no child at all, so none can read its scratch
+                break;
+            }
             if (timer_now_ns() >= stray_deadline) {
                 stray_alive = standing_child = true;
                 break;
@@ -4006,6 +4092,14 @@ void test_run_all(void) {
             uart_puts(") ");
             if (!current_test->failed)
                 test_fail("test left a child behind (see STRAY-CHILD)");
+        }
+
+        // A stray is already a red; its scratch is only kept from it.
+        u32 scratch_held = test_scratch_release(childless);
+        if (scratch_held != 0) {
+            uart_puts("SCRATCH-HELD(");
+            uart_putdec(scratch_held);
+            uart_puts(") ");
         }
 
         // #134: a bounded wait inside a CHILD PROC's entry thunk cannot fail the

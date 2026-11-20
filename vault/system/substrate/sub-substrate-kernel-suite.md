@@ -9,7 +9,7 @@ code:
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
-updated: 2026-11-03
+updated: 2026-11-20
 ---
 
 ## Purpose
@@ -100,6 +100,8 @@ the same prefix, no numbers, no verdict word.
 **Ledger check.** After each test the runner prints `ACCOUNT-UNPAIRED` and reddens the test if a memory account pairing broke, then clears the count: [[sub-kernel-accounts]].
 
 **Overrefund check.** The same for an address space's own counts: `ADDRSPACE-OVERREFUND` and a red test when one was refunded past zero, the read and the clear one exchange, so a count landing on another CPU between them is not lost ([[sub-kernel-addrspace]]). A test that refunds past zero on purpose (`resource.vma_cap`, `resource.page_charge_caps`, `addrspace.overrefund_is_counted`) asserts the count moved and first takes back exactly the counts it made (`addrspace_overrefunds_forgive_for_test`, floored), so another CPU's count still reaches the runner.
+
+**Test scratch.** `test_scratch(n)` hands a test a zeroed heap buffer, at least 16-byte aligned, that the runner owns, and `test_probe_stage` stages a probe binary from the ramfs into one (a ramfs file's bytes are only 4-byte aligned, and the ELF loader casts its headers). The runner frees a test's buffers after the stray-child sweep, and only when `wait_pid_for` answers -1, no child at all: an exec child reads its image from the buffer, so while any child may live the buffers are held for good and the runner prints `SCRATCH-HELD(n)` (the stray is already a red). It exists because every test static counts against the kernel image's 8 MiB window and its link-time floor ([[sub-kernel-boot-entry]]): a large test buffer belongs here, not in BSS. Two adjacent rows, `harness.scratch_is_runner_owned` then `harness.scratch_freed_after_its_test`, witness the release. A buffer handed to a kernel thread that outlives its test is outside the contract.
 
 ## Data structures
 

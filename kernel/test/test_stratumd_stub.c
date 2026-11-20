@@ -71,15 +71,6 @@
 
 #include "../../arch/arm64/uart.h"
 
-// Each userspace binary at this chunk is well under 32 KiB.
-// (attach-probe ≈ 15 KiB; stratumd-stub similar.)
-#define STUB_BLOB_MAX 32768
-
-// Two independent buffers — one per Proc — since the rfork'd children
-// run concurrently and exec_setup reads from the blob asynchronously.
-static _Alignas(16) u8 g_stub_blob[STUB_BLOB_MAX];
-static _Alignas(16) u8 g_client_blob[STUB_BLOB_MAX];
-
 struct stub_exec_args {
     const void   *blob;
     size_t        size;
@@ -143,24 +134,6 @@ static void stub_exec_thunk(void *arg) {
     userland_enter(entry, sp);
 }
 
-// Returns -1 after failing or skipping the test; a binary too large for its
-// buffer is a FAIL in every image, never a skip.
-static int load_binary(const char *name, u8 *dst, size_t dst_cap, size_t *out_size) {
-    const void *cpio_blob = NULL;
-    size_t      size = 0;
-
-    if (test_probe_lookup(name, &cpio_blob, &size) != 0) return -1;
-    if (size > dst_cap) {
-        test_fail("ramfs binary too large for its static buffer");
-        return -1;
-    }
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) dst[i] = src[i];
-    *out_size = size;
-    return 0;
-}
-
 // Reap one zombie child by pid. Returns 0 on success, -1 on mismatch.
 // wait_pid may return either child first; the caller handles ordering.
 static int reap_one(int *out_pid, int *out_status) {
@@ -171,11 +144,13 @@ static int reap_one(int *out_pid, int *out_status) {
 
 void test_stratumd_stub_round_trip(void) {
     size_t stub_size = 0, client_size = 0;
+    // One buffer per Proc: the two children exec concurrently.
+    const void *stub_blob = NULL, *client_blob = NULL;
     int rc;
 
-    rc = load_binary("bin/stratumd-stub", g_stub_blob, STUB_BLOB_MAX, &stub_size);
+    rc = test_probe_stage("bin/stratumd-stub", &stub_blob, &stub_size);
     if (rc != 0) return;
-    rc = load_binary("bin/attach-probe", g_client_blob, STUB_BLOB_MAX, &client_size);
+    rc = test_probe_stage("bin/attach-probe", &client_blob, &client_size);
     if (rc != 0) return;
 
     uart_puts("    /stratumd-stub size=");
@@ -197,7 +172,7 @@ void test_stratumd_stub_round_trip(void) {
     // closer to production sequencing where the server is ready before
     // the client connects.
     struct stub_exec_args stub_args = {
-        .blob       = g_stub_blob,
+        .blob       = stub_blob,
         .size       = stub_size,
         .fd0_spoor  = c2s_rd,
         .fd1_spoor  = s2c_wr,
@@ -207,7 +182,7 @@ void test_stratumd_stub_round_trip(void) {
     TEST_ASSERT(stub_pid > 0, "rfork for /stratumd-stub failed");
 
     struct stub_exec_args client_args = {
-        .blob       = g_client_blob,
+        .blob       = client_blob,
         .size       = client_size,
         .fd0_spoor  = c2s_wr,
         .fd1_spoor  = s2c_rd,
@@ -267,11 +242,13 @@ void test_stratumd_stub_round_trip(void) {
 
 void test_stratumd_stub_fs_round_trip(void) {
     size_t stub_size = 0, probe_size = 0;
+    // One buffer per Proc: the two children exec concurrently.
+    const void *stub_blob = NULL, *client_blob = NULL;
     int rc;
 
-    rc = load_binary("bin/stratumd-stub", g_stub_blob, STUB_BLOB_MAX, &stub_size);
+    rc = test_probe_stage("bin/stratumd-stub", &stub_blob, &stub_size);
     if (rc != 0) return;
-    rc = load_binary("bin/stub-fs-probe", g_client_blob, STUB_BLOB_MAX, &probe_size);
+    rc = test_probe_stage("bin/stub-fs-probe", &client_blob, &probe_size);
     if (rc != 0) return;
 
     uart_puts("    /stratumd-stub size=");
@@ -288,7 +265,7 @@ void test_stratumd_stub_fs_round_trip(void) {
         "pipe_create s2c (stub → probe)");
 
     struct stub_exec_args stub_args = {
-        .blob       = g_stub_blob,
+        .blob       = stub_blob,
         .size       = stub_size,
         .fd0_spoor  = c2s_rd,
         .fd1_spoor  = s2c_wr,
@@ -298,7 +275,7 @@ void test_stratumd_stub_fs_round_trip(void) {
     TEST_ASSERT(stub_pid > 0, "rfork for /stratumd-stub failed");
 
     struct stub_exec_args probe_args = {
-        .blob       = g_client_blob,
+        .blob       = client_blob,
         .size       = probe_size,
         .fd0_spoor  = c2s_wr,
         .fd1_spoor  = s2c_rd,
@@ -346,11 +323,13 @@ void test_stratumd_stub_fs_round_trip(void) {
 // path, not just through raw-wire mirroring.
 void test_stratumd_stub_walk_round_trip(void) {
     size_t stub_size = 0, probe_size = 0;
+    // One buffer per Proc: the two children exec concurrently.
+    const void *stub_blob = NULL, *client_blob = NULL;
     int rc;
 
-    rc = load_binary("bin/stratumd-stub", g_stub_blob, STUB_BLOB_MAX, &stub_size);
+    rc = test_probe_stage("bin/stratumd-stub", &stub_blob, &stub_size);
     if (rc != 0) return;
-    rc = load_binary("bin/stub-walk-probe", g_client_blob, STUB_BLOB_MAX, &probe_size);
+    rc = test_probe_stage("bin/stub-walk-probe", &client_blob, &probe_size);
     if (rc != 0) return;
 
     uart_puts("    /stratumd-stub size=");
@@ -367,7 +346,7 @@ void test_stratumd_stub_walk_round_trip(void) {
         "pipe_create s2c (stub → probe)");
 
     struct stub_exec_args stub_args = {
-        .blob       = g_stub_blob,
+        .blob       = stub_blob,
         .size       = stub_size,
         .fd0_spoor  = c2s_rd,
         .fd1_spoor  = s2c_wr,
@@ -377,7 +356,7 @@ void test_stratumd_stub_walk_round_trip(void) {
     TEST_ASSERT(stub_pid > 0, "rfork for /stratumd-stub failed");
 
     struct stub_exec_args probe_args = {
-        .blob       = g_client_blob,
+        .blob       = client_blob,
         .size       = probe_size,
         .fd0_spoor  = c2s_wr,
         .fd1_spoor  = s2c_rd,

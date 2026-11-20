@@ -61,11 +61,6 @@
 
 #include "../../arch/arm64/uart.h"
 
-// 16 KiB per blob (P4-image-shrink convention; every userspace binary
-// fits under 16 KiB with -z max-page-size=4096 on both Rust + C sides).
-#define VIRTIO_BLK_RW_BLOB_MAX 32768
-static _Alignas(16) u8 g_virtio_blk_rw_blob[VIRTIO_BLK_RW_BLOB_MAX];
-
 struct virtio_blk_rw_exec_args {
     const void *blob;
     size_t      size;
@@ -106,10 +101,10 @@ static void virtio_blk_rw_exec_thunk(void *arg) {
 }
 
 void test_virtio_blk_rw_rfork_with_caps(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = test_probe_lookup("bin/virtio-blk-rw", &cpio_blob, &size);
+    int rc = test_probe_stage("bin/virtio-blk-rw", &staged, &size);
     if (rc != 0) return;
 
     // Same rule as virtio-blk-probe: skip only when the launcher declared
@@ -118,12 +113,6 @@ void test_virtio_blk_rw_rfork_with_caps(void) {
         test_virtio_device(VIRTIO_DEVICE_ID_BLOCK, "thylacine.virtio-blk");
     if (!blk_dev) return;
 
-    TEST_ASSERT(size <= VIRTIO_BLK_RW_BLOB_MAX,
-                "virtio-blk-rw binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_virtio_blk_rw_blob[i] = src[i];
-
     uart_puts("    /virtio-blk-rw size=");
     uart_putdec((u64)size);
     uart_puts(" bytes; blk_dev pa=");
@@ -131,7 +120,7 @@ void test_virtio_blk_rw_rfork_with_caps(void) {
     uart_puts(" → rfork_with_caps(CAP_HW_CREATE)\n");
 
     struct virtio_blk_rw_exec_args args = {
-        .blob = g_virtio_blk_rw_blob, .size = size
+        .blob = staged, .size = size
     };
 
     int pid = rfork_with_caps(RFPROC, virtio_blk_rw_exec_thunk, &args,

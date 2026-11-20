@@ -58,13 +58,6 @@
 
 #include "../../arch/arm64/uart.h"
 
-// 8-aligned static buffer for the loaded ELF blob (R5-G F61 alignment
-// requirement on the Ehdr cast in exec_setup). Sized to match the P4-K
-// convention (16 KiB) after every userspace binary dropped under 16 KiB
-// with -z max-page-size=4096 applied to both Rust and C toolchains.
-#define MMIO_PROBE_BLOB_MAX 16384
-static _Alignas(16) u8 g_mmio_probe_blob[MMIO_PROBE_BLOB_MAX];
-
 struct mmio_probe_exec_args {
     const void *blob;
     size_t      size;
@@ -108,24 +101,18 @@ static void mmio_probe_exec_thunk(void *arg) {
 }
 
 void test_mmio_probe_rfork_with_caps(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = test_probe_lookup("bin/mmio-probe", &cpio_blob, &size);
+    int rc = test_probe_stage("bin/mmio-probe", &staged, &size);
     if (rc != 0) return;
-
-    TEST_ASSERT(size <= MMIO_PROBE_BLOB_MAX,
-                "mmio-probe binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_mmio_probe_blob[i] = src[i];
 
     uart_puts("    /mmio-probe size=");
     uart_putdec((u64)size);
     uart_puts(" bytes → rfork_with_caps(CAP_HW_CREATE)\n");
 
     struct mmio_probe_exec_args args = {
-        .blob = g_mmio_probe_blob, .size = size
+        .blob = staged, .size = size
     };
 
     // Grant the child exactly CAP_HW_CREATE (kproc has CAP_ALL = at

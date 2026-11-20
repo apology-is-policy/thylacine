@@ -75,10 +75,6 @@
 #define VIRTIO_MMIO_SLOT_STRIDE  0x200ull
 #define VIRTIO_MMIO_GIC_INTID_BASE  (32u + 16u)  // = 48
 
-// Same 16-KiB convention as test_virtio_blk_probe.c (P4-image-shrink).
-#define VIRTIO_BLK_PROBE_BLOB_MAX 32768
-static _Alignas(16) u8 g_blk_probe_blob[VIRTIO_BLK_PROBE_BLOB_MAX];
-
 struct crash_exec_args {
     const void *blob;
     size_t      size;
@@ -145,20 +141,15 @@ static int spawn_blk_probe_and_reap(struct crash_exec_args *args, const char *la
 }
 
 void test_driver_crash_recovery(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = test_probe_lookup("bin/virtio-blk-probe", &cpio_blob, &size);
+    int rc = test_probe_stage("bin/virtio-blk-probe", &staged, &size);
     if (rc != 0) return;
 
     struct virtio_mmio_dev *blk_dev =
         test_virtio_device(VIRTIO_DEVICE_ID_BLOCK, "thylacine.virtio-blk");
     if (!blk_dev) return;
-
-    TEST_ASSERT(size <= VIRTIO_BLK_PROBE_BLOB_MAX,
-                "virtio-blk-probe binary too large for crash-recovery buffer");
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_blk_probe_blob[i] = src[i];
 
     // Derive the INTID the userspace driver subscribes to. Mirrors
     // usr/virtio-blk-probe/src/main.rs: intid = 48 + slot, where
@@ -185,7 +176,7 @@ void test_driver_crash_recovery(void) {
                 "virtio-blk INTID already claimed before first spawn");
 
     struct crash_exec_args args = {
-        .blob = g_blk_probe_blob, .size = size
+        .blob = staged, .size = size
     };
 
     // --- Round 1: spawn child A, run, reap, verify release. ---

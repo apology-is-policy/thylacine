@@ -57,14 +57,6 @@
 
 #include "../../arch/arm64/uart.h"
 
-// 16 KiB blob cap. P4-K landed `-z max-page-size=4096` in
-// usr/.cargo/config.toml, which closed rust-lld's 64-KiB
-// MAXPAGESIZE-driven file gap; the virtio-gpu release ELF lives at
-// ~12 KiB (versus ~73 KiB pre-flag). 16 KiB gives ~4 KiB headroom per
-// probe + keeps the kernel-side .bss reservation modest.
-#define VIRTIO_GPU_PROBE_BLOB_MAX 32768
-static _Alignas(16) u8 g_virtio_gpu_probe_blob[VIRTIO_GPU_PROBE_BLOB_MAX];
-
 struct virtio_gpu_probe_exec_args {
     const void *blob;
     size_t      size;
@@ -105,21 +97,15 @@ static void virtio_gpu_probe_exec_thunk(void *arg) {
 }
 
 void test_virtio_gpu_probe_rfork_with_caps(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = test_probe_lookup("bin/virtio-gpu", &cpio_blob, &size);
+    int rc = test_probe_stage("bin/virtio-gpu", &staged, &size);
     if (rc != 0) return;
 
     struct virtio_mmio_dev *gpu_dev =
         test_virtio_device(VIRTIO_DEVICE_ID_GPU, "thylacine.virtio-gpu");
     if (!gpu_dev) return;
-
-    TEST_ASSERT(size <= VIRTIO_GPU_PROBE_BLOB_MAX,
-                "virtio-gpu binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_virtio_gpu_probe_blob[i] = src[i];
 
     uart_puts("    /virtio-gpu size=");
     uart_putdec((u64)size);
@@ -128,7 +114,7 @@ void test_virtio_gpu_probe_rfork_with_caps(void) {
     uart_puts(" → rfork_with_caps(CAP_HW_CREATE)\n");
 
     struct virtio_gpu_probe_exec_args args = {
-        .blob = g_virtio_gpu_probe_blob, .size = size
+        .blob = staged, .size = size
     };
 
     int pid = rfork_with_caps(RFPROC, virtio_gpu_probe_exec_thunk, &args,
