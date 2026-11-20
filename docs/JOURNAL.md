@@ -22,6 +22,60 @@ needed the operator.
 
 
 ---
+## 2026-11-20 01:22Z to 01:49Z: Stratum o1b2 (the drain's covering promote with s->lock free), written, waiting for the Mac
+
+**What o1b2 is.** o1b left one promote holding `s->lock` across a whole
+record's read, decrypt, encrypt and device writes: `stm_sync_promote_cold_at`,
+which the drain's covering write calls to split a legacy COLD record longer
+than the recordsize (up to 32 MiB under one hold). OPEN-BUGS 2026-11-19T23:49Z
+(g). Written in the Stratum worktree `o1b2-work` (branch `o1b2` on `6013671`),
+uncommitted; diff saved at `stratum-private/o1b2w/o1b2-wip.diff`.
+
+**What I read before designing.** Every cover call site is one of two kinds:
+inside a drain callback, which runs under the dirty buffer's single mutex
+(`dirty_buffer.c`: `drain_ino` and `drain_inodes` hold `buf->mu` across every
+callback) with this thread as the sync's drainer; or a direct write, inside
+`fs_write`'s txn span. So no reclaim commit can land in a cover's unlocked
+span: the span holds the reclaim off in the direct case, and in the drain case
+the reclaim drains (and so takes `buf->mu`) before it commits. That means the
+cover must NOT take a txn span: inside a drain it would deadlock against a
+reclaim that holds txn exclusive and waits for `buf->mu`. The same argument
+seems to refute OPEN-BUGS 23:00Z (a) for drain writes; a new test is meant to
+show it before I write that down.
+
+**The design**, recorded in memory (design_x6r5_o1_chunk.md 01:36Z):
+- The unlocked try is shared with o1b's promote (`promote_span`). It returns
+  holding `s->lock`, so a caller can run the locked body in the same hold.
+- A failed unlocked read gives its blocks back, not PENDING. Nothing was
+  written to them. Inside a drain they return to the dirty reservation, where
+  PENDING blocks would leave the drain short until a commit. This applies to
+  o1b's promote too.
+- The cover runs its checks with `rec_bad` in the first hold, which is
+  authoritative there. Four cases run the fully locked body on the record at
+  the offset then, in the same hold: a refused reservation, a failed read, a
+  changed record and a fifth try. That body alone decides `rec_bad`, and it
+  reads before it reserves. So an unreadable record on a full pool is still
+  dropped, not left to fail every commit (the O1 class).
+- The price: a drain cover reads an unreadable record three times before the
+  drop (one unlocked read, then the locked body's two passes; never fewer than
+  vote 146's two), and a direct write's cover reads it twice.
+
+**Tests and sabotages.** Seven new tests:
+- lock-free reads and writes, sync-direct and in a drain under EX;
+- a replaced record promoted by the fallback;
+- a closed gen goes again;
+- four lost keys, then the locked body;
+- a failed read judged by the locked body, with its blocks given back;
+- a refused reservation judged by the locked body;
+- a drain cover against a reclaim that holds txn exclusive but cannot commit.
+
+The locked controls of o1b's tests move to a new hooks-only
+`stm_sync_promote_cold_at_locked_for_test`. The sabotage runner
+`o1b2w/o1b2sab.py` has 37 sabotages, o1b's re-anchored plus the cover's. Every
+sabotaged variant passes the syntax check, and a planted error fails it.
+Nothing is built or run yet: the Mac lease is queued (thyla-wake, lease script
+`o1b2w/lease-o1b2.sh`). The holotype round follows the lease.
+
 ## 2026-11-19 23:52Z to 2026-11-20 01:19Z: Stratum o1b, review rounds 2 and 3 closed, landed on Stratum main (`6013671`)
 
 **Round 2's fixes, and one I changed.** Round 2 (0/0/0/6) asked, among texts
