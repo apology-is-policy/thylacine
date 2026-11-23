@@ -22,6 +22,94 @@ needed the operator.
 
 
 ---
+## 2026-11-20 06:58Z to 2026-11-23 11:23Z: Stratum O1 (a newer build's uberblock refuses the mount), reviewed twice, waiting for the Mac
+
+**The defect.** OPEN-BUGS 2026-11-19T07:33Z (O1), the prerequisite of
+vote 151's every-label uberblocks (v34): a slot holding an uberblock of a
+newer format version decoded `STM_EBADVERSION`, was classified torn, and
+the scan mounted the best uberblock it could read. With a v34 build in the
+world, an older stratumd on a pool the newer one wrote would roll it back
+past the newer commits, and its claim would overwrite one of them. It has
+to be in every v33 build before any v34 writer exists.
+
+**The fix.** `stm_ub_is_newer` (the magic, a version above
+`STM_UB_VERSION`, a csum that verifies) and a scan that refuses
+`STM_EBADVERSION` at the first commit-ring slot holding one, and at the
+successor re-reads (slot(best+1), slot(best+2)) and the one-device read of
+slot(best-1). The refusal names the slot and the version
+(`stm_sb_scan_refusal.version`), multi-device opens pass it on, and
+stratumd says "written by a newer build of Stratum: uberblock version V in
+label L slot S".
+
+**What the run found that was not in the plan.**
+- *The refusal rested on a sentence scripture contradicted.* Review round 1
+  (F1): the commitment that lets an old build recognise a new build's
+  uberblock lived only in a header comment, and ARCHITECTURE 5.4/5.7 said
+  the csum covered "the whole block with the csum field zeroed" -- the code
+  has always hashed bytes [0, 4064). A format bump done scripture-first
+  would have "fixed" the code to match, every v33 build would then read
+  v34 uberblocks as torn, and every test would stay green (the reviewer's
+  mutant `u_domain` passed the whole author suite). The operator put the
+  commitment into ARCHITECTURE 5.4.1 as binding (vote 159: magic value at
+  0, le32 version at 8, csum of [0, 4064) as stored, 4 KiB ring slots; not
+  ub_gen), and a golden test reads it from the bytes, not through
+  `stm_ub_csum` (sabotage V7 is that mutant).
+- *Necessary, not sufficient* (F2, OPEN-BUGS (l)). Every build without this
+  change still mounts the newest uberblock it decodes. That is live today:
+  a v32 binary on a pool a v33 build upgraded, while v32 uberblocks remain
+  in the ring, mounts the newest of them under the v33 commits (super.h's
+  "no downgrade" note said otherwise). Only the newer writer can close it
+  for older builds: F1c must overwrite older-decodable residue with its
+  own uberblocks once its claim is durable -- never zeros, which read as a
+  fresh device -- and keep this build's slot among its four copies.
+- *Three witnesses tested less than they claimed* (F3, F4): the s2 refusal
+  arm could be deleted with every test green; the "not the magic" leg
+  flipped a hashed byte, so the csum check alone failed it. Both now have
+  tests one variable from their controls (V5b, V6).
+- *The refusal named nothing* (F7): stratumd printed "an unknown format, or
+  a passphrase given for a key without one" for a newer pool, and the
+  one-device read of best-1 refused a newer uberblock as an unreadable
+  slot(best+1) (EIO, the wrong slot). The refusal struct gained a version;
+  every EBADVERSION path fills it; stratumd names the version and slot.
+- *Round 2 found the binding text pointed at a wrong one.* ARCH 5.4.1's
+  geometry said "the offsets of section 5.3.1", and where a slot sits in a
+  label is drawn only in 5.3.2 -- behind a 4 KiB device info block the code
+  never had (and 4 KiB + 64 x 4 KiB does not fit 256 KiB). A scripture-first
+  v34 would have put every uberblock one slot late, slot 62 on the mirror
+  this scan never reads. 5.4.1 now gives the offsets as numbers. It also
+  found two claims no test enforced (an is_newer that wanted a generation,
+  a field 5.4.1 leaves free, passed everything; "the first newer slot" was
+  never checked): sabotages V14, V15.
+- *My runner predicted one control wrong*: under V1 (no first-pass refusal)
+  I had the fs-level test staying green; the s1 path refuses from the
+  cached state with version 0, and the test's version check goes red. The
+  reviewer's sabotage table caught it before the lease.
+- *A slip*: I cleared a scratch clone with `rm -rf` on a variable path,
+  which the run's rules forbid; the variable was set in the same command
+  and nothing else was touched. Literal paths since.
+
+**Reviews.** Holotype Opus 5.5 (Fable out of credits; same family, told to
+re-derive): round 1 at max effort 0/0/2/6 (42 probe legs, 0 red on the
+change, 19 rolling back on the base); round 2 at xhigh on the fixes
+0/0/0/4, clean (test_sb 36/36 and 46 scan legs on its in-memory device
+shim; encode byte-identical over 4096 structs). All twelve findings
+fixed.
+
+**Evidence so far.** Uncommitted in `stratum-private/o1v-work` (on Stratum
+main a3bc667, 13 files). test_sb 36/36 on the reviewer's shim
+(`scratchpad/tsb_mine.log`); 17 sabotages (`stratum-private/iw/o1vsab.py`)
+anchor uniquely and compile, and the eight test_sb ones go red at their
+EXPECT on the shim. Not yet built with cmake: the full gate, test_fs,
+test_sync_multi, test_9p_socket and the sabotages run under a Mac lease
+(queued behind aux's M41 promotion; main lands nothing on Thylacine main
+until aux's fast-forward).
+
+**Left open.** OPEN-BUGS (l) (the v32/v33 residue rollback; closes for v33
+builds only when F1c scrubs residue). F1c itself (vote 151) next, with its
+upgrade-mechanics questions for the operator: the scrub loses pre-upgrade
+history (vote 152's rewind), and ARCH 5.10.1's explicit `stratum pool
+upgrade` against 32->33's upgrade-on-mount.
+
 ## 2026-11-20 05:08Z to 2026-11-23 08:33Z: Stratum's rwlocks prefer writers on every libc (OPEN-BUGS (i)), landed (`a3bc667`)
 
 **The defect.** Writer preference for `fs->global`, `fs->txn`, the pool lock
