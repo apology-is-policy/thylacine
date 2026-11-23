@@ -22,6 +22,39 @@ needed the operator.
 
 
 ---
+## 2026-11-23 (corona, 11:08Z-13:06Z): a gate that reads C as text gets a leg that does not, and a 2.75 s park turns out to be the host's
+
+**Round 3 found what the text legs could not see.** The Opus 5.5 xhigh round on 542872a92 found 0/1/5/12 (work/nov03-mm1/
+mfl-audit-r3.txt). The P1: the classifiers look at the token left of a `*` or `(`, and after a preprocessor line that token is
+`endif` or a `#define`'s value or name -- so `*p = 0;` right after `#endif`, and `#define RD(p) *(p)`, passed both legs. Two of the
+P2s and two P3s were regressions my round-2 fixes opened. My own probes during the round found one more (a parameter declared
+`volatile u32 regs[]` is a pointer nobody tracked; mfl-self-r3.txt). Three rounds, each finding holes the last one's fixes made:
+the treadmill was the finding.
+
+**So the gate got clang's view.** I measured before deciding: clang-query on four files agreed with the text legs site for site
+(13 sites, 0.1-0.3 s a unit); over the whole tree a first matcher set disagreed only where it should have been told apart
+(volatile members through a plain pointer are E's, the 8 text-only sites are the fault-test build's). Refined, it agrees exactly:
+271 units, 73 accesses and 22 declarations, every one the text legs report. Leg F (3a6587c4d) runs that over every unit a build
+compiles and requires each site to be one the text legs report, at its line or a macro spelling it; the text legs keep the pins and
+the code no build compiles. Two matcher traps caught by probes before the commit: `pointerType()` does not look through a decayed
+or deduced type (the array parameter and `__auto_type` were missed until `hasCanonicalType`), and a `__typeof__(*p)` read as an
+access until typeLocs were excluded -- except a variable array's bound, which is evaluated, even inside a sizeof. All round-3
+findings fixed or answered (the P3 false positives stay fail-safe); self-test 219 (14 through clang); no site moved on the tree;
+the reviewer's 12 real-tree sabotages red. The mutant batteries were paused for my own lease (below) and are still running; round 4
+is out. The build now needs clang-query beside the compiler (stated in sub-substrate-build).
+
+**q-pb2: the guest arms on time; the host wakes late.** 6 boots, 2525/2525 each (pb2/JUDGEMENT.txt). Every long production park
+armed a <= 4 ms one-shot and exited with ISTATUS set -- the timer condition met on time -- and the vCPU resumed 437-488 ms late. In
+R3 cpu0 and two secondaries stalled together, which per-vCPU wake handling cannot do. So OPEN-BUGS 09:53Z is not a guest defect;
+it is the 11-19 main-loop stall family seen from the production side, on a host at memory pressure 2. I did not name QEMU or macOS:
+the memsamp windows line up only roughly (the sampler's own pgrep calls ran 200-675 ms there, but they do all run long), and the
+serial-size alignment is owed. I paused my own mutant batteries (SIGSTOP) for the run, since eight clang ASTs are exactly the memory
+pressure the probe measures.
+
+**Wrong turns.** Both mac waiters fired at 12:39Z (the second resolved at once because I already held the lease), so q-tel1 lost
+its place; caught at 13:04Z, re-armed behind main and aux. I wrote two predictions-file stamps before measuring them again
+(11:20Z and 11:19Z for 11:16Z); corrected from date -u and stat before anything read them.
+
 ## 2026-11-23 (corona, 10:00Z-11:07Z): two rounds on a gate, a telemetry fix with a witness that must fail first, and four bugs that were fixed and never closed
 
 **The gate's round 1, fixed.** The Opus 5.5 xhigh round on my port of the typed-pointer leg (corona/mmio-forms-leg 1921bb6c6,
