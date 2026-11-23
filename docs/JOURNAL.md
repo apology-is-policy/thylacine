@@ -22,6 +22,45 @@ needed the operator.
 
 
 ---
+## 2026-11-23 (corona, 08:52Z-10:00Z): the boot parks were a coin-flip counter, a gate missed its own idiom, and a secondary slept 2.75 s past a 4 ms timer
+
+**A census, not a round close.** The Opus 5.5 xhigh round on my parked duplicate of the GICv3-under-HVF fix
+(corona/mmio-isv af543af12) came back 0 P0, 1 P1, 1 P2, 5 P3. Its P1 -- `/proc/<pid>/mem` on a device leaf
+extincts the kernel -- was aux's OPEN-BUGS entry of 2026-11-10, already fixed on aux-3-mac-trust (e5e9d7b2e,
+`phys_pa_is_ram` in `cross_proc_resolve`). Before telling aux anything I measured their gate: I planted each
+shape the round named on `tools/check-mmio-forms.py`'s own self-test base. It missed `*((volatile u32 *)b + 2)`,
+`((volatile struct R *)b)->a`, typedef'd and `__typeof__` volatile types, atomics on a volatile cast, and typed
+pointers. Sent on call 0345 turn 11; aux agreed and enqueued it as mine, to land after their promotion.
+
+**The port, and the round that caught me.** corona/mmio-forms-leg 1921bb6c6 (off aux's b7e7bcd40, not on
+main; the freeze) adds legs for typed pointers (D) and volatile members/typedefs (E), pins every RAM use per
+file (I read all 76 lines), and makes every post-link gate failure delete the refused image. Self-test 59, twelve
+mutants red, and a gic.c sabotage the old gate passed. Then its own Opus 5.5 xhigh round: 0 P0, **1 P1**, 5 P2,
+12 P3. The P1 was a regression I introduced: I put a "dereference or multiplication" test in front of leg A's
+plainest case, so `#define REG(o) *(volatile u32 *)(base + (o))` -- the bare-metal register macro, exactly
+the shape that folds into a post-indexed store -- passed the new gate and failed the old one. C cannot
+multiply by a pointer, so a `*` before a pointer cast is always a dereference; the test could only lose
+findings, and no self-test case put a name before the `*`. The P2s: `n * p[i]` hid the element read,
+functions and macros returning a pointer to volatile were invisible (test_phys.c already has one), the
+pinned gic_its.c member is a device pointer, CMake's leaf check still leaves `thylacine.bin`, and the type
+list was closed. Dirty close; fixes and a second round are owed, and none of it lands before aux's ff.
+
+**The 1.5/3/5 s boot parks (OPEN-BUGS 2026-11-20T01:15Z).** Read from code first: in the in-kernel test
+phase a secondary has no timer and no wake IPIs, so its park ends only when some later test IPIs it. I wrote
+"no CPU steals in the test phase" into the predictions and caught it myself mid-run -- the park's first
+`sched()` does steal through `balance_pull`; only the newidle loop is gated -- and appended a dated
+correction before reading any result. q-pb1 (6 boots, probe never committed): tests: 2525/2525 every boot;
+**every** boot has the secondaries parked ~5.1 s at the end of the test phase and ~3.1 s mid-suite;
+`boot-wc` charges one as "starved" only when its single entry sample saw a peer's queue non-empty (R4, R5).
+A telemetry defect. My probe had its own flaw, disclosed: it read the phase at the park's end, so the
+transition-spanning parks were labelled production.
+
+**What the probe was not looking for.** Production parks on secondaries of 50 ms and more with nothing
+runnable at entry -- 18 in one boot, and one of 2751 ms wholly after the transition -- where every
+production park arms a one-shot at most 4 ms out with `CNTV_CTL=ENABLE`. Unexplained; host not measured and
+not assumed. q-pb2 is queued: lateness against the armed target, the timer state at arm and exit, cpu0
+against secondaries, and memsamp on the host throughout.
+
 ## 2026-11-20 (corona, 07:00Z-08:50Z) and 11-23 (08:09Z-): the probe images go to the heap, the link gets a floor, and I left the mac standing for three days
 
 **The cliff.** On main a813bf118 the UBSan test kernel was 0x779000 against kernel.ld's 0x780000 limit (8 MiB window minus the 0x80000 firmware offset): 28 KiB. Every test static grows it, and two of aux's branches had already crossed it without anyone seeing, because the only gates that build the UBSan image (the SMP matrix) are on hold. The census in my scratchpad named sixteen probe-image buffers (twelve of 32 KiB, four of 16 KiB) as the largest block I could move without touching aux's files. They were BSS statics, and ARCH 6.2 already says "test buffers live on the heap", so this was a deviation from ARCH, not a new design.
