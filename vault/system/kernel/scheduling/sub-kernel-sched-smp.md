@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
 validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-11-04
+updated: 2026-11-20
 ---
 ## Purpose
 
@@ -42,9 +42,15 @@ between two steps of a sequence that reads, in source, like a single act.
   peer that places work either sees the announcement and kicks it, or the
   IPI it sends lands pending and the WFI exits on it. This is
   register-then-observe, and it is [[inv-i9]] on the placement path.
-- Secondary CPUs are quiescent during the in-kernel test phase: no
-  self-wake, no stealing, no timer. Production turns all three on at one
-  transition point.
+- In production an idle CPU looks for work **before** it parks: it parks
+  over neither its own queue nor a peer's stealable thread, only over work
+  it cannot take (pinned, or behind a peer lock it could not try-take) or
+  work that arrived after its look and was announced to another idle peer.
+- Secondary CPUs are quiescent during the in-kernel test phase because
+  nothing wakes them: no timer, no notify IPI (so no push placement, no
+  busy-side kick, no newidle pull). Stealing itself is not gated, so a
+  secondary that a test wakes may steal. Production turns the wakes on at
+  the transition after the suite.
 
 ## Mechanism
 
@@ -159,12 +165,12 @@ where the busy-side kick rebalances instead).
 **The idle park** (`sched_idle_park`, shared by cpu0's `bootcpu_idle_main`
 and each secondary's `per_cpu_main` tail) is one IRQ-masked region:
 
-    mask -> idle_in_wfi = true -> sched() -> [#363 re-check loop]
+    mask -> idle_in_wfi = true -> sched() -> [#363 re-check + newidle pull loop]
          -> sample starved -> arm one-shot -> WFI
          -> idle_in_wfi = false -> classify wake source
          -> re-arm periodic tick -> timerwait_tick() -> charge -> unmask
 
-Three parts of that are load-bearing rather than incidental:
+Four parts of that are load-bearing rather than incidental:
 
 - The **flag before the arm and the WFI** is the register-then-observe
   that makes the arm-race safe ([[spec-sched-tickless]]).
@@ -176,6 +182,27 @@ Three parts of that are load-bearing rather than incidental:
   restart its loop — it resumes *inside* the park, past its own
   `sched()`, headed for the arm and the WFI — and no IPI exists for a
   local self-requeue.
+- The **newidle pull**, in the same loop, stops it parking over a *peer's*
+  stealable thread. A CPU whose real thread blocks reaches its idle through
+  `pick_next`, because the in-tree idle sits in a band like any other, so
+  that `sched()` never ran `balance_pull`. When the idle last switched out
+  inside the park (one of the park's own `sched()` calls dispatched the
+  thread, for example a sleeper the post-WFI `timerwait_tick()` woke
+  locally), it resumes past that `sched()` with no steal of its own. A
+  thread the IPI's IRQ-return preemption dispatched instead leaves the idle
+  outside the park, and the next park's top `sched()` steals as before.
+  Without the pull the CPU slept
+  until its one-shot, a busy peer's tick kick or a placement onto it, while
+  the thread waited on a peer that might itself be slow to run it (measured
+  under HVF: 5-6 ms behind a stalled target). With the idle current and its
+  own tree empty, one more `sched()` finds nothing local and steals. An
+  unchanged `nctxt` means nothing was taken (pinned work, a contended lock),
+  and the CPU parks; the busy-side kick still covers the contended case. A
+  taken thread runs, and when it blocks the idle resumes inside the loop.
+  Gated on `g_sched_notify_enabled`, like the push placement and the kick,
+  so a test-phase park behaves as before. Linux does the same (newidle balance
+  from `pick_next_task_fair`); Plan 9's single run queue never needed it.
+  Modelled as `Pull` in [[spec-sched-rebalance]].
 - The **wake-to-running restore** does two jobs. `timer_arm_this_cpu()`
   re-arms the periodic tick so a CPU woken from tickless idle runs the
   placed thread with slice accounting live. But re-arming also
@@ -212,6 +239,20 @@ wake-IPIs off. Before those flip, a secondary is parked in WFI and woken
 only by an explicit IPI. (Without the timer gate, a secondary self-waking
 on its own tick stole a test thread and surfaced as
 `thread_free of RUNNING thread`.)
+
+Production flips them in that order, the timer flag first. A secondary arms
+its tick (`smp_secondary_arm_tick_once`) at whichever comes first: the top
+of its idle loop, or the first IPI it takes after the flag. The IPI leg is
+the one that matters. A parked secondary has no timer, so an IPI is its only
+way out of WFI, and `gic_dispatch` runs the handler before
+`preempt_check_irq` can dispatch what that IPI placed. A thread pushed onto
+it, or stolen by it after a kick, therefore runs with the tick armed, bar
+the few instructions before a thread the masked park dispatched first
+unmasks (a masked region cannot be preempted either way). After the
+broadcast every secondary is armed or holds an IPI that arms it. Before 2026-11-20 the arm was
+at the loop top only and notifications went on first, so a thread pushed
+onto a secondary between the two, or racing its first IPI, ran with no tick
+until it blocked. Witness: `smp.push_onto_unarmed_secondary_arms_first`.
 
 ### Real silicon broke four things at once (#214, Pi 400 / KVM)
 
@@ -396,7 +437,7 @@ a half-initialized CPU that reaches the idle loop is worse than no CPU.
   closed. The comment at the site forbids it in words for this reason.
 - **An idle CPU covers its own timer base and no other.** Every other base
   has its own CPU ([[sub-kernel-rendez]]). A secondary marks `tick_armed`
-  (`sched_mark_tick_armed`, right after `timer_arm_this_cpu` in `per_cpu_main`);
+  (`sched_mark_tick_armed`, inside `smp_secondary_arm_tick_once`, on either leg);
   until then its sleepers link on cpu0's base and kick cpu0, so no deadline
   sits on a base with no tick.
 - **The park's ordering is fixed**: announce, then `sched()`, then the

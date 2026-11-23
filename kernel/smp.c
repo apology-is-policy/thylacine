@@ -109,16 +109,15 @@ unsigned smp_cpu_idx_self(void) {
 // P2-Cdc: handler for IPI_RESCHED.
 //
 // Called from gic_dispatch via vectors.S IRQ slot when SGI 0 is
-// received on any CPU. Increments this CPU's receive counter (for
-// observability) and otherwise does nothing — the IPI's job is to
-// wake the receiving CPU from WFI. preempt_check_irq runs after
-// this handler returns (vectors.S IRQ slot calls preempt_check_irq
-// after exception_irq_curr_el → gic_dispatch → ipi_resched_handler);
-// if the receiving CPU's need_resched was set by a cross-CPU placer,
-// preempt_check_irq picks it up and calls sched(). At v1.0 P2-Cdc no
-// cross-CPU placer exists yet (P2-Ce work-stealing introduces it);
-// IPI_RESCHED here is purely a "wake from WFI" signal proving the
-// SGI delivery path works.
+// received on any CPU. Counts the receipt (observability) and, on a
+// secondary, runs smp_secondary_arm_tick_once: once the production flag is
+// up, the first IPI a secondary takes arms its tick. preempt_check_irq runs
+// after this handler returns (vectors.S IRQ slot calls preempt_check_irq
+// after exception_irq_curr_el -> gic_dispatch -> ipi_resched_handler), so
+// that arm lands before any dispatch the IPI brings; if a cross-CPU placer
+// set this CPU's need_resched, preempt_check_irq then calls sched().
+static bool smp_secondary_arm_tick_once(void);
+
 static void ipi_resched_handler(u32 intid, void *arg) {
     (void)intid;
     (void)arg;
@@ -126,6 +125,8 @@ static void ipi_resched_handler(u32 intid, void *arg) {
     if (cpu < DTB_MAX_CPUS) {
         g_ipi_resched_count[cpu]++;
     }
+    if (cpu != 0)
+        (void)smp_secondary_arm_tick_once();
 }
 
 // P2-Cdc: secondary IPI bring-up. Called from per_cpu_main on each
@@ -201,21 +202,110 @@ void smp_resched_others(void) {
 // by a secondary self-waking on its own timer tick and stealing a test thread
 // (which surfaced as `thread_free of RUNNING thread` in
 // scheduler.preemption_smoke). This is the per-CPU-timer analog of P3-G's
-// sched_set_notify_enabled gate; each secondary arms its own banked timer in
-// per_cpu_main's idle loop once this flag is set.
+// sched_set_notify_enabled gate; each secondary arms its own banked timer once
+// this flag is set, at its idle loop's top or its first IPI, whichever comes
+// first.
 static volatile bool g_secondary_preempt_enabled;
 
+// This secondary's tick is armed. Each slot is written only by its own CPU,
+// IRQs masked.
+static bool g_secondary_tick_armed[DTB_MAX_CPUS];
+
+#ifdef KERNEL_TESTS
+// A test asks a secondary to undo its arm at its next arm point (its idle
+// loop's top or its next IPI), with the flag down: a park entered while armed
+// may still re-enable the timer on its way out, and the next arm point comes
+// after it.
+static volatile bool g_secondary_disarm_req[DTB_MAX_CPUS];
+#endif
+
+// Arm THIS secondary's per-CPU tick once the flag is published, at whichever
+// comes first: the top of its idle loop, or the first IPI it takes. The IPI
+// leg is what closes the transition. A parked secondary has no timer, so an
+// IPI is its only way out of WFI, and the handler runs before preempt_check_irq
+// can dispatch what that IPI placed; a thread pushed or kicked onto it never
+// runs tickless. (A secondary that dispatches a pushed thread from inside its
+// masked park takes the pending IPI, and so the arm, at that thread's first
+// unmask.) Masked, because the IPI leg can interrupt the loop leg on the same
+// CPU. Returns whether the tick is armed.
+static bool smp_secondary_arm_tick_once(void) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    unsigned cpu = smp_cpu_idx_self();   // after the mask: a migratable caller cannot split it
+    if (cpu == 0 || cpu >= DTB_MAX_CPUS) {
+        spin_unlock_irqrestore(NULL, s);
+        return false;
+    }
+    bool up = __atomic_load_n(&g_secondary_preempt_enabled, __ATOMIC_ACQUIRE);
+#ifdef KERNEL_TESTS
+    if (!up && __atomic_load_n(&g_secondary_disarm_req[cpu], __ATOMIC_ACQUIRE)) {
+        timer_disarm_this_cpu();
+        (void)gic_disable_irq(TIMER_INTID_EL1_VIRT);
+        sched_test_clear_tick_armed();
+        g_secondary_tick_armed[cpu] = false;
+        __atomic_store_n(&g_secondary_disarm_req[cpu], false, __ATOMIC_RELEASE);
+    }
+#endif
+    bool armed = g_secondary_tick_armed[cpu];
+    if (!armed && up) {
+        if (!gic_enable_irq(TIMER_INTID_EL1_VIRT))
+            extinction("smp: gic_enable_irq(timer PPI) failed");
+        timer_arm_this_cpu();
+        sched_mark_tick_armed();
+        g_secondary_tick_armed[cpu] = true;
+        armed = true;
+    }
+    spin_unlock_irqrestore(NULL, s);
+    return armed;
+}
+
 // Enable preemptive scheduling on secondary CPUs. Called once from boot_main
-// at the production transition (alongside sched_set_notify_enabled(true),
-// after test_run_all). Publishes the flag, then wakes every secondary out of
-// WFI so it observes the flag and arms its own per-CPU timer promptly (rather
-// than waiting for the first work-placement notify IPI). I-8 / I-17: every CPU
-// then gets the preemptive tick, so a CPU-bound thread on a secondary can no
-// longer monopolize it (the #810 exitgroup boot hang).
+// at the production transition, after test_run_all and BEFORE
+// sched_set_notify_enabled(true): no push or kick can target a secondary until
+// the flag is up, and from then on the first IPI a secondary takes arms its
+// tick before anything runs there. Publishes the flag, then wakes every
+// secondary so it arms promptly rather than at its first placement. I-8 /
+// I-17: every CPU then gets the preemptive tick, so a CPU-bound thread on a
+// secondary can no longer monopolize it (the #810 exitgroup boot hang).
 void smp_enable_secondary_preemption(void) {
     __atomic_store_n(&g_secondary_preempt_enabled, true, __ATOMIC_RELEASE);
     smp_resched_others();
 }
+
+#ifdef KERNEL_TESTS
+// The flag without the wake broadcast, so a test can make a push the first IPI
+// a parked secondary takes; and back down.
+void smp_test_set_secondary_preempt(bool on) {
+    __atomic_store_n(&g_secondary_preempt_enabled, on, __ATOMIC_RELEASE);
+}
+
+// The secondaries whose tick is armed, one bit per CPU index.
+u32 smp_test_armed_mask(void) {
+    u32 m = 0;
+    for (unsigned c = 1; c < DTB_MAX_CPUS; c++)
+        if (__atomic_load_n(&g_secondary_tick_armed[c], __ATOMIC_RELAXED) || sched_test_tick_armed(c))
+            m |= 1u << c;
+    return m;
+}
+
+// From cpu0 with the flag down: every online secondary undoes its arm (timer
+// off, PPI off, both armed flags cleared) at its next arm point, which the
+// broadcast makes immediate. False if the flag is up or one has not answered
+// within 1 s.
+bool smp_test_disarm_secondaries(void) {
+    if (smp_cpu_idx_self() != 0 ||
+        __atomic_load_n(&g_secondary_preempt_enabled, __ATOMIC_ACQUIRE))
+        return false;
+    unsigned n = smp_cpu_count();
+    for (unsigned c = 1; c < n && c < DTB_MAX_CPUS; c++)
+        __atomic_store_n(&g_secondary_disarm_req[c], true, __ATOMIC_RELEASE);
+    smp_resched_others();
+    u64 c0 = timer_get_counter(), budget = timer_freq_hz();
+    for (unsigned c = 1; c < n && c < DTB_MAX_CPUS; c++)
+        while (__atomic_load_n(&g_secondary_disarm_req[c], __ATOMIC_ACQUIRE))
+            if (timer_get_counter() - c0 >= budget) return false;
+    return true;
+}
+#endif // KERNEL_TESTS
 
 static unsigned g_cpu_count;
 static unsigned g_cpu_online_count;
@@ -558,8 +648,9 @@ void per_cpu_main(int cpu_idx) {
     // deliver until unmask. WFI architecturally still exits on a pending
     // IRQ even with PSTATE.I=1 (ARM ARM C5.3.2). So if A's notifier
     // sends an IPI any time after B sets flag=TRUE, B's wfi sees the
-    // pending IRQ and exits; B clears flag, unmasks, IPI handler runs,
-    // loop iterates and sched picks up the work.
+    // pending IRQ and exits; B clears flag, unmasks, IPI handler runs, and
+    // preempt_check_irq dispatches the work if the placer set B's
+    // need_resched (else the loop iterates and sched picks it up).
     //
     // sched() internally takes its own spin_lock_irqsave/restore — so
     // calling sched with IRQs already masked is sound (sched saves
@@ -567,21 +658,15 @@ void per_cpu_main(int cpu_idx) {
     // #810: this secondary arms its OWN per-CPU timer the first time it
     // observes the production-preemption flag (set by smp_enable_secondary_-
     // preemption at boot_main's transition, after the UP-like in-kernel test
-    // suite). Deferred to HERE -- not the bringup above -- so a secondary stays
-    // quiescent (no self-wake, no work-stealing) during the deterministic test
-    // phase, while production gets the preemptive tick on every CPU (I-8/I-17).
-    // The timer + PPI registers are per-CPU banked, so each secondary must arm
-    // its own (gic_enable_irq enables INTID 27 on THIS CPU's redistributor).
-    bool timer_armed = false;
+    // suite): here, or in the IPI handler if an IPI comes first
+    // (smp_secondary_arm_tick_once). Deferred past the bringup above so a
+    // secondary stays quiescent (no self-wake) during the deterministic test
+    // phase, while production gets the preemptive tick on every CPU
+    // (I-8/I-17). The timer + PPI registers are per-CPU banked, so each
+    // secondary must arm its own (gic_enable_irq enables INTID 27 on THIS
+    // CPU's redistributor).
     for (;;) {
-        if (!timer_armed &&
-            __atomic_load_n(&g_secondary_preempt_enabled, __ATOMIC_ACQUIRE)) {
-            if (!gic_enable_irq(TIMER_INTID_EL1_VIRT))
-                extinction("per_cpu_main: gic_enable_irq(timer PPI) failed");
-            timer_arm_this_cpu();
-            sched_mark_tick_armed();
-            timer_armed = true;
-        }
+        bool timer_armed = smp_secondary_arm_tick_once();
         // Tickless idle (NO_HZ_IDLE; TI-2): once this secondary's timer PPI is
         // enabled (timer_armed), sched_idle_park arms a one-shot to the nearest
         // deadline-or-backstop instead of holding the 1 kHz periodic tick. Until

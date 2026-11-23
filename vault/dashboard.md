@@ -124,12 +124,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-11-20 [[chg-2026-11-20-arm-on-ipi]] — A secondary's first IPI after the preemption flag arms its tick: the boot-transition window closed
+- 2026-11-20 [[chg-2026-11-20-newidle-pull]] — An idle CPU steals before it parks: the newidle pull, the one path TI-4 left with no steal
+- 2026-11-20 [[chg-2026-11-20-ubsan-headroom-close]] — Test scratch and the 256 KiB link floor, as closed: the measured headroom, the audit, the args structs
+- 2026-11-20 [[chg-2026-11-20-ubsan-headroom]] — Large test buffers move to runner-owned heap scratch, and the link fails 256 KiB under the 8 MiB window
 - 2026-11-12 [[chg-2026-11-12-aux-display-follow]] — The guest takes a mode for any host size and follows its window
 - 2026-11-11 [[chg-2026-11-11-aux-mac-app-audit-r3]] — The Mac app: audit round 3's seven findings
 - 2026-11-11 [[chg-2026-11-11-aux-mac-app-audit]] — The Mac app after its first window: the guest's pointer, and two audit rounds
 - 2026-11-11 [[chg-2026-11-11-aux-mac-app-size]] — The Mac app tells the guest the window's size
-- 2026-11-11 [[chg-2026-11-11-aux-mac-app]] — The Mac app's first window lands with its headless test; run-vm grows the display modes it attaches to
-- 2026-11-11 [[chg-2026-11-11-aux-mac-guest-run]] — The Mac app measured with a guest, and a boot that has no rule for the host's size
-- 2026-11-10 [[chg-2026-11-10-aux-device-windows]] — The kernel never touches a device window on a user's behalf: /proc mem, claims over RAM, the CPU's address size, a bus error in a copy
-- 2026-11-10 [[chg-2026-11-10-aux-mmio-forms]] — Device accesses take one instruction form; GICv3 boots under HVF
 <!-- generated:end -->

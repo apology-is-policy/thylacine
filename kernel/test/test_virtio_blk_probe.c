@@ -10,8 +10,8 @@
 //   - SYS_IRQ_CREATE + SYS_IRQ_WAIT for the device's completion IRQ.
 //
 // Setup:
-//   1. test_probe_lookup("bin/virtio-blk-probe", ...) — pre-built userspace
-//      ELF from the cpio.
+//   1. test_probe_stage("bin/virtio-blk-probe", ...) — the pre-built
+//      userspace ELF from the cpio, copied into test scratch.
 //   2. Verify a virtio-mmio slot with DeviceID = 2 (block) exists in
 //      the kernel's probe table (populated by virtio_init at boot), via
 //      test_virtio_device -- never spawning a probe that would block
@@ -74,13 +74,6 @@
 
 #include "../../arch/arm64/uart.h"
 
-// 8-aligned static buffer for the loaded ELF blob (R5-G F61 alignment
-// requirement on the Ehdr cast in exec_setup). Sized to match the P4-K
-// convention (16 KiB) after every userspace binary dropped under 16 KiB
-// with -z max-page-size=4096 applied to both Rust and C toolchains.
-#define VIRTIO_BLK_PROBE_BLOB_MAX 16384
-static _Alignas(16) u8 g_virtio_blk_probe_blob[VIRTIO_BLK_PROBE_BLOB_MAX];
-
 struct virtio_blk_probe_exec_args {
     const void *blob;
     size_t      size;
@@ -124,11 +117,13 @@ static void virtio_blk_probe_exec_thunk(void *arg) {
 }
 
 void test_virtio_blk_probe_rfork_with_caps(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = test_probe_lookup("bin/virtio-blk-probe", &cpio_blob, &size);
+    int rc = test_probe_stage("bin/virtio-blk-probe", &staged, &size);
     if (rc != 0) return;
+    struct virtio_blk_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     // Verify the kernel-side virtio_init at boot saw a block device. A boot
     // whose launcher declared none (no disk.img and no pool.img) skips; one
@@ -138,25 +133,19 @@ void test_virtio_blk_probe_rfork_with_caps(void) {
         test_virtio_device(VIRTIO_DEVICE_ID_BLOCK, "thylacine.virtio-blk");
     if (!blk_dev) return;
 
-    TEST_ASSERT(size <= VIRTIO_BLK_PROBE_BLOB_MAX,
-                "virtio-blk-probe binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_virtio_blk_probe_blob[i] = src[i];
-
     uart_puts("    /virtio-blk-probe size=");
     uart_putdec((u64)size);
     uart_puts(" bytes; blk_dev pa=");
     uart_puthex64((u64)blk_dev->pa);
     uart_puts(" → rfork_with_caps(CAP_HW_CREATE)\n");
 
-    struct virtio_blk_probe_exec_args args = {
-        .blob = g_virtio_blk_probe_blob, .size = size
+    *args = (struct virtio_blk_probe_exec_args){
+        .blob = staged, .size = size
     };
 
     // Grant the child CAP_HW_CREATE (kproc has CAP_ALL = CAP_HW_CREATE
     // at v1.0; AND-with-parent yields CAP_HW_CREATE on the child).
-    int pid = rfork_with_caps(RFPROC, virtio_blk_probe_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, virtio_blk_probe_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /virtio-blk-probe");
 

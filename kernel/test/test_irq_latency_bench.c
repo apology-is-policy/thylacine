@@ -93,12 +93,6 @@
 // without boot-time pressure since each iteration costs µs there.
 #define IRQ_BENCH_NUM_ITER    128u
 
-// Static ELF blob buffer (R5-G F61 alignment requirement on Ehdr cast).
-// 16 KiB per blob (P4-image-shrink convention; every userspace binary
-// fits under 16 KiB with -z max-page-size=4096 on both Rust + C sides).
-#define IRQ_BENCH_BLOB_MAX    32768
-static _Alignas(16) u8 g_irq_bench_blob[IRQ_BENCH_BLOB_MAX];
-
 // VISION §4.5 bare-metal target: IRQ-to-userspace handler p99 < 5 µs.
 // Logged for reference; the bare-metal verification is deferred until
 // the project boots on real ARM64 hardware (Pi 5 / equivalent, Phase
@@ -204,18 +198,15 @@ static void sort_u64(u64 *arr, size_t n) {
 static void run_irq_latency_bench(bool force_failure) {
     u32 intid = test_irq_choose_spi();
     TEST_ASSERT(intid != 0xffffffffu, "topology needs a synthetic test SPI");
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
-    int rc = test_probe_lookup("bin/irq-bench", &cpio_blob, &size);
+    int rc = test_probe_stage("bin/irq-bench", &staged, &size);
     if (rc != 0) {
-        TEST_ASSERT(!force_failure, "forced failure control requires /irq-bench");
+        if (rc == -1) TEST_ASSERT(!force_failure, "forced failure control requires /irq-bench");
         return;
     }
-    TEST_ASSERT(size <= IRQ_BENCH_BLOB_MAX,
-                "irq-bench binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_irq_bench_blob[i] = src[i];
+    struct irq_bench_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /irq-bench size=");
     uart_putdec((u64)size);
@@ -256,14 +247,14 @@ static void run_irq_latency_bench(bool force_failure) {
     // value is recorded but later excluded from p50/p99/max.
     g_kernel_t_arm[0] = timer_get_counter();
 
-    struct irq_bench_exec_args args = {
-        .blob = g_irq_bench_blob,
+    *args = (struct irq_bench_exec_args){
+        .blob = staged,
         .size = size,
         .shared_burrow = burrow,
         .force_failure = force_failure,
     };
 
-    int pid = rfork_with_caps(RFPROC, irq_bench_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, irq_bench_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /irq-bench");
 
