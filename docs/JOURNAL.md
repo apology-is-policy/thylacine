@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-23 11:25Z to 2026-11-23 11:59Z: Stratum F1c (every uberblock in all four labels, v34), written on a side branch while O1 waits for the Mac
+## 2026-11-23 11:25Z to 2026-11-23 20:14Z: Stratum F1c (every uberblock in all four labels, v34), landed (`9a5afbc`)
 
 **What and why.** Vote 151: each generation's uberblock goes to slot
 gen % 63 of all four labels (ZFS vdev_uberblock_sync), so one failed read
@@ -38,8 +38,9 @@ nothing built with cmake yet.
   re-create the pool"). Format already zeroes all four labels
   (`format_wipe_labels`), so a v34 pool holds no older residue: the
   residue scrub and the dual placement the memo planned vanish.
-- *One question left for the operator (vote 160, asked once no lease is
-  armed):* how many copies must be durable before a device confirms.
+- *One question left for the operator (vote 160, asked once no lease was
+  armed; answered "all four"):* how many copies must be durable before a
+  device confirms.
   Implemented as a named constant (`STM_UB_COPIES_REQUIRED`, all four) with
   the scan's settle count derived from it. My lean flipped while reading
   the scan: with fewer than four, a successful rewrite of a generation can
@@ -58,14 +59,43 @@ nothing built with cmake yet.
   Every existing scan test was reworked that way (all copies alike), and
   new tests cover copies that disagree.
 
-**Evidence so far.** test_sb built against an in-memory device: 44/44 (+8
-new); twelve mutants of the scan and the copy writer, each red at its
-test (among them an early exit that settled a slot before a later copy's
-newer-build uberblock was read). Every changed file passes
-`-fsyntax-only` under the tree's warning set.
+- *The review (holotype Opus 5.5 xhigh, round 1, 0/0/1/7) found the
+  scan and write policy sound at four copies, and three things that
+  mattered.* (F1) A test_sync test still asserted v33 placement and would
+  have failed on the first real build: only test_sb had been built, on the
+  in-memory device. (F2) I had understated the cost of requiring all four
+  copies by half: a commit writes two generations, so a label sector that
+  refuses writes fails about one commit in 31, not 63; a claim landing
+  there fails a mount; and a whole label region that refuses writes leaves
+  the device unmountable read-write. The vote question carried the
+  corrected costs. (F3) "Copies required" was not the one-number knob
+  super.h presented: the copy picks and the final test rely on it being
+  all four, so mount.c now asserts it. Its X1, a grown device moving
+  labels 2 and 3 (pre-existing, F1c narrows it), is OPEN-BUGS (m).
+- *The first full gate was red, and the lesson is about my census.*
+  Lease B (17:20Z) failed four tests that still assumed v33: two version
+  pins (test_dirent, test_xattr asserting STM_UB_VERSION == 33) and two
+  test_sync_multi tests that tampered with label 1's copy of gen 1 only,
+  so the scan mounted label 0's clean copy. Neither my search nor the
+  reviewer's covered raw-offset writes or version pins. A wider census
+  found no more; lease C was green.
 
-**Owed.** Vote 160; ARCHITECTURE 5.3.1/5.5.3/5.6/5.7 and the reference
-pages; the sabotage runner; holotype review; the gate under a Mac lease.
+**Evidence.** Lease C 2026-11-23T17:37:20Z..17:44:01Z on a clone identical
+to the tree (`stratum-private/iw/lease-f1c-c.log`): build clean, ctest
+89/89, cargo test 238, clippy at its baseline (46), hooks-off -Werror 0
+warnings, test_sb 47/47; 21 sabotages (`iw/f1csab.py`: 18 scan and write
+mutants, each first seen red on the in-memory device test by test, plus
+the commit writing one label and stratumd's older/newer lines) all as
+wanted, the restored tree green and byte-identical. Squashed to one
+commit (tree identical to the gated one) and landed fast-forward on
+GitHub main (35800c1..9a5afbc).
+
+**Decided by the operator.** Vote 160: all four copies required.
+
+**Left open.** OPEN-BUGS (m) (a grown device). Thylacine's Stratum pin bump
+to 9a5afbc needs a pool.img rebake (v33 pools are refused) and waits for
+aux's fast-forward of Thylacine main. OPEN-BUGS (l) closed with this
+change.
 
 ## 2026-11-20 06:58Z to 2026-11-23 13:11Z: Stratum O1 (a newer build's uberblock refuses the mount), landed (`35800c1`)
 
