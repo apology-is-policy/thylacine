@@ -4,7 +4,7 @@ type: chg
 title: "Test scratch and the 256 KiB link floor, as closed: the measured headroom, the audit, the args structs"
 date: 2026-11-20
 arc: arc-tickless-idle
-commits: ["2f05d9e53", "*(pending)*"]
+commits: ["2f05d9e53", "1cd6e3b79"]
 touched:
   - sub-substrate-kernel-suite
   - sub-kernel-boot-entry
