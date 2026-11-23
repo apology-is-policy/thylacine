@@ -22,6 +22,41 @@ needed the operator.
 
 
 ---
+## 2026-11-23 (corona, 16:20Z-17:52Z): round 5 says count is not identity, and the telemetry fix passes its witness both ways
+
+**The comparison was the wrong shape.** Round 5 on de8a593f0 (Opus 5.5 xhigh, same family) found 0/0/4/4
+(work/nov03-mm1/mfl-audit-r5.txt). Its two main P2s and my own two self-audit findings (mfl-self-r5.txt, S-9/S-10) had one root.
+F counted sites per line, and it guessed where a macro-spelled access lives from clang's innermost note. So a text report that is
+no access covered an unseen access on its line: a known false positive like `(p, q)[0]`, round 4's own new ternary-colon false
+positive, or a `&*`. My probe: `*(k + p) = (p, q)[0];` passes in a pinned file. And five layered RAM idioms that round 3's checker
+accepted went unpinnably red. One of them is TEST_EXPECT_EQ(FIRST, ..): the innermost note there is TEST_ASSERT's parameter, not
+FIRST's body.
+
+**F now matches by position.** Every text report carries (file, line, byte column) where clang begins the node. Every clang node
+carries its chain: the primary location plus each macro step. A report covers the nodes whose chain passes through its position,
+and nothing at another column. A hot-macro call the text legs report is a pair: the call plus the body offsets where that
+parameter is accessed, kept per parameter. So the old "second access in one expansion" residue is closed. The reviewer had
+measured that residue as any number; my first try paired every hot position with every call and missed `*((k) + (d))`, caught by
+the case before the commit. Measured on f4c3f7326:
+- whole tree: 271 units, 73 accesses, 30 declarations, every one covered at its exact column;
+- legdiff vs de8a593f0: A 25, D 56, E 22, no site moved;
+- self-test: 331 cases, 80 through clang.
+
+The other P2s and P3s are fixed with cases: the variadic flag, label_end, `&*`, three clang flags, directive-blanked declaration
+scans and comment-continued defines. One rule I kept on purpose: two nodes clang begins at one place by one path need two
+reports, so `g->next->v` through two pointers to volatile stays red. That is fail-safe and listed in the gap list. Round 6 is
+reviewing f4c3f7326. A 76-mutant battery (mut-r6.py) runs beside it, and its survivors get cases in a separate commit.
+
+**q-tel1 held all three predictions** (tel1/JUDGEMENT.txt):
+- RED: 2525/2526, failing on the witness's own starved message;
+- GREEN: 2526/2526 three times, with the boot-wc max park at 5-6 ms (q-pb1 had seen 5154 and 3088 ms).
+
+The telemetry audit then found 0/0/0/3 (tel1/audit-r1.txt), and the first P3 is real. The gate is the notify flag, not
+"production": tests raise that flag while secondaries are unarmed, so a microsecond-wide coincidence can still charge a
+tens-of-ms test park. The fix gates the sample on a park something re-polls (timer armed and notify on) and adds the positive
+control the witness lacked. Both are designed and await q-tel2 under a lease (tel1/triage-r1.txt). aux let its spec run finish.
+I held the mac 17:03-17:20Z, with my batteries SIGSTOPped.
+
 ## 2026-11-23 (corona, 13:08Z-16:17Z): round 4 finds F matching by line, and the long parks froze a process that was not QEMU
 
 **Round 4: F's comparison was the weak part.** The Opus 5.5 xhigh round on 3a6587c4d found 0/0/4/8 (work/nov03-mm1/
