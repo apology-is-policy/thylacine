@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-23 (corona, 10:00Z-11:25Z): two rounds on a gate, a telemetry fix with a witness that must fail first, and four bugs that were fixed and never closed
+## 2026-11-23 (corona, 10:00Z-11:07Z): two rounds on a gate, a telemetry fix with a witness that must fail first, and four bugs that were fixed and never closed
 
 **The gate's round 1, fixed.** The Opus 5.5 xhigh round on my port of the typed-pointer leg (corona/mmio-forms-leg 1921bb6c6,
 off aux b7e7bcd40) found 0/1/5/12. The P1 was mine: in the restructure I made the direct branch ask whether a `*` before a
