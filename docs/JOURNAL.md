@@ -22,6 +22,40 @@ needed the operator.
 
 
 ---
+## 2026-11-23 (corona, 13:08Z-16:17Z): round 4 finds F matching by line, and the long parks froze a process that was not QEMU
+
+**Round 4: F's comparison was the weak part.** The Opus 5.5 xhigh round on 3a6587c4d found 0/0/4/8 (work/nov03-mm1/
+mfl-audit-r4.txt). F matched a site to the text legs by line and took every macro note as a spelling, so a pinned hit on the
+same line masked a second access, and any argument handed to a pinned macro was masked -- clang's notes for an argument point at
+the parameter in the body. F also read whatever diagnostic form the build's flags gave it (four flags and a #line blinded it),
+its self-test passed a gutted query and a file-granular comparison, and a round-3 fix had hidden a parameter whenever a directive
+sat in its parameter list. My self-audit beside the round had already found the output-accounting gap (S-6): one leg of P2-2
+from two directions. Fixes: a site keyed by clang's location and notes; body or argument read from where the caret sits
+(measured: on the macro's name for a body token, on the token for an argument); counts per line; clang's default diagnostics
+forced at physical locations; every match accounted for; anything outside the tree refused.
+
+**The mutants found two more holes.** Of the 12 mutants surviving 3a6587c4d, eleven needed only a witness case. The twelfth (a
+CONTROL check) lived because stmt_start missed a label and a nested loop-macro head: `out: for_each_cpu(c) *(p + c)` and
+`for_each_cpu(c) for_each_cpu(d) *(p + d)` passed. stmt_start now recurses, and the checks it made redundant are gone. A
+statement macro (`#define forever for (;;)`) before `*p` passed too (S-5); the tree has none (census controlled 2 of 2).
+
+**The long parks froze a process that was not QEMU.** q-pb2's host half, from data already on disk (pb2/JUDGEMENT.txt H1-H3):
+aligned by serial size, each long-park window holds a 408 or 450 ms freeze of the memory sampler -- an unrelated Python process
+-- with no slow call in its loop. They are the only two such freezes in 1084 s; the other 31 sampler gaps of 300 ms or more are
+its own pgrep while a boot starts. Pressure level 2, about 3.5k free pages, compressor bursts in the freeze bins. QEMU's main
+loop cannot freeze another process, so the mechanism is a host-wide macOS VM stall under memory pressure. Guest owes nothing;
+the shared mac's memory pressure is the open item (to tell main and aux on the next call).
+
+**Wrong turns.** Two of my forced flags were wrong (-fno-diagnostics-print-source-range-info has no driver form;
+-fno-diagnostics-use-presumed-location needs -Xclang), and a regex I wrote demanded a second colon in the plain format: in
+both, the new output check refused every unit at once -- the guard caught its author. The stand-in clang-query read `$5` for
+the unit, which the forced arguments displaced. A UTF-8 case printed `\377` literally until a strict-decode mutant showed it
+discriminated nothing. The battery at background QoS ran serially at two hours; rerun four wide.
+
+**State.** de8a593f0 on corona/mmio-forms-leg (bundled): 286 cases (54 through clang), the tree green with F, no text site moved,
+F clean over all 23 fault-test variants. Round 5 is out on it; the batteries' counts land next. aux's 3-hour mac lease expired
+with its spec run still working (TLC live), so I did not steal it; q-tel1 still waits behind it.
+
 ## 2026-11-23 (corona, 11:08Z-13:06Z): a gate that reads C as text gets a leg that does not, and a 2.75 s park turns out to be the host's
 
 **Round 3 found what the text legs could not see.** The Opus 5.5 xhigh round on 542872a92 found 0/1/5/12 (work/nov03-mm1/
