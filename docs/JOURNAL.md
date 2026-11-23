@@ -22,6 +22,76 @@ needed the operator.
 
 
 ---
+## 2026-11-20 05:08Z to 2026-11-23 08:33Z: Stratum's rwlocks prefer writers on every libc (OPEN-BUGS (i)), landed (`a3bc667`)
+
+**The defect.** Writer preference for `fs->global`, `fs->txn`, the pool lock
+and the inode slot lock was asked for only through glibc's
+`PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP`. musl -- what Stratum runs on
+under Thylacine -- and glibc's default lock prefer readers, so a stream of
+shared fs ops could keep a commit, an fsync, a snapshot or the ENOSPC
+reclaim out indefinitely. `btree_mt` never asked at all, though its doc said
+it did.
+
+**The fix, as landed.** `stm_rwlock`, a writer gate over `pthread_rwlock_t`,
+for every rwlock in Stratum's `src/` (364 call sites): a writer counts
+itself in before it waits and out once it holds the lock; a reader that
+finds a writer counted waits at the gate. Readers wait in a parking lot of
+64 static stripes, so a lock carries no mutex of its own. A ctest
+(`check_rwlocks`) keeps raw `pthread_rwlock_` out of `src/`.
+
+**What the run found that was not in the plan.**
+- *macOS hides the gate.* Its library lock already prefers writers
+  (measured), so a broken gate passes every test there. The gate grew a
+  hooks-only test mode that puts its locks on a reader-preferring lock, and
+  the witnesses run in it (and the whole ctest once, as a musl stand-in).
+- *Two test hooks re-entered a lock on their own thread* (`test_scrub`,
+  `test_9p`): harmless on macOS with no writer queued, a deadlock under any
+  writer preference. Found by review round 1 (P0 x2) before the lease ran,
+  which would have aborted on them: the new hooks tracker aborts on a
+  blocking re-take, an unheld unlock, a thread exiting or destroying while
+  it holds, a destroy with a thread at the gate, and past 64 holds. The
+  full ctest is now a run-time census of that rule; it found nothing in
+  `src/`.
+- *The first gate cost 8-12% on fs ops.* The primitive bench said +10 ns a
+  write lock; the fs bench said +60 ns an op. A probe found why: an inode
+  pin allocates and frees its lock, and a per-lock mutex and condvar cost
+  that pin as much again (57 vs 24 ns). The parking lot brought fs ops back
+  inside the runs' own noise.
+- *macOS `abort()` traps in an exiting thread* (status 5, not 6): the exit
+  check signals the process instead.
+- *Twice a sabotage tested nothing*: an anchor went stale after an edit
+  (H3), and two replacements left a function unused so they did not build
+  (G4, G5). The lease now dry-runs the runner first, and every sabotage is
+  compile-checked before a lease.
+
+**Reviews.** Four holotype rounds, all Opus 5.5 at max effort (Fable out of
+credits; same-family, told to re-derive): round 1 2/0/1/7 (dirty: the two
+P0 re-entries; the fs-level musl witness), round 2 0/0/2/6 (the reclaim's
+in-between witness had never been wanted red), round 3 on the parking lot
+0/0/1/5 (no witness for the lost-wakeup protocol: now a stress test and a
+shared-stripe test with four sabotages). Round 3 was cut off by the weekly
+API limit on 11-20 and resumed on 11-23. Residual: the four seq_cst orders
+are argued, not witnessed (arm64 here never reorders the pair).
+
+**Evidence.** Lease D (2026-11-23 08:17-08:30Z, on a snapshot clone of
+the committed tree): ctest 89/89, cargo 238, clippy 46, hooks-off build 0
+warnings; no tracker line in the full ctest, nor in the whole ctest run
+again over the reader-preferring test lock (89/89); test_rwlock 12/12 (the
+bare control kept a writer out 2 s across 23760 reads, the gate let it in at
+52 ms; no reader lost over 118126 and 75725 count-outs); sabotages 17 of 17
+red at their assertions, restored tree byte-identical. Cost, six runs a
+side: a 64 B write 515 -> 535 ns (+4%) and chmod 635 -> 650 ns (+2%) on one
+thread; four threads within the runs' own spread; wrlock+unlock 7.8 ->
+14.5 ns.
+
+**Left open.** OPEN-BUGS (k) (byte-range locks take `fs->global` EX: lock
+churn holds readers at the gate; rides with B-3i). O1 -- the mount scan
+refusing a newer build's pool, F1c's prerequisite -- is written and
+reviewed (0/0/2/6), not yet landed; its F1 wants the cross-version
+uberblock commitment in ARCHITECTURE 5.4 (an operator call), its F2 is
+OPEN-BUGS (l) (a v32 binary mounts v32 residue under v33 commits; F1c must
+scrub old-version residue).
+
 ## 2026-11-20 03:56Z to 2026-11-20T05:07Z: Stratum o1b3 (a promote's re-read holds s->lock, its writes do not), landed (`3a67bfa`)
 
 **Landed.** Stratum main `378900a` -> `3a67bfa` (one commit, fast-forward,
