@@ -22,6 +22,40 @@ needed the operator.
 
 
 ---
+## 2026-11-23 (corona, 10:00Z-11:25Z): two rounds on a gate, a telemetry fix with a witness that must fail first, and four bugs that were fixed and never closed
+
+**The gate's round 1, fixed.** The Opus 5.5 xhigh round on my port of the typed-pointer leg (corona/mmio-forms-leg 1921bb6c6,
+off aux b7e7bcd40) found 0/1/5/12. The P1 was mine: in the restructure I made the direct branch ask whether a `*` before a
+volatile cast was unary, so `#define UART_DR *(volatile u32 *)(..)` passed; C has no product with a pointer, so that `*`
+always dereferences. The P2s were real holes (`n * p[i]`, functions and members returning or holding device pointers,
+CMake's leaf check leaving a bootable `.bin`, a closed type list). I rewrote leg D to classify each occurrence of a tracked
+name once (057e9cd8f): self-test 107, 44 mutants killed, tree green, the only moved sites test_phys.c:134/:137 (RAM, read).
+
+**Round 2 found what my mutants could not.** 0/0/4/10 on 057e9cd8f. Two were regressions I had introduced again: my fix for
+a `for (..)` header (call_paren read `)(` as a call) let a typedef-name cast group stop the walk-out, and `x++ & e` read as an
+address-of. The other two P2s were holes in the idea, not the code: leg D never asked whether a parenthesized group was
+indexed (`(c->base + k)[0]`), and a macro could hide any access (`#define BASE(c) ((c)->base)`). Both voided the stated reason
+for gic_its.c's pin -- "allowed only because D refuses its raw use" -- on the real tree. And "44 mutants, one per guard" was
+false: the reviewer's 18 mutants left 17 standing against my 107 cases. The lesson is old and it held again: my battery
+measured the guards I thought of. Fixed in 542872a92: typedef names derived per file, the walk-out checks postfix at every
+level, macros that name, yield or dereference a pointer are tracked, cases for every guard (161), a second battery of 31
+mutants (the reviewer's survivors re-anchored, one per new guard) all killed, the reviewer's five real-tree sabotages red.
+Round 3 is running.
+
+**The telemetry fix (OPEN-BUGS 01:15Z).** On a branch off main (corona/park-telemetry 062eab8f0): the TI-4d starved sample is
+taken only for production parks. The witness pins a victim to cpu0 under masked IRQs and IPIs each secondary twice; the
+starved delta across the second round must be zero. It is syntax-checked, with a control that an injected misspelling fails
+it, and unbooted: q-tel1 (RED with the gate removed, then GREEN) waits for the mac. I wrote "RED before the fix" in the audit
+addendum as a requirement, not a result.
+
+**Four closed bugs that were still open.** Looking for work that needed no mac, I found four Lictor trusted-path entries from
+11-13 (three P1, one P2) still OPEN. Reading main showed my own fixes there -- 8fc137bdc (the restore reads no client lever),
+e3faa81e6 (a refused frame restores blank, a stall waits), c18b5aac3 (the test levers need the declared word). A status flip
+that is nobody's step stays unflipped; I closed them with the mechanism quoted and "not re-run by me".
+
+**Stamps.** I wrote 10:57Z, 10:45Z, 10:30Z and 10:22Z into memory before measuring them; date -u and git %cd said 10:36Z,
+10:33Z, 10:31Z and 10:21Z. Corrected.
+
 ## 2026-11-23 (corona, 08:52Z-10:00Z): the boot parks were a coin-flip counter, a gate missed its own idiom, and a secondary slept 2.75 s past a 4 ms timer
 
 **A census, not a round close.** The Opus 5.5 xhigh round on my parked duplicate of the GICv3-under-HVF fix
