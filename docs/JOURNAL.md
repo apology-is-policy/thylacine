@@ -22,6 +22,67 @@ needed the operator.
 
 
 ---
+## 2026-11-23 20:19Z to 20:55Z: Stratum OPEN-BUGS (m), labels 2 and 3 at the device's recorded size (v35), written
+
+**What and why.** The F1c review's X1: label offsets came from the device's
+CURRENT size (`compute_offset` -> `stm_label_offsets(caps->size_bytes)`), and
+nothing compared it with the size the device's roster entry records. A grown
+device read labels 2/3 from blank space, where one blank copy settled a
+successor slot and rolled the mount back past an acknowledged generation once
+the head copies of it were unreadable (reviewer probe RX1).
+
+**Found while reading (not in the report).**
+- The allocator's data area also followed the current size
+  (`alloc.c compute_data_area`): a grown device's old label region became
+  allocatable.
+- A SHRUNK device put labels 2/3 on live data, and the next mount's claim
+  would have written uberblocks over it. Same root cause; the fix covers it.
+- ARCHITECTURE 4.3.1 already said "size at pool-join time; devices don't
+  dynamically resize": the code had drifted from scripture, not the reverse.
+- `stm_bdev_write` has no bound: on a file-backed device, a write past the
+  end grows the file and leaves `caps.size_bytes` stale. Enqueued as
+  OPEN-BUGS (n), P3.
+
+**Decision the operator made.** Vote 161 = "Recorded size". Labels 2/3 and
+the data area come from the recorded size, read from labels 0/1 before the
+tail is touched. A smaller device refuses (`STM_ERANGE`). A larger one mounts
+and leaves the new space unused. Format v35, so no pool that 9a5afbc wrote on
+a grown device (whose allocator could have used the old label region) is
+mounted under the new rule. Rejected: refuse any size change (a grown
+Thylacine disk image would stop booting); follow the device (contradicts ARCH
+4.3.1). Research attached to the question: ZFS (end labels at psize,
+allocatable size recorded, a smaller device refused, growth only on
+autoexpand / `zpool online -e`), GPT (the primary header records where the
+backup is), btrfs/ext4 (superblocks at offsets from the start).
+
+**Built (Stratum `m` WIP 7111cd1, bundle iw/m.bundle).**
+- `stm_bdev_layout_bytes` / `stm_bdev_set_layout_bytes`: a per-handle layout
+  size, defaulting to the current size.
+- `stm_ub_device_bytes`: reads the uberblock's own roster entry. pool.c
+  static-asserts the roster offsets it shares with super.h.
+- The scan learns the layout from labels 0/1, refuses a smaller device, and
+  checks that the mounted uberblock records the layout it was read by
+  (`STM_ECORRUPT` otherwise).
+- Label I/O, the device probe, the allocator and the bootstrap sizing use
+  the layout. Format and device add set it.
+- `stm_alloc_check_layout` at `stm_sync_open` and attach: a library caller
+  that opened the allocator before the scan on a grown device would
+  otherwise have put data on the tail labels. Found while writing the
+  allocator change.
+- stratumd names both new refusals.
+- Tests: test_sb +3 (50/50 on the in-memory stand-in device), test_pool +2,
+  test_sync +1, test_9p_socket +1, attach leg in test_sync_multi; version
+  pins moved to 35.
+
+**Wrong turn caught.** A comment said a writer to a shrunk device "fails at
+the end". The posix backend is a bare pwrite, so on a file the write grows it
+instead. The comment was corrected, and the missing bound became (n).
+
+**Open.** Not yet done: the sabotage runner, the holotype review (Opus 5.5
+xhigh), the gate lease, and the landing. Thylacine's pin bump still waits
+for aux's ff of Thylacine main, and now goes to v35, not v34.
+
+---
 ## 2026-11-23 11:25Z to 2026-11-23 20:14Z: Stratum F1c (every uberblock in all four labels, v34), landed (`9a5afbc`)
 
 **What and why.** Vote 151: each generation's uberblock goes to slot
