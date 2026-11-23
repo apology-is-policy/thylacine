@@ -907,6 +907,8 @@ static struct Spoor *open_client_and_root(bool fifo) {
     g_ga_kill_proc = NULL;
     g_unlinkat_fail_ecode = 0;
     g_renameat_fail_ecode = 0;
+    g_tread_file_size = 0;
+    g_tread_clamp_once = 0;
     g_rd_name = g_rd_foo;
     g_rd_name_len = sizeof(g_rd_foo);
     lock_wire_reset();
@@ -3684,6 +3686,7 @@ void test_dev9p_read_align_heals_partial(void) {
     u64 wires0 = g_tread_seen;
     off = 0;
     while ((n = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, (s64)off)) > 0) {
+        TEST_ASSERT(off + (u64)n <= (u64)FSZ, "pass-2 bounds");
         for (long i = 0; i < n; i++) rb->pass2[off + (u64)i] = rb->buf[i];
         off += (u64)n;
     }

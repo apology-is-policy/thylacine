@@ -2679,6 +2679,13 @@ Opens={o1}); every cfg as wanted (aux-gate resid/m15-tlc-fscache.sh):
 - `fs_cache_buggy_peer_unordered_lost.cfg` (M23; the same with `NoWrongRead`
   left out): o1's flush lands the older token over the newer write and
   `NoLostStage` is VIOLATED (5 states: Init, stage, begin, land, flush).
+- `fs_cache_buggy_skip_keeps_entry.cfg` (BUGGY_SKIP_KEEPS_ENTRY, audit round 4
+  of M15 F4): `NoStalePastRevalidation` VIOLATED -- an open whose populate the
+  gen guard discards keeps the entry from before it and trusts it, as
+  `larder_attr_serve` (which asks no version) would serve it; an external
+  writer makes that entry stale (open populate; external write; the skipped
+  open keeps the stale entry validated). 26 distinct states, TLC v1.8.0
+  (2026-11-23).
 - `fs_cache_buggy_unpinned.cfg` (M24/M24a, audit round 5 of M15 F1; one
   variable from `fs_cache_wb.cfg`): `InvariantsWb` VIOLATED at `NoWrongRead` --
   o1's write-through passes its leg with nothing staged, o2 starts staging while
