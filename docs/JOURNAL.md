@@ -67,7 +67,7 @@ newer-build uberblock was read). Every changed file passes
 **Owed.** Vote 160; ARCHITECTURE 5.3.1/5.5.3/5.6/5.7 and the reference
 pages; the sabotage runner; holotype review; the gate under a Mac lease.
 
-## 2026-11-20 06:58Z to 2026-11-23 11:23Z: Stratum O1 (a newer build's uberblock refuses the mount), reviewed twice, waiting for the Mac
+## 2026-11-20 06:58Z to 2026-11-23 13:11Z: Stratum O1 (a newer build's uberblock refuses the mount), landed (`35800c1`)
 
 **The defect.** OPEN-BUGS 2026-11-19T07:33Z (O1), the prerequisite of
 vote 151's every-label uberblocks (v34): a slot holding an uberblock of a
@@ -140,20 +140,21 @@ change, 19 rolling back on the base); round 2 at xhigh on the fixes
 shim; encode byte-identical over 4096 structs). All twelve findings
 fixed.
 
-**Evidence so far.** Uncommitted in `stratum-private/o1v-work` (on Stratum
-main a3bc667, 13 files). test_sb 36/36 on the reviewer's shim
-(`scratchpad/tsb_mine.log`); 17 sabotages (`stratum-private/iw/o1vsab.py`)
-anchor uniquely and compile, and the eight test_sb ones go red at their
-EXPECT on the shim. Not yet built with cmake: the full gate, test_fs,
-test_sync_multi, test_9p_socket and the sabotages run under a Mac lease
-(queued behind aux's M41 promotion; main lands nothing on Thylacine main
-until aux's fast-forward).
+**Evidence.** Mac lease 2026-11-23T13:04:32Z..13:09:56Z (queued about
+two hours behind aux's M41 promotion), on a snapshot clone identical to
+the tree (`stratum-private/iw/lease-o1v-a.log`): build clean, ctest 89/89,
+cargo test 238, clippy at its baseline (46 warnings, the same count as the
+a3bc667 gate), the hooks-off -Werror build 0 warnings, test_sb 36/36; all
+17 sabotages as wanted, each test run alone and red at its named
+assertion, controls green, the restored tree green and byte-identical
+(`iw/o1vsab-result.txt`). Committed as Stratum `35800c1` and landed
+fast-forward on GitHub main (a3bc667..35800c1).
 
-**Left open.** OPEN-BUGS (l) (the v32/v33 residue rollback; closes for v33
-builds only when F1c scrubs residue). F1c itself (vote 151) next, with its
-upgrade-mechanics questions for the operator: the scrub loses pre-upgrade
-history (vote 152's rewind), and ARCH 5.10.1's explicit `stratum pool
-upgrade` against 32->33's upgrade-on-mount.
+**Left open.** OPEN-BUGS (l) (the v32/v33 residue rollback). The scrub
+and upgrade questions recorded here turned out moot (F1c entry above):
+vote 68 lets v34 read no earlier pool, and format zeroes all four labels,
+so a v34 pool holds nothing an older build decodes; (l) closes when F1c
+lands.
 
 ## 2026-11-20 05:08Z to 2026-11-23 08:33Z: Stratum's rwlocks prefer writers on every libc (OPEN-BUGS (i)), landed (`a3bc667`)
 
