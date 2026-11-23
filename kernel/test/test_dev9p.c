@@ -3639,27 +3639,27 @@ void test_dev9p_page_cache_serve_and_gate(void) {
 // containing page's ALIGNED start (a legal short read): each chunk fully
 // rewrites its predecessor's partial tail, so pass 2 serves from pages.
 void test_dev9p_read_align_heals_partial(void) {
+    enum { FSZ = 20000 };
+    struct { u8 buf[16384]; u8 pass1[FSZ]; u8 pass2[FSZ]; } *rb = test_scratch(sizeof *rb);
+    if (!rb) return;
     struct Spoor *root = make_open_client_and_root();
     struct Spoor *nc = spoor_clone(root);
     const char *name = "file";
     struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
     walkqid_free(w);
     dev9p.open(nc, 0);
-    enum { FSZ = 20000 };
     g_tread_file_size = FSZ;
     __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
 
-    static u8 buf[16384];
-    static u8 pass1[FSZ], pass2[FSZ];
 
     // Pass 1 (first touch): stream to EOF. Chunk 1 wires at 0 and ends at 8169
     // (page 1 partial, valid_len 4073); chunk 2 MUST wire at the ALIGNED 4096
     // (healing page 1), not the caller's 8169.
     u64 off = 0; long n;
     u64 chunk2_wire = 0; int chunk_i = 0;
-    while ((n = dev9p.read(nc, buf, (long)sizeof buf, (s64)off)) > 0) {
+    while ((n = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, (s64)off)) > 0) {
         TEST_ASSERT(off + (u64)n <= (u64)FSZ, "pass-1 bounds");
-        for (long i = 0; i < n; i++) pass1[off + (u64)i] = buf[i];
+        for (long i = 0; i < n; i++) rb->pass1[off + (u64)i] = rb->buf[i];
         off += (u64)n;
         chunk_i++;
         if (chunk_i == 1) g_tread_req_offset = 0xEEEE;   // sentinel for chunk 2
@@ -3670,7 +3670,7 @@ void test_dev9p_read_align_heals_partial(void) {
                    "chunk 2 wired at the ALIGNED offset (4096, not 8169)");
     bool ok = true;
     for (u64 o = 0; o < (u64)FSZ; o++)
-        if (pass1[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
+        if (rb->pass1[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
     TEST_ASSERT(ok, "pass-1 bytes match the pattern (the shift is byte-exact)");
 
     // Pass 2 (re-stream): every page serves from the cache; the ONLY wire ops
@@ -3683,8 +3683,8 @@ void test_dev9p_read_align_heals_partial(void) {
     // tail re-wired every pass (>= 3 ops).
     u64 wires0 = g_tread_seen;
     off = 0;
-    while ((n = dev9p.read(nc, buf, (long)sizeof buf, (s64)off)) > 0) {
-        for (long i = 0; i < n; i++) pass2[off + (u64)i] = buf[i];
+    while ((n = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, (s64)off)) > 0) {
+        for (long i = 0; i < n; i++) rb->pass2[off + (u64)i] = rb->buf[i];
         off += (u64)n;
     }
     TEST_EXPECT_EQ(off, (u64)FSZ, "pass 2 read the whole file");
@@ -3692,7 +3692,7 @@ void test_dev9p_read_align_heals_partial(void) {
                    "pass 2 wired ONLY the EOF probe + its retry (holes healed)");
     ok = true;
     for (u64 o = 0; o < (u64)FSZ; o++)
-        if (pass2[o] != pass1[o]) { ok = false; break; }
+        if (rb->pass2[o] != rb->pass1[o]) { ok = false; break; }
     TEST_ASSERT(ok, "pass-2 bytes identical to pass 1");
 
     larder_destroy(&g_client.larder);
@@ -3709,44 +3709,44 @@ void test_dev9p_read_align_heals_partial(void) {
 // (the REVENANT cluster fill, exec's eager segment read, userspace streams)
 // treat as end-of-file. The fix retries UNSHIFTED at the caller's offset.
 void test_dev9p_read_align_short_not_eof(void) {
+    enum { FSZ = 20000 };
+    struct { u8 buf[16384]; u8 all[FSZ]; } *rb = test_scratch(sizeof *rb);
+    if (!rb) return;
     struct Spoor *root = make_open_client_and_root();
     struct Spoor *nc = spoor_clone(root);
     const char *name = "file";
     struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
     walkqid_free(w);
     dev9p.open(nc, 0);
-    enum { FSZ = 20000 };
     g_tread_file_size = FSZ;
     __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
 
-    static u8 buf[16384];
-    static u8 all[FSZ];
 
     // Read 1: the server short-returns 1500 mid-file (a legal partial Rread).
     g_tread_clamp_once = 1500;
-    long n1 = dev9p.read(nc, buf, (long)sizeof buf, 0);
+    long n1 = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, 0);
     TEST_EXPECT_EQ((u64)n1, 1500ull, "read 1 accepts the mid-file short");
-    for (long i = 0; i < n1; i++) all[i] = buf[i];
+    for (long i = 0; i < n1; i++) rb->all[i] = rb->buf[i];
 
     // Read 2 at 1500 (lead=1500, wire_off=0): the shifted fetch is ALSO
     // shorted, to 1200 <= lead. Pre-fix: return 0 = a FALSE mid-file EOF.
     // Post-fix: the unshifted retry at 1500 returns real bytes.
     g_tread_clamp_once = 1200;
-    long n2 = dev9p.read(nc, buf, (long)sizeof buf, 1500);
+    long n2 = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, 1500);
     TEST_ASSERT(n2 > 0, "a short-below-lead fetch is NOT an EOF (the retry serves)");
-    for (long i = 0; i < n2; i++) all[1500 + i] = buf[i];
+    for (long i = 0; i < n2; i++) rb->all[1500 + i] = rb->buf[i];
 
     // Finish the stream; the caller must receive the WHOLE file, byte-exact.
     u64 off = 1500 + (u64)n2; long n;
-    while ((n = dev9p.read(nc, buf, (long)sizeof buf, (s64)off)) > 0) {
+    while ((n = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, (s64)off)) > 0) {
         TEST_ASSERT(off + (u64)n <= (u64)FSZ, "stream bounds");
-        for (long i = 0; i < n; i++) all[off + (u64)i] = buf[i];
+        for (long i = 0; i < n; i++) rb->all[off + (u64)i] = rb->buf[i];
         off += (u64)n;
     }
     TEST_EXPECT_EQ(off, (u64)FSZ, "the stream reaches the true EOF");
     bool ok = true;
     for (u64 o = 0; o < (u64)FSZ; o++)
-        if (all[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
+        if (rb->all[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
     TEST_ASSERT(ok, "the assembled bytes match the pattern (no zero holes)");
 
     larder_destroy(&g_client.larder);

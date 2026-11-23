@@ -53,7 +53,8 @@
 //
 // One buffer per Spoor (in aux), 8 KiB cap, FIFO semantics. write
 // appends; read drains from the head. Not registered in the bestiary;
-// used only by these tests.
+// used only by these tests. A test takes its pair from test_scratch(), not static
+// storage: every static counts against the kernel image's 8 MiB window.
 // =============================================================================
 
 #define TEST_PIPE_CAP  8192u
@@ -139,9 +140,11 @@ static u32 peek_frame_size(struct test_pipe *p) {
 // =============================================================================
 
 void test_spoor_transport_init_destroy(void) {
-    static struct test_pipe tx_pipe, rx_pipe;
-    struct Spoor *tx = make_test_spoor(&tx_pipe);
-    struct Spoor *rx = make_test_spoor(&rx_pipe);
+    struct test_pipe *pipes = test_scratch(2 * sizeof *pipes);
+    if (!pipes) return;
+    struct test_pipe *tx_pipe = &pipes[0], *rx_pipe = &pipes[1];
+    struct Spoor *tx = make_test_spoor(tx_pipe);
+    struct Spoor *rx = make_test_spoor(rx_pipe);
     TEST_ASSERT(tx && rx, "Spoor alloc");
 
     struct p9_spoor_transport st;
@@ -165,9 +168,11 @@ void test_spoor_transport_init_destroy(void) {
 }
 
 void test_spoor_transport_init_null_rejected(void) {
-    static struct test_pipe tx_pipe, rx_pipe;
-    struct Spoor *tx = make_test_spoor(&tx_pipe);
-    struct Spoor *rx = make_test_spoor(&rx_pipe);
+    struct test_pipe *pipes = test_scratch(2 * sizeof *pipes);
+    if (!pipes) return;
+    struct test_pipe *tx_pipe = &pipes[0], *rx_pipe = &pipes[1];
+    struct Spoor *tx = make_test_spoor(tx_pipe);
+    struct Spoor *rx = make_test_spoor(rx_pipe);
 
     struct p9_spoor_transport st = { 0 };
     TEST_EXPECT_EQ(p9_spoor_transport_init(NULL, tx, rx, false), -1,
@@ -184,9 +189,11 @@ void test_spoor_transport_init_null_rejected(void) {
 }
 
 void test_spoor_transport_send_routes_to_tx_dev_write(void) {
-    static struct test_pipe tx_pipe, rx_pipe;
-    struct Spoor *tx = make_test_spoor(&tx_pipe);
-    struct Spoor *rx = make_test_spoor(&rx_pipe);
+    struct test_pipe *pipes = test_scratch(2 * sizeof *pipes);
+    if (!pipes) return;
+    struct test_pipe *tx_pipe = &pipes[0], *rx_pipe = &pipes[1];
+    struct Spoor *tx = make_test_spoor(tx_pipe);
+    struct Spoor *rx = make_test_spoor(rx_pipe);
 
     struct p9_spoor_transport st;
     p9_spoor_transport_init(&st, tx, rx, false);
@@ -196,13 +203,13 @@ void test_spoor_transport_send_routes_to_tx_dev_write(void) {
     int sent = ops.send(ops.ctx, payload, sizeof(payload));
     TEST_EXPECT_EQ(sent, (int)sizeof(payload),
         "send returns full length");
-    TEST_EXPECT_EQ(tx_pipe.write_pos, sizeof(payload),
+    TEST_EXPECT_EQ(tx_pipe->write_pos, sizeof(payload),
         "tx buffer advanced by payload length");
     for (size_t i = 0; i < sizeof(payload); i++) {
-        TEST_ASSERT(tx_pipe.buf[i] == payload[i],
+        TEST_ASSERT(tx_pipe->buf[i] == payload[i],
             "tx buffer byte mismatch");
     }
-    TEST_EXPECT_EQ(rx_pipe.write_pos, 0u,
+    TEST_EXPECT_EQ(rx_pipe->write_pos, 0u,
         "rx buffer untouched by send");
 
     p9_spoor_transport_destroy(&st);
@@ -211,16 +218,18 @@ void test_spoor_transport_send_routes_to_tx_dev_write(void) {
 }
 
 void test_spoor_transport_recv_routes_to_rx_dev_read(void) {
-    static struct test_pipe tx_pipe, rx_pipe;
-    struct Spoor *tx = make_test_spoor(&tx_pipe);
-    struct Spoor *rx = make_test_spoor(&rx_pipe);
+    struct test_pipe *pipes = test_scratch(2 * sizeof *pipes);
+    if (!pipes) return;
+    struct test_pipe *tx_pipe = &pipes[0], *rx_pipe = &pipes[1];
+    struct Spoor *tx = make_test_spoor(tx_pipe);
+    struct Spoor *rx = make_test_spoor(rx_pipe);
 
     // Pre-load rx buffer with a payload.
     const u8 payload[] = { 0xAA, 0xBB, 0xCC, 0xDD };
     for (size_t i = 0; i < sizeof(payload); i++) {
-        rx_pipe.buf[i] = payload[i];
+        rx_pipe->buf[i] = payload[i];
     }
-    rx_pipe.write_pos = sizeof(payload);
+    rx_pipe->write_pos = sizeof(payload);
 
     struct p9_spoor_transport st;
     p9_spoor_transport_init(&st, tx, rx, false);
@@ -234,7 +243,7 @@ void test_spoor_transport_recv_routes_to_rx_dev_read(void) {
         TEST_ASSERT(got[i] == payload[i],
             "received bytes match payload");
     }
-    TEST_EXPECT_EQ(rx_pipe.read_pos, sizeof(payload),
+    TEST_EXPECT_EQ(rx_pipe->read_pos, sizeof(payload),
         "rx read cursor advanced");
 
     p9_spoor_transport_destroy(&st);
@@ -243,9 +252,11 @@ void test_spoor_transport_recv_routes_to_rx_dev_read(void) {
 }
 
 void test_spoor_transport_recv_empty_returns_zero(void) {
-    static struct test_pipe tx_pipe, rx_pipe;
-    struct Spoor *tx = make_test_spoor(&tx_pipe);
-    struct Spoor *rx = make_test_spoor(&rx_pipe);
+    struct test_pipe *pipes = test_scratch(2 * sizeof *pipes);
+    if (!pipes) return;
+    struct test_pipe *tx_pipe = &pipes[0], *rx_pipe = &pipes[1];
+    struct Spoor *tx = make_test_spoor(tx_pipe);
+    struct Spoor *rx = make_test_spoor(rx_pipe);
 
     struct p9_spoor_transport st;
     p9_spoor_transport_init(&st, tx, rx, false);
@@ -262,9 +273,11 @@ void test_spoor_transport_recv_empty_returns_zero(void) {
 }
 
 void test_spoor_transport_close_clunks_when_owned(void) {
-    static struct test_pipe tx_pipe, rx_pipe;
-    struct Spoor *tx = make_test_spoor(&tx_pipe);
-    struct Spoor *rx = make_test_spoor(&rx_pipe);
+    struct test_pipe *pipes = test_scratch(2 * sizeof *pipes);
+    if (!pipes) return;
+    struct test_pipe *tx_pipe = &pipes[0], *rx_pipe = &pipes[1];
+    struct Spoor *tx = make_test_spoor(tx_pipe);
+    struct Spoor *rx = make_test_spoor(rx_pipe);
     TEST_ASSERT(tx && rx, "Spoor alloc");
     u64 freed_before = spoor_total_freed();
 
@@ -289,9 +302,11 @@ void test_spoor_transport_close_clunks_when_owned(void) {
 }
 
 void test_spoor_transport_close_preserves_when_unowned(void) {
-    static struct test_pipe tx_pipe, rx_pipe;
-    struct Spoor *tx = make_test_spoor(&tx_pipe);
-    struct Spoor *rx = make_test_spoor(&rx_pipe);
+    struct test_pipe *pipes = test_scratch(2 * sizeof *pipes);
+    if (!pipes) return;
+    struct test_pipe *tx_pipe = &pipes[0], *rx_pipe = &pipes[1];
+    struct Spoor *tx = make_test_spoor(tx_pipe);
+    struct Spoor *rx = make_test_spoor(rx_pipe);
     u64 freed_before = spoor_total_freed();
 
     struct p9_spoor_transport st;
@@ -311,10 +326,12 @@ void test_spoor_transport_close_preserves_when_unowned(void) {
 }
 
 void test_spoor_transport_transport_core_round_trip(void) {
-    static struct test_pipe tx_pipe, rx_pipe;
+    struct test_pipe *pipes = test_scratch(2 * sizeof *pipes);
+    if (!pipes) return;
+    struct test_pipe *tx_pipe = &pipes[0], *rx_pipe = &pipes[1];
     static u8 recv_buf[1024];
-    struct Spoor *tx = make_test_spoor(&tx_pipe);
-    struct Spoor *rx = make_test_spoor(&rx_pipe);
+    struct Spoor *tx = make_test_spoor(tx_pipe);
+    struct Spoor *rx = make_test_spoor(rx_pipe);
 
     struct p9_spoor_transport st;
     p9_spoor_transport_init(&st, tx, rx, false);
@@ -350,7 +367,7 @@ void test_spoor_transport_transport_core_round_trip(void) {
 
     TEST_EXPECT_EQ(p9_transport_send(&t, req, off), 0,
         "transport send through Spoor adapter");
-    TEST_EXPECT_EQ(tx_pipe.write_pos, off,
+    TEST_EXPECT_EQ(tx_pipe->write_pos, off,
         "tx Spoor accumulated full frame");
 
     // Inline responder: synthesize Rversion (type=101) with the same
@@ -371,8 +388,8 @@ void test_spoor_transport_transport_core_round_trip(void) {
     resp[roff++] = (u8)(vlen & 0xff);
     resp[roff++] = (u8)((vlen >> 8) & 0xff);
     for (size_t i = 0; i < vlen; i++) resp[roff++] = (u8)version[i];
-    for (size_t i = 0; i < roff; i++) rx_pipe.buf[i] = resp[i];
-    rx_pipe.write_pos = roff;
+    for (size_t i = 0; i < roff; i++) rx_pipe->buf[i] = resp[i];
+    rx_pipe->write_pos = roff;
 
     int got_len = p9_transport_recv(&t);
     TEST_EXPECT_EQ(got_len, (int)resp_size,
@@ -387,10 +404,12 @@ void test_spoor_transport_transport_core_round_trip(void) {
 }
 
 void test_spoor_transport_end_to_end_handshake(void) {
-    static struct test_pipe tx_pipe, rx_pipe;
+    struct test_pipe *pipes = test_scratch(2 * sizeof *pipes);
+    if (!pipes) return;
+    struct test_pipe *tx_pipe = &pipes[0], *rx_pipe = &pipes[1];
     static u8 recv_buf[2048];
-    struct Spoor *tx = make_test_spoor(&tx_pipe);
-    struct Spoor *rx = make_test_spoor(&rx_pipe);
+    struct Spoor *tx = make_test_spoor(tx_pipe);
+    struct Spoor *rx = make_test_spoor(rx_pipe);
 
     struct p9_spoor_transport st;
     p9_spoor_transport_init(&st, tx, rx, false);
@@ -416,11 +435,11 @@ void test_spoor_transport_end_to_end_handshake(void) {
     size_t out_len = (size_t)out_rc;
     TEST_EXPECT_EQ(p9_transport_send(&t, out_buf, out_len), 0,
         "transport send Tversion");
-    u32 frame_in = peek_frame_size(&tx_pipe);
+    u32 frame_in = peek_frame_size(tx_pipe);
     TEST_ASSERT(frame_in == out_len,
         "tx Spoor has full Tversion frame");
     // Drain the request from tx (test responder reads it).
-    tx_pipe.read_pos = tx_pipe.write_pos;
+    tx_pipe->read_pos = tx_pipe->write_pos;
 
     // Synthesize Rversion: type=101, tag=NOTAG, msize=4096, version.
     u8 resp[64];
@@ -438,8 +457,8 @@ void test_spoor_transport_end_to_end_handshake(void) {
     resp[roff++] = (u8)(vlen & 0xff);
     resp[roff++] = (u8)((vlen >> 8) & 0xff);
     for (size_t i = 0; i < vlen; i++) resp[roff++] = (u8)version[i];
-    for (size_t i = 0; i < roff; i++) rx_pipe.buf[rx_pipe.write_pos + i] = resp[i];
-    rx_pipe.write_pos += roff;
+    for (size_t i = 0; i < roff; i++) rx_pipe->buf[rx_pipe->write_pos + i] = resp[i];
+    rx_pipe->write_pos += roff;
 
     struct p9_dispatch_result r;
     TEST_EXPECT_EQ(p9_transport_recv(&t), (int)resp_size,
@@ -461,7 +480,7 @@ void test_spoor_transport_end_to_end_handshake(void) {
     out_len = (size_t)out_rc;
     TEST_EXPECT_EQ(p9_transport_send(&t, out_buf, out_len), 0,
         "transport send Tattach");
-    tx_pipe.read_pos = tx_pipe.write_pos;     // drain tx
+    tx_pipe->read_pos = tx_pipe->write_pos;     // drain tx
 
     // Synthesize Rattach: type=105, tag=<allocated tag>, qid (13 bytes).
     // tag is allocated by session; peek it from out_buf header byte 5.
@@ -479,8 +498,8 @@ void test_spoor_transport_end_to_end_handshake(void) {
     // qid: type=QTDIR, vers=0, path=0
     rattach[aoff++] = 0x80;
     for (int i = 0; i < 4 + 8; i++) rattach[aoff++] = 0;
-    for (size_t i = 0; i < aoff; i++) rx_pipe.buf[rx_pipe.write_pos + i] = rattach[i];
-    rx_pipe.write_pos += aoff;
+    for (size_t i = 0; i < aoff; i++) rx_pipe->buf[rx_pipe->write_pos + i] = rattach[i];
+    rx_pipe->write_pos += aoff;
 
     TEST_EXPECT_EQ(p9_transport_recv(&t), (int)rsize,
         "transport recv Rattach");
@@ -503,9 +522,11 @@ void test_spoor_transport_end_to_end_handshake(void) {
 // coarser than its read -- so recv_now refuses it outright. This mock has no
 // poll, so a recv_now that trusted one would have read it.
 void test_spoor_transport_recv_now_refuses_a_non_pipe(void) {
-    static struct test_pipe p_tx, p_rx;
-    struct Spoor *tx = make_test_spoor(&p_tx);
-    struct Spoor *rx = make_test_spoor(&p_rx);
+    struct test_pipe *pipes = test_scratch(2 * sizeof *pipes);
+    if (!pipes) return;
+    struct test_pipe *p_tx = &pipes[0], *p_rx = &pipes[1];
+    struct Spoor *tx = make_test_spoor(p_tx);
+    struct Spoor *rx = make_test_spoor(p_rx);
     TEST_ASSERT(tx && rx, "two mock spoors");
     static const u8 three[3] = { 1, 2, 3 };
     long put = test_pipe_write(rx, three, 3L, 0);
@@ -514,7 +535,7 @@ void test_spoor_transport_recv_now_refuses_a_non_pipe(void) {
     struct p9_transport_ops ops = p9_spoor_transport_ops(&st);
     u8 b[4];
     int now = ops.recv_now(ops.ctx, b, sizeof(b));
-    size_t taken = p_rx.read_pos;
+    size_t taken = p_rx->read_pos;
     int blocking = ops.recv(ops.ctx, b, sizeof(b));
     p9_spoor_transport_destroy(&st);
     spoor_clunk(tx);
