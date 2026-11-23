@@ -22,6 +22,87 @@ needed the operator.
 
 
 ---
+## 2026-11-23 (corona, 19:46Z-23:05Z): round 7 says a macro body is not a place; its names bind at each use
+
+**Round 7 found the body report wrong.** Round 7 on 84483c8b6 (Opus 5.5 xhigh, same family; report 21:04Z,
+work/nov03-mm1/mfl-audit-r7.txt) found 0 P0 / 1 P1 / 4 P2 / 6 P3, dirty.
+- The P1 was a regression from my round-6 fix: E's report at a `#define` stood for every member declared through that macro,
+  in any file. So one pinned qualifier macro admitted every future register-block struct.
+- P2-1 was hygiene. A report at a body token stood for that token in every expansion. But C binds the body's names at each
+  use, so these passed: `__auto_type flag = ..; GETFLAG = 1;`, a header macro over an includer's tracked parameter, and a
+  yield used under a local that hides its pointer. And a body counted once, however many uses it had.
+- P2-2: an argument report stood for every node that begins at the argument's token, so two routes needed only one report.
+- P2-3: S-11 was incomplete.
+- P2-4: the self-test did not tell round 6's mechanisms apart. Survivors had witnesses from the reviewer's battery (Z1..Z20)
+  and from mine (P3 P4 A3 M6 R2 S6).
+
+**q-tel2 passed meanwhile** (20:10:18Z-20:40:22Z on ca036393b, work/nov03-mm1/tel2/JUDGEMENT.txt). All six predictions,
+written at 18:05Z, held:
+- the red, the revert and the dead mutant each failed exactly their own leg;
+- three green boots passed;
+- the all-parks starved count equalled the tickless one on every boot.
+The fix lands after the freeze, when aux's promotion reaches main.
+
+**The operator, 20:50:15Z:** "Feel free to stay in the rabbit holes as long as you feel comfortable, as it serves the OS, and
+improving the kernel is more imporant than a userspace feature at this point." Saved as feedback_kernel_rabbit_holes_welcome.md.
+
+**Part 1** (68a1d3166, 21:40Z) closed P1-1, P2-2, P2-3 and P3-2 to P3-4:
+- E counts each member or typedef declared through a volatile-carrying macro as its own site, at clang's primary. F
+  matches a declaration there, so a `#define` stands for none.
+- An argument report carries the body positions the argument is substituted at, one per route.
+- Self-test: 404 cases (125 through clang). 14 of the 17 new cases fail on 84483c8b6.
+
+**Part 2** (7144e10f5, 22:40Z) is the per-use model (design 21:23Z, mfl-p21-design.txt). No report stands at a macro body.
+- Every access a body makes is a template entry: its leg, the names that must bind a tracked declaration at the use, the body
+  position and its reports.
+- A use outside every directive counts (use, body position) for each entry whose names bind there.
+- A use inside another body hands its entries on, to a fixed point.
+- A header's templates are computed per header. Every free name in a body is a candidate there, since an includer may track it.
+
+A name binds the innermost declaration visible at the point, of any type. declared_at() errs toward "declared":
+- A missed declaration lets a tracked name bind where it does not. That makes a phantom report, which a pin can absorb.
+- A false declaration only loses a report, and F then refuses the access.
+
+**Wrong turns caught before the commit:**
+- Z8, one of the reviewer's witnesses now a case, caught my regression: a yield redefined after `#undef` lost its second
+  definition, because yields were judged per name. They are now judged per definition.
+- A typeof declaration list was missed. typeof is in UNEVALUATED, which is part of NOT_TYPES, so declarator_list rejected it
+  before asking.
+- An insertion script searched for a literal backslash-n inside a quoted heredoc. It landed a block mid-line, and the
+  SyntaxError showed it at once.
+
+**One verdict changed deliberately:** `H(p) ((p)->next->v)` is now green, because both of its accesses are reported. The direct
+`g->next->v` stays a fail-safe red.
+
+Measured on part 2:
+- Self-test: 459 cases, 149 through clang. Of the 58 new cases, 36 fail on 68a1d3166. The other 22 are 16 mutant witnesses
+  and 6 green controls.
+- legdiff: A 25, D 56, E 22 on both checkers, and no line differs.
+- Tree: F 0 errors, 271 units / 73 accesses / 30 declarations.
+- The text pass takes 38.8 s, against 30.6 s before.
+
+**I killed my own battery** at 22:29:56Z. mut-r7 was running four self-tests at once on 84483c8b6's checker, two commits stale,
+while aux held the mac for time-bound TLC runs. Its verdicts would have described a checker no longer under review.
+
+**Docs** (5f2e567b1, 22:53:47Z) cover binding, the per-use count and E per declaration. They went into the docstring,
+GATES.md, row 407, kernel-code.md and the hwcap dossier.
+- Re-probing round 6's fail-safe list on the new checker (old21*.py) showed one entry out of date. A local hot macro named
+  like a header's is now correct green (pin 1, F green), so it was dropped.
+- Self-test re-run on the commit's tree: 459/149.
+
+**Battery r8** started at 22:56:45Z, one mutant at a time with the reviewer's clang-output cache (about 28 s each).
+- 102 of the 150 earlier mutants still anchor. 18 of round 6's were already superseded before round 7. The other 30 were
+  re-anchored by hand or replaced, and 70 new ones cover round 7's mechanisms: 94 in list B.
+- The early survivors are the finding. Z2 and Z18 had witness cases added in part 2, and neither witness kills its mutant
+  any more:
+  - Part 1's P3-2 line decides `sizeof (x) &` before NOT_HEADS is asked. Z2 is still live in call_paren (`_Alignof (x)
+    (p)[0];`).
+  - Z18 breaks F's word() on a tab. A node then stays spelled at the macro's use, and P2-1 put a site key there, which F
+    counts as a plain report. The premise "no node begins at a macro's name" now carries weight it did not carry before.
+    Measured (scratchpad r8/exp18.py): if a site with reports stands only by them, the witness kills Z18, and the case
+    stays green without the mutant.
+- Next: that fix, killing cases for the survivors, then round 8.
+
 ## 2026-11-23 (corona, 17:55Z-19:46Z): round 6 says a position on the chain is not identity either; F now matches where a token is spelled
 
 **Round 5's rule was still too loose.** Round 6 on f4c3f7326 (Opus 5.5 xhigh, same family) found 0/0/5/5, dirty
