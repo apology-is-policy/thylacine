@@ -22,6 +22,54 @@ needed the operator.
 
 
 ---
+## 2026-11-23 (corona, 17:55Z-19:46Z): round 6 says a position on the chain is not identity either; F now matches where a token is spelled
+
+**Round 5's rule was still too loose.** Round 6 on f4c3f7326 (Opus 5.5 xhigh, same family) found 0/0/5/5, dirty
+(work/nov03-mm1/mfl-audit-r6.txt). F let a report stand for any clang node whose chain held the report's position. But a chain
+holds positions where the node does not begin:
+- the use of the macro whose body spells it (a report at `WIN[0]`'s use covered every access inside WIN);
+- the parameter an argument was substituted at (REG's body report covered every access in the argument);
+- the nested call a hot parameter goes through (CPY over WR2: one position for both parameters).
+My round-5 commit had said the "second access" residue was closed. P2-1(a) refutes that sentence.
+
+**The fix is spelling identity** (73930cb74, design in mfl-commit-r6.txt). Every node has one place where its first token is
+spelled. F finds it by starting at clang's primary and, while the identifier there is a macro some note names, moving to that
+note's position. I first wanted to walk the notes in order. Measuring killed that idea (18:35Z): clang prints the notes
+outermost-first through CPY->WR2, but call-then-body for a body token inside an argument. So the walk goes by name. A report is
+now a tuple: where its node begins, plus positions the node's chain must hold:
+- a hot use carries per-parameter paths through nested hot calls;
+- a parameter indexed itself, or a member chain beginning at one, reports at each call's argument;
+- a macro used indexed reports at its body's first token, resolved through nested and header macros.
+
+The text-leg P2s got fixed too: keyword heads before a group (`return (x) & *p` had gone unseen since round 5), and E reports
+that sat off clang's position.
+
+**S-11 was mine, and the reviewer found it too.** A blank line inside a block comment within a #define ended the directive, so
+the rest of the body read as code. My probe showed that hiding a hot use's access, so I rated it P2; the reviewer had it at P3.
+Battery r6 killed 70 of 76 mutants. Three survivors got killing cases (e40b8d81b, 18:35Z), and three are equivalent, with reasons
+in that commit.
+
+**Wrong turns caught before the commit:**
+- label_end checked a word's last character for a digit, and NOT_LABELS was missing.
+- shadowed() matched inside typedef statements.
+- A memo dict collided with a later name.
+- One witness case used `*p`, which star_on_pointer forces unary, so it killed nothing; `(p + 1)[0]` does.
+- One old case timed out in clang-query (past 600 s) on e40b8d81b's checker, at background priority. The host's 15-minute load
+  average was 147 when I measured it at 19:26Z. F refused the case, as designed, and the case passes on the new checker.
+
+Self-test: 387 cases, 117 through clang. Of the 53 new cases, 38 fail on e40b8d81b.
+
+**Docs** (84483c8b6, 19:40Z) now state the spelling rule and the measured fail-safe reds (scratchpad gaps7.py). The tree, measured
+on that commit: 271 units, 73 accesses and 30 declaration nodes, 0 errors. Every node is spelled at clang's primary, and no report
+stands for two nodes. The 8 reports that stand for none are planted faults inside THYLACINE_FAULT_TEST_* blocks this configuration
+does not compile. Legdiff vs f4c3f7326: no site moved. Round 7 reviews e40b8d81b..84483c8b6, and a 112-mutant battery
+(mfl-probes/mut-r7.py) runs beside it.
+
+**Telemetry:** the audit-r1 P3 fixes are committed as ca036393b (18:03Z). A park counts as starved only if its CPU's timer is
+armed and notify is on. The witness has three legs: notify off, notify on with the timer unarmed, and an armed positive control.
+I wrote tel2/PREDICTIONS.txt at 18:05Z, before any run, with one sabotage per leg. q-tel2 is queued for the mac. The user made no
+decisions this run.
+
 ## 2026-11-23 (corona, 16:20Z-17:52Z): round 5 says count is not identity, and the telemetry fix passes its witness both ways
 
 **The comparison was the wrong shape.** Round 5 on de8a593f0 (Opus 5.5 xhigh, same family) found 0/0/4/4
