@@ -101,6 +101,26 @@ again on a retry at the same gen. F2 offers a narrower pick that recovers
 the orphan-final-vs-claim EIO; not adopted (it gives up protection under
 an (ai) rollback), recorded for vote 152.
 
+**Round 2 closed in WIP (`5261fd0`), round 3 running.** The commit now
+stashes the reservation prototype it is about to write (set before the
+write, so a failed or partial write pins the bytes too) and a retry at the
+same reservation gen writes those bytes again; a roster change in between
+rebuilds, because each device written must find itself in the roster it is
+written -- that residual is OPEN-BUGS (ak), unmeasured. Deciding the key
+took a field census of build_uberblock: the mirrors move only at the
+publish after an acknowledged final, so between attempts only the scrub
+state, the block totals and the roster can drift, and only the roster
+names something a device must match. The regression test drives the real
+retry (final failed on two devices, a reserve between attempts) and the
+reviewer's crash state; the always-rebuild sabotage reproduces round 2's
+numbers exactly (free 1656 vs 1652, the torn-retry open STM_EIO with 0
+writes) and the fix mounts the reservation's trees with 12. The
+reviewer's surviving mutant (why from the last newer copy) is red now.
+quorum.tla left untouched so the running quorum_pick count still names
+the spec text. CI note: ci/ah-1 and ci/ah-2's macOS off/asan jobs read
+"cancelled" -- GitHub's annotation says no hosted macOS runner acquired
+them (capacity), so no code ran; ci/ah-3 is run 45490803634.
+
 ---
 ## 2026-11-24 13:53Z to 16:44Z: Stratum OPEN-BUGS (r) + vote 153, multi-device mount, landed (`3ac6646`)
 
