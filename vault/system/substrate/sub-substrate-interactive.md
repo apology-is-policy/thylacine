@@ -61,7 +61,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-11-16
+updated: 2026-11-24
 ---
 ## Purpose
 
@@ -690,6 +690,23 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      `regexp -inline` list, or an empty list on a timeout. The four scenarios
      use it, `ls-halcyon-session-route` included, which already waited after
      its one look.
+  10. **A count read while a layout is being built is a count of a tree
+     that is not the result.** `halcyon layout restore` builds the welcome
+     in steps (a placeholder pane beside the shell, its leaf split for the
+     tour, the placeholder removed), and halcyond's footer paints the pane
+     count of whichever tree its last reconcile read. `ls-halcyon-session-
+     instrument` took the welcome's count from the footer's first paint of
+     two or more. On the M41 fleet's inst pass (2026-11-24) that paint said
+     3, from leaves `[1, 3, 4, 6]`, before the settled 2 from `[1, 6, 3]`,
+     and the scenario's later `panes $N` waits could not match; it passed on
+     its retry. It now reads the count once the welcome is settled: the
+     tour's header is a strip (an empty pane's chrome is its full-height
+     placard, and the geometry wait before it accepts any two disjoint
+     headers), and the footer's last paint equals halcyond's last
+     `pane count` say. Both attempts' serial, replayed through the
+     scenario's own legs: the old form red on the failing attempt and green
+     on the passing one, the new form green on both, and each settle
+     condition red on its own when the line it waits for is removed.
 - `ls-gfx-session-image`'s fail-fast arm waited for `leaf=N REFUSED`, a word
   halcyond never wrote (its line is `leaf=N cache refused`), so a refused raster
   showed as a 60 s timeout that blamed the routing. It matches the refusal line

@@ -269,7 +269,10 @@ lc_pass "session-instrument: the session minted both rails under the Instrument 
 set timeout 90
 # The count the parse reports for the welcome's tree is read, not assumed
 # (the tree carries the leaves the restore left, visible or not); the
-# split and the close below are asserted RELATIVE to it.
+# split and the close below are asserted RELATIVE to it -- to the count
+# read once the welcome is hosted (below the prompt geometry), not to
+# this leg's first paint of two or more, which can come from inside the
+# restore.
 # `saw_panes2` and `N` are NOT reset here: the rails leg above may already
 # have recorded them in passing, and re-initialising would erase exactly the
 # capture that fix exists for.
@@ -294,8 +297,7 @@ while {(!$saw_panes2 || !$saw_init) && $tries < 12} {
     }
 }
 if {!$saw_panes2 || !$saw_init} { lc_fail "the welcome never settled (panes2=$saw_panes2 init=$saw_init)" }
-lc_pass "session-instrument: the footer counts the welcome's panes ($N by the parse; the tour beside the shell) (8.2)"
-set N1 [expr {$N + 1}]
+lc_step "the restore tool exited 0; the footer painted $N panes (its first paint of two or more)"
 after 2500
 set rz [rail_zones]
 lc_step "the rail's targets: splith [dict get $rz splith] reset [dict get $rz reset] theme [dict get $rz theme] clock [dict get $rz clock]"
@@ -395,6 +397,45 @@ while {[clock milliseconds] < $geometry_deadline} {
 }
 if {!$geometry_ready} { lc_fail "shell and welcome headers never settled into separate panes" }
 lc_step "prompt geometry settled: shell $A at $ha; welcome $tour_leaf at $tour_header"
+
+# The welcome's settled count. `halcyon layout restore` passes through trees
+# that are not the welcome's (a placeholder pane beside the shell, its leaf
+# split for the tour, the placeholder removed), and the footer can paint a
+# count from inside them: MEASURED 2026-11-24, a paint of 3 from leaves
+# [1, 3, 4, 6] before the settled 2 from [1, 6, 3], so a first paint of two
+# or more is not the welcome's count. Settled is: the tour's header is a
+# strip (an empty pane's chrome is its full-height placard, and the geometry
+# above takes any two disjoint headers), and the footer's last paint equals
+# halcyond's last `pane count` say (its count starts at 1 and is said on
+# every change, before that reconcile's chrome lines).
+proc last_logged {re} {
+    global transcript
+    if {[catch {exec grep -a -o -E $re $transcript} hits]} { return "" }
+    return [lindex [regexp -inline {([0-9]+)[^0-9]*$} [lindex [split $hits "\n"] end]] 1]
+}
+set settle_deadline [expr {[clock milliseconds] + 15000}]
+while 1 {
+    set sh [lindex [header_of $A] 3]
+    set th [lindex [header_of $tour_leaf] 3]
+    set said [last_logged {halcyond: pane count [0-9]+ \(leaves}]
+    if {$said eq ""} { set said 1 }
+    set painted [last_logged {halcyond: status bar [0-9]+ painted .* panes [0-9]+ workspaces}]
+    if {$th == $sh && $painted ne "" && $painted == $said} break
+    if {[clock milliseconds] >= $settle_deadline} {
+        lc_fail "the welcome's pane count never settled (tour header height $th, shell's $sh; footer painted '$painted', halcyond said $said)"
+    }
+    lc_within 1 {
+        -re {EXTINCTION:} { lc_extinction_fail "extinction while the welcome's count settled" }
+        -re {.+} {}
+        eof { lc_fail "EOF waiting for the welcome's settled pane count" }
+        timeout {}
+    }
+}
+if {$said < 2} { lc_fail "the welcome's settled tree counts $said pane(s): the tour is not beside the shell" }
+if {$said != $N} { lc_step "the welcome leg's paint ($N) came from inside the restore; settled at $said" }
+set N $said
+set N1 [expr {$N + 1}]
+lc_pass "session-instrument: the footer counts the welcome's panes ($N, halcyond's own count once the tour is hosted; the tour beside the shell) (8.2)"
 set pad_x [expr {int(round(max(20.0, min(48.0, 0.03 * $W))))}]
 set cx [expr {[lindex $ha 0] + $pad_x}]
 set ry0 [expr {[lindex $ha 1] + [lindex $ha 3] + 4}]
