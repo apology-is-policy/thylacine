@@ -32,6 +32,24 @@ class, since a pool that never opens loses everything on it). Design in
 memory design_ah_ring_read.md; spec first, in worktree
 stratum-private/ah-work (branch ah off 3ac6646).
 
+**Spec, then code (WIP 70cd5eb, 44bc029).** The design memo's rules 1-3
+did not survive the spec. Writing the claim as the code does, device by
+device, TLC's shortest stuck trace for the newest-only open needed no
+fault at all: a commit's final on one device, the next open's claim on
+another, a crash; two of three devices at the gen disagree and neither
+was acknowledged (quorum_ring_buggy.cfg, 15 states). Rule 2 ("all
+holders agree") refuses there too. The rule built: the one content held
+in auth_gen's slots that could have been acknowledged (holders + slots
+not readable + unknown votes reach quorum); two such, STM_EIO; none,
+nothing there was acknowledged and the largest group mounts. Rule 1 (a
+quorum of holders) turned out implied by it, so it went: a branch no
+test could turn red. A blind variant (unread slots counted as nothing)
+mounts an orphan over an acknowledged claim (quorum_hidden_buggy.cfg).
+The ring blew quorum.cfg from 2510 to 500k+ states; a VIEW that zeroes
+the slots no step reads brought it to 60252 (43571 with symmetry).
+R14's no-content-quorum test refused STM_EQUORUM; with every device read
+nothing there could have been acknowledged, and it now mounts.
+
 ---
 ## 2026-11-24 13:53Z to 16:44Z: Stratum OPEN-BUGS (r) + vote 153, multi-device mount, landed (`3ac6646`)
 
