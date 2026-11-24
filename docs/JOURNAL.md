@@ -22,6 +22,48 @@ needed the operator.
 
 
 ---
+## 2026-11-24 (corona, 16:41Z-18:33Z): round 12 says "as C does" was F's matcher again; the close asks codegen form by form
+
+**Round 12** (work/nov03-mm1/mfl-audit-r12.txt, Opus 5.5 xhigh, same family) returned DIRTY 0/0/1/7 over the
+round 11 close. Its P2: an operand of variable array type under sizeof or typeof that no textual index reaches
+(`sizeof(*(c ? q + *p : q))`) loads in C and was missed by BOTH legs, while 56db07fd2's docstring filed it as a text
+gap F refuses -- with an example that is not C (a function cannot return a variably modified type). The P3s were
+the close's own edges: __builtin_constant_p in NEVER_EVAL (a regression; clang evaluates a variable array's sizeof
+inside it), braces read as grouping a macro's arguments, member bodies the scan could not see, a callback's parameter
+bound over its definition's body (pre-existing), four continued-line readers, and mutant evidence that did not show
+what it claimed (disc12 mapped A10 to a non-killer, lacked Q9, and ran on an earlier md5; C3 was not equivalent).
+My self-audit beside it (work/nov03-mm1/mfl-self-r12.txt) found an #include or an undefined macro in a struct body.
+
+**The close** (a2a5a76e8 on corona/mmio-forms-leg, WIP; bundle okay; message work/nov03-mm1/mfl-commit-r12c.txt).
+F's UNEVAL now exempts exactly what C does not evaluate, and the evidence is per form: a 30-function file
+(scratchpad r8/r13/cg5.c) compiled at -O0, `load volatile` counted per function, against F's matches per line
+(r8/r13/fqc.py) -- old matcher 12 of 30, new 26 of 30, the four left listed. The text legs count a macro's bracket,
+split macro arguments at parens only, read struct-building macros, poison the array set beside unseen members, bind
+a parameter only in its function's own list, and delete splices.
+
+**Wrong turns this round caught.** A clang-query matcher that parses can still match nothing:
+`hasCanonicalType(anyOf(variableArrayType(), pointerType(..)))` silently never fires; `type(anyOf(..))` does. The
+F probe ran each variant against the codegen witness, so the silent arm showed as an unchanged MISS -- the same
+lesson as round 10's, one level down: a matcher is a program, and it is checked against the semantics, not read. My
+own item-5 fix introduced two masks (a macro making the function's name, a macro around the declarator, each after
+a type); the witness shapes R13mn2 and R13sd3, written to kill mutants, caught them before the commit. Mutant
+r13:F2 survived and showed the variable-array-type arms were dead (clang builds `int[2][n]` as a variable array at
+the outer level); they are gone.
+
+**Evidence.** Checker md5 6ff8b2f6 (r8/cmf_r13a.py, rebuilt by r8/build13.sh from 56db07fd2's). Real --self-test 845
+cases, 217 through clang (18:14:19Z-18:22:33Z, 36.1 s user); tree F 0 errors, 271 units, 73 accesses, 30 declarations
+(18:22:33Z-18:28:28Z, 60.7 s user); the text legs against e11b4c291's checker A 25, D 56, E 22, no line differs
+(18:28:28Z-18:31:37Z). All 326 earlier shapes diffed against 56db07fd2's checker (17:38:54Z-17:41:05Z): 294 unchanged,
+32 changed, each an intended fix. The 49 new mutants die at probe level on this checker (wit/disc13.out,
+18:08:25Z-18:14:22Z); the corrected round 12 kills are 36 of 36 (wit/disc12b.out). Wall times ran 3 to 8 times their
+user time at a load average of 18.7 on 8 cores, two TLC runs from other agents beside them (measured 18:26:35Z).
+
+**Open.** The 423-mutant battery on this checker, and round 13 (dirty: F's matcher, the member scan's sources and
+the parameter test are structural). The battery on 56db07fd2's checker stopped at 66 of 375 for this close (8
+survivors, each argued equivalent in earlier closes). The 16.88 s timing reading stays UNEXPLAINED (OPEN-BUGS
+13:22Z); this close's tree run took 66.2 s user against the round 11 close's 109.6 s on another checker, under
+background QoS -- not attributed.
+
 ## 2026-11-24 (corona, 16:02Z-16:38Z): round 11 finds the parameter path that skipped the new rule; the index rule follows C
 
 **Round 11** (work/nov03-mm1/mfl-audit-r11.txt, Opus 5.5 xhigh, same family) returned DIRTY 0/0/1/6 over the round 10
