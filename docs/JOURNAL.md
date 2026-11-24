@@ -22,6 +22,74 @@ needed the operator.
 
 
 ---
+## 2026-11-24 (corona, 18:37Z-19:27Z): round 13 finds F still exempting by "a type", and own_params losing tracked parameters
+
+Round 13 of the device-access form gate (Opus 5.5 xhigh, same family; report
+work/nov03-mm1/mfl-audit-r13.txt, MODEL start == end) came back DIRTY:
+0 P0, 0 P1, 2 P2, 6 P3 over a2a5a76e8. Every finding was enqueued in
+OPEN-BUGS and its 74 shapes reproduced on both checkers before any fix
+(r8/wit/shapes.py W13*). Triage: work/nov03-mm1/mfl-triage-r13.txt.
+
+The self-audit beside the round (work/nov03-mm1/mfl-self-r13.txt) found
+the round's first P2 independently, about twenty minutes before the
+report arrived. F's matcher exempted a node under ANY type no variable
+array modifies. A function definition's parameters sit under the
+definition's own function type, so a variable array's bound there was
+exempt. Clang evaluates such bounds on entry: r8/s13/cg9.c g1 to g8 show
+F 0 against 1 clang load each. With a conditional bound, both legs were
+green (S13pvc).
+
+The round's second P2 is a regression the self-audit missed: `_Countof`
+evaluates a variable-array operand as sizeof does, but the new matcher
+exempted every operator other than sizeof. The fix inverts F's rule: it
+now exempts only what C does not evaluate, named positively. Those are:
+- an expression whose parent is a type of no variably modified type (a
+  typeof operand, a constant bound);
+- everything in a prototype's type;
+- a parameter of a function type other than the one being defined;
+- `_Alignof`, and a sizeof of a non-VLA operand.
+
+Against clang -O0 load counts on every witness the round and corona built
+(cg5 to cg10, cg13*), this rule matches clang everywhere the old one
+missed, the four-level declarators included. My first draft (a function
+and atomic arm on the old rule) left false reds at prototype-scope bounds;
+the positive rule removes those too. `_Countof` is deliberately not named:
+a clang-query from an LLVM without it would refuse the kind.
+
+Wrong turns caught on the way, both in my own draft fixes and before any
+commit:
+- Taking every object-like macro that names `struct` as a body's head would
+  read `#define HEAD struct P *getp(u32 *b)` / `HEAD { ... }` as a struct, so
+  the function's locals would become members (S13hd). The head test is now
+  "the macro's body is itself an aggregate head".
+- Mutant r14:A2 survived its first witness. It took a tag-holding head
+  macro before a function name (S13sph) to kill it.
+
+The other P3s:
+- own_params dropped a tracked parameter whose list failed its test (a
+  regression: OP2, OP4). It now decides only plain parameters.
+- The bracket closure skipped aliases mid-chain.
+- Two argument readers still grouped braces. A variadic tail is now one
+  argument, which also removes two new false reds (VA1, VB2).
+- The member scan missed object-like struct macros, keywords passed as
+  arguments, pastes and splices.
+
+The self-audit also found five pre-existing text gaps F refuses. The
+largest is that aggregate_body walked back into directive lines, so a
+block after `#define FOO struct` read as a struct body (S13dk).
+
+State at 19:27Z: the code half of the round 13 close is drafted in
+scratch (r8/build14.sh, patches 14a to 14g, checker dfde66cb). A
+text-only sweep of all 529 shapes, committed against the draft, leaves
+481 unchanged; each of the 48 that changed is an intended fix. Nothing
+is committed yet. Still owed:
+- the cases (gen14);
+- the docstring and docs;
+- the mutants (14a's anchors changed with the redesign);
+- stopping the 423-mutant battery (r8/bat_r13.out, 18:33:34Z) for the
+  verification run;
+- round 14.
+
 ## 2026-11-24 (corona, 16:41Z-18:33Z): round 12 says "as C does" was F's matcher again; the close asks codegen form by form
 
 **Round 12** (work/nov03-mm1/mfl-audit-r12.txt, Opus 5.5 xhigh, same family) returned DIRTY 0/0/1/7 over the
