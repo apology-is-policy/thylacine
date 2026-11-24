@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-23 20:19Z to 20:55Z: Stratum OPEN-BUGS (m), labels 2 and 3 at the device's recorded size (v35), written
+## 2026-11-23 20:19Z to 2026-11-24 07:56Z: Stratum OPEN-BUGS (m), labels 2 and 3 at the device's recorded size (v35), landed (`9a27a2f`)
 
 **What and why.** The F1c review's X1: label offsets came from the device's
 CURRENT size (`compute_offset` -> `stm_label_offsets(caps->size_bytes)`), and
@@ -78,9 +78,56 @@ backup is), btrfs/ext4 (superblocks at offsets from the start).
 the end". The posix backend is a bare pwrite, so on a file the write grows it
 instead. The comment was corrected, and the missing bound became (n).
 
-**Open.** Not yet done: the sabotage runner, the holotype review (Opus 5.5
-xhigh), the gate lease, and the landing. Thylacine's pin bump still waits
-for aux's ff of Thylacine main, and now goes to v35, not v34.
+**Self-audit (WIP 840d114, b6cf89f).** On a multi-device pool, a device
+whose own scan read no head copy kept its current size as its layout, and
+a device whose own uberblock recorded a different size for itself (a
+dissenting copy) was laid out there: the pool would have written its labels
+2/3 inside its data area. Allocators were also taken on a shrunk device.
+Fixed: `stm_pool_open` lays every live device out at its roster size,
+`stm_sync_open` re-lays every live device from the canonical roster after
+the roster-hash check, and `stm_alloc_check_layout` answers `STM_ERANGE`
+for a device smaller than its layout. Witnesses: test_sync_multi's
+dissenting-copy test (the claim lands at the recorded tail), test_sync's
+one-device ERANGE and roster-size create tests. 07 also named a status,
+`STM_EROSTER`, that does not exist.
+
+**Review round 1** (holotype, Opus 5.5 xhigh, same family, 21:16Z to
+21:52Z; iw/review-report-m.md): 0 P0, 1 P1, 7 P3. The code was sound; the
+P1 was the tests. All four shrunk-device tests shrank with
+`stm_bdev_resize`, which the posix and iouring backends refuse
+(`posix.c:233`, grow only, pinned by test_bdev). My in-memory stand-in
+device accepted it, so test_sb's "50/50" and the "seen red" M3/M5 were
+measured against a premise the real build cannot reach. The gate would have
+stopped at CONTROL NOT GREEN, and stratumd's leg would have `_exit`ed the
+whole test_9p_socket binary. Fixed: `truncate(2)` under no open handle,
+reopen, check the size. test_sb now runs on the real posix bdev
+(scratchpad/m-probe/tsr.sh); the stand-in is retired. The lesson recurred
+from memory (`bug_instrument_contract_is_part_of_the_claim`): a stand-in
+must refuse what the backend refuses, or not be used. The P3s: the create
+path's allocator check, `stm_pool_open`'s size check, head labels readable
+under any layout, a one-device layout `STM_ECORRUPT` kept (was `STM_EIO`),
+the check's lock and order, three test gaps (the 64-slot roster bound, the
+strict passes' inherited layout, a read-only grown mount), texts. Closed
+list "M REVIEW ROUND 1" in audit_t094_closed_list.md. Not a dirty close.
+I then also caught 07's `STM_UB_VERSION = 34` row, which neither the
+reviewer nor I had seen.
+
+**Decision the operator made (2).** Vote 162 = "Bind it": ARCH 5.4.1's
+binding list gains "every generation's uberblock is written to its ring
+slot in labels 0 and 1". Since v35 a resized device's labels 2/3 are not
+where an older build looks, so older builds recognise a newer pool only
+through labels 0/1.
+
+**Landed.** Squashed to `9a27a2f`, tree `c59c097` = the gated tree (WIP
+addcf0f). Gate (Mac lease A, 07:49Z to 07:55Z): build, ctest 89/89, cargo
+238, clippy rc 0 (46, the baseline), hooks-off build 0 warnings, test_sb
+50/50. Sabotages (iw/msab.py): 22 of 22 red at the assertion each names, 13
+controls green first, tree restored byte-identical. Stratum GitHub main
+9a5afbc..9a27a2f, fast-forward. WIP history in iw/m-wip.bundle.
+
+**Open.** Thylacine's pin bump goes to 9a27a2f (v35, pool.img rebake); it
+waits for aux's ff of Thylacine main. OPEN-BUGS (n) (unbounded bdev write)
+is next in the Stratum queue.
 
 ---
 ## 2026-11-23 11:25Z to 2026-11-23 20:14Z: Stratum F1c (every uberblock in all four labels, v34), landed (`9a5afbc`)
