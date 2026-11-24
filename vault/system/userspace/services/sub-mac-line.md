@@ -128,8 +128,10 @@ app-departure hangs no connection up at leg 4, and a newns that does not mount a
 Mac's end there is the fake app. Not yet audited (round R5).
 
 `mac-line-probe` says each result in one write. The console keeps a single write whole against
-every other writer (ARCH 23.5.2), so the prompt the shell draws while `hold` runs in the
-background lands before or after a line, never inside it. M41's fleet pass on the hcon image
+every other writer when it fits one staging chunk (`CONS_TX_STAGE`, 512 cooked bytes; ARCH
+23.5.2), so the prompt the shell draws while `hold` runs in the background lands before or after
+a line, never inside it. A longer line, which only a snarf over about 470 bytes would make
+(`once` echoes the text it read), can still be split at the chunk boundary. M41's fleet pass on the hcon image
 (2026-11-24) caught the earlier three-part write (prefix, text, newline): ut's rich prompt mark
 landed between `mac-line-probe: ` and `hold: connected`, and leg 4 timed out once before a retry
 passed.
