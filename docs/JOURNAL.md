@@ -77,6 +77,43 @@ Evidence so far: test_sb 52, test_sync_multi 64, test_sync 50, test_fs
 `0c7ca2c` (spec), `10a838c` (impl); CI ci/r1-gate run 45414666427 and a
 holotype round 1 (Opus xhigh, same-family) running.
 
+Round 1 (0 P0, 0 P1, 2 P2, 4 P3; report `iw/review-report-r.md`). F1: a
+device on which nothing decoded at the first read answered STM_ENOENT
+after one read of each copy, a known vote of nothing, so a ring read back
+zero once still rolled back an acknowledged final (the reviewer measured
+12 claim writes over device 0's gen-3 root). My own premise, "a copy
+settles only after two such reads", covered the successor slots and not
+that exit. Fixed: every unsettled copy is read again, the head labels'
+before the layout is taken from them, the tail's after. F2: with four
+devices or more, fewer than quorum at exactly auth_gen can disagree (an
+orphan final beside the acknowledged claim) and the open took the lowest
+index, mounting the orphan whose nodes the claim's open had swept. So
+OPEN-BUGS (ah) is a safety bug, not the liveness one I filed: I had read
+the content check through N = 3 only. Interim fix: that minority must
+agree, else STM_EQUORUM; the spec now models the pick (MinorityMustAgree)
+and the loss (MountKeepsPublished), quorum_pick.cfg green at 35114 states,
+quorum_pick_buggy.cfg red at the orphan pick. O2 (an all-undecoded newest
+slot votes low) is NOT folded: one fsync covers all four copies, so a
+crash can tear them all, and refusing would brick that device until vote
+152's rewind mount exists (OPEN-BUGS (ai)). O3 folded: every writable
+attach now reconciles. F4's honest test needed a three-node tree, which
+took 5600 entries (a node is 32 blocks) and 128 MiB devices; and the
+alloc writes its tree whole each dirty commit, so the unconfirmed case is
+restore-only and the sweep direction lives in the confirmed test.
+
+Wrong turn caught: the first sabotage control reported two failures the
+r-work run did not. Not a flake: a probe I had built in the sabotage
+clone compiled its old sync.c after r-work's sync.c was written, and
+`rsync -a` kept the source's older mtime, so make skipped the rebuild
+(the control build log shows `Built target stm_sync` with no compile).
+Rerun with fresh mtimes: green. S10 (no tail settle) first turned nothing
+red; a test for it was added. Fourteen sabotages now each red at their
+own tests. WIP `00c924f` (fixes), `1710565` (test); test_sb 56,
+test_sync_multi 67, test_sync 50, test_fs 292, test_bootstrap 36. CI
+ci/r1-gate: off, Manager, every TLC green; the Linux sanitizer failed
+sets equal main's (run 45402441299); macOS sanitizer jobs never got a
+runner. ci/r2-gate (run 45425896219) and holotype round 2 running.
+
 ## 2026-11-24 09:35Z to 13:50Z: Stratum OPEN-BUGS (q), (p), (o), (w), (x), (y), landed (`eeff889`)
 
 **What.** Stratum fixes stacked over main `c3914ce`, landed together at the end:
