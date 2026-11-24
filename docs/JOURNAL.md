@@ -22,9 +22,9 @@ needed the operator.
 
 
 ---
-## 2026-11-24 09:35Z to (running): Stratum OPEN-BUGS (q), (p), (o), (w), (x), (y), written and reviewed (WIP, not landed)
+## 2026-11-24 09:35Z to 13:50Z: Stratum OPEN-BUGS (q), (p), (o), (w), (x), (y), landed (`eeff889`)
 
-**What.** Three Stratum fixes stacked over main `c3914ce`, none landed yet:
+**What.** Stratum fixes stacked over main `c3914ce`, landed together at the end:
 (q) a read-only open of a pool holding a REMOVED or FAULTED slot failed
 `STM_EQUORUM` (`write_ub_to_all_devices` now counts the devices it writes);
 (p) `stratum-mkfs` could format no disk (the format's resize answered -205);
@@ -115,6 +115,49 @@ slower, CPU-bound tests unchanged, the same binaries passing in the parallel
 run): the test's thin margin is queued as OPEN-BUGS (ae). Wrong turn: I
 appended a closed list to the repo's untracked memory/ instead of the
 auto-memory directory, caught when OPEN-BUGS was not there; moved back.
+
+**The P3 fixes, the gate, and two of my own defects the gate caught.** The
+last P3s went in on the WIP branches: (p)'s witness grew r6 (a raw node
+this user cannot write, claimed read-only, still keeps a format and a
+second daemon off its block node; macOS 18 checks), every format a claim
+must refuse runs bounded at 20 s, and volume_smoke's mode-555 leg is not
+run as root; (w)(x) got the posix open hang the review found (a broadcast
+outside qlock, OPEN-BUGS (ag)), a polled refused-rest test and hammer
+bytes that differ per 512-byte piece; (y) got 63 locks, not 64 (TSan
+counts the gate's own mutex too), a 20 s cap a case, and a backstop.
+Lease A (`iw/lease-all-a.log`, tree 064ae36) was green except
+test_rwlock, SIGKILLed at 0.39 s: my (y) fix shrank `g_many` to 64 and
+missed the destroy loop at the test's end, which went to 65 and ran over
+the harness's globals (`nm`: the next symbols are `g_read_held`,
+`g_head`, `g_failures`). My grep of the literals had been cut by `head`
+before that line. Fixed by deriving every loop from the array; lease B
+took ctest again on the fixed tree, 89 of 89. The second: CI sabotage s1
+(no block twin) turned r2 red by its own mechanism, and r2's format, let
+through, took the pool with it, so r4 and r6 then failed at their serve
+and never asked what they guard: a red for the wrong reason. Each twin
+leg now starts from a pool of its own; lease C showed no-twin turning
+exactly m6r, r2, r4 and r6 red with each pool intact, and CI's s1 the
+same on the final tree.
+
+**Reading CI as main's picture, not as a colour.** The sanitizer legs are
+red on main itself (OPEN-BUGS S-list), so a green test_rwlock and the same
+failing test names were not enough: q added tests to test_sync_multi,
+which ASan already fails, and a new finding inside it would hide behind
+the same name. The sanitizer SUMMARY lines were compared against main's
+run 45366391480: the TSan race reports differ run to run, but within the
+races main already has (the stack touches neither `src/fs` nor
+`src/bootstrap`), and the two ASan leaks are the same sites, larger only
+by (w)'s new fields (an io_uring device 1840 -> 1856 bytes, its op table
+24576 -> 36864). The review's question about timeouts was measured:
+under the sanitizers test_bdev takes 0.6-1.4 s and test_rwlock 7.7-9.8 s
+against ctest's 60 s.
+
+**Landed** as five squashed commits, `c3914ce..eeff889` (q `4d5fc95`, p
+`b9e4308`, o `4a06826`, (w)(x) `6950b76`, y `eeff889`), each tree checked
+against its branch, the last the gated tree 970a0c1. Closes (q) (p) (o)
+(w) (x) (y) (ac) (af) (ag). The Thylacine pin bump to `eeff889` waits on
+aux's fast-forward of Thylacine main (yip 0346), then a pool.img rebake.
+Next Stratum item: (r) with vote 153, spec first.
 
 ## 2026-11-24 08:00Z to 2026-11-24 09:34Z: Stratum OPEN-BUGS (n), no write past a device's end, landed (`c3914ce`)
 
