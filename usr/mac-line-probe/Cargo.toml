@@ -7,5 +7,18 @@ license.workspace = true
 
 # A guest witness of the line to the Mac (docs/MAC-RUNNER.md 4.4): it connects to /srv/mac as
 # the calling user and reads the tree version 1 through the kernel's 9P client.
+[lib]
+name = "mac_line_probe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mac-line-probe"
+path = "src/main.rs"
+required-features = ["probe"]
+
+[features]
+default = ["probe"]
+probe = ["dep:libthyla-rs"]
+
 [dependencies]
-libthyla-rs = { path = "../lib/libthyla-rs" }
+libthyla-rs = { path = "../lib/libthyla-rs", optional = true }

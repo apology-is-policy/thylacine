@@ -3,7 +3,7 @@ id: sub-mac-line
 type: sub
 title: "The line to the Mac -- the mac1 framing and the virtio-serial driver behind /srv/mac"
 parent: moc-userspace
-code: [usr/lib/macline/Cargo.toml, usr/lib/macline/src/lib.rs, usr/virtio-serial/Cargo.toml, usr/virtio-serial/src/lib.rs, usr/virtio-serial/src/console.rs, usr/virtio-serial/src/relay.rs, usr/virtio-serial/src/main.rs, usr/mac-line-probe/Cargo.toml, usr/mac-line-probe/src/main.rs, tools/mac-app-fake.py, tools/interactive/ls-mac-line.exp]
+code: [usr/lib/macline/Cargo.toml, usr/lib/macline/src/lib.rs, usr/virtio-serial/Cargo.toml, usr/virtio-serial/src/lib.rs, usr/virtio-serial/src/console.rs, usr/virtio-serial/src/relay.rs, usr/virtio-serial/src/main.rs, usr/mac-line-probe/Cargo.toml, usr/mac-line-probe/src/lib.rs, usr/mac-line-probe/src/main.rs, tools/mac-app-fake.py, tools/interactive/ls-mac-line.exp]
 audit: hard
 guarded-by: [inv-i34]
 validated-by: [prose, gate-interactive]
@@ -127,11 +127,16 @@ builds turned it red at its own leg: a driver that sends no HELLO at leg 1, one 
 app-departure hangs no connection up at leg 4, and a newns that does not mount at leg 2. The
 Mac's end there is the fake app. Not yet audited (round R5).
 
-`mac-line-probe` says each result in one write. The console keeps a single write whole against
-every other writer when it fits one staging chunk (`CONS_TX_STAGE`, 512 cooked bytes; ARCH
-23.5.2), so the prompt the shell draws while `hold` runs in the background lands before or after
-a line, never inside it. A longer line, which only a snarf over about 470 bytes would make
-(`once` echoes the text it read), can still be split at the chunk boundary. M41's fleet pass on the hcon image
+`mac-line-probe` says each result in one write (`say_to` in its pure half, `src/lib.rs`; a host
+test in `tools/test-rust.sh` pins one write per line). The console holds its writer role for the
+whole of one write, so another program's write -- the shell's prompt while `hold` runs in the
+background -- lands before or after the line, not inside it, unless the console cuts the write
+short (a full TX ring whose consumer stalls 20 ms, a caught note; ARCH 23.5.2) and the tail goes
+out as a second write. Producers that take no role -- echo from the RX interrupt, the kernel's
+diagnostic lines -- can land at a 512-cooked-byte chunk boundary, or inside a chunk under a full
+ring; the kernel's direct UART prints interleave at byte granularity. The probe's long lines are
+its echoes of content: `once`'s snarf text, `beneath`'s file and signal contents. M41's fleet
+pass on the hcon image
 (2026-11-24) caught the earlier three-part write (prefix, text, newline): ut's rich prompt mark
 landed between `mac-line-probe: ` and `hold: connected`, and leg 4 timed out once before a retry
 passed.
