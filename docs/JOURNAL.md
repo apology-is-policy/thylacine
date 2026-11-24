@@ -22,6 +22,44 @@ needed the operator.
 
 
 ---
+## 2026-11-24 (corona, 11:18Z-13:10Z): round 9 says the declarator test reads expressions; an address reads a longer chain
+
+**Round 9 and part 1 of its close** (fa496cccf on corona/mmio-forms-leg, WIP; bundle verified; report
+work/nov03-mm1/mfl-audit-r9.txt, triage mfl-triage-r9.txt). The round (Opus 5.5 xhigh, spawned 11:18:27Z) returned DIRTY,
+0/0/3/5. All three P2s were my round 8 close's own: fn_decl read `f(*x), RD(g);` and `f(delta_t * RD(g))` as declarations
+(part 2); in_params read `EACH(volatile u32 *p = g, 1)` as a parameter list (part 1); and no case killed a mutant that hangs on a
+member-chain 3-cycle. I reproduced the P2s (12:08Z) before planning.
+
+**What the fixes rest on.** A declarator's type must be a word naming a type *where a declaration begins* (spec_ctx), not merely
+a type-looking word: C has no `type name` expression, but `delta_t` can be a variable, and only the place tells. A function-like
+macro's argument group is no parameter list: in valid C only a macro argument can hold a declaration outside a parameter list or
+a for-init, so the rule is exact, and its binding follows the macro's expansion (LOOP_ARGS: a parameter that is a `for (`
+init clause). Designing the fn_decl fix turned up two more shapes of the same family (a comma expression with a `_t` operand,
+a discarded product with a `_t` variable), enqueued 12:16:31Z before fixing.
+
+**The P3-1 root was older than round 8.** Probing the reviewer's macro shapes, I wrote their macro-free forms as controls:
+`&g->regs[1]`, `&(*g)[1]` and `&g->regs[1][2]` counted nothing at 2ca77859b and at e11b4c291 (measured with the e11 copy).
+accessed() let an `&` cancel the operand's node when it covered a longer chain; round 8's macro rule had copied that. The fix
+makes an access a node with an end, and an `&` cancels only its own address. The first version failed one existing self-test
+case: `&r->b[i].v[j]` reads nothing (array members). So the text now indexes past a member only when it knows the member is a
+pointer (PTR_MEMBERS), and lists `&g->buf[1]` with an unknown pointer member as a miss. The self-audit before the battery then
+found the macro body's whole test growing the node only forward while addr_of walked out through parens: `#define R (*g).f`
+under `&R` counted *g (a false red since before round 8, now case R9pd). Both now use one function, grown().
+
+**Wrong turns, each caught by a measurement.** Three probe shapes were red for the wrong reason: a struct without a volatile
+member in thread.h trips its RAM_DECLS pin, and two shapes put a correct count of 0 under a pin of 1. Re-reading each red's
+message caught them. I launched the battery at 13:00:58Z, then killed it after one mutant: the docstring edits still to come
+would have made the committed checker differ from the battery's copy, and every round so far ran its battery on a
+byte-identical file. It was relaunched at 13:03:24Z on md5 fde21e60, the commit's checker. One timing reading is UNEXPLAINED:
+16.88 s wall on the fixed checker for the depth-10 header chain, CPU not recorded. 55 later runs took at most 1.42 s wall, and
+CPU stayed at or under 1.14 s across 40 hash seeds. The old checker's work there does vary by seed (9.0-12.9 s CPU). Enqueued.
+
+**What "fixed" covers in part 1.** 49 new cases (630, 192 through clang): 27 red on 2ca77859b and green now, 18 guards, and 2
+pins of listed false positives (a hot or member-chain call under `&`, whose fix needs a whole flag through every route fixed
+point). Tree F 0 errors 271/73/30 and the text legs line-identical to e11b4c291, measured on code identical to the commit. Not
+yet: the battery (321 mutants) and the real --self-test, which are part 2 along with the GATES count. Q7 and Q8 got clang
+witnesses (a macro redefined after an #undef whose argument names it). Q12 stays argued. No user decisions this run.
+
 ## 2026-11-24 (corona, 07:38Z-11:20Z): a function is not its macro, and a declarator test errs toward yes
 
 **Part 2 of the round 8 close** (2ca77859b on corona/mmio-forms-leg; bundle verified; triage work/nov03-mm1/mfl-triage-r8.txt,
