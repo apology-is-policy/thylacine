@@ -88,6 +88,19 @@ stopped the first quorum_pick run at 664k states (66 min, queue growing)
 since the spec change voided its count; it runs again on the final text.
 Round 2 (focus: the fixes) running; CI ci/ah-2 run 45466244745.
 
+**Round 2 (0/0/1/4), fixes next.** F1 [P2, MEASURED]: the commit's retry
+after a failed final rewrites its reservation at a gen the session already
+acknowledged (current_gen advances only on an acknowledged final), with
+other bytes (ub_free_blocks moves once phase 2 sweeps pending frees); a
+power loss mid-retry that tears one device then leaves two contents of the
+same trees, each with one holder beside the torn (now hidden) device, and
+every open refuses STM_EIO -- where the base and 2cc1b6f mounted. So round
+1's "no session rewrites a gen after acknowledging it" was false, and my
+below-auth rule made it bite. Plan: write the stashed reservation bytes
+again on a retry at the same gen. F2 offers a narrower pick that recovers
+the orphan-final-vs-claim EIO; not adopted (it gives up protection under
+an (ai) rollback), recorded for vote 152.
+
 ---
 ## 2026-11-24 13:53Z to 16:44Z: Stratum OPEN-BUGS (r) + vote 153, multi-device mount, landed (`3ac6646`)
 
