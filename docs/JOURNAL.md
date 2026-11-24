@@ -22,6 +22,48 @@ needed the operator.
 
 
 ---
+## 2026-11-24 (corona, 14:42Z-15:25Z): the gate stops predicting where a macro puts a declaration
+
+**Round 10's close** (010d70198 on corona/mmio-forms-leg, WIP; bundle okay; message work/nov03-mm1/mfl-commit-r10c.txt).
+Round 10 (work/nov03-mm1/mfl-audit-r10.txt, DIRTY 0/0/2/10) showed that the model of where a macro body places a
+declaration it takes as an argument does not converge: rounds 9 and 10 found nine masks in it between them. The close
+replaces the model with a rule whose every error is a red. A pointer to volatile declared in a macro argument binds from
+the outermost enclosing macro call to the end of its scope, and any other declaration there binds nowhere, because it
+matters only as a hider (triage: work/nov03-mm1/mfl-triage-r10.txt). LOOP_ARGS, loop_args and arg_kind are deleted. The
+13 round-10 shapes that were text misses now count, each at the column clang reports (r8/wit/probe2.py, 14:52Z). Four
+earlier guards flip to listed false-positive pins, exactly the four the triage predicted, and no other case moved
+(cached self-test 14:57Z).
+
+**Wrong turns the probes caught.**
+- **The triage's sizeof rule was too narrow.** It said a variable array's bound is evaluated under sizeof and typeof
+  but not _Alignof. Clang counts the bound under _Alignof, under a nested sizeof, and in an offsetof index (V11al,
+  V11ss, V11off: F columns 46, 51, 74). Reading F's UNEVAL matcher gave the actual rule: an index in a type operand
+  is evaluated.
+- **The plan's walk stopped at a `;`.** A pointer to volatile after a semicolon inside a macro argument
+  (`REV(*p = 1, (void)0; volatile u32 *p = b)`) or in a for-init a macro takes would have bound too short: a mask.
+  decl_range now walks the enclosing brackets from one cached pass per text (N11semi, N11for).
+- **A crash in my own draft.** The header-trail loop rebound check()'s `seen` dict as a set, which crashed every
+  shape with a header; three probes caught it before any run.
+- **Two pieces of redundant code.** body_trail's operator scan and trail's function-like check could not change a
+  verdict, since only an access that is the body's whole lvalue is ever cancelled. They would have been guaranteed
+  surviving mutants, so I removed them.
+- **The verification was stopped twice.** A new kill shape or fix changed the case list mid-run each time, so the
+  committed figures come from one run on the committed bytes (8beeba9a).
+
+**Self-found and enqueued (OPEN-BUGS 15:11Z) before the fix.** After `#define FOREACH EACH`, in_params read
+`FOREACH(...)`'s group as a parameter list, so a pointer to volatile declared there bound nothing. It was a text miss at
+86d9d74e3 as well, which F refused (N11alias, column 61). FN_MACROS now gains every object-like alias. The new index
+rule also introduced one false red, `sizeof(int (*)[*p])`: it is listed and pinned (V11ptr).
+
+**Evidence (all on 8beeba9a, the committed checker).** 703 cases, 194 through clang (real self-test
+15:16:56Z-15:18:26Z, 51.6 s user). Tree F: 0 errors, 271 units, 73 accesses, 30 declarations, 103.2 s user (round 9's
+close took 118.6 s). The text legs against e11b4c291's checker show no differing line. All 30 mutants of the new code
+are killed at probe level (r8/wit/disc11.out). P3-6 stays open as an F matcher defect: clang matches an access in an
+initializer twice. It is listed and pinned, and the tree has no instance.
+
+**Open.** The full battery (r8/bat_r11.out, 342 mutants, START 15:23:07Z) and round 11 (Opus 5.5 xhigh) are running.
+The redesign makes this a dirty close. The 16.88 s timing reading stays UNEXPLAINED (OPEN-BUGS 13:22Z).
+
 ## 2026-11-24 (corona, 13:08Z-14:10Z): a self-audit beside the battery finds part 1's own masks; the tree run finds a hang
 
 **Part 2 of round 9's close** (86d9d74e3 on corona/mmio-forms-leg, WIP; bundle verified; message
