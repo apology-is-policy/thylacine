@@ -22,6 +22,17 @@ needed the operator.
 
 
 ---
+## 2026-11-24 16:51Z to (open): Stratum OPEN-BUGS (ah), the multi-device open reads each device's auth_gen ring slot
+
+**Why now.** (r) closed the rollback and paid with liveness: a
+disagreeing minority at auth_gen refuses (MinorityMustAgree), and with
+three devices a claim moved past by the next reservation leaves no open
+that ever succeeds (OPEN-BUGS 2026-11-24T14:06:14Z, 15:25:45Z: safety
+class, since a pool that never opens loses everything on it). Design in
+memory design_ah_ring_read.md; spec first, in worktree
+stratum-private/ah-work (branch ah off 3ac6646).
+
+---
 ## 2026-11-24 13:53Z to 16:44Z: Stratum OPEN-BUGS (r) + vote 153, multi-device mount, landed (`3ac6646`)
 
 **Spec first (vote 153).** quorum.tla's Mount took `AuthoritativeGen`
