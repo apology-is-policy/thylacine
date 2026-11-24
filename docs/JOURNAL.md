@@ -22,6 +22,58 @@ needed the operator.
 
 
 ---
+## 2026-11-24 (corona, 02:05Z-07:35Z): round 8 finds the gate can hang; the guard against hanging finds the next defect
+
+**Round 8** (Opus 5.5 xhigh, work/nov03-mm1/mfl-audit-r8.txt) reviewed 84483c8b6..e11b4c291 and closed DIRTY, 0/1/2/5. The P1
+was a hang: check()'s fixed point over header macros that dereference a parameter extended a route through any call to such a
+macro, so a header holding the ordinary wrapper `#define lk(l) ((void)(l)->magic, lk(l))` never settled, and build.sh has no
+timeout. Reproduced on e11b4c291 (rv8/b13.py: timeout 25 s, rc 124); 84483c8b6 and 5f2e567b1 hang too. It sat outside the two
+fixed points e11b4c291 had just painted; round 7 had listed this third one as "argued, not probed".
+
+**The fix** (0901990da, part 1 of the close; triage work/nov03-mm1/mfl-triage-r8.txt) gives hot and member-chain routes the
+same C rule as template entries: a route carries the macros it runs through and never passes through its holder. It drops
+the caps of 64 and refuses a revisited state rather than spin. That refusal, cycled(), paid for itself within the hour. Probing
+my own fix, `#define Y(q) M(q)` / `#define X(r) (*(r))` / `#define M(p) X(Y(p))` made the gate refuse a legal file. An
+operand belongs to the first call span holding it, and a span whose every route is painted left M no route, so M flipped
+between hot and not hot on alternate sweeps (S2). e11b4c291 had stopped that loop at 64 sweeps in an arbitrary state, and hung
+on its header form (measured: timeout 60 s, rc 124). Routes now accumulate within each fixed point (merged()), which keeps
+the older spans first and makes the state monotone. The first full battery had run 6 of 258 mutants when I killed it to fix
+this.
+
+**Round 8's other findings, all fixed:**
+- K2 (P2-2): a direct site matches at its own token again.
+- The seven undiscriminated mechanisms (P2-1) have cases; V4's witness is the documented commuted-offset miss.
+- My e11b4c291 equivalence claims for SH1 and DR2 were wrong. SH1 is true after P3-1; DR2's shape is fixed outright.
+- Block parameter lists declare nothing (P3-1); every for-init binds to its loop (P3-2).
+- A macro use evaluates nothing under sizeof, as a declarator or as a same-named parameter, and under `&` all but its whole
+  lvalue (P3-3). That fixes the `io_write32(&REG, v)` false red.
+- The member-route cap is gone (P3-4), and the docs are corrected (P3-5).
+
+**Wrong turns, each caught by a run:**
+- I pinned two shapes at one access that make two in C (mutual recursion on a variable; member macros calling each other).
+  The checker was right.
+- A positive control for `&R[1]` assumed the text legs track a pointer to a volatile pointer. They do not; that is a listed
+  miss. Caught by the self-test failing.
+- My first MA3 witness used `(c)->base`, which is not a member-arg macro at all. It was green on the checker, the mutant and
+  e11b4c291 alike. Running all three exposed it.
+- Two of my mutants (CX3, CX4) left a parenthesis open and read as crashes. Corrected.
+
+**Battery on the committed checker** (r8/bat_close.out, 03:53:17Z-07:20:11Z): 262 mutants, every earlier list deduplicated
+plus 71 for today's code. 231 killed by a case, 3 by hanging past the timeout, 5 by a crash or the refusal, 2 malformed, and
+21 survived. The survivors are the ten named equivalents, O5, three argued (CY1, CX5, S1v), and seven that are NOT equivalent:
+TH3, MA1, MA2, MA4, MO3, MO4 and PT1. Measured witnesses already kill six (r8/wit/probe.py); they are part 2's cases. Probing
+them found a pre-existing false red, now enqueued: a function declared or defined before a member-chain macro of its name
+counts as a call.
+
+**Tree on 0901990da:** F 0 errors, 271 units, 73 accesses, 30 declarations. The text legs match e11b4c291's line for line.
+Self-test 560 cases, 188 through clang.
+
+**Still open:**
+- Part 2: the survivor cases, the prototype fix, MO5's witness, and re-running the survivors.
+- Then round 9 (prompt drafted, work/nov03-mm1/mfl-audit-r9-prompt.txt).
+- The freeze holds: nothing of corona's reaches main until aux's promotion is fast-forwarded.
+
+---
 ## 2026-11-23/24 (corona, 23:05Z-02:05Z): battery r8 says a cap is not C's rule, and a site stands by its reports
 
 **Battery r8** ran 211 mutants of the device-access form gate, one at a time through the clang-output cache (scratchpad r8,
