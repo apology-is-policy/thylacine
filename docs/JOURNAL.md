@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-24 13:53Z to (open): Stratum OPEN-BUGS (r) + vote 153, multi-device mount (WIP)
+## 2026-11-24 13:53Z to 16:44Z: Stratum OPEN-BUGS (r) + vote 153, multi-device mount, landed (`3ac6646`)
 
 **Spec first (vote 153).** quorum.tla's Mount took `AuthoritativeGen`
 over every device, FAULTED ones included: an oracle the implementation
@@ -113,6 +113,39 @@ test_sync_multi 67, test_sync 50, test_fs 292, test_bootstrap 36. CI
 ci/r1-gate: off, Manager, every TLC green; the Linux sanitizer failed
 sets equal main's (run 45402441299); macOS sanitizer jobs never got a
 runner. ci/r2-gate (run 45425896219) and holotype round 2 running.
+
+Round 2 (0 P0, 0 P1, 0 P2, 5 P3; report `iw/review-report-r2.md`), all
+fixed in `b34a5aa`. The weightiest: three exits of the new settle had no
+witness, and sabotaging the one that answers STM_EIO for a copy settled
+unreadable reproduced round 1's rollback with every suite green. My S14
+had removed the whole settle, so it could not single out a branch: a
+sabotage that kills everything proves the tests see the mechanism, not
+each exit. Four tests now pin the exits (SA to SD each red at its own).
+F5 was the other real one: round 1's "every writable attach reconciles"
+made the sweep's unstated precondition (no pending frees) load-bearing at
+the attach, where an alloc carried over from an earlier session holds its
+last commits' pending frees; the sweep cleared their bits and left the
+entries, so the next stage would clear them again under a reuse. No
+in-tree caller carries an alloc over, but the guard went into the
+primitive: `stm_bootstrap_reconcile_end` counts every pending entry's
+nodes named, for every caller (device 0's open always runs with the list
+empty, unchanged). F4: quorum_pick at two commits never reached a
+disagreeing minority after an acknowledged final (the reviewer's probe,
+re-measured: holds over 35114 states, violated at three commits); now
+three commits, 148330 states green, the buggy cfg still red.
+
+CI ci/r2-gate showed a pool.c TSan race main's base run did not; read,
+it is OPEN-BUGS S3 (`stm_bootstrap_stats_get` against reserve/free from
+`stm_fs_stats_get`), present in nine earlier CI logs including base
+runs: caught or not per run, still OPEN, still P2. The full gate under
+the mac lease (16:16-16:22Z) was green: ctest 89/89, cargo 238, clippy
+rc 0, the six touched suites, every quorum cfg as predicted, both smokes,
+stratumd cross-built. Clippy's 46 warnings had been in every gate since
+11-17 with nobody reading them: OPEN-BUGS (aj). ci/r3-gate matched base
+the same way. Landed as one squash, tree equal to the gated `b34a5aa`:
+Stratum main `3ac6646` (ff from `eeff889`). Closed: OPEN-BUGS (r) and the
+11-18 16:55Z/18:05Z multi-device entries. Thylacine's pin bump waits on
+aux's ff (yip 0346). Next: (ah) proper.
 
 ## 2026-11-24 09:35Z to 13:50Z: Stratum OPEN-BUGS (q), (p), (o), (w), (x), (y), landed (`eeff889`)
 
