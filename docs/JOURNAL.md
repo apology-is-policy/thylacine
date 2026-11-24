@@ -22,6 +22,61 @@ needed the operator.
 
 
 ---
+## 2026-11-24 (corona, 20:36Z-22:58Z): the round 13 close lands; six mutants find readers no case reached
+
+Resumed from the self-compaction with the close built in scratch and two runs
+in flight: the 64 mutants of the new code against their killing shapes
+(r8/wit/disc14.sh) and the first cached self-test of the new checker.
+
+The self-test came back 949 cases as expected (242 through clang), no existing
+case flipped, so gen14's FLIPS stayed empty. The mutants came back 58 of 64
+killed; the six survivors were all in the argument split (patch14f): V4 (a
+macro redefined without a variadic tail keeps its variadic answer), V5 (every
+comma in a macro's arguments separates), V7 (member-chain routes split at
+braces), V9 and V10 (both resolve paths) and V12 (the header template). Each
+shape I had named as their killer exercised a neighbouring reader, never the
+mutated one. S14vu, V4's, puts its declaration straight in the macro's
+parentheses, where another test already decides the comma -- the variadic
+answer only matters inside a braced block. The resolve readers took three
+tries: my first shapes kept the call and its argument on one line, and F
+compares lines, so a report at the macro and one at the argument agree; my
+second put the argument on its own line but used a plain macro call, where
+resolve is never asked. Resolve runs only where a NODE begins at a macro use,
+so the third shape began a member chain at the call: `PICK((struct
+s){1, 2}.x,\n r)->base[0]` (S14rp2; S14rp2h and S14rp2n through a header).
+Seven shapes, seven cases; all six mutants then die at probe level and in the
+cached self-test (r8/wit/disc14b.out, 956 cases on the real checker). On
+a2a5a76e8's checker S14vb3 is a false red, S14mot and S14moh are text misses F
+refuses, and the S14rp2 three are F reds at the argument's line: P3-4's
+class, which this close fixes.
+
+The second try turned up a gap on both checkers: an index of a pass-through
+macro's call, `#define PICK(p) p` then `PICK(g)[0]`, is invisible to the text
+legs and red in F (S14rp4-7). The gap list's catch-all ("a macro that yields
+a pointer through more than the names, members and calls above") covers it,
+so it is not a new finding, but the catch-all hides a common idiom; round 14's
+prompt asks whether it is honest.
+
+A breach, recorded: S14mx2 (a plain parameter after a macro call making a
+function that returns a function pointer hid a file-scope pointer in the body)
+was fixed in the draft before it was ever enqueued. It is in OPEN-BUGS now,
+marked late.
+
+A duration I cannot explain: the cached self-test of mutant V4 took 27 minutes
+of wall time with no new cache entries, and V9's took a minute and a half for
+the same work (r8/wit/disc14b.out). I did not measure CPU on those runs, so
+the reading stays UNEXPLAINED beside the 16.88 s one; no verdict differed
+between runs. The verification run measured it: the real self-test took 147
+s of wall for 47 s user and 26 s system.
+
+Verified on the checker as committed (09c14255): self-test 956 cases, 245
+through clang; whole-tree F 0 errors over 271 units, 73 accesses and 30
+declaration nodes; the text legs against e11b4c291's checker 0 lines
+different. Landed e2ab86f8e on corona/mmio-forms-leg ("WIP, mmio-forms round
+13 close: F names what C leaves unevaluated"), bundle verified. Round 14 is
+running (Opus 5.5 xhigh, same family, briefed to re-derive), focused on F's
+positive arms, the own-list answers, tail_whole and the readers above.
+
 ## 2026-11-24 (corona, 19:35Z-20:33Z): the round 13 close's draft hides two masks of its own
 
 Resumed from the self-compaction with the close's code half drafted in
