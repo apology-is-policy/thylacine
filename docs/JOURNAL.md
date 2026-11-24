@@ -22,6 +22,50 @@ needed the operator.
 
 
 ---
+## 2026-11-24 08:00Z to 2026-11-24 09:19Z: Stratum OPEN-BUGS (n), no write past a device's end, written (WIP `06d1cb3`, not landed)
+
+**What and why.** Found reading for (m): `stm_bdev_write` passed any span to
+the backend, and posix/io_uring `pwrite` grow a file to take a write past its
+end (probe: a write at 8192 on a 0-byte device returned OK, the file grew to
+12288, caps stayed 0). The Thylacine driver already refused it (STM_EINVAL).
+Fix 1: `bdev.c write_span_fits` refuses before the backend, STM_EINVAL (the
+driver's answer; STM_ENOSPC would trip the reclaim/retry paths), sync and
+async (async refuses at the call, callback never runs).
+
+**What the review showed it was worth (round 1, F1).** I had written it up as
+"Merkle detects the gap; no silent corruption". The reviewer re-derived the
+real cost: after (m) a device truncated below its recorded size drops out of
+the vote, but the uberblock writes regrew its file and it CONFIRMED every
+commit, while the regrown file ends 4 KiB short of the recorded size (slot 63
+is never written), so it could never vote again: a phantom acker feeding the
+tracked compute_auth_gen rollback (vote 153). A file cut under an open handle
+did the same (F2). Fix 2: `stm_sb_ub_write_copies` writes no copy to a device
+shorter than its layout (STM_ERANGE), by the file's length now (new op
+`current_size`: fstat a regular file) or the handle's caps (round 2 F1: a file
+grown back under a short handle took head copies that vote later), asked
+again after the copies (a cut during them always shows). The two guards
+overlap on a short multi-device member, so the sabotage runner proves each
+alone and both together (W8: the quorum leg turns STM_EQUORUM into OK).
+
+**Wrong turns caught.** My multi-device test pinned the file size, not the
+payload (round 1 F1); my "O1 closed" claim was false until round 2's caps
+clause; an async test looped forever when a sabotage refused its in-range
+submit (seen as a 120 s timeout in the local probe; guarded on the submit's
+status).
+
+**Evidence so far.** test_bdev 15, test_bdev_async 4, test_sb 51 green on the
+real posix backend; 13 of 13 local sabotage checks red at their EXPECTs
+(iw/nsab.py W1-W13; the test_sync and test_sync_multi legs need the full
+build). Reviews: round 1 0/0/0/5 P3, round 2 0/0/0/3 P3, all fixed. Not yet:
+the census (ctest + cargo with a logging-only instrument on clean main) and
+the gate, both in one queued mac lease (iw/lease-n-both.sh).
+
+**Enqueued on the way.** OPEN-BUGS (o) read-past-end status differs by
+backend; (p) stratum-mkfs on a block device fails at resize (P2); (q) a
+read-only open with a REMOVED/FAULTED slot fails EQUORUM (P2 latent); (r) a
+cut metadata primary keeps acking unmountable commits.
+
+---
 ## 2026-11-23 20:19Z to 2026-11-24 07:56Z: Stratum OPEN-BUGS (m), labels 2 and 3 at the device's recorded size (v35), landed (`9a27a2f`)
 
 **What and why.** The F1c review's X1: label offsets came from the device's
