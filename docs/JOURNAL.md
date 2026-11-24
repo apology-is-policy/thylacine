@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-24 09:35Z to (running): Stratum OPEN-BUGS (q), (p) and (o), written and reviewed (WIP, not landed)
+## 2026-11-24 09:35Z to (running): Stratum OPEN-BUGS (q), (p), (o), (w), (x), (y), written and reviewed (WIP, not landed)
 
 **What.** Three Stratum fixes stacked over main `c3914ce`, none landed yet:
 (q) a read-only open of a pool holding a REMOVED or FAULTED slot failed
@@ -60,7 +60,40 @@ not mine to wave away: Stratum CI's sanitizer legs are red on every run, the
 rest tracked since 11-12, and (n) changed no failing set); (z) the claim
 locks a node, not the device (a partition vs its whole disk).
 
-No-dossier-change: Stratum work in its own repository; the journal entry is the whole change here.
+**A regression of my own, caught by CI (run 45375477716).** Both manager
+jobs failed three of `volume_smoke.sh`'s race checks on macOS and Linux.
+Those checks plant a link at a numbered `stat` of the image's path
+(`tests/plant_at_look.c`), and (p)'s new pre-claim `stat(image_path)` had
+become look 1 (the plant log: `planted before look:1: done open:1 look:2`).
+My first reading blamed the key's path; the log named the image's. Fixed
+in WIP 966d5e6: mkfs looks at no volume before its claim. The next run
+(45380503222, tree af419f7) is clean against the base: every leg without a
+sanitizer green, the disk smoke 12 checks, 0 skipped, on both systems (its
+first run on Linux), and the sanitizer legs failing the same tests, with
+the same leak sizes and the same race functions, as main.
+
+**(p) round 3: 0/0/1/4.** F1 (P2): on macOS a disk's block and raw nodes
+are two claims, because flock locks a vnode. Probed on a RAM disk: with
+`/dev/rdisk4` open read-write and flocked, `/dev/disk4` opens read-write
+and flocks too, so two daemons could serve one disk. The fix the probe
+verified: every claim locks the block twin (two such locks conflict). It
+needs a second descriptor in the claim, as (z) does. The same probe showed
+`diskutil mount` succeeding under a held claim: enqueued as (aa). Round 4
+is owed after the fixes; the Mac hold was cancelled so that one lease
+gates every change in the stack.
+
+**(w), (x), (y) written.** (w): io_uring now resubmits the rest of a short
+transfer and fails a read that meets a cut file's end `STM_EIO`. (x): posix
+allocates an op's completion with it at the submit. (y) was two failures,
+not one, each read to its mechanism from the CI logs: on Linux, TSan's
+deadlock detector holds 64 locks per thread and the hooks counted the 65th
+only after taking it ("CHECK failed: sanitizer_deadlock_detector.h:67 ...
+(0x40, 0x40)"); on macOS, a different test's 2 s box gave 96 count-outs
+(Linux: 34,000 to 143,000) with every count-out complete and no reader
+lost. My entry's first guess (a harness timeout) was wrong. Both ways
+locally where a sanitizer is not needed; CI branches `ci/wxgate`,
+`ci/wxsab` (a sabotage that must go red on Linux) and `ci/ygate` carry the
+rest.
 
 ## 2026-11-24 08:00Z to 2026-11-24 09:34Z: Stratum OPEN-BUGS (n), no write past a device's end, landed (`c3914ce`)
 
