@@ -50,6 +50,20 @@ the slots no step reads brought it to 60252 (43571 with symmetry).
 R14's no-content-quorum test refused STM_EQUORUM; with every device read
 nothing there could have been acknowledged, and it now mounts.
 
+**Docs, TLC, review (WIP 2cc1b6f).** On the final spec text
+quorum_faults.cfg holds every invariant at 222859 distinct states (301260
+before symmetry), and quorum_pick_buggy.cfg still fails
+MountKeepsPublished at the orphan pick (24 trace states); quorum_pick.cfg
+is running. Docs: 07 step 3, 10-specs (the ring paragraph, the redefined
+ContentQuorumAtGen, the two new buggy cfgs), 11, sync.h. CI ci/ah-1 run
+45450291565. Holotype round 1 (Opus xhigh, same-family brief
+iw/review-brief-ah.md). A self-audit check made while it ran: the open's
+bootstrap sweep runs only after the claim write returns OK (sync.c, after
+write_ub_to_all_devices), so a content whose nodes were swept sits beside
+an acknowledged claim, which the fallback never overrides. One question
+left to the review: stm_sb_gen_read answers ENOENT for one blank copy
+beside three unreadable ones, where the scan's no-decode exit answers EIO.
+
 ---
 ## 2026-11-24 13:53Z to 16:44Z: Stratum OPEN-BUGS (r) + vote 153, multi-device mount, landed (`3ac6646`)
 
