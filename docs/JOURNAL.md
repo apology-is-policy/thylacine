@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-24 08:00Z to 2026-11-24 09:19Z: Stratum OPEN-BUGS (n), no write past a device's end, written (WIP `06d1cb3`, not landed)
+## 2026-11-24 08:00Z to 2026-11-24 09:34Z: Stratum OPEN-BUGS (n), no write past a device's end, landed (`c3914ce`)
 
 **What and why.** Found reading for (m): `stm_bdev_write` passed any span to
 the backend, and posix/io_uring `pwrite` grow a file to take a write past its
@@ -53,17 +53,32 @@ clause; an async test looped forever when a sabotage refused its in-range
 submit (seen as a 120 s timeout in the local probe; guarded on the submit's
 status).
 
-**Evidence so far.** test_bdev 15, test_bdev_async 4, test_sb 51 green on the
-real posix backend; 13 of 13 local sabotage checks red at their EXPECTs
-(iw/nsab.py W1-W13; the test_sync and test_sync_multi legs need the full
-build). Reviews: round 1 0/0/0/5 P3, round 2 0/0/0/3 P3, all fixed. Not yet:
-the census (ctest + cargo with a logging-only instrument on clean main) and
-the gate, both in one queued mac lease (iw/lease-n-both.sh).
+**Evidence.** One mac lease, 09:24Z to 09:32Z (iw/lease-n-both.sh). The
+census first, on unfixed main 9a27a2f with a logging-only instrument (every
+read and write past `caps.size_bytes`, whole ctest + cargo test): no write
+past a device's end anywhere, so no existing test leaned on a file growing.
+Four reads past the end, all from tests: two read past EOF on purpose
+(test_bdev, test_bdev_async), and two (test_sync
+sync_dataset_state_survives_mount, test_fs
+fs_snap_cold_dead_list_persists_across_mount) give a snapshot a placeholder
+root address (`0xfed2`, `0x9999` blocks; 267198464 = 0xfed2 x 4096 is the
+logged offset). The mount's bootstrap reconcile opens snapshot roots newest
+first, fails that read, and abandons its sweep, as it is built to
+(sync.c `sync_reconcile_bootstrap`: an incomplete mark frees nothing). Then
+the gate on a snapshot clone of `06d1cb3`: ctest 89 of 89, cargo 238, clippy
+46 (baseline), hooks-off -Werror build clean, test_bdev 15, test_bdev_async
+4, test_sb 51, test_sync_multi 57 whole, iw/nsab.py 13 of 13 as wanted (W1's
+test_sync_multi control green, W7 red in test_sb, test_sync_multi and
+test_sync, W8's quorum leg red), tree restored byte-identical. Reviews:
+round 1 0/0/0/5 P3, round 2 0/0/0/3 P3, all fixed. Squashed to `c3914ce`
+(tree `c232260`, identical to the gated `06d1cb3`'s), fast-forwarded on
+Stratum's GitHub main from `9a27a2f`.
 
 **Enqueued on the way.** OPEN-BUGS (o) read-past-end status differs by
 backend; (p) stratum-mkfs on a block device fails at resize (P2); (q) a
 read-only open with a REMOVED/FAULTED slot fails EQUORUM (P2 latent); (r) a
-cut metadata primary keeps acking unmountable commits.
+cut metadata primary keeps acking unmountable commits. (q) was written while
+the lease ran: WIP `8909d06` on q-work, not run yet.
 
 ---
 ## 2026-11-23 20:19Z to 2026-11-24 07:56Z: Stratum OPEN-BUGS (m), labels 2 and 3 at the device's recorded size (v35), landed (`9a27a2f`)
