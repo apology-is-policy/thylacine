@@ -121,10 +121,35 @@ proc zone_centre {z} {
     return [list [expr {[lindex $z 0] + [lindex $z 2] / 2}] [expr {[lindex $z 1] + [lindex $z 3] / 2}]]
 }
 # A header's strip, off halcyond's LAST `chrome N for pane <id>` say line.
-proc header_of {id} {
+# The transcript holds what a wait has read, and a read can end inside a line
+# (the serial reaches expect in chunks), so a pane whose last line has not
+# reached its CR is waited for, never parsed. `must 0` is for a caller that
+# polls: it gets {} back instead (no complete line yet, or one in flight).
+proc header_count {id complete} {
     global transcript
-    set lines [split [exec grep -a "halcyond: chrome \[0-9\]* for pane $id at" $transcript] "\n"]
-    set line [lindex $lines end]
+    set re "halcyond: chrome \[0-9\]* for pane $id at"
+    if {$complete} { append re " \[0-9\]*,\[0-9\]* \[0-9\]*x\[0-9\]*\r" }
+    if {[catch {exec grep -a -c $re $transcript} n]} { return 0 }
+    return $n
+}
+proc header_of {id {must 1}} {
+    global transcript
+    set deadline [expr {[clock milliseconds] + 5000}]
+    while {[header_count $id 0] != [header_count $id 1]} {
+        if {!$must} { return {} }
+        if {[clock milliseconds] >= $deadline} { lc_fail "pane $id's last chrome line never completed" }
+        lc_within 1 {
+            -re {EXTINCTION:} { lc_extinction_fail "extinction while pane $id's chrome line completed" }
+            -re {.+} {}
+            eof { lc_fail "EOF inside pane $id's chrome line" }
+            timeout {}
+        }
+    }
+    if {[catch {exec grep -a "halcyond: chrome \[0-9\]* for pane $id at \[0-9\]*,\[0-9\]* \[0-9\]*x\[0-9\]*\r" $transcript} out]} {
+        if {!$must} { return {} }
+        lc_fail "no chrome line for pane $id in the transcript"
+    }
+    set line [lindex [lsearch -all -inline -not -exact [split $out "\n"] {}] end]
     if {![regexp "chrome (\\d+) for pane $id at (\\d+),(\\d+) (\\d+)x(\\d+)" $line -> sid x y w h]} {
         lc_fail "no chrome line for pane $id in the transcript (last: '$line')"
     }
@@ -381,15 +406,18 @@ set tour_leaf [lindex [regexp -inline {leaf=(\d+) spawned} $tour] 1]
 set geometry_ready 0
 set geometry_deadline [expr {[clock milliseconds] + 12000}]
 while {[clock milliseconds] < $geometry_deadline} {
-    set ha [header_of $A]
-    set tour_header [header_of $tour_leaf]
-    lassign $ha ax ay aw ah
-    lassign $tour_header tx ty tw th
-    if {$aw > 0 && $tw > 0 && ($ax + $aw <= $tx || $tx + $tw <= $ax || $ay + $ah <= $ty || $ty + $th <= $ay)} {
-        set geometry_ready 1
-        break
+    set ha [header_of $A 0]
+    set tour_header [header_of $tour_leaf 0]
+    if {[llength $ha] == 4 && [llength $tour_header] == 4} {
+        lassign $ha ax ay aw ah
+        lassign $tour_header tx ty tw th
+        if {$aw > 0 && $tw > 0 && ($ax + $aw <= $tx || $tx + $tw <= $ax || $ay + $ah <= $ty || $ty + $th <= $ay)} {
+            set geometry_ready 1
+            break
+        }
     }
     lc_within 1 {
+        -re {EXTINCTION:} { lc_extinction_fail "extinction waiting for settled prompt geometry" }
         -re {.+} {}
         eof { lc_fail "EOF waiting for settled prompt geometry" }
         timeout {}
@@ -404,25 +432,40 @@ lc_step "prompt geometry settled: shell $A at $ha; welcome $tour_leaf at $tour_h
 # count from inside them: MEASURED 2026-11-24, a paint of 3 from leaves
 # [1, 3, 4, 6] before the settled 2 from [1, 6, 3], so a first paint of two
 # or more is not the welcome's count. Settled is: the tour's header is a
-# strip (an empty pane's chrome is its full-height placard, and the geometry
-# above takes any two disjoint headers), and the footer's last paint equals
-# halcyond's last `pane count` say (its count starts at 1 and is said on
-# every change, before that reconcile's chrome lines).
+# strip, the shell's height, and the two headers are disjoint (an empty
+# pane's chrome is its full-height placard; the tour is hosted only once the
+# restore tool's conn has retired -- tapestryd answers a claim on a leaf
+# another conn split with E_AGAIN until then -- so a strip says the restore's
+# tree is final; and the geometry above takes any two disjoint headers, even
+# a shell header said before the restore moved it), and the footer's last
+# paint equals halcyond's last `pane count` say (its count starts at 1 and is
+# said on every change, before that reconcile's chrome lines). The prompt
+# leg below reads the headers this loop settled on.
 proc last_logged {re} {
     global transcript
     if {[catch {exec grep -a -o -E $re $transcript} hits]} { return "" }
     return [lindex [regexp -inline {([0-9]+)[^0-9]*$} [lindex [split $hits "\n"] end]] 1]
 }
 set settle_deadline [expr {[clock milliseconds] + 15000}]
+# An extinction token can straddle two reads, which no arm then sees whole.
+set settle_from [expr {max(0, [file size $transcript] - 16)}]
 while 1 {
-    set sh [lindex [header_of $A] 3]
-    set th [lindex [header_of $tour_leaf] 3]
+    set sha [header_of $A 0]
+    set tha [header_of $tour_leaf 0]
     set said [last_logged {halcyond: pane count [0-9]+ \(leaves}]
     if {$said eq ""} { set said 1 }
     set painted [last_logged {halcyond: status bar [0-9]+ painted .* panes [0-9]+ workspaces}]
-    if {$th == $sh && $painted ne "" && $painted == $said} break
+    if {[llength $sha] == 4 && [llength $tha] == 4} {
+        lassign $sha ax ay aw ah
+        lassign $tha tx ty tw th
+        set apart [expr {$ax + $aw <= $tx || $tx + $tw <= $ax || $ay + $ah <= $ty || $ty + $th <= $ay}]
+        if {$th == $ah && $apart && $painted ne "" && $painted == $said} break
+    }
+    if {![catch {exec tail -c +[expr {$settle_from + 1}] $transcript | grep -a -q EXTINCTION:}]} {
+        lc_extinction_fail "extinction while the welcome's count settled"
+    }
     if {[clock milliseconds] >= $settle_deadline} {
-        lc_fail "the welcome's pane count never settled (tour header height $th, shell's $sh; footer painted '$painted', halcyond said $said)"
+        lc_fail "the welcome never settled (shell header '$sha', tour header '$tha'; footer painted '$painted', halcyond said $said)"
     }
     lc_within 1 {
         -re {EXTINCTION:} { lc_extinction_fail "extinction while the welcome's count settled" }
@@ -431,6 +474,9 @@ while 1 {
         timeout {}
     }
 }
+set ha $sha
+set tour_header $tha
+lc_step "the welcome settled: shell $A at $ha; tour $tour_leaf at $tour_header; $said pane(s)"
 if {$said < 2} { lc_fail "the welcome's settled tree counts $said pane(s): the tour is not beside the shell" }
 if {$said != $N} { lc_step "the welcome leg's paint ($N) came from inside the restore; settled at $said" }
 set N $said

@@ -585,7 +585,12 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      running on the zoom leg, whose pattern interpolates the width. Every
      guest line ends `\r`, so the anchor is `([0-9]+)\r`; mid-line captures
      anchor on the literal that follows. Swept across the fleet in the same
-     change (19 sites; the `regexp` ones read whole files and are exempt).
+     change (19 sites; the `regexp` ones read whole files and are exempt --
+     except a transcript read while the guest still writes it: its last line
+     can be the part of a line one read ended inside, so a reader of the LAST
+     matching line takes only lines that reached their `\r` and waits for an
+     unfinished one; `header_of` in `ls-halcyon-session-instrument` failed a
+     replayed correct guest on `... at 4,38 63` until it did, 2026-11-24).
   2. **A poll loop exits on the WHOLE state its asserts read.**
      `ls-halcyon-session-instrument` polled screendumps until the second
      prompt's lambda appeared, then asserted the cwd and the turnstile on
@@ -690,6 +695,8 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      `regexp -inline` list, or an empty list on a timeout. The four scenarios
      use it, `ls-halcyon-session-route` included, which already waited after
      its one look.
+- **One more (2026-11-24, the M41 fleet's inst pass).**
+
   10. **A count read while a layout is being built is a count of a tree
      that is not the result.** `halcyon layout restore` builds the welcome
      in steps (a placeholder pane beside the shell, its leaf split for the
@@ -700,12 +707,20 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      3, from leaves `[1, 3, 4, 6]`, before the settled 2 from `[1, 6, 3]`,
      and the scenario's later `panes $N` waits could not match; it passed on
      its retry. It now reads the count once the welcome is settled: the
-     tour's header is a strip (an empty pane's chrome is its full-height
-     placard, and the geometry wait before it accepts any two disjoint
-     headers), and the footer's last paint equals halcyond's last
-     `pane count` say. Both attempts' serial, replayed through the
+     tour's header is a strip of the shell's height, disjoint from the
+     shell's, and the footer's last paint equals halcyond's last `pane count`
+     say. A strip is a hosted pane (an empty one's chrome is its full-height
+     placard), and the tour can be hosted only after the restore tool's
+     connection has gone: tapestryd answers a claim on a leaf another
+     connection split with `E_AGAIN` until that connection retires, after
+     its last change to the tree. The geometry wait before it accepted any
+     two disjoint headers, a placard included, and its shell header could
+     predate the restore's last move; the prompt leg now reads the headers
+     the settle wait checked. Both attempts' serial, replayed through the
      scenario's own legs: the old form red on the failing attempt and green
-     on the passing one, the new form green on both, and each settle
+     on the passing one, the new form green on both and on two harder feeds
+     (the tour's strip line split mid-number; a shell header said before
+     the restore's move), each with the final headers, and each settle
      condition red on its own when the line it waits for is removed.
 - `ls-gfx-session-image`'s fail-fast arm waited for `leaf=N REFUSED`, a word
   halcyond never wrote (its line is `leaf=N cache refused`), so a refused raster
