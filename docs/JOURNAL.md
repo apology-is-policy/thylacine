@@ -22,6 +22,45 @@ needed the operator.
 
 
 ---
+## 2026-11-24 (corona, 13:08Z-14:10Z): a self-audit beside the battery finds part 1's own masks; the tree run finds a hang
+
+**Part 2 of round 9's close** (86d9d74e3 on corona/mmio-forms-leg, WIP; bundle verified; message
+work/nov03-mm1/mfl-commit-r9b.txt). With part 1's 321-mutant battery running (13:03:24Z), I self-audited part 1's new rules
+instead of waiting. Three probes of the macro-argument rule (P2-2's fix) came back as text masks that 2ca77859b did not have,
+each with clang refusing it (r8/wit/shapes.py S10blk, S10und, S10hdr; 13:15Z-13:18Z): a declaration handed to a
+`do { d; } while (0)` macro hid to the end of the enclosing block; after `#undef f`, `void f(u32 *g);` declared g in the
+block; and since FN_MACROS holds every header's macros in every file, `void put(u32 *g);` in a file that does not include
+put's header declared a file-scope g. The fix rests on one fact: a visible function-like macro after a type would not compile,
+so a type before the name makes a prototype whatever the name is -- that closes two masks with no #undef model. The third needed
+LOOP_ARGS to say where a declaration binds ('loop', 'block', or the body's top level).
+
+**Two more, found while fixing.** Ordering arg_kind after STMT_MACROS showed that check() reads its module globals before it
+resets them: the self-test runs hundreds of check() calls in one process, so header_names saw the previous case's typedef and
+statement-macro names, which the gate (one check per process) never does. No verdict depended on it (630/630 before, 645/645
+with the reset), but a self-test is only evidence for the gate if their states match. Then the whole-tree run on my first draft
+used 9:20 CPU in 10:14 wall and did not finish (round 9: 81 s). cProfile (r8/wit/prof10b.py): loop_args never converged --
+each definition of a name overwrote the name's entry, so BR, RC_WOKEN and ASSERT_TL_HELD (two or three definitions each)
+flipped it forever. The self-test has no such macro; only the tree run could see it. Every definition now counts in one
+monotone pass (0.02 s on the tree's 1438 header macros), the loop refuses a revisited state, and S10dup/S10duph pin it.
+Reviewing my own diff before the tree run also caught decl_range calling arg_spans at every declaration (round 9's
+short-circuit restored).
+
+**A plan change, and why.** Part 1's battery measured a checker part 2 replaces, so I stopped it at 40/321 (30 killed, 2 by a
+crash, 8 survivors -- all among round 8's 14 argued equivalents) and started the full battery on part 2's exact checker
+(r8/muts_full4.py, 333, START 14:03:29Z) beside round 10, instead of finishing a superseded measurement and serializing
+round 10 behind a second one. Round 10 (Opus 5.5 xhigh) was spawned at ~14:05Z with probes-only host rules until the battery
+ends.
+
+**Evidence.** Real self-test 645 cases (192 through clang), 13:57:24Z-13:58:45Z. Tree F 0 errors, 271/73/30, 13:58:45Z-
+14:00:18Z; legdiff vs e11b4c291: A 25, D 56, E 22, 0 lines (14:00:18Z-14:02:18Z). 13 new cases red at fa496cccf and green now,
+2 guards green both ways. The 16.88 s reading stays UNEXPLAINED: a hash seed (500 seeds, CPU <= 1.41 s) and a first run on a
+fresh file (three copies) are refuted; its CPU was never recorded.
+
+**Lessons.** A fixed point keyed by name must merge every definition of the name; a test corpus without duplicate definitions
+cannot see the difference, and the whole tree is the termination oracle. A checker's self-test proves the gate only when each
+case starts from the gate's state. And a self-audit run during a battery is cheaper than one after it: it found five defects
+in the hours the battery would have spent measuring a checker about to change.
+
 ## 2026-11-24 (corona, 11:18Z-13:10Z): round 9 says the declarator test reads expressions; an address reads a longer chain
 
 **Round 9 and part 1 of its close** (fa496cccf on corona/mmio-forms-leg, WIP; bundle verified; report
