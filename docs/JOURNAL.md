@@ -64,6 +64,30 @@ an acknowledged claim, which the fallback never overrides. One question
 left to the review: stm_sb_gen_read answers ENOENT for one blank copy
 beside three unreadable ones, where the scan's no-decode exit answers EIO.
 
+**Round 1 (0/0/1/4) and the fixes (WIP 0d355b9).** The reviewer answered
+that question with a measurement, and found more: F1 [P2], two faults on
+one device drop a confirmer of an acknowledged claim to "counts nothing"
+-- an all-torn auth slot makes its scan vote one gen low ((ai)), and
+Phase 3 skipped devices below auth_gen; or one copy reading zero beside
+three unreadable made stm_sb_gen_read answer ENOENT -- and the open then
+mounted the orphan beside the claim and wrote a claim over it, where the
+base refused EQUORUM. So (ah) as first built converted (ai) at auth_gen
+from a refusal into a silent wrong mount. Fix: every valid device's slot
+is read, below auth_gen too; ENOENT only when every copy settles blank or
+another lap. My first cut also counted a below-auth device whose slot
+DECODES as hidden; the sabotage run showed that arm survives every test,
+and working it through showed hidden was needless (a holder that
+confirmed nothing only adds a possible group), so it is a holder now,
+witnessed by a leg whose scan reads the copies back zero (red under the
+hidden rule). The liveness price -- a crash-torn unconfirmed auth slot can
+refuse STM_EIO for good -- went to OPEN-BUGS (ai) for vote 152. F4 put the
+sweep argument into the spec (damaged, MountIntact, from the reviewer's
+probe) and made the final's acknowledgement strict as the code's is
+(quorum_retry.cfg: non-idempotent retry, strict ack, green 164938). I
+stopped the first quorum_pick run at 664k states (66 min, queue growing)
+since the spec change voided its count; it runs again on the final text.
+Round 2 (focus: the fixes) running; CI ci/ah-2 run 45466244745.
+
 ---
 ## 2026-11-24 13:53Z to 16:44Z: Stratum OPEN-BUGS (r) + vote 153, multi-device mount, landed (`3ac6646`)
 
