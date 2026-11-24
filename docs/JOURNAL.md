@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-11-24 09:35Z to (running): Stratum OPEN-BUGS (q), (p) and (o), written and reviewed (WIP, not landed)
+
+**What.** Three Stratum fixes stacked over main `c3914ce`, none landed yet:
+(q) a read-only open of a pool holding a REMOVED or FAULTED slot failed
+`STM_EQUORUM` (`write_ub_to_all_devices` now counts the devices it writes);
+(p) `stratum-mkfs` could format no disk (the format's resize answered -205);
+(o) a read past a device's end answered by backend (now `STM_EIO`
+everywhere, before the backend). Reviews: (q) round 1 0/0/1/3 clean; (o)
+round 1 0/0/1/3 clean; (p) round 1 0/1/3/4 (dirty), round 2 0/0/2/4, round
+3 owed. All fixes committed on WIP branches and bundled.
+
+**The masking stack in (p).** The -205 resize hid three more defects on the
+same path, each found only once the one before it was gone: macOS answers
+`F_FULLFSYNC` ENOTTY on a disk node (probed on a RAM disk), so no format or
+commit could ever reach a macOS disk; the default key went to `/dev`
+(devtmpfs on Linux: gone at the next boot); and Linux `--force` would
+format a mounted disk. Probing round 2's observations found a fourth: macOS
+opens a mounted disk's *raw* node read-write (`/dev/rdisk4` with
+`/dev/disk4` mounted; a raw slice with its slice mounted, read-write or
+read-only), where the block node is refused `EBUSY`.
+
+**Wrong turns caught.** My first witness ran stratumd inside a shell
+function, so `$!` was bash's subshell (probed, bash 3.2) and the daemon
+never got its TERM: caught by review before any run. The first Linux
+exclusive reopen went through `/proc/self/fd`, which fails open in
+stratumd where /proc is absent (round 2 F2), and its single non-blocking
+flock took udev's documented shared lock for another daemon (round 2 F1).
+An unquoted heredoc ran a backtick span in a memory note (harmless: the
+command did not exist here); quoted heredocs only.
+
+**Found and enqueued (OPEN-BUGS, owned):** (s) (t) (u) from (q)'s review;
+(v) the format validates its bootstrap only after wiping the labels; (w)
+io_uring's async short read answers OK; (x) posix drops a completion on
+OOM; (y) test_rwlock's 64-lock leg killed under TSan in CI (unexplained,
+not mine to wave away: Stratum CI's sanitizer legs are red on every run, the
+rest tracked since 11-12, and (n) changed no failing set); (z) the claim
+locks a node, not the device (a partition vs its whole disk).
+
+No-dossier-change: Stratum work in its own repository; the journal entry is the whole change here.
+
 ## 2026-11-24 08:00Z to 2026-11-24 09:34Z: Stratum OPEN-BUGS (n), no write past a device's end, landed (`c3914ce`)
 
 **What and why.** Found reading for (m): `stm_bdev_write` passed any span to
