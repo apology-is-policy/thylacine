@@ -95,6 +95,27 @@ locally where a sanitizer is not needed; CI branches `ci/wxgate`,
 `ci/wxsab` (a sabotage that must go red on Linux) and `ci/ygate` carry the
 rest.
 
+**Round 3 of (p), and the reviews of (w)(x) and (y).** (p)'s round 3 found
+that on macOS a disk's raw and block nodes are two locks, so two daemons could
+claim one disk through its two nodes. A RAM-disk probe confirmed it, and
+confirmed the fix before I wrote it: a raw claim now also opens and locks its
+block node, and every order of two claims meets (c003390). Round 4 (0 P0-P2,
+one P3) found the same hole left open for a raw claim that fell back to
+read-only; fixed in a95ccf0, its witness still to write. The (w)(x) round 1
+found a P1 none of my checks could: a test hook called posix.c, which
+Thylacine does not build, so stratumd would no longer have linked for
+Thylacine -- and Stratum's CI has no Thylacine leg (OPEN-BUGS (ad)). A
+three-object Thylacine compile reproduces it on the unfixed commit and is
+clean on the fix (c55a08b); the lease now cross-builds stratumd. The combined
+(w)(x) round 2 and (y) round 1 came back 0 P0-P2 with four P3s. CI on the old
+trees: `ci/wxsab` red exactly where planned; `ci/ygate` shows test_rwlock
+passing on both Linux TSan legs; `ci/wxgate` matches the base except one macOS
+TSan timeout, which I measured to the runner's disk (I/O-heavy tests 2.4-4.7x
+slower, CPU-bound tests unchanged, the same binaries passing in the parallel
+run): the test's thin margin is queued as OPEN-BUGS (ae). Wrong turn: I
+appended a closed list to the repo's untracked memory/ instead of the
+auto-memory directory, caught when OPEN-BUGS was not there; moved back.
+
 ## 2026-11-24 08:00Z to 2026-11-24 09:34Z: Stratum OPEN-BUGS (n), no write past a device's end, landed (`c3914ce`)
 
 **What and why.** Found reading for (m): `stm_bdev_write` passed any span to
