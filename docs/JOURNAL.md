@@ -22,6 +22,53 @@ needed the operator.
 
 
 ---
+## 2026-11-24 (corona, 16:02Z-16:38Z): round 11 finds the parameter path that skipped the new rule; the index rule follows C
+
+**Round 11** (work/nov03-mm1/mfl-audit-r11.txt, Opus 5.5 xhigh, same family) returned DIRTY 0/0/1/6 over the round 10
+close. Its P2 falsified that close's headline claim: scope()'s file-scope heuristic still bound a parameter list written
+in a macro argument (`FWD(void h(u32 *g))`) to the next function's body, and decl_range returned that range before its
+new macro walk. A plain parameter hid a tracked pointer there. My self-audit beside the round (work/nov03-mm1/
+mfl-self-r11.txt) found a different mask the reviewer missed: a macro argument's comma read as a declarator list's
+(S11-1). The reviewer found P2-1, which I had missed. Both gaps went into the round 12 prompt's focus.
+
+**The close** (56db07fd2 on corona/mmio-forms-leg, WIP; bundle okay; message work/nov03-mm1/mfl-commit-r11c.txt). A
+parameter now walks out through every paren (arg_calls) and binds as any argument declaration does, unless one argument
+holds both its list and its body. PTR_MEMBERS, which knew only pointers to volatile, is replaced by a scan of every
+struct or union body, through the macros they name: an index under `&` grows only over a member declared an array
+everywhere the text sees it. Continued macro lines are joined before any reader compares a body. init_brace reads a
+compound literal after `__extension__` or a macro's arguments.
+
+**The wrong turn this round caught.** Round 10's journal says "reading F's UNEVAL matcher gave the actual rule". It
+did not: it gave F's rule. clang -O0 -emit-llvm (scratchpad r12/cg2.c, counting `load volatile`) shows C evaluates
+nothing under _Alignof, a type trait or a nested sizeof, which F's matcher counts. It also shows the reverse:
+`sizeof(q[*p])` with q a pointer to a variable array, and `typeof((int (*)[*p])0)`, DO load, and both legs read them as
+unevaluated. That is a mask in both legs, pre-existing since the index rule existed, enqueued at 16:12Z before the fix.
+The lesson: an oracle's matcher is a second implementation, not the semantics; the codegen is the semantics.
+
+**Self-found while closing, enqueued before each fix.** A prototype's parameter that a macro takes was dropped
+outright (scope() None), though the macro's body can give it a function anywhere (`DEFN({ *g = 1; }, void h(volatile
+u32 *g))`): a mask, now bound from the macro to the end of the file. Joining continued lines also fixed the yield readers
+(R12y) and statement macros (R12fv), which the reviewer's P3-2 had not named. Three more items went on the lists: a
+_Generic's controlling expression (a false red), an operand of variable array type reached other than through an index,
+and an old-style definition's declarations (gaps; built units refuse old-style definitions: -std=c99 -Werror
+-Wstrict-prototypes).
+
+**Mutants.** 36 on the new code. 35 die at probe level; r12:C3 survives, argued equivalent (other_decl puts back a
+declarator outside a macro's argument group, and bound() breaks the tie toward the tracked entry). Two first-draft
+witnesses did not kill their mutants. The pre-pass array set (r12:A10) looked dead until a header member-chain macro
+(R12hab) killed it. The floor mutant on the new walk needed its own shape (R12floor).
+
+**Evidence (all on d60158f2, the committed checker).** 757 cases, 198 through clang (real self-test
+16:31:36Z-16:33:16Z, 58.2 s user). Tree F: 0 errors, 271 units, 73 accesses, 30 declarations, 109.6 s user (round 10's
+close took 103.2 s; the difference is not attributed). The text legs against e11b4c291's checker show no differing line
+(A 25, D 56, E 22). Every round 11 mask shape and every self-found one now counts, each at the column clang reports
+(r8/wit/probe2.py).
+
+**Open.** The 375-mutant battery on the committed checker, and round 12 (dirty: the parameter path, the member scan
+and the index rule are structural). The battery on 010d70198's checker stopped at 47 of 342 when this close needed the
+slot (8 survivors, all argued equivalent in earlier closes). P3-5 (#if branches) is listed, not fixed. The 16.88 s
+timing reading stays UNEXPLAINED (OPEN-BUGS 13:22Z).
+
 ## 2026-11-24 (corona, 14:42Z-15:25Z): the gate stops predicting where a macro puts a declaration
 
 **Round 10's close** (010d70198 on corona/mmio-forms-leg, WIP; bundle okay; message work/nov03-mm1/mfl-commit-r10c.txt).
