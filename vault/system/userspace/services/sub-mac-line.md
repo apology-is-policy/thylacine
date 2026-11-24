@@ -11,7 +11,7 @@ locks: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-14
-updated: 2026-11-14
+updated: 2026-11-24
 ---
 ## Purpose
 
@@ -126,6 +126,13 @@ HVF (run 7, 2026-11-14, 81f009549) it was green twice, all five legs, and each o
 builds turned it red at its own leg: a driver that sends no HELLO at leg 1, one whose
 app-departure hangs no connection up at leg 4, and a newns that does not mount at leg 2. The
 Mac's end there is the fake app. Not yet audited (round R5).
+
+`mac-line-probe` says each result in one write. The console keeps a single write whole against
+every other writer (ARCH 23.5.2), so the prompt the shell draws while `hold` runs in the
+background lands before or after a line, never inside it. M41's fleet pass on the hcon image
+(2026-11-24) caught the earlier three-part write (prefix, text, newline): ut's rich prompt mark
+landed between `mac-line-probe: ` and `hold: connected`, and leg 4 timed out once before a retry
+passed.
 
 `ls-mac-folders` runs the shared folders through the guest's kernel against the app itself,
 checking every change on the Mac: the shares listed and read, a write, mkdir, mv, rm, rmdir and a

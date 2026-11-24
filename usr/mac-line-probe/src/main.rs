@@ -41,11 +41,14 @@ const QTDIR: u8 = 0x80;
 /// How many times `beneath` reads its signal, 100 ms apart, before it gives up.
 const SIGNAL_READS: u32 = 200;
 
+// One write per line: the console keeps a write whole, so the shell's prompt cannot land inside it.
 fn say(line: &str) {
-    let mut out = libthyla_rs::io::stdout();
-    let _ = out.write_all(b"mac-line-probe: ");
-    let _ = out.write_all(line.as_bytes());
-    let _ = out.write_all(b"\n");
+    const PREFIX: &[u8] = b"mac-line-probe: ";
+    let mut buf: Vec<u8> = Vec::with_capacity(PREFIX.len() + line.len() + 1);
+    buf.extend_from_slice(PREFIX);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    let _ = libthyla_rs::io::stdout().write_all(&buf);
 }
 
 fn why(rc: i64) -> String {
