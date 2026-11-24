@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-11-24 (corona, 07:38Z-11:20Z): a function is not its macro, and a declarator test errs toward yes
+
+**Part 2 of the round 8 close** (2ca77859b on corona/mmio-forms-leg; bundle verified; triage work/nov03-mm1/mfl-triage-r8.txt,
+PART 2). It owed cases for part 1's seven surviving mutants that are not equivalent, a witness for MO5 (the route union alone
+removed), and the fix for the false red found at 07:30Z: a function declared or defined before a member-chain macro of its name
+counted as a call.
+
+**The fix found its twin.** Looking for MO5's witness, a prototype `vp M(vp, vp);` before `#define M`, with `typedef volatile u32
+*vp;`, counted as a hot call: the typedef's declarator binds as a tracked pointer, so its unnamed `vp` read as an argument
+(enqueued 07:49:09Z). One rule, fn_call(), now covers both consumers: a declarator, or a call outside every macro body before
+the file's own #define, is the function's, unless a header's macro of that name is visible there.
+
+**Wrong turns, each caught by a shape run on both checkers:**
+- `mname in by_name` alone made a header macro used before an includer's #undef and own definition go F red. A header's
+  own macros are already stripped from its own map (others()), so "not a header's macro" is the precise test.
+- decl_pos holds no function declarator whose type is not a pointer to volatile; declared_at() instead.
+- S3: declared_at errs toward yes, so `cnt * RD(g);` read as a declarator and the call stopped counting -- a text miss F
+  refuses, green on 0901990da. I found it on a self-audit pass four minutes into the full battery and killed that battery at
+  2 of 269. A declarator's type must now end in a word naming a type.
+- My first slice of a struct literal (`RB[:-3]`) dropped its semicolon; reading the inserted lines caught it before the
+  self-test ran.
+
+**MO5 is not equivalent, but only F can see it.** The union keeps a hot route found while an inner `M(h, 0)` was not yet known
+hot: the dereference of the function M's return inside M's own expansion, a real access of the call. Where the text knows M
+returns a pointer to volatile, a template site reports that node too; `volatile unsigned int *(M)(..)` hides it from the
+text, and MO5 goes F red.
+
+**Battery on the committed checker** (r8/bat_p2.out, 08:00:41Z-11:09:26Z): 271 mutants. 244 killed by a case, 6 by hanging
+(PA1-PA3, and MA1, MA2, MA4 on the new cases), 7 by a crash or the refusal, and 14 survived, each argued equivalent (the
+eight named, SH1, DR2, CY1, CX5, S1v, O5). Every part-1 survivor that was not equivalent is killed, as are MO5 and FN1-FN8.
+
+**Tree on 2ca77859b:** F 0 errors, 271/73/30; the text legs match e11b4c291's line for line; self-test 581 cases, 190 through
+clang (was 560/188).
+
+**Still open:**
+- Round 9 (Opus 5.5 xhigh) on e11b4c291..2ca77859b, spawned 11:18:27Z (the reviewer's output file's birth time).
+- Listed, not fixed: a call of a function named like a header's macro written before the #include counts (red, never a miss).
+- The freeze holds: nothing of corona's reaches main until aux's promotion is fast-forwarded.
+
+---
 ## 2026-11-24 (corona, 02:05Z-07:35Z): round 8 finds the gate can hang; the guard against hanging finds the next defect
 
 **Round 8** (Opus 5.5 xhigh, work/nov03-mm1/mfl-audit-r8.txt) reviewed 84483c8b6..e11b4c291 and closed DIRTY, 0/1/2/5. The P1
