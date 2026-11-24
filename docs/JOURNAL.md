@@ -22,6 +22,61 @@ needed the operator.
 
 
 ---
+## 2026-11-24 13:53Z to (open): Stratum OPEN-BUGS (r) + vote 153, multi-device mount (WIP)
+
+**Spec first (vote 153).** quorum.tla's Mount took `AuthoritativeGen`
+over every device, FAULTED ones included: an oracle the implementation
+cannot read, so the model could not see the measured o1c round-2 F3
+rollback. Now Mount reads the ONLINE devices only (`VisibleQuorumGen`)
+and refuses while a FAULTED device's unknown vote could put the gen
+above that (`MountHigh`); a history flag and invariant
+`MountAtAuthoritative` say a mount took the authoritative gen. TLC:
+quorum.cfg 2411 states as before; new quorum_faults.cfg (one fault)
+21379 states green; new quorum_mount_buggy.cfg fails
+`MountAtAuthoritative` (shortest trace: a reservation two devices of
+three hold, one faulted; a scratch invariant also found the acked-final
+form, the measured F3 shape). Two pre-existing model defects surfaced
+on the way: `MaxContent`'s bound ignored attempts a crash ends (TypeOK
+failed on the first faulted cfg; bound fixed), and with any fault
+`ContentQuorumAtGen` fails -- a REAL liveness defect, enqueued as
+OPEN-BUGS (ah): an orphan final at the claim's gen on a device that
+faulted, plus the claim's quorum member moving on, leaves an all-online
+pool whose open answers STM_EQUORUM forever, because the content check
+groups only devices whose NEWEST uberblock is exactly auth_gen. The old
+cfg comment had set it aside as "administrator intervention", for which
+no tool exists. quorum_faults.cfg leaves it out, naming (ah).
+
+**The vote's own premise was off.** The prep note (votes-150-prep.md)
+offered "count a refusing device as possibly voting up to its best+2".
+That bound assumes contiguous generations, which a device of a
+multi-device pool does not have: it misses writes while FAULTED or when
+a write fails under quorum. The implementation counts an unknown vote
+as unbounded. The same gap breaks the scan's strict rule, which checked
+only best+1 and best+2. So it now settles every ring slot and refuses
+at any slot that stays unreadable. A device confirmed 41, missed 42 to
+46 and confirmed 47; with slot 47 unreadable it used to vote 41, and
+now it refuses. The contiguous one-device rule is now chosen by roster
+slots (`n == 1`), not live devices: a device that removes left alone
+may have missed writes earlier.
+
+**Attach.** Refusing an unconfirmed bitmap at attach would break every
+multi-device pool reopened after its first commit (a fresh bootstrap
+stays unconfirmed until its second commit). So the attach reconciles
+instead, as the open does device 0's. The trap: device i's tree nodes
+carry device i in their paddrs, and `stm_bootstrap_reconcile_mark`
+drops any paddr not on device 0. Marked as they are, the sweep would
+free every node of the tree. The attach converts each paddr first; the
+sabotage that skips the conversion turns the attach test red.
+
+**(r).** The metadata primary answering STM_ERANGE (cut under the open
+pool) now fails the uberblock write and wedges the handle, whatever the
+others confirm: every later open refuses its layout.
+
+Evidence so far: test_sb 52, test_sync_multi 64, test_sync 50, test_fs
+292 green locally; seven sabotages each red at its own test only. WIP
+`0c7ca2c` (spec), `10a838c` (impl); CI ci/r1-gate run 45414666427 and a
+holotype round 1 (Opus xhigh, same-family) running.
+
 ## 2026-11-24 09:35Z to 13:50Z: Stratum OPEN-BUGS (q), (p), (o), (w), (x), (y), landed (`eeff889`)
 
 **What.** Stratum fixes stacked over main `c3914ce`, landed together at the end:
