@@ -22,6 +22,56 @@ needed the operator.
 
 
 ---
+## 2026-11-24 (corona, 19:35Z-20:33Z): the round 13 close's draft hides two masks of its own
+
+Resumed from the self-compaction with the close's code half drafted in
+scratch. Writing the cases one by one (gen14.py) was the self-audit: naming
+each shape forced the question of what the new rule does to its neighbours.
+
+The parameter fix for P3-1 (patch14d) had let a pointer to volatile bind over
+the body from ANY parameter list, on the argument that a tracked binding only
+counts more. That argument holds only when the binding's shape matches the
+binding it hides. A callback's parameter declared as an array, `void h(void
+(*cb)(volatile u32 *g[2])) { g[0] = 1; }` with g a file-scope pointer to
+volatile, hid the file-scope g with array dims, so `g[0]` read as an element:
+a2a5a76e8 counted it, the draft missed it, F refused it (S14cba; S14rfa for a
+returned function type; S14oa for the function's own `*g` hidden by a later
+callback's `*g[2]`). Enqueued in OPEN-BUGS (20:0xZ), then fixed: own_params
+now answers yes, no or unsure, and a pointer to volatile binds in an unsure
+list as a plain one (no dims), which counts at least what any binding there
+counts. Writing that answer surfaced a pre-existing mask the old test shared:
+a plain parameter after a macro call that expands to a function returning a
+function pointer (`#define NAME(x) (*x(int n))`, `void NAME(h)(u32 *g)`) hid
+the file-scope g in the body (S14mx2: a2a5a76e8 missed it too); a macro call
+making the name is now unsure.
+
+The variadic rule (patch14f) took a variadic macro's tail as one argument.
+That is true only where the body puts `__VA_ARGS__` back as written; a body
+that hands it to another macro lets that macro split and reorder it.
+`CALL2(volatile u32 *h = o, *g = 1)` with `#define CALL2(...)
+SECOND(__VA_ARGS__)` and `#define SECOND(a, b) b; a` stores through g, and
+the draft read `*g` as a declarator (S14vs7: a2a5a76e8 counts, draft 35636b1c
+missed, the fix 924edb4e counts). My first witness, S14vs, did not
+discriminate: its rejoined tail redeclared g, which is not C.
+
+Two instrument readings had to be measured, not explained. probe2's 20 s alarm
+printed HANG for six probes; the load average was 27-62 with two other agents'
+java runs at 345% and 121% CPU and mine at nice 20, and the same shapes rerun
+without the alarm took 0.01-0.08 s of CPU and 0.02-46 s of wall with identical
+reports, so the mutant probes now run with a 900 s alarm. The battery on the
+old checker fell to about three mutants an hour and its last nine results are
+300 s wall-clock timeouts in that window, so they are recorded as no verdict,
+not kills: it stopped at 47 of 423 (29 killed, 2 by a crash, 7 survivors that
+earlier closes argued equivalent, 9 no verdict; r8/bat_r13_partial.out).
+
+State at the end of this stretch: the draft checker builds reproducibly
+(r8/build14.sh; code 1ca06eec, with cases and docstring 6233fbfb); the text
+sweep over 563 shapes shows 509 unchanged and 54 changed, each intended; every
+new F arm has a clang -O0 witness and a mutant (64 in r8/muts_r14.py; F5 is
+argued equivalent, witnessed); the probe-level kills and the first self-test
+are running. Nothing is committed on the gate branch yet.
+
+---
 ## 2026-11-24 (corona, 18:37Z-19:27Z): round 13 finds F still exempting by "a type", and own_params losing tracked parameters
 
 Round 13 of the device-access form gate (Opus 5.5 xhigh, same family; report
