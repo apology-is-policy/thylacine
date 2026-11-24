@@ -22,6 +22,64 @@ needed the operator.
 
 
 ---
+## 2026-11-23/24 (corona, 23:05Z-02:05Z): battery r8 says a cap is not C's rule, and a site stands by its reports
+
+**Battery r8** ran 211 mutants of the device-access form gate, one at a time through the clang-output cache (scratchpad r8,
+bat.py + mrun.py). List A (102 earlier mutants whose anchors still matched, on 5f2e567b1's checker) had 85 killed and 17
+survivors. List B (94: 24 re-anchored, 70 new for round 7's binding, declaration and template code) ran on the part-1 fix.
+C (4) reverts part 1's fixes and D (11) mutates today's code.
+
+**Part 1** (a2438c1f8, 00:53:04Z): survivors Z18, R3, R6, R7 and R8 shared one masking mechanism. P2-1 gave a template site a
+key at the macro's use, and F counted that key as a plain report. Whenever F's spelling walk failed to follow a macro, the key
+covered the node no report stood for (measured, r8/exp18.py). Now a site with reports stands by them alone. Also in part 1:
+- E read nesting with directives, so a `{` in a #define inside a struct hid a member. This closed a listed text miss, a
+  directive between a struct tag and its brace.
+- 36 killing cases. The subject says 35, corrected in part 2's message.
+- Self-test 495/165.
+- **A wrong turn caught:** probe_b.py first said "same both ways" for every mutant. p21.run caches the checker module by file
+  name, so every mutant after the first ran as the first. Each mutant now gets its own file. EVERYTHING the same? Suspect the
+  check.
+
+**Part 2** (e11b4c291, 02:03:14Z) analysed the last eight survivors and found three real defects, each enqueued in OPEN-BUGS.md
+before it was fixed. All three were fail-safe.
+- V3's probe gave the unmutated checker 2 sites where none belonged. declared_at() missed `T *(*name)(..)`: its `(` arm wanted a
+  type word right before the `(`, and a `*` stands there. So a parameter `u32 *(*getreg)(void)` was counted at its own
+  declarator, and it did not hide the function getreg.
+- T12 led to the nesting caps. The hand-on stopped after nine rounds and at key length 8, and resolve, bound and h_template
+  stopped at depth 8. So `#define A (B + 1)` / `#define B (*A)` over a variable A counted 4 sites where clang has 1, and an
+  access nine macros deep was no site at all (an unlisted text miss). The fix is C's own rule, not a bigger cap: a macro is not
+  expanded inside its own expansion. Each template entry carries the names of the macros it runs through, and the three
+  recursions carry the names expanding around them. Each step adds a name, so both fixed points end with no cap.
+- Probing T12's header shapes showed a header's own macros counting before their #define in that header. Its header-derived
+  state applied file-wide in its own pass. That pass now leaves its own names to the local analysis, as a C file does.
+- Equivalent: SH1 (typedef_names and scope already cover the typedef statement), T3 (classify_view blanks every directive but
+  a #define body, which is always a region) and DR2 (scope() already starts a block scope at the declarator).
+- Killed by cases: E4 (two headers whose volatile macros chain against the read order), P11r (a stand-in clang-query that
+  prints a warning between a site and its macro step), and T12 (a function-like macro a body names without a call). R9r is
+  killed by its own crash.
+
+**Wrong turns in part 2:**
+- DR2's first shape had no access after the local, so it could not tell the two apart.
+- The nine-deep T12 killer stopped discriminating once the cap was gone: the deep route was now reported. A route that is a
+  real text miss replaced it.
+- My first others() call passed `*others(..)` positionally, which put the filtered templates in h_template's slot. I saw it
+  on reading back, before any run.
+- A header case expecting no site failed on `HOT(p)` before its #define. Hot macros are matched by call regardless of
+  position, in C files too. That call does not compile in C99, so the case dropped it.
+
+**The final battery** (01:20:51Z-01:53:06Z) re-ran every survivor and every new mutant on the final code: 48 killed, 3 crashed
+(R6, R9r, d:R1) and 14 survived. Four of the survivors were new, d:R2, d:H1, d:H2 and d:B1, and four more cases kill them. Ten
+equivalents remain: Z12, Z15, K1, L2, L3, X3, Z2r, DR2, T3, SH1. The 146 mutants killed in the earlier runs were killed on the
+checker they ran against. They were not re-run on the final one.
+
+**Measured on e11b4c291:**
+- Self-test 514/176 (02:01:31Z-02:02:27Z).
+- Tree F: 0 errors, 271 units / 73 accesses / 30 declarations (01:59:53Z-02:00:49Z).
+- Text legs against 5f2e567b1's checker: A 25, D 56, E 22, no line differs.
+- Docs updated: GATES.md, row 407, the docstring and the hwcap dossier.
+
+**Round 8** (Opus 5.5 xhigh, same family, context independence) was spawned at 02:05Z on 84483c8b6..e11b4c291.
+
 ## 2026-11-23 (corona, 19:46Z-23:05Z): round 7 says a macro body is not a place; its names bind at each use
 
 **Round 7 found the body report wrong.** Round 7 on 84483c8b6 (Opus 5.5 xhigh, same family; report 21:04Z,
