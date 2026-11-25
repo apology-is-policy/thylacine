@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-24 16:51Z to (open): Stratum OPEN-BUGS (ah), the multi-device open reads each device's auth_gen ring slot
+## 2026-11-24 16:51Z to 2026-11-25 02:57Z: Stratum OPEN-BUGS (ah), the multi-device open reads each device's auth_gen ring slot, landed (`61787a9`)
 
 **Why now.** (r) closed the rollback and paid with liveness: a
 disagreeing minority at auth_gen refuses (MinorityMustAgree), and with
@@ -143,6 +143,52 @@ first comparison read zero lines on both sides from a regex that missed
 tab-indented ctest lines -- caught because zero-vs-zero is not a pass.
 Breach: I ran `rm -rf` on a variable path (a TLC metadir in the
 scratchpad) against the standing rule; harmless target, rule broken.
+
+**From round 3 to the land.** The CI-sized quorum_pick was not: without
+the fault, at three commits, it did not finish in 3 h locally (1268378
+distinct, depth 46, no violation). Measuring the buggy twin at two
+commits showed it red with the same 24-state trace -- the claim is
+written device by device now, so two commits reach the disagreeing
+minority -- and the cfg header's "with two, no reachable state" (from
+(r)'s model, before the per-device claim) was false; I had carried it
+into round 3's header and 10-specs unread. quorum_pick.cfg is two
+commits (227801 green, 12 min on CI); the faulted three-commit cfg runs
+outside CI (its count, or the honest partial, is in 10-specs). Someone
+deleted /tmp/tla2tools.jar mid-session; re-fetched from the rolling
+release CI uses, the same build (2026.11.19, bc1b506) by its banner.
+
+CI comparisons: ci/ah-4 and ci/ah-5 fail the same five sanitizer jobs
+as main's base run. My first two data points (ci/ah-3, ci/ah-4) reported
+failed-test differences and a leak "swap between compilers" that did not
+exist: ctest's FAILED list carries stderr's "Errors while running CTest"
+at a different line each run, and my parsers stopped at it. The leak-
+stack census, a second axis, disagreed with the lists and exposed it;
+read to the end, every run fails the same tests. Corrected in OPEN-BUGS
+(append-only), lesson filed in bug_verdict_is_a_state_not_a_line.md.
+
+(am), checked before the land: the gate's TLC counts differed from round
+1's on the same spec and cfg, and CI's differed again (quorum 45214 to
+47140). A varying count can mean a reduction that merges states with
+different futures, which would make every green a non-proof, so the land
+stopped. Measured: one worker repeats the count under two fingerprint
+seeds, the view alone repeats its own; javap of TLC's
+TLCStateMut.fingerPrint shows the permutation picked by comparing whole
+states, then the view taken of that. Two states the view merges can take
+different permutations and count twice: finer than the view, never
+coarser. Benign; 10-specs says the counts are single runs.
+
+The gate (lease, clone of 6d04928) was green but ctest -j4 cut
+test_sync_multi off at 60.02 s: 16.1 s alone, 59.6 s under -j4, 3-5 s in
+CI, and (r)'s gate already had it at 52 s. TIMEOUT 180, re-gated on
+f6cb952 under a second lease.
+
+**Landed `61787a9`** on Stratum main (ff from `3ac6646`, GitHub; history
+iw/ah-wip.bundle, landed iw/ah.bundle). The short gate on `f6cb952`: ctest
+89/89, test_sync_multi 76.61 s under -j4. ci/ah-6: the base's failures and
+nothing more. Not holotype-reviewed after round 3, each measured instead:
+the two-commit cfg, the count caveat, the ctest TIMEOUT. Owed: t7's final
+quorum_pick_faults count (no violation in 2114824 distinct states at the
+land) as a docs commit, and the Thylacine pin bump once the HOLD lifts.
 
 ---
 ## 2026-11-24 13:53Z to 16:44Z: Stratum OPEN-BUGS (r) + vote 153, multi-device mount, landed (`3ac6646`)
