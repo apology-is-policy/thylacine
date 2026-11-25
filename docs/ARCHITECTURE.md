@@ -4818,6 +4818,25 @@ As-built: on the `CLIENT_WAIT_DIED` arm, after NULLing `inflight[tag]` and freei
 
 **Staging.** TP-0: this scripture and the model. TP-1: part 4. TP-2: part 3, for every sync op. TP-3: parts 1 and 2. TP-4: the close error. Each lands with its tests; one audit and one SMP gate cover the chunk.
 
+### 21.12 The fid table (2026-11-25; `dec-2026-11-25-fid-table`)
+
+**As built until now.** A session binds at most `P9_SESSION_MAX_FIDS` = 1024 fids, and the count includes a slot reserved for every outstanding request that may leave a fid bound when it ends (FID-LIFECYCLE section 9): a walk naming a new fid holds the slot that fid will bind, and a Tclunk holds its fid's slot until the Rclunk is read. A walk that found bound plus reserved at the cap failed at its build with `EIO`. Every close sends its Tclunk without waiting (FID-LIFECYCLE 3.1), and replies are read only by a thread waiting for its own (§21.10). So a process's closes leave their slots reserved until some other request reads the Rclunks, and a walk refused before it is sent reads nothing. Measured 2026-11-24/25 on the aux-3 tip and on main alike: one unprivileged process opening 1018 files filled the table; after it exited, 1019 to 1020 slots stayed reserved, and every open and mkdir in the system failed `EIO` until a round trip on a file already open read the Rclunks, or until reboot.
+
+**The design.**
+
+1. **A walk waits for a slot while a reply is owed.** A sync walk (or walk-getattr) that names a new fid and finds bound plus reserved at the cap waits as a sync op waits for a tag (§21.11 part 3): killably, a stop parking it holding nothing, reading a reply itself when no reader is elected or parking until the reader makes progress. It waits only while some slot is reserved. An async walk (Loom) cannot wait: it completes with the retryable `EAGAIN`, as an async op that finds no tag does (§21.11 part 2).
+2. **A table full of bound fids is `ENFILE`.** When no slot is reserved, only a close can free one, so the walk fails at once with `ENFILE`, POSIX's "too many files open in system" (`docs/ERRORS.md`). `EIO` read as a device fault: fontconfig's lock cleanup treated it so and left its lock directory behind.
+
+**Why the wait ends.** A reserved slot belongs to a request on the wire, and its reply, read by the waiter or by the elected reader, either frees the slot (a Tclunk's, or a walk the server refused) or binds its fid (a walk's). The wait therefore ends when the server answers what it was sent: with a free slot, or with every slot bound, which is `ENFILE`. A server that answers nothing holds every op on its session regardless.
+
+**Heritage.** Plan 9's mount driver has no fid cap (fids come from a kernel-wide counter), and a close waits for its Rclunk in `mountrpc`, `closeproc` included; whoever waits in `mountio` reads for everyone. Linux's 9p client allocates fids from an IDR with no per-client cap, waits for the Rclunk, and completes replies in the transport's callback (`req_done`) or reader work (`p9_read_work`); its system file table answers `ENFILE` when full. Thylacine's close does not wait (the round trip is what FID-LIFECYCLE 3.1 removed) and only waiters read, so the request that needs a slot is the one that reads: Plan 9's rule, applied to the one sync op that could not wait.
+
+**The shared table (vote M51; its own sub-chunk).** The table is per session, and the root session is shared by every Proc, so one Proc can still fill it with open files: a Proc may hold `PROC_HANDLE_MAX` = 1024 handles, the table's size. The table will grow on demand up to the server's cap (Stratum's `STM_9P_MAX_FIDS`, 4096), as the tag table grows (§21.11 part 1), and each slot will be charged to the Proc that bound it, a Proc past its share refused. The share, the owner of the fids the kernel itself holds (the dir-fid cache, the closer) and the charge across `fork` are that sub-chunk's design, landed as scripture before its code.
+
+**Model.** `specs/fid_table.tla`, beside `tag_pool.tla`, which proves the tag wait (§21.11), models the fid capacity, the reserved slots and the reader. Its liveness property says a walk waiting for a slot proceeds or fails `ENFILE` once the server answers, and a buggy cfg in which a refused walk reads nothing reproduces the wedge. (Vote M50's option named `9p_client.tla`, which owns tag and fid identity (I-10, I-11) but models no reader and no liveness; the claim is the tag wait's twin and lives beside it.)
+
+**Staging.** FT-0: this scripture and the `ERRORS.md` row. FT-1: the model and its buggy cfg. FT-2: parts 1 and 2, with host tests and a device witness that fails on the as-built kernel. FT-3: the shared table. One audit covers FT-1 and FT-2; the promotion's fleet (vote M49) runs after them.
+
 ---
 
 ## 22. Hardware platform model
