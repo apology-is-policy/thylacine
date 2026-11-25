@@ -22,6 +22,55 @@ needed the operator.
 
 
 ---
+## 2026-11-25 (corona, 03:44Z-04:06Z): the round 16 close lands; two mutants find what the cases did not pin
+
+disc17 on the draft (cmf_r17a 890d6c82, r8/wit/disc17.out, 03:45:00Z-03:45:47Z,
+47.2 s) killed 41 of the 43 mutants of the new code. The two survivors were gaps
+in my own cases, not code defects, and each had a reason worth keeping:
+- C2 (tail_whole hands call_former no other parameters) lived because
+  unseen_word() already calls an ordinary parameter name unnamed. The parameter
+  test only matters for a parameter that shares its name with an object-like
+  macro the file defines (S17wp2: `#define F2 int` beside `#define V(F2, ...)
+  F2 __VA_ARGS__`). a9af56f7c's checker misses that shape; the draft catches it.
+- E6 (frame_chain drops the enclosing calls) I had predicted would survive
+  "because F matching only loosens". Half right, and the wrong half was the
+  point: loosening can never add an F red, but it can remove one. A report
+  without its chain stands for every node that begins at the same macro-body
+  position, so a seen `ADD(g, 1)[0]` covers a sibling `ADD(PADD(g, 4), 1)[0]`
+  the text misses (the listed `__typeof__` round trip), and F goes green on a
+  mask. S17fc1 (top level) and S17fc2 (in a body) are F cases expecting
+  NOTSEEN: the real checker is F red on both, the mutant green.
+Lesson: "a mutant that only loosens a matcher is equivalent" is false whenever
+the matcher's job includes catching misses -- loosening is exactly how a mask
+hides.
+
+Re-run on eb29c3c4 (the code unchanged, cmf_r17v 4b3207c2; three cases added):
+43 of 43 (wit/disc17b.out, 03:49:05Z-03:49:45Z). Cached self-test 1128 cases,
+275 through clang, RC 0.
+
+Caught before it shipped: full11.py's hand-written comment said "26 anchors
+moved, 10 dropped"; the header it generates, derived from len(RE) and
+len(DROP), said 29 and 8, and 536 - 8 + 43 = 571 agrees with the derived pair.
+That is round 16's P3-7 count error again, in the same file family; the comment
+is corrected and the commit cites the derived numbers. Also found: two pairs in
+muts_full11 make the same mutant (c7:F2 = r6:N6, r8:C1c = r9:Q6), inherited
+unchanged from muts_full10 (checked on cmf_r16a); the commit says so.
+
+verify17 (03:53:32Z-04:02:13Z): the real --self-test 1128 cases, 275 through
+clang (167.8 s wall); tree F 0 errors over [271, 73, 30] (189.0 s); legdiff
+against e11b4c291 0 lines (A 25, D 56, E 22). Landed 531e483bc on
+corona/mmio-forms-leg (WIP, not main: the freeze holds), bundle okay. Its
+message carries the CORRECTION of a9af56f7c's evidence (disc16.out was the
+draft's run; 11 anchors, not 12; "unreachable" false). Row 407 gains round 16's
+history with a correction sentence appended after round 15's sentence, not an
+edit of it.
+
+Round 17 (holotype-reviewer, Opus 5.5 xhigh, same-family) spawned after
+04:04:28Z on a9af56f7c..531e483bc, brief work/nov03-mm1/mfl-audit-r17-prompt.txt.
+Still open, by choice and listed: S17-1 (a tail a body puts in a statement
+expression re-splits: a false red) and S17-2 (a macro two headers define
+differently: F red, a moved report).
+
 ## 2026-11-25 (corona, 02:59Z-03:40Z): round 16 reproduced; the close's draft is green, not landed
 
 Round 16 (Opus 5.5 xhigh, work/nov03-mm1/mfl-audit-r16.txt) returned DIRTY 0/0/0/8 on
