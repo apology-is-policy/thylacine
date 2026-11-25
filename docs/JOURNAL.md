@@ -22,6 +22,51 @@ needed the operator.
 
 
 ---
+## 2026-11-25 (corona, 01:04Z-01:52Z): the round 15 close lands; a fix that only worked in one file
+
+The round 15 close (a9af56f7c on corona/mmio-forms-leg) answers all eight of
+round 15's P3s and the four I found beside and after it. The resume note's
+plan held for five of its six mechanisms (patch16a-d, f): the own-list walk
+over a declarator group, yielding macros as index sets over every definition,
+the variadic re-split inside parentheses, at `)(` and under an unseen macro,
+head keywords over every definition, and a yielding call's report inside a
+macro body placed where clang begins the node.
+
+The sixth was a fix that only worked in one file. Writing the gap list's
+entry for "a header's yielding macro used inside another header's body", I
+probed it instead of copying the note's wording, and the wider case fell out:
+a .c file's macro body indexing a HEADER's offset macro (`#define USE(q)
+(ADD(q, 1)[0] = 1)`, ADD in x.h) -- the ordinary layout, since offset macros
+live in headers -- still reported at ADD's name, F red (S16xh5). reach_paths
+looked the yielding body up only in the scanned file's own definitions; every
+R15 position shape had defined both macros in one file, so the sweep and F
+check had nothing to disagree with. Enqueued as S16-4 (OPEN-BUGS) and fixed in
+the close (patch16g: a header's last definition, its body's first token where
+that header spells it); only a yielding macro defined by the includer alone,
+used in a header's body, stays listed (S16xh3).
+
+The cached self-test caught the second surprise: two F cases from the r8
+battery (a2438c1f8) flipped. A probe (dq.py, S16fl1/2) showed both had pinned
+F red at a report the text made at the yielding macro's name -- exactly the
+P3-5 position bug -- so the flip is the fix showing, not a regression; the
+note's "expect 0 flips" was a prediction, and it was wrong.
+
+The mutant run (r8/wit/disc16.out) left six of 42 alive at first. Four were
+my kill-shape map, not the cases: B7 and C2 die on cases already present
+(Y37-39, VX2); A2 and C3 needed new witnesses (S16m1c, a non-attribute macro
+call in a group; S16vs5, an unseen macro around a whole tail). The other two
+were arms no shape reaches: tail_whole's "after a word or `)`" (a bare tail
+can only form a call from a group, which the group rule and arg_comma_before
+already take) and member_words' AGGREGATE-before-the-tag arm (decl_type skips
+`enum TAG(E) {` first). Swept over all 821 shapes their mutants changed
+nothing (r8/wit/surv16.out), so both arms are gone rather than kept as
+untested guards. disc16 now refuses to run unless every kill shape is a case.
+
+Evidence: self-test 1068 cases, 255 through clang (94.5 s wall); tree F 0
+errors (271 units, 73 accesses, 30 declarations); legdiff 0 lines differing;
+40/40 mutants killed at probe level; muts_full10.py 536, not run. Round 16
+spawned on the close (01:52Z, Opus 5.5 xhigh).
+
 ## 2026-11-24/25 (corona, 23:33Z-00:14Z): round 14 finds the close's own rejoin re-split; the close counts yielding macros
 
 Round 14 (Opus 5.5 xhigh, same family, briefed to re-derive) came back DIRTY:
