@@ -22,6 +22,39 @@ needed the operator.
 
 
 ---
+## 2026-11-25 (corona, 02:59Z-03:40Z): round 16 reproduced; the close's draft is green, not landed
+
+Round 16 (Opus 5.5 xhigh, work/nov03-mm1/mfl-audit-r16.txt) returned DIRTY 0/0/0/8 on
+a9af56f7c. All 91 of its shapes plus my 11 S17 shapes reproduced before any fix
+(r8/wit/repro16.out, 03:02Z-03:03Z): every mask F red, every moved report F red,
+the two new false reds (a cast before a statement expression, a builtin around
+one) text red with no clang node. The triage's REPRODUCED section records each.
+
+Reproducing P3-5 (reports in macro bodies) turned up its top-level twin, which
+the reviewer did not report: resolve() itself misplaces a report through an
+object-like alias of a parameter-led macro (`#define PICK2 PICK`, S17ta1, and a
+header's, S17ta6) and through a parameter chain over nested local macros (S17ta2).
+Enqueued as S17-4 before fixing. ta1/ta6 became moved reports when a9af56f7c
+started counting alias yields; ta2 is older. So the fix for P3-5 is one resolver
+(begin_of) for top level and bodies, carrying each call's arguments in a frame,
+an alias's target handed the use's arguments, and the definition in force.
+
+Two of my own draft choices did not survive measurement. Adding the callee to the
+yield dependencies (to be safe) double-counted a self-referential shape (S17ho1:
+2 sites for one clang node) and no shape needed it, so it went. And in the
+narrowed tail rule, the typedef, tag and builtin checks could not change any
+verdict: a type before a tail leaves the tail typeless, so the text reads no
+declaration there. Only the type keywords that combine (`unsigned __VA_ARGS__`
+taking `int *p, *q`) matter, and S17wk9 pins them.
+
+State, not landed: cmf_r17a.py (md5 890d6c82). The sweep over 955 shapes changed
+34 verdicts, every one intended, and the remaining clang reds are the listed
+ones plus the two-headers form (YH1, YH3, S17yh), which goes on the F-red list.
+The cached self-test reads 1125 cases, 273 through clang, with no case flipped.
+Still owed before the commit: disc17 (43 mutants), the real self-test, the tree
+F run, legdiff, docs and the commit. Durable copy:
+work/nov03-mm1/r17-scratch/close16/.
+
 ## 2026-11-25 (corona, 01:04Z-01:52Z): the round 15 close lands; a fix that only worked in one file
 
 The round 15 close (a9af56f7c on corona/mmio-forms-leg) answers all eight of
