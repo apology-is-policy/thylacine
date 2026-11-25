@@ -22,6 +22,44 @@ needed the operator.
 
 
 ---
+## 2026-11-25 (corona, 06:45Z-09:05Z): round 18 returns DIRTY; my argued-equivalent mutant was not equivalent
+
+Round 18 (Opus 5.5 xhigh, work/nov03-mm1/mfl-audit-r18.txt, MODEL start ==
+end) returned DIRTY 0/0/0/9 on 9422ec814. Every finding is enqueued in
+OPEN-BUGS (09:04:03Z) before any fix, and none is in the tree (the reviewer
+re-measured tree F 0 and legdiff 0).
+
+Four findings are masks:
+- P3-1 (a regression): check() and per_file() refresh OPENERS before
+  FOR_WORDS, so openers() reads the previous file's FOR_WORDS, and a file's
+  verdict depends on the walk order.
+- P3-2 (a regression): FOR_WORDS ignores #undef and inclusion.
+- P3-3: call_group skips a macro one definition of which is empty without
+  asking its other definition.
+- P3-4 (older): a file's redefinition of a header-yielding macro is never
+  evaluated.
+
+Two are moved reports:
+- P3-5 (a regression): visible() prefers any header in the tree over a later
+  file definition.
+- P3-6: begin_of from a body position has no frame for the holder's own
+  parameters.
+
+P3-7 is unlisted false reds from call_group. P3-8 is the self-test gaps, P3-9
+the docs.
+
+The lesson is P3-8's J3. I argued J3 equivalent because "scope() on the
+source text then decides" after shadowed() calls declared_at() on the view.
+That was a reading of the call order, not of the effect. scope() confirms a
+parameter rather than vetoing it, and the reviewer's J3a turns the mutant. An
+"argued equivalent" mutant needs a probe of the exact path the argument
+names, not just a check that the path exists. D3's argument held up under the
+same reviewer.
+
+P3-1 is the other reusable lesson. A per-file global (FOR_WORDS) that another
+per-file global's computation (OPENERS) reads must be refreshed first. I
+added FOR_WORDS after the OPENERS line without asking which reads which.
+
 ## 2026-11-25 (corona, 05:47Z-06:43Z): the round 17 close lands; a self-audit of its draft finds a mask the draft made
 
 The round 17 close landed as 9422ec814 on corona/mmio-forms-leg (bundle
