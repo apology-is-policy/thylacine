@@ -146,6 +146,37 @@ Fix chosen, not yet written: the sync wrappers refuse STM_EBUSY while a
 failed commit's reservation is stashed, and a retry whose live set
 changed through a pool-level call wedges.
 
+**Rounds 4 to 7: the retry stash, one hole a round** (`9e17a47`,
+`931f3cc`, `74ff713`, `ad9e4bc`; reports `iw/review-report-stuv5.md` to
+`stuv7.md`, each 0/0/1/x). Round 4's fix as chosen (remove and finish
+refuse STM_EBUSY while `sync_retry_pending`; a retry whose REMOVED set
+changed wedges) plus a crafted witness for "another pick's refusal
+refuses the scan" (round 4 F2; the state is API-unreachable once the
+guard exists). Round 5: my wedge ran only at an equal device count, so
+an add plus two pool removals slipped through, and a fail, failed commit,
+rejoin sequence let the clean-commit skip answer STM_OK writing nothing
+while the guard held for good; both fixed, and the sync now wedges when
+the engines' finalize fails after the final's quorum. Round 6 re-rated
+OPEN-BUGS (ak), which (ah) landed as P3 liveness: ONE add between a
+failed commit and its retry is a silent rollback (the rebuilt retry's
+quorum need not hold the stashed roster's; the largest-group tie decides),
+probed even with FAULTED devices and no injected fault. The rule is now
+"a retry writes exactly the stash or nothing" (wedge on any slot change;
+replace refuses before its add). Round 7: a fresh pool's first commit
+stashed nothing, so none of this held for it; it stashes its final at gen
+0 now. What was wrong in my process: each fix closed the chain the round
+named and the next round found the sibling path (equal count, then add,
+then fresh). The rule should have been stated as the invariant (a retry
+writes under the quorum of the roster it was tried under, or not at all)
+and checked against every writer and every roster mutator at once. Its
+liveness cost (no add, remove or replace while a retry waits) is OPEN-BUGS
+(at), widened; the joint-quorum alternative and an add-ordering design
+are in the vote-163 draft. Also enqueued (au): a replace whose step 9
+fails cannot be resumed. CI `ci/stuv-3`, `-4`, `-5` equal main's run job
+for job (failed-test lists and test_sync_multi's LSan frames identical;
+`-4`'s macOS TSan job was cancelled before a step and ran on `-5`).
+Round 8 (short, the fresh stash) and `ci/stuv-6` running.
+
 ## 2026-11-24 16:51Z to 2026-11-25 02:57Z: Stratum OPEN-BUGS (ah), the multi-device open reads each device's auth_gen ring slot, landed (`61787a9`)
 
 **Why now.** (r) closed the rollback and paid with liveness: a
