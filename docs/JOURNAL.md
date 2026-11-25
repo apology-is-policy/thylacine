@@ -25,7 +25,7 @@ needed the operator.
 ## 2026-11-25 03:02Z to (running): Stratum OPEN-BUGS (s), (t), (u), (v), in WIP
 
 Private worktree `stratum-private/stuv-work`, branch `stuv` off main
-`61787a9`; WIP `4501a62`, `d64f97f`, `5e39d4e` (bundle `iw/stuv-wip.bundle`).
+`61787a9`; WIP `4501a62` .. `84f32e6` (bundle `iw/stuv-wip.bundle`).
 
 **A wrong turn first.** I made the clone with `cp -c -R ah-work`, but
 `ah-work` is a git worktree: the copy's `.git` file pointed at ah-work's
@@ -68,8 +68,40 @@ missing ONLINE slot, and presenting it FAULTED changes the roster hash.
 That is the ordinary disk-loss case; it needs a vote.
 
 Main's CI on `61787a9` equals the base run (the same failed tests, the
-same leak totals). Still to come: (s), one holotype round over the
-batch, the gate, CI, the land.
+same leak totals).
+
+**(s)** (`ac78ee9`, `6cafb9c`). The open's pick moved, unchanged, into
+`sync_pick_canonical` over handles and roster states; the new
+`stm_sync_scan_roster` tries each roster the devices' newest uberblocks
+name (and each one a pick's uberblock carries) and answers the roster
+whose pick takes an uberblock carrying it. Two rules I argued in prose
+and measured: any pick's refusal refuses the scan (without it a roster
+from before an add mounted gen 1 under an acknowledged gen 3), and two
+self-consistent rosters refuse STM_EIO (a lost add and an acknowledged
+add look the same on disk). My self-audit found one hole before the
+review: a roster read from disk is not validated as `stm_pool_open`
+validates one, and naming a device in two slots gave it two votes.
+
+**Round 1 found what my prose missed** (Opus xhigh, 0/1/1/3, report
+`iw/review-report-stuv.md`). F1 [P1], probed: my argument covered rosters
+that differ in slots, but a REMOVED slot counting nothing is sound only
+once the remove is acknowledged. After an add that devices 0 and 2
+acknowledged at gen 3 and a remove whose reservation reached device 0
+alone, the scan without device 2 answered the roster from before the add
+at gen 1. The fix is a bound the spec already checks: quorum.tla
+`NewestNearAuth` (no device is more than one gen past the gen a quorum
+holds), so the scan refuses when a handed device is newer than its answer
+by more than one; the sabotage of that one line reproduces the
+reviewer's gen-1 answer. F2 [P2], probed: (t)'s premise ("every path
+already skips FAULTED", OPEN-BUGS' own fix sketch) is false for writes:
+a read-write open with the device gone could not write an extent. (t) is
+narrowed to the read-only rescue it was asked for; the write paths are
+OPEN-BUGS (ao) (the reviewer also showed writes land on a present FAULTED
+device, pre-existing), and a dead device that can never leave the pool
+is (ap), for vote 163 with (an). F3/F4: one check for an unattached
+device, fail-closed (F4's error path is verified by reading only).
+Fixes `66bb56a`, `84f32e6`; test_sync_multi 84; round 2 on the fixes
+running.
 
 ## 2026-11-24 16:51Z to 2026-11-25 02:57Z: Stratum OPEN-BUGS (ah), the multi-device open reads each device's auth_gen ring slot, landed (`61787a9`)
 
