@@ -169,7 +169,7 @@ fn copy_one(src: &str, dst: &str, at: At, o: &Opts, w: &mut Walk) -> bool {
             );
             false
         }
-        Ok((m, nav)) if m.is_dir() => copy_dir(src, dst, &m, nav.as_ref(), o, w),
+        Ok((m, nav)) if m.is_dir() => copy_dir(src, dst, &m, at, nav.as_ref(), o, w),
         Ok((m, _)) => copy_file(src, dst, &m, at, o, w),
         Err(e) => {
             eprintln!("{}: cannot stat '{}': {}", o.tool, src, e);
@@ -182,6 +182,7 @@ fn copy_dir(
     src: &str,
     dst: &str,
     m: &Metadata,
+    at: At,
     nav: Option<&File>,
     o: &Opts,
     w: &mut Walk,
@@ -248,7 +249,7 @@ fn copy_dir(
 
     w.ancestors.push(id);
     let mut ok = true;
-    match list(src, nav, o) {
+    match list(src, at, nav, id, o) {
         Some(entries) => {
             for ent in entries {
                 match ent {
@@ -286,11 +287,30 @@ fn copy_dir(
     ok
 }
 
-/// The entries of the directory `src`; when links are not followed, from a
-/// reading open of its navigation handle ("."), the directory examined itself.
-fn list(src: &str, nav: Option<&File>, o: &Opts) -> Option<ReadDir> {
+/// The entries of the directory `src`. When links are not followed, from a
+/// reading open of it found again where it was examined (`at`), which must
+/// still be the directory examined (`id`): a reading open of "." from its
+/// navigation handle would ask search permission of the directory itself,
+/// which reading its names does not.
+fn list(src: &str, at: At, nav: Option<&File>, id: Id, o: &Opts) -> Option<ReadDir> {
     let listed = match nav {
-        Some(dir) => dir.open_at(".", T_OREAD).map(ReadDir::from_file),
+        Some(_) => {
+            let opened = match at {
+                At::In(dir, name) => dir.open_at(name, T_OREAD | T_ONOFOLLOW),
+                At::Path => File::open_nofollow(src),
+            };
+            match opened.and_then(|f| Ok((f.metadata()?, f))) {
+                Ok((lm, f)) if id_of(&lm) == id => Ok(ReadDir::from_file(f)),
+                Ok(_) => {
+                    eprintln!(
+                        "{}: '{}' was replaced during the copy; not copied",
+                        o.tool, src
+                    );
+                    return None;
+                }
+                Err(e) => Err(e),
+            }
+        }
         None => fs::read_dir(src),
     };
     match listed {

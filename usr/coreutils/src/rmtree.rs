@@ -1,16 +1,19 @@
 // Removing a tree by descriptor, for rm -r and mv. Each entry is opened
 // relative to its directory's handle without following a final link, and its
 // kind and identity are read from that handle; a directory's entries are read
-// from a reading open of the same directory (".") and removed relative to it.
-// So a link swapped into the tree mid-walk cannot steer the walk out of it, as
-// a path walked again from the top could. The unlink itself still names the
-// entry (there is no unlink by identity): an entry replaced between its check
-// and its unlink is the one removed, and a directory replaced so only if it is
-// empty. mv removes only what it copied, each file as it was copied (its qid
-// version too), so a file written since, or a new one given a removed one's
-// number, is left. A failure is said with the entry's own path and the walk
-// goes on, as POSIX rm and Plan 9's do. Recursion depth follows the tree's
-// depth.
+// from a reading open of it by name from the same parent, which must still be
+// the directory examined, and removed relative to its handle. So a link swapped
+// into the tree mid-walk cannot steer the walk out of it, as a path walked
+// again from the top could. The listing is not opened as "." from the
+// directory's own handle: that asks search permission of the directory, and
+// reading its names asks only read (POSIX: an empty 0600 directory is its
+// owner's to remove). The unlink itself still names the entry (there is no
+// unlink by identity): an entry replaced between its check and its unlink is
+// the one removed, and a directory replaced so only if it is empty. mv removes
+// only what it copied, each file as it was copied (its qid version too), so a
+// file written since, or a new one given a removed one's number, is left. A
+// failure is said with the entry's own path and the walk goes on, as POSIX rm
+// and Plan 9's do. Recursion depth follows the tree's depth.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -106,7 +109,27 @@ pub fn remove_at(
     if !r.recursive {
         return r.fail(disp, Error::IsADirectory);
     }
-    let names = match names_in(&nav) {
+    let rmode = if follow {
+        T_OREAD
+    } else {
+        T_OREAD | T_ONOFOLLOW
+    };
+    let listing = match parent.open_at(name, rmode) {
+        Ok(f) => f,
+        Err(e) => return r.fail(disp, e),
+    };
+    match listing.metadata() {
+        Ok(lm) if id_of(&lm) == id => {}
+        Ok(_) => {
+            eprintln!(
+                "{}: '{}' is no longer the file it was; not removed",
+                r.tool, disp
+            );
+            return false;
+        }
+        Err(e) => return r.fail(disp, e),
+    }
+    let names = match names_in(listing) {
         Ok(v) => v,
         Err(e) => return r.fail(disp, e),
     };
@@ -130,12 +153,12 @@ pub fn remove_at(
     }
 }
 
-/// The names in the directory `nav` is a handle on, "." and ".." left out, read
+/// The names in the directory `listing` reads, "." and ".." left out, read
 /// whole before any goes: a server need not keep its listing's place while its
 /// entries are removed.
-fn names_in(nav: &File) -> Result<Vec<String>, Error> {
+fn names_in(listing: File) -> Result<Vec<String>, Error> {
     let mut v = Vec::new();
-    for ent in ReadDir::from_file(nav.open_at(".", T_OREAD)?) {
+    for ent in ReadDir::from_file(listing) {
         let n = ent?.into_file_name();
         if n != "." && n != ".." {
             v.push(n);

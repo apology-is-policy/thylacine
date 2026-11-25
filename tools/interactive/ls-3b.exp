@@ -159,6 +159,37 @@ lc_pass "LS-3b(o): a redirect into /env sets the shell's variable, a spawned rm 
 lc_run_expect "rm -r /home/michael/l3b; ls /home/michael/l3b" "ls:"
 lc_pass "LS-3b(f): rm -r removes the tree"
 
+# (p) An empty directory its owner made without the search bit (0600) is the
+# owner's to copy and remove: listing a directory asks only its read bit, and
+# removing it only its parent's (POSIX). cp -a lists without following links
+# and its copy keeps the mode, so rm -r meets two such directories. A stale
+# pair from an earlier run is opened up first, since the pool persists. stat
+# must find each before it can be trusted to miss it after.
+proc l3p_status {tag cmd} {
+    set up [string toupper $tag]
+    lc_send "$cmd; echo $tag-\$status | tr a-z A-Z"
+    expect {
+        -re "$up- (\[0-9\]+)\r" { set rc $expect_out(1,string) }
+        -re {EXTINCTION:}      { lc_extinction_fail "kernel extinction during $cmd" }
+        timeout                { lc_fail "timeout during $cmd ($tag)" }
+        eof                    { lc_fail "unexpected EOF during $cmd ($tag)" }
+    }
+    return $rc
+}
+l3p_status l3ppre "chmod 700 /home/michael/l3p /home/michael/l3p2; rm -rf /home/michael/l3p /home/michael/l3p2"
+if {[l3p_status l3pmk "mkdir /home/michael/l3p; chmod 600 /home/michael/l3p"] != 0} {
+    lc_fail "LS-3b(p): could not make the empty 0600 directory"
+}
+set cp [l3p_status l3pcp "cp -a /home/michael/l3p /home/michael/l3p2"]
+set st1 [l3p_status l3pst1 "stat --color=never /home/michael/l3p /home/michael/l3p2"]
+set rm [l3p_status l3prm "rm -r /home/michael/l3p /home/michael/l3p2"]
+set st2a [l3p_status l3pst2a "stat --color=never /home/michael/l3p"]
+set st2b [l3p_status l3pst2b "stat --color=never /home/michael/l3p2"]
+if {$cp != 0 || $st1 != 0 || $rm != 0 || $st2a == 0 || $st2b == 0} {
+    lc_fail "LS-3b(p): an empty 0600 directory: cp -a exited $cp, stat of both before rm $st1, rm -r $rm, stat after rm $st2a and $st2b"
+}
+lc_pass "LS-3b(p): cp -a copies and rm -r removes an empty directory its owner made without the search bit"
+
 lc_quit
-lc_pass "LS-CI ls-3b: mkdir + touch + cp + mv + tee + times + env + /env redirect + rm all verified"
+lc_pass "LS-CI ls-3b: mkdir + touch + cp + mv + tee + times + env + /env redirect + rm + an empty 0600 directory all verified"
 exit 0

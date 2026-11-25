@@ -30,7 +30,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-11-19
+updated: 2026-11-25
 ---
 ## Purpose
 
@@ -209,9 +209,12 @@ one that does not: a destination that is its source is refused before the trunca
 directory met again below itself (a symlink cycle) or the destination tree met inside the source is not descended.
 For `mv` and `cp -P` the source is walked by descriptor, as `rmtree` walks: the top is examined through a navigation handle
 that does not follow its last name (`File::open_link`), each entry below through one opened from its listed
-directory's handle (`open_at(name, T_OPATH | T_ONOFOLLOW)`), a directory is listed from a reading open of its own
-handle ("."), and a file is opened from its directory's handle without following a link and checked to be the
-entry examined. So a link put in place of a file, or of a directory already listed, is refused, not followed: a
+directory's handle (`open_at(name, T_OPATH | T_ONOFOLLOW)`), a directory is listed from a reading open of it found
+again where it was examined (by name from its directory's handle, or the top by path, without following a link)
+and checked to be the directory examined, and a file is opened from its directory's handle without following a
+link and checked to be the entry examined. A reading open of "." through the directory's own handle would ask
+search permission of the directory, where listing it asks only read: an empty 0600 directory is its owner's to
+copy (`ls-3b` leg p). So a link put in place of a file, or of a directory already listed, is refused, not followed: a
 path walked again from the top would follow a link swapped in for any directory on it (M15 round 3, F4; round 4,
 F2). `cp` without `-P` follows links, and walks by path. Kept attributes (`cp -p`, every `mv` across devices):
 times, then owner and group (a refusal left without a word, as GNU leaves it for an unprivileged caller), then the
@@ -233,7 +236,10 @@ it created (`dst_top`).
 
 **`rmtree` removes a tree by descriptor** (vote M21), for `rm -r` and `mv`'s removal. Each entry is opened
 relative to its directory's handle with `T_OPATH | T_ONOFOLLOW`, its kind and identity read from that handle, a
-directory's names read whole from a reading open of "." before any goes, and each child unlinked relative to it. A
+directory's names read whole before any goes, from a reading open of it by name from its parent that must still
+be the directory examined, and each child unlinked relative to its handle. Not from "." through its own handle:
+that asks search permission of the directory, where listing asks only read, and an empty 0600 directory is its
+owner's to remove (POSIX; `ls-3b` leg p). A
 link swapped into the tree mid-walk cannot steer the walk out of it, as a path walked again from the top could;
 the unlink still names the entry (there is no unlink by identity), so an entry replaced between its check and its
 unlink is the one removed, and a directory so only if empty. `Rm.only` (mv) removes only what it copied, a file
