@@ -22,6 +22,52 @@ needed the operator.
 
 
 ---
+## 2026-11-25 (corona, 04:07Z-04:58Z): round 17 finds the one resolver is not one, and a call former that forgot openers
+
+While round 17 ran, my self-audit beside it (work/nov03-mm1/mfl-self-r17.txt,
+r8/s18) found one thing: a declaration list in a `for` header a macro forms
+reads its `, *g` declarator as a store (S18-1, a false red, enqueued
+04:11:21Z). It has four spellings with three origins: `#define LOOP for` and
+`ID(LOOP) (` came from the round 16 close's any-group comma rule (it compares
+the literal word `for`), `FOR(x) for x` around a bare group from the round 15
+close's bare-group rule, and `for (__VA_ARGS__)` is older. The rest of what I
+probed held (begin_of through `__VA_ARGS__`, alias chains, #undef, a
+three-level parameter chain; a returned function type's list beside
+`[[gnu::cold]]`).
+
+I also re-measured the 27-minute V4 reading from 2026-11-24: 146.65 s wall,
+42.9 s CPU (r8/s18/dur.out). So it was not the mutant. The old note had also
+missed that V10, V12 and V4 were all slow, back to back, from 21:15Z to 22:37Z,
+and the three runs after them were fast. The cause in that window was never
+measured, so it stays UNEXPLAINED as a window reading (OPEN-BUGS 04:18:29Z).
+
+Round 17 (Opus 5.5 xhigh, mfl-audit-r17.txt, 04:54Z) returned DIRTY 0/0/0/9 on
+531e483bc, and every claim reproduced (r8/wit/repro17.out, 04:55Z-04:56Z, 94
+shapes). The findings that matter:
+- call_former's `)` branch never asks OPENERS, so `LPX(TWO) __VA_ARGS__`, with
+  LPX an object-like macro ending in `ID`, leaves the tail whole: a mask. Its
+  in_macro_args twin is a regression my own P3-6 narrowing made: `LPX(ONE)(..)`
+  was red on a9af56f7c. I wrote the docstring sentence "a call of one" and
+  tested only the identifier branch.
+- The any-group comma rule looks at a comma's innermost bracket, so a brace
+  group inside a group an expansion makes a call still declares (BR1, BR2): a
+  mask, the brace twin of round 16's P3-2.
+- Three moved-report families say "one resolver" was a claim about two of its
+  callers, not all four. An argument handed to a hot macro in a body is placed
+  at its first token (RG2 `REG(ADD(p, n))`, a real register idiom). visible()
+  ignores a header's definition that is in force. head_template does not
+  follow a header body's argument through macros, while begin_of does in the
+  file.
+- A header macro's yield dependencies come from its FIRST yielding definition:
+  older, a mask.
+- Two more false reds the close made: `#define FOR for`, and an attribute
+  macro's call taken as a call former (`static __aligned(8) __VA_ARGS__`).
+- Six arms of my code survived the full self-test.
+
+The lesson repeats round 16's: a sentence in the docstring that names a case
+("or a call of one") is a claim, and I had no case for it. The plan is in
+work/nov03-mm1/mfl-triage-r17.txt; the close starts after a compaction.
+
 ## 2026-11-25 (corona, 03:44Z-04:06Z): the round 16 close lands; two mutants find what the cases did not pin
 
 disc17 on the draft (cmf_r17a 890d6c82, r8/wit/disc17.out, 03:45:00Z-03:45:47Z,
