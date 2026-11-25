@@ -214,7 +214,8 @@ again where it was examined (by name from its directory's handle, or the top by 
 and checked to be the directory examined, and a file is opened from its directory's handle without following a
 link and checked to be the entry examined. A reading open of "." through the directory's own handle would ask
 search permission of the directory, where listing it asks only read: an empty 0600 directory is its owner's to
-copy (`ls-3b` leg p). So a link put in place of a file, or of a directory already listed, is refused, not followed: a
+copy (`ls-3b` leg p). Each such open runs before its identity is checked, so a link swapped in above the top
+operand is opened (a /srv entry connected to) and then refused, as a top-level file's is. So a link put in place of a file, or of a directory already listed, is refused, not followed: a
 path walked again from the top would follow a link swapped in for any directory on it (M15 round 3, F4; round 4,
 F2). `cp` without `-P` follows links, and walks by path. Kept attributes (`cp -p`, every `mv` across devices):
 times, then owner and group (a refusal left without a word, as GNU leaves it for an unprivileged caller), then the
@@ -239,7 +240,8 @@ relative to its directory's handle with `T_OPATH | T_ONOFOLLOW`, its kind and id
 directory's names read whole before any goes, from a reading open of it by name from its parent that must still
 be the directory examined, and each child unlinked relative to its handle. Not from "." through its own handle:
 that asks search permission of the directory, where listing asks only read, and an empty 0600 directory is its
-owner's to remove (POSIX; `ls-3b` leg p). A
+owner's to remove (POSIX; `ls-3b` leg p). One it may not read (0300) is removed first, as Plan 9's rm
+removes, and the refusal is said only if that removal fails. A
 link swapped into the tree mid-walk cannot steer the walk out of it, as a path walked again from the top could;
 the unlink still names the entry (there is no unlink by identity), so an entry replaced between its check and its
 unlink is the one removed, and a directory so only if empty. `Rm.only` (mv) removes only what it copied, a file

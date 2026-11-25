@@ -4,31 +4,35 @@
 // A file copy is open(SRC) + create(DST, trunc, SRC's mode under the umask) +
 // io::copy. Recursion skips "." / ".." (fs::read_dir yields them).
 //
-// File identity is (dev, qid path) from a stat that follows links, as the
-// opens do. When links are not followed, the walk goes by descriptor, as
-// rmtree's does: each entry is examined through a navigation handle that does
-// not follow a final link, opened relative to its directory's handle (the top
-// operand by its path), a directory's entries are read from a reading open of
-// its own handle ("."), and a file is opened relative to its directory without
-// following a final link and checked to be the entry examined. No entry is
-// reached by a path walked again from the top, so a link swapped in during the
-// copy, for a file or for a directory already listed, cannot lead it out of
-// the tree. A directory the copy creates is examined through the handle its
-// creation returned, so it is the one made. A destination that IS its source is
-// refused before the truncating open could empty it, wherever in a tree it
-// occurs; a directory met again below itself (a symlink cycle), or the
-// destination tree met inside the source, is not descended. Keeping attributes
-// keeps the source's times, owner and mode (an owner or group the caller may
-// not give is left without a word, as GNU cp and mv leave it for an
-// unprivileged caller; the mode carries no setuid or setgid bit, so none
-// survives a refused owner). Copying a symlink as a symlink needs a creation
-// call native code does not have yet, so a symlink source is refused when
-// links are not followed. Every destination file is closed with its error
-// checked: a write the server had not yet taken fails the copy there. A file's
-// mode, times and identity come from its open handle, the file actually
-// copied; a special file is refused on what that handle says (an unconnected
-// /srv entry stats as a regular file, and the open that tells connects to the
-// service, a connection dropped at once).
+// File identity is (dev, qid path) from a stat that follows links, as the opens
+// do. When links are not followed, the walk goes by descriptor, as rmtree's
+// does: each entry is examined through a navigation handle that does not follow
+// a final link, opened relative to its directory's handle (the top operand by
+// its path), a directory's entries are read from a reading open of it found
+// again the same way and checked to be the directory examined (a reading open
+// of "." through its own handle would ask its search bit, which listing does
+// not), and a file is opened relative to its directory without following a
+// final link and checked to be the entry examined. Each such open runs before
+// its identity is checked: the top operand's path is walked again, so a link
+// swapped in above it is opened (a /srv entry connected to) and then refused,
+// as a top-level file's is. No entry below the top is reached by a path walked
+// again from the top, so a link swapped in during the copy, for a file or for a
+// directory already listed, cannot lead it out of the tree. A directory the
+// copy creates is examined through the handle its creation returned, so it is
+// the one made. A destination that IS its source is refused before the
+// truncating open could empty it, wherever in a tree it occurs; a directory met
+// again below itself (a symlink cycle), or the destination tree met inside the
+// source, is not descended. Keeping attributes keeps the source's times, owner
+// and mode (an owner or group the caller may not give is left without a word,
+// as GNU cp and mv leave it for an unprivileged caller; the mode carries no
+// setuid or setgid bit, so none survives a refused owner). Copying a symlink as
+// a symlink needs a creation call native code does not have yet, so a symlink
+// source is refused when links are not followed. Every destination file is
+// closed with its error checked: a write the server had not yet taken fails the
+// copy there. A file's mode, times and identity come from its open handle, the
+// file actually copied; a special file is refused on what that handle says (an
+// unconnected /srv entry stats as a regular file, and the open that tells
+// connects to the service, a connection dropped at once).
 //
 // A directory's attributes and sync wait until the whole walk is done (its
 // entries change it until then, and a kept read-only mode would refuse them),

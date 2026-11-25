@@ -7,13 +7,17 @@
 // again from the top could. The listing is not opened as "." from the
 // directory's own handle: that asks search permission of the directory, and
 // reading its names asks only read (POSIX: an empty 0600 directory is its
-// owner's to remove). The unlink itself still names the entry (there is no
-// unlink by identity): an entry replaced between its check and its unlink is
-// the one removed, and a directory replaced so only if it is empty. mv removes
-// only what it copied, each file as it was copied (its qid version too), so a
-// file written since, or a new one given a removed one's number, is left. A
-// failure is said with the entry's own path and the walk goes on, as POSIX rm
-// and Plan 9's do. Recursion depth follows the tree's depth.
+// owner's to remove), and one it may not read is removed first, as Plan 9's rm
+// removes. The listing is opened before its identity is checked, so where a
+// final link is followed (an operand written with a trailing slash), one
+// swapped in is opened before it is refused. The unlink itself still names the
+// entry (there is no unlink by identity): an entry replaced between its check
+// and its unlink is the one removed, and a directory replaced so only if it is
+// empty. mv removes only what it copied, each file as it was copied (its qid
+// version too), so a file written since, or a new one given a removed one's
+// number, is left. A failure is said with the entry's own path and the walk
+// goes on, as POSIX rm and Plan 9's do. Recursion depth follows the tree's
+// depth.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -116,6 +120,19 @@ pub fn remove_at(
     };
     let listing = match parent.open_at(name, rmode) {
         Ok(f) => f,
+        // Its names cannot be read without the read bit, but an empty
+        // directory is still removable, so remove first, as Plan 9's rm does.
+        Err(Error::PermissionDenied) => {
+            return match parent.unlink_at(name, true) {
+                Ok(()) => {
+                    if r.verbose {
+                        println!("removed directory '{}'", disp);
+                    }
+                    true
+                }
+                Err(_) => r.fail(disp, Error::PermissionDenied),
+            };
+        }
         Err(e) => return r.fail(disp, e),
     };
     match listing.metadata() {
