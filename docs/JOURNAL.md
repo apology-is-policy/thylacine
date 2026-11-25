@@ -103,6 +103,49 @@ device, fail-closed (F4's error path is verified by reading only).
 Fixes `66bb56a`, `84f32e6`; test_sync_multi 84; round 2 on the fixes
 running.
 
+**Round 2 showed the bound sat behind the wrong door** (0/0/1/3,
+`iw/review-report-stuv2.md`). F1 [P2], probed: the same rollback came
+through the plain open, from the roster device 1's own newest uberblock
+showed (gen 1 mounted, the acknowledged gen 3 claimed over), and 07 sent
+callers to exactly that open after a scan refusal. The bound moved into
+`sync_pick_canonical` (`eed0c56`), which made (ah)'s ring-wrap "hidden"
+clause dead code, removed. The rest in `b83bb91`: probe A as a test,
+`stm_sync_create` refusing a gone FAULTED slot, and the contracts. One
+measurement changed a plan: with the bound in the pick, removing the
+scan's own copy left every test green, so it had no witness. I kept it
+and built its witness: a device of the answer losing an acknowledged gen
+on every copy, which only the added device's reservation shows.
+
+**Round 3 found the fix's cost** (0/0/1/4, `iw/review-report-stuv3.md`).
+F1 [P2], probed against the tree before `eed0c56`: the bound inside every
+roster the scan tries made a stale roster, which a removed disk or a
+failed add's disk names, refuse the whole scan once the pool moved two
+gens on (history A mounted once, then never). The reviewer's prototype
+turned the bound off in the scan; I took a different fix after working
+the argument through: the bound's refusal is proof, not doubt (a gen-g
+write comes from a session at g - 1, or g - 2 with a quorum-confirmed
+reservation), so the scan now passes such a roster over, in its pick and
+after it. Three refusing legs became correct answers; the two-rosters
+refusal kept a witness (the add's final written nowhere). The same CI
+run (`ci/stuv-1`) failed the Linux gcc `-Werror` job: maybe-uninitialized
+on two arrays in the open, from the (s) refactor, which clang never warns
+about. My lease gate built only with clang. Fixed, and `iw/gcc-check.sh`
+(gcc-15, CI's flags, compile-only) now joins the gate; it flags the old
+`sync.c`. `b9ec7c7`; `ci/stuv-2` equals main's run job for job, the leak
+reports frame for frame. Also fixed: two /tmp leaks (about 1,300 stale
+images removed). Enqueued (as): a stale roster's unknown vote still
+refuses the scan.
+
+**Round 4: the pass-over held** (0/0/1/2, `iw/review-report-stuv4.md`).
+Its F1 [P2] is pre-existing, from (ah)'s commit-retry stash: a remove or a
+finish-evacuation between a failed final and its retry keeps the device
+count, so the retry reuses a reservation carrying the pre-remove roster,
+whose quorum is larger; with one device missing the retry's final, the
+plain open from that roster mounts gen 4 under the acknowledged gen 5.
+Fix chosen, not yet written: the sync wrappers refuse STM_EBUSY while a
+failed commit's reservation is stashed, and a retry whose live set
+changed through a pool-level call wedges.
+
 ## 2026-11-24 16:51Z to 2026-11-25 02:57Z: Stratum OPEN-BUGS (ah), the multi-device open reads each device's auth_gen ring slot, landed (`61787a9`)
 
 **Why now.** (r) closed the rollback and paid with liveness: a
