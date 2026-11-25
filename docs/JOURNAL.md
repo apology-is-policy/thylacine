@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-11-25 03:02Z to (running): Stratum OPEN-BUGS (s), (t), (u), (v), in WIP
+## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
 Private worktree `stratum-private/stuv-work`, branch `stuv` off main
 `61787a9`; WIP `4501a62` .. `84f32e6` (bundle `iw/stuv-wip.bundle`).
@@ -176,6 +176,39 @@ fails cannot be resumed. CI `ci/stuv-3`, `-4`, `-5` equal main's run job
 for job (failed-test lists and test_sync_multi's LSan frames identical;
 `-4`'s macOS TSan job was cancelled before a step and ran on `-5`).
 Round 8 (short, the fresh stash) and `ci/stuv-6` running.
+
+**Round 8 clean, then the land.** Round 8 (on `ad9e4bc`): 0 P0 / 0 P1 /
+0 P2 / 2 P3. Round 7's rollback legs now wedge or refuse, its controls
+are unchanged, and 14 pick legs (3, 4 and 5 devices, each hidden in turn)
+all mount the acknowledged final or refuse EIO. F1, pre-existing: a retry
+rebuilds its final, so caller activity between the attempts leaves two
+contents at one gen. An open missing one holder of the acknowledged final
+then refuses EIO; it never rolls back. Documented, and enqueued as
+OPEN-BUGS (av). F2 was docs, fixed in `b879bdb`, except one wording change
+I withdrew ("build" is right: the stash is taken before the reservation's
+write). O1 (the retry rule's cost now reaches a fresh pool's first
+commit) went onto (at).
+
+`ci/stuv-6` matched main's run job for job: the same FAILED lists, none
+branch-only, the ASan job's 289 leak frames identical. The lease gate
+(`iw/lease-stuv.sh`, 10:33:50Z to 11:31:58Z, on a snapshot of `b879bdb`)
+was green on every step: ctest 89/89, cargo 238, clippy, the hooks-off
+-Werror build, gcc-15 over the 11 changed C files, the eight touched
+suites whole, five quorum cfgs green and six buggy cfgs red at their own
+invariant, both smokes with both binaries, and the Thylacine cross-build.
+
+Squashed onto a fresh worktree of origin/main (tree identical to `stuv`)
+and pushed as a fast-forward: Stratum main `61787a9..464e99c`. One slip
+before the push: my first gcc-check ran under zsh, which passed the
+newline-separated file list as one argument, and reported "1 files, 1
+failed". The file count disagreeing with the gate's 11 was the tell; run
+under bash it was 11 files, 0 failed.
+
+Closed: (s), (t), (u), (v), (ar), (ak). Open from this batch: (ao), (ap),
+(aq), (as), (at), (au), (av). Vote 163 ((an)+(ap), (aq)+(ak) add
+ordering, (as), (at), and now (av)) is next, asked with no lease held.
+Still owed: the Thylacine pin bump to `464e99c` plus a pool.img rebake,
+after the HOLD (yip 0346) lifts; and t7's final count.
 
 ## 2026-11-24 16:51Z to 2026-11-25 02:57Z: Stratum OPEN-BUGS (ah), the multi-device open reads each device's auth_gen ring slot, landed (`61787a9`)
 
