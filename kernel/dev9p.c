@@ -1513,6 +1513,8 @@ static struct Spoor *dev9p_attach_spec(const char *spec) {
 
 // A server's ENOSYS or EOPNOTSUPP to the base op says the server is broken, not that
 // the kernel is missing a call: a Linux guest's T2 row reads ENOSYS as its own decline.
+_Static_assert(P9_E_NFILE == T_E_NFILE,
+               "a full fid table crosses dev9p's walk by value as ENFILE (ARCH 21.12)");
 static int dev9p_walk_reason(int rc) {
     return (rc == -T_E_NOSYS || rc == -T_E_OPNOTSUPP) ? -T_E_IO : rc;
 }

@@ -24,6 +24,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/loom.h>
+#include <thylacine/loom_service_wire.h>   // ARCH 21.12: the async walk's slot shortage
 #include <thylacine/page.h>       // pa_to_kva / page_to_pa (the buffer direct map)
 #include <thylacine/proc.h>       // 8c-3 (#89): struct Proc + debug_stop_req (handoff skip)
 #include <thylacine/rendez.h>
@@ -4470,6 +4471,152 @@ void test_9p_client_full_pool_sync_op_gets_a_tag(void) {
     TEST_EXPECT_EQ(held, (u64)TP_POOL, "control: the burst left the share full of ownerless Rclunks");
     TEST_EXPECT_EQ((u64)(s64)wrc, 0ull,
         "a sync walk on a full share gets a tag from the waiting replies -- not -EIO");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// =============================================================================
+// ARCH 21.12: the fid table. The root plus P9_SESSION_MAX_FIDS - 1 walks fill
+// it with bound fids. The mq transport stages every Rclunk unread, as a server's
+// replies wait in s2c while no thread waits on the session.
+// =============================================================================
+
+static u32 full_fid_fill(void) {
+    const u8 nm[] = {'f'};
+    struct p9_qid q;
+    u32 walked = 0;
+    for (u32 i = 1; i < P9_SESSION_MAX_FIDS; i++)
+        if (p9_client_walk_one(&g_client, 0, i, nm, sizeof(nm), &q) == 0) walked++;
+    return walked;
+}
+
+static int full_fid_up(void) {
+    if (p9_mq_loopback_init(&g_mq, canonical_responder, NULL) != 0) return -1;
+    if (p9_client_init(&g_client, /*root_fid=*/0, /*msize=*/8192,
+                       p9_mq_loopback_ops_for(&g_mq), g_recv_buf, sizeof(g_recv_buf)) != 0) {
+        p9_mq_loopback_destroy(&g_mq);
+        return -1;
+    }
+    const u8 uname[] = {'r','o','o','t'};
+    const u8 aname[] = {'/'};
+    return p9_client_handshake(&g_client, uname, sizeof(uname), aname, sizeof(aname), 0) == 0 ? 0 : 1;
+}
+
+static void full_fid_down(int up) {
+    if (up < 0) return;
+    p9_client_destroy(&g_client);
+    p9_mq_loopback_destroy(&g_mq);
+}
+
+// The measured wedge: a process's closes leave their slots reserved with the
+// Rclunks unread, and nothing waits on the session. A walk that then finds the
+// table full must read them and get a slot. As built it failed -EIO at once,
+// reading nothing, and so did every walk after it.
+void test_9p_client_full_fid_walk_reads_owed_clunks(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    const u32 K = 8;
+    u32 clunked = 0;
+    for (u32 i = 1; walked == P9_SESSION_MAX_FIDS - 1 && i <= K; i++)
+        if (p9_client_clunk_async(&g_client, i) == 0) clunked++;
+    enum p9_slot_room before = up == 0 ? p9_session_slot_room(&g_client.session) : P9_SLOT_FREE;
+    u64 reserved = up == 0 ? (u64)p9_session_n_reserved_slots(&g_client.session) : 0;
+    const u8 nm[] = {'f'};
+    struct p9_qid q;
+    int wrc = clunked == K
+                ? p9_client_walk_one(&g_client, 0, P9_SESSION_MAX_FIDS, nm, sizeof(nm), &q)
+                : 0x7fffffff;
+    bool live = up == 0 && !g_client.dead;
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)walked, (u64)(P9_SESSION_MAX_FIDS - 1), "the table filled with bound fids");
+    TEST_EXPECT_EQ((u64)clunked, (u64)K, "the async clunks all sent");
+    TEST_EXPECT_EQ((u64)before, (u64)P9_SLOT_OWED,
+        "control: the table is full and the clunks' slots are reserved");
+    TEST_EXPECT_EQ(reserved, (u64)K, "control: K Rclunks owed, none read");
+    TEST_EXPECT_EQ((u64)(s64)wrc, 0ull,
+        "a walk on a full table reads the owed Rclunks and gets a slot -- not -EIO");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// Every slot bound: no reply would free one, so the walk fails -ENFILE at once
+// and sends nothing. One sync close later the same walk gets its slot.
+void test_9p_client_full_fid_table_is_enfile(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    bool full = walked == P9_SESSION_MAX_FIDS - 1;
+    enum p9_slot_room before = full ? p9_session_slot_room(&g_client.session) : P9_SLOT_FREE;
+    const u8 nm[] = {'f'};
+    struct p9_qid q;
+    int erc = full ? p9_client_walk_one(&g_client, 0, P9_SESSION_MAX_FIDS, nm, sizeof(nm), &q)
+                   : 0x7fffffff;
+    u64 inflight = full ? (u64)p9_session_inflight(&g_client.session) : 1;
+    int crc = full ? p9_client_clunk(&g_client, 1) : 0x7fffffff;
+    int wrc = crc == 0 ? p9_client_walk_one(&g_client, 0, P9_SESSION_MAX_FIDS, nm, sizeof(nm), &q)
+                       : 0x7fffffff;
+    bool live = up == 0 && !g_client.dead;
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)walked, (u64)(P9_SESSION_MAX_FIDS - 1), "the table filled with bound fids");
+    TEST_EXPECT_EQ((u64)before, (u64)P9_SLOT_FULL, "control: every slot bound, none reserved");
+    TEST_EXPECT_EQ((u64)(s64)erc, (u64)(s64)-P9_E_NFILE, "a walk on a table of bound fids is -ENFILE");
+    TEST_EXPECT_EQ(inflight, 0ull, "the refused walk sent nothing");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "a sync close");
+    TEST_EXPECT_EQ((u64)(s64)wrc, 0ull, "after the close the same walk gets a slot");
+    TEST_ASSERT(live, "the session lives");
+}
+
+static int g_full_fid_async_status;
+static void full_fid_async_done(struct p9_rpc *rpc, int status, struct p9_dispatch_result *dr) {
+    (void)rpc;
+    (void)dr;
+    g_full_fid_async_status = status;
+}
+
+// A Loom walk cannot wait for a slot: -ENFILE with every slot bound, the
+// retryable -EAGAIN while a reply owed would free one (the wire marks it a
+// local refusal, so the Loom driver retries). Nothing is built either way.
+void test_9p_client_full_fid_async_walk_refusals(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    bool full = walked == P9_SESSION_MAX_FIDS - 1;
+    struct loom_service_wire w;
+    for (size_t i = 0; i < sizeof(w); i++) ((u8 *)&w)[i] = 0;
+    w.kind = P9_TWALK;
+    w.fid = 0;
+    w.new_fid = P9_SESSION_MAX_FIDS;
+    w.component_len = 1;
+    w.component[0] = 'f';
+    struct p9_rpc rpc;
+    for (size_t i = 0; i < sizeof(rpc); i++) ((u8 *)&rpc)[i] = 0;
+    rpc.on_complete = full_fid_async_done;
+
+    g_full_fid_async_status = 0x7fffffff;
+    int nrc = full ? loom_private_wire_submit(&g_client, &rpc, &w) : 0x7fffffff;
+    int nst = g_full_fid_async_status;
+    bool nbuilt = w.built;
+    int crc = full ? p9_client_clunk_async(&g_client, 1) : 0x7fffffff;
+    enum p9_slot_room owed = crc == 0 ? p9_session_slot_room(&g_client.session) : P9_SLOT_FREE;
+    g_full_fid_async_status = 0x7fffffff;
+    int arc = crc == 0 ? loom_private_wire_submit(&g_client, &rpc, &w) : 0x7fffffff;
+    int ast = g_full_fid_async_status;
+    bool again = w.local_again;
+    u64 inflight = crc == 0 ? (u64)p9_session_inflight(&g_client.session) : 0;
+    bool live = up == 0 && !g_client.dead;
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)walked, (u64)(P9_SESSION_MAX_FIDS - 1), "the table filled with bound fids");
+    TEST_EXPECT_EQ((u64)(s64)nrc, (u64)(s64)-P9_E_NFILE, "an async walk on a table of bound fids: -ENFILE");
+    TEST_EXPECT_EQ((u64)(s64)nst, (u64)(s64)-P9_E_NFILE, "its completion carries -ENFILE");
+    TEST_ASSERT(!nbuilt, "nothing was built");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "an async close: its Rclunk staged unread");
+    TEST_EXPECT_EQ((u64)owed, (u64)P9_SLOT_OWED, "control: a slot reserved for an owed reply");
+    TEST_EXPECT_EQ((u64)(s64)arc, (u64)(s64)-P9_E_AGAIN, "an async walk while a reply is owed: -EAGAIN");
+    TEST_EXPECT_EQ((u64)(s64)ast, (u64)(s64)-P9_E_AGAIN, "its completion carries -EAGAIN");
+    TEST_ASSERT(again, "the wire marks it a local refusal (retryable)");
+    TEST_EXPECT_EQ(inflight, 1ull, "only the clunk is in flight");
     TEST_ASSERT(live, "the session lives");
 }
 

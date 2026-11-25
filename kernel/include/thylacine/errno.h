@@ -309,6 +309,12 @@
 // keeps working.
 // ---------------------------------------------------------------------------
 
+// Too many files open in system -- a 9P session's fid table holds only bound
+// fids, so a walk naming a new fid finds no slot and no reply owed would free
+// one (ARCH 21.12). The table is shared by every Proc on the session.
+// POSIX: ENFILE.
+#define T_E_NFILE      23
+
 // Too many open files -- the per-Proc socket table (VIV_SOCK_MAX) is full, no
 // handle slot at or above a SYS_HANDLE_DUP_LOWEST floor is free (B-3b), or
 // SYS_ACCOUNT's CHILD has no slot for its new handle.
@@ -424,6 +430,7 @@ _Static_assert(T_E_INTR      == 4,   "T_E_INTR ABI pin (POSIX EINTR)");
 _Static_assert(T_E_OPNOTSUPP == 95,  "T_E_OPNOTSUPP ABI pin (POSIX EOPNOTSUPP)");
 // The V-5 socket family. Values read from musl's generic bits/errno.h, which
 // is what a Linux guest's libc compares against.
+_Static_assert(T_E_NFILE          == 23,  "T_E_NFILE ABI pin (POSIX ENFILE)");
 _Static_assert(T_E_MFILE          == 24,  "T_E_MFILE ABI pin (POSIX EMFILE)");
 _Static_assert(T_E_NOTTY          == 25,  "T_E_NOTTY ABI pin (POSIX ENOTTY)");
 _Static_assert(T_E_NOSPC          == 28,  "T_E_NOSPC ABI pin (POSIX ENOSPC)");

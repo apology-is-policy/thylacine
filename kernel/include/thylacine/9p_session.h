@@ -696,6 +696,11 @@ size_t p9_session_inflight(const struct p9_session *s);  // outstanding count
 // growing the table if every entry is held. A grown chunk stays, so this
 // may allocate; a failed allocation reads as no free tag.
 bool   p9_session_has_free_tag(struct p9_session *s);
+// Whether a walk naming a new fid would get a slot now (ARCH 21.12): FREE; OWED,
+// none free but some slot reserved for a request on the wire, whose reply frees
+// or binds it; FULL, every slot bound.
+enum p9_slot_room { P9_SLOT_FREE, P9_SLOT_OWED, P9_SLOT_FULL };
+enum p9_slot_room p9_session_slot_room(const struct p9_session *s);
 // Allocate the chunks `tags` tags need now and cap the table there, for an owner that
 // pays for its memory up front and may not allocate later. Before the session is in
 // use, no lock held. 0, or -1 if an allocation failed; destroy frees what it got.

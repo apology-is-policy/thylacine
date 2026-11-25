@@ -916,6 +916,9 @@ void p9_client_mark_devgone(struct p9_client *c);
                               // Tclunk could not be sent on a live session (its fid
                               // is still bound; FID-LIFECYCLE section 9). Nothing
                               // reached the server; the session is intact.
+#define P9_E_NFILE   23       // ENFILE (== T_E_NFILE): a walk naming a new fid found
+                              // the session's fid table full of bound fids, with no
+                              // reply owed that would free a slot (ARCH 21.12).
 #define P9_E_INTR     4       // EINTR (== T_E_INTR); item 11 caught-note unwind of a
                               // blocked client read/wait -- the thread LIVES, the note
                               // delivers at its EL0-return tail (11b-9p, ARCH 8.8.3)

@@ -86,6 +86,7 @@ mirrors:
   - "tools/interactive/ls-jsc.exp (EXTINCTION: only — the JIT write thunk's out-of-bounds legs)"
   - "tools/interactive/ls-libs.exp (EXTINCTION: only — the browser library tests' gate)"
   - "tools/interactive/ls-descriptors.exp (EXTINCTION: only — the native descriptor witnesses' gate)"
+  - "tools/interactive/ls-fid-table.exp (EXTINCTION: only — the 9P fid table's ENFILE and recovery witness)"
   - "tools/interactive/flood-174.exp"
   - "tools/interactive/freeze-172.exp"
   - "tools/interactive/ls-gfx-font.exp"

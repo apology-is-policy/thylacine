@@ -187,6 +187,11 @@ pub enum Error {
     /// `T_E_NAMETOOLONG` = 36 (POSIX `ENAMETOOLONG`).
     NameTooLong,
 
+    /// A 9P session's fid table holds only bound fids, so an open or a walk
+    /// could not take one (ARCH 21.12); the table is shared by every Proc on
+    /// the session. Maps `T_E_NFILE` = 23 (POSIX `ENFILE`).
+    TooManyFilesInSystem,
+
     /// Target is a directory where a non-directory was required (e.g.
     /// `unlink` of a directory -- use `remove_dir`). POSIX `EISDIR` = 21.
     ///
@@ -274,6 +279,7 @@ impl Error {
             Error::FileTooLarge     => 27,
             Error::ReadOnlyFilesystem => 30,
             Error::NameTooLong      => 36,
+            Error::TooManyFilesInSystem => 23,
             Error::Other(e)         => e,
             // Library-only variants have no POSIX errno mapping.
             Error::UnexpectedEof    => 0,
@@ -368,6 +374,7 @@ impl From<i32> for Error {
             27  => Error::FileTooLarge,
             30  => Error::ReadOnlyFilesystem,
             36  => Error::NameTooLong,
+            23  => Error::TooManyFilesInSystem,
             n   => Error::Other(n),
         }
     }
@@ -407,6 +414,7 @@ impl fmt::Display for Error {
             Error::FileTooLarge     => "file too large",
             Error::ReadOnlyFilesystem => "read-only file system",
             Error::NameTooLong      => "file name too long",
+            Error::TooManyFilesInSystem => "too many files open in system",
             Error::Other(_)         => "kernel error",
             Error::UnexpectedEof    => "unexpected end of file",
             Error::WriteZero        => "writer made no progress",

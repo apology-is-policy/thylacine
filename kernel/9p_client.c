@@ -1122,6 +1122,47 @@ static int client_await_tag_locked(struct p9_client *c) {
     return client_drain_until_free_tag(c, &token) == 0 ? 0 : -P9_E_IO;
 }
 
+// ARCH 21.12: a sync walk naming a new fid that finds the fid table full waits
+// while some slot is reserved -- that request's reply, read here or by the
+// elected reader, frees the slot or binds its fid -- reading a reply itself
+// when no reader is elected or parking until the reader makes progress, as the
+// tag wait does. Closes leave their slots reserved and nobody waits on them,
+// so a walk refused without reading could find the table full forever. With
+// every slot bound only a close frees one: -P9_E_NFILE at once. Killable, and a
+// stop parks it holding nothing. Returns 0 (a slot is free), -P9_E_NFILE, or
+// -P9_E_IO (the session died or the caller is dying; nothing built, nothing
+// sent). c->lock HELD.
+static int client_await_slot_locked(struct p9_client *c) {
+    struct p9_rpc token;
+    bool zeroed = false;
+    struct Thread *self = current_thread();
+    for (;;) {
+        if (c->dead) return -P9_E_IO;
+        enum p9_slot_room room = p9_session_slot_room(&c->session);
+        if (room == P9_SLOT_FREE) return 0;
+        if (room == P9_SLOT_FULL) return -P9_E_NFILE;
+        if (client_self_dying()) return -P9_E_IO;
+        if (!zeroed) {
+            for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
+            zeroed = true;
+        }
+        if (client_stop_pending(self)) { (void)client_debug_stop_park(c, &token); continue; }
+        client_pump_or_park_locked(c, &token);
+    }
+}
+
+// A walk naming a new fid needs a tag and a slot under one lock hold. Either
+// wait may drop the lock, so the tag is asked again after the slot's wait.
+static int client_await_walk_locked(struct p9_client *c) {
+    for (;;) {
+        int e = client_await_tag_locked(c);
+        if (e != 0) return e;
+        e = client_await_slot_locked(c);
+        if (e != 0) return e;
+        if (p9_session_has_free_tag(&c->session)) return 0;
+    }
+}
+
 // flush(5) for a Thread that LIVES: a caught note interrupted my wait, but the
 // op is in flight on the server, so I may not walk away from its reply. Send a
 // Tflush and wait again for the first answer. An original reply is honoured and
@@ -1496,9 +1537,13 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
     // + marking it outstanding); a >0 return is a well-formed frame.
     int built = build(&c->session, c->out_buf, c->out_buf_cap, build_ctx);
     if (built <= 0) {
+        // A walk with no free fid slot is a shortage too (ARCH 21.12): the
+        // retryable -P9_E_AGAIN while a reply owed will free one, -P9_E_NFILE
+        // with every slot bound. Nothing was built.
+        int e = (built == -P9_E_AGAIN || built == -P9_E_NFILE) ? built : -P9_E_IO;
         client_unlock(c);
-        rpc->on_complete(rpc, -P9_E_IO, NULL);
-        return -P9_E_IO;
+        rpc->on_complete(rpc, e, NULL);
+        return e;
     }
     u32 size; u8 type; u16 tag;
     if (p9_peek_header(c->out_buf, (size_t)built, &size, &type, &tag) < 0 ||
@@ -2098,7 +2143,7 @@ int p9_client_walk(struct p9_client *c,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_walk_locked(c);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_walk(&c->session, c->out_buf,
                                     c->out_buf_cap,
@@ -2150,7 +2195,7 @@ int p9_client_walkgetattr(struct p9_client *c,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = new_fid != P9_NOFID ? client_await_walk_locked(c) : client_await_tag_locked(c);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_walkgetattr(&c->session, c->out_buf,
                                           c->out_buf_cap,

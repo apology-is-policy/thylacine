@@ -1653,6 +1653,15 @@ bool p9_session_has_free_tag(struct p9_session *s) {
     return alloc_tag(s, false) >= 0;
 }
 
+// The client asks before a walk that names a new fid, so the walk waits while a
+// reply is owed and fails ENFILE when only bound fids fill the table (ARCH
+// 21.12). A dead or foreign session reads FULL; the client checks c->dead first.
+enum p9_slot_room p9_session_slot_room(const struct p9_session *s) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return P9_SLOT_FULL;
+    if (slot_available(s)) return P9_SLOT_FREE;
+    return s->n_reserved_slots > 0 ? P9_SLOT_OWED : P9_SLOT_FULL;
+}
+
 int p9_session_reserve_tags(struct p9_session *s, u32 tags) {
     if (!s || s->magic != P9_SESSION_MAGIC || !tags || tags > P9_TAG_LIMIT) return -1;
     while (s->n_chunks * P9_TAG_CHUNK < tags)
