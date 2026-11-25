@@ -22,6 +22,60 @@ needed the operator.
 
 
 ---
+## 2026-11-24/25 (corona, 23:33Z-00:14Z): round 14 finds the close's own rejoin re-split; the close counts yielding macros
+
+Round 14 (Opus 5.5 xhigh, same family, briefed to re-derive) came back DIRTY:
+eight P3s, no P0-P2 (work/nov03-mm1/mfl-audit-r14.txt). Three were regressions
+of the round 13 close I had just landed (e2ab86f8e): the variadic rejoin
+trusted the tail's own macro, but an enclosing macro may hand the expanded
+tail to a call that splits it again, so `*g = o` after the comma read as a
+declarator (R14VR1-4); an enum body an object-like macro heads emptied the
+array set (R14EH1, a false red); and an attribute in a declarator group still
+dropped a tracked parameter (R14AG1-2, the rest of round 13's P3-1). The
+worst of the others was older than round 13 and listed in the docs as a
+harmless false red: a declarator in a macro argument bound past its scope
+WITH its array dims, so `volatile u32 *g[2]` in a callback parameter hid
+every later `g[0]` of a same-named file-scope pointer to the end of the file
+(R14MD1-4). The list called it fail-safe; it was a mask. My self-audit beside
+the round (mfl-self-r14.txt) reasoned about F's arms and found none of the
+eight -- it stayed inside the code I had changed, and the eight live in the
+readers around it.
+
+All 40 of the reviewer's shapes reproduced before any fix (r8/wit/repro14.out;
+KI2 dropped: clang cannot parse it). The close (patch15a-f): the rejoin asks
+every enclosing function-like macro, in every one of its definitions
+(WHOLE_PARAMS); a widened declarator binds with no dims; object-like macros
+holding a parenthesis and unknown words in a declarator group answer unsure,
+attributes are stepped over; plain-read bodies get the #include test; the enum
+skip compares the head's keyword; and a call of a macro whose value is its
+argument (`*ADD(g, 1)`, `PICK(g)[0]`) now counts, reported where clang begins
+it -- the reviewer asked whether the catch-all gap entry hid a cheaper idiom,
+and it did.
+
+Three wrong turns, each caught by a probe rather than by reading. My first
+rejoin fix split every nested tail; S15vn, a macro that puts its argument back
+as written, went red -- hence the per-definition question. My first yielding
+walk began only at the call's first argument and missed `PICK(a, b, p)[0]`.
+And the mutant run (r8/wit/disc15.out) left one survivor, D2: its shape bound
+`*g` either way, because an unknown word before `*` answers unsure, which also
+binds a pointer to volatile. Own and unsure differ only for a plain
+parameter's hiding and an array's dims, so the witness is a plain parameter
+behind `noinline *getcb(..)` (S15ag8). Checking afterwards that every kill
+shape is also a case found R14MD3 -- B4's only killer -- never added to the
+cases: the probe-level kill would not have survived into the battery. That
+check belongs in disc's script, not in my memory of it.
+
+Verified on f14332d2: the real self-test 997 cases as expected, 248 through
+clang (130 s wall, 47 s user, 26 s system); whole-tree F 0 errors over 271
+units, 73 accesses and 30 declaration nodes (104 s wall, 102 s user); the text
+legs 0 lines different from e11b4c291's checker (118 s wall, 107 s user).
+Another agent's java ran at 277% CPU and the load average at 43 when the run
+began. Landed 4104bfb35 ("WIP, mmio-forms round 14 close: re-splitting macros,
+yielding calls") (corona/mmio-forms-leg, WIP; bundle okay). Its message
+corrects e2ab86f8e's tally of the stopped battery (31 killed, not 29) and says
+disc14's first run was on a draft. Round 15 is running (Opus 5.5 xhigh, same
+family, briefed to re-derive), focused on the six new mechanisms.
+
 ## 2026-11-24 (corona, 20:36Z-22:58Z): the round 13 close lands; six mutants find readers no case reached
 
 Resumed from the self-compaction with the close built in scratch and two runs
