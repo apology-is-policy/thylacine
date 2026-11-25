@@ -22,6 +22,55 @@ needed the operator.
 
 
 ---
+## 2026-11-25 03:02Z to (running): Stratum OPEN-BUGS (s), (t), (u), (v), in WIP
+
+Private worktree `stratum-private/stuv-work`, branch `stuv` off main
+`61787a9`; WIP `4501a62`, `d64f97f`, `5e39d4e` (bundle `iw/stuv-wip.bundle`).
+
+**A wrong turn first.** I made the clone with `cp -c -R ah-work`, but
+`ah-work` is a git worktree: the copy's `.git` file pointed at ah-work's
+gitdir, so `git checkout -b stuv` in the copy moved ah-work's HEAD and
+rewrote its index (the same commit, so no file changed). Caught at once by
+`git rev-parse --git-dir`; ah-work put back on `land-ah`, the copy removed
+and `git -C tidy worktree add` used.
+
+**(v)** `stm_fs_format` resized the file and wiped its labels before
+anything checked the bootstrap pool or the data area, so a `--force`
+format with a bootstrap the size could not hold destroyed the old pool
+and made none. `stm_alloc_check_geometry` (alloc.h, no I/O) composes the
+labels' rule, the bootstrap rule (now the pure `stm_bootstrap_size_for`)
+and one data block; the create, the format (before its resize and again
+before its wipe) and mkfs ask it. Measured both ways: each of five
+sabotages red at its own legs; with every check removed the volume smoke
+shows the original bug (the volume changed, the remount fails). A
+control I did not expect to need: a format leaving exactly one data block
+works and mounts.
+
+**(t)** `stm_pool_open` now admits a FAULTED slot whose device is gone,
+and the open counts it an unknown vote. The sabotage that drops the vote
+shows why it matters: after a rejoin the roster device 0 still carries
+says FAULTED, and with that device gone the open mounted gen 3, past an
+acknowledged gen 5, and its claim overwrote device 1's gen 4. Found on
+the way: `stm_sync_remove_device` called a device with no attached
+allocator "trivially drained", so a gone device (or a present one whose
+allocator the caller did not attach) would be removed with its replicas
+stripped unseen; it now refuses STM_EBUSY when the roots object records
+a tree for it.
+
+**(u)** `stm_sync_info.read_only`; a read-write mount whose claim met a
+medium refusing writes now refuses STM_EROFS instead of serving a
+read-write fs whose every write fails. New testing hook
+`stm_bdev_inject_writes_read_only`.
+
+**New, enqueued (OPEN-BUGS (an), P2):** a pool whose device dies while
+ONLINE cannot be opened at all, read-only included: the open refuses the
+missing ONLINE slot, and presenting it FAULTED changes the roster hash.
+That is the ordinary disk-loss case; it needs a vote.
+
+Main's CI on `61787a9` equals the base run (the same failed tests, the
+same leak totals). Still to come: (s), one holotype round over the
+batch, the gate, CI, the land.
+
 ## 2026-11-24 16:51Z to 2026-11-25 02:57Z: Stratum OPEN-BUGS (ah), the multi-device open reads each device's auth_gen ring slot, landed (`61787a9`)
 
 **Why now.** (r) closed the rollback and paid with liveness: a
