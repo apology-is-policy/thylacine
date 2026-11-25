@@ -22,6 +22,54 @@ needed the operator.
 
 
 ---
+## 2026-11-25 (corona, 09:09Z-09:53Z): round 18 triaged; building its close found four more, two of them in my own patches
+
+Every round 18 claim reproduces (r8/wit/repro18.sh, 68 shapes appended as
+R18*, 66.0 s wall). dq on cmf_r17a shows VR1 and VR2 are clang-green there, so
+P3-5 is a regression, and HP5 is red there, so it is older. On the reviewer's
+mutants, J3, MB1, MBE and MB10 each turn on their shape, and MBO turns FW1 red.
+Triage: work/nov03-mm1/mfl-triage-r18.txt.
+
+The self-audit beside it (r8/s21) found:
+- S21-1, a mask in old and new alike. A group lands where a macro's call
+  stands when the body begins with the parameter it is passed in, or with the
+  group: `ID(TWO M(({..})))` with `#define M(x) x`, and `ID(TWO CHK(o))`. A
+  floor that answered "declares" at a body's start would have kept it.
+- S21-2, a false red. A group handed whole into a call's parentheses keeps
+  them.
+- S21-5, a mask the round 17 close made. `TWO E2()` forms no call at the top
+  level, but inside another macro's argument the rescan calls TWO: the
+  DEFER/EXPAND idiom.
+
+Wrong turns, both caught before landing:
+- My first patch19f/19g asked macro_arg_spans() inside call_former(). That
+  reads VARIADIC, so VARIADIC was computed from the previous file's VARIADIC:
+  the P3-1 class I was fixing. An AST census of every global each refresh
+  function reads caught it, and a raw preprocessor split replaced the call.
+  That census is now r8/wit19/order19.py. It fails on cmf_r18a with P3-1 and
+  S21-3 at both levels (6 violations) and passes on r19_g.
+- The same patch could recurse forever through two openers that end in each
+  other's calls (S21-6).
+- S21-4's first diagnosis was wrong. Making unseen_word() ask TYPEDEF_NAMES
+  turned OP3's tail whole, yet OP3 stayed red, and so does a plain
+  `#define DECLU(...) u32 __VA_ARGS__`. The real cause is that a type a body
+  supplies is invisible at the use. patch19k was dropped because it changes no
+  verdict in valid C, and the false-positive list will be reworded.
+
+Built so far (r8/wit19; durable copy work/nov03-mm1/r19-scratch):
+- 19a: sets refreshed in order.
+- 19b: a macro naming `for` counts only when its group holds a top-level `;`.
+- 19c: every file yield is evaluated.
+- 19d: a header's definition answers only after an #undef.
+- 19e: begin_at() starts in the holder's frame.
+- 19f: ends_former(), which fixes OP1.
+- 19g: landing(), receiver() and group_params().
+
+With these, every round 18 and S21 shape is clang-green, and the self-test of
+19a-g plus the 34 new cases passes: 1219 cases, 294 through clang, RC 0
+(174.2 s). Not yet done: the S21-5 and S21-6 fixes, mutants, the sweep, tree
+F, the docs and the commit.
+
 ## 2026-11-25 (corona, 06:45Z-09:05Z): round 18 returns DIRTY; my argued-equivalent mutant was not equivalent
 
 Round 18 (Opus 5.5 xhigh, work/nov03-mm1/mfl-audit-r18.txt, MODEL start ==
