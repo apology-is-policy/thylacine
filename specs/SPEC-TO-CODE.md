@@ -2009,6 +2009,38 @@ TLC 2026-10-07, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
 (`FlushAlwaysFits`), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
 (the async share).
 
+## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first)
+
+Written before the code for `dec-2026-11-25-fid-table` (ARCH 21.12, votes
+M50 + M52), because the defect is a liveness failure: one process filled a
+session's fid table, exited, and no walk got a slot again (its closes' slots
+stayed reserved, and nothing read their Rclunks). One session, slots counted
+(`9p_client.tla` owns fid identity, I-11; `tag_pool.tla` the tags). Three sync
+issuers (walk, hold at will, use, close without waiting), one Loom issuer (a
+slot only when free; no thread). Replies are read only while a reader is
+active. `Cap = 2`.
+
+| Spec action | Implementation site |
+|---|---|
+| `Take(s)` | `p9_session_send_walk` / `_walkgetattr`'s `slot_reserve`, behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` (FT-2) |
+| `Refuse(s)` | the slot wait's ENFILE with no slot reserved (FT-2); `BUGGY_REFUSE_AT_ONCE` = the as-built `return -1` -> `-P9_E_IO` |
+| `Waiting(s)` (a reader) | the slot wait's `client_pump_or_park_locked` (FT-2) |
+| `ReplyWalk(s)` | `slot_bind` / `clear_outstanding` -> `slot_release` |
+| `Close(s)` / `ReadClunk(s)` | `p9_client_clunk_nowait` / `_async` / the ownerless Rclunk arm of `demux_frame_locked` |
+| `Use(s)` | any sync op on a bound fid (its thread waits, so reads) |
+| `ASubmit(a)` / `AReadWalk(a)` | the Loom walk's build, `EAGAIN` with no free slot (FT-2) / the async arm of the demux |
+
+| Cfg | Verdict | States |
+|---|---|---|
+| `fid_table.cfg` | clean: TypeOK, SlotsFit; WalkProgress | 1164 distinct |
+| `fid_table_buggy_refuse_at_once.cfg` | WalkProgress violated (the as-built kernel: EIO whenever full, nothing read) | 1212 distinct |
+| `fid_table_buggy_wait_no_read.cfg` | WalkProgress violated (a waiter that does not read waits on replies nobody reads) | 1164 distinct |
+
+TLC 2026-11-25, `-workers 1 -lncheck final`. Checker: `specs/check-fid-table.sh`
+(verdicts by name, counts pinned; negative control: a wrong clean pin and the
+clean cfg listed as buggy each fail it). Regressions: the kernel tests
+`9p_client.full_fid_*` and a device witness red on the as-built kernel (FT-2).
+
 ## net_poll.tla — net-6b (the dev9p.poll readiness bridge); rewritten for #98 (the SAMPLE/ARM split, 2026-09-28; spec-first re-enabled, model-first)
 
 Status: **the split was modeled first (NP-2, 2026-09-28) and landed in two

@@ -102,6 +102,7 @@ Section §25.4 enumerates the audit-trigger surfaces. Every change to a file or 
 | 9P session | Fid table is per-connection; fids don't leak between connections | Per-session fid table | `9p_client.tla` |
 | 9P session | Per-session tag uniqueness | Per-session tag pool with monotonic generation | `9p_client.tla` |
 | 9P tag pool | A sync op waiting for a tag gets one; a Tflush always finds one | An op share with flush headroom, an async share within it, the reader applying every reply (§21.11) | `tag_pool.tla` |
+| 9P fid table | A walk waiting for a fid slot gets one or fails `ENFILE` with every slot bound | The walk waits while a slot is reserved and reads replies while it waits (§21.12) | `fid_table.tla` |
 | Scheduler | Every runnable thread eventually runs | EEVDF deadline computation | `scheduler.tla` |
 | Wakeup | No wakeup lost between wait-condition check and sleep | Wait/wake state machine | `scheduler.tla`, `poll.tla`, `cons_poll.tla`, `tsleep.tla`, `death_wake.tla` (torpor leg prose-validated) |
 | Memory | W^X on every page | Page table entry mutual exclusion | runtime + `_Static_assert` on PTE bits |

@@ -33,7 +33,7 @@ convention is the whole mapping; a module whose note is named otherwise
 reads as missing, which is the intended pressure.
 
 <!-- generated:begin -->
-**55 dossiered · 2 missing · 57 modules.**
+**56 dossiered · 2 missing · 58 modules.**
 
 | module | spec note | state |
 |---|---|---|
@@ -50,6 +50,7 @@ reads as missing, which is the intended pressure.
 | death_wake.tla | [[spec-death-wake]] | dossiered |
 | debug_step.tla | [[spec-debug-step]] | dossiered |
 | debug_stop.tla | [[spec-debug-stop]] | dossiered |
+| fid_table.tla | [[spec-fid-table]] | dossiered |
 | fs_cache.tla | [[spec-fs-cache]] | dossiered |
 | handle_slots.tla | `spec-handle-slots` | **missing** |
 | handles.tla | [[spec-handles]] | dossiered |
