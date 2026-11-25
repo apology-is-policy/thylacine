@@ -39,9 +39,10 @@ static int loom_private_wire_build(struct p9_session *s,u8 *out,size_t cap,void 
         for(u16 i=0;i<n;++i)if(!w->component[i] || w->component[i]=='/')return -T_E_INVAL;
         const u8 *name=w->component;size_t len=n;names=n?1:0;
         new_fid=w->new_fid;
-        // An async walk cannot wait for a fid slot (ARCH 21.12).
+        // An async walk cannot wait for a fid slot here (ARCH 21.12): READY
+        // holds a queued walk back while one is owed, so IO reads the reply.
         switch(p9_session_slot_room(s)) {
-        case P9_SLOT_OWED:return -P9_E_AGAIN;
+        case P9_SLOT_OWED:case P9_SLOT_STAGED:return -P9_E_AGAIN;
         case P9_SLOT_FULL:return -P9_E_NFILE;
         case P9_SLOT_FREE:break;
         }

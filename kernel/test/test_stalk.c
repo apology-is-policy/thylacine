@@ -290,6 +290,7 @@ static int g_fix_walkattrs_calls;
 // set: a dead session's Twalk. Set from a readlink hook, cleared by the test.
 static bool g_fix_walk0_fail;
 static u64  g_fix_walk0_fail_qid;   // the same for the clone of this source only
+static int  g_fix_walk0_fail_rc;    // the reason those clones record (0: none)
 
 static u32  g_fix_intr_walks;
 static bool g_fix_walk_intr;
@@ -334,6 +335,7 @@ static struct Walkqid *fix_walk(struct Spoor *c, struct Spoor *nc,
     if (!c || nname < 0) return NULL;
     if (nname == 0 && (g_fix_walk0_fail ||
                        (g_fix_walk0_fail_qid && c->qid.path == g_fix_walk0_fail_qid))) {
+        if (g_fix_walk0_fail_rc) dev_walk_failed(g_fix_walk0_fail_rc);
         if (g_fix_err_marks) current_thread()->note_call_unwound = true;
         return NULL;
     }
@@ -1595,6 +1597,48 @@ void test_stalk_cross_mount(void) {
     spoor_clunk(src);
     spoor_clunk(mp);
     spoor_unref(root);
+}
+
+// A crossing's clone binds a fresh fid, so it meets every refusal a walk does,
+// and the reason the Dev records (a full fid table's ENFILE, ARCH 21.12) is the
+// walk's answer: at the tip's cross, at the final quarry's cross, and for a
+// zero-component quarry. It read EIO at all three.
+void test_stalk_cross_mount_reason(void) {
+    struct Proc p;
+    struct Spoor *root = cross_setup(&p);
+    TEST_ASSERT(root != NULL && p.territory != NULL, "cross_setup");
+    struct Spoor *src = stalk(&p, root, "a", 1, STALK_WALK, 0);
+    struct Spoor *mp  = stalk(&p, root, "loop", 4, STALK_MOUNT, 0);
+    int mrc = (src && mp) ? mount(p.territory, src, mp, 0) : -1;
+    int e1 = 0, e2 = 0, e3 = 0, e4 = 0;
+    g_fix_walk0_fail_qid = 1;                  // the source "a" (qid 1) will not clone
+    g_fix_walk0_fail_rc  = -T_E_NFILE;
+    struct Spoor *q1 = mrc == 0 ? stalk_err(&p, root, "loop/b", 6, STALK_OPEN, 0, &e1) : NULL;
+    struct Spoor *q2 = mrc == 0 ? stalk_err(&p, root, "loop", 4, STALK_OPEN, 0, &e2) : NULL;
+    struct Spoor *q3 = src ? stalk_err(&p, src, ".", 1, STALK_OPEN, 0, &e3) : NULL;
+    g_fix_walk0_fail_rc  = 0;
+    struct Spoor *q4 = mrc == 0 ? stalk_err(&p, root, "loop", 4, STALK_OPEN, 0, &e4) : NULL;
+    g_fix_walk0_fail_qid = 0;
+    struct Spoor *q5 = mrc == 0 ? stalk(&p, root, "loop/b", 6, STALK_OPEN, 0) : NULL;
+    u64 crossed = q5 ? (u64)q5->qid.path : (u64)-1;
+    bool refused = !q1 && !q2 && !q3 && !q4;
+    if (q1) spoor_clunk(q1);
+    if (q2) spoor_clunk(q2);
+    if (q3) spoor_clunk(q3);
+    if (q4) spoor_clunk(q4);
+    if (q5) spoor_clunk(q5);
+    territory_unref(p.territory);
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    spoor_unref(root);
+
+    TEST_EXPECT_EQ(mrc, 0, "mount a onto loop");
+    TEST_ASSERT(refused, "a source that will not clone is not crossed");
+    TEST_EXPECT_EQ(e1, T_E_NFILE, "the tip's cross answers the Dev's reason: ENFILE, not EIO");
+    TEST_EXPECT_EQ(e2, T_E_NFILE, "so does the final quarry's cross");
+    TEST_EXPECT_EQ(e3, T_E_NFILE, "so does a zero-component quarry's clone");
+    TEST_EXPECT_EQ(e4, T_E_IO, "control: a clone refused with no reason reads EIO");
+    TEST_EXPECT_EQ(crossed, (u64)2, "control: with the clone allowed, loop/b crosses to a/b");
 }
 
 void test_stalk_cross_mount_final_quarry(void) {

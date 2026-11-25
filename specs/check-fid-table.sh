@@ -21,12 +21,13 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="fid_table:1164"
+CLEAN="fid_table:1002"
 
 # temporal: cfg, the property that must be the one reported, expected distinct
 # states ("-" = do not pin)
-TEMPORAL="fid_table_buggy_refuse_at_once:WalkProgress:1212
-fid_table_buggy_wait_no_read:WalkProgress:1164"
+TEMPORAL="fid_table_buggy_refuse_at_once:WalkProgress:957
+fid_table_buggy_wait_no_read:WalkProgress:957
+fid_table_buggy_pump_staged:WalkProgress:1137"
 
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"

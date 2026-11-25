@@ -3251,7 +3251,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     // src's identity (dc/devno/qid), not src->dev, so it precedes the dev-check.
     {
         struct Spoor *crossed = NULL;
-        if (stalk_cross_mounts(p, src, &crossed, NULL) < 0)    { spoor_clunk(src); return -T_E_IO; }
+        int cw = T_E_IO;
+        if (stalk_cross_mounts(p, src, &crossed, NULL, &cw) < 0) { spoor_clunk(src); return -cw; }
         if (crossed) { spoor_clunk(src); src = crossed; }
     }
     // #80: split what was one flat reject, so a caller learns which end was at
@@ -3419,7 +3420,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     // installed handle's rights are derived from it.
     {
         struct Spoor *crossed = NULL;
-        if (stalk_cross_mounts(p, nc, &crossed, NULL) < 0)  { spoor_clunk(nc); return -T_E_IO; }
+        int cw = T_E_IO;
+        if (stalk_cross_mounts(p, nc, &crossed, NULL, &cw) < 0) { spoor_clunk(nc); return -cw; }
         if (crossed) { spoor_clunk(nc); nc = crossed; }
     }
 

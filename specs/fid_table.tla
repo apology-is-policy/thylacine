@@ -4,94 +4,111 @@
 (* slot or with ENFILE (ARCH 21.12, dec-2026-11-25-fid-table).             *)
 (*                                                                         *)
 (* One session with Cap fid slots. A slot is BOUND (a fid the server       *)
-(* holds) or RESERVED by a request on the wire that may leave a fid bound  *)
-(* when it ends: a walk naming a new fid, and a Tclunk until its Rclunk is *)
-(* read (FID-LIFECYCLE section 9). A close sends its Tclunk and does not   *)
-(* wait (FID-LIFECYCLE 3.1). Replies are read only by a thread waiting for *)
-(* its own (ARCH 21.10, the elected reader): a sync walk on the wire, a    *)
-(* sync op on a fid already bound ("using"), and -- the rule this model    *)
-(* exists for -- a walk waiting for a slot.                                *)
-(*                                                                         *)
-(* Issuers:                                                                *)
-(*   Sync  -- a thread that walks to a new fid, holds it as long as it     *)
-(*            likes (perhaps forever), may use it, and closes it.          *)
-(*   Async -- a Loom walk: it takes a slot only when one is free (else the *)
-(*            retryable EAGAIN, no step), and no thread waits on it.       *)
+(* holds) or RESERVED by a request that may leave a fid bound when it      *)
+(* ends: a walk naming a new fid, and a Tclunk until its Rclunk is read    *)
+(* (FID-LIFECYCLE section 9). The build reserves the slot before the push, *)
+(* so a reservation is STAGED (its frame off the wire: the sender stopped  *)
+(* or back-pressured between the two) or ON THE WIRE. A staged request is  *)
+(* owed no reply; killed there, it is taken back with no frame. A close    *)
+(* sends its Tclunk and does not wait (FID-LIFECYCLE 3.1). Replies are     *)
+(* read only by a thread waiting in the client for a frame (ARCH 21.10,    *)
+(* the elected reader): a sync walk on the wire, a sync op on a fid        *)
+(* already bound, and -- the rule this model exists for -- a walk waiting  *)
+(* for a slot, which elects itself reader and blocks in the transport      *)
+(* until a frame arrives ("recv").                                         *)
 (*                                                                         *)
 (* The voted rules, each with a buggy cfg that removes it:                 *)
 (*                                                                         *)
-(*   Wait -- a sync walk that finds bound + reserved = Cap waits while any *)
-(*           slot is reserved, and while it waits it reads replies.        *)
-(*           (BUGGY_REFUSE_AT_ONCE: the as-built kernel -- the walk fails  *)
-(*           EIO whenever the table is full and reads nothing; after a     *)
-(*           process's closes, nothing reads their Rclunks.                *)
-(*           BUGGY_WAIT_NO_READ: the walk waits but does not read, so it   *)
-(*           waits on replies nobody reads. Both -> WalkProgress fails.)   *)
+(*   Wait -- a walk that finds bound + reserved = Cap waits while any slot *)
+(*           is reserved, and reads while it waits.                        *)
+(*           BUGGY_REFUSE_AT_ONCE: the as-built kernel -- the walk fails   *)
+(*           EIO whenever the table is full and reads nothing.             *)
+(*           BUGGY_WAIT_NO_READ: the walk waits but never reads, so it     *)
+(*           waits on Rclunks nobody reads.                                *)
+(*   Read only what is owed -- the waiter reads only while some            *)
+(*           reservation is on the wire; with every one staged it parks,   *)
+(*           and a push or a take-back wakes it (audit F1).                *)
+(*           BUGGY_PUMP_STAGED: it reads whenever a slot is reserved, so   *)
+(*           it blocks in the transport for a frame that a take-back never *)
+(*           sends.                                                        *)
 (*   ENFILE -- with every slot bound, the walk fails at once with ENFILE.  *)
 (*                                                                         *)
 (* WalkProgress is the claim: a walk that wants a slot gets one, fails     *)
-(* ENFILE because every slot is bound, or is killed.                       *)
+(* ENFILE because every slot is bound, or is killed. Each buggy cfg        *)
+(* violates it. (BUGGY_REFUSE_AT_ONCE's shortest lasso is one EIO answer   *)
+(* given while a slot was owed, then idling: the answer itself breaks the  *)
+(* claim; the measured wedge -- every later walk EIO too -- is the same    *)
+(* step repeated.)                                                         *)
 (*                                                                         *)
 (* Abstractions, said so a green reads no larger:                          *)
 (*   - Slots are counted, not named: 9p_client.tla owns fid identity       *)
 (*     (I-11) and tag_pool.tla the tags a request also needs.              *)
-(*   - The server answers walks, clunks and sync ops (fairly). A server    *)
-(*     that answers nothing holds every op on its session regardless.      *)
+(*   - The server answers what reaches it (fairly). A server that answers  *)
+(*     nothing holds every op on its session regardless.                   *)
 (*   - A reader reads every reply on the wire in order, so a reply is read *)
-(*     if readers are active infinitely often (strong fairness on Read).   *)
-(*   - A debugger stop parks a waiter holding nothing and reading nothing  *)
-(*     (ARCH 21.11 part 3); a stopped thread is one that has not begun.    *)
+(*     if readers are active infinitely often (strong fairness on reads).  *)
+(*   - A sender stopped after its build is eventually resumed or killed    *)
+(*     (weak fairness on push-or-take-back). One stopped forever holds its *)
+(*     slot forever, and a waiter waits for it, killably.                  *)
+(*   - Strong fairness on Take and Refuse: the code has no queue, and      *)
+(*     under steady contention one waiter can lose every race to walkers   *)
+(*     that find a slot free (the tag wait shares this, ARCH 21.11).       *)
+(*   - A debugger stop parks a WAITER holding nothing and reading nothing  *)
+(*     (ARCH 21.11 part 3); a stopped waiter is one that has not begun.    *)
+(*     A stopped SENDER is the staged state above.                         *)
 (*   - Holding a fid, using it, closing it and beginning a walk are a      *)
 (*     program's choices: no fairness. A process that holds its files      *)
 (*     forever is what ENFILE answers.                                     *)
+(*   - Loom walks run only on private sessions, where no sync walk runs    *)
+(*     and READY holds a queued walk back while a slot is owed so that IO  *)
+(*     reads the reply: outside this model.                                *)
 (*                                                                         *)
 (* Checked by specs/check-fid-table.sh (counts pinned).                    *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Sync, Async, Cap, BUGGY_REFUSE_AT_ONCE, BUGGY_WAIT_NO_READ
+CONSTANTS Sync, Cap, BUGGY_REFUSE_AT_ONCE, BUGGY_WAIT_NO_READ, BUGGY_PUMP_STAGED
 
 ASSUME Cap \in Nat \ {0}
 ASSUME ~(BUGGY_REFUSE_AT_ONCE /\ BUGGY_WAIT_NO_READ)
+ASSUME ~(BUGGY_REFUSE_AT_ONCE /\ BUGGY_PUMP_STAGED)
+ASSUME ~(BUGGY_WAIT_NO_READ /\ BUGGY_PUMP_STAGED)
 
-VARIABLES st,   \* per sync issuer
-          ast   \* per async issuer
+VARIABLE st
 
-vars == <<st, ast>>
+vars == st
 
-SyncStates  == {"idle", "want", "sent", "bound", "using", "closing",
-                "enfile", "eio", "gone"}
-AsyncStates == {"idle", "sent", "bound", "closing"}
+States == {"idle", "want", "recv", "wstaged", "sent", "bound", "using",
+           "cstaged", "kbound", "closing", "enfile", "eio", "gone"}
 
-Bound    == Cardinality({s \in Sync : st[s] \in {"bound", "using"}})
-          + Cardinality({a \in Async : ast[a] = "bound"})
-Reserved == Cardinality({s \in Sync : st[s] \in {"sent", "closing"}})
-          + Cardinality({a \in Async : ast[a] \in {"sent", "closing"}})
+Count(S) == Cardinality({s \in Sync : st[s] \in S})
+Bound    == Count({"bound", "using", "kbound"})
+Staged   == Count({"wstaged", "cstaged"})
+OnWire   == Count({"sent", "closing"})
+Reserved == Staged + OnWire
 Full     == Bound + Reserved >= Cap
 
-\* A walk waiting for a slot (the fixed rule).
-Waiting(s) == st[s] = "want" /\ Full /\ Reserved > 0
+\* Some thread waits in the client for a frame, so replies are read.
+ReaderActive == \E s \in Sync : st[s] \in {"sent", "using", "recv"}
 
-\* Some thread is in the client waiting for its own reply, so replies are read.
-ReaderActive ==
-    \/ \E s \in Sync : st[s] \in {"sent", "using"}
-    \/ (~BUGGY_REFUSE_AT_ONCE /\ ~BUGGY_WAIT_NO_READ /\ \E s \in Sync : Waiting(s))
+TypeOK == st \in [Sync -> States]
 
-TypeOK ==
-    /\ st \in [Sync -> SyncStates]
-    /\ ast \in [Async -> AsyncStates]
+Init == st = [s \in Sync |-> "idle"]
 
-Init ==
-    /\ st = [s \in Sync |-> "idle"]
-    /\ ast = [a \in Async |-> "idle"]
+Set(x, v)   == st' = [st EXCEPT ![x] = v]
+\* A frame is read: x moves to v, and a waiter blocked in the transport for
+\* a frame wakes to look at the table again.
+Frame(x, v) == st' = [s \in Sync |-> IF s = x THEN v
+                                     ELSE IF st[s] = "recv" THEN "want"
+                                     ELSE st[s]]
 
-Set(s, v)  == st' = [st EXCEPT ![s] = v] /\ UNCHANGED ast
-ASet(a, v) == ast' = [ast EXCEPT ![a] = v] /\ UNCHANGED st
+Begin(s)     == st[s] = "idle" /\ Set(s, "want")
 
-Begin(s)  == st[s] = "idle" /\ Set(s, "want")
-
-\* A free slot: the walk reserves it and goes on the wire.
-Take(s)   == st[s] = "want" /\ ~Full /\ Set(s, "sent")
+\* A free slot: the build reserves it; the frame is not on the wire yet.
+Take(s)      == st[s] = "want" /\ ~Full /\ Set(s, "wstaged")
+WPush(s)     == st[s] = "wstaged" /\ Set(s, "sent")
+\* Killed between the build and the push: taken back, the slot free, no frame.
+WTakeBack(s) == st[s] = "wstaged" /\ Set(s, "gone")
 
 \* Every slot bound: ENFILE. As built: EIO whenever the table is full.
 Refuse(s) ==
@@ -101,51 +118,69 @@ Refuse(s) ==
           THEN Set(s, "eio")
           ELSE Reserved = 0 /\ Set(s, "enfile")
 
-\* The wait is killable.
-Quit(s)   == st[s] = "want" /\ Set(s, "gone")
+\* The wait reads: with no reader active it elects itself and blocks in the
+\* transport until a frame arrives -- only while a reply is owed on the wire.
+\* With every reservation staged it parks ("want"), and the push or the
+\* take-back changes what it sees.
+Recv(s) ==
+    /\ st[s] = "want"
+    /\ Full
+    /\ Reserved > 0
+    /\ ~ReaderActive
+    /\ ~BUGGY_REFUSE_AT_ONCE
+    /\ ~BUGGY_WAIT_NO_READ
+    /\ (BUGGY_PUMP_STAGED \/ OnWire > 0)
+    /\ Set(s, "recv")
+
+\* The wait is killable, parked or in the transport.
+Quit(s)      == st[s] \in {"want", "recv"} /\ Set(s, "gone")
 
 \* The walker reads its own Rwalk: the fid binds, or the server refused the
 \* walk and the slot is free.
-ReplyWalk(s) == st[s] = "sent" /\ (Set(s, "bound") \/ Set(s, "idle"))
+ReplyWalk(s) == st[s] = "sent" /\ (Frame(s, "bound") \/ Frame(s, "idle"))
 
-\* A sync op on a fid already bound (a read, a write, an fsync): its thread
-\* waits for the reply, so it reads while it waits.
-Use(s)    == st[s] = "bound" /\ Set(s, "using")
-UseDone(s) == st[s] = "using" /\ Set(s, "bound")
+\* A sync op on a fid already bound: its thread waits for the reply, so it
+\* reads while it waits.
+Use(s)       == st[s] = "bound" /\ Set(s, "using")
+UseDone(s)   == st[s] = "using" /\ Frame(s, "bound")
 
-\* The close sends its Tclunk and returns; the slot stays reserved.
-Close(s)  == st[s] = "bound" /\ Set(s, "closing")
+\* The close builds its Tclunk (the fid unbound, the slot reserved), pushes
+\* it and returns; the slot stays reserved until the Rclunk is read.
+Close(s)     == st[s] = "bound" /\ Set(s, "cstaged")
+CPush(s)     == st[s] = "cstaged" /\ Set(s, "closing")
+\* Killed between the build and the push: taken back, no frame; the fid is
+\* bound again and handed to the closer kthread (FID-LIFECYCLE section 9),
+\* which no stop parks: its Tclunk reaches the wire.
+CTakeBack(s) == st[s] = "cstaged" /\ Set(s, "kbound")
+KClose(s)    == st[s] = "kbound" /\ Set(s, "closing")
 
 \* An ownerless Rclunk is read only while some reader is active.
-ReadClunk(s) == st[s] = "closing" /\ ReaderActive /\ Set(s, "idle")
+ReadClunk(s) == st[s] = "closing" /\ ReaderActive /\ Frame(s, "idle")
 
-Finish(s) == st[s] \in {"enfile", "eio"} /\ Set(s, "idle")
-
-\* A Loom walk: a free slot or the retryable EAGAIN (no step).
-ASubmit(a)    == ast[a] = "idle" /\ ~Full /\ ASet(a, "sent")
-AReadWalk(a)  == ast[a] = "sent" /\ ReaderActive /\ (ASet(a, "bound") \/ ASet(a, "idle"))
-AClose(a)     == ast[a] = "bound" /\ ASet(a, "closing")
-AReadClunk(a) == ast[a] = "closing" /\ ReaderActive /\ ASet(a, "idle")
+Finish(s)    == st[s] \in {"enfile", "eio"} /\ Set(s, "idle")
 
 Next ==
-    \/ \E s \in Sync :
-          \/ Begin(s) \/ Take(s) \/ Refuse(s) \/ Quit(s) \/ ReplyWalk(s)
-          \/ Use(s) \/ UseDone(s) \/ Close(s) \/ ReadClunk(s) \/ Finish(s)
-    \/ \E a \in Async : ASubmit(a) \/ AReadWalk(a) \/ AClose(a) \/ AReadClunk(a)
+    \E s \in Sync :
+        \/ Begin(s) \/ Take(s) \/ WPush(s) \/ WTakeBack(s) \/ Refuse(s)
+        \/ Recv(s) \/ Quit(s) \/ ReplyWalk(s) \/ Use(s) \/ UseDone(s)
+        \/ Close(s) \/ CPush(s) \/ CTakeBack(s) \/ KClose(s) \/ ReadClunk(s)
+        \/ Finish(s)
 
 \* The server answers; a waiter keeps trying; a reader reads what is on the
-\* wire. No fairness on Begin, Use, Close, Quit, ASubmit, AClose (choices).
+\* wire; a stopped sender is resumed or killed. No fairness on Begin, Use,
+\* Close, Quit (choices).
 Fairness ==
-    /\ \A s \in Sync :
-          /\ SF_vars(Take(s))
-          /\ SF_vars(Refuse(s))
-          /\ WF_vars(ReplyWalk(s))
-          /\ WF_vars(UseDone(s))
-          /\ SF_vars(ReadClunk(s))
-          /\ WF_vars(Finish(s))
-    /\ \A a \in Async :
-          /\ SF_vars(AReadWalk(a))
-          /\ SF_vars(AReadClunk(a))
+    \A s \in Sync :
+        /\ SF_vars(Take(s))
+        /\ SF_vars(Refuse(s))
+        /\ SF_vars(Recv(s))
+        /\ WF_vars(WPush(s) \/ WTakeBack(s))
+        /\ WF_vars(CPush(s) \/ CTakeBack(s))
+        /\ WF_vars(KClose(s))
+        /\ WF_vars(ReplyWalk(s))
+        /\ WF_vars(UseDone(s))
+        /\ SF_vars(ReadClunk(s))
+        /\ WF_vars(Finish(s))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -155,7 +190,8 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 \* A sanity check of the counting (no buggy cfg removes a guard it needs).
 SlotsFit == Bound + Reserved <= Cap
 
-\* Liveness: a walk that wants a slot gets one, is refused ENFILE, or is
-\* killed.
-WalkProgress == \A s \in Sync : st[s] = "want" ~> st[s] \in {"sent", "enfile", "gone"}
+\* Liveness: a walk that wants a slot gets one (its build reserved it), is
+\* refused ENFILE, or is killed.
+WalkProgress ==
+    \A s \in Sync : st[s] = "want" ~> st[s] \in {"wstaged", "sent", "enfile", "gone"}
 ====

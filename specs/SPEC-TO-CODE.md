@@ -2009,37 +2009,46 @@ TLC 2026-10-07, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
 (`FlushAlwaysFits`), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
 (the async share).
 
-## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first)
+## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first; reworked at the round-1 audit)
 
 Written before the code for `dec-2026-11-25-fid-table` (ARCH 21.12, votes
 M50 + M52), because the defect is a liveness failure: one process filled a
 session's fid table, exited, and no walk got a slot again (its closes' slots
 stayed reserved, and nothing read their Rclunks). One session, slots counted
 (`9p_client.tla` owns fid identity, I-11; `tag_pool.tla` the tags). Three sync
-issuers (walk, hold at will, use, close without waiting), one Loom issuer (a
-slot only when free; no thread). Replies are read only while a reader is
-active. `Cap = 2`.
+issuers (walk, hold at will, use, close without waiting). A reservation is
+staged (built, not pushed: the sender stopped or back-pressured) or on the
+wire; a staged request killed is taken back with no frame. Replies are read
+only while a reader is active; a waiting walk elects itself reader and blocks
+in the transport until a frame arrives. `Cap = 2`. The round-1 audit's F1 (a
+waiter reading with every reservation off the wire never sees the take-back)
+added the staged states and `BUGGY_PUMP_STAGED`; its F5 dropped the Loom issuer
+(Loom walks run only on private sessions, where READY holds a walk back while
+a slot is owed).
 
 | Spec action | Implementation site |
 |---|---|
-| `Take(s)` | `p9_session_send_walk` / `_walkgetattr`'s `slot_reserve`, behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` (FT-2) |
-| `Refuse(s)` | the slot wait's ENFILE with no slot reserved (FT-2); `BUGGY_REFUSE_AT_ONCE` = the as-built `return -1` -> `-P9_E_IO` |
-| `Waiting(s)` (a reader) | the slot wait's `client_pump_or_park_locked` (FT-2) |
+| `Take(s)` | `p9_session_send_walk` / `_walkgetattr`'s `slot_reserve` (the slot starts `slot_unsent`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` |
+| `WPush(s)` / `CPush(s)` | `client_send_flow`'s whole-frame push (before a pending stop parks it) or `p9_client_submit_async`'s, then `client_frame_pushed_locked` -> `p9_session_slot_pushed` + a progress signal |
+| `WTakeBack(s)` / `CTakeBack(s)` | `CLIENT_SEND_NEVER` -> `client_take_back_unsent_locked` (`abort_unsent` frees a walk's slot; `retract_unsent` re-binds a Tclunk's fid) + a progress signal; `KClose(s)` the closer kthread's Tclunk for the handed fid |
+| `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`; `BUGGY_REFUSE_AT_ONCE` = the as-built `return -1` -> `-P9_E_IO` |
+| `Recv(s)` | `P9_SLOT_OWED` -> `client_pump_or_park_locked` (reader when none is active); with `P9_SLOT_STAGED` the waiter parks (`client_park_for_progress_locked`); `BUGGY_PUMP_STAGED` pumps on STAGED too |
 | `ReplyWalk(s)` | `slot_bind` / `clear_outstanding` -> `slot_release` |
-| `Close(s)` / `ReadClunk(s)` | `p9_client_clunk_nowait` / `_async` / the ownerless Rclunk arm of `demux_frame_locked` |
-| `Use(s)` | any sync op on a bound fid (its thread waits, so reads) |
-| `ASubmit(a)` / `AReadWalk(a)` | the Loom walk's build, `EAGAIN` with no free slot (FT-2) / the async arm of the demux |
+| `Close(s)` / `ReadClunk(s)` | `p9_client_clunk_nowait` / `_async` (send-time unbind + reserve) / the ownerless Rclunk arm of `demux_frame_locked` |
+| `Use(s)` / `UseDone(s)` | any sync op on a bound fid (its thread waits, so reads) |
 
 | Cfg | Verdict | States |
 |---|---|---|
-| `fid_table.cfg` | clean: TypeOK, SlotsFit; WalkProgress | 1164 distinct |
-| `fid_table_buggy_refuse_at_once.cfg` | WalkProgress violated (the as-built kernel: EIO whenever full, nothing read) | 1212 distinct |
-| `fid_table_buggy_wait_no_read.cfg` | WalkProgress violated (a waiter that does not read waits on replies nobody reads) | 1164 distinct |
+| `fid_table.cfg` | clean: TypeOK, SlotsFit; WalkProgress | 1002 distinct |
+| `fid_table_buggy_refuse_at_once.cfg` | WalkProgress violated (the as-built kernel: EIO whenever full, nothing read) | 957 distinct |
+| `fid_table_buggy_wait_no_read.cfg` | WalkProgress violated (a waiter that does not read waits on replies nobody reads) | 957 distinct |
+| `fid_table_buggy_pump_staged.cfg` | WalkProgress violated (a waiter reads with the only reservation staged; the take-back sends no frame) | 1137 distinct |
 
 TLC 2026-11-25, `-workers 1 -lncheck final`. Checker: `specs/check-fid-table.sh`
 (verdicts by name, counts pinned; negative control: a wrong clean pin and the
 clean cfg listed as buggy each fail it). Regressions: the kernel tests
-`9p_client.full_fid_*` and a device witness red on the as-built kernel (FT-2).
+`9p_client.full_fid_*` (`full_fid_staged_slot_parks` is `BUGGY_PUMP_STAGED`'s)
+and the device witness `ls-fid-table`, red on the as-built kernel.
 
 ## net_poll.tla — net-6b (the dev9p.poll readiness bridge); rewritten for #98 (the SAMPLE/ARM split, 2026-09-28; spec-first re-enabled, model-first)
 

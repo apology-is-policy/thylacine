@@ -76,7 +76,13 @@ static struct loom_ready_interest ready_scan(struct loom_service_protocol *p,u64
         else if(o->phase==LRPC_QUEUED && wire && ready_member(o)) {
             bool clunk_wait=o->fid_claim==P9_TCLUNK &&
                 l->service_nodes->nodes[o->source.slot].fid_borrows;
-            if(!clunk_wait)action=LREADY_SUBMIT;
+            // A walk with no free fid slot waits for the reply that frees one,
+            // and only IO reads it (ARCH 21.12); a full table of bound fids
+            // submits, and the build answers ENFILE.
+            enum p9_slot_room slot=o->program.operation==P9_TWALK ?
+                p9_session_slot_room(&p->client.session) : P9_SLOT_FREE;
+            bool slot_wait=slot==P9_SLOT_OWED || slot==P9_SLOT_STAGED;
+            if(!clunk_wait && !slot_wait)action=LREADY_SUBMIT;
         }
         // Always finish scanning for the earliest deadline, even after a pick.
         if(action!=LREADY_NONE && (pick->action==LREADY_NONE ||

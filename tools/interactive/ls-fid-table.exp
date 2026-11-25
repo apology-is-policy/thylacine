@@ -10,7 +10,11 @@
 #
 # A holder keeps 512 files open in the background, so the filler meets the
 # session's limit (1024 fids, every Proc's) before its own descriptor table's
-# (1024 handles). Verdicts: the filler's refusal is errno 23 (ENFILE); after it
+# (1024 handles). Verdicts: the filler's refusal is errno 23 (ENFILE); the
+# filler then closes 8 and opens once at once -- their Rclunks still owed and
+# nothing of the shell's between -- and that open must succeed, so the walk
+# itself read an owed reply (a kernel answering ENFILE without reading refuses
+# it 23, the as-built one 5, a wait that never reads times out); after it
 # exits, the stop file can be made, the holder exits (its wait for the stop
 # file is itself a walk), and a mkdir in the home works.
 #
@@ -78,6 +82,10 @@ expect {
         }
         exp_continue
     }
+    -re {FDFULL: reopen after 8 closes: errno ([0-9]+)\r} {
+        set re $expect_out(1,string)
+        exp_continue
+    }
     -re "FTFILL- (\[0-9\]+)\r" { set frc $expect_out(1,string) }
     -re {EXTINCTION:} { lc_extinction_fail "kernel extinction while the filler filled the table" }
     timeout           { lc_fail "timeout (${lc_cmd_timeout}s) while the filler filled the table" }
@@ -89,6 +97,13 @@ if {![info exists n]} {
 lc_step "saw: the filler opened $n, then errno $e, and exited $frc"
 if {$n < 256} {
     lc_fail "LS-FID-TABLE: the filler was refused (ENFILE) after only $n opens beside the holder's 512"
+}
+if {![info exists re]} {
+    lc_fail "LS-FID-TABLE: the filler never said how its reopen after 8 closes went"
+}
+lc_step "saw: the reopen after 8 closes: errno $re"
+if {$re != 0} {
+    lc_fail "LS-FID-TABLE: with 8 Rclunks owed, the filler's reopen was refused errno $re; a walk on a full table reads an owed reply and gets the slot"
 }
 
 set done 0

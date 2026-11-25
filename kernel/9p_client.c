@@ -993,6 +993,15 @@ static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc) 
     }
 }
 
+// A frame is on the wire: a fid slot it holds is owed a reply from now on, so a
+// slot waiter that parked while every reservation was off the wire wakes and may
+// read (ARCH 21.12). c->lock HELD.
+static void client_frame_pushed_locked(struct p9_client *c, const u8 *frame, size_t len) {
+    u32 size; u8 type; u16 tag;
+    if (p9_peek_header(frame, len, &size, &type, &tag) < 0) return;
+    if (p9_session_slot_pushed(&c->session, tag)) client_send_progress_signal(c);
+}
+
 // client_send_flow return contract (#52): 0 = the whole frame is on the wire;
 // CLIENT_SEND_NEVER = the frame NEVER reached the wire and the byte stream is
 // INTACT (a self-dying sender refusing to park, the session observed already
@@ -1041,34 +1050,36 @@ static int client_send_flow(struct p9_client *c, size_t built_len,
         // demux took the Tflush back, and the reply completes the call.
         if (rpc->noted && rpc->done) { rc = CLIENT_SEND_NEVER; break; }
 
-        // 8c-3 (#89, F2): a debugger stop is pending -- park role-free instead
-        // of retrying/self-pumping. A stop-unwound self-pump drains nothing (it
-        // unwinds before a whole frame), so retrying would SPIN: c2s never
-        // frees -> every send EAGAINs -> the Proc never fully-stops -> the
-        // debugger's stop HANGS. Spill out_buf FIRST -- client_debug_stop_park
-        // drops c->lock, opening the #375 out_buf-clobber window; on resume the
-        // retry pushes the spill, never a peer's overwritten frame.
-        if (client_stop_pending(self)) {
-            if (!spill) {
-                spill = kmalloc(built_len, 0);
-                if (!spill) { rc = CLIENT_SEND_NEVER; break; }   // never sent
-                client_copy(spill, c->out_buf, built_len);
-                frame = spill;
-            }
-            (void)client_debug_stop_park(c, rpc);
-            continue;
-        }
-
+        // The push comes before a pending stop parks me: it is all-or-nothing
+        // and never sleeps, and a frame left off the wire across a stop holds
+        // its tag and any fid slot with no reply owed for as long as the stop
+        // lasts (ARCH 21.12: a walk on a full table waits for that slot).
         int src = p9_transport_send(&c->transport, frame, built_len);
-        if (src == 0)                   { rc = 0; break; }          // whole frame sent
+        if (src == 0) {                                             // whole frame sent
+            client_frame_pushed_locked(c, frame, built_len);
+            rc = 0;
+            break;
+        }
         if (src != P9_TRANSPORT_EAGAIN) { rc = -P9_E_IO; break; }   // genuine break
         if (rpc->no_wait)               { rc = CLIENT_SEND_NEVER; break; }  // never sent
 
+        // Both waits below drop c->lock, opening the #375 out_buf-clobber
+        // window: spill FIRST, so the retry pushes the spill, never a peer's
+        // overwritten frame.
         if (!spill) {
             spill = kmalloc(built_len, 0);
             if (!spill) { rc = CLIENT_SEND_NEVER; break; }   // never sent (zero pushed)
             client_copy(spill, c->out_buf, built_len);
             frame = spill;
+        }
+        // 8c-3 (#89, F2): a debugger stop is pending -- park role-free instead
+        // of retrying/self-pumping. A stop-unwound self-pump drains nothing (it
+        // unwinds before a whole frame), so retrying would SPIN: c2s never
+        // frees -> every send EAGAINs -> the Proc never fully-stops -> the
+        // debugger's stop HANGS.
+        if (client_stop_pending(self)) {
+            (void)client_debug_stop_park(c, rpc);
+            continue;
         }
         client_pump_or_park_locked(c, rpc);         // drain c2s, then retry
     }
@@ -1127,10 +1138,14 @@ static int client_await_tag_locked(struct p9_client *c) {
 // elected reader, frees the slot or binds its fid -- reading a reply itself
 // when no reader is elected or parking until the reader makes progress, as the
 // tag wait does. Closes leave their slots reserved and nobody waits on them,
-// so a walk refused without reading could find the table full forever. With
-// every slot bound only a close frees one: -P9_E_NFILE at once. Killable, and a
-// stop parks it holding nothing. Returns 0 (a slot is free), -P9_E_NFILE, or
-// -P9_E_IO (the session died or the caller is dying; nothing built, nothing
+// so a walk refused without reading could find the table full forever. While
+// every reserved slot's frame is still off the wire (its sender stopped or
+// back-pressured after the build) no reply is owed, so the walk parks instead
+// of reading: the push, or a take-back that frees the slot with no frame,
+// signals progress, and a reader blocked in the transport would see neither.
+// With every slot bound only a close frees one: -P9_E_NFILE at once. Killable,
+// and a stop parks it holding nothing. Returns 0 (a slot is free), -P9_E_NFILE,
+// or -P9_E_IO (the session died or the caller is dying; nothing built, nothing
 // sent). c->lock HELD.
 static int client_await_slot_locked(struct p9_client *c) {
     struct p9_rpc token;
@@ -1138,16 +1153,17 @@ static int client_await_slot_locked(struct p9_client *c) {
     struct Thread *self = current_thread();
     for (;;) {
         if (c->dead) return -P9_E_IO;
+        if (client_self_dying()) return -P9_E_IO;
         enum p9_slot_room room = p9_session_slot_room(&c->session);
         if (room == P9_SLOT_FREE) return 0;
         if (room == P9_SLOT_FULL) return -P9_E_NFILE;
-        if (client_self_dying()) return -P9_E_IO;
         if (!zeroed) {
             for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
             zeroed = true;
         }
         if (client_stop_pending(self)) { (void)client_debug_stop_park(c, &token); continue; }
-        client_pump_or_park_locked(c, &token);
+        if (room == P9_SLOT_STAGED) client_park_for_progress_locked(c);
+        else                        client_pump_or_park_locked(c, &token);
     }
 }
 
@@ -1612,6 +1628,7 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
         client_unlock(c);
         return -P9_E_IO;
     }
+    client_frame_pushed_locked(c, c->out_buf, (size_t)built);
     c->total_ops++;
     client_unlock(c);
     return 0;

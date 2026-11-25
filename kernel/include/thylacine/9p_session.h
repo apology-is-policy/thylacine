@@ -195,6 +195,11 @@ struct p9_outstanding {
     u16  flush_tag;
     // An async op (p9_session_mark_async): counted against the async share.
     bool async;
+    // A held slot whose frame is not yet on the wire (ARCH 21.12): set by the
+    // build's reservation, cleared when the client pushes the frame
+    // (p9_session_slot_pushed) or the slot is released. Counted in
+    // p9_session.n_unsent_slots.
+    bool slot_unsent;
     // The client's registration for the op's reply (its struct p9_rpc), or
     // NULL. Set only on an active entry; cleared with the entry.
     void *owner;
@@ -230,6 +235,10 @@ struct p9_session {
     // reservation needs n_bound_fids + n_reserved_slots below
     // P9_SESSION_MAX_FIDS, so a take-back or a walk's bind always finds room.
     size_t                n_reserved_slots;
+    // The reserved slots whose frames are not on the wire yet: a sender
+    // stopped, or back-pressured, between its build and its push. No reply is
+    // owed for them until the push, and a take-back frees them with no frame.
+    size_t                n_unsent_slots;
 
     // The tag table, indexed by tag. An entry is active iff a Tmsg was
     // built under that tag and its Rmsg hasn't been dispatched yet.
@@ -698,9 +707,16 @@ size_t p9_session_inflight(const struct p9_session *s);  // outstanding count
 bool   p9_session_has_free_tag(struct p9_session *s);
 // Whether a walk naming a new fid would get a slot now (ARCH 21.12): FREE; OWED,
 // none free but some slot reserved for a request on the wire, whose reply frees
-// or binds it; FULL, every slot bound.
-enum p9_slot_room { P9_SLOT_FREE, P9_SLOT_OWED, P9_SLOT_FULL };
+// or binds it; STAGED, none free and every reserved slot's frame still off the
+// wire, so no reply is owed until a push (or a take-back frees one with no
+// frame); FULL, every slot bound. The private progress engine does not mark its
+// pushes, so a private session may read STAGED for a frame on the wire: a Loom
+// walk treats OWED and STAGED alike, and no sync walk runs there.
+enum p9_slot_room { P9_SLOT_FREE, P9_SLOT_OWED, P9_SLOT_STAGED, P9_SLOT_FULL };
 enum p9_slot_room p9_session_slot_room(const struct p9_session *s);
+// The frame under `tag` is on the wire: a slot it holds is owed a reply now.
+// True iff that changed the count (a slot waiter may now read). c->lock HELD.
+bool p9_session_slot_pushed(struct p9_session *s, u16 tag);
 // Allocate the chunks `tags` tags need now and cap the table there, for an owner that
 // pays for its memory up front and may not allocate later. Before the session is in
 // use, no lock held. 0, or -1 if an allocation failed; destroy frees what it got.
@@ -741,6 +757,7 @@ void  p9_session_mark_async(struct p9_session *s, u16 tag);
 #ifdef KERNEL_TESTS
 size_t p9_session_n_bound_fids(const struct p9_session *s);
 size_t p9_session_n_reserved_slots(const struct p9_session *s);
+size_t p9_session_n_unsent_slots(const struct p9_session *s);
 #endif // KERNEL_TESTS
 
 #endif  // THYLACINE_9P_SESSION_H

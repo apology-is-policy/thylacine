@@ -223,8 +223,10 @@ int stalk_stat(struct Proc *p, struct Spoor *start,
 // VIVARIUM section 13: `crossed_pheno` is a SET-ONLY accumulator -- true if this
 // cross (or any hop of a mount-over-mount chain) went through an MPHENO_LINUX
 // mount. The caller inits it false; NULL for callers that do not resolve for exec.
+// On -1, *why (when given) is the reason the cross failed: the Dev's recorded
+// walk refusal (a full fid table's ENFILE), else EIO.
 int stalk_cross_mounts(struct Proc *p, struct Spoor *probe, struct Spoor **out,
-                       bool *crossed_pheno);
+                       bool *crossed_pheno, int *why);
 
 // stalk_union_has_child (UM) -- does the directory `dir` (a crossed member root)
 // contain an entry named `name` (length `namelen`, NOT NUL-terminated)? A raw

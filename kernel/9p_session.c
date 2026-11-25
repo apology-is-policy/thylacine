@@ -117,14 +117,23 @@ static bool slot_available(const struct p9_session *s) {
 
 static struct p9_outstanding *entry(struct p9_session *s, u32 t);
 
+// A reservation is made at the build, before the frame is pushed: it starts
+// unsent, and the client marks it on the wire (p9_session_slot_pushed).
 static void slot_reserve(struct p9_session *s, u16 t) {
-    entry(s, t)->holds_slot = true;
+    struct p9_outstanding *e = entry(s, t);
+    e->holds_slot  = true;
+    e->slot_unsent = true;
     s->n_reserved_slots++;
+    s->n_unsent_slots++;
 }
 
 static void slot_release(struct p9_session *s, u16 t) {
     struct p9_outstanding *e = entry(s, t);
     if (!e->holds_slot) return;
+    if (e->slot_unsent) {
+        e->slot_unsent = false;
+        s->n_unsent_slots--;
+    }
     e->holds_slot = false;
     s->n_reserved_slots--;
 }
@@ -166,6 +175,7 @@ static void entry_zero(struct p9_outstanding *e) {
     e->owner_waits    = false;
     e->abandoned      = false;
     e->holds_slot     = false;
+    e->slot_unsent    = false;
     e->flush_oldtag   = 0;
     e->walk_nwname    = 0;
     e->flush_tag      = 0;
@@ -315,6 +325,7 @@ int p9_session_init(struct p9_session *s, u32 root_fid, u32 msize) {
     for (size_t i = 0; i < P9_SESSION_MAX_FIDS; i++) s->bound_fids[i] = 0;
     s->n_bound_fids     = 0;
     s->n_reserved_slots = 0;
+    s->n_unsent_slots   = 0;
     for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&s->tags0.e[i]);
     s->tags0.n_active   = 0;
     s->tags0.n_sync     = 0;
@@ -342,6 +353,7 @@ void p9_session_destroy(struct p9_session *s) {
     s->state            = P9_SESS_CLOSED;
     s->n_bound_fids     = 0;
     s->n_reserved_slots = 0;
+    s->n_unsent_slots   = 0;
     for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&s->tags0.e[i]);
     s->tags0.n_active   = 0;
     s->tags0.n_sync     = 0;
@@ -1653,13 +1665,24 @@ bool p9_session_has_free_tag(struct p9_session *s) {
     return alloc_tag(s, false) >= 0;
 }
 
-// The client asks before a walk that names a new fid, so the walk waits while a
-// reply is owed and fails ENFILE when only bound fids fill the table (ARCH
-// 21.12). A dead or foreign session reads FULL; the client checks c->dead first.
+// The client asks before a walk that names a new fid, so the walk reads while a
+// reply is owed, parks while every reserved slot's frame is still off the wire,
+// and fails ENFILE when only bound fids fill the table (ARCH 21.12). A foreign
+// or destroyed session (bad magic) reads FULL; the client checks c->dead first.
 enum p9_slot_room p9_session_slot_room(const struct p9_session *s) {
     if (!s || s->magic != P9_SESSION_MAGIC) return P9_SLOT_FULL;
     if (slot_available(s)) return P9_SLOT_FREE;
-    return s->n_reserved_slots > 0 ? P9_SLOT_OWED : P9_SLOT_FULL;
+    if (s->n_reserved_slots > s->n_unsent_slots) return P9_SLOT_OWED;
+    return s->n_reserved_slots > 0 ? P9_SLOT_STAGED : P9_SLOT_FULL;
+}
+
+bool p9_session_slot_pushed(struct p9_session *s, u16 tag) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return false;
+    struct p9_outstanding *e = entry(s, tag);
+    if (!e || !e->active || !e->holds_slot || !e->slot_unsent) return false;
+    e->slot_unsent = false;
+    s->n_unsent_slots--;
+    return true;
 }
 
 int p9_session_reserve_tags(struct p9_session *s, u32 tags) {
@@ -1743,5 +1766,11 @@ size_t p9_session_n_reserved_slots(const struct p9_session *s) {
     if (!s) return 0;
     if (s->magic != P9_SESSION_MAGIC) return 0;
     return s->n_reserved_slots;
+}
+
+size_t p9_session_n_unsent_slots(const struct p9_session *s) {
+    if (!s) return 0;
+    if (s->magic != P9_SESSION_MAGIC) return 0;
+    return s->n_unsent_slots;
 }
 #endif // KERNEL_TESTS

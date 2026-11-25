@@ -195,7 +195,7 @@ void test_exec_ns_pheno_mount_crossing(void) {
     int mrc1 = mount(t->proc->territory, src, mp, MPHENO_LINUX);
     struct Spoor *out1 = NULL;
     bool pheno_on = false;
-    if (mrc1 == 0) (void)stalk_cross_mounts(t->proc, probe, &out1, &pheno_on);
+    if (mrc1 == 0) (void)stalk_cross_mounts(t->proc, probe, &out1, &pheno_on, NULL);
     if (out1) spoor_clunk(out1);
     if (mrc1 == 0) (void)unmount(t->proc->territory, mp);
 
@@ -203,7 +203,7 @@ void test_exec_ns_pheno_mount_crossing(void) {
     int mrc2 = mount(t->proc->territory, src, mp, 0);
     struct Spoor *out2 = NULL;
     bool pheno_off = false;
-    if (mrc2 == 0) (void)stalk_cross_mounts(t->proc, probe, &out2, &pheno_off);
+    if (mrc2 == 0) (void)stalk_cross_mounts(t->proc, probe, &out2, &pheno_off, NULL);
     if (out2) spoor_clunk(out2);
     if (mrc2 == 0) (void)unmount(t->proc->territory, mp);
 

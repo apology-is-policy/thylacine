@@ -2,7 +2,9 @@
  * ls-fid-table.exp runs it as uid 1000. It judges nothing: each line starts
  * "FDFULL:" and the scenario reads the counts and the errno.
  *   <file> census           open <file> until an open is refused, say how many
- *                           and the errno, close them all, exit.
+ *                           and the errno; close 8 and open once at once (their
+ *                           replies are still owed, nothing else ran between),
+ *                           say the errno; close them all, exit.
  *   <file> hold <n> <stop>  open <file> n times, say so, wait until <stop>
  *                           exists, close them all, exit. A second process
  *                           filling the table then meets the session's limit
@@ -45,6 +47,16 @@ int main(int argc, char **argv)
 	if (argc == 3 && strcmp(argv[2], "census") == 0) {
 		int e = fill(argv[1], MAXFD);
 		printf("FDFULL: filled %d descriptors, then errno %d (%s)\n", nfd, e, strerror(e));
+		if (nfd >= 8) {
+			for (int i = 0; i < 8; i++)
+				close(fds[--nfd]);
+			int fd = open(argv[1], O_RDONLY);
+			int re = fd < 0 ? errno : 0;
+			if (fd >= 0)
+				fds[nfd++] = fd;
+			printf("FDFULL: reopen after 8 closes: errno %d\n", re);
+		}
+		fflush(stdout);
 		release();
 		printf("FDFULL: census done\n");
 		return 0;
