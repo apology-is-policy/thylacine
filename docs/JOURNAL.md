@@ -22,6 +22,68 @@ needed the operator.
 
 
 ---
+## 2026-11-25 (corona, 05:47Z-06:43Z): the round 17 close lands; a self-audit of its draft finds a mask the draft made
+
+The round 17 close landed as 9422ec814 on corona/mmio-forms-leg (bundle
+verified okay, 06:42:38Z). Before it landed, a self-audit of the draft found
+the draft had made a new mask, and I fixed that first.
+
+The sweep of every shape (r8/wit/sweep18.out, 05:48:42Z-05:54:05Z, 1088
+shapes) turned only round 17's cases, plus three I checked one by one:
+- R15VX7 went green. It is not C: `ONE EMPTY() (WRAP(..))` leaves ONE
+  uninvoked (clang -E, r8/s20/vx7.c), and clang could not parse it in round 15
+  either. The new reading follows cpp: an empty macro's `)` forms no call.
+- S19dv2 and S19fs6 are the test-table and store faces of cases.
+- The new F reds (S17gf1, S17gf2) are the listed gap "a function-like macro a
+  body names without its arguments" (`#define G F1`). S19ho2 and ho3 are S19-3.
+
+The real self-test, the whole-tree F run and legdiff on the draft 6fc730ee
+were all green (06:00Z-06:14Z: 1180 cases with 289 through clang, F 0 over
+[271, 73, 30], 0 lines differing).
+
+The self-audit beside it (r8/s20) found two more, both enqueued before any fix:
+- **S20-2, a MASK the draft made (patch18g).** A macro parameter named like a
+  FOR_WORD is its argument in the body, not `for`. With
+  `#define M(FOR, ...) FOR (__VA_ARGS__)` used as `M(TWO, ..)`, the draft took
+  the group for a `for` header and the tail as whole, so the store `*g = 1`
+  that TWO splits out was read as a declarator. F was red at col 55; 531e483bc's
+  checker was red. The same blind spot sat at the code-level sites. A
+  parameter literally named `for` was older and missed by both checkers. The
+  fix is patch18j: for_word() asks FOR_WORDS at all eight sites and refuses a
+  parameter of the definition whose body holds the word. It reads the
+  definitions from the raw text; a view classify_view made is registered with
+  its source's.
+- **S20-1, a listed false positive whose example hid a face.** A statement
+  expression first in a *declared function's* call argument reads its
+  `, *g` declarator as a store. The text knows only macros, so the function
+  is a word it cannot name; the docstring's "F undefined" undersold that. It
+  is now worded "F undefined or a function", and S20cg1 pins it.
+
+The mutant run killed J1 and J2 (S20fp1/fp2 and fp7/fp8). J3 (no view
+registration) passes the whole self-test and reads the same on every probe I
+could build (S20dv2-dv5). I kept the registration and argued J3 in the
+commit, rather than remove an arm because no shape reaches it. Round 15 did
+exactly that, and round 16 found the arm reachable.
+
+Two corrections caught while writing:
+- My resume note said gen18 had 36 text cases. It had 38: 1128 + 38 + 14 =
+  1180. The close has 43 (S20cg1 and four S20fp cases added).
+- The draft's docstring still said a macro two headers define is read by "the
+  last header's" definition. That is P3-9's item, and the draft missed it:
+  yields now count in every definition. The parenthetical now says where the
+  report stands and that the yield counts in every definition.
+
+Final, on the exact committed checker (ce9420b4; code 959eff16;
+r8/final18.out, 06:26:56Z-06:40:31Z):
+- real self-test 1185 cases, 289 through clang (180.4 s wall);
+- tree F 0 over 271 units, 73 accesses, 30 declarations;
+- legdiff 0 (A 25, D 56, E 22);
+- mutants 49 of 49 mapped killed; D3 and J3 argued;
+- battery list muts_full12.py 622, not run.
+
+Still open: S19-3 (listed, F red), the next design item for the gate. Round 18
+(the review of 9422ec814) is next.
+
 ## 2026-11-25 (corona, 05:00Z-05:42Z): the round 17 close's draft is green, not landed; three more found while writing it
 
 Built from the triage plan (work/nov03-mm1/mfl-triage-r17.txt) as seven code
