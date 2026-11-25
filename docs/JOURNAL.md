@@ -22,6 +22,34 @@ needed the operator.
 
 
 ---
+## 2026-11-25 (corona, 09:56Z-11:55Z): the close's own mutants find two more, one a mask my draft made
+
+After the self-compaction I finished S21-5 (an empty macro's call vanishing inside another macro's argument, the DEFER idiom)
+and S21-6 (ends_former recursing forever through two bodies ending in each other's calls) in patch19f. Probing around them
+found three masks older than both checkers, each enqueued before its fix: S21-7, a variadic tail a body begins with stands
+where its call does (`ID(TWO V(LP .. RP))` with `#define V(...) __VA_ARGS__`: S21ev3, ev4, ev7, ld4); S21-8, an empty
+object-like macro before a tail (S21ev5). The top-level faces do not parse (S21ev0, ev6), so the position-blind reading can
+only add a false red to code that is not C.
+
+My S21-7 fix made yield_macros() read GROUP_SPLIT/LEAD_PARAMS before their refresh -- the bug class P3-1 was. order19.py
+said OK: it never counted a set refreshed through a `for x, y in zip(..)` loop. order19b.py counts it (FAIL 2, then OK 0 once
+group_params() moved before YIELD_MACROS at both levels). A census that finds nothing has to show it looked.
+
+The self-test passed (1229 cases, 294 through clang; 406.6 s wall, 39.7 s user, at a measured load average of 13.7-16.5 on 8
+cores). The mutant battery (r8/wit19/disc19.py: each mutant through the checker's own self-test loop, cached clang, newest
+cases first) ran 125 mutants in 4830 s wall (1332 s user, 907 s sys): 92 killed, 33 survived. Reading the survivors found two
+more defects. S21-9 (r19:g-mutants): landing() asked call_former() whether an empty macro's other definitions end in a former,
+and call_former() now followed the macro vanishing to a `(` before it -- a false red (`ONE(E ({..}), 0)`, S21em5, em6) that
+9422ec814 already had by another route. S21-10 (r19:g25): received() indexed a variadic tail by its place in the body's call,
+but the tail spreads over the receiver's parameters (`#define ONE(z, ...) T2V(__VA_ARGS__)`, S21va1) -- a MASK my draft made;
+cmf_r18a reports it. Both are fixed in the draft (own=False at landing's two checks; spread through landing/received) and every
+S21 shape reads as intended (r8/s21/c21_r19a.out: no F red). Nothing of the close is committed yet.
+
+Still owed before the close commit: the 33 survivors (refresh-order mutants a2-a7 -> a self-test census leg; the for_group
+sites b2-b7 need -D F cases or a probe-argued equivalence; d2, e4, f6, f7, f11, f13, g9, g12, g13, g16, g23 have shapes
+sketched; f9, g24, MB3, MB4, MB9, D3, J3, MBE to argue with probes), a re-run of the battery on the changed arms, the sweep,
+the real self-test, the tree F and the leg diff.
+
 ## 2026-11-25 (corona, 09:09Z-09:53Z): round 18 triaged; building its close found four more, two of them in my own patches
 
 Every round 18 claim reproduces (r8/wit/repro18.sh, 68 shapes appended as
