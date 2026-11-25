@@ -22,6 +22,48 @@ needed the operator.
 
 
 ---
+## 2026-11-25 (corona, 05:00Z-05:42Z): the round 17 close's draft is green, not landed; three more found while writing it
+
+Built from the triage plan (work/nov03-mm1/mfl-triage-r17.txt) as seven code
+patches over 531e483bc's checker (r8/wit/patch18a..g, build18.sh), cases (gen18,
+patch18h) and the docstring (patch18i). Every round 17 shape moved the intended
+way at probe level (r8/wit/probe18.out, 05:16Z): CO1-CO3, BR1, BR2 and YH1-YH4
+red; FM1, AT1, AT2 and FV1 green; and RG2, HO4, MA2, VH1, VH2, HT1 and HT2 now
+F green, so clang begins each node where the report stands.
+
+The call-former fix went further than the plan. The reviewer's fix was to add
+`w in ops` to the `)` branch. I made openers() hold function-like macros too
+(a body that may end in a function-like name or `(`, its parameters counting),
+and the `)` branch asks that. This also closes AT1/AT2: `__aligned(8)` ends in
+`__attribute__((..))`, so it forms no call. It also removed an older false red:
+`TWO E2() (..)`, where clang -E shows TWO is not invoked (S19ev1).
+
+Writing the patches and the mutant witnesses found three more:
+- S19-1, a mask: a `##` paste can make a function-like macro's name whatever
+  word the paste ends in (`#define T2 TW ## O`). It had been hidden because a
+  number counts as an unseen word, so my first shape (`#define O 0`) was red
+  by accident; `#define O const` showed the mask.
+- S19-2, a moved report: the member-chain twin of P3-4 at the chain's start
+  (`#define REG(c) (PICK(c)->base[0])`). I first reverted that part of the
+  patch as unpinned, because my probe ran F only on the new checker. Running
+  F on the old checker showed it red there.
+- S19-3, older than e11b4c291 and listed, not fixed: a function named like a
+  yielding macro, called inside that macro's own expansion, is read as the
+  macro (a moved report, or no call when the declaration parenthesizes the
+  name). A condition-only fix (patch18s) changed nothing, so I dropped it. The
+  real fix is to recompute a template's report when it propagates into the
+  region of the macro it runs through.
+
+Self-test of the draft: 1176 cases as expected, 289 through clang (05:30Z,
+135 s wall). Mutants (r8/muts_r18.py): 41 of 49 killed at probe level on the
+first run. The survivors needed witnesses, not code: S19fw4 and S19fw5 (a for
+macro one definition of which is no for; a plain declarator in its header),
+S19dv1 and S19dv2v (a pass-through macro painted in its own body), S19rp1
+(MU49: clang -E shows a `)` a body leaves open can close a call another macro
+opened) and S19op1. I argue D3 rather than pin it, because it differs only in
+the S19-3 class. F3 is round 16's code and goes to full12's re-anchoring.
+Commit, sweep, tree F, legdiff, docs and full12 remain.
+
 ## 2026-11-25 (corona, 04:07Z-04:58Z): round 17 finds the one resolver is not one, and a call former that forgot openers
 
 While round 17 ran, my self-audit beside it (work/nov03-mm1/mfl-self-r17.txt,
