@@ -6866,6 +6866,170 @@ void test_9p_client_full_fid_push_precedes_stop(void) {
     TEST_ASSERT(live, "the session lives");
 }
 
+// ARCH 21.12: a slot wait that meets a stop parks for it holding nothing, and
+// looks at the room again on the resume. The walk waits on a full table whose
+// one reservation is a back-pressured closer's, and is stopped (^Z): it leaves
+// the send list and sleeps on its debug_rendez. While it is stopped a clunk's
+// push wakes the closer, which pushes too, and the stopped walk sends nothing.
+// Resumed, it finds two replies owed, reads one and binds its fid. A wait that
+// ignored the stop unwound its park at once, every time, and ran on stopped.
+void test_9p_client_full_fid_slot_wait_stop_parks(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == P9_SESSION_MAX_FIDS - 1, "the table filled with bound fids");
+    u64 sends = g_mq.sends;
+
+    dy_hold_reader(true);                            // the closer parks rather than pumps
+    p9_mq_loopback_set_eagain_budget(&g_mq, 1);      // its Tclunk meets a full ring, once
+    TEST_ASSERT(dy_start(DY_CLUNK_ASYNC, 1, /*dying=*/false), "closer");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && g_client.send_waiters == 1);
+    enum p9_slot_room staged = p9_session_slot_room(&g_client.session);
+    dy_hold_reader(false);
+    g_fw_rc = 0x7fffffff;
+    TEST_ASSERT(test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false), "walker");
+    TEST_YIELD_UNTIL((test_dying_parked(&g_fw) && g_client.send_waiters == 2) ||
+                     test_dying_done(&g_fw));
+    bool parked = !test_dying_done(&g_fw);
+    dy_stop(&g_fw, /*job=*/true);                    // ^Z: the stop unwinds its park
+    TEST_YIELD_UNTIL_SOFT(dy_stop_parked(&g_fw));
+    bool stopped = dy_stop_parked(&g_fw);
+    u64 waiters_stopped = (u64)g_client.send_waiters;
+    int crc = p9_client_clunk_async(&g_client, 2);   // its push wakes the closer
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_dy) && dy_stop_parked(&g_fw));
+    bool closer_done = test_dying_done(&g_dy);
+    bool still_stopped = dy_stop_parked(&g_fw) && !test_dying_done(&g_fw);
+    enum p9_slot_room owed = p9_session_slot_room(&g_client.session);
+    u64 sent_stopped = g_mq.sends - sends;
+    dy_resume(&g_fw, /*job=*/true);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool woke = test_dying_done(&g_fw);
+    if (!woke) test_dying_kill(&g_fw);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw) && test_dying_done(&g_dy));
+    bool reaped = test_dying_done(&g_fw) && test_dying_done(&g_dy);
+    if (reaped) { test_dying_reap(&g_dy); test_dying_reap(&g_fw); }
+    u64 reserved = (u64)p9_session_n_reserved_slots(&g_client.session);
+    u64 unsent_after = (u64)p9_session_n_unsent_slots(&g_client.session);
+    bool bound = p9_session_fid_bound(&g_client.session, P9_SESSION_MAX_FIDS);
+    bool clunked = !p9_session_fid_bound(&g_client.session, 1) &&
+                   !p9_session_fid_bound(&g_client.session, 2);
+    bool live = !g_client.dead;
+    u64 sent = g_mq.sends - sends;
+    if (reaped) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)staged, (u64)P9_SLOT_STAGED,
+        "control: the back-pressured closer's Tclunk is the one reservation, off the wire");
+    TEST_ASSERT(parked, "control: the walk parks while no reply is owed");
+    TEST_ASSERT(stopped, "the stopped walk parks for the stop, on its debug_rendez");
+    TEST_EXPECT_EQ(waiters_stopped, 1ull, "it left the send list: the closer alone waits there");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "control: fid 2's Tclunk went out");
+    TEST_ASSERT(closer_done, "control: that push woke the closer, which pushed");
+    TEST_EXPECT_EQ((u64)owed, (u64)P9_SLOT_OWED, "control: both Rclunks owed, unread");
+    TEST_ASSERT(still_stopped, "the walk stays stopped with replies owed");
+    TEST_EXPECT_EQ(sent_stopped, 2ull, "the stopped walk sent nothing: two Tclunks on the wire");
+    TEST_ASSERT(woke, "the resume ends the wait");
+    TEST_EXPECT_EQ((u64)(s64)g_fw_rc, 0ull, "the resumed walk reads an owed Rclunk and binds its fid");
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, 0ull, "the closer's Tclunk went out");
+    TEST_ASSERT(reaped, "both threads finished");
+    TEST_ASSERT(bound, "the walk's fid is bound");
+    TEST_ASSERT(clunked, "fids 1 and 2 are clunked");
+    TEST_EXPECT_EQ(reserved, 0ull, "no slot reserved");
+    TEST_EXPECT_EQ(unsent_after, 0ull, "no unsent reservation");
+    TEST_EXPECT_EQ(sent, 3ull, "two Tclunks and one Twalk reached the wire");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// ARCH 21.12: the session's death ends a slot wait. The walk waits on a full
+// table behind the reader (held here) for an owed Rclunk, and the session dies:
+// the walk answers -EIO at once, having built and sent nothing. A wait that did
+// not look for the death unwound its park at once, every time, and went on
+// waiting for a reader a dead session never has.
+void test_9p_client_full_fid_slot_wait_session_death(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == P9_SESSION_MAX_FIDS - 1, "the table filled with bound fids");
+    u64 sends = g_mq.sends;
+
+    int crc = p9_client_clunk_async(&g_client, 1);   // its Rclunk is owed, unread
+    enum p9_slot_room owed = p9_session_slot_room(&g_client.session);
+    dy_hold_reader(true);                            // the walk parks behind the reader
+    g_fw_rc = 0x7fffffff;
+    TEST_ASSERT(test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false), "walker");
+    TEST_YIELD_UNTIL((test_dying_parked(&g_fw) && g_client.send_waiters == 1) ||
+                     test_dying_done(&g_fw));
+    bool parked = !test_dying_done(&g_fw);
+    p9_client_mark_devgone(&g_client);              // the session dies
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool ended = test_dying_done(&g_fw);
+    int  rc = g_fw_rc;
+    if (!ended) test_dying_kill(&g_fw);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool reaped = test_dying_done(&g_fw);
+    if (reaped) test_dying_reap(&g_fw);
+    dy_hold_reader(false);
+    bool dead = g_client.dead;
+    u64 sent = g_mq.sends - sends;
+    if (reaped) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "control: fid 1's Tclunk went out");
+    TEST_EXPECT_EQ((u64)owed, (u64)P9_SLOT_OWED, "control: the table is full, its Rclunk owed");
+    TEST_ASSERT(parked, "control: the walk parks behind the reader");
+    TEST_ASSERT(dead, "control: the session is dead");
+    TEST_ASSERT(ended, "the session's death ends the wait");
+    TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-P9_E_IO, "the walk answers -EIO");
+    TEST_ASSERT(reaped, "the walk finished");
+    TEST_EXPECT_EQ(sent, 1ull, "the walk sent nothing: only the Tclunk reached the wire");
+}
+
+// ARCH 21.12: a slot wait is killable. The walk waits on a full table behind
+// the reader (held here) for an owed Rclunk, and its Proc is killed: it answers
+// -EIO having built and sent nothing, it leaves the send list, and the table is
+// as it was. A wait that did not look for its own death parked again and again
+// for a reply it will never use.
+void test_9p_client_full_fid_slot_wait_caller_death(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == P9_SESSION_MAX_FIDS - 1, "the table filled with bound fids");
+    u64 sends = g_mq.sends;
+
+    int crc = p9_client_clunk_async(&g_client, 1);   // its Rclunk is owed, unread
+    enum p9_slot_room owed = p9_session_slot_room(&g_client.session);
+    dy_hold_reader(true);                            // the walk parks behind the reader
+    g_fw_rc = 0x7fffffff;
+    TEST_ASSERT(test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false), "walker");
+    TEST_YIELD_UNTIL((test_dying_parked(&g_fw) && g_client.send_waiters == 1) ||
+                     test_dying_done(&g_fw));
+    bool parked = !test_dying_done(&g_fw);
+    test_dying_kill(&g_fw);                          // its Proc dies
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool ended = test_dying_done(&g_fw);
+    int  rc = g_fw_rc;
+    u64  waiters = (u64)g_client.send_waiters;
+    enum p9_slot_room after = p9_session_slot_room(&g_client.session);
+    u64  sent_dead = g_mq.sends - sends;
+    dy_hold_reader(false);                           // a wait still running may read now
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    if (!test_dying_done(&g_fw)) p9_client_mark_devgone(&g_client);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool reaped = test_dying_done(&g_fw);
+    if (reaped) test_dying_reap(&g_fw);
+    bool live = !g_client.dead;
+    if (reaped) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "control: fid 1's Tclunk went out");
+    TEST_EXPECT_EQ((u64)owed, (u64)P9_SLOT_OWED, "control: the table is full, its Rclunk owed");
+    TEST_ASSERT(parked, "control: the walk parks behind the reader");
+    TEST_ASSERT(ended, "the death ends the wait");
+    TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-P9_E_IO, "the dead walk answers -EIO");
+    TEST_EXPECT_EQ(waiters, 0ull, "it left the send list");
+    TEST_EXPECT_EQ((u64)after, (u64)P9_SLOT_OWED, "the table is as it was: the Rclunk still owed");
+    TEST_EXPECT_EQ(sent_dead, 1ull, "the dead walk sent nothing");
+    TEST_ASSERT(reaped, "the walk finished");
+    TEST_ASSERT(live, "the session lives");
+}
+
 // The read X waits behind the held reader with its Rread queued and is stopped
 // there (^Z). The reader departs with nobody to designate, and X resumes. X
 // must then take the role and read its own reply. Parked in place, it re-checked
