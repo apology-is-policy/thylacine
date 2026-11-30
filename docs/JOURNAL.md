@@ -22,6 +22,53 @@ needed the operator.
 
 
 ---
+## 2026-11-30 06:12Z to (running): Stratum (aq)+(as), the add protocol modelled first
+
+**Vote 163** came back while I waited, with no lease held. All four
+answers were the recommended options: Q1 a pool with a dead device opens
+read-only, then a declare-dead removal; Q2 an add's reservation goes under
+the old roster; Q3 a newest-first scan; Q4 keep the retry rule documented.
+Recorded in memory, never re-ask.
+
+**Two losses while I waited, neither of them my doing.** The t7 TLC run was
+killed by SIGKILL at 2026-11-26 06:18:07Z, about 35 h in, with no
+violation in 13410453 distinct states at depth 53. The sender is unknown;
+memory pressure is a guess, not a finding. Ref 10's quorum row now says
+so (Stratum main `3d0daf2`). Then files more than about 3 days old left
+the scratchpad and /tmp with no reboot: its metadir state, `tlc.sh`, and
+`/tmp/tla2tools.jar`, which I re-downloaded per SPEC-POLICY. Lesson
+recorded: a long run's checkpoints go to a durable path.
+
+**Spec before code.** quorum.tla has a fixed device set, so the add
+protocol got a new module, `specs/roster.tla` (`aq` WIP `1f73654`). It
+covers an add across crashes, plain opens from either roster, the scan,
+claims and a later commit. The pick is modelled as sync.c codes it. Three
+of my modelling errors were caught by reading traces before believing
+them: a same-roster tie refused, either content taken where the code
+takes the largest group, and a blank slot counted as hidden (sync.c:2549:
+a blank slot counts nothing).
+
+What the model showed beyond the vote:
+- **The add final needs a joint acknowledgement**: every new device plus a
+  quorum of the old. At R1's quorum alone the plain open from R0 rolls the
+  add back (`roster_q1ack_buggy`, 3 old + 2 new).
+- **The plain open must check the other rosters named on its devices.**
+  Without that, an R0 claim acknowledged beside the add's unacknowledged
+  final is lost to the plain open from R1 (`roster_plain_buggy`, even with
+  one new device).
+- **One device per add commit.** With two, the old and new quorums need
+  not intersect and the scan meets a genuine ambiguity
+  (`roster_k2_buggy`). This is Raft's single-server membership change.
+- **The scan's tie rule** prefers the content that could have been
+  acknowledged in its own roster.
+
+With these, 3+1 holds every invariant (227276 states). But 3+1 with one
+fault breaks safety: newest-first ignored R0's refusal, which came from
+the unknown vote, and answered R1 over an acknowledged R0 claim. So the
+Q3 rule as worded is unsound in the add direction. Removes have to be
+modelled before (as)'s stale-roster refusal can be ignored, and a
+follow-up vote (164) is likely.
+
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
 Private worktree `stratum-private/stuv-work`, branch `stuv` off main
