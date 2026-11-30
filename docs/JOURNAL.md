@@ -22,6 +22,62 @@ needed the operator.
 
 
 ---
+## 2026-11-30 (corona, 06:50Z-08:00Z): the survivors answered; they find two more masks my draft made, and a moved report
+
+Every survivor of the close's first battery (wit19/disc19.out) now has a kill shape or a probe. Building them found three
+defects, each enqueued in OPEN-BUGS before its fix:
+
+- S21-15 (a MASK; a regression against the landed round 17 close): group_params() skipped every parameter that is an
+  operand of `##`, but `x ## e` with e empty is x itself. `#define ONE(x, e) TWO x ## e` called as `ONE(({ volatile u32 *h
+  = o, *g = 1; }), )` puts the statement expression after TWO, whose call splits it: text green, F red (R19g24b; R19g24 the
+  left-operand face). 9422ec814's checker is red on both, 531e483bc's green. Fixed by patch19o, paste_text(): a group
+  pastes with no token, so it lands where its paste chain begins; `, ## __VA_ARGS__` keeps its comma.
+- S21-16 (a MASK; a regression against 9422ec814, which is red on it): ends_former() and receiver() took a variadic tail
+  the call omits to be the last named argument. `ID(TWO Q(static)({ .. }))` with `#define Q(a, ...) __VA_ARGS__`: Q(static)
+  expands to nothing, so the group follows TWO: text green, F red (R19va0; R19va0r the receiver face). Fixed by patch19p,
+  tail_index(), which returns None for an omitted tail; an empty-tail case (R19va0g) pins the precise reading.
+- S21-17 (a moved report, F red, so the gate is red; older, also in 9422ec814's checker): a parameter named like a
+  yielding macro and called in the body is read as that macro (`#define OUT(ADD) ADD(g, 1)[0]` used as `OUT(PICK)`). I
+  LISTED it beside its listed sibling, "an argument named like a macro of its spelling chain". A fix needs argument-relative
+  reports in body templates, which the template machinery does not have. It is pinned as an F case expecting the F line.
+
+Wrong turns, each caught by a control:
+
+- The first e4 probe reported 0 differences over every case and shape (1503 s wall, 29.5 s user; host load 32-40 at
+  07:11Z). Its control, filtered on `#define` text, then showed 0 calls on shapes where I expected calls. pointer_uses()
+  reads the view, where every #define head is blank, so the filter could never match. Refiltered on body text, resolve()
+  reaches a body's own parameter only when that parameter is named like a yielding macro and called (R19e4g, e4h). There
+  the two lookups differ (86 against 57, 86), but the verdicts are equal and F is red on both. So e4 is equivalent in
+  verdict, probed.
+- f11's first shape (`int E __VA_ARGS__`) was red on the real checker. It is the listed S21-4 class, a type the body
+  supplies. `static E __VA_ARGS__` with the type in the arguments kills f11.
+- J3's round 18 shape stopped discriminating once 19b made a FOR word's group a for header only when it holds a top-level
+  `;`. A parameter literally named `for` restores the kill (R19j3h). The first try failed because shadowed() reads only
+  header typedef names, so the typedef had to move into a header.
+- n2 (a macro named like a function is never a yield) survived R19c6-c8. A call where the macro is in force is caught
+  anyway, through the function's own declaration. R19c9 declares the function after an #undef, and kills n2.
+- l4 and l6 survived R19m3, which params_group() decides alone. They differ only for a plain declarator, which binds
+  nowhere in such a group. That turns into a mask when the macro's body scopes the declarator away (`{ a; } b`): R19l6,
+  R19l4c.
+
+Counts and evidence:
+
+- Killed by new shapes: d2 (F cases R19d2, d2b), f7, f11, f13, g9, g12, g13, g16, g23, J3, MBE. g25 is killed by the
+  existing S21va1 (an identical shape). c2/c3 are moot after 19n; its mutants n1 and n2 are killed by R19c2 and R19c9.
+- Argued, with the probe running (wit20/probe_eq.py; output wit20/probe_eq.out): f6 (arity), f9 (a painted macro ends in a
+  function call), MB3 (a `{` directly in `[` is a compound literal, a listed F-red), MB4 (a stringized parameter), MB9 and
+  D3 (the S19-3 class), m3.
+- muts_r20.py, the second battery: 50 mutants (16 re-anchored; the own and spread arms; the 19l, 19m, 19n, 19o and 19p
+  arms). The targeted shapes kill every one except f6 (argued) and m3 (left to the battery).
+- gen19 gains 38 text and 3 F cases; patch19r carries the docstring. The final build is cmf_r19a 4a465737 (code
+  cmf_r19v fe4eff26). Its full self-test is NOT yet run.
+- Tools rewritten after the sweep: tree8.py, legdiff21.py, and wit20/sweep20.py (probe3.py was lost too). The kernel build
+  is configured with no compile (r19-live/kbuild: 276 units, none missing).
+
+Next: probe_eq's result, then the full self-test (st19.sh), the disc20 battery, tree8 and legdiff21, sweep20, the docs
+pass, and the close commit.
+
+---
 ## 2026-11-30 (corona, 06:13Z-06:50Z): the scratchpad was swept; the survivors find four more defects, three of them older masks
 
 The session resumed five days after the checkpoint and every file under the scratchpad was gone, with no reboot (up 13
