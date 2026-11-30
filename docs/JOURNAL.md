@@ -22,6 +22,39 @@ needed the operator.
 
 
 ---
+## 2026-11-30 (corona, 08:40Z-13:55Z): the second battery, a number read as a macro, a clean sweep
+
+The second battery (wit20/disc20.out, on 70c34474) ran 164 mutants in 2.9 h wall and 1153 s CPU: 156 killed, 8 survived.
+Four of the kills said HANG, and the 1200 s alarm is wall-clock on a mac at load 50-60. MB3's and D3's cannot be hangs: the
+probe had computed their mutant values at every site, over every case and shape, and each returned and matched. So they
+survive, argued. o6 and MB15 went through a CPU-capped run (wit20/hangchk.py: RLIMIT_CPU with a stack dump at the limit).
+Each needed about 68 s of CPU, like any full pass, and each failed cases: real kills, slow ones.
+
+Building kills for the survivors:
+- G7 (only a literal `for` heads a for header) passed my first shape because macro_call_at() catches a FOR word that begins
+  its statement before for_group() is asked. `if (c) FOR (volatile u32 *g = o; ..)` kills it (R19G7c, a mask).
+- t5 resolves an omitted tail to the literal name TWO, so it hides wherever the splitter is TWO; R19t5a names it SPL.
+- o5 (an empty definition asked under own=False) passed R19o5a, but the real checker was red there too, and in C that
+  shape is green (`ONE(E2(0) ({ .. }), 0)`, the empty E2 in force). Tracing landing() found why: E2's dead definition ends
+  in its parameter, so ends_former() asks call_former() about the argument `0`. ident_at() accepts a digit, and unseen_word()
+  calls `0` a word the text cannot name -- a function-like macro it cannot see. Enqueued as S21-19 (11:46:18Z), a false red.
+  I first attributed it to unseen_word()'s age (531e483bc); measuring said otherwise: 531e483bc's checker is green on R19o5a,
+  9422ec814's red. The round 17 close made it, when call_former() began asking function-like openers. patch19u: a word
+  beginning with a digit is never unseen. With it, o5 and o6 are killed by R19o5a, and so is the mutant of the fix.
+
+The checker is 4267ca68: self-test 1283 cases as expected (297 through clang), RC 0. probe_eq2 now counts how often each
+site is reached, because a probe that finds nothing must show it looked. o3's path was reached 20 times with no divergence
+(its argument: a macro outside the openers cannot end in a former through any non-empty definition, and painting only turns
+True to False); MB3, MB4 and D3 were reached 168, 14 and 26 times, none diverging. Whole tree: errs 0, [271, 73, 30];
+legdiff against e11b4c291's checker: A 25 D 56 E 22, 0 lines differing.
+
+The sweep (1302 shapes, 9422ec814's text against this checker's): 66 turn, each a finding's fix, the close's own, or
+R15VX7 (not C). F adds a line on 48. I nearly enqueued R19e4c, `#define OUT(x) (x + g)[0]` text green and F red, until a
+plain `(1 + g)[0]` showed the same: the text misses a commuted offset, which is a listed gap (`*(k + p)`). Every other F
+addition is a listed item, a pinned case, F refusing a site outside the tree or a macro step, or a unit clang cannot parse.
+
+The final battery is running on 4267ca68. Nothing has landed; S21-15..19 stay OPEN.
+
 ## 2026-11-30 (corona, 07:53Z-08:40Z): the probe overturns two arguments; one mutant was right about C
 
 The instrumented probe (r19-live/wit20/probe_eq.py; 1310 s wall, 70.8 s CPU at load 27-46) ran the real checker with each
