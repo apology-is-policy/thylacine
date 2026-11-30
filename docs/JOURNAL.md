@@ -22,6 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-11-30 (corona, 07:53Z-08:40Z): the probe overturns two arguments; one mutant was right about C
+
+The instrumented probe (r19-live/wit20/probe_eq.py; 1310 s wall, 70.8 s CPU at load 27-46) ran the real checker with each
+argued mutant's site computed both ways over every self-test case and every shape. The real checker passed every case; the
+clang-query cache had no miss. It logs where a site's answer differs, not whether a verdict does, so each divergence then went
+through a small runner (wit20/kcase.py: a mutant on named self-test cases; its control, r20:t1, fails its case as it must).
+
+- MB3, MB4 and D3 never diverge anywhere. MB9 diverges once (an F case) and m3 once (a case), with verdicts unchanged; four m3
+  shapes (R19m3a-d) agree too. These stay argued, now with the probe behind the argument.
+- f6 diverged inside a body, at `T2W(__VA_ARGS__)`. My argument -- a call holding fewer arguments than its definition reads is
+  invalid C -- holds only at top level: in a body, a variadic tail or an argument expanding to commas supplies the rest.
+  R19f6a (`#define ONE(...) T2W(__VA_ARGS__)`, `ID(ONE(0, TWO)({ .. }))`) and R19f6b (an object-like `P` holding `0, TWO`) are
+  red on the real checker and green on f6, with F red: f6 is a mask, and the argument was wrong.
+- f9 says a call of a macro being resolved ends in no former, where the real checker said it may. clang -E settles it
+  (scratchpad pp/p1.c): `A(1) (2)` with `#define B(y) A(y)` and `#define A(x) B(0)` gives `A(0) (2)`; a bare name the same
+  (`C (2)`). C paints the macro there. So the mutant was RIGHT and the real checker had a false red: R19f9c, valid C, is red
+  on the draft and on 9422ec814's checker, green on f9, and F (which parses it) sees no access. Enqueued as S21-18 (08:15:32Z)
+  before the fix. The docstring did list "two ending in each other's calls", but under the reason "a body's parameter reads
+  as any argument", which R19f9c does not have: the listing hid a two-line exact fix.
+
+What makes the fix sound is what seen holds. It grows only where ends_former() enters a macro's body (`seen | {w}`);
+call_group()'s own seen never reaches call_former(). So seen is exactly the set of macros whose expansion encloses the text
+being read, and C paints every one of them there. The argument route must NOT add w: a call of w inside w's own argument
+expands at prescan (`W(W(TWO))` still calls TWO).
+
+My first word-branch shape was invalid C: a painted name can only start a function call, and `A ({ .. })` hands the function a
+compound statement. clang-query refused it, which is what F is for. The valid form puts the painted name on a definition that is
+not in force at the use (R19f9e). patch19s puts the parameter, paste and unseen-word answers first and then the seen check, at
+both sites. patch19t drops the listing's "two ending in each other's calls"; S21rc1 stays red as an instance of the clause
+before it. Four mutants of the fix (the old answer at each site; seen before a parameter at each) are killed by R19f9c,
+f9e, f9f and f9g, the last two as masks.
+
+The checker is now 70c34474 (4a465737 kept). Its full self-test: 1280 cases as expected (297 through clang), RC 0, 572.5 s wall
+and 67.1 s CPU. The second battery (disc20: 164 mutants, 52 with moved anchors skipped) is running on a frozen copy. Nothing has
+landed; S21-15 to S21-18 stay OPEN until the close commit.
+
 ## 2026-11-30 (corona, 06:50Z-08:00Z): the survivors answered; they find two more masks my draft made, and a moved report
 
 Every survivor of the close's first battery (wit19/disc19.out) now has a kill shape or a probe. Building them found three
