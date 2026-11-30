@@ -22,6 +22,52 @@ needed the operator.
 
 
 ---
+## 2026-11-30 (corona, 21:48Z-22:30Z): round 19 reproduced whole; the close's draft passes its self-test
+
+Round 19 (Opus 5.5 reviewing Opus 5.5) came back DIRTY, 0/0/0/9, on cb7b05087. I copied the reviewer's 58 shapes unchanged
+into r8/s23/rv/ and ran them on 9422ec814's checker and the close's (s23/repro23.out, 126 s wall): every row of the report's
+tables reproduced, and nothing in it was wrong. The triage is work/nov03-mm1/mfl-triage-r19.txt.
+
+The fixes were re-derived, not copied, and two differ from the report's proposals:
+- **Braces (P3-2).** The report suggested climbing braces only up to a macro's `(`. Restricting the climb would mask a macro
+  the text cannot see, so landing() climbs every brace and bracket, and the `(` it reaches decides as any other does. A
+  compound literal in a function's argument (CL2) then reads as the listed false red `F(({ .. }))`. It is pinned, and the
+  listed item now says braces group nothing there.
+- **The #undef rule (P3-5).** The report suggested making the rule include-aware. The text has no include graph anywhere,
+  so I decide where C does instead: at_uses() takes the definition in force at every place the macro holding the body
+  expands (use_sites()), where all agree; else it falls back to the header's.
+
+Building the close turned up more faces:
+- **S23-1:** a regression of the round 18 close, the bracket face of P3-2 (B3).
+- **S23-2:** a census face of my own P3-1 fix. stmt_start() reads STMT_MACROS, and the header level reaches it. The corrected
+  census caught it before any run.
+- **Four more masks of cb7b05087 (A1, A2, A4, A5):** a call after a statement macro, a call after a loop macro's head,
+  braces with a designator, and an alias of an alias. The draft already turns each red.
+- **S23-3:** an older false red (A9). A group after a comma-ending expansion in an object-like body that is used outside
+  every macro's argument goes red, because the verdict is per-body. It is to be listed and pinned.
+
+Each was enqueued in OPEN-BUGS.
+
+Wrong turns:
+- **V6b.** Its remaining moved report looked like a hole in the use-site rule. Probing V6d and V6e put it on the listed
+  "second definition of a hot macro". In V6d the holder's second definition is not hot, and the rule is exact there; in V6e,
+  with no header at all, it is still red.
+- **use_sites().** My first draft returned None on a cycle of bodies. A cycle expands nowhere, because C paints it, so the
+  exact answer is no sites.
+
+Evidence on the draft cmf_r20a (9eec6930):
+- **Self-test:** 1344 cases as expected, 308 through clang, RC 0 (st20_b.out).
+- **Whole tree:** errs 0, [271, 73, 30], 165 s.
+- **Text legs** against e11b4c291: A 25, D 56, E 22, 0 lines differing.
+
+A census self-test case pinned the old rule (a read into a local after a clear, expected clean). That read is exactly the
+P3-9 hole, so the case now expects the report.
+
+The battery had started at 22:25:56Z. I stopped it at once to add A1, A2, A4, A5 and A9 as cases first, so that the battery,
+the self-test and the commit all measure one checker.
+
+
+---
 ## 2026-11-30 (corona, 13:58Z-20:47Z): a self-audit beside the final battery finds five masks in the close's draft
 
 The final battery on the draft 4267ca68 (disc20c) started at 13:53:29Z. While it ran I began the self-audit owed for round 19,
