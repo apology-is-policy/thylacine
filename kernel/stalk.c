@@ -412,7 +412,8 @@ struct Spoor *stalk_union_create_member(struct Proc *p, struct Spoor *base,
     }
     union_members_release(&um);
     // cm NULL + *errp 0  -> no MCREATE member (caller: -T_E_ACCES);
-    // cm NULL + *errp IO -> the first MCREATE member failed to cross;
+    // cm NULL + *errp set -> the first MCREATE member failed to cross (its
+    //                       reason: the Dev's, else IO);
     // cm NULL + *errp NOMEM -> the snapshot could not be taken.
     return cm;
 }

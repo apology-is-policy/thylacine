@@ -59,6 +59,19 @@
 (*   - Holding a fid, using it, closing it and beginning a walk are a      *)
 (*     program's choices: no fairness. A process that holds its files      *)
 (*     forever is what ENFILE answers.                                     *)
+(*   - The closer's Tclunk for a taken-back fid (KClose) has no fairness:  *)
+(*     the code keeps the fid bound when the hand-off is refused or its   *)
+(*     entry cannot be allocated, and the closer's own send can be        *)
+(*     back-pressured. Until it is sent, the slot counts as bound, which  *)
+(*     ENFILE answers. (Round 2 F3: dropping that fairness left every     *)
+(*     count and verdict unchanged.)                                      *)
+(*   - ReaderActive counts every thread owed a reply (sent, using, recv)  *)
+(*     as a reader, and ReplyWalk/UseDone assume each reads its own. In   *)
+(*     the code a debugger-stopped sync op gives up the reader role and   *)
+(*     reads nothing while stopped; the slot waiter then elects itself    *)
+(*     and reads. The code is at least as live, but the model's Recv      *)
+(*     guard is not the code's (!c->reader_active): a waiter reading a    *)
+(*     stopped op's reply is the 8c-3 stop rules' claim, unchecked here.  *)
 (*   - Loom walks run only on private sessions, where no sync walk runs    *)
 (*     and READY holds a queued walk back while a slot is owed so that IO  *)
 (*     reads the reply: outside this model.                                *)
@@ -150,7 +163,8 @@ Close(s)     == st[s] = "bound" /\ Set(s, "cstaged")
 CPush(s)     == st[s] = "cstaged" /\ Set(s, "closing")
 \* Killed between the build and the push: taken back, no frame; the fid is
 \* bound again and handed to the closer kthread (FID-LIFECYCLE section 9),
-\* which no stop parks: its Tclunk reaches the wire.
+\* which may send its Tclunk, or not (no fairness): until it does the slot
+\* is a bound fid.
 CTakeBack(s) == st[s] = "cstaged" /\ Set(s, "kbound")
 KClose(s)    == st[s] = "kbound" /\ Set(s, "closing")
 
@@ -168,7 +182,7 @@ Next ==
 
 \* The server answers; a waiter keeps trying; a reader reads what is on the
 \* wire; a stopped sender is resumed or killed. No fairness on Begin, Use,
-\* Close, Quit (choices).
+\* Close, Quit (choices), nor on KClose (see the abstractions).
 Fairness ==
     \A s \in Sync :
         /\ SF_vars(Take(s))
@@ -176,7 +190,6 @@ Fairness ==
         /\ SF_vars(Recv(s))
         /\ WF_vars(WPush(s) \/ WTakeBack(s))
         /\ WF_vars(CPush(s) \/ CTakeBack(s))
-        /\ WF_vars(KClose(s))
         /\ WF_vars(ReplyWalk(s))
         /\ WF_vars(UseDone(s))
         /\ SF_vars(ReadClunk(s))

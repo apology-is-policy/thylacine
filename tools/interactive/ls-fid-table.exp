@@ -8,15 +8,17 @@
 # the owed replies and waits for a slot, and a table holding only bound fids
 # answers ENFILE.
 #
-# A holder keeps 512 files open in the background, so the filler meets the
-# session's limit (1024 fids, every Proc's) before its own descriptor table's
-# (1024 handles). Verdicts: the filler's refusal is errno 23 (ENFILE); the
-# filler then closes 8 and opens once at once -- their Rclunks still owed and
-# nothing of the shell's between -- and that open must succeed, so the walk
-# itself read an owed reply (a kernel answering ENFILE without reading refuses
-# it 23, the as-built one 5, a wait that never reads times out); after it
-# exits, the stop file can be made, the holder exits (its wait for the stop
-# file is itself a walk), and a mkdir in the home works.
+# A holder keeps 512 files open and runs the filler as its child, so the filler
+# meets the session's limit (1024 fids, every Proc's) before its own descriptor
+# table's (1024 handles). The holder waits in waitpid, which sends nothing on
+# the 9P session, and the shell waits for the holder, so nothing but the filler
+# reads the root session's replies while it runs. Verdicts: the filler's
+# refusal is errno 23 (ENFILE); the filler then closes 8 and opens once at
+# once, their Rclunks still owed, and that open must succeed, so the walk itself
+# read an owed reply (a kernel answering ENFILE without reading refuses it 23,
+# the as-built one 5, a wait that never reads times out, since no other reader
+# drains them); the holder lets go once the filler exits, and a mkdir in the
+# home works.
 #
 # Discipline (lib.exp): match command OUTPUT, never typed input; one unique
 # upper-case token per step. The holder's lines arrive asynchronously, so the
@@ -44,7 +46,7 @@ lc_boot
 lc_login michael correct-horse-battery-staple-v1
 
 set h /home/michael
-ft_status ftpre "rm -f $h/fidt $h/fidt.stop; rm -rf $h/fidt.d"
+ft_status ftpre "rm -f $h/fidt; rm -rf $h/fidt.d"
 if {[ft_status ftmk0 "mkdir $h/fidt.d && rmdir $h/fidt.d"] != 0} {
     lc_fail "LS-FID-TABLE: control: mkdir+rmdir in the home failed before any fill"
 }
@@ -54,24 +56,13 @@ if {[ft_status ftmkf "echo fidt > $h/fidt"] != 0} {
 
 global lc_cmd_timeout timeout
 set timeout $lc_cmd_timeout
-lc_send "/bin/pouch-hello-fdfull $h/fidt hold 512 $h/fidt.stop &"
+lc_send "/bin/pouch-hello-fdfull $h/fidt duo 512; echo ftfill-\$status | tr a-z A-Z"
 expect {
-    -re {FDFULL: holding ([0-9]+) descriptors \(errno ([0-9]+)\)} {
+    -re {FDFULL: holding ([0-9]+) descriptors \(errno ([0-9]+)\)\r} {
         set held $expect_out(1,string)
         set herr $expect_out(2,string)
+        exp_continue
     }
-    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction while the holder opened its files" }
-    timeout           { lc_fail "timeout (${lc_cmd_timeout}s): the holder never said how many it holds" }
-    eof               { lc_fail "unexpected EOF while the holder opened its files" }
-}
-lc_step "saw: the holder holds $held (errno $herr)"
-if {$held != 512} {
-    lc_fail "LS-FID-TABLE: the holder opened $held of 512 (errno $herr) before any filler ran"
-}
-
-set timeout $lc_cmd_timeout
-lc_send "/bin/pouch-hello-fdfull $h/fidt census; echo ftfill-\$status | tr a-z A-Z"
-expect {
     -re {FDFULL: filled ([0-9]+) descriptors, then errno ([0-9]+) } {
         set n $expect_out(1,string)
         set e $expect_out(2,string)
@@ -86,15 +77,28 @@ expect {
         set re $expect_out(1,string)
         exp_continue
     }
+    -re {FDFULL: holder done: spawn (-?[0-9]+), wait (-?[0-9]+), census exit (-?[0-9]+)\r} {
+        set hspawn $expect_out(1,string)
+        set hwait  $expect_out(2,string)
+        set hexit  $expect_out(3,string)
+        exp_continue
+    }
     -re "FTFILL- (\[0-9\]+)\r" { set frc $expect_out(1,string) }
     -re {EXTINCTION:} { lc_extinction_fail "kernel extinction while the filler filled the table" }
-    timeout           { lc_fail "timeout (${lc_cmd_timeout}s) while the filler filled the table" }
+    timeout           { lc_fail "timeout (${lc_cmd_timeout}s) while the filler filled the table: a walk on a full table that waits without reading never gets a slot, since nothing else reads the session" }
     eof               { lc_fail "unexpected EOF while the filler filled the table" }
 }
-if {![info exists n]} {
-    lc_fail "LS-FID-TABLE: the filler exited $frc without saying how many it opened"
+if {![info exists held]} {
+    lc_fail "LS-FID-TABLE: the holder exited $frc without saying how many it holds"
 }
-lc_step "saw: the filler opened $n, then errno $e, and exited $frc"
+lc_step "saw: the holder holds $held (errno $herr)"
+if {$held != 512} {
+    lc_fail "LS-FID-TABLE: the holder opened $held of 512 (errno $herr) before the filler ran"
+}
+if {![info exists n]} {
+    lc_fail "LS-FID-TABLE: the holder exited $frc and the filler never said how many it opened"
+}
+lc_step "saw: the filler opened $n, then errno $e"
 if {$n < 256} {
     lc_fail "LS-FID-TABLE: the filler was refused (ENFILE) after only $n opens beside the holder's 512"
 }
@@ -105,31 +109,18 @@ lc_step "saw: the reopen after 8 closes: errno $re"
 if {$re != 0} {
     lc_fail "LS-FID-TABLE: with 8 Rclunks owed, the filler's reopen was refused errno $re; a walk on a full table reads an owed reply and gets the slot"
 }
-
-set done 0
-set timeout $lc_cmd_timeout
-lc_send "touch $h/fidt.stop; echo ftstop-\$status | tr a-z A-Z"
-expect {
-    -ex "FDFULL: hold done" { set done 1; exp_continue }
-    -re "FTSTOP- (\[0-9\]+)\r" { set stop $expect_out(1,string) }
-    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction while the stop file was made" }
-    timeout           { lc_fail "timeout (${lc_cmd_timeout}s) while the stop file was made" }
-    eof               { lc_fail "unexpected EOF while the stop file was made" }
+if {![info exists hexit]} {
+    lc_fail "LS-FID-TABLE: the holder exited $frc without saying how the filler went"
 }
-if {!$done} {
-    lc_within 60 {
-        -ex "FDFULL: hold done" { set done 1 }
-        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction while the holder let go" }
-        timeout {}
-        eof     { lc_fail "unexpected EOF while the holder let go" }
-    }
+lc_step "saw: holder spawn $hspawn, wait $hwait, filler exit $hexit, holder exit $frc"
+if {$hspawn != 0 || $hwait != 0 || $hexit != 0 || $frc != 0} {
+    lc_fail "LS-FID-TABLE: the holder's run of the filler went wrong: spawn errno $hspawn, wait errno $hwait, filler exit $hexit, holder exit $frc"
 }
-lc_step "saw: stop file status $stop, holder exited $done"
 set mk [ft_status ftmk1 "mkdir $h/fidt.d && rmdir $h/fidt.d"]
-if {$stop != 0 || !$done || $mk != 0} {
-    lc_fail "LS-FID-TABLE: after the fill the session did not recover: making the stop file exited $stop, the holder [expr {$done ? {exited} : {did not exit within 60 s}}], mkdir+rmdir exited $mk"
+if {$mk != 0} {
+    lc_fail "LS-FID-TABLE: after the fill the session did not recover: mkdir+rmdir in the home exited $mk"
 }
-ft_status ftclean "rm -f $h/fidt $h/fidt.stop"
+ft_status ftclean "rm -f $h/fidt"
 lc_pass "LS-FID-TABLE: a full fid table answers ENFILE, and the session recovers once its holders exit"
 
 lc_quit
