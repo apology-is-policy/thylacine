@@ -6814,10 +6814,12 @@ void test_9p_client_full_fid_push_wakes_staged_walk(void) {
 // ARCH 21.12: a send pushes before a pending stop parks its sender. The closer
 // is back-pressured with its Tclunk spilled, and a walk on the full table parks
 // without reading. The ring then has room and the closer is stopped: the stop
-// wakes it, and it must push before it parks for the stop, so the walk reads
-// the Rclunk while the closer is still stopped. Parked with its frame off the
-// wire, the closer would hold the slot with no reply owed for as long as the
-// stop lasts.
+// wakes it, and it must push before it parks for the stop. Parked with its
+// frame off the wire, the closer would hold the slot with no reply owed for as
+// long as the stop lasts. The push is observed directly (no reservation left
+// unsent once the closer has parked or finished), apart from its consequence,
+// the walk reading the Rclunk while the closer is stopped, which also needs
+// the push's wake.
 void test_9p_client_full_fid_push_precedes_stop(void) {
     int up = full_fid_up();
     u32 walked = up == 0 ? full_fid_fill() : 0;
@@ -6837,6 +6839,10 @@ void test_9p_client_full_fid_push_precedes_stop(void) {
                      test_dying_done(&g_fw));
     bool parked = !test_dying_done(&g_fw);
     dy_stop(&g_dy, /*job=*/false);                   // the ring has room now
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_dy) || dy_stop_parked(&g_dy));
+    spin_lock(&g_client.lock);                       // no walk mid-build: its own slot
+    u64 unsent_stopped = (u64)p9_session_n_unsent_slots(&g_client.session);
+    spin_unlock(&g_client.lock);                     // goes out under the same hold
     TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
     bool walked_stopped = test_dying_done(&g_fw);
     int  rc_stopped = g_fw_rc;
@@ -6855,8 +6861,10 @@ void test_9p_client_full_fid_push_precedes_stop(void) {
     TEST_EXPECT_EQ((u64)staged, (u64)P9_SLOT_STAGED,
         "control: the back-pressured closer's Tclunk is the one reservation, off the wire");
     TEST_ASSERT(parked, "control: the walk parks while no reply is owed");
+    TEST_EXPECT_EQ(unsent_stopped, 0ull,
+        "the stopped closer pushed its Tclunk before it parked: no reservation off the wire");
     TEST_ASSERT(walked_stopped,
-        "the stopped closer pushed before it parked: the walk finished while it was stopped");
+        "the push woke the walk, which finished while the closer was stopped");
     TEST_EXPECT_EQ((u64)(s64)rc_stopped, 0ull, "the walk read the Rclunk and bound its fid");
     TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, 0ull, "the closer's Tclunk went out");
     TEST_ASSERT(reaped, "both threads finished");
