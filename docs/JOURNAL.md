@@ -22,6 +22,67 @@ needed the operator.
 
 
 ---
+## 2026-11-30 (corona, 13:58Z-20:47Z): a self-audit beside the final battery finds five masks in the close's draft
+
+The final battery on the draft 4267ca68 (disc20c) started at 13:53:29Z. While it ran I began the self-audit owed for round 19,
+on the draft itself (r8/s22; work/nov03-mm1/mfl-self-r19.txt), starting with the omitted-tail rule S21-16 had just added.
+
+- **S22-1 (masks, F red).** tail_index() calls a variadic call with fewer arguments than its named parameters plus one an
+  omitted tail. Inside a body, though, a parameter's argument is prescanned, commas and all, before the rescan splits the call:
+  `#define ONE(...) T2V(__VA_ARGS__)` used as `ONE(0, TWO)` gives T2V(0, TWO). S22va1-va3 were green on the draft and red on
+  9422ec814's checker. A bisect over the patch levels put it at patch19p, S21-16's own fix.
+- **S22-2 (masks).** ends_former() reads the argument a body's call ends in by its index, and a parameter before that argument
+  can shift it the same way (`#define P 0, TWO` handed to `F3(x, (0))`). My first shapes used `0` as the decoy argument, and
+  they were red until patch19u (S21-19) removed `0`'s accidental cover as an unseen macro, green after it.
+  With a `(0)` decoy the mask dates from patch19f (OP1's arg route), and 531e483bc's checker shows it too.
+- **S22-4, S22-5, S22-3.** received() and receiver() index arguments the same way (S22sh5p, older; S22rc3, a regression).
+  landing() reads a #define body that call_group() hands it with no parameters at all, so a body's own `__VA_ARGS__` before a
+  group formed no call: `#define V(...) __VA_ARGS__ ({ .. })` used as `V(TWO)` (S22bp1, green on every checker back to
+  531e483bc). And a group after `#define Q 0,` in a macro's argument becomes the next argument once the body places it
+  (S22sh4p, older).
+
+Each was enqueued in OPEN-BUGS before any fix (14:02:56Z, 14:09:23Z, 14:16:25Z, 14:18:57Z). Once the draft was known to hold
+masks the battery could only measure a checker about to change, so I stopped it at 54 of 165 (51 killed; e4, MB3 and D3
+survived, all three in the argued set).
+
+The fix (patch19v): an argument holding a body's parameter, at or before the one read, answers as a parameter does
+(holds_param(), shift_spans()). landing() takes the body's own parameters. comma_end() lands a group after an expansion that may
+end in a comma as a call's. That last one is fail-safe, not exact: the exact answer needs a spread landing for every
+non-variadic parameter. Its false-red face (S22cc1) and the per-body face of the parameter rule (S22rc3c: one use with commas
+makes every use red) are pinned and listed.
+
+Wrong turns:
+- My first receiver shape gave a one-parameter macro a group whose braces hold a comma. That is no valid C: braces protect
+  nothing from the split.
+- The second (KEEP2) was red already, a false red of the model.
+- The receiver route needs the group first IN an argument of the made call, not as its whole argument list.
+- A sed filter of mine matched across two reports and made a D-leg report look dropped. The raw output still had it.
+
+Two mutants of comma_end()'s painting checks die only by RecursionError. So S22cs1 and S22cs2 are kept as cases: a function
+named like its own self-referential macro, a common idiom.
+
+Evidence:
+- **4754e40a:** self-test 1310 cases (297 through clang), RC 0 (st19_e.out). The 1307 cases before cs1, cs2 and rc5 passed on
+  d1191d5f, so no existing case flipped.
+- **Whole tree:** errs 0, [271, 73, 30], 653.5 s (tree8_e.out).
+- **Text legs:** A25, D56, E22, 0 lines differing (legdiff_e.out).
+- **Delta sweep** (sweep22.out, 1347 shapes): 33 turns, all S22 but one, S19fw3, a TIMEOUT. The sweep ran 4.3 h wall for
+  1122 s of CPU. Measured alone, S19fw3 takes 0.5 s of CPU and is green on both checkers, so only the duration differed.
+- **Mutants:** muts_r21.py holds 23 new arms plus the 8 older mutants whose anchors 19v moved, re-anchored.
+
+The final battery (disc20e.out, on 4754e40a) ran 188 in 3476 s wall and 770 s CPU: 180 killed (5 by a crash, none by the alarm)
+and 8 survivors. Seven are the argued set. The eighth, r20:q4 (seen asked before a parameter), had lost its kill: R19f9g's route
+now ends at holds_param(), because A's body hands B its own parameter. S22q4a hands B a non-parameter, which reaches the pre route
+again; it kills q4, and it is the only case q4 fails on the final checker 60ca74ce (self-test 1311 cases, RC 0). The seven were
+probed again on the final code, since patch19v changed the paths around their sites (s22/probe_eq3.out, probe_e4_f.out). o3,
+MB3, MB4 and D3 never diverge. MB9 and m3 diverge where the verdict does not move. e4 diverges on three S21-17 shapes, with the
+same text and F verdicts there (kc.py).
+
+The close landed at cb7b05087 on corona/mmio-forms-leg (bundle verified okay; nothing on main). OPEN-BUGS records the landing and
+every disposition (20:46:43Z). The round 19 reviewer was spawned on cb7b05087 at 20:47Z (Opus 5.5 xhigh, same-family:
+re-derive), and my self-audit continues beside it.
+
+---
 ## 2026-11-30 (corona, 08:40Z-13:55Z): the second battery, a number read as a macro, a clean sweep
 
 The second battery (wit20/disc20.out, on 70c34474) ran 164 mutants in 2.9 h wall and 1153 s CPU: 156 killed, 8 survived.
