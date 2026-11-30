@@ -544,7 +544,11 @@ have freed one sat unread; once the process that had filled the table exited,
 nothing read them, and the session refused every walk until reboot. A sync walk
 now waits as a sync op waits for a tag (ARCH 21.11 part 3), reading replies,
 while any slot is reserved; with every slot bound it fails `ENFILE` at once, and
-an async walk returns the retryable `EAGAIN`.
+an async walk returns the retryable `EAGAIN`. A reservation is staged from its
+build until its frame is pushed whole, and a sync walk reads only while some
+reservation is on the wire: with every one staged no reply is owed, so it parks
+until a push or the take-back of a killed sender wakes it (2026-11-30, the FT-2
+audit's round 1). A send pushes before a pending stop parks its sender.
 
 **The closer** is a pool of kernel threads, Plan 9's shape, serialized per
 session (operator vote 2026-09-29).

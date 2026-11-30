@@ -32,7 +32,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-11-19
+updated: 2026-11-30
 ---
 ## Purpose
 
@@ -1120,3 +1120,10 @@ registration (a3144a8c5^) on exactly that test.
 
 The pheno bundle supplies `pheno-notelf` and `pheno-empty`, 0755, for viv-pheno-probe's L369 and L370.
 `pheno-badinterp` is a one-`PT_INTERP` header naming `/pheno-notelf`, for L373. `pheno-wx` is one W+X `PT_LOAD`, for L374. The ramfs carries `/bin/exec-notelf` and `/bin/exec-empty` for `execve.interpreter_says_why` and `/bin/exec-wx` for `execve.policy_refusal_says_eacces`: the kernel tests run before the bundle is mounted, so a bundle file cannot serve them.
+
+## The fid-table witness's driver (FT-2, 2026-11-30)
+
+`pouch_bins` and the Pouch install loop carry `pouch-hello-fdfull`, the driver of
+`tools/interactive/ls-fid-table.exp` (ARCH 21.12). `<file> census` opens one file until an
+open is refused and reports the errno, then closes 8 and opens once more;
+`<file> duo <n>` opens n close-on-exec, runs the census as its child and waits for it.

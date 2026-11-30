@@ -11,7 +11,7 @@ cfgs:
   - "fid_table_buggy_pump_staged.cfg -- buggy, temporal: WalkProgress violated (the walk reads whenever a slot is reserved: with the only reservation staged it blocks in the transport, and the take-back of the killed sender sends no frame -- round-1 audit F1)"
 gate: "Re-run specs/check-fid-table.sh for any change to fid-slot admission (P9_SESSION_MAX_FIDS, slot_available, what reserves a slot, when a reservation counts as on the wire), to who reads replies (the elected reader, the slot wait, the stop park in client_send_flow), or to what a full table answers."
 created: 2026-11-25
-updated: 2026-11-25
+updated: 2026-11-30
 ---
 ## Abstraction
 
@@ -38,7 +38,11 @@ every op on its session regardless); a sender stopped forever (weak fairness
 on push-or-take-back: it holds its slot, and a waiter waits, killably);
 queueing among waiters (strong fairness on Take and Refuse; the code has no
 queue, so under steady contention one waiter can lose every race); debugger
-stops of a waiter (it parks holding nothing and reading nothing); Loom walks
+stops of a waiter (it parks holding nothing and reading nothing); a stopped
+sync op (the model counts it a reader; the code's gives the role up and the
+slot waiter elects itself, so the code is at least as live -- the 8c-3 stop
+rules' claim); the closer's resend of a taken-back fid (no fairness since
+round 2: until sent, the slot counts as bound, which ENFILE answers); Loom walks
 (private sessions only, where READY holds a walk back while a slot is owed);
 the shared table's growth and per-Proc charge (ARCH 21.12, staged FT-3).
 

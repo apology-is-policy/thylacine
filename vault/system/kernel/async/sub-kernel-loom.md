@@ -82,8 +82,21 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-11-19
+updated: 2026-11-30
 ---
+## A walk on a full fid table (FT-2, 2026-11-30; ARCH 21.12)
+
+An async walk cannot wait for a fid slot in its build. The wire build
+(`kernel/loom_service_wire.c`) asks `p9_session_slot_room`: OWED or STAGED answers the
+retryable `-P9_E_AGAIN`, and FULL answers `-P9_E_NFILE`. The READY scan
+(`kernel/loom_service_ready.c`) holds a queued `P9_TWALK` back while the room is OWED or
+STAGED, so the engine's IO action reads the reply that frees a slot instead of
+resubmitting into `EAGAIN`; FULL submits, and the walk completes `ENFILE`.
+`p9_client_submit_async` marks a pushed frame's slot on the wire
+([[sub-kernel-ninep-client]]); the private progress engine does not, which the build
+tolerates because it treats STAGED like OWED. Test: `9p_client.full_fid_async_walk_refusals`.
+The READY hold has no failing test: no Loom protocol drives a walk onto a full private
+table today.
 
 ## Approved private service lifecycle
 

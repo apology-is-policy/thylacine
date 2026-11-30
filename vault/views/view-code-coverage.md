@@ -65,14 +65,14 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**753 owned · 37 unowned · 790 files (95% owned) · ~12112 unswept lines.**
+**754 owned · 36 unowned · 790 files (95% owned) · ~12022 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **101 files, ~51756 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
 | usr/warp-prove | 0 | 1 | 6348 |
-| usr/pouch-hello | 25 | 14 | 2095 |
+| usr/pouch-hello | 26 | 13 | 2005 |
 | usr/ports | 19 | 5 | 1691 |
 | kernel | 196 | 10 | 1237 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
@@ -150,7 +150,6 @@ Excluded as harness and counted here rather than dropped: **101 files, ~51756 li
 | kernel/include/thylacine/9p_transport_loopback.h | 102 |
 | kernel/include/thylacine/9p_transport_mq.h | 99 |
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
-| usr/pouch-hello/pouch-hello-fdfull.c | 90 |
 | kernel/include/thylacine/9p_spoor_transport.h | 87 |
 | usr/pouch-hello/pouch-hello-getrandom.c | 79 |
 | arch/arm64/psci.c | 78 |

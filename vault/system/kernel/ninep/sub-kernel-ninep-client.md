@@ -13,16 +13,68 @@ code:
   - kernel/include/thylacine/9p_client.h
   - tools/test-9p-client-progress.py
   - tools/host-tests/9p-client-progress.c
+  - kernel/test/test_9p_client.c
+  - usr/pouch-hello/pouch-hello-fdfull.c
 audit: hard
 guarded-by: [inv-i9, inv-i10, inv-i11]
-validated-by: [spec-9p-client, spec-reader-frame, spec-tag-pool, gate-smp]
+validated-by: [spec-9p-client, spec-reader-frame, spec-tag-pool, spec-fid-table, gate-smp]
 locks: [lock-9p-client-c-lock]
 hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-11-19
+updated: 2026-11-30
 ---
+## A walk that finds the fid table full (FT-2, 2026-11-30; ARCH 21.12)
+
+A walk naming a new fid needs a tag and a fid slot under one lock hold. `p9_client_walk`,
+and `p9_client_walkgetattr` when it names a new fid, call `client_await_walk_locked`: the
+tag wait (ARCH 21.11), then `client_await_slot_locked`, then the tag again, since either
+wait may drop the lock. The slot wait asks the session for its room
+(`p9_session_slot_room`, [[sub-kernel-ninep-session]]) and acts on the answer. FREE
+proceeds. FULL, every slot bound and none reserved, returns `-P9_E_NFILE` (23, `ENFILE`)
+at once, because only a close can free a slot. OWED, some reservation's frame on the
+wire, reads the reply itself or parks behind the elected reader
+(`client_pump_or_park_locked`), as the tag wait does. STAGED, every reservation still off
+the wire, parks without reading (`client_park_for_progress_locked`): a reader blocked in
+the transport would see neither the push nor a take-back. The checks run in the order
+dead, the caller's death, the room, then a pending stop (a debugger's or ^Z), which parks
+the waiter holding nothing. Until this a walk that found bound plus reserved at the cap failed `EIO`
+at its build, and a close's Tclunk kept its slot until some other request read the
+Rclunk: one process opening 1018 files wedged every open in the system (ARCH 21.12, "As
+built until now").
+
+A reservation starts unsent at its build. After a whole-frame push the client marks it
+on the wire: `client_frame_pushed_locked`, called from `client_send_flow` and
+`p9_client_submit_async`, calls `p9_session_slot_pushed` and signals send progress when
+the mark changed, which wakes a STAGED waiter. `client_send_flow` pushes before a pending
+stop parks the sender. The push never sleeps, so only back-pressure keeps a stopped
+sender's frame off the wire, and a sender killed there is taken back
+(`client_take_back_unsent_locked`), which frees the slot and signals. The private progress
+engine does not mark its pushes. No sync walk waits on a private session
+(`p9_client_walk` refuses one before the wait), and the async build reads STAGED as
+`EAGAIN`, like OWED ([[sub-kernel-loom]]). `tools/test-9p-client-progress.py` slices
+`client_frame_pushed_locked` with `p9_client_submit_async`.
+
+Tests: `9p_client.full_fid_walk_reads_owed_clunks`, `full_fid_table_is_enfile`,
+`full_fid_async_walk_refusals`, `full_fid_walkgetattr_reads_owed_clunk`,
+`full_fid_staged_slot_parks`, `full_fid_push_wakes_staged_walk` (the push's own signal is a
+staged waiter's only wake), `full_fid_push_precedes_stop` (a stopped sender pushes before
+it parks), and the waiter's own exits: `full_fid_slot_wait_stop_parks` (stopped, it leaves
+the send list, sends nothing, and on the resume reads an owed reply),
+`full_fid_slot_wait_session_death` and `full_fid_slot_wait_caller_death` (each answers
+`EIO` at once, nothing sent) (`kernel/test/test_9p_client.c`). The device witness
+`tools/interactive/ls-fid-table.exp` drives `usr/pouch-hello/pouch-hello-fdfull.c`: a holder
+opens 512 files and runs the filler as its child, waiting in `waitpid`, which sends nothing
+on the session; the filler opens to the limit and must read errno 23, closes 8 and reopens
+at once with errno 0, so only its own walk can have read the owed replies; after both exit
+the session recovers. The model is
+[[spec-fid-table]] (`specs/fid_table.tla`, three buggy cfgs). Caveats: the bound fids
+include those the kernel holds (up to 64 parked directory fids, and fids queued to the
+closer), so `ENFILE` can answer while the kernel could release some; a sender stopped
+forever holds its slot, and the waiter waits for it, killably; the table is shared by
+every Proc on the session until FT-3 (vote M51).
+
 ## Tlock and Tgetlock (B-3h, 2026-10-29)
 
 `p9_client_lock(c, fid, type, flags, start, length, client, client_len, &status)` and

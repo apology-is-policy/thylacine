@@ -24,8 +24,16 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-11-19
+updated: 2026-11-30
 ---
+## T_E_NFILE (FT-0/FT-2, 2026-11-30)
+
+`T_E_NFILE` = 23, POSIX `ENFILE`: a 9P session's fid table holds only bound fids, so a walk
+naming a new fid finds no slot, and no reply owed would free one (ARCH 21.12;
+`docs/ERRORS.md`). `_Static_assert(T_E_NFILE == 23)` pins it; the client's `P9_E_NFILE`
+equals it (an assert in dev9p), and libthyla-rs maps it to `TooManyFilesInSystem`
+([[abi-errno]]).
+
 ## Session registry factory ABI
 
 Native syscall 134 is SRV_REGISTRY_NEW: boot O_PATH fd, route pointer, count,

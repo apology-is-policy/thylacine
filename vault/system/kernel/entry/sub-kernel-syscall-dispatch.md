@@ -12,6 +12,7 @@ code:
   - kernel/test/test_spawn_cwd.c
   - kernel/test/test_spawn_env.c
   - kernel/test/test_sys_spawn_full_argv.c
+  - kernel/test/test_exec_namespace.c
 audit: hard
 guarded-by: [inv-i12, inv-i13, inv-i32, inv-i22, inv-i27, inv-i34, inv-i43, inv-i44]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -22,8 +23,17 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-11-19
+updated: 2026-11-30
 ---
+## SYS_WALK_OPEN's crossings answer the Dev's reason (FT-2, 2026-11-30)
+
+`sys_walk_open_handler` crosses a mount at its source and at the Spoor it reaches with
+`stalk_cross_mounts(..., &cw)` ([[sub-kernel-stalk]]), and a failed cross returns `-cw`:
+the Dev's recorded walk refusal (`ENFILE` for a full fid table, ARCH 21.12), else
+`T_E_IO`, where it returned `-T_E_IO` for every refusal.
+`kernel/test/test_exec_namespace.c`, which tests `exec_resolve_from_namespace`, passes NULL
+for the reason.
+
 ## SYS_RENAME answers EXDEV across devices; a readdir run's names are checked; fsync takes either right (2026-11-14, votes M15, M22, M22a)
 
 `spoor_rename_in_dirs` (SYS_RENAME and the phenotype's renameat) first asks whether the two directories are one

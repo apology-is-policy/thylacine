@@ -15,8 +15,19 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-11-19
+updated: 2026-11-30
 ---
+## ENFILE crosses the walk by value (FT-2, 2026-11-30)
+
+A walk the client refuses with `-P9_E_NFILE` (a session's fid table full of bound fids,
+ARCH 21.12) reaches the caller as `ENFILE`. `dev9p_wire_errno` passes a client errno in
+-2..-4095 by value, and `dev9p_walk_reason` remaps only NOSYS and OPNOTSUPP, so the Dev
+records 23 as the walk's reason. `_Static_assert(P9_E_NFILE == T_E_NFILE)` pins the
+identity. The resolver carries the recorded reason through mount crossings
+([[sub-kernel-stalk]]). Until FT-3 the directory fids this Dev parks (up to
+`P9_DIRFID_ENTRIES` = 64) and fids queued to the closer count as bound, so `ENFILE` can
+answer while they are reclaimable.
+
 ## The fid a cached open keeps, and locks on it (B-3h3, 2026-11-02)
 
 FID-LIFECYCLE 3.3 and ARCH 9.6.11. A cached open still serves its snapshot with

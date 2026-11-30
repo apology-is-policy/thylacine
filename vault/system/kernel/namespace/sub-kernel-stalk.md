@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-11-19
+updated: 2026-11-30
 ---
 ## Purpose
 
@@ -844,12 +844,24 @@ logical-depth overflow, Dev without walk/open, a NUL-bearing symlink target),
 `T_E_LOOP` (D-1: the symlink follow budget of 40 exhausted, or `O_NOFOLLOW`
 meeting a final symlink under `STALK_OPEN`), a propagated stat errno
 via `err_code` (magnitude of `[-4095,-2]`; `-1` and out-of-range collapse
-to `T_E_IO` — never errno 1), or `T_E_IO` (OOM, cross failure, transport).
+to `T_E_IO` — never errno 1), or `T_E_IO` (OOM, a cross failure with no recorded
+reason, transport).
 `stalk_stat` additionally returns `-1` with `*errp` on a NULL `out`.
 The kernel's own `perm_check` is the ACCES authority for what the resolver gates; a
-server's own `EACCES` crosses by value like any other reason. `clone_walk_zero` and
-`stalk_union_has_child` call the vtable raw on purpose: a cross failure has its
-caller's disposition, and the readdir merge's presence probe reports nothing. A member
+server's own `EACCES` crosses by value like any other reason, and so does a cross
+failure's (FT-2, 2026-11-30): `clone_walk_zero(src, int *why)` walks through `dev_walk`,
+and when the Dev refuses with a recorded reason (a full fid table's `T_E_NFILE`, ARCH
+21.12) sets `*why` to it; a malformed reply or no reason leaves `T_E_IO`, and success
+sets 0. `stalk_cross_src`, `stalk_cross_from` and the public
+`stalk_cross_mounts(p, probe, out, crossed_pheno, int *why)` thread it. Every resolve
+site starts a local at `T_E_IO` and fails the walk with it, quarry clones and union
+members included (`union_walk_failure` takes the member's reason); readdir paths pass
+NULL. Until this a crossing or a zero-component walk answered `EIO` for every refusal,
+so a full table read as a device fault. Test: `stalk.cross_mount_reason` (the tip
+crossing, the final quarry and a "." quarry each answer `ENFILE`; a refusal with no
+reason answers `EIO`; with the clone allowed the walk reaches its target).
+`stalk_union_has_child` calls the vtable raw on purpose: the readdir merge's presence
+probe reports nothing. A member
 that cannot answer that probe reads as not holding the name, so the later entry is still
 listed: a name may show twice in a listing, and is never lost to a member that could not
 say. A probe a caught note or a death ended answers `-T_E_INTR` instead, and its caller

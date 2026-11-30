@@ -6,14 +6,34 @@ parent: moc-kernel-ninep
 code: [kernel/9p_session.c, kernel/include/thylacine/9p_session.h]
 audit: hard
 guarded-by: [inv-i10, inv-i11]
-validated-by: [spec-9p-client, spec-tag-pool, gate-smp]
+validated-by: [spec-9p-client, spec-tag-pool, spec-fid-table, gate-smp]
 locks: []
 hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-11-02
+updated: 2026-11-30
 ---
+## The slot room (FT-2, 2026-11-30; ARCH 21.12)
+
+Each reservation (`slot_reserve`, FID-LIFECYCLE section 9) starts unsent: `slot_unsent`
+on its outstanding entry, counted in the session's `n_unsent_slots`.
+`p9_session_slot_pushed(s, tag)` clears the mark once the client has pushed the whole
+frame, and returns true only when it changed. `slot_release` clears it too, and the
+reset paths zero the counter. `p9_session_slot_room(s)` answers a walk that names a new
+fid with one of four values:
+
+- `P9_SLOT_FREE` -- bound plus reserved is under `P9_SESSION_MAX_FIDS`.
+- `P9_SLOT_OWED` -- the table is at the cap and some reservation is on the wire
+  (`n_reserved_slots > n_unsent_slots`), so a reply will free or bind a slot.
+- `P9_SLOT_STAGED` -- the table is at the cap and every reservation is still off the wire.
+- `P9_SLOT_FULL` -- nothing is reserved (every slot bound), or the session is foreign or
+  destroyed.
+
+The four values are the model's guards ([[spec-fid-table]]); the client's waits are in
+[[sub-kernel-ninep-client]]. `p9_outstanding` stays 40 bytes. `p9_session_n_unsent_slots`
+is a KERNEL_TESTS accessor.
+
 ## Tlock and Tgetlock (B-3h, 2026-10-29)
 
 `p9_session_send_lock` and `p9_session_send_getlock` build the two requests

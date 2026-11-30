@@ -5,12 +5,12 @@ kind: registry
 stability: append-only
 title: "The errno registry — T_E_* and the POSIX-value contract"
 pinned-by:
-  - "_Static_assert per value (kernel/include/thylacine/errno.h, 40 asserts)"
+  - "_Static_assert per value (kernel/include/thylacine/errno.h, 47 asserts)"
 mirrors:
   - "usr/lib/libthyla-rs/src/err.rs: enum Error + From<i32> + as_errno + Display"
   - "usr/lib/pouch/patches/0001-pouch-syscall-seam.patch: __syscall_ret (range contract, not a value list)"
 created: 2026-08-02
-updated: 2026-11-19
+updated: 2026-11-30
 ---
 ## The surface
 
@@ -42,6 +42,7 @@ anywhere.
 | 20 | `T_E_NOTDIR` | ENOTDIR | X-search on a non-directory component — precedes the X-check, so 0755 and 0644 answer alike; distinct from `NOENT` ("safe to create") |
 | 21 | `T_E_ISDIR` | EISDIR | write/create names a directory — the 9P server, or `SYS_OPEN_CREATE`'s lexical leaf rows |
 | 22 | `T_E_INVAL` | EINVAL | structurally malformed argument |
+| 23 | `T_E_NFILE` | ENFILE | a 9P session's fid table holds only bound fids: a walk naming a new fid finds no slot and no reply owed that would free one (ARCH 21.12); the table is shared by every Proc on the session, and until FT-3 it counts the fids the kernel holds |
 | 24 | `T_E_MFILE` | EMFILE | a per-Proc table is full (the socket table `VIV_SOCK_MAX`); no free handle at or above a dup floor (HANDLE_DUP_TO's DUP_LOWEST, F_DUPFD); no slot for SYS_ACCOUNT CHILD's handle |
 | 25 | `T_E_NOTTY` | ENOTTY | a `TC*`/`TIOC*` op on a non-tty fd; `isatty()` reads it via a failed `TIOCGWINSZ` |
 | 27 | `T_E_FBIG` | EFBIG | file too large: a server's answer (the Mac app's `snarf` past 16 MiB), named at vote M15 |
@@ -115,14 +116,15 @@ The three ranges a return value can fall in, as the seam reads them:
 ## Where the registry is mirrored, and where it has drifted
 
 **`usr/lib/libthyla-rs/src/err.rs`** is the only value-by-value mirror. It
-enumerates **30** of the 44 non-zero values (`as_errno`, re-derived 2026-11-14): 1, 2, 3, 5, 8, 9, 11,
-12, 13, 14, 16, 17, 18, 20, 21, 22, 27, 28, 30, 32, 34, 36, 37, 38, 40, 80, 95, 110, 111, 116. Vote M15 added
+enumerates **31** of the 46 non-zero values (`as_errno`, re-derived 2026-11-30): 1, 2, 3, 5, 8, 9, 11,
+12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 27, 28, 30, 32, 34, 36, 37, 38, 40, 80, 95, 110, 111, 116. FT-2 added
+`TooManyFilesInSystem` (23); `DQUOT` (122, vote M28) was appended past the mirror. Vote M15 added
 `CrossesDevices` (18), `FileTooLarge` (27), `ReadOnlyFilesystem` (30) and `NameTooLong` (36); the ENOEXEC
 chunk's `NotExecutable` (8) and `BadInterpreter` (80) had joined unrecorded here. Missing —
-**14** — is dominated by the V-5 socket family: `INTR` (4), `2BIG` (7),
+**15** — is dominated by the V-5 socket family: `INTR` (4), `2BIG` (7),
 `CHILD` (10), `NODEV` (19), `MFILE` (24), `NOTTY` (25), `NOTSOCK` (88),
 `PROTONOSUPPORT` (93), `AFNOSUPPORT` (97), `ADDRINUSE` (98),
-`CONNABORTED` (103), `ISCONN` (106), `NOTCONN` (107) and `CANCELED` (125).
+`CONNABORTED` (103), `ISCONN` (106), `NOTCONN` (107), `DQUOT` (122) and `CANCELED` (125).
 B-3h's `NOLCK` (37, `NoLocks`) and `STALE` (116, `StaleFile`) landed with the
 native lock wrappers in Boosty B-3h4.
 `CONNREFUSED` (111) joined on 2026-09-24 as `ConnectionRefused`, because haul
