@@ -69,6 +69,54 @@ Q3 rule as worded is unsound in the add direction. Removes have to be
 modelled before (as)'s stale-roster refusal can be ignored, and a
 follow-up vote (164) is likely.
 
+**The 14-hour run, caught by the operator, not by me.** At about 06:50Z I
+rewrote the model: removes, a scan over any set of handed-in devices, the
+code's deterministic lowest-slot tie-break (so no symmetry). I started all
+16 configurations as one sequential batch that reported only at its end.
+Four of the five that finished in its first 15 minutes FAILED and sat
+unread. The 4+1 configuration then ran for 13 h 50 min (3.36M distinct
+states, 1.4M queued) until the operator asked at 20:56Z. Killed at 20:58Z;
+its 350 MB of TLC state deleted on request. The operator then asked for a
+thermal-pressure watch before any TLC run. It now runs
+(`stratum-private/iw/thermal-watch.sh`) and messages main over yip Channels
+at Heavy, again after an hour at Heavy, and on calming. My TLC runner
+refuses without it and at Heavy. Shared with aux, which adopted it at
+21:21Z. Channel delivery to this session started only after I acknowledged
+its yip channel probe (about 21:46Z). The operator also lent kora, a
+24-thread Linux desktop. It is now a yip resource; aux holds it, and I run
+beside it at 6 workers, nice 10, 3 GB heap (call 0349).
+
+**What the traces said**, read one at a time:
+
+- **Today's remove order wedges, like (aq).** The reservation carries the
+  new roster. If it reaches one device, and an old-roster claim reaches
+  another, neither roster accepts (`roster_rm_today_buggy`).
+- **The "named" poison rule was too coarse.** It refused over a failed
+  add's roster that could not have acknowledged anything at the answer's
+  gen. The replacement, "acknamed", counts the holders read
+  (`roster_named_buggy` red).
+- **Removes as adds.** The candidate design commits a remove the way an
+  add commits: the reservation under the old roster, the final to the
+  staying devices before the leaver (`LeaverLast`), acknowledged by a
+  quorum of the old roster and of the new one.
+- **One more rule** (`PreferOwn`): when nothing at the gen could have been
+  acknowledged, the pick prefers its own roster's content. Both rules are
+  load-bearing (`roster_leaverfirst_buggy`, `roster_largest_buggy` stuck).
+  PreferOwn's premise is roster-relative, which the
+  `roster_preferown_rmtoday_buggy` data loss shows, so its safety rests on
+  the scan check. That is being model-checked now.
+- **Newest-first with no poison rule loses an acknowledged claim**
+  (`roster_nopoison_buggy`), so vote 163 Q3's wording cannot stand.
+- **A finding against the code today, enqueued as (aw)**
+  (`roster_rm_code`, safety invariants only):
+  1. A remove's reservation reaches one device.
+  2. The old roster's claim is acknowledged on the other two.
+  3. A plain open handed the new roster takes the stale reservation, on
+     the lowest-slot tie, and loses the claim.
+
+  Today's scan refuses this state. Whether any caller plain-opens a roster
+  it chose itself is the audit now owed. Model-found and not yet probed.
+
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
 Private worktree `stratum-private/stuv-work`, branch `stuv` off main
