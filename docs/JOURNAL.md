@@ -22,6 +22,55 @@ needed the operator.
 
 
 ---
+## 2026-11-30 (corona, 22:30Z-23:16Z): the self-audit beside round 20 finds two older masks before the battery
+
+I added the self-audit cases the last entry promised (A1, A2, A4, A5 red; A9 pinned as a listed false red; A6 too, as an
+exactness pin: an alias whose target keeps the argument whole). Their run on the draft is s23/aud/aud_r20a.out. The draft
+self-tested at 1350 cases (st20_c.out, fd196cc8), and I launched the evidence run (tree, text-leg diff, battery, sweep).
+
+While it ran I probed the draft myself, in a directory no run reads (r19-live/s24, s25). Two findings stopped it:
+- **S24-1, a mask older than round 19, unlisted.** A declaration in the arguments of a call of a word the text cannot see,
+  with the call in an expression: `int x = UNSEEN(volatile u32 *h = o, *h);` (E1), after a conditional's colon (E2), a cast
+  (E3) or return (E4). It is green on 60ca74ce and on the draft, and F is red. macro_call_at() took such a call as a macro's
+  only where it begins its statement, so params_group() read the group as a prototype's parameter list and h bound nothing.
+  Fix (patch20l), two exact rules:
+  - **assigns():** no parameter list holds an `=` at its top level, so a group that does is a macro's call, wherever it
+    stands.
+  - **operand_at():** no declarator's name can stand after an operator other than `*`, a `:` that ends no label, or
+    return.
+  The residual is listed: a declaration with no `=` after a `(`, `,`, `*`, `)`, `]`, `.`, `##` or a word (E8, a pinned F
+  case).
+- **S24-2, a mask older than round 19.** A group after a comma at a #define body's own top level, with the body handed
+  through a macro whose rescan splits it: `ONE(B)` with `#define B 0, ({ u32 *h = 0, *g = 0; .. })`, `#define ONE(x)
+  THREE(x)` and `#define THREE(a, b) TWO b` (O1; O2 with braces; O3 a function-like body). landing() found no `(` inside
+  the body and answered None. The listed INNER gap names only a declaration list a body holds. Fix (patch20m): such a group
+  lands as a call's, per body, which is how comma_end() already treats a body. Through group_params() that reaches a
+  parameter standing there too (O4). The price is a per-body false red where nothing splits the body (O6), listed beside A9
+  and pinned.
+
+Each was enqueued in OPEN-BUGS before its fix, and each fix came with mutants (muts_r22c.py: k1-k8, m1-m4, and r22:a1
+re-anchored as a1c).
+
+Wrong turns:
+- **E2 and E4 at first proved nothing about operand_at().** Their groups hold `= o`, so assigns() alone turns them red, and
+  a mutant disabling the position rule would have survived. Writing the mutants showed it. E2w, E4w and E9 (no `=`) now
+  pin the position rule, and X1, X2 and X4 pin a prototype's parameter where neither rule may reach.
+- **The operand words.** I first included case and sizeof. In valid C no declaration-bearing call can follow case, and
+  sizeof's operand is unevaluated, so only return stayed.
+- **E5,** a GNU `a:` designator, looked like a moved report the new rules caused. E5b and E5c, without the label, show the
+  same F report: it is the listed braced-initializer double match, not a defect.
+- **The residual list** first named five positions. Re-reading operand_at() showed `]`, `.` and `##` stay out too, so I
+  completed the docstring. That changed only the docstring, but I restarted the evidence so it measures the committed file.
+
+Three evidence runs were stopped (fd196cc8 at 22:47Z, d02619a7 at 23:02Z, 691eae4e at 23:11Z). The tree checks those runs
+finished were clean: fd196cc8 and d02619a7 both errs 0, [271, 73, 30], and fd196cc8's text legs differed on 0 lines. On the
+final 691eae4e code, tree8_pre.out is errs 0, [271, 73, 30], 159 s.
+
+Final draft: fin20 eee045ae (code r20_n 01946b10). Self-test st20_g: 1370 cases, 309 through clang, RC 0, no case flipped.
+224 mutants anchor uniquely. The evidence run started at 23:15:30Z: tree, legdiff, battery, then the sweep.
+
+
+---
 ## 2026-11-30 (corona, 21:48Z-22:30Z): round 19 reproduced whole; the close's draft passes its self-test
 
 Round 19 (Opus 5.5 reviewing Opus 5.5) came back DIRTY, 0/0/0/9, on cb7b05087. I copied the reviewer's 58 shapes unchanged
