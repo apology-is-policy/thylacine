@@ -22,6 +22,41 @@ needed the operator.
 
 
 ---
+## 2026-11-30 (corona, 06:13Z-06:50Z): the scratchpad was swept; the survivors find four more defects, three of them older masks
+
+The session resumed five days after the checkpoint and every file under the scratchpad was gone, with no reboot (up 13
+days): the same sweep another session recorded this morning in the scratchpad memory. The durable copy taken at the last
+checkpoint (work/nov03-mm1/r19-scratch) plus git (the base checkers, md5 ce9420b4 and eb29c3c4 as triaged) rebuilt the
+draft, and build19.sh reproduced all three recorded hashes (8124431d, 5082bc3c, aa35f539). The quarter hour of work after
+the checkpoint came back from context; the rewritten patch19j gave the pre-sweep hashes exactly (f4f4381e, 669d5862,
+c8a3c0e8), so it is byte-identical. The shape runner and clang cache were rebuilt too. The scratchpad's r8 is now a
+symlink to work/nov03-mm1/r19-live, so every hard-coded path writes durably.
+
+Killing the refresh-order survivors (r19:a2-a7) with a census on the checker's own source found S21-11 first: my S21-7
+change had removed the header-level clear of GROUP_SPLIT/LEAD_PARAMS, so the header member scan read the previous
+check()'s sets in the self-test (the gate, one check per process, read them empty). order19b.py missed it because it
+looked only at statements that refresh a set. Fixed (both join the "never a previous check()'s" clear), and the census is
+now the self-test's first leg (refresh_order(): a read before the level's refresh, a set only cleared, a set computed from
+one cleared and computed later), with twelve synthetic controls. It kills a1-a7 and the S21-11 reversion. Its own 15
+mutants: 12 killed; two clauses that never applied were deleted (j12, j13 -- str.isupper() already ignores underscores),
+and the deletion of the leg's own call (j14) is out of the battery's reach by construction.
+
+The for-header survivors (b2-b7) differ only where a word an unread header names `for` is, in the unit, a macro the text
+cannot see. -D cannot pin that (F refuses every <built-in> site, so no such mask passes the gate); a header inside the tree
+but outside ROOTS can (tools/f.h). One F case each now kills b2, b3, b5, b6 and b7. Building them found three masks older
+than every checker I have, each enqueued before its fix: S21-12, a pointer to volatile declared in such an unseen macro's
+arguments (`UNSEEN(volatile u32 *h = o, 0); *h = 1;`, the file-scope face too) -- params_group() read the group as a
+prototype's; S21-13, a struct body in a parameter list ended scope()'s walk back, so a later parameter declared at file
+scope and hid the global (`void f(struct { u32 a; } *x, u32 *g);`); S21-14, found because c2/c3 read the shapes RIGHT: a
+macro named like a file variable was never evaluated as a yield (the skip predates audit round 7). My first S21-12 rule
+("no type before the word") failed six self-test cases (`void (EMPTYA *getcb(u32 *g))(int)`: the type hides behind a
+macro); it is narrowed to a word beginning its statement, and the six pass.
+
+Self-test of the build with 19j, 19l (narrowed), 19m, 19n (cmf_r19a 5c3f8694): 1232 cases RC 0,
+06:45:09Z-06:47:04Z, 114.9 s wall, 41.4 s user, 30.8 s sys. Still owed before the close: the rest of the survivors (c, d2, e4,
+f, g, MB3, D3, MB9, J3, MB4, MBE), cases for every fix, mutants for the new code, the sweep, the tree and the leg diff.
+R19c5 (a volatile variable N, then a macro N naming a plain pointer: red, F green) is an older false red to list.
+
 ## 2026-11-25 (corona, 09:56Z-11:55Z): the close's own mutants find two more, one a mask my draft made
 
 After the self-compaction I finished S21-5 (an empty macro's call vanishing inside another macro's argument, the DEFER idiom)
