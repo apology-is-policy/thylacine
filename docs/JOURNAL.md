@@ -286,6 +286,32 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
   green. Enqueued as OPEN-BUGS (ax), P2 liveness. The contract text now
   says reopen. The real fix is to model a change commit's retry in
   roster.tla and lift the wedge if TLC passes.
+- **(ax) re-rated P3.** roster.tla's Crash action already treats a
+  failed phase as a crash; at the fs layer every failed commit wedges the
+  fs (R154, `fs.c:2253`); and nothing in production calls the roster
+  APIs. Gate on `c44fe30`: full ctest serial 89/89 (435 s), the gcc-15
+  check clean; CI `ci/aq-1` pushed.
+- **Review round 1 (Opus 5.5 xhigh, same family): 0 P0, 1 P1, 1 P2,
+  4 P3.**
+  - F1 [P1] was real, and older than vote 164. A fresh pool's first
+    commit was acknowledged at a quorum, so a member could stay blank.
+    A blank device carries no uuid; the scan counts its slot an unknown
+    vote and refuses. My new plain-open check carried that refusal into
+    every open path; the reviewer's probe reproduced it.
+  - The fix makes roster.tla's Init true in the code. The first commit
+    now needs every live device, and a FAULTED or missing slot refuses
+    STM_EIO before any write. One existing control changed with it.
+  - F3: a change short of a quorum refuses before writing instead of
+    wedging. A degraded two-device pool now takes no roster change;
+    rejoin is the way out, and (ap)'s declare-dead removal is the plan.
+  - F2 (the leaver bdev is borrowed; finish's contract contradicted it)
+    and F6: contract fixes, `2a39aec` + `6cae467`.
+  - F4 and F5 are tracked as OPEN-BUGS (ay), a roster.tla revision batch
+    together with (ax).
+  - Suites: test_sync_multi 97/97, test_sync 50, test_pool 55.
+  - Under the fix mutants, F3 off and the pre-check off each turn their
+    test red. The every-device rule off killed the suite with signal 9
+    instead of failing a named test. Unexplained; looked at next.
 
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
