@@ -233,6 +233,59 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
   roster_strict_tie_buggy.cfg stays the tie rule's only witness.
   test_sync_multi 92/92, test_sync 50, test_pool 55, test_9p_pool 20,
   test_scrub 53. Mutation runs, one per rule, come next.
+- **Mutation runs (2026-12-01 06:36Z to 07:00Z, driver
+  scratchpad mut/mut.py; each rule switched off in `sync.c`, the three
+  suites run, `git checkout`, rebuild).** 22 mutants. Red as planned:
+  - AddOldRes off: 6 tests;
+  - FinalNewFirst off: 2;
+  - LeaverLast off: 2;
+  - JointAck off: 2;
+  - PreferOwn off: `pick_prefers_its_own_roster`;
+  - Poison "none": 2;
+  - Poison "ack" (NamedNear dropped):
+    `answers_a_pool_that_removed_four`;
+  - PlainChecks off: `around_an_add`;
+  - NewestFirst off: 9;
+  - one device per change off, and remove not refusing while a change
+    is pending: `roster_change_is_one_device`;
+  - handle bound off: `refuses_below_a_device_it_leaves_out`;
+  - leaver bdev not captured: 5;
+  - change classified during a retry:
+    `removal_waits_for_a_failed_commits_retry`;
+  - final not noted as acknowledged: 8.
+  Expected survivor: the tie rule (no reachable tie). Three of my
+  mutants first failed to compile (unused variables under -Werror). They
+  are not results; I fixed and reran them.
+- **Three real survivors: rules no test held.**
+  - The change-failure wedge.
+  - The claim noted as acknowledged at open: every test made its change
+    after a final, never as the first commit after an open.
+  - The refusal of a FAULTED added device.
+  I added three tests:
+  - `a_roster_change_failing_after_a_write_wedges`, with a control:
+    the same failure on a commit with no change can be retried;
+  - `a_change_after_a_reopen_reserves_the_claims_roster`;
+  - `an_added_device_it_cannot_write_refuses_the_add`, with a control:
+    the same add after a rejoin commits.
+  Each is green on the tree and red under its mutant. The wedge test
+  first stayed green under its mutant: a retry finds its stashed
+  reservation's roster (the old one, by design) unlike the pool's slots
+  and wedges anyway, one commit later. So the explicit wedge's only
+  visible effect is that it is immediate; the test now asserts a remove
+  answers STM_EWEDGED, not STM_EBUSY. Aq-work `c44fe30` (contract,
+  docs, the three tests; test_sync_multi 95/95).
+  One survivor stays unwitnessed: the poison counting a device whose
+  copies of a gen read damaged as an unknown vote. Building a state
+  where that alone tips the count needs a refusing roster that has no
+  unread device, and I found no such state in a short search. It is
+  recorded in the catalog and handed to the review.
+- **Self-audit found (ax).** The change-failure wedge breaks the replace
+  recovery that `sync.h` promises: "Failure AT step 3 ... retry
+  succeeds". That now holds only when step 3 fails before any uberblock
+  lands. The R22 test fails earlier, at the tree serialize, so it stays
+  green. Enqueued as OPEN-BUGS (ax), P2 liveness. The contract text now
+  says reopen. The real fix is to model a change commit's retry in
+  roster.tla and lift the wedge if TLC passes.
 
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
