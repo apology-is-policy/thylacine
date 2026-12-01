@@ -387,6 +387,52 @@ Review round 1 (holotype-reviewer, Opus 5.5 xhigh) launched 16:27:58Z on the
 whole branch, `0cc4eb3..f1dae43b`: no earlier round has read any of vote 165
 or 166's code.
 
+### 17:29Z onward: review round 1 finds the dead open's P1; the model reproduces it
+
+Round 1 (61 min, the whole branch `0cc4eb3..f1dae43b`) came back 0 P0 / 1 P1 /
+2 P2 / 5 P3, a dirty close. The harness blocked the reviewer from writing its
+report, so I saved it to `iw/id-r1-report.md`; its five probe tests are in
+`iw/id-r1-probes.diff`.
+
+F1 (P1) is a model-versus-code gap I had written myself. The dead open is
+exempt from the read-only rule above VQG "because a dead device never comes
+back". In the code that holds for neither kind of vote it leans on. A placed
+device whose ring cannot be read is an unknown vote the open does not
+declare. And a declared slot is FAULTED only in memory until the claim
+recording it is acknowledged. A claim cut on one device leaves that device
+two gens past the rest; once either vote reads again, every open refuses
+STM_EIO (probes PR1, PR1b, PR1c, PR1d, each with a control). The model had
+hidden it: `DeadOpen` made `dead` permanent at the open, kept it across a
+crash, and declared every unknown vote.
+
+Spec WIP `73e8efe7` makes the model faithful (`s_dead` durable only at
+`CheckClaim`, lost with a crash, the device free to rejoin; any subset of the
+unknown votes declared). With the fix off, `roster_dead_nolevel_buggy` fails
+`ScanNotStuck` in 9 states, the reviewer's PR1c exactly. The fix under check
+is leveling: a dead open above VQG first writes the content it took, at its
+own gen, to its roster's devices until a quorum holds it, and only then
+claims, at VQG + 1. `roster_dead5` (five devices, a dead one beside an
+undeclared unknown vote) is new. The reviewer's cheapest fix, refusing every
+dead open above VQG (its mutant M28), would leave vote 166's split case read-only
+forever, against vote 163's "read-write after".
+
+F2 (P2): a dead open beside an EVACUATING slot wrote its claim and then
+refused STM_EBUSY on every retry (the pool's remove refuses while another slot
+evacuates). Refusing up front would strand the pool read-only, since only a
+writable session can finish an evacuation and there is no cancel, so the plan
+is a dead removal that runs beside an evacuation with the evacuating slot
+counted as leaving. F3 (P2): sync.h still states vote 153's refusal and
+matching by uberblock uuid. The P3s: the poison never fires in the suite (and
+with OwnRoster may be unreachable: a question for vote 167), two identity
+rules with no killing test, the scan's possibility count against the
+model's, a snapshot delete answering STM_ENOENT for ghosts, stale comments
+and a REMOVED flag set under a different lock than it is read, and the
+format's label clear running after the allocator is created.
+
+Also on kora: `r166d`'s `roster_faults` hit its 1800 s cap beside my probe
+batch and must rerun alone at 3600 s; `roster_dead` with leveling was still
+running at 19 minutes, where it took 25 s before.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
