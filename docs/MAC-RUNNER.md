@@ -875,7 +875,11 @@ which with `VIRTIO_CONSOLE_PORT_OPEN` 1 or 0 (`hw/char/virtio-serial-bus.c`). Th
 rules keep one connection's bytes out of the next.
 
 1. The driver puts only whole frames in each transmit buffer it hands the device. QEMU
-   discards whole buffers at a disconnect, so a new connection begins at a frame.
+   discards whole buffers at a disconnect, so a new connection begins at a frame. One case
+   breaks this: a device reset (2.4) after a new app has connected drops the rest of a buffer
+   QEMU was part way through writing to that app. QEMU writes to the new app the frames the
+   guest offered after QEMU's close and before the guest read it, and the reset detaches the
+   buffer it holds whether or not an app is connected. Rule 4 ends such a line.
 2. At PORT_OPEN 0 (the app went away), the driver:
    1. closes every channel (each guest connection hangs up and its mount reads EIO);
    2. discards every byte the receive queue has already delivered. QEMU handles a
@@ -890,9 +894,16 @@ rules keep one connection's bytes out of the next.
       one way to take a buffer back; the console's handshake then runs again, and QEMU says
       PORT_OPEN 1 if an app is already back. A disconnect with every buffer back resets
       nothing.
+   QEMU answers each port's PORT_READY with its PORT_NAME and, while an app is connected, a
+   PORT_OPEN 1. For an app it had already said was there before the name, that open is the
+   same connection, not a new one whose close was lost.
 3. At PORT_OPEN 1, the driver sends HELLO before anything else.
 4. The app, on connecting, discards whole frames until the driver's HELLO arrives. It then
-   sends its own HELLO, and sends nothing before that.
+   sends its own HELLO, and sends nothing before that. Before the driver's HELLO, an
+   unfinished frame that gets no byte for 5 s is a cut line (rule 1's one case): the app
+   closes its connection and connects again. With nothing yet received the app waits on, since
+   the VM may not be up. After the HELLO there is no such wait: only a reset cuts a buffer, a
+   reset comes only at the app's own departure, and a paused VM can hold a frame half written.
 5. A malformed frame (unknown type, size below 9 or above `maxframe`, DATA or CLOSE on a
    channel that is not open, OPEN on one that is) ends the line.
    - If the app finds it, the app closes its connection and connects again.

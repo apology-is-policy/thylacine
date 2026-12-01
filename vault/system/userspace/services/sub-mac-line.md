@@ -79,7 +79,10 @@ from one source.
 - `virtio_serial::console` (pure): the control protocol. DEVICE_ADD of a port inside the queues
   is answered PORT_READY 1, outside them 0. PORT_NAME (a trailing NUL is QEMU's, not part of the
   name) finds the target; the driver answers PORT_OPEN 1 for it. PORT_OPEN from the device
-  follows the app: a second open without a close is a new connection whose close was lost.
+  follows the app: a second open without a close is a new connection whose close was lost,
+  except the open QEMU says again after the port's name for an app it had already said was
+  there (its PORT_READY handler sends PORT_NAME, then PORT_OPEN 1 while an app is connected):
+  that is the same connection.
   DEVICE_REMOVE of the target closes the line. Messages for ports never added are ignored.
 - `virtio_serial::relay` (pure): the rules of 4.4 over connections named by their handle. It
   holds a `Line` and a `Parser`, a channel per connection, a bounded queue toward each
@@ -97,12 +100,19 @@ from one source.
   buffers, all offered at DRIVER_OK because the device drops a control message it has no buffer
   for; 16 x 4 KiB receive and transmit buffers for the line's port. Each transmit buffer holds
   whole frames only, so a disconnect, which drops whole buffers, never leaves half a frame. A
+  reset with a new app already connected can: QEMU detaches the buffer it was part way through
+  writing to that app, and the app ends such a cut line itself (4.4 rule 4). A
   connection is read 4087 bytes at a time, one frame's payload, so each pass fills a buffer
   with one whole frame. Every used-ring id and length is checked before it names a buffer.
   `Device::start` takes a reset device to a running one (features, every queue, DRIVER_OK, the
   control buffers); `Device::reset` resets it through `PciIrq::reset_virtio_device` (the
   interrupt vectors chosen again, since a reset forgets them), zeroes every ring, and starts it;
-  the console's handshake then runs from DEVICE_READY again.
+  the console's handshake then runs from DEVICE_READY again. At each reset the driver compares
+  the interrupt endpoint's count of deliveries (counted by the kernel as each comes) with its
+  count when the device last started, and says
+  `virtio-serial: no interrupt came from the device since it last started; the relay polls it once a second`
+  when none came. The driver says `virtio-serial: the Mac app is on the line` when the app's
+  HELLO brings the line up, the moment `/srv/mac` first takes a connection.
 
 ## Data structures
 
@@ -134,8 +144,10 @@ the app goes away. A connection's end (a read of 0) or a failed read (other than
 it up. A failed write does not: a write fails once the guest's end is gone (EPIPE), and the read
 finds that end after the bytes the guest wrote before it. A port the device removes and adds
 again is not taken again until the driver binds again or resets the device: its rings' indexes
-live on in the device. A reset after which the device does not start again withdraws /srv/mac
-until the driver binds again.
+live on in the device. A reset that fails (the status never reads 0, a vector does not read
+back, or the device refuses to start) withdraws /srv/mac, and the driver touches the device no
+more until it binds again: it reads none of the rings, which may still describe the device
+before the reset.
 
 ## Performance
 
@@ -144,7 +156,7 @@ measured.
 
 ## Prosecution
 
-`macline` 13 host tests, `virtio-serial`'s pure half 30; 47 mutants of the three modules each
+`macline` 13 host tests, `virtio-serial`'s pure half 32; 47 mutants of the three modules each
 turn a test red (aux-gate resid/r6-mut.py, `R6-MUT DONE bad=0`). The four `step` and
 last-bytes tests (2026-12-01) are red under the rule they replaced -- an ended connection hung
 up at once, unread -- two of them failing. The four loop tests drive `interest`, `serve` and
@@ -152,9 +164,15 @@ up at once, unread -- two of them failing. The four loop tests drive `interest`,
 before its CLOSE, an ended one waits out of the poll set while the line is full and is read to
 its end after, a parked connection's handle number goes to the next unmarked, and a failed
 write hangs nothing up. Each is red under its mutant: the hang-up-first loop (three red),
-`take_hangups` that leaves the mark, a failed write that hangs up. `tools/mac-app-fake.py`, the
+`take_hangups` that leaves the mark, a failed write that hangs up. Two console tests (round
+R13's F4): the open QEMU says again after the name is the same connection, and an app gone
+before it is gone; the first is red with the replay read as a new connection.
+`tools/mac-app-fake.py`, the
 app's end written from 4.4 rather than from `macline`, passes a scripted driver end (aux-gate
-resid/r6-fake-check.py, 45 checks). Its record names each walk's start, names and outcome in
+resid/r6-fake-check.py, 45 checks). Like the app it ends a line cut before the driver's HELLO
+(round R13's F1), and over a socket pair a cut first frame ends it with its count while a quiet
+line before the HELLO and a slow frame after it do not; the HEAD fake fails the first, and
+each rule removed fails its own. Its record names each walk's start, names and outcome in
 the app's words, and like the app it clunks a channel's fids at its end, recording such a
 snarf commit as `chan N hangup: snarf set ...` beside a clunk's `chan N snarf set ...`. The
 guest build checks. `ls-mac-line` covers seven legs:
@@ -172,9 +190,10 @@ guest build checks. `ls-mac-line` covers seven legs:
 - a new app;
 - the app killed on a full line 17 times (`mac-line-probe flood`; each round's control is the
   driver's full line, so QEMU holds a buffer at the kill), a new app each round whose line must
-  come up with the driver's HELLO, every round's reset said, and the tree working after. A
-  driver that does not reset keeps one buffer more each round, and round 16's new line has
-  none for its HELLO.
+  come up with the driver's HELLO, every round's reset said, no round saying the device raised
+  no interrupt, and the tree working after. A driver that does not reset keeps one buffer more
+  each round, and round 16's new line has none for its HELLO. Its control first: the app leaves
+  a quiet line and no reset is said before the next app is on the line.
 
 The hup leg's two waits, the probe's lines and the driver's in either order, are one regex
 alternation each (a scripted guest, 2026-12-01: either order in one read passes, a missing line

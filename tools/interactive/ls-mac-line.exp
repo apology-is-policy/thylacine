@@ -25,14 +25,16 @@
 #   5. The app goes away while a connection is held: the driver says every channel closed, the
 #      held connection's reads fail, the session's mount fails, and a new connect fails at once.
 #   6. A new app connects: the driver sends HELLO again and a new connect works.
-#   7. The app is killed on a full line 17 times, more than the driver's 16 transmit buffers.
-#      Each round stops the app, fills the line from `mac-line-probe flood` until the driver
-#      says it is full (the round's control: QEMU then holds a buffer, and keeps it at the
-#      app's end -- virtio_serial_close detaches it), kills the app (SIGKILL) and starts a new
-#      one, whose line must come up with the driver's HELLO. The driver resets the device to
-#      take the kept buffer back (vote M56); without that each round keeps one more, and round
-#      16's new line finds none for its HELLO. Every round must then have said its reset, and
-#      the tree works over the last line.
+#   7. First the control: the app leaves a quiet line, every buffer comes back, and the device
+#      is not reset. Then the app is killed on a full line 17 times, more than the driver's 16
+#      transmit buffers. Each round stops the app, fills the line from `mac-line-probe flood`
+#      until the driver says it is full (the round's control: QEMU then holds a buffer, and
+#      keeps it at the app's end -- virtio_serial_close detaches it), kills the app (SIGKILL)
+#      and starts a new one, whose line must come up with the driver's HELLO. The driver resets
+#      the device to take the kept buffer back (vote M56); without that each round keeps one
+#      more, and round 16's new line finds none for its HELLO. No round may say the device
+#      raised no interrupt since it last started (its vectors lost in the reset). Every round
+#      must then have said its reset, and the tree works over the last line.
 #
 # THYLACINE_MAC_APP=<the thylacine-mac binary> runs the app itself in the fake's place, its
 # pasteboard in memory (--snarf-memory) and its record (--line-log) in the fake's words.
@@ -292,9 +294,23 @@ fake_never $mark {line malformed} "the new line stayed well-formed"
 lc_pass "ls-mac-line: a new app gets a fresh line and the tree works again"
 
 # ---- 7. the app killed on a full line, more times than the line has buffers.
+set mark7 [fake_count]
+# The control: the line is quiet, so every buffer comes back at the app's end. A reset would be
+# said right after the departure, before the next app's line comes up.
+fake_stop
+lc_expect "virtio-serial: the Mac app went away; every channel is closed" "the app left a quiet line"
+fake_start
+lc_within $lc_cmd_timeout {
+    -re {virtio-serial: [0-9]+ transmit buffer\(s\) were out when the Mac app went away} {
+        lc_fail "the device was reset though every buffer came back when the app left a quiet line"
+    }
+    -re {virtio-serial: the Mac app is on the line} { lc_step "the app left a quiet line and nothing was reset" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the app's quiet departure" }
+    timeout           { lc_fail "the app back after its quiet departure was not seen" }
+    eof               { lc_fail "unexpected EOF at the app's quiet departure" }
+}
 set rounds 17
 set resets 0
-set mark7 [fake_count]
 for {set r 1} {$r <= $rounds} {incr r} {
     set mark [fake_count]
     lc_send "rm -f /tmp/flood.sig; mac-line-probe flood /tmp/flood.sig &"
@@ -327,10 +343,12 @@ for {set r 1} {$r <= $rounds} {incr r} {
     set reset 0
     set done 0
     lc_within $lc_cmd_timeout {
-        -re {virtio-serial: the Mac app went away; every channel is closed|virtio-serial: [0-9]+ transmit buffer\(s\) were out when the Mac app went away|mac-line-probe: flood: [^\r\n]*[\r\n]|EXTINCTION:} {
+        -re {virtio-serial: the Mac app went away; every channel is closed|virtio-serial: no interrupt came from the device[^\r\n]*[\r\n]|virtio-serial: [0-9]+ transmit buffer\(s\) were out when the Mac app went away|mac-line-probe: flood: [^\r\n]*[\r\n]|EXTINCTION:} {
             set m $expect_out(0,string)
             if {[string match "*EXTINCTION:*" $m]} {
                 lc_extinction_fail "kernel extinction as the app went (round $r)"
+            } elseif {[string match "*no interrupt came*" $m]} {
+                lc_fail "round $r: [string trim $m]"
             } elseif {[string match "*every channel is closed*" $m]} {
                 set gone 1
             } elseif {[string match "*transmit buffer(s) were out*" $m]} {
@@ -347,6 +365,7 @@ for {set r 1} {$r <= $rounds} {incr r} {
     }
     if {!$reset} {
         lc_within 3 {
+            -re {virtio-serial: no interrupt came from the device} { lc_fail "round $r: the device raised no interrupt since it last started" }
             -re {virtio-serial: [0-9]+ transmit buffer\(s\) were out when the Mac app went away} { set reset 1 }
             -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the app went (round $r)" }
             timeout {}

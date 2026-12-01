@@ -640,7 +640,9 @@ struct IrqCtx {
 }
 
 extern "C" fn irq_entry(arg: u64) -> ! {
-    // SAFETY: the IrqCtx leaked in serve(); only this thread touches it.
+    // SAFETY: the IrqCtx leaked in serve() lives for ever. Only this thread waits on and completes
+    // the endpoint; the line's thread holds it for a device reset, which writes the device's common
+    // configuration and never the endpoint.
     let ctx: &IrqCtx = unsafe { &*(arg as *const IrqCtx) };
     ctx.ack.acknowledge();
     if ctx.irq.arm().is_err() {
@@ -713,6 +715,8 @@ impl Driver for VirtioSerial {
             conns: Vec::new(),
             stall: None,
             irq: &ctx.irq,
+            irq_seen: ctx.irq.info().ok().map(|i| i.deliveries),
+            dead: false,
             bell: bell_r,
         };
         let ready = Console::ready();
@@ -731,6 +735,10 @@ struct LineDriver {
     stall: Option<Stall>,
     /// The interrupt endpoint, which a device reset routes again.
     irq: &'static PciIrq,
+    /// The endpoint's count of interrupts when the device last started.
+    irq_seen: Option<u64>,
+    /// A reset failed: the device is left alone until the driver binds again.
+    dead: bool,
     bell: i64,
 }
 
@@ -846,6 +854,10 @@ impl LineDriver {
     /// The device's news: control messages first (so bytes delivered before PORT_OPEN changed
     /// are dropped with the connection they belong to), then the line's bytes, then frames out.
     fn service_device(&mut self) {
+        if self.dead {
+            self.hang_up();
+            return;
+        }
         // Transmit buffers out when the app went away: past it the device is reset, so the
         // messages after it belong to a device that is gone.
         let mut out = 0;
@@ -867,7 +879,6 @@ impl LineDriver {
                         // Whatever came before this connection's first frame is not its.
                         self.dev.take_rx(&mut self.relay, true);
                         self.relay.host_open();
-                        say!("virtio-serial: the Mac app is on the line");
                     }
                     Act::HostClosed => {
                         self.relay.host_closed();
@@ -889,9 +900,14 @@ impl LineDriver {
         if out > 0 {
             self.reset_device(out);
         }
+        let up = self.relay.state() == State::Up;
         if let Some(why) = self.dev.take_rx(&mut self.relay, false) {
             self.stall = None;
             say!("virtio-serial: the line is malformed ({:?}); RESET sent", why);
+        }
+        // Said once the app's HELLO came, when a connection to /srv/mac is first taken.
+        if !up && self.relay.state() == State::Up {
+            say!("virtio-serial: the Mac app is on the line");
         }
         self.dev.push_tx(&mut self.relay);
         self.hang_up();
@@ -901,6 +917,13 @@ impl LineDriver {
     /// a full line held), so the device is reset and the line has every buffer when the app
     /// comes back; the console's handshake starts again.
     fn reset_device(&mut self, out: usize) {
+        // The kernel counts each interrupt as it comes. None since the device last started means
+        // its vectors are not routed, and only the relay's poll moves the line.
+        let seen = self.irq.info().ok().map(|i| i.deliveries);
+        if seen.is_some() && seen == self.irq_seen {
+            say!("virtio-serial: no interrupt came from the device since it last started; the relay polls it once a second");
+        }
+        self.irq_seen = seen;
         say!(
             "virtio-serial: {} transmit buffer(s) were out when the Mac app went away; the device is reset to take them back",
             out
@@ -911,6 +934,7 @@ impl LineDriver {
                 self.dev.send_control(Console::ready());
             }
             Err(_) => {
+                self.dead = true;
                 self.unpost();
                 say!("virtio-serial: the device did not start again after its reset; /srv/mac is withdrawn until the driver binds again");
             }

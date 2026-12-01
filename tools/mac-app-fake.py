@@ -23,6 +23,8 @@ HELLO, OPEN, DATA, CLOSE, RESET = range(5)
 VERSION = b"mac1"
 MAXFRAME = 65536
 SNARF_MAX = 16 << 20
+# Before the driver's HELLO, an unfinished frame that gets no byte for this long was cut (4.4).
+CUT_WAIT = 5.0
 
 # Linux errno values, as 9P2000.L carries them.
 EPERM, ENOENT, EBADF, EACCES, EEXIST, ENOTDIR, EISDIR, EINVAL, EFBIG, EROFS, EPROTO, EOPNOTSUPP = (
@@ -40,6 +42,10 @@ NODES = {
 
 
 class Malformed(Exception):
+    pass
+
+
+class Cut(Exception):
     pass
 
 
@@ -327,8 +333,16 @@ class Line:
             yield f[4], struct.unpack("<I", f[5:9])[0], f[9:]
 
     def run(self):
+        # Until the driver's HELLO a read waits at most CUT_WAIT; past it, as long as it takes.
+        self.sock.settimeout(CUT_WAIT)
         while True:
-            b = self.sock.recv(65536)
+            try:
+                b = self.sock.recv(65536)
+            except TimeoutError:
+                # Nothing yet is a VM not up; half a frame and nothing more is a cut line.
+                if self.buf:
+                    raise Cut(len(self.buf))
+                continue
             if not b:
                 self.log("line closed by QEMU")
                 return
@@ -352,6 +366,7 @@ class Line:
             self.peer_max = m
             self.log("hello maxframe=%d" % m)
             self.send(hello())
+            self.sock.settimeout(None)
             return
         if kind == HELLO:
             raise Malformed("second hello")
@@ -417,6 +432,8 @@ def main():
             line.run()
         except Malformed as e:
             log("line malformed: %s" % e)
+        except Cut as e:
+            log("line cut: %d byte(s) of an unfinished frame before the driver's HELLO" % e.args[0])
         except OSError as e:
             log("line error: %s" % e)
         finally:

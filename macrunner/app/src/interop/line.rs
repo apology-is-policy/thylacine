@@ -24,6 +24,9 @@ const MAXFRAME: u32 = 65536;
 /// for its own queues, 4.4: one channel never stalls another).
 const QUEUE_MAX: usize = 16 << 20;
 const RETRY: Duration = Duration::from_millis(200);
+/// Before the driver's HELLO, an unfinished frame that gets no byte for this long was cut: a
+/// device reset with this connection already made can drop the rest of its first buffer (4.4).
+const CUT_WAIT: Duration = Duration::from_secs(5);
 
 /// Serve the line until the process ends (or, with `once`, until the first connection ends).
 pub fn serve(cfg: Config, pasteboard: Arc<dyn Pasteboard>, log: Arc<Log>) -> Result<(), String> {
@@ -42,7 +45,7 @@ pub fn serve(cfg: Config, pasteboard: Arc<dyn Pasteboard>, log: Arc<Log>) -> Res
             }
         };
         log.line("connected");
-        match connection(stream, &shared) {
+        match connection(stream, &shared, CUT_WAIT) {
             Ok(()) => log.line("line closed by QEMU"),
             Err(why) => log.line(&why),
         }
@@ -109,9 +112,13 @@ struct Channel {
 }
 
 /// One connection, from its first byte to its end: Ok when QEMU closed it, Err with the record's
-/// line when the line was malformed or the driver reset it.
-fn connection(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<(), String> {
+/// line when the line was malformed or cut, or the driver reset it.
+fn connection(mut stream: UnixStream, shared: &Arc<Shared>, cut_wait: Duration) -> Result<(), String> {
     let out = stream.try_clone().map_err(|e| format!("line error: {e}"))?;
+    // Until the driver's HELLO a read waits at most `cut_wait`; past it, for as long as it takes.
+    stream
+        .set_read_timeout(Some(cut_wait))
+        .map_err(|e| format!("line error: {e}"))?;
     let ends = Arc::new(Ends {
         out: Mutex::new(out),
         wire: Mutex::new(Wire {
@@ -128,6 +135,22 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<(), String
             Ok(0) => break Ok(()),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                // Nothing yet is a VM not up. Half a frame and nothing more is a cut line, which
+                // only a new connection mends.
+                if parser.pending() == 0 {
+                    continue;
+                }
+                break Err(format!(
+                    "line cut: {} byte(s) of an unfinished frame before the driver's HELLO",
+                    parser.pending()
+                ));
+            }
             Err(e) => break Err(format!("line error: {e}")),
         };
         parser.push(&buf[..n]);
@@ -146,6 +169,9 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<(), String
                     macline::put_hello(&mut f, MAXFRAME);
                     let mut out = ends.out.lock().unwrap_or_else(|e| e.into_inner());
                     if let Err(e) = out.write_all(&f) {
+                        break 'conn Err(format!("line error: {e}"));
+                    }
+                    if let Err(e) = stream.set_read_timeout(None) {
                         break 'conn Err(format!("line error: {e}"));
                     }
                 }
@@ -232,4 +258,84 @@ fn session(
     s.hangup();
     drop(s);
     ends.send_close(chan);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interop::snarf::MemoryPasteboard;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    /// The app's end of a connection over one half of a socket pair; the other half is QEMU's.
+    fn app_end(cut_wait: Duration) -> (UnixStream, mpsc::Receiver<Result<(), String>>) {
+        let pb = Arc::new(MemoryPasteboard::new(""));
+        let log = Arc::new(Log::open(None).unwrap());
+        let shared = Arc::new(Shared::new(Vec::new(), pb, log).unwrap());
+        let (qemu, app) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(connection(app, &shared, cut_wait));
+        });
+        (qemu, rx)
+    }
+
+    fn driver_hello() -> Vec<u8> {
+        let mut f = Vec::new();
+        macline::put_hello(&mut f, 16384);
+        f
+    }
+
+    fn ended(done: &mpsc::Receiver<Result<(), String>>) -> Result<(), String> {
+        match done.recv_timeout(Duration::from_secs(5)) {
+            Ok(r) => r,
+            Err(RecvTimeoutError::Timeout) => panic!("the connection did not end"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn a_first_frame_cut_short_ends_the_connection() {
+        let (mut qemu, done) = app_end(Duration::from_millis(200));
+        // The first bytes of a 4096-byte frame, then the driver's HELLO, which the cut frame
+        // takes for its own bytes.
+        let mut cut = Vec::new();
+        cut.extend_from_slice(&4096u32.to_le_bytes());
+        cut.push(Kind::Data as u8);
+        cut.extend_from_slice(&3u32.to_le_bytes());
+        cut.extend_from_slice(&[0u8; 100]);
+        qemu.write_all(&cut).unwrap();
+        qemu.write_all(&driver_hello()).unwrap();
+        let why = ended(&done).unwrap_err();
+        let held = cut.len() + driver_hello().len();
+        assert_eq!(
+            why,
+            format!("line cut: {held} byte(s) of an unfinished frame before the driver's HELLO")
+        );
+    }
+
+    #[test]
+    fn a_quiet_line_before_the_hello_is_not_cut() {
+        let (mut qemu, done) = app_end(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(300));
+        qemu.write_all(&driver_hello()).unwrap();
+        let mut answer = [0u8; macline::HEADER];
+        qemu.read_exact(&mut answer).unwrap();
+        assert_eq!(answer[4], Kind::Hello as u8, "the app answers the HELLO");
+        drop(qemu);
+        assert_eq!(ended(&done), Ok(()));
+    }
+
+    #[test]
+    fn past_the_hello_a_slow_frame_is_not_cut() {
+        let (mut qemu, done) = app_end(Duration::from_millis(50));
+        qemu.write_all(&driver_hello()).unwrap();
+        let mut answer = [0u8; macline::HEADER];
+        qemu.read_exact(&mut answer).unwrap();
+        // Half a frame, then nothing for six times the wait: only QEMU's close ends the line.
+        qemu.write_all(&[64, 0, 0, 0, Kind::Data as u8]).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)), "the line stands");
+        drop(qemu);
+        assert_eq!(ended(&done), Ok(()));
+    }
 }

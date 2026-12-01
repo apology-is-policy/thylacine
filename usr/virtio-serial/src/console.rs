@@ -83,6 +83,8 @@ struct Port {
     added: bool,
     named: bool,
     host: bool,
+    /// The device says the app is there again after the name: the open already told.
+    replay: bool,
 }
 
 pub struct Console {
@@ -138,6 +140,7 @@ impl Console {
                         acts.push(Act::Send(Control { id: c.id, event: PORT_OPEN, value: 1 }));
                         if self.ports[i].host {
                             acts.push(Act::HostOpen);
+                            self.ports[i].replay = true;
                         }
                     }
                 }
@@ -145,15 +148,21 @@ impl Console {
             PORT_OPEN => {
                 if i < self.ports.len() && self.ports[i].added {
                     let open = c.value != 0;
-                    let was = self.ports[i].host;
-                    self.ports[i].host = open;
-                    if self.target == Some(c.id) {
-                        // An open while open is a new connection whose close was lost.
-                        if was {
-                            acts.push(Act::HostClosed);
-                        }
-                        if open {
-                            acts.push(Act::HostOpen);
+                    // QEMU answers the port's ready with its name and, when an app is connected,
+                    // an open: for an app it had already said was there, that open is the same
+                    // connection.
+                    let replay = core::mem::take(&mut self.ports[i].replay);
+                    if !(open && replay) {
+                        let was = self.ports[i].host;
+                        self.ports[i].host = open;
+                        if self.target == Some(c.id) {
+                            // An open while open is a new connection whose close was lost.
+                            if was {
+                                acts.push(Act::HostClosed);
+                            }
+                            if open {
+                                acts.push(Act::HostOpen);
+                            }
                         }
                     }
                 }
@@ -269,6 +278,28 @@ mod tests {
         con.event(c(1, DEVICE_ADD, 0), &[]);
         assert_eq!(con.event(c(1, PORT_OPEN, 1), &[]), []);
         assert_eq!(named(&mut con, 1, MAC_PORT), [Act::Target(1), Act::Send(c(1, PORT_OPEN, 1)), Act::HostOpen]);
+    }
+
+    #[test]
+    fn the_open_the_device_says_again_after_the_name_is_the_same_connection() {
+        let mut con = Console::new(2);
+        con.event(c(1, DEVICE_ADD, 0), &[]);
+        con.event(c(1, PORT_OPEN, 1), &[]);
+        assert_eq!(named(&mut con, 1, MAC_PORT), [Act::Target(1), Act::Send(c(1, PORT_OPEN, 1)), Act::HostOpen]);
+        assert_eq!(con.event(c(1, PORT_OPEN, 1), &[]), [], "QEMU's open after the name");
+        assert!(con.host_open());
+        // Past it, an open while open is a new connection again.
+        assert_eq!(con.event(c(1, PORT_OPEN, 1), &[]), [Act::HostClosed, Act::HostOpen]);
+    }
+
+    #[test]
+    fn an_app_gone_before_the_device_says_it_again_is_gone() {
+        let mut con = Console::new(2);
+        con.event(c(1, DEVICE_ADD, 0), &[]);
+        con.event(c(1, PORT_OPEN, 1), &[]);
+        named(&mut con, 1, MAC_PORT);
+        assert_eq!(con.event(c(1, PORT_OPEN, 0), &[]), [Act::HostClosed]);
+        assert_eq!(con.event(c(1, PORT_OPEN, 1), &[]), [Act::HostOpen], "the next app is a new connection");
     }
 
     #[test]

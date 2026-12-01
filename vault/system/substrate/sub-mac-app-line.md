@@ -48,7 +48,11 @@ user, and nothing else.
   guest's driver builds, with `End::App`:
   - frames before the driver's HELLO are discarded;
   - the app's HELLO (maxframe 65536) goes out before anything else;
-  - a malformed frame or the driver's RESET ends the connection, and the app connects again.
+  - a malformed frame or the driver's RESET ends the connection, and the app connects again;
+  - before the driver's HELLO, an unfinished frame that gets no byte for 5 s ends it too
+    (`line cut: N byte(s) of an unfinished frame before the driver's HELLO`): a device reset
+    with this connection already made can drop the rest of its first buffer (4.4 rules 1 and
+    4). A quiet line before the HELLO, and a slow frame after it, end nothing.
 - **Channels.** Each OPEN starts a session on its own thread, fed through a queue whose bytes are
   counted. A queue past 16 MiB closes its channel (the driver's rule for its own queues), so one
   channel never stalls another. A peer CLOSE ends the session once it has answered what it
@@ -224,7 +228,11 @@ No ARCHITECTURE 28 invariant applies: this code runs on the Mac. Its rules are M
 
 ## Prosecution
 
-Host tests (`cargo test interop` in macrunner/app), 37 of them (2026-12-01):
+Host tests (`cargo test interop` in macrunner/app), 40 of them (2026-12-01):
+- the line's cut rule, over a socket pair with a short wait: a first frame cut short ends the
+  connection with its count, a quiet line before the HELLO does not, and neither does a slow
+  frame after it (red without the wait, with a wait that ends a quiet line, and with the wait
+  kept past the HELLO);
 - errno translation, the share argument, the record's quoting, and the lock table;
 - the folder calls against real directories: a link inside or outside the share is a link and is
   never passed through, a share root that is a link is followed once, entries come without `.`
