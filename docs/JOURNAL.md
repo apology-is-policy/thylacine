@@ -22,6 +22,45 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 21:13Z-21:50Z): a fourth older item found and fixed in the draft; round 21 returns twelve P3s
+
+After the self-compaction the draft's self-test (st26_d, cmf_r26a 4aff09bd) came back green: 1550 cases, RC 0. The
+docstring face of the three fixes went in as doc23 (S29-23's rule in D's macro-argument clause, S29-22's begin rule at
+an argument, E5a/E5b in F's red list).
+
+A self-audit of patch21i while the reviewer ran. Cost first: arg_opens() on six macro-diamond families, both answers,
+stays linear (N16: 34 calls, 0.18 s). A 12 s reading at depth 14 looked like an exponential, but it was clang
+expanding a 2^14-token macro by construction; the text legs alone took 0.24 s at any depth, and the landed checker
+measured the same. Every other decl_type() reader answers a different question, so the reader set is complete.
+
+The third check found S29-26 (OPEN-BUGS 21:27:20Z), older (a9af56f7c, round 15). access_node() counted a pointer a
+yielding macro returns only when it is the argument's first token. In C an index or `->` after a call of a macro
+whose body is the bare parameter (`#define ID(x) x`) applies to the argument's LAST postfix expression: `ID(y + q)[0]`
+is `y + q[0]`, which the text missed (F caught it), and `ID(q + k)[0]` is `q + k[0]`, which the text counted (a false
+positive; F adds nothing, per case 5593). Fix patch21j: POSTFIX_FIRST/POSTFIX_LAST per macro (a body that is one
+postfix expression: a group yielding the parameter takes its value, the bare parameter or a call handing it on takes
+the argument's last postfix expression), and access_node()'s climb now carries two flags. Two wrong turns. Bodies like
+`0 + b` were at first included, which made the text count at the body's first token (F's duplicate line again, the
+body family), so they were excluded. The lead index came only from YIELD_MACROS, which missed a postfix-only macro,
+so it now comes from either table. Two dead guards were removed rather than left as equivalent mutants. 39 shapes
+(r19-live/s33/yl.py) behave as C on the draft; the body family, a comma group and a commuted offset are unchanged from
+the landed checker and are listed. Cases gen22 +27 T, +5 F; mutants muts_r28 now 48 arms; self-test st26_f 1582
+cases RC 0. The draft is now cmf_r26a 2527ef54, differing from the self-tested d37c46c6 only in docstring lines and one
+case name.
+
+A process slip: an unquoted heredoc appending notes ran their backticked snippets as commands (glob misses and
+"command not found", nothing else). The block was rewritten with a quoted heredoc.
+
+Round 21 (Opus 5.5 xhigh, same family; MODEL start == end) returned 0 P0, 0 P1, 0 P2 and 12 P3. Six are masks that
+round 20's head rule opened: where stmt_begins()/head_opens() cannot read a structure they answer "no head", the
+unsafe direction (a group that is a parameter's whole argument, a pasted end, `__VA_OPT__`, an attribute's group, a
+parameter named like a macro, an end at `,`/`*`/a cast). Three are masks in the close's new code (head_leaf()'s seen,
+three '?' leaves, opened() reading one configuration), plus a false red (opened() on a plain `(`), a cost (an
+unmemoized object-like follow) and seven unpinned arms with killers. All 21 citations were verified on afab0d00 and
+the findings were enqueued (OPEN-BUGS 21:47:22Z). Reproduction on e0f798a8, the close and the draft is running
+(work/nov03-mm1/r21rep). The fixes change the head rule's default direction, so round 22 is owed. Triage:
+work/nov03-mm1/mfl-triage-r21.txt.
+
 ## 2026-12-01 (corona, 20:15Z-21:10Z): the round 21 close's draft -- three older items fixed, two scopes cut back
 
 Resumed after a self-compaction with the round 21 reviewer running on the round 20 close (ow 57f733d9d). While it ran,
