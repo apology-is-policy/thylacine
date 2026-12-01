@@ -352,6 +352,43 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
     20, test_scrub 53. Full serial ctest on `f87e80b`: 89/89 (428 s).
   - Docs and contract updated in `314f269`. Round 2 (Opus 5.5 xhigh)
     reviews `c44fe30..314f269`.
+- **Review round 2 (Opus 5.5 xhigh): 0 P0, 1 P1, 1 P2, 3 P3.** Its P1
+  was in the fix I had just made.
+  - F1 [P1]: the claim still went out in slot order, with `need` checked
+    only after every write. A claim that landed on device 0 and missed
+    devices 1 and 2 left device 0 at 2, device 1 at 1 and device 2
+    unplaceable. Vote 153's newest-past check then refused, and so did
+    every open. The reviewer probed it.
+  - The fix (`3588181`): the need slots go first, and one that fails stops
+    the write before any other device. A missed claim then lands only on
+    devices the scan could not place anyway, so it cannot change the
+    answer. The claim's need leaves out FAULTED slots, so a read-only
+    open still answers EROFS.
+  - F2 [P2]: a fresh first commit retried after a state change wrote a
+    second gen-1 content beside an unplaceable member. My byte-for-byte
+    probe had held only because nothing changed between the attempts.
+    Now a fresh retry whose final differs from the one tried wedges, and
+    the reopen heals.
+  - F3: the change pre-check counted read-only devices as writable.
+  - F4: the FAULTED-blank test only distinguished cases by error code; a
+    roster-hash refusal answered before my check could. It is rebuilt on
+    the real case: a blank disk handed in for a slot the roster records
+    FAULTED.
+  - F5: the docs overclaimed.
+  - Each rule switched off turns its own test red. My first need-first
+    mutant was malformed and refused every need-masked write; the
+    corrected one reproduces the stuck scan (-5).
+  - The malformed run ended in a SIGSEGV: `replace_device_online_happy_path`
+    asserts `dev3 != NULL` and then dereferences it. STM_ASSERT does not
+    stop the test, so a failure there crashes the suite. Enqueued as
+    OPEN-BUGS (ba).
+- **CI `ci/aq-2`:** the three TLC jobs `ci/aq-1` lost now pass, and the
+  sanitizer jobs match main, leaks included. `quorum_faults_retry` was
+  lost at the jar fetch instead: `wget` exited 8 within a second. The
+  server's status was outside my retry list and `-q` hid which one.
+  Switched to `curl --retry-all-errors` (`8a21c60`).
+- Because round 2's P1 sat in the same area as round 1's, and its fix
+  changes the claim's write order, round 3 reviews `314f269..8a21c60`.
 
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
