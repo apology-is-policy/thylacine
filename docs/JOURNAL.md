@@ -117,6 +117,67 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
   Today's scan refuses this state. Whether any caller plain-opens a roster
   it chose itself is the audit now owed. Model-found and not yet probed.
 
+**Night, 22:50Z to 01:05Z (kora; aq-work `c15635d`).**
+
+- **(aw) caller audit: no production path reaches it.**
+  - stratumd (`serve.c:1595`, `:1905`) and stratum-mkfs (`run.c:1364`)
+    mount through `stm_fs_mount` (`fs.c:1603`), which binds one device and
+    opens the roster that device's newest uberblock carries.
+  - `stm_pool_open` (`pool.c:256`) refuses any other live slot without a
+    device, so a pool with two or more live slots cannot be mounted that
+    way.
+  - The multi-device `stm_sync_open_ex` and `stm_sync_scan_roster` have no
+    caller outside `tests/`.
+  - The model's loss is the claim's roster, not a tree.
+  - Re-rated P2 latent and still owned: the library contract is wrong. The
+    fix stays with vote 164.
+- **The spec was the bottleneck.** The scan evaluated `Pick` about 13
+  times per roster it tried, and the remove design capped at depth 24
+  after 30 minutes (420k states). `Answer` now picks each roster once and
+  closes the named set with a frontier.
+  - It was checked, not assumed. `roster_eq.tla` puts both modules in one
+    run and asserts `PickSame` and `AnswerSame` on every reachable state,
+    for every handle subset. It is green on 12 cfgs.
+  - The controls proved discrimination. The first, loosening the
+    stale-handle bound by one gen, stayed green: no reachable state has a
+    handle two gens past an accepted pick, because a final follows a
+    quorum reservation. A control that cannot fire validates nothing, so
+    two more were made. Dropping `Pick`'s High check turned `PickSame` red
+    in 5 states; taking the oldest gen turned `AnswerSame` red in 91.
+  - The same remove design now finishes exhaustively in 75 s.
+- **A wrong turn, caught in time.** I rewrote `iw/tlc-meg.sh` in place
+  while a batch's run of it sat in a 30-minute ssh; bash reads a script
+  by offset. Exact inverse replacements restored its bytes before the ssh
+  returned. The lesson already existed (2026-10-06) and is now marked
+  RECURRED.
+- **The design is exhaustively green at every size run so far** (all five
+  invariants):
+
+  | Configuration | Distinct states | Time |
+  |---|---|---|
+  | `roster_rm`: 2 removes | 492,628 | 1 min 15 s |
+  | `roster`: 3+1 add | 1,278,340 | 4 min 20 s |
+  | `roster_rmadd`: a remove and an add | 5,071,464 | 20 min |
+  | `roster_faults`: 3+1 with a device fault | 7,670,040 | 11 min |
+
+- **The joint acknowledgement shows no failure at 3 devices**
+  (`roster_rm_nojoint_buggy`, `roster_q1ack1_buggy` green). The equal
+  state counts said why: at odd sizes, a new quorum reached new-device
+  first implies the old quorum. The question is live only at even sizes,
+  a 4+1 add and a 4 -> 3 remove; those cfgs are queued.
+- **The (as) case is out of TLC's reach; worked by hand.** The probed (as)
+  is five devices, four removes, handed d0 and d4. Under the "ack" poison
+  it still refuses, since the stale roster's three unknown votes are a
+  quorum. "acknamed" answers it, because d4 names that roster only at an
+  old gen. The "unknowns alone" branch needs a roster of five or more,
+  so `roster_ack_buggy` at 3 devices is green (492,628) and is no
+  evidence either way. The choice between the two rules goes to vote 164
+  as a choice, not as a model result.
+- Kora: aux released it at 01:00Z, both passes green; I hold it for the
+  remaining cfgs. The Mac's Heavy spells tonight came from corona's Python
+  job and system daemons, never TLC: the one-hour message at 23:30Z found
+  "TLC runs: none".
+
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
 Private worktree `stratum-private/stuv-work`, branch `stuv` off main
