@@ -22,6 +22,53 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 13:35Z-20:15Z): the last battery's survivors, three older items, and the round 20 close lands
+
+run25 on the candidate close (fin25 = cmf_r25a.py bcf16c03; s32/run25.log, 13:35:14Z-18:27:50Z): the classify-view spy
+(no view evicted, every classify view the same answer with and without its source's skips), tree8 errs 0 [271, 73, 30]
+in 163.1 s, legdiff 0 lines, battery 286 run / 258 killed / 28 survivors (s32/disc25.out, 10896 s), sweep27 73 text
+turns, none among older shapes.
+
+The 28 survivors were the work of this run. Killers first: OW37 (r26:g4b), HB1 (m5: e0f798a8 is green on it, an older
+mask the close fixed), KH10 (m6, a two-unit shape: _HEADS kept past its question hands a non-loop answer to the loop
+unit). Then probe_eq6 (s32/probe_eq6.py; 2019 s), which logs, for every remaining arm, each place over the self-test and
+1725 shapes where the mutant's expression would differ: nine never diverge, seven diverge at the site only (the full
+mutants on every divergent shape, text and F: equal; s32/probe27a.out, probe27g56.out), and eight are never reached at
+all. For those eight, "0 divergences" proves nothing, so I wrote shapes that reach each site (s29/shapes29f.py,
+shapes29g.py), checked every one with clang -E and -fsyntax-only (s32/cc29.py) and confirmed reach with probe_eq7.
+
+Wrong turn, caught by the reach check: my first u2/u3/h4 shapes reached nothing. macro_call_at() is asked only of a
+group holding a declarator (params_group(), the binding range), and an object-like body that is one function-like name
+is an alias (FN_MACROS) that returns before yields(). Second wrong turn: my first killer for u2 assumed a call answer
+could mask through a plain declaration; it cannot (a plain declaration in a macro's group hides nothing), so more call
+answers err red only, and the killers had to be precision shapes: U2P and U3P2 (a volatile declaration in the group
+of a function-like macro that makes a prototype, which C keeps in prototype scope over a plain pointer of its name).
+y5 died on MV1 (`#define OUT(x) SECOND(x, int, )` used as `OUT(C2)` with C2 `; X, WITH`: the prescan's commas move
+SECOND's second argument to WITH -- e0f798a8 green, an older mask the close fixed), h4 on H4d (`#define AT _Atomic`,
+`AT(int) f(u32 *g)`: the R20-F2 false red through an alias). p3, y4 and y9 differ only on invalid C; y10's line is
+dead (per file every macro the text names is function-like or has a body).
+
+g5b is not equivalent: its mutant (a painted name never a call) is the better rule. It differs on PT1 (`#define T T`,
+`typedef int T;`, `T (*g) = 0;`), where fin25 and e0f798a8 are red and C is clean, and it masks nothing: clang paints
+every name yields() reaches as painted (s32/paint_routes.c: a nested function-like route, an argument rescan, an
+object-like chain; the standard's f/g example re-enables f only where g's arguments lie past f's expansion).
+
+Three older items, each enqueued before anything else: S29-22 (explaining E4c/E4d's F line: D begins a node that starts
+at a parameter at the argument's first token, C at its last postfix expression -- a duplicate F line beside the text's
+red, never a mask); S29-23 (found building u2's shapes: `#define F(d) y; d`, `int b, F(volatile u32 *h);` declares
+h, but macro_call_at()'s "no type precedes it" makes the group a parameter list -- a text mask F reports directly, and
+FT3/FT4 its false reds); S29-24 (PT1, fixed by g5b's line). All three are older than the close (e0f798a8 the same) and
+carried to the round 21 close under the batch-per-round rule rather than restarting the evidence chain a fifth time.
+
+Rebuilt with the seven killer cases (afab0d00; diff to bcf16c03 the case lines only): self-test 1522 cases, 324 through
+clang, RC 0 (s32/st25_b.out, 143 s); the eight killed arms -- the seven and the round 20 reviewer's own `=+` mutant --
+die on the final self-test (s32/disck28.out, 26 s); sweep27b over the 62 new shapes (169 s): 14 turns (7 masks now red,
+each confirmed by clang's own line on e0f798a8; 3 false reds clean; 4 invalid C), 20 F additions (listed, invalid C, or
+FT1/FT2 = S29-23). Committed 57f733d9d on corona/mmio-forms-leg (checker, GATES.md, row 407, the hwcap dossier; vault
+render 0 fails); bundle verified. Round 21 (holotype-reviewer, Opus 5.5) spawned on it.
+
+Open: S29-22, S29-23, S29-24 (OPEN-BUGS, the round 21 prompt, the commit's tracked section); round 21 running.
+
 ## 2026-12-01 (corona, 12:20Z-13:35Z): pastes of several tokens and of another macro's parameter; the memos change nothing
 
 Resumed after a self-compaction (HEAD f65f04724), with the memo differential diff3 running (fin23, the yields() code,
