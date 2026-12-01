@@ -469,6 +469,31 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
     gen) each turn their named test red.
 - Round 5 reviews `0e2b1e8..6c6e4d2` as the last round before the land.
   `ci/aq-5` is pushed.
+- `ci/aq-4` matches base: the five sanitizer jobs fail the same tests
+  with identical ASan leak summaries, and every TLC job passes.
+- **Review round 5 (Opus 5.5 xhigh): 0 P0, 0 P1, 0 P2, 3 P3, which is
+  clean.** I fixed all three before the land.
+  - F1: my R4-F2 fix had filed a misplaced-only member under `unread`,
+    which counts only at gen 1. But the open reads that device and knows
+    it holds nothing in place. After gen 1, handed in FAULTED, read-only
+    or unwritable, it escaped the claim, and the narrowed contract still
+    promised it away. It now goes in `out_blank` at every gen and stays
+    an unknown vote (the reviewer's candidate, `584101d`). The new test
+    has three kinds, each with a plain-blank control and its premise
+    asserted.
+  - F2: the round-4 mode 4 leg passed with no fault injected at all, the
+    detector-on-an-untested-premise pattern again. It now asserts its
+    premise and counts the reads that failed during the open.
+  - F3: three contract sentences said more than the code does. A failing
+    needed device stops only devices outside the needed set. The residual
+    refuses every open only after a crash that leaves devices at
+    different gens; otherwise the next open adopts the disk. A failed
+    claim answers the device's error, not STM_EQUORUM, whenever nothing
+    confirmed. Fixed in `c787c44`.
+  - Mutants: C1 reverted, the misplaced clause off, and mode 4 with its
+    fault removed each turn the named test red. test_sync_multi 108.
+- The land gate is queued behind aux's M49 fleet lease, about 3.5 h
+  (`tools/thyla-wake.sh hold mac`). `ci/aq-6` is pushed on `c787c44`.
 
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
