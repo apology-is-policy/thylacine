@@ -22,6 +22,49 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 09:00Z-10:30Z): a self-audit of the built close finds ten more, six of them its own regressions
+
+The evidence run on the first build of the round 20 close (fin21.py 3e852539) was green where it had finished:
+self-test 1431/323 RC 0, the whole tree 0 errors (F summary [271, 73, 30], 180.5 s), the text legs 0 lines
+differing. While its battery ran I read the close's new functions again, hostile to them, and ran every shape on
+three checkers -- the close, the round 19 close (e0f798a8) and the fix -- because of the lesson from round 20: an
+answer that only fails safe is still a finding when the old checker was exact.
+
+It was not ready. The new statement-start rule (stmt_begins()/head_opens(), my fix for round 20's F2) asked one
+question in the wrong shape. It took a call's group for a head and then always asked what precedes that call; inside
+a macro's argument that is the outer call's `(` (S29-1: `ID(SEMI(1)) WITH(volatile u32 *h, o, *h)` green, F red,
+red on e0f798a8). It asked a parameter's argument with the macro's own name painted, though C prescans an argument
+with the macro enabled (S29-2: `ID(ID(;))`). It ignored an object-like alias of a loop macro (S29-3), asked only
+whether a statement begins and never whether an operand stands (S29-6: `PLUS(c) WITH(..)` with `#define PLUS(x)
+x +`), read an empty macro in an argument as a plain word (S29-7) and followed only a body's last parameter (S29-9:
+`F(;, )` with `#define F(a, x) a x`). Six masks, each red on e0f798a8: regressions the close itself opened. Beside
+them: an older false red (S29-4, an attribute beside a struct tag) and a false red opened() opened (S29-5, a `)`
+an #if closes in each branch counted twice).
+
+I stopped the battery after 10 minutes rather than spend 5 hours measuring code about to change. The fix took
+three drafts, and each draft was wrong in a way the probes caught: the first scanned a variadic tail from its
+first argument (S29-8, CV1 green); the second answered an omitted tail True outright (PB4, a false red); the third
+asked what precedes a call once per definition, exponential in a chain of transparent calls (S29-10: 20 calls
+9.19 user s against 0.6 on both older checkers). The design that held asks one compositional question -- may a
+call holding a declaration stand here: stmt_start() or operand_at() -- through each definition, with continuations
+for what precedes an argument, a parameter in its body and the call, every parameter its argument, each
+continuation answered once. The #if fix had its own wrong turn: the path that reached it passes a view whose
+directive lines are already blank, so the views now carry their source's conditionals (view_of()).
+
+The new self-test cases (28) pin every face, plus precision shapes for each continuation (after `static int`, a
+call that must not read as a declaration's). One branch I removed instead of arguing for it: choosing the place's
+own #if branch when the backward match crosses its conditional cannot change an answer in valid C, since every
+configuration balances its groups. Records: work/nov03-mm1/mfl-self-r22.txt, OPEN-BUGS S29-1..S29-10, the triage
+appendix. Final checker cmf_r22a.py 655ab495; its evidence run (run23.sh) began 09:55:34Z.
+
+The evidence on 655ab495 so far: self-test 1459 cases (323 through clang) RC 0; the whole tree 0 errors, F summary
+[271, 73, 30] in 145.7 s; the text legs against e11b4c291's checker 0 lines differing. Of the battery's 53 new arms
+49 died. e1 (the #if forward skip removed) survived because the backward match alone handles a `)` each branch
+closes; it is not equivalent -- a group each branch opens, closed after the #endif, double-counts the depth and
+hides the opened call's `)`, a mask (OI6, F agreeing; also green on fin21). OI6 joins the cases. e4, b13 and d2
+are next: argue each with a probe of its exact path, or kill it.
+
+
 ## 2026-12-01 (corona, 08:00Z-09:00Z): round 20 and my self-audit find the same regression; the round 20 close is built
 
 The self-audit beside round 20 (work/nov03-mm1/mfl-self-r21.txt) found one regression of the round 19 close
