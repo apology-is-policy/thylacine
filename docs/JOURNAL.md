@@ -22,6 +22,43 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 01:03Z-01:27Z): an argument for an equivalent mutant was wrong, and a moved report in my own use_sites()
+
+Before probing the argued survivors I checked the one argument that rested on a reading of C rather than a construction.
+It was wrong. r22:e4 drops at_uses()'s "a use after an #undef with no definition since answers None" test. I had argued
+that it differs only where the name is no macro at the use, the listed function-after-#undef item. That misses a header
+included again after the #undef: there the header's definition is in force, the real answers None (the header's) and the
+mutant the file's. On E4h2 (one use under the file's definition, two after the header comes back) clang moves one report
+on the real and two on the mutant (r19-live/s27/k27.py, F=1). E4h, one use each, ties. E4h2 is an F case pinned to the
+real's line. The 6dc2f637 run was stopped at its battery's first minute; its tree and legdiff ran on the same code
+(errs 0, [271, 73, 30]; 0 lines differing).
+
+The probe of the rest on the rebuilt checker (s27/probe_eq4.py, every site real and mutant over 1382 cases and 313
+shapes, 0 clang cache misses): o3, MB3, MB4, D3, e6 and v13 never diverge. MB9 and m3 diverge at the site exactly as on
+60ca74ce. r19:e4 diverges on five inputs, two more than in round 18: P2 and the shape P4, both of S21-17's class. On each
+divergent shape the mutant's text and F equal the real's (s27/k28a.out).
+
+Prosecuting at_uses()'s neighbour next found S27-1 in my own use_sites() (enqueued before the fix). It counted every
+mention of the holder's name outside a #define as a place its body expands. So a stringified argument (UM5), an argument
+the body drops (UM6), a member named like the function-like holder (UM7) or a pasted operand (UM8), after an #undef with
+no definition since, made at_uses() take the header's, and F moved the report (s27/m_dc49.out). Comments, strings and
+#ifdef lines were already not counted.
+
+The definition chosen only places the text's reports, and the text reports at the calls it sees. A function-like name
+with no `(` after it is a call neither C nor the text makes. A name handed to a body that calls it is a call C makes but
+the text does not see (P3-6, listed). So patch20o counts a function-like macro's name only before a `(`; an object-like
+holder's every mention counts as before. UM7 and UM8 are exact now. UM5 and UM6 stay: the text already counts an access
+in a discarded or stringified argument (a listed false positive), so a call there stays a use, and the docstring's item
+says so. Mutants for the new condition (muts_r22d.py p1-p3) die on UM7/UM8, UO0 (an object-like holder) and UM9 (a space
+and a newline before the `(`). The dc49b41b run was stopped too, after its tree.
+
+Final fin20 21ea2b07 (code r20_p 5d82ad49): st20_k 1388 cases, 319 through clang, RC 0. The argued-survivor probe ran
+again on it (s27/probe_eq4b.out, the same as above), and so did the divergent shapes' verdicts (k28b.out). The evidence
+run (tree, legdiff, the battery with muts_r22d.py, the sweep) started at 01:26:44Z.
+
+
+---
+
 ## 2026-12-01 (corona, 23:16Z-01:00Z): the first battery's survivors find a coverage hole the new rule made, and a defect in my own code
 
 The battery on eee045ae (r19-live/wit21/disc21.out, 23:21:44Z-00:42:26Z, 4842 s wall) ran 224 mutants: 203 were killed (5
