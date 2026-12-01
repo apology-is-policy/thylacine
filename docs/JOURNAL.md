@@ -76,6 +76,69 @@ quorum), IdentityPlaces, and PlaceByUb. Results on kora:
   kept its history, so placement now needs the record. The refuted rule
   stays as `roster_swap_ubplace_buggy.cfg`.
 
+**(bd), hunt runs 3 and 4.** ci/mgr-held-3 (68b92a7, run 46642459431)
+ran 40 loops on four macos-15 runners, and the land lease ran 4 loops on
+the Mac (12:31:02Z to 12:40:29Z). All passed: 50 held ends, 50
+signal-handler lines, no watcher exit. That makes 68 instrumented loops
+against the one CI failure (run 46630863096), so the cause is still
+unexplained. The next step is capture on main: the mgrdiag diagnostics
+and threads_waiting_macos land with vote 165, so the next red names its
+exit path. Thermal note: the Mac's thermal watch read Heavy from
+11:38:22Z to 12:38:30Z (60 min), starting before my Mac lease (12:22Z).
+TLC ran on kora, not the Mac.
+
+**165a, the record and the join** (branch `id`, `b962330`, `b28b7d5`).
+- `stm_id_encode` and `stm_id_decode`. Decode refuses ENOENT (no magic),
+  EBADVERSION, and ECORRUPT (a bad csum; nonzero flags or reserved
+  bytes; a zero uuid; a size no layout has).
+- `stm_sb_join_device` zeroes all four labels, fsyncs, writes the record
+  four times, and fsyncs again.
+- `stm_sb_identity_read` reads the head copies, then the tail at the
+  layout. A tail copy counts only where its own size puts it.
+- Create joins every live device. It refuses ENODEV, EIO (FAULTED, the
+  fresh commit's old refusal moved earlier) or EROFS before any write.
+- `stm_pool_add_device_locked` joins before appending. That covers add
+  and replace, and closes (bb). `fs.c`'s label wipe went: the join does
+  it.
+- The v35 static assert and the test pins moved to v36. The assert pins
+  the proof that only a final stamps its own generation. v36 changes no
+  uberblock writer.
+- test_sb went from 62 to 69. Of 17 mutants, all went red but one. The
+  survivor is the join's read-only check, which is equivalent:
+  `stm_bdev_write` already answers EROFS on a read-only handle.
+- Four replace tests armed a one-shot write fault on the new device. The
+  add's join now takes its first ten ops, so the faults move past it
+  (`JOIN_DEVICE_OPS`). The read-only add now refuses at the add: EROFS,
+  nothing written.
+
+**165b, placement by identity** (`ab9bcda`, WIP). The pick and the scan
+place a handle only by its record. A placed device with no uberblock is a
+known vote at gen 0. A device without a readable record is missing, and
+the open refuses writable (EROFS) and mounts read-only. That is vote 163
+Q1's (an).
+
+The claim's need passes, the first commit's need-all, the gen-1 rule and
+the FAULTED-blank refusal are gone. The first commit is acknowledged at a
+quorum. The fresh retry wedge stays: a second gen-1 content with nothing
+beneath it can still strand a pool.
+
+Two calls of my own:
+- A record that decodes but names another pool or device refuses
+  ECORRUPT. It is the wrong handle, and a refusal writes nothing.
+  test_pool's wrong-uuid tests caught this: treating it as missing gave
+  a misleading EIO.
+- No vote, with every unknown a truly blank disk, answers ENOENT ("no
+  pool here"), not EIO.
+
+Ten blank-member tests in test_sync_multi pinned the retired rules, and a
+subagent is reworking them with controls and mutants.
+`sync_multi_mount_survives_single_device_loss` now pins the read-only
+open: a wiped member is missing until declare-dead (165c) lands.
+
+**kora batch 2:** `roster_rmadd` reached its 1800 s cap (rc 124) with no
+violation, at 19.4M distinct states and a shrinking queue. It reruns with
+a longer cap in batch 3.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
