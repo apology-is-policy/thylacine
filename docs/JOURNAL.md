@@ -22,6 +22,58 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 21:52Z-22:46Z): round 21's findings reproduced and fixed in a draft; the mac's disk filled
+
+The reproduction (work/nov03-mm1/r21rep, rep.sh) ran each of the reviewer's 16 shape modules on e0f798a8 against the
+round 20 close (F on the close), then on the close against the draft (cmf_r26a 2527ef54). All twelve findings
+reproduced as reported, and the draft changes none of them. Three shapes in the reviewer's modules are not named in its
+report. K11 is F8(b)'s mechanism: the moved-comma '?' fires because an argument holds an outer parameter whose
+argument is commaless. OC5 is OC4 plus a statement. LP5, a call `#define OPENF f(` opens, f a declared function, is a
+listed false positive: f may be a macro the text cannot see. K11 and OC5 are enqueued (OPEN-BUGS 22:17:13Z).
+
+The disk filled. At 22:03Z df read 139 MiB free on the data volume; my kill check died at 22:01Z with ENOSPC, and so
+did two reproduction modules. At 22:05Z 26.9 GB were free again, and I did not measure what released it. At 22:11Z
+another session's `go test` runs for yip were writing go-build files at about 150 MB a minute. The yip session
+reports main and aux both not live since about 21:56Z, inside the window; each gets the facts at its next session
+start (yip calls 0351, 0352). b6 and a7 were rerun clean. The kill check of the draft was rerun, then stopped at
+22:35Z because patch21k supersedes it: r28:a1 and r28:a2 had survived it.
+
+patch21k (work/nov03-mm1/r19-live/wit23/patch21k.py, after patch21j) takes the reviewer's uniform fix. Where the head
+rule meets what it cannot read, it answers True or what precedes, not "no head":
+
+- F1: a group opening an expansion's text.
+- F2: a paste, read as the word it makes (made_begins()).
+- F3: `__VA_OPT__(X)`, read as X or what precedes it.
+- F4: an attribute's group.
+- F5: a parameter's call, tested before the seen test.
+- F6: a `,` or `*` no type heads, and a cast.
+
+The other findings:
+
+- F7: head_leaf() asks head_opens() in the text's seen.
+- F8: three '?' leaves fail safe.
+- F9: opened() reads every configuration of the chains it crosses, each the same way both directions; sibling_skips()
+  is rebuilt as that map.
+- F10: an opener's `(` opens a call only after what may name one (opener_calls()).
+- F11: the object-like follow is memoized.
+
+Every shape in the modules then read as C does (r21rep/p3_*.out). F adds nothing on any of them, and the cost case
+SV18 fell from 8.4 s to 0.6 s.
+
+The first self-test (st27_a, 7c808bf8) failed nine precision cases. All nine were the `,`/`*` rule: at file scope
+untyped() took `noinline`, an empty macro or an undefined `__` word before `*` for "no type" (`void (noinline
+*getcb(u32 *g))(int)`), and inside an expansion its fail-safe True ignored the type before the macro (`int b, W(..)`
+with `#define W *F`). untyped() now skips ATTR_MACROS words and unseen `__` words. Continuations now carry a ty()
+(preceding(), tied(), once() keeps it), and the memos read four constants (held(), pick()) as yields()' into() does.
+F6's rule also no longer asks a group's later argument in arg_opens(): its call decides there (CT3). r28:a1's
+stringize test was dead, because a stringized parameter follows `#`, where nothing begins; it is removed, with SZ1 and
+FT15 pinning the premise. KA2 kills r28:a2. The `,`/`*` rule adds two listed false positives (FP1 `PTR(u32)
+f(volatile u32 *h)` with `#define PTR(t) t *`, FP2), pinned. gen23 adds 63 text cases and 3 F cases, muts_r29 has 50
+mutants, and doc24 updates the docstring.
+
+In flight at 22:46Z: the second self-test, st27_b on ff0006d0. Not yet done: the kill check (muts_r28 and muts_r29),
+the full run, the docs, the commit on ow, and round 22.
+
 ## 2026-12-01 (corona, 21:13Z-21:50Z): a fourth older item found and fixed in the draft; round 21 returns twelve P3s
 
 After the self-compaction the draft's self-test (st26_d, cmf_r26a 4aff09bd) came back green: 1550 cases, RC 0. The
