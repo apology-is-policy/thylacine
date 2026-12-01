@@ -200,6 +200,35 @@ positional CAS. (ao) itself stays open: a slot FAULTED or EVACUATING
 while its device is present still takes replicas, because that state is
 the pool's and the write path holds only the sync lock.
 
+**kora batch 2 (identity revision of roster.tla).** All design cfgs pass:
+`roster` 5113360 distinct states, depth 32; `roster_faults` and
+`roster_faults_noj` 30680160, depth 34; `roster_swap` 26271830, depth 33;
+`roster_rm`, `rm4`, `rm4_noj`, `1p1` and `2p1` pass too. Every old buggy cfg
+violates the same invariant as in vote 164's logs (compared file by file).
+The new `roster_noident_buggy` fails ScanNotStuck and
+`roster_swap_ubplace_buggy` fails MountKeepsPublished, both as intended.
+`roster_rmadd` and `roster_rmadd_noj` reached the 1800 s cap with no
+violation, so both rerun with a longer cap.
+
+**Vote 166 (operator), asked once kora was released.** Q1, the stall: refine
+the pick. The open takes the newest gen at which a content could have been
+acknowledged, when only one could have been there, instead of refusing
+whenever a missing slot could raise the quorum gen. This is spec first, and
+it goes back to the operator if TLC refutes it. Q2: ghost replicas. Records
+keep the dead slot's addresses; reads, frees, reflinks and scrub skip a slot
+that left; the slot's tree leaves the roots object.
+
+The spec WIP is `6ea3a10` on branch `id`. quorum.tla gains
+`MountNewestPossible` and roster.tla `NewestPossible`. Each gets a new
+not-stuck invariant and a buggy cfg (vote 153's rule) that must fail it.
+Two declare-dead cfgs are new: `roster_dead` (a remove with one fault) and
+`roster_dead_swap` (a remove with one swap). The quorum batch is running
+on kora.
+
+While the batch ran, the Mac read Heavy at 14:23Z. The thermal watch
+reported "TLC runs: none" there; the top process was another tool's build
+harness under ~/Documents/Codex, which I did not touch.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
