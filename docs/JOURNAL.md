@@ -22,6 +22,49 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 23:16Z-01:00Z): the first battery's survivors find a coverage hole the new rule made, and a defect in my own code
+
+The battery on eee045ae (r19-live/wit21/disc21.out, 23:21:44Z-00:42:26Z, 4842 s wall) ran 224 mutants: 203 were killed (5
+of them by a crash) and 21 survived. The tree stayed at errs 0, [271, 73, 30], and the text legs differed from e11b4c291's
+on 0 lines.
+
+Reading the survivors' mutations, not just their names, found the pattern:
+- **A coverage hole S24-1's fix made.** Every statement-start case declares with an initializer, so the new assigns() rule
+  turned each one red by itself. The statement-start rule was pinned by nothing: r22:a1c, r22b:l1 and r22b:l8 survived,
+  and so did r20:G7, whose round 18 killing case has `=` in its for header. W1-W3 and G7b declare with no initializer, and
+  each kills.
+- **A coverage hole round 19's narrower comma gate made.** The case that crashed r21:v24 (a cycle of object-like macros) is
+  no longer asked. V24 asks it in a macro's argument.
+- **g2 survived through a quirk of in_macro_args().** It reads the #define head's own name, before a body's first `(`, as a
+  macro the text cannot see, so A9 is red either way. CB1, a comma-ending expansion at a body's top level with no `(`
+  around it, separates the two.
+- **h2, h3 and h4** differ only on pp-numbers no valid number spells. In a stringified argument they are valid C, so N5
+  (`1.e+f`) and N6 (`.5e+f`) kill them.
+
+Each kill was checked with clang on the real checker first (r19-live/s26/k1-k4.out): the real answer is the right one.
+
+r22:e5 was a defect in my own code (S24-3, enqueued before the fix). Where every use of a body sees one of the file's
+definitions but they disagree, at_uses() fell back to the header's definition, which is in force at none of them. On V5d
+that left 2 moved reports where the earliest file definition leaves 1. patch20n takes the earliest. V5d pins it, and two
+mutants, the old answer and the latest definition, die on it.
+
+r22b:d2 turned out subtler. With S24-3 in, D2n no longer separates it, and on several shapes the mutant places better than
+the real. Only D2u, where an #undef leaves a function of that name at the second use, shows the real better: the mutant
+moves both uses' reports, the real only one. D2u is pinned. Where the two differ, both answers stay inside the listed
+redefined-between item.
+
+What is still open:
+- **To argue with probes on the final code:** r22:e4 (on E4u and D2u its output equals the real's: it differs only where
+  the name is no macro at the use, the listed function-after-#undef item), r22:e6 (equivalent by construction:
+  use_sites(d, seen | {d}) returns [] at once), r21:v13 (`__VA_OPT__` stands only in a variadic body, whose parameters are
+  never empty), and round 18's MB3, MB4, MB9, D3, o3, m3 and r19:e4.
+- **The sweep** (begun 00:42Z) was stopped at 00:51Z: S24-3 changed placement, so it no longer measured the final code.
+
+Final draft fin20 6dc2f637 (code r20_o d3c0cce0): st20_i 1381 cases, 312 through clang, RC 0. 225 mutants anchor
+uniquely. The evidence run started at 00:58:46Z.
+
+
+---
 ## 2026-11-30 (corona, 22:30Z-23:16Z): the self-audit beside round 20 finds two older masks before the battery
 
 I added the self-audit cases the last entry promised (A1, A2, A4, A5 red; A9 pinned as a listed false red; A6 too, as an
