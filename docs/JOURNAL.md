@@ -22,6 +22,36 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 10:35Z-11:20Z): the battery's survivors open a second self-audit pass; one older root fixed
+
+run23's battery on the self-audited close (fin22 655ab495) left four of the 53 new mutants alive. Each needed a
+killing case or an argument tested by a probe on the exact path plus a shape built from the argument's own premise.
+
+Three died. b13 (head_opens() without its guard on a painted name) crashes with a RecursionError on any
+self-referential body called before a declaration's call: `#define SELF(x) SELF(x)`, `SELF(1) WITHE(volatile u32 *h
+= o, *h)` with WITHE's body opening with `;` (valid C, F red, the close red through assigns()). d2 (use_sites()' memo
+keyed without seen) took four shapes: the first three never moved a report, because an object-like body is expanded at
+each use and a header definition that yields nothing changes nothing. The fourth copies UP1's frame. HB's only site is
+X's use after `#undef A`, reached through a cycle X<->Y in which Y names HB after A's body does. The mutant hands back
+Y's answer computed under a seen holding X, at_uses() answers None, the header's definition binds, and F adds a line. And
+r22b:l8, killed in round 19 by W2, survived: the close moved macro_call_at() onto stmt_begins(), which reads a `}` itself, so
+stmt_start()'s `}` was pinned by nothing though prefix_op() still asks it (L8c: `{ } SLOOP(i) *(p) = 1;`).
+
+e4 (classify_view() not registering its view's conditionals) I first argued unreachable, then found a route
+(macro_arg_spans()' tail rejoin can reach opened() on a classify view), then failed four times to make the answers
+differ there: tail_whole() excludes a member chain on the tail, directive lines are `;` in that view, and an opener's
+`(` kept in its #define body encloses the call first. The probe over every case and 1619 shapes found no classify view
+ever reaching opened(); the consumers on that route read only argument starts and span coverage, the same rejoined or
+split. Argued, with the probe re-run on the final checker.
+
+Reading macro_call_at() for those arms found an older root, present in the round 19 close too. An object-like macro
+before a group was decided by where its name stands, but C makes the call the body's last word's, where the body puts
+it: `y = 2 W(volatile u32 *h, o, *h)` with `#define W ; WITH` declares (a mask), and `W(u32 *g) { .. }` with `#define W
+static int fn` declares fn (a false red). body_call() asks it through the body; the arms that ask where the name stands
+stay, so no answer the round 19 close gave is withdrawn but the unseen word's (the false red). A third shape (`#define W
+(fnp)`) is a false red inside the GETCB family the docstring already lists: tracked. The close is now cmf_r23a.py
+8eef2879 (self-test 1475/324); run23 stopped as superseded and run24 measures the new final from 11:19:42Z.
+
 ## 2026-12-01 (corona, 09:00Z-10:30Z): a self-audit of the built close finds ten more, six of them its own regressions
 
 The evidence run on the first build of the round 20 close (fin21.py 3e852539) was green where it had finished:
