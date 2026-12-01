@@ -60,7 +60,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-11-18
+updated: 2026-12-01
 ---
 ## No tick re-runs a pass: the pre-block check (November 18, vote 144, round 48)
 
@@ -1559,7 +1559,11 @@ anchors are the H-2 / H-3b / H-3c / H-3d / KT-1 trigger rows +
 
 ## Error paths
 
-A tile's crash is contained (frozen affordance), not fatal. A refused claim
+A tile's crash is contained (frozen affordance), not fatal. The place servers
+(`placesrv`, `paneplace`) serve a connection whose peer hung up to its end
+through the shared pump ([[sub-halcyond-service-wire]]; vote M58): POLLHUP and
+POLLERR no longer close it before its buffered requests run, only POLLNVAL does.
+A refused claim
 (surface pool at cap) closes the leaf rather than leaving the keyboard routed
 into a focused empty leaf. A refused `session on` runs undeclared. A refused
 chrome/menu/status mint or verb is said once and retried on the next reconcile.

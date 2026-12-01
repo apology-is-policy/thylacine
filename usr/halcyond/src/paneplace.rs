@@ -1431,7 +1431,9 @@ fn serve_owner(
                     .filter(|(j, _)| *j != i)
                     .map(|(_, c)| c.protocol.reserved())
                     .sum::<usize>();
-                let close = conns[i].ready & (T_POLLHUP | T_POLLERR | T_POLLNVAL) != 0
+                // A peer that hung up is still served to its end (servicewire); only a bad
+                // handle goes at once.
+                let close = conns[i].ready & T_POLLNVAL != 0
                     || !conns[i].service(
                         &mut completed,
                         shared,

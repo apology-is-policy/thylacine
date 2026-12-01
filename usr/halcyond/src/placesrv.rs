@@ -28,7 +28,7 @@ use halcyond::inlineaccum::{AccumStep, PlaceAccum};
 use libthyla_rs::ninep as p9;
 use libthyla_rs::{
     t_close, t_open, t_srv_accept, t_walk_create, TPollFd, T_OPATH, T_OREAD,
-    T_POLLHUP, T_POLLIN, T_POLLOUT, T_POLLERR, T_POLLNVAL, T_WALK_OPEN_FROM_ROOT,
+    T_POLLIN, T_POLLOUT, T_POLLNVAL, T_WALK_OPEN_FROM_ROOT,
 };
 
 const SRV_MSIZE: u32 = halcyond::servicewire::MAX_FRAME as u32;
@@ -606,7 +606,9 @@ impl PlaceServer {
         while i > 0 {
             i -= 1;
             let pf = pfds[listener_slot + i];
-            if pf.revents & (T_POLLHUP | T_POLLERR | T_POLLNVAL) != 0
+            // A peer that hung up is still served to its end (servicewire); only a bad
+            // handle goes at once.
+            if pf.revents & T_POLLNVAL != 0
                 || ((pf.revents != 0 || self.conns[i].stream.runnable())
                     && !self.conns[i].service(&mut self.completed, self.max_pixels, deadline))
             {

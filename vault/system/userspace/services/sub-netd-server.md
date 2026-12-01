@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-09-29
+updated: 2026-12-01
 ---
 ## Purpose
 
@@ -400,8 +400,11 @@ construction. Three obligations a concurrency lift must re-establish
   (#257 + 2026-09-24).
 - cs/dns: unresolvable → the EMPTY answer (0-byte read), by design not
   an error.
-- A held-reply delivery write failure condemns the whole Conn
-  (teardown by the serve loop) — the session died.
+- A reply write failure (inline or held) marks the Conn's peer gone: srvconn
+  answers EPIPE once the peer hung up. Its later replies are dropped and its
+  requests still run, as Plan 9's lib9p serves each request it read before EOF
+  (vote M58, 2026-12-01); the serve loop tears the Conn down when its read finds
+  the end. Only a reply that cannot be built condemns the Conn at once.
 
 ## Performance
 

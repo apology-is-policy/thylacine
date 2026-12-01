@@ -5252,6 +5252,9 @@ pub struct Conn {
     // flow's shared ring) when bytes arrive (or 0 on EOF). The weft twin of
     // pending_reads -- the recv target is the ring, the reply is the byte count.
     pending_weftio: Vec<PendingWeftRead>,
+    // A write found the peer gone (it hung up): no reply is written again, and
+    // its requests still run until the read finds its end.
+    gone: bool,
 }
 
 impl Conn {
@@ -5269,6 +5272,7 @@ impl Conn {
             pending_ready: Vec::new(),
             pending_connects: Vec::new(),
             pending_weftio: Vec::new(),
+            gone: false,
         }
     }
 
@@ -5431,14 +5435,17 @@ impl Conn {
         true
     }
 
-    /// Build + send the held Rread for a now-ready deferred query. False on a
-    /// write failure (tear the connection down).
+    /// Build + send the held Rread for a now-ready deferred query. False when the
+    /// reply cannot be built (tear the connection down).
     fn deliver_deferred(&mut self, idx: usize, tag: u16, cap: usize) -> bool {
         let chunk = self.query_drain(idx, cap);
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
         match p9::build_rread(&mut self.out_buf, tag, &chunk) {
-            Ok(rlen) => self.send_all(rlen),
+            Ok(rlen) => {
+                self.send_all(rlen);
+                true
+            }
             Err(()) => false,
         }
     }
@@ -5486,13 +5493,16 @@ impl Conn {
         true
     }
 
-    /// Build + send the held Rread for a now-ready blocking data read. False on a
-    /// write failure (tear the connection down). Mirrors deliver_deferred.
+    /// Build + send the held Rread for a now-ready blocking data read. False when
+    /// the reply cannot be built (tear the connection down). Mirrors deliver_deferred.
     fn deliver_read(&mut self, tag: u16, data: &[u8]) -> bool {
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
         match p9::build_rread(&mut self.out_buf, tag, data) {
-            Ok(rlen) => self.send_all(rlen),
+            Ok(rlen) => {
+                self.send_all(rlen);
+                true
+            }
             Err(()) => false,
         }
     }
@@ -5506,7 +5516,7 @@ impl Conn {
 
     /// Complete any blocking weft `data` reads whose bytes arrived (Weft-6b-3,
     /// RX): recv IN PLACE into the flow's shared ring + send the held Rweftio
-    /// (the byte count). False on a write failure (tear the connection down). The
+    /// (the byte count). False when a reply cannot be built (tear the connection down). The
     /// weft twin of poll_data -- register-then-observe holds the same way (net.poll
     /// runs before this pass, and netd is single-threaded, so no readiness edge is
     /// lost between h_weftio's empty dequeue and the park).
@@ -5533,13 +5543,16 @@ impl Conn {
         true
     }
 
-    /// Build + send the held Rweftio for a now-ready blocking weft read. False on
-    /// a write failure (tear the connection down). Mirrors deliver_read.
+    /// Build + send the held Rweftio for a now-ready blocking weft read. False when
+    /// the reply cannot be built (tear the connection down). Mirrors deliver_read.
     fn deliver_weftio(&mut self, tag: u16, count: u32) -> bool {
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
         match p9::build_rweftio(&mut self.out_buf, tag, count) {
-            Ok(rlen) => self.send_all(rlen),
+            Ok(rlen) => {
+                self.send_all(rlen);
+                true
+            }
             Err(()) => false,
         }
     }
@@ -5556,8 +5569,8 @@ impl Conn {
     /// tick is visible). ESTABLISHED -> send the held Rlopen (the data stream is
     /// now live); Failed (RST/reset/timeout-abort) -> send Rlerror; still Pending
     /// past the deadline -> abort the socket + Rlerror ETIMEDOUT (so a SYN to an
-    /// unreachable host cannot hold the open forever). False on a write failure
-    /// (tear the connection down). Mirrors poll_data.
+    /// unreachable host cannot hold the open forever). False when a reply cannot be
+    /// built (tear the connection down). Mirrors poll_data.
     pub fn poll_connects(&mut self, net: &mut Net) -> bool {
         let mut i = 0;
         while i < self.pending_connects.len() {
@@ -5601,7 +5614,10 @@ impl Conn {
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
         match p9::build_rlopen(&mut self.out_buf, tag, qid, 0) {
-            Ok(rlen) => self.send_all(rlen),
+            Ok(rlen) => {
+                self.send_all(rlen);
+                true
+            }
             Err(()) => false,
         }
     }
@@ -5611,7 +5627,10 @@ impl Conn {
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
         match p9::build_rlerror(&mut self.out_buf, tag, code) {
-            Ok(rlen) => self.send_all(rlen),
+            Ok(rlen) => {
+                self.send_all(rlen);
+                true
+            }
             Err(()) => false,
         }
     }
@@ -5781,7 +5800,9 @@ impl Conn {
     }
 
     /// Read available bytes and dispatch every COMPLETE 9P frame. Returns false
-    /// to close the connection (EOF, framing violation, or write failure). One
+    /// to close the connection (EOF, read error, framing violation, or a reply
+    /// that cannot be built). A peer gone still has its requests run, its replies
+    /// dropped (send_all), until the read finds its end. One
     /// `t_read` per call (the caller re-enters via the poll loop), so a partial
     /// frame waits for the next readable event rather than blocking mid-frame.
     pub fn service(&mut self, net: &mut Net) -> bool {
@@ -5819,11 +5840,7 @@ impl Conn {
             match self.dispatch(net, &frame, hdr) {
                 Disp::Fatal => return false, // unrecoverable build failure
                 Disp::Deferred => {}         // reply held (a blocking listen open)
-                Disp::Reply(rlen) => {
-                    if !self.send_all(rlen) {
-                        return false;
-                    }
-                }
+                Disp::Reply(rlen) => self.send_all(rlen),
             }
             self.in_buf.drain(..size);
         }
@@ -5869,28 +5886,29 @@ impl Conn {
         }
     }
 
-    /// Write `rlen` bytes from out_buf to the 9P connection. False on a write
-    /// failure (the session is dead -> tear the connection down). Used by both
-    /// the inline reply path and the deferred-accept Rlopen.
-    fn send_all(&mut self, rlen: usize) -> bool {
+    /// Write `rlen` bytes from out_buf to the 9P connection, unless its peer is
+    /// gone. A write fails once the peer hung up (EPIPE); what it sent before still
+    /// runs, as Plan 9's lib9p serves each request it read before EOF, and the read
+    /// finds the end after it. Used by the inline replies and every held one.
+    fn send_all(&mut self, rlen: usize) {
         let mut sent = 0usize;
-        while sent < rlen {
+        while sent < rlen && !self.gone {
             let w = unsafe {
                 libthyla_rs::t_write(self.handle, self.out_buf.as_ptr().add(sent), rlen - sent)
             };
             if w <= 0 {
-                return false;
+                self.gone = true;
+            } else {
+                sent += w as usize;
             }
-            sent += w as usize;
         }
-        true
     }
 
     /// Deliver a completed accept (called from the serve loop): rebind the
     /// blocked listen fid onto the accepted connection's ctl -- the refcount
     /// moves from the listener to the new connection -- and send the held
-    /// Rlopen, unblocking the client's open(). False on a write failure (tear
-    /// the connection down).
+    /// Rlopen, unblocking the client's open(). False when the reply cannot be
+    /// built (tear the connection down).
     pub fn complete_accept(&mut self, net: &mut Net, d: AcceptDone) -> bool {
         // The listen fid must still exist: it is bound to /net/tcp/N/listen and
         // refs the listener, so a clunk cannot remove it while the accept is
@@ -5911,7 +5929,10 @@ impl Conn {
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
         match p9::build_rlopen(&mut self.out_buf, d.tag, &q, 0) {
-            Ok(rlen) => self.send_all(rlen),
+            Ok(rlen) => {
+                self.send_all(rlen);
+                true
+            }
             Err(()) => false,
         }
     }

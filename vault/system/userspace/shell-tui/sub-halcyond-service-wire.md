@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON-INTERACTION.md", "docs/HALCYON-INTERACTION-READINESS.md"]
 created: 2026-09-25
-updated: 2026-10-03
+updated: 2026-12-01
 ---
 ## Purpose
 
@@ -116,6 +116,12 @@ reply buffer across threads; no lock is held for a service syscall.
 - A committed request dispatches once, even across multiple WouldBlock returns.
 - Buffered complete frames cannot lose their wake when the kernel ring is empty.
 - A full reply ring yields to other connections and UI events.
+- A peer that hung up still has every request it sent run, read to its end, as
+  Plan 9's lib9p serves each request it read before EOF (vote M58, 2026-12-01): a
+  write fails once the peer is gone (srvconn answers EPIPE before any EAGAIN), the
+  stream marks it gone, and every reply after is dropped unwritten. The turn's
+  frame, byte and deadline limits still hold, so a gone peer's backlog runs a turn
+  at a time.
 - EOF, invalid lengths and terminal I/O errors close the connection, discarding
   its uncommitted protocol state. Session handles close on their service owner before join; console handles close on Drop;
   the service name itself remains registered until poster process exit.
@@ -142,8 +148,9 @@ retirement and stale completions. No live clipboard or expanded service is claim
 ## Error paths
 
 Allocation refusal, malformed frame/reply size, invalid I/O count, EOF and
-non-EAGAIN I/O errors close the stream. Failure does not claim delivery of a
-partially written reply. A client that disconnects after a mutation must treat
+non-EAGAIN read errors close the stream. A failed write does not: the peer is
+gone, its replies are dropped, and the read finds its end after the requests it
+sent. Failure does not claim delivery of a partially written reply. A client that disconnects after a mutation must treat
 its outcome as unknown; transport retention does not create cross-connection
 retry semantics.
 
@@ -161,7 +168,10 @@ service owner adds one thread, separately accounted in its runtime dossier.
 ordered replies without redispatch, already-buffered continuation, malformed
 lengths, truncated EOF, byte/deadline yields and another peer's progress. Added
 park/flush/resume, exact/stale tickets, cancelled buffered input and every partial
-write boundary are checked by actual-source tests and six named mutations.
+write boundary are checked by actual-source tests and six named mutations. A gone
+peer (2026-12-01): its three requests all run with no reply tried after the
+failed write, and nineteen run a turn at a time; both are red with a failed write
+that closes the stream, the rule before vote M58.
 `kaua-term-probe --service` compiles this exact pump and native adapter and
 exercises real SrvConn rings plus PollWorker owned-descriptor write readiness.
 It additionally exercises parked requests, immediate progress, exact resumption,

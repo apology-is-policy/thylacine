@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-11-10
+updated: 2026-12-01
 ---
 ## Purpose
 
@@ -107,12 +107,14 @@ no-lost-wakeup argument, see Concurrency):
    REMOVED, not aborted — [[sub-netd-server]] owns the mechanism).
 4. `net.poll_accepts()` — completed deferred accepts, routed to the
    issuing `Conn` by handle; a vanished issuer's mint is discarded
-   (`discard_accept`); a delivery write-failure tears that Conn down.
+   (`discard_accept`); a delivery write failure marks that Conn's peer
+   gone ([[sub-netd-server]]), and its read then finds the end.
 5. Per-Conn delivery passes, iterated BACKWARD so a teardown-remove
    cannot shift an unvisited index, with `||` short-circuit so no pass
    runs on a condemned Conn: `poll_dns` → `poll_data` → `poll_weftio` →
    `poll_ready` → `poll_connects` (each delivers held replies whose
-   condition landed this tick; any write failure condemns the Conn).
+   condition landed this tick; a reply that cannot be built condemns the
+   Conn).
 6. The poll-delay decision (below), then `t_poll` over
    `[listener] + conns` with that timeout. The listener is asked about
    (`POLLIN`) only while the table has room: at `MAX_CONNS` a connect
@@ -129,8 +131,10 @@ no-lost-wakeup argument, see Concurrency):
    room (the listener re-fires next iteration; `MAX_CONNS` bounds the
    table).
 8. Service readable Conns BACKWARD (`Conn::service` — reads + dispatches
-   complete frames); a `false` return or `POLLHUP` tears the Conn down
-   (`teardown` + `t_close` + remove).
+   complete frames); a `false` return tears the Conn down (`teardown` +
+   `t_close` + remove). A Conn whose peer hung up (POLLHUP, POLLERR) is
+   serviced too, so every request its peer sent runs before the read finds
+   the end (vote M58); only POLLNVAL tears it down at once.
 9. `net.poll(device)` again — flush anything the dispatch just enqueued
    so a SYN/data egresses THIS tick.
 
@@ -224,8 +228,9 @@ The serve loop is the whole concurrency story:
 - `serve`: no DHCP lease after the bound → `Error::Hardware`;
   `post_srv_net` Err → `Error::Hardware` (no READY).
 - Loop: `t_poll` rc<0 → backoff sleep + continue (never exit, never
-  spin); a Conn service/delivery failure → that Conn torn down +
-  closed + removed (never fatal to netd); selftest FAIL → logged line,
+  spin); a Conn's end, a read error, a framing violation or a reply
+  that cannot be built → that Conn torn down + closed + removed (never
+  fatal to netd); a write failure only marks its peer gone; selftest FAIL → logged line,
   loop still entered ([[seam-242-selftest-nonfatal]]).
 
 ## Performance

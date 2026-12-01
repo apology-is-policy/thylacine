@@ -44,7 +44,7 @@ use libdriver::resource::BoundResources;
 use libdriver::{DeviceId, Error};
 use libthyla_rs::io::Write;
 use libthyla_rs::time::{sleep, Duration, Instant};
-use libthyla_rs::{t_close, t_poll, t_srv_accept, TPollFd, T_POLLHUP, T_POLLIN};
+use libthyla_rs::{t_close, t_poll, t_srv_accept, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL};
 use netdev::{VirtioNetPci, MAX_FRAME};
 
 mod ndb;
@@ -698,13 +698,11 @@ impl Driver for NetD {
             while i > 0 {
                 i -= 1;
                 let pf = pollfds[1 + i];
-                let mut close = false;
-                if pf.revents & T_POLLIN != 0 && !conns[i].service(&mut net) {
-                    close = true;
-                }
-                if pf.revents & T_POLLHUP != 0 {
-                    close = true;
-                }
+                // A peer that hung up still has every request it sent run, read to its end
+                // (the read finds 0 after its bytes); only a bad handle goes at once.
+                let close = pf.revents & T_POLLNVAL != 0
+                    || (pf.revents & (T_POLLIN | T_POLLHUP | T_POLLERR) != 0
+                        && !conns[i].service(&mut net));
                 if close {
                     // Drop this session's connection refs before the Conn dies,
                     // so any /net/tcp/N/ it alone held open is freed (the only
