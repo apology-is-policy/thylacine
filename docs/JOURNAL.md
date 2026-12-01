@@ -436,6 +436,39 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
   patching and put the structural option to the operator as vote 165:
   give every device an identity the scan can place at create, which is
   a format change.
+- Serial ctest 89/89 on `0e2b1e8`.
+- **Review round 4 (Opus 5.5 xhigh): 0 P0, 1 P1, 0 P2, 3 P3.** The P1
+  was the fifth in the family, so I stopped patching.
+  - F1 [P1]: the gen-1 rule rested on "once a claim is acknowledged,
+    every member holds an uberblock". That stops being true when a blank
+    disk goes into a slot or a device loses its labels. If the open
+    cannot read that disk after gen 1, it is an unknown vote: the
+    session runs without it, and a crash plus the disk reading back blank
+    leaves every open refusing (probes PA, PB, PB2). I reproduced all
+    three in a private build before asking. The reviewer showed the scan
+    cannot cure this: the same handles fit a pool whose absent real
+    device took the newest gen, so the scan's refusal is correct.
+  - **Vote 165 (operator): device identity, and land 164 first.** Each
+    device gets an identity record at create, add and replace, which the
+    scan places, as ZFS vdev labels and btrfs device superblocks do. That
+    retires all four earlier patches and folds in F3. Vote 164 lands now,
+    with its contract narrowed to what holds. The residual is OPEN-BUGS
+    (bc), owned, with its fix decided.
+  - F2: at gen 1, a member holding only a misplaced uberblock copy
+    scanned STM_ECORRUPT, so it was neither blank nor unread. The pick
+    now marks it unread (`68aa5f2`).
+  - F3: creating a pool over a disk still holding another pool's
+    uberblocks loses the pool, which predates vote 164. Enqueued as
+    OPEN-BUGS (bb), with the evidence reproduced.
+  - F4: the gen-1 cost was overstated, since an unreadable device that
+    still takes writes gets healed. A fresh pool with no final reopens
+    STM_EIO, not STM_ENOENT, while a device cannot be read.
+  - Contract narrowed in `6c6e4d2`, and the residual pinned on its safe
+    side by `a_blank_disk_unread_at_the_open_is_outside_the_guarantee`.
+    test_sync_multi 107. Two mutants (F2 off; unread needed at every
+    gen) each turn their named test red.
+- Round 5 reviews `0e2b1e8..6c6e4d2` as the last round before the land.
+  `ci/aq-5` is pushed.
 
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
