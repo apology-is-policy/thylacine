@@ -114,7 +114,8 @@ class Session:
         self.fids = {}  # fid -> {"node", "mode" (None until opened), "snap", "wbuf"}
 
     def clunked(self, f, how):
-        """A fid's clunk: a write to snarf sets it. `how` heads the record of the hangup's."""
+        """A fid's clunk: a write to snarf sets it. `how` heads the record of the hangup's or a
+        Tversion's."""
         if "wbuf" in f:
             text = f["wbuf"].decode("utf-8", "replace").encode("utf-8")
             self.state["snarf"] = text
@@ -124,10 +125,14 @@ class Session:
         """The channel hung up: every fid it holds is clunked, lowest first, and each clunk's
         effects run (Plan 9's lib9p destroys a connection's fids), as the app does. The record
         ends with the count, even of none: past that line every effect is recorded."""
+        self.log("chan %d hangup: %d fid(s)" % (self.chan, self.clunk_all("hangup: ")))
+
+    def clunk_all(self, how):
+        """Every fid clunked, lowest first, each clunk's effects run: the count."""
         held = sorted(self.fids)
         for fid in held:
-            self.clunked(self.fids.pop(fid), "hangup: ")
-        self.log("chan %d hangup: %d fid(s)" % (self.chan, len(held)))
+            self.clunked(self.fids.pop(fid), how)
+        return len(held)
 
     def feed(self, data):
         """Bytes of the channel's stream in; the replies out."""
@@ -186,7 +191,8 @@ class Session:
         if t == 100:  # Tversion msize[4] version[s]
             msize, version = r.u32(), r.s()
             self.msize = min(msize, MAXFRAME)
-            self.fids.clear()
+            # A Tversion clunks every fid and runs each clunk's effects, as the hangup does.
+            self.clunk_all("version: ")
             self.log("chan %d version msize=%d %r" % (self.chan, msize, version.decode("latin-1")))
             return 101, struct.pack("<I", self.msize) + s9(b"9P2000.L" if version == b"9P2000.L" else b"unknown")
         if t == 104:  # Tattach fid afid uname aname n_uname

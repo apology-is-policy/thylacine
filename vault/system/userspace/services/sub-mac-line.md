@@ -173,8 +173,9 @@ resid/r6-fake-check.py, 45 checks). Like the app it ends a line cut before the d
 (round R13's F1), and over a socket pair a cut first frame ends it with its count while a quiet
 line before the HELLO and a slow frame after it do not; the HEAD fake fails the first, and
 each rule removed fails its own. Its record names each walk's start, names and outcome in
-the app's words, and like the app it clunks a channel's fids at its end, recording such a
-snarf commit as `chan N hangup: snarf set ...` beside a clunk's `chan N snarf set ...`. The
+the app's words, and like the app it clunks a channel's fids at its end and at a Tversion,
+recording such a snarf commit as `chan N hangup: snarf set ...` or `chan N version: snarf set
+...` beside a clunk's `chan N snarf set ...`. The
 guest build checks. `ls-mac-line` covers seven legs:
 - the line up;
 - the session's own mount, attached at login as the user `id` names;

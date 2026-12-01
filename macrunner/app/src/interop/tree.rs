@@ -323,9 +323,10 @@ impl Session {
     }
 
     fn version(&mut self, tag: u16, a: TversionArgs<'_>) -> Result<usize, u32> {
-        // A Tversion begins the session again: every fid goes, and a write to snarf that was not
-        // clunked sets nothing.
-        self.fids.clear();
+        // A Tversion begins the session again: every fid is clunked and each clunk's effects
+        // run, as version(5)'s "clunked automatically" and lib9p's fid teardown have it -- the
+        // hangup's rule, so a write to snarf the guest never clunked sets the pasteboard.
+        self.clunk_all("version: ");
         self.shared.locks.release_session(self.id);
         self.log(&format!(
             "version msize={} {}",
@@ -737,21 +738,28 @@ impl Session {
 
     /// The channel hung up: every fid it still holds is clunked and each clunk's effects run, as
     /// Plan 9's lib9p destroys a connection's fids -- so a write to snarf the guest never clunked
-    /// sets it. Lowest fid first, so the order does not hang on the map's. The record ends with
-    /// the count, even of none: past that line every effect of the hangup is recorded.
+    /// sets it. The record ends with the count, even of none: past that line every effect of the
+    /// hangup is recorded.
     pub fn hangup(&mut self) {
+        let n = self.clunk_all("hangup: ");
+        self.log(&format!("hangup: {n} fid(s)"));
+    }
+
+    /// Every fid the session holds, clunked lowest first (so the order does not hang on the
+    /// map's), each clunk's effects run and recorded headed by `how`. The count clunked.
+    fn clunk_all(&mut self, how: &str) -> usize {
         let mut held: Vec<u32> = self.fids.keys().copied().collect();
         held.sort_unstable();
         for &fid in &held {
             if let Some(f) = self.fids.remove(&fid) {
-                self.clunked(fid, f, "hangup: ");
+                self.clunked(fid, f, how);
             }
         }
-        self.log(&format!("hangup: {} fid(s)", held.len()));
+        held.len()
     }
 
     /// A fid's clunk: its locks go, and a write to snarf sets the pasteboard. `how` heads the
-    /// record of a clunk the hangup made.
+    /// record of a clunk the hangup or a Tversion made.
     fn clunked(&mut self, fid: u32, f: Fid, how: &str) {
         self.shared.locks.release_fid(self.id, fid);
         if let Open::SnarfWrite { buf } = f.open {

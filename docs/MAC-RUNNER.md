@@ -927,7 +927,8 @@ for later trees. A file added later is not a format break; a name or format chan
   - A fid opened for writing (with or without O_TRUNC) collects what is written. Its clunk sets
     the pasteboard to those bytes, replacing what it held; with nothing written, that is empty.
     Invalid UTF-8 becomes U+FFFD. The channel's end clunks such a fid too, so a write the guest
-    never clunked sets the pasteboard; a Tversion discards it and sets nothing.
+    never clunked sets the pasteboard, and so does a Tversion, which clunks every fid as
+    version(5) says (vote M59).
   - Opening O_RDWR answers EACCES.
   - Past 16 MiB, a write answers EFBIG, and so does a read of a larger pasteboard text.
   - Its stat shows size 0 and mode 0600.

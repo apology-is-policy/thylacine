@@ -63,7 +63,8 @@ user, and nothing else.
   record ends with the count of fids it clunked, said even for none (`chan N hangup: K fid(s)`):
   past that line every effect of the hangup is recorded, so a reader can judge what it did not do.
 - **The session.** Tversion takes `9P2000.L` and an msize from 4096 to 1 MiB, and begins the
-  session again. Tattach takes only the empty aname (else ENOENT) and an n_uname other than
+  session again: every fid is clunked, lowest first, and each clunk's effects run, as at the
+  channel's end (version(5)'s "clunked automatically"; vote M59). Tattach takes only the empty aname (else ENOENT) and an n_uname other than
   NONUNAME. Every file then reports that n_uname as its uid and gid.
 - **snarf.**
   - A read at offset 0 takes the pasteboard's plain text, and later offsets continue that
@@ -73,8 +74,8 @@ user, and nothing else.
   - O_RDWR is EACCES.
   - Past 16 MiB, a write answers EFBIG, and so does a read of a larger text.
   - Its stat is mode 0100600, size 0.
-  - A Tversion discards an unclunked write and sets nothing. The session's end sets the
-    pasteboard from it, as its clunk would, recorded `chan N hangup: snarf set ...`.
+  - A Tversion or the session's end sets the pasteboard from an unclunked write, as its clunk
+    would, recorded `chan N version: snarf set ...` or `chan N hangup: snarf set ...`.
 - **folders/** lists the shares sorted by name. Each is that host folder's tree:
   - Walks, opens, creates and every name operation resolve beneath the share's root, one name
     per openat, with O_NOFOLLOW_ANY. No host link is followed, and no `..` or `/` is ever sent
@@ -243,9 +244,10 @@ Host tests (`cargo test interop` in macrunner/app), 40 of them (2026-12-01):
   - a session's end: every fid clunked, lowest first, an unclunked write set and recorded as the
     hangup's, the count recorded last, nothing left for a second end but its count of none (red
     with `hangup` emptied, and with the count line gone, 2026-12-01);
-  - a Tversion then the session's end: the write it dropped is not set, and the control one
-    step away (no Tversion) sets it (red with a Tversion that runs each clunk's effects, the
-    rule the open question would choose instead, 2026-12-01);
+  - a Tversion then the session's end: the Tversion sets the unclunked write, once, recorded
+    as its own, and leaves the end nothing to clunk; the control one step away (no Tversion)
+    has the end set it (red with a Tversion that drops the fids, the rule before vote M59, and
+    with one that keeps them);
   - a folder read and written, with ENOTEMPTY in Linux's numbering and EISDIR;
   - a rename, and the fids that follow it;
   - a read-only share's EROFS;

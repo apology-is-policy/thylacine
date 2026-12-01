@@ -402,7 +402,7 @@ fn a_hangup_clunks_every_fid_and_a_write_never_clunked_sets_snarf() {
 /// A Tversion begins the session again and drops a snarf write never clunked, so the hangup
 /// after it has none to set; the control, one step away, is the same session without it.
 #[test]
-fn a_snarf_write_dropped_by_a_version_is_not_set_at_the_hangup() {
+fn a_version_clunks_every_fid_and_its_snarf_write_is_set() {
     for version in [false, true] {
         let logs = Dir::new(if version { "version-hangup-log" } else { "no-version-hangup-log" });
         let mut c = Client::new(vec![], "before", &logs);
@@ -411,12 +411,14 @@ fn a_snarf_write_dropped_by_a_version_is_not_set_at_the_hangup() {
         c.call(P9_TWRITE, B::default().u32(4).u64(0).u32(5).bytes(b"after")).ok(P9_RWRITE);
         if version {
             c.call(P9_TVERSION, B::default().u32(65536).s(b"9P2000.L")).ok(P9_RVERSION);
+            assert_eq!(String::from_utf8(c.pb.text()).unwrap(), "after", "set by the Tversion");
         }
         c.s.hangup();
         let log = c.logged();
-        let want = if version { "before" } else { "after" };
-        assert_eq!(String::from_utf8(c.pb.text()).unwrap(), want, "{log}");
-        assert_eq!(log.contains("snarf set"), !version, "{log}");
+        assert_eq!(String::from_utf8(c.pb.text()).unwrap(), "after", "{log}");
+        let set = if version { "chan 7 version: snarf set 5 bytes" } else { "chan 7 hangup: snarf set 5 bytes" };
+        assert!(log.contains(set), "{log}");
+        assert_eq!(log.matches("snarf set").count(), 1, "set once: {log}");
         let held = if version { "chan 7 hangup: 0 fid(s)" } else { "chan 7 hangup: 2 fid(s)" };
         assert!(log.contains(held), "{log}");
     }
