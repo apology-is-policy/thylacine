@@ -22,6 +22,49 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 20:15Z-21:10Z): the round 21 close's draft -- three older items fixed, two scopes cut back
+
+Resumed after a self-compaction with the round 21 reviewer running on the round 20 close (ow 57f733d9d). While it ran,
+the three items carried to its close were drafted as L/wit22/patch21i.py (L = work/nov03-mm1/r19-live; build26.sh
+applies it to build25's r21_h.py, md5 checked, never rebuilding a file the reviewer may read; notes in
+work/nov03-mm1/mfl-self-r23.txt).
+
+S29-23 (older text mask; F reports it): a function-like macro's call after a type was always a declarator maker, so
+`int b, F(volatile u32 *h);` with `#define F(d) y; d` bound h nowhere. Now macro_call() asks where some definition
+puts an argument: where a statement may begin in the body, at the init of a for header that itself stands so, or
+beginning an argument of a call in the body that holds a declaration so (the same question one level in). Shapes
+s29/shapes29h.py, each checked with clang first: nine masks red (two levels, a for-init, a later argument, a
+parameter-named macro, an object-like `;`, a variadic tail, an #if's definition, file scope), four controls clean.
+Wrong turn 1: the first draft asked it in macro_call_at() alone; FT13 (two declarators in a tail) then counted 2
+where clang counts 1 -- five other places read "after a type: a declarator maker" on their own (macro_paren() made
+the tail's `*k = o` a dereference). All of them ask macro_call() now; init_brace() keeps a function body. Wrong turn
+2: the for rule took any for header, and the existing case of a block prototype named like a loop macro defined
+later went red; a `for` straight after a type is no C, so the for must stand where a statement may begin.
+
+S29-25, enqueued at 20:26Z as a mask (`#define F(d) d ## 2` renames the declarator its argument hands), was
+withdrawn at 20:45Z: the docstring lists "a pasted name" among the text legs' misses, and F refuses each such miss in
+every unit a build compiles. The fail-safe red I had drafted for it broke three self-test cases. Lesson re-learned:
+read the listed gaps before calling a text miss a defect. (My OPEN-BUGS entry carried a typed time stamp; corrected
+by an appended line.)
+
+S29-24 (older false red): call_leaf() no longer answers a painted name where it stands (r26:g5b's line).
+
+S29-22 (older F duplicate) was wider than logged: s33/e5.py showed it for any expansion of several tokens before
+`->`, not just a parameter's argument. The first fix began such a node at the expansion's last postfix expression
+everywhere, bodies included. Wrong turn 3: the body step ended routes at macros C paints there (`p + 0 * OUT(p)`), and
+two member-chain cases went red. Passing begin_at()'s macros on into the routes cleared them, but the visit() half of
+that dropped the count of an existing case (a function named like a yielding macro called inside its own expansion:
+the text went from 1 to 0, a miss F still catches). Skipping masks there; not skipping false-reds the other cases; the
+text cannot tell what the same-named function returns. So the fix is cut back to where C's answer is unambiguous:
+expr_head() at every place a node began at an argument's first token, a variadic tail whole (tail_hi(): VARIADIC holds
+only macros that put the tail back whole, so it read {} for REGV and E4d/E4t kept their line until the definitions
+were read). A body keeps its first token: E5a/E5b stay F red, pinned, to be listed.
+
+Cases wit23/gen22.py (16 text + 12 F); mutants muts_r28.py (26 arms). The draft self-test st26_c failed on two F cases:
+E5f's expectation missed its header's DECLS line (mine), and the visit() regression above. st26_d (cmf_r26a 4aff09bd,
+21:09:46Z) is running on the cut-back draft. Next: the reviewer's report, triaged on the close and on e0f798a8 before
+any fix; then the round 21 close.
+
 ## 2026-12-01 (corona, 13:35Z-20:15Z): the last battery's survivors, three older items, and the round 20 close lands
 
 run25 on the candidate close (fin25 = cmf_r25a.py bcf16c03; s32/run25.log, 13:35:14Z-18:27:50Z): the classify-view spy
