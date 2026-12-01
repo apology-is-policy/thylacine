@@ -327,6 +327,66 @@ violate on `r166d`. Four attribution cfgs (`r166e`) will say whether vote
 166's pick or OwnRoster cured them. If OwnRoster masks a bug class, that is
 a finding to read before landing.
 
+### 15:56Z onward: the attribution, OwnRoster is the root of vote 164's rollback family
+
+On `r166d`, `roster_nopoison_buggy` also stopped failing: 30.4M distinct
+states and no violation when it hit its 1800 s cap, where vote 164 failed in
+about a minute. `roster_plain_buggy` exhausted its state space clean. So with
+`roster_noident_buggy` and `roster_rm_code`, four of vote 164's buggy cfgs
+had gone quiet. I ran short probes beside the batch (4 workers, 120 to 240 s
+caps; `iw/tlc-probe.sh`, the batch script without its busy check), each cfg
+once with `OwnRoster` off and once with `NewestPossible` off, plus a control
+with both off:
+
+- `nopoison`, `plain`, `rm_code`: `OwnRoster` off brings `MountKeepsPublished`
+  back (in 82 s, 11 s and 1 s); `NewestPossible` off does not (cap, cap, and
+  `rm_code` exhausted clean at 28843 states).
+- `noident`: `NewestPossible` off brings `ScanNotStuck` back in 44 states;
+  `OwnRoster` off does not. Expected: a liveness trace the newest possible
+  pick reads past.
+- `named` (the "named" poison): `NewestPossible` off brings
+  `ScanAnswersCurrent` back in 42 s; `OwnRoster` off does not (cap). Also
+  liveness.
+
+My rule at the compaction was: if `OwnRoster` cures a bug class, read the
+trace before anything. I read all three. They are one mechanism. In
+`nopoison` an add's final lands on the added device and one old device, a
+crash, an open of the old roster acknowledges its claim on the other two, a
+crash, and the scan's four-device pick judges that claim against four
+devices' quorum (2 < 3), calls it impossible, and takes the final (`PreferOwn`).
+`plain` is the same through the plain open; `rm_code` through a remove's
+reservation that carries the new roster. Each time a content one roster's
+quorum acknowledged was counted in another roster. With `OwnRoster` an
+acknowledged content always reads as possible, which is the premise the ring
+pick's safety rests on. So the rule is the root fix, not a mask, and vote
+164's guards (the poison, the plain checks) were patches around its absence.
+They stay (voted, and defense in depth). Their buggy cfgs now set `OwnRoster`
+FALSE (`noident` sets `NewestPossible` FALSE; `rm_code`, as the code before
+vote 164, both), and probe `r166r` shows all four fail their vote 164
+invariant again. The probe cfgs are deleted; 10-specs records the
+attribution.
+
+One buggy cfg changed its invariant: `roster_k2_buggy` (two added at once)
+now fails `MountKeepsPublished`, not `ScanNotStuck`. I read that trace too.
+With five slots the new roster's quorum (3) and the old one's (2) need not
+meet. A scan handed the two added devices and one old one takes the add's
+final as possibly acknowledged and loses the old roster's claim. Vote 164's
+pick refused there; vote 166's answers. It is k2's documented hazard (07
+already called it a rollback), and the code's one change per commit
+(`sync_change_of`) is the guard.
+
+Docs, Stratum `f1dae43b`: 10-specs (the newest possible in `quorum.tla` with the q166c figures,
+`OwnRoster`, the dead open and `DeadPending`, the new invariants, the
+attribution), 07-sb-sync (mount flow steps 1, 2, 3, 5, the scan's FAULTED
+presentation, a new section on the dead open, the removal floor), SPEC-TO-CODE
+(seven rows), Stratum ARCH 5.5.3 and 5.5.4 as-built. One stale test comment
+fixed: the add-scan leg still said the scan refuses without device 2, which
+vote 166 made untrue (the assertion already expected the answer).
+
+Review round 1 (holotype-reviewer, Opus 5.5 xhigh) launched 16:27:58Z on the
+whole branch, `0cc4eb3..f1dae43b`: no earlier round has read any of vote 165
+or 166's code.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
