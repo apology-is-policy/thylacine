@@ -229,6 +229,55 @@ While the batch ran, the Mac read Heavy at 14:23Z. The thermal watch
 reported "TLC runs: none" there; the top process was another tool's build
 harness under ~/Documents/Codex, which I did not touch.
 
+### 14:26Z onward: the model refines vote 166's open, OPEN-BUGS (bf)
+
+**The quorum batch (q166) found a wedge in my draft, not in the vote.** Every
+buggy cfg failed its intended invariant, `quorum_stall_buggy` included
+(MountNotStuckUnknown, 104 states). The design cfgs without faults passed.
+`quorum_faults` and `quorum_faults_retry` failed `NewestNearAuth`. I first
+read that as the oracle proxy and restated the invariant against the new
+pick. The rerun failed it again, and that trace was the real finding. A
+writable open taking a gen above the one the devices read reach (leaning on
+the unknown vote) writes its claim on one device. Repeated, that device's
+ring climbs past every gen a quorum held. Once `DeviceRejoin` read the
+faulted device again, every open refused at the handle bound.
+
+The fix sits inside a decision the operator already made (vote 163 Q1:
+missing means read-only). An open whose gen is above the visible quorum gen
+is read-only: quorum.tla `Mount` and roster.tla `MountAs(X, a, c, ro)`.
+`NewestNearAuth` keeps vote 153's form, since a writable open now takes
+exactly the authoritative gen. The refined pick itself stands. The
+writable path out is the declare-dead removal, (ap). Rerun q166c: every
+design cfg passes (quorum 45727, retry 166986, pick 226039, faults 231347,
+faults_retry 841098), and every buggy cfg fails as intended.
+
+**Code (branch `id`).** `2d2a4060`: `sync_pick_canonical` takes the newest
+possible gen. It reads at most two gens, since only gens from the newest
+read less one can pass the handle bound, and grouping moved into
+`sync_groups_at`. `out_above` makes the open refuse writable with
+STM_EROFS. Nine vote-153 refusal tests are re-pinned: writable gets
+EROFS, read-only mounts the newest possible gen, and scans answer as they
+do with every device. `d8bbf28b`: a four-device test where only a hidden
+slot makes the top gen possible. Five mutants of the pick each turn tests
+red (the open forgetting the lean, vote 153's refusal, the probe without
+unknown votes, without hidden slots, no probe). test_sync_multi 110.
+
+**OPEN-BUGS (bf), P1, pre-existing (same code on main 0cc4eb3).** Reading
+the ghost sites, I found the replace path's own comment: the evacuation
+copies each block to the new slot but re-points no record. A probe
+confirmed it. After an evacuate and finish (how `stm_sync_replace_device_online`
+ends), the record still names device 1 and reads work. The first overwrite
+of that file answered STM_EWEDGED, and so did every commit after it,
+because `sync_drop_paddr_locked` refuses a slot without an allocator.
+`3b3c20a2` is vote 166 Q2's ghost skip: frees, reflinks (the bump and both
+undo walks) and scrub's repair pass over a REMOVED slot. Its test covers
+read, reflink, scrub and overwrite after a replace-style evacuation, plus
+a control. Three mutants, one per skip, each fail at their own step. Still
+open: the replace restores no redundancy for blocks written before it, and
+the evacuated copies are referenced by nothing. That is a design fork for
+vote 167, to ask once kora is released. Roster batch 3 (r166, 32 cfgs) is
+running on kora from 15:00:35Z.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
