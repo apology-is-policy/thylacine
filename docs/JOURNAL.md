@@ -312,6 +312,46 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
   - Under the fix mutants, F3 off and the pre-check off each turn their
     test red. The every-device rule off killed the suite with signal 9
     instead of failing a named test. Unexplained; looked at next.
+- **The signal 9 was the test, not the library** (`ad825f9`). The crash
+  report named `_os_unfair_lock_corruption_abort` inside
+  `pthread_mutex_destroy`, called from the fresh-pool test's second
+  `stm_sync_close`. With the rule off, that test's reopen failed, and no
+  Stratum opener clears its out pointer on failure, so the variable still
+  held the freed handle. Ten tests had the same shape (51 sites); they
+  now close through `drop_sync` / `drop_alloc` / `drop_pool`, which NULL
+  the variable. Under the same mutants the suite now ends 96/1 and 95/2,
+  each failure named.
+- **CI compare** (`ci/aq-1` run 46596844667 against main's 46364905495).
+  The five sanitizer jobs fail the same tests on both, and the leak
+  stacks match frame for frame. The `test_sync_multi` leak is S10's
+  never-closed bdev, in `pool_lock_writer_serializes_with_readers`, with
+  all 95 tests passing under ASan. Three TLC jobs (sync, merge, balanced)
+  never reached TLC: `wget` of `tla2tools.jar` exited 8 while the other
+  17 jobs fetched the same file. Every download had one try. Enqueued
+  as OPEN-BUGS (az) and fixed with retries in `f87e80b`; `ci/aq-2` is the
+  witness.
+- **Self-audit before round 2 found F1's fix incomplete (P1).** It held
+  only for the handle that made the pool. A probe on `2a39aec` showed
+  the gap: device 2 fails the first commit, so the commit refuses with
+  gen 1 on devices 0 and 1, and the pool still reopens. Commits after the
+  reopen were acknowledged at a quorum while device 2 stayed blank. A
+  failed reservation then left device 0 at 6 and device 1 at 5, and the
+  scan and the plain open answered -5.
+  - Fixed in `84be9d6`: an open's claim (the answered uberblock at gen + 1,
+    so no new content) must reach every member whose ring scan answered
+    ENOENT, or the open refuses STM_EQUORUM. A writable open with such a
+    member FAULTED refuses STM_EIO before any write.
+  - `write_ub_to_all_devices` now takes a `need` mask in place of
+    `every`.
+  - The second probe found nothing: a fresh pool's failed first commit,
+    retried in the same handle, rewrote its gen-1 uberblock byte for
+    byte. That probe made no state change between the attempts, so the
+    case where something does change went to round 2.
+  - Each of the three mutants on the new rule turns its test red.
+  - Suites: test_sync_multi 99, test_sync 50, test_pool 55, test_9p_pool
+    20, test_scrub 53. Full serial ctest on `f87e80b`: 89/89 (428 s).
+  - Docs and contract updated in `314f269`. Round 2 (Opus 5.5 xhigh)
+    reviews `c44fe30..314f269`.
 
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
