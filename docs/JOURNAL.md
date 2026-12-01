@@ -139,6 +139,67 @@ open: a wiped member is missing until declare-dead (165c) lands.
 violation, at 19.4M distinct states and a shrinking queue. It reruns with
 a longer cap in batch 3.
 
+### 13:34Z onward: the 165b tests, the declare-dead research, OPEN-BUGS (be)
+
+The subagent's rework landed as `0b112d4` on branch `id`. I re-ran
+test_sync_multi (108/108), test_sync (50) and test_pool (55) on a fresh
+build before trusting its report. One test pins a finding that shapes
+165c: with a blank disk swapped into one slot and the live devices left
+at different gens, the scan, the writable open and the read-only open
+all refuse STM_EIO. roster.tla allows this (it promises ScanNotStuck
+only with no swap). So declare-dead cannot need an opened session.
+
+**Heritage, read from the source, not recalled.** ZFS counts a txg
+durable once one leaf's uberblock write succeeds
+(`vdev_uberblock_sync_list`, `return (good_writes >= 1 ? 0 : EIO)`,
+vdev_label.c:1986). btrfs lets a commit fail on every device but one
+(`max_errors = btrfs_super_num_devices(...) - 1`, disk-io.c:4213) and
+mounts from the newest generation present (volumes.c ~1078). Both
+therefore roll back silently when the only holder of the newest commit
+is the missing disk. Stratum's vote-153 quorum rule refuses instead,
+which is where the stall comes from. mdadm's `--assemble --force`
+admits stale members, and its man page warns the array "may contain
+data corruption". Stratum's own ARCH 5.11 already sketches an emergency
+import (best surviving uberblock, read-only by default,
+`--force-readwrite` with warnings).
+
+**The machinery map (an Explore agent, its key lines checked by hand)**
+showed that nothing in the tree can drop a dead device. Evacuation reads
+the drained device's own copy and never rewrites a record. Replace
+refuses a FAULTED slot (`STM_ENOTSUPPORTED`, reconstruct deferred). The
+roots object has no delete. There is no reverse map and no
+record-rewrite API. Two facts make (ap) smaller than it looked:
+
+- All metadata lives on device 0, which can never be failed, removed or
+  evacuated.
+- Placement starts at slot 0, so every record's first replica, the one
+  whose paddr is the AEAD nonce, is on device 0. Declaring any other
+  device dead can never lose a last copy.
+
+Slot ids are never reused: an add appends, and its uuid check covers
+REMOVED slots. So the dead slot's paddrs could stay in the records as
+"ghosts" (ZFS never rewrites block pointers either) instead of walking
+and rewriting every record. That is vote 166's second question.
+
+**OPEN-BUGS (be), found while checking the agent's inference.** A probe
+showed that once device 1 leaves a three-device mirror(2) pool, every
+`stm_sync_write_extent` answers STM_EINVAL. It does not matter whether
+device 1 was evacuated and finished (how an online replace ends) or
+removed. The cause is (ao)'s positional placement: replica i was
+reserved on `allocs[i]`. The code is identical on main `0cc4eb3`, so the
+defect predates this arc, and it is ours. It preempted the vote work.
+
+The fix places replicas on the first slots, ascending, that hold an
+allocator and a device (`sync_replica_targets_locked`), in both the
+extent and the CAS paths. Rollback and unreserve now use each replica's
+own device. The test `sync_multi_a_device_that_left_takes_no_replica`
+has four ways: evacuated, removed, never attached, and a control where
+device 1 stays. It also has a cold-migration (CAS) leg. Three mutants
+each turned it red: the device check, the allocator check, and
+positional CAS. (ao) itself stays open: a slot FAULTED or EVACUATING
+while its device is present still takes replicas, because that state is
+the pool's and the write path holds only the sync lock.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
