@@ -22,7 +22,61 @@ needed the operator.
 
 
 ---
-## 2026-11-30 06:12Z to (running): Stratum (aq)+(as), the add protocol modelled first
+## 2026-12-01 11:28Z to (running): Stratum vote 165, device identity, spec first; OPEN-BUGS (bd)
+
+**(bd), found while the gate waited.** `ci/aq-5`'s macos-15 Manager job
+failed one leg of `tests/manager_keys.py`, "a full terminal and the key to
+leave". The manager took its quit key and its daemons stopped, but the
+process was still there 19 s later. Once the test read the terminal it
+ended with rc 129. The same manager code passed on `ci/aq-3`, `ci/aq-4`
+and `ci/aq-6`. So the failure is nondeterministic and not caused by the
+batch, which proves only who did not introduce it: it is enqueued and
+being hunted as ours. Reading `tui.rs` gives exactly two sources for 129.
+One is the terminal watcher's `std::process::exit(129)`. It skips the
+held end's TCOFLUSH, and macOS keeps an ended session leader until its
+terminal drains, which would fit "alive, then 129 once read". The other
+is a held end with SIGHUP noted. Neither has a trigger I can find by
+reading, so I instrumented the manager instead of guessing. Each exit
+path, the held write's give-up, the key path's phases and the signal
+handler (write(2) to a descriptor opened in advance) each add a line to
+`$STM_MGR_DIAG`. The held legs looped on four macos-15 runners
+(`ci/mgr-held-2`, `-3`, branches never meant for main): 64 loops, every
+one passing, no watcher exit. That is not a repro, but it measured
+something. In every loop the key leg's manager ended 10.5 to 11.2 s after
+its LEAVING, against the leg's 19 s limit, so the failure took a
+different path; it was not the same path running slow. The land lease
+runs the same loop on the Mac after the gate.
+
+**Vote 165's arc, spec first.** The identity record goes in slot 63 of
+each label. ARCHITECTURE 5.4.1 keeps that slot as the mirror for every
+version, and v35 never writes it (only `sync_device_answers` reads it, as
+a liveness probe). The alternatives were the bootstrap header, which is
+rewritten every commit and lives in the data area, and the 512 KiB
+margin, which is one region rather than four copies beside the rings.
+The arc also pulls (an) and (ap) forward, as the chunk-completeness rule
+asks. Vote 163 Q1 decided a missing device's path long ago: open
+read-only, declare it dead, then read-write. Identity makes a blank disk
+a missing device. Vote 164's open adopts a readable one, so identity
+alone would leave such a pool read-only for good.
+
+`roster.tla` got an identity variable, a Swap fault (a blank disk in a
+member's slot), and three toggles: QuorumInit (the first commit at a
+quorum), IdentityPlaces, and PlaceByUb. Results on kora:
+- `roster_noident_buggy` (need-all retired, no identity) breaks
+  ScanNotStuck in four steps: an add, one reservation write, a crash.
+  That is the (bc) family, which is why the arc exists.
+- `roster.cfg` passes: 5113360 distinct states, depth 32, complete.
+- `roster_swap` found a hole in my own first plan. I had placed a disk
+  with uberblocks but no identity by its uberblocks. Take a claim at gen 2
+  acknowledged on devices 2 and 3. Device 2 is swapped, the session writes
+  a gen-3 reservation onto the new disk, and the session crashes. Device 2
+  then reads as a member that missed gen 2. Two lone gen-2 contents tie,
+  and the lowest slot's content wins: the failed add's old reservation.
+  MountKeepsPublished breaks. Only a device that kept its identity record
+  kept its history, so placement now needs the record. The refuted rule
+  stays as `roster_swap_ubplace_buggy.cfg`.
+
+## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
 answers were the recommended options: Q1 a pool with a dead device opens
@@ -494,6 +548,26 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
     fault removed each turn the named test red. test_sync_multi 108.
 - The land gate is queued behind aux's M49 fleet lease, about 3.5 h
   (`tools/thyla-wake.sh hold mac`). `ci/aq-6` is pushed on `c787c44`.
+
+**Landed.** The Mac came free at 12:22Z. `iw/lease-aq.sh c787c44` was
+green from 12:22:23Z to 12:31:02Z: a fresh build, ctest 89/89, cargo test
+238, clippy at its usual 46 warnings, the hooks-off build with 0, CI's gcc
+-Werror set, the eight touched suites (test_sync_multi 108), the disk
+smoke with both binaries, the volume smoke, and a Thylacine cross-build of
+stratumd. `ci/aq-6` (run 46635562255, `c787c44`) matched base 46364905495
+job for job: the five sanitizer jobs fail the same tests, their ASan
+summaries are identical, all 17 TLC jobs pass and both Manager jobs pass.
+The squash of WIP `0bc142c..c787c44` landed as Stratum main `0cc4eb3`, a
+fast-forward from `3d0daf2` pushed at 12:33:59Z; its tree is
+byte-identical to `c787c44`. OPEN-BUGS (aq), (as), (aw) and (az) are
+closed. The Thylacine pin bump and pool.img rebake wait for the HOLD
+(yip 0346).
+- `ci/aq-5` (`6c6e4d2`) had one red the batch cannot have caused: a
+  macos-15 manager leg in `tools/stratum`, which the batch does not
+  touch. That is OPEN-BUGS (bd) (next entry). The same run's gcc/tsan
+  job did not fail test_btree_engine, which base fails: that TSan red is
+  detected intermittently. Its race is real, still owned, and one pass is
+  not a fix.
 
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
