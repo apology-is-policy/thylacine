@@ -121,7 +121,9 @@ reply buffer across threads; no lock is held for a service syscall.
   write fails once the peer is gone (srvconn answers EPIPE before any EAGAIN), the
   stream marks it gone, and every reply after is dropped unwritten. The turn's
   frame, byte and deadline limits still hold, so a gone peer's backlog runs a turn
-  at a time.
+  at a time. A handler's refusal still closes the stream: paneplace refuses every
+  request of a peer that has died, so its backlog runs only while the peer lives
+  (vote M62).
 - EOF, invalid lengths and terminal I/O errors close the connection, discarding
   its uncommitted protocol state. Session handles close on their service owner before join; console handles close on Drop;
   the service name itself remains registered until poster process exit.

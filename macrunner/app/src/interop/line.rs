@@ -24,8 +24,9 @@ const MAXFRAME: u32 = 65536;
 /// for its own queues, 4.4: one channel never stalls another).
 const QUEUE_MAX: usize = 16 << 20;
 const RETRY: Duration = Duration::from_millis(200);
-/// Before the driver's HELLO, an unfinished frame that gets no byte for this long was cut: a
-/// device reset with this connection already made can drop the rest of its first buffer (4.4).
+/// Before the driver's HELLO, bytes followed by this long with none was a cut line: a device reset
+/// with this connection already made can drop the rest of its first buffer, and the driver's HELLO
+/// that follows can complete the cut frame as its last bytes (4.4).
 const CUT_WAIT: Duration = Duration::from_secs(5);
 
 /// Serve the line until the process ends (or, with `once`, until the first connection ends).
@@ -130,6 +131,7 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>, cut_wait: Duration) 
     let mut parser = Parser::new(MAXFRAME);
     let mut chans: HashMap<u32, Channel> = HashMap::new();
     let mut buf = vec![0u8; 65536];
+    let mut seen = 0usize;
     let result = 'conn: loop {
         let n = match stream.read(&mut buf) {
             Ok(0) => break Ok(()),
@@ -141,18 +143,19 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>, cut_wait: Duration) 
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                // Nothing yet is a VM not up. Half a frame and nothing more is a cut line, which
-                // only a new connection mends.
-                if parser.pending() == 0 {
+                // Nothing yet is a VM not up. Bytes and then nothing, with no HELLO, is a cut line,
+                // which only a new connection mends: the HELLO may have gone as a cut frame's tail.
+                if seen == 0 {
                     continue;
                 }
                 break Err(format!(
-                    "line cut: {} byte(s) of an unfinished frame before the driver's HELLO",
+                    "line cut: {seen} byte(s) before the driver's HELLO, {} of an unfinished frame",
                     parser.pending()
                 ));
             }
             Err(e) => break Err(format!("line error: {e}")),
         };
+        seen += n;
         parser.push(&buf[..n]);
         loop {
             let (kind, chan, data) = match parser.next() {
@@ -309,8 +312,49 @@ mod tests {
         let held = cut.len() + driver_hello().len();
         assert_eq!(
             why,
-            format!("line cut: {held} byte(s) of an unfinished frame before the driver's HELLO")
+            format!("line cut: {held} byte(s) before the driver's HELLO, {held} of an unfinished frame")
         );
+    }
+
+    /// A cut frame `size` bytes long whose first `size - 19` bytes came: the driver's HELLO is
+    /// its last 19.
+    fn cut_frame(size: u32) -> Vec<u8> {
+        let mut cut = Vec::new();
+        cut.extend_from_slice(&size.to_le_bytes());
+        cut.push(Kind::Data as u8);
+        cut.extend_from_slice(&3u32.to_le_bytes());
+        cut.resize(size as usize - driver_hello().len(), 0);
+        cut
+    }
+
+    #[test]
+    fn a_hello_that_completes_a_cut_frame_ends_the_connection() {
+        let (mut qemu, done) = app_end(Duration::from_millis(200));
+        // The cut frame takes the HELLO for its last bytes and is whole: nothing is unfinished,
+        // and no HELLO came.
+        qemu.write_all(&cut_frame(128)).unwrap();
+        qemu.write_all(&driver_hello()).unwrap();
+        assert_eq!(
+            ended(&done).unwrap_err(),
+            "line cut: 128 byte(s) before the driver's HELLO, 0 of an unfinished frame"
+        );
+    }
+
+    #[test]
+    fn a_whole_old_frame_then_the_hello_is_answered() {
+        let (mut qemu, done) = app_end(Duration::from_millis(200));
+        // The same frame whole, then the HELLO on its own: the line comes up.
+        let mut old = cut_frame(128);
+        old.resize(128, 0);
+        qemu.write_all(&old).unwrap();
+        qemu.write_all(&driver_hello()).unwrap();
+        let mut answer = [0u8; macline::HEADER];
+        qemu.read_exact(&mut answer).unwrap();
+        assert_eq!(answer[4], Kind::Hello as u8, "the app answers the HELLO");
+        thread::sleep(Duration::from_millis(400));
+        assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)), "the line stands");
+        drop(qemu);
+        assert_eq!(ended(&done), Ok(()));
     }
 
     #[test]

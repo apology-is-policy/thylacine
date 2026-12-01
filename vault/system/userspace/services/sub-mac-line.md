@@ -170,9 +170,12 @@ before it is gone; the first is red with the replay read as a new connection.
 `tools/mac-app-fake.py`, the
 app's end written from 4.4 rather than from `macline`, passes a scripted driver end (aux-gate
 resid/r6-fake-check.py, 45 checks). Like the app it ends a line cut before the driver's HELLO
-(round R13's F1), and over a socket pair a cut first frame ends it with its count while a quiet
-line before the HELLO and a slow frame after it do not; the HEAD fake fails the first, and
-each rule removed fails its own. Its record names each walk's start, names and outcome in
+(round R13's F1; R14's F1: bytes and then 5 s with none, since the HELLO can complete the cut
+frame as its last 19 bytes), and over a socket pair a cut first frame and a frame the HELLO
+completes each end it with their counts, while a quiet line before the HELLO, a whole old frame
+followed by the HELLO, and a slow frame after it do not, on Python 3.9 and 3.15 alike (the
+wait is caught as `socket.timeout`, which is `TimeoutError` only from 3.10). The fake before
+R14 fails the frame the HELLO completes, and on 3.9 ends every quiet line. Its record names each walk's start, names and outcome in
 the app's words, and like the app it clunks a channel's fids at its end and at a Tversion,
 recording such a snarf commit as `chan N hangup: snarf set ...` or `chan N version: snarf set
 ...` beside a clunk's `chan N snarf set ...`. The

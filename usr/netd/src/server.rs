@@ -5252,8 +5252,9 @@ pub struct Conn {
     // flow's shared ring) when bytes arrive (or 0 on EOF). The weft twin of
     // pending_reads -- the recv target is the ring, the reply is the byte count.
     pending_weftio: Vec<PendingWeftRead>,
-    // A write found the peer gone (it hung up): no reply is written again, and
-    // its requests still run until the read finds its end.
+    // The peer is gone (a write failed, or the serve loop saw its hang-up): no
+    // reply is written again and no listen open waits for a call, and its other
+    // requests still run until the read finds its end.
     gone: bool,
 }
 
@@ -5391,8 +5392,8 @@ impl Conn {
     /// Complete any deferred cs/dns reads whose DNS query has resolved (net-4b):
     /// the serve-loop analog of poll_accepts. For each session awaiting a result,
     /// poll the query; on a result, format the answer + send the held Rread.
-    /// Returns false if a held-Rread write failed (the session is dead -> the
-    /// serve loop tears this connection down).
+    /// Returns false if a held Rread cannot be built (the serve loop tears this
+    /// connection down).
     pub fn poll_dns(&mut self, net: &mut Net) -> bool {
         for idx in 0..self.queries.len() {
             let (tag, cap) = match self.queries[idx].deferred {
@@ -5461,8 +5462,8 @@ impl Conn {
     /// net.poll() (so RX delivered this tick is visible). For each parked read,
     /// re-attempt the dequeue: Data/Eof sends the held Rread (removing the
     /// pending); WouldBlock keeps waiting. FIFO over the slot, so two reads on one
-    /// fd drain in order. Returns false if a held-Rread write failed (the session
-    /// is dead -> the serve loop tears this connection down). I-9: the
+    /// fd drain in order. Returns false if a held Rread cannot be built (the
+    /// serve loop tears this connection down). I-9: the
     /// single-threaded loop runs net.poll() BEFORE this, so a data edge cannot be
     /// lost between h_read's empty dequeue and the park (the poll_dns reasoning).
     pub fn poll_data(&mut self, net: &mut Net) -> bool {
@@ -5644,8 +5645,8 @@ impl Conn {
     /// after net.poll() (so a transition this tick is visible). For each held
     /// arm, re-run check_ready(mask): a non-zero revents sends the held Rread
     /// and removes the pending; a still-zero revents keeps waiting. Returns false
-    /// if a held-Rread write failed (the session is dead -> the serve loop tears
-    /// this connection down). I-9: the single-threaded loop runs net.poll()
+    /// if a held Rread cannot be built (the serve loop tears this connection
+    /// down). I-9: the single-threaded loop runs net.poll()
     /// BEFORE this, so a readiness edge cannot be lost between h_read's check
     /// and the park (the poll_data/poll_dns reasoning).
     pub fn poll_ready(&mut self, net: &mut Net) -> bool {
@@ -5886,6 +5887,13 @@ impl Conn {
         }
     }
 
+    /// The serve loop saw the peer hang up: its held listen opens let go now, before
+    /// the next pass's accepts, so no inbound call goes to a peer that cannot take it.
+    pub fn hung_up(&mut self, net: &mut Net) {
+        self.gone = true;
+        net.cancel_accepts_for_conn(self.handle);
+    }
+
     /// Write `rlen` bytes from out_buf to the 9P connection, unless its peer is
     /// gone. A write fails once the peer hung up (EPIPE); what it sent before still
     /// runs, as Plan 9's lib9p serves each request it read before EOF, and the read
@@ -6107,6 +6115,11 @@ impl Conn {
         // connection must be ANNOUNCED (its socket put into LISTEN by `announce`).
         if is_conn(f.path) && conn_filekind(f.path) == FK_LISTEN {
             let n = conn_n(f.path);
+            if self.gone {
+                // No one waits on it (the reply is dropped): a call it took would be
+                // reset at the teardown, though another listener could have had it.
+                return self.err(tag, p9::E_IO);
+            }
             if net.slot_listen_ep(n).is_none() {
                 return self.err(tag, p9::E_INVAL); // not announced -> cannot listen
             }

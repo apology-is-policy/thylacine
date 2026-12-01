@@ -1563,6 +1563,10 @@ A tile's crash is contained (frozen affordance), not fatal. The place servers
 (`placesrv`, `paneplace`) serve a connection whose peer hung up to its end
 through the shared pump ([[sub-halcyond-service-wire]]; vote M58): POLLHUP and
 POLLERR no longer close it before its buffered requests run, only POLLNVAL does.
+paneplace does so only while the peer lives: it asks again who its peer is before
+every request, a dead peer fails that, and the refusal closes the connection, so
+a dead peer's backlog goes with it (vote M62). placesrv asks nothing per request
+and drains fully.
 A refused claim
 (surface pool at cap) closes the leaf rather than leaving the keyboard routed
 into a focused empty leaf. A refused `session on` runs undeclared. A refused

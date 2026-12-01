@@ -875,11 +875,16 @@ which with `VIRTIO_CONSOLE_PORT_OPEN` 1 or 0 (`hw/char/virtio-serial-bus.c`). Th
 rules keep one connection's bytes out of the next.
 
 1. The driver puts only whole frames in each transmit buffer it hands the device. QEMU
-   discards whole buffers at a disconnect, so a new connection begins at a frame. One case
-   breaks this: a device reset (2.4) after a new app has connected drops the rest of a buffer
-   QEMU was part way through writing to that app. QEMU writes to the new app the frames the
-   guest offered after QEMU's close and before the guest read it, and the reset detaches the
-   buffer it holds whether or not an app is connected. Rule 4 ends such a line.
+   discards whole buffers at a disconnect, so a new connection begins at a frame. A device
+   reset breaks this. The driver's own reset (2.4), after a new app has connected, drops the
+   rest of a buffer QEMU was part way through writing to that app: QEMU writes to the new app
+   the frames the guest offered after QEMU's close and before the guest read it, and the reset
+   detaches the buffer it holds whether or not an app is connected. Rule 4 ends such a line.
+   The kernel also resets the device when the driver dies, and so does a machine reset; each
+   can cut the buffer QEMU is writing to an app past its HELLO, and the next driver's HELLO then
+   joins the half frame. Nothing mends that line yet: it is owed with the guest's reboot (vote
+   M64). Today neither reaches it, since the warden does not restart a driver after READY and
+   the guest cannot reboot.
 2. At PORT_OPEN 0 (the app went away), the driver:
    1. closes every channel (each guest connection hangs up and its mount reads EIO);
    2. discards every byte the receive queue has already delivered. QEMU handles a
@@ -899,11 +904,13 @@ rules keep one connection's bytes out of the next.
    same connection, not a new one whose close was lost.
 3. At PORT_OPEN 1, the driver sends HELLO before anything else.
 4. The app, on connecting, discards whole frames until the driver's HELLO arrives. It then
-   sends its own HELLO, and sends nothing before that. Before the driver's HELLO, an
-   unfinished frame that gets no byte for 5 s is a cut line (rule 1's one case): the app
-   closes its connection and connects again. With nothing yet received the app waits on, since
-   the VM may not be up. After the HELLO there is no such wait: only a reset cuts a buffer, a
-   reset comes only at the app's own departure, and a paused VM can hold a frame half written.
+   sends its own HELLO, and sends nothing before that. Before the driver's HELLO, bytes
+   followed by 5 s with none is a cut line (rule 1's first case): the app closes its connection
+   and connects again. The bytes may end in an unfinished frame, or the HELLO may have
+   completed the cut frame as its last 19 bytes and been discarded with it. With nothing yet
+   received the app waits on, since the VM may not be up. After the HELLO there is no such
+   wait: the driver resets only at the app's own departure, a paused VM can hold a frame half
+   written, and rule 1's other resets leave a line that no wait tells from a paused one.
 5. A malformed frame (unknown type, size below 9 or above `maxframe`, DATA or CLOSE on a
    channel that is not open, OPEN on one that is) ends the line.
    - If the app finds it, the app closes its connection and connects again.

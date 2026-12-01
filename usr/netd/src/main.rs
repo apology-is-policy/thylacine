@@ -579,8 +579,8 @@ impl Driver for NetD {
 
             // Deliver any deferred accepts whose inbound call has landed: rebind
             // the blocked listen fid onto the accepted connection's ctl and send
-            // the held Rlopen (NET-DESIGN 3.4 server side). A write failure means
-            // the issuing session died -> tear that connection down.
+            // the held Rlopen (NET-DESIGN 3.4 server side). A reply that cannot be
+            // built tears that connection down.
             for d in net.poll_accepts() {
                 match conns.iter().position(|c| c.handle() == d.conn_id()) {
                     Some(idx) => {
@@ -598,8 +598,8 @@ impl Driver for NetD {
 
             // Deliver any deferred cs/dns reads whose DNS query resolved (net-4b)
             // + any blocking `data` reads whose bytes arrived (net-6a): send the
-            // held Rread. A write failure means the issuing session died -> tear
-            // it down. Iterate backward so a remove() does not shift an unvisited
+            // held Rread. A reply that cannot be built tears that connection
+            // down. Iterate backward so a remove() does not shift an unvisited
             // lower index. The `||` short-circuits, so poll_data never runs on a
             // conn poll_dns already condemned.
             {
@@ -699,7 +699,11 @@ impl Driver for NetD {
                 i -= 1;
                 let pf = pollfds[1 + i];
                 // A peer that hung up still has every request it sent run, read to its end
-                // (the read finds 0 after its bytes); only a bad handle goes at once.
+                // (the read finds 0 after its bytes), but no listen open of its waits for a
+                // call; only a bad handle goes at once.
+                if pf.revents & (T_POLLHUP | T_POLLERR) != 0 {
+                    conns[i].hung_up(&mut net);
+                }
                 let close = pf.revents & T_POLLNVAL != 0
                     || (pf.revents & (T_POLLIN | T_POLLHUP | T_POLLERR) != 0
                         && !conns[i].service(&mut net));

@@ -641,8 +641,8 @@ struct IrqCtx {
 
 extern "C" fn irq_entry(arg: u64) -> ! {
     // SAFETY: the IrqCtx leaked in serve() lives for ever. Only this thread waits on and completes
-    // the endpoint; the line's thread holds it for a device reset, which writes the device's common
-    // configuration and never the endpoint.
+    // the endpoint. The line's thread holds it to read its counts, which the kernel answers under
+    // the endpoint's lock, and for a device reset, which writes the device's common configuration.
     let ctx: &IrqCtx = unsafe { &*(arg as *const IrqCtx) };
     ctx.ack.acknowledge();
     if ctx.irq.arm().is_err() {
@@ -735,7 +735,8 @@ struct LineDriver {
     stall: Option<Stall>,
     /// The interrupt endpoint, which a device reset routes again.
     irq: &'static PciIrq,
-    /// The endpoint's count of interrupts when the device last started.
+    /// The endpoint's interrupt count, read when the driver began serving and at each reset,
+    /// before the device started again.
     irq_seen: Option<u64>,
     /// A reset failed: the device is left alone until the driver binds again.
     dead: bool,

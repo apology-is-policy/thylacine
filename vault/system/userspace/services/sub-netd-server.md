@@ -405,6 +405,13 @@ construction. Three obligations a concurrency lift must re-establish
   requests still run, as Plan 9's lib9p serves each request it read before EOF
   (vote M58, 2026-12-01); the serve loop tears the Conn down when its read finds
   the end. Only a reply that cannot be built condemns the Conn at once.
+- The serve loop marks the peer gone as soon as it sees the hang-up (POLLHUP or
+  POLLERR), before the next pass's accepts (`Conn::hung_up`): the Conn's held
+  listen opens are cancelled, and a listen open in its backlog is answered at once
+  (`E_IO`, dropped), so no inbound call goes to a peer that cannot take it (vote
+  M63). A peer that hangs up between one pass's poll and the next pass's accepts
+  can still be handed one call, as before M58. No host test reaches it: netd is a
+  binary whose I/O is raw syscalls.
 
 ## Performance
 

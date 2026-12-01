@@ -133,6 +133,7 @@ no-lost-wakeup argument, see Concurrency):
 8. Service readable Conns BACKWARD (`Conn::service` — reads + dispatches
    complete frames); a `false` return tears the Conn down (`teardown` +
    `t_close` + remove). A Conn whose peer hung up (POLLHUP, POLLERR) is
+   first marked gone, its held listen opens let go (vote M63), and is then
    serviced too, so every request its peer sent runs before the read finds
    the end (vote M58); only POLLNVAL tears it down at once.
 9. `net.poll(device)` again — flush anything the dispatch just enqueued

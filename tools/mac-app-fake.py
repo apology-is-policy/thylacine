@@ -23,7 +23,8 @@ HELLO, OPEN, DATA, CLOSE, RESET = range(5)
 VERSION = b"mac1"
 MAXFRAME = 65536
 SNARF_MAX = 16 << 20
-# Before the driver's HELLO, an unfinished frame that gets no byte for this long was cut (4.4).
+# Before the driver's HELLO, bytes followed by this long with none was a cut line: the HELLO may
+# have completed the cut frame as its last bytes (4.4).
 CUT_WAIT = 5.0
 
 # Linux errno values, as 9P2000.L carries them.
@@ -341,17 +342,20 @@ class Line:
     def run(self):
         # Until the driver's HELLO a read waits at most CUT_WAIT; past it, as long as it takes.
         self.sock.settimeout(CUT_WAIT)
+        seen = 0
         while True:
             try:
                 b = self.sock.recv(65536)
-            except TimeoutError:
-                # Nothing yet is a VM not up; half a frame and nothing more is a cut line.
-                if self.buf:
-                    raise Cut(len(self.buf))
+            except socket.timeout:
+                # Nothing yet is a VM not up; bytes and then nothing, with no HELLO, is a cut line.
+                # (socket.timeout, not TimeoutError: they are one class only from Python 3.10.)
+                if seen:
+                    raise Cut(seen, len(self.buf))
                 continue
             if not b:
                 self.log("line closed by QEMU")
                 return
+            seen += len(b)
             self.buf += b
             for kind, chan, data in list(self.frames()):
                 self.frame(kind, chan, data)
@@ -439,7 +443,7 @@ def main():
         except Malformed as e:
             log("line malformed: %s" % e)
         except Cut as e:
-            log("line cut: %d byte(s) of an unfinished frame before the driver's HELLO" % e.args[0])
+            log("line cut: %d byte(s) before the driver's HELLO, %d of an unfinished frame" % e.args)
         except OSError as e:
             log("line error: %s" % e)
         finally:
