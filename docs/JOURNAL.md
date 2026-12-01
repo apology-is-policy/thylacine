@@ -592,6 +592,75 @@ states (depth 26) and `roster_rm_cc` 2044816, beside `1p1_cc` and
 changed after their last run (lane `r166za`, then the dead ones on the
 new model in `r167d`).
 
+### 20:55Z onward: round 3, the model catches up with the code
+
+Before round 3 came back, TLC answered round 2's model change: on
+`0fad7e88`'s file `roster_dead` failed `DeadNotStuck` after 362609
+distinct states (1 min 27 s) and `roster_dead_swap` after 3818746
+(16 min 28 s). Both were bugs in my rewrite of the invariant, not in
+the code. `Answer(Dev \ dead)` left out a declared device that had come
+back and could be read, and `DeadPending` over `dead \cap faulted` did
+not cover a declared blank disk swapped in, which is missing without
+being faulted. `e03bb122` fixed both (`Missing(d)`, and the scan over
+`Dev \ faulted`), and I sent it to the reviewer mid-run.
+
+Round 3 (Opus 5.5 xhigh, `81ff0174..0fad7e88` plus `e03bb122`, 35 min)
+closed 0 P0 / 0 P1 / 2 P2 / 2 P3, both P2s in the model. The reviewer
+found no code defect at P0 to P2 and wrote a code twin of each model
+scenario; the code handles both.
+
+R3-F1 showed my `e03bb122` message was true only for the three-device
+cfgs. In `roster_dead5` a declared device can come back, a plain open
+claims at the gen of the removal's cut reservation, and the device is
+lost again: the premise `faulted \subseteq dead` holds a second time,
+and the model's claim and reservation are two contents (each write gets
+a fresh `next_c`), a tie. The code's two are one: probe R3-PD found 33
+bytes differing, all per-device (`ub_device_uuid`, `ub_device_id`,
+`ub_csum`), and the scan answers. So the state was model-conservative,
+and modelling content identity would cost more than it shows. The fix
+is a history, `back`: the dead devices that came back since their last
+acknowledged declaration. `DeadNotStuck` now asks an answer only when
+every faulted device is in `dead \ back`; a declared device that came
+back and is lost again is an ordinary fault, the documented true tie.
+I made `CheckClaim` drop a re-declared device from `back`, which the
+reviewer's suggestion did not: otherwise a device declared twice would
+leave the invariant for good. That cannot bring the tie back, since a
+re-declaration needs a pick and the tie refuses one.
+
+R3-F2 was the sharper finding, about coverage rather than truth: with
+`dead` a history, `MaxDead = 1` bounded every declaration ever
+acknowledged, so the scenario round 2's fix was made for (a declared
+device back as itself, another lost, a second dead open) was disabled
+in every cfg. Every pass on that area was a pass obtained by avoiding
+it. The bound now counts `dead \ back`, and `roster_dead_back.cfg`
+(`roster_dead` with two faults and two removes) reaches the case. Its
+witness, `roster_dead_back_reach.cfg` (`DeadBackUnreached`), must fail,
+so the run proves the state was reached rather than assuming it.
+
+The P3s: four doc sentences, one naming a function that does not exist
+(`stm_sync_add_device`). `stm_pool_declare_dead_locked` returned OK for a
+second declaration naming another state (mutant O5 survived the suite);
+it now refuses EINVAL, and accepts a recorded UNSET, which `stm_pool_open`
+admits on a live slot. A handle reused after a failed dead open answered
+STM_ECORRUPT (R3-PA), so a failed dead open that declared or removed a
+slot now spends the handle (`stm_pool_spend`), and every later open on it
+refuses STM_EBUSY. The new test was red first in a way worth noting:
+with the claim cut, the reused handle's plain open answered STM_EROFS,
+and then its dead open went through, 36 device writes on a handle whose
+roster was ahead of the disks. Eight mutants (P1-P8), all red.
+
+Commit `747d3adc` on id, bundled: test_sync_multi 128/128, test_pool
+56/56, test_fs 294/294, ctest 89/89. The fixes restructure nothing, so
+the round closes clean and no round 4 is owed. On the model side,
+`roster_1p1_cc` gives 1436 distinct states on the new file, as before.
+`roster_dead`'s rerun on `e03bb122` stays valid for it: with one fault
+and no swap, no device in `back` can fault again and no second dead open
+exists, so the two files have the same states. The dead cfgs with two
+faults, `roster_dead_back` and its witness rerun next. Of the buggy
+reruns on round 2's file, 21 of 24 failed their named invariant; of the
+three capped before, `roster_ack_buggy` has now finished with no
+violation, which is what its header documents.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
