@@ -528,6 +528,70 @@ is not this arc: same-conditions interleaved timing put origin/main at
 70/70 every time. Its ctest timeout is now 180 s, the measurement in the
 CMake comment.
 
+### 19:44Z onward: review round 2, the declaration in memory alone
+
+Round 2 (Opus 5.5 xhigh, scope `f1dae43b..81ff0174`, 42 min) closed
+0 P0 / 0 P1 / 1 P2 / 4 P3. I saved its report from its transcript
+by script, not by retyping: the report is 34 KB, and a copy typed by hand
+is not verbatim. It confirmed both the M16 pair claim and the F5
+equivalence (the code's count is `ScanReadsAll = FALSE`, case by case).
+
+R2-F1 was the P2, and the round 1 contract sentence it disproved was
+mine: "a dead open that fails before that leaves nothing durable of the
+declaration". `build_uberblock` encodes the pool's in-memory roster, and
+the declaration marks the slot FAULTED in memory, so the claim carried
+it. Cut on one device, a later pick adopted that claim (possible: one
+holder plus an unknown vote), presented the returned disk FAULTED, and
+no write ever reached it again; with another device lost, no open could
+level (STM_EQUORUM) or hand it in ONLINE (STM_ECORRUPT). The model could
+not see it: `roster.tla` has no roster states, and `croster' = X` already
+said the claim carries the roster as read. So the code moved to the
+model, not the reverse: the pool keeps the declaration as an overlay and
+every encode and hash shows the slot's recorded state until a REMOVED
+transition. That also covers a two-slot dead session, whose first
+removal's commit would otherwise record the second slot FAULTED.
+
+My first version was wrong in a way the test caught at once: it saved the
+slot's in-memory state at declaration, and the scan presents every
+missing slot FAULTED whatever the roster says, so the overlay recorded
+FAULTED again. The cut leg stayed red with the identical "state 4"
+reading. The declaration now takes the canonical uberblock's state as a
+parameter, decoded from `ub.ub_roster`.
+
+The model had the same mistake in a different form: `dead` was durable
+at `CheckClaim`, which also kept a declared device from ever coming back
+after a crash. Now `dead` is a history, `s_dead` lasts the session,
+`Rejoin` excludes only the live session's declaration, and `DeadPending`
+holds while a declared device is in the roster and still missing. The
+change only adds behaviours, so the old model's results are a subset:
+`roster_dead` and `roster_dead_swap` had just passed it exhaustively
+(25223632 and 22609536 distinct states, depth 33 and 32, 1h24m and
+1h09m), and both rerun on the new file. `roster_dead5` was capped on the
+old file anyway and was stopped.
+
+The general case is not this arc's fix and is enqueued as OPEN-BUGS
+(bh): a slot durably FAULTED (fail + commit) whose disk is present,
+beside another slot missing, has no way back to writable. Whether the
+dead open may rejoin a placed FAULTED disk is a design question that
+touches (ao) and (bf) (a FAULTED device missed writes), so it goes to
+vote 167.
+
+The four P3s: the wipe's fsync restored (R2-F3); the replace claim now
+refuses the dead open whatever slot it claims (R2-F5: removing a
+replace's evacuating old slot stranded its claim); M18 and M14 got tests
+(R2-F4). M14's took two tries: one device handed in of three is below
+quorum (STM_EQUORUM in the control), so the test needs a pool whose one
+live slot is the only one left, two devices with device 1 removed. Ten
+mutants, all red. Commit `0fad7e88` on id; test_sync_multi 127/127,
+test_pool 56/56, test_fs 294/294, ctest 89/89. Round 3 runs, since the
+fix restructures when the declaration becomes durable.
+
+On kora the code-count configs keep passing: `roster_rm4_cc` 965579
+states (depth 26) and `roster_rm_cc` 2044816, beside `1p1_cc` and
+`2p1_cc`. The buggy configs rerun on the current file, since the spec
+changed after their last run (lane `r166za`, then the dead ones on the
+new model in `r167d`).
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
