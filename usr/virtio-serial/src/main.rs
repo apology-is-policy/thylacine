@@ -51,7 +51,7 @@ use libthyla_rs::{
 };
 
 use virtio_serial::console::{self, Act, Console, Control};
-use virtio_serial::relay::{step, Key, Relay, State, MAX_CONNS};
+use virtio_serial::relay::{ConnIo, Got, Key, Relay, Revents, State, MAX_CONNS};
 
 const VIRTIO_DEVICE_ID_CONSOLE: u32 = 3;
 
@@ -124,8 +124,9 @@ const MAXFRAME: u32 = 16384;
 const FRAME_MAX: u32 = DATA_BUF as u32;
 /// Frames queued toward the app past which guest connections are not read.
 const OUT_HIGH: usize = QSIZE_USZ * DATA_BUF;
-/// Bytes read from one guest connection per pass, so one cannot crowd out the rest.
-const READ_CHUNK: usize = 4096;
+/// Bytes read from one guest connection per pass, so one cannot crowd out the rest: one
+/// frame's payload, so a pass's bytes go as one frame that fills a transmit buffer.
+const READ_CHUNK: usize = FRAME_MAX as usize - macline::HEADER;
 
 /// How long serve waits for the ports' names, and then for the app's HELLO, before READY.
 const SETTLE_NS: u64 = 2_000_000_000;
@@ -251,10 +252,12 @@ struct Device {
     port_rx: Option<Vq>,
     port_tx: Option<Vq>,
     /// A port was taken once: its rings' indexes live on in the device, so a port the
-    /// device removes and adds again is not taken again until the next bind.
+    /// device removes and adds again is not taken again until the next bind or reset.
     taken: bool,
     /// The doorbell of every queue set up, indexed by queue.
     queue_notify: [u64; QUEUES_MAX],
+    /// Every queue, so a reset sets each up again.
+    queues: Vec<u16>,
     tx_busy: [bool; QSIZE_USZ],
     /// Transmit buffers the app has handed back, ever: the stall watch's clock.
     tx_taken: u64,
@@ -307,6 +310,43 @@ impl Device {
             unsafe { w8(pool_va + off as u64, 0) };
             off += PAGE;
         }
+        let mut dev = Device {
+            _pci: pci,
+            _pool: pool,
+            pool_va,
+            pool_pa,
+            common,
+            notify_base,
+            notify_len,
+            notify_mul: 0,
+            isr_va,
+            irq_mode: irq.mode(),
+            ports,
+            ctrl_rx: Vq { q: CTRL_RX, va: 0, notify: 0, avail_idx: 0, used_idx: 0 },
+            ctrl_tx: Vq { q: CTRL_TX, va: 0, notify: 0, avail_idx: 0, used_idx: 0 },
+            ctrl_busy: [false; QSIZE_USZ],
+            port_rx: None,
+            port_tx: None,
+            taken: false,
+            queue_notify: [0; QUEUES_MAX],
+            queues,
+            tx_busy: [false; QSIZE_USZ],
+            tx_taken: 0,
+            bad_used: 0,
+        };
+        dev.notify_mul = u64::from(dev._pci.notify_off_multiplier());
+        dev.start()?;
+        say!(
+            "virtio-serial: virtio console up: {} of {} port(s) have queues, irq mode={:?}",
+            ports, max_nr_ports, irq.mode()
+        );
+        Ok((dev, irq))
+    }
+
+    /// From a reset device to a running one: the features, every queue, DRIVER_OK, and every
+    /// control receive buffer offered.
+    fn start(&mut self) -> Result<(), Error> {
+        let common = self.common;
         unsafe {
             w8(common + CCFG_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
             w8(common + CCFG_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
@@ -330,40 +370,16 @@ impl Device {
                 return Err(Error::Hardware);
             }
         }
-        let mut dev = Device {
-            _pci: pci,
-            _pool: pool,
-            pool_va,
-            pool_pa,
-            common,
-            notify_base,
-            notify_len,
-            notify_mul: 0,
-            isr_va,
-            irq_mode: irq.mode(),
-            ports,
-            ctrl_rx: Vq { q: CTRL_RX, va: 0, notify: 0, avail_idx: 0, used_idx: 0 },
-            ctrl_tx: Vq { q: CTRL_TX, va: 0, notify: 0, avail_idx: 0, used_idx: 0 },
-            ctrl_busy: [false; QSIZE_USZ],
-            port_rx: None,
-            port_tx: None,
-            taken: false,
-            queue_notify: [0; QUEUES_MAX],
-            tx_busy: [false; QSIZE_USZ],
-            tx_taken: 0,
-            bad_used: 0,
-        };
-        dev.notify_mul = u64::from(dev._pci.notify_off_multiplier());
-        for &q in &queues {
-            let notify = dev.setup_queue(q).ok_or_else(|| {
+        for q in self.queues.clone() {
+            let notify = self.setup_queue(q).ok_or_else(|| {
                 say!("virtio-serial: queue {} setup failed", q);
                 unsafe { w8(common + CCFG_DEVICE_STATUS, STATUS_FAILED) };
                 Error::Hardware
             })?;
-            dev.queue_notify[q as usize] = notify;
+            self.queue_notify[q as usize] = notify;
         }
-        dev.ctrl_rx = dev.vq(CTRL_RX);
-        dev.ctrl_tx = dev.vq(CTRL_TX);
+        self.ctrl_rx = self.vq(CTRL_RX);
+        self.ctrl_tx = self.vq(CTRL_TX);
         unsafe {
             w8(
                 common + CCFG_DEVICE_STATUS,
@@ -372,17 +388,37 @@ impl Device {
             // Every control receive buffer offered: the device drops a control message it has
             // no buffer for.
             for i in 0..QSIZE {
-                let pa = pool_pa + (CRX_OFF + usize::from(i) * CTRL_BUF) as u64;
-                dev.ctrl_rx.set_desc(i, pa, CTRL_BUF as u32, VIRTQ_DESC_F_WRITE);
-                dev.ctrl_rx.offer(i);
+                let pa = self.pool_pa + (CRX_OFF + usize::from(i) * CTRL_BUF) as u64;
+                self.ctrl_rx.set_desc(i, pa, CTRL_BUF as u32, VIRTQ_DESC_F_WRITE);
+                self.ctrl_rx.offer(i);
             }
-            dev.ctrl_rx.kick();
+            self.ctrl_rx.kick();
         }
-        say!(
-            "virtio-serial: virtio console up: {} of {} port(s) have queues, irq mode={:?}",
-            ports, max_nr_ports, irq.mode()
-        );
-        Ok((dev, irq))
+        Ok(())
+    }
+
+    /// Reset the device and start it again, every queue empty: virtio's one way to take back a
+    /// buffer the device keeps. QEMU keeps the transmit buffer a full line holds when the app
+    /// goes away (virtio_serial_close detaches it and never hands it back).
+    fn reset(&mut self, irq: &PciIrq) -> Result<(), Error> {
+        self.port_rx = None;
+        self.port_tx = None;
+        irq.reset_virtio_device(&self._pci, &self.queues).map_err(|_| Error::Hardware)?;
+        // A reset device touches no ring until its queue is enabled again: each starts at zero.
+        for &q in &self.queues {
+            let page = self.pool_va + (usize::from(q) * PAGE) as u64;
+            let mut off = 0u64;
+            while off < PAGE as u64 {
+                unsafe { w64(page + off, 0) };
+                off += 8;
+            }
+        }
+        self.ctrl_rx = self.vq(CTRL_RX);
+        self.ctrl_tx = self.vq(CTRL_TX);
+        self.ctrl_busy = [false; QSIZE_USZ];
+        self.tx_busy = [false; QSIZE_USZ];
+        self.taken = false;
+        self.start()
     }
 
     /// Queue `q` at page `q` of the pool; its doorbell, inside the notify region.
@@ -521,8 +557,8 @@ impl Device {
         why
     }
 
-    /// Frames toward the app, whole frames packed into each free transmit buffer.
-    fn push_tx(&mut self, relay: &mut Relay) {
+    /// Transmit buffers the device handed back, each freed.
+    fn reap_tx(&mut self) {
         let Some(tx) = self.port_tx.as_mut() else { return };
         for _ in 0..QSIZE {
             let Some((id, _)) = (unsafe { tx.used() }) else { break };
@@ -534,6 +570,18 @@ impl Device {
                 _ => self.bad_used += 1,
             }
         }
+    }
+
+    /// Transmit buffers the device still holds, once those it handed back are freed.
+    fn tx_out(&mut self) -> usize {
+        self.reap_tx();
+        self.tx_busy.iter().filter(|&&b| b).count()
+    }
+
+    /// Frames toward the app, whole frames packed into each free transmit buffer.
+    fn push_tx(&mut self, relay: &mut Relay) {
+        self.reap_tx();
+        let Some(tx) = self.port_tx.as_mut() else { return };
         let mut kicked = false;
         while relay.out_bytes() > 0 {
             let Some(i) = self.tx_busy.iter().position(|b| !b) else { break };
@@ -663,8 +711,8 @@ impl Driver for VirtioSerial {
             relay: Relay::new(MAXFRAME, FRAME_MAX),
             listener: -1,
             conns: Vec::new(),
-            parked: Vec::new(),
             stall: None,
+            irq: &ctx.irq,
             bell: bell_r,
         };
         let ready = Console::ready();
@@ -680,10 +728,9 @@ struct LineDriver {
     /// The /srv/mac listener, or -1 while the port is not there.
     listener: i64,
     conns: Vec<Key>,
-    /// Connections that ended while guest connections were not read: their last bytes are
-    /// read once the line drains, and they stay out of the poll set until then.
-    parked: Vec<Key>,
     stall: Option<Stall>,
+    /// The interrupt endpoint, which a device reset routes again.
+    irq: &'static PciIrq,
     bell: i64,
 }
 
@@ -727,14 +774,12 @@ impl LineDriver {
             let reading = self.relay.out_bytes() < OUT_HIGH;
             self.watch_stall(reading);
             for &k in &self.conns {
-                if !reading && self.parked.contains(&k) {
-                    continue;
-                }
+                let Some((pollin, pollout)) = self.relay.interest(k, reading) else { continue };
                 let mut ev = 0;
-                if reading {
+                if pollin {
                     ev |= T_POLLIN;
                 }
-                if !self.relay.pending(k).is_empty() {
+                if pollout {
                     ev |= T_POLLOUT;
                 }
                 pollfds.push(TPollFd { fd: k as i32, events: ev, revents: 0 });
@@ -755,22 +800,16 @@ impl LineDriver {
                 }
                 at = 2;
             }
+            let mut buf = [0u8; READ_CHUNK];
             for i in at..pollfds.len() {
                 let (k, rev) = (pollfds[i].fd as Key, pollfds[i].revents);
-                let s = step(
-                    rev & T_POLLIN != 0,
-                    rev & T_POLLOUT != 0,
-                    rev & (T_POLLHUP | T_POLLERR | T_POLLNVAL) != 0,
-                    reading,
-                );
-                if s.park && !self.parked.contains(&k) {
-                    self.parked.push(k);
-                }
-                if s.write {
-                    self.write_guest(k);
-                }
-                if s.read {
-                    self.read_guest(k);
+                let ev = Revents {
+                    readable: rev & T_POLLIN != 0,
+                    writable: rev & T_POLLOUT != 0,
+                    ended: rev & (T_POLLHUP | T_POLLERR | T_POLLNVAL) != 0,
+                };
+                if self.relay.serve(&mut Handles, k, ev, reading, &mut buf) {
+                    self.dev.push_tx(&mut self.relay);
                 }
             }
             self.hang_up();
@@ -792,7 +831,9 @@ impl LineDriver {
                 }
                 return;
             }
-            // A line that drained with nothing taken was dropped, and the drop is said.
+            // The line drained, or buffers came back: only the latter is the app's doing. A
+            // closing QEMU hands back what it discards just before it says the app went away,
+            // so this can come once before that line; each drop of the line clears the stall.
             Some(s) => s.said && s.taken != taken,
             None => false,
         };
@@ -805,7 +846,11 @@ impl LineDriver {
     /// The device's news: control messages first (so bytes delivered before PORT_OPEN changed
     /// are dropped with the connection they belong to), then the line's bytes, then frames out.
     fn service_device(&mut self) {
-        while let Some((c, rest)) = self.dev.next_control() {
+        // Transmit buffers out when the app went away: past it the device is reset, so the
+        // messages after it belong to a device that is gone.
+        let mut out = 0;
+        while out == 0 {
+            let Some((c, rest)) = self.dev.next_control() else { break };
             for act in self.con.event(c, &rest) {
                 match act {
                     Act::Send(m) => self.dev.send_control(m),
@@ -816,6 +861,8 @@ impl LineDriver {
                             say!("virtio-serial: the port came back as port {}; it is taken again only when the driver binds again", p);
                         }
                     }
+                    // The reset device says again whether the app is on the line.
+                    Act::HostOpen if out > 0 => {}
                     Act::HostOpen => {
                         // Whatever came before this connection's first frame is not its.
                         self.dev.take_rx(&mut self.relay, true);
@@ -824,11 +871,14 @@ impl LineDriver {
                     }
                     Act::HostClosed => {
                         self.relay.host_closed();
+                        self.stall = None;
                         self.dev.take_rx(&mut self.relay, true);
                         say!("virtio-serial: the Mac app went away; every channel is closed");
+                        out = self.dev.tx_out();
                     }
                     Act::TargetGone => {
                         self.relay.host_closed();
+                        self.stall = None;
                         self.dev.drop_port();
                         self.unpost();
                         say!("virtio-serial: the port was removed; /srv/mac is withdrawn");
@@ -836,11 +886,35 @@ impl LineDriver {
                 }
             }
         }
+        if out > 0 {
+            self.reset_device(out);
+        }
         if let Some(why) = self.dev.take_rx(&mut self.relay, false) {
+            self.stall = None;
             say!("virtio-serial: the line is malformed ({:?}); RESET sent", why);
         }
         self.dev.push_tx(&mut self.relay);
         self.hang_up();
+    }
+
+    /// The app went away with transmit buffers out. QEMU may keep one of them for good (the one
+    /// a full line held), so the device is reset and the line has every buffer when the app
+    /// comes back; the console's handshake starts again.
+    fn reset_device(&mut self, out: usize) {
+        say!(
+            "virtio-serial: {} transmit buffer(s) were out when the Mac app went away; the device is reset to take them back",
+            out
+        );
+        match self.dev.reset(self.irq) {
+            Ok(()) => {
+                self.con = Console::new(self.dev.ports);
+                self.dev.send_control(Console::ready());
+            }
+            Err(_) => {
+                self.unpost();
+                say!("virtio-serial: the device did not start again after its reset; /srv/mac is withdrawn until the driver binds again");
+            }
+        }
     }
 
     fn post(&mut self) {
@@ -887,33 +961,6 @@ impl LineDriver {
         self.dev.push_tx(&mut self.relay);
     }
 
-    fn read_guest(&mut self, k: Key) {
-        let mut buf = [0u8; READ_CHUNK];
-        let n = unsafe { t_read(k, buf.as_mut_ptr(), buf.len()) };
-        if n > 0 {
-            self.relay.guest_data(k, &buf[..n as usize]);
-            self.dev.push_tx(&mut self.relay);
-        } else if n != -E_AGAIN {
-            // 0 is EOF on a nonblocking connection.
-            self.relay.guest_hangup(k);
-        }
-    }
-
-    fn write_guest(&mut self, k: Key) {
-        let n = {
-            let p = self.relay.pending(k);
-            if p.is_empty() {
-                return;
-            }
-            unsafe { t_write(k, p.as_ptr(), p.len()) }
-        };
-        // A failed write hangs nothing up: it fails once the guest's end is gone (EPIPE), and what
-        // the guest wrote before that is still to be read; the read finds the end after it.
-        if n > 0 {
-            self.relay.wrote(k, n as usize);
-        }
-    }
-
     /// Closes every connection the relay let go, and pushes the CLOSE frames it made.
     fn hang_up(&mut self) {
         let gone = self.relay.take_hangups();
@@ -921,13 +968,34 @@ impl LineDriver {
             return;
         }
         for k in gone {
-            self.parked.retain(|&p| p != k);
             if let Some(i) = self.conns.iter().position(|&c| c == k) {
                 self.conns.swap_remove(i);
                 let _ = unsafe { t_close(k) };
             }
         }
         self.dev.push_tx(&mut self.relay);
+    }
+}
+
+/// Guest connections through their handles.
+struct Handles;
+
+impl ConnIo for Handles {
+    fn read(&mut self, key: Key, buf: &mut [u8]) -> Got {
+        let n = unsafe { t_read(key, buf.as_mut_ptr(), buf.len()) };
+        if n > 0 {
+            Got::Bytes(n as usize)
+        } else if n == -E_AGAIN {
+            Got::Wait
+        } else {
+            // 0 is EOF on a nonblocking connection.
+            Got::End
+        }
+    }
+
+    fn write(&mut self, key: Key, bytes: &[u8]) -> usize {
+        let n = unsafe { t_write(key, bytes.as_ptr(), bytes.len()) };
+        if n > 0 { n as usize } else { 0 }
     }
 }
 

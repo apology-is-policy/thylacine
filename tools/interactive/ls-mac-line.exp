@@ -25,6 +25,14 @@
 #   5. The app goes away while a connection is held: the driver says every channel closed, the
 #      held connection's reads fail, the session's mount fails, and a new connect fails at once.
 #   6. A new app connects: the driver sends HELLO again and a new connect works.
+#   7. The app is killed on a full line 17 times, more than the driver's 16 transmit buffers.
+#      Each round stops the app, fills the line from `mac-line-probe flood` until the driver
+#      says it is full (the round's control: QEMU then holds a buffer, and keeps it at the
+#      app's end -- virtio_serial_close detaches it), kills the app (SIGKILL) and starts a new
+#      one, whose line must come up with the driver's HELLO. The driver resets the device to
+#      take the kept buffer back (vote M56); without that each round keeps one more, and round
+#      16's new line finds none for its HELLO. Every round must then have said its reset, and
+#      the tree works over the last line.
 #
 # THYLACINE_MAC_APP=<the thylacine-mac binary> runs the app itself in the fake's place, its
 # pasteboard in memory (--snarf-memory) and its record (--line-log) in the fake's words.
@@ -240,8 +248,11 @@ lc_within $lc_cmd_timeout {
 if {$whole != $fillers} {
     lc_fail "$whole of $fillers filler writes went whole after the app continued"
 }
-fake_wait $mark {chan [0-9]+ snarf set 12 bytes 'from-the-hup'} 15 \
-    "the Tclunk still in the connection when it ended reached the Mac as a clunk"
+set m [fake_wait $mark {chan [0-9]+ snarf set 12 bytes 'from-the-hup'} 15 \
+    "the Tclunk still in the connection when it ended reached the Mac as a clunk"]
+regexp {chan ([0-9]+) } $m -> ch
+# The hangup's record ends with its count: past it, a hangup's snarf line can no longer come.
+fake_wait $mark [format {chan %s hangup: [0-9]+ fid\(s\)} $ch] 10 "the channel's CLOSE hung its session up"
 fake_never $mark {hangup: snarf set 12 bytes 'from-the-hup'} "the write was not left to the channel's hangup"
 lc_pass "ls-mac-line: a connection that ended while the line was full still delivered its last request, before its CLOSE"
 
@@ -279,5 +290,83 @@ if {![string match "*once: every step as the tree says*" $out]} {
 fake_wait $mark {chan [0-9]+ snarf set 11 bytes 'second-line'} 10 "the write over the new line"
 fake_never $mark {line malformed} "the new line stayed well-formed"
 lc_pass "ls-mac-line: a new app gets a fresh line and the tree works again"
+
+# ---- 7. the app killed on a full line, more times than the line has buffers.
+set rounds 17
+set resets 0
+set mark7 [fake_count]
+for {set r 1} {$r <= $rounds} {incr r} {
+    set mark [fake_count]
+    lc_send "rm -f /tmp/flood.sig; mac-line-probe flood /tmp/flood.sig &"
+    lc_expect "mac-line-probe: flood: ready" "round $r: the fillers' files are open"
+    exec kill -STOP $::fake_pid
+    lc_send "echo stopped > /tmp/flood.sig"
+    set filling 0
+    set full 0
+    lc_within $lc_cmd_timeout {
+        -re {virtio-serial: the Mac app has taken no frame for 1 s; the line is full and guest connections wait|mac-line-probe: flood: [^\r\n]*[\r\n]|EXTINCTION:} {
+            set m $expect_out(0,string)
+            if {[string match "*EXTINCTION:*" $m]} {
+                lc_extinction_fail "kernel extinction while the line filled (round $r)"
+            } elseif {[string match "*flood: filling*" $m]} {
+                set filling 1
+            } elseif {[string match "*taken no frame*" $m]} {
+                set full 1
+            } else {
+                lc_fail "round $r: the flood probe said: [string trim $m]"
+            }
+            if {!($filling && $full)} { exp_continue }
+        }
+        timeout { lc_fail "round $r: the line did not fill (fillers in flight $filling, the driver's full line $full)" }
+        eof     { lc_fail "unexpected EOF while the line filled (round $r)" }
+    }
+    exec kill -KILL $::fake_pid
+    lc_step "round $r: the line is full and the app is killed (SIGKILL $::fake_pid)"
+    # The driver's two lines are one write after another; the probe's may fall between them.
+    set gone 0
+    set reset 0
+    set done 0
+    lc_within $lc_cmd_timeout {
+        -re {virtio-serial: the Mac app went away; every channel is closed|virtio-serial: [0-9]+ transmit buffer\(s\) were out when the Mac app went away|mac-line-probe: flood: [^\r\n]*[\r\n]|EXTINCTION:} {
+            set m $expect_out(0,string)
+            if {[string match "*EXTINCTION:*" $m]} {
+                lc_extinction_fail "kernel extinction as the app went (round $r)"
+            } elseif {[string match "*every channel is closed*" $m]} {
+                set gone 1
+            } elseif {[string match "*transmit buffer(s) were out*" $m]} {
+                set reset 1
+            } elseif {[string match "*flood: done, *" $m]} {
+                set done 1
+            } else {
+                lc_fail "round $r: the flood probe said: [string trim $m]"
+            }
+            if {!($gone && $done)} { exp_continue }
+        }
+        timeout { lc_fail "round $r: the app's end was not seen (driver $gone, probe $done)" }
+        eof     { lc_fail "unexpected EOF as the app went (round $r)" }
+    }
+    if {!$reset} {
+        lc_within 3 {
+            -re {virtio-serial: [0-9]+ transmit buffer\(s\) were out when the Mac app went away} { set reset 1 }
+            -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the app went (round $r)" }
+            timeout {}
+            eof     { lc_fail "unexpected EOF after the app went (round $r)" }
+        }
+    }
+    incr resets $reset
+    fake_start
+    lc_expect "virtio-serial: the Mac app is on the line" "round $r: the driver saw the new app"
+    fake_wait $mark {hello maxframe=16384} 15 "round $r: the driver's HELLO on the new line"
+}
+if {$resets != $rounds} {
+    lc_fail "$resets of $rounds rounds said the device was reset for the buffers out at the app's end"
+}
+set out [probe "mac-line-probe once after-the-kills" {^once: } "the tree after $rounds kills"]
+if {![string match "*once: every step as the tree says*" $out]} {
+    lc_fail "the tree after $rounds kills is not as 4.4 says: $out"
+}
+fake_wait $mark {chan [0-9]+ snarf set 15 bytes 'after-the-kills'} 10 "the write over the last line"
+fake_never $mark7 {line malformed} "every new line stayed well-formed"
+lc_pass "ls-mac-line: the app killed on a full line $rounds times, the device reset each time, and the line still moves"
 
 lc_quit

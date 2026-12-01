@@ -500,6 +500,16 @@ impl PciIrq {
         irq.select_virtio_vectors(common, queues)?;
         Ok(irq)
     }
+    /// Reset a device this endpoint already routes -- virtio's one way to take back
+    /// every buffer the device holds -- and select the same vectors again, since the
+    /// reset forgets them. The caller then starts ACKNOWLEDGE/DRIVER as after
+    /// for_virtio; the endpoint stays armed throughout.
+    pub fn reset_virtio_device(&self, pci: &PciDev, queues: &[u16]) -> Result<()> {
+        let (common, len) = pci.region(PciRegion::Common).ok_or(Error::InvalidArgument)?;
+        if len < 56 || common & 7 != 0 { return Err(Error::InvalidArgument); }
+        Self::reset_virtio(common)?;
+        self.select_virtio_vectors(common, queues)
+    }
     fn reset_virtio(common: u64) -> Result<()> {
         unsafe { mmio_write8(common + 20, 0); core::arch::asm!("dsb sy", options(nostack)); }
         let deadline = crate::time::monotonic_ns().saturating_add(10_000_000);

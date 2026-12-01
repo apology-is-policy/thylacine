@@ -55,10 +55,19 @@ from one source.
   that would wake every poll). When the app has taken no transmit buffer back for 1 s of a full
   line the driver says `virtio-serial: the Mac app has taken no frame for 1 s; the line is full
   and guest connections wait`, and `virtio-serial: the Mac app takes the line's frames again`
-  when it does. A line dropped while full (the app gone) says only that.
+  when buffers come back. Each drop of the line (the app gone, the port removed, a malformed
+  line) clears the watch. QEMU hands back the buffers it discards at a disconnect just before
+  it says the app went away, so the second line can come once before the departure's: it says
+  the buffers came back, not that the app took them.
 - **The app going away** (PORT_OPEN 0) closes every channel: each connection hangs up and its
-  mounts read EIO. Bytes the receive queue delivered before the event are dropped. The app's
-  return (PORT_OPEN 1) starts a fresh line with the driver's HELLO.
+  mounts read EIO. Bytes the receive queue delivered before the event are dropped. If a
+  transmit buffer is still out once the used ring is read, the driver resets the device and
+  starts it again (vote M56), saying `virtio-serial: N transmit buffer(s) were out when the Mac
+  app went away; the device is reset to take them back`. QEMU keeps the buffer a full line held
+  (`virtio_serial_close` detaches it and never hands it back), so without the reset each such
+  departure would cost the line one of its 16 buffers for good, and the 16th would leave it
+  dead with a stall line blaming a healthy app. A departure with every buffer back resets
+  nothing. The app's return (PORT_OPEN 1) starts a fresh line with the driver's HELLO.
 
 ## Mechanism
 
@@ -78,16 +87,27 @@ from one source.
   and whole frames toward the app. States: Down, Hello, Up, Reset (input discarded until the app
   goes). `step(readable, writable, ended, reading)` is the loop's choice for one connection's
   poll result: write when writable; read when connections are read and it is readable or ended;
-  park an ended one while they are not.
+  park an ended one while they are not. The loop body itself is the relay's too, so the order
+  the driver keeps is host-tested: `interest` (what a connection is polled for; none while it
+  is parked) and `serve` (one connection's turn: the app's bytes written, then its own read and
+  framed or its end read), over the `ConnIo` trait -- the handles' syscalls in the driver, a
+  fake that keeps srvconn's semantics in the tests. Parked connections leave at `take_hangups`,
+  when their handles close, so a handle number given to the next connection carries no mark.
 - `main.rs` (the device): one page per queue in the DMA pool, 16 entries; 16 control receive
   buffers, all offered at DRIVER_OK because the device drops a control message it has no buffer
   for; 16 x 4 KiB receive and transmit buffers for the line's port. Each transmit buffer holds
-  whole frames only, so a disconnect, which drops whole buffers, never leaves half a frame.
-  Every used-ring id and length is checked before it names a buffer.
+  whole frames only, so a disconnect, which drops whole buffers, never leaves half a frame. A
+  connection is read 4087 bytes at a time, one frame's payload, so each pass fills a buffer
+  with one whole frame. Every used-ring id and length is checked before it names a buffer.
+  `Device::start` takes a reset device to a running one (features, every queue, DRIVER_OK, the
+  control buffers); `Device::reset` resets it through `PciIrq::reset_virtio_device` (the
+  interrupt vectors chosen again, since a reset forgets them), zeroes every ring, and starts it;
+  the console's handshake then runs from DEVICE_READY again.
 
 ## Data structures
 
-`Relay { state, line, parser, conns: Key -> {chan, pending}, chans: chan -> Key, out: frames }`;
+`Relay { state, line, parser, conns: Key -> {chan, pending}, chans: chan -> Key, out: frames,
+parked }`;
 `Console { ports: [added, named, host], target }`; the driver's `Vq { q, va, notify, avail_idx,
 used_idx }` and busy maps for the control and line transmit slots.
 
@@ -112,8 +132,10 @@ thread could not ring costs at most the 1 s poll bound.
 A malformed frame from the app sends RESET, hangs up every connection, and discards input until
 the app goes away. A connection's end (a read of 0) or a failed read (other than EAGAIN) hangs
 it up. A failed write does not: a write fails once the guest's end is gone (EPIPE), and the read
-finds that end after the bytes the guest wrote before it. A port the device removes and adds again is not taken again until the driver binds again:
-its rings' indexes live on in the device.
+finds that end after the bytes the guest wrote before it. A port the device removes and adds
+again is not taken again until the driver binds again or resets the device: its rings' indexes
+live on in the device. A reset after which the device does not start again withdraws /srv/mac
+until the driver binds again.
 
 ## Performance
 
@@ -122,15 +144,20 @@ measured.
 
 ## Prosecution
 
-`macline` 13 host tests, `virtio-serial`'s pure half 26; 47 mutants of the three modules each
+`macline` 13 host tests, `virtio-serial`'s pure half 30; 47 mutants of the three modules each
 turn a test red (aux-gate resid/r6-mut.py, `R6-MUT DONE bad=0`). The four `step` and
 last-bytes tests (2026-12-01) are red under the rule they replaced -- an ended connection hung
-up at once, unread -- two of them failing. `tools/mac-app-fake.py`, the
+up at once, unread -- two of them failing. The four loop tests drive `interest`, `serve` and
+`take_hangups` as the driver's loop does (round R12's F2): a connection's last bytes go as DATA
+before its CLOSE, an ended one waits out of the poll set while the line is full and is read to
+its end after, a parked connection's handle number goes to the next unmarked, and a failed
+write hangs nothing up. Each is red under its mutant: the hang-up-first loop (three red),
+`take_hangups` that leaves the mark, a failed write that hangs up. `tools/mac-app-fake.py`, the
 app's end written from 4.4 rather than from `macline`, passes a scripted driver end (aux-gate
 resid/r6-fake-check.py, 45 checks). Its record names each walk's start, names and outcome in
 the app's words, and like the app it clunks a channel's fids at its end, recording such a
 snarf commit as `chan N hangup: snarf set ...` beside a clunk's `chan N snarf set ...`. The
-guest build checks. `ls-mac-line` covers six legs:
+guest build checks. `ls-mac-line` covers seven legs:
 - the line up;
 - the session's own mount, attached at login as the user `id` names;
 - a program's walk of the tree, with ownership checked against `id`, its snarf write set at its
@@ -139,13 +166,23 @@ guest build checks. `ls-mac-line` covers six legs:
   hup` puts 12 writes of 24 KiB in flight on one connection until the driver says the line is
   full -- the leg's own control, without which the close could race a reading driver -- then
   closes a written snarf file and its connection at once, and with the app continued the
-  write must be committed by its clunk, not by the hangup;
+  write must be committed by its clunk, not by the hangup -- judged once the channel's hangup
+  has recorded its count, past which no hangup line can come;
 - the app going away under a held connection and the session's mount;
-- a new app.
+- a new app;
+- the app killed on a full line 17 times (`mac-line-probe flood`; each round's control is the
+  driver's full line, so QEMU holds a buffer at the kill), a new app each round whose line must
+  come up with the driver's HELLO, every round's reset said, and the tree working after. A
+  driver that does not reset keeps one buffer more each round, and round 16's new line has
+  none for its HELLO.
 
 The hup leg's two waits, the probe's lines and the driver's in either order, are one regex
 alternation each (a scripted guest, 2026-12-01: either order in one read passes, a missing line
-or a probe error fails).
+or a probe error fails). The kill leg against a scripted guest that plays the driver, the probe
+and the fake's log (2026-12-01): a resetting driver passes with its reset line beside, between
+or after the probe's; a driver that does not reset fails at round 16's HELLO; one round with no
+reset said, and a line that never fills, each fail at their own check. Both new legs on a
+device, both ways, are owed with the next Mac lease (vote M54's fleet).
 
 It passes against a scripted guest that plays the driver's end, with the fake app as the app
 (aux-gate `scendry-mac`: 2 runs green, 11 faults red, each at its own check). In a guest under
@@ -210,6 +247,11 @@ guest refuses first. Not yet audited (round R5).
 
 - Ports are taken only below four; QEMU numbers a virtserialport from 1, and the Mac app's QEMU
   and `run-vm.sh`'s `THYLACINE_MAC_LINE` give it port 1 of two.
+- QEMU (11.1.3, and master as of 2026-12-01) detaches a throttled port's held transmit buffer at
+  a host close and never returns it; the driver's reset is the answer (vote M56). Per-queue
+  reset is no answer: QEMU offers it, but virtio-serial has no queue_reset hook, so a buffer a
+  fast reconnect took would outlive the reset. `in_order=on` would be worse: QEMU's in-order
+  flush stops at the detached buffer. No upstream report (vote M57).
 - `/srv/mac` is posted whether or not the app is on the line; an open with no app fails at once.
 
 ## Provenance

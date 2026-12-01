@@ -860,9 +860,10 @@ size[4] type[1] chan[4] data[size-9]      size counts the whole frame
   still goes as DATA first. While the line is full the driver reads no connection, and one
   that ended waits for the line to drain. A CLOSE from the app makes the driver hang up that
   connection, and the guest's mount reads EIO.
-- A channel's end -- a CLOSE from the driver, the line's end, or a stream that is not 9P --
-  clunks every fid its session still holds, and each clunk does what it would have done, as
-  Plan 9's lib9p destroys a connection's fids (vote M55).
+- A channel's end -- a CLOSE from the driver, the line's end, a stream that is not 9P, or the
+  app's queue toward the session passing its bound (16 MiB) -- clunks every fid its session
+  still holds, and each clunk does what it would have done, as Plan 9's lib9p destroys a
+  connection's fids (vote M55). The app records the count last (`chan N hangup: K fid(s)`).
 - One channel never stalls another. The driver keeps a bounded queue per channel toward its
   guest connection, and closes a channel whose queue passes its bound.
 
@@ -881,7 +882,14 @@ rules keep one connection's bytes out of the next.
       connection's reads and its close in order on its one main loop, so its bytes are
       pushed before the control event; the driver reads the data queue's used index after
       it reads the event;
-   3. drops its parser's state.
+   3. drops its parser's state;
+   4. if a transmit buffer is still out once the used ring is read, resets the device and
+      starts it again (vote M56). QEMU keeps the buffer a full line held at the disconnect:
+      `virtio_serial_close` detaches it and never hands it back, so without the reset each
+      such disconnect would cost the line one of its 16 buffers for good. A reset is virtio's
+      one way to take a buffer back; the console's handshake then runs again, and QEMU says
+      PORT_OPEN 1 if an app is already back. A disconnect with every buffer back resets
+      nothing.
 3. At PORT_OPEN 1, the driver sends HELLO before anything else.
 4. The app, on connecting, discards whole frames until the driver's HELLO arrives. It then
    sends its own HELLO, and sends nothing before that.

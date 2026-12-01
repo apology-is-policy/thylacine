@@ -55,7 +55,9 @@ user, and nothing else.
   holds, and the session then sends the app's CLOSE. A stream that is not 9P (a size below 7 or
   past msize) closes that channel alone. Every session's end (a peer CLOSE, the line's end, a
   queue past its bound, a stream that is not 9P) clunks the fids it still holds, lowest first,
-  and runs each clunk's effects, as Plan 9's lib9p destroys a connection's fids (vote M55).
+  and runs each clunk's effects, as Plan 9's lib9p destroys a connection's fids (vote M55). Its
+  record ends with the count of fids it clunked, said even for none (`chan N hangup: K fid(s)`):
+  past that line every effect of the hangup is recorded, so a reader can judge what it did not do.
 - **The session.** Tversion takes `9P2000.L` and an msize from 4096 to 1 MiB, and begins the
   session again. Tattach takes only the empty aname (else ENOENT) and an n_uname other than
   NONUNAME. Every file then reports that n_uname as its uid and gid.
@@ -106,8 +108,8 @@ user, and nothing else.
     (kernel/dev9p.c).
 - **The record** (`--line-log`): one line per event, in tools/mac-app-fake.py's words
   (`hello maxframe=N`, `chan N attach n_uname=U uname='' aname=''`,
-  `chan N snarf set N bytes '...'`, the session end's `chan N hangup: snarf set N bytes '...'`,
-  `close chan N` and so on). `ls-mac-line` reads the app's
+  `chan N snarf set N bytes '...'`, the session end's `chan N hangup: snarf set N bytes '...'`
+  and its last line `chan N hangup: K fid(s)`, `close chan N` and so on). `ls-mac-line` reads the app's
   record as it reads the fake's. Each walk is one line naming the node it began at, its names
   and its outcome: `chan N walk 'folders/work/d' ['secret.txt'] -> errno 40`, `-> 1 of 1`, or
   `walk no fid [] -> errno 9`. `ls-mac-folders` reads it to show a walk from a held directory
@@ -222,7 +224,7 @@ No ARCHITECTURE 28 invariant applies: this code runs on the Mac. Its rules are M
 
 ## Prosecution
 
-Host tests (`cargo test interop` in macrunner/app), 36 of them (2026-12-01):
+Host tests (`cargo test interop` in macrunner/app), 37 of them (2026-12-01):
 - errno translation, the share argument, the record's quoting, and the lock table;
 - the folder calls against real directories: a link inside or outside the share is a link and is
   never passed through, a share root that is a link is followed once, entries come without `.`
@@ -231,7 +233,11 @@ Host tests (`cargo test interop` in macrunner/app), 36 of them (2026-12-01):
   - the root and ownership;
   - snarf: the snapshot, O_RDWR, the set at the clunk, U+FFFD, EFBIG;
   - a session's end: every fid clunked, lowest first, an unclunked write set and recorded as the
-    hangup's, nothing left for a second end (red with `hangup` emptied, 2026-12-01);
+    hangup's, the count recorded last, nothing left for a second end but its count of none (red
+    with `hangup` emptied, and with the count line gone, 2026-12-01);
+  - a Tversion then the session's end: the write it dropped is not set, and the control one
+    step away (no Tversion) sets it (red with a Tversion that runs each clunk's effects, the
+    rule the open question would choose instead, 2026-12-01);
   - a folder read and written, with ENOTEMPTY in Linux's numbering and EISDIR;
   - a rename, and the fids that follow it;
   - a read-only share's EROFS;

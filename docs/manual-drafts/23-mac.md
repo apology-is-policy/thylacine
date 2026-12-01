@@ -138,6 +138,8 @@ A connection is made by opening `/srv/mac`. The kernel then attaches a 9P sessio
 
 If the Mac app stops taking the line's data while programs keep writing to `/mnt/mac`, the line fills and those programs wait. After a second of this the driver prints `virtio-serial: the Mac app has taken no frame for 1 s; the line is full and guest connections wait`, and `virtio-serial: the Mac app takes the line's frames again` when the Mac app goes on.
 
+If the Mac app quits or is stopped while the line is full, the driver also prints `virtio-serial: N transmit buffer(s) were out when the Mac app went away; the device is reset to take them back`. QEMU keeps one of the line's buffers when the app leaves a full line, and the driver resets the device to get it back, so the line works fully when the app connects again. Nothing needs doing.
+
 ### The session's mount
 
 Login starts every session program through `newns`, which opens `/srv/mac` as the session's user and mounts the result at `/mnt/mac` in the session's own namespace before it runs the program in its place. Only processes of that session see the mount. If `/srv/mac` does not exist, `newns` mounts nothing and prints nothing; if the connection fails, it prints one line and the session starts without the tree.

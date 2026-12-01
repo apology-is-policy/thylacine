@@ -737,15 +737,17 @@ impl Session {
 
     /// The channel hung up: every fid it still holds is clunked and each clunk's effects run, as
     /// Plan 9's lib9p destroys a connection's fids -- so a write to snarf the guest never clunked
-    /// sets it. Lowest fid first, so the order does not hang on the map's.
+    /// sets it. Lowest fid first, so the order does not hang on the map's. The record ends with
+    /// the count, even of none: past that line every effect of the hangup is recorded.
     pub fn hangup(&mut self) {
         let mut held: Vec<u32> = self.fids.keys().copied().collect();
         held.sort_unstable();
-        for fid in held {
+        for &fid in &held {
             if let Some(f) = self.fids.remove(&fid) {
                 self.clunked(fid, f, "hangup: ");
             }
         }
+        self.log(&format!("hangup: {} fid(s)", held.len()));
     }
 
     /// A fid's clunk: its locks go, and a write to snarf sets the pasteboard. `how` heads the

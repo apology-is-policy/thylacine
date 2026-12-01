@@ -51,7 +51,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 ## TooManyFilesInSystem (FT-2, 2026-11-30)
 
@@ -914,9 +914,13 @@ create a masked MSI-X endpoint, select config/queue vectors, verify readback,
 and reset/unwind before INTx fallback. `PCI_IRQ_MODE` accepts auto, intx or msix;
 forced MSI-X fails instead of silently falling back. `mode()` and `vector()`
 retain the kernel-reported selection, and drivers skip ISR reads in MSI-X mode.
-This helper runs before DMA setup; a subsequent driver reset would erase the
-selected vectors and is forbidden until rollback or shutdown. Full fallback
-fault-injection and the cross-controller matrix remain required.
+This helper runs before DMA setup; a bare driver reset afterwards would erase the
+selected vectors. `PciIrq::reset_virtio_device` is the one reset after
+initialization: the same bounded reset, then the same vectors selected and read
+back again, the endpoint armed throughout; the driver then starts the device as
+after `for_virtio`. virtio-serial uses it to take back a transmit buffer QEMU
+keeps (vote M56, [[sub-mac-line]]). Full fallback fault-injection and the
+cross-controller matrix remain required.
 
 ## Terminal interaction capacity error
 

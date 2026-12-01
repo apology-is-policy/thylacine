@@ -51,6 +51,9 @@ pub struct Relay {
     out: VecDeque<Vec<u8>>,
     out_bytes: usize,
     hangups: Vec<Key>,
+    /// Connections that ended while guest connections were not read: out of the poll set
+    /// until the line drains, then read to their end.
+    parked: Vec<Key>,
 }
 
 impl Relay {
@@ -67,6 +70,7 @@ impl Relay {
             out: VecDeque::new(),
             out_bytes: 0,
             hangups: Vec::new(),
+            parked: Vec::new(),
         }
     }
 
@@ -208,9 +212,53 @@ impl Relay {
         }
     }
 
-    /// The connections to hang up, each once.
+    /// The connections to hang up, each once. Their handles close now, so none stays parked:
+    /// a handle's number is given to the next connection accepted.
     pub fn take_hangups(&mut self) -> Vec<Key> {
-        core::mem::take(&mut self.hangups)
+        let gone = core::mem::take(&mut self.hangups);
+        self.parked.retain(|k| !gone.contains(k));
+        gone
+    }
+
+    /// What a guest connection is polled for, (POLLIN, POLLOUT), or None while it waits out of
+    /// the poll set.
+    pub fn interest(&self, key: Key, reading: bool) -> Option<(bool, bool)> {
+        if !reading && self.parked.contains(&key) {
+            return None;
+        }
+        Some((reading, self.conns.get(&key).is_some_and(|c| !c.pending.is_empty())))
+    }
+
+    /// One guest connection's turn after a poll, by `step`: the app's bytes written to it, then
+    /// its own read into `buf` and framed, or its end read. True when bytes were read, for the
+    /// caller to send.
+    pub fn serve<C: ConnIo>(&mut self, io: &mut C, key: Key, ev: Revents, reading: bool, buf: &mut [u8]) -> bool {
+        let s = step(ev.readable, ev.writable, ev.ended, reading);
+        if s.park && self.conns.contains_key(&key) && !self.parked.contains(&key) {
+            self.parked.push(key);
+        }
+        if s.write {
+            // A failed write hangs nothing up: it fails once the guest's end is gone (EPIPE),
+            // and what the guest wrote before that is still to be read; the read finds the end
+            // after it.
+            let n = {
+                let p = self.pending(key);
+                if p.is_empty() { 0 } else { io.write(key, p) }
+            };
+            self.wrote(key, n);
+        }
+        if s.read {
+            match io.read(key, buf) {
+                Got::Bytes(n) => {
+                    let n = n.min(buf.len());
+                    self.guest_data(key, &buf[..n]);
+                    return true;
+                }
+                Got::Wait => {}
+                Got::End => self.guest_hangup(key),
+            }
+        }
+        false
     }
 
     /// Bytes of frames queued toward the app.
@@ -249,6 +297,35 @@ impl Relay {
         self.out.clear();
         self.out_bytes = 0;
     }
+}
+
+/// A guest connection's poll result.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Revents {
+    /// POLLIN: bytes to read.
+    pub readable: bool,
+    /// POLLOUT: room to write.
+    pub writable: bool,
+    /// POLLHUP, POLLERR or POLLNVAL: the connection ended.
+    pub ended: bool,
+}
+
+/// What a read of a guest connection found.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Got {
+    Bytes(usize),
+    /// Nothing yet (EAGAIN).
+    Wait,
+    /// The connection's end, after every byte the guest wrote (a read of 0), or a failed read.
+    End,
+}
+
+/// The reads and writes of guest connections: the handles' syscalls in the driver, a fake in
+/// the host tests.
+pub trait ConnIo {
+    fn read(&mut self, key: Key, buf: &mut [u8]) -> Got;
+    /// Bytes written; 0 when none were (EAGAIN, or EPIPE once the guest's end is gone).
+    fn write(&mut self, key: Key, bytes: &[u8]) -> usize;
 }
 
 /// What the relay's loop does with one guest connection after a poll.
@@ -562,12 +639,13 @@ mod tests {
         assert_eq!(step(false, false, false, true), Step { write: false, read: false, park: false });
     }
 
+    /// The Relay's half only: told the bytes and then the end, it frames them in that order.
+    /// The loop's half is an_ended_connections_last_bytes_go_before_its_close_through_the_loop.
     #[test]
-    fn a_connections_last_bytes_go_as_data_before_its_close() {
+    fn the_relay_frames_a_connections_last_bytes_before_its_close() {
         let mut r = up();
         assert!(r.accept(7));
         frames(&mut r);
-        // The loop's order for an ended connection: its bytes, then the read of 0.
         r.guest_data(7, b"Tclunk");
         r.guest_hangup(7);
         assert_eq!(
@@ -575,5 +653,142 @@ mod tests {
             [(Kind::Data as u8, 1, b"Tclunk".to_vec()), (Kind::Close as u8, 1, Vec::new())]
         );
         assert_eq!(r.take_hangups(), [7]);
+    }
+
+    /// Guest connections as srvconn keeps them: what the guest wrote stays readable after its
+    /// end, a read returns it and then the end, and the end is reported whether polled for or not.
+    #[derive(Default)]
+    struct Guests {
+        conns: BTreeMap<Key, Guest>,
+    }
+
+    #[derive(Default)]
+    struct Guest {
+        bytes: VecDeque<u8>,
+        ended: bool,
+        /// Writes fail (the guest's end went between the poll and the write).
+        refuse: bool,
+        got: Vec<u8>,
+    }
+
+    impl ConnIo for Guests {
+        fn read(&mut self, key: Key, buf: &mut [u8]) -> Got {
+            let g = self.conns.get_mut(&key).expect("a polled connection");
+            if g.bytes.is_empty() {
+                return if g.ended { Got::End } else { Got::Wait };
+            }
+            let n = g.bytes.len().min(buf.len());
+            for (d, s) in buf.iter_mut().zip(g.bytes.drain(..n)) {
+                *d = s;
+            }
+            Got::Bytes(n)
+        }
+
+        fn write(&mut self, key: Key, bytes: &[u8]) -> usize {
+            let g = self.conns.get_mut(&key).expect("a polled connection");
+            if g.ended || g.refuse {
+                return 0;
+            }
+            g.got.extend_from_slice(bytes);
+            bytes.len()
+        }
+    }
+
+    impl Guests {
+        fn guest(&mut self, key: Key, bytes: &[u8], ended: bool) -> &mut Guest {
+            let g = self.conns.entry(key).or_default();
+            g.bytes.extend(bytes.iter().copied());
+            g.ended = ended;
+            g
+        }
+
+        /// One pass of the driver's loop over every connection: poll for what the relay asks,
+        /// serve each, hang up what it lets go. The connections hung up.
+        fn turn(&mut self, r: &mut Relay, reading: bool) -> Vec<Key> {
+            let keys: Vec<Key> = self.conns.keys().copied().collect();
+            let mut buf = [0u8; 4087];
+            for k in keys {
+                let Some((pollin, pollout)) = r.interest(k, reading) else { continue };
+                let g = &self.conns[&k];
+                let ev = Revents { readable: pollin && !g.bytes.is_empty(), writable: pollout && !g.ended, ended: g.ended };
+                r.serve(self, k, ev, reading, &mut buf);
+            }
+            let gone = r.take_hangups();
+            for k in &gone {
+                self.conns.remove(k);
+            }
+            gone
+        }
+    }
+
+    #[test]
+    fn an_ended_connections_last_bytes_go_before_its_close_through_the_loop() {
+        let mut r = up();
+        let mut g = Guests::default();
+        assert!(r.accept(7));
+        frames(&mut r);
+        // The snarf fid's Tclunk, sent without waiting, then the session's end, before a poll.
+        g.guest(7, b"Tclunk", true);
+        let mut gone = Vec::new();
+        for _ in 0..4 {
+            gone.extend(g.turn(&mut r, true));
+        }
+        assert_eq!(gone, [7]);
+        assert_eq!(
+            frames(&mut r),
+            [(Kind::Data as u8, 1, b"Tclunk".to_vec()), (Kind::Close as u8, 1, Vec::new())]
+        );
+    }
+
+    #[test]
+    fn an_ended_connection_waits_out_of_the_poll_set_while_the_line_is_full_then_is_read_to_its_end() {
+        let mut r = up();
+        let mut g = Guests::default();
+        assert!(r.accept(7));
+        frames(&mut r);
+        g.guest(7, b"last", true);
+        assert_eq!(g.turn(&mut r, false), [] as [Key; 0]);
+        assert_eq!(r.interest(7, false), None, "parked while the line is full");
+        assert_eq!(g.turn(&mut r, false), [] as [Key; 0]);
+        assert!(frames(&mut r).is_empty(), "nothing read while the line is full");
+        assert_eq!(r.interest(7, true), Some((true, false)), "polled again once the line drains");
+        assert_eq!(g.turn(&mut r, true), [] as [Key; 0]);
+        assert_eq!(g.turn(&mut r, true), [7]);
+        assert_eq!(
+            frames(&mut r),
+            [(Kind::Data as u8, 1, b"last".to_vec()), (Kind::Close as u8, 1, Vec::new())]
+        );
+    }
+
+    #[test]
+    fn a_parked_connection_hung_up_leaves_no_mark_on_the_next_connection_given_its_handle() {
+        let mut r = up();
+        let mut g = Guests::default();
+        assert!(r.accept(7));
+        frames(&mut r);
+        g.guest(7, b"", true);
+        g.turn(&mut r, false);
+        assert_eq!(r.interest(7, false), None);
+        // The app closes the channel: the connection is hung up while still parked.
+        assert_eq!(r.rx(&app(Kind::Close, 1, &[])), None);
+        assert_eq!(g.turn(&mut r, false), [7]);
+        // Its handle's number goes to the next connection, which is polled like any other.
+        assert!(r.accept(7));
+        assert_eq!(r.interest(7, false), Some((false, false)));
+    }
+
+    #[test]
+    fn a_failed_write_hangs_nothing_up_and_the_read_finds_the_end_after_the_guests_bytes() {
+        let mut r = up();
+        let mut g = Guests::default();
+        assert!(r.accept(7));
+        frames(&mut r);
+        assert_eq!(r.rx(&app(Kind::Data, 1, b"Rread")), None);
+        g.guest(7, b"Twrite", false).refuse = true;
+        assert_eq!(g.turn(&mut r, true), [] as [Key; 0], "the failed write hangs nothing up");
+        assert_eq!(frames(&mut r), [(Kind::Data as u8, 1, b"Twrite".to_vec())]);
+        g.conns.get_mut(&7).unwrap().ended = true;
+        assert_eq!(g.turn(&mut r, true), [7]);
+        assert_eq!(frames(&mut r), [(Kind::Close as u8, 1, Vec::new())]);
     }
 }

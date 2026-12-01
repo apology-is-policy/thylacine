@@ -384,16 +384,42 @@ fn a_hangup_clunks_every_fid_and_a_write_never_clunked_sets_snarf() {
         "each write set, lowest fid first"
     );
     let log = c.logged();
-    let (a, b) = (
+    let (a, b, n) = (
         log.find("chan 7 hangup: snarf set 7 bytes 'unsaved'"),
         log.find("chan 7 hangup: snarf set 4 bytes 'last'"),
+        log.find("chan 7 hangup: 4 fid(s)"),
     );
-    assert!(a.is_some() && b.is_some() && a < b, "{log}");
-    assert_eq!(log.matches("hangup:").count(), 2, "a read sets nothing: {log}");
+    assert!(a.is_some() && b.is_some() && n.is_some() && a < b && b < n, "{log}");
+    assert_eq!(log.matches("hangup: snarf set").count(), 2, "a read sets nothing: {log}");
     // Every fid went: the root too, and a second hangup has nothing to clunk.
     assert_eq!(c.call(P9_TWALK, B::default().u32(1).u32(6).u16(0)).errno(), Some(E_BADF));
     c.s.hangup();
-    assert_eq!(c.logged().matches("hangup:").count(), 2);
+    let log = c.logged();
+    assert_eq!(log.matches("hangup: snarf set").count(), 2, "{log}");
+    assert!(log.ends_with("chan 7 hangup: 0 fid(s)\n"), "{log}");
+}
+
+/// A Tversion begins the session again and drops a snarf write never clunked, so the hangup
+/// after it has none to set; the control, one step away, is the same session without it.
+#[test]
+fn a_snarf_write_dropped_by_a_version_is_not_set_at_the_hangup() {
+    for version in [false, true] {
+        let logs = Dir::new(if version { "version-hangup-log" } else { "no-version-hangup-log" });
+        let mut c = Client::new(vec![], "before", &logs);
+        c.walk(4, "snarf").ok(P9_RWALK);
+        c.open(4, 1 | 0o1000).ok(P9_RLOPEN);
+        c.call(P9_TWRITE, B::default().u32(4).u64(0).u32(5).bytes(b"after")).ok(P9_RWRITE);
+        if version {
+            c.call(P9_TVERSION, B::default().u32(65536).s(b"9P2000.L")).ok(P9_RVERSION);
+        }
+        c.s.hangup();
+        let log = c.logged();
+        let want = if version { "before" } else { "after" };
+        assert_eq!(String::from_utf8(c.pb.text()).unwrap(), want, "{log}");
+        assert_eq!(log.contains("snarf set"), !version, "{log}");
+        let held = if version { "chan 7 hangup: 0 fid(s)" } else { "chan 7 hangup: 2 fid(s)" };
+        assert!(log.contains(held), "{log}");
+    }
 }
 
 impl B {

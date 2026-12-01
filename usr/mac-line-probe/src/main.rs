@@ -22,6 +22,10 @@
 //                                behind it at once. The Tclunk is still in the connection when it
 //                                ends, and the Mac must get it as a clunk, before the channel's
 //                                CLOSE. Then wait for the writes
+//   mac-line-probe flood <signal>
+//                                open FILLERS files over one connection; once <signal> reads
+//                                `stopped`, put FILLERS writes in flight, more than the line
+//                                holds, and wait for them: they end when the app does
 //
 // Every result is one `mac-line-probe:` line on stdout; the status is 0 only when each step went
 // as the tree says.
@@ -51,8 +55,8 @@ const QTDIR: u8 = 0x80;
 /// How many times a signal file is read, 100 ms apart, before the probe gives up.
 const SIGNAL_READS: u32 = 200;
 /// `hup`'s writes in flight and the bytes of each: 288 KiB, past what the line holds while the app
-/// takes nothing (the driver's 16 transmit buffers and 64 KiB queued behind them, a buffer in
-/// QEMU, the socket's few KiB). Each is one Twrite at the tree's msize.
+/// takes nothing (the driver's 16 transmit buffers of one whole 4 KiB frame each, 64 KiB queued
+/// behind them, and the socket's few KiB). Each is one Twrite at the tree's msize.
 const FILLERS: usize = 12;
 const FILL: usize = 24 * 1024;
 const FILLER_STACK: u64 = 64 * 1024;
@@ -341,6 +345,28 @@ fn hup(signal: &[u8]) -> bool {
     if !wait(b"stopped") {
         return false;
     }
+    let spawned = spawn_fillers();
+    if spawned < FILLERS {
+        say(&alloc::format!("hup: {} of {} fillers started", spawned, FILLERS));
+        return false;
+    }
+    say("hup: filling");
+    if !wait(b"go") {
+        return false;
+    }
+    unsafe {
+        t_close(fd);
+        t_close(w);
+    }
+    say("hup: hung up");
+    let whole = join_fillers();
+    unsafe { t_close(f) };
+    say(&alloc::format!("hup: done, {} of {} filler writes whole", whole, FILLERS));
+    whole == FILLERS
+}
+
+/// Starts a filler on each of FILL_FD's files; how many started.
+fn spawn_fillers() -> usize {
     let mut spawned = 0;
     for i in 0..FILLERS {
         let stack = unsafe { t_burrow_attach(FILLER_STACK) };
@@ -355,19 +381,11 @@ fn hup(signal: &[u8]) -> bool {
         }
         spawned += 1;
     }
-    if spawned < FILLERS {
-        say(&alloc::format!("hup: {} of {} fillers started", spawned, FILLERS));
-        return false;
-    }
-    say("hup: filling");
-    if !wait(b"go") {
-        return false;
-    }
-    unsafe {
-        t_close(fd);
-        t_close(w);
-    }
-    say("hup: hung up");
+    spawned
+}
+
+/// Joins every filler and closes its file; how many writes went whole.
+fn join_fillers() -> usize {
     let mut whole = 0;
     for i in 0..FILLERS {
         let joined = thread::join_tid(&FILL_TID[i], FILLER_RUNNING, Some(Duration::from_secs(60)));
@@ -376,9 +394,47 @@ fn hup(signal: &[u8]) -> bool {
         }
         unsafe { t_close(FILL_FD[i].load(Ordering::Acquire)) };
     }
+    whole
+}
+
+/// Fills the line from one connection while the app takes nothing, for a leg that then ends the
+/// app: the fillers' writes go in flight once <signal> reads `stopped`, and end with the app.
+fn flood(signal: &[u8]) -> bool {
+    let f = match connect() {
+        Ok(f) => f,
+        Err(e) => {
+            say(&alloc::format!("flood: connect /srv/mac failed: {}", e));
+            return false;
+        }
+    };
+    for slot in &FILL_FD {
+        let h = open_at(f, b"snarf", T_OWRITE | T_OTRUNC);
+        if h < 0 {
+            say(&alloc::format!("flood: a filler's snarf did not open: {}", why(h)));
+            return false;
+        }
+        slot.store(h, Ordering::Release);
+    }
+    say("flood: ready");
+    if let Err((n, last)) = await_signal(signal, b"stopped") {
+        say(&alloc::format!(
+            "flood: no stopped in {} after {} read(s) (last: {})",
+            String::from_utf8_lossy(signal),
+            n,
+            last
+        ));
+        return false;
+    }
+    let spawned = spawn_fillers();
+    if spawned < FILLERS {
+        say(&alloc::format!("flood: {} of {} fillers started", spawned, FILLERS));
+        return false;
+    }
+    say("flood: filling");
+    let whole = join_fillers();
     unsafe { t_close(f) };
-    say(&alloc::format!("hup: done, {} of {} filler writes whole", whole, FILLERS));
-    whole == FILLERS
+    say(&alloc::format!("flood: done, {} of {} filler writes whole", whole, FILLERS));
+    true
 }
 
 fn beneath(dir: &[u8], name: &[u8], signal: &[u8]) -> bool {
@@ -454,8 +510,9 @@ pub extern "C" fn rs_main() -> i64 {
         }
         Some(b"beneath") if args.len() == 5 => beneath(args[2], args[3], args[4]),
         Some(b"hup") if args.len() == 3 => hup(args[2]),
+        Some(b"flood") if args.len() == 3 => flood(args[2]),
         _ => {
-            say("usage: mac-line-probe once <text> | hold <seconds> | beneath <dir> <name> <signal> | hup <signal>");
+            say("usage: mac-line-probe once <text> | hold <seconds> | beneath <dir> <name> <signal> | hup <signal> | flood <signal>");
             false
         }
     };

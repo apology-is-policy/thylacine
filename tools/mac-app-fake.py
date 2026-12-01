@@ -116,9 +116,12 @@ class Session:
 
     def hangup(self):
         """The channel hung up: every fid it holds is clunked, lowest first, and each clunk's
-        effects run (Plan 9's lib9p destroys a connection's fids), as the app does."""
-        for fid in sorted(self.fids):
+        effects run (Plan 9's lib9p destroys a connection's fids), as the app does. The record
+        ends with the count, even of none: past that line every effect is recorded."""
+        held = sorted(self.fids)
+        for fid in held:
             self.clunked(self.fids.pop(fid), "hangup: ")
+        self.log("chan %d hangup: %d fid(s)" % (self.chan, len(held)))
 
     def feed(self, data):
         """Bytes of the channel's stream in; the replies out."""
