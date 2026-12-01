@@ -659,7 +659,8 @@ exists, so the two files have the same states. The dead cfgs with two
 faults, `roster_dead_back` and its witness rerun next. Of the buggy
 reruns on round 2's file, 21 of 24 failed their named invariant; of the
 three capped before, `roster_ack_buggy` has now finished with no
-violation, which is what its header documents.
+violation, as the 10-specs results table records it (its case needs five
+devices).
 
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
