@@ -177,6 +177,28 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
   remaining cfgs. The Mac's Heavy spells tonight came from corona's Python
   job and system daemons, never TLC: the one-hour message at 23:30Z found
   "TLC runs: none".
+- **The last runs (01:30Z to 02:24Z, kora held):**
+  - The 4-device remove design is exhaustively green (181,401 states).
+  - The joint acknowledgement was refuted nowhere with one device per
+    change. Without it, the 4->3 remove (201,141) and remove-plus-add
+    (5.6M) are exhaustively green, and 4+1 is capped clean at depth 26.
+    It stays load-bearing for multi-device changes.
+  - Leaver-last is load-bearing even without it: the trace was read, and
+    it is a genuine wedge.
+  - Kora was released at 02:24Z; nothing of mine is left on it. Results:
+    aq-work `1ae73be`.
+- **Vote 164 (asked about 02:30Z, answered 05:38Z): all four recommended
+  options.**
+  1. The scan answers newest-first, with the "acknamed" poison and the
+     tie rule.
+  2. Removes commit like adds, the joint acknowledgement kept, one device
+     per roster change.
+  3. The pick prefers its own roster's group.
+  4. The plain open runs the scan check.
+
+  It supersedes vote 163's "removes keep today's order" and its Q3
+  wording. Next: the sync.c implementation, after a compaction (302k at
+  the vote).
 
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
