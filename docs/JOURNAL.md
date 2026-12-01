@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 11:24Z-12:20Z): a call by the name its expansion ends in; one regression and one cost of the close
+
+run24's first step, the e4 probe on the final checker (fin23 8eef2879), crashed at the shape corpus load: batch 2's
+E4h collided with an older E4h in s23/rv/zz_s27.py, and shapes23 asserts unique keys. The sweep at the end of run24
+would have crashed the same way. Renamed E4hb in both copies (s31's rvdup check: 0 duplicates over 341 keys).
+
+While that was fixed, a probe of body_call()'s object-like branch found that patch21f read only one level: in
+`#define W ; x W2`, `#define W2 + WITH`, `y = 2 W(volatile u32 *h, o, *h)` C calls WITH after the `+`, but
+body_call() asked what precedes W2 in W's body (a word). Green on fin23 and on the round 19 checker, clang red
+(S29-14); the same root through an alias false-reds `W(u32 *g) { .. }` with `#define W W2`, `#define W2 static int
+fn` (S29-15). fin23 was superseded, so run24 was stopped at 11:29Z, just as its battery started (tree8 and legdiff
+had finished on fin23).
+
+Following the chain was not enough. Mapping the family -- every place that takes the word before a group as the
+called name -- found a body ending in a call (`#define W ; x + ID(WITH)`) or a paste, `ID(WITH)(..)` written out
+(S29-16, older masks; S29-17 a paste false red), and a regression of the round 20 close: `#define LP ID(SLOOP)`,
+`LP(i) WITH(..)` was red on the round 19 checker (its old `)` rule took any name's group for a head) and green on
+fin23 (S29-18: head_opens() gave up on a body ending in a `)`). HA11/OW27 (an empty macro between a name and its
+`(`) were invalid C: clang could not parse them, because C never calls across it -- so that ending needs nothing.
+
+The fix is one resolver, yields(): each name an expansion may end in and where it puts it, as C rescans. It
+follows object-like bodies and function-like calls (a parameter is its argument, prescanned with the macro still
+enabled, then classified in the rescan with it painted -- two sets, seen and painted), computes pastes of single
+tokens, and hands each candidate to a leaf: macro_call_at()'s call test or head_opens()' head test. decl_type()
+became a continuation (untyped()) so no leaf reads the expansion text.
+
+Cost was the wrong turn worth recording. Chains of macros with two #ifdef definitions showed fin23 itself
+exponential in head contexts (XH16 1.66 s, XF16 2.55 s; the round 19 checker 0.18/0.36 s): a cost the close opened
+(S29-19). My first yields() draft added the call context's twin (XG16 20.0 s against fin23's 0.17). The fix uses
+monotonicity: every answer is monotone in the two continuations, so a body with several definitions is evaluated
+once at both values of each, memoized; and a call's arguments are rebased into a text of their own, so two calls
+with the same arguments are literally the same computation and the memo key is exact. All chains now 0.2-0.5 s.
+A three-way differential (fin23, the patch, the patch with memos off) over 1689 shapes checks the memo.
+
+Mutants: muts_r26.py, 41 arms. Pre-checking each on its intended killer found seven alive where the killer stood
+at a statement start -- where the fail-safe "where W stands" answers yes anyway -- so the killers were rebuilt after
+an operand (`y = 2 ID(; ID(WITH))(..)`); all seven then died. Still open: S29-20, a paste whose first operand is an
+argument of several tokens (C pastes its last token; the text leg misses, clang fails closed). Candidate checker
+cmf_r24a.py 7fb22dc4 (not committed; a rebuild with 16 more cases is owed).
+
 ## 2026-12-01 (corona, 10:35Z-11:20Z): the battery's survivors open a second self-audit pass; one older root fixed
 
 run23's battery on the self-audited close (fin22 655ab495) left four of the 53 new mutants alive. Each needed a
