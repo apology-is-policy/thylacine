@@ -389,6 +389,53 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
   Switched to `curl --retry-all-errors` (`8a21c60`).
 - Because round 2's P1 sat in the same area as round 1's, and its fix
   changes the claim's write order, round 3 reviews `314f269..8a21c60`.
+- **Review round 3 (Opus 5.5 xhigh): 0 P0, 1 P1, 0 P2, 4 P3.** This was
+  the fourth P1 in a row from one family: a member that holds no
+  uberblock, which no scan can place.
+  - F1 [P1]: a blank member whose reads failed at the reopen got
+    STM_EIO from its scan. The pick counted that as an unknown vote, not
+    as a blank, so the claim did not need it and the session went
+    writable without it. The reviewer's probe added a crash
+    mid-reservation and brought the device back blank. With every device
+    readable, the scan, the plain open and the read-only open all
+    answered -5.
+  - The fix (`c963fb2`): while the newest uberblock is the first (auth
+    gen 1), the claim also needs every member the scan could not read
+    (`out_unread`). My first version took every refusal as unreadable,
+    which broke `a_device_smaller_than_recorded_is_not_regrown`: that
+    device's scan answers STM_ERANGE yet reads its uberblocks. It is
+    narrowed to STM_EIO. The cost: a pool never committed past its
+    creation, with a device the open cannot read, refuses a writable
+    open until the device is back. A read-only open mounts, and mode 3
+    of the test pins that.
+  - F2: a read-only added device took the reservation, failed the final
+    STM_EROFS and wedged the handle. The pre-check now refuses it STM_EIO.
+  - F3: two round 2 rules (a read-only leaver, the read-only open
+    dropping a FAULTED blank) stayed green with their mutants. A
+    three-device test can never tip the leaver's count, so the leaver
+    test uses four devices.
+  - F4: the fresh-retry wedge fires whenever the failed attempt flushed a
+    dataset engine. The abort frees the flushed nodes, gen 1 cannot
+    reuse them, and the retry writes them at new paddrs (main_root 184
+    -> 208). So "the caller changed anything" was the wrong trigger. With
+    no device holding the final, the reopen answers STM_ENOENT, not
+    STM_EQUORUM.
+  - F5: my stated reason for writing need slots first was false with two
+    blanks: a refused claim can land on a device the scan then places.
+    The conclusion still holds, because each such device turns an
+    unknown vote into one at auth + 1, and vote 153 counts the two alike.
+  - Tests in `fca1646`, docs in `0e2b1e8`; test_sync_multi 105. I ran
+    six mutants (unread rule off, unread rule at every gen, read-only add
+    off, read-only leaver off, read-only drop off, fresh wedge off). Each
+    turns its named test red on the intended leg.
+- **CI `ci/aq-3` (run 46615282177):** every TLC job passes, so the curl
+  retries hold. The five sanitizer jobs fail the same tests as base
+  46364905495, and their ASan leak summaries match byte for byte.
+- Round 4 reviews `8a21c60..0e2b1e8`, and its brief asks for any
+  remaining path into this family. If it finds a fifth P1 there, I stop
+  patching and put the structural option to the operator as vote 165:
+  give every device an identity the scan can place at create, which is
+  a format change.
 
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
