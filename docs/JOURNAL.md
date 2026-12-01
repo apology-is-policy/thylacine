@@ -22,6 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 06:16Z-08:00Z): the battery's alarms, a reviewer's equivalence refuted, the round 19 close lands
+
+The battery on 21ea2b07 (r19-live/wit21/disc21_21ea.out) took 16983 s of wall time for 1757 s of CPU: the shared mac's load
+average stood at 8-15, and the eee045ae battery had taken 4842 s. 228 ran: 222 "killed" and 6 survived. Five of the kills
+(MB3, D1, D3, MB9, o3) were the 1200 s alarm, which measures wall time. On that host an alarm is not a kill, so I re-ran
+the five on the quieter host (disc21_only.out, 691 s): D1 failed a case and is a real kill; MB3, D3, MB9 and o3 pass every
+case and join the argued set the probe had already covered.
+
+One survivor was new. r22:e8b ("a use before the holder's definition counts") had been killed as e8, but patch20o's `(`
+rule filtered out the mention that killed it. E8g (a function of the holder's name called before its #define) kills it
+with the real checker exact. So the battery stands at 219 killed and 9 argued, each probed on the final code.
+
+The round 19 reviewer's 20 mutants ran next (disc21_rev.out). 17 still anchor; 14 died and B5, B6 and B11 survived, as on
+the reviewer's own run, where the report argued all three. I re-derived each with a shadow-function probe
+(s27/probe_eq5.py: the real and mutant function compared at every call over every case and shape). B11 never diverged
+there, 0 of 39889 calls, which is exactly why it survived. The argument "equivalent on valid C" was still wrong: a for
+header whose semicolons a macro brings (`for (volatile u32 *h = o REST) *h = 1;`, `#define REST ; h; h = 0`) is a mask on
+the mutant and right on the real (k31a.out). B11f3 and B11f5 are cases now and kill it. B5 diverges on three of P3-6's
+listed shapes and moves no verdict; its direction can only add reports, and two shapes built to make it turn red falsely
+stayed green. B6 diverges inside paste_text() and landing() undoes it, as the report said.
+
+The lesson repeats from 01:05Z: an equivalence argued from the corpus is not an equivalence. Twice today a mutant that
+nothing in 1300 cases and 300 shapes separates was separated by a shape built from the argument's own premise.
+
+Evidence on the final checker e0f798a8 (code r20_p 5d82ad49): st20_m 1391 cases, 320 through clang, RC 0; tree errs 0,
+[271, 73, 30]; text legs 0 lines differing. The sweep (s23/sweep23.out, 2380 s, 1502 shapes) found 47 text differences,
+every one in a round 19 or self-audit shape, and none in the older shapes. Its 36 F additions are each a listed item, a
+pinned moved report or no valid C (Z5, B1g, B2, PA1, PA1c; A7).
+
+The close landed as 645d50139 on corona/mmio-forms-leg (bundled; verify okay), with GATES.md, row 407 (its history
+corrected: it still said "where all agree", which S24-3 replaced) and the hwcap dossier. Round 20 is running on
+cb7b05087..645d50139, an Opus 5.5 holotype reviewer; my self-audit runs beside it.
+
+
+---
+
 ## 2026-12-01 (corona, 01:03Z-01:27Z): an argument for an equivalent mutant was wrong, and a moved report in my own use_sites()
 
 Before probing the argued survivors I checked the one argument that rested on a reading of C rather than a construction.
