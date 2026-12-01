@@ -433,6 +433,101 @@ Also on kora: `r166d`'s `roster_faults` hit its 1800 s cap beside my probe
 batch and must rerun alone at 3600 s; `roster_dead` with leveling was still
 running at 19 minutes, where it took 25 s before.
 
+### 18:04Z onward: round 1's fixes -- leveling, the dead open beside an evacuation, the session's own record of slots that left
+
+The fixed model's first check on kora (`r166v`, 8 workers, 1200 s cap)
+answered what it could: `roster_dead_nolevel_buggy` fails `ScanNotStuck`
+in 9 states (the reviewer's PR1c), `roster_dead_reach` violates
+`DeadNeverRemoved` (the removal is reachable), `roster_dead_uncounted_buggy`
+fails `MountKeepsPublished`, `roster_dead_ownx_buggy` fails `DeadNotStuck`.
+The three design cfgs, `roster_dead`, `roster_dead_swap` and `roster_dead5`,
+each ran out the 1200 s cap clean (5.8M, 5.5M and 5.8M distinct states,
+queues still growing). The faithful declaration (a crash loses it, a device
+may come back) grew `roster_dead` from 25 s to past 20 min. They rerun at a
+3 h cap in three parallel lanes (`r166w/x/y`, 8 workers and 4 GB each:
+kora has 15 GB, so four lanes at the script's old 8 GB would not fit;
+`iw/tlc-lane.sh` takes the heap), each lane then running the capped or
+owed reruns on the final spec: `rmadd` x2, `rm1`/`4p1` x4, `faults` x2,
+`swap`.
+
+The code, test first. The reviewer's five probes became four asserting
+tests, and a fifth for the leveling's control; each was run on the
+unfixed code and failed there as the probe had shown (the claim at 5 on
+device 0, every open after STM_EIO; 4 writes before STM_EROFS; STM_EBUSY
+after the claim, STM_EINVAL for an evacuating dead slot). Then:
+
+- Leveling (`roster.tla DeadLevels`): a dead open whose pick took a gen
+  above VQG writes that content, at its own gen, through
+  `write_ub_to_all_devices` before the claim. The shared bytes are the
+  canonical uberblock's verbatim, so every copy joins the content's group
+  (`sync_ub_shared_bytes_match`); short of a quorum the open answers
+  STM_EQUORUM with no claim written.
+- A device the dead open writes opened read-only now refuses STM_EROFS
+  before any write. Two exemptions, each with a leg that fails without
+  it: a declared slot handed a read-only blank, and a FAULTED slot with a
+  read-only device.
+- F2: two pool primitives, `stm_pool_declare_dead_locked` (any live state
+  -> FAULTED) and `stm_pool_remove_dead_locked` (FAULTED -> REMOVED beside
+  an evacuation, which counts as leaving), and the open's floor pre-check
+  counts it leaving too. R17 P2-2 refused the remove to keep the live
+  count honest; counting the evacuating slot as gone keeps it honest
+  without stranding the pool.
+
+The mutation sweep lied to me once. The first M2 (survivor check ignored)
+"survived": the mutant never compiled (`-Werror`, an unused variable), so
+the old binary ran. The script now marks a failed build. Worse: the
+script restored each file with `shutil.move`, which keeps the backup's
+old mtime, so make never rebuilt the restored file. The suite run after
+the sweep failed three tests, because the binaries still held mutants M2
+and M9. The sources were clean and the artifacts were not. Touching the
+files fixed it; the script now `utime`s every restore, and M8/M9 were
+rerun, since a stale object had contaminated their first run. The
+lesson is [[bug_sabotage_leaves_its_kernel_in_build]] again, one layer
+down.
+
+F7's race was wider than the reviewer's two rollbacks. The ghost check
+read the pool's slot state under `s->lock` alone, and that comment
+claimed REMOVED is written under both locks. True of REMOVED, but
+`stm_pool_fail_device` writes the same field under the pool lock alone,
+and pool.h's own contract says pointer readers need the pool read lock.
+So the session now keeps its own record (`s->left`), set in `sync_new`
+from the pool's REMOVED slots and under `s->lock` by every removal,
+finish and rollback (the rollbacks now hold `s->lock` too). Mutants on
+each setter: the drained remove's mark survived the suite, since a
+drained remove leaves no ghost, until a witness on
+`stm_sync_slot_left` was added. `stm_sync_slot_left` also serves F6:
+the fs's snapshot delete passes over a ghost paddr. The fs mounts one
+device, so no fs-level test can reach it yet; the commit says so.
+
+F4: M17's witness was easy (a disk carrying device 0's ring from four
+gens later, without an identity: counted, the scan's handle bound
+refused). M16 was not. Removing the pick's identity-versus-uberblock
+check alone, the test still refused STM_ECORRUPT: the plain open runs
+the scan (`PlainChecks`), whose own identity check refuses first. Each
+check backs the other, and the test fails only with both removed
+(measured: each alone survives, the pair is red). The comment says so.
+My first M16 mutant was wrong twice: it did not compile, and under
+`||` precedence `0 &&` disabled one comparison of four.
+
+F5 first read as liveness only: the code over-counts possibility only
+for contents of another roster, and a pick never accepts one. Then I
+saw the acceptance step: the true roster's pick can land on another
+roster's content and go unaccepted, and the scan may then answer an
+older roster. Whether that ever loses a commit is a model question, so
+`roster.tla` gained `ScanReadsAll` (FALSE = the code's count, `H \cap X`
+in `MayAck`) and nine `_cc` cfgs. `roster_1p1_cc` and `roster_2p1_cc`
+pass; the rest run when the lanes free.
+
+Committed as Stratum `6842d1e4` (leveling, F2) and `81ff0174` (F3 to F8, `s->left`, `ScanReadsAll`): test_sync_multi 124/124, test_pool 56/56, ctest 89/89. Review round 2 (Opus 5.5 xhigh, scope f1dae43b..81ff0174, focus the fixes) launched 2026-12-01T19:43:04Z.
+
+`test_send_recv` timed out at ctest's 60 s default in one gate run. It
+is not this arc: same-conditions interleaved timing put origin/main at
+61.9 s and 36.2 s and this branch at 35.1 s and 15.2 s, user+sys about
+10 s throughout. The wall time is fsync wait that tracks the mac's load
+(load average 27 falling to 12 across the runs), and the verdict was
+70/70 every time. Its ctest timeout is now 180 s, the measurement in the
+CMake comment.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
