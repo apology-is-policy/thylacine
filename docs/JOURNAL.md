@@ -22,6 +22,49 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 12:20Z-13:35Z): pastes of several tokens and of another macro's parameter; the memos change nothing
+
+Resumed after a self-compaction (HEAD f65f04724), with the memo differential diff3 running (fin23, the yields() code,
+the yields() code with its memos off; 1689 shapes, from 12:04:43Z).
+
+S29-20, open at the compaction: `#define MK(a) a ## TH`, `y = 2 MK(; WI)(volatile u32 *h, o, *h)`. C pastes only
+the argument's LAST token (`; WITH`), and that token stands where the argument puts it, after the `;`. paste_made()
+gave up on an argument of several tokens, and yields() then asked where the paste chain begins, after the `2`: green.
+I checked every PM shape with clang -E and -fsyntax-only before using it: each is valid C, and its expansion declares.
+
+Wrong turn: my first draft also joined the left operands' word to the argument's first token exactly (`re ## turn
+WITH` makes `return WITH`; a typedef's name made by `wx ## int fn`). Its two precision shapes, PM5 and PM7, came back
+red on every checker, F included. Two things explain that. First, F's output carries the text legs' lines too:
+rv8/h.py runs the whole checker. Second, both shapes sit inside the listed `void NAME(h)(u32 *g)` false positive,
+where own_params() cannot tell that a list after a macro's call is its function's own. So the exact join pinned
+nothing, and I dropped it for a fail-safe (True) past a paste that makes the replacement's first token. A smaller
+slip: PM5 and PM7 first ran without the file-scope `static volatile u32 *g` they hide, which made them vacuous. Asking
+why t24 was clean on a shape I expected red caught it.
+
+While writing that, I found a second gap. An operand whose argument is another macro's parameter pastes that
+parameter's argument, prescanned (`#define O(p) MK(p)`, `O(; WI)`), not the name `p`. That is S29-21, enqueued at
+12:35Z before the fix. It is green on fin24's code and on e0f798a8, and F fails closed. A '?' answer would not have
+done: '?' asks where the chain begins, which is still green. paste_operand() now follows another macro's parameter to
+its argument, through any number of levels, reading it as written where it holds no macro's name. It fails safe where
+a prescan may change the argument (PM14) and where another macro's parameter ends a replacement of several tokens
+(PM16).
+
+Fix: wit22/patch21h.py; L/build25.sh -> cmf_r25a.py bcf16c03 = fin25.py. Cases PM1 PM4 PM9 PM10 PM14 PM15 PM16 PM17
+PM6 PM8 [PTR] (gen21 120 T + 4 F). Mutants: muts_r27.py, 9 arms, plus r26:p1 and p5 re-anchored. All 11 die on their
+intended shapes (killchk27, 30.6 s). Over all 106 batch 2 and 3 shapes, fin24's code and t25 differ on exactly seven:
+the PM masks.
+
+Both are text-leg masks behind F's fail-closed ("a macro step F cannot read"), so the gate as a whole was red on each.
+Only the text leg alone was not.
+
+diff3 finished at 13:30:39Z (5160.8 s): 0 memo differences. The memos change no answer on any shape, which is the
+monotonicity argument they rest on, now measured across the corpus. 14 answers turned, all in the early zz_s29c copy
+and each a batch-3 target: OW19 OW19k OW20 OW22 OW22c OW23 HA10 HA12 OW28 OW28k HA13 went red (F red), and OW21 OW21b
+OW24 went clean (F clean). No other shape turned. zz_s29c was then re-copied in full and zz_s29d added (rvdup: 0
+duplicates over 377 keys). The cmf_r25a self-test passed: 1515 cases as predicted, 324 through clang, RC 0, 171 s.
+Costs stay flat on a loaded host (XH16 0.83 user s against fin23's 5.88; XF16 0.82 against 5.76). run25 (spy, tree8,
+legdiff, the battery with muts_r27 first, sweep27) started on fin25 at 13:35:14Z.
+
 ## 2026-12-01 (corona, 11:24Z-12:20Z): a call by the name its expansion ends in; one regression and one cost of the close
 
 run24's first step, the e4 probe on the final checker (fin23 8eef2879), crashed at the shape corpus load: batch 2's
