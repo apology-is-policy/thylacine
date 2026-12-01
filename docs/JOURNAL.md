@@ -200,6 +200,40 @@ beside it at 6 workers, nice 10, 3 GB heap (call 0349).
   wording. Next: the sync.c implementation, after a compaction (302k at
   the vote).
 
+**Implementation, 05:45Z to 06:29Z (aq-work, branch `aq`, bundled).**
+- `e11e501`, the read side. The pick prefers its own roster's group.
+  The scan answers the newest accepted roster, with the acknamed poison,
+  the tie rule and the stale-handle bound. The plain open runs the scan
+  when it reads more than one device. It skips one device: the scan would
+  answer the pick, and a one-slot pool reads its device more leniently
+  than the scan can. One test expectation changed by the vote: an add
+  whose final reached no device now answers the add's reservation at
+  gen 2.
+- `32c0f51`, the write side. A commit changing the live slots by one
+  device writes in roster.tla's order. The reservation carries the old
+  roster to the old devices, the leaver included. The final goes to the
+  added device first, or to the staying devices and then the leaver,
+  with the joint acknowledgement. Two devices at once: STM_EBUSY, nothing
+  written. A failed change commit wedges. The leaver's bdev is taken
+  before the pool drops it.
+- **A failure that was mine, not a race.** The lock stress test failed
+  1 time in 40. I found the mechanism by reading the code: the test
+  removes a device and then adds one while a thread commits. When no
+  commit landed in between, the new one-device rule refused the
+  two-device change. Fixed with a commit after each change: 0 in 40.
+- `38cc0e5`, the tests. Five scan tests had zeroed slots into states
+  the new order cannot reach. I rebuilt them with a write-fault observer
+  per device and gen, so the code's own order builds each state. Every
+  expected answer was derived by hand first and matched. New tests:
+  - the one-device change;
+  - (as) with five devices: answers at 9, where "ack" alone refused;
+  - (aq) probe C: the pool opens;
+  - the largest_buggy trace on real devices.
+  No reachable runtime tie was found (the poison refuses first), so
+  roster_strict_tie_buggy.cfg stays the tie rule's only witness.
+  test_sync_multi 92/92, test_sync 50, test_pool 55, test_9p_pool 20,
+  test_scrub 53. Mutation runs, one per rule, come next.
+
 ## 2026-11-25 03:02Z to 11:34Z: Stratum OPEN-BUGS (s), (t), (u), (v), landed (`464e99c`)
 
 Private worktree `stratum-private/stuv-work`, branch `stuv` off main
