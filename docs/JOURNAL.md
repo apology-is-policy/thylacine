@@ -278,6 +278,55 @@ the evacuated copies are referenced by nothing. That is a design fork for
 vote 167, to ask once kora is released. Roster batch 3 (r166, 32 cfgs) is
 running on kora from 15:00:35Z.
 
+### 15:12Z onward: the declare-dead open, two more model findings, OPEN-BUGS (bg)
+
+Writing (ap)'s dead open into `roster.tla` turned up a gap before any code
+existed. A declare-dead remove that crashes with its final on one survivor
+leaves the pool stuck for good. The old roster's pick reads that final as
+possibly acknowledged, counting the dead device's vote, but the final's own
+roster no longer holds that device, so no pick carries its own roster. The fix
+stays inside vote 166's words ("could have been acknowledged"): count a
+content's possibility in the roster it carries (OwnRoster). `r166`, which was
+checking the spec before this, was stopped as superseded. On `r166d` (kora,
+15:19Z), `roster_dead_ownx_buggy` (OwnRoster off) fails the new
+`DeadNotStuck` in exactly the derived 13 states, and `roster_dead_reach`
+shows a dead device's remove commits.
+
+The second finding came from the design configs themselves. `roster_dead`
+and `roster_dead_swap` failed `DeadNotStuck` at depth 14: after the dead
+open, the session removed a LIVE device, and the new roster still held the
+dead one, so its final could never be read by its own quorum. Fix, within
+vote 163 Q1's "RW after": while a dead device is in the roster, the session
+removes dead devices and nothing else (DeadPending). In code,
+`stm_sync_open_dead` does the removals before it returns.
+
+`roster_dead_uncounted_buggy` failed `DeadNotStuck` at depth 8 instead of the
+rollback its header promised. Its claim lands beside a reservation the dead
+vote could have acknowledged, which is a real failure of the uncounted rule,
+just a different one. The cfg is narrowed to `MountKeepsPublished` for the
+rollback, rerunning. Spec commit `be187891`.
+
+Code `e6dd9d93` (branch `id`) holds four things:
+- `sync_group_may_ack` (OwnRoster) in both pick phases.
+- `stm_sync_open_dead`: FAULTED before the claim, a floor check before any
+  write, one removal commit per dead slot, the roots entry dropped.
+- (an)'s first half: a device that vanished while ONLINE made the pool
+  unopenable by anyone. The scan now presents the slot FAULTED, and the open
+  accepts a roster that differs only there.
+- OPEN-BUGS (bg), P1, pre-existing on main and probed: a removal below the
+  mirror width answered STM_OK, then every open STM_ECORRUPT. Each removal
+  path now keeps the mirror width.
+
+Seven tests are new or re-pinned. Eleven mutants each turn red. The first
+mirror-width probe was a scratch test, deleted after it confirmed the
+bricking (remove 0, commit 0, reopen -200). `test_sync_multi` passes 117/117
+and `ctest` 89/89.
+
+Open at this line: `roster_noident_buggy` and `roster_rm_code` no longer
+violate on `r166d`. Four attribution cfgs (`r166e`) will say whether vote
+166's pick or OwnRoster cured them. If OwnRoster masks a bug class, that is
+a finding to read before landing.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
