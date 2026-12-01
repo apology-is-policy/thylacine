@@ -22,6 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-12-01 (corona, 08:00Z-09:00Z): round 20 and my self-audit find the same regression; the round 20 close is built
+
+The self-audit beside round 20 (work/nov03-mm1/mfl-self-r21.txt) found one regression of the round 19 close
+first. The close's comma gate asks comma_end() only where in_macro_args() sees an enclosing macro call. A call
+whose `(` an expansion brings (`#define OPEN ONE(`, then `OPEN Q ({ u32 *h = 0, *g = 0; .. }), 0);`) has no `(`
+in the text, so the group landed nowhere: text green, F red on e0f798a8, red on cb7b05087's checker (S28-1,
+shape CG1). The same blindness is older in macro_arg_spans()' tail rejoin (S28-5, CG13). Beside it: use_sites()
+was exponential in a diamond of bodies even unused (DU16 87.49 s user against 7.21 s before the close; S28-2), an
+older routes cost (S28-3), an older false red for a function returning a struct defined in place (S28-4), and a
+moved report for a body's parameter or member named like the macro (S28-6). Each went to OPEN-BUGS first.
+
+The reviewer (Opus 5.5, MODEL start == end) returned 0 P0/P1/P2 and 5 P3. Two were mine, found independently:
+F1 (= S28-1, plus an opener in a header the text cannot see, and an older face after such a call's comma) and F4
+(= S28-2). Three were not. F2 and F3 are false reds the close introduced: `_Atomic(int) f(u32 *g)` read as a
+loop head before f (stmt_start()'s `)` rule, which my P3-1 fix handed to macro_call_at()), and a parameter after
+a body's top-level comma reddening every call of the macro. F5 is unpinned arms: operand_at()'s set cut to `=+`
+passes all 1391 cases. I re-ran that mutant's self-test (s28/st_mutop.out, RC 0).
+
+The gap is instructive. My self-audit checked stmt_start()'s colons and noted that every answer leans to True,
+"over-report only". That is true, and it was the wrong stopping point: an over-report on code the old checker
+read exactly is a regression, and I did not run the old checker on it. The reviewer did.
+
+One wrong turn. For F1 I first wrote both a forward scan (a `)` closing no `(` the text holds) and a backward
+scan for opener macros, meant to catch an opened call closed by another macro's `)`. Then the rule that kills it:
+C collects a macro call's arguments up to a literal `)`, expanding nothing, so the close is always the text's.
+The backward scan was dead in valid C and is gone.
+
+The close (L = work/nov03-mm1/r19-live, build21.sh): patch21a opened() in in_macro_args() and landing()'s comma
+branch; patch21b stmt_begins()/head_opens() (a group's `)` heads a statement only after a control keyword, a word
+the text cannot see, or a macro that ends where a statement may begin; a struct body's `}` begins none); patch21c
+COMMA_SPLIT (a body comma's parameter a call's only where the call stands in a body or a macro's argument);
+patch21d use_sites() memoized on (definition, the part of seen it may climb to) -- DU16 back to 7.35 s. Cases: 31
+T and 3 F, each fixed shape, the twelve operators, an arm for each new branch. Drafts self-tested 1421/323 and
+1429/323 RC 0. The checker fin21.py (3e852539) is in its evidence run (self-test, tree, legdiff, 28 new arms with
+every earlier battery, sweep) from 08:59Z. Not committed yet.
+
 ## 2026-12-01 (corona, 06:16Z-08:00Z): the battery's alarms, a reviewer's equivalence refuted, the round 19 close lands
 
 The battery on 21ea2b07 (r19-live/wit21/disc21_21ea.out) took 16983 s of wall time for 1757 s of CPU: the shared mac's load
