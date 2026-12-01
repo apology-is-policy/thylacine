@@ -855,8 +855,14 @@ size[4] type[1] chan[4] data[size-9]      size counts the whole frame
   larger than its peer's `maxframe`.
 - The driver chooses channel ids, never 0.
 - An id is free again only once each side has sent CLOSE for it. A guest hang-up makes the
-  driver send CLOSE. A CLOSE from the app makes the driver hang up that connection, and the
-  guest's mount reads EIO.
+  driver send CLOSE, after what the guest wrote before it: the driver reads a connection that
+  ended to its end, so a close's Tclunk, which the kernel sends without waiting for its reply,
+  still goes as DATA first. While the line is full the driver reads no connection, and one
+  that ended waits for the line to drain. A CLOSE from the app makes the driver hang up that
+  connection, and the guest's mount reads EIO.
+- A channel's end -- a CLOSE from the driver, the line's end, or a stream that is not 9P --
+  clunks every fid its session still holds, and each clunk does what it would have done, as
+  Plan 9's lib9p destroys a connection's fids (vote M55).
 - One channel never stalls another. The driver keeps a bounded queue per channel toward its
   guest connection, and closes a channel whose queue passes its bound.
 
@@ -901,7 +907,8 @@ for later trees. A file added later is not a format break; a name or format chan
     offsets continue that snapshot. A pasteboard with no text reads as empty.
   - A fid opened for writing (with or without O_TRUNC) collects what is written. Its clunk sets
     the pasteboard to those bytes, replacing what it held; with nothing written, that is empty.
-    Invalid UTF-8 becomes U+FFFD.
+    Invalid UTF-8 becomes U+FFFD. The channel's end clunks such a fid too, so a write the guest
+    never clunked sets the pasteboard; a Tversion discards it and sets nothing.
   - Opening O_RDWR answers EACCES.
   - Past 16 MiB, a write answers EFBIG, and so does a read of a larger pasteboard text.
   - Its stat shows size 0 and mode 0600.

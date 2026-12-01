@@ -11,7 +11,7 @@ locks: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-14
-updated: 2026-11-24
+updated: 2026-12-01
 ---
 ## Purpose
 
@@ -43,9 +43,19 @@ from one source.
   guest's root: `notes -> /home/michael/.profile` in a shared folder would have steered a guest
   program into the guest's own file. The mark grants nothing.
 - **A guest connection** taken while the line is up gets a channel (OPEN); its bytes go as DATA
-  no larger than either end allows; its hang-up sends CLOSE. A connection opened while no app is
-  on the line, or past 32 connections, is hung up at once, so the opener's attach fails (EIO)
-  without waiting for the kernel's 5 s handshake deadline.
+  no larger than either end allows; its hang-up sends CLOSE after the bytes it wrote first. A
+  torn-down srv connection keeps what was written to it readable (POLLIN with POLLHUP and
+  POLLERR), so the relay reads a connection that ended to its end -- a close's Tclunk, sent
+  without waiting for its reply, still reaches the app as a clunk -- and only a read of 0 hangs
+  it up. A connection opened while no app is on the line, or past 32 connections, is hung up at
+  once, so the opener's attach fails (EIO) without waiting for the kernel's 5 s handshake
+  deadline.
+- **A full line.** Past 64 KiB of frames queued behind the 16 transmit buffers no connection is
+  read; one that ends meanwhile leaves the poll set until the line drains (its end is a level
+  that would wake every poll). When the app has taken no transmit buffer back for 1 s of a full
+  line the driver says `virtio-serial: the Mac app has taken no frame for 1 s; the line is full
+  and guest connections wait`, and `virtio-serial: the Mac app takes the line's frames again`
+  when it does. A line dropped while full (the app gone) says only that.
 - **The app going away** (PORT_OPEN 0) closes every channel: each connection hangs up and its
   mounts read EIO. Bytes the receive queue delivered before the event are dropped. The app's
   return (PORT_OPEN 1) starts a fresh line with the driver's HELLO.
@@ -66,7 +76,9 @@ from one source.
   holds a `Line` and a `Parser`, a channel per connection, a bounded queue toward each
   connection (256 KiB; past it the channel closes, so one connection never stalls the others),
   and whole frames toward the app. States: Down, Hello, Up, Reset (input discarded until the app
-  goes).
+  goes). `step(readable, writable, ended, reading)` is the loop's choice for one connection's
+  poll result: write when writable; read when connections are read and it is readable or ended;
+  park an ended one while they are not.
 - `main.rs` (the device): one page per queue in the DMA pool, 16 entries; 16 control receive
   buffers, all offered at DRIVER_OK because the device drops a control message it has no buffer
   for; 16 x 4 KiB receive and transmit buffers for the line's port. Each transmit buffer holds
@@ -98,8 +110,9 @@ thread could not ring costs at most the 1 s poll bound.
 ## Error paths
 
 A malformed frame from the app sends RESET, hangs up every connection, and discards input until
-the app goes away. A failed connection read or write (other than EAGAIN) hangs that connection
-up. A port the device removes and adds again is not taken again until the driver binds again:
+the app goes away. A connection's end (a read of 0) or a failed read (other than EAGAIN) hangs
+it up. A failed write does not: a write fails once the guest's end is gone (EPIPE), and the read
+finds that end after the bytes the guest wrote before it. A port the device removes and adds again is not taken again until the driver binds again:
 its rings' indexes live on in the device.
 
 ## Performance
@@ -109,16 +122,30 @@ measured.
 
 ## Prosecution
 
-`macline` 13 host tests, `virtio-serial`'s pure half 22; 47 mutants of the three modules each
-turn a test red (aux-gate resid/r6-mut.py, `R6-MUT DONE bad=0`). `tools/mac-app-fake.py`, the
+`macline` 13 host tests, `virtio-serial`'s pure half 26; 47 mutants of the three modules each
+turn a test red (aux-gate resid/r6-mut.py, `R6-MUT DONE bad=0`). The four `step` and
+last-bytes tests (2026-12-01) are red under the rule they replaced -- an ended connection hung
+up at once, unread -- two of them failing. `tools/mac-app-fake.py`, the
 app's end written from 4.4 rather than from `macline`, passes a scripted driver end (aux-gate
 resid/r6-fake-check.py, 45 checks). Its record names each walk's start, names and outcome in
-the app's words. The guest build checks. `ls-mac-line` covers five legs:
+the app's words, and like the app it clunks a channel's fids at its end, recording such a
+snarf commit as `chan N hangup: snarf set ...` beside a clunk's `chan N snarf set ...`. The
+guest build checks. `ls-mac-line` covers six legs:
 - the line up;
 - the session's own mount, attached at login as the user `id` names;
-- a program's walk of the tree, with ownership checked against `id`;
+- a program's walk of the tree, with ownership checked against `id`, its snarf write set at its
+  clunk;
+- a connection that ends while the line is full: the app stopped (SIGSTOP), `mac-line-probe
+  hup` puts 12 writes of 24 KiB in flight on one connection until the driver says the line is
+  full -- the leg's own control, without which the close could race a reading driver -- then
+  closes a written snarf file and its connection at once, and with the app continued the
+  write must be committed by its clunk, not by the hangup;
 - the app going away under a held connection and the session's mount;
 - a new app.
+
+The hup leg's two waits, the probe's lines and the driver's in either order, are one regex
+alternation each (a scripted guest, 2026-12-01: either order in one read passes, a missing line
+or a probe error fails).
 
 It passes against a scripted guest that plays the driver's end, with the fake app as the app
 (aux-gate `scendry-mac`: 2 runs green, 11 faults red, each at its own check). In a guest under
@@ -150,7 +177,12 @@ ownership and modes. The swapped directory is met two ways. The cwd is a name (L
 beside it walks from the root again, meets the link, and the kernel resolves it beneath
 `/mnt/mac` (ENOENT). `mac-line-probe beneath <dir> <name> <signal>` holds the directory as an
 O_PATH handle (walked, never opened) until the file <signal> reads `go`, and says it was
-released before it opens the name through the handle. A console child's stdin is a closed
+released before it opens the name through the handle. Leg 9's rm -r is judged from the app's
+record by the property vote M21 names, not a count: every walk naming rmtree begins at work's
+handle, none falls after the first entry's, and both entries are walked from rmtree's handle (a
+walk by path re-walks rmtree before each entry). The count it replaced (one walk) went stale
+when rmtree began to list a directory by name from its parent (6b236e352, two walks); the
+property holds for both records, and a by-path record breaks it (2026-12-01, resid records). A console child's stdin is a closed
 pipe, so the release comes from the Mac's side, written after the swap. The walk starts at the
 app's old directory, the app refuses it (ELOOP), and the app's record names the directory the
 walk began at. Against a scripted guest

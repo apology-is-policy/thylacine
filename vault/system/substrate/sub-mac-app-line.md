@@ -21,7 +21,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-14
-updated: 2026-11-19
+updated: 2026-12-01
 ---
 ## Purpose
 
@@ -53,7 +53,9 @@ user, and nothing else.
   counted. A queue past 16 MiB closes its channel (the driver's rule for its own queues), so one
   channel never stalls another. A peer CLOSE ends the session once it has answered what it
   holds, and the session then sends the app's CLOSE. A stream that is not 9P (a size below 7 or
-  past msize) closes that channel alone.
+  past msize) closes that channel alone. Every session's end (a peer CLOSE, the line's end, a
+  queue past its bound, a stream that is not 9P) clunks the fids it still holds, lowest first,
+  and runs each clunk's effects, as Plan 9's lib9p destroys a connection's fids (vote M55).
 - **The session.** Tversion takes `9P2000.L` and an msize from 4096 to 1 MiB, and begins the
   session again. Tattach takes only the empty aname (else ENOENT) and an n_uname other than
   NONUNAME. Every file then reports that n_uname as its uid and gid.
@@ -65,7 +67,8 @@ user, and nothing else.
   - O_RDWR is EACCES.
   - Past 16 MiB, a write answers EFBIG, and so does a read of a larger text.
   - Its stat is mode 0100600, size 0.
-  - A Tversion or the channel's end discards an unclunked write and sets nothing.
+  - A Tversion discards an unclunked write and sets nothing. The session's end sets the
+    pasteboard from it, as its clunk would, recorded `chan N hangup: snarf set ...`.
 - **folders/** lists the shares sorted by name. Each is that host folder's tree:
   - Walks, opens, creates and every name operation resolve beneath the share's root, one name
     per openat, with O_NOFOLLOW_ANY. No host link is followed, and no `..` or `/` is ever sent
@@ -103,7 +106,8 @@ user, and nothing else.
     (kernel/dev9p.c).
 - **The record** (`--line-log`): one line per event, in tools/mac-app-fake.py's words
   (`hello maxframe=N`, `chan N attach n_uname=U uname='' aname=''`,
-  `chan N snarf set N bytes '...'`, `close chan N` and so on). `ls-mac-line` reads the app's
+  `chan N snarf set N bytes '...'`, the session end's `chan N hangup: snarf set N bytes '...'`,
+  `close chan N` and so on). `ls-mac-line` reads the app's
   record as it reads the fake's. Each walk is one line naming the node it began at, its names
   and its outcome: `chan N walk 'folders/work/d' ['secret.txt'] -> errno 40`, `-> 1 of 1`, or
   `walk no fid [] -> errno 9`. `ls-mac-folders` reads it to show a walk from a held directory
@@ -218,7 +222,7 @@ No ARCHITECTURE 28 invariant applies: this code runs on the Mac. Its rules are M
 
 ## Prosecution
 
-Host tests (`cargo test interop` in macrunner/app), 30 of them:
+Host tests (`cargo test interop` in macrunner/app), 36 of them (2026-12-01):
 - errno translation, the share argument, the record's quoting, and the lock table;
 - the folder calls against real directories: a link inside or outside the share is a link and is
   never passed through, a share root that is a link is followed once, entries come without `.`
@@ -226,6 +230,8 @@ Host tests (`cargo test interop` in macrunner/app), 30 of them:
 - the session, request by request, in the kernel's layouts:
   - the root and ownership;
   - snarf: the snapshot, O_RDWR, the set at the clunk, U+FFFD, EFBIG;
+  - a session's end: every fid clunked, lowest first, an unclunked write set and recorded as the
+    hangup's, nothing left for a second end (red with `hangup` emptied, 2026-12-01);
   - a folder read and written, with ENOTEMPTY in Linux's numbering and EISDIR;
   - a rename, and the fids that follow it;
   - a read-only share's EROFS;

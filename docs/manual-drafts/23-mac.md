@@ -25,7 +25,7 @@ cat /mnt/mac/snarf
 echo 'from the guest' > /mnt/mac/snarf
 ```
 
-The pasteboard is set when the file is closed, to everything written since it was opened, so opening the file for writing and closing it without writing anything empties the pasteboard. Text that is not valid UTF-8 is set with each invalid sequence replaced by U+FFFD. A read takes the pasteboard's text when it starts at the beginning of the file, and later reads of the same open file continue that text, even if the Mac's pasteboard changes meanwhile. The file cannot be opened for reading and writing at once; such an open fails with `permission denied`. Its size reads 0 and its mode `0600`.
+The pasteboard is set when the file is closed, to everything written since it was opened, so opening the file for writing and closing it without writing anything empties the pasteboard. If the session's connection ends before the file is closed, the pasteboard is set to what was written by then. Text that is not valid UTF-8 is set with each invalid sequence replaced by U+FFFD. A read takes the pasteboard's text when it starts at the beginning of the file, and later reads of the same open file continue that text, even if the Mac's pasteboard changes meanwhile. The file cannot be opened for reading and writing at once; such an open fails with `permission denied`. Its size reads 0 and its mode `0600`.
 
 Only plain text is carried. A pasteboard that holds no text, such as one holding only an image, reads as empty. Text larger than 16 MiB can be neither read nor written through `snarf`: the read, or the write that passes 16 MiB, fails with `file too large`.
 
@@ -135,6 +135,8 @@ If the Mac app quits or loses its connection, every open file and directory unde
 The Mac app runs QEMU with a virtio console device whose port is named `org.thylacine.mac`. In the guest, the `virtio-serial` driver binds that device and posts the service `/srv/mac`. Each guest connection to `/srv/mac` becomes one channel of the port's byte stream, and the driver relays the channel's bytes to the Mac app and back without reading them. The Mac app serves each channel as its own 9P2000.L session. The channel framing, `mac1`, is built from one source by both the driver and the app.
 
 A connection is made by opening `/srv/mac`. The kernel then attaches a 9P session with the opener's user id, and that id is the owner every file of the session reports. While the Mac app is not on the line, the driver refuses a connection at once, so the opener's attach fails with `I/O error` without waiting for the kernel's handshake deadline.
+
+If the Mac app stops taking the line's data while programs keep writing to `/mnt/mac`, the line fills and those programs wait. After a second of this the driver prints `virtio-serial: the Mac app has taken no frame for 1 s; the line is full and guest connections wait`, and `virtio-serial: the Mac app takes the line's frames again` when the Mac app goes on.
 
 ### The session's mount
 

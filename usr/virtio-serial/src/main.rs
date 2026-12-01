@@ -46,12 +46,12 @@ use libthyla_rs::io::Write;
 use libthyla_rs::time::monotonic_ns;
 use libthyla_rs::{
     t_burrow_attach, t_close, t_open, t_pipe, t_poll, t_read, t_set_nonblock, t_srv_accept, t_walk_create,
-    t_write, thread, virtio_rmb, TPollFd, T_OPATH, T_OREAD, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLOUT,
-    T_WALK_CREATE_DMSRVREMOTE, T_WALK_OPEN_FROM_ROOT,
+    t_write, thread, virtio_rmb, TPollFd, T_OPATH, T_OREAD, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL,
+    T_POLLOUT, T_WALK_CREATE_DMSRVREMOTE, T_WALK_OPEN_FROM_ROOT,
 };
 
 use virtio_serial::console::{self, Act, Console, Control};
-use virtio_serial::relay::{Key, Relay, State, MAX_CONNS};
+use virtio_serial::relay::{step, Key, Relay, State, MAX_CONNS};
 
 const VIRTIO_DEVICE_ID_CONSOLE: u32 = 3;
 
@@ -131,6 +131,8 @@ const READ_CHUNK: usize = 4096;
 const SETTLE_NS: u64 = 2_000_000_000;
 /// The relay's poll bound: a doorbell the IRQ thread could not ring costs this much.
 const BACKSTOP_MS: i32 = 1000;
+/// How long the app may take no frame from a full line before the driver says it stalled.
+const STALL_NS: u64 = 1_000_000_000;
 const IRQ_STACK: u64 = 32 * 1024;
 const E_AGAIN: i64 = 11;
 
@@ -254,6 +256,8 @@ struct Device {
     /// The doorbell of every queue set up, indexed by queue.
     queue_notify: [u64; QUEUES_MAX],
     tx_busy: [bool; QSIZE_USZ],
+    /// Transmit buffers the app has handed back, ever: the stall watch's clock.
+    tx_taken: u64,
     bad_used: u64,
 }
 
@@ -346,6 +350,7 @@ impl Device {
             taken: false,
             queue_notify: [0; QUEUES_MAX],
             tx_busy: [false; QSIZE_USZ],
+            tx_taken: 0,
             bad_used: 0,
         };
         dev.notify_mul = u64::from(dev._pci.notify_off_multiplier());
@@ -522,7 +527,10 @@ impl Device {
         for _ in 0..QSIZE {
             let Some((id, _)) = (unsafe { tx.used() }) else { break };
             match self.tx_busy.get_mut(id as usize) {
-                Some(b) if *b => *b = false,
+                Some(b) if *b => {
+                    *b = false;
+                    self.tx_taken = self.tx_taken.wrapping_add(1);
+                }
                 _ => self.bad_used += 1,
             }
         }
@@ -655,6 +663,8 @@ impl Driver for VirtioSerial {
             relay: Relay::new(MAXFRAME, FRAME_MAX),
             listener: -1,
             conns: Vec::new(),
+            parked: Vec::new(),
+            stall: None,
             bell: bell_r,
         };
         let ready = Console::ready();
@@ -670,7 +680,18 @@ struct LineDriver {
     /// The /srv/mac listener, or -1 while the port is not there.
     listener: i64,
     conns: Vec<Key>,
+    /// Connections that ended while guest connections were not read: their last bytes are
+    /// read once the line drains, and they stay out of the poll set until then.
+    parked: Vec<Key>,
+    stall: Option<Stall>,
     bell: i64,
+}
+
+/// A full line: since when, and the app's count of buffers taken back then.
+struct Stall {
+    since: u64,
+    taken: u64,
+    said: bool,
 }
 
 impl LineDriver {
@@ -704,7 +725,11 @@ impl LineDriver {
                 pollfds.push(TPollFd { fd: self.listener as i32, events: T_POLLIN, revents: 0 });
             }
             let reading = self.relay.out_bytes() < OUT_HIGH;
+            self.watch_stall(reading);
             for &k in &self.conns {
+                if !reading && self.parked.contains(&k) {
+                    continue;
+                }
                 let mut ev = 0;
                 if reading {
                     ev |= T_POLLIN;
@@ -732,19 +757,49 @@ impl LineDriver {
             }
             for i in at..pollfds.len() {
                 let (k, rev) = (pollfds[i].fd as Key, pollfds[i].revents);
-                if rev & (T_POLLHUP | T_POLLERR) != 0 {
-                    self.relay.guest_hangup(k);
-                    continue;
+                let s = step(
+                    rev & T_POLLIN != 0,
+                    rev & T_POLLOUT != 0,
+                    rev & (T_POLLHUP | T_POLLERR | T_POLLNVAL) != 0,
+                    reading,
+                );
+                if s.park && !self.parked.contains(&k) {
+                    self.parked.push(k);
                 }
-                if rev & T_POLLOUT != 0 {
+                if s.write {
                     self.write_guest(k);
                 }
-                if rev & T_POLLIN != 0 {
+                if s.read {
                     self.read_guest(k);
                 }
             }
             self.hang_up();
         }
+    }
+
+    /// Says when the app has taken no frame from a full line for STALL_NS (an app that stopped
+    /// reading its end), and when it takes them again.
+    fn watch_stall(&mut self, reading: bool) {
+        let taken = self.dev.tx_taken;
+        let took_again = match self.stall.as_mut() {
+            Some(s) if !reading && s.taken == taken => {
+                if !s.said && monotonic_ns().saturating_sub(s.since) >= STALL_NS {
+                    s.said = true;
+                    say!(
+                        "virtio-serial: the Mac app has taken no frame for {} s; the line is full and guest connections wait",
+                        STALL_NS / 1_000_000_000
+                    );
+                }
+                return;
+            }
+            // A line that drained with nothing taken was dropped, and the drop is said.
+            Some(s) => s.said && s.taken != taken,
+            None => false,
+        };
+        if took_again {
+            say!("virtio-serial: the Mac app takes the line's frames again");
+        }
+        self.stall = if reading { None } else { Some(Stall { since: monotonic_ns(), taken, said: false }) };
     }
 
     /// The device's news: control messages first (so bytes delivered before PORT_OPEN changed
@@ -852,10 +907,10 @@ impl LineDriver {
             }
             unsafe { t_write(k, p.as_ptr(), p.len()) }
         };
+        // A failed write hangs nothing up: it fails once the guest's end is gone (EPIPE), and what
+        // the guest wrote before that is still to be read; the read finds the end after it.
         if n > 0 {
             self.relay.wrote(k, n as usize);
-        } else if n != -E_AGAIN {
-            self.relay.guest_hangup(k);
         }
     }
 
@@ -866,6 +921,7 @@ impl LineDriver {
             return;
         }
         for k in gone {
+            self.parked.retain(|&p| p != k);
             if let Some(i) = self.conns.iter().position(|&c| c == k) {
                 self.conns.swap_remove(i);
                 let _ = unsafe { t_close(k) };

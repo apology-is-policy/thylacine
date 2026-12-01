@@ -13,6 +13,15 @@
 //                                link in <dir>'s place meanwhile, the app's own refusal answers
 //                                (ELOOP); a cwd is a name, re-walked from the root, and never
 //                                reaches it
+//   mac-line-probe hup <signal>  a connection ends while the line is full: write snarf over one
+//                                connection and open FILLERS files over another; once <signal>
+//                                reads `stopped` (the app no longer reads its end), put FILLERS
+//                                writes in flight, more than the line holds; once it reads `go`
+//                                (the driver said the line is full), close the snarf file, whose
+//                                Tclunk goes without waiting for its reply, and the connection
+//                                behind it at once. The Tclunk is still in the connection when it
+//                                ends, and the Mac must get it as a clunk, before the channel's
+//                                CLOSE. Then wait for the writes
 //
 // Every result is one `mac-line-probe:` line on stdout; the status is 0 only when each step went
 // as the tree says.
@@ -27,19 +36,33 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use core::time::Duration;
 
 use libthyla_rs::io::Write;
 use libthyla_rs::{
-    t_close, t_fstat, t_open, t_read, t_readdir, t_write, T_OPATH, T_ORDWR, T_OREAD, T_OTRUNC,
-    T_OWRITE, T_WALK_OPEN_FROM_ROOT,
+    t_burrow_attach, t_close, t_fstat, t_open, t_read, t_readdir, t_write, thread, T_OPATH, T_ORDWR,
+    T_OREAD, T_OTRUNC, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 
 const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
 const QTDIR: u8 = 0x80;
-/// How many times `beneath` reads its signal, 100 ms apart, before it gives up.
+/// How many times a signal file is read, 100 ms apart, before the probe gives up.
 const SIGNAL_READS: u32 = 200;
+/// `hup`'s writes in flight and the bytes of each: 288 KiB, past what the line holds while the app
+/// takes nothing (the driver's 16 transmit buffers and 64 KiB queued behind them, a buffer in
+/// QEMU, the socket's few KiB). Each is one Twrite at the tree's msize.
+const FILLERS: usize = 12;
+const FILL: usize = 24 * 1024;
+const FILLER_STACK: u64 = 64 * 1024;
+const FILLER_RUNNING: u32 = 0xF111;
+const HUP_TEXT: &[u8] = b"from-the-hup";
+
+static FILL_BUF: [u8; FILL] = [b'f'; FILL];
+static FILL_FD: [AtomicI64; FILLERS] = [const { AtomicI64::new(-1) }; FILLERS];
+static FILL_GOT: [AtomicI64; FILLERS] = [const { AtomicI64::new(0) }; FILLERS];
+static FILL_TID: [AtomicU32; FILLERS] = [const { AtomicU32::new(0) }; FILLERS];
 
 struct Out;
 impl mac_line_probe::Sink for Out {
@@ -233,22 +256,9 @@ fn hold(secs: u64) -> bool {
     true
 }
 
-fn beneath(dir: &[u8], name: &[u8], signal: &[u8]) -> bool {
-    let (dir_s, name_s) = (String::from_utf8_lossy(dir), String::from_utf8_lossy(name));
-    let signal_s = String::from_utf8_lossy(signal);
-    // A navigation handle: walked, never opened, so the server still walks from its fid.
-    let h = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, dir.as_ptr(), dir.len(), T_OPATH) };
-    if h < 0 {
-        say(&alloc::format!(
-            "beneath: {} did not open: {}",
-            dir_s,
-            why(h)
-        ));
-        return false;
-    }
-    say(&alloc::format!("beneath: holding {}", dir_s));
-    // A console session's child reads a closed pipe, not the console, so the release comes from
-    // the Mac's side: only <signal> reading `go` lets the walk start, and it is said first.
+/// Reads the file `signal` every 100 ms until it says `word`: the reads it took, or the reads and
+/// the last thing it said.
+fn await_signal(signal: &[u8], word: &[u8]) -> Result<u32, (u32, String)> {
     let mut reads = 0u32;
     loop {
         reads += 1;
@@ -266,23 +276,140 @@ fn beneath(dir: &[u8], name: &[u8], signal: &[u8]) -> bool {
             let got = read_all(fd);
             unsafe { t_close(fd) };
             match got {
-                Ok(b) if b.trim_ascii() == b"go" => break,
+                Ok(b) if b.trim_ascii() == word => return Ok(reads),
                 Ok(b) => alloc::format!("{:?}", String::from_utf8_lossy(&b)),
                 Err(e) => e,
             }
         };
         if reads == SIGNAL_READS {
+            return Err((reads, last));
+        }
+        let _ = libthyla_rs::time::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A filler thread: one write, its result kept for the joiner. It prints nothing.
+extern "C" fn filler(i: u64) {
+    let i = i as usize;
+    let _ = thread::set_tid_address(&FILL_TID[i]);
+    let fd = FILL_FD[i].load(Ordering::Acquire);
+    let n = unsafe { t_write(fd, FILL_BUF.as_ptr(), FILL) };
+    FILL_GOT[i].store(n, Ordering::Release);
+    thread::exit_self();
+}
+
+fn hup(signal: &[u8]) -> bool {
+    let signal_s = String::from_utf8_lossy(signal);
+    let (w, f) = match (connect(), connect()) {
+        (Ok(w), Ok(f)) => (w, f),
+        (w, f) => {
+            say(&alloc::format!(
+                "hup: connect /srv/mac failed: {}",
+                w.err().or(f.err()).unwrap_or_default()
+            ));
+            return false;
+        }
+    };
+    let fd = open_at(w, b"snarf", T_OWRITE | T_OTRUNC);
+    let n = if fd < 0 { fd } else { unsafe { t_write(fd, HUP_TEXT.as_ptr(), HUP_TEXT.len()) } };
+    if n != HUP_TEXT.len() as i64 {
+        say(&alloc::format!("hup: the write to snarf did not go whole: {}", why(n)));
+        return false;
+    }
+    for slot in &FILL_FD {
+        let h = open_at(f, b"snarf", T_OWRITE | T_OTRUNC);
+        if h < 0 {
+            say(&alloc::format!("hup: a filler's snarf did not open: {}", why(h)));
+            return false;
+        }
+        slot.store(h, Ordering::Release);
+    }
+    say("hup: ready");
+    let wait = |word: &[u8]| match await_signal(signal, word) {
+        Ok(_) => true,
+        Err((n, last)) => {
+            say(&alloc::format!(
+                "hup: no {} in {} after {} read(s) (last: {})",
+                String::from_utf8_lossy(word),
+                signal_s,
+                n,
+                last
+            ));
+            false
+        }
+    };
+    if !wait(b"stopped") {
+        return false;
+    }
+    let mut spawned = 0;
+    for i in 0..FILLERS {
+        let stack = unsafe { t_burrow_attach(FILLER_STACK) };
+        if stack < 0 {
+            break;
+        }
+        FILL_TID[i].store(FILLER_RUNNING, Ordering::SeqCst);
+        let sp = stack as u64 + FILLER_STACK;
+        if unsafe { thread::spawn_raw(filler as *const () as u64, sp, i as u64, 0) }.is_err() {
+            FILL_TID[i].store(0, Ordering::SeqCst);
+            break;
+        }
+        spawned += 1;
+    }
+    if spawned < FILLERS {
+        say(&alloc::format!("hup: {} of {} fillers started", spawned, FILLERS));
+        return false;
+    }
+    say("hup: filling");
+    if !wait(b"go") {
+        return false;
+    }
+    unsafe {
+        t_close(fd);
+        t_close(w);
+    }
+    say("hup: hung up");
+    let mut whole = 0;
+    for i in 0..FILLERS {
+        let joined = thread::join_tid(&FILL_TID[i], FILLER_RUNNING, Some(Duration::from_secs(60)));
+        if joined.is_ok() && FILL_GOT[i].load(Ordering::Acquire) == FILL as i64 {
+            whole += 1;
+        }
+        unsafe { t_close(FILL_FD[i].load(Ordering::Acquire)) };
+    }
+    unsafe { t_close(f) };
+    say(&alloc::format!("hup: done, {} of {} filler writes whole", whole, FILLERS));
+    whole == FILLERS
+}
+
+fn beneath(dir: &[u8], name: &[u8], signal: &[u8]) -> bool {
+    let (dir_s, name_s) = (String::from_utf8_lossy(dir), String::from_utf8_lossy(name));
+    let signal_s = String::from_utf8_lossy(signal);
+    // A navigation handle: walked, never opened, so the server still walks from its fid.
+    let h = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, dir.as_ptr(), dir.len(), T_OPATH) };
+    if h < 0 {
+        say(&alloc::format!(
+            "beneath: {} did not open: {}",
+            dir_s,
+            why(h)
+        ));
+        return false;
+    }
+    say(&alloc::format!("beneath: holding {}", dir_s));
+    // A console session's child reads a closed pipe, not the console, so the release comes from
+    // the Mac's side: only <signal> reading `go` lets the walk start, and it is said first.
+    let reads = match await_signal(signal, b"go") {
+        Ok(n) => n,
+        Err((n, last)) => {
             say(&alloc::format!(
                 "beneath: no go in {} after {} read(s) (last: {})",
                 signal_s,
-                reads,
+                n,
                 last
             ));
             unsafe { t_close(h) };
             return false;
         }
-        let _ = libthyla_rs::time::sleep(Duration::from_millis(100));
-    }
+    };
     say(&alloc::format!(
         "beneath: released by go in {} after {} read(s)",
         signal_s,
@@ -326,8 +453,9 @@ pub extern "C" fn rs_main() -> i64 {
             hold(n)
         }
         Some(b"beneath") if args.len() == 5 => beneath(args[2], args[3], args[4]),
+        Some(b"hup") if args.len() == 3 => hup(args[2]),
         _ => {
-            say("usage: mac-line-probe once <text> | hold <seconds> | beneath <dir> <name> <signal>");
+            say("usage: mac-line-probe once <text> | hold <seconds> | beneath <dir> <name> <signal> | hup <signal>");
             false
         }
     };

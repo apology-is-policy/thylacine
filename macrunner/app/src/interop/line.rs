@@ -227,7 +227,9 @@ fn session(
             break;
         }
     }
-    // The session's files and locks go before its CLOSE says it is gone.
+    // The session's fids are clunked, their effects run, and its files and locks go before its
+    // CLOSE says it is gone.
+    s.hangup();
     drop(s);
     ends.send_close(chan);
 }

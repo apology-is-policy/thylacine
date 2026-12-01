@@ -40,8 +40,9 @@
 #      does. No temporary name is left.
 #   9. rm -r removes a link in a tree, never what it names: work/rmtree holds a link to the
 #      directory work/keep, and the tree goes while work/keep and its file stay on the Mac; the
-#      app's record shows each entry opened from rmtree's own handle (vote M21). A
-#      plain rm of a link to a directory removes the link: a link is not a directory.
+#      app's record shows rmtree opened from work's handle (to remove it, and again to list it)
+#      and each entry opened from rmtree's own handle (vote M21). A plain rm of a link to a
+#      directory removes the link: a link is not a directory.
 #  10. What must not happen leaves everything as it was. work/sub/inner.txt and
 #      nested/inner.txt are one file: mv and cp refuse it as the same file (one host file has
 #      one identity whichever share reaches it), and it keeps its words. /srv/mac reads as a
@@ -479,16 +480,24 @@ lc_pass "ls-mac-folders: a move across devices copies, syncs, renames, then remo
 
 # ---- 9. rm -r removes a link in a tree, never what it names. work/rmtree holds `link -> ../keep`;
 # a removal that followed it would empty work/keep through it.
+set m9 [log_mark]
 lassign [tool_status rm "rm -r /mnt/mac/folders/work/rmtree" leg9 "rm -r of a tree holding a link to a directory"] st why
 if {$st != 0 || $why ne ""} {
     lc_fail "rm -r of a tree holding a link to a directory gave status $st, '$why'"
 }
 on_mac [expr {![file exists $::W/rmtree]}] "work/rmtree is gone"
 on_mac [expr {[read_file $::W/keep/kept.txt] eq "kept beside the tree\n"}] "work/keep/kept.txt, in the directory the link named, is still there"
-# Vote M21, from the app's record: rm opened work/rmtree once, from work's handle, and each entry
-# from rmtree's own; a walk by path comes down to rmtree again for each entry.
-set n [llength [lsearch -all -regexp [split [app_log] "\n"] {walk .*\['rmtree'\]}]]
-on_mac [expr {$n == 1}] "rm walked to rmtree once and to its entries from its handle (walks naming rmtree: $n)"
+# Vote M21, from the app's record: rm reached work/rmtree only by name from work's handle (to
+# remove it, and since 6b236e352 again to list it), and each of its two entries by name from
+# rmtree's own handle, so no walk names rmtree once the entries began. A walk by path names rmtree
+# again before each entry: with two entries one such walk falls after the first.
+set entry {walk 'folders/work/rmtree' \['(gone\.txt|link)'\] }
+set e0 [lsearch -regexp [lrange [split [app_log] "\n"] $m9 end] $entry]
+set named [llength [log_matches {walk '[^']*' \[[^]]*'rmtree'} $m9 end]]
+set fromwork [llength [log_matches {walk 'folders/work' \['rmtree'\] } $m9 end]]
+set after [expr {$e0 < 0 ? -1 : [llength [log_matches {walk '[^']*' \[[^]]*'rmtree'} [expr {$m9 + $e0}] end]]}]
+set entries [llength [log_matches $entry $m9 end]]
+on_mac [expr {$named >= 1 && $named == $fromwork && $after == 0 && $entries == 2}] "rm reached rmtree only from work's handle and its entries only from rmtree's (walks naming rmtree: $named, from work's handle $fromwork, after the first entry $after; entries from rmtree's handle: $entries)"
 lassign [tool_status rm "rm /mnt/mac/folders/work/dirlink" leg9b "rm of a link to a directory"] st why
 if {$st != 0 || $why ne ""} {
     lc_fail "rm of a link to a directory gave status $st, '$why' -- not the link removed"

@@ -731,16 +731,35 @@ impl Session {
 
     fn clunk(&mut self, tag: u16, fid: u32) -> Result<usize, u32> {
         let f = self.fids.remove(&fid).ok_or(E_BADF)?;
+        self.clunked(fid, f, "");
+        build_rclunk(&mut self.reply, tag).map_err(|_| E_IO)
+    }
+
+    /// The channel hung up: every fid it still holds is clunked and each clunk's effects run, as
+    /// Plan 9's lib9p destroys a connection's fids -- so a write to snarf the guest never clunked
+    /// sets it. Lowest fid first, so the order does not hang on the map's.
+    pub fn hangup(&mut self) {
+        let mut held: Vec<u32> = self.fids.keys().copied().collect();
+        held.sort_unstable();
+        for fid in held {
+            if let Some(f) = self.fids.remove(&fid) {
+                self.clunked(fid, f, "hangup: ");
+            }
+        }
+    }
+
+    /// A fid's clunk: its locks go, and a write to snarf sets the pasteboard. `how` heads the
+    /// record of a clunk the hangup made.
+    fn clunked(&mut self, fid: u32, f: Fid, how: &str) {
         self.shared.locks.release_fid(self.id, fid);
         if let Open::SnarfWrite { buf } = f.open {
             let text = String::from_utf8_lossy(&buf);
             let set = self.shared.pasteboard.set_text(&text);
-            self.log(&format!("snarf set {} bytes {}", text.len(), repr(&text)));
+            self.log(&format!("{how}snarf set {} bytes {}", text.len(), repr(&text)));
             if !set {
-                self.log("the pasteboard refused the text");
+                self.log(&format!("{how}the pasteboard refused the text"));
             }
         }
-        build_rclunk(&mut self.reply, tag).map_err(|_| E_IO)
     }
 
     // ------------------------------------------------------------------------------------------

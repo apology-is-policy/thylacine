@@ -107,6 +107,19 @@ class Session:
         self.uid = None
         self.fids = {}  # fid -> {"node", "mode" (None until opened), "snap", "wbuf"}
 
+    def clunked(self, f, how):
+        """A fid's clunk: a write to snarf sets it. `how` heads the record of the hangup's."""
+        if "wbuf" in f:
+            text = f["wbuf"].decode("utf-8", "replace").encode("utf-8")
+            self.state["snarf"] = text
+            self.log("chan %d %ssnarf set %d bytes %r" % (self.chan, how, len(text), text.decode("utf-8")))
+
+    def hangup(self):
+        """The channel hung up: every fid it holds is clunked, lowest first, and each clunk's
+        effects run (Plan 9's lib9p destroys a connection's fids), as the app does."""
+        for fid in sorted(self.fids):
+            self.clunked(self.fids.pop(fid), "hangup: ")
+
     def feed(self, data):
         """Bytes of the channel's stream in; the replies out."""
         self.buf += data
@@ -234,10 +247,7 @@ class Session:
             fid = r.u32()
             f = self.fid(fid)
             del self.fids[fid]
-            if "wbuf" in f:
-                text = f["wbuf"].decode("utf-8", "replace").encode("utf-8")
-                self.state["snarf"] = text
-                self.log("chan %d snarf set %d bytes %r" % (self.chan, len(text), text.decode("utf-8")))
+            self.clunked(f, "")
             return 121, b""
         if t == 24:  # Tgetattr fid request_mask
             fid, _mask = r.u32(), r.u64()
@@ -368,8 +378,16 @@ class Line:
                 raise Malformed("close %d" % chan)
             del self.chans[chan]
             if s != "sent":
+                s.hangup()
                 self.send(frame(CLOSE, chan))
             self.log("close chan %d" % chan)
+
+    def hangup(self):
+        """The line went: every channel hangs up."""
+        for chan in sorted(self.chans):
+            s = self.chans.pop(chan)
+            if s != "sent":
+                s.hangup()
 
 
 def main():
@@ -391,13 +409,15 @@ def main():
             time.sleep(0.2)
             continue
         log("connected")
+        line = Line(sock, log, state)
         try:
-            Line(sock, log, state).run()
+            line.run()
         except Malformed as e:
             log("line malformed: %s" % e)
         except OSError as e:
             log("line error: %s" % e)
         finally:
+            line.hangup()
             sock.close()
         if a.once:
             return 0

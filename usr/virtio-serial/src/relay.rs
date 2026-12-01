@@ -251,6 +251,35 @@ impl Relay {
     }
 }
 
+/// What the relay's loop does with one guest connection after a poll.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// Write the connection's pending bytes.
+    pub write: bool,
+    /// Read the connection: its bytes, or once they are gone its end (a read of 0, which
+    /// hangs it up).
+    pub read: bool,
+    /// Leave the connection out of the poll set while guest connections are not read.
+    pub park: bool,
+}
+
+/// The step for one connection's poll result: `readable` (POLLIN), `writable` (POLLOUT),
+/// `ended` (POLLHUP, POLLERR or POLLNVAL), and whether guest connections are read now (frames
+/// toward the app are below the mark).
+///
+/// An ended connection still holds what the guest wrote before its end -- a 9P client's last
+/// requests, such as the Tclunk a close sends without waiting -- and those bytes go before the
+/// channel's CLOSE, so the end is read to, never acted on at once. While guest connections are
+/// not read, an ended one waits out of the poll set: its end is a level, and would wake every
+/// poll until the line drains.
+pub fn step(readable: bool, writable: bool, ended: bool, reading: bool) -> Step {
+    Step {
+        write: writable,
+        read: reading && (readable || ended),
+        park: ended && !reading,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +533,47 @@ mod tests {
         let mut r = up();
         r.guest_data(42, b"no such connection");
         assert_eq!(frames(&mut r), []);
+    }
+
+    #[test]
+    fn an_ended_connection_with_bytes_left_is_read_not_hung_up() {
+        // A torn-down srv connection polls POLLIN|POLLHUP|POLLERR while its last bytes wait.
+        let s = step(true, false, true, true);
+        assert!(s.read, "its last bytes are read first");
+        assert!(!s.park);
+        // Once they are gone it polls POLLHUP|POLLERR alone: the read finds its end (0).
+        let s = step(false, false, true, true);
+        assert!(s.read, "the end is found by reading, after the bytes");
+        assert!(!s.park);
+    }
+
+    #[test]
+    fn an_ended_connection_waits_out_of_the_set_while_connections_are_not_read() {
+        // POLLIN is not asked for then, so the poll says only that it ended.
+        assert_eq!(step(false, false, true, false), Step { write: false, read: false, park: true });
+    }
+
+    #[test]
+    fn a_live_connection_is_read_when_readable_and_written_when_writable() {
+        assert_eq!(step(true, false, false, true), Step { write: false, read: true, park: false });
+        assert_eq!(step(false, true, false, true), Step { write: true, read: false, park: false });
+        assert_eq!(step(true, true, false, true), Step { write: true, read: true, park: false });
+        assert_eq!(step(false, true, false, false), Step { write: true, read: false, park: false });
+        assert_eq!(step(false, false, false, true), Step { write: false, read: false, park: false });
+    }
+
+    #[test]
+    fn a_connections_last_bytes_go_as_data_before_its_close() {
+        let mut r = up();
+        assert!(r.accept(7));
+        frames(&mut r);
+        // The loop's order for an ended connection: its bytes, then the read of 0.
+        r.guest_data(7, b"Tclunk");
+        r.guest_hangup(7);
+        assert_eq!(
+            frames(&mut r),
+            [(Kind::Data as u8, 1, b"Tclunk".to_vec()), (Kind::Close as u8, 1, Vec::new())]
+        );
+        assert_eq!(r.take_hangups(), [7]);
     }
 }

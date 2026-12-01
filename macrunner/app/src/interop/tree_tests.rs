@@ -357,6 +357,45 @@ fn snarf_reads_the_pasteboard_and_a_clunked_write_sets_it() {
     assert!(off as usize <= SNARF_MAX && off as usize + chunk.len() > SNARF_MAX);
 }
 
+#[test]
+fn a_hangup_clunks_every_fid_and_a_write_never_clunked_sets_snarf() {
+    let logs = Dir::new("hangup-log");
+    let mut c = Client::new(vec![], "hello from the mac", &logs);
+    for (fid, text) in [(4u32, &b"last"[..]), (3, &b"unsaved"[..])] {
+        c.walk(fid, "snarf").ok(P9_RWALK);
+        c.open(fid, 1 | 0o1000).ok(P9_RLOPEN);
+        c.call(
+            P9_TWRITE,
+            B::default().u32(fid).u64(0).u32(text.len() as u32).bytes(text),
+        )
+        .ok(P9_RWRITE);
+    }
+    c.walk(5, "snarf").ok(P9_RWALK);
+    c.open(5, 0).ok(P9_RLOPEN);
+    assert_eq!(
+        String::from_utf8(c.pb.text()).unwrap(),
+        "hello from the mac",
+        "nothing set before the hangup"
+    );
+    c.s.hangup();
+    assert_eq!(
+        String::from_utf8(c.pb.text()).unwrap(),
+        "last",
+        "each write set, lowest fid first"
+    );
+    let log = c.logged();
+    let (a, b) = (
+        log.find("chan 7 hangup: snarf set 7 bytes 'unsaved'"),
+        log.find("chan 7 hangup: snarf set 4 bytes 'last'"),
+    );
+    assert!(a.is_some() && b.is_some() && a < b, "{log}");
+    assert_eq!(log.matches("hangup:").count(), 2, "a read sets nothing: {log}");
+    // Every fid went: the root too, and a second hangup has nothing to clunk.
+    assert_eq!(c.call(P9_TWALK, B::default().u32(1).u32(6).u16(0)).errno(), Some(E_BADF));
+    c.s.hangup();
+    assert_eq!(c.logged().matches("hangup:").count(), 2);
+}
+
 impl B {
     fn bytes(mut self, v: &[u8]) -> B {
         self.0.extend_from_slice(v);

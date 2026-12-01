@@ -11,12 +11,20 @@
 #      `cat /mnt/mac/snarf` reads the fake's text and `stat` shows michael as its owner.
 #   3. A program uses the tree: `mac-line-probe once` as michael reads snarf (the fake's text),
 #      sees O_RDWR refused and folders/ an empty directory, and writes snarf (the fake logs the
-#      bytes). Ownership is checked against a THIRD source: the probe's stat and the fake's
-#      logged n_uname are both what `id` says michael is -- two sources alone would agree on a
-#      wrong principal too.
-#   4. The app goes away while a connection is held: the driver says every channel closed, the
+#      bytes at the write's clunk). Ownership is checked against a THIRD source: the probe's stat
+#      and the fake's logged n_uname are both what `id` says michael is -- two sources alone would
+#      agree on a wrong principal too.
+#   4. A connection ends while the line is full: the app is stopped (SIGSTOP), `mac-line-probe
+#      hup` puts more writes in flight than the line holds until the driver says the line is
+#      full, then closes a written snarf file and its connection at once, so the file's Tclunk
+#      (sent without waiting) is still in the connection when it ends. The app continues
+#      (SIGCONT), and must log that write's commit as a CLUNK, not as its hangup's: the driver
+#      read the connection's last bytes and sent them before the channel's CLOSE. The stall
+#      line is the leg's own control -- without it the close could race a reading driver and
+#      prove nothing.
+#   5. The app goes away while a connection is held: the driver says every channel closed, the
 #      held connection's reads fail, the session's mount fails, and a new connect fails at once.
-#   5. A new app connects: the driver sends HELLO again and a new connect works.
+#   6. A new app connects: the driver sends HELLO again and a new connect works.
 #
 # THYLACINE_MAC_APP=<the thylacine-mac binary> runs the app itself in the fake's place, its
 # pasteboard in memory (--snarf-memory) and its record (--line-log) in the fake's words.
@@ -49,7 +57,9 @@ proc fake_stop {} {
     lc_step "mac-app-fake stopped (pid $::fake_pid)"
 }
 exit -onexit {
+    # A stopped app (leg 4) takes the TERM only once it is continued.
     catch {exec kill $::fake_pid}
+    catch {exec kill -CONT $::fake_pid}
     catch {file delete -force $::mac_sock}
 }
 
@@ -168,11 +178,74 @@ if {$ouid != $me || $ogid != $me || $nuname != $me} {
     lc_fail "ownership: id says $me, the stat says $ouid:$ogid, the attach carried $nuname -- all three must agree"
 }
 lc_pass "ls-mac-line: the attach carried michael's principal ($me) and every file shows it as owner"
-fake_wait $mark {snarf set 14 bytes 'from-the-guest'} 10 "the guest's write reached the Mac"
+# `chan N snarf set` is a clunk's commit; a hangup's reads `chan N hangup: snarf set`.
+fake_wait $mark {chan [0-9]+ snarf set 14 bytes 'from-the-guest'} 10 "the guest's write reached the Mac, set at its clunk"
 fake_wait $mark {close chan [0-9]+} 10 "the probe's connection closed its channel"
 lc_pass "ls-mac-line: snarf read the Mac's text and a write set it; O_RDWR refused; folders/ empty"
 
-# ---- 4. the app goes away under a held connection.
+# ---- 4. a connection ends while the line is full.
+set mark [fake_count]
+lc_send "rm -f /tmp/hup.sig; mac-line-probe hup /tmp/hup.sig &"
+lc_expect "mac-line-probe: hup: ready" "one connection wrote snarf, another opened the fillers' files"
+exec kill -STOP $::fake_pid
+lc_step "the app stopped (SIGSTOP $::fake_pid): it takes nothing from the line"
+lc_send "echo stopped > /tmp/hup.sig"
+# The probe and the driver speak in either order here: one alternation (the leftmost line
+# wins), dispatched on the text.
+set filling 0
+set full 0
+lc_within $lc_cmd_timeout {
+    -re {virtio-serial: the Mac app has taken no frame for 1 s; the line is full and guest connections wait|mac-line-probe: hup: [^\r\n]*[\r\n]|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction while the line filled"
+        } elseif {[string match "*hup: filling*" $m]} {
+            set filling 1
+            lc_step "the fillers' writes are in flight"
+        } elseif {[string match "*taken no frame*" $m]} {
+            set full 1
+            lc_step "the driver says the line is full: guest connections are not read"
+        } else {
+            lc_fail "the hup probe said: [string trim $m]"
+        }
+        if {!($filling && $full)} { exp_continue }
+    }
+    timeout { lc_fail "the line did not fill (fillers in flight $filling, the driver's full line $full)" }
+    eof     { lc_fail "unexpected EOF while the line filled" }
+}
+lc_send "echo go > /tmp/hup.sig"
+lc_expect "mac-line-probe: hup: hung up" "the snarf file and its connection closed on the full line"
+exec kill -CONT $::fake_pid
+lc_step "the app continued (SIGCONT $::fake_pid)"
+set again 0
+set whole -1
+lc_within $lc_cmd_timeout {
+    -re {virtio-serial: the Mac app takes the line's frames again|mac-line-probe: hup: [^\r\n]*[\r\n]|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction while the line drained"
+        } elseif {[string match "*frames again*" $m]} {
+            set again 1
+            lc_step "the line drains"
+        } elseif {[regexp {hup: done, ([0-9]+) of ([0-9]+) filler writes whole} $m - whole fillers]} {
+            lc_step "the hup probe finished"
+        } else {
+            lc_fail "the hup probe said: [string trim $m]"
+        }
+        if {!($again && $whole >= 0)} { exp_continue }
+    }
+    timeout { lc_fail "the line did not drain (the driver's line $again, the probe's end $whole)" }
+    eof     { lc_fail "unexpected EOF while the line drained" }
+}
+if {$whole != $fillers} {
+    lc_fail "$whole of $fillers filler writes went whole after the app continued"
+}
+fake_wait $mark {chan [0-9]+ snarf set 12 bytes 'from-the-hup'} 15 \
+    "the Tclunk still in the connection when it ended reached the Mac as a clunk"
+fake_never $mark {hangup: snarf set 12 bytes 'from-the-hup'} "the write was not left to the channel's hangup"
+lc_pass "ls-mac-line: a connection that ended while the line was full still delivered its last request, before its CLOSE"
+
+# ---- 5. the app goes away under a held connection.
 lc_send "mac-line-probe hold 12 &"
 lc_expect "mac-line-probe: hold: connected" "a connection is held"
 lc_expect_re {mac-line-probe: hold [0-9]+: snarf read [0-9]+ bytes} "the held connection reads"
@@ -193,7 +266,7 @@ if {![string match "*connect /srv/mac failed*" $out]} {
 }
 lc_pass "ls-mac-line: with the app gone the held connection and the session's mount fail, and a new connect is refused"
 
-# ---- 5. a new app.
+# ---- 6. a new app.
 set mark [fake_count]
 fake_start
 lc_expect "virtio-serial: the Mac app is on the line" "the driver saw the new app"
@@ -203,7 +276,7 @@ set out [probe "mac-line-probe once second-line" {^once: } "the tree over the ne
 if {![string match "*once: every step as the tree says*" $out]} {
     lc_fail "the tree over the new line is not as 4.4 says: $out"
 }
-fake_wait $mark {snarf set 11 bytes 'second-line'} 10 "the write over the new line"
+fake_wait $mark {chan [0-9]+ snarf set 11 bytes 'second-line'} 10 "the write over the new line"
 fake_never $mark {line malformed} "the new line stayed well-formed"
 lc_pass "ls-mac-line: a new app gets a fresh line and the tree works again"
 
