@@ -166,6 +166,24 @@ live slots would let the scan accept a roster that the plain open
 then refuses (`sync_pool_is_ub_roster` compares slot for slot). That is
 the very divergence `ScanOpenRechecks` models. The two comparisons
 change together or not at all, so it stays with the (bh)/(bi) code land.
+
+**What the stricter checks turned up, and round 2.** `ci/ba-3`
+attributed every failure to its test. The thread check's first catch
+was in the full local suite: the stress test's five leaked devices. The
+first UBSan-stopped run named two undefined behaviours, an empty NULL
+plaintext handed to libsodium and a NULL readdir cache offset by zero.
+My commit fixing them said XChaCha20-SIV decrypt was unaffected. It
+was not. The next CI run died one line later, in decrypt's final
+memcpy into the caller's NULL buffer. macOS had passed it locally
+because Apple's headers do not mark memcpy's pointers nonnull, and
+glibc's do. With the stress test fixed, `test_sync_multi` also went
+green in asan: its old exit-time leak reports were those five devices.
+Round 2 of the review (0 P0, 0 P1, 1 P2, 4 P3) found the same decrypt
+hole, plus a decrypt that checked no buffer at all, and three runner
+refinements: a baseline that could be one thread high, a grace counted
+in naps that macOS stretched to 7.5 s, and no outside witness for the
+in-process path. All are fixed in `74c861f8`; two P3s are tracked. The
+review is closed. (ba) lands once `ci/ba-6` compares clean.
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
