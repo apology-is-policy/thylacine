@@ -22,6 +22,64 @@ needed the operator.
 
 
 ---
+## 2026-12-02 (corona, 09:13Z-10:56Z): run26's survivors disposed, a cost refuted, two more listed items
+
+Resumed from a self-compaction at 09:13Z, with chain27 (the views spy and the text legs' profiles) still running. It ended at
+10:05:11Z. spy_views27 on fin26 found no evicted view and no classify view whose answer the skips change, so r24:e4's argument
+holds. It found 18 plain-view diffs, all with the source's skips agreeing (the skips are load-bearing, as designed; round 20 had 6).
+
+**S29-32 (a cost) refuted.** run26's legdiff had fin26's text legs at 270.8 s, against fin25's 130.0 s at round 20. Profiled back
+to back (chain27), fin26 took 341.1 s and fin25 322.9 s, with 229.1M function calls against 209.1M: +5.6% wall, +9.6% calls,
+the close's new work. legdiff21 again (s33/leg27.sh, 10:11:31Z): fin26 127.3 s, then fin25 93.6 s. The same deterministic work
+(0 lines differ in every run) took 229.0 s of user CPU in run26 and 136.7 s today, so the outlier is an execution-rate difference
+under background QoS. Its cause is unmeasured, and it affects duration only. Wrong turn avoided: the 2x was about to go to round 22
+as a cost finding. Lesson: one wall-clock reading under `taskpolicy -b` is no cost measure (fin25 alone read 130.0 s, then 93.6 s).
+
+**The battery's four new survivors** (s33/disc26.out; candidates in s33/k30/k30.py, pins in s33/k30x.py):
+- r27:p6 is killed by KYP6. In `CAT(unsigned in, t) UNSEEN(volatile u32 *h); *h = 1;` the paste makes `int`, so this is a
+  prototype.
+- r26:m1: the first killer, KXM1 (`#define W G` in two definitions), never reached the site. fn_aliases() takes a body of one
+  name as an alias of that macro, so macro_call() answered first. Putting a qualifier first (`#define W const G` / `const H`)
+  kept W out of the alias set, with the memo (F,T,T,T) and, after `static`, at() False and ty() True. KYM1 and KYM1b kill it.
+- r29b:g2: round 20's killer no longer kills, because S29-23 gave call_leaf()'s fn case arg_opens(). here() matters only where
+  a type precedes the name in the expansion and no definition puts the argument where a declaration begins. There C reads the
+  argument inside a declaration, for instance a prototype's parameter. That is the listed false positive the real checker
+  counts, and the mutant is the more precise. Pinned as KYG2; dropping here() there is offered to round 22.
+- r22:k5 is unreachable by construction. operand_at()'s one call site (fin26.py:2580) comes after `code[k] in ',*'` returns,
+  with the same k. Probe eq8: 0 reaches.
+
+**S29-34**, found building g2's killer (KXG2c), was enqueued first. `G(volatile *h = 0)` with `#define G(d) u32 d` is missed by
+every checker back to cmf_e11, and F refuses it in every built unit. `#define T u32` plus `T volatile *h` is caught. Listed in
+the docstring's text gaps; pinned KYT2, KYT3 and KYT2's F row.
+
+**S29-33** attributed. `REV(*p = 1, SE(volatile u32 *p = b, *p))` over-counts on fin25 too. That is decl_range()'s designed wide
+binding from the outermost macro call holding the declaration, and the close's F6 rule newly routes an unseen word's call after
+a `,` or a cast into it. Listed in the docstring's false positives, the hwcap dossier and row 407. Row 407 said "Two" for three
+new listed false positives; it now says "Four". Found on the way: the self-test compares report substrings, so the existing
+S11call case `[PTR]` cannot see a count. KYS33 pins `'v.c:7,8: 2 raw dereference'`.
+
+**The 17 survivors argued at round 20, re-probed** on fin26 (s32/probe_eq6c.py, eq6c.out, 10:25:27Z-10:33:15Z). probe_eq6b's
+subs had three stale anchors under round 21's code:
+- g6's at 4 spaces, now nested at 8;
+- y4's alternative calling holds_param, now brings_comma;
+- g1b's alternative passing call_leaf itself as the leaf, though since patch21i it builds a leaf.
+
+The first launch died 11 s in, on that last one. Re-run results:
+- o3, MB3, D3, v13, g1b, m3, m4 and m7 never diverge.
+- MB9, r20:m3 and r19:e4 diverge as at round 20.
+- New local divergences, all in shapes or cases added since round 20:
+  - y4 only on SZ1 and y9 only on PT7 (both invalid C);
+  - MB4 on R21:SZ1, DH1, SZ1 and SZ2;
+  - g6 on the round 21 reviewer's EA1-EA5 and SZ1.
+
+EA1 refutes a premise of round 20's g6 argument. "C calls no name an empty expansion separates from its `(`" fails in a macro
+argument's rescan: `ID(WITH E (volatile u32 *h, o, *h))` calls WITH. There the enclosing macro takes the declaration as its own
+argument, so the verdict is the same. s33/k30/divrun.out ran each full mutant against fin26, text and F, on every divergent shape: the verdicts differ only on SZ1, SZ2 and PT7, which clang cannot parse (F refuses the unit both ways). The arguments hold, g6's amended.
+
+Rebuilt (cmf_r27a bc0cbb7c = fin27): 2 docstring hunks, 8 cases, no code. Self-test (s33/st30.out): 1708 cases as expected, 348 through clang. r27:p6, r26:m1 and r29b:g2 as mutants of it each fail the self-test on exactly their own killer rows (s33/kv30_*.out).
+
+Committed the close on ow as e61565139 (bundle okay) and started round 22: holotype-reviewer, Opus 5.5 xhigh, with the brief work/nov03-mm1/mfl-audit-r22-prompt.txt.
+
 ## 2026-12-02 (corona, 01:11Z-02:46Z): the kill check ends; a refuted argument, two listed residuals, run26 started
 
 The kill check (r19-live/s33/k29, 117 arms on ff0006d0) ended at 02:05:13Z with RC 0 after 11535 s: 70 killed, 47
