@@ -310,6 +310,39 @@ missing one as an unknown vote, under which the other content could
 have been acknowledged. That is a liveness hole after a double crash,
 not a safety break. Enqueued as (bo), with the bi arc. kora went back
 the moment the configs ended.
+
+**(bn) part 1, round 1, and vote 170.** The full suite passed (93/93)
+on the tree before the split-run placement. While the holotype round
+ran I prosecuted the growing mark myself. I found three ways a change
+that grows the metadata reached a commit without the reserve:
+`create_snapshot` inserts its record after its own clearing commit;
+rollback's first commit cleared the mark before the swap; and
+`create_dataset` and `create_clone` write their own guard, which never
+marked. The fix (`1730577d`, branch bn-fix) gives the commit a
+`clear_mark` flag, which only an EX caller that changes nothing after
+it may set. A test counts the commits made with the reserve, and each
+fix reverted alone fails it at its own line. The review (Opus 5.5
+xhigh, iw/review-bn-r1.md) found those same two creates as P2s, plus
+one P1 I had missed. A delete in a snapshotted dataset frees nothing:
+engine_store keeps each rewritten node for the snapshot, and the copy
+is new, so the delete grows the metadata, and it ran without the
+reserve. The reviewer measured the reserve spent, then 27 nodes free
+at a remount, then 16, with no delete able to commit. `fs_mark_if_shared`
+now marks such deletes. My first test of it passed even with the fix
+removed: 25-unlink batches happened to stop above the reserve. The
+reviewer's single-unlink run is what creeps below it. Rewritten as
+one unlink per commit across five remounts, with the reserve checked
+at each, the test fails without the fix. The placement scans cost
+24 ms per 4,000 singles at the largest area. A count of partly used
+groups brings that to 0.11 ms. The reserve's size (a constant) must
+come from the same bound as admission, because the 128 KiB stores are
+rebuilt whole when dirty and buffer messages too. That makes it part
+2 scope. Round 1 fixes: `d1132fd0`; suite 93/93; ci/bn-1 pushed. Two
+defects outside the diff were enqueued: the ~104th dataset create is
+admitted and its commit answers ERANGE, (bp); an unrooted dataset costs
+a node after every remount, (bq). The missing floor on devices other
+than 0 is (br). The operator answered vote 170: the sound bound from
+each tree's buffered debt, which also sizes the deletes' reserve.
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
