@@ -125,6 +125,17 @@ struct p9_transport_ops {
     // the 9P client's c->lock dropped, by the reader role's holder.
     int (*recv_now)(void *ctx, u8 *buf, size_t cap);
 
+    // Whether a send of one whole frame of `need` bytes would not back-pressure
+    // now: the frame fits, or the next send fails at once (a torn or closed
+    // backend). With `pw` non-NULL, `pw` goes on the backend's readiness list
+    // in the same critical section as the sample, and every drain of the
+    // client->server direction walks that list (register-then-observe, I-9).
+    // The caller unregisters `pw` before the backend is freed. NULL-permitted:
+    // a backend that cannot say files no hook, and its back-pressured sender
+    // waits for a reply. Called under the 9P client's c->lock, so it must not
+    // sleep and may take only locks ordered after it (as recv_ready).
+    bool (*send_ready)(void *ctx, size_t need, struct poll_waiter *pw);
+
     // Hang up the client->server direction of a session that has died
     // (ARCH 21.10, "A death hangs up"): the server reads EOF once it has
     // drained what was sent. NULL-permitted. Called under the 9P client's
@@ -208,6 +219,11 @@ int  p9_transport_recv(struct p9_transport *t);
 // at once. Touches no state machine, so the frame-aware reader that bypasses
 // p9_transport_recv's ERROR latch may use it.
 bool p9_transport_recv_ready(struct p9_transport *t, struct poll_waiter *pw);
+
+// The backend's send_ready, or false with no hook filed when it has none. A
+// CLOSED transport is ready: its next send fails at once.
+bool p9_transport_send_ready(struct p9_transport *t, size_t need,
+                             struct poll_waiter *pw);
 
 // The backend's hangup, unless the transport is CLOSED: a closed backend has
 // already let go of what it would hang up. p9_client_close closes under the

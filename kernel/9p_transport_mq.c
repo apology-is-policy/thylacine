@@ -185,6 +185,7 @@ struct p9_transport_ops p9_mq_loopback_ops_for(struct p9_mq_loopback *mq) {
     ops.close             = mq_close;
     ops.recv_ready        = mq_recv_ready;
     ops.recv_now          = mq_recv_now;
+    ops.send_ready        = NULL;
     ops.hangup            = NULL;
     ops.ctx               = mq;
     return ops;

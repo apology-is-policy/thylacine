@@ -252,6 +252,14 @@ bool p9_transport_recv_ready(struct p9_transport *t, struct poll_waiter *pw) {
     return t->ops.recv_ready(t->ops.ctx, pw);
 }
 
+bool p9_transport_send_ready(struct p9_transport *t, size_t need,
+                             struct poll_waiter *pw) {
+    if (!t || t->magic != P9_TRANSPORT_MAGIC) return true;
+    if (t->state == P9_TRANS_CLOSED) return true;
+    if (!t->ops.send_ready) return false;
+    return t->ops.send_ready(t->ops.ctx, need, pw);
+}
+
 void p9_transport_hangup(struct p9_transport *t) {
     if (!t || t->magic != P9_TRANSPORT_MAGIC) return;
     if (t->state == P9_TRANS_CLOSED) return;

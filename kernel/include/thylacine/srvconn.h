@@ -536,6 +536,13 @@ long srvconn_client_send(struct SrvConn *cn, const u8 *buf, long n);
 // responsibility (the kernel 9P client holds c->lock across the send).
 long srvconn_client_send_frame(struct SrvConn *cn, const u8 *buf, long n);
 
+// Whether a whole client frame of `need` bytes fits c2s now, or the next
+// srvconn_client_send_frame fails at once (c2s at EOF, or `need` past the
+// ring). With `pw` non-NULL the hook goes on the conn's poll list under
+// c2s.lock, the lock every c2s drain takes before it walks that list.
+bool srvconn_client_send_ready(struct SrvConn *cn, long need,
+                               struct poll_waiter *pw);
+
 // srvconn_client_recv — kernel client reads up to `n` bytes from corvus
 // (the s2c ring), BLOCKING until data arrives, the connection is torn
 // down, or `client_deadline_ns` passes. A concurrent blocking reader

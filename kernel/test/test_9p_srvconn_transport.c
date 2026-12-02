@@ -1245,6 +1245,266 @@ void test_9p_srvconn_transport_reader_unwinds_mid_frame_stop(void) {
 }
 
 // =============================================================================
+// 9p_srvconn_transport.backpressured_send_wakes_on_room (+ _self_pump), vote
+// M65. A server that reads requests and holds their replies frees c2s room that
+// no reply announces (the Mac line's relay to a stopped app: ls-mac-line legs 4
+// and 7 filled the line only when enough writes found room at their one try).
+// The client fills c2s with whole-msize Twrites the server leaves unread; one
+// frame more is back-pressured; the server drains c2s and answers nothing; that
+// frame must then reach c2s. The park leg: the back-pressured sender parks while
+// another sender holds the reader role. The self-pump leg: c2s holds async
+// Twrites only, so no reader is elected and the back-pressured sender takes the
+// role itself. RED before M65 in both: the park waited for a reply and the
+// self-pump blocked in recv, so the frame never came.
+// =============================================================================
+
+#define BP_MAX     17u   // the frames c2s holds + 1, for any msize >= 4 KiB
+#define BP_PREFIX  32u   // a Twrite's header + fid + offset + count: what an answer reads
+
+struct bp_async {
+    struct p9_rpc rpc;            // MUST be first: on_complete casts rpc -> op
+    volatile bool done;
+    volatile int  status;
+};
+_Static_assert(__builtin_offsetof(struct bp_async, rpc) == 0,
+               "rpc must be first for the on_complete container cast");
+
+static struct Proc    *g_bp_proc;
+static u8              g_bp_data[SRVCONN_MSIZE];
+static u8              g_bp_req[SRVCONN_MSIZE];
+static u32             g_bp_count;               // each Twrite's payload: a frame of msize
+static volatile u32    g_bp_returned;
+static volatile int    g_bp_rc[BP_MAX];
+static volatile bool   g_bp_exited[BP_MAX];
+static volatile int    g_bp_tids[BP_MAX];       // each writer's slot: its tid's index
+static volatile u32    g_bp_nthreads;
+static struct bp_async g_bp_async[BP_MAX];
+static u8              g_bp_held[BP_MAX][BP_PREFIX];   // drained, unanswered
+static u32             g_bp_nheld;
+
+static void bp_writer_entry(void) {
+    int me = current_thread()->tid;
+    u32 i = 0;
+    while (i + 1u < BP_MAX && g_bp_tids[i] != me) i++;
+    u32 acc = 0;
+    g_bp_rc[i] = p9_client_write(&g_sc_client, 0, 0, g_bp_count, g_bp_data, &acc);
+    __atomic_fetch_add(&g_bp_returned, 1u, __ATOMIC_ACQ_REL);
+    test_thread_park_terminal(&g_bp_exited[i]);
+}
+
+static void bp_async_complete(struct p9_rpc *rpc, int status,
+                              struct p9_dispatch_result *dr) {
+    struct bp_async *a = (struct bp_async *)rpc;
+    (void)dr;
+    a->status = status;
+    a->done   = true;
+}
+
+static int bp_build_write(struct p9_session *s, u8 *out, size_t cap, void *ctx) {
+    (void)ctx;
+    return p9_session_send_write(s, out, cap, 0, 0, g_bp_count, g_bp_data);
+}
+
+struct bp_rig {
+    struct Proc                *server, *client;
+    int                         svc_h, conn_h;
+    struct SrvConn             *cn;
+    struct p9_srvconn_transport st;
+    struct p9_transport_ops     ops;
+    u32                         nthreads;   // writer threads readied
+    u32                         nasync;     // async Twrites submitted
+    u32                         fit;        // whole frames c2s holds
+    bool                        open;
+};
+
+// No room left in c2s: the client end polls no POLLOUT.
+static bool bp_c2s_full(struct SrvConn *cn) {
+    return (srvconn_poll(cn, /*client=*/true, POLLOUT, NULL) & POLLOUT) == 0;
+}
+
+// Bytes in c2s for the server to read.
+static bool bp_c2s_has(struct SrvConn *cn) {
+    return (srvconn_poll(cn, /*client=*/false, POLLIN, NULL) & POLLIN) != 0;
+}
+
+static bool bp_all_asleep(const struct bp_rig *r) {
+    for (u32 i = 0; i < r->nthreads; i++) {
+        struct test_thread_view v = test_thread_view(g_bp_proc, g_bp_tids[i]);
+        if (!v.present || v.state != THREAD_SLEEPING) return false;
+    }
+    return true;
+}
+
+static bool bp_spawn(struct bp_rig *r) {
+    if (r->nthreads >= BP_MAX) return false;
+    struct Thread *t = thread_create(g_bp_proc, bp_writer_entry);
+    if (!t) return false;
+    g_bp_tids[r->nthreads] = t->tid;   // before ready: the writer reads it first
+    r->nthreads++;
+    g_bp_nthreads = r->nthreads;
+    ready(t);
+    return true;
+}
+
+// A whole Twrite of msize taken off c2s, its prefix kept to answer later.
+static bool bp_take_held(struct bp_rig *r) {
+    int len = mf_take_request(r->cn, g_bp_req, sizeof(g_bp_req));
+    if (len <= 0 || g_bp_req[4] != P9_TWRITE) return false;
+    if ((u32)len != g_bp_count + P9_HDR_LEN + 16u) return false;
+    if (g_bp_nheld >= BP_MAX) return false;
+    for (u32 i = 0; i < BP_PREFIX; i++) g_bp_held[g_bp_nheld][i] = g_bp_req[i];
+    g_bp_nheld++;
+    return true;
+}
+
+static void bp_answer(struct SrvConn *cn, const u8 *req) {
+    u8 resp[64];
+    int rl = canonical_responder(NULL, req, BP_PREFIX, resp, sizeof(resp));
+    if (rl > 0) (void)srvconn_server_send(cn, resp, (long)rl);
+}
+
+// An OPEN client over a real SrvConn, the handshake drained; the frame size is
+// the negotiated msize, and `fit` how many such frames c2s holds.
+static void bp_setup(struct bp_rig *r) {
+    for (size_t i = 0; i < sizeof(*r); i++) ((u8 *)r)[i] = 0;
+    r->svc_h = r->conn_h = -1;
+    g_bp_returned = 0;
+    g_bp_nthreads = 0;
+    g_bp_nheld    = 0;
+    g_bp_proc     = NULL;
+    for (u32 i = 0; i < BP_MAX; i++) {
+        g_bp_rc[i] = 0x7fffffff; g_bp_exited[i] = false; g_bp_tids[i] = -1;
+    }
+    for (size_t i = 0; i < sizeof(g_bp_async); i++) ((u8 *)g_bp_async)[i] = 0;
+    for (u32 i = 0; i < SRVCONN_MSIZE; i++) g_bp_data[i] = (u8)('a' + i % 26u);
+    srv_registry_reset();
+    r->cn = open_byte_mode_pair(&r->server, &r->client, &r->svc_h, &r->conn_h);
+    if (!r->cn) return;
+    r->open = sc_open_handshaked(r->cn, &r->st, &r->ops) == 0;
+    if (!r->open) return;
+    u8 hs[128];
+    while (srvconn_server_recv(r->cn, hs, (long)sizeof(hs)) > 0) {}
+    u32 ms = g_sc_client.session.negotiated_msize ? g_sc_client.session.negotiated_msize
+                                                  : g_sc_client.session.msize;
+    if (ms <= P9_HDR_LEN + 16u || ms > SRVCONN_MSIZE) return;
+    g_bp_count = ms - (P9_HDR_LEN + 16u);
+    r->fit     = r->cn->c2s.cap / ms;
+    g_bp_proc  = proc_alloc();
+}
+
+// Answer every request -- the drained ones, then whatever arrives -- until each
+// writer returned and each async op completed; a dead session releases the rest.
+// Then join, and take the rig down; a writer that never returns is left with its
+// Proc and client rather than freed under it.
+static void bp_teardown(struct bp_rig *r) {
+    if (r->open) {
+        for (u32 i = 0; i < g_bp_nheld; i++) bp_answer(r->cn, g_bp_held[i]);
+        u64 dl = timer_now_ns() + 2ull * TEST_YIELD_BUDGET_NS;
+        for (;;) {
+            bool async_done = true;
+            for (u32 i = 0; i < r->nasync; i++)
+                if (!g_bp_async[i].done) async_done = false;
+            if (g_bp_returned == r->nthreads && async_done) break;
+            if (timer_now_ns() >= dl) break;
+            if (bp_c2s_has(r->cn)) {
+                int len = mf_take_request(r->cn, g_bp_req, sizeof(g_bp_req));
+                if (len >= (int)BP_PREFIX) bp_answer(r->cn, g_bp_req);
+            }
+            (void)p9_client_reader_pump_ready(&g_sc_client);
+            sched();
+        }
+        if (g_bp_returned < r->nthreads) {
+            p9_client_mark_devgone(&g_sc_client);
+            TEST_YIELD_UNTIL_SOFT(g_bp_returned >= r->nthreads);
+        }
+        for (u32 i = 0; i < r->nasync; i++)
+            if (!g_bp_async[i].done) p9_client_abandon_async(&g_sc_client, &g_bp_async[i].rpc);
+    }
+    bool joined = true;
+    if (g_bp_proc && r->nthreads) {
+        if (g_bp_returned >= r->nthreads)
+            for (u32 i = 0; i < r->nthreads; i++)
+                test_thread_join_reaped(g_bp_proc, g_bp_tids[i], &g_bp_exited[i]);
+        joined = test_proc_threads_freed(g_bp_proc);
+    }
+    if (!joined) return;   // wedged: leak rather than free under it
+    if (g_bp_proc) { test_proc_free_drained(g_bp_proc); g_bp_proc = NULL; }
+    if (!r->cn) return;
+    if (r->open) p9_client_destroy(&g_sc_client);
+    (void)r->ops.close(r->ops.ctx);
+    p9_srvconn_transport_destroy(&r->st);
+    cleanup_byte_mode_pair(r->server, r->client, r->conn_h);
+}
+
+// The verdict both legs share: drain c2s (answering nothing), then the
+// back-pressured frame must arrive.
+static bool bp_drain_then_frame(struct bp_rig *r) {
+    for (u32 i = 0; i < r->fit; i++)
+        if (!bp_take_held(r)) return false;
+    TEST_YIELD_UNTIL_SOFT(bp_c2s_has(r->cn));
+    if (!bp_c2s_has(r->cn)) return false;
+    return bp_take_held(r);
+}
+
+void test_9p_srvconn_transport_backpressured_send_wakes_on_room(void) {
+    struct bp_rig r;
+    bp_setup(&r);
+    bool premise = r.open && g_bp_proc && g_bp_count > 0 && r.fit >= 2u && r.fit + 1u <= BP_MAX;
+    bool spawned = premise;
+    for (u32 i = 0; spawned && i < r.fit + 1u; i++) spawned = bp_spawn(&r);
+    // Every writer asleep, c2s full, one of them the reader, one parked on
+    // progress: the back-pressured sender's park.
+    if (spawned)
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && bp_c2s_full(r.cn) &&
+                              g_sc_client.reader_active && g_sc_client.send_waiters == 1u);
+    bool parked = spawned && bp_all_asleep(&r) && bp_c2s_full(r.cn) &&
+                  g_sc_client.reader_active && g_sc_client.send_waiters == 1u &&
+                  g_bp_returned == 0u;
+    bool arrived = parked && bp_drain_then_frame(&r);
+    u32  nheld = g_bp_nheld;
+    bp_teardown(&r);
+    TEST_ASSERT(premise, "premise: an OPEN client over a real SrvConn whose c2s holds >= 2 whole frames");
+    TEST_ASSERT(spawned, "premise: one writer thread per frame c2s holds, and one more");
+    TEST_ASSERT(parked, "premise: c2s full, every writer asleep, one the reader, one parked for progress");
+    TEST_EXPECT_EQ((u64)nheld, (u64)(r.fit + 1u),
+        "every whole frame drained, and the back-pressured one");
+    TEST_ASSERT(arrived, "the back-pressured frame reached c2s once the server drained it, no reply sent");
+}
+
+void test_9p_srvconn_transport_backpressured_send_wakes_on_room_self_pump(void) {
+    struct bp_rig r;
+    bp_setup(&r);
+    bool premise = r.open && g_bp_proc && g_bp_count > 0 && r.fit >= 2u && r.fit + 1u <= BP_MAX;
+    // c2s full of async Twrites: no thread waits for their replies, so no reader.
+    bool submitted = premise;
+    for (u32 i = 0; submitted && i < r.fit; i++) {
+        g_bp_async[i].status = 0x7fffffff;
+        g_bp_async[i].rpc.on_complete = bp_async_complete;
+        submitted = p9_client_submit_async(&g_sc_client, &g_bp_async[i].rpc,
+                                           bp_build_write, NULL) == 0;
+        if (submitted) r.nasync++;
+    }
+    bool no_reader = submitted && bp_c2s_full(r.cn) && !g_sc_client.reader_active;
+    bool spawned = no_reader && bp_spawn(&r);
+    // The one writer asleep holding the role it took: the self-pump.
+    if (spawned)
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && g_sc_client.reader_active &&
+                              g_sc_client.send_waiters == 0u);
+    bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(r.cn) &&
+                   g_sc_client.reader_active && g_sc_client.send_waiters == 0u &&
+                   g_bp_returned == 0u;
+    bool arrived = pumping && bp_drain_then_frame(&r);
+    u32  nheld = g_bp_nheld;
+    bp_teardown(&r);
+    TEST_ASSERT(premise, "premise: an OPEN client over a real SrvConn whose c2s holds >= 2 whole frames");
+    TEST_ASSERT(no_reader, "premise: c2s full of async Twrites and no reader elected");
+    TEST_ASSERT(pumping, "premise: the sync writer asleep holding the reader role it took");
+    TEST_EXPECT_EQ((u64)nheld, (u64)(r.fit + 1u),
+        "every whole frame drained, and the back-pressured one");
+    TEST_ASSERT(arrived, "the self-pumping sender's frame reached c2s once the server drained it, no reply sent");
+}
+
+// =============================================================================
 // 9p_srvconn_transport.pts_slave_spoor_classifies_t (H-4d-2a; the H-arc
 // round-1 C-F2). The SYS_FD_DEVCLASS 't' arm's unit POSITIVE: test_devdev's
 // arms are all negatives (cons 'c', null 'd', devsrv 's' -- never 't'), so a

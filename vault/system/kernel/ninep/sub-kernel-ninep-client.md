@@ -23,7 +23,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-11-30
+updated: 2026-12-02
 ---
 ## A walk that finds the fid table full (FT-2, 2026-11-30; ARCH 21.12)
 
@@ -287,13 +287,25 @@ never death: `srvconn_transport_send` returns `P9_TRANSPORT_EAGAIN` at
 bytes on the wire). `client_send_flow` then: (1) **spills** the built frame
 out of the shared `out_buf` into a private kmalloc copy at the FIRST EAGAIN
 — `out_buf` is undefined across any lock drop ([[lock-9p-client-c-lock]]);
-(2) if no reader is active, **self-pumps** one s2c frame (draining replies
-frees the server to drain c2s — the deadlock-breaker; its own tag is not on
-the wire, so it can only demux OTHER ops); (3) else **parks** on
-`c->send_waiters_list` — a multi-waiter `poll_waiter_list`, each sender on
-its own stack rendez ([[haz-single-waiter-rendez]]) — until
-`client_send_progress_signal` (fired per demux and on reader departure) or
-death; then retries from the spill. Never-sent exits (`CLIENT_SEND_NEVER`:
+(2) if no reader is active, takes the role and waits for **a reply's bytes
+or room for its frame**, whichever comes first (`client_room_or_reply_locked`,
+vote M65): a reply is pumped (one s2c frame — the deadlock-breaker; its own
+tag is not on the wire, so it can only demux OTHER ops), room retries unread
+(the role released, progress signalled, the role handed off); (3) else
+**parks** on `c->send_waiters_list` — a multi-waiter `poll_waiter_list`, each
+sender on its own stack rendez ([[haz-single-waiter-rendez]]) — with a second
+hook on the transport's readiness list (`p9_transport_send_ready`), until
+`client_send_progress_signal` (fired per demux and on reader departure), room
+for the frame, or death; then retries from the spill. Room, not a reply, is
+what frees c2s: a server may read requests and hold their replies (the Mac
+line's relay to a stopped app, OPEN-BUGS 2026-12-02T07:37Z), and #349's wait
+for a reply alone left such a sender asleep over an empty ring (ARCH 21.10,
+M65). srvconn files every hook on one list, so a woken pump samples both
+again instead of trusting a flag, and a woken park retries and parks again:
+each wake is a real ring mutation, never a spin. The tag, fid-slot and
+flush-tag waits pass no room, since only a reply frees what they need.
+Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park)
+and `..._self_pump` (no reader elected), each red without the client change. Never-sent exits (`CLIENT_SEND_NEVER`:
 self-dying, dead-observed, spill-OOM) reclaim their tag immediately via
 `p9_session_abort_unsent` — zero bytes reached the wire, so I-10-safe —
 except a Tclunk on a live session, which is taken back whole (below). A

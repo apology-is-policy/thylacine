@@ -91,6 +91,16 @@ static bool srvconn_transport_recv_ready(void *ctx, struct poll_waiter *pw) {
     return (rev & (POLLIN | POLLHUP | POLLERR)) != 0;
 }
 
+// Room in c2s for the whole frame, or a send that fails at once. The hook goes
+// on cn->poll_list, which every c2s drain walks (srvconn_server_recv and its
+// blocking twin), so room freed after the sample finds it.
+static bool srvconn_transport_send_ready(void *ctx, size_t need,
+                                         struct poll_waiter *pw) {
+    struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;
+    if (!st || st->magic != P9_SRVCONN_TRANSPORT_MAGIC || !st->cn) return true;
+    return srvconn_client_send_ready(st->cn, (long)need, pw);
+}
+
 static int srvconn_transport_recv_now(void *ctx, u8 *buf, size_t cap) {
     struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;
     if (!st)                                     return -1;
@@ -183,6 +193,7 @@ struct p9_transport_ops p9_srvconn_transport_ops(struct p9_srvconn_transport *st
     ops.close             = srvconn_transport_close;
     ops.recv_ready        = srvconn_transport_recv_ready;
     ops.recv_now          = srvconn_transport_recv_now;
+    ops.send_ready        = srvconn_transport_send_ready;
     ops.hangup            = srvconn_transport_hangup;
     ops.ctx               = (void *)st;
     return ops;

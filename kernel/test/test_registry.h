@@ -2253,6 +2253,8 @@ void test_9p_srvconn_transport_transport_err_posts_eio_cqe(void);
 void test_9p_srvconn_transport_death_tears_down_the_conn(void);
 void test_9p_srvconn_transport_reader_unwinds_mid_frame_death(void);
 void test_9p_srvconn_transport_reader_unwinds_mid_frame_stop(void);
+void test_9p_srvconn_transport_backpressured_send_wakes_on_room(void);
+void test_9p_srvconn_transport_backpressured_send_wakes_on_room_self_pump(void);
 void test_9p_srvconn_transport_pts_slave_spoor_classifies_t(void);
 void test_territory_pivot_root_smoke(void);
 void test_territory_pivot_root_rejects_no_initial_root(void);

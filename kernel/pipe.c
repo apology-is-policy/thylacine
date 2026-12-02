@@ -631,6 +631,20 @@ static short devpipe_revents_under_lock(struct pipe_ring *r,
     return (short)((revents & (events | POLL_OUTPUT_ONLY)));
 }
 
+bool pipe_frame_fits(struct Spoor *write_end, long need, struct poll_waiter *pw) {
+    if (!write_end || write_end->dev != &devpipe) return true;
+    struct pipe_endpoint *p = priv_of(write_end);
+    if (!p || p->is_read_end || !p->ring) return true;
+    if (need > (long)PIPE_BUF_SIZE) return false;
+    struct pipe_ring *r = p->ring;
+    spin_lock(&r->lock);
+    bool fits = r->read_eof || r->write_eof ||
+                (long)(PIPE_BUF_SIZE - r->count) >= need;
+    if (pw) poll_waiter_list_register(&r->poll_list, pw);
+    spin_unlock(&r->lock);
+    return fits;
+}
+
 // .poll — register-then-observe per specs/poll.tla. Takes r->lock,
 // computes revents from the current ring state, and (if pw != NULL)
 // registers pw on r->poll_list — atomic with the sample under r->lock.

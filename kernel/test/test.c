@@ -3354,6 +3354,8 @@ struct test_case g_tests[] = {
     { "9p_srvconn_transport.death_tears_down_the_conn",     test_9p_srvconn_transport_death_tears_down_the_conn,     false, NULL },
     { "9p_srvconn_transport.reader_unwinds_mid_frame_death", test_9p_srvconn_transport_reader_unwinds_mid_frame_death, false, NULL },
     { "9p_srvconn_transport.reader_unwinds_mid_frame_stop",  test_9p_srvconn_transport_reader_unwinds_mid_frame_stop,  false, NULL },
+    { "9p_srvconn_transport.backpressured_send_wakes_on_room",  test_9p_srvconn_transport_backpressured_send_wakes_on_room,  false, NULL },
+    { "9p_srvconn_transport.backpressured_send_wakes_on_room_self_pump",  test_9p_srvconn_transport_backpressured_send_wakes_on_room_self_pump,  false, NULL },
     { "9p_srvconn_transport.pts_slave_spoor_classifies_t", test_9p_srvconn_transport_pts_slave_spoor_classifies_t, false, NULL },
     { "pipe.smoke",                                         test_pipe_smoke,                                         false, NULL },
     { "pipe.read_on_empty_returns_zero",                    test_pipe_read_on_empty_returns_zero,                    false, NULL },

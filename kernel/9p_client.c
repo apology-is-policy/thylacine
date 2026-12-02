@@ -881,11 +881,16 @@ static int client_wait(struct p9_client *c, struct p9_rpc *rpc) {
 }
 
 // #349 send-flow-control park condition. The parked sender retries its send on
-// ANY reader progress (send_progress bumped past the snapshot) or session death.
-struct send_wait_ctx { struct p9_client *c; u64 gen; };
+// ANY reader progress (send_progress bumped past the snapshot), session death,
+// or -- a frame's sender only -- a walk of the transport's readiness list, which
+// every drain of the client->server direction makes: a server that reads
+// requests and holds their replies frees room that no reply announces (Plan 9's
+// mountio sleeps in the channel's write; Linux's trans_fd writes on POLLOUT).
+struct send_wait_ctx { struct p9_client *c; u64 gen; struct poll_waiter *room; };
 static int send_wait_cond(void *arg) {
     struct send_wait_ctx *w = (struct send_wait_ctx *)arg;
-    return w->c->dead || w->c->send_progress != w->gen;
+    return w->c->dead || w->c->send_progress != w->gen ||
+           (w->room && w->room->ready);
 }
 
 // Park until send_progress moves or the session dies. MULTI-WAITER (R2-F1): N
@@ -901,13 +906,25 @@ static int send_wait_cond(void *arg) {
 // A stop unwinds the sleep instead of parking in place; every caller's loop
 // then parks me in client_debug_stop_park, where stop_parked keeps a drainer
 // from waiting on a reply I cannot dispatch until the resume.
-static void client_park_for_progress_locked(struct p9_client *c) {
+//
+// `room` > 0 is a back-pressured frame's size: the backend's readiness list
+// takes a second hook on the same Rendez, filed with its sample, so room freed
+// after the failed send wakes the sender (or, there already, skips the park:
+// only the client writes the ring, under c->lock, so the retry fits). A walk
+// for another edge wakes it too, and the retry parks again: each wake is a real
+// mutation of the stream, never a spin.
+static void client_park_for_progress_locked(struct p9_client *c, size_t room) {
     struct Thread     *t = current_thread();
     struct Rendez      pr;
-    struct poll_waiter pw;
+    struct poll_waiter pw, rw;
     rendez_init(&pr);
     poll_waiter_init(&pw, &pr);
-    struct send_wait_ctx w = { c, c->send_progress };
+    poll_waiter_init(&rw, &pr);
+    if (room && p9_transport_send_ready(&c->transport, room, &rw)) {
+        poll_waiter_list_unregister(&rw);
+        return;
+    }
+    struct send_wait_ctx w = { c, c->send_progress, room ? &rw : NULL };
     poll_waiter_list_register(&c->send_waiters_list, &pw);
     c->send_waiters++;
     client_unlock(c);
@@ -917,22 +934,78 @@ static void client_park_for_progress_locked(struct p9_client *c) {
     client_lock(c);
     c->send_waiters--;
     poll_waiter_list_unregister(&pw);
+    poll_waiter_list_unregister(&rw);
+}
+
+// A back-pressured frame's self-pump waits for whichever comes first: a reply's
+// bytes (read one, as before) or room for the frame (retry without reading). A
+// server that reads requests and holds their replies -- a relay to a stopped
+// peer, a server that answers one request only once another arrives -- frees
+// room no reply announces, and a pump blocked in recv never sees it. Both hooks
+// share one Rendez; a backend may file both on one list (srvconn does), so a
+// walk sets both flags and the wake samples again instead of trusting either.
+// A backend that cannot sample room files no hook: read, as before. c->lock
+// HELD on entry + exit (dropped across the sleep); the reader role HELD.
+enum { ROOM_READ, ROOM_RETRY, ROOM_UNWIND };
+struct room_wait_ctx { struct poll_waiter *reply, *room; };
+static int room_wait_cond(void *arg) {
+    struct room_wait_ctx *w = (struct room_wait_ctx *)arg;
+    return w->reply->ready || w->room->ready;
+}
+static int client_room_or_reply_locked(struct p9_client *c, size_t room) {
+    struct Thread *t = current_thread();
+    for (;;) {
+        struct Rendez      r;
+        struct poll_waiter rh, sh;
+        rendez_init(&r);
+        poll_waiter_init(&rh, &r);
+        poll_waiter_init(&sh, &r);
+        bool reply = p9_transport_recv_ready(&c->transport, &rh);
+        bool fits  = !reply && p9_transport_send_ready(&c->transport, room, &sh);
+        int  out   = -1;
+        if (reply)                                     out = ROOM_READ;
+        else if (fits)                                 out = ROOM_RETRY;
+        else if (!sh.list)                             out = ROOM_READ;
+        else if (c->dead || client_self_dying() ||
+                 client_stop_pending(t))               out = ROOM_UNWIND;
+        if (out >= 0) {
+            poll_waiter_list_unregister(&rh);
+            poll_waiter_list_unregister(&sh);
+            return out;
+        }
+        struct room_wait_ctx w = { &rh, &sh };
+        client_unlock(c);
+        if (t) t->stop_unwinds = true;
+        int sr = sleep(&r, room_wait_cond, &w);
+        if (t) { t->stop_unwinds = false; t->stop_unwound = false; }
+        client_lock(c);
+        poll_waiter_list_unregister(&rh);
+        poll_waiter_list_unregister(&sh);
+        if (sr != SLEEP_OK) return ROOM_UNWIND;
+    }
 }
 
 // Send the framed Tmsg in c->out_buf with #349 flow control. c->lock HELD on
 // entry + exit. A transiently-FULL c2s ring (P9_TRANSPORT_EAGAIN -- back-pressure
 // under #841 pipelining + concurrent large frames) is NOT a session death: the
-// sender makes progress on the reply path so the server drains c2s, then retries.
+// sender waits for a reply or for room for its frame, whichever comes first, then
+// retries.
 // Returns 0 = the whole frame is on the wire; -P9_E_IO = a genuine transport
 // break or self-death (the caller cleans up + decides whether to latch dead).
 //
 // Deadlock-freedom: a back-pressured sender MUST drop c->lock (else it blocks the
 // active reader's demux -> the server can't drain s2c -> can't drain c2s -> wedge).
-// If no reader is active it self-pumps one s2c frame (the reader-election body);
-// else it parks until a reader makes progress (register-then-observe on
-// send_progress -- the rpc->done pattern). A live server always produces replies
-// for the queued requests, so the reply path drains + c2s frees; a dead server
-// surfaces as a reader EOF/error -> c->dead -> the park/loop exits -EIO. The op's
+// If no reader is active it takes the role and waits for a reply's bytes (then
+// pumps one s2c frame, the reader-election body) or room for its frame (then
+// retries unread); else it parks until a reader makes progress or the frame
+// fits (register-then-observe on send_progress and on the transport's readiness
+// list). A reply is NOT what frees c2s: the server's read of the request is, and
+// a server may read requests and hold their replies (a relay to a stopped peer;
+// a server answering one request only once another arrives), so a sender that
+// waited for a reply alone could wait for ever over an empty ring (vote M65;
+// Plan 9's mountio sleeps in the channel write, Linux's trans_fd writes on
+// POLLOUT). A dead server surfaces as a reader EOF/error -> c->dead -> the
+// park/loop exits -EIO. The op's
 // own tag is NOT on the wire (this send is failing), so a self-pump only demuxes
 // OTHER ops' replies -- never its own (no reentrancy on rpc). The exception is
 // client_flush_wait, whose op IS on the wire: a pump there may demux its own
@@ -947,7 +1020,13 @@ static void client_park_for_progress_locked(struct p9_client *c) {
 // on entry + exit (dropped only across the blocking recv/sleep). Extracted from
 // client_send_flow so the FID-LIFECYCLE async-clunk's tag-pool drain reuses the
 // IDENTICAL, audited wait/wake body (F1/F2 share this root).
-static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc) {
+//
+// `room` > 0 is a back-pressured frame's size (client_send_flow): its self-pump
+// reads only once a reply is there, and leaves unread once the frame fits; the
+// park also wakes on room. The other callers wait for a reply alone (a tag, a
+// fid slot, a flush tag) and pass 0.
+static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc,
+                                       size_t room) {
     if (!c->reader_active) {
         // No reader: pump one s2c frame myself (drain -> free the server to
         // drain c2s), then retry. Mirrors client_wait's elected-reader body.
@@ -958,6 +1037,14 @@ static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc) 
         // path too, not only the read path).
         c->reader_active = true;
         rpc->be_reader   = false;
+        if (room && client_room_or_reply_locked(c, room) != ROOM_READ) {
+            // Room came first, or a death or a stop: leave the role unread, and
+            // the caller's loop retries the send or unwinds.
+            c->reader_active = false;
+            client_send_progress_signal(c);
+            client_handoff_reader_locked(c, rpc);
+            return;
+        }
         client_unlock(c);
         // 11b-9p: caught_ok=false -- the send-path self-pump must NOT caught-unwind
         // (it drains OTHER ops' replies to free a c2s slot for MY send; a caught
@@ -988,8 +1075,8 @@ static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc) 
         client_handoff_reader_locked(c, rpc);
     } else {
         // Another thread is the reader (draining s2c): park until it makes
-        // progress or the session dies, then retry.
-        client_park_for_progress_locked(c);
+        // progress, the frame fits, or the session dies, then retry.
+        client_park_for_progress_locked(c, room);
     }
 }
 
@@ -1081,7 +1168,7 @@ static int client_send_flow(struct p9_client *c, size_t built_len,
             (void)client_debug_stop_park(c, rpc);
             continue;
         }
-        client_pump_or_park_locked(c, rpc);         // drain c2s, then retry
+        client_pump_or_park_locked(c, rpc, built_len);   // a reply or room, then retry
     }
     if (spill) kfree(spill);
     return rc;
@@ -1115,7 +1202,7 @@ static int client_drain_until_free_tag(struct p9_client *c, struct p9_rpc *rpc) 
         // no spill). Else a stop-unwound self-pump would spin (drains nothing).
         // Resume re-checks has_free_tag.
         if (client_stop_pending(self)) { (void)client_debug_stop_park(c, rpc); continue; }
-        client_pump_or_park_locked(c, rpc);
+        client_pump_or_park_locked(c, rpc, 0);
     }
 }
 
@@ -1162,8 +1249,8 @@ static int client_await_slot_locked(struct p9_client *c) {
             zeroed = true;
         }
         if (client_stop_pending(self)) { (void)client_debug_stop_park(c, &token); continue; }
-        if (room == P9_SLOT_STAGED) client_park_for_progress_locked(c);
-        else                        client_pump_or_park_locked(c, &token);
+        if (room == P9_SLOT_STAGED) client_park_for_progress_locked(c, 0);
+        else                        client_pump_or_park_locked(c, &token, 0);
     }
 }
 
@@ -1213,7 +1300,7 @@ static int client_flush_wait(struct p9_client *c, struct p9_rpc *rpc) {
             (void)client_debug_stop_park(c, rpc);
             continue;
         }
-        client_pump_or_park_locked(c, rpc);
+        client_pump_or_park_locked(c, rpc, 0);
     }
     // Staged: while my owner waits, the op may still act on its fid.
     p9_session_flush_owner_waits(&c->session, rpc->tag, true);

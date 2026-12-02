@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-10-28
+updated: 2026-12-02
 ---
 ## Purpose
 
@@ -152,6 +152,15 @@ is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests buil
 
 ## Concurrency
 
+- **`pipe_frame_fits(write_end, need, pw)`** (vote M65, 2026-12-02): the 9P
+  transport's room sample for a pipe-backed mount's tx. Under `r->lock` it
+  answers whether a whole frame of `need` bytes fits (`PIPE_BUF_SIZE - count
+  >= need`, the `CNBFRAME` write's own test) or the next write fails at once
+  (either end hung up or closed, or not a pipe's write end), and files `pw` on
+  `r->poll_list` with the sample, so a read that frees room after it walks
+  the hook. False for a frame larger than the ring. The 9P client's
+  back-pressured sender waits on it beside reply progress
+  ([[sub-kernel-ninep-client]]); it adds no wake site.
 - **The ring's list walk is a REF-owned deferred record** (the poll chunk,
   2026-10-28, [[chg-2026-10-28-poll-hook-walks]]): all five `r->poll_list` walks are
   `poll_wake_deferred(&r->poll_owed)`. A pipe that is a 9P transport's tx is

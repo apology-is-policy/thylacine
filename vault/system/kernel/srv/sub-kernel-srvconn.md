@@ -12,7 +12,7 @@ hazards: [haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-11-12
+updated: 2026-12-02
 ---
 ## Admission (October 1, D7)
 
@@ -166,6 +166,15 @@ conn's HUP/ERR, with the hook filed on `poll_list` under both chan locks
 ([[sub-kernel-ninep-transport]]). It is called under the 9P client's
 `c->lock`, so `c->lock` ranks above `c2s.lock`; every s2c fill already
 walks `poll_list`, so no new wake site was needed.
+
+**Room** — the transport's `send_ready` op (vote M65, 2026-12-02) is
+`srvconn_client_send_ready(cn, need, pw)`: c2s free space >= `need`, or a
+send that fails at once (c2s at EOF, `need` past the ring), with the hook
+filed on `poll_list` under `c2s.lock` -- the lock every c2s drain holds while
+it consumes, before its walk (`srvconn_server_recv`'s `poll_wake_deferred`),
+so room freed after the sample finds the hook. The 9P client's back-pressured
+sender waits on it beside reply progress ([[sub-kernel-ninep-client]]): a
+server may read requests and hold their replies. No new wake site.
 
 **Transport calls** (sentinel returns, not -EXXX):
 

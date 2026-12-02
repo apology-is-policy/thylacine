@@ -72,6 +72,14 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end);
 // c->lock. False -- and nothing done -- for anything but a pipe's write end.
 bool pipe_hangup_write(struct Spoor *write_end);
 
+// Whether a whole frame of `need` bytes fits the ring a pipe's write end feeds
+// (a CNBFRAME write commits whole frames only), or the next write fails at once
+// (an end hung up or closed, or not a pipe's write end). False for a frame no
+// ring could hold. With `pw` non-NULL the hook goes on the ring's poll list
+// under the ring lock, where every read walks it. Spinlock only, so it is legal
+// under the 9P client's c->lock.
+bool pipe_frame_fits(struct Spoor *write_end, long need, struct poll_waiter *pw);
+
 // Read a pipe's read end without sleeping, whatever its O_NONBLOCK: what it
 // holds, 0 at EOF, -T_E_AGAIN when it is empty. For the kernel's own reads of
 // an end it shares with EL0 (the 9P transport), where the shared flag is not

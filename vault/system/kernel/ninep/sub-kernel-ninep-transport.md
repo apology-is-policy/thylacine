@@ -3,7 +3,7 @@ id: sub-kernel-ninep-transport
 type: sub
 title: "9P transport core + backends"
 parent: moc-kernel-ninep
-code: [kernel/9p_transport.c, kernel/9p_spoor_transport.c, kernel/9p_srvconn_transport.c, kernel/9p_transport_loopback.c, kernel/9p_transport_mq.c, kernel/include/thylacine/9p_transport.h, kernel/include/thylacine/9p_srvconn_transport.h, tools/test-9p-progress.py, tools/host-tests/9p-progress.c]
+code: [kernel/9p_transport.c, kernel/9p_spoor_transport.c, kernel/9p_srvconn_transport.c, kernel/9p_transport_loopback.c, kernel/9p_transport_mq.c, kernel/include/thylacine/9p_transport.h, kernel/include/thylacine/9p_srvconn_transport.h, kernel/test/test_9p_srvconn_transport.c, tools/test-9p-progress.py, tools/host-tests/9p-progress.c]
 audit: hard
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -12,15 +12,15 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-10-28
+updated: 2026-12-02
 ---
 ## Purpose
 
 The frame-aware byte pipe between [[sub-kernel-ninep-session]] and whatever
 carries the bytes. The core (`9p_transport.c`) does framing validation and
 partial-read aggregation; a backend vtable (`struct p9_transport_ops`)
-supplies `send`/`recv`/`close`, a mandatory readiness op `recv_ready` and a
-NULL-permitted `hangup`. Four backends exist: **srvconn** (the production one — every live mount:
+supplies `send`/`recv`/`close`, a mandatory readiness op `recv_ready`, a
+NULL-permitted room sample `send_ready` and a NULL-permitted `hangup`. Four backends exist: **srvconn** (the production one — every live mount:
 Stratum system FS, per-user homes, netd `/net`, corvus), **spoor** (a
 Spoor-pair adapter; the SYS_ATTACH_9P pipe path), **loopback** (the
 single-slot synchronous test responder), **mq** (the multi-in-flight
@@ -36,6 +36,7 @@ struct p9_transport_ops {
     int  (*close)(void *ctx);
     bool (*recv_ready)(void *ctx, struct poll_waiter *pw);  // MANDATORY
     int  (*recv_now)(void *ctx, u8 *buf, size_t cap);       // MANDATORY
+    bool (*send_ready)(void *ctx, size_t need, struct poll_waiter *pw); // NULL-permitted
     void (*hangup)(void *ctx);                              // NULL-permitted
     void *ctx;
 };
@@ -61,6 +62,18 @@ struct p9_transport_ops {
   [[sub-kernel-ninep-dev9p-poll]] kthread) pump a client only when it says
   ready and otherwise sleep on the hook. `p9_transport_init` refuses an ops
   table without it; `p9_transport_recv_ready` is the core's forwarder.
+- `send_ready` (vote M65, 2026-12-02; NULL-permitted): whether a send of one
+  whole frame of `need` bytes would not back-pressure now -- the frame fits,
+  or the next send fails at once (a torn or closed backend). With `pw` it
+  files the hook on the backend's readiness list in the same critical section
+  as the sample, and every drain of the client->server direction walks that
+  list. Called under `c->lock`, like `recv_ready`. A back-pressured sender
+  waits on it beside reply progress ([[sub-kernel-ninep-client]]): a server
+  may read requests and hold their replies, and the room it frees is
+  announced by no reply. A backend that cannot say leaves it NULL (loopback,
+  mq, the Loom protocol client's unused table): no hook, and its sender waits
+  for a reply as before. `p9_transport_send_ready` forwards it (a CLOSED
+  transport is ready; a NULL op is false with no hook).
 - `recv_now` (LOOM.md 8.6, the 2026-10-06 S-3 amendment): read what is
   waiting, never sleeping -- `1..cap`, `0` EOF, `-1` error, or
   `P9_TRANSPORT_EAGAIN` when nothing is. The pump reads with it alone, so no
@@ -129,6 +142,12 @@ c2s/s2c rings):
   sets `eof`, and it sets both rings' together, so ERR never reports a stream
   whose recv would still block. Witness:
   `9p_srvconn_transport.recv_ready_tracks_s2c`.
+- `send_ready` → `srvconn_client_send_ready(cn, need, pw)`: c2s free space
+  >= `need` (or c2s at EOF, or `need` past the ring: the send fails at once),
+  sampled under `c2s.lock` with the hook filed on `cn->poll_list`, which the
+  server's c2s drains walk (`srvconn_server_recv` and its blocking twin).
+  Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` and
+  `..._self_pump`.
 - `hangup` → `srvconn_teardown` alone: EOF on both rings and every party
   woken, so the server's worker leaves its serve loop at the death rather
   than at the last unref. It frees nothing; the adapter's ref stays for
@@ -151,7 +170,11 @@ or the HUP/ERR of a closed writer, whose recv returns EOF at once); EL0
 attaches pipes only (`sys_attach_9p_ends_are_pipes`), whose poll files the
 hook with its sample under the ring lock. A Dev with no `poll` cannot say, so
 it reads as ready and the pump blocks in its recv as an unconditional reader
-would (the tests' mocks only). Its `hangup` calls
+would (the tests' mocks only). Its `send_ready` asks the tx pipe whether the
+whole frame fits (`pipe_frame_fits`, the `CNBFRAME` write's own test under the
+ring lock, the hook filed with the sample; vote M65); a tx that is not a pipe
+(a kernel-internal caller's non-blocking mock) cannot say: no hook, and the
+sender waits for a reply. Its `hangup` calls
 `pipe_hangup_write` on the tx, so the server's reader drains what was sent
 and then reads EOF while the endpoint stays with the transport until close
 ([[sub-kernel-pipe]]). Only a pipe can be hung up without closing it; any

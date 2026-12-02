@@ -817,6 +817,19 @@ long srvconn_client_send_frame(struct SrvConn *cn, const u8 *buf, long n) {
     return put;
 }
 
+bool srvconn_client_send_ready(struct SrvConn *cn, long need,
+                               struct poll_waiter *pw) {
+    if (!cn || cn->magic != SRV_CONN_MAGIC) return true;
+    if (need <= 0) return true;
+    struct srvconn_chan *ch = &cn->c2s;
+    spin_lock(&ch->lock);
+    bool ready = ch->eof || need > (long)ch->cap ||
+                 (u32)need <= ch->cap - ch->count;
+    if (pw) poll_waiter_list_register(&cn->poll_list, pw);
+    spin_unlock(&ch->lock);
+    return ready;
+}
+
 long srvconn_client_recv(struct SrvConn *cn, u8 *buf, long n) {
     if (!cn || cn->magic != SRV_CONN_MAGIC) return -1;
     if (!buf || n < 0) return -1;

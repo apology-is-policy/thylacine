@@ -115,6 +115,19 @@ static bool spoor_transport_recv_ready(void *ctx, struct poll_waiter *pw) {
     return (rev & (POLLIN | POLLHUP | POLLERR)) != 0;
 }
 
+// Room in the tx pipe for the whole frame, sampled with the hook filed under the
+// ring lock. A tx that is not a pipe (a kernel-internal caller's non-blocking
+// mock) cannot say: no hook, and the sender waits for a reply.
+static bool spoor_transport_send_ready(void *ctx, size_t need,
+                                       struct poll_waiter *pw) {
+    struct p9_spoor_transport *st = (struct p9_spoor_transport *)ctx;
+    if (!st || st->magic != P9_SPOOR_TRANSPORT_MAGIC) return true;
+    struct Spoor *tx = st->tx_spoor;
+    if (!tx || !tx->dev) return true;
+    if (tx->dev != &devpipe) return false;
+    return pipe_frame_fits(tx, (long)need, pw);
+}
+
 // A pipe -- the only rx EL0 can attach, an end it may also hold -- reads
 // without sleeping. Any other Dev's read may sleep and nothing can ask it not
 // to (its poll may be absent, or coarser than its read), so recv_now refuses
@@ -188,6 +201,7 @@ struct p9_transport_ops p9_spoor_transport_ops(struct p9_spoor_transport *st) {
     ops.close = spoor_transport_close;
     ops.recv_ready        = spoor_transport_recv_ready;
     ops.recv_now          = spoor_transport_recv_now;
+    ops.send_ready        = spoor_transport_send_ready;
     ops.hangup            = spoor_transport_hangup;
     ops.ctx               = (void *)st;
     return ops;
