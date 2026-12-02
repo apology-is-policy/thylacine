@@ -22,6 +22,38 @@ needed the operator.
 
 
 ---
+## 2026-12-01/02 (corona, 22:49Z-00:35Z): the round 21 close's kill check; a regression found building a killer
+
+The second self-test of the draft passed (st27_b, ff0006d0: 1648 cases, 344 through clang). Before the kill check I
+re-validated the mutants on that checker: five of patch21k's 50 arms had lost their anchors when the precision fixes
+moved code (k16, k19, k23, k46, k47), and 29 older arms from earlier batteries had too. The older ones are re-anchored
+in muts_r29b.py (25 arms, the same fault in each rewritten line; r24:e1/e2 are r29:k34/k35, and r26:g5b is now the
+line's own meaning). I added 21 arms for the type-tracking continuations (pick, held, tied, once, preceding) and for
+untyped()'s new skips. The kill check (r19-live/s33/k29, frozen copies) started at 22:52:58Z with 117 arms.
+
+By 00:34Z 52 had finished and 22 had survived. Each survivor so far has a killer except three. The killers are in
+s33/k29x.py; each was checked with clang, F adds nothing on any of them, and most are masks on the round 20 close
+too (instances of round 21's findings the fix covers). Two are precision killers: for k20b and k36 the mutant reads a
+group as a declaration's and gives a false red where the real checker reads nothing. Several needed a second try,
+because my first shape took another path: a paste's call before a group is k14's line only inside a body, and an
+opener mutant falls back to True at a statement boundary unless a bare `(` opener stands before it.
+
+Building k27's killer turned up a defect. In `A(0, ;) WITH(..)` with `#define A(...) M(__VA_ARGS__, 0)` and
+`#define M(a, b, ...) b`, C reads `; ({ .. });` and declares h. The text legs read b's argument in place as `0` and
+miss it; F catches it. e0f798a8 was red, so this is a regression of the round 20 close: its head rule asks
+stmt_begins() through a parameter's argument without the moved-comma check yields() has. Two older siblings, where
+the call omits the argument a moved comma supplies, are in both paths. Enqueued as S29-27 (OPEN-BUGS 00:05:15Z,
+widened 00:06:55Z) before the fix. patch21l asks brings_comma() before the omitted test in both paths; every shape
+of it now reads as C does, and three mutants of the new lines each have a killer. The checker is now 2fab1e39: built,
+not yet self-tested, because the kill check holds the host. The final battery will re-run muts_r28 and muts_r29 on
+the final code, since patch21l changed it after the kill check started.
+
+Open: k24 (head_leaf asked with nothing painted) and k26 (brings_comma for any parameter) look equivalent: every
+divergent shape I can build is invalid C. Each needs a probe of its exact path over every case and shape. k38 (past
+64 configurations, False) needs a killer that pins the fail-safe; my first one is green on the real checker too.
+Docs (GATES.md, row 407, the hwcap dossier) and the commit message are drafted on ow, waiting for the counts.
+
+---
 ## 2026-12-01 (corona, 21:52Z-22:46Z): round 21's findings reproduced and fixed in a draft; the mac's disk filled
 
 The reproduction (work/nov03-mm1/r21rep, rep.sh) ran each of the reviewer's 16 shape modules on e0f798a8 against the
