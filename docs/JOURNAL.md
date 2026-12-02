@@ -22,6 +22,39 @@ needed the operator.
 
 
 ---
+## 2026-12-02 (corona, 15:47Z-18:13Z): CMc was never a false positive; fin29 clears every check before the evidence run
+
+Side quest (mmio-forms gate, round 22 close), after a self-compaction at 15:45Z. Nothing landed on the gate
+branch; run29.sh (the evidence chain) is running on fin29 9866cca1.
+
+- **The CMc pin was wrong, and clang said so only once asked properly.** vg29 over cls29.out (fin29's classes,
+  15:48:03Z-15:56:20Z) gave 85 rows, 2 bad: NOPARSE CMc. q6:CMc, `return *LASTV(0, q, y);` with y a `u32 *` in
+  a function returning u32, is invalid C: clang refuses the unit, and cls.py calls a refused unit OK-CLEAN when
+  the text is quiet -- the blind spot I had named an hour earlier and then reasoned past. The 15:44Z decision
+  ("patch22k re-opens a false positive; pin CMc LFP, fail-safe over fail-open") rested on that refusal. Valid-C
+  shapes of the same discarded dereference (s33/k32/cmv.py CMd `return *LASTV(0, q, y);` with `u32 y`, CMe
+  `(void)*LASTV(..)`, CMf `(*LASTV(..), 0)`, CMg `*LASTV(..);`): clang SEES `*q` in each -- a volatile read in a
+  discarded comma operand is still an access -- fin29 red on all four, fin28 missed all four. So patch22k is
+  exact, opens no false positive, and the mask the draft opened was wider than S7. OPEN-BUGS S29-37 UPDATE
+  15:59:39Z supersedes the decision; gen24's CMc LFP row became CMd [PTR]. The other bad row, SA21, compiles its
+  access only under CONFIG_A (cmv SA21C with -DCONFIG_A: OK-RED, as its row says). Lesson: a classification
+  that rests on "clang sees nothing" needs "clang parsed it" beside it, every time.
+- **A miscount**: the kill check killed 19 survivors, not the 20 my 15:50Z summary said (19 + 3 equivalent + 4
+  argued + i3 = 27).
+- **fin29 rebuilt** (one case line differs): md5 9866cca1. Self-test 1803 cases, 358 through clang, RC 0
+  (st_r29.out). Every LFP/GAP shape in cls29, row or not, is a listed family (triage 16:06Z).
+- **kc32** (16:04:42Z-16:29:52Z): the 19 killed again (b1 b3 b4 a3 by RecursionError on the cycles), the seven
+  disposed survivors survive, i3 skips (its text is the checker's now).
+- **rg29** (fin27 vs fin29 over 2278 shapes, 16:30:23Z-17:57:48Z): 90 verdicts move; against clang, 44 false
+  reds cleared, 44 masks fixed, OY3 (invalid C) and OZ1 (a configuration only an #ifdef compiles). No mask
+  opened.
+- **probe_eq11** (every case + 2278 shapes): b5 a5 a7 i2 j4 never diverge where reached; h4 only on OY3; g6 only
+  locally in param_head() on GX1 GX3-GX6, and the whole g6 mutant of fin29 equals it in every verdict there, F
+  too. The four arguments stand as written in the commit draft.
+
+Next: run29.sh's results into the commit message and GATES' battery sentence, then the commit on the gate branch,
+the bundle, and round 23 (brief drafted: work/nov03-mm1/mfl-audit-r23-prompt.txt).
+
 ## 2026-12-02 (corona, 14:32Z-15:50Z): the kill check's survivors mostly killed; S29-37, a mask the close opened
 
 Side quest (mmio-forms gate, round 22 close), after a self-compaction at 14:32Z. Nothing landed on the gate
