@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-12-01 11:28Z to (running): Stratum vote 165, device identity, spec first; OPEN-BUGS (bd)
+## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
 **(bd), found while the gate waited.** `ci/aq-5`'s macos-15 Manager job
 failed one leg of `tests/manager_keys.py`, "a full terminal and the key to
@@ -734,6 +734,19 @@ kora. TLC nests its checkpoint under `-metadir` in a timestamped
 directory, and a recovery with another `-fp`/`-seed`/`-workers` can count
 wrong (TLC warns), so the script records them at the first leg. The
 resume carried on from 397993 states without a warning.
+
+The gate (`iw/lease-id.sh` on `35f8cc21`, 07:41Z-08:17Z) was green
+throughout: ctest 89/89, cargo 240, the gcc set over the 12 changed C
+files with and without CI's sanitizer flags, the touched tests whole, the
+smokes, the Thylacine cross-build, `manager_keys` 454 ok and the held legs
+three times more. `ci/id-2` (run 46834817113) matched the base job for
+job, with identical leak summaries; under ASan `test_sync_multi` passed
+all 128 before LeakSanitizer reported the base's leak, so the new tests
+did run there. Landed: Stratum main `5556fd9f`, a squash of `id` whose
+tree I checked against the branch, fast-forward from `0cc4eb32`, on
+GitHub. The Codeberg push was refused for want of credentials; Codeberg
+is best-effort and was already 327 commits behind. The Thylacine pin bump
+and `pool.img` rebake wait for aux's HOLD.
 
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
