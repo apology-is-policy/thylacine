@@ -22,6 +22,39 @@ needed the operator.
 
 
 ---
+## 2026-12-02 (corona, 12:35Z-14:30Z): the round 22 close built and self-tested; its kill check leaves 24 survivors
+
+Resumed from a self-compaction. The full draft (22a-22i, cmf_r28l 2a5a8ee4) self-tested 1705 of 1708; the three failures were
+each a flip the draft owes (KXC1's and KYG2's pins, and an F row whose stand-in false positive 22i removed). Nothing else moved.
+
+**S29-28 landed, extended (patch22j).** untyped(), list_head() and param_head() now read a macro body's parameter as its
+argument, as C substitutes it, with sub threaded from every caller. ST1-ST4 (the reviewer's F6b), FP1, FP2 and XPQ clear; F
+sees nothing on each. ST5 stays red, a macro's call supplying the type before the `*`: untyped() reads a type lexically, as
+decl_type() does everywhere, so it is listed, fail-safe. The 22j self-test failed exactly the three further flips (FP1, FP2,
+KXPQ).
+
+**S29-31 kept listed, a reversal.** The triage had said "land extended". A probe (s33/k32/at0.py) showed the text legs place a
+body's own `g[x]` at each use through a template conditioned only on what names bind there; an index an argument supplies
+(`AT([0])`, `MB(g, [0])`) needs a template conditioned on an argument's first token, in A, D and E, at every nested use. That
+is the already-listed "body ends in the base after an operand" family, and F refuses it in every built unit. The reason is in
+the triage and OPEN-BUGS; round 23 may re-weigh it.
+
+**Cases checked against clang, not against the checker.** To set each new case's expectation I made a probe copy of the
+checker whose F leg ignores the text reports (s33/k32/cmf_mute.py), so F lists every access clang sees, and classified 216
+shapes (s33/k32/cls.py): 120 right reds, 67 right cleans, and 29 others -- each a listed family, a configuration only an
+#ifdef compiles (OZ1, SA21: the text legs read every configuration, so their red is right), or invalid C. gen24 adds 60 text
+and 9 F cases; cases24 flips five pins to precise. One wrong turn: the restood F row, `*(k + p) = G(p, q)`, did not compile (it
+assigns a pointer to an integer); the self-test caught it through F's parse refusal, and `*(k + p) = 1; (void)G(p, q);` replaced
+it. The final checker fin28.py (df5e2311) self-tests 1777 cases, 357 through clang's AST, all as expected.
+
+**The kill check (s33/k31/kc31.out, 13:06Z-14:28Z).** muts_r31's 47 arms over 22b-22j: 23 killed, 24 survived. muts_r30 (22a's
+arms) all skipped, because 22b rewrote the loop they anchored on; they are re-anchored as muts_r30b and running. Each survivor
+is owed a killer case (the final right, the mutant wrong, clang agreeing) or an argument with a probe and a premise shape; the
+list and the first killer ideas are in mfl-triage-r22.txt. One process note: the self-test of the rebuilt checker started a
+minute before the shape classifier finished, two heavy runs overlapping briefly (duration only, results unaffected).
+
+Nothing is committed on the gate branch yet; the commit draft is work/nov03-mm1/mfl-commit-r22.txt.
+
 ## 2026-12-02 (corona, 11:02Z-12:32Z): round 22 reports twelve P3; S29-35 widened; a draft close for all of it
 
 Resumed from a self-compaction at 11:02Z, with the round 22 reviewer (Opus 5.5 xhigh, same family) running on the round 21 close
