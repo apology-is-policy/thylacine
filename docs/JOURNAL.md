@@ -401,6 +401,26 @@ op refused at admission had already set it, which would floor a commit
 holding a delete admitted on the reserve. The fs core is written but
 uncommitted (builds except the four functions its claim sites will
 call; patch `iw/bn2b2-wip.patch`).
+
+**2b-3: the claim sites, and four places the plan was wrong.** bn-fix
+`8c405ac5` (WIP, suite not run) adds claims to every op class except
+migrate and the dataset and snapshot creates. Four things changed
+on the way. (1) A create's fresh-inode pin can leave its span and let a
+commit in mid-create (`fs_txn_pin_fresh`), so its re-entry re-admits,
+and a rollback free left outside any span is admitted alone or leaks
+loudly. (2) A fixed claim at buffered insert is unsound: a drain that
+fails part way is retried any number of times in one epoch, writing
+again each time. Each insert now pays into a per-inode IOU that the
+drains spend, and any shortfall is admitted at the drain. A refusal
+there must not wedge the reclaim (it wrote nothing; the fs is full, not
+torn). (3) The worst-case bound makes one 64 MiB direct write claim more
+than a small metadata area holds, which would refuse it on an empty
+filesystem. Direct writes now go a recordsize per span, each with its
+own size update, and the promote loop got a per-extent gate in place of
+its between-records yield, for the same reason. (4) A reach read in one
+epoch is wrong in the next, so each claim stamps the epoch it read its
+reach in, and a stale reach counts every message. The 2b-2 store math
+counted one allocator entry per piece; it is one per replica.
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
