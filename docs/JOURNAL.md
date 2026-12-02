@@ -22,6 +22,84 @@ needed the operator.
 
 
 ---
+## 2026-12-02 08:27Z onward: after the land -- what vote 168 must ask, two defects found, the (bi)/(bh) models, (ba)
+
+**The resilver, read before it is designed.** Vote 167 chose a resilver
+pass that re-points every record holding a copy on a slot that left. I
+checked that option against Stratum main `5556fd9` before writing code,
+and two of its premises do not hold. First, `ex_mount_validate`'s
+shared-replica check walks only the live datasets, clones included
+(`extent_index.c` `ex_global_walk_locked`). Snapshot trees are frozen,
+so re-pointing a record leaves every snapshot naming the departed copy.
+Second, a dropped block is routed by its record's birth gen, not the
+copy's: `sync_drop_paddr_locked` calls `sync_record_holds_count(ds,
+birth_gen)` first, and HOT drops pass the record's gen (`sync.c:9027`,
+`:11987`). A copy added later to a clone's inherited record would
+therefore never be freed. Cold data is the easy case: one pool-wide CAS
+entry per hash, so re-pointing it fixes every view. A research agent
+read OpenZFS, Linux btrfs and bcachefs from source; its report is
+`stratum-private/iw/resilver-heritage.md`. None of the three re-points
+live records only. ZFS and btrfs, the two with frozen snapshots, both
+remap: ZFS through the indirect vdev mapping after a removal, btrfs
+through an experimental remap tree it is adding to stop rewriting
+references. Draft of the vote: `iw/vote168-draft.md`. It waits until
+kora's lease ends, since I don't ask while a lease is held.
+
+**Two defects found while grounding it, both enqueued.**
+- (bj) P1. Stratum ARCHITECTURE 4.5.4 says metadata is at least as
+  redundant as data. As built, every metadata block comes from device
+  0's allocator, one copy (`sync.c:311`, keyschema `:3916`), and the
+  pool refuses failing, removing or replacing device 0 (`pool.c:666`,
+  `:758`, `:888`). A mirrored pool survives losing any device except
+  device 0, and scrub cannot repair a bad metadata block. Fixing it is
+  a format change, so it goes to the vote.
+- (bk) P2, latent. An online replace copies the old slot's ranges to
+  the new one and throws the old -> new pairs away (`sync.c:6847`
+  `(void)old_paddr; (void)new_paddr;`). The copies are orphans holding
+  counts no record owns, and scrub calls an unowned block OK. Nothing
+  outside the tests calls the replace.
+
+**(ao) is still half open.** Placement after (be) skips a slot with no
+device, but a present FAULTED or EVACUATING slot still gets new
+replicas; the code comment says so. That folds into the resilver
+design: with FAULTED skipped, a fault's missed writes are just
+under-replicated records, the case a re-replicate pass already covers.
+
+**(bi) and (bh) modelled first, as vote 167 asked** (bi-work `cfe83807`,
+`b38e8f4a`; SANY clean on kora; TLC waits for kora's memory, 2.3 GB
+free beside the two long lanes).
+- (bi): `DeadOpenTwo` mounts the survivor's newest content of a
+  two-device roster, and its claim carries the survivor's one-device
+  roster. I expect the model to refute the unguarded form: if the
+  other disk later ran alone, no disk records it, and a dead open on
+  the stale disk would roll back acknowledged work.
+  `TwoDeadNewest` names that operator assertion, and
+  `roster_twodead_stale_buggy.cfg` is the refutation to run.
+- (bh): contents now record FAULTED devices (`cfail`). Writes skip
+  them, the quorum still counts them, and the dead open rejoins the
+  ones it reads (`DeadRejoins`, property `DeadClaimReachable`). The
+  script that wrote it checked each action for a variable both
+  assigned and left UNCHANGED, which would silently restrict the model
+  rather than fail. It caught one: `MountAs`'s read-only branch.
+
+**(ay) item 2 became an invariant, not an action** (`559c7ac4`).
+`Pick(X, _)` reads only `X`'s devices, so the code's plain re-check
+after a scan either mounts what the scan answered or refuses. The
+model's direct mount is a superset for safety. What the re-check can
+add is a refusal, and `ScanOpenRechecks` checks that it never refuses
+an answer when every readable device is handed in.
+
+**(ba) fixed, not landed** (ba-work `dd23d2db`, CI `ci/ba-1` run
+46848050103). Each test now runs in a forked child, and the parent
+gives the verdict: exit 3 for failed assertions, distinct from ASan's
+1; another exit code with its number; a crash with its signal. The
+child calls `exit()`, so LSan and gcov run per test. A mutant that
+runs the test in-process turns the crash self-test red. One alarm was
+mine: the in-process run of `test_sync` seemed to end without its
+summary line. The summary is there; two lines of buffered stdout from
+an earlier test were flushed after it at exit.
+
+---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
 **(bd), found while the gate waited.** `ci/aq-5`'s macos-15 Manager job
