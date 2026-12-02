@@ -204,6 +204,43 @@ For (ae)'s own test, a sabotage that frees a node the full dead list
 refuses fails rollback at every size I tried. Fewer, larger commits
 keep the same coverage, 558 snapshot nodes copied, in 20 s instead of
 47 locally (`iw/ae-measure.txt`).
+
+**A test's slowness led to two Stratum defects.** I read
+test_fs_windows to see why it took 89-314 s under the Linux sanitizers and
+1.5 s without them. Its counter threads call `stm_dirent_count_for_dir`,
+and that function's only production callers, rmdir and rename onto a
+directory, use it to decide emptiness. It walks every record of the
+directory holding the dirent index's one mutex inside the pool's global
+transaction lock. A probe measured ~70 ns per record, and a loop of
+rmdir on a 10,000-entry directory cut a creator elsewhere from 38,602
+creates in 2 s to 2,241 (OPEN-BUGS (bm), P2). The fix on branch `ae`
+(`f99390bf`) stops at the first live record; a sabotage that keeps
+walking turns its test red, 2,000 records read against 1. Unlinked
+names stay as tombstones (`dirent.c:894`), so a directory that once
+held a million names still costs a million reads. Bounding that is a
+format or model change, so it goes to vote 169.
+
+The second defect came from the probe itself. Its creator filled the
+16 MiB test device, and unmount answered ENOSPC. A probe built to test
+that showed creates are never refused: the commit fails, the filesystem
+wedges, and after a remount even unlinks cannot commit, so the pool
+cannot be cut down (OPEN-BUGS (bn), P1). At Thylacine's own sizing, a
+2.5 GiB pool with the default 64 MiB area, it wedged at 91,999 empty
+files. The root cause is a design gap. ARCH 6.5 sized that area at
+0.1% of the device for the allocator's own nodes. Phase 9.6 then moved
+every metadata tree into it, and no design document ever weighed the
+capacity. An earlier session had hit the same ENOSPC in a bench and
+closed it as bench sizing. The fix needs a decision on where metadata
+lives, drafted as vote 169.
+
+**The CI margins, measured.** Probe branches split each isolated
+test's time. On macOS ThreadSanitizer, fork costs 116-127 ms before the
+child runs and exit about 60 ms; the runner's own wait is about 11 ms.
+That cost is the OS, not the runner, so a tsan build now multiplies
+every TIMEOUT by 3 (`56f03341`). test_fs_windows's time was one test
+whose two counters starve the creator. A 50 us pause takes it to about
+1 s, and the counts still meet the windows on every build. My first
+probe died on macOS because macOS has no `timeout` command.
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
