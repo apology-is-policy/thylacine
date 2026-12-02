@@ -22,6 +22,45 @@ needed the operator.
 
 
 ---
+## 2026-12-02 (corona, 00:37Z-01:11Z): the kill check's remaining survivors killed; a new listed false positive
+
+After the self-compaction the kill check (s33/k29, 117 arms on ff0006d0) was still running. Every survivor since has a
+killer except p4. p4 changes pick()'s last branch, which only an answer equal to "v and t" reaches, and no route
+through the head rule builds one: every continuation is combined with OR or with constants. k24 and k26 are argued
+equivalent as before. All three go to a probe of their exact sites over every case and shape
+(r19-live/s33/probe/probe_eq7.py, smoke-tested). The killers (s33/k29x.py; clang compiles each, F adds nothing on the
+real checker): KX48 for the follows() memo keyed by the body alone (one body asked under two seen sets in one
+outermost question), KXP1-KXP3 for pick(), KX38 for opened()'s fail-safe, and before they ran KXR1, KXPP, KXT1, KXA1
+and KXU2-KXU5 for the type continuations and untyped()'s skips. gen23 is now 101 T + 3 F; the rebuilt checker is
+61d0c555, every battery anchor counts once on it, and the 28 older arms stale since the round 20 close are each
+covered by a re-anchored copy.
+
+Wrong turn: my k38 shape X38 was green on the real checker as well, and I had guessed why (configurations counted
+once?). An instrumented copy showed opened() was never called for it. Its block sat in a plain group, and landing()
+answers before any opened() call. KX38 puts the block in a call an expansion opens, behind eight #if chains, where the
+configurations explored first all match a text `(`. The search spends its 64 there and answers True; with five inner
+chains it finds the call by itself (X38f, the control).
+
+Pre-testing pp1 turned up S29-28 (OPEN-BUGS, enqueued before any change): `MUL(int, *) UNSEEN(volatile u32 *h);` with
+`#define MUL(a, x) a x` is red on the draft and green on fin25, a false positive that round 21's `*` rule adds.
+untyped() reads parameter `a` as no type. It is the mechanism of the listed FP1 (`PTR(u32) f(..)`), but the listed
+wording named only a body's own `*`. The wording is widened to "an expansion ends in a `,` or `*` that a parameter's
+argument heads with a type" (doc24, the dossier, row 407), and KXPQ is pinned beside FP1. The precise fix, untyped()
+reading a parameter as its argument, is offered to round 22.
+
+Checking k24's premise turned up a candidate mask. Its premise holds: after a painted macro's call (a plain function
+call), a statement expression's `(` is that call's argument list and never compiles (XQ1-XQ3). But an operator-led
+statement-expression macro there (`#define WOP(d, i, b) + ({ d = i; b; })` in tools/u.h) does compile, and every
+checker back to cmf_e11 misses its access while F sees it (S29-29, enqueued first). It is the docstring's listed
+residual: the text names WOP but reads no body for it, so the call counts as a word the text cannot see, with no `=`
+in its group, after a `)` whose call ends where neither a statement nor an operand may stand. Controls: WOP's body in
+the unit is caught (XQ7), an `=` in the group is caught (XQ9), and an undefined word in WOP's place is missed alike
+(XQ8). Disposed as listed.
+
+Running: the kill check (muts_r28's 46 arms still to come; it never ran to completion before), then run28.sh (armed:
+the self-test of a frozen 61d0c555 copy, then probe_eq7), then run26.sh (about 6-7 h), the commit on ow, and round 22.
+
+---
 ## 2026-12-01/02 (corona, 22:49Z-00:35Z): the round 21 close's kill check; a regression found building a killer
 
 The second self-test of the draft passed (st27_b, ff0006d0: 1648 cases, 344 through clang). Before the kill check I
