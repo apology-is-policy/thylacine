@@ -371,6 +371,36 @@ module documents. Logged as (bs); engines are now called unlocked,
 pinned by pending_flush or engine_busy. Fixed in `b5d1ff10`; the full
 suite passed 93/93 on `04dd7333` with the oracle armed; ci/bn-2 runs
 at `b5d1ff10`.
+
+**Part 2b: the bound had to get tighter before admission could use
+it.** The per-op inventory (stratum-private `iw/bn-part2b-ops.md`)
+showed what 2a's "one leaf split per insert" costs a data write: a
+drain's pieces are bounded only by its blocks under fragmentation, so
+an 8 MiB write claims up to 2048 inserts, more than half of a default
+64 MiB metadata area (bootstrap = max(64 MiB, device/1024)). Two terms
+fix it without giving up soundness. Bytes: a leaf takes one message at
+a time and splits byte-balanced, every entry is at most 5408 bytes, so
+a product holds at most cap/2 + e and re-splits only after 2704 more
+bytes. Reach: an inode's extents lie in one key range, and a new walk
+over internal nodes counts that range's leaves. On a 109-leaf tree,
+3000 ranged inserts wrote 68 nodes against a bound of 203 (385
+unranged, over 3000 under 2a's terms), `0ee7cfd2`. A sabotage caught a
+gap in my own test: the engine test never reread a node from disk, so
+the decode-time counts (2a's and the new bytes) were never exercised;
+the test now continues in the engine it reopens. ci/bn-2 confirmed
+(bs): the lock-order reds are gone from test_ctl, test_fs,
+test_fs_snapshot_lists and test_send_recv on both Linux TSan jobs; what
+is left matches the base. Designing the fs side, carrying an op's claim
+across a mid-op commit turned out to be unsound (the carried claim was
+admitted against space the commit then used), so the rule became: a
+claim never straddles a commit. Every mutation already sits in an
+fs->txn span that a commit waits out, so the claim is admitted when the
+span begins and re-admitted whole if a later span finds the epoch
+moved. And the growing mark moved from the guard to the admission: an
+op refused at admission had already set it, which would floor a commit
+holding a delete admitted on the reserve. The fs core is written but
+uncommitted (builds except the four functions its claim sites will
+call; patch `iw/bn2b2-wip.patch`).
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
