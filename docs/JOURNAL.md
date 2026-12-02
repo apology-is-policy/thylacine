@@ -421,6 +421,41 @@ its between-records yield, for the same reason. (4) A reach read in one
 epoch is wrong in the next, so each claim stamps the epoch it read its
 reach in, and a stale reach counts every message. The 2b-2 store math
 counted one allocator entry per piece; it is one per replica.
+
+**2b-4: the hang was a test hook, and the bound was 1000x too pessimistic
+on data (vote 171).** The test_fs_write_path "hang" (scratchpad
+`wp2.sample`): the main thread sat inside rename's span in the
+free-cleanup hook, waiting for the writer to report it was reclaiming;
+the writer's new admission was refused, so it went to the pressure
+commit, which takes the same txn write lock under SH as the reclaim but
+had no test hook. The fs waited correctly; the test's handshake never
+fired. A separate pressure hook fixed it, and the mid-rename legs now
+report which commit they exercised (both paths stay covered). Migrate
+got a gate under s->lock, asked before the whole-inode path and each
+per-extent step; the dataset and snapshot creates and property sets
+claim their store growth; a new TESTING oracle checks every store's size
+after each commit against what was claimed. `debt_after` added the whole
+commit bound to both internal nodes and leaves; it now adds only the
+splits and new levels. The real finding came from the suite: a fresh
+128 MiB pool with an 8 MiB metadata area refused one 8 MiB write even
+after a commit (bound 268 nodes of 448 free, reserve 821). The claim
+assumed one extent record per 4 KiB block. That is sound, but a piece
+is either the rest of the write or a whole free run (sync.c:8694), so on
+a healthy pool it is about 1000x the truth. Worse, a random 4 KiB
+overwrite of a big file drains as a rewrite of its whole 8 MiB record
+and so claimed 4096 records, which would force a commit every ten such
+writes even at the 64 MiB floor (SQLite's pattern). The operator chose
+vote 171, a fragmentation budget, at 2026-12-02T22:12:41Z: extra pieces capped per epoch
+by the pool's free runs, with no run allowed to appear mid-epoch. The
+allocator side is in bn-fix `1d363ba9` (WIP, suite not run): free-run
+counts, a read-only peek for the mirror probe, and a give-back that goes
+PENDING when it would cut a new run (unless it returns a run it took
+whole). The fs side (base pieces + capped fragmentation per engine,
+drops capped per inode by its records at the epoch's first admission
+plus every put since) is next. Also found: `stm_fs_reserve` grows the
+alloc store unclaimed and its hint can split a run (fixed with the fs
+side); the keyschema is one leaf by design, capping a pool near a
+hundred datasets (OPEN-BUGS (bt)).
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
