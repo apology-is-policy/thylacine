@@ -662,6 +662,25 @@ three capped before, `roster_ack_buggy` has now finished with no
 violation, as the 10-specs results table records it (its case needs five
 devices).
 
+The kora runs on the round 3 file (lease released 02:51Z after 12.5 h):
+`roster_dead` 26178100 distinct states (depth 34) and `roster_dead_swap`
+23149548 (32) exhaust clean, as do `roster_faults`, `roster_faults_noj`,
+`roster_swap` (29268647, 33) and `roster_cc` (5660097, 32). The witness
+`roster_dead_back_reach` fails as it must, at depth 15, with exactly
+R3-F2's case in its trace. `roster_dead_back` itself is the one I cannot
+call exhausted: 3 h reached depth 21 (46178488 states, 17M queued), which
+covers the case and the start of its removal but not every interleaving
+after it. `roster_dead5` reached only depth 12 in 2 h, short of R3-F1's
+17-step trace. For both I added TLC's simulation mode (`iw/tlc-sim.sh`,
+random behaviours to depth 40), after checking that it can see a bug at
+all: on `roster_dead_nolevel_buggy` it found the violation in 9 s. Forty
+minutes each, 236666 and 577523 traces, found nothing. That is coverage,
+not proof; an overnight exhaustive run goes to the operator as a question.
+One reading I checked rather than trusted: `roster_faults_noj` gave
+counts identical to `roster_faults` to the last digit. Two logs, two pids;
+the joint ack is implied there, since the final reaches the added device
+first. Results row: Stratum id `5088622f`.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
