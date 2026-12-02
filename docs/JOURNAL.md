@@ -184,6 +184,26 @@ refinements: a baseline that could be one thread high, a grace counted
 in naps that macOS stretched to 7.5 s, and no outside witness for the
 in-process path. All are fixed in `74c861f8`; two P3s are tracked. The
 review is closed. (ba) lands once `ci/ba-6` compares clean.
+
+**(ba) landed: Stratum main `93ccf5d`.** `ci/ba-6` compared clean
+against the base run: the plain jobs, macOS asan, both Manager jobs and
+the 17 TLC jobs are green, and the four canary tests passed in every
+ctest job. Each tsan job failed the base's list (Linux clang tsan
+without `test_btree_engine`, the owned nondeterministic race). Both
+Linux asan jobs and the new in-process job failed `test_btree_engine`
+only, where the base also failed `test_dirent` and `test_sync_multi`.
+Stratum CI has no Thylacine leg (OPEN-BUGS (ad)), so before landing I
+cross-built stratumd with Thylacine's pouch toolchain from the branch:
+rc 0, no warnings, as on the base. The land is one squash commit, and
+its diff against the branch is empty. GitHub has it; the Codeberg push
+was refused for want of credentials, so that mirror stays at
+`7dd103d`. The same run's durations widen (ae): under macOS TSan
+`test_corvus_mount` used 102 s of its 180 s timeout and `test_fs_phase8`
+93 s of 180; under Linux gcc TSan `test_fs_windows` used 314 s of 600.
+For (ae)'s own test, a sabotage that frees a node the full dead list
+refuses fails rollback at every size I tried. Fewer, larger commits
+keep the same coverage, 558 snapshot nodes copied, in 20 s instead of
+47 locally (`iw/ae-measure.txt`).
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
