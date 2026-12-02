@@ -22,6 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-12-02 (corona, 01:11Z-02:46Z): the kill check ends; a refuted argument, two listed residuals, run26 started
+
+The kill check (r19-live/s33/k29, 117 arms on ff0006d0) ended at 02:05:13Z with RC 0 after 11535 s: 70 killed, 47
+survived, and r28:a1/a3 skipped as known. muts_r28 had never run to completion before. Its survivors: a2 and a5 have
+killers, KXA2 (`int F(volatile u32 *h);` with `#define F(d) y; x ## d`) and KXA5 (the for-header branch). KA2, which I
+had counted as a2's killer, never reaches arg_opens(): its `int b, F(..)` has no type directly before F. j3 and e4 are
+reached only where macro_arg_spans() leaves a variadic tail apart, which my first shapes never did (their VA was in
+VARIADIC, which rejoins the tail). KXJ3 (one definition of VA splitting the tail) and KXJ3b (the call inside an argument
+a body hands to a call) kill j3 outright and e4 through F. e6 is reached only through resolve(), begin_of() and
+head_template(): KXE6, a file macro's `x[0]` handed a header macro's call, kills it through F. fin25 misses all three
+shapes (S29-22 instances this close fixes).
+
+Wrong turn, caught by the probe: I had argued r29:k26 (brings_comma() true for any argument holding a parameter)
+equivalent, on the premise that where it differs from the in-place read the text ends where a declaration-holding group
+cannot compile. probe_eq7 (every case and 1999 shapes, s33/probe/eq7.out) found it differing in K10, ORed away there by
+the other configuration. The premise was wrong: a type before an unseen word's group is a prototype, valid C. KXK26 (`T(int)
+UNSEEN(volatile u32 *h); *h = 1;`) is green as C reads it and red on the mutant. A second probe pass over the kill
+check's own shapes (probe_eq7b) and shapes built to reach S29-23's five macro_call() sites killed a15 (KXA15, a mask on
+the mutant and on fin25) and gave a11, a12 and a14 each a premise shape where it diverges locally without moving a
+verdict (the sites cover for each other). k24, p4 and e2 never diverge (p4: pick() and into() take only five forms).
+
+Two residuals, each enqueued in OPEN-BUGS before it was disposed of. S29-30, found building e4's killer, is a false
+positive back to cmf_e11: `IX((p, y)) = 1;` with `#define IX(x) x[0]` indexes y, but the documented rule counts p.
+S29-31, found building e2's premise, is a text-leg miss back to cmf_e11 that F refuses in every unit a build compiles:
+`AT([0]) = 1;` with `#define AT(x) g x`. Both are listed (the docstring; S29-30 also the dossier and row 407), pinned
+(KXC1 KXC2, KXG1 KXG2 and an F row), and their precise fixes offered to round 22, as S29-28's was. The fixes touch the
+access core at several sites and would need a kill check of their own, while round 22 is owed anyway. A slip worth
+recording: an unquoted heredoc ran the backticks in a triage note (a known trap, feedback_unquoted_heredoc), and I
+repaired the mangled line.
+
+Final checker ac7066ea (gen23 112 T + 6 F): every battery anchor counts once, self-test 1700 cases as expected (347
+through clang), 02:39-02:44Z. It is installed as fin26.py, and run26.sh (comparisons against fin25 including the
+kill check's killers, views, tree, legacy diff, the full mutant battery, sweep) started at 02:44:43Z. Open: run26's
+results, the commit on ow, the bundle, round 22.
+
+---
 ## 2026-12-02 (corona, 00:37Z-01:11Z): the kill check's remaining survivors killed; a new listed false positive
 
 After the self-compaction the kill check (s33/k29, 117 arms on ff0006d0) was still running. Every survivor since has a
