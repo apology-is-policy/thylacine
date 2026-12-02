@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-12-02 (corona, 11:02Z-12:32Z): round 22 reports twelve P3; S29-35 widened; a draft close for all of it
+
+Resumed from a self-compaction at 11:02Z, with the round 22 reviewer (Opus 5.5 xhigh, same family) running on the round 21 close
+e61565139. Beside it, the S29-35 fix was drafted (wit24/patch22a.py): arg_opens() now rescans each object-like definition's body
+before the group, as yields() and heads_by() already did. Probing its neighbours widened S29-35 from an alias in a body (SA3) to
+any object-like definition of the name asked about (s33/k31/sa22b.py): the alias asked directly (SA6), an alias of an alias
+(SA10), a name with a function-like and an object-like definition (SA7, SA9, SA16), and an alias's target reading a parameter
+an earlier argument's commas supply (SA17) -- each green on e0f798a8, 57f733d9d and e61565139, red on cmf_e11 and F. The docs
+already said "where a definition puts it"; the code read only function-like ones. Self-test of the draft 1708/348.
+
+**here() looked at again.** With the fix, SG3 (the shape that had made here() load-bearing) is read by arg_opens(). probe_eq9
+(s33/k31/eq9.out) finds here() deciding no verdict on the draft but KYG2's pinned false positive. Probing what it might still
+cover found S29-36 (`volatile G(u32 *h) = 0;` with `#define G(d) d`): a text miss back to cmf_e11 -- but the whole family
+(sq22b.py: the qualifier, declarator, type or name passing through a function-like call) is the listed gap "a pointer declared
+through ... a macro". Enqueued, then disposed as listed.
+
+**The fix's kill check** (muts_r30.py, 10 arms): 7 killed by new shapes; a7 equivalent by construction (typed() is False at
+both arg_opens() callers); a3 and a5 argued with a probe of their exact site over every case and shape (probe_eq10: 4 reaches,
+0 divergences; 36 reaches over the 63 new shapes, a3 diverging only on SA20, which clang cannot parse) and premise shapes
+(SA20/SA20b, SA19/SA19d). A wrong turn: the MODS list for eq10b crashed -- zsh read `$K:s...` as a history modifier; `${K}`.
+
+**The report** (12:00Z): 0 P0, 0 P1, 0 P2, 12 P3 -- two masks the close opened in opened()'s opener (F3: configuration-blind,
+F4: left_open() reading only a body's own unmatched groups), three false reds it opened (F1: a parameter list's comma read as no
+type; F5: brings_comma() of a present tail's own argument; F6: the `,`/`*` rule where the text can read the type), five masks
+in its own new code (F2 a cast after return/else/do; F7 a postfix ++ ending an argument; F8 call_leaf() asking arg_opens() in
+the painted set; F9 continuations with no ty(); F10 an expansion ending in a `)` whose `(` lies before it), its battery's
+unpinned arms (F11) and an older unlisted miss (F12: a comma expression's value, S29-30's twin). Every file:line verified (F12's
+cited four lines off), every finding enqueued, every shape reproduced on four checkers (s33/r22/rep4.out). It did not find
+S29-35; corona's self-audit found none of the twelve -- both go to round 23's focus.
+
+**A draft close for everything** (wit24/patch22b-i, nothing committed; build28.sh reproduces s33/k31/cmf_r28l.py, 2a5a8ee4).
+The one correction to the reviewer: its F1 prototype (a parameter list wherever the member before the comma begins with a type)
+masks PX2 (s33/k31/pl22.py), `return UTE(u32, WITH(volatile u32 *h, o, *h));` with UTE an unseen macro taking a type -- 22g asks
+also that the group's own name follow a type. F8's fix needed a second set: a function-like body expands in the seen of the
+text its group stands in, an object-like body in the name's own painted set, or `#define HH X`, `#define X HH` recurses
+(SA21). S29-30 lands at access_node()'s group, lead test and a plain group in a hot argument; a variadic tail's commas stay
+counted (they split a call's arguments where the body hands the tail on), listed. Self-test of 22a-h 1707/1708: the one
+failure is KYG2's pin, whose listed false positive g2 removes. Open: S29-28 extended (with F6b), S29-31, the cases, the docs,
+the kill check, battery, sweep and tree. The close is dirty by structure: round 23 is owed. Context reached 379k: compacted.
+
 ## 2026-12-02 (corona, 09:13Z-10:56Z): run26's survivors disposed, a cost refuted, two more listed items
 
 Resumed from a self-compaction at 09:13Z, with chain27 (the views spy and the text legs' profiles) still running. It ended at
