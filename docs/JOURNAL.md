@@ -262,6 +262,54 @@ two-disk dead open, (bl) failing a draining disk abandons the drain,
 (bn) metadata moves into the data area with the full-pool rules
 landing first, (bm) a live-entry count in the directory inode. The
 format bump v37 carries (bf), (bn) and (bm).
+
+**(ae) and (bm) landed; (bn) measured before it is designed.** ci/ae-2
+compared clean against main's own land run, not the older base the
+compare script names: every list matched, except that Linux clang tsan
+added test_btree_engine's engine_lf2_concurrent_reader_vs_commit. That
+race (node.c:693 against node.c:574) is the 11-12 sanitizer entry's,
+still untriaged, and the base's other two tsan jobs fail it too. The
+squash landed as `a4b6f90c`; (bn) part 1 is WIP `a10a0d5d`. For (bn) I first counted which subsystem
+reserves what in a commit, with a throwaway tally keyed by caller
+(iw/bn-probe.patch). Engine nodes dominate; the dataset index rewrites
+one 8-node unit every commit. The wedge at 96k files is single-node
+exhaustion: free and PENDING both at 0, so contiguity was not the cause.
+A 1-create commit near full takes at most 29 nodes, but 1,000 creates
+take ~300 with spikes to 557 and past 584, and 900 unlinks take 464.
+The spikes come from the engine's design: a write only prepends a
+delta, and the commit flushes to quiescence by handing an over-full
+buffer down whole. One message into a full node therefore moves the
+whole buffer, and the cost of a create has no bound below the whole
+tree. A remount walk counted the debt at rest: 323 buffered messages in
+one 3,100-node tree of height 3, a sound bound near 675 nodes for a
+1-create commit. Vote 169 asked that a create refuse before its commit
+could not fit; that needs a mechanism choice, so vote 170 is drafted
+(iw/vote170-draft.md) and waits until no lease is held.
+
+**What every option needs, built first.** A floor for the commit, and
+placement that keeps whole 8-node groups free. Otherwise a reserve of
+scattered single nodes could not place the units a delete commit
+rewrites. Sabotage runs showed one trap: make compares times to the
+second. A restore written in the same second as the sabotaged compile
+left make linking the sabotaged object, and six tests failed on a clean
+source. Each sabotage now forces the compile and checks that it ran.
+The end-to-end witness fills a 4 MiB area and remounts. Without the
+floor, the first 25-unlink commit after the remount answers ENOSPC with
+37 nodes free; with it, eight such commits land.
+
+**The bi arc's long configs.** roster_dead ran to completion with no
+error (depth 34, 47 min). The other three failed within seconds.
+roster_twodead fails ScanNotStuck, whose premise the new Rejoin action
+made reachable. roster_dead_rejoin and roster_recheck fail
+ScanOpenRechecks, the (ay) F5 invariant that a scan's answer can always
+be opened, which had never run before. By hand: a remove's final
+reached one disk, the next session's claim reached another at the same
+gen, and neither was acknowledged. The scan over all disks answers;
+the open's re-check over the answered roster's disks counts the
+missing one as an unknown vote, under which the other content could
+have been acknowledged. That is a liveness hole after a double crash,
+not a safety break. Enqueued as (bo), with the bi arc. kora went back
+the moment the configs ended.
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
