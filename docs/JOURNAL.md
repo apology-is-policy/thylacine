@@ -22,6 +22,37 @@ needed the operator.
 
 
 ---
+## 2026-12-02 (corona, 14:32Z-15:50Z): the kill check's survivors mostly killed; S29-37, a mask the close opened
+
+Side quest (mmio-forms gate, round 22 close), after a self-compaction at 14:32Z. Nothing landed on the gate
+branch; fin29 is built, not yet self-tested.
+
+- **muts_r30b on fin28** (kc31b.out, 14:28:56Z-14:37:52Z): 6 of 9 killed; a3 a5 a7 survive, as on the draft.
+- **Killers for 20 of the 27 survivors** (r19-live/s33/k32/kk.py..kk5.py; each run against its own mutant with
+  cmp.py, each checked against clang's own sites with cls.py): b1 b4 MR1 and b3 B3A (the mutants recurse forever
+  on a macro cycle C paints), a3 SA21b, c3 RQ4 and g7 PL6 (reviewer shapes classified OK but never made cases),
+  j16 JT1, j7 TL1, g8 GX2, d3 D3A, d4 D4C (and q15:HT6), j10 D10A, j12 J12A, j8 JB2, j3 JB3, g1 GP1, j14 GP2,
+  j6 GP3/GP4, j13 D13A. Equivalent by construction: i2, a7, j4 (reasons in the triage). Still argued: b5, g6 (no
+  construction moved a verdict: the argument reader binds a declaration in a macro's argument wherever the body
+  puts it, even a dropped one, GXa), h4 (diverges only on OY3, invalid C), a5.
+- **Wrong turns caught by clang**: my first d3/d4/j3 shapes dereferenced an unseen macro's value (`* WITH(.., h)`),
+  which is the listed yield gap (Y0, fin27 the same), not the site under test; re-made with the access inside
+  the group. cls.py marks a shape clang cannot parse OK-CLEAN when the text is quiet -- SA20 is such a row; the
+  new vg29.py flags NOPARSE.
+- **S29-37 (OPEN-BUGS 14:51Z, enqueued first)**, found building i3's killer: (a) a MASK THIS CLOSE OPENED --
+  `y = *IDV(p, q);` with `#define IDV(...) __VA_ARGS__` (C `*p, q`) red on cmf_r20a, fin25, fin27, green on
+  fin28: patch22i's last_operand() in access_node()'s lead test. patch22k reverts it (byte-identical to the i3
+  mutant, which "survived" because it was the more correct code). The sweep (sv31b.out) then showed the revert
+  re-opens q6:CMc (`return *LASTV(0, q, y);`: clang sees no access, the deref is the comma's discarded operand):
+  kept as a false positive of the listed variadic-tail family (fail-safe beats fail-open), pinned LFP. (b) OLDER,
+  back to cmf_e11: a comma expression a body makes (`*C2(q, p)` with `#define C2(x, y) (x, y)`) or a
+  parenthesized tail's later operand -- listed under "a macro that yields a pointer through more than ...",
+  named in doc25, two gap pins.
+- **fin29** = build28 + patch22k + 25 new T rows + 1 F row + the doc25 sentence: md5 db9be294.
+
+Next: classify every shape with fin29 (cls29), vg29, self-test, kc32.sh (kill check re-run), rg29.py (fin27 vs
+fin29 over every shape: any other mask the close opened), probe_eq11 for b5 g6 h4 a5, then run29.sh.
+
 ## 2026-12-02 (corona, 12:35Z-14:30Z): the round 22 close built and self-tested; its kill check leaves 24 survivors
 
 Resumed from a self-compaction. The full draft (22a-22i, cmf_r28l 2a5a8ee4) self-tested 1705 of 1708; the three failures were
