@@ -681,6 +681,60 @@ counts identical to `roster_faults` to the last digit. Two logs, two pids;
 the joint ack is implied there, since the final reaches the added device
 first. Results row: Stratum id `5088622f`.
 
+### 06:39Z onward: the land chunk -- vote 167, the (bd) capture, a gcc/asan red
+
+Vote 167 (operator, all recommended): a resilver pass for (bf), the dead
+open rejoins a present FAULTED slot for (bh) (spec first), keep the
+poison rule, model a two-device dead open for (bi) (spec first), and land
+as is, the exhaustive runs of `roster_dead_back` and `roster_dead5` after.
+
+The land carries OPEN-BUGS (bd)'s capture. Its one failure (a held
+manager still there 19 s after its key, rc 129 once read) named no path,
+and 68 instrumented loops since passed. The hunt's diagnostic (branch
+mgrdiag, marked "never for main") became Stratum id `4f026f9e`: each exit
+step appends a line to `$STM_MGR_DIAG`, the stop handler one per signal
+(built without allocating, errno saved), and `tests/manager_keys.py` sets
+the variable, prints a held manager's lines and, on macOS, a `sample` of
+it. Three things I found myself before review: the handler clobbered
+errno; the opens could block on a FIFO; and the sample control's
+`'read' in waits` could not fail, since every call graph says "Thread_".
+Controls were run both ways: 44 ok on the Mac, then 11 of 11 red on
+mutants.
+
+The review (Opus 5.5 xhigh, `iw/mgrdiag-report.md`) found 0/0/2/5, and
+its F1 is the kind of check this project keeps relearning: the held-end
+control matched `HELD END code=1` as a substring, so the code (bd)
+actually ended with, 129, read green; and the failing leg's own line
+dropped what the manager wrote whenever it had ended. F2: neither leading
+hypothesis's line (HELD SET, WATCHER EXIT) had a positive control, and the
+slow leg's "no HELD SET" was met by a capture that wrote nothing. Fixed
+in `35f8cc21` with the five P3s (a file offset per manager, the stop
+noted before the handler's write, regular files only, a line per daemon
+stopped, the watcher naming the test that tripped). A unit test now runs
+the watcher on a hung-up pty in a re-executed child: on macOS the empty
+write's EIO trips it, as the reviewer said it would. The new controls
+went red on their mutants: the five held legs twice, the watcher test
+once. `ci/id-1` showed `sample` works on GitHub's macOS runners without
+sudo; that path had never run before.
+
+`ci/id-1` (run 46829281421) also found a real red: Linux / gcc / asan
+stopped at `pool.c:920`, `-Werror=array-bounds` on
+`declared_state[device_id]`. With the sanitizer gcc kept a path where
+`slot_declared` refused an id of 64, and the only bound in sight was
+`device_count`. No id past 63 could reach it; the bound is now stated
+there (`0ee389ee`). I reproduced it with gcc-15 and CI's flags plus
+`-fsanitize=address,undefined`. The gate's gcc set had compiled without
+sanitizers, so it could never have seen this; it now compiles the changed
+files with CI's ASan and TSan flags too. The other four sanitizer jobs
+failed exactly the tests the land base did (run 46635562255), list for
+list.
+
+Also: `iw/tlc-long.sh`, a resumable TLC lane for the long runs, tested on
+kora. TLC nests its checkpoint under `-metadir` in a timestamped
+directory, and a recovery with another `-fp`/`-seed`/`-workers` can count
+wrong (TLC warns), so the script records them at the first leg. The
+resume carried on from 397993 states without a warning.
+
 ## 2026-11-30 06:12Z to 2026-12-01 12:34Z: Stratum (aq)+(as)+(aw), the add protocol modelled first, landed (`0cc4eb3`)
 
 **Vote 163** came back while I waited, with no lease held. All four
