@@ -241,6 +241,27 @@ every TIMEOUT by 3 (`56f03341`). test_fs_windows's time was one test
 whose two counters starve the creator. A 50 us pause takes it to about
 1 s, and the counts still meet the windows on every build. My first
 probe died on macOS because macOS has no `timeout` command.
+
+**Review, models, and votes 168 and 169.** The (ae)+(bm) review (Opus
+5.5 at xhigh, same family) found 0 P0, 0 P1, 1 P2 and 3 P3. The P2 was
+mine: cutting the snapshot test's churn from 300 commits to 64 hid a
+leak confined to the periodic flush. The reviewer proved it with a
+mutant that passes at 64 and fails at 300. Churn is back at 300, with a
+check that the list does not grow over the second half. A mutant that
+misfiles one commit's frees at gen 450 fails it, 5 against 4. The fixes
+are in `807481fb`; landing waits on `ci/ae-2`. The kora lanes for the
+landed roster spec capped at 6 h each with no violation (depth 26 and
+15). The three quick (bi)/(bh) configs each failed their named invariant
+first. The stale-survivor trace is ten steps: a dead open on disk 2
+publishes alone, disk 2 then fails and disk 1 returns, and a dead open
+on disk 1 rolls the writes back. With kora released, the operator
+answered both votes with the recommended option on every question:
+(bf) a remap table instead of vote 167's re-pointing, (bj) metadata
+mirrored after it, (bi) the operator names the newest disk in a
+two-disk dead open, (bl) failing a draining disk abandons the drain,
+(bn) metadata moves into the data area with the full-pool rules
+landing first, (bm) a live-entry count in the directory inode. The
+format bump v37 carries (bf), (bn) and (bm).
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
