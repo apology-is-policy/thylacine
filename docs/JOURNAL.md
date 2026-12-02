@@ -343,6 +343,34 @@ admitted and its commit answers ERANGE, (bp); an unrooted dataset costs
 a node after every remount, (bq). The missing floor on devices other
 than 0 is (br). The operator answered vote 170: the sound bound from
 each tree's buffered debt, which also sizes the deletes' reserve.
+
+**(bn) part 2a: a bound the engine can keep, and two side finds.** (bp)
+first, while the facts agent read the engine: the ERANGE came from the
+keyschema's single 128 KiB leaf (stm_btnode_leaf_encode in
+stm_keyschema_commit), so insert and rotate now refuse ENOSPC before the
+commit instead (8b0ab914; both tests red when sabotaged, the commit
+answering -34). The facts report broke vote 170's formula: splits
+cascade one per level, the height grows inside a commit, and spill
+blocks are reserves outside the node count. A capacity argument rescued
+a tight bound: production keys are capped at 256 bytes and only v36
+pools mount, so a split product needs 17 more splices before it can
+split again, and internal splits are bounded by (internal x 17 + leaf
+splits) / 16. The debt is kept exactly without walks: each node
+remembers its durable buffer counts and commit_node adds the difference
+(04dd7333). A testing oracle aborts any commit over its bound, so the
+whole suite tests it; it fires when the bound is shrunk. The adversarial
+engine test's worst commit used 57 of 132. Two sabotages first passed
+for the wrong reasons: one build failed on an unused variable and ran
+the old binary, and the spill term had slack elsewhere, so a targeted 3
+x 200 KB test now pins it (40 reserves, bound 7 without the term).
+ci/bn-1 added one red: test_fs_write_path under Linux TSan. All 40 lock-
+order reports in that job were ONE pair, the T1.1 family nobody had
+triaged: the three-phase commit called engines under the dataset lock
+while their frees take the snapshot lock, against the order the snapshot
+module documents. Logged as (bs); engines are now called unlocked,
+pinned by pending_flush or engine_busy. Fixed in `b5d1ff10`; the full
+suite passed 93/93 on `04dd7333` with the oracle armed; ci/bn-2 runs
+at `b5d1ff10`.
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
