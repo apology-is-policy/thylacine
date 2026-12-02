@@ -99,6 +99,73 @@ mine: the in-process run of `test_sync` seemed to end without its
 summary line. The summary is there; two lines of buffered stdout from
 an earlier test were flushed after it at exit.
 
+
+**What isolation found in the tests themselves** (`b7a91a5f`). The
+first CI run of the forked runner went red on the plain builds: seven
+`test_alloc` tests never set their own temp path and had been reading
+the one the test before them left. More instructive, one ASan leak
+report went silent. `dirent_lifecycle_create_close` leaves its fixture
+in globals; in one process the next test overwrote them and LSan saw
+the orphan, but in a child the globals still hold it at exit, so it
+looks reachable. Isolation would have hidden that leak. Both are fixed,
+and the second CI run (`ci/ba-2`) compares clean against the base:
+plain jobs green, every sanitizer job's failing list the base's minus
+`test_dirent`. Its `Manager / macos-15` job was cancelled by GitHub
+("not acquired by Runner ... after multiple attempts") without running
+a step.
+
+**(ba) review round 1** (Opus 5.5 xhigh, same family as me; 0 P0, 2 P1,
+4 P2, 5 P3 -- a dirty close). The two P1s: a thread a test leaves
+running could fail an assertion after the child had already computed
+its verdict, and the failure vanished (in one process the next test
+used to catch it); and UBSan recovers by default, so undefined
+behaviour has never failed a test in any asan leg. The P2s were all
+"a check that cannot fail": the exit-status channel had no witness
+outside itself (a child that always exits 0 left `test_tharness`
+green), and the early-exit self-test exited 7, the very mask it was
+compared against. Fixes in `cb38d40b`: a thread count before and after
+each test (after a warm-up thread, so TSan's lazily started thread is
+in the baseline), a return token over a pipe, a ctest-level canary
+judged by `WILL_FAIL` and by its count line, an in-process asan CI job
+for leaks held in globals, and `-fno-sanitize-recover=undefined`. Each
+of four runner mutants turns the canary red; one of them (every child
+exits 0) leaves `test_tharness` green, which is the reviewer's point.
+CI `ci/ba-3`; round 2 is owed.
+
+**(ao) fixed** (bi-work `7a08684c`, `05e62fd3`). The 09:13Z plan wanted
+sync-level wrappers keeping a session-side mask of failed and draining
+slots, like `s->left`. Reading the write path changed that. Placement
+runs under the session lock alone and cannot take the pool's lock, but
+every pool state change already ends in `pool_rehash`. The pool now
+publishes an atomic mask there, and placement reads it. Wrappers would
+not have closed the window between placement and the write either, and
+the pool-level calls would have left their mask stale. The write path
+writes every replica it is handed, with no state check, so before this
+a dead disk that was still placed failed every write. The test refuses
+writes on device 1 while it is failed or draining. With the mask check
+disabled, both of those ways fail `STM_EROFS`, and the rejoin control
+passes. One scrub test built its state with a write landing on a
+draining device. That can no longer happen, because the lock order puts
+the state flip before any later placement. The test now checks that the
+freed block stays untouched.
+
+**(bl) found by chasing one extra red.** In the sabotage run, way 1
+also failed its commit, which the fix did not predict. A throwaway
+probe showed why. A draining disk that refuses writes fails every
+commit, from the first one after the drain begins, because each disk's
+allocation tree lives on that disk and the commit skips only FAULTED and
+REMOVED disks. Failing the disk is refused while it drains (ONLINE
+only), and replace refuses a failed source, so nothing takes it out.
+The trigger is the online replace of a dying disk. This is enqueued
+P1 and drafted as vote 168's Q4. My first draft of that option said
+ZFS stops in this case. It does not: its replace reads each block from
+whichever copy is healthy. I corrected the draft.
+
+**(ay) item 1 is not local.** Loosening `sync_ub_picks_as` to compare
+live slots would let the scan accept a roster that the plain open
+then refuses (`sync_pool_is_ub_roster` compares slot for slot). That is
+the very divergence `ScanOpenRechecks` models. The two comparisons
+change together or not at all, so it stays with the (bh)/(bi) code land.
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
