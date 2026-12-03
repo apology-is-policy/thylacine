@@ -22,6 +22,34 @@ needed the operator.
 
 
 ---
+## 2026-12-02/03 (corona, 18:13Z-04:29Z): the evidence run, a battery survivor the close revived, the round 22 close lands
+
+Side quest (mmio-forms gate). Landed: **168fcf55b** on corona/mmio-forms-leg (the round 22 close; bundle verified). Round 23
+is running.
+
+- **run29.sh** (18:12:38Z-02:25:52Z, fin29 9866cca1): whole-tree F 0 errors over 271 units; the text legs equal cmf_e11 on
+  the tree (0 lines differ; 154 s against round 21's 127 s, a cost noted, wall-clock only); opened()'s views 0 evictions, 0
+  classify-view changes, 22 plain-view changes all the skips' own; the sweep's F additions the same 138-shape set as round 21.
+- **A survivor the close revived.** The battery (436 run, 405 killed, 31 survived) kept every old survivor but three and
+  added the seven disposed -- and r26:m1 (yields()' memo: "at() or ty()" read as "and"), which round 21 had killed with
+  KYM1. On fin29 KYM1 no longer reaches the line: an instrumented sweep (s33/k32/sv32.py, 2285 shapes) found no shape in the
+  mutant's distinguishing state at all. The trace said why: 22b (g2) took here() out of the function-like leaf, so a body
+  like ` const G` now answers by ty() alone. A body answers "at() or ty()" only through a macro of several definitions, one
+  ending in an unseen word (at()) and one in `const G` (ty()) -- kk6.py M1A/M1B, valid C, clang agreeing, fin29 red, the
+  mutant masking it. Two cases added (fin29 fc6ed270, self-test 1805/358); nk33.py shows they kill no other survivor. The
+  lesson is round 21's again from the other side: a fix that removes a route can orphan the case that pinned a neighbour.
+- **The older 22 arguments re-probed on the close**, as round 21 did on its own: probe_eq6e (round 20's 17 sites) reproduced
+  round 21's divergence counts exactly and found nothing on this round's modules; round 21's probe_eq7/eq8 no longer
+  anchored (22b rewrote their lines), so probe_eq12.py copies each mutant's function from its own mutation -- p4 a12 a14 e2
+  k5 never diverge; a11 diverges locally (macro_call_at on cases and on SA3-SA10, GX1 GX3-GX5), and divrun33 shows every
+  divergent site's whole mutant equal to the checker, text and F, on every valid-C shape (the three exceptions, SZ1 SZ2 PT7,
+  are units clang refuses; round 21 saw SZ1 and PT7 the same way). One probe died first on its own anchor: p4's line, its
+  leading newline stripped, also matched into()'s identical line at deeper indentation.
+- **The round 22 report had never been saved** as a file; extracted verbatim from its hand-back to mfl-audit-r22.txt so
+  round 23's do-not-re-report set exists.
+
+Next: round 23's report, merged with a self-audit of the same surface (mfl-self-r23.txt).
+
 ## 2026-12-02 (corona, 15:47Z-18:13Z): CMc was never a false positive; fin29 clears every check before the evidence run
 
 Side quest (mmio-forms gate, round 22 close), after a self-compaction at 15:45Z. Nothing landed on the gate
