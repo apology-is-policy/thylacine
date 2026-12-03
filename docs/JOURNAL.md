@@ -860,6 +860,42 @@ write_path 50, snapshot_lists 37, windows 5, fs 294, phase8 260, and the
 engine, dataset, snapshot and sync suites. Full suite running at the
 stamp; round 3 next, its focus grown by these four fixes.
 
+**Round 3 and the suite's four timeouts (bn-r3 819ac180, WIP).** The
+full suite on 7c7802c7 ended 89/93, all four reds timeouts
+(test_btree_engine at its 60 s cap, test_fs_write_path 180,
+test_fs_snapshot_lists 300, test_corvus_mount 180). Load explains part
+of the wall clock and none of the verdict: write_path had already taken
+280 s alone in the serial wide run. Per-test timings at round 2's base
+(410803ed) and the tip matched on every common test (re-run back to
+back: 21 vs 22 ms, 321 vs 324 ms), so no product path slowed; the
+growth was the arc's own tests. `sample` returns no stacks inside the
+sandbox; outside it, the Release engine run was 85% in libsodium's
+software AES under AEGIS-256 -- test_btree_engine never calls
+sodium_init, which every product entry point does (sync open/create,
+keyfile, janus). With it in the fixture the Release suite went 71 s ->
+16.5 s. In Debug the rest was the vendored BLAKE3 at -O0 (about nine
+tenths of the samples); the top-level CMakeLists now compiles it at -O2
+in Debug, third_party untouched: engine 109 -> 9 s, write_path 280 ->
+73 s (17 s of CPU; the rest fsync), snapshot_lists 168 -> 55 s, corvus
+91 -> 38 s. Reading ci/bn-2's logs for sanitizer speeds found an
+untracked red: eight engine tests leak the empty leaf a create makes by
+forging a tree over it (OPEN-BUGS (bz)), red on main too. ci/bn-2 had
+been compared with main by binary name, so it read "same as base" --
+and any new leak in that binary would have hidden behind it. macOS
+`leaks --atExit` reproduces it (9 tests leak, the ninth new in this
+arc; 0 after forge_root). Reviewer A (Opus 5.5 xhigh) returned one P1:
+admission now opens every dataset's engine, and every engine commit
+reads the debt first, whose first read walks every internal node -- so
+one unreadable node in a dataset nobody writes fails the whole index
+commit and wedges the pool at the first commit after every mount; B-F2's
+test hook fails the read above the engine and could not see it. The WIP
+fix gives an idle engine (nothing minted past the last consumed head,
+tree clean, no orphans) a commit that reads nothing, and makes the fs
+reserve take max(bound(debt_after), bound(snap)), since a skipped older
+tree keeps its messages at rest. Two engine tests that expect an idle
+older tree to drain are red on it; that is the open decision. Reviewer
+B is still running.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
