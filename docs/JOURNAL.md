@@ -762,6 +762,64 @@ reserve, and it runs only after the inode unlink has already failed. A-F2
 needs a witness on the s_int component, because the grown-roots term
 hides it in the total. Then the four suites, round 3, CI, and landing.
 
+**The P3s (bn-fix 00fe110c, 498802bd, c64f4ca0, 82f014c7).** B-F5 is
+comments only: unlink's name-back and rename's restore are the two
+in-span admissions whose refusal wedges, now said at each site and at
+fs_admit_in_span (rename's link back is paid by the stamps the rollback
+never writes). A-F2's witness forges a root over 20 internal nodes of 49
+pivots (15940 bytes; the carve is 12168), commits, reopens so the walk
+reads the shape, and splits the 15 outer leaves at each end of every
+node. It was red on the old f at the right assertion: 62 internal splits
+against 60 counted, while the commit's total stayed inside its bound
+(1284 of 1290) -- the grown-roots slack the memo said would hide it. Two
+things the plan had wrong: the worst half is PAYLOAD/2 + e, not
+(PAYLOAD + e)/2 (the chooser balances only to within one pivot), and at
+14 edge leaves only one half re-split, because the tie-break leaves the
+left half a pivot lighter (7840 against 8164 bytes). The positive control
+(every node and both halves split) caught that before the red could be
+read as the defect. f is now 11 (was 17); the bound counts 84. A-F3 raises
+the kept longest pivot at each commit's adoption (sabotage: 8 against the
+walk's 1000). B-F4 sizes the reserve's stores for both commits' nodes,
+engines + b; the reviewer's max(engines, b) misses the case where both
+commits append to a dead list. B-F3 has no end-to-end witness: a growing
+commit's unspent charge for every store it does not rewrite, and its
+engine bound's slack, always cover the store term, so no reachable
+sequence makes it decide. It gets a test-build check instead -- the
+next epoch's minimal delete's store units against the units the floored
+commit reserved -- which fires at once with the store term zeroed (7 > 0)
+and stays quiet on the old B-F4 sizing in three suites (the window is
+never reached). Suites green after each: engine 124/124, write_path 47,
+identity 40, frag 7, phase8 260, fs 294.
+
+**The suite triage, so far.** Four suites had never run since the claim
+oracles went in. snapshot_lists: the two failures were exactly the
+dead-list entries the tests plant by hand (16 and 8 bytes over), now
+admitted by a raw_claim_dead_entries fixture helper; 37/37. windows: the
+directory came from a raw stm_inode_alloc (the 861st put against 860
+claimed) and the committer thread called raw stm_sync_commit, which skips
+the epoch reset; both fixed, and that test passes. Its two churn tests
+still fail their premise: early reuse of retired nodes never happens
+(early 0, 591 floored commits). Admission now cuts the run into epochs of
+about 25 ops, and each epoch's floor is larger than the garbage the
+previous commit left, so no commit needs retired nodes early. The
+allocator-level test still covers the mechanism; whether to rebuild the
+workload so it reaches the path or to restate the premise is open, and
+the assertion stays until that is decided. corvus_mount and send_recv
+fail on writes their fixtures make behind the fs: 34 raw sync promotes,
+4 raw receive calls, a fragmenter that reserves allocator runs by hand
+(its leftover runs are exactly the 2832 bytes of alloc growth, and its
+holes made the epoch's free-run count stale, which explained a promote's
+31 puts against 18), and in send_recv raw commits, snapshot creates and
+receives. Each now claims what it writes (bn-fix 164a81a5, a WIP
+commit). corvus went from about 25 red to 5: two tests whose hook commits
+in the middle of a promote (the second epoch's writes need their own
+claim), one more unclaimed put, a sealed-home test whose other dataset
+takes 5 puts against 2, and one behavioural failure (a direct write
+failing part way lands one recordsize where the test expects one
+recordsize and a block), which gets instrumented, not explained away.
+send_recv is built and not yet run. Receive itself writes behind admission with no production caller:
+enqueued as OPEN-BUGS (by) for whoever wires it under a mounted fs.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
