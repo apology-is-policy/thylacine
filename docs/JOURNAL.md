@@ -820,6 +820,46 @@ recordsize and a block), which gets instrumented, not explained away.
 send_recv is built and not yet run. Receive itself writes behind admission with no production caller:
 enqueued as OPEN-BUGS (by) for whoever wires it under a mounted fs.
 
+**The triage's product defects (bn-fix c04f1358, 7c7802c7).** Of the 7 red
+plus send_recv's 8, half were fixture gaps (corvus's commit hooks start a
+new epoch, so they claim again; seal_send_recv and send_recv's receive
+wrapper claim each applied record) and four were admission regressions,
+each found by instrumenting before theorizing. (1) The x5 send tests saw
+no cold record over the 8 MiB wire cap. A probe killed my first theory
+(records of different gens fall back from the whole-file cut -- all ten
+were gen 4) and showed the migrate taking 4 floored commits: the gate
+claimed a put and a piece per BLOCK (10240 for 40 MiB), so the whole file
+was refused at an 8 MiB bootstrap and fell back to per-extent records
+silently. FastCDC ends every chunk but the last past min_size (2 MiB),
+so the sync now passes the gate len/max(block, min+1-block) + 1 +
+len/recordsize. (2) A whole refused in a full epoch now commits and asks
+again; only one refused just after a commit falls back. (3) A snapshot of
+a never-written dataset captured root 548, not 0: admission's debt read
+opens every dataset's engine each epoch, and a fresh engine's empty leaf
+was committed as its root -- OPEN-BUGS (bq), which round 1 saw only after
+a remount, now at every first commit. The dataset index skips an
+untouched fresh engine (stm_btree_engine_untouched). That change moved
+one tree to node 608, and a snapshot_lists test's premise (the tree
+stands on a free node) failed because round 2 reissued it; with the skip
+off the tree was at 612 and survived. The premise now remounts at the
+first commit that lands the free. (4) corvus's direct write failing part
+way landed 8 MiB, not 8 MiB + 4 KiB. The count was honest; the probe of
+records at each piece showed why it changed: part 2's segments of a
+recordsize measured from the write's offset (8c405ac5) cut inside C's
+first piece, and the next segment rewrote it whole. Segments now end at
+the straddling record's start; the clean variant asserts 4 piece writes
+(5 before). Every fix ran both ways (sabotage red at the intended
+assertion). The windows churn premise (early reuse) proved unreachable:
+filled until a create is refused, 129 of 504 nodes stay free (an op's
+worst case plus the delete reserve, a constant), so no commit ever takes
+a retired node early. The tests now run at that wall instead -- fill to
+STM_ENOSPC, a commit alone lets nothing in, a snapshot delete retires 87
+nodes, the refill takes 758 more, a delete goes through, no wedge --
+and turn red with admission off. Wide run: send_recv 70, corvus 102,
+write_path 50, snapshot_lists 37, windows 5, fs 294, phase8 260, and the
+engine, dataset, snapshot and sync suites. Full suite running at the
+stamp; round 3 next, its focus grown by these four fixes.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
