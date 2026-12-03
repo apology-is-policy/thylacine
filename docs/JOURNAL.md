@@ -979,6 +979,48 @@ instance (20,553,880 distinct, depth 16). Each of the 8 buggy cfgs fires
 its invariant, the new idle_ignores_flush among them. All 14 wide suites
 and the full suite passed (93/93, 640 s); ci/bn-3 is running.
 
+**CI found what no local run could, then (bn) landed (Stratum main
+a4dddc0f).** ci/bn-3's first run (47155935112, 2b0c89b6) was red in
+every Linux ASan job: a heap use-after-free on every unmount.
+stm_fs_unmount cleared the sync's read-hit gate after stm_sync_close
+had freed the sync. I introduced it in 8c405ac5 (the admission core),
+27 commits earlier. ci/bn-2 predated that commit, and every local run
+since was Debug without a sanitizer, so the arc's whole admission
+mechanism had never run under ASan. That was my process gap. The fix
+clears the gate before the close; a local macOS ASan build fails on the
+old order and is clean on the new one. The same run caught a gcc
+-Werror=null-dereference at a find the compiler could not prove
+non-NULL, which broke every gcc build.
+
+It also turned up (cc), which is on main too: main's in-process ASan
+job had been red on test_btree_engine. stm_ebr_register initialized
+EBR on first use, but stm_ebr_retire did not, and the first init
+resets the retire rings. So in one process, the engine tests' retires
+before the first test that calls stm_ebr_init were dropped unfreed (21
+allocations). macOS `leaks --atExit` reproduced it, 21 leaks to 0 with
+retire initializing first, and a new EBR test fails without the fix.
+
+Run 2 (6532df5b) left one red of ours: in-process test_send_recv. The
+(bn) fixture's 16 receive slots were never freed. Under ASan's
+quarantine a freed handle's address does not come back, so the table
+filled, a receive went unclaimed, and the admission oracle aborted.
+The oracle was right to abort, but the gap was in the test, not the
+fs: the receive was never claimed. A local ASan build with
+STM_TEST_NOFORK=1 reproduced it exactly. Run 3 (208ae21c) was green in
+every ASan job, Manager on both OSes, the Linux off builds and 17 TLC
+jobs. Its only reds were main's own, by test name: test_btree_engine
+(eng_leaf_put) and test_compound_ops_concurrent on Linux TSan, owned
+under T1.1. Main's four TSan lock-order failures are gone ((bs)). A
+local macOS ASan full suite passed 93/93 in place of the macOS jobs,
+which never got a runner.
+
+Landed as one squash commit, a4dddc0f, whose tree is 208ae21c's: (bn),
+(bp), (bs), (bv), (bx), (bq), (bz) and (cc) closed. Still open from the
+arc: (cb), rollback's second commit, which is next; (ca), one damaged
+extent-path node refusing the whole pool's mount (needs a vote); (br),
+no floor on devices other than 0. The Thylacine pin bump waits for the
+aux HOLD.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
