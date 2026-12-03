@@ -682,6 +682,35 @@ reviewers: one on the engine bound, merges and drain; one on admission,
 the allocator, and the store credit, whose argument it was asked to
 attack.
 
+**Round 2 comes back dirty, and so does the suite.** The full suite on
+`410803ed` passed 87 of 93. Six suites had not run since the admission
+oracles went in (2b-2 to 2b-7). Most of their failures are fixtures
+writing behind the fs without a claim. phase8's root-directory helper
+was one unclaimed inode allocation, and that alone failed 167 tests. One
+message looked like the engine bound breaking: "dataset 1 reserved 5 >
+bound 3". It was not. The test commits with raw `stm_sync_commit`,
+which skips the fs oracle and `fs_admit_reset`, so the reserves of
+several raw commits piled up against one stale epoch snapshot. The pre-
+change bound would have said 4, also short, which ruled out the height
+work. The only production caller of the raw commit is format.
+
+Both reviewers found a P1. Reviewer A's is a regression from my own
+drain and merge work (9c5b69b2, 102a1afe). An engine with no write since
+mount, holding messages at rest (every pool from before this branch),
+committed on the in-place arm. That arm now drained and merged the very
+nodes that lock-free readers walk: a use-after-free under pinned
+readers, and an acknowledged first write lost on the old root's unsealed
+chain. A reproduced both. Fixed in `24bf4329` by routing such a commit
+through the clone arm; A's three tests are in, engine 122/122. Reviewer
+B's: each buffered append claims its own block's cover, but the run the
+buffer coalesces them into needs more than the sum. That shortfall is
+admitted at drain time, and at the wall it is refused. After that no
+commit, delete or unmount lands. B's test is in, red by design
+(`3f930e73`), with its spaced control passing. The fix is designed: a
+buffered insert claims twice its cover's blocks in every field, which
+adds up across any merge. Still open: B's P2 (one unreadable dataset
+blocks admission pool-wide), five P3s, and four suites to triage.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
