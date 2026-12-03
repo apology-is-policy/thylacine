@@ -531,6 +531,35 @@ key, so the refusal is in its auth config. OPEN-BUGS (bu): the receive
 path writes through sync-level calls with no fs admission; it has no
 production caller yet.
 
+**2b-7: the last test failures, a real gap among them, and vote 173.**
+Spec check first, because it had been blocked: kora's sshd was accepting our
+key, and I had blamed its `from=`/`AllowUsers` lines. A verbose login showed
+the fault was ours. The Mac's ssh agent had dropped the key (it has a
+passphrase), so non-interactive ssh could not sign. The operator loaded it
+into the keychain, and the kora entry in `~/.ssh/config` now reloads it.
+TLC on kora: the extended `bepsilon.tla` is clean (12,621 distinct states,
+depth 9; a wider one-off instance, 4,749,859 distinct, depth 13). The five
+buggy configs each fire their invariant, including the two new
+`DrainedAtCommit` ones. Most of the 42 failing fs tests were fixtures
+writing behind the fs, now claimed (`raw_truncate` counts the inode's
+records). The suspect "0 puts 1 dels" family was all raw `stm_sync_truncate`
+calls, not an fs path. One was real: `fs_p7cas14` ("dataset 2 reserved 1 >
+bound 0"). Widening the oracle to every present engine moved the abort to
+the commit right after `stm_fs_create_dataset`. A fresh engine's empty root
+is one node, and the engine's bound already charges it, but a dataset
+created mid-epoch had no admission entry, so no sum counted it. Every
+create path now enters the new dataset at once and undoes the creation if
+it does not fit (bn-fix `363a5c46`). Then the fill tests, rewritten to the
+part-2 rule, failed in a way that changed the plan. On a 16 MiB area the
+fill stopped at 22,872 files. After 1,240 deletes no create was admitted,
+and none after a remount, with 221 of 942 nodes free. On 4 MiB, deleting
+all 901 files changed nothing. The engine never merges, so a delete commit
+frees exactly what it rewrites, and the bound's transient charge plus the
+deletes' reserve never shrink. Groups were the binding term (11 needed
+against 5). Vote 173 (operator): engine merges, as Btrfs, XFS and TokuFT
+do, plus three sound tightenings of the bound. Enqueued as OPEN-BUGS (bv),
+P1, blocking (bn).
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
