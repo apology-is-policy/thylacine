@@ -22,6 +22,31 @@ needed the operator.
 
 
 ---
+## 2026-12-03 (corona, 04:25Z-05:34Z): round 23 and its self-audit both find the mask param_head() re-opened
+
+Side quest (mmio-forms gate, round 23 on 168fcf55b). Nothing landed on the gate branch; the round 23 close is next.
+
+- **Self-audit (W/mfl-self-r23.txt, probes r19-live/s33/k33/)**: S29-38 -- param_head(), new in the round 22 close, reads a
+  visible macro's argument list as a declarator's parameter list where a type precedes it and macro_call() calls it no call
+  (`u32 M2(u32, WITH(volatile u32 *h, o, *h));` with `#define M2(t, y) z = (t) y`, C `u32 z = (u32) ({ .. *h; })`): fin27
+  red, fin29 green, clang sees -- a mask the close re-opened (cmf_r20a and fin25 missed it too; round 21 had fixed it by
+  accident of its fail-safe comma). macro_call() answers "does the group hold code", not "are its commas a parameter list's".
+  S29-39 -- an older mask back to cmf_e11: a cast after a control head's `)` (`if (a) (void) WITH(..)`) is an operand's as
+  R22-F2 made it after return/else/do/a cast. Draft fixes wit25/patch23a, 23b; draft self-test 1805/358 RC 0. Seven other
+  batches (casts, function pointers, comma values, initializers -- the listed double match --, parameter reading, postfix,
+  variadic tails) clean or listed.
+- **Round 23 (W/mfl-audit-r23.txt, 5 P3)** found S29-38 independently (R23-1, wider: an object-like owner has no test at all)
+  and so killed r31:g6's argument, which had read the mask's silence as equivalence; plus a mask inside a listed family in
+  access_node()'s group branch (S29-40), three unpinned arms (S29-41), an older cast-through-a-macro miss (S29-42), a false
+  red (S29-43), a cheap exact fix for S29-37's named half (fx2), and two doc sentences. It did not find S29-39. Every item
+  enqueued (OPEN-BUGS 05:33:53Z); triage W/mfl-triage-r23.txt.
+- **Lesson**: the g6 argument ("param_head()'s answer there decides no verdict") was probed and the probe was true -- on
+  shapes where both the checker and the mutant masked. An equivalence probe compares two answers; it cannot see a third,
+  correct one. A survivor's argument needs a premise shape where the checker is RIGHT and clang agrees, not only where the
+  two agree.
+
+Next: the round 23 close (triage NEXT line).
+
 ## 2026-12-02/03 (corona, 18:13Z-04:29Z): the evidence run, a battery survivor the close revived, the round 22 close lands
 
 Side quest (mmio-forms gate). Landed: **168fcf55b** on corona/mmio-forms-leg (the round 22 close; bundle verified). Round 23
