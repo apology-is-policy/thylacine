@@ -588,6 +588,57 @@ reclaim freed inodes and tombstone runs is a vote. The fill tests move to
 deletes that remove records (files with data, rmdir), and the groups check
 needs credit for freed single nodes, which rarely form whole groups.
 
+**2b-9: the fill tests pass; hole credit found an allocator gap, (bx).**
+Reworked, the fill tests write directories of files that each hold one
+extent and delete whole directories. The first measurement corrected an
+assumption: deleting 8 of 47 directories freed nothing at all (avail stayed
+at 158 nodes, the leaf count at 32). The emptied leaves stay above a
+quarter full, and next to a full sibling the pair exceeds three quarters
+(ordinary B-tree hysteresis), and the freed inode records dominate the
+tree. Deleting every directory freed 12 of 32 leaves, and the creates came
+back. Designing the hole credit (single nodes take clear nodes of groups
+already broken before they break a whole one) meant re-reading
+`pick_single`, and that turned up a real gap: the commit's view counts a
+group whole when its nodes are clear or held by settled PENDING entries,
+but the picks read only the bitmap. So a single breaking such a group got
+as few as one node before the next break, and a unit could straddle two
+such groups. Admission counts eight singles per broken group and one group
+per unit, so a growing commit could cross its floor and fail. Two new
+allocator tests fail on the old code. Enqueued as OPEN-BUGS (bx), P1, and
+fixed (bn-fix `f1e89b1e`): a single breaks only a whole group that is
+clear in the bitmap, a unit takes a free run only when no whole group is
+left, and when every remaining whole group holds PENDING nodes the reserve
+reuses the settled entries first. Then the hole credit: need_g =
+units + ceil(max(0, nodes - holes)/8). The 4 MiB fill went from 747 to 832
+files. Of four sabotages, two went red at once and the scripted fourth
+passed. That was the harness, not the code: make compares whole seconds,
+so the edit and the previous build fell in the same second and nothing
+rebuilt; by hand it went red. The over-credit sabotage turned the snapshot
+test red at admission but never failed a commit, because the bound has
+that much slack. The binding term at the wall is now the stores, charged
+to the commit and again to the reserve. The store credit comes
+next (2b-10).
+
+**2b-10: the store credit, and a test that cannot see it.** Each store
+unit a commit wrote since mount and still holds is its store's current
+copy. The next commit either frees it (a failed free fails that commit,
+which wedges) or leaves its charge for that store unwritten. So the
+deletes' reserve need not charge for those units again (bn-fix
+`c15b51e1`): at the 4 MiB wall it fell from 80 nodes / 10 groups to 48-56
+/ 6-7. The first cut emptied the count whenever a window was cancelled,
+and the snapshot fill test went red on it. That exposed sync's exit
+ladder, which cancels the closed window after every finalize and on the
+clean short-circuit; now only an armed cancel drops its own window's
+units. A testing oracle checks after every floored commit that the next
+epoch covers the uncredited reserve, the delete's real need. It never
+fired, and neither did any of the three over-credit sabotages, not even
+counting every freed unit as held forever. The bound is that loose: a
+create's commit is charged 69 nodes and writes about 28, so over-credit
+the size of the whole store charge still lands. Only the allocator test
+(the held list's drops) goes red. The fs-level soundness of the credit
+therefore rests on the argument and on review, not on a failing test;
+that is flagged for round 2.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
