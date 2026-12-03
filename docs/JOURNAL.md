@@ -639,6 +639,49 @@ the size of the whole store charge still lands. Only the allocator test
 therefore rests on the argument and on review, not on a failing test;
 that is flagged for round 2.
 
+**2b-11: the commit bound learns the tree's height.** The engine's bound
+charged every internal node as a possible receiver, plus an
+internal-split term about as large again, so a tall tree's one-delete
+commit was charged about twice its internal count. The plan had been to
+track height by deltas through every grow and collapse, including the
+mini fold's grows outside a commit (engine.c `grow_root_absorb` called
+with a cow context). Reading that path settled it the other way: the
+mini fold only reshapes the in-memory tree, and the durable counts move
+only when a commit is adopted. So the height is measured instead: the
+commit records the level of the leaves it rewrites, the first debt read
+seeds it from the walk, and a commit that writes no leaf keeps the old
+value (bn-fix `bdf817c3`). I built a collapse counter for that last case
+and then removed it. A draining commit that writes anything rewrites a
+leaf, because the flush dirties every leaf it applies to
+(engine.c:2303), so the counter was dead code outside a test hook.
+
+Three tightenings follow, each derived in the bound's header comment.
+Internal originals are capped at 1 + R(h - 2) for R reached leaves.
+Internal splits are capped at S_leaf x (h + G - 2), because a node
+splits only right after a splice into it (both internal split sites
+checked), so no level splits more often than the leaves. Grown roots
+are capped at log2(1 + S_leaf). The second cap means a delete-only
+commit now owes no internal split at all. Keys too long for f >= 2 keep
+the old counts. That was a self-review catch: the grow cap assumes
+every split product keeps two children, which only f >= 2 guarantees.
+
+On a 4-level tree with 47 internal nodes, deleting the first and the
+last key writes exactly 7 nodes, and the bound is exactly 2h - 1 = 7;
+a height-blind bound says 49. One insert writes 4, bounded at
+2h + 1 = 9 (blind: 81). At the 4 MiB wall the tree is short and the
+reserve barely moves (47-59 nodes). The fill-argument split term still
+wins there, and the minimal delete's four puts each count as a possible
+leaf split. All six sabotages went red. Making the path term too small
+trips the engine's own oracle ("engine commit bound broken: 3 reserves
+> bound 2"). The others fail the tall-tree test's exact-bound
+assertions or the kept-height-versus-walk checks.
+
+**2b-12** drops the getenv-gated admission debug prints (`410803ed`).
+The full suite and round 2 started together. Round 2 has two Opus xhigh
+reviewers: one on the engine bound, merges and drain; one on admission,
+the allocator, and the store credit, whose argument it was asked to
+attack.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
