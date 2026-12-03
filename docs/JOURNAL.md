@@ -560,6 +560,34 @@ against 5). Vote 173 (operator): engine merges, as Btrfs, XFS and TokuFT
 do, plus three sound tightenings of the bound. Enqueued as OPEN-BUGS (bv),
 P1, blocking (bn).
 
+**2b-8: merges built, and why they cannot pass the fill test.** The
+research showed a merge adds no write: the merged node is written in place
+of the under-full node the commit was writing anyway, a clean sibling it
+absorbs is freed, not written, and a collapsed root is not written at all.
+So the commit bound stands unchanged and only the frees and the node
+counts move. Built in both commit arms after the drain (bn-fix
+`102a1afe`): a rewritten node under a quarter full merges into a sibling
+when the pair fits in three quarters, an empty one folds into any sibling,
+a one-child root gives way. A 3,000-key tree (every fiftieth value spilled)
+emptied a tenth at a time falls from height 3 to one root leaf with 916 of
+917 nodes freed, the live node count equal to the debt after every commit;
+five sabotages each turn both tests red. bepsilon.tla gained Merge and
+Split (messages now route by key when delivered, as the flush does); on
+kora the base model has 19,418 states, clean, and both new buggy configs
+trip PerKeyNewestWins. Then the fill test stayed red, and the debug output
+said why: across 400 unlinks the dataset kept its 31 leaves and the pool
+its 159 free nodes. Unlink deletes no engine record. The inode stays as a
+freed record a create reuses, and the dirent becomes a tombstone that
+keeps the probe chain; Stratum's own SPECIFICATION 4.1 already said only
+extents delete keys structurally. So a pool filled with empty files sits
+at a high-water mark that unlinks never lower, merges or not. One wrong
+turn: a refusal right after a remount looked like an unlink counted as
+growing; a probe in the shared-dataset check stayed silent, and the line
+was the test's final create. Enqueued as OPEN-BUGS (bw), P2: whether to
+reclaim freed inodes and tombstone runs is a vote. The fill tests move to
+deletes that remove records (files with data, rmdir), and the groups check
+needs credit for freed single nodes, which rarely form whole groups.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
