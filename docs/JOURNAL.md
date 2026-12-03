@@ -493,6 +493,7 @@ leaf. The operator chose vote 172, flush everything at each commit,
 which supersedes vote 170's rejection of that option. Next: the engine
 drains its buffers at commit, then bepsilon.tla, a fresh measurement,
 the remaining test rework, and the suite.
+
 **2b-6: every commit drains, and the oracle race it surfaced.** Vote
 172 is in bn-fix `9c5b69b2` (WIP, suite not run). The engine's commit
 flush now drains every internal buffer to the leaves, top-down, so a
