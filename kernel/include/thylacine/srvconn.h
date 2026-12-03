@@ -283,6 +283,13 @@ struct SrvConn {
     // sends and its transport's teardown and close all run under c->lock. An
     // owed walk holds a conn reference until it ends.
     struct poll_deferred    poll_owed;
+    // The kernel 9P client's room hooks (srvconn_client_send_ready, vote M66):
+    // a back-pressured frame waits here for c2s room, and only what frees it
+    // walks the list -- a server read of c2s, and the teardown -- the writer's
+    // half of Plan 9's Queue (q->wr). On poll_list every ring mutation would
+    // wake it, to retry and park again. Owed past c->lock like poll_owed.
+    struct poll_waiter_list room_list;
+    struct poll_deferred    room_owed;
 
     // P6-pouch-sockets (sub-chunk 12): transport mode propagated from
     // the service at mint (read service->mode under the registry lock;
@@ -538,7 +545,7 @@ long srvconn_client_send_frame(struct SrvConn *cn, const u8 *buf, long n);
 
 // Whether a whole client frame of `need` bytes fits c2s now, or the next
 // srvconn_client_send_frame fails at once (c2s at EOF, or `need` past the
-// ring). With `pw` non-NULL the hook goes on the conn's poll list under
+// ring). With `pw` non-NULL the hook goes on the conn's room list under
 // c2s.lock, the lock every c2s drain takes before it walks that list.
 bool srvconn_client_send_ready(struct SrvConn *cn, long need,
                                struct poll_waiter *pw);

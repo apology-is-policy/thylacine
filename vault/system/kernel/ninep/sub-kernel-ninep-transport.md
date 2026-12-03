@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-02
+updated: 2026-12-03
 ---
 ## Purpose
 
@@ -65,9 +65,10 @@ struct p9_transport_ops {
 - `send_ready` (vote M65, 2026-12-02; NULL-permitted): whether a send of one
   whole frame of `need` bytes would not back-pressure now -- the frame fits,
   or the next send fails at once (a torn or closed backend). With `pw` it
-  files the hook on the backend's readiness list in the same critical section
-  as the sample, and every drain of the client->server direction walks that
-  list. Called under `c->lock`, like `recv_ready`. A back-pressured sender
+  files the hook on the backend's room list in the same critical section as
+  the sample; every drain of the client->server direction walks that list,
+  as does whatever fails the next send at once, and nothing else does (vote
+  M66, 2026-12-03). Called under `c->lock`, like `recv_ready`. A back-pressured sender
   waits on it beside reply progress ([[sub-kernel-ninep-client]]): a server
   may read requests and hold their replies, and the room it frees is
   announced by no reply. A backend that cannot say leaves it NULL (loopback,
@@ -144,10 +145,10 @@ c2s/s2c rings):
   `9p_srvconn_transport.recv_ready_tracks_s2c`.
 - `send_ready` → `srvconn_client_send_ready(cn, need, pw)`: c2s free space
   >= `need` (or c2s at EOF, or `need` past the ring: the send fails at once),
-  sampled under `c2s.lock` with the hook filed on `cn->poll_list`, which the
-  server's c2s drains walk (`srvconn_server_recv` and its blocking twin).
-  Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` and
-  `..._self_pump`.
+  sampled under `c2s.lock` with the hook filed on `cn->room_list`, which
+  devsrv's three server reads of c2s (`srvconn_server_recv`,
+  `srvconn_server_recv_blocking`, `srvconn_io_nonblock`) and the teardown
+  walk. Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump`.
 - `hangup` → `srvconn_teardown` alone: EOF on both rings and every party
   woken, so the server's worker leaves its serve loop at the death rather
   than at the last unref. It frees nothing; the adapter's ref stays for
@@ -172,7 +173,8 @@ hook with its sample under the ring lock. A Dev with no `poll` cannot say, so
 it reads as ready and the pump blocks in its recv as an unconditional reader
 would (the tests' mocks only). Its `send_ready` asks the tx pipe whether the
 whole frame fits (`pipe_frame_fits`, the `CNBFRAME` write's own test under the
-ring lock, the hook filed with the sample; vote M65); a tx that is not a pipe
+ring lock, the hook filed on the ring's room list with the sample; votes M65,
+M66); a tx that is not a pipe
 (a kernel-internal caller's non-blocking mock) cannot say: no hook, and the
 sender waits for a reply. Its `hangup` calls
 `pipe_hangup_write` on the tx, so the server's reader drains what was sent

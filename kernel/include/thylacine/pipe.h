@@ -75,9 +75,10 @@ bool pipe_hangup_write(struct Spoor *write_end);
 // Whether a whole frame of `need` bytes fits the ring a pipe's write end feeds
 // (a CNBFRAME write commits whole frames only), or the next write fails at once
 // (an end hung up or closed, or not a pipe's write end). False for a frame no
-// ring could hold. With `pw` non-NULL the hook goes on the ring's poll list
-// under the ring lock, where every read walks it. Spinlock only, so it is legal
-// under the 9P client's c->lock.
+// ring could hold. With `pw` non-NULL the hook goes on the ring's room list
+// under the ring lock, which every read that drains bytes walks, and every
+// close and hang-up; no write does. Spinlock only, so it is legal under the 9P
+// client's c->lock.
 bool pipe_frame_fits(struct Spoor *write_end, long need, struct poll_waiter *pw);
 
 // Read a pipe's read end without sleeping, whatever its O_NONBLOCK: what it
@@ -95,6 +96,10 @@ u64 pipe_total_freed(void);
 #ifdef KERNEL_TESTS
 // Tests only: the hooks on the ring's wait-list, `end` either end of the pipe.
 u32 pipe_poll_hooks_for_test(struct Spoor *end);
+// Tests only: the hooks on the ring's room list (pipe_frame_fits).
+u32 pipe_room_hooks_for_test(struct Spoor *end);
+// Tests only: the bytes the ring holds, under its lock.
+u32 pipe_bytes_for_test(struct Spoor *end);
 #endif
 
 #endif  // THYLACINE_PIPE_H

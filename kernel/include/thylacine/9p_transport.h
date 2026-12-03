@@ -127,9 +127,12 @@ struct p9_transport_ops {
 
     // Whether a send of one whole frame of `need` bytes would not back-pressure
     // now: the frame fits, or the next send fails at once (a torn or closed
-    // backend). With `pw` non-NULL, `pw` goes on the backend's readiness list
-    // in the same critical section as the sample, and every drain of the
-    // client->server direction walks that list (register-then-observe, I-9).
+    // backend). With `pw` non-NULL, `pw` goes on the backend's room list in the
+    // same critical section as the sample, and every drain of the
+    // client->server direction walks that list (register-then-observe, I-9),
+    // as does whatever makes the next send fail at once; nothing else walks
+    // it, so a woken sender's retry finds room unless another took it (vote
+    // M66: Plan 9's Queue keeps its writers on their own Rendez).
     // The caller unregisters `pw` before the backend is freed. NULL-permitted:
     // a backend that cannot say files no hook, and its back-pressured sender
     // waits for a reply. Called under the 9P client's c->lock, so it must not

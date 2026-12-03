@@ -315,13 +315,17 @@ struct p9_client {
     u64                  orphan_kept;
     // #349 send flow control. A send whose c2s ring is transiently FULL (under
     // #841 pipelining + concurrent large frames) is back-pressure, NOT a death:
-    // the sender drains the reply path + retries (client_send_flow). A reader
+    // the sender waits, then retries from its spill (client_send_flow). What
+    // frees c2s is the server's read of a request, not its reply (vote M65): a
+    // server may read requests and hold their replies. So the sender waits for
+    // whichever comes first, reader progress or room for its frame. A reader
     // bumps send_progress + (iff send_waiters) wakes the parked senders on each
-    // demux and on reader departure -- so a continuously-busy pipeline cannot
-    // starve a sender (it retries on every reader-progress edge, not just on
-    // reader-exit). send_progress + send_waiters are under c->lock; a parked
-    // sender's cond reads send_progress under ITS OWN rendez lock -- the poll()
-    // register-then-observe pattern (I-9, no lost wake; poll.tla).
+    // demux and on reader departure; room is announced on the transport's room
+    // list (p9_transport send_ready), which only the server's drains of c2s and
+    // a teardown walk (vote M66). send_progress, send_waiters and send_parks are
+    // under c->lock; a parked sender's cond reads send_progress and its room
+    // hook's flag under ITS OWN rendez lock -- the poll() register-then-observe
+    // pattern (I-9, no lost wake; poll.tla).
     //
     // MULTI-WAITER (R2-F1): the client is shared across every Proc whose territory
     // resolves through its dev9p mount, so N senders can be back-pressured at once.
@@ -334,6 +338,7 @@ struct p9_client {
     struct poll_waiter_list send_waiters_list;
     u64                  send_progress;
     u32                  send_waiters;
+    u64                  send_parks;    // parks ever made; send_waiters counts those listed now
     // Threads waiting for the reader role itself, not for a reply: a fan-in
     // waiter (a Loom ENTER or SQPOLL kthread, the dev9p poll kthread) whose
     // async reply sits unread while another thread holds the role (LOOM.md
@@ -833,6 +838,14 @@ int p9_client_reader_pump_ready(struct p9_client *c);
 // they have no thread to run the reader loop). Exposed for the handoff-skip
 // regression; the reader loop uses the internal locked form.
 void p9_client_handoff_reader(struct p9_client *c);
+
+// Run `fn` on `c` between a back-pressured frame's failed push and its wait's
+// room sample, with c->lock dropped; NULL disarms. One client at a time.
+void p9_client_test_set_backpressure_hook(struct p9_client *c,
+                                          void (*fn)(struct p9_client *c));
+// The test runner's release, after every test: disarms the hook and says
+// whether a test left it armed.
+bool p9_client_test_backpressure_hook_release(void);
 #endif // KERNEL_TESTS
 
 // Hook `h` to learn when pumping `c` could make progress. Returns -P9_E_IO if

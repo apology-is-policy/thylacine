@@ -454,6 +454,8 @@ long srvconn_io_nonblock(struct SrvConn *cn, bool server, bool writing,
         // Wake endpoint pollers after releasing the channel lock: any ring
         // mutation is a readiness edge for ONE endpoint (srvconn_poll).
         poll_wake_deferred(&cn->poll_owed);
+        // A server read of c2s frees the room a kernel client's frame waits for.
+        if (server && !writing) poll_wake_deferred(&cn->room_owed);
         // Keep the existing completed-buffer diagnostic semantics. A short
         // nonblocking prefix is progress, but not a completed requested buffer.
         if (server && writing && rc == n) __atomic_fetch_add(&cn->s2c_frames, 1u, __ATOMIC_RELAXED);
@@ -514,6 +516,8 @@ struct SrvConn *srvconn_create_in(struct SrvDomain *domain, int *err,
     poll_deferred_init(&cn->s2c.role_owed, &cn->s2c.role_waiters,
                        &g_srvconn_defer_ops, cn);
     poll_deferred_init(&cn->poll_owed, &cn->poll_list, &g_srvconn_defer_ops, cn);
+    poll_waiter_list_init(&cn->room_list);
+    poll_deferred_init(&cn->room_owed, &cn->room_list, &g_srvconn_defer_ops, cn);
 
     spin_lock_init(&cn->lock);
     cn->domain             = domain;
@@ -708,8 +712,10 @@ void srvconn_teardown(struct SrvConn *cn) {
     // Teardown is a single readiness edge for every poller of EITHER
     // endpoint: POLLHUP latches off the eof of the direction it reads,
     // POLLERR off the one it writes. ONE wake walks every registered hook.
-    // specs/poll.tla MakeReady.
+    // specs/poll.tla MakeReady. A frame waiting for c2s room now fails at
+    // once (send_ready reads eof as ready).
     poll_wake_deferred(&cn->poll_owed);
+    poll_wake_deferred(&cn->room_owed);
 }
 
 bool srvconn_is_live(const struct SrvConn *cn) {
@@ -825,7 +831,7 @@ bool srvconn_client_send_ready(struct SrvConn *cn, long need,
     spin_lock(&ch->lock);
     bool ready = ch->eof || need > (long)ch->cap ||
                  (u32)need <= ch->cap - ch->count;
-    if (pw) poll_waiter_list_register(&cn->poll_list, pw);
+    if (pw) poll_waiter_list_register(&cn->room_list, pw);
     spin_unlock(&ch->lock);
     return ready;
 }
@@ -1126,8 +1132,12 @@ long srvconn_server_recv(struct SrvConn *cn, u8 *buf, long n) {
     if (!buf || n < 0) return -1;
     if (n == 0) return 0;
     long got = chan_consume_nonblock(&cn->c2s, buf, n);
-    // c2s room is the CLIENT endpoint's POLLOUT edge (srvconn_poll).
-    if (got > 0) poll_wake_deferred(&cn->poll_owed);
+    // c2s room is the CLIENT endpoint's POLLOUT edge (srvconn_poll), and the
+    // room a kernel client's back-pressured frame waits for.
+    if (got > 0) {
+        poll_wake_deferred(&cn->poll_owed);
+        poll_wake_deferred(&cn->room_owed);
+    }
     return got;
 }
 
@@ -1174,8 +1184,10 @@ long srvconn_server_recv_blocking(struct SrvConn *cn, u8 *buf, long n) {
             // on c2s.wrendez (srvconn_client_send_blocking); the #348
             // drain-wake discipline, outside ch->lock.
             wakeup(&ch->wrendez);
-            // ... and c2s room is the CLIENT endpoint's POLLOUT edge.
+            // ... and c2s room is the CLIENT endpoint's POLLOUT edge, and the
+            // room a kernel client's back-pressured frame waits for.
             poll_wake_deferred(&cn->poll_owed);
+            poll_wake_deferred(&cn->room_owed);
             break;
         }
         if (ch->eof) {

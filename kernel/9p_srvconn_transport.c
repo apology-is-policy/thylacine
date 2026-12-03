@@ -92,8 +92,9 @@ static bool srvconn_transport_recv_ready(void *ctx, struct poll_waiter *pw) {
 }
 
 // Room in c2s for the whole frame, or a send that fails at once. The hook goes
-// on cn->poll_list, which every c2s drain walks (srvconn_server_recv and its
-// blocking twin), so room freed after the sample finds it.
+// on the conn's room list, which every c2s drain walks (devsrv's three server
+// reads: srvconn_server_recv, its blocking twin, srvconn_io_nonblock) and the
+// teardown, so room freed after the sample finds it.
 static bool srvconn_transport_send_ready(void *ctx, size_t need,
                                          struct poll_waiter *pw) {
     struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;

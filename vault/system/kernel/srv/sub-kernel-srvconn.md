@@ -12,7 +12,7 @@ hazards: [haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-02
+updated: 2026-12-03
 ---
 ## Admission (October 1, D7)
 
@@ -170,11 +170,17 @@ walks `poll_list`, so no new wake site was needed.
 **Room** — the transport's `send_ready` op (vote M65, 2026-12-02) is
 `srvconn_client_send_ready(cn, need, pw)`: c2s free space >= `need`, or a
 send that fails at once (c2s at EOF, `need` past the ring), with the hook
-filed on `poll_list` under `c2s.lock` -- the lock every c2s drain holds while
-it consumes, before its walk (`srvconn_server_recv`'s `poll_wake_deferred`),
-so room freed after the sample finds the hook. The 9P client's back-pressured
-sender waits on it beside reply progress ([[sub-kernel-ninep-client]]): a
-server may read requests and hold their replies. No new wake site.
+filed on the conn's `room_list` under `c2s.lock` -- the lock every c2s drain
+holds while it consumes, before its walk -- so room freed after the sample
+finds the hook. The 9P client's back-pressured sender waits on it beside
+reply progress ([[sub-kernel-ninep-client]]): a server may read requests and
+hold their replies. The room list (vote M66, 2026-12-03) holds only those
+hooks and is walked only where c2s room appears or the send fails at once:
+devsrv's three server reads of c2s (`srvconn_server_recv`,
+`srvconn_server_recv_blocking`, `srvconn_io_nonblock` reading c2s), each
+`poll_wake_deferred(&cn->room_owed)` beside the `poll_list` walk, and the
+teardown; `poll_list` would wake a parked sender on every ring mutation.
+`room_owed` is REF-owned like `poll_owed`. Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump`.
 
 **Transport calls** (sentinel returns, not -EXXX):
 

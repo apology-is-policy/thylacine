@@ -16,6 +16,13 @@
 // blocker re-samples the ring and sleeps again if another waiter got there
 // first (specs/pipe.tla NoStuckReader / NoStuckWriter, multi-waiter form).
 //
+// One more list, `room_list`, holds only the 9P transport's room hooks
+// (pipe_frame_fits, vote M66): a mount's back-pressured frame waits there,
+// and only what frees room or fails the next write walks it -- a read that
+// drains bytes, a close, the hang-up -- never a write, so a frame waiting for
+// room sleeps through the stream it is queued behind (Plan 9's Queue keeps
+// its writers on q->wr apart from its readers on q->rr the same way).
+//
 // Why not a Rendez per direction on the ring: `sleep()` is single-waiter and
 // EXTINCTS on a second sleeper (sched.c). The ring's two Rendez were sound
 // while a pipe had one reader and one writer -- the in-kernel uses of
@@ -56,6 +63,8 @@ struct pipe_ring {
     spin_lock_t               lock;           // protects count/head/tail/{read,write}_eof
     struct poll_waiter_list   poll_list;      // every waiter: pollers AND blocked readers/writers
     struct poll_deferred      poll_owed;      // poll_list's walk, owed past a 9P client's lock
+    struct poll_waiter_list   room_list;      // the 9P transport's room hooks: walked by drains + EOFs
+    struct poll_deferred      room_owed;      // room_list's walk, owed like poll_owed
     u8                        buf[PIPE_BUF_SIZE];
 };
 
@@ -65,9 +74,10 @@ struct pipe_endpoint {
     bool               is_read_end;
 };
 
-// 96 bytes header — derived layout (was 88 while the ring carried a Rendez
+// 152 bytes header — derived layout (was 88 while the ring carried a Rendez
 // per direction; the two 16-byte Rendez left with the multi-waiter rewrite,
-// and the deferred-walk record came in after the hook list):
+// the deferred-walk record came in after the hook list, and the room list and
+// its record after that):
 //   offset  0:  u32  magic           (4)
 //   offset  4:  int  ref             (4)
 //   offset  8:  size_t count         (8)
@@ -79,9 +89,11 @@ struct pipe_endpoint {
 //   offset 36:  spin_lock_t lock     (4; u32)
 //   offset 40:  struct poll_waiter_list poll_list  (16: spin_lock+pad+ptr)
 //   offset 56:  struct poll_deferred poll_owed     (40: 5 pointers)
-//   offset 96:  u8 buf[PIPE_BUF_SIZE]
-_Static_assert(sizeof(struct pipe_ring) == 96 + PIPE_BUF_SIZE,
-               "pipe_ring size pinned (96-byte header + 4 KiB buf)");
+//   offset 96:  struct poll_waiter_list room_list  (16)
+//   offset 112: struct poll_deferred room_owed     (40)
+//   offset 152: u8 buf[PIPE_BUF_SIZE]
+_Static_assert(sizeof(struct pipe_ring) == 152 + PIPE_BUF_SIZE,
+               "pipe_ring size pinned (152-byte header + 4 KiB buf)");
 
 // The ring is ~4 KiB — above the SLUB max-object threshold, so kmalloc
 // routes it through alloc_pages (same path the p9_client uses). The
@@ -166,6 +178,20 @@ static struct pipe_endpoint *priv_of(struct Spoor *c) {
 u32 pipe_poll_hooks_for_test(struct Spoor *end) {
     struct pipe_endpoint *p = priv_of(end);
     return p ? poll_waiter_list_count_for_test(&p->ring->poll_list) : 0u;
+}
+
+u32 pipe_room_hooks_for_test(struct Spoor *end) {
+    struct pipe_endpoint *p = priv_of(end);
+    return p ? poll_waiter_list_count_for_test(&p->ring->room_list) : 0u;
+}
+
+u32 pipe_bytes_for_test(struct Spoor *end) {
+    struct pipe_endpoint *p = priv_of(end);
+    if (!p) return 0u;
+    spin_lock(&p->ring->lock);
+    u32 n = (u32)p->ring->count;
+    spin_unlock(&p->ring->lock);
+    return n;
 }
 #endif
 
@@ -360,6 +386,7 @@ static int devpipe_close(struct Spoor *c) {
     else                r->write_eof = true;
     spin_unlock(&r->lock);
     poll_wake_deferred(&r->poll_owed);
+    poll_wake_deferred(&r->room_owed);   // the next write fails at once
 
     // Drop this endpoint's ring ref. When both endpoints have been
     // closed, and no owed walk holds it, the ring is freed.
@@ -384,6 +411,7 @@ bool pipe_hangup_write(struct Spoor *c) {
     r->write_eof = true;
     spin_unlock(&r->lock);
     poll_wake_deferred(&r->poll_owed);
+    poll_wake_deferred(&r->room_owed);   // the next write fails at once
     return true;
 }
 
@@ -419,8 +447,10 @@ static long pipe_read_common(struct Spoor *c, void *buf, long n, bool now) {
             if (got > 0) {
                 // A drained ring may have just become writable: wake every
                 // hook -- a writer blocked on full, a poller on the write
-                // end; each re-samples and filters.
+                // end; each re-samples and filters -- and every frame
+                // waiting for room.
                 poll_wake_deferred(&r->poll_owed);
+                poll_wake_deferred(&r->room_owed);
             }
             return got;
         }
@@ -640,7 +670,7 @@ bool pipe_frame_fits(struct Spoor *write_end, long need, struct poll_waiter *pw)
     spin_lock(&r->lock);
     bool fits = r->read_eof || r->write_eof ||
                 (long)(PIPE_BUF_SIZE - r->count) >= need;
-    if (pw) poll_waiter_list_register(&r->poll_list, pw);
+    if (pw) poll_waiter_list_register(&r->room_list, pw);
     spin_unlock(&r->lock);
     return fits;
 }
@@ -737,6 +767,8 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
     spin_lock_init(&r->lock);
     poll_waiter_list_init(&r->poll_list);
     poll_deferred_init(&r->poll_owed, &r->poll_list, &g_pipe_defer_ops, r);
+    poll_waiter_list_init(&r->room_list);
+    poll_deferred_init(&r->room_owed, &r->room_list, &g_pipe_defer_ops, r);
     // buf[] already zero from KP_ZERO.
 
     struct pipe_endpoint *rd_priv = kmem_cache_alloc(g_endpoint_cache, KP_ZERO);

@@ -408,9 +408,12 @@ incomplete:
 // unwinds it at any byte too (ARCH 8.8.1.1). stop_no_park marks the recv as the
 // reader's (the caught arm latches note_unwound for it; the pipe read reads its
 // opt-in). Both are cleared on exit so a following client_debug_stop_park
-// PARKS. The two blocking callers holding reader_active go through here: the
-// client_wait election and the client_pump_or_park_locked self-pump; the
-// waiters' pump (p9_client_reader_pump_ready) never sleeps and never sets them.
+// PARKS. The two blocking reads holding reader_active go through here: the
+// client_wait election and the client_pump_or_park_locked self-pump, once a
+// reply is there. The self-pump's wait for a reply or room
+// (client_room_or_reply_locked) sleeps holding the role too, and sets
+// stop_unwinds for that sleep itself; the waiters' pump
+// (p9_client_reader_pump_ready) never sleeps and never sets them.
 // `self` may be a kproc thread (a Loom SQPOLL reap's clunk): kproc is neither
 // stoppable nor killable, so the latches are inert there.
 static int reader_recv_frame(struct p9_client *c, bool caught_ok) {
@@ -907,12 +910,17 @@ static int send_wait_cond(void *arg) {
 // then parks me in client_debug_stop_park, where stop_parked keeps a drainer
 // from waiting on a reply I cannot dispatch until the resume.
 //
-// `room` > 0 is a back-pressured frame's size: the backend's readiness list
-// takes a second hook on the same Rendez, filed with its sample, so room freed
-// after the failed send wakes the sender (or, there already, skips the park:
-// only the client writes the ring, under c->lock, so the retry fits). A walk
-// for another edge wakes it too, and the retry parks again: each wake is a real
-// mutation of the stream, never a spin.
+// `room` > 0 is a back-pressured frame's size: the transport's room list takes
+// a second hook on the same Rendez, filed with its sample, so room freed after
+// the failed send wakes the sender, and room there already skips the park. On
+// srvconn the skipped park's retry, in the same c->lock hold, fits: only this
+// client writes c2s (devsrv refuses EL0 I/O on a kernel-attached conn). A
+// pipe-backed mount's EL0 attacher keeps its own descriptor for the tx write
+// end and may write between the sample and the retry; that costs only its own
+// mount a retry, whose stream such a write already breaks. A woken sender's
+// retry may find the room taken by another sender first, and parks again. Only
+// a drain or a close walks a room list (vote M66), so each wake is room that
+// appeared, never a spin.
 static void client_park_for_progress_locked(struct p9_client *c, size_t room) {
     struct Thread     *t = current_thread();
     struct Rendez      pr;
@@ -927,6 +935,7 @@ static void client_park_for_progress_locked(struct p9_client *c, size_t room) {
     struct send_wait_ctx w = { c, c->send_progress, room ? &rw : NULL };
     poll_waiter_list_register(&c->send_waiters_list, &pw);
     c->send_waiters++;
+    c->send_parks++;
     client_unlock(c);
     if (t) t->stop_unwinds = true;
     (void)sleep(&pr, send_wait_cond, &w);
@@ -942,10 +951,12 @@ static void client_park_for_progress_locked(struct p9_client *c, size_t room) {
 // server that reads requests and holds their replies -- a relay to a stopped
 // peer, a server that answers one request only once another arrives -- frees
 // room no reply announces, and a pump blocked in recv never sees it. Both hooks
-// share one Rendez; a backend may file both on one list (srvconn does), so a
-// walk sets both flags and the wake samples again instead of trusting either.
-// A backend that cannot sample room files no hook: read, as before. c->lock
-// HELD on entry + exit (dropped across the sleep); the reader role HELD.
+// share one Rendez: the reply hook rides the transport's readiness list, the
+// room hook its room list (vote M66). A wake samples both again instead of
+// trusting a flag: a reply hook's walk may be bytes short of a frame, and room
+// may go to another sender first. A backend that cannot sample room files no
+// hook: read, as before. c->lock HELD on entry + exit (dropped across the
+// sleep); the reader role HELD.
 enum { ROOM_READ, ROOM_RETRY, ROOM_UNWIND };
 struct room_wait_ctx { struct poll_waiter *reply, *room; };
 static int room_wait_cond(void *arg) {
@@ -1013,23 +1024,23 @@ static int client_room_or_reply_locked(struct p9_client *c, size_t room) {
 // a staged Tflush is taken back), and rpc->done is re-checked after each unit --
 // by the staging loop, and by client_send_flow's loop top while the Tflush
 // waits for ring space.
-// Make ONE unit of s2c progress while back-pressured, then return so the caller
-// re-tests its retry condition. Either self-pump one s2c frame (draining a reply
-// -> the server frees a c2s slot AND its tag) when no reader is active, or park
-// on the multi-waiter list until an active reader signals progress. c->lock HELD
+// Wait for ONE unit of progress while back-pressured, then return so the caller
+// re-tests its retry condition. With no reader active, take the role: with
+// `room` 0, pump one s2c frame (a reply frees its tag and fid slot); with `room`
+// > 0, a back-pressured frame's size (client_send_flow), wait for a reply's
+// bytes or room for the frame, whichever comes first, and pump the reply or
+// leave unread (client_room_or_reply_locked). With a reader active, park until
+// it signals progress, or (`room` > 0) until the frame fits. The tag, fid-slot
+// and flush-tag waits pass 0: only a reply frees what they need. c->lock HELD
 // on entry + exit (dropped only across the blocking recv/sleep). Extracted from
 // client_send_flow so the FID-LIFECYCLE async-clunk's tag-pool drain reuses the
 // IDENTICAL, audited wait/wake body (F1/F2 share this root).
-//
-// `room` > 0 is a back-pressured frame's size (client_send_flow): its self-pump
-// reads only once a reply is there, and leaves unread once the frame fits; the
-// park also wakes on room. The other callers wait for a reply alone (a tag, a
-// fid slot, a flush tag) and pass 0.
 static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc,
                                        size_t room) {
     if (!c->reader_active) {
-        // No reader: pump one s2c frame myself (drain -> free the server to
-        // drain c2s), then retry. Mirrors client_wait's elected-reader body.
+        // No reader: take the role and pump one s2c frame myself -- for a
+        // back-pressured frame, only once a reply is there -- then retry.
+        // Mirrors client_wait's elected-reader body.
         // R2-F3: a recv error/EOF here latches the SHARED session dead via
         // client_mark_dead_locked, identically to the elected reader -- a real
         // peer-gone/transport break is a death for everyone; the fail-close
@@ -1100,6 +1111,38 @@ static void client_frame_pushed_locked(struct p9_client *c, const u8 *frame, siz
 // stream may hold a partial frame), the caller latches dead as before.
 #define CLIENT_SEND_NEVER  (-1000)
 
+#ifdef KERNEL_TESTS
+// A test's hook, run between a back-pressured frame's failed push and its
+// wait's room sample with c->lock DROPPED: c->lock defers a walk to its
+// release, which would run a drain's walk after the wait's hook is filed. Held
+// apart, a server drain in this window walks before the hook exists, as one on
+// another CPU does, and only the room sample can see what it freed.
+static void (*g_backpressure_hook)(struct p9_client *c);
+static struct p9_client *g_backpressure_hook_client;
+
+void p9_client_test_set_backpressure_hook(struct p9_client *c,
+                                          void (*fn)(struct p9_client *c)) {
+    __atomic_store_n(&g_backpressure_hook_client, fn ? c : NULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_backpressure_hook, fn, __ATOMIC_RELEASE);
+}
+
+bool p9_client_test_backpressure_hook_release(void) {
+    bool left = __atomic_load_n(&g_backpressure_hook, __ATOMIC_ACQUIRE) != NULL;
+    p9_client_test_set_backpressure_hook(NULL, NULL);
+    return left;
+}
+
+static void client_backpressure_test_window(struct p9_client *c) {
+    void (*fn)(struct p9_client *) = __atomic_load_n(&g_backpressure_hook,
+                                                     __ATOMIC_ACQUIRE);
+    if (!fn || __atomic_load_n(&g_backpressure_hook_client, __ATOMIC_RELAXED) != c)
+        return;
+    client_unlock(c);
+    fn(c);
+    client_lock(c);
+}
+#endif // KERNEL_TESTS
+
 static int client_send_flow(struct p9_client *c, size_t built_len,
                             struct p9_rpc *rpc) {
     // #375: the frame is built in the SHARED c->out_buf, but the pump/park
@@ -1168,6 +1211,9 @@ static int client_send_flow(struct p9_client *c, size_t built_len,
             (void)client_debug_stop_park(c, rpc);
             continue;
         }
+#ifdef KERNEL_TESTS
+        client_backpressure_test_window(c);
+#endif
         client_pump_or_park_locked(c, rpc, built_len);   // a reply or room, then retry
     }
     if (spill) kfree(spill);

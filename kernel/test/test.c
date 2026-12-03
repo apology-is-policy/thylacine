@@ -23,6 +23,7 @@
 #include <thylacine/cons.h>         // #130-R2 F2: the leaked-global-state backstop
 #include <thylacine/dev9p.h>        // the poll collector's test mode, released per test
 #include <thylacine/9p_attach.h>    // the closer's test knobs, released per test
+#include <thylacine/9p_client.h>    // the back-pressure window hook, released per test
 #include <thylacine/devramfs.h>     // test_probe_lookup: the probe and bin/joey
 #include <thylacine/dtb.h>          // test_virtio_device: the launcher's declaration
 #include <thylacine/virtio.h>       // test_virtio_device: the slot lookup
@@ -3355,7 +3356,16 @@ struct test_case g_tests[] = {
     { "9p_srvconn_transport.reader_unwinds_mid_frame_death", test_9p_srvconn_transport_reader_unwinds_mid_frame_death, false, NULL },
     { "9p_srvconn_transport.reader_unwinds_mid_frame_stop",  test_9p_srvconn_transport_reader_unwinds_mid_frame_stop,  false, NULL },
     { "9p_srvconn_transport.backpressured_send_wakes_on_room",  test_9p_srvconn_transport_backpressured_send_wakes_on_room,  false, NULL },
+    { "9p_srvconn_transport.backpressured_send_wakes_on_room_blocking_drain",  test_9p_srvconn_transport_backpressured_send_wakes_on_room_blocking_drain,  false, NULL },
+    { "9p_srvconn_transport.backpressured_send_wakes_on_room_nonblock_drain",  test_9p_srvconn_transport_backpressured_send_wakes_on_room_nonblock_drain,  false, NULL },
     { "9p_srvconn_transport.backpressured_send_wakes_on_room_self_pump",  test_9p_srvconn_transport_backpressured_send_wakes_on_room_self_pump,  false, NULL },
+    { "9p_srvconn_transport.backpressured_send_wakes_on_room_observe_park",  test_9p_srvconn_transport_backpressured_send_wakes_on_room_observe_park,  false, NULL },
+    { "9p_srvconn_transport.backpressured_send_wakes_on_room_observe_pump",  test_9p_srvconn_transport_backpressured_send_wakes_on_room_observe_pump,  false, NULL },
+    { "spoor_transport.backpressured_send_wakes_on_room",  test_spoor_transport_backpressured_send_wakes_on_room,  false, NULL },
+    { "spoor_transport.backpressured_send_wakes_on_room_self_pump",  test_spoor_transport_backpressured_send_wakes_on_room_self_pump,  false, NULL },
+    { "spoor_transport.backpressured_send_wakes_on_room_observe_park",  test_spoor_transport_backpressured_send_wakes_on_room_observe_park,  false, NULL },
+    { "spoor_transport.backpressured_send_wakes_on_room_observe_pump",  test_spoor_transport_backpressured_send_wakes_on_room_observe_pump,  false, NULL },
+    { "spoor_transport.backpressured_send_fails_once_the_server_stops_reading",  test_spoor_transport_backpressured_send_fails_once_the_server_stops_reading,  false, NULL },
     { "9p_srvconn_transport.pts_slave_spoor_classifies_t", test_9p_srvconn_transport_pts_slave_spoor_classifies_t, false, NULL },
     { "pipe.smoke",                                         test_pipe_smoke,                                         false, NULL },
     { "pipe.read_on_empty_returns_zero",                    test_pipe_read_on_empty_returns_zero,                    false, NULL },
@@ -4316,6 +4326,14 @@ void test_run_all(void) {
             uart_puts("P9-FIXTURE ");
             if (!current_test->failed)
                 test_fail("test left the 9P client fixture up (see P9-FIXTURE)");
+        }
+
+        // And the 9P client's back-pressure window hook: left armed, every later
+        // back-pressured send on its client would run a frame that has returned.
+        if (p9_client_test_backpressure_hook_release()) {
+            uart_puts("P9-KNOB(backpressure) ");
+            if (!current_test->failed)
+                test_fail("test left the 9P back-pressure hook armed (see P9-KNOB)");
         }
 
         // And a fixture Proc a test linked: one that fails before its unlink

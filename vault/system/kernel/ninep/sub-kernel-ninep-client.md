@@ -23,7 +23,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-02
+updated: 2026-12-03
 ---
 ## A walk that finds the fid table full (FT-2, 2026-11-30; ARCH 21.12)
 
@@ -294,18 +294,22 @@ tag is not on the wire, so it can only demux OTHER ops), room retries unread
 (the role released, progress signalled, the role handed off); (3) else
 **parks** on `c->send_waiters_list` — a multi-waiter `poll_waiter_list`, each
 sender on its own stack rendez ([[haz-single-waiter-rendez]]) — with a second
-hook on the transport's readiness list (`p9_transport_send_ready`), until
+hook on the transport's room list (`p9_transport_send_ready`), until
 `client_send_progress_signal` (fired per demux and on reader departure), room
 for the frame, or death; then retries from the spill. Room, not a reply, is
 what frees c2s: a server may read requests and hold their replies (the Mac
 line's relay to a stopped app, OPEN-BUGS 2026-12-02T07:37Z), and #349's wait
 for a reply alone left such a sender asleep over an empty ring (ARCH 21.10,
-M65). srvconn files every hook on one list, so a woken pump samples both
-again instead of trusting a flag, and a woken park retries and parks again:
-each wake is a real ring mutation, never a spin. The tag, fid-slot and
-flush-tag waits pass no room, since only a reply frees what they need.
-Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park)
-and `..._self_pump` (no reader elected), each red without the client change. Never-sent exits (`CLIENT_SEND_NEVER`:
+M65). Only a drain or a close walks a room list (vote M66: the writers' list
+apart from the readers', Plan 9's `q->wr`), so a woken park retries into room
+unless another sender took it first, and a woken pump samples both hooks
+again instead of trusting a flag: each wake is room or a reply that appeared,
+never a spin. On srvconn room seen at the park's sample fits the retry in the
+same `c->lock` hold (only the client writes c2s); on a pipe mount the EL0
+attacher may write its tx between the two, costing only its own mount a
+retry. The tag, fid-slot and flush-tag waits pass no room, since only a reply
+frees what they need. Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump` over a SrvConn, and
+`spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, and `spoor_transport.backpressured_send_fails_once_the_server_stops_reading` over two pipes (ARCH 21.10 M66). Never-sent exits (`CLIENT_SEND_NEVER`:
 self-dying, dead-observed, spill-OOM) reclaim their tag immediately via
 `p9_session_abort_unsent` — zero bytes reached the wire, so I-10-safe —
 except a Tclunk on a live session, which is taken back whole (below). A
