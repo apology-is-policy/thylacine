@@ -711,6 +711,57 @@ buffered insert claims twice its cover's blocks in every field, which
 adds up across any merge. Still open: B's P2 (one unreadable dataset
 blocks admission pool-wide), five P3s, and four suites to triage.
 
+**B-F1 built, and the design was wrong twice before it was built.**
+Re-deriving the "twice the cover's blocks in every field" design before
+coding it turned up two errors. For the first pieces of a call (puts,
+pieces) it is far too loose: a 4 KiB overwrite inside an 8 MiB record
+would claim 4096 calls where one is needed. They now claim
+2 + ceil(6 * len / recordsize): a cover's calls are at most
+1 + 6 * len / recordsize, and a drain pass has at most two runs per
+insert. The second error was a soundness gap. The claim was read before
+the op's span. The pressure commit the op's own admission can run, or a
+peer's flush of every inode (which takes no pin of this one), can merge
+the records it read in the meantime. The IOU was also noted only after
+the insert returned, so a peer's drain could take the range before its
+note. The claim is now read again in the buffer's admit callback, under
+the buffer's lock, where the data reservation already reads its cover;
+what it lacks is admitted there, and it is noted in the same hold.
+Within one drain pass, cascading was already cut: the drain takes every
+buffered byte inside a run's cover and drops it, so a pass's covers are
+disjoint. A TESTING abort in `fs_iou_spend` now fires whenever a drain
+needs more than its inserts noted. Committed as Stratum `0a08adca`:
+the witness passes (377 appends, then commit, delete and commit all 0),
+write_path 46/46, fs 294/294, frag 7/7, identity 40/40.
+
+Two of my checks lied on the way. First, every sabotage passed. The
+sabotage script restores the file with `git checkout`, and my fix was
+uncommitted, so the first restore reverted the fix and every later run
+tested the old code. It now restores from a saved copy, stops when an
+anchor misses, and one sabotage was rerun after it failed to compile
+and ran a stale binary. Second, my first test of the stale-claim gap
+(the file's buffer hits its cap, the flush merges records, then the
+insert) stayed green with no re-read under the lock. The other inserts
+in the same epoch had leftover credit from their 2x claims, which
+covered the shortfall. The replacement forces a real commit between
+claim and insert (new hook `stm_fs_refuse_admissions_for_test`), so the
+epoch's credit resets. Each of the three sabotages (the old claim, no
+re-read, first pieces 1) is red only on the tests built for it.
+
+**B-F2** (`91977530`): each admission entry keeps its own debt-read
+status. A dataset whose tree does not read refuses its own claims for
+the epoch, with bound and reserve 0, and every other dataset admits as
+before. The debts are now read before `admit_mu`, which B also flagged.
+The test is red both ways under sabotage: a pool-wide error fails the
+other dataset's write, and dropping the per-dataset refusal lets the
+unreadable dataset's write through. write_path 47/47, fs 294/294,
+identity 40/40.
+
+Next: the P3s. B-F5 is to be documented as a stated exception, not
+claimed up front: its 64 puts would break the 4-put minimal-delete
+reserve, and it runs only after the inode unlink has already failed. A-F2
+needs a witness on the s_int component, because the grown-roots term
+hides it in the total. Then the four suites, round 3, CI, and landing.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
