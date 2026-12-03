@@ -493,6 +493,43 @@ leaf. The operator chose vote 172, flush everything at each commit,
 which supersedes vote 170's rejection of that option. Next: the engine
 drains its buffers at commit, then bepsilon.tla, a fresh measurement,
 the remaining test rework, and the suite.
+**2b-6: every commit drains, and the oracle race it surfaced.** Vote
+172 is in bn-fix `9c5b69b2` (WIP, suite not run). The engine's commit
+flush now drains every internal buffer to the leaves, top-down, so a
+durable tree holds no buffered message and `debt_after` sets the
+buffered terms to 0. Two things the change forced. First, an older
+pool's tree still holds messages at rest in nodes not in memory: the
+commit loads every internal child while the debt counts any (`cold`),
+and the bound's nothing-to-do return now also needs none at rest -- an
+older tree's drain with nothing new writes nodes, and the bound said 0.
+Sabotaging the cold load or that return turns the two new older-tree
+tests red. Second, moving the debt read earlier made the concurrent soak
+trip the testing bound check ("2 reserves > bound 0"). The check was
+racy all along: a writer bumps the totals after its CAS, and the check
+read them before the commit loaded its head. My first fix -- counting
+exactly the chain and buffers the commit consumes -- was wrong, because
+between commits the mini fold applies messages straight into leaves in
+memory; the check then saw 106 writes against a bound of 8. The fix that
+held: a second counter set bumped before the CAS (minted), which the
+debt reads, beside the landed set a commit snapshots as its base. A new
+test parks a writer between its CAS and its count; reading the landed
+totals instead turns it red. test_btree_engine 116/116, five sabotages
+red. On the fs side, `fs_admit_reset` now reads every engine's real
+debt: the branch for an engine closed since the last epoch modelled a
+commit on the old tree, but a rollback is what closes one, and it
+reopens at the snapshot's tree. Measured fill: a 64 MiB area now takes
+97,823 files and stops with 9% of its nodes free (62,600 and 41%
+before); 16 MiB takes 22,872 (9,927). Still open: 30 test_fs and 12
+test_fs_identity tests abort on the admission checks, most of them
+fixtures writing behind the fs (two families need a real-or-fixture
+check); `bepsilon.tla` is extended (mid level, drain at commit, two buggy
+configs) but TLC has not run: kora's sshd accepts our key and then
+refuses the login, and the Mac has no JVM. At the operator's request I
+looked from the Pi: kora is still at its address with the same host
+key, so the refusal is in its auth config. OPEN-BUGS (bu): the receive
+path writes through sync-level calls with no fs admission; it has no
+production caller yet.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
