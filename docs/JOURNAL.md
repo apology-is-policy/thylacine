@@ -653,7 +653,7 @@ seeds it from the walk, and a commit that writes no leaf keeps the old
 value (bn-fix `bdf817c3`). I built a collapse counter for that last case
 and then removed it. A draining commit that writes anything rewrites a
 leaf, because the flush dirties every leaf it applies to
-(engine.c:2303), so the counter was dead code outside a test hook.
+(engine.c:2305), so the counter was dead code outside a test hook.
 
 Three tightenings follow, each derived in the bound's header comment.
 Internal originals are capped at 1 + R(h - 2) for R reached leaves.
