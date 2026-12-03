@@ -22,6 +22,44 @@ needed the operator.
 
 
 ---
+## 2026-12-03 (corona, 05:34Z-10:50Z): the round 23 close built; every argued survivor killable; the owner test's own false reds
+
+Side quest (mmio-forms gate, the round 23 close). Nothing landed on the gate branch yet: the close's checker is pinned
+(r19-live/fin30.py 7ecac656, self-test 1869 cases, 361 through clang, RC 0) and its evidence run (run30.sh) is in flight.
+
+- **The close** (wit25/patch23a-f, gen25 61 rows, doc26): S29-38 owner test; S29-39 + S29-42 a cast read by its PLACE
+  (cast_place(), may_cast(), object_word() over shadowed()); S29-40 formed_call(); fx2 the comma value of a parenthesized
+  body. The first cast-by-place draft failed two precision rows (`(p) IX(..)` with p a parameter): may_cast() asks whether
+  the word names an object the file declares.
+- **Kill check** (muts_r32, 28): 18 killed by cases. A killer for e14 exposed a residual mask of the draft itself, `y =
+  (unsigned T2) WITH(..)` (MAY_CAST took no type keywords), fixed. Two survivors were ARGUED and both arguments were WRONG:
+  e6 ("the other route answered the same on PE7") dies on a body beginning with a cast whose type a macro supplies and
+  ending in the name the call site's group calls (s33/k33/sa23k EK1/3/4/5); a3 ("a second guard behind arg_opens()") dies
+  on the reviewer's own OA8, `int a, G(u32, WITH(..))` with `#define G(t, e) b = (t)(e)`, a group after a cast where
+  arg_opens() is blind -- a shape the round had all along but not as a case. Final: 26 killed (8 by added cases), e7
+  equivalent on valid C (it differs only on a group opening the FILE text: sa23l EL2, clang cannot parse), e8 by construction
+  (probe_eq13: 0 divergences over every case and 2476 shapes).
+- **Self-audit at the close**: the owner test's first form (`w in MACRO_NAMES`) opened false reds where fin29 was exact --
+  S29-44 an alias of a declarator's name (`#define foo foo` before `void foo(int a, UNS(volatile u32 *h));`), S29-45 a macro
+  discarding or stringizing its group (`#define G(t, d) g`, `g = #d`); clang clean on each. patch23f inert_owner(): an owner
+  heads a parameter list only where no argument lands in an expansion as code. Its first name, params_group, COLLIDED with
+  an existing params_group(view, lo, off): every shape crashed TypeError on the dry run, caught before any build. Beside it,
+  alias chains, #ifdef branches and variadic forwarders (AC3 DD1 DD2 VA1 VA2 VA4) were masks on fin29 and are red now.
+  muts_r33 (14): 13 killed (VA4 added for f8), f1 equivalent by construction (probe_eq14: 0 divergences).
+- **Regression sweep** rg30 (fin29 vs the close, 2498 shapes): 74 divergences, all clean -> red -- 66 clang sees, 4 invalid C,
+  4 clang clean: CQ3/CQ9 (the close's listed formed-call false positives) and S29-46, `*IDV2(0, p, q)` with `#define IDV2(x,
+  ...) (x, __VA_ARGS__)` (the comma cut yields the variadic tail, whose index picks p where C reads q): LISTED under the
+  variadic-tail family with that example and pinned; a precise fix (a last-of-tail yield index through four consumers) is
+  round 24's question. Records: W/mfl-kill-r23.txt; OPEN-BUGS 07:53:17Z, 08:09:36Z, 08:19:20Z and the S29-46 entry.
+- **Lessons**: (1) a frame probe compares the mutant with the checker only on the routes the corpus reaches; what decides is
+  the WHOLE verdict on every shape that diverges locally, and the callers that reach the line with the shape the mutation
+  changes -- both argued survivors fell to that, in minutes. (2) A fail-safe widening is a precision change: measure it on
+  the shapes it widens over (aliases, discarding bodies) when drafted -- the 04:4xZ self-audit named the cost and left it to
+  "the tree runs". (3) grep a new function's name in the file before naming it.
+
+Next: the evidence run (run30: p4, spy, tree8, legdiff, battery, sweep), then docs and the commit on corona/mmio-forms-leg,
+then round 24.
+
 ## 2026-12-03 (corona, 04:25Z-05:34Z): round 23 and its self-audit both find the mask param_head() re-opened
 
 Side quest (mmio-forms gate, round 23 on 168fcf55b). Nothing landed on the gate branch; the round 23 close is next.
