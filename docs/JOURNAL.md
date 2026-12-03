@@ -943,6 +943,42 @@ All 14 suites passed, much faster: send_recv 17 s (was 72), corvus 33
 (91), write_path 81 (280), engine 6 (109). Round 3 is dirty by its P1,
 so round 4 (one reviewer) is reviewing 7ed8372f.
 
+**Round 4 closed clean: a tree at rest costs no drain (bn-r3 2b0c89b6).**
+Round 4 (one reviewer, Opus 5.5 xhigh) on 7ed8372f returned no P0 or P1,
+one P2 and three P3s. The P2 was a regression of round 3's own fix. I
+had given bound 0 only to a fresh tree no op claims. A rooted tree
+holding an older pool's messages at rest, which nobody writes, still
+charged its whole drain to every epoch's admission, though the idle
+commit made that drain never happen. The reviewer's witness: two such
+datasets cut the creates to the wall by 26% (5660 against 7535). Now any
+tree nothing wrote since its last commit and no op claims gets bound 0;
+the reserve still prices the drain, because a delete pays it. Its test
+reads 7658 / 7657, and 7535 / 5660 with the fresh-only condition back.
+
+For the P3 on an unreadable dataset's reserve (res 0, so floored commits
+kept no delete there), I first carried the last epoch's res across the
+epoch reset. While writing the test I noticed that the recount after a
+free run splits refreshes every entry, and refresh zeroed an err entry's
+res, so the carry would vanish mid-epoch. Refresh now leaves it alone.
+The test drives a hinted reserve to force that recount and reads the
+reserve through a new TESTING accessor: 40 nodes throughout, 7 without
+the carry, 40 then 7 with the old refresh. I also tried a flag to drop
+the carry after a rollback swap, then removed it: it can only lower the
+carried price, never make it right for the new tree.
+
+The reviewer's note that rollback is not admitted is real.
+stm_fs_rollback_snapshot runs both of its commits unadmitted and
+unfloored, so at the area's wall it can take the deletes' reserve or
+fail and wedge. On main nothing was admitted, so this is not new, but
+31.2.3 had claimed every op is admitted. It now names the exception, and
+the fix is enqueued as OPEN-BUGS (cb), next after (bn) lands.
+
+TLC ran on kora: the bepsilon base cfg is clean (59,976 distinct, up
+from 19,418 with the new written/dirty variables), and so is the wider
+instance (20,553,880 distinct, depth 16). Each of the 8 buggy cfgs fires
+its invariant, the new idle_ignores_flush among them. All 14 wide suites
+and the full suite passed (93/93, 640 s); ci/bn-3 is running.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
