@@ -456,6 +456,43 @@ plus every put since) is next. Also found: `stm_fs_reserve` grows the
 alloc store unclaimed and its hint can split a run (fixed with the fs
 side); the keyschema is one leaf by design, capping a pool near a
 hundred datasets (OPEN-BUGS (bt)).
+
+**2b-5: the fragmentation budget built, and what the slack had been
+hiding (vote 172).** The fs side of vote 171 is in bn-fix `fcd0df2b`
+(WIP, suite not run). An extent claim now names its inode and splits its
+puts. Each write call's first piece always lands. Every further piece
+takes a whole free run (`sync_write_reserve_pieces_locked`; after a
+replica's refusal it is that replica's first run that goes whole), and
+no op makes a run mid-epoch. So an engine counts its base puts plus
+min(frag, F), with F the free runs at the epoch's start. Deletes and
+drops are capped per inode: at most the records it had when its first
+claim of the epoch was admitted (counted then), plus whatever was put on
+it since. The first test run showed one wrong turn. An inode whose first
+claim dropped a single record was never counted, so it stayed uncapped
+for the whole epoch: 199 small writes to one file all counted in full.
+The count now runs at every first admission. Removing the old slack
+exposed two things. Creates claimed 3 + 64 puts, a tombstone on every
+probe slot, but an install writes its record plus a tombstone only per
+later whiteout of the same name; a read-only walk under the parent's
+pin (`stm_dirent_alloc_peek`) now gives the exact count, and a 4 MiB
+area's first mkdir stopped being refused. Then the oracle aborted nine
+tests, each one put over its claim: the fixtures' own raw
+`stm_inode_alloc` on the mounted index, which the 64 had absorbed.
+`stm_fs_claim_raw_for_test` now admits a fixture's raw writes. The
+floored-commit test encoded round 1's rule (the guard marks), so it now
+follows part 2's (an admitted growing claim marks): a rollback only
+frees, between commits under EX, and both its commits passed the
+oracles. A new leg keeps round 1's F1: a create before a snapshot floors
+both the snapshot's commits. The measurement behind vote 172: filling
+with creates stopped at 62,600 files with 1,665 of 4,014 nodes still free
+at the 64 MiB floor, and at 9,927 files with 619 of 942 free at 16 MiB,
+about 40% held back against the 22% estimated. The cause is the engine's
+whole-buffer flush (`eng_flush_node`): the reserve has to assume a
+single delete's commit flushes every buffered message, each to its own
+leaf. The operator chose vote 172, flush everything at each commit,
+which supersedes vote 170's rejection of that option. Next: the engine
+drains its buffers at commit, then bepsilon.tla, a fresh measurement,
+the remaining test rework, and the suite.
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
