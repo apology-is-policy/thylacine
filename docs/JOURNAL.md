@@ -896,6 +896,53 @@ tree keeps its messages at rest. Two engine tests that expect an idle
 older tree to drain are red on it; that is the open decision. Reviewer
 B is still running.
 
+**Round 3 closed: the idle commit made universal, one key cap (bn-r3
+7ed8372f).** Reviewer B (Opus 5.5 xhigh) returned one P2 and three
+P3s, and the P2 decided the open question. A dataset whose debt read
+fails gets bound 0, yet its engine still committed, and the commit
+re-read the debt itself: if that walk succeeded, it drained an older
+pool's messages at rest, writing nodes admission never counted. The
+suite's own oracle aborts on it ("dataset 2 reserved 6 > bound 0").
+Skipping the read only for an unseeded tree, the alternative I had
+weighed, would still drain under a transient read error. So the idle
+commit stays universal: a commit never reads a tree no op wrote, as on
+main. The two red engine tests now commit idle first (nothing written,
+the messages kept, also across a reopen) and drain on the first commit
+that writes the tree. The older-tree test's "in place" variant had been
+a clone-arm test since A-F1's fix, which sends any engine with messages
+at rest to the clone arm; it is now the idle variant.
+
+For A's P3 (a leaf split promotes a whole leaf key, while the bound
+prices a splice at max(longest pivot, 256)) I first tried a TESTING
+abort at the commit's leaf splits. Three flush tests forge 5300-byte
+keys below the API to provoke cascades, so the abort tripped there and
+I dropped it. Instead the serial insert now refuses keys over the
+message cap, as the message path already did. No product code calls
+the serial insert (dirent keys are 17 bytes), so every tree the API
+builds is inside the bound.
+
+B's other P3s:
+- An unrooted dataset was charged a root every epoch, though (bq)
+  writes none. Forty empty datasets cost 15% of the creates to the wall
+  (7565 vs 8907); now 8914 both ways.
+- The IOU oracle's excuse after a failed drain was sticky; it is now
+  bounded by what the failed drain spent.
+
+Every new test was run both ways in a scratch copy. One did not
+discriminate at first: the leaf-key bound test at reviewer A's shape
+still passed with the bound's 256-byte floor removed (826 against 825
+written). It does at 140-child parents (the oracle aborts, 1153 > 1151).
+
+One fs witness could not be written as planned. A real damaged tree
+root makes the remount fail (-200) before admission runs, because
+stm_extent_index_mount_validate walks every present dataset's extent
+path at every mount. That is pre-existing on main and enqueued as
+OPEN-BUGS (ca): one damaged dataset refuses the whole pool's mount.
+
+All 14 suites passed, much faster: send_recv 17 s (was 72), corvus 33
+(91), write_path 81 (280), engine 6 (109). Round 3 is dirty by its P1,
+so round 4 (one reviewer) is reviewing 7ed8372f.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
