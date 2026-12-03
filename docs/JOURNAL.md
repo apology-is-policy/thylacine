@@ -1021,6 +1021,53 @@ extent-path node refusing the whole pool's mount (needs a vote); (br),
 no floor on devices other than 0. The Thylacine pin bump waits for the
 aux HOLD.
 
+**(cb): the rollback's second commit, and what was really missing.**
+OPEN-BUGS (cb) said the rollback's two commits were unadmitted and could
+take the deletes' reserve or fail for space. Reading Stratum main
+a4dddc0f first: the first commit carries only the drain (admitted at
+insert) and the epoch's admitted ops, so (bn) covers it. The second
+writes no engine node and grows no store -- allocator entries are fixed
+8 bytes and `stm_alloc_ref`/`stm_alloc_free` rewrite them in place, the
+swap rewrites a dataset slot in place, the reclaim only frees and
+dereferences (`fs_admit_check_stores` would have aborted any rollback test
+otherwise). So neither failure the entry named can happen through what it
+writes. The real gap was one step later: once the swap makes the
+snapshot's tree live, the next epoch prices the dataset's minimal delete
+on that tree, and nothing kept room for it.
+
+The witness took most of the time. With messages at rest in a two-level
+tree (the partial-flush knob) the restored delete cost only 26 nodes
+more, under the wall's slack of about one op (some 70 nodes); a create
+fill of a directory of 8,000 files took 20-44 s. Two wrong turns: a
+"pre-existing INV-2 failure" at 5000 files was the knob itself -- on
+the same handle, a three-level tree keeps lower-node messages its next
+commit never visits, so the witness remounts after the knob (a fresh
+handle drains everything, as an older pool's first commit does); and
+an 8 MiB pool cannot hold the at-rest reserve after that remount. The
+final witness (12 MiB, 5000 files, 64 messages at rest, 64 KiB xattrs
+as the fill) runs in 1.4 s: without the fix the pool holds 163 nodes /
+15 groups against 212 / 27 after the rollback, and a minimal delete in
+the restored dataset is refused even once its snapshot is gone.
+
+The fix (Stratum cb 53141271): the second commit is admitted right after
+the first as a zero, growing claim with the dataset's delete priced on
+the restored tree (`fs_delete_price`, one formula with every epoch,
+over the debt `verify_engine_at` now reads in its throwaway engine);
+refused, the rollback answers `STM_ENOSPC` with only its first commit
+made. Both ways: S1 (no admission) and S2 (price 0) red. The TESTING
+oracle that should have caught S1 did not -- it ran only after floored
+commits -- so f3e3822e checks INV-2 after every commit once it has
+held; it never fired over 15 fs binaries (1,331 tests) and catches S1
+inside the second commit. Debug full suite 93/93. Review round 1 died on
+a network error before reporting; it is re-run next.
+
+Found on the way and enqueued, (cd): test_fs_write_path is at 94% of
+its 180 s cap under local macOS ASan (169 s in the (bn) land run) and
+took 420 s alone today under Heavy thermal; on CI it ran 117-145 s
+(ASan, TSan). (bn) landed it at the edge: its admission tests at the
+wall dominate (147 s and 83 s for the two empty-dataset/tree-at-rest
+fills under ASan).
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
