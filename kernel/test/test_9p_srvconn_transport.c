@@ -2125,6 +2125,50 @@ static struct sc_cape_seen sc_attach_marked_9p_conn(bool mark_cape, bool mark_re
     return r;
 }
 
+// A second attach on a conn the kernel already took is refused (bare -1)
+// before it writes a byte or the deadline: two kernel clients on one session
+// would share its tag space and its server's fid table, and the second
+// Tversion abandons the first mount's fids. The first mount is left as it was.
+void test_9p_srvconn_transport_second_attach_refused(void) {
+    struct Proc *client = make_test_proc();
+    TEST_ASSERT(client != NULL, "premise: proc");
+    struct SrvConn *cn = srvconn_create(0, client->pid, PRINCIPAL_INVALID, false, 0,
+                                        PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    bool staged = cn && sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
+                  sc_stage_reply(cn, P9_TATTACH, 0) == 0;
+    int err1 = 0, err2 = 99;
+    struct Spoor *root1 = staged ? srvconn_attach_dev9p_root(cn, NULL, 0, client, 0, &err1) : NULL;
+    struct Spoor *root2 = NULL;
+    u64 produced = 0, produced2 = 1, deadline = 0, deadline2 = 1;
+    int ref = 0, ref2 = -1;
+    bool live = false, c1_live = false;
+    if (root1) {
+        produced = cn->c2s.produced;
+        deadline = cn->client_deadline_ns;
+        ref = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
+        root2 = srvconn_attach_dev9p_root(cn, NULL, 0, client, 0, &err2);
+        produced2 = cn->c2s.produced;
+        deadline2 = cn->client_deadline_ns;
+        ref2 = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
+        live = srvconn_is_live(cn);
+        struct dev9p_priv *rp = dev9p_priv_of(root1);
+        c1_live = rp && rp->client && !rp->client->dead;
+    }
+    if (root2) spoor_clunk(root2);
+    if (cn) srvconn_teardown(cn);
+    if (root1) spoor_clunk(root1);
+    if (cn) srvconn_unref(cn);
+    drop_test_proc(client);
+    TEST_ASSERT(staged, "premise: srvconn_create, Rversion and Rattach staged");
+    TEST_ASSERT(root1 != NULL, "premise: the first attach");
+    TEST_ASSERT(root2 == NULL, "the second attach on the taken conn was refused");
+    TEST_EXPECT_EQ(err2, 0, "with no errno: the bare -1");
+    TEST_EXPECT_EQ(produced2, produced, "before it wrote a byte to c2s");
+    TEST_EXPECT_EQ(deadline2, deadline, "or the deadline");
+    TEST_EXPECT_EQ(ref2, ref, "and it dropped its adapter's reference");
+    TEST_ASSERT(live && c1_live, "the first mount's conn and client live on");
+}
+
 // M7 (IDENTITY-DESIGN 9.7): an attach over a /srv conn stamps the conn's two
 // ends -- its opener and its poster -- and not the attaching Proc, who may hold
 // a conn handle passed on to it; the server stamps creates with the opener.

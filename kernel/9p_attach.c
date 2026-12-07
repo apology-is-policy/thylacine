@@ -384,7 +384,16 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     // srvconn_teardown (the rings are load-bearing for this kernel 9P client).
     // The take also ends EL0 I/O in flight on the client end before the
     // Tversion goes out (vote M67): no EL0 byte follows it into c2s.
-    srvconn_set_kernel_attached(cn);
+    // A conn taken already carries a kernel 9P client: a second would share its
+    // tag space and its server's fid table (vote M68). Refused before a byte or
+    // the deadline is written. The first mount keeps the conn, so the adapter's
+    // reference goes without the close's teardown, and the answer is the bare -1.
+    if (!srvconn_set_kernel_attached(cn)) {
+        srvconn_unref(cn);
+        p9_srvconn_transport_destroy(adapter);
+        kfree(adapter);
+        return NULL;
+    }
     // R1 F1 discipline: bound the Tversion + Tattach handshake on the wall clock
     // (a hung server times out rather than wedging the caller indefinitely).
     srvconn_set_client_deadline(cn,

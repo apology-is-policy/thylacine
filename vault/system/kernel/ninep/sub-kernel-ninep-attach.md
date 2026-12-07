@@ -168,7 +168,11 @@ each step's ordering is load-bearing):
    skips `srvconn_teardown` — the rings are load-bearing for this kernel
    client. It is also the take (vote M67, 2026-12-07): it ends the EL0
    client's I/O in flight on the conn, so no EL0 byte follows into c2s and no
-   EL0 read takes a reply ([[sub-kernel-srvconn]] **The take**).
+   EL0 read takes a reply ([[sub-kernel-srvconn]] **The take**). The take is
+   a test-and-set: on a conn taken already it answers false, and the helper
+   refuses with the bare -1 before any byte or deadline write, dropping the
+   adapter's reference without the close's teardown, so the first mount lives
+   on (vote M68; `9p_srvconn_transport.second_attach_refused`).
 3. `srvconn_set_client_deadline(cn, now + SRVCONN_HANDSHAKE_DEADLINE_NS)`
    (16c R1-F1): the serial handshake is wall-clock-bounded — a hung server
    times out instead of wedging the caller; a handshake timeout tears down

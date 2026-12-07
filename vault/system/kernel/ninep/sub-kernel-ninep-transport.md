@@ -372,7 +372,9 @@ backend-error latch, idempotent close, exchange-driven handshake/walk,
 `kernel/test/test_9p_spoor_transport.c` (~10: routing, ownership-close
 semantics, transport-core composition, the end-to-end
 session+transport+spoor handshake) + the srvconn arm's coverage riding
-`test_9p_srvconn_transport.c` (`kernel_attached_skips_teardown_on_handle_close`
+`test_9p_srvconn_transport.c` (`second_attach_refused`: a second attach on a
+taken conn writes nothing and leaves the first mount intact;
+`kernel_attached_skips_teardown_on_handle_close`
 incl. the 16c-F8 part-3 adapter-close leg, `recv_ready_tracks_s2c`) and the
 client suites
 (`9p_client.send_backpressure_*`, `9p_client.loom_multi_inflight_*` — the

@@ -458,9 +458,14 @@ bool srvconn_remote(const struct SrvConn *cn);
 // both channel locks, every EL0 client op re-reads it under the lock of the
 // ring it touches, and the take wakes the parked ones (a blocking write on a
 // full c2s returns what it wrote before the take, a blocking read returns -1
-// unread, a poller finds POLLNVAL). No EL0 byte enters c2s, and none leaves
-// s2c, after the take.
-void srvconn_set_kernel_attached(struct SrvConn *cn);
+// unread, a poller finds POLLNVAL, an EL0 op queued for a role returns -1).
+// No EL0 byte enters c2s, and none leaves s2c, after the take. An EL0 role
+// holder stopped in its wait keeps the role until it resumes, so the attach's
+// handshake may wait for it up to its deadline (vote M69).
+//
+// Returns false, doing nothing, if the conn was taken already: one kernel 9P
+// client per conn (vote M68). The attach refuses on false.
+bool srvconn_set_kernel_attached(struct SrvConn *cn);
 
 // srvconn_is_kernel_attached — atomic load-acquire read of the flag.
 // Returns the kernel_attached state; pairs with the setter's release.

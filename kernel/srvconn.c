@@ -337,6 +337,23 @@ static int role_cond_write_free(void *arg) {
     return !ch->writing;
 }
 
+// An EL0 contender's role wait ends at the take as well (it then answers
+// CHAN_ROLE_TAKEN): the role it waits for may be the kernel 9P client's.
+struct role_wait {
+    struct srvconn_chan   *ch;
+    const struct SrvConn  *el0;
+};
+
+static int role_cond_read_free_el0(void *arg) {
+    struct role_wait *w = (struct role_wait *)arg;
+    return !w->ch->reading || srvconn_is_kernel_attached(w->el0);
+}
+
+static int role_cond_write_free_el0(void *arg) {
+    struct role_wait *w = (struct role_wait *)arg;
+    return !w->ch->writing || srvconn_is_kernel_attached(w->el0);
+}
+
 // chan_role_acquire's answers. Only CHAN_ROLE_HELD holds the role. tsleep's
 // codes are not passed through: its TSLEEP_TIMEDOUT is 0, which a caller would
 // read as the role held.
@@ -381,17 +398,18 @@ static int chan_role_acquire(struct srvconn_chan *ch, bool writer,
         poll_waiter_list_register(&ch->role_waiters, &pw);
         spin_unlock(&ch->lock);
 
-        int ts = tsleep(&pr,
-                        writer ? role_cond_write_free : role_cond_read_free,
-                        ch, deadline_ns);
+        struct role_wait rw = { ch, el0 };
+        int (*cond)(void *) =
+            el0 ? (writer ? role_cond_write_free_el0 : role_cond_read_free_el0)
+                : (writer ? role_cond_write_free : role_cond_read_free);
+        int ts = tsleep(&pr, cond, el0 ? (void *)&rw : (void *)ch, deadline_ns);
 
         poll_waiter_list_unregister(&pw);
         if (ts == TSLEEP_TIMEDOUT) return CHAN_ROLE_TIMEDOUT;
         if (ts == TSLEEP_INTR)     return CHAN_ROLE_INTR;
         // AWOKEN — loop and re-contend (another contender may have won). An
-        // EL0 contender parked before the take finds it here: the holder's
-        // release wakes it, and the holder ends at the take (an EL0 holder)
-        // or after its current read (the kernel's reader).
+        // EL0 contender parked before the take finds it here: the take walks
+        // the role lists, and its condition reads the flag.
     }
 }
 
@@ -669,7 +687,7 @@ bool srvconn_remote(const struct SrvConn *cn) {
     return __atomic_load_n(&cn->remote, __ATOMIC_ACQUIRE);
 }
 
-void srvconn_set_kernel_attached(struct SrvConn *cn) {
+bool srvconn_set_kernel_attached(struct SrvConn *cn) {
     if (!cn || cn->magic != SRV_CONN_MAGIC)
         extinction("srvconn_set_kernel_attached: NULL or corrupted SrvConn");
     // The take (vote M67). Atomic release pairs with srvconn_is_kernel_attached's
@@ -680,15 +698,27 @@ void srvconn_set_kernel_attached(struct SrvConn *cn) {
     // of the ring it touches, so its bytes either went in before the take or
     // never go. Then the EL0 client's parked ops are woken to end: a writer on a
     // full c2s (c2s.wrendez), a reader on an empty s2c (s2c.rendez), and the
-    // client endpoint's pollers, who find it POLLNVAL now.
+    // client endpoint's pollers, who find it POLLNVAL now, and the EL0 ops
+    // queued for a role, whose condition reads the flag. A role holder stopped
+    // in its wait keeps the role until it resumes; the attach's handshake waits
+    // for it up to its deadline (vote M69).
+    //
+    // A test-and-set (vote M68): a conn already taken has a kernel 9P client on
+    // its rings, and a second would share its tags and its server's fids. That
+    // take does nothing and answers false.
     spin_lock(&cn->c2s.lock);
     spin_lock(&cn->s2c.lock);
-    __atomic_store_n(&cn->kernel_attached, true, __ATOMIC_RELEASE);
+    bool taken = __atomic_load_n(&cn->kernel_attached, __ATOMIC_RELAXED);
+    if (!taken) __atomic_store_n(&cn->kernel_attached, true, __ATOMIC_RELEASE);
     spin_unlock(&cn->s2c.lock);
     spin_unlock(&cn->c2s.lock);
+    if (taken) return false;
     wakeup(&cn->c2s.wrendez);
     wakeup(&cn->s2c.rendez);
+    poll_wake_deferred(&cn->c2s.role_owed);
+    poll_wake_deferred(&cn->s2c.role_owed);
     poll_wake_deferred(&cn->poll_owed);
+    return true;
 }
 
 bool srvconn_is_kernel_attached(const struct SrvConn *cn) {

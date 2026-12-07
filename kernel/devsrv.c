@@ -1430,6 +1430,16 @@ static int devsrv_close(struct Spoor *c) {
 // EOF (return 0 on torn-down conn) is identical in both modes; -1 is
 // bad args / wrong magic. `off` is ignored — a connection is a byte
 // stream. The /srv root and service Spoors are not readable.
+#ifdef KERNEL_TESTS
+void (*volatile g_devsrv_poll_test_hook)(struct SrvConn *cn);
+
+bool devsrv_test_poll_hook_release(void) {
+    bool left = g_devsrv_poll_test_hook != NULL;
+    g_devsrv_poll_test_hook = NULL;
+    return left;
+}
+#endif // KERNEL_TESTS
+
 static long devsrv_read(struct Spoor *c, void *buf, long n, s64 off) {
     (void)off;
     struct SrvConn *cn = devsrv_conn_of(c);
@@ -1632,7 +1642,20 @@ static short devsrv_poll(struct Spoor *c, short events,
         // (devsrv_read / devsrv_write refuse it for the same reason). Nothing
         // is registered, so the poller holds no hook here.
         if (client && srvconn_is_kernel_attached(cn)) return POLLNVAL;
-        return srvconn_poll(cn, client, events, pw);
+#ifdef KERNEL_TESTS
+        void (*hook)(struct SrvConn *) = g_devsrv_poll_test_hook;
+        if (hook) hook(cn);
+#endif
+        short rev = srvconn_poll(cn, client, events, pw);
+        // Register, then observe: a take after the check above walked the poll
+        // list before this hook went on, and srvconn_poll's ring locks order the
+        // take's store before this load. The answer is the same POLLNVAL, with
+        // nothing left registered.
+        if (client && srvconn_is_kernel_attached(cn)) {
+            if (pw && pw->list) poll_waiter_list_unregister(pw);
+            return POLLNVAL;
+        }
+        return rev;
     }
     if (m == SRV_REGISTRY_MAGIC) {
         // /srv root Spoor — no readiness state. The caller is asking about

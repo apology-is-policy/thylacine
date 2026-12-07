@@ -195,8 +195,12 @@ client endpoint at entry, but that check reads the flag once, outside any ring
 lock, so an op already past it could touch a ring after the attach: a byte
 write parked on a full c2s put its tail into the kernel session's stream once
 the server drained, and a read could take a reply the kernel client waits for.
-The take flips the flag holding `c2s.lock` then `s2c.lock` (the `srvconn_poll`
-order), then wakes `c2s.wrendez`, `s2c.rendez` and `poll_list`, and every EL0
+The take is a test-and-set holding `c2s.lock` then `s2c.lock` (the
+`srvconn_poll` order). A conn taken already answers false, and the attach
+refuses with the bare -1 before any byte or deadline write, without tearing
+the first mount down (vote M68: a second kernel client would share its tags
+and its server's fids). A take that sets the flag wakes `c2s.wrendez`,
+`s2c.rendez`, both `role_owed` lists and `poll_list`, and every EL0
 ring touch re-reads the flag under the lock of the ring it touches. The kernel
 9P client calls `srvconn_client_recv` and `srvconn_io_nonblock` itself
 (`9p_srvconn_transport.c`), so EL0 has its own names: `srvconn_client_recv_user`,
@@ -204,16 +208,24 @@ ring touch re-reads the flag under the lock of the ring it touches. The kernel
 which only devsrv calls. After the take a parked EL0 write returns the bytes it
 wrote before it (-1 if none; those bytes are the attacher's own prefix, like
 bytes left in c2s before the attach), an EL0 read returns -1 with s2c unread,
-an EL0 client op takes no role and queues behind none (`CHAN_ROLE_TAKEN`: the
-kernel's reader holding the s2c role never holds one up), and a client poller
-wakes to find the endpoint `POLLNVAL`. No new errno; the attach never blocks.
+an EL0 client op takes no role and queues behind none (`CHAN_ROLE_TAKEN`; an
+EL0 contender's role condition reads the flag, so one queued before the take,
+even behind the kernel's reader, ends at it), and a client poller finds the
+endpoint `POLLNVAL` (`devsrv_poll` re-reads the flag after its sample, for a
+poller whose registration the take overtook). No new errno. One wait remains
+(vote M69): an EL0 role holder stopped in its wait keeps the role until it
+resumes, so the attach's handshake can wait for it up to its 5 s deadline,
+then fail and tear the conn down -- no power a sharer of the handle lacks,
+since writing before the attach fails it too.
 Plan 9's mount(2) and Linux's trans=fd leave the descriptor usable after the
 mount; devsrv's refusal (stalk-3b-E F1) is stricter, and the take makes it
 hold for ops in flight. Witnesses ([[sub-kernel-devsrv]]):
 `devsrv.kernel_attach_ends_a_parked_write`, `..._ends_a_parked_read`,
 `..._refuses_ops_past_the_entry_check`,
 `..._never_queues_el0_behind_the_kernel_reader`,
-`..._wakes_the_client_pollers`.
+`..._wakes_the_client_pollers`, `..._ends_el0_role_waits`,
+`..._answers_a_poll_registering_after_it`; the refusal,
+`9p_srvconn_transport.second_attach_refused` ([[sub-kernel-ninep-attach]]).
 
 **Transport calls** (sentinel returns, not -EXXX):
 
@@ -340,7 +352,8 @@ at the role wait read that 0 as the role held, went on as the holder and
 released the sleeping holder's role, so a third reader could sleep on the
 same single-waiter `rendez` (witness
 `srvconn.role_timeout_keeps_the_holders_role`). An EL0 client op on a taken
-conn gets `CHAN_ROLE_TAKEN` (**The take**).
+conn gets `CHAN_ROLE_TAKEN` (**The take**); an EL0 contender's role
+condition reads the flag, so the take ends its wait.
 `chan_role_release` clears the flag under the lock then wakes the whole
 list. The role conds deliberately carry NO `|| eof` term (CF-3 B F2 —
 [[fnd-cf3b-r1-f2]]): a contender woken by teardown while the unwinding
@@ -579,8 +592,9 @@ What an auditor attacks here (the CLAUDE.md CF-3 B row absorbed):
 - **The take**: `kernel_attached` flips under both ring locks, and every
   EL0 ring touch re-reads it under the lock it mutates under; a check outside
   the lock is the window the take closed. Its wake set must reach every
-  parked EL0 party (`c2s.wrendez`, `s2c.rendez`, `poll_list`); an EL0
-  contender parked on a role list wakes at the holder's release.
+  parked EL0 party (`c2s.wrendez`, `s2c.rendez`, both role lists,
+  `poll_list`), and the take must test before it writes (a second attach is
+  refused and the first mount left alone).
 - **Identity fail-closure**: every accessor revalidates magic — a freed
   conn must degrade to "no identity", never a stale tag.
 

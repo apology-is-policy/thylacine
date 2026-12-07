@@ -877,6 +877,89 @@ void test_devsrv_kernel_attach_wakes_the_client_pollers(void) {
     TEST_ASSERT(clean, "the teardown");
 }
 
+// An EL0 read queued for the reader role before the take, behind the kernel 9P
+// client's reader (which keeps its role across the take): the take must end
+// it, though the role stays held.
+void test_devsrv_kernel_attach_ends_el0_role_waits(void) {
+    struct ka_rig r;
+    bool premise = ka_setup(&r);
+    struct Thread *ta = premise ? thread_create(kproc(), ka_kernel_reader) : NULL;
+    if (ta) ready(ta);
+    if (ta) TEST_YIELD_UNTIL_SOFT(ta->state == THREAD_SLEEPING && r.cn->s2c.reading);
+    bool parked = ta && g_ka_ran[0] == 1u && ta->state == THREAD_SLEEPING &&
+                  r.cn->s2c.reading;
+    struct Thread *tb = NULL;
+    if (parked) {
+        tb = thread_create(kproc(), ka_el0_reader);
+        if (tb) ready(tb);
+    }
+    if (tb)
+        TEST_YIELD_UNTIL_SOFT(tb->state == THREAD_SLEEPING && g_ka_ran[1] == 1u &&
+                              poll_waiter_list_count_for_test(&r.cn->s2c.role_waiters) == 1u);
+    bool queued = tb && tb->state == THREAD_SLEEPING && g_ka_ran[1] == 1u &&
+                  poll_waiter_list_count_for_test(&r.cn->s2c.role_waiters) == 1u;
+    bool returned = false, behind = false;
+    long rc = -999;
+    if (queued) {
+        srvconn_set_kernel_attached(r.cn);
+        TEST_YIELD_UNTIL_SOFT(g_ka_ran[1] >= 2u);
+        returned = g_ka_ran[1] >= 2u;
+        rc = g_ka_rc[1];
+        behind = g_ka_ran[0] == 1u && ta->state == THREAD_SLEEPING && r.cn->s2c.reading;
+    }
+    bool ctl = false;
+    if (parked) {
+        u8 pong[5] = { 'P', 'O', 'N', 'G', '\n' };
+        if (srvconn_server_send(r.cn, pong, 5) == 5L) {
+            TEST_YIELD_UNTIL_SOFT(g_ka_ran[0] >= 2u);
+            ctl = g_ka_ran[0] >= 2u && g_ka_rc[0] == 5L;
+        }
+    }
+    struct Thread *ts[2] = { ta, tb };
+    bool clean = ka_teardown(&r, ts, 2u);
+    TEST_ASSERT(premise, "premise: a byte conn's client endpoint");
+    TEST_ASSERT(parked, "premise: the kernel's recv parked on an empty s2c, holding the reader role");
+    TEST_ASSERT(queued, "premise: an EL0 read queued for the role behind it");
+    TEST_ASSERT(returned, "the take ended the queued EL0 read, though the role stays held");
+    TEST_EXPECT_EQ(rc, -1L, "with -1, nothing read");
+    TEST_ASSERT(behind, "while the kernel's reader still slept, holding the role");
+    TEST_ASSERT(ctl, "control: the kernel's reader read the server's reply");
+    TEST_ASSERT(clean, "every thread exited at the teardown");
+}
+
+static void ka_take_in_the_poll(struct SrvConn *cn) {
+    g_devsrv_poll_test_hook = NULL;
+    srvconn_set_kernel_attached(cn);
+}
+
+// A take that lands between devsrv_poll's kernel-attached check and its hook's
+// registration walks the poll list before the hook is on it. The poll must
+// still answer POLLNVAL, and leave no hook to sleep on.
+void test_devsrv_kernel_attach_answers_a_poll_registering_after_it(void) {
+    struct ka_rig r;
+    bool premise = ka_setup(&r);
+    struct Rendez pr;
+    struct poll_waiter pw;
+    rendez_init(&pr);
+    poll_waiter_init(&pw, &pr);
+    short rev = -1;
+    bool taken = false, hooked = true;
+    if (premise) {
+        g_devsrv_poll_test_hook = ka_take_in_the_poll;
+        rev = r.cs->dev->poll(r.cs, POLLIN, &pw);
+        g_devsrv_poll_test_hook = NULL;
+        taken = srvconn_is_kernel_attached(r.cn);
+        hooked = pw.list != NULL;
+    }
+    if (pw.list) poll_waiter_list_unregister(&pw);
+    bool clean = ka_teardown(&r, NULL, 0u);
+    TEST_ASSERT(premise, "premise: a byte conn's client endpoint");
+    TEST_ASSERT(taken, "premise: the hook took the conn between the poll's check and its sample");
+    TEST_EXPECT_EQ(rev, (short)POLLNVAL, "the poll answered POLLNVAL");
+    TEST_ASSERT(!hooked, "and left no hook registered");
+    TEST_ASSERT(clean, "the teardown");
+}
+
 // ---------------------------------------------------------------------------
 // devsrv.accept_immediate
 // ---------------------------------------------------------------------------

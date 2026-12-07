@@ -35,6 +35,7 @@
 #include "../../mm/phys.h"   // the pool park a failing test leaves behind
 #include <thylacine/memaccount.h>   // the ledger reddens a test that breaks its pairing
 #include <thylacine/torpor.h>       // a stall a failing test left armed
+#include <thylacine/devsrv.h>       // the poll hook a failing test left set
 #include <thylacine/poll.h>         // the snapshot bound's test knob, released per test
 #include <thylacine/notes.h>        // test_caught: the interrupt post
 #include <thylacine/proc.h>         // test_dying: a fresh Proc, freed as a ZOMBIE
@@ -2312,6 +2313,10 @@ struct test_case g_tests[] = {
                                        test_devsrv_kernel_attach_never_queues_el0_behind_the_kernel_reader, false, NULL },
     { "devsrv.kernel_attach_wakes_the_client_pollers",
                                        test_devsrv_kernel_attach_wakes_the_client_pollers, false, NULL },
+    { "devsrv.kernel_attach_ends_el0_role_waits",
+                                       test_devsrv_kernel_attach_ends_el0_role_waits, false, NULL },
+    { "devsrv.kernel_attach_answers_a_poll_registering_after_it",
+                                       test_devsrv_kernel_attach_answers_a_poll_registering_after_it, false, NULL },
     { "devsrv.accept_immediate",       test_devsrv_accept_immediate,       false, NULL },
     { "devsrv.accept_blocks_then_wakes",
                                        test_devsrv_accept_blocks_then_wakes,
@@ -3380,6 +3385,7 @@ struct test_case g_tests[] = {
     { "spoor_transport.backpressured_send_wakes_on_room_observe_pump",  test_spoor_transport_backpressured_send_wakes_on_room_observe_pump,  false, NULL },
     { "spoor_transport.backpressured_send_fails_once_the_server_stops_reading",  test_spoor_transport_backpressured_send_fails_once_the_server_stops_reading,  false, NULL },
     { "spoor_transport.backpressured_self_pump_ends_at_a_death",  test_spoor_transport_backpressured_self_pump_ends_at_a_death,  false, NULL },
+    { "9p_srvconn_transport.second_attach_refused",  test_9p_srvconn_transport_second_attach_refused,  false, NULL },
     { "9p_srvconn_transport.pts_slave_spoor_classifies_t", test_9p_srvconn_transport_pts_slave_spoor_classifies_t, false, NULL },
     { "pipe.smoke",                                         test_pipe_smoke,                                         false, NULL },
     { "pipe.read_on_empty_returns_zero",                    test_pipe_read_on_empty_returns_zero,                    false, NULL },
@@ -4284,6 +4290,12 @@ void test_run_all(void) {
             uart_puts(") ");
             if (!current_test->failed)
                 test_fail("test left a poll test knob set (see POLL-KNOB)");
+        }
+
+        if (devsrv_test_poll_hook_release()) {
+            uart_puts("DEVSRV-POLL-HOOK ");
+            if (!current_test->failed)
+                test_fail("test left the devsrv poll hook set (see DEVSRV-POLL-HOOK)");
         }
 
         if (torpor_test_release_hooks()) {

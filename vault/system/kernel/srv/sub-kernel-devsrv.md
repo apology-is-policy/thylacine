@@ -372,7 +372,10 @@ sampled as a server. A `CSRVCLIENT` Spoor on a **kernel-attached** conn
 answers `POLLNVAL` without registering anything: the rings belong to the
 kernel 9P client, the same reason read/write refuse it (the stalk-3b-E F1
 guard's third site). A poller listed before the attach is woken by the take
-and finds `POLLNVAL` on its next sample. Roots and svc-refs report no events.
+and finds `POLLNVAL` on its next sample; one whose registration the take
+overtook gets `POLLNVAL` from the same call, which re-reads the flag after the
+sample and unregisters its hook (register, then observe; KERNEL_TESTS hook
+`g_devsrv_poll_test_hook`, released by the test runner). Roots and svc-refs report no events.
 
 ## Data structures
 
@@ -518,7 +521,9 @@ What an auditor attacks here:
 - **The take's window**: the entry checks read `kernel_attached` outside the
   ring locks, so only the srvconn EL0 calls' re-check under the lock makes
   them hold for an op in flight. A devsrv client arm must call the EL0 names,
-  never the kernel client's `srvconn_client_recv` or `srvconn_io_nonblock`.
+  never the kernel client's `srvconn_client_recv` or `srvconn_io_nonblock`;
+  and `devsrv_poll` must answer from a re-read after its sample, not from the
+  entry check alone.
 - **The poster gates**: accept's stripes match (a stale handle into a
   rebound service must not accept the new poster's clients); peer's
   poster gate + the CSRVCLIENT reject + the #844 capture-before-clunk
@@ -605,7 +610,8 @@ F1) · `kernel_attached_server_close_eofs` (#841) ·
 `kernel_attach_ends_a_parked_write` · `kernel_attach_ends_a_parked_read` ·
 `kernel_attach_refuses_ops_past_the_entry_check` ·
 `kernel_attach_never_queues_el0_behind_the_kernel_reader` ·
-`kernel_attach_wakes_the_client_pollers` (the take, 2026-12-07; each records
+`kernel_attach_wakes_the_client_pollers` · `kernel_attach_ends_el0_role_waits` ·
+`kernel_attach_answers_a_poll_registering_after_it` (the take, 2026-12-07; each records
 what it saw, tears the conn down and joins its threads before it asserts) ·
 `srv_peer_identity` ·
 `srv_peer_dead_peer` · `srv_peer_gate` · `srv_peer_bad_args` ·

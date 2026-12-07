@@ -914,8 +914,9 @@ static int send_wait_cond(void *arg) {
 // a second hook on the same Rendez, filed with its sample, so room freed after
 // the failed send wakes the sender, and room there already skips the park. On
 // srvconn the skipped park's retry, in the same c->lock hold, fits: only this
-// client writes c2s (devsrv refuses EL0 I/O on a kernel-attached conn, and the
-// attach ended any EL0 write already in flight). A
+// client writes c2s (devsrv refuses EL0 I/O on a kernel-attached conn, the
+// attach ended any EL0 write already in flight, and a second attach is
+// refused). A
 // pipe-backed mount's EL0 attacher keeps its own descriptor for the tx write
 // end and may write between the sample and the retry; that costs only its own
 // mount a retry, whose stream such a write already breaks. A woken sender's
