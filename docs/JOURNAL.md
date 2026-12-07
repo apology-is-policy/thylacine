@@ -1234,6 +1234,72 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 21:24Z onward: round 2 built (`eee91dbe`), the suite, and a timeout that was my gate's
+
+Round 2 (Opus 5.5 xhigh, model start and end the same) returned 0 P0,
+1 P1, 0 P2 and 3 P3 on `71165d0d`. All four are built in `eee91dbe`.
+- R2-F1 [P1, reproduced]: round 1's F1 class at eight more sites. A
+  failed create unwound its new dataset with a bare
+  `stm_dataset_destroy`, and a clone stamped its root the same way, so
+  both retired a live, visible engine under the dataset lock alone,
+  where a send's collect could be walking it. They now go through
+  `fs_unwind_new_dataset` and `stm_extent_index_set_engine_root`,
+  which take the extent index's lock first. The regression forces a
+  clone's keyschema insert to fail with EEXIST while a sender walks;
+  it is red without the fence. The proof comment in dataset.c now says
+  only `close_engine`, which has no production caller, retires under
+  the dataset lock alone.
+- R2-F2: two refusal branches had no test (a whole dataset's record
+  scan meeting an unreadable node; a clone's view walk failing with a
+  status that is not damage). Both have one now, through a new hook
+  between the walks. The migrate and promote policy steps also answered
+  OK on a destroyed dataset; they check presence now.
+- R2-F3: the fence holds `fs->global` EX while it waits for any send's
+  collect, of any dataset. Not a soundness break; enqueued as (cu),
+  with the fix (EBR-pin the serial extent walks).
+- R2-F4: the docs claimed destroy scrubs the dataset's RAM; the engine's
+  node cache is freed unscrubbed. Claim narrowed.
+Round 2 was not dirty, so no round 3 is owed. 27 sabotages in all, each
+red.
+
+The Debug suite at `eee91dbe` passed 95 of 97. One failure was mine:
+round 1's F4 made fsync answer ENOENT on a dataset that does not exist,
+and a test_fs leg fsynced dataset 2, which it never made, expecting OK.
+`29bc253e` gives that leg a real second dataset and asserts ENOENT for
+an id that was never made.
+
+The other was test_btree_engine hitting ctest's 60 s cap. One
+single-threaded case took 20458 ms against 124-260 ms alone, and I
+enqueued it as (cv), unexplained. My note said the engine was untouched
+by cl. That was false: cl adds 122 lines to engine.c (the salvage
+walks), though none on the serial insert, delete or commit path. The
+lead I had written down, that 20458 ms is close to four 5 s window
+waits, fell to the code: one thread cannot close its own window, and a
+wait that runs out fails the case with EBUSY, which this case did not.
+
+To see where the time went I patched the harness, in the two scratch
+worktrees only, to read the child's CPU time and context switches
+through `wait4`. Three measurements settled it:
+- The case's CPU time stayed near 170 ms in every run. All the extra
+  wall time was involuntary preemption: zero voluntary switches at
+  nice 0, about one major fault.
+- Under 12 `yes` hogs, wall time followed priority rather than code.
+  At nice 19 the case took 1.5-8.0 s and the whole binary 161.8 s for
+  8.3 s of CPU, which ctest would have cut off at 60 s. At nice 0 the
+  case took 0.55-0.79 s and the binary 26.5 s.
+- Main's binary at `34ba2939` behaved the same: 163.3 s at nice 19,
+  31.6 s at nice 0.
+The suite had run as `nice -n 19 ctest`, while other tenants' processes
+at nice 0 held the load near 21 on 8 cores. A timeout measures
+duration, so a niced gate on a busy host cannot give one. The rerun at
+`29bc253e`, at nice 0 under a held workstation lease, passed 97 of 97,
+test_btree_engine in 9.98 s. (cv) is closed with that proof, and the
+lesson is in the host-load feedback memory.
+
+CI on `ci/cl` (run 47933081910) is running. Main's last run failed only
+the known TSan pair (test_btree_engine and
+test_compound_ops_concurrent, T1.1) on all three TSan jobs.
+
 ### 20:18Z onward: round 1's nine findings built (`71165d0d`), round 2
 
 Every round 1 finding is built on Stratum branch `cl` in one commit,
