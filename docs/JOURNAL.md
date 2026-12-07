@@ -1127,6 +1127,54 @@ them; the reds are main's T1.1 TSan pair by name and by function family,
 test_bdev green. Still open: votes 174 (ce), 175 (cg) and (ca); (br).
 
 ---
+### 11:44Z onward: votes 174-178, and (ca) -- a damaged dataset refuses only itself
+
+Three votes, all recommended (project_votes_1018_b3.md): 174 = (ce), a
+rollback's admission counts the frees its reclaim gives back; 175 = (cg), a
+device-lifetime io_uring submitter thread; 176 = (ca), a damaged node on one
+dataset's tree refuses that dataset, not the pool (ZFS heritage). Before
+asking (ca) I checked the one cost the per-dataset answer seemed to carry:
+the mount walk's max(write_gen) floor is already covered, since sync.c
+advances the extent index's current_txg to current_gen after the load.
+
+(ca) on Stratum branch ca (off main a40faefe). A probe put the refusal at
+stm_extent_index_mount_validate. Now a dataset whose own walk fails with
+damage (STM_ECORRUPT, STM_EBADTAG, STM_EIO) is marked DAMAGED in a set the
+dataset index seals before sync open hands the sync out. Every walk skips
+it, every engine get refuses it, and the fs refuses every op on it (one
+guard with the LOCKED one), plus snapshot, rollback, clone and the migrate
+ops; /ctl/ properties say "damaged: 1", and stratumd names it and says why.
+tests/test_fs_damage.c (11 tests) runs each damaged case beside a whole
+twin; the op battery runs on a root-damaged and a leaf-damaged tree.
+
+The sabotage table did most of the work. The first battery passed with the
+walk skip removed: dataset 1's writes were small enough to stay inline and
+never reached the per-write pool walk, so they now write 8 KiB. Removing
+the fs guard alone or the engine-get refusal alone stayed green (each
+covers the other); removing both turned the leaf-damage battery red, which
+is why the battery runs on a leaf. One combination (rollback refusals off)
+aborted in my own (cb) oracle: it armed at the rollback's admission, before
+the swap, so a refusal in between left it armed against the old tree. That
+is (ch), fixed by arming after the swap. I also wrote (ck) claiming a
+rollback over undetected damage wedges, then read the reclaim (best-effort:
+it leaks) and withdrew the claim the same minute.
+
+Holotype round 1 (Opus 5.5 xhigh): 1 P1, 2 P2, 10 P3. The P1, a clone of a
+damaged dataset's snapshot making every commit in the pool fail, my
+self-audit had found in parallel (89d85d92); the reviewer showed the
+mechanism, and the clone now walks its snapshot's tree first (1695b913,
+witness on a snapshot-only leaf: without the walk dataset 1's next commit
+fails and its write is gone after remount). The two P2s needed votes:
+177 = drop the O(pool) freshness walk from the write path (allocator
+rules, as ZFS; also (ci)), and 178 = a damaged dataset may be destroyed
+with its unreadable part leaked, which ends the metadata leak P2-2 found
+(no orphan sweep completes while a tree does not walk whole). The P3s are
+in 5fa839cf: the reconcile now marks what it finds instead of stopping
+(half of (ck)), the set is sealed, the reason kept, each change turned red
+by its sabotage. Gates so far: Debug 96/96 and macOS ASan 96/96 on
+89d85d92; 23 touched binaries green on 5fa839cf. Next: votes 177 and 178,
+then round 2.
+
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
 **(bd), found while the gate waited.** `ci/aq-5`'s macos-15 Manager job
