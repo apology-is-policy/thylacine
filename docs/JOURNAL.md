@@ -22,6 +22,34 @@ needed the operator.
 
 
 ---
+
+## 2026-12-03/07 (corona, 19:35Z-09:08Z): the last survivor, the capped divrun, the round 23 close lands
+
+The close's checker was final (fin30, 7ecac656) and its evidence run clean; one battery survivor had no disposition. **r23:m11**
+(lead_type() without its stringize test), which the round 23 reviewer "could not kill in four shapes; another route decides each",
+turned out **equivalent by construction**: lead_type() scans tokens forward from a delimiter its caller passes (`;{}(` after
+list_start(), `,`/`(` for param_head()'s member, split_args() spans), so a `#` before a parameter is always read as a token first
+and answers -1 before the parameter is reached. The reviewer's "other route" never mattered. Probe (s33/k33/probe_eq15.py,
+eq15.out): the test true 0 times while its premise was reached 37 times, and a counter on untyped()'s twin test -- which walks
+backward and *can* meet the `#` -- fired 12 times, the positive control that the counter works. Premise shapes sa23r SR1-SR4 are
+valid C (clang sees each access). The reviewer's m2 m5 m7 m8 showed 0 divergences on every case and 2505 shapes.
+
+**Wrong turn caught: round 22's divrun read capped lists.** Re-running the older probes on fin30 matched round 22 line for line,
+but the probes print at most 10-12 divergences per site, and round 22's divrun33.sh took its shape lists from that printout (g6 had
+29 divergent cases/shapes, 10 printed). Uncapped copies (r23m11b.sh) and divrun35.py ran each whole mutant against fin30, text and
+clang, on every divergent shape: 108 mutant-shape runs, equal on all but four units clang cannot parse (S23:SZ1 for g6 and y4,
+SZ2, PT7, q12:OY3) -- g6 on SZ1 is the pair the capped list had hidden; it is invalid C, so no argument falls. The mutant builder
+was checked first by reproducing round 22's eight mutant files byte for byte.
+
+**Landed:** 4a6191328 on corona/mmio-forms-leg (ow): tools/check-mmio-forms.py = fin30, GATES.md (1869/361; battery 480 run, 444
+killed, 36 survivors with every disposition; kill check 42/39), row 407, the hwcap dossier. Bundle verified. Fixed: S29-38/39/40/
+41/42/44/45 and S29-37b's named half; listed fail-safe: S29-43, S29-46 (whose precise fix goes to round 24).
+
+**Yip upgrade (2026-12-07):** the shell CLI in this checkout was bound to main, so `yip pbx roadmap post` (as CLAUDE.local.md
+directs) posted corona's arc under main at 08:05Z; cleared within a minute, re-posted through corona's MCP tools, main called. The
+maintainer fixed the binding; `yip pbx presence` now reads "corona (you)".
+
+**Open:** round 24 (dirty close by structure: cast_place(), inert_owner(), formed_call(), the comma cut).
 ## 2026-12-03 (corona, 05:34Z-10:50Z): the round 23 close built; every argued survivor killable; the owner test's own false reds
 
 Side quest (mmio-forms gate, the round 23 close). Nothing landed on the gate branch yet: the close's checker is pinned
