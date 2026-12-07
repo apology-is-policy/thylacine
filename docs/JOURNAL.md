@@ -1204,6 +1204,36 @@ next chunk; 180 = destroy refuses the root, children and snapshots, and
 frees what reads of a damaged tree. Also enqueued (cm): scrub's
 paddr lookup has no damage pass. Holotype round 2 is running on 8caa5c9c.
 
+### 18:06Z: round 2 clean, the suites under Heavy, (ca) landed (34ba2939)
+
+Round 2 (Opus 5.5 xhigh): 0 P0, 0 P1, 0 P2, 11 P3. It re-derived the
+vote 177 argument and caught one false sentence in it: a clone's
+inherited record holds no count of its own; the origin's lineage holds
+it. It also found the leak understated: each mount's last-commit node
+frees leak too, because open rebuilds no pending free. And a reconcile
+stopped by anything but a damaged dataset leaked with nothing said: the
+sync now keeps the pass's status, and stratumd reports one that did not
+complete (a5007e88). New tests, each red under its sabotage. The
+late-damage test now reaches its state through a rollback instead of a
+test seam. Enqueued: (cn) the drain policy, (co) clone as recovery for
+a vote with destroy, (cp) the O(N^2) mount check, (cq) test gaps.
+
+The Debug and ASan suites came back with 3 and 9 timeouts. Before
+calling it load, I measured. Every test, timed-out or not, ran about 3x
+its earlier time; the 15-minute load average was 22.7; the Mac had held
+Heavy thermal pressure for two hours. Each of the 12 passed alone. The
+thermal watch should have told me about that pressure. Its 176 notices
+since 11-30 had gone to the retired classic Yip Line. Flagged per the
+upgrade broadcast; the operator decommissioned the watch and ruled that
+heavy TLC runs on kora (vote 181).
+
+CI on ci/ca: the TSan jobs fail on main's own pair only. The macOS ASan
+job first got no runner at all, and its 228-byte log was a 404. My first
+read of all eight job logs returned nothing, because the download had
+silently written empty files; I caught it by checking their sizes. The
+re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
+~/projects/stratum is fast-forwarded. Next: dataset destroy.
+
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
 **(bd), found while the gate waited.** `ci/aq-5`'s macos-15 Manager job
