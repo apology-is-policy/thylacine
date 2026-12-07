@@ -1234,6 +1234,57 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 20:18Z onward: round 1's nine findings built (`71165d0d`), round 2
+
+Every round 1 finding is built on Stratum branch `cl` in one commit,
+`71165d0d`.
+- F1: the destroy now retires the engine under the extent index's lock
+  (`stm_extent_index_destroy_dataset`), as a rollback swaps a root. The
+  reviewer's reproducer, landed as the regression, goes red without
+  the fence: the engine is freed while the sender's scan is inside it.
+  Checking what a send that already collected can still read: its hold
+  (vote 136) keeps every block freed after `send_hold_begin`, and it
+  copied the DEKs at init, so the purge does not touch it. A send that
+  starts after the destroy used to get an empty stream with OK, because
+  `stm_extent_iter_ds` reads "no engine" as "no records". It now
+  answers ENOENT; the regression's last assertion is red without the
+  check.
+- F2 and F3 moved two tests: a whole dataset with a fault armed after
+  the mount now refuses, so the partial-tree and buffered-window tests
+  smash their nodes on disk and remount, and the mount marks the
+  dataset DAMAGED first. An unread node is now left allocated until
+  the next mount, which the tests check node by node.
+- F5 was more than the purge. Making the purge build its map before
+  changing anything did not help, because the destroy called it after
+  the drops. The purge now runs first among the changes. A one-shot
+  hook makes its allocation fail. My first sabotage of that test left
+  the early return in place and so changed nothing, and it passed. The
+  second purges the keyschema before failing, and the test, which now
+  remounts and reads the dataset, goes red.
+- F9a: vote 182 said the clone check decodes every record; it decoded
+  extent records only. `stm_inode_verify_engine_at`,
+  `stm_dirent_verify_engine_at` and `stm_xattr_verify_engine_at` now
+  scan their key ranges at the snapshot's triple with the lookup
+  decoders. Three new damage tests insert a bad record of each kind.
+  The mount does not mark those kinds, so only the new check refuses
+  them, and each test is red with its verifier removed.
+
+A wrong turn in the tooling: my sabotage script restored each file
+with its old timestamp, so the build kept the sabotaged object. After
+the F6 sabotage the "restored" binary still failed, which showed it.
+The script now touches the file and rebuilds after each restore. The
+earlier passing runs had rebuilt after later edits, and a clean
+rebuild of every touched file passed 11/11.
+
+Evidence: test_fs_destroy 16/16, test_fs_damage 20/20, test_fs_clone
+12/12, test_ctl 155/155, test_corvus_mount 104/104, test_send_recv
+70/70, test_inode 72/72, test_dirent 51/51, test_xattr 27/27. 22
+sabotages, each red. Enqueued: (ct), a clone of a damaged dataset's
+snapshot pins it for the clone's life (an operator question about
+promote or copy-out is owed). F9e joined the 2026-11-04 entry for the
+O(N^2) pending scan. Evacuation against destroy was checked: it has no
+fs caller (T0.89). Round 2 is running on the fixes.
+
 ### 19:06Z onward: the three failures, (cr) found on main, round 1
 
 The three failures from the last subsection had three different
