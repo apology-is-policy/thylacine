@@ -23,6 +23,49 @@ needed the operator.
 
 ---
 
+## 2026-12-07 (corona, 10:53Z-13:15Z): the kill check kills six survivors and finds a mask the draft opened
+
+**Kill check 1** (r19-live/s33/k33/kc31.out, 10:49-11:13Z; fin31 draft ae888863, r19-live/muts_r34.py, 38 mutants of patches
+24a-g): 31 killed, e7 and m7 killed by the new XF1/MK1 rows, 7 survivors. Each was probed with small shape modules on the
+checker, the mutant and clang (cmp.py + cls.py): six died on valid C -- a4 (any group a cast: ka4.py A4b, a call whose body is
+`+ 0` after `(p)`), a5 (cast_group() only: ka5.py A5a, a header typedef after `AS(u32)`), a7 (the recursion out of its expansion:
+ka7.py A7c, the call before the cast supplied by a parameter's argument), b6 (a later declaration binds: kb6.py B6a B6c, the word
+named earlier so the precheck passes), b8 and b11. **b8 and b11 were the two I had written down as equivalent before the run.**
+b8 ("the precheck is an optimization") was wrong because the precheck alone excluded a binding at the callee's own place; b11
+("a keyword visible as an object is invalid C") was wrong because `unsigned long;` -- a declaration declaring nothing, valid C --
+binds long as an object (kb11.py B11a). The fourth time this arc: an equivalence argument is a hypothesis until a probe runs the
+families it claims. e2 is equivalent by construction (yield_base()'s two callers return on comma_ends() first).
+
+**S29-56, a mask the close's own draft opened** (OPEN-BUGS 11:09:15Z), found probing b8: bindings() took every occurrence
+declared_at() accepts, and declared_at() errs toward a declaration (`a * *b;` reads as one) -- right for D's pointer tracking,
+where an error either way is a refusal, wrong for a binding whose only effect is to silence: `x * pick(0)(p, y)[0];` bound pick
+as an object, and with pick named anywhere before, formed_call() saw a declared function and left p uncounted (kb8m.py BMa;
+BMc BMd 2 -> 1 accesses; kb8p.py BMf BMg, kh3y.py KYa KYh: fin30 red, the draft clean, clang sees). The cast side held
+(kb8n.py: a typedef's name stands only where a type does). Fix, wit26/patch24h: an object's binding needs a declaration headed
+by a type the text reads (typed_object(): type_word(), typeof, a list's head, past qualifiers, stars, groups, attributes; a
+definition's own parameter), a typedef's keeps erring toward yes, and a declarator binds no use at its own place (lo < q, C's
+scope rule), which also makes the precheck provably redundant. It fixes an older gap too (BMb, `x * *pick(0)(p, y)`, missed by
+fin30). Listed, fail-safe and as on fin30: a declared function whose type the text cannot read, or one declared_at() does not
+read (a grouped declarator after a comma, a typeof head): BMi BMk BMm.
+
+**Its own mutants** (r19-live/muts_r35.py, 10): h2 h5-h9 killed by kh24.py's rows; h1, h3 and h10 survived the rows written for
+them -- h3's row put the block typedef in TYPEDEF_NAMES, which cast_group() reads before any binding, so only a FUNCTION typedef
+(typedef_names() misses that form) reaches the binding (kh3y.py KY3); h10's and h1's rows misread at the use itself, which lo < q
+already excludes (KYa, KYh misread a statement before the use). Two more wrong turns, both caught by the tools: KH3's first form
+was invalid C (a parameter and a typedef share the function's outer block; cls said "could not parse"), and BMa's F twin
+expected one report where F refuses the index form's place and adds its own (the self-test failed it; it expects two now).
+
+**Final** (r19-live/fin31.py cb34f636; first draft kept as fin31a.py): self-test 1933 cases, 365 through clang, 0 failed;
+vg31 60 rows, 0 bad (cls32_f31k.out, 176 shapes); kill check 2 (kc32.out, 48 mutants on the final bytes) 45 killed, e2 and b8
+equivalent by construction, h4 (lo <= q) argued -- probe_eq16 (eq16.out) reached it 971 times over every case and 2680 shapes,
+0 divergences; e7 and m7 killed. rg31 (fin30 vs fin31, 2673 shapes, 69 min): 94 divergences, none with both sides red -- 77
+gaps fixed and 12 false reds fixed, each joined to clang's answer (rgcls31.py), 5 on invalid C; no mask opened. Record:
+W/mfl-kill-r24.txt. A time I wrote as 11:46Z from memory was 11:37Z by `date -u`; every time here is measured.
+
+**State at 13:15Z:** run31 running (started 13:12:36Z; run30 took 8 h 46 min, the battery 6.5 h). The ow tree holds the
+checker and the doc edits uncommitted; GATES.md's figures wait for the battery. Then the commit, the bundle, and round 25 (owed:
+the close is dirty by structure).
+
 ## 2026-12-07 (corona, 09:10Z-10:50Z): round 24 finds the close dirty; the round 24 close built, its own draft caught twice
 
 **Round 24** (Opus 5.5 xhigh reviewing Opus 5.5; W/mfl-audit-r24.txt) found 0 P0/P1/P2 and 6 P3 on the round 23 close, every
