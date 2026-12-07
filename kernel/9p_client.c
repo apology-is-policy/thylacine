@@ -959,6 +959,14 @@ static void client_park_for_progress_locked(struct p9_client *c, size_t room) {
 // may go to another sender first. A backend that cannot sample room files no
 // hook: read, as before. c->lock HELD on entry + exit (dropped across the
 // sleep); the reader role HELD.
+// Until the session is OPEN the wait also ends at the transport's deadline
+// (vote M70). A server that answers Tversion before it reads c2s -- holding
+// bytes an EL0 client wrote before the attach took the conn -- and then goes
+// quiet would otherwise hold the Tattach here, and the attaching syscall, for
+// ever, while the recv beside it is bounded. The client is private until the
+// handshake ends, so the lapse latches it dead as the recv's does, and the send
+// fails as a slow Rversion fails the attach. An OPEN session takes no deadline:
+// a lapse would abandon a shared session's in-flight ops (#841).
 enum { ROOM_READ, ROOM_RETRY, ROOM_UNWIND };
 struct room_wait_ctx { struct poll_waiter *reply, *room; };
 static int room_wait_cond(void *arg) {
@@ -967,6 +975,8 @@ static int room_wait_cond(void *arg) {
 }
 static int client_room_or_reply_locked(struct p9_client *c, size_t room) {
     struct Thread *t = current_thread();
+    u64 deadline = p9_session_is_open(&c->session)
+                       ? 0 : p9_transport_deadline(&c->transport);
     for (;;) {
         struct Rendez      r;
         struct poll_waiter rh, sh;
@@ -989,12 +999,16 @@ static int client_room_or_reply_locked(struct p9_client *c, size_t room) {
         struct room_wait_ctx w = { &rh, &sh };
         client_unlock(c);
         if (t) t->stop_unwinds = true;
-        int sr = sleep(&r, room_wait_cond, &w);
+        int ts = tsleep(&r, room_wait_cond, &w, deadline);
         if (t) { t->stop_unwinds = false; t->stop_unwound = false; }
         client_lock(c);
         poll_waiter_list_unregister(&rh);
         poll_waiter_list_unregister(&sh);
-        if (sr != SLEEP_OK) return ROOM_UNWIND;
+        if (ts == TSLEEP_TIMEDOUT) {
+            client_mark_dead_locked(c, false);
+            return ROOM_UNWIND;
+        }
+        if (ts != TSLEEP_AWOKEN) return ROOM_UNWIND;
     }
 }
 

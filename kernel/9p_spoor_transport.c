@@ -203,6 +203,7 @@ struct p9_transport_ops p9_spoor_transport_ops(struct p9_spoor_transport *st) {
     ops.recv_now          = spoor_transport_recv_now;
     ops.send_ready        = spoor_transport_send_ready;
     ops.hangup            = spoor_transport_hangup;
+    ops.deadline          = NULL;
     ops.ctx               = (void *)st;
     return ops;
 }

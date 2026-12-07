@@ -347,9 +347,12 @@ struct SrvConn {
     // p9_attached_destroy's transport.close, which runs srvconn_unref
     // and lets the refcount hit 0.
     //
-    // One-way (false -> true), set by SYS_ATTACH_9P_SRV AFTER all
-    // failure paths have been cleared and BEFORE the handle could be
-    // closed. Atomic store-release pairs with handle_close's atomic
+    // One-way (false -> true), set by the attach's take
+    // (srvconn_set_kernel_attached: a test-and-set under c2s.lock then
+    // s2c.lock, vote M68) as soon as the adapter commits and BEFORE the
+    // handshake (R1 F4), so a close during the handshake already skips
+    // the teardown; a failed handshake tears the conn down itself,
+    // through the adapter's close. Atomic store-release pairs with handle_close's atomic
     // load-acquire (cross-CPU userspace close can race the syscall's
     // setter; the release-acquire ordering ensures the close either
     // sees the flag set, or sees it clear AND the syscall has not yet
@@ -496,11 +499,14 @@ bool srvconn_is_live(const struct SrvConn *cn);
 // =============================================================================
 
 // srvconn_set_client_deadline — set the absolute deadline (timer_now_ns
-// timebase) for the connection's next blocking client recv.
-// `deadline_ns == 0` means no deadline. The op-driving path calls this
-// immediately before each blocking 9P op (a3b). Extincts on a NULL /
-// corrupted conn.
+// timebase) for the connection's blocking client recv. `deadline_ns == 0`
+// means no deadline. The attach arms the handshake's and clears it once the
+// session is OPEN (#841). Extincts on a NULL / corrupted conn.
 void srvconn_set_client_deadline(struct SrvConn *cn, u64 deadline_ns);
+
+// srvconn_client_deadline — the deadline set above, for the kernel 9P client's
+// handshake room wait (vote M70). Extincts on a NULL / corrupted conn.
+u64  srvconn_client_deadline(const struct SrvConn *cn);
 
 // =============================================================================
 // Peer identity (SYS_SRV_PEER — P5-corvus-srv-impl-a3c).

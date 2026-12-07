@@ -20,7 +20,8 @@ The frame-aware byte pipe between [[sub-kernel-ninep-session]] and whatever
 carries the bytes. The core (`9p_transport.c`) does framing validation and
 partial-read aggregation; a backend vtable (`struct p9_transport_ops`)
 supplies `send`/`recv`/`close`, a mandatory readiness op `recv_ready`, a
-NULL-permitted room sample `send_ready` and a NULL-permitted `hangup`. Four backends exist: **srvconn** (the production one — every live mount:
+NULL-permitted room sample `send_ready`, a NULL-permitted `hangup` and a
+NULL-permitted `deadline`. Four backends exist: **srvconn** (the production one — every live mount:
 Stratum system FS, per-user homes, netd `/net`, corvus), **spoor** (a
 Spoor-pair adapter; the SYS_ATTACH_9P pipe path), **loopback** (the
 single-slot synchronous test responder), **mq** (the multi-in-flight
@@ -38,6 +39,7 @@ struct p9_transport_ops {
     int  (*recv_now)(void *ctx, u8 *buf, size_t cap);       // MANDATORY
     bool (*send_ready)(void *ctx, size_t need, struct poll_waiter *pw); // NULL-permitted
     void (*hangup)(void *ctx);                              // NULL-permitted
+    u64  (*deadline)(void *ctx);                            // NULL-permitted
     void *ctx;
 };
 ```
@@ -97,6 +99,15 @@ struct p9_transport_ops {
   `p9_transport_hangup` skips a NULL op and a CLOSED transport, whose backend
   has already let go of what it would hang up. An ERROR transport still hangs
   up: ERROR is the core's verdict on the stream, not a release of the backend.
+- `deadline` (vote M70, 2026-12-07; NULL-permitted): the instant
+  (`timer_now_ns`) at which the backend's blocking recv gives up, 0 for none.
+  While the session is not yet OPEN, the 9P client's back-pressured room wait
+  ends there too ([[sub-kernel-ninep-client]]), so a server that answers before
+  it reads its requests cannot hold the handshake past its recv's deadline.
+  Called under `c->lock`: it must not sleep or take a lock.
+  `p9_transport_deadline` answers 0 for a NULL op and for a CLOSED transport,
+  whose next send fails at once. Only srvconn has one; spoor, loopback and mq
+  set NULL, and the designated-initializer tables zero it.
 - Core API: `p9_transport_init/destroy/close` (close idempotent; destroy
   clobbers `P9_TRANSPORT_MAGIC` and does NOT call the backend close),
   `p9_transport_send` (validates `header.size == len` first),
@@ -149,6 +160,10 @@ c2s/s2c rings):
   devsrv's three server reads of c2s (`srvconn_server_recv`,
   `srvconn_server_recv_blocking`, `srvconn_io_nonblock`) and the teardown
   walk. Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump`.
+- `deadline` → `srvconn_client_deadline(cn)`: the conn's client deadline, the
+  one its recv reads (the attach arms the handshake's and clears it once the
+  session is OPEN). A bad adapter answers 1, a past instant, which ends the wait
+  at once.
 - `hangup` → `srvconn_teardown` alone: EOF on both rings and every party
   woken, so the server's worker leaves its serve loop at the death rather
   than at the last unref. It frees nothing; the adapter's ref stays for

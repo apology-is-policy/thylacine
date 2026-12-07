@@ -157,8 +157,11 @@ publication, RELEASE; read with ACQUIRE, false on a NULL or corrupted conn;
 marking a NULL, corrupted or kernel-attached conn extincts. The helper
 stamps it on the session in either mode, because it is a label).
 
-**Deadline** — `srvconn_set_client_deadline(cn, abs_ns)` (0 = none). The
-deadline bounds the WHOLE client recv, role wait included. Callers arm it
+**Deadline** — `srvconn_set_client_deadline(cn, abs_ns)` (0 = none), read
+back by `srvconn_client_deadline(cn)` (both extinct on a bad conn). The
+deadline bounds the WHOLE client recv, role wait included, and through the
+transport's `deadline` op the kernel client's handshake room wait too (vote
+M70, [[sub-kernel-ninep-transport]]). Callers arm it
 per-op (handshake: `SRVCONN_HANDSHAKE_DEADLINE_NS` = 5 s); the steady-state
 kernel client deliberately runs deadline-0 (block until reply/EOF/death
 — the #841 posture; see [[sub-kernel-ninep-transport]]). The
@@ -216,7 +219,9 @@ poller whose registration the take overtook). No new errno. One wait remains
 (vote M69): an EL0 role holder stopped in its wait keeps the role until it
 resumes, so the attach's handshake can wait for it up to its 5 s deadline,
 then fail and tear the conn down -- no power a sharer of the handle lacks,
-since writing before the attach fails it too.
+since writing before the attach fails it too. Every other wait of the
+handshake reads that deadline as well: the recv, and since vote M70 the
+Tattach's wait for room in c2s ([[sub-kernel-ninep-client]]).
 Plan 9's mount(2) and Linux's trans=fd leave the descriptor usable after the
 mount; devsrv's refusal (stalk-3b-E F1) is stricter, and the take makes it
 hold for ops in flight. Witnesses ([[sub-kernel-devsrv]]):

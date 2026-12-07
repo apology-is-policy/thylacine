@@ -353,12 +353,16 @@ void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg);
 // the internal p9_attached is dropped here (the root owns the session via its
 // attached_owner). The CALLER's own ref(s) on `cn` are untouched.
 //
-// On failure: returns NULL, *out_err = a negative errno (a Tattach Rlerror ecode
-// like -T_E_ACCES, or -T_E_IO / -T_E_NOMEM). All internal allocations are
-// released. For failures AFTER the adapter's transport_init, the adapter's close
-// path (srvconn_transport_close) has torn `cn` down (EOF both rings); for failures
-// BEFORE it, `cn` is untouched (the caller decides whether to teardown). Either
-// way the caller's own ref(s) on `cn` are NOT dropped here.
+// On failure: returns NULL with every internal allocation released and the
+// caller's own ref(s) on `cn` NOT dropped, in one of three cases. BEFORE the
+// adapter's transport_init: *out_err a negative errno, `cn` untouched (the
+// caller decides whether to tear it down). A conn the kernel took already
+// (vote M68): *out_err 0, the syscall's bare -1, and `cn` untouched -- it
+// carries the first mount's session, so the caller must NOT tear it down. Any
+// other failure after transport_init: *out_err a negative errno (a Tattach
+// Rlerror ecode like -T_E_ACCES, -T_E_NOMEM, or -T_E_IO -- a handshake past its
+// deadline among them), and the adapter's close (srvconn_transport_close) has
+// torn `cn` down (EOF both rings).
 // `who` is the attaching Proc and `flags` the validated SYS_ATTACH_9P_SRV word,
 // whose one bit, SYS_ATTACH_9P_LOOSE, opts the minted client into the B1
 // per-attach loose mode (I-38 opt-in, docs/chase/B1-VOTE.md). The identity cape

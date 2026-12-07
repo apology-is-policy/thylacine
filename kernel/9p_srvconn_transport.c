@@ -102,6 +102,15 @@ static bool srvconn_transport_send_ready(void *ctx, size_t need,
     return srvconn_client_send_ready(st->cn, (long)need, pw);
 }
 
+// The conn's client deadline, the one its recv reads: the handshake's room wait
+// ends with it (vote M70). A bad adapter answers a past instant, which ends the
+// wait at once.
+static u64 srvconn_transport_deadline(void *ctx) {
+    struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;
+    if (!st || st->magic != P9_SRVCONN_TRANSPORT_MAGIC || !st->cn) return 1;
+    return srvconn_client_deadline(st->cn);
+}
+
 static int srvconn_transport_recv_now(void *ctx, u8 *buf, size_t cap) {
     struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;
     if (!st)                                     return -1;
@@ -196,6 +205,7 @@ struct p9_transport_ops p9_srvconn_transport_ops(struct p9_srvconn_transport *st
     ops.recv_now          = srvconn_transport_recv_now;
     ops.send_ready        = srvconn_transport_send_ready;
     ops.hangup            = srvconn_transport_hangup;
+    ops.deadline          = srvconn_transport_deadline;
     ops.ctx               = (void *)st;
     return ops;
 }

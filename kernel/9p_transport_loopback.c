@@ -174,6 +174,7 @@ struct p9_transport_ops p9_loopback_ops_for(struct p9_loopback *lb) {
     ops.recv_now          = loopback_recv_now;
     ops.send_ready        = NULL;
     ops.hangup            = loopback_hangup;
+    ops.deadline          = NULL;
     ops.ctx               = lb;
     return ops;
 }

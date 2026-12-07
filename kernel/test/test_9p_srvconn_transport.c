@@ -1830,6 +1830,54 @@ void test_9p_srvconn_transport_backpressured_send_wakes_on_room_self_pump(void) 
     bp_pump_leg(false, BP_DRAIN_RECV);
 }
 
+// An OPEN session's room wait takes no deadline (vote M70, #841): a lapse would
+// abandon a shared session's in-flight ops. A deadline set on the conn after
+// the handshake passes while the self-pumping sender waits for room; it waits
+// on, the session live, and its frame reaches c2s once the server drains it.
+#define BP_DEADLINE_NS (20ull * 1000ull * 1000ull)
+
+void test_9p_srvconn_transport_backpressured_open_session_takes_no_deadline(void) {
+    struct bp_rig r;
+    bp_setup(&r, false);
+    r.drain = BP_DRAIN_RECV;
+    bool premise = bp_premise(&r);
+    bool submitted = premise;
+    for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
+    bool no_reader = submitted && bp_c2s_full(&r) && !g_sc_client.reader_active;
+    u64 dl = 0;
+    if (no_reader) {
+        dl = timer_now_ns() + BP_DEADLINE_NS;
+        srvconn_set_client_deadline(r.cn, dl);
+    }
+    bool spawned = no_reader && bp_spawn(&r);
+    if (spawned)
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && g_sc_client.reader_active &&
+                              g_sc_client.send_waiters == 0u);
+    bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
+                   g_sc_client.reader_active && g_sc_client.send_waiters == 0u &&
+                   g_bp_returned == 0u;
+    u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;
+    bool waited = false;
+    if (pumping) {
+        while (timer_now_ns() < dl + BP_QUIET_NS) sched();
+        waited = bp_all_asleep(&r) && g_sc_client.reader_active && !g_sc_client.dead &&
+                 bp_c2s_full(&r) && g_bp_returned == 0u;
+    }
+    // The replies the teardown answers are read with no deadline.
+    if (r.cn) srvconn_set_client_deadline(r.cn, 0);
+    bool arrived = waited && bp_drain_then_frame(&r);
+    u32 nheld = g_bp_nheld;
+    bp_teardown(&r);
+    TEST_ASSERT(premise, "premise: an OPEN client whose c2s holds >= 2 Twrites and a Tfsync more");
+    TEST_ASSERT(no_reader, "premise: c2s full of async Twrites and no reader elected");
+    TEST_ASSERT(pumping, "premise: the sync writer asleep holding the reader role it took");
+    TEST_EXPECT_EQ((u64)room_hooks, 1ull, "premise: its room hook waits on the room list");
+    TEST_ASSERT(waited, "it slept on past the conn's deadline, the session live");
+    TEST_EXPECT_EQ((u64)nheld, (u64)(r.fit + 1u),
+        "every Twrite drained, and the back-pressured one");
+    TEST_ASSERT(arrived, "its frame reached c2s once the server drained it");
+}
+
 void test_9p_srvconn_transport_backpressured_send_wakes_on_room_observe_park(void) {
     bp_observe_leg(false, true);
 }
@@ -2167,6 +2215,118 @@ void test_9p_srvconn_transport_second_attach_refused(void) {
     TEST_EXPECT_EQ(deadline2, deadline, "or the deadline");
     TEST_EXPECT_EQ(ref2, ref, "and it dropped its adapter's reference");
     TEST_ASSERT(live && c1_live, "the first mount's conn and client live on");
+}
+
+// Every wait of the attach's handshake ends at its deadline (vote M70). A
+// server that answers Tversion before it reads c2s and then goes quiet: here
+// Rversion is staged, and c2s holds an EL0 client's bytes from before the
+// take, leaving room for the Tversion and not the Tattach, which waits for
+// room. That wait ends at the deadline: the attach fails -EIO and tears the
+// conn down, as a slow Rversion does. A wait still going HS_SLACK_NS past the
+// deadline is ended by the test's teardown, which answers the same -EIO, so
+// the verdict is that the attach returned before that rescue.
+#define HS_ROOM_LEFT  8u    // c2s's room once the Tversion is in: under a Tattach
+#define HS_SLACK_NS   (2ull * 1000ull * 1000ull * 1000ull)
+
+static struct SrvConn *volatile g_hs_cn;
+static struct Proc    *volatile g_hs_who;
+static volatile u32            g_hs_ran;
+static volatile int            g_hs_err;
+static volatile u64            g_hs_t0, g_hs_t1;
+static struct Spoor   *volatile g_hs_root;
+static volatile bool           g_hs_exited;
+static u8                      g_hs_fill[512];
+static struct p9_session       g_hs_session;   // ~4 KiB: off the test's frame
+
+static void hs_attacher(void) {
+    int err = 0x7BAD;
+    g_hs_t0 = timer_now_ns();
+    __atomic_store_n(&g_hs_ran, 1u, __ATOMIC_RELEASE);
+    struct Spoor *root = srvconn_attach_dev9p_root(g_hs_cn, NULL, 0, g_hs_who, 0, &err);
+    g_hs_t1   = timer_now_ns();
+    g_hs_err  = err;
+    g_hs_root = root;
+    __atomic_store_n(&g_hs_ran, 2u, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_hs_exited);
+}
+
+// c2s filled to leave `left` bytes free, as an EL0 client's writes would.
+static bool hs_fill_c2s(struct SrvConn *cn, u32 left) {
+    for (u32 i = 0; i < sizeof(g_hs_fill); i++) g_hs_fill[i] = 'E';
+    if (cn->c2s.count != 0u || cn->c2s.cap <= left) return false;
+    u32 want = cn->c2s.cap - left;
+    while (cn->c2s.count < want) {
+        u32 n = want - cn->c2s.count;
+        if (n > (u32)sizeof(g_hs_fill)) n = (u32)sizeof(g_hs_fill);
+        if (srvconn_client_send(cn, g_hs_fill, (long)n) <= 0) return false;
+    }
+    return cn->c2s.count == want;
+}
+
+void test_9p_srvconn_transport_handshake_room_wait_ends_at_the_deadline(void) {
+    g_hs_ran = 0u; g_hs_err = 0x7BAD; g_hs_root = NULL; g_hs_exited = false;
+    g_hs_t0 = g_hs_t1 = 0;
+    struct Proc *who = make_test_proc();
+    struct SrvConn *cn = who ? srvconn_create(0, who->pid, PRINCIPAL_INVALID, false, 0,
+                                              PRINCIPAL_INVALID, SRVCONN_MSIZE) : NULL;
+    // The Tversion the attach sends, built as it builds it.
+    int tvlen = -1;
+    if (cn) {
+        u8 tv[64];
+        if (p9_session_init(&g_hs_session, 0, srvconn_msize(cn)) == 0) {
+            tvlen = p9_session_send_version(&g_hs_session, tv, sizeof(tv), NULL, 0);
+            p9_session_destroy(&g_hs_session);
+        }
+    }
+    u32 cap = cn ? cn->c2s.cap : 0u;
+    bool premise = cn && tvlen > 0 && hs_fill_c2s(cn, (u32)tvlen + HS_ROOM_LEFT) &&
+                   sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0;
+    struct Thread *t = NULL;
+    if (premise) {
+        g_hs_cn  = cn;
+        g_hs_who = who;
+        t = thread_create(kproc(), hs_attacher);
+        if (t) ready(t);
+    }
+    // The Tversion went in and its Rversion was read; the Tattach waits for
+    // room, its hook on the room list.
+    if (t)
+        TEST_YIELD_UNTIL_SOFT(t->state == THREAD_SLEEPING && g_hs_ran == 1u &&
+                              cn->c2s.count == cap - HS_ROOM_LEFT && cn->s2c.count == 0u &&
+                              poll_waiter_list_count_for_test(&cn->room_list) == 1u);
+    bool waiting = t && t->state == THREAD_SLEEPING && g_hs_ran == 1u &&
+                   cn->c2s.count == cap - HS_ROOM_LEFT && cn->s2c.count == 0u &&
+                   poll_waiter_list_count_for_test(&cn->room_list) == 1u;
+    bool on_its_own = false;
+    if (waiting) {
+        u64 rescue_at = g_hs_t0 + SRVCONN_HANDSHAKE_DEADLINE_NS + HS_SLACK_NS;
+        while (__atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) < 2u && timer_now_ns() < rescue_at)
+            sched();
+        on_its_own = __atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) >= 2u;
+    }
+    bool live = cn && srvconn_is_live(cn);
+    if (cn) srvconn_teardown(cn);   // the rescue, when it is one: the send fails at once
+    bool exited = true;
+    if (t) {
+        TEST_YIELD_UNTIL_SOFT(g_hs_exited);
+        exited = g_hs_exited;
+        if (exited) test_kthread_join_free(t, &g_hs_exited);
+    }
+    u64 took = g_hs_t1 > g_hs_t0 ? g_hs_t1 - g_hs_t0 : 0;
+    if (g_hs_root) spoor_clunk(g_hs_root);
+    if (exited) {             // a thread that never exited keeps what it may touch
+        if (cn) srvconn_unref(cn);
+        drop_test_proc(who);
+    }
+    TEST_ASSERT(premise, "premise: a conn whose c2s has room for the Tversion and not the Tattach, Rversion staged");
+    TEST_ASSERT(t != NULL, "premise: the attaching thread");
+    TEST_ASSERT(waiting, "premise: the Tversion went in, its Rversion was read, and the Tattach waits for room");
+    TEST_ASSERT(on_its_own, "the Tattach's room wait ended at the handshake's deadline, before the rescue");
+    TEST_ASSERT(g_hs_root == NULL, "the attach failed");
+    TEST_EXPECT_EQ(g_hs_err, -T_E_IO, "with -EIO, as a slow Rversion fails it");
+    TEST_ASSERT(took >= SRVCONN_HANDSHAKE_DEADLINE_NS, "after waiting out the deadline");
+    TEST_ASSERT(!live, "and tore the conn down");
+    TEST_ASSERT(exited, "the attaching thread exited");
 }
 
 // M7 (IDENTITY-DESIGN 9.7): an attach over a /srv conn stamps the conn's two

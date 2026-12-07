@@ -1316,7 +1316,10 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
         // no restart follows (ARCH 8.8.3). Any other failure keeps the generic open
         // error above.
         if (err == -T_E_INTR) ref->open_errno = err;
-        srvconn_teardown(cn);      // idempotent (the helper may already have torn it)
+        // A refused take answers no errno (vote M68): that conn carries another
+        // mount's session. Unreachable for the conn this open just minted, which
+        // it takes first, but the helper's contract binds every caller.
+        if (err != 0) srvconn_teardown(cn);   // idempotent (the helper may already have torn it)
         devsrv_connect_release(&admission);         // drop admission refs; the poster drains the backlog ref
         return NULL;
     }
@@ -1412,6 +1415,16 @@ static int devsrv_close(struct Spoor *c) {
     return 0;
 }
 
+#ifdef KERNEL_TESTS
+void (*volatile g_devsrv_poll_test_hook)(struct SrvConn *cn);
+
+bool devsrv_test_poll_hook_release(void) {
+    bool left = g_devsrv_poll_test_hook != NULL;
+    g_devsrv_poll_test_hook = NULL;
+    return left;
+}
+#endif // KERNEL_TESTS
+
 // read — a connection Spoor's read drains the c2s ring (the bytes the
 // kernel 9P client sent toward corvus, or that the pouch AF_UNIX
 // SOCK_STREAM client sent toward its peer).
@@ -1430,16 +1443,6 @@ static int devsrv_close(struct Spoor *c) {
 // EOF (return 0 on torn-down conn) is identical in both modes; -1 is
 // bad args / wrong magic. `off` is ignored — a connection is a byte
 // stream. The /srv root and service Spoors are not readable.
-#ifdef KERNEL_TESTS
-void (*volatile g_devsrv_poll_test_hook)(struct SrvConn *cn);
-
-bool devsrv_test_poll_hook_release(void) {
-    bool left = g_devsrv_poll_test_hook != NULL;
-    g_devsrv_poll_test_hook = NULL;
-    return left;
-}
-#endif // KERNEL_TESTS
-
 static long devsrv_read(struct Spoor *c, void *buf, long n, s64 off) {
     (void)off;
     struct SrvConn *cn = devsrv_conn_of(c);

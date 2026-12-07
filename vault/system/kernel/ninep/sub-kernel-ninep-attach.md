@@ -161,8 +161,9 @@ each step's ordering is load-bearing):
    9P-mode opener never holds the transport. The /srv post already refuses
    DMSRVCAPE without DMSRVBYTE, so the gate is the helper's own second half.
 1. kmalloc + `p9_srvconn_transport_init` (takes ONE srvconn_ref). Pre-init
-   failures leave `cn` untouched (caller decides teardown); post-init
-   failures go through the adapter's close, which tears `cn` down.
+   failures leave `cn` untouched (caller decides teardown), and so does the
+   refusal in step 2; every other post-init failure goes through the
+   adapter's close, which tears `cn` down.
 2. `srvconn_set_kernel_attached(cn)` **as early as the adapter commits**
    (16c R1-F4): from here a userspace close of the conn-endpoint handle
    skips `srvconn_teardown` — the rings are load-bearing for this kernel
@@ -176,7 +177,12 @@ each step's ordering is load-bearing):
 3. `srvconn_set_client_deadline(cn, now + SRVCONN_HANDSHAKE_DEADLINE_NS)`
    (16c R1-F1): the serial handshake is wall-clock-bounded — a hung server
    times out instead of wedging the caller; a handshake timeout tears down
-   an UNSHARED client, so no desync is possible.
+   an UNSHARED client, so no desync is possible. Both of its waits read the
+   deadline: the recv, and a back-pressured Tattach's wait for room in c2s
+   (vote M70) -- a server that answers Tversion before reading the bytes an
+   EL0 client left in c2s, then goes quiet, fails the attach -EIO at the
+   deadline (`9p_srvconn_transport.handshake_room_wait_ends_at_the_deadline`;
+   [[sub-kernel-ninep-client]]).
 4. `p9_attached_create` with n_uname = `who->principal_id`, or
    `PRINCIPAL_NONE` when caped (nothing identity-bearing crosses to a
    server whose ids are foreign), and **msize = recv_cap = `srvconn_msize(cn)`** —
@@ -445,7 +451,10 @@ Every `p9_attached_create` NULL carries `out_err`: `-T_E_INVAL` (bad
 recv_cap/msize), `-T_E_NOMEM` (any of the three allocations), the client
 init rc, or the handshake rc (server Rlerror ecode / `-P9_E_IO` on
 transport death). `srvconn_attach_dev9p_root` failure paths: pre-adapter →
-`cn` untouched; post-adapter → close-through-the-adapter (teardown + unref);
+`cn` untouched, a negative `out_err`; a refused take (a conn taken already,
+vote M68) → `cn` untouched, `out_err` 0, and the caller must NOT tear it down
+(it carries the first mount); every other post-adapter failure →
+close-through-the-adapter (teardown + unref), a negative `out_err`;
 post-install → plain `p9_attached_unref` (the destroy chain owns cleanup).
 The install-fail defensive path additionally destroys+frees the adapter
 explicitly (16c R2-F2R2 — `a->adapter` was never set, so the destroy

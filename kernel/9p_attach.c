@@ -369,8 +369,10 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     bool cape = srvconn_cape(cn) && __atomic_load_n(&cn->byte_mode, __ATOMIC_ACQUIRE);
 
     // The adapter wraps cn's c2s/s2c byte rings; its init takes ONE srvconn_ref.
-    // Pre-init failures leave cn untouched (the caller decides on teardown);
-    // post-init failures go through the adapter's close, which tears cn down.
+    // Pre-init failures leave cn untouched (the caller decides on teardown), as
+    // does the refusal of a conn taken already (below: *out_err 0, and the
+    // caller must not tear it down); every other post-init failure goes through
+    // the adapter's close, which tears cn down.
     struct p9_srvconn_transport *adapter = kmalloc(sizeof(*adapter), KP_ZERO);
     if (!adapter) { if (out_err) *out_err = -T_E_NOMEM; return NULL; }
     if (p9_srvconn_transport_init(adapter, cn) != 0) {
@@ -396,6 +398,8 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     }
     // R1 F1 discipline: bound the Tversion + Tattach handshake on the wall clock
     // (a hung server times out rather than wedging the caller indefinitely).
+    // Its recv reads this deadline, and so does a back-pressured Tattach's wait
+    // for room in c2s (vote M70).
     srvconn_set_client_deadline(cn,
         timer_now_ns() + SRVCONN_HANDSHAKE_DEADLINE_NS);
 

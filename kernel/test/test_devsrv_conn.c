@@ -905,6 +905,8 @@ void test_devsrv_kernel_attach_ends_el0_role_waits(void) {
         TEST_YIELD_UNTIL_SOFT(g_ka_ran[1] >= 2u);
         returned = g_ka_ran[1] >= 2u;
         rc = g_ka_rc[1];
+        // The take readied the kernel's reader too: let it sleep again.
+        TEST_YIELD_UNTIL_SOFT(ta->state == THREAD_SLEEPING);
         behind = g_ka_ran[0] == 1u && ta->state == THREAD_SLEEPING && r.cn->s2c.reading;
     }
     bool ctl = false;

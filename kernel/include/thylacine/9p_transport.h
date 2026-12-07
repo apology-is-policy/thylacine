@@ -146,6 +146,14 @@ struct p9_transport_ops {
     // it. Idempotent and reference-neutral: recv and close still work.
     void (*hangup)(void *ctx);
 
+    // The instant (timer_now_ns) at which the backend's blocking recv gives
+    // up, 0 for none. NULL-permitted: no deadline. While the session is not
+    // yet OPEN, a back-pressured frame's wait for room ends there too, so a
+    // server that answers before it reads its requests cannot hold the
+    // handshake past the deadline its recv already has (vote M70). Called
+    // under the 9P client's c->lock, so it must not sleep or take a lock.
+    u64 (*deadline)(void *ctx);
+
     // Opaque pointer the backend uses for its state (e.g., a pointer
     // to a `struct p9_loopback`).
     void *ctx;
@@ -232,6 +240,10 @@ bool p9_transport_send_ready(struct p9_transport *t, size_t need,
 // already let go of what it would hang up. p9_client_close closes under the
 // same c->lock the hangup runs under, so the two never overlap.
 void p9_transport_hangup(struct p9_transport *t);
+
+// The backend's deadline, or 0 when it has none or the transport is CLOSED (a
+// closed transport's next send fails at once, so nothing waits on it).
+u64  p9_transport_deadline(struct p9_transport *t);
 
 #ifdef KERNEL_TESTS
 // Convenience: send a request, then receive the response. Equivalent

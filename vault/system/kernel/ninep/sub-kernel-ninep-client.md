@@ -310,7 +310,16 @@ taken conn, and the take ends any already in flight, [[sub-kernel-srvconn]]);
 on a pipe mount the EL0
 attacher may write its tx between the two, costing only its own mount a
 retry. The tag, fid-slot and flush-tag waits pass no room, since only a reply
-frees what they need. Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump` over a SrvConn, and
+frees what they need. Until the session is OPEN the pump's wait also ends at
+the transport's deadline (vote M70, `p9_transport_deadline`): a handshake whose
+server answered Tversion before reading the bytes an EL0 client left in c2s,
+and then went quiet, would otherwise hold its Tattach there for ever, though
+the recv beside it is bounded. The lapse latches the still-private client dead,
+as the recv's does, so the send loop finds it dead and the attach fails -EIO
+([[sub-kernel-ninep-attach]]); an OPEN session takes no deadline there (#841).
+Witnesses `9p_srvconn_transport.handshake_room_wait_ends_at_the_deadline` (the
+real attach) and `9p_srvconn_transport.backpressured_open_session_takes_no_deadline`.
+Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump` over a SrvConn, and
 `spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, `spoor_transport.backpressured_send_fails_once_the_server_stops_reading` and
 `spoor_transport.backpressured_self_pump_ends_at_a_death` (a death with no
 drain and no reply: the tx hang-up's room walk is the only wake that reaches

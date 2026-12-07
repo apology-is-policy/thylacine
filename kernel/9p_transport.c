@@ -266,6 +266,12 @@ void p9_transport_hangup(struct p9_transport *t) {
     if (t->ops.hangup) t->ops.hangup(t->ops.ctx);
 }
 
+u64 p9_transport_deadline(struct p9_transport *t) {
+    if (!t || t->magic != P9_TRANSPORT_MAGIC) return 0;
+    if (t->state == P9_TRANS_CLOSED) return 0;
+    return t->ops.deadline ? t->ops.deadline(t->ops.ctx) : 0;
+}
+
 // =============================================================================
 // AS-1: resumable frame discipline for an exclusively owned private transport.
 // There is no loop across a backend call. Cancellation and the progress driver

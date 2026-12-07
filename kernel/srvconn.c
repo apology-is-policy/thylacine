@@ -309,13 +309,12 @@ static int chan_cond_writable_el0(void *arg) {
 // holder releases (or teardown / deadline / death unwinds it), then
 // re-contends under ch->lock.
 //
-// The wait conds read the role flag + eof WITHOUT ch->lock: tsleep evaluates
-// them under the waiter's own rendez lock, and the release path mutates the
-// flag under ch->lock then wakes through the role list (whose per-waiter
-// rendez-lock acquisition provides the happens-before) — the established
-// chan_cond_* discipline. `|| eof` means "stop parking" (teardown): a woken
-// contender acquires once the holder unwinds, then its op observes eof and
-// fails/EOFs normally.
+// The wait conds read the role flag -- an EL0 contender's, the conn's
+// kernel_attached flag too (M67) -- WITHOUT ch->lock: tsleep evaluates them
+// under the waiter's own rendez lock, and the release path (and the take)
+// mutates the flag under ch->lock then wakes through the role list (whose
+// per-waiter rendez-lock acquisition provides the happens-before) — the
+// established chan_cond_* discipline. They carry no eof term (below).
 // =============================================================================
 
 // The conds deliberately do NOT carry an `|| eof` term (audit F2): a
@@ -338,7 +337,8 @@ static int role_cond_write_free(void *arg) {
 }
 
 // An EL0 contender's role wait ends at the take as well (it then answers
-// CHAN_ROLE_TAKEN): the role it waits for may be the kernel 9P client's.
+// CHAN_ROLE_TAKEN): the holder may keep the role past the take, as one stopped
+// in its wait does until it resumes (M69).
 struct role_wait {
     struct srvconn_chan   *ch;
     const struct SrvConn  *el0;
@@ -827,6 +827,12 @@ void srvconn_set_client_deadline(struct SrvConn *cn, u64 deadline_ns) {
     if (!cn || cn->magic != SRV_CONN_MAGIC)
         extinction("srvconn_set_client_deadline: NULL or corrupted SrvConn");
     cn->client_deadline_ns = deadline_ns;
+}
+
+u64 srvconn_client_deadline(const struct SrvConn *cn) {
+    if (!cn || cn->magic != SRV_CONN_MAGIC)
+        extinction("srvconn_client_deadline: NULL or corrupted SrvConn");
+    return cn->client_deadline_ns;
 }
 
 u32 srvconn_msize(const struct SrvConn *cn) {

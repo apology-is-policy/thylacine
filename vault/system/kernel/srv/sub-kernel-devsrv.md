@@ -186,7 +186,11 @@ service-ref Spoor; the return is the connection ENDPOINT as a KOBJ_SPOOR
 Spoor: a **dev9p root** for a 9P-mode service (the two-step
 `srvconn_attach_dev9p_root` Tversion+Tattach — the 9P-unification shared
 with `SYS_ATTACH_9P_SRV`) or a **CSRVCLIENT byte-conn Spoor** for a
-byte-mode one. Opening the registry ROOT is a plain directory open
+byte-mode one. A failed 9P-mode attach tears the conn down, so the poster's
+accept sees a dead conn -- except a refused take (`err` 0, vote M68), whose
+conn carries another mount; unreachable for the conn the open just minted,
+which it takes first, but the helper's contract binds the caller
+([[sub-kernel-ninep-attach]]). Opening the registry ROOT is a plain directory open
 (#957 — `cd /srv` / `ls /srv` work; `devsrv_stat_native` reports QTDIR
 0555 SYSTEM / a service leaf as QTFILE 0444; devsrv is NOT
 `perm_enforced` — per-territory mount visibility, not rwx, is the
