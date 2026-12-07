@@ -1234,6 +1234,48 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 18:09Z onward: votes 182-185, dataset destroy built, three test failures open
+
+The destroy chunk ((cj)+(cl), votes 178-180) started from the code.
+The design is in memory `design_stratum_cl.md`. Three facts shaped it.
+First, a tree's nodes are under the pool's metadata key
+(`dataset.c` `ds_make_crypt_ctx`), so a locked dataset's tree walks.
+Second, the engine is a B-epsilon tree whose ancestors buffer newer
+messages. Third, `sync_drop_paddr_locked` reads a clone's origin from
+its dataset entry. The third sets the order: every record is dropped
+before the entry goes. The comment above
+`sync_dataset_origin_snap_id_locked` had called its "not a clone"
+answer for a missing entry conservative. For a clone it frees blocks
+the origin's snapshot holds. The comment now says so.
+
+The design differs from the rollback. The rollback frees data by
+diffing the old tree against the snapshot. Destroy lets go of each
+record through the same routing an overwrite uses. That stays exact
+when only part of a damaged tree reads, which is vote 178's case. New
+salvage walks in the engine pass over a node that does not read, and
+the scan still applies the ancestors' INSERTs for that node's keys.
+The spec `clone_refs.tla` already has a CloneDestroy action that
+leaves the count untouched. The code matches it, and the spec's header
+still says destroy is not public.
+
+Votes 182-185, one AskUserQuestion with no lease held, all
+recommended:
+- 182: a damaged dataset's snapshot may be cloned once its whole tree
+  walks and every record decodes. Built in this chunk.
+- 183: (cn) keeps its invariant. Nothing is built, and (cn) is closed.
+- 184: the leak is reported, not counted on disk.
+- 185: a locked dataset may be destroyed.
+
+Built as Stratum WIP `2d445421` on branch cl (bundle `iw/cl.bundle`).
+`tests/test_fs_destroy.c` passes 1 of 8. The failures are findings,
+not settled:
+- A read of a destroyed dataset's open file answers OK. The write
+  answers ENOENT.
+- The next mount's reconcile still frees at least as many nodes as
+  the destroyed tree had. No twin baseline has been taken yet.
+- A write to a fresh clone answers STM_ECORRUPT, enqueued as OPEN-BUGS
+  (cr). It has not yet been reproduced on main to settle attribution.
+
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
 **(bd), found while the gate waited.** `ci/aq-5`'s macos-15 Manager job
