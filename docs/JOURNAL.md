@@ -1234,6 +1234,43 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 23:27Z: CI read, the destroy landed on Stratum main (`e533b6fb`)
+
+CI on `ci/cl` (run 47933081910): every off and ASan job and every TLC
+model green. The Linux gcc and clang TSan jobs failed only main's known
+pair, test_btree_engine and test_compound_ops_concurrent (T1.1). The
+macOS TSan job came back "cancelled" with a 215-byte log. Its
+annotation says GitHub never gave it a runner, so it ran nothing and
+said nothing; I reran that one job. The rerun failed the same pair.
+
+The same failing tests did not mean the same races, so I compared race
+signatures with main's three TSan jobs at `34ba2939`. Linux: every race
+on cl is one main also reports. macOS showed two that main's last run
+did not. One is the engine pair main's Linux jobs report (a serial
+insert writing a leaf while a concurrent lookup reads it), reached here
+from a different test. The other is a write to
+`fs->data_iset_fail_next` by two concurrent reflinks. That is a
+one-shot test hook, on main since `af31452f3`, and a member of the
+11-24 family of hook fields written without atomics, a different subset
+of which TSan catches each run. Nobody had listed it by name, so it is
+appended under T1.1 with the fix (atomic exchange on every one-shot
+hook).
+
+The land: one commit of cl's tree on `34ba2939`, tree `817d3999` checked
+equal to the branch tip's, origin main moved forward by a fast-forward
+push and checked with `ls-remote`, and `~/projects/stratum` moved
+forward. (cj), (cl) and (cr) are closed in OPEN-BUGS. The Codeberg
+mirror cannot be pushed from here (no credentials) and stays 334
+commits behind. The Thylacine pin bump waits for the HOLD.
+
+One thing found on the way out: the cl worktree had lost 823 of its 966
+tracked files and its `.git` link file overnight. A sweep at local
+midnight deletes old files under `/private/tmp/claude-501`; the two
+worktrees checked out on 12-07 lost nothing. Nothing was lost, because
+every commit was in the private clone and its bundle, but a worktree in
+`/private/tmp` older than a few days has to be checked before it is
+trusted. Recorded in the scratchpad-hazard memory.
+
 ### 21:24Z onward: round 2 built (`eee91dbe`), the suite, and a timeout that was my gate's
 
 Round 2 (Opus 5.5 xhigh, model start and end the same) returned 0 P0,
