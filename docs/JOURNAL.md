@@ -1068,6 +1068,29 @@ took 420 s alone today under Heavy thermal; on CI it ran 117-145 s
 wall dominate (147 s and 83 s for the two empty-dataset/tree-at-rest
 fills under ASan).
 
+2026-12-07, (cd). A profile (`sample` of the isolated child; the parent
+only waits) put all of a create fill's time in
+`fs_pressure_commit_locked` -> two F_FULLFSYNCs: near the wall admission
+commits on nearly every create (a probe at a default pool: 400 commits
+for the first 7,500 creates, about one per create for the last 1,400).
+That is admission working as designed; the cost is the fill. The six
+wall tests were 105 s of the admission tests' 108 s in Debug. Splitting
+alone moved the problem (the admission binary alone ran 108 s Debug, 94
+s ASan), so two fills changed as well: the empty-dataset and tree-at-rest
+tests now fill with 64 KiB xattrs to the first refusal, then creates,
+and compare both counts (27.9 s -> 0.27 s, 17.4 s -> 0.54 s). The
+tree-at-rest test's arms differed by one file in w, which a coarse fill
+could tip, so the drain-neither arm now writes it into a third empty
+dataset and w is identical in both. Both red with the idle-tree bound
+removed (65 vs 57 xattrs; 44+34 vs 38+0). The coarser fill is a real
+cost, so it was measured: one xattr is about 5 nodes of room (a
+one-node-per-dataset sabotage shows from 5 datasets, not 1-3), and the
+test uses 40. The four tests whose directory fill makes the records
+the deletes remove and the allocator's holes stay as they were, in
+their own binary (test_fs_admission_wall: 53 s Debug, 91 s ASan, cap
+300 s as the snapshot binaries). Stratum cb 02176682; round 1 re-run on
+the four commits.
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
