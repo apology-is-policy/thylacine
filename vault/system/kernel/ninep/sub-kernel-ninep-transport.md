@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-03
+updated: 2026-12-07
 ---
 ## Purpose
 
@@ -179,7 +179,9 @@ M66); a tx that is not a pipe
 sender waits for a reply. Its `hangup` calls
 `pipe_hangup_write` on the tx, so the server's reader drains what was sent
 and then reads EOF while the endpoint stays with the transport until close
-([[sub-kernel-pipe]]). Only a pipe can be hung up without closing it; any
+([[sub-kernel-pipe]]). The hang-up's walk of the tx room list is the only wake a
+self-pumping sender gets at a death from another thread (its reply hook is on
+the rx ring): witness `spoor_transport.backpressured_self_pump_ends_at_a_death`. Only a pipe can be hung up without closing it; any
 other tx (the tests' mock) is left alone, and its server learns of the death
 at the close. Witness: `pipe.client_death_hangs_up_the_tx_pipe`.
 

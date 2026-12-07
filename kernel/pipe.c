@@ -185,6 +185,11 @@ u32 pipe_room_hooks_for_test(struct Spoor *end) {
     return p ? poll_waiter_list_count_for_test(&p->ring->room_list) : 0u;
 }
 
+int pipe_ring_refs_for_test(struct Spoor *end) {
+    struct pipe_endpoint *p = priv_of(end);
+    return p ? __atomic_load_n(&p->ring->ref, __ATOMIC_RELAXED) : -1;
+}
+
 u32 pipe_bytes_for_test(struct Spoor *end) {
     struct pipe_endpoint *p = priv_of(end);
     if (!p) return 0u;

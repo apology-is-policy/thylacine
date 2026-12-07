@@ -2746,11 +2746,11 @@ void test_poll_srvconn_close_under_a_client_lock_outlives_its_walks(void) {
     struct SrvConn *cn = srvconn_create(0, 1, PRINCIPAL_INVALID, false, 0,
                                         PRINCIPAL_INVALID, SRVCONN_MSIZE);
     TEST_ASSERT(cn != NULL, "srvconn_create");
-    struct Rendez r[3];
-    struct poll_waiter pw[3];
-    struct poll_waiter_list *lists[3] = {
-        &cn->c2s.role_waiters, &cn->s2c.role_waiters, &cn->poll_list };
-    for (u32 i = 0; i < 3u; i++) {
+    struct Rendez r[4];
+    struct poll_waiter pw[4];
+    struct poll_waiter_list *lists[4] = {
+        &cn->c2s.role_waiters, &cn->s2c.role_waiters, &cn->poll_list, &cn->room_list };
+    for (u32 i = 0; i < 4u; i++) {
         rendez_init(&r[i]);
         poll_waiter_init(&pw[i], &r[i]);
         poll_waiter_list_register(lists[i], &pw[i]);
@@ -2760,15 +2760,17 @@ void test_poll_srvconn_close_under_a_client_lock_outlives_its_walks(void) {
     srvconn_teardown(cn);
     u32 owed = 0;
     for (struct poll_deferred *d = current_thread()->lock_owed.head; d; d = d->next) owed++;
-    bool early = pw[0].ready || pw[1].ready || pw[2].ready;
+    int held = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
+    bool early = pw[0].ready || pw[1].ready || pw[2].ready || pw[3].ready;
     // The pollers see the hangup and leave; then the transport's reference
     // goes, which is not the last.
-    for (u32 i = 0; i < 3u; i++) poll_waiter_list_unregister(&pw[i]);
+    for (u32 i = 0; i < 4u; i++) poll_waiter_list_unregister(&pw[i]);
     srvconn_unref(cn);
     u64 freed_held = srvconn_total_freed();
     poll_defer_exit();
     TEST_ASSERT(!early, "the teardown under the lock walked nothing");
-    TEST_EXPECT_EQ(owed, 3u, "the teardown owed all three conn walks");
+    TEST_EXPECT_EQ(owed, 4u, "the teardown owed all four conn walks");
+    TEST_EXPECT_EQ(held, 5, "each owed walk holds a conn reference");
     TEST_EXPECT_EQ(freed_held, freed0, "the owed walks kept the conn alive past its close");
     TEST_EXPECT_EQ(srvconn_total_freed(), freed0 + 1u, "the drain's last put freed it");
     TEST_ASSERT(current_thread()->lock_owed.head == NULL, "nothing is owed after");
@@ -2805,6 +2807,57 @@ void test_poll_pipe_hangup_under_a_client_lock_owes_its_walk(void) {
     poll_defer_exit();
     TEST_EXPECT_EQ(freed_held, freed0, "the owed walk kept the ring past both closes");
     TEST_EXPECT_EQ(pipe_total_freed(), freed0 + 1u, "the drain's put freed it");
+}
+
+// The room hook a 9P transport files on its tx pipe: the hangup and the write
+// end's close under c->lock owe the room list's walk, and the owed walk holds
+// the ring until it ends. An empty wait list owes nothing.
+void test_poll_pipe_room_walk_under_a_client_lock_is_owed(void) {
+    struct Spoor *rd = NULL, *wr = NULL;
+    TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "premise: pipe_create");
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    bool fits = pipe_frame_fits(wr, 1, &pw);
+    bool listed = pipe_room_hooks_for_test(wr) == 1u && pipe_poll_hooks_for_test(wr) == 0u;
+    int refs0 = pipe_ring_refs_for_test(rd);
+
+    poll_defer_enter();
+    bool hung = pipe_hangup_write(wr);
+    u32 owed = 0;
+    for (struct poll_deferred *d = current_thread()->lock_owed.head; d; d = d->next) owed++;
+    bool early = pw.ready;
+    int refs_owed = pipe_ring_refs_for_test(rd);
+    poll_defer_exit();
+    bool walked = pw.ready;
+    int refs_walked = pipe_ring_refs_for_test(rd);
+
+    pw.ready = false;
+    poll_defer_enter();
+    spoor_clunk(wr);                    // owes the room walk again: the hook is listed
+    u32 owed2 = 0;
+    for (struct poll_deferred *d = current_thread()->lock_owed.head; d; d = d->next) owed2++;
+    int refs_closed = pipe_ring_refs_for_test(rd);
+    poll_waiter_list_unregister(&pw);   // which leaves before the walk
+    poll_defer_exit();
+    int refs_after = pipe_ring_refs_for_test(rd);
+    u64 freed0 = pipe_total_freed();
+    spoor_clunk(rd);
+    u64 freed1 = pipe_total_freed();
+
+    TEST_ASSERT(fits && listed, "premise: one hook, on the tx ring's room list alone");
+    TEST_EXPECT_EQ(refs0, 2, "premise: one ring reference per end");
+    TEST_ASSERT(hung, "premise: the hangup");
+    TEST_ASSERT(!early, "the hangup under the lock walked nothing");
+    TEST_EXPECT_EQ(owed, 1u, "it owed the room walk, and nothing for the empty wait list");
+    TEST_EXPECT_EQ(refs_owed, 3, "the owed walk holds a ring reference");
+    TEST_ASSERT(walked, "the release walked the room hook");
+    TEST_EXPECT_EQ(refs_walked, 2, "and dropped the reference");
+    TEST_EXPECT_EQ(owed2, 1u, "the write end's close under the lock owed the room walk");
+    TEST_EXPECT_EQ(refs_closed, 2, "the owed walk held the ring past that end's close");
+    TEST_EXPECT_EQ(refs_after, 1, "the release dropped it");
+    TEST_EXPECT_EQ(freed1, freed0 + 1u, "the read end's close freed the ring");
 }
 
 // Audit r1 F1: a free in a syscall body (never preempted) awaits a walk whose

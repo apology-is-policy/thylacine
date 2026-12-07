@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-11-19
+updated: 2026-12-07
 ---
 ## A closer entry may be a job alone (B-3h2, 2026-10-29)
 
@@ -166,7 +166,9 @@ each step's ordering is load-bearing):
 2. `srvconn_set_kernel_attached(cn)` **as early as the adapter commits**
    (16c R1-F4): from here a userspace close of the conn-endpoint handle
    skips `srvconn_teardown` — the rings are load-bearing for this kernel
-   client.
+   client. It is also the take (vote M67, 2026-12-07): it ends the EL0
+   client's I/O in flight on the conn, so no EL0 byte follows into c2s and no
+   EL0 read takes a reply ([[sub-kernel-srvconn]] **The take**).
 3. `srvconn_set_client_deadline(cn, now + SRVCONN_HANDSHAKE_DEADLINE_NS)`
    (16c R1-F1): the serial handshake is wall-clock-bounded — a hung server
    times out instead of wedging the caller; a handshake timeout tears down

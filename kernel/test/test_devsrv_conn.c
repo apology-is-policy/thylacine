@@ -72,7 +72,9 @@
 #include <thylacine/dma_handle.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/poll.h>
 #include <thylacine/proc.h>
+#include <thylacine/rendez.h>
 #include <thylacine/sched.h>
 #include <thylacine/seat.h>
 #include <thylacine/spoor.h>
@@ -548,6 +550,331 @@ void test_devsrv_kernel_attached_server_close_eofs(void) {
         "client-side close of a kernel-attached conn SKIPS teardown (rings stay live)");
     srvconn_teardown(cn2);                              // explicit cleanup
     srvconn_unref(cn2);                                 // -> free
+}
+
+// ---------------------------------------------------------------------------
+// devsrv.kernel_attach_* -- the take ends EL0 I/O already past the entry check.
+//
+// devsrv.kernel_attached_io_refused covers an EL0 op that arrives after the
+// kernel 9P client takes the conn (srvconn_set_kernel_attached). These cover
+// the ops already past devsrv's check when the take comes: a write parked on a
+// full c2s, a read parked on an empty s2c, a poller, and an op between the
+// check and the ring. Each test records what it saw, tears the conn down --
+// which ends any op a red verdict left parked -- and joins its threads, and
+// only then asserts, so a red leaves nothing parked for the tests after it.
+// ---------------------------------------------------------------------------
+
+#define KA_TAIL      7u                              // a write's bytes past c2s's capacity
+#define KA_QUIET_NS  (20ull * 1000ull * 1000ull)
+
+struct ka_rig {
+    struct Proc    *server, *client;
+    struct Spoor   *cs;           // the client endpoint (CSRVCLIENT)
+    struct SrvConn *cn;
+};
+
+static struct Spoor   *volatile g_ka_cs;
+static struct SrvConn *volatile g_ka_cn;
+static u8             g_ka_wbuf[2u * SRVCONN_MSIZE + KA_TAIL];
+static u8             g_ka_rbuf[64];
+static volatile long  g_ka_wlen;
+static volatile u32   g_ka_ran[2];
+static volatile long  g_ka_rc[2];
+static volatile bool  g_ka_exited[2];
+
+static void ka_quiet(u64 ns) {
+    u64 t0 = timer_now_ns();
+    while (timer_now_ns() - t0 < ns) sched();
+}
+
+// A byte-mode conn with its client endpoint open and both rings empty.
+static bool ka_setup(struct ka_rig *r) {
+    r->server = r->client = NULL;
+    r->cs = NULL;
+    r->cn = NULL;
+    for (u32 i = 0; i < 2u; i++) {
+        g_ka_ran[i] = 0; g_ka_rc[i] = -999; g_ka_exited[i] = false;
+    }
+    srv_registry_reset();
+    r->server = make_marked_test_proc();
+    if (!r->server || post_svc_byte(r->server, "ka-svc", 6) < 0) return false;
+    r->client = make_test_proc();
+    if (!r->client) return false;
+    r->cs = connect_byte(r->client, "ka-svc");
+    if (!r->cs) return false;
+    r->cn = devsrv_conn_of(r->cs);
+    g_ka_cs = r->cs;
+    g_ka_cn = r->cn;
+    return r->cn != NULL && (r->cs->flag & CSRVCLIENT) != 0;
+}
+
+// The teardown latches EOF, which ends every parked op; then each thread (slot
+// i of g_ka_*) is joined. One that never exits is left with the conn and the
+// Procs it may still touch rather than freed under it.
+static bool ka_teardown(struct ka_rig *r, struct Thread *const *t, u32 nt) {
+    if (r->cn) srvconn_teardown(r->cn);
+    bool joined = true;
+    for (u32 i = 0; i < nt; i++) {
+        if (!t[i]) continue;
+        TEST_YIELD_UNTIL_SOFT(g_ka_exited[i]);
+        if (g_ka_exited[i]) test_kthread_join_free(t[i], &g_ka_exited[i]);
+        else joined = false;
+    }
+    if (!joined) return false;
+    if (r->cs) spoor_clunk(r->cs);
+    srv_registry_reset();
+    drop_test_proc(r->client);
+    drop_test_proc(r->server);
+    return true;
+}
+
+static void ka_writer(void) {           // slot 0: devsrv's blocking write
+    g_ka_ran[0]++;
+    g_ka_rc[0] = g_ka_cs->dev->write(g_ka_cs, g_ka_wbuf, g_ka_wlen, 0);
+    g_ka_ran[0]++;
+    test_kthread_park_terminal(&g_ka_exited[0]);
+}
+
+static void ka_reader(void) {           // slot 0: devsrv's blocking read
+    g_ka_ran[0]++;
+    g_ka_rc[0] = g_ka_cs->dev->read(g_ka_cs, g_ka_rbuf, 16, 0);
+    g_ka_ran[0]++;
+    test_kthread_park_terminal(&g_ka_exited[0]);
+}
+
+static void ka_kernel_reader(void) {    // slot 0: the kernel 9P client's recv
+    g_ka_ran[0]++;
+    g_ka_rc[0] = srvconn_client_recv(g_ka_cn, g_ka_rbuf, 16);
+    g_ka_ran[0]++;
+    test_kthread_park_terminal(&g_ka_exited[0]);
+}
+
+static void ka_el0_reader(void) {       // slot 1: an EL0 read past devsrv's check
+    g_ka_ran[1]++;
+    g_ka_rc[1] = srvconn_client_recv_user(g_ka_cn, g_ka_rbuf + 32, 16);
+    g_ka_ran[1]++;
+    test_kthread_park_terminal(&g_ka_exited[1]);
+}
+
+// A write of c2s's capacity and KA_TAIL bytes more fills c2s and parks for
+// room. The take alone, with nothing drained, must end it: it returns the
+// bytes it wrote before the take, and none of its tail follows them.
+void test_devsrv_kernel_attach_ends_a_parked_write(void) {
+    struct ka_rig r;
+    bool premise = ka_setup(&r);
+    u32 cap = premise ? r.cn->c2s.cap : 0u;
+    premise = premise && cap > 0u && cap + KA_TAIL <= sizeof(g_ka_wbuf);
+    struct Thread *w = NULL;
+    if (premise) {
+        for (u32 i = 0; i < cap; i++) g_ka_wbuf[i] = 'Q';
+        for (u32 i = 0; i < KA_TAIL; i++) g_ka_wbuf[cap + i] = 'Z';
+        g_ka_wlen = (long)(cap + KA_TAIL);
+        w = thread_create(kproc(), ka_writer);
+        if (w) ready(w);
+    }
+    if (w) TEST_YIELD_UNTIL_SOFT(w->state == THREAD_SLEEPING && r.cn->c2s.count == cap);
+    bool parked = w && g_ka_ran[0] == 1u && w->state == THREAD_SLEEPING &&
+                  r.cn->c2s.count == cap && r.cn->c2s.writing;
+    bool returned = false;
+    long rc = -999;
+    u32 held = 0, q = 0, z = 0, other = 0;
+    if (parked) {
+        srvconn_set_kernel_attached(r.cn);
+        TEST_YIELD_UNTIL_SOFT(g_ka_ran[0] >= 2u);
+        returned = g_ka_ran[0] >= 2u;
+        rc = g_ka_rc[0];
+        held = r.cn->c2s.count;
+        // Then the server drains c2s: the write's prefix, and nothing after it.
+        u8 d[512];
+        for (u32 n = 0; n < cap / (u32)sizeof(d) + 8u; n++) {
+            long got = srvconn_server_recv(r.cn, d, (long)sizeof(d));
+            if (got <= 0) break;
+            for (long i = 0; i < got; i++) {
+                if (d[i] == 'Q') q++;
+                else if (d[i] == 'Z') z++;
+                else other++;
+            }
+        }
+    }
+    struct Thread *ts[1] = { w };
+    bool clean = ka_teardown(&r, ts, 1u);
+    TEST_ASSERT(premise, "premise: a byte conn's client endpoint, and a write of c2s's capacity and more");
+    TEST_ASSERT(parked, "premise: the write filled c2s and parked for room, holding the writer role");
+    TEST_ASSERT(returned, "the take ended the parked write, with nothing drained");
+    TEST_EXPECT_EQ(rc, (long)cap, "the write returned the bytes it wrote before the take");
+    TEST_EXPECT_EQ(held, cap, "c2s still held them");
+    TEST_ASSERT(q == cap && z == 0u && other == 0u,
+        "the server read the write's prefix and no byte of its tail");
+    TEST_ASSERT(clean, "every thread exited at the teardown");
+}
+
+// A read parked on an empty s2c ends at the take, unread: the server's next
+// reply is the kernel 9P client's, and only its recv takes it.
+void test_devsrv_kernel_attach_ends_a_parked_read(void) {
+    struct ka_rig r;
+    bool premise = ka_setup(&r);
+    struct Thread *t = premise ? thread_create(kproc(), ka_reader) : NULL;
+    if (t) ready(t);
+    if (t) TEST_YIELD_UNTIL_SOFT(t->state == THREAD_SLEEPING && r.cn->s2c.reading);
+    bool parked = t && g_ka_ran[0] == 1u && t->state == THREAD_SLEEPING &&
+                  r.cn->s2c.reading && r.cn->s2c.count == 0u;
+    bool returned = false, staged = false, ctl = false;
+    long rc = -999;
+    u32 left = 0;
+    if (parked) {
+        srvconn_set_kernel_attached(r.cn);
+        TEST_YIELD_UNTIL_SOFT(g_ka_ran[0] >= 2u);
+        returned = g_ka_ran[0] >= 2u;
+        rc = g_ka_rc[0];
+        u8 pong[5] = { 'P', 'O', 'N', 'G', '\n' };
+        staged = srvconn_server_send(r.cn, pong, 5) == 5L;
+        ka_quiet(KA_QUIET_NS);
+        left = r.cn->s2c.count;
+        // Bounded: a red must leave the test thread no wait.
+        if (left == 5u) {
+            u8 in[16];
+            srvconn_set_client_deadline(r.cn, timer_now_ns() + KA_QUIET_NS);
+            ctl = srvconn_client_recv(r.cn, in, (long)sizeof(in)) == 5L;
+            srvconn_set_client_deadline(r.cn, 0);
+        }
+    }
+    struct Thread *ts[1] = { t };
+    bool clean = ka_teardown(&r, ts, 1u);
+    TEST_ASSERT(premise, "premise: a byte conn's client endpoint");
+    TEST_ASSERT(parked, "premise: the read parked on an empty s2c, holding the reader role");
+    TEST_ASSERT(returned, "the take ended the parked read, with no server byte sent");
+    TEST_EXPECT_EQ(rc, -1L, "the read returned -1, nothing read");
+    TEST_ASSERT(staged, "premise: the server staged a reply");
+    TEST_EXPECT_EQ(left, 5u, "no EL0 read took the reply after the take");
+    TEST_ASSERT(ctl, "control: the kernel's own recv read it");
+    TEST_ASSERT(clean, "every thread exited at the teardown");
+}
+
+// No threads: the srvconn calls devsrv's EL0 arms make, called as an op that
+// passed devsrv's check before the take would call them. Each answers -1 and
+// leaves the ring alone; the kernel 9P client's own calls, and the server
+// endpoint's EL0 read, one variable away, still work.
+void test_devsrv_kernel_attach_refuses_ops_past_the_entry_check(void) {
+    struct ka_rig r;
+    bool premise = ka_setup(&r);
+    u8 pong[5] = { 'P', 'O', 'N', 'G', '\n' };
+    u8 hi[3] = { 'H', 'I', '\n' };
+    u8 in[16];
+    long rd_blk = -999, rd_nb = -999, wr_nb = -999, wr_blk = -999;
+    long k_nb = -999, k_recv = -999, k_frame = -999, srv_rd = -999;
+    u32 s2c_left = 0, c2s_used = ~0u;
+    if (premise) {
+        srvconn_set_kernel_attached(r.cn);
+        premise = srvconn_server_send(r.cn, pong, 5) == 5L;
+    }
+    if (premise) {
+        rd_blk = srvconn_client_recv_user(r.cn, in, (long)sizeof(in));
+        rd_nb  = srvconn_io_nonblock_user(r.cn, false, false, in, (long)sizeof(in));
+        s2c_left = r.cn->s2c.count;
+        wr_nb  = srvconn_io_nonblock_user(r.cn, false, true, hi, 3);
+        wr_blk = srvconn_client_send_blocking(r.cn, hi, 3);
+        c2s_used = r.cn->c2s.count;
+        k_nb   = srvconn_io_nonblock(r.cn, false, false, in, 2);
+        srvconn_set_client_deadline(r.cn, timer_now_ns() + KA_QUIET_NS);
+        k_recv = srvconn_client_recv(r.cn, in, (long)sizeof(in));
+        srvconn_set_client_deadline(r.cn, 0);
+        u8 frame[16] = { 16, 0, 0, 0 };
+        k_frame = srvconn_client_send_frame(r.cn, frame, (long)sizeof(frame));
+        srv_rd  = srvconn_io_nonblock_user(r.cn, true, false, in, (long)sizeof(in));
+    }
+    bool clean = ka_teardown(&r, NULL, 0u);
+    TEST_ASSERT(premise, "premise: a byte conn's client endpoint, taken, with a reply staged");
+    TEST_EXPECT_EQ(rd_blk, -1L, "an EL0 blocking read past the check is refused");
+    TEST_EXPECT_EQ(rd_nb, -1L, "an EL0 nonblocking read past the check is refused");
+    TEST_EXPECT_EQ(s2c_left, 5u, "and neither read took the reply");
+    TEST_EXPECT_EQ(wr_nb, -1L, "an EL0 nonblocking write past the check is refused");
+    TEST_EXPECT_EQ(wr_blk, -1L, "an EL0 blocking write past the check is refused");
+    TEST_EXPECT_EQ(c2s_used, 0u, "and neither write put a byte in c2s");
+    TEST_EXPECT_EQ(k_nb, 2L, "control: the kernel client's nonblocking read reads");
+    TEST_EXPECT_EQ(k_recv, 3L, "control: the kernel client's recv reads the rest");
+    TEST_EXPECT_EQ(k_frame, 16L, "control: the kernel client's frame goes in");
+    TEST_EXPECT_EQ(srv_rd, 16L, "control: the server endpoint's EL0 read reads it");
+    TEST_ASSERT(clean, "the teardown");
+}
+
+// The kernel 9P client's reader keeps its role across the take: its recv is
+// not an EL0 op. An EL0 read that arrives then must not queue behind it for a
+// role it could never use.
+void test_devsrv_kernel_attach_never_queues_el0_behind_the_kernel_reader(void) {
+    struct ka_rig r;
+    bool premise = ka_setup(&r);
+    struct Thread *ta = premise ? thread_create(kproc(), ka_kernel_reader) : NULL;
+    if (ta) ready(ta);
+    if (ta) TEST_YIELD_UNTIL_SOFT(ta->state == THREAD_SLEEPING && r.cn->s2c.reading);
+    bool parked = ta && g_ka_ran[0] == 1u && ta->state == THREAD_SLEEPING &&
+                  r.cn->s2c.reading;
+    bool still = false;
+    struct Thread *tb = NULL;
+    if (parked) {
+        srvconn_set_kernel_attached(r.cn);
+        ka_quiet(KA_QUIET_NS);
+        still = g_ka_ran[0] == 1u && ta->state == THREAD_SLEEPING && r.cn->s2c.reading;
+        if (still) {
+            tb = thread_create(kproc(), ka_el0_reader);
+            if (tb) ready(tb);
+        }
+    }
+    bool returned = false, behind = false;
+    long rc = -999;
+    if (tb) {
+        TEST_YIELD_UNTIL_SOFT(g_ka_ran[1] >= 2u);
+        returned = g_ka_ran[1] >= 2u;
+        rc = g_ka_rc[1];
+        behind = g_ka_ran[0] == 1u && ta->state == THREAD_SLEEPING && r.cn->s2c.reading;
+    }
+    bool ctl = false;
+    if (parked) {
+        u8 pong[5] = { 'P', 'O', 'N', 'G', '\n' };
+        if (srvconn_server_send(r.cn, pong, 5) == 5L) {
+            TEST_YIELD_UNTIL_SOFT(g_ka_ran[0] >= 2u);
+            ctl = g_ka_ran[0] >= 2u && g_ka_rc[0] == 5L;
+        }
+    }
+    struct Thread *ts[2] = { ta, tb };
+    bool clean = ka_teardown(&r, ts, 2u);
+    TEST_ASSERT(premise, "premise: a byte conn's client endpoint");
+    TEST_ASSERT(parked, "premise: the kernel's recv parked on an empty s2c, holding the reader role");
+    TEST_ASSERT(still, "premise: the take left the kernel's reader asleep, holding the role");
+    TEST_ASSERT(tb != NULL, "premise: the EL0 reader's thread");
+    TEST_ASSERT(returned, "an EL0 read after the take returned at once, queued behind no reader");
+    TEST_EXPECT_EQ(rc, -1L, "with -1, nothing read");
+    TEST_ASSERT(behind, "while the kernel's reader still slept, holding the role");
+    TEST_ASSERT(ctl, "control: the kernel's reader read the server's reply");
+    TEST_ASSERT(clean, "every thread exited at the teardown");
+}
+
+// A poller of the client endpoint is woken by the take, and finds the endpoint
+// POLLNVAL: an event loop does not sleep on for ever on a conn it lost.
+void test_devsrv_kernel_attach_wakes_the_client_pollers(void) {
+    struct ka_rig r;
+    bool premise = ka_setup(&r);
+    struct Rendez pr;
+    struct poll_waiter pw;
+    rendez_init(&pr);
+    poll_waiter_init(&pw, &pr);
+    short rev = -1, after = 0;
+    bool listed = false, woke = false;
+    if (premise) {
+        rev = r.cs->dev->poll(r.cs, POLLIN, &pw);
+        listed = pw.list == &r.cn->poll_list && (rev & POLLIN) == 0;
+    }
+    if (listed) {
+        srvconn_set_kernel_attached(r.cn);
+        woke = pw.ready;
+        after = r.cs->dev->poll(r.cs, POLLIN, NULL);
+    }
+    if (pw.list) poll_waiter_list_unregister(&pw);
+    bool clean = ka_teardown(&r, NULL, 0u);
+    TEST_ASSERT(premise, "premise: a byte conn's client endpoint");
+    TEST_ASSERT(listed, "premise: a poll for POLLIN on an empty s2c listed its hook");
+    TEST_ASSERT(woke, "the take woke the client endpoint's poller");
+    TEST_EXPECT_EQ(after, (short)POLLNVAL, "which finds the endpoint POLLNVAL");
+    TEST_ASSERT(clean, "the teardown");
 }
 
 // ---------------------------------------------------------------------------

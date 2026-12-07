@@ -859,6 +859,82 @@ void test_srvconn_role_park_second_reader(void) {
 }
 
 // ---------------------------------------------------------------------------
+// srvconn.role_timeout_keeps_the_holders_role
+// ---------------------------------------------------------------------------
+//
+// A contender whose deadline passes while it waits for the reader role leaves
+// without it. tsleep's TSLEEP_TIMEDOUT is 0, which chan_role_acquire also
+// answers for a role held: a timed-out contender that took it for "held" went
+// on as the holder and released the role the sleeping holder still had, and a
+// third reader could then sleep on s2c.rendez beside the first (the
+// single-waiter extinction). Asserts after the teardown, so a red leaves no
+// thread parked.
+
+#define RT_DEADLINE_NS (20ull * 1000ull * 1000ull)
+
+static struct SrvConn *volatile g_rt_conn;
+static volatile long g_rt_ret;
+static volatile u32  g_rt_ran;
+static volatile bool g_rt_exited;
+static u8            g_rt_buf[16];
+
+static void rt_holder(void) {
+    g_rt_ran++;
+    g_rt_ret = srvconn_client_recv(g_rt_conn, g_rt_buf, (long)sizeof g_rt_buf);
+    g_rt_ran++;
+    test_kthread_park_terminal(&g_rt_exited);
+}
+
+void test_srvconn_role_timeout_keeps_the_holders_role(void) {
+    struct SrvConn *cn = srvconn_create(0xBBBBu, 112, PRINCIPAL_INVALID, false, 0, PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    TEST_ASSERT(cn != NULL, "premise: srvconn_create");
+    g_rt_conn   = cn;
+    g_rt_ran    = 0;
+    g_rt_ret    = -999;
+    g_rt_exited = false;
+
+    struct Thread *a = thread_create(kproc(), rt_holder);
+    if (a) ready(a);
+    if (a) TEST_YIELD_UNTIL_SOFT(a->state == THREAD_SLEEPING && cn->s2c.reading);
+    bool parked = a && g_rt_ran == 1u && a->state == THREAD_SLEEPING && cn->s2c.reading;
+    long rc = -999;
+    u64 waited = 0;
+    bool kept = false;
+    if (parked) {
+        u8 in[16];
+        u64 t0 = timer_now_ns();
+        srvconn_set_client_deadline(cn, t0 + RT_DEADLINE_NS);
+        rc = srvconn_client_recv(cn, in, (long)sizeof in);
+        waited = timer_now_ns() - t0;
+        kept = cn->s2c.reading && g_rt_ran == 1u && a->state == THREAD_SLEEPING;
+        srvconn_set_client_deadline(cn, 0);
+    }
+    bool ctl = false;
+    if (parked) {
+        u8 five[5] = { 1, 2, 3, 4, 5 };
+        if (srvconn_server_send(cn, five, 5) == 5L) {
+            TEST_YIELD_UNTIL_SOFT(g_rt_ran >= 2u);
+            ctl = g_rt_ran >= 2u && g_rt_ret == 5L;
+        }
+    }
+    srvconn_teardown(cn);
+    bool clean = true;
+    if (a) {
+        TEST_YIELD_UNTIL_SOFT(g_rt_exited);
+        if (g_rt_exited) test_kthread_join_free(a, &g_rt_exited);
+        else clean = false;
+    }
+    if (clean) srvconn_unref(cn);
+    TEST_ASSERT(a != NULL, "premise: thread_create");
+    TEST_ASSERT(parked, "premise: the holder parked on an empty s2c, holding the reader role");
+    TEST_EXPECT_EQ(rc, -1L, "the contender's recv timed out at the role wait");
+    TEST_ASSERT(waited + 1000000ull >= RT_DEADLINE_NS, "control: it waited out its deadline, to a millisecond");
+    TEST_ASSERT(kept, "and left the role with its holder, still asleep");
+    TEST_ASSERT(ctl, "control: the holder read the server's next send");
+    TEST_ASSERT(clean, "the holder exited");
+}
+
+// ---------------------------------------------------------------------------
 // srvconn.client_send_blocking_backpressure (CF-3 B)
 // ---------------------------------------------------------------------------
 //

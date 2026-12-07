@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-12-03
+updated: 2026-12-07
 ---
 ## Purpose
 
@@ -170,8 +170,13 @@ is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests buil
   write, so a frame waiting for room sleeps through the stream queued ahead
   of it (Plan 9's `Queue` keeps writers on `q->wr`, readers on `q->rr`).
   `room_owed` is REF-owned like `poll_owed`. Witnesses (the 9P client's
-  back-pressure over two pipes): `spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, and `spoor_transport.backpressured_send_fails_once_the_server_stops_reading`; test accessors
-  `pipe_room_hooks_for_test`, `pipe_bytes_for_test`.
+  back-pressure over two pipes): `spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, `spoor_transport.backpressured_send_fails_once_the_server_stops_reading` and
+  `spoor_transport.backpressured_self_pump_ends_at_a_death` (the hang-up's walk
+  is the only wake a self-pumping sender gets at a death), and
+  `poll.pipe_room_walk_under_a_client_lock_is_owed` (the hang-up's and the
+  write end's close's room walks owed under `c->lock`, each holding a ring
+  reference); test accessors `pipe_room_hooks_for_test`,
+  `pipe_bytes_for_test`, `pipe_ring_refs_for_test`.
 - **The ring's list walk is a REF-owned deferred record** (the poll chunk,
   2026-10-28, [[chg-2026-10-28-poll-hook-walks]]): all five `r->poll_list` walks are
   `poll_wake_deferred(&r->poll_owed)`. A pipe that is a 9P transport's tx is

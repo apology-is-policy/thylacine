@@ -280,6 +280,21 @@ static int chan_cond_writable(void *arg) {
     return (ch->count < ch->cap) || ch->eof;
 }
 
+// The EL0 client's twins (devsrv's CSRVCLIENT arms; `arg` is the conn): they
+// also stop blocking once the kernel 9P client takes the conn. The take sets
+// kernel_attached under both channel locks and then wakes these rendezes, whose
+// lock orders the flag before this read. A woken EL0 op re-reads the flag under
+// the channel lock and ends without touching the ring, so a true cond never spins.
+static int chan_cond_readable_el0(void *arg) {
+    struct SrvConn *cn = (struct SrvConn *)arg;
+    return chan_cond_readable(&cn->s2c) || srvconn_is_kernel_attached(cn);
+}
+
+static int chan_cond_writable_el0(void *arg) {
+    struct SrvConn *cn = (struct SrvConn *)arg;
+    return chan_cond_writable(&cn->c2s) || srvconn_is_kernel_attached(cn);
+}
+
 // =============================================================================
 // Blocking-role acquisition (#354, CF-3 B).
 //
@@ -322,22 +337,35 @@ static int role_cond_write_free(void *arg) {
     return !ch->writing;
 }
 
+// chan_role_acquire's answers. Only CHAN_ROLE_HELD holds the role. tsleep's
+// codes are not passed through: its TSLEEP_TIMEDOUT is 0, which a caller would
+// read as the role held.
+enum { CHAN_ROLE_HELD = 0, CHAN_ROLE_TIMEDOUT, CHAN_ROLE_INTR, CHAN_ROLE_TAKEN };
+
 // chan_role_acquire — claim the blocking read (writer=false) or write
 // (writer=true) role, parking until it frees. `deadline_ns` bounds the
 // park (0 = indefinite; the absolute timer_now_ns timebase, same contract
-// as tsleep). Returns:
-//   0                — role held; the caller MUST chan_role_release.
-//   TSLEEP_TIMEDOUT  — the deadline passed while parked (role NOT held).
-//   TSLEEP_INTR      — #811 death-interrupt while parked (role NOT held).
+// as tsleep). `el0` is the conn when an EL0 client op asks (devsrv's
+// CSRVCLIENT arms), else NULL. Returns:
+//   CHAN_ROLE_HELD      — role held; the caller MUST chan_role_release.
+//   CHAN_ROLE_TIMEDOUT  — the deadline passed while parked (role NOT held).
+//   CHAN_ROLE_INTR      — #811 death-interrupt while parked (role NOT held).
+//   CHAN_ROLE_TAKEN     — `el0`'s conn is the kernel 9P client's
+//                         (srvconn_set_kernel_attached): an EL0 client op takes
+//                         no role there, and waits behind none (role NOT held).
 static int chan_role_acquire(struct srvconn_chan *ch, bool writer,
-                             u64 deadline_ns) {
+                             u64 deadline_ns, const struct SrvConn *el0) {
     for (;;) {
         spin_lock(&ch->lock);
+        if (el0 && srvconn_is_kernel_attached(el0)) {
+            spin_unlock(&ch->lock);
+            return CHAN_ROLE_TAKEN;
+        }
         bool *role = writer ? &ch->writing : &ch->reading;
         if (!*role) {
             *role = true;
             spin_unlock(&ch->lock);
-            return 0;
+            return CHAN_ROLE_HELD;
         }
         // Held — park on the role list. register-then-observe: the hook is
         // registered under ch->lock BEFORE the flag is re-sampled by tsleep
@@ -358,8 +386,12 @@ static int chan_role_acquire(struct srvconn_chan *ch, bool writer,
                         ch, deadline_ns);
 
         poll_waiter_list_unregister(&pw);
-        if (ts == TSLEEP_TIMEDOUT || ts == TSLEEP_INTR) return ts;
-        // AWOKEN — loop and re-contend (another contender may have won).
+        if (ts == TSLEEP_TIMEDOUT) return CHAN_ROLE_TIMEDOUT;
+        if (ts == TSLEEP_INTR)     return CHAN_ROLE_INTR;
+        // AWOKEN — loop and re-contend (another contender may have won). An
+        // EL0 contender parked before the take finds it here: the holder's
+        // release wakes it, and the holder ends at the take (an EL0 holder)
+        // or after its current read (the kernel's reader).
     }
 }
 
@@ -397,10 +429,14 @@ static void chan_role_release(struct srvconn_chan *ch, bool writer) {
 }
 
 // chan_produce — append `n` bytes; wake a blocked consumer. Returns
-// bytes accepted (0..n), or -1 if this direction has latched EOF.
-static long chan_produce(struct srvconn_chan *ch, const u8 *buf, long n) {
+// bytes accepted (0..n), or -1 if this direction has latched EOF or, for an
+// EL0 client's write (`el0` the conn, else NULL), once the kernel 9P client
+// has taken the conn: read under the lock the write takes, so no EL0 byte
+// enters c2s after the take.
+static long chan_produce(struct srvconn_chan *ch, const u8 *buf, long n,
+                         const struct SrvConn *el0) {
     spin_lock(&ch->lock);
-    if (ch->eof) {
+    if (ch->eof || (el0 && srvconn_is_kernel_attached(el0))) {
         spin_unlock(&ch->lock);
         return -1;
     }
@@ -434,14 +470,20 @@ static long chan_consume_nonblock(struct srvconn_chan *ch, u8 *buf, long n) {
 // A poll result promises some room, not an entire reply. Native event-loop
 // servers need a try operation that never parks behind a client or a competing
 // blocking I/O role. The same primitive serves POSIX O_NONBLOCK endpoints.
-long srvconn_io_nonblock(struct SrvConn *cn, bool server, bool writing,
-                        void *buf, long n) {
+// `el0`: an EL0 op through devsrv. Its client arms (!server) end, the ring
+// untouched, once the kernel 9P client has taken the conn -- read under the
+// channel lock, so an op that passed devsrv's entry check before the take
+// cannot reach the ring after it. The kernel's own client calls
+// (p9_srvconn_progress_ops) pass false.
+static long io_nonblock(struct SrvConn *cn, bool server, bool writing,
+                        void *buf, long n, bool el0) {
     if (!cn || cn->magic != SRV_CONN_MAGIC || n < 0 || (!buf && n)) return -T_E_INVAL;
     if (!n) return 0;
     struct srvconn_chan *ch = server == writing ? &cn->s2c : &cn->c2s;
     spin_lock(&ch->lock);
     long rc;
-    if (writing && ch->eof) rc = -T_E_PIPE;
+    if (el0 && !server && srvconn_is_kernel_attached(cn)) rc = -1;
+    else if (writing && ch->eof) rc = -T_E_PIPE;
     else if (writing ? ch->writing : ch->reading) rc = -T_E_AGAIN;
     else if (writing) {
         rc = chan_ring_write(ch, (const u8 *)buf, n);
@@ -461,6 +503,16 @@ long srvconn_io_nonblock(struct SrvConn *cn, bool server, bool writing,
         if (server && writing && rc == n) __atomic_fetch_add(&cn->s2c_frames, 1u, __ATOMIC_RELAXED);
     }
     return rc;
+}
+
+long srvconn_io_nonblock(struct SrvConn *cn, bool server, bool writing,
+                        void *buf, long n) {
+    return io_nonblock(cn, server, writing, buf, n, false);
+}
+
+long srvconn_io_nonblock_user(struct SrvConn *cn, bool server, bool writing,
+                             void *buf, long n) {
+    return io_nonblock(cn, server, writing, buf, n, true);
 }
 
 // (chan_set_eof was retired: srvconn_teardown latches BOTH directions'
@@ -620,11 +672,23 @@ bool srvconn_remote(const struct SrvConn *cn) {
 void srvconn_set_kernel_attached(struct SrvConn *cn) {
     if (!cn || cn->magic != SRV_CONN_MAGIC)
         extinction("srvconn_set_kernel_attached: NULL or corrupted SrvConn");
-    // Atomic release pairs with srvconn_is_kernel_attached's acquire on
-    // the userspace-close path (handle_close on KOBJ_SRV). Once flipped,
-    // teardown is the kernel-side adapter's responsibility, not the
-    // userspace close.
+    // The take (vote M67). Atomic release pairs with srvconn_is_kernel_attached's
+    // acquire on the userspace-close path (handle_close on KOBJ_SRV); once
+    // flipped, teardown is the kernel-side adapter's responsibility, not the
+    // userspace close. Flipped holding both channel locks (c2s then s2c, the
+    // srvconn_poll order): every EL0 client op re-reads the flag under the lock
+    // of the ring it touches, so its bytes either went in before the take or
+    // never go. Then the EL0 client's parked ops are woken to end: a writer on a
+    // full c2s (c2s.wrendez), a reader on an empty s2c (s2c.rendez), and the
+    // client endpoint's pollers, who find it POLLNVAL now.
+    spin_lock(&cn->c2s.lock);
+    spin_lock(&cn->s2c.lock);
     __atomic_store_n(&cn->kernel_attached, true, __ATOMIC_RELEASE);
+    spin_unlock(&cn->s2c.lock);
+    spin_unlock(&cn->c2s.lock);
+    wakeup(&cn->c2s.wrendez);
+    wakeup(&cn->s2c.rendez);
+    poll_wake_deferred(&cn->poll_owed);
 }
 
 bool srvconn_is_kernel_attached(const struct SrvConn *cn) {
@@ -775,7 +839,7 @@ long srvconn_client_send(struct SrvConn *cn, const u8 *buf, long n) {
     if (!cn || cn->magic != SRV_CONN_MAGIC) return -1;
     if (!buf || n < 0) return -1;
     if (n == 0) return 0;
-    long put = chan_produce(&cn->c2s, buf, n);
+    long put = chan_produce(&cn->c2s, buf, n, NULL);
     if (put > 0) {
         // A non-empty c2s ring becomes POLLIN-ready for every poller
         // registered on the server endpoint. chan_produce already woke
@@ -836,7 +900,9 @@ bool srvconn_client_send_ready(struct SrvConn *cn, long need,
     return ready;
 }
 
-long srvconn_client_recv(struct SrvConn *cn, u8 *buf, long n) {
+// `el0`: an EL0 read through devsrv's CSRVCLIENT arm, which ends unread (-1)
+// once the kernel 9P client takes the conn: the bytes are that client's.
+static long client_recv(struct SrvConn *cn, u8 *buf, long n, bool el0) {
     if (!cn || cn->magic != SRV_CONN_MAGIC) return -1;
     if (!buf || n < 0) return -1;
     if (n == 0) return 0;
@@ -849,12 +915,18 @@ long srvconn_client_recv(struct SrvConn *cn, u8 *buf, long n) {
     // pre-fix it was refused -1). The role wait honors the same absolute
     // deadline as the data wait below (the WHOLE recv is deadline-bounded);
     // a death-interrupt unwinds it (#811). Released on every exit below.
-    int ra = chan_role_acquire(ch, /*writer=*/false, cn->client_deadline_ns);
-    if (ra != 0) return -1;
+    int ra = chan_role_acquire(ch, /*writer=*/false, cn->client_deadline_ns,
+                               el0 ? cn : NULL);
+    if (ra != CHAN_ROLE_HELD) return -1;
 
     long ret;
     for (;;) {
         spin_lock(&ch->lock);
+        if (el0 && srvconn_is_kernel_attached(cn)) {
+            spin_unlock(&ch->lock);
+            ret = -1;
+            break;
+        }
         if (ch->count > 0) {
             ret = chan_ring_read(ch, buf, n);
             spin_unlock(&ch->lock);
@@ -886,11 +958,12 @@ long srvconn_client_recv(struct SrvConn *cn, u8 *buf, long n) {
         // different function and the SQPOLL/send-path pumps pass caught_ok=false,
         // so they keep the plain death/stop-only tsleep.
         struct Thread *self = current_thread();
+        int (*cond)(void *) = el0 ? chan_cond_readable_el0 : chan_cond_readable;
+        void *carg = el0 ? (void *)cn : (void *)ch;
         int ts = (self && self->recv_caught_ok)
-                     ? tsleep_noteintr(&ch->rendez, chan_cond_readable, ch,
+                     ? tsleep_noteintr(&ch->rendez, cond, carg,
                                        cn->client_deadline_ns)
-                     : tsleep(&ch->rendez, chan_cond_readable, ch,
-                              cn->client_deadline_ns);
+                     : tsleep(&ch->rendez, cond, carg, cn->client_deadline_ns);
         if (ts == TSLEEP_TIMEDOUT) {
             ret = -1;                         // corvus hung past the deadline
             break;
@@ -917,6 +990,14 @@ long srvconn_client_recv(struct SrvConn *cn, u8 *buf, long n) {
 
     chan_role_release(ch, /*writer=*/false);
     return ret;
+}
+
+long srvconn_client_recv(struct SrvConn *cn, u8 *buf, long n) {
+    return client_recv(cn, buf, n, false);
+}
+
+long srvconn_client_recv_user(struct SrvConn *cn, u8 *buf, long n) {
+    return client_recv(cn, buf, n, true);
 }
 
 long srvconn_client_recv_now(struct SrvConn *cn, u8 *buf, long n) {
@@ -946,7 +1027,7 @@ long srvconn_server_send(struct SrvConn *cn, const u8 *buf, long n) {
     if (!cn || cn->magic != SRV_CONN_MAGIC) return -1;
     if (!buf || n < 0) return -1;
     if (n == 0) return 0;
-    long put = chan_produce(&cn->s2c, buf, n);
+    long put = chan_produce(&cn->s2c, buf, n, NULL);
     // s2c fill is the CLIENT endpoint's POLLIN edge (srvconn_poll).
     if (put > 0) poll_wake_deferred(&cn->poll_owed);
     return put;
@@ -991,8 +1072,8 @@ long srvconn_server_send_blocking(struct SrvConn *cn, const u8 *buf, long n) {
     // WHOLE multi-chunk delivery (frame-atomicity vs any other producer);
     // deadline 0 = indefinite (the kernel client is the guaranteed s2c
     // drainer); a death-interrupt unwinds (#811).
-    int ra = chan_role_acquire(ch, /*writer=*/true, 0u);
-    if (ra != 0) return -1;
+    int ra = chan_role_acquire(ch, /*writer=*/true, 0u, NULL);
+    if (ra != CHAN_ROLE_HELD) return -1;
 
     long done = 0;
     long ret;
@@ -1001,7 +1082,7 @@ long srvconn_server_send_blocking(struct SrvConn *cn, const u8 *buf, long n) {
         // client reader (s2c.rendez). put < (n-done) means the ring filled
         // (chan_ring_write writes min(avail, n), so a short write exhausted
         // avail). put == 0 with bytes left likewise means a full ring.
-        long put = chan_produce(ch, buf + done, n - done);
+        long put = chan_produce(ch, buf + done, n - done, NULL);
         if (put < 0) {                        // eof latched (teardown)
             ret = (done > 0) ? done : -1;
             break;
@@ -1079,15 +1160,18 @@ long srvconn_client_send_blocking(struct SrvConn *cn, const u8 *buf, long n) {
 
     // #354 role-park: one blocking producer at a time; the whole buffer
     // enters c2s contiguously (call atomicity vs peer-thread writers on a
-    // shared pouch socket fd). Deadline 0 = indefinite; death unwinds.
-    int ra = chan_role_acquire(ch, /*writer=*/true, 0u);
-    if (ra != 0) return -1;
+    // shared pouch socket fd). Deadline 0 = indefinite; death unwinds. An
+    // EL0 write (this is devsrv's only) takes no role on a conn the kernel 9P
+    // client has taken, and ends at the take: what went in before it is the
+    // EL0 client's own prefix; nothing goes in after (vote M67).
+    int ra = chan_role_acquire(ch, /*writer=*/true, 0u, cn);
+    if (ra != CHAN_ROLE_HELD) return -1;
 
     long done = 0;
     long ret;
     for (;;) {
-        long put = chan_produce(ch, buf + done, n - done);
-        if (put < 0) {                        // eof latched (teardown)
+        long put = chan_produce(ch, buf + done, n - done, cn);
+        if (put < 0) {                        // eof latched (teardown), or the take
             ret = (done > 0) ? done : -1;
             break;
         }
@@ -1105,9 +1189,9 @@ long srvconn_client_send_blocking(struct SrvConn *cn, const u8 *buf, long n) {
         if (done >= n) { ret = done; break; } // whole buffer delivered
 
         // Ring full -> park until the server drains c2s (wakes wrendez)
-        // or teardown latches eof. Same register-then-observe as the s2c
-        // twin (specs/tsleep.tla).
-        int ts = tsleep_noteintr(&ch->wrendez, chan_cond_writable, ch, 0u);
+        // or teardown latches eof, or the kernel 9P client takes the conn.
+        // Same register-then-observe as the s2c twin (specs/tsleep.tla).
+        int ts = tsleep_noteintr(&ch->wrendez, chan_cond_writable_el0, cn, 0u);
         if (ts == TSLEEP_NOTEINTR) {          // ARCH 8.8.3
             ret = (done > 0) ? done : -(long)T_E_INTR;
             break;
@@ -1171,8 +1255,8 @@ long srvconn_server_recv_blocking(struct SrvConn *cn, u8 *buf, long n) {
     // exposed concurrent-reader case -- peer server Threads may read one
     // accepted fd concurrently, POSIX-legally). Pre-#354 the 2nd reader
     // was refused (-1). Deadline 0 = indefinite; death unwinds (#811).
-    int ra = chan_role_acquire(ch, /*writer=*/false, 0u);
-    if (ra != 0) return -1;
+    int ra = chan_role_acquire(ch, /*writer=*/false, 0u, NULL);
+    if (ra != CHAN_ROLE_HELD) return -1;
 
     long ret;
     for (;;) {

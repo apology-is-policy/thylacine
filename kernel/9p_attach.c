@@ -382,6 +382,8 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     // R1 F4 (SYS_ATTACH_9P_SRV) discipline: set kernel_attached as early as the
     // adapter commits, so a userspace close of the conn-endpoint handle skips
     // srvconn_teardown (the rings are load-bearing for this kernel 9P client).
+    // The take also ends EL0 I/O in flight on the client end before the
+    // Tversion goes out (vote M67): no EL0 byte follows it into c2s.
     srvconn_set_kernel_attached(cn);
     // R1 F1 discipline: bound the Tversion + Tattach handshake on the wall clock
     // (a hung server times out rather than wedging the caller indefinitely).

@@ -885,7 +885,7 @@ static int client_wait(struct p9_client *c, struct p9_rpc *rpc) {
 
 // #349 send-flow-control park condition. The parked sender retries its send on
 // ANY reader progress (send_progress bumped past the snapshot), session death,
-// or -- a frame's sender only -- a walk of the transport's readiness list, which
+// or -- a frame's sender only -- a walk of the transport's room list, which
 // every drain of the client->server direction makes: a server that reads
 // requests and holds their replies frees room that no reply announces (Plan 9's
 // mountio sleeps in the channel's write; Linux's trans_fd writes on POLLOUT).
@@ -914,7 +914,8 @@ static int send_wait_cond(void *arg) {
 // a second hook on the same Rendez, filed with its sample, so room freed after
 // the failed send wakes the sender, and room there already skips the park. On
 // srvconn the skipped park's retry, in the same c->lock hold, fits: only this
-// client writes c2s (devsrv refuses EL0 I/O on a kernel-attached conn). A
+// client writes c2s (devsrv refuses EL0 I/O on a kernel-attached conn, and the
+// attach ended any EL0 write already in flight). A
 // pipe-backed mount's EL0 attacher keeps its own descriptor for the tx write
 // end and may write between the sample and the retry; that costs only its own
 // mount a retry, whose stream such a write already breaks. A woken sender's
@@ -1009,7 +1010,7 @@ static int client_room_or_reply_locked(struct p9_client *c, size_t room) {
 // If no reader is active it takes the role and waits for a reply's bytes (then
 // pumps one s2c frame, the reader-election body) or room for its frame (then
 // retries unread); else it parks until a reader makes progress or the frame
-// fits (register-then-observe on send_progress and on the transport's readiness
+// fits (register-then-observe on send_progress and on the transport's room
 // list). A reply is NOT what frees c2s: the server's read of the request is, and
 // a server may read requests and hold their replies (a relay to a stopped peer;
 // a server answering one request only once another arrives), so a sender that

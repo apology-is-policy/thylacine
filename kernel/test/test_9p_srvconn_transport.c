@@ -1854,6 +1854,47 @@ void test_spoor_transport_backpressured_send_wakes_on_room_observe_pump(void) {
     bp_observe_leg(true, false);
 }
 
+// A death while the self-pump sleeps, with no drain and no reply. The pump's
+// hooks are a reply hook on the rx ring's wait list and a room hook on the tx
+// ring's room list; p9_client_mark_devgone hangs the tx up, and the hangup's
+// walk of the room list is the only wake that reaches the pump. It must return,
+// its write failed, c2s as it was.
+void test_spoor_transport_backpressured_self_pump_ends_at_a_death(void) {
+    struct bp_rig r;
+    bp_setup(&r, true);
+    bool premise = bp_premise(&r);
+    bool submitted = premise;
+    for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
+    bool no_reader = submitted && bp_c2s_full(&r) && !g_sc_client.reader_active;
+    bool spawned = no_reader && bp_spawn(&r);
+    if (spawned)
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && g_sc_client.reader_active &&
+                              g_sc_client.send_waiters == 0u);
+    bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
+                   g_sc_client.reader_active && g_sc_client.send_waiters == 0u &&
+                   g_bp_returned == 0u;
+    u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;
+    u32 used = pumping ? bp_c2s_used(&r) : 0u;
+    bool ended = false;
+    int rc = 0;
+    u32 used_after = ~0u;
+    if (pumping) {
+        p9_client_mark_devgone(&g_sc_client);
+        TEST_YIELD_UNTIL_SOFT(g_bp_returned >= 1u);
+        ended = g_bp_returned == 1u;
+        rc = g_bp_rc[0];
+        used_after = bp_c2s_used(&r);
+    }
+    bp_teardown(&r);
+    TEST_ASSERT(premise, "premise: an OPEN client whose c2s holds >= 2 Twrites and a Tfsync more");
+    TEST_ASSERT(no_reader, "premise: c2s full of async Twrites, and no reader elected");
+    TEST_ASSERT(pumping, "premise: the sync writer asleep holding the reader role it took");
+    TEST_EXPECT_EQ((u64)room_hooks, 1ull, "premise: the self-pump's room hook waits on the room list");
+    TEST_ASSERT(ended, "the session's death ended the self-pump, with no drain and no reply");
+    TEST_ASSERT(rc < 0, "its write failed");
+    TEST_EXPECT_EQ(used_after, used, "c2s as it was: nothing drained, nothing more sent");
+}
+
 // A pipe server that stops reading -- closes its read end of c2s, holding s2c
 // -- frees no room and sends no reply, but the next write fails at once
 // (read_eof): the close walks the room list, so the parked sender retries,

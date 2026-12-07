@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-poll, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
 locks: [lock-poll-list, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
-updated: 2026-11-10
+updated: 2026-12-07
 ---
 ## Purpose
 
@@ -236,7 +236,10 @@ connection — each frees its embedded list only at the Spoor's last
 clunk). The **listener** snapshot now takes a covering registry ref through
 `handle_acquire_obj`, released by `handle_put` after the unregister sweep
 ([[seam-poll-srv-registry-retain]]). Namespace removal and peer handle-close
-therefore cannot free its embedded poll list mid-wait. The mortal registry
+therefore cannot free its embedded poll list mid-wait. A room list (the
+SrvConn's, a pipe ring's) takes no sys_poll hook: only the kernel 9P client's
+back-pressured senders file there, and the object rests on the transport's
+reference until `p9_client_close`. The mortal registry
 fixture in `devsrv.registry_lifecycle` covers this precise order. A REMOTE
 fd's ref is retained too
 (`snap->remote`): its snapshot is resent and released through the Spoor,
@@ -335,7 +338,8 @@ lock, nothing if the record is chained already or no hook is listed, else
 `tryget` (a REF owner already in its free has no poller: walk at once) and chain.
 The release that leaves the thread in none drains, holding nothing: per record,
 in ONE hold of the list lock, unchain, clear the field and list the bookmark;
-walk; then `put`. REF owners: the srvconn's three lists, the pipe ring's (CAS
+walk; then `put`. REF owners: the srvconn's four lists (both role lists, `poll_list`,
+`room_list`), the pipe ring's two (`poll_list`, `room_list`) (CAS
 inc-not-zero; the drainer's last put may free the owner, as
 `p9_client_close`'s transport close needs). WAIT owners: the client's send and
 role lists, a Loom's CQ list, the test loopback/mq -- each free calls

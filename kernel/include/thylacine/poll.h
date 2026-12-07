@@ -141,6 +141,12 @@
 //   retaining it until AFTER the sweep prevents their destruction even when
 //   a peer closes the listener and the last namespace root concurrently.
 //
+//   A room list (`cn->room_list` in a SrvConn, `r->room_list` in a pipe
+//   ring) takes only the kernel 9P client's room hooks (send_ready), never
+//   a sys_poll waiter's. Each is a back-pressured sender's stack hook, and
+//   its object rests on the transport's own reference (the SrvConn, or the
+//   tx pipe end's Spoor), held until p9_client_close.
+//
 // THE Dev.poll vtable op (declared in <thylacine/dev.h>)
 //
 //   short (*poll)(struct Spoor *c, short events, struct poll_waiter *pw);

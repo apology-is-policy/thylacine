@@ -98,6 +98,8 @@ u64 pipe_total_freed(void);
 u32 pipe_poll_hooks_for_test(struct Spoor *end);
 // Tests only: the hooks on the ring's room list (pipe_frame_fits).
 u32 pipe_room_hooks_for_test(struct Spoor *end);
+// Tests only: the ring's references (one per open end, one per owed walk).
+int pipe_ring_refs_for_test(struct Spoor *end);
 // Tests only: the bytes the ring holds, under its lock.
 u32 pipe_bytes_for_test(struct Spoor *end);
 #endif

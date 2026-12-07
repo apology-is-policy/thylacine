@@ -1442,6 +1442,8 @@ static long devsrv_read(struct Spoor *c, void *buf, long n, s64 off) {
         // client and corrupt the session. This is the same hazard the KOBJ_SRV
         // r/w arms close (syscall.c R1 F3); the endpoint moved KObj_Srv ->
         // KOBJ_SPOOR (CSRVCLIENT) in stalk-3b-β-C1, so the I/O guard must too.
+        // A read already past this check when the attach takes the conn ends
+        // there, unread: the srvconn calls re-check under the ring lock (M67).
         if (srvconn_is_kernel_attached(cn)) return -1;
         // CLIENT endpoint (a byte-mode connect's Spoor, stalk-3b-β): read the
         // server's replies off s2c. POSIX blocking-read semantics (deadline 0 =
@@ -1450,14 +1452,14 @@ static long devsrv_read(struct Spoor *c, void *buf, long n, s64 off) {
         // conn Spoor, so the kernel 9P client drives s2c via srvconn_client_recv
         // directly. The CSRVCLIENT direction is the mirror of the server arm.
         if (spoor_flag_get(c) & CNONBLOCK)
-            return srvconn_io_nonblock(cn, false, false, buf, n);
+            return srvconn_io_nonblock_user(cn, false, false, buf, n);
         // ARCH 8.8.3: this is a call's own wait, not the kernel 9P client's frame
         // pump, so a caught note may end it. The recv answers -1 for that as it
         // does for a death, for the 9P classifier that reads its own mark. This one
         // reads the call's: it is set only by the unwind this wait just took.
         struct Thread *self = current_thread();
         self->recv_caught_ok = true;
-        long got = srvconn_client_recv(cn, (u8 *)buf, n);
+        long got = srvconn_client_recv_user(cn, (u8 *)buf, n);
         self->recv_caught_ok = false;
         if (got < 0 && self->note_call_unwound) return -(long)T_E_INTR;
         return got;
@@ -1467,7 +1469,7 @@ static long devsrv_read(struct Spoor *c, void *buf, long n, s64 off) {
     // srvconn_set_byte_mode so a multi-thread Proc reading this endpoint sees
     // the mode that was propagated at SrvConn mint.
     if (spoor_flag_get(c) & CNONBLOCK)
-        return srvconn_io_nonblock(cn, true, false, buf, n);
+        return srvconn_io_nonblock_user(cn, true, false, buf, n);
     bool bm = __atomic_load_n(&cn->byte_mode, __ATOMIC_ACQUIRE);
     if (bm) {
         return srvconn_server_recv_blocking(cn, (u8 *)buf, n);
@@ -1491,7 +1493,9 @@ static long devsrv_write(struct Spoor *c, const void *buf, long n, s64 off) {
     if (c->flag & CSRVCLIENT) {
         // stalk-3b-E F1: refuse direct I/O on a kernel-attached conn endpoint
         // (see devsrv_read) -- a userspace write would interleave bytes into the
-        // c2s ring out-of-band with the kernel 9P client's request stream.
+        // c2s ring out-of-band with the kernel 9P client's request stream. A
+        // write already past this check when the attach takes the conn ends
+        // there: the srvconn calls re-check under the ring lock (vote M67).
         if (srvconn_is_kernel_attached(cn)) return -1;
         // CLIENT endpoint: write toward the server via c2s. BLOCKING (CF-3 B,
         // the third producer of the #348/#349 family): a POSIX byte client
@@ -1501,7 +1505,7 @@ static long devsrv_write(struct Spoor *c, const void *buf, long n, s64 off) {
         // server drains c2s or teardown; role-parked vs a concurrent
         // peer-thread writer (#354).
         if (spoor_flag_get(c) & CNONBLOCK)
-            return srvconn_io_nonblock(cn, false, true, (void *)buf, n);
+            return srvconn_io_nonblock_user(cn, false, true, (void *)buf, n);
         return srvconn_client_send_blocking(cn, (const u8 *)buf, n);
     }
     // SERVER endpoint: write replies toward the client via s2c. BLOCKING
@@ -1514,7 +1518,7 @@ static long devsrv_write(struct Spoor *c, const void *buf, long n, s64 off) {
     // refused -1, sound only while stratumd's own write_mu serialized its
     // CF-2 worker threads' replies; the kernel no longer leans on that).
     if (spoor_flag_get(c) & CNONBLOCK)
-        return srvconn_io_nonblock(cn, true, true, (void *)buf, n);
+        return srvconn_io_nonblock_user(cn, true, true, (void *)buf, n);
     return srvconn_server_send_blocking(cn, (const u8 *)buf, n);
 }
 

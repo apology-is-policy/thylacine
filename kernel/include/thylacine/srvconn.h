@@ -443,17 +443,23 @@ bool srvconn_cape(const struct SrvConn *cn);
 void srvconn_set_remote(struct SrvConn *cn);
 bool srvconn_remote(const struct SrvConn *cn);
 
-// srvconn_set_kernel_attached — one-way setter for cn->kernel_attached.
-// P6-pouch-stratumd-boot 16c. Called from sys_attach_9p_srv_handler
-// AFTER all failure paths have cleared and BEFORE the syscall returns
-// the attach_fd to userspace. Atomic store-release pairs with the
-// handle_close path's atomic load-acquire.
+// srvconn_set_kernel_attached — the kernel 9P client takes the conn: the
+// one-way flip of cn->kernel_attached. Called by srvconn_attach_dev9p_root
+// as soon as its transport adapter commits, before the handshake. Atomic
+// store-release pairs with the handle_close path's atomic load-acquire.
 //
 // Once set, handle_close on the KOBJ_SRV handle SKIPS srvconn_teardown
 // (so the c2s/s2c rings stay live for the kernel 9P client). The
 // connection is torn down by the adapter's close hook running at
 // p9_attached_destroy time -- triggered when the LAST KOBJ_SPOOR handle
 // referencing the attach session is closed.
+//
+// The take also ends the EL0 client's I/O (vote M67): the flag flips under
+// both channel locks, every EL0 client op re-reads it under the lock of the
+// ring it touches, and the take wakes the parked ones (a blocking write on a
+// full c2s returns what it wrote before the take, a blocking read returns -1
+// unread, a poller finds POLLNVAL). No EL0 byte enters c2s, and none leaves
+// s2c, after the take.
 void srvconn_set_kernel_attached(struct SrvConn *cn);
 
 // srvconn_is_kernel_attached — atomic load-acquire read of the flag.
@@ -560,6 +566,11 @@ bool srvconn_client_send_ready(struct SrvConn *cn, long need,
 //   -1  — the deadline passed, a #811 death-interrupt, or args are bad.
 long srvconn_client_recv(struct SrvConn *cn, u8 *buf, long n);
 
+// srvconn_client_recv for an EL0 reader (devsrv's CSRVCLIENT arm): the same,
+// and -1, s2c unread, once the kernel 9P client has taken the conn, including
+// a read parked across the take (srvconn_set_kernel_attached).
+long srvconn_client_recv_user(struct SrvConn *cn, u8 *buf, long n);
+
 // srvconn_client_recv without its parks: what s2c holds now, 0 at its EOF, or
 // -T_E_AGAIN when it is empty or another reader holds the role.
 long srvconn_client_recv_now(struct SrvConn *cn, u8 *buf, long n);
@@ -578,7 +589,9 @@ long srvconn_client_recv_now(struct SrvConn *cn, u8 *buf, long n);
 // vs a concurrent blocking producer (#354): the whole buffer enters c2s
 // contiguously. Both-directions-full with a peer that never reads is
 // the classic full-duplex application deadlock POSIX AF_UNIX has too —
-// death/teardown still unwinds it.
+// death/teardown still unwinds it. EL0's only (devsrv's CSRVCLIENT arm): it
+// takes no role on a conn the kernel 9P client has taken, and a write parked
+// across the take returns what it wrote before it (-1 if nothing).
 long srvconn_client_send_blocking(struct SrvConn *cn, const u8 *buf, long n);
 
 // srvconn_server_send — corvus writes `n` bytes toward the kernel
@@ -588,6 +601,10 @@ long srvconn_client_send_blocking(struct SrvConn *cn, const u8 *buf, long n);
 // short progress when space/data is limited, read EOF=0 and write EOF=EPIPE.
 long srvconn_io_nonblock(struct SrvConn *cn, bool server, bool writing,
                         void *buf, long n);
+// The same for an EL0 op (devsrv): its client arms answer -1, the ring
+// untouched, once the kernel 9P client has taken the conn.
+long srvconn_io_nonblock_user(struct SrvConn *cn, bool server, bool writing,
+                             void *buf, long n);
 #ifdef KERNEL_TESTS
 long srvconn_server_send(struct SrvConn *cn, const u8 *buf, long n);
 #endif // KERNEL_TESTS
