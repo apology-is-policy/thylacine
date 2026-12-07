@@ -23,6 +23,34 @@ needed the operator.
 
 ---
 
+## 2026-12-07 (corona, 09:10Z-10:50Z): round 24 finds the close dirty; the round 24 close built, its own draft caught twice
+
+**Round 24** (Opus 5.5 xhigh reviewing Opus 5.5; W/mfl-audit-r24.txt) found 0 P0/P1/P2 and 6 P3 on the round 23 close, every
+verdict reproduced (s33/k33/r24rep.sh): a **mask the close opened** (S29-48: cast_place()'s PE8 clause dropped fin29's True where
+the group is itself a cast after a macro call, `y = AS(u32) (u32) WITH(..)`), **false reds it opened** (S29-51: a call through a
+declared function's returned pointer, `pick(0)(p, y)[0]`), two survivors argued equivalent that new shapes kill (e7 on valid C --
+a header fragment is no translation unit; m7 by a formed call -- the third time a probe's 0 divergences covered only the shapes
+it ran), an older formed-call start gap, abstract-declarator casts, comma values in header macros and a precise fix for S29-46.
+The self-audit beside it found S29-47 (object_word() file-wide: another function's parameter named like a typedef hid a cast).
+Triage: W/mfl-triage-r24.txt; OPEN-BUGS S29-47..54.
+
+**The close** (fin31 = fin30 + r19-live/wit26/patch24a-g, md5 ae888863): a cast by its place after an expansion (protoP);
+bindings()/bound_object(), what a word names by the declaration visible where it stands (D's scopes), for may_cast() and for
+formed calls; a formed call's start (protoS); MAY_CAST reads restrict and one abstract declarator; comma_cut() shared by
+yielded() and yield_base(); a variadic tail in a group as LAST_ARG (-1) in the yield tables, every reader bounds-guarded (the
+I3C false positive and the PV gap flip exact); and S29-55, found building it (OPEN-BUGS 10:35:27Z): a header macro's bare comma
+body yields where its first or last operand does. 36 rows (gen26), 3 F twins; self-test 1908 cases, 364 through clang, 0 failed.
+
+**Wrong turns caught before landing.** (1) Asking bound_object() inside call_former() for every text made check() read this
+file's declarations while it built OPENERS, VARIADIC and WHOLE_PARAMS -- from the previous file's STMT_MACROS, TYPEDEF_NAMES
+and STRUCT_HEADS; the self-test's refresh_order() failed 18 lines. Fixed by a bound predicate only formed_call() passes. (2) The
+directive skip in bindings() tested raw directive lines, but access_node()'s text is a view keeping #define bodies, so
+`#define MKF u32 *pick(u32 *, u32 *);` bound a macro the text cannot see and hid `ID(pick)(p, y)[0]` (sa24c FCx: fin30 red,
+draft clean, a mask) -- fixed with plain_view(). Both came from building rows for mutant arms no reviewer shape pinned.
+
+**State at 10:50Z:** kill check (s33/k33/kc31.sh: muts_r34, 38 mutants, then e7 and m7) running; rg31, run31, docs, commit and
+the round 25 brief (owed: the close is dirty) after it. Record: W/mfl-kill-r24.txt.
+
 ## 2026-12-03/07 (corona, 19:35Z-09:08Z): the last survivor, the capped divrun, the round 23 close lands
 
 The close's checker was final (fin30, 7ecac656) and its evidence run clean; one battery survivor had no disposition. **r23:m11**
