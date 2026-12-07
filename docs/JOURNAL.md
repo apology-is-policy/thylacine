@@ -1175,6 +1175,35 @@ by its sabotage. Gates so far: Debug 96/96 and macOS ASan 96/96 on
 89d85d92; 23 touched binaries green on 5fa839cf. Next: votes 177 and 178,
 then round 2.
 
+### 14:43Z: vote 177 built; vote 178's premise was false (votes 179-180)
+
+Vote 177 (b03b7846): no production write walks the pool. Writing the
+nonce argument showed the scan had never been the nonce's guard. It ran in
+the index insert, after sync_write_encrypt_store had sealed and stored the
+bytes, so it could only find a double allocation once the nonce was spent,
+and it never read snapshot trees. Uniqueness of (paddrs[0], gen) is the
+allocator's: allocated and PENDING blocks are never reserved, and a freed
+block returns only at a later gen. In TESTING builds the scan stays as an
+oracle that passes over a tree that does not read. The witness closes b's
+engine after a whole mount and arms an EIO over its root; dataset 1's
+write, reflink and commits go on. It turned red under each oracle's
+sabotage on its own. The benchmark was noisy, since each sample includes a
+commit's fsync: production 116-426 us/write at every pool size, with no
+trend; with the scan, 842-1266 us/write at 16384 extents. Building it with
+the test hooks off also showed that bench_dedup and two siblings never
+built that way: they are now gated. The (ch) fix got its witness through a
+one-shot swap-failure hook (19c85e19); armed at admission, the oracle
+aborts with the (ch) message.
+
+Scoping vote 178 found no dataset destroy for ANY dataset. The only
+destroy is the index's own, used by create rollback, and comments in
+sync.c and synfs.c name an fs destroy that was never written ((cl)). The
+vote had assumed destroy existed and refused only a damaged dataset. Asked
+again: 179 = land (ca) with the leak documented, and destroy is the very
+next chunk; 180 = destroy refuses the root, children and snapshots, and
+frees what reads of a damaged tree. Also enqueued (cm): scrub's
+paddr lookup has no damage pass. Holotype round 2 is running on 8caa5c9c.
+
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
 **(bd), found while the gate waited.** `ci/aq-5`'s macos-15 Manager job
