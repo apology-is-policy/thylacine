@@ -1234,6 +1234,64 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 19:06Z onward: the three failures, (cr) found on main, round 1
+
+The three failures from the last subsection had three different
+answers.
+- The read: `fs_read` falls back to a legacy direct-extent read when
+  no inode answers. The extent layer reads an absent dataset as a hole
+  (`ex_lookup_at_concurrent_impl`: "dataset absent -> hole"), so a
+  destroyed dataset's open file read zeros with OK. The fallback now
+  checks the dataset first. Fixed in the fs, not the extent layer,
+  whose hole reading other callers rely on.
+- The reconcile count was a wrong witness, not a bug. A probe gave
+  the twin 9 pending frees and the destroy 25 at unmount, and the next
+  mount sweeps exactly the pending set. Two more commits brought both
+  to 16. The allocator at remount held 74 nodes in the twin and 57
+  after the destroy: 17, the destroyed tree's size. The test now checks
+  each destroyed node is free after the next commit.
+- The clone was a real bug, and it is on main. A standalone probe in a
+  worktree at `34ba2939` failed the same way with one inode file and no
+  300 files, so neither the file count nor vote 182's walk (toggled
+  off: same) was the cause. `in_validate_value` refused any inode
+  record whose `si_dataset_id` was not the reader's. A clone's tree
+  holds its origin's records, so every inherited inode of every clone
+  answered ECORRUPT. The clone tests only ever wrote dataset 1 through
+  the no-inode legacy path. The fix keeps each clone's origin dataset
+  in its slot, in RAM, set at create and resolved at open. The
+  snapshot lookups at open run with the dataset lock dropped, because
+  the snapshot index orders before it. Three sabotages each turn the
+  new test red.
+
+One test premise was false and caught by running it: a durable tree
+holds no buffered message today, because every writing commit drains
+the buffers (`btree_engine.h`). The salvage scan's window emission
+matters only for an older pool's tree. The test now writes one through
+`stm_btree_engine_set_partial_flush_for_test`.
+
+Tests for vote 182 (both ways), the ctl verb and the locked destroy
+followed. Each of 17 sabotages turned a test red. `clone_refs` and
+`dataset` re-ran with expected results. Commits `5dc214e8` and
+`a26d6e1c`. The Debug suite at `5dc214e8` passed 96/97; the one
+failure was an expectation that vote 182 changed, fixed in `a26d6e1c`.
+Found on the way and enqueued: (cs), `stm_dataset_promote` clears a
+clone's origin while its tree still shares the snapshot's nodes (no fs
+caller today).
+
+Round 1 (Opus reviewing Opus, xhigh): 0 P0, 1 P1, 2 P2, 6 P3.
+- F1 (P1, reproduced): destroy retires the live engine under the
+  dataset lock only, and a live send's collect walks that engine under
+  the extent lock with no EBR pin. A comment in `dataset.c` had proved
+  that no such walk could be in a destroyed engine; that held only
+  while nothing destroyed a dataset that had been in use.
+- F2: freeing an unread node's block assumes the block is still this
+  tree's. An authentication failure is the symptom of it not being.
+- F3 (reproduced): one transient EIO on a healthy dataset made the
+  destroy succeed and leak its data blocks for good.
+The dispositions are in memory `audit_stratum_cl_closed_list.md`;
+none is built yet. The lesson of F1 is the line in the closed list: a
+proof that names "no production caller" expires when one is written.
+
 ### 18:09Z onward: votes 182-185, dataset destroy built, three test failures open
 
 The destroy chunk ((cj)+(cl), votes 178-180) started from the code.
