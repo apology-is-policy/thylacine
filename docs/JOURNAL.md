@@ -1091,6 +1091,41 @@ their own binary (test_fs_admission_wall: 53 s Debug, 91 s ASan, cap
 300 s as the snapshot binaries). Stratum cb 02176682; round 1 re-run on
 the four commits.
 
+Round 1 closed clean (0 P0, 0 P1, 0 P2, 9 P3; Stratum b8e3d011). Two of
+the P3s became TESTING checks: the INV-2 oracle stands down for the epoch
+a dataset unread since mount first reads, and a rollback's price must
+equal what the next epoch reads (priced one node high it aborts: 157 vs
+156). One became a vote, (ce): the rollback's admission does not credit
+the frees its reclaim gives back. macOS ASan full suite 95/95.
+
+**(cf): reading main's CI for the comparison found a red nobody had
+tracked.** test_bdev's eight-thread hammer answered STM_EIO under Linux
+gcc ASan on main a4dddc0f; the run before had passed it, and macOS cannot
+run it (no io_uring). kora did not answer, so the Pi: its kernel cannot
+host ASan's allocator (a CHECK at startup, the first 60 "failures" were
+that, measuring nothing), so sanitizers off, 1 failure in 200. A probe at
+drain_cqes's error sites: every failure a write completion of -ECANCELED
+on a resubmitted rest. The reading -- an io_uring request belongs to the
+thread that put it in, cancelled when that thread exits, and the reaper
+puts in other threads' rests -- was a hypothesis until a barrier holding
+every thread to the end made it 0 in 600 against 8 in 600 without, the
+same binary. The fix puts such an entry back in. Round 1 (re-deriving from
+the v6.18 source) found the sibling I had missed: a buffered read waiting
+for a page has its retry run as the gone thread and fails -EFAULT; a cold
+read whose thread exits at once meets it 16 of 16 times on the Pi's SD
+card. It also showed my knob cancelled the wrong entries and let a
+"cancel counts as done" mutant pass, and round 2 that a persistent
+-EAGAIN still reached the caller as a lock conflict at the cap. One of my
+own witnesses passed against its mutant (the reset-on-progress test, while
+the knob counted with the very counter under test); it counts alone now.
+A device-lifetime submitter thread is (cg), vote 175.
+
+Landed as two squash commits built on the branch tips' trees, Stratum
+main a40faefe ((cb)+(cd) 9e6ca6d8, (cf) a40faefe). CI on the final tree
+(ci/cf 47804643085): 26 jobs green, every ASan job and in-process among
+them; the reds are main's T1.1 TSan pair by name and by function family,
+test_bdev green. Still open: votes 174 (ce), 175 (cg) and (ca); (br).
+
 ---
 ## 2026-12-01 11:28Z to 2026-12-02 08:20Z: Stratum votes 165 and 166, device identity and the dead open, landed (`5556fd9`)
 
