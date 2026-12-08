@@ -2811,6 +2811,8 @@ struct test_case g_tests[] = {
                                        test_9p_client_full_fid_async_walk_refusals, false, NULL },
     { "9p_client.full_fid_walkgetattr_reads_owed_clunk",
                                        test_9p_client_full_fid_walkgetattr_reads_owed_clunk, false, NULL },
+    { "9p_client.release_sweeps_the_walker",
+                                       test_9p_client_release_sweeps_the_walker, false, NULL },
     { "9p_client.full_fid_staged_slot_parks",
                                        test_9p_client_full_fid_staged_slot_parks, false, NULL },
     { "9p_client.full_fid_push_wakes_staged_walk",

@@ -1943,6 +1943,7 @@ void test_9p_client_full_fid_walk_reads_owed_clunks(void);
 void test_9p_client_full_fid_table_is_enfile(void);
 void test_9p_client_full_fid_async_walk_refusals(void);
 void test_9p_client_full_fid_walkgetattr_reads_owed_clunk(void);
+void test_9p_client_release_sweeps_the_walker(void);
 void test_9p_client_full_fid_staged_slot_parks(void);
 void test_9p_client_full_fid_push_wakes_staged_walk(void);
 void test_9p_client_full_fid_push_precedes_stop(void);

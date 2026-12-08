@@ -119,6 +119,8 @@ static const char *const pc_malformed_verdict[]={
     "malformed or premature reply aborts once: a size past the negotiated frame bound",
     "malformed or premature reply aborts once: a tag past the table",
 };
+_Static_assert(sizeof(pc_malformed_verdict) / sizeof(pc_malformed_verdict[0]) == 5,
+               "the legs below key on kinds 0-4: a verdict added or dropped changes a leg too");
 static const char *pc_cancel_and_malformed(void) {
     for(unsigned at=0;at<23;at++) {
         const char *err=pc_ready();if(err)return err;pc.pipe.chunk=1;

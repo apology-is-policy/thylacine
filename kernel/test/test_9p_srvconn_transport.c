@@ -56,6 +56,7 @@
 #include <thylacine/types.h>
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/timer.h"
+#include "../../mm/slub.h"             // kzalloc (the back-pressure buffers)
 
 // =============================================================================
 // Helpers (mirror test_srv_client.c's pattern).
@@ -1296,8 +1297,11 @@ _Static_assert(__builtin_offsetof(struct bp_async, rpc) == 0,
                "rpc must be first for the on_complete container cast");
 
 static struct Proc    *g_bp_proc;
-static u8              g_bp_data[SRVCONN_MSIZE];
-static u8              g_bp_req[SRVCONN_MSIZE];
+// SRVCONN_MSIZE bytes each, on the heap, allocated once and never freed: every static
+// counts against the image's 8 MiB window (the UBSan build sits near it), and a writer
+// thread that outlives a failed test still reads g_bp_data, so test_scratch will not do.
+static u8             *g_bp_data;
+static u8             *g_bp_req;
 static u32             g_bp_count;               // each Twrite's payload
 static volatile u32    g_bp_returned;
 static volatile int    g_bp_rc[BP_MAX];
@@ -1466,7 +1470,7 @@ static bool bp_submit_write(struct bp_rig *r) {
 
 // A whole Twrite taken off c2s, its prefix kept to answer later.
 static bool bp_take_held(struct bp_rig *r) {
-    int len = bp_take_request(r, g_bp_req, sizeof(g_bp_req));
+    int len = bp_take_request(r, g_bp_req, SRVCONN_MSIZE);
     if (len <= 0 || g_bp_req[4] != P9_TWRITE) return false;
     if ((u32)len != r->frame) return false;
     if (g_bp_nheld >= BP_MAX) return false;
@@ -1503,6 +1507,12 @@ static bool bp_pipe_open(struct bp_rig *r) {
                                aname, sizeof(aname), 0) == 0;
 }
 
+static bool bp_buffers(void) {
+    if (!g_bp_data) g_bp_data = kzalloc(SRVCONN_MSIZE, 0);
+    if (!g_bp_req)  g_bp_req  = kzalloc(SRVCONN_MSIZE, 0);
+    return g_bp_data && g_bp_req;
+}
+
 // An OPEN client over the backend, the handshake drained. The Twrites are
 // sized so c2s holds `fit` of them -- one more than whole-msize frames would --
 // and leaves under BP_GAP + a Twrite free.
@@ -1519,6 +1529,7 @@ static void bp_setup(struct bp_rig *r, bool pipe) {
         g_bp_rc[i] = 0x7fffffff; g_bp_exited[i] = false; g_bp_tids[i] = -1;
     }
     for (size_t i = 0; i < sizeof(g_bp_async); i++) ((u8 *)g_bp_async)[i] = 0;
+    if (!bp_buffers()) return;   // r->open stays false: every caller's premise fails
     for (u32 i = 0; i < SRVCONN_MSIZE; i++) g_bp_data[i] = (u8)('a' + i % 26u);
     if (pipe) {
         r->open = bp_pipe_open(r);
@@ -1567,7 +1578,7 @@ static void bp_teardown(struct bp_rig *r) {
             if (g_bp_returned == r->nthreads && async_done) break;
             if (timer_now_ns() >= dl) break;
             if (bp_c2s_has(r)) {
-                int len = bp_take_request(r, g_bp_req, sizeof(g_bp_req));
+                int len = bp_take_request(r, g_bp_req, SRVCONN_MSIZE);
                 if (len >= (int)P9_HDR_LEN) bp_answer(r, g_bp_req);
             }
             (void)p9_client_reader_pump_ready(&g_sc_client);
@@ -1676,7 +1687,7 @@ static void bp_park_leg(bool pipe, int drain) {
     bool arrived = woke;
     for (u32 i = 0; arrived && i < r.fit; i++) arrived = bp_take_held(&r);
     if (arrived) {
-        int len = bp_take_request(&r, g_bp_req, sizeof(g_bp_req));
+        int len = bp_take_request(&r, g_bp_req, SRVCONN_MSIZE);
         arrived = len == 15 && g_bp_req[4] == P9_TFSYNC;
     }
     if (arrived) TEST_YIELD_UNTIL_SOFT(bp_c2s_has(&r));

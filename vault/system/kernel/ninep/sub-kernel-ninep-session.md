@@ -97,8 +97,9 @@ retirement rules are mechanically enforced.
   `has_flush_tag`, `async_room`, `n_bound_fids`, `n_reserved_slots`.
   `has_free_tag` and `has_flush_tag` may grow the table (the chunk stays), so
   they take a non-const session.
-- `p9_session_reserve_tags(s, tags)` allocates the chunks `tags` tags need and caps the
-  table there, before the session is in use; a reservation reaching the last chunk still
+- `p9_session_reserve_tags(s, tags)` allocates the chunks `tags` tags need and caps
+  `tag_limit` at the end of the chunks the table then holds (a reservation the first chunk
+  already covers allocates nothing), before the session is in use; a reservation reaching the last chunk still
   stops below 0xFFFF (NOTAG names no request), as an unreserved table does: filled, it holds
   a request on every tag below NOTAG and then refuses an op and a Tflush alike (R22-R23,
   2026-12-08; `9p_session.reserved_tags_never_admit_notag`). `tag_limit`'s writers are init
@@ -151,7 +152,9 @@ The shares (part 2): an op (any T but Tflush) is admitted only while
 free entry. A victim has at most one Tflush and keeps its tag until the
 Rflush, so flushes never outnumber ops and `2 * P9_OPS_MAX <= P9_TAG_LIMIT`
 (a `_Static_assert`) leaves a Tflush a tag always, short of a failed chunk
-allocation. Async ops (`mark_async`, `n_async`) are admitted by the client
+allocation. That headroom is the unreserved table's: a reservation can cap
+`tag_limit` below `2 * ops_max` (the private engine's does), and that engine
+sends no Tflush. Async ops (`mark_async`, `n_async`) are admitted by the client
 only while `n_async < async_max` (`P9_ASYNC_MAX` = 16384). `ops_max`,
 `async_max` and `tag_limit` are session fields set from the constants at
 init; tests lower them (a `tag_limit` at the share stands in for a failed

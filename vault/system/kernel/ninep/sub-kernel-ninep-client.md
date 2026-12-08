@@ -69,7 +69,15 @@ the send list, sends nothing, and on the resume reads an owed reply),
 `EIO` at once, nothing sent) (`kernel/test/test_9p_client.c`).
 `full_fid_walk_reads_owed_clunks` walks only once its control holds (the clunks' slots
 owed), as `full_fid_walkgetattr_reads_owed_clunk` does, so a lost owed mark fails at the
-control instead of parking the suite (R23). The device witness
+control instead of parking the suite (R23). Those two walks and `full_pool_sync_op_gets_a_tag`'s
+run on a thread of their own, bounded by the suite's soft budget and killed past it, so a
+slot wait that parks on owed replies instead of reading them, or a sync op's tag wait that
+parks on a full share instead of draining, fails at the witness's "returns" verdict instead
+of parking the suite (R24). The runner's release kills and reaps that thread with the other
+op threads before it destroys the client (`9p_client.release_sweeps_the_walker`). The bound
+covers those two waits only: the tables are filled, and the full-pool burst sent, by the
+suite's own thread through the shared pump and drain, so a regression there still parks the
+suite, which test.sh's timeout reports. The device witness
 `tools/interactive/ls-fid-table.exp` drives `usr/pouch-hello/pouch-hello-fdfull.c`: a holder
 opens 512 files and runs the filler as its child, waiting in `waitpid`, which sends nothing
 on the session; the filler opens to the limit and must read errno 23, closes 8 and reopens
@@ -640,8 +648,8 @@ asserts the Tattach's entry is sent once its frame is on the wire, and
 until the last byte, then the entry sent and the slot owed. The fixture's
 malformed-reply legs reach each refusal on its own (R22): a reply on an
 in-table idle tag dies at the progress arm's no-owner test, one past the table
-at the missing entry. Each leg checks where its tag lands and has its own
-verdict, so a red names the refusal (R23); the host driver's `stray-owner` and
+at the missing entry. The two stray legs check where their tags land, and
+every leg has its own verdict, so a red names the refusal (R23); the host driver's `stray-owner` and
 `drop-past-table` mutants turn each of the two red.
 Witnesses `9p_srvconn_transport.backpressured_guessed_reply_kills_the_session`,
 `9p_srvconn_transport.handshake_early_rattach_fails_the_attach`,
@@ -661,9 +669,9 @@ three by-design flows as camouflage.
 
 | Counter | Why a frame legitimately arrives unowned |
 |---|---|
-| `demux_orphan_clunk` | `p9_client_clunk_async` never registers an owner, so **every** async Rclunk is ownerless — constant background; so is a Tclunk whose owner died or abandoned it. Classified from the session table (`outstanding[tag].active && .kind == P9_TCLUNK`), so an Rlerror answering a clunk counts here, and an Rclunk on any other tag falls to the residue |
-| `demux_orphan_flush` | the #845 abandon path sends its Tflush ownerless, so every abandon's Rflush lands here — death-driven. Classified from the session table (`outstanding[tag].active && .kind == P9_TFLUSH`): an Rflush on any other tag falls to the residue |
-| `demux_orphan_late` | an abandoned op's late ORIGINAL reply, classified from the session table (`outstanding[tag].active && (.awaiting_flush \|\| .abandoned)`) under the same `c->lock`; a walk's bind goes to the orphan sink |
+| `demux_orphan_clunk` | `p9_client_clunk_async` never registers an owner, so **every** async Rclunk is ownerless — constant background; so is a Tclunk whose owner died or abandoned it. Classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && kind == P9_TCLUNK`), so an Rlerror answering a clunk counts here, and an Rclunk on any other tag falls to the residue |
+| `demux_orphan_flush` | the #845 abandon path sends its Tflush ownerless, so every abandon's Rflush lands here — death-driven. Classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && kind == P9_TFLUSH`): an Rflush on any other tag falls to the residue |
+| `demux_orphan_late` | an abandoned op's late ORIGINAL reply, classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && (awaiting_flush \|\| abandoned)`) under the same `c->lock`; a walk's bind goes to the orphan sink |
 | `demux_orphan` | **the residue** — a frame no living mechanism accounts for |
 
 The three named flows dispatch against a tag in flight
@@ -686,7 +694,7 @@ the one frame that mattered.
 The snapshot (`p9_client_ctl_snapshot`, surfaced at `/ctl/9p-sessions`)
 also carries up to `P9_CTL_INFLIGHT_MAX` (8) in-flight tags — per tag the
 done/async flags plus the sent T-type and primary target fid, read from
-`outstanding[]` under the same lock. The design choice worth naming: a
+the session's tag table (`p9_session_next_active`) under the same lock. The design choice worth naming: a
 parked op is identified by **what it waits on**, not by which thread
 holds it, because the thread is the thing you cannot see from `/ctl`.
 Only `p9_attached` sessions are listed (the sole production funnel); raw
@@ -747,7 +755,7 @@ the principals at its two ends, the system principal and a hostowner
   sync op a caught note interrupted: `noted` (later waits killable only),
   `flushing` (its Tflush is on the wire), `flushed` (the Rflush came first). Async containers are
   zero-allocated, so all of these read false there.
-- `p9_session.outstanding[]` entry states: active · `awaiting_flush`
+- Tag-table entry states (`struct p9_outstanding`, found by `p9_session_entry`): active · `awaiting_flush`
   (reserved until Rflush) · `abandoned` (owner gone, no flush in flight —
   freed by the late reply; excluded from `any_outstanding_on_fid`).
 - Per-Thread latches (in `struct Thread`): `stop_no_park`, `stop_unwinds`,

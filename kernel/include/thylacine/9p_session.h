@@ -99,8 +99,11 @@
 // The shares. An op (any T-message but Tflush) takes a tag only while fewer
 // than P9_OPS_MAX ops hold one; a Tflush takes any free tag. Flushes never
 // outnumber ops, so with 2 * P9_OPS_MAX <= P9_TAG_LIMIT a Tflush always finds
-// a tag. Async ops, which no thread waits on, hold at most P9_ASYNC_MAX of
-// the op share, so the rest stays open to the ops a thread waits on.
+// a tag in an unreserved table, short of a failed chunk allocation (a
+// reservation can cap tag_limit lower; the private engine that reserves one
+// sends no Tflush). Async ops, which no thread waits on, hold at most
+// P9_ASYNC_MAX of the op share, so the rest stays open to the ops a thread
+// waits on.
 #define P9_OPS_MAX                  32767u
 #define P9_ASYNC_MAX                16384u
 
@@ -257,9 +260,9 @@ struct p9_session {
     u32                   n_async;          // active async ops
     // The op share, the async share, and how many tags the table may grow
     // to: P9_OPS_MAX, P9_ASYNC_MAX and P9_TAG_LIMIT from init; a tag
-    // reservation caps tag_limit at the chunks it allocated, never past
-    // P9_TAG_LIMIT. Tests set them; a tag_limit below 2 * ops_max stands in
-    // for a chunk allocation that fails.
+    // reservation caps tag_limit at the end of the chunks the table then
+    // holds, never past P9_TAG_LIMIT. Tests set them; a tag_limit below
+    // 2 * ops_max stands in for a chunk allocation that fails.
     u32                   ops_max;
     u32                   async_max;
     u32                   tag_limit;

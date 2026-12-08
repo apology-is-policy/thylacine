@@ -42,6 +42,8 @@
 // as the op share (ops_max), or as the table's ceiling (tag_limit) when a
 // Tflush must find no tag either -- what a failed chunk allocation leaves.
 #define TP_POOL 64u
+#define FULL_POOL_N 70u   // the full-pool witness's walks: more than TP_POOL
+_Static_assert(FULL_POOL_N > TP_POOL, "the burst outnumbers the op share");
 
 // File-scope buffers (kernel test stack is 16 KiB — client struct is
 // ~4 KiB; multiple in one frame is fine but file-scope is cleaner).
@@ -4431,6 +4433,61 @@ void test_9p_client_async_clunk_burst_no_fid_leak(void) {
     p9_mq_loopback_destroy(&g_mq);
 }
 
+// A wait that parks where it should read would park the suite's only thread with
+// no verdict, so the full-pool and full-table walks below run on a thread of
+// their own, bounded by the soft budget; one still waiting then is killed. A
+// thread not done after the kill leaves the client up through the runner's
+// release (the next 9P test's open still re-initialises it).
+static struct test_dying g_fw;
+static int               g_fw_rc;
+static u16               g_fw_nwqid;
+static void full_fid_walker(void *arg) {
+    (void)arg;
+    const u8 nm[] = {'f'};
+    struct p9_qid q;
+    g_fw_rc = p9_client_walk_one(&g_client, 0, P9_SESSION_MAX_FIDS, nm, sizeof(nm), &q);
+}
+
+static void full_pool_walker(void *arg) {
+    (void)arg;
+    const u8 nm[] = {'f'};
+    struct p9_qid q;
+    g_fw_rc = p9_client_walk_one(&g_client, 0, FULL_POOL_N + 1u, nm, sizeof(nm), &q);
+}
+
+static void full_fid_walkgetattr_walker(void *arg) {
+    (void)arg;
+    const u8 nm[] = {'g'};
+    const u8 *names[1] = { nm };
+    const size_t lens[1] = { sizeof(nm) };
+    struct p9_qid qids[1];
+    struct p9_attr attrs[1];
+    g_fw_nwqid = 0;
+    g_fw_rc = p9_client_walkgetattr(&g_client, 0, P9_SESSION_MAX_FIDS, P9_GETATTR_BASIC,
+                                    1, names, lens, &g_fw_nwqid, qids, attrs);
+}
+
+// True when fn returned within the budget. *started: the thread ran; *quiet: no
+// thread of ours is left inside the client (never started, or done). A walker
+// still up from an earlier test is never overwritten (a premise red), though
+// this test's open has re-initialised the fixture under it by then.
+static bool fw_bounded(void (*fn)(void *arg), bool *started, bool *quiet) {
+    g_fw_rc = 0x7fffffff;
+    *started = false;
+    *quiet = false;
+    if (g_fw.proc) return false;
+    *started = test_dying_start(&g_fw, fn, NULL, /*dead_now=*/false);
+    *quiet = !*started;
+    if (!*started) return false;
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool returned = test_dying_done(&g_fw);
+    if (!returned) test_dying_kill(&g_fw);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    *quiet = test_dying_done(&g_fw);
+    if (*quiet) test_dying_reap(&g_fw);
+    return returned;
+}
+
 // The tag-pool shortage (ARCH 21.11 part 3): with the op share full of ownerless
 // Rclunks -- a close burst past the share drains one and sends one per close --
 // and a mount no pump serves, nothing reads them. A sync op that then needs a
@@ -4450,7 +4507,7 @@ void test_9p_client_full_pool_sync_op_gets_a_tag(void) {
     int hs = p9_client_handshake(&g_client, uname, sizeof(uname), aname, sizeof(aname), 0);
     g_client.session.ops_max = TP_POOL;
 
-    const u32 N = 70;   // > TP_POOL
+    const u32 N = FULL_POOL_N;
     const u8 nm[] = {'f'};
     struct p9_qid q;
     u32 walked = 0, clunked = 0;
@@ -4459,16 +4516,23 @@ void test_9p_client_full_pool_sync_op_gets_a_tag(void) {
     for (u32 i = 0; walked == N && i < N; i++)
         if (p9_client_clunk_async(&g_client, i + 1) == 0) clunked++;
     u64 held = (u64)p9_session_inflight(&g_client.session);
-    int wrc  = (walked == N && clunked == N)
-                 ? p9_client_walk_one(&g_client, 0, N + 1, nm, sizeof(nm), &q) : 0x7fffffff;
+    // Only on the control's premise, and on a thread of its own (see fw_bounded).
+    bool started = false, quiet = true;
+    bool returned = walked == N && clunked == N && held == TP_POOL &&
+                    fw_bounded(full_pool_walker, &started, &quiet);
+    int  wrc  = returned ? g_fw_rc : 0x7fffffff;
     bool live = !g_client.dead;
-    p9_client_destroy(&g_client);
-    p9_mq_loopback_destroy(&g_mq);
+    if (quiet) {
+        p9_client_destroy(&g_client);
+        p9_mq_loopback_destroy(&g_mq);
+    }
 
     TEST_EXPECT_EQ(hs, 0, "handshake");
     TEST_EXPECT_EQ((u64)walked, (u64)N, "N fids bound");
     TEST_EXPECT_EQ((u64)clunked, (u64)N, "the burst's clunks all sent");
     TEST_EXPECT_EQ(held, (u64)TP_POOL, "control: the burst left the share full of ownerless Rclunks");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(returned, "the sync walk returns: it reads the waiting replies rather than parking");
     TEST_EXPECT_EQ((u64)(s64)wrc, 0ull,
         "a sync walk on a full share gets a tag from the waiting replies -- not -EIO");
     TEST_ASSERT(live, "the session lives");
@@ -4520,16 +4584,16 @@ void test_9p_client_full_fid_walk_reads_owed_clunks(void) {
         if (p9_client_clunk_async(&g_client, i) == 0) clunked++;
     enum p9_slot_room before = up == 0 ? p9_session_slot_room(&g_client.session) : P9_SLOT_FREE;
     u64 reserved = up == 0 ? (u64)p9_session_n_reserved_slots(&g_client.session) : 0;
-    const u8 nm[] = {'f'};
-    struct p9_qid q;
     // Only on the control's premise: with the slots staged rather than owed the walk
-    // would park for a push that no thread here makes.
-    int wrc = clunked == K && before == P9_SLOT_OWED
-                ? p9_client_walk_one(&g_client, 0, P9_SESSION_MAX_FIDS, nm, sizeof(nm), &q)
-                : 0x7fffffff;
+    // would park for a push that no thread here makes. On a thread of its own (see
+    // fw_bounded), so a walk that parks on owed slots fails here.
+    bool started = false, quiet = true;
+    bool returned = clunked == K && before == P9_SLOT_OWED &&
+                    fw_bounded(full_fid_walker, &started, &quiet);
+    int wrc = returned ? g_fw_rc : 0x7fffffff;
     u64 after = wrc == 0 ? (u64)p9_session_n_reserved_slots(&g_client.session) : 1;
     bool live = up == 0 && !g_client.dead;
-    full_fid_down(up);
+    if (quiet) full_fid_down(up);
 
     TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
     TEST_EXPECT_EQ((u64)walked, (u64)(P9_SESSION_MAX_FIDS - 1), "the table filled with bound fids");
@@ -4537,6 +4601,8 @@ void test_9p_client_full_fid_walk_reads_owed_clunks(void) {
     TEST_EXPECT_EQ((u64)before, (u64)P9_SLOT_OWED,
         "control: the table is full and the clunks' slots are reserved");
     TEST_EXPECT_EQ(reserved, (u64)K, "control: K Rclunks owed, none read");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(returned, "the walk returns: it reads the owed Rclunks rather than parking");
     TEST_EXPECT_EQ((u64)(s64)wrc, 0ull,
         "a walk on a full table reads the owed Rclunks and gets a slot -- not -EIO");
     TEST_EXPECT_EQ(after, 0ull, "every owed Rclunk was read (the rest ahead of the Rwalk)");
@@ -4550,28 +4616,58 @@ void test_9p_client_full_fid_walkgetattr_reads_owed_clunk(void) {
     u32 walked = up == 0 ? full_fid_fill() : 0;
     int crc = walked == P9_SESSION_MAX_FIDS - 1 ? p9_client_clunk_async(&g_client, 1) : 0x7fffffff;
     enum p9_slot_room before = crc == 0 ? p9_session_slot_room(&g_client.session) : P9_SLOT_FREE;
-    const u8 nm[] = {'g'};
-    const u8 *names[1] = { nm };
-    const size_t lens[1] = { sizeof(nm) };
-    u16 nwqid = 0;
-    struct p9_qid qids[1];
-    struct p9_attr attrs[1];
-    int wrc = before == P9_SLOT_OWED
-                ? p9_client_walkgetattr(&g_client, 0, P9_SESSION_MAX_FIDS, P9_GETATTR_BASIC,
-                                        1, names, lens, &nwqid, qids, attrs)
-                : 0x7fffffff;
+    bool started = false, quiet = true;
+    bool returned = before == P9_SLOT_OWED &&
+                    fw_bounded(full_fid_walkgetattr_walker, &started, &quiet);
+    int wrc = returned ? g_fw_rc : 0x7fffffff;
     bool bound = wrc == 0 && p9_session_fid_bound(&g_client.session, P9_SESSION_MAX_FIDS);
     bool live = up == 0 && !g_client.dead;
-    full_fid_down(up);
+    if (quiet) full_fid_down(up);
 
     TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
     TEST_EXPECT_EQ((u64)walked, (u64)(P9_SESSION_MAX_FIDS - 1), "the table filled with bound fids");
     TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "an async close: its Rclunk staged unread");
     TEST_EXPECT_EQ((u64)before, (u64)P9_SLOT_OWED, "control: the table is full, one reply owed");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(returned, "the walk-getattr returns: it reads the owed Rclunk rather than parking");
     TEST_EXPECT_EQ((u64)(s64)wrc, 0ull, "a walk-getattr naming a new fid reads it and gets a slot -- not -EIO");
-    TEST_EXPECT_EQ((u64)nwqid, 1ull, "the full walk");
+    TEST_EXPECT_EQ((u64)g_fw_nwqid, 1ull, "the full walk");
     TEST_ASSERT(bound, "the new fid is bound");
     TEST_ASSERT(live, "the session lives");
+}
+
+// The runner's release must count the walker among the op threads it kills and
+// reaps before the client goes: one a failing test leaves up would otherwise
+// have the client destroyed under it. Driven directly, with a walker that
+// waits only for its kill.
+static volatile bool g_fw_saw_client;
+static void fw_sweep_sleeper(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&current_thread()->proc->group_exit_msg, __ATOMIC_ACQUIRE)) sched();
+    g_fw_saw_client = g_client.magic == P9_CLIENT_MAGIC;
+}
+
+void test_9p_client_release_sweeps_the_walker(void) {
+    int up = full_fid_up();
+    g_fw_saw_client = false;
+    bool started = up == 0 && !g_fw.proc &&
+                   test_dying_start(&g_fw, fw_sweep_sleeper, NULL, /*dead_now=*/false);
+    bool left  = started && test_9p_client_release();
+    bool swept = started && !g_fw.proc;
+    bool gone  = g_client.magic != P9_CLIENT_MAGIC;
+    if (started && g_fw.proc) {                      // not swept: taken down here
+        test_dying_kill(&g_fw);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+        if (test_dying_done(&g_fw)) test_dying_reap(&g_fw);
+    }
+    if (!started && !g_fw.proc) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(left, "the release found the fixture up");
+    TEST_ASSERT(swept, "the release killed and reaped the walker");
+    TEST_ASSERT(g_fw_saw_client, "the walker finished before the client went");
+    TEST_ASSERT(gone, "then the release destroyed the client");
 }
 
 // Every slot bound: no reply would free one, so the walk fails -ENFILE at once
@@ -5333,15 +5429,6 @@ void test_9p_client_clunk_killed_while_parked(void) {
     TEST_EXPECT_EQ(p9_client_clunk(&g_client, 41), 0, "live sync clunk");
     TEST_EXPECT_EQ((u64)rec_count(P9_TCLUNK), (u64)2, "the server saw both Tclunks");
     dy_client_close();
-}
-
-static struct test_dying g_fw;
-static int               g_fw_rc;
-static void full_fid_walker(void *arg) {
-    (void)arg;
-    const u8 nm[] = {'f'};
-    struct p9_qid q;
-    g_fw_rc = p9_client_walk_one(&g_client, 0, P9_SESSION_MAX_FIDS, nm, sizeof(nm), &q);
 }
 
 // ARCH 21.12: a reserved slot whose frame is not on the wire -- its sender
@@ -7832,7 +7919,7 @@ void test_9p_client_loom_sqpoll_parks_on_a_held_role(void) {
 bool test_9p_client_release(void) {
     __atomic_store_n(&g_loom_fanin_test_cap, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_loom_fanin_test_stall, 0u, __ATOMIC_RELEASE);
-    struct test_dying *ops[] = { &g_dy, &g_dyx, &g_dle, &g_dle2 };
+    struct test_dying *ops[] = { &g_dy, &g_dyx, &g_dle, &g_dle2, &g_fw };
     bool left = false;
     for (u32 i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
         struct test_dying *d = ops[i];

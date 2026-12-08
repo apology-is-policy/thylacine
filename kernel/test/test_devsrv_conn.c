@@ -86,6 +86,8 @@
 #include <thylacine/weft.h>
 #include <thylacine/devctl.h>
 
+#include "../../mm/slub.h"             // kzalloc (the kernel-attach write buffer)
+
 // ---------------------------------------------------------------------------
 // Helpers.
 // ---------------------------------------------------------------------------
@@ -575,7 +577,11 @@ struct ka_rig {
 
 static struct Spoor   *volatile g_ka_cs;
 static struct SrvConn *volatile g_ka_cn;
-static u8             g_ka_wbuf[2u * SRVCONN_MSIZE + KA_TAIL];
+// On the heap, allocated once and never freed: every static counts against the image's
+// 8 MiB window (the UBSan build sits near it), and the writer thread may outlive a
+// failed test, so test_scratch will not do.
+#define KA_WBUF_LEN  (2u * SRVCONN_MSIZE + KA_TAIL)
+static u8            *g_ka_wbuf;
 static u8             g_ka_rbuf[64];
 static volatile long  g_ka_wlen;
 static volatile u32   g_ka_ran[2];
@@ -663,7 +669,8 @@ void test_devsrv_kernel_attach_ends_a_parked_write(void) {
     struct ka_rig r;
     bool premise = ka_setup(&r);
     u32 cap = premise ? r.cn->c2s.cap : 0u;
-    premise = premise && cap > 0u && cap + KA_TAIL <= sizeof(g_ka_wbuf);
+    if (premise && !g_ka_wbuf) g_ka_wbuf = kzalloc(KA_WBUF_LEN, 0);
+    premise = premise && g_ka_wbuf && cap > 0u && cap + KA_TAIL <= KA_WBUF_LEN;
     struct Thread *w = NULL;
     if (premise) {
         for (u32 i = 0; i < cap; i++) g_ka_wbuf[i] = 'Q';
