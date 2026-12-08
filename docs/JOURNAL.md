@@ -1234,6 +1234,66 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 07:39Z onward: (bw) built, checked on the Mac, tested both ways; (cy) found; the retire split (WIP `9268a8b5`, `c052ba85`)
+
+**Hosts.** kora's tunnel still answered "websocket: bad handshake" at
+07:39Z, so the model checks ran on the Mac under the workstation lease,
+2 workers at nice 10 (`iw/tlc-mac.sh`). Every healthy cfg passes (dirent
+5, xattr 3, inode 7 with `inode_retire`) and every buggy cfg fires
+(dirent 13, xattr 6, inode 12). TLC names only the conjunction, so each
+new buggy cfg was re-run one invariant at a time:
+`dirent_unlink_keeps_dead_tombstone_buggy` violates `NoDeadTombstone` and
+nothing else.
+
+**(cy), found on the way.** The forced hash the collision tests need
+(dirent.tla's `HashABC_0`, a testing-only hook) made me read every hash
+site, and `stm_dirent_lookup_at_root` -- a snapshot path walk -- walked
+its chain over a bytewise range scan. Dirent keys are le64, so the next
+key in byte order is not the next probe: a head whose low byte is 0xff
+never reaches head+1, and another entry sharing the low byte ends the
+chain early. It needs a chain longer than one slot, so in production a
+64-bit near-collision; the test puts b at head+1 with head =
+`0x12345678abcdefff` and the old walk answers ENOENT. Fixed in (bw): one
+exact-key read per probe.
+
+**The wall, measured.** Empty files to the create refusal in a 4 MiB
+area, all unlinked, then files of new names: with tombstones kept the
+refill makes 980 of 1954 (then 0, once freed inodes stay too); with
+(bw), 1771, then 1819 on a third cycle, the walls at 124, 116, 116 nodes
+in use and 57 after the last unlink. Steady across cycles, so no space
+is lost per cycle; why a fresh pool's first wall sits 8 nodes higher is
+UNEXPLAINED (not measured further).
+
+**Both ways.** Each sabotage sits behind an environment switch in a
+separate copy (`bw-sab`), so one build covers all fifteen. Every one
+turns at least one test red. Two first results were mine, not the
+tests': the old-behaviour switch was a no-op on inode (set before the
+testing-hooks block overwrote it), and the copy carried a stale
+single-cycle wall test.
+
+**Self-audit finding, fixed before review.** Retiring the ino inside the
+free voided a promise one layer up: `fs_freed_inode_cleanup_locked`
+drops a freed inode's xattrs and extents after the free, best-effort,
+and on failure says "left to the create that reuses the ino". A retired
+ino is never reused, so a failed drop would have leaked for good. Now a
+free always keeps a FREED record, and the fs retires it
+(`stm_inode_retire`) only when its xattr, dirent and extent counts are
+all zero; `inode.tla` gains a separate `Retire` action (healthy 9,502
+states, retire-max still fires). A test leaves a dirent keyed to a
+file's ino from the cleanup hook: the inode stays FREED and the create
+that reuses it clears the record.
+
+**What the suite said.** The full suite on `9268a8b5` (before the split,
+`ctest -j4`, 634 s) passed 94 of 98: 11 cases in `test_fs`,
+`test_fs_phase8`, `test_fs_identity` and `test_9p` failed, every one a
+test that builds a reused ino -- stale fids, an old file's xattrs, a
+walk into a freed directory, the create whose new inode's holder waits
+-- by freeing an ino below the highest and expecting the next create to
+take it. Under the retire rule that ino is gone, so the scenario never
+forms. The hazards stay real (the anchor and unretired FREED records are
+still reused), so the tests must build their reuse another way; that is
+the next step, not yet done.
+
 ### 03:50Z onward: (bw) researched, votes 186 and 187, the build begun (WIP `92a7e3e6`)
 
 **The research changed the bug's shape.** OPEN-BUGS (bw) called the
