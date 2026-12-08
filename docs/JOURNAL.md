@@ -1234,6 +1234,144 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 17:10Z onward: (bw)'s round-2 fixes -- vote 189 built, and a reserve that walled a dataset shut (Stratum WIP `158f5ef7`)
+
+After the self-compaction, (bw) was rebased onto `bfb971e1` (`0de58172`).
+The aux track released the workstation earlier than its 20:03Z estimate,
+so the work ran on the Mac.
+
+**Vote 189 as built.** No fresh ino above `STM_INODE_INO_MAX` (2^32 - 1):
+past it a create reuses a FREED record or answers ENOSPC, and `server.c`
+static-asserts the qid.path encoding against the constant. Retiring stops
+once `next_ino` reaches 2^32 - 2^30. A FREED reserve per dataset makes
+`stm_inode_retire` keep the record. The spec gained the guard, the
+reserve, `InoInRange` and `NoEarlyEnospc`. Widening qid.path, the separate
+item the vote named, is now OPEN-BUGS (de).
+
+**The reserve walled a small dataset shut.** With the reserve at a flat
+4096, the wall test's refill made 0 files. One variable at a time
+(`zz189_refill`, reserve 4096 against 0):
+- After the first fill to the wall and unlinking every file, the reserve
+  kept all 1954 FREED records (1954 < 4096).
+- After the remount, the first create answered -28 (ENOSPC) with 145
+  nodes available. With no reserve: 191 available, and the create
+  succeeded.
+- The kept records hold the space the creates need, and there was
+  nothing left to delete. On a small dataset that is permanent.
+
+The fix stays inside the vote's "up to a few thousand": the reserve is
+min(4096, live / 16), with a new dsstate `rec_count` behind "live".
+Measured: 116 records kept, refill 1756 (1760 with no reserve).
+
+**Two suspicions that turned out to be nothing, each measured.**
+- *A per-cycle loss?* The third refill fell to 1382. Six cycles both ways
+  (`zz189_cycles`):
+  - with the reserve: 1757, 1457, 1846, 1574, 1610;
+  - without: 1834, 1819, 1812, 1841, 1484;
+  - nodes in use after each cycle stayed level (61-62 with, 57 without).
+
+  The wall moves with the name set and the tree's shape whether or not
+  the reserve is on. The wall test now asserts what holds: refills at
+  least 3/5 of the first fill (the old code made 980, half), and nodes
+  after each cycle within 2 of the first.
+- *A cost?* 70 s against 43 s side by side. But the reuse scans totalled
+  218 calls visiting 435 records, user CPU was lower with the reserve
+  (4.8 s against 5.5 s), and a repeat flipped the order (78 s with, 86 s
+  without). A duration under concurrent TLC, not a property of the
+  change.
+
+**The rest of round 2:**
+- P2-1: the gen-fold cfg is `inode_retire_rollback_gen` (151,567 states,
+  the reviewer's figure exactly). The buggy flag is split into gen and
+  cvers halves, each firing on its own invariant.
+- P3-1: the contracts are rewritten, and a stale "never engine-deleted"
+  was found in passing.
+- P3-3: the cvers test now asserts the root's cvers too.
+- P3-4: an EBUSY read is retried, and a tombstone kept for an unreadable
+  slot is counted.
+
+**TLC.** Every inode cfg: the old healthy counts are unchanged (inode
+2,963,395; inode_rollback 1,601,448). One single-invariant leg timed out
+at 300 s (TupleUniqueAllTime on the cvers mutant). It is re-running with
+an 1800 s cap, so it is an unknown, not a pass.
+
+**Sabotage.** bw-sab predated the rebase. I regenerated it from the
+switch patch (bw-sab against `49b1b9ca`), hand-applied the hunks that
+moved, and added six switches. Each turns its tests red, and the old
+behaviour and round 1's switches still do. One leg, `BW_SAB_5`, passed:
+the switch no longer exists in any source (zero hits). It is dropped
+from the script rather than counted.
+
+**Other checks.** Full ctest 98/98 on the Mac. The build with test hooks
+off is green with the hooks absent (2 hook symbols with hooks on, 0 off).
+(cu)'s open-by-handle test passes on the rebased tree, which was the
+semantic check the rebase owed.
+
+**Decisions.** Vote 189 is the operator's. The live share inside it is
+mine, made to remove the wall. It is flagged in the land message and
+the round-3 brief.
+
+**Round 3 (Opus xhigh, on `158f5ef7`): 0 P0, 1 P1, 0 P2, 4 P3.** The P1
+is the same wall I had just fixed, reached another way. Past the retire
+limit, vote 189 keeps every freed record. That is the flat reserve
+again, with nothing bounding it. I reproduced the reviewer's tests:
+- an emptied dataset refills 0 (the control refills 1757);
+- another dataset of the same pool then makes 0 files (control 1274).
+
+Before treating it as a vote I measured the reviewer's option (b),
+"admission refuses a reuse create", by instrumenting `fs_admit_fits`
+in the reviewer's worktree:
+- The first create needs 69 nodes: 13 for the tree, 56 for the store
+  rewrites.
+- The deletes reserve keeps 79, and 145 are free: refused by 3.
+- The kept records hold the 42 nodes the control has spare. No messages
+  are buffered.
+
+So admission is right, and the conflict is real: past the limit, keeping
+numbers costs space and freeing space costs numbers. That is vote 190.
+
+Also from round 3:
+- Two P3s to fix in any case: `rec_count` uninitialised, and the reuse
+  path not enforcing the ino bound.
+- Docs and spec P3s that depend on the vote.
+- A pre-existing defect, now OPEN-BUGS (df): right after a mount, opening
+  a deleted file by handle answers ENOENT rather than ESTALE.
+
+The Pi batch on `158f5ef7`:
+- The sabotage legs match the Mac.
+- The full ctest hit 10 ctest timeouts. Main's own tree runs past those
+  caps on the Pi when run serially (test_fs 273 s, test_send_recv 419 s).
+- Run directly without the caps, all ten pass. Where main has a Pi
+  timing, (bw) matches it to within 0.3 s (test_fs 273.1 s against
+  272.9 s; test_send_recv 419.6 s against 419.1 s; test_fs_snapshot_lists
+  566.1 s against 566.1 s). So the Pi ran 98/98, and the caps are tuned
+  for faster CI machines.
+
+**Vote 190, and its build.** I asked with no lease held. The operator
+chose "bound now, widen next":
+- The retire limit is gone, so the reserve, min(4096, live / 16), is
+  bounded at every next_ino. A fresh ino past 2^32 - 1 still answers
+  ENOSPC.
+- OPEN-BUGS (de), widening qid.path to a per-connection dataset prefix
+  and a 48-bit ino after QEMU's multidevs=remap, comes next after (bw).
+
+Built on `158f5ef7`:
+- `rec_count` is now initialised.
+- The anchor and the scan skip a FREED record above the bound, tested
+  through a new install-freed hook.
+- A pool-level regression test: an emptied dataset near the bound, after
+  which another dataset makes 1274 files.
+- `inode.tla` tracks the records the reserve keeps and the most inodes
+  ever live, updated from each step's post-state and off without the
+  retire model, so the other cfgs' counts are unchanged (inode
+  2,963,395). It states `ReserveBounded`; a flat-reserve mutant violates
+  it and nothing else.
+- Sabotage switch 20 now replays vote 189's keep-everything regime and
+  turns the new tests red. Switch 26 lets reuse ignore the bound and
+  turns its test red.
+
+Full ctest 98/98 on the Mac; committed as Stratum WIP `0f2a818b` and bundled. Round 4 follows the compaction (brief iw/bw-r4-prompt.md).
+
 ### 14:21Z onward: round 2 clean; an open-by-handle use-after-free found sweeping for round 1's class; the Pi batch (Stratum WIP `198ff21d`)
 
 **Self-audit beside round 2 found S6.** While holotype round 2 ran, I
