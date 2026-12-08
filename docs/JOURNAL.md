@@ -1234,7 +1234,7 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
-### 2026-12-08 to 00:13Z: (ce) built -- a rollback's admission counts what its commit frees (vote 174)
+### 2026-12-08 to 01:13Z: (ce) built -- a rollback's admission counts what its commit frees (vote 174)
 
 A snapshot rollback commits twice, and the second commit frees the old
 tree's nodes the snapshot does not share. Vote 174: admission may credit
@@ -1276,6 +1276,29 @@ Evidence: test_fs_admission 19/19, test_bootstrap 49/49; sabotage table
 `stratum-private/iw/ce-sab.py`, 13 of 13 red with every control green
 (log `ce-sab.log`). Holotype round 1 (Opus 5.5 xhigh) is running on
 `e533b6fb..6e9f2794`.
+
+Round 1 (Opus 5.5 xhigh, model start and end the same): 0 P0, 0 P1, 2 P2,
+3 P3. The P2 that mattered was mine: any free failure in a credited epoch
+wedged the fs, even in a pool that never needed the credit, where before
+(ce) the same failure leaked one node. My first fix bounded the loss (one
+node and one group per held node); the table showed its group arm could
+not be witnessed, so I replaced it with an exact query,
+`stm_bootstrap_freed_gain`: after the frees, the set's nodes PENDING at the
+commit's own target and the whole groups of them. The other P2: nothing
+tested that the credit ends with its epoch (deleting the clear left every
+test green). Built as `ed67393b` with six tests and a floors-refusal hook.
+
+Round 2 (same model): 0 P0, 0 P1, 1 P2, 2 P3. The P2 was a consequence of
+my round-1 fix: the gain read allocates after the frees, and a failed
+allocation there counted the gain as nothing and wedged a rollback that
+fits; a free failing for want of memory is exactly when that read fails
+too. Now the reclaim counts its failures without allocating: none failed,
+the credit stands unread (testing builds still read and check it); some
+failed and the read fails, the credit is bounded by one node and one group
+per failure. The settled credit is recorded for tests (one failure at the
+wall: 175/11 to 174/11). Built as `f98d2c1a`. Round 2 was not a dirty
+close, so no round 3 is owed. test_fs_admission 27/27; the sabotage
+table, now 26 entries, is re-running on `f98d2c1a`.
 
 ### 23:27Z: CI read, the destroy landed on Stratum main (`e533b6fb`)
 
