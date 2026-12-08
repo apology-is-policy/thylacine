@@ -23,6 +23,32 @@ needed the operator.
 
 ---
 
+## 2026-12-07/08 (corona, 23:52Z-02:10Z): the revived survivors were not redundant -- S29-57, older masks in the operand places
+
+**run31 revived seven mutants** that fin30's rows had killed (r32:e1-e6, r31:c2; r19-live/s33/disc31.out), each a weakening
+of cast_place()'s arms. I wrote down "redundant with stmt_begins() line P (protoP) and the punctuation fallthrough" and
+planned a probe. The premise shapes (r19-live/s33/k33/kce17.py, 49 shapes, cmp17.py: each shape's text on the checker and on
+the whole mutants, clang's own sites once) said otherwise within ten minutes: `case (int) WC(..)` kills e1 and c2 on valid C
+(fin31 red, mutant clean, clang sees). Line P re-derives return (operand_at()) and else/do (stmt_start()), never case:
+**operand_at() took return alone.** The fifth time this arc that an equivalence argument was a hypothesis a probe refuted.
+
+**S29-57** (OPEN-BUGS 00:10:16Z, addendum 00:24:15Z), every face older than the close (fin30 the same): `case WC(..)`,
+`CASEF() WC(..)` through a body; GNU's `__extension__`, `__real__`, `__imag__` before a call the text cannot see, and the D
+leg's `return __extension__ *p` (prefix_op() reads a `*` as unary after DEREF_KEYWORDS alone); and **an object-like macro's
+name in the text was never followed into its body** -- stmt_begins() asked follows() only inside an expansion, so `RET
+WITH(..)` with `#define RET return`, `y EQ WITH(..)` with `#define EQ =` and nine more ends were masks (kce17b.py, kce17d.py,
+kce17e.py, kce17f.py; GAP on fin30 and fin31; STMT_MACROS covered only bodies that open a statement). r32:e3 (the lexical
+cast arm) was killable too (kce17b CB4): it covered a body ending in case. Fixed: wit26/patch24i (DEREF_KEYWORDS gains the GNU
+five, which clang accepts; operand_at() takes the set, so the keyword arm reads nothing line P does not), wit26/patch24j (the
+follow runs in the text too). patch24j closes a listed gap (`E WITH(..)` after an empty macro: the first self-test of the
+candidate failed it, 01:10Z -- a flip, not a regression) and opens one fail-safe false red, listed (OZ3: a body closing a group
+the text opens). 38 rows added (gen26: 98); the fix's 11 mutants (r19-live/muts_r36.py): 9 killed, i4 equivalent by
+construction (stmt_start() answers first for else/do), j2 killed on valid C by row PN2p (a self-referential body).
+
+**What it costs**: patches 24i/24j change the close's code, so run31's 9-hour battery no longer describes it; the whole battery
+re-runs on the final bytes (run32.sh) after every argued survivor's probe and rg32 (fin30 vs fin32). Running from 02:06Z:
+r19-live/s33/k33/fin32chain2.sh. Record: work/nov03-mm1/mfl-kill-r24.txt. Not landed.
+
 ## 2026-12-07 (corona, 10:53Z-13:15Z): the kill check kills six survivors and finds a mask the draft opened
 
 **Kill check 1** (r19-live/s33/k33/kc31.out, 10:49-11:13Z; fin31 draft ae888863, r19-live/muts_r34.py, 38 mutants of patches
