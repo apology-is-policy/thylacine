@@ -1234,6 +1234,65 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 12:40Z onward: (cu) run and sabotaged; three tests repaired; round 1's P1 and the close (Stratum WIP `40d460af`)
+
+**The first run.** The Pi run of `13fad436` (RelWithDebInfo, hooks on)
+passed all four suites: `test_fs_destroy` 22/0, `test_send_recv` 72/0,
+`test_fs` 294/0, `test_fs_snapshot_lists` 37/0. The clone-unwind leg,
+which had timed out on CI as (cz), took 1.2 s against 8.9-9.5 s before.
+A sabotage tree (one switch per part of the fix) failed every leg on its
+target assertion except one. With the window cap read apart from the walk,
+the live-cap test still passed. Its hook's first commit had nothing to
+write, so it did not move the txg (sync.c's clean-commit short-circuit
+skips the advance), and the overwrite landed at the very txg the early
+read took. The race was never built. The hook now writes a third file
+first and asserts the overwrite lands past the seam's txg (6 vs 8); with
+the cap read apart it now fails (`9454acad`). The same run showed the
+rollback tests counting a free as "under the walk" after the walk's park
+had timed out; the hook now marks its exit.
+
+**Two more found by reading, not by running.** Grepping the tests for the
+removed wait found `fs_rollback_waits_for_the_scrub_extent_walk` in
+`test_fs_identity`, a suite the Pi run had not built: it asserted the
+fence. It now asserts the retire under the walk and the free after it
+(`05789adf`). And the destroy-beside-a-send test asserted only "no free
+under a walk"; a run where the retire never landed under one would pass.
+A first fix parked walks during the destroy, but a parked walk holds the
+extent lock the destroy takes before its retire, so each park timed out
+(7.7 s a run). The fix that held is a test hook just before the destroy's
+retire, where it holds no index lock: there the destroy waits for a walk
+to park, and the test asserts the retire landed under it, 5 of 5 at 1.2 s
+(`92069dab`). Every repaired test was run both ways on the Pi, the old
+fence restored at each retire site turning each positive control red.
+
+**Round 1 (Opus 5.5 xhigh, same family): 0 P0, 1 P1, 0 P2, 5 P3.** The
+P1 was mine, and real. `stm_extent_ds_has_cold` stayed a serial unpinned
+scan, and the login's promote asks it before taking `fs->global`
+(`stm_fs_promote_sealed_cold` -> `stm_sync_dataset_has_cold`, holding
+only the sync lock). I had written that the scan ran only under
+`fs->global` or at mount, and had not checked its callers. With the fence
+gone a destroy or a rollback could free its engine under it; the reviewer
+showed it with a unit fixture and a pinned control. Fixed as the send's
+walk: a pinned concurrent reader, plus a regression test that parks the
+production entry inside the engine at the destroy's retire hook. Has_cold
+unpinned in the sabotage tree, it exits on "freed under the cold scan";
+with the fence back, no retire lands under it. The P3s: the retry
+comment's premise (restated), a last-attempt failure that skipped its
+second walk (separate counters), the process-wide pin cost (documented,
+folded into (db)), PRODUCTION-PLAN's T0.88 row (superseded), and the dead
+`h->to_txg` with a HEADER wire doc that listed bytes the emitter never
+writes (both fixed; no wire change). Close `40d460af`.
+
+**Measured on the close's tree.** Mac (Debug, hooks on): full ctest 97/97
+(`test_fs_destroy` 9.0 s, `test_send_recv` 60.8 s); a hooks-off build of
+every target (99 objects, 0 warnings, after my script's first attempt
+configured it with tests on, which Stratum refuses); concurrency_mvcc
+clean at 7828 states and its three buggy cfgs each violated. The new test
+ran 3 of 3 on the Pi, and test_fs_destroy was 23/0 there. Round 2 is
+running on the fixes; it re-enumerates every reader outside `fs->global`
+beyond the `stm_fs_*` entries, since round 1's P1 was exactly such a
+reader.
+
 ### 11:50Z onward: (cu) taken ahead of (bw); the walk pinned, the fence gone (WIP Stratum `13fad436`, NOT RUN)
 
 **Why (cu) first.** (cz)'s CI timeout is (cu)'s fence, measured: a
