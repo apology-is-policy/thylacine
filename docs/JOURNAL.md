@@ -1234,6 +1234,78 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 08:47Z onward: (bw) eleven old tests rebuilt, round 1 found a P0, the close (WIP `0e0ab8df`, `49b1b9ca`)
+
+**Hosts.** kora still answered "websocket: bad handshake" at 08:47Z.
+The model checks ran on the Mac under the workstation lease again
+(nice 10, two workers).
+
+**The eleven.** The suite on `9268a8b5` had eleven cases that freed an
+inode below the dataset's highest and expected the next create to take
+it back. Since the retire split such an inode is retired. The hazards
+they guard are still real (the anchor and a freed inode with records
+left are reused), so each test still builds a reuse. Five now free the
+highest inode, so the anchor path runs (test_fs's rollback re-seed test
+frees f3, not f2; the dropped-file copy test makes dst first; the
+phase-8 walk makes w before a; the xattr reuse test makes rb before ra;
+test_9p's a/b/c fixture builds b/c at the root, then a, then moves b
+in). Six need a lower inode and use a new hook,
+`stm_fs_set_retire_off_for_test`, as when every cleanup leaves a record.
+One rmdir leg first lets a create take the churn's anchor, because an
+alloc takes the anchor before the scan. No assertion was weakened. The
+four binaries passed, and a sabotage that skips the rollback re-seed
+turned exactly the rollback test red. The full suite on `0e0ab8df` was
+98/98 (`iw/bw-ctest-2.log`).
+
+**Round 1** (Opus 5.5 xhigh, same family; `iw/review-bw-r1.md`): 1 P0,
+2 P2, 5 P3. The P0 is mine: a snapshot rollback raises the gen and cvers
+floors from a scan of the records that exist, and retire deletes
+records. Create a, free it (the anchor), snapshot, create c on a's ino
+(gen 1), create d, free c (retired): the rollback's floor is 1, and the
+next create gets c's (ino, gen) again. In the reviewer's reproduction a
+read through c's handle returned the new file's bytes; with retiring
+turned off (the control) it answered ESTALE. My self-audit had checked every claim in the retire's own code
+and the admission counts, and never asked what else had relied on a
+freed record staying. That was the exact question the "a new feature
+voids a safety proof elsewhere" lesson poses.
+
+The fix stays inside the floors' own contract (`inode.c`: the holders
+they protect, 9P fids and the Larder, die with the session a remount
+ends, so RAM is enough): a retire raises `retired_gen_floor` and
+`retired_cvers_floor` past the deleted record, the re-seed keeps them,
+and the rollback folds them in. I first weighed keeping the record that
+holds the highest gen as a second anchor, which would also cover a
+remount before the rollback, then found the specification already
+gives that up ("a file handle does not survive a rollback and remount")
+and the floors were never persistent. Two tests (gen and cvers) are red
+with the fold skipped (sabotage 17). In the spec the reviewer's P2 was
+right: I had ruled out Retire with Rollback on a false premise, and its
+floor counted gens the C scan cannot see. Now they combine (Remount off
+with rollback), the floor is taken over the records plus the retired
+floors, and a new buggy config takes the records alone and violates
+TupleUniqueAllTime and CversUniqueAllTime, each checked alone. All 20
+inode configs re-ran: healthy pass (`inode_retire_rollback` 320,735
+states), buggy fire.
+
+The P3s: stale "a free deletes the record" contracts and ARCH
+overclaims fixed; a test with a live record at j+64 reached through the
+kept run of 63 tombstones (red under the sabotage that trims it); an
+unreadable neighbour slot no longer fails an unrelated unlink (it
+counts as a slot that guards), four tests red with the old error
+return; the admission oracle's pooled spare puts closed with a reason;
+the legacy sweep goes to the operator (vote 188).
+
+**A wrong turn of my own, caught.** The first inode model re-run
+overlapped my spec edits: `tlc-mac.sh` copies the spec per config, so
+some configs ran the old model and some a half-edited one. I threw that
+run away and re-ran after the last edit. Also found while closing:
+the retire-off hook's field was read outside
+`STRATUM_BUILD_TESTING_HOOKS`, so a hooks-off build would not compile;
+it is guarded, and a hooks-off build of the library (99 objects) passes.
+
+The full suite on `49b1b9ca` is 98/98 (`iw/bw-ctest-6.log`). Round 2 is
+running on it.
+
 ### 07:39Z onward: (bw) built, checked on the Mac, tested both ways; (cy) found; the retire split (WIP `9268a8b5`, `c052ba85`)
 
 **Hosts.** kora's tunnel still answered "websocket: bad handshake" at
