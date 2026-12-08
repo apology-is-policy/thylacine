@@ -115,30 +115,21 @@ _Static_assert((2u * SRVCONN_BULK_MSIZE) >= SRVCONN_BULK_MSIZE,
 // (sys_srv_connect_handler) is sized to this.
 #define SRVCONN_PATH_MAX  64u
 
-// Per-op client-side deadlines (ns). The kernel's synchronous p9_client
-// dispatches every blocking 9P op through `srvconn_client_recv`, which
-// is `tsleep`-bounded by `cn->client_deadline_ns`. Each production site
-// that initiates a blocking op MUST set a fresh deadline first
-// (`srvconn_set_client_deadline(cn, timer_now_ns() + DEADLINE_NS)`) —
-// otherwise the default 0 reads as "no deadline" and a hung corvus
-// wedges the caller indefinitely.
+// The kernel 9P client's handshake deadline (ns). `srvconn_attach_dev9p_root`
+// (open=connect / SYS_ATTACH_9P_SRV) arms it on the conn before the Tversion
+// and clears it once the session is OPEN. While armed it bounds the client's
+// blocking recv and its read-role wait (`srvconn_client_recv`) and, through
+// the transport's deadline op, a back-pressured Tattach's wait for room (vote
+// M70). A steady-state op takes no deadline (#841): a reply abandoned in
+// flight would desync the shared byte stream, so a blocked op is killable
+// instead, as on Plan 9's and Linux's 9P mounts.
 //
-// Handshake (Tversion + Tattach + optional Twalk + Tlopen on a brand-
-// new connection): the kernel does no userspace crypto on this path;
-// every op is small (≤ msize) and corvus's server side just shuffles
-// 9P frames. 5 seconds is comfortable headroom over QEMU-emulated
-// AArch64's worst-case scheduling jitter without papering over a
-// legitimately-hung server. Caller path:
-// `srvconn_attach_dev9p_root` (open=connect / SYS_ATTACH_9P_SRV).
+// Handshake (Tversion + Tattach on a brand-new connection): the kernel does
+// no userspace crypto on this path; every op is small (<= msize) and the
+// server just shuffles 9P frames. 5 seconds is comfortable headroom over
+// QEMU-emulated AArch64's worst-case scheduling jitter without papering over
+// a legitimately-hung server.
 #define SRVCONN_HANDSHAKE_DEADLINE_NS  (5ull * 1000ull * 1000ull * 1000ull)
-
-// Steady-state read/write (after handshake): corvus may run Argon2id
-// (m_cost=16 MiB) + AEGIS-256 + ML-KEM-768 in a single verb dispatch
-// before staging the response. 30 seconds covers the worst-case
-// userspace crypto budget on emulated targets; on hardware verb
-// dispatch completes in well under a second. Caller paths:
-// `sys_read_for_proc` / `sys_write_for_proc` KOBJ_SRV arms.
-#define SRVCONN_OP_DEADLINE_NS  (30ull * 1000ull * 1000ull * 1000ull)
 
 // Connection lifecycle. A SrvConn is born LIVE and transitions once,
 // to TORN, at teardown — a corvus crash/exit, a connection close, or a

@@ -1878,6 +1878,68 @@ void test_9p_srvconn_transport_backpressured_open_session_takes_no_deadline(void
     TEST_ASSERT(arrived, "its frame reached c2s once the server drained it");
 }
 
+// A reply on the tag of a sync op whose frame still waits for room in c2s
+// answers a request the server never received: the demux latches the session
+// dead and the op fails. Applied, it would free the tag with the frame still
+// to go out, and a later op could take that tag and put a second request on
+// the wire under it (I-10). The server guesses the tag here: the one sync op
+// in flight, beside async Twrites that fill c2s.
+void test_9p_srvconn_transport_backpressured_guessed_reply_kills_the_session(void) {
+    struct bp_rig r;
+    bp_setup(&r, false);
+    r.drain = BP_DRAIN_RECV;
+    bool premise = bp_premise(&r);
+    bool submitted = premise;
+    for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
+    bool no_reader = submitted && bp_c2s_full(&r) && !g_sc_client.reader_active;
+    bool spawned = no_reader && bp_spawn(&r);
+    if (spawned)
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && g_sc_client.reader_active &&
+                              g_sc_client.send_waiters == 0u);
+    // c2s holds the async Twrites alone: the writer's frame is off the wire.
+    bool pumping = spawned && bp_all_asleep(&r) && g_sc_client.reader_active &&
+                   g_sc_client.send_waiters == 0u && g_bp_returned == 0u &&
+                   bp_c2s_used(&r) == r.fit * r.frame;
+    u32 tag = 0, next = 0;
+    struct p9_rpc *owner = NULL;
+    if (pumping && p9_session_next_sync_owned(&g_sc_client.session, &tag)) {
+        next = tag + 1u;
+        if (!p9_session_next_sync_owned(&g_sc_client.session, &next))
+            owner = (struct p9_rpc *)p9_session_owner(&g_sc_client.session, tag);
+    }
+    bool found = owner && !owner->on_complete && owner->tag == (u16)tag;
+    bool returned = false;
+    if (found) {
+        // An Rwrite for that tag, accepting the writer's count.
+        u8 req[BP_PREFIX];
+        for (u32 i = 0; i < BP_PREFIX; i++) req[i] = 0;
+        for (u32 i = 0; i < 4u; i++) {
+            req[i] = (u8)(r.frame >> (8u * i));
+            req[P9_HDR_LEN + 4u + 8u + i] = (u8)(g_bp_count >> (8u * i));
+        }
+        req[4] = P9_TWRITE;
+        req[5] = (u8)(tag & 0xffu);
+        req[6] = (u8)(tag >> 8);
+        bp_answer(&r, req);
+        TEST_YIELD_UNTIL_SOFT(g_bp_returned == 1u);
+        returned = g_bp_returned == 1u;
+    }
+    int wrc = g_bp_rc[0];
+    bool dead = g_sc_client.dead;
+    bool async_failed = r.nasync == r.fit;
+    for (u32 i = 0; i < r.nasync; i++)
+        if (!g_bp_async[i].done || g_bp_async[i].status >= 0) async_failed = false;
+    bp_teardown(&r);
+    TEST_ASSERT(premise, "premise: an OPEN client whose c2s holds >= 2 Twrites and a Tfsync more");
+    TEST_ASSERT(no_reader, "premise: c2s full of async Twrites and no reader elected");
+    TEST_ASSERT(pumping, "premise: the sync writer asleep holding the reader role, its frame not in c2s");
+    TEST_ASSERT(found, "premise: its tag, the one sync op's in flight");
+    TEST_ASSERT(returned, "the reply on its tag ended its wait");
+    TEST_ASSERT(dead, "and latched the session dead");
+    TEST_ASSERT(wrc < 0, "the writer failed");
+    TEST_ASSERT(async_failed, "and every async Twrite completed with an error");
+}
+
 void test_9p_srvconn_transport_backpressured_send_wakes_on_room_observe_park(void) {
     bp_observe_leg(false, true);
 }
@@ -2217,7 +2279,7 @@ void test_9p_srvconn_transport_second_attach_refused(void) {
     TEST_ASSERT(live && c1_live, "the first mount's conn and client live on");
 }
 
-// Every wait of the attach's handshake ends at its deadline (vote M70). A
+// The handshake's wait for room ends at its deadline (vote M70). A
 // server that answers Tversion before it reads c2s and then goes quiet: here
 // Rversion is staged, and c2s holds an EL0 client's bytes from before the
 // take, leaving room for the Tversion and not the Tattach, which waits for
@@ -2325,6 +2387,73 @@ void test_9p_srvconn_transport_handshake_room_wait_ends_at_the_deadline(void) {
     TEST_ASSERT(g_hs_root == NULL, "the attach failed");
     TEST_EXPECT_EQ(g_hs_err, -T_E_IO, "with -EIO, as a slow Rversion fails it");
     TEST_ASSERT(took >= SRVCONN_HANDSHAKE_DEADLINE_NS, "after waiting out the deadline");
+    TEST_ASSERT(!live, "and tore the conn down");
+    TEST_ASSERT(exited, "the attaching thread exited");
+}
+
+// As above, but the server stages Rattach after Rversion, still reading
+// nothing: a reply to a Tattach that never reached the wire. The demux fails
+// closed, and the attach fails -EIO at once. Applied, the Rattach would make
+// the session OPEN, and the Tattach's room wait would then take no deadline:
+// the attach would wait for the rescue.
+void test_9p_srvconn_transport_handshake_early_rattach_fails_the_attach(void) {
+    g_hs_ran = 0u; g_hs_err = 0x7BAD; g_hs_root = NULL; g_hs_exited = false;
+    g_hs_t0 = g_hs_t1 = 0;
+    struct Proc *who = make_test_proc();
+    struct SrvConn *cn = who ? srvconn_create(0, who->pid, PRINCIPAL_INVALID, false, 0,
+                                              PRINCIPAL_INVALID, SRVCONN_MSIZE) : NULL;
+    int tvlen = -1;
+    if (cn) {
+        u8 tv[64];
+        if (p9_session_init(&g_hs_session, 0, srvconn_msize(cn)) == 0) {
+            tvlen = p9_session_send_version(&g_hs_session, tv, sizeof(tv), NULL, 0);
+            p9_session_destroy(&g_hs_session);
+        }
+    }
+    u32 cap = cn ? cn->c2s.cap : 0u;
+    bool premise = cn && tvlen > 0 && hs_fill_c2s(cn, (u32)tvlen + HS_ROOM_LEFT) &&
+                   sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
+                   sc_stage_reply(cn, P9_TATTACH, 0) == 0;
+    struct Thread *t = NULL;
+    u64 rescue_at = timer_now_ns() + SRVCONN_HANDSHAKE_DEADLINE_NS + HS_SLACK_NS;
+    if (premise) {
+        g_hs_cn  = cn;
+        g_hs_who = who;
+        t = thread_create(kproc(), hs_attacher);
+        if (t) ready(t);
+    }
+    bool on_its_own = false;
+    if (t) {
+        while (__atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) < 2u && timer_now_ns() < rescue_at)
+            sched();
+        on_its_own = __atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) >= 2u;
+    }
+    // Teardown sets EOF and leaves the counts: the Tversion went in and the
+    // Tattach did not, and both replies were read.
+    u32 c2s_left = cn ? cn->c2s.count : 0u;
+    u32 s2c_left = cn ? cn->s2c.count : ~0u;
+    bool live = cn && srvconn_is_live(cn);
+    if (cn) srvconn_teardown(cn);   // the rescue, when it is one
+    bool exited = true;
+    if (t) {
+        TEST_YIELD_UNTIL_SOFT(g_hs_exited);
+        exited = g_hs_exited;
+        if (exited) test_kthread_join_free(t, &g_hs_exited);
+    }
+    u64 took = g_hs_t1 > g_hs_t0 ? g_hs_t1 - g_hs_t0 : 0;
+    if (g_hs_root) spoor_clunk(g_hs_root);
+    if (exited) {
+        if (cn) srvconn_unref(cn);
+        drop_test_proc(who);
+    }
+    TEST_ASSERT(premise, "premise: a conn whose c2s has room for the Tversion and not the Tattach, Rversion and Rattach staged");
+    TEST_ASSERT(t != NULL, "premise: the attaching thread");
+    TEST_ASSERT(on_its_own, "the attach returned before the rescue");
+    TEST_ASSERT(took < SRVCONN_HANDSHAKE_DEADLINE_NS, "before the handshake's deadline");
+    TEST_EXPECT_EQ((u64)c2s_left, (u64)(cap - HS_ROOM_LEFT), "the Tversion went in and the Tattach did not");
+    TEST_EXPECT_EQ((u64)s2c_left, 0ull, "both replies were read");
+    TEST_ASSERT(g_hs_root == NULL, "the attach failed");
+    TEST_EXPECT_EQ(g_hs_err, -T_E_IO, "with -EIO");
     TEST_ASSERT(!live, "and tore the conn down");
     TEST_ASSERT(exited, "the attaching thread exited");
 }

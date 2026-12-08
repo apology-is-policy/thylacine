@@ -149,9 +149,11 @@ struct p9_transport_ops {
     // The instant (timer_now_ns) at which the backend's blocking recv gives
     // up, 0 for none. NULL-permitted: no deadline. While the session is not
     // yet OPEN, a back-pressured frame's wait for room ends there too, so a
-    // server that answers before it reads its requests cannot hold the
-    // handshake past the deadline its recv already has (vote M70). Called
-    // under the 9P client's c->lock, so it must not sleep or take a lock.
+    // server that answers Tversion before it reads its requests and then goes
+    // quiet cannot hold the handshake past the deadline its recv already has
+    // (vote M70); one that answers the unsent Tattach early kills the session
+    // at the demux. Called under the 9P client's c->lock, so it must not sleep
+    // or take a lock.
     u64 (*deadline)(void *ctx);
 
     // Opaque pointer the backend uses for its state (e.g., a pointer

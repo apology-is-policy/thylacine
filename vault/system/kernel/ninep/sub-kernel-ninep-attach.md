@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-07
+updated: 2026-12-08
 ---
 ## A closer entry may be a job alone (B-3h2, 2026-10-29)
 
@@ -182,7 +182,10 @@ each step's ordering is load-bearing):
    (vote M70) -- a server that answers Tversion before reading the bytes an
    EL0 client left in c2s, then goes quiet, fails the attach -EIO at the
    deadline (`9p_srvconn_transport.handshake_room_wait_ends_at_the_deadline`;
-   [[sub-kernel-ninep-client]]).
+   [[sub-kernel-ninep-client]]). An Rattach staged before the Tattach is on
+   the wire answers an unsent op: the demux fails the session closed and the
+   attach fails -EIO at once (R19,
+   `9p_srvconn_transport.handshake_early_rattach_fails_the_attach`).
 4. `p9_attached_create` with n_uname = `who->principal_id`, or
    `PRINCIPAL_NONE` when caped (nothing identity-bearing crosses to a
    server whose ids are foreign), and **msize = recv_cap = `srvconn_msize(cn)`** —

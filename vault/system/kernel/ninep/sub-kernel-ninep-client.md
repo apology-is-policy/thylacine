@@ -23,7 +23,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-07
+updated: 2026-12-08
 ---
 ## A walk that finds the fid table full (FT-2, 2026-11-30; ARCH 21.12)
 
@@ -319,6 +319,9 @@ as the recv's does, so the send loop finds it dead and the attach fails -EIO
 ([[sub-kernel-ninep-attach]]); an OPEN session takes no deadline there (#841).
 Witnesses `9p_srvconn_transport.handshake_room_wait_ends_at_the_deadline` (the
 real attach) and `9p_srvconn_transport.backpressured_open_session_takes_no_deadline`.
+The session cannot turn OPEN under that wait: an Rattach read before the
+Tattach is on the wire answers an unsent op, which the demux fails closed
+(below; `9p_srvconn_transport.handshake_early_rattach_fails_the_attach`).
 Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump` over a SrvConn, and
 `spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, `spoor_transport.backpressured_send_fails_once_the_server_stops_reading` and
 `spoor_transport.backpressured_self_pump_ends_at_a_death` (a death with no
@@ -601,6 +604,21 @@ results zero-copy alias the per-op `reply_buf`; `client_run` keeps that
 buffer alive past return via the single `c->done_reply_buf` slot (freed at
 the next completion or destroy, under the lock) so the public op's copy-out
 is valid.
+
+**A reply to an op whose frame is off the wire** (R19, 2026-12-08). A sync op
+registers on its tag before `client_send_flow`, and a back-pressured frame
+waits in its spill with `c->lock` dropped, so a reader can read a reply on
+that tag before the request is on the wire. `struct p9_rpc::pushed` (sync
+only) is set at the push, in the same `c->lock` hold, and the demux latches
+the session dead on a reply to a sync owner without it -- the posture of the
+progress arm (a guessed reply on a private client) and the Rflush arm (an
+Rflush for a Tflush still staged). Applied, such a reply freed a tag whose
+frame was still to go out: a later op could take the tag and put a second
+request on the wire under it (I-10), and a handshake's early Rattach made the
+session OPEN. An async op registers and pushes in one hold, so it is never
+seen unpushed; the transport's all-or-nothing send makes the check exact.
+Witnesses `9p_srvconn_transport.backpressured_guessed_reply_kills_the_session`,
+`9p_srvconn_transport.handshake_early_rattach_fails_the_attach`.
 
 **The demux counter suite + the ownerless taxonomy** (#210).
 `demux_frame_locked` is the sole mutation site for six per-client

@@ -12,7 +12,7 @@ hazards: [haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-07
+updated: 2026-12-08
 ---
 ## Admission (October 1, D7)
 
@@ -488,9 +488,9 @@ Constants: `SRVCONN_MSIZE` 32 KiB (default class) · `SRVCONN_BULK_MSIZE`
 128 KiB (the DMSRVBULK class; = `SYS_RW_MAX`, so one max byte-I/O
 syscall maps to one RPC) · ring cap = 2× class (2×64 KiB default,
 2×256 KiB bulk — heap, owned by the conn, NOT #65-charged; bounded by
-`SRV_MAX_CONNS` instead) · `SRVCONN_HANDSHAKE_DEADLINE_NS` 5 s ·
-`SRVCONN_OP_DEADLINE_NS` 30 s (sized to corvus's worst-case
-Argon2id+AEGIS+ML-KEM verb on emulated targets) · `SRVCONN_PATH_MAX` 64
+`SRV_MAX_CONNS` instead) · `SRVCONN_HANDSHAKE_DEADLINE_NS` 5 s (the
+only client deadline: the steady-state client runs none, #841; the 30 s
+`SRVCONN_OP_DEADLINE_NS` it replaced is gone) · `SRVCONN_PATH_MAX` 64
 · `SRVCONN_ROOT_FID` 1. Kernel-internal struct — no size assert; only
 the magic offset is pinned.
 

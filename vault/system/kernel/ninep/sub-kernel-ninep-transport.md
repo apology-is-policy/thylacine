@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-07
+updated: 2026-12-08
 ---
 ## Purpose
 
@@ -102,8 +102,10 @@ struct p9_transport_ops {
 - `deadline` (vote M70, 2026-12-07; NULL-permitted): the instant
   (`timer_now_ns`) at which the backend's blocking recv gives up, 0 for none.
   While the session is not yet OPEN, the 9P client's back-pressured room wait
-  ends there too ([[sub-kernel-ninep-client]]), so a server that answers before
-  it reads its requests cannot hold the handshake past its recv's deadline.
+  ends there too ([[sub-kernel-ninep-client]]), so a server that answers
+  Tversion before it reads its requests and then goes quiet cannot hold the
+  handshake past its recv's deadline; one that answers the unsent Tattach
+  early kills the session at the demux (R19).
   Called under `c->lock`: it must not sleep or take a lock.
   `p9_transport_deadline` answers 0 for a NULL op and for a CLOSED transport,
   whose next send fails at once. Only srvconn has one; spoor, loopback and mq

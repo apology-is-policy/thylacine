@@ -551,6 +551,12 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
             if (drc < 0) client_mark_dead_locked(c, false);
             return;
         }
+        // A sync op registers before its send, and a back-pressured frame waits
+        // in its spill with c->lock dropped: a reply on its tag then answers a
+        // request the server never received. Fail closed, as the progress and
+        // Rflush arms do. Applied, it would free a tag whose frame is still to
+        // go out, and a handshake's Tattach would make the session OPEN.
+        if (!owner->pushed) { client_mark_dead_locked(c, false); return; }
         if (len > c->recv_cap) { client_mark_dead_locked(c, false); return; }  // defensive
         client_copy(owner->reply_buf, c->transport.recv_buf, len);
         owner->reply_len = (int)len;
@@ -966,7 +972,9 @@ static void client_park_for_progress_locked(struct p9_client *c, size_t room) {
 // ever, while the recv beside it is bounded. The client is private until the
 // handshake ends, so the lapse latches it dead as the recv's does, and the send
 // fails as a slow Rversion fails the attach. An OPEN session takes no deadline:
-// a lapse would abandon a shared session's in-flight ops (#841).
+// a lapse would abandon a shared session's in-flight ops (#841). The session
+// cannot turn OPEN under this wait: an Rattach that comes before the Tattach is
+// on the wire is a reply to an unsent op, which the demux fails closed.
 enum { ROOM_READ, ROOM_RETRY, ROOM_UNWIND };
 struct room_wait_ctx { struct poll_waiter *reply, *room; };
 static int room_wait_cond(void *arg) {
@@ -1202,6 +1210,7 @@ static int client_send_flow(struct p9_client *c, size_t built_len,
         // lasts (ARCH 21.12: a walk on a full table waits for that slot).
         int src = p9_transport_send(&c->transport, frame, built_len);
         if (src == 0) {                                             // whole frame sent
+            rpc->pushed = true;      // a Tflush sent for me finds it set already
             client_frame_pushed_locked(c, frame, built_len);
             rc = 0;
             break;
@@ -1465,6 +1474,7 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
     rpc.dead        = false;
     rpc.be_reader   = false;
     rpc.sending     = false;
+    rpc.pushed      = false;
     rpc.reply_len   = 0;
     rpc.on_complete = NULL;          // sync (WAKE_RENDEZ): the submitter waits
     rpc.noted       = false;
@@ -1737,6 +1747,7 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
     rpc->apply_rc  = 0;
     rpc->out       = NULL;          // async: the result goes to on_complete
     rpc->sending   = false;
+    rpc->pushed    = false;         // sync-only: registered and pushed in one lock hold
     rendez_init(&rpc->rendez);      // unused for async, but kept inert
     p9_session_mark_async(&c->session, tag);
     client_register(c, tag, rpc);

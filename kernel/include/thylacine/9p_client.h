@@ -151,6 +151,9 @@ struct p9_rpc {
     bool           sending;    // registered, but still getting a frame onto the
                                // wire (the #349 send park, a flush's staging):
                                // the reader-role handoff skips me
+    bool           pushed;     // sync only: my frame is on the wire, so a reply
+                               // may answer me (the demux fails closed on one
+                               // that comes sooner)
     int            reply_len;  // bytes in reply_buf (valid iff done)
     u8            *reply_buf;  // SYNC: kmalloc'd recv_cap bytes; ASYNC: NULL
     struct Rendez  rendez;     // SYNC: the submitter sleeps here; reader wakes it
