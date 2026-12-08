@@ -1234,6 +1234,65 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 01:52Z onward: (cg) -- io_uring's rests go in from one submitter (vote 175), landed (`ffe649d8`)
+
+An io_uring entry belongs to the thread that put it in: when that thread
+exits, the kernel cancels it, or fails the retry it would run as that
+thread with `-EFAULT`. The thread reaping a completion put other ops'
+rests and retries in itself, and could return and exit with them in
+flight. Vote 175: one thread per device, alive from open to close, puts
+in every entry after an op's first. The reaper hands the op over under
+the device lock and waits for the answer, so callbacks still run only on
+the reaper and a rest that cannot go in fails the op as before.
+
+(cg) was filed as a bound that "could" fire under churn. It is a real
+failure. A test on the Pi's SD card reads a cold file cut into 16 KiB
+entries, with every look at the ring made by a thread that drops the
+file's pages, looks once and exits. With the code before (cg), every
+round met `-EFAULT` 64 times in a row and failed `STM_EIO` (4 of 4
+rounds, three runs); with the submitter, none did.
+
+Round 1 (Opus 5.5 xhigh, model start and end the same): 0 P0, 0 P1,
+0 P2, 4 P3, and the reviewer reproduced my sabotage numbers on the Pi.
+F1, a forked child hanging at its first rest, was wider than reported:
+the child shares the ring, so anything it put in or reaped would take
+the parent's completions, and its close would join a thread it does not
+have. Now a device refuses every ring operation in another process,
+before taking any lock. F2: the submitter blocked fault signals too, and
+nothing tested its mask; faults now reach it, and a test reads its
+`SigBlk`.
+
+Wrong turns, and what caught them:
+
+- My first sabotage table on the Pi timed out at S2 (the fork guard
+  removed). The harness forks a child per test, so killing the runner
+  orphaned the hung test process; and the driver died before restoring
+  the source, so the Pi copy kept the sabotage. The driver now kills the
+  process group and restores in a `finally`.
+- The fork test then failed on a "clean" tree, in one session only, and
+  passed 51 times after. I tested and refuted three explanations
+  (writeback after a build: 0.7 MB dirty; stdin from the ssh channel;
+  the full binary versus the test alone) before finding it was mine
+  again: I had shipped the fixed source with tar, which keeps the Mac's
+  mtime, older than the object the sabotage had built, so the build
+  recompiled nothing. Reproduced step by step: 0 objects rebuilt, the
+  child in a futex wait (syscall 98), and after a `touch` 1 object
+  rebuilt and green. The test now reports where a slow child is (its
+  syscall, kernel wait and state), which named the futex at once. Rule
+  recorded: extract with `tar -xmf`, and count the objects a build
+  compiled before a run counts.
+- The Pi's full Debug suite reached ten ctest caps. A deadlock in the
+  hand-off would look the same, so I built the base `ae38203a` on the
+  same Pi: the same ten time out, and per-case times match (cg/base
+  median 1.01 over 476 cases). The caps are CI's, not a Pi's: enqueued
+  as OPEN-BUGS (cw), a gate-calibration item.
+
+Evidence: Pi test_bdev 27/27; sabotage 4 of 4 red, each on its own test
+only (`stratum-private/iw/cg-sab4.log`); Mac Debug suite 97/97 at
+`-j4`; CI run 47976073890 green but main's T1.1 TSan pair, with no race
+signature outside main's last four runs. Landed as `ffe649d8` (a squash
+of five WIP commits over `ae38203a`).
+
 ### 01:15Z onward: the table, a timeout that was my gate's again, CI, (ce) landed (`ae38203a`)
 
 Sabotage run 6 on `f98d2c1a`: 24 red, and S8 ("the reclaim frees
