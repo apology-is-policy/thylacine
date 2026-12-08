@@ -23,6 +23,50 @@ needed the operator.
 
 ---
 
+## 2026-12-08 (corona, 16:09Z-16:58Z): three argued survivors die on valid C -- S29-60, S29-61; fin34
+
+After the compaction the first owed item was rg33 (fin30 vs fin33 over 2892 shapes, 171 divergences, 13 "MASK?" = red on
+fin30, clean on fin33). Joining clang's classes (s33/k33/rgcls33.py over every cls output, cls_rgm33a.out for the six none
+held): the 12 rg31 already named plus S17wk7 (`D(volatile *h = o, *g = o)`, `#define D(...) u32 __VA_ARGS__`: `*g = o` is a
+declarator) are all clang-clean false reds that patch24l's run of words now reads right. 152 divergences are masks fixed,
+5 sit on units clang cannot parse, 1 is the listed OZ3. No mask opened. eq18's controls cross-check: every oc shape is an
+rg33 divergence; 7 fj shapes are not, each equal on both checkers (3 red where clang sees, 2 fail-safe reds, 2 invalid).
+
+A correction to my own resume note: it said eq12, eq12b, eq6e and eq6eb showed 0 divergences on fin33. They show 76, 118,
+232 and 9 -- the argued survivors' known local divergences, per site equal to fin30's except eq6e MB4 46/9 -> 48/10
+(S23:DH2, reached through patch24j's object-like follow; the whole MB4 mutant is EQUAL there). The note had summarized
+"no new divergence" as "0".
+
+The second item, r31:h4's one divergence (q12:OY3), was the same invalid-C unit rounds 22 and 23 named, and the disposition
+"argued equivalent on valid C" rested on it: an argument cannot open more, because it pre-expands in isolation and
+`OPEN` alone is an unterminated `ONE(`. A paste does not pre-expand. `#define OPENP4(m) ( O ## m` with `OPENP4(PEN) Q ({ u32
+*h = 0, *g = 0; ... }), 0) )` is valid GNU C whose expansion writes `*g = 0` through the file's volatile g; fin33 is red, the
+whole h4 mutant clean (s33/k33/kh4v.py HV3, HV4). S29-60 enqueued at 16:23:22Z, before any fix. The same question put to
+every survivor whose one divergence was on an invalid unit (g6, y4, y9, MB4; round 23's divrun35 list) killed two more:
+r26:y9 by a painted macro name used as a block-scope declarator (`ID(TT ID)(volatile u32 *h); *h = 1;`: fin33 exact, y9
+red; kh4w P2, P4), and rv18:MB4 by S23:SZ2 made valid -- its UQ, defined nowhere, defined in a header the text cannot see as
+`"q"; ({ d = i; b; })` leaves the text's view unchanged (fin33 clean: the listed gap F refuses) while MB4 goes red (kmb4
+SV1, SV3). g6 and y4 stand: their group follows a stringized end, which valid C admits only as an asm operand, an
+expression (kh4w Y1-Y4). The checker was right on every one of these units; the self-test lacked the cases, and the record
+-- GATES.md's "25 argued equivalent" among it -- stated three false dispositions.
+
+The same probe set turned up two things about fin33 itself. Y3 (an asm operand `S(r) (WITH(volatile u32 *h, o, *h))`, WITH
+in a header the text cannot see) is clean where clang sees an access: the listed gap "a call of a word the text cannot see
+... after a `(`", refused by F in every compiled unit (fin30 the same). And `T (f)(volatile u32 *h); *h = 1;` with T a
+typedef the text knows is red where clang is clean (kpr R1, R6; kpr2): unseen_word() counts a typedef's name as a word the
+text cannot see, since it may name a function-like macro too, so the parameter is read as a block-scope pointer to
+volatile. That is fail-safe by design but unlisted -- the listing even implies a known type reads right (`void lk(T cb(u32
+*g))` with T no type the text knows). S29-61 (16:37:29Z, older): listed (wit26/doc28.py), not fixed, because trusting a
+typedef's name would open a mask wherever a header the text cannot see defines a macro of that name.
+
+Rows +7 (gen26 143 T rows: HV3 HV4 [PTR], P2 P4 [], SV1 SV3 [] as listed gaps, R1 as a listed false positive). vg34 checks
+HV3 and HV4 by clang -E, because F cannot read a paste's step in clang's scratch space and calls them "not understood"; a
+doctored expected store fails that check. A first build (f34a) was stopped mid-self-test when MB4's kill turned up; f34b =
+fin34 a09bfff2 (fin33's logic, 12 lines differ): self-test 2016 cases, 365 through clang; h4, y9, MB4 KILLED by the new rows
+(s33/k34/kc36a-c.out). The seven subs eq6e skips are muts_r26's g5 g5b h4 u2 u3 p3 y5 y8, every one SKIP in disc31 with no
+anchor in fin33. run34 (the battery on fin34) started 16:57:18Z. Open: g6's and y4's arguments, and every whole-equal
+argued survivor, attacked the same way in round 25 (brief updated).
+
 ## 2026-12-08 (corona, 02:11Z-16:10Z): the fix's self-audit finds S29-58 and S29-59; fin33 verified
 
 The S29-57 fix (fin32 = f32g, self-test 1971/365 at 02:09Z) was self-audited before its battery. Adding GNU's
