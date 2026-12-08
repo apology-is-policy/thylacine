@@ -1297,7 +1297,28 @@ was my script's aim, not a hollow witness: I had pointed it at
 checks the slot read is pinned, while CU_SAB_7 unpins only around the walk
 hook. On the two tests that park in that hook it is red ("retired engine
 freed under the walk"), and both pass clean; the script is corrected.
-CI `ci/cu-1` (run 48096856706) running.
+
+**CI and the land.** `ci/cu-1` (run 48096856706): 26 of 29 jobs green
+over two attempts. In the first, macOS clang off and tsan never got a
+runner (0 steps, cancelled); the re-run turned off green. The three TSan
+jobs fail only main `ffe649d8`'s own set, checked against main's run
+47981197063 by subtest and race site, not by test name: test_btree_engine
+`engine_lf2_concurrent_reader_vs_commit` (`eng_leaf_put`) and
+test_compound_ops_concurrent `per_inode_*` (the fs.c test-hook flags,
+owned under T1.1). macOS added `per_inode_reflink_disjoint_files_shared_parent`
+at fs.c:11979 in `fs_reflink_locked`; its report shows a 4-byte
+write-write at the inlined `fs_data_iset_locked`, i.e. the known
+`data_iset_fail_next` flag, reported at the caller. No new race site.
+The first land attempt passed a relative message path to a script that
+`cd`s first: its posture and ASCII greps returned 2 on the missing file,
+which `&&` does not catch, and only `commit-tree` stopped it, before any
+push. The script now resolves the path and refuses a missing or empty
+file (checked with a missing file: exit 2). Landed as the squash
+`bfb971e1` on Stratum main (tree `316363df` = `198ff21d`'s, parent
+`ffe649d8`); GitHub verified, `~/projects/stratum` fast-forwarded;
+Codeberg stays behind (337 commits, no credentials here). OPEN-BUGS
+(cu) (cz) (dc) closed, S6 recorded and closed as (dd); (db) stays open
+for its vote. Next: rebase (bw) onto `bfb971e1`.
 
 ### 12:40Z onward: (cu) run and sabotaged; three tests repaired; round 1's P1 and the close (Stratum WIP `40d460af`)
 
