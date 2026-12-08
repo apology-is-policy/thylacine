@@ -1234,6 +1234,51 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 11:50Z onward: (cu) taken ahead of (bw); the walk pinned, the fence gone (WIP Stratum `13fad436`, NOT RUN)
+
+**Why (cu) first.** (cz)'s CI timeout is (cu)'s fence, measured: a
+destroy's or clone unwind's retire took the extent index's lock while
+holding `fs->global` EX, and a live send's walk holds that lock for its
+whole length. Stewardship puts it ahead of (bw), whose round-2 fixes
+wait at `df405291`. No vote was needed: `stm_btree_engine_retire`'s own
+contract (btree_engine.h) already says pinned concurrent readers are what
+its EBR deferral protects, so the walk becomes one.
+
+**The change** (branch `cu`, off Stratum main `ffe649d8`):
+`stm_extent_iter_ds` resolves the engine inside each attempt's pin and
+reads it with the concurrent scan, still under the extent lock (so it
+sees each extent op whole); the two fence wrappers are gone and fs.c
+retires through the dataset index directly; every _concurrent engine
+call in `extent_index.c` now resolves inside the pin covering it.
+
+**Wrong turns caught.** (1) My first "replaced tree" test compared the
+engine pointer before and after a failed walk, but
+`stm_dataset_index_get_engine_pinned` drops the pin while it waits for
+the dataset lock, so the old engine can be freed and a new one allocated
+at the same address. I replaced the compare with "walk once more": every
+swap is followed by a commit that waits at its txg advance for the lock
+the walk holds, so no second swap lands. (2) Receive writes extents
+without the fs lock, and its writers resolved the engine before
+pinning. The old fence was what closed that window, so all resolves
+moved inside the pin. (3) The bootstrap doc's node-lifetime argument
+leaned on the serial lock. I re-derived it: commits flush before
+`stm_extent_index_advance_txg`, so a node freed while a walk holds the
+lock cannot be given out again before the walk ends.
+
+**Found and enqueued** (OPEN-BUGS): (da), round 2's P3-2, the u32 cvers
+under a u64 floor. (db): the live walk still holds the extent lock, so
+writers and every commit wait for a send's collect, and a snapshot
+send holds the dataset lock for its whole walk. That needs a design vote.
+(dc): a live send read its cap and walked under separate acquisitions of
+the lock, so a commit plus an overwrite in between dropped a range. It
+is folded into this chunk, and the walk now reports the txg it saw.
+
+**Where it stands.** Syntax-checked with hooks on and off; no build has
+run the final code yet. kora was unreachable (bad tunnel handshake),
+and the workstation is queued behind aux and fable. A Pi build and the
+test run, including sabotage legs 1-5 from the `cu-sab` copy, are
+running detached (`iw/cu-pi-run.sh` -> Pi `~/cu-pi-run.out`).
+
 ### 10:20Z onward: vote 188, round 2's P1 and vote 189, (cz) hunted to (cu)
 
 **Votes.** 188: no sweep of tombstones from before vote 186 (my vote-186
