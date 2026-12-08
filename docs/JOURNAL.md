@@ -1234,6 +1234,52 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 03:50Z onward: (bw) researched, votes 186 and 187, the build begun (WIP `92a7e3e6`)
+
+**The research changed the bug's shape.** OPEN-BUGS (bw) called the
+unlink leak a high-water mark: creates reuse what unlinks leave. That is
+true of inodes and false of directory entries. A dirent's key is
+`fnv1a64(name) + probe` (`src/dirent/dirent.c:631-680`, Stratum main
+`ffe649d8`), and a create reuses a tombstone only on its own chain, so
+with a 64-bit hash a tombstone comes back only when the same name is
+created again. Churn of unique names in a long-lived directory (temp
+files, mail, build output) grows it without bound, and readdir scans
+every dead slot. xattrs use the same scheme (`src/xattr/xattr.c:900`),
+so I pulled them into the chunk. Inode frees upsert a FREED record any
+create reuses, but a dataset keeps its peak inode count for good. This
+is a reading of the code, not yet a measurement; the chunk's tests
+measure it red first.
+
+**The votes (the operator, both recommended).** Vote 186: an unlink
+deletes outright -- the entry when nothing past it can be reached
+through it, plus the tombstones that delete leaves dead; the inode
+record too, except the dataset's highest, which stays FREED so the
+`next_ino` a mount derives (it is not stored) never falls below a
+retired ino; a deleted ino is never reissued (btrfs's rule). Vote 187:
+a recovered clone detaches by a real ZFS-style promote, queued after
+(bw). Found on the way: Stratum's SPECIFICATION.md still says no path
+destroys a dataset or a clone (OPEN-BUGS (cx), fixed in this chunk).
+
+**What is written (WIP, `92a7e3e6`, not built, no TLC yet).** The trim
+rule: a record that slot j guards lies within the 63 slots after it, so
+walking them decides j; j's delete goes first (it is the unlink, and
+the tombstones before it may be on its own chain), the trims after it
+are best-effort. dirent.tla and xattr.tla gain the rule, a fail model
+for partial trims, an invariant `NoDeadTombstone` and three buggy
+configs each; inode.tla gains a retire model with an explicit
+`next_ino` and a Remount that re-derives it, and a buggy config that
+retires the highest record. The space claims first used a peek per
+unlink; I replaced it with a fixed cap of two trims per unlink, and let
+the admission oracle count a delete against an unused put, which the
+engine's bound justifies (a delete adds a receiver like a put, and no
+split, bytes or spill). Also found: the FREED-record scan cursor
+compared inos numerically over little-endian keys, so it could skip
+records (performance only); fixed with a key-order comparison.
+
+**A host, not a result.** kora's Cloudflare tunnel answered "websocket:
+bad handshake" and the workstation lease was another agent's; no model
+check has run. The specs parse.
+
 ### 01:52Z onward: (cg) -- io_uring's rests go in from one submitter (vote 175), landed (`ffe649d8`)
 
 An io_uring entry belongs to the thread that put it in: when that thread
