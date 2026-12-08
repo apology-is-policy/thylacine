@@ -1989,6 +1989,8 @@ void test_9p_client_loom_enter_partial_set_rescans(void);
 void test_9p_client_loom_sqpoll_parks_on_a_held_role(void);
 void test_9p_client_loom_enter_sees_a_sibling_submit(void);
 void test_9p_client_pump_ready_never_waits_inside_a_frame(void);
+void test_9p_client_guessed_reply_to_an_unsent_clunk_kills(void);
+void test_9p_client_note_guessed_reply_to_an_unsent_flush_kills(void);
 void test_9p_client_loom_quiesce_drains_the_late_reply(void);
 void test_9p_client_send_backpressure_self_pump(void);
 void test_9p_client_send_backpressure_multi_waiter(void);

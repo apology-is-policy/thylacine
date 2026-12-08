@@ -174,6 +174,10 @@ struct p9_outstanding {
     // op (the Rattach arm also binds, but an abandoned attach exists only on
     // a private pre-publish client with no survivor to dispatch it).
     bool abandoned;
+    // The request's frame reached the wire (the client marks it at the push,
+    // under its lock). Until then no reply can answer the tag: the client's
+    // demux fails closed on one, whoever sent the frame.
+    bool sent;
     // FID-LIFECYCLE section 9: this op holds a fid-table slot -- a Tclunk
     // the slot of the fid its build unbound (until its reply or a take-back),
     // a walk naming a new fid the slot that fid will bind. Counted in
@@ -745,6 +749,10 @@ struct p9_outstanding *p9_session_next_sync_owned(struct p9_session *s, u32 *tag
 
 // The owner registered on an active tag, or NULL.
 void *p9_session_owner(struct p9_session *s, u32 tag);
+
+// The frame on an active `tag` reached the wire: from here a reply may answer
+// it. A no-op for an inactive or out-of-table tag (NOTAG among them).
+void p9_session_mark_sent(struct p9_session *s, u16 tag);
 
 // Register `owner` on an active tag; NULL drops it. Returns false and changes
 // nothing for an inactive or out-of-table tag, so an owner never outlives its

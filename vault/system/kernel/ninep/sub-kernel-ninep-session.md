@@ -12,8 +12,16 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-11-30
+updated: 2026-12-08
 ---
+## On the wire (R19 and R20, 2026-12-08)
+
+Each outstanding entry carries `sent`, false from `mark_outstanding` (its
+`entry_zero`) until the client's push calls `p9_session_mark_sent(s, tag)` (a
+no-op for an inactive or out-of-table tag). The client's demux kills the
+session on a reply to an active tag that is not yet sent
+([[sub-kernel-ninep-client]]); the session itself reads the flag nowhere.
+
 ## The slot room (FT-2, 2026-11-30; ARCH 21.12)
 
 Each reservation (`slot_reserve`, FID-LIFECYCLE section 9) starts unsent: `slot_unsent`

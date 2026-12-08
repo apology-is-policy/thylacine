@@ -174,6 +174,7 @@ static void entry_zero(struct p9_outstanding *e) {
     e->awaiting_flush = false;
     e->owner_waits    = false;
     e->abandoned      = false;
+    e->sent           = false;
     e->holds_slot     = false;
     e->slot_unsent    = false;
     e->flush_oldtag   = 0;
@@ -1674,6 +1675,12 @@ enum p9_slot_room p9_session_slot_room(const struct p9_session *s) {
     if (slot_available(s)) return P9_SLOT_FREE;
     if (s->n_reserved_slots > s->n_unsent_slots) return P9_SLOT_OWED;
     return s->n_reserved_slots > 0 ? P9_SLOT_STAGED : P9_SLOT_FULL;
+}
+
+void p9_session_mark_sent(struct p9_session *s, u16 tag) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return;
+    struct p9_outstanding *e = entry(s, tag);
+    if (e && e->active) e->sent = true;
 }
 
 bool p9_session_slot_pushed(struct p9_session *s, u16 tag) {

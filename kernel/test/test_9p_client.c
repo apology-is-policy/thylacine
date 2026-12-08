@@ -7595,6 +7595,112 @@ void test_9p_client_pump_ready_never_waits_inside_a_frame(void) {
     TEST_ASSERT(!dead, "the session lives");
 }
 
+// A reply on the tag of an async clunk whose frame waits for room answers a
+// request the server never received: the demux latches the session dead and
+// the Tclunk never goes out. Applied, it would free the tag and the fid's
+// slot with the frame still to send (I-10). An async clunk registers no
+// owner, so only the tag's own record can tell. The server guesses the tag:
+// the one Tclunk in flight.
+void test_9p_client_guessed_reply_to_an_unsent_clunk_kills(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    TEST_EXPECT_EQ(dy_bind(43), 1u, "walk binds 43");
+    u64 sends = g_mq.sends;
+    dy_hold_reader(true);
+    p9_mq_loopback_set_eagain_budget(&g_mq, 1);  // the Tclunk meets a full c2s ring
+    bool started = dy_start(DY_CLUNK_ASYNC, 43, /*dying=*/false);
+    TEST_YIELD_UNTIL_SOFT(!started || test_dying_done(&g_dy) ||
+                          (test_dying_parked(&g_dy) && g_client.send_waiters == 1));
+    bool parked = started && !test_dying_done(&g_dy) && test_dying_parked(&g_dy) &&
+                  g_client.send_waiters == 1;
+    u32 unfired = p9_mq_loopback_eagain_budget(&g_mq);
+    int tag = -1;
+    struct p9_outstanding *e;
+    for (u32 t = 0; parked && (e = p9_session_next_active(&g_client.session, &t)) != NULL; t++)
+        if (e->kind == P9_TCLUNK) tag = (int)t;
+    if (tag >= 0) {
+        const u8 rclunk[7] = { 7, 0, 0, 0, (u8)P9_RCLUNK, (u8)tag, (u8)(tag >> 8) };
+        dy_inject(rclunk, (u32)sizeof(rclunk));
+    }
+    dy_hold_reader(false);
+    // Sampled at the pump that read the reply: later, a reader over this FIFO
+    // reads an empty ring as EOF, which kills the session too.
+    bool dead = false;
+    if (tag >= 0) {
+        (void)p9_client_reader_pump_ready(&g_client);
+        dead = g_client.dead;
+    }
+    bool killed = false;
+    if (started) dy_finish(&killed);
+    p9_mq_loopback_set_eagain_budget(&g_mq, 0);
+    u64  sent    = g_mq.sends - sends;
+    u32  tclunks = rec_count(P9_TCLUNK);
+    dy_client_close();
+    TEST_ASSERT(started, "premise: the clunking thread");
+    TEST_ASSERT(parked, "premise: its Tclunk parked on the full ring");
+    TEST_EXPECT_EQ((u64)unfired, 0ull, "premise: the armed EAGAIN fired");
+    TEST_ASSERT(tag >= 0, "premise: its tag, the one Tclunk's in flight");
+    TEST_ASSERT(dead, "the pump that read the reply on its tag latched the session dead");
+    TEST_ASSERT(!killed, "and ended the clunk's wait");
+    TEST_ASSERT(g_dyop.rc < 0, "the clunk failed");
+    TEST_EXPECT_EQ(sent, 0ull, "its frame never reached the wire");
+    TEST_EXPECT_EQ((u64)tclunks, 0ull, "the server saw no Tclunk");
+}
+
+// A reply on the tag of a flush(5) Tflush that waits for room answers a
+// request the server never received: the demux latches the session dead and
+// the interrupted read fails. Applied, an Rlerror would free the flush's tag
+// with the Tflush still to send (I-10), and the read's own reply would then
+// be absorbed under a flush nobody can answer. The server guesses the tag: the
+// Tflush's, recorded on the read's entry.
+void test_9p_client_note_guessed_reply_to_an_unsent_flush_kills(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    TEST_EXPECT_EQ(dy_bind(138), 1u, "walk binds 138");
+    g_rec_hold = P9_TREAD;                       // the read's own reply never comes
+    dy_hold_reader(true);
+    bool started = dy_start_noted(DY_READ, 138);
+    TEST_YIELD_UNTIL_SOFT(!started ||
+                          (test_dying_parked(&g_dy) && rec_count(P9_TREAD) == 1));
+    bool parked = started && test_dying_parked(&g_dy) && !test_dying_done(&g_dy);
+    u16 rtag = g_rec_last_tag;
+    p9_mq_loopback_set_eagain_budget(&g_mq, 1);  // the Tflush's first send meets a full ring
+    if (parked) dy_post_child_exit(g_dy.proc);
+    TEST_YIELD_UNTIL_SOFT(!parked || test_dying_done(&g_dy) ||
+                          (g_client.send_waiters == 1 && test_dying_parked(&g_dy)));
+    bool on_list = parked && g_client.send_waiters == 1 && !test_dying_done(&g_dy);
+    u32 unfired = p9_mq_loopback_eagain_budget(&g_mq);
+    struct p9_outstanding *re = on_list ? p9_session_entry(&g_client.session, rtag) : NULL;
+    int ftag = (re && re->active && re->awaiting_flush) ? (int)re->flush_tag : -1;
+    if (ftag >= 0) {
+        const u8 rlerror[11] = { 11, 0, 0, 0, (u8)P9_RLERROR,
+                                 (u8)ftag, (u8)(ftag >> 8), 5, 0, 0, 0 };
+        dy_inject(rlerror, (u32)sizeof(rlerror));
+    }
+    dy_hold_reader(false);
+    // Sampled at the pump that read the reply: later, the read becomes the
+    // reader, and over this FIFO an empty ring reads as EOF, which kills the
+    // session too.
+    bool dead = false;
+    if (ftag >= 0) {
+        (void)p9_client_reader_pump_ready(&g_client);
+        dead = g_client.dead;
+    }
+    bool killed = false;
+    if (started) dy_finish(&killed);
+    p9_mq_loopback_set_eagain_budget(&g_mq, 0);
+    g_rec_hold = 0;
+    u32  flushes = rec_count(P9_TFLUSH);
+    dy_client_close();
+    TEST_ASSERT(g_dyop.setup_ok, "premise: a Linux phenotype whose SIGCHLD is caught");
+    TEST_ASSERT(parked, "premise: the read parked behind the held reader");
+    TEST_ASSERT(on_list, "premise: interrupted, its Tflush parks on the full ring");
+    TEST_EXPECT_EQ((u64)unfired, 0ull, "premise: the armed EAGAIN fired");
+    TEST_ASSERT(ftag >= 0, "premise: the Tflush's tag, staged on the read's entry");
+    TEST_ASSERT(dead, "the pump that read the reply on the flush's tag latched the session dead");
+    TEST_ASSERT(!killed, "and ended the read's wait");
+    TEST_ASSERT(g_dyop.rc < 0, "the read failed");
+    TEST_EXPECT_EQ((u64)flushes, 0ull, "its Tflush never reached the server");
+}
+
 // #898 over a FIFO: a reply that arrived before the teardown but was never read
 // is discarded ownerless once the abandon has cleared its tag -- it must not
 // complete into the freed container -- and the Rflush behind it frees the tag.

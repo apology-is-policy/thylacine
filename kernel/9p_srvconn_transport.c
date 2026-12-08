@@ -62,8 +62,8 @@ static int srvconn_transport_recv(void *ctx, u8 *buf, size_t cap) {
     // runs the elected reader's recv with NO per-op timeout for steady-state
     // ops -- the deadline is caller-set (srvconn_attach_dev9p_root arms
     // HANDSHAKE_DEADLINE for the serial handshake, then resets it to 0 = "block
-    // until reply / EOF / death" for everything after). Auto-arming OP_DEADLINE
-    // here would re-impose a per-op timeout whose expiry abandons one in-flight
+    // until reply / EOF / death" for everything after). Arming a per-op deadline
+    // here would re-impose a timeout whose expiry abandons one in-flight
     // op and DESYNCS the shared byte stream -- the stalk-3c bug §21.10 restores
     // §21 to fix. A genuinely-hung server now blocks the caller (death-
     // interruptible via #811), as Plan 9 / local Linux-9p do, rather than

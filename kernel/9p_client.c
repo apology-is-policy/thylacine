@@ -452,17 +452,19 @@ static void client_orphan_fid_locked(struct p9_client *c, u32 fid) {
 }
 
 // Demux one received frame (in c->transport.recv_buf, `len` bytes) to its owner.
-// c->lock HELD. An OWNED frame is copied into the owner's reply_buf + the owner
-// is woken (the owner dispatches it -- extraction stays in the submitter). An
-// OWNERLESS frame is dispatched-and-discarded HERE. For an abandoned op (the
+// c->lock HELD. An OWNED frame is applied HERE (ARCH 21.11 part 4): a sync
+// owner's is copied into its reply_buf and applied into its `out`, an async
+// owner's dispatched and handed to on_complete. An OWNERLESS frame is
+// dispatched-and-discarded HERE. For an abandoned op (the
 // owning Proc died + unwound, #845) this is either the late original reply --
 // p9_session_dispatch_rmsg consumes it WITHOUT freeing the tag, which stays
 // reserved (awaiting_flush) until its Rflush -- or the Rflush itself, which
 // frees both the flush tag and the abandoned oldtag. dispatch_rmsg routes both
 // cases. An op whose owner still waits on its flush (a caught note, flush(5))
 // keeps its registration: its original reply is applied on arrival, and an Rflush
-// that comes first is handed to it. A malformed header, out-of-range tag, or
-// oversize frame is a protocol violation -> mark dead.
+// that comes first is handed to it. A malformed header, out-of-range tag,
+// oversize frame, or a reply on a tag whose frame has not reached the wire is a
+// protocol violation -> mark dead.
 // The dispatch of a reply nobody owns, to a tag in flight. One that fails left
 // the tag and its slot held, so the session fails closed, as it does for an
 // owned reply.
@@ -517,6 +519,16 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
         client_mark_dead_locked(c, false);
         return;
     }
+    if (te->active && !te->sent) {
+        // A tag is taken before its frame is sent, and a back-pressured frame
+        // waits in its spill with c->lock dropped -- a sync op's, an async
+        // clunk's, a flush(5) Tflush's. A reply on that tag answers a request
+        // the server never received. Fail closed: applied, it would free the
+        // tag with the frame still to go out (I-10), and a handshake's early
+        // Rattach would make the session OPEN.
+        client_mark_dead_locked(c, false);
+        return;
+    }
     struct p9_rpc *owner = client_owner(c, tag);
     if (c->progress && (!owner || owner->sending)) {
         // A private session has no ownerless flush/clunk flows. In particular,
@@ -551,12 +563,6 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
             if (drc < 0) client_mark_dead_locked(c, false);
             return;
         }
-        // A sync op registers before its send, and a back-pressured frame waits
-        // in its spill with c->lock dropped: a reply on its tag then answers a
-        // request the server never received. Fail closed, as the progress and
-        // Rflush arms do. Applied, it would free a tag whose frame is still to
-        // go out, and a handshake's Tattach would make the session OPEN.
-        if (!owner->pushed) { client_mark_dead_locked(c, false); return; }
         if (len > c->recv_cap) { client_mark_dead_locked(c, false); return; }  // defensive
         client_copy(owner->reply_buf, c->transport.recv_buf, len);
         owner->reply_len = (int)len;
@@ -1041,8 +1047,10 @@ static int client_room_or_reply_locked(struct p9_client *c, size_t room) {
 // Plan 9's mountio sleeps in the channel write, Linux's trans_fd writes on
 // POLLOUT). A dead server surfaces as a reader EOF/error -> c->dead -> the
 // park/loop exits -EIO. The op's
-// own tag is NOT on the wire (this send is failing), so a self-pump only demuxes
-// OTHER ops' replies -- never its own (no reentrancy on rpc). The exception is
+// own frame is NOT on the wire (this send is failing), so no correct server has
+// answered it: a reply on its tag that a self-pump reads kills the session at
+// the demux, and the pump never applies its own op's reply (no reentrancy on
+// rpc). The exception is
 // client_flush_wait, whose op IS on the wire: a pump there may demux its own
 // reply, which the demux applies as an ordinary reply (flushing is not yet set;
 // a staged Tflush is taken back), and rpc->done is re-checked after each unit --
@@ -1115,12 +1123,14 @@ static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc,
     }
 }
 
-// A frame is on the wire: a fid slot it holds is owed a reply from now on, so a
-// slot waiter that parked while every reservation was off the wire wakes and may
-// read (ARCH 21.12). c->lock HELD.
+// A frame is on the wire: from now on a reply may answer its tag, and a fid
+// slot it holds is owed a reply, so a slot waiter that parked while every
+// reservation was off the wire wakes and may read (ARCH 21.12). Every blocking
+// push of a tagged frame comes here, in the push's own lock hold. c->lock HELD.
 static void client_frame_pushed_locked(struct p9_client *c, const u8 *frame, size_t len) {
     u32 size; u8 type; u16 tag;
     if (p9_peek_header(frame, len, &size, &type, &tag) < 0) return;
+    p9_session_mark_sent(&c->session, tag);
     if (p9_session_slot_pushed(&c->session, tag)) client_send_progress_signal(c);
 }
 
@@ -1210,7 +1220,6 @@ static int client_send_flow(struct p9_client *c, size_t built_len,
         // lasts (ARCH 21.12: a walk on a full table waits for that slot).
         int src = p9_transport_send(&c->transport, frame, built_len);
         if (src == 0) {                                             // whole frame sent
-            rpc->pushed = true;      // a Tflush sent for me finds it set already
             client_frame_pushed_locked(c, frame, built_len);
             rc = 0;
             break;
@@ -1474,7 +1483,6 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
     rpc.dead        = false;
     rpc.be_reader   = false;
     rpc.sending     = false;
-    rpc.pushed      = false;
     rpc.reply_len   = 0;
     rpc.on_complete = NULL;          // sync (WAKE_RENDEZ): the submitter waits
     rpc.noted       = false;
@@ -1627,6 +1635,8 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
             } else if (fsr < 0) {
                 flush_note = ", flush send failed)\n";
                 client_mark_dead_locked(c, false);
+            } else {
+                client_frame_pushed_locked(c, c->out_buf, (size_t)flen);
             }
         }
         {
@@ -1747,7 +1757,6 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
     rpc->apply_rc  = 0;
     rpc->out       = NULL;          // async: the result goes to on_complete
     rpc->sending   = false;
-    rpc->pushed    = false;         // sync-only: registered and pushed in one lock hold
     rendez_init(&rpc->rendez);      // unused for async, but kept inert
     p9_session_mark_async(&c->session, tag);
     client_register(c, tag, rpc);
@@ -1846,6 +1855,7 @@ int p9_client_progress_step(struct p9_client *c, u64 now_ns) {
         p->rx_next = true;
         rc = p9_transport_progress_send(&p->io);
         if (rc > 0) {
+            p9_session_mark_sent(&c->session, p->sending->tag);
             p->sending->sending = false;
             p->sending = NULL;
         }
@@ -2035,6 +2045,8 @@ void p9_client_abandon_async(struct p9_client *c, struct p9_rpc *rpc) {
                     client_send_progress_signal(c);   // the flush's tag is free again
                 } else if (fsr < 0) {
                     client_mark_dead_locked(c, false);
+                } else {
+                    client_frame_pushed_locked(c, c->out_buf, (size_t)flen);
                 }
             }
         }

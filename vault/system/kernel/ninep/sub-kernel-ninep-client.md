@@ -247,7 +247,8 @@ by tag to the owning rpc (frame copied to that rpc's `reply_buf` and APPLIED
 there -- `client_apply_reply_locked` dispatches it into the op's `out`,
 freeing its tag -- then the owner's rendez woken), and repeats until its own
 reply lands; everyone else sleeps on their OWN rpc rendez. The reader applies
-every reply it reads, sync or async, so a tag is free when its reply is read,
+every reply it reads, sync or async (one on a tag whose frame is not yet on
+the wire kills the session instead, below), so a tag is free when its reply is read,
 not when its owner next runs (ARCH 21.11 part 4, 2026-10-07,
 [[dec-2026-10-07-tag-pool]]): until then a sync reply was stored and its
 owner dispatched it, so a stopped owner held its tag until its resume, and a
@@ -605,20 +606,24 @@ buffer alive past return via the single `c->done_reply_buf` slot (freed at
 the next completion or destroy, under the lock) so the public op's copy-out
 is valid.
 
-**A reply to an op whose frame is off the wire** (R19, 2026-12-08). A sync op
-registers on its tag before `client_send_flow`, and a back-pressured frame
-waits in its spill with `c->lock` dropped, so a reader can read a reply on
-that tag before the request is on the wire. `struct p9_rpc::pushed` (sync
-only) is set at the push, in the same `c->lock` hold, and the demux latches
-the session dead on a reply to a sync owner without it -- the posture of the
-progress arm (a guessed reply on a private client) and the Rflush arm (an
-Rflush for a Tflush still staged). Applied, such a reply freed a tag whose
-frame was still to go out: a later op could take the tag and put a second
-request on the wire under it (I-10), and a handshake's early Rattach made the
-session OPEN. An async op registers and pushes in one hold, so it is never
-seen unpushed; the transport's all-or-nothing send makes the check exact.
+**A reply to an op whose frame is off the wire** (R19 and R20, 2026-12-08). A
+tag is taken before its frame is sent, and a back-pressured frame waits in
+its spill with `c->lock` dropped -- a sync op's, an async clunk's, a flush(5)
+Tflush's -- so a reader can read a reply on that tag before the request is on
+the wire. The tag's session entry records `sent` at the push
+(`client_frame_pushed_locked`, in the push's own `c->lock` hold, for every
+blocking push; the progress cursor at a frame's last byte), and the demux
+latches the session dead on a reply to an active tag without it, owned or
+not. Applied, such a reply freed a tag whose frame was still to go out: a
+later op could take the tag and put a second request on the wire under it
+(I-10), a handshake's early Rattach made the session OPEN, and an Rlerror on a
+staged Tflush's tag left the flushed op to be absorbed under a flush nobody
+could answer. R19's first cut flagged the sync rpc only; R20 found the
+ownerless senders. The transport's all-or-nothing send makes the check exact.
 Witnesses `9p_srvconn_transport.backpressured_guessed_reply_kills_the_session`,
-`9p_srvconn_transport.handshake_early_rattach_fails_the_attach`.
+`9p_srvconn_transport.handshake_early_rattach_fails_the_attach`,
+`9p_client.guessed_reply_to_an_unsent_clunk_kills`,
+`9p_client.note_guessed_reply_to_an_unsent_flush_kills`.
 
 **The demux counter suite + the ownerless taxonomy** (#210).
 `demux_frame_locked` is the sole mutation site for six per-client
