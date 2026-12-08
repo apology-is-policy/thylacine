@@ -1234,6 +1234,37 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 10:20Z onward: vote 188, round 2's P1 and vote 189, (cz) hunted to (cu)
+
+**Votes.** 188: no sweep of tombstones from before vote 186 (my vote-186
+option had promised one; Stratum has no upgrade path). 189: round 2
+(Opus 5.5 xhigh, `iw/review-bw-r2.md`, 0/1/1/4) found that qid.path keeps
+only 32 bits of the ino (`server.c:432`), and with retire a churn create
+takes a fresh number every time (1000 saves: next_ino 1003, against 4
+with retiring off). After 2^32 lifetime creates two live files would
+share a qid.path. The operator chose a reserve of freed numbers plus a
+guard and a refusal at 2^32. Not built yet. Round 2's P2 is real too: my
+new healthy model config could not fail on the gen half of the round-1
+fix (its MaxCvers=1 masks it), measured by the reviewer with a mutant.
+
+**(cz).** CI on `ci/bw-1` (run 48039042689): everything green but the
+expected TSan pair and one timeout, `test_fs_destroy` on Linux gcc.
+`--output-on-failure` had printed the test's own lines after the
+Timeout line, and I first missed them by reading only above it: the hung
+test is `fs_a_failed_clone_unwinds_without_retiring_a_walked_engine`.
+Attribution, three ways: two CI probe branches (a watchdog that would
+dump every thread with gdb at 90 s) ran it 120 times on (bw) and 120 on
+main: no stall, and the leg took 6-33 s on both, a smooth tail, with
+per-runner medians from 8.5 to 19.7 s, so the runner and not the tree
+sets it. On the Pi both trees ran it 19 times at 8.9-9.5 s; on the Mac
+both spread the same way. An instrumented copy of main on the Pi then
+measured the mechanism: of 9.05 s, the unwinds spent 2.7 s waiting for
+the extent index's lock while the test's sender walked the clone (about
+seven walks per attempt). That is (cu), the fence that makes every fs
+op wait behind a live send's walk. So (cz) is pre-existing and owned,
+not (bw)'s; its fix is (cu)'s, still to choose. Context reached the
+wind-down line here; nothing is running and no lease is held.
+
 ### 08:47Z onward: (bw) eleven old tests rebuilt, round 1 found a P0, the close (WIP `0e0ab8df`, `49b1b9ca`)
 
 **Hosts.** kora still answered "websocket: bad handshake" at 08:47Z.
