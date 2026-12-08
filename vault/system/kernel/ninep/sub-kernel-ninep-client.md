@@ -14,6 +14,7 @@ code:
   - tools/test-9p-client-progress.py
   - tools/host-tests/9p-client-progress.c
   - kernel/test/test_9p_client.c
+  - kernel/test/private_client_fixture.h
   - usr/pouch-hello/pouch-hello-fdfull.c
 audit: hard
 guarded-by: [inv-i9, inv-i10, inv-i11]
@@ -46,14 +47,16 @@ built until now").
 
 A reservation starts unsent at its build. After a whole-frame push the client marks it
 on the wire: `client_frame_pushed_locked`, called from `client_send_flow` and
-`p9_client_submit_async`, calls `p9_session_slot_pushed` and signals send progress when
-the mark changed, which wakes a STAGED waiter. `client_send_flow` pushes before a pending
+`p9_client_submit_async`, calls `p9_session_mark_sent`, which records the frame on the
+wire and turns its slot owed, and signals send progress when the slot turned, which wakes
+a STAGED waiter. `client_send_flow` pushes before a pending
 stop parks the sender. The push never sleeps, so only back-pressure keeps a stopped
 sender's frame off the wire, and a sender killed there is taken back
 (`client_take_back_unsent_locked`), which frees the slot and signals. The private progress
-engine does not mark its pushes. No sync walk waits on a private session
-(`p9_client_walk` refuses one before the wait), and the async build reads STAGED as
-`EAGAIN`, like OWED ([[sub-kernel-loom]]). `tools/test-9p-client-progress.py` slices
+engine marks a frame the same way at its last byte (the cursor, and the handshake for
+its Tattach; R21), so a private walk on the wire reads OWED. No sync walk waits on a
+private session (`p9_client_walk` refuses one before the wait), and the async build
+reads STAGED as `EAGAIN`, like OWED ([[sub-kernel-loom]]). `tools/test-9p-client-progress.py` slices
 `client_frame_pushed_locked` with `p9_client_submit_async`.
 
 Tests: `9p_client.full_fid_walk_reads_owed_clunks`, `full_fid_table_is_enfile`,
@@ -452,7 +455,9 @@ first answer:
   and drops that registration with the victim's entry, in the same critical
   section, so the tag cannot be reused under it, and the arm sets `flushed`. The call returns
   `-P9_E_INTR` (`CLIENT_WAIT_FLUSHED`). A registered owner whose Tflush is not
-  yet on the wire means the server answered a flush it never got: fail closed.
+  yet on the wire means the server answered a flush it never got: the tag's
+  `sent` check refuses that Rflush first, and the arm keeps the test as
+  fail-closed defence.
 - **A death in the flush wait** drops the registration and returns `-P9_E_IO`
   (`9p: op abandoned (tag N, death, in its flush wait)`); both frames drain
   ownerless, as after the #845 abandon. The arm also clears `owner_waits`, so
@@ -481,7 +486,9 @@ the #845 abandon never sets it (flush(5) round 3 F4).
 never flushed, here as on death. The orphan-flush arm fails the session closed
 on a registered victim that is async or not yet `flushing`: every other flusher
 drops its registration before its Tflush, so only a server answering a flush
-it never received can produce one. Tests, each seen RED on the pre-fix client:
+it never received can produce one. The tag's `sent` check now refuses every
+such Rflush first (an unsent Tflush's tag is not sent; flush(5) sets
+`flushing` in its push's lock hold); the arm's test stays as defence. Tests, each seen RED on the pre-fix client:
 `9p_client.note_flush_honours_late_read`, `.note_flush_rflush_first_cancels`
 (the read's fid is not clunked while its owner waits, and clunks once the
 Rflush has cancelled the read),
@@ -612,14 +619,22 @@ its spill with `c->lock` dropped -- a sync op's, an async clunk's, a flush(5)
 Tflush's -- so a reader can read a reply on that tag before the request is on
 the wire. The tag's session entry records `sent` at the push
 (`client_frame_pushed_locked`, in the push's own `c->lock` hold, for every
-blocking push; the progress cursor at a frame's last byte), and the demux
+blocking push; the private engine's cursor and handshake at a frame's last
+byte), and the demux
 latches the session dead on a reply to an active tag without it, owned or
 not. Applied, such a reply freed a tag whose frame was still to go out: a
 later op could take the tag and put a second request on the wire under it
 (I-10), a handshake's early Rattach made the session OPEN, and an Rlerror on a
 staged Tflush's tag left the flushed op to be absorbed under a flush nobody
 could answer. R19's first cut flagged the sync rpc only; R20 found the
-ownerless senders. The transport's all-or-nothing send makes the check exact.
+ownerless senders; R21 the unmarked private handshake. A blocking send is
+all-or-nothing and the private engine marks only a frame's last byte, which
+makes the check exact. R21's witnesses are in the private-client fixture
+(`kernel/test/private_client_fixture.h`, run by the kernel suite inside
+`9p_client.async_op_posts_cqe` and natively by the host driver): `pc_ready`
+asserts the Tattach's entry is sent once its frame is on the wire, and
+`pc_cursor_marks_walk` drives a clone walk a byte at a time -- its slot unsent
+until the last byte, then the entry sent and the slot owed.
 Witnesses `9p_srvconn_transport.backpressured_guessed_reply_kills_the_session`,
 `9p_srvconn_transport.handshake_early_rattach_fails_the_attach`,
 `9p_client.guessed_reply_to_an_unsent_clunk_kills`,

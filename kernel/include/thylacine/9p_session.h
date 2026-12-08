@@ -174,9 +174,10 @@ struct p9_outstanding {
     // op (the Rattach arm also binds, but an abandoned attach exists only on
     // a private pre-publish client with no survivor to dispatch it).
     bool abandoned;
-    // The request's frame reached the wire (the client marks it at the push,
-    // under its lock). Until then no reply can answer the tag: the client's
-    // demux fails closed on one, whoever sent the frame.
+    // The request's frame reached the wire: p9_session_mark_sent at every push,
+    // a blocking one in its own lock hold, the private engine's and handshake's
+    // at the frame's last byte. Until then no reply can answer the tag: the
+    // client's demux fails closed on one, whoever sent the frame.
     bool sent;
     // FID-LIFECYCLE section 9: this op holds a fid-table slot -- a Tclunk
     // the slot of the fid its build unbound (until its reply or a take-back),
@@ -200,8 +201,8 @@ struct p9_outstanding {
     // An async op (p9_session_mark_async): counted against the async share.
     bool async;
     // A held slot whose frame is not yet on the wire (ARCH 21.12): set by the
-    // build's reservation, cleared when the client pushes the frame
-    // (p9_session_slot_pushed) or the slot is released. Counted in
+    // build's reservation, cleared when the frame is on the wire
+    // (p9_session_mark_sent) or the slot is released. Counted in
     // p9_session.n_unsent_slots.
     bool slot_unsent;
     // The client's registration for the op's reply (its struct p9_rpc), or
@@ -713,14 +714,9 @@ bool   p9_session_has_free_tag(struct p9_session *s);
 // none free but some slot reserved for a request on the wire, whose reply frees
 // or binds it; STAGED, none free and every reserved slot's frame still off the
 // wire, so no reply is owed until a push (or a take-back frees one with no
-// frame); FULL, every slot bound. The private progress engine does not mark its
-// pushes, so a private session may read STAGED for a frame on the wire: a Loom
-// walk treats OWED and STAGED alike, and no sync walk runs there.
+// frame); FULL, every slot bound.
 enum p9_slot_room { P9_SLOT_FREE, P9_SLOT_OWED, P9_SLOT_STAGED, P9_SLOT_FULL };
 enum p9_slot_room p9_session_slot_room(const struct p9_session *s);
-// The frame under `tag` is on the wire: a slot it holds is owed a reply now.
-// True iff that changed the count (a slot waiter may now read). c->lock HELD.
-bool p9_session_slot_pushed(struct p9_session *s, u16 tag);
 // Allocate the chunks `tags` tags need now and cap the table there, for an owner that
 // pays for its memory up front and may not allocate later. Before the session is in
 // use, no lock held. 0, or -1 if an allocation failed; destroy frees what it got.
@@ -751,8 +747,10 @@ struct p9_outstanding *p9_session_next_sync_owned(struct p9_session *s, u32 *tag
 void *p9_session_owner(struct p9_session *s, u32 tag);
 
 // The frame on an active `tag` reached the wire: from here a reply may answer
-// it. A no-op for an inactive or out-of-table tag (NOTAG among them).
-void p9_session_mark_sent(struct p9_session *s, u16 tag);
+// it, and a fid slot it holds is owed that reply. True iff the slot turned owed
+// (a slot waiter may now read). A no-op for an inactive or out-of-table tag
+// (NOTAG among them). Under the client's lock.
+bool p9_session_mark_sent(struct p9_session *s, u16 tag);
 
 // Register `owner` on an active tag; NULL drops it. Returns false and changes
 // nothing for an inactive or out-of-table tag, so an owner never outlives its

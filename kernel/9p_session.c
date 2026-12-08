@@ -118,7 +118,7 @@ static bool slot_available(const struct p9_session *s) {
 static struct p9_outstanding *entry(struct p9_session *s, u32 t);
 
 // A reservation is made at the build, before the frame is pushed: it starts
-// unsent, and the client marks it on the wire (p9_session_slot_pushed).
+// unsent, and the push marks it on the wire (p9_session_mark_sent).
 static void slot_reserve(struct p9_session *s, u16 t) {
     struct p9_outstanding *e = entry(s, t);
     e->holds_slot  = true;
@@ -1677,16 +1677,14 @@ enum p9_slot_room p9_session_slot_room(const struct p9_session *s) {
     return s->n_reserved_slots > 0 ? P9_SLOT_STAGED : P9_SLOT_FULL;
 }
 
-void p9_session_mark_sent(struct p9_session *s, u16 tag) {
-    if (!s || s->magic != P9_SESSION_MAGIC) return;
-    struct p9_outstanding *e = entry(s, tag);
-    if (e && e->active) e->sent = true;
-}
-
-bool p9_session_slot_pushed(struct p9_session *s, u16 tag) {
+// One call per push records both: the frame may now be answered, and a slot it
+// holds is owed that answer.
+bool p9_session_mark_sent(struct p9_session *s, u16 tag) {
     if (!s || s->magic != P9_SESSION_MAGIC) return false;
     struct p9_outstanding *e = entry(s, tag);
-    if (!e || !e->active || !e->holds_slot || !e->slot_unsent) return false;
+    if (!e || !e->active) return false;
+    e->sent = true;
+    if (!e->holds_slot || !e->slot_unsent) return false;
     e->slot_unsent = false;
     s->n_unsent_slots--;
     return true;

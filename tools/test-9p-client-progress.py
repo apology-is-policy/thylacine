@@ -16,8 +16,11 @@ MUTANTS=[
  ('leak-bulk','c->out_buf_owned = true;','c->out_buf_owned = false;','legacy bulk keeps ownership'),
  ('overwrite-tx','if (c->progress && c->progress->io.tx)', 'if (false)', 'pending TX refuses buffer overwrite'),
  ('starve-rx','if (p->io.tx && !p->rx_next)', 'if (p->io.tx)', 'blocked sender cannot starve reply'),
- ('early-reply','(!owner || owner->sending)', '(!owner)', 'malformed or premature reply aborts once'),
- ('no-tx-mark','        rpc->sending = true;', '        rpc->sending = false;', 'malformed or premature reply aborts once'),
+ # The sent check refuses a premature reply before the progress arm's sending test (defence behind it), so each of
+ # these mutants also empties the sent check: one defence alone cannot turn the fixture red.
+ ('early-reply',('    if (te->active && !te->sent) {','(!owner || owner->sending)'), ('    if (false) {','(!owner)'), 'malformed or premature reply aborts once'),
+ ('no-tx-mark',('    if (te->active && !te->sent) {','        rpc->sending = true;'), ('    if (false) {','        rpc->sending = false;'), 'malformed or premature reply aborts once'),
+ ('no-cursor-mark','            if (p9_session_mark_sent(&c->session, p->sending->tag)) client_send_progress_signal(c);\n', '', 'RX progresses with blocked TX'),
  ('lost-terminal','            r->on_complete(r, async_status, NULL);', '            (void)async_status;', 'abort completes pending TX once'),
  ('double-terminal','            r->on_complete(r, async_status, NULL);', '            r->on_complete(r, async_status, NULL); r->on_complete(r, async_status, NULL);', 'abort completes pending TX once'),
  ('retain-tx-borrow','        c->progress->sending = NULL;', '        (void)c->progress;', 'abort detaches TX before retirement'),
@@ -43,9 +46,9 @@ def main():
  with tempfile.TemporaryDirectory(prefix='9p-client-progress-') as tmp:
   for label,old,new,want in [('clean',None,None,None)]+(MUTANTS if a.mutants else []):
    altered=actual
-   if old:
-    assert altered.count(old)==1,(label,altered.count(old))
-    altered=altered.replace(old,new)
+   for o,n in (zip(old,new) if isinstance(old,tuple) else [(old,new)] if old else []):
+    assert altered.count(o)==1,(label,altered.count(o))
+    altered=altered.replace(o,n)
    src=Path(tmp)/(label+'.c');src.write_text(template.replace('/* ACTUAL_CLIENT */',altered));exe=src.with_suffix('')
    cmd=[cc,'-std=c11','-O1','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-I',str(ROOT/'kernel/include'),'-I',str(ROOT/'kernel/test'),'-I',str(ROOT/'tools/host-tests/host-env'),str(src),str(ROOT/'kernel/9p_transport.c'),str(ROOT/'kernel/9p_session.c'),str(ROOT/'kernel/9p_wire.c'),'-o',str(exe)]+cc_extra+shlex.split(os.environ.get('CFLAGS',''))
    if a.sanitize:cmd+=sanitizer_cc.SANITIZE

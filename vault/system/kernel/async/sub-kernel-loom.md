@@ -82,7 +82,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-11-30
+updated: 2026-12-08
 ---
 ## A walk on a full fid table (FT-2, 2026-11-30; ARCH 21.12)
 
@@ -92,9 +92,10 @@ retryable `-P9_E_AGAIN`, and FULL answers `-P9_E_NFILE`. The READY scan
 (`kernel/loom_service_ready.c`) holds a queued `P9_TWALK` back while the room is OWED or
 STAGED, so the engine's IO action reads the reply that frees a slot instead of
 resubmitting into `EAGAIN`; FULL submits, and the walk completes `ENFILE`.
-`p9_client_submit_async` marks a pushed frame's slot on the wire
-([[sub-kernel-ninep-client]]); the private progress engine does not, which the build
-tolerates because it treats STAGED like OWED. Test: `9p_client.full_fid_async_walk_refusals`.
+`p9_client_submit_async` marks a pushed frame's slot on the wire, and the private
+progress engine marks it at the frame's last byte (R21, 2026-12-08;
+[[sub-kernel-ninep-client]]), so a private walk on the wire reads OWED; the build treats
+STAGED like OWED either way. Test: `9p_client.full_fid_async_walk_refusals`.
 The READY hold has no failing test: no Loom protocol drives a walk onto a full private
 table today.
 

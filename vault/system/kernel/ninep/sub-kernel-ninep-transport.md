@@ -415,7 +415,10 @@ successor frames in the pipe. Oversize/EOF/error aborts the entire private strea
 
 `p9_handshake_progress` composes those cursors with the existing session engine.
 It uses native empty uname/aname and a captured principal, shares version/tag/fid
-validation, and reaches READY only on complete Rattach. Deadline is absolute.
+validation, and reaches READY only on complete Rattach. When a frame's last byte
+goes it records the frame on the wire (`p9_session_mark_sent`, the tag peeked from its
+output buffer; a no-op for the Tversion's NOTAG), as every push does (R21, 2026-12-08),
+though it reads its own replies and never reaches the client's demux. Deadline is absolute.
 Abort is local and idempotent; it sends no Tflush/Tclunk, never drops storage or
 pretends retained server endpoint references disappeared. SrvConn's adapter uses
 srvconn_io_nonblock and srvconn_teardown. Caller supplies exclusive ownership,

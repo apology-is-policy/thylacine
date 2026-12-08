@@ -14,11 +14,14 @@ design: []
 created: 2026-07-31
 updated: 2026-12-08
 ---
-## On the wire (R19 and R20, 2026-12-08)
+## On the wire (R19-R21, 2026-12-08)
 
 Each outstanding entry carries `sent`, false from `mark_outstanding` (its
-`entry_zero`) until the client's push calls `p9_session_mark_sent(s, tag)` (a
-no-op for an inactive or out-of-table tag). The client's demux kills the
+`entry_zero`) until a push calls `p9_session_mark_sent(s, tag)`: every blocking
+push in its own lock hold, the private engine's cursor and handshake at a
+frame's last byte (a no-op for an inactive or out-of-table tag). The same call
+clears a held slot's `slot_unsent` and returns true when it did; it replaced
+`p9_session_slot_pushed` (R21). The client's demux kills the
 session on a reply to an active tag that is not yet sent
 ([[sub-kernel-ninep-client]]); the session itself reads the flag nowhere.
 
@@ -26,8 +29,8 @@ session on a reply to an active tag that is not yet sent
 
 Each reservation (`slot_reserve`, FID-LIFECYCLE section 9) starts unsent: `slot_unsent`
 on its outstanding entry, counted in the session's `n_unsent_slots`.
-`p9_session_slot_pushed(s, tag)` clears the mark once the client has pushed the whole
-frame, and returns true only when it changed. `slot_release` clears it too, and the
+`p9_session_mark_sent(s, tag)` clears the mark once the whole frame is on the wire, and
+returns true only when it changed. `slot_release` clears it too, and the
 reset paths zero the counter. `p9_session_slot_room(s)` answers a walk that names a new
 fid with one of four values:
 

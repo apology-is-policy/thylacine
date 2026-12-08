@@ -51,7 +51,7 @@ the shared table's growth and per-Proc charge (ARCH 21.12, staged FT-3).
 | Spec action | Impl |
 |---|---|
 | `Take(s)` | `p9_session_send_walk` / `p9_session_send_walkgetattr` reserving the slot (`slot_reserve`, `slot_unsent`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` |
-| `WPush(s)` / `CPush(s)` | the whole-frame push in `client_send_flow` (before a pending stop parks the sender) or `p9_client_submit_async`, then `client_frame_pushed_locked` -> `p9_session_slot_pushed` + a progress signal |
+| `WPush(s)` / `CPush(s)` | the whole-frame push in `client_send_flow` (before a pending stop parks the sender) or `p9_client_submit_async`, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
 | `WTakeBack(s)` / `CTakeBack(s)` / `KClose(s)` | `CLIENT_SEND_NEVER` -> `client_take_back_unsent_locked` (`abort_unsent` / `retract_unsent`) + a progress signal; the closer kthread's Tclunk for the handed fid |
 | `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`; `BUGGY_REFUSE_AT_ONCE` is the as-built `if (!slot_available(s)) return -1;` mapped to `-P9_E_IO` |
 | `Recv(s)` | `P9_SLOT_OWED` -> `client_pump_or_park_locked`; `P9_SLOT_STAGED` -> `client_park_for_progress_locked` (no read); `BUGGY_PUMP_STAGED` pumps on STAGED |

@@ -438,8 +438,15 @@ int p9_handshake_progress_step(struct p9_handshake_progress *h, u64 now_ns) {
     if (h->phase == P9_HS_VERSION_SEND || h->phase == P9_HS_ATTACH_SEND) {
         int rc = p9_transport_progress_send(h->progress);
         if (rc < 0) return handshake_fail(h, -T_E_IO);
-        if (rc > 0) h->phase = h->phase == P9_HS_VERSION_SEND
-                               ? P9_HS_VERSION_RECV : P9_HS_ATTACH_RECV;
+        if (rc > 0) {
+            // Wholly on the wire: recorded as every push records its frame
+            // (a no-op for the Tversion's NOTAG).
+            u32 size; u8 type; u16 tag;
+            if (p9_peek_header(h->out, h->out_cap, &size, &type, &tag) == 0)
+                (void)p9_session_mark_sent(h->session, tag);
+            h->phase = h->phase == P9_HS_VERSION_SEND
+                       ? P9_HS_VERSION_RECV : P9_HS_ATTACH_RECV;
+        }
         return 0;
     }
     int len = p9_transport_progress_recv(h->progress);
