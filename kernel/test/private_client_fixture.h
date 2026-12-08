@@ -111,6 +111,14 @@ static const char *pc_partial_and_duplex(void) {
     PC_CHECK(p9_client_progress_step(&pc.client,3)<0&&pc.pipe.calls==before,"no I/O after abort");
     return 0;
 }
+// One verdict per malformed-reply kind, so a red names the refusal that failed.
+static const char *const pc_malformed_verdict[]={
+    "malformed or premature reply aborts once: a reply before its request's last byte",
+    "malformed or premature reply aborts once: a reply on an idle tag in the table",
+    "malformed or premature reply aborts once: the wrong reply kind",
+    "malformed or premature reply aborts once: a size past the negotiated frame bound",
+    "malformed or premature reply aborts once: a tag past the table",
+};
 static const char *pc_cancel_and_malformed(void) {
     for(unsigned at=0;at<23;at++) {
         const char *err=pc_ready();if(err)return err;pc.pipe.chunk=1;
@@ -132,7 +140,7 @@ static const char *pc_cancel_and_malformed(void) {
         p9_client_progress_abort(&pc.client);
         PC_CHECK(pc.op[0].completions==1&&pc.op[0].result<0,"every RX boundary completes terminally");
     }
-    for(unsigned kind=0;kind<5;kind++) {
+    for(unsigned kind=0;kind<sizeof(pc_malformed_verdict)/sizeof(pc_malformed_verdict[0]);kind++) {
         const char *err=pc_ready();if(err)return err;
         PC_CHECK(!p9_client_submit_async(&pc.client,&pc.op[0].rpc,pc_build,0),"malformed request admitted");
         if(kind!=0)PC_CHECK(p9_client_progress_step(&pc.client,1)>=0,"malformed fixture sent");
@@ -145,11 +153,14 @@ static const char *pc_cancel_and_malformed(void) {
             PC_CHECK(se&&!se->active,"premise: the stray tag is in the table and idle");
             b[5]=(u8)stray;b[6]=(u8)(stray>>8);
         }
-        if(kind==4)b[5]=123; // past the table: no entry at all, refused before any arm
+        if(kind==4) { // past the table: no entry at all, refused before any arm
+            PC_CHECK(!p9_session_entry(&pc.client.session,123),"premise: tag 123 is past the table");
+            b[5]=123;b[6]=0;
+        }
         if(kind==2)b[4]=P9_RWRITE; // wrong reply kind
         if(kind==3)pc_u32(b,999); // negotiated frame bound
         for(unsigned i=0;i<8&&!pc.client.dead;i++)(void)p9_client_progress_step(&pc.client,1);
-        PC_CHECK(pc.client.dead&&pc.op[0].completions==1&&pc.op[0].result<0,"malformed or premature reply aborts once");
+        PC_CHECK(pc.client.dead&&pc.op[0].completions==1&&pc.op[0].result<0,pc_malformed_verdict[kind]);
         PC_CHECK(pc.pipe.aborts==1&&!pc.progress.sending,"protocol failure detaches local borrows");
     }
     return 0;

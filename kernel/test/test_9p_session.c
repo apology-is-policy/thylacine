@@ -2156,13 +2156,19 @@ void test_9p_session_reserved_tags_cap_the_table(void) {
 }
 
 // A reservation of the whole tag space allocates the chunk holding 0xFFFF, NOTAG, which
-// names no request; the table still stops below it, as an unreserved one does. One
-// variable away, a reservation a chunk short caps at its own chunk's end.
+// names no request; the table still stops below it, as an unreserved one does: filled,
+// it holds a request on every tag below NOTAG, and past them neither an op nor a Tflush
+// finds a tag. One variable away, a reservation a chunk short caps at its own chunk's end.
 void test_9p_session_reserved_tags_never_admit_notag(void) {
     static struct p9_session s;      // under the 8192-byte frame bound
     TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
     int reserved = p9_session_reserve_tags(&s, P9_TAG_LIMIT);
     u32 chunks = s.n_chunks, limit = s.tag_limit;
+    s.ops_max = P9_TAG_LIMIT + 1u;   // the share never refuses first: only the table can
+    u16 first = P9_NOTAG;
+    u32 held = fill_op_share(&s, P9_TAG_LIMIT + 1u, &first);
+    bool no_op = !p9_session_has_free_tag(&s);
+    bool no_flush = !p9_session_has_flush_tag(&s);
     p9_session_destroy(&s);
 
     static struct p9_session c;
@@ -2174,6 +2180,8 @@ void test_9p_session_reserved_tags_never_admit_notag(void) {
     TEST_EXPECT_EQ(reserved, 0, "premise: the whole tag space reserves");
     TEST_EXPECT_EQ((u64)chunks, (u64)P9_TAG_CHUNKS, "premise: every chunk, the last holding 0xFFFF");
     TEST_EXPECT_EQ((u64)limit, (u64)P9_NOTAG, "the table stops below NOTAG");
+    TEST_EXPECT_EQ((u64)held, (u64)P9_TAG_LIMIT, "every tag below NOTAG takes a request, NOTAG none");
+    TEST_ASSERT(no_op && no_flush, "past them neither an op nor a Tflush finds a tag");
     TEST_EXPECT_EQ(creserved, 0, "control: a reservation a chunk short");
     TEST_EXPECT_EQ((u64)cchunks, (u64)(P9_TAG_CHUNKS - 1u), "control: one chunk fewer");
     TEST_EXPECT_EQ((u64)climit, (u64)((P9_TAG_CHUNKS - 1u) * P9_TAG_CHUNK),

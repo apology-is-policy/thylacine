@@ -99,8 +99,10 @@ retirement rules are mechanically enforced.
   they take a non-const session.
 - `p9_session_reserve_tags(s, tags)` allocates the chunks `tags` tags need and caps the
   table there, before the session is in use; a reservation reaching the last chunk still
-  stops below 0xFFFF (NOTAG names no request), as an unreserved table does (R22, 2026-12-08;
-  `9p_session.reserved_tags_never_admit_notag`). After it `has_free_tag` never allocates: a
+  stops below 0xFFFF (NOTAG names no request), as an unreserved table does: filled, it holds
+  a request on every tag below NOTAG and then refuses an op and a Tflush alike (R22-R23,
+  2026-12-08; `9p_session.reserved_tags_never_admit_notag`). `tag_limit`'s writers are init
+  (P9_TAG_LIMIT), the reservation and tests. After it `has_free_tag` never allocates: a
   private Loom session uses it because it asks for a tag under the ring's lock.
 - The tag table, for the client (2026-10-07): `p9_session_entry(tag)` (NULL
   past the table), `p9_session_next_active(&tag)` (the active entry at the
@@ -122,10 +124,7 @@ retirement rules are mechanically enforced.
 (Tattach/Rattach, binds `root_fid`) → OPEN → CLOSED. Tversion never enters
 the tag table — it uses NOTAG (0xFFFF, never allocated) and the dispatcher
 special-cases Rversion in state INIT, negotiating msize DOWN to
-`min(server, proposed)`.
-`outstanding[]` — it uses NOTAG (0xFFFF, outside the 0..63 index range) and
-the dispatcher special-cases Rversion in state INIT, negotiating msize DOWN
-to `min(server, proposed)`. It validates the exact supported 9P2000.L dialect
+`min(server, proposed)`. It validates the exact supported 9P2000.L dialect
 and refuses a negotiated size smaller than a frame header before publishing
 VERSIONED; syntax alone is not protocol agreement.
 `9p_session.version_handshake` includes those refusal regressions.

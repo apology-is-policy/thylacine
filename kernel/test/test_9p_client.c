@@ -4522,7 +4522,9 @@ void test_9p_client_full_fid_walk_reads_owed_clunks(void) {
     u64 reserved = up == 0 ? (u64)p9_session_n_reserved_slots(&g_client.session) : 0;
     const u8 nm[] = {'f'};
     struct p9_qid q;
-    int wrc = clunked == K
+    // Only on the control's premise: with the slots staged rather than owed the walk
+    // would park for a push that no thread here makes.
+    int wrc = clunked == K && before == P9_SLOT_OWED
                 ? p9_client_walk_one(&g_client, 0, P9_SESSION_MAX_FIDS, nm, sizeof(nm), &q)
                 : 0x7fffffff;
     u64 after = wrc == 0 ? (u64)p9_session_n_reserved_slots(&g_client.session) : 1;

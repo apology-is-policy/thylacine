@@ -256,9 +256,10 @@ struct p9_session {
     u32                   n_flush;          // active Tflush entries
     u32                   n_async;          // active async ops
     // The op share, the async share, and how many tags the table may grow
-    // to: P9_OPS_MAX, P9_ASYNC_MAX and P9_TAG_LIMIT from init. Tests lower
-    // them; a tag_limit below 2 * ops_max stands in for a chunk allocation
-    // that fails.
+    // to: P9_OPS_MAX, P9_ASYNC_MAX and P9_TAG_LIMIT from init; a tag
+    // reservation caps tag_limit at the chunks it allocated, never past
+    // P9_TAG_LIMIT. Tests set them; a tag_limit below 2 * ops_max stands in
+    // for a chunk allocation that fails.
     u32                   ops_max;
     u32                   async_max;
     u32                   tag_limit;

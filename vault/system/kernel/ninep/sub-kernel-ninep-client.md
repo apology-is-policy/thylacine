@@ -66,7 +66,10 @@ staged waiter's only wake), `full_fid_push_precedes_stop` (a stopped sender push
 it parks), and the waiter's own exits: `full_fid_slot_wait_stop_parks` (stopped, it leaves
 the send list, sends nothing, and on the resume reads an owed reply),
 `full_fid_slot_wait_session_death` and `full_fid_slot_wait_caller_death` (each answers
-`EIO` at once, nothing sent) (`kernel/test/test_9p_client.c`). The device witness
+`EIO` at once, nothing sent) (`kernel/test/test_9p_client.c`).
+`full_fid_walk_reads_owed_clunks` walks only once its control holds (the clunks' slots
+owed), as `full_fid_walkgetattr_reads_owed_clunk` does, so a lost owed mark fails at the
+control instead of parking the suite (R23). The device witness
 `tools/interactive/ls-fid-table.exp` drives `usr/pouch-hello/pouch-hello-fdfull.c`: a holder
 opens 512 files and runs the filler as its child, waiting in `waitpid`, which sends nothing
 on the session; the filler opens to the limit and must read errno 23, closes 8 and reopens
@@ -637,7 +640,9 @@ asserts the Tattach's entry is sent once its frame is on the wire, and
 until the last byte, then the entry sent and the slot owed. The fixture's
 malformed-reply legs reach each refusal on its own (R22): a reply on an
 in-table idle tag dies at the progress arm's no-owner test, one past the table
-at the missing entry.
+at the missing entry. Each leg checks where its tag lands and has its own
+verdict, so a red names the refusal (R23); the host driver's `stray-owner` and
+`drop-past-table` mutants turn each of the two red.
 Witnesses `9p_srvconn_transport.backpressured_guessed_reply_kills_the_session`,
 `9p_srvconn_transport.handshake_early_rattach_fails_the_attach`,
 `9p_client.guessed_reply_to_an_unsent_clunk_kills`,
