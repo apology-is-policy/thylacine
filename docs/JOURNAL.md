@@ -23,6 +23,35 @@ needed the operator.
 
 ---
 
+## 2026-12-08 (corona, 02:11Z-16:10Z): the fix's self-audit finds S29-58 and S29-59; fin33 verified
+
+The S29-57 fix (fin32 = f32g, self-test 1971/365 at 02:09Z) was self-audited before its battery. Adding GNU's
+`__extension__` to DEREF_KEYWORDS (patch24i) also put it in NOT_TYPES, and type_ctx() asks the one word before a type:
+`volatile u32 *p; void w(u32 *q) { __extension__ u32 *p = q; *p = 1; }` went red on fin32, clean on fin30 and clang
+(s33/k33/kce18.py XD6). Enqueued S29-58 (OPEN-BUGS 02:17:01Z); f32g's chain stopped at 02:20:36Z. Probing both
+polarities found no mask the fix opened, but one fin30 had: `x = __extension__ delta_t * *p; *p = 1;` (delta_t a variable)
+-- fin30 took any type after `__extension__` as a declaration's and hid both accesses (kce18b XK1); 24i closed it by accident.
+
+While locating a `_Complex` gap seen in passing, the D leg's declaration regex turned out to read a volatile beside ONE type
+word: `*(u32 volatile const *)e`, `volatile long unsigned *p`, `volatile _Atomic u32 *p`, a parameter `volatile u32 const
+p[]`, a pointer to a volatile pointer -- all unread by A and D on fin30 too, clang seeing each (S29-59, 02:26:44Z; kce18c,
+kce18d, kce18e). Neighbouring orders were red only because `\w+` swallowed `const` as a typedef name.
+
+Fixes: patch24k (type_ctx() asks what precedes `__extension__`; spec_ctx() and declarator_list() skip it) and patch24l
+(QUALTYPE = any run of words and attribute groups holding a whole volatile). Two wrong turns in 24l: the first version
+accepted a bare `volatile NAME[` (it matched `*volatile g_ss_space[` in test_jit.c, harmless only because ARRAY_DECL keeps
+parameters); the second required a type name, which left `u32 *volatile *pp` unread -- yet reading `volatile *pp` as a
+pointer to volatile is exactly right. Over the ow tree the final pattern matches the old declarators and casts exactly
+(196, 0 differ). Two listed gaps closed with it (cases26 flips); a cast to a pointer to a volatile pointer is listed.
+
+Cost of a guess: a mutant-by-shape table (cmp17 with 13 mutants) was estimated at 15 min; it ran ~8 min a shape, and the
+session idled 8 h on it before an operator broadcast woke it (stopped 11:27Z). The kill check went through disc20.
+
+fin33 = f33f 2bfede13 (fin30 + patch24a-l, gen26 136 rows): self-test 2009/365; vg33 136 rows 0 bad; muts_r37 13/13
+killed (l7 by a hang); r36:i4 survives (by construction), j2 killed; eq18: the seven revived cast_place() arms and line A
+removed whole 0 divergences over 4432 reaches. Open: rg33's 13 old-red-new-clean shapes to classify by clang, eq11b's
+one divergence of r31:h4 (q12:OY3), and seven old eq6e sites whose code is gone (skipped on fin30 too). Then run33.
+
 ## 2026-12-07/08 (corona, 23:52Z-02:10Z): the revived survivors were not redundant -- S29-57, older masks in the operand places
 
 **run31 revived seven mutants** that fin30's rows had killed (r32:e1-e6, r31:c2; r19-live/s33/disc31.out), each a weakening
