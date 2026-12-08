@@ -1234,6 +1234,48 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 01:15Z onward: the table, a timeout that was my gate's again, CI, (ce) landed (`ae38203a`)
+
+Sabotage run 6 on `f98d2c1a`: 24 red, and S8 ("the reclaim frees
+nothing") reported ANCHOR, because round 2 changed the reclaim call's
+signature and the sabotage text no longer matched. Re-anchored, S8 alone:
+red, through the settle's own abort ("the frees all landed and gave 0 / 0,
+short of the 175 / 11 credited"). The table has 25 entries, not the 26 my
+last subsection said: 25 of 25 red, every control green (logs
+`ce-sab-run6.log`, `ce-sab.log`).
+
+The full Debug suite then came back 91/97: six binaries timed out
+(test_sync at 60 s; test_fs, test_fs_phase8, test_fs_admission at 180 s;
+test_fs_admission_wall, test_fs_snapshot_lists at 300 s). I had run it at
+nice 0 under the lease, as (cv) taught, but at `ctest -j12` on a Mac with
+8 cores (`hw.ncpu`), against the recorded practice of `-j4`. Before calling
+it duration I checked what each binary was doing when it was killed: every
+one had printed a run of passing cases and was inside an ordinary case,
+in six unrelated binaries, with no shared stuck point. The six alone at
+`-j6`: all pass, 24 to 148 s. The whole suite at `-j4`, nice 0, lease
+held: 97/97 in 391 s (log `ce-suite-j4.log`; test_fs_admission 79.6 s of
+its 180 s cap). The lesson is in `feedback_no_host_load.md`: read the core
+count before choosing `-j`, and never go above it for a capped gate.
+
+CI on `ci/ce` (run 47961321633): every off and ASan job green on Linux gcc,
+Linux clang and macOS, the in-process ASan job, both Manager jobs and
+every TLC model green. The three TSan jobs fail only main's known pair,
+test_btree_engine and test_compound_ops_concurrent (T1.1, owned). Against
+main's base run alone, three race signatures looked new (gcc: the
+fs_reuse_drop injected-failure hook under fs_create_file; macOS: fs_truncate
+and fs_unlink under the rename and truncate threads). Every one of them is
+in at least one of main's last four TSan runs (e533b6fb, 34ba2939,
+a40faefe, a4dddc0f; `tsansig.py` over their union, logs in
+`stratum-private/iw/ce-ci/`): the races vary run to run within families
+main already reports, and (ce) adds none.
+
+test_fs_admission grew from 19 to 27 cases in this chunk; on CI it runs
+12-18 s unsanitized and at most 43 s under a sanitizer, against 180 s.
+
+Landed as `ae38203a` on Stratum main (a squash of the five WIP commits
+over `e533b6fb`); `~/projects/stratum` fast-forwarded. OPEN-BUGS (ce)
+closed.
+
 ### 2026-12-08 to 01:13Z: (ce) built -- a rollback's admission counts what its commit frees (vote 174)
 
 A snapshot rollback commits twice, and the second commit frees the old
