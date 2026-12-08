@@ -1234,6 +1234,71 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 14:21Z onward: round 2 clean; an open-by-handle use-after-free found sweeping for round 1's class; the Pi batch (Stratum WIP `198ff21d`)
+
+**Self-audit beside round 2 found S6.** While holotype round 2 ran, I
+re-swept the paths that reach a dataset's engine without `fs->global`.
+Every retirer (rollback swap, clone stamp, destroy, unwind) runs under
+`fs->global` EX, so only readers holding no `fs->global` at all matter.
+ctl, 9P and scrub reach engines only through `stm_fs_*` or the snapshot
+index. The lockless fs readers (stat, readlink, lookup, readdir, xattr,
+get_seals, name_to_handle) use pinned `_concurrent` lookups with serial
+fallbacks under SH. One did not: `stm_fs_open_by_handle`, on a miss, asked
+`stm_inode_next_ino` with no `fs->global`, under a comment saying the
+inode index's own mutex made that safe. That mutex guards the dsstate, not
+the engine. An unseeded dataset (a fresh mount, or the slot a rollback's
+floor raise has just made) is seeded by `in_scan_dsstate_locked`, which
+borrows the live engine unpinned and only then pins per attempt; a
+rollback's swap retires that engine without the inode lock. Destroy is not
+exposed: `stm_inode_dsstate_forget` takes the inode lock before its
+retire. This predates (cu) -- the old extent fence never covered the
+inode index -- and round 1's sweep missed it because it stopped at each
+entry's first `fs->global` lock; here the SH fallback's lock came before
+the `next_ino` call.
+
+**Fixed in the caller** (`8f5a0b78`): SH around `next_ino`, which is the
+contract inode.c's header states for every engine-reading inode op. A new
+hook, `stm_inode_set_seed_hook_for_test`, fires in the gap itself, just
+after the seed resolves its engine. The test parks an open by handle there
+from a rollback's swap hook on a fresh mount, and asserts no seed resolves
+the engine the swap retires, a seed still runs, and the open answers
+ESTALE. Mac: passes in 1.3 s. With the original unlocked code it fails on
+"retired engine freed under the next_ino seed": the use-after-free is real
+on Stratum main. With the dataset seeded first, its seeds > 0 control goes
+red. Two traps shaped the test: a file created after the unlink reuses the
+freed ino, so the lookup answers by gen and never reaches `next_ino`; and
+the new engine opens lazily, so after the old one is freed it can reuse
+its address -- only a resolve before the retire counts.
+
+**Round 2** (Opus 5.5 xhigh, `iw/review-cu-r2.md`): 0 P0 / 0 P1 / 0 P2 /
+5 P3, plus S6, which it reached independently and whose fix it judged
+sound. Close `198ff21d`: F1 (has_cold's whole-keyspace scan at every
+sealed-home login, under one process-wide pin) documented and appended to
+OPEN-BUGS (db); F2 the 29-concurrency serial-scan inventory and CF-2c
+borrow corrected; F4 a recv.c comment; F5 the cold-scan test now asserts
+`has_live` and counts the scan's visits after the retire (Mac 6), so
+"reads whole" is pinned. F3 asked that four inode/dirent/xattr scans
+resolve inside their pins. Not done, by reason: each writes or feeds a
+write, and a write into a retired engine is lost, so `fs->global` must
+exclude a retire there anyway; a pinned resolve would make those scans
+look safe without it. By the audit rule the close is clean (one P1, a
+non-invasive fix), so no round 3.
+
+**The Pi batch, and two wrong turns.** The `thyla-pi` LAN alias stopped
+resolving (`thyla-pi.local`); my first sync printed nothing and only four
+of eight hashes, because every ssh had timed out silently. Caught by the
+missing echoes; resent over the tunnel (`thyla-pi-cf`) with matching
+hashes. Results on `198ff21d`'s files: `test_fs_destroy` 23/0,
+`test_send_recv` 72/0, `test_fs_identity` 41/0, `test_fs` 294/0,
+`test_fs_snapshot_lists` 37/0; the sabotage tree unsabotaged 23/72/41 all
+pass. Every leg went red on its target except CU_SAB_7, which passed. That
+was my script's aim, not a hollow witness: I had pointed it at
+`fs_scrub_extent_walk_reads_each_engine_pinned`, a pre-(cu) test that
+checks the slot read is pinned, while CU_SAB_7 unpins only around the walk
+hook. On the two tests that park in that hook it is red ("retired engine
+freed under the walk"), and both pass clean; the script is corrected.
+CI `ci/cu-1` (run 48096856706) running.
+
 ### 12:40Z onward: (cu) run and sabotaged; three tests repaired; round 1's P1 and the close (Stratum WIP `40d460af`)
 
 **The first run.** The Pi run of `13fad436` (RelWithDebInfo, hooks on)
