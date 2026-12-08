@@ -1234,6 +1234,49 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-08 to 00:13Z: (ce) built -- a rollback's admission counts what its commit frees (vote 174)
+
+A snapshot rollback commits twice, and the second commit frees the old
+tree's nodes the snapshot does not share. Vote 174: admission may credit
+those frees against the deletes' reserve, never against the op's own need.
+Built on Stratum branch `ce` off `e533b6fb`, three WIP commits: `aa5fab78`
+(the bootstrap query `stm_bootstrap_free_credit`, the epoch's credit, the
+undo and the wedge), `03b8def7` (tests, reference docs), `6e9f2794` (a
+re-read after the pressure commit).
+
+The credit is smaller than the vote hoped. A probe showed the whole-group
+term is the one that binds at a real wall, and the freed nodes mostly
+share groups with nodes the restored tree keeps. Only groups made entirely
+of freed nodes can be counted, because the commit's own reserves take holes
+in partly used groups. In the witness the credit is 175 nodes and 11
+groups; a second test keeps a case the credit still correctly refuses.
+
+Wrong turns, and what caught them:
+
+- My first version left a hazard of its own: a credited rollback refused
+  at its swap kept the restored tree's price, so the next commit would be
+  floored on more than the pool held. Found while writing the swap test;
+  `fs_admit_rollback_undo` now removes the credit and restores the price.
+- Two of my fs tests could not see a credit kept after a refusal. The
+  sabotage table's first run left S3 and S9 green: the kept credit let 49
+  and 23 creates through, and no state oracle fired, because the creates'
+  claims are worst-case and the pool never actually ran short. The tests
+  now count the creates the epoch admits at the wall, before the rollback
+  and after it: 0 and 0.
+- A unit test assumed one-node reserves place as they do inside a commit
+  window. Outside one they take the next clear node; the test now reserves
+  the whole area and names nodes by address.
+- Self-audit: the code before (ce) read the old tree's root after the
+  admission, and so after any pressure commit. My change had moved the
+  read before the admission, relying on a pressure commit leaving the tree
+  alone. The rollback now reads it again after a pressure commit
+  (`6e9f2794`), and a test drives that path.
+
+Evidence: test_fs_admission 19/19, test_bootstrap 49/49; sabotage table
+`stratum-private/iw/ce-sab.py`, 13 of 13 red with every control green
+(log `ce-sab.log`). Holotype round 1 (Opus 5.5 xhigh) is running on
+`e533b6fb..6e9f2794`.
+
 ### 23:27Z: CI read, the destroy landed on Stratum main (`e533b6fb`)
 
 CI on `ci/cl` (run 47933081910): every off and ASan job and every TLC
