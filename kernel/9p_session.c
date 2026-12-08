@@ -1694,7 +1694,10 @@ int p9_session_reserve_tags(struct p9_session *s, u32 tags) {
     if (!s || s->magic != P9_SESSION_MAGIC || !tags || tags > P9_TAG_LIMIT) return -1;
     while (s->n_chunks * P9_TAG_CHUNK < tags)
         if (grow(s) < 0) return -1;
-    s->tag_limit = s->n_chunks * P9_TAG_CHUNK;
+    // The last chunk holds 0xFFFF, NOTAG, which names no request: the table
+    // stops below it, as an unreserved one does.
+    u32 end = s->n_chunks * P9_TAG_CHUNK;
+    s->tag_limit = end < P9_TAG_LIMIT ? end : P9_TAG_LIMIT;
     return 0;
 }
 

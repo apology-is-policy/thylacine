@@ -2511,6 +2511,8 @@ struct test_case g_tests[] = {
                                        test_9p_session_flush_headroom_grows_table, false, NULL },
     { "9p_session.reserved_tags_cap_the_table",
                                        test_9p_session_reserved_tags_cap_the_table, false, NULL },
+    { "9p_session.reserved_tags_never_admit_notag",
+                                       test_9p_session_reserved_tags_never_admit_notag, false, NULL },
     { "9p_session.sync_owner_index",   test_9p_session_sync_owner_index,   false, NULL },
     { "9p_session.clunk_retract_after_peer_fill",
                                        test_9p_session_clunk_retract_after_peer_fill, false, NULL },

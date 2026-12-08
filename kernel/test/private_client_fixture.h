@@ -132,14 +132,20 @@ static const char *pc_cancel_and_malformed(void) {
         p9_client_progress_abort(&pc.client);
         PC_CHECK(pc.op[0].completions==1&&pc.op[0].result<0,"every RX boundary completes terminally");
     }
-    for(unsigned kind=0;kind<4;kind++) {
+    for(unsigned kind=0;kind<5;kind++) {
         const char *err=pc_ready();if(err)return err;
         PC_CHECK(!p9_client_submit_async(&pc.client,&pc.op[0].rpc,pc_build,0),"malformed request admitted");
         if(kind!=0)PC_CHECK(p9_client_progress_step(&pc.client,1)>=0,"malformed fixture sent");
         else pc.pipe.tx_block=true;
         pc_reply(pc.op[0].rpc.tag);
         u8 *b=pc.pipe.rx+41;
-        if(kind==1)b[5]=123; // unknown owner
+        if(kind==1) { // a tag in the table with nothing on it: no owner, refused by the progress arm
+            u16 stray=(u16)(pc.op[0].rpc.tag+1u);
+            struct p9_outstanding *se=p9_session_entry(&pc.client.session,stray);
+            PC_CHECK(se&&!se->active,"premise: the stray tag is in the table and idle");
+            b[5]=(u8)stray;b[6]=(u8)(stray>>8);
+        }
+        if(kind==4)b[5]=123; // past the table: no entry at all, refused before any arm
         if(kind==2)b[4]=P9_RWRITE; // wrong reply kind
         if(kind==3)pc_u32(b,999); // negotiated frame bound
         for(unsigned i=0;i<8&&!pc.client.dead;i++)(void)p9_client_progress_step(&pc.client,1);

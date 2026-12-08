@@ -2155,6 +2155,31 @@ void test_9p_session_reserved_tags_cap_the_table(void) {
     TEST_EXPECT_EQ((u64)cafter, 3ull, "control: on a chunk it grew for it");
 }
 
+// A reservation of the whole tag space allocates the chunk holding 0xFFFF, NOTAG, which
+// names no request; the table still stops below it, as an unreserved one does. One
+// variable away, a reservation a chunk short caps at its own chunk's end.
+void test_9p_session_reserved_tags_never_admit_notag(void) {
+    static struct p9_session s;      // under the 8192-byte frame bound
+    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+    int reserved = p9_session_reserve_tags(&s, P9_TAG_LIMIT);
+    u32 chunks = s.n_chunks, limit = s.tag_limit;
+    p9_session_destroy(&s);
+
+    static struct p9_session c;
+    TEST_EXPECT_EQ(drive_session_open(&c, 0), 0, "open (control)");
+    int creserved = p9_session_reserve_tags(&c, P9_TAG_LIMIT - P9_TAG_CHUNK);
+    u32 cchunks = c.n_chunks, climit = c.tag_limit;
+    p9_session_destroy(&c);
+
+    TEST_EXPECT_EQ(reserved, 0, "premise: the whole tag space reserves");
+    TEST_EXPECT_EQ((u64)chunks, (u64)P9_TAG_CHUNKS, "premise: every chunk, the last holding 0xFFFF");
+    TEST_EXPECT_EQ((u64)limit, (u64)P9_NOTAG, "the table stops below NOTAG");
+    TEST_EXPECT_EQ(creserved, 0, "control: a reservation a chunk short");
+    TEST_EXPECT_EQ((u64)cchunks, (u64)(P9_TAG_CHUNKS - 1u), "control: one chunk fewer");
+    TEST_EXPECT_EQ((u64)climit, (u64)((P9_TAG_CHUNKS - 1u) * P9_TAG_CHUNK),
+                   "control: caps at its own chunk's end");
+}
+
 // The reader handoff walks only the entries a sync waiter owns, skipping every
 // chunk whose count of them is zero. An undercount hides a waiter -- the role
 // is never handed to it -- so the walk must find a sync owner in a grown chunk,

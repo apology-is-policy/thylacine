@@ -20,6 +20,7 @@ MUTANTS=[
  # these mutants also empties the sent check: one defence alone cannot turn the fixture red.
  ('early-reply',('    if (te->active && !te->sent) {','(!owner || owner->sending)'), ('    if (false) {','(!owner)'), 'malformed or premature reply aborts once'),
  ('no-tx-mark',('    if (te->active && !te->sent) {','        rpc->sending = true;'), ('    if (false) {','        rpc->sending = false;'), 'malformed or premature reply aborts once'),
+ ('stray-owner','(!owner || owner->sending)', '(owner && owner->sending)', 'malformed or premature reply aborts once'),
  ('no-cursor-mark','            if (p9_session_mark_sent(&c->session, p->sending->tag)) client_send_progress_signal(c);\n', '', 'RX progresses with blocked TX'),
  ('lost-terminal','            r->on_complete(r, async_status, NULL);', '            (void)async_status;', 'abort completes pending TX once'),
  ('double-terminal','            r->on_complete(r, async_status, NULL);', '            r->on_complete(r, async_status, NULL); r->on_complete(r, async_status, NULL);', 'abort completes pending TX once'),

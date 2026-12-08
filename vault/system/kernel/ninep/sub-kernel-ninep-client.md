@@ -634,7 +634,10 @@ makes the check exact. R21's witnesses are in the private-client fixture
 `9p_client.async_op_posts_cqe` and natively by the host driver): `pc_ready`
 asserts the Tattach's entry is sent once its frame is on the wire, and
 `pc_cursor_marks_walk` drives a clone walk a byte at a time -- its slot unsent
-until the last byte, then the entry sent and the slot owed.
+until the last byte, then the entry sent and the slot owed. The fixture's
+malformed-reply legs reach each refusal on its own (R22): a reply on an
+in-table idle tag dies at the progress arm's no-owner test, one past the table
+at the missing entry.
 Witnesses `9p_srvconn_transport.backpressured_guessed_reply_kills_the_session`,
 `9p_srvconn_transport.handshake_early_rattach_fails_the_attach`,
 `9p_client.guessed_reply_to_an_unsent_clunk_kills`,

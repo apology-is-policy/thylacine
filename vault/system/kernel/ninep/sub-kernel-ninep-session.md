@@ -3,7 +3,7 @@ id: sub-kernel-ninep-session
 type: sub
 title: "9P session state machine (9p_session)"
 parent: moc-kernel-ninep
-code: [kernel/9p_session.c, kernel/include/thylacine/9p_session.h]
+code: [kernel/9p_session.c, kernel/include/thylacine/9p_session.h, kernel/test/test_9p_session.c]
 audit: hard
 guarded-by: [inv-i10, inv-i11]
 validated-by: [spec-9p-client, spec-tag-pool, spec-fid-table, gate-smp]
@@ -98,7 +98,9 @@ retirement rules are mechanically enforced.
   `has_free_tag` and `has_flush_tag` may grow the table (the chunk stays), so
   they take a non-const session.
 - `p9_session_reserve_tags(s, tags)` allocates the chunks `tags` tags need and caps the
-  table there, before the session is in use. After it `has_free_tag` never allocates: a
+  table there, before the session is in use; a reservation reaching the last chunk still
+  stops below 0xFFFF (NOTAG names no request), as an unreserved table does (R22, 2026-12-08;
+  `9p_session.reserved_tags_never_admit_notag`). After it `has_free_tag` never allocates: a
   private Loom session uses it because it asks for a tag under the ring's lock.
 - The tag table, for the client (2026-10-07): `p9_session_entry(tag)` (NULL
   past the table), `p9_session_next_active(&tag)` (the active entry at the
