@@ -1234,6 +1234,83 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 18:37Z onward: (do) landed (Stratum `6612770f`); S3, the bootstrap stats race, fixed and reviewed
+
+**(do) landed.** CI `ci/do-3` (run 48375737750) on WIP 3's exact tree:
+26 of 29 jobs green. Linux clang and gcc TSan were red only on races main
+already has: the fs.c test-hook flags (`fs_data_iset_locked`,
+`fs_rename_install_injected_failure`, `fs_free_injected_failure` via
+`fs_unlink_inode_and_dirent`) and `eng_leaf_put` against
+`eng_leaf_lower_bound`, the T1.1 set; no report had a frame in the new
+code (0 hits for its function names in either log). macOS TSan got no
+runner (0 steps, cancelled), so it is unmeasured for that tree, and the
+land message says so. Before landing I caught one stale sentence in my
+own squash message: it still said "a flush failure leaves the fs as it
+was", the wording round 2's F4 had already proved false in fs.h; the
+message now matches fs.h. Squashed through `iw/do-land.sh` (commit-tree
+on `8e638d4a`'s tree, parent `c8045c6e`, fast-forward push, no force) as
+`6612770f`; GitHub verified, Codeberg still behind at `7dd103dd`.
+
+**S3, open since 2026-09-29.** `stm_bootstrap_stats_get` counted the
+live bitmap and read the pending and slot counters with no lock, while a
+commit's reserves, frees and finalize wrote them. It is reached from
+`stm_fs_stats_get` (9P statfs, ctl) through `stm_alloc_stats_get`, which
+holds only the allocator's mutex. Three fixes were possible: take the
+writers' locks in the reader, give the pool its own mutex, or publish
+what the reader needs. The first is ruled out by lock order (the reader
+runs under the allocator's mutex, which a commit takes inside
+sync->lock); the second puts a scan under a lock the hot reserve path
+takes. I chose the third: the reported fields are atomic and a counter
+of set bits replaces the scan, kept exact by `live_set` / `live_clear`
+at every bit change and recounted where the bitmap is replaced whole
+(open, finalize). The heritage is ext4: `ext4_statfs` reads
+`percpu_counter_sum_positive(&sbi->s_freeclusters_counter)`, never the
+bitmaps. I checked that in linux master's fs/ext4/super.c myself. A
+web-fetch subagent first returned only a model summary of the function,
+which I did not count as verification.
+
+**Review round 1** (Opus 5.5 xhigh, same family, MODEL start = end):
+0 P0, 0 P1, 0 P2, 6 P3, clean. Its most useful work was on the premise
+the fix rests on. It enumerated every live writer of the pool and showed
+they are serialized: a commit runs under sync->lock with fs->global
+held, fs.c's snapshot, rollback and destroy frees run under fs->global
+EX, and fs->global keeps the two apart. It also showed the unit witness
+discriminates: the pre-fix code failed `bootstrap_stats_read_beside_its_writer`
+under TSan 6 of 6 times; the fix was clean 5 of 5. The compound test CI
+caught S3 in reproduced it only 1 time in 7, so CI's past silence was
+never evidence. The P3s were all in the tests and documentation:
+- F1: the recount's short last byte was never exercised. Two recount
+  mutants survived the whole suite.
+- F2: the reconcile leg freed one node and restored one, so the two
+  cancelled.
+- F3: the witness never reached the window reserve (the path every
+  reserve on a mount takes), the early reuse or the reconcile.
+- F4: my header gave "stm_fs_stats_get is wait-free" as the reason. The
+  reason is lock order, and the function is not even wait-free (see
+  (dp)).
+- F5: a recount at every commit heals any future bypass of `live_set`
+  before a test can see it.
+- F6: style.
+
+All six are fixed in WIP 2. F5's fix: a test build checks the counter
+against the bitmap before each finalize and after each reconcile, and
+aborts on a mismatch, so every commit in every suite is a drift check.
+
+**Found on the way, enqueued as (dp):** `stm_fs_stats_get` is documented
+"wait-free + wedged-OK" but takes sync->lock through `stm_sync_info_get`,
+which a commit holds across its fsyncs: statfs waits out a commit.
+
+**A rule I bent:** the round-1 brief invited the reviewer to run a TSan
+build on the Mac. CLAUDE.md says Stratum host sanitizers run on a
+disposable GCP VM, never locally. It ran under the workstation lease (the
+whole review took 33 minutes). For the next brief: TSan evidence comes from CI
+or a GCP VM.
+
+**State:** S3 is on branch s3, WIP 1 `0b624bf7` and WIP 2 `c0974e48`,
+rebased onto `6612770f`. The Pi suites and 8 sabotages are running on
+WIP 2. CI `ci/s3-1` runs the fix; `ci/s3-sab` runs a sabotage (two stats
+fields left plain) that the widened witness must turn red under TSan.
+
 ### 2026-12-09 15:00Z onward: vote 197 built, two review rounds, landing waits on CI
 
 Vote 197, "a handle commits first", on branch do off Stratum `c8045c6e`.
