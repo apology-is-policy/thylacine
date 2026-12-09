@@ -1234,6 +1234,62 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 10:18Z onward: (de) landed (Stratum `f83c4d33`); the Pi's ctest caps and software AES, (dl)
+
+The two gates on the round-2 tip `32d4e6fe` came back after the
+checkpoint. CI run 48279301327 on ci/de-1: 26/29. The three TSan jobs
+were red in test_btree_engine and test_compound_ops_concurrent, and
+every race TSan named was in a function (bw)'s land run 48214264221 also
+named (fs_data_iset_locked, fs_rename*, fs_unlink_inode_and_dirent,
+eng_leaf_put). That is main's own set (T1.1). test_9p, which holds the
+attach/walk race witness, was green under TSan in all three.
+
+The Pi's full ctest (-j3) was 88/98, with 10 Timeouts and no failed
+check. The first rerun was meant to time each of the 10 alone with
+`--timeout 3600`, tip against base ec8aa02b. It measured nothing new: a
+test's TIMEOUT property beats ctest's --timeout, so every run stopped at
+its cap again. What it did show: the ok lines of tip and base matched.
+Over the 832 sub-tests that finished before the caps, the per-binary
+time ratio was 0.999 to 1.004, and the same sub-test was in flight at
+every cap. Then each in-flight sub-test ran alone (STM_TEST_ONLY): all
+completed, in 0.9 s to 146 s; test_sync's took 52.0 s on both trees.
+The child was CPU-bound (34 s CPU in 34 s wall), and five of six gdb
+samples were in libsodium's softaes_block_encrypt under
+crypto_aead_aegis256_decrypt and stm_btree_node_decrypt. The Pi 400's
+Cortex-A72 lists no aes in /proc/cpuinfo, so every node decrypt runs in
+software. CI's Linux gcc job runs the same binaries in 2.7 s to 34 s.
+Last, the 9 binaries other than test_fs (already run whole, 295) ran
+whole with no cap: 463 sub-tests, 0 failed (test_corvus_mount 919 s).
+So every test passes on the Pi; the caps do not fit this CPU. That
+problem is now OPEN-BUGS (dl). It matters beyond the gate: thyla-pi is
+a Pi 400, so Stratum inside a Thylacine guest there decrypts in
+software too.
+
+Landed with iw/de-land.sh: commit-tree on `32d4e6fe`'s tree, parent
+ec8aa02b, ff push. GitHub's main is `f83c4d33` (ls-remote verified),
+~/projects/stratum is fast-forwarded, and Codeberg is behind at
+7dd103dd (best-effort). OPEN-BUGS closes (de) and (di). The Thylacine
+pin bump owes two things: ERRORS.md has no ENFILE (23), an ABI registry
+change that needs the operator's signoff; and pool.img becomes v37 at
+its first commit, after which an older Stratum refuses it.
+
+While the gates ran: (dh)'s design research (QEMU's hw/9pfs suffix map
+and full-map fallback, read verbatim; candidates in memory
+design_stratum_dh.md) found that host_fs's qid.version is always 0.
+Thylacine's image cache (kernel/image.c:95-106) and Larder
+(kernel/dev9p.c:1087, 1449) key on (qid.path, qid.vers), so a client
+caching a host_fs export would never see a host-side edit. (df)'s fix
+shape is in design_stratum_df.md, including a trap: the dataset id comes
+from a client's handle, so a slot made for a dataset that does not exist
+has to be removed again, or bogus handles grow a table for the life of
+the mount.
+
+Cleanup: worktree de-v37 removed; local de-sab* and the Pi's stm-de-*
+and stm-base deleted (stm-de-tip kept, built at main's tree). My first
+delete command also listed the closed (bw)/(cu)/(cz) Pi trees. The
+permission check refused it, and those trees stay until the operator
+says otherwise.
+
 ### 2026-12-09 08:05Z onward: (de) rounds 1-2 closed, votes 193 and 194, (dj) and (dk) found (Stratum WIP `32d4e6fe`)
 
 WIP 2 (`9feaca5e`, the round-1 fixes) built clean on the Pi at -Werror
