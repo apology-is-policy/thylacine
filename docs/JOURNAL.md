@@ -23,6 +23,34 @@ needed the operator.
 
 ---
 
+## 2026-12-09 (corona, 11:34Z-19:00Z): the round 25 fixes pass; their kill check finds 46 survivors, an instrument bug and two older gaps
+
+The corrected build of round 25's fixes, f35c (efbc2fb0), passed its self-test at 11:38:07Z: 2069 cases as expected, 365 through clang. It rebuilds byte for byte from the patches. vg35 checked gen27's 53 new rows against clang's classes: 0 bad.
+
+The kill check (s33/k35/kc38.out, 11:43:06Z-16:17:06Z) ran 69 mutants of patch25a-g. 23 died and 46 survived. Most of the arms I added had no row exercising them -- the rows passed through another arm each time.
+
+One "kill", r38:b15 (prefix_op() without PREFIX_MACROS), was a 1200 s "HANG". The same mutant's self-test in plain order passed every case in 360 s. disc20 arms one alarm for a mutant's whole self-test, and survivors in the same battery took 177 s to 1128 s, so the HANG verdict was a duration verdict: a slow survivor reads as killed, which counts an untested arm as covered. That is S29-69 (OPEN-BUGS 16:26:09Z). wit20/disc22.py gives each case its own limit and names the case that hangs. A control mutant that really hangs on one case came out "HANG 30 s in" that case; b15 came out SURVIVED (201 s, slowest case 1.4 s). r37:l7, the only HANG kill in round 24's battery, hangs inside its first case, so round 24's published 506 stands. run35.sh now uses disc22. Why b15 took more than 1200 s inside the 69-mutant process is unexplained; disc22 reports max RSS to measure the in-process growth hypothesis.
+
+I killed the survivors with valid units, built for each arm and classified by clang (s33/k35/kr38, kr38b, kr38c, kr38d; km.py compares f35c and the mutant on each shape). The first rounds missed arms because something else decided first:
+- star_on_pointer() covers prefix_op() for a named pointer, so the prefix arm needed `*(p + 1)`.
+- declarator_list()'s BREAKER refusal fires before the S29-63 refusal, so g7 needed a macro body that breaks nothing (`T(x) x`).
+- declared_at()'s `(` branch answers a parenthesized later declarator before its `,` branch.
+- The A leg takes a cast under `*` before it asks call_paren(), so b17 needed a group that is indexed.
+
+An instrumented checker (armprobe.py) logged each remaining arm over 3066 shapes and 2069 cases. c4, g4, b24, b13, b18 and b20 were reached nowhere; b17, c2, c13/c14 and e2 were reached, but their answer never changed an output. 35 survivors now die on rows. Still argued:
+- b10 and b29: equivalent by construction.
+- b18: its only caller asks follows() first.
+- b20: at file scope only declarations are valid, so the arm adds only reds.
+- c4 and g4: unreached; argued equivalent by construction.
+- b24, b25, c2, c13 and c14: unreached, or reached with no output effect anywhere.
+- e2: killable once patch25j lands.
+
+Two older gaps came out of building those shapes (both fin30 and fin34 alike, P3, F refuses each):
+- S29-70: `u32 a, (ticks) = 1;` declares nothing to the text. The `(` branch meets the comma and answers False, so shadowed() keeps a header typedef a type and `(ticks) & *g` reads as a cast. patch25i asks the list where declared_at() errs toward a declaration (not sure) only. Under sure, `a * b, (*p) = 1;` may be an expression; rows PL4 and PL5 guard that gate.
+- S29-71: `typedef u32 myint;` then `int myint = 1; (myint) & *g` still casts, because cast_group() takes the file's own typedef names with no scope. patch25j's object_group() asks bound_object().
+
+Candidate f36c (3e58b9b1, wit28/build36.sh) carries patch25i and patch25j, gen28's rows and doc30. Its self-test is running at this entry. Wrong turns: I first syntax-checked shapes with Apple clang 21, which segfaults on any cast to an _Atomic pointer; F's clang is Homebrew 22, which does not crash. And an unquoted heredoc carrying backticks was refused before it ran.
+
 ## 2026-12-09 (corona, 10:44Z-11:30Z): round 25 reports a dirty close; the fixes are written
 
 The round 25 reviewer (Opus 5.5 xhigh, MODEL start = end; report
