@@ -1234,6 +1234,53 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 15:00Z onward: vote 197 built, two review rounds, landing waits on CI
+
+Vote 197, "a handle commits first", on branch do off Stratum `c8045c6e`.
+stm_fs_name_to_handle now looks the incarnation it resolved up in the
+dataset's durable tree (`stm_btree_engine_get_root` +
+`stm_inode_lookup_at_root`), commits if that tree does not hold it at
+that gen, resolves again, and gives up with EBUSY after three commits.
+WIP 1 `2285db05`.
+
+The tests lied twice before they told the truth. The "writes nothing"
+test first ran on a pool with nothing uncommitted, where a needless
+commit does not move the generation, so the "commit anyway" sabotage
+stayed green: the case and its control differed in two variables. And
+my first "never commit" sabotage patched only the record-found branch;
+a file newer than the commit takes the not-found branch, which still
+committed, so the crash test passed under it. A probe printing the
+generation after each step (6 -> 8 inside name_to_handle) showed it in
+one run; the honest sabotage (skip every commit) went red at the reopen
+with -2, the defect reproduced.
+
+Round 1 (Opus xhigh, same family): 0/1/1/4. F1 [P1], reproduced: a
+clone made since the last commit has an engine opened at its origin
+snapshot's root, so an inherited file read as committed; a crash lost
+the clone, the next dataset took its id, and the old handle opened a
+file there. Fixed by reading any dataset at or past the durable next
+dataset id as uncommitted (`stm_sync_durable_next_dataset_id`, new).
+F2 [P2]: the reclaim-on-ENOSPC commits run under fs->global SH, so SH
+did not keep a commit out of the durable read. The reviewer offered
+two fixes; I checked the first against the code and it would not have
+worked (`commit_engines_finalize` drops the dataset index lock around
+each engine's finalize, dataset.c:2350), so the read now holds an
+fs->txn span, which every reclaim takes as writer. WIP 2 `be7ff26e`,
+with a two-phase test hook for the re-check and the bound. Round 2 on
+the fixes: 0/0/0/5, clean; it found two arms and the span itself still
+untested, each shown to open a wrong file (or in the span's case,
+unreachable by stress) under a mutant. WIP 3 `8e638d4a` lands those
+tests -- the span's through a hook that starts a reclaiming truncate
+inside the read and asserts the commit cannot get in within 200 ms.
+Eight sabotages on the Pi, each red where aimed; one (any gen taken as
+committed) first failed to compile under -Wmisleading-indentation and
+was re-run alone.
+
+CI on WIP 1 and WIP 2: Linux and macOS TSan red only on main's known
+races. Several macOS jobs never got a runner (no runner name, no steps,
+cancelled at 15 minutes) -- measured, so it is missing coverage, not a
+result. ci/do-3 is running; the land is scripted (`iw/do-land.sh`).
+
 ### 2026-12-09 13:35Z onward: (dh) and (df) landed (Stratum `619fec45`, `c8045c6e`); votes 197-199
 
 (dh) WIP 2 `4a2ad2ad` passed the Mac's full ctest, 98 of 98. CI run
