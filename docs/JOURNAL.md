@@ -23,6 +23,30 @@ needed the operator.
 
 ---
 
+## 2026-12-08/09 (corona, 16:58Z-10:45Z): the round 24 close lands -- adcd0f17e; round 25 spawned
+
+run34 (the battery and its companions on fin34 a09bfff2) ran 16:57:18Z-10:19:43Z, longer than run31's 10.7 h: 766 mutants
+against 709, one of them a 20-minute hang, and p4 and spy took twice as long. Battery (s33/disc34.out): 548 run, 506 killed,
+42 survived, 185 skipped. Against disc31: h4, y9 and MB4 killed by the S29-60 rows; the 29 muts_r34r re-anchors of code the
+close rewrote run and die; three older mutants now skip because patch24i/24j rewrote their lines (r22:k4, r24:b14, b14t),
+whose replacements r36:i1-i8 and j1-j3 mutate. Two survivors are back: r20:o3 (skipped on fin31; its probe 0 divergences)
+and r30b:a7, which fin31 killed only by a 1200 s hang -- on fin34 every case passes in 153 s, and its eq11 probe, dropped
+from fin33's run after that hang, finds 0 divergences in 178 reaches, as on fin30 (s33/k33/eq11a7_fin34.out). A kill by
+hang is a kill, but not evidence that the mutant changes any answer. tree8 0 errors, legdiff 0 lines, spy 22 diffs as
+before, the sweep's F additions down from 138 to 134 (four masks S29-59 fixed, matching rg33).
+
+The 42 survivors by origin and disposition (GATES.md now says so): 26 of earlier rounds (2 by construction, 23 argued, 1
+unreachable), 8 of round 23's close (2 by construction; 6 arms of cast_place(), whose line A removed whole diverges on no
+case or shape), 4 of round 23's reviewer (3 argued, 1 by construction), 4 of the close's own kill check (3 by
+construction, 1 argued). Five survivors argued equivalent until this close died on valid C -- e7 and m7 by round 24's
+reviewer, h4, y9 and MB4 by S29-60.
+
+Committed in the ow worktree as adcd0f17e (tools/check-mmio-forms.py = fin34, GATES.md figures, AUDIT-TRIGGERS row 407,
+the hwcap dossier; vault-lint 0 fails); bundle verified. Round 25 spawned (holotype-reviewer on Opus 5.5, same family,
+brief W/mfl-audit-r25-prompt.txt) with g6's and y4's arguments, every whole-equal argued survivor and S29-61's
+unseen_word() reading as focus. My yip roadmap had vanished from the line ("no current roadmap"); reposted from the
+December 3 backup plus the detour station (W/arc_1209.json).
+
 ## 2026-12-08 (corona, 16:09Z-16:58Z): three argued survivors die on valid C -- S29-60, S29-61; fin34
 
 After the compaction the first owed item was rg33 (fin30 vs fin33 over 2892 shapes, 171 divergences, 13 "MASK?" = red on
