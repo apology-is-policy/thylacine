@@ -1234,6 +1234,70 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 22:55Z onward: vote 198 (db), sub-chunk db1 built -- a snapshot send walks with no index lock
+
+**What (db) is.** A send's collect walked its tree holding the extent
+index's lock and, for a snapshot, the dataset index's lock too, for the
+whole walk: every extent writer, every commit's txg advance and every
+engine resolve on every dataset waited for a send. The operator voted
+"hold + temporary snapshot" (vote 198). I split it: db1 the snapshot
+send, db2 the live send, db3 the login's has_cold scan.
+
+**The heritage, read from source.** OpenZFS's send takes a long hold on
+its snapshot for the whole send (dmu_send.c `dsl_dataset_long_hold`,
+~2529, released ~2724), and destroying a long-held snapshot answers EBUSY
+(dsl_destroy.c `dsl_destroy_snapshot_check_impl`). The same reading
+corrected my design memory: ZFS sends a *live* filesystem by owning it
+("Ensure that it doesn't change by owning the dataset", dmu_send.c
+~2862), not by a temporary snapshot. Vote 198's live-send half was asked
+on that wrong premise.
+
+**What db1 does (Stratum WIP `d840e3ae` + docs `4c7ba2f5`, branch db).**
+Stratum already had snapshot holds, but they are written with the index
+(fs.c ~14520), so a send's hold would outlive a crash. db1 adds a long
+hold kept in RAM only, which both deletes refuse with EBUSY. The send
+takes it around the walk, which now takes no index lock; the four
+dataset-index walks of a captured tree copy their context under the
+lock and run unlocked. For each caller I named the lock that now keeps
+its tree: fs->global, the sync's lock, fs->txn, or the long hold. An
+empty capture now walks nothing; before, it walked the live tree under
+the extent lock to deliver nothing.
+
+**A race the change itself opened.** A send takes its long hold with no
+fs lock, so one could land between a rollback's check that a newer
+snapshot is unheld and its delete at the detach. The delete would then
+refuse, and the rollback stops wedged. Fix: the rollback claims the
+newer snapshots in one step (`stm_snapshot_claim`). While they are
+claimed no hold can be taken on them, and every exit before the detach
+gives the claim back.
+
+**A wrong turn.** I first held the snapshot for all of init. The
+existing test of a send parked before its pins while a rollback runs
+(`rb_send_case`) showed that this would block the rollback. The hold
+now covers only the walk, which is what the locks covered. A snapshot
+deleted before the walk is now ENOENT every time; before, it streamed
+if its tree still happened to read.
+
+**Tests.** Three unit tests: the long hold, the claim being all or
+none, and the long hold never being written. Five send tests: a delete
+and a rollback refused from inside the walk; a stat, a write and a
+commit finishing beside the walk; an empty capture walking nothing; the
+claim turning a late hold away; a refused rollback giving its claim
+back. Three existing send tests changed to the new semantics. A Pi run
+is in flight: 22 suites with warnings as errors, then ten sabotages,
+each meant to turn one named test red.
+
+**db2 needs a new question.** A temporary snapshot needs the fs (a
+flush and a commit under fs->global), but the send API is sync-level.
+A clone cannot be snapshotted (ENOTSUPPORTED), and two tests send a
+clone live today. The snapshot would also be written at the next
+commit, so a crash would leave it behind for the mount to reap. I will
+put this to the operator, with the ZFS correction, while db1's CI runs,
+when I hold no lease.
+
+**A slip.** I typed a timestamp into an OPEN-BUGS line by hand, against
+my own rule. I caught it and replaced it with a measured `date -u`.
+
 ### 2026-12-09 20:25Z onward: S3 landed (Stratum `7c30b1ff`); the TSan matrix has a blind spot, (dq)
 
 **The witness, tested both ways.** WIP 2's Pi run: 20 suites built
