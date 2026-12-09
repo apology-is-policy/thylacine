@@ -1234,6 +1234,69 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 08:05Z onward: (de) rounds 1-2 closed, votes 193 and 194, (dj) and (dk) found (Stratum WIP `32d4e6fe`)
+
+WIP 2 (`9feaca5e`, the round-1 fixes) built clean on the Pi at -Werror
+on the first try: test_9p 170, test_fs 295, test_9p_client 75 and six
+more suites green. Then the sabotage table on the round-1 fixes, 16
+switches each alone. Three passed, and each was a finding:
+F2's two page-before-error breaks in h_readdir were reached by no test
+(the fs one fires only when a wide entry starts a 32-entry fetch batch;
+the qid one needs a snapshot id of 2^30), and the attach/walk race test
+caught qid_base without its lock in only 1 of 3 TSan runs. WIP 3
+(`3b6c91e6`) added a batch-edge test that renames the wide file and
+unlinks names ahead of it until exactly 32 entries precede it, whatever
+the hash order, plus a .snaps edge test; both red under their switch.
+
+The race test is where I went wrong three times in a row. Raising it
+from 40 to 160 datasets failed on the plain build with ENOSPC at the
+105th dataset. I wrote (dj) as "an admission refusal a commit would
+cure" from reading fs_admit_enter_new; a probe refuted it (committing
+every 32 datasets still failed at 104). I rewrote it as "~390 KiB of
+deletes' reserve per empty dataset"; a 128 MiB pool failed at the same
+104, refuting that too. Only then did I instrument: DJSTAGE prints in
+stm_fs_create_dataset put the ENOSPC in stm_sync_add_dataset_key ->
+stm_keyschema_insert_wrapped, and keyschema.c:8-13 says it plainly:
+"Single-leaf MVP ... ~107 wrapped-key entries". A pool holds about 105
+datasets. Both guesses were confident; the memory line "a cause read
+from code is a HYPOTHESIS" is the lesson, applied two guesses late.
+WIP 4 (`53c22508`) runs two walkers spanning every attach over 96
+datasets: TSan red 8/8 without the lock, clean 8/8 with it. TSan works
+on the Pi (gcc and clang both reported a planted race).
+
+Vote 193 (F8, asked with no lease held): "v37, upgrade on mount".
+WIP 5 (`678bab39`, built in a separate worktree while round 2 read the
+branch): STM_UB_VERSION 37, MIN_COMPAT 36; a v36 pool mounts and is
+stamped 37 at its first commit, after which a v36 build refuses it
+(mount.c's newer-build refusal, any slot, read-only too). The ranged
+decode gate already existed from 9.8-BE. New test_pool test: read-only
+stays 36 in every copy, a commit stamps 37 in every copy. Two sabotages
+(commit stamps 36; decode refuses 36) each red at it. While there, the
+sb reference still said "STM_UB_VERSION = 35" and "34": fixed.
+
+Round 2 (Opus 5.5 xhigh): 0 P0, 0 P1, 1 P2, 8 P3, clean. The P2 was
+real: removing fs_readdir's whole "return the entries before the error"
+block left every test green, because the tests asserted only upper
+bounds (`total <= 1`) and accepted an error on page 0. My sabotage had
+reverted the rewind inside that block but never the block. Now both
+tests assert the exact entries first (".", "..", "a") and pin the
+FNV-1a order premise. F3 showed the "skipped whiteout" branch round 1
+and I both reasoned about is dead (at_root drops whiteouts before the
+cursor moves, dirent.c:2191): now STM_ECORRUPT. F2 went to the
+operator as vote 194: "Stop at the entry" (Linux filldir's rule). F9 is
+pre-existing: the readdir cursor cannot address hash probes at
+UINT64_MAX-3 and up, and FNV-1a is invertible, so a name can hide the
+entries after it: (dk). WIP 6 (`32d4e6fe`): Pi -Werror full build,
+test_9p 172, test_fs 295, test_pool 57, full test_9p under TSan 172
+with no warnings; DE_SAB_17/18 red. The race test with the lock removed
+stayed green 5/5 on a plain build even with every insert moving the
+walked entry, so it is a TSan witness and now says so.
+
+Decisions the operator made: votes 193 and 194 (both recommended).
+Open: CI ci/de-1 run 48279301327 and the Pi full ctest were running at
+this entry; then land, (dh), (df), (dg). (dj) and (dk) are owned and
+queued.
+
 ### 2026-12-09 05:06Z onward: (de) votes 191 and 192 -- a file keeps its qid.path, snapshot views get their own (Stratum WIP `f3c8e3b6`)
 
 The note's open question for (de) was prefix stability: vote 190 said
