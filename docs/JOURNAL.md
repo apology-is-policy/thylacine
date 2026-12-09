@@ -23,7 +23,7 @@ needed the operator.
 
 ---
 
-## 2026-12-09 (corona, 10:37Z-10:45Z): the self-audit beside round 25 finds two older text gaps
+## 2026-12-09 (corona, 10:35Z-10:41Z): the self-audit beside round 25 finds two older text gaps
 
 Beside the round 25 reviewer, attacking patch24l's own soundness premise ("in C only declaration specifiers and type names
 run so before a `*` or a declarator's name"): true of preprocessed text, not of the text the legs read. An object-like
@@ -35,9 +35,9 @@ and a function-like macro of a header the text cannot see makes `T (*h);` the ma
 which the TYPEDEF_NAMES-trusting readers take for a parenthesized declarator (S29-63, ksa25c.py TM1 TM2 TM4 TM5; with the
 typedef only in the unseen header the text is red). F refuses both in every compiled unit; neither is listed. Both wait for
 the reviewer's report (W/mfl-self-r25.txt). A correction: the previous entry's header said 10:45Z for a commit that landed
-at 10:37Z -- an estimate, now the measured time.
+at 10:35:33Z (9262ad600) -- an estimate, now the measured time.
 
-## 2026-12-08/09 (corona, 16:58Z-10:37Z): the round 24 close lands -- adcd0f17e; round 25 spawned
+## 2026-12-08/09 (corona, 16:58Z-10:35Z): the round 24 close lands -- adcd0f17e; round 25 spawned
 
 run34 (the battery and its companions on fin34 a09bfff2) ran 16:57:18Z-10:19:43Z, longer than run31's 10.7 h: 766 mutants
 against 709, one of them a 20-minute hang, and p4 and spy took twice as long. Battery (s33/disc34.out): 548 run, 506 killed,
