@@ -62,12 +62,12 @@ static const struct poll_defer_ops g_srvconn_defer_ops;
 struct channel { void *buf; int lock, rendez, wrendez, role_waiters; bool eof; struct poll_deferred role_owed; };
 struct SrvConn {
     u64 magic, peer_stripes, server_stripes, client_deadline_ns;
-    int ref, lock, state, peer_pid, poll_list;
+    int ref, lock, state, peer_pid, poll_list, room_list;
     bool peer_console, client_timed_out;
     u32 msize, credit_charge, peer_principal, server_principal;
     struct SrvDomain *domain;
     struct channel c2s, s2c;
-    struct poll_deferred poll_owed;
+    struct poll_deferred poll_owed, room_owed;
 };
 static u64 g_srvconn_created, g_srvconn_freed;
 static u32 g_srvconn_reserved, g_srvconn_session_reserved, g_srv_domains;
