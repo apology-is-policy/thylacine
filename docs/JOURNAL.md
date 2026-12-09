@@ -1234,6 +1234,63 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-08 22:06Z onward: (bw) round 4 -- reserves that added up across datasets, the surplus retire, and the wall explained (Stratum WIP `faac7b65`)
+
+Round 4 (holotype, Opus 5.5 xhigh, `iw/review-bw-r4.md`) on `0f2a818b`
+found 0 P0, 0 P1, 1 P2 and 2 P3. The P2: each emptied dataset kept its
+FREED reserve at its peak share, and only its own creates could reuse
+it, so datasets filled and emptied in turn lost the pool's create
+capacity. Five datasets in a 4 MiB area made 1269, 1192, 1142, 1005 and
+962 files, against 1268-1272 with the reserve at 0 (one variable apart).
+The reviewer offered (a) shrink the reserve with the dataset, or (b) say
+the bound is per dataset. I took (a) as my call within vote 190: ARCH
+already promised "the pool gets the rest back", and (b) would have
+lowered the promise instead of keeping it.
+
+The fix: while a dataset holds more FREED records than its share now,
+each free retires one more than its own (`fs_retire_surplus_locked`,
+`stm_inode_freed_surplus`). The reviewer suggested holding the victim
+with `stm_inode_pin_try`, but reading `inode_pin_mode` showed it refuses
+a FREED record before and after taking the lock, so I added
+`stm_inode_pin_freed_try` (the same per-inode lock, which a create
+reusing the ino waits on). The extra delete is admitted in span on its
+own; a refused admission leaves the op's claim untouched
+(`fs_admit_try_locked`), so the claim is restored from a copy and an
+unlink's guaranteed admission is unchanged.
+
+Wrong turn caught by the Mac: my pin test retried the lock from the
+thread that held it. Linux answers EBUSY, macOS EDEADLK, which the pin
+maps to EBACKEND; the Pi passed it and the Mac's full ctest failed it at
+`test_inode.c:2173`. The contract is "another holder", so the test now
+tries from a second thread; the surplus path cannot hit it (its victim
+is FREED and never one of the op's own pins, and any refusal skips).
+The same ctest run cut test_fs_bw off at its 300 s cap: its fills are
+sync-bound (a 41 s test spends 4.6 s of CPU), so the cap is 600 s and
+the new sequential test uses two datasets (1803 and 1803 files; with the
+surplus sabotaged, 1803 then 1268, every assertion red, the fill check
+first).
+
+The land message's old line "Not explained: a first fill stops at 124
+nodes, refills at 116" is now explained, by instrumenting the refused
+admission on the Pi: every wall is a group refusal (need_g 9 > have_g 8;
+nodes would have fit, 69 <= 73), and a fill in the same open as the
+format earns one more reserve group of credit for the store units
+written since the mount (held 2 against 1). The reviewer's "capacity
+depends on dataset count and remount" splits in two: the remount half is
+that group; the other half -- after a remount five datasets fit 1274
+files where two fit 1803, with the refusal state identical -- is
+unexplained, involves no unlink, and is enqueued as OPEN-BUGS (dg).
+One of my waiters hung because `pgrep -f run-meas.sh` matched its own
+command line; I wait on the PID's /proc entry now.
+
+Evidence: Mac ctest 98/98 on the committed tree (`iw/bw-ctest-10.log`);
+TLC on all 28 inode cfgs, healthy pass and mutants fire, every healthy
+count unchanged (inode 2,963,395; inode_ino_max 2,840,243) -- a check
+that no kept record is ever retirable is violated in 7 states, so the
+new transition is live and reaches only states other orders reach;
+Pi suites green; a 31-switch sabotage matrix (45 legs, every one red).
+Round 5 is running on `faac7b65` because the fix added a mechanism.
+
 ### 17:10Z onward: (bw)'s round-2 fixes -- vote 189 built, and a reserve that walled a dataset shut (Stratum WIP `158f5ef7`)
 
 After the self-compaction, (bw) was rebased onto `bfb971e1` (`0de58172`).
