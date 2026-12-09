@@ -1234,6 +1234,55 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 12:30Z onward: votes 195-196, (dh) and (df) built and reviewed clean, (dg) closed as no defect
+
+After (de) landed I asked the (dh) design with the research attached
+(QEMU's hw/9pfs suffix map, read verbatim). The operator chose a fixed
+16-bit tag per (st_dev, st_ino >> 48), root first (vote 195), and a
+qid.version folding ctime, mtime and size (vote 196). They also OK'd
+deleting ci/de-1 and the closed arcs' Pi trees.
+
+(dh) WIP 1 `6db6b645`: host_fs's tag map and version fold, lp9's
+Treaddir answering the entries before a failing one, ENFILE as ecode
+23. 13 sabotage switches on the Pi. Switch 8 (size dropped from the
+fold) stayed green: a real file cannot change size without the kernel
+moving ctime, so no real-file test isolates size. A test hook folding a
+synthetic stat turned it red. One stale-artifact trap on the way: ninja
+kept the old test object because the file I copied over carried an
+older mtime, so the first pristine run counted 13 tests, not 14. I
+caught it by the count and touched the file.
+
+Holotype round 1 on (dh): 0/0/2/6, clean. F1: my version comment
+overclaimed (a same-size rewrite within one clock tick keeps the
+version), now documented as a residual. F2: the "/" listing test could
+not tell "stops at the first entry needing a tag" from "stops at the
+first entry"; the reviewer's fast-fail sabotage stayed green, so I added
+a positive control. F7 was a pre-existing listing that lied: any fstatat
+error skipped the entry, so an unsearchable directory listed empty.
+Logged as (dm) and pulled in. F8, position cookies skipping a survivor,
+is (dn), a design of its own. WIP 2 `4a2ad2ad`: 15 switches, each red at
+its own test.
+
+(df) WIP 1 `724281b4`: next_ino creates and seeds the slot, and removes
+it again when the seed fails, because the dataset id comes from a
+client's handle. The reproduction is sabotage d1: without the fix the
+new test answers -2 where it expects -116. Holotype round 1: 0/0/0/5,
+clean. F1 (an ECORRUPT seed read as ENOENT) is owed in WIP 2. F5 is
+pre-existing and serious: after a crash before a commit, an old handle
+can open a different file, because inos are reissued at gen 0. Logged
+as (do); a durable fix probably changes the format, so it goes to the
+operator.
+
+(dg) is closed as no defect, and the closing corrects my own earlier
+entry. Probe v3 traced dataset 1 after every commit: at all 19 common
+checkpoints the leaf count is identical whatever the dataset count.
+The "78 vs 59 keys per leaf" I logged at 01:13Z compared trees stopped
+at different file counts. What actually differs: one root node per
+extra dataset, and near the wall the tree is filling leaves rather than
+splitting, so 4 nodes cost about 600 files. Lesson: a per-unit ratio
+read at a wall is read at different points of a sawtooth; compare at
+equal inputs.
+
 ### 2026-12-09 10:18Z onward: (de) landed (Stratum `f83c4d33`); the Pi's ctest caps and software AES, (dl)
 
 The two gates on the round-2 tip `32d4e6fe` came back after the
