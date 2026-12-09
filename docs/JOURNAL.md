@@ -23,6 +23,51 @@ needed the operator.
 
 ---
 
+## 2026-12-09 (corona, 10:44Z-11:30Z): round 25 reports a dirty close; the fixes are written
+
+The round 25 reviewer (Opus 5.5 xhigh, MODEL start = end; report
+work/nov03-mm1/mfl-audit-r25.txt) found five P3s. I re-ran every repro
+(s33/k35/ver25_cls.out, ver25_cmp.out) and all hold. Two are masks the
+round 24 close opened, so the close was dirty:
+
+- **S29-64**: formed_call() handed call_former() bound_object(). A
+  correct declaration of the callee then refused a formed call that a
+  function-like macro the text cannot see makes. FA1, FA2, FA5 and FA6
+  went from red on fin30 to clean on fin34, and clang sees each. A
+  declaration says nothing about whether C expands a macro of its name.
+- **S29-65**: patch24l's QUALTYPE run crosses a directive's newline. A
+  `#pragma` ending in `volatile u32 const`, followed by `*p = 1;`, reads
+  the use as a declarator.
+
+Three are older: S29-66 (a variadic tail handed on yields its positional
+index), S29-67 (a for-init binds to the end of its block) and S29-68
+(_Atomic is missing from MAY_CAST). The self-audit's S29-62 widened to
+its root. The text read an object-like macro's name as a word wherever
+its body ends a statement or leaves an operand to come: `SEP *p`, `RET
+*p` and `ASG p[0]` are all GAPs, on fin30 too. S29-63 is the typedef
+name that an unseen function-like macro also names. All are enqueued
+in OPEN-BUGS; the triage is mfl-triage-r25.txt.
+
+The fixes are in r19-live/wit27/, patches 25a-h:
+- 25a reverts patch24b's S29-51 plumbing exactly.
+- 25b sorts macro bodies into END, OPERAND, PREFIX and BREAKER sets for
+  the readers.
+- 25c makes a declaration's run re-read after a directive's end or a
+  statement-ending macro; a doubtful run stays tracked but hides nothing.
+- 25d-g fix the three older findings and S29-63.
+- 25h drops the dead cast_place().
+
+Each patch flips its shapes as wanted, and QD1/QD2 stay exact. The
+first full self-test (f35a) caught two regressions of my own:
+- S29-63's refusal applied in shadowed(), which must err toward
+  "declared". That reopened `myret (ticks) = 1;` as a cast, a mask.
+  declared_at() now takes `sure`.
+- I had made a body ending in `*` or `,` an operand macro, but
+  operand_at() excludes both because a declarator may follow. They now
+  form their own PREFIX set.
+
+f35c holds both fixes; its self-test was running when I self-compacted.
+
 ## 2026-12-09 (corona, 10:35Z-10:41Z): the self-audit beside round 25 finds two older text gaps
 
 Beside the round 25 reviewer, attacking patch24l's own soundness premise ("in C only declaration specifiers and type names
