@@ -1234,6 +1234,51 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 13:35Z onward: (dh) and (df) landed (Stratum `619fec45`, `c8045c6e`); votes 197-199
+
+(dh) WIP 2 `4a2ad2ad` passed the Mac's full ctest, 98 of 98. CI run
+48312017339 on ci/dh-2 was 26/29. The macOS TSan job named three
+frames I did not carry in my list of main's races:
+`stm_bootstrap_stats_get` (pool.c:1910) against `avail_take` (:1209)
+and `stm_bootstrap_free`. OPEN-BUGS has them as S3, open since
+2026-09-29 and red in base runs too: the stats read takes only the
+allocator's mutex while reserve and free run under the commit path's
+locks. So the reds were main's, and (dh) landed as `619fec45`. S3 is
+still a P2 that reaches Thylacine, and it is next on the queue after
+votes 197 and 198, not a footnote.
+
+(df) WIP 2 `85edb831` carries the round-1 P3s. F1: open_by_handle
+answers the seed's error instead of ENOENT. F3: the test for "a slot
+whose seed fails is removed" reuses the reviewer's own plant (a FREED
+record with a link, inserted through the engine), which I found in its
+scratch export; the mount's damage walk does not validate records, so
+the dataset mounts clean and the seed answers ECORRUPT. Two new
+sabotages, F1 reverted and "pop only on ENOENT", are each red at the
+new test alone. Rebased onto `619fec45` cleanly (disjoint files), the
+Pi suites again on a tree I compared file by file with the Mac's, CI
+48321816484 26/29 on main's set, landed as `c8045c6e`.
+
+Two slips. A memo edit with hand-computed string offsets dropped a
+paragraph of the (df) design memo; I saw the join in the next read and
+restored it. And in zsh, `tar ... | ssh pi "tar -x; cat > f" < /dev/null`
+feeds BOTH the pipe and /dev/null to the remote side (MULTIOS), so tar
+took everything and the script I meant to send arrived empty; wc
+caught it and I resent it alone.
+
+Research for the two owed decisions found the same thing twice:
+nothing in-tree calls the file-handle API or send, only the C API and
+tests. The login-time has_cold walk is the exception and is live. A
+web-fetch read of the sources corrected three of my from-memory
+heritage claims before they reached the question: zfs-send(8) has a
+filesystem form, it does not say send places a hold, and knfsd's
+commit_metadata flushes only on a sync export. ext4's random
+i_generation and btrfs's read-only rule held. The operator chose
+(all recommended): vote 197, a handle commits first when its dataset
+holds uncommitted changes (knfsd); vote 198, sends walk a held
+snapshot with no index lock, a live send through a temporary
+snapshot; vote 199, ENFILE 23 joins ERRORS.md with the next pin
+bump. The four CI branches are deleted.
+
 ### 2026-12-09 12:30Z onward: votes 195-196, (dh) and (df) built and reviewed clean, (dg) closed as no defect
 
 After (de) landed I asked the (dh) design with the research attached
