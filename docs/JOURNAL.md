@@ -1234,6 +1234,73 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 00:55Z onward: (bw) round 5 clean, (dg) confirmed on main, (bw) landed (Stratum `ec8aa02b`)
+
+Round 5 (holotype, Opus 5.5 xhigh, `iw/review-bw-r5.md`, MODEL start =
+end) prosecuted round 4's surplus retire first and found it sound: the
+three fs allocation sites pin a fresh ino with the same per-inode lock
+`stm_inode_pin_freed_try` takes, and retire re-checks FREED under
+`idx->lock`. It reported 0 P0, 0 P1, 0 P2 and 3 P3. A clean round, so no
+round 6; I fixed all three rather than close any:
+- P3-1: a candidate refused once (busy pin, refused admission, failed
+  count) was passed over by BOTH scans (`skip_b = surplus_lo` sat in the
+  wrap scan's context too), so while it was the only candidate no free
+  offered it again, and an emptied dataset kept root + anchor + it. The
+  reviewer measured 3 records against 2, one variable apart. The wrap
+  scan now clears `skip_b`. test_inode's assertion that pinned the old
+  behaviour now expects the re-offer. The reviewer's busy-once test
+  landed as `fs_a_surplus_refused_once_is_offered_again`.
+- P3-2: Retire-takes-kept added no states (135,881, the same as round
+  4), so no cfg could fail without the surplus. `FairSpec` (weak
+  fairness on Retire with ReserveTrack) plus `ReserveDrains` now carry
+  its purpose; `BuggyNoSurplus` violates the property (a kept record
+  stutters FREED).
+- P3-3: removing the fs-level pin left every test green. A test hook
+  now runs inside the check-to-retire window, and a second thread finds
+  the pin busy there.
+
+My own pass, while the round ran, found one more: the keyed check
+counted every extent of a stuck record each time the surplus looked at
+it. Extents are now counted to one. The reviewer's outside item, a
+create rollback freeing its child after unpinning it at nine sites, is
+fixed too (free, then unpin).
+
+Wrong turn, caught by the Pi: my extents test asserted `e > 1` after one
+256 KiB write, and the write made one extent. The other assertions had
+already passed (FREED kept and reused with leftovers, retired without),
+so the test was wrong, not the code. It now writes four runs with holes
+between them. Sabotage 36 (keyed check blind to extents) then shows the
+cost: the record is retired and its four extents are orphaned.
+
+(dg) while round 5 ran: a throwaway probe on main `bfb971e1` (Pi
+`~/stm-dg-main`) reproduced it. After a remount, one dataset made 1832
+files and five made 1272. Every remount case refuses at 116 nodes with 12
+pending, and a one-file commit costs 9 nodes whatever the count, so COW
+debris is ruled out. Per engine at the wall: stores 56 nodes in every
+case; dataset 1's tree holds about 59 keys per leaf with five datasets
+against about 78 with one, plus one node per other root. So the loss is
+leaf fill, still unexplained. Recorded in OPEN-BUGS; it keeps its queue
+slot after (de) and (df).
+
+(de) groundwork: nothing decodes qid.path. Stratum builds it only in
+`qid_path()`, and Thylacine's vivarium copies it to st_ino as an opaque
+identity. The design question vote 190 leaves is prefix stability: a
+per-connection prefix can hand a reused number to another dataset, and
+a guest cache that outlives a session would then serve the wrong file.
+
+Gates: Mac ctest 98/98 (`iw/bw-ctest-11.log`), the build without test
+hooks, TLC on all 30 inode cfgs with every healthy count unchanged
+(`iw/bw-run6.out`), the Pi suites, 34 sabotages red. CI `ci/bw-2` (run
+48214264221): 26 of 29 green. The three TSan jobs are red only on main
+`bfb971e1`'s own set. I checked that by race site, not by suite name:
+the fs.c test-hook flags and `eng_leaf_put`, each matched line for line
+across the shift. Landed as Stratum main `ec8aa02b` (a squash with the
+same tree as `3d0ecb9e`, parent `bfb971e1`; GitHub verified, Codeberg
+behind). OPEN-BUGS (bw), (cx) and (cy) are closed.
+
+The surplus retire itself was my call within vote 190 (round 4). The
+operator may still prefer the docs-only option (b).
+
 ### 2026-12-08 22:06Z onward: (bw) round 4 -- reserves that added up across datasets, the surplus retire, and the wall explained (Stratum WIP `faac7b65`)
 
 Round 4 (holotype, Opus 5.5 xhigh, `iw/review-bw-r4.md`) on `0f2a818b`
