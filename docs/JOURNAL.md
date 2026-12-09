@@ -1234,6 +1234,74 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 05:06Z onward: (de) votes 191 and 192 -- a file keeps its qid.path, snapshot views get their own (Stratum WIP `f3c8e3b6`)
+
+The note's open question for (de) was prefix stability: vote 190 said
+"per-connection prefix, QEMU heritage". First I checked Thylacine.
+The Larder lives in the p9_client and is created and destroyed with it
+(kernel/9p_client.c larder_init / larder_destroy). dev9p mints a fresh
+devno per attach session (dev9p.c, the comment above
+spoor_next_devno). vivarium uses qid.path only as opaque st_ino. So no
+Thylacine cache outlives a session, and any prefix lifetime is safe for
+Thylacine.
+
+The heritage check then corrected two things I had carried from memory.
+A web-fetch agent read hw/9pfs/9p.c, fs/9p/cache.c and fs/9p/v9fs.c.
+- QEMU no longer uses a fixed 16-bit prefix. It keys a table on (dev,
+  top inode bits) and appends a variable-length affix in the low bits.
+  The table lives as long as the device: v9fs_attach and the Tversion
+  reset do not touch it. So "per connection" was weaker than its
+  heritage.
+- Linux v9fs's fscache volume key is "9p,<source>,<cachetag or aname>".
+  I remembered the default cachetag as random. The source has no random
+  default, so every mount of the same export shares one volume. A file's
+  cookie is keyed by qid.path, with qid.version as aux data. Stratum's
+  qid.version is a small per-file counter, so two datasets that swap
+  prefixes between mounts can match.
+
+Vote 191 asked the lifetime, and you chose "dataset id, remap above".
+The same question also approved deleting the five finished origin CI
+branches (done; ls-remote shows main still at ec8aa02b; 61 older ci/*
+branches remain, not covered).
+
+Reading fs.c for the design found (di). `.snaps` names synthetic inos
+(1<<63 | snap_id << 32 | frozen ino, fs.c:1650-1695). The 9P server
+kept the low 32 bits, so `/.snaps/<s>/f` had live `/f`'s qid.path, and
+f's in every other snapshot. No 9P test walked `.snaps`. What this does
+in Thylacine is read from code, not reproduced: the Larder's
+walk-serve keys dirents by the parent's qid.path, and the snapshot root
+aliases the live root. Vote 192 put snapshot views in a tagged quarter
+(top bits 10, the synthetic ino itself, stable forever). That halved
+vote 191's remap capacity, to 16,384 slots per connection.
+
+Also found, outside (de):
+- (dh): host_fs folds (dev, ino) with XOR (`(dev << 32) ^ ino`), so an
+  ino past 2^32 aliases another file. This is already PRODUCTION-PLAN
+  T0.62. Same heritage fix (QEMU's suffix map); its own chunk.
+- Thylacine's errno registry has no ENFILE. Ecode 23 passes through its
+  9P client unnamed. This is noted for the pin bump: an addition to
+  ERRORS.md is ABI-bearing.
+
+Built: the 9p.h layout constants and STM_ENFILE (wire ecode 23). In
+server.c, qid_enter fills slots at attach, the only way a dataset enters
+a connection; qid_base/qid_path serve all nine emitters, and a miss
+answers EIO. STM_INODE_INO_MAX is 2^48 - 1, and fs.h exports the
+synthetic layout. Four new tests, plus a tq() helper for the 21
+hard-coded old-layout expectations in test_9p.c.
+
+Evidence:
+- The Mac was leased to aux until about 09:59Z, so the Pi ran the
+  suites (-Werror): test_9p 166, inode 85, fs_bw 15, snapshot 60,
+  9p_socket 23, proxy_9p 13, fs_identity 41, all passed.
+- Sabotage tree de-sab, DE_SAB_1..9. The no-switch leg passed 166/166.
+  Each switch reddens its own test at the targeted line: 2 at the
+  second connection's slot (test_9p.c:7425), 3 at the ENFILE reply
+  (:7450), 4 at the view paths (:7486), 5 at the 2^30 walk (:7529),
+  6 at the attach, 7 at the readdir path (:7513), 9 at fid 200's
+  reattach (:7453). 1 and 8, the old encodings, redden 17 and 7 tests.
+
+Holotype round 1 is running.
+
 ### 2026-12-09 00:55Z onward: (bw) round 5 clean, (dg) confirmed on main, (bw) landed (Stratum `ec8aa02b`)
 
 Round 5 (holotype, Opus 5.5 xhigh, `iw/review-bw-r5.md`, MODEL start =
