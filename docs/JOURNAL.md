@@ -1234,6 +1234,40 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 20:25Z onward: S3 landed (Stratum `7c30b1ff`); the TSan matrix has a blind spot, (dq)
+
+**The witness, tested both ways.** WIP 2's Pi run: 20 suites built
+with -Werror, 0 warnings, all green. The eight counter sabotages each
+turned `test_bootstrap` red, and the new drift check fired in all eight,
+including the one that drops the recount's short-last-byte loop. That
+one is caught because `live_set` counted the tail node and the recount
+did not. To prove the widened TSan witness, CI ran a sabotage tree with
+two stats fields left plain. Linux clang TSan turned the witness red on
+both fields. Linux gcc TSan stayed green, and a re-run of that job went
+red on only one of the two. A field written once leaves the sanitizer
+one chance, so WIP 3 repeats the early reuse and the reconcile eight
+times. On the second sabotage run Linux clang was again red on both,
+but gcc and macOS clang TSan were both green.
+
+**What that means, measured not explained.** gcc TSan caught the
+sabotage 1 time in 3, macOS clang 0 in 1, Linux clang 2 in 2. `pool.c`
+is instrumented in the gcc build. The record agrees: S3 itself was
+reported only by clang and macOS TSan, never gcc. I do not know why;
+my suspicion (the reader's access is not in shadow at a rare write) is a
+hypothesis read from code. Enqueued as **(dq)**: the gcc and macOS TSan
+jobs may be blind to this race class across the tree. The sabotage
+trees are kept in `iw/s3-sab.bundle` for the investigation, which
+belongs on a GCP VM. S3's fix does not rest on the witness: the fields
+are atomic by construction, the reviewer re-derived the writer
+serialization, and Linux clang TSan runs the witness on every push.
+
+**Landed** through `iw/s3-land.sh` as `7c30b1ff` (squash of WIP 1-3 on
+`6612770f`, fast-forward, no force; GitHub verified, Codeberg behind).
+CI `ci/s3-2` on the landed tree: 26 of 29 green. `test_bootstrap`
+passed under all three TSan builds, and the TSan reds were main's known
+set. The operator chose to delete all seven finished CI branches
+(`ci/do-1..3`, `ci/s3-1..2`, `ci/s3-sab`, `ci/s3-sab2`); done, 0 left.
+
 ### 2026-12-09 18:37Z onward: (do) landed (Stratum `6612770f`); S3, the bootstrap stats race, fixed and reviewed
 
 **(do) landed.** CI `ci/do-3` (run 48375737750) on WIP 3's exact tree:
