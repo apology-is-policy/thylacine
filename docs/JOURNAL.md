@@ -1234,6 +1234,58 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-10 11:58Z onward: db3 -- the login's COLD scan without locks
+
+**What db3 is.** Every login of a user-sealed home asks whether the home
+still holds a COLD extent (stm_extent_ds_has_cold, before the budgeted
+promote). The usual answer is "none", reached by walking every extent
+record while holding s->lock (every commit waits), the extent index's lock
+(every extent writer waits) and one process-wide EBR pin (every retire
+waits). Vote 198 covers making it lock-free; no new vote.
+
+**Built (WIP 1 b10dacb8).** No lock; slices of 256 records, each under its
+own EBR pin with a fresh engine resolve, resuming at the byte successor of
+the last key. A new engine flag, stm_btree_engine_retired, set at retire,
+lets a slice that fails STM_ECORRUPT tell a retired engine (a node freed
+with it was reissued: resolve again) from a live one (real damage: the
+failure stands). Pi: 29 suites green, the 7 new tests 10/10, 7 of 8
+sabotages red.
+
+**Round 1 (Opus 5.5 xhigh, same family): 0/0/0/6.** The one that mattered
+was about my own prose: I had written that the pool reissues a retired
+engine's node only after every pin from its free has gone. False -- the
+commit sweep (pool.c ~1479) frees by generation alone; only a full
+reserve's early reuse waits for pins, and not past 50 ms. The code was
+already right (every node read is Merkle-checked before decrypt; the flag
+routes the failure), but the docs and my design memory said the opposite.
+The reviewer also predicted, from reading alone, that sabotage s5 could
+not redden its rollback target -- the Pi then showed exactly that -- and
+that my epoch witness could fail on a correct tree (the advance can land
+between the pin and the first record). F6 was a pre-existing data race db3
+widened: a lazy engine reopen stored the slot's store ctx over what a
+retired engine's pinned reader was loading; now each field is stored only
+when it changes. Side find (dv): clone promote leaves a stale origin in an
+open engine's ctx (no production caller). All fixed in WIP 2 0927dc9b.
+
+**A witness that never fired.** WIP 2's new "real rewritten node" test
+parked a fresh engine in its slow root load, retired it with a rollback,
+and flipped a byte on the old root's next read. On the Pi the fault fired
+0 times in 10: the rollback's first commit commits every open engine, and
+a commit reads the root (commit_flush load_root, whose debt walk reads the
+tree), so the parked scan found the root resident. Retiring by
+stm_dataset_index_close_engine (same unpublish + EBR retire, no commit)
+makes the scan read the root itself: 10/10 with the fault fired once, red
+under s2 and s8 (WIP 3 b3debdac). The assert on the fault count is what
+caught it; without it the test would have passed hollow.
+
+**CI ci/db3-1 (run 48570277897, b3debdac = the landing tree):** TLC 19/19,
+Manager 2/2, Linux off + ASan 4/4 green; both Linux TSan jobs fail only
+main's pair (T1.1: test_btree_engine, test_compound_ops_concurrent; every
+SUMMARY in fs.c or node.c; 96/98 pass, test_fs_destroy included). The three
+macOS jobs never got a runner ("not acquired ... capacity constraints") and
+were cancelled after 15 min -- no result, not a failure; attempt 2 re-runs
+them. db3 lands after macOS reports.
+
 ### 2026-12-10 07:47Z onward: db1 landed (Stratum f51cb0ce); db2 on the Pi
 
 **db1 landed.** CI ci/db1-2 (run 48493803878, tree e8752569 = the landing
