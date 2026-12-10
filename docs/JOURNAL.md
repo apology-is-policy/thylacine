@@ -22,6 +22,47 @@ needed the operator.
 
 
 ---
+## 2026-12-10 (aux): votes M74-M77, the land, m82, and a hexdump reader built from the source instead of the writes
+
+Run on the Mac runner arc, aux-3-mac-trust in the tidy tree, 2026-12-10. Opus 5.5 throughout; the m82 reviewers (R27, R28) were holotype-reviewer on Opus 5.5 at xhigh (the author's family, so context independence only).
+
+**The land.** Vote M49's docs commit 82a73f633 (the fleet green, the image cache's fids named) reached main by a fast-forward in ~/projects/thylacine-main at 12:33:16Z, and GitHub (`git ls-remote`: refs/heads/main 82a73f6335ac). Codeberg has no credentials here and stays at a0128885b.
+
+**Four votes (M74-M77, answered by 14:16:05Z).** I asked the deferred questions in one batch:
+- M74 "exit now, supervise later": tapestryd leaves its loop at the head once its Gpu client has latched dead (OPEN-BUGS 2026-11-19T21:27Z). Who restarts the compositor is its own design item.
+- M75 "EMFILE everywhere": every full per-Proc handle table answers EMFILE, ERRORS.md row 24 is rewritten, and the sites that return -1 (read as EIO) are the bug half (OPEN-BUGS 2026-11-30T06:37Z).
+- M76: the FT-3 mechanism set. A per-Proc share of 1024 fids counted over all sessions, charged at reservation and released at the Tclunk build; a reserve of 256 for exempt Procs; EMFILE for a Proc over its share, ENFILE for a full table; kernel-held fids reclaimed before ENFILE; growth to 4096 in 64-slot chunks, never shrinking; the cap checked against Stratum's header; fid numbers recycled.
+- M77: each slot charges the binder's memory account, under a count ceiling.
+One item closed without a vote: the ERRORS.md rmdir T_E_NOTEMPTY drift (OPEN-BUGS 2026-11-14T20:10Z) had been fixed by 18cee0477 on 11-19.
+
+**m82 (3aaafca68).** R26 found that a 9P walker its kill does not end kept the shared client only through the runner's 9P release, and the next 9P test re-initialised the client under it (OPEN-BUGS 2026-12-08T18:44:48Z). The survey of the other 14 test_dying slots found the same class in four more suites. The fix sits in the runner. It enters every slot on a list (64), refuses a start over a slot whose last thread was never reaped, and after each test clears knobs, sweeps threads, then releases fixtures. A thread no suite claims, or one that outlives its kill and its suite's ender, halts the suite before any fixture release. Two rounds before any run: R27 0/1/2/6 and one observation, R28 0/0/0/6, all fixed in the commit. R27's observation was that nothing checked a slot's static storage at run time; none can, because the boot thread's stack has no Thread bounds and lies in the image. R28 asked for a textual check, and build.sh now runs tools/check-test-dying-slots.py.
+
+Run plb1 (resid/m82b-batch.sh on 82a73f633 + resid/m82-kernel.patch, 14:31-15:50Z): green 2669/2669. Each of the 12 mutants (N39-N53) was red as predicted, and the judge checked each one's named markers in its boot log, not only its count: THREAD-SWEPT before P9-FIXTURE, RN-MAGIC-KEPT and -GONE, RING-BALANCE-SAME and -UP, the halts at 1887/1888 and 2261/2262. The host drivers passed 9/9 on both trees. The UBSan image links: image+fw 0x7af000, 68 KiB under the floor.
+
+**The wrong turn: a reader built from the source, not from the writes.** The same lease carried the two harness fixes prepared after the fleet (2026-12-09): ps-many leg 2b's hexdump reader and the serial-bridge preflight's dead-writer reading. For 2b, a guest ut script printed whole lines while hexdump ran, once under the old reader and once under the new. The new reader failed psnew1: "no reading of the row at offset 3200 as hexdump's writes with whole lines of other programs' between them". The raw console showed why: `37 20 20FOREIGN-LINE-ONE\r\r\n 20 20 30 ...`, a foreign line between slot 2's digits and its space. My reader treated a slot's "HH " and the offset's "%08x  " as one write each, boundaries I had derived by reading hexdump.rs. But core::fmt writes `write!(out, "{:02x} ", b)` as two write_str calls (the argument, then the literal), each zero of {:08x}'s padding is a write_char of its own, and OutSink is unbuffered, so each piece is one syscall. A whole foreign line can land between almost any two characters. The old reader's psold1 failure showed the same thing inside a slot of row 0x650.
+
+Two of plb1's four ps legs (psold2, psnew2) had no foreign line inside the dump at all. The judge called them INCONCLUSIVE rather than green, and the guest writer became denser: 32 lines about 50 ms apart, then a drain.
+
+This is the memory lesson "a stub only tests your reading of a format" recurring. The scripted guest wrote rows the way I believed hexdump writes them, so it passed my reader by construction. Only the real VM could disagree, and it did on the first run.
+
+The reader was rebuilt to match character by character (hexrows_parse): a foreign line, text through its newline, is allowed at every boundary but a row's first character; a line that is itself a whole hexdump row or total is never foreign; every gutter character must be its byte's and every row's offset the count so far. Offline, 36 checks pass, among them both real plb1 consoles and a foreign line at every character boundary of a row, of the last row and of the total; the old reader fails exactly the 7 new ones. The same reasoning found a second instance. echo writes "many-hex-end" and its newline apart, so a foreign line there would make the collector's exact match wait out its 60 s and fail a correct guest. The marker is now matched by its start. Against the scripted guest with three new faults (inside a slot, inside the offset, after the marker), the fixed leg passes 20/20, the old one is red on all four foreign faults, and an exact-marker collector hangs on the marker fault.
+
+Run plb2 (16:05-16:42Z): the green leg passed. The old reader failed 2b in 3 of 3 runs, each with a foreign line inside the dump ("a row at offset 880/1296/832 where 864/1280/816 came next"). The new reader passed 3 of 3, stepping 3, 4 and 3 foreign lines that landed inside slots, in the gutter, after the offset's digits and between rows. The preflight read 8 MiB and its 8 KiB control in every leg of both runs. Committed as 2d281ac26. Both leases were released by their scripts (rc=0).
+
+**A rule I missed until this entry.** tools/interactive/ps-many.exp is on the trigger row "The process table's honest end" (docs/agent/AUDIT-TRIGGERS-INDEX.md). 2d281ac26 had no audit round. It gets one in the next batch's round, before anything lands.
+
+**Lessons.**
+- A reader of another program's output must be built from the writes that program makes, and those come from the formatting machinery, not the call site. Reading hexdump.rs gave one write per write!; core::fmt gives two or more.
+- A fake guest built from the same belief as the reader cannot test the belief. The VM disagreed on the first run.
+- A leg whose premise did not occur is INCONCLUSIVE, not green: two of plb1's four ps legs had no foreign line in the dump.
+- A check on a trigger surface owes its round even when the change is to a test: the trigger index is read per file, not per kind of change.
+
+**Still open.**
+- 3aaafca68 and 2d281ac26 are local on aux-3-mac-trust. They land with the next batch: M73 (the raw kernel test threads), M75 (EMFILE) and M74 (the Gpu latch), with one audit round that includes 2d281ac26's ps-many change, and one lease.
+- The same piecewise-write fact reaches every byte-exact console parser of coreutils output. The OutSink design pass (OPEN-BUGS 2026-12-09T21:35:43Z) counts fmt's splits, not put() calls.
+- FT-3 (M76, M77), scripture first; compositor supervision (M74's second half), research, then a question.
+- Codeberg: behind at a0128885b.
+
 ## 2026-12-01 (aux): votes M53-M66 -- the fleet's four findings, a QEMU buffer the guest never gets back, and a 9P sender that slept over an empty ring
 
 Run on the Mac runner arc, aux-3-mac-trust in the tidy tree, 2026-12-01 to 2026-12-10. Opus 5.5 throughout; every reviewer holotype-reviewer on Opus 5.5 at xhigh (the author's family, so context independence only), MODEL start == end in every round.
