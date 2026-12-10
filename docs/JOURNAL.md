@@ -1234,6 +1234,77 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-10 07:47Z onward: db1 landed (Stratum f51cb0ce); db2 on the Pi
+
+**db1 landed.** CI ci/db1-2 (run 48493803878, tree e8752569 = the landing
+tree minus the reference-05 doc fix) came back 26/29. The three red jobs are
+the TSan ones, and each failed only `test_btree_engine`
+(engine_lf2_concurrent_reader_vs_commit) and `test_compound_ops_concurrent`
+(per_inode_*), the pair main already fails (T1.1). Every ThreadSanitizer
+SUMMARY line names fs.c or node.c; the only lines naming db1's files are the
+compile lines. `git diff e8752569 refs/land/db1` is the one doc file. Stratum
+main fast-forwarded 7c30b1ff -> f51cb0ce (13adccc0 db1, f51cb0ce specs + CI
+matrix), pushed to GitHub and checked with ls-remote. Codeberg refused (no
+credentials here) and stays behind at 7dd103dd. OPEN-BUGS (db): db1 CLOSED.
+The CI branches ci/db1-1, ci/db1-2 and ci/db1-tsan-sab are left for the
+operator's deletion call.
+
+**db2's first Pi build failed on my own check.** WIP 1 (b3fd5761) stopped at
+`-Wshadow` in test_corvus_mount.c:2075: the snapshot name's length `len` in
+seal_send_recv, which the send loop declares again. My earlier syntax check
+had run without the project's warning set. Rerun with the full set (the
+CMake flags, under bash -- zsh does not split a `$F` flag list, which cost
+one more try): every changed file clean, and the old file's shadow is
+flagged, so the check discriminates. The one other hit, `mkdtemp`
+undeclared in test_keyschema_rotate.c, is my flag list: it set
+`_POSIX_C_SOURCE` on macOS, which Stratum's CMakeLists.txt:96 sets only off
+macOS because it hides such declarations there. The line is unchanged since
+f51cb0ce. WIP 2 1aa92f73 renames it.
+
+**The Pi on db2 (07:56-08:53Z, 08:59-09:09Z).** 23 of 24 suites green
+with 0 warnings. One red, mine: `send_of_a_record_naming_a_given_out_block_fails_closed`
+frees and reserves its block behind the fs, and the snapshot WIP 1 took
+after that was the first fs commit to see the reservation ("stores grew
+past their claims: ... alloc 24 > 0"). WIP 3 31ad3600 takes the snapshot
+before anything behind the fs; test_send_recv 81/0. No other test touches
+the allocator raw before its snapshot (awk over every STM_TEST body).
+
+**Two of my sabotages were aimed wrong, and one test was a coin toss.**
+d1 (to == 0 accepted) went red on both targets. d2 (the send pins nothing)
+went red on three of four; `send_collected_run_is_kept_until_it_is_pinned`
+stays green because its window is before the pins, where only the barrier
+keeps the run -- d6 (no barrier) reddens it and the deleted-after-lookup
+test. My first d3 dropped the walk's EBR pin and took it again BEFORE the
+scan, so the walk was pinned by the time the tests park in it: it reddened
+nothing. Rewritten as (cu)'s CU_SAB_2 (the scan unpinned): red on the
+rollback and destroy race tests, green on
+`fs_a_failed_clone_unwinds_without_freeing_a_walked_engine`. (cu)'s own log
+on the Pi points at why: under CU_SAB_2 that test saw "3 retired under a
+walk, 1 freed under one" -- each park waited a fixed 3 ms for a background
+reclaimer, so it caught an unpinned walk by chance, and db2's run drew 0 of
+3. A witness by luck. The destroy test parked the same way
+(5 ms); the rollback test forces 8 advances itself and is deterministic.
+WIP 4 makes both parks wait, bounded at 200 ms, for the free itself: a
+pinned walk never sees it (the wait runs out), an unpinned one does within a
+few advances. d4 (no second walk) and d5 (gone answered as an error) red on
+every target.
+
+**Measured, not assumed (WIP 4 b79f5fcb).** Pi, 5 runs each: clean green
+5/5 (0 freed under a walk), d3 red 5/5 (unwind 1-3 of 3 parks, destroy 1 of
+1). Some unwind parks still missed with 200 ms, so I instrumented a copy in
+the sabotage tree only (epoch at the retire and at the park's end, pending
+retires, whether the main thread was inside the clone create): the epoch
+advanced about 100 in each 200 ms wait (one per ~2 ms; a free needs about
+three, which is why a fixed 3 ms caught it only sometimes), and pending
+retires read 0 when the wait began. So a missed park is an engine freed
+before the hook's first callback marked the walk parked -- the unpinned walk
+read a freed engine, but the counter was not yet watching. No thread held
+an EBR pin for long. All 6 instrumented runs red; 11 of 11 sabotaged runs in
+all. The rollback test forces its advances inside the park and needs none of
+this.
+
+Review round 1 on db2 is running (read-only, Opus 5.5 xhigh, same family: briefed to re-derive).
+
 ### 2026-12-10 02:43Z onward: db1 verified on the Pi, the specs and CI; votes 200-201; db2 built
 
 **The drains test, on a real file.** Stratum `976185d7` gives
