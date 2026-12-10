@@ -1053,6 +1053,11 @@ extern volatile u32 g_thread_reap_pool_at_unlink;
 // Diagnostic.
 u64 thread_total_created(void);
 u64 thread_total_destroyed(void);
+
+// The kernel suite's list of the kproc threads its tests make (kernel/test/
+// test.c): thread_release takes each kproc thread off it before the Thread can
+// be recycled, so an entry never names a freed one.
+void test_kthread_forget(struct Thread *t);
 #endif // KERNEL_TESTS
 
 // How many thread_free calls waited out an in-flight switch away from their

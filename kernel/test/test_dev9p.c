@@ -2413,8 +2413,7 @@ static void np_teardown(struct np_fixture *f) {
     p9_mq_loopback_set_eagain_budget(&g_np_mq, 0);
     for (int i = 0; i < NP_HOOKS; i++) poll_waiter_list_unregister(&f->pw[i]);
     if (f->poller) {
-        test_kthread_join_free(f->poller, &g_np_poll_exited);
-        if (!__atomic_load_n(&g_np_poll_exited, __ATOMIC_ACQUIRE)) return;
+        if (!test_kthread_join_free(f->poller, &g_np_poll_exited)) return;
         f->poller = NULL;
     }
     if (f->proc) {
@@ -2740,7 +2739,7 @@ void test_dev9p_poll_arm_wakes_the_parked_poller(void) {
     g_np_poll_proc = f->proc; g_np_poll_fd = f->fd;
     g_np_poll_result = -999; g_np_poll_revents = 0; g_np_poll_took = 0;
     g_np_poll_exited = false;
-    f->poller = thread_create(kproc(), np_poll_entry);
+    f->poller = test_kthread_create(np_poll_entry);
     TEST_ASSERT(f->poller != NULL, "thread_create");
     ready(f->poller);
 

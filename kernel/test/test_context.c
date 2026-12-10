@@ -40,7 +40,7 @@ void test_context_create_destroy(void) {
     u64 destroyed_before = thread_total_destroyed();
     int tcount_before    = kproc()->thread_count;
 
-    struct Thread *t = thread_create(kproc(), test_thread_entry);
+    struct Thread *t = test_kthread_create(test_thread_entry);
     TEST_ASSERT(t != NULL,
         "thread_create returned NULL");
     TEST_EXPECT_EQ(t->state, THREAD_RUNNABLE,
@@ -75,7 +75,7 @@ void test_context_round_trip(void) {
 
     g_test_state = 0;
 
-    struct Thread *t = thread_create(kproc(), test_thread_entry);
+    struct Thread *t = test_kthread_create(test_thread_entry);
     TEST_ASSERT(t != NULL,
         "thread_create returned NULL");
 
@@ -120,7 +120,7 @@ void test_context_switch_irq_safe(void) {
 
     g_test_state = 0;
 
-    struct Thread *t = thread_create(kproc(), test_thread_entry);
+    struct Thread *t = test_kthread_create(test_thread_entry);
     TEST_ASSERT(t != NULL,
         "thread_create returned NULL");
 

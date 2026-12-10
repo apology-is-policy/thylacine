@@ -155,7 +155,7 @@ void test_cons_blocking_read_wakeup(void) {
     g_cbr_ran = 0; g_cbr_ret = -1; g_cbr_byte = -1; g_cbr_exited = false;
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), cbr_consumer_entry);
+    struct Thread *consumer = test_kthread_create(cbr_consumer_entry);
     TEST_ASSERT(consumer != NULL, "thread_create(consumer)");
     ready(consumer);
 
@@ -167,8 +167,9 @@ void test_cons_blocking_read_wakeup(void) {
     // matters (the verdict is already latched in `err`), and cons_test_reset
     // clears whatever is left in the ring.
     if (g_cbr_ran < 2) cons_rx_input((u8)'z', false);
-    test_kthread_join_free(consumer, &g_cbr_exited);
+    bool joined = test_kthread_join_free(consumer, &g_cbr_exited);
     cons_test_reset();
+    if (!joined) return;
 
     TEST_ASSERT(err == NULL, err ? err : "cons_blocking_read_dance");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after consumer freed");
@@ -2456,7 +2457,7 @@ void test_cons_tx_role_serializes_writers(void) {
     // never looked ABOVE it -- the SETUP asserts kept the hazard the rest of the
     // test had just been rewritten to avoid. A window's discipline starts where
     // the window opens, not where the interesting code does.
-    struct Thread *w = thread_create(kproc(), txr_writer);
+    struct Thread *w = test_kthread_create(txr_writer);
     TEST_ASSERT(w != NULL, "thread_create");
 
     cons_test_echo_capture(true);
@@ -2506,8 +2507,9 @@ void test_cons_tx_role_serializes_writers(void) {
 
     // Cleanup FIRST -- unconditionally, before any assert can return.
     cons_test_echo_capture(false);
-    test_kthread_join_free(w, &g_txr_exited);
+    bool joined = test_kthread_join_free(w, &g_txr_exited);
     cons_settle_mgr();
+    if (!joined) return;
 
     // Now it is safe to fail: the role is dropped, capture is disarmed, and the
     // contender is joined, so a red assert costs one test rather than the boot.
@@ -2648,7 +2650,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
     u32  b_cnt_full = cons_test_tx_ring_count();
     u32  waits0     = cons_test_tx_room_waits();
 
-    struct Thread *w = thread_create(kproc(), txw_writer);
+    struct Thread *w = test_kthread_create(txw_writer);
     u32 b_waits = waits0, b_ran_parked = 0, b_cnt_parked = 0;
     u32 b_freed = 0, b_cnt_left = 0, b_ran_silent = 0;
     if (w != NULL) {
@@ -2705,7 +2707,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
                    "cons_tx_drain_from_irq would instead time out and return 0");
     TEST_EXPECT_EQ(b_cnt_end, 0u, "filler discarded");
 
-    test_kthread_join_free(w, &g_txw_exited);
+    TEST_KTHREAD_JOIN(w, &g_txw_exited);
     cons_settle_mgr();
 }
 
@@ -3092,8 +3094,8 @@ void test_cons_tx_unit_smp_no_tear(void) {
     cons_test_tx_ring_free(cap, true);
     u32 d0 = cons_test_tx_dropped();
 
-    struct Thread *ta = thread_create(kproc(), tus_diag_thread);
-    struct Thread *tb = thread_create(kproc(), tus_writer_thread);
+    struct Thread *ta = test_kthread_create(tus_diag_thread);
+    struct Thread *tb = test_kthread_create(tus_writer_thread);
     if (ta) ready(ta);
     if (tb) ready(tb);
     // Wake the secondaries so they steal (the work-stealing smoke's method).
@@ -3128,9 +3130,11 @@ void test_cons_tx_unit_smp_no_tear(void) {
         if (!ok) torn++;
     }
 
-    if (ta) test_kthread_join_free(ta, &g_tus_a_exited);
-    if (tb) test_kthread_join_free(tb, &g_tus_b_exited);
+    bool joined = true;
+    if (ta && !test_kthread_join_free(ta, &g_tus_a_exited)) joined = false;
+    if (tb && !test_kthread_join_free(tb, &g_tus_b_exited)) joined = false;
     cons_settle_mgr();
+    if (!joined) return;
 
     TEST_ASSERT(ta != NULL && tb != NULL, "thread_create");
     TEST_EXPECT_EQ(a_done, TUS_UNITS, "the diag producer finished");
@@ -3435,7 +3439,7 @@ void test_cons_episode_freezes_nonattached_reader(void) {
     g_epr_ran = 0; g_epr_ret = -1; g_epr_byte = -1; g_epr_exited = false;
 
     const char *err = NULL;
-    struct Thread *reader = thread_create(kproc(), epr_reader_entry);
+    struct Thread *reader = test_kthread_create(epr_reader_entry);
     if (!reader) err = "thread_create(reader)";
     if (!err) {
         ready(reader);
@@ -3486,7 +3490,7 @@ void test_cons_episode_freezes_nonattached_reader(void) {
     // episode list), a byte unblocks a reader still parked on data, then join.
     (void)cons_episode_end();
     if (reader && g_epr_ran < 2) cons_rx_input((u8)'z', false);
-    if (reader) test_kthread_join_free(reader, &g_epr_exited);
+    if (reader && !test_kthread_join_free(reader, &g_epr_exited)) return;
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "reader freeze dance");
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
@@ -3520,7 +3524,7 @@ void test_cons_episode_freezes_nonattached_writer(void) {
     cons_test_echo_capture(true);
     struct Thread *w = NULL;
     if (!err) {
-        w = thread_create(kproc(), epw_writer_entry);
+        w = test_kthread_create(epw_writer_entry);
         if (!w) err = "thread_create(writer)";
     }
     if (!err) {
@@ -3549,7 +3553,7 @@ void test_cons_episode_freezes_nonattached_writer(void) {
         else if (cons_test_echo_captured(cap, sizeof cap) != 2u) err = "its byte reached the sink after END";
     }
     (void)cons_episode_end();
-    if (w) test_kthread_join_free(w, &g_epw_exited);
+    if (w && !test_kthread_join_free(w, &g_epw_exited)) return;
     cons_test_echo_capture(false);
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "writer freeze dance");
@@ -3633,7 +3637,7 @@ static struct Thread *epp_start(void) {
     g_epp_fd = (hidx_t)handle_alloc(g_epp_proc, KOBJ_SPOOR, RIGHT_READ, cs);
     if (g_epp_fd < 0) { spoor_clunk(cs); return NULL; }
     g_epp_result = -999; g_epp_revents = 0; g_epp_exited = false;
-    struct Thread *t = thread_create(kproc(), epp_poll_entry);
+    struct Thread *t = test_kthread_create(epp_poll_entry);
     if (!t) return NULL;
     ready(t);
     return t;
@@ -3659,20 +3663,22 @@ static bool epp_settle(struct Thread *t, u64 min, u64 *count) {
 
 // Ends a poll the test could not end: BEGIN (discards input) + a byte + END,
 // both transitions walking both lists, so a hook on either list re-samples an
-// unfrozen console with a byte waiting. Then reap. Safe on every path.
-static void epp_finish(struct Thread *t, struct ep_fixture *f) {
+// unfrozen console with a byte waiting. Then reap. Safe on every path: a poller
+// that never exits keeps g_epp_proc and the fixture, and the answer is false.
+static bool epp_finish(struct Thread *t, struct ep_fixture *f) {
     if (t && __atomic_load_n(&g_epp_result, __ATOMIC_ACQUIRE) == -999) {
         if (!cons_episode_active()) cons_test_sak_dispatch();
         cons_rx_input((u8)'z', false);
         (void)proc_console_episode(f->trusted, SYS_CONSOLE_EPISODE_END);
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_epp_result, __ATOMIC_ACQUIRE) != -999);
     }
-    if (t) test_kthread_join_free(t, &g_epp_exited);
+    if (t && !test_kthread_join_free(t, &g_epp_exited)) return false;
     if (g_epp_proc) {
         g_epp_proc->state = PROC_STATE_ZOMBIE;
         proc_free(g_epp_proc);
         g_epp_proc = NULL;
     }
+    return true;
 }
 
 void test_cons_episode_frozen_poller_follows_end(void) {
@@ -3696,8 +3702,9 @@ void test_cons_episode_frozen_poller_follows_end(void) {
         if (g_epp_result != 1)            err = "the key after END reached the poller (it re-registered on poll_list)";
         else if (g_epp_revents != POLLIN) err = "revents = POLLIN";
     }
-    epp_finish(t, &f);
+    bool joined = epp_finish(t, &f);
     cons_test_mgr_hold(false);
+    if (!joined) return;
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "frozen poller across END");
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
@@ -3731,8 +3738,9 @@ void test_cons_episode_prior_poller_not_woken_by_keys(void) {
         if (g_epp_result != 1)            err = "END reached the poller on the episode list";
         else if (g_epp_revents != POLLIN) err = "revents = POLLIN (the byte the authority left)";
     }
-    epp_finish(t, &f);
+    bool joined = epp_finish(t, &f);
     cons_test_mgr_hold(false);
+    if (!joined) return;
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "prior poller across the episode");
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
@@ -5092,7 +5100,7 @@ void test_cons_congested_write_whole_in_drain(void) {
     int  arm    = cons_drain_open();
     u32  waits0 = cons_test_tx_room_waits();
     struct Thread *w = (fill == (long)(cap - 2u) && arm == 0)
-                     ? thread_create(kproc(), cdw_writer) : NULL;
+                     ? test_kthread_create(cdw_writer) : NULL;
     bool parked = false;
     if (w != NULL) {
         ready(w);
@@ -5111,8 +5119,9 @@ void test_cons_congested_write_whole_in_drain(void) {
         cons_drain_close();
     }
     bool done = w != NULL && g_cdw_ran >= 2u;
-    if (done) test_kthread_join_free(w, &g_cdw_exited);
+    bool joined = !done || test_kthread_join_free(w, &g_cdw_exited);
     cons_settle_mgr();
+    if (!joined) return;
 
     bool whole = false;
     for (long i = 0; i + 4 <= gn; i++) {

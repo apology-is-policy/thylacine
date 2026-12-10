@@ -155,7 +155,7 @@ void test_phys_drain_meets_live_owners(void) {
     for (unsigned i = 0; i < DMO_OWNERS; i++) {
         g_dmo_exited[i] = false;
         g_dmo_cpu[i] = DMO_IDLE;
-        t[i] = thread_create_with_arg(kproc(), dmo_owner, (void *)(uintptr_t)i);
+        t[i] = test_kthread_create_with_arg(dmo_owner, (void *)(uintptr_t)i);
         TEST_ASSERT(t[i] != NULL, "thread_create_with_arg(owner) failed");
     }
     // In-kernel tests send no idle-peer IPIs, and sched() steals only when its
@@ -207,8 +207,10 @@ void test_phys_drain_meets_live_owners(void) {
     }
     // The spin bound can end the loop with the owners still held.
     __atomic_store_n(&g_dmo_release, 1u, __ATOMIC_RELEASE);
+    bool joined = true;
     for (unsigned i = 0; i < DMO_OWNERS; i++)
-        test_kthread_join_free(t[i], &g_dmo_exited[i]);
+        if (!test_kthread_join_free(t[i], &g_dmo_exited[i])) joined = false;
+    if (!joined) return;
 
     if (left != 0u || drains == 0 || (smp && beside < DMO_BESIDE)) {
         uart_puts("  [drain_meets_live_owners: drains=");  uart_putdec(drains);

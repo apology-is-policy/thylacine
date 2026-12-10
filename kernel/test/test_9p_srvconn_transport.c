@@ -2358,7 +2358,7 @@ void test_9p_srvconn_transport_handshake_room_wait_ends_at_the_deadline(void) {
     if (premise) {
         g_hs_cn  = cn;
         g_hs_who = who;
-        t = thread_create(kproc(), hs_attacher);
+        t = test_kthread_create(hs_attacher);
         if (t) ready(t);
     }
     // The Tversion went in and its Rversion was read; the Tattach waits for
@@ -2383,7 +2383,7 @@ void test_9p_srvconn_transport_handshake_room_wait_ends_at_the_deadline(void) {
     if (t) {
         TEST_YIELD_UNTIL_SOFT(g_hs_exited);
         exited = g_hs_exited;
-        if (exited) test_kthread_join_free(t, &g_hs_exited);
+        if (exited) exited = test_kthread_join_free(t, &g_hs_exited);
     }
     u64 took = g_hs_t1 > g_hs_t0 ? g_hs_t1 - g_hs_t0 : 0;
     if (g_hs_root) spoor_clunk(g_hs_root);
@@ -2430,7 +2430,7 @@ void test_9p_srvconn_transport_handshake_early_rattach_fails_the_attach(void) {
     if (premise) {
         g_hs_cn  = cn;
         g_hs_who = who;
-        t = thread_create(kproc(), hs_attacher);
+        t = test_kthread_create(hs_attacher);
         if (t) ready(t);
     }
     bool on_its_own = false;
@@ -2449,7 +2449,7 @@ void test_9p_srvconn_transport_handshake_early_rattach_fails_the_attach(void) {
     if (t) {
         TEST_YIELD_UNTIL_SOFT(g_hs_exited);
         exited = g_hs_exited;
-        if (exited) test_kthread_join_free(t, &g_hs_exited);
+        if (exited) exited = test_kthread_join_free(t, &g_hs_exited);
     }
     u64 took = g_hs_t1 > g_hs_t0 ? g_hs_t1 - g_hs_t0 : 0;
     if (g_hs_root) spoor_clunk(g_hs_root);

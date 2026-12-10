@@ -107,7 +107,7 @@ void test_rendez_basic_handoff(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), handoff_consumer_entry);
+    struct Thread *consumer = test_kthread_create(handoff_consumer_entry);
     TEST_ASSERT(consumer != NULL,
         "thread_create(consumer) failed");
     TEST_EXPECT_EQ(consumer->state, THREAD_RUNNABLE,

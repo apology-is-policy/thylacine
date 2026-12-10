@@ -160,7 +160,7 @@ void test_tsleep_woken_before_deadline(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), tsl_consumer_entry);
+    struct Thread *consumer = test_kthread_create(tsl_consumer_entry);
     TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
     ready(consumer);
 
@@ -202,7 +202,7 @@ void test_tsleep_woken_before_deadline(void) {
     TEST_ASSERT(consumer->rendez_blocked_on == NULL,
         "consumer rendez backref cleared on the owner's tsleep-resume (#811)");
 
-    test_kthread_join_free(consumer, &g_tsl_exited);
+    TEST_KTHREAD_JOIN(consumer, &g_tsl_exited);
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after consumer freed");
 }
@@ -224,7 +224,7 @@ void test_tsleep_timeout_via_tick(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), tsl_consumer_entry);
+    struct Thread *consumer = test_kthread_create(tsl_consumer_entry);
     TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
     ready(consumer);
 
@@ -255,7 +255,7 @@ void test_tsleep_timeout_via_tick(void) {
     TEST_ASSERT(consumer->rendez_blocked_on == NULL,
         "consumer rendez backref must be cleared after the timeout wake");
 
-    test_kthread_join_free(consumer, &g_tsl_exited);
+    TEST_KTHREAD_JOIN(consumer, &g_tsl_exited);
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after consumer freed");
 }
@@ -300,7 +300,7 @@ void test_tsleep_herd_timeout(void) {
 
     struct Thread *c[TSL_HERD_N];
     for (unsigned i = 0; i < TSL_HERD_N; i++) {
-        c[i] = thread_create_with_arg(kproc(), tsl_herd_consumer,
+        c[i] = test_kthread_create_with_arg(tsl_herd_consumer,
                                       (void *)(uintptr_t)i);
         TEST_ASSERT(c[i] != NULL,
             "thread_create_with_arg(herd consumer) failed");
@@ -323,9 +323,10 @@ void test_tsleep_herd_timeout(void) {
             "each herd consumer's tsleep must return TSLEEP_TIMEDOUT");
     }
 
-    for (unsigned i = 0; i < TSL_HERD_N; i++) {
-        test_kthread_join_free(c[i], &g_tsl_herd_exited[i]);
-    }
+    bool joined = true;
+    for (unsigned i = 0; i < TSL_HERD_N; i++)
+        if (!test_kthread_join_free(c[i], &g_tsl_herd_exited[i])) joined = false;
+    if (!joined) return;
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after the herd is freed");
 }
@@ -375,7 +376,7 @@ void test_timerwait_earliest_deadline(void) {
 
     struct Thread *c[ED_N];
     for (unsigned i = 0; i < ED_N; i++) {
-        c[i] = thread_create_with_arg(kproc(), ed_consumer, (void *)(uintptr_t)i);
+        c[i] = test_kthread_create_with_arg(ed_consumer, (void *)(uintptr_t)i);
         TEST_ASSERT(c[i] != NULL, "thread_create_with_arg(ed consumer) failed");
         ready(c[i]);
     }
@@ -408,9 +409,10 @@ void test_timerwait_earliest_deadline(void) {
     TEST_EXPECT_EQ(g_ed_done, (u32)ED_N,
         "both consumers must have resumed and finished");
 
-    for (unsigned i = 0; i < ED_N; i++) {
-        test_kthread_join_free(c[i], &g_ed_exited[i]);
-    }
+    bool joined = true;
+    for (unsigned i = 0; i < ED_N; i++)
+        if (!test_kthread_join_free(c[i], &g_ed_exited[i])) joined = false;
+    if (!joined) return;
     TEST_EXPECT_EQ(timerwait_earliest_deadline(), 0ull,
         "earliest deadline back to 0 after both sleepers wake + free");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
@@ -456,7 +458,7 @@ static struct Thread *tb_create(unsigned i, u64 deadline_ns) {
     g_tb_deadline[i] = deadline_ns;
     g_tb_done[i]     = false;
     g_tb_exited[i]   = false;
-    return thread_create_with_arg(kproc(), tb_consumer, (void *)(uintptr_t)i);
+    return test_kthread_create_with_arg(tb_consumer, (void *)(uintptr_t)i);
 }
 
 // On this CPU, to its sleep: *c is NULL on a failure. A short deadline may be gone
@@ -549,7 +551,10 @@ void test_timerbase_sorted_and_fifo(void) {
     tb_finish(c[5], 5);
     tb_expect_base(NULL, 0, "the base is empty after the last owner left");
 
-    for (unsigned i = 0; i < TB_N; i++) test_kthread_join_free(c[i], &g_tb_exited[i]);
+    bool joined = true;
+    for (unsigned i = 0; i < TB_N; i++)
+        if (!test_kthread_join_free(c[i], &g_tb_exited[i])) joined = false;
+    if (!joined) return;
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumers freed");
 }
 
@@ -589,8 +594,8 @@ void test_timerbase_wake_takes_no_timer_lock(void) {
     TEST_EXPECT_EQ(timed->timer_base_cpu, 0u, "the owner took its entry off");
     tb_expect_base(NULL, 0, "the base is empty after the owner left");
 
-    test_kthread_join_free(timed, &g_tb_exited[0]);
-    test_kthread_join_free(plain, &g_tb_exited[1]);
+    TEST_KTHREAD_JOIN(timed, &g_tb_exited[0]);
+    TEST_KTHREAD_JOIN(plain, &g_tb_exited[1]);
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumers freed");
 }
 
@@ -609,7 +614,7 @@ void test_timerbase_stale_entry_fires_no_wake(void) {
             won = true;
         } else {
             TEST_YIELD_UNTIL(__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE));
-            test_kthread_join_free(c, &g_tb_exited[0]);
+            TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
         }
     }
     TEST_ASSERT(won, "the wake never beat the deadline in any attempt");
@@ -634,7 +639,7 @@ void test_timerbase_stale_entry_fires_no_wake(void) {
     TEST_EXPECT_EQ(g_tb_ret[0], TSLEEP_AWOKEN, "the owner returned AWOKEN, its wake intact");
     tb_expect_base(NULL, 0, "the base is empty after the stale entry went");
 
-    test_kthread_join_free(c, &g_tb_exited[0]);
+    TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumer freed");
 }
 
@@ -654,7 +659,7 @@ void test_timerbase_secondary_links_on_cpu0(void) {
     struct Thread *one[] = { c };
     tb_expect_base(one, 1, "cpu0's base holds the secondary's sleeper");
     tb_finish(c, 0);
-    test_kthread_join_free(c, &g_tb_exited[0]);
+    TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
 
     // The deadline must outlast the walk to the peer for the tick to be what ends the
     // wait: sleep_timedout says it was.
@@ -668,7 +673,7 @@ void test_timerbase_secondary_links_on_cpu0(void) {
             "cpu0's tick must end a secondary's timed sleep");
         TEST_EXPECT_EQ(g_tb_ret[0], TSLEEP_TIMEDOUT, "no one woke it: the deadline ended it");
         by_tick = c->sleep_timedout;
-        test_kthread_join_free(c, &g_tb_exited[0]);
+        TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
     }
     TEST_ASSERT(by_tick, "no attempt's deadline outlasted the walk to the peer");
     tb_expect_base(NULL, 0, "the base is empty after the timeout");

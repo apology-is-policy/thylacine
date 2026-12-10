@@ -272,7 +272,7 @@ void test_account_thread_charges_meta_to_its_payer(void) {
     TEST_EXPECT_EQ(meta_of(a), 0u, "the free refunds it");
 
     // kproc's threads are the reserve's and cost nobody.
-    struct Thread *k = thread_create_with_arg(kproc(), never_entry, NULL);
+    struct Thread *k = test_kthread_create_with_arg(never_entry, NULL);
     TEST_ASSERT(k != NULL, "a kernel thread");
     TEST_EXPECT_EQ(meta_of(account_root()), root0, "the root pays nothing for it");
     TEST_ASSERT(k->pool_sponsor == NULL, "and no one is recorded");

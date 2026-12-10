@@ -629,7 +629,7 @@ void test_p9_closer_kthread_close_hands_off_staged_run(void) {
         g_kc_exited = false;
         hold_reader(w.a->client, true);
         p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);
-        t = thread_create(kproc(), kc_entry);
+        t = test_kthread_create(kc_entry);
         if (t) {
             ready(t);
             TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_kc_done, __ATOMIC_ACQUIRE));
@@ -639,7 +639,7 @@ void test_p9_closer_kthread_close_hands_off_staged_run(void) {
         wbc_unstall(&w);
         if (t) {
             TEST_YIELD_UNTIL(__atomic_load_n(&g_kc_done, __ATOMIC_ACQUIRE));
-            test_kthread_join_free(t, &g_kc_exited);
+            TEST_KTHREAD_JOIN(t, &g_kc_exited);
         }
         TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
@@ -2419,7 +2419,7 @@ static void uo_starve_and_feed(struct uo *u, enum uo_mode mode, struct uo_out *o
     g_uo_mode   = mode;
     u32 r0 = uo_resends(c);
     uo_set_cap(c, UO_STARVED);
-    struct Thread *t = thread_create(kproc(), uo_entry);
+    struct Thread *t = test_kthread_create(uo_entry);
     o->thread = t != NULL;
     if (t) {
         ready(t);
@@ -2433,10 +2433,8 @@ static void uo_starve_and_feed(struct uo *u, enum uo_mode mode, struct uo_out *o
     uo_set_cap(c, u->cap0);
     if (t) {
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE));
-        if (__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE)) {
-            test_kthread_join_free(t, &g_uo_exited);
-            o->joined = true;
-        }
+        if (__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE))
+            o->joined = test_kthread_join_free(t, &g_uo_exited);
     }
     o->nlock_end    = uo_nlock() - nlock0;
     o->ngetattr_end = uo_ngetattr() - ga0;
@@ -2849,7 +2847,7 @@ void test_p9_closer_lock_ident_waits_out_a_reply_oom(void) {
 void test_p9_closer_unlock_ends_when_its_session_dies(void) {
     struct uo u = {0};
     bool opened = uo_open(&u);
-    bool thread = false, waited = false, returned = false;
+    bool thread = false, waited = false, returned = false, joined = false;
     u32  nlock_end = 1;
     int  rc = 1;
     if (opened) {
@@ -2861,7 +2859,7 @@ void test_p9_closer_unlock_ends_when_its_session_dies(void) {
         g_uo_mode   = UO_UNLOCK;
         u32 r0 = uo_resends(c);
         uo_set_cap(c, UO_STARVED);
-        struct Thread *t = thread_create(kproc(), uo_entry);
+        struct Thread *t = test_kthread_create(uo_entry);
         thread = t != NULL;
         if (t) {
             ready(t);
@@ -2872,13 +2870,13 @@ void test_p9_closer_unlock_ends_when_its_session_dies(void) {
             p9_client_mark_devgone(c);
             TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE));
             returned = __atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE);
-            if (returned) test_kthread_join_free(t, &g_uo_exited);
+            if (returned) joined = test_kthread_join_free(t, &g_uo_exited);
         }
         rc        = g_uo_rc;
         nlock_end = uo_nlock();
         uo_set_cap(c, u.cap0);
     }
-    uo_finish(&u, !thread || returned);
+    uo_finish(&u, !thread || joined);
 
     TEST_ASSERT(opened, "a walked file on its own session");
     TEST_ASSERT(thread, "a kernel thread");

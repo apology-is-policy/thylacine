@@ -53,10 +53,12 @@ static void sc_pair_second(void) {
     for (;;) thread_switch(g_sc_first);
 }
 
-// One direct switch between threads of these two Procs, in ns.
+// One direct switch between threads of these two Procs, in ns. A NULL second
+// is a kernel thread.
 static u64 sc_pair(struct Proc *first, struct Proc *second) {
     g_sc_first = thread_create(first, sc_pair_first);
-    g_sc_second = thread_create(second, sc_pair_second);
+    g_sc_second = second ? thread_create(second, sc_pair_second)
+                         : test_kthread_create(sc_pair_second);
     if (!g_sc_first || !g_sc_second) extinction("switch-cost: thread_create failed");
     g_sc_pair_best = 0;
     thread_switch(g_sc_first);
@@ -137,7 +139,7 @@ void test_context_switch_cost(void) {
     TEST_ASSERT(g_sc_main == kthread(), "runs on the test kthread");
 
     // The primitive and its wrapper: no pick, no run tree, no time stamps.
-    struct Thread *d = thread_create(kproc(), sc_direct_peer);
+    struct Thread *d = test_kthread_create(sc_direct_peer);
     TEST_ASSERT(d != NULL, "thread_create failed");
     u64 direct = ~0ull;
     for (u32 r = 0; r < SC_ROUNDS; r++) {
@@ -152,7 +154,7 @@ void test_context_switch_cost(void) {
     // The whole path, between two threads pinned to this CPU. A sched() that keeps
     // the caller costs less than a switch, so the figure divides by switches taken.
     g_sc_stop = 0;
-    struct Thread *p = thread_create(kproc(), sc_sched_peer);
+    struct Thread *p = test_kthread_create(sc_sched_peer);
     TEST_ASSERT(p != NULL, "thread_create failed");
     p->cpu_pinned = true;
     u64 before = g_sc_main->nsched;
@@ -173,7 +175,7 @@ void test_context_switch_cost(void) {
     TEST_ASSERT(sp != NULL && sq != NULL, "proc_alloc failed");
     u64 same_space = sc_pair(sp, sp);
     u64 cross_space = sc_pair(sp, sq);
-    u64 with_kernel = sc_pair(sp, kproc());
+    u64 with_kernel = sc_pair(sp, NULL);
     test_proc_free_drained(sq);
     test_proc_free_drained(sp);
 

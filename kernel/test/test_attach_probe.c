@@ -424,7 +424,7 @@ void test_attach_probe_round_trip(void) {
     g_responder_n_uname      = 0xDEADBEEFu;
     __atomic_store_n(&g_responder_exited, false, __ATOMIC_RELAXED);
 
-    struct Thread *responder = thread_create(kproc(), responder_thread_entry);
+    struct Thread *responder = test_kthread_create(responder_thread_entry);
     TEST_ASSERT(responder != NULL, "thread_create responder");
     ready(responder);
 

@@ -1134,6 +1134,16 @@ not pass `&<slot>` for a static slot of the same file, or when a mention of the 
 shape it cannot parse; and it fails when it finds no call at all, so a renamed call cannot make it pass
 vacuously.
 
+Since 2026-12-10 the same script checks the kernel test threads, which the runner lists because none can
+be killed ([[sub-substrate-kernel-suite]]). It fails a build when a call under `kernel/test/` makes a
+`kproc` thread anywhere but in the bodies of `test.c`'s `test_kthread_create`,
+`test_kthread_create_with_arg` and `test_kthread_create_for`: any `thread_create_kthread_for` call, and
+any `thread_create` or `thread_create_with_arg` whose first argument mentions `kproc()` or names a variable
+the same file assigns or initialises from an expression that mentions it (an array initialiser included).
+It fails too when it finds no listing call, so it cannot pass vacuously. A Proc pointer that reaches a
+create through a parameter or a return value is past it; the one such site (`test_switch_cost.c`'s
+`sc_pair`) takes NULL for a kernel thread now and calls the wrapper itself.
+
 ## The fid-table witness's driver (FT-2, 2026-11-30)
 
 `pouch_bins` and the Pouch install loop carry `pouch-hello-fdfull`, the driver of

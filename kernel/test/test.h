@@ -174,12 +174,39 @@ bool test_strong_entropy(void);
 //
 //   test_kthread_join_free: the joiner waits until *exited is published
 //   (ACQUIRE pairs with the park's RELEASE -> thread_free's not-RUNNING gate is
-//   guaranteed), then reclaims t (its on_cpu spin covers the switch-away).
+//   guaranteed), then reclaims t (its on_cpu spin covers the switch-away). It
+//   answers false, freeing nothing, when the wait expires: t may still be
+//   running, so its caller must free nothing t uses.
 //
 // Bodies in kernel/test/test.c.
 struct Thread;
 void test_kthread_park_terminal(volatile bool *exited);
-void test_kthread_join_free(struct Thread *t, volatile bool *exited);
+__attribute__((warn_unused_result))
+bool test_kthread_join_free(struct Thread *t, volatile bool *exited);
+// The join for a caller whose next steps free what t uses: on expiry the
+// caller returns, and the runner's sweep is left with t.
+#define TEST_KTHREAD_JOIN(t, exited)                                        \
+    do { if (!test_kthread_join_free((t), (exited))) return; } while (0)
+
+// A kernel thread for a test: a thread of kproc, which never dies, so nothing
+// can kill it. Each create enters it on the runner's list, which it leaves when
+// it is freed by any path (thread_release's test hook, test_kthread_forget in
+// thread.h). After every test the runner's sweep takes each one left that has
+// exited or never ran off the list, and off every run tree, reddening its
+// test; it frees none, since a fixture may still hold one and free it later.
+// It stops the suite at one still running or asleep. Every kproc thread under
+// kernel/test is made here (tools/check-test-dying-slots.py, at build time).
+struct Proc;
+struct Thread *test_kthread_create(void (*entry)(void));
+struct Thread *test_kthread_create_with_arg(void (*entry)(void *), void *arg);
+struct Thread *test_kthread_create_for(struct Proc *owner, void (*entry)(void *),
+                                       void *arg);
+u32 test_kthreads_listed(void);
+// The runner's check (test_run_all, after test_dying_sweep). Returns the test
+// that started a thread still running or asleep, with *why saying which, and
+// touches no thread then; NULL to go on. *swept names a test whose thread it
+// took off the list. Either out pointer may be NULL.
+const char *test_kthread_sweep(const char **why, const char **swept);
 
 // The same pair for a thread of a user Proc (not kproc). The resume path of its
 // last switch-out frees it (ARCH 7.3.2), so the joiner never touches the

@@ -2320,7 +2320,7 @@ static void lwa_waiter_entry(void) {
 static struct Thread *lwa_spawn(void) {
     __atomic_store_n(&g_lwa_done, false, __ATOMIC_RELAXED);
     __atomic_store_n(&g_lwa_exited, false, __ATOMIC_RELAXED);
-    struct Thread *t = thread_create(kproc(), lwa_waiter_entry);
+    struct Thread *t = test_kthread_create(lwa_waiter_entry);
     if (t) ready(t);
     return t;
 }

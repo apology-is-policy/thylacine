@@ -270,9 +270,9 @@ void test_fp_kernel_thread_holds_no_v(void) {
     g_fp_test_main = current_thread();
     fp_build_sentinel(g_fp_sentinel, 0x33u, 0x03000000u, 0x00000003u);
     g_fp_test_state = 0;
-    g_fp_owner = thread_create(kproc(), fp_kernel_first);
+    g_fp_owner = test_kthread_create(fp_kernel_first);
     TEST_ASSERT(g_fp_owner != NULL, "thread_create returned NULL");
-    g_fp_other = thread_create(kproc(), fp_kernel_second);
+    g_fp_other = test_kthread_create(fp_kernel_second);
     TEST_ASSERT(g_fp_other != NULL, "thread_create returned NULL");
     // Pinned: their V state is this CPU's registers, and a steal after a tick would
     // read another CPU's.
@@ -305,7 +305,7 @@ void test_fp_user_v_survives_a_kernel_thread(void) {
     g_fp_test_state = 0;
     g_fp_owner = thread_create(p, fp_owner_entry);
     TEST_ASSERT(g_fp_owner != NULL, "thread_create of the owner returned NULL");
-    g_fp_other = thread_create(kproc(), fp_other_entry);
+    g_fp_other = test_kthread_create(fp_other_entry);
     TEST_ASSERT(g_fp_other != NULL, "thread_create of the kernel thread returned NULL");
     g_fp_other->cpu_pinned = true;   // what it reads on arrival is this CPU's registers
     thread_switch(g_fp_owner);
@@ -354,10 +354,12 @@ void test_context_ttbr0_follows_next(void) {
     struct Proc *q = proc_alloc();
     TEST_ASSERT(p != NULL && q != NULL, "proc_alloc failed");
     g_fp_test_main = current_thread();
-    struct Proc *where[TF_HOPS] = { p, p, q, kproc() };
+    struct Proc *where[TF_HOPS] = { p, p, q, NULL };    // NULL: a kernel thread
     for (u32 i = 0; i < TF_HOPS; i++) {
         g_tf_live[i] = 0;
-        g_tf_thread[i] = thread_create_with_arg(where[i], tf_entry, (void *)(uintptr_t)i);
+        void *arg = (void *)(uintptr_t)i;
+        g_tf_thread[i] = where[i] ? thread_create_with_arg(where[i], tf_entry, arg)
+                                  : test_kthread_create_with_arg(tf_entry, arg);
         TEST_ASSERT(g_tf_thread[i] != NULL, "thread_create_with_arg returned NULL");
     }
     thread_switch(g_tf_thread[0]);

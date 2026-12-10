@@ -1041,6 +1041,12 @@ static void thread_release(struct Thread *t, bool unlink) {
         }
     }
 
+#ifdef KERNEL_TESTS
+    // The suite reads a listed thread under the list's lock, which this takes:
+    // so it never reads one freed here.
+    if (t->proc == kproc()) test_kthread_forget(t);
+#endif
+
     if (unlink)
         thread_unlink_from_proc(t);
 

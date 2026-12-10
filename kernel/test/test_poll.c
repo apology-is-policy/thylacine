@@ -208,7 +208,7 @@ void test_poll_block_then_wake_pollin(void) {
     g_poll_result  = -999; g_poll_exited = false;
     g_poll_revents = 0;
 
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_forever_entry);
+    struct Thread *consumer = test_kthread_create(consumer_poll_forever_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
     // Yield. Consumer enters sys_poll_for_proc, scans (no data), tsleep
@@ -235,7 +235,7 @@ void test_poll_block_then_wake_pollin(void) {
     // returns from its entry). Without this it leaks as a runnable thread for
     // the rest of the boot -- the band-NORMAL half of the #857 quiescence
     // pollution. Matches test_cons / test_sched hygiene.
-    test_kthread_join_free(consumer, &g_poll_exited);
+    TEST_KTHREAD_JOIN(consumer, &g_poll_exited);
     drop_test_proc(p);
 }
 
@@ -253,7 +253,7 @@ void test_poll_pollhup_on_close_write_end(void) {
     g_poll_result  = -999; g_poll_exited = false;
     g_poll_revents = 0;
 
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_forever_entry);
+    struct Thread *consumer = test_kthread_create(consumer_poll_forever_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
     TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
@@ -271,7 +271,7 @@ void test_poll_pollhup_on_close_write_end(void) {
     TEST_ASSERT((g_poll_revents & POLLHUP) != 0,
         "consumer's revents includes POLLHUP (POSIX hang-up)");
 
-    test_kthread_join_free(consumer, &g_poll_exited);          // reap the parked poll helper (see block_then_wake)
+    TEST_KTHREAD_JOIN(consumer, &g_poll_exited);          // reap the parked poll helper (see block_then_wake)
     drop_test_proc(p);
 }
 
@@ -307,7 +307,7 @@ void test_poll_cons_deferred_block_then_wake(void) {
     g_poll_result  = -999; g_poll_exited = false;
     g_poll_revents = 0;
 
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_forever_entry);
+    struct Thread *consumer = test_kthread_create(consumer_poll_forever_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
 
@@ -377,8 +377,9 @@ void test_poll_cons_deferred_block_then_wake(void) {
     TEST_EXPECT_EQ(g_poll_result, 1L, "consumer's poll returns 1");
     TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN, "consumer's revents = POLLIN");
 
-    test_kthread_join_free(consumer, &g_poll_exited);
+    bool joined = test_kthread_join_free(consumer, &g_poll_exited);
     cons_test_reset();
+    if (!joined) return;
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);   // #92-audit F4: re-settle, verified
     drop_test_proc(p);
 }
@@ -687,7 +688,7 @@ void test_poll_devsrv_listener_block_then_wake(void) {
     g_listener_poll_result  = -999; g_listener_poll_exited = false;
     g_listener_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), listener_poll_forever_entry);
+    struct Thread *poller = test_kthread_create(listener_poll_forever_entry);
     TEST_ASSERT(poller != NULL, "thread_create");
     ready(poller);
     TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
@@ -710,7 +711,7 @@ void test_poll_devsrv_listener_block_then_wake(void) {
     TEST_EXPECT_EQ((s64)g_listener_poll_revents, (s64)POLLIN,
         "wakeup revents = POLLIN");
 
-    test_kthread_join_free(poller, &g_listener_poll_exited);            // reap the parked poll helper (see block_then_wake)
+    TEST_KTHREAD_JOIN(poller, &g_listener_poll_exited);            // reap the parked poll helper (see block_then_wake)
     srv_registry_reset();
     drop_test_proc(client);
     drop_test_proc(corvus);
@@ -729,7 +730,7 @@ void test_poll_devsrv_listener_pollhup_on_tombstone(void) {
     g_listener_poll_result  = -999; g_listener_poll_exited = false;
     g_listener_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), listener_poll_forever_entry);
+    struct Thread *poller = test_kthread_create(listener_poll_forever_entry);
     TEST_ASSERT(poller != NULL, "thread_create");
     ready(poller);
     TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
@@ -749,7 +750,7 @@ void test_poll_devsrv_listener_pollhup_on_tombstone(void) {
     TEST_ASSERT((g_listener_poll_revents & POLLHUP) != 0,
         "tombstone revents includes POLLHUP");
 
-    test_kthread_join_free(poller, &g_listener_poll_exited);            // reap the parked poll helper (see block_then_wake)
+    TEST_KTHREAD_JOIN(poller, &g_listener_poll_exited);            // reap the parked poll helper (see block_then_wake)
     drop_test_proc(corvus);
 }
 
@@ -796,7 +797,7 @@ void test_poll_devsrv_listener_unasked_parks(void) {
     g_listener_poll_result  = -999; g_listener_poll_exited = false;
     g_listener_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), listener_poll_unasked_entry);
+    struct Thread *poller = test_kthread_create(listener_poll_unasked_entry);
     TEST_ASSERT(poller != NULL, "thread_create");
     ready(poller);
     TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
@@ -825,7 +826,7 @@ void test_poll_devsrv_listener_unasked_parks(void) {
     TEST_ASSERT((g_listener_poll_revents & POLLHUP) != 0,
         "POLLHUP is reported to a poller that asked for nothing");
 
-    test_kthread_join_free(poller, &g_listener_poll_exited);
+    TEST_KTHREAD_JOIN(poller, &g_listener_poll_exited);
     drop_test_proc(client2);
     drop_test_proc(client);
     drop_test_proc(corvus);
@@ -982,7 +983,7 @@ void test_poll_devsrv_conn_block_then_wake_pollin(void) {
     g_conn_poll_result  = -999; g_conn_poll_exited = false;
     g_conn_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), conn_poll_forever_entry);
+    struct Thread *poller = test_kthread_create(conn_poll_forever_entry);
     TEST_ASSERT(poller != NULL, "thread_create");
     ready(poller);
     TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
@@ -1002,7 +1003,7 @@ void test_poll_devsrv_conn_block_then_wake_pollin(void) {
     TEST_EXPECT_EQ((s64)g_conn_poll_revents, (s64)POLLIN,
         "wakeup revents = POLLIN");
 
-    test_kthread_join_free(poller, &g_conn_poll_exited);            // reap the parked poll helper (see block_then_wake)
+    TEST_KTHREAD_JOIN(poller, &g_conn_poll_exited);            // reap the parked poll helper (see block_then_wake)
     srv_registry_reset();
     drop_test_proc(client);
     drop_test_proc(corvus);
@@ -1117,7 +1118,7 @@ void test_poll_devsrv_client_wakes_on_reply_only(void) {
     g_cp_events = POLLIN;  g_cp_timeout = 30000;
     g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
+    struct Thread *poller = test_kthread_create(cp_poll_entry);
     TEST_ASSERT(poller != NULL, "thread_create");
     ready(poller);
     TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
@@ -1147,7 +1148,7 @@ void test_poll_devsrv_client_wakes_on_reply_only(void) {
     TEST_EXPECT_EQ(g_cp_result, 1L, "the reply ends it");
     TEST_EXPECT_EQ((s64)g_cp_revents, (s64)POLLIN, "revents = POLLIN");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_KTHREAD_JOIN(poller, &g_cp_exited);
     cp_teardown(&f);
 }
 
@@ -1169,7 +1170,7 @@ void test_poll_devsrv_server_pollout_wakes_on_client_drain(void) {
     g_cp_events = POLLOUT; g_cp_timeout = -1;
     g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
+    struct Thread *poller = test_kthread_create(cp_poll_entry);
     TEST_ASSERT(poller != NULL, "thread_create");
     ready(poller);
     TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
@@ -1179,7 +1180,7 @@ void test_poll_devsrv_server_pollout_wakes_on_client_drain(void) {
     TEST_EXPECT_EQ(g_cp_result, 1L, "the drain ends the server's poll");
     TEST_EXPECT_EQ((s64)g_cp_revents, (s64)POLLOUT, "revents = POLLOUT");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_KTHREAD_JOIN(poller, &g_cp_exited);
     cp_teardown(&f);
 }
 
@@ -1208,7 +1209,7 @@ void test_poll_devsrv_client_pollout_wakes_on_server_blocking_drain(void) {
     g_cp_events = POLLOUT; g_cp_timeout = 3000;
     g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
+    struct Thread *poller = test_kthread_create(cp_poll_entry);
     TEST_ASSERT(poller != NULL, "thread_create");
     ready(poller);
     TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
@@ -1232,7 +1233,7 @@ void test_poll_devsrv_client_pollout_wakes_on_server_blocking_drain(void) {
     // even that is left parked WITH its fixture: its timeout pass still reads it.
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
     if (__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999) {
-        test_kthread_join_free(poller, &g_cp_exited);
+        TEST_KTHREAD_JOIN(poller, &g_cp_exited);
         cp_teardown(&f);
     }
     TEST_ASSERT(err == NULL, err ? err : "client POLLOUT on the blocking drain");
@@ -1254,7 +1255,7 @@ void test_poll_devsrv_client_wakes_on_teardown(void) {
     g_cp_events = POLLIN;  g_cp_timeout = 3000;
     g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
+    struct Thread *poller = test_kthread_create(cp_poll_entry);
     TEST_ASSERT(poller != NULL, "thread_create");
     ready(poller);
     TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
@@ -1277,7 +1278,7 @@ void test_poll_devsrv_client_wakes_on_teardown(void) {
     // even that is left parked WITH its fixture: its timeout pass still reads it.
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
     if (__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999) {
-        test_kthread_join_free(poller, &g_cp_exited);
+        TEST_KTHREAD_JOIN(poller, &g_cp_exited);
         cp_teardown(&f);
     }
     TEST_ASSERT(err == NULL, err ? err : "client POLLIN woken by the teardown");
@@ -1371,7 +1372,7 @@ void test_poll_timeout_survives_a_busy_list(void) {
     busy_reset();
     u64 resleeps0 = poll_total_resleeps();
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
+    struct Thread *poller = test_kthread_create(cp_poll_entry);
     TEST_ASSERT(poller != NULL, "thread_create");
     ready(poller);
     TEST_YIELD_UNTIL(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
@@ -1383,7 +1384,7 @@ void test_poll_timeout_survives_a_busy_list(void) {
     TEST_ASSERT(g_busy_last_sample_ns - g_busy_first_sample_ns < BUSY_LATE_NS,
         "returned at ITS deadline, not when the producer went quiet");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_KTHREAD_JOIN(poller, &g_cp_exited);
     drop_test_proc(p);
 }
 
@@ -1587,7 +1588,7 @@ void test_poll_noise_keeps_the_deadline(void) {
     busy_reset();
     u64 bs0 = g_busy_samples;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
+    struct Thread *poller = test_kthread_create(cp_poll_entry);
     TEST_ASSERT(poller != NULL, "thread_create");
     ready(poller);
     TEST_YIELD_UNTIL(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
@@ -1599,7 +1600,7 @@ void test_poll_noise_keeps_the_deadline(void) {
     TEST_ASSERT(g_busy_last_sample_ns - g_busy_first_sample_ns < BUSY_LATE_NS,
         "returned at its deadline, not when the producer went quiet");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_KTHREAD_JOIN(poller, &g_cp_exited);
     drop_test_proc(p);
 }
 
@@ -1764,7 +1765,7 @@ void test_poll_pre_resolved_spoor(void) {
     g_pre_spoor    = rd2;
     g_poll_result  = -999; g_poll_exited = false;
     g_poll_revents = 0;
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_pre_forever_entry);
+    struct Thread *consumer = test_kthread_create(consumer_poll_pre_forever_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
     TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
@@ -1776,7 +1777,7 @@ void test_poll_pre_resolved_spoor(void) {
     TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
     TEST_EXPECT_EQ(g_poll_result, 1L, "the woken poll returns 1");
     TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN, "...with POLLIN");
-    test_kthread_join_free(consumer, &g_poll_exited);
+    TEST_KTHREAD_JOIN(consumer, &g_poll_exited);
     TEST_EXPECT_EQ(ref_asleep, ref2 + 1, "the sleeping poll HELD one reference");
     TEST_EXPECT_EQ(__atomic_load_n(&rd2->ref, __ATOMIC_ACQUIRE), ref2,
                    "...and released it after the wake");
@@ -2174,7 +2175,7 @@ void test_poll_one_hook_per_list_per_call(void) {
     g_pollee_fd    = hrd;
     g_poll_result  = -999; g_poll_exited = false;
     g_poll_revents = 0;
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_twice_entry);
+    struct Thread *consumer = test_kthread_create(consumer_poll_twice_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
     TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
@@ -2189,7 +2190,7 @@ void test_poll_one_hook_per_list_per_call(void) {
     TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN, "each entry's revents = POLLIN");
     TEST_EXPECT_EQ(pipe_poll_hooks_for_test(rd), 0u, "the call left no hook");
 
-    test_kthread_join_free(consumer, &g_poll_exited);
+    TEST_KTHREAD_JOIN(consumer, &g_poll_exited);
     drop_test_proc(p);
 }
 
@@ -2278,8 +2279,8 @@ void test_poll_dedupe_keeps_the_earlier_hook(void) {
     g_poll_result = -999; g_poll_exited = false; g_poll_revents = 0;
     g_tdd_go = g_tdd_parked = g_tdd_released = g_tdd_writer_exited = false;
     g_tdd_staged = false; g_tdd_batches = 0; g_tdd_hooks_at_release = 0;
-    g_tdd_writer = thread_create(kproc(), tdd_writer_entry);
-    g_tdd_poller = thread_create(kproc(), consumer_poll_both_ends_entry);
+    g_tdd_writer = test_kthread_create(tdd_writer_entry);
+    g_tdd_poller = test_kthread_create(consumer_poll_both_ends_entry);
     TEST_ASSERT(g_tdd_writer && g_tdd_poller, "thread_create");
     g_poll_scan_hook = tdd_scan;
     g_poll_wake_batch_hook = tdd_batch;
@@ -2296,9 +2297,10 @@ void test_poll_dedupe_keeps_the_earlier_hook(void) {
         (void)wr->dev->write(wr, &again, 1, 0);
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
     }
-    test_kthread_join_free(g_tdd_writer, &g_tdd_writer_exited);
-    test_kthread_join_free(g_tdd_poller, &g_poll_exited);
+    bool joined = test_kthread_join_free(g_tdd_writer, &g_tdd_writer_exited);
+    if (!test_kthread_join_free(g_tdd_poller, &g_poll_exited)) joined = false;
     for (u32 k = 0; k < TDD_FILL; k++) poll_waiter_list_unregister(&g_tdd_fill[k]);
+    if (!joined) return;
 
     TEST_ASSERT(g_tdd_parked && g_tdd_batches == 1u,
         "the write's walk parked once, behind the hooks ahead of the read end's");
@@ -2891,7 +2893,7 @@ void test_poll_await_yields_to_a_drainer_on_its_cpu(void) {
     me->cpu_pinned = true;
     g_tpd_parked = 0;
     g_tpd_drainer_done = false;
-    struct Thread *k = thread_create(kproc(), tpd_drainer_entry);
+    struct Thread *k = test_kthread_create(tpd_drainer_entry);
     TEST_ASSERT(k != NULL, "thread_create");
     k->cpu_pinned = true;
     g_tpd_drainer = k;
@@ -2905,7 +2907,7 @@ void test_poll_await_yields_to_a_drainer_on_its_cpu(void) {
     me->in_syscall = 0u;
     g_poll_wake_batch_hook = NULL;
     me->cpu_pinned = was_pinned;
-    test_kthread_join_free(k, &g_tpd_drainer_done);
+    TEST_KTHREAD_JOIN(k, &g_tpd_drainer_done);
     TEST_ASSERT(marked, "the drainer parked with its bookmark listed");
     TEST_EXPECT_EQ(reached, TPW_N, "the await let the drainer finish its walk");
     TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(&g_tpw_list), 0u, "the bookmark left");

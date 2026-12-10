@@ -500,7 +500,7 @@ static u64 cnf_reaped(struct Proc *p) {
 void test_proc_cpu_ns_survives_thread_free(void) {
     struct Proc *kp = kproc();
     __atomic_store_n(&g_cnf_exited, false, __ATOMIC_RELEASE);
-    struct Thread *w = thread_create(kp, cnf_worker);
+    struct Thread *w = test_kthread_create(cnf_worker);
     TEST_ASSERT(w != NULL, "worker created");
     ready(w);
     u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
@@ -509,7 +509,7 @@ void test_proc_cpu_ns_survives_thread_free(void) {
     u64 ran = __atomic_load_n(&w->run_ns, __ATOMIC_RELAXED);
     TEST_ASSERT(ran > 0, "the worker was charged for its 3 ms");
     u64 before = cnf_reaped(kp);
-    test_kthread_join_free(w, &g_cnf_exited);
+    TEST_KTHREAD_JOIN(w, &g_cnf_exited);
     u64 after = cnf_reaped(kp);
     TEST_ASSERT(after - before >= ran, "a freed thread's time stays in its Proc's total");
 }

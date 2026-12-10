@@ -623,8 +623,7 @@ static bool ka_teardown(struct ka_rig *r, struct Thread *const *t, u32 nt) {
     for (u32 i = 0; i < nt; i++) {
         if (!t[i]) continue;
         TEST_YIELD_UNTIL_SOFT(g_ka_exited[i]);
-        if (g_ka_exited[i]) test_kthread_join_free(t[i], &g_ka_exited[i]);
-        else joined = false;
+        if (!g_ka_exited[i] || !test_kthread_join_free(t[i], &g_ka_exited[i])) joined = false;
     }
     if (!joined) return false;
     if (r->cs) spoor_clunk(r->cs);
@@ -676,7 +675,7 @@ void test_devsrv_kernel_attach_ends_a_parked_write(void) {
         for (u32 i = 0; i < cap; i++) g_ka_wbuf[i] = 'Q';
         for (u32 i = 0; i < KA_TAIL; i++) g_ka_wbuf[cap + i] = 'Z';
         g_ka_wlen = (long)(cap + KA_TAIL);
-        w = thread_create(kproc(), ka_writer);
+        w = test_kthread_create(ka_writer);
         if (w) ready(w);
     }
     if (w) TEST_YIELD_UNTIL_SOFT(w->state == THREAD_SLEEPING && r.cn->c2s.count == cap);
@@ -720,7 +719,7 @@ void test_devsrv_kernel_attach_ends_a_parked_write(void) {
 void test_devsrv_kernel_attach_ends_a_parked_read(void) {
     struct ka_rig r;
     bool premise = ka_setup(&r);
-    struct Thread *t = premise ? thread_create(kproc(), ka_reader) : NULL;
+    struct Thread *t = premise ? test_kthread_create(ka_reader) : NULL;
     if (t) ready(t);
     if (t) TEST_YIELD_UNTIL_SOFT(t->state == THREAD_SLEEPING && r.cn->s2c.reading);
     bool parked = t && g_ka_ran[0] == 1u && t->state == THREAD_SLEEPING &&
@@ -810,7 +809,7 @@ void test_devsrv_kernel_attach_refuses_ops_past_the_entry_check(void) {
 void test_devsrv_kernel_attach_never_queues_el0_behind_the_kernel_reader(void) {
     struct ka_rig r;
     bool premise = ka_setup(&r);
-    struct Thread *ta = premise ? thread_create(kproc(), ka_kernel_reader) : NULL;
+    struct Thread *ta = premise ? test_kthread_create(ka_kernel_reader) : NULL;
     if (ta) ready(ta);
     if (ta) TEST_YIELD_UNTIL_SOFT(ta->state == THREAD_SLEEPING && r.cn->s2c.reading);
     bool parked = ta && g_ka_ran[0] == 1u && ta->state == THREAD_SLEEPING &&
@@ -822,7 +821,7 @@ void test_devsrv_kernel_attach_never_queues_el0_behind_the_kernel_reader(void) {
         ka_quiet(KA_QUIET_NS);
         still = g_ka_ran[0] == 1u && ta->state == THREAD_SLEEPING && r.cn->s2c.reading;
         if (still) {
-            tb = thread_create(kproc(), ka_el0_reader);
+            tb = test_kthread_create(ka_el0_reader);
             if (tb) ready(tb);
         }
     }
@@ -890,14 +889,14 @@ void test_devsrv_kernel_attach_wakes_the_client_pollers(void) {
 void test_devsrv_kernel_attach_ends_el0_role_waits(void) {
     struct ka_rig r;
     bool premise = ka_setup(&r);
-    struct Thread *ta = premise ? thread_create(kproc(), ka_kernel_reader) : NULL;
+    struct Thread *ta = premise ? test_kthread_create(ka_kernel_reader) : NULL;
     if (ta) ready(ta);
     if (ta) TEST_YIELD_UNTIL_SOFT(ta->state == THREAD_SLEEPING && r.cn->s2c.reading);
     bool parked = ta && g_ka_ran[0] == 1u && ta->state == THREAD_SLEEPING &&
                   r.cn->s2c.reading;
     struct Thread *tb = NULL;
     if (parked) {
-        tb = thread_create(kproc(), ka_el0_reader);
+        tb = test_kthread_create(ka_el0_reader);
         if (tb) ready(tb);
     }
     if (tb)
@@ -1061,7 +1060,7 @@ void test_devsrv_accept_blocks_then_wakes(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *worker = thread_create(kproc(), devsrv_accept_worker);
+    struct Thread *worker = test_kthread_create(devsrv_accept_worker);
     TEST_ASSERT(worker != NULL, "thread_create(accept worker)");
     ready(worker);
 
@@ -1093,7 +1092,7 @@ void test_devsrv_accept_blocks_then_wakes(void) {
     TEST_EXPECT_EQ(cn_srv, cn_cli,
         "the accept woke onto the client's connection");
 
-    test_kthread_join_free(worker, &g_da_exited);
+    TEST_KTHREAD_JOIN(worker, &g_da_exited);
     srv_registry_reset();
     drop_test_proc(client);
     drop_test_proc(corvus);

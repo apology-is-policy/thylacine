@@ -1817,11 +1817,11 @@ static void tkc_entry(void *arg) {
     g_tkc_user = capacity_pool_charged() - c0;
     struct Thread *b = thread_alloc_user(A, C0_USER_ENTRY, C0_USER_SP, 0, 0);
     g_tkc_alloc_user = capacity_pool_charged() - c0;
-    struct Thread *k = thread_create_with_arg(kproc(), c0_never_entry, NULL);
+    struct Thread *k = test_kthread_create_with_arg(c0_never_entry, NULL);
     g_tkc_kproc = capacity_pool_charged() - c0;
     struct Thread *x = thread_create_with_arg(S, c0_never_entry, NULL);
     g_tkc_exempt = capacity_pool_charged() - c0;
-    struct Thread *f = thread_create_kthread_for(A, c0_never_entry, NULL);
+    struct Thread *f = test_kthread_create_for(A, c0_never_entry, NULL);
     g_tkc_for = capacity_pool_charged() - c0;
     g_tkc_pages_user   = a ? a->pool_pages : 0xFFu;
     g_tkc_pages_kproc  = k ? k->pool_pages : 0xFFu;
@@ -1893,7 +1893,7 @@ static void tpr_entry(void *arg) {
     g_tpr_edge = capacity_pool_charged();
     struct Thread *a = thread_create_with_arg(A, c0_never_entry, NULL);
     struct Thread *b = thread_alloc_user(A, C0_USER_ENTRY, C0_USER_SP, 0, 0);
-    struct Thread *f = thread_create_kthread_for(A, c0_never_entry, NULL);
+    struct Thread *f = test_kthread_create_for(A, c0_never_entry, NULL);
     g_tpr_user_refused  = a == NULL;
     g_tpr_alloc_refused = b == NULL;
     g_tpr_for_refused   = f == NULL;
@@ -1902,7 +1902,7 @@ static void tpr_entry(void *arg) {
     g_tpr_exempt_made = x != NULL;
     g_tpr_exempt = capacity_pool_charged();
     if (x) thread_free(x);
-    struct Thread *k = thread_create_with_arg(kproc(), c0_never_entry, NULL);
+    struct Thread *k = test_kthread_create_with_arg(c0_never_entry, NULL);
     g_tpr_kproc_made = k != NULL;
     g_tpr_kproc = capacity_pool_charged();
     if (k) thread_free(k);

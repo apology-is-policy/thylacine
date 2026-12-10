@@ -146,7 +146,7 @@ void test_pipe_blocking_write_wakes_sleeping_reader(void) {
     g_consumer_result = -999; g_consumer_exited = false;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
-    struct Thread *consumer = thread_create(kproc(), consumer_read_entry);
+    struct Thread *consumer = test_kthread_create(consumer_read_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
     // Yield to consumer. It enters dev_read; pipe is empty, !write_eof
@@ -180,7 +180,7 @@ void test_pipe_blocking_write_wakes_sleeping_reader(void) {
     // (RUNNABLE, never returns from its entry). Without this it leaks as a
     // runnable thread for the rest of the boot -- the band-NORMAL half of the
     // #857 quiescence pollution. Matches test_cons / test_sched hygiene.
-    test_kthread_join_free(consumer, &g_consumer_exited);
+    TEST_KTHREAD_JOIN(consumer, &g_consumer_exited);
     spoor_clunk(g_rd);
     spoor_clunk(g_wr);
 }
@@ -198,7 +198,7 @@ void test_pipe_blocking_read_wakes_sleeping_writer(void) {
                    (long)PIPE_BUF_SIZE,
         "boot fills the buffer");
 
-    struct Thread *consumer = thread_create(kproc(), consumer_write_one_byte_entry);
+    struct Thread *consumer = test_kthread_create(consumer_write_one_byte_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
     TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
@@ -215,7 +215,7 @@ void test_pipe_blocking_read_wakes_sleeping_writer(void) {
     TEST_EXPECT_EQ(g_consumer_result, 1L,
         "consumer wrote 1 byte after wake");
 
-    test_kthread_join_free(consumer, &g_consumer_exited);          // reap the parked helper (see write_wakes)
+    TEST_KTHREAD_JOIN(consumer, &g_consumer_exited);          // reap the parked helper (see write_wakes)
     spoor_clunk(g_rd);
     spoor_clunk(g_wr);
 }
@@ -226,7 +226,7 @@ void test_pipe_blocking_close_write_end_wakes_reader_with_eof(void) {
     g_consumer_result = -999; g_consumer_exited = false;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
-    struct Thread *consumer = thread_create(kproc(), consumer_read_entry);
+    struct Thread *consumer = test_kthread_create(consumer_read_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
     TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
@@ -243,7 +243,7 @@ void test_pipe_blocking_close_write_end_wakes_reader_with_eof(void) {
     TEST_EXPECT_EQ(g_consumer_result, 0L,
         "consumer read returns 0 (EOF) after write end closed");
 
-    test_kthread_join_free(consumer, &g_consumer_exited);          // reap the parked helper (see write_wakes)
+    TEST_KTHREAD_JOIN(consumer, &g_consumer_exited);          // reap the parked helper (see write_wakes)
     spoor_clunk(g_rd);
 }
 
@@ -260,7 +260,7 @@ void test_pipe_blocking_close_read_end_wakes_writer_with_epipe(void) {
                    (long)PIPE_BUF_SIZE,
         "boot fills the buffer");
 
-    struct Thread *consumer = thread_create(kproc(), consumer_write_one_byte_entry);
+    struct Thread *consumer = test_kthread_create(consumer_write_one_byte_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
     TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
@@ -282,7 +282,7 @@ void test_pipe_blocking_close_read_end_wakes_writer_with_epipe(void) {
     TEST_EXPECT_EQ(g_consumer_result, (long)(-T_E_PIPE),
         "consumer write returns -T_E_PIPE after read end closed");
 
-    test_kthread_join_free(consumer, &g_consumer_exited);          // reap the parked helper (see write_wakes)
+    TEST_KTHREAD_JOIN(consumer, &g_consumer_exited);          // reap the parked helper (see write_wakes)
     spoor_clunk(g_wr);
 }
 
@@ -298,7 +298,7 @@ void test_pipe_blocking_hangup_wakes_reader_with_eof(void) {
     g_consumer_result = -999; g_consumer_exited = false;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
-    struct Thread *consumer = thread_create(kproc(), consumer_read_entry);
+    struct Thread *consumer = test_kthread_create(consumer_read_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
     TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
@@ -309,7 +309,7 @@ void test_pipe_blocking_hangup_wakes_reader_with_eof(void) {
     long rc = __atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE);
     spoor_clunk(g_wr);
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE) != -999);
-    test_kthread_join_free(consumer, &g_consumer_exited);
+    TEST_KTHREAD_JOIN(consumer, &g_consumer_exited);
     spoor_clunk(g_rd);
 
     TEST_ASSERT(hung, "the write end hung up");
@@ -326,7 +326,7 @@ void test_pipe_blocking_hangup_wakes_writer_with_epipe(void) {
     static u8 fill[PIPE_BUF_SIZE];
     TEST_EXPECT_EQ(dev_write(g_wr, fill, (long)PIPE_BUF_SIZE), (long)PIPE_BUF_SIZE,
         "fill the ring");
-    struct Thread *consumer = thread_create(kproc(), consumer_write_one_byte_entry);
+    struct Thread *consumer = test_kthread_create(consumer_write_one_byte_entry);
     TEST_ASSERT(consumer != NULL, "thread_create");
     ready(consumer);
     TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
@@ -337,7 +337,7 @@ void test_pipe_blocking_hangup_wakes_writer_with_epipe(void) {
     long rc = __atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE);
     spoor_clunk(g_rd);
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE) != -999);
-    test_kthread_join_free(consumer, &g_consumer_exited);
+    TEST_KTHREAD_JOIN(consumer, &g_consumer_exited);
     spoor_clunk(g_wr);
 
     TEST_ASSERT(hung, "the write end hung up");
@@ -372,9 +372,9 @@ void test_pipe_blocking_multi_readers_share_one_empty_pipe(void) {
     struct Thread *cs[3];
     volatile long *rs[3] = { &g_consumer_result, &g_consumer2_result, &g_consumer3_result };
     volatile bool *es[3] = { &g_consumer_exited, &g_consumer2_exited, &g_consumer3_exited };
-    cs[0] = thread_create(kproc(), consumer_read_entry);
-    cs[1] = thread_create(kproc(), consumer2_read_entry);
-    cs[2] = thread_create(kproc(), consumer3_read_entry);
+    cs[0] = test_kthread_create(consumer_read_entry);
+    cs[1] = test_kthread_create(consumer2_read_entry);
+    cs[2] = test_kthread_create(consumer3_read_entry);
     TEST_ASSERT(cs[0] && cs[1] && cs[2], "thread_create x3");
     for (int i = 0; i < 3; i++) {
         ready(cs[i]);
@@ -406,7 +406,10 @@ void test_pipe_blocking_multi_readers_share_one_empty_pipe(void) {
     for (int i = 0; i < 3; i++)
         if (i != drained_idx && *rs[i] == 0) eof_count++;
 
-    for (int i = 0; i < 3; i++) test_kthread_join_free(cs[i], es[i]);
+    bool joined = true;
+    for (int i = 0; i < 3; i++)
+        if (!test_kthread_join_free(cs[i], es[i])) joined = false;
+    if (!joined) return;
     spoor_clunk(g_rd);
 
     TEST_EXPECT_EQ(got_count, 1, "exactly one reader drained the write");
@@ -439,9 +442,9 @@ void test_pipe_blocking_multi_writers_share_one_full_pipe(void) {
     struct Thread *cs[3];
     volatile long *rs[3] = { &g_consumer_result, &g_consumer2_result, &g_consumer3_result };
     volatile bool *es[3] = { &g_consumer_exited, &g_consumer2_exited, &g_consumer3_exited };
-    cs[0] = thread_create(kproc(), consumer_write_one_byte_entry);
-    cs[1] = thread_create(kproc(), consumer2_write_one_byte_entry);
-    cs[2] = thread_create(kproc(), consumer3_write_one_byte_entry);
+    cs[0] = test_kthread_create(consumer_write_one_byte_entry);
+    cs[1] = test_kthread_create(consumer2_write_one_byte_entry);
+    cs[2] = test_kthread_create(consumer3_write_one_byte_entry);
     TEST_ASSERT(cs[0] && cs[1] && cs[2], "thread_create x3");
     for (int i = 0; i < 3; i++) {
         ready(cs[i]);
@@ -473,7 +476,10 @@ void test_pipe_blocking_multi_writers_share_one_full_pipe(void) {
     for (int i = 0; i < 3; i++)
         if (i != wrote_idx && *rs[i] == (long)(-T_E_PIPE)) epipe_count++;
 
-    for (int i = 0; i < 3; i++) test_kthread_join_free(cs[i], es[i]);
+    bool joined = true;
+    for (int i = 0; i < 3; i++)
+        if (!test_kthread_join_free(cs[i], es[i])) joined = false;
+    if (!joined) return;
     spoor_clunk(g_wr);
 
     TEST_EXPECT_EQ(wrote_count, 1, "exactly one writer appended after the drain");

@@ -322,7 +322,7 @@ void test_pci_msix_failures(void) {
         FAULT_CHECK(a && b && pci_irq_arm(a) == 0, "two vector endpoints configured");
         if (phase) FAULT_CHECK(pci_irq_arm(b) == 0, "peer armed for dispatch fault");
         fault_wait_irq = b; fault_wait_exited = false; fault_wait_result = 99;
-        waiter = thread_create(kproc(), fault_wait_entry);
+        waiter = test_kthread_create(fault_wait_entry);
         FAULT_CHECK(waiter, "peer waiter thread");
         ready(waiter);
         TEST_YIELD_UNTIL_SOFT(fault_wait_parked(waiter) || fault_wait_exited);
@@ -339,7 +339,8 @@ void test_pci_msix_failures(void) {
             if (phase) pci_irq_test_msix_dispatch(a->intid);
             else FAULT_CHECK(pci_irq_arm(b) == -T_E_IO, "live ARM failure is I/O fault, not cancellation");
         }
-        test_kthread_join_free(waiter, &fault_wait_exited); waiter = NULL;
+        FAULT_CHECK(test_kthread_join_free(waiter, &fault_wait_exited), "the woken peer exited");
+        waiter = NULL;
         FAULT_CHECK(fault_wait_result == -T_E_IO, "function fault wakes blocked peer with EIO");
         struct pci_irq_info ai, bi;
         FAULT_CHECK(!pci_irq_get_info(a, &ai) && !pci_irq_get_info(b, &bi) &&
@@ -355,12 +356,16 @@ void test_pci_msix_failures(void) {
 cleanup:
     if (waiter) {
         pci_irq_disable(b);
-        test_kthread_join_free(waiter, &fault_wait_exited);
+        if (test_kthread_join_free(waiter, &fault_wait_exited)) waiter = NULL;
     }
-    if (pci) { pci_test_msix_fail(pci, 0); kobj_pci_quiesce(pci); }
-    if (a) kobj_irq_unref(a);
-    if (b) kobj_irq_unref(b);
-    if (pci) kobj_pci_unref(pci);
+    if (pci) pci_test_msix_fail(pci, 0);
+    // A waiter that never exited may still sleep on b: what it reaches stays.
+    if (!waiter) {
+        if (pci) kobj_pci_quiesce(pci);
+        if (a) kobj_irq_unref(a);
+        if (b) kobj_irq_unref(b);
+        if (pci) kobj_pci_unref(pci);
+    }
     TEST_ASSERT(failure == NULL, failure ? failure : "MSI-X failure rollback and peer wake");
 #undef FAULT_CHECK
 }
@@ -448,7 +453,7 @@ void test_pci_intx_close_dispatch(void) {
     close_race_intid = intid;
     close_race_request = close_race_done = 0;
     close_race_stop = false; close_race_exited = false;
-    worker = thread_create(kproc(), close_race_entry);
+    worker = test_kthread_create(close_race_entry);
     RACE_CHECK(worker, "dispatch race worker");
     ready(worker);
     for (u32 round = 1; round <= 64; round++) {
@@ -477,12 +482,15 @@ void test_pci_intx_close_dispatch(void) {
 cleanup_race:
     if (worker) {
         __atomic_store_n(&close_race_stop, true, __ATOMIC_RELEASE);
-        test_kthread_join_free(worker, &close_race_exited);
+        if (test_kthread_join_free(worker, &close_race_exited)) worker = NULL;
     }
-    if (closing) kobj_irq_unref(closing);
-    if (live) kobj_irq_unref(live);
-    if (transient.pci) kfree(transient.pci);
-    if (peer.pci) kfree(peer.pci);
+    // A worker that never exited may still dispatch: what it reaches stays.
+    if (!worker) {
+        if (closing) kobj_irq_unref(closing);
+        if (live) kobj_irq_unref(live);
+        if (transient.pci) kfree(transient.pci);
+        if (peer.pci) kfree(peer.pci);
+    }
     TEST_ASSERT(failure == NULL, failure ? failure : "close/dispatch race");
     TEST_EXPECT_EQ(kobj_irq_live_count(), baseline, "close race leaks no IRQ handles");
 #undef RACE_CHECK

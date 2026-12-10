@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i31, inv-i32, inv-i44, inv-i48]
 validated-by: [gate-smp, spec-thread-reap]
 locks: [lock-proc-threads, lock-proc-table]
 created: 2026-08-01
-updated: 2026-11-04
+updated: 2026-12-10
 ---
 ## Purpose
 
@@ -245,7 +245,11 @@ uninitialized; `sched_remove_if_runnable` (walks every CPU's run tree under
 their locks); re-check RUNNING as a loud backstop (a peer transitioning `t`
 here should now be impossible, so extinct rather than free-under-run); then
 **spin on `on_cpu`**. Only then unlink and hand the stack to `kstack_free`,
-which caches it or restores its guard and frees it.
+which caches it or restores its guard and frees it. In a `KERNEL_TESTS` build a
+kproc thread is taken off the kernel suite's list of test threads
+(`test_kthread_forget`, under that list's leaf lock) between the spin and the
+unlink, so the suite never reads a listed thread after its free
+([[sub-substrate-kernel-suite]]).
 
 **The account (MM-1).** `pool_pages` are charged to the payer's account as `CLASS_META`, and `pool_sponsor` keeps who paid, with a reference, until the same two sites that return the pool: `thread_reap_dead` and `thread_destroy`. [[sub-kernel-accounts]].
 
@@ -555,6 +559,13 @@ at the bottom of the deepest syscall chain (ARCH 8.12).
   `proc_holds_tid` (behind tkill and tgkill) walks the list under the lock, so it sees a
   worker that has committed EXITING and not yet switched out (at most one per
   CPU) and answers ESRCH once the resume path has freed it.
+- **Nothing re-checks the state after the `on_cpu` spin** (a HYPOTHESIS read
+  from code on 2026-12-10, not reproduced). A steal that marks `t` on_cpu after
+  the RUNNING re-check makes the spin wait out `t`'s whole run, and `t` can
+  switch out SLEEPING or RUNNABLE, after which it is unlinked while on a wait
+  list or a run tree. Only a free of a readied thread that has not exited can
+  reach it: production frees exited threads, and some kernel tests free readied
+  ones. Owned in OPEN-BUGS (2026-12-10T17:54:55Z).
 - **A refused first create burns the pid as a tid.** `thread_id_for` claims the
   pid before the pool charge, so a Proc whose first create is refused gives its
   next thread a drawn tid. Every user-reachable first create is rfork's, whose

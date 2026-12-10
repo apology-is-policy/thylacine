@@ -321,7 +321,7 @@ void test_srvconn_recv_blocks_then_wakes(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), sc_recv_consumer);
+    struct Thread *consumer = test_kthread_create(sc_recv_consumer);
     TEST_ASSERT(consumer != NULL, "thread_create(consumer)");
     ready(consumer);
 
@@ -346,7 +346,7 @@ void test_srvconn_recv_blocks_then_wakes(void) {
     TEST_ASSERT(check_pattern(g_sc_buf, 16, 0x55),
         "the woken consumer read the server's bytes intact");
 
-    test_kthread_join_free(consumer, &g_sc_exited);
+    TEST_KTHREAD_JOIN(consumer, &g_sc_exited);
     srvconn_unref(cn);
 }
 
@@ -402,7 +402,7 @@ void test_srvconn_server_send_blocks_then_drain_wakes(void) {
     TEST_EXPECT_EQ(cn->s2c.count, SRVCONN_RING_CAP, "s2c filled to capacity");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *producer = thread_create(kproc(), ss_send_producer);
+    struct Thread *producer = test_kthread_create(ss_send_producer);
     TEST_ASSERT(producer != NULL, "thread_create(producer)");
     ready(producer);
 
@@ -454,7 +454,7 @@ void test_srvconn_server_send_blocks_then_drain_wakes(void) {
     TEST_ASSERT(check_pattern(in, 256, 0x55),
         "the producer's payload landed intact at the stream tail");
 
-    test_kthread_join_free(producer, &g_ss_exited);
+    TEST_KTHREAD_JOIN(producer, &g_ss_exited);
     srvconn_unref(cn);
 }
 
@@ -541,7 +541,7 @@ void test_srvconn_teardown_wakes_blocked(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), sc_recv_consumer);
+    struct Thread *consumer = test_kthread_create(sc_recv_consumer);
     TEST_ASSERT(consumer != NULL, "thread_create(consumer)");
     ready(consumer);
 
@@ -559,7 +559,7 @@ void test_srvconn_teardown_wakes_blocked(void) {
     TEST_EXPECT_EQ(g_sc_ran, 2u, "teardown released the blocked consumer");
     TEST_EXPECT_EQ(g_sc_ret, 0L, "the woken consumer read EOF (0)");
 
-    test_kthread_join_free(consumer, &g_sc_exited);
+    TEST_KTHREAD_JOIN(consumer, &g_sc_exited);
     srvconn_unref(cn);
 }
 
@@ -722,8 +722,8 @@ void test_srvconn_role_park_second_writer(void) {
     }
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *pa = thread_create(kproc(), rp_send_producer_a);
-    struct Thread *pb = thread_create(kproc(), rp_send_producer_b);
+    struct Thread *pa = test_kthread_create(rp_send_producer_a);
+    struct Thread *pb = test_kthread_create(rp_send_producer_b);
     TEST_ASSERT(pa != NULL && pb != NULL, "thread_create x2");
     ready(pa);
     TEST_YIELD_UNTIL(g_rp_ran_a >= 1u && pa->state == THREAD_SLEEPING);
@@ -770,8 +770,8 @@ void test_srvconn_role_park_second_writer(void) {
     TEST_EXPECT_EQ(srvconn_client_recv(cn, in, 256), 256L, "drain B");
     TEST_ASSERT(check_pattern(in, 256, 0x66), "B's payload after A's");
 
-    test_kthread_join_free(pa, &g_rp_exited_a);
-    test_kthread_join_free(pb, &g_rp_exited_b);
+    TEST_KTHREAD_JOIN(pa, &g_rp_exited_a);
+    TEST_KTHREAD_JOIN(pb, &g_rp_exited_b);
     srvconn_unref(cn);
 }
 
@@ -816,8 +816,8 @@ void test_srvconn_role_park_second_reader(void) {
 
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *ca = thread_create(kproc(), rr_recv_consumer_a);
-    struct Thread *cb = thread_create(kproc(), rr_recv_consumer_b);
+    struct Thread *ca = test_kthread_create(rr_recv_consumer_a);
+    struct Thread *cb = test_kthread_create(rr_recv_consumer_b);
     TEST_ASSERT(ca != NULL && cb != NULL, "thread_create x2");
     ready(ca);
     TEST_YIELD_UNTIL(g_rr_ran_a >= 1u && ca->state == THREAD_SLEEPING);
@@ -853,8 +853,8 @@ void test_srvconn_role_park_second_reader(void) {
     TEST_ASSERT(check_pattern(g_rr_buf_b, 64, 0x42), "B's bytes intact");
     TEST_ASSERT(cn->s2c.reading == false, "the role is released");
 
-    test_kthread_join_free(ca, &g_rr_exited_a);
-    test_kthread_join_free(cb, &g_rr_exited_b);
+    TEST_KTHREAD_JOIN(ca, &g_rr_exited_a);
+    TEST_KTHREAD_JOIN(cb, &g_rr_exited_b);
     srvconn_unref(cn);
 }
 
@@ -893,7 +893,7 @@ void test_srvconn_role_timeout_keeps_the_holders_role(void) {
     g_rt_ret    = -999;
     g_rt_exited = false;
 
-    struct Thread *a = thread_create(kproc(), rt_holder);
+    struct Thread *a = test_kthread_create(rt_holder);
     if (a) ready(a);
     if (a) TEST_YIELD_UNTIL_SOFT(a->state == THREAD_SLEEPING && cn->s2c.reading);
     bool parked = a && g_rt_ran == 1u && a->state == THREAD_SLEEPING && cn->s2c.reading;
@@ -921,8 +921,7 @@ void test_srvconn_role_timeout_keeps_the_holders_role(void) {
     bool clean = true;
     if (a) {
         TEST_YIELD_UNTIL_SOFT(g_rt_exited);
-        if (g_rt_exited) test_kthread_join_free(a, &g_rt_exited);
-        else clean = false;
+        if (!g_rt_exited || !test_kthread_join_free(a, &g_rt_exited)) clean = false;
     }
     if (clean) srvconn_unref(cn);
     TEST_ASSERT(a != NULL, "premise: thread_create");
@@ -983,7 +982,7 @@ void test_srvconn_client_send_blocking_backpressure(void) {
     TEST_EXPECT_EQ(cn->c2s.count, cn->c2s.cap, "c2s filled to capacity");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *producer = thread_create(kproc(), cs_send_producer);
+    struct Thread *producer = test_kthread_create(cs_send_producer);
     TEST_ASSERT(producer != NULL, "thread_create(producer)");
     ready(producer);
     TEST_YIELD_UNTIL(g_cs_ran >= 1u && producer->state == THREAD_SLEEPING);
@@ -1022,7 +1021,7 @@ void test_srvconn_client_send_blocking_backpressure(void) {
     TEST_ASSERT(check_pattern(in, 256, 0x77),
         "the client payload landed intact at the stream tail");
 
-    test_kthread_join_free(producer, &g_cs_exited);
+    TEST_KTHREAD_JOIN(producer, &g_cs_exited);
     srvconn_unref(cn);
 }
 
@@ -1105,8 +1104,8 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
 
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *tp = thread_create(kproc(), pe_poller);
-    struct Thread *tw = thread_create(kproc(), pe_writer);
+    struct Thread *tp = test_kthread_create(pe_poller);
+    struct Thread *tw = test_kthread_create(pe_writer);
     TEST_ASSERT(tp != NULL && tw != NULL, "thread_create x2");
 
     // The poller registers + parks on the EMPTY c2s first.
@@ -1182,8 +1181,8 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
             "the full remainder drained + byte-verified past the poller's prefix");
     }
 
-    test_kthread_join_free(tp, &g_pe_exited_p);
-    test_kthread_join_free(tw, &g_pe_exited_w);
+    TEST_KTHREAD_JOIN(tp, &g_pe_exited_p);
+    TEST_KTHREAD_JOIN(tw, &g_pe_exited_w);
     srvconn_unref(cn);
 }
 

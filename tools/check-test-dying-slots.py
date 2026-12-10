@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kernel test_dying slot gate.
+"""Kernel test-thread gate: test_dying slots and kernel threads.
 
 test_dying_start enters its slot on the runner's list for the rest of the
 boot, and the runner's sweep reads every listed slot after every test
@@ -16,6 +16,21 @@ test_dying_start runs on the boot thread, whose stack has no Thread bounds.
   C. Every mention of `struct test_dying` and of `test_dying_start(` parses as
      one of the shapes above -- so a shape this parser misses fails here
      instead of escaping A or B -- and at least one call is found.
+
+A kernel thread (a thread of kproc) cannot be killed, so the runner keeps a
+list of every one a test makes and checks it after every test
+(test_kthread_sweep). A thread made around the list is one it cannot see:
+
+  D. No call under kernel/test makes a kproc thread except the bodies of
+     test.c's test_kthread_create, test_kthread_create_with_arg and
+     test_kthread_create_for, which list it: no thread_create_kthread_for( call
+     (its thread is always kproc's), and no thread_create( or
+     thread_create_with_arg( whose first argument mentions kproc() or names a
+     variable the same file assigns or initialises from an expression that
+     mentions kproc(). A Proc pointer that reaches a create through a parameter
+     or a return value is past this check.
+  E. At least one test_kthread_create* call is found, so D cannot pass
+     vacuously.
 
 Comments and string literals are blanked first. --self-test plants each fault
 and its control.
@@ -157,6 +172,83 @@ def scan(name, raw):
     return out, slots, calls
 
 
+KCREATE = re.compile(r"\b(thread_create|thread_create_with_arg|thread_create_kthread_for)\s*\(")
+WRAPPED = re.compile(r"\btest_kthread_create(?:_with_arg|_for)?\s*\(")
+WRAPPERS = ("test_kthread_create", "test_kthread_create_with_arg", "test_kthread_create_for")
+KPROC = re.compile(r"\bkproc\s*\(\s*\)")
+# `name = ...;` or `name[...] = ...;` -- an assignment or an initialiser.
+ASSIGN = re.compile(r"\b([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*=(?!=)")
+
+
+def first_arg(text, start):
+    """The text of the call's first argument, from just past its '('."""
+    i, depth = start, 0
+    while i < len(text) and not (depth == 0 and text[i] in ",)"):
+        depth += text[i] in "([{"
+        depth -= text[i] in ")]}"
+        i += 1
+    return text[start:i].strip()
+
+
+def statement_end(text, start):
+    """Index of the ';' ending the statement that continues at start."""
+    i, depth = start, 0
+    while i < len(text) and not (depth == 0 and text[i] == ";"):
+        depth += text[i] in "([{"
+        depth -= text[i] in ")]}"
+        i += 1
+    return i
+
+
+def wrapper_bodies(text):
+    """(start, end) of each listing wrapper's body in this file."""
+    out = []
+    for name in WRAPPERS:
+        for m in re.finditer(r"\b" + name + r"\s*\([^;{]*\)\s*\{", text):
+            i, depth = m.end() - 1, 0
+            while i < len(text):
+                depth += text[i] == "{"
+                depth -= text[i] == "}"
+                if depth == 0:
+                    break
+                i += 1
+            out.append((m.end(), i))
+    return out
+
+
+def kthread_problems(files):
+    """Gate D and E over (name, raw) pairs; returns (problems, wrapper calls)."""
+    out, wrapped = [], 0
+    for name, raw in files:
+        text = blank(raw)
+        own = wrapper_bodies(text) if name.endswith("test.c") else []
+        kvars = set()
+        for m in ASSIGN.finditer(text):
+            if KPROC.search(text, m.end(), statement_end(text, m.end())):
+                kvars.add(m.group(1))
+        wrapped += sum(1 for m in WRAPPED.finditer(text)
+                       if not any(a <= m.start() < b for a, b in own))
+        for m in KCREATE.finditer(text):
+            if any(a <= m.start() < b for a, b in own):
+                continue
+            arg = first_arg(text, m.end())
+            base = IDENT.match(arg)
+            where = f"{name}:{line_of(text, m.start())}"
+            if m.group(1) == "thread_create_kthread_for":
+                out.append(f"{where}: thread_create_kthread_for makes a kproc thread the runner "
+                           f"does not list (use test_kthread_create_for)")
+            elif KPROC.search(arg):
+                out.append(f"{where}: {m.group(1)}({arg}, ...) makes a kproc thread the runner "
+                           f"does not list (use test_kthread_create*)")
+            elif base and base.group(1) in kvars:
+                out.append(f"{where}: {m.group(1)}({arg}, ...) names {base.group(1)}, which this "
+                           f"file sets from kproc(): a kproc thread the runner does not list")
+    if wrapped == 0:
+        out.append("no test_kthread_create* call found -- the call shape no longer matches, "
+                   "so the kernel-thread check would pass vacuously")
+    return out, wrapped
+
+
 def problems(files):
     out, total = [], 0
     for name, raw in files:
@@ -214,7 +306,46 @@ def self_test():
         if got != want:
             print(f"  self-test {name}: want {want} problem(s), got {got}")
             bad += 1
-    print(f"self-test: {len(cases) - bad}/{len(cases)}")
+    kuse = "void t(void) {\n    struct Thread *x = test_kthread_create(fn);\n}\n"
+    wrap = ("struct Thread *test_kthread_create(void (*entry)(void)) {\n"
+            "    return test_kthread_enter(thread_create(kproc(), entry));\n}\n"
+            "struct Thread *test_kthread_create_with_arg(void (*entry)(void *), void *arg) {\n"
+            "    return test_kthread_enter(thread_create_with_arg(kproc(), entry, arg));\n}\n"
+            "struct Thread *test_kthread_create_for(struct Proc *owner, void (*entry)(void *),\n"
+            "                                       void *arg) {\n"
+            "    return test_kthread_enter(thread_create_kthread_for(owner, entry, arg));\n}\n")
+    kcases = [
+        ("kthread control: the wrapper and a user Proc's thread",
+         [("kernel/test/a.c", kuse + "void u(void) {\n    struct Proc *p = proc_alloc();\n"
+                                     "    thread_create(p, fn);\n    thread_create_with_arg(p, fn, 0);\n}\n")], 0),
+        ("kthread control: the wrappers' own bodies", [("kernel/test/test.c", wrap + kuse)], 0),
+        ("kthread control: kproc() elsewhere, a comparison, a comment, a string",
+         [("kernel/test/a.c", kuse + "void u(struct Thread *t) {\n    bool k = t->proc == kproc();\n"
+                                     "    // thread_create(kproc(), fn);\n"
+                                     "    const char *s = \"thread_create(kproc(), fn)\";\n}\n")], 0),
+        ("a raw kproc create", [("kernel/test/a.c", kuse + "void u(void) {\n    thread_create(kproc(), fn);\n}\n")], 1),
+        ("a raw kproc create with an arg", [("kernel/test/a.c", kuse +
+            "void u(void) {\n    thread_create_with_arg(kproc(), fn, 0);\n}\n")], 1),
+        ("one over lines", [("kernel/test/a.c", kuse + "void u(void) {\n    thread_create(\n"
+                                                "        kproc (),\n        fn);\n}\n")], 1),
+        ("thread_create_kthread_for", [("kernel/test/a.c", kuse +
+            "void u(struct Proc *p) {\n    thread_create_kthread_for(p, fn, 0);\n}\n")], 1),
+        ("a local set from kproc()", [("kernel/test/a.c", kuse +
+            "void u(void) {\n    struct Proc *k = kproc();\n    thread_create(k, fn);\n}\n")], 1),
+        ("an assignment from kproc()", [("kernel/test/a.c", kuse +
+            "void u(void) {\n    struct Proc *k;\n    k = kproc();\n    thread_create_with_arg(k, fn, 0);\n}\n")], 1),
+        ("an array holding kproc()", [("kernel/test/a.c", kuse +
+            "void u(struct Proc *p) {\n    struct Proc *w[2] = { p, kproc() };\n"
+            "    for (int i = 0; i < 2; i++) thread_create(w[i], fn);\n}\n")], 1),
+        ("a wrapper body outside test.c", [("kernel/test/b.c", wrap + kuse)], 3),
+        ("no wrapper call at all", [("kernel/test/a.c", "void u(void) {\n}\n")], 1),
+    ]
+    for name, files, want in kcases:
+        got = len(kthread_problems(files)[0])
+        if got != want:
+            print(f"  self-test {name}: want {want} problem(s), got {got}")
+            bad += 1
+    print(f"self-test: {len(cases) + len(kcases) - bad}/{len(cases) + len(kcases)}")
     return 1 if bad else 0
 
 
@@ -224,13 +355,20 @@ def main(argv):
     paths = sorted(TESTS.glob("*.c")) + sorted(TESTS.glob("*.h"))
     files = [(str(p.relative_to(ROOT)), p.read_text(encoding="utf-8")) for p in paths]
     found, calls = problems(files)
+    kfound, wrapped = kthread_problems(files)
     if found:
         print("FAIL: a test_dying slot without static storage, or a start not given one")
         for p in found:
             print(f"  - {p}")
+    if kfound:
+        print("FAIL: a kernel thread made around the runner's list")
+        for p in kfound:
+            print(f"  - {p}")
+    if found or kfound:
         return 1
     nslots = sum(len(scan(n, r)[1]) for n, r in files)
     print(f"test_dying slots OK: {nslots} file-scope static slots, {calls} test_dying_start calls")
+    print(f"kernel test threads OK: {wrapped} test_kthread_create* calls, no kproc thread made around them")
     return 0
 
 

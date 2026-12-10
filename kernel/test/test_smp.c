@@ -351,7 +351,7 @@ void test_smp_work_stealing_smoke(void) {
     // inserts into THIS CPU's tree at v1.0 P2-Ce). Secondaries will
     // steal these from boot's tree once their WFI wakes via IPI.
     for (unsigned i = 0; i < cpus; i++) {
-        g_steal_test_threads[i] = thread_create(kproc(), steal_test_entry);
+        g_steal_test_threads[i] = test_kthread_create(steal_test_entry);
         TEST_ASSERT(g_steal_test_threads[i] != NULL, "thread_create failed");
         ready(g_steal_test_threads[i]);
     }
@@ -517,7 +517,7 @@ void test_smp_push_onto_unarmed_secondary_arms_first(void) {
     TEST_ASSERT(parked, "the secondaries did not all settle in WFI within the budget (precondition)");
 
     g_aa_ran = 0; g_aa_cpu = DTB_MAX_CPUS; g_aa_armed = 0; g_aa_go = 0;
-    struct Thread *k = thread_create(kproc(), aa_probe_thread);
+    struct Thread *k = test_kthread_create(aa_probe_thread);
     TEST_ASSERT(k != NULL, "thread_create(probe) failed");
 
     u64 ipis_before[DTB_MAX_CPUS];

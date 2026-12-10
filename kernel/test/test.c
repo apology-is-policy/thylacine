@@ -154,21 +154,150 @@ void test_thread_join_last(struct Proc *p, volatile bool *exited) {
     TEST_YIELD_UNTIL(test_proc_threads_freed(p));
 }
 
-void test_kthread_join_free(struct Thread *t, volatile bool *exited) {
+bool test_kthread_join_free(struct Thread *t, volatile bool *exited) {
     // ACQUIRE pairs with the park's RELEASE: once observed, t is provably
     // THREAD_EXITING (not RUNNING), so thread_free's not-RUNNING gate holds; its
     // on_cpu spin covers the in-flight switch-away.
     //
-    // Bounded (#134). On expiry TEST_ASSERT returns from here WITHOUT the
-    // thread_free below -- and that is the correct direction to fail: the whole
-    // point of the wait is that *exited is what proves t is not RUNNING, so
-    // freeing it after an expiry would be the UAF this ACQUIRE exists to
-    // prevent. A leaked (leak-checked) Thread slot is the safe residue.
-    TEST_YIELD_UNTIL(__atomic_load_n(exited, __ATOMIC_ACQUIRE));
+    // Bounded (#134). On expiry nothing is freed: *exited is what proves t is
+    // not RUNNING, so freeing it after an expiry would be the UAF this ACQUIRE
+    // exists to prevent. t stays on the runner's list for its sweep, and the
+    // false answer tells the caller to free nothing t uses.
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(exited, __ATOMIC_ACQUIRE));
+    if (!__atomic_load_n(exited, __ATOMIC_ACQUIRE)) {
+        test_fail("a kernel thread's join timed out: it may still run, so nothing it uses is freed");
+        return false;
+    }
     thread_free(t);
+    return true;
 }
 
 static struct test_case *current_test;   // defined with the runner, below
+
+// The kernel threads tests make (test_kthread_create*), for the runner's check
+// after every test. kproc never dies, so none can be killed: the sweep lets one
+// go only once it is provably off every CPU and run tree for good, and
+// otherwise stops the suite. The lock is a leaf. Every free of a kproc thread
+// takes it (test_kthread_forget, from thread_release before the Thread can be
+// recycled), so a Thread read under it is not a freed one.
+#define TEST_KTHREADS_MAX 256u      // above test_kstack's largest batch (KST_N, 130)
+static spin_lock_t g_kthreads_lock = SPIN_LOCK_INIT;
+static struct {
+    struct Thread *t;
+    const char    *owner;           // the test that made it, for the sweep's report
+} g_kthreads[TEST_KTHREADS_MAX];
+static u32 g_nkthreads;
+
+static struct Thread *test_kthread_enter(struct Thread *t) {
+    if (!t) return NULL;
+    const char *owner = current_test ? current_test->name : "(no test)";
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    bool room = g_nkthreads < TEST_KTHREADS_MAX;
+    if (room) {
+        g_kthreads[g_nkthreads].t     = t;
+        g_kthreads[g_nkthreads].owner = owner;
+        g_nkthreads++;
+    }
+    spin_unlock_irqrestore(&g_kthreads_lock, s);
+    if (room) return t;
+    thread_free(t);                         // never readied: nothing else holds it
+    test_fail("more kernel test threads at once than the runner lists (TEST_KTHREADS_MAX)");
+    return NULL;
+}
+
+struct Thread *test_kthread_create(void (*entry)(void)) {
+    return test_kthread_enter(thread_create(kproc(), entry));
+}
+
+struct Thread *test_kthread_create_with_arg(void (*entry)(void *), void *arg) {
+    return test_kthread_enter(thread_create_with_arg(kproc(), entry, arg));
+}
+
+struct Thread *test_kthread_create_for(struct Proc *owner, void (*entry)(void *),
+                                       void *arg) {
+    return test_kthread_enter(thread_create_kthread_for(owner, entry, arg));
+}
+
+void test_kthread_forget(struct Thread *t) {
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    for (u32 i = 0; i < g_nkthreads; i++) {
+        if (g_kthreads[i].t != t) continue;
+        g_kthreads[i] = g_kthreads[--g_nkthreads];
+        break;
+    }
+    spin_unlock_irqrestore(&g_kthreads_lock, s);
+}
+
+u32 test_kthreads_listed(void) {
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    u32 n = g_nkthreads;
+    spin_unlock_irqrestore(&g_kthreads_lock, s);
+    return n;
+}
+
+// UNRUN: runnable, off every CPU and never dispatched -- never readied, or
+// readied and not yet picked. Read under g_kthreads_lock.
+enum test_kthread_end { KT_EXITED, KT_UNRUN, KT_ASLEEP, KT_RUNNING };
+static enum test_kthread_end test_kthread_end_locked(const struct Thread *t) {
+    int st = (int)__atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+    if (st == THREAD_EXITING)  return KT_EXITED;
+    if (st == THREAD_SLEEPING) return KT_ASLEEP;
+    if (st == THREAD_RUNNABLE && !__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&t->nsched, __ATOMIC_RELAXED) == 0)
+        return KT_UNRUN;
+    return KT_RUNNING;
+}
+
+// The test that made the first thread listed that is neither exited nor unrun,
+// with *why; NULL when there is none.
+static const char *test_kthreads_live(const char **why) {
+    const char *owner = NULL;
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    for (u32 i = 0; i < g_nkthreads && !owner; i++) {
+        enum test_kthread_end e = test_kthread_end_locked(g_kthreads[i].t);
+        if (e == KT_EXITED || e == KT_UNRUN) continue;
+        owner = g_kthreads[i].owner;
+        if (why) *why = e == KT_ASLEEP
+                        ? "is a kernel thread asleep in a wait, which nothing can kill"
+                        : "is a kernel thread still running, which nothing can kill";
+    }
+    spin_unlock_irqrestore(&g_kthreads_lock, s);
+    return owner;
+}
+
+const char *test_kthread_sweep(const char **why, const char **swept) {
+    if (swept) *swept = NULL;
+    // Soft, as test_dying_sweep's waits are: this runs between tests.
+    TEST_YIELD_UNTIL_SOFT(test_kthreads_live(NULL) == NULL);
+    // Nothing is touched while one runs: it could ready or free another. With
+    // none running, only this thread and the fixture releases (which run after
+    // this, on this thread) reach a listed one, so a pointer read under the
+    // lock stays good after it.
+    const char *live = test_kthreads_live(why);
+    if (live) return live;
+    // An unrun thread may be readied and not yet picked: each comes off every
+    // run tree, and all are judged again. The walk takes each CPU's run-tree
+    // lock, under which a pick or a steal marks its thread on_cpu, so one still
+    // runnable, off every CPU and never dispatched after it can never run.
+    for (u32 i = 0;; i++) {
+        irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+        struct Thread *t = i < g_nkthreads ? g_kthreads[i].t : NULL;
+        spin_unlock_irqrestore(&g_kthreads_lock, s);
+        if (!t) break;
+        sched_remove_if_runnable(t);
+    }
+    live = test_kthreads_live(why);
+    if (live) return live;
+    // Each is exited or can never run: off the list, and not freed. A fixture's
+    // release may still hold one and free it (the dev9p readiness poller), so a
+    // free here could be a second one; a thread that can never run again is a
+    // leak, which is the safe residue.
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    if (g_nkthreads && swept) *swept = g_kthreads[0].owner;
+    g_nkthreads = 0;
+    spin_unlock_irqrestore(&g_kthreads_lock, s);
+    return NULL;
+}
 
 // Every slot ever started, for the runner's sweep. Static storage (test.h).
 #define TEST_DYING_SLOTS 64u
@@ -336,6 +465,136 @@ static void test_harness_dying_start_refuses_an_unreaped_slot(void) {
     TEST_ASSERT(reaped, "premise: the first thread was reaped");
     TEST_ASSERT(restart, "control: a reaped slot starts again");
     TEST_ASSERT(!g_harness_slot.proc, "and that thread was reaped too");
+}
+
+// The kernel-thread list and its sweep, driven with a thread of each end the
+// sweep tells apart, and the join that frees nothing on an expiry.
+static volatile bool  g_hk_exited;
+static volatile bool  g_hk_go;
+static volatile bool  g_hk_after_join;
+static struct Rendez  g_hk_rendez;
+
+static int hk_go(void *arg) {
+    (void)arg;
+    return __atomic_load_n(&g_hk_go, __ATOMIC_ACQUIRE);
+}
+
+static void hk_parks(void) {
+    test_kthread_park_terminal(&g_hk_exited);
+}
+
+static void hk_never_runs(void) {
+    extinction("harness: a kernel thread the sweep freed as never run ran");
+}
+
+static void hk_sleeps(void) {
+    (void)sleep(&g_hk_rendez, hk_go, NULL);
+    test_kthread_park_terminal(&g_hk_exited);
+}
+
+static void hk_reset(void) {
+    __atomic_store_n(&g_hk_exited, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hk_go, false, __ATOMIC_RELEASE);
+    g_hk_after_join = false;
+    rendez_init(&g_hk_rendez);
+}
+
+static void test_harness_kthread_free_leaves_the_list(void) {
+    u32 before = test_kthreads_listed();
+    struct Thread *t = test_kthread_create(hk_never_runs);
+    TEST_ASSERT(t != NULL, "premise: the thread was made");
+    bool listed = test_kthreads_listed() == before + 1u;
+    thread_free(t);                             // never readied
+    TEST_ASSERT(listed, "the create listed it");
+    TEST_ASSERT(test_kthreads_listed() == before, "a plain thread_free took it off the list");
+}
+
+static void test_harness_kthread_sweep_lets_an_exited_thread_go(void) {
+    hk_reset();
+    u32 before = test_kthreads_listed();
+    struct Thread *t = test_kthread_create(hk_parks);
+    TEST_ASSERT(t != NULL, "premise: the thread was made");
+    ready(t);
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_hk_exited, __ATOMIC_ACQUIRE));
+    const char *why = NULL, *swept = NULL;
+    const char *left = test_kthread_sweep(&why, &swept);
+    bool off = test_kthreads_listed() == before;
+    thread_free(t);                             // the sweep frees none
+    TEST_ASSERT(left == NULL, "an exited thread does not stop the suite");
+    TEST_ASSERT(swept != NULL && swept == current_test->name,
+                "the sweep let it go and named this test");
+    TEST_ASSERT(off, "and it is off the list");
+}
+
+static void test_harness_kthread_sweep_lets_an_unrun_thread_go(void) {
+    u32 before = test_kthreads_listed();
+    struct Thread *t = test_kthread_create(hk_never_runs);
+    TEST_ASSERT(t != NULL, "premise: the thread was made");
+    const char *why = NULL, *swept = NULL;
+    const char *left = test_kthread_sweep(&why, &swept);
+    bool off = test_kthreads_listed() == before;
+    thread_free(t);                             // the sweep frees none
+    TEST_ASSERT(left == NULL, "a thread never readied does not stop the suite");
+    TEST_ASSERT(swept != NULL && swept == current_test->name,
+                "the sweep let it go and named this test");
+    TEST_ASSERT(off, "and it is off the list");
+}
+
+static void test_harness_kthread_sweep_stops_at_a_sleeping_thread(void) {
+    hk_reset();
+    u32 before = test_kthreads_listed();
+    struct Thread *t = test_kthread_create(hk_sleeps);
+    TEST_ASSERT(t != NULL, "premise: the thread was made");
+    ready(t);
+    // Soft, and the thread let go on every path: one left asleep stops the suite.
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    bool asleep = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+    const char *why = NULL, *swept = NULL;
+    const char *left = asleep ? test_kthread_sweep(&why, &swept) : NULL;
+    bool kept = test_kthreads_listed() == before + 1u;
+    __atomic_store_n(&g_hk_go, true, __ATOMIC_RELEASE);
+    (void)wakeup(&g_hk_rendez);
+    TEST_KTHREAD_JOIN(t, &g_hk_exited);
+    TEST_ASSERT(asleep, "premise: the thread slept");
+    TEST_ASSERT(left != NULL && left == current_test->name,
+                "a sleeping thread stops the suite, naming this test");
+    TEST_ASSERT(why != NULL, "with a reason");
+    TEST_ASSERT(swept == NULL, "and the sweep let nothing go");
+    TEST_ASSERT(kept, "the thread stayed on the list");
+    TEST_ASSERT(test_kthreads_listed() == before, "until its own join freed it");
+}
+
+// What a test does after its join: free what the thread used.
+static void hk_join_then_mark(struct Thread *t) {
+    TEST_KTHREAD_JOIN(t, &g_hk_exited);
+    g_hk_after_join = true;
+}
+
+static void test_harness_kthread_join_expiry_frees_nothing(void) {
+    hk_reset();
+    u32 before = test_kthreads_listed();
+    struct Thread *t = test_kthread_create(hk_sleeps);
+    TEST_ASSERT(t != NULL, "premise: the thread was made");
+    ready(t);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    bool asleep = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+    bool expired = false;
+    if (asleep) {
+        hk_join_then_mark(t);                   // its wait expires: t sleeps on
+        // The expiry was this test's own: its failure is taken back here.
+        expired = current_test->failed;
+        current_test->failed   = false;
+        current_test->fail_msg = NULL;
+    }
+    bool kept = test_kthreads_listed() == before + 1u;
+    __atomic_store_n(&g_hk_go, true, __ATOMIC_RELEASE);
+    (void)wakeup(&g_hk_rendez);
+    bool joined = test_kthread_join_free(t, &g_hk_exited);
+    TEST_ASSERT(asleep, "premise: the thread slept");
+    TEST_ASSERT(expired, "premise: the join's wait expired, and said so");
+    TEST_ASSERT(!g_hk_after_join, "its caller returned before the step after the join");
+    TEST_ASSERT(kept, "and the thread stayed on the list, unfreed");
+    TEST_ASSERT(joined, "control: once it exits, the same join frees it");
 }
 
 static const struct viv_ksigaction g_test_caught_hand = {
@@ -519,6 +778,11 @@ struct test_case g_tests[] = {
     { "harness.scratch_freed_after_its_test", test_harness_scratch_freed_after_its_test, false, NULL },
     { "harness.scratch_held_while_a_child_may_read", test_harness_scratch_held_while_a_child_may_read, false, NULL },
     { "harness.dying_start_refuses_an_unreaped_slot", test_harness_dying_start_refuses_an_unreaped_slot, false, NULL },
+    { "harness.kthread_free_leaves_the_list", test_harness_kthread_free_leaves_the_list, false, NULL },
+    { "harness.kthread_sweep_lets_an_exited_thread_go", test_harness_kthread_sweep_lets_an_exited_thread_go, false, NULL },
+    { "harness.kthread_sweep_lets_an_unrun_thread_go", test_harness_kthread_sweep_lets_an_unrun_thread_go, false, NULL },
+    { "harness.kthread_sweep_stops_at_a_sleeping_thread", test_harness_kthread_sweep_stops_at_a_sleeping_thread, false, NULL },
+    { "harness.kthread_join_expiry_frees_nothing", test_harness_kthread_join_expiry_frees_nothing, false, NULL },
     { "phys.alloc_smoke",              test_phys_alloc_smoke,              false, NULL },
     { "phys.leak_10k",                 test_phys_leak_10k,                 false, NULL },
     { "phys.drain_meets_live_owners",  test_phys_drain_meets_live_owners,  false, NULL },
@@ -4508,12 +4772,21 @@ void test_run_all(void) {
 
         // The test threads: after the knobs that may be what holds one, before
         // any fixture release, each of which could free what a running thread
-        // uses (test_dying_sweep). A thread its test left unreaped reddens the
-        // test. One the sweep could not end, or one no suite's release covers,
-        // leaves state no later test may run over: the suite stops here,
-        // skipping the releases below.
-        const char *thread_why = NULL, *thread_swept = NULL;
+        // uses (test_dying_sweep, then test_kthread_sweep for the kernel
+        // threads). A thread its test left unreaped reddens the test. One the
+        // sweep could not end, one no suite's release covers, or a kernel thread
+        // still running or asleep leaves state no later test may run over: the
+        // suite stops here, skipping the releases below.
+        const char *thread_why = NULL, *thread_swept = NULL, *kthread_swept = NULL;
         const char *thread_left = test_dying_sweep(&thread_why, &thread_swept);
+        // The dev9p readiness fixture: a test that fails before its teardown
+        // leaves the fixture's client, file, hooks and poller thread up, and the
+        // next setup must not re-initialise a client the poll kthread may still
+        // pump. Its release joins that poller, a kernel thread, before it frees
+        // anything, so it runs before the kernel-thread sweep, which would stop
+        // the suite at a poller still in its bounded poll.
+        bool np_left = !thread_left && test_dev9p_np_release();
+        if (!thread_left) thread_left = test_kthread_sweep(&thread_why, &kthread_swept);
         if (thread_left) {
             uart_puts("THREAD-LEFT(");
             uart_puts(thread_left);
@@ -4540,12 +4813,14 @@ void test_run_all(void) {
             if (!current_test->failed)
                 test_fail("test left a thread unreaped (see THREAD-SWEPT)");
         }
-
-        // And the dev9p readiness fixture: a test that fails before its
-        // teardown leaves the fixture's client, file, hooks and poller thread
-        // up, and the next setup must not re-initialise a client the poll
-        // kthread may still pump.
-        if (test_dev9p_np_release()) {
+        if (kthread_swept) {
+            uart_puts("KTHREAD-SWEPT(");
+            uart_puts(kthread_swept);
+            uart_puts(") ");
+            if (!current_test->failed)
+                test_fail("test left a kernel thread unjoined (see KTHREAD-SWEPT)");
+        }
+        if (np_left) {
             uart_puts("NP-FIXTURE ");
             if (!current_test->failed)
                 test_fail("test left the dev9p readiness fixture up (see NP-FIXTURE)");

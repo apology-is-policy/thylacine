@@ -1241,7 +1241,7 @@ static void pts_test_interaction_retirement_race(void) {
     PTI_RACE_CHECK(terminal > 0, "HI1 race terminal minted");
     pti_retire_job.issued = pti_retire_job.finished = 0;
     pti_retire_job.stop = pti_retire_job.exited = false;
-    worker = thread_create(kproc(), pti_retire_worker);
+    worker = test_kthread_create(pti_retire_worker);
     PTI_RACE_CHECK(worker, "HI1 race worker created");
     ready(worker);
     for (u32 iteration = 1; iteration <= 256; ++iteration) {
@@ -1290,9 +1290,10 @@ cleanup:
     // assertion failure therefore cannot escape into later tests' lineage.
     if (worker) {
         __atomic_store_n(&pti_retire_job.stop, true, __ATOMIC_RELEASE);
-        test_kthread_join_free(worker, &pti_retire_job.exited);
+        if (test_kthread_join_free(worker, &pti_retire_job.exited)) worker = NULL;
     }
-    if (registered) poll_waiter_list_unregister(&waiter);
+    if (registered) poll_waiter_list_unregister(&waiter);   // this frame's own
+    if (worker) return;             // never exited: what it can name stays
     if (watch) spoor_clunk(watch);
     if (binding > 0) {
         struct pts_interaction_call c = { .binding_id = (u64)binding };
