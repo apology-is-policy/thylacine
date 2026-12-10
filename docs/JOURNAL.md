@@ -23,7 +23,7 @@ needed the operator.
 
 ---
 
-## 2026-12-10 (corona, 13:33Z-14:09Z): the self-audit's second part finds that two of its own fixes opened masks
+## 2026-12-10 (corona, 13:33Z-18:12Z): the self-audit's second part finds that two of its own fixes opened masks
 
 After the 13:33Z self-compaction chain37b was checking f37f (13:30:28Z start). I kept prosecuting the pre-round fixes beside it, in the mask direction the round 26 brief names for `&`: a group the text reads as a cast that C reads as an expression turns `(x) & *g` from an and (an access) into an address (none). Probes s33/k35/kx38a-kx38f, every shape classed against clang on fin30, fin35/f37f and the patched copy (scratchpad r26self/kx38*.out).
 
@@ -33,9 +33,9 @@ Fixes (wit31): patch25o (type_macros(): MAYBE_TYPES for a new `*` arm, MACRO_TAR
 
 Cost check (scratchpad tm_time.py): type_macros() over the ow tree's 1386 object-like header definitions takes 6 ms, and MAYBE_TYPES is empty there (the tree defines no type macros), so the new arms are inert on the real tree.
 
-Evidence so far: f37g (604539ca, build39.sh: gen31's 30 rows, doc33) self-test 2222 as expected (14:03:40Z-14:07:27Z); every kx38 shape on the patched copy as wanted (fixed misses OK-RED, MD5 MT6 still listed false positives, MD14 PQ1 PQ2 OK-CLEAN). chain38 (vg39, rg38 fin35 vs f37g over every shape, kc40 over muts_r38l + muts_r38o) is running.
+Evidence so far: f37g (604539ca, build39.sh: gen31's 30 rows, doc33) self-test 2222 as expected (14:03:40Z-14:07:27Z); every kx38 shape on the patched copy as wanted (fixed misses OK-RED, MD5 MT6 still listed false positives, MD14 PQ1 PQ2 OK-CLEAN). chain38 (14:03:40Z-17:52:03Z): vg39 gen30's 69 and gen31's 30 rows 0 bad against clang; rg38 (fin35 vs f37g, 3312 shapes) 88 divergences, no mask opened: rg37's 74 less R19b3t's false second site, the other 73 identical (CA10 the one MASK?, a false red fixed), plus DQ14, the kx37m wrapper's BS8 and 13 kx38 misses now red. kc40 ran 52 mutants: the null control survived and 47 were killed, every one by its case alone except o12 (the self-test's refresh-order check). Three of my designed rows had not isolated their arms. MD15's reg_t doubts on its own, MT2's inner macro is already in the #define scan's names so one pass suffices, and MD13's name is a header's variable, which patch25q answers first. New rows MD16, MT7 and MD17 each reach one arm alone (o5 GAP, o6 crashes, o10 GAP on them; fin35 GAP on all three) -> f37h 3c5cf77a, whose diff from f37g is the three rows. chain38b: self-test 2225, rows 33/0 bad, o5 o6 o10 killed alone. Of the close's 51 new mutants 50 are killed; n4 is argued. fin36 = f37h promoted 18:11:26Z; run36 started 18:11:32Z.
 
-"Fixed" covers: the text legs' reading of the kx38 shapes on the candidate, against clang; not yet through rg38, the kill check, run36 or ow.
+"Fixed" covers: the text legs' reading of the kx37 and kx38 shapes on fin36, against clang, with no shape fin35 caught lost; not yet through run36 (tree, legdiff, battery, sweep) or into ow.
 
 ## 2026-12-10 (corona, 06:33Z-13:31Z): a pre-round self-audit finds three older masks; run35 stopped to fold them in
 
