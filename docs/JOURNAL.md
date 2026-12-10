@@ -1234,6 +1234,64 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-10 15:13Z onward: db3 landed (Stratum 204d8a65); (dl), (dt), (dj) opened
+
+**db3 landed, closing (db).** The macOS jobs that GitHub had cancelled for
+want of runners came back on re-runs: clang off 98/98 (test_fs_destroy
+3.70 s against a 60 s cap), clang asan green, clang tsan red on exactly the
+pair the two Linux TSan jobs fail (T1.1: test_btree_engine,
+test_compound_ops_concurrent). The macOS TSan SUMMARY lines named more fs.c
+sites than Linux did (fs_rename 11043/11074, fs_reflink_locked 12257,
+fs_unlink_inode_and_dirent 8513); I read each line before calling it T1.1:
+every one is a call to an injected-failure test flag, and db3 does not
+touch fs.c (git diff e5005f6a b3debdac -- src/fs/fs.c is empty). Run
+48570277897: 28/31, the 3 reds T1.1 only. Squashed onto e5005f6a and
+fast-forwarded: Stratum main 204d8a65, GitHub verified by ls-remote,
+Codeberg still behind at 7dd103dd (no credentials). The land script refused
+my first call because I passed an abbreviated sha where it compares the full
+one -- the check doing its job.
+
+**(dl) test caps on a CPU without AES.** Stratum already scaled every ctest
+TIMEOUT by 3 under TSan. The branch generalises that: STM_TEST_TIMEOUT_SCALE
+(auto or a whole number); auto compiles and runs tests/aes_probe.c at
+configure time (libsodium's sodium_runtime_has_aesni / _armcrypto, the same
+probes src/crypto/aead.c uses) and scales by a soft-AES factor when the
+answer is 0; a cross build cannot probe and takes 1. Discrimination, both
+sides measured: the Mac answers "hardware AES 1" (test_sync stays 60 s,
+180 s under tsan), the Pi 400 answers "hardware AES 0" (scale 4). The 4 is a
+placeholder: the Pi is running the whole suite at scale 10 to read each
+test's real time against its base cap before the factor is set.
+
+**(dt) every TLA+ model in CI.** tools/tlc-matrix.py derives the CI matrix
+from specs/ (a cfg belongs to the module of its name or of its longest
+'_'-prefix), and its lint demands that each mutant cfg name the violation
+TLC must stop on (an EXPECT line in TLC's words). Lint today: 102 clean
+cfgs over 44 modules, 189 mutants with no EXPECT line, one cfg
+(reflink_rotates_origin_buggy, whose comment names extent.tla's invariant)
+with no module by name. tla2tools v1.8.0 is now a final release (published
+2026-12-06), not the rolling pre-release the (dt) entry described, so it can
+be pinned by sha256 (28db9aef...). The batch that measures every cfg's
+verdict waits for kora: its tunnel answered "websocket: bad handshake" from
+15:28Z, and the lease went back unused.
+
+**(dj) designed, vote not yet asked.** The keyschema is one plaintext 128 KiB
+node, so a pool holds ~105 datasets. Stratum's ARCHITECTURE 7.7.3 already
+commits to a btree_store tree; the store insists on AEAD, and the keyschema
+must stay plaintext because it holds the metadata key everything else is
+sealed with. Today's builds refuse an internal schema root
+(STM_ENOTSUPPORTED) before anything walks it, and unpack refuses any
+ks_version but 1 -- which makes a version written only while the schema has
+outgrown one node behave like a ZFS feature that is "enabled" until it goes
+"active" (zpool-features(7), verified). Design and forks:
+design_stratum_dj.md. Also measured: btree_store's internal fan-out is
+~1500 children, not the 107 ARCH 7.7.3 assumes, so two levels hold ~160k
+keys, not ~11k.
+
+**(dp) is two locks.** Reading for its design: stats waits on s->lock (held
+across a commit's fsyncs) and on the allocator's lock, which
+stm_alloc_commit holds across the alloc tree's serialize; the stats call
+also scans the whole allocator tree under that lock. OPEN-BUGS 15:31Z.
+
 ### 2026-12-10 11:58Z onward: db3 -- the login's COLD scan without locks
 
 **What db3 is.** Every login of a user-sealed home asks whether the home
