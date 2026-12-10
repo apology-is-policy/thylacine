@@ -1234,6 +1234,55 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-10 16:48Z onward: (dl) measured and on CI; (du) round 1 found the check red
+
+**(dl) factor measured, then confirmed.** The Pi ran the whole suite with
+every cap x10: 98/98, and the slowest test against its own cap was
+test_corvus_mount, 919 s = 5.1 x its 180 s -- so the placeholder 4 would have
+failed it. The factor is 8 (1.5 x margin over the worst), and a second Pi run
+under STM_TEST_TIMEOUT_SCALE=auto confirmed it: 98/98, corvus 922 s of 1440.
+Committed b47da68b on main 204d8a65. CI ci/dl-1 (run 48597745434): every
+runner's probe says "hardware AES 1" (scale 1, 3 under TSan); the 3 TSan jobs
+fail only the T1.1 pair; three macOS jobs were cancelled for capacity again
+and are re-running.
+
+**(du) -- the check that would have caught db2's sabotage.** WIP 1 numbered
+each EBR pin (stm_ebr_pin_gen), had the pinned engine resolve note (engine,
+pin) per thread, and had the engine's four concurrent entry points report a
+read under no pin or under a later pin than the resolve's. The Opus 5.5
+xhigh reviewer built it and ran the suite: 30 of 98 suites aborted
+(3 P0 / 0 P1 / 3 P2 / 8 P3). P0-1: the inode, dirent and xattr paths take
+the shared per-dataset engine under the index's lock (kept alive by
+fs->global, not by a pin) and read it under a fresh pin; my single note,
+never cleared, called every such read a breach. P0-2: my own test scanned
+[""..""], an empty range, so it could not pass on any code; its equality
+asserts compared 0 with 0. P0-3: an existing engine test read with no pin --
+the check was right there. My Pi run of WIP 1 was stopped (it would only
+have confirmed the aborts; my pkill pattern matched its own ssh shell, hence
+an exit 255 that was not a failure).
+
+**WIP 2 b7702e47.** A locked resolve drops the engine's note; up to 8 notes
+per thread; a retire-epoch backstop that cannot false-report (a reader that
+resolved an engine published began its pin no later than the retire, so a
+read under a pin whose epoch is past the retire's is a breach); a scan
+callback that renews the pin is reported; the EBR thread record is now one
+cache line (it was 72 bytes, under a comment saying it was padded to 64).
+The pin test now passes with every leg counted (0, +1, +1, 0, +1, +14 for
+the callback, +1 for the retire, retired at epoch 52 and read at 53). A
+script of mine also failed silently once (no final write) -- the rebuilt
+test still showing the old assert text is what showed it.
+
+**Open: is (du) slower?** The Mac's ctest -j6 on du timed out 4 suites
+(test_fs, test_fs_phase8, test_fs_admission, test_send_recv at 180 s) twice,
+with no breach reported; base b47da68b under the same command passed 98/98
+(send_recv 142 s, 79 % of its cap). I first measured the send_recv timeout
+as a uniform slowdown (median 4.9 x per test vs alone, not one test stuck),
+but the base control says the difference is du's to explain. Alone, paired:
+test_fs_admission du 42.0 / 34.1 s, base 36.6 / 32.5 s -- about 10 %, two
+samples each, not settled. fseventsd ran at ~109 % CPU on this 8-core Mac
+throughout (the suite's file churn). Next: more paired samples, then the 12
+sabotage legs and round 2 (owed: round 1 was dirty).
+
 ### 2026-12-10 15:13Z onward: db3 landed (Stratum 204d8a65); (dl), (dt), (dj) opened
 
 **db3 landed, closing (db).** The macOS jobs that GitHub had cancelled for
