@@ -1234,6 +1234,63 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-10 02:43Z onward: db1 verified on the Pi, the specs and CI; votes 200-201; db2 built
+
+**The drains test, on a real file.** Stratum `976185d7` gives
+`rollback_refused_by_a_long_hold_drains_nothing` a dataset root and a
+regular file, so its write is buffered. Pi run 3 (02:48:11Z-03:01:08Z,
+0 warnings): test_send_recv 82/0; the test prints held -16 (EBUSY),
+free -5 (EIO); sabotage 11 (the claim after the drain) goes red, held
+-5. All 17 sabotages are now witnessed red, each on a target green
+unsabotaged.
+
+**CI.** `ci/db1-1` (run 48459607536): every job green but the three
+TSan jobs, whose failing cases are all main's T1.1 pair
+(test_btree_engine engine_lf2_concurrent_reader_vs_commit,
+test_compound_ops_concurrent per_inode_*), each seen in earlier main
+runs; no report names a db1 function. `ci/db1-tsan-sab` (`7fe757dd`, a
+racy counter in `ex_lookup_at_adapter`): red in
+snapshot_sends_walk_side_by_side under all three TSan jobs.
+
+**Votes 200 and 201** (asked with no lease held): refuse live sends
+(btrfs), superseding vote 198's temporary snapshot; snapshots of a
+clone tracked as OPEN-BUGS (ds), after the tidy and the pin bump.
+
+**The specs, and a parser that moved.** kora's tunnel was down and aux
+holds the Mac to 13:10Z, so F7 ran on the Pi under a portable JRE in
+`~/jre` (Temurin 21.0.13.1, no sudo). The jar in `/tmp` and the one CI
+downloads as "v1.8.0" are the same rolling pre-release (build
+2026.12.06), and its parser refuses `dead_list.tla:519`, `UNION {..} \
+c_view` (both precedence 8). TLC 2.19 (v1.7.4) reads it as `(UNION S) \
+T`: `UNION {{1,2},{3}} \ {1}` = `{2, 3}`, measured. Under 2.19 on
+`976185d7`: both clean cfgs clean (snapshot 103,974 states, dead_list
+1,110,490), all 19 buggy cfgs violated (snapshot_delete_held ->
+HoldPreventsDelete). Parenthesized in `e8752569`, the current build
+returns the same 21 verdicts, and the two clean cfgs, newly in CI's
+matrix, pass there (run 48493803878). CI's matrix runs 14 of the 44
+specs with a clean cfg and no buggy cfg: OPEN-BUGS (dt).
+
+**Wrong turns.** The spec commit said "16 of the 44"; the count is 14,
+corrected in the landing message. Reference 05 still described the
+snapshot walk from before db1 (the dataset lock, an ask-again retry);
+db1 never touched it and none of the three rounds caught it. Fixed
+inside the db1 landing commits (`13adccc0`, `f51cb0ce`, not pushed).
+zsh did not word-split a cfg list (the first tarball failed); a
+launch combined with a check hit the 60 s ssh timeout, though the
+detached run survived.
+
+**db2 built, not yet run** (`b3fd5761` on branch db2, over the landing
+commits): `stm_send_init` refuses `to_snap_id == 0` with STM_EINVAL
+before taking anything; the live collect, its window cap (OPEN-BUGS
+(dc)) and `stm_extent_iter_ds`'s `out_txg` go. About 60 test sends now
+name a snapshot taken just before. The hold tests delete their
+snapshot after init so only the send hold keeps the blocks. The
+rollback, destroy and failed-clone walk races call
+`stm_extent_iter_ds` directly. The logout and reopen tests snapshot
+before the logout. The clone-send tests become refusal witnesses or go
+until (ds). Three db2 sabotages are written (`iw/dbsab2.py`).
+Landing db1 waits on `ci/db1-2`.
+
 ### 2026-12-09 23:45Z onward: db1 reviewed three rounds; the suite caught what all three missed
 
 **Reviews.** Three holotype rounds on Stratum branch db, all Opus 5.5
