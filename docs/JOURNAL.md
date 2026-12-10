@@ -1234,6 +1234,56 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-09 23:45Z onward: db1 reviewed three rounds; the suite caught what all three missed
+
+**Reviews.** Three holotype rounds on Stratum branch db, all Opus 5.5
+xhigh (same family as me), all read-only because aux held the Mac for
+TLC. Round 1 on `4c7ba2f5`: 0/0/0/7. The real one was F2: five more
+captured-tree walks (the `.snaps` file read, the keyschema sweep, the
+rollback/clone/destroy collects) still held the extent lock across
+their scan, so a `.snaps` read of a big snapshotted file stalled every
+writer and commit per piece. Fixed in `6fcb56ab` with the rest: a
+claimed snapshot answers STM_EBUSY, not ENOENT (the rollback may still
+refuse and keep it); five new tests. F6 (hold through the pins)
+declined: a rollback would refuse while a send sits between walk and
+pins, for a transient that already fails closed. Round 2 on `6fcb56ab`:
+0/0/0/5, all test-strength and doc fixes. Round 3 on `c1ec21c6`:
+0/0/0/3; its P3-2 is pre-existing on main and is now OPEN-BUGS (dr).
+
+**The suite caught what three reviews missed.** The Pi run of WIP 1
+(`d840e3ae`) had test_send_recv red: three incremental-send tests read
+the wrong bytes (`test_send_recv.c:471`, `:884`, `:2064`). db1 made a
+snapshot with a zero tree root "walk nothing", on the premise that a
+zero root is always an empty capture. It is not: a snapshot made at the
+sync level without a tree (`stm_snapshot_create` with root 0, as those
+tests do and `snapshot.h` invites) has a zero root and data in its
+window, and its send streamed the live tree cut to that window. Round
+1 listed the premise as "verified sound". I restored main's behaviour
+in `c1ec21c6` and made the long hold span every snapshot collect. The
+same red run held a second bug of mine: a test asserted a stat OK on an
+ino with no inode record. I first read the run two hours in, because
+its sabotage loop ran whole binaries and sabotage 7 deadlocked an
+unrelated test for its full 30-minute timeout, as round 1 predicted.
+The round-2 runner filters each sabotage to its named test.
+
+**A witness that never turned red.** Pi run 2 on `c1ec21c6`
+(`~/db-logs/w3`): 23 of 24 suites green, 0 warnings, and 16 of 17
+sabotages red on target with the target green unsabotaged (round 3's
+rule: s6's red in run 1 was vacuous, its target red at baseline). The
+17th is the test I wrote for round 1's F4d,
+rollback_refused_by_a_long_hold_drains_nothing: red at baseline. Its
+control rollback answered 0 where I predicted EIO, and round 2 had
+"verified" that same prediction. Cause, read from the code: these tests
+write to ino 1, which has extents but no inode record, so
+`stm_fs_write` takes the legacy unbuffered path (`fs.c` ~6025, then
+`stm_sync_write_extent` ~6113). Nothing was buffered, so the drain
+tripwire could not fire. Fix next: give that test a real regular file.
+
+**Still open.** F7 (snapshot.tla and dead_list.tla, 21 cfgs) is owed
+before landing. CI has neither, kora's tunnel answers "websocket: bad
+handshake", and the Mac is leased. A CI TSan sabotage commit is ready.
+db2 still needs the operator's question.
+
 ### 2026-12-09 22:55Z onward: vote 198 (db), sub-chunk db1 built -- a snapshot send walks with no index lock
 
 **What (db) is.** A send's collect walked its tree holding the extent
