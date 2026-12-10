@@ -1831,6 +1831,9 @@ pub struct Comp {
     /// ctl, so a witness asks the state rather than racing a boot line).
     #[cfg(feature = "test-mode")]
     pub test_latch_armed: bool,
+    /// The gpu-sever lever is armed and has not fired (main.rs).
+    #[cfg(feature = "test-mode")]
+    pub test_sever_armed: bool,
     /// The lever's health-step stall has been asked for (once per boot).
     #[cfg(feature = "test-mode")]
     test_stall_aimed: bool,
@@ -2820,6 +2823,8 @@ impl Comp {
             comp_gpu_dead: false,
             #[cfg(feature = "test-mode")]
             test_latch_armed: false,
+            #[cfg(feature = "test-mode")]
+            test_sever_armed: false,
             #[cfg(feature = "test-mode")]
             test_stall_aimed: false,
             #[cfg(feature = "test-mode")]
@@ -17754,6 +17759,10 @@ impl Conn {
             if comp.test_latch_armed {
                 s.push_str("test-latch-dead armed\n");
             }
+            #[cfg(feature = "test-mode")]
+            if comp.test_sever_armed {
+                s.push_str("test-gpu-sever armed\n");
+            }
             // Warp-C C-4: the present-path cost census, one line per op
             // class -- `cost <kind> <n> <sum_us> <max_us>`, cumulative since
             // boot (a reader diffs snapshots). Every kind is printed, zero or
@@ -20733,6 +20742,15 @@ impl Conn {
                 }
                 _ => return Err(p9::E_INVAL), // chrome needs a bind; content, menu + status take none
             };
+            #[cfg(feature = "test-mode")]
+            if comp.test_sever_armed && (w, h) == (61, 53) {
+                comp.test_sever_armed = false;
+                if comp.gpu.test_sever() {
+                    say!("tapestryd: test-gpu-sever: the transport to the broker is lost and the gpu client latched");
+                } else {
+                    say!("tapestryd: test-gpu-sever: the transport is lost but the gpu client did NOT latch");
+                }
+            }
             return comp.create(n, w, h, host);
         }
         if s == "destroy" {

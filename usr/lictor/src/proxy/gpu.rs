@@ -128,6 +128,9 @@ impl Gpu {
     pub fn display_events(&self) -> u32 { self.client.borrow().stats().display_events }
     pub fn sync_stream_max() -> usize { 0x500 - 32 }
     pub fn seat_state(&self) -> Result<(u64, u32), Error> { self.query(Request::SeatState) }
+    /// The client has latched failed: every later call answers Err(Hardware) at
+    /// once, without reaching the broker.
+    pub fn client_failed(&self) -> bool { self.client.borrow().failed() }
     /// Share a whole kernel object and select its logical subrange. No caller
     /// physical addresses are transmitted, including for scattered backings.
     pub fn attach_backing(&mut self, resource_id: u32, va: u64, size: u64,
@@ -340,6 +343,13 @@ impl Gpu {
     #[cfg(feature = "test-mode")]
     pub fn test_arm_restore(&mut self) -> bool {
         self.invoke::<()>(Request::TestArmRestore).is_ok()
+    }
+    /// Lose the transport, then make one call over it, so the client latches
+    /// through its own transport-error path. True once it has.
+    #[cfg(feature = "test-mode")]
+    pub fn test_sever(&mut self) -> bool {
+        self.client.borrow_mut().test_sever();
+        self.refresh().is_err() && self.client_failed()
     }
     /// The shot rides this connection's next request, whatever it is.
     #[cfg(feature = "test-mode")]

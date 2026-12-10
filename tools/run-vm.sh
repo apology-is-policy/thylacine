@@ -788,6 +788,12 @@ fi
 if [[ "${THYLACINE_TEST_LATCH_RESTORE:-0}" == "1" ]]; then
     append_tokens+=("thylacine.test-latch-restore")
 fi
+# Test lever (ls-gpu-sever): a test-mode tapestryd loses its own transport to
+# lictor at the create of a 61x53 surface, so its GPU client latches failed with
+# no news from the broker. Gated off by default.
+if [[ "${THYLACINE_TEST_GPU_SEVER:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-gpu-sever")
+fi
 # Test levers: a test-mode halcyond holds session start at each window a chord can
 # land in (ls-graphical-sak-start), or fails with its first Join unread
 # (ls-graphical-sak-unread). Gated off by default.

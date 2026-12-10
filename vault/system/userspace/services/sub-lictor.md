@@ -67,7 +67,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md"]
 created: 2026-09-18
-updated: 2026-11-13
+updated: 2026-12-10
 ---
 ## Clipboard cancellation progress boundary
 
@@ -599,7 +599,13 @@ serve loop), and the count of restores that ended on a blank output
 (`restores_blank`, in the restore paragraph below) in its `Stats`, an error reply included, so a one-request span
 reads on its own reply, untouched by a stall met between two requests. The client keeps the last
 one (`rpc_client::Client::stats`), and the GPU proxy adopts it on every reply,
-so a caller reads a failed step against the state it left. The host-tested
+so a caller reads a failed step against the state it left. The client itself
+latches: a lost transport or a reply that does not decode sets `failed`, and every
+later `call` answers `Err(Hardware)` without asking the broker. The GPU proxy reads
+it as `Gpu::client_failed`, which tapestryd's serve loop checks at its head
+(operator vote M74, 2026-12-10; [[sub-tapestryd]]). tapestryd's test lever
+`thylacine.test-gpu-sever` latches it through `Client::test_sever`, which forgets
+the descriptor without closing it, so the broker sees no hang-up. The host-tested
 `gpu_api::failure_cause` decides what such a failure says: a stall begun inside
 the span, or one still standing, leaves some outcome unknown; a dead engine
 outranks every stall; otherwise the device answered. tapestryd's composition

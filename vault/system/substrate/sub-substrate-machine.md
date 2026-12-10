@@ -12,7 +12,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md"]
 created: 2026-08-01
-updated: 2026-11-19
+updated: 2026-12-10
 ---
 ## Purpose
 
@@ -226,13 +226,19 @@ undeclared, and count a skip on what is undeclared and absent
 ([[sub-substrate-kernel-suite]]); `tools/test.sh` mirrors the same rules from
 its own environment ([[sub-substrate-gates]]). Every other token is appended
 before the walk, so a userspace reader with a short buffer (aurora and
-debug-probe read 256 bytes) still finds its own word where it was. Four of
+debug-probe read 256 bytes) still finds its own word where it was. Six of
 those are test levers. `THYLACINE_TEST_LATCH_DEAD=1` appends
 `thylacine.test-latch-dead`, which a test-mode tapestryd reads to arm the GPU
 broker's dead-engine latch ([[sub-lictor]]; the gate is
 `tools/interactive/ls-gpu-dead.exp`). `THYLACINE_TEST_LATCH_CHAINED=1` appends
 `thylacine.test-latch-chained`, which has the broker make the next two trusted
 takeovers wait twice in series (`tools/interactive/ls-graphical-sak-chained.exp`).
+`THYLACINE_TEST_LATCH_RESTORE=1` appends `thylacine.test-latch-restore`, which has the
+broker refuse the next trusted episode's rebind of the compositor's frame
+(`tools/interactive/ls-graphical-sak-blank.exp`). `THYLACINE_TEST_GPU_SEVER=1` appends
+`thylacine.test-gpu-sever`, which has a test-mode tapestryd lose its own transport to
+the broker at the create of a 61x53 surface, so its GPU client latches failed
+(`tools/interactive/ls-gpu-sever.exp`).
 `THYLACINE_TEST_SEAT_START=1` appends
 `thylacine.test-seat-start`, which holds a test-mode halcyond at each window of
 session start a chord can land in and has tapestryd refuse the first Reserve

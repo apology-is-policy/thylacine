@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-11-18
+updated: 2026-12-10
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -36,7 +36,16 @@ SEAT news, and the seat each drain's reply carries -- goes through `SeatEpoch`
 (the seat's readings, below); while the last one was of an episode the loop waits
 on the watch, where it slept 10 ms a turn, the classes that arrive meanwhile stay
 pending, and a seat that has come back re-pends INPUT and GPU (`seat_read`). A failed watch ends the loop like a
-failed broker call. The 1 ms poll clamp while fences were pending is gone, with
+failed broker call. So does a latched broker client (operator vote M74, 2026-12-10): the
+GPU proxy's client latches failed on a lost transport or a reply that does not
+decode, and every later call answers `Err(Hardware)` without reaching the broker,
+so the loop checks `Gpu::client_failed` at its head, after the watch, and ends
+saying `tapestryd: gpu client failed`. Before, only SEAT news made it ask
+something that would fail, and the broker had no reason to send any: every
+present and fence take failed while the loop ran on (OPEN-BUGS
+2026-11-19T21:27Z). Nothing restarts the compositor: the warden starts it once,
+serve's error exits `EXIT_SERVE`, and the crash contract blanks scanout. Its
+supervision is a design item of its own. The 1 ms poll clamp while fences were pending is gone, with
 `warp_fences_pending`: a retired chain arrives as GPU news, and Lictor's loop keeps
 the 1 ms pace while chains are out. The seat coordinator has its own Watch for
 SEAT, asks for the seat only on news, and blocks without a timeout while it has
@@ -1835,7 +1844,14 @@ trusted takeovers wait on the device twice in series, and tapestryd says
 (`tools/interactive/ls-graphical-sak-chained.exp`). `thylacine.test-latch-restore`
 arms `Request::TestArmRestore`, which has the next trusted episode's restore refuse
 its rebind of this compositor's frame, and tapestryd says `test-latch-restore armed`
-(`tools/interactive/ls-graphical-sak-blank.exp`). The battery and its expect
+(`tools/interactive/ls-graphical-sak-blank.exp`). `thylacine.test-gpu-sever` arms
+nothing in the broker: at the create of a 61x53 surface tapestryd has the proxy
+lose its transport (`Client::test_sever`, which keeps the descriptor open, so the
+broker sees no hang-up and sends no news) and make one call over it, so the
+client latches through its own transport-error path. tapestryd says
+`test-gpu-sever armed`, and its global ctl lists the lever until it fires
+(`tools/interactive/ls-gpu-sever.exp`: the loop's exit line, with no seat or news
+failure before it, then the ctl no longer answering). The battery and its expect
 scenario (`usr/tapestry-battery/src`, `tools/interactive/ls-gfx-panes.exp`)
 are UNOWNED -- their reference lives in `docs/reference/139-tapestryd.md`
 (the gate paragraph); the coverage sweep is

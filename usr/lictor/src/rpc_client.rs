@@ -10,6 +10,12 @@ impl Client {
         Ok(Self { fd, sequence: 0, failed: false, stats: Stats::default() })
     }
     pub fn failed(&self) -> bool { self.failed }
+    /// Lose this side's transport to the broker. The descriptor stays open, so
+    /// the broker sees no hang-up and nothing changes on its side; the next
+    /// exchange fails here as a lost transport does, and Drop's close of -1 is
+    /// refused harmlessly (the process's exit closes the real one).
+    #[cfg(feature = "test-mode")]
+    pub fn test_sever(&mut self) { self.fd = -1; }
     /// The broker's state as of the last reply, an error reply included.
     pub fn stats(&self) -> Stats { self.stats }
     pub fn call<R: Wire>(&mut self, request: Request) -> Result<R, Error> {

@@ -323,6 +323,13 @@ fn latch_chained_declared() -> bool {
 fn latch_restore_declared() -> bool {
     bootarg_declared(lictor::gpu_api::TEST_RESTORE_WORD)
 }
+/// Test lever: `thylacine.test-gpu-sever` has the create of a 61x53 surface lose
+/// this compositor's transport to the broker, so its Gpu client latches failed
+/// with no news from the broker. Nothing in the broker is armed.
+#[cfg(feature = "test-mode")]
+fn gpu_sever_declared() -> bool {
+    bootarg_declared(b"thylacine.test-gpu-sever")
+}
 /// Test lever: `thylacine.test-seat-start`, which halcyond also reads, refuses the
 /// boot's first seat reservation, so the client's retry is reached on every run.
 #[cfg(feature = "test-mode")]
@@ -519,6 +526,11 @@ impl Driver for Tapestryd {
                 say!("tapestryd: test-latch-restore arm REFUSED by the broker");
             }
         }
+        #[cfg(feature = "test-mode")]
+        if gpu_sever_declared() {
+            self.comp.test_sever_armed = true;
+            say!("tapestryd: test-gpu-sever armed (a 61x53 surface's create loses the compositor's transport to the broker)");
+        }
 
         // V-3b-1c-2a: prove the server host3d-ring path (venus-gated,
         // self-skipping) as bring-up evidence, before READY like the gpu probes.
@@ -606,6 +618,14 @@ impl Driver for Tapestryd {
             pending |= watch.take();
             if watch.failed() {
                 say!("tapestryd: lictor news failed");
+                return Err(Error::Hardware);
+            }
+            // A latched client answers every call Err(Hardware) without asking
+            // the broker, so no turn from here on could present, take a fence or
+            // read the seat. Only SEAT news would otherwise find it, and the
+            // broker has no reason to send any.
+            if self.comp.gpu.client_failed() {
+                say!("tapestryd: gpu client failed");
                 return Err(Error::Hardware);
             }
             if pending & news::SEAT != 0 {

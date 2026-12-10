@@ -1,0 +1,100 @@
+#!/usr/bin/env expect
+# ls-gpu-sever -- a compositor whose GPU client has failed stops at once.
+#
+# tapestryd reaches lictor through one client, which latches failed on a lost
+# transport or a reply that does not decode: every later call answers
+# Err(Hardware) without reaching the broker. Until vote M74 (2026-12-10) the
+# serve loop found out only when SEAT news made it ask the seat, so a latched
+# client left a loop running that could no longer present, take a fence or
+# read the seat (OPEN-BUGS 2026-11-19T21:27Z). The loop now ends at its head
+# once the client has latched, saying "tapestryd: gpu client failed". Nothing
+# restarts the compositor yet: its supervision is a design item of its own.
+#
+# THYLACINE_TEST_GPU_SEVER=1 puts thylacine.test-gpu-sever on the kernel
+# command line. A test-mode tapestryd then loses its own transport to the
+# broker at the create of a 61x53 surface and makes one call over it, so the
+# client latches through its own transport-error path. The descriptor stays
+# open, so the broker sees no hang-up and sends no news: only the head check
+# can end the loop. The loop serves the create's write and goes straight back
+# to its head (its poll comes before the service), so no later wake is needed.
+#
+# Needs: the lever armed in the compositor's ctl; the client latched at the
+# create; then the exit line, with no seat-state or news failure and no
+# extinction before it; then the ctl no longer answering. With the head check
+# removed the client still latches and the loop runs on: the wait for the exit
+# line times out.
+#
+# Runs under HVF on the ci image.
+
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_TEST_GPU_SEVER) 1
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+# The arm is asked of the compositor's state, not of its boot line, which can
+# land on either side of the login prompt.
+set timeout 30
+lc_send "cat /dev/tapestry/ctl; echo ctl-before"
+expect {
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*test-gpu-sever armed[^\n]*\n(.|\n)*\nctl-before} {
+        lc_step "the compositor answers before the sever, with the lever armed"
+    }
+    -re {\nctl-before} { lc_fail "the compositor's ctl carries no display line or no armed lever" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction before the sever" }
+    timeout { lc_fail "the compositor's ctl never answered, before the sever (30s)" }
+    eof { lc_fail "unexpected EOF before the sever" }
+}
+
+# tapestryd says each line below in one write, so a line is never split; the
+# shell's echo is, so no wait anchors on it. Each wait is ONE alternation,
+# dispatched on the text: separate arms are tried in list order, and the one
+# that matches consumes every line before its match.
+lc_send "echo 'create 61 53' > /dev/tapestry/surface/new; echo create-returned"
+set timeout 30
+expect {
+    -re {test-gpu-sever: the transport to the broker is lost and the gpu client latched|test-gpu-sever: the transport is lost but the gpu client did NOT latch|tapestryd: gpu client failed|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction at the sever"
+        } elseif {[string match "*did NOT latch*" $m]} {
+            lc_fail "the lever lost the transport but the client did not latch: the premise failed"
+        } elseif {[string match "*gpu client failed*" $m]} {
+            lc_fail "the loop's exit line came before the lever's: the client latched before the sever"
+        }
+        lc_step "the 61x53 create lost the compositor's transport, and its gpu client latched"
+    }
+    timeout { lc_fail "no sever line within 30s of the 61x53 create (was the lever armed?)" }
+    eof { lc_fail "unexpected EOF at the sever" }
+}
+
+set timeout 30
+expect {
+    -re {tapestryd: gpu client failed|tapestryd: seat state failed|tapestryd: lictor news failed|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction after the sever"
+        } elseif {[string match "*seat state failed*" $m]} {
+            lc_fail "the loop ended at a seat-state failure, not at its head: SEAT news reached it"
+        } elseif {[string match "*news failed*" $m]} {
+            lc_fail "the loop ended because lictor's news failed, not at its head"
+        }
+        lc_step "the serve loop ended at its head, saying its gpu client failed"
+    }
+    timeout { lc_fail "the serve loop ran on for 30s with a latched gpu client (no 'tapestryd: gpu client failed')" }
+    eof { lc_fail "unexpected EOF waiting for the loop's exit" }
+}
+
+# The same read as the first leg, one variable away: the compositor is gone.
+set timeout 30
+lc_send "cat /dev/tapestry/ctl; echo ctl-after"
+expect {
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*\nctl-after} { lc_fail "the compositor still answers its ctl after its loop ended" }
+    -re {\nctl-after} { lc_step "the compositor's ctl no longer answers" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the compositor stopped" }
+    timeout { lc_fail "the ctl read after the exit never returned (30s)" }
+    eof { lc_fail "unexpected EOF after the compositor stopped" }
+}
+lc_pass "gpu-sever: a compositor whose gpu client latched failed ends its loop at the head, with no news from the broker"
