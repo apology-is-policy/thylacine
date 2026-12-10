@@ -13,7 +13,7 @@ locks: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 18", "specs/handles.tla", "specs/handle_slots.tla"]
 created: 2026-08-02
-updated: 2026-11-04
+updated: 2026-12-10
 ---
 ## A take's sync across the table (B-3h3, 2026-11-02)
 
@@ -102,6 +102,24 @@ live-slot flag setter; 131 (HANDLE_DUP_TO; codex/astra 130) uses the checked
 replacement core. Both are caller-local. See `docs/NATIVE-DESCRIPTOR-OPERATIONS-REVIEW.md`
 for concurrency/refcount witnesses and qualification limits.
 
+## A full table answers EMFILE (December 10, operator vote M75)
+
+Every installer answers -T_E_MFILE when the table has no free slot:
+`handle_alloc`, `handle_alloc_cloexec`, `handle_reserve` and `handle_dup`
+(whose other refusals stay -1), as `handle_dup_common` already did. -1 is left
+for what only a kernel caller's bug reaches: an invalid kind or rights, a
+`from` outside the table. Every syscall that installs passes the installer's
+value up, so a full table is EMFILE wherever it is met. Before, the cores
+answered it site by site: the flat -1 (EIO at the boundary), ENOMEM (the
+walk-open, the walk-create and the pty watch: the #80 seam), or EMFILE.
+`allowance_handle_alloc` keeps a revoke's -1 apart from the table's EMFILE
+([[sub-kernel-allowance]]). The witnesses are
+`handles.full_table_answers_emfile` (every installer, the pipe and console
+cores, and a control with one slot freed), `stalk.open_full_table_is_emfile`,
+`allowance.handle_alloc_full_is_not_revoked`, and the full-table legs of four
+older tests (`handles.full_table_oom`, the burrow dup rollback, the pipe's one
+free number, the pty watch), which pinned the old answers.
+
 ## Lowest-free dup and the status word (B-3b, October 15)
 
 `handle_dup_common` now answers each refusal's reason, decided under the
@@ -110,7 +128,8 @@ out of range), -T_E_ACCES (a kind or rights the alias rules refuse),
 -T_E_MFILE (nothing free at or above `min_idx`). The source is tested before
 the minimum, so a closed source is EBADF whatever the minimum (Linux's fcntl
 looks the descriptor up first). `handle_dup_posix_checked` is that core with
-rights inherited; `handle_dup` and `handle_dup_posix` keep their -1 wrappers.
+rights inherited; `handle_dup` and `handle_dup_posix` keep their -1 wrappers
+(`handle_dup` answers -T_E_MFILE for a full table: the next section).
 A refused install gives back the reference it took (`handle.dup_lowest`
 watches a pipe Spoor's refcount across an EMFILE). HANDLE_DUP_TO's
 DUP_LOWEST flag is this call with the target as the floor.
@@ -362,7 +381,7 @@ would otherwise appear only above whatever index the words happened to
 reach.
 
 `hidx_t` is the handle index type: signed, with -1 for
-invalid / not-found / table-full.
+invalid / not-found, and -T_E_MFILE where an installer finds the table full.
 
 **A spawn's endowment counts as a descriptor** (B-3h audit round 4, ARCH 9.6.11).
 `handle_endow_spoor` takes the slot's reference and a count in one table-lock hold, so no

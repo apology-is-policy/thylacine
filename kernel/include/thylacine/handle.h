@@ -309,8 +309,9 @@ void handle_table_free(struct HandleTable *t);
 //   for kinds whose underlying impl isn't yet integrated (test paths);
 //   production callers always pass a valid obj.
 //
-// Returns the slot index on success, -1 on validation failure or
-// table-full.
+// Returns the slot index on success, -T_E_MFILE when the table has no free
+// slot (every caller passes it up: operator vote M75), and -1 on a
+// validation failure, which only a kernel caller's bug reaches.
 //
 // Maps to specs/handles.tla::HandleAlloc(p, k, granted).
 hidx_t handle_alloc(struct Proc *p, enum kobj_kind kind,
@@ -322,7 +323,8 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 
 // The three-step life of a descriptor whose call can still fail after it knows
 // its number (a copy-out, a row keyed on the number). handle_reserve takes the
-// lowest free index >= from (-1 when full). handle_install_reserved fills it and
+// lowest free index >= from (-T_E_MFILE when none is free, -1 for a `from`
+// outside the table). handle_install_reserved fills it and
 // cannot fail: its arguments obey handle_alloc's contract, and a bad one, or a
 // slot that is not this call's reservation, is a kernel bug and extincts.
 // handle_dup_into_reserved fills it with a dup of `src` under handle_dup_posix's
@@ -464,11 +466,11 @@ void handle_endow_drop(struct Proc *p, struct Spoor *c);
 // example by adding bits not in parent's rights, which this check
 // rejects at runtime.
 //
-// Returns the new slot index on success, -1 on:
+// Returns the new slot index on success, -T_E_MFILE when the table is full,
+// and -1 on:
 //   - h out-of-range / empty slot
 //   - new_rights NOT a subset of parent's rights (rights elevation)
 //   - new_rights == 0 or has bits outside RIGHT_ALL
-//   - table full
 //
 // Maps to specs/handles.tla::HandleDup(p, h, new_rights).
 hidx_t handle_dup(struct Proc *p, hidx_t h, rights_t new_rights);

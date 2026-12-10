@@ -121,8 +121,9 @@ bool allowance_is_narrowed(struct Proc *p);
 // allowance UNDER its lock so a concurrent proc_revoke_allowance is observed.
 // A NULL allowance bypasses the re-check (broad) and calls handle_alloc
 // directly. A non-NULL, non-revoked allowance installs under the lock; a
-// revoked allowance returns -1 (the in-flight create lost the race -> abort).
-// The caller rolls back the kobj on -1 exactly as for a handle_alloc failure.
+// revoked allowance returns -1 (the in-flight create lost the race -> abort),
+// and a full table handle_alloc's -T_E_MFILE, so the two stay apart. The
+// caller rolls back the kobj on either, exactly as for a handle_alloc failure.
 hidx_t allowance_handle_alloc(struct Proc *p, enum kobj_kind kind,
                               rights_t rights, void *obj);
 

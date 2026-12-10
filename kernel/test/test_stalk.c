@@ -5386,6 +5386,42 @@ void test_stalk_landed_identity(void) {
     TEST_ASSERT(refused[2], "the name walks into another attach's secret (same Dev, qid path): refused");
 }
 
+// The open and create cores on a full table answer EMFILE (operator vote M75;
+// SYS_OPEN's core answered -1 and SYS_WALK_CREATE's ENOMEM). A create makes
+// its leaf before the install is refused, as Plan 9's create does. The control,
+// one variable away: with one slot freed, the same open installs.
+static hidx_t g_stalk_full_last;
+void test_stalk_open_full_table_is_emfile(void) {
+    fixmade_reset();
+    struct Proc *p = ocp_proc(NULL);
+    TEST_ASSERT(p != NULL, "proc");
+    int filled = 0;
+    g_stalk_full_last = -1;
+    for (;;) {
+        hidx_t h = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+        if (h < 0) break;
+        g_stalk_full_last = h;
+        filled++;
+    }
+    u64 i0   = handle_table_installs(p);
+    s64 op   = sys_open_finish_for_test(p, "/a", 2, 0, false, 0, false, false, NULL);
+    s64 cr   = sys_open_finish_for_test(p, "/a/full", 7, 1 /*OWRITE*/, true,
+                                        0644, false, false, NULL);
+    u64 i_no = handle_table_installs(p) - i0;
+    int freed = handle_close(p, g_stalk_full_last);
+    s64 again = freed == 0 ? sys_open_finish_for_test(p, "/a", 2, 0, false, 0, false, false, NULL)
+                           : -1;
+    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    ocp_teardown(p);
+
+    TEST_EXPECT_EQ(filled > 0, true, "the fill took every free slot");
+    TEST_EXPECT_EQ(op, -(s64)T_E_MFILE, "an open on a full table answers EMFILE");
+    TEST_EXPECT_EQ(cr, -(s64)T_E_MFILE, "a create on a full table answers EMFILE");
+    TEST_EXPECT_EQ(i_no, (u64)0, "and neither installed anything");
+    TEST_EXPECT_EQ(freed, 0, "control: one slot freed");
+    TEST_EXPECT_EQ(again, (s64)g_stalk_full_last, "control: the open installs there");
+}
+
 // The finish policy the close-by-number sweep moved mkdirat, fchmodat and
 // openat onto (vault dec-2026-10-14-descriptor-slot-reservation): a kept Spoor
 // installs nothing, O_DIRECTORY refuses a non-directory before any install,

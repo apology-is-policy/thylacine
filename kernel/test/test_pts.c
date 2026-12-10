@@ -1164,7 +1164,7 @@ static void pts_test_interaction_front(void) {
     }
     PTI_FRONT_CHECK(last >= 0, "HI1 handle table filled");
     PTI_FRONT_CHECK(sys_pty_register_for_proc(host, PTY_INTERACTION_WATCH,
-        binding, 0, 0) == -T_E_NOMEM, "HI1 WATCH handle allocation failure reported");
+        binding, 0, 0) == -T_E_MFILE, "HI1 WATCH on a full handle table answers EMFILE");
     PTI_FRONT_CHECK(handle_close(host, last) == 0, "HI1 release one handle slot");
     s64 watch_fd = sys_pty_register_for_proc(host, PTY_INTERACTION_WATCH, binding, 0, 0);
     PTI_FRONT_CHECK(watch_fd >= 0, "HI1 failed WATCH releases reservation for retry");

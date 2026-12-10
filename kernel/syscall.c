@@ -353,7 +353,7 @@ static s64 sys_mmio_create_handler(u64 pa, u64 size, u64 rights) {
         // it so the caller's retry (or another driver's create) can
         // succeed.
         kobj_mmio_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -407,7 +407,7 @@ static s64 sys_irq_create_handler(u64 intid, u64 rights) {
     hidx_t h = allowance_handle_alloc(p, KOBJ_IRQ, (rights_t)rights, k);
     if (h < 0) {
         kobj_irq_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -618,7 +618,7 @@ static s64 sys_dma_create_handler(u64 size, u64 rights) {
         // received a handle, so the construction reference must be
         // dropped here.
         kobj_dma_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -658,7 +658,7 @@ static s64 sys_dma_create_weave_handler(u64 size, u64 rights) {
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
     if (h < 0) {
         kobj_dma_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -694,7 +694,7 @@ static s64 sys_dma_create_gpu_bo_handler(u64 size, u64 rights) {
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
     if (h < 0) {
         kobj_dma_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -1184,7 +1184,7 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
         // Roll back the claim so the (bus,dev,fn) slot + BAR PA claims free for
         // a retry / another driver (mirrors the SYS_MMIO_CREATE rollback).
         kobj_pci_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -1391,7 +1391,8 @@ static s64 sys_pci_irq_create_handler(u64 hraw, u64 mode, u64 ordinal) {
     handle_put(&hh);
     if (!irq) return error;
     hidx_t h = allowance_handle_alloc(p, KOBJ_IRQ, RIGHT_READ | RIGHT_WRITE | RIGHT_SIGNAL, irq);
-    if (h < 0) { kobj_irq_unref(irq); return -T_E_NOMEM; }
+    // A revoke that won the race answers ENOMEM, as every failure here did.
+    if (h < 0) { kobj_irq_unref(irq); return h == -T_E_MFILE ? -T_E_MFILE : -T_E_NOMEM; }
     return h;
 }
 
@@ -1470,15 +1471,16 @@ static s64 sys_pci_irq_op(u64 op, u64 hraw, u64 a1, u64 a2) {
 // gating; handle rights are an additional gate, not the primary one.
 
 // Reserve two numbers (lowest first) and create the pipe; nothing is
-// installed. -1 with nothing held on failure.
+// installed. On failure nothing is held: -T_E_MFILE for a full table, -1 when
+// the pipe cannot be made.
 static int sys_pipe_reserve(struct Proc *p, hidx_t *rd_h, hidx_t *wr_h,
                             struct Spoor **rd_out, struct Spoor **wr_out) {
     hidx_t a = handle_reserve(p, 0);
-    if (a < 0)                                       return -1;
+    if (a < 0)                                       return a;
     hidx_t b = handle_reserve(p, 0);
     if (b < 0) {
         handle_unreserve(p, a);
-        return -1;
+        return b;
     }
 
     struct Spoor *rd = NULL;
@@ -1519,14 +1521,15 @@ static void sys_pipe_abandon(struct Proc *p, hidx_t rd_h, hidx_t wr_h,
 }
 
 // The kernel-side body. Returns 0 on success with *out_rd / *out_wr populated;
-// -1 on failure with both Spoors clunked.
+// on failure sys_pipe_reserve's answer, with nothing held.
 VISIBLE_IF_KERNEL_TESTS
 int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr) {
     if (!p || !out_rd || !out_wr)                    return -1;
 
     struct Spoor *rd, *wr;
     hidx_t        fd_rd, fd_wr;
-    if (sys_pipe_reserve(p, &fd_rd, &fd_wr, &rd, &wr) < 0) return -1;
+    int rc = sys_pipe_reserve(p, &fd_rd, &fd_wr, &rd, &wr);
+    if (rc < 0)                                      return rc;
     sys_pipe_install(p, fd_rd, fd_wr, rd, wr, /*cloexec=*/false);
     *out_rd = fd_rd;
     *out_wr = fd_wr;
@@ -1540,7 +1543,8 @@ static s64 sys_pipe_handler(u64 *out_rd, u64 *out_wr) {
     if (!p)                                          return -1;
 
     hidx_t rd, wr;
-    if (sys_pipe_for_proc(p, &rd, &wr) < 0)          return -1;
+    int rc = sys_pipe_for_proc(p, &rd, &wr);
+    if (rc < 0)                                      return rc;
     *out_rd = (u64)rd;
     *out_wr = (u64)wr;
     return 0;
@@ -2890,7 +2894,7 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
         // tears down the session (adapter + transports + client).
         spoor_clunk(root);
         p9_attached_unref(att);
-        return -1;
+        return fd;
     }
     // Drop the construction ref — root's hold + walked privs' future
     // holds are what keep the attached alive going forward.
@@ -3080,7 +3084,7 @@ s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
     if (fd < 0) {
         spoor_clunk(root);
         handle_put(&hh);
-        return -1;
+        return fd;
     }
     // #844: borrow done -- the attach session now owns conn_spoor's SrvConn
     // (its own srvconn_ref); drop the syscall's borrow on conn_spoor.
@@ -3542,10 +3546,7 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     hidx_t fd = handle_alloc(p, KOBJ_SPOOR, r, nc);
     if (fd < 0) {
         spoor_clunk(nc);
-        // #80 seam: POSIX names a full per-process fd table EMFILE (24). It
-        // was not registered when this was written and is now (errno.h); the
-        // switch from ENOMEM is an errno change for a vote, not made here.
-        return -T_E_NOMEM;
+        return fd;
     }
     return (s64)fd;
 }
@@ -3937,7 +3938,7 @@ s64 sys_pty_register_for_proc(struct Proc *p, u64 op, u64 a1, u64 a2, u64 a3) {
         struct Spoor *sp = pts_interaction_watch(p, a1, &err);
         if (!sp) return err;
         hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, sp);
-        if (fd < 0) { spoor_clunk(sp); return -T_E_NOMEM; }
+        if (fd < 0) { spoor_clunk(sp); return fd; }
         return fd;
     }
     case PTY_REG_MINT:
@@ -4315,10 +4316,9 @@ struct sys_open_finish {
     struct Spoor **keep;
 };
 
-// Consumes `sp`. Returns the descriptor, 0 when kept, else the refusal
-// (`full_rc` for a full table: each core keeps its historical answer).
+// Consumes `sp`. Returns the descriptor, 0 when kept, else the refusal.
 static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
-                           const struct sys_open_finish *how, s64 full_rc) {
+                           const struct sys_open_finish *how) {
     if (how && how->dir_required && !(sp->qid.type & QTDIR)) {
         spoor_clunk(sp);
         return -(s64)T_E_NOTDIR;
@@ -4330,7 +4330,7 @@ static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
     hidx_t fd = handle_alloc_cloexec(p, KOBJ_SPOOR, r, sp, how && how->cloexec);
     if (fd < 0) {
         spoor_clunk(sp);
-        return full_rc;
+        return fd;
     }
     return (s64)fd;
 }
@@ -4343,7 +4343,7 @@ static s64 sys_open_kpath_how(struct Proc *p, u64 start_fd_raw,
     s64 rc = sys_resolve_kpath_for_proc(p, start_fd_raw, kpath, klen, omode_raw,
                                         &quarry, &r);
     if (rc < 0) return rc;
-    return sys_open_finish(p, quarry, r, how, -1);
+    return sys_open_finish(p, quarry, r, how);
 }
 
 static s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
@@ -4785,7 +4785,7 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
     // is never used as a create base. Normally-opened -> RIGHT_TRANSFER.
     // width: both callers refused omode bits outside the valid set
     rights_t r = rights_for_omode((u32)omode_raw) | RIGHT_TRANSFER;
-    return sys_open_finish(p, nc, r, how, -T_E_NOMEM);   // #80: a full table
+    return sys_open_finish(p, nc, r, how);
 }
 
 // =============================================================================
@@ -6276,7 +6276,7 @@ static s64 sys_note_open_handler(void) {
         // handle_alloc failed; release the Spoor we just opened. The
         // close runs the dev->close path (devnotes_close → dev_simple_close).
         spoor_clunk(opened);
-        return -1;
+        return fd;
     }
     // LS-5 (P2 default disposition, ARCH 8.8.2): this Proc has declared it
     // consumes its own notes via the fd-read path -- mark it self-managing so
@@ -12418,7 +12418,7 @@ int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h) {
                              conn_spoor);
     if (ch < 0) {
         spoor_clunk(conn_spoor);   // → devsrv_close → srvconn_unref
-        return -1;
+        return (int)ch;
     }
     return (int)ch;
 }
@@ -12918,8 +12918,8 @@ static s64 sys_console_episode_handler(u64 op) {
 // The getty (joey) hands this to /sbin/login as its tty (fd 0/1/2; the Unix
 // login-reads-the-tty model). devcons_read ignores the Spoor and drains the
 // global RX ring, so any opened handle is a valid console reader. Returns the
-// fd or -1;
-// on handle-table failure the Spoor ref taken by attach is released.
+// fd, -T_E_MFILE for a full handle table (the attach's Spoor ref released),
+// or -1.
 VISIBLE_IF_KERNEL_TESTS
 hidx_t sys_console_open_for_proc(struct Proc *p) {
     if (!p)                            return -1;
@@ -12934,7 +12934,7 @@ hidx_t sys_console_open_for_proc(struct Proc *p) {
     hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs);
     if (fd < 0) {
         spoor_clunk(cs);
-        return -1;
+        return fd;
     }
     return fd;
 }

@@ -51,13 +51,20 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-01
+updated: 2026-12-10
 ---
 ## TooManyFilesInSystem (FT-2, 2026-11-30)
 
 `Error::TooManyFilesInSystem` maps errno 23 (`T_E_NFILE`, `ENFILE`) both ways and displays
 "too many files open in system": a 9P session's fid table is full of bound fids (ARCH
 21.12). Musl's `ENFILE` is the same 23, so Pouch programs read it unchanged.
+
+## TooManyOpenFiles (vote M75, 2026-12-10)
+
+`Error::TooManyOpenFiles` maps errno 24 (`T_E_MFILE`, `EMFILE`) both ways and displays
+"too many open files": the Proc's handle table has no free slot, which every
+installing call now answers (it read `Other(24)`, or `Io` where the kernel answered
+-1). Musl's `EMFILE` is the same 24.
 
 ## Dedicated service owner (October 2)
 

@@ -192,6 +192,10 @@ pub enum Error {
     /// the session. Maps `T_E_NFILE` = 23 (POSIX `ENFILE`).
     TooManyFilesInSystem,
 
+    /// The Proc's handle table has no free slot for the handle a call would
+    /// install. Maps `T_E_MFILE` = 24 (POSIX `EMFILE`).
+    TooManyOpenFiles,
+
     /// Target is a directory where a non-directory was required (e.g.
     /// `unlink` of a directory -- use `remove_dir`). POSIX `EISDIR` = 21.
     ///
@@ -280,6 +284,7 @@ impl Error {
             Error::ReadOnlyFilesystem => 30,
             Error::NameTooLong      => 36,
             Error::TooManyFilesInSystem => 23,
+            Error::TooManyOpenFiles => 24,
             Error::Other(e)         => e,
             // Library-only variants have no POSIX errno mapping.
             Error::UnexpectedEof    => 0,
@@ -375,6 +380,7 @@ impl From<i32> for Error {
             30  => Error::ReadOnlyFilesystem,
             36  => Error::NameTooLong,
             23  => Error::TooManyFilesInSystem,
+            24  => Error::TooManyOpenFiles,
             n   => Error::Other(n),
         }
     }
@@ -415,6 +421,7 @@ impl fmt::Display for Error {
             Error::ReadOnlyFilesystem => "read-only file system",
             Error::NameTooLong      => "file name too long",
             Error::TooManyFilesInSystem => "too many files open in system",
+            Error::TooManyOpenFiles => "too many open files",
             Error::Other(_)         => "kernel error",
             Error::UnexpectedEof    => "unexpected end of file",
             Error::WriteZero        => "writer made no progress",

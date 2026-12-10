@@ -733,7 +733,7 @@ void test_sys_pipe_full_table_publishes_nothing(void) {
     proc_free(p);
 
     TEST_EXPECT_EQ(top_closed, 0, "the top slot was freed");
-    TEST_EXPECT_EQ(one, -1, "one free number is not enough for a pipe");
+    TEST_EXPECT_EQ(one, -T_E_MFILE, "one free number is not enough for a pipe: EMFILE");
     TEST_EXPECT_EQ(i_one, (u64)0, "the refused pipe installed nothing");
     TEST_ASSERT(!top_res, "and left no reservation behind");
     TEST_EXPECT_EQ((int)top, PROC_HANDLE_MAX - 1, "the free number is still free");

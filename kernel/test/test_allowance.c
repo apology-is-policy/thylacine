@@ -156,8 +156,28 @@ void test_allowance_handle_alloc_revoked_aborts(void) {
     // re-check) would install here and violate HandlesWithinAllowance.
     proc_revoke_allowance(p);
     hidx_t h2 = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
-    TEST_ASSERT(h2 < 0, "revoked commit aborts (-1) -- the race regression");
+    TEST_EXPECT_EQ(h2, -1, "revoked commit aborts (-1) -- the race regression");
     adrop(p);
+}
+
+// A narrowed allowance's commit on a full table answers the table's EMFILE,
+// never the revoke's -1, and a revoked one on the same full table answers -1
+// (operator vote M75): the two failures stay apart.
+void test_allowance_handle_alloc_full_is_not_revoked(void) {
+    struct Proc *p = amk();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u32 irq[1] = { 40 };
+    TEST_ASSERT(proc_confer_allowance(p, NULL, 0, irq, 1, 0, NULL, 0) == 0, "confer");
+    int filled = 0;
+    while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) filled++;
+    hidx_t full = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    proc_revoke_allowance(p);
+    hidx_t revoked = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    adrop(p);
+    TEST_EXPECT_EQ(filled, PROC_HANDLE_MAX, "the fill took every slot");
+    TEST_EXPECT_EQ(full, -T_E_MFILE, "a full table under a live allowance answers EMFILE");
+    TEST_EXPECT_EQ(revoked, -1, "a revoked allowance answers -1, full table or not");
 }
 
 void test_allowance_clone_inherit(void) {

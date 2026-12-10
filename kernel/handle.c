@@ -831,7 +831,7 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
     table_lock(t);
     hidx_t h = handle_install_locked(t, kind, rights, obj, 0, cloexec);
     spin_unlock(&t->lock);
-    return h;   // -1 if the table is full
+    return h < 0 ? -T_E_MFILE : h;
 }
 
 hidx_t handle_reserve(struct Proc *p, hidx_t from) {
@@ -847,7 +847,7 @@ hidx_t handle_reserve(struct Proc *p, hidx_t from) {
         }
     }
     spin_unlock(&t->lock);
-    return -1;
+    return -T_E_MFILE;
 }
 
 // No other path writes a reserved slot (every scan wants magic 0, every
@@ -1349,6 +1349,7 @@ static int handle_dup_common(struct Proc *p, hidx_t h, rights_t new_rights,
 hidx_t handle_dup(struct Proc *p, hidx_t h, rights_t new_rights) {
     int r = handle_dup_common(p, h, new_rights, /*inherit_rights=*/false,
                               /*min_idx=*/0, /*cloexec=*/false, /*into=*/-1);
+    if (r == -T_E_MFILE) return -T_E_MFILE;
     return r < 0 ? -1 : (hidx_t)r;
 }
 

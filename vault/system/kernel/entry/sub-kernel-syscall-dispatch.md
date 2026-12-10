@@ -23,8 +23,20 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-11-30
+updated: 2026-12-10
 ---
+## Every installing call answers EMFILE for a full table (2026-12-10, operator vote M75)
+
+A call that would install a handle into a Proc whose table has no free slot
+answers -T_E_MFILE, the installer's own answer passed up ([[sub-kernel-handle]]):
+SYS_OPEN's core and SYS_WALK_CREATE's (through `sys_open_finish`, which lost its
+per-core `full_rc`), SYS_WALK_OPEN, the pty watch, SYS_PIPE, SYS_HANDLE_DUP, the
+9P attaches, the srv accept, the console and note opens, and the hardware
+creates through `allowance_handle_alloc`. They answered the flat -1, or ENOMEM
+(the #80 seam's comment at the walk-open is gone). A revoked allowance keeps
+each hardware create's own refusal. The spawn thunks install into a fresh
+child's table, which cannot be full, and exit on a miss.
+
 ## SYS_WALK_OPEN's crossings answer the Dev's reason (FT-2, 2026-11-30)
 
 `sys_walk_open_handler` crosses a mount at its source and at the Spoor it reaches with

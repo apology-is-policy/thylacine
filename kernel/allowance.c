@@ -95,7 +95,7 @@ hidx_t allowance_handle_alloc(struct Proc *p, enum kobj_kind kind,
     spin_lock(&al->lock);
     if (__atomic_load_n(&al->revoked, __ATOMIC_ACQUIRE)) {
         spin_unlock(&al->lock);
-        return -1;                                        // revoke won the race -> abort
+        return -1;   // revoke won the race: never -T_E_MFILE, which is a full table
     }
     hidx_t h = handle_alloc(p, kind, rights, obj);
     spin_unlock(&al->lock);
