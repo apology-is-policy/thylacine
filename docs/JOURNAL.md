@@ -1303,7 +1303,43 @@ an EBR pin for long. All 6 instrumented runs red; 11 of 11 sabotaged runs in
 all. The rollback test forces its advances inside the park and needs none of
 this.
 
-Review round 1 on db2 is running (read-only, Opus 5.5 xhigh, same family: briefed to re-derive).
+**Round 1 on db2: 0/0/0/9, and its one test fix broke CI on macOS.** The
+reviewer (Opus 5.5 xhigh, same family) found the source sound and nine P3s:
+stale comments that still had a live send's collect meeting a destroy or a
+create's unwind (only a rollback's swap can meet a tree-less snapshot's
+walk now -- a destroy refuses a dataset with a snapshot); a dataset check in
+send.c whose premise and tests had gone (kept, its window restated, a new
+hook stage AFTER_COLLECT and a test that deletes the snapshot and destroys
+the dataset there: STM_ENOENT); six hold tests that overwrote while the
+snapshot was still present, so the overwrite only moved the block to a
+dead list (they now drop the snapshot first); converted tests no sabotage
+reached (d7 no lock check, d8 no dataset check); a witness gap from (cu)
+for a walk that resolves its engine before its pin (OPEN-BUGS (du)); and
+an unwind control keyed on engine addresses (F9). All fixed in WIP 5; Pi
+green, 17 sabotage legs red.
+
+CI ci/db2-1 then timed test_fs_destroy out at 60 s on macOS / clang / off
+(2.63 s at f51cb0ce; macOS asan 18 s, Linux 3-5 s). The suite had stalled
+in the unwind test, and the Pi counts had already said why: WIP 5's F9 fix
+counted a retire only after the walk's first record marked it parked, and
+went from 3 parks / 3 retired to 7 / 3. A retire between the walk's engine
+resolve and its first record is a retire under the walk all the same; each
+one dropped cost a 500 ms park, and macOS's scheduling lands there often
+enough to run all 60 iterations. WIP 6 counts every retire again and meets
+the address-reuse concern by clearing a retire at its engine's free (a
+recycled address can only follow the free). Pi 8/8 clean at 1.8 s, 8/8 red
+under the unpinned-scan sabotage; ci/db2-2 (run 48531974553) 28/31, TSan
+reds only the T1.1 pair, test_fs_destroy on macOS off 4.50 s. My Pi green
+on WIP 5 had not shown it: the Pi's timing rarely hits that window, and I
+read its changed counts (7 parks for 3 retires) as noise instead of a
+regression in the control.
+
+**db2 landed: Stratum main e5005f6a** (squash of WIPs 1-6 on f51cb0ce,
+GitHub verified, Codeberg behind at 7dd103dd). OPEN-BUGS (db) db2 CLOSED;
+(db) stays open for db3, has_cold at login, whose design is drafted in the
+db memory (drop s->lock and the extent lock; walk in pinned slices; the
+engine's bptr checksum already turns a reused node into STM_ECORRUPT, so a
+slice re-resolves and goes again).
 
 ### 2026-12-10 02:43Z onward: db1 verified on the Pi, the specs and CI; votes 200-201; db2 built
 
