@@ -24,7 +24,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-08
+updated: 2026-12-10
 ---
 ## A walk that finds the fid table full (FT-2, 2026-11-30; ARCH 21.12)
 
@@ -84,8 +84,9 @@ on the session; the filler opens to the limit and must read errno 23, closes 8 a
 at once with errno 0, so only its own walk can have read the owed replies; after both exit
 the session recovers. The model is
 [[spec-fid-table]] (`specs/fid_table.tla`, three buggy cfgs). Caveats: the bound fids
-include those the kernel holds (up to 64 parked directory fids, and fids queued to the
-closer), so `ENFILE` can answer while the kernel could release some; a sender stopped
+include those the kernel holds (up to 64 parked directory fids, fids queued to the
+closer, and the Spoors of the up to 128 images the image cache keeps, idle ones
+included), so `ENFILE` can answer while the kernel could release some; a sender stopped
 forever holds its slot, and the waiter waits for it, killably; the table is shared by
 every Proc on the session until FT-3 (vote M51).
 

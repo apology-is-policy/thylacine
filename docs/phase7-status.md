@@ -3438,3 +3438,125 @@ Audit: round P2 of the promotion, Opus 5.5 xhigh (same family), on 839ed5ba1 and
 Tests: unchanged in number (storage only). Leases: none yet on these commits (839ed5ba1's UBSan link fails by design; bisects should skip it).
 
 **Did not run (yet):** the kernel suite on either image, the Mac scenarios, and vote M41's full gates (SMP matrix, specs, the fleet). They run after the next merge of main (corona/mmio-isv), which reworks the same device-access code as aux's 6f8ab5387.
+
+## mac-line-probe says each line in one write -- 2026-11-24
+
+Branch aux-3-mac-trust. M41's fleet pass 2 (hcon, b7e7bcd40) caught ut's prompt zone mark between the parts of a probe line (`mac-line-probe: \x1b]1936;v1;mark;k=prog;text=ut\x1b\\hold: connected`), so ls-mac-line's leg 4 passed only on attempt 2: `say()` wrote prefix, text and newline in three `write_all` calls, and `cons_output_write` keeps only one write whole against another program's. 7130da3fe builds the line in one buffer; 85fa2daf3 and the close state in sub-mac-line which writers can still land inside a line (after a short write; producers without the writer role; direct UART prints).
+
+Audit: Opus 5.5 xhigh (same family) on 7130da3fe + 85fa2daf3: 0/0/0/4, clean, closed in 0b7c5b7a9. F4 (no deterministic guard) fixed: the line's shape moves to the crate's pure half (`src/lib.rs`, `say_to` over a `Sink`; the bin behind the default `probe` feature) with two host tests that record every write call. F1 (the dossier's 512-byte bound pinned to the wrong writers) fixed in the dossier and the comment. F2 (the census missed the same three-part line at 262 `t_putstr` sites) and F3 (libthyla-rs's blanket `impl Write for &mut W` forwards only write and flush) enqueued, OPEN-BUGS 2026-11-24T03:06Z item 5; the direct UART print under the 9P client's spinlock (`9p_client.c:633-640`), item 6. The trigger row "The line to the Mac" names `usr/mac-line-probe/src/{lib,main}.rs`.
+
+Tests: the two host tests, run by `tools/test-rust.sh`'s `cargo test --lib --no-default-features`, red against the three-call body and green against this one. Leases: on 0b7c5b7a9 the M41 fleet's ci pass (81/0, no retry), sess (its own 8, all first time; votes M45, M45a) and inst (its own 28: 21 PASS, 7 SKIP, 0 FAIL, one retry, the next section).
+
+**Did not run (yet):** both, bare and hcon on this tip (held by the hunts below). Vote M49 runs the whole fleet once on the final tip, 7b86b8b14, with nothing carried over.
+
+## ls-halcyon-session-instrument reads the welcome's pane count once it settles (vote M48) -- 2026-11-24
+
+Branch aux-3-mac-trust. The M41 inst pass on 0b7c5b7a9 passed this scenario only on a retry: it took the welcome's pane count from the footer's first paint of two or more panes, which halcyond can paint midway through `halcyon layout restore default` (attempt 1: `pane count 3 (leaves [1, 3, 4, 6])`, the settled 2 only after the scenario had moved on; OPEN-BUGS 2026-11-24T13:26Z). 468b3de93 reads the count after the prompt-geometry leg, once the tour's header is a strip and the footer's last paint equals halcyond's last `pane count` line; both reads anchor on the text after the number. sub-substrate-interactive gains authoring rule 10.
+
+Audit: Opus 5.5 xhigh (same family) on 468b3de93: 0/0/2/5, closed in b285b8f30. F1 (`header_of` parsed a chrome line a read had ended inside) and F2 (the prompt leg used a header the settle loop never checked) fixed; F3 (an `EXTINCTION:` token split across reads) fixed; F4, F5 wording. Tracked in OPEN-BUGS 2026-11-24T13:26Z: F6 (rule 10 not swept over the fleet's other `running false panes 2` waiters; the post-ff guard chunk, votes M44, M45, M45a) and F7 (no oracle independent of halcyond).
+
+Tests: no lease. The scenario's legs, sliced verbatim from both files, replayed against each attempt's real serial through a pty: the old form red on attempt 1, the new green on both at N=2; the split-line and swapped-header replays red on 468b3de93 and green on b285b8f30; three controls red, each with its own message. `tools/check-expect-forms.py` passes; vault-lint 0 fails.
+
+**Did not run (yet):** inst on this tip (M48's re-run); it runs in vote M49's fleet on 7b86b8b14.
+
+## rm -r, cp -a and mv list a directory by name, not as "." -- 2026-11-25
+
+Branch aux-3-mac-trust. `rmtree.rs` and `copy.rs` (e3c77ce08, M15; not on main) read a directory's names through a reading open of "." on the directory's own handle, and the resolver asks search permission of the tip for "." (`stalk.c` 1357-1365), so an empty directory its owner had made 0600 could be neither removed nor copied. POSIX asks only the read bit to list it. The M41 extras found it: ls-libs passed only on attempt 3/3 because fontconfig's 0600 lock directory survived its owner's `rm -rf` (probe p-fclock1, OPEN-BUGS 2026-11-24T23:08Z). 6b236e352 opens the listing by name from the parent's handle (copy: from its directory's handle, or the top by path) and checks its identity against the navigation handle before it reads a name. Every child open and unlink stays relative to the navigation handle.
+
+Audit: Opus 5.5 xhigh (same family) on 6b236e352: 0/0/0/5, clean, closed in 89625dd99. F3 (an empty 0300 directory still not removable) fixed: when the listing open is refused EACCES, rm tries the unlink first, as Plan 9's rm removes before it lists. F2 (the listing open runs before its identity check, at copy's top and under rm's trailing-slash follow) accepted and stated in both headers and in sub-coreutils-lib. F1, F4 and F5 fixed (a header, the leg's hygiene, the nested and 0300 cases).
+
+Tests: `tools/interactive/ls-3b.exp` leg (p) covers an empty 0600 top, an empty 0600 child of a 0700 parent and an empty 0300 directory, with cp -a, stat, rm -r, stat. Run both ways on the device in ft2-bw1: red under the old listing, green on 121aae9c6. The identity check is race-only and has no runtime witness (coreutils is no_std on the device target).
+
+**Did not run (yet):** the fleet on this code; it runs in vote M49's fleet on 7b86b8b14.
+
+## The 9P fid table: a full-table walk waits and reads; a table of bound fids answers ENFILE (votes M49-M52) -- 2026-11-30
+
+Branch aux-3-mac-trust. One unprivileged process opening about 1018 files filled the root 9P session's fid table (`P9_SESSION_MAX_FIDS` 1024). After it exited, every open and mkdir in the system failed EIO until reboot, on the aux tip and on main dd7bdb386 alike (probes p-fclock2, p-fid3b, p-fid4; OPEN-BUGS 2026-11-24T23:24Z to 11-25T00:08Z). Each close keeps its slot reserved until its Rclunk is read, only a thread waiting for its own reply reads, and a walk on a full table was refused before send without reading. The chunk landed in stages:
+- FT-0, ff65ca3a1: ARCH 21.12 (decision `dec-2026-11-25-fid-table`), `docs/ERRORS.md` T_E_NFILE 23 (vote M52), FID-LIFECYCLE section 9.
+- FT-1, ca3c39cb6: `specs/fid_table.tla` beside tag_pool.tla, with WalkProgress. Placing it there is a stated deviation from M50's "extend 9p_client.tla".
+- FT-2, 121aae9c6: `p9_session_slot_room`, and `client_await_slot_locked` in `p9_client_walk` and `p9_client_walkgetattr`. While a slot is owed, the walk is killable, parks for a stop holding nothing, and reads replies or parks behind the reader. It answers ENFILE when every slot is bound; a Loom walk answers EAGAIN or ENFILE.
+- Round-1 fixes, 681d0f497: staged reservations. A slot whose frame is not yet on the wire parks the waiter, and a sender pushes before a pending stop parks it. ENFILE now crosses mount points.
+- 7f1431f48: the client host fixture slices the push hook.
+- Round-2 fixes, 15e1fa92d. Tests, d6fb69cdd and 1b2061e98.
+- The close and the dossier pass, 7b86b8b14.
+
+M51's shared table (growth to 4096, a per-Proc charge) is FT-3, its own design first.
+
+Audit: two rounds, Opus 5.5 xhigh (same family), read-only; the close counts both, 0/0/2/9 (`memory/audit_ft_fidtable_closed_list.md`).
+- Round 1 on 121aae9c6: 0/0/2/6. F1 the staged slot. F2 ENFILE read as EIO at crossings. F3 the Loom READY gate, with no failing test (unreachable today). F4 kernel-held fids, stated in ARCH 21.12 and ERRORS.md; their reclaim goes to FT-3. F5 the model reworked. F6-F8 fixed.
+- Round 2 on 7f1431f48: 0/0/0/3, clean. The push's wake and the push-before-stop order are tested. The witness's holder now waits in waitpid, so nothing else drains the session. WF(KClose) is dropped.
+- F8's EMFILE note, verified: OPEN-BUGS 2026-11-30T06:37Z (a bug and a vote).
+
+Tests: 2637 by the kernel's own tally (eleven new: `9p_client.full_fid_walk_reads_owed_clunks`, `_table_is_enfile`, `_async_walk_refusals`, `_walkgetattr_reads_owed_clunk`, `_staged_slot_parks`, `_push_wakes_staged_walk`, `_push_precedes_stop`, `_slot_wait_stop_parks`, `_slot_wait_session_death`, `_slot_wait_caller_death`; `stalk.cross_mount_reason`), and the device witness `tools/interactive/ls-fid-table.exp` (`usr/pouch-hello/pouch-hello-fdfull.c`). Model (`specs/check-fid-table.sh`): clean 1002 states; refuse_at_once 957, wait_no_read 957 and pump_staged 1137, each violating WalkProgress.
+
+Leases on the Mac, each both ways:
+- ft2-bw1 (121aae9c6): the as-built code red on the 3 kernel tests, on ls-fid-table (errno 5) and on ls-3b leg (p); the tip 2629/2629.
+- ft2-bw3 (7f1431f48): the round-1 mutants 2628/2632, failing exactly their 4 tests; the tip 2632/2632.
+- ft2-bw4 (15e1fa92d): the tip 2634/2634. MW failed one test more than predicted, which led to 1b2061e98.
+- ft2-bw5 (1b2061e98): MS, MD, MK and MO each failed only its own test, at 2636/2637; the tip 2637/2637.
+
+Vote M49's fleet on 7b86b8b14:
+- The SMP matrix: default-smp1/4/8 and ubsan-smp4/8 each 10/10 PASS, 0 corruption, 0 non-PASS boots, in 241 min.
+- Host checkers: 53/53.
+- Specs: 113/113, over two Mac passes and two on kora. TLC moved off the Mac under the operator's thermal rule.
+
+- Image passes (12-01): ci 82 PASS and four findings (OPEN-BUGS 2026-12-01T07:28Z): ls-mac-folders failed leg 9 three times of three, and ls-gpu-dead, ls-mac-line and ls-session-account each passed only on a retry. sess its own 8 at the first attempt (judge file, votes M45 and M45a); inst 21 PASS and 7 SKIP; both 1/1; bare 1/1; hcon 4/4 (vote M44); the seven extras families all PASS, ls-libs at the first try.
+- The union (resid/live-m49-union2.out): 134 passed on some image and 7 not run by ruling (M47); NOT GREEN for the ci four alone, ls-mac-folders passing nowhere. Vote M54 answered them: one fix batch, one audit, the device both ways, then one fleet on the final tip (the next entry).
+
+**Did not run (yet):** nothing of the fleet on this tip: it ran whole, and its four ci findings are the next sections' work, where the fleet on their final tip is recorded. In the same docs commit ARCH 21.12, sub-kernel-ninep-client and the ERRORS.md T_E_NFILE row name the image cache's up to 128 Spoors as kernel-held fids (vote M60; OPEN-BUGS 2026-11-30T10:17Z). Still open: FT-3 (vote M51), with fid-number reuse folded in (OPEN-BUGS 2026-11-30T10:17Z), and the per-Proc handle table's mixed errnos (OPEN-BUGS 2026-11-30T06:37Z).
+
+## The Mac line's relay reads a hung-up connection to its end; the fleet's harness fixes (votes M54, M55) -- 2026-12-01
+
+Branch aux-3-mac-trust, cf3b80ee1. The M49 fleet on 7b86b8b14 was green but for four ci findings (OPEN-BUGS 2026-12-01T07:28Z). [C]: virtio-serial's poll loop hung a connection up on POLLHUP|POLLERR before reading it, so a nowait Tclunk that landed with the session's teardown was dropped and the Mac app never committed the snarf write. The relay now reads an ended connection to its end (only a read of 0 hangs it up), keeps an ended connection out of the poll set while the line is full, and a failed write hangs nothing up; the driver says when the app has taken no frame for 1 s of a full line. Vote M55: the Mac app and tools/mac-app-fake.py treat a channel's end as a clunk of every fid, lowest first, with each clunk's effects (lib9p's destroyfid). [B] ls-gpu-dead and [D] ls-session-account: every multi-marker wait is one regex alternation (expect's first-listed arm ate the other marker). [A] ls-mac-folders leg 9 checks vote M21's property, not a walk count that 6b236e352 changed.
+
+Audit: R12, Opus 5.5 xhigh (same family) on cf3b80ee1: 0/0/0/6, plus one unverified hazard that proved real (the next section). F1-F6 closed in dfd09b5ef.
+
+Tests: virtio-serial host tests 26 (two red with step reverted to hang up at once); macrunner/app interop 36 (the hangup test red with Session::hangup emptied); [B]/[D]'s waits against a scripted guest, red on 7b86b8b14 with the fleet's exact signatures; leg 9 against the app's real records. ls-mac-line leg 4 (SIGSTOP, twelve 24 KiB writes in flight, then the snarf close) is the device witness.
+
+**Device, both ways:** macbw3 on 75c53b73c and macbw4 on e75c632fd, the fleet's tip (2026-12-08): the tip green in all three runs of each, each mutant red where named, at the same leg both times. **Fleet:** the M49 fleet on e75c632fd was green (2026-12-09): the SMP gate 50 of 50 boots, the six image passes each on its own set, the seven extras families 18/18, and the union 135 scenarios passed and 7 not run by ruling (vote M47), none failed or retried. Vote M72 carried it to 80892ebdf, whose one change is a host fixture's struct mirror; the host checkers (53 run, 0 not passing) and the specs (113 items over two Mac leases, every one run, none failed) ran there. Its ci pass ran [A]-[D]'s four scenarios, each a PASS at the first attempt.
+
+## virtio-serial resets the device for QEMU's kept transmit buffer (votes M56, M57) -- 2026-12-01
+
+Branch aux-3-mac-trust, dfd09b5ef. QEMU 11.1.3 detaches the transmit element a throttled port holds when the Mac app leaves a full line (virtio_serial_close -> discard_throttle_data -> virtqueue_detach_element) and never returns it, so each such departure stranded one of the driver's 16 transmit slots, and after 16 the line stayed full for good (OPEN-BUGS 2026-12-01T15:31Z). Vote M56: when a transmit buffer is still out once the used ring is read at PORT_OPEN 0, the driver resets the device and starts it again (libthyla-rs PciIrq::reset_virtio_device; virtio-serial Device::start / Device::reset); a departure with every buffer back resets nothing. Vote M57: no upstream report; the behaviour is in sub-mac-line. R12's P3s: the stall watch cleared at every drop of the line, the per-connection dispatch moved into the testable Relay, the hangup's count line, READ_CHUNK one whole frame.
+
+Audit: R13, Opus 5.5 xhigh (same family) on dfd09b5ef: 0/0/1/4; the reset re-derived against QEMU and found sound. Closed in c1e550c6c (next section).
+
+Tests: virtio-serial host tests 30, macrunner/app interop 37, each red under its own mutant; ls-mac-line leg 7 (the app killed on a full line 17 times) against a scripted guest: a driver that never resets fails at round 16's HELLO.
+
+**Device, both ways:** leg 7 in macbw3 (75c53b73c) and macbw4 (e75c632fd, the fleet's tip): no reset red at round 16's HELLO; vectors not re-chosen red at round 2 on the no-interrupt line; the tip's 17 kills each reset the device and every round filled the line.
+
+## The Mac line's cut-frame rule, a Tversion's clunks and hung-up peers drained (votes M58, M59, M62-M64) -- 2026-12-01
+
+Branch aux-3-mac-trust, c1e550c6c (R13 close), 204672d96, 4216c2760, deb8c4af6 (R14 close). R13-F1: a reset with an app already back hands the new app the first bytes of a frame; before the driver's HELLO, the app and the fake end a line whose unfinished frame gets no byte for 5 s. R14-F1 widened it: any byte followed by 5 s of silence before the HELLO ends the line, since a 19-byte remainder is completed by the 19-byte HELLO. R13: the driver goes dead after a failed reset, says "on the line" at the HELLO, counts interrupt deliveries across a reset, and takes QEMU's replayed PORT_OPEN 1 as the same connection. Vote M59: a Tversion clunks every fid with its effects. Vote M58: halcyond's placesrv and paneplace and netd read a hung-up peer's connection to its end, like lib9p; vote M62 keeps paneplace's per-request peer check (a dead peer's backlog goes with the connection), vote M63 cancels netd's held listen opens at a hang-up. Vote M64: the cut past the HELLO (a kernel reset at driver death, a machine reset) is owed with the guest's reboot (OPEN-BUGS 2026-12-01T21:39Z).
+
+Audit: R14, Opus 5.5 xhigh (same family) on c1e550c6c..4216c2760: 0/0/2/3, clean, closed in deb8c4af6 (F4: the fake's `except socket.timeout` for macOS's Python 3.9.6).
+
+Tests: macrunner/app 117 (42 interop; the HELLO-completes-a-cut test red with the old condition, its control green both ways); the fake over a socket pair, 5 cases on Python 3.9.6 and 3.15.2; halcyond host tests 586 (two servicewire tests red with the old close-on-failed-write rule); virtio-serial host tests 32. netd has no host tests (raw syscalls); the fleet's net scenarios run it.
+
+**Fleet:** on e75c632fd (carried to 80892ebdf, vote M72) the halcyond and netd scenarios passed at the first attempt on their own images: every halcyon scenario that vote M47 does not rule out (the union: none failed or retried), and netd's haul-hangup, haul-unreachable, go5 and rust-std-hello in the ci pass and haul-npxf against a real npxf server in the cilibs family.
+
+## ls-mac-folders leg 10e judges where the walks to locked fall -- 2026-12-02
+
+Branch aux-3-mac-trust, a718607c5. The device run macbw2 (deb8c4af6) failed leg 10e on a count of walks to work/locked: 6b236e352 changed copy.rs as well as rmtree.rs, one walk more. The leg now checks vote M21's property (at least one walk to locked, none after the first entry's walk, the entries walked from locked's handle). Both ways, the leg's own Tcl against the app's real record and two shapes of it: old check FAIL on the real record, new check PASS; a by-path copy FAIL under both.
+
+**Device:** ls-mac-folders 10/10 in macbw3 (75c53b73c) and macbw4 (e75c632fd, the fleet's tip), leg 10e's walk checks and everything after them included; rm re-walking by path red at leg 9.
+
+## A back-pressured 9P sender wakes on ring room; room lists (votes M65, M66) -- 2026-12-02
+
+Branch aux-3-mac-trust, 0ff77b1e6, d6ef5e6c8 (R15 close), 7dc2b29d0 (R16 close, with M67). The device run macbw2 found ls-mac-line's legs 4 and 7 never filling the line; an instrumented debug run (macdbg1, never committed) showed the guest's 9P client had stopped sending over an empty c2s ring (OPEN-BUGS 2026-12-02T07:37Z). #349's send flow control waited for a reply alone, on the false premise that a live server always answers its queued requests; a server may read requests and hold their replies. Vote M65: the transport's send_ready op (srvconn_client_send_ready; pipe_frame_fits) lets a parked sender wake on room, and the self-pump waits for a reply or room. Vote M66: the room hook moves to a room list on the SrvConn and on each pipe ring, walked only by what frees room or fails the next write at once (devsrv's three server reads of c2s and the teardown; a pipe read that drains, a close, the hang-up). struct p9_client gains send_parks; pipe_ring's header grows 96 -> 152 bytes.
+
+Audit: R15, Opus 5.5 xhigh (same family) on 0ff77b1e6: 0/0/2/3, every finding disposed of in d6ef5e6c8 (P2-1 the observe witnesses via a KERNEL_TESTS hook with c->lock dropped; P2-2 the pipe backend's witnesses; P3-2 became vote M66). Dirty close (a wait/wake change). R16, Opus 5.5 xhigh on d6ef5e6c8: 0/0/0/4, clean; P3-1..P3-3 closed in 7dc2b29d0, P3-4 (a peek past the first frame) tracked.
+
+Tests: suite 2639 -> 2648. Kernel both ways in a VM: m65bw1 green 2639/2639, both new tests red with kernel/9p_client.c reverted; m66bw2 green 2648/2648, 13 mutants in 7 pairs each red at a verdict (29 expected reds). R16 close: spoor_transport.backpressured_self_pump_ends_at_a_death, poll.pipe_room_walk_under_a_client_lock_is_owed, the srvconn close test's room list.
+
+**Device witness:** macbw3 (75c53b73c) and macbw4 (e75c632fd, the fleet's tip): legs 4 and 7 filled the line every round (18 times per run, with the fake and with the clean app). **Fleet:** the M49 fleet on e75c632fd was green (2026-12-09): the SMP gate 50 of 50 boots, the six image passes each on its own set, the seven extras families 18/18, and the union 135 scenarios passed and 7 not run by ruling (vote M47), none failed or retried. Vote M72 carried it to 80892ebdf, whose one change is a host fixture's struct mirror; the host checkers (53 run, 0 not passing) and the specs (113 items over two Mac leases, every one run, none failed) ran there. Its host checkers found test-srvconn-admission not compiling since d6ef5e6c8 (its struct SrvConn mirror lacked room_list and room_owed); fixed in 80892ebdf and run both ways.
+
+## The /srv attach takes the conn; one kernel client per conn; the handshake's wait for room ends at its deadline; a reply to an unsent op fails closed (votes M67-M70, R19) -- 2026-12-07..08
+
+Branch aux-3-mac-trust, 7dc2b29d0 (M67, with the R16 close), 538a8fd97 (R17 close: M68, M69), bd8736ae9 (R18 close: M70), 138d9baca (R19 close: the demux). devsrv refused EL0 I/O on a kernel-attached client endpoint at entry only, so an op already past the check could put bytes into the kernel session's stream or take its replies after SYS_ATTACH_9P_SRV (OPEN-BUGS 2026-12-02, then UNVERIFIED). Vote M67: the take sets kernel_attached under both ring locks and wakes the parked EL0 parties, and every EL0 ring touch re-reads the flag under its lock; no new errno. chan_role_acquire answers its own codes (tsleep's TIMEDOUT is 0 and read as the role held). Vote M68: a second attach on a taken conn is refused (a test-and-set; the bare -1, the first mount untouched). Vote M69: a stopped EL0 role holder bounds the handshake at its 5 s deadline, documented. Vote M70: the transport names its deadline, and while the session is not OPEN the 9P client's room wait ends there, so a server that answers Tversion before reading c2s and then goes quiet cannot hang the attach; an OPEN session takes none (#841). R19 found that an early Rattach could make the session OPEN under that wait: the demux now fails closed on a reply to a sync op whose frame is off the wire (`struct p9_rpc::pushed`), which keeps the gate exact.
+
+Audit: R17, Opus 5.5 xhigh (same family) on 7dc2b29d0: 0/0/1/3, closed in 538a8fd97. R18 on 538a8fd97: 0/0/0/3, clean at P2+; closed in bd8736ae9. R19 on bd8736ae9: 0/0/0/3, closed in 138d9baca. R20 on 138d9baca: 0/0/0/2, closed in cd9079e51 (the tag records its frame on the wire). R21 on cd9079e51: 0/0/0/2, clean at P2+; closed in 0a8c5b262 (one mark per push, the private handshake's too). R22 on 0a8c5b262: 0/0/0/1, clean at P2+; closed in a4e2a60b4 (each stray refusal has its witness; reserved tags stop below NOTAG). R23 on a4e2a60b4: 0/0/0/3, clean at P2+; closed in 75c53b73c (each new witness pins its premise and its bound; the FT-2 witness fails instead of parking). R24 on 75c53b73c: 0/0/0/2, clean at P2+; both its P3s (the full-table walks' waits bounded only under a lost owed mark; a stale dossier name) closed in e75c632fd, which also moved three test buffers to the heap so the UBSan image links again. R25 on that batch before its run: 0/0/1/3, all fixed in it (the runner's release now sweeps the walker, with its witness). R26 on the fixed batch: 0/0/0/2, clean at P2+ (its P3-1 mechanism and O-2 tracked for after the land). e75c632fd is byte-identical to the audited diff.
+
+Tests: suite 2648 -> 2665. devsrv.kernel_attach_* (7), srvconn.role_timeout_keeps_the_holders_role, 9p_srvconn_transport.second_attach_refused, 9p_srvconn_transport.handshake_room_wait_ends_at_the_deadline, 9p_srvconn_transport.backpressured_open_session_takes_no_deadline, 9p_srvconn_transport.handshake_early_rattach_fails_the_attach, 9p_srvconn_transport.backpressured_guessed_reply_kills_the_session, 9p_client.guessed_reply_to_an_unsent_clunk_kills, 9p_client.note_guessed_reply_to_an_unsent_flush_kills. Kernel both ways in a VM: m67bw1 + m67bw2 green 2656/2656 and 15 mutants exact; m68bw1 green 2659/2659 and 4 mutants exact; m70bw1 green 2661/2661 and 6 mutants exact; m71bw1 green 2663/2663 and 2 mutants exact; m72bw1 + m72bw2 green 2665/2665, 2 mutants exact and 2 open-set mutants each red at 6 real tests.
+
+**Device, both ways:** macbw3 on 75c53b73c and macbw4 on e75c632fd, the fleet's tip (2026-12-08): the tip green in all three runs of each, each mutant red where named, at the same leg both times. **Fleet:** the M49 fleet on e75c632fd was green (2026-12-09): the SMP gate 50 of 50 boots, the six image passes each on its own set, the seven extras families 18/18, and the union 135 scenarios passed and 7 not run by ruling (vote M47), none failed or retried. Vote M72 carried it to 80892ebdf, whose one change is a host fixture's struct mirror; the host checkers (53 run, 0 not passing) and the specs (113 items over two Mac leases, every one run, none failed) ran there. srv-connect-gate passed at the first attempt, and the SMP gate's last UBSan boot ran the suite 2667/2667.
