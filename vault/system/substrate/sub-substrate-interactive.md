@@ -61,7 +61,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-11-24
+updated: 2026-12-10
 ---
 ## Purpose
 
@@ -258,6 +258,17 @@ unrun they rot — "the exit-record check exists precisely because
 `stdout-broken` was read as a diagnosis for three sessions of #78." It
 hard-fails; a broken relay would otherwise surface as a mysterious guest
 failure in every scenario.
+
+**A measurement that died is no reading, never 0 bytes.** The capacity arm's
+writer reports its count on stdout; the arm takes a count only from a writer
+that exited 0 and printed an integer. Anything else prints `[4] sndbuf N: NO
+READING -- the measurement exited rc=..., stdout ..., stderr '<its last line>'`,
+the leg reads `no reading`, and the verdict is `console capacity NOT MEASURED
+(the reason is above)` -- still a failure on macOS, where the arm is the check.
+Reading the empty output of a writer that crashed as `0 bytes absorbed` blamed
+the buffer for the crash: that is how a fleet preflight (2026-12-09) reported
+`IS BROKEN` with nothing to say why. A writer dying after accept with
+`OSError: [Errno 55] No buffer space available` now names itself.
 
 **The listener's path appears only once it listens.** Waiters poll for the
 path and connect the moment it exists — `lib.exp` before it starts the relay,

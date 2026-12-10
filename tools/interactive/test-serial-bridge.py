@@ -225,7 +225,7 @@ def measure_capacity(sndbuf: int) -> int:
     proc = subprocess.Popen(
         [sys.executable, LISTEN, "--sock", path, "--sndbuf", str(sndbuf),
          "--", sys.executable, "-c", _WRITER_PROG],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         for _ in range(100):
             if os.path.exists(path):
@@ -240,10 +240,19 @@ def measure_capacity(sndbuf: int) -> int:
         peer.connect(path)
         try:
             # Deliberately never read: that is the condition being measured.
-            out, _ = proc.communicate(timeout=30)
+            out, err = proc.communicate(timeout=30)
         finally:
             peer.close()
-        return int(out.strip() or 0)
+        text = out.decode(errors="replace").strip()
+        if proc.returncode == 0 and text.isdigit():
+            return int(text)
+        # A writer that died before its count measured nothing; reading its
+        # empty output as 0 bytes would blame the buffer for the crash.
+        why = err.decode(errors="replace").strip().splitlines()
+        print(f"[4] sndbuf {sndbuf}: NO READING -- the measurement exited "
+              f"rc={proc.returncode}, stdout {text[:40]!r}, "
+              f"stderr {why[-1] if why else 'empty'!r}")
+        return -1
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -345,8 +354,9 @@ def main():
     # whole value of the fix, asserted rather than assumed.
     cap_wide = measure_capacity(8 << 20)
     cap_narrow = measure_capacity(8192)
-    print(f"[4] listener sndbuf 8 MiB -> {cap_wide} bytes absorbed")
-    print(f"[4] listener sndbuf 8 KiB -> {cap_narrow} bytes absorbed (control)")
+    for label, cap in (("8 MiB", cap_wide), ("8 KiB", cap_narrow)):
+        got = f"{cap} bytes absorbed" if cap >= 0 else "no reading"
+        print(f"[4] listener sndbuf {label} -> {got}" + (" (control)" if label == "8 KiB" else ""))
     # serial-listen.py's mechanism (widen the LISTENER's SO_SNDBUF, inherited by
     # QEMU's write socket) governs capacity on BSD/macOS. On Linux, AF_UNIX flow
     # control is governed by the RECEIVER's SO_RCVBUF instead (capped at
@@ -360,7 +370,10 @@ def main():
     # on Linux (where the preflight rests on [1]-[3] + the spool). A fuller Linux
     # win (reader SO_RCVBUF + a raised rmem_max) is a noted follow-up, not needed
     # for correctness.
-    if sys.platform == "darwin":
+    if cap_wide < 0 or cap_narrow < 0:
+        cap_ok = sys.platform != "darwin"
+        print("[4] console capacity NOT MEASURED (the reason is above)")
+    elif sys.platform == "darwin":
         cap_ok = cap_wide >= (1 << 20) and cap_narrow <= (128 << 10)
         print(f"[4] console capacity {'WIDENS + CONTROLS' if cap_ok else 'IS BROKEN'}")
     else:
