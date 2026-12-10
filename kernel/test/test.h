@@ -227,9 +227,13 @@ void test_thread_wake(struct Proc *p, int tid, bool debug);
 // on, read under its wait_lock), without the cascade's broadcast IPI, which
 // would wake the idle secondaries (test_rendez_death_interrupts_sleep). A
 // reap that times out frees nothing: the thread may still be running.
-// Bodies in kernel/test/test.c.
+// A slot has static storage (tools/check-test-dying-slots.py, at build time):
+// test_dying_start enters it on the runner's list for the rest of the boot, and
+// after every test the runner's sweep ends and reaps any thread still in it
+// (test_dying_sweep). Bodies in kernel/test/test.c.
 struct test_dying {
     struct Proc   *proc;       // NULL until started, and again once reaped
+    const char    *owner;      // the test that started it, for the sweep's report
     int            tid;        // the thread, read by tid (test_thread_view)
     void         (*fn)(void *arg);
     void          *arg;
@@ -243,6 +247,12 @@ bool test_dying_parked(const struct test_dying *d);
 bool test_dying_done(const struct test_dying *d);
 void test_dying_kill(struct test_dying *d);
 void test_dying_reap(struct test_dying *d);
+// The runner's sweep (test_run_all calls it after every test): ends and reaps
+// every thread a test left unreaped, waiting softly. Returns the test that
+// started one it could not end and reap, or one no suite claims, with *why
+// saying which; NULL to go on. *swept names a test that left a claimed thread
+// the sweep did reap. Either out pointer may be NULL.
+const char *test_dying_sweep(const char **why, const char **swept);
 
 // A thread of a fresh Proc blocked in a kernel wait that a Linux call on
 // signal(7)'s list reaches, and a caught interrupt posted to its Proc (ARCH

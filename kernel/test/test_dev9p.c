@@ -5354,15 +5354,16 @@ void test_dev9p_m23_interrupted_leg_keeps_the_run(void) {
         TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_m23_thread));
         if (test_dying_done(&g_m23_thread)) test_dying_reap(&g_m23_thread);
     }
+    bool settled = !g_m23_thread.proc;          // a reader still running keeps o, f and the client
     u32 seen1 = g_twrite_seen;
     u32 kept1 = fp ? fp->wb_len : 0;
-    long r2   = o ? dev9p.read(o, rb, sizeof(rb), 0) : -1;
+    long r2   = o && settled ? dev9p.read(o, rb, sizeof(rb), 0) : -1;
     u32 seen2 = g_twrite_seen;
     u32 len2  = g_twrite_cap_len;
-    int occ   = o ? d9_close(o) : -1;
-    int fcc   = d9_close(f);
+    int occ   = o && settled ? d9_close(o) : -1;
+    int fcc   = settled ? d9_close(f) : -1;
     bool pat  = g_twrite_pat_ok;
-    m23_end(root);
+    if (settled) m23_end(root);
 
     TEST_ASSERT(o != NULL, "a peer");
     TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
@@ -11181,23 +11182,26 @@ void test_dev9p_f3_plain_walk_death_fails_the_walk(void) {
         u32 asked   = g_tgetattr_seen - ga0;
         u32 clunked = g_clunk_seen - cl0;
         u64 handed  = st1.live_refusals - st0.live_refusals;
-        bool bound = g_f3_w && g_f3_w->nqid == 1;
-        if (g_f3_w) walkqid_free(g_f3_w);
+        bool settled = !g_f3_thread.proc;        // a walker still running keeps its walk, fid and client
+        bool bound = settled && g_f3_w && g_f3_w->nqid == 1;
+        if (settled && g_f3_w) walkqid_free(g_f3_w);
         struct dev9p_priv *np = bound ? dev9p_priv_of(g_f3_nc) : NULL;
         u8 wb = np ? np->wb_name : 0xff;
         // What the server answered and nobody read, one frame a pump: the abandoned
         // Tgetattr's reply and the Rflush behind it.
         u32 drained = 0;
-        for (u32 k = 0; k < 8u; k++) {
+        for (u32 k = 0; settled && k < 8u; k++) {
             if (p9_client_reader_pump_ready(&g_client) != P9_PUMP_PROGRESS) break;
             drained++;
         }
         bool alive = !g_client.dead;
         u32 cl1 = g_clunk_seen;
-        if (bound) spoor_clunk(g_f3_nc);
-        else { g_f3_nc->aux = NULL; spoor_unref(g_f3_nc); }
-        if (g_clunk_seen != cl1) (void)p9_client_reader_pump_ready(&g_client);
-        m23_end(root);
+        if (settled) {
+            if (bound) spoor_clunk(g_f3_nc);
+            else { g_f3_nc->aux = NULL; spoor_unref(g_f3_nc); }
+            if (g_clunk_seen != cl1) (void)p9_client_reader_pump_ready(&g_client);
+            m23_end(root);
+        }
 
         TEST_ASSERT(started, "the walking thread starts");
         TEST_EXPECT_EQ((u64)asked, 1ull, "premise: the plain walk asked its Tgetattr");

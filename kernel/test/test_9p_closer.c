@@ -324,7 +324,7 @@ void test_p9_closer_exit_close_hands_off_tclunk(void) {
                                  (const u8 *)"u", 1, NULL);
         TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_ec_thread));
     }
-    if (started) test_dying_reap(&g_ec_thread);
+    if (started && test_dying_done(&g_ec_thread)) test_dying_reap(&g_ec_thread);
     u32 budget = p9_mq_loopback_eagain_budget(&g_mq_a);
     TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, fid));
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
@@ -332,9 +332,11 @@ void test_p9_closer_exit_close_hands_off_tclunk(void) {
     bool clunked = srv_clunked(&g_rec_a, fid);
     bool unbound = !p9_session_fid_bound(&a->client->session, fid);
 
-    spoor_clunk(root);
-    p9_attached_unref(a);                        // the construction reference, last
-    p9_mq_loopback_destroy(&g_mq_a);
+    if (!g_ec_thread.proc) {                     // a dropper still running keeps it all
+        spoor_clunk(root);
+        p9_attached_unref(a);                    // the construction reference, last
+        p9_mq_loopback_destroy(&g_mq_a);
+    }
 
     TEST_ASSERT(started, "a closing thread");
     TEST_ASSERT(returned, "the exit close returned without waiting");
@@ -577,7 +579,7 @@ void test_p9_closer_forced_exit_close_hands_off_flush(void) {
     struct p9_closer_stats st = closer_now();
     struct srv_rec rec = g_rec_a;
     u64 budget = dev9p_wb_budget_used();
-    wbc_end(&w);
+    if (!g_wbc_thread.proc) wbc_end(&w);        // a closer still running keeps it
 
     TEST_ASSERT(opened, "a staged file on a closer session");
     TEST_ASSERT(started, "a closing thread");
@@ -1270,7 +1272,7 @@ void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
     u32 holders_end = dev9p_wb_holders();
     int pcc = peered && peer_done ? wbc_fd_close(g_pw_peer) : 0;
     u64 budget = dev9p_wb_budget_used();
-    wbc_end(&w);
+    if (!g_wbc_thread.proc && !g_pw_thread.proc) wbc_end(&w);   // a thread still running keeps it
 
     TEST_ASSERT(opened, "a staged file on a closer session");
     TEST_ASSERT(peered, "a peer open of the same file");
@@ -1336,7 +1338,7 @@ void test_p9_closer_lock_flush_job_leaves_the_registry(void) {
     u32 holders_end = dev9p_wb_holders();
     bool clunked = opened && srv_clunked(&g_rec_a, w.fid);
     u64 budget = dev9p_wb_budget_used();
-    wbc_end(&w);
+    if (!g_wbc_thread.proc) wbc_end(&w);        // a dropper still running keeps it
 
     TEST_ASSERT(opened, "a staged file on a closer session");
     TEST_EXPECT_EQ((u64)holders_open, (u64)holders0 + 1ull, "the create-born open holds the file");
@@ -1582,7 +1584,7 @@ void test_p9_closer_first_kill_forces_exits_close(void) {
     struct p9_closer_stats st = closer_now();
     struct srv_rec rec = g_rec_a;
     u64 budget = dev9p_wb_budget_used();
-    wbc_end(&w);
+    if (!g_wbc_thread.proc) wbc_end(&w);        // a closer still running keeps it
 
     TEST_ASSERT(opened, "a staged file on a closer session");
     TEST_ASSERT(started, "a closing thread");
@@ -2168,7 +2170,6 @@ static void self_pump_body(void) {
 
 void test_p9_closer_clunk_killed_while_self_pumping(void) {
     g_sp_a = NULL;
-    g_sp_dying.proc = NULL;
     self_pump_body();
     // After a failed assertion the sender may still wait in A's recv: let it
     // go and reap it before its session goes. No assertion here (see above).
@@ -2677,7 +2678,7 @@ void test_p9_closer_closer_unlock_waits_out_a_reply_oom(void) {
         if (started) {
             TEST_YIELD_UNTIL_SOFT(uo_nlock() > nlock0);
             TEST_YIELD_UNTIL_SOFT(closer_quiet());
-            test_dying_reap(&g_uo_dying);
+            if (test_dying_done(&g_uo_dying)) test_dying_reap(&g_uo_dying);
         }
         quiet      = closer_quiet();
         nlock_end  = uo_nlock() - nlock0;
@@ -2686,7 +2687,7 @@ void test_p9_closer_closer_unlock_waits_out_a_reply_oom(void) {
         st = closer_now();
         spoor_clunk(u.f);                        // the extra reference
     }
-    uo_finish(&u, quiet);
+    uo_finish(&u, quiet && !g_uo_dying.proc);   // a closer still running keeps the leg
 
     TEST_ASSERT(opened, "a walked file on its own session");
     TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
@@ -2730,7 +2731,7 @@ void test_p9_closer_closer_unlock_gives_up_loudly(void) {
             TEST_YIELD_UNTIL_SOFT(closer_now().unlocks_lost > base.unlocks_lost);
             TEST_YIELD_UNTIL_SOFT(closer_now().unlocks_lost > base.unlocks_lost);
             TEST_YIELD_UNTIL_SOFT(closer_quiet());
-            test_dying_reap(&g_uo_dying);
+            if (test_dying_done(&g_uo_dying)) test_dying_reap(&g_uo_dying);
         }
         quiet     = closer_quiet();
         resends   = uo_resends(c) - r0;
@@ -2741,7 +2742,7 @@ void test_p9_closer_closer_unlock_gives_up_loudly(void) {
         p9_close_flush_quiet_for_test(false);
         spoor_clunk(u.f);                        // the extra reference
     }
-    uo_finish(&u, quiet);
+    uo_finish(&u, quiet && !g_uo_dying.proc);   // a closer still running keeps the leg
 
     TEST_ASSERT(opened, "a walked file on its own session");
     TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
@@ -2778,7 +2779,7 @@ void test_p9_closer_closer_refused_unlock_is_answered(void) {
         if (started) {
             TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
             TEST_YIELD_UNTIL_SOFT(uo_nlock() > nlock0 && closer_quiet());
-            test_dying_reap(&g_uo_dying);
+            if (test_dying_done(&g_uo_dying)) test_dying_reap(&g_uo_dying);
         }
         quiet      = closer_quiet();
         nlock_end  = uo_nlock() - nlock0;
@@ -2787,7 +2788,7 @@ void test_p9_closer_closer_refused_unlock_is_answered(void) {
         g_rec_a.fail_unlocks = 0;
         spoor_clunk(u.f);                        // the extra reference
     }
-    uo_finish(&u, quiet);
+    uo_finish(&u, quiet && !g_uo_dying.proc);   // a closer still running keeps the leg
 
     TEST_ASSERT(opened, "a walked file on its own session");
     TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");

@@ -168,6 +168,13 @@ void test_kthread_join_free(struct Thread *t, volatile bool *exited) {
     thread_free(t);
 }
 
+static struct test_case *current_test;   // defined with the runner, below
+
+// Every slot ever started, for the runner's sweep. Static storage (test.h).
+#define TEST_DYING_SLOTS 64u
+static struct test_dying *g_dying_slots[TEST_DYING_SLOTS];
+static u32                g_dying_nslots;
+
 static void test_dying_entry(void *arg) {
     struct test_dying *d = (struct test_dying *)arg;
     d->fn(d->arg);
@@ -178,6 +185,20 @@ static void test_dying_entry(void *arg) {
 
 bool test_dying_start(struct test_dying *d, void (*fn)(void *arg), void *arg,
                       bool dead_now) {
+    // A slot whose last thread was never reaped may still be running it: a
+    // restart would orphan that thread, and its late done/exited stores would
+    // land on this run's fields. Refused, so the caller's premise fails instead.
+    if (d->proc) return false;
+    u32 i = 0;
+    while (i < g_dying_nslots && g_dying_slots[i] != d) i++;
+    if (i == g_dying_nslots) {
+        if (g_dying_nslots == TEST_DYING_SLOTS) {
+            test_fail("more test_dying slots than the runner sweeps (TEST_DYING_SLOTS)");
+            return false;
+        }
+        g_dying_slots[g_dying_nslots++] = d;
+    }
+    d->owner  = current_test ? current_test->name : "(no test)";
     d->fn     = fn;
     d->arg    = arg;
     d->done   = false;
@@ -221,6 +242,100 @@ void test_dying_reap(struct test_dying *d) {
     d->proc->state = PROC_STATE_ZOMBIE;         // proc_free precondition
     proc_free(d->proc);
     d->proc = NULL;
+}
+
+// What test_dying_reap waits for, read without waiting.
+static bool test_dying_reapable(const struct test_dying *d) {
+    return __atomic_load_n(&d->exited, __ATOMIC_ACQUIRE) &&
+           !test_proc_holds_tid(d->proc, d->tid) && test_proc_threads_freed(d->proc);
+}
+
+// The suites whose fixture the runner releases after every test, after the
+// sweep. A slot one owns that its test left unreaped is ended and reaped here,
+// and that release then frees what its thread used. end_waits ends the waits
+// such a thread sleeps in -- a second ender, for a thread its kill does not end
+// (a lost death check). A slot no suite owns, left unreaped, halts the suite
+// even once ended: its fixture has no release, and its test skipped the
+// teardown that thread could reach, which the next test would initialise over.
+static const struct {
+    bool (*owns)(const struct test_dying *d);
+    void (*end_waits)(const struct test_dying *d);
+} g_dying_suites[] = {
+    { test_9p_client_owns_thread, test_9p_client_end_waits },
+};
+
+const char *test_dying_sweep(const char **why, const char **swept) {
+    if (swept) *swept = NULL;
+    for (u32 i = 0; i < g_dying_nslots; i++) {
+        struct test_dying *d = g_dying_slots[i];
+        if (!d->proc) continue;
+        int s = -1;
+        for (u32 k = 0; k < sizeof(g_dying_suites) / sizeof(g_dying_suites[0]); k++) {
+            if (g_dying_suites[k].owns(d)) { s = (int)k; break; }
+        }
+        // Soft waits: this runs between tests, where an early return would skip
+        // the rest of the runner's releases.
+        if (!test_dying_done(d)) {
+            test_dying_kill(d);
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
+        }
+        if (!test_dying_done(d) && s >= 0) {
+            g_dying_suites[s].end_waits(d);
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
+        }
+        // Its exit too: test_dying_reap's own waits are hard, and an expiry
+        // there would put its message over the test's own.
+        if (test_dying_done(d)) TEST_YIELD_UNTIL_SOFT(test_dying_reapable(d));
+        if (test_dying_reapable(d)) test_dying_reap(d);
+        if (d->proc || s < 0) {
+            if (why) *why = d->proc ? "is stranded" : "was left unreaped, and nothing releases what it used";
+            return d->owner;
+        }
+        if (swept) *swept = d->owner;
+    }
+    return NULL;
+}
+
+// The start guard, driven with a thread that waits for a flag: a second start
+// while it runs must be refused, and the slot starts again once it is reaped.
+static struct test_dying g_harness_slot;
+static volatile bool     g_harness_slot_go;
+static void harness_slot_waiter(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_harness_slot_go, __ATOMIC_ACQUIRE)) sched();
+}
+
+static void test_harness_dying_start_refuses_an_unreaped_slot(void) {
+    __atomic_store_n(&g_harness_slot_go, false, __ATOMIC_RELEASE);
+    bool started = !g_harness_slot.proc &&
+                   test_dying_start(&g_harness_slot, harness_slot_waiter, NULL, /*dead_now=*/false);
+    struct Proc *first = started ? g_harness_slot.proc : NULL;
+    bool again = started &&
+                 test_dying_start(&g_harness_slot, harness_slot_waiter, NULL, /*dead_now=*/false);
+    bool kept  = started && g_harness_slot.proc == first;
+    __atomic_store_n(&g_harness_slot_go, true, __ATOMIC_RELEASE);
+    if (started) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_harness_slot));
+        if (test_dying_done(&g_harness_slot)) test_dying_reap(&g_harness_slot);
+    }
+    if (again && first) {                       // a restart went through: free the orphan too
+        TEST_YIELD_UNTIL_SOFT(test_proc_threads_freed(first));
+        test_proc_free_drained(first);
+    }
+    bool reaped  = started && !g_harness_slot.proc;
+    bool restart = reaped &&
+                   test_dying_start(&g_harness_slot, harness_slot_waiter, NULL, /*dead_now=*/false);
+    if (restart) {                              // the flag is still set: it returns at once
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_harness_slot));
+        if (test_dying_done(&g_harness_slot)) test_dying_reap(&g_harness_slot);
+    }
+
+    TEST_ASSERT(started, "premise: the first start ran its thread");
+    TEST_ASSERT(!again, "a second start while the first thread runs was refused");
+    TEST_ASSERT(kept, "the slot still names its first thread");
+    TEST_ASSERT(reaped, "premise: the first thread was reaped");
+    TEST_ASSERT(restart, "control: a reaped slot starts again");
+    TEST_ASSERT(!g_harness_slot.proc, "and that thread was reaped too");
 }
 
 static const struct viv_ksigaction g_test_caught_hand = {
@@ -381,6 +496,7 @@ static void test_harness_skip_line_composes_clean(void);   // beside the compose
 static void test_harness_scratch_is_runner_owned(void);     // beside test_scratch, below
 static void test_harness_scratch_freed_after_its_test(void);
 static void test_harness_scratch_held_while_a_child_may_read(void);
+static void test_harness_dying_start_refuses_an_unreaped_slot(void);   // beside test_dying_start, above
 
 // ---------------------------------------------------------------------------
 // Registry. Sentinel-terminated.
@@ -402,6 +518,7 @@ struct test_case g_tests[] = {
     { "harness.scratch_is_runner_owned", test_harness_scratch_is_runner_owned, false, NULL },
     { "harness.scratch_freed_after_its_test", test_harness_scratch_freed_after_its_test, false, NULL },
     { "harness.scratch_held_while_a_child_may_read", test_harness_scratch_held_while_a_child_may_read, false, NULL },
+    { "harness.dying_start_refuses_an_unreaped_slot", test_harness_dying_start_refuses_an_unreaped_slot, false, NULL },
     { "phys.alloc_smoke",              test_phys_alloc_smoke,              false, NULL },
     { "phys.leak_10k",                 test_phys_leak_10k,                 false, NULL },
     { "phys.drain_meets_live_owners",  test_phys_drain_meets_live_owners,  false, NULL },
@@ -2813,6 +2930,8 @@ struct test_case g_tests[] = {
                                        test_9p_client_full_fid_walkgetattr_reads_owed_clunk, false, NULL },
     { "9p_client.release_sweeps_the_walker",
                                        test_9p_client_release_sweeps_the_walker, false, NULL },
+    { "9p_client.release_ends_a_kill_deaf_walker",
+                                       test_9p_client_release_ends_a_kill_deaf_walker, false, NULL },
     { "9p_client.full_fid_staged_slot_parks",
                                        test_9p_client_full_fid_staged_slot_parks, false, NULL },
     { "9p_client.full_fid_push_wakes_staged_walk",
@@ -4169,6 +4288,35 @@ static void test_drain_run_tree(void) {
         sched();
 }
 
+// #134's child-Proc wait expiries, named where they are observed: after every
+// test, and before a halt ends the run.
+static void report_proc_wait_timeouts(void) {
+    if (__atomic_load_n(&g_test_proc_wait_timeouts, __ATOMIC_ACQUIRE) != 0) {
+        const char *what = __atomic_load_n(&g_test_proc_wait_what,
+                                           __ATOMIC_ACQUIRE);
+        uart_puts("PROC-WAIT-TIMEOUT(");
+        uart_puts(what ? what : "(unrecorded)");
+        uart_puts(") [observed here; the owner is whichever test set that "
+                  "condition] ");
+        __atomic_store_n(&g_test_proc_wait_timeouts, 0u, __ATOMIC_RELEASE);
+        proc_wait_timeout_total++;
+    }
+}
+
+// The boot thread is pinned. A test that moves it voids every later test's
+// reading of "this CPU", and in the end hangs the boot's tick wait. Nothing moves
+// it back, so only the first test to return off CPU 0 answers for it.
+static void check_boot_cpu(void) {
+    if (smp_cpu_idx_self() != 0 && !boot_thread_moved) {
+        boot_thread_moved = true;
+        uart_puts("OFF-CPU0 ");
+        if (!current_test->failed) {
+            current_test->failed = true;
+            current_test->fail_msg = "the boot thread ended this test off CPU 0";
+        }
+    }
+}
+
 void test_run_all(void) {
     // Legacy console transition tests require the serial recovery posture.
     // Select it explicitly for the fixture; the real boot policy is restored
@@ -4316,25 +4464,6 @@ void test_run_all(void) {
                 test_fail("test left a torpor stall armed (see TORPOR-KNOB)");
         }
 
-        // And the dev9p readiness fixture: a test that fails before its
-        // teardown leaves the fixture's client, file, hooks and poller thread
-        // up, and the next setup must not re-initialise a client the poll
-        // kthread may still pump.
-        if (test_dev9p_np_release()) {
-            uart_puts("NP-FIXTURE ");
-            if (!current_test->failed)
-                test_fail("test left the dev9p readiness fixture up (see NP-FIXTURE)");
-        }
-
-        // And the write-behind holder registry: a test that fails with a holder
-        // registered on the dev9p suite's shared client leaves an entry naming
-        // it, and the next test's fixture, at the same address, finds a holder.
-        if (test_dev9p_wb_release()) {
-            uart_puts("WB-REGISTRY ");
-            if (!current_test->failed)
-                test_fail("test left a write-behind holder registered (see WB-REGISTRY)");
-        }
-
         // And the closer's and write-behind's knobs: an allocation failure left
         // armed fails a later test's close, a held spawn parks its closer, a
         // quiet flag hides every later lost run's or refused clunk's line from
@@ -4358,21 +4487,83 @@ void test_run_all(void) {
                 test_fail("test left a closer or write-behind test knob set (see CLOSER-KNOB)");
         }
 
-        // And the 9P client suite's shared client: a test that fails before its
-        // destroy leaves g_client, its transports and its op threads up, and an
-        // op thread left asleep in the old client wakes into the next test's.
-        if (test_9p_client_release()) {
-            uart_puts("P9-FIXTURE ");
-            if (!current_test->failed)
-                test_fail("test left the 9P client fixture up (see P9-FIXTURE)");
-        }
-
         // And the 9P client's back-pressure window hook: left armed, every later
         // back-pressured send on its client would run a frame that has returned.
         if (p9_client_test_backpressure_hook_release()) {
             uart_puts("P9-KNOB(backpressure) ");
             if (!current_test->failed)
                 test_fail("test left the 9P back-pressure hook armed (see P9-KNOB)");
+        }
+
+        // And the 9P client suite's Loom fan-in knobs: a thread held at the
+        // stall is deaf to its kill and to the dead latch.
+        if (test_9p_client_release_knobs()) {
+            uart_puts("P9-KNOB(fanin) ");
+            if (!current_test->failed)
+                test_fail("test left a Loom fan-in knob set (see P9-KNOB)");
+        }
+
+        // The test threads: after the knobs that may be what holds one, before
+        // any fixture release, each of which could free what a running thread
+        // uses (test_dying_sweep). A thread its test left unreaped reddens the
+        // test. One the sweep could not end, or one no suite's release covers,
+        // leaves state no later test may run over: the suite stops here,
+        // skipping the releases below.
+        const char *thread_why = NULL, *thread_swept = NULL;
+        const char *thread_left = test_dying_sweep(&thread_why, &thread_swept);
+        if (thread_left) {
+            uart_puts("THREAD-LEFT(");
+            uart_puts(thread_left);
+            uart_puts(") ");
+            if (!current_test->failed)
+                test_fail("test left a thread unreaped, and the suite stops (see THREAD-LEFT)");
+            report_proc_wait_timeouts();
+            check_boot_cpu();
+            uart_puts("FAIL: ");
+            uart_puts(current_test->fail_msg ? current_test->fail_msg : "(no message)");
+            uart_puts("\n");
+            failed_count++;
+            uart_puts("    SUITE-HALTED: a thread that ");
+            uart_puts(thread_left);
+            uart_puts(" started ");
+            uart_puts(thread_why ? thread_why : "is stranded");
+            uart_puts("; no later test runs\n");
+            break;
+        }
+        if (thread_swept) {
+            uart_puts("THREAD-SWEPT(");
+            uart_puts(thread_swept);
+            uart_puts(") ");
+            if (!current_test->failed)
+                test_fail("test left a thread unreaped (see THREAD-SWEPT)");
+        }
+
+        // And the dev9p readiness fixture: a test that fails before its
+        // teardown leaves the fixture's client, file, hooks and poller thread
+        // up, and the next setup must not re-initialise a client the poll
+        // kthread may still pump.
+        if (test_dev9p_np_release()) {
+            uart_puts("NP-FIXTURE ");
+            if (!current_test->failed)
+                test_fail("test left the dev9p readiness fixture up (see NP-FIXTURE)");
+        }
+
+        // And the write-behind holder registry: a test that fails with a holder
+        // registered on the dev9p suite's shared client leaves an entry naming
+        // it, and the next test's fixture, at the same address, finds a holder.
+        if (test_dev9p_wb_release()) {
+            uart_puts("WB-REGISTRY ");
+            if (!current_test->failed)
+                test_fail("test left a write-behind holder registered (see WB-REGISTRY)");
+        }
+
+        // And the 9P client suite's shared client: a test that fails before its
+        // destroy leaves g_client and its transports up (its op threads are the
+        // sweep's, above, which has ended them or stopped the suite).
+        if (test_9p_client_release()) {
+            uart_puts("P9-FIXTURE ");
+            if (!current_test->failed)
+                test_fail("test left the 9P client fixture up (see P9-FIXTURE)");
         }
 
         // And a fixture Proc a test linked: one that fails before its unlink
@@ -4458,28 +4649,9 @@ void test_run_all(void) {
         // Instead the condition is named where it is observed, and the count
         // fails the SUITE (test_all_passed). Nothing silently absorbs it, and no
         // individual test is accused on the strength of timing.
-        if (__atomic_load_n(&g_test_proc_wait_timeouts, __ATOMIC_ACQUIRE) != 0) {
-            const char *what = __atomic_load_n(&g_test_proc_wait_what,
-                                               __ATOMIC_ACQUIRE);
-            uart_puts("PROC-WAIT-TIMEOUT(");
-            uart_puts(what ? what : "(unrecorded)");
-            uart_puts(") [observed here; the owner is whichever test set that "
-                      "condition] ");
-            __atomic_store_n(&g_test_proc_wait_timeouts, 0u, __ATOMIC_RELEASE);
-            proc_wait_timeout_total++;
-        }
+        report_proc_wait_timeouts();
 
-        // The boot thread is pinned. A test that moves it voids every later test's
-        // reading of "this CPU", and in the end hangs the boot's tick wait. Nothing moves
-        // it back, so only the first test to return off CPU 0 answers for it.
-        if (smp_cpu_idx_self() != 0 && !boot_thread_moved) {
-            boot_thread_moved = true;
-            uart_puts("OFF-CPU0 ");
-            if (!current_test->failed) {
-                current_test->failed = true;
-                current_test->fail_msg = "the boot thread ended this test off CPU 0";
-            }
-        }
+        check_boot_cpu();
 
         if (current_test->failed) {
             uart_puts("FAIL: ");

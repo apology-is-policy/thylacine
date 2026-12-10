@@ -397,6 +397,16 @@ build_kernel() {
         || { echo "==> kernel test registry check FAILED -- register the test in" >&2
              echo "    kernel/test/test.c's g_tests and test_registry.h" >&2
              exit 1; }
+    # A test_dying slot is on the runner's list for the boot and read after
+    # every test, so it must have static storage; the harness cannot tell a
+    # stack slot at run time (the boot thread's stack has no Thread bounds).
+    # Textual, fatal, self-testing.
+    echo "==> test_dying slot check"
+    python3 "$REPO_ROOT/tools/check-test-dying-slots.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-test-dying-slots.py" \
+        || { echo "==> test_dying slot check FAILED -- a slot is a file-scope static, and" >&2
+             echo "    test_dying_start takes &<that slot> (kernel/test/test.h)" >&2
+             exit 1; }
     # A raw acquire or release of a lock that defers hook walks compiles and
     # passes, and loses the walks it should have run (the corona join merged
     # eighteen such sites without a conflict). Textual, fatal, self-testing.

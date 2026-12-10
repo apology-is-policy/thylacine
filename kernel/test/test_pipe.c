@@ -710,20 +710,24 @@ void test_pipe_transport_reads_now_without_sleeping(void) {
                 test_dying_kill(&g_rn_thr);
                 TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rn_thr));
             }
-            test_dying_reap(&g_rn_thr);
+            if (test_dying_done(&g_rn_thr)) test_dying_reap(&g_rn_thr);
         }
-        struct p9_transport_ops ops = p9_spoor_transport_ops(&g_rn_st);
-        u8 b[4];
-        some = returned ? ops.recv_now(ops.ctx, b, sizeof(b)) : -98;
-        (void)pipe_hangup_write(swr);
-        eof = ops.recv_now(ops.ctx, b, sizeof(b));
-        flag_after = spoor_flag_get(srd) & CNONBLOCK;
-        p9_spoor_transport_destroy(&g_rn_st);
+        if (!g_rn_thr.proc) {                       // a reader still running keeps it all
+            struct p9_transport_ops ops = p9_spoor_transport_ops(&g_rn_st);
+            u8 b[4];
+            some = returned ? ops.recv_now(ops.ctx, b, sizeof(b)) : -98;
+            (void)pipe_hangup_write(swr);
+            eof = ops.recv_now(ops.ctx, b, sizeof(b));
+            flag_after = spoor_flag_get(srd) & CNONBLOCK;
+            p9_spoor_transport_destroy(&g_rn_st);
+        }
     }
-    if (crd) spoor_clunk(crd);
-    if (cwr) spoor_clunk(cwr);
-    if (srd) spoor_clunk(srd);
-    if (swr) spoor_clunk(swr);
+    if (!g_rn_thr.proc) {
+        if (crd) spoor_clunk(crd);
+        if (cwr) spoor_clunk(cwr);
+        if (srd) spoor_clunk(srd);
+        if (swr) spoor_clunk(swr);
+    }
 
     TEST_ASSERT(up, "a transport over two pipes");
     TEST_ASSERT(returned, "a read of the empty pipe came back without sleeping");

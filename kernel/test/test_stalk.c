@@ -5842,7 +5842,7 @@ static long un_count_entries(const u8 *buf, s64 got, u64 *q2) {
 }
 
 void test_stalk_union_note_ends_the_search(void) {
-    struct Proc p;
+    static struct Proc p;               // not this frame: a walker the test cannot reap reads it
     struct Spoor *root = cross_setup(&p);
     TEST_ASSERT(root != NULL && p.territory != NULL, "cross_setup");
     struct Spoor *um1 = stalk(&p, root, "um1",  3, STALK_WALK,  0);
@@ -5983,16 +5983,20 @@ void test_stalk_union_note_ends_the_search(void) {
         if (test_dying_done(&g_un_thread)) test_dying_reap(&g_un_thread);
     }
     walk_reason_clear();
-    bool dhit = g_un_hit != NULL;
-    if (g_un_hit) spoor_clunk(g_un_hit);
-    if (q) spoor_clunk(q);
-    territory_unref(p.territory);
-    spoor_clunk(um1); spoor_clunk(um2); spoor_clunk(pt);
-    spoor_unref(root);
+    bool settled = !g_un_thread.proc;           // a walker still running keeps all it walks
+    bool dhit = settled && g_un_hit != NULL;
+    if (settled) {
+        if (g_un_hit) spoor_clunk(g_un_hit);
+        if (q) spoor_clunk(q);
+        territory_unref(p.territory);
+        spoor_clunk(um1); spoor_clunk(um2); spoor_clunk(pt);
+        spoor_unref(root);
+    }
 
     TEST_EXPECT_EQ(kq, (u64)25, "CONTROL: no death: um1 refused, um2 holds shared");
     TEST_EXPECT_EQ(kw, 2, "CONTROL: both members walked");
     TEST_ASSERT(started, "a dying thread");
+    TEST_ASSERT(settled, "the walker was reaped");
     TEST_ASSERT(!dhit, "a death pending ends the holder search");
     TEST_EXPECT_EQ(g_un_err, T_E_INTR, "with EINTR");
     TEST_EXPECT_EQ(g_un_walks, 0, "no member walked");

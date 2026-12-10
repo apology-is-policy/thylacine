@@ -73,8 +73,11 @@ control instead of parking the suite (R23). Those two walks and `full_pool_sync_
 run on a thread of their own, bounded by the suite's soft budget and killed past it, so a
 slot wait that parks on owed replies instead of reading them, or a sync op's tag wait that
 parks on a full share instead of draining, fails at the witness's "returns" verdict instead
-of parking the suite (R24). The runner's release kills and reaps that thread with the other
-op threads before it destroys the client (`9p_client.release_sweeps_the_walker`). The bound
+of parking the suite (R24). The runner's thread sweep kills and reaps that thread with the other
+op threads before the release destroys the client (`9p_client.release_sweeps_the_walker`); one its
+kill does not end, the suite's ender marks both shared clients device-gone
+(`9p_client.release_ends_a_kill_deaf_walker`), and one that outlives that too stops the suite
+([[sub-substrate-kernel-suite]]). The bound
 covers those two waits only: the tables are filled, and the full-pool burst sent, by the
 suite's own thread through the shared pump and drain, so a regression there still parks the
 suite, which test.sh's timeout reports. The device witness

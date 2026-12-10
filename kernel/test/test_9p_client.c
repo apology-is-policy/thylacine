@@ -4436,8 +4436,8 @@ void test_9p_client_async_clunk_burst_no_fid_leak(void) {
 // A wait that parks where it should read would park the suite's only thread with
 // no verdict, so the full-pool and full-table walks below run on a thread of
 // their own, bounded by the soft budget; one still waiting then is killed. A
-// thread not done after the kill leaves the client up through the runner's
-// release (the next 9P test's open still re-initialises it).
+// thread not done after the kill leaves the client up for the runner's sweep,
+// which ends it (test_9p_client_end_waits) or stops the suite.
 static struct test_dying g_fw;
 static int               g_fw_rc;
 static u16               g_fw_nwqid;
@@ -4469,8 +4469,8 @@ static void full_fid_walkgetattr_walker(void *arg) {
 
 // True when fn returned within the budget. *started: the thread ran; *quiet: no
 // thread of ours is left inside the client (never started, or done). A walker
-// still up from an earlier test is never overwritten (a premise red), though
-// this test's open has re-initialised the fixture under it by then.
+// still up here is a premise red, never quiet; the runner's sweep ends every
+// one between tests or stops the suite, so none should reach this.
 static bool fw_bounded(void (*fn)(void *arg), bool *started, bool *quiet) {
     g_fw_rc = 0x7fffffff;
     *started = false;
@@ -4565,8 +4565,10 @@ static int full_fid_up(void) {
     return p9_client_handshake(&g_client, uname, sizeof(uname), aname, sizeof(aname), 0) == 0 ? 0 : 1;
 }
 
+static bool p9_ops_live(void);   // with the op-thread slots, below
+
 static void full_fid_down(int up) {
-    if (up < 0) return;
+    if (up < 0 || p9_ops_live()) return;        // an op thread unreaped keeps it
     p9_client_destroy(&g_client);
     p9_mq_loopback_destroy(&g_mq);
 }
@@ -4636,9 +4638,9 @@ void test_9p_client_full_fid_walkgetattr_reads_owed_clunk(void) {
     TEST_ASSERT(live, "the session lives");
 }
 
-// The runner's release must count the walker among the op threads it kills and
-// reaps before the client goes: one a failing test leaves up would otherwise
-// have the client destroyed under it. Driven directly, with a walker that
+// The runner's sweep must kill and reap the walker before this suite's release
+// destroys the client: one a failing test leaves up would otherwise have the
+// client destroyed under it. Driven in the runner's order, with a walker that
 // waits only for its kill.
 static volatile bool g_fw_saw_client;
 static void fw_sweep_sleeper(void *arg) {
@@ -4652,20 +4654,58 @@ void test_9p_client_release_sweeps_the_walker(void) {
     g_fw_saw_client = false;
     bool started = up == 0 && !g_fw.proc &&
                    test_dying_start(&g_fw, fw_sweep_sleeper, NULL, /*dead_now=*/false);
-    bool left  = started && test_9p_client_release();
+    const char *stranded = started ? test_dying_sweep(NULL, NULL) : NULL;
     bool swept = started && !g_fw.proc;
+    bool left  = started && !g_fw.proc && test_9p_client_release();
     bool gone  = g_client.magic != P9_CLIENT_MAGIC;
     if (started && g_fw.proc) {                      // not swept: taken down here
         test_dying_kill(&g_fw);
         TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
         if (test_dying_done(&g_fw)) test_dying_reap(&g_fw);
     }
-    if (!started && !g_fw.proc) full_fid_down(up);
+    if (!left && !g_fw.proc) full_fid_down(up);
 
     TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
     TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(swept, "the runner's sweep killed and reaped the walker");
+    TEST_ASSERT(stranded == NULL, "and left nothing stranded");
     TEST_ASSERT(left, "the release found the fixture up");
-    TEST_ASSERT(swept, "the release killed and reaped the walker");
+    TEST_ASSERT(g_fw_saw_client, "the walker finished before the client went");
+    TEST_ASSERT(gone, "then the release destroyed the client");
+}
+
+// A walker its kill does not end (a lost death check) gets the sweep's second
+// ender, this suite's: the client marked device-gone, which ends every wait on
+// the dead latch. Driven in the runner's order, with a walker that ignores its
+// kill and waits only for the latch: it must finish, and be reaped, before the
+// client goes.
+static void fw_deaf_sleeper(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_client.dead, __ATOMIC_ACQUIRE)) sched();
+    g_fw_saw_client = g_client.magic == P9_CLIENT_MAGIC;
+}
+
+void test_9p_client_release_ends_a_kill_deaf_walker(void) {
+    int up = full_fid_up();
+    g_fw_saw_client = false;
+    bool started = up == 0 && !g_fw.proc &&
+                   test_dying_start(&g_fw, fw_deaf_sleeper, NULL, /*dead_now=*/false);
+    const char *stranded = started ? test_dying_sweep(NULL, NULL) : NULL;
+    bool swept = started && !g_fw.proc;
+    if (started && g_fw.proc) {                      // not swept: ended and taken down here
+        p9_client_mark_devgone(&g_client);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+        if (test_dying_done(&g_fw)) test_dying_reap(&g_fw);
+    }
+    bool left  = started && !g_fw.proc && test_9p_client_release();
+    bool gone  = g_client.magic != P9_CLIENT_MAGIC;
+    if (!left && !g_fw.proc) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(swept, "the sweep ended the kill-deaf walker and reaped it");
+    TEST_ASSERT(stranded == NULL, "and left nothing stranded");
+    TEST_ASSERT(left, "the release found the fixture up");
     TEST_ASSERT(g_fw_saw_client, "the walker finished before the client went");
     TEST_ASSERT(gone, "then the release destroyed the client");
 }
@@ -5329,6 +5369,7 @@ static int dy_client_open(void) {
 }
 
 static void dy_client_close(void) {
+    if (p9_ops_live()) return;                  // an op thread unreaped keeps it
     p9_client_destroy(&g_client);
     p9_mq_loopback_destroy(&g_mq);
 }
@@ -6024,7 +6065,7 @@ static void dy_finish_of(struct test_dying *d, bool *killed) {
         test_dying_kill(d);
         TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
     }
-    test_dying_reap(d);
+    if (test_dying_done(d)) test_dying_reap(d); // else the runner's sweep ends it
 }
 
 static void dy_finish(bool *killed) { dy_finish_of(&g_dy, killed); }
@@ -7354,6 +7395,21 @@ void test_9p_client_handoff_skips_restopped_owner(void) {
     TEST_EXPECT_EQ(end, (u64)0, "every tag freed");
 }
 
+// A Loom ring, with the buffer Burrow a test installed in it (may be NULL),
+// that a test leaves up because an op thread it left unreaped sleeps on it.
+// This suite's release frees them, after the runner's sweep. A test leaves at
+// most one and the release runs after every test; past the bound one leaks,
+// never freed under its thread.
+static struct { struct Loom *l; struct Burrow *b; } g_kept_rings[4];
+static u32 g_kept_nrings;
+
+static void p9_keep_ring(struct Loom *l, struct Burrow *b) {
+    if (g_kept_nrings == sizeof(g_kept_rings) / sizeof(g_kept_rings[0])) return;
+    g_kept_rings[g_kept_nrings].l = l;
+    g_kept_rings[g_kept_nrings].b = b;
+    g_kept_nrings++;
+}
+
 // A Loom ENTER whose pump finds the reader role held sleeps for a CQE. On a
 // shared client that reader may be another Proc's sync op, which reads only
 // until its own reply and hands the role only to sync ops. The test holds the
@@ -7401,8 +7457,11 @@ void test_9p_client_loom_enter_wakes_when_role_frees(void) {
     s64  res  = (s64)cqes[0].result;
     bool read = bkva[0] == 'h' && bkva[4] == 'o';
     bool dead = g_client.dead;
-    burrow_unref(b);
-    loom_unref(l);
+    if (g_dle.proc) p9_keep_ring(l, b);         // a thread unreaped sleeps on them
+    else {
+        burrow_unref(b);
+        loom_unref(l);
+    }
     dy_client_close();
 
     TEST_ASSERT(asleep, "the ENTER sleeps behind the held reader");
@@ -7445,6 +7504,7 @@ static int cl2_open(void) {
 }
 
 static void cl2_close(void) {
+    if (p9_ops_live()) return;                  // an op thread unreaped keeps it
     p9_client_destroy(&g_client2);
     p9_mq_loopback_destroy(&g_mq2);
 }
@@ -7512,7 +7572,8 @@ static void two_client_leg(u32 cap, struct two_client_out *o) {
     o->cq_end = l->cq_tail;
     o->dead1  = g_client.dead;
     o->dead2  = g_client2.dead;
-    loom_unref(l);
+    if (g_dle2.proc) p9_keep_ring(l, NULL);     // a thread unreaped sleeps on it
+    else loom_unref(l);
 }
 
 void test_9p_client_loom_enter_reads_every_client(void) {
@@ -7616,8 +7677,9 @@ void test_9p_client_loom_enter_sees_a_sibling_submit(void) {
         cq_end = l->cq_tail;
     }
     __atomic_store_n(&g_loom_fanin_test_stall, 0u, __ATOMIC_RELEASE);
-    if (l) loom_unref(l);
-    else {
+    if (l && g_dle2.proc) p9_keep_ring(l, NULL); // a thread unreaped sleeps on it
+    else if (l) loom_unref(l);
+    else {                                      // no ring: no thread was started
         if (sp1) spoor_clunk(sp1);
         if (sp2) spoor_clunk(sp2);
     }
@@ -7908,27 +7970,55 @@ void test_9p_client_loom_sqpoll_parks_on_a_held_role(void) {
                 "the kthread's stack fits with an IRQ on top");
 }
 
-// The runner's release, after every test (test.c). A test that fails before its
-// last lines leaves its op threads asleep in g_client, and the client and its
-// transports open. The next test's open re-inits the transport under such a
-// thread, which can then wake into the new test's client as a stale reader or
-// waiter. So every op thread still up is killed and reaped BEFORE the client
-// goes: a destroy under a sleeper frees what it sleeps on. A Loom ring a test
-// leaves alive is not seen here; the ring tests release theirs before their
-// verdicts. Returns whether anything was left up.
+// The op threads the runner's sweep may find still running after their test:
+// each sleeps in g_client or g_client2, or in a Loom ENTER over them, all of
+// which this suite's release frees after the sweep has reaped it
+// (test_dying_sweep).
+bool test_9p_client_owns_thread(const struct test_dying *d) {
+    return d == &g_dy || d == &g_dyx || d == &g_dle || d == &g_dle2 || d == &g_fw;
+}
+
+// Whether an op thread is still unreaped: what it sleeps in -- a client, its
+// transport, a Loom ring -- stays up until the runner's sweep has reaped it,
+// and this suite's release frees them then.
+static bool p9_ops_live(void) {
+    return g_dy.proc || g_dyx.proc || g_dle.proc || g_dle2.proc || g_fw.proc;
+}
+
+// The sweep's second ender for those threads, whichever one: both clients
+// marked device-gone, which ends every wait on the dead latch.
+void test_9p_client_end_waits(const struct test_dying *d) {
+    (void)d;
+    p9_client_mark_devgone(&g_client);
+    p9_client_mark_devgone(&g_client2);
+}
+
+// The Loom fan-in knobs, which the runner clears with its other knobs, before
+// its sweep: a thread held at the stall is deaf to its kill and to the dead
+// latch. Returns whether either was left set.
+bool test_9p_client_release_knobs(void) {
+    bool cap   = __atomic_exchange_n(&g_loom_fanin_test_cap, 0u, __ATOMIC_ACQ_REL) != 0u;
+    bool stall = __atomic_exchange_n(&g_loom_fanin_test_stall, 0u, __ATOMIC_ACQ_REL) != 0u;
+    return cap || stall;
+}
+
+// The runner's release, after every test (test.c) and after the runner's sweep,
+// which has ended and reaped every op thread a failing test left, or stopped the
+// suite: nothing still sleeps in what this frees. A test that fails before its
+// last lines leaves the client and its transports open, and the next test's open
+// would re-init them. The rings kept for an unreaped op thread go first: freeing
+// a ring quiesces its ops in flight on a client, which a client's destroy
+// requires. Returns whether anything was left up.
 bool test_9p_client_release(void) {
-    __atomic_store_n(&g_loom_fanin_test_cap, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_loom_fanin_test_stall, 0u, __ATOMIC_RELEASE);
-    struct test_dying *ops[] = { &g_dy, &g_dyx, &g_dle, &g_dle2, &g_fw };
     bool left = false;
-    for (u32 i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
-        struct test_dying *d = ops[i];
-        if (!d->proc) continue;
+    for (u32 i = 0; i < g_kept_nrings; i++) {
         left = true;
-        if (!test_dying_done(d)) test_dying_kill(d);
-        test_dying_reap(d);
-        if (d->proc) return true;       // it never exited: leave what it sleeps in
+        if (g_kept_rings[i].b) burrow_unref(g_kept_rings[i].b);
+        loom_unref(g_kept_rings[i].l);
+        g_kept_rings[i].l = NULL;
+        g_kept_rings[i].b = NULL;
     }
+    g_kept_nrings = 0;
     if (g_client.magic == P9_CLIENT_MAGIC) {
         left = true;
         p9_client_destroy(&g_client);

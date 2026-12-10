@@ -22,6 +22,7 @@ code:
   - tools/check-flag-words.py
   - tools/check-audit-rows.py
   - tools/check-test-registry.py
+  - tools/check-test-dying-slots.py
   - tools/test-host-boundaries.sh
   - tools/stratum-src.sh
   - tools/test-stratum-src.sh
@@ -32,7 +33,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-11-30
+updated: 2026-12-10
 ---
 ## Purpose
 
@@ -1120,6 +1121,18 @@ registration (a3144a8c5^) on exactly that test.
 
 The pheno bundle supplies `pheno-notelf` and `pheno-empty`, 0755, for viv-pheno-probe's L369 and L370.
 `pheno-badinterp` is a one-`PT_INTERP` header naming `/pheno-notelf`, for L373. `pheno-wx` is one W+X `PT_LOAD`, for L374. The ramfs carries `/bin/exec-notelf` and `/bin/exec-empty` for `execve.interpreter_says_why` and `/bin/exec-wx` for `execve.policy_refusal_says_eacces`: the kernel tests run before the bundle is mounted, so a bundle file cannot serve them.
+
+## The test_dying slot check (2026-12-09)
+
+`build_kernel` runs `tools/check-test-dying-slots.py` right after the test registry check, in every
+configuration: textual, fatal, self-test first. A `struct test_dying` slot stays on the kernel suite
+runner's list for the whole boot and is read after every test ([[sub-substrate-kernel-suite]]), so it
+must have static storage, and the harness cannot tell a stack slot at run time: `test_dying_start` runs
+on the boot thread, whose stack has no Thread bounds. The check fails a build when an object of that
+type under `kernel/test/` is not a file-scope `static` declaration, when a `test_dying_start` call does
+not pass `&<slot>` for a static slot of the same file, or when a mention of the type or the call has a
+shape it cannot parse; and it fails when it finds no call at all, so a renamed call cannot make it pass
+vacuously.
 
 ## The fid-table witness's driver (FT-2, 2026-11-30)
 
