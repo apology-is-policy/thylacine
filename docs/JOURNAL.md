@@ -23,6 +23,20 @@ needed the operator.
 
 ---
 
+## 2026-12-10 (corona, 13:33Z-14:09Z): the self-audit's second part finds that two of its own fixes opened masks
+
+After the 13:33Z self-compaction chain37b was checking f37f (13:30:28Z start). I kept prosecuting the pre-round fixes beside it, in the mask direction the round 26 brief names for `&`: a group the text reads as a cast that C reads as an expression turns `(x) & *g` from an and (an access) into an address (none). Probes s33/k35/kx38a-kx38f, every shape classed against clang on fin30, fin35/f37f and the patched copy (scratchpad r26self/kx38*.out).
+
+Two of the three earlier fixes had opened masks. patch25l's wider #define scan made `X` a type wherever any definition names one, so with `#define X long unsigned int` in one #if branch and `#define X cnt` in the compiled one, `(X) & *g` read as a cast (MD2, MD4; MD7 is the same through `#define REGT cnt_t` and a parameter cnt_t). fin30 was red on all three and f37f clean. The u32 forms (MD1, MD3, MD10, MD12, MD13) were missed by fin30 too. That is S29-78 (OPEN-BUGS 13:46:11Z). patch25m's postfix arm asks prefix_op() at the `++`, so a group the text misjudges as a cast made `(cnt_t)++ & *g` a prefix: fin30 and fin35 red, f37f clean (PM1-PM3; S29-80, 13:51:14Z). A prefix `++` of `&x` is never valid C, which made that fix one line. Three older misses came with them. A macro naming a type through a typedef's name, another macro or an attribute macro read as a product before `*` (MT1-MT5; S29-79). A header's `extern unsigned int cnt_t;` left `(cnt_t) & *g` a cast because object_group() asks only the file's own declarations (PM4, PQ3; S29-81). And `*(regs + 1)` on a local volatile array is invisible to the text though clang counts it (N8e; S29-82, LISTED in the docstring: clang counts neither `regs[1]` nor `*regs`, and the text would have to mirror that split exactly).
+
+Fixes (wit31): patch25o (type_macros(): MAYBE_TYPES for a new `*` arm, MACRO_TARGETS and MACRO_DOUBT for a new `&` arm), patch25p (`&` after `++`/`--` always an and) and patch25q (header_object()). My first patch25o also stopped spec_macro() setting MAYBE_TYPES words aside. Before testing I saw that this changed cast_group() for every reader, call_paren() and may_cast() included, so I narrowed it: every new arm only adds reds, and no existing reader changed. A first build broke four mutant anchors (l14, k1, k2, j1) by rewriting lines the kill check matches. I rewrote the patches to keep every old line byte for byte, and all 1613 mutants' anchors now match f37f's (r38k:k3, r38j:j2 and r38:c7 were already skipped on f37f, their lines rewritten by patch25l/25n; c7 gets a successor, c7b). Survivor n8 (DECL_FIRST's first declarator tracked) looked equivalent, since a tracked declarator without a `*` is never a pointer, until a typedef'd pointer type broke the argument: `volatile uptr x, *p; *x` with `typedef u32 *uptr`, where clang and f37g are clean and n8 is red (row N8f).
+
+Cost check (scratchpad tm_time.py): type_macros() over the ow tree's 1386 object-like header definitions takes 6 ms, and MAYBE_TYPES is empty there (the tree defines no type macros), so the new arms are inert on the real tree.
+
+Evidence so far: f37g (604539ca, build39.sh: gen31's 30 rows, doc33) self-test 2222 as expected (14:03:40Z-14:07:27Z); every kx38 shape on the patched copy as wanted (fixed misses OK-RED, MD5 MT6 still listed false positives, MD14 PQ1 PQ2 OK-CLEAN). chain38 (vg39, rg38 fin35 vs f37g over every shape, kc40 over muts_r38l + muts_r38o) is running.
+
+"Fixed" covers: the text legs' reading of the kx38 shapes on the candidate, against clang; not yet through rg38, the kill check, run36 or ow.
+
 ## 2026-12-10 (corona, 06:33Z-13:31Z): a pre-round self-audit finds three older masks; run35 stopped to fold them in
 
 run35 (fin35 = f36f) had been running 17 minutes when the round 26 self-audit, begun beside it, found its first mask, so I stopped it at 06:44:47Z (p4 only) rather than spend 20 hours on a checker already known short. Each finding below is older than round 25 (fin30 the same), each confirmed against clang (cls), each enqueued in OPEN-BUGS before any fix.
