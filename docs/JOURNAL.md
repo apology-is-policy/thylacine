@@ -1234,6 +1234,31 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-14 10:51Z onward: (dx) and (du) landed; (dz-a) witnesses, and two test designs the trace corrected
+
+**(dx) landed, Stratum 7e003ceb.** CI run 49262020747 was red only on T1.1 in two TSan jobs; the third, Linux clang TSan, never ran a test: `apt-get update` exited 100 on a 403 from packages.microsoft.com, a source the runner image ships and we do not use. Re-run once, it fails only T1.1 too. The workflow's bare `apt-get update` fails on any broken third-party source, so that is OPEN-BUGS (ec), folded into (dt)'s ci.yml change.
+
+**(du) landed, Stratum 3f1c675a.** The Pi: -Werror build with 0 warnings, ctest -j3 98/98 in 2538 s, each pin witness 10/10. CI run 49265345746 was red only on T1.1. Rebased onto (dx) (no file in common); the (du) and (dx) tests passed on the Mac with no new /tmp files. The Pi's /tmp census counted 258 new files: exactly (dy)'s leaks (257 crash keys and one f1deaf device), which (du)'s pre-(dx) base still had. I deleted them by exact name and time window. **(dy)'s second half is still open**: the shared sweep waits 6 h before taking a dead run's file, and my own failed witness runs left 14 pool and key files on the Mac.
+
+**(dz-a) WIP 2 and 3.** The three test_fs_windows window tests had asserted reads waiting on a commit window; under vote 202's contract a serial read goes through. They now assert the opposite: no wait and no EBUSY. A new engine hook fires when a serial read meets an open window, as the positive control (about 30,000 such reads per leg in the real-commit test). Rename's refuse-on-failed-check guard keeps a test through a one-shot dirent scan failure. The witnesses hold a sealer inside its seal window: the mini seal hook parks it, and the blocking form's locked-leg hook lets it go.
+
+Two of the test designs were wrong, and only the trace showed why:
+- The engine witness sometimes parked a second mini that nobody released, and failed on its 10 s bound. A per-seal trace (writer key, chain depth) showed it: ENG_CONSOLIDATE_THRESHOLD is 8. The reader's own insert and delete in rounds 2 and 3 left the chain at depth 8 entering round 4, so the writer's first insert sealed and its remaining nine crossed the threshold again. The runs that passed were the ones where that prepend lost the mini's trylock to the reader's locked leg. Each writer now stops at its own seal: 8 of 8 green.
+- The fs witness first used chmod as the writer. stat answered OK, but only after the 10 s park, and with no locked leg. An inode writer's seal can never meet an inode reader: both hold the inode index lock, and the mini runs inline in the writer. The race is across indexes, on the engine a dataset's inode, dirent and xattr indexes share, so the writer is now an xattr writer. Its first form aborted at unmount ("fs admission broken: ... took 8 puts ... claimed 0"): index writes under a mounted fs must be claimed, as raw_inode_alloc does.
+
+**Mutants (scratchpad dzmut.sh, dzmut2.sh).**
+- No locked leg: all six blocking witnesses red.
+- Serial scan_range waiting the window again: its three tests red.
+- Serial lookup waiting the window again: both lookup-window tests red.
+- Rename reading a failed check as "empty": its test red.
+- The locked leg forgetting the last key: the scan-resume test red.
+- The controls stayed green.
+Two legs needed a second pass. One named a test that does not exist; the harness says "no test ... named", which a grep for FAIL alone would have read as a pass. One anchor matched twice, so the mutant never applied and that leg ran as a second control.
+
+**Self-audit before the round.** The locked leg cannot answer a false ECORRUPT from a NULL root: concurrent_root warms it under commit_mu instead of answering EBUSY. The order serial_mu then commit_mu holds at every acquisition. The holders of commit_mu alone (debt_get, leaves_in_range, the root warm) never wait on serial_mu or on pins, so the locked leg's trylock spin always ends. The reference doc's "the serial scan_range's remaining caller is the listxattr fallback" had been stale for a while: it has seven callers.
+
+**Slips.** On macOS `find /tmp` does not descend the symlink, so my first deletion matched nothing; a recount caught it. A two-file patch script wrote the first file and stopped on the second file's ambiguous anchor; `git diff --stat` caught it before the rerun.
+
 ### 2026-12-14 09:12Z onward: (dl) landed; (du) cleared of the timeouts; three test defects and a real one on main
 
 **(dl) landed.** The third CI attempt of ci/dl-1 (run 48597745434) got macOS runners: off, asan and Manager green; all three TSan jobs fail only the T1.1 pair. Landed as the squash f15bb407 on Stratum main 204d8a65 (tree-equal to b47da68b). Codeberg is behind.
