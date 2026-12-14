@@ -11,8 +11,8 @@ test_dying_start runs on the boot thread, whose stack has no Thread bounds.
   A. Every object of type `struct test_dying` declared under kernel/test/ is a
      file-scope `static` declaration: the line starts `static struct
      test_dying`. Pointers to one are not slots.
-  B. Every test_dying_start call passes `&<slot>`, a slot A found in the same
-     file.
+  B. Every test_dying_start call passes `&<slot>` or `&<slot>[<index>]` (an
+     element of a static array is static), a slot A found in the same file.
   C. Every mention of `struct test_dying` and of `test_dying_start(` parses as
      one of the shapes above -- so a shape this parser misses fails here
      instead of escaping A or B -- and at least one call is found.
@@ -47,7 +47,7 @@ CALL = re.compile(r"\btest_dying_start\s*\(")
 QUAL = re.compile(r"\s*(?:const|volatile)\b")
 IDENT = re.compile(r"\s*([A-Za-z_]\w*)")
 STATIC_LINE = re.compile(r"static\s+")
-SLOT_ARG = re.compile(r"&\s*([A-Za-z_]\w*)")
+SLOT_ARG = re.compile(r"&\s*([A-Za-z_]\w*)(?:\s*\[[^\[\]]+\])?")
 # After a depth-0 comma in a declaration: a bare declarator of the same base
 # type (an object unless it starts with '*').
 NEXT_DECLARATOR = re.compile(r"\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*[,;=]")
@@ -286,6 +286,17 @@ def self_test():
                                           "        NULL, false);\n}\n")], 0),
         ("control: one in a comment or string",
          [("h", hdr), ("a.c", ok + "// struct test_dying x;\nconst char *s = \"struct test_dying y;\";\n")], 0),
+        ("control: elements of a static array",
+         [("h", hdr), ("a.c", "static struct test_dying g_v[2];\n"
+                              "void t(int i) {\n    test_dying_start(&g_v[i], fn, NULL, false);\n"
+                              "    test_dying_start(& g_v [1], fn, NULL, false);\n}\n")], 0),
+        ("an element of another file's array", [("h", hdr), ("a.c", ok + "void t2(void) {\n"
+                                                 "    test_dying_start(&g_w[0], fn, NULL, false);\n}\n")], 1),
+        ("an element of a stack array", [("h", hdr), ("a.c", ok + "void t2(void) {\n"
+                                          "    struct test_dying s[2];\n"
+                                          "    test_dying_start(&s[0], fn, NULL, false);\n}\n")], 2),
+        ("an element by arithmetic", [("h", hdr), ("a.c", "static struct test_dying g_v[2];\n"
+                                       "void t(void) {\n    test_dying_start(g_v + 1, fn, NULL, false);\n}\n")], 1),
         ("a slot on the stack", [("h", hdr), ("a.c", "void t(void) {\n    struct test_dying s;\n"
                                                     "    test_dying_start(&s, fn, NULL, false);\n}\n")], 2),
         ("a static slot in a function", [("h", hdr), ("a.c", "void t(void) {\n    static struct test_dying s;\n"

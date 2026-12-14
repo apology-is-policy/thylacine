@@ -133,15 +133,30 @@ static volatile u32  g_tsl_ran;
 static volatile int  g_tsl_ret;
 static u64           g_tsl_deadline;
 static struct Rendez g_tsl_rendez;
-static volatile bool g_tsl_exited;   // #109: terminal-park reap handshake
+// The consumer's own rendez backref as its tsleep returned. Read after the reap:
+// the slot thread is freed at its last switch-out, so it is never read after.
+static struct Rendez *volatile g_tsl_backref;
 
-static void tsl_consumer_entry(void) {
+// The consumer runs in a test_dying slot: a thread of a fresh Proc, so a kill
+// ends its tsleep (#811), and the runner's sweep kills and reaps one a failed
+// test left -- before the next test re-initialises the rendez it sleeps on.
+static struct test_dying g_tsl_slot;
+
+static void tsl_consumer_entry(void *arg) {
+    (void)arg;
     g_tsl_ran++;                                         // → 1: pre-tsleep
     g_tsl_ret = tsleep(&g_tsl_rendez, tsl_cond_check, NULL, g_tsl_deadline);
+    g_tsl_backref = __atomic_load_n(&current_thread()->rendez_blocked_on, __ATOMIC_RELAXED);
     g_tsl_ran++;                                         // → 2: post-tsleep
-    // #109: terminal EXITING park (was for(;;)sched()); boot reaps via
-    // test_kthread_join_free once it observes g_tsl_ran == 2.
-    test_kthread_park_terminal(&g_tsl_exited);
+}
+
+// Waits for the consumer's fn to return, then reaps it. False if it never
+// returned -- the slot is the sweep's then -- or if the reap failed.
+static bool tsl_reap(void) {
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_tsl_slot));
+    if (!test_dying_done(&g_tsl_slot)) return false;
+    test_dying_reap(&g_tsl_slot);
+    return g_tsl_slot.proc == NULL;
 }
 
 // ---------------------------------------------------------------------------
@@ -152,7 +167,7 @@ void test_tsleep_woken_before_deadline(void) {
     g_tsl_cond     = 0;
     g_tsl_ran      = 0;
     g_tsl_ret      = -1;
-    g_tsl_exited   = false;
+    g_tsl_backref  = &g_tsl_rendez;   // until the consumer records its own
     rendez_init(&g_tsl_rendez);
     // A far deadline — the wakeup must win this race.
     g_tsl_deadline = timer_now_ns() + 60ull * 1000000000ull;   // +60 s
@@ -160,19 +175,18 @@ void test_tsleep_woken_before_deadline(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = test_kthread_create(tsl_consumer_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_tsl_slot, tsl_consumer_entry, NULL, /*dead_now=*/false),
+                "start the consumer");
 
     // Yield to consumer: it runs, increments to 1, tsleeps (cond 0,
     // deadline far) → SLEEPING; sched picks boot back.
-    TEST_YIELD_UNTIL(g_tsl_ran >= 1u && consumer->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(g_tsl_ran >= 1u && test_dying_parked(&g_tsl_slot));
 
     TEST_EXPECT_EQ(g_tsl_ran, 1u,
         "consumer must have run once before sleeping");
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_tsl_slot),
         "consumer must be SLEEPING inside tsleep");
-    TEST_EXPECT_EQ(g_tsl_rendez.waiter, consumer,
+    TEST_ASSERT(test_dying_is(&g_tsl_slot, g_tsl_rendez.waiter),
         "consumer must be the rendez waiter");
 
     // Producer: set cond, wake. The wakeup beats the 60 s deadline.
@@ -180,14 +194,14 @@ void test_tsleep_woken_before_deadline(void) {
     int n = wakeup(&g_tsl_rendez);
 
     TEST_EXPECT_EQ(n, 1, "wakeup reported exactly one waiter woken");
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_tsl_slot),
         "consumer left the rendez after wakeup");
     TEST_ASSERT(g_tsl_rendez.waiter == NULL,
         "rendez waiter must be cleared after wakeup");
     // #811 (ARCH §8.8.1): the waker no longer clears rendez_blocked_on; the
     // owner clears it on its tsleep-resume under wait_lock. Until the consumer
     // resumes (the sched() below) its backref still points at the rendez.
-    TEST_ASSERT(consumer->rendez_blocked_on == &g_tsl_rendez,
+    TEST_ASSERT(test_dying_view(&g_tsl_slot).blocked_on == &g_tsl_rendez,
         "consumer rendez backref persists until the owner resumes (#811)");
 
     // Yield: consumer resumes inside tsleep, re-checks cond (now true),
@@ -198,11 +212,11 @@ void test_tsleep_woken_before_deadline(void) {
         "consumer must have run again post-wake");
     TEST_EXPECT_EQ(g_tsl_ret, TSLEEP_AWOKEN,
         "tsleep must return TSLEEP_AWOKEN — cond met before the deadline");
-    // #811: the owner cleared its backref on its tsleep-resume.
-    TEST_ASSERT(consumer->rendez_blocked_on == NULL,
-        "consumer rendez backref cleared on the owner's tsleep-resume (#811)");
 
-    TEST_KTHREAD_JOIN(consumer, &g_tsl_exited);
+    TEST_ASSERT(tsl_reap(), "the consumer returned and was reaped");
+    // #811: the owner cleared its backref on its tsleep-resume.
+    TEST_ASSERT(g_tsl_backref == NULL,
+        "consumer rendez backref cleared on the owner's tsleep-resume (#811)");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after consumer freed");
 }
@@ -215,7 +229,7 @@ void test_tsleep_timeout_via_tick(void) {
     g_tsl_cond     = 0;
     g_tsl_ran      = 0;
     g_tsl_ret      = -1;
-    g_tsl_exited   = false;
+    g_tsl_backref  = &g_tsl_rendez;   // until the consumer records its own
     rendez_init(&g_tsl_rendez);
     // A short deadline; boot never wakes the consumer — the scheduler-
     // tick scan must.
@@ -224,19 +238,18 @@ void test_tsleep_timeout_via_tick(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = test_kthread_create(tsl_consumer_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_tsl_slot, tsl_consumer_entry, NULL, /*dead_now=*/false),
+                "start the consumer");
 
     // Yield to consumer: runs, increments to 1, tsleeps (cond 0,
     // deadline +10 ms) → SLEEPING; sched picks boot back.
-    TEST_YIELD_UNTIL(g_tsl_ran >= 1u && consumer->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(g_tsl_ran >= 1u && test_dying_parked(&g_tsl_slot));
 
     TEST_EXPECT_EQ(g_tsl_ran, 1u,
         "consumer must have run once before sleeping");
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_tsl_slot),
         "consumer must be SLEEPING inside tsleep");
-    TEST_EXPECT_EQ(g_tsl_rendez.waiter, consumer,
+    TEST_ASSERT(test_dying_is(&g_tsl_slot, g_tsl_rendez.waiter),
         "consumer must be the rendez waiter");
 
     // Spin yielding until the timer-tick scan times the consumer out and
@@ -252,10 +265,10 @@ void test_tsleep_timeout_via_tick(void) {
         "tsleep must return TSLEEP_TIMEDOUT — deadline passed, no wakeup");
     TEST_ASSERT(g_tsl_rendez.waiter == NULL,
         "rendez waiter must be cleared after the timeout wake");
-    TEST_ASSERT(consumer->rendez_blocked_on == NULL,
-        "consumer rendez backref must be cleared after the timeout wake");
 
-    TEST_KTHREAD_JOIN(consumer, &g_tsl_exited);
+    TEST_ASSERT(tsl_reap(), "the consumer returned and was reaped");
+    TEST_ASSERT(g_tsl_backref == NULL,
+        "consumer rendez backref must be cleared after the timeout wake");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after consumer freed");
 }
@@ -713,4 +726,11 @@ void test_tickless_target_cnt(void) {
     // turns it into a fire-ASAP, so an overdue sleeper is serviced immediately.
     TEST_EXPECT_EQ(tickless_target_cnt(now, now - 500, backstop), now - 500,
         "past deadline -> selected as-is (the one-shot clamp fires it ASAP)");
+}
+
+// The runner's claim on this suite's slot: a consumer a failed test left is
+// killed and reaped by its sweep, which leaves its rendez empty for the next
+// test's init. Nothing else of it outlives the test, so there is no release.
+bool test_tsleep_owns_thread(const struct test_dying *d) {
+    return d == &g_tsl_slot;
 }

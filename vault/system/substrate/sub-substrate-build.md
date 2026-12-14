@@ -33,7 +33,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-10
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -1130,8 +1130,8 @@ runner's list for the whole boot and is read after every test ([[sub-substrate-k
 must have static storage, and the harness cannot tell a stack slot at run time: `test_dying_start` runs
 on the boot thread, whose stack has no Thread bounds. The check fails a build when an object of that
 type under `kernel/test/` is not a file-scope `static` declaration, when a `test_dying_start` call does
-not pass `&<slot>` for a static slot of the same file, or when a mention of the type or the call has a
-shape it cannot parse; and it fails when it finds no call at all, so a renamed call cannot make it pass
+not pass `&<slot>` or `&<slot>[<index>]` for a static slot of the same file (an element of a static
+array is static), or when a mention of the type or the call has a shape it cannot parse; and it fails when it finds no call at all, so a renamed call cannot make it pass
 vacuously.
 
 Since 2026-12-10 the same script checks the kernel test threads, which the runner lists because none can

@@ -2565,13 +2565,17 @@ static u8 g_txw_fill[TXW_FILL_MAX];
 
 static volatile u32  g_txw_ran;
 static volatile long g_txw_ret;
-static volatile bool g_txw_exited;
 
-static void txw_writer(void) {
+// The contender runs in a test_dying slot: a thread of a fresh Proc, so a kill
+// ends one parked in the role or room wait (each returns on its own Proc's
+// death, #811), and the runner's sweep kills and reaps one a failed test left.
+static struct test_dying g_txw_slot;
+
+static void txw_writer(void *arg) {
+    (void)arg;
     g_txw_ran++;
     g_txw_ret = cons_output_write(" ", 1);   // SPACE: see the filler note below
     g_txw_ran++;
-    test_kthread_park_terminal(&g_txw_exited);
 }
 
 void test_cons_tx_room_wait_and_deadline(void) {
@@ -2632,7 +2636,6 @@ void test_cons_tx_room_wait_and_deadline(void) {
     // --- (B) the room-wait I-9 wake -----------------------------------------
     g_txw_ran = 0;
     g_txw_ret = -999;
-    g_txw_exited = false;
 
     // Part (A) asserted only AFTER its unstall, and part (B) does the same --
     // it records into locals across the stalled window and asserts once the
@@ -2650,11 +2653,10 @@ void test_cons_tx_room_wait_and_deadline(void) {
     u32  b_cnt_full = cons_test_tx_ring_count();
     u32  waits0     = cons_test_tx_room_waits();
 
-    struct Thread *w = test_kthread_create(txw_writer);
+    bool w = test_dying_start(&g_txw_slot, txw_writer, NULL, /*dead_now=*/false);
     u32 b_waits = waits0, b_ran_parked = 0, b_cnt_parked = 0;
     u32 b_freed = 0, b_cnt_left = 0, b_ran_silent = 0;
-    if (w != NULL) {
-        ready(w);
+    if (w) {
         // Wait for the PARK ITSELF, not for a proxy. Inferring the park from
         // "it ran and has not finished" would be both timing-dependent and
         // vacuous if we freed a slot before the writer reached the wait. The
@@ -2683,7 +2685,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
     // and the join below would have nothing to join.
     u32  b_ran_done = 0;
     long b_ret      = -999;
-    if (w != NULL) {
+    if (w) {
         cons_tx_drain_from_irq();
         TEST_YIELD_UNTIL_SOFT(g_txw_ran >= 2u);
         b_ran_done = g_txw_ran;
@@ -2692,7 +2694,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
     cons_test_tx_ring_free(cap, true);
     u32 b_cnt_end = cons_test_tx_ring_count();
 
-    TEST_ASSERT(w != NULL, "thread_create");
+    TEST_ASSERT(w, "start the contender");
     TEST_EXPECT_EQ((u32)b_filled, cap, "ring filled to capacity without parking");
     TEST_EXPECT_EQ(b_cnt_full, cap, "ring full");
     TEST_ASSERT(b_waits > waits0, "the contender PARKED on the room-wait");
@@ -2707,7 +2709,8 @@ void test_cons_tx_room_wait_and_deadline(void) {
                    "cons_tx_drain_from_irq would instead time out and return 0");
     TEST_EXPECT_EQ(b_cnt_end, 0u, "filler discarded");
 
-    TEST_KTHREAD_JOIN(w, &g_txw_exited);
+    TEST_YIELD_UNTIL(test_dying_done(&g_txw_slot));
+    test_dying_reap(&g_txw_slot);
     cons_settle_mgr();
 }
 
@@ -5178,4 +5181,12 @@ void test_cons_caught_note_frozen_retry_waits(void) {
         "the retry after END waited for the held slot rather than taking the guard's -1");
     TEST_EXPECT_EQ(leg.rc, 1L, "once the holder let go, the retry took the slot and read the byte");
     TEST_ASSERT(!still_held, "the retry released the slot");
+}
+
+// The runner's claim on this suite's slot: a contender a failed test left is
+// killed and reaped by its sweep. The TX ring it wrote is the console's, which
+// every later writer shares and none re-initialises over a live one, so there
+// is no release.
+bool test_cons_owns_thread(const struct test_dying *d) {
+    return d == &g_txw_slot;
 }

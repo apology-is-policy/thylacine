@@ -354,6 +354,19 @@ bool test_dying_parked(const struct test_dying *d) {
     return test_thread_sleeping(d->proc, d->tid);
 }
 
+bool test_dying_is(const struct test_dying *d, const struct Thread *t) {
+    if (!d->proc || !t) return false;
+    irq_state_t s = proc_threads_lock(d->proc);
+    bool is = test_thread_by_tid_locked(d->proc, d->tid) == t;
+    proc_threads_unlock(d->proc, s);
+    return is;
+}
+
+struct test_thread_view test_dying_view(const struct test_dying *d) {
+    if (!d->proc) return (struct test_thread_view){ 0 };
+    return test_thread_view(d->proc, d->tid);
+}
+
 bool test_dying_done(const struct test_dying *d) {
     return __atomic_load_n(&d->done, __ATOMIC_ACQUIRE);
 }
@@ -379,18 +392,26 @@ static bool test_dying_reapable(const struct test_dying *d) {
            !test_proc_holds_tid(d->proc, d->tid) && test_proc_threads_freed(d->proc);
 }
 
-// The suites whose fixture the runner releases after every test, after the
-// sweep. A slot one owns that its test left unreaped is ended and reaped here,
-// and that release then frees what its thread used. end_waits ends the waits
-// such a thread sleeps in -- a second ender, for a thread its kill does not end
-// (a lost death check). A slot no suite owns, left unreaped, halts the suite
-// even once ended: its fixture has no release, and its test skipped the
-// teardown that thread could reach, which the next test would initialise over.
+// The suites that claim their slots. A slot one owns that its test left
+// unreaped is ended and reaped here; the suite's release, where it has one,
+// then frees what its thread used (the runner calls it after this sweep), and a
+// suite whose threads leave nothing a later test initialises over has none.
+// end_waits, where a suite has one, ends the waits such a thread sleeps in -- a
+// second ender, for a thread its kill does not end (a lost death check); with
+// none, such a thread is stranded and the suite stops. A slot no suite owns,
+// left unreaped, halts the suite even once ended: its fixture has no release,
+// and its test skipped the teardown that thread could reach, which the next
+// test would initialise over.
 static const struct {
     bool (*owns)(const struct test_dying *d);
     void (*end_waits)(const struct test_dying *d);
 } g_dying_suites[] = {
-    { test_9p_client_owns_thread, test_9p_client_end_waits },
+    { test_9p_client_owns_thread,     test_9p_client_end_waits },
+    { test_pipe_blocking_owns_thread, test_pipe_blocking_end_waits },
+    { test_poll_owns_thread,          NULL },
+    { test_srvconn_owns_thread,       NULL },
+    { test_cons_owns_thread,          NULL },
+    { test_tsleep_owns_thread,        NULL },
 };
 
 const char *test_dying_sweep(const char **why, const char **swept) {
@@ -408,7 +429,7 @@ const char *test_dying_sweep(const char **why, const char **swept) {
             test_dying_kill(d);
             TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
         }
-        if (!test_dying_done(d) && s >= 0) {
+        if (!test_dying_done(d) && s >= 0 && g_dying_suites[s].end_waits) {
             g_dying_suites[s].end_waits(d);
             TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
         }
@@ -465,6 +486,56 @@ static void test_harness_dying_start_refuses_an_unreaped_slot(void) {
     TEST_ASSERT(reaped, "premise: the first thread was reaped");
     TEST_ASSERT(restart, "control: a reaped slot starts again");
     TEST_ASSERT(!g_harness_slot.proc, "and that thread was reaped too");
+}
+
+// The by-tid reads of a slot's thread, driven with one asleep on a rendez:
+// test_dying_is names that thread and no other, test_dying_view sees its sleep,
+// and both read nothing once it is reaped. Asserts after the reap, so a red
+// leaves no thread asleep.
+static struct test_dying g_harness_read_slot;
+static struct Rendez     g_harness_read_rendez;
+static volatile bool     g_harness_read_go;
+static int harness_read_cond(void *arg) {
+    (void)arg;
+    return __atomic_load_n(&g_harness_read_go, __ATOMIC_ACQUIRE);
+}
+static void harness_read_sleeper(void *arg) {
+    (void)arg;
+    (void)sleep(&g_harness_read_rendez, harness_read_cond, NULL);
+}
+
+static void test_harness_dying_reads_name_only_its_thread(void) {
+    rendez_init(&g_harness_read_rendez);
+    __atomic_store_n(&g_harness_read_go, false, __ATOMIC_RELEASE);
+    struct test_dying *d = &g_harness_read_slot;
+    bool started = !d->proc &&
+                   test_dying_start(&g_harness_read_slot, harness_read_sleeper, NULL,
+                                    /*dead_now=*/false);
+    if (started) TEST_YIELD_UNTIL_SOFT(test_dying_parked(d));
+    bool parked = started && test_dying_parked(d);
+    struct Thread *waiter = g_harness_read_rendez.waiter;       // compared, never read
+    bool is      = parked && test_dying_is(d, waiter);
+    bool not_me  = test_dying_is(d, current_thread());
+    bool not_nil = test_dying_is(d, NULL);
+    struct test_thread_view v = test_dying_view(d);
+    bool seen = parked && v.present && v.state == THREAD_SLEEPING &&
+                v.blocked_on == &g_harness_read_rendez;
+    __atomic_store_n(&g_harness_read_go, true, __ATOMIC_RELEASE);
+    (void)wakeup(&g_harness_read_rendez);
+    if (started) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
+        if (test_dying_done(d)) test_dying_reap(d);
+    }
+    bool reaped    = started && !d->proc;
+    bool gone_is   = test_dying_is(d, waiter);
+    bool gone_seen = test_dying_view(d).present;
+
+    TEST_ASSERT(parked, "premise: the slot's thread slept on the rendez");
+    TEST_ASSERT(waiter != NULL && is, "test_dying_is names the slot's thread");
+    TEST_ASSERT(!not_me && !not_nil, "and no other thread, nor NULL");
+    TEST_ASSERT(seen, "test_dying_view sees it asleep on that rendez");
+    TEST_ASSERT(reaped, "premise: it was reaped");
+    TEST_ASSERT(!gone_is && !gone_seen, "a reaped slot names and shows no thread");
 }
 
 // The kernel-thread list and its sweep, driven with a thread of each end the
@@ -756,6 +827,7 @@ static void test_harness_scratch_is_runner_owned(void);     // beside test_scrat
 static void test_harness_scratch_freed_after_its_test(void);
 static void test_harness_scratch_held_while_a_child_may_read(void);
 static void test_harness_dying_start_refuses_an_unreaped_slot(void);   // beside test_dying_start, above
+static void test_harness_dying_reads_name_only_its_thread(void);
 
 // ---------------------------------------------------------------------------
 // Registry. Sentinel-terminated.
@@ -778,6 +850,7 @@ struct test_case g_tests[] = {
     { "harness.scratch_freed_after_its_test", test_harness_scratch_freed_after_its_test, false, NULL },
     { "harness.scratch_held_while_a_child_may_read", test_harness_scratch_held_while_a_child_may_read, false, NULL },
     { "harness.dying_start_refuses_an_unreaped_slot", test_harness_dying_start_refuses_an_unreaped_slot, false, NULL },
+    { "harness.dying_reads_name_only_its_thread", test_harness_dying_reads_name_only_its_thread, false, NULL },
     { "harness.kthread_free_leaves_the_list", test_harness_kthread_free_leaves_the_list, false, NULL },
     { "harness.kthread_sweep_lets_an_exited_thread_go", test_harness_kthread_sweep_lets_an_exited_thread_go, false, NULL },
     { "harness.kthread_sweep_lets_an_unrun_thread_go", test_harness_kthread_sweep_lets_an_unrun_thread_go, false, NULL },
@@ -4842,6 +4915,14 @@ void test_run_all(void) {
             uart_puts("P9-FIXTURE ");
             if (!current_test->failed)
                 test_fail("test left the 9P client fixture up (see P9-FIXTURE)");
+        }
+
+        // And the blocking-pipe suite's ends: a test that fails before its
+        // closes leaves them open (its consumers are the sweep's, above).
+        if (test_pipe_blocking_release()) {
+            uart_puts("PIPE-FIXTURE ");
+            if (!current_test->failed)
+                test_fail("test left the blocking-pipe fixture up (see PIPE-FIXTURE)");
         }
 
         // And a fixture Proc a test linked: one that fails before its unlink

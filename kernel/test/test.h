@@ -271,6 +271,11 @@ struct test_dying {
 bool test_dying_start(struct test_dying *d, void (*fn)(void *arg), void *arg,
                       bool dead_now);
 bool test_dying_parked(const struct test_dying *d);
+// The slot's thread, read under its Proc's threads lock: it is freed at its last
+// switch-out, so a test never keeps a pointer to it. test_dying_is compares t
+// with it (t is never read); both are false/empty once it is gone.
+bool test_dying_is(const struct test_dying *d, const struct Thread *t);
+struct test_thread_view test_dying_view(const struct test_dying *d);
 bool test_dying_done(const struct test_dying *d);
 void test_dying_kill(struct test_dying *d);
 void test_dying_reap(struct test_dying *d);
