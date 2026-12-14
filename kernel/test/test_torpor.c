@@ -759,8 +759,8 @@ void test_torpor_wake_counts_only_a_sleeper(void) {
 // stall ends. A second wake source then runs the waiter here, and it must wait on the
 // hold rather than leave the frame the wake can still reach.
 //
-// The wake is non-preemptible, so it needs its own CPU. In the test phase ready() stays
-// on this one and the secondaries stay parked, so it is placed and kicked.
+// The wake is non-preemptible, so it needs its own CPU. In the test phase ready() queues
+// it on this one and no peer is sure to wake, so it is placed on a peer and kicked.
 static volatile s64  g_tqw_woken;
 static volatile bool g_tqw_exited;
 static struct Proc  *g_tqw_proc;
@@ -809,8 +809,9 @@ void test_torpor_record_outlives_the_wake(void) {
         spin_unlock_irqrestore(&sleeper->wait_lock, ws);
     }
 
-    // ready() put it on this CPU, so this yield is what runs it. Done is read before the
-    // stall: done, with the stall still standing, means it left under the hold.
+    // The wake queued it on this CPU, so this yield runs it, unless an idle peer took it
+    // first; either way not on the waker's CPU, which is all it needs. Done is read
+    // before the stall: done, with the stall still standing, means it left under the hold.
     u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
     while (torpor_held_spins_for_test() == spins_before && !tq_done(0) &&
            torpor_wake_stalled_for_test() && timer_now_ns() < dl)
