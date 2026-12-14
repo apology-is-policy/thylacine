@@ -1408,6 +1408,81 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-14 19:03Z onward: (dy) part 2 landed (`a6c7bd2d`); (dt)'s deadlocks read one by one, and one was a real one, (ee)
+
+**The land.** `a6c7bd2d` is the squash of dy2 WIP 9 `aa517e6a`,
+fast-forwarded onto Stratum main `625e6638` by `iw/dy2-land.sh` (no
+force; GitHub `ls-remote` verified; `~/projects/stratum`
+fast-forwarded). Codeberg is behind.
+
+**A wrong cause in the entry above.** That entry says macOS asan was
+"cancelled twice by the matrix's fail-fast when TSan failed". It was
+not. `build-macos` sets `fail-fast: false` (ci.yml:98), and every
+attempt's annotation says the same thing: "The job was not acquired
+by Runner of type hosted even after multiple attempts". Attempt 1's
+asan and off jobs, and the reruns ending 19:15:54Z and 19:32:35Z,
+each stopped at exactly 15 minutes. GitHub had no macOS arm64 runner,
+so the job never ran, four times over. I had seen "cancelled" next to
+a failed TSan job and supplied a mechanism without opening the
+annotation. What caught it: after the third cancellation I read the
+matrix settings to see why a rerun would be cancelled again, and
+found fail-fast off.
+
+**macOS ASan here instead.** Under the workstation lease, the job's
+own options on dy2's tip: macOS 27.2.1, Apple clang 21.0.0. The build
+took 17 s; `ctest -j3` passed 100/100 in 687 s with no
+AddressSanitizer, LeakSanitizer or runtime-error line, and
+`test_tharness` links `libclang_rt.asan_osx_dynamic.dylib`. The land
+message says where it ran and why.
+
+**Two items the close had left in prose.** Round 4's notes called the
+Rust tool tests' `/tmp` names "out of scope". That is a disownment of
+the very class (dy) exists for, so it is now OPEN-BUGS (ef):
+`landing.rs:412`, `embed.rs:784/804`, `spawn.rs:936`, `tui.rs:6170/7297`
+make pid-named entries under `temp_dir()`, and nothing ages them out.
+The other is the round 2 gap, carried since then as "tracked": no
+witness exercises `rm_at`'s owner or same-device checks or its defence
+against a directory swapped for a link mid-walk. It is now (eg).
+
+**(dt): 41 deadlocks, read rather than switched off.** The new TLC
+matrix passes no `-deadlock`, and in Pi w3 41 clean cfgs over 13
+modules stopped on "Deadlock reached". The plan in OPEN-BUGS was
+`CHECK_DEADLOCK FALSE` wherever the trace showed a terminal state.
+Reading the traces showed why that plan was weak: BFS reports the
+first deadlock only, so one trace cannot show that every deadlock is
+terminal. Each module's Next now names the states a run may stop in,
+as PlusCal's `Terminating` does, and TLC's deadlock check stays on for
+everything else, in every cfg of the module present and future (dt
+WIP 8 `7823e664`):
+- `bptr`, `dcache_provisional`, `write_key_liveness`, `evac`: the
+  protocol's own end.
+- `quorum` (idle and unmounted) and `roster` (no session): Crash is
+  enabled in flight, so today only the budgets end a run.
+- `clone`, `clone_refs`, `cold_rollback`, `dataset`, `dead_list`,
+  `metadata_nonce`, `snapshot`: any state, because each step is one
+  whole API call. This is the same as `CHECK_DEADLOCK FALSE`, stated
+  once per module.
+
+**(ee): the one that was not a budget.** evac's trace is three steps:
+`BeginEvacuation(1)`, `RemoveDirectly(3)`, stop. Device 1 is
+EVACUATING with both blocks, and the only ONLINE survivor, 2, already
+holds both, so nothing can move and the model has no abort. The code
+refuses that remove: `stm_pool_remove_device_locked` returns
+`STM_EBUSY` while any slot is EVACUATING (R17 P2-2). So the code is
+safe and the model was not. The model lacked the guard, and its
+comment called P2-2 "defense-in-depth against operator confusion, not
+a spec obligation". That is true of the invariants and false of
+progress, and it read as permission to delete the guard that lets an
+evacuation finish. `RemoveDirectly` now carries the guard behind
+`RemoveRefusesDuringEvac`. A new mutant,
+`evac_remove_during_evac_buggy.cfg`, drops it and must stop on
+"Deadlock reached". Had the deadlocks been switched off as planned,
+this one would have been switched off with them.
+
+**Running.** Pi w6 re-measures the 128 cfgs these modules own, plus
+the 16 mutants with no EXPECT line. Aux shared the Pi from 19:16:43Z
+to 19:17:30Z, so a w6 timeout in that window counts as contended.
+
 ### 2026-12-14 13:56Z to 15:00Z: (dz) closed -- (dz-b) landed; a mutant every test passed
 
 **(dz-b) landed on Stratum main as 625e6638** (the squash of dzb WIP 1-3,
