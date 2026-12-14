@@ -471,7 +471,7 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   Deleting the state gate lets an IRQ return end an exit tail on a
   kthread-shaped path; `proc.exit_tail_runs_to_its_end` fails without it.
 - **The park-commit re-check (#363).** `sched_idle_park` loops
-  `while (cpu_has_surplus_for_kick(cs)) sched();` before arming and
+  `while (cpu_has_queued_work(cs)) sched();` before arming and
   parking. Deleting it re-opens a park of up to the tickless backstop
   over the CPU's *own* just-requeued thread — there is no IPI for a local
   self-requeue. The loop must stay deref-free and must not consume

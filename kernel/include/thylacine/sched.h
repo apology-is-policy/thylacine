@@ -336,14 +336,19 @@ bool sched_remove_from_cpu_for_test(unsigned cpu, struct Thread *t);
 //   - sched_clear_need_resched_for_test (RW-11 SA-1b): clears a CPU's
 //     need_resched so a unit test can establish a clean baseline before
 //     exercising the same-CPU wake-preempt path.
+//   - sched_cpu_has_queued_work_for_test (TI-4c): is any thread queued on
+//     `cpu`'s non-IDLE bands, pinned or not -- what the idle park's re-check
+//     and the yield hint ask.
 //   - sched_cpu_has_surplus_for_test (TI-4c): the busy-tick overload-kick
-//     decision for `cpu` -- true iff a non-IDLE run-tree band head is non-NULL
-//     (migratable surplus). The unit test asserts a queued NORMAL thread makes
-//     it true and a band-IDLE thread does not.
+//     decision for `cpu` -- true iff a non-IDLE band holds a thread that is not
+//     cpu_pinned (what a woken peer's try_steal could take). False, with
+//     *contended_out set, when a peer held the run-tree lock and nothing was
+//     looked at.
 #ifdef KERNEL_TESTS
 bool sched_need_resched_pending(unsigned cpu);
 void sched_clear_need_resched_for_test(unsigned cpu);
-bool sched_cpu_has_surplus_for_test(unsigned cpu);
+bool sched_cpu_has_queued_work_for_test(unsigned cpu);
+bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out);
 void sched_set_need_resched_for_test(unsigned cpu);   // #360 gate test
 #endif /* KERNEL_TESTS */
 
@@ -413,8 +418,8 @@ u64 sched_cpu_ctxt(unsigned cpu);
 // runnable on the calling CPU, requeue the caller (sched() with prev RUNNING
 // -- the modeled StartSwitch kind="yield") and dispatch it; if the only local
 // tree occupant is the pinned idle, return false WITHOUT switching (skipping
-// the pointless idle bounce). Lock-free advisory peek (the TI-4c
-// cpu_has_surplus_for_kick predicate); a hint, never a fairness guarantee.
+// the pointless idle bounce). Lock-free advisory peek (the
+// cpu_has_queued_work head predicate); a hint, never a fairness guarantee.
 // Returns whether it dispatched.
 bool sched_yield_hint(void);
 

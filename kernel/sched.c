@@ -188,7 +188,7 @@ static bool g_sched_hetero;
 // with the run-tree helpers.
 static bool in_run_tree(struct CpuSched *cs, struct Thread *t);
 static void unlink(struct CpuSched *cs, struct Thread *t);
-static bool cpu_has_surplus_for_kick(struct CpuSched *cs);
+static bool cpu_has_queued_work(struct CpuSched *cs);
 
 // P2-Cd: per-CPU preemption signal. Each CPU's timer IRQ sets its own slot
 // (sched_tick); preempt_check_irq on the same CPU reads + clears it. #866 F1
@@ -2810,7 +2810,7 @@ void sched_idle_park(bool tickless) {
     // park behaves as before. The steal is sched_alpha.tla's idle-CPU Steal
     // and sched_rebalance.tla's Pull; the park after the loop is unchanged.
     for (;;) {
-        while (cpu_has_surplus_for_kick(cs))
+        while (cpu_has_queued_work(cs))
             sched();
         if (!g_sched_notify_enabled || !sched_has_runnable_work()) break;
         u64 nctxt0 = __atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED);
@@ -2900,30 +2900,71 @@ void sched_idle_park(bool tickless) {
     spin_unlock_irqrestore(NULL, s);
 }
 
-// TI-4c: does THIS CPU hold queued work a parked peer could steal? Reads ONLY
-// the non-IDLE band HEAD pointers (the sched_has_runnable_work lock-free
-// discipline -- never derefs a Thread, so it is safe from the IRQ-context tick
-// without the run-tree lock; a racy stale read only costs a benign spurious or
-// skipped kick, self-correcting next tick). A non-NULL INTERACTIVE/NORMAL head
-// is a RUNNABLE thread queued BEHIND the running current (current is unlinked
-// while running) = genuine migratable surplus. SCHED_BAND_IDLE is excluded: it
-// holds this CPU's pinned idle (unstealable) and at most a best-effort IDLE-band
-// thread (not worth a cross-CPU kick at v1.0; the boot/IPC workload is NORMAL
-// band). Band-aware by scanning the real-work bands; the kicked peer's try_steal
-// then pulls the highest band first. Affinity-ready: the per-thread mask gate
-// lives in try_steal's victim pick (thread_may_run_on) -- this is only the cheap
-// "is there anything to push" pre-check.
-static bool cpu_has_surplus_for_kick(struct CpuSched *cs) {
+// Is anything queued on THIS CPU in a non-IDLE band? Reads ONLY the band HEAD
+// pointers (the sched_has_runnable_work lock-free discipline -- never derefs a
+// Thread, so it is safe without the run-tree lock; a racy stale read only costs
+// a benign spurious or skipped look). A non-NULL INTERACTIVE/NORMAL head is a
+// RUNNABLE thread queued BEHIND the running current (current is unlinked while
+// running), pinned or not. SCHED_BAND_IDLE is excluded: it holds this CPU's
+// pinned idle and at most best-effort IDLE-band work. This is the question the
+// idle park's re-check and sched_yield_hint ask, where a pinned thread queued
+// here must count: this CPU is the only one that can run it.
+static bool cpu_has_queued_work(struct CpuSched *cs) {
     return __atomic_load_n(&cs->run_tree[SCHED_BAND_INTERACTIVE], __ATOMIC_RELAXED) ||
            __atomic_load_n(&cs->run_tree[SCHED_BAND_NORMAL], __ATOMIC_RELAXED);
 }
 
+// TI-4c: does THIS CPU hold queued work a parked peer could steal? try_steal's
+// own predicate: a thread in INTERACTIVE or NORMAL that is not cpu_pinned,
+// found by walking past the pinned ones. A pinned head alone is not surplus: a
+// peer kicked for it wakes, takes nothing and parks again, every busy tick.
+// The head check keeps the common nothing-queued tick lock-free. The walk
+// derefs queued Threads, so it holds cs->lock. Every holder of that lock on
+// this CPU masks IRQs, so on the tick only a peer can hold it: the walk takes
+// it with spin_trylock, and a held lock means no kick this tick (and
+// *contended_out, when asked) -- the holder is a peer stealing from this tree,
+// placing onto it, taking a thread off it or reading it, and the next tick
+// looks again. The walk ends at the first unpinned thread, so it passes at
+// most this CPU's queued pinned threads. Stealer-agnostic: thread_may_run_on
+// is asked per stealer in try_steal (always true today). The kicked peer's
+// try_steal then pulls the highest band first.
+static bool cpu_has_surplus_for_kick(struct CpuSched *cs, bool *contended_out) {
+    if (contended_out) *contended_out = false;
+    if (!cpu_has_queued_work(cs)) return false;
+    if (!spin_trylock(&cs->lock)) {
+        if (contended_out) *contended_out = true;
+        return false;
+    }
+    bool found = false;
+    for (unsigned b = SCHED_BAND_INTERACTIVE; b <= SCHED_BAND_NORMAL && !found; b++) {
+        for (struct Thread *t = cs->run_tree[b]; t; t = t->runnable_next) {
+            if (!t->cpu_pinned) {
+                found = true;
+                break;
+            }
+        }
+    }
+    spin_unlock(&cs->lock);
+    return found;
+}
+
 #ifdef KERNEL_TESTS
-// Test accessor (TI-4c): expose the static surplus-kick decision for `cpu` so a
-// unit test can assert it. Bounds-checked; false for an OOB/uninitialized CPU.
-bool sched_cpu_has_surplus_for_test(unsigned cpu) {
+// Test accessors (TI-4c): the two predicates for `cpu`. Bounds-checked; false
+// for an OOB/uninitialized CPU. The kick's runs with IRQs masked, as on the
+// tick: holding a run-tree lock with IRQs on would let an IRQ on this CPU spin
+// on it for good.
+bool sched_cpu_has_queued_work_for_test(unsigned cpu) {
     if (cpu >= DTB_MAX_CPUS || !g_cpu_sched[cpu].initialized) return false;
-    return cpu_has_surplus_for_kick(&g_cpu_sched[cpu]);
+    return cpu_has_queued_work(&g_cpu_sched[cpu]);
+}
+
+bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out) {
+    if (contended_out) *contended_out = false;
+    if (cpu >= DTB_MAX_CPUS || !g_cpu_sched[cpu].initialized) return false;
+    irq_state_t s = spin_lock_irqsave(NULL);
+    bool surplus = cpu_has_surplus_for_kick(&g_cpu_sched[cpu], contended_out);
+    spin_unlock_irqrestore(NULL, s);
+    return surplus;
 }
 #endif /* KERNEL_TESTS */
 
@@ -2939,11 +2980,12 @@ bool sched_cpu_has_surplus_for_test(unsigned cpu) {
 // osyield calls per go build). Pre-#363 the cost was far worse -- a park up
 // to the tickless backstop over the requeued yielder (the #33-audit F1).
 //
-// The peek reuses cpu_has_surplus_for_kick (TI-4c): non-idle band heads only,
-// relaxed loads, never a Thread deref. Band IDLE is deliberately excluded --
-// it holds the pinned idle (+ at most best-effort work, which the tick path
-// serves at slice granularity); yielding to it is never useful. In the model
-// the skipped call is a stutter (no state change), trivially safe.
+// The peek is cpu_has_queued_work: non-idle band heads only, relaxed loads,
+// never a Thread deref. A pinned thread queued here counts, since only this
+// CPU can run it (the kick's predicate skips it). Band IDLE is deliberately
+// excluded -- it holds the pinned idle (+ at most best-effort work, which the
+// tick path serves at slice granularity); yielding to it is never useful. In
+// the model the skipped call is a stutter (no state change), trivially safe.
 //
 // Advisory by design, racy in both directions, both benign:
 //   - stale non-NULL (the queued thread was just stolen): sched() re-picks
@@ -2976,7 +3018,7 @@ bool sched_cpu_has_surplus_for_test(unsigned cpu) {
 // tests; the syscall handler discards it and returns 0 (POSIX sched_yield).
 bool sched_yield_hint(void) {
     struct CpuSched *cs = this_cpu_sched();
-    if (!cpu_has_surplus_for_kick(cs)) return false;
+    if (!cpu_has_queued_work(cs)) return false;
     sched();
     return true;
 }
@@ -3049,7 +3091,7 @@ void sched_tick(void) {
     // work itself via preempt) and gated on g_sched_notify_enabled so the
     // in-kernel test phase stays UP-quiescent.
     struct CpuSched *cs = &g_cpu_sched[cpu];
-    if (g_sched_notify_enabled && t != cs->idle && cpu_has_surplus_for_kick(cs))
+    if (g_sched_notify_enabled && t != cs->idle && cpu_has_surplus_for_kick(cs, NULL))
         (void)sched_notify_idle_peer();
 }
 

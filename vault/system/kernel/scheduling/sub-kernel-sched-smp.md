@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
 validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-11-20
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -174,7 +174,7 @@ Four parts of that are load-bearing rather than incidental:
 
 - The **flag before the arm and the WFI** is the register-then-observe
   that makes the arm-race safe ([[spec-sched-tickless]]).
-- The **#363 re-check loop** (`while (cpu_has_surplus_for_kick(cs)) sched();`)
+- The **#363 re-check loop** (`while (cpu_has_queued_work(cs)) sched();`)
   stops the CPU parking over its *own* just-requeued thread. `sched()`
   picks before it requeues prev, so a slice-expiry preempt of a thread on
   an otherwise-empty queue dispatches this idle and the preempted thread
@@ -219,6 +219,18 @@ millisecond anyway. Without it, queued work stranded on a busy CPU until
 the backstop — a 2.4x boot slowdown. The fix is the Linux NO_HZ_IDLE
 shape: a **still-ticking busy** CPU with surplus queued work and a parked
 peer kicks one peer to come steal.
+
+Surplus is what a peer could take. `cpu_has_surplus_for_kick` walks the
+INTERACTIVE and NORMAL bands past `cpu_pinned` threads, as `try_steal`
+does, so a CPU whose queued work is all pinned does not kick (operator
+vote M82, 2026-12-14; before it, a pinned head sent a peer an IPI every
+busy tick for nothing, and no back-off state was added instead). The walk
+dereferences queued Threads, so it holds the run-queue lock, taken with
+`spin_trylock` from the tick ([[lock-runq]]): a held lock means no kick
+this tick. The lock-free head read before it, `cpu_has_queued_work`, asks
+a different question -- is anything queued here at all -- and the #363
+loop and `sched_yield_hint` ask that one, because a pinned thread queued
+on a CPU is work only that CPU can run.
 
 **Secondary bring-up** (`kernel/smp.c`). PSCI `CPU_ON` at the computed PA
 of the `secondary_entry` trampoline; the trampoline flips `g_cpu_online`,

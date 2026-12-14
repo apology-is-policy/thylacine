@@ -1464,43 +1464,98 @@ void test_sched_a_waking_peer_steals_only_an_unpinned_thread(void) {
 
 // scheduler.cpu_surplus_for_kick  (TI-4c)
 //   The busy-tick overload kick (sched_rebalance.tla::Overload) fires only when
-//   THIS CPU holds surplus -- a RUNNABLE thread queued in a non-IDLE band behind
-//   the running current. cpu_has_surplus_for_kick is that decision; it reads band
-//   heads only, so a pinned head counts though no peer can steal it. The threads
-//   here are pinned, so no peer's idle takes one mid-test.
-//   Assert: a queued NORMAL thread makes it TRUE; a band-IDLE thread does NOT
-//   (the per-CPU idle + best-effort IDLE work are never a cross-CPU kick
-//   reason); removal returns it to FALSE. thread_may_run_on (the inert affinity-
+//   THIS CPU holds work a parked peer could steal: a thread that is not
+//   cpu_pinned in a non-IDLE band, which is what try_steal takes. The idle
+//   park's re-check and sched_yield_hint ask whether anything is queued at all,
+//   and must count a pinned thread. Assert: nothing queued -> neither; a pinned
+//   NORMAL thread alone -> queued, not surplus; an unpinned thread readied behind
+//   it (fresh threads tie on vd_t and insert_sorted keeps a tie in order) ->
+//   surplus, so the look goes past the head; a band-IDLE thread -> neither (the
+//   per-CPU idle + best-effort IDLE work are never a cross-CPU kick reason).
+//   Each look runs with IRQs masked, so no tick on this CPU runs a queued
+//   thread. A peer can still take the unpinned thread, or hold this tree's lock,
+//   which makes the look answer "no" without looking: such a try is repeated,
+//   and each leg must have one clean try. thread_may_run_on (the inert affinity-
 //   ready gate) is exercised on the placement path by ready_on_cross_cpu_enqueue.
-void test_sched_cpu_surplus_for_kick(void) {
-    unsigned self = smp_cpu_idx_self();
+static volatile bool g_sk_exited;
 
-    // Baseline: with no queued non-idle work on self, no surplus to kick.
-    TEST_EXPECT_EQ(sched_cpu_has_surplus_for_test(self), false,
+static void sk_unpinned(void) {
+    test_kthread_park_terminal(&g_sk_exited);
+}
+
+// Readies `pinned`, then `unpinned` if given, on `self`; asks both predicates;
+// takes the threads off again -- all with IRQs masked. True if the look was
+// clean: the lock was free, and `unpinned` was still queued after it (a thread
+// a peer takes runs there and parks for good, so still queued after the look
+// means queued throughout it).
+static bool sk_look(unsigned self, struct Thread *pinned, struct Thread *unpinned,
+                    bool *queued, bool *surplus) {
+    bool contended = false;
+    irq_state_t s = spin_lock_irqsave(NULL);
+    ready_on(self, pinned);
+    if (unpinned) ready_on(self, unpinned);
+    *queued = sched_cpu_has_queued_work_for_test(self);
+    *surplus = sched_cpu_has_surplus_for_test(self, &contended);
+    bool stayed = !unpinned || sched_in_cpu_tree(self, unpinned);
+    sched_remove_if_runnable(pinned);
+    if (unpinned) sched_remove_if_runnable(unpinned);
+    spin_unlock_irqrestore(NULL, s);
+    return stayed && !contended;
+}
+
+void test_sched_cpu_surplus_for_kick(void) {
+    static const unsigned tries = 8;
+    unsigned self = smp_cpu_idx_self();
+    bool contended = false;
+
+    // Baseline: with no queued non-idle work on self, neither predicate holds.
+    TEST_EXPECT_EQ(sched_cpu_has_queued_work_for_test(self), false,
+        "nothing queued when self's non-idle bands are empty");
+    TEST_EXPECT_EQ(sched_cpu_has_surplus_for_test(self, &contended), false,
         "no surplus when self's non-idle bands are empty");
 
-    // A queued NORMAL work thread is surplus -> kick-eligible.
-    struct Thread *work = sched_test_kthread(sched_test_thread_a);
-    TEST_ASSERT(work != NULL, "thread_create(work) failed");   // default NORMAL
-    ready(work);
-    TEST_EXPECT_EQ(sched_cpu_has_surplus_for_test(self), true,
-        "a queued NORMAL thread is kick surplus");
-    sched_remove_if_runnable(work);
-    TEST_EXPECT_EQ(sched_cpu_has_surplus_for_test(self), false,
-        "surplus clears when the queued work is removed");
+    // A pinned NORMAL thread alone: queued work, but nothing a peer can take.
+    bool clean = false, queued = false, surplus = true;
+    for (unsigned i = 0; i < tries && !clean; i++) {
+        struct Thread *pinned = sched_test_kthread(sched_test_thread_a);   // default NORMAL
+        TEST_ASSERT(pinned != NULL, "thread_create(pinned) failed");
+        clean = sk_look(self, pinned, NULL, &queued, &surplus);
+        thread_free(pinned);
+    }
+    TEST_ASSERT(clean, "premise: a look at the pinned thread found the run-tree lock free");
+    TEST_EXPECT_EQ(queued, true, "a queued pinned NORMAL thread is queued work");
+    TEST_EXPECT_EQ(surplus, false, "a pinned NORMAL thread alone is NOT kick surplus");
 
-    // A band-IDLE thread is NOT surplus (the kick excludes the IDLE band: it
+    // An unpinned thread behind it: the look goes past the pinned head.
+    clean = false;
+    surplus = false;
+    for (unsigned i = 0; i < tries && !clean; i++) {
+        __atomic_store_n(&g_sk_exited, false, __ATOMIC_RELAXED);
+        struct Thread *pinned = sched_test_kthread(sched_test_thread_a);
+        TEST_ASSERT(pinned != NULL, "thread_create(pinned) failed");
+        struct Thread *unpinned = test_kthread_create(sk_unpinned);
+        if (!unpinned) thread_free(pinned);
+        TEST_ASSERT(unpinned != NULL, "thread_create(unpinned) failed");
+        clean = sk_look(self, pinned, unpinned, &queued, &surplus);
+        thread_free(pinned);
+        TEST_ASSERT(ws_free(unpinned, &g_sk_exited), "control: the unpinned thread was freed");
+    }
+    TEST_ASSERT(clean, "premise: a look saw the unpinned thread queued with the lock free");
+    TEST_EXPECT_EQ(surplus, true,
+        "an unpinned thread queued behind a pinned head IS kick surplus");
+
+    // A band-IDLE thread is neither (both predicates exclude the IDLE band: it
     // holds the pinned idle + at most best-effort work, never worth a kick).
     struct Thread *idle_band = sched_test_kthread(sched_test_thread_b);
     TEST_ASSERT(idle_band != NULL, "thread_create(idle_band) failed");
     idle_band->band = SCHED_BAND_IDLE;
     ready(idle_band);
-    TEST_EXPECT_EQ(sched_cpu_has_surplus_for_test(self), false,
-        "a band-IDLE thread is NOT a cross-CPU kick reason");
+    bool idle_queued = sched_cpu_has_queued_work_for_test(self);
+    bool idle_surplus = sched_cpu_has_surplus_for_test(self, &contended);
     sched_remove_if_runnable(idle_band);
-
-    thread_free(work);
     thread_free(idle_band);
+    TEST_EXPECT_EQ(idle_queued, false, "a band-IDLE thread is not queued work");
+    TEST_EXPECT_EQ(idle_surplus, false, "a band-IDLE thread is NOT a cross-CPU kick reason");
 }
 
 // scheduler.yield_fast_path_no_work  (#33)
@@ -1509,7 +1564,7 @@ void test_sched_cpu_surplus_for_kick(void) {
 //   affordable from spin loops (the pinned in-tree idle is NOT competition; an
 //   unconditional sched() would bounce through it and back). A queued
 //   band-IDLE thread is likewise not competition -- the predicate is
-//   cpu_has_surplus_for_kick, and band IDLE holds the pinned idle + at most
+//   cpu_has_queued_work, and band IDLE holds the pinned idle + at most
 //   best-effort work that the tick path serves at slice granularity.
 void test_sched_yield_fast_path_no_work(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,

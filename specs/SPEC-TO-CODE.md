@@ -1760,7 +1760,7 @@ on_cpu handoff, stealing, and `Place`. TLC-green (2-CPU + 3-CPU cfgs).
 
 `SYS_YIELD` (#33) adds NO spec change: `sched_yield_hint`'s dispatch path IS
 `StartSwitch(kind="yield")`, and its fast path (skip `sched()` when the only
-local tree occupant is the pinned idle — the TI-4c `cpu_has_surplus_for_kick`
+local tree occupant is the pinned idle — the `cpu_has_queued_work` head
 peek) is a model *stutter* (no state change), trivially within the envelope.
 
 Pre-commit gate: `sched_alpha.cfg` + `sched_alpha_3cpu.cfg` clean on any
@@ -2470,14 +2470,25 @@ busy-side push of ALREADY-QUEUED work to an idle peer, the leg the 1 kHz periodi
 tick used to cover by pull-polling (its removal at TI-3 was the 2.4x boot
 regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25.2.
 
-### Model ↔ impl (impl LANDED at TI-4c — `kernel/sched.c::sched_tick` + `cpu_has_surplus_for_kick`)
+### Model ↔ impl (impl LANDED at TI-4c — `kernel/sched.c::sched_tick` + `cpu_has_surplus_for_kick`; the predicate refined 2026-12-14)
 
-- `surplus[cpu]` ↔ `cpu_has_surplus_for_kick(cs)`: a non-NULL INTERACTIVE/NORMAL
-  `run_tree[]` head (the running thread is unlinked while running, so a queued
-  head IS the migratable surplus). Lock-free relaxed head read (the
-  `sched_has_runnable_work` discipline).
+- `surplus[cpu]` ↔ `cpu_has_surplus_for_kick(cs, NULL)` (since 2026-12-14,
+  operator vote M82): a thread in an INTERACTIVE/NORMAL `run_tree[]` band that
+  is not `cpu_pinned` -- `try_steal`'s own predicate, found by walking past the
+  pinned threads under `spin_trylock(&cs->lock)` (a held lock: no kick this
+  tick). Its pre-check is the lock-free relaxed head read `cpu_has_queued_work`
+  (the `sched_has_runnable_work` discipline). Until 2026-12-14 the head read WAS
+  the predicate, so a pinned head counted: `buggy_pinned` below.
+- `pinned[cpu]` ↔ a `cpu_pinned` thread queued in that CPU's INTERACTIVE/NORMAL
+  bands (a per-CPU kthread, a pinned test thread): `cpu_has_queued_work` sees
+  it, the kick's predicate and `try_steal` walk past it. `DrainPinned` is that
+  CPU running it, unfair like `DrainLocally`.
+- `futile` ↔ a kick whose peer's `try_steal` finds nothing to take: an IPI and a
+  wake-and-repark, every busy tick under the old predicate. The model's kick is
+  atomic; in the kernel a race (the work runs locally between the look and the
+  IPI) can still waste one kick, never one per tick.
 - `Overload(b, i)` ↔ the busy CPU's `sched_tick` tail: `if (g_sched_notify_enabled
-  && t != cs->idle && cpu_has_surplus_for_kick(cs)) sched_notify_idle_peer();` —
+  && t != cs->idle && cpu_has_surplus_for_kick(cs, NULL)) sched_notify_idle_peer();` —
   detects surplus + (inside the reused `sched_notify_idle_peer`) an idle peer
   (`idle_in_wfi`) and kicks it (`IPI_RESCHED`) to `try_steal`. The kick lifts the
   peer's park exactly as `sched_tickless`'s `PlaceWork` does (register-then-
@@ -2516,17 +2527,26 @@ regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25
 - `sched_rebalance_buggy_nolift.cfg` (`BUGGY_KICK_NO_LIFT = TRUE`) ↔ the kick
   pushes work but does not lift the peer's park. `NoLostWake` (~(parked ∧
   pending)) VIOLATED — the register-then-observe obligation the kick must honor.
+- `sched_rebalance_buggy_pinned.cfg` (`BUGGY_KICK_PINNED = TRUE`) ↔ the kick's
+  predicate before 2026-12-14, the band head, which counts a pinned head: with
+  only pinned work queued the kick still wakes a peer, which takes nothing.
+  `NoFutileKick` (~futile) VIOLATED.
 
 ### TLC posture
 
 - `sched_rebalance.cfg` (clean, 3 CPUs): `TypeOK` + `NoLostWake` +
   `PendingImpliesNotRunning` + `SurplusImpliesRunning` + `ParkedImpliesRegistered`
-  + `RunningImpliesNotParked` + the `EventuallyParallelized` liveness (WF on
-  `Overload` + `Dispatch`). GREEN — 117 distinct states (295 generated; 289
-  before `Pull`, whose targets Overload + Dispatch already reach).
+  + `RunningImpliesNotParked` + `PinnedImpliesRunning` + `NoFutileKick` + the
+  `EventuallyParallelized` liveness (WF on `Overload` + `Dispatch`). GREEN — 153 distinct
+  states (419 generated) with `pinned`; 117 distinct (295 generated) before it, 289
+  generated before `Pull`, whose targets Overload + Dispatch already reach.
 - `sched_rebalance_buggy_nokick.cfg` (2 CPUs): `EventuallyParallelized` VIOLATED
-  (19 distinct with `Pull`, 15 before: an unfair pull may never fire).
-- `sched_rebalance_buggy_nolift.cfg` (2 CPUs): `NoLostWake` VIOLATED.
+  (26 distinct states, 48 generated with `pinned`; 19 distinct with `Pull`, 15 before: an unfair pull may
+  never fire).
+- `sched_rebalance_buggy_nolift.cfg` (2 CPUs): `NoLostWake` VIOLATED (24 distinct states, depth 4).
+- `sched_rebalance_buggy_pinned.cfg` (2 CPUs): `NoFutileKick` VIOLATED (24 distinct states, depth 4).
+- 2026-12-14 throwaway check on the `pinned` change: `Block` without its
+  `~pinned[c]` guard -> `PinnedImpliesRunning` VIOLATED (21 distinct states, depth 3).
 - 2026-11-20 throwaway checks on the `Pull` change: dropping `~parked[i]` ->
   `ParkedImpliesRegistered` violated (and `RunningImpliesNotParked` with that
   invariant removed); an `OnlyProducerRuns` invariant under `BUGGY_NO_KICK` ->
