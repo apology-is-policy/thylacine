@@ -179,6 +179,16 @@ bool test_kthread_join_free(struct Thread *t, volatile bool *exited) {
     return true;
 }
 
+bool test_kthread_claim_free(struct Thread *t) {
+    (void)sched_claim_for_test(t);
+    if (!thread_free_allowed(t)) {
+        test_fail("a readied kernel thread is in no run tree and has not exited: nothing is freed");
+        return false;
+    }
+    thread_free(t);
+    return true;
+}
+
 static struct test_case *current_test;   // defined with the runner, below
 
 // The kernel threads tests make (test_kthread_create*), for the runner's check
@@ -290,15 +300,15 @@ const char *test_kthread_sweep(const char **why, const char **swept) {
     // Nothing is touched while one runs: it could ready or free another.
     const char *live = test_kthreads_live(why);
     if (live) return live;
-    // An unrun thread may be readied and not yet picked: each comes off every
-    // run tree, and all are judged again. The walk takes each CPU's run-tree
-    // lock, under which a pick or a steal marks its thread on_cpu, so one still
+    // An unrun thread may be readied and not yet picked: each is claimed off the
+    // run tree that holds it, and all are judged again. The claim takes that
+    // tree's lock, under which a pick or a steal marks its thread on_cpu, so one still
     // runnable, off every CPU and never dispatched after it can never run. The
     // walk, the judging and the clearing hold the list's lock: a listed thread
     // is freed only after its forget takes it, and a failed test's rfork child
     // may still be freeing its own, so none is freed or moved under them.
     irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
-    for (u32 i = 0; i < g_nkthreads; i++) sched_remove_if_runnable(g_kthreads[i].t);
+    for (u32 i = 0; i < g_nkthreads; i++) (void)sched_claim_for_test(g_kthreads[i].t);
     live = test_kthreads_live_locked(why);
     // Each is exited or can never run: off the list, and not freed. A fixture's
     // release may still hold one and free it (the dev9p readiness poller), so a
@@ -312,7 +322,7 @@ const char *test_kthread_sweep(const char **why, const char **swept) {
     return live;
 }
 
-// Every listed thread queued and never dispatched comes off its run tree, as the
+// Every listed thread queued and never dispatched is claimed off its run tree, as the
 // sweep would take it, before any ender runs: a test may hold one that must never
 // run, on a CPU an ender lets go. A thread an ender wakes needs nothing more to
 // run: wakeup places a pinned thread on its own CPU with an IPI (ready_on), and,
@@ -324,7 +334,7 @@ static u32 test_kthreads_take_unrun(void) {
         struct Thread *t = g_kthreads[i].t;
         if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_RUNNABLE &&
             __atomic_load_n(&t->nsched, __ATOMIC_RELAXED) == 0) {
-            sched_remove_if_runnable(t);
+            (void)sched_claim_for_test(t);
             off++;
         }
     }
@@ -760,7 +770,7 @@ static void test_harness_kthread_sweep_takes_a_queued_thread_off_its_tree(void) 
     const char *why = NULL, *swept = NULL;
     const char *left = test_kthread_sweep(&why, &swept);
     bool off = !sched_in_cpu_tree(self, t);
-    if (!off) sched_remove_if_runnable(t);      // left queued: off here, before IRQs return
+    if (!off) (void)sched_claim_for_test(t);    // left queued: off here, before IRQs return
     spin_unlock_irqrestore(NULL, s);
     bool unlisted = test_kthreads_listed() == before;
     thread_free(t);                             // never ran; the sweep frees none
@@ -1041,6 +1051,8 @@ struct test_case g_tests[] = {
                                        test_sched_select_target_cpu_homogeneous_is_prev, false, NULL },
     { "scheduler.test_phase_placement_stays_home",
                                        test_sched_test_phase_placement_stays_home, false, NULL },
+    { "scheduler.claim_frees_only_a_dead_thread",
+                                       test_sched_claim_frees_only_a_dead_thread, false, NULL },
     { "scheduler.pinned_wake_goes_home", test_scheduler_pinned_wake_goes_home, false, NULL },
     { "scheduler.pinned_sleeper_on_a_peer_wakes", test_scheduler_pinned_sleeper_on_a_peer_wakes, false, NULL },
     { "scheduler.seat_client_takes_interactive",

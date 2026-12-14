@@ -30,8 +30,8 @@ Four acquisition disciplines, deliberately different:
   sound because the hold is IRQ-masked from `sched()`'s entry mask
   through the release, so it is non-preemptible by masking rather than by
   counting.
-- **Own CPU, elsewhere** (`ready_on`, `sched_remove_if_runnable`, and the
-  tests' `sched_in_cpu_tree`) — ordinary `spin_lock_irqsave`, counted.
+- **Own CPU, elsewhere** (`ready_on`, and the tests' `sched_claim_for_test`
+  and `sched_in_cpu_tree`) — ordinary `spin_lock_irqsave`, counted.
 - **Own CPU, the tick** — `spin_trylock`, counted, in
   `cpu_has_surplus_for_kick` (the busy-tick kick's walk past pinned
   threads, in IRQ context; since 2026-12-14). Every own-CPU holder masks
@@ -39,10 +39,11 @@ Four acquisition disciplines, deliberately different:
   tick does not wait for it -- no kick this tick. A trylock adds no order
   edge, so it is sound under whatever the interrupted thread holds.
 - **A peer's CPU** — `spin_trylock` only, in `try_steal`. A peer
-  mid-mutation is skipped, never waited on. The single exception is
-  `sched_remove_if_runnable`, which takes each CPU's lock in turn with a
-  full acquire because `thread_free` needs unconditional cleanup — but
-  one at a time, so it still cannot cycle.
+  mid-mutation is skipped, never waited on. The single exception is the
+  tests' `sched_claim_for_test`, which takes the lock of the tree that
+  holds its thread with a full acquire -- one lock at a time, so it still
+  cannot cycle. `thread_free` takes none since 2026-12-14: it refuses a
+  thread a tree may still hold rather than walking the trees for it.
 
 ## Held across
 

@@ -331,9 +331,13 @@ set by `insert_sorted` and cleared by `unlink`, both under that CPU's lock, so
 the match is exact under it. The links cannot answer it: a thread with a
 neighbour has a link whichever CPU's tree holds it, and the three-way test that
 stood here until 2026-12-14 (`next || prev || head == t`) answered true for
-every CPU, so `sched_remove_if_runnable`'s walk could unlink a peer's thread
-under CPU 0's lock (R29 F1; `scheduler.run_tree_match_is_exact`). `ready_on`'s
-double-insert guard asks the owner for any CPU, not only the target's.
+every CPU, so the free's walk of the trees (removed 2026-12-14) could unlink a
+peer's thread under CPU 0's lock (R29 F1; `scheduler.run_tree_match_is_exact`).
+`ready_on`'s double-insert guard asks the owner for any CPU, not only the
+target's. `insert_sorted` also sets the thread's `queue_mark` QUEUED, and the
+tests' `sched_claim_for_test` (the tree named by the owner, confirmed under its
+lock) and `sched_remove_from_cpu_for_test` set it CLAIMED as they unlink:
+`thread_free` refuses a QUEUED thread that has not exited (M87).
 `sched_note_switch_in` counts every switch-in (`nsched`, `nmigrations`,
 `last_cpu`), `sched()`'s and `thread_switch`'s alike.
 

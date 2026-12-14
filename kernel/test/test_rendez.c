@@ -176,8 +176,8 @@ void test_rendez_basic_handoff(void) {
     TEST_ASSERT(consumer->rendez_blocked_on == NULL,
         "consumer's rendez backref cleared on the owner's sleep-resume (#811)");
 
-    // thread_free unlinks consumer from run tree + reclaims stack.
-    thread_free(consumer);
+    // Claimed off its run tree, then freed.
+    (void)test_kthread_claim_free(consumer);
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after consumer freed");
 }

@@ -373,9 +373,10 @@ re-entrancy guard is recorded here and nowhere in a Mechanism section
 ## Concurrency
 
 - **`spin_trylock` for every peer.** `try_steal` never blocks on a peer's
-  lock; `sched_remove_if_runnable` *does* take each CPU's lock in turn,
-  because `thread_free` needs unconditional cleanup — but one at a time,
-  so it cannot cycle.
+  lock; the tests' `sched_claim_for_test` *does* take the lock of the tree
+  that holds its thread -- one at a time, so it cannot cycle. A claim that
+  loses to a steal (`try_steal` sets `on_cpu` under the peer's lock) finds
+  no tree and fails, and `thread_free` then refuses the thread (M87).
 - **The RELEASE/ACQUIRE pair on `on_cpu`** is the only inter-CPU edge
   guarding context reuse. Set is RELAXED; clear is RELEASE; every waiter
   (`wake_rendez_waiter`'s spin, `thread_free`'s gate, `timerwait_tick`'s

@@ -191,6 +191,10 @@ struct Thread;
 void test_kthread_park_terminal(volatile bool *exited);
 __attribute__((warn_unused_result))
 bool test_kthread_join_free(struct Thread *t, volatile bool *exited);
+// Frees a kernel thread a test readied: claimed off its run tree first, or
+// exited, or never readied. One that is running, or asleep without having
+// exited, is not freed: false, the test failed, and the sweep judges it.
+bool test_kthread_claim_free(struct Thread *t);
 // The join for a caller whose next steps free what t uses: on expiry the
 // caller returns, and the runner's sweep is left with t.
 #define TEST_KTHREAD_JOIN(t, exited)                                        \

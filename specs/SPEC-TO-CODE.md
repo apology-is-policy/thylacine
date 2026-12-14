@@ -1657,6 +1657,12 @@ C6 (spec-first) adds identity: `pidtid`, the threads whose tid is the pid
 | `ExecClaim(s)` with `BUGGY_PID_AT_CLAIM` | (none -- the execer taking the pid in the claim's hold, while the old main may still be linked and live) | `thread_reap_buggy_pid_at_claim` violates `PidNamesOne` |
 | `WaitPid` (C1: frees only the Proc, once the count read under the zombie's thread lock is zero) | `kernel/proc.c::wait_pid_for`: after `proc_unlink_child`, waits for `thread_count == 0` read under the zombie's `threads_lock`, then `proc_free` | `ProcFreedLast`, `EventuallyReaped`; `thread_reap_buggy_waitpid_unlocked` (a bare load of the count) violates `ProcFreedLast` |
 
+2026-12-14 (vote M87): `thread_release`, under `AdmitFree`'s `thread_free_unlinked` and every
+joiner's and creator's free, refuses a thread a run tree has taken that has not exited
+(`Thread.queue_mark`) instead of walking the run trees for it. The model's frees are the
+resume path's and the creator's of a thread never admitted, neither of which a run tree has
+held, so no action changes; its cfgs re-run with the batch's TLC: TLC-OWED.
+
 What the model does not see, so the green reads no larger: two Procs (the
 one-thread-lock-per-CPU rule, which the kernel asserts under KERNEL_TESTS), the
 death-wake walk itself (`death_wake.tla`), CPUs (the reaper running before its CPU

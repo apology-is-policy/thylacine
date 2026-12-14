@@ -321,8 +321,12 @@ bool sched_wake_preempts(u32 woken_band, u32 cur_band, bool cur_is_idle);
 // ready_on enqueue test to prove placement landed on the intended CPU.
 bool sched_in_cpu_tree(unsigned cpu, struct Thread *t);
 // Tests only: take t off `cpu`'s run tree if that tree holds it, asking no
-// other CPU's. True if it did.
+// other CPU's. True if it did, and t is then claimed as sched_claim_for_test's are.
 bool sched_remove_from_cpu_for_test(unsigned cpu, struct Thread *t);
+// Tests only: take t off the run tree that holds it, under that tree's lock, and
+// mark it claimed, so no pick or steal can find it and thread_free takes it.
+// False when no tree holds it: it is running, asleep, exited, or a peer took it.
+bool sched_claim_for_test(struct Thread *t);
 #endif // KERNEL_TESTS
 
 // Test-support accessors (gated by KERNEL_TESTS, #61): both are exercised only
@@ -425,11 +429,6 @@ u64 sched_cpu_ctxt(unsigned cpu);
 // Returns whether it dispatched.
 bool sched_yield_hint(void);
 
-
-// Internal — called by thread_free if t->state == THREAD_RUNNABLE so the
-// run tree doesn't carry a dangling pointer. Idempotent: safe to call
-// on an already-not-in-tree thread.
-void sched_remove_if_runnable(struct Thread *t);
 
 // A thread switching in on `cpu`: its dispatch count, migrations and last
 // CPU. sched() and thread_switch call it, with IRQs masked.
