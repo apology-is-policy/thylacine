@@ -57,9 +57,10 @@ static void sched_test_thread_b(void) {
 
 static void kstack_probe_entry(void);
 
-// A thread of this suite stays on the CPU that queues it. Masking IRQs keeps that
-// CPU from dispatching it early; only the pin keeps a peer's idle, which steals at
-// its next sched() after any wake, from taking it.
+// A thread of this suite, pinned, is placed on the runner's CPU, 0: ready() sends a
+// pinned thread to its last CPU, which is 0 until it first runs. Masking IRQs keeps
+// that CPU from dispatching it early; only the pin keeps a peer's idle, which steals
+// at its next sched() after any wake, from taking it.
 static struct Thread *sched_test_kthread(void (*entry)(void)) {
     struct Thread *t = test_kthread_create(entry);
     if (t) t->cpu_pinned = true;
@@ -94,9 +95,9 @@ void test_sched_dispatch_smoke(void) {
     // boot's). Boot resumes here.
     sched();
 
-    // #92-audit F4: under SMP, ready() may PLACE ta/tb on peer CPUs, so this
-    // sched() can return before either has been dispatched -- the assert then
-    // reads 0 on a healthy kernel. Wait for the observable, then assert the
+    // #92-audit F4: ta and tb are pinned, so ready() placed both here and the
+    // sched() above runs them on this CPU; the wait stays as the guard against a
+    // pick order other than the one above. Wait for the observable, then assert the
     // exact count. The wait is >= 1 and the assert is == 1, so "exactly once"
     // is still what is being tested: a thread that ran twice fails the assert,
     // and the wait cannot mask it (it exits at the first increment).
@@ -285,9 +286,10 @@ void test_sched_runnable_count_excludes_idle(void) {
 
     // SMP redesign (ARCH 8.4.2): cpu0's bootcpu_idle is a permanent in-tree
     // BAND_IDLE thread, so the IDLE band is no longer empty at baseline. This
-    // test runs on cpu0/kthread with secondaries parked (no stealing during
-    // tests), so the IDLE-band count is stable; assert DELTAS against the
-    // captured baseline rather than absolute counts.
+    // test runs on cpu0/kthread and pins its threads, so no peer's idle steals
+    // one, which would queue that peer's idle in its own IDLE band: the IDLE-band
+    // count is stable. Assert DELTAS against the captured baseline rather than
+    // absolute counts.
     unsigned base_idle = sched_runnable_count_band(SCHED_BAND_IDLE);
 
     struct Thread *idle_band = sched_test_kthread(sched_test_thread_a);
@@ -559,11 +561,11 @@ void test_sched_notify_disabled_no_ipi(void) {
 
     // ready a thread; with notify disabled, no IPI should fire.
     g_notify_test_ran = 0;
-    struct Thread *t = test_kthread_create(notify_test_thread);
+    struct Thread *t = sched_test_kthread(notify_test_thread);
     TEST_ASSERT(t != NULL, "thread_create failed");
     ready(t);
 
-    // Settle. No IPI means secondaries stay in WFI.
+    // Settle. With notify off the placement sends no IPI.
     timer_busy_wait_ticks(3);
 
     // Aggregate IPI counts across all secondaries; none should have
@@ -579,8 +581,9 @@ void test_sched_notify_disabled_no_ipi(void) {
     TEST_EXPECT_EQ(total_delta, 0u,
         "no secondary IPIs fired with notify disabled");
 
-    // Cleanup. Thread is still in boot's tree (no steal possible
-    // without IPI to wake secondaries). thread_free removes.
+    // Cleanup. Pinned, the thread is still on this CPU's tree, or ran here to its
+    // exit: no peer's idle, whose WFI may end with no IPI, can have taken it.
+    // thread_free removes it.
     thread_free(t);
 }
 
@@ -1435,7 +1438,11 @@ void test_sched_a_waking_peer_steals_only_an_unpinned_thread(void) {
     irq_state_t s = spin_lock_irqsave(NULL);
     ready_on(self, p);
     ready_on(self, u);
-    bool queued = sched_in_cpu_tree(self, p) && sched_in_cpu_tree(self, u);
+    // A peer whose WFI ended with no IPI may already have taken u.
+    bool queued = sched_in_cpu_tree(self, p) &&
+                  (sched_in_cpu_tree(self, u) ||
+                   __atomic_load_n(&u->on_cpu, __ATOMIC_ACQUIRE) ||
+                   __atomic_load_n(&u->nsched, __ATOMIC_RELAXED) != 0);
     u64 budget = timer_now_ns() + TEST_YIELD_BUDGET_NS;
     ws_wake_until(peer, &g_ws_exited[1], budget);
     while (__atomic_load_n(&u->on_cpu, __ATOMIC_ACQUIRE) && timer_now_ns() < budget)
@@ -1457,8 +1464,10 @@ void test_sched_a_waking_peer_steals_only_an_unpinned_thread(void) {
 
 // scheduler.cpu_surplus_for_kick  (TI-4c)
 //   The busy-tick overload kick (sched_rebalance.tla::Overload) fires only when
-//   THIS CPU holds migratable surplus -- a RUNNABLE thread queued in a non-IDLE
-//   band behind the running current. cpu_has_surplus_for_kick is that decision.
+//   THIS CPU holds surplus -- a RUNNABLE thread queued in a non-IDLE band behind
+//   the running current. cpu_has_surplus_for_kick is that decision; it reads band
+//   heads only, so a pinned head counts though no peer can steal it. The threads
+//   here are pinned, so no peer's idle takes one mid-test.
 //   Assert: a queued NORMAL thread makes it TRUE; a band-IDLE thread does NOT
 //   (the per-CPU idle + best-effort IDLE work are never a cross-CPU kick
 //   reason); removal returns it to FALSE. thread_may_run_on (the inert affinity-
@@ -1470,12 +1479,12 @@ void test_sched_cpu_surplus_for_kick(void) {
     TEST_EXPECT_EQ(sched_cpu_has_surplus_for_test(self), false,
         "no surplus when self's non-idle bands are empty");
 
-    // A queued NORMAL work thread = migratable surplus -> kick-eligible.
+    // A queued NORMAL work thread is surplus -> kick-eligible.
     struct Thread *work = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(work != NULL, "thread_create(work) failed");   // default NORMAL
     ready(work);
     TEST_EXPECT_EQ(sched_cpu_has_surplus_for_test(self), true,
-        "a queued NORMAL thread is migratable surplus");
+        "a queued NORMAL thread is kick surplus");
     sched_remove_if_runnable(work);
     TEST_EXPECT_EQ(sched_cpu_has_surplus_for_test(self), false,
         "surplus clears when the queued work is removed");

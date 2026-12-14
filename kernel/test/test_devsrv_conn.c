@@ -1064,38 +1064,51 @@ void test_devsrv_accept_blocks_then_wakes(void) {
     TEST_ASSERT(worker != NULL, "thread_create(accept worker)");
     ready(worker);
 
-    // Yield: the worker runs, then blocks in accept on the empty backlog.
-    TEST_YIELD_UNTIL(g_da_ran >= 1u && worker->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(g_da_ran, 1u, "the worker ran once before blocking");
-    TEST_EXPECT_EQ(worker->state, THREAD_SLEEPING,
-        "the worker is SLEEPING inside the accept");
-    TEST_EXPECT_EQ(svc->accept_rendez.waiter, worker,
-        "the worker is the accept-rendez waiter");
+    // Yield: the worker runs, then blocks in accept on the empty backlog. What
+    // follows is recorded, and judged only once the worker has parked: a red must
+    // not leave it asleep in the accept, a wait no ender reaches.
+    TEST_YIELD_UNTIL_SOFT(g_da_ran >= 1u && worker->state == THREAD_SLEEPING);
+    u32  ran_asleep = g_da_ran;
+    bool sleeping   = worker->state == THREAD_SLEEPING;
+    bool waiter     = svc->accept_rendez.waiter == worker;
 
     // A client connects — the enqueue wakes the blocked accepter.
     struct Spoor *cs = connect_byte(client, "corvus");
-    TEST_ASSERT(cs != NULL, "client open=connect to /srv/corvus");
-    int client_h = handle_alloc(client, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs);
-    TEST_ASSERT(client_h >= 0, "the client connects");
-
-    TEST_YIELD_UNTIL(g_da_ran >= 2u);
-    TEST_EXPECT_EQ(g_da_ran, 2u, "the worker resumed past the accept");
-    TEST_ASSERT(g_da_ret >= 0, "the accept returned a connection handle");
+    int client_h = cs ? handle_alloc(client, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs) : -1;
+    TEST_YIELD_UNTIL_SOFT(g_da_ran >= 2u);
+    u32 ran_woken = g_da_ran;
+    // One the connect did not wake is woken by its service's tombstone, and parks.
+    if (ran_woken < 2u) srv_proc_exit_notify(corvus);
+    TEST_KTHREAD_JOIN(worker, &g_da_exited);
+    s64 ret = g_da_ret;
 
     // The accepted endpoint names the connection the client opened.
-    struct Handle ch;
-    TEST_ASSERT(handle_get(corvus, (hidx_t)g_da_ret, &ch) == 0, "the accepted handle is installed");
-    struct SrvConn *cn_srv = (struct SrvConn *)((struct Spoor *)ch.obj)->aux;
-    handle_put(&ch);
-    struct SrvConn *cn_cli =
-        devsrv_conn_of(cs);
-    TEST_EXPECT_EQ(cn_srv, cn_cli,
-        "the accept woke onto the client's connection");
-
-    TEST_KTHREAD_JOIN(worker, &g_da_exited);
+    bool installed = false;
+    struct SrvConn *cn_srv = NULL, *cn_cli = NULL;
+    if (ret >= 0) {
+        struct Handle ch;
+        installed = handle_get(corvus, (hidx_t)ret, &ch) == 0;
+        if (installed) {
+            cn_srv = (struct SrvConn *)((struct Spoor *)ch.obj)->aux;
+            handle_put(&ch);
+        }
+    }
+    if (cs) cn_cli = devsrv_conn_of(cs);
+    if (cs && client_h < 0) spoor_clunk(cs);   // no handle took it
     srv_registry_reset();
     drop_test_proc(client);
     drop_test_proc(corvus);
+
+    TEST_EXPECT_EQ(ran_asleep, 1u, "the worker ran once before blocking");
+    TEST_ASSERT(sleeping, "the worker is SLEEPING inside the accept");
+    TEST_ASSERT(waiter, "the worker is the accept-rendez waiter");
+    TEST_ASSERT(cs != NULL, "client open=connect to /srv/corvus");
+    TEST_ASSERT(client_h >= 0, "the client connects");
+    TEST_EXPECT_EQ(ran_woken, 2u, "the worker resumed past the accept");
+    TEST_ASSERT(ret >= 0, "the accept returned a connection handle");
+    TEST_ASSERT(installed, "the accepted handle is installed");
+    TEST_EXPECT_EQ(cn_srv, cn_cli,
+        "the accept woke onto the client's connection");
 }
 
 // ---------------------------------------------------------------------------

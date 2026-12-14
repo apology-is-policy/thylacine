@@ -2333,9 +2333,24 @@ void test_loom_wait_counts_admitting(void) {
 
     struct Thread *t = lwa_spawn();
     TEST_ASSERT(t != NULL, "spawn the control waiter");
-    TEST_YIELD_UNTIL(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
-    TEST_YIELD_UNTIL(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE));
+    // With nothing in flight or admitting the wait returns at once. Soft, with the
+    // second leg's rescue before the verdict, so a red here never strands the
+    // waiter in its sleep.
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    bool at_once = __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE);
+    if (!at_once) {
+        (void)loom_post_cqe(l, 0xF1F1u, 0, 0);
+        spin_lock(&l->lock);
+        l->admitting = 0;
+        spin_unlock(&l->lock);
+        poll_waiter_list_wake(&l->cq_waiters);
+    }
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE));
+    // A waiter that outlived the rescue still holds the ring: leak both.
+    TEST_ASSERT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE), "the control waiter ended");
     thread_free(t);
+    if (!at_once) loom_unref(l);
+    TEST_ASSERT(at_once, "with nothing in flight or admitting, the wait returned at once");
 
     spin_lock(&l->lock);
     l->admitting = 1;                       // a sibling driver, mid-gate

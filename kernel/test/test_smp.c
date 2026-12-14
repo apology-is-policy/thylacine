@@ -302,19 +302,17 @@ static volatile u64  g_steal_test_count[DTB_MAX_CPUS];
 static struct Thread *g_steal_test_threads[DTB_MAX_CPUS];
 static volatile bool g_steal_test_exited[DTB_MAX_CPUS];
 
-// Spins and yields until the exit signal, then parks, for its test to join. The
-// entry has no argument, so it finds its slot by matching current_thread().
-static void steal_test_entry(void) {
+// Spins and yields until the exit signal, then parks on its slot's flag for its
+// test to join. The slot is its argument, so one that parks after its join gave
+// up still parks, and the sweep finds it exited.
+static void steal_test_entry(void *arg) {
+    unsigned slot = (unsigned)(uintptr_t)arg;
     while (g_steal_test_run) {
         unsigned cpu = smp_cpu_idx_self();
         if (cpu < DTB_MAX_CPUS) g_steal_test_count[cpu]++;
         sched();
     }
-    struct Thread *me = current_thread();
-    for (unsigned i = 0; i < DTB_MAX_CPUS; i++)
-        if (g_steal_test_threads[i] == me) test_kthread_park_terminal(&g_steal_test_exited[i]);
-    // Not in the table, which its test fills before it readies the thread.
-    for (;;) __asm__ __volatile__("wfe");
+    test_kthread_park_terminal(&g_steal_test_exited[slot]);
 }
 
 void test_smp_work_stealing_smoke(void) {
@@ -336,7 +334,7 @@ void test_smp_work_stealing_smoke(void) {
     // inserts into THIS CPU's tree at v1.0 P2-Ce). Secondaries will
     // steal these from boot's tree once their WFI wakes via IPI.
     for (unsigned i = 0; i < cpus; i++) {
-        g_steal_test_threads[i] = test_kthread_create(steal_test_entry);
+        g_steal_test_threads[i] = test_kthread_create_with_arg(steal_test_entry, (void *)(uintptr_t)i);
         TEST_ASSERT(g_steal_test_threads[i] != NULL, "thread_create failed");
         ready(g_steal_test_threads[i]);
     }
@@ -396,7 +394,7 @@ void test_smp_ender_lets_a_stranded_worker_go(void) {
         g_steal_test_exited[i] = false;
     }
     g_steal_test_run = true;
-    struct Thread *w = test_kthread_create(steal_test_entry);
+    struct Thread *w = test_kthread_create_with_arg(steal_test_entry, (void *)(uintptr_t)0);
     if (!w) g_steal_test_run = false;
     TEST_ASSERT(w != NULL, "thread_create failed");
     g_steal_test_threads[0] = w;
