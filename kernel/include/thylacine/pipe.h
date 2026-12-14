@@ -102,6 +102,9 @@ u32 pipe_room_hooks_for_test(struct Spoor *end);
 int pipe_ring_refs_for_test(struct Spoor *end);
 // Tests only: the bytes the ring holds, under its lock.
 u32 pipe_bytes_for_test(struct Spoor *end);
+// Tests only: refuse the next `n` pipe_create calls as a failed allocation
+// would; returns the count it replaces.
+u32 pipe_fail_creates_for_test(u32 n);
 #endif
 
 #endif  // THYLACINE_PIPE_H

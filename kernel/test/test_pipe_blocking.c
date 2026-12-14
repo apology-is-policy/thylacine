@@ -493,7 +493,9 @@ void test_pipe_blocking_multi_writers_share_one_full_pipe(void) {
 // the release after it. By the release every claimed slot is reaped, so nothing
 // reads the ends it closes.
 bool test_pipe_blocking_owns_thread(const struct test_dying *d) {
-    return d >= &g_pb_slot[0] && d < &g_pb_slot[3];
+    for (u32 i = 0; i < sizeof(g_pb_slot) / sizeof(g_pb_slot[0]); i++)
+        if (d == &g_pb_slot[i]) return true;
+    return false;
 }
 
 // A consumer its kill did not end: the hangup wakes a reader with EOF and

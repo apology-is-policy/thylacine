@@ -16512,7 +16512,10 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
 
         hidx_t        rd = -1, wr = -1;
         struct Spoor *rsp, *wsp;
-        if (sys_pipe_reserve(p, &rd, &wr, &rsp, &wsp) < 0) return -(s64)T_E_MFILE;
+        // A full table is EMFILE; a pipe that cannot be made is ENFILE, Linux's
+        // own answer when it cannot allocate one (create_pipe_files).
+        int rrc = sys_pipe_reserve(p, &rd, &wr, &rsp, &wsp);
+        if (rrc < 0) return rrc == -T_E_MFILE ? -(s64)T_E_MFILE : -(s64)T_E_NFILE;
 
         // THE COPY-OUT IS STILL FALLIBLE despite the range check above, which
         // only proves the VA band -- the page can be absent, read-only, or

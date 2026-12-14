@@ -18,6 +18,7 @@
 #include <thylacine/rendez.h>   // 8a-1b-beta: embedded per-Thread debug_rendez
 #include <thylacine/poll.h>     // table_owed, lock_owed
 
+struct CpuSched;
 struct Proc;
 struct Rendez;
 struct exception_context;   // 8a-1c: /proc/<pid>/regs trapframe pointer (debug_trapframe)
@@ -108,6 +109,12 @@ struct Thread {
     u32                band;            // SCHED_BAND_* (sched.h)
     struct Thread     *runnable_next;
     struct Thread     *runnable_prev;
+    // The CPU whose run tree links this thread (in its band list or as its
+    // head); NULL when none does. Written only under that CPU's run-tree lock,
+    // by insert_sorted and unlink, so a match read under a CPU's lock is exact:
+    // the links alone cannot say which CPU's tree holds a thread that has a
+    // neighbour.
+    struct CpuSched   *run_tree_owner;
 
     // P2-Bb + #811 (ARCH §8.8.1): rendez backref. NULL when not sleeping on a
     // Rendez. ONLY the owning Thread mutates it -- SET at register (in sleep /
@@ -663,8 +670,11 @@ struct Thread {
     struct MemoryAccount   *pool_sponsor;
 };
 
-_Static_assert(sizeof(struct Thread) == 1792,
-               "MM-1 appended pool_sponsor (a pointer), and item 11c appended "
+_Static_assert(sizeof(struct Thread) == 1808,
+               "run_tree_owner (a pointer) went in after runnable_prev: 1792 -> "
+               "1808 (measured with -fdump-record-layouts); the thread cache "
+               "keeps 2 objects per 4 KiB slab. "
+               "Before that MM-1 appended pool_sponsor (a pointer), and item 11c appended "
                "note_restartable + note_call_unwound (2 bools) + walk_errno (u16) "
                "into defer_depth's trailing pad and note_call_x0 (u64) after it: "
                "1776 -> 1792, with no pad; the thread cache keeps 2 objects per "

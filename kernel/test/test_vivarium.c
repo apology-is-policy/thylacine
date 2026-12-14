@@ -42,6 +42,7 @@
 #include <thylacine/dev.h>          // devzero, devnull
 #include <thylacine/exec.h>         // EXEC_USER_BURROW_BASE / TOP
 #include <thylacine/page.h>
+#include <thylacine/pipe.h>         // a refused pipe allocation, for pipe2's ENFILE
 #include <thylacine/vma.h>
 #include <thylacine/cons.h>          // C2-k1b: CONS_* flags + the cons test hooks
 #include <thylacine/spoor.h>         // C2-k1b F1: struct Spoor for the identity test
@@ -6772,6 +6773,44 @@ void test_vivarium_unwinds_publish_nothing(void) {
     TEST_EXPECT_EQ(res_acc, 0, "accept: the number returned");
     TEST_EXPECT_EQ(d3, -(s64)T_E_BUSY, "dup3 onto a reserved number is EBUSY");
     TEST_ASSERT(rsv_k, "and the reservation is untouched");
+}
+
+// vivarium.pipe2_full_table_and_failed_pipe_answer_apart: Linux's pipe2 answers
+// EMFILE for a full table and ENFILE, Linux's own answer, for a pipe that cannot
+// be made; neither leaves a reserved number behind.
+void test_vivarium_pipe2_full_table_and_failed_pipe_answer_apart(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    p->phenotype = PHENO_LINUX;
+    p->socktab = (struct viv_socktab *)kzalloc(sizeof(struct viv_socktab), 0);
+    if (!p->socktab) {
+        p->state = PROC_STATE_ZOMBIE;
+        proc_free(p);
+        TEST_ASSERT(false, "socktab alloc");
+    }
+    for (u32 i = 0; i < VIV_SOCK_MAX; i++) p->socktab->s[i].fd = -1;
+
+    u32 was    = pipe_fail_creates_for_test(1);
+    s64 failed = viv_pipe2_for_test(p, 0x40000ull, 0);
+    u32 left   = pipe_fail_creates_for_test(was);
+    int res_f  = viv_reserved_count(p);
+
+    int filled = 0;
+    while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) filled++;
+    s64 full   = viv_pipe2_for_test(p, 0x40000ull, 0);
+    int res_m  = viv_reserved_count(p);
+    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+
+    TEST_EXPECT_EQ(was, 0u, "premise: no pipe refusal was armed");
+    TEST_EXPECT_EQ(left, 0u, "premise: the armed refusal was the one this pipe2 met");
+    TEST_EXPECT_EQ(failed, -(s64)T_E_NFILE, "a pipe that cannot be made is ENFILE, not EMFILE");
+    TEST_EXPECT_EQ(res_f, 0, "and it holds no reserved number");
+    TEST_EXPECT_EQ(filled, PROC_HANDLE_MAX, "premise: the fill took every slot");
+    TEST_EXPECT_EQ(full, -(s64)T_E_MFILE, "control: a full table is EMFILE");
+    TEST_EXPECT_EQ(res_m, 0, "and it holds no reserved number either");
 }
 
 // close() of a reserved number, through the real dispatcher: the hook must not

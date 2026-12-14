@@ -19,6 +19,7 @@
 #include <thylacine/smp.h>
 
 #include "../../arch/arm64/uart.h"
+#include "../../arch/arm64/gic.h"     // a witness wakes a parked peer
 
 #include <thylacine/cons.h>         // #130-R2 F2: the leaked-global-state backstop
 #include <thylacine/dev9p.h>        // the poll collector's test mode, released per test
@@ -62,6 +63,10 @@
 // leak.
 // ---------------------------------------------------------------------------
 
+// The exit flag of the one terminal park that holds between its EXITING commit
+// and its store, so a witness can read a thread in that window; NULL for none.
+static volatile bool *volatile g_park_hold_for;
+
 static void test_park_terminal(volatile bool *exited) {
     // Mask preempt across the state-set..RELEASE..sched window so no IRQ-driven
     // reschedule fires between marking EXITING and switching away. The masked
@@ -69,6 +74,8 @@ static void test_park_terminal(volatile bool *exited) {
     // own DAIF) -- this thread never runs again, so there is nothing to undo.
     (void)spin_lock_irqsave(NULL);
     thread_kthread_retire();   // the EXITING commit, under its Proc's threads_lock
+    while (__atomic_load_n(&g_park_hold_for, __ATOMIC_ACQUIRE) == exited)
+        __asm__ __volatile__("yield" ::: "memory");
     __atomic_store_n(exited, true, __ATOMIC_RELEASE);   // joiner's ACQUIRE pair
     sched();                                            // switch away permanently
     extinction("test park: returned from terminal sched");
@@ -177,9 +184,10 @@ static struct test_case *current_test;   // defined with the runner, below
 // The kernel threads tests make (test_kthread_create*), for the runner's check
 // after every test. kproc never dies, so none can be killed: the sweep lets one
 // go only once it is provably off every CPU and run tree for good, and
-// otherwise stops the suite. The lock is a leaf. Every free of a kproc thread
-// takes it (test_kthread_forget, from thread_release before the Thread can be
-// recycled), so a Thread read under it is not a freed one.
+// otherwise stops the suite. Every free of a kproc thread takes the lock
+// (test_kthread_forget, from thread_release before the Thread can be
+// recycled), so a Thread read under it is not a freed one. It nests outside a
+// CPU's run-tree lock (the sweep's walk) and inside none.
 #define TEST_KTHREADS_MAX 256u      // above test_kstack's largest batch (KST_N, 130)
 static spin_lock_t g_kthreads_lock = SPIN_LOCK_INIT;
 static struct {
@@ -235,12 +243,17 @@ u32 test_kthreads_listed(void) {
     return n;
 }
 
-// UNRUN: runnable, off every CPU and never dispatched -- never readied, or
-// readied and not yet picked. Read under g_kthreads_lock.
+// EXITED: committed EXITING and off its CPU. A terminal park commits EXITING
+// before its last stores (the flag its joiner reads), and only its switch away
+// completes them, so one still on its CPU is running. UNRUN: runnable, off
+// every CPU and never dispatched (nsched counts every switch-in, a direct
+// thread_switch's too) -- never readied, or readied and not yet picked. Read
+// under g_kthreads_lock.
 enum test_kthread_end { KT_EXITED, KT_UNRUN, KT_ASLEEP, KT_RUNNING };
 static enum test_kthread_end test_kthread_end_locked(const struct Thread *t) {
     int st = (int)__atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
-    if (st == THREAD_EXITING)  return KT_EXITED;
+    if (st == THREAD_EXITING)
+        return __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) ? KT_RUNNING : KT_EXITED;
     if (st == THREAD_SLEEPING) return KT_ASLEEP;
     if (st == THREAD_RUNNABLE && !__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&t->nsched, __ATOMIC_RELAXED) == 0)
@@ -249,10 +262,9 @@ static enum test_kthread_end test_kthread_end_locked(const struct Thread *t) {
 }
 
 // The test that made the first thread listed that is neither exited nor unrun,
-// with *why; NULL when there is none.
-static const char *test_kthreads_live(const char **why) {
+// with *why; NULL when there is none. Under g_kthreads_lock.
+static const char *test_kthreads_live_locked(const char **why) {
     const char *owner = NULL;
-    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
     for (u32 i = 0; i < g_nkthreads && !owner; i++) {
         enum test_kthread_end e = test_kthread_end_locked(g_kthreads[i].t);
         if (e == KT_EXITED || e == KT_UNRUN) continue;
@@ -261,6 +273,12 @@ static const char *test_kthreads_live(const char **why) {
                         ? "is a kernel thread asleep in a wait, which nothing can kill"
                         : "is a kernel thread still running, which nothing can kill";
     }
+    return owner;
+}
+
+static const char *test_kthreads_live(const char **why) {
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    const char *owner = test_kthreads_live_locked(why);
     spin_unlock_irqrestore(&g_kthreads_lock, s);
     return owner;
 }
@@ -269,34 +287,29 @@ const char *test_kthread_sweep(const char **why, const char **swept) {
     if (swept) *swept = NULL;
     // Soft, as test_dying_sweep's waits are: this runs between tests.
     TEST_YIELD_UNTIL_SOFT(test_kthreads_live(NULL) == NULL);
-    // Nothing is touched while one runs: it could ready or free another. With
-    // none running, only this thread and the fixture releases (which run after
-    // this, on this thread) reach a listed one, so a pointer read under the
-    // lock stays good after it.
+    // Nothing is touched while one runs: it could ready or free another.
     const char *live = test_kthreads_live(why);
     if (live) return live;
     // An unrun thread may be readied and not yet picked: each comes off every
     // run tree, and all are judged again. The walk takes each CPU's run-tree
     // lock, under which a pick or a steal marks its thread on_cpu, so one still
-    // runnable, off every CPU and never dispatched after it can never run.
-    for (u32 i = 0;; i++) {
-        irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
-        struct Thread *t = i < g_nkthreads ? g_kthreads[i].t : NULL;
-        spin_unlock_irqrestore(&g_kthreads_lock, s);
-        if (!t) break;
-        sched_remove_if_runnable(t);
-    }
-    live = test_kthreads_live(why);
-    if (live) return live;
+    // runnable, off every CPU and never dispatched after it can never run. The
+    // walk, the judging and the clearing hold the list's lock: a listed thread
+    // is freed only after its forget takes it, and a failed test's rfork child
+    // may still be freeing its own, so none is freed or moved under them.
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    for (u32 i = 0; i < g_nkthreads; i++) sched_remove_if_runnable(g_kthreads[i].t);
+    live = test_kthreads_live_locked(why);
     // Each is exited or can never run: off the list, and not freed. A fixture's
     // release may still hold one and free it (the dev9p readiness poller), so a
     // free here could be a second one; a thread that can never run again is a
     // leak, which is the safe residue.
-    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
-    if (g_nkthreads && swept) *swept = g_kthreads[0].owner;
-    g_nkthreads = 0;
+    if (!live) {
+        if (g_nkthreads && swept) *swept = g_kthreads[0].owner;
+        g_nkthreads = 0;
+    }
     spin_unlock_irqrestore(&g_kthreads_lock, s);
-    return NULL;
+    return live;
 }
 
 // Every slot ever started, for the runner's sweep. Static storage (test.h).
@@ -668,6 +681,57 @@ static void test_harness_kthread_join_expiry_frees_nothing(void) {
     TEST_ASSERT(joined, "control: once it exits, the same join frees it");
 }
 
+// A thread committed EXITING but still on its CPU has a store left to make (its
+// exit flag): the sweep reads it live until it has switched away.
+static void test_harness_kthread_sweep_waits_out_an_exits_last_store(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    hk_reset();
+    unsigned self = smp_cpu_idx_self();
+    unsigned peer = (self == 1) ? 0u : 1u;
+    struct Thread *t = test_kthread_create(hk_parks);
+    TEST_ASSERT(t != NULL, "premise: the thread was made");
+    __atomic_store_n(&g_park_hold_for, &g_hk_exited, __ATOMIC_RELEASE);
+    ready_on(peer, t);
+    (void)gic_send_ipi(peer, IPI_RESCHED);      // the parked peer runs it, to its hold
+    // Soft, and the hold let go on every path: a thread held on its CPU stops the suite.
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_EXITING);
+    bool held = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_EXITING &&
+                !__atomic_load_n(&g_hk_exited, __ATOMIC_ACQUIRE);
+    const char *live = test_kthreads_live(NULL);
+    __atomic_store_n(&g_park_hold_for, NULL, __ATOMIC_RELEASE);
+    TEST_KTHREAD_JOIN(t, &g_hk_exited);
+    TEST_ASSERT(held, "premise: it committed EXITING and holds before its exit's store");
+    TEST_ASSERT(live == current_test->name, "an exiting thread still on its CPU is live to the sweep");
+    TEST_ASSERT(test_kthreads_live(NULL) == NULL, "and once it has switched away, nothing is");
+}
+
+// A readied thread no CPU has picked: the sweep takes it off its run tree, so it
+// can never run, and lets it go.
+static void test_harness_kthread_sweep_takes_a_queued_thread_off_its_tree(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    unsigned self = smp_cpu_idx_self();
+    unsigned peer = (self == 1) ? 0u : 1u;
+    u32 before = test_kthreads_listed();
+    struct Thread *t = test_kthread_create(hk_never_runs);
+    TEST_ASSERT(t != NULL, "premise: the thread was made");
+    ready_on(peer, t);                          // notify is off: the parked peer never picks it
+    bool queued = sched_in_cpu_tree(peer, t);
+    const char *why = NULL, *swept = NULL;
+    const char *left = test_kthread_sweep(&why, &swept);
+    bool off = !sched_in_cpu_tree(peer, t);
+    if (!off) sched_remove_if_runnable(t);      // left queued: off here, before its free
+    bool unlisted = test_kthreads_listed() == before;
+    thread_free(t);                             // never ran; the sweep frees none
+    TEST_ASSERT(queued, "premise: it was queued on the peer");
+    TEST_ASSERT(left == NULL, "a queued, never-run thread does not stop the suite");
+    TEST_ASSERT(swept != NULL && swept == current_test->name,
+                "the sweep let it go and named this test");
+    TEST_ASSERT(off, "and took it off its run tree");
+    TEST_ASSERT(unlisted, "and off the list");
+}
+
 static const struct viv_ksigaction g_test_caught_hand = {
     .handler = 0x4000u, .flags = 0, .restorer = 0, .mask = 0 };
 
@@ -856,6 +920,8 @@ struct test_case g_tests[] = {
     { "harness.kthread_sweep_lets_an_unrun_thread_go", test_harness_kthread_sweep_lets_an_unrun_thread_go, false, NULL },
     { "harness.kthread_sweep_stops_at_a_sleeping_thread", test_harness_kthread_sweep_stops_at_a_sleeping_thread, false, NULL },
     { "harness.kthread_join_expiry_frees_nothing", test_harness_kthread_join_expiry_frees_nothing, false, NULL },
+    { "harness.kthread_sweep_waits_out_an_exits_last_store", test_harness_kthread_sweep_waits_out_an_exits_last_store, false, NULL },
+    { "harness.kthread_sweep_takes_a_queued_thread_off_its_tree", test_harness_kthread_sweep_takes_a_queued_thread_off_its_tree, false, NULL },
     { "phys.alloc_smoke",              test_phys_alloc_smoke,              false, NULL },
     { "phys.leak_10k",                 test_phys_leak_10k,                 false, NULL },
     { "phys.drain_meets_live_owners",  test_phys_drain_meets_live_owners,  false, NULL },
@@ -935,6 +1001,7 @@ struct test_case g_tests[] = {
                                        test_scheduler_seat_client_takes_interactive, false, NULL },
     { "scheduler.ready_on_cross_cpu_enqueue",
                                        test_sched_ready_on_cross_cpu_enqueue, false, NULL },
+    { "scheduler.run_tree_match_is_exact", test_sched_run_tree_match_is_exact, false, NULL },
     { "scheduler.cpu_surplus_for_kick",
                                        test_sched_cpu_surplus_for_kick, false, NULL },
     { "scheduler.yield_fast_path_no_work",
@@ -2431,6 +2498,7 @@ struct test_case g_tests[] = {
     { "vivarium.ioctl_decide",           test_vivarium_ioctl_decide,           false, NULL },
     { "vivarium.dup_arm",                test_vivarium_dup_arm,                false, NULL },
     { "vivarium.unwinds_publish_nothing",    test_vivarium_unwinds_publish_nothing,    false, NULL },
+    { "vivarium.pipe2_full_table_and_failed_pipe_answer_apart", test_vivarium_pipe2_full_table_and_failed_pipe_answer_apart, false, NULL },
     { "vivarium.close_keeps_a_reserved_row", test_vivarium_close_keeps_a_reserved_row, false, NULL },
     { "vivarium.exec_drops_cloexec_sockets", test_vivarium_exec_drops_cloexec_sockets, false, NULL },
     { "vivarium.exec_sweep_prevents_fd_reuse_misroute", test_vivarium_exec_sweep_prevents_fd_reuse_misroute, false, NULL },

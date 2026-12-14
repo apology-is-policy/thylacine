@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-12-07
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -176,7 +176,8 @@ is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests buil
   `poll.pipe_room_walk_under_a_client_lock_is_owed` (the hang-up's and the
   write end's close's room walks owed under `c->lock`, each holding a ring
   reference); test accessors `pipe_room_hooks_for_test`,
-  `pipe_bytes_for_test`, `pipe_ring_refs_for_test`.
+  `pipe_bytes_for_test`, `pipe_ring_refs_for_test`; `pipe_fail_creates_for_test(n)`
+  refuses the next `n` `pipe_create` calls as a failed allocation would.
 - **The ring's list walk is a REF-owned deferred record** (the poll chunk,
   2026-10-28, [[chg-2026-10-28-poll-hook-walks]]): all five `r->poll_list` walks are
   `poll_wake_deferred(&r->poll_owed)`. A pipe that is a 9P transport's tx is

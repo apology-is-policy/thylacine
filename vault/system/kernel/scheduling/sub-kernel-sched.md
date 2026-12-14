@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-11-10
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -325,9 +325,17 @@ address of a thread's *outermost* spinlock acquire, read only by the two
 
 The Thread fields this layer owns: `vd_t`, `band`, `weight`,
 `slice_remaining`, `runnable_next`/`runnable_prev`, `util`,
-`preempt_count`, `cpu_pinned`. `in_run_tree` tests membership three ways
-(`next || prev || head == t`) because a sole list element has both links
-NULL.
+`preempt_count`, `cpu_pinned`, `run_tree_owner`. `in_run_tree(cs, t)` asks
+`run_tree_owner == cs`: the owner is the CpuSched whose tree links the thread,
+set by `insert_sorted` and cleared by `unlink`, both under that CPU's lock, so
+the match is exact under it. The links cannot answer it: a thread with a
+neighbour has a link whichever CPU's tree holds it, and the three-way test that
+stood here until 2026-12-14 (`next || prev || head == t`) answered true for
+every CPU, so `sched_remove_if_runnable`'s walk could unlink a peer's thread
+under CPU 0's lock (R29 F1; `scheduler.run_tree_match_is_exact`). `ready_on`'s
+double-insert guard asks the owner for any CPU, not only the target's.
+`sched_note_switch_in` counts every switch-in (`nsched`, `nmigrations`,
+`last_cpu`), `sched()`'s and `thread_switch`'s alike.
 
 ## Concurrency
 

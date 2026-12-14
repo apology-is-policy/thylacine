@@ -83,19 +83,24 @@ void test_context_round_trip(void) {
     // we are back in g_test_main and t has run its entry once.
     thread_switch(t);
 
-    TEST_EXPECT_EQ(g_test_state, 1u,
-        "second thread did not increment shared counter");
-    TEST_EXPECT_EQ(current_thread(), g_test_main,
-        "current_thread not restored after switch-back");
-    TEST_EXPECT_EQ(g_test_main->state, THREAD_RUNNING,
-        "main thread state must be RUNNING after resume");
-    TEST_EXPECT_EQ(t->state, THREAD_RUNNABLE,
-        "second thread must be RUNNABLE after switching back");
+    u32  ran        = g_test_state;
+    bool restored   = current_thread() == g_test_main;
+    bool main_runs  = g_test_main->state == THREAD_RUNNING;
+    bool t_waits    = t->state == THREAD_RUNNABLE;
+    u64  dispatched = __atomic_load_n(&t->nsched, __ATOMIC_RELAXED);
 
     // The second thread is suspended inside its thread_switch call.
     // We don't resume it; freeing its descriptor + stack reclaims the
-    // resources cleanly.
+    // resources cleanly -- before any assertion, so a red one leaves no
+    // suspended thread for the runner's sweep.
     thread_free(t);
+
+    TEST_EXPECT_EQ(ran, 1u, "second thread did not increment shared counter");
+    TEST_ASSERT(restored, "current_thread not restored after switch-back");
+    TEST_ASSERT(main_runs, "main thread state must be RUNNING after resume");
+    TEST_ASSERT(t_waits, "second thread must be RUNNABLE after switching back");
+    TEST_EXPECT_EQ(dispatched, (u64)1,
+        "a direct switch counts as the thread's dispatch (nsched)");
 }
 
 // context.switch_irq_safe (#101 regression). thread_switch must mask IRQs

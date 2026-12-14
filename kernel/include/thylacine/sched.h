@@ -320,6 +320,9 @@ bool sched_wake_preempts(u32 woken_band, u32 cur_band, bool cur_is_idle);
 // tree. Takes that CPU's lock for a consistent read. Used by the cross-CPU
 // ready_on enqueue test to prove placement landed on the intended CPU.
 bool sched_in_cpu_tree(unsigned cpu, struct Thread *t);
+// Tests only: take t off `cpu`'s run tree if that tree holds it, asking no
+// other CPU's. True if it did.
+bool sched_remove_from_cpu_for_test(unsigned cpu, struct Thread *t);
 #endif // KERNEL_TESTS
 
 // Test-support accessors (gated by KERNEL_TESTS, #61): both are exercised only
@@ -420,6 +423,10 @@ bool sched_yield_hint(void);
 // run tree doesn't carry a dangling pointer. Idempotent: safe to call
 // on an already-not-in-tree thread.
 void sched_remove_if_runnable(struct Thread *t);
+
+// A thread switching in on `cpu`: its dispatch count, migrations and last
+// CPU. sched() and thread_switch call it, with IRQs masked.
+void sched_note_switch_in(struct Thread *next, u16 cpu);
 
 // P2-Bc: scheduler tick. Called from the timer IRQ handler on every
 // fire (1000 Hz at v1.0). Decrements current_thread's slice_remaining;

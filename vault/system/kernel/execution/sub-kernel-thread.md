@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i31, inv-i32, inv-i44, inv-i48]
 validated-by: [gate-smp, spec-thread-reap]
 locks: [lock-proc-threads, lock-proc-table]
 created: 2026-08-01
-updated: 2026-12-10
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -38,7 +38,9 @@ default), which several guards rely on.
 joiner) or of a thread that never ran (by its creator); the caller must ensure
 `t` is not current. An exited user thread is `thread_reap_dead`'s alone, and
 `thread_free` extincts on one. `thread_switch(next)` is the **test-only**
-direct-switch primitive — production multitasking is `sched()`.
+direct-switch primitive — production multitasking is `sched()`. It counts
+its switch-in as a dispatch, as `sched()` does (`sched_note_switch_in`:
+`nsched`, `last_cpu`; `context.round_trip`).
 
 **Identity** (ARCH 7.3.4, thread-model C6). A tid comes from the one id space
 pids come from (`proc_id_alloc`, [[sub-kernel-proc]]). A Proc's first thread

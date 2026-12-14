@@ -748,6 +748,26 @@ void pipe_init(void) {
     g_pipe_initialized = true;
 }
 
+#ifdef KERNEL_TESTS
+// A test's count of pipe_create calls to refuse as a failed allocation would:
+// that answer is otherwise out of reach on a boot with memory to spare.
+static u32 g_pipe_fail_creates;
+
+u32 pipe_fail_creates_for_test(u32 n) {
+    return __atomic_exchange_n(&g_pipe_fail_creates, n, __ATOMIC_RELAXED);
+}
+
+static bool pipe_fail_create_now(void) {
+    u32 n = __atomic_load_n(&g_pipe_fail_creates, __ATOMIC_RELAXED);
+    while (n) {
+        if (__atomic_compare_exchange_n(&g_pipe_fail_creates, &n, n - 1, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return true;
+    }
+    return false;
+}
+#endif
+
 // =============================================================================
 // pipe_create — the one constructor.
 // =============================================================================
@@ -757,6 +777,9 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
     if (!out_read_end || !out_write_end) return -1;
     *out_read_end  = NULL;
     *out_write_end = NULL;
+#ifdef KERNEL_TESTS
+    if (pipe_fail_create_now()) return -1;
+#endif
 
     struct pipe_ring *r = kmalloc(sizeof(*r), KP_ZERO);
     if (!r) return -1;

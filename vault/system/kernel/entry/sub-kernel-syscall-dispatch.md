@@ -23,7 +23,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-10
+updated: 2026-12-14
 ---
 ## Every installing call answers EMFILE for a full table (2026-12-10, operator vote M75)
 
@@ -36,6 +36,12 @@ creates through `allowance_handle_alloc`. They answered the flat -1, or ENOMEM
 (the #80 seam's comment at the walk-open is gone). A revoked allowance keeps
 each hardware create's own refusal. The spawn thunks install into a fresh
 child's table, which cannot be full, and exit on a miss.
+
+The Linux phenotype's `pipe2` answers the same EMFILE for a full table, and
+ENFILE -- Linux's own answer (`create_pipe_files`) -- for a pipe that cannot
+be made, which the native `SYS_PIPE` passes up as -1
+(`vivarium.pipe2_full_table_and_failed_pipe_answer_apart`, through
+`pipe_fail_creates_for_test`).
 
 ## SYS_WALK_OPEN's crossings answer the Dev's reason (FT-2, 2026-11-30)
 

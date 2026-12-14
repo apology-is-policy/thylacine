@@ -183,9 +183,11 @@ static bool g_sched_hetero;
 // the deferred EAS work (ARCH §8.4.4). Read by placement only when hetero.
 #define SCHED_UTIL_SHIFT  3u
 
-// Forward declaration: sched_in_cpu_tree (HMP section) reads in_run_tree,
-// which is defined further down with the run-tree helpers.
+// Forward declarations: sched_in_cpu_tree and sched_remove_from_cpu_for_test
+// (HMP section) read in_run_tree and unlink, which are defined further down
+// with the run-tree helpers.
 static bool in_run_tree(struct CpuSched *cs, struct Thread *t);
+static void unlink(struct CpuSched *cs, struct Thread *t);
 static bool cpu_has_surplus_for_kick(struct CpuSched *cs);
 
 // P2-Cd: per-CPU preemption signal. Each CPU's timer IRQ sets its own slot
@@ -570,6 +572,17 @@ bool sched_in_cpu_tree(unsigned cpu, struct Thread *t) {
     return present;
 }
 
+bool sched_remove_from_cpu_for_test(unsigned cpu, struct Thread *t) {
+    if (cpu >= DTB_MAX_CPUS || !t) return false;
+    struct CpuSched *cs = &g_cpu_sched[cpu];
+    if (!cs->initialized) return false;
+    irq_state_t s = spin_lock_irqsave(&cs->lock);
+    bool held = in_run_tree(cs, t);
+    if (held) unlink(cs, t);
+    spin_unlock_irqrestore(&cs->lock, s);
+    return held;
+}
+
 // Test-support accessors (gated by KERNEL_TESTS, #61): the unit suite reads
 // need_resched_pending() to observe the same-CPU wake-preempt path (RW-11
 // SA-1b) and clears it to establish a clean baseline. Production code never
@@ -665,13 +678,11 @@ void bootcpu_idle_main(void) {
     for (;;) sched_idle_park(true);
 }
 
-// True iff `t` is currently in `cs`'s run tree (linked or as head).
-// At v1.0 P2-Cd a thread is only ever in one CPU's tree at a time; the
-// caller passes the CPU's CpuSched. Cross-CPU work-stealing (P2-Ce)
-// will need a "find which CPU has t" helper.
+// True iff `t` is in `cs`'s run tree; exact under cs->lock, the one lock its
+// owner field is written under. The links cannot answer it: a thread with a
+// neighbour has a link whichever CPU's tree holds it.
 static bool in_run_tree(struct CpuSched *cs, struct Thread *t) {
-    return t->runnable_next != NULL || t->runnable_prev != NULL ||
-           cs->run_tree[t->band] == t;
+    return __atomic_load_n(&t->run_tree_owner, __ATOMIC_RELAXED) == cs;
 }
 
 // Insert `t` into `cs`'s band tree, sorted ascending by vd_t. Ties (equal
@@ -680,6 +691,7 @@ static void insert_sorted(struct CpuSched *cs, struct Thread *t) {
     struct Thread **head = &cs->run_tree[t->band];
     __atomic_store_n(&cs->nr_queued[t->band], cs->nr_queued[t->band] + 1u,
                      __ATOMIC_RELAXED);
+    __atomic_store_n(&t->run_tree_owner, cs, __ATOMIC_RELAXED);
 
     // Empty band or t < head: prepend.
     if (!*head || (*head)->vd_t > t->vd_t) {
@@ -719,6 +731,19 @@ static void unlink(struct CpuSched *cs, struct Thread *t) {
     }
     t->runnable_next = NULL;
     t->runnable_prev = NULL;
+    __atomic_store_n(&t->run_tree_owner, NULL, __ATOMIC_RELAXED);
+}
+
+// `next` is switching in on `cpu`: bump its dispatch count, count a migration
+// if it moved CPUs since its last dispatch (skipping the first, where last_cpu
+// is still the KP_ZERO 0), and record the CPU it now runs on. Every switch-in
+// counts, sched()'s and thread_switch's alike; both call this with IRQs masked.
+void sched_note_switch_in(struct Thread *next, u16 cpu) {
+    u64 old_nsched = next->nsched;
+    __atomic_store_n(&next->nsched, old_nsched + 1, __ATOMIC_RELAXED);
+    if (old_nsched != 0 && next->last_cpu != cpu)
+        __atomic_store_n(&next->nmigrations, next->nmigrations + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&next->last_cpu, cpu, __ATOMIC_RELAXED);
 }
 
 // Pick the highest-priority runnable thread from `cs`; remove from its
@@ -924,7 +949,10 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
     struct CpuSched *cs = &g_cpu_sched[target_cpu];
     spin_lock(&cs->lock);
 
-    if (in_run_tree(cs, t))       extinction("ready of already-runnable Thread");
+    // Queued on any CPU's tree, not only the target's: a second link would put
+    // it in two trees.
+    if (__atomic_load_n(&t->run_tree_owner, __ATOMIC_RELAXED))
+        extinction("ready of already-runnable Thread");
 
     // RW-2 2A-F1 (ARCH §8.2: "reinserted with its ve_t set to the current
     // virtual time"): a thread carries the vd_t from its last yield on whatever
@@ -1640,17 +1668,7 @@ void sched(void) {
         if (prev->state == THREAD_SLEEPING)
             __atomic_store_n(&prev->nsleeps, prev->nsleeps + 1, __ATOMIC_RELAXED);
 
-        // next is switching IN on this CPU: bump its scheduling count, count a
-        // migration if it moved CPUs since its last dispatch (skipping the
-        // first-ever dispatch, where last_cpu is still the KP_ZERO 0), and
-        // record the CPU it now runs on.
-        u16 this_cpu   = (u16)(unsigned)(cs - g_cpu_sched);
-        u64 old_nsched = next->nsched;
-        __atomic_store_n(&next->nsched, old_nsched + 1, __ATOMIC_RELAXED);
-        if (old_nsched != 0 && next->last_cpu != this_cpu)
-            __atomic_store_n(&next->nmigrations,
-                             next->nmigrations + 1, __ATOMIC_RELAXED);
-        __atomic_store_n(&next->last_cpu, this_cpu, __ATOMIC_RELAXED);
+        sched_note_switch_in(next, (u16)(unsigned)(cs - g_cpu_sched));
 
         // V-4c-2b (VIVARIUM section 6.17): the per-CPU context-switch count, the
         // /proc/stat `ctxt` source. Same chokepoint, same single-writer-per-CPU

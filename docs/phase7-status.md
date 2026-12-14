@@ -3575,17 +3575,37 @@ Tests: 2669 by the kernel's tally (+2: harness.dying_start_refuses_an_unreaped_s
 
 Branch aux-3-mac-trust, 2d281ac26 (local, on 3aaafca68). Two harness defects from the M49 fleet's ci passes. ps-many leg 2b read hexdump's console output as whole lines, so tapestryd's line inside a row failed a correct guest (OPEN-BUGS 2026-12-09T21:13:20Z). The leg now re-joins the bytes character by character (hexrows_parse): a foreign line is allowed at every boundary but a row's first character, a whole hexdump row or total is never foreign, and each gutter character and each row's offset is checked. The end marker is matched by its start, since echo writes it and its newline apart. The preflight's capacity arm read a dead writer's empty output as 0 bytes absorbed (OPEN-BUGS 2026-12-09T13:28:22Z). It now prints NO READING with the writer's rc and last stderr line, and its verdict is NOT MEASURED. The first version of the reader modelled a hex slot and the offset as one write each; lease plb1 showed core::fmt splitting both (the journal's 12-10 entry).
 
-Audit: OWED. tools/interactive/ps-many.exp is on the trigger row "The process table's honest end"; its round runs with the next batch's, before the land.
+Audit: R29, the batch's round (tools/interactive/ps-many.exp is on the trigger row "The process table's honest end"): leg 2b read sound, no finding.
 
 Tests: the offline reader witness, 36 checks (aux-gate resid/psmany-hexparse-test.tcl), the old reader failing exactly the 7 new ones; the real leg against a scripted guest, 20/20, the old leg red on all four foreign faults; the preflight offline with its writer normal and dying, on both trees; tools/check-expect-forms.py. Lease plb2 (82a73f633, ci image, 16:05-16:42Z): the green leg passes; the old reader FAILs at 2b in 3 of 3, each with a foreign line in the dump; the new reader PASSes in 3 of 3, stepping 3, 4 and 3 foreign lines.
 
 **Did not run (yet):** the fleet on this code. Still open: the other byte-exact console parsers of coreutils output (the OutSink design pass, OPEN-BUGS 2026-12-09T21:35:43Z).
 
+## A latched GPU client ends tapestryd's serve loop at its head (M74, vote M74 first half) -- 2026-12-10
+
+Branch aux-3-mac-trust, 0271c1d19 (local; lands with the next batch). tapestryd reaches lictor through one rpc_client::Client, which latches failed on a lost transport or a reply that does not decode, after which every call answers Err(Hardware) without reaching the broker. The serve loop asked anything that could fail only on SEAT news, so a latched client was found only when the seat next changed, and every present and fence take failed while the loop ran on (OPEN-BUGS 2026-11-19T21:27Z). The loop now checks Gpu::client_failed() at its head, after the news watch, and returns Err(Hardware), saying "tapestryd: gpu client failed"; the head follows every service pass, so the turn after the one that latched the client ends the loop. Nothing restarts the compositor: the warden starts it once, serve's error exits EXIT_SERVE, and the crash contract blanks scanout. Compositor supervision (a bounded restart with the seat's re-attach) is the vote's second half, its own design item. Lictor (Astra's; docs/handoffs/062): Gpu::client_failed() reads the latch through the proxy, and under test-mode Client::test_sever() forgets the descriptor without closing it, so the broker sees no hang-up and sends no news. No wire, Request or broker change.
+
+Audit: R29, holotype-reviewer on Opus 5.5 at xhigh (the author's family: context independence only), the batch's one round: no finding against M74. Its observation: the sever lever ships in the default image, gated by its boot token, as the other test levers are.
+
+Tests: tools/interactive/ls-gpu-sever.exp with the lever thylacine.test-gpu-sever (THYLACINE_TEST_GPU_SEVER=1): the lever armed, the client latched at a 61x53 create, the exit line with no seat-state or news failure before it, then the ctl no longer answering. With the head check removed the client still latches and the wait for the exit line times out (the lease's G1 mutant). cargo check for the test-mode and stripped builds; tools/check-expect-forms.py.
+
+**Did not run (yet):** ls-gpu-sever on the VM, green and with the head check removed (the batch's one lease).
+
+## A full handle table answers EMFILE at every installing call (M75, vote M75) -- 2026-12-10
+
+Branch aux-3-mac-trust, 2af23f4f6 (local; lands with the next batch). A call that met a full per-Proc handle table answered site by site: the flat -1 (EIO at both boundaries) at SYS_OPEN's core, the 9P attaches, the srv accept, the console and note opens, the pipe and the hardware creates; ENOMEM at SYS_WALK_OPEN, SYS_WALK_CREATE and the pty watch (the "#80 seam"); a few EMFILE (OPEN-BUGS 2026-11-30T06:37Z, after 2026-10-15T07:58Z). The installers returned -1 for a full table and for invalid arguments alike, so no caller could tell them apart. The fix is in the installers: handle_alloc, handle_alloc_cloexec, handle_reserve and handle_dup answer -T_E_MFILE for a full table, as handle_dup_common already did, and -1 is left for what only a kernel caller's bug reaches. Every installing syscall passes the installer's value up; sys_open_finish loses its per-core full_rc. allowance_handle_alloc keeps a revoke that won the race at -1 and a full table at -T_E_MFILE, so the hardware creates answer EMFILE for a full table and their gate's -1 for a revoke. The PCI IRQ create keeps ENOMEM for a revoke (whether it should answer its gate's EACCES goes to the operator, OPEN-BUGS 2026-12-10T17:25:45Z). libthyla-rs gains Error::TooManyOpenFiles (errno 24). ERRORS.md row 24 rewritten. Census: 33 non-test installer call sites in kernel/ arch/ mm/ lib/ (resid/m75-design.md).
+
+Audit: R29 (the batch's round): F6 [P3], the Linux pipe2 arm still answered EMFILE for any refusal; fixed in the R29 close (below).
+
+Tests: 3 new (handles.full_table_answers_emfile: every installer, the pipe and console cores and a broad allowance on a full table answer EMFILE, an invalid kind still -1, nothing installed, and the control frees one slot; stalk.open_full_table_is_emfile; allowance.handle_alloc_full_is_not_revoked), and 4 legs that pinned the old answers updated (handles.full_table_oom, burrow.dup_oom_rollback, sys_pipe.full_table_publishes_nothing, pts.syscall_gates' WATCH leg); allowance.handle_alloc_revoked_aborts now asserts -1 exactly. The lease's E1 mutant reverts the installers' answers and must redden exactly these 7.
+
+**Did not run (yet):** anything on the VM; the batch's one lease runs the suite and the E1 mutant.
+
 ## Kernel test threads are listed and checked after every test; a join frees only after the exit it saw (M73a, vote M73) -- 2026-12-10
 
 Branch aux-3-mac-trust (local; lands with the next batch). A kproc thread cannot be killed, and 139 kernel-test sites made one outside m82's sweep (OPEN-BUGS 2026-12-09T02:46:09Z, census 03:38:42Z). Every one now goes through test_kthread_create / _with_arg / _for, which enter it on the runner's list (TEST_KTHREADS_MAX, 256); thread_release takes a kproc thread off the list before the Thread can be recycled, whatever frees it. After every test, after the slot sweep and the dev9p readiness release (which joins its own poller), test_kthread_sweep waits softly for every listed thread to have exited or never run. One still running or asleep halts the suite (THREAD-LEFT, SUITE-HALTED); otherwise each unrun thread comes off every run tree and every listed one comes off the list unfreed, reddening its test (KTHREAD-SWEPT). It frees nothing, because a fixture may still hold the thread: the first draft freed exited threads, and the dev9p readiness poller would then have been freed a second time by its fixture's release. test_kthread_join_free now answers whether it saw the exit, and frees nothing on an expiry; its 75 callers are converted, and each frees what its thread uses only after a join that saw the exit (TEST_KTHREAD_JOIN returns otherwise). That includes the verified one-fault case, test_cons.c's epp_finish, and the pci_irq, pts and poll teardowns. tools/check-test-dying-slots.py now also fails a build on a kproc thread made around the list (150 calls; 12 new self-test cases, 25 in all). Part A of the vote, moving the 39 class-C helpers onto killable slots, is the next sub-chunk (M73b).
 
-Audit: OWED; it runs once, over the whole batch (M73 + M74 + M75 + ps-many.exp), before the land.
+Audit: R29, the batch's one round (M73 + M74 + M75 + ps-many.exp); its findings and their fixes are in the R29 close section below.
 
 Tests: 5 new harness witnesses (kthread_free_leaves_the_list, kthread_sweep_lets_an_exited_thread_go, kthread_sweep_lets_an_unrun_thread_go, kthread_sweep_stops_at_a_sleeping_thread, kthread_join_expiry_frees_nothing). Compile-checked only so far (31 objects with KERNEL_TESTS, thread.c without, 0 missing symbols); the checker run both ways on a scratch copy.
 
@@ -3597,8 +3617,26 @@ Branch aux-3-mac-trust (local; lands with the next batch). The census's 39 class
 
 Left as kernel threads, 8 of the 39, each listed and checked by M73a's sweep, which stops the suite on one still alive: the scheduler suite's 6 (they spin or yield on g_test_sched_state, so a kill would not end them, and their tests read the Thread), the timer-base consumer (its tests read the Thread raw inside the timer-base lock and with preemption off, where its Proc's threads lock cannot be taken), and the 9P closer's kc_entry (the test's subject is a kernel thread's last close, which must never wait). This narrows the vote's letter: it goes to the operator.
 
-Audit: OWED; it runs once, over the whole batch (M73 + M74 + M75 + ps-many.exp), before the land.
+Audit: R29, the batch's one round (M73 + M74 + M75 + ps-many.exp); its findings and their fixes are in the R29 close section below.
 
 Tests: 1 new harness witness, harness.dying_reads_name_only_its_thread (test_dying_is names the slot's thread and no other, test_dying_view sees its sleep, and a reaped slot shows none); every converted test still asserts what it did, through the slot. Planned lease mutants: a converted test returning with its helper asleep must read THREAD-SWEPT and run on (on bf203bb29 the same return halts the suite). Compile-checked only (37 objects with KERNEL_TESTS, 4 without, 0 missing symbols); the checker run both ways on a scratch copy.
 
 **Did not run (yet):** anything on the VM. It runs in the batch's one lease, with mutants both ways.
+
+## R29: the M73-M75 batch's review closed -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with the batch). R29, holotype-reviewer on Opus 5.5 at xhigh (the author's family: context independence only), read 2d281ac26's ps-many.exp, 0271c1d19 (M74), 2af23f4f6 (M75), bf203bb29 (M73a) and e49d86698 (M73b): 0 P0, 0 P1, 1 P2, 5 P3, and one self-found P3. All fixed:
+
+- F1 [P2, pre-existing since 2026-05-05, made load-bearing by M73a's sweep]: `in_run_tree(cs, t)` was `next || prev || head == t`, true for every CPU once t had a neighbour, so `sched_remove_if_runnable` could unlink a peer's thread under CPU 0's lock, and `ready_on`'s double-insert guard asked only the target CPU. Thread gains `run_tree_owner`, the CpuSched whose tree links it, written only under that CPU's lock by `insert_sorted` and `unlink` (sizeof 1792 -> 1808, still 2 per slab); the match and the guard ask it. Witness `scheduler.run_tree_match_is_exact` (two threads queued on a parked peer).
+- F2: the kernel-thread sweep read a listed Thread after dropping the list's lock, while a failed test's rfork child could free it. The walk, the second judging and the clearing now hold the list's lock, which nests outside the run-tree locks.
+- F3: a thread counted as exited at its EXITING commit, before its exit flag's store. Exited now also needs it off its CPU. Witness `harness.kthread_sweep_waits_out_an_exits_last_store` (a peer runs the thread to a hold between the commit and the store).
+- F4: no witness reached the sweep's run-tree walk. Witness `harness.kthread_sweep_takes_a_queued_thread_off_its_tree`.
+- F5: `thread_switch` did not count its switch-in, so the sweep read a thread suspended inside it as never run. `sched_note_switch_in` now counts every switch-in; `context.round_trip` asserts it and frees its thread before asserting.
+- F6: the Linux pipe2 arm answered EMFILE for any refusal. A pipe that cannot be made now answers ENFILE, Linux's answer; witness `vivarium.pipe2_full_table_and_failed_pipe_answer_apart` (a new test knob, `pipe_fail_creates_for_test`).
+- S1 (self-found): the pipe and srvconn suites' `owns_thread` compared pointers into another array with >= and <; equality now.
+
+Enqueued, not fixed here: R29's confirmation by reading of OPEN-BUGS 2026-12-10T17:54:55Z (thread_free racing a steal: its own protocol design), and its observation that devsrv_conn's early returns skip the srv registry's reset (OPEN-BUGS 2026-12-14T10:06:39Z). The close restructured the sweep's locking and added a scheduler field, so it gets its own round (R30) before the lease.
+
+Tests: 2682 by the registry (+4). Compile-checked only (40 objects with KERNEL_TESTS, 6 without, 0 missing symbols; the batch's six lease mutants rebuilt on it); the slot checker 29/29.
+
+**Did not run (yet):** anything on the VM.

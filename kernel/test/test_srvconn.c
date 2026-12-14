@@ -1349,5 +1349,7 @@ void test_srvconn_nonblocking_backpressure(void) {
 // killed and reaped by its sweep. What it used is its test's own conn, never a
 // later test's, so there is no release: a failed test's conn is leaked.
 bool test_srvconn_owns_thread(const struct test_dying *d) {
-    return d >= &g_srv_slot[0] && d < &g_srv_slot[2];
+    for (u32 i = 0; i < sizeof(g_srv_slot) / sizeof(g_srv_slot[0]); i++)
+        if (d == &g_srv_slot[i]) return true;
+    return false;
 }

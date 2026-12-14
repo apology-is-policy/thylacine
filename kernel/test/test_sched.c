@@ -1096,6 +1096,46 @@ void test_sched_ready_on_cross_cpu_enqueue(void) {
     thread_free(t);
 }
 
+// scheduler.run_tree_match_is_exact
+//   A run-tree match names the one CPU whose tree holds the thread. Two threads
+//   queued on a parked peer link each other: each matches the peer's tree and
+//   no other CPU's, and the removal walk takes the second off the peer's tree
+//   alone. A match read from the links would name every CPU.
+void test_sched_run_tree_match_is_exact(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    unsigned self = smp_cpu_idx_self();
+    unsigned peer = (self == 1) ? 0u : 1u;
+    struct Thread *a = test_kthread_create(sched_test_thread_a);
+    struct Thread *b = a ? test_kthread_create(sched_test_thread_a) : NULL;
+    bool queued = false, exact = false, walked = false;
+    if (b) {
+        ready_on(peer, a);
+        ready_on(peer, b);      // notify is off during tests: the parked peer picks neither
+        queued = sched_in_cpu_tree(peer, a) && sched_in_cpu_tree(peer, b);
+        exact = true;
+        for (unsigned c = 0; c < smp_cpu_count(); c++)
+            if (c != peer && (sched_in_cpu_tree(c, a) || sched_in_cpu_tree(c, b)))
+                exact = false;
+        if (exact) {
+            sched_remove_if_runnable(b);
+            walked = !sched_in_cpu_tree(peer, b) && sched_in_cpu_tree(peer, a);
+        }
+        // Off the peer's tree by asking the peer alone: a walk on a match that is
+        // not exact would unlink under another CPU's lock.
+        (void)sched_remove_from_cpu_for_test(peer, b);
+        (void)sched_remove_from_cpu_for_test(peer, a);
+    }
+    bool off = !b || (!sched_in_cpu_tree(peer, a) && !sched_in_cpu_tree(peer, b));
+    if (b) thread_free(b);
+    if (a) thread_free(a);
+    TEST_ASSERT(b != NULL, "premise: both threads made");
+    TEST_ASSERT(queued, "premise: both queued on the peer");
+    TEST_ASSERT(exact, "a queued thread with a neighbour matches its own CPU's tree and no other");
+    TEST_ASSERT(walked, "the removal walk took the second off the peer's tree and left the first");
+    TEST_ASSERT(off, "control: both are off the peer's tree before their free");
+}
+
 // scheduler.cpu_surplus_for_kick  (TI-4c)
 //   The busy-tick overload kick (sched_rebalance.tla::Overload) fires only when
 //   THIS CPU holds migratable surplus -- a RUNNABLE thread queued in a non-IDLE

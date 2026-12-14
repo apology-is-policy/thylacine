@@ -10,7 +10,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
-updated: 2026-11-14
+updated: 2026-12-14
 ---
 ## Native ceiling 141
 
@@ -1401,7 +1401,8 @@ number first ([[sub-kernel-handle]]).
   `handle_dup_into_reserved`. A refused dup drops that row and returns the
   number.
 - **pipe2**: copies the two numbers out between the reservation and the
-  install.
+  install. A full table answers EMFILE, a pipe that cannot be made ENFILE,
+  Linux's own answer (`vivarium.pipe2_full_table_and_failed_pipe_answer_apart`).
 - **openat** (both arms): installs close-on-exec in the install's hold, and
   checks O_DIRECTORY before any install.
 - **mkdirat and fchmodat**: never take a descriptor. fchmodat's old shape

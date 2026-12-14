@@ -1116,6 +1116,7 @@ void thread_switch(struct Thread *next) {
     // wait/wake. Use sched's per-CPU prev_to_clear_on_cpu via the
     // public arm/consume helpers.
     __atomic_store_n(&next->on_cpu, true, __ATOMIC_RELAXED);
+    sched_note_switch_in(next, (u16)smp_cpu_idx_self());
     sched_arm_clear_on_cpu(prev);
     set_current_thread(next);
 

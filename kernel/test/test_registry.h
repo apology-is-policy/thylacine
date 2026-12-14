@@ -88,6 +88,7 @@ void test_sched_capacity_normalize_synthetic_dtb(void);
 void test_sched_place_by_capacity_synthetic_dtb(void);
 void test_sched_select_target_cpu_homogeneous_is_prev(void);
 void test_sched_ready_on_cross_cpu_enqueue(void);
+void test_sched_run_tree_match_is_exact(void);
 void test_scheduler_pinned_wake_goes_home(void);
 void test_scheduler_pinned_sleeper_on_a_peer_wakes(void);
 void test_scheduler_seat_client_takes_interactive(void);
@@ -1250,6 +1251,7 @@ void test_vivarium_fcntl_nonblock_roundtrip(void);      // git-stash: fcntl->han
 void test_vivarium_ioctl_decide(void);                  // C2-k1a: terminal ioctl decode
 void test_vivarium_dup_arm(void);                      // git-remote-https: dup(23) TIER2
 void test_vivarium_unwinds_publish_nothing(void);
+void test_vivarium_pipe2_full_table_and_failed_pipe_answer_apart(void);
 void test_vivarium_close_keeps_a_reserved_row(void);
 void test_vivarium_exec_drops_cloexec_sockets(void);   // 6b: exec cloexec socktab sweep
 void test_vivarium_exec_sweep_prevents_fd_reuse_misroute(void); // 6b: fd-reuse misroute, runtime sequence
