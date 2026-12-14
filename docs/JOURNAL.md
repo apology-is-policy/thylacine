@@ -1257,6 +1257,12 @@ re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 **(dt) on the Pi.** It ran 185 of 190 mutants once /tmp was clean (the 5 missing were killed when I restarted the batch). None passes clean. Ten fail for the wrong reason: 4 parse failures in compound_ops*, 2 string/NONE comparisons in key_schema, 3 cfg errors in multi_stratumd, and a stale list entry.
 - The v1.8.0 tla2tools.jar is a rolling prerelease (replaced 2026-12-13), so the sha256 pin cannot work against that URL. The jar source is a vote.
 
+**(du) sabotage legs: all 12 discriminate.** s7, the control, kept the cold-scan tests green with the check compiled out. s12 (retire_epoch = 0) left db3's retired-engine tests green, because their retire lands inside a parked scan, after the entry check. That looked like a hole in the backstop's no-false-report claim, but the leg was only aimed wrong: test_btree_engine engine_retire_defers_free_under_pin reads under a pin taken before the retire, and it aborts "read under a pin that began after its retire" under s12 and passes on the real code. Round 2 is running.
+
+**(dt): three specs never parsed.** compound_ops uses Int without EXTENDS Integers, compound_ops_per_inode inherits it, and multi_stratumd:278 names an undefined c. They fail under the nightly and under v1.7.4 alike, and none is in CI's 14-spec matrix. v1.7.4 parses the other 41 of 44. TLC 1.8 also writes *_TTrace_*.tla into specs/ on each violation, so the runner needs -noGenerateSpecTE. (A first "0 of 44 parse" was my check: the Mac has no Java runtime, only the stub.)
+
+**Votes 202-205, all the recommended options:** (dz) the locked fallback; (dj) the key schema as a plaintext stm_btree_store tree, with ks_version 2 only while it has grown past one node; (dt) pin TLC v1.7.4.
+
 **Slips.** `rm -rf $S/dtship` on a variable path, against the standing rule (safe only because $S was a literal on the same line). A `pgrep -f` + kill on the Pi matched its own ssh shell, against the kill-by-PID rule. A launch line whose trailing `> /dev/null` overrode its log redirect.
 
 ### 2026-12-10 16:48Z onward: (dl) measured and on CI; (du) round 1 found the check red
