@@ -80,6 +80,12 @@ submitter's thread is parked for the clunk RTT on every file close.
   monotonic counter that **NEVER reuses a fid number** (v1.0; the 32-bit space is
   the budget). So the classic async-clunk hazard — "don't reuse a clunk-pending
   fid" — is satisfied **unconditionally**. No fid-number reuse guard is needed.
+  **FT-3 replaces this premise** (ARCH 21.12 part 4; vote M76, 2026-12-10): a
+  fid's number becomes its slot's index, the lowest free one, so numbers are
+  reused. The guard is then the slot: a Tclunk keeps its fid's slot until its
+  Rclunk is read (section 9), so a clunk-pending number is not handed out again,
+  and the same holds for a walk the server refused, a take-back that sent
+  nothing, and an abandoned walk until its Rflush.
 - The fid **binding table** (`bound_fids[]` on `struct p9_session`, I-11) unbinds
   at **send** time inside `p9_session_send_clunk` (9p_session.c:375), already
   reply-independent. `any_outstanding_on_fid` (9p_session.c:153) already refuses a

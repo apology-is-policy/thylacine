@@ -706,3 +706,21 @@ headroom is the session's chain and the pool (1.74 GB of a 2 GiB machine), and t
 reads is the machine's (2097152 kB, which viv-run checks against `/ctl/memory`'s pages). A
 container sees its session's figures, as vote 59 left it, until one gets limits of its own.
 Polling the kind is `POLLNVAL` until MM-3.
+
+## 15. A count class: 9P fid slots (FT-3; votes M77 and M88)
+
+ARCH 21.12 charges each 9P fid slot to the binding Proc's share and to that Proc's account. The
+account keeps the count beside its four classes as a figure in other units: slots, not bytes,
+no part of the pool or the physical ledger. It is charged when a walk reserves a slot and
+uncharged at the Tclunk's build, a walk the server refused, a take-back, or a hand-over of the
+fid to the kernel. The slot's record holds a reference on the account, so a fid that outlives
+its binder -- a fork chain's -- stays counted against it, and an orphan account stays charged
+until its last slot goes (section 4's rule). A parent's figure is its subtree's sum, as `used`
+is.
+
+Like every class before MM-2 it decides nothing (vote M88, 2026-12-14). `ACCOUNT_QUERY` shows it
+in a new record version, which the header's version and size fields allow (section 13); a
+caller of the first version reads the record it knew. Its ceiling refuses from FT-3b, with
+MM-2's first refusal, which must first seal the other holders of an account handle (section
+14); its default and its errno are decided then. Until then the figure shows which session
+holds a shared table's slots, and I-32 records the two residues the ceiling will close.
