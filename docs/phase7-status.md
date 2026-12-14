@@ -3597,7 +3597,7 @@ Branch aux-3-mac-trust, 2af23f4f6 (local; lands with the next batch). A call tha
 
 Audit: R29 (the batch's round): F6 [P3], the Linux pipe2 arm still answered EMFILE for any refusal; fixed in the R29 close (below).
 
-Tests: 3 new (handles.full_table_answers_emfile: every installer, the pipe and console cores and a broad allowance on a full table answer EMFILE, an invalid kind still -1, nothing installed, and the control frees one slot; stalk.open_full_table_is_emfile; allowance.handle_alloc_full_is_not_revoked), and 4 legs that pinned the old answers updated (handles.full_table_oom, burrow.dup_oom_rollback, sys_pipe.full_table_publishes_nothing, pts.syscall_gates' WATCH leg; CORRECTED by the batch's first lease, below: a fifth, vivarium.fcntl_dupfd_errnos' full-table precondition, still expected -1); allowance.handle_alloc_revoked_aborts now asserts -1 exactly. The lease's E1 mutant reverts the installers' answers and must redden exactly these 7 (CORRECTED: and that fifth leg's test, 8).
+Tests: 3 new (handles.full_table_answers_emfile: every installer, the pipe and console cores and a broad allowance on a full table answer EMFILE, an invalid kind still -1, nothing installed, and the control frees one slot; stalk.open_full_table_is_emfile; allowance.handle_alloc_full_is_not_revoked), and 4 legs that pinned the old answers updated (handles.full_table_oom, burrow.dup_oom_rollback, sys_pipe.full_table_publishes_nothing, pts.syscall_gates' WATCH leg; CORRECTED by the batch's first lease, below: a fifth, vivarium.fcntl_dupfd_errnos' full-table precondition, still expected -1); allowance.handle_alloc_revoked_aborts now asserts -1 exactly. The lease's E1 mutant reverts the installers' answers and must redden exactly these 7 (CORRECTED: and that fifth leg's test, 8; CORRECTED again by the batch's lease, below: and R29's pipe2 witness's control, 9).
 
 **Did not run (yet):** anything on the VM; the batch's one lease runs the suite and the E1 mutant.
 
@@ -3707,7 +3707,7 @@ Tests: 2691 by the registry (unchanged). Compile-checked: 40 objects with KERNEL
 
 Branch aux-3-mac-trust (local; lands with the batch). The batch's first lease (abe1bb224, 28 legs) was stopped after seven of them, 16 minutes in, because every boot carried a red that was not its leg's. The three causes are deterministic, and none is a kernel defect:
 
-- `vivarium.fcntl_dupfd_errnos` failed on every boot at "B precondition: a live alloc is now refused". M75 made `handle_alloc` answer `-T_E_MFILE` on a full table, and this test, older than M75, still expected -1: M75's census looked for callers that compare an install with -1, not for tests that expect one. The test now expects EMFILE, and lease leg E1, which reverts M75's answers, must redden it too (8 tests). The ls-gpu-sever leg's extinction ("kernel test suite failed") was the same red, as the CI image runs the suite at boot. The last green suite boot before this lease, on 2026-12-10, predates M75, so no boot of the batch had been green. A census of the 367 handle-installing calls in 40 files found 12 whose result a test expects to be -1; this was the only full-table refusal among them (the others are invalid arguments and refused kinds or rights, which keep -1), and no kernel caller compares an install with -1.
+- `vivarium.fcntl_dupfd_errnos` failed on every boot at "B precondition: a live alloc is now refused". M75 made `handle_alloc` answer `-T_E_MFILE` on a full table, and this test, older than M75, still expected -1: M75's census looked for callers that compare an install with -1, not for tests that expect one. The test now expects EMFILE, and lease leg E1, which reverts M75's answers, must redden it too (8 tests; CORRECTED by the batch's lease, below: 9). The ls-gpu-sever leg's extinction ("kernel test suite failed") was the same red, as the CI image runs the suite at boot. The last green suite boot before this lease, on 2026-12-10, predates M75, so no boot of the batch had been green. A census of the 367 handle-installing calls in 40 files found 12 whose result a test expects to be -1; this was the only full-table refusal among them (the others are invalid arguments and refused kinds or rights, which keep -1), and no kernel caller compares an install with -1.
 - Lease leg K3 did not boot: its mutant declared a name in `kernel/thread.c` that the file does not define, which `tools/test.sh`'s preflight (`check-decls`) refuses. The declaration now sits in `thread.h`. The compile check these sections report builds every mutant but does not run that preflight; all 21 kernel mutants now pass it as well.
 - Lease leg K1, a sweep that lets every listed thread go, also reddens R29's witness `harness.kthread_sweep_waits_out_an_exits_last_store`, whose exiting thread it lets go with the rest; its judge now expects both reds.
 
@@ -3718,3 +3718,22 @@ Self-reviewed, with no review round: the change is one test expectation brought 
 Tests: 2691 by the registry (unchanged). Compile-checked: 40 objects with KERNEL_TESTS and 6 without, no diagnostics, no missing symbols, on abe1bb224 with the fix's patch applied and reverse-checked; the 21 kernel lease mutants rebuilt on it, and each passes `check-decls` on abe1bb224. The lease judge's controls: 76, all as expected (6 new: E1's judge passes the eight reds and refuses the old seven, the old message, the fixed test's red alone and a green boot; green's refuses the fixed test's red).
 
 **Did not run (yet):** the second lease.
+
+## The batch's lease, green -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with this). The batch's second lease (run v73-r33, 736cf0f54, 14:17:49Z to 15:26:15Z, two jobs) ran all 28 legs:
+
+- The ci bake; ls-gpu-sever passes all four steps; the suite passes 2691/2691, the batch's first green boot.
+- The 21 kernel mutants, each with exactly its reds at their messages and its runner tags: K1 (2), K2, K3 (KTHREAD-SWEPT), B1 (THREAD-SWEPT), B2, E1 (9), R1, R3, R4, R5, R6, P1, N1, N2, N3, N4, N5 (THREAD-LEFT and SUITE-HALTED at the 95th test), N6, N7, NE (4) and NS (3, KTHREAD-SWEPT, no halt).
+- B1o on bf203bb29: THREAD-LEFT and SUITE-HALTED at `poll.block_then_wake_pollin` (2290/2292).
+- G1, rebaked: ls-gpu-sever fails at the exit-line wait with its first two steps held.
+- The nine host drivers pass; the UBSan kernel links.
+
+Two legs' judges were short a red. Both reds are deterministic and were read from the code; the kept boots were judged again with the corrected sets (each fails the old judge and passes the corrected one; every other boot passes both):
+
+- E1 also reddens `vivarium.pipe2_full_table_and_failed_pipe_answer_apart` at "control: a full table is EMFILE". E1 makes `handle_reserve` answer -1 on a full table; `sys_pipe_reserve` passes that up, and the Linux pipe2 arm answers ENFILE for anything but EMFILE. R29's close added the witness after E1's set was written, so the set is 9 tests, not the 8 the section above claimed (CORRECTED there). Sites that answer EMFILE themselves for any failed install do not read the installers' answer and stay green under E1.
+- B1o also reddens `vivarium.fcntl_dupfd_errnos` at its old message: bf203bb29 carries M75 and the expectation the fix above corrected.
+
+The UBSan image is 12 KiB under its floor (image and firmware 0x7bd000; 268 KiB under the hard 8 MiB line). It was 68 KiB under at the last lease, on 2026-12-10, so this batch spent 56 KiB, and the next batch that adds test code would fail the UBSan link. Moving the largest test statics to the heap comes first in the next batch (OPEN-BUGS 2026-11-06T01:08:13Z, appended 2026-12-14T15:27:04Z).
+
+**Did not run:** the SMP gate, the sanitizer boots and the interactive fleet: no full CI gate until the operator says so.
