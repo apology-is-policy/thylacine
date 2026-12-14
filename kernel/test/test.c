@@ -930,6 +930,8 @@ static void test_harness_skip_line_composes_clean(void);   // beside the compose
 static void test_harness_scratch_is_runner_owned(void);     // beside test_scratch, below
 static void test_harness_scratch_freed_after_its_test(void);
 static void test_harness_scratch_held_while_a_child_may_read(void);
+static void test_harness_fixture_made_once(void);           // beside test_fixture, below
+static void test_harness_fixture_outlives_its_test(void);
 static void test_harness_dying_start_refuses_an_unreaped_slot(void);   // beside test_dying_start, above
 static void test_harness_dying_reads_name_only_its_thread(void);
 
@@ -953,6 +955,8 @@ struct test_case g_tests[] = {
     { "harness.scratch_is_runner_owned", test_harness_scratch_is_runner_owned, false, NULL },
     { "harness.scratch_freed_after_its_test", test_harness_scratch_freed_after_its_test, false, NULL },
     { "harness.scratch_held_while_a_child_may_read", test_harness_scratch_held_while_a_child_may_read, false, NULL },
+    { "harness.fixture_made_once", test_harness_fixture_made_once, false, NULL },
+    { "harness.fixture_outlives_its_test", test_harness_fixture_outlives_its_test, false, NULL },
     { "harness.dying_start_refuses_an_unreaped_slot", test_harness_dying_start_refuses_an_unreaped_slot, false, NULL },
     { "harness.dying_reads_name_only_its_thread", test_harness_dying_reads_name_only_its_thread, false, NULL },
     { "harness.kthread_free_leaves_the_list", test_harness_kthread_free_leaves_the_list, false, NULL },
@@ -4622,6 +4626,22 @@ void *test_scratch(size_t n) {
     return NULL;
 }
 
+void *test_fixture(void **slot, size_t n) {
+    void *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    // Zeroed: the start a static gives. kmalloc-16 and up are aligned to their
+    // size, a page-backed block to its page.
+    p = kzalloc(n < 16 ? 16 : n, 0);
+    if (!p) extinction("test_fixture: the heap refused a fixture");
+    if (((uintptr_t)p & 15u) != 0)
+        extinction("test_fixture: the heap returned a fixture under 16-byte alignment");
+    void *won = NULL;
+    if (__atomic_compare_exchange_n(slot, &won, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return p;
+    kfree(p);   // another thread published first; its block is the fixture
+    return won;
+}
+
 int test_probe_stage(const char *path, const void **blob, size_t *size) {
     const void *src = NULL;
     size_t n = 0;
@@ -4682,6 +4702,36 @@ static void test_harness_scratch_freed_after_its_test(void) {
     TEST_ASSERT(test_scratch_live() == 0, "a buffer from the previous test is still on the runner's list");
     TEST_ASSERT(g_test_scratch_freed == g_scratch_pair_freed + 1,
         "the previous test's scratch was not freed after it returned: the runner held or leaked it");
+}
+
+// harness.fixture_made_once, then harness.fixture_outlives_its_test: the second
+// row must follow the first. The first makes a fixture and marks it; the second
+// finds the same block with the marks intact, and the runner freed nothing.
+static void *g_fixture_probe;
+static u64 g_fixture_pair_freed;
+
+static void test_harness_fixture_made_once(void) {
+    u8 *p = test_fixture(&g_fixture_probe, 64);
+    TEST_ASSERT(p == g_fixture_probe, "the fixture was not published in its slot");
+    TEST_ASSERT(((uintptr_t)p & 15u) == 0, "the fixture is under 16-byte alignment");
+    bool zero = true;
+    for (u32 i = 0; i < 64u; i++) zero = zero && p[i] == 0;
+    TEST_ASSERT(zero, "a new fixture did not start zeroed");
+    TEST_ASSERT(test_fixture(&g_fixture_probe, 64) == p, "a second call made a second fixture");
+    for (u32 i = 0; i < 64u; i++) p[i] = (u8)(i ^ 0x5au);
+    TEST_ASSERT(test_scratch_live() == 0, "a fixture went on the runner's scratch list");
+    g_fixture_pair_freed = g_test_scratch_freed;
+}
+
+static void test_harness_fixture_outlives_its_test(void) {
+    u8 *p = g_fixture_probe;
+    TEST_ASSERT(p != NULL, "the previous test's fixture is gone from its slot");
+    TEST_ASSERT(test_fixture(&g_fixture_probe, 64) == p, "the fixture was made again");
+    bool intact = true;
+    for (u32 i = 0; i < 64u; i++) intact = intact && p[i] == (u8)(i ^ 0x5au);
+    TEST_ASSERT(intact, "the fixture's bytes did not survive its test");
+    TEST_ASSERT(g_test_scratch_freed == g_fixture_pair_freed,
+        "the runner freed a buffer after a test that held only a fixture");
 }
 
 // The hold branch, the one that keeps a buffer from a child that may still be

@@ -668,7 +668,11 @@ void test_pipe_compose_with_spoor_transport(void) {
 // once the session dies, the server's read end polls POLLHUP and reads EOF
 // after the queued bytes -- while the client still holds both ends, so nothing
 // was closed and no ring freed. The control is the same end before the death.
-static struct p9_client g_pd_client;
+static void *fx_pd_client_slot;
+static struct p9_client *fx_pd_client(void) {
+    return test_fixture(&fx_pd_client_slot, sizeof(struct p9_client));
+}
+
 static u8               g_pd_recv[8192];
 
 // The 9P transport reads a pipe without sleeping when asked to (recv_now): a
@@ -750,7 +754,7 @@ void test_pipe_pump_treats_a_closed_transport_as_dead(void) {
     struct p9_spoor_transport st;
     TEST_EXPECT_EQ(p9_spoor_transport_init(&st, wr1, rd2, false), 0,
         "adapter init: tx=wr1, rx=rd2, owns=false");
-    TEST_EXPECT_EQ(p9_client_init(&g_pd_client, /*root_fid=*/1, /*msize=*/8192,
+    TEST_EXPECT_EQ(p9_client_init(fx_pd_client(), /*root_fid=*/1, /*msize=*/8192,
                                   p9_spoor_transport_ops(&st),
                                   g_pd_recv, sizeof(g_pd_recv)), 0,
         "client init over the pipes");
@@ -759,15 +763,15 @@ void test_pipe_pump_treats_a_closed_transport_as_dead(void) {
     struct p9_reader_hook h;
     poll_waiter_init(&h.pw, &rr);
 
-    int open_pump = p9_client_reader_pump_ready(&g_pd_client);
-    int open_hook = p9_client_reader_hook(&g_pd_client, &h);
-    p9_client_reader_unhook(&g_pd_client, &h);
-    (void)p9_client_close(&g_pd_client);
-    int closed_pump = p9_client_reader_pump_ready(&g_pd_client);
-    int closed_hook = p9_client_reader_hook(&g_pd_client, &h);
-    p9_client_reader_unhook(&g_pd_client, &h);
+    int open_pump = p9_client_reader_pump_ready(fx_pd_client());
+    int open_hook = p9_client_reader_hook(fx_pd_client(), &h);
+    p9_client_reader_unhook(fx_pd_client(), &h);
+    (void)p9_client_close(fx_pd_client());
+    int closed_pump = p9_client_reader_pump_ready(fx_pd_client());
+    int closed_hook = p9_client_reader_hook(fx_pd_client(), &h);
+    p9_client_reader_unhook(fx_pd_client(), &h);
 
-    p9_client_destroy(&g_pd_client);
+    p9_client_destroy(fx_pd_client());
     p9_spoor_transport_destroy(&st);
     spoor_clunk(rd1);
     spoor_clunk(wr1);
@@ -790,7 +794,7 @@ void test_pipe_client_death_hangs_up_the_tx_pipe(void) {
     struct p9_spoor_transport st;
     TEST_EXPECT_EQ(p9_spoor_transport_init(&st, wr1, rd2, false), 0,
         "adapter init: tx=wr1, rx=rd2, owns=false");
-    TEST_EXPECT_EQ(p9_client_init(&g_pd_client, /*root_fid=*/1, /*msize=*/8192,
+    TEST_EXPECT_EQ(p9_client_init(fx_pd_client(), /*root_fid=*/1, /*msize=*/8192,
                                   p9_spoor_transport_ops(&st),
                                   g_pd_recv, sizeof(g_pd_recv)), 0,
         "client init over the pipes");
@@ -800,7 +804,7 @@ void test_pipe_client_death_hangs_up_the_tx_pipe(void) {
     short live = rd1->dev->poll(rd1, POLLIN, NULL);
     u64 freed_before = pipe_total_freed();
 
-    p9_client_mark_devgone(&g_pd_client);
+    p9_client_mark_devgone(fx_pd_client());
     short dead = rd1->dev->poll(rd1, POLLIN, NULL);
     u8 got[8] = { 0 };
     long first = dev_read(rd1, got, 8L);
@@ -809,7 +813,7 @@ void test_pipe_client_death_hangs_up_the_tx_pipe(void) {
     long refused = dev_write(wr1, frame, 3L);
     u64 freed_by_death = pipe_total_freed() - freed_before;
 
-    p9_client_destroy(&g_pd_client);
+    p9_client_destroy(fx_pd_client());
     p9_spoor_transport_destroy(&st);
     spoor_clunk(rd1);
     spoor_clunk(wr1);

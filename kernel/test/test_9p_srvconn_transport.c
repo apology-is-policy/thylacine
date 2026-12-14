@@ -693,7 +693,11 @@ struct sc_async_op {
 _Static_assert(__builtin_offsetof(struct sc_async_op, rpc) == 0,
                "rpc must be first for the on_complete container cast");
 
-static struct p9_client    g_sc_client;
+static void *fx_sc_client_slot;
+static struct p9_client *fx_sc_client(void) {
+    return test_fixture(&fx_sc_client_slot, sizeof(struct p9_client));
+}
+
 static u8                  g_sc_recv_buf[8192];
 static struct sc_async_op  g_sc_async;
 
@@ -730,7 +734,7 @@ static int sc_stage_reply(struct SrvConn *cn, u8 type, u16 tag) {
     return (n == (long)rlen) ? 0 : -1;
 }
 
-// Stand up an OPEN 9P client (g_sc_client) over a real byte-mode SrvConn: wrap
+// Stand up an OPEN 9P client (fx_sc_client()) over a real byte-mode SrvConn: wrap
 // the client end in the production adapter, pre-stage Rversion (NOTAG) then
 // Rattach (tag 0 -- the first alloc_tag on a fresh session; Tversion is NOTAG +
 // reserves no slot), and run the real handshake to OPEN (binding root fid 0).
@@ -746,12 +750,12 @@ static int sc_open_handshaked(struct SrvConn *cn,
     if (sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) != 0) return -1;
     if (sc_stage_reply(cn, P9_TATTACH, 0) != 0)         return -1;
 
-    if (p9_client_init(&g_sc_client, /*root_fid=*/0, /*msize=*/8192, *out_ops,
+    if (p9_client_init(fx_sc_client(), /*root_fid=*/0, /*msize=*/8192, *out_ops,
                        g_sc_recv_buf, sizeof(g_sc_recv_buf)) != 0)
         return -1;
     const u8 uname[] = { 'r','o','o','t' };
     const u8 aname[] = { '/' };
-    return p9_client_handshake(&g_sc_client, uname, sizeof(uname),
+    return p9_client_handshake(fx_sc_client(), uname, sizeof(uname),
                                aname, sizeof(aname), 0);
 }
 
@@ -782,7 +786,7 @@ void test_9p_srvconn_transport_devgone_posts_nodev_cqe(void) {
     g_sc_async.completed   = false;
     g_sc_async.rpc.on_complete = sc_async_on_complete;
     u32 fid = 0;
-    int rc = p9_client_submit_async(&g_sc_client, &g_sc_async.rpc, sc_build_fsync, &fid);
+    int rc = p9_client_submit_async(fx_sc_client(), &g_sc_async.rpc, sc_build_fsync, &fid);
     TEST_EXPECT_EQ(rc, 0, "submit_async(fsync) over srvconn -- op in flight");
     TEST_ASSERT(!g_sc_async.completed, "not completed before device-gone");
 
@@ -795,7 +799,7 @@ void test_9p_srvconn_transport_devgone_posts_nodev_cqe(void) {
     // actually produces it over the wire a driver's Loom rides.
     srvconn_teardown(cn);
 
-    int pumped = p9_client_reader_pump_ready(&g_sc_client);
+    int pumped = p9_client_reader_pump_ready(fx_sc_client());
     TEST_EXPECT_EQ(pumped, (int)P9_PUMP_DEAD, "pump returns DEAD (a control signal)");
     TEST_ASSERT(g_sc_async.completed, "async op completed on the device-gone EOF");
     TEST_EXPECT_EQ((u64)(s64)g_sc_async.last_result, (u64)(s64)(-P9_E_NODEV),
@@ -806,7 +810,7 @@ void test_9p_srvconn_transport_devgone_posts_nodev_cqe(void) {
     TEST_EXPECT_EQ(cqes[0].user_data, 0x5E3D00DFEEDULL,
         "CQE user_data echoed to the consumer");
 
-    p9_client_destroy(&g_sc_client);
+    p9_client_destroy(fx_sc_client());
     (void)ops.close(ops.ctx);            // teardown (idempotent) + drop adapter ref
     p9_srvconn_transport_destroy(&st);
     loom_unref(l);
@@ -836,7 +840,7 @@ void test_9p_srvconn_transport_transport_err_posts_eio_cqe(void) {
     g_sc_async.completed   = false;
     g_sc_async.rpc.on_complete = sc_async_on_complete;
     u32 fid = 0;
-    int rc = p9_client_submit_async(&g_sc_client, &g_sc_async.rpc, sc_build_fsync, &fid);
+    int rc = p9_client_submit_async(fx_sc_client(), &g_sc_async.rpc, sc_build_fsync, &fid);
     TEST_EXPECT_EQ(rc, 0, "submit_async(fsync) over srvconn -- op in flight");
 
     // TRANSPORT ERROR (not device-gone): the server sends a frame whose size is
@@ -849,7 +853,7 @@ void test_9p_srvconn_transport_transport_err_posts_eio_cqe(void) {
     const u8 bad[P9_HDR_LEN] = { 3, 0, 0, 0, P9_RFSYNC, 0, 0 };   // size 3 < header
     TEST_EXPECT_EQ(srvconn_server_send(cn, bad, (long)sizeof(bad)), (long)sizeof(bad),
                    "the malformed frame is on s2c");
-    int pumped = p9_client_reader_pump_ready(&g_sc_client);
+    int pumped = p9_client_reader_pump_ready(fx_sc_client());
     TEST_EXPECT_EQ(pumped, (int)P9_PUMP_DEAD, "pump returns DEAD");
     TEST_ASSERT(g_sc_async.completed, "async op completed on the transport error");
     TEST_EXPECT_EQ((u64)(s64)g_sc_async.last_result, (u64)(s64)(-P9_E_IO),
@@ -857,7 +861,7 @@ void test_9p_srvconn_transport_transport_err_posts_eio_cqe(void) {
     TEST_EXPECT_EQ((u64)(s64)cqes[0].result, (u64)(s64)(-P9_E_IO),
         "the consumer's CQE carries -EIO");
 
-    p9_client_destroy(&g_sc_client);
+    p9_client_destroy(fx_sc_client());
     (void)ops.close(ops.ctx);
     p9_srvconn_transport_destroy(&st);
     loom_unref(l);
@@ -880,10 +884,10 @@ void test_9p_srvconn_transport_death_tears_down_the_conn(void) {
     struct p9_transport_ops ops;
     int open_rc = sc_open_handshaked(cn, &st, &ops);
     bool live = srvconn_is_live(cn);
-    p9_client_mark_devgone(&g_sc_client);
+    p9_client_mark_devgone(fx_sc_client());
     bool after = srvconn_is_live(cn);
 
-    p9_client_destroy(&g_sc_client);
+    p9_client_destroy(fx_sc_client());
     (void)ops.close(ops.ctx);            // teardown (idempotent) + drop adapter ref
     p9_srvconn_transport_destroy(&st);
     cleanup_byte_mode_pair(server, client, conn_h);
@@ -917,7 +921,7 @@ static volatile bool  g_mf_exited;
 
 static void mf_reader_entry(void) {
     g_mf_run = 1;
-    g_mf_rc  = p9_client_getattr(&g_sc_client, 0, P9_GETATTR_BASIC, &g_mf_attr);
+    g_mf_rc  = p9_client_getattr(fx_sc_client(), 0, P9_GETATTR_BASIC, &g_mf_attr);
     g_mf_run = 2;
     test_thread_park_terminal(&g_mf_exited);
 }
@@ -978,7 +982,7 @@ static void mf_premise_evidence(const struct mf_rig *r) {
     uart_puts(" recv_ready="); uart_putdec(r->d_ready);
     uart_puts(" on_debug="); uart_putdec(r->d_on_debug);
     uart_puts(" on_any="); uart_putdec(r->d_on_any);
-    uart_puts(" dead="); uart_putdec(g_sc_client.dead);
+    uart_puts(" dead="); uart_putdec(fx_sc_client()->dead);
     uart_puts("\n");
 }
 
@@ -1061,13 +1065,13 @@ static void mf_setup(struct mf_rig *r) {
     // c->rx_got is written when the frame reader returns, so mid-frame shows
     // as the reader asleep in the transport with the ring drained.
     TEST_YIELD_UNTIL_SOFT(g_mf_run == 1u && mf_in_transport(r->reader_tid) &&
-                          !p9_transport_recv_ready(&g_sc_client.transport, NULL));
+                          !p9_transport_recv_ready(&fx_sc_client()->transport, NULL));
     struct test_thread_view v = test_thread_view(g_mf_proc, r->reader_tid);
     r->d_run      = g_mf_run;
     r->d_rc       = g_mf_rc;
     r->d_state    = v.present ? (u32)v.state : 0u;
-    r->d_active   = g_sc_client.reader_active;
-    r->d_ready    = p9_transport_recv_ready(&g_sc_client.transport, NULL);
+    r->d_active   = fx_sc_client()->reader_active;
+    r->d_ready    = p9_transport_recv_ready(&fx_sc_client()->transport, NULL);
     r->d_on_debug = v.on_debug_rendez;
     r->d_on_any   = v.blocked_on != NULL;
     r->midframe = r->d_run == 1u && r->d_active && r->d_state == THREAD_SLEEPING &&
@@ -1088,17 +1092,17 @@ static void mf_fsync_roundtrip(struct mf_rig *r, bool *done, int *status) {
     g_mf_async.status = 0x7fffffff;
     g_mf_async.rpc.on_complete = mf_async_complete;
     u32 fid = 0;
-    if (p9_client_submit_async(&g_sc_client, &g_mf_async.rpc, sc_build_fsync, &fid) != 0)
+    if (p9_client_submit_async(fx_sc_client(), &g_mf_async.rpc, sc_build_fsync, &fid) != 0)
         return;
     u8 req[64], resp[64];
     int len = mf_take_request(r->cn, req, sizeof(req));
     int rl  = len > 0 ? canonical_responder(NULL, req, (size_t)len, resp, sizeof(resp)) : -1;
     if (rl > 0) (void)srvconn_server_send(r->cn, resp, (long)rl);
-    (void)p9_client_reader_pump_ready(&g_sc_client);
+    (void)p9_client_reader_pump_ready(fx_sc_client());
     *done   = g_mf_async.done;
     *status = g_mf_async.status;
     // Not completed: take it back before the client goes away.
-    if (!g_mf_async.done) p9_client_abandon_async(&g_sc_client, &g_mf_async.rpc);
+    if (!g_mf_async.done) p9_client_abandon_async(fx_sc_client(), &g_mf_async.rpc);
 }
 
 // Release a reader the old rule still holds inside the frame (the frame's tail
@@ -1112,7 +1116,7 @@ static void mf_teardown(struct mf_rig *r) {
         test_thread_wake(g_mf_proc, r->reader_tid, true);
         TEST_YIELD_UNTIL_SOFT(g_mf_run >= 2u);
         if (g_mf_run < 2u) {
-            p9_client_mark_devgone(&g_sc_client);
+            p9_client_mark_devgone(fx_sc_client());
             TEST_YIELD_UNTIL_SOFT(g_mf_run >= 2u);
         }
     }
@@ -1126,7 +1130,7 @@ static void mf_teardown(struct mf_rig *r) {
         g_mf_proc = NULL;
     }
     if (!r->cn) return;
-    p9_client_destroy(&g_sc_client);
+    p9_client_destroy(fx_sc_client());
     (void)r->ops.close(r->ops.ctx);
     p9_srvconn_transport_destroy(&r->st);
     cleanup_byte_mode_pair(r->server, r->client, r->conn_h);
@@ -1151,8 +1155,8 @@ void test_9p_srvconn_transport_reader_unwinds_mid_frame_death(void) {
     }
     if (returned) {
         rc         = g_mf_rc;
-        rx_unwound = g_sc_client.rx_got;
-        role_free  = !g_sc_client.reader_active;
+        rx_unwound = fx_sc_client()->rx_got;
+        role_free  = !fx_sc_client()->reader_active;
         // The dying op's abandon: a Tflush for its tag (I-10: the tag stays
         // reserved until the Rflush).
         u8 freq[64];
@@ -1168,11 +1172,11 @@ void test_9p_srvconn_transport_reader_unwinds_mid_frame_death(void) {
         u8 rflush[16];
         int rl = flen > 0 ? canonical_responder(NULL, freq, (size_t)flen, rflush, sizeof(rflush)) : -1;
         if (rl > 0) (void)srvconn_server_send(r.cn, rflush, (long)rl);
-        pump_tail  = p9_client_reader_pump_ready(&g_sc_client);
-        pump_flush = p9_client_reader_pump_ready(&g_sc_client);
-        rx_end     = g_sc_client.rx_got;
+        pump_tail  = p9_client_reader_pump_ready(fx_sc_client());
+        pump_flush = p9_client_reader_pump_ready(fx_sc_client());
+        rx_end     = fx_sc_client()->rx_got;
         mf_fsync_roundtrip(&r, &fs_done, &fs_status);
-        live = !g_sc_client.dead;
+        live = !fx_sc_client()->dead;
     }
     mf_teardown(&r);
 
@@ -1212,13 +1216,13 @@ void test_9p_srvconn_transport_reader_unwinds_mid_frame_stop(void) {
         TEST_YIELD_UNTIL_SOFT(g_mf_run >= 2u ||
                               mf_stop_parked(r.reader_tid));
         parked    = mf_stop_parked(r.reader_tid);
-        rx_parked = g_sc_client.rx_got;
-        role_free = !g_sc_client.reader_active;
+        rx_parked = fx_sc_client()->rx_got;
+        role_free = !fx_sc_client()->reader_active;
         // The server finishes the frame while the reader is stopped; the
         // waiters' pump resumes it and stores the reply into the stopped op.
         mf_send_tail(&r);
-        pump   = p9_client_reader_pump_ready(&g_sc_client);
-        rx_end = g_sc_client.rx_got;
+        pump   = p9_client_reader_pump_ready(fx_sc_client());
+        rx_end = fx_sc_client()->rx_got;
         // The resume: the op returns the reply the pump stored.
         __atomic_store_n(&g_mf_proc->job_stop_req, 0, __ATOMIC_RELEASE);
         test_thread_wake(g_mf_proc, r.reader_tid, true);
@@ -1227,7 +1231,7 @@ void test_9p_srvconn_transport_reader_unwinds_mid_frame_stop(void) {
         rc       = g_mf_rc;
         qpath    = g_mf_attr.qid.path;
         size     = g_mf_attr.size;
-        live     = !g_sc_client.dead;
+        live     = !fx_sc_client()->dead;
     }
     mf_teardown(&r);
 
@@ -1318,7 +1322,7 @@ static void bp_writer_entry(void) {
     u32 i = 0;
     while (i + 1u < BP_MAX && g_bp_tids[i] != me) i++;
     u32 acc = 0;
-    g_bp_rc[i] = p9_client_write(&g_sc_client, 0, 0, g_bp_count, g_bp_data, &acc);
+    g_bp_rc[i] = p9_client_write(fx_sc_client(), 0, 0, g_bp_count, g_bp_data, &acc);
     __atomic_fetch_add(&g_bp_returned, 1u, __ATOMIC_ACQ_REL);
     test_thread_park_terminal(&g_bp_exited[i]);
 }
@@ -1462,7 +1466,7 @@ static bool bp_submit_write(struct bp_rig *r) {
     struct bp_async *a = &g_bp_async[r->nasync];
     a->status = 0x7fffffff;
     a->rpc.on_complete = bp_async_complete;
-    if (p9_client_submit_async(&g_sc_client, &a->rpc, bp_build_write, NULL) != 0)
+    if (p9_client_submit_async(fx_sc_client(), &a->rpc, bp_build_write, NULL) != 0)
         return false;
     r->nasync++;
     return true;
@@ -1497,13 +1501,13 @@ static bool bp_pipe_open(struct bp_rig *r) {
         if (rl <= 0) return false;
         bp_reply(r, resp, rl);
     }
-    if (p9_client_init(&g_sc_client, /*root_fid=*/0, BP_PIPE_MSIZE, r->ops,
+    if (p9_client_init(fx_sc_client(), /*root_fid=*/0, BP_PIPE_MSIZE, r->ops,
                        g_sc_recv_buf, sizeof(g_sc_recv_buf)) != 0)
         return false;
     r->inited = true;
     const u8 uname[] = { 'r','o','o','t' };
     const u8 aname[] = { '/' };
-    return p9_client_handshake(&g_sc_client, uname, sizeof(uname),
+    return p9_client_handshake(fx_sc_client(), uname, sizeof(uname),
                                aname, sizeof(aname), 0) == 0;
 }
 
@@ -1545,8 +1549,8 @@ static void bp_setup(struct bp_rig *r, bool pipe) {
     u8 hs[128];
     while (bp_c2s_has(r))
         if (bp_take_request(r, hs, sizeof(hs)) <= 0) return;
-    u32 ms = g_sc_client.session.negotiated_msize ? g_sc_client.session.negotiated_msize
-                                                  : g_sc_client.session.msize;
+    u32 ms = fx_sc_client()->session.negotiated_msize ? fx_sc_client()->session.negotiated_msize
+                                                  : fx_sc_client()->session.msize;
     if (ms == 0 || ms > SRVCONN_MSIZE) return;
     u32 fit   = r->cap / ms + 1u;
     u32 frame = (r->cap - BP_GAP) / fit;
@@ -1581,15 +1585,15 @@ static void bp_teardown(struct bp_rig *r) {
                 int len = bp_take_request(r, g_bp_req, SRVCONN_MSIZE);
                 if (len >= (int)P9_HDR_LEN) bp_answer(r, g_bp_req);
             }
-            (void)p9_client_reader_pump_ready(&g_sc_client);
+            (void)p9_client_reader_pump_ready(fx_sc_client());
             sched();
         }
         if (g_bp_returned < r->nthreads) {
-            p9_client_mark_devgone(&g_sc_client);
+            p9_client_mark_devgone(fx_sc_client());
             TEST_YIELD_UNTIL_SOFT(g_bp_returned >= r->nthreads);
         }
         for (u32 i = 0; i < r->nasync; i++)
-            if (!g_bp_async[i].done) p9_client_abandon_async(&g_sc_client, &g_bp_async[i].rpc);
+            if (!g_bp_async[i].done) p9_client_abandon_async(fx_sc_client(), &g_bp_async[i].rpc);
     }
     bool joined = true;
     if (g_bp_proc && r->nthreads) {
@@ -1601,7 +1605,7 @@ static void bp_teardown(struct bp_rig *r) {
     if (!joined) return;   // wedged: leak rather than free under it
     if (g_bp_proc) { test_proc_free_drained(g_bp_proc); g_bp_proc = NULL; }
     if (r->pipe) {
-        if (r->inited) p9_client_destroy(&g_sc_client);
+        if (r->inited) p9_client_destroy(fx_sc_client());
         if (r->ops.close) (void)r->ops.close(r->ops.ctx);
         p9_spoor_transport_destroy(&r->pst);
         struct Spoor *ends[4] = { r->trd, r->twr, r->rrd, r->rwr };
@@ -1609,7 +1613,7 @@ static void bp_teardown(struct bp_rig *r) {
         return;
     }
     if (!r->cn) return;
-    if (r->open) p9_client_destroy(&g_sc_client);
+    if (r->open) p9_client_destroy(fx_sc_client());
     (void)r->ops.close(r->ops.ctx);
     p9_srvconn_transport_destroy(&r->st);
     cleanup_byte_mode_pair(r->server, r->client, r->conn_h);
@@ -1639,32 +1643,32 @@ static void bp_park_leg(bool pipe, int drain) {
     // progress: the back-pressured sender's park.
     if (spawned)
         TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                              g_sc_client.reader_active && g_sc_client.send_waiters == 1u);
+                              fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 1u);
     bool parked = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                  g_sc_client.reader_active && g_sc_client.send_waiters == 1u &&
+                  fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 1u &&
                   g_bp_returned == 0u;
     // Vote M66: its room hook waits on the room list ...
     u32 room_hooks = parked ? bp_room_hooks(&r) : 0u;
     // ... and a peer's frame pushed into the gap, a write that frees no room,
     // leaves it asleep.
-    u64 parks0 = g_sc_client.send_parks;
+    u64 parks0 = fx_sc_client()->send_parks;
     bool pushed = false;
     if (parked) {
         struct bp_async *a = &g_bp_async[0];
         a->status = 0x7fffffff;
         a->rpc.on_complete = bp_async_complete;
         g_bp_fsync_fid = 0;
-        pushed = p9_client_submit_async(&g_sc_client, &a->rpc, sc_build_fsync,
+        pushed = p9_client_submit_async(fx_sc_client(), &a->rpc, sc_build_fsync,
                                         &g_bp_fsync_fid) == 0;
         if (pushed) r.nasync = 1;
     }
     bool slept_through = false;
     if (pushed) {
         u64 t0 = timer_now_ns();
-        while (g_sc_client.send_parks == parks0 && timer_now_ns() - t0 < BP_QUIET_NS)
+        while (fx_sc_client()->send_parks == parks0 && timer_now_ns() - t0 < BP_QUIET_NS)
             sched();
-        slept_through = g_sc_client.send_parks == parks0 && bp_all_asleep(&r) &&
-                        g_sc_client.send_waiters == 1u && bp_c2s_full(&r);
+        slept_through = fx_sc_client()->send_parks == parks0 && bp_all_asleep(&r) &&
+                        fx_sc_client()->send_waiters == 1u && bp_c2s_full(&r);
     }
     // The control, one variable away: the peer's reply is reader progress,
     // which wakes the parked sender; it retries into the full ring and parks
@@ -1672,16 +1676,16 @@ static void bp_park_leg(bool pipe, int drain) {
     bool woke = false;
     u64  lat = ~0ull;
     if (pushed) {
-        u64 parks1 = g_sc_client.send_parks;
+        u64 parks1 = fx_sc_client()->send_parks;
         u16 tag = g_bp_async[0].rpc.tag;
         u8 req[BP_PREFIX] = { 15, 0, 0, 0, P9_TFSYNC, (u8)(tag & 0xff), (u8)(tag >> 8) };
         bp_answer(&r, req);
         u64 t1 = timer_now_ns();
-        TEST_YIELD_UNTIL_SOFT(g_bp_async[0].done && g_sc_client.send_parks > parks1 &&
-                              bp_all_asleep(&r) && g_sc_client.send_waiters == 1u);
+        TEST_YIELD_UNTIL_SOFT(g_bp_async[0].done && fx_sc_client()->send_parks > parks1 &&
+                              bp_all_asleep(&r) && fx_sc_client()->send_waiters == 1u);
         lat = timer_now_ns() - t1;
-        woke = g_bp_async[0].done && g_sc_client.send_parks > parks1 &&
-               bp_all_asleep(&r) && g_sc_client.send_waiters == 1u;
+        woke = g_bp_async[0].done && fx_sc_client()->send_parks > parks1 &&
+               bp_all_asleep(&r) && fx_sc_client()->send_waiters == 1u;
     }
     // The room: drain the Twrites, then the peer's Tfsync (answered already).
     bool arrived = woke;
@@ -1719,14 +1723,14 @@ static void bp_pump_leg(bool pipe, int drain) {
     bool submitted = premise;
     for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
     submitted = submitted && bp_take_held(&r) && bp_submit_write(&r);
-    bool no_reader = submitted && bp_c2s_full(&r) && !g_sc_client.reader_active;
+    bool no_reader = submitted && bp_c2s_full(&r) && !fx_sc_client()->reader_active;
     bool spawned = no_reader && bp_spawn(&r);
     // The one writer asleep holding the role it took: the self-pump.
     if (spawned)
-        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && g_sc_client.reader_active &&
-                              g_sc_client.send_waiters == 0u);
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
+                              fx_sc_client()->send_waiters == 0u);
     bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                   g_sc_client.reader_active && g_sc_client.send_waiters == 0u &&
+                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 0u &&
                    g_bp_returned == 0u;
     u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;   // vote M66
     // The reply arm: a reply with c2s still full must be read.
@@ -1735,8 +1739,8 @@ static void bp_pump_leg(bool pipe, int drain) {
         bp_answer(&r, g_bp_held[0]);
         g_bp_nanswered = 1;
         TEST_YIELD_UNTIL_SOFT(g_bp_async[0].done && bp_all_asleep(&r) &&
-                              g_sc_client.reader_active);
-        replied = g_bp_async[0].done && bp_all_asleep(&r) && g_sc_client.reader_active &&
+                              fx_sc_client()->reader_active);
+        replied = g_bp_async[0].done && bp_all_asleep(&r) && fx_sc_client()->reader_active &&
                   bp_c2s_full(&r) && g_bp_returned == 0u;
     }
     // The room arm.
@@ -1765,7 +1769,7 @@ static void bp_hook_drain(struct p9_client *c) {
     if (__atomic_fetch_add(&g_bp_hook_calls, 1u, __ATOMIC_ACQ_REL) != 0) return;
     struct bp_rig *r = g_bp_hook_rig;
     g_bp_hook_full   = bp_c2s_full(r);
-    g_bp_hook_reader = g_sc_client.reader_active;
+    g_bp_hook_reader = fx_sc_client()->reader_active;
     bool ok = true;
     for (u32 i = 0; ok && i < r->fit; i++) ok = bp_take_held(r);
     g_bp_hook_drained = ok && !bp_c2s_has(r);
@@ -1787,17 +1791,17 @@ static void bp_observe_leg(bool pipe, bool park) {
         for (u32 i = 0; filled && i < r.fit; i++) filled = bp_spawn(&r);
         if (filled)
             TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                                  g_sc_client.reader_active);
+                                  fx_sc_client()->reader_active);
         filled = filled && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                 g_sc_client.reader_active && g_bp_returned == 0u;
+                 fx_sc_client()->reader_active && g_bp_returned == 0u;
     } else {
         for (u32 i = 0; filled && i < r.fit; i++) filled = bp_submit_write(&r);
-        filled = filled && bp_c2s_full(&r) && !g_sc_client.reader_active;
+        filled = filled && bp_c2s_full(&r) && !fx_sc_client()->reader_active;
     }
-    u64  parks0 = g_sc_client.send_parks;
+    u64  parks0 = fx_sc_client()->send_parks;
     bool spawned = false;
     if (filled) {
-        p9_client_test_set_backpressure_hook(&g_sc_client, bp_hook_drain);
+        p9_client_test_set_backpressure_hook(fx_sc_client(), bp_hook_drain);
         spawned = bp_spawn(&r);
     }
     if (spawned)
@@ -1806,7 +1810,7 @@ static void bp_observe_leg(bool pipe, bool park) {
     bool hooked = spawned && g_bp_hook_done && g_bp_hook_calls == 1u && g_bp_hook_full &&
                   g_bp_hook_reader == park && g_bp_hook_drained;
     bool arrived = hooked && bp_c2s_has(&r) && bp_take_held(&r);
-    bool never_parked = g_sc_client.send_parks == parks0;
+    bool never_parked = fx_sc_client()->send_parks == parks0;
     p9_client_test_set_backpressure_hook(NULL, NULL);
     u32 nheld = g_bp_nheld;
     bp_teardown(&r);
@@ -1854,7 +1858,7 @@ void test_9p_srvconn_transport_backpressured_open_session_takes_no_deadline(void
     bool premise = bp_premise(&r);
     bool submitted = premise;
     for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
-    bool no_reader = submitted && bp_c2s_full(&r) && !g_sc_client.reader_active;
+    bool no_reader = submitted && bp_c2s_full(&r) && !fx_sc_client()->reader_active;
     u64 dl = 0;
     if (no_reader) {
         dl = timer_now_ns() + BP_DEADLINE_NS;
@@ -1862,16 +1866,16 @@ void test_9p_srvconn_transport_backpressured_open_session_takes_no_deadline(void
     }
     bool spawned = no_reader && bp_spawn(&r);
     if (spawned)
-        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && g_sc_client.reader_active &&
-                              g_sc_client.send_waiters == 0u);
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
+                              fx_sc_client()->send_waiters == 0u);
     bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                   g_sc_client.reader_active && g_sc_client.send_waiters == 0u &&
+                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 0u &&
                    g_bp_returned == 0u;
     u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;
     bool waited = false;
     if (pumping) {
         while (timer_now_ns() < dl + BP_QUIET_NS) sched();
-        waited = bp_all_asleep(&r) && g_sc_client.reader_active && !g_sc_client.dead &&
+        waited = bp_all_asleep(&r) && fx_sc_client()->reader_active && !fx_sc_client()->dead &&
                  bp_c2s_full(&r) && g_bp_returned == 0u;
     }
     // The replies the teardown answers are read with no deadline.
@@ -1902,21 +1906,21 @@ void test_9p_srvconn_transport_backpressured_guessed_reply_kills_the_session(voi
     bool premise = bp_premise(&r);
     bool submitted = premise;
     for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
-    bool no_reader = submitted && bp_c2s_full(&r) && !g_sc_client.reader_active;
+    bool no_reader = submitted && bp_c2s_full(&r) && !fx_sc_client()->reader_active;
     bool spawned = no_reader && bp_spawn(&r);
     if (spawned)
-        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && g_sc_client.reader_active &&
-                              g_sc_client.send_waiters == 0u);
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
+                              fx_sc_client()->send_waiters == 0u);
     // c2s holds the async Twrites alone: the writer's frame is off the wire.
-    bool pumping = spawned && bp_all_asleep(&r) && g_sc_client.reader_active &&
-                   g_sc_client.send_waiters == 0u && g_bp_returned == 0u &&
+    bool pumping = spawned && bp_all_asleep(&r) && fx_sc_client()->reader_active &&
+                   fx_sc_client()->send_waiters == 0u && g_bp_returned == 0u &&
                    bp_c2s_used(&r) == r.fit * r.frame;
     u32 tag = 0, next = 0;
     struct p9_rpc *owner = NULL;
-    if (pumping && p9_session_next_sync_owned(&g_sc_client.session, &tag)) {
+    if (pumping && p9_session_next_sync_owned(&fx_sc_client()->session, &tag)) {
         next = tag + 1u;
-        if (!p9_session_next_sync_owned(&g_sc_client.session, &next))
-            owner = (struct p9_rpc *)p9_session_owner(&g_sc_client.session, tag);
+        if (!p9_session_next_sync_owned(&fx_sc_client()->session, &next))
+            owner = (struct p9_rpc *)p9_session_owner(&fx_sc_client()->session, tag);
     }
     bool found = owner && !owner->on_complete && owner->tag == (u16)tag;
     bool returned = false;
@@ -1936,7 +1940,7 @@ void test_9p_srvconn_transport_backpressured_guessed_reply_kills_the_session(voi
         returned = g_bp_returned == 1u;
     }
     int wrc = g_bp_rc[0];
-    bool dead = g_sc_client.dead;
+    bool dead = fx_sc_client()->dead;
     bool async_failed = r.nasync == r.fit;
     for (u32 i = 0; i < r.nasync; i++)
         if (!g_bp_async[i].done || g_bp_async[i].status >= 0) async_failed = false;
@@ -1986,13 +1990,13 @@ void test_spoor_transport_backpressured_self_pump_ends_at_a_death(void) {
     bool premise = bp_premise(&r);
     bool submitted = premise;
     for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
-    bool no_reader = submitted && bp_c2s_full(&r) && !g_sc_client.reader_active;
+    bool no_reader = submitted && bp_c2s_full(&r) && !fx_sc_client()->reader_active;
     bool spawned = no_reader && bp_spawn(&r);
     if (spawned)
-        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && g_sc_client.reader_active &&
-                              g_sc_client.send_waiters == 0u);
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
+                              fx_sc_client()->send_waiters == 0u);
     bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                   g_sc_client.reader_active && g_sc_client.send_waiters == 0u &&
+                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 0u &&
                    g_bp_returned == 0u;
     u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;
     u32 used = pumping ? bp_c2s_used(&r) : 0u;
@@ -2000,7 +2004,7 @@ void test_spoor_transport_backpressured_self_pump_ends_at_a_death(void) {
     int rc = 0;
     u32 used_after = ~0u;
     if (pumping) {
-        p9_client_mark_devgone(&g_sc_client);
+        p9_client_mark_devgone(fx_sc_client());
         TEST_YIELD_UNTIL_SOFT(g_bp_returned >= 1u);
         ended = g_bp_returned == 1u;
         rc = g_bp_rc[0];
@@ -2031,9 +2035,9 @@ void test_spoor_transport_backpressured_send_fails_once_the_server_stops_reading
     for (u32 i = 0; spawned && i < r.fit + 1u; i++) spawned = bp_spawn(&r);
     if (spawned)
         TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                              g_sc_client.reader_active && g_sc_client.send_waiters == 1u);
+                              fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 1u);
     bool parked = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                  g_sc_client.reader_active && g_sc_client.send_waiters == 1u &&
+                  fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 1u &&
                   g_bp_returned == 0u;
     bool failed = false;
     if (parked) {
@@ -2044,7 +2048,7 @@ void test_spoor_transport_backpressured_send_fails_once_the_server_stops_reading
         u32 errs = 0;
         for (u32 i = 0; i < r.nthreads; i++)
             if (g_bp_rc[i] < 0) errs++;
-        failed = g_bp_returned >= r.fit && errs == g_bp_returned && g_sc_client.dead;
+        failed = g_bp_returned >= r.fit && errs == g_bp_returned && fx_sc_client()->dead;
     }
     if (r.rwr) { spoor_clunk(r.rwr); r.rwr = NULL; }
     bp_teardown(&r);
@@ -2090,7 +2094,7 @@ void test_9p_srvconn_transport_pts_slave_spoor_classifies_t(void) {
     struct p9_transport_ops ops;
     TEST_EXPECT_EQ(sc_open_handshaked(cn, &st, &ops), 0,
         "handshake -> OPEN over the real srvconn");
-    struct Spoor *sp = dev9p_attach_client(&g_sc_client, /*root_fid=*/0);
+    struct Spoor *sp = dev9p_attach_client(fx_sc_client(), /*root_fid=*/0);
     TEST_ASSERT(sp != NULL, "dev9p_attach_client");
     TEST_EXPECT_EQ((long)sp->dc, (long)DEV9P_DC, "a dev9p Spoor carries '9'");
     TEST_EXPECT_EQ((long)spoor_devclass(sp), (long)'9',
@@ -2114,7 +2118,7 @@ void test_9p_srvconn_transport_pts_slave_spoor_classifies_t(void) {
         "a freed pts's slave qid answers '9' (fail closed, no stale 't')");
 
     spoor_clunk(sp);                     // fid_owned=false: no Tclunk RPC
-    p9_client_destroy(&g_sc_client);
+    p9_client_destroy(fx_sc_client());
     (void)ops.close(ops.ctx);            // teardown (idempotent) + drop adapter ref
     p9_srvconn_transport_destroy(&st);
     cleanup_byte_mode_pair(server, client, conn_h);

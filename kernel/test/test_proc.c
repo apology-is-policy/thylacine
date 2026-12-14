@@ -2678,9 +2678,6 @@ void test_proc_rfork_refused_while_terminating(void) {
 
 #define WALK_CHAIN_DEPTH 2048
 
-// In .bss: WALK_CHAIN_DEPTH pointers are a whole kernel stack.
-static struct Proc *g_walk_chain[WALK_CHAIN_DEPTH];
-
 struct walk_chain_seen {
     int first_pid, last_pid;   // the chain's two ends
     int first_at, last_at;     // the visit index of each, -1 until seen
@@ -2696,31 +2693,34 @@ static int walk_chain_cb(struct Proc *p, void *arg) {
 }
 
 void test_proc_walk_deep_chain(void) {
+    // In test scratch: WALK_CHAIN_DEPTH pointers are a whole kernel stack.
+    struct Proc **chain = test_scratch(WALK_CHAIN_DEPTH * sizeof(struct Proc *));
+    TEST_ASSERT(chain != NULL, "the chain's pointer array");
     int built = 0;
     struct Proc *parent = kproc();
     while (built < WALK_CHAIN_DEPTH) {
         struct Proc *p = proc_alloc();
         if (!p) break;
         proc_test_link_child(parent, p);
-        g_walk_chain[built++] = p;
+        chain[built++] = p;
         parent = p;
     }
 
     struct walk_chain_seen s = { -1, -1, -1, -1, 0 };
     bool found_deepest = false;
     if (built == WALK_CHAIN_DEPTH) {
-        s.first_pid = g_walk_chain[0]->pid;
-        s.last_pid  = g_walk_chain[built - 1]->pid;
+        s.first_pid = chain[0]->pid;
+        s.last_pid  = chain[built - 1]->pid;
         (void)proc_for_each(walk_chain_cb, &s);
-        found_deepest = proc_find_by_pid(s.last_pid) == g_walk_chain[built - 1];
+        found_deepest = proc_find_by_pid(s.last_pid) == chain[built - 1];
     }
 
     // Deepest first: proc_free refuses a Proc that still has children.
     for (int i = built - 1; i >= 0; i--) {
-        proc_test_unlink(g_walk_chain[i]);
-        g_walk_chain[i]->state = PROC_STATE_ZOMBIE;
-        proc_free(g_walk_chain[i]);
-        g_walk_chain[i] = NULL;
+        proc_test_unlink(chain[i]);
+        chain[i]->state = PROC_STATE_ZOMBIE;
+        proc_free(chain[i]);
+        chain[i] = NULL;
     }
 
     TEST_EXPECT_EQ(built, WALK_CHAIN_DEPTH, "the whole chain was allocated");

@@ -107,6 +107,14 @@ int test_probe_lookup(const char *path, const void **blob, size_t *size);
 #define TEST_SCRATCH_MAX 8u
 void *test_scratch(size_t n);
 
+// A zeroed heap block for a fixture a kernel thread may still reach after its
+// test returns (the case test_scratch bars): kept for the life of the kernel,
+// as a static would be, at no cost to the image. `slot` is the file's pointer:
+// the first call publishes a block there, every later call returns it. Never
+// NULL: the heap refusing a fixture is an extinction, since no test that
+// shares it could run.
+void *test_fixture(void **slot, size_t n);
+
 // test_probe_lookup, then a copy into test scratch: a ramfs file's bytes are
 // only 4-byte aligned, and the ELF loader wants more. -1 as test_probe_lookup;
 // -2 when the binary is present but could not be staged (the test is failed).

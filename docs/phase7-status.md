@@ -3737,3 +3737,15 @@ Two legs' judges were short a red. Both reds are deterministic and were read fro
 The UBSan image is 12 KiB under its floor (image and firmware 0x7bd000; 268 KiB under the hard 8 MiB line). It was 68 KiB under at the last lease, on 2026-12-10, so this batch spent 56 KiB, and the next batch that adds test code would fail the UBSan link. Moving the largest test statics to the heap comes first in the next batch (OPEN-BUGS 2026-11-06T01:08:13Z, appended 2026-12-14T15:27:04Z).
 
 **Did not run:** the SMP gate, the sanitizer boots and the interactive fleet: no full CI gate until the operator says so.
+
+## The next batch, item 1: the UBSan headroom -- 2026-12-14
+
+Branch aux-3-mac-trust (local). The UBSan image was 12 KiB under its floor (the section above). Its largest test statics move to the heap:
+
+- `test_fixture(slot, n)` (kernel/test/test.h): a zeroed heap block kept for the life of the kernel, for a fixture a kernel thread may still reach after its test returns, the case `test_scratch` bars. The first call publishes the block in the file's slot by compare-and-swap; it never returns NULL (a refusal is an extinction). Two new rows, `harness.fixture_made_once` and `harness.fixture_outlives_its_test`: the suite is 2693 tests.
+- Behind one-line accessors: the nine fake 9P clients (`9p_client` 2, `dev9p` 3, `viv_sock`, `pipe`, `weft_share`, `9p_srvconn_transport`), `pts`'s two front clients and `srvconn`'s poll-edge payload.
+- Into test scratch: `devproc`'s 512-entry listing buffer, `proc`'s walk chain, `birth_hold`'s /hello copy, and `userspace_ramfs`'s ELF copy (now `test_probe_stage`, which drops its 16 KiB cap).
+
+Measured outside a lease, per object with the reap's UBSan flags: bss -617568 B, text +12792 B (the accessor calls), data +64 B, so 590.5 KiB off the image before the relink. The default-flag objects compile without a diagnostic or an undefined symbol; the registry, test_dying-slot, lock-helper, device-access and declaration checkers pass on the exported tree (check-decls proven to read it by a planted bad declaration, which it fails). The older hand-rolled never-freed buffers (`dev9p`'s write scratch and Twrite capture, the back-pressure buffers, the kernel-attach write buffer) keep their own allocation and premise checks.
+
+**Pending:** the batch's review round and its lease (the green boot at 2693, the two witnesses both ways, the UBSan relink's margin).

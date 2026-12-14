@@ -717,21 +717,24 @@ void test_weft_weave_clunk_unmap_guard(void) {
 // A fake serving session the tests flip: is_open reads magic + session.state,
 // so OPEN/closed is one field write (the reaper's production source is the
 // same accessor over the real client).
-static struct p9_client g_reap_fake_client;
+static void *fx_reap_fake_client_slot;
+static struct p9_client *fx_reap_fake_client(void) {
+    return test_fixture(&fx_reap_fake_client_slot, sizeof(struct p9_client));
+}
 
 static void reap_fake_session_init(bool open) {
-    // Freestanding: no libc memset. Byte-zero the static in place (BSS gives
-    // the first run zero; later runs must clear the prior state).
-    volatile u8 *raw = (volatile u8 *)&g_reap_fake_client;
-    for (size_t i = 0; i < sizeof(g_reap_fake_client); i++) raw[i] = 0;
-    g_reap_fake_client.magic = P9_CLIENT_MAGIC;
-    spin_lock_init(&g_reap_fake_client.lock);
-    g_reap_fake_client.session.magic = P9_SESSION_MAGIC;
-    g_reap_fake_client.session.state = open ? P9_SESS_OPEN : P9_SESS_CLOSED;
+    // Freestanding: no libc memset. Byte-zero the fixture in place (it starts
+    // zeroed; later runs must clear the prior state).
+    volatile u8 *raw = (volatile u8 *)fx_reap_fake_client();
+    for (size_t i = 0; i < sizeof(struct p9_client); i++) raw[i] = 0;
+    fx_reap_fake_client()->magic = P9_CLIENT_MAGIC;
+    spin_lock_init(&fx_reap_fake_client()->lock);
+    fx_reap_fake_client()->session.magic = P9_SESSION_MAGIC;
+    fx_reap_fake_client()->session.state = open ? P9_SESS_OPEN : P9_SESS_CLOSED;
 }
 
 static void reap_fake_session_kill(void) {
-    g_reap_fake_client.session.state = P9_SESS_CLOSED;
+    fx_reap_fake_client()->session.state = P9_SESS_CLOSED;
 }
 
 // Build the standard weave-share fixture: server maps + shares a 2-page
@@ -795,7 +798,7 @@ void test_weft_reap_kproc_pid_survives_walk(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     // Point the binding at kproc. This is what the G-2 bare-u32 pid wrap would
     // eventually produce on its own; here it is produced deliberately.
@@ -839,7 +842,7 @@ void test_weft_reap_orphan_reclaimed(void) {
     // link the synthetic client under kproc for the sweep's duration.
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 1000ull * 1000 * 1000;
 
@@ -925,7 +928,7 @@ void test_weft_reap_unmaps_the_space_it_pinned(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 3000ull * 1000 * 1000;
     vma_drain(server);
@@ -986,7 +989,7 @@ void test_weft_reap_skips_an_exit_closing_proc(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 4000ull * 1000 * 1000;
     vma_drain(server);
@@ -1031,7 +1034,7 @@ void test_weft_reap_skips_a_pinned_sole_owner(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 4500ull * 1000 * 1000;
     vma_drain(server);
@@ -1074,7 +1077,7 @@ void test_weft_reap_unmaps_a_shared_exit_closing_space(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 5000ull * 1000 * 1000;
     vma_drain(server);
@@ -1114,7 +1117,7 @@ void test_weft_reap_live_session_untouched(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     // Arbitrarily many sweeps over a LIVE session never touch the mapping;
     // a dead stamp from a transient... (a session cannot revive, but the
@@ -1147,7 +1150,7 @@ void test_weft_reap_close_unregisters(void) {
 
     proc_test_link(client);
     reap_fake_session_init(false);   // born dead -- the harshest ordering
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     // The close races ahead of the reaper: unregister FIRST (the dev9p_close
     // order), then no later sweep -- however dead + late -- touches the
@@ -1184,7 +1187,7 @@ void test_weft_reap_live_sweep_leaves_test_bindings(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 5000ull * 1000 * 1000;
     vma_drain(server);
