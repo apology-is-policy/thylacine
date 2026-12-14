@@ -1234,6 +1234,55 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-14 13:26Z to 13:55Z: (dz-b) built, and a quorum model whose recorded clean run predated its own pick
+
+**(dz-b), the extent index's wait (Stratum branch dzb, WIP 1 ff48d275, WIP 2
+8292d835, not landed).** The extent index, sync's lock-free read and the
+scrub resolve their engine inside an EBR pin that alone keeps it alive, so
+dz-a's blocking forms (which wait for serial_mu unpinned) do not fit. New
+engine forms `stm_btree_engine_*_or_trylock` run under the caller's pin and
+only TRY serial_mu; when it is held they answer STM_EBUSY and the caller
+leaves its pin, backs off (yield, then 50 us doubling to 1 ms) and goes
+again with no bound. `STM_BTREE_ENGINE_EBUSY_RETRY_MAX` (64) is gone. The
+design hinge is the lock order, checked before writing: every waiting
+caller holds only the extent index lock (whose own serial walks already take
+serial_mu under it) or, for the scrub's look, s->lock and the pool's shared
+lock, which every commit holds across its engine work; no holder of
+serial_mu takes any of them, and no serial-scan callback calls the extent
+index (grep: 0 stm_extent_ calls in inode/dirent/xattr/engine). The global
+walk's re-walk on busy, listed in the design memo as a duplicate-emission
+bug, is not one: its callbacks are documented and checked re-emission-safe.
+`ex_engine_get` had no retry at all before. Twelve witnesses, green on the
+Mac; four rewrite existing tests whose busy answer now lands (the cold scan's
+"every emission busy answers STM_EBUSY" became "lands every busy slice").
+The first held-serial_mu test released the hold after two busy answers,
+which only ever exercised the FIRST waiting loop of each op; the insert
+and delete loops got their own test (on an empty pool the insert is the
+knob's first crossing). Holotype round 1 (Opus xhigh) and a 14-mutant pass
+were running at the checkpoint. Docs: 24-btree-engine, and 29-concurrency
+29.8, which had been stale since dz-a (it still described bounded retries
+for the inode, dirent and xattr funnels).
+
+**(ed), found by the (dt) Pi probe.** `quorum_pick_faults.cfg` (outside CI)
+fails `MountAtAuthoritative` in 72 s at 5504 states. The reference doc's
+clean record for it (13.4M states, 35 h, 3d0daf2a) PREDATES 5556fd9f
+(votes 165/166), which turned on `MountNewestPossible` in that cfg; that
+commit's TLC claims covered the roster cfgs only. Read from the trace: no
+content at gen 3 was ever acknowledged (a final on two of four devices, a
+claim on one), the open rightly takes gen 2, and `MountKeepsPublished`
+holds; `AuthoritativeGen` counts devices by newest gen, content-blind. That
+reading exposed a wider defect: the quorum VIEW zeroes slots below
+`AuthoritativeGen`, sound only while the open takes `VisibleQuorumGen` =
+`MountHigh` (vote 153); a newest-possible open can take a gen below it and
+read zeroed slots, so every quorum run with `MountNewestPossible` since
+5556fd9f, CI's included, may have merged states the open tells apart. Model
+fix drafted, NOT yet run (dt WIP 7 11c4d3a4): a content-aware authoritative
+gen keys both the check and the view. The design's correctness in the
+trace is a hypothesis until the fixed model runs to exhaustion (kora).
+
+**Wrong turn.** I typed a time into the (ed) OPEN-BUGS line instead of
+measuring it; replaced with the `date -u` stamp.
+
 ### 2026-12-14 11:35Z onward: (dz-a) landed; a model that never parsed was wrong, and so were half its mutants' verdicts
 
 (dz-a) LANDED on Stratum main `e9f56b85` (GitHub; Codeberg behind at
