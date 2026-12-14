@@ -20,6 +20,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/pci_handle.h>   // kobj_pci_resolve_bdf (the PCI gate leg)
+#include <thylacine/pci_irq.h>      // PCI_IRQ_INTX (the commit-race leg)
 #include <thylacine/notes.h>
 #include <thylacine/proc.h>
 #include <thylacine/types.h>
@@ -391,6 +392,48 @@ void test_allowance_pci_irq_create_refuses_by_name(void) {
     TEST_EXPECT_EQ(no_handle, -(s64)T_E_BADF, "the capability passed, the handle is what refuses");
     TEST_EXPECT_EQ(narrowed, -(s64)T_E_ACCES, "outside the allowance: EACCES");
     TEST_EXPECT_EQ(g_pci_irq_no_cap_rc, -(s64)T_E_ACCES, "no capability: EACCES");
+}
+
+// A revoke that wins the race between the gate and the handle's commit answers as
+// the gate does for the same revoked allowance, EACCES. One variable away, the
+// same create with the allowance whole commits.
+void test_allowance_pci_irq_create_revoke_at_commit_is_eacces(void) {
+    u8 rb, rd, rf;
+    if (!test_requires(kobj_pci_resolve_bdf(VIRTIO_DEVICE_ID_RNG, 0, &rb, &rd, &rf) == 0,
+                       "thylacine.virtio-pci-rng", 0, true,
+                       "no PCI function carries its DeviceID"))
+        return;
+
+    struct Proc *me = kproc();
+    TEST_ASSERT(me != NULL && me->allowance == NULL, "kproc broad");
+    s64 h = sys_pci_claim_handler(VIRTIO_DEVICE_ID_RNG, 0);
+    TEST_ASSERT(h >= 0, "the rng's function");
+
+    u32 own[1] = { PCI_BDF_PACK(rb, rd, rf) };
+    int narrowed = proc_confer_allowance(me, NULL, 0, NULL, 0, 0, own, 1);
+    u32 was = pci_irq_revokes_at_commit_for_test(1);
+    s64 raced = -1;
+    if (narrowed == 0) raced = pci_irq_create_call((u64)h, PCI_IRQ_INTX);
+    u32 left = pci_irq_revokes_at_commit_for_test(was);
+    if (raced >= 0) handle_close(me, (hidx_t)raced);
+    proc_revoke_allowance(me);
+    allowance_free(me);
+
+    int renarrowed = proc_confer_allowance(me, NULL, 0, NULL, 0, 0, own, 1);
+    s64 kept = -1;
+    if (renarrowed == 0) kept = pci_irq_create_call((u64)h, PCI_IRQ_INTX);
+    if (kept >= 0) handle_close(me, (hidx_t)kept);
+    handle_close(me, (hidx_t)h);
+    proc_revoke_allowance(me);
+    allowance_free(me);
+
+    TEST_ASSERT(me->allowance == NULL, "kproc restored broad");
+    TEST_EXPECT_EQ(narrowed, 0, "premise: narrowed to the rng's own function");
+    TEST_EXPECT_EQ(was, 0u, "premise: no revoke was armed before");
+    TEST_EXPECT_EQ(left, 0u, "the armed revoke met the commit");
+    TEST_EXPECT_EQ(raced, -(s64)T_E_ACCES, "a revoke that won the race answers EACCES");
+    TEST_EXPECT_EQ(renarrowed, 0, "control: narrowed again");
+    TEST_ASSERT(kept >= 0, "control: the same create commits with the allowance whole");
 }
 
 void test_allowance_confer_within_parent(void) {

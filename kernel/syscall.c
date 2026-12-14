@@ -1368,6 +1368,27 @@ s64 sys_pci_info_handler(u64 hraw, u64 info_va) {
     return 0;
 }
 
+#ifdef KERNEL_TESTS
+// A test's count of PCI interrupt creates whose allowance is revoked between the
+// gate and the handle's commit: the race a device removal wins, out of a test's
+// reach otherwise.
+static u32 g_pci_irq_revokes_at_commit;
+
+u32 pci_irq_revokes_at_commit_for_test(u32 n) {
+    return __atomic_exchange_n(&g_pci_irq_revokes_at_commit, n, __ATOMIC_RELAXED);
+}
+
+static bool pci_irq_revoke_at_commit_now(void) {
+    u32 n = __atomic_load_n(&g_pci_irq_revokes_at_commit, __ATOMIC_RELAXED);
+    while (n) {
+        if (__atomic_compare_exchange_n(&g_pci_irq_revokes_at_commit, &n, n - 1, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return true;
+    }
+    return false;
+}
+#endif
+
 // PCI IRQ authority comes from an owned writable PCI handle, never a raw
 // INTID allowance. Pin the parent across construction and recheck revocation
 // at handle publication through the existing allowance commit primitive.
@@ -1390,9 +1411,13 @@ static s64 sys_pci_irq_create_handler(u64 hraw, u64 mode, u64 ordinal) {
     struct KObj_IRQ *irq = pci_irq_create(pci, (u32)mode, (u32)ordinal, &error);
     handle_put(&hh);
     if (!irq) return error;
+#ifdef KERNEL_TESTS
+    if (pci_irq_revoke_at_commit_now()) proc_revoke_allowance(p);
+#endif
     hidx_t h = allowance_handle_alloc(p, KOBJ_IRQ, RIGHT_READ | RIGHT_WRITE | RIGHT_SIGNAL, irq);
-    // A revoke that won the race answers ENOMEM, as every failure here did.
-    if (h < 0) { kobj_irq_unref(irq); return h == -T_E_MFILE ? -T_E_MFILE : -T_E_NOMEM; }
+    // A revoke that won the race answers EACCES, as the gate above does for the
+    // same revoked allowance; a full table answers EMFILE.
+    if (h < 0) { kobj_irq_unref(irq); return h == -T_E_MFILE ? -T_E_MFILE : -T_E_ACCES; }
     return h;
 }
 

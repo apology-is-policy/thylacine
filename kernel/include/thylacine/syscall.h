@@ -4577,6 +4577,7 @@ s32 viv_sock_pending_error_for_test(struct Proc *p, u64 fd);
 void viv_sock_pin_hook_for_test(void (*hook)(struct Proc *, u64));
 s64 viv_socket_for_test(struct Proc *p, u64 domain, u64 type, u64 protocol);
 s64 viv_writev_for_test(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt);
+u32 pci_irq_revokes_at_commit_for_test(u32 n);
 s64 sys_fstat_for_proc(struct Proc *p, u64 hraw, struct t_stat *out_k);
 s64 sys_fsync_for_proc(struct Proc *p, hidx_t h, u64 datasync_raw);
 s64 sys_getppid_for_test(struct Proc *p);

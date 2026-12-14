@@ -3650,6 +3650,22 @@ Branch aux-3-mac-trust (local; lands with the batch). R30, holotype-reviewer on 
 - F3 [P3]: R29 F6's ENFILE for a pipe2 that cannot make its pipe is not in ERRORS.md's T_E_NFILE row. ERRORS.md is ABI-bearing: the row waits for the operator's signoff.
 - F4 [P3]: `thread_switch` left its off-tree precondition ungated, resting on the links R29 F1 showed are not membership. It now extincts on a target with a `run_tree_owner`.
 
-The close is clean (no P0, one P2, no mechanism restructured), so no R31. Tests: 2682 by the registry. Compile-checked only (KERNEL_TESTS and lean, the eleven kernel lease mutants rebuilt on it).
+The close is clean (no P0, one P2, no mechanism restructured), so no R31. Tests: 2682 by the registry. Compile-checked only (KERNEL_TESTS and lean, the eleven kernel lease mutants rebuilt on it). CORRECTED in the next section: that check compiled abc321027, not this close.
+
+**Did not run (yet):** anything on the VM.
+
+## M78, M79, M81: the batch's three answered votes -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with the batch). The operator's votes of 2026-12-14 on M78, M79 and M81 complete M75, M73 and R29 F6, so they ride this batch and its review round (R31).
+
+- M78: `SYS_PCI_IRQ_CREATE` answers EACCES when a revoke wins the race between its allowance gate and the handle's commit, as its gate does for the same revoked allowance; it answered ENOMEM. A full table still answers EMFILE. Witness `allowance.pci_irq_create_revoke_at_commit_is_eacces`, through a test knob that revokes the allowance at the commit (`pci_irq_revokes_at_commit_for_test`).
+- M79: a kernel test thread its test left waiting is let go before the kernel-thread sweep judges it. Each suite whose kernel threads wait on the test's own flags has an ender (`sched_test_end_kthreads`, `timerbase_test_end_kthreads`). The runner calls them, then a kick (`test_kthreads_kick`) that takes every listed thread queued and never dispatched off its run tree and sends an IPI to each peer where a woken thread that ran before is queued, since a peer has no tick in this phase. The scheduler suite's four yielders park terminally if run again, rather than halt in the trampoline still running. Witnesses `scheduler.ender_lets_a_stranded_spinner_go`, `scheduler.ender_kicks_a_woken_thread_never_an_unrun_one`, `scheduler.a_yielder_run_again_parks` and `timerbase.ender_wakes_a_stranded_consumer`. The 9P closer's kernel thread still halts the suite.
+- M81: ERRORS.md's T_E_NFILE row names the Linux phenotype's pipe2 when the pipe itself cannot be made (R29 F6, R30 F3).
+
+Correction to R30: its compile check never compiled the close. The check's `git apply` ran inside an export under `~/projects`, which is itself an empty git repository; git resolved the patch's paths against it, applied nothing and exited 0, so the objects were abc321027's. The check now runs `git apply` with the export as its ceiling, reverse-checks the patch and counts its files; a base the patch does not fit fails it. 0d196fd2c compiled here as committed: 40 objects with KERNEL_TESTS and 6 without, no diagnostics, no missing symbols; this change on it the same, with every kernel lease mutant rebuilt.
+
+Tests: 2687 by the registry. The lease gains mutants P1 and N1-N5 (N5 halts the suite at its witness; N3, with no kick, may also redden the timer-base witness, at its message, when the peer parked before the wake).
+
+Found here and enqueued, not fixed: the other seven hardware creates (MMIO, IRQ, the three DMA paths, the PCI claim, the seat import) answer the flat -1 that ERRORS.md forbids a handler, at their capability and allowance gates.
 
 **Did not run (yet):** anything on the VM.

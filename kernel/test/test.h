@@ -207,6 +207,11 @@ u32 test_kthreads_listed(void);
 // touches no thread then; NULL to go on. *swept names a test whose thread it
 // took off the list. Either out pointer may be NULL.
 const char *test_kthread_sweep(const char **why, const char **swept);
+// Before that sweep, when a kernel thread is still live: each suite's ender lets
+// its threads' waits go (test_registry.h), then test_kthreads_kick kicks each
+// peer a thread that ran before was woken on. Each returns the CPUs kicked.
+u32 test_kthreads_end(void);
+u32 test_kthreads_kick(void);
 
 // The same pair for a thread of a user Proc (not kproc). The resume path of its
 // last switch-out frees it (ARCH 7.3.2), so the joiner never touches the

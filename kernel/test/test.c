@@ -312,6 +312,43 @@ const char *test_kthread_sweep(const char **why, const char **swept) {
     return live;
 }
 
+// A thread a wake queued on a peer, dispatched before, is kicked there: a peer
+// in this phase has no tick, and nothing else wakes it. A thread queued and never
+// dispatched first comes off every run tree, as the sweep would take it, so no
+// kick runs it: a test may hold one that must never run. Every removal precedes
+// every kick.
+u32 test_kthreads_kick(void) {
+    unsigned self = smp_cpu_idx_self(), ncpu = smp_cpu_count();
+    u32 kick = 0;
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    for (u32 i = 0; i < g_nkthreads; i++) {
+        struct Thread *t = g_kthreads[i].t;
+        if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != THREAD_RUNNABLE) continue;
+        if (__atomic_load_n(&t->nsched, __ATOMIC_RELAXED) == 0) {
+            sched_remove_if_runnable(t);
+            continue;
+        }
+        for (unsigned c = 0; c < ncpu; c++)
+            if (c != self && sched_in_cpu_tree(c, t)) kick |= 1u << c;
+    }
+    spin_unlock_irqrestore(&g_kthreads_lock, s);
+    for (unsigned c = 0; c < ncpu; c++)
+        if (kick & (1u << c)) (void)gic_send_ipi(c, IPI_RESCHED);
+    return kick;
+}
+
+// Each suite's ender lets go the waits its kernel threads park in.
+static void (*const g_kthread_enders[])(void) = {
+    sched_test_end_kthreads,
+    timerbase_test_end_kthreads,
+};
+
+u32 test_kthreads_end(void) {
+    for (u32 i = 0; i < sizeof g_kthread_enders / sizeof g_kthread_enders[0]; i++)
+        g_kthread_enders[i]();
+    return test_kthreads_kick();
+}
+
 // Every slot ever started, for the runner's sweep. Static storage (test.h).
 #define TEST_DYING_SLOTS 64u
 static struct test_dying *g_dying_slots[TEST_DYING_SLOTS];
@@ -1004,6 +1041,12 @@ struct test_case g_tests[] = {
     { "scheduler.ready_on_cross_cpu_enqueue",
                                        test_sched_ready_on_cross_cpu_enqueue, false, NULL },
     { "scheduler.run_tree_match_is_exact", test_sched_run_tree_match_is_exact, false, NULL },
+    { "scheduler.ender_lets_a_stranded_spinner_go",
+                                       test_sched_ender_lets_a_stranded_spinner_go, false, NULL },
+    { "scheduler.ender_kicks_a_woken_thread_never_an_unrun_one",
+                                       test_sched_ender_kicks_a_woken_thread_never_an_unrun_one, false, NULL },
+    { "scheduler.a_yielder_run_again_parks",
+                                       test_sched_a_yielder_run_again_parks, false, NULL },
     { "scheduler.cpu_surplus_for_kick",
                                        test_sched_cpu_surplus_for_kick, false, NULL },
     { "scheduler.yield_fast_path_no_work",
@@ -1116,6 +1159,9 @@ struct test_case g_tests[] = {
                                                                            false, NULL },
     { "timerbase.secondary_links_on_cpu0",
                                        test_timerbase_secondary_links_on_cpu0,
+                                                                           false, NULL },
+    { "timerbase.ender_wakes_a_stranded_consumer",
+                                       test_timerbase_ender_wakes_a_stranded_consumer,
                                                                            false, NULL },
     { "tickless.target_cnt",           test_tickless_target_cnt,           false, NULL },
     { "smp.bringup_smoke",             test_smp_bringup_smoke,             false, NULL },
@@ -2690,6 +2736,8 @@ struct test_case g_tests[] = {
     { "allowance.pci_membership",           test_allowance_pci_membership,           false, NULL },
     { "allowance.pci_claim_handler_gate",   test_allowance_pci_claim_handler_gate,   false, NULL },
     { "allowance.pci_irq_create_refuses_by_name", test_allowance_pci_irq_create_refuses_by_name, false, NULL },
+    { "allowance.pci_irq_create_revoke_at_commit_is_eacces",
+                                       test_allowance_pci_irq_create_revoke_at_commit_is_eacces, false, NULL },
     { "allowance.confer_within_parent",     test_allowance_confer_within_parent,     false, NULL },
     { "allowance.revoke_on_group_terminate", test_allowance_revoke_on_group_terminate, false, NULL },
     { "allowance.narrowed_proc_cannot_spawn", test_allowance_narrowed_proc_cannot_spawn, false, NULL },
@@ -4929,6 +4977,10 @@ void test_run_all(void) {
         // anything, so it runs before the kernel-thread sweep, which would stop
         // the suite at a poller still in its bounded poll.
         bool np_left = !thread_left && test_dev9p_np_release();
+        // A kernel thread its test left waiting on the test's own flags is let go
+        // first, by its suite's ender, so the sweep finds it exited rather than
+        // stopping the suite at it.
+        if (!thread_left && test_kthreads_live(NULL)) (void)test_kthreads_end();
         if (!thread_left) thread_left = test_kthread_sweep(&thread_why, &kthread_swept);
         if (thread_left) {
             uart_puts("THREAD-LEFT(");

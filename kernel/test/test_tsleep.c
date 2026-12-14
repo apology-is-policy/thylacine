@@ -693,6 +693,42 @@ void test_timerbase_secondary_links_on_cpu0(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumer freed");
 }
 
+// The runner's ender for this suite (test_kthreads_end): a consumer a test that
+// failed left asleep has its condition set and is woken, so it runs to its park.
+// A Rendez no test has set up is zeroed, which is its initial state.
+void timerbase_test_end_kthreads(void) {
+    for (unsigned i = 0; i < TB_N; i++) {
+        g_tb_cond[i] = 1;
+        (void)wakeup(&g_tb_rendez[i]);
+    }
+}
+
+// timerbase.ender_wakes_a_stranded_consumer
+//   A consumer its test left asleep is woken by the runner's ender and, on a
+//   peer, which has no tick in this phase, kicked there: it runs to its park
+//   rather than stopping the suite. The deadline outlasts every wait here.
+void test_timerbase_ender_wakes_a_stranded_consumer(void) {
+    bool smp = smp_cpu_count() >= 2;
+    struct Thread *c;
+    if (smp) tb_start_on_peer(&c, 0, timer_now_ns() + 40 * TB_S, 1);
+    else tb_start(&c, 0, timer_now_ns() + 40 * TB_S);
+    TEST_ASSERT(c != NULL, "the consumer must start");
+    bool asleep = c->state == THREAD_SLEEPING;
+    (void)test_kthreads_end();
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE));
+    bool done = __atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE);
+    int ret = g_tb_ret[0];
+    if (!done) {
+        g_tb_cond[0] = 1;
+        (void)wakeup(&g_tb_rendez[0]);
+        if (smp) (void)gic_send_ipi(1, IPI_RESCHED);
+    }
+    TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
+    TEST_ASSERT(asleep, "premise: the consumer slept");
+    TEST_ASSERT(done, "the ender woke a stranded consumer and it ran");
+    TEST_EXPECT_EQ(ret, TSLEEP_AWOKEN, "the wake, not its deadline, ended its sleep");
+}
+
 // ---------------------------------------------------------------------------
 // tickless.target_cnt -- the TI-2 idle one-shot arm decision (pure).
 // ---------------------------------------------------------------------------

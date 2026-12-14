@@ -34,7 +34,11 @@ per-core `full_rc`), SYS_WALK_OPEN, the pty watch, SYS_PIPE, SYS_HANDLE_DUP, the
 9P attaches, the srv accept, the console and note opens, and the hardware
 creates through `allowance_handle_alloc`. They answered the flat -1, or ENOMEM
 (the #80 seam's comment at the walk-open is gone). A revoked allowance keeps
-each hardware create's own refusal. The spawn thunks install into a fresh
+each hardware create's own refusal. `SYS_PCI_IRQ_CREATE`'s is EACCES at its
+gate and at its commit alike: a revoke that won the race between the two
+answered ENOMEM until vote M78 (2026-12-14;
+`allowance.pci_irq_create_revoke_at_commit_is_eacces`, through
+`pci_irq_revokes_at_commit_for_test`). The spawn thunks install into a fresh
 child's table, which cannot be full, and exit on a miss.
 
 The Linux phenotype's `pipe2` answers the same EMFILE for a full table, and

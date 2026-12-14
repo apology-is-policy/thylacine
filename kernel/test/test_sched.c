@@ -38,18 +38,21 @@
 #include <thylacine/types.h>
 
 static volatile u32 g_test_sched_state[2];
+static volatile bool g_sched_yielder_exited;
 
+// Each yields once, and its test frees it while it is queued. Run again, which
+// only a test that failed or let it go allows, it parks for the sweep rather
+// than falling into the trampoline's halt, still running.
 static void sched_test_thread_a(void) {
     g_test_sched_state[0]++;
     sched();
-    // Unreachable in dispatch_smoke (boot doesn't switch back to ta);
-    // if a future test does, the trampoline halts cleanly.
+    test_kthread_park_terminal(&g_sched_yielder_exited);
 }
 
 static void sched_test_thread_b(void) {
     g_test_sched_state[1]++;
     sched();
-    // Unreachable in dispatch_smoke.
+    test_kthread_park_terminal(&g_sched_yielder_exited);
 }
 
 void test_sched_dispatch_smoke(void) {
@@ -1082,6 +1085,148 @@ static bool ph_release(struct Thread *h) {
     return h && test_kthread_join_free(h, &g_ph_exited);
 }
 
+// The runner's ender for this suite (test_kthreads_end): every wait a thread here
+// parks in is let go, so one a test that failed left waiting runs to its exit. A
+// Rendez no test has set up is zeroed, which is its initial state.
+void sched_test_end_kthreads(void) {
+    g_preempt_test_running = false;
+    __atomic_store_n(&g_np_go, 1u, __ATOMIC_RELEASE);
+    g_pw_asleep = true;
+    g_pw_stop = true;
+    g_pp_go = true;
+    (void)wakeup(&g_pp_rendez);
+    __atomic_store_n(&g_ph_go, true, __ATOMIC_RELEASE);
+}
+
+// scheduler.ender_lets_a_stranded_spinner_go
+//   A spinner its test left spinning is let go by the suite's ender. On a peer,
+//   which has no tick in this phase, nothing else would stop it.
+void test_sched_ender_lets_a_stranded_spinner_go(void) {
+    bool smp = smp_cpu_count() >= 2;
+    unsigned peer = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
+    g_preempt_test_running = true;
+    g_preempt_test_counter[0] = 0;
+    __atomic_store_n(&g_preempt_test_exited[0], false, __ATOMIC_RELAXED);
+    struct Thread *t = test_kthread_create(preempt_test_thread_a);
+    if (!t) g_preempt_test_running = false;
+    TEST_ASSERT(t != NULL, "thread_create failed");
+    if (smp) {
+        ready_on(peer, t);
+        (void)gic_send_ipi(peer, IPI_RESCHED);
+    } else {
+        ready(t);
+    }
+    TEST_YIELD_UNTIL_SOFT(g_preempt_test_counter[0] != 0);
+    bool spun = g_preempt_test_counter[0] != 0;
+    (void)test_kthreads_end();
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_preempt_test_exited[0], __ATOMIC_ACQUIRE));
+    bool ended = __atomic_load_n(&g_preempt_test_exited[0], __ATOMIC_ACQUIRE);
+    g_preempt_test_running = false;
+    bool freed = test_kthread_join_free(t, &g_preempt_test_exited[0]);
+    TEST_ASSERT(spun, "premise: the spinner ran");
+    TEST_ASSERT(ended, "the ender let a stranded spinner run to its park");
+    TEST_ASSERT(freed, "control: the spinner exited and was freed");
+}
+
+// scheduler.ender_kicks_a_woken_thread_never_an_unrun_one
+//   The runner's kick, on a peer held so it dispatches nothing: a thread woken
+//   there that ran before names the peer to kick, and a thread queued there that
+//   never ran comes off its tree first, so the kick cannot run it. Both are pinned
+//   there, so neither can move.
+static volatile bool g_ku_ran, g_ku_exited;
+
+static void ku_never_runs(void) {
+    __atomic_store_n(&g_ku_ran, true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_ku_exited);
+}
+
+void test_sched_ender_kicks_a_woken_thread_never_an_unrun_one(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    unsigned peer = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
+    rendez_init(&g_pp_rendez);
+    g_pp_asleep = false; g_pp_go = false; g_pp_woke = false;
+    __atomic_store_n(&g_ku_ran, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ku_exited, false, __ATOMIC_RELAXED);
+    struct Thread *s = test_kthread_create(pp_sleeper);
+    TEST_ASSERT(s != NULL, "thread_create failed");
+    struct Thread *u = test_kthread_create(ku_never_runs);
+    if (!u) thread_free(s);
+    TEST_ASSERT(u != NULL, "thread_create failed");
+    s->cpu_pinned = true;
+    u->cpu_pinned = true;
+    ready_on(peer, s);
+    (void)gic_send_ipi(peer, IPI_RESCHED);
+    TEST_YIELD_UNTIL_SOFT(g_pp_asleep && s->state == THREAD_SLEEPING);
+    bool asleep = g_pp_asleep && s->state == THREAD_SLEEPING;
+
+    struct Thread *h = ph_hold(peer);
+    bool held = __atomic_load_n(&g_ph_held, __ATOMIC_ACQUIRE);
+    bool woke_queued = false, u_queued = false, u_off = false;
+    u32 kicked = 0;
+    if (asleep && held) {
+        ready_on(peer, u);
+        g_pp_go = true;
+        (void)wakeup(&g_pp_rendez);
+        woke_queued = sched_in_cpu_tree(peer, s);
+        u_queued = sched_in_cpu_tree(peer, u);
+        kicked = test_kthreads_kick();
+        u_off = !sched_in_cpu_tree(peer, u);
+    }
+    bool released = ph_release(h);
+    if (!g_pp_go) {
+        g_pp_go = true;
+        (void)wakeup(&g_pp_rendez);
+        (void)gic_send_ipi(peer, IPI_RESCHED);
+    }
+    TEST_YIELD_UNTIL_SOFT(s->state == THREAD_EXITING);
+    bool s_gone = s->state == THREAD_EXITING;
+    if (s_gone) thread_free(s);
+    // Off its tree, it can never run; taken by a pick first, it ran and is joined.
+    sched_remove_if_runnable(u);
+    bool u_unrun = __atomic_load_n(&u->state, __ATOMIC_ACQUIRE) == THREAD_RUNNABLE &&
+                   !__atomic_load_n(&u->on_cpu, __ATOMIC_ACQUIRE) &&
+                   __atomic_load_n(&u->nsched, __ATOMIC_RELAXED) == 0;
+    bool u_freed = true;
+    if (u_unrun) thread_free(u);
+    else u_freed = test_kthread_join_free(u, &g_ku_exited);
+    bool ran = __atomic_load_n(&g_ku_ran, __ATOMIC_ACQUIRE);
+
+    TEST_ASSERT(asleep, "premise: the thread to wake slept on the peer");
+    TEST_ASSERT(held, "premise: the peer was held");
+    TEST_ASSERT(woke_queued, "premise: the wake queued it on the held peer");
+    TEST_ASSERT(u_queued, "premise: the thread that never ran was queued on the held peer");
+    TEST_ASSERT(kicked & (1u << peer), "the kick names the peer a thread that ran before was woken on");
+    TEST_ASSERT(u_off, "a thread that never ran comes off its tree before any kick");
+    TEST_ASSERT(!ran, "the thread that never ran never ran");
+    TEST_ASSERT(u_freed, "control: the thread that never ran was freed");
+    TEST_ASSERT(released, "control: the holder exited and was freed");
+    TEST_ASSERT(s_gone, "control: the woken thread ran to its exit");
+}
+
+// scheduler.a_yielder_run_again_parks
+//   A yielder its test let go, run again, parks, so the sweep finds it exited
+//   rather than running in the trampoline's halt. Queued here with IRQs masked,
+//   so the yield runs it here (yield_dispatches_queued_work's shape).
+void test_sched_a_yielder_run_again_parks(void) {
+    g_test_sched_state[0] = 0;
+    __atomic_store_n(&g_sched_yielder_exited, false, __ATOMIC_RELAXED);
+    struct Thread *t = test_kthread_create(sched_test_thread_a);
+    TEST_ASSERT(t != NULL, "thread_create failed");
+    irq_state_t s = spin_lock_irqsave(NULL);
+    ready_on(smp_cpu_idx_self(), t);
+    bool dispatched = sched_yield_hint();
+    spin_unlock_irqrestore(NULL, s);
+    u32 ran = g_test_sched_state[0];
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_sched_yielder_exited, __ATOMIC_ACQUIRE));
+    // One that did not park may still run: the sweep is left with it.
+    bool parked = __atomic_load_n(&g_sched_yielder_exited, __ATOMIC_ACQUIRE);
+    bool freed = parked && test_kthread_join_free(t, &g_sched_yielder_exited);
+    TEST_ASSERT(dispatched && ran == 1u, "premise: it ran once and yielded");
+    TEST_ASSERT(parked, "a yielder run again parks");
+    TEST_ASSERT(freed, "control: it was freed");
+}
+
 // scheduler.ready_on_cross_cpu_enqueue
 //   The enqueue MECHANISM (ready_on) places a thread on an EXPLICIT target
 //   CPU's run tree -- the load-bearing capability the placement policy + a
@@ -1579,6 +1724,7 @@ static void kstack_probe_entry(void) {
     g_kstack_probe_reached = (u32)(top - (u64)(uintptr_t)&pad[0]);
     __atomic_store_n(&g_kstack_probe_done, 1u, __ATOMIC_RELEASE);
     sched();
+    test_kthread_park_terminal(&g_sched_yielder_exited);
 }
 
 void test_thread_kstack_watermark_follows_the_frontier(void) {
