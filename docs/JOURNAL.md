@@ -1234,6 +1234,71 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-14 13:56Z to 15:00Z: (dz) closed -- (dz-b) landed; a mutant every test passed
+
+**(dz-b) landed on Stratum main as 625e6638** (the squash of dzb WIP 1-3,
+tree-equal to 22c5f09a; GitHub only, Codeberg still behind at 7dd103dd).
+With part a, (dz) is closed: no wait-free read or write funnel counts
+attempts against a sealer any more, and STM_BTREE_ENGINE_EBUSY_RETRY_MAX
+is gone.
+
+The 14-mutant run (scratchpad dzbmut.sh) turned 12 mutants red where the
+plan said. Two did not build: a mutant that removed the backoff call left
+`round` unused, and -Werror stopped it. I re-ran them with `(void)round`.
+m14 (the scrub look answering its first busy) went red. **m13 passed every
+test.** m13 lets the sync read fall to its locked body on a busy answer,
+and S2, the test written for that loop, still counted three busy answers
+and read the data. The reason: the locked body's own extent lookup goes
+through the new trylocked funnel, so it waits correctly too. The mutant
+changes which lock the waiting happens under (readers serialize on
+`s->lock` during a seal), not whether the read lands, and S2 only asked
+whether it landed. The fix is a probe in the busy hook: it counts answers
+given while `s->lock` is held (stm_sync_trylock_for_test). The read must
+give 0; the scrub's repair look, which runs under `s->lock` while the paddr
+walk before it does not (sync.c:14601 vs :14695), must give 1, which is
+both the positive control and a pin on the look's site. Both ways on a
+private export: control 0 in 5 of 5, m13 2 and red in 5 of 5, the look 1
+in 3 of 3.
+
+Holotype round 1 (Opus 5.5 xhigh, same family, MODEL start == end): 0 P0,
+0 P1, 0 P2, 5 P3, no deadlock found; its lock-order census agrees with
+mine (nothing a serial_mu holder takes after it is held by a waiter). Two
+P3s I kept with stated reasons rather than taking the suggested fixes:
+F1, the trylocked scan's locked leg holding serial_mu to the end of its
+range (a sliced leg could fail its next try, the busy call starts over,
+and callers cannot resume across pins because the engine can be
+replaced, so a large scan might never finish), and F2, each busy try
+spinning the full wait-free budget (a smaller budget sends long scans
+into F1's hold; trying serial_mu first waits out the sealer's whole
+section instead of reading through once the seal clears). The rest fixed
+in WIP 3: a false premise in three comments ("a sealer holds serial_mu
+only across its seal" -- the mini holds it through its flush), three
+reference docs still naming the removed bound, and a test comment that
+said the old read hung when it answered STM_EBUSY (I checked:
+e9f56b85's locked body went through ex_collect_in_ino_locked's bounded
+retry).
+
+Gates: Mac ctest -j3 98/98 in 373 s on WIP 2, /tmp 564 before and after;
+hooks-off build clean. WIP 3 could not get the Mac (aux took the
+workstation for a 4.5 h batch run at 14:18Z), so its test change is
+verified by the export run above (identical test logic; the worktree copy
+differs in two comments) plus a syntax-only compile of the four changed C
+files, and by CI: ci/dzb-1 run 49307317156, every job green but the three
+TSan jobs, which fail only T1.1's known races; no TSan report has a frame
+in the new code (the two "or_trylock" hits in the logs were test names on
+ok lines).
+
+**(ed), checked against the code.** sync_pick_canonical
+(src/sync/sync.c:2779) on the trace's second open: vqg 2, high 3 (the
+faulted d1 is an unknown vote); at gen 3 neither content group reaches
+quorum 3 with d1 counted for it, so the pick takes 2, not above vqg,
+writable. Nothing at gen 3 was ever acknowledged, so 2 is right and the
+model's content-blind AuthoritativeGen is the fault, as hypothesised. The
+fixed model (dt WIP 7) has still not run: the Pi is in the w3 probe
+(213 of 292 at 14:20Z, 43 roster cfgs left at about 5 min each), and
+running the quorum cfgs beside it would distort both runs' time-capped
+verdicts. The run is prepared (iw/dt/w5).
+
 ### 2026-12-14 13:26Z to 13:55Z: (dz-b) built, and a quorum model whose recorded clean run predated its own pick
 
 **(dz-b), the extent index's wait (Stratum branch dzb, WIP 1 ff48d275, WIP 2
