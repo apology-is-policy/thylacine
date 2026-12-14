@@ -1068,8 +1068,9 @@ pub fn t_putstr(s: &str) -> i64 {
 
 // t_mmio_create — create a KObj_MMIO handle for the PA range
 // [pa, pa+size). Requires CAP_HW_CREATE in proc->caps. Returns a
-// non-negative handle index on success, -1 on cap missing / overlap /
-// alignment / IPS-bound / kernel-reserved-range rejection.
+// non-negative handle index on success; -EACCES on cap missing / outside the
+// allowance / a revoke at the commit; -EMFILE on a full handle table; -1 on
+// overlap / alignment / IPS-bound / kernel-reserved-range rejection.
 //
 // Safety: caller must hold the capability + the PA range must be a
 // real device range (not RAM owned by the kernel). The kernel-side
@@ -1295,8 +1296,10 @@ pub unsafe fn t_pci_map_window(h: i64, va: u64, bar: u64, prot: u32,
 // 32 the 0-based enumeration-order instance selecting the nth same-id
 // function (a bare id is nth 0 = the first match; `PciDev::claim_nth` packs
 // this). Returns a non-negative KOBJ_PCI handle (fixed rights R|W|MAP,
-// non-transferable) on success, -1 on cap-missing / not-found (an over-large
-// nth included) / already-claimed / BAR-assign failure. Requires CAP_HW_CREATE.
+// non-transferable) on success; -EACCES on cap-missing / outside the allowance /
+// a revoke at the commit; -EMFILE on a full handle table; -1 on not-found (an
+// over-large nth included) / already-claimed / BAR-assign failure. Requires
+// CAP_HW_CREATE.
 //
 // Safety: claiming a function gives the caller exclusive control of a real
 // device; the kernel does every check (cap, exclusivity, BAR assignment).
@@ -1409,7 +1412,8 @@ pub unsafe fn t_pci_info(handle: i64, out: *mut TPciInfo) -> i64 {
 // t_irq_create — create a KObj_IRQ handle for the given INTID.
 // Requires CAP_HW_CREATE + the INTID must be SPI (32..1019; SGI/PPI
 // are kernel-reserved per R9 F142 + F145). Returns a non-negative
-// handle index on success, -1 on cap missing / out-of-range /
+// handle index on success; -EACCES on cap missing / outside the allowance /
+// a revoke at the commit; -EMFILE on a full handle table; -1 on out-of-range /
 // already-claimed.
 #[inline(always)]
 pub unsafe fn t_irq_create(intid: u32, rights: u32) -> i64 {
@@ -1472,7 +1476,8 @@ pub unsafe fn t_irq_wait_timeout(handle: i64, timeout_ns: u64) -> i64 {
 // kernel-allocated contiguous pinned memory. Requires CAP_HW_CREATE in
 // proc->caps. Size must be > 0 and ≤ 1 MiB at v1.0; kernel rounds up to
 // the next page boundary. Returns a non-negative handle index on
-// success, -1 on cap missing / size out of range / OOM.
+// success; -EACCES on cap missing / over the allowance / a revoke at the
+// commit; -EMFILE on a full handle table; -1 on size out of range / OOM.
 //
 // The DMA buffer's PA is chosen by the kernel and is stable for the
 // handle's lifetime. Use t_dma_map to install it in your address space

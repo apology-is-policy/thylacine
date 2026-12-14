@@ -29,7 +29,7 @@ Generated from note fields — do not edit between the markers
 | [[sub-kaua-term]] | usr/kaua-term/src/cmdline.rs, usr/kaua-term/src/lib.rs, usr/kaua-term/src/wire.rs, usr/kaua-term/src/main.rs, usr/kaua-term/Cargo.toml |  | - **The decoder against a hostile frame.** Malformed / oversize / truncated / |
 | [[sub-kernel-accounts]] | kernel/account.c, kernel/include/thylacine/memaccount.h, kernel/test/test_account.c | inv-i7, inv-i32 | Round owed; see the row in `docs/AUDIT-TRIGGERS.md`. Questions for it: a block freed at |
 | [[sub-kernel-addrspace]] | kernel/addrspace.c, kernel/include/thylacine/addrspace.h, kernel/cow.c, kernel/include/thylacine/cow.h, tools/test-addrspace-lifetime.py, tools/host-tests/addrspace-lifetime.c | inv-i44, inv-i32 | What a change must re-establish: |
-| [[sub-kernel-allowance]] | kernel/allowance.c, kernel/include/thylacine/allowance.h | inv-i34 | - The gate must remain complete across **all four** create sites. A new |
+| [[sub-kernel-allowance]] | kernel/allowance.c, kernel/include/thylacine/allowance.h, kernel/test/test_allowance.c | inv-i34 | - The gate must remain complete across **all four** create sites. A new |
 | [[sub-kernel-alternatives]] | arch/arm64/alternatives.c, arch/arm64/alternatives.h, arch/arm64/atomic_lse.h |  | - **The write must never go through an executable mapping.** The scratch alias's |
 | [[sub-kernel-asid]] | arch/arm64/asid.c, arch/arm64/asid.h | inv-i31 | - **The rollover-versus-switch race** is the whole surface. Any change to the |
 | [[sub-kernel-birth-hold]] | kernel/test/test_birth_hold.c | inv-i39, inv-i24, inv-i9 | - **The hold must never join `proc_stop_requested`.** The detour would park an |

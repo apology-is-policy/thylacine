@@ -17,7 +17,7 @@ mirrors:
   - usr/lib/libt/include/thyla/syscall.h
   - kernel/include/thylacine/vivarium.h
 created: 2026-09-18
-updated: 2026-11-09
+updated: 2026-12-14
 ---
 ## Contract
 
@@ -57,7 +57,9 @@ Native 122 SEAT_IMPORT takes an accepted connection handle and one-shot share
 ID. Only the bound service with hardware creation authority may import, and the
 share must belong to the connection's live peer incarnation. Only weave/GPU-BO
 backing qualifies. The resulting DMA handle has read/write/map rights and pins
-the original backing; it carries no transfer authority. Failure returns -1.
+the original backing; it carries no transfer authority. No hardware creation
+authority, a buffer over the service's DMA allowance, and a revoke that wins
+the race to the commit return -13 (EACCES); every other failure returns -1.
 
 Spawn permission bits 6/7/8 are seat manager, service and normal client.
 The manager is boot-console designated; only boot console or that manager can

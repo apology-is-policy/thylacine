@@ -84,20 +84,18 @@ use crate::{
 //
 // The HW-handle syscalls (SYS_MMIO_CREATE / SYS_MMIO_MAP /
 // SYS_IRQ_CREATE / SYS_IRQ_WAIT / SYS_DMA_CREATE / SYS_DMA_MAP) return
-// -1 as a flat error sentinel; the kernel does not discriminate among
-// cap-missing / out-of-range / overlap / page-misaligned / IPS-bound /
-// not-found. Map -1 to `InvalidArgument` as the closest catch-all
-// (the request was structurally rejected). A future kernel ABI that
-// returns proper -errno values routes through `from_syscall_return`
-// for richer variants.
+// -1 as a flat error sentinel for a structural rejection: out-of-range /
+// overlap / page-misaligned / IPS-bound / not-found. Map -1 to
+// `InvalidArgument` as the closest catch-all. The creates refuse authority
+// (no CAP_HW_CREATE, outside the driver's allowance, a revoke at the commit)
+// with -EACCES and a full handle table with -EMFILE; those route through
+// `from_syscall_return`, so a refusal reads `PermissionDenied`.
 #[inline]
 fn hw_error(rc: i64) -> Error {
     if rc == -1 {
         return Error::InvalidArgument;
     }
-    // Defense in depth: if the kernel grows -errno returns later, the
-    // typed wrapper picks up the right variant. Today the path below
-    // is unreachable (every syscall returns either rc >= 0 or -1).
+    // Every other negative is an -errno the kernel chose.
     Error::from_syscall_return(rc).err().unwrap_or(Error::Io)
 }
 
@@ -255,15 +253,16 @@ impl Mmio {
     /// `pa` + `size` must be page-aligned + within the IPS bound (40
     /// bits at v1.0); `vaddr` must be 4-KiB aligned; `prot` must be
     /// non-zero R / R+W (no EXEC on device memory, no W-without-R).
-    /// The kernel enforces every constraint and returns -1 on any
-    /// rejection.
+    /// The kernel enforces every constraint and returns a negative value
+    /// on any rejection.
     ///
     /// Required capability: `CAP_HW_CREATE`. Required rights:
     /// `Rights::READ` or `Rights::WRITE` (plus `Rights::MAP` -- the
     /// kernel `SYS_MMIO_MAP` handler checks for MAP on the handle).
     ///
-    /// On error, returns `Err(Error::InvalidArgument)` -- the bare
-    /// syscall reports -1 without errno discrimination.
+    /// On error, returns `Err(Error::PermissionDenied)` when the kernel
+    /// refuses the authority (no capability, outside the allowance) and
+    /// `Err(Error::InvalidArgument)` for the flat -1 of any other rejection.
     ///
     /// # Safety
     ///

@@ -1587,11 +1587,13 @@ void test_devsrv_seat_import_gates(void) {
     struct Proc *service = NULL, *peer = NULL, *stranger = NULL;
     struct Spoor *ps = NULL, *ss = NULL;
     struct Burrow *weave = NULL, *anon = NULL, *plain = NULL, *sweave = NULL, *big = NULL;
+    struct Burrow *raced_w = NULL, *kept_w = NULL;
+    struct Proc *armed = NULL, *left = NULL;
     struct Vma *avma = NULL;
     struct Handle got;
     int svc_h = -1, peer_h = -1, conn_peer = -1, stranger_h = -1, conn_stranger = -1;
     int anon_h = 0;
-    s64 id = 0, anon_va = 0, anon_id = 0, sid = 0, fd = -1, big_id = 0;
+    s64 id = 0, anon_va = 0, anon_id = 0, sid = 0, fd = -1, big_id = 0, raced_id = 0, kept_id = 0;
     u64 live0 = 0, plain_id = 0;
     bool shape = false;
 
@@ -1636,8 +1638,8 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK_EQ(burrow_handle_count(weave), 1, "undesignated: share not consumed");
     IMPORT_CHECK_EQ(proc_set_seat_service(service), 0, "designate the seat service");
     service->caps = 0;
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id), -1,
-        "the seat service without CAP_HW_CREATE is refused");
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id), -T_E_ACCES,
+        "the seat service without CAP_HW_CREATE is refused EACCES");
     IMPORT_CHECK_EQ(burrow_handle_count(weave), 1, "cap-less: share not consumed");
     service->caps = CAP_HW_CREATE;
     IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)svc_h, (u64)id), -1,
@@ -1725,11 +1727,42 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK(big_id > 0, "the peer shares it");
     IMPORT_CHECK_EQ(proc_confer_allowance(service, NULL, 0, NULL, 0, PAGE_SIZE, NULL, 0), 0,
         "narrow the service to a one-page DMA allowance");
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)big_id), -1,
-        "an import over the service's DMA allowance is refused");
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)big_id), -T_E_ACCES,
+        "an import over the service's DMA allowance is refused EACCES");
     IMPORT_CHECK_EQ(burrow_handle_count(big), 0, "allowance refusal drops the claimed pin");
     vma_drain(peer);
     IMPORT_CHECK_EQ(kobj_dma_live_count(), live0, "every chunk freed");
+
+    // A revoke that wins the race to the commit is refused as the allowance
+    // gate refuses, EACCES, and drops the pin it claimed. One variable away, the
+    // same import under the same allowance with no revoke armed commits.
+    raced_w = seat_import_mint(peer, SEAT_IMPORT_VA, 1, true);
+    IMPORT_CHECK(raced_w != NULL, "the peer mints a one-page weave");
+    raced_id = sys_weft_share_for_proc(peer, SEAT_IMPORT_VA, PAGE_SIZE);
+    IMPORT_CHECK(raced_id > 0, "the peer shares it");
+    armed = allowance_revoke_at_commit_for_test(service);
+    if (armed == NULL) fd = sys_seat_import_for_proc(service, (u64)conn_peer, (u64)raced_id);
+    left = allowance_revoke_at_commit_for_test(armed);
+    IMPORT_CHECK(armed == NULL, "premise: no revoke was armed before");
+    IMPORT_CHECK(left == NULL, "the armed revoke met the commit");
+    IMPORT_CHECK_EQ(fd, -T_E_ACCES, "a revoke that wins the race to the commit is refused EACCES");
+    fd = -1;
+    IMPORT_CHECK_EQ(burrow_handle_count(raced_w), 0, "the race's refusal drops the claimed pin");
+    vma_drain(peer);
+    IMPORT_CHECK_EQ(kobj_dma_live_count(), live0, "the raced import freed its chunk");
+    allowance_free(service);
+    IMPORT_CHECK_EQ(proc_confer_allowance(service, NULL, 0, NULL, 0, PAGE_SIZE, NULL, 0), 0,
+        "narrow the service to the one-page DMA allowance again");
+    kept_w = seat_import_mint(peer, SEAT_IMPORT_VA, 1, true);
+    IMPORT_CHECK(kept_w != NULL, "the peer mints another one-page weave");
+    kept_id = sys_weft_share_for_proc(peer, SEAT_IMPORT_VA, PAGE_SIZE);
+    IMPORT_CHECK(kept_id > 0, "the peer shares it");
+    fd = sys_seat_import_for_proc(service, (u64)conn_peer, (u64)kept_id);
+    IMPORT_CHECK(fd >= 0, "control: the same import commits with no revoke armed");
+    IMPORT_CHECK_EQ(handle_close(service, (hidx_t)fd), 0, "the service closes it");
+    fd = -1;
+    vma_drain(peer);
+    IMPORT_CHECK_EQ(kobj_dma_live_count(), live0, "every chunk freed after the race");
 
 cleanup:
     // Shares first (a registration pin outlives its Proc otherwise), then the

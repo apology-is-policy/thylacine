@@ -124,6 +124,7 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-14 [[chg-2026-12-14-hw-creates-answer-eacces]] — The hardware creates refuse authority with EACCES, the commit's answer given once
 - 2026-12-14 [[chg-2026-12-14-ubsan-headroom-fixtures]] — The large test statics move to the heap: test_fixture for what a kernel thread may still reach
 - 2026-11-20 [[chg-2026-11-20-arm-on-ipi]] — A secondary's first IPI after the preemption flag arms its tick: the boot-transition window closed
 - 2026-11-20 [[chg-2026-11-20-newidle-pull]] — An idle CPU steals before it parks: the newidle pull, the one path TI-4 left with no steal
@@ -131,5 +132,4 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-11-20 [[chg-2026-11-20-ubsan-headroom]] — Large test buffers move to runner-owned heap scratch, and the link fails 256 KiB under the 8 MiB window
 - 2026-11-12 [[chg-2026-11-12-aux-display-follow]] — The guest takes a mode for any host size and follows its window
 - 2026-11-11 [[chg-2026-11-11-aux-mac-app-audit-r3]] — The Mac app: audit round 3's seven findings
-- 2026-11-11 [[chg-2026-11-11-aux-mac-app-audit]] — The Mac app after its first window: the guest's pointer, and two audit rounds
 <!-- generated:end -->

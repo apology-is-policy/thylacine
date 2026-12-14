@@ -25,6 +25,31 @@ design:
 created: 2026-08-03
 updated: 2026-12-14
 ---
+## The hardware creates refuse authority with EACCES (2026-12-14, operator vote M83)
+
+SYS_MMIO_CREATE, SYS_IRQ_CREATE, SYS_DMA_CREATE, SYS_DMA_CREATE_WEAVE,
+SYS_DMA_CREATE_GPU_BO, SYS_PCI_CLAIM and SYS_SEAT_IMPORT answer -T_E_ACCES, as
+SYS_PCI_IRQ_CREATE has since vote M78, at each of their three refusals of
+authority: no `CAP_HW_CREATE`, a resource outside the caller's narrowed
+allowance ([[sub-kernel-allowance]]), and a revoke of that allowance that wins
+the race to the handle's commit. They answered the flat -1, which the
+libthyla-rs typed wrappers read as `InvalidArgument`; a refusal now reads
+`PermissionDenied`. The commit's answer is `allowance_handle_alloc`'s own, so
+all eight creates pass it up unchanged and a full table stays EMFILE;
+SYS_PCI_IRQ_CREATE's per-site mapping is gone. SYS_SEAT_IMPORT's kind check
+and allowance check were one condition and are two: only the allowance
+answers EACCES. Every other refusal of the seven -- a bad argument, an overlap
+or a claimed resource, a missing device, OOM, the import's role, connection,
+share and kind checks -- is still the flat -1 (OPEN-BUGS 2026-12-14T16:57:14Z:
+an errno per cause awaits a vote).
+
+`allowance.<create>_refusals_are_eacces` (MMIO, IRQ, the three DMA mints, PCI
+claim) drives all three refusals: no capability from an rforked child, outside
+the allowance and the race on kproc narrowed for the call, each one variable
+away from a create that commits (the same call holding the capability under a
+broad allowance; the same narrowed call with no revoke armed), and every leg
+releases its resource. `devsrv.seat_import_gates` does the same for the import.
+
 ## Every installing call answers EMFILE for a full table (2026-12-10, operator vote M75)
 
 A call that would install a handle into a Proc whose table has no free slot
@@ -33,13 +58,10 @@ SYS_OPEN's core and SYS_WALK_CREATE's (through `sys_open_finish`, which lost its
 per-core `full_rc`), SYS_WALK_OPEN, the pty watch, SYS_PIPE, SYS_HANDLE_DUP, the
 9P attaches, the srv accept, the console and note opens, and the hardware
 creates through `allowance_handle_alloc`. They answered the flat -1, or ENOMEM
-(the #80 seam's comment at the walk-open is gone). A revoked allowance keeps
-each hardware create's own refusal. `SYS_PCI_IRQ_CREATE`'s is EACCES at its
-gate and at its commit alike: a revoke that won the race between the two
-answered ENOMEM until vote M78 (2026-12-14;
-`allowance.pci_irq_create_revoke_at_commit_is_eacces`, through
-`pci_irq_revokes_at_commit_for_test`). The spawn thunks install into a fresh
-child's table, which cannot be full, and exit on a miss.
+(the #80 seam's comment at the walk-open is gone). A revoked allowance answers
+EACCES at the commit, as at the gate (votes M78 and M83, 2026-12-14; above).
+The spawn thunks install into a fresh child's table, which cannot be full, and
+exit on a miss.
 
 The Linux phenotype's `pipe2` answers the same EMFILE for a full table, and
 ENFILE -- Linux's own answer (`create_pipe_files`) -- for a pipe that cannot

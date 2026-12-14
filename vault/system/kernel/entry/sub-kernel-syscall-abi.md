@@ -24,8 +24,22 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-11-30
+updated: 2026-12-14
 ---
+## The hardware creates answer EACCES for a refused authority (2026-12-14, operator vote M83)
+
+A behaviour change on existing numbers 2, 3, 6, 76, 99, 106 and 122 (the MMIO,
+IRQ and DMA creates, the PCI claim, the weave and GPU-BO mints, the seat
+import): no `CAP_HW_CREATE`, a resource outside the caller's narrowed
+allowance, and a revoke that wins the race to the commit answer -13
+(`T_E_ACCES`) where they answered -1, as 115 has since vote M78; a full handle
+table answers -24 since vote M75. Every caller in the tree tests `< 0` (43 raw
+call sites, 34 through the typed wrappers, Lictor's inline import), so none
+changes behaviour, and `hw_error` now yields `PermissionDenied` for a refusal
+([[sub-libthyla-rs]]). The kernel `syscall.h`, libt and libthyla-rs doc
+comments say so; ERRORS.md's EACCES row names the eight calls. The mechanism:
+[[sub-kernel-syscall-dispatch]].
+
 ## T_E_NFILE (FT-0/FT-2, 2026-11-30)
 
 `T_E_NFILE` = 23, POSIX `ENFILE`: a 9P session's fid table holds only bound fids, so a walk

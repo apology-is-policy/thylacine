@@ -67,7 +67,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md"]
 created: 2026-09-18
-updated: 2026-12-10
+updated: 2026-12-14
 ---
 ## Clipboard cancellation progress boundary
 
@@ -1270,7 +1270,8 @@ posture. `devsrv.seat_import_gates` drives every refusal arm of
 `SYS_SEAT_IMPORT`: not the designated service, no `CAP_HW_CREATE`, not a
 connection, the CONFUSED DEPUTY (a share is importable only through its
 owner's connection), a dead peer, ANON, plain DMA, over the service's I-34
-DMA allowance; that an identity refusal consumes nothing; and the import as a
+DMA allowance, and a revoke that wins the race to the commit (EACCES, as for
+no `CAP_HW_CREATE`); that an identity refusal consumes nothing; and the import as a
 pin -- the peer tears its whole side down and the chunk lives exactly as long
 as the service holds the handle. `sys_spawn_with_perms.seat_roles` pins who
 may confer the three seat roles and the ordered first-come bind.

@@ -52,9 +52,11 @@ enum {
     SYS_PUTS        = 1,
     // P4-Ib: hardware-handle creation + IRQ wait. Caller must hold
     // CAP_HW_CREATE (proc->caps). Returns hidx_t handle index (>=0)
-    // on success, -1 on permission denied / resource exhausted / arg
-    // validation failure. Maps to specs/handles.tla HandleAlloc with
-    // k \in HwKObjs precondition.
+    // on success; -T_E_ACCES on permission denied (no CAP_HW_CREATE, a
+    // resource outside a narrowed allowance, a revoke that wins the race to
+    // the commit); -T_E_MFILE on a full handle table; -1 on resource
+    // exhausted / arg validation failure. The DMA creates answer the same.
+    // Maps to specs/handles.tla HandleAlloc with k \in HwKObjs precondition.
     SYS_MMIO_CREATE = 2,    // arg: pa (x0), size (x1), rights (x2)
     SYS_IRQ_CREATE  = 3,    // arg: intid (x0), rights (x1)
     SYS_IRQ_WAIT    = 4,    // arg: handle (x0)
@@ -1636,9 +1638,11 @@ enum {
     //   R|W|MAP (never TRANSFER -- I-5): a device owner always needs read +
     //   write + map, and the handle cannot be passed, so there is no
     //   partial-rights use case. Requires CAP_HW_CREATE (like
-    //   SYS_MMIO_CREATE). Returns -1 on: cap-missing / device-not-found (an
-    //   over-large nth included) / already-claimed / BAR-assign failure /
-    //   malformed cap list / OOM.
+    //   SYS_MMIO_CREATE). Returns -T_E_ACCES on: cap-missing / a function
+    //   outside a narrowed allowance / a revoke at the commit; -T_E_MFILE on a
+    //   full handle table; -1 on: device-not-found (an over-large nth
+    //   included) / already-claimed / BAR-assign failure / malformed cap list /
+    //   OOM.
     SYS_PCI_CLAIM = 76,    // arg: virtio_device_id | nth<<32 (x0)
 
     // SYS_PCI_MAP_BAR(handle, vaddr, bar_index, prot) -> 0 / -1  (pci-1c)
@@ -1955,7 +1959,7 @@ enum {
     //   need not be the foreground group (bg) nor stopped (POSIX SIGCONT).
     SYS_TTY_CONT = 98,     // arg: fd (x0), pgid (x1)
 
-    // SYS_DMA_CREATE_WEAVE(size, rights) -> hidx / -1  (G-2; TAPESTRY.md
+    // SYS_DMA_CREATE_WEAVE(size, rights) -> hidx / < 0  (G-2; TAPESTRY.md
     //   §18.1 + §18.12 R2-F1; the ABI addition user-signed-off 2026-07-19).
     //   Identical contract to SYS_DMA_CREATE -- CAP_HW_CREATE + the I-34
     //   allowance HW_RES_DMA gate + kernel-chosen PA -- with TWO differences:
@@ -2233,7 +2237,7 @@ enum {
     //                narrowed hardware allowance, or OOM)
     SYS_RFORK = 105,
 
-    // SYS_DMA_CREATE_GPU_BO(size, rights) -> hidx / -1  (Warp-2; GPU-DESIGN.md
+    // SYS_DMA_CREATE_GPU_BO(size, rights) -> hidx / < 0  (Warp-2; GPU-DESIGN.md
     //   §6.1; the ABI addition signed off via the Warp-0 scripture commit
     //   e29cd096). Byte-for-byte the SYS_DMA_CREATE_WEAVE contract -- the SAME
     //   CAP_HW_CREATE gate + I-34 allowance HW_RES_DMA CreateBegin/CreateCommit
@@ -2427,7 +2431,9 @@ enum {
     // Kernel-bound trusted display/input endpoint; seat.h fixes the envelope.
     SYS_TRUSTED_SEAT = 121,
     // Trusted seat imports a share-admissible DMA buffer from its accepted
-    // connection peer; no raw PA is accepted. Returns non-transferable DMA fd.
+    // connection peer; no raw PA is accepted. Returns non-transferable DMA fd;
+    // -T_E_ACCES with no CAP_HW_CREATE, over the DMA allowance, or for a revoke
+    // at the commit; -1 on the role, connection, share and kind refusals.
     SYS_SEAT_IMPORT = 122,
     // Open-file nonblocking mode, shared by duplicate handles; fd, boolean.
     SYS_SET_NONBLOCK = 123,
@@ -4577,7 +4583,6 @@ s32 viv_sock_pending_error_for_test(struct Proc *p, u64 fd);
 void viv_sock_pin_hook_for_test(void (*hook)(struct Proc *, u64));
 s64 viv_socket_for_test(struct Proc *p, u64 domain, u64 type, u64 protocol);
 s64 viv_writev_for_test(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt);
-u32 pci_irq_revokes_at_commit_for_test(u32 n);
 s64 sys_fstat_for_proc(struct Proc *p, u64 hraw, struct t_stat *out_k);
 s64 sys_fsync_for_proc(struct Proc *p, hidx_t h, u64 datasync_raw);
 s64 sys_getppid_for_test(struct Proc *p);

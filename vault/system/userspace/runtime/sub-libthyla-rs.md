@@ -51,8 +51,17 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-10
+updated: 2026-12-14
 ---
+## PermissionDenied from a hardware create (2026-12-14, operator vote M83)
+
+`Mmio::new`, `Irq::new` and `Dma::new` answer a refused authority -- no
+`CAP_HW_CREATE`, outside the driver's allowance, a revoke at the commit -- as
+`Error::PermissionDenied`: the kernel answers -13 there now, and `hw_error`
+maps every value but the flat -1 through `from_syscall_return`. The flat -1 of
+the other rejections stays `InvalidArgument`. `PciDev::claim_nth` maps any
+failure to `PciError::Claim`, as before.
+
 ## TooManyFilesInSystem (FT-2, 2026-11-30)
 
 `Error::TooManyFilesInSystem` maps errno 23 (`T_E_NFILE`, `ENFILE`) both ways and displays
