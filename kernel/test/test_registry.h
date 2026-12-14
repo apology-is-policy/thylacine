@@ -87,6 +87,7 @@ void test_sched_idle_park_steals_before_parking(void);
 void test_sched_capacity_normalize_synthetic_dtb(void);
 void test_sched_place_by_capacity_synthetic_dtb(void);
 void test_sched_select_target_cpu_homogeneous_is_prev(void);
+void test_sched_test_phase_placement_stays_home(void);
 void test_sched_ready_on_cross_cpu_enqueue(void);
 void test_sched_run_tree_match_is_exact(void);
 void test_sched_ender_lets_a_stranded_spinner_go(void);

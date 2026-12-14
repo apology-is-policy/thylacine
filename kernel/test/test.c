@@ -1039,6 +1039,8 @@ struct test_case g_tests[] = {
                                        test_sched_place_by_capacity_synthetic_dtb, false, NULL },
     { "scheduler.select_target_cpu_homogeneous_is_prev",
                                        test_sched_select_target_cpu_homogeneous_is_prev, false, NULL },
+    { "scheduler.test_phase_placement_stays_home",
+                                       test_sched_test_phase_placement_stays_home, false, NULL },
     { "scheduler.pinned_wake_goes_home", test_scheduler_pinned_wake_goes_home, false, NULL },
     { "scheduler.pinned_sleeper_on_a_peer_wakes", test_scheduler_pinned_sleeper_on_a_peer_wakes, false, NULL },
     { "scheduler.seat_client_takes_interactive",

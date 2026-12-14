@@ -162,6 +162,18 @@ When the waker is itself idle it keeps the thread (no needless
 migration); when no peer is idle it keeps it local (the saturated regime,
 where the busy-side kick rebalances instead).
 
+**The test phase places nothing elsewhere.** With `g_sched_notify_enabled`
+off, `select_target_cpu` returns `prev_cpu` before the capacity placement as
+well as before the idle preference (operator vote 2026-12-14, M85), so on a
+heterogeneous topology the suite stays UP-like for placement too. A thread
+placed on another CPU there would get no IPI (`ready_on` sends one only with
+the gate on), and a secondary arms no tick in the test phase, so it would run
+only when some CPU's `sched()` stole it. `scheduler.test_phase_placement_stays_home`
+fakes a big.LITTLE topology through the KERNEL_TESTS-only
+`sched_capacity_override_for_test` and puts the DTB's back with
+`sched_capacity_init` before any assertion can return. Production, gate on,
+is unchanged.
+
 **The idle park** (`sched_idle_park`, shared by cpu0's `bootcpu_idle_main`
 and each secondary's `per_cpu_main` tail) is one IRQ-masked region:
 

@@ -538,7 +538,11 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   false on QEMU virt and RPi, so `select_target_cpu` returns `prev_cpu`
   and the whole capacity path short-circuits before reading a capacity.
   Its findings were therefore reachable only by reasoning, never by the
-  runtime matrix.
+  runtime matrix. On a heterogeneous target the in-kernel suite would not
+  reach it either: with notifications off, `select_target_cpu` returns
+  `prev_cpu` before the capacity path (2026-12-14, vote M85), and
+  `scheduler.test_phase_placement_stays_home` pins that on a faked
+  big.LITTLE topology.
 - **`sched_dump_runnable` prints at most 16 threads per CPU.** It copies
   each CPU's trees under that CPU's lock and prints after the unlock (the
   UART never runs under a run-queue lock), so a longer queue ends in a

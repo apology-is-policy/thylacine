@@ -438,6 +438,18 @@ void sched_capacity_init(void) {
     __atomic_store_n(&g_sched_hetero, hetero, __ATOMIC_RELEASE);
 }
 
+#ifdef KERNEL_TESTS
+// Stamps caps[0..n) over the DTB's capacities and declares the topology
+// heterogeneous; sched_capacity_init() puts the DTB's back. The stamps are
+// written before the RELEASE, as sched_capacity_init writes them.
+void sched_capacity_override_for_test(const u32 *caps, unsigned n) {
+    if (n > DTB_MAX_CPUS) n = DTB_MAX_CPUS;
+    for (unsigned i = 0; i < DTB_MAX_CPUS; i++)
+        g_cpu_sched[i].capacity = (i < n) ? caps[i] : SCHED_CAPACITY_SCALE;
+    __atomic_store_n(&g_sched_hetero, true, __ATOMIC_RELEASE);
+}
+#endif
+
 // HMP foundation (#864): per-task util accounting. Accrue while RUNNING (the
 // task is consuming CPU), decay while blocked. A simple EWMA stepping
 // 1/2^SCHED_UTIL_SHIFT of the gap each call; the tuned PELT series is deferred
@@ -532,11 +544,17 @@ unsigned select_target_cpu(struct Thread *t, unsigned prev_cpu) {
     // regression). Gated on g_sched_notify_enabled so the in-kernel test phase
     // stays UP-like (no cross-CPU placement; the ready_on cross-CPU enqueue test
     // relies on the placed thread sitting still until removed). Composes with
-    // HMP: on a hetero topology the capacity placement below still applies when
-    // no peer is idle.
+    // HMP: on a hetero topology the capacity placement below applies when no
+    // peer is idle.
     if (g_sched_notify_enabled) {
         unsigned idle = select_idle_target(prev_cpu);
         if (idle != prev_cpu && thread_may_run_on(t, idle)) return idle;
+    } else {
+        // The test phase stays UP-like for the capacity placement too: an
+        // unpinned thread placed on another CPU gets no IPI there (ready_on
+        // sends one only with the gate on), and a parked secondary has no
+        // tick, so it would run only when cpu0's idle tick stole it.
+        return prev_cpu;
     }
     // Uniform topology (v1.0 QEMU virt / RPi): identity placement -- keep the
     // waking CPU. Byte-identical to the pre-#864 ready() behavior. #866 F3:
@@ -790,6 +808,12 @@ static struct Thread *pick_next(struct CpuSched *cs) {
 void sched_set_notify_enabled(bool enabled) {
     g_sched_notify_enabled = enabled;
 }
+
+#ifdef KERNEL_TESTS
+bool sched_notify_enabled_for_test(void) {
+    return g_sched_notify_enabled;
+}
+#endif
 
 // P3-G: pick an idle peer CPU (one currently halted in WFI, identified by
 // cs->idle_in_wfi) and send it IPI_RESCHED to wake it. Returns true if an

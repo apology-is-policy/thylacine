@@ -862,6 +862,45 @@ void test_sched_select_target_cpu_homogeneous_is_prev(void) {
     thread_free(t);
 }
 
+// scheduler.test_phase_placement_stays_home
+//   With the notify gate off (the in-kernel test phase), a heavy unpinned
+//   thread woken on a LITTLE CPU of a big.LITTLE topology stays on the waking
+//   CPU: a placement on another CPU would get no IPI, and a parked secondary
+//   has no tick. The topology is faked through the capacity override and the
+//   DTB's put back before any assertion can return.
+void test_sched_test_phase_placement_stays_home(void) {
+    TEST_EXPECT_EQ(sched_notify_enabled_for_test(), false,
+        "the test phase runs with the notify gate off");
+    unsigned n = smp_cpu_count();
+    if (n > DTB_MAX_CPUS) n = DTB_MAX_CPUS;
+    TEST_ASSERT(n >= 2, "the placement needs a second CPU to move to");
+
+    // cpu0 LITTLE, every other CPU big.
+    u32 caps[DTB_MAX_CPUS];
+    for (unsigned i = 0; i < n; i++)
+        caps[i] = i == 0 ? SCHED_CAPACITY_SCALE / 2u : SCHED_CAPACITY_SCALE;
+
+    struct Thread *t = test_kthread_create(sched_test_thread_a);
+    TEST_ASSERT(t != NULL, "thread_create failed");
+    t->util = 1000;
+
+    // The control, one variable away: the capacity policy itself moves this
+    // thread off cpu0, so the faked topology is one that would place it.
+    unsigned policy = sched_place_by_capacity(t->util, 0, caps, n, true);
+
+    sched_capacity_override_for_test(caps, n);
+    bool hetero = sched_topology_hetero();
+    unsigned placed = select_target_cpu(t, 0);
+    sched_capacity_init();
+    bool restored = !sched_topology_hetero();
+    thread_free(t);
+
+    TEST_ASSERT(policy != 0u, "the capacity policy moves a heavy thread off the LITTLE cpu0");
+    TEST_EXPECT_EQ(hetero, true, "the override declares the topology heterogeneous");
+    TEST_EXPECT_EQ(placed, 0u, "with the notify gate off the thread stays on the waking CPU");
+    TEST_EXPECT_EQ(restored, true, "the DTB's uniform topology is back");
+}
+
 // scheduler.pinned_wake_goes_home
 //
 // The boot thread sleeps and a thread on a peer wakes it. It resumes where it lives.
