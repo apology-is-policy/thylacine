@@ -23,6 +23,42 @@ needed the operator.
 
 ---
 
+## 2026-12-14 (corona, 11:05Z-14:47Z): settling the last survivor broke an argument and found S29-88
+
+The one open survivor of kc41, r38s:s9, drops in_branch()'s start clip (`lo = max(lo, a)`). It is an identity:
+bindings() hands in_branch() a binding whose lo is scope()'s `off`, the declaration's own place, in all three kinds
+scope() returns, and a branch holding that place cannot start after it. wit33/patch25t removes the clip (f38b differs
+from f38a in exactly that line and its docstring). Its remaining arms (muts_r38t) needed rows, and the first row I built,
+`(cnt_t) * (p - q)`, could not tell the two readings apart -- `*(p - q)` dereferences no pointer either way -- and its
+typedef control was not valid C. The rows that work go through the strict set's other reader, file_binding()
+(object_group()'s header guard): a block's typedef hiding a header's variable, with a conditional after it (s33/k35/kx40a
+IB5) or before it (IB6), and the control without the typedef (IB7, red). Each mutant turns exactly its row into a false
+red.
+
+Wrong turn worth keeping: two hours earlier I had argued r35:h10 equivalent because "the strict set is may_cast()'s
+alone" (the 09:16Z entry above repeats it). It is not -- file_binding() reads it too, and the round 26 brief carried the
+same false premise. Re-deriving h10 through file_binding() found S29-88 (OPEN-BUGS 11:15:19Z, older: fin30, fin36 and the
+candidate alike): for the `&` readers a typedef's binding held in every configuration, and a type pushes that reading to
+a cast, so `u32 cnt_t = 1; #ifdef NEVER typedef u32 cnt_t; #endif (cnt_t) & *g` read nothing (kx40b NB1, NB2: GAP,
+clang sees). The rule each set needs depends on which way each kind pushes its reader: for `&` an object reads the and
+(red), so an object holds in every configuration and a typedef only in its own branch (wit33/patch25u); for may_cast()
+both kinds stay clipped -- an object outside its branch would clear a cast (S29-87), and a 'type' binding is always a
+typedef in the file's own text, which cast_group() reads before may_cast() asks (kx40b NB3, kx40d NB5/NB6, red on f38d
+and fin36). With 25u the `&` set holds exactly the strict set's typedefs plus every object, so h10's extra binding,
+through file_binding(), lands on the same answer as the header path: re-argued, and mut_h10 classifies every binding shape
+as f38d does. One consequence measured, by design: kx40e NL1 (a typedef compiled under #ifndef in an inner block, an
+outer variable of its name) is red on f38d -- with NEVER defined the typedef is gone and *g is read; clang compiles only
+the other configuration.
+
+f38d e28eb76b (wit33/build43.sh: 25t, 25u, gen33 + gen34 6 rows, doc35). rg39 (fin36 vs f38a) stopped at 11:18:51Z, 16
+minutes in: its candidate was superseded, and rg40 (fin36 vs f38d) covers 25r-25u at once. chain40 (11:18:56Z-14:43:34Z):
+self-test 2252; the 6 new rows match clang; kc42 24 run, all killed by their case alone but the null control, r38s:h4s
+(round 24's argued h4 on 25s's line) and r35:h10; rg40 over 3371 shapes, 10 divergences, every one fin36 clean -> f38d
+red and a read clang sees (S29-86 to S29-88's shapes): no mask opened. f38d promoted to fin37 and committed as the
+round 25 close on corona/mmio-forms-leg, fb916eedd (bundled, verified). The round 26 reviewer (Opus 5.5 xhigh,
+W/mfl-audit-r26-prompt.txt) started at once; its brief carries h10's corrected argument and asks for 25u's per-kind
+rule to be re-derived for every reader.
+
 ## 2026-12-14 (corona, 09:16Z-11:04Z): the battery's fifteen new survivors, and four older gaps found probing them
 
 run36's battery on fin36 (s33/disc36.out) left 15 survivors its predecessors had killed (OPEN-BUGS S29-83). For each I
