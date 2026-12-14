@@ -23,6 +23,42 @@ needed the operator.
 
 ---
 
+## 2026-12-14 (corona, 16:26Z-18:10Z): drafting the round 27 brief found three more, one my own
+
+I drafted the round 27 reviewer's brief (W/mfl-audit-r27-prompt.txt) before the chain could run, and probed each item I
+wrote for the reviewer instead of only listing it. Three were real; each went into OPEN-BUGS before its fix.
+
+S29-101 is a mask my own patch26b opened. operand_macro() applied its position rule ("a definition after the use is not
+in force") whenever `len(code) == CUR_FILE['len']`, treating any text as long as the file as the file. The texts it
+reads are not all the file's: in per_file(), postfix_ends() hands a header macro's call argument to body_postfix() and
+on to prefix_op(). A unit with that argument padded to exactly the file's length (s33/k35/kx44a QL1) reads clean on
+f39g; one byte longer (QL1c) reads red. My first attempt went through a whole body and could not reach prefix_op() at
+all (whole=True returns first), which also showed `#define Z(b) 0 + b` with `Z(regs)[1]` to be a listed, pinned gap
+that leg F covers. The fix (26k) asks whether the text IS the file with some characters blanked. A probe over every unit
+showed operand_macro() only ever meets views of the file (18-54 characters blanked) and other-length texts -- never the
+file object itself, so the identity fast path I first wrote was dead and is gone.
+
+S29-102 came from brief item 2 (guards()). guards() took `#if !defined(H_H) && !defined(CFG)` by its prefix as an
+include guard, and a true guard shape whose name the file defines first is no configuration either (QG6, QG6b,
+QG6c). Following why that mattered led further: the `*` reader asked header_object(), which answers for a variable in
+ANY header -- including one the file never includes (QH1, QH2). All five read red on fin34 and fin30 and clean on fin37:
+round 25's 25q opened them for `*`, and my 26d only clipped branches. The fix (26l) is the per-operator rule taken
+seriously: before `*` no header's variable clears, as the file may not include the header or compile the declaration.
+guards() then had no reader and is removed. The price is a listed false red (QG1, QG2: a guarded header's variable
+named like a type before `* (p - q)`); the real tree will say whether it costs anything there.
+
+S29-103 (older; fin34 the same) came from item 6: typedef_names() counted an attribute group's inner words and took
+one group only, so `typedef __attribute__((unused)) u32 (T);`, `typedef u32 __attribute__((unused)) (T);` and
+`typedef u32 ((T));` named no type. The first fix still failed the second form -- the lazy prefix stopped inside the
+attribute and read `((unused))` as the declarator -- caught by a direct probe of typedef_names() on 14 forms.
+
+One mutant from the old preview, r39:c3, I could not kill with valid C (kx44e): the caller's binding reaches a use with
+other dims than the doubtful declaration's only where the declarator would not compile, or where the direct reading
+already reports at the same use (QF6: two reports against one, both red). To be argued if kc43 confirms the survival.
+
+fin37's real-tree run (run37) ended clean: tree8 errs 0, legdiff 0 lines, sweep39 = sweep38. Candidate f39i = 7925756713bd
+(patch26a-m, gen35's 97 rows, doc36 and doc37). chain41 on f39i started 18:08:39Z. Nothing committed on ow.
+
 ## 2026-12-14 (corona, 15:48Z-16:23Z): round 26's fixes -- each reading asks the sets its own operator errs red in
 
 Round 26's reviewer (W/mfl-audit-r26.txt) found the close dirty: seven masks it opened, one older miss, four refuted
