@@ -9,7 +9,7 @@ guarded-by: [inv-i9, inv-i8]
 validated-by: [spec-scheduler, spec-tsleep, spec-death-wake, gate-smp]
 locks: [lock-wait, lock-timerwait, lock-rendez]
 created: 2026-08-01
-updated: 2026-11-09
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -416,3 +416,12 @@ file carries more than one layer. The check was hunk-context against the
 function set this dossier owns (`sleep`, `tsleep`, `wakeup`,
 `wake_rendez_waiter`, `timerwait_*`); none was touched. The dispatch-side
 changes are on [[sub-kernel-sched]] ([[chg-2026-08-16-sched-addrspace-install]]).
+
+**2026-12-14, the rendez suite's kernel thread.** The basic handoff's consumer is
+pinned, since its test counts it on this CPU's run tree and a peer's idle would
+steal it unpinned, and it parks if run again instead of falling into the
+trampoline's halt. The suite's ender (`rendez_test_end_kthreads`, called by the
+kernel suite's runner, [[sub-substrate-kernel-suite]]) sets the handoff's
+condition and wakes its Rendez, so a consumer a failed test left asleep runs to
+that park (`rendez.ender_wakes_a_stranded_consumer`). No function this dossier
+owns changed.

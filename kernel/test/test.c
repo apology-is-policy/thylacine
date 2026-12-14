@@ -312,41 +312,40 @@ const char *test_kthread_sweep(const char **why, const char **swept) {
     return live;
 }
 
-// A thread a wake queued on a peer, dispatched before, is kicked there: a peer
-// in this phase has no tick, and nothing else wakes it. A thread queued and never
-// dispatched first comes off every run tree, as the sweep would take it, so no
-// kick runs it: a test may hold one that must never run. Every removal precedes
-// every kick.
-u32 test_kthreads_kick(void) {
-    unsigned self = smp_cpu_idx_self(), ncpu = smp_cpu_count();
-    u32 kick = 0;
+// Every listed thread queued and never dispatched comes off its run tree, as the
+// sweep would take it, before any ender runs: a test may hold one that must never
+// run, on a CPU an ender lets go. A thread an ender wakes needs nothing more to
+// run: wakeup places a pinned thread on its own CPU with an IPI (ready_on), and,
+// on a uniform topology, an unpinned one on the waking CPU.
+static u32 test_kthreads_take_unrun(void) {
+    u32 off = 0;
     irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
     for (u32 i = 0; i < g_nkthreads; i++) {
         struct Thread *t = g_kthreads[i].t;
-        if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != THREAD_RUNNABLE) continue;
-        if (__atomic_load_n(&t->nsched, __ATOMIC_RELAXED) == 0) {
+        if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_RUNNABLE &&
+            __atomic_load_n(&t->nsched, __ATOMIC_RELAXED) == 0) {
             sched_remove_if_runnable(t);
-            continue;
+            off++;
         }
-        for (unsigned c = 0; c < ncpu; c++)
-            if (c != self && sched_in_cpu_tree(c, t)) kick |= 1u << c;
     }
     spin_unlock_irqrestore(&g_kthreads_lock, s);
-    for (unsigned c = 0; c < ncpu; c++)
-        if (kick & (1u << c)) (void)gic_send_ipi(c, IPI_RESCHED);
-    return kick;
+    return off;
 }
 
 // Each suite's ender lets go the waits its kernel threads park in.
 static void (*const g_kthread_enders[])(void) = {
     sched_test_end_kthreads,
     timerbase_test_end_kthreads,
+    timerwait_test_end_kthreads,
+    smp_test_end_kthreads,
+    rendez_test_end_kthreads,
 };
 
 u32 test_kthreads_end(void) {
+    u32 off = test_kthreads_take_unrun();
     for (u32 i = 0; i < sizeof g_kthread_enders / sizeof g_kthread_enders[0]; i++)
         g_kthread_enders[i]();
-    return test_kthreads_kick();
+    return off;
 }
 
 // Every slot ever started, for the runner's sweep. Static storage (test.h).
@@ -747,11 +746,13 @@ static void test_harness_kthread_sweep_waits_out_an_exits_last_store(void) {
 
 // A readied thread no CPU has picked: the sweep takes it off its run tree, so it
 // can never run, and lets it go. IRQs stay masked from its placement to its
-// removal, so this CPU, whose tree holds it, cannot dispatch it.
+// removal, so this CPU, whose tree holds it, cannot dispatch it, and it is pinned,
+// so no peer's idle steals it.
 static void test_harness_kthread_sweep_takes_a_queued_thread_off_its_tree(void) {
     u32 before = test_kthreads_listed();
     struct Thread *t = test_kthread_create(hk_never_runs);
     TEST_ASSERT(t != NULL, "premise: the thread was made");
+    t->cpu_pinned = true;
     irq_state_t s = spin_lock_irqsave(NULL);
     unsigned self = smp_cpu_idx_self();
     ready_on(self, t);
@@ -1041,10 +1042,12 @@ struct test_case g_tests[] = {
     { "scheduler.ready_on_cross_cpu_enqueue",
                                        test_sched_ready_on_cross_cpu_enqueue, false, NULL },
     { "scheduler.run_tree_match_is_exact", test_sched_run_tree_match_is_exact, false, NULL },
+    { "scheduler.a_waking_peer_steals_only_an_unpinned_thread",
+                                       test_sched_a_waking_peer_steals_only_an_unpinned_thread, false, NULL },
     { "scheduler.ender_lets_a_stranded_spinner_go",
                                        test_sched_ender_lets_a_stranded_spinner_go, false, NULL },
-    { "scheduler.ender_kicks_a_woken_thread_never_an_unrun_one",
-                                       test_sched_ender_kicks_a_woken_thread_never_an_unrun_one, false, NULL },
+    { "scheduler.end_takes_an_unrun_thread_off_before_its_enders",
+                                       test_sched_end_takes_an_unrun_thread_off_before_its_enders, false, NULL },
     { "scheduler.a_yielder_run_again_parks",
                                        test_sched_a_yielder_run_again_parks, false, NULL },
     { "scheduler.cpu_surplus_for_kick",
@@ -1067,6 +1070,8 @@ struct test_case g_tests[] = {
                                        test_rendez_sleep_immediate_cond_true,
                                                                            false, NULL },
     { "rendez.basic_handoff",          test_rendez_basic_handoff,          false, NULL },
+    { "rendez.ender_wakes_a_stranded_consumer",
+                                       test_rendez_ender_wakes_a_stranded_consumer, false, NULL },
     { "rendez.death_interrupts_sleep", test_rendez_death_interrupts_sleep, false, NULL },
     { "rendez.wakeup_no_waiter",       test_rendez_wakeup_no_waiter,       false, NULL },
     { "rendez.intr_terminate_interrupts_sleep",
@@ -1150,6 +1155,8 @@ struct test_case g_tests[] = {
     { "timerwait.earliest_deadline",
                                        test_timerwait_earliest_deadline,
                                                                            false, NULL },
+    { "timerwait.ender_wakes_a_stranded_consumer",
+                                       test_timerwait_ender_wakes_a_stranded_consumer, false, NULL },
     { "timerbase.sorted_and_fifo",     test_timerbase_sorted_and_fifo,     false, NULL },
     { "timerbase.wake_takes_no_timer_lock",
                                        test_timerbase_wake_takes_no_timer_lock,
@@ -1169,6 +1176,8 @@ struct test_case g_tests[] = {
     { "smp.per_cpu_idle_smoke",        test_smp_per_cpu_idle_smoke,        false, NULL },
     { "smp.ipi_resched_smoke",         test_smp_ipi_resched_smoke,         false, NULL },
     { "smp.work_stealing_smoke",       test_smp_work_stealing_smoke,       false, NULL },
+    { "smp.ender_lets_a_stranded_worker_go",
+                                       test_smp_ender_lets_a_stranded_worker_go, false, NULL },
     { "smp.secondary_stack_guard_layout",
                                        test_smp_secondary_stack_guard_layout,
                                                                            false, NULL },

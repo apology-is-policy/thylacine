@@ -55,6 +55,17 @@ static void sched_test_thread_b(void) {
     test_kthread_park_terminal(&g_sched_yielder_exited);
 }
 
+static void kstack_probe_entry(void);
+
+// A thread of this suite stays on the CPU that queues it. Masking IRQs keeps that
+// CPU from dispatching it early; only the pin keeps a peer's idle, which steals at
+// its next sched() after any wake, from taking it.
+static struct Thread *sched_test_kthread(void (*entry)(void)) {
+    struct Thread *t = test_kthread_create(entry);
+    if (t) t->cpu_pinned = true;
+    return t;
+}
+
 void test_sched_dispatch_smoke(void) {
     g_test_sched_state[0] = 0;
     g_test_sched_state[1] = 0;
@@ -65,8 +76,8 @@ void test_sched_dispatch_smoke(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *ta = test_kthread_create(sched_test_thread_a);
-    struct Thread *tb = test_kthread_create(sched_test_thread_b);
+    struct Thread *ta = sched_test_kthread(sched_test_thread_a);
+    struct Thread *tb = sched_test_kthread(sched_test_thread_b);
     TEST_ASSERT(ta != NULL, "thread_create(ta) failed");
     TEST_ASSERT(tb != NULL, "thread_create(tb) failed");
 
@@ -162,8 +173,8 @@ void test_sched_preemption_smoke(void) {
     g_preempt_test_exited[0]  = false;
     g_preempt_test_exited[1]  = false;
 
-    struct Thread *ta = test_kthread_create(preempt_test_thread_a);
-    struct Thread *tb = test_kthread_create(preempt_test_thread_b);
+    struct Thread *ta = sched_test_kthread(preempt_test_thread_a);
+    struct Thread *tb = sched_test_kthread(preempt_test_thread_b);
     TEST_ASSERT(ta != NULL, "thread_create(ta) failed");
     TEST_ASSERT(tb != NULL, "thread_create(tb) failed");
 
@@ -222,7 +233,7 @@ void test_sched_runnable_count(void) {
     TEST_EXPECT_EQ(sched_runnable_count_band(SCHED_BAND_NORMAL), 0u,
         "NORMAL band must be empty at entry");
 
-    struct Thread *t = test_kthread_create(sched_test_thread_a);
+    struct Thread *t = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(t != NULL, "thread_create failed");
 
     ready(t);
@@ -244,7 +255,7 @@ void test_sched_runnable_count(void) {
 // tree, compared under the lock, with a thread queued and after it leaves.
 void test_sched_run_counts_match_trees(void) {
     bool entry = sched_run_counts_match_trees_for_test();
-    struct Thread *t = test_kthread_create(sched_test_thread_a);
+    struct Thread *t = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(t != NULL, "thread_create failed");
     ready(t);
     bool queued = sched_run_counts_match_trees_for_test();
@@ -279,7 +290,7 @@ void test_sched_runnable_count_excludes_idle(void) {
     // captured baseline rather than absolute counts.
     unsigned base_idle = sched_runnable_count_band(SCHED_BAND_IDLE);
 
-    struct Thread *idle_band = test_kthread_create(sched_test_thread_a);
+    struct Thread *idle_band = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(idle_band != NULL, "thread_create failed");
     idle_band->band = SCHED_BAND_IDLE;          // mimic a per-CPU idle thread
     ready(idle_band);
@@ -291,7 +302,7 @@ void test_sched_runnable_count_excludes_idle(void) {
         "the band-IDLE thread IS present in the IDLE band (baseline + 1)");
 
     // A real WORK thread alongside it IS counted (no masking of real strands).
-    struct Thread *work = test_kthread_create(sched_test_thread_b);
+    struct Thread *work = sched_test_kthread(sched_test_thread_b);
     TEST_ASSERT(work != NULL, "thread_create(work) failed");   // default band NORMAL
     ready(work);
     TEST_EXPECT_EQ(sched_runnable_count(), 1u,
@@ -1085,10 +1096,22 @@ static bool ph_release(struct Thread *h) {
     return h && test_kthread_join_free(h, &g_ph_exited);
 }
 
+// A thread a test names here: the ender records whether it is still on a run tree
+// when the ender runs, which the runner's end must have taken it off first.
+static struct Thread *volatile g_end_probe;
+static volatile bool g_end_probe_queued;
+
 // The runner's ender for this suite (test_kthreads_end): every wait a thread here
 // parks in is let go, so one a test that failed left waiting runs to its exit. A
 // Rendez no test has set up is zeroed, which is its initial state.
 void sched_test_end_kthreads(void) {
+    struct Thread *probe = g_end_probe;
+    if (probe) {
+        bool queued = false;
+        for (unsigned c = 0; c < smp_cpu_count(); c++)
+            queued = queued || sched_in_cpu_tree(c, probe);
+        g_end_probe_queued = queued;
+    }
     g_preempt_test_running = false;
     __atomic_store_n(&g_np_go, 1u, __ATOMIC_RELEASE);
     g_pw_asleep = true;
@@ -1107,7 +1130,7 @@ void test_sched_ender_lets_a_stranded_spinner_go(void) {
     g_preempt_test_running = true;
     g_preempt_test_counter[0] = 0;
     __atomic_store_n(&g_preempt_test_exited[0], false, __ATOMIC_RELAXED);
-    struct Thread *t = test_kthread_create(preempt_test_thread_a);
+    struct Thread *t = sched_test_kthread(preempt_test_thread_a);
     if (!t) g_preempt_test_running = false;
     TEST_ASSERT(t != NULL, "thread_create failed");
     if (smp) {
@@ -1128,11 +1151,12 @@ void test_sched_ender_lets_a_stranded_spinner_go(void) {
     TEST_ASSERT(freed, "control: the spinner exited and was freed");
 }
 
-// scheduler.ender_kicks_a_woken_thread_never_an_unrun_one
-//   The runner's kick, on a peer held so it dispatches nothing: a thread woken
-//   there that ran before names the peer to kick, and a thread queued there that
-//   never ran comes off its tree first, so the kick cannot run it. Both are pinned
-//   there, so neither can move.
+// scheduler.end_takes_an_unrun_thread_off_before_its_enders
+//   The runner's end, on a peer held so it dispatches nothing until the suite's
+//   ender lets it go: a thread queued there that never ran is off its tree before
+//   the ender runs, and the ender then lets the holder go and wakes the sleeper
+//   pinned there, which runs to its exit with no other help. All three are pinned,
+//   so none can move.
 static volatile bool g_ku_ran, g_ku_exited;
 
 static void ku_never_runs(void) {
@@ -1140,7 +1164,7 @@ static void ku_never_runs(void) {
     test_kthread_park_terminal(&g_ku_exited);
 }
 
-void test_sched_ender_kicks_a_woken_thread_never_an_unrun_one(void) {
+void test_sched_end_takes_an_unrun_thread_off_before_its_enders(void) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
     unsigned peer = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
@@ -1162,22 +1186,28 @@ void test_sched_ender_kicks_a_woken_thread_never_an_unrun_one(void) {
 
     struct Thread *h = ph_hold(peer);
     bool held = __atomic_load_n(&g_ph_held, __ATOMIC_ACQUIRE);
-    bool woke_queued = false, u_queued = false, u_off = false;
-    u32 kicked = 0;
+    bool u_queued = false, u_kept = true, ended = false;
+    u32 off = 0;
     if (asleep && held) {
         ready_on(peer, u);
-        g_pp_go = true;
-        (void)wakeup(&g_pp_rendez);
-        woke_queued = sched_in_cpu_tree(peer, s);
         u_queued = sched_in_cpu_tree(peer, u);
-        kicked = test_kthreads_kick();
-        u_off = !sched_in_cpu_tree(peer, u);
+        g_end_probe_queued = true;
+        g_end_probe = u;
+        off = test_kthreads_end();
+        g_end_probe = NULL;
+        u_kept = g_end_probe_queued;
+        ended = true;
     }
+    // Nothing here lets the holder go or wakes the sleeper before these reads.
+    if (ended)
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_ph_exited, __ATOMIC_ACQUIRE) &&
+                              s->state == THREAD_EXITING);
+    bool h_let_go = ended && __atomic_load_n(&g_ph_exited, __ATOMIC_ACQUIRE);
+    bool s_ran = ended && s->state == THREAD_EXITING;
     bool released = ph_release(h);
     if (!g_pp_go) {
         g_pp_go = true;
         (void)wakeup(&g_pp_rendez);
-        (void)gic_send_ipi(peer, IPI_RESCHED);
     }
     TEST_YIELD_UNTIL_SOFT(s->state == THREAD_EXITING);
     bool s_gone = s->state == THREAD_EXITING;
@@ -1194,10 +1224,11 @@ void test_sched_ender_kicks_a_woken_thread_never_an_unrun_one(void) {
 
     TEST_ASSERT(asleep, "premise: the thread to wake slept on the peer");
     TEST_ASSERT(held, "premise: the peer was held");
-    TEST_ASSERT(woke_queued, "premise: the wake queued it on the held peer");
     TEST_ASSERT(u_queued, "premise: the thread that never ran was queued on the held peer");
-    TEST_ASSERT(kicked & (1u << peer), "the kick names the peer a thread that ran before was woken on");
-    TEST_ASSERT(u_off, "a thread that never ran comes off its tree before any kick");
+    TEST_ASSERT(!u_kept, "the end took the thread that never ran off its tree before the ender ran");
+    TEST_EXPECT_EQ(off, 1u, "and it took that one alone");
+    TEST_ASSERT(h_let_go, "the ender let the held peer go");
+    TEST_ASSERT(s_ran, "the ender woke the sleeper on the peer, which ran to its exit");
     TEST_ASSERT(!ran, "the thread that never ran never ran");
     TEST_ASSERT(u_freed, "control: the thread that never ran was freed");
     TEST_ASSERT(released, "control: the holder exited and was freed");
@@ -1205,37 +1236,50 @@ void test_sched_ender_kicks_a_woken_thread_never_an_unrun_one(void) {
 }
 
 // scheduler.a_yielder_run_again_parks
-//   A yielder its test let go, run again, parks, so the sweep finds it exited
-//   rather than running in the trampoline's halt. Queued here with IRQs masked,
-//   so the yield runs it here (yield_dispatches_queued_work's shape).
+//   Each of this suite's yielders, its test let go and run again, parks, so the
+//   sweep finds it exited rather than running in the trampoline's halt. Queued
+//   here with IRQs masked, and pinned, so the yield runs it here and nothing else
+//   can (yield_dispatches_queued_work's shape).
 void test_sched_a_yielder_run_again_parks(void) {
-    g_test_sched_state[0] = 0;
-    __atomic_store_n(&g_sched_yielder_exited, false, __ATOMIC_RELAXED);
-    struct Thread *t = test_kthread_create(sched_test_thread_a);
-    TEST_ASSERT(t != NULL, "thread_create failed");
-    irq_state_t s = spin_lock_irqsave(NULL);
-    ready_on(smp_cpu_idx_self(), t);
-    bool dispatched = sched_yield_hint();
-    spin_unlock_irqrestore(NULL, s);
-    u32 ran = g_test_sched_state[0];
-    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_sched_yielder_exited, __ATOMIC_ACQUIRE));
-    // One that did not park may still run: the sweep is left with it.
-    bool parked = __atomic_load_n(&g_sched_yielder_exited, __ATOMIC_ACQUIRE);
-    bool freed = parked && test_kthread_join_free(t, &g_sched_yielder_exited);
-    TEST_ASSERT(dispatched && ran == 1u, "premise: it ran once and yielded");
-    TEST_ASSERT(parked, "a yielder run again parks");
-    TEST_ASSERT(freed, "control: it was freed");
+    static void (*const entry[])(void) = {
+        sched_test_thread_a, sched_test_thread_b, kstack_probe_entry,
+    };
+    static const char *const parks[] = {
+        "a yielder run again parks",
+        "the second yielder run again parks",
+        "the stack probe run again parks",
+    };
+    for (unsigned i = 0; i < sizeof entry / sizeof entry[0]; i++) {
+        g_test_sched_state[0] = 0;
+        g_test_sched_state[1] = 0;
+        __atomic_store_n(&g_sched_yielder_exited, false, __ATOMIC_RELAXED);
+        struct Thread *t = sched_test_kthread(entry[i]);
+        TEST_ASSERT(t != NULL, "thread_create failed");
+        irq_state_t s = spin_lock_irqsave(NULL);
+        ready_on(smp_cpu_idx_self(), t);
+        bool dispatched = sched_yield_hint();
+        spin_unlock_irqrestore(NULL, s);
+        u64 ran = __atomic_load_n(&t->nsched, __ATOMIC_RELAXED);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_sched_yielder_exited, __ATOMIC_ACQUIRE));
+        // One that did not park may still run: the sweep is left with it.
+        bool parked = __atomic_load_n(&g_sched_yielder_exited, __ATOMIC_ACQUIRE);
+        bool freed = parked && test_kthread_join_free(t, &g_sched_yielder_exited);
+        TEST_ASSERT(dispatched && ran == 1u, "premise: it ran once and yielded");
+        TEST_ASSERT(parked, parks[i]);
+        TEST_ASSERT(freed, "control: it was freed");
+    }
 }
 
 // scheduler.ready_on_cross_cpu_enqueue
 //   The enqueue MECHANISM (ready_on) places a thread on an EXPLICIT target
 //   CPU's run tree -- the load-bearing capability the placement policy + a
-//   future misfit-push both consume. The target is held (ph_hold), so the
-//   placed thread sits still (deterministic) until removed. At -smp 1 the
+//   future misfit-push both consume. The target is held (ph_hold) and the thread
+//   pinned, so it sits still (deterministic) until removed: no other CPU's idle
+//   steals it. At -smp 1 the
 //   self-target path is exercised instead, IRQs masked so this CPU cannot
 //   dispatch it first.
 void test_sched_ready_on_cross_cpu_enqueue(void) {
-    struct Thread *t = test_kthread_create(sched_test_thread_a);
+    struct Thread *t = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(t != NULL, "thread_create failed");
     TEST_EXPECT_EQ(t->state, THREAD_RUNNABLE, "fresh thread is RUNNABLE");
 
@@ -1289,12 +1333,13 @@ void test_sched_ready_on_cross_cpu_enqueue(void) {
 //   queued on this CPU link each other: each matches this CPU's tree and no
 //   other CPU's, and the removal walk takes the second off it alone. A match
 //   read from the links would name every CPU. IRQs stay masked from the first
-//   placement to the last removal, so this CPU dispatches neither.
+//   placement to the last removal, so this CPU dispatches neither, and both are
+//   pinned, so no peer's idle steals either.
 void test_sched_run_tree_match_is_exact(void) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
-    struct Thread *a = test_kthread_create(sched_test_thread_a);
-    struct Thread *b = a ? test_kthread_create(sched_test_thread_a) : NULL;
+    struct Thread *a = sched_test_kthread(sched_test_thread_a);
+    struct Thread *b = a ? sched_test_kthread(sched_test_thread_a) : NULL;
     bool queued = false, exact = false, walked = false, off = true;
     if (b) {
         irq_state_t s = spin_lock_irqsave(NULL);
@@ -1326,6 +1371,90 @@ void test_sched_run_tree_match_is_exact(void) {
     TEST_ASSERT(off, "control: both are off the tree before their free");
 }
 
+// scheduler.a_waking_peer_steals_only_an_unpinned_thread
+//   Masking IRQs keeps this CPU from dispatching a thread it queued, but not a
+//   peer from stealing it: a peer whose own tree is empty steals at its next
+//   sched(), which follows every wake. Pinned, the thread stays. Both are queued
+//   here with IRQs masked and the peer is woken again and again, first until the
+//   unpinned one has run, then for a while longer, which a pin the steal ignored
+//   would not survive.
+static volatile bool g_ws_ran[2], g_ws_exited[2];
+
+static void ws_pinned(void) {
+    __atomic_store_n(&g_ws_ran[0], true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_ws_exited[0]);
+}
+
+static void ws_unpinned(void) {
+    __atomic_store_n(&g_ws_ran[1], true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_ws_exited[1]);
+}
+
+// Wakes `peer` every millisecond until `stop` reads true or `until_ns` passes.
+static void ws_wake_until(unsigned peer, volatile bool *stop, u64 until_ns) {
+    u64 next = 0;
+    while (!(stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE))) {
+        u64 now = timer_now_ns();
+        if (now >= until_ns) return;
+        if (now >= next) {
+            (void)gic_send_ipi(peer, IPI_RESCHED);
+            next = now + 1000ull * 1000ull;
+        }
+        __asm__ __volatile__("yield" ::: "memory");
+    }
+}
+
+// Off its tree, a thread that never ran is freed; one that ran is joined.
+static bool ws_free(struct Thread *t, volatile bool *exited) {
+    sched_remove_if_runnable(t);
+    if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_RUNNABLE &&
+        !__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&t->nsched, __ATOMIC_RELAXED) == 0) {
+        thread_free(t);
+        return true;
+    }
+    return test_kthread_join_free(t, exited);
+}
+
+void test_sched_a_waking_peer_steals_only_an_unpinned_thread(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    unsigned self = smp_cpu_idx_self();
+    unsigned peer = (self + 1u) % smp_cpu_count();
+    for (unsigned i = 0; i < 2; i++) {
+        __atomic_store_n(&g_ws_ran[i], false, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ws_exited[i], false, __ATOMIC_RELAXED);
+    }
+    struct Thread *p = test_kthread_create(ws_pinned);
+    TEST_ASSERT(p != NULL, "thread_create failed");
+    struct Thread *u = test_kthread_create(ws_unpinned);
+    if (!u) thread_free(p);
+    TEST_ASSERT(u != NULL, "thread_create failed");
+    p->cpu_pinned = true;
+
+    irq_state_t s = spin_lock_irqsave(NULL);
+    ready_on(self, p);
+    ready_on(self, u);
+    bool queued = sched_in_cpu_tree(self, p) && sched_in_cpu_tree(self, u);
+    u64 budget = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    ws_wake_until(peer, &g_ws_exited[1], budget);
+    while (__atomic_load_n(&u->on_cpu, __ATOMIC_ACQUIRE) && timer_now_ns() < budget)
+        __asm__ __volatile__("yield" ::: "memory");
+    bool stolen = __atomic_load_n(&g_ws_ran[1], __ATOMIC_ACQUIRE);
+    ws_wake_until(peer, NULL, timer_now_ns() + 20ull * 1000ull * 1000ull);
+    bool kept = sched_in_cpu_tree(self, p) && !__atomic_load_n(&g_ws_ran[0], __ATOMIC_ACQUIRE);
+    sched_remove_if_runnable(p);
+    sched_remove_if_runnable(u);
+    spin_unlock_irqrestore(NULL, s);
+    bool p_freed = ws_free(p, &g_ws_exited[0]);
+    bool u_freed = ws_free(u, &g_ws_exited[1]);
+
+    TEST_ASSERT(queued, "premise: both were queued on this CPU");
+    TEST_ASSERT(stolen, "a woken peer stole the unpinned thread from a CPU with IRQs masked");
+    TEST_ASSERT(kept, "the pinned thread stayed on the CPU that queued it, unrun");
+    TEST_ASSERT(p_freed && u_freed, "control: both were freed");
+}
+
 // scheduler.cpu_surplus_for_kick  (TI-4c)
 //   The busy-tick overload kick (sched_rebalance.tla::Overload) fires only when
 //   THIS CPU holds migratable surplus -- a RUNNABLE thread queued in a non-IDLE
@@ -1342,7 +1471,7 @@ void test_sched_cpu_surplus_for_kick(void) {
         "no surplus when self's non-idle bands are empty");
 
     // A queued NORMAL work thread = migratable surplus -> kick-eligible.
-    struct Thread *work = test_kthread_create(sched_test_thread_a);
+    struct Thread *work = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(work != NULL, "thread_create(work) failed");   // default NORMAL
     ready(work);
     TEST_EXPECT_EQ(sched_cpu_has_surplus_for_test(self), true,
@@ -1353,7 +1482,7 @@ void test_sched_cpu_surplus_for_kick(void) {
 
     // A band-IDLE thread is NOT surplus (the kick excludes the IDLE band: it
     // holds the pinned idle + at most best-effort work, never worth a kick).
-    struct Thread *idle_band = test_kthread_create(sched_test_thread_b);
+    struct Thread *idle_band = sched_test_kthread(sched_test_thread_b);
     TEST_ASSERT(idle_band != NULL, "thread_create(idle_band) failed");
     idle_band->band = SCHED_BAND_IDLE;
     ready(idle_band);
@@ -1386,7 +1515,7 @@ void test_sched_yield_fast_path_no_work(void) {
     // place->peek->remove triplet so a slice-expiry preempt cannot dispatch
     // the queued thread mid-window (the RW-2 R2-F1 pattern from
     // ready_on_clamps_stale_vd below; the peek itself never sched()s here).
-    struct Thread *idle_band = test_kthread_create(sched_test_thread_a);
+    struct Thread *idle_band = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(idle_band != NULL, "thread_create failed");
     idle_band->band = SCHED_BAND_IDLE;
     irq_state_t s = spin_lock_irqsave(NULL);
@@ -1411,7 +1540,7 @@ void test_sched_yield_dispatches_queued_work(void) {
         "run tree must be empty at test entry");
     g_test_sched_state[0] = 0;
 
-    struct Thread *ta = test_kthread_create(sched_test_thread_a);
+    struct Thread *ta = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(ta != NULL, "thread_create failed");
 
     // Mask across the ready -> yield window (the sibling test's RW-2 R2-F1
@@ -1454,7 +1583,7 @@ void test_sched_ready_on_clamps_stale_vd(void) {
 
     // A stale-HIGH key (as if minted by a fast foreign clock) is clamped down
     // to this CPU's vd_counter -- below STALE, and non-negative.
-    struct Thread *t = test_kthread_create(sched_test_thread_a);
+    struct Thread *t = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(t != NULL, "thread_create failed");
     TEST_EXPECT_EQ(t->state, THREAD_RUNNABLE, "fresh thread RUNNABLE");
     t->vd_t = STALE;
@@ -1468,7 +1597,7 @@ void test_sched_ready_on_clamps_stale_vd(void) {
     // A key already at/below the clock is NOT bumped -- the clamp neither
     // penalizes (no back-of-queue fresh key) nor credits; it preserves the
     // benign same-CPU "brief sleeper wakes near the front" behavior.
-    struct Thread *t2 = test_kthread_create(sched_test_thread_a);
+    struct Thread *t2 = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(t2 != NULL, "thread_create t2 failed");
     t2->vd_t = 0;
     // RW-2 R2-F1: t2's key 0 is the band HEAD on the LIVE boot CPU; a
@@ -1536,7 +1665,7 @@ void test_sched_wake_preempt_same_cpu(void) {
     unsigned self = smp_cpu_idx_self();
 
     // (a) A higher-band (INTERACTIVE) same-CPU wake sets need_resched.
-    struct Thread *hi = test_kthread_create(sched_test_thread_a);
+    struct Thread *hi = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(hi != NULL, "thread_create hi failed");
     hi->band = SCHED_BAND_INTERACTIVE;               // synthetic: drive the mechanism directly
     irq_state_t s = spin_lock_irqsave(NULL);
@@ -1551,7 +1680,7 @@ void test_sched_wake_preempt_same_cpu(void) {
     thread_free(hi);
 
     // (b) A same-band (NORMAL) same-CPU wake does NOT set need_resched.
-    struct Thread *lo = test_kthread_create(sched_test_thread_a);
+    struct Thread *lo = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(lo != NULL, "thread_create lo failed");
     TEST_EXPECT_EQ(lo->band, (u32)SCHED_BAND_NORMAL, "fresh thread is NORMAL (== runner band)");
     s = spin_lock_irqsave(NULL);
@@ -1731,7 +1860,7 @@ void test_thread_kstack_watermark_follows_the_frontier(void) {
     g_kstack_probe_reached = 0;
     __atomic_store_n(&g_kstack_probe_done, 0u, __ATOMIC_RELAXED);
 
-    struct Thread *t = test_kthread_create(kstack_probe_entry);
+    struct Thread *t = sched_test_kthread(kstack_probe_entry);
     TEST_ASSERT(t != NULL, "thread_create failed");
     TEST_ASSERT(t->kstack_base != NULL,
                 "a thread_create'd thread owns a kstack of its own");

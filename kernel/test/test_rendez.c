@@ -84,6 +84,7 @@ void test_rendez_sleep_immediate_cond_true(void) {
 static volatile int      g_handoff_cond;
 static volatile u32      g_handoff_run_cnt;
 static struct Rendez     g_handoff_rendez;
+static volatile bool     g_handoff_exited;
 
 static int handoff_cond_check(void *arg) {
     (void)arg;
@@ -95,8 +96,9 @@ static void handoff_consumer_entry(void) {
     sleep(&g_handoff_rendez, handoff_cond_check, NULL);
     g_handoff_run_cnt++;                         // → 2: post-wake run
     sched();                                     // yield back to boot
-    // Unreachable: boot doesn't switch back. If it ever does, the
-    // trampoline halts on entry-return.
+    // Its test frees it queued here. Run again, which only a test that failed or
+    // let it go allows, it parks for the sweep.
+    test_kthread_park_terminal(&g_handoff_exited);
 }
 
 void test_rendez_basic_handoff(void) {
@@ -110,6 +112,7 @@ void test_rendez_basic_handoff(void) {
     struct Thread *consumer = test_kthread_create(handoff_consumer_entry);
     TEST_ASSERT(consumer != NULL,
         "thread_create(consumer) failed");
+    consumer->cpu_pinned = true;   // queued here, counted here: no peer's idle steals it
     TEST_EXPECT_EQ(consumer->state, THREAD_RUNNABLE,
         "fresh consumer must be RUNNABLE");
 
@@ -177,6 +180,44 @@ void test_rendez_basic_handoff(void) {
     thread_free(consumer);
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after consumer freed");
+}
+
+// The runner's ender for this suite (test_kthreads_end): a consumer a test that
+// failed left asleep has its condition set and is woken, so it runs on and, run
+// again, parks. A Rendez no test has set up is zeroed, which is its initial state.
+void rendez_test_end_kthreads(void) {
+    g_handoff_cond = 1;
+    (void)wakeup(&g_handoff_rendez);
+}
+
+// rendez.ender_wakes_a_stranded_consumer
+//   A consumer its test left asleep is woken by the suite's ender, runs on past its
+//   sleep, and, run again, parks.
+void test_rendez_ender_wakes_a_stranded_consumer(void) {
+    g_handoff_cond = 0;
+    g_handoff_run_cnt = 0;
+    g_handoff_exited = false;
+    rendez_init(&g_handoff_rendez);
+    struct Thread *c = test_kthread_create(handoff_consumer_entry);
+    TEST_ASSERT(c != NULL, "thread_create failed");
+    c->cpu_pinned = true;
+    ready(c);
+    TEST_YIELD_UNTIL_SOFT(g_handoff_run_cnt >= 1u &&
+                          __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    bool asleep = g_handoff_run_cnt == 1u &&
+                  __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+    (void)test_kthreads_end();
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_handoff_exited, __ATOMIC_ACQUIRE));
+    bool parked = __atomic_load_n(&g_handoff_exited, __ATOMIC_ACQUIRE);
+    bool woke = g_handoff_run_cnt == 2u;
+    if (!parked) {
+        g_handoff_cond = 1;
+        (void)wakeup(&g_handoff_rendez);
+    }
+    bool freed = test_kthread_join_free(c, &g_handoff_exited);
+    TEST_ASSERT(asleep, "premise: the consumer slept");
+    TEST_ASSERT(parked && woke, "the ender woke a stranded consumer, and run again it parked");
+    TEST_ASSERT(freed, "control: the consumer was freed");
 }
 
 // ---------------------------------------------------------------------------

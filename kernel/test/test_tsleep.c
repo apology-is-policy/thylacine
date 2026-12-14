@@ -371,6 +371,42 @@ static void ed_consumer(void *arg) {
     test_kthread_park_terminal(&g_ed_exited[i]);
 }
 
+// The runner's ender for the timer-wait tests (test_kthreads_end): a consumer a
+// test that failed left asleep has its condition set and is woken, so it runs to
+// its park long before its deadline. A Rendez no test has set up is zeroed, which
+// is its initial state.
+void timerwait_test_end_kthreads(void) {
+    g_ed_cond = 1;
+    for (unsigned i = 0; i < ED_N; i++) (void)wakeup(&g_ed_rendez[i]);
+}
+
+// timerwait.ender_wakes_a_stranded_consumer
+//   A deadlined consumer its test left asleep is woken by the runner's ender and
+//   runs to its park long before its deadline.
+void test_timerwait_ender_wakes_a_stranded_consumer(void) {
+    g_ed_cond = 0;
+    g_ed_done = 0;
+    rendez_init(&g_ed_rendez[0]);
+    g_ed_exited[0] = false;
+    g_ed_deadline[0] = timer_now_ns() + 60ull * 1000000000ull;
+    struct Thread *c = test_kthread_create_with_arg(ed_consumer, (void *)(uintptr_t)0);
+    TEST_ASSERT(c != NULL, "thread_create_with_arg(ed consumer) failed");
+    ready(c);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    bool asleep = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+    (void)test_kthreads_end();
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_ed_exited[0], __ATOMIC_ACQUIRE));
+    bool parked = __atomic_load_n(&g_ed_exited[0], __ATOMIC_ACQUIRE);
+    if (!parked) {
+        g_ed_cond = 1;
+        (void)wakeup(&g_ed_rendez[0]);
+    }
+    bool freed = test_kthread_join_free(c, &g_ed_exited[0]);
+    TEST_ASSERT(asleep, "premise: the consumer slept");
+    TEST_ASSERT(parked, "the ender woke a stranded consumer before its deadline");
+    TEST_ASSERT(freed, "control: the consumer was freed");
+}
+
 void test_timerwait_earliest_deadline(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
@@ -704,9 +740,9 @@ void timerbase_test_end_kthreads(void) {
 }
 
 // timerbase.ender_wakes_a_stranded_consumer
-//   A consumer its test left asleep is woken by the runner's ender and, on a
-//   peer, which has no tick in this phase, kicked there: it runs to its park
-//   rather than stopping the suite. The deadline outlasts every wait here.
+//   A consumer its test left asleep, on a peer where there is one, is woken by the
+//   runner's ender and runs to its park rather than stopping the suite; unpinned,
+//   the wake queues it on the waking CPU. The deadline outlasts every wait here.
 void test_timerbase_ender_wakes_a_stranded_consumer(void) {
     bool smp = smp_cpu_count() >= 2;
     struct Thread *c;
@@ -721,7 +757,6 @@ void test_timerbase_ender_wakes_a_stranded_consumer(void) {
     if (!done) {
         g_tb_cond[0] = 1;
         (void)wakeup(&g_tb_rendez[0]);
-        if (smp) (void)gic_send_ipi(1, IPI_RESCHED);
     }
     TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
     TEST_ASSERT(asleep, "premise: the consumer slept");

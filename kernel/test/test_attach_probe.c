@@ -438,6 +438,12 @@ void test_attach_probe_round_trip(void) {
     };
 
     int pid = rfork(RFPROC, attach_probe_exec_thunk, args);
+    if (pid <= 0) {
+        // The thunk never ran, so the probe's two ends are still ours: closing them
+        // gives the responder its end of file, and it exits rather than read forever.
+        spoor_clunk(c2s_wr);
+        spoor_clunk(s2c_rd);
+    }
     TEST_ASSERT(pid > 0, "rfork failed for /attach-probe");
 
     int status = -42;
