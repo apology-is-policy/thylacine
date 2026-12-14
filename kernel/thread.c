@@ -1068,16 +1068,17 @@ void thread_switch(struct Thread *next) {
     // gates above -- `next` MUST be off-CPU AND off-tree. Off-CPU: switching
     // into a thread still mid-ctx-save on a peer CPU (on_cpu==true) loads a
     // half-written ctx (the #788 class the on_cpu protocol exists to close);
-    // gate it loudly. Off-tree (runnable_next/prev NULL): a tree-resident
-    // target would stay dispatchable by a peer pick_next after we mark it
-    // RUNNING+on_cpu -> two CPUs on one kstack. All current callers satisfy
-    // both (fresh threads never ready()'d, or the round-trip partner whose
-    // on_cpu the destination's sched_finish_task_switch cleared in program
-    // order before this runs); the tree case is left as a documented contract
-    // rather than a gate to avoid a false trip on a link field a future
-    // scheduler refactor might repurpose.
+    // gate it loudly. Off-tree: a tree-resident target would stay
+    // dispatchable by a peer pick_next after we mark it RUNNING+on_cpu -> two
+    // CPUs on one kstack. run_tree_owner names the tree that holds it, which
+    // the links cannot (a lone band head has none); gated too. All current
+    // callers satisfy both (fresh threads never ready()'d, or the round-trip
+    // partner whose on_cpu the destination's sched_finish_task_switch cleared
+    // in program order before this runs).
     if (__atomic_load_n(&next->on_cpu, __ATOMIC_ACQUIRE))
         extinction("thread_switch into an on_cpu thread (half-saved ctx)");
+    if (__atomic_load_n(&next->run_tree_owner, __ATOMIC_RELAXED))
+        extinction("thread_switch into a queued thread");
 
     // #101: mask IRQs across the ENTIRE mutate+switch+resume window. The
     // set_current_thread(next)-before-cpu_switch_context sequence leaves a

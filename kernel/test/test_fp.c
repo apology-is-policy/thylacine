@@ -281,17 +281,19 @@ void test_fp_kernel_thread_holds_no_v(void) {
     TEST_ASSERT(fp_context_untouched(g_fp_owner) && fp_context_untouched(g_fp_other),
         "a new kernel thread's Context starts holding FP state");
     thread_switch(g_fp_owner);
-    TEST_EXPECT_EQ(g_fp_test_state, 3u, "the two kernel threads did not run");
-    TEST_ASSERT(fp_bytes_equal(g_fp_seen_live, g_fp_sentinel),
-        "a switch into a kernel thread loaded V, FPCR or FPSR");
-    TEST_ASSERT(fp_bytes_equal(g_fp_verify, g_fp_sentinel),
-        "a switch back into a kernel thread loaded V, FPCR or FPSR");
-    TEST_ASSERT(fp_context_untouched(g_fp_owner),
-        "a switch out of a kernel thread saved V, FPCR or FPSR");
-    TEST_ASSERT(fp_context_untouched(g_fp_other),
-        "a switch out of a kernel thread saved V, FPCR or FPSR (the second)");
+    // Read, free, then judge: a red leaves no thread suspended in its switch.
+    u32  ran        = g_fp_test_state;
+    bool live_kept  = fp_bytes_equal(g_fp_seen_live, g_fp_sentinel);
+    bool back_kept  = fp_bytes_equal(g_fp_verify, g_fp_sentinel);
+    bool owner_none = fp_context_untouched(g_fp_owner);
+    bool other_none = fp_context_untouched(g_fp_other);
     thread_free(g_fp_owner);
     thread_free(g_fp_other);
+    TEST_EXPECT_EQ(ran, 3u, "the two kernel threads did not run");
+    TEST_ASSERT(live_kept, "a switch into a kernel thread loaded V, FPCR or FPSR");
+    TEST_ASSERT(back_kept, "a switch back into a kernel thread loaded V, FPCR or FPSR");
+    TEST_ASSERT(owner_none, "a switch out of a kernel thread saved V, FPCR or FPSR");
+    TEST_ASSERT(other_none, "a switch out of a kernel thread saved V, FPCR or FPSR (the second)");
 }
 
 // A thread on a space, a kernel thread that clobbers, and back. The owner's values
@@ -309,16 +311,18 @@ void test_fp_user_v_survives_a_kernel_thread(void) {
     TEST_ASSERT(g_fp_other != NULL, "thread_create of the kernel thread returned NULL");
     g_fp_other->cpu_pinned = true;   // what it reads on arrival is this CPU's registers
     thread_switch(g_fp_owner);
-    TEST_EXPECT_EQ(g_fp_test_state, 3u, "the round trip did not run its three steps");
-    TEST_ASSERT(fp_bytes_equal(g_fp_seen_live, g_fp_sentinel),
-        "a switch into a kernel thread replaced the registers it should have left");
-    TEST_ASSERT(fp_bytes_equal(g_fp_verify, g_fp_sentinel),
-        "a thread on a space lost V, FPCR or FPSR across a kernel thread");
-    TEST_ASSERT(fp_context_untouched(g_fp_other),
-        "the kernel thread's switch out saved the clobber");
+    // Read, free, then judge: a red leaves no thread suspended in its switch.
+    u32  ran        = g_fp_test_state;
+    bool live_kept  = fp_bytes_equal(g_fp_seen_live, g_fp_sentinel);
+    bool back_kept  = fp_bytes_equal(g_fp_verify, g_fp_sentinel);
+    bool other_none = fp_context_untouched(g_fp_other);
     thread_free(g_fp_owner);
     thread_free(g_fp_other);
     test_proc_free_drained(p);
+    TEST_EXPECT_EQ(ran, 3u, "the round trip did not run its three steps");
+    TEST_ASSERT(live_kept, "a switch into a kernel thread replaced the registers it should have left");
+    TEST_ASSERT(back_kept, "a thread on a space lost V, FPCR or FPSR across a kernel thread");
+    TEST_ASSERT(other_none, "the kernel thread's switch out saved the clobber");
 }
 
 // A hop for each case the switch decides on. Each thread records what the hardware
@@ -365,18 +369,22 @@ void test_context_ttbr0_follows_next(void) {
     thread_switch(g_tf_thread[0]);
     u64 back;
     __asm__ __volatile__("mrs %0, ttbr0_el1" : "=r"(back));
-    TEST_EXPECT_EQ(g_tf_live[0], g_tf_want[0], "into a space from a kernel thread");
-    TEST_EXPECT_EQ(g_tf_live[1], g_tf_want[1], "into a thread of the same space");
-    TEST_EXPECT_EQ(g_tf_live[2], g_tf_want[2], "into a thread of another space");
-    TEST_EXPECT_EQ(g_tf_live[3], g_tf_want[3], "into a kernel thread from a space");
-    TEST_EXPECT_EQ(back, current_thread()->ctx.ttbr0, "back into the test's kernel thread");
-    TEST_ASSERT(g_tf_live[0] == g_tf_live[1], "two threads of one space read different values");
-    TEST_ASSERT(g_tf_live[1] != g_tf_live[2], "two spaces read one value: the fixture proves nothing");
-    TEST_ASSERT((g_tf_live[0] >> ASID_TTBR0_SHIFT) != 0, "a thread on a space runs on ASID 0");
-    TEST_EXPECT_EQ(g_tf_live[3] >> ASID_TTBR0_SHIFT, 0ull, "a kernel thread runs on an ASID");
+    // Read, free, then judge: a red leaves no thread suspended in its switch.
+    u64 live[TF_HOPS];
+    for (u32 i = 0; i < TF_HOPS; i++) live[i] = g_tf_live[i];
+    u64 mine = current_thread()->ctx.ttbr0;
     for (u32 i = 0; i < TF_HOPS; i++) thread_free(g_tf_thread[i]);
     test_proc_free_drained(q);
     test_proc_free_drained(p);
+    TEST_EXPECT_EQ(live[0], g_tf_want[0], "into a space from a kernel thread");
+    TEST_EXPECT_EQ(live[1], g_tf_want[1], "into a thread of the same space");
+    TEST_EXPECT_EQ(live[2], g_tf_want[2], "into a thread of another space");
+    TEST_EXPECT_EQ(live[3], g_tf_want[3], "into a kernel thread from a space");
+    TEST_EXPECT_EQ(back, mine, "back into the test's kernel thread");
+    TEST_ASSERT(live[0] == live[1], "two threads of one space read different values");
+    TEST_ASSERT(live[1] != live[2], "two spaces read one value: the fixture proves nothing");
+    TEST_ASSERT((live[0] >> ASID_TTBR0_SHIFT) != 0, "a thread on a space runs on ASID 0");
+    TEST_EXPECT_EQ(live[3] >> ASID_TTBR0_SHIFT, 0ull, "a kernel thread runs on an ASID");
 }
 
 // ---------------------------------------------------------------------------

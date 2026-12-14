@@ -1048,12 +1048,47 @@ void test_scheduler_seat_client_takes_interactive(void) {
     TEST_EXPECT_EQ(g_scb.grand, (u32)SCHED_BAND_NORMAL, "a fork of the compositor is NORMAL");
 }
 
+// A peer held by a pinned kernel thread spinning with IRQs masked dispatches
+// nothing until it is let go, so what a test queues there stays queued. A parked
+// peer is not enough: its WFI may end with no IPI, and its idle loop then picks.
+static volatile bool g_ph_held, g_ph_go, g_ph_exited;
+
+static void ph_holds(void) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    __atomic_store_n(&g_ph_held, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_ph_go, __ATOMIC_ACQUIRE))
+        __asm__ __volatile__("yield" ::: "memory");
+    spin_unlock_irqrestore(NULL, s);
+    test_kthread_park_terminal(&g_ph_exited);
+}
+
+// The holder, running on `peer`, or NULL; whether it holds is g_ph_held.
+static struct Thread *ph_hold(unsigned peer) {
+    __atomic_store_n(&g_ph_held, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ph_go, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ph_exited, false, __ATOMIC_RELAXED);
+    struct Thread *h = test_kthread_create(ph_holds);
+    if (!h) return NULL;
+    h->cpu_pinned = true;
+    ready_on(peer, h);
+    (void)gic_send_ipi(peer, IPI_RESCHED);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_ph_held, __ATOMIC_ACQUIRE));
+    return h;
+}
+
+// Lets the peer go and joins the holder: true once it exited and was freed.
+static bool ph_release(struct Thread *h) {
+    __atomic_store_n(&g_ph_go, true, __ATOMIC_RELEASE);
+    return h && test_kthread_join_free(h, &g_ph_exited);
+}
+
 // scheduler.ready_on_cross_cpu_enqueue
 //   The enqueue MECHANISM (ready_on) places a thread on an EXPLICIT target
 //   CPU's run tree -- the load-bearing capability the placement policy + a
-//   future misfit-push both consume. Notify is disabled during tests, so a
-//   placed-on-a-parked-secondary thread sits still (deterministic) until
-//   removed. At -smp 1 the self-target path is exercised instead.
+//   future misfit-push both consume. The target is held (ph_hold), so the
+//   placed thread sits still (deterministic) until removed. At -smp 1 the
+//   self-target path is exercised instead, IRQs masked so this CPU cannot
+//   dispatch it first.
 void test_sched_ready_on_cross_cpu_enqueue(void) {
     struct Thread *t = test_kthread_create(sched_test_thread_a);
     TEST_ASSERT(t != NULL, "thread_create failed");
@@ -1062,78 +1097,88 @@ void test_sched_ready_on_cross_cpu_enqueue(void) {
     unsigned self = smp_cpu_idx_self();
 
     if (smp_cpu_count() >= 2) {
-        // Target a peer CPU explicitly. With notify disabled the secondary
-        // stays parked (no per-CPU timer during tests, #810), so t sits in
-        // cpu1's tree deterministically.
         unsigned peer = (self == 1) ? 0u : 1u;
-        ready_on(peer, t);
-        TEST_EXPECT_EQ(sched_in_cpu_tree(peer, t), true,
-            "ready_on placed the thread on the target peer's run tree");
-        TEST_EXPECT_EQ(sched_in_cpu_tree(self, t), false,
-            "the thread is NOT on the caller's own tree (placed cross-CPU)");
-        // #866 F1: cross-CPU placement set the TARGET's need_resched so it
-        // reschedules + considers the placed thread at its next preempt point
-        // (not after a full slice). need_resched_set is NOT notify-gated, so the
-        // parked peer's flag is observably set here even with notify disabled.
-        // The flag self-heals: the peer clears it at its first sched() entry
-        // post-test (production transition), so it leaves no lasting state.
-        TEST_EXPECT_EQ(sched_need_resched_pending(peer), true,
-            "cross-CPU placement requested a reschedule on the target");
+        struct Thread *h = ph_hold(peer);
+        bool held = h && __atomic_load_n(&g_ph_held, __ATOMIC_ACQUIRE);
+        bool on_peer = false, not_self = false, resched = false;
+        if (held) {
+            ready_on(peer, t);
+            on_peer  = sched_in_cpu_tree(peer, t);
+            not_self = !sched_in_cpu_tree(self, t);
+            // #866 F1: cross-CPU placement set the TARGET's need_resched so it
+            // reschedules + considers the placed thread at its next preempt point
+            // (not after a full slice). need_resched_set is NOT notify-gated, so the
+            // held peer's flag is observably set here even with notify disabled.
+            // The flag self-heals: the peer clears it at its next sched() entry
+            // (the holder's own park), so it leaves no lasting state.
+            resched  = sched_need_resched_pending(peer);
+        }
+        // Off its tree before the peer is let go, and freed before any judging.
+        sched_remove_if_runnable(t);
+        bool removed = !sched_in_cpu_tree(self, t) && !sched_in_cpu_tree(peer, t);
+        bool let_go = ph_release(h);
+        thread_free(t);
+        TEST_ASSERT(h != NULL, "premise: the holder was made");
+        TEST_ASSERT(held, "premise: the holder holds the peer");
+        TEST_ASSERT(on_peer, "ready_on placed the thread on the target peer's run tree");
+        TEST_ASSERT(not_self, "the thread is NOT on the caller's own tree (placed cross-CPU)");
+        TEST_ASSERT(resched, "cross-CPU placement requested a reschedule on the target");
+        TEST_ASSERT(removed, "removed from the peer's tree, and on no other");
+        TEST_ASSERT(let_go, "the holder let the peer go and was joined");
     } else {
         // -smp 1: only the self target exists; ready_on(self) == local enqueue.
+        irq_state_t s = spin_lock_irqsave(NULL);
         ready_on(self, t);
-        TEST_EXPECT_EQ(sched_in_cpu_tree(self, t), true,
-            "ready_on(self) placed the thread on the caller's run tree");
+        bool placed = sched_in_cpu_tree(self, t);
+        sched_remove_if_runnable(t);
+        bool removed = !sched_in_cpu_tree(self, t);
+        spin_unlock_irqrestore(NULL, s);
+        thread_free(t);
+        TEST_ASSERT(placed, "ready_on(self) placed the thread on the caller's run tree");
+        TEST_ASSERT(removed, "removed from self tree");
     }
-
-    // Remove from whichever tree it landed in, then free.
-    sched_remove_if_runnable(t);
-    TEST_EXPECT_EQ(sched_in_cpu_tree(self, t), false, "removed from self tree");
-    if (smp_cpu_count() >= 2) {
-        unsigned peer = (self == 1) ? 0u : 1u;
-        TEST_EXPECT_EQ(sched_in_cpu_tree(peer, t), false, "removed from peer tree");
-    }
-    thread_free(t);
 }
 
 // scheduler.run_tree_match_is_exact
 //   A run-tree match names the one CPU whose tree holds the thread. Two threads
-//   queued on a parked peer link each other: each matches the peer's tree and
-//   no other CPU's, and the removal walk takes the second off the peer's tree
-//   alone. A match read from the links would name every CPU.
+//   queued on this CPU link each other: each matches this CPU's tree and no
+//   other CPU's, and the removal walk takes the second off it alone. A match
+//   read from the links would name every CPU. IRQs stay masked from the first
+//   placement to the last removal, so this CPU dispatches neither.
 void test_sched_run_tree_match_is_exact(void) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
-    unsigned self = smp_cpu_idx_self();
-    unsigned peer = (self == 1) ? 0u : 1u;
     struct Thread *a = test_kthread_create(sched_test_thread_a);
     struct Thread *b = a ? test_kthread_create(sched_test_thread_a) : NULL;
-    bool queued = false, exact = false, walked = false;
+    bool queued = false, exact = false, walked = false, off = true;
     if (b) {
-        ready_on(peer, a);
-        ready_on(peer, b);      // notify is off during tests: the parked peer picks neither
-        queued = sched_in_cpu_tree(peer, a) && sched_in_cpu_tree(peer, b);
+        irq_state_t s = spin_lock_irqsave(NULL);
+        unsigned self = smp_cpu_idx_self();
+        ready_on(self, a);
+        ready_on(self, b);
+        queued = sched_in_cpu_tree(self, a) && sched_in_cpu_tree(self, b);
         exact = true;
         for (unsigned c = 0; c < smp_cpu_count(); c++)
-            if (c != peer && (sched_in_cpu_tree(c, a) || sched_in_cpu_tree(c, b)))
+            if (c != self && (sched_in_cpu_tree(c, a) || sched_in_cpu_tree(c, b)))
                 exact = false;
         if (exact) {
             sched_remove_if_runnable(b);
-            walked = !sched_in_cpu_tree(peer, b) && sched_in_cpu_tree(peer, a);
+            walked = !sched_in_cpu_tree(self, b) && sched_in_cpu_tree(self, a);
         }
-        // Off the peer's tree by asking the peer alone: a walk on a match that is
-        // not exact would unlink under another CPU's lock.
-        (void)sched_remove_from_cpu_for_test(peer, b);
-        (void)sched_remove_from_cpu_for_test(peer, a);
+        // Off this CPU's tree by asking it alone: a walk on a match that is not
+        // exact would unlink under another CPU's lock.
+        (void)sched_remove_from_cpu_for_test(self, b);
+        (void)sched_remove_from_cpu_for_test(self, a);
+        off = !sched_in_cpu_tree(self, a) && !sched_in_cpu_tree(self, b);
+        spin_unlock_irqrestore(NULL, s);
     }
-    bool off = !b || (!sched_in_cpu_tree(peer, a) && !sched_in_cpu_tree(peer, b));
     if (b) thread_free(b);
     if (a) thread_free(a);
     TEST_ASSERT(b != NULL, "premise: both threads made");
-    TEST_ASSERT(queued, "premise: both queued on the peer");
+    TEST_ASSERT(queued, "premise: both queued on this CPU");
     TEST_ASSERT(exact, "a queued thread with a neighbour matches its own CPU's tree and no other");
-    TEST_ASSERT(walked, "the removal walk took the second off the peer's tree and left the first");
-    TEST_ASSERT(off, "control: both are off the peer's tree before their free");
+    TEST_ASSERT(walked, "the removal walk took the second off its tree and left the first");
+    TEST_ASSERT(off, "control: both are off the tree before their free");
 }
 
 // scheduler.cpu_surplus_for_kick  (TI-4c)

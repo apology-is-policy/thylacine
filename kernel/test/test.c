@@ -693,6 +693,8 @@ static void test_harness_kthread_sweep_waits_out_an_exits_last_store(void) {
     TEST_ASSERT(t != NULL, "premise: the thread was made");
     __atomic_store_n(&g_park_hold_for, &g_hk_exited, __ATOMIC_RELEASE);
     ready_on(peer, t);
+    // Placed here instead, it would hold this CPU against its own pinned thread.
+    if (sched_in_cpu_tree(self, t)) __atomic_store_n(&g_park_hold_for, NULL, __ATOMIC_RELEASE);
     (void)gic_send_ipi(peer, IPI_RESCHED);      // the parked peer runs it, to its hold
     // Soft, and the hold let go on every path: a thread held on its CPU stops the suite.
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_EXITING);
@@ -707,24 +709,24 @@ static void test_harness_kthread_sweep_waits_out_an_exits_last_store(void) {
 }
 
 // A readied thread no CPU has picked: the sweep takes it off its run tree, so it
-// can never run, and lets it go.
+// can never run, and lets it go. IRQs stay masked from its placement to its
+// removal, so this CPU, whose tree holds it, cannot dispatch it.
 static void test_harness_kthread_sweep_takes_a_queued_thread_off_its_tree(void) {
-    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
-        return;
-    unsigned self = smp_cpu_idx_self();
-    unsigned peer = (self == 1) ? 0u : 1u;
     u32 before = test_kthreads_listed();
     struct Thread *t = test_kthread_create(hk_never_runs);
     TEST_ASSERT(t != NULL, "premise: the thread was made");
-    ready_on(peer, t);                          // notify is off: the parked peer never picks it
-    bool queued = sched_in_cpu_tree(peer, t);
+    irq_state_t s = spin_lock_irqsave(NULL);
+    unsigned self = smp_cpu_idx_self();
+    ready_on(self, t);
+    bool queued = sched_in_cpu_tree(self, t);
     const char *why = NULL, *swept = NULL;
     const char *left = test_kthread_sweep(&why, &swept);
-    bool off = !sched_in_cpu_tree(peer, t);
-    if (!off) sched_remove_if_runnable(t);      // left queued: off here, before its free
+    bool off = !sched_in_cpu_tree(self, t);
+    if (!off) sched_remove_if_runnable(t);      // left queued: off here, before IRQs return
+    spin_unlock_irqrestore(NULL, s);
     bool unlisted = test_kthreads_listed() == before;
     thread_free(t);                             // never ran; the sweep frees none
-    TEST_ASSERT(queued, "premise: it was queued on the peer");
+    TEST_ASSERT(queued, "premise: it was queued on this CPU");
     TEST_ASSERT(left == NULL, "a queued, never-run thread does not stop the suite");
     TEST_ASSERT(swept != NULL && swept == current_test->name,
                 "the sweep let it go and named this test");

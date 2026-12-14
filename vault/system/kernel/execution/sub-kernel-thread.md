@@ -456,8 +456,8 @@ on a spent id space, and when the pool refuses a non-exempt payer. Everything el
 of a corrupted/already-freed/RUNNING/current/uninitialized Thread, or of an
 exited user thread (a second reaper); `thread_reap_dead` of a corrupted,
 not-exited or kernel thread;
-`thread_switch` into a corrupted, uninitialized, EXITING, or `on_cpu`
-thread; `thread_unlink` on a list-head mismatch; a stack whose guard cannot
+`thread_switch` into a corrupted, uninitialized, EXITING, `on_cpu` or
+queued thread; `thread_unlink` on a list-head mismatch; a stack whose guard cannot
 be restored on its way back to the buddy (`kstack_release`); a spent id
 space at a boot idle's create.
 
@@ -498,10 +498,11 @@ at the bottom of the deepest syscall chain (ARCH 8.12).
   corrupts the *recycled* thread's `ctx.sp` → a wild SP fault in its own
   guard, reported as "kernel stack overflow". SMP-only, ~10-20% on the exact
   clean binary. Any change to the free path must preserve the gate order.
-- The `thread_switch` safe-use contract is **narrower than its gates**: the
-  target must be off-CPU *and* off-tree. Off-CPU is gated; off-tree is a
-  documented contract only, deliberately left ungated to avoid a false trip
-  on a link field a future scheduler refactor might repurpose.
+- The `thread_switch` safe-use contract: the target must be off-CPU *and*
+  off-tree, and both are gated -- off-CPU by `on_cpu`, off-tree by
+  `run_tree_owner`, which names the tree that holds a thread (its links do
+  not: a lone band head has none). Until R30 (2026-12-14) the off-tree half
+  was a documented contract only.
 - `ctx.ttbr0` baked to the kernel root is a fail-safe, not an optimization —
   do not "fix" it to the Proc's root.
 - The guard restore before `free_pages` is not optional: a page left
@@ -542,7 +543,6 @@ at the bottom of the deepest syscall chain (ARCH 8.12).
 - No dedicated per-CPU exception/IRQ stack: a kernel IRQ builds its frame on
   the interrupted thread's own kstack. Unrelated to #788 and recorded as
   future hardening in `thread.h`.
-- `thread_switch`'s off-tree half of the contract is unenforced (above).
 
 ## Caveats
 

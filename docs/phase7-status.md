@@ -3640,3 +3640,16 @@ Enqueued, not fixed here: R29's confirmation by reading of OPEN-BUGS 2026-12-10T
 Tests: 2682 by the registry (+4). Compile-checked only (40 objects with KERNEL_TESTS, 6 without, 0 missing symbols; the batch's six lease mutants rebuilt on it); the slot checker 29/29.
 
 **Did not run (yet):** anything on the VM.
+
+## R30: the R29 close's review closed -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with the batch). R30, holotype-reviewer on Opus 5.5 at xhigh (context independence only), read abc321027: 0 P0, 0 P1, 1 P2, 3 P3. It found the scheduler and sweep fixes sound (run_tree_owner's writers and readers, the ready_on guard, the walk's misses, the list-then-run-tree lock order, the F3 hold, F5's readers, F6's mapping).
+
+- F1 [P2]: the exit-store witness wakes its peer, and the next test, the run-tree witness, queued a never-run thread on that peer believing it parked. A peer still on its way to WFI picks from its tree, and the thread's entry extincts. The class was older than R29: `scheduler.ready_on_cross_cpu_enqueue` rested on the same premise, which a WFI ending with no IPI also breaks. The two R29 witnesses now queue on their own CPU with IRQs masked from placement to removal (the sweep witness now also runs at -smp 1); the enqueue test holds its peer with a pinned kernel thread spinning masked (`ph_hold`), and takes its thread off before letting go. The exit-store witness clears its hold if the placement landed on its own CPU.
+- F2 [P3]: with `thread_switch` counted (R29 F5), a red in four `thread_switch` tests (`fp.kernel_thread_holds_no_v`, `fp.user_v_survives_a_kernel_thread`, `context.ttbr0_follows_next`, `context.switch_irq_safe`) left a listed thread suspended in its switch that the sweep reads as running, halting the suite with a false reason. Each now reads what it judges, frees, then asserts.
+- F3 [P3]: R29 F6's ENFILE for a pipe2 that cannot make its pipe is not in ERRORS.md's T_E_NFILE row. ERRORS.md is ABI-bearing: the row waits for the operator's signoff.
+- F4 [P3]: `thread_switch` left its off-tree precondition ungated, resting on the links R29 F1 showed are not membership. It now extincts on a target with a `run_tree_owner`.
+
+The close is clean (no P0, one P2, no mechanism restructured), so no R31. Tests: 2682 by the registry. Compile-checked only (KERNEL_TESTS and lean, the eleven kernel lease mutants rebuilt on it).
+
+**Did not run (yet):** anything on the VM.

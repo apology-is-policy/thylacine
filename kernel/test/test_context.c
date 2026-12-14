@@ -140,14 +140,19 @@ void test_context_switch_irq_safe(void) {
     // Disarm before asserting / freeing so the reclaim path doesn't spin.
     __atomic_store_n(&g_thread_switch_test_window_ns, 0ull, __ATOMIC_RELAXED);
 
-    TEST_EXPECT_EQ(g_test_state, 1u,
-        "second thread did not increment shared counter (switch corrupted?)");
-    TEST_EXPECT_EQ(current_thread(), g_test_main,
-        "current_thread not restored after switch-back (switch corrupted?)");
-    TEST_EXPECT_EQ(g_test_main->state, THREAD_RUNNING,
-        "main thread state must be RUNNING after resume");
-    TEST_EXPECT_EQ(t->state, THREAD_RUNNABLE,
-        "second thread must be RUNNABLE after switching back");
-
+    // Read, free, then judge: a red leaves no thread suspended in its switch.
+    u32  ran       = g_test_state;
+    bool restored  = current_thread() == g_test_main;
+    bool main_runs = g_test_main->state == THREAD_RUNNING;
+    bool t_waits   = t->state == THREAD_RUNNABLE;
     thread_free(t);
+
+    TEST_EXPECT_EQ(ran, 1u,
+        "second thread did not increment shared counter (switch corrupted?)");
+    TEST_ASSERT(restored,
+        "current_thread not restored after switch-back (switch corrupted?)");
+    TEST_ASSERT(main_runs,
+        "main thread state must be RUNNING after resume");
+    TEST_ASSERT(t_waits,
+        "second thread must be RUNNABLE after switching back");
 }
