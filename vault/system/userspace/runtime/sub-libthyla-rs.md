@@ -53,6 +53,24 @@ design:
 created: 2026-08-03
 updated: 2026-12-14
 ---
+## OutSink holds output to the line (2026-12-14, operator vote M80)
+
+`io::OutSink` wrote each `put` and each `core::fmt` piece in its own write: a
+`{:02x} ` is two pieces, padding is one write per character, and hexdump's row
+was about forty writes, so another writer's line could land inside one. It now
+holds output to the line in a 4 KiB buffer and writes whole lines at once: at a
+newline (everything through the last newline of a `put`, with what was held
+before it, as one write when it fits), when the buffer fills, before the latch
+is read (`failed`, `reader_gone` and `finish` flush first, so the answer covers
+everything put), on drop, and on `flush`, which a program calls before it
+waits with a prompt or a frame that ends with no newline. `put_whole` writes
+what is held and then its buffer in one write, newline or not: lantern's
+frames. A line longer than the buffer leaves in more than one write. The
+latch's three readers take `&mut self`. Rust's `Stdout` is a `LineWriter` the
+same way; Plan 9's print(2) writes once per call; C stdio line-buffers a
+terminal only. The host tests (`out_line_*`, `out_sink_latch_is_asked_after_the_flush`)
+drive the buffer and the latch under the `host-test` stubs.
+
 ## PermissionDenied from a hardware create (2026-12-14, operator vote M83)
 
 `Mmio::new`, `Irq::new` and `Dma::new` answer a refused authority -- no
@@ -643,7 +661,7 @@ claimed PER WRITE, so the fragment-per-syscall form let a concurrent console
 writer interleave mid-line (the torn-line the session gate's rc leg first hit).
 
 **`OutSink` is a filter's stdout, and the one place its failure becomes a
-status.** It writes through, stops writing at the first failure, and records
+status.** It writes whole lines (above), stops writing at the first failure, and records
 whether that write found the reader gone (`reader_gone()`: EPIPE, which the
 kernel returns for a pipe that has lost its reader). `finish(prog, status)`
 turns the outcome into the exit status: a reader that went away had what it

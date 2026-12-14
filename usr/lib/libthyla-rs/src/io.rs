@@ -660,51 +660,154 @@ pub fn err(buf: &[u8]) {
 /// what the exit status is. A write that failed because the reader went away
 /// (EPIPE) is latched the same way but is not an error: a filter stops there,
 /// silently, and exits as it would have.
+///
+/// Output is held to the line: whole lines leave in one write, so a line
+/// another writer's output lands beside stays whole however many `put`s or
+/// format pieces built it. What is held is written at a newline, when the
+/// buffer fills, before the latch is read (`failed`, `reader_gone`,
+/// `finish`), on drop, and on `flush` -- which a program calls before it waits
+/// with a prompt or a frame that ends with no newline. A line longer than the
+/// buffer leaves in more than one write.
 pub struct OutSink {
     out: Stdout,
+    line: LineBuf,
     failed: bool,
     reader_gone: bool,
+}
+
+/// How much of a line an `OutSink` holds before it writes.
+const OUT_LINE_MAX: usize = 4096;
+
+/// The bytes an `OutSink` holds until their line ends. `send` is handed each
+/// run that must leave now and answers whether it went; once it refuses, the
+/// caller stops.
+struct LineBuf {
+    held: [u8; OUT_LINE_MAX],
+    len: usize,
+}
+
+impl LineBuf {
+    const fn new() -> Self {
+        LineBuf { held: [0; OUT_LINE_MAX], len: 0 }
+    }
+
+    /// Everything through the last newline in `data` leaves now, with what
+    /// was held before it, as one run when it fits; the rest is held.
+    fn put(&mut self, data: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        match data.iter().rposition(|&b| b == b'\n') {
+            Some(i) => {
+                let (lines, rest) = data.split_at(i + 1);
+                self.hold(lines, send) && self.flush(send) && self.hold(rest, send)
+            }
+            None => self.hold(data, send),
+        }
+    }
+
+    /// Hold `run` beside what is held. One that does not fit sends what is
+    /// held first, and one longer than the buffer leaves whole, at once.
+    fn hold(&mut self, run: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        if self.len + run.len() <= OUT_LINE_MAX {
+            self.held[self.len..self.len + run.len()].copy_from_slice(run);
+            self.len += run.len();
+            return true;
+        }
+        if !self.flush(send) {
+            return false;
+        }
+        if run.len() > OUT_LINE_MAX {
+            return send(run);
+        }
+        self.held[..run.len()].copy_from_slice(run);
+        self.len = run.len();
+        true
+    }
+
+    fn flush(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        if self.len == 0 {
+            return true;
+        }
+        let n = self.len;
+        self.len = 0;
+        send(&self.held[..n])
+    }
 }
 
 impl OutSink {
     #[inline]
     #[must_use]
     pub fn new() -> Self {
-        OutSink { out: Stdout, failed: false, reader_gone: false }
+        OutSink { out: Stdout, line: LineBuf::new(), failed: false, reader_gone: false }
     }
 
-    /// Write all of `buf` to stdout. A no-op once a prior write has failed.
+    /// Queue all of `buf` for stdout; whole lines are written as they end. A
+    /// no-op once a prior write has failed.
     #[inline]
     pub fn put(&mut self, buf: &[u8]) {
         if self.failed {
             return;
         }
-        if let Err(e) = self.out.write_all(buf) {
-            self.failed = true;
-            self.reader_gone = e == Error::BrokenPipe;
+        let OutSink { out, line, failed, reader_gone } = self;
+        line.put(buf, &mut |run| Self::send(out, failed, reader_gone, run));
+    }
+
+    /// Write what is held now: a prompt, or a frame that ends with no newline,
+    /// before the program waits. A no-op once a prior write has failed.
+    pub fn flush(&mut self) {
+        if self.failed {
+            return;
+        }
+        let OutSink { out, line, failed, reader_gone } = self;
+        line.flush(&mut |run| Self::send(out, failed, reader_gone, run));
+    }
+
+    /// Write what is held, then all of `buf` in one write: a frame that must
+    /// arrive whole, newline or not. A no-op once a prior write has failed.
+    pub fn put_whole(&mut self, buf: &[u8]) {
+        self.flush();
+        if self.failed {
+            return;
+        }
+        let OutSink { out, failed, reader_gone, .. } = self;
+        Self::send(out, failed, reader_gone, buf);
+    }
+
+    fn send(out: &mut Stdout, failed: &mut bool, reader_gone: &mut bool, run: &[u8]) -> bool {
+        match out.write_all(run) {
+            Ok(()) => true,
+            Err(e) => {
+                *failed = true;
+                *reader_gone = e == Error::BrokenPipe;
+                false
+            }
         }
     }
 
     /// True once any write has failed: nothing more reaches stdout, so a
-    /// filter stops reading.
+    /// filter stops reading. What is held is written first, so the answer
+    /// covers everything put so far.
     #[inline]
     #[must_use]
-    pub fn failed(&self) -> bool {
+    pub fn failed(&mut self) -> bool {
+        self.flush();
         self.failed
     }
 
-    /// True if the failed write found the reader gone (EPIPE).
+    /// True if the failed write found the reader gone (EPIPE). What is held is
+    /// written first.
     #[inline]
     #[must_use]
-    pub fn reader_gone(&self) -> bool {
+    pub fn reader_gone(&mut self) -> bool {
+        self.flush();
         self.reader_gone
     }
 
     /// The exit status once the payload is written: `status`, unless a write
     /// failed for a reason other than the reader going away -- that is
-    /// reported (`prog: write error`) and exits 1.
+    /// reported (`prog: write error`) and exits 1. What is held is written
+    /// first.
     #[must_use]
-    pub fn finish(&self, prog: &str, status: i64) -> i64 {
+    pub fn finish(&mut self, prog: &str, status: i64) -> i64 {
+        self.flush();
         if self.failed && !self.reader_gone {
             let _ = stderr().write_fmt(format_args!("{}: write error\n", prog));
             return 1;
@@ -717,6 +820,12 @@ impl Default for OutSink {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for OutSink {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -867,5 +976,92 @@ mod tests {
         let listing = [b'm'; 5000];
         assert_eq!(read_rendered(&mut Windowed { all: &listing, off: 0 }).unwrap().len(), 2048);
         assert_eq!(slurp(&mut Windowed { all: &listing, off: 0 }).unwrap(), &listing[..]);
+    }
+
+    fn sent_by(lb: &mut LineBuf, puts: &[&[u8]], sent: &mut Vec<Vec<u8>>) {
+        for p in puts {
+            assert!(lb.put(p, &mut |r| {
+                sent.push(r.to_vec());
+                true
+            }));
+        }
+    }
+
+    #[test]
+    fn out_line_leaves_whole() {
+        // A hexdump row built from pieces, as core::fmt splits `{:02x} `.
+        let mut lb = LineBuf::new();
+        let mut sent = Vec::new();
+        sent_by(&mut lb, &[&b"0000 "[..], &b"de"[..], &b" "[..], &b"ad"[..], &b"\n00"[..]], &mut sent);
+        assert_eq!(sent, [b"0000 de ad\n".to_vec()]);
+        // The next line's start is held until its line ends or a flush asks.
+        assert_eq!(&lb.held[..lb.len], b"00");
+        assert!(lb.flush(&mut |r| {
+            sent.push(r.to_vec());
+            true
+        }));
+        assert_eq!(sent[1], b"00");
+        assert_eq!(lb.len, 0);
+        // Several lines in one put leave in one run.
+        sent.clear();
+        sent_by(&mut lb, &[&b"a"[..], &b"b\nc\nd"[..]], &mut sent);
+        assert_eq!(sent, [b"ab\nc\n".to_vec()]);
+    }
+
+    #[test]
+    fn out_line_full_and_long() {
+        let mut lb = LineBuf::new();
+        let mut sent = Vec::new();
+        // A run that fills the buffer exactly is held whole.
+        let full = [b'x'; OUT_LINE_MAX];
+        sent_by(&mut lb, &[&full[..]], &mut sent);
+        assert!(sent.is_empty());
+        // One more byte sends what is held, then holds the byte.
+        sent_by(&mut lb, &[&b"y"[..]], &mut sent);
+        assert_eq!(sent, [full.to_vec()]);
+        assert_eq!(&lb.held[..lb.len], b"y");
+        // A line longer than the buffer: what is held goes first, then the line whole.
+        sent.clear();
+        let mut long = [b'z'; OUT_LINE_MAX + 2];
+        long[OUT_LINE_MAX + 1] = b'\n';
+        sent_by(&mut lb, &[&long[..]], &mut sent);
+        assert_eq!(sent, [b"y".to_vec(), long.to_vec()]);
+        assert_eq!(lb.len, 0);
+    }
+
+    #[test]
+    fn out_line_stops_at_a_refused_send() {
+        let mut lb = LineBuf::new();
+        let mut calls = 0;
+        assert!(!lb.put(b"one\ntwo\n", &mut |_| {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 1);
+        assert_eq!(lb.len, 0);
+    }
+
+    #[test]
+    fn out_sink_latch_is_asked_after_the_flush() {
+        // Under the host-test stubs every write fails. A put with no newline
+        // writes nothing, so nothing has failed yet; asking the latch flushes
+        // the held bytes first, and that write fails.
+        let mut held = OutSink::new();
+        held.put(b"no newline yet");
+        assert!(!held.failed);
+        assert!(held.failed());
+        assert!(!held.reader_gone());
+        // The control, one variable away: a newline writes at once.
+        let mut line = OutSink::new();
+        line.put(b"a line\n");
+        assert!(line.failed);
+        // put_whole writes at once, newline or not.
+        let mut whole = OutSink::new();
+        whole.put_whole(b"a frame");
+        assert!(whole.failed);
+        // finish flushes too: the held write's failure is reported.
+        let mut fin = OutSink::new();
+        fin.put(b"tail");
+        assert_eq!(fin.finish("t", 0), 1);
     }
 }
