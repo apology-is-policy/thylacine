@@ -23,6 +23,39 @@ needed the operator.
 
 ---
 
+## 2026-12-14 (corona, 09:16Z-11:04Z): the battery's fifteen new survivors, and four older gaps found probing them
+
+run36's battery on fin36 (s33/disc36.out) left 15 survivors its predecessors had killed (OPEN-BUGS S29-83). For each I
+ran its old killing row on fin36 with and without the mutant (scratchpad onecase.py) and asked what now answers first.
+
+- Three groups were the round's own fixes answering earlier. The `_Atomic` arms of MAY_CAST (r38:f1-f3) and its bounds,
+  parameter lists and keyword shortcut (r34:d3 d4 b11) sat behind patch25l's type parser, which reads `(_Atomic u32 *)`
+  itself; rows with a typedef's name the text cannot see reach them again (s33/k35/kx39a, kx39c).
+- The formed-call arms (r19:f13, r20:f2 f3 f10, rv17:MU49) are fin30's code byte for byte; every row that killed them
+  handed a declaration to a call through `#define LP (`, and since S29-62 a macro leaving a group open makes the
+  declaration after it doubtful by itself (kx39b FB1: red on fin35+, clean on fin30-34). Rows with no opener -- the
+  formed call's index, `ID(ID(G))(p, y)[0]`, `ID(G E2())(p, y)[0]` -- kill all five.
+- Two arms were dead: control_group() lost its only caller with patch25h, and unseen_name()'s digit test is answered by
+  both callers first. Removed (wit32/patch25r).
+
+Wrong turn worth keeping: I first read r19:f13 as subsumed because every variadic-tail variant I built stayed red under
+it. The arm was alive; only the consumer I was probing had been masked. A different consumer of the same function
+(the index of a formed call) killed it in one shape.
+
+Probing r35:h10 and r19:g19 found four older text gaps, all fin30-fin36, all reported by clang's leg:
+S29-84 an opener macro after a function-like macro's name inside an argument calls it at the rescan
+(`IDV(G LP p, y RP)[0]`) -- listed, and the docstring's "`#define OPENP (` opens none" corrected; S29-85 `x * a, *p;`
+joins the listed `x * *p;`; S29-86 the `&` readers asked bindings that skip a declaration of a type the text cannot
+read (`myint cnt_t = 1; (cnt_t) & *g` read nothing) -- fixed with a loose set for them; S29-87 a declaration in a never
+compiled #if branch hid a cast in the compiled one -- fixed by clipping may_cast()'s strict bindings to their branch
+(wit32/patch25s). With the clip, r35:h10 reaches only may_cast() within one configuration: argued.
+
+f38a bfcc7627 (wit32/build40.sh: 25r, 25s, gen32 21 rows, doc34): anchors of the 898 battery mutants vs fin36 -- exactly
+9 change (7 successors in muts_r38s, e9/u1 gone). chain39: self-test 2246; gen32's rows 21/21 clang's classes; kc41 32
+run, all killed but the control, g19 and h10 (argued), h4s (r35:h4's successor, argued since round 24) and s9 (open).
+The mask comparison rg39 (fin36 vs f38a, every shape) is still running. Not yet promoted; nothing in the ow tree
+committed.
+
 ## 2026-12-10 (corona, 13:33Z-18:12Z): the self-audit's second part finds that two of its own fixes opened masks
 
 After the 13:33Z self-compaction chain37b was checking f37f (13:30:28Z start). I kept prosecuting the pre-round fixes beside it, in the mask direction the round 26 brief names for `&`: a group the text reads as a cast that C reads as an expression turns `(x) & *g` from an and (an access) into an address (none). Probes s33/k35/kx38a-kx38f, every shape classed against clang on fin30, fin35/f37f and the patched copy (scratchpad r26self/kx38*.out).
