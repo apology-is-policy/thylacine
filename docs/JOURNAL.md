@@ -1234,6 +1234,48 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-14 15:00Z to 15:39Z: (dy) part 2 -- each test gets a directory; macOS nftw will not remove a file
+
+(dy) part 2 is the /tmp leak in Stratum's tests. The design I had written
+(OPEN-BUGS line 2970: every name ends "_<pid>.<ext>", the parent sweeps by
+pid) needed an argument that no counter, seed or tag in a name could read
+as another run's pid. A survey of 625e6638 found 139 "/tmp/" lines in 45
+files, 118 formats, 68 of them not in that shape, two not even prefixed
+stm, and a fixed socket name two concurrent binaries could share. I
+changed the design to one that needs no such argument: each test's child
+makes /tmp/stm_t<pid> and the parent removes it whole once waitpid has the
+child, so a crash or a kill leaves nothing (Stratum branch dy2, WIP 1
+267e6200). The conversion was 108 sites by script and 34 by hand;
+tools/check-test-tmp.py fails any test literal that starts with /tmp (141
+on the base tree, 0 after).
+
+aux held the workstation until ~18:52Z, so WIP 1 went to CI first
+(ci/dy2-1) after a syntax-only compile of the 47 changed files; aux then
+finished early and the lease came at 15:26Z. The first full suite: 97/99,
+and the census before and after was 564 and 564 -- **the start sweep had
+removed nothing.** The sweep witness had the reason: its count of removed
+entries passed (4) while its check that the old file was gone failed.
+macOS nftw answers ENOTDIR for a root that is not a directory, so rm_tree
+removed directories and never a file or a socket -- every legacy entry --
+and the sweep counted what it tried, not what went. The count assertion
+alone would have passed a sweep that deletes nothing; the gone() check on
+each entry is what caught it. repro_342 was the other red: it runs its own
+main(), so it never had a test directory, and its key file went to "/".
+WIP 2 (498bf718): rm_tree unlinks non-directories itself, the sweep counts
+only what is gone, a runner-less program gets a directory of its own on
+first use, and nftw no longer crosses a mount. After it the sweep removed
+72 legacy entries and kept 492. My first look at those 492 used
+`find -newermt '-6 hours'`, which said none was that young; stat says they
+were made at 11:10 local today by the old code's own runs, under 6 h old,
+so keeping them is right and the find check was the wrong instrument.
+
+Also this stretch: aux landed M73-M75 on Thylacine main (64881893a) and
+lifted the 0346 hold, which was its own request; the Stratum pin bump may
+land when its checks pass.
+
+Running at the cut: the full suite on WIP 2 with the census, then 6
+harness mutants (dychain.sh), under the workstation lease; CI on WIP 1.
+
 ### 2026-12-14 13:56Z to 15:00Z: (dz) closed -- (dz-b) landed; a mutant every test passed
 
 **(dz-b) landed on Stratum main as 625e6638** (the squash of dzb WIP 1-3,
