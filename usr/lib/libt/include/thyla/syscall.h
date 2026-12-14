@@ -742,10 +742,12 @@ static inline long t_putstr(const char *s) {
 // memory range [pa, pa+size). Returns a non-negative handle index on
 // success; -EACCES when the caller lacks the CAP_HW_CREATE capability, the
 // range is outside its allowance, or a revoke wins the race to the commit;
-// -EMFILE on a full handle table; -1 on:
-//   - EINVAL (pa or size not page-aligned, size == 0, rights invalid)
-//   - EBUSY (PA range overlaps an already-claimed range)
-//   - EOOM
+// -EMFILE on a full handle table; otherwise:
+//   - -EINVAL (pa or size not page-aligned, size == 0, rights invalid, a
+//     range past the PA bound or over RAM)
+//   - -EBUSY (PA range overlaps an already-claimed range, a kernel one included)
+//   - -ENOSPC (the kernel's claim table is full)
+//   - -ENOMEM
 //
 // Pinned by specs/handles.tla::HwResourceExclusive + ::HwHandleImpliesCap.
 __attribute__((always_inline))
@@ -766,8 +768,9 @@ static inline long t_mmio_create(unsigned long pa, unsigned long size,
 
 // t_irq_create — allocate a KObj_IRQ handle subscribing to GIC `intid`.
 // Returns a non-negative handle index on success; -EACCES and -EMFILE as
-// t_mmio_create; -1 on EINVAL / EBUSY / OOM. Pinned by HwResourceExclusive +
-// HwHandleImpliesCap.
+// t_mmio_create; -EINVAL for bad rights, an SGI/PPI or an INTID past the GIC;
+// -EBUSY for a line already claimed or held by PCI routing, the MSI pool or the
+// kernel; -ENOMEM. Pinned by HwResourceExclusive + HwHandleImpliesCap.
 __attribute__((always_inline))
 static inline long t_irq_create(unsigned long intid, unsigned long rights) {
     register long x0 __asm__("x0") = (long)intid;
@@ -865,7 +868,7 @@ static inline long t_mmio_map(long h, unsigned long vaddr, unsigned long prot) {
 // kernel-allocated contiguous pinned memory. Requires T_RIGHT_HW_CREATE
 // capability. Size must be > 0 and ≤ 1 MiB at v1.0; kernel page-aligns
 // up. Returns a non-negative handle index on success; -EACCES and -EMFILE
-// as t_mmio_create; -1 on EINVAL (bad size) / EOOM. The buffer's PA is
+// as t_mmio_create; -EINVAL (bad size or rights) / -ENOMEM. The buffer's PA is
 // chosen by the kernel and stable for the handle's lifetime.
 //
 // Pinned by specs/handles.tla::HwHandleImpliesCap +
@@ -1786,8 +1789,10 @@ _Static_assert(__builtin_offsetof(struct t_pci_info, shm)     == 208, "t_pci_inf
 // 32 the 0-based enumeration-order instance selecting the nth same-id
 // function. A bare id is nth 0 = the first match. Returns a non-negative
 // KOBJ_PCI handle (fixed rights R|W|MAP, non-transferable) on success; -EACCES
-// and -EMFILE as t_mmio_create; -1 on not-found (an over-large nth included) /
-// already-claimed / BAR-assign failure / OOM. Requires T_RIGHT_HW_CREATE.
+// and -EMFILE as t_mmio_create; -EINVAL for an id past 16 bits; -ENODEV for
+// no such function (an over-large nth included); -EBUSY if claimed; -ENOSPC
+// for a full claim table or BAR window; -EIO for a function that fails its
+// setup; -ENOMEM. Requires T_RIGHT_HW_CREATE.
 __attribute__((always_inline))
 static inline long t_pci_claim(unsigned long virtio_device_id) {
     register long x0 __asm__("x0") = (long)virtio_device_id;

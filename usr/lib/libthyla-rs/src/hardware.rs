@@ -82,14 +82,12 @@ use crate::{
 // Error mapping helper.
 // =============================================================================
 //
-// The HW-handle syscalls (SYS_MMIO_CREATE / SYS_MMIO_MAP /
-// SYS_IRQ_CREATE / SYS_IRQ_WAIT / SYS_DMA_CREATE / SYS_DMA_MAP) return
-// -1 as a flat error sentinel for a structural rejection: out-of-range /
-// overlap / page-misaligned / IPS-bound / not-found. Map -1 to
-// `InvalidArgument` as the closest catch-all. The creates refuse authority
-// (no CAP_HW_CREATE, outside the driver's allowance, a revoke at the commit)
-// with -EACCES and a full handle table with -EMFILE; those route through
-// `from_syscall_return`, so a refusal reads `PermissionDenied`.
+// The HW-handle calls that are not creates (SYS_MMIO_MAP / SYS_IRQ_WAIT /
+// SYS_DMA_MAP) return -1 as a flat error sentinel for a structural
+// rejection. Map -1 to `InvalidArgument` as the closest catch-all. The
+// creates answer an -errno per cause -- EACCES for authority, EMFILE for a
+// full handle table, EINVAL, EBUSY, ENOSPC, ENOMEM -- and those route through
+// `from_syscall_return`.
 #[inline]
 fn hw_error(rc: i64) -> Error {
     if rc == -1 {
@@ -260,9 +258,11 @@ impl Mmio {
     /// `Rights::READ` or `Rights::WRITE` (plus `Rights::MAP` -- the
     /// kernel `SYS_MMIO_MAP` handler checks for MAP on the handle).
     ///
-    /// On error, returns `Err(Error::PermissionDenied)` when the kernel
-    /// refuses the authority (no capability, outside the allowance) and
-    /// `Err(Error::InvalidArgument)` for the flat -1 of any other rejection.
+    /// On error, returns the kernel's cause: `Err(Error::PermissionDenied)`
+    /// when it refuses the authority (no capability, outside the allowance),
+    /// `Err(Error::Busy)` for a claimed range, `Err(Error::NoSpace)` for a full
+    /// claim table, `Err(Error::InvalidArgument)` for a bad range or a map
+    /// the kernel rejects.
     ///
     /// # Safety
     ///

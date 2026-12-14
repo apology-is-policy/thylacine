@@ -244,7 +244,7 @@ void test_account_dma_charges_whole_blocks_outside_the_pool(void) {
     struct MemoryAccount *root = account_root();
     u64 root0 = alloc_of(root);
     u32 pool0 = capacity_pool_charged();
-    struct KObj_DMA *k = kobj_dma_create(3 * PAGE_SIZE);
+    struct KObj_DMA *k = kobj_dma_create(3 * PAGE_SIZE, NULL);
     TEST_ASSERT(k != NULL, "three pages of DMA");
     TEST_EXPECT_EQ(k->blk[0].order, 2u, "rounded up to a block of four");
     TEST_EXPECT_EQ(alloc_of(root), root0 + 4u, "the ledger pays for four");
@@ -311,7 +311,7 @@ void test_account_ledger_reconciles_with_the_pool(void) {
 
     struct Burrow *b = burrow_create_anon(4 * PAGE_SIZE, false);
     TEST_ASSERT(b != NULL, "pool pages");
-    struct KObj_DMA *k = kobj_dma_create(3 * PAGE_SIZE);
+    struct KObj_DMA *k = kobj_dma_create(3 * PAGE_SIZE, NULL);
     TEST_ASSERT(k != NULL, "raw pages");
     settled = ledger_settled(&ledger, &pool);
     TEST_EXPECT_EQ(ledger, (u64)pool, "the share follows pool pages and ignores raw ones");
@@ -328,7 +328,7 @@ void test_account_ledger_reconciles_with_the_pool(void) {
 // every PG_USER block and every thread's pool pages are the pool and nothing else is.
 void test_account_blocks_that_exist_are_the_ledger(void) {
     struct Burrow *b = burrow_create_anon(4 * PAGE_SIZE, false);
-    struct KObj_DMA *k = kobj_dma_create(3 * PAGE_SIZE);
+    struct KObj_DMA *k = kobj_dma_create(3 * PAGE_SIZE, NULL);
     u64 alloc = 0, meta = 0, sponsored = 0, pooled = 0;
     u32 charged = 0;
     bool steady = false;

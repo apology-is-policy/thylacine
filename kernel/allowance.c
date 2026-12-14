@@ -18,6 +18,7 @@
 #include <thylacine/allowance.h>
 #include <thylacine/errno.h>
 #include <thylacine/proc.h>
+#include <thylacine/thread.h>
 #include <thylacine/handle.h>
 #include "../mm/slub.h"
 
@@ -95,6 +96,21 @@ static struct Proc *g_revoke_at_commit;
 
 struct Proc *allowance_revoke_at_commit_for_test(struct Proc *p) {
     return __atomic_exchange_n(&g_revoke_at_commit, p, __ATOMIC_RELAXED);
+}
+
+static struct Proc *g_hw_fault[HW_FAULT_COUNT];
+
+struct Proc *hw_create_fault_arm_for_test(enum hw_fault f, struct Proc *p) {
+    if ((u32)f >= (u32)HW_FAULT_COUNT) return NULL;
+    return __atomic_exchange_n(&g_hw_fault[f], p, __ATOMIC_RELAXED);
+}
+
+bool hw_create_fault_take_for_test(enum hw_fault f) {
+    struct Thread *t = current_thread();
+    struct Proc *armed = t ? t->proc : NULL;
+    if (!armed || (u32)f >= (u32)HW_FAULT_COUNT) return false;
+    return __atomic_compare_exchange_n(&g_hw_fault[f], &armed, NULL, false,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 #endif
 

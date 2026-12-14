@@ -191,10 +191,16 @@ void kobj_pci_init(void);
 // loop) / SLUB OOM / claim-table full. Every partial side effect is rolled
 // back on failure (the device is left quiesced + re-claimable).
 //
+// A non-NULL err receives the cause: -T_E_NODEV for no such function (or
+// before init), -T_E_BUSY for a claimed one, -T_E_NOSPC for a full claim table
+// or a used-up BAR window, -T_E_IO for a function that fails its setup (a BAR,
+// its capability list, its transport reset or MSI-X table), -T_E_NOMEM for
+// OOM or a failed control mapping; 0 on success.
+//
 // On success the caller owns the refcount=1 reference; balance with
 // kobj_pci_unref. The (bus,dev,fn) exclusivity + the per-BAR PA claims persist
 // until the last unref.
-struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth);
+struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth, int *err);
 
 // Read-only (bus,dev,fn) resolution for a (virtio_device_id, nth) pair -- the
 // same nth (0-based, enumeration-order) match kobj_pci_claim picks (the

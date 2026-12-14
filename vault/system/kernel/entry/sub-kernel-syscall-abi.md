@@ -26,6 +26,20 @@ design:
 created: 2026-08-03
 updated: 2026-12-14
 ---
+## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
+
+A behaviour change on existing numbers 2, 3, 6, 76, 99, 106 and 122: every
+refusal that answered the flat -1 answers an errno -- -22 EINVAL for a bad
+argument or an inadmissible kind, -16 EBUSY for a resource another owner holds,
+-19 ENODEV for no such PCI function, -28 ENOSPC for a full claim table or BAR
+window, -5 EIO for a PCI function that fails its setup, -12 ENOMEM, and for
+the seat import -13 EACCES (not the seat service), -9 EBADF (not its
+connection) and -2 ENOENT (one answer for an unregistered, dead or other
+peer's share). No caller changes behaviour: each tests `< 0`. libthyla-rs reads
+ENODEV as `Error::Other(19)`; it has no variant for it. The kernel `syscall.h`,
+libt and libthyla-rs doc comments and ERRORS.md's rows say the answers. The
+mechanism: [[sub-kernel-syscall-dispatch]].
+
 ## The hardware creates answer EACCES for a refused authority (2026-12-14, operator vote M83)
 
 A behaviour change on existing numbers 2, 3, 6, 76, 99, 106 and 122 (the MMIO,

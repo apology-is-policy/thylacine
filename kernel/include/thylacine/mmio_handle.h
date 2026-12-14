@@ -82,10 +82,15 @@ void kobj_mmio_reserve_kernel_ranges(void);
 //   - g_mmio_claims storage full (KOBJ_MMIO_MAX claims at v1.0).
 //   - SLUB OOM.
 //
+// A non-NULL err receives the cause: -T_E_INVAL for a bad or RAM range,
+// -T_E_BUSY for an overlap (a kernel reservation included), -T_E_NOSPC for
+// a full claim table, -T_E_NOMEM for OOM, -T_E_NODEV before kobj_mmio_init;
+// 0 on success.
+//
 // On success, the caller owns the returned reference (refcount=1);
 // balance with kobj_mmio_unref. The PA range stays
 // claimed until the last unref drops the refcount to zero.
-struct KObj_MMIO *kobj_mmio_create(u64 pa, size_t size);
+struct KObj_MMIO *kobj_mmio_create(u64 pa, size_t size, int *err);
 
 // Refcount ops. Mirror burrow_ref / kobj_irq_ref.
 void kobj_mmio_ref(struct KObj_MMIO *k);

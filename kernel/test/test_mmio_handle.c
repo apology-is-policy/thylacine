@@ -9,6 +9,7 @@
 
 #include "test.h"
 #include <thylacine/dtb.h>
+#include <thylacine/errno.h>
 
 #include <thylacine/extinction.h>
 #include <thylacine/mmio_handle.h>
@@ -26,7 +27,7 @@
 #define TEST_MMIO_SIZE   0x1000ull        // 1 page
 
 void test_mmio_handle_create_basic(void) {
-    struct KObj_MMIO *k = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE);
+    struct KObj_MMIO *k = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE, NULL);
     TEST_ASSERT(k != NULL, "kobj_mmio_create returned NULL");
     TEST_EXPECT_EQ(k->pa, (u64)TEST_MMIO_PA_A, "wrong pa");
     TEST_EXPECT_EQ(k->size, (size_t)TEST_MMIO_SIZE, "wrong size");
@@ -36,37 +37,37 @@ void test_mmio_handle_create_basic(void) {
 
 void test_mmio_handle_create_misaligned_rejected(void) {
     // pa not page-aligned
-    struct KObj_MMIO *k1 = kobj_mmio_create(TEST_MMIO_PA_A + 1, TEST_MMIO_SIZE);
+    struct KObj_MMIO *k1 = kobj_mmio_create(TEST_MMIO_PA_A + 1, TEST_MMIO_SIZE, NULL);
     TEST_ASSERT(k1 == NULL, "expected NULL for misaligned pa");
 
     // size not page-aligned
-    struct KObj_MMIO *k2 = kobj_mmio_create(TEST_MMIO_PA_A, 1);
+    struct KObj_MMIO *k2 = kobj_mmio_create(TEST_MMIO_PA_A, 1, NULL);
     TEST_ASSERT(k2 == NULL, "expected NULL for misaligned size");
 }
 
 void test_mmio_handle_create_zero_size_rejected(void) {
-    struct KObj_MMIO *k = kobj_mmio_create(TEST_MMIO_PA_A, 0);
+    struct KObj_MMIO *k = kobj_mmio_create(TEST_MMIO_PA_A, 0, NULL);
     TEST_ASSERT(k == NULL, "expected NULL for size=0");
 }
 
 void test_mmio_handle_create_overflow_rejected(void) {
     // pa + size would overflow u64
-    struct KObj_MMIO *k = kobj_mmio_create((u64)-PAGE_SIZE, PAGE_SIZE * 2);
+    struct KObj_MMIO *k = kobj_mmio_create((u64)-PAGE_SIZE, PAGE_SIZE * 2, NULL);
     TEST_ASSERT(k == NULL, "expected NULL for pa+size overflow");
 }
 
 // Two creates for the SAME pa range — the second must fail with
 // HwResourceExclusive enforcement.
 void test_mmio_handle_create_overlap_rejected(void) {
-    struct KObj_MMIO *k1 = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE);
+    struct KObj_MMIO *k1 = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE, NULL);
     TEST_ASSERT(k1 != NULL, "first create should succeed");
 
-    struct KObj_MMIO *k2 = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE);
+    struct KObj_MMIO *k2 = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE, NULL);
     TEST_ASSERT(k2 == NULL, "second create on same pa should be rejected (HwResourceExclusive)");
 
     // Partial overlap should also be rejected — start of B falls in A's range.
     struct KObj_MMIO *k3 = kobj_mmio_create(TEST_MMIO_PA_A + (TEST_MMIO_SIZE / 2),
-                                            TEST_MMIO_SIZE);
+                                            TEST_MMIO_SIZE, NULL);
     TEST_ASSERT(k3 == NULL, "partial overlap should be rejected");
 
     kobj_mmio_unref(k1);
@@ -77,10 +78,10 @@ void test_mmio_handle_create_overlap_rejected(void) {
 // They share only the boundary at PA_A + SIZE, which is open in k1 and
 // closed-start in k2 — not an overlap.
 void test_mmio_handle_create_adjacent_ok(void) {
-    struct KObj_MMIO *k1 = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE);
+    struct KObj_MMIO *k1 = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE, NULL);
     TEST_ASSERT(k1 != NULL, "k1 create failed");
     struct KObj_MMIO *k2 = kobj_mmio_create(TEST_MMIO_PA_A + TEST_MMIO_SIZE,
-                                            TEST_MMIO_SIZE);
+                                            TEST_MMIO_SIZE, NULL);
     TEST_ASSERT(k2 != NULL, "k2 create (adjacent to k1) should succeed");
     kobj_mmio_unref(k1);
     kobj_mmio_unref(k2);
@@ -111,12 +112,12 @@ void test_mmio_handle_create_over_ram_rejected(void) {
 
     struct page *pg = alloc_pages(0, KP_ZERO);
     TEST_ASSERT(pg != NULL, "alloc a RAM page");
-    struct KObj_MMIO *over_page = kobj_mmio_create(page_to_pa(pg), PAGE_SIZE);
+    struct KObj_MMIO *over_page = kobj_mmio_create(page_to_pa(pg), PAGE_SIZE, NULL);
     free_pages(pg, 0);
-    struct KObj_MMIO *first    = kobj_mmio_create(base, PAGE_SIZE);
-    struct KObj_MMIO *last     = kobj_mmio_create(end - PAGE_SIZE, PAGE_SIZE);
-    struct KObj_MMIO *straddle = kobj_mmio_create(end - PAGE_SIZE, 2 * PAGE_SIZE);
-    struct KObj_MMIO *past     = kobj_mmio_create(end, PAGE_SIZE);
+    struct KObj_MMIO *first    = kobj_mmio_create(base, PAGE_SIZE, NULL);
+    struct KObj_MMIO *last     = kobj_mmio_create(end - PAGE_SIZE, PAGE_SIZE, NULL);
+    struct KObj_MMIO *straddle = kobj_mmio_create(end - PAGE_SIZE, 2 * PAGE_SIZE, NULL);
+    struct KObj_MMIO *past     = kobj_mmio_create(end, PAGE_SIZE, NULL);
     bool r_page = over_page != NULL, r_first = first != NULL, r_last = last != NULL;
     bool r_straddle = straddle != NULL, r_past = past != NULL;
     if (over_page) kobj_mmio_unref(over_page);
@@ -135,11 +136,11 @@ void test_mmio_handle_create_over_ram_rejected(void) {
 // After unref, the claim slot is freed and a subsequent create on the
 // same PA should succeed.
 void test_mmio_handle_create_unref_releases_slot(void) {
-    struct KObj_MMIO *k1 = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE);
+    struct KObj_MMIO *k1 = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE, NULL);
     TEST_ASSERT(k1 != NULL, "k1 create failed");
     kobj_mmio_unref(k1);
 
-    struct KObj_MMIO *k2 = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE);
+    struct KObj_MMIO *k2 = kobj_mmio_create(TEST_MMIO_PA_A, TEST_MMIO_SIZE, NULL);
     TEST_ASSERT(k2 != NULL, "k2 (after k1 unref) should succeed");
     kobj_mmio_unref(k2);
 }
@@ -159,12 +160,14 @@ void test_mmio_handle_create_kernel_reserved_rejected(void) {
     // GIC distributor on QEMU virt: PA 0x08000000, 64 KiB. The
     // reservation is page-aligned outward so the entire range is
     // protected. A kobj_mmio_create at the exact GIC PA must fail.
-    struct KObj_MMIO *k = kobj_mmio_create(0x08000000ull, PAGE_SIZE);
+    int egic = 0;
+    struct KObj_MMIO *k = kobj_mmio_create(0x08000000ull, PAGE_SIZE, &egic);
     TEST_ASSERT(k == NULL,
                 "kobj_mmio_create on GIC distributor PA must be rejected");
+    TEST_EXPECT_EQ(egic, -T_E_BUSY, "a kernel reservation is a claim: EBUSY");
 
     // PL011 UART: PA 0x09000000, 4 KiB. Also reserved.
-    struct KObj_MMIO *k2 = kobj_mmio_create(0x09000000ull, PAGE_SIZE);
+    struct KObj_MMIO *k2 = kobj_mmio_create(0x09000000ull, PAGE_SIZE, NULL);
     TEST_ASSERT(k2 == NULL,
                 "kobj_mmio_create on PL011 UART PA must be rejected");
 
@@ -176,11 +179,11 @@ void test_mmio_handle_create_kernel_reserved_rejected(void) {
     //     create overlapping it must be rejected too, or a CAP_HW_CREATE
     //     driver could scribble on kernel IRQ state -- same I-5 hazard.
     if (gic_version() == GIC_VERSION_V2) {
-        struct KObj_MMIO *k3 = kobj_mmio_create(gic_cpu_iface_pa(), PAGE_SIZE);
+        struct KObj_MMIO *k3 = kobj_mmio_create(gic_cpu_iface_pa(), PAGE_SIZE, NULL);
         TEST_ASSERT(k3 == NULL,
                     "kobj_mmio_create on GICv2 cpu-interface PA must be rejected");
     } else {
-        struct KObj_MMIO *k3 = kobj_mmio_create(0x08090000ull, 0x20000ull);
+        struct KObj_MMIO *k3 = kobj_mmio_create(0x08090000ull, 0x20000ull, NULL);
         TEST_ASSERT(k3 == NULL,
                     "kobj_mmio_create overlapping GIC redist must be rejected");
     }
@@ -191,7 +194,7 @@ void test_mmio_handle_create_kernel_reserved_rejected(void) {
                        "the DTB names no MSI controller"))
         return;
     for (u32 i = 0; dtb_msi_controller_n(i, &msi); i++) {
-        TEST_ASSERT(!kobj_mmio_create(msi.pa & ~4095ull, 4096),
+        TEST_ASSERT(!kobj_mmio_create(msi.pa & ~4095ull, 4096, NULL),
                     "MSI controller page must never be claimable by EL0");
     }
 }
@@ -210,14 +213,14 @@ void test_mmio_handle_create_kernel_reserved_rejected(void) {
 // and user VA in a user-mapped Burrow). Cleanup via unref.
 void test_mmio_handle_virtio_mmio_claimable(void) {
     // Last virtio-mmio page on QEMU virt. Page-aligned, full page span.
-    struct KObj_MMIO *k = kobj_mmio_create(0x0a003000ull, PAGE_SIZE);
+    struct KObj_MMIO *k = kobj_mmio_create(0x0a003000ull, PAGE_SIZE, NULL);
     TEST_ASSERT(k != NULL,
                 "virtio-mmio PA must be claimable post-P4-Ic5b1a "
                 "(was rejected pre-refinement due to over-broad R10 F154)");
     kobj_mmio_unref(k);
 
     // First virtio-mmio page (covers slots 0..7). Same expectation.
-    struct KObj_MMIO *k2 = kobj_mmio_create(0x0a000000ull, PAGE_SIZE);
+    struct KObj_MMIO *k2 = kobj_mmio_create(0x0a000000ull, PAGE_SIZE, NULL);
     TEST_ASSERT(k2 != NULL,
                 "first virtio-mmio slot page must also be claimable");
     kobj_mmio_unref(k2);
@@ -233,14 +236,14 @@ void test_mmio_handle_create_out_of_ips_rejected(void) {
     u32 bits = mmu_pa_bits();
     TEST_ASSERT(bits >= 32 && bits <= 40, "premise: a physical address size the kernel can program");
     u64 top = (u64)1 << bits;
-    struct KObj_MMIO *k = kobj_mmio_create(top, PAGE_SIZE);
+    struct KObj_MMIO *k = kobj_mmio_create(top, PAGE_SIZE, NULL);
     // The first page is valid, the second is past the bound.
-    struct KObj_MMIO *k2 = kobj_mmio_create(top - PAGE_SIZE, 2 * PAGE_SIZE);
+    struct KObj_MMIO *k2 = kobj_mmio_create(top - PAGE_SIZE, 2 * PAGE_SIZE, NULL);
     bool past = k != NULL, crossing = k2 != NULL;
     if (k)  kobj_mmio_unref(k);
     if (k2) kobj_mmio_unref(k2);
     // Control: the last page under the bound can be claimed.
-    struct KObj_MMIO *k3 = kobj_mmio_create(top - PAGE_SIZE, PAGE_SIZE);
+    struct KObj_MMIO *k3 = kobj_mmio_create(top - PAGE_SIZE, PAGE_SIZE, NULL);
     bool last_ok = k3 != NULL;
     if (k3) kobj_mmio_unref(k3);
     TEST_ASSERT(!past, "a claim at the first address past the physical address size is refused");
@@ -255,7 +258,7 @@ void test_mmio_handle_double_unref_extincts(void) {
     u64 created_before = kobj_mmio_total_created();
     u64 live_before    = kobj_mmio_live_count();
 
-    struct KObj_MMIO *k = kobj_mmio_create(TEST_MMIO_PA_B, TEST_MMIO_SIZE);
+    struct KObj_MMIO *k = kobj_mmio_create(TEST_MMIO_PA_B, TEST_MMIO_SIZE, NULL);
     TEST_ASSERT(k != NULL, "create failed");
     TEST_EXPECT_EQ(kobj_mmio_total_created(), created_before + 1,
                    "total_created didn't increment");

@@ -125,11 +125,11 @@ Generated — do not edit between the markers (`quaestor render`).
 ## Recent changes
 
 - 2026-12-14 [[chg-2026-12-14-hw-creates-answer-eacces]] — The hardware creates refuse authority with EACCES, the commit's answer given once
+- 2026-12-14 [[chg-2026-12-14-hw-creates-errno-per-cause]] — The hardware creates answer an errno per cause
 - 2026-12-14 [[chg-2026-12-14-kick-looks-past-pinned]] — The busy-tick kick looks past pinned threads: its surplus is try_steal's own predicate
 - 2026-12-14 [[chg-2026-12-14-only-a-dead-thread-is-freed]] — thread_free refuses a readied thread that has not exited; tests claim a queued thread off its tree first
 - 2026-12-14 [[chg-2026-12-14-outsink-line-buffered]] — OutSink holds output to the line: a row built from pieces leaves in one write
 - 2026-12-14 [[chg-2026-12-14-test-phase-placement-stays-home]] — The in-kernel test phase keeps a woken thread on the waking CPU on any topology
 - 2026-12-14 [[chg-2026-12-14-ubsan-headroom-fixtures]] — The large test statics move to the heap: test_fixture for what a kernel thread may still reach
 - 2026-11-20 [[chg-2026-11-20-arm-on-ipi]] — A secondary's first IPI after the preemption flag arms its tick: the boot-transition window closed
-- 2026-11-20 [[chg-2026-11-20-newidle-pull]] — An idle CPU steals before it parks: the newidle pull, the one path TI-4 left with no steal
 <!-- generated:end -->

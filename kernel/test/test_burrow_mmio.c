@@ -24,7 +24,7 @@
 #define TEST_BURROW_SIZE 0x2000ull       // 2 pages
 
 void test_burrow_mmio_create_basic(void) {
-    struct KObj_MMIO *km = kobj_mmio_create(TEST_BURROW_PA, TEST_BURROW_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(TEST_BURROW_PA, TEST_BURROW_SIZE, NULL);
     TEST_ASSERT(km != NULL, "kobj_mmio_create failed");
 
     struct Burrow *b = burrow_create_mmio(km);
@@ -56,7 +56,7 @@ void test_burrow_mmio_create_null_rejected(void) {
 void test_burrow_mmio_create_holds_kobj_ref(void) {
     u64 live_before = kobj_mmio_live_count();
 
-    struct KObj_MMIO *km = kobj_mmio_create(TEST_BURROW_PA, TEST_BURROW_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(TEST_BURROW_PA, TEST_BURROW_SIZE, NULL);
     TEST_ASSERT(km != NULL, "kobj_mmio_create failed");
     TEST_EXPECT_EQ(kobj_mmio_live_count(), live_before + 1,
                    "kobj_mmio_create didn't bump live");
@@ -84,7 +84,7 @@ void test_burrow_mmio_create_holds_kobj_ref(void) {
 void test_burrow_mmio_unref_releases_kobj_ref(void) {
     u64 live_before = kobj_mmio_live_count();
 
-    struct KObj_MMIO *km = kobj_mmio_create(TEST_BURROW_PA, TEST_BURROW_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(TEST_BURROW_PA, TEST_BURROW_SIZE, NULL);
     TEST_ASSERT(km != NULL, "kobj_mmio_create failed");
     struct Burrow *b = burrow_create_mmio(km);
     TEST_ASSERT(b != NULL, "burrow_create_mmio failed");
@@ -103,7 +103,7 @@ void test_burrow_mmio_unref_releases_kobj_ref(void) {
 // burrow_acquire_mapping works for MMIO Burrows (the dual-count
 // mechanics are type-independent).
 void test_burrow_mmio_acquire_mapping_works(void) {
-    struct KObj_MMIO *km = kobj_mmio_create(TEST_BURROW_PA, TEST_BURROW_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(TEST_BURROW_PA, TEST_BURROW_SIZE, NULL);
     TEST_ASSERT(km != NULL, "kobj_mmio_create failed");
     struct Burrow *b = burrow_create_mmio(km);
     TEST_ASSERT(b != NULL, "burrow_create_mmio failed");
@@ -130,7 +130,7 @@ void test_burrow_mmio_lifecycle_round_trip(void) {
     u64 destroyed_before = burrow_total_destroyed();
     u64 live_kobj_before = kobj_mmio_live_count();
 
-    struct KObj_MMIO *km = kobj_mmio_create(TEST_BURROW_PA, TEST_BURROW_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(TEST_BURROW_PA, TEST_BURROW_SIZE, NULL);
     TEST_ASSERT(km != NULL, "kobj_mmio_create failed");
     struct Burrow *b = burrow_create_mmio(km);
     TEST_ASSERT(b != NULL, "burrow_create_mmio failed");

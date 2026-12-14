@@ -25,6 +25,40 @@ design:
 created: 2026-08-03
 updated: 2026-12-14
 ---
+## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
+
+Every refusal of the seven that is not one of authority answers its own errno,
+where it answered the flat -1. `kobj_mmio_create`, `kobj_irq_create`, the three
+`kobj_dma_create*` and `kobj_pci_claim` take an `int *err`, the convention of
+`srv_domain_create`, and each handler returns it unchanged ([[sub-kernel-hwcap]],
+[[sub-kernel-irqfwd]]); the handlers' own checks answer directly:
+
+- EINVAL: bad rights; a bad, out-of-bound or RAM range; a DMA size of 0 or past
+  its envelope; an SGI, a PPI or an INTID past the GIC or past 32 bits; a PCI
+  device id past 16 bits; an imported share of an inadmissible kind.
+- EBUSY: an MMIO overlap, a kernel reservation included; an INTID already claimed
+  or held by a PCI function's routing, the MSI pool or the kernel; a claimed PCI
+  function.
+- ENODEV: a PCI device id no function carries, an over-large ordinal included.
+- ENOSPC: a full claim table (32 MMIO ranges, 8 PCI functions) or a used-up BAR
+  window, as `srv_domain_create`'s limit (M89).
+- EIO: a PCI function that fails its setup -- an undecodable BAR, a malformed
+  capability list, a transport that does not reset, an MSI-X table that does
+  not read back (M90).
+- ENOMEM: an allocation that fails, a failed control mapping included.
+
+`SYS_SEAT_IMPORT` checks its role first: a Proc that is not the seat service
+answers EACCES, as a missing `CAP_HW_CREATE` does; a handle that is not its
+accepted connection EBADF; a share that is unregistered, already imported, a
+dead peer's or another peer's one ENOENT, so the import never says which.
+
+`handle_hw.<create>_answers_each_cause` (MMIO, IRQ, the three DMA mints, PCI
+claim) drives every cause through the dispatcher, each one variable from a
+create that commits, and checks the live counts. The causes no request
+reaches -- an allocation, a full PCI table, a transport reset -- are armed by
+`hw_create_fault_arm_for_test` ([[sub-kernel-allowance]]). The MMIO table is
+filled with real claims. `devsrv.seat_import_gates` asserts the import's.
+
 ## The hardware creates refuse authority with EACCES (2026-12-14, operator vote M83)
 
 SYS_MMIO_CREATE, SYS_IRQ_CREATE, SYS_DMA_CREATE, SYS_DMA_CREATE_WEAVE,
@@ -38,10 +72,8 @@ libthyla-rs typed wrappers read as `InvalidArgument`; a refusal now reads
 all eight creates pass it up unchanged and a full table stays EMFILE;
 SYS_PCI_IRQ_CREATE's per-site mapping is gone. SYS_SEAT_IMPORT's kind check
 and allowance check were one condition and are two: only the allowance
-answers EACCES. Every other refusal of the seven -- a bad argument, an overlap
-or a claimed resource, a missing device, OOM, the import's role, connection,
-share and kind checks -- is still the flat -1 (OPEN-BUGS 2026-12-14T16:57:14Z:
-an errno per cause awaits a vote).
+answers EACCES. Every other refusal of the seven answers its own errno since
+votes M84, M89, M90 and M91 (above).
 
 `allowance.<create>_refusals_are_eacces` (MMIO, IRQ, the three DMA mints, PCI
 claim) drives all three refusals: no capability from an rforked child, outside

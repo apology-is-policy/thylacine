@@ -1069,8 +1069,9 @@ pub fn t_putstr(s: &str) -> i64 {
 // t_mmio_create — create a KObj_MMIO handle for the PA range
 // [pa, pa+size). Requires CAP_HW_CREATE in proc->caps. Returns a
 // non-negative handle index on success; -EACCES on cap missing / outside the
-// allowance / a revoke at the commit; -EMFILE on a full handle table; -1 on
-// overlap / alignment / IPS-bound / kernel-reserved-range rejection.
+// allowance / a revoke at the commit; -EMFILE on a full handle table; -EINVAL
+// on alignment / IPS-bound / RAM; -EBUSY on overlap (a kernel-reserved range
+// included); -ENOSPC on a full claim table; -ENOMEM.
 //
 // Safety: caller must hold the capability + the PA range must be a
 // real device range (not RAM owned by the kernel). The kernel-side
@@ -1297,8 +1298,10 @@ pub unsafe fn t_pci_map_window(h: i64, va: u64, bar: u64, prot: u32,
 // function (a bare id is nth 0 = the first match; `PciDev::claim_nth` packs
 // this). Returns a non-negative KOBJ_PCI handle (fixed rights R|W|MAP,
 // non-transferable) on success; -EACCES on cap-missing / outside the allowance /
-// a revoke at the commit; -EMFILE on a full handle table; -1 on not-found (an
-// over-large nth included) / already-claimed / BAR-assign failure. Requires
+// a revoke at the commit; -EMFILE on a full handle table; -EINVAL for an id
+// past 16 bits; -ENODEV (Error::Other(19)) for no such function, an over-large
+// nth included; -EBUSY if claimed; -ENOSPC for a full claim table or BAR
+// window; -EIO for a function that fails its setup; -ENOMEM. Requires
 // CAP_HW_CREATE.
 //
 // Safety: claiming a function gives the caller exclusive control of a real
@@ -1413,8 +1416,9 @@ pub unsafe fn t_pci_info(handle: i64, out: *mut TPciInfo) -> i64 {
 // Requires CAP_HW_CREATE + the INTID must be SPI (32..1019; SGI/PPI
 // are kernel-reserved per R9 F142 + F145). Returns a non-negative
 // handle index on success; -EACCES on cap missing / outside the allowance /
-// a revoke at the commit; -EMFILE on a full handle table; -1 on out-of-range /
-// already-claimed.
+// a revoke at the commit; -EMFILE on a full handle table; -EINVAL on an
+// SGI/PPI or an INTID past the GIC; -EBUSY on a line already claimed or held
+// by PCI routing, the MSI pool or the kernel; -ENOMEM.
 #[inline(always)]
 pub unsafe fn t_irq_create(intid: u32, rights: u32) -> i64 {
     let mut x0: i64 = intid as i64;
@@ -1477,7 +1481,8 @@ pub unsafe fn t_irq_wait_timeout(handle: i64, timeout_ns: u64) -> i64 {
 // proc->caps. Size must be > 0 and ≤ 1 MiB at v1.0; kernel rounds up to
 // the next page boundary. Returns a non-negative handle index on
 // success; -EACCES on cap missing / over the allowance / a revoke at the
-// commit; -EMFILE on a full handle table; -1 on size out of range / OOM.
+// commit; -EMFILE on a full handle table; -EINVAL on size out of range;
+// -ENOMEM.
 //
 // The DMA buffer's PA is chosen by the kernel and is stable for the
 // handle's lifetime. Use t_dma_map to install it in your address space

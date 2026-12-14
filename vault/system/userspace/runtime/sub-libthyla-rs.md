@@ -53,6 +53,16 @@ design:
 created: 2026-08-03
 updated: 2026-12-14
 ---
+## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
+
+The kernel's hardware creates answer an errno per cause, so `Mmio::new`,
+`Irq::new` and `Dma::new` return the kernel's cause through `hw_error` and
+`from_syscall_return`: `Busy`, `NoSpace`, `NoMemory`, `InvalidArgument`,
+`PermissionDenied`, `TooManyOpenFiles`. ENODEV (a PCI claim of no such
+function) reads `Error::Other(19)`. `hw_error` keeps its -1 arm for the calls
+that are not creates (`SYS_MMIO_MAP`, `SYS_IRQ_WAIT`, `SYS_DMA_MAP`).
+`PciDev::claim_nth` still maps any failure to `PciError::Claim`.
+
 ## OutSink holds output to the line (2026-12-14, operator vote M80)
 
 `io::OutSink` wrote each `put` and each `core::fmt` piece in its own write: a
@@ -76,9 +86,9 @@ drive the buffer and the latch under the `host-test` stubs.
 `Mmio::new`, `Irq::new` and `Dma::new` answer a refused authority -- no
 `CAP_HW_CREATE`, outside the driver's allowance, a revoke at the commit -- as
 `Error::PermissionDenied`: the kernel answers -13 there now, and `hw_error`
-maps every value but the flat -1 through `from_syscall_return`. The flat -1 of
-the other rejections stays `InvalidArgument`. `PciDev::claim_nth` maps any
-failure to `PciError::Claim`, as before.
+maps every value but the flat -1 through `from_syscall_return`. The other
+rejections carry their own errno since votes M84, M89, M90 and M91 (above).
+`PciDev::claim_nth` maps any failure to `PciError::Claim`, as before.
 
 ## TooManyFilesInSystem (FT-2, 2026-11-30)
 

@@ -58,8 +58,12 @@ ID. Only the bound service with hardware creation authority may import, and the
 share must belong to the connection's live peer incarnation. Only weave/GPU-BO
 backing qualifies. The resulting DMA handle has read/write/map rights and pins
 the original backing; it carries no transfer authority. No hardware creation
-authority, a buffer over the service's DMA allowance, and a revoke that wins
-the race to the commit return -13 (EACCES); every other failure returns -1.
+authority, a buffer over the service's DMA allowance, a revoke that wins the
+race to the commit, and a caller that is not the seat service return -13
+(EACCES); a handle that is not its accepted connection -9 (EBADF); a share
+that is unregistered, already imported, a dead peer's or another peer's -2
+(ENOENT), one answer so the import never says which; an inadmissible kind -22
+(EINVAL) (operator vote M84, 2026-12-14).
 
 Spawn permission bits 6/7/8 are seat manager, service and normal client.
 The manager is boot-console designated; only boot console or that manager can

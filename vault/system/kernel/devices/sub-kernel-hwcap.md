@@ -13,6 +13,7 @@ code:
   - kernel/include/thylacine/pci_handle.h
   - kernel/test/test_mmio_handle.c
   - kernel/test/test_pci_handle.c
+  - kernel/test/test_handle_hw.c
 audit: hard
 guarded-by: [inv-i5, inv-i32, inv-i34]
 validated-by: [prose, gate-smp]
@@ -22,8 +23,29 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-11-10
+updated: 2026-12-14
 ---
+## A refused create says why (2026-12-14, operator votes M84, M89, M90)
+
+`kobj_mmio_create(pa, size, err)`, `kobj_dma_create*(size, err)` and
+`kobj_pci_claim(id, nth, err)` give a non-NULL `err` the cause of a NULL and 0
+with an object, the convention of `srv_domain_create`. An MMIO claim answers
+-T_E_INVAL for a bad, out-of-bound or RAM range, -T_E_BUSY for an overlap
+(the kernel's reserved ranges are claims), -T_E_NOSPC for a full table and
+-T_E_NOMEM for OOM. A DMA mint answers -T_E_INVAL for a size of 0 or past its
+envelope and -T_E_NOMEM when its struct or a block's pages fail. A PCI claim
+answers -T_E_NODEV for no such function, -T_E_BUSY for a claimed one,
+-T_E_NOSPC for a full claim table or a used-up BAR window, -T_E_NOMEM for OOM
+or a control mapping that fails, and -T_E_IO for a function that fails its
+setup: `pci_assign_one_bar` returns the cause (its 0 still means an absent
+BAR), and the capability walk, the control map's geometry, the transport reset
+and the MSI-X readback answer EIO. Before init each answers -T_E_NODEV. Every
+refusal rolls back as before. Under KERNEL_TESTS an armed
+`hw_create_fault_arm_for_test` fails the struct allocation (MMIO, PCI), the
+first page block (DMA), the claim table's free slot or the transport reset, so
+`handle_hw.<create>_answers_each_cause` reaches every cause; the MMIO table is
+filled with real claims. The syscall answers: [[sub-kernel-syscall-dispatch]].
+
 ## Purpose
 
 Lend a piece of hardware to a driver process, exclusively, and take it back when

@@ -18,6 +18,8 @@
 
 #include <thylacine/pci_irq.h>
 #include <thylacine/dtb.h>
+#include <thylacine/allowance.h>     // hw_create_fault_take_for_test
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
@@ -282,7 +284,7 @@ static int pci_assign_one_bar(struct KObj_PCI *k, struct virtio_pci_dev *d,
 
     bool is64 = ((orig & PCI_BAR_TYPE_MASK) == PCI_BAR_TYPE_64);
     // A 64-bit BAR needs a high half; one in the last slot is malformed.
-    if (is64 && i + 1u >= PCI_BAR_COUNT) return -1;
+    if (is64 && i + 1u >= PCI_BAR_COUNT) return -T_E_IO;
 
     // Size probe (decode is off, so the transient all-ones decode is inert).
     virtio_pci_cfg_write32(d, off, 0xFFFFFFFFu);
@@ -299,18 +301,18 @@ static int pci_assign_one_bar(struct KObj_PCI *k, struct virtio_pci_dev *d,
     if (lo_mask == 0 && hi_rb == 0) return 0;
 
     u64 size = pci_bar_decode_size(lo_mask, hi_rb, is64);
-    if (size == 0) return -1;           // a flagged-but-undecodable / full-width BAR
+    if (size == 0) return -T_E_IO;      // a flagged-but-undecodable / full-width BAR
 
     u64 claim_size = bar_claim_size(size);
 
     u64 pa = 0;
     struct pci_backing *backing = pci_backing(k);
-    if (!backing) return -1;
+    if (!backing) return -T_E_IO;
     if (backing->size[i]) {
-        if (backing->size[i] != size || backing->is64[i] != is64) return -1;
+        if (backing->size[i] != size || backing->is64[i] != is64) return -T_E_IO;
         pa = backing->pa[i];
     } else {
-        if (!pci_bar_alloc(claim_size, is64, &pa)) return -1;
+        if (!pci_bar_alloc(claim_size, is64, &pa)) return -T_E_NOSPC;   // the window is used up
         backing->pa[i] = pa; backing->size[i] = size; backing->is64[i] = is64;
     }
 
@@ -323,8 +325,9 @@ static int pci_assign_one_bar(struct KObj_PCI *k, struct virtio_pci_dev *d,
     }
 
     // The exclusive PA-range claim (also the I-30/I-5 anchor for the mapping).
-    struct KObj_MMIO *m = kobj_mmio_create(pa, (size_t)claim_size);
-    if (!m) return -1;                  // PA overlap / OOM / table full
+    int merr = 0;
+    struct KObj_MMIO *m = kobj_mmio_create(pa, (size_t)claim_size, &merr);
+    if (!m) return merr < 0 ? merr : -T_E_IO;   // PA overlap / OOM / table full
 
     k->bars[i].pa      = pa;
     k->bars[i].size    = size;          // the DECODED size; regions validate vs this
@@ -339,7 +342,7 @@ static int pci_assign_bars(struct KObj_PCI *k, struct virtio_pci_dev *d) {
     for (u32 i = 0; i < PCI_BAR_COUNT; ) {
         bool is64 = false;
         int r = pci_assign_one_bar(k, d, i, &is64);
-        if (r < 0) return -1;
+        if (r < 0) return r;
         i += (r == 1 && is64) ? 2u : 1u;   // a 64-bit BAR consumes the high slot
     }
     return 0;
@@ -497,17 +500,19 @@ u32 kobj_pci_map_windows(const struct KObj_PCI *k,
 
 // Kernel mappings belong to immutable hardware backing, not a capability
 // incarnation. Stable BAR placement bounds the permanent vmalloc footprint.
-static bool pci_map_control(struct KObj_PCI *k) {
+// 0, or the cause: -T_E_IO for a capability geometry the backing cannot take,
+// -T_E_NOMEM for a mapping that fails.
+static int pci_map_control(struct KObj_PCI *k) {
     struct pci_backing *b = pci_backing(k);
-    if (!b) return false;
+    if (!b) return -T_E_IO;
     struct pci_region *common = &k->regions[VIRTIO_PCI_CAP_COMMON_CFG - 1];
     if (common->present && common->length >= 56) {
         u64 pa = k->bars[common->bar].pa + common->offset;
-        if (pa & 7u) return false; // common queue addresses require 64-bit alignment
-        if (b->common && b->common_pa != pa) return false;
+        if (pa & 7u) return -T_E_IO; // common queue addresses require 64-bit alignment
+        if (b->common && b->common_pa != pa) return -T_E_IO;
         if (!b->common) {
             b->common = mmu_map_mmio(pa, 56);
-            if (!b->common) return false;
+            if (!b->common) return -T_E_NOMEM;
             b->common_pa = pa;
         }
         k->common_cfg = b->common;
@@ -515,15 +520,15 @@ static bool pci_map_control(struct KObj_PCI *k) {
     if (k->msix.cap_offset) {
         u64 pa = k->bars[k->msix.table_bar].pa + k->msix.table_offset;
         u64 size = (u64)k->msix.entries * 16;
-        if (b->table && (b->table_pa != pa || b->table_size != size)) return false;
+        if (b->table && (b->table_pa != pa || b->table_size != size)) return -T_E_IO;
         if (!b->table) {
             b->table = mmu_map_mmio(pa, (size_t)size);
-            if (!b->table) return false;
+            if (!b->table) return -T_E_NOMEM;
             b->table_pa = pa; b->table_size = size;
         }
         k->msix_table = b->table;
     }
-    return true;
+    return 0;
 }
 // No spinlock across reset completion. Caller first masks function delivery and
 // clears bus mastering, while keeping MEM decoding for the status readback.
@@ -819,14 +824,26 @@ int kobj_pci_resolve_bdf(u32 virtio_device_id, u32 nth, u8 *bus, u8 *dev, u8 *fn
     return 0;
 }
 
-struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth) {
-    if (!g_pci_initialized) return NULL;
+// A refusal, with its cause for a caller that asked for one.
+static struct KObj_PCI *pci_refuse(int *err, int e) {
+    if (err) *err = e;
+    return NULL;
+}
+
+struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth, int *err) {
+    if (!g_pci_initialized) return pci_refuse(err, -T_E_NODEV);
 
     struct virtio_pci_dev *d = virtio_pci_find_by_device_id(virtio_device_id, nth);
-    if (!d || !d->cfg) return NULL;
+    if (!d || !d->cfg) return pci_refuse(err, -T_E_NODEV);
 
     struct KObj_PCI *k = kmalloc(sizeof(*k), KP_ZERO);
-    if (!k) return NULL;
+#ifdef KERNEL_TESTS
+    if (k && hw_create_fault_take_for_test(HW_FAULT_OOM)) {
+        kfree(k);
+        k = NULL;
+    }
+#endif
+    if (!k) return pci_refuse(err, -T_E_NOMEM);
     k->magic            = KOBJ_PCI_MAGIC;
     k->ref              = 1;
     spin_lock_init(&k->cfg_lock);
@@ -844,13 +861,16 @@ struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth) {
     if (find_pci_slot_by_bdf(d->bus, d->dev, d->fn) >= 0) {
         spin_unlock_irqrestore(&g_pci_lock, s);
         k->magic = 0; kfree(k);
-        return NULL;
+        return pci_refuse(err, -T_E_BUSY);
     }
     int slot = find_free_pci_slot();
+#ifdef KERNEL_TESTS
+    if (slot >= 0 && hw_create_fault_take_for_test(HW_FAULT_PCI_TABLE)) slot = -1;
+#endif
     if (slot < 0) {
         spin_unlock_irqrestore(&g_pci_lock, s);
         k->magic = 0; kfree(k);
-        return NULL;
+        return pci_refuse(err, -T_E_NOSPC);
     }
     g_pci_claims[slot].owner = k;
     g_pci_claims[slot].bus   = d->bus;
@@ -864,9 +884,11 @@ struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth) {
     // Assign + size the BARs (decode still off), then resolve the capability
     // regions against the assigned BAR sizes. Either failing rolls everything
     // back via unref.
-    if (pci_assign_bars(k, d) < 0) { kobj_pci_unref(k); return NULL; }
-    if (pci_walk_caps(k, d)  < 0)  { kobj_pci_unref(k); return NULL; }
-    if (!pci_map_control(k)) { kobj_pci_unref(k); return NULL; }
+    int e = pci_assign_bars(k, d);
+    if (e < 0) { kobj_pci_unref(k); return pci_refuse(err, e); }
+    if (pci_walk_caps(k, d) < 0) { kobj_pci_unref(k); return pci_refuse(err, -T_E_IO); }
+    e = pci_map_control(k);
+    if (e < 0) { kobj_pci_unref(k); return pci_refuse(err, e); }
 
     // POLLED by default: routing pages remain protected, MSI-X disabled and
     // function INTx disabled until a PCI endpoint is explicitly armed.
@@ -880,7 +902,13 @@ struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth) {
     // a prior incarnation's retained MSI leases safe to drain/reclaim.
     u16 cmd = virtio_pci_cfg_read16(d, PCI_CFG_COMMAND);
     pci_command_write(k, (cmd | PCI_CMD_MEM_SPACE | PCI_CMD_INTX_DISABLE) & ~(u16)PCI_CMD_BUS_MASTER);
-    if (k->common_cfg && !pci_reset_transport(k)) { kobj_pci_unref(k); return NULL; }
+    if (k->common_cfg) {
+        bool reset = pci_reset_transport(k);
+#ifdef KERNEL_TESTS
+        if (reset && hw_create_fault_take_for_test(HW_FAULT_PCI_RESET)) reset = false;
+#endif
+        if (!reset) { kobj_pci_unref(k); return pci_refuse(err, -T_E_IO); }
+    }
     if (k->common_cfg) pci_retire_routes(k, true);
     if (k->msix_table) {
         // Every unallocated entry remains masked even if the owner supplies
@@ -891,7 +919,7 @@ struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth) {
             io_write32(table + i * 4, 0); io_write32(table + i * 4 + 1, 0); io_write32(table + i * 4 + 2, 0);
             if (!(io_read32(table + i * 4 + 3) & 1u) || io_read32(table + i * 4) ||
                 io_read32(table + i * 4 + 1) || io_read32(table + i * 4 + 2)) {
-                kobj_pci_unref(k); return NULL;
+                kobj_pci_unref(k); return pci_refuse(err, -T_E_IO);
             }
         }
         __asm__ volatile("dsb sy" ::: "memory");
@@ -907,5 +935,6 @@ struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth) {
         k->intid_valid = true;
     }
 
+    if (err) *err = 0;
     return k;
 }

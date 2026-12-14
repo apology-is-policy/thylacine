@@ -20,6 +20,8 @@
 
 #include <thylacine/pci_irq.h>
 #include <thylacine/dtb.h>                   // F-A1: dtb_pci_intid_is_level
+#include <thylacine/allowance.h>             // hw_create_fault_take_for_test
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/irqfwd.h>
 #include <thylacine/rendez.h>
@@ -79,17 +81,17 @@ static spin_lock_t g_intid_lock = SPIN_LOCK_INIT;
 // architectural-max bound is preserved as defense-in-depth (against
 // gic_max_intid() returning > GIC_NUM_INTIDS - 1, which dist_init's
 // clamp at gic.c:234 already prevents).
-static bool intid_try_claim(u32 intid) {
-    if (intid >= GIC_NUM_INTIDS) return false;
-    if (intid > gic_max_intid()) return false;
+static int intid_try_claim(u32 intid) {
+    if (intid >= GIC_NUM_INTIDS) return -T_E_INVAL;
+    if (intid > gic_max_intid()) return -T_E_INVAL;
     irq_state_t s = spin_lock_irqsave(&g_intid_lock);
     if (g_intid_claimed[intid]) {
         spin_unlock_irqrestore(&g_intid_lock, s);
-        return false;
+        return -T_E_BUSY;
     }
     g_intid_claimed[intid] = true;
     spin_unlock_irqrestore(&g_intid_lock, s);
-    return true;
+    return 0;
 }
 
 // Release a previously-claimed INTID.
@@ -193,20 +195,34 @@ static void kobj_irq_dispatch(u32 intid, void *arg) {
 // Lifecycle.
 // =============================================================================
 
-struct KObj_IRQ *kobj_irq_create(u32 intid) {
+// A refusal, with its cause for a caller that asked for one.
+static struct KObj_IRQ *irq_refuse(int *err, int e) {
+    if (err) *err = e;
+    return NULL;
+}
+
+struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
     // A routed PCI line belongs to its function-scoped domain even before
     // the first endpoint is created. Numeric routing hints grant no authority.
     bool pci_level;
-    if (dtb_pci_intid_is_level(intid, &pci_level) || gic_msi_reserved(intid)) return NULL;
+    if (dtb_pci_intid_is_level(intid, &pci_level) || gic_msi_reserved(intid))
+        return irq_refuse(err, -T_E_BUSY);
     // P4-Ib: claim the INTID before allocating. Pins
     // specs/handles.tla::HwResourceExclusive — two callers asking for
     // the same INTID can't both succeed.
-    if (!intid_try_claim(intid)) return NULL;
+    int claim = intid_try_claim(intid);
+    if (claim != 0) return irq_refuse(err, claim);
 
     struct KObj_IRQ *k = kmalloc(sizeof(*k), KP_ZERO);
+#ifdef KERNEL_TESTS
+    if (k && hw_create_fault_take_for_test(HW_FAULT_OOM)) {
+        kfree(k);
+        k = NULL;
+    }
+#endif
     if (!k) {
         intid_release(intid);
-        return NULL;
+        return irq_refuse(err, -T_E_NOMEM);
     }
 
     k->magic         = KOBJ_IRQ_MAGIC;
@@ -249,9 +265,10 @@ struct KObj_IRQ *kobj_irq_create(u32 intid) {
     spin_unlock_irqrestore(&g_intid_lock, ds);
     if (!gic_attach(intid, kobj_irq_dispatch, NULL) || !gic_enable_irq(intid)) {
         kobj_irq_unref(k);
-        return NULL;
+        return irq_refuse(err, -T_E_INVAL);
     }
 
+    if (err) *err = 0;
     return k;
 }
 

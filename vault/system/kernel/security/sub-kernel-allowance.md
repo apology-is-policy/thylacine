@@ -156,6 +156,12 @@ Under KERNEL_TESTS, `allowance_revoke_at_commit_for_test(p)` arms a revoke of
 p's allowance at p's next commit, before the re-check: the race a device
 removal wins, out of a test's reach otherwise. It is keyed on one Proc and
 spent once, so another Proc's create cannot consume it; arming NULL disarms.
+`hw_create_fault_arm_for_test(f, p)` lives beside it on the same terms: it arms
+one fault for p's next hardware create -- an allocation that fails, a PCI claim
+table with no free slot, a transport that does not reset -- and
+`hw_create_fault_take_for_test(f)`, called at that step in `mmio_handle.c`,
+`irqfwd.c`, `dma_handle.c` and `pci_handle.c`, spends it for the current Proc
+only ([[sub-kernel-hwcap]]).
 `kernel/test/test_allowance.c` drives the gate, the commit, confer, clone and
 free, and, for each hardware create, the three refusals of authority -- no
 capability, outside the allowance, a revoke at the commit -- each one

@@ -54,8 +54,10 @@ enum {
     // CAP_HW_CREATE (proc->caps). Returns hidx_t handle index (>=0)
     // on success; -T_E_ACCES on permission denied (no CAP_HW_CREATE, a
     // resource outside a narrowed allowance, a revoke that wins the race to
-    // the commit); -T_E_MFILE on a full handle table; -1 on resource
-    // exhausted / arg validation failure. The DMA creates answer the same.
+    // the commit); -T_E_MFILE on a full handle table; otherwise an errno
+    // per cause: -T_E_INVAL for a bad argument or an inadmissible kind,
+    // -T_E_BUSY for a resource already claimed, -T_E_NOSPC for a full claim
+    // table, -T_E_NOMEM for OOM. The DMA creates answer the same.
     // Maps to specs/handles.tla HandleAlloc with k \in HwKObjs precondition.
     SYS_MMIO_CREATE = 2,    // arg: pa (x0), size (x1), rights (x2)
     SYS_IRQ_CREATE  = 3,    // arg: intid (x0), rights (x1)
@@ -1640,9 +1642,10 @@ enum {
     //   partial-rights use case. Requires CAP_HW_CREATE (like
     //   SYS_MMIO_CREATE). Returns -T_E_ACCES on: cap-missing / a function
     //   outside a narrowed allowance / a revoke at the commit; -T_E_MFILE on a
-    //   full handle table; -1 on: device-not-found (an over-large nth
-    //   included) / already-claimed / BAR-assign failure / malformed cap list /
-    //   OOM.
+    //   full handle table; -T_E_INVAL for an id past 16 bits; -T_E_NODEV for
+    //   no such function (an over-large nth included); -T_E_BUSY for a claimed
+    //   one; -T_E_NOSPC for a full claim table or a used-up BAR window; -T_E_IO
+    //   for a function that fails its setup; -T_E_NOMEM for OOM.
     SYS_PCI_CLAIM = 76,    // arg: virtio_device_id | nth<<32 (x0)
 
     // SYS_PCI_MAP_BAR(handle, vaddr, bar_index, prot) -> 0 / -1  (pci-1c)
@@ -2432,8 +2435,11 @@ enum {
     SYS_TRUSTED_SEAT = 121,
     // Trusted seat imports a share-admissible DMA buffer from its accepted
     // connection peer; no raw PA is accepted. Returns non-transferable DMA fd;
-    // -T_E_ACCES with no CAP_HW_CREATE, over the DMA allowance, or for a revoke
-    // at the commit; -1 on the role, connection, share and kind refusals.
+    // -T_E_ACCES for a caller that is not the seat service, with no
+    // CAP_HW_CREATE, over the DMA allowance, or for a revoke at the commit;
+    // -T_E_BADF for a handle that is not its connection; -T_E_NOENT for an
+    // unregistered, dead or other peer's share (never which); -T_E_INVAL for
+    // an inadmissible kind.
     SYS_SEAT_IMPORT = 122,
     // Open-file nonblocking mode, shared by duplicate handles; fd, boolean.
     SYS_SET_NONBLOCK = 123,

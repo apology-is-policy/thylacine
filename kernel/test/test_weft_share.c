@@ -329,7 +329,7 @@ void test_weft_share_rejects_plain_dma(void) {
     TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
     server->caps = CAP_HW_CREATE;
 
-    struct KObj_DMA *k = kobj_dma_create(PAGE_SIZE);      // plain: weave == false
+    struct KObj_DMA *k = kobj_dma_create(PAGE_SIZE, NULL);      // plain: weave == false
     TEST_ASSERT(k != NULL, "kobj_dma_create");
     TEST_ASSERT(!k->weave, "plain DMA carries no weave bit");
     struct Burrow *v = burrow_create_dma(k);              // {h:1, m:0}; kobj ref +1
@@ -385,7 +385,7 @@ void test_weft_weave_share_and_claim(void) {
     TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
     server->caps = CAP_HW_CREATE;
 
-    struct KObj_DMA *k = kobj_dma_create_weave(2u * PAGE_SIZE);
+    struct KObj_DMA *k = kobj_dma_create_weave(2u * PAGE_SIZE, NULL);
     TEST_ASSERT(k != NULL, "kobj_dma_create_weave");
     TEST_ASSERT(k->weave, "the weave bit is kernel-minted at create");
     struct Burrow *v = burrow_create_dma(k);              // {h:1, m:0}
@@ -473,11 +473,11 @@ void test_weft_gpu_bo_share_and_claim(void) {
     server->caps = CAP_HW_CREATE;
 
     // Envelope: over-bound mints must fail without allocating.
-    TEST_ASSERT(kobj_dma_create_gpu_bo(KOBJ_DMA_GPU_BO_MAX_SIZE + 1) == NULL,
+    TEST_ASSERT(kobj_dma_create_gpu_bo(KOBJ_DMA_GPU_BO_MAX_SIZE + 1, NULL) == NULL,
         "a GPU BO past its envelope must not mint");
-    TEST_ASSERT(kobj_dma_create_gpu_bo(0) == NULL, "a zero-size GPU BO must not mint");
+    TEST_ASSERT(kobj_dma_create_gpu_bo(0, NULL) == NULL, "a zero-size GPU BO must not mint");
 
-    struct KObj_DMA *k = kobj_dma_create_gpu_bo(2u * PAGE_SIZE);
+    struct KObj_DMA *k = kobj_dma_create_gpu_bo(2u * PAGE_SIZE, NULL);
     TEST_ASSERT(k != NULL, "kobj_dma_create_gpu_bo");
     TEST_ASSERT(k->gpu_bo, "the gpu_bo bit is kernel-minted at create");
     TEST_ASSERT(!k->weave, "the two subtype bits are mutually exclusive");
@@ -643,7 +643,7 @@ void test_weft_weave_clunk_unmap_guard(void) {
     TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
     server->caps = CAP_HW_CREATE;
 
-    struct KObj_DMA *k = kobj_dma_create_weave(PAGE_SIZE);
+    struct KObj_DMA *k = kobj_dma_create_weave(PAGE_SIZE, NULL);
     TEST_ASSERT(k != NULL, "kobj_dma_create_weave");
     struct Burrow *weave = burrow_create_dma(k);
     TEST_ASSERT(weave != NULL, "burrow_create_dma");
@@ -749,7 +749,7 @@ static void reap_fixture(struct Proc *server,
     *out_v = NULL;
     *out_b = NULL;
     server->caps = CAP_HW_CREATE;
-    struct KObj_DMA *k = kobj_dma_create_weave(2u * PAGE_SIZE);
+    struct KObj_DMA *k = kobj_dma_create_weave(2u * PAGE_SIZE, NULL);
     TEST_ASSERT(k != NULL, "kobj_dma_create_weave");
     struct Burrow *v = burrow_create_dma(k);
     TEST_ASSERT(v != NULL, "burrow_create_dma");
