@@ -1276,6 +1276,54 @@ land when its checks pass.
 Running at the cut: the full suite on WIP 2 with the census, then 6
 harness mutants (dychain.sh), under the workstation lease; CI on WIP 1.
 
+### 2026-12-14 15:40Z to 17:25Z: (dy) part 2 -- three review rounds, a lock instead of a pid, and a sweep that ran on the real /tmp
+
+WIP 2's full Mac suite passed 99/99 with `/tmp` unchanged, and five of six
+mutants went red; the sixth (mt3) did not compile. But the next census read
+**0** where the last had read 492. The cause was my mutant run: each mutant is
+built as the real `test_tharness`, and every such binary sweeps the real
+`/tmp` at start, so mutant mt5 ("every legacy entry is old") deleted all 492
+`stm_v*` entries there. They were my own runs' leftovers, so nothing was lost,
+and mt7 (follow links) would have been worse. The census caught it only
+because it was a number I had just read. Every mutant build since uses a
+private `TEST_TMP_ROOT`, and the script checks the real `/tmp` count is the
+same at its end; the lesson is in `bug_sabotage_leaves_its_kernel_in_build.md`.
+
+Self-review before the audit (WIP 3, `e5984fb`) found the sweep unsafe in a
+directory anyone can write in. `nftw` walks by path name, so a directory another
+user swaps for a link mid-walk is followed; the removal now opens each level
+from the one above it, without following a link. Two smaller bugs also went:
+a forked child's `atexit` removed its parent's directory, and `stm_test_path`
+before any directory gave `/<name>`. Linux gcc then refused to build: its
+`-Wformat-truncation` is an error here. A gcc build of every target on the
+Pi, with `make -k`, found ten such errors at once where CI stops at the first
+(WIP 4).
+
+Round 1 (`3ac6683`, 0/0/1/6) found a crash in a test's chmod window leaves a
+directory nothing could empty, and that a live test's directory went at 6 h.
+My answer, an `flock` held for the test's life, replaced the pid as the sign
+of life (WIP 5, `d094921`; 19 mutants red, Mac 100/100). Round 2 (0/0/0/8)
+showed my "never removes a live directory" claim false. The isolated parent
+still removed the name without checking, which deletes another pid
+namespace's live directory there. It also found that the harness's lock
+collided with `listen.c`'s own lock on a socket's parent directory. WIP 6
+(`60d7971`) puts the lock on a holder, `/tmp/stm_t<pid>`, with the test
+working in its `w`. The child now sends its holder's identity down the pipe,
+and the parent removes only that inode. The old-names sweep takes 16 closed
+prefixes, not any `stm*`, so a person's `/tmp/stm-repro` is safe.
+
+**The witness written for round 2's depth gap hung on its first run**:
+`rm_at` re-walked a subtree that would not go on every pass of every level
+above it, 4^64 for a 70-deep tree. The bug was already in WIP 5; the reviewer
+had argued the depth case without building it. The fix is a per-directory set
+of walked inodes. Then the Pi's gcc found one more truncation in the new
+"will not go" note (WIP 7, `10d153d`).
+
+State: Mac ctest + 26 mutants on WIP 6/7, CI `ci/dy2-7`, round 3 on the WIP 6
+diff, running. CI on WIP 4 and WIP 5 was red only on T1.1's TSan races. The
+Pi's w3 TLC probe finished: 292 cfgs, in `iw/dt/w3`. The (ed) quorum set is
+running on the WIP 7 model (`dt` `11c4d3a`).
+
 ### 2026-12-14 13:56Z to 15:00Z: (dz) closed -- (dz-b) landed; a mutant every test passed
 
 **(dz-b) landed on Stratum main as 625e6638** (the squash of dzb WIP 1-3,
