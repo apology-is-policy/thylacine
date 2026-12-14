@@ -23,6 +23,35 @@ needed the operator.
 
 ---
 
+## 2026-12-14 (corona, 15:48Z-16:23Z): round 26's fixes -- each reading asks the sets its own operator errs red in
+
+Round 26's reviewer (W/mfl-audit-r26.txt) found the close dirty: seven masks it opened, one older miss, four refuted
+survivor arguments and a duration verdict in the kill-check tool (S29-89..98). The common root is one I had derived
+for one operator only: a group that may be a cast reads opposite ways -- before `*` the cast is a dereference (red),
+before `&` an address (clean) -- and a set built "red-ward" for `&` is mask-ward for `*`, and the reverse. My own
+self-audit (SA26-1) made the same mistake, which is why it missed F4.
+
+The fixes (r19-live/wit34/patch26a-j, build44.sh) give each reader the set its own operator errs toward red in:
+`&` after a cast group sets aside only macros every definition of which is qualifiers and attributes (SPEC_ALL);
+`&` after a word is an address only if every definition in force at the use (position and #undef aware) leaves an
+operand and the word binds no variable (operand_macro()); a for-init's range runs past a word only every definition
+ends a statement in, where a longer range is red-ward (stmt_end(every)); bindings(.., 'star') for `*` and may_cast()
+-- typed objects clipped to their branch, typedefs not, an include guard no branch; bound() keeps both readings of a
+doubtful declaration in a macro body; call_paren() and macro_object() ask the header's names; the loose set asks
+declared_at(sure=False); declarator_list(sure) refuses a breaker in the specifiers only, and an unbalanced macro
+after them. disc24.py makes HANG its own verdict (witnessed: disc23 KILLED a 3 s slow mutant, disc24 SURVIVED it).
+
+My fix units for both operators (s33/k35/kx43a, 32 shapes, each through clang) found two older masks, enqueued
+before fixing: S29-99 (`typedef u32 (T);` was no typedef name) and S29-100 (`f(1) & *g;` read as a loop macro's
+head), plus forms of the queued classes (QM2, QM5: 25b; QC1: older). Writing the docs found one more of S29-90's:
+a header checked as a file took its own #defines as in force everywhere (patch26j, row QM9: GAP on f39e, red on
+f39f). Accepted false reds, listed in the triage: a two-way qualifier macro before `&`, and a block or non-guard
+header variable before `(x) * (p - q)`.
+
+Evidence so far: candidate f39g = 846cda84; the reviewer's 52 shapes all OK (cls45), my units all OK (cls47, cls50);
+gen35's 83 rows validated against clang's classes. Not yet run: the self-test, the kill check (46 mutants), the rg
+mask comparison against fin37, the real tree's legs (chain41.sh, after run37's sweep). Nothing committed on ow.
+
 ## 2026-12-14 (corona, 11:05Z-14:47Z): settling the last survivor broke an argument and found S29-88
 
 The one open survivor of kc41, r38s:s9, drops in_branch()'s start clip (`lo = max(lo, a)`). It is an identity:
