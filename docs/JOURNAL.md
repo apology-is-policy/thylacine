@@ -1234,6 +1234,67 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-14 11:35Z onward: (dz-a) landed; a model that never parsed was wrong, and so were half its mutants' verdicts
+
+(dz-a) LANDED on Stratum main `e9f56b85` (GitHub; Codeberg behind at
+`7dd103dd`, no credentials here), the squash of branch dz `8ba65a8f` onto
+`3f1c675a`.
+
+Holotype round 1 (Opus 5.5 xhigh, same family; MODEL start == end) on
+`3348bd32`: 0 P0, 0 P1, 0 P2, 7 P3, all fixed in WIP 4. Its first finding
+was that a device answering busy came back from a blocking form as
+corruption: the locked leg took the device's STM_EBUSY for a seal made
+outside serial_mu. My first fix mapped a device busy to STM_EIO at the
+engine's three device reads. The full suite then failed 1 of 98:
+test_fs_damage's fs_a_walk_fault_that_is_not_damage_still_refuses_the_pool,
+because EIO is damage (stm_dataset_status_is_damage), so a mount marked
+the dataset DAMAGED for a device that was only busy. The answer is
+STM_EAGAIN, the device's try-again. That is the pinned lesson "a new
+feature voids a proof elsewhere that named the old behaviour", recurring:
+my self-check asked who reads the engine's EBUSY, not who reads a device's
+busy today. The suite asked the second question for me.
+
+Every fix ran both ways on a private export. A device busy passed up
+turned the engine test and the fs refusal test red; either knob ignored,
+or an insert that always locks, turned the funnel tests red. One of the
+round's points was that the inode -2 test asserted `knob == -2`, a value
+that never moves: it passed with the injection ignored. It now counts
+locked legs, and the "knob ignored" mutant turns it red. Mac ctest -j3
+98/98 in 389 s, `/tmp` unchanged. Soak 12/12 under 12 `yes` hogs against
+1 red in 6 on the base: at the base rate, an unfixed tree would pass all
+12 about 11% of the time, so the deterministic witnesses carry the proof
+and the soak only adds to it. CI ci/dz-2 run 49282675573 was red only on
+T1.1 (TSan x3). Its macOS clang off job never got a runner, and GitHub's
+annotation says so; I re-ran it once and it passed.
+
+(dt), on the Pi (TLC v1.7.4):
+- The clean compound_ops_per_inode cfg is violated. CompoundOpStart
+  admitted an op on `ops_completed < MaxOps` while two writers were in
+  flight, so three ops committed and TypeOK's bound failed. This is a
+  model bug in a spec that had never parsed. The bound now counts
+  admitted ops.
+- key_schema: the datasets are now model values.
+- multi_stratumd_mc's clean cfg passes, at 41 states.
+- 79 of my 174 EXPECT lines named a conjunction ("Invariants is
+  violated"). Any conjunct satisfies such a line, so it did not
+  discriminate. 97 mutant cfgs now list their conjuncts.
+- 21 roster mutants "expect" a deadlock. The old CI passed -deadlock to
+  every cfg; roster's cfgs set no CHECK_DEADLOCK and its model is
+  bounded, and its header says two of those mutants should break
+  ScanNotStuck and DeadNotStuck. The likely reading: those EXPECTs are an
+  ordinary terminal state, not the bug. A full probe (deadlock checking
+  on, then off) is running on the Pi to decide it. Kora's tunnel refused
+  the connection.
+
+Memory hygiene: the Mac's `/private/tmp` held 1705 stm_* entries. 1028
+were crash keys from my own base-tree witness runs this morning (200 + 57
+per run, the (dx) leak), and 122 were November sockets left by failed
+test_corvus_mount runs. All 1150 had dead pids; I deleted them by explicit
+name. (dy) part 2 turned out wider than a dead-pid sweep: the at-exit
+sweep matches only "_<pid>.", runs only in the 35 binaries that link
+test_fs_common.c, and never touches sockets, and 70 created-name formats
+put the pid elsewhere. The design is now in OPEN-BUGS.
+
 ### 2026-12-14 10:51Z onward: (dx) and (du) landed; (dz-a) witnesses, and two test designs the trace corrected
 
 **(dx) landed, Stratum 7e003ceb.** CI run 49262020747 was red only on T1.1 in two TSan jobs; the third, Linux clang TSan, never ran a test: `apt-get update` exited 100 on a 403 from packages.microsoft.com, a source the runner image ships and we do not use. Re-run once, it fails only T1.1 too. The workflow's bare `apt-get update` fails on any broken third-party source, so that is OPEN-BUGS (ec), folded into (dt)'s ci.yml change.
