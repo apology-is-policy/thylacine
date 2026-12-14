@@ -1324,6 +1324,90 @@ diff, running. CI on WIP 4 and WIP 5 was red only on T1.1's TSan races. The
 Pi's w3 TLC probe finished: 292 cfgs, in `iw/dt/w3`. The (ed) quorum set is
 running on the WIP 7 model (`dt` `11c4d3a`).
 
+### 2026-12-14 17:25Z to 19:01Z: (dy) part 2 WIP 8-9 -- two more rounds, a sweep that would have taken a person's evidence, a lint that read lines (ready to land)
+
+**Round 3 (WIP 6, `60d79712`): 0 P0 / 0 P1 / 0 P2 / 5 P3, each one
+demonstrated.** The reviewer built a private-root copy and drove the
+interleavings with a hook:
+- `leftover_clear` set aside whatever stood at the name after its
+  removal, with no lock. Another namespace's live holder made there in
+  between was moved aside, so two tests shared one directory and one
+  removed the other's files (`demo_aside.c`).
+- `rm_open_dir`'s fallback chmod follows a link. On Linux, glibc 2.32
+  and later (and fchmodat2) answer EOPNOTSUPP to the no-follow chmod
+  exactly when the name is a link, so in /tmp the fallback fired
+  precisely on a link: a co-tenant could chmod a path of ours.
+- `test_dir_make`'s retries neither cleared nor waited, so they could
+  not get past the race they existed for, and printed a stale errno
+  (flock's EAGAIN).
+- Ten of its sixteen mutants passed every witness. Both PATHS
+  survivors were real defects in the restore half.
+- The Python test scripts' `stm-stop.` and `stm-dek-leases-` fell out
+  of the sweep when round 2 narrowed it to the C tests' prefixes.
+
+**A self-found gap, found while round 3 ran.** The old C tests also
+made `mkdtemp` directories named `host-fs-test-`, `janus-test-` and
+`ksr-`, and the sweep's list had none of them. The giveaway: my own
+census regex had counted `janus-test-` and `ksr-` all along. I knew
+the names, but they never went into the code.
+
+**WIP 8 (`1b64c5b4`) closed round 3**, and a fourth round followed,
+since the clearing and making code had been restructured.
+
+**Round 4 (WIP 8): 0/0/0/4.**
+- A cleared leftover spent one of the three attempts, so one lost race
+  after it failed the test (demonstrated). On a file system that reuses
+  inode numbers (ext4, xfs; CI's /tmp is ext4), a sweep could take a
+  holder made just now for the stale one it had statted.
+- The temporary-name match was length and alphabet only, so renamed
+  evidence of the same length went (`stratum-disk.failed`: 7 of 7 such
+  names removed).
+- The lint's script half read lines and passed five common call
+  shapes.
+- Two exits of the clearing had no witness.
+
+All four were fixed in WIP 9 (`aa517e6a`). The close is clean, nothing
+at P2 or above and the fixes local, so no round 5. Three defences stand
+on argument and are named as such in the commit:
+- a set-aside only while its lock is held;
+- the sweep's age judged on the inode it opened (APFS never reuses
+  inode numbers, so nothing here can construct the race);
+- the following chmod only inside the walk's own directories (Linux).
+
+**Wrong turns caught.**
+- **A double age check.** The fix judged a holder's age by name and
+  then again on the opened inode, and each alone passes the witness,
+  so neither was tested. Writing the mutants showed it. I dropped the
+  by-name check, so the one that matters is the only one.
+- **macOS has no `setsid`.** My first chain launch never started, and
+  `ps` before calling it running is what caught it.
+- **A mutant that did not build.** mt21 hit -Werror unused-parameter.
+  An unbuilt mutant proves nothing either way; it was fixed for the
+  next run, not counted.
+- **A probe nobody cleaned up.** A Python `replace` that matched
+  nothing left `stm-stop.personal` in the real /tmp after the chain. It
+  was found by the census and removed by hand.
+
+**Evidence for the tree to land (WIP 9, `aa517e6a`):**
+- macOS ctest 100/100 (366 s), with eight real-/tmp probes each removed
+  or kept as designed.
+- 62 mutants built against a private root: 59 red; the 3 green are the
+  named argument-only defences. The controls passed, and the real /tmp
+  count was unchanged across the run.
+- CI run 49357203074. Every Linux non-TSan job, every TLC job and
+  both Manager jobs passed. The three TSan jobs failed on T1.1 only;
+  on macOS that was nine TSan data-race reports and no assertion.
+  macOS off passed on a rerun. macOS asan was cancelled twice by the
+  matrix's fail-fast when TSan failed, so it is rerunning on its own;
+  the land waits for it.
+
+**(ed) on the Pi, w5.** The false `quorum_pick_faults` counterexample
+is gone under `ContentAuthoritativeGen`. A 900 s run reached BFS depth
+28, so every trace of 27 steps or fewer is clean; the old one was at
+depth 20. All seven quorum mutants still fail their own property, and
+`quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
+open: the exhaustive run, which needs kora.
+
 ### 2026-12-14 13:56Z to 15:00Z: (dz) closed -- (dz-b) landed; a mutant every test passed
 
 **(dz-b) landed on Stratum main as 625e6638** (the squash of dzb WIP 1-3,
