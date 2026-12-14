@@ -4968,7 +4968,8 @@ void test_vivarium_fcntl_dupfd_errnos(void) {
                    "A: a closed fd is EBADF even with a minimum past the table");
     TEST_ASSERT(filled > 0, "B precondition: the fill allocated something");
     TEST_EXPECT_EQ(b_count, PROC_HANDLE_MAX, "B precondition: the table is FULL");
-    TEST_EXPECT_EQ(b_refused, -1, "B precondition: a live alloc is now refused");
+    TEST_EXPECT_EQ(b_refused, -T_E_MFILE,
+                   "B precondition: a live alloc is now refused (EMFILE)");
     TEST_EXPECT_EQ(b, -(s64)T_E_MFILE,
                    "B: F_DUPFD on a LIVE fd with a full table is EMFILE -- the "
                    "two errnos are DISTINCT (a fix that always said EBADF "
