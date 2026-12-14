@@ -1234,6 +1234,31 @@ silently written empty files; I caught it by checking their sizes. The
 re-run passed 96/96. Landed as the squash 34ba2939 on Stratum main, and
 ~/projects/stratum is fast-forwarded. Next: dataset destroy.
 
+### 2026-12-14 09:12Z onward: (dl) landed; (du) cleared of the timeouts; three test defects and a real one on main
+
+**(dl) landed.** The third CI attempt of ci/dl-1 (run 48597745434) got macOS runners: off, asan and Manager green; all three TSan jobs fail only the T1.1 pair. Landed as the squash f15bb407 on Stratum main 204d8a65 (tree-equal to b47da68b). Codeberg is behind.
+
+**(du) and the -j6 timeouts, settled by measuring the CPU, not the wall.**
+- Five paired alone rounds, alternating order: user CPU differences du minus base were +1.06, -0.47, +0.47, -0.02, -0.03 s on test_fs_admission and +0.18, +0.94, -0.69, +0.19, -0.21 s on test_send_recv. The ~3 % wall gap tracked which binary ran first while the load fell (13 -> 6).
+- Then all three builds (base, du, du with the EBR pad at 128) ran their whole ctest at -j2 each, at the same moment, under a launcher that logs rusage per test. Base timed out test_send_recv at 180 s too, so (du) does not cause the timeouts.
+- A DYLD interposer counting F_FULLFSYNC across a test and its forks gave the mechanism (OPEN-BUGS (ea)). Each fs suite issues a fixed count: test_fs_admission 4474, the same in every build and run. Alone that is about 4 ms a flush and 37-72 % of the wall. With six suites at once it is 15-18 ms, because one drive serializes full flushes, and it accounts for most of the growth. test_send_recv grows mostly by preemption instead (involuntary switches 13k -> 169k).
+- The 64-byte EBR pad on a 128-byte-line Mac (OPEN-BUGS (dw)) is a real hazard but measured as no cost here. It is folded into du as WIP 3 (ad79d2b0, rebased on f15bb407). Round 2 and the 12 sabotage legs are running.
+
+**What running three suites at once found.**
+- (dx): test_keyfile_passphrase wrote fixed /tmp paths, so concurrent suites corrupted each other's key file.
+- (dy): test_crash_inject never unlinked its keys (257 a run), and test_sb leaked a 16 MiB device per run. On the Pi's 1.9 GB tmpfs a day of my own runs filled /tmp, and that is why the first (dt) TLC batch failed all 292 configs at parse (TLC copies its standard modules to java.io.tmpdir). I cleaned the Pi's /tmp: 2808 stale files of mine.
+- Fixed on branch dx, f2916079. Every witness goes both ways: keyfile base red 6/6, fixed 0/6; crash keys base +257, fixed 0; the whole suite at -j3 98/98 with zero new /tmp files. On CI.
+
+**(dz), a real defect on main.** test_fs_windows' churn-beside-a-reader case failed once in six heavy runs. I first misread the line as delete_snapshot; :164 is the READER's status. A wait-free stm_fs_stat or stm_fs_lookup returned STM_EBUSY.
+- Reproduced on base: the case at nice 10 beside 12 `yes` hogs failed 1 run in 6.
+- The engine bounds its seal retries by attempt count (65536, with a yield every 1024). The fs fallback re-reads once through the same funnel. The 9P server sends STM_EBUSY as an EBUSY Rlerror.
+- So a client's stat can fail with EBUSY whenever the sealing writer is starved. That is the documented R174-F2 "retriable contract", but nothing retries it. Linux pairs its lockless readers with a locked pass that cannot fail (read_seqbegin_or_lock, RCU-walk -> REF-walk). The fix options go to a vote ([[design-stratum-dz]] in memory).
+
+**(dt) on the Pi.** It ran 185 of 190 mutants once /tmp was clean (the 5 missing were killed when I restarted the batch). None passes clean. Ten fail for the wrong reason: 4 parse failures in compound_ops*, 2 string/NONE comparisons in key_schema, 3 cfg errors in multi_stratumd, and a stale list entry.
+- The v1.8.0 tla2tools.jar is a rolling prerelease (replaced 2026-12-13), so the sha256 pin cannot work against that URL. The jar source is a vote.
+
+**Slips.** `rm -rf $S/dtship` on a variable path, against the standing rule (safe only because $S was a literal on the same line). A `pgrep -f` + kill on the Pi matched its own ssh shell, against the kill-by-PID rule. A launch line whose trailing `> /dev/null` overrode its log redirect.
+
 ### 2026-12-10 16:48Z onward: (dl) measured and on CI; (du) round 1 found the check red
 
 **(dl) factor measured, then confirmed.** The Pi ran the whole suite with
