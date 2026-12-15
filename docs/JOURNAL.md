@@ -23,6 +23,45 @@ needed the operator.
 
 ---
 
+## 2026-12-15 (corona, 02:56Z-04:42Z): 26n's own differential found two more, and the pre-check's survivors
+
+The three background checks of the last entry, read after a self-compaction. f39j2's self-test passed (2477 as
+expected). The other two each found a defect; both went into OPEN-BUGS before any fix.
+
+The typedef differential (old reader against new, every tracked .c/.h) ran 37 CPU-minutes without a line: its
+output was buffered and its file set was the whole tree, third_party included. I stopped it and ran the kernel
+alone first: 14 files, 26 typedefs, old and new alike (a per-file control printed each name count, so the zero was
+not an empty search). Then a timed version, a 30 s alarm per call (r19-live/s45/tdtime.py). S29-106: f39i's
+typedef_names() -- 26h's group pattern, a lazy star of `\s+` and words before the group -- backtracked without bound:
+over 30 s on dosbox-x's wnaspi32.h (18 KB), 7.2 s on glide.h (10 KB). fin37, the committed gate, takes 0.00 s
+there, and so does 26n's decl_name(): 26h opened it this round and 26n had already removed it, so nothing committed
+ever had it. A kernel header of that shape would have stalled the build.
+
+S29-107, from the same run's name differences: 26n's decl_name() dropped names fin37's last-word rule read. A
+preprocessor line inside the declaration ended the read at its `#` (lzma's `typedef` / `#ifdef` / `UInt32` / `#else`
+/ `UInt16` / `#endif` / `CLzmaProb;`), and a macro's call before the name gave nothing or the macro
+(`struct CRYPTO_ALIGN(16) t_ {..} name`: the tag pattern took CRYPTO_ALIGN for the tag; `} GCC_ATTRIBUTE(packed)
+name`). A dropped name leaves `(T) *(g - 1)` a product. patch26p sets directive lines aside and, where decl_name()
+reads none or a call's head (a word, its group, another word), takes fin37's last word unless that reads none.
+Over the tree's 979 files with a typedef it now reads every C name fin37 read, but for pasted names in macro bodies
+(both wrong), C++ templates and `typedef struct X {..};` (no declarator, where fin37 was the wrong one); no file
+over 2 s. Rows QF13-QF17, arms r39:p1-p4.
+
+The mutant pre-checks (cls of the rows on the candidate and each arm, scratchpad s45/pre45..47) killed d3 g5 g6 i4
+and most of 26n's and 26o's arms; four survived. n9 (a tag read as a word) survived QF9 because `(T *)` reads a cast
+whatever T names: QF18 uses the plain `(T)` form on an enum. n11 (attribute groups read as words): QF19, QF20. o9
+(derefs() reading every group a sum): QP5, `(n) * ((volatile u32 *)b - q)`. o8 was equivalent by construction:
+formed_call() needs a `)` before the group, so no `*` stands right before it and the walk clears ptr at its next
+step -- the conjunct was dead, so it went out of patch26o rather than into an argument. Then 26p's own fallback
+rescued QF7's name under n2 and n6 (`typedef REGTYPE(32) T;` ends in the name); QF21 (`typedef REGTYPE(32)
+(*T)(void);`) ends in no word and kills n1, n2 and n6. A wrong turn worth keeping: a pre-check run on modules
+holding only the `+` forms reported every 26n arm a survivor; the killers were the `- 1` twins, which live in the
+self-test.
+
+Evidence: f39k (2dfe23d0) self-test 2483 as expected; candidate f39k2 = 69e4556808216f2b89474e674ffa41d2 (build46:
+patch26a-p, gen35 138 rows, twins 100; want 2490). chain42 started on it at 04:41:55Z (self-test, cls51/vg51 with
+kx46a, spy, tree8, legdiff, sweep, kc44 with the 22 r39n arms, rg42). Triage: W/mfl-triage-r26.txt.
+
 ## 2026-12-15 (corona, 02:13Z-02:55Z): the survivors' rows found two more, and the root under five rounds of `*` masks
 
 Building rows for chain41's 12 kill-check survivors (W/mfl-triage-r26.txt) found two defects; each went into
