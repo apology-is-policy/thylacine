@@ -23,6 +23,33 @@ needed the operator.
 
 ---
 
+## 2026-12-15 (corona, 04:43Z-05:01Z): a self-audit while the chain ran found three more in the typedef reader
+
+chain42 had just started on f39k2 when a self-audit of the new typedef reader found S29-108; stopping a chain a few
+minutes in costs far less than reading it after twelve hours, so the chain was stopped and restarted twice. Each
+defect went into OPEN-BUGS before its fix.
+
+S29-108 (26p opened it): 26p's last-word fallback read `__noreturn` as the name of `typedef void T(int)
+__noreturn;` -- a word, its group, then a word is exactly the call-head shape. last_word() now sets aside trailing
+attribute words (ATTR_MACROS, and a `__` word unseen_name() calls unseen -- the rule the gate already applies at
+check-mmio-forms' declaration reader) and every keyword. S29-109 (older; fin37 and f39i read nothing): `typedef u64 T
+ALIGNED(8);` with ALIGNED unseen and no `__` in its name read ALIGNED as a function declarator; the trailing-call
+strip now takes any word's call, and the unstripped retry still recovers `typedef u32 T(void);`. S29-110 (26n opened
+it): a 44-shape battery of declarators read `u32` for `typedef WRAP(u32) T;` -- a lone word's group read as the
+declarator. A group holding no `*` that a declarator's start follows is now a macro's call. The first form of that
+rule (any group) misfired on minizip's `(ZCALLBACK *open_file_func) OF((voidpf opaque, ..))`, reading `opaque`: the
+tree differential, re-run after every candidate, caught it, and the star-free condition fixed it. One text stays
+ambiguous and is listed: `typedef u32 (T) ATTR;` with ATTR unseen is the very text of `WRAP(u32) T`; fin37 made the
+same choice.
+
+A wrong turn: a 3.3 s reading on a 2.5 MB header looked like the new strip's cost; unthrottled it was 0.03 s. Under
+`taskpolicy -b` a wall time measures the scheduler. S29-106's figure had been confirmed unthrottled (a 60 s cap).
+
+Evidence: rows kx46a QF22, QF22u, QF23, QF24, QF24p, QF24f, QF25, QF25d; arms r39:p5-p13, each killed by its row
+(scratchpad s45/kx46r.out, kx46s.out, kx46t.out, copied to r19-live/s45); the tree differential fin37 vs f39k6
+(979 files) as before. Candidate f39k6 = ebabe337b0d4c001c162760e042a58d7 (146 rows; want 2498); chain42 restarted
+on it at 05:00:43Z.
+
 ## 2026-12-15 (corona, 02:56Z-04:42Z): 26n's own differential found two more, and the pre-check's survivors
 
 The three background checks of the last entry, read after a self-compaction. f39j2's self-test passed (2477 as
