@@ -1408,6 +1408,53 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 07:09Z onward: (ef) built and reviewed; ci/dt-1 green but T1.1; the heavy cfgs on GitHub
+
+**ci/dt-1** (WIP 10, run 49485374869): every job green but the three
+TSan jobs, which fail `test_btree_engine` and
+`test_compound_ops_concurrent` (2/2/1 of 100) on races at
+`fs_data_iset_locked`, `eng_leaf_put`, `fs_unlink_inode_and_dirent` and
+`fs_rename_install_injected_failure`. Those are a subset of the sites in
+(dy)'s landed run 49357203074, so this is T1.1, and dt changes no C. All
+44 TLC module jobs are green on GitHub; the slowest, dirent, took 279 s.
+WIP 11 `c0f2bb0a` caps `tlc-heavy` at ten jobs at once, so its hour-long
+jobs leave runners for every push's CI. It is pushed as `tlc-heavy/dt-1`
+(run 49492270349, one job per HEAVY cfg) to time them on a GitHub runner.
+
+**(ef)** (`ef-work`, branch `ef` on `a6c7bd2d`). The manager's unit
+tests made pid-named paths under `temp_dir()` and removed them on their
+own last lines. `3d528edb` moves them to tempdirs; the watcher test's
+parent now names the diag file and passes `STM_MGR_DIAG` in the child's
+environment; `check-test-tmp.py` reads the manager's Rust with a lexer of
+its own. Measured: `cargo test --release` 240/240. Both ways: a panic
+forced into the landing test leaves nothing, and the same panic in
+`a6c7bd2d`'s version leaves `stratum-landing-test-<pid>`; the watcher
+test fails without the environment pass-through.
+
+Holotype r1 (Opus 5.5 xhigh, same family) found 0/0/2/7, all fixed in
+`ed6c10dd`:
+- F1: the `temp_dir` rule wanted a `(`, so `embed.rs:730`
+  (`.unwrap_or_else(std::env::temp_dir)`) passed. My "exactly the ten
+  sites" was eleven.
+- F2: tempfile's `.tmpXXXXXX` names make a killed run's leftover
+  anonymous: Drop never runs on SIGKILL or Ctrl-C. Every unit test now
+  calls `test_dir()`, prefix `stratum-mgr-test-`, and the C runner's
+  sweep table holds that prefix. The lint fails if the table loses it,
+  and test_tharness's sweep fixture fails at `:450` and `:466` without
+  it.
+- My first positive control did not discriminate. It lexed all the
+  tricky tokens in one fixture, and a lexer with the old raw-string rule
+  still passed: the tokens after the lost step brought it back into step.
+  Each token is now lexed alone; five lexer mutants each fail and name
+  their token. The mutants also caught a bug in the new failure message
+  (a tuple formatted with one `%r`).
+
+**(eh)**, new: the Mac's per-user `$TMPDIR` holds 1346 empty `tlc-<n>`,
+about 150 empty `.tmpXXXXXX` and 13 `thylacine-folder-fsync-<pid>`
+directories that no run removes. My first note excluded the manager on a
+passing run; F2 showed a killed run makes exactly such a directory, and
+OPEN-BUGS now says so.
+
 ### 2026-12-15 06:41Z onward: vote 206 built (dt WIP 10 `7a06436f`); a pattern that read the next line, and 74 EXPECTs no run had measured
 
 **Kora.** The operator started megalith; `ssh kora` answered at 06:46Z
