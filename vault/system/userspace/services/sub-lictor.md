@@ -67,8 +67,20 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md"]
 created: 2026-09-18
-updated: 2026-12-14
+updated: 2026-12-15
 ---
+## A refused connect is named (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
+
+Lictor refuses a peer by closing it at its accept. For a client that is the
+connect's 9P handshake reading end of file, which the open answers `EIO` (devsrv
+leaves no errno of its own); a broker that is gone leaves no `/srv/lictor` to
+walk. `rpc_client::open` therefore answers a root open that failed `EIO` with
+`Error::Refused` and any other failure with `Error::Hardware`, so a compositor
+the seat could not designate exits `EXIT_REFUSED` from its probe and the
+warden's keeper retries it without counting a crash ([[sub-warden]]). The wire
+encoding of `libdriver::Error` gives `Refused` code 11, both ways; the broker
+never sends it.
+
 ## Clipboard cancellation progress boundary
 
 Trusted input now additionally requires `quiescence::Gate`'s exact-generation

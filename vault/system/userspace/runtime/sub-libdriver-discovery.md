@@ -19,8 +19,22 @@ design:
   - "docs/MENAGERIE.md section 5 (the warden's supervision loop)"
   - "docs/MENAGERIE.md section 7 (the discovery sources)"
 created: 2026-08-03
-updated: 2026-08-03
+updated: 2026-12-15
 ---
+## The compositor keeper's policy (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
+
+`supervise.rs` also holds the pure policy of the warden's compositor keeper
+([[sub-warden]]): `Keeper::next(exit, served_ms, now_ms)` over `KeptExit`
+(`Clean`, `Refused`, `Crashed`) returns `KeeperStep` (`Restart { delay_ms }`,
+`Stop`, `GiveUp`). A clean exit stops. A crash spends the driver budget
+(`RESTART_LIMIT` restarts at `backoff_ms`), except that an incarnation which
+served `KEEPER_SERVED_RESET_MS` (60 s, vote M92) first clears the count. A
+refusal is retried at `backoff_ms` of the refusals so far without counting
+while it is within `KEEPER_REFUSED_WINDOW_MS` (30 s) of the first refusal of the
+run, and past it counts once; a counted crash ends the run. Host tests
+`keeper_*` in the file; each of four mutants (no served reset, refusals counted,
+a crash that keeps the window, a clean exit restarted) turns its test red.
+
 ## Purpose
 
 The other half of the driver framework: where a device node **comes from**, how a

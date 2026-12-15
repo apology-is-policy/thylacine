@@ -236,7 +236,7 @@ impl Wire for Error {
             Self::Parse => 0, Self::NoMatch => 1, Self::TooManyWindows => 2,
             Self::TooManyIrqs => 3, Self::BadVersion => 4, Self::BadField => 5,
             Self::BadNumber => 6, Self::TooManyResources => 7, Self::NoDescriptor => 8,
-            Self::NoSuchResource => 9, Self::Hardware => 10,
+            Self::NoSuchResource => 9, Self::Hardware => 10, Self::Refused => 11,
         }; code.put(out);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> {
@@ -244,7 +244,8 @@ impl Wire for Error {
             0 => Self::Parse, 1 => Self::NoMatch, 2 => Self::TooManyWindows,
             3 => Self::TooManyIrqs, 4 => Self::BadVersion, 5 => Self::BadField,
             6 => Self::BadNumber, 7 => Self::TooManyResources, 8 => Self::NoDescriptor,
-            9 => Self::NoSuchResource, 10 => Self::Hardware, _ => return Err(Malformed),
+            9 => Self::NoSuchResource, 10 => Self::Hardware, 11 => Self::Refused,
+            _ => return Err(Malformed),
         })
     }
 }

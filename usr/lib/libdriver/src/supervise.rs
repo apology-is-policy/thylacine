@@ -133,6 +133,94 @@ pub fn next_step(outcome: RunOutcome, policy: Restart, restarts_so_far: u32) -> 
     }
 }
 
+/// How one incarnation of the kept compositor ended, as the warden's keeper
+/// reads its exit (COMPOSITOR-SUPERVISION.md section 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptExit {
+    /// Exited 0: a deliberate stop. Not restarted.
+    Clean,
+    /// Exited `EXIT_REFUSED`: the seat broker would not admit it, because the
+    /// seat could not designate it yet (a seat failed by an episode until it is
+    /// restored). Not counted as a crash while the refusals are recent.
+    Refused,
+    /// Anything else: a crash, a kill, a failed readiness, a failed spawn.
+    Crashed,
+}
+
+/// What the keeper does after an incarnation ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeeperStep {
+    /// Start a new incarnation after `delay_ms`.
+    Restart { delay_ms: u32 },
+    /// A clean exit: start nothing.
+    Stop,
+    /// The restart budget is spent: start nothing, and say so.
+    GiveUp,
+}
+
+/// An incarnation that served this long before it crashed clears the restart
+/// count (vote M92): a crash loop still gives up within seconds, and crashes far
+/// apart never use up the boot's budget.
+pub const KEEPER_SERVED_RESET_MS: u64 = 60_000;
+
+/// How long refusals are retried without counting: past this, from the first
+/// refusal of a run, they count once as a crash.
+pub const KEEPER_REFUSED_WINDOW_MS: u64 = 30_000;
+
+/// The keeper's restart budget: the driver policy (`RESTART_LIMIT`, `backoff_ms`)
+/// with the count cleared by a long-served incarnation, and refusals of a start
+/// the seat could not designate retried apart from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Keeper {
+    restarts: u32,
+    refused_since: Option<u64>,
+    refused_tries: u32,
+}
+
+impl Keeper {
+    pub const fn new() -> Self {
+        Keeper { restarts: 0, refused_since: None, refused_tries: 0 }
+    }
+
+    /// The crashes counted against `RESTART_LIMIT`.
+    pub fn restarts(&self) -> u32 {
+        self.restarts
+    }
+
+    /// The next step after an incarnation ended with `exit`, having served
+    /// `served_ms` since its readiness (0 if it never became ready), at `now_ms`
+    /// on a monotonic clock.
+    pub fn next(&mut self, exit: KeptExit, served_ms: u64, now_ms: u64) -> KeeperStep {
+        match exit {
+            KeptExit::Clean => KeeperStep::Stop,
+            KeptExit::Refused => {
+                let since = *self.refused_since.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) < KEEPER_REFUSED_WINDOW_MS {
+                    self.refused_tries = self.refused_tries.saturating_add(1);
+                    return KeeperStep::Restart { delay_ms: backoff_ms(self.refused_tries) };
+                }
+                self.crash()
+            }
+            KeptExit::Crashed => {
+                if served_ms >= KEEPER_SERVED_RESET_MS {
+                    self.restarts = 0;
+                }
+                self.crash()
+            }
+        }
+    }
+
+    fn crash(&mut self) -> KeeperStep {
+        self.refused_since = None;
+        self.refused_tries = 0;
+        if self.restarts >= RESTART_LIMIT {
+            return KeeperStep::GiveUp;
+        }
+        self.restarts += 1;
+        KeeperStep::Restart { delay_ms: backoff_ms(self.restarts) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +335,112 @@ mod tests {
         assert_eq!(backoff_ms(4), 400);
         assert_eq!(backoff_ms(5), 500); // capped at BACKOFF_MAX_MS
         assert_eq!(backoff_ms(100), 500); // still capped, no overflow
+    }
+
+    #[test]
+    fn keeper_clean_exit_stops() {
+        let mut k = Keeper::new();
+        assert_eq!(k.next(KeptExit::Clean, 5, 5), KeeperStep::Stop);
+        assert_eq!(k.restarts(), 0);
+    }
+
+    #[test]
+    fn keeper_crash_loop_gives_up_after_the_limit() {
+        let mut k = Keeper::new();
+        for n in 1..=RESTART_LIMIT {
+            assert_eq!(
+                k.next(KeptExit::Crashed, 10, 1000 * n as u64),
+                KeeperStep::Restart { delay_ms: backoff_ms(n) }
+            );
+        }
+        assert_eq!(k.next(KeptExit::Crashed, 10, 9000), KeeperStep::GiveUp);
+        assert_eq!(k.restarts(), RESTART_LIMIT);
+    }
+
+    #[test]
+    fn keeper_a_long_served_incarnation_clears_the_count() {
+        let mut spent = Keeper::new();
+        for n in 1..=RESTART_LIMIT {
+            let _ = spent.next(KeptExit::Crashed, 10, n as u64);
+        }
+        let mut control = spent;
+        // One millisecond short of the bound: the budget is spent.
+        assert_eq!(
+            control.next(KeptExit::Crashed, KEEPER_SERVED_RESET_MS - 1, 100),
+            KeeperStep::GiveUp
+        );
+        // At the bound the count starts again.
+        assert_eq!(
+            spent.next(KeptExit::Crashed, KEEPER_SERVED_RESET_MS, 100),
+            KeeperStep::Restart { delay_ms: backoff_ms(1) }
+        );
+        assert_eq!(spent.restarts(), 1);
+    }
+
+    #[test]
+    fn keeper_refusals_inside_the_window_are_not_counted() {
+        let mut k = Keeper::new();
+        let mut tries = 0u32;
+        let mut now = 1_000u64;
+        while now < 1_000 + KEEPER_REFUSED_WINDOW_MS {
+            tries += 1;
+            assert_eq!(
+                k.next(KeptExit::Refused, 0, now),
+                KeeperStep::Restart { delay_ms: backoff_ms(tries) }
+            );
+            now += backoff_ms(tries) as u64;
+        }
+        assert_eq!(k.restarts(), 0);
+        assert!(tries > RESTART_LIMIT);
+    }
+
+    #[test]
+    fn keeper_refusals_past_the_window_count_once() {
+        let mut k = Keeper::new();
+        assert_eq!(k.next(KeptExit::Refused, 0, 0), KeeperStep::Restart { delay_ms: backoff_ms(1) });
+        assert_eq!(
+            k.next(KeptExit::Refused, 0, KEEPER_REFUSED_WINDOW_MS - 1),
+            KeeperStep::Restart { delay_ms: backoff_ms(2) }
+        );
+        assert_eq!(k.restarts(), 0);
+        assert_eq!(
+            k.next(KeptExit::Refused, 0, KEEPER_REFUSED_WINDOW_MS),
+            KeeperStep::Restart { delay_ms: backoff_ms(1) }
+        );
+        assert_eq!(k.restarts(), 1);
+        // The count ended that run: the next refusal opens a new window.
+        assert_eq!(
+            k.next(KeptExit::Refused, 0, KEEPER_REFUSED_WINDOW_MS + 1),
+            KeeperStep::Restart { delay_ms: backoff_ms(1) }
+        );
+        assert_eq!(k.restarts(), 1);
+    }
+
+    #[test]
+    fn keeper_refusals_on_a_spent_budget_give_up() {
+        let mut k = Keeper::new();
+        for n in 1..=RESTART_LIMIT {
+            let _ = k.next(KeptExit::Crashed, 10, n as u64);
+        }
+        assert_eq!(k.next(KeptExit::Refused, 0, 100), KeeperStep::Restart { delay_ms: backoff_ms(1) });
+        assert_eq!(k.next(KeptExit::Refused, 0, 100 + KEEPER_REFUSED_WINDOW_MS), KeeperStep::GiveUp);
+    }
+
+    #[test]
+    fn keeper_a_crash_ends_a_run_of_refusals() {
+        let mut k = Keeper::new();
+        let _ = k.next(KeptExit::Refused, 0, 0);
+        let _ = k.next(KeptExit::Crashed, 0, 10);
+        assert_eq!(k.restarts(), 1);
+        // A refusal 29 s after the first one is the start of a new run.
+        assert_eq!(
+            k.next(KeptExit::Refused, 0, KEEPER_REFUSED_WINDOW_MS - 1_000),
+            KeeperStep::Restart { delay_ms: backoff_ms(1) }
+        );
+        assert_eq!(
+            k.next(KeptExit::Refused, 0, 2 * KEEPER_REFUSED_WINDOW_MS - 1_001),
+            KeeperStep::Restart { delay_ms: backoff_ms(2) }
+        );
+        assert_eq!(k.restarts(), 1);
     }
 }

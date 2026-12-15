@@ -128,9 +128,10 @@ static long joey_spawn_service(const char *name, size_t name_len,
 // adopted orphan, or one of joey's OWN boot servers dying (the most significant
 // event a session can witness). An earlier audit (F3) made the wording neutral
 // BECAUSE joey could not tell them apart. It can: joey knows every pid it
-// spawned. Recording the five it never waits for -- corvus, stratumd, ptyfs,
-// diorama, aurora; every other joey child is reaped by-pid at its spawn site --
-// lets the reaper name the daemon instead of hedging.
+// spawned. Recording the six it never waits for -- corvus, stratumd, ptyfs,
+// diorama, aurora, and the warden once it says it stays to keep the compositor;
+// every other joey child is reaped by-pid at its spawn site -- lets the reaper
+// name the daemon instead of hedging.
 //
 // Fail-SAFE direction matters: a miss must never downgrade "a server died" to
 // "routine hygiene", so a full table latches `g_joey_daemon_overflow` and the
@@ -161,6 +162,26 @@ static const char *joey_daemon_name(long pid) {
     for (unsigned int i = 0; i < g_joey_daemon_count; i++)
         if (g_joey_daemons[i].pid == pid) return g_joey_daemons[i].name;
     return (const char *)0;
+}
+
+// The first line on a readiness pipe, read to its newline: 1 for "READY", 0 for
+// an end of file before any byte (the writer exited without a line), -1 for any
+// other line, a line longer than the buffer, or a read error.
+static int joey_read_ready_line(long fd) {
+    char line[64];
+    unsigned int got = 0;
+    for (;;) {
+        long n = t_read(fd, &line[got], 1);
+        if (n == 0) return got == 0 ? 0 : -1;
+        if (n < 0) return -1;
+        if (line[got] == '\n') break;
+        if (++got == sizeof(line)) return -1;
+    }
+    static const char ready[] = "READY";
+    if (got != sizeof(ready) - 1) return -1;
+    for (unsigned int i = 0; i < got; i++)
+        if (line[i] != ready[i]) return -1;
+    return 1;
 }
 
 #if THYLA_BOOT_PROBES
@@ -8596,19 +8617,39 @@ static int joey_main(void) {
         // whose manifest declares `caps = ["csprng"]` (tapestryd, which mints
         // the one-shot placement claims). I-2: a child holds at most its
         // parent's caps, so the warden must hold the bit to pass it down.
+        // COMPOSITOR-SUPERVISION.md section 3: a warden that started the
+        // compositor stays to keep it, so joey waits for its readiness line --
+        // the handshake the warden uses with its own drivers -- and records it
+        // among the daemons it never waits for. Its fd 1 is that pipe; 0 and 2
+        // are /dev/null. A warden with no compositor exits after binding with
+        // no line, and joey reaps it as before.
+        long wd_rd = -1, wd_wr = -1;
+        long wd_null = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/null", 9, T_ORDWR);
+        if (wd_null < 0 || t_pipe(&wd_rd, &wd_wr) < 0) {
+            t_putstr("joey: warden readiness pipe FAILED\n");
+            return 1;
+        }
+        unsigned int wd_fds[3] = { (unsigned int)wd_null, (unsigned int)wd_wr,
+                                   (unsigned int)wd_null };
         struct joey_service_record wrec = { .a = {
             .name_va       = (unsigned long)wd_name,
             .argv_data_va  = (unsigned long)wd_argv,
             .name_len      = sizeof(wd_name) - 1,
             .argv_data_len = sizeof(wd_argv),
             .argc          = wd_argc,
+            .fd_list_va    = (unsigned long)wd_fds,
+            .fd_count      = 3,
             .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ,
             .perm_flags    = T_SPAWN_PERM_MAY_POST_SERVICE | T_SPAWN_PERM_SEAT_MANAGER,
             .ext_flags     = T_SPAWN_EXT_ACCOUNT,
         }, .acct = { .account_h = (unsigned int)g_services_account,
                      .incarnation = g_services_incarnation } };
         long wd_pid = g_services_account < 0 ? -1 : t_spawn_full_argv(&wrec.a);
+        // joey must hold no writer, or the end of file never comes.
+        (void)t_close(wd_wr);
+        (void)t_close(wd_null);
         if (wd_pid <= 0) {
+            (void)t_close(wd_rd);
             t_putstr("joey: t_spawn(\"warden\") FAILED\n");
             return 1;
         }
@@ -8616,8 +8657,19 @@ static int joey_main(void) {
         // The drivers it binds outlive it and are born under what it was born under.
         if (joey_service_is_on_its_account(wd_pid) != 0) return 1;
 #endif
+        int wd_ready = joey_read_ready_line(wd_rd);
+        (void)t_close(wd_rd);
+        if (wd_ready < 0) {
+            t_putstr("joey: /warden FAILED (its readiness pipe carried no READY line)\n");
+            return 1;
+        }
         int wd_status = -1;
-        long wd_reaped = t_wait_pid_for((int)wd_pid, 0, &wd_status);
+        long wd_reaped = wd_ready > 0 ? wd_pid : t_wait_pid_for((int)wd_pid, 0, &wd_status);
+        if (wd_ready > 0) {
+            joey_daemon_record(wd_pid, "warden");   // #80
+            wd_status = 0;
+            t_putstr("joey: warden resident (keeps the compositor)\n");
+        }
         if (wd_reaped != wd_pid || wd_status != 0) {
             // Structural only: the warden returns 1 when it could not SPAWN a
             // bound driver (a missing binary), never for an unmatched node or a

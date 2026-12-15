@@ -83,7 +83,14 @@ const READ_MAX: usize = 4096;
 /// One file of the broker's tree, on a connection of its own.
 pub fn open(name: &[u8], mode: u32) -> Result<i64, Error> {
     let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/lictor".as_ptr(), 11, T_OREAD) };
-    if root < 0 { let _ = libthyla_rs::t_putstr(&alloc::format!("lictor client: connect root {}\n", root)); return Err(Error::Hardware); }
+    if root < 0 {
+        let _ = libthyla_rs::t_putstr(&alloc::format!("lictor client: connect root {}\n", root));
+        // The broker refuses a peer by closing it at its accept, which fails this
+        // connect's 9P handshake with EIO; a broker that is gone leaves no name.
+        let refused = matches!(libthyla_rs::err::Error::from_syscall_return(root),
+                               Err(libthyla_rs::err::Error::Io));
+        return Err(if refused { Error::Refused } else { Error::Hardware });
+    }
     let fd = unsafe { t_open(root, name.as_ptr(), name.len(), mode) };
     unsafe { t_close(root); }
     if fd < 0 {
