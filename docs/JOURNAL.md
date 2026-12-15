@@ -1483,6 +1483,50 @@ this one would have been switched off with them.
 the 16 mutants with no EXPECT line. Aux shared the Pi from 19:16:43Z
 to 19:17:30Z, so a w6 timeout in that window counts as contended.
 
+**Pi w6, and a spec I committed without parsing.** w6 (TLC v1.7.4,
+cap 300 s, 128 cfgs, 19:10Z to 22:28Z) ran every clean cfg of the 13
+modules clean wherever it finished inside the cap. `quorum` took
+285 s (98,379 distinct states) and `dead_list` 66 s. The timeouts
+(`cold_rollback`, five `quorum` cfgs, `roster` and 26 of its cfgs)
+gave no verdict and need kora. Two results were not what WIP 8
+promised:
+- `evac` and its three mutants answered "Parsing or semantic analysis
+  failed". WIP 8 had dropped the comma after `DrainCheckOnRemove`. I
+  committed it without a parse because I believed this Mac had no
+  Java. `java` on the PATH has no runtime behind it, but Homebrew's
+  `/opt/homebrew/opt/openjdk/bin/java` is there. SANY now passes all 13
+  edited modules and rejects the WIP 8 `evac.tla` (the control). The
+  four `evac` cfgs ran here in 4 s: clean 13 states (2 fewer than
+  before the guard), both old mutants `EvacuationAtomic`, and the new
+  one "Deadlock reached" on exactly the (ee) trace.
+- `roster_dead_reach` and `roster_rm_code` reported violations. Their
+  headers say TLC MUST: they are witnesses, not mutants, and
+  `tlc-matrix.py` judged them clean because "_buggy" is not in their
+  names. Any cfg may now carry one EXPECT line. `roster_dead_back_reach`
+  is the third, and has never reached its violation in 300 s.
+
+**42 EXPECT lines, each checked against its target** (dt WIP 9
+`7e9b1227`). Of these, 16 mutants had none, 7 still read "Invariant
+Invariants" (v1.7.4 names the conjunct), and 19 read "Deadlock
+reached", which the Terminating steps turned into the violation the
+mutant exists for. That includes `quorum_pick_buggy`
+`MountKeepsPublished`, (ed)'s stale line. A mutant that fails some
+other invariant proves nothing about its own, so each measured
+invariant was matched to the mutant's target: 18 are named in the
+cfg's own header, 3 are the cfg's only invariant, 17 are named beside
+the mutant's flag in the module, and I read the other 4 by hand.
+Four roster mutants (`4p1_q1ack`, `ack`, `q1ack1`, `rm_nojoint`) had
+only ever "failed" by deadlocking at the end of their budget. No
+measurement has ever shown them failing anything, and they wait for
+kora.
+
+**Decisions (operator, via AskUserQuestion).** Vote 206: every cfg
+runs per push under a cap; a cfg marked HEAVY runs weekly instead, one
+job per cfg; anything past GitHub's 6 h runs on kora before a release.
+The operator starts kora for the heavy runs. All 82 GitHub `ci/*`
+branches are deleted (`ls-remote` 0 left), after every tip went into
+`iw/ci-archive.bundle`, checked against the remote list first.
+
 ### 2026-12-14 13:56Z to 15:00Z: (dz) closed -- (dz-b) landed; a mutant every test passed
 
 **(dz-b) landed on Stratum main as 625e6638** (the squash of dzb WIP 1-3,
