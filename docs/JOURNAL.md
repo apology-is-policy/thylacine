@@ -23,6 +23,42 @@ needed the operator.
 
 ---
 
+## 2026-12-15 (corona, 02:13Z-02:55Z): the survivors' rows found two more, and the root under five rounds of `*` masks
+
+Building rows for chain41's 12 kill-check survivors (W/mfl-triage-r26.txt) found two defects; each went into
+OPEN-BUGS before its fix.
+
+S29-104 (older, fin37 the same). r39:d4's row needed may_cast() past cast_group(), so a typedef name the text does
+not read. typedef_names() missed the plain function-type forms: `typedef u32 T(void);` and `typedef u32 *T(void);`
+name no type for it, and its parenthesized-name rule took `void` as the name of `typedef int T(void);`. So
+`(u32)(unsigned long)(T *) *(g + 1)` read a product (s33/k35/kx45a QF1, QF3: GAP on f39i and fin37). patch26n
+replaces the three patterns with decl_name(), a declarator read from the left. A first try that also recorded a lone
+word in a group after two words (`u32 CALL (T)`) failed the self-test on QT4: `typedef u32 T ATTR(E);` made the enum
+constant E a type, a mask before `&`. The two shapes cannot be told apart without the macro, so the rule went;
+`typedef u32 CALL (T);` with CALL unseen is now a listed text gap (QF12d).
+
+S29-105 (found building d10's row): `TDEF W;` with `#define TDEF typedef u32` in a header the text cannot see left
+`(W) *(g + 1)` a product (QB3, GAP on f39i). The cause sits under every `(X) *(g + 1)` mask of rounds 24-26:
+access_node()'s group walk asked prefix_op() -- the reading of the group before the `*` -- although a plain group
+joining the pointer only by `+` or tighter operators holds a pointer, and C has no product with a pointer.
+star_on_pointer() already read a bare `*p` that way; only the group form asked the left context. patch26o:
+sum_only()/sum_group() decide when the group's value must be a pointer (each macro there expanded the same way in
+every definition the text sees); then the `*` dereferences. A difference, comparison, call or other operator keeps
+prefix_op(), so the change can only add reds where C forces the dereference. The left-group readers stay needed for
+those forms, and the 87 self-test rows that pinned them used `*(g + 1)`. twins36.py (a build step) adds each row's
+`*(g - 1)` twin. The residual is listed (doc38): a type no text the legs read names, before a group that may hold no
+pointer (QB3d, QF12d, rows "a text gap F refuses").
+
+Survivors so far (cls with each mutant on the candidate): QB4 kills g5, QB5 g6, QB6 i4, QB9 d10, QB1's twin d3.
+d4 is equivalent after 26n (every typedef the file holds is in TYPEDEF_NAMES, so cast_group() answers before
+may_cast()'s binding check). c13 and c14 change only a count at a red site (kx45c QC11/QC12: 2 RAW against 1), never
+a class. c2 adds no reading on any probe (QD5-QD9). c3, k2 and m3 are as planned (m3's code is gone with 26n).
+
+Evidence: f39j0 (26n+26o, no new rows) self-test 2349 as expected. f39j1 failed QT4 (the lone-word rule, above).
+Candidate f39j3 = 9e6399cdd2abbe83c127bcb88da0a169 (build45.sh: patch26a-o, gen35 126 rows, twins36 100, doc38;
+want 2478), f39j2 (the same less QB9) self-testing. chain42.sh is written, not started: the real tree's four legs
+must be measured again, since 26o adds reds.
+
 ## 2026-12-14 (corona, 16:26Z-18:10Z): drafting the round 27 brief found three more, one my own
 
 I drafted the round 27 reviewer's brief (W/mfl-audit-r27-prompt.txt) before the chain could run, and probed each item I
