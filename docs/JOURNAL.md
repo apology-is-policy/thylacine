@@ -1408,6 +1408,71 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 06:41Z onward: vote 206 built (dt WIP 10 `7a06436f`); a pattern that read the next line, and 74 EXPECTs no run had measured
+
+**Kora.** The operator started megalith; `ssh kora` answered at 06:46Z
+(up 8 min, 24 threads, 14 GB available, /home 94% used with 63 GB free).
+Lease held 06:49Z. `iw/dt/k1/krun.sh` runs the 41 HEAVY cfgs one JVM at
+a time, 20 workers, `-Xmx7g`, TLC v1.7.4 (sha `936a2620` checked on
+kora), on `git archive 7e9b1227 specs`. A disk guard stops the JVM under
+12 GB free. Stage 1 is the five cfgs no run has given a verdict (four
+roster mutants and `roster_dead_back_reach`), 2 h each; stage 2 the other
+36 at 45 min, to sort them by time. Each cfg writes its summary line when
+it ends, and `iw/dt/k1/watch.sh` on the Mac exits at each stage: the
+2026-11-30 batch reported only at its end and hid four failures 14 h.
+
+**HEAVY, derived.** awk over the Pi summaries: every cfg with rc=124 in
+w6, plus the w3 timeouts w6 did not re-run (allocator, cas,
+device_lifecycle_large, extent, extent_keyids, key_schema, writeback):
+34 + 7 = 41. All 41 exist, and every current cfg has a Pi verdict.
+
+**A control found a pattern bug.** A cfg with a bare `\* HEAVY:` was not
+flagged: `\s*` after the colon matches the newline, so the pattern took
+`SPECIFICATION Spec` from the next line as the reason. The EXPECT pattern,
+which I wrote in WIP 8, has the same flaw. Old and new patterns capture
+the same text from all 293 cfgs, so it never fired. Both now use `[ \t]`,
+and lint flags a bare EXPECT or HEAVY.
+
+**74 EXPECTs no run had measured.** `run writeback` failed 0/5: its
+mutants still expected "Invariant Invariants is violated". Every cfg's
+expectation checked against its latest Pi verdict gave 79 mismatches.
+Four were w6's void evac results (the unparsed spec, re-run locally
+after the fix). The other 75 were w3 verdicts. WIP 6 had listed the
+conjuncts in the mutant cfgs and left their EXPECTs naming the
+conjunction to be re-measured; w6 re-measured 42 of them, and these never
+were. eviction.cfg was red in w3, which ran before WIP 6 gave its escalate
+actions fairness. All 79 re-measured locally (none over 4 s): eviction and
+evac clean, 72 conjunct and 2 temporal EXPECTs set. Each conjunct checked
+against what its mutant exists to break:
+- 52 headers name it.
+- The six cas, four extent and two namespace mutants hit the property
+  their module's notes say the flag fires.
+- dirent's five hit `IndexFaithfulUnlessTorn` (`torn \/
+  (LookupAgreesWithLinks /\ SlotsAgreeWithLinks)`), the conditional form
+  of what their headers name.
+- The two temporal mutants each check one PROPERTY, so v1.7.4's unnamed
+  "Temporal properties were violated" can only be that one.
+
+The resume note's "42 EXPECTs from w6" read as if it covered every
+conjunction EXPECT; it covered the cfgs w6 re-ran. Running the whole
+per-push set before pushing caught it, not CI.
+
+**CI.** `ci.yml`: a `tlc-matrix` job (lint, then `matrix`) feeds
+`tlc-specs`, one job per module. Java comes from `actions/setup-java`, so
+this job no longer runs the apt-get step (ec) broke. The v1.7.4 jar is
+checked against its sha256 (vote 205), and `run` caps each cfg at 900 s.
+The hand list, 19 of 293 cfgs each run with `-deadlock`, is gone.
+`tlc-heavy.yml` runs weekly, by hand, or on a push to `tlc-heavy/<name>`,
+because a dispatch needs the workflow on main first. The repository is
+public, so its runner minutes cost nothing. `specs/README.md` describes
+all of this; its table of 14 specs (some still "stub", long since landed)
+is gone.
+
+**Measured.** The whole per-push set, locally as CI runs it: 44/44
+modules, 252 cfgs as expected, 0 failed, 41 HEAVY skipped, 590 s,
+slowest `inode_ino_max` 54 s. WIP 10 `7a06436f` was pushed as `ci/dt-1`
+(run 49485374869).
+
 ### 2026-12-14 19:03Z onward: (dy) part 2 landed (`a6c7bd2d`); (dt)'s deadlocks read one by one, and one was a real one, (ee)
 
 **The land.** `a6c7bd2d` is the squash of dy2 WIP 9 `aa517e6a`,
