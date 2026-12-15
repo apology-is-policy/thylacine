@@ -1661,7 +1661,7 @@ C6 (spec-first) adds identity: `pidtid`, the threads whose tid is the pid
 joiner's and creator's free, refuses a thread a run tree has taken that has not exited
 (`Thread.queue_mark`) instead of walking the run trees for it. The model's frees are the
 resume path's and the creator's of a thread never admitted, neither of which a run tree has
-held, so no action changes; its cfgs re-run with the batch's TLC: TLC-OWED.
+held, so no action changes; its cfgs re-ran with the batch's TLC (thyla-pi (Raspberry Pi 5), TLC 2.19, the checker's flags `-workers 1 -deadlock -lncheck final`, 2026-12-14): thread_reap.cfg clean, 9494 distinct states, the checker's pin, and each of its 14 buggy cfgs reports the property the checker names.
 
 What the model does not see, so the green reads no larger: two Procs (the
 one-thread-lock-per-CPU rule, which the kernel asserts under KERNEL_TESTS), the
@@ -2015,7 +2015,7 @@ TLC 2026-10-07, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
 (`FlushAlwaysFits`), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
 (the async share).
 
-## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first; reworked at the round-1 audit; KClose's fairness dropped at round 2, every count unchanged)
+## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first; reworked at the round-1 audit; KClose's fairness dropped at round 2, every count unchanged; remodelled 2026-12-15 for FT-3, below)
 
 Written before the code for `dec-2026-11-25-fid-table` (ARCH 21.12, votes
 M50 + M52), because the defect is a liveness failure: one process filled a
@@ -2045,12 +2045,19 @@ a slot is owed).
 
 | Cfg | Verdict | States |
 |---|---|---|
-| `fid_table.cfg` | clean: TypeOK, SlotsFit; WalkProgress | 1002 distinct |
-| `fid_table_buggy_refuse_at_once.cfg` | WalkProgress violated (the as-built kernel: EIO whenever full, nothing read) | 957 distinct |
-| `fid_table_buggy_wait_no_read.cfg` | WalkProgress violated (a waiter that does not read waits on replies nobody reads) | 957 distinct |
-| `fid_table_buggy_pump_staged.cfg` | WalkProgress violated (a waiter reads with the only reservation staged; the take-back sends no frame) | 1137 distinct |
+| `fid_table.cfg` | clean: TypeOK, SlotsFit, ReserveHolds; WalkProgress, Truthful, NeverShrinks (two exempt walkers: an exempt ENFILE is reachable) | 6351 distinct (FT-2's: 1002) |
+| `fid_table_reserve.cfg` | clean, the same checks with one exempt walker (two that are not exempt can reach the reserve) | 4765 distinct |
+| `fid_table_buggy_refuse_at_once.cfg` | WalkProgress violated (the as-built kernel: EIO whenever full, nothing read) | 6358 distinct (FT-2's: 957) |
+| `fid_table_buggy_wait_no_read.cfg` | WalkProgress violated (a waiter that does not read waits on replies nobody reads) | 4797 distinct (FT-2's: 957) |
+| `fid_table_buggy_pump_staged.cfg` | WalkProgress violated (a waiter reads with the only reservation staged; the take-back sends no frame) | 7015 distinct (FT-2's: 1137) |
+| `fid_table_buggy_enomem_while_owed.cfg` | Truthful violated (ENOMEM for want of a chunk while a reply is owed) | 34 distinct |
+| `fid_table_buggy_no_reclaim.cfg` | Truthful violated (ENFILE while the kernel parks or queues a fid it will give back) | 227 distinct |
+| `fid_table_buggy_no_reserve.cfg` | ReserveHolds violated (a walk from a Proc that is not exempt takes the reserve) | 71 distinct |
+| `fid_table_buggy_wait_on_tcb.cfg` | WalkProgress violated (the cap's wait at the reserve boundary: two exempt walks that overlap forever hold a walker that is not exempt; vote M95) | 6917 distinct |
 
-TLC 2026-11-25, `-workers 1 -lncheck final`. Checker: `specs/check-fid-table.sh`
+**The FT-3 remodel (2026-12-15, ARCH 21.12 parts 3 to 7, votes M76/M77), before its code.** The table grows `Chunk` slots at a time up to `Cap` at the reservation (`alloc`, never shrinking); a walker's limit is `Cap`, or `Cap - Reserve` unless it is in `Exempt`; a close may PARK its fid (the dir-fid cache, the image cache: bound, charged to nobody, `parked`), and a walker with no slot reclaims them all (`Reclaim`, one pass: their Tclunks on the wire, `kclN` or `kclX` by the reclaiming walker's class, read by `KReadN`/`KReadX`). At the reserve boundary (vote M95) a walker that is not exempt waits only while a request of its class is owed or queued (`ReservedNE`, `QueuedNE`), needs one reclaim pass while it waits, its own or another walk's (`swept`, set for every waiting walk by any pass), and otherwise refuses; `AtReserve` picks `Truthful`'s weaker ENFILE clause there, and `BUGGY_WAIT_ON_TCB` restores the cap's wait, which the first clean run of this remodel showed two overlapping exempt walks can hold forever. A taken-back Tclunk is QUEUED to the closer (`kbound`, sent by `KClose` under weak fairness: FID-LIFECYCLE section 9's claim, assumed) or LEAKED when no queue entry could be had. `Grow` and `NoMem` (ENOMEM) are the chunk's two outcomes. Fairness: one strong-fairness condition over a waiter's exits (`Exit`: Take, Refuse, NoMem -- each ends the wait), weak fairness on `Grow` and `Reclaim` (the header argues why neither flickers forever with no exit enabled); one strong condition per action, 25 in all, made TLC's tableau too large to build in a 2.5 GB heap. `Truthful` is an action property on the refusals; `ReserveHolds` an invariant. Cfgs: 3 walkers, `Cap = 2`, `Chunk = 1`, `Reserve = 1`, `MaxParked = 1`, two of them exempt (`fid_table.cfg` and the cfgs built on it) or one (`fid_table_reserve.cfg`, `no_reserve`): with one exempt walker the reserve keeps the others to one slot, so an exempt walker never meets a full table; with two, only one walker is held to the reserve, so nothing can break it. A first cut with 4 walkers, `Cap = 4`, `Reserve = 2` and one exempt walker left its exempt ENFILE unreachable (a probe said so) and its liveness check unfinished after an hour (193,430 states). Reachability probes (throwaway, run beside it): ENOMEM, ENFILE at the reserve boundary, an exempt ENFILE, the table fully grown, a reclaim, a wait on a reclaimed Tclunk, a wait on the closer, a leaked fid, a boundary ENFILE while an exempt reply is owed, a boundary ENFILE with a fid parked again after the walk's pass, and a boundary wait on another such Proc's request are each reached (their `Never*` invariants or action properties violated). The per-Proc share and the account's count are outside the model: the share refuses before the table is read and waits for nothing. Code sites land with FT-3's code: `Grow` (the chunk at the reservation), `NoMem`, `Reclaim` (the dir-fid cache, then idle image entries on the session), `Park` (the hand-overs that uncharge the binder), the closer's queue counted as owed, and the class each reservation records.
+
+TLC 2026-11-25, `-workers 1 -lncheck final`; the FT-3 remodel 2026-12-15 on thyla-pi (Raspberry Pi 5), the same flags. Checker: `specs/check-fid-table.sh`
 (verdicts by name, counts pinned; negative control: a wrong clean pin and the
 clean cfg listed as buggy each fail it). Regressions: the kernel tests
 `9p_client.full_fid_*` (`full_fid_staged_slot_parks` is `BUGGY_PUMP_STAGED`'s)
