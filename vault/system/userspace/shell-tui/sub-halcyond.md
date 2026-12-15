@@ -60,8 +60,25 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-01
+updated: 2026-12-15
 ---
+## Compositor gone: the console renderer re-attaches (December 15, M86 d)
+
+In renderer mode (main.rs) a `TapError::Gone` from the console surface's event
+stream, a reweave or a present drops every surface at once, the console's and
+the chrome, menu, status and rail sets' (each set is re-made empty on the dead
+ring), before the kernel's orphan reaper takes their mappings 2 s later. While
+no compositor is attached the loop waits on the console drain and the place
+channel until the next try is due, drains the console into the transcript and
+serves the place channel (`serve_places`, the step both paths share), and
+tries on libtapestry's `Reattach` pace, bounded by the keeper's horizon (159
+s): a new SQPOLL ring and the fullscreen console surface. On success the sets
+are made on the new ring, the theme is pushed again, the size is adopted (the
+layout cache dropped, the window size written) and a relayout and a repaint
+are due. Past the horizon it exits 1; any other stream error exits as before.
+The session path is the next sub-chunk. No host test reaches the loop; the
+runtime witness is `ls-gpu-sever` with the keeper's restart leg (M86 e).
+
 ## No tick re-runs a pass: the pre-block check (November 18, vote 144, round 48)
 
 FRAME is opt-in (TAPESTRY 18.4) and halcyond arms none, so nothing wakes it

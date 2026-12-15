@@ -20,6 +20,22 @@ design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
 updated: 2026-12-15
 ---
+## The re-attach's pace (December 15, M86 d)
+
+`Reattach` paces a re-attach for a client that keeps working between tries:
+the console renderers keep draining their console so no program blocks on a
+full pipe. `Reattach::begin(now)` is bounded by `COMPOSITOR_RETURN_MS`
+(`within(now, ms)` by any bound). The first try is due at once; each failed
+one (`failed(now)`) puts the next `connect_retry_ms` later, 50 ms doubling to
+500 ms, but never past the bound, so the last try falls on it; `failed`
+answers false once the bound has passed. `wait_ms(now)` rounds up, so a poll
+that waits it never wakes before the try is due. `connect_within` keeps the
+same pace with a sleep between tries. Host tests
+`a_re_attach_tries_at_once_then_backs_off`,
+`the_last_try_falls_on_the_bound_and_then_it_ends`,
+`a_poll_for_wait_ms_never_wakes_before_the_try` and
+`the_keepers_horizon_bounds_the_default_re_attach`.
+
 ## Compositor gone, and the re-attach (December 15, vote M98)
 
 `TapError::Gone` says the compositor is gone; `Closed` keeps saying that the
@@ -42,8 +58,8 @@ admission and ordered channels keep their own errors.
 
 `EventRing::connect_within(within_ms, flags)` re-attaches: it opens
 `/srv/tapestry` and retries while the open fails, pausing 50 ms and doubling
-to 500 ms (the keeper's own back-off bounds), for at most `within_ms`; a
-failure past the open returns at once. `COMPOSITOR_RETURN_MS` (159 s) is the
+to 500 ms (the keeper's own back-off bounds, `Reattach`'s pace above), for at
+most `within_ms`; a failure past the open returns at once. `COMPOSITOR_RETURN_MS` (159 s) is the
 keeper's horizon ([[sub-libdriver-discovery]]), pinned to libdriver's
 `KEEPER_HORIZON_MS` by a host test through a host-only dev-dependency; the
 guest build does not link libdriver. Dropping every `Surface` of the old ring
@@ -237,7 +253,8 @@ the ring:
 make an `EventRing` and open one surface on it.
 
 `EventRing::connect_within(within_ms, flags)` is `connect` with a bounded
-retry, for the re-attach after `TapError::Gone`.
+retry, for the re-attach after `TapError::Gone`; `Reattach` is its pace, for
+a client that works between tries.
 
 Per surface: `pixels()` hands out the current draw slot as a mutable pixel
 slice. `present(rect)` (or `present_rects` / `present_hold`) pushes it,

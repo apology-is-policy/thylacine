@@ -54,7 +54,7 @@ use libthyla_rs::{
     T_WALK_OPEN_FROM_ROOT,
 };
 use render::{render_rows, Metrics};
-use tapestry::{Rect, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FRAME, TEV_KEY};
+use tapestry::{Reattach, Rect, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FRAME, TEV_KEY};
 use vt::Vt;
 
 macro_rules! say {
@@ -475,15 +475,7 @@ pub extern "C" fn rs_main() -> i64 {
     // chord line reverts it to the compiled default. Best-effort -- a
     // refused/failed push leaves the defaults; a buggy config never
     // wedges aurora.
-    if !settings.chords.is_empty() {
-        let _ = surf.global_ctl("chord-reset");
-        for (combo, action) in &settings.chords {
-            let _ = surf.global_ctl(&alloc::format!("chord {} {}", combo, action));
-        }
-    }
-    if let Some(g) = settings.gaps {
-        let _ = surf.global_ctl(&alloc::format!("gaps {}", g));
-    }
+    push_compositor_tier(&surf, &settings);
     if !settings.chords.is_empty() || settings.gaps.is_some() {
         // A single startup record of the cfg-4 push (the honest "what did
         // the config change" line; the ls-gfx-chords skip-probe gates on
@@ -647,8 +639,9 @@ pub extern "C" fn rs_main() -> i64 {
     // widens to the whole surface, which is conservative and correct.
     let mut dmg_hist: [(usize, usize); tapestry::MAX_SLOTS] = [(0, 0); tapestry::MAX_SLOTS];
     let mut dmg_seen: usize = 0;
+    let mut console = Console::Up(surf);
 
-    loop {
+    'pass: loop {
         // (0) #129: retry any input the console refused last pass. This must run
         // unconditionally, NOT only when a key arrives: back-pressure clears when
         // the console's READER drains, which is an event aurora never sees. Held
@@ -676,29 +669,54 @@ pub extern "C" fn rs_main() -> i64 {
         // `None` is a legal outcome -- the drain and render passes below run on
         // their own terms, so a pass with no event is a normal short pass, not
         // a reason to `continue` past them.
-        let mut ev = if wait_is_bounded(feed_pending.len()) {
-            match surf.poll_event() {
+        let mut ev = match &mut console {
+            Console::Up(surf) if wait_is_bounded(feed_pending.len()) => match surf.poll_event() {
                 Ok(next) => {
                     if next.is_none() {
                         let _ = sleep(Duration::from_millis(FEED_RETRY_MS));
                     }
                     next
                 }
+                Err(TapError::Gone) => {
+                    console = console_gone();
+                    continue 'pass;
+                }
                 Err(_) => {
-                    say!("aurora: event stream ended (compositor gone); exiting");
+                    say!("aurora: event stream ended; exiting");
                     return 1;
                 }
-            }
-        } else {
-            match surf.wait_event() {
+            },
+            Console::Up(surf) => match surf.wait_event() {
                 Ok(e) => Some(e),
+                Err(TapError::Gone) => {
+                    console = console_gone();
+                    continue 'pass;
+                }
                 Err(_) => {
-                    say!("aurora: event stream ended (compositor gone); exiting");
+                    say!("aurora: event stream ended; exiting");
                     return 1;
                 }
+            },
+            // No compositor: the console keeps draining, so no program
+            // blocks on a full pipe. Wait for its output or the next try.
+            Console::Down(pace) => {
+                let mut wait = pace.wait_ms(monotonic_ns());
+                if wait_is_bounded(feed_pending.len()) {
+                    wait = wait.min(FEED_RETRY_MS);
+                }
+                if drain_eof {
+                    let _ = sleep(Duration::from_millis(wait));
+                } else {
+                    let mut pfd = [TPollFd { fd: drain as i32, events: T_POLLIN, revents: 0 }];
+                    let _ = unsafe { t_poll(pfd.as_mut_ptr(), 1, wait.min(i32::MAX as u64) as i32) };
+                }
+                None
             }
         };
         while let Some(e) = ev {
+            let Console::Up(surf) = &mut console else {
+                break;
+            };
             match e.kind {
                 TEV_KEY => {
                     // The OSD is MODAL: while open, every key routes to it
@@ -912,6 +930,10 @@ pub extern "C" fn rs_main() -> i64 {
                                 // Stale offer -- a newer CONFIGURE is in
                                 // the queue and carries the current one.
                             }
+                            Err(TapError::Gone) => {
+                                console = console_gone();
+                                continue 'pass;
+                            }
                             Err(e) => {
                                 say!("aurora: reweave failed {:?}; exiting", e);
                                 return 1;
@@ -923,8 +945,12 @@ pub extern "C" fn rs_main() -> i64 {
             }
             ev = match surf.poll_event() {
                 Ok(next) => next,
+                Err(TapError::Gone) => {
+                    console = console_gone();
+                    continue 'pass;
+                }
                 Err(_) => {
-                    say!("aurora: event stream ended (compositor gone); exiting");
+                    say!("aurora: event stream ended; exiting");
                     return 1;
                 }
             };
@@ -1021,6 +1047,44 @@ pub extern "C" fn rs_main() -> i64 {
             term.sync_output(),
         );
 
+        // (2c) Re-attach when a try is due, after the drain so the first
+        // frame on the new surface (a full one) shows the console as it is.
+        let surf = match &mut console {
+            Console::Up(surf) => surf,
+            Console::Down(pace) => {
+                let now = monotonic_ns();
+                if pace.due(now) {
+                    match reattach(&settings) {
+                        Ok(s) => {
+                            w = s.w as usize;
+                            h = s.h as usize;
+                            cols = (w / m.cell_w).max(1);
+                            rows = (h / m.cell_h).max(1);
+                            term.resize(cols, rows);
+                            write_winsize(consctl, cols, rows);
+                            full_fill = true;
+                            prev_cursor = None;
+                            hold.cut();
+                            present_fails = 0;
+                            dmg_seen = 0;
+                            say!("aurora: console re-attached {}x{} cells ({}x{} px)", cols, rows, w, h);
+                            console = Console::Up(s);
+                        }
+                        Err(_) => {
+                            if !pace.failed(now) {
+                                say!(
+                                    "aurora: no compositor came back within {} s; exiting",
+                                    tapestry::COMPOSITOR_RETURN_MS / 1000
+                                );
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                continue 'pass;
+            }
+        };
+
         // (3) Damage: cursor movement dirties its old + new rows; then the
         // contiguous dirty span renders into the CURRENT slot + presents.
         // Blink off (the OSD setting) means always-solid, not never-shown.
@@ -1085,6 +1149,10 @@ pub extern "C" fn rs_main() -> i64 {
                 }
             }
             if let Err(e) = surf.present(None) {
+                if matches!(e, TapError::Gone) {
+                    console = console_gone();
+                    continue 'pass;
+                }
                 present_fails += 1;
                 if present_fails <= 3 || present_fails % 64 == 0 {
                     say!("aurora: FAIL present {:?} ({} consecutive); frame dropped", e, present_fails);
@@ -1140,6 +1208,10 @@ pub extern "C" fn rs_main() -> i64 {
                 h: ((r1 - r0) * m.cell_h) as u32,
             };
             if let Err(e) = surf.present(Some(rect)) {
+                if matches!(e, TapError::Gone) {
+                    console = console_gone();
+                    continue 'pass;
+                }
                 present_fails += 1;
                 if present_fails <= 3 || present_fails % 64 == 0 {
                     say!("aurora: FAIL present {:?} ({} consecutive); frame dropped", e, present_fails);
@@ -1177,6 +1249,54 @@ pub extern "C" fn rs_main() -> i64 {
 // #55: write `winsize <cols> <rows>` to the consctl fd (the ARCH 23.5.3
 // verb). Best-effort -- a short/failed write only leaves /dev/winsize stale
 // (clients fall back to CPR); the renderer must never die over it.
+/// The console surface, or the pace of the re-attach that replaces it after
+/// the compositor died (COMPOSITOR-SUPERVISION 6).
+enum Console {
+    Up(Surface),
+    Down(Reattach),
+}
+
+/// The compositor died. The surface goes at once, before the kernel's orphan
+/// reaper takes its mapping, and a re-attach begins on the keeper's pace.
+fn console_gone() -> Console {
+    say!(
+        "aurora: compositor gone; re-attaching within {} s",
+        tapestry::COMPOSITOR_RETURN_MS / 1000
+    );
+    Console::Down(Reattach::begin(monotonic_ns()))
+}
+
+/// One try at a compositor that came back, in the boot's order: the
+/// configured mode first so the surface is born at it, then the surface, its
+/// frame heartbeat and the compositor tier. `Connect`: none is posted yet.
+fn reattach(settings: &osd::Settings) -> Result<Surface, TapError> {
+    if let osd::Mode::Fixed(mw, mh) = settings.mode {
+        match tapestry::global_ctl_once(&alloc::format!("mode {} {}", mw, mh)) {
+            Ok(()) => {}
+            Err(TapError::Connect) => return Err(TapError::Connect),
+            Err(e) => say!("aurora: re-attach mode push ({}x{}) refused {:?}", mw, mh, e),
+        }
+    }
+    let surf = Surface::fullscreen()?;
+    surf.frame(true)?;
+    push_compositor_tier(&surf, settings);
+    Ok(surf)
+}
+
+/// The compositor tier (chords and gaps, cfg-4) on the surface's own
+/// renderer conn, reset-first; best-effort.
+fn push_compositor_tier(surf: &Surface, settings: &osd::Settings) {
+    if !settings.chords.is_empty() {
+        let _ = surf.global_ctl("chord-reset");
+        for (combo, action) in &settings.chords {
+            let _ = surf.global_ctl(&alloc::format!("chord {} {}", combo, action));
+        }
+    }
+    if let Some(g) = settings.gaps {
+        let _ = surf.global_ctl(&alloc::format!("gaps {}", g));
+    }
+}
+
 fn write_winsize(fd: i64, cols: usize, rows: usize) {
     if fd < 0 {
         return;

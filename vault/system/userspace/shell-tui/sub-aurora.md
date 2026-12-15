@@ -18,8 +18,25 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/AURORA-CONFIG.md", "docs/HALCYON.md section 14.3"]
 created: 2026-08-04
-updated: 2026-11-18
+updated: 2026-12-15
 ---
+## Compositor gone: the console re-attaches (December 15, M86 d)
+
+When the compositor dies (`TapError::Gone` from the event stream, a reweave or
+a present; COMPOSITOR-SUPERVISION section 6) aurora drops its surface at once,
+before the kernel's orphan reaper takes the mapping 2 s later, and keeps
+running. While no compositor is attached it waits on the console drain (or
+the held-input pace) until the next try is due, drains into the terminal, and
+tries on libtapestry's `Reattach` pace, bounded by the keeper's horizon (159
+s). A try repeats the boot's order: the configured mode on a throwaway conn
+(no compositor posted fails the try; a refusal is said and the default mode
+stands), the fullscreen surface, its FRAME heartbeat, then the chords and
+gaps. The new surface's size is adopted as a reweave's is: the grid is
+re-derived, the terminal resized, the window size written, and the next
+present is a full frame. Past the horizon aurora exits 1. Any other error on
+the stream still exits as before. No host test reaches the loop; the runtime
+witness is `ls-gpu-sever` with the keeper's restart leg (M86 e).
+
 ## Purpose
 
 The console on a screen. Everything else in this area paints *into* a
@@ -187,8 +204,8 @@ clients to their own probe.
 
 **A present failure is a dropped frame, not a death.** The dirty rows stay
 set so the next pass re-renders and re-presents; only a long run of
-consecutive failures exits. Real compositor death ends the event stream
-instead, which is the actual exit path.
+consecutive failures exits. A dead compositor answers `Gone`, and aurora
+re-attaches instead of exiting (the first section).
 
 **A too-large font steps down rather than failing.** A persisted size that
 does not fit walks to the largest baked size that does, so a saved

@@ -237,6 +237,56 @@ fn connect_retry_ms(attempt: u32) -> u32 {
     (CONNECT_RETRY_FIRST_MS << (attempt.min(16))).min(CONNECT_RETRY_MAX_MS)
 }
 
+/// The pace of a re-attach after `Gone`, for a client that keeps working
+/// while it waits (a console renderer keeps draining its console): the first
+/// try is due at once, each failed one waits `connect_retry_ms` longer, and
+/// no try is put past the bound, so the last one falls on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reattach {
+    end_ns: u64,
+    next_ns: u64,
+    attempt: u32,
+}
+
+impl Reattach {
+    /// A re-attach that began at `now_ns` and gives up `within_ms` later.
+    pub fn within(now_ns: u64, within_ms: u64) -> Reattach {
+        Reattach {
+            end_ns: now_ns.saturating_add(within_ms.saturating_mul(1_000_000)),
+            next_ns: now_ns,
+            attempt: 0,
+        }
+    }
+
+    /// A re-attach bounded by the keeper's horizon.
+    pub fn begin(now_ns: u64) -> Reattach {
+        Self::within(now_ns, COMPOSITOR_RETURN_MS)
+    }
+
+    /// Whether the next try is due.
+    pub fn due(&self, now_ns: u64) -> bool {
+        now_ns >= self.next_ns
+    }
+
+    /// Whole milliseconds, rounded up, until the next try is due: a poll
+    /// that waits this long never wakes before it.
+    pub fn wait_ms(&self, now_ns: u64) -> u64 {
+        self.next_ns.saturating_sub(now_ns).div_ceil(1_000_000)
+    }
+
+    /// A try made at `now_ns` failed. False once the bound has passed: the
+    /// compositor is not coming back.
+    pub fn failed(&mut self, now_ns: u64) -> bool {
+        if now_ns >= self.end_ns {
+            return false;
+        }
+        let pause = (connect_retry_ms(self.attempt) as u64).saturating_mul(1_000_000);
+        self.next_ns = now_ns.saturating_add(pause).min(self.end_ns);
+        self.attempt = self.attempt.saturating_add(1);
+        true
+    }
+}
+
 /// A negative syscall return as a `TapError`, PRESERVING E_AGAIN as `Busy`.
 ///
 /// Every write path that can be budgeted must go through this. Flattening
@@ -1324,8 +1374,7 @@ impl EventRing {
     /// `Gone` passes `COMPOSITOR_RETURN_MS`. Only that absence is waited
     /// out: a failure past the open is this client's and returns at once.
     pub fn connect_within(within_ms: u64, flags: u32) -> Result<EventRing, TapError> {
-        let start = libthyla_rs::time::monotonic_ns();
-        let mut attempt = 0u32;
+        let mut pace = Reattach::within(libthyla_rs::time::monotonic_ns(), within_ms);
         loop {
             let root = unsafe {
                 t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/tapestry".as_ptr(), 13, T_OREAD)
@@ -1333,13 +1382,12 @@ impl EventRing {
             if root >= 0 {
                 return Self::adopt_flags(root, flags);
             }
-            let waited = libthyla_rs::time::monotonic_ns().saturating_sub(start) / 1_000_000;
-            if waited >= within_ms {
+            let now = libthyla_rs::time::monotonic_ns();
+            if !pace.failed(now) {
                 return Err(TapError::Connect);
             }
-            let pause = (connect_retry_ms(attempt) as u64).min(within_ms - waited);
+            let pause = pace.wait_ms(now);
             let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(pause));
-            attempt = attempt.saturating_add(1);
         }
     }
 
@@ -1741,6 +1789,63 @@ mod error_tests {
         assert_eq!(last, CONNECT_RETRY_MAX_MS);
         assert_eq!(CONNECT_RETRY_FIRST_MS, libdriver::supervise::BACKOFF_BASE_MS);
         assert_eq!(CONNECT_RETRY_MAX_MS, libdriver::supervise::BACKOFF_MAX_MS);
+    }
+
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn a_re_attach_tries_at_once_then_backs_off() {
+        let t0 = 7 * MS;
+        let mut p = Reattach::within(t0, 10_000);
+        assert!(p.due(t0));
+        assert_eq!(p.wait_ms(t0), 0);
+        let mut now = t0;
+        for a in 0..8u32 {
+            assert!(p.failed(now));
+            let pause = connect_retry_ms(a) as u64;
+            assert!(!p.due(now + pause * MS - 1));
+            assert_eq!(p.wait_ms(now), pause);
+            now += pause * MS;
+            assert!(p.due(now));
+        }
+    }
+
+    #[test]
+    fn the_last_try_falls_on_the_bound_and_then_it_ends() {
+        let t0 = 3 * MS;
+        let within = 2_345;
+        let mut p = Reattach::within(t0, within);
+        let mut now = t0;
+        let mut tries = 0;
+        loop {
+            assert!(p.due(now));
+            tries += 1;
+            if !p.failed(now) {
+                break;
+            }
+            let next = now + p.wait_ms(now) * MS;
+            assert!(next <= t0 + within * MS, "a try was put past the bound");
+            now = next;
+        }
+        assert_eq!(now, t0 + within * MS, "the last try is not on the bound");
+        assert!(tries > 5);
+    }
+
+    #[test]
+    fn a_poll_for_wait_ms_never_wakes_before_the_try() {
+        let mut p = Reattach::within(0, 1_000);
+        assert!(p.failed(MS / 3));
+        let now = MS / 3 + 1;
+        assert!(p.due(now + p.wait_ms(now) * MS));
+        assert!(!p.due(now + (p.wait_ms(now) - 1) * MS));
+    }
+
+    #[test]
+    fn the_keepers_horizon_bounds_the_default_re_attach() {
+        assert_eq!(Reattach::begin(11), Reattach::within(11, COMPOSITOR_RETURN_MS));
+        let mut p = Reattach::begin(0);
+        assert!(p.failed(COMPOSITOR_RETURN_MS * MS - 1));
+        assert!(!p.failed(COMPOSITOR_RETURN_MS * MS));
     }
 
     #[test]
