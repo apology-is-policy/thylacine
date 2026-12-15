@@ -1,0 +1,228 @@
+# Compositor supervision: restarting tapestryd without ending the session
+
+Status: RATIFIED by the operator, 2026-12-15
+(`dec-2026-12-15-compositor-supervision`). Vote M86 (the second half of vote
+M74) chose the direction: warden supervises tapestryd under
+the driver restart policy, the kernel's seat designation binds the new
+incarnation, Lictor re-attaches, halcyond reconnects and re-creates its tiles
+instead of exiting, and applications lose their surfaces and reconnect. This
+document turns that direction into a contract. Votes M92 and M93 settled the
+two points M86 left open (section 9), and vote M94 ratified the whole. Nothing
+here changes the kernel ABI.
+
+## 1. What happens today
+
+Facts read at aux-3-mac-trust bc5676ffd.
+
+- **Warden starts the compositor once.** `start_compositor`
+  (usr/warden/src/main.rs:696-720) spawns `/bin/tapestryd` with a DMA-only
+  allowance, `T_CAP_HW_CREATE | T_CAP_CSPRNG_READ` and
+  `T_SPAWN_PERM_MAY_POST_SERVICE | T_SPAWN_PERM_SEAT_CLIENT`, waits for `READY`,
+  and returns. Its `Child` is dropped un-waited (:851-870). `supervise`
+  (:645-691) restarts only a driver that exits during bring-up: `next_step`
+  settles a served driver as `Up` and never restarts it
+  (usr/lib/libdriver/src/supervise.rs:111-113).
+- **Warden exits after the bind phase**, and joey waits for that exit
+  (usr/joey/joey.c:8620-8628). So nothing that could restart the compositor is
+  alive once the boot has finished binding.
+- **The kernel already frees the client slot.** At the zombie chokepoint a dead
+  compositor clears `g_seat.client`, failing the seat first if it died during
+  an episode (kernel/proc.c:4669-4672). `proc_set_seat_client`
+  (kernel/proc.c:3263-3274) designates a new incarnation only while a service
+  holds the seat, no client is designated and the seat is NORMAL. Only a
+  console-attached process or the seat manager may confer the role
+  (kernel/syscall.c:10358-10359), and joey makes warden the seat manager
+  (usr/joey/joey.c:8606). A refused designation leaves the child roleless
+  (kernel/syscall.c:10418-10426).
+- **Lictor refuses every second incarnation.** It admits a compositor peer only
+  if the kernel names it as the designated client and `bind_owner` accepts its
+  stripes (usr/lictor/src/main.rs:196-206). `bind_owner`
+  (usr/lictor/src/backend/device.rs:208-211) refuses any owner other than the
+  first one, and nothing resets it. The dead owner's GPU resources, contexts,
+  host-ring mappings and imported backings stay in Lictor's tables. Each
+  backing is held by a `Pin`, a kernel DMA handle that keeps the pages alive
+  after the compositor exits (usr/lictor/src/backend/import.rs:1-29), so
+  nothing is freed under the device, but nothing is ever released.
+- **Every client exits.** halcyond's session ends on "compositor gone"
+  (usr/halcyond/src/session.rs:2433-2437, :3090-3094, and after repeated present
+  failures, :2305-2312). Its teardown hangs up and kills every tile's program
+  (:3238-3257). The console renderer exits the same way (aurora,
+  usr/aurora/src/main.rs:688, :696, :927; halcyond's renderer mode,
+  usr/halcyond/src/main.rs:1402-1464, :1855), and joey does not respawn it
+  (usr/joey/joey.c:126-133 lists it among the daemons it records but never
+  waits for). The demo and gallery clients exit too.
+
+The result: a compositor crash leaves the screen dark until the next boot, logs
+the user out and kills every program in their session. The serial console and
+the secure attention key still work, because Lictor is alive.
+
+## 2. Prior art
+
+- **Plan 9.** rio is the file server for its windows' `/dev/cons`, `/dev/mouse`
+  and `wctl`. When rio dies those files vanish, each window's programs read
+  end-of-file and exit, and the user starts rio again. Nothing re-attaches. The
+  Plan 9 answer to a lost server is reconnection by the client, as `aan(8)` does
+  for a network connection.
+- **Windows.** Desktop Window Manager restarts after a crash, and the session
+  ends if it keeps crashing ("Your session was logged off because DWM crashed").
+- **KDE Plasma 6.** `kwin_wayland_wrapper` holds the Wayland socket and restarts
+  `kwin_wayland`. Qt 6.6 clients reconnect and re-create their windows; clients
+  without that support (Electron, toolkits other than Qt) still die.
+- **Arcan.** Every client must be able to renegotiate its allocations on a RESET
+  or MIGRATE event. A client can be given a fallback connection point to
+  resume on if the server crashes.
+- **macOS and GNOME.** A WindowServer or gnome-shell crash under Wayland ends
+  the session.
+
+The contract below is the KDE and Arcan shape: the server is restarted by a
+supervisor that outlives it, and clients reconnect. It differs from KDE in one
+respect that matters here: the session manager, halcyond, holds the user's
+programs and terminal contents itself, so a compositor crash costs pixels, not
+work.
+
+## 3. The supervisor: warden stays resident
+
+Warden is the only process that can confer `SEAT_CLIENT` (it is the seat
+manager) and the only holder of the grant the compositor's allowance is cut
+from. The no-child rule for narrowed drivers (GRAPHICAL-SAK-OWNERSHIP,
+"Ownership and interfaces") rules out Lictor as the parent. So warden supervises
+the compositor itself, and stays alive to do so.
+
+- **Readiness instead of exit.** Warden prints `READY` on its stdout once the
+  bind phase is complete, or exits 1 for a structural failure as it does today.
+  joey reads that line from a pipe, the handshake warden itself uses with its
+  drivers (`await_readiness`; joey has none today), and records warden among
+  the daemons it never waits for. A boot whose manifests start no compositor
+  lets warden exit 0 after binding, as today.
+- **The keeper loop.** After the bind phase warden waits for the compositor's
+  exit and restarts it with `start_compositor` under the driver policy
+  (`RESTART_LIMIT`, `BACKOFF_BASE_MS`, `BACKOFF_MAX_MS` in libdriver), except
+  that an incarnation which has served 60 s clears the count (vote M92): a
+  crash loop still gives up within seconds, and crashes far apart never use up
+  the boot's budget. Each restart recomputes the descriptor and allowance from
+  the grant, as a driver restart already does. A compositor that exits 0 is
+  not restarted.
+- **A start the seat could not designate.** The kernel designates the new
+  incarnation only when the seat is NORMAL with no client. A compositor that
+  died during a trusted episode leaves the seat FAILED until Lictor has shown
+  its failure notice and restored it. A tapestryd that Lictor refuses exits with
+  a distinguished status. The keeper retries it on the same backoff without
+  counting it as a crash, for at most 30 s, and counts it once if that passes.
+- **Giving up.** When the budget is spent, warden logs the give-up and stops.
+  The display stays Lictor's (section 4), the secure attention key and the
+  serial console keep working, and a reboot is the recovery.
+- **Warden's own death** leaves a running compositor unsupervised, as today.
+  Nothing restarts warden.
+
+## 4. Lictor: retire the dead incarnation, then admit the next
+
+- **Detect the death from the kernel, not from a socket.** When the owner's
+  last connection hangs up, Lictor asks the kernel for the designated client.
+  If the kernel no longer names the owner's pid and stripes, the incarnation is
+  dead. A connection that closes while its compositor lives is only a closed
+  connection.
+- **Retire everything the old owner held**, in device order: take scanout 0
+  off the old presentation, wait for the old owner's outstanding fences, then
+  detach and unreference its resources, destroy its contexts, release its
+  host-ring mappings and drop its `Pin`s. A `Pin` is dropped only after the
+  device can no longer touch the pages, as it is today for a single retire.
+  Then reset `owner` to 0.
+- **What the glass shows in the gap.** Lictor paints the same neutral field
+  its trusted screen uses until the next incarnation presents. It does not keep
+  showing the dead compositor's last frame, which would look like a hang.
+- **Admission while a retire is in progress.** A peer the kernel names as the
+  designated client is held, not refused, until the retire completes, then
+  admitted. A peer the kernel does not name is refused as today.
+- **Episodes.** A compositor that dies during an episode fails the seat in the
+  kernel. Lictor's existing failure path (notice, keys up, restore) runs before
+  the retire, and the new incarnation can be designated only after RESTORED.
+- These changes are Lictor code. They carry a docs/handoffs note for Astra.
+
+## 5. tapestryd
+
+tapestryd needs no new mechanism. The new incarnation posts `/srv/tapestry` and
+`/srv/warp` again; a name whose poster has exited can be posted again
+(kernel/devsrv.c:387). It gains the distinguished exit status of section 3 for
+a refused admission.
+
+## 6. Clients: "compositor gone", then reconnect
+
+TAPESTRY.md F4 already states the client contract: the event, weave and present
+paths answer "compositor gone", and the client re-attaches and re-creates its
+surfaces. Its mechanism paragraph predates Lictor (the GPU resource no longer
+dies with tapestryd; Lictor retires it, section 4), and is superseded by this
+document. The client contract is kept.
+
+- **libtapestry gains re-attach.** On `TapError::Closed` a client drops every
+  surface and mapping of the old connection, then reconnects to `/srv/tapestry`
+  with a bounded retry and re-creates its surfaces. The old weave mappings must
+  be gone before the kernel's orphan reaper reclaims them, 2 s after the
+  compositor's death (`WEFT_REAP_GRACE_NS`, kernel/include/thylacine/weft.h:575);
+  a client that touches one after that takes `snare:segv`, as the R2-F3 contract
+  says.
+- **halcyond's session** keeps running. Its tiles' programs, transcripts,
+  scrollback, layout and theme are its own state and are kept. While
+  disconnected it keeps draining every tile's output into the transcript, so no
+  program blocks on a full pipe. On reconnect it declares the session again,
+  re-creates the root surface and one surface per tile, and repaints everything
+  from its state. It logs out only if the compositor does not come back within
+  the supervisor's give-up bound.
+- **The console renderer** (aurora, or halcyond in renderer mode) re-attaches
+  the same way, so the login screen comes back.
+- **Other applications** (gallery, the demos, the media viewers) re-attach
+  through the same libtapestry path. A Vulkan client on `/srv/warp` loses its
+  device (`VK_ERROR_DEVICE_LOST`) and must create a new one.
+- **Placement and input.** Window placement, focus and keyboard state are the
+  new compositor's; halcyond re-applies its layout. Keys held across the gap are
+  treated as released.
+
+## 7. What does not change
+
+- Lictor's death still ends the seat for the boot
+  (dec-2026-10-29-seat-service-death). This design restarts only the
+  compositor.
+- The designated compositor stays untrusted and confers nothing
+  (kernel/syscall.c:10350-10354). I-27, I-34 and I-5 are unchanged: the keeper
+  confers the same narrowed allowance from the same grant, and each incarnation
+  is designated afresh by the kernel.
+- No kernel ABI changes. The kernel's designation rules already allow a new
+  incarnation once the old one is reaped.
+
+## 8. Verification
+
+Each witness runs both ways (with its fix removed it must fail).
+
+- A test lever kills tapestryd. The keeper restarts it, Lictor admits the new
+  incarnation, a halcyond session survives, and a tile's program and its
+  transcript are intact after the repaint. Without the keeper the screen stays
+  dark; without the owner reset Lictor refuses the new peer.
+- After the retire, Lictor's object tables hold nothing of the old owner (a
+  count in its stats). Without the retire the count stays.
+- A peer that is not the designated client is still refused during and after a
+  restart.
+- A compositor killed during a trusted episode: the seat fails, Lictor restores
+  it, and the next incarnation is designated only after RESTORED.
+- A compositor that crashes in a loop: the keeper gives up within the budget,
+  and the secure attention key still works.
+- A client that keeps its old mapping past the grace takes `snare:segv`;
+  halcyond and the console renderer never do.
+- Delivered in sub-chunks: (a) warden keeper and joey readiness; (b) Lictor
+  retire, owner reset and held admission; (c) libtapestry re-attach; (d)
+  halcyond session and renderer re-attach; (e) the other clients. Warden and
+  Lictor are audit-trigger surfaces (I-34, I-27); each sub-chunk that touches
+  them gets its audit round.
+
+## 9. The two points M86 left open
+
+1. **The restart budget's window (vote M92, 2026-12-15).** The driver policy
+   counts restarts for the life of the boot, which suits drivers because they
+   only crash during bring-up. A compositor can crash twice an hour apart. The
+   keeper uses the same constants, with the count reset once an incarnation
+   has served 60 s (the shape of systemd's `StartLimitIntervalSec`). Not
+   chosen: three restarts for the life of the boot.
+2. **Warden stays resident (vote M93, 2026-12-15).** Warden changes from a
+   bind-and-exit program into a resident process, and joey's wait changes
+   from warden's exit to its readiness line. It follows from M86 (only warden
+   can confer the role), but it changes the boot's shape. Not chosen: a
+   separate keeper program, which could not confer `SEAT_CLIENT` without a
+   kernel change (warden cannot make another seat manager).

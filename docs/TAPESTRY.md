@@ -1357,7 +1357,10 @@ re-attaches `/dev/tapestry` and re-creates its surfaces (the netd Plan-9
 reconnect shape — MENAGERIE §4). The spec gains a `ServerDeath` action driving
 every generation to RETIRING with the client mapping still live, proving #847
 holds (pages alive, no UAF) while the resource is gone (§18.8; landed with this
-amendment).
+amendment). The mechanism here predates Lictor, which now holds the GPU
+resources and retires a dead compositor's; it is superseded by
+`docs/COMPOSITOR-SUPERVISION.md` (votes M86 and M92 to M94, 2026-12-15),
+which keeps this client contract.
 
 **F5 [P2] — the event never-drop set + bounded buffer.** CONFIGURE, CLOSE,
 FOCUS, and key press/release transitions are NEVER dropped; only FRAME and
