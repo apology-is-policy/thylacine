@@ -49,7 +49,8 @@ use halcyon::{
     session_layouts_dir, Cmd, CmdError, LintReport, ThemeFile, DEVICE_LAYOUTS_DIR, SAVE_TMP_SUFFIX,
 };
 use libhalcyon::layout::{self, LayoutMode};
-use libhalcyon::skeleton::{self, Op};
+use libhalcyon::dump::{build, new_ids, parse_dump, BuildError, Dump};
+use libhalcyon::skeleton;
 use libhalcyon::instrument;
 use libhalcyon::theme;
 use libthyla_rs::err::{Error, Result};
@@ -662,157 +663,6 @@ impl Drop for Tap {
     }
 }
 
-/// One row of the `layout` dump, with its pane id kept (the libhalcyon fold
-/// drops ids; the executor lives on them).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DumpRow {
-    Leaf { id: u32, surface: Option<u32> },
-    Cont { id: u32, mode: LayoutMode },
-}
-
-struct Dump {
-    /// (depth, row), pre-order as printed.
-    rows: Vec<(usize, DumpRow)>,
-    /// The focused leaf, from the header (`epoch N focused M`).
-    focused: Option<u32>,
-}
-
-impl Dump {
-    /// The mode of `id`'s parent container and that container's children in
-    /// order (None: `id` is the root, or unknown).
-    fn siblings_of(&self, id: u32) -> Option<(LayoutMode, Vec<u32>)> {
-        let at = self.rows.iter().position(|(_, r)| match r {
-            DumpRow::Leaf { id: i, .. } | DumpRow::Cont { id: i, .. } => *i == id,
-        })?;
-        let depth = self.rows[at].0;
-        if depth == 0 {
-            return None;
-        }
-        let pat = self.rows[..at]
-            .iter()
-            .rposition(|(d, r)| *d + 1 == depth && matches!(r, DumpRow::Cont { .. }))?;
-        let mode = match self.rows[pat].1 {
-            DumpRow::Cont { mode, .. } => mode,
-            DumpRow::Leaf { .. } => return None,
-        };
-        let kids = self.rows[pat + 1..]
-            .iter()
-            .take_while(|(d, _)| *d > depth - 1)
-            .filter(|(d, _)| *d == depth)
-            .map(|(_, r)| match r {
-                DumpRow::Leaf { id, .. } | DumpRow::Cont { id, .. } => *id,
-            })
-            .collect();
-        Some((mode, kids))
-    }
-
-    fn leaf_ids(&self) -> Vec<u32> {
-        self.rows
-            .iter()
-            .filter_map(|(_, r)| match r {
-                DumpRow::Leaf { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn cont_ids(&self) -> Vec<u32> {
-        self.rows
-            .iter()
-            .filter_map(|(_, r)| match r {
-                DumpRow::Cont { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The leaf hosting surface `n`.
-    fn leaf_hosting(&self, n: u32) -> Option<u32> {
-        self.rows.iter().find_map(|(_, r)| match r {
-            DumpRow::Leaf {
-                id,
-                surface: Some(s),
-            } if *s == n => Some(*id),
-            _ => None,
-        })
-    }
-
-    /// The mode of `id`'s parent container (None: `id` is the root, or
-    /// unknown).
-    fn parent_mode_of(&self, id: u32) -> Option<LayoutMode> {
-        let at = self.rows.iter().position(|(_, r)| match r {
-            DumpRow::Leaf { id: i, .. } | DumpRow::Cont { id: i, .. } => *i == id,
-        })?;
-        let depth = self.rows[at].0;
-        if depth == 0 {
-            return None;
-        }
-        // The parent is the nearest earlier row one level shallower.
-        self.rows[..at].iter().rev().find_map(|(d, r)| match r {
-            DumpRow::Cont { mode, .. } if *d + 1 == depth => Some(*mode),
-            _ => None,
-        })
-    }
-}
-
-/// Parse the `layout` dump: the `epoch .. focused ..` header, then per row
-/// `<id>[*] leaf empty|surface=<n> [..]` or `<id>[*] <mode> n=.. active=.. [..]`,
-/// two spaces of indent per depth. None on any malformed row (the executor
-/// aborts rather than guess at the tree).
-fn parse_dump(text: &str) -> Option<Dump> {
-    let mut lines = text.split('\n');
-    let header = lines.next()?;
-    if !header.starts_with("epoch ") {
-        return None;
-    }
-    let mut hit = header.split_ascii_whitespace();
-    let focused = hit
-        .find(|t| *t == "focused")
-        .and_then(|_| hit.next())
-        .and_then(|t| t.parse::<u32>().ok());
-    let mut rows: Vec<(usize, DumpRow)> = Vec::new();
-    for raw in lines {
-        let line = raw.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        let spaces = line.len() - line.trim_start_matches(' ').len();
-        if !spaces.is_multiple_of(2) {
-            return None;
-        }
-        let depth = spaces / 2;
-        let mut it = line[spaces..].split(' ');
-        let id: u32 = it
-            .next()
-            .map(|t| t.strip_suffix('*').unwrap_or(t))
-            .and_then(|t| t.parse().ok())?;
-        let row = match it.next()? {
-            "leaf" => {
-                let surface = match it.next()? {
-                    "empty" => None,
-                    tok => Some(tok.strip_prefix("surface=")?.parse::<u32>().ok()?),
-                };
-                DumpRow::Leaf { id, surface }
-            }
-            tok => DumpRow::Cont {
-                id,
-                mode: LayoutMode::parse(tok)?,
-            },
-        };
-        rows.push((depth, row));
-    }
-    Some(Dump { rows, focused })
-}
-
-/// The ids in `after` that are not in `before`.
-fn new_ids(before: &[u32], after: &[u32]) -> Vec<u32> {
-    after
-        .iter()
-        .copied()
-        .filter(|id| !before.contains(id))
-        .collect()
-}
-
 /// The saved layout's text: the session tier, then the device tier.
 fn read_layout_file(home: &str, name: &str) -> Option<(String, String)> {
     for path in [session_layout_path(home, name), device_layout_path(name)] {
@@ -978,7 +828,7 @@ fn layout_restore(name: &str) -> i64 {
         eprintln!("halcyon: split of the placeholder's pane refused ({})", rc);
         return 1;
     }
-    let mut prev = match tap.dump() {
+    let prev = match tap.dump() {
         Some(d) => d,
         None => {
             eprintln!("halcyon: could not read the compositor layout");
@@ -998,91 +848,28 @@ fn layout_restore(name: &str) -> i64 {
 
     // 3. The skeleton, verb by verb, each result checked against the dump.
     let plan = skeleton::plan(&tree, Some(m0.mode()));
-    let mut leaf_ids: Vec<Option<u32>> = alloc::vec![None; plan.leaf_count];
-    let mut cont_ids: Vec<Option<u32>> = alloc::vec![None; plan.cont_count];
-    leaf_ids[0] = Some(anchor);
-    for op in &plan.ops {
-        match op {
-            Op::Split {
-                at,
-                dir,
-                new_leaf,
-                nests,
-            } => {
-                let id = match leaf_ids[*at] {
-                    Some(id) => id,
-                    None => {
-                        eprintln!("halcyon: plan names an unbuilt leaf");
-                        return 1;
-                    }
-                };
-                let rc = tap.verb(&format!("split {} {}", id, dir.verb()));
-                if rc < 0 {
-                    eprintln!("halcyon: split {} {} refused ({})", id, dir.verb(), rc);
-                    return 1;
-                }
-                let now = match tap.dump() {
-                    Some(d) => d,
-                    None => {
-                        eprintln!("halcyon: could not read the compositor layout");
-                        return 1;
-                    }
-                };
-                let nl = new_ids(&prev.leaf_ids(), &now.leaf_ids());
-                let nc = new_ids(&prev.cont_ids(), &now.cont_ids());
-                let expect_cont = usize::from(nests.is_some());
-                if nl.len() != 1 || nc.len() != expect_cont {
-                    eprintln!(
-                        "halcyon: layout build diverged at pane {} ({} new leaves, {} new containers, expected 1 and {})",
-                        id,
-                        nl.len(),
-                        nc.len(),
-                        expect_cont
-                    );
-                    return 1;
-                }
-                leaf_ids[*new_leaf] = Some(nl[0]);
-                if let Some(c) = nests {
-                    cont_ids[*c] = Some(nc[0]);
-                }
-                prev = now;
+    let leaf_ids = match build(&plan, anchor, prev, |cmd| tap.verb(cmd), || tap.dump()) {
+        Ok(ids) => ids,
+        Err(e) => {
+            match e {
+                BuildError::UnbuiltLeaf => eprintln!("halcyon: plan names an unbuilt leaf"),
+                BuildError::UnbuiltCont => eprintln!("halcyon: plan names an unbuilt container"),
+                BuildError::UnbuiltNode => eprintln!("halcyon: plan weights an unbuilt node"),
+                BuildError::Refused { verb, rc } => eprintln!("halcyon: {} refused ({})", verb, rc),
+                BuildError::Unreadable => eprintln!("halcyon: could not read the compositor layout"),
+                BuildError::Diverged {
+                    at,
+                    leaves,
+                    conts,
+                    expect,
+                } => eprintln!(
+                    "halcyon: layout build diverged at pane {} ({} new leaves, {} new containers, expected 1 and {})",
+                    at, leaves, conts, expect
+                ),
             }
-            Op::SetMode { cont, mode } => {
-                let id = match cont_ids[*cont] {
-                    Some(id) => id,
-                    None => {
-                        eprintln!("halcyon: plan names an unbuilt container");
-                        return 1;
-                    }
-                };
-                let rc = tap.verb(&format!("mode {} {}", id, mode.name()));
-                if rc < 0 {
-                    eprintln!("halcyon: mode {} {} refused ({})", id, mode.name(), rc);
-                    return 1;
-                }
-            }
-            // HALCYON-INSTRUMENT 5.3: a v2 file's weights, on the nodes the
-            // splits made (the plan orders them after their nodes exist).
-            Op::Weight { target, w } => {
-                let id = match target {
-                    skeleton::NodeRef::Leaf(l) => leaf_ids[*l],
-                    skeleton::NodeRef::Cont(c) => cont_ids[*c],
-                };
-                let id = match id {
-                    Some(id) => id,
-                    None => {
-                        eprintln!("halcyon: plan weights an unbuilt node");
-                        return 1;
-                    }
-                };
-                let rc = tap.verb(&format!("weight {} {}", id, w));
-                if rc < 0 {
-                    eprintln!("halcyon: weight {} {} refused ({})", id, w, rc);
-                    return 1;
-                }
-            }
+            return 1;
         }
-    }
+    };
 
     // 4. The placeholder goes: the skeleton stands on its own, every leaf
     //    empty and this session's (stamped at each split).

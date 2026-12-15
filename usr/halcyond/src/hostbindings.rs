@@ -40,6 +40,15 @@ impl Desired {
         true
     }
     fn contains(&self, host: Host) -> bool { self.slots.contains(&Some(host)) }
+    /// The hosts again on the routes a rekey made: the same sealed host and
+    /// binding on its token's new route; a host whose route went goes too.
+    pub fn moved(&self, to: &Routes) -> Self {
+        let mut out = Self::empty();
+        for (slot, h) in out.slots.iter_mut().zip(self.slots.iter()) {
+            *slot = h.and_then(|h| to.get(&h.route.token).map(|&route| Host { route, ..h }));
+        }
+        out
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Action { pub host: Host, pub op: Op }
@@ -168,6 +177,20 @@ mod tests {
             foreground: 0, subject: 0, controller: 0, context: 0, epoch: 0 };
         assert!(b.started(a, r, seat));
         (a, r)
+    }
+    #[test]
+    fn a_rekey_moves_each_announced_host_onto_its_new_route() {
+        let mut rs = Routes::empty(); let mut d = Desired::empty();
+        let h = host(&mut rs, 1, 3); assert!(d.announce(&rs, h));
+        let g = host(&mut rs, 2, 4); assert!(d.announce(&rs, g));
+        let to = rs.rekeyed(&[(3, 8)]).unwrap();
+        let m = d.moved(&to);
+        let r = *to.get(&1).unwrap();
+        assert!(m.contains(Host { route: r, ..h }));
+        assert!(!m.contains(h));
+        assert!(!m.slots.iter().flatten().any(|x| x.binding == g.binding));
+        let mut b = Bindings::new();
+        assert_eq!(b.plan(&m, Some(0)).map(|a| a.host.route), Some(r));
     }
     #[test]
     fn ordered_foreground_before_bind_is_provisional_and_exact() {

@@ -1119,6 +1119,33 @@ impl PanePlaceServer {
         }
         let _ = self.owner.wake();
     }
+    /// The tiles moved to a rebuilt layout's panes (vote M100): every route
+    /// keeps its token on its tile's new pane under a new incarnation, and
+    /// each announced terminal host follows it. Images completed for the old
+    /// panes go with them.
+    pub fn rekey(&mut self, moved: &[(u32, u32)]) -> bool {
+        let Ok(shared) = self.owner.state() else {
+            return false;
+        };
+        {
+            let mut m = shared.mail.lock();
+            let Some(to) = m.routes.rekeyed(moved) else {
+                m.failed = true;
+                return false;
+            };
+            m.hosts = m.hosts.moved(&to);
+            m.routes = to;
+            for slot in &mut m.completed {
+                *slot = None;
+            }
+            let Some(n) = m.revision.checked_add(1) else {
+                m.failed = true;
+                return false;
+            };
+            m.revision = n;
+        }
+        self.owner.wake().is_ok()
+    }
     pub fn set_budget(&mut self, per_image: u64, residual: u64) {
         let Ok(shared) = self.owner.state() else {
             return;

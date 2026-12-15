@@ -18,6 +18,7 @@ code:
   - usr/lib/libhalcyon/src/theme.rs
   - usr/lib/libhalcyon/src/layout.rs
   - usr/lib/libhalcyon/src/skeleton.rs
+  - usr/lib/libhalcyon/src/dump.rs
   - usr/lib/libhalcyon/src/place.rs
   - usr/lib/libhalcyon/src/tag.rs
   - usr/lib/libhalcyon/src/instrument.rs
@@ -38,8 +39,26 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-11-13
+updated: 2026-12-15
 ---
+## The layout dump and the skeleton's executor (December 15, M86 d2)
+
+`dump` holds the compositor's `layout` dump with its pane ids (`Dump`,
+`parse_dump`, `new_ids`) and `build`, the executor that grows a
+`skeleton::Plan` from an anchor pane: each split is written, the dump read
+again, and the new leaf and container checked against the plan's nest or
+flatten expectation, so a divergence stops the build (`BuildError`) instead of
+placing programs into the wrong panes; then the modes and the weights. It
+moved here from the `halcyon` tool, which runs `layout restore` on it with the
+same messages, so the session compositor's rebuild after a compositor restart
+(vote M99) runs the same executor. Host tests:
+`the_dump_keeps_ids_depths_and_the_focus`,
+`a_split_that_nests_resolves_its_new_leaf`,
+`a_split_the_compositor_did_otherwise_stops_the_build`,
+`a_refusal_or_an_unreadable_tree_stops_the_build`,
+`weights_and_modes_land_on_the_panes_the_splits_made` and
+`a_lone_leaf_needs_no_verb`.
+
 ## Ordered ownership codec and journal
 
 `interaction_events` defines the strict 80-byte HIO1 notification/decision record,

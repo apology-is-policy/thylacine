@@ -15,6 +15,7 @@ code:
   - usr/halcyond/src/controllers.rs
   - usr/halcyond/src/session_seat.rs
   - usr/halcyond/src/relink.rs
+  - usr/halcyond/src/relayout.rs
   - usr/halcyond/src/lib.rs
   - usr/halcyond/src/clipboard.rs
   - usr/halcyond/src/clipbroker.rs
@@ -63,6 +64,62 @@ design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON
 created: 2026-09-05
 updated: 2026-12-15
 ---
+## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
+
+`SessionTile.surf` is an `Option`. A `TapError::Gone` from a tile's event
+stream, from its answer to a CONFIGURE or a STORAGE offer, or from a present
+makes `session_gone` drop every surface at once -- each tile's, and the chrome,
+menu, status and rail sets' (re-made empty on the dead ring) -- and tell the
+lane (`compositor_gone`). The tiles' programs run on. While detached the
+loop's attached block (the menu through the chrome) is skipped; the wait
+covers each live tile's up pipe, each pending down queue and the place
+service, and ends at the next try of libtapestry's `Reattach` pace. Records
+are taken in, input queued before the gap is delivered, and a program that
+ends is retained, frozen or reaped as when attached (a legacy clean exit
+writes no `close`: its pane is not rebuilt). An empty wait set (every tile
+retained, no media service) sleeps to the next try, since the native poll
+refuses `nfds == 0`. Past the keeper's horizon (159 s) the session ends with
+status 1.
+
+The copy (vote M99) is `relayout::Copies`: the `layout` dump each reconcile
+reads, kept per workspace number and dropped once the header no longer lists
+it. A try (`reattach_session`) makes a new SQPOLL ring, declares `session on`
+again and creates a fullscreen placeholder. `rebuild` folds each copy against
+the tiles alive (`relayout::fold`: each leaf's tag carries its old pane id; a
+pane with no live tile, the console's included, is pruned as `layout restore`
+prunes the environment's; under Instrument a stack's container members are
+laid flat) and grows it with `skeleton::plan` and `libhalcyon::dump::build`,
+the restore tool's executor: the workspace the compositor opened on beside the
+placeholder (`skeleton::anchor_split`, as the tool grows beside its own), each
+other one from the root that `workspace <n>` mints for the session. Each
+planned leaf is claimed for its tile (`mint_claim`, the tile's tag written
+back, `open_storage_claim_on`) and the plan's focus replayed before the next
+workspace, so the vanish rule never takes one half built; a build that stops
+closes the empty leaves it left. A tile no copy places (moved to a workspace
+not shown since) is created plainly on the workspace that was on screen,
+restored last, where the compositor puts any new window; a tile with no pane
+at the end is ended, said, and the status bar says so. Then the placeholder
+goes, the tiles take the new pane ids, `PanePlaceServer::rekey` moves every
+route (same token, new incarnation: `Routes::rekeyed`) with its announced
+terminal host (`Desired::moved`), the lane re-joins (`rejoin`, before the
+first present), and scale, motion, theme and each tile's last status are said
+again. `closed` and `opened` are cleared: the old pane ids mean nothing to the
+new compositor. halcyond holds no key state (`map_key` drops a release), so no
+key is held across the gap. An undeclared session cannot switch workspaces and
+rebuilds only the one it lands on. Two readings of the votes, flagged for the
+audit: a pane holding no tile is not rebuilt, and a tile moved to a workspace
+not shown since comes back on the one shown.
+
+Host tests: `each_workspace_keeps_the_dump_it_last_showed`,
+`the_fold_keeps_the_tiles_their_order_weights_and_focus`,
+`a_tile_that_ended_off_screen_is_not_rebuilt`,
+`under_instrument_a_stacks_container_member_is_laid_flat`,
+`a_rekey_keeps_each_token_on_its_new_pane_with_a_new_lifetime` and
+`a_rekey_moves_each_announced_host_onto_its_new_route`, with libhalcyon's six
+executor tests; seven mutants, each red. The loop and the rebuild against a live compositor are
+guest code; the runtime witness is `ls-gpu-sever` with the keeper's restart
+leg (M86 e).
+
 ## The seat lane outlives a compositor restart (December 15, vote M100)
 
 The seat lane (the seat control channel, the admission channel and the
@@ -107,7 +164,7 @@ s): a new SQPOLL ring and the fullscreen console surface. On success the sets
 are made on the new ring, the theme is pushed again, the size is adopted (the
 layout cache dropped, the window size written) and a relayout and a repaint
 are due. Past the horizon it exits 1; any other stream error exits as before.
-The session path is the next sub-chunk. No host test reaches the loop; the
+The session's own re-attach is the section above. No host test reaches the loop; the
 runtime witness is `ls-gpu-sever` with the keeper's restart leg (M86 e).
 
 ## No tick re-runs a pass: the pre-block check (November 18, vote 144, round 48)
