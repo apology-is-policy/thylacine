@@ -134,12 +134,35 @@ static int fid_grow(struct p9_session *s) {
     return 0;
 }
 
-// Every allocated slot FREE and every count zero; the chunks stay.
+// Drop slot `fid`'s charge, if it has one (ARCH 21.12 part 5).
+static void fid_charge_drop(struct p9_session *s, u32 fid) {
+    struct p9_fid_chunk *ch = fid_chunk(s, fid / P9_FID_CHUNK);
+    u32 i = fid % P9_FID_CHUNK;
+    void *payer = ch->payer[i];
+    if (!payer) return;
+    bool share = (ch->share >> i) & 1u;
+    ch->payer[i] = NULL;
+    ch->share &= ~(1ull << i);
+    s->fid_uncharge(payer, share);
+}
+
+// The session's end: the server holds none of its fids now.
+static void fid_charges_drop_all(struct p9_session *s) {
+    for (u32 k = 0; k < s->n_fid_chunks; k++)
+        for (u32 i = 0; i < P9_FID_CHUNK; i++) fid_charge_drop(s, k * P9_FID_CHUNK + i);
+}
+
+// Every allocated slot FREE, charged to nobody, and every count zero; the
+// chunks stay. Drops no charge: the caller dropped them or there were none.
 static void fid_table_clear(struct p9_session *s) {
     for (u32 k = 0; k < s->n_fid_chunks; k++) {
         struct p9_fid_chunk *ch = fid_chunk(s, k);
-        for (u32 i = 0; i < P9_FID_CHUNK; i++) ch->state[i] = P9_FID_FREE;
+        for (u32 i = 0; i < P9_FID_CHUNK; i++) {
+            ch->state[i] = P9_FID_FREE;
+            ch->payer[i] = NULL;
+        }
         ch->n_used = 0;
+        ch->share  = 0;
     }
     s->n_bound_fids         = 0;
     s->n_reserved_slots     = 0;
@@ -204,7 +227,9 @@ static bool slot_drop(struct p9_session *s, struct p9_outstanding *e) {
 // server holds no fid under the number, so it may be handed out again.
 static void slot_release(struct p9_session *s, u16 t) {
     struct p9_outstanding *e = entry(s, t);
-    if (slot_drop(s, e)) fid_set(s, slot_of(e), P9_FID_FREE);
+    if (!slot_drop(s, e)) return;
+    fid_charge_drop(s, slot_of(e));
+    fid_set(s, slot_of(e), P9_FID_FREE);
 }
 
 // Turn op `t`'s reserved slot into a bound fid: a walk's Rwalk, or the
@@ -422,6 +447,7 @@ int p9_session_init(struct p9_session *s, u32 root_fid, u32 msize) {
     s->fid_dir          = NULL;
     s->n_fid_chunks     = 1;
     s->fid_alloc_limit  = P9_SESSION_FIDS_MAX;
+    s->fid_uncharge     = NULL;
     fid_table_clear(s);
     for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&s->tags0.e[i]);
     s->tags0.n_active   = 0;
@@ -448,6 +474,7 @@ void p9_session_destroy(struct p9_session *s) {
     // caveat #2 for the kobj_*_unref pattern).
     s->magic            = 0;
     s->state            = P9_SESS_CLOSED;
+    fid_charges_drop_all(s);
     if (s->fid_dir) {
         for (u32 k = 1; k < s->n_fid_chunks; k++) kfree(s->fid_dir[k]);
         kfree(s->fid_dir);
@@ -476,6 +503,7 @@ int p9_session_close(struct p9_session *s) {
     // requires Inflight = {}).
     if (s->n_active != 0) return -1;
     s->state            = P9_SESS_CLOSED;
+    fid_charges_drop_all(s);
     fid_table_clear(s);
     return 0;
 }
@@ -612,6 +640,22 @@ int p9_session_send_walkgetattr(struct p9_session *s,
     return rc;
 }
 
+void p9_session_drop_charges(struct p9_session *s) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return;
+    fid_charges_drop_all(s);
+}
+
+int p9_session_charge_slot(struct p9_session *s, u32 fid, void *payer, bool share) {
+    if (!s || s->magic != P9_SESSION_MAGIC || !s->fid_uncharge || !payer) return -1;
+    if (fid_state(s, fid) != P9_FID_RESERVED) return -1;
+    struct p9_fid_chunk *ch = fid_chunk(s, fid / P9_FID_CHUNK);
+    u32 i = fid % P9_FID_CHUNK;
+    if (ch->payer[i]) return -1;
+    ch->payer[i] = payer;
+    if (share) ch->share |= 1ull << i;
+    return 0;
+}
+
 // =============================================================================
 // Send: Tclunk.
 // =============================================================================
@@ -636,6 +680,9 @@ int p9_session_send_clunk(struct p9_session *s,
     // reserved until the Rclunk, so a take-back can always re-bind it and no
     // walk is handed the number while the server may still hold the fid.
     mark_outstanding(s, (u16)t, P9_TCLUNK, fid, fid);
+    // The share is uncharged here, not at the Rclunk, so a Proc at its share
+    // is never refused for its own unread Rclunks (ARCH 21.12 part 5).
+    fid_charge_drop(s, fid);
     fid_set(s, fid, P9_FID_RESERVED);
     s->n_bound_fids--;
     slot_reserve(s, (u16)t, exempt);
@@ -1948,8 +1995,18 @@ size_t p9_session_fill_fids_for_test(struct p9_session *s, size_t used) {
 int p9_session_free_fid_for_test(struct p9_session *s, u32 fid) {
     if (!s || s->magic != P9_SESSION_MAGIC) return -1;
     if (fid == s->root_fid || !fid_bound(s, fid)) return -1;
+    fid_charge_drop(s, fid);
     fid_set(s, fid, P9_FID_FREE);
     s->n_bound_fids--;
     return 0;
+}
+
+void *p9_session_fid_payer_for_test(const struct p9_session *s, u32 fid, bool *share) {
+    *share = false;
+    if (!s || s->magic != P9_SESSION_MAGIC || fid / P9_FID_CHUNK >= s->n_fid_chunks) return NULL;
+    const struct p9_fid_chunk *ch = fid_chunk_c(s, fid / P9_FID_CHUNK);
+    u32 i = fid % P9_FID_CHUNK;
+    *share = (ch->share >> i) & 1u;
+    return ch->payer[i];
 }
 #endif // KERNEL_TESTS

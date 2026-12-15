@@ -24,6 +24,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
+#include <thylacine/fid_payer.h>
 #include <thylacine/handle.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/notes.h>
@@ -938,6 +939,8 @@ void proc_free(struct Proc *p) {
     // (The address space was released above, before handle_table_free -- see
     // the P3-Da comment there for why that ordering, and addrspace.h for why
     // dropping the page table needs no TLB maintenance.)
+    fid_payer_unref(p->fid_payer);
+    p->fid_payer = NULL;
     account_unref(p->account);
     kmem_cache_free(g_proc_cache, p);
     // R5-H F79: atomic counter bump.

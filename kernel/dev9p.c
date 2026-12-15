@@ -1517,6 +1517,8 @@ _Static_assert(P9_E_NFILE == T_E_NFILE,
                "a full fid table crosses dev9p's walk by value as ENFILE (ARCH 21.12)");
 _Static_assert(P9_E_NOMEM == T_E_NOMEM,
                "a fid table that could not grow crosses dev9p's walk as ENOMEM (ARCH 21.12)");
+_Static_assert(P9_E_MFILE == T_E_MFILE,
+               "a walk past its Proc's fid share crosses dev9p's walk as EMFILE (ARCH 21.12)");
 static int dev9p_walk_reason(int rc) {
     return (rc == -T_E_NOSYS || rc == -T_E_OPNOTSUPP) ? -T_E_IO : rc;
 }

@@ -28,6 +28,10 @@ identity. The resolver carries the recorded reason through mount crossings
 `P9_DIRFID_ENTRIES` = 64) and fids queued to the closer count as bound, so `ENFILE` can
 answer while they are reclaimable.
 
+A walk past its Proc's fid share (FT-3a2, ARCH 21.12 part 5) is `-P9_E_MFILE` and crosses
+the same way as `EMFILE` (24); `_Static_assert(P9_E_MFILE == T_E_MFILE)` pins it. The
+directory fids this Dev parks stay charged to the Proc whose walk bound them until FT-3a3.
+
 ## The fid a cached open keeps, and locks on it (B-3h3, 2026-11-02)
 
 FID-LIFECYCLE 3.3 and ARCH 9.6.11. A cached open still serves its snapshot with

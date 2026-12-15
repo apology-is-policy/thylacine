@@ -242,6 +242,13 @@ enum p9_fid_state { P9_FID_FREE = 0, P9_FID_RESERVED = 1, P9_FID_BOUND = 2 };
 struct p9_fid_chunk {
     u8  state[P9_FID_CHUNK];   // enum p9_fid_state
     u32 n_used;                // slots not FREE
+    // Bit i: slot i's charge counts against its payer's share (a walk for a
+    // Proc that is not exempt).
+    u64 share;
+    // The record slot i is charged to (ARCH 21.12 part 5), from the walk's
+    // reservation until its Tclunk's build, its refusal, a take-back, or the
+    // session's end; NULL when the slot is charged to nobody.
+    void *payer[P9_FID_CHUNK];
 };
 
 // =============================================================================
@@ -279,6 +286,9 @@ struct p9_session {
     // stopped, or back-pressured, between its build and its push. No reply is
     // owed for them until the push, and a take-back frees them with no frame.
     size_t                n_unsent_slots;
+    // Drops a slot's charge (fid_payer_uncharge_slot), set by the client after
+    // p9_session_init. NULL: no slot is charged, and p9_session_charge_slot refuses.
+    void                (*fid_uncharge)(void *payer, bool share);
 
     // The tag table, indexed by tag. An entry is active iff a Tmsg was
     // built under that tag and its Rmsg hasn't been dispatched yet.
@@ -390,6 +400,17 @@ int p9_session_send_walkgetattr(struct p9_session *s,
 // never-sent Tclunk can always re-bind it, and the number is not handed out
 // until the server has let the fid go. `exempt`: whether the Proc the Tclunk
 // is for is exempt (ARCH 21.12 part 6).
+// Name the payer of the slot a walk just reserved under number `fid`, which
+// holds the reference p9_client's charge took: the session drops that charge
+// through fid_uncharge when the slot ends without binding, at its Tclunk's
+// build, and at the session's end. -1, recording nothing, with no hook, a slot
+// not RESERVED, or one already charged.
+int p9_session_charge_slot(struct p9_session *s, u32 fid, void *payer, bool share);
+
+// Drop every slot's charge: the session is dead, so its server holds no fid
+// and no Tclunk will be built. The slots keep their states.
+void p9_session_drop_charges(struct p9_session *s);
+
 int p9_session_send_clunk(struct p9_session *s,
                           u8 *out, size_t cap,
                           u32 fid, bool exempt);
@@ -835,6 +856,9 @@ size_t p9_session_fill_fids_for_test(struct p9_session *s, size_t used);
 // filled by p9_session_fill_fids_for_test. 0, or -1 if `fid` is not bound or
 // is the root.
 int    p9_session_free_fid_for_test(struct p9_session *s, u32 fid);
+// Slot `fid`'s payer, and in *share whether its charge counts against the
+// payer's share; NULL (share false) for a slot charged to nobody.
+void  *p9_session_fid_payer_for_test(const struct p9_session *s, u32 fid, bool *share);
 #endif // KERNEL_TESTS
 
 #endif  // THYLACINE_9P_SESSION_H

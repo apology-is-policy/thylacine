@@ -39,6 +39,7 @@
 #include <thylacine/types.h>
 
 struct Burrow;
+struct FidPayer;
 struct Spoor;
 struct Proc;
 struct AddrSpace;
@@ -469,6 +470,10 @@ struct Loom {
     u32 service_fixed_settling; // physical drops outside Ll, still local borrows
     u32 service_fixed_count; // bounded by existing CQ terminal-obligation capacity
     u64 service_creator;
+    // The creator's fid payer, its walks' (ARCH 21.12 part 5): set at the first
+    // WALK's prepare, a reference held until loom_free, since the executor builds
+    // after the submitting call returns.
+    struct FidPayer *service_fid_payer;
     u32 service_metadata_pages;
     bool service_closing;              // serialized with result commit by lock
     u64 service_close_visits; // Q-locked diagnostic, never a reclamation deadline

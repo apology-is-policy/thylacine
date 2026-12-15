@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-14
+updated: 2026-12-15
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -797,6 +797,8 @@ hand back a budget the caller did not ask for and hide the misconfiguration".
 The CSPRNG read clamps. See Caveats.
 
 **The accounts behind `SYS_ACCOUNT` (MM-1).** `kernel/account.c` now holds the account tree and its ledger, which [[sub-kernel-accounts]] owns in substance. The call is live for `ACCOUNT_QUERY` on `ACCOUNT_SELF`, and the wrappers are `t_account` in libt and `t_account` and `t_account_query` in libthyla-rs.
+
+**The query's second version (vote M97).** `ACCOUNT_QUERY_VERSION2` (2) names a 192-byte record, the 168-byte query and one `struct account_class` for the fid count at 168 (`struct account_query2`; libt's `T_ACCOUNT_QUERY_VERSION2` and `struct t_account_query2`, libthyla-rs's `ACCOUNT_QUERY_VERSION2` and `AccountQuery2`). Every other record stays version 1. All three copies pin the size and the offset, and `tools/test-account-abi.py` compares their bytes ([[abi-memory-account]]).
 
 ## Data structures
 

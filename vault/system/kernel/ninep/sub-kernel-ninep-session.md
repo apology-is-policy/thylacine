@@ -14,6 +14,22 @@ design: []
 created: 2026-07-31
 updated: 2026-12-15
 ---
+## The slot's payer (FT-3a2, 2026-12-15; ARCH 21.12 part 5)
+
+Each chunk also holds `payer[64]` and a `share` bit mask: the record a slot is charged to
+(`struct FidPayer`, [[sub-kernel-ninep-client]]) and whether that charge counts against its
+share. The client charges before the build and, once `send_walk` has reserved the number,
+names the payer with `p9_session_charge_slot(s, fid, payer, share)`, which refuses with no
+hook, a slot not RESERVED, or one already charged. The session drops a charge through
+`s->fid_uncharge` (`p9_client_init_storage` sets it to `fid_payer_uncharge_slot`; a bare
+session has none and charges nothing): at the Tclunk's build (`send_clunk`, so a Proc at its
+share is never refused for its own unread Rclunks), at every release (`slot_release`: the
+walk's refusal or a partial Rwalk, a take-back, an abandoned walk's Rflush), at
+`p9_session_drop_charges` (the client's death: no Tclunk follows), and at
+`p9_session_close` and `_destroy` (every slot, before the chunks are freed). A bind keeps the
+charge; a taken-back Tclunk's fid, bound again, stays charged to nobody.
+`p9_session_fid_payer_for_test` reads a slot's payer and share bit.
+
 ## The fid table by slot (FT-3a1, 2026-12-15; ARCH 21.12 parts 3, 4 and 6)
 
 A fid's number is its slot. The table holds one state per number -- `P9_FID_FREE`,

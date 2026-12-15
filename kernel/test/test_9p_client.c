@@ -22,6 +22,7 @@
 #include <thylacine/dev9p.h>
 #include <thylacine/weft.h>       // Weft-6c: weft_binding_alloc + the zero-copy drive
 #include <thylacine/errno.h>
+#include <thylacine/fid_payer.h>
 #include <thylacine/handle.h>
 #include <thylacine/loom.h>
 #include <thylacine/loom_service_wire.h>   // ARCH 21.12: the async walk's slot shortage
@@ -4747,6 +4748,136 @@ void test_9p_client_full_fid_boundary_skips_tcb_replies(void) {
     TEST_EXPECT_EQ((u64)(s64)wrc, 0ull, "the same walk now waits for the user's Rclunk and gets a slot");
     TEST_ASSERT(bound, "the slot it took is bound");
     TEST_ASSERT(live, "the session lives");
+}
+
+// ARCH 21.12 part 5: a Proc's walks hold at most PROC_FID_SHARE slots. Past it a
+// walk is -EMFILE at once, before the table is read, and sends nothing -- here
+// with the table also at the walker's limit, where the table's answer would be
+// -ENFILE. A walk the server binds nothing for (a partial walk) and a close's
+// build each give their charge back, the close before its Rclunk is read, so
+// the next walk waits for that Rclunk and gets a slot. The destroy drops the
+// rest, each slot's reference on the record with it.
+static struct FidPayer *g_sw_payer;
+static u32 g_sw_walked, g_sw_first, g_sw_efid, g_sw_pfid;
+static u32 g_sw_n_walks, g_sw_n_partial, g_sw_n_refused, g_sw_n_clunk, g_sw_n_last;
+static int g_sw_prc, g_sw_erc, g_sw_crc, g_sw_wrc;
+static u16 g_sw_pnwqid;
+static u64 g_sw_inflight;
+static u32 share_count(void) {
+    return g_sw_payer ? __atomic_load_n(&g_sw_payer->count, __ATOMIC_RELAXED) : 0xffffffffu;
+}
+static void share_walker(void *arg) {
+    (void)arg;
+    const u8 nm[] = {'s'};
+    const u8 *names[2] = { nm, nm };
+    const size_t lens[2] = { sizeof(nm), sizeof(nm) };
+    struct p9_qid q, qs[2];
+    g_sw_payer = proc_fid_payer(current_thread()->proc);
+    if (!g_sw_payer) return;
+    for (u32 i = 0; i + 1 < PROC_FID_SHARE; i++) {
+        u32 f = P9_NOFID;
+        if (p9_client_walk_one(fx_client(), 0, &f, nm, sizeof(nm), &q) != 0) return;
+        if (g_sw_walked++ == 0) g_sw_first = f;
+    }
+    g_sw_n_walks = share_count();
+    g_sw_prc = p9_client_walk(fx_client(), 0, &g_sw_pfid, 2, names, lens, &g_sw_pnwqid, qs);
+    g_sw_n_partial = share_count();
+    u32 f = P9_NOFID;
+    if (p9_client_walk_one(fx_client(), 0, &f, nm, sizeof(nm), &q) != 0) return;
+    g_sw_walked++;
+    g_sw_erc = p9_client_walk_one(fx_client(), 0, &g_sw_efid, nm, sizeof(nm), &q);
+    g_sw_inflight = (u64)p9_session_inflight(&fx_client()->session);
+    g_sw_n_refused = share_count();
+    g_sw_crc = p9_client_clunk_async(fx_client(), g_sw_first);
+    g_sw_n_clunk = share_count();
+    u32 last = P9_NOFID;
+    g_sw_wrc = p9_client_walk_one(fx_client(), 0, &last, nm, sizeof(nm), &q);
+    g_sw_n_last = share_count();
+}
+
+void test_9p_client_fid_share_walk_past_share_is_emfile(void) {
+    int up = full_fid_up();
+    // The exempt fill leaves the walker's share to reach the reserve boundary.
+    u32 filled = up == 0 ? full_fid_fill(FULL_FID_USER - PROC_FID_SHARE) : 0;
+    u64 unpaired0 = fid_payer_unpaired();
+    g_sw_payer = NULL;
+    g_sw_walked = 0; g_sw_first = P9_NOFID; g_sw_efid = 0; g_sw_pfid = 0; g_sw_pnwqid = 0;
+    g_sw_prc = g_sw_erc = g_sw_crc = g_sw_wrc = 0x7fffffff;
+    g_sw_inflight = 1;
+    bool started = false, quiet = true;
+    bool returned = filled == FULL_FID_USER - PROC_FID_SHARE - 1 &&
+                    fw_bounded(share_walker, &started, &quiet);
+    // The walker's Proc is freed: the slots it bound hold the record now.
+    struct FidPayer *fp = returned ? g_sw_payer : NULL;
+    if (fp) fid_payer_ref(fp);
+    u32 refs = fp ? __atomic_load_n(&fp->refs, __ATOMIC_RELAXED) : 0;
+    bool live = up == 0 && !fx_client()->dead;
+    if (quiet) full_fid_down(up);
+    u32 refs_after = fp ? __atomic_load_n(&fp->refs, __ATOMIC_RELAXED) : 0;
+    if (fp) fid_payer_unref(fp);
+    u64 unpaired = fid_payer_unpaired() - unpaired0;
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)filled, (u64)(FULL_FID_USER - PROC_FID_SHARE - 1), "the exempt fill");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(returned, "the walker returns");
+    TEST_ASSERT(fp != NULL, "the walker's Proc has a record");
+    TEST_EXPECT_EQ((u64)g_sw_walked, (u64)PROC_FID_SHARE, "its share of walks bound");
+    TEST_EXPECT_EQ((u64)g_sw_n_walks, (u64)(PROC_FID_SHARE - 1), "each counted");
+    TEST_EXPECT_EQ((u64)(s64)g_sw_prc, 0ull, "a partial walk returns");
+    TEST_EXPECT_EQ((u64)g_sw_pnwqid, 1ull, "control: the server walked one name of two");
+    TEST_EXPECT_EQ((u64)g_sw_pfid, (u64)P9_NOFID, "control: and bound nothing");
+    TEST_EXPECT_EQ((u64)g_sw_n_partial, (u64)(PROC_FID_SHARE - 1),
+        "a walk the server binds nothing for gives its charge back");
+    TEST_EXPECT_EQ((u64)(s64)g_sw_erc, (u64)(s64)-P9_E_MFILE,
+        "past the share a walk is -EMFILE, not the table's -ENFILE");
+    TEST_EXPECT_EQ((u64)g_sw_efid, (u64)P9_NOFID, "the refused walk names no fid");
+    TEST_EXPECT_EQ(g_sw_inflight, 0ull, "the refused walk sent nothing");
+    TEST_EXPECT_EQ((u64)g_sw_n_refused, (u64)PROC_FID_SHARE, "and changed no count");
+    TEST_EXPECT_EQ((u64)(s64)g_sw_crc, 0ull, "an async close");
+    TEST_EXPECT_EQ((u64)g_sw_n_clunk, (u64)(PROC_FID_SHARE - 1),
+        "the close's build gives the charge back, its Rclunk unread");
+    TEST_EXPECT_EQ((u64)(s64)g_sw_wrc, 0ull,
+        "the next walk waits for the Rclunk and gets a slot -- not -EMFILE");
+    TEST_EXPECT_EQ((u64)g_sw_n_last, (u64)PROC_FID_SHARE, "charged again");
+    TEST_EXPECT_EQ((u64)refs, (u64)PROC_FID_SHARE + 1u, "each bound slot holds the record, and the test");
+    TEST_EXPECT_EQ((u64)refs_after, 1ull, "the destroy dropped every slot's charge");
+    TEST_EXPECT_EQ(unpaired, 0ull, "with no broken pairing");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// A slot is charged to its walk's Proc's record -- the exempt test thread's too,
+// outside its share (vote M96) -- until its Tclunk's build; a session that dies
+// drops every charge left, since no Tclunk follows.
+void test_9p_client_fid_share_ends_with_the_session(void) {
+    int up = full_fid_up();
+    struct p9_session *s = &fx_client()->session;
+    struct FidPayer *mine = proc_fid_payer(current_thread()->proc);
+    const u8 nm[] = {'e'};
+    struct p9_qid q;
+    u32 f[3] = { P9_NOFID, P9_NOFID, P9_NOFID };
+    int rc = up;
+    for (u32 i = 0; rc == 0 && i < 3; i++)
+        rc = p9_client_walk_one(fx_client(), 0, &f[i], nm, sizeof(nm), &q);
+    bool share0 = true, ignored;
+    void *p0 = rc == 0 ? p9_session_fid_payer_for_test(s, f[0], &share0) : NULL;
+    int crc = p0 ? p9_client_clunk_async(fx_client(), f[0]) : 0x7fffffff;
+    void *clunked = crc == 0 ? p9_session_fid_payer_for_test(s, f[0], &ignored) : (void *)s;
+    void *p1 = rc == 0 ? p9_session_fid_payer_for_test(s, f[1], &ignored) : NULL;
+    if (up == 0) p9_client_mark_devgone(fx_client());
+    void *p1d = rc == 0 ? p9_session_fid_payer_for_test(s, f[1], &ignored) : (void *)s;
+    void *p2d = rc == 0 ? p9_session_fid_payer_for_test(s, f[2], &ignored) : (void *)s;
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(mine != NULL, "the test thread's Proc has a record");
+    TEST_EXPECT_EQ((u64)(s64)rc, 0ull, "three walks bound");
+    TEST_ASSERT(p0 == mine, "a slot is charged to its walk's Proc's record");
+    TEST_ASSERT(!share0, "an exempt walk's slot is outside the share");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "an async close");
+    TEST_ASSERT(clunked == NULL, "the Tclunk's build drops the charge, its Rclunk unread");
+    TEST_ASSERT(p1 == mine, "control: the other slots are still charged");
+    TEST_ASSERT(p1d == NULL && p2d == NULL, "a dead session drops every charge left");
 }
 
 // The walk-getattr call site (a new fid): on a full table it reads the owed

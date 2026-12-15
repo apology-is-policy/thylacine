@@ -1,6 +1,7 @@
 #include <thylacine/loom_service_io.h>
 #include <thylacine/loom_service_decode.h>
 #include <thylacine/loom.h>
+#include <thylacine/fid_payer.h>
 #include <thylacine/burrow.h>
 #include <thylacine/page.h>
 #include <thylacine/errno.h>
@@ -54,6 +55,21 @@ int loom_private_io_release_prepared(struct loom_service_operation *o) {
     int rc=loom_private_io_drop_fixed(o);if(rc)return rc;
     return loom_private_operation_release_unused(o);
 }
+// The creator's fid payer, which the Loom holds for its life: only the
+// creator submits to a private Loom, and the executor builds a WALK after the
+// submitting call returns.
+static struct FidPayer *io_fid_payer(struct Loom *l,struct Proc *p) {
+    struct FidPayer *fp=__atomic_load_n(&l->service_fid_payer,__ATOMIC_ACQUIRE);
+    if(fp)return fp;
+    fp=proc_fid_payer(p);
+    if(!fp)return NULL;
+    fid_payer_ref(fp);
+    struct FidPayer *expect=NULL;
+    if(__atomic_compare_exchange_n(&l->service_fid_payer,&expect,fp,false,
+                                   __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return fp;
+    fid_payer_unref(fp);
+    return expect;
+}
 int loom_private_io_prepare(struct Loom *l,struct Proc *p,const struct loom_sqe *s,
                             u64 now,struct loom_service_operation **out) {
     if(!l || l->magic!=LOOM_MAGIC || !loom_is_private(l) || !p ||
@@ -65,6 +81,8 @@ int loom_private_io_prepare(struct Loom *l,struct Proc *p,const struct loom_sqe 
     struct loom_service_ref source={.slot=s->handle_idx,.incarnation=s->_resv1[1]};
     struct loom_service_ref destination={0},scope;
     if(kind==P9_TWALK)destination=(struct loom_service_ref){.slot=(u32)s->offset,.incarnation=s->_resv1[2]};
+    struct FidPayer *payer=NULL;
+    if(kind==P9_TWALK && !(payer=io_fid_payer(l,p)))return -T_E_NOMEM;
     spin_lock(&l->lock);
     rc=loom_admission_scope_locked(l,source,&scope);
     spin_unlock(&l->lock);if(rc)return rc;
@@ -74,6 +92,7 @@ int loom_private_io_prepare(struct Loom *l,struct Proc *p,const struct loom_sqe 
     if(rc)return rc;
     o->source=source;o->destination=destination;
     o->program.wire.exempt=proc_resource_exempt(p);
+    o->program.wire.payer=payer;
     if(kind==P9_TREAD || kind==P9_TWRITE || (kind==P9_TWALK && s->len)) {
         if(!s->len)rc=io_empty(l,s->buf_idx_or_off,s->_resv1[0]);
         else {

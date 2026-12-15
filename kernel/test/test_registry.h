@@ -724,6 +724,10 @@ void test_account_query_stops_at_the_nearest_limit(void);
 void test_account_handle_is_the_control(void);
 void test_account_fork_does_not_copy_the_handle(void);
 void test_account_syscall_refuses_by_name(void);
+void test_account_query_v2_reports_the_fid_triple(void);
+void test_account_fid_count_is_the_subtree_sum(void);
+void test_account_query_v1_writes_no_byte_past_168(void);
+void test_account_query_version_pairs_with_size(void);
 void test_vma_range_is_mapped(void);                     // B-1b
 void test_mmap_eager_copy_charge_pairing(void);   // #197
 void test_torpor_wait_rejects_bad_args(void);
@@ -1968,6 +1972,10 @@ void test_9p_client_async_clunk_burst_no_fid_leak(void);
 void test_9p_client_full_pool_sync_op_gets_a_tag(void);
 void test_9p_client_full_fid_walk_reads_owed_clunks(void);
 void test_9p_client_full_fid_boundary_skips_tcb_replies(void);
+void test_9p_client_fid_share_walk_past_share_is_emfile(void);
+void test_9p_client_fid_share_ends_with_the_session(void);
+void test_fid_payer_made_once_per_proc(void);
+void test_fid_payer_share_refuses_at_the_share(void);
 void test_9p_client_full_fid_table_is_enfile(void);
 void test_9p_client_full_fid_async_walk_refusals(void);
 void test_9p_client_full_fid_walkgetattr_reads_owed_clunk(void);

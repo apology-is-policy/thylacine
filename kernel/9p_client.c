@@ -233,6 +233,8 @@ static void client_mark_dead_locked(struct p9_client *c, bool devgone) {
     int async_status = devgone ? -P9_E_NODEV : -P9_E_IO;
     bool was_dead = c->dead;
     c->dead = true;
+    // No Tclunk is built on a dead session, so its fids' charges end here.
+    p9_session_drop_charges(&c->session);
     // ARCH 21.10, "A death hangs up": tell the server now, not at the mount's
     // last close. Once, on the edge -- every later call finds the session
     // already dead. The op is spinlocks and wakes whose locks nest under
@@ -1361,6 +1363,25 @@ bool p9_client_caller_exempt(void) {
     return proc_resource_exempt(t ? t->proc : NULL);
 }
 
+// The calling thread's Proc's fid payer in *out, or NULL with no Proc (the slot
+// is then charged to nobody). -P9_E_NOMEM when the record cannot be made.
+static int client_caller_payer(struct FidPayer **out) {
+    struct Thread *t = current_thread();
+    *out = NULL;
+    if (!t || !t->proc) return 0;
+    *out = proc_fid_payer(t->proc);
+    return *out ? 0 : -P9_E_NOMEM;
+}
+
+// The slot `fid` a walk's build just reserved takes the charge made for it, or
+// the charge is undone when the build failed (fid P9_NOFID). Under c->lock.
+static void client_charge_settle_locked(struct p9_client *c, u32 fid,
+                                        struct FidPayer *payer, bool share) {
+    if (!payer) return;
+    if (fid == P9_NOFID || p9_session_charge_slot(&c->session, fid, payer, share) != 0)
+        fid_payer_uncharge(payer, share);
+}
+
 // flush(5) for a Thread that LIVES: a caught note interrupted my wait, but the
 // op is in flight on the server, so I may not walk away from its reply. Send a
 // Tflush and wait again for the first answer. An original reply is honoured and
@@ -1740,9 +1761,10 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
         // A walk with no free fid slot is a shortage too (ARCH 21.12): the
         // retryable -P9_E_AGAIN while a reply owed will free one, -P9_E_NFILE
         // at its limit with nothing owed, -P9_E_NOMEM when the table could
-        // not grow and nothing is owed. Nothing was built.
+        // not grow and nothing is owed, -P9_E_MFILE past its Proc's share.
+        // Nothing was built.
         int e = (built == -P9_E_AGAIN || built == -P9_E_NFILE ||
-                 built == -P9_E_NOMEM) ? built : -P9_E_IO;
+                 built == -P9_E_NOMEM || built == -P9_E_MFILE) ? built : -P9_E_IO;
         client_unlock(c);
         rpc->on_complete(rpc, e, NULL);
         return e;
@@ -2104,6 +2126,7 @@ static int p9_client_init_storage(struct p9_client *c,
         return -P9_E_INVAL;
     int rc = p9_session_init(&c->session, root_fid, msize);
     if (rc < 0) return -P9_E_INVAL;
+    c->session.fid_uncharge = fid_payer_uncharge_slot;
     rc = p9_transport_init(&c->transport, transport_ops, recv_buf, recv_cap);
     if (rc < 0) {
         p9_session_destroy(&c->session);
@@ -2344,17 +2367,24 @@ int p9_client_walk(struct p9_client *c,
     if (c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
     *new_fid = P9_NOFID;
     bool exempt = p9_client_caller_exempt();
+    struct FidPayer *payer;
+    int pe = client_caller_payer(&payer);
+    if (pe != 0) return pe;
     client_lock(c);
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
+    // The share first, before the table is read: it never waits (part 5).
+    if (payer && fid_payer_at_share(payer, !exempt)) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
     int te = client_await_walk_locked(c, exempt);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
-    u32 nf;
+    if (payer && fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
+    u32 nf = P9_NOFID;
     int len = p9_session_send_walk(&c->session, c->out_buf,
                                     c->out_buf_cap,
                                     src_fid, exempt, &nf,
                                     nwname, names, name_lens);
+    client_charge_settle_locked(c, len < 0 ? P9_NOFID : nf, payer, !exempt);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)len, &r);
@@ -2400,18 +2430,26 @@ int p9_client_walkgetattr(struct p9_client *c,
     if (c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
     if (new_fid) *new_fid = P9_NOFID;
     bool exempt = p9_client_caller_exempt();
+    struct FidPayer *payer = NULL;
+    if (new_fid) {
+        int pe = client_caller_payer(&payer);
+        if (pe != 0) return pe;
+    }
     client_lock(c);
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
+    if (payer && fid_payer_at_share(payer, !exempt)) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
     int te = new_fid ? client_await_walk_locked(c, exempt) : client_await_tag_locked(c);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
-    u32 nf;
+    if (payer && fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
+    u32 nf = P9_NOFID;
     int len = p9_session_send_walkgetattr(&c->session, c->out_buf,
                                           c->out_buf_cap,
                                           src_fid, exempt, new_fid ? &nf : NULL,
                                           request_mask,
                                           nwname, names, name_lens);
+    client_charge_settle_locked(c, len < 0 ? P9_NOFID : nf, payer, !exempt);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)len, &r);

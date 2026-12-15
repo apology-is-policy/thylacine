@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-11-14
+updated: 2026-12-15
 ---
 ## Session posting ownership
 
@@ -602,6 +602,8 @@ per-Proc `proc_kstack_peak` it calls DOES take a budget -- see
 a masked-window lever.
 
 **The account (MM-1).** Every Proc holds a reference to one memory account from `proc_init_fields` to `proc_free`. `rfork_internal` replaces the default with the parent's, so a fork resets nothing, and nothing changes it after that: [[sub-kernel-accounts]].
+
+**The fid payer (FT-3a2).** `Proc.fid_payer` follows `account`: the record its 9P walks are charged to (ARCH 21.12 part 5, [[sub-kernel-ninep-client]]), NULL until the first walk installs it by CAS. It holds one reference, which `proc_free` drops before the account's; slots still charged keep the record, and so the account, alive past the Proc. `sizeof(struct Proc)` is 528.
 
 ## Data structures
 

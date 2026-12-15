@@ -55,6 +55,7 @@
 #define THYLACINE_9P_CLIENT_H
 
 #include <thylacine/9p_session.h>
+#include <thylacine/fid_payer.h>
 #include <thylacine/9p_transport.h>
 #include <thylacine/9p_wire.h>
 #include <thylacine/larder.h>
@@ -932,6 +933,8 @@ void p9_client_mark_devgone(struct p9_client *c);
                               // no slot below its limit (the cap, or the reserve
                               // boundary), with no reply owed it may wait for
                               // (ARCH 21.12).
+#define P9_E_MFILE   24       // EMFILE (== T_E_MFILE): a walk naming a new fid would
+                              // pass its Proc's fid share (ARCH 21.12 part 5).
 #define P9_E_NOMEM   12       // ENOMEM (== T_E_NOMEM): a walk naming a new fid needed
                               // the table to grow, the chunk could not be had, and no
                               // reply is owed (ARCH 21.12 part 3).

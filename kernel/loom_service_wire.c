@@ -41,13 +41,19 @@ static int loom_private_wire_build(struct p9_session *s,u8 *out,size_t cap,void 
         // An async walk cannot wait for a fid slot here (ARCH 21.12): READY
         // holds a queued walk back while one is owed, so IO reads the reply.
         // The number is the walk's slot, taken by this build (part 4).
+        // Its Proc's share first, before the table is read (part 5).
+        bool share=!w->exempt;
+        if(w->payer && fid_payer_at_share(w->payer,share))return -P9_E_MFILE;
         switch(p9_session_fid_room(s,w->exempt)) {
         case P9_SLOT_OWED:case P9_SLOT_STAGED:return -P9_E_AGAIN;
         case P9_SLOT_FULL:return -P9_E_NFILE;
         case P9_SLOT_NOMEM:return -P9_E_NOMEM;
         case P9_SLOT_FREE:case P9_SLOT_GROW:break;
         }
+        if(w->payer && fid_payer_charge(w->payer,share))return -P9_E_MFILE;
         rc=p9_session_send_walk(s,out,cap,w->fid,w->exempt,&new_fid,names,&name,&len);
+        if(w->payer && (rc<=0 || p9_session_charge_slot(s,new_fid,w->payer,share)))
+            fid_payer_uncharge(w->payer,share);
         if(rc>0)w->new_fid=new_fid;
         break;
     }

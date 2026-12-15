@@ -101,6 +101,11 @@ LOOM_SERVICE_SLOT_COUNT)`, beside `reserve_tags`), so a private walk never alloc
 `fid_duplicate` no longer counts a node with `LFID_CLUNKING`: the session may hand its
 number to a new walk once the Rclunk is read, before this ledger commits the clunk; until
 the Tclunk's build the fid is bound in the session, which hands nobody its number.
+Its share (FT-3a2): only the creator submits to a private Loom, so `Loom.service_fid_payer`
+holds the creator's fid payer, taken at the first WALK's prepare and dropped at `loom_free`,
+since the executor builds after the submitting call returns; the wire borrows it
+(`loom_service_wire.payer`). The build checks the share first (`-P9_E_MFILE`), charges after
+`fid_room`, and gives the charge to the slot or undoes it.
 Witness: the number-reuse leg of `loom_fids_fixture.h` (`loom.service_fid_reap`; on the
 host `tools/test-loom-service-fids.py`, mutants `ledger-clunking-counted` and
 `ledger-walk-unchecked`): a walk committed on a clunking node's number binds, and one on a

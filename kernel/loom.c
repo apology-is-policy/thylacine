@@ -25,6 +25,7 @@
 #include <thylacine/loom_service_fids.h>
 #include <thylacine/loom_service_operation.h>
 #include <thylacine/9p_client.h>
+#include <thylacine/fid_payer.h>
 #include <thylacine/9p_session.h>
 #include <thylacine/9p_wire.h>     // WEFT_DIR_* (the Tweftio direction)
 #include <thylacine/burrow.h>
@@ -1218,6 +1219,8 @@ static void loom_free(struct Loom *l) {
         loom_drop_pin_settling(l, l->ring);
         l->ring = NULL;
     }
+    fid_payer_unref(l->service_fid_payer);
+    l->service_fid_payer = NULL;
     l->magic = 0;   // clobber before free (UAF defense, mirrors burrow_free_internal)
     kfree(l);
     __atomic_fetch_add(&g_loom_destroyed, 1, __ATOMIC_RELAXED);

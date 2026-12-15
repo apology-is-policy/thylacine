@@ -903,3 +903,172 @@ void test_account_syscall_refuses_by_name(void) {
     TEST_EXPECT_EQ(account_call(self, ACCOUNT_QUERY, va, size + 1u), (s64)-T_E_INVAL,
                    "a long record");
 }
+
+// Section 15's fid count, read as the query reports it.
+static u64 fids_of(const struct MemoryAccount *a) {
+    struct account_query2 q;
+    account_query2_fill(a, &q);
+    return q.fids.used;
+}
+
+static void fill_sentinel(struct account_query2 *q) {
+    for (unsigned i = 0; i < sizeof(*q); i++) ((u8 *)q)[i] = 0xa5u;
+}
+
+// Vote M97: version 2 is version 1's record, then the fid triple. The record starts as a
+// sentinel, so a field the fill never wrote cannot pass for zero.
+void test_account_query_v2_reports_the_fid_triple(void) {
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "an account");
+    struct account_query2 q;
+    struct account_query v1;
+    fill_sentinel(&q);
+    account_query2_fill(a, &q);
+    account_query_fill(a, &v1);
+    account_unref(a);
+
+    TEST_EXPECT_EQ(q.q.h.version, ACCOUNT_QUERY_VERSION2, "a version-2 reply names version 2");
+    TEST_EXPECT_EQ(q.q.h.size, 192u, "and its 192 bytes");
+    TEST_EXPECT_EQ(q.fids.used, 0ull, "a fresh account holds no fid slots");
+    TEST_EXPECT_EQ(q.fids.reserved, 0ull, "the fid triple reserves nothing");
+    TEST_EXPECT_EQ(q.fids.limit, ACCOUNT_LIMIT_NONE, "and has no ceiling while the count refuses nothing");
+    TEST_EXPECT_EQ(q.q.h.flags, 0u, "the header's flags are zero in version 2 too");
+    TEST_EXPECT_EQ(q.q.h.pad, 0u, "and so is its pad");
+    TEST_EXPECT_EQ(q.q.h.incarnation, v1.h.incarnation, "the first 168 bytes are version 1's record of the same account");
+    TEST_EXPECT_EQ(q.q.c[CLASS_ALLOC].limit, v1.c[CLASS_ALLOC].limit, "with version 1's class figures");
+    TEST_EXPECT_EQ(q.q.c[CLASS_DEVICE].limit, v1.c[CLASS_DEVICE].limit, "in every class");
+    TEST_EXPECT_EQ(q.q.level, v1.level, "and version 1's level");
+}
+
+// Section 15: a slot is charged to its account and every ancestor, so a parent's figure is
+// its subtree's sum. A refund past zero, and an account dying with slots still counted, are
+// broken pairings, counted as the page classes' are.
+void test_account_fid_count_is_the_subtree_sum(void) {
+    struct MemoryAccount *top = account_child(account_root());
+    struct MemoryAccount *mid = top ? account_child(top) : NULL;
+    struct MemoryAccount *leaf = mid ? account_child(mid) : NULL;
+    struct MemoryAccount *sibling = mid ? account_child(mid) : NULL;
+    struct MemoryAccount *doomed = top ? account_child(top) : NULL;
+    TEST_ASSERT(top && mid && leaf && sibling && doomed, "five accounts");
+    const u64 before = account_unpaired();
+
+    account_fid_charge(leaf);
+    u64 leaf_on = fids_of(leaf), mid_on = fids_of(mid), top_on = fids_of(top);
+    u64 sibling_on = fids_of(sibling);
+    account_fid_refund(leaf);
+    u64 leaf_off = fids_of(leaf), mid_off = fids_of(mid), top_off = fids_of(top);
+    u64 paired = account_unpaired() - before;
+
+    // The sibling's slot holds the ancestors above zero, so a refund that went on up past
+    // the empty leaf would show there.
+    account_fid_charge(sibling);
+    u64 mark = account_unpaired();
+    account_fid_refund(leaf);
+    u64 past_zero = account_unpaired() - mark;
+    u64 mid_kept = fids_of(mid), top_kept = fids_of(top);
+    account_fid_refund(sibling);
+
+    // The dead account's slot stays in its parent's sum until a refund there takes it back.
+    account_fid_charge(doomed);
+    mark = account_unpaired();
+    account_unref(doomed);
+    u64 died = account_unpaired() - mark;
+    u64 top_died = fids_of(top);
+    account_fid_refund(top);
+    u64 top_back = fids_of(top);
+
+    account_unref(sibling);
+    account_unref(leaf);
+    account_unref(mid);
+    account_unref(top);
+    account_unpaired_rewind_for_test(before);
+
+    TEST_EXPECT_EQ(leaf_on, 1ull, "a slot is counted in the account that holds it");
+    TEST_EXPECT_EQ(mid_on, 1ull, "and in its parent, whose figure is the subtree's sum");
+    TEST_EXPECT_EQ(top_on, 1ull, "and in every ancestor above that");
+    TEST_EXPECT_EQ(sibling_on, 0ull, "but not in a sibling");
+    TEST_EXPECT_EQ(leaf_off, 0ull, "the refund takes it off the account");
+    TEST_EXPECT_EQ(mid_off, 0ull, "and off its parent");
+    TEST_EXPECT_EQ(top_off, 0ull, "and off every ancestor");
+    TEST_EXPECT_EQ(paired, 0ull, "a paired charge and refund count nothing unpaired");
+    TEST_EXPECT_EQ(past_zero, 1ull, "a fid refund past zero is counted");
+    TEST_EXPECT_EQ(mid_kept, 1ull, "and takes nothing from the parent");
+    TEST_EXPECT_EQ(top_kept, 1ull, "or from any ancestor");
+    TEST_EXPECT_EQ(died, 1ull, "an account dying with a fid slot counted is counted");
+    TEST_EXPECT_EQ(top_died, 1ull, "and its parent keeps the slot");
+    TEST_EXPECT_EQ(top_back, 0ull, "until a refund of the parent's own");
+}
+
+// A caller that knows only version 1 gets the 168 bytes it knew and nothing past them. The
+// account holds a slot, so a fill that reached the triple would write a figure there.
+void test_account_query_v1_writes_no_byte_past_168(void) {
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "an account");
+    account_fid_charge(a);
+    struct account_query2 v1, v2;
+    fill_sentinel(&v1);
+    fill_sentinel(&v2);
+    account_query_fill(a, &v1.q);
+    account_query2_fill(a, &v2);
+    account_fid_refund(a);
+    account_unref(a);
+
+    unsigned v1_past = 0, v2_past = 0;
+    for (unsigned i = sizeof(struct account_query); i < sizeof(struct account_query2); i++) {
+        if (((const u8 *)&v1)[i] != 0xa5u) v1_past++;
+        if (((const u8 *)&v2)[i] != 0xa5u) v2_past++;
+    }
+    TEST_EXPECT_EQ(v1.q.h.version, ACCOUNT_VERSION, "a version-1 reply names version 1");
+    TEST_EXPECT_EQ(v1.q.h.size, 168u, "and its 168 bytes");
+    TEST_EXPECT_EQ(v1_past, 0u, "and writes no byte past them");
+    TEST_EXPECT_EQ(v2_past, 24u, "control: a version-2 fill writes every byte of the fid triple");
+    TEST_EXPECT_EQ(v2.fids.used, 1ull, "control: and the slot shows there");
+}
+
+static struct account_rec_hdr rec_hdr(u32 version, u32 size) {
+    struct account_rec_hdr h = { .version = version, .size = size, .flags = 0u, .pad = 0u,
+                                 .incarnation = 0u };
+    return h;
+}
+
+// Section 13's header rule with two query versions: each version has its own size, and only
+// the query has a second. The header check is the predicate below, which a test thread
+// reaches directly: its record is no user memory, so the call stops at the range check, and
+// what the call shows here is the size gate in front of it.
+void test_account_query_version_pairs_with_size(void) {
+    struct account_rec_hdr v1_168 = rec_hdr(ACCOUNT_VERSION, 168u);
+    struct account_rec_hdr v2_192 = rec_hdr(ACCOUNT_QUERY_VERSION2, 192u);
+    struct account_rec_hdr v2_168 = rec_hdr(ACCOUNT_QUERY_VERSION2, 168u);
+    struct account_rec_hdr v1_192 = rec_hdr(ACCOUNT_VERSION, 192u);
+    struct account_rec_hdr v1_32 = rec_hdr(ACCOUNT_VERSION, 32u);
+    struct account_rec_hdr v2_32 = rec_hdr(ACCOUNT_QUERY_VERSION2, 32u);
+    struct account_rec_hdr v0_176 = rec_hdr(0u, 176u);
+    struct account_rec_hdr v2_flagged = rec_hdr(ACCOUNT_QUERY_VERSION2, 192u);
+    v2_flagged.flags = 1u;
+
+    TEST_ASSERT(account_rec_hdr_ok(ACCOUNT_QUERY, 168u, &v1_168), "control: version 1 in 168 bytes is a query");
+    TEST_ASSERT(account_rec_hdr_ok(ACCOUNT_QUERY, 192u, &v2_192), "control: version 2 in 192 bytes is a query");
+    TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_QUERY, 168u, &v2_168), "version 2 in a 168-byte record is EINVAL");
+    TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_QUERY, 192u, &v1_192), "version 1 in a 192-byte record is EINVAL");
+    TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_QUERY, 192u, &v2_168), "a header's size must be the record's");
+    TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_QUERY, 192u, &v2_flagged), "version 2's flags are zero too");
+    TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_QUERY, 176u, &v0_176), "a size with no version is not matched by version 0");
+    TEST_ASSERT(account_rec_hdr_ok(ACCOUNT_CHILD, 32u, &v1_32), "control: a child's record is version 1");
+    TEST_ASSERT(!account_rec_hdr_ok(ACCOUNT_CHILD, 32u, &v2_32), "and only the query has a version 2");
+
+    struct account_query2 rec;
+    const u64 va = (u64)&rec;
+    const u64 self = (u64)(s64)ACCOUNT_SELF;
+    TEST_EXPECT_EQ(account_call(self, ACCOUNT_QUERY, va, sizeof(rec)), (s64)-T_E_FAULT,
+                   "control: a 192-byte query passes the size gate and stops at the range check");
+    TEST_EXPECT_EQ(account_call(self, ACCOUNT_QUERY, va, sizeof(rec) - 1u), (s64)-T_E_INVAL,
+                   "one byte short of version 2 is EINVAL at the size gate");
+    TEST_EXPECT_EQ(account_call(self, ACCOUNT_QUERY, va, sizeof(rec) + 1u), (s64)-T_E_INVAL,
+                   "and one byte past it");
+    TEST_EXPECT_EQ(account_call(self, ACCOUNT_QUERY, va, 176u), (s64)-T_E_INVAL,
+                   "a size between the two versions is EINVAL");
+    TEST_EXPECT_EQ(account_call(self, ACCOUNT_CHILD, va, sizeof(rec)), (s64)-T_E_INVAL,
+                   "a child's record has no 192-byte version");
+    TEST_EXPECT_EQ(account_call(self, ACCOUNT_SET_LIMITS, va, sizeof(rec)), (s64)-T_E_INVAL,
+                   "nor a limits record, and the size gate comes before the self refusal");
+}

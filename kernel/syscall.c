@@ -12643,12 +12643,17 @@ static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, bool self, u6
 
     struct account_rec_hdr h;
     if (uaccess_copy_in(&h, rec_va, sizeof(h)) != 0)   return -(s64)T_E_FAULT;
-    if (h.version != ACCOUNT_VERSION || h.size != rec_size || h.flags != 0u || h.pad != 0u)
-        return -(s64)T_E_INVAL;
+    if (!account_rec_hdr_ok(op, rec_size, &h))         return -(s64)T_E_INVAL;
     if (h.incarnation == 0u && !self)                  return -(s64)T_E_INVAL;
     if (h.incarnation != 0u && h.incarnation != a->incarnation)
         return -(s64)T_E_STALE;
 
+    if (op == ACCOUNT_QUERY && rec_size == sizeof(struct account_query2)) {
+        struct account_query2 q;
+        account_query2_fill(a, &q);
+        if (uaccess_copy_out(rec_va, &q, sizeof(q)) != 0) return -(s64)T_E_FAULT;
+        return 0;
+    }
     if (op == ACCOUNT_QUERY) {
         struct account_query q;
         account_query_fill(a, &q);
@@ -12697,10 +12702,7 @@ static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size)
     struct Proc *p = t->proc;
     if (op < ACCOUNT_QUERY || op > ALLOCATE_FUNDED)    return -(s64)T_E_INVAL;
     if (op > ACCOUNT_SET_LIMITS)                       return -(s64)T_E_OPNOTSUPP;
-    const u64 want = op == ACCOUNT_QUERY ? sizeof(struct account_query)
-                   : op == ACCOUNT_CHILD ? sizeof(struct account_child_rec)
-                                         : sizeof(struct account_limits_rec);
-    if (rec_size != want)                              return -(s64)T_E_INVAL;
+    if (account_record_version(op, rec_size) == 0u)    return -(s64)T_E_INVAL;
 
     // A Proc's own account never changes while it runs, so its reference is held for this
     // call. The handle is the authority on any other, and no Proc holds its own: nobody

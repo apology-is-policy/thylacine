@@ -13,6 +13,9 @@ code:
   - kernel/include/thylacine/9p_client.h
   - tools/test-9p-client-progress.py
   - tools/host-tests/9p-client-progress.c
+  - kernel/fid_payer.c
+  - kernel/include/thylacine/fid_payer.h
+  - kernel/test/test_fid_payer.c
   - kernel/test/test_9p_client.c
   - kernel/test/private_client_fixture.h
   - usr/pouch-hello/pouch-hello-fdfull.c
@@ -26,6 +29,29 @@ design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
 updated: 2026-12-15
 ---
+## The share (FT-3a2, 2026-12-15; ARCH 21.12 part 5; votes M76, M77, M96)
+
+`struct FidPayer` (`kernel/fid_payer.{c,h}`) is a Proc's record for fid slots: `refs`, the
+share's `count`, the Proc's incarnation (`stripes`) and a reference on its memory account.
+`proc_fid_payer(p)` makes it at the Proc's first walk (a CAS install on `Proc.fid_payer`,
+whose reference `proc_free` drops); each charged slot holds another, so a fid that outlives
+its binder is uncharged from the record it was charged to, and the share lapses with the
+Proc. A walk naming a new fid gets the caller's record before taking `c->lock`
+(`client_caller_payer`: none with no Proc, `-P9_E_NOMEM` when it cannot be made), refuses
+`-P9_E_MFILE` (24, `T_E_MFILE`) at once if `fid_payer_at_share` -- before the table is read
+-- then after the slot wait charges (`fid_payer_charge(fp, !exempt)`: a CAS that refuses at
+`PROC_FID_SHARE` = 1024 and re-decides, plus the account's fid count always, an exempt
+walk's too, vote M96) and settles (`client_charge_settle_locked`: the slot takes the charge,
+or a failed build undoes it). Sites: `p9_client_walk`, `p9_client_walkgetattr`'s bind form,
+and the Loom build ([[sub-kernel-loom]]). An exempt walk is never counted against a share.
+`client_mark_dead_locked` drops the session's charges. An async build's `-P9_E_MFILE`
+completes the op as the other shortages do. Witnesses: `fid_payer.made_once_per_proc`,
+`fid_payer.share_refuses_at_the_share` (`kernel/test/test_fid_payer.c`),
+`9p_client.fid_share_walk_past_share_is_emfile` (with the table also at the walker's limit:
+EMFILE, not ENFILE; a partial walk and a close's build give the charge back; the destroy
+drops the rest) and `9p_client.fid_share_ends_with_the_session` (an exempt slot outside the
+share; the death drops the charges).
+
 ## The walk takes its number; the class (FT-3a1, 2026-12-15; ARCH 21.12 parts 3, 4, 6)
 
 `p9_client_walk(c, src, &new_fid, ..)` and `p9_client_walkgetattr(c, src, &new_fid or
