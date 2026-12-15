@@ -23,6 +23,35 @@ needed the operator.
 
 ---
 
+## 2026-12-15 (corona, 18:35Z-20:48Z): round 27's report, reproduced; six fixes written, none built yet
+
+Before the report: my own column probe of S29-114 (scratchpad r27self/colfid.py: text legs + F unmuted, an F
+refusal on a red row is a column no text report covers) showed my S29-114 entry named the wrong mechanism. A trace
+of fin38 puts QC13's outer `volatile u32 **p` in dl with dims None: a pointer to a pointer to volatile, which the text
+legs are documented to miss (fin38.py:301-302). On kx45c only QC1, QC2 and QC7 (the `**p` rows) leave a column
+uncovered. Appended to OPEN-BUGS 18:42:53Z and sent to the reviewer; its report agrees independently (DQ3 only).
+
+The round 27 reviewer (Opus 5.5 xhigh, MODEL start = end, W/mfl-audit-r27.txt verbatim): DIRTY, 0/0/0/12. Opened by
+the close: F1 (26g: a `?` left open in an initializer moves the comma into a conditional), F2 (26r: configs() mixed
+two groups on one condition), F3 (26o: a bare macro argument's `- g` made a sum of a difference), F4 (26o:
+sum_only() exponential, 152 s here against clang's 0.4 s). Process: F5 (twins36 left two prefix_op() readers
+unpinned), F6 (disc24 still reads a confirmation's timeout as a kill), F7 (the "equivalent" survivor r39:d4 is
+killed by valid C, KD4). Older: F8-F11 (a definition read in force inside a body, under #ifdef, in an unincluded
+header, at stmt_end(every); a compound literal's `}`). Enqueued S29-115..126 at 20:23:30Z before triage, plus
+S29-127 (the report's CF0 context: a typedef only under #ifdef is a type for every reader).
+
+Reproduced: 77 shapes flattened into s33/k35/kx48r.py; cls on fin38 (cls54.out) confirms each class; the reviewer's
+mutant checkers confirm PX1/PX2 kill m7, PA1 kills m13, KD4 kills r39:d4; QF6 counts 2 where fin37 counts 1.
+
+Fixes written as r19-live/wit35/patch27a..f, gen37 (221 rows), twins37; each tested on its own rows by text runs.
+The decisive check so far: x27e (fin38 + 27a-e) passed every existing self-test case; its only failures were seven
+refresh-order complaints about my own new globals (INCLUDES filled by setdefault, `_UNDEFS` read before its clear),
+fixed in x27e3 by the `.clear(); .update()` pattern the meta-check knows. 27f (typedef names by configuration for
+`&`) is refresh-order clean but its self-test has not run. QF6's double count (26c) is listed as a false red, not
+fixed: counting the maximum of a doubtful declaration's two readings needs the template counter restructured.
+
+Nothing committed to the gate branch yet; build49, doc39, disc25, the kill arms and chain44 are next.
+
 ## 2026-12-15 (corona, 17:58Z-18:32Z): round 26 closed at 8f9a59d30; round 27's reviewer running
 
 chain43 on f39k8 ended at 17:58:44Z: self-test 2508, vg52 156 rows 0 bad, tree8_r41 0 errors [271, 73, 30],
