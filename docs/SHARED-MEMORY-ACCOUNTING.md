@@ -716,11 +716,17 @@ uncharged at the Tclunk's build, a walk the server refused, a take-back, or a ha
 fid to the kernel. The slot's record holds a reference on the account, so a fid that outlives
 its binder -- a fork chain's -- stays counted against it, and an orphan account stays charged
 until its last slot goes (section 4's rule). A parent's figure is its subtree's sum, as `used`
-is.
+is. An exempt Proc's slots are counted too, though no share counts them (vote M96, 2026-12-15):
+the account watches every payer, and an exempt one is counted and never refused, as in section
+14.
 
 Like every class before MM-2 it decides nothing (vote M88, 2026-12-14). `ACCOUNT_QUERY` shows it
-in a new record version, which the header's version and size fields allow (section 13); a
-caller of the first version reads the record it knew. Its ceiling refuses from FT-3b, with
+in version 2 of its record (vote M97, 2026-12-15), which the header's version and size fields
+allow (section 13): version 1's 168 bytes followed by one `struct account_class` for the slots,
+192 bytes in all. Its `used` is the slots of the account and its descendants, `reserved` is 0,
+and `limit` is `ACCOUNT_LIMIT_NONE` until FT-3b. A caller of version 1 gets the 168-byte record
+it knew. The kernel's header, libt's and libthyla-rs's carry both versions, and
+`tools/test-account-abi.py` freezes both. Its ceiling refuses from FT-3b, with
 MM-2's first refusal, which must first seal the other holders of an account handle (section
 14); its default and its errno are decided then. Until then the figure shows which session
 holds a shared table's slots, and I-32 records the two residues the ceiling will close.
