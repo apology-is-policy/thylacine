@@ -1408,6 +1408,75 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 07:58Z onward: (ef) landed (`3b4c4026`); (eg) -- a list of "the checks that stand behind another" that nobody had enumerated
+
+**(ef) landed** as Stratum main `3b4c4026`, a squash of `3d528edb` and
+its round-1 fixes `ed6c10dd` onto `a6c7bd2d` by `iw/land.sh`, the
+landing script made generic (commit-tree, a fast-forward push, no
+force; `ls-remote` verified; Codeberg behind). ci/ef-2 (run
+49489622021) was green except the three TSan jobs. Those failed only
+`test_btree_engine` and `test_compound_ops_concurrent`, and every race's
+first frame was a T1.1 site. macOS clang/off was never taken by a
+runner ("not acquired ... after multiple attempts"), so it ran here.
+My first stand-in used `ctest -j6` and `test_send_recv` timed out at
+180 s, cut inside `send_walk_keeps_its_tree_through_commits_that_reuse_nodes`.
+I did not call that load. Alone on the same build the binary passes
+82/82 in 21.8 s, that one test is 10.5 s of it, and a neighbour ran 7x
+slower at -j6 (455.8 ms against 64.7 ms): the flush serialization (ea)
+measured on 12-14, with one test setting the margin. Appended to (ea).
+At CI's options and -j3 the suite passed 100/100 in 466 s; that is the
+evidence in the land message.
+
+**(eg)** (`eg-work`, branch `eg`, now `0029a4a0` on `3b4c4026`). The
+test runner's removal (`tests/tharness.c` `rm_at`) deletes only this
+user's entries on the root's device, and walks only a directory it
+opened without following a link and that is still the one it looked
+at. No test could make another user's file, another device or a swap
+between the look and the open, so deleting any of those checks passed
+every test. I added two hooks of the runner's own, in the style of the
+existing `stm_test_dir_lock_hook` -- one at the look, one before the
+open -- and two tests (`e65ea02a`). Seven mutants behaved as I said: the
+owner, device and inode checks each red; `O_NOFOLLOW` alone and the
+sweep's own owner check green, "standing behind a later check"; the two
+together red. I wrote that into `tests/INDEX.md` as "two checks stand
+behind a later one".
+
+**What round 1 found** (holotype-reviewer, Opus 5.5 xhigh, same family;
+0/0/0/5). That sentence was a negative claim over a set I had never
+listed. Enumerated, the set has more members:
+- `O_DIRECTORY` had no witness. In a leftover's clearing, which opens
+  before it looks, nothing stands behind it: a FIFO at a test's name
+  would hang the run.
+- `O_NOFOLLOW` stands alone in the clearing, where a link to a
+  directory makes the test fail with "File exists". On Linux it also
+  keeps the fallback `fchmodat`, which follows links, off a link:
+  glibc answers EOPNOTSUPP for a link's own mode, and the fallback then
+  follows it. My mutant runs were macOS only, which is why "covered"
+  had looked true.
+- The sweep's owner check was green when deleted because no test
+  reached it (the sweep's own look was not hooked), not because
+  anything covered it.
+- The device fake changed one side of the comparison, so a mutant
+  comparing an entry's device with itself passed. This is the
+  symmetric-fault lesson (M-PIN) again.
+- The identity each removal is handed (the sweep's `&st` and
+  `&opened`, the clearing's two `&st`) had no witness, and my rewrite
+  had taken them off the "stands on argument" list.
+
+**The fix** (`4e387a32`, now `0029a4a0`). Every look a removal takes is
+now `rm_look()`, which runs the hook, so a fake is seen the same at
+every look. New legs cover the gaps above: a FIFO and a link to a
+directory at a test's name, a FIFO swapped in mid-walk, a link to a
+0000 directory swapped in at depth 1, foreign-owner and foreign-device
+files at the sweep's top, and entries replaced or removed between each
+caller's judgement and the removal's own look. Fifteen mutants, each
+red in its named test, on macOS and on Linux. The Linux run was on
+kora, while kora's TLC stage held 20 of its 24 threads: nice 19, -j2.
+There the `O_NOFOLLOW` mutant also fails the depth-1 leg, the 0000
+directory having become 0700. `INDEX.md` now states the property
+mutant by mutant and keeps the four honestly argument-only items
+listed. Round 2 is reviewing the fixes.
+
 ### 2026-12-15 07:09Z onward: (ef) built and reviewed; ci/dt-1 green but T1.1; the heavy cfgs on GitHub
 
 **ci/dt-1** (WIP 10, run 49485374869): every job green but the three
