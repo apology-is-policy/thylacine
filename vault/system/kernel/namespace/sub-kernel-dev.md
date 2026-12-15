@@ -12,8 +12,15 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-11-19
+updated: 2026-12-15
 ---
+## The handover slot (FT-3a3, 2026-12-15)
+
+`handover(c)`, NULL-permitted: the kernel keeps `c` past every holder's use (the image cache's
+install), so whatever `c` holds stops counting against whoever opened it (ARCH 21.12 part 7).
+dev9p's hands the fid over ([[sub-kernel-ninep-dev9p]]); every other Dev leaves it NULL. It may
+take a leaf lock and never sleeps.
+
 ## The lock slots (B-3h2, 2026-10-29)
 
 Five slots serve [[sub-kernel-filelock]] (ARCH 9.6.11):
@@ -130,8 +137,8 @@ The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
-the five lock slots, `wstat_bind`, `fd_close`, `lock_held` and
-`content_versioned` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+the five lock slots, `wstat_bind`, `fd_close`, `lock_held`,
+`content_versioned` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL

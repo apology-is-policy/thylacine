@@ -426,6 +426,11 @@ struct Dev {
     // false to true, never back.
     bool           (*content_versioned)(struct Spoor *c);
 
+    // handover(c) -- the kernel keeps c past every holder's use (the image
+    // cache's entry): whatever c holds stops counting against whoever opened
+    // it (ARCH 21.12 part 7). NULL-permitted. May take a leaf lock; never sleeps.
+    void           (*handover)(struct Spoor *c);
+
     // File locks (B-3h; ARCH 9.6.11). The lock state lives in the file's
     // server; these slots only forward to it. The first four are NULL-permitted
     // together: a Dev with no .lock answers SYS_FILE_LOCK -T_E_NOLCK. Each

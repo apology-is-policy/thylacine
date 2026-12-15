@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-11-19
+updated: 2026-12-15
 ---
 ## Purpose
 
@@ -269,6 +269,16 @@ file-backed `mmap` arm in the syscall layer both call `image_lookup_or_create`.
 identity only. The cross-binary content scan that would be KSM is declined as an
 ASLR-defeating side channel — a decision, not a gap, and the header is careful
 to say so.
+
+## The cache holds 9P sessions' fids (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
+
+An install calls the Spoor's `Dev.handover` after dropping `g_image_lock` (the caller's reference
+keeps the entry from eviction meanwhile): for dev9p the file's fid becomes the kernel's and stops
+counting against the Proc that opened it. A hit hands nothing over. `image_cache_reclaim_dev(dc,
+devno)` evicts every idle entry of one device, a few at a time (victims detached under the lock and
+freed outside it, as the install's eviction does); a 9P walk at its limit uses it to give back the
+fids of its session's idle images. Witnesses: `image.handover_at_install_only`,
+`image.reclaim_dev_takes_only_its_idle`.
 
 ## The cache is the pool's reserve under pressure (2026-09-23; B-1a' audit F8)
 

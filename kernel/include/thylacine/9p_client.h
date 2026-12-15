@@ -82,6 +82,7 @@ struct p9_dirfid_cache {
     u64 dedup_clunks;   // donate found the qid already parked -> incoming clunked
     u64 evict_clunks;   // donate evicted a victim -> victim clunked
     u64 drops;          // reuse-hazard drops (create/rmdir/rename-replace)
+    u64 reclaims;       // parked fids clunked for a walk at its limit (ARCH 21.12 part 7)
 };
 #include <thylacine/poll.h>
 #include <thylacine/rendez.h>
@@ -187,6 +188,13 @@ struct p9_rpc {
 // `exempt`: whether the walk that bound it was for an exempt Proc, the class
 // its Tclunk's reservation carries (ARCH 21.12 part 6).
 typedef int (*p9_orphan_sink_fn)(void *arg, u32 fid, bool exempt);
+
+// Gives back the kernel's fids on this client's session (ARCH 21.12 part 7): its
+// parked directory fids, then the idle images whose file is on it, each one's
+// Tclunk sent for a Proc that is (`exempt`) or is not exempt -- the walk's class.
+// Called with c->lock NOT held, by a walk about to wait or be refused; it may
+// sleep. Returns how many fids it gave back.
+typedef int (*p9_reclaim_fn)(void *arg, bool exempt);
 
 // A fan-in waiter's hook on one client (LOOM.md 8.6): on the role-waiter list
 // while another thread holds the role, else on the transport's readiness list,
@@ -316,6 +324,13 @@ struct p9_client {
     void                *orphan_sink_arg;
     u64                  orphan_handed;
     u64                  orphan_kept;
+    // ARCH 21.12 part 7: the attach path's reclaim, set with the orphan sink;
+    // NULL on a session nothing parks on. reclaim_passes counts the passes that
+    // gave a fid back: at the reserve boundary a walk needs one while it waits,
+    // its own or another walk's (part 6). Under c->lock.
+    p9_reclaim_fn        reclaim;
+    void                *reclaim_arg;
+    u64                  reclaim_passes;
     // #349 send flow control. A send whose c2s ring is transiently FULL (under
     // #841 pipelining + concurrent large frames) is back-pressure, NOT a death:
     // the sender waits, then retries from its spill (client_send_flow). What
@@ -447,6 +462,9 @@ struct p9_client {
     // op -- evict/dedup clunks run outside it). Fids die with the session, so
     // destroy needs no wire teardown.
     struct p9_dirfid_cache dirfid;
+    // The devno dev9p gave this session's Spoors (dev9p_attach_client, before
+    // the root publishes): the reclaim's key for the image cache's entries.
+    u64                  spoor_devno;
     struct p9_wb_losses  wb_loss;
     // Diagnostics.
     u32                  total_ops;
@@ -633,6 +651,26 @@ int  p9_client_clunk_nowait(struct p9_client *c, u32 fid);
 // before the client is published.
 void p9_client_set_orphan_sink(struct p9_client *c, p9_orphan_sink_fn fn,
                                void *arg);
+// Install the reclaim (ARCH 21.12 part 7), as the orphan sink is installed.
+void p9_client_set_reclaim(struct p9_client *c, p9_reclaim_fn fn, void *arg);
+
+// The kernel's hand-overs of a bound fid (ARCH 21.12 parts 5 and 7): each drops
+// the slot's charge. park: the 9P Dev keeps a directory fid for reuse. keep: the
+// image cache keeps the file. queue: the closer will send its Tclunk, for a Proc
+// that is (`exempt`) or is not exempt; a walk at its limit waits for that push.
+// 0, or -1 for a fid not bound, the root, or one already parked or queued.
+int  p9_client_fid_park(struct p9_client *c, u32 fid);
+int  p9_client_fid_keep(struct p9_client *c, u32 fid);
+int  p9_client_fid_queue(struct p9_client *c, u32 fid, bool exempt);
+// The closer could not send a queued fid's Tclunk: a walk waiting for it looks
+// again. A fid not queued is left alone.
+void p9_client_fid_unqueue(struct p9_client *c, u32 fid);
+// A parked fid re-issued to the calling thread's Proc: no longer parked, and
+// charged as its walk's would be. -P9_E_MFILE at the Proc's share, -P9_E_NOMEM
+// when its record cannot be made, -P9_E_IO on a dead session, -P9_E_INVAL for a
+// fid not parked; on any of them the fid is no longer parked and nobody's, for
+// the caller to clunk.
+int  p9_client_fid_adopt(struct p9_client *c, u32 fid);
 
 // =============================================================================
 // IO operations.

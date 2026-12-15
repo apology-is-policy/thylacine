@@ -29,6 +29,24 @@ design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
 updated: 2026-12-15
 ---
+## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
+
+`client_await_slot_locked` gives the kernel's fids back before it waits or refuses: with no free
+slot it calls the client's `reclaim` hook (`p9_client_set_reclaim`, installed with the orphan sink
+by `p9_attached_root_spoor`) with `c->lock` dropped, in the walk's class, then decides again. A pass
+that gave a fid back bumps `c->reclaim_passes`. At the reserve boundary one pass while the walk
+waits is enough, its own or another walk's (`reclaim_passes` moved since the walk began), so no walk
+is kept from its refusal by racing others for the same fids; elsewhere it passes again after each
+wait or a new park (`park_events`), never twice in a row for nothing. The hand-over entry points
+take `c->lock`: `p9_client_fid_park`, `_keep`, `_queue(fid, exempt)`, `_unqueue` (with a progress
+signal, so a walk parked on the closer looks again) and `_adopt` (a parked fid re-issued to the
+calling Proc: unparked and charged as its walk's would be; `-P9_E_MFILE` at its share, and the Dev
+then clunks it). An orphan the sink takes is queued in its walk's class. An image's idleness is not
+under `c->lock`: one that goes idle between a pass and the refusal is given back to the next walk.
+Witnesses: `9p_client.full_fid_reclaim_rescues_walk` (one pass at the boundary rescues the walk; the
+control, with no reclaim, is refused at once), `9p_client.dev9p_reclaim_clunks_parked`,
+`9p_client.fid_park_adopt_recharges`.
+
 ## The share (FT-3a2, 2026-12-15; ARCH 21.12 part 5; votes M76, M77, M96)
 
 `struct FidPayer` (`kernel/fid_payer.{c,h}`) is a Proc's record for fid slots: `refs`, the

@@ -219,6 +219,14 @@ struct p9_attached *p9_attached_create(
 
 static int attached_orphan_sink(void *arg, u32 fid, bool exempt);
 
+// ARCH 21.12 part 7. Called by a walk on this session with c->lock dropped; its
+// Spoor's priv holds a reference on `a`.
+static int attached_reclaim(void *arg, bool exempt) {
+    struct p9_attached *a = (struct p9_attached *)arg;
+    if (!a || a->magic != P9_ATTACHED_MAGIC) return 0;
+    return dev9p_reclaim(a->client, a, exempt);
+}
+
 struct Spoor *p9_attached_root_spoor(struct p9_attached *a) {
     if (!a) return NULL;
     if (a->magic != P9_ATTACHED_MAGIC) return NULL;
@@ -226,6 +234,7 @@ struct Spoor *p9_attached_root_spoor(struct p9_attached *a) {
     // Before the root publishes, so no walk runs on this client without a
     // place for its orphan fids (FID-LIFECYCLE section 9). Idempotent.
     p9_client_set_orphan_sink(a->client, attached_orphan_sink, a);
+    p9_client_set_reclaim(a->client, attached_reclaim, a);
     return dev9p_attach_client(a->client, a->root_fid);
 }
 
@@ -616,6 +625,9 @@ int p9_attached_defer_close(struct p9_attached *a, u32 fid,
     e->fid    = fid;
     e->job    = job;
     e->exempt = p9_client_caller_exempt();
+    // The kernel takes the clunk over (ARCH 21.12 part 7): the binder is
+    // uncharged, and a walk at its limit waits for the closer's push.
+    if (fid != P9_NOFID) (void)p9_client_fid_queue(a->client, fid, e->exempt);
     p9_attached_ref(a);          // the entry's; the caller's own keeps it above 0
     spin_lock(&g_closer_lock);
     closer_enqueue_locked(a, e);
@@ -801,6 +813,9 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
         int  rc   = clunk ? closer_send(self, a, e->fid, e->exempt) : 0;
         bool live = rc != 0 && p9_client_fid_held(a->client, e->fid);
         if (live) p9_clunk_refused(e->fid, rc);
+        // A sent Tclunk ended the fid's queuing at its build; one never sent
+        // leaves nothing for a walk to wait for.
+        if (clunk && rc != 0) p9_client_fid_unqueue(a->client, e->fid);
 
         spin_lock(&g_closer_lock);
         if (clunk) {

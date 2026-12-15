@@ -21,6 +21,7 @@
 #include <thylacine/path.h>
 #include <thylacine/spoor.h>
 #include <thylacine/extinction.h>
+#include <thylacine/image.h>   // image_cache_reclaim_dev: the reclaim's images
 #include <thylacine/syscall.h>
 #include <thylacine/visibility.h>
 #include <thylacine/weft.h>
@@ -134,6 +135,12 @@ static bool dev9p_content_versioned(struct Spoor *c) {
     struct dev9p_priv *p = priv_of(c);
     return p && p->client && !p->wb_eligible &&
            __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
+}
+
+// The image cache keeps the file (ARCH 21.12 part 7): its fid is the kernel's.
+static void dev9p_handover(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    if (p && p->client && p->fid_owned) (void)p9_client_fid_keep(p->client, p->fid);
 }
 
 void dev9p_stamp_origin(struct Spoor *root, const struct Spoor *transport) {
@@ -320,6 +327,26 @@ static s64 dirfid_drop(struct p9_client *cl, u64 qid_path) {
     }
     spin_unlock(&dc->lock);
     return fid;
+}
+
+// Reclaim (ARCH 21.12 part 7): every parked fid leaves the table; each Tclunk
+// goes out in the walk's class, a dying caller's to the closer.
+int dev9p_reclaim(struct p9_client *cl, struct p9_attached *owner, bool exempt) {
+    if (!cl) return 0;
+    struct p9_dirfid_cache *dc = &cl->dirfid;
+    u32 fids[P9_DIRFID_ENTRIES];
+    u32 n = 0;
+    spin_lock(&dc->lock);
+    for (u32 i = 0; i < P9_DIRFID_ENTRIES; i++) {
+        if (!dc->e[i].valid) continue;
+        dc->e[i].valid = false;
+        fids[n++] = dc->e[i].fid;
+    }
+    dc->reclaims += n;
+    spin_unlock(&dc->lock);
+    for (u32 i = 0; i < n; i++)
+        dev9p_clunk_settle(cl, owner, fids[i], p9_client_clunk_async_for(cl, fids[i], exempt));
+    return (int)n + image_cache_reclaim_dev(dev9p.dc, cl->spoor_devno);
 }
 
 // =============================================================================
@@ -1407,6 +1434,7 @@ struct Spoor *dev9p_attach_client(struct p9_client *client, u32 root_fid) {
     // called EXACTLY ONCE per session (SYS_ATTACH_9P / SYS_ATTACH_9P_SRV ->
     // p9_attached_root_spoor, both single-mint), so one devno == one session.
     c->devno = spoor_next_devno();
+    client->spoor_devno = c->devno;
     // Root is always a directory; the qid path/vers come from the
     // server but at v1.0 we don't carry them at the Spoor layer (the
     // qid is meaningful per-walk via the Dev vtable). The cached qid
@@ -1923,6 +1951,13 @@ static struct Walkqid *walk_attrs_pass(struct Spoor *c, struct Spoor *nc,
                 s64 cfid = dirfid_take(cl, sts[nname - 1].qid_path, &stale);
                 if (stale >= 0)
                     dev9p_close_clunk(cl, src_priv->attached_owner, (u32)stale);
+                // The re-issued fid is this walk's, charged as its walk would
+                // be (ARCH 21.12 part 5); at the share it is clunked and the
+                // RPC below answers EMFILE.
+                if (cfid >= 0 && p9_client_fid_adopt(cl, (u32)cfid) != 0) {
+                    dev9p_clunk_fid(cl, src_priv->attached_owner, (u32)cfid);
+                    cfid = -1;
+                }
                 if (cfid >= 0) {
                     struct Walkqid *sw = walkqid_alloc(nname);
                     if (sw) {
@@ -3038,6 +3073,8 @@ static int dev9p_close(struct Spoor *c) {
             u64 epoch = larder_epoch(&p->client->larder);
             if (!larder_qid_staled_since(&p->client->larder, p->fid_gen,
                                          c->qid.path)) {
+                // Parked first, so a take after the put finds it so (part 7).
+                (void)p9_client_fid_park(p->client, p->fid);
                 s64 vic = dirfid_put(p->client, c->qid.path, p->fid, epoch);
                 parked = true;
                 if (vic >= 0)
@@ -4410,6 +4447,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .lock_held      = dev9p_lock_held,
     .remote   = dev9p_spoor_remote,   // DISTRO 4.6: served-link containment
     .content_versioned = dev9p_content_versioned,
+    .handover = dev9p_handover,
 
     .remove   = dev9p_remove,
     .wstat    = dev9p_wstat,

@@ -8624,3 +8624,160 @@ void test_9p_client_loom_two_sessions_exdev(void) {
     p9_client_destroy(fx_client());
     p9_loopback_destroy(&g_loopback);
 }
+
+// =============================================================================
+// ARCH 21.12 part 7: the kernel's fids are given back before a refusal.
+// =============================================================================
+
+// A test reclaim: the fids it was told were parked, each Tclunk in the walk's class.
+#define RC_PARKED 4u
+static u32 g_rc_calls;
+static u32 g_rc_parked[RC_PARKED];
+static int test_reclaim_parked(void *arg, bool exempt) {
+    struct p9_client *c = (struct p9_client *)arg;
+    g_rc_calls++;
+    int n = 0;
+    for (u32 i = 0; i < RC_PARKED; i++) {
+        if (g_rc_parked[i] == P9_NOFID) continue;
+        if (p9_client_clunk_async_for(c, g_rc_parked[i], exempt) == 0) n++;
+        g_rc_parked[i] = P9_NOFID;
+    }
+    return n;
+}
+
+// With K of the filled fids parked and nothing owed, a user's walk at the reserve
+// boundary runs one reclaim, reads the Rclunks of the Tclunks it sent in its own
+// class, and gets a slot. The control, one variable away: with no reclaim
+// installed the same table refuses it at once.
+void test_9p_client_full_fid_reclaim_rescues_walk(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill(FULL_FID_USER) : 0;
+    struct p9_session *s = &fx_client()->session;
+    u32 parked = 0;
+    for (u32 i = 0; i < RC_PARKED; i++) {
+        g_rc_parked[i] = P9_NOFID;
+        if (walked == FULL_FID_USER - 1 && p9_client_fid_park(fx_client(), g_ff_fid[i]) == 0) {
+            g_rc_parked[i] = g_ff_fid[i];
+            parked++;
+        }
+    }
+    enum p9_slot_room room = parked == RC_PARKED ? p9_session_slot_room(s, false) : P9_SLOT_FREE;
+    bool started0 = false, quiet0 = true;
+    bool returned0 = room == P9_SLOT_FULL && fw_bounded(full_fid_walker, &started0, &quiet0);
+    int rc0 = returned0 ? g_fw_rc : 0x7fffffff;
+    g_rc_calls = 0;
+    if (quiet0 && up == 0) p9_client_set_reclaim(fx_client(), test_reclaim_parked, fx_client());
+    bool started = false, quiet = true;
+    bool returned = rc0 == -P9_E_NFILE && fw_bounded(full_fid_walker, &started, &quiet);
+    int wrc = returned ? g_fw_rc : 0x7fffffff;
+    bool bound = wrc == 0 && g_fw_fid != P9_NOFID && p9_session_fid_bound(s, g_fw_fid);
+    u64 left = (u64)p9_session_n_parked_fids(s);
+    u64 passes = up == 0 ? fx_client()->reclaim_passes : 0;
+    bool live = up == 0 && !fx_client()->dead;
+    if (quiet0 && quiet) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)walked, (u64)(FULL_FID_USER - 1), "the table filled to the reserve boundary");
+    TEST_EXPECT_EQ((u64)parked, (u64)RC_PARKED, "K fids parked");
+    TEST_EXPECT_EQ((u64)room, (u64)P9_SLOT_FULL, "control: parked fids are bound, nothing owed");
+    TEST_ASSERT(started0 && returned0, "the control walk returns");
+    TEST_EXPECT_EQ((u64)(s64)rc0, (u64)(s64)-P9_E_NFILE,
+        "control: with no reclaim the walk is refused at once");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(returned, "the walk returns");
+    TEST_EXPECT_EQ((u64)(s64)wrc, 0ull,
+        "the walk gives the parked fids back, reads their Rclunks and gets a slot");
+    TEST_ASSERT(bound, "the slot it took is bound");
+    TEST_EXPECT_EQ((u64)g_rc_calls, 1ull, "one reclaim pass at the boundary");
+    TEST_EXPECT_EQ(passes, 1ull, "the pass is counted for other walks");
+    TEST_EXPECT_EQ(left, 0ull, "nothing left parked");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// dev9p's reclaim takes every parked directory fid out of the table and sends its
+// Tclunk in the walk's class; a fid that was never parked stays bound.
+void test_9p_client_dev9p_reclaim_clunks_parked(void) {
+    int up = full_fid_up();
+    struct p9_client *c = fx_client();
+    struct p9_session *s = &c->session;
+    const u8 nm[] = {'d'};
+    struct p9_qid q;
+    u32 f[3] = { P9_NOFID, P9_NOFID, P9_NOFID };
+    u32 got = 0;
+    for (u32 i = 0; up == 0 && i < 3; i++)
+        if (p9_client_walk_one(c, 0, &f[i], nm, sizeof(nm), &q) == 0) got++;
+    // Parked as dev9p_close parks: marked first, then in the table.
+    u32 marked = 0;
+    for (u32 i = 0; got == 3 && i < 2; i++) {
+        if (p9_client_fid_park(c, f[i]) == 0) marked++;
+        spin_lock(&c->dirfid.lock);
+        c->dirfid.e[i].qid_path = 0xD100u + i;
+        c->dirfid.e[i].epoch    = 0;
+        c->dirfid.e[i].fid      = f[i];
+        c->dirfid.e[i].valid    = true;
+        spin_unlock(&c->dirfid.lock);
+    }
+    if (up == 0) c->spoor_devno = ~0ull;   // a devno no Spoor carries: no image is this session's
+    u64 bound0 = (u64)p9_session_n_bound_fids(s);
+    u64 parked0 = (u64)p9_session_n_parked_fids(s);
+    u64 users0 = (u64)p9_session_n_reserved_nonexempt(s);
+    int n = marked == 2 ? dev9p_reclaim(c, NULL, /*exempt=*/false) : -1;
+    u64 bound1 = (u64)p9_session_n_bound_fids(s);
+    u64 parked1 = (u64)p9_session_n_parked_fids(s);
+    u64 users1 = (u64)p9_session_n_reserved_nonexempt(s);
+    u32 valid = 0;
+    for (u32 i = 0; i < P9_DIRFID_ENTRIES; i++) if (c->dirfid.e[i].valid) valid++;
+    u64 reclaims = c->dirfid.reclaims;
+    bool kept = got == 3 && p9_session_fid_bound(s, f[2]);
+    bool live = up == 0 && !c->dead;
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)got, 3ull, "three fids walked");
+    TEST_EXPECT_EQ((u64)marked, 2ull, "two parked");
+    TEST_EXPECT_EQ(parked0, 2ull, "control: two marked parked");
+    TEST_EXPECT_EQ((u64)(s64)n, 2ull, "the reclaim gives back both");
+    TEST_EXPECT_EQ(parked1, 0ull, "none parked after it");
+    TEST_EXPECT_EQ(bound0 - bound1, 2ull, "both Tclunks built");
+    TEST_EXPECT_EQ(users1 - users0, 2ull, "each in the class of the walk that reclaims");
+    TEST_EXPECT_EQ((u64)valid, 0ull, "the table is empty");
+    TEST_EXPECT_EQ(reclaims, 2ull, "counted as reclaims");
+    TEST_ASSERT(kept, "the fid never parked stays bound");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// A parked fid is the kernel's: its walk's charge is dropped at the park and
+// taken again, by the Proc the Dev re-issues it to, at the adopt (parts 5, 7).
+void test_9p_client_fid_park_adopt_recharges(void) {
+    int up = full_fid_up();
+    struct p9_client *c = fx_client();
+    struct p9_session *s = &c->session;
+    struct Thread *t = current_thread();
+    struct FidPayer *own = t && t->proc ? proc_fid_payer(t->proc) : NULL;
+    const u8 nm[] = {'p'};
+    struct p9_qid q;
+    u32 f = P9_NOFID;
+    int wrc = up == 0 ? p9_client_walk_one(c, 0, &f, nm, sizeof(nm), &q) : -1;
+    bool share = false;
+    void *p0 = wrc == 0 ? p9_session_fid_payer_for_test(s, f, &share) : NULL;
+    int pk  = wrc == 0 ? p9_client_fid_park(c, f) : 0x7fff;
+    void *p1 = wrc == 0 ? p9_session_fid_payer_for_test(s, f, &share) : (void *)1;
+    int pk2 = wrc == 0 ? p9_client_fid_park(c, f) : 0x7fff;
+    int ad  = wrc == 0 ? p9_client_fid_adopt(c, f) : 0x7fff;
+    void *p2 = wrc == 0 ? p9_session_fid_payer_for_test(s, f, &share) : NULL;
+    u64 parked = (u64)p9_session_n_parked_fids(s);
+    int ad2 = wrc == 0 ? p9_client_fid_adopt(c, f) : 0x7fff;
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(own != NULL, "premise: the test's Proc has a payer");
+    TEST_EXPECT_EQ((u64)(s64)wrc, 0ull, "a walk");
+    TEST_ASSERT(p0 == own, "control: the walk's slot is charged to the walker");
+    TEST_EXPECT_EQ((u64)(s64)pk, 0ull, "parked");
+    TEST_ASSERT(p1 == NULL, "the park drops the charge");
+    TEST_EXPECT_EQ((u64)(s64)pk2, (u64)(s64)-1, "parked twice is refused");
+    TEST_EXPECT_EQ((u64)(s64)ad, 0ull, "adopted");
+    TEST_ASSERT(p2 == own, "the adopt charges the Proc it is re-issued to");
+    TEST_EXPECT_EQ(parked, 0ull, "no longer parked");
+    TEST_EXPECT_EQ((u64)(s64)ad2, (u64)(s64)-P9_E_INVAL, "a fid not parked is not adopted");
+}

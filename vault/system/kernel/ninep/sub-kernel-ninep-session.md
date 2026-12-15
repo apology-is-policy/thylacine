@@ -14,6 +14,23 @@ design: []
 created: 2026-07-31
 updated: 2026-12-15
 ---
+## The kernel's hand-overs (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
+
+Each chunk also holds three masks over BOUND slots: `parked` (a directory fid the 9P Dev keeps),
+`queued` (a fid queued to the closer) and `queued_ne` (queued by a close for a Proc that is not
+exempt), counted in `n_parked_fids`, `n_queued_fids` and `n_queued_nonexempt`; `park_events`
+counts parks. `p9_session_fid_handover(s, fid, how, exempt)` drops the slot's charge and sets the
+mark (PARK or QUEUE; KEEP, the image cache's, marks nothing). It refuses the root, a slot not
+BOUND, one already queued, and a parked one unless it is now queued: a reclaimed or evicted fid
+whose Tclunk could not be sent goes to the closer. `send_clunk` clears the marks at the build and
+records on the entry whether the fid was queued, so `retract_unsent` of the closer's own Tclunk
+queues it again in the same class. `p9_session_fid_unpark` and `_unqueue` clear one mark;
+`p9_session_charge_bound` charges a re-issued parked fid to its new holder. `slot_wait(s,
+reserved, queued)`: a queued fid the walker may wait for makes the room STAGED (it parks for the
+closer's push), never FULL, so ENFILE and ENOMEM come only with nothing reserved or queued; at the
+reserve boundary only users' reservations and users' queued fids count (`p9_session_at_reserve`).
+Witness: `9p_fid_table.handover`.
+
 ## The slot's payer (FT-3a2, 2026-12-15; ARCH 21.12 part 5)
 
 Each chunk also holds `payer[64]` and a `share` bit mask: the record a slot is charged to

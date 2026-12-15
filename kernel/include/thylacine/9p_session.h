@@ -220,6 +220,10 @@ struct p9_outstanding {
     // boundary waits only for the others (ARCH 21.12 part 6), counted in
     // p9_session.n_reserved_nonexempt.
     bool slot_exempt;
+    // A Tclunk built for a fid queued to the closer, and whether a Proc that is
+    // not exempt queued it: a take-back queues the fid again.
+    bool clunk_queued;
+    bool clunk_queued_ne;
     // The client's registration for the op's reply (its struct p9_rpc), or
     // NULL. Set only on an active entry; cleared with the entry.
     void *owner;
@@ -249,6 +253,13 @@ struct p9_fid_chunk {
     // reservation until its Tclunk's build, its refusal, a take-back, or the
     // session's end; NULL when the slot is charged to nobody.
     void *payer[P9_FID_CHUNK];
+    // The kernel's hand-overs of a BOUND slot (ARCH 21.12 part 7), cleared at
+    // its Tclunk's build: `parked`, a directory fid the 9P Dev keeps for reuse;
+    // `queued`, a fid queued to the closer, and `queued_ne` when the close that
+    // queued it was for a Proc that is not exempt.
+    u64 parked;
+    u64 queued;
+    u64 queued_ne;
 };
 
 // =============================================================================
@@ -286,6 +297,13 @@ struct p9_session {
     // stopped, or back-pressured, between its build and its push. No reply is
     // owed for them until the push, and a take-back frees them with no frame.
     size_t                n_unsent_slots;
+    // The kernel's hand-overs (ARCH 21.12 part 7): fids the 9P Dev parks, fids
+    // queued to the closer, and those of them a Proc that is not exempt queued.
+    // park_events counts parks, so a walk can tell one made after its reclaim.
+    size_t                n_parked_fids;
+    size_t                n_queued_fids;
+    size_t                n_queued_nonexempt;
+    u64                   park_events;
     // Drops a slot's charge (fid_payer_uncharge_slot), set by the client after
     // p9_session_init. NULL: no slot is charged, and p9_session_charge_slot refuses.
     void                (*fid_uncharge)(void *payer, bool share);
@@ -410,6 +428,31 @@ int p9_session_charge_slot(struct p9_session *s, u32 fid, void *payer, bool shar
 // Drop every slot's charge: the session is dead, so its server holds no fid
 // and no Tclunk will be built. The slots keep their states.
 void p9_session_drop_charges(struct p9_session *s);
+
+// The kernel takes over the clunk of a BOUND fid (ARCH 21.12 part 7), and the
+// slot's charge is dropped: PARK, the 9P Dev keeps a directory fid for reuse;
+// QUEUE, the closer will send its Tclunk, queued by a close for a Proc that is
+// (`exempt`) or is not exempt, which a walk at the cap or the reserve boundary
+// waits for as it waits for a staged reservation; KEEP, the image cache keeps
+// the file. -1, changing nothing, for the root, a slot not BOUND, one already
+// queued, or one parked unless it is now queued.
+enum p9_handover { P9_HANDOVER_PARK, P9_HANDOVER_QUEUE, P9_HANDOVER_KEEP };
+int  p9_session_fid_handover(struct p9_session *s, u32 fid, enum p9_handover how,
+                             bool exempt);
+// A parked fid goes back to use. -1 unless it was parked.
+int  p9_session_fid_unpark(struct p9_session *s, u32 fid);
+// The closer could not send a queued fid's Tclunk. -1 unless it was queued.
+int  p9_session_fid_unqueue(struct p9_session *s, u32 fid);
+// Charge a BOUND slot that is charged to nobody and neither parked nor queued,
+// as p9_session_charge_slot does a reserved one. -1, recording nothing, else.
+int  p9_session_charge_bound(struct p9_session *s, u32 fid, void *payer, bool share);
+size_t p9_session_n_parked_fids(const struct p9_session *s);
+// Fids queued to the closer: all, or only those queued for Procs that are not exempt.
+size_t p9_session_n_queued_fids(const struct p9_session *s, bool nonexempt);
+u64    p9_session_park_events(const struct p9_session *s);
+// A walk for a Proc that is not exempt finds every slot below the reserve in use
+// (ARCH 21.12 part 6).
+bool   p9_session_at_reserve(const struct p9_session *s, bool exempt);
 
 int p9_session_send_clunk(struct p9_session *s,
                           u8 *out, size_t cap,

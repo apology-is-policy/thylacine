@@ -447,8 +447,10 @@ static int reader_recv_frame(struct p9_client *c, bool caught_ok) {
 // HELD; the sink does not sleep.
 static void client_orphan_fid_locked(struct p9_client *c, u32 fid, bool exempt) {
     if (fid == P9_NOFID) return;
-    if (c->orphan_sink && c->orphan_sink(c->orphan_sink_arg, fid, exempt) == 0)
+    if (c->orphan_sink && c->orphan_sink(c->orphan_sink_arg, fid, exempt) == 0) {
+        (void)p9_session_fid_handover(&c->session, fid, P9_HANDOVER_QUEUE, exempt);
         c->orphan_handed++;
+    }
     else
         c->orphan_kept++;
 }
@@ -1319,28 +1321,55 @@ static int client_await_tag_locked(struct p9_client *c) {
 // push, or a take-back that frees the slot with no frame, signals progress, and
 // a reader blocked in the transport would see neither. At the reserve boundary
 // a walk for a Proc that is not exempt waits only for requests of such Procs
-// (part 6). With nothing to wait for: -P9_E_NFILE at the limit, -P9_E_NOMEM for
-// want of a chunk. Killable, and a stop parks it holding nothing. Returns 0 (a
-// slot is free), -P9_E_NFILE, -P9_E_NOMEM, or -P9_E_IO (the session died or the
-// caller is dying; nothing built, nothing sent). c->lock HELD.
+// (part 6). A fid queued to the closer is waited for as a staged reservation is.
+// Before any wait or refusal the kernel's fids on the session are given back
+// (part 7): the reclaim's Tclunks are then owed, and the wait reads the Rclunks
+// that free their slots. With nothing to wait for: -P9_E_NFILE at the limit,
+// -P9_E_NOMEM for want of a chunk. Killable, and a stop parks it holding
+// nothing. Returns 0 (a slot is free), -P9_E_NFILE, -P9_E_NOMEM, or -P9_E_IO
+// (the session died or the caller is dying; nothing built, nothing sent).
+// c->lock HELD.
 static int client_await_slot_locked(struct p9_client *c, bool exempt) {
     struct p9_rpc token;
     bool zeroed = false;
     struct Thread *self = current_thread();
+    // At the reserve boundary one pass while the walk waits is enough, another
+    // walk's included, since a pass gives back the same fids: insisting on its
+    // own, the walk could lose that race forever (part 6).
+    const u64 passes0 = c->reclaim_passes;
+    // This walk's last pass since it last waited, and the parks before it: the
+    // next pass waits for a wait or a new park, so a pass that gave back
+    // nothing is not repeated in a loop.
+    bool swept = false;
+    u64  swept_parks = 0;
     for (;;) {
         if (c->dead) return -P9_E_IO;
         if (client_self_dying()) return -P9_E_IO;
         enum p9_slot_room room = p9_session_fid_room(&c->session, exempt);
         if (room == P9_SLOT_FREE) return 0;
+        if (c->reclaim &&
+            !(swept && p9_session_park_events(&c->session) == swept_parks) &&
+            !(p9_session_at_reserve(&c->session, exempt) && c->reclaim_passes != passes0)) {
+            p9_reclaim_fn fn  = c->reclaim;
+            void         *arg = c->reclaim_arg;
+            swept       = true;
+            swept_parks = p9_session_park_events(&c->session);
+            client_unlock(c);
+            int n = fn(arg, exempt);
+            client_lock(c);
+            if (n > 0) c->reclaim_passes++;
+            continue;
+        }
         if (room == P9_SLOT_FULL) return -P9_E_NFILE;
         if (room == P9_SLOT_NOMEM) return -P9_E_NOMEM;
         if (!zeroed) {
             for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
             zeroed = true;
         }
-        if (client_stop_pending(self)) { (void)client_debug_stop_park(c, &token); continue; }
-        if (room == P9_SLOT_STAGED) client_park_for_progress_locked(c, 0);
-        else                        client_pump_or_park_locked(c, &token, 0);
+        if (client_stop_pending(self))      (void)client_debug_stop_park(c, &token);
+        else if (room == P9_SLOT_STAGED)    client_park_for_progress_locked(c, 0);
+        else                                client_pump_or_park_locked(c, &token, 0);
+        swept = false;
     }
 }
 
@@ -2156,6 +2185,9 @@ static int p9_client_init_storage(struct p9_client *c,
     c->cacheable       = false;
     c->wga_unsupported = false;
     c->orphan_sink     = NULL;
+    c->reclaim         = NULL;
+    c->reclaim_arg     = NULL;
+    c->reclaim_passes  = 0;
     c->orphan_sink_arg = NULL;
     c->orphan_handed   = 0;
     c->orphan_kept     = 0;
@@ -3230,6 +3262,60 @@ bool p9_client_fid_held(struct p9_client *c, u32 fid) {
                 p9_session_fid_bound(&c->session, fid);
     client_unlock(c);
     return held;
+}
+
+void p9_client_set_reclaim(struct p9_client *c, p9_reclaim_fn fn, void *arg) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return;
+    client_lock(c);
+    c->reclaim     = fn;
+    c->reclaim_arg = arg;
+    client_unlock(c);
+}
+
+static int client_fid_handover(struct p9_client *c, u32 fid, enum p9_handover how,
+                               bool exempt) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return -1;
+    client_lock(c);
+    int r = p9_session_fid_handover(&c->session, fid, how, exempt);
+    client_unlock(c);
+    return r;
+}
+
+int p9_client_fid_park(struct p9_client *c, u32 fid) {
+    return client_fid_handover(c, fid, P9_HANDOVER_PARK, false);
+}
+
+int p9_client_fid_keep(struct p9_client *c, u32 fid) {
+    return client_fid_handover(c, fid, P9_HANDOVER_KEEP, false);
+}
+
+int p9_client_fid_queue(struct p9_client *c, u32 fid, bool exempt) {
+    return client_fid_handover(c, fid, P9_HANDOVER_QUEUE, exempt);
+}
+
+void p9_client_fid_unqueue(struct p9_client *c, u32 fid) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return;
+    client_lock(c);
+    if (p9_session_fid_unqueue(&c->session, fid) == 0) client_send_progress_signal(c);
+    client_unlock(c);
+}
+
+int p9_client_fid_adopt(struct p9_client *c, u32 fid) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
+    struct FidPayer *payer = NULL;
+    int pe = client_caller_payer(&payer);
+    bool exempt = p9_client_caller_exempt();
+    client_lock(c);
+    if (p9_session_fid_unpark(&c->session, fid) != 0) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
+    if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
+    if (pe != 0) CLIENT_UNLOCK_RET(c, pe);
+    if (payer) {
+        if (fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
+        if (p9_session_charge_bound(&c->session, fid, payer, !exempt) != 0)
+            fid_payer_uncharge(payer, !exempt);
+    }
+    client_unlock(c);
+    return 0;
 }
 
 void p9_client_set_orphan_sink(struct p9_client *c, p9_orphan_sink_fn fn,

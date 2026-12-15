@@ -402,3 +402,67 @@ void test_image_bad_arg_retains_spoor(void) {
     TEST_EXPECT_EQ(freed1, 0, "bad-arg path does NOT consume the spoor");
     TEST_EXPECT_EQ(freed2, 1, "caller clunks its retained spoor");
 }
+
+// ARCH 21.12 part 7: the cache keeping a file is a hand-over of what its Spoor
+// holds. Only the install keeps a file: a hit keeps nothing new.
+static u32 g_image_handovers;
+static void fake_handover(struct Spoor *c) {
+    (void)c;
+    g_image_handovers++;
+}
+static struct Dev g_image_keep_dev = {
+    .dc   = 'K',
+    .name = "imgkeep",
+    .content_versioned = fake_content_versioned,
+    .handover = fake_handover,
+};
+static struct Spoor *mk_spoor_keep(u64 qpath, u32 qvers) {
+    struct Spoor *s = spoor_alloc(&g_image_keep_dev);
+    if (s) {
+        s->qid.path = qpath;
+        s->qid.vers = qvers;
+        s->qid.type = QTFILE;
+    }
+    return s;
+}
+
+void test_image_handover_at_install_only(void) {
+    image_cache_evict_idle_for_test();
+    g_image_handovers = 0;
+    struct Burrow *b1 = image_lookup_or_create(mk_spoor_keep(0xF000, 1), 0, PAGE_SIZE, /*exec=*/true, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    u32 installed = g_image_handovers;
+    struct Burrow *b2 = image_lookup_or_create(mk_spoor_keep(0xF000, 1), 0, PAGE_SIZE, /*exec=*/true, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    u32 hit = g_image_handovers;
+    if (b1) burrow_unref(b1);
+    if (b2) burrow_unref(b2);
+    image_cache_evict_idle_for_test();
+    TEST_ASSERT(b1 != NULL && b2 == b1, "installed, then hit");
+    TEST_EXPECT_EQ((u64)installed, 1ull, "the install hands the file over");
+    TEST_EXPECT_EQ((u64)hit, 1ull, "a hit hands nothing over");
+    TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "cleaned");
+}
+
+// The reclaim for one session evicts only that device's idle entries.
+void test_image_reclaim_dev_takes_only_its_idle(void) {
+    image_cache_evict_idle_for_test();
+    struct Burrow *b1 = image_lookup_or_create(mk_spoor_dev(0xF100, 1, 7), 0, PAGE_SIZE, /*exec=*/true, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    struct Burrow *b2 = image_lookup_or_create(mk_spoor_dev(0xF101, 1, 7), 0, PAGE_SIZE, /*exec=*/true, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    struct Burrow *b3 = image_lookup_or_create(mk_spoor_dev(0xF102, 1, 8), 0, PAGE_SIZE, /*exec=*/true, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    bool created = b1 && b2 && b3;
+    if (b1) burrow_unref(b1);   // idle
+    if (b3) burrow_unref(b3);   // idle, another device
+    int n1 = image_cache_reclaim_dev('I', 7);
+    int live = image_cache_live_count_for_test();
+    int n2 = image_cache_reclaim_dev('I', 7);
+    if (b2) burrow_unref(b2);   // idle now
+    int n3 = image_cache_reclaim_dev('I', 7);
+    int n4 = image_cache_reclaim_dev('I', 8);
+    image_cache_evict_idle_for_test();
+    TEST_ASSERT(created, "three images");
+    TEST_EXPECT_EQ(n1, 1, "device 7's idle entry");
+    TEST_EXPECT_EQ(live, 2, "the one in use and the other device's stay");
+    TEST_EXPECT_EQ(n2, 0, "an image in use is not reclaimed");
+    TEST_EXPECT_EQ(n3, 1, "idle once its last holder lets go");
+    TEST_EXPECT_EQ(n4, 1, "control: device 8's own reclaim takes its entry");
+    TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "cleaned");
+}

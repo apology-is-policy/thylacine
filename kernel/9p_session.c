@@ -152,6 +152,27 @@ static void fid_charges_drop_all(struct p9_session *s) {
         for (u32 i = 0; i < P9_FID_CHUNK; i++) fid_charge_drop(s, k * P9_FID_CHUNK + i);
 }
 
+// Clear slot `fid`'s hand-over bits. Returns whether it was queued to the
+// closer, and in *queued_ne whether a close for a Proc that is not exempt queued it.
+static bool fid_handover_clear(struct p9_session *s, u32 fid, bool *queued_ne) {
+    struct p9_fid_chunk *ch = fid_chunk(s, fid / P9_FID_CHUNK);
+    u64 bit = 1ull << (fid % P9_FID_CHUNK);
+    bool queued = (ch->queued & bit) != 0;
+    *queued_ne  = (ch->queued_ne & bit) != 0;
+    if (ch->parked & bit) { ch->parked &= ~bit; s->n_parked_fids--; }
+    if (queued)           { ch->queued &= ~bit; s->n_queued_fids--; }
+    if (*queued_ne)       { ch->queued_ne &= ~bit; s->n_queued_nonexempt--; }
+    return queued;
+}
+
+static void fid_queue_set(struct p9_session *s, u32 fid, bool exempt) {
+    struct p9_fid_chunk *ch = fid_chunk(s, fid / P9_FID_CHUNK);
+    u64 bit = 1ull << (fid % P9_FID_CHUNK);
+    ch->queued |= bit;
+    s->n_queued_fids++;
+    if (!exempt) { ch->queued_ne |= bit; s->n_queued_nonexempt++; }
+}
+
 // Every allocated slot FREE, charged to nobody, and every count zero; the
 // chunks stay. Drops no charge: the caller dropped them or there were none.
 static void fid_table_clear(struct p9_session *s) {
@@ -161,13 +182,19 @@ static void fid_table_clear(struct p9_session *s) {
             ch->state[i] = P9_FID_FREE;
             ch->payer[i] = NULL;
         }
-        ch->n_used = 0;
-        ch->share  = 0;
+        ch->n_used    = 0;
+        ch->share     = 0;
+        ch->parked    = 0;
+        ch->queued    = 0;
+        ch->queued_ne = 0;
     }
     s->n_bound_fids         = 0;
     s->n_reserved_slots     = 0;
     s->n_unsent_slots       = 0;
     s->n_reserved_nonexempt = 0;
+    s->n_parked_fids        = 0;
+    s->n_queued_fids        = 0;
+    s->n_queued_nonexempt   = 0;
 }
 
 // The Rattach binds the root. Nothing reserves a slot before the session is
@@ -242,12 +269,16 @@ static int slot_bind(struct p9_session *s, u16 t) {
     return 0;
 }
 
-// At a walker's limit with `waited_for` reservations it may wait for: a reply
-// owed (some frame on the wire, of any class: the waiter reads whatever comes),
-// every such request still off the wire, or nothing to wait for.
-static enum p9_slot_room slot_wait(const struct p9_session *s, size_t waited_for) {
-    if (waited_for == 0) return P9_SLOT_FULL;
-    return s->n_reserved_slots > s->n_unsent_slots ? P9_SLOT_OWED : P9_SLOT_STAGED;
+// At a walker's limit with `reserved` reservations and `queued` fids queued to
+// the closer that it may wait for: a reply owed (a reservation it waits for and
+// some frame on the wire, of any class: the waiter reads whatever comes), every
+// such request still off the wire or only a queued fid (the closer's push will
+// put its Tclunk on the wire, part 7), or nothing to wait for.
+static enum p9_slot_room slot_wait(const struct p9_session *s, size_t reserved,
+                                   size_t queued) {
+    if (reserved == 0 && queued == 0) return P9_SLOT_FULL;
+    return reserved > 0 && s->n_reserved_slots > s->n_unsent_slots ? P9_SLOT_OWED
+                                                                   : P9_SLOT_STAGED;
 }
 
 // ARCH 21.12 parts 3 and 6. The limit is the cap for an exempt walker and the
@@ -262,7 +293,8 @@ static enum p9_slot_room slot_room(const struct p9_session *s, bool exempt) {
     if (used < limit)
         return used < (size_t)s->n_fid_chunks * P9_FID_CHUNK ? P9_SLOT_FREE
                                                              : P9_SLOT_GROW;
-    return slot_wait(s, exempt ? s->n_reserved_slots : s->n_reserved_nonexempt);
+    return exempt ? slot_wait(s, s->n_reserved_slots, s->n_queued_fids)
+                  : slot_wait(s, s->n_reserved_nonexempt, s->n_queued_nonexempt);
 }
 
 // =============================================================================
@@ -297,6 +329,8 @@ static void entry_zero(struct p9_outstanding *e) {
     e->holds_slot     = false;
     e->slot_unsent    = false;
     e->slot_exempt    = false;
+    e->clunk_queued   = false;
+    e->clunk_queued_ne = false;
     e->flush_oldtag   = 0;
     e->walk_nwname    = 0;
     e->flush_tag      = 0;
@@ -448,6 +482,7 @@ int p9_session_init(struct p9_session *s, u32 root_fid, u32 msize) {
     s->n_fid_chunks     = 1;
     s->fid_alloc_limit  = P9_SESSION_FIDS_MAX;
     s->fid_uncharge     = NULL;
+    s->park_events      = 0;
     fid_table_clear(s);
     for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&s->tags0.e[i]);
     s->tags0.n_active   = 0;
@@ -645,6 +680,62 @@ void p9_session_drop_charges(struct p9_session *s) {
     fid_charges_drop_all(s);
 }
 
+int p9_session_fid_handover(struct p9_session *s, u32 fid, enum p9_handover how,
+                            bool exempt) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return -1;
+    if (fid == s->root_fid || fid_state(s, fid) != P9_FID_BOUND) return -1;
+    struct p9_fid_chunk *ch = fid_chunk(s, fid / P9_FID_CHUNK);
+    u64 bit = 1ull << (fid % P9_FID_CHUNK);
+    if (ch->queued & bit) return -1;
+    if (ch->parked & bit) {
+        // A parked fid whose Tclunk could not be sent goes to the closer.
+        if (how != P9_HANDOVER_QUEUE) return -1;
+        ch->parked &= ~bit;
+        s->n_parked_fids--;
+    }
+    fid_charge_drop(s, fid);
+    if (how == P9_HANDOVER_PARK) {
+        ch->parked |= bit;
+        s->n_parked_fids++;
+        s->park_events++;
+    } else if (how == P9_HANDOVER_QUEUE) {
+        fid_queue_set(s, fid, exempt);
+    }
+    return 0;
+}
+
+int p9_session_fid_unpark(struct p9_session *s, u32 fid) {
+    if (!s || s->magic != P9_SESSION_MAGIC || fid_state(s, fid) != P9_FID_BOUND) return -1;
+    struct p9_fid_chunk *ch = fid_chunk(s, fid / P9_FID_CHUNK);
+    u64 bit = 1ull << (fid % P9_FID_CHUNK);
+    if (!(ch->parked & bit)) return -1;
+    ch->parked &= ~bit;
+    s->n_parked_fids--;
+    return 0;
+}
+
+int p9_session_fid_unqueue(struct p9_session *s, u32 fid) {
+    if (!s || s->magic != P9_SESSION_MAGIC || fid_state(s, fid) != P9_FID_BOUND) return -1;
+    struct p9_fid_chunk *ch = fid_chunk(s, fid / P9_FID_CHUNK);
+    u64 bit = 1ull << (fid % P9_FID_CHUNK);
+    if (!(ch->queued & bit)) return -1;
+    bool ne;
+    (void)fid_handover_clear(s, fid, &ne);
+    return 0;
+}
+
+int p9_session_charge_bound(struct p9_session *s, u32 fid, void *payer, bool share) {
+    if (!s || s->magic != P9_SESSION_MAGIC || !s->fid_uncharge || !payer) return -1;
+    if (fid == s->root_fid || fid_state(s, fid) != P9_FID_BOUND) return -1;
+    struct p9_fid_chunk *ch = fid_chunk(s, fid / P9_FID_CHUNK);
+    u32 i = fid % P9_FID_CHUNK;
+    u64 bit = 1ull << i;
+    if (ch->payer[i] || ((ch->parked | ch->queued) & bit)) return -1;
+    ch->payer[i] = payer;
+    if (share) ch->share |= bit;
+    return 0;
+}
+
 int p9_session_charge_slot(struct p9_session *s, u32 fid, void *payer, bool share) {
     if (!s || s->magic != P9_SESSION_MAGIC || !s->fid_uncharge || !payer) return -1;
     if (fid_state(s, fid) != P9_FID_RESERVED) return -1;
@@ -680,6 +771,10 @@ int p9_session_send_clunk(struct p9_session *s,
     // reserved until the Rclunk, so a take-back can always re-bind it and no
     // walk is handed the number while the server may still hold the fid.
     mark_outstanding(s, (u16)t, P9_TCLUNK, fid, fid);
+    // The kernel's hand-over ends here too (part 7); a take-back of the
+    // closer's Tclunk queues the fid again.
+    struct p9_outstanding *ce = entry(s, (u16)t);
+    ce->clunk_queued = fid_handover_clear(s, fid, &ce->clunk_queued_ne);
     // The share is uncharged here, not at the Rclunk, so a Proc at its share
     // is never refused for its own unread Rclunks (ARCH 21.12 part 5).
     fid_charge_drop(s, fid);
@@ -766,7 +861,10 @@ int p9_session_retract_unsent(struct p9_session *s, u16 tag) {
     struct p9_outstanding *op = entry(s, tag);
     if (!op || !op->active || op->awaiting_flush || op->abandoned) return -1;
     int rc = 0;
-    if (op->kind == P9_TCLUNK) rc = slot_bind(s, tag);
+    if (op->kind == P9_TCLUNK) {
+        rc = slot_bind(s, tag);
+        if (rc == 0 && op->clunk_queued) fid_queue_set(s, slot_of(op), !op->clunk_queued_ne);
+    }
     clear_outstanding(s, tag);
     return rc;
 }
@@ -1848,7 +1946,7 @@ enum p9_slot_room p9_session_fid_room(struct p9_session *s, bool exempt) {
     enum p9_slot_room r = slot_room(s, exempt);
     if (r != P9_SLOT_GROW) return r;
     if (fid_grow(s) == 0) return P9_SLOT_FREE;
-    r = slot_wait(s, s->n_reserved_slots);
+    r = slot_wait(s, s->n_reserved_slots, s->n_queued_fids);
     return r == P9_SLOT_FULL ? P9_SLOT_NOMEM : r;
 }
 
@@ -1954,6 +2052,26 @@ size_t p9_session_n_bound_fids(const struct p9_session *s) {
     return s->n_bound_fids;
 }
 
+size_t p9_session_n_parked_fids(const struct p9_session *s) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return 0;
+    return s->n_parked_fids;
+}
+
+size_t p9_session_n_queued_fids(const struct p9_session *s, bool nonexempt) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return 0;
+    return nonexempt ? s->n_queued_nonexempt : s->n_queued_fids;
+}
+
+u64 p9_session_park_events(const struct p9_session *s) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return 0;
+    return s->park_events;
+}
+
+bool p9_session_at_reserve(const struct p9_session *s, bool exempt) {
+    if (!s || s->magic != P9_SESSION_MAGIC || exempt) return false;
+    return s->n_bound_fids + s->n_reserved_slots >= P9_SESSION_FIDS_MAX - P9_FID_RESERVE;
+}
+
 size_t p9_session_n_reserved_slots(const struct p9_session *s) {
     if (!s) return 0;
     if (s->magic != P9_SESSION_MAGIC) return 0;
@@ -1996,6 +2114,8 @@ int p9_session_free_fid_for_test(struct p9_session *s, u32 fid) {
     if (!s || s->magic != P9_SESSION_MAGIC) return -1;
     if (fid == s->root_fid || !fid_bound(s, fid)) return -1;
     fid_charge_drop(s, fid);
+    bool ne;
+    (void)fid_handover_clear(s, fid, &ne);
     fid_set(s, fid, P9_FID_FREE);
     s->n_bound_fids--;
     return 0;

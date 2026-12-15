@@ -256,3 +256,57 @@ void test_9p_fid_table_reserve_boundary(void) {
     TEST_EXPECT_EQ((u64)v, (u64)u, "it takes the slot the user's Rclunk freed");
     p9_session_destroy(&s);
 }
+
+// The kernel's hand-overs are marks on bound slots (ARCH 21.12 part 7). A parked
+// fid is bound like any other: the room does not count it, the reclaim does. A
+// fid queued to the closer is waited for as a staged reservation, at the reserve
+// boundary only when a user's close queued it. The closer's Tclunk build ends the
+// queuing, and a take-back of that Tclunk restores it.
+void test_9p_fid_table_handover(void) {
+    struct p9_session s;
+    TEST_EXPECT_EQ(ft_open(&s, 0), 0, "open");
+    const size_t boundary = P9_SESSION_FIDS_MAX - P9_FID_RESERVE;
+    TEST_EXPECT_EQ((u64)p9_session_fill_fids_for_test(&s, boundary), (u64)boundary,
+                   "every slot below the boundary bound");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL,
+                   "control: nothing owed, nothing queued");
+
+    TEST_EXPECT_EQ(p9_session_fid_handover(&s, 1, P9_HANDOVER_PARK, false), 0, "park");
+    TEST_EXPECT_EQ(p9_session_fid_handover(&s, 1, P9_HANDOVER_PARK, false), -1, "parked twice");
+    TEST_EXPECT_EQ(p9_session_fid_handover(&s, 0, P9_HANDOVER_PARK, false), -1,
+                   "the root is never handed over");
+    TEST_EXPECT_EQ((u64)p9_session_n_parked_fids(&s), 1ull, "one parked");
+    TEST_EXPECT_EQ(p9_session_park_events(&s), 1ull, "one park seen");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL,
+                   "a parked fid is bound: the reclaim gives it back, not the wait");
+
+    TEST_EXPECT_EQ(p9_session_fid_handover(&s, 2, P9_HANDOVER_QUEUE, true), 0, "the TCB's close queues");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL,
+                   "only the TCB's fid queued: a user's walk at the boundary is refused");
+    TEST_EXPECT_EQ(p9_session_fid_handover(&s, 2, P9_HANDOVER_QUEUE, false), -1, "queued twice");
+    TEST_EXPECT_EQ(p9_session_fid_unqueue(&s, 2), 0, "the closer gives up");
+    TEST_EXPECT_EQ(p9_session_fid_unqueue(&s, 2), -1, "not queued now");
+    TEST_EXPECT_EQ((u64)p9_session_n_queued_fids(&s, false), 0ull, "none queued");
+
+    TEST_EXPECT_EQ(p9_session_fid_handover(&s, 2, P9_HANDOVER_QUEUE, false), 0, "a user's close queues");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_STAGED,
+                   "a user's fid queued: the walk waits for the closer's push");
+    TEST_EXPECT_EQ(p9_session_fid_handover(&s, 1, P9_HANDOVER_QUEUE, false), 0,
+                   "a parked fid whose Tclunk could not be sent goes to the closer");
+    TEST_EXPECT_EQ((u64)p9_session_n_parked_fids(&s), 0ull, "no longer parked");
+    TEST_EXPECT_EQ((u64)p9_session_n_queued_fids(&s, true), 2ull, "two users' fids queued");
+
+    int len = p9_session_send_clunk(&s, g_ft_buf, sizeof(g_ft_buf), 2, false);
+    u32 sz; u8 ty; u16 tc = P9_NOTAG;
+    TEST_ASSERT(len > 0 && p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, &tc) >= 0,
+                "the closer builds fid 2's Tclunk");
+    TEST_EXPECT_EQ((u64)p9_session_n_queued_fids(&s, true), 1ull, "the build ends its queuing");
+    TEST_EXPECT_EQ(p9_session_retract_unsent(&s, tc), 0, "taken back before the push");
+    TEST_ASSERT(p9_session_fid_bound(&s, 2), "bound again");
+    TEST_EXPECT_EQ((u64)p9_session_n_queued_fids(&s, true), 2ull,
+                   "and queued again, in the class that queued it");
+    TEST_EXPECT_EQ(p9_session_fid_unqueue(&s, 1), 0, "unqueue 1");
+    TEST_EXPECT_EQ(p9_session_fid_unqueue(&s, 2), 0, "unqueue 2");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL, "nothing to wait for again");
+    p9_session_destroy(&s);
+}

@@ -388,6 +388,13 @@ void dev9p_init(void);
 //   - SLUB OOM (spoor_alloc or kmalloc)
 struct Spoor *dev9p_attach_client(struct p9_client *client, u32 root_fid);
 
+// ARCH 21.12 part 7: give back this session's kernel fids for a walk about to
+// wait or be refused -- every parked directory fid, then every idle image whose
+// file is on this session -- each Tclunk sent for a Proc that is (`exempt`) or is
+// not exempt; one that cannot be sent goes to `owner`'s closer. c->lock not held;
+// may sleep. Returns how many fids it gave back.
+int dev9p_reclaim(struct p9_client *cl, struct p9_attached *owner, bool exempt);
+
 // Resolve a dev9p-backed Spoor to its (p9_client, 9P fid) -- the Loom
 // submit-time pin (I-30; docs/LOOM.md §8.5) reads these to dispatch an async op
 // directly to the engine. Returns 0 on success (*out_client + *out_fid set), -1

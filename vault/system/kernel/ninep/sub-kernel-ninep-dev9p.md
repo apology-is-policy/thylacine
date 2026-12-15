@@ -24,13 +24,22 @@ ARCH 21.12) reaches the caller as `ENFILE`. `dev9p_wire_errno` passes a client e
 -2..-4095 by value, and `dev9p_walk_reason` remaps only NOSYS and OPNOTSUPP, so the Dev
 records 23 as the walk's reason. `_Static_assert(P9_E_NFILE == T_E_NFILE)` pins the
 identity. The resolver carries the recorded reason through mount crossings
-([[sub-kernel-stalk]]). Until FT-3 the directory fids this Dev parks (up to
-`P9_DIRFID_ENTRIES` = 64) and fids queued to the closer count as bound, so `ENFILE` can
-answer while they are reclaimable.
+([[sub-kernel-stalk]]). The directory fids this Dev parks (up to
+`P9_DIRFID_ENTRIES` = 64) and fids queued to the closer count as bound, but a walk at its
+limit gives the parked ones back and waits for the closer's push before `ENFILE` (below).
 
 A walk past its Proc's fid share (FT-3a2, ARCH 21.12 part 5) is `-P9_E_MFILE` and crosses
-the same way as `EMFILE` (24); `_Static_assert(P9_E_MFILE == T_E_MFILE)` pins it. The
-directory fids this Dev parks stay charged to the Proc whose walk bound them until FT-3a3.
+the same way as `EMFILE` (24); `_Static_assert(P9_E_MFILE == T_E_MFILE)` pins it.
+
+The directory fids this Dev parks are the kernel's (FT-3a3, ARCH 21.12 part 7): `dev9p_close`
+marks the fid parked (`p9_client_fid_park`, which uncharges its walker) before `dirfid_put`, so a
+take after the put finds it marked; a bind-form resolve that re-issues one adopts it
+(`p9_client_fid_adopt`: charged to the resolving Proc, or, at its share, clunked so the RPC below
+answers `EMFILE`). `dev9p_reclaim(cl, owner, exempt)` empties the table, sends each Tclunk in the
+walk's class (one that cannot be sent goes to the closer), then evicts this session's idle images
+(`image_cache_reclaim_dev('9', cl->spoor_devno)`; `dev9p_attach_client` records the session's
+devno on the client). `Dev.handover` is `dev9p_handover`: the image cache keeping a file hands its
+fid to the kernel (`p9_client_fid_keep`).
 
 ## The fid a cached open keeps, and locks on it (B-3h3, 2026-11-02)
 

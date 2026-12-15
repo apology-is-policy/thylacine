@@ -14,6 +14,15 @@ design: []
 created: 2026-07-31
 updated: 2026-12-15
 ---
+## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
+
+`p9_attached_defer_close` hands a fid it queues to the kernel (`p9_client_fid_queue`, in the
+queuing close's class): its binder is uncharged, and a walk at its limit waits for the closer's
+push as for a staged reservation. `closer_serve` unqueues a fid whose Tclunk it never sent
+(`p9_client_fid_unqueue`, which signals progress), so nothing waits for it. `p9_attached_root_spoor`
+installs `attached_reclaim` with the orphan sink; it calls `dev9p_reclaim` with this session as the
+owner, so a reclaimed Tclunk that cannot be sent goes to this closer.
+
 ## A closer entry may be a job alone (B-3h2, 2026-10-29)
 
 `p9_attached_defer_close(a, P9_NOFID, job)` queues a job with no fid. The
