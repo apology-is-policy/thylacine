@@ -1408,6 +1408,54 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 17:05Z onward: (ej) WIP 3-4 -- seven mutants keep their pick; review round 1 finds the model hid too little
+
+**Seven roster mutants, not two**, search clean under the step-down
+(`roster_plain_buggy`, `roster_strict_tie_buggy`,
+`roster_preferown_rmtoday_buggy`, `roster_rm_today_buggy` and
+`roster_rm_code` too). Six of them check `ScanNotStuck`, so they do not
+pass by refusing. The step-down changes the pick only where nothing at
+its gen could have been acknowledged, so each failure needed that free
+choice. Each cfg now sets `StepDown = FALSE`, and each fails again in
+2-4 s (WIP 3 `69a9145d`). WIP 3 went to GitHub as `ci/ej` and
+`tlc-heavy/ej-1`; the HEAVY roster cfgs there are what answers whether
+the scan's tie rule now wedges a pool.
+
+**Review round 1** (Opus 5.5 xhigh, re-derive brief): 0/0/0/5.
+- **F1:** the scan's tie-break is dead. Every pick's answer can now have
+  been acknowledged at its own gen, so every tie refuses, and the docs
+  still described the rule. Deleted, docs rewritten.
+- **F2:** reads that change between Phase 2 and Phase 3 could step down
+  from a gen above vqg, outside both models. Phase 3 now refuses there.
+- **F3:** the model chose one hidden set per open, among the devices
+  moved past VisibleQuorumGen. The step-down reads lower gens, where the
+  code can find any device's slot unreadable (a read error hides even a
+  blank slot). That is the bug class (ej) is about, so I rebuilt the
+  model's open: hidden slots are chosen per gen, the gens between read
+  with none hidden, which is the least possibility the open can see.
+- **The model change was broken at first.** At gen 0 the new rule had no
+  case, so no open could ever mount. I caught it only because the
+  5-device run "finished" in 6 states. That was the second run started
+  on the broken model, after the suite I had just started on it; both
+  were stopped. The fix: at gen 0 the open takes gen 0. `quorum.cfg`
+  then went clean at 107400 states, up from 88812.
+- **F4:** three false sentences fixed.
+- **F5:** test gaps closed. The step-down test now commits on the
+  stepped tree and reopens it. A new test exercises the ring floor.
+
+**The ring-floor test needed two tries.** My first version could not
+fail: below the floor every slot reads as another lap, so the open
+refuses with or without the floor. The second puts a lagging device's
+gen 6 beside a torn slot. Without the floor, gen 6 becomes possible and
+mounts; with it, the open refuses. Its fixture was then wrong too:
+device 2 had received gen 69, which sits in slot 6. Fixed by saving and
+restoring that slot. Now it passes with the fix, fails on the old code,
+and fails with the floor removed.
+
+WIP 4 `aaa1c5ca`. A round 2 is owed (the model's open was restructured).
+The quorum cfgs and the 5-device cfg are re-running on the new model on
+kora.
+
 ### 2026-12-15 16:17Z onward: (ej) WIP 2 -- the fix in sync.c, red on the old code; two older rules made redundant
 
 **The quorum model judged** (kora, `tlc-matrix.py run-one`, 12 workers,
