@@ -34,7 +34,7 @@
 // of build + transport-exchange + dispatch + bookkeeping, then releases
 // it. Cross-Proc sharing of a single client (typically via inherited
 // dev9p Spoors after SYS_SPAWN_WITH_FDS) is correct under SMP. The lock
-// also covers `c->next_fid`, the monotonic fid allocator. Direct callers
+// also covers the session's fid table, where a walk takes its number. Direct callers
 // of `kernel/9p_session.c` p9_session_* functions are responsible for
 // their own serialization — those are below the client's locked surface
 // and are typically only invoked by test code. R15-c F230 close.
@@ -183,7 +183,9 @@ struct p9_rpc {
 
 // Receives a fid the server holds and nobody owns. Called under c->lock, so it
 // must not sleep. Returns 0 when it took the fid, -1 when the fid stays bound.
-typedef int (*p9_orphan_sink_fn)(void *arg, u32 fid);
+// `exempt`: whether the walk that bound it was for an exempt Proc, the class
+// its Tclunk's reservation carries (ARCH 21.12 part 6).
+typedef int (*p9_orphan_sink_fn)(void *arg, u32 fid, bool exempt);
 
 // A fan-in waiter's hook on one client (LOOM.md 8.6): on the role-waiter list
 // while another thread holds the role, else on the transport's readiness list,
@@ -228,7 +230,7 @@ struct p9_wb_losses {
 struct p9_client {
     u32                  magic;
     // Per-client lock. Protects the session's tag table (with each tag's
-    // registered rpc), session.bound_fids[], out_buf, next_fid,
+    // registered rpc), the session's fid table, out_buf,
     // total_ops/total_errors, and reader_active / dead. Held across build + send + dispatch, but DROPPED
     // across the blocking reader recv and the per-rpc sleep (ARCH §21.10 --
     // the #841 elected-reader restoration; never held across a blocking wait).
@@ -370,13 +372,6 @@ struct p9_client {
     // completion or at destroy, both under c->lock, by which point the prior
     // caller has copied out and dropped c->lock. Holds at most one buffer.
     u8                  *done_reply_buf;
-    // Monotonic fid allocator. Starts at root_fid + 1; each
-    // p9_client_alloc_fid returns next_fid then increments. Burned
-    // fids are not reclaimed at v1.0 (32-bit space; plenty for any
-    // realistic session lifetime). Used by dev9p when allocating
-    // fresh fids for walk-derived Spoors. Mutated only under
-    // c->lock.
-    u32                  next_fid;
     // POUNCE per-session capability latch (dev9p_walk_attrs). Twalkgetattr is
     // a Stratum extension; a server that does not implement it (netd's /net,
     // any plain 9P2000.L peer) answers the first probe with Rlerror ENOSYS /
@@ -554,22 +549,27 @@ int  p9_client_handshake(struct p9_client *c,
 // Path operations.
 // =============================================================================
 
-// Walk from `src_fid` to `new_fid` along `nwname` components. Each
+// Walk from `src_fid` to a new fid along `nwname` components. Each
 // component is a (name_ptr, name_len) pair; `names` is `nwname`
 // pointers, `name_lens` is `nwname` lengths. `nwname == 0` clones
-// `src_fid` into `new_fid`. The output qids array is filled with up
-// to `nwname` entries; `*out_nwqid` is set to the actual count.
-// Returns 0 on success.
+// `src_fid`. The new fid's number is taken at the walk's reservation (ARCH
+// 21.12 part 4); *new_fid is it when the walk bound it -- a full walk -- and
+// P9_NOFID otherwise, with nothing left to clunk. The output qids array is
+// filled with up to `nwname` entries; `*out_nwqid` is set to the actual count.
+// The walk is for the calling thread's Proc (part 6: the reserve). Returns 0
+// on success; -P9_E_NFILE with no slot for this caller and nothing to wait
+// for, -P9_E_NOMEM when the table could not grow and no reply is owed.
 int  p9_client_walk(struct p9_client *c,
-                     u32 src_fid, u32 new_fid,
+                     u32 src_fid, u32 *new_fid,
                      u16 nwname,
                      const u8 *const *names, const size_t *name_lens,
                      u16 *out_nwqid, struct p9_qid *out_qids);
 
 #ifdef KERNEL_TESTS
-// Convenience: walk a single component from `src_fid` to `new_fid`.
+// Convenience: walk a single component from `src_fid`; *new_fid as
+// p9_client_walk's.
 int  p9_client_walk_one(struct p9_client *c,
-                         u32 src_fid, u32 new_fid,
+                         u32 src_fid, u32 *new_fid,
                          const u8 *name, size_t name_len,
                          struct p9_qid *out_qid);
 #endif // KERNEL_TESTS
@@ -577,13 +577,13 @@ int  p9_client_walk_one(struct p9_client *c,
 // Fused walk+getattr (POUNCE, Twalkgetattr 140; docs/POUNCE-DESIGN.md):
 // p9_client_walk's contract PLUS each walked component's full attribute
 // record in out_attrs[i] (caller capacity >= nwname). new_fid may be
-// P9_NOFID: the walk-QUERY form -- the server walks + samples and binds
-// NOTHING (nothing to clunk; the 1-RPC stat). A real new_fid binds ONLY
-// on a full walk (nwqid == nwname); a partial walk returns the walked
-// prefix's qids+attrs with new_fid unbound. Returns 0 on success (which
+// NULL: the walk-QUERY form -- the server walks + samples and binds
+// NOTHING (nothing to clunk; the 1-RPC stat). Otherwise the new fid binds
+// ONLY on a full walk (nwqid == nwname); a partial walk returns the walked
+// prefix's qids+attrs with *new_fid P9_NOFID. Returns 0 on success (which
 // includes a partial walk -- the caller checks *out_nwqid).
 int  p9_client_walkgetattr(struct p9_client *c,
-                           u32 src_fid, u32 new_fid,
+                           u32 src_fid, u32 *new_fid,
                            u64 request_mask,
                            u16 nwname,
                            const u8 *const *names, const size_t *name_lens,
@@ -605,12 +605,22 @@ int  p9_client_clunk(struct p9_client *c, u32 fid);
 #endif // KERNEL_TESTS
 
 // Fire-and-forget clunk (FID-LIFECYCLE async-clunk): send the Tclunk, do NOT
-// block on Rclunk. The fid unbinds at send (I-11; the number is never reused);
-// the ownerless Rclunk drains via a later op's elected reader (I-10, the #845
-// Tflush discipline). For the hot close path (dev9p_close) where the submitter
-// need not wait for the release. Returns 0 on send; -P9_E_AGAIN and -P9_E_IO as
-// p9_client_clunk.
+// block on Rclunk. The fid unbinds at send (I-11; its slot, and so its number,
+// stays reserved until the Rclunk is read); the ownerless Rclunk drains via a
+// later op's elected reader (I-10, the #845 Tflush discipline). For the hot
+// close path (dev9p_close) where the submitter need not wait for the release.
+// The Tclunk is for the calling thread's Proc. Returns 0 on send; -P9_E_AGAIN
+// and -P9_E_IO as p9_client_clunk.
 int  p9_client_clunk_async(struct p9_client *c, u32 fid);
+
+// p9_client_clunk_async for a Tclunk sent on another's behalf: the closer's,
+// for the close that queued it, whose class `exempt` records (ARCH 21.12
+// part 6).
+int  p9_client_clunk_async_for(struct p9_client *c, u32 fid, bool exempt);
+
+// The calling thread's Proc is exempt from the resource floor
+// (proc_resource_exempt): the class a walk or a Tclunk it makes carries.
+bool p9_client_caller_exempt(void);
 
 // p9_client_clunk_async for a caller no kill can pull out of a wait (ARCH
 // 8.8.1.1): it never waits for the server. -P9_E_AGAIN, with the fid STILL
@@ -741,17 +751,6 @@ int  p9_client_renameat(struct p9_client *c, u32 olddirfid,
 
 int  p9_client_unlinkat(struct p9_client *c, u32 dfid,
                          const u8 *name, size_t name_len, u32 flags);
-
-// =============================================================================
-// Fid allocator (P5-attach-dev consumer).
-// =============================================================================
-
-// Allocate a fresh fid for a walk-derived Spoor. Returns a u32 fid
-// value that has not been previously returned by this allocator on
-// this client. Caller uses it as the `new_fid` arg to walk. v1.0
-// monotonic; no reclaim. Returns P9_NOFID if the 32-bit space is
-// exhausted (in practice, never).
-u32 p9_client_alloc_fid(struct p9_client *c);
 
 // =============================================================================
 // Query helpers.
@@ -930,8 +929,12 @@ void p9_client_mark_devgone(struct p9_client *c);
                               // is still bound; FID-LIFECYCLE section 9). Nothing
                               // reached the server; the session is intact.
 #define P9_E_NFILE   23       // ENFILE (== T_E_NFILE): a walk naming a new fid found
-                              // the session's fid table full of bound fids, with no
-                              // reply owed that would free a slot (ARCH 21.12).
+                              // no slot below its limit (the cap, or the reserve
+                              // boundary), with no reply owed it may wait for
+                              // (ARCH 21.12).
+#define P9_E_NOMEM   12       // ENOMEM (== T_E_NOMEM): a walk naming a new fid needed
+                              // the table to grow, the chunk could not be had, and no
+                              // reply is owed (ARCH 21.12 part 3).
 #define P9_E_INTR     4       // EINTR (== T_E_INTR); item 11 caught-note unwind of a
                               // blocked client read/wait -- the thread LIVES, the note
                               // delivers at its EL0-return tail (11b-9p, ARCH 8.8.3)

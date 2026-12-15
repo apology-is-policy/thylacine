@@ -24,8 +24,24 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-10
+updated: 2026-12-15
 ---
+## The walk takes its number; the class (FT-3a1, 2026-12-15; ARCH 21.12 parts 3, 4, 6)
+
+`p9_client_walk(c, src, &new_fid, ..)` and `p9_client_walkgetattr(c, src, &new_fid or
+NULL, ..)` no longer take a caller's number: the session takes the lowest FREE slot at
+the reservation ([[sub-kernel-ninep-session]]) and `*new_fid` is the bound number, or
+`P9_NOFID` when nothing bound. `p9_client_alloc_fid` and `c->next_fid` are gone. The walk
+is for the calling thread's Proc: `p9_client_caller_exempt()` (`proc_resource_exempt` of
+`current_thread()->proc`) is the class its reservation records. `client_await_slot_locked(c,
+exempt)` asks `p9_session_fid_room`, which grows the table first: FREE proceeds, OWED
+pumps, STAGED parks, FULL is `-P9_E_NFILE`, NOMEM is `-P9_E_NOMEM` (`P9_E_NOMEM` = 12); and
+`client_await_walk_locked` re-asks both the tag and the slot after either wait. A Tclunk is
+for the caller (`p9_client_clunk_async`, `_nowait`, `p9_client_clunk`) or for a named
+class (`p9_client_clunk_async_for`, the closer's). The orphan sink takes the binding walk's
+class (`p9_orphan_sink_fn(arg, fid, exempt)`, from `p9_dispatch_result.bound_exempt`). An
+async build's `-P9_E_NOMEM` completes the op as `-P9_E_AGAIN` and `-P9_E_NFILE` do.
+
 ## A walk that finds the fid table full (FT-2, 2026-11-30; ARCH 21.12)
 
 A walk naming a new fid needs a tag and a fid slot under one lock hold. `p9_client_walk`,
@@ -847,8 +863,8 @@ The discipline lives in [[lock-9p-client-c-lock]]; load-bearing here:
 Enforcement sites: the register-then-observe parks + `client_mark_dead_locked`'s
 total wake (I-9); `alloc_tag`/`clear_outstanding` + the
 `awaiting_flush`/`abandoned`/`abort_unsent` retirement discipline (I-10);
-`p9_session_send_clunk`'s send-time unbind + the monotonic fid allocator
-(I-11).
+`p9_session_send_clunk`'s send-time unbind + a number handed out only while its slot is
+FREE (I-11).
 
 ## Error paths
 

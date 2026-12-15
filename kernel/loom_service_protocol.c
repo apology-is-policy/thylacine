@@ -148,7 +148,12 @@ int loom_private_protocol_prepare(struct Loom *l, struct loom_service_ref target
     rc = p9_client_init_preallocated(&p->client, 0, msize, unused,
                                      p->recv_storage, msize, p->send_storage, msize);
     if (rc) { rc = -T_E_INVAL; goto fail; }
-    if (fault == 4 || p9_session_reserve_tags(&p->client.session, tags)) { rc = -T_E_NOMEM; goto fail; }
+    // Each ledger slot holds at most one fid: a private walk never grows the
+    // fid table past them, so it allocates nothing after this.
+    if (fault == 4 || p9_session_reserve_tags(&p->client.session, tags) ||
+        p9_session_reserve_fids(&p->client.session, LOOM_SERVICE_SLOT_COUNT)) {
+        rc = -T_E_NOMEM; goto fail;
+    }
     rc = p9_client_progress_bind(&p->client, &p->progress,
              p9_srvconn_progress_ops(p->admission.conn), identity.access.principal_id, deadline);
     if (rc) { rc = -T_E_INVAL; goto fail; }

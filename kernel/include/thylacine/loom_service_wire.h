@@ -13,6 +13,9 @@ struct loom_service_wire {
     u8 *payload; // retained resolved kernel extent; never shared SQE storage
     struct loom_service_reply_expect expect;
     bool built, local_again;
+    // The submitter is exempt (proc_resource_exempt), captured at prepare:
+    // the class its walk's and Tclunk's fid slots carry (ARCH 21.12 part 6).
+    bool exempt;
 };
 // Sole scope driver only, outside Ll. Callback/container MUST remain alive
 // through this call and merely capture; it must never free its owner. Begin

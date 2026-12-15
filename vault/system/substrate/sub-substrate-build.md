@@ -33,8 +33,17 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-15
 ---
+## The fid cap check (2026-12-15)
+
+`tools/check-fid-cap.py`, run in the kernel build's textual checks after the device-access
+form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
+`P9_SESSION_FIDS_MAX` (`kernel/include/thylacine/9p_session.h`) with Stratum's
+`STM_9P_MAX_FIDS` (`include/stratum/9p.h`); a difference, a missing or doubled define, or
+an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
+rather than copied).
+
 ## Purpose
 
 Produce the bootable image: kernel ELF + flat binary, the native and Rust

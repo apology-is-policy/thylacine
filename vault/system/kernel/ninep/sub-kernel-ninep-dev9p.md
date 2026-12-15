@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-11-30
+updated: 2026-12-15
 ---
 ## ENFILE crosses the walk by value (FT-2, 2026-11-30)
 
@@ -381,7 +381,7 @@ under `wb_lock` ([[lock-dev9p-wb-priv]]).
    (`larder_qid_staled_since` over the G4 ring since `fid_gen`) PARKS in
    the client's dir-fid cache instead of clunking; everything else takes
    `dev9p_clunk_fid` (fire-and-forget; the fid unbinds at send and its
-   number is never reused; the ownerless Rclunk drains via a later op's
+   number is not reused before its Rclunk is read; the ownerless Rclunk drains via a later op's
    reader). Dedup/evict victims from the park are clunked the same way,
    outside the table lock.
 
@@ -410,8 +410,13 @@ under `wb_lock` ([[lock-dev9p-wb-priv]]).
 ### walk and walk_attrs (POUNCE)
 
 `dev9p_walk` (the plain per-component path): Walkqid carrier allocated
-FIRST (the F3 resource-order rule — an OOM must not consume a fid number),
-then `p9_client_alloc_fid` (monotonic, never reused), then the wire walk.
+FIRST (the F3 resource-order rule: consume what can be released in order),
+then the wire walk, which takes the new fid's number at its reservation
+(`p9_client_walk(.., &new_fid, ..)`, ARCH 21.12 part 4; since FT-3a1, 2026-12-15, the
+seven walk sites -- `dev9p_walk`, `dev9p_walk_attrs`, `dev9p_open_cached`, the mkdir arm
+of `dev9p_create`, `co_bind`, `co_read_live`, `dev9p_lock_owner` -- read the number back
+and a walk that binds nothing leaves `P9_NOFID`; `-P9_E_NOMEM` crosses by value as
+`ENOMEM`, beside `ENFILE`).
 Partial walk (`nwqid != nname`) is a hard failure at this arm. The walked
 priv inherits `attached_owner` and refs it.
 

@@ -80,7 +80,7 @@ static struct loom_ready_interest ready_scan(struct loom_service_protocol *p,u64
             // and only IO reads it (ARCH 21.12); a full table of bound fids
             // submits, and the build answers ENFILE.
             enum p9_slot_room slot=o->program.operation==P9_TWALK ?
-                p9_session_slot_room(&p->client.session) : P9_SLOT_FREE;
+                p9_session_slot_room(&p->client.session,o->program.wire.exempt) : P9_SLOT_FREE;
             bool slot_wait=slot==P9_SLOT_OWED || slot==P9_SLOT_STAGED;
             if(!clunk_wait && !slot_wait)action=LREADY_SUBMIT;
         }

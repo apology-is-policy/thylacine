@@ -1241,6 +1241,9 @@ void test_dev9p_close_clunks_owned_fid(void) {
     const char *name = "file";
     struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
     walkqid_free(w);
+    // The walk took the lowest free number: the root holds 0.
+    u32 wf = dev9p_priv_of(nc)->fid;
+    TEST_EXPECT_EQ((u64)wf, (u64)1, "the walk's fid is the lowest free slot");
 
     // Capture inflight count before close (should be 0 — walk completed).
     size_t before = p9_session_inflight(&fx_client()->session);
@@ -1251,8 +1254,8 @@ void test_dev9p_close_clunks_owned_fid(void) {
     // #845 ownerless drain). The single-slot loopback has no later op, so the
     // deferred reply is verified by driving the reader pump explicitly (exactly
     // what the next real op does).
-    TEST_ASSERT(!p9_session_fid_bound(&fx_client()->session, 1),
-                 "walk-allocated fid 1 is unbound at send (async-clunk)");
+    TEST_ASSERT(!p9_session_fid_bound(&fx_client()->session, wf),
+                 "the walk's fid is unbound at send (async-clunk)");
     size_t after_send = p9_session_inflight(&fx_client()->session);
     TEST_EXPECT_EQ((u64)after_send, (u64)(before + 1),
                     "async-clunk leaves the Tclunk outstanding (deferred, not synchronous)");
@@ -10682,11 +10685,10 @@ void test_dev9p_cached_open_lock(void) {
 // A fid as a peer's install would leave it: bound on the session, so a request
 // naming it reaches the wire and the close that clunks it is answered.
 static u32 co_peer_fid(void) {
-    u32 fid = p9_client_alloc_fid(fx_client());
-    if (fid == P9_NOFID) return P9_NOFID;
+    u32 fid = P9_NOFID;
     u16 nwqid = 0;
     struct p9_qid qids[1];
-    if (p9_client_walk(fx_client(), /*root_fid=*/0, fid, 0, NULL, NULL, &nwqid, qids) != 0)
+    if (p9_client_walk(fx_client(), /*root_fid=*/0, &fid, 0, NULL, NULL, &nwqid, qids) != 0)
         return P9_NOFID;
     return fid;
 }

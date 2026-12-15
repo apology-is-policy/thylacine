@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-08
+updated: 2026-12-15
 ---
 ## A closer entry may be a job alone (B-3h2, 2026-10-29)
 
@@ -89,6 +89,11 @@ Tclunk is sent.
   client's orphan sink (`attached_orphan_sink`), so no walk runs on the
   client without a place for a flushed walk's late fid. Every production
   publisher goes through it (SYS_ATTACH_9P, `srvconn_attach_dev9p_root`).
+- Each closer entry records its Tclunk's class (`p9_closer_entry.exempt`, FT-3a1,
+  2026-12-15): `p9_attached_defer_close` the caller's (`p9_client_caller_exempt`, the close
+  that queued it), `attached_orphan_sink` the binding walk's; `closer_send` sends it with
+  `p9_client_clunk_async_for`, so the Tclunk's reservation carries the right class at the
+  reserve boundary (ARCH 21.12 part 6).
 - The closer: `p9_attached_defer_clunk(a, fid)` queues a bound fid whose
   Tclunk the caller could not send (`-P9_E_AGAIN` from the client), taking a
   session reference; it never sleeps (a non-blocking `kmalloc`, a leaf

@@ -38,15 +38,18 @@ static int loom_private_wire_build(struct p9_session *s,u8 *out,size_t cap,void 
            (n==2 && w->component[0]=='.' && w->component[1]=='.'))return -T_E_INVAL;
         for(u16 i=0;i<n;++i)if(!w->component[i] || w->component[i]=='/')return -T_E_INVAL;
         const u8 *name=w->component;size_t len=n;names=n?1:0;
-        new_fid=w->new_fid;
         // An async walk cannot wait for a fid slot here (ARCH 21.12): READY
         // holds a queued walk back while one is owed, so IO reads the reply.
-        switch(p9_session_slot_room(s)) {
+        // The number is the walk's slot, taken by this build (part 4).
+        switch(p9_session_fid_room(s,w->exempt)) {
         case P9_SLOT_OWED:case P9_SLOT_STAGED:return -P9_E_AGAIN;
         case P9_SLOT_FULL:return -P9_E_NFILE;
-        case P9_SLOT_FREE:break;
+        case P9_SLOT_NOMEM:return -P9_E_NOMEM;
+        case P9_SLOT_FREE:case P9_SLOT_GROW:break;
         }
-        rc=p9_session_send_walk(s,out,cap,w->fid,new_fid,names,&name,&len);break;
+        rc=p9_session_send_walk(s,out,cap,w->fid,w->exempt,&new_fid,names,&name,&len);
+        if(rc>0)w->new_fid=new_fid;
+        break;
     }
     case P9_TLOPEN:
         if(w->mode>2)return -T_E_INVAL;
@@ -56,7 +59,7 @@ static int loom_private_wire_build(struct p9_session *s,u8 *out,size_t cap,void 
     case P9_TWRITE:
         rc=p9_session_send_write(s,out,cap,w->fid,w->offset,count,w->payload);break;
     case P9_TCLUNK:
-        rc=p9_session_send_clunk(s,out,cap,w->fid);break;
+        rc=p9_session_send_clunk(s,out,cap,w->fid,w->exempt);break;
     default:return -T_E_OPNOTSUPP;
     }
     if(rc<=0)return rc;

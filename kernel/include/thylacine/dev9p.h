@@ -20,8 +20,8 @@
 //
 // Each `dev9p`-backed Spoor carries a `struct dev9p_priv` in its
 // `aux` field with (client, fid) — the client pointer + the 9P fid
-// this Spoor represents. Walk allocates a fresh fid via the client's
-// monotonic allocator; close clunks the fid.
+// this Spoor represents. A walk takes a fresh fid, whose number is
+// its slot in the session's fid table (ARCH 21.12); close clunks the fid.
 //
 // Lifecycle ownership (v1.0):
 //
@@ -379,9 +379,9 @@ void dev9p_init(void);
 // Spoor does NOT clunk root_fid (the caller manages the root fid +
 // client lifecycle).
 //
-// Subsequent walks through this Spoor allocate fresh fids via
-// `p9_client_alloc_fid`; those walk-derived Spoors have
-// `fid_owned = true` and clunk their fids on close.
+// Subsequent walks through this Spoor take fresh fids (p9_client_walk);
+// those walk-derived Spoors have `fid_owned = true` and clunk their
+// fids on close.
 //
 // Returns NULL on:
 //   - client == NULL or not in OPEN state

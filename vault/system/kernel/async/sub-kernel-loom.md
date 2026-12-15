@@ -82,12 +82,27 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-08
+updated: 2026-12-15
 ---
+## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
+
+`loom_private_io_prepare` records the submitter's class in the wire
+(`loom_service_wire.exempt = proc_resource_exempt(p)`), since the executor builds as
+kproc, which is exempt; a WALK's `new_fid` stays `P9_NOFID` until the wire build, which asks
+`p9_session_fid_room(s, exempt)` (NOMEM answers `-P9_E_NOMEM`) and writes the number
+`p9_session_send_walk` took back into the wire; admission no longer requires one, and
+`loom_fid_commit_walk` binds the ledger node to it after the reply. READY asks
+`p9_session_slot_room(s, exempt)`. A Tclunk's build passes the same class. The protocol
+session reserves its one fid chunk up front (`p9_session_reserve_fids(..,
+LOOM_SERVICE_SLOT_COUNT)`, beside `reserve_tags`), so a private walk never allocates.
+`fid_duplicate` no longer counts a node with `LFID_CLUNKING`: the session may hand its
+number to a new walk once the Rclunk is read, before this ledger commits the clunk; until
+the Tclunk's build the fid is bound in the session, which hands nobody its number.
+
 ## A walk on a full fid table (FT-2, 2026-11-30; ARCH 21.12)
 
 An async walk cannot wait for a fid slot in its build. The wire build
-(`kernel/loom_service_wire.c`) asks `p9_session_slot_room`: OWED or STAGED answers the
+(`kernel/loom_service_wire.c`) asks `p9_session_fid_room`: OWED or STAGED answers the
 retryable `-P9_E_AGAIN`, and FULL answers `-P9_E_NFILE`. The READY scan
 (`kernel/loom_service_ready.c`) holds a queued `P9_TWALK` back while the room is OWED or
 STAGED, so the engine's IO action reads the reply that frees a slot instead of

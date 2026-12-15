@@ -1515,6 +1515,8 @@ static struct Spoor *dev9p_attach_spec(const char *spec) {
 // the kernel is missing a call: a Linux guest's T2 row reads ENOSYS as its own decline.
 _Static_assert(P9_E_NFILE == T_E_NFILE,
                "a full fid table crosses dev9p's walk by value as ENFILE (ARCH 21.12)");
+_Static_assert(P9_E_NOMEM == T_E_NOMEM,
+               "a fid table that could not grow crosses dev9p's walk as ENOMEM (ARCH 21.12)");
 static int dev9p_walk_reason(int rc) {
     return (rc == -T_E_NOSYS || rc == -T_E_OPNOTSUPP) ? -T_E_IO : rc;
 }
@@ -1530,30 +1532,21 @@ static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
     if (nname < 0 || nname > (int)P9_MAX_WALK) { dev_walk_failed(-T_E_INVAL); return NULL; }
 
     // F3 close (P5-stratumd-stub-bringup audit): allocate the Walkqid
-    // carrier FIRST so a SLUB OOM here doesn't consume a fid number
-    // from the client's monotonic allocator. (The fid pool wrap-around
-    // is benign at v1.0 — the counter is monotonic over a u32 range —
-    // but the discipline of "consume resources in the order they can
-    // be released" is the right shape.)
+    // carrier FIRST, before the walk takes a fid slot: consume resources in
+    // the order they can be released.
     int max_qids = (nname == 0) ? 1 : nname;
     struct Walkqid *w = walkqid_alloc(max_qids);
     if (!w) { dev_walk_failed(-T_E_NOMEM); return NULL; }
 
-    // Allocate a fresh fid for the destination.
-    u32 new_fid = p9_client_alloc_fid(src_priv->client);
-    if (new_fid == P9_NOFID) {
-        dev_walk_failed(-T_E_MFILE);
-        walkqid_free(w);
-        return NULL;
-    }
-
-    // Issue the 9P walk. nname=0 → clone; nname>0 → walk path.
+    // Issue the 9P walk. nname=0 → clone; nname>0 → walk path. The walk takes
+    // the destination's number (ARCH 21.12 part 4).
+    u32 new_fid = P9_NOFID;
     int rc;
     if (nname == 0) {
         // Clone: walk with empty name list.
         u16 nwqid = 0;
         struct p9_qid qids[P9_MAX_WALK];
-        rc = p9_client_walk(src_priv->client, src_priv->fid, new_fid,
+        rc = p9_client_walk(src_priv->client, src_priv->fid, &new_fid,
                               0, NULL, NULL, &nwqid, qids);
         if (rc != 0) {
             dev_walk_failed(dev9p_walk_reason(rc));
@@ -1576,7 +1569,7 @@ static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
         // Cast: const char ** → const u8 *const *. The codec
         // treats names as opaque bytes (it doesn't require NUL
         // termination — the explicit length arg defines extent).
-        rc = p9_client_walk(src_priv->client, src_priv->fid, new_fid,
+        rc = p9_client_walk(src_priv->client, src_priv->fid, &new_fid,
                               (u16)nname, (const u8 *const *)name,
                               lens, &nwqid, qids);
         if (rc != 0) {
@@ -1970,27 +1963,18 @@ static struct Walkqid *walk_attrs_pass(struct Spoor *c, struct Spoor *nc,
         return NULL;
     }
 
-    // Bind form allocates the destination fid; query form sends P9_NOFID.
-    // A fid NUMBER consumed by a walk that then goes partial (never bound
-    // server-side) is abandoned, exactly like dev9p_walk's failure paths —
-    // benign under the monotonic-u32 allocator (numbers are never reused).
+    // Bind form takes the destination fid at the walk; query form sends
+    // P9_NOFID. A walk that goes partial bound nothing: new_fid stays
+    // P9_NOFID and its slot is free again.
     u32 new_fid = P9_NOFID;
-    if (nc) {
-        new_fid = p9_client_alloc_fid(src_priv->client);
-        if (new_fid == P9_NOFID) {
-            dev_walk_failed(-T_E_MFILE);
-            kfree(attrs);
-            walkqid_free(w);
-            return NULL;
-        }
-    }
 
     // L1c populate guard: capture the Larder gen BEFORE the RPC so a concurrent
     // own-write that invalidates during the walk skips our (now-stale) install.
     u64 wga_seq0 = larder_gen_snapshot(&src_priv->client->larder);
     u16 nwqid = 0;
     struct p9_qid qids[P9_MAX_WALK];
-    int rc = p9_client_walkgetattr(src_priv->client, src_priv->fid, new_fid,
+    int rc = p9_client_walkgetattr(src_priv->client, src_priv->fid,
+                                   nc ? &new_fid : NULL,
                                    P9_GETATTR_BASIC | P9_GETATTR_GEN, (u16)nname,
                                    (const u8 *const *)name, name_lens,
                                    &nwqid, qids, attrs);
@@ -2006,8 +1990,7 @@ static struct Walkqid *walk_attrs_pass(struct Spoor *c, struct Spoor *nc,
         // exactly what keeps them out (L1e, the cacheability gate). Latch it
         // for the session and hand the resolver the fallback sentinel -- this
         // is NOT a walk failure
-        // (nothing about the path was learned). The abandoned new_fid number
-        // is benign (monotonic allocator).
+        // (nothing about the path was learned). Nothing was bound.
         //
         // EOPNOTSUPP IS THE SECOND SPELLING, and this comment predicted it
         // before a server that used it existed: "a future foreign server
@@ -2303,13 +2286,11 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
     if (!client->loose) {
         struct p9_attr *attrs = kmalloc(sizeof(struct p9_attr) * (size_t)nname, 0);
         if (!attrs) return NULL;
-        // A number a walk that fails or goes partial never binds is abandoned
-        // (the monotonic allocator never reuses one).
-        cofid = p9_client_alloc_fid(client);
-        if (cofid == P9_NOFID) { kfree(attrs); return NULL; }
+        // A walk that fails or goes partial binds nothing: cofid stays
+        // P9_NOFID.
         u16 nwqid = 0;
         struct p9_qid qids[P9_MAX_WALK];
-        int rc = p9_client_walkgetattr(client, src_priv->fid, cofid,
+        int rc = p9_client_walkgetattr(client, src_priv->fid, &cofid,
                                        P9_GETATTR_BASIC | P9_GETATTR_GEN, (u16)nname,
                                        (const u8 *const *)names, name_lens,
                                        &nwqid, qids, attrs);
@@ -2604,17 +2585,12 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
             return NULL;
         }
 
-        u32 dir_fid = p9_client_alloc_fid(p->client);
-        if (dir_fid == P9_NOFID) {
-            p->create_errno = -T_E_NOMEM;         // #99 F3: fid pool exhausted (dir created)
-            return NULL;                          // dir created; can't open it
-        }
-
+        u32 dir_fid = P9_NOFID;
         const u8 *names[1] = { (const u8 *)name };
         size_t   lens[1]  = { name_len };
         u16 nwqid = 0;
         struct p9_qid wq[1];
-        rc = p9_client_walk(p->client, p->fid, dir_fid, 1,
+        rc = p9_client_walk(p->client, p->fid, &dir_fid, 1,
                              (const u8 *const *)names, lens, &nwqid, wq);
         if (rc != 0 || nwqid != 1) {
             p->create_errno = (rc != 0) ? rc : -T_E_IO;  // #99 F3: dir created; walk-to-child failed
@@ -3028,7 +3004,8 @@ static int dev9p_close(struct Spoor *c) {
     if (p->fid_owned && !handed) {
         // Walk-derived Spoor: clunk the fid. FID-LIFECYCLE async-clunk -- the
         // Tclunk goes fire-and-forget (no thread is parked for the clunk RTT; the
-        // fid unbinds at send + its number is never reused, and the ownerless
+        // fid unbinds at send + its number is not reused before the Rclunk is
+        // read, and the ownerless
         // Rclunk drains via a later op's reader, the #845 discipline). The clunk
         // also releases what locks the fid still holds, for a close that could
         // not wait for its unlock. This thread may be anyone's, so where the
@@ -3673,13 +3650,12 @@ static int co_bind(struct dev9p_priv *p) {
     }
     struct p9_attr *attrs = kmalloc(sizeof(struct p9_attr) * (size_t)nname, 0);
     if (!attrs) return -T_E_NOMEM;
-    u32 nf = p9_client_alloc_fid(p->client);
-    if (nf == P9_NOFID) { kfree(attrs); return -T_E_NOMEM; }
+    u32 nf = P9_NOFID;
     struct larder *l = &p->client->larder;
     u64 seq0 = larder_gen_snapshot(l);
     u16 nwqid = 0;
     struct p9_qid qids[P9_MAX_WALK];
-    int rc = p9_client_walkgetattr(p->client, sp->fid, nf,
+    int rc = p9_client_walkgetattr(p->client, sp->fid, &nf,
                                    P9_GETATTR_BASIC | P9_GETATTR_GEN, (u16)nname,
                                    (const u8 *const *)names, lens, &nwqid, qids, attrs);
     if (rc != 0 || nwqid != (u16)nname) {   // nothing bound
@@ -3728,11 +3704,10 @@ static int co_read_live(struct dev9p_priv *p) {
     if (__atomic_load_n(&p->co_rfid, __ATOMIC_ACQUIRE) != P9_NOFID) return 0;
     int br = co_bind(p);
     if (br != 0) return br;
-    u32 nf = p9_client_alloc_fid(p->client);
-    if (nf == P9_NOFID) return -T_E_NOMEM;
+    u32 nf = P9_NOFID;
     u16 nwqid = 0;
     struct p9_qid qids[P9_MAX_WALK];
-    int rc = p9_client_walk(p->client, lock_fid(p), nf, 0, NULL, NULL, &nwqid, qids);
+    int rc = p9_client_walk(p->client, lock_fid(p), &nf, 0, NULL, NULL, &nwqid, qids);
     if (rc != 0) return lock_wire_errno(rc);    // nothing bound
     struct p9_qid qid;
     u32 iounit = 0;
@@ -3959,17 +3934,15 @@ static struct Spoor *dev9p_lock_owner(struct Spoor *c, int *err) {
     struct Spoor *nc = spoor_clone(c);
     if (!nc) return NULL;
     struct dev9p_priv *np = NULL;
-    u32 nf = p9_client_alloc_fid(p->client);
-    if (nf != P9_NOFID) {
-        u16 nwqid = 0;
-        struct p9_qid qids[P9_MAX_WALK];
-        int rc = p9_client_walk(p->client, fid, nf, 0, NULL, NULL, &nwqid, qids);
-        if (rc == 0) {
-            np = priv_alloc(p->client, nf, /*fid_owned=*/true, p->attached_owner);
-            if (!np) dev9p_clunk_fid(p->client, p->attached_owner, nf);
-        } else {
-            *err = co_bind_lock_errno(lock_wire_errno(rc));
-        }
+    u32 nf = P9_NOFID;
+    u16 nwqid = 0;
+    struct p9_qid qids[P9_MAX_WALK];
+    int rc = p9_client_walk(p->client, fid, &nf, 0, NULL, NULL, &nwqid, qids);
+    if (rc == 0) {
+        np = priv_alloc(p->client, nf, /*fid_owned=*/true, p->attached_owner);
+        if (!np) dev9p_clunk_fid(p->client, p->attached_owner, nf);
+    } else {
+        *err = co_bind_lock_errno(lock_wire_errno(rc));
     }
     if (!np) {
         nc->aux = NULL;    // still c's shallow copy: never close through it

@@ -79,15 +79,15 @@ Eleven throwaway reachability probes show no claim passes vacuously.
 
 | Spec action | Impl |
 |---|---|
-| `Take(s)` | `p9_session_send_walk` / `p9_session_send_walkgetattr` reserving the slot (`slot_reserve`, `slot_unsent`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` |
+| `Take(s)` | `p9_session_send_walk` / `p9_session_send_walkgetattr` taking the lowest FREE slot below the walker's limit (`walk_slot`) as the fid's number and reserving it (`slot_reserve`, `slot_unsent`, `slot_exempt`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr`; a Loom walk's build in `loom_private_wire_build` |
 | `WPush(s)` / `CPush(s)` | the whole-frame push in `client_send_flow` (before a pending stop parks the sender) or `p9_client_submit_async`, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
 | `WTakeBack(s)` / `CTakeBack(s)` / `KClose(s)` | `CLIENT_SEND_NEVER` -> `client_take_back_unsent_locked` (`abort_unsent` / `retract_unsent`) + a progress signal; the closer kthread's Tclunk for the handed fid |
-| `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`; `BUGGY_REFUSE_AT_ONCE` is the as-built `if (!slot_available(s)) return -1;` mapped to `-P9_E_IO`. The reserve boundary's class rule lands with FT-3a's code |
-| `Grow(s)` / `NoMem(s)` | PENDING, FT-3a's code (ARCH 21.12 part 3): the chunk allocated at the reservation, `-P9_E_NOMEM` with nothing owed, parked or queued |
+| `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`: `slot_room` at the walker's limit with nothing it may wait for -- at the cap no reservation, at the reserve boundary (`P9_FID_RESERVE`, a Proc not `proc_resource_exempt`) no reservation of such a Proc (`n_reserved_nonexempt`); `BUGGY_WAIT_ON_TCB` is the cap's count used at the boundary; `BUGGY_REFUSE_AT_ONCE` is the pre-FT-2 `if (!slot_available(s)) return -1;` mapped to `-P9_E_IO`. The parked and queued terms land with part 7's code |
+| `Grow(s)` / `NoMem(s)` | `p9_session_fid_room`: `P9_SLOT_GROW` -> `fid_grow` (a chunk of `P9_FID_CHUNK` under `c->lock`, kept until destroy); a chunk not had is `slot_wait` over every reservation (`P9_SLOT_OWED` / `P9_SLOT_STAGED`) and `P9_SLOT_NOMEM` -> `-P9_E_NOMEM` with none; `fid_alloc_limit` caps it (`p9_session_reserve_fids` for a private session; tests). The parked and queued terms land with part 7's code |
 | `Park(s)` / `Reclaim(s)` / `KReadN` / `KReadX` | PENDING, FT-3a's code (part 7): the dir-fid and image-cache hand-overs; the pass that drops this session's parked dir fids, then its idle image entries; their ownerless Rclunks; the session's pass count each waiter samples |
-| `Recv(s)` | `P9_SLOT_OWED` -> `client_pump_or_park_locked`; `P9_SLOT_STAGED` -> `client_park_for_progress_locked` (no read); `BUGGY_PUMP_STAGED` pumps on STAGED |
+| `Recv(s)` | `P9_SLOT_OWED` -> `client_pump_or_park_locked`; `P9_SLOT_STAGED` -> `client_park_for_progress_locked` (no read); `BUGGY_PUMP_STAGED` pumps on STAGED. OWED needs a frame of any class on the wire; at the reserve boundary it also needs a reservation of a Proc that is not exempt |
 | `ReplyWalk(s)` | the walk's own Rwalk: `slot_bind`, or `clear_outstanding` -> `slot_release` on a refusal |
-| `Close(s)` / `ReadClunk(s)` | `p9_client_clunk_nowait` / `_async` (the send-time `fid_unbind` + `slot_reserve`) / the ownerless Rclunk in `demux_frame_locked` -> `clear_outstanding` |
+| `Close(s)` / `ReadClunk(s)` | `p9_client_clunk_nowait` / `_async` / `_async_for` (the send-time unbind: the fid's slot BOUND -> RESERVED + `slot_reserve` in the Tclunk's class) / the ownerless Rclunk in `demux_frame_locked` -> `clear_outstanding` -> `slot_release` (the number FREE) |
 | `Use(s)` / `UseDone(s)` | any sync op on a bound fid (`client_run` electing its thread reader) |
 
 Checker: `specs/check-fid-table.sh` (each cfg's verdict by name, the counts

@@ -73,6 +73,7 @@ int loom_private_io_prepare(struct Loom *l,struct Proc *p,const struct loom_sqe 
                        loom_private_operation_prepare(l,scope,s->user_data,s->_resv1[3],now,&o);
     if(rc)return rc;
     o->source=source;o->destination=destination;
+    o->program.wire.exempt=proc_resource_exempt(p);
     if(kind==P9_TREAD || kind==P9_TWRITE || (kind==P9_TWALK && s->len)) {
         if(!s->len)rc=io_empty(l,s->buf_idx_or_off,s->_resv1[0]);
         else {
@@ -97,10 +98,7 @@ int loom_private_io_prepare(struct Loom *l,struct Proc *p,const struct loom_sqe 
     if(kind==P9_TREAD || kind==P9_TWRITE) {
         o->program.wire.count=s->len;o->program.wire.offset=s->offset;
     } else if(kind==P9_TLOPEN)o->program.wire.mode=(u32)s->offset;
-    else if(kind==P9_TWALK) {
-        o->program.wire.new_fid=p9_client_alloc_fid(&o->protocol->client);
-        if(o->program.wire.new_fid==P9_NOFID){rc=-T_E_NOSPC;goto fail;}
-    }
+    else if(kind==P9_TWALK)o->program.wire.new_fid=P9_NOFID; // taken at the build
     rc=loom_private_program_start(&o->program,&o->program.identity,kind);
     if(rc)goto fail;
     *out=o;return 0;

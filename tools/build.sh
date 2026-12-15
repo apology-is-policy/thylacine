@@ -425,6 +425,15 @@ build_kernel() {
         || { echo "==> device-access form check FAILED -- reach device memory through" >&2
              echo "    io_read*/io_write* (arch/arm64/mmio.h)" >&2
              exit 1; }
+    # The fid table's cap is Stratum's STM_9P_MAX_FIDS (ARCH 21.12 part 3),
+    # compared with Stratum's header rather than copied. Textual, fatal,
+    # self-testing.
+    echo "==> fid table cap check"
+    python3 "$REPO_ROOT/tools/check-fid-cap.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-fid-cap.py" --stratum "$(stratum_src_dir)" \
+        || { echo "==> fid table cap check FAILED -- P9_SESSION_FIDS_MAX must equal" >&2
+             echo "    Stratum's STM_9P_MAX_FIDS (include/stratum/9p.h)" >&2
+             exit 1; }
     echo "==> Kernel built: $KERNEL_BUILD/thylacine.elf"
     ledger "kernel ELF: BUILT ($build_type, sanitize='${sanitize_cmake:-none}', tests=$kernel_tests)"
     ls -la "$KERNEL_BUILD/thylacine.elf"

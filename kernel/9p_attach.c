@@ -217,7 +217,7 @@ struct p9_attached *p9_attached_create(
     return a;
 }
 
-static int attached_orphan_sink(void *arg, u32 fid);
+static int attached_orphan_sink(void *arg, u32 fid, bool exempt);
 
 struct Spoor *p9_attached_root_spoor(struct p9_attached *a) {
     if (!a) return NULL;
@@ -529,6 +529,9 @@ struct p9_closer_entry {
     struct p9_closer_entry *next;
     u32                     fid;
     struct p9_close_job    *job;     // NULL: a Tclunk alone
+    // The Tclunk is for an exempt Proc: the queuing close's class, or for an
+    // orphan the walk's (ARCH 21.12 part 6). Its reservation carries it.
+    bool                    exempt;
 };
 
 struct p9_closer {
@@ -610,8 +613,9 @@ int p9_attached_defer_close(struct p9_attached *a, u32 fid,
     if (!a || a->magic != P9_ATTACHED_MAGIC) return -1;
     struct p9_closer_entry *e = closer_entry_alloc();
     if (!e) return -1;
-    e->fid = fid;
-    e->job = job;
+    e->fid    = fid;
+    e->job    = job;
+    e->exempt = p9_client_caller_exempt();
     p9_attached_ref(a);          // the entry's; the caller's own keeps it above 0
     spin_lock(&g_closer_lock);
     closer_enqueue_locked(a, e);
@@ -650,7 +654,7 @@ static bool attached_tryref(struct p9_attached *a) {
 // spawns (a thread's stack allocation and the Proc table lock): with every
 // closer busy and the last spawn failed, the entry waits for the next
 // hand-off, or for a closer to finish its session.
-static int attached_orphan_sink(void *arg, u32 fid) {
+static int attached_orphan_sink(void *arg, u32 fid, bool exempt) {
     struct p9_attached *a = (struct p9_attached *)arg;
     if (!a || a->magic != P9_ATTACHED_MAGIC) return -1;
     struct p9_closer_entry *e = closer_entry_alloc();
@@ -665,8 +669,9 @@ static int attached_orphan_sink(void *arg, u32 fid) {
         return -1;
     }
     if (!attached_tryref(a)) { kfree(e); return -1; }
-    e->fid = fid;
-    e->job = NULL;
+    e->fid    = fid;
+    e->job    = NULL;
+    e->exempt = exempt;
     spin_lock(&g_closer_lock);
     closer_enqueue_locked(a, e);
     spin_unlock(&g_closer_lock);
@@ -737,10 +742,11 @@ static int closer_never_cond(void *arg) {
 // was taken back: wait for memory, a bounded number of times. Nobody wakes
 // a busy closer's Rendez (kicks go to the idle closer), so each wait runs to
 // its deadline.
-static int closer_send(struct p9_closer *self, struct p9_attached *a, u32 fid) {
+static int closer_send(struct p9_closer *self, struct p9_attached *a, u32 fid,
+                       bool exempt) {
     u64 backoff = CLOSER_RETRY_NS_MIN;
     for (u32 tries = 0;; tries++) {
-        int rc = p9_client_clunk_async(a->client, fid);
+        int rc = p9_client_clunk_async_for(a->client, fid, exempt);
         if (rc != -P9_E_AGAIN || tries >= CLOSER_RETRIES) return rc;
         (void)tsleep(&self->r, closer_never_cond, NULL, timer_now_ns() + backoff);
         backoff *= 2;
@@ -792,7 +798,7 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
         // if a flush still stood then (p9_close_job_lost). A flush a death
         // cancelled keeps its run for the close that follows.
         bool clunk = e->fid != P9_NOFID;
-        int  rc   = clunk ? closer_send(self, a, e->fid) : 0;
+        int  rc   = clunk ? closer_send(self, a, e->fid, e->exempt) : 0;
         bool live = rc != 0 && p9_client_fid_held(a->client, e->fid);
         if (live) p9_clunk_refused(e->fid, rc);
 

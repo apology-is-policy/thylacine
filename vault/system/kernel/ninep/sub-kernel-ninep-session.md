@@ -3,7 +3,7 @@ id: sub-kernel-ninep-session
 type: sub
 title: "9P session state machine (9p_session)"
 parent: moc-kernel-ninep
-code: [kernel/9p_session.c, kernel/include/thylacine/9p_session.h, kernel/test/test_9p_session.c]
+code: [kernel/9p_session.c, kernel/include/thylacine/9p_session.h, kernel/test/test_9p_session.c, kernel/test/test_9p_fid_table.c]
 audit: hard
 guarded-by: [inv-i10, inv-i11]
 validated-by: [spec-9p-client, spec-tag-pool, spec-fid-table, gate-smp]
@@ -12,8 +12,50 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-08
+updated: 2026-12-15
 ---
+## The fid table by slot (FT-3a1, 2026-12-15; ARCH 21.12 parts 3, 4 and 6)
+
+A fid's number is its slot. The table holds one state per number -- `P9_FID_FREE`,
+`P9_FID_RESERVED`, `P9_FID_BOUND` -- in `struct p9_fid_chunk`s of `P9_FID_CHUNK` = 64
+(`state[]` + `n_used`): `fids0` inline, `fid_dir` (64 chunk pointers) allocated with the
+first growth, `n_fid_chunks` allocated, every chunk kept until destroy. Every slot not FREE
+lies in an allocated chunk and is counted once, in `n_bound_fids` or `n_reserved_slots`.
+The root's slot is `root_fid`, which `p9_session_init` requires below 64; the Rattach binds
+it (`fid_bind_root`), and nothing reserves a slot before the session is OPEN.
+
+- **Number at the reservation.** `p9_session_send_walk(s, .., src, exempt, &new_fid, ..)` and
+  `_walkgetattr` (`new_fid` NULL: the query form) take the lowest FREE slot below the
+  walker's limit (`walk_slot` -> `fid_lowest_free`, skipping full chunks), mark it RESERVED
+  and return its number. The old destination gates (not bound, not the root, no live op on
+  it) are structural: a live op names only bound fids and its own reserved slot.
+- **Release.** `slot_release` (from `clear_outstanding`) makes the slot FREE: the Rclunk,
+  the walk's refusal, a take-back, the Rflush of an abandoned walk with no Rwalk before it.
+  `slot_bind(s, t)` makes it BOUND: a walk's full Rwalk (also `honour_late_walk`'s), or the
+  take-back of a Tclunk (`retract_unsent`). `p9_session_send_clunk(.., fid, exempt)` turns
+  the fid's slot BOUND -> RESERVED at the build, so its number is not handed out while the
+  Tclunk is unanswered (I-11).
+- **Growth.** `p9_session_slot_room(s, exempt)` (const) answers FREE, GROW (room only by a
+  chunk), OWED, STAGED or FULL; `p9_session_fid_room(s, exempt)` resolves GROW by
+  `fid_grow` (a non-sleeping kmalloc under the client's lock, up to `P9_SESSION_FIDS_MAX` =
+  4096, Stratum's `STM_9P_MAX_FIDS`, which `tools/check-fid-cap.py` compares at build time)
+  and, the chunk not had, answers OWED or STAGED while any reservation is held, else
+  `P9_SLOT_NOMEM`. `fid_alloc_limit` caps the allocation: 4096 from init, the allocated
+  slots after `p9_session_reserve_fids(s, fids)` (the twin of `reserve_tags`, for an owner
+  that pays for its memory up front: a private Loom session), lowered by tests.
+- **The reserve and the class.** Each reservation records its Proc's class
+  (`p9_outstanding.slot_exempt`; `n_reserved_nonexempt` counts the others). A walker's
+  limit is the cap if exempt, else `P9_SESSION_FIDS_MAX - P9_FID_RESERVE` = 3840. At the
+  limit `slot_wait` waits on every reservation at the cap but only on the reservations of
+  Procs that are not exempt at the reserve boundary (vote M95); OWED needs any frame on the
+  wire. The dispatch result carries the binding walk's class (`bound_exempt`) for an
+  orphan's Tclunk.
+- **Tests' helpers** (KERNEL_TESTS): `p9_session_fill_fids_for_test(s, used)` binds the
+  lowest FREE slots (growing) to a target fill; `p9_session_free_fid_for_test(s, fid)`;
+  `p9_session_n_reserved_nonexempt`, `p9_session_fid_slots`. `test_9p_fid_table.c` holds the
+  five witnesses: reuse only after release, a flushed walk holds its slot, growth, ENOMEM
+  only with nothing owed, the reserve boundary and its class rule.
+
 ## On the wire (R19-R21, 2026-12-08)
 
 Each outstanding entry carries `sent`, false from `mark_outstanding` (its
@@ -31,14 +73,16 @@ Each reservation (`slot_reserve`, FID-LIFECYCLE section 9) starts unsent: `slot_
 on its outstanding entry, counted in the session's `n_unsent_slots`.
 `p9_session_mark_sent(s, tag)` clears the mark once the whole frame is on the wire, and
 returns true only when it changed. `slot_release` clears it too, and the
-reset paths zero the counter. `p9_session_slot_room(s)` answers a walk that names a new
-fid with one of four values:
+reset paths zero the counter. `p9_session_slot_room(s, exempt)` answers a walk that names
+a new fid (the growth and class rules are above):
 
-- `P9_SLOT_FREE` -- bound plus reserved is under `P9_SESSION_MAX_FIDS`.
-- `P9_SLOT_OWED` -- the table is at the cap and some reservation is on the wire
-  (`n_reserved_slots > n_unsent_slots`), so a reply will free or bind a slot.
-- `P9_SLOT_STAGED` -- the table is at the cap and every reservation is still off the wire.
-- `P9_SLOT_FULL` -- nothing is reserved (every slot bound), or the session is foreign or
+- `P9_SLOT_FREE` -- a slot is FREE below the walker's limit.
+- `P9_SLOT_GROW` -- none is, but the table may grow a chunk below the limit.
+- `P9_SLOT_OWED` -- at the limit, a reservation it may wait for is held and some
+  reservation is on the wire (`n_reserved_slots > n_unsent_slots`), so a reply will free
+  or bind a slot.
+- `P9_SLOT_STAGED` -- at the limit, every reservation is still off the wire.
+- `P9_SLOT_FULL` -- nothing it may wait for is reserved, or the session is foreign or
   destroyed.
 
 The four values are the model's guards ([[spec-fid-table]]); the client's waits are in
@@ -94,7 +138,8 @@ retirement rules are mechanically enforced.
   `p9_session_mark_abandoned(tag)`.
 - Queries: `is_open`, `fid_bound`, `inflight`, `has_free_tag` (an op would
   get a tag now: the client asks before every build, ARCH 21.11 part 3),
-  `has_flush_tag`, `async_room`, `n_bound_fids`, `n_reserved_slots`.
+  `has_flush_tag`, `async_room`, `n_bound_fids`, `n_reserved_slots`,
+  `n_reserved_nonexempt`, `fid_slots`.
   `has_free_tag` and `has_flush_tag` may grow the table (the chunk stays), so
   they take a non-const session.
 - `p9_session_reserve_tags(s, tags)` allocates the chunks `tags` tags need and caps
@@ -166,9 +211,8 @@ the client's `inflight[]` array: an entry cleared drops its owner), the
 `async` flag, and, on a flush victim, `flush_tag` -- the tag of its Tflush, so
 `flush_unstage` finds the flush without a search.
 
-**Fid table**: `bound_fids[P9_SESSION_MAX_FIDS]` (**1024** since the #198
-fid-ceiling chain; 256 before), linear scan,
-swap-with-last unbind. `SendClunk` **unbinds at send time** — the canonical
+**Fid table**: the slot table above (4096 since FT-3a1; 1024 after the #198
+fid-ceiling chain, 256 before), indexed by number. `SendClunk` **unbinds at send time** — the canonical
 client discipline: no further op can target the fid even while the Rclunk is
 in flight, and an Rlerror on the clunk leaves it unbound (the client already
 treated it as gone). `send_walk` pre-checks fid-table capacity (RW-4 R-B-F1)
@@ -179,9 +223,8 @@ op that may leave a fid bound when it ends holds a slot of the table
 (`p9_outstanding.holds_slot`, counted in `n_reserved_slots`): a walk naming a
 new fid reserves the slot that fid will bind, and a Tclunk keeps the slot of
 the fid its build unbound until its reply or a take-back. A new reservation
-needs `n_bound_fids + n_reserved_slots` below `P9_SESSION_MAX_FIDS`
-(`slot_available`); a walk's bind or a take-back only turns a reserved slot
-into a bound one (`slot_bind`: release, then `fid_bind`). So bound plus
+needs a FREE slot below the walker's limit (`slot_room`); a walk's bind or a
+take-back only turns a reserved slot into a bound one (`slot_bind`, by number). So bound plus
 reserved never exceeds the table, and neither a walk's Rwalk nor a take-back
 can find it full, even when the caller dropped `c->lock` to park after the
 build. This retired the walk's old dispatch-time capacity race (a peer
@@ -297,7 +340,8 @@ exist — the deferred refinement is noted in place).
 ## Data structures
 
 `struct p9_session`: magic (`0x50395345` "P9SE"), state, root_fid, msize +
-negotiated_msize, `bound_fids[1024]` + count, the tag table (`tags0`, the
+negotiated_msize, the fid table (`fids0`, `fid_dir`, `n_fid_chunks`, `fid_alloc_limit`,
+`n_bound_fids`, `n_reserved_slots`, `n_unsent_slots`, `n_reserved_nonexempt`), the tag table (`tags0`, the
 inline `struct p9_tag_chunk`; `tag_dir`, `n_chunks`; the counters `n_active`,
 `n_flush`, `n_async`; the limits `ops_max`, `async_max`, `tag_limit`),
 monotonic `next_op_id`, sent/completed counters. `struct p9_tag_chunk`: 64
@@ -308,8 +352,8 @@ own count, which caps both walk kinds' replies and says whether one was full),
 `mutates` (the op changes the server: by kind, and a Tlopen only with `O_TRUNC`; leg
 `9p_session.mutates_mark`), `flush_tag` (a victim's Tflush), `async`,
 `owner` (the client's registered rpc). `n_reserved_slots` counts
-the held slots. Compile-time: MAX_OUTSTANDING ∈ [1, 0xFFFE] (room for NOTAG),
-MAX_FIDS ≥ 1.
+the held slots. Compile-time: MAX_OUTSTANDING ∈ [1, 0xFFFE] (room for NOTAG); the
+fid chunks cover `P9_SESSION_FIDS_MAX` exactly, and the reserve leaves room below it.
 
 `p9_session_kind_mutates` is the kind table behind `mutates` (leg
 `9p_session.mutates_kinds`, over every kind), and an honoured late reply clears the mark.
@@ -333,9 +377,9 @@ its own serialization.
 ![[inv-i11#Statement]]
 
 Enforcement sites: `alloc_tag`/`clear_outstanding` + the four retirement
-rules above (I-10); `fid_bind`/`fid_unbind` + send-time clunk-unbind + the
-per-family preconditions (I-11). Bound plus reserved slots never exceed
-`P9_SESSION_MAX_FIDS`, so a take-back restores exactly the binding the build
+rules above (I-10); the slot states + send-time clunk-unbind + the
+per-family preconditions (I-11): a number is handed out only while FREE. Bound plus
+reserved slots never exceed the allocated table, so a take-back restores exactly the binding the build
 removed (I-11) and a walk's server-side bind is never lost to capacity. The dispatcher's type check (`expected_r ==
 kind + 1`, Rlerror always admissible) plus tag-echo verification per parse
 arm closes reply mis-pairing (the spec's `OutOfOrderCorrectness`).
