@@ -1408,6 +1408,69 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 16:17Z onward: (ej) WIP 2 -- the fix in sync.c, red on the old code; two older rules made redundant
+
+**The quorum model judged** (kora, `tlc-matrix.py run-one`, 12 workers,
+ej WIP 1). Both new mutants fail their own property:
+`quorum_free_buggy` fails `MountIntact` (339 s, 782126 states) and
+`quorum_unseen_buggy` fails `MountKeepsPublished` (51 s). The seven older
+mutants each still fail theirs under the fix. `quorum`, `quorum_retry`,
+`quorum_faults` and `quorum_faults_retry` are clean. `quorum_pick` and
+`quorum_pick_faults` are still running.
+
+**roster.tla** got the step-down (`StepDown`, `TreeG`, and `CGen`, the
+gen a content was written at). The full search of my (ej) roster cfg had
+gone too wide to reach the trace (80M states at depth 23). So I wrote a
+guided replay of the free-choice trace on roster.tla: 4 devices, 5 opens,
+2 commits, a fault. Without the step-down it mounts the freed tree at
+depth 29; with it, it reaches depth 29 clean. The unseen check has no
+counterpart in roster.tla: the model hides no slot, and its pick reads a
+quorum, so its unknown votes alone never make one.
+
+**sync.c.**
+- The gen search stops at a gen where the hidden slots and the unknown
+  votes make a quorum, and the pick refuses there (vote 208).
+- With nothing possible at the gen taken, Phase 3 reads gen by gen
+  downward to the newest where one group could have been. It refuses on
+  two such groups, on an unseen quorum, or below the oldest gen every
+  device's ring still holds (newest - 62).
+- It mounts that tree re-stamped at the gen taken, and the claim goes
+  one above as before (vote 207). The largest-group pass is gone, own
+  roster first and all.
+
+**The tests** build real sessions on 4 devices and arrange their
+uberblocks slot by slot. Both new tests pass with the fix. With the old
+`sync.c` both fail, and the way they fail matters: the old open answered
+`STM_ECORRUPT`. It had mounted the freed tree, whose nodes the
+acknowledged session's commit had already reused, so the integrity check
+caught it. Two older tests asserted the old pick, and I rewrote them to
+the new answers:
+- a three-way split at the pool's first gen now refuses, with a
+  one-flip control that mounts;
+- a minority orphan beside a claim now mounts the gen below, where the
+  claim's tree is acknowledged.
+
+Both rewritten tests fail on the old code too. macOS: ctest 100/100. WIP
+2 is `c1808f97`.
+
+**Two older rules are now redundant.** `roster_largest_buggy` (vote 164's
+own-roster preference off) and `roster_oldscan_buggy` (vote 163 Q3's
+newest-first scan off) both search their full state space clean under the
+step-down (2.0M and 5.6M states). Both rules decided among contents that
+nothing could have acknowledged, and the step-down leaves no such choice
+to make. I will not just flip them. Each keeps `StepDown = FALSE` as the
+record of the design before, and its header carries the clean run.
+
+**Still open:**
+- The scan's tie rule. Every pick's answer can now have been acknowledged
+  at its own gen, so two rosters answering at one gen always refuse. That
+  is a possible liveness cost, which only the slow (HEAVY) roster cfgs can
+  answer.
+- An older comment was wrong: roster.tla's `DeadNotStuck` note said the
+  code's cut claim and cut reservation are one content. They are two
+  unless nothing was allocated between them. The comment is fixed.
+- The (ej) holotype review is running, and so is (dt)'s.
+
 ### 2026-12-15 11:25Z onward: A + U holds to depth 37; votes 207-209; (dt) WIP 13 and its review; (ej) WIP 1
 
 **The candidates, measured.** On kora, A + U ran through BFS level 37
