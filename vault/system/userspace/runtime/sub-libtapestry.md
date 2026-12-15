@@ -18,8 +18,35 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-11-18
+updated: 2026-12-15
 ---
+## A refused event read is asked again (December 15)
+
+The kernel refuses an async read it cannot send (no free tag, no async room,
+or a full send ring) with `-EAGAIN` and a live session (kernel/9p_client.c,
+`p9_client_submit_async`). The compositor session's send ring is twice its
+msize (`SRVCONN_RING_CAP`), so a near-msize write on a ring's session while
+its reads re-arm can be refused. `route` latched every negative result
+closed, so such a refusal ended a live surface's event stream and its owner
+read `Closed`; halcyond and aurora read that on their main surface as the
+compositor's death and exit.
+
+`route` now marks a refused slot `refused` and leaves its stream open
+(`CQE_AGAIN`), and `arm_wanted` skips it. Every pump ends by lifting the
+refusals, sleeping the back-off and arming them again: 1 ms after the first
+refusal, doubling while a pump reaps only refusals, at most
+`REFUSAL_BACKOFF_MAX_MS` (32 ms), and any other completion restarts it. No
+pump returns with a live stream unread, so a client blocked in `poll(2)` on
+the ring fd is woken by the read's completion or by its next refusal, and a
+lasting shortage costs one pump per back-off, never a spin. `EventRing::poll`
+therefore sleeps up to the cap while refusals last. Host tests
+`a_refused_read_keeps_its_stream_and_is_asked_again_once_lifted`,
+`a_retiring_slot_frees_on_a_refusal_too`,
+`a_slot_joined_again_carries_no_old_refusal` and
+`the_back_off_grows_while_only_refusals_come_back_and_restarts_on_progress`;
+seven mutants, each red on its test. The pump's sleep and re-arm are guest
+code and have no host test.
+
 ## `Surface::frame` -- FRAME is opt-in (November 18, vote 144)
 
 `Surface::frame(on)` writes `frame on` or `frame off` on the surface's ctl
@@ -255,9 +282,11 @@ at once if no read is armed, else marks it RETIRING — kept until the
 in-flight read completes, so a stale completion can never write a re-minted
 surface's region (the generation in the tag is the belt on that brace). A
 completion for a slot whose generation has moved on is dropped; a completion
-on a retiring slot frees it; a `result <= 0` (EOF or error) latches the
-slot's stream closed so a poll caller cannot re-arm through the end forever
-and an errored read's inline CQE cannot satisfy every wait at once (a spin).
+on a retiring slot frees it; a refusal (`CQE_AGAIN`) leaves the stream open
+and is asked again after a back-off; any other `result <= 0` (EOF or error)
+latches the slot's stream closed so a poll caller cannot re-arm through the
+end forever and an errored read's inline CQE cannot satisfy every wait at
+once (a spin).
 
 **A resize maps the new generation before unmapping the old.** The ack is
 the server's generation fence; a *fresh* weave descriptor is opened (the old
@@ -341,10 +370,11 @@ cleanup closure (`fail`) that closes the descriptors opened so far, and once
 server-side surface for the session's life (the H-3c-2 round F2 fix: the mint
 already took a per-conn slot, so a bare close would pin it).
 
-`route` latches a slot `closed` on any `result <= 0`, so both EOF and a
-transport error end that surface's stream for good, and `take_event` returns
-`Err(Closed)` once the stream ends and the backlog is drained. `join` returns
-`TapError::Full` when the ring's 48 slots are taken.
+`route` latches a slot `closed` on any `result <= 0` except a refusal
+(`CQE_AGAIN`, asked again), so both EOF and a transport error end that
+surface's stream for good, and `take_event` returns `Err(Closed)` once the
+stream ends and the backlog is drained. `join` returns `TapError::Full` when
+the ring's 48 slots are taken.
 
 A resize failure *after* a successful ack is unrecoverable for that surface:
 the server has moved to the new generation while this client still holds the
@@ -375,6 +405,10 @@ one blocking syscall per event batch, not one per surface.
   refused weave/present/event open pins a server-side slot for the session.
 - **A stream-end latches closed.** Otherwise a poll re-arms through EOF
   forever and an errored read spins every waiter.
+- **A refusal is not a stream-end, and never a spin.** The kernel's
+  `-EAGAIN` says the session is intact; closing on it ends a live surface.
+  Asking again at once spins while the shortage lasts, and leaving it
+  unarmed strands a client blocked in `poll(2)`.
 - **The geometry reply's stride is validated before the mapping is used.**
   Four of the five fields are checked; the fifth — `slot_stride` — is the one
   the `pixels()` safety argument names and the parser trusts.
@@ -422,13 +456,14 @@ single-surface blocking `wait` does not.
 - **The slot bookkeeping is host-tested; the syscall half is not.** The
   crate splits into a default `guest` feature (the `Surface` + the Loom +
   session halves, which need libthyla-rs and the guest) and, with
-  `--no-default-features`, the wire types plus `ring.rs` alone — nine host
+  `--no-default-features`, the wire types plus `ring.rs` alone — host
   tests drive the routing invariants against a synthetic staging buffer
   (`cargo test -p libtapestry --no-default-features --target
   aarch64-apple-darwin`): an error/EOF stream-end, a dropped older
   generation, a retiring slot freeing on any completion, index stability
   across a rebuild, the full-queue arm stop, whole-record clamping, a foreign
-  tag ignored, the join bound. The tests are the H-3c-2 audit's regressions
+  tag ignored, the join bound, and a refused read kept and asked again
+  (December 15). The others are the H-3c-2 audit's regressions
   (F1 re-arm-forever, F2 refused-create leak, F3/SA-4 table stability, F4
   unbounded queue) as executable counterexamples. What stays unproven by test
   is everything behind `guest`: the actual weave map, the resize reweave, the

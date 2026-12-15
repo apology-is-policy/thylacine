@@ -1210,6 +1210,8 @@ struct RingCore {
     root: OwnedFd,
     /// A TEV_LAYOUT reached the ring since the last `take_layout_hint`.
     layout_hint: bool,
+    /// Pumps in a row that reaped only refused reads (`ring::refusal_streak`).
+    refusals: u32,
 }
 
 /// ONE 9P session to the compositor + ONE Loom ring, shared by every
@@ -1316,6 +1318,7 @@ impl EventRing {
                 placeholder: OwnedFd(placeholder),
                 root: OwnedFd(root),
                 layout_hint: false,
+                refusals: 0,
             })),
         })
     }
@@ -1419,7 +1422,10 @@ impl EventRing {
         self.core.borrow_mut().pump(true)
     }
 
-    /// Reap what has completed without blocking (re-arming idle reads).
+    /// Reap what has completed without blocking (re-arming idle reads). While
+    /// the kernel refuses this ring's reads (a full send ring, no free tag),
+    /// it sleeps the refusal back-off first, at most
+    /// `ring::REFUSAL_BACKOFF_MAX_MS`.
     pub fn poll(&self) -> Result<(), TapError> {
         self.core.borrow_mut().pump(false)
     }
@@ -1527,7 +1533,12 @@ impl RingCore {
             Ok(0)
         };
         rc.map_err(|_| TapError::Loom)?;
+        let (mut routed, mut refused) = (0u32, 0u32);
         while let Some(cqe) = self.ring.reap() {
+            routed += 1;
+            if cqe.result == ring::CQE_AGAIN {
+                refused += 1;
+            }
             if ring::route_completion(
                 &mut self.slots,
                 cqe.user_data,
@@ -1536,6 +1547,26 @@ impl RingCore {
             ) {
                 self.layout_hint = true;
             }
+        }
+        self.refusals = ring::refusal_streak(self.refusals, routed, refused);
+        self.ask_refused_again()
+    }
+
+    /// Ask the refused reads again after the back-off. No pump returns with
+    /// a live stream left unread: a client blocked in `poll(2)` on the ring
+    /// fd would wait for a completion nothing is going to post. A read
+    /// refused again posts its refusal, which wakes that client, and the
+    /// next pump backs off longer -- so a lasting shortage costs a pump per
+    /// back-off, never a spin.
+    fn ask_refused_again(&mut self) -> Result<(), TapError> {
+        if !ring::lift_refusals(&mut self.slots) {
+            return Ok(());
+        }
+        let ms = ring::refusal_backoff_ms(self.refusals).max(1);
+        let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(ms as u64));
+        let n = self.arm_all()?;
+        if n > 0 {
+            self.ring.enter(n, 0, 0).map_err(|_| TapError::Loom)?;
         }
         Ok(())
     }
