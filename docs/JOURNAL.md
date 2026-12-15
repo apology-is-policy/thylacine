@@ -23,6 +23,32 @@ needed the operator.
 
 ---
 
+## 2026-12-15 (corona, 17:58Z-18:32Z): round 26 closed at 8f9a59d30; round 27's reviewer running
+
+chain43 on f39k8 ended at 17:58:44Z: self-test 2508, vg52 156 rows 0 bad, tree8_r41 0 errors [271, 73, 30],
+legdiff_r41 0 lines, spy_views41 as r37, sweep42 as sweep40. rg43 (fin37 vs f39k8, 5208 shapes): 3 red->clean, each
+clang's read (QN3, QF2, and an #undef variant of QN3's self-test twin); every other divergence goes red-ward.
+
+kc45: 83 arms and the null control, 76 killed, none hung. Six survivors carry round 26's arguments (r39:c3, d4, k2;
+r38:c2, c13, c14). One was new: r39:n10, the typeof substitution in typedef_names() -- 26p's group rule (S29-110) now
+reads `__typeof__(x) T` on its own, so the one typeof row no longer needed the substitution. It is not equivalent:
+`typedef __typeof__(*px) *T;`, `__typeof__(px) (T)` and `__typeof__(u32 (*)(void)) T` read T only through it (kx47v
+QV2, QV4, QV9: red on f39k8, GAP under n10), and they are rows now. r39:p1 skipped because 26r removed its line; its
+successor r4 (configs() reading directive words) dies on QF13, QF26, QF27. fin38 = f39k9 (8ec3fc43) is f39k8 plus
+those three rows; chain43d: self-test 2511, vg53 159/0, n10 and r4 killed.
+
+Probing c13/c14 for a stronger kill than "count-only" found S29-114 (OPEN-BUGS 18:07:00Z, older): `volatile u32
+SEP *p[2]; *p[0] = 1;` with SEP `;` reads two accesses through the outer `volatile u32 **p`; the text counts one. A
+pin turns a count into a verdict (exec.c pinned at 1 reads clean on the text legs; only F, per column, refuses), so
+it is a mask only for an access no build compiles in a pinned file. Carried to round 27 (brief item 17), not fixed.
+
+The close commit's message miscounts rg43: it says 156 clean->red; the tally is 142 clean->red and 14 red->red, the
+14 each a count going up. Recorded in the triage's CORRECTION block and sent to the reviewer as one more claim to
+re-derive; the claim it supports (no unexplained red->clean) stands.
+
+Round 27: holotype-reviewer on Opus 5.5 xhigh (same family: re-derive), brief W/mfl-audit-r27-prompt.txt, scope
+fb916eedd..8f9a59d30. Bundle ~/projects/corona-mmio-forms-leg.bundle verified okay at 8f9a59d30.
+
 ## 2026-12-15 (corona, 05:03Z-06:28Z): the chain's own self-test failed on my last fix, and two more
 
 The note I compacted with said chain42 was running on f39k6 and "want 2498". The want was a prediction: neither f39k4
