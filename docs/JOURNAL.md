@@ -1408,6 +1408,63 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 17:47Z onward: (dt) review round 1 -- four cfgs no workflow ran; (eh) traced
+
+**The quorum models on the corrected (ej) model.** Kora's batch over all 15
+quorum cfgs on WIP 4 (`aaa1c5ca`): 12 judged at 17:48Z, every mutant on its own
+property (free 397 s, 821875 states; unseen 57 s) and quorum, quorum_retry,
+quorum_faults, quorum_faults_retry clean (3118394 states). quorum_pick and
+pick_faults still run, and so does the five-device check for vote 209.
+
+**ci/ej (run 49598198227, on WIP 3).** All 40 TLC jobs and every non-TSan build
+green. The three TSan jobs fail only on the T1.1 family: the engine's
+lock-free lookup race (`eng_leaf_put` vs `eng_leaf_lower_bound`) and the fs.c
+one-shot test hooks (`fs_rename_install_injected_failure`,
+`fs_data_iset_locked`, `fs_free_injected_failure`). macOS ASan never ran: GitHub's own
+annotation, "The job was not acquired by Runner of type hosted even after
+multiple attempts".
+
+**The (dt) review: 0 P0, 0 P1, 2 P2, 8 P3.** The finding that matters is mine
+from WIP 13: the RELEASE tier I added took four cfgs out of the per-push
+matrix and out of the weekly one, and nothing ran them. Those four are every
+clean five-device roster cfg, `roster_dead5` among them, the only model of
+a dead open with two faults. None of the four has ever finished anywhere. The
+docstring said "they never drop it", and vote 206 said "kora before each
+release", but no code did either. The second P2: the reference's TLC recipe
+still passed `-deadlock`, which turns off the deadlock check (dt) found
+evac's stranded evacuation with.
+
+The fixes, in dt WIP 14:
+- `tlc-matrix.py release JAR` runs every RELEASE cfg to its end.
+- `simulate` judges TLC's random simulation: a violation fails, and so does a run
+  with no `Progress:` line. The judge was checked four ways before trusting it:
+  a clean 70 s run, a mutant, a 5 s run, and a clean-named copy of a mutant.
+- The weekly matrix now simulates each RELEASE cfg for the job's time.
+- T6.4 in the production plan carries the release run.
+- Cut-down five-device dead-open cfgs are being measured on kora, each with a
+  witness that the dead open with a second undeclared fault is reached.
+
+The quorum.tla items (MountAtAuthoritative cannot fail; the VIEW comment gives
+the wrong reason) move to (ej), which rewrites that file. The reviewer's
+suggested control, dropping the handle bound, may not turn red there: under
+per-gen hidden slots, TakesGen's check above the gen it takes reads with none
+hidden, and that alone keeps the gen at or above CAG. To check in WIP 5.
+
+**(eh) traced, Mac TMPDIR.** Three live producers are ours, all Thylacine
+test tools that mkdtemp and never remove:
+- `test-serial-bridge.py`: three dirs per interactive gate run, 740 each.
+- `test-test-levers.py`.
+- `test-interaction-admission.py`.
+
+The 1346 empty `tlc-<n>` dirs are not TLC's. No class in either jar holds the
+string, neither jar makes one with or without `-metadir` or on a violation, and
+their 20-digit suffixes exceed Java's `nextLong` range. Their producer stopped
+on 12-10 and is not found in any tree.
+
+My own error on the way: I wrote into OPEN-BUGS that `~/tla2tools.jar` is not
+the CI pin. Its sha256 is `936a2620`, the pin. The manifest's "2.0 2024-08-08"
+misled me. Corrected by an appended line.
+
 ### 2026-12-15 17:05Z onward: (ej) WIP 3-4 -- seven mutants keep their pick; review round 1 finds the model hid too little
 
 **Seven roster mutants, not two**, search clean under the step-down
