@@ -586,9 +586,11 @@ enum Readiness {
 /// whether a still-silent driver has exited (the pipe cannot report that; see
 /// `await_readiness`).
 const READY_POLL_MS: u32 = 100;
-/// Readiness give-up bound (`READY_POLL_MS * READY_WAIT_TRIES` total, ~10s). A
+/// Readiness give-up bound: `READY_WAIT_TRIES` polls of `READY_POLL_MS` make
+/// libdriver's `READY_WAIT_MS`, the figure the keeper's horizon is built on. A
 /// driver that neither signals nor exits within this is torn down.
-const READY_WAIT_TRIES: u32 = 100;
+const READY_WAIT_TRIES: u32 = (libdriver::supervise::READY_WAIT_MS / READY_POLL_MS as u64) as u32;
+const _: () = assert!(libdriver::supervise::READY_WAIT_MS % READY_POLL_MS as u64 == 0);
 
 /// Wait for a freshly-spawned driver to either signal readiness on its stdout
 /// pipe ("READY") or exit.

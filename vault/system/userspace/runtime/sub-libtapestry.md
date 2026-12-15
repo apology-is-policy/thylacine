@@ -20,6 +20,47 @@ design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
 updated: 2026-12-15
 ---
+## Compositor gone, and the re-attach (December 15, vote M98)
+
+`TapError::Gone` says the compositor is gone; `Closed` keeps saying that the
+compositor retired one surface (COMPOSITOR-SUPERVISION sections 6 and 10).
+When a session's server end vanishes, the kernel ends every read in flight on
+it with the device-gone `-ENODEV` (`CQE_GONE`; kernel/9p_client.c
+`client_mark_dead_locked`), which tapestryd never answers itself. The pump
+latches `RingCore::gone` on any event read's `CQE_GONE` (`says_gone`, whatever
+slot or generation it names, since a session dies whole), and `take_event`
+answers `Gone` for every slot once its backlog drains, whether or not that
+slot's own read has ended; a blocking `wait` with nothing in flight answers
+`Gone` too. A call that fails on the ring passes its error through
+`EventRing::verdict`: a present, `reweave`, `handle_storage`, `release`, the
+surface and global ctl verbs, `interaction_control`, a surface creation. A
+non-blocking pump reaps what the kernel posted, so a death that failed the
+call is seen at that failure, and the error becomes `Gone` if the ring has
+seen one (`ring::verdict`). `Busy`, the compositor's own answer, and `Full`,
+this library's refusal, stay as they are and reap nothing. The seat,
+admission and ordered channels keep their own errors.
+
+`EventRing::connect_within(within_ms, flags)` re-attaches: it opens
+`/srv/tapestry` and retries while the open fails, pausing 50 ms and doubling
+to 500 ms (the keeper's own back-off bounds), for at most `within_ms`; a
+failure past the open returns at once. `COMPOSITOR_RETURN_MS` (159 s) is the
+keeper's horizon ([[sub-libdriver-discovery]]), pinned to libdriver's
+`KEEPER_HORIZON_MS` by a host test through a host-only dev-dependency; the
+guest build does not link libdriver. Dropping every `Surface` of the old ring
+before the kernel's orphan reaper runs, 2 s after the death, is the client's
+part.
+
+A death the kernel reports as a transport error (`-EIO`) rather than a
+vanished server end, or one that no read was in flight to see (every
+surface's queue full), reads as `Closed`. Host tests
+`a_device_gone_completion_ends_every_stream_as_gone_after_its_backlog`,
+`only_the_device_gone_completion_says_gone`,
+`a_failure_on_a_gone_ring_reads_gone_unless_the_compositor_answered_it`,
+`the_re_attach_waits_out_the_keepers_whole_horizon` and
+`the_re_attach_backs_off_to_its_cap`; eight mutants, each red on its test.
+The wrappers and `connect_within` are guest code with no host test; the
+runtime witness comes with the clients' re-attach.
+
 ## A refused event read is asked again (December 15)
 
 The kernel refuses an async read it cannot send (no free tag, no async room,
@@ -194,6 +235,9 @@ the ring:
 
 `Surface::fullscreen()` / `open(w, h)` are the private-ring shorthands: they
 make an `EventRing` and open one surface on it.
+
+`EventRing::connect_within(within_ms, flags)` is `connect` with a bounded
+retry, for the re-attach after `TapError::Gone`.
 
 Per surface: `pixels()` hands out the current draw slot as a mutable pixel
 slice. `present(rect)` (or `present_rects` / `present_hold`) pushes it,
@@ -373,8 +417,10 @@ already took a per-conn slot, so a bare close would pin it).
 `route` latches a slot `closed` on any `result <= 0` except a refusal
 (`CQE_AGAIN`, asked again), so both EOF and a transport error end that
 surface's stream for good, and `take_event` returns `Err(Closed)` once the
-stream ends and the backlog is drained. `join` returns `TapError::Full` when
-the ring's 48 slots are taken.
+stream ends and the backlog is drained, or `Err(Gone)` once the ring has seen
+the device-gone completion; a call that fails on such a ring answers `Gone`
+too (`verdict`). `join` returns `TapError::Full` when the ring's 48 slots are
+taken.
 
 A resize failure *after* a successful ack is unrecoverable for that surface:
 the server has moved to the new generation while this client still holds the
@@ -405,6 +451,10 @@ one blocking syscall per event batch, not one per surface.
   refused weave/present/event open pins a server-side slot for the session.
 - **A stream-end latches closed.** Otherwise a poll re-arms through EOF
   forever and an errored read spins every waiter.
+- **`Gone` is the device-gone completion alone, and it is the whole
+  ring's.** An end-of-file or a server's error read as `Gone` ends a session
+  on a closed menu; a `Gone` kept to its own slot leaves the client drawing
+  on a dead compositor's other surfaces past the orphan reaper's grace.
 - **A refusal is not a stream-end, and never a spin.** The kernel's
   `-EAGAIN` says the session is intact; closing on it ends a live surface.
   Asking again at once spins while the shortage lasts, and leaving it

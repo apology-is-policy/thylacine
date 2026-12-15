@@ -48,7 +48,9 @@ the display stays Lictor's. Any other resident child that exits (Lictor, netd)
 is reaped and named, never restarted. A warden that started no compositor exits
 0 after binding and writes nothing, and a structural failure still exits 1
 before any line. The warden's own death leaves the compositor unsupervised;
-nothing restarts the warden.
+nothing restarts the warden. The readiness wait is libdriver's
+`READY_WAIT_MS` (10 s) in `READY_POLL_MS` polls, the figure the keeper's
+horizon, which clients wait out, is built on.
 
 ## Purpose
 

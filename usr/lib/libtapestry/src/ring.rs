@@ -178,6 +178,38 @@ pub(crate) fn refusal_backoff_ms(streak: u32) -> u32 {
     (1u32 << (streak - 1).min(16)).min(REFUSAL_BACKOFF_MAX_MS)
 }
 
+/// The kernel's device-gone completion (MENAGERIE.md section 10): the
+/// session's server end vanished, and every read in flight on it ends with
+/// this (kernel/9p_client.c `client_mark_dead_locked`, on the reader's clean
+/// end-of-file). A compositor never answers it itself. It ends the session,
+/// not one surface: the compositor is gone.
+pub(crate) const CQE_GONE: i32 = -19;
+
+/// Whether a completion says the compositor is gone: any event read's, on
+/// whatever slot or generation, since a session dies whole and a read whose
+/// slot has moved on still reports it.
+pub(crate) fn says_gone(user_data: u64, result: i32) -> bool {
+    user_data & 0xff == UD_EVENT && result == CQE_GONE
+}
+
+/// What an ended stream reads: `Gone` once the ring has seen the compositor
+/// go, else `Closed` (the compositor retired this surface alone).
+pub(crate) fn ended(gone: bool) -> TapError {
+    if gone { TapError::Gone } else { TapError::Closed }
+}
+
+/// A failed call's error, or `Gone` if the ring has seen the compositor go.
+/// `Busy` is the compositor's own answer and `Full` this library's refusal,
+/// so neither is asked about the ring (`gone` reaps it, and is called only
+/// when its answer could change the error).
+pub(crate) fn verdict(e: TapError, gone: impl FnOnce() -> bool) -> TapError {
+    match e {
+        TapError::Busy | TapError::Full => e,
+        _ if gone() => TapError::Gone,
+        _ => e,
+    }
+}
+
 /// Route one completion: `user_data` names the slot + generation it was
 /// armed for; `result` is the read's byte count, 0 at EOF, `CQE_AGAIN` on
 /// a refusal, otherwise negative on an error; the bytes are in the slot's
@@ -275,15 +307,19 @@ fn route(slots: &mut [Slot], staging: &[u8], user_data: u64, result: i32) -> boo
     route_completion(slots, user_data, result, |range| staging.get(range))
 }
 
-/// The next queued event for `slot`; `Err(Closed)` once its stream has
-/// ended and the backlog is drained.
-pub(crate) fn take_event(slots: &mut [Slot], slot: u16) -> Result<Option<Event>, TapError> {
+/// The next queued event for `slot`; once the backlog is drained,
+/// `Err(Closed)` if its stream has ended, and `Err(Gone)` if the ring has
+/// seen the compositor go (`gone`), whether or not this slot's own read has
+/// ended yet.
+pub(crate) fn take_event(
+    slots: &mut [Slot], slot: u16, gone: bool,
+) -> Result<Option<Event>, TapError> {
     let s = match slots.get_mut(slot as usize) {
         Some(s) => s,
-        None => return Err(TapError::Closed),
+        None => return Err(ended(gone)),
     };
-    if s.closed && s.pending.is_empty() {
-        return Err(TapError::Closed);
+    if s.pending.is_empty() && (s.closed || gone) {
+        return Err(ended(gone));
     }
     let ev = s.pending.pop_first();
     if ev.is_some() {
@@ -359,7 +395,7 @@ mod tests {
         assert!(!arm_wanted(&s[i]));
         assert!(!any_armed(&s));
         assert!(matches!(
-            take_event(&mut s, i as u16),
+            take_event(&mut s, i as u16, false),
             Err(TapError::Closed)
         ));
     }
@@ -377,12 +413,12 @@ mod tests {
         let t = ud(i, s[i].gen);
         route(&mut s, &st, t, 0);
         assert!(s[i].closed);
-        let a = take_event(&mut s, i as u16).unwrap().unwrap();
-        let b = take_event(&mut s, i as u16).unwrap().unwrap();
+        let a = take_event(&mut s, i as u16, false).unwrap().unwrap();
+        let b = take_event(&mut s, i as u16, false).unwrap().unwrap();
         assert_eq!((a.kind, a.tick), (1, 0));
         assert_eq!((b.kind, b.tick), (2, 1));
         assert!(matches!(
-            take_event(&mut s, i as u16),
+            take_event(&mut s, i as u16, false),
             Err(TapError::Closed)
         ));
     }
@@ -517,7 +553,7 @@ mod tests {
         assert_eq!(s[i].pending.len(), SLOT_QUEUE_CAP);
         assert!(!arm_wanted(&s[i]));
         assert!(!s[i].closed);
-        take_event(&mut s, i as u16).unwrap().unwrap();
+        take_event(&mut s, i as u16, false).unwrap().unwrap();
         assert!(arm_wanted(&s[i]));
     }
 
@@ -591,7 +627,7 @@ mod tests {
         let a = join(&mut s, 10).unwrap() as usize;
         let b = join(&mut s, 11).unwrap() as usize;
         // b's owner drains it (empty); then a's poll reaps b's completion.
-        assert!(take_event(&mut s, b as u16).unwrap().is_none());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_none());
         arm(&mut s, b);
         let n = stage(&mut st, b, 1);
         let t = ud(b, s[b].gen);
@@ -599,23 +635,23 @@ mod tests {
         assert!(take_stranded(&mut s), "filed after b's owner passed it by");
         assert!(!take_stranded(&mut s), "reported once: the mark clears");
         // The owner's next pass takes it; nothing is stranded.
-        assert!(take_event(&mut s, b as u16).unwrap().is_some());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_some());
         assert!(!take_stranded(&mut s));
         // Taken before the check: the mark is gone, no pass is owed.
-        assert!(take_event(&mut s, b as u16).unwrap().is_none());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_none());
         arm(&mut s, b);
         let t = ud(b, s[b].gen);
         route(&mut s, &st, t, n);
-        assert!(take_event(&mut s, b as u16).unwrap().is_some());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_some());
         assert!(!take_stranded(&mut s), "the owner took it in the same pass");
         // Two filed late, the owner takes one and stops on purpose: a take
         // ran since, so the owner is servicing the slot -- no pass is owed.
-        assert!(take_event(&mut s, b as u16).unwrap().is_none());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_none());
         arm(&mut s, b);
         let n2 = stage(&mut st, b, 2);
         let t = ud(b, s[b].gen);
         route(&mut s, &st, t, n2);
-        assert!(take_event(&mut s, b as u16).unwrap().is_some());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_some());
         assert!(!take_stranded(&mut s), "a take since the route clears the mark");
         let _ = a;
     }
@@ -636,7 +672,7 @@ mod tests {
             assert!(!take_stranded(&mut s), "never drained: nothing to strand");
         }
         // Drain fully, route once, then ignore it.
-        while take_event(&mut s, i as u16).unwrap().is_some() {}
+        while take_event(&mut s, i as u16, false).unwrap().is_some() {}
         arm(&mut s, i);
         let t = ud(i, s[i].gen);
         route(&mut s, &st, t, n);
@@ -646,20 +682,87 @@ mod tests {
         route(&mut s, &st, t, n);
         assert!(!take_stranded(&mut s), "still unread: routing marks only a drained slot");
         // An EOF or an error routes no event and strands nothing.
-        while take_event(&mut s, i as u16).unwrap().is_some() {}
+        while take_event(&mut s, i as u16, false).unwrap().is_some() {}
         arm(&mut s, i);
         let t = ud(i, s[i].gen);
         route(&mut s, &st, t, 0);
         assert!(!take_stranded(&mut s));
         // A slot that leaves takes its marks with it.
         let j = join(&mut s, 12).unwrap() as usize;
-        assert!(take_event(&mut s, j as u16).unwrap().is_none());
+        assert!(take_event(&mut s, j as u16, false).unwrap().is_none());
         arm(&mut s, j);
         let nj = stage(&mut st, j, 1);
         let t = ud(j, s[j].gen);
         route(&mut s, &st, t, nj);
         leave(&mut s, j as u16);
         assert!(!take_stranded(&mut s), "a gone surface owes no pass");
+    }
+
+    #[test]
+    fn a_device_gone_completion_ends_every_stream_as_gone_after_its_backlog() {
+        // The kernel ends every read in flight on a session whose server end
+        // vanished with -ENODEV (MENAGERIE 10): the compositor is gone, and
+        // every surface on the ring with it, not only the one whose read
+        // reported it.
+        let mut s = new_slots();
+        let mut st = buf();
+        let a = join(&mut s, 10).unwrap() as usize;
+        let b = join(&mut s, 11).unwrap() as usize;
+        arm(&mut s, b);
+        let n = stage(&mut st, b, 2);
+        let t = ud(b, s[b].gen);
+        route(&mut s, &st, t, n);
+        arm(&mut s, a);
+        let t = ud(a, s[a].gen);
+        assert!(says_gone(t, CQE_GONE));
+        route(&mut s, &st, t, CQE_GONE);
+        assert!(matches!(take_event(&mut s, a as u16, true), Err(TapError::Gone)));
+        // b's backlog from before the death drains first; then b reads Gone
+        // too, though no read of its own has ended.
+        assert!(take_event(&mut s, b as u16, true).unwrap().is_some());
+        assert!(take_event(&mut s, b as u16, true).unwrap().is_some());
+        assert!(!s[b].closed);
+        assert!(matches!(take_event(&mut s, b as u16, true), Err(TapError::Gone)));
+    }
+
+    #[test]
+    fn only_the_device_gone_completion_says_gone() {
+        let t = ud(3, 7);
+        assert!(says_gone(ud(5, 99), CQE_GONE), "whatever slot or generation it names");
+        for r in [0, -5, CQE_AGAIN, -22, 16] {
+            assert!(!says_gone(t, r), "result {r} is not the compositor's death");
+        }
+        assert!(!says_gone((3u64 << 40) | (7 << 8) | 0x7, CQE_GONE), "not an event read's");
+        // A surface the compositor retired reads Closed while it lives.
+        let mut s = new_slots();
+        let st = buf();
+        let i = join(&mut s, 10).unwrap() as usize;
+        arm(&mut s, i);
+        let t = ud(i, s[i].gen);
+        route(&mut s, &st, t, 0);
+        assert!(matches!(take_event(&mut s, i as u16, false), Err(TapError::Closed)));
+        assert!(matches!(ended(false), TapError::Closed));
+        assert!(matches!(ended(true), TapError::Gone));
+    }
+
+    #[test]
+    fn a_failure_on_a_gone_ring_reads_gone_unless_the_compositor_answered_it() {
+        let lost = [
+            TapError::Present, TapError::Protocol, TapError::Create, TapError::Map,
+            TapError::Closed, TapError::Loom,
+        ];
+        for e in lost {
+            assert!(matches!(verdict(e, || true), TapError::Gone));
+        }
+        assert!(matches!(verdict(TapError::Present, || false), TapError::Present));
+        assert!(matches!(verdict(TapError::Busy, || true), TapError::Busy));
+        assert!(matches!(verdict(TapError::Full, || true), TapError::Full));
+        let mut asked = false;
+        let _ = verdict(TapError::Busy, || {
+            asked = true;
+            true
+        });
+        assert!(!asked, "a live answer does not reap the ring");
     }
 
     #[test]
@@ -677,7 +780,7 @@ mod tests {
         assert!(!s[i].closed, "a refusal is not the end of the stream");
         assert!(s[i].refused && !s[i].armed);
         assert!(!arm_wanted(&s[i]), "not asked again before the back-off");
-        assert!(matches!(take_event(&mut s, i as u16), Ok(None)));
+        assert!(matches!(take_event(&mut s, i as u16, false), Ok(None)));
         assert!(lift_refusals(&mut s));
         assert!(!s[i].refused);
         assert!(arm_wanted(&s[i]), "asked again once lifted");
@@ -688,7 +791,7 @@ mod tests {
         let n = stage(&mut st, i, 1);
         let t = ud(i, s[i].gen);
         route(&mut s, &st, t, n);
-        assert!(take_event(&mut s, i as u16).unwrap().is_some());
+        assert!(take_event(&mut s, i as u16, false).unwrap().is_some());
     }
 
     #[test]

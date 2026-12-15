@@ -167,6 +167,30 @@ pub const KEEPER_SERVED_RESET_MS: u64 = 60_000;
 /// refusal of a run, they count once as a crash.
 pub const KEEPER_REFUSED_WINDOW_MS: u64 = 30_000;
 
+/// How long the warden waits for a started incarnation's readiness before it
+/// kills it, which the keeper counts as a crash. The warden's readiness poll
+/// is built from it.
+pub const READY_WAIT_MS: u64 = 10_000;
+
+/// What a start may cost past its back-off and readiness wait: the spawn, the
+/// readiness loop's own work between its polls, a failed start's teardown.
+/// An allowance, not a measurement.
+pub const KEEPER_START_SLACK_MS: u64 = 1_000;
+
+/// The longest one start takes, from the keeper's decision to the
+/// incarnation's readiness or its end.
+pub const KEEPER_START_MS: u64 = BACKOFF_MAX_MS as u64 + READY_WAIT_MS + KEEPER_START_SLACK_MS;
+
+/// The longest the keeper takes, from an incarnation's end, to have a ready
+/// incarnation or to give up. It gives up at its `RESTART_LIMIT`-th counted
+/// crash at most; between two counted crashes come one start ending in a
+/// refusal or a crash, the refused starts retried within the window from
+/// that refusal, and the start whose refusal lands past it. A client that
+/// waits this long has waited out every incarnation the keeper will start.
+pub const KEEPER_HORIZON_MS: u64 =
+    RESTART_LIMIT as u64
+        * (KEEPER_REFUSED_WINDOW_MS + 2 * KEEPER_START_MS);
+
 /// The keeper's restart budget: the driver policy (`RESTART_LIMIT`, `backoff_ms`)
 /// with the count cleared by a long-served incarnation, and refusals of a start
 /// the seat could not designate retried apart from it.
@@ -355,6 +379,79 @@ mod tests {
         }
         assert_eq!(k.next(KeptExit::Crashed, 10, 9000), KeeperStep::GiveUp);
         assert_eq!(k.restarts(), RESTART_LIMIT);
+    }
+
+    /// The keeper's clock run over one schedule from an incarnation's death:
+    /// each start lasts `last(i, delay_ms)` and ends `exit(i)`. Returns when
+    /// it gives up.
+    fn give_up_at(
+        mut last: impl FnMut(u32, u32) -> u64, mut exit: impl FnMut(u32) -> KeptExit,
+    ) -> u64 {
+        let mut k = Keeper::new();
+        let (mut now, mut how, mut i) = (0u64, KeptExit::Crashed, 0u32);
+        loop {
+            match k.next(how, 0, now) {
+                KeeperStep::GiveUp => return now,
+                KeeperStep::Restart { delay_ms } => {
+                    let d = last(i, delay_ms);
+                    assert!(d >= delay_ms as u64);
+                    now += d;
+                }
+                KeeperStep::Stop => unreachable!(),
+            }
+            how = exit(i);
+            i += 1;
+            assert!(i < 100_000, "the keeper never gave up");
+        }
+    }
+
+    #[test]
+    fn keeper_horizon_outlasts_every_schedule_and_is_reached() {
+        // A start ends at most a back-off, a readiness wait and its slack
+        // after the keeper's decision: derived from the step's own delay,
+        // not from KEEPER_START_MS.
+        let full = |_: u32, delay: u32| delay as u64 + READY_WAIT_MS + KEEPER_START_SLACK_MS;
+        // The schedule that reaches it: per counted crash, a full start
+        // refused, a start that ends just inside the window, then a full one.
+        let edge = give_up_at(
+            |i, delay| {
+                if i % 3 == 1 {
+                    KEEPER_REFUSED_WINDOW_MS - 1
+                } else {
+                    full(i, delay)
+                }
+            },
+            |_| KeptExit::Refused,
+        );
+        assert!(edge <= KEEPER_HORIZON_MS, "{edge} past the horizon");
+        // Loose only by the back-offs, which the horizon takes at their cap.
+        assert!(
+            edge + RESTART_LIMIT as u64 * (2 * BACKOFF_MAX_MS as u64 + 1) >= KEEPER_HORIZON_MS,
+            "the horizon is loose: {edge}"
+        );
+        // And no other schedule passes it: lengths and exits from an LCG.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x >> 33
+        };
+        for _ in 0..2000 {
+            let mut lens = alloc::vec::Vec::new();
+            let mut exits = alloc::vec::Vec::new();
+            for _ in 0..64 {
+                lens.push(next());
+                exits.push(next() % 3);
+            }
+            let at = give_up_at(
+                |i, delay| {
+                    let top = full(i, delay);
+                    let r = lens[i as usize % 64];
+                    if r % 4 == 0 { top } else { delay as u64 + r % (top - delay as u64 + 1) }
+                },
+                |i| if exits[i as usize % 64] == 0 { KeptExit::Crashed } else { KeptExit::Refused },
+            );
+            assert!(at <= KEEPER_HORIZON_MS, "{at} past the horizon");
+        }
     }
 
     #[test]

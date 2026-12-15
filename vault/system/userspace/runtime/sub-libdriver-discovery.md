@@ -35,6 +35,20 @@ run, and past it counts once; a counted crash ends the run. Host tests
 `keeper_*` in the file; each of four mutants (no served reset, refusals counted,
 a crash that keeps the window, a clean exit restarted) turns its test red.
 
+`KEEPER_HORIZON_MS` (159 s) is the longest the keeper takes, from an
+incarnation's end, to have a ready incarnation or to give up: at most
+`RESTART_LIMIT` counted crashes, and between two of them one start, the starts
+refused within `KEEPER_REFUSED_WINDOW_MS` of its refusal, and the start whose
+refusal lands past it, each start at most `KEEPER_START_MS` (the back-off cap,
+`READY_WAIT_MS`, and `KEEPER_START_SLACK_MS`, an allowance for the spawn and
+the teardown). libtapestry's `COMPOSITOR_RETURN_MS` is pinned to it
+([[sub-libtapestry]]), and the warden's readiness poll is built from
+`READY_WAIT_MS` ([[sub-warden]]). Host test
+`keeper_horizon_outlasts_every_schedule_and_is_reached` drives `Keeper::next`
+over the schedule that reaches it and 2000 others, each start's length taken
+from its own step's delay; two mutants (one crash's worth, a start without
+the readiness wait) turn it red.
+
 ## Purpose
 
 The other half of the driver framework: where a device node **comes from**, how a
