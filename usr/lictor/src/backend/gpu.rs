@@ -3590,10 +3590,12 @@ impl Gpu {
     }
 
     /// Free one of the service's own resources (`objects::TRUSTED_ID_START`
-    /// and up). The display names none of them while the seat is normal:
-    /// every return to it from a trusted bind is an accepted restore bind
-    /// (the client's resource or a disable) queued behind that bind, or a
-    /// dead engine, and a late trusted bind parks nothing
+    /// and up). Its only caller frees the screen's spare, which the display
+    /// does not name while the seat is normal: an episode's return is an
+    /// accepted restore bind (the client's resource or a disable) queued
+    /// behind its trusted bind, or a dead engine; the screen remakes nothing
+    /// while the neutral field between two compositors may name its image
+    /// (`Screen::show_field`); and a late trusted bind parks nothing
     /// (`objects::parks_on_late_bind`). So nothing is put off: the command is
     /// always sent, and Ok or a refusal is the device's own answer. It is no
     /// client's command, so it is in neither the ticks a reply carries nor

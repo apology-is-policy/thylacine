@@ -28,6 +28,22 @@ pub enum Unrestored {
     /// The engine is dead, or the device refused to disable the scanout.
     Lost,
 }
+/// Where the retire of a gone compositor's objects stands (`Device::retire_step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retire {
+    /// A step went to the device, a step waits on chains that end either
+    /// way, or the device has retirements to finish.
+    Going,
+    /// Nothing left can be retired now: the engine is dead, scanout 0 may
+    /// still name the compositor's frame, the device refused a step, or only
+    /// what may never end can reach what is left. Every pin is kept.
+    Stuck,
+    /// Nothing of the gone compositor's is left: the owner is reset, and the
+    /// next compositor may bind.
+    Done,
+}
+/// The connection a retire step is asked for: none. No step claims client memory.
+const RETIRE_CONNECTION: i64 = -1;
 struct Backing { resource: u32, _pin: Pin }
 /// The latch lever's size (`create 97 89`, tools/interactive/ls-gpu-dead.exp):
 /// only resources created at it can fire the lever, so a boot probe's
@@ -50,6 +66,10 @@ pub struct Device {
     pub presentation: Presentation,
     refused_retirements: u64,
     taken_frees: u64,
+    /// A client's scanout bind was accepted since `take_bound` last looked.
+    bound: bool,
+    /// The retire's steps the device refused: asked again, the answer is the same.
+    retire_refused: Vec<RetireStep>,
     /// The kernel's command line declared this boot one whose levers may be
     /// armed (`TEST_LEVERS_WORD`). The compositor asks for the arming and is
     /// not trusted to: every shot below breaks a trusted takeover.
@@ -172,6 +192,8 @@ impl Device {
             retiring: Vec::new(), rings: Vec::new(), owner, presentation: Presentation::None,
             refused_retirements: 0,
             taken_frees: 0,
+            bound: false,
+            retire_refused: Vec::new(),
             #[cfg(feature = "test-mode")] test_declared: false,
             #[cfg(feature = "test-mode")] test_chained_declared: false,
             #[cfg(feature = "test-mode")] test_restore_declared: false,
@@ -208,6 +230,67 @@ impl Device {
     pub fn bind_owner(&mut self, owner: u64) -> bool {
         if owner == 0 || (self.owner != 0 && self.owner != owner) { return false; }
         self.owner = owner; true
+    }
+    /// The stripes of the compositor the ledger's objects are held for; 0 for none.
+    pub fn owner(&self) -> u64 { self.owner }
+    /// The owner's ledger entries, retiring or not, and links.
+    pub fn owner_objects(&self) -> usize { self.objects.count_of(self.owner) }
+    /// Whether a client's scanout bind was accepted since the last call.
+    pub fn take_bound(&mut self) -> bool { core::mem::take(&mut self.bound) }
+    fn presented(&mut self, presentation: Presentation) {
+        self.presentation = presentation;
+        self.bound = true;
+    }
+    /// One step of the retire of a gone compositor's objects
+    /// (COMPOSITOR-SUPERVISION.md section 4), at seat phase 0 with no
+    /// connection served: its links, resources, contexts and host rings, in
+    /// that order, each through the request the compositor would have sent, so
+    /// each waits for the chains that can reach its object as that request
+    /// does, and its pins go only with the device's proven retirement (`reap`).
+    /// At most one device command per call. Scanout 0 must already be off the
+    /// compositor's frame: a free of a resource the display names waits for a
+    /// later accepted bind, and none comes before the next compositor is
+    /// admitted.
+    pub fn retire_step(&mut self) -> Retire {
+        if self.owner == 0 { return Retire::Done; }
+        if self.gpu.engine_dead() || !matches!(self.presentation, Presentation::None) { return Retire::Stuck; }
+        let order = self.retire_steps();
+        match retire_pick(&order, &self.retire_refused, |step| self.retirement_hold(&step.request())) {
+            RetirePick::Ask(step) => {
+                let stalls = self.gpu.stalls();
+                let _ = self.execute(RETIRE_CONNECTION, step.request());
+                // An answer that left its object in place.
+                if self.retire_steps().len() >= order.len() && self.gpu.stalls() == stalls
+                    && !self.gpu.engine_dead() {
+                    self.retire_refused.push(step);
+                }
+                Retire::Going
+            }
+            RetirePick::Wait => Retire::Going,
+            RetirePick::Stuck => Retire::Stuck,
+            RetirePick::Settle if self.objects.holds_any(self.owner) || !self.retiring.is_empty() => Retire::Going,
+            RetirePick::Settle => {
+                self.owner = 0;
+                self.retire_refused.clear();
+                // No context of the compositor's was destroyed past a chain on
+                // it, so all its chains have ended. What the device said of
+                // them is for no one now, and its fence and context ids are the
+                // next compositor's to use.
+                let _ = self.gpu.take_completions();
+                let _ = self.gpu.take_vindications();
+                #[cfg(feature = "test-mode")]
+                {
+                    self.test_latch_targets.clear();
+                    self.test_owed_defer = None;
+                    self.test_owed_stall = None;
+                }
+                Retire::Done
+            }
+        }
+    }
+    fn retire_steps(&self) -> Vec<RetireStep> {
+        let rings: Vec<u32> = self.rings.iter().map(|r| r.res_id).collect();
+        retire_order(&self.objects.left_of(self.owner), &rings)
     }
     fn check(&self, id: u32, kind: Kind) -> Result<(), Error> {
         self.objects.check(self.owner, id, kind).map_err(|_| Error::BadField)
@@ -802,25 +885,25 @@ impl Device {
             Request::SetScanout { resource_id, w, h } => {
                 if resource_id != 0 { self.ordinary_resource(resource_id)?; }
                 let result = self.gpu.set_scanout_client(resource_id, w, h);
-                if result.is_ok() { self.presentation = if resource_id == 0 { Presentation::None } else { Presentation::Image { resource: resource_id, width: w, height: h } }; }
+                if result.is_ok() { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Image { resource: resource_id, width: w, height: h } }); }
                 result.put(&mut out);
             }
             Request::SetScanoutBlobProbe { resource_id, w, h, format, stride } => {
                 if resource_id != 0 { self.ordinary_resource(resource_id)?; }
                 let result = self.gpu.set_scanout_blob_probe(resource_id, w, h, format, stride);
-                if matches!(result, Ok(0x1100)) { self.presentation = if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }; }
+                if matches!(result, Ok(0x1100)) { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }); }
                 result.put(&mut out);
             }
             Request::SetScanoutBlob { resource_id, w, h, format, stride } => {
                 if resource_id != 0 { self.ordinary_resource(resource_id)?; }
                 let result = self.gpu.set_scanout_blob(resource_id, w, h, format, stride);
-                if result.is_ok() { self.presentation = if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }; }
+                if result.is_ok() { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }); }
                 result.put(&mut out);
             }
             Request::SetScanoutBlobThenFlush { resource_id, w, h, format, stride } => {
                 if resource_id != 0 { self.ordinary_resource(resource_id)?; }
                 let result = self.gpu.set_scanout_blob_then_flush(resource_id, w, h, format, stride);
-                if result.is_ok() { self.presentation = if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }; }
+                if result.is_ok() { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }); }
                 result.put(&mut out);
             }
             Request::CreatePresentable { res_id, ctx_id, len, blob_id } => {

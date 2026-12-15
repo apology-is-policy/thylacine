@@ -1,7 +1,9 @@
 //! Build-baked Lex curiata. Only validated semantic frames enter the private raster.
 use alloc::{format, string::String, vec::Vec};
 use crate::{model::{Model, State}, typography::{self, Font}};
-const BG: u32 = 0xff080b0c;
+/// The trusted screen's field: also what the glass shows between two
+/// compositors (`Screen::show_field`).
+pub const BG: u32 = 0xff080b0c;
 const PANEL: u32 = 0xff111616;
 const INK: u32 = 0xffdce0dc;
 const QUIET: u32 = 0xff9ba7a0;

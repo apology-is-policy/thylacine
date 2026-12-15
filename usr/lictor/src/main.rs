@@ -6,11 +6,50 @@ extern crate alloc;
 use alloc::{vec::Vec, vec};
 use libdriver::{driver::{run, Driver}, resource::BoundResources, Error};
 use libthyla_rs::{io::Write, *};
-use lictor::{backend::{gpu::Gpu, input::InputDev, intake, screen::Screen, device::Device,
+use lictor::{backend::{gpu::Gpu, input::InputDev, intake, screen::Screen, device::{Device, Presentation, Retire},
     server::Conn, seat::{Seat, Input}}, endpoint as ep, gpu_api::{admit, Request, Stats}, news, wire::Wire};
 #[global_allocator]
 static ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 const MAX_CONNS: usize = 16;
+/// How often the kernel is asked whether an owner with no connection lives: a
+/// dying compositor's last hang-up can be seen before the kernel stops naming it.
+const CLIENT_CHECK_MS: u64 = 100;
+/// Answered refusals of the neutral field before scanout 0 is disabled instead.
+const FIELD_REFUSALS: u8 = 3;
+/// From a compositor's death to its successor's first accepted bind
+/// (COMPOSITOR-SUPERVISION.md section 4).
+struct Gap {
+    /// Answered refusals of the neutral field so far.
+    field_refusals: u8,
+    /// The disable that stands in for a refused field was refused too.
+    off_refused: bool,
+    /// The objects the gone compositor held when its death was seen.
+    objects: usize,
+    /// Its objects are all retired and the owner is reset.
+    retired: bool,
+    /// The retire was said to be stuck.
+    stuck_said: bool,
+}
+/// The peer on a broker connection, and whom the kernel designates.
+struct Peer { info: TSrvPeerInfo, designated: ep::Message, known: bool, seen: bool }
+impl Peer {
+    fn of(fd: i64) -> Self {
+        let mut designated = ep::Message::default();
+        let known = ep::call(ep::CLIENT, &mut designated).is_ok();
+        let mut info = TSrvPeerInfo::default();
+        let seen = unsafe { t_srv_peer(fd, &mut info) } == 0;
+        Self { info, designated, known, seen }
+    }
+    /// Alive, and the compositor the kernel designates now.
+    fn designated(&self) -> bool {
+        self.seen && self.info.alive != 0 && self.known
+            && self.info.pid == self.designated.code && self.info.stripes == self.designated.sequence
+    }
+    fn refused(&self) {
+        lictor::backend::diagnostic(&alloc::format!("lictor: peer refused pid={} designated={} known={} alive={}\n",
+            self.info.pid, self.designated.code, self.known, self.info.alive));
+    }
+}
 struct Lictor {
     // Preserve this order: the device reset precedes all private DMA release.
     device: Device,
@@ -73,6 +112,12 @@ impl Driver for Lictor {
         let mut witnessed_park = 0;
         // Takes served per news queue (news.rs): counted only when one ran.
         let mut takes = [0u64; news::QUEUES];
+        // A compositor's death to its successor's first frame, the designated
+        // peers held meanwhile, and when the kernel is next asked whether an
+        // owner with no connection lives.
+        let mut gap: Option<Gap> = None;
+        let mut held: Vec<i64> = Vec::new();
+        let mut client_check_ms = 0u64;
         loop {
             self.seat.input(&mut self.inputs);
             #[cfg(feature = "test-mode")]
@@ -83,6 +128,25 @@ impl Driver for Lictor {
             // never stands before it; outside any request, so a stall met
             // here is no request's.
             if self.seat.phase == 0 { self.device.pay_owed_frees(); }
+            // After the owed frees' reap; before the screen follows its display,
+            // which it does not while the field may be shown.
+            if self.seat.phase == 0 {
+                if let Some(mut g) = gap.take() {
+                    if self.gap_pass(&mut g) {
+                        for fd in held.drain(..) {
+                            let peer = Peer::of(fd);
+                            if peer.designated() && self.device.bind_owner(peer.info.stripes) && conns.len() < MAX_CONNS {
+                                lictor::backend::diagnostic("lictor: accepted compositor peer\n");
+                                conns.push(Conn::new(fd));
+                            } else {
+                                peer.refused();
+                                unsafe { t_close(fd); }
+                            }
+                        }
+                    }
+                    gap = Some(g);
+                }
+            }
             // Only while no trusted episode is up, beginning or owed its
             // restoration: entering one must find the screen whole.
             if self.seat.phase == 0 { self.screen.follow(&mut self.device.gpu); }
@@ -166,6 +230,32 @@ impl Driver for Lictor {
             #[cfg(feature = "test-mode")]
             for conn in conns.iter().filter(|c| !c.alive()) { self.device.test_stall_forget(conn.fd); }
             conns.retain(Conn::alive);
+            // Any client bind takes scanout 0 from the field; the successor's
+            // first one ends the gap.
+            if self.device.take_bound() {
+                self.screen.field_down();
+                if gap.as_ref().is_some_and(|g| g.retired) { gap = None; }
+            }
+            // The owner's last connection gone: is the compositor? The kernel
+            // stops naming it at its death, and names no other before.
+            if conns.is_empty() && self.device.owner() != 0 && gap.as_ref().is_none_or(|g| g.retired) {
+                let now_ms = libthyla_rs::time::monotonic_ns() / 1_000_000;
+                if now_ms >= client_check_ms {
+                    client_check_ms = now_ms + CLIENT_CHECK_MS;
+                    let mut designated = ep::Message::default();
+                    if ep::call(ep::CLIENT, &mut designated).is_ok() && designated.sequence != self.device.owner() {
+                        gap = Some(self.gap_begins());
+                    }
+                }
+            } else {
+                client_check_ms = 0;
+            }
+            held.retain(|&fd| {
+                let mut info = TSrvPeerInfo::default();
+                let alive = unsafe { t_srv_peer(fd, &mut info) } == 0 && info.alive != 0;
+                if !alive { unsafe { t_close(fd); } }
+                alive
+            });
             // After every request of the pass, so news reads the state those
             // requests were answered from.
             let stats = Stats::from(&self.device.gpu);
@@ -185,26 +275,101 @@ impl Driver for Lictor {
             // Not in an episode: parked chains stay held, and no take is admitted.
             let fencing = self.seat.phase == 0 && !self.device.gpu.engine_dead()
                 && self.device.gpu.fenced_outstanding() > 0;
-            let result = unsafe { t_poll(poll.as_mut_ptr(), poll.len(), if fencing { 1 } else { 10 }) };
+            // A retire takes one step a pass.
+            let retiring = self.seat.phase == 0 && gap.as_ref().is_some_and(|g| !g.retired && !g.stuck_said);
+            let result = unsafe { t_poll(poll.as_mut_ptr(), poll.len(), if fencing || retiring { 1 } else { 10 }) };
             if result < 0 { lictor::backend::diagnostic(&alloc::format!("lictor: poll failed {}\n", result)); return Err(Error::Hardware); }
             if poll[wake_at].revents & T_POLLIN != 0 { intake::drain_wake(self.wake); }
             for (i, conn) in conns.iter_mut().enumerate() { conn.io(poll[base + i].revents); }
             if poll[0].revents & T_POLLIN != 0 {
                 let fd = unsafe { t_srv_accept(listener) };
                 if fd >= 0 {
-                    let mut peer = TSrvPeerInfo::default();
-                    let mut designated = ep::Message::default();
-                    let known = ep::call(ep::CLIENT, &mut designated).is_ok();
                     let nonblocking = unsafe { t_set_nonblock(fd, true) } == 0;
-                    let admitted = nonblocking && unsafe { t_srv_peer(fd, &mut peer) } == 0 && peer.alive != 0
-                        && known && peer.pid == designated.code && peer.stripes == designated.sequence
-                        && self.device.bind_owner(peer.stripes)
-                        && conns.len() < MAX_CONNS;
-                    if admitted { lictor::backend::diagnostic("lictor: accepted compositor peer\n"); conns.push(Conn::new(fd)); } else {
-                        lictor::backend::diagnostic(&alloc::format!("lictor: peer refused pid={} designated={} known={} alive={}\n", peer.pid, designated.code, known, peer.alive));
+                    let peer = Peer::of(fd);
+                    let designated = nonblocking && peer.designated();
+                    let owner = self.device.owner();
+                    if designated && owner != 0 && peer.info.stripes != owner && gap.as_ref().is_none_or(|g| g.retired) {
+                        // The kernel designates another compositor only once the
+                        // owner is dead: these connections are a dead peer's.
+                        #[cfg(feature = "test-mode")]
+                        for conn in &conns { self.device.test_stall_forget(conn.fd); }
+                        conns.clear();
+                        gap = Some(self.gap_begins());
+                    }
+                    if designated && gap.as_ref().is_some_and(|g| !g.retired) && held.len() < MAX_CONNS {
+                        lictor::backend::diagnostic("lictor: compositor peer held until the gone one's objects are retired\n");
+                        held.push(fd);
+                    } else if designated && gap.as_ref().is_none_or(|g| g.retired)
+                        && self.device.bind_owner(peer.info.stripes) && conns.len() < MAX_CONNS {
+                        lictor::backend::diagnostic("lictor: accepted compositor peer\n");
+                        conns.push(Conn::new(fd));
+                    } else {
+                        peer.refused();
                         unsafe { t_close(fd); }
                     }
                 }
+            }
+        }
+    }
+}
+impl Lictor {
+    fn gap_begins(&self) -> Gap {
+        let objects = self.device.owner_objects();
+        lictor::backend::diagnostic(&alloc::format!(
+            "lictor: the compositor is gone (the kernel no longer names it): retiring its {} objects before another is admitted\n",
+            objects));
+        Gap { field_refusals: 0, off_refused: false, objects, retired: false, stuck_said: false }
+    }
+    /// One pass of the gap, at seat phase 0 and outside any request: scanout 0
+    /// off the gone compositor's frame and onto the neutral field, then one
+    /// step of the retire. True on the pass the retire ends.
+    fn gap_pass(&mut self, gap: &mut Gap) -> bool {
+        if !self.screen.field_shown() && gap.field_refusals < FIELD_REFUSALS && !self.device.gpu.engine_dead() {
+            let stalls = self.device.gpu.stalls();
+            match self.screen.show_field(&mut self.device.gpu) {
+                Ok(()) => self.device.presentation = Presentation::None,
+                // Answered: the display does not name the field.
+                Err(_) if self.device.gpu.stalls() == stalls && !self.device.gpu.engine_dead() => {
+                    gap.field_refusals += 1;
+                }
+                // A stall is no answer: asked again on a later pass.
+                Err(_) => {}
+            }
+        }
+        if gap.field_refusals >= FIELD_REFUSALS && !gap.off_refused
+            && !matches!(self.device.presentation, Presentation::None) && !self.device.gpu.engine_dead() {
+            let stalls = self.device.gpu.stalls();
+            match self.device.gpu.set_scanout(0, 0, 0) {
+                Ok(()) => {
+                    self.device.presentation = Presentation::None;
+                    lictor::backend::diagnostic(
+                        "lictor: the neutral field was refused; scanout 0 is disabled until a compositor presents\n");
+                }
+                Err(_) if self.device.gpu.stalls() == stalls && !self.device.gpu.engine_dead() => gap.off_refused = true,
+                Err(_) => {}
+            }
+        }
+        if gap.retired { return false; }
+        // Not while a bind still asked for may yet take scanout 0 off the frame.
+        if !matches!(self.device.presentation, Presentation::None) && !gap.off_refused
+            && !self.device.gpu.engine_dead() {
+            return false;
+        }
+        match self.device.retire_step() {
+            Retire::Going => false,
+            Retire::Stuck => {
+                if !core::mem::replace(&mut gap.stuck_said, true) {
+                    lictor::backend::diagnostic(&alloc::format!(
+                        "lictor: {} objects of the gone compositor's cannot be retired now (pins kept): no compositor is admitted until they are\n",
+                        self.device.owner_objects()));
+                }
+                false
+            }
+            Retire::Done => {
+                gap.retired = true;
+                lictor::backend::diagnostic(&alloc::format!(
+                    "lictor: retired the gone compositor's {} objects; the ledger holds none of them\n", gap.objects));
+                true
             }
         }
     }

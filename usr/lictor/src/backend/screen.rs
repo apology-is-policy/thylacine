@@ -66,6 +66,11 @@ pub struct Screen {
     /// of, and that answered for, before it is made again, and `follow`
     /// asks for that until it is.
     spare_owed: bool,
+    /// The display may name the image outside an episode: the neutral field
+    /// between two compositors, from its bind's first command until a later
+    /// accepted bind queued behind it (`field_down`, `deactivated`, or the
+    /// exclusion `paint` makes). Nothing is remade or let go of meanwhile.
+    field: bool,
     /// When the host's display is asked about again.
     follow: Follow,
     /// Stall the engine between disabling the outputs and binding the trusted
@@ -127,7 +132,7 @@ impl Screen {
         let bytes = pixels.checked_mul(4).ok_or(Error::Hardware)?;
         let raster = Raster::new((bytes + 4095) & !4095)?;
         let mut screen = Self { width, height, scale, pixels, active: false, raster, declared,
-            image: 0, spare_owed: false, follow: Follow::new(), segments: Vec::new(), _backing: Vec::new(),
+            image: 0, spare_owed: false, field: false, follow: Follow::new(), segments: Vec::new(), _backing: Vec::new(),
             #[cfg(feature = "test-mode")] test_stall_after_exclusion: false,
             #[cfg(feature = "test-mode")] test_hold_after_exclusion: false,
             #[cfg(feature = "test-mode")] test_refuse_bind: false,
@@ -161,7 +166,7 @@ impl Screen {
     /// for it. Nothing here is needed to enter SAK, and nothing is done while
     /// the screen is up: what cannot be made leaves the screen that stands.
     pub fn follow(&mut self, gpu: &mut Gpu) {
-        if self.active { return; }
+        if self.active || self.field { return; }
         let now_ms = libthyla_rs::time::monotonic_ns() / 1_000_000;
         if self.follow.step(gpu.display_events(), now_ms) == Step::Wait { return; }
         match gpu.engine() {
@@ -265,6 +270,13 @@ impl Screen {
         let next = self.raster.pixels(self.pixels);
         render::render(next, self.width, self.height, self.scale, backdrop, model, masked)
             .map_err(|_| Error::BadField)?;
+        // Outside an episode the image may be the neutral field's, and nothing
+        // of an episode's may reach a scanned image before the exclusion
+        // `activate` makes: the field goes first, by that same exclusion.
+        if self.field && !self.active {
+            gpu.exclude_all_outputs()?;
+            self.field = false;
+        }
         unsafe { core::ptr::copy_nonoverlapping(next.as_ptr(), BASE as *mut u32, self.pixels); }
         dsb_sy();
         let image = RESOURCES[self.image];
@@ -293,8 +305,39 @@ impl Screen {
         self.active = true;
         Ok(())
     }
+    /// Scanout 0 on the neutral field, the trusted screen's background with
+    /// nothing of an episode's, while no compositor presents
+    /// (COMPOSITOR-SUPERVISION.md section 4). Ok once the device accepted the
+    /// bind: the display then names nothing of a client's. The field is
+    /// uploaded before the bind, so whatever an episode left in the image is
+    /// never shown outside one.
+    pub fn show_field(&mut self, gpu: &mut Gpu) -> Result<(), Error> {
+        if self.active { return Err(Error::Hardware); }
+        let field = self.raster.pixels(self.pixels);
+        field.fill(render::BG);
+        unsafe { core::ptr::copy_nonoverlapping(field.as_ptr(), BASE as *mut u32, self.pixels); }
+        dsb_sy();
+        let image = RESOURCES[self.image];
+        gpu.transfer(image, 0, 0, 0, self.width, self.height)?;
+        // From its bind's first command the display may name the image,
+        // whatever is answered: a stall is no answer.
+        self.field = true;
+        let stalls = gpu.stalls();
+        if let Err(e) = gpu.set_scanout(image, self.width, self.height) {
+            if gpu.stalls() == stalls && !gpu.engine_dead() { self.field = false; }
+            return Err(e);
+        }
+        let _ = gpu.flush(image, 0, 0, self.width, self.height);
+        Ok(())
+    }
+    /// A later accepted bind, queued behind the field's, took scanout 0.
+    pub fn field_down(&mut self) { self.field = false; }
+    pub fn field_shown(&self) -> bool { self.field }
     pub fn deactivated(&mut self) {
         self.active = false;
+        // The restore's accepted bind is queued behind any field's, or the
+        // engine is dead.
+        self.field = false;
         // The device restored normal output, or its engine died and can show
         // nothing again. Erase the private staging pixels; a later episode
         // must paint a fresh complete semantic frame.

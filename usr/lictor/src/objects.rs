@@ -12,9 +12,13 @@ pub const TRUSTED_IMAGES: [u32; 2] = [TRUSTED_ID_START + 1, TRUSTED_ID_START + 3
 pub const TRUSTED_CURSOR: u32 = TRUSTED_ID_START + 2;
 /// Whether a bind of `id` whose deadline passed parks the id's free until a
 /// later accepted bind. The service's own ids never do: only `unref_own`
-/// frees one, at phase 0, and every return there from a trusted bind is an
-/// accepted restore bind queued behind it, or a dead engine. Parked, one
-/// would only hold a client's slot (and its count) until the next drain.
+/// frees one, at phase 0, and never one a trusted bind may still name. An
+/// episode's return there is an accepted restore bind queued behind its
+/// bind, or a dead engine; the neutral field shown between two compositors
+/// stands from its bind's first command until a later accepted bind queued
+/// behind it, and the screen remakes and lets go of nothing meanwhile
+/// (`Screen::show_field`). Parked, one would only hold a client's slot (and
+/// its count) until the next drain.
 pub fn parks_on_late_bind(id: u32) -> bool { id < TRUSTED_ID_START }
 const _: () = assert!(TRUSTED_IMAGES[0] != TRUSTED_IMAGES[1]
     && TRUSTED_IMAGES[0] != TRUSTED_CURSOR && TRUSTED_IMAGES[1] != TRUSTED_CURSOR);
@@ -33,6 +37,15 @@ struct Attachment { owner: u64, ctx: u32, res: u32 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retirement { owner: u64, id: u32, kind: Kind, serial: u64 }
+
+/// An owner's links, contexts and resources a request can still retire
+/// (`Objects::left_of`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Left { pub links: Vec<(u32, u32)>, pub contexts: Vec<u32>, pub resources: Vec<u32> }
+impl Left {
+    pub fn len(&self) -> usize { self.links.len() + self.contexts.len() + self.resources.len() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+}
 
 #[derive(Default)]
 pub struct Objects {
@@ -131,6 +144,34 @@ impl Objects {
             o.born_in = 0;
         }
         Ok(())
+    }
+
+    /// What `owner` has here that a request can still retire
+    /// (COMPOSITOR-SUPERVISION.md section 4). An entry already retiring is
+    /// the device's to finish, and so is a link with a retiring end: the
+    /// detach request refuses it, and its context's destroy ends it.
+    pub fn left_of(&self, owner: u64) -> Left {
+        let live = |kind: Kind| {
+            let mut ids: Vec<u32> = self.entries.iter()
+                .filter(|o| o.owner == owner && o.kind == kind && !o.retiring).map(|o| o.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let (contexts, resources) = (live(Kind::Context), live(Kind::Resource));
+        let links = self.attachments.iter()
+            .filter(|a| a.owner == owner && contexts.binary_search(&a.ctx).is_ok()
+                && resources.binary_search(&a.res).is_ok())
+            .map(|a| (a.ctx, a.res)).collect();
+        Left { links, contexts, resources }
+    }
+    /// Whether anything of `owner`'s is here: an entry, retiring or not, or a link.
+    pub fn holds_any(&self, owner: u64) -> bool {
+        self.entries.iter().any(|o| o.owner == owner) || self.attachments.iter().any(|a| a.owner == owner)
+    }
+    /// `owner`'s entries, retiring or not, and links.
+    pub fn count_of(&self, owner: u64) -> usize {
+        self.entries.iter().filter(|o| o.owner == owner).count()
+            + self.attachments.iter().filter(|a| a.owner == owner).count()
     }
 
     /// Stop admission before starting device retirement. Pins and the ID remain
@@ -336,5 +377,56 @@ mod tests {
         assert_eq!(o.reserve(0, 1, Kind::Context), Err(Error::Invalid));
         for id in 1..=MAX_OBJECTS as u32 { o.reserve(1, id, Kind::Resource).unwrap(); }
         assert_eq!(o.reserve(2, 1, Kind::Context), Err(Error::Full));
+    }
+    #[test]
+    fn what_is_left_of_an_owner_is_its_live_links_contexts_and_resources() {
+        let mut o = Objects::default();
+        o.reserve(1, 3, Kind::Context).unwrap();
+        o.reserve(1, 4, Kind::Context).unwrap();
+        for res in [7, 8, 9] { o.reserve(1, res, Kind::Resource).unwrap(); }
+        o.reserve_in(1, 10, 4).unwrap();
+        o.reserve(2, 5, Kind::Context).unwrap();
+        o.reserve(2, 11, Kind::Resource).unwrap();
+        o.attach(1, 3, 7).unwrap();
+        o.attach(1, 3, 8).unwrap();
+        o.attach(1, 4, 9).unwrap();
+        o.attach(2, 5, 11).unwrap();
+        // A retiring resource is the device's to finish, and so is its link.
+        o.retire(1, 8, Kind::Resource).unwrap();
+        let left = o.left_of(1);
+        let mut links = left.links.clone();
+        links.sort_unstable();
+        assert_eq!(links, [(3, 7), (4, 9)]);
+        assert_eq!(left.contexts, [3, 4]);
+        assert_eq!(left.resources, [7, 9, 10]);
+        assert_eq!(left.len(), 7);
+        let other = o.left_of(2);
+        assert_eq!((other.links, other.contexts, other.resources), (Vec::from([(5, 11)]), Vec::from([5]), Vec::from([11])));
+        assert!(o.left_of(3).is_empty());
+        assert_eq!(o.count_of(1), 6 + 3, "entries, the retiring one too, and links");
+    }
+    #[test]
+    fn an_owner_is_held_until_its_last_retirement_and_link_are_gone() {
+        let mut o = Objects::default();
+        assert!(!o.holds_any(1));
+        o.reserve(1, 3, Kind::Context).unwrap();
+        o.reserve(1, 7, Kind::Resource).unwrap();
+        o.attach(1, 3, 7).unwrap();
+        o.reserve(2, 9, Kind::Resource).unwrap();
+        let res = o.retire(1, 7, Kind::Resource).unwrap();
+        let ctx = o.retire(1, 3, Kind::Context).unwrap();
+        assert!(o.left_of(1).is_empty(), "nothing a request can retire");
+        assert!(o.holds_any(1), "but its retirements are out");
+        assert_eq!(o.retired(res), Err(Error::Busy), "the link holds the resource");
+        o.context_destroyed(1, 3).unwrap();
+        o.retired(ctx).unwrap();
+        assert!(o.holds_any(1), "the resource still retires");
+        o.retired(res).unwrap();
+        assert!(!o.holds_any(1));
+        assert_eq!(o.count_of(1), 0);
+        assert!(o.holds_any(2), "another owner's entry is its own");
+        // The ids are the next owner's to reserve.
+        o.reserve(3, 7, Kind::Resource).unwrap();
+        o.reserve(3, 3, Kind::Context).unwrap();
     }
 }

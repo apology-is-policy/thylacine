@@ -65,10 +65,79 @@ validated-by: [prose]
 locks: []
 hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
-design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md"]
+design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
 updated: 2026-12-15
 ---
+## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
+
+The ledger's owner is the compositor incarnation, by its stripes, that first
+bound it. Lictor learns of that incarnation's death from the kernel. Once the
+owner holds no connection, Lictor asks `SEAT_CLIENT` at most every 100 ms; the
+kernel clears the designation at the client's exit and reports only a live one,
+so an answer that is not the owner's stripes is its death. A designated peer
+whose stripes are not the owner's says the same at its accept, since the kernel
+designates no other compositor while the owner lives. A connection that closes
+while its compositor lives is only a closed connection.
+
+From the death to the successor's first accepted bind is the gap (`Gap` in
+`main.rs`). Each pass of it, at seat phase 0 and outside any request:
+
+- Scanout 0 is taken off the dead incarnation's frame onto the neutral field
+  (`Screen::show_field`): the trusted screen's background (`render::BG`) is
+  uploaded to the screen's image, then the image is bound. After three answered
+  refusals of that bind scanout 0 is disabled instead; if that is refused too,
+  the retire goes no further, because scanout still names the frame.
+- One step of the retire runs (`Device::retire_step`). The owner's links are
+  detached, its resources freed, its contexts destroyed and its host rings
+  released, in that order (`gpu_api::retire_order`), each through the request
+  the compositor would have sent. So each waits on the chains that can reach its
+  object exactly as that request does (`gpu_api::retire_pick`): a step that
+  parks is passed over for the next, a free that only what may never end can
+  reach is taken as a debt, and a step the device refused is not asked again.
+  Pins go only with the device's proven retirement in `reap`; a dead engine
+  keeps them all.
+- When no step is left and every retirement is finished (`Objects::holds_any`
+  false, nothing retiring), the owner is reset to 0, the fence completions and
+  vindications nobody can take now are dropped, and the held peers are
+  admitted.
+
+A peer the kernel designates while the retire runs is held: accepted, set
+nonblocking and not served, so its connect's handshake waits. A held peer that
+dies is closed; at the retire's end each one is admitted if the kernel still
+designates it. A peer the kernel does not designate is refused, as before. A
+hold is bounded by the warden's readiness wait (10 s), after which the keeper
+counts the start as a crash ([[sub-warden]]). A retire that cannot finish is
+said once, with the count of objects left; no compositor is admitted, the field
+stays, and the secure attention key still works.
+
+The field and the trusted screen share the screen's image, so that image may be
+displayed outside an episode. `Screen::field` records that, from the field
+bind's first command until a later accepted bind queued behind it: a client's
+bind (`Device::take_bound`), an episode's restore (`deactivated`), or the
+exclusion `paint` now makes before it uploads anything of an episode while the
+field may be shown. Nothing of an episode's therefore reaches a scanned image
+before the exclusion, as `activate` requires. Meanwhile the screen remakes and
+lets go of nothing (`follow` returns at once), which keeps the `unref_own` and
+`parks_on_late_bind` arguments: no service resource the display may name is
+freed. An episode in the gap returns to a blank output, and the next pass shows
+the field again.
+
+The design puts the retire's count in Lictor's stats. The per-reply `Stats`
+record is the compositor's wire, so the count is said on the console instead
+("retired the gone compositor's N objects"), from the ledger's `count_of`.
+
+Tests: lictor host `what_is_left_of_an_owner_is_its_live_links_contexts_and_resources`,
+`an_owner_is_held_until_its_last_retirement_and_link_are_gone`,
+`a_retire_runs_in_device_order_and_frees_a_ring_only_by_its_release`,
+`a_retire_asks_the_first_step_nothing_stands_in_the_way_of` and
+`a_refused_step_is_not_asked_again_and_only_a_free_goes_past_what_may_never_end`;
+each of seven mutants of that logic (a retiring entry listed, a retiring entry
+forgotten, a ring freed by a plain unref, contexts before resources, no debt
+taken, a refused step asked again, a stuck step before a wait) turns one of
+them red. The runtime witness, `ls-gpu-sever` with the keeper's restart leg,
+is owed with sub-chunk (d).
+
 ## A refused connect is named (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
 
 Lictor refuses a peer by closing it at its accept. For a client that is the

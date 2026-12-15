@@ -732,6 +732,102 @@ pub fn admit(request: &Request, phase: u32, hold: Hold, parked_ms: u64) -> bool 
 /// bound every fenced chain already carries (backend gpu.rs asserts the two
 /// equal), past which the device's own abandonment has given up on it too.
 pub const PARK_BOUND_MS: u64 = 30_000;
+/// One request of the retire of a gone compositor's objects
+/// (COMPOSITOR-SUPERVISION.md section 4): the request that compositor would
+/// have sent, so each waits on the chains that can reach its object as that
+/// request does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetireStep {
+    Detach { ctx_id: u32, resource_id: u32 },
+    Unref(u32),
+    Destroy(u32),
+    Ring(u32),
+}
+impl RetireStep {
+    pub fn request(self) -> Request {
+        match self {
+            Self::Detach { ctx_id, resource_id } => Request::CtxDetachResource { ctx_id, resource_id },
+            Self::Unref(resource_id) => Request::ResourceUnref { resource_id },
+            Self::Destroy(ctx_id) => Request::CtxDestroy { ctx_id },
+            Self::Ring(resource_id) => Request::DropHost3dRing { resource_id },
+        }
+    }
+}
+/// The retire in the design's device order: links detached, resources freed,
+/// contexts destroyed, host rings released. A host ring's resource is freed
+/// only by its ring's release, as a client's unref of one is refused.
+pub fn retire_order(left: &crate::objects::Left, rings: &[u32]) -> Vec<RetireStep> {
+    left.links.iter().map(|&(ctx_id, resource_id)| RetireStep::Detach { ctx_id, resource_id })
+        .chain(left.resources.iter().filter(|r| !rings.contains(r)).map(|&r| RetireStep::Unref(r)))
+        .chain(left.contexts.iter().map(|&c| RetireStep::Destroy(c)))
+        .chain(rings.iter().map(|&r| RetireStep::Ring(r)))
+        .collect()
+}
+/// What a pass of the retire does next (`retire_pick`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetirePick {
+    /// Ask the device for this step.
+    Ask(RetireStep),
+    /// A step left waits on chains that end within `PARK_BOUND_MS` either way.
+    Wait,
+    /// No step left can be asked: the device refused it, or only what may
+    /// never end stands in its way.
+    Stuck,
+    /// No step is left: what remains is the device's retirements to finish.
+    Settle,
+}
+/// The first step in `order` that nothing stands in the way of. A step the
+/// device answered with a refusal (`refused`) is not asked again: the answer
+/// would be the same. A free that only what may never end can reach is still
+/// asked, because the broker takes it as a debt (`Device::execute`), as it
+/// does a client's. A wait outranks a stuck step: what it waits on can end,
+/// and with it what holds the rest.
+pub fn retire_pick(order: &[RetireStep], refused: &[RetireStep], hold: impl Fn(RetireStep) -> Hold) -> RetirePick {
+    let (mut waits, mut blocked) = (false, false);
+    for &step in order {
+        if refused.contains(&step) { blocked = true; continue; }
+        match hold(step) {
+            Hold::Parks => waits = true,
+            Hold::Refused if !matches!(step, RetireStep::Unref(_)) => blocked = true,
+            _ => return RetirePick::Ask(step),
+        }
+    }
+    if waits { RetirePick::Wait } else if blocked { RetirePick::Stuck } else { RetirePick::Settle }
+}
+#[cfg(test)]
+mod retire_tests {
+    use super::*;
+    use crate::objects::Left;
+    use RetireStep::*;
+    fn left() -> Left {
+        Left { links: Vec::from([(3, 7)]), contexts: Vec::from([3, 4]), resources: Vec::from([7, 8, 20]) }
+    }
+    #[test]
+    fn a_retire_runs_in_device_order_and_frees_a_ring_only_by_its_release() {
+        assert_eq!(retire_order(&left(), &[20]),
+            [Detach { ctx_id: 3, resource_id: 7 }, Unref(7), Unref(8), Destroy(3), Destroy(4), Ring(20)]);
+        assert!(retire_order(&Left::default(), &[]).is_empty());
+    }
+    #[test]
+    fn a_retire_asks_the_first_step_nothing_stands_in_the_way_of() {
+        let order = retire_order(&left(), &[20]);
+        assert_eq!(retire_pick(&order, &[], |_| Hold::Clear), RetirePick::Ask(Detach { ctx_id: 3, resource_id: 7 }));
+        // A step that waits on a chain is passed over, not waited on alone.
+        let parks = |s| if s == (Detach { ctx_id: 3, resource_id: 7 }) { Hold::Parks } else { Hold::Clear };
+        assert_eq!(retire_pick(&order, &[], parks), RetirePick::Ask(Unref(7)));
+        assert_eq!(retire_pick(&order, &[], |_| Hold::Parks), RetirePick::Wait);
+        assert_eq!(retire_pick(&[], &[], |_| Hold::Clear), RetirePick::Settle);
+    }
+    #[test]
+    fn a_refused_step_is_not_asked_again_and_only_a_free_goes_past_what_may_never_end() {
+        let order = [Destroy(3), Unref(7)];
+        assert_eq!(retire_pick(&order, &[Destroy(3)], |_| Hold::Clear), RetirePick::Ask(Unref(7)));
+        assert_eq!(retire_pick(&order, &[Destroy(3), Unref(7)], |_| Hold::Clear), RetirePick::Stuck);
+        assert_eq!(retire_pick(&order, &[], |_| Hold::Refused), RetirePick::Ask(Unref(7)), "a free is taken as a debt");
+        assert_eq!(retire_pick(&[Destroy(3), Ring(20)], &[], |_| Hold::Refused), RetirePick::Stuck);
+        assert_eq!(retire_pick(&[Destroy(3), Ring(20)], &[Destroy(3)], |_| Hold::Parks), RetirePick::Wait);
+    }
+}
 /// A free the broker owes the device (GPU-DESIGN 4.5.15): one it could not
 /// finish, or one it took while a chain could still reach the resource.
 /// `extent` is the hostmem range a mapped HOST3D blob returns, only once both
