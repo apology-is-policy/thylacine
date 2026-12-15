@@ -2072,7 +2072,10 @@ The FT-3 code sites (FT-3a1 to FT-3a3, 2026-12-15):
 | `Queued` in `Refuse`/`Recv` | `slot_wait(s, reserved, queued)`: a queued fid alone is `P9_SLOT_STAGED` (park for the closer's push), never `FULL` |
 
 Witnesses: `9p_fid_table.handover`, `9p_client.full_fid_reclaim_rescues_walk` (one pass at the boundary;
-the control is refused at once), `9p_client.dev9p_reclaim_clunks_parked`, `image.reclaim_dev_takes_only_its_idle`.
+the control is refused at once), `9p_client.full_fid_reclaim_one_pass_at_boundary` (no second pass at the
+boundary once one gave a fid back, the walk's own or another's), `9p_client.full_fid_reclaim_no_repeat`
+(a pass that gave nothing back is not repeated without a wait or a park),
+`9p_client.dev9p_reclaim_clunks_parked`, `image.reclaim_dev_takes_only_its_idle`.
 
 TLC 2026-11-25, `-workers 1 -lncheck final`; the FT-3 remodel 2026-12-15 on thyla-pi (Raspberry Pi 5), the same flags. Checker: `specs/check-fid-table.sh`
 (verdicts by name, counts pinned; negative control: a wrong clean pin and the

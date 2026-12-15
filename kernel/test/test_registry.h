@@ -1980,6 +1980,8 @@ void test_9p_client_fid_share_ends_with_the_session(void);
 void test_9p_client_full_fid_reclaim_rescues_walk(void);
 void test_9p_client_dev9p_reclaim_clunks_parked(void);
 void test_9p_client_fid_park_adopt_recharges(void);
+void test_9p_client_full_fid_reclaim_one_pass_at_boundary(void);
+void test_9p_client_full_fid_reclaim_no_repeat(void);
 void test_fid_payer_made_once_per_proc(void);
 void test_fid_payer_share_refuses_at_the_share(void);
 void test_9p_client_full_fid_table_is_enfile(void);

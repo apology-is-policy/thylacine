@@ -44,8 +44,12 @@ calling Proc: unparked and charged as its walk's would be; `-P9_E_MFILE` at its 
 then clunks it). An orphan the sink takes is queued in its walk's class. An image's idleness is not
 under `c->lock`: one that goes idle between a pass and the refusal is given back to the next walk.
 Witnesses: `9p_client.full_fid_reclaim_rescues_walk` (one pass at the boundary rescues the walk; the
-control, with no reclaim, is refused at once), `9p_client.dev9p_reclaim_clunks_parked`,
-`9p_client.fid_park_adopt_recharges`.
+control, with no reclaim, is refused at once), `9p_client.full_fid_reclaim_one_pass_at_boundary`
+(after a pass that gave a fid back, the walk's own or one counted for another walk while it waited
+for the closer's push, no second pass; the control, a pass that gave nothing back, passes again
+after the wait), `9p_client.full_fid_reclaim_no_repeat` (a pass that gave nothing back is not
+repeated without a wait or a park; the control, a fid parked as the pass ran, earns a second that
+gives it back), `9p_client.dev9p_reclaim_clunks_parked`, `9p_client.fid_park_adopt_recharges`.
 
 ## The share (FT-3a2, 2026-12-15; ARCH 21.12 part 5; votes M76, M77, M96)
 

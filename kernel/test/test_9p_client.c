@@ -8781,3 +8781,192 @@ void test_9p_client_fid_park_adopt_recharges(void) {
     TEST_EXPECT_EQ(parked, 0ull, "no longer parked");
     TEST_EXPECT_EQ((u64)(s64)ad2, (u64)(s64)-P9_E_INVAL, "a fid not parked is not adopted");
 }
+
+// fw_bounded, with a step while the walker waits: once it parks for progress,
+// another walk's reclaim pass is counted if `other_pass`, then `fid` is taken
+// back from the closer, whose signal wakes it. *waited: it parked.
+static bool fw_bounded_closer(u32 fid, bool other_pass, bool *started, bool *quiet,
+                              bool *waited) {
+    struct p9_client *c = fx_client();
+    g_fw_rc = 0x7fffffff;
+    g_fw_fid = P9_NOFID;
+    *started = false;
+    *quiet = false;
+    *waited = false;
+    if (g_fw.proc) return false;
+    const u64 parks0 = c->send_parks;
+    *started = test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false);
+    *quiet = !*started;
+    if (!*started) return false;
+    TEST_YIELD_UNTIL_SOFT(c->send_parks != parks0 || test_dying_done(&g_fw));
+    *waited = c->send_parks != parks0;
+    if (*waited) {
+        if (other_pass) {
+            spin_lock(&c->lock);
+            c->reclaim_passes++;
+            spin_unlock(&c->lock);
+        }
+        p9_client_fid_unqueue(c, fid);
+    }
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool returned = test_dying_done(&g_fw);
+    if (!returned) test_dying_kill(&g_fw);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    *quiet = test_dying_done(&g_fw);
+    if (*quiet) test_dying_reap(&g_fw);
+    return returned;
+}
+
+// A reclaim whose first pass hands a parked fid to the closer, as a close of a
+// user's Proc does, and reports g_rq_report fids given back; later passes give
+// back nothing. The hand-over leaves the walk a wait: the closer's push.
+static u32 g_rq_calls;
+static u32 g_rq_fid = P9_NOFID;
+static int g_rq_report;
+static int g_rq_qrc;
+static int test_reclaim_to_closer(void *arg, bool exempt) {
+    (void)exempt;
+    if (g_rq_calls++ != 0) return 0;
+    g_rq_qrc = p9_client_fid_queue((struct p9_client *)arg, g_rq_fid, /*exempt=*/false);
+    return g_rq_qrc == 0 ? g_rq_report : 0;
+}
+
+// At the reserve boundary a walk takes one reclaim pass while it waits, its own
+// or another walk's: a pass gives back the same fids, and a walk insisting on its
+// own could lose that race forever (part 6). Each leg: the boundary full, fid x
+// parked, the walk's first pass hands x to the closer, the walk waits for the
+// push, the closer gives x up and the walk wakes to a table with nothing owed.
+// The control, one variable away: a pass that gave nothing back is no pass, and
+// after the wait the walk passes again.
+void test_9p_client_full_fid_reclaim_one_pass_at_boundary(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill(FULL_FID_USER) : 0;
+    struct p9_client *c = fx_client();
+    const u32 x = g_ff_fid[0];
+    if (up == 0) p9_client_set_reclaim(c, test_reclaim_to_closer, c);
+    const int  report[3] = { 0, 1, 0 };
+    const bool other[3]  = { false, false, true };
+    int  pk[3], rc[3], qrc[3];
+    bool started[3], waited[3], returned[3];
+    u32  calls[3];
+    u64  passes[3];
+    bool quiet = true;
+    for (u32 i = 0; i < 3; i++) {
+        pk[i] = 0x7fff; rc[i] = 0x7fffffff; qrc[i] = 0x7fff;
+        started[i] = waited[i] = returned[i] = false;
+        calls[i] = 0; passes[i] = 0;
+        if (!quiet || walked != FULL_FID_USER - 1) continue;
+        pk[i] = p9_client_fid_park(c, x);
+        g_rq_calls = 0; g_rq_fid = x; g_rq_report = report[i]; g_rq_qrc = 0x7fff;
+        const u64 p0 = c->reclaim_passes;
+        bool q = true;
+        returned[i] = pk[i] == 0 && fw_bounded_closer(x, other[i], &started[i], &q, &waited[i]);
+        quiet = q;
+        rc[i] = returned[i] ? g_fw_rc : 0x7fffffff;
+        calls[i] = g_rq_calls;
+        qrc[i] = g_rq_qrc;
+        passes[i] = c->reclaim_passes - p0;
+    }
+    u64 queued = (u64)p9_session_n_queued_fids(&c->session, false);
+    bool live = up == 0 && !c->dead;
+    if (quiet) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)walked, (u64)(FULL_FID_USER - 1), "the table filled to the reserve boundary");
+    TEST_EXPECT_EQ((u64)(s64)pk[0], 0ull, "leg 1: x parked");
+    TEST_EXPECT_EQ((u64)(s64)qrc[0], 0ull, "leg 1: the first pass hands x to the closer");
+    TEST_ASSERT(started[0] && waited[0], "leg 1: the walk waits for the closer's push");
+    TEST_ASSERT(returned[0], "leg 1: the walk returns once the closer gives x up");
+    TEST_EXPECT_EQ((u64)(s64)rc[0], (u64)(s64)-P9_E_NFILE, "leg 1: refused, nothing owed");
+    TEST_EXPECT_EQ((u64)calls[0], 2ull,
+        "control: a pass that gave nothing back is no pass: after the wait the walk passes again");
+    TEST_EXPECT_EQ(passes[0], 0ull, "leg 1: no pass counted");
+    TEST_EXPECT_EQ((u64)(s64)pk[1], 0ull, "leg 2: x parked again");
+    TEST_EXPECT_EQ((u64)(s64)qrc[1], 0ull, "leg 2: the first pass hands x to the closer");
+    TEST_ASSERT(started[1] && waited[1], "leg 2: the walk waits for the closer's push");
+    TEST_ASSERT(returned[1], "leg 2: the walk returns");
+    TEST_EXPECT_EQ((u64)(s64)rc[1], (u64)(s64)-P9_E_NFILE, "leg 2: refused, nothing owed");
+    TEST_EXPECT_EQ((u64)calls[1], 1ull,
+        "a pass that gave a fid back is the boundary's one: after the wait, no second");
+    TEST_EXPECT_EQ(passes[1], 1ull, "leg 2: its pass counted");
+    TEST_EXPECT_EQ((u64)(s64)pk[2], 0ull, "leg 3: x parked again");
+    TEST_ASSERT(started[2] && waited[2], "leg 3: the walk waits for the closer's push");
+    TEST_ASSERT(returned[2], "leg 3: the walk returns");
+    TEST_EXPECT_EQ((u64)(s64)rc[2], (u64)(s64)-P9_E_NFILE, "leg 3: refused, nothing owed");
+    TEST_EXPECT_EQ((u64)calls[2], 1ull,
+        "another walk's pass while it waited is the boundary's one too: no second");
+    TEST_EXPECT_EQ(passes[2], 1ull, "leg 3: only the other walk's pass counted");
+    TEST_EXPECT_EQ(queued, 0ull, "x is the closer's no more");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// A reclaim that gives back nothing, unless a fid was parked while its first pass
+// ran: its second pass gives that one back. g_rn_give is a backstop for a walk
+// that repeats a pass without waiting: from the third pass it gives that fid
+// back, so such a loop ends in a bound slot instead of the budget's kill.
+static u32 g_rn_calls;
+static u32 g_rn_park = P9_NOFID;
+static u32 g_rn_give = P9_NOFID;
+static int g_rn_pk;
+static int test_reclaim_nothing_new(void *arg, bool exempt) {
+    struct p9_client *c = (struct p9_client *)arg;
+    u32 call = ++g_rn_calls;
+    if (call == 1) {
+        if (g_rn_park != P9_NOFID) g_rn_pk = p9_client_fid_park(c, g_rn_park);
+        return 0;
+    }
+    u32 f = P9_NOFID;
+    if (call == 2) f = g_rn_park;
+    else { f = g_rn_give; g_rn_give = P9_NOFID; }
+    if (f == P9_NOFID) return 0;
+    return p9_client_clunk_async_for(c, f, exempt) == 0 ? 1 : 0;
+}
+
+// A pass that gave nothing back is not repeated until the walk has waited or a
+// fid was parked since: at the boundary with nothing owed and nothing parked
+// the walk passes once and is refused. The control, one variable away: a fid
+// parked while that pass ran earns a second, which gives it back, and the walk
+// reads its Rclunk and gets a slot.
+void test_9p_client_full_fid_reclaim_no_repeat(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill(FULL_FID_USER) : 0;
+    struct p9_client *c = fx_client();
+    struct p9_session *s = &c->session;
+    bool full = walked == FULL_FID_USER - 1;
+    if (up == 0) p9_client_set_reclaim(c, test_reclaim_nothing_new, c);
+    enum p9_slot_room room0 = full ? p9_session_slot_room(s, false) : P9_SLOT_FREE;
+
+    g_rn_calls = 0; g_rn_park = P9_NOFID; g_rn_give = g_ff_fid[2];
+    bool started = false, quiet = true;
+    bool returned = room0 == P9_SLOT_FULL && fw_bounded(full_fid_walker, &started, &quiet);
+    int rc = returned ? g_fw_rc : 0x7fffffff;
+    u32 calls = g_rn_calls;
+
+    g_rn_calls = 0; g_rn_park = g_ff_fid[1]; g_rn_give = P9_NOFID; g_rn_pk = 0x7fff;
+    enum p9_slot_room room1 = quiet && full ? p9_session_slot_room(s, false) : P9_SLOT_FREE;
+    bool started1 = false, quiet1 = true;
+    bool returned1 = room1 == P9_SLOT_FULL && fw_bounded(full_fid_walker, &started1, &quiet1);
+    int rc1 = returned1 ? g_fw_rc : 0x7fffffff;
+    bool bound1 = rc1 == 0 && g_fw_fid != P9_NOFID && p9_session_fid_bound(s, g_fw_fid);
+    u32 calls1 = g_rn_calls;
+    u64 left = (u64)p9_session_n_parked_fids(s);
+    bool live = up == 0 && !c->dead;
+    if (quiet && quiet1) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(full, "the table filled to the reserve boundary");
+    TEST_EXPECT_EQ((u64)room0, (u64)P9_SLOT_FULL, "premise: nothing owed, nothing parked");
+    TEST_ASSERT(started && returned, "the walk returns");
+    TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-P9_E_NFILE,
+        "a pass that gave nothing back, no park since: refused, not passed again");
+    TEST_EXPECT_EQ((u64)calls, 1ull, "one pass");
+    TEST_EXPECT_EQ((u64)room1, (u64)P9_SLOT_FULL, "control premise: the boundary full again");
+    TEST_ASSERT(started1 && returned1, "control: the walk returns");
+    TEST_EXPECT_EQ((u64)(s64)g_rn_pk, 0ull, "control: a fid parked while the first pass ran");
+    TEST_EXPECT_EQ((u64)(s64)rc1, 0ull,
+        "control: the park earns a second pass, which gives it back, and the walk gets a slot");
+    TEST_EXPECT_EQ((u64)calls1, 2ull, "control: two passes");
+    TEST_ASSERT(bound1, "control: the slot it took is bound");
+    TEST_EXPECT_EQ(left, 0ull, "nothing left parked");
+    TEST_ASSERT(live, "the session lives");
+}
