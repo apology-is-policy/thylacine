@@ -1408,6 +1408,56 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 18:15Z onward: (ej) round 2 clean; quorum_pick_faults finds the model counted a reservation too loosely
+
+**(ej) review round 2 (on `aaa1c5ca`): 0 P0, 0 P1, 0 P2, 3 P3.** The round-1 fixes
+held. The ring-floor test tore device 1's newest slot, so its scan read 68 only
+through OPEN-BUGS (ai)'s wrong-low vote: it would have gone red the day (ai) is
+fixed. It now has device 1 miss gen 69 honestly. The vote-208 leg passed even
+with its fixture made a no-op (two groups possible, the old rule), so it now
+asserts its premise. WIP 5 `cc24510e`, measured five ways on the Mac:
+- the vote-208 test fails on the old sync.c (ECORRUPT) and fails at its premise
+  assert with the fixture made a no-op;
+- the ring-floor test fails on the old sync.c and with `lowest = 1`, and passes
+  with Phase 2 reading to newest_max;
+- `test_sync_multi` 131/131, ctest 100/100.
+
+The (dt) quorum items landed here too. MountAtAuthoritative cannot fail the
+model's own open, because TakesGen stops at CAG or above. It now has a mutant,
+`quorum_mount_auth_buggy` (60 states), whose control one flag away is clean
+(56884 states).
+
+**quorum_pick_faults failed MountIntact on WIP 4's model** (depth 37, 3861248 states).
+TLC ran it through tlc-matrix.py, whose judge keeps only the last 4000
+characters, so only the trace's tail survived. That was enough:
+- **The trace:** the final at gen 3 was acknowledged on three devices of four.
+  The fourth holds an older claim at 4 naming a tree that final freed. The next
+  reservation at 4 reached two devices, and `CheckReservationQuorum` counted the
+  third device's different bytes toward its quorum. Its final at 5 reached the
+  same two devices, then a crash. The open after hid those two at 4 and mounted
+  the freed tree.
+- **Why the code cannot do this:** `write_ub_to_all_devices` and
+  `sync_write_change` count one write's own confirmations, and a short
+  reservation cancels the commit before its final.
+
+So the model was looser than the code, the looseness round 2 had named. WIP 6
+`8543fe10` adds `StrictReservation` (like `StrictFinal`), TRUE in every quorum
+cfg. The new mutant `quorum_resloose_buggy` keeps the trace as the regression.
+The step-down's soundness leans on that code fact, and now the model says so.
+All 17 quorum cfgs are re-running on kora (qrun4).
+
+I did not relax anything to make the red go away. The change makes the model
+count what the code counts, and the old behaviour is a named mutant.
+
+**(dt) WIP 14 part 1 `770d76d6`:**
+- the release runner and the simulate judge;
+- the workflow mode, T6.4 and the recipe without `-deadlock`;
+- the Terminating comments and the evac/bepsilon text;
+- `roster_3p1_noj` dropped: it had `roster.cfg`'s graph, 5636673 states each on
+  GitHub.
+
+Part 2 (the small per-push cfgs) waits on kora's sizing batches.
+
 ### 2026-12-15 17:47Z onward: (dt) review round 1 -- four cfgs no workflow ran; (eh) traced
 
 **The quorum models on the corrected (ej) model.** Kora's batch over all 15
