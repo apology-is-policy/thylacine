@@ -7,8 +7,9 @@ the driver restart policy, the kernel's seat designation binds the new
 incarnation, Lictor re-attaches, halcyond reconnects and re-creates its tiles
 instead of exiting, and applications lose their surfaces and reconnect. This
 document turns that direction into a contract. Votes M92 and M93 settled the
-two points M86 left open (section 9), and vote M94 ratified the whole. Nothing
-here changes the kernel ABI.
+two points M86 left open (section 9), and vote M94 ratified the whole. Vote
+M98 settled the client's "compositor gone" signal during implementation
+(section 10). Nothing here changes the kernel ABI.
 
 ## 1. What happens today
 
@@ -153,9 +154,13 @@ surfaces. Its mechanism paragraph predates Lictor (the GPU resource no longer
 dies with tapestryd; Lictor retires it, section 4), and is superseded by this
 document. The client contract is kept.
 
-- **libtapestry gains re-attach.** On `TapError::Closed` a client drops every
-  surface and mapping of the old connection, then reconnects to `/srv/tapestry`
-  with a bounded retry and re-creates its surfaces. The old weave mappings must
+- **libtapestry gains re-attach.** On `TapError::Gone` (vote M98) a client
+  drops every surface and mapping of the old connection, then reconnects to
+  `/srv/tapestry` with a bounded retry and re-creates its surfaces. `Gone` is
+  the kernel's device-gone completion on the ring's reads (the session's
+  server end vanished; MENAGERIE.md section 10); `Closed` keeps meaning that
+  the compositor retired one surface. The retry waits out the keeper's
+  horizon (section 10). The old weave mappings must
   be gone before the kernel's orphan reaper reclaims them, 2 s after the
   compositor's death (`WEFT_REAP_GRACE_NS`, kernel/include/thylacine/weft.h:575);
   a client that touches one after that takes `snare:segv`, as the R2-F3 contract
@@ -226,3 +231,29 @@ Each witness runs both ways (with its fix removed it must fail).
    can confer the role), but it changes the boot's shape. Not chosen: a
    separate keeper program, which could not confer `SEAT_CLIENT` without a
    kernel change (warden cannot make another seat manager).
+
+## 10. Settled during implementation
+
+1. **"Compositor gone" is `TapError::Gone` (vote M98, 2026-12-15).** `Closed`
+   already meant that the compositor retired one surface (a dismissed menu
+   ends its event stream with end-of-file), so a client following section 6's
+   first text would have ended its whole session on every closed menu. The
+   kernel tells the two apart: when a session's server end vanishes it ends
+   every read in flight with the device-gone completion (`-ENODEV`,
+   kernel/9p_client.c `client_mark_dead_locked`), which tapestryd never
+   answers itself. libtapestry reads that as `Gone` on every surface of the
+   ring once its backlog drains, and answers `Gone` for a present, a ctl verb,
+   a reweave or a surface creation that fails on such a ring. This is
+   TAPESTRY.md F4's "distinguished 'compositor gone' error". Not chosen:
+   keeping `Closed` and adding an `EventRing::gone()` query, which a client
+   that forgot to ask would read as a closed menu.
+
+   The re-attach waits for the keeper's horizon (libdriver
+   `KEEPER_HORIZON_MS`, 159 s): the keeper gives up at its third counted crash
+   at most, and between two counted crashes come one start, the starts
+   refused within the 30 s window, and the start whose refusal lands past it,
+   each start at most the 500 ms back-off cap, the 10 s readiness wait and a
+   1 s allowance. Within it every incarnation the keeper will start is ready,
+   or the keeper has given up. A death the kernel reports as a transport
+   error (`-EIO`) rather than a vanished server end, or one that no read was
+   in flight to see, reads as `Closed`.
