@@ -1408,6 +1408,56 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 11:25Z onward: A + U holds to depth 37; votes 207-209; (dt) WIP 13 and its review; (ej) WIP 1
+
+**The candidates, measured.** On kora, A + U ran through BFS level 37
+(2,784,608 distinct states, 31 min, 20 workers) with no violation. Both
+failing traces sit inside that depth (unseen 28, free choice 34). I
+stopped it there for the roster cross-check.
+
+`roster_ej` uses roster.tla, which already gives every write its own
+content and breaks ties on the lowest slot. I ran it on four devices,
+five opens and two commits. It reached level 23 in an hour (80.3M
+states, 36.9M queued) with no verdict. With no symmetry the model is too
+wide to reach (ej)'s depths, so that check moves into the fix chunk as a
+guided trace. Its 15 GB metadir went (kora's disk was at 95%). My kill
+used `pgrep -f`, which also matched the ssh shell running it.
+Explicit PIDs only.
+
+**Votes 207-209** (operator, AskUserQuestion, with no lease held):
+- 207: step down. When nothing at the gen could have been
+  acknowledged, mount the newest lower possible tree, re-stamped.
+- 208: refuse when the unreadable slots and the unknown votes could
+  make a quorum.
+- 209: model the 5+ device read-only residual (hand-derived) before
+  deciding it.
+
+**(dt) WIP 13** (`71843cbe`). tlc-heavy/dt-1 measured every HEAVY cfg.
+- `cold_rollback`, `device_lifecycle_large`, `allocator` and `cas` go
+  back to every push: 126-515 s on GitHub against the 900 s cap.
+- `roster_4p1`, `roster_4p1_noj`, `roster_dead5` and `roster_dead_back`
+  had no verdict at 5 h 45 min. Vote 206 sends such a cfg to a bigger
+  machine before each release. Until now the weekly job ran them anyway
+  and was red every week, a red that says nothing. A `RELEASE:` line
+  (lint: a reason, at most one, and a HEAVY line beside it, each check
+  turned red on a mutated copy) takes them out of the weekly matrix.
+- GitHub confirms (ej) on its own: `MountIntact` violated at depth 31.
+
+dt is rebased onto `8b89ba8f` (no common file; dt's files are identical
+before and after). The holotype review is running with a re-derive
+brief.
+
+**(ej) WIP 1** (`5555574d`, branch ej on dt). quorum.tla gains:
+- `ResTwin` reservations;
+- `TreeGen` (StepDown) and `AnyPossible` (UnseenCompetes);
+- the liveness invariants judged at `TreeGen`;
+- two new mutants;
+- both constants set TRUE in every other quorum cfg.
+
+I sent the tree to kora with macOS tar, which added `._` AppleDouble
+files. The runner's tlc-matrix.py died decoding them, all 15 cfgs at
+once. The fix: `COPYFILE_DISABLE=1`.
+
 ### 2026-12-15 11:00Z onward: (eg) landed (`8b89ba8f`); (ej) -- kora finds the mount pick taking a freed tree, and the code does too
 
 **(eg) landed.** ci/eg-3 (run 49506573731) finished: 27 jobs green, the
