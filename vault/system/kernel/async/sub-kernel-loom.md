@@ -29,6 +29,9 @@ code:
   - kernel/test/test.c
   - kernel/loom_service_fids.c
   - kernel/include/thylacine/loom_service_fids.h
+  - kernel/test/loom_fids_fixture.h
+  - tools/host-tests/loom-service-fids.c
+  - tools/test-loom-service-fids.py
   - kernel/loom_service_operation.c
   - kernel/include/thylacine/loom_service_operation.h
   - kernel/loom_service_reply.c
@@ -98,6 +101,10 @@ LOOM_SERVICE_SLOT_COUNT)`, beside `reserve_tags`), so a private walk never alloc
 `fid_duplicate` no longer counts a node with `LFID_CLUNKING`: the session may hand its
 number to a new walk once the Rclunk is read, before this ledger commits the clunk; until
 the Tclunk's build the fid is bound in the session, which hands nobody its number.
+Witness: the number-reuse leg of `loom_fids_fixture.h` (`loom.service_fid_reap`; on the
+host `tools/test-loom-service-fids.py`, mutants `ledger-clunking-counted` and
+`ledger-walk-unchecked`): a walk committed on a clunking node's number binds, and one on a
+bound node's number is `-EBUSY` and changes nothing.
 
 ## A walk on a full fid table (FT-2, 2026-11-30; ARCH 21.12)
 

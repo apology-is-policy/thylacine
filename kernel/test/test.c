@@ -3423,6 +3423,8 @@ struct test_case g_tests[] = {
                                        test_9p_client_full_pool_sync_op_gets_a_tag, false, NULL },
     { "9p_client.full_fid_walk_reads_owed_clunks",
                                        test_9p_client_full_fid_walk_reads_owed_clunks, false, NULL },
+    { "9p_client.full_fid_boundary_skips_tcb_replies",
+                                       test_9p_client_full_fid_boundary_skips_tcb_replies, false, NULL },
     { "9p_client.full_fid_table_is_enfile",
                                        test_9p_client_full_fid_table_is_enfile, false, NULL },
     { "9p_client.full_fid_async_walk_refusals",

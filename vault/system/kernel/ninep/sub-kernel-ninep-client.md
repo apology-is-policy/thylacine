@@ -41,6 +41,10 @@ for the caller (`p9_client_clunk_async`, `_nowait`, `p9_client_clunk`) or for a 
 class (`p9_client_clunk_async_for`, the closer's). The orphan sink takes the binding walk's
 class (`p9_orphan_sink_fn(arg, fid, exempt)`, from `p9_dispatch_result.bound_exempt`). An
 async build's `-P9_E_NOMEM` completes the op as `-P9_E_AGAIN` and `-P9_E_NFILE` do.
+Witness: `9p_client.full_fid_boundary_skips_tcb_replies`. A walker in a Proc that is not
+exempt, at the reserve boundary with only the TCB's Rclunks owed, is `-ENFILE` at once and
+reads none of them; once a user's close is owed the same walk waits, reads the replies and
+binds a slot.
 
 ## A walk that finds the fid table full (FT-2, 2026-11-30; ARCH 21.12)
 

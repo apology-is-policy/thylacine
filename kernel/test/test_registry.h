@@ -1967,6 +1967,7 @@ void test_9p_client_loom_multi_inflight_read_e2e(void);
 void test_9p_client_async_clunk_burst_no_fid_leak(void);
 void test_9p_client_full_pool_sync_op_gets_a_tag(void);
 void test_9p_client_full_fid_walk_reads_owed_clunks(void);
+void test_9p_client_full_fid_boundary_skips_tcb_replies(void);
 void test_9p_client_full_fid_table_is_enfile(void);
 void test_9p_client_full_fid_async_walk_refusals(void);
 void test_9p_client_full_fid_walkgetattr_reads_owed_clunk(void);

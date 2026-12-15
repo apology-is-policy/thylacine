@@ -4696,6 +4696,59 @@ void test_9p_client_full_fid_walk_reads_owed_clunks(void) {
     TEST_ASSERT(live, "the session lives");
 }
 
+// At the reserve boundary a user's walk waits only for users' replies (vote
+// M95): with only the TCB's Rclunks owed it is refused -ENFILE at once and reads
+// none of them. One user's close later the same walk waits, reads the replies
+// and gets a slot.
+void test_9p_client_full_fid_boundary_skips_tcb_replies(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill(FULL_FID_USER) : 0;
+    struct p9_session *s = &fx_client()->session;
+    const u32 K = 4;
+    u32 clunked = 0;
+    for (u32 i = 0; walked == FULL_FID_USER - 1 && i < K; i++)
+        if (p9_client_clunk_async_for(fx_client(), g_ff_fid[i], /*exempt=*/true) == 0) clunked++;
+    bool premise = clunked == K;
+    enum p9_slot_room user = premise ? p9_session_slot_room(s, false) : P9_SLOT_FREE;
+    u64 owed = premise ? (u64)p9_session_n_reserved_slots(s) : 0;
+    u64 users = premise ? (u64)p9_session_n_reserved_nonexempt(s) : 1;
+    bool started = false, quiet = true;
+    bool returned = user == P9_SLOT_FULL && fw_bounded(full_fid_walker, &started, &quiet);
+    int erc = returned ? g_fw_rc : 0x7fffffff;
+    u32 efid = g_fw_fid;
+    u64 unread = returned ? (u64)p9_session_n_reserved_slots(s) : 0;
+    int crc = quiet && erc == -P9_E_NFILE
+            ? p9_client_clunk_async_for(fx_client(), g_ff_fid[K], /*exempt=*/false) : 0x7fffffff;
+    enum p9_slot_room then = crc == 0 ? p9_session_slot_room(s, false) : P9_SLOT_FREE;
+    bool started2 = false, quiet2 = true;
+    bool returned2 = then == P9_SLOT_OWED && fw_bounded(full_fid_walker, &started2, &quiet2);
+    int wrc = returned2 ? g_fw_rc : 0x7fffffff;
+    bool bound = wrc == 0 && g_fw_fid != P9_NOFID && p9_session_fid_bound(s, g_fw_fid);
+    bool live = up == 0 && !fx_client()->dead;
+    if (quiet && quiet2) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)walked, (u64)(FULL_FID_USER - 1), "the table filled to the reserve boundary");
+    TEST_EXPECT_EQ((u64)clunked, (u64)K, "the TCB's async clunks all sent");
+    TEST_EXPECT_EQ((u64)user, (u64)P9_SLOT_FULL,
+        "control: at the boundary a user has nothing to wait for");
+    TEST_EXPECT_EQ(owed, (u64)K, "control: K Rclunks owed");
+    TEST_EXPECT_EQ(users, 0ull, "control: none of them a user's");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(returned, "the walk returns");
+    TEST_EXPECT_EQ((u64)(s64)erc, (u64)(s64)-P9_E_NFILE,
+        "a user's walk at the boundary is -ENFILE at once while only the TCB's replies are owed");
+    TEST_EXPECT_EQ((u64)efid, (u64)P9_NOFID, "the refused walk names no fid");
+    TEST_EXPECT_EQ(unread, (u64)K, "and it read none of the TCB's replies");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "a user's async close");
+    TEST_EXPECT_EQ((u64)then, (u64)P9_SLOT_OWED, "control: now a user's reply is owed");
+    TEST_ASSERT(started2, "premise: the second walker thread started");
+    TEST_ASSERT(returned2, "the walk returns: it reads the owed replies rather than parking");
+    TEST_EXPECT_EQ((u64)(s64)wrc, 0ull, "the same walk now waits for the user's Rclunk and gets a slot");
+    TEST_ASSERT(bound, "the slot it took is bound");
+    TEST_ASSERT(live, "the session lives");
+}
+
 // The walk-getattr call site (a new fid): on a full table it reads the owed
 // Rclunk and gets a slot, as p9_client_walk does. As built it failed -EIO.
 void test_9p_client_full_fid_walkgetattr_reads_owed_clunk(void) {
