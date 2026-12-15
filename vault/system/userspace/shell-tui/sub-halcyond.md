@@ -14,6 +14,7 @@ code:
   - usr/halcyond/src/interaction.rs
   - usr/halcyond/src/controllers.rs
   - usr/halcyond/src/session_seat.rs
+  - usr/halcyond/src/relink.rs
   - usr/halcyond/src/lib.rs
   - usr/halcyond/src/clipboard.rs
   - usr/halcyond/src/clipbroker.rs
@@ -62,6 +63,36 @@ design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON
 created: 2026-09-05
 updated: 2026-12-15
 ---
+## The seat lane outlives a compositor restart (December 15, vote M100)
+
+The seat lane (the seat control channel, the admission channel and the
+reservation, owned by `session_seat::Link`) belongs to the compositor it was
+set up on, named by an epoch. `PanePlaceServer::compositor_gone`, which the
+session calls when its ring says `Gone`, moves the epoch and voids a setup
+the owner has not taken; `rejoin(&ring)`, called after a re-attach and before
+the session's first present there, reserves the new compositor's seat and
+preopens its admission channel, and hands the owner the setup with the epoch
+it was reserved on (a posting made by `post`, with no lane, skips it). The
+owner (`serve_owner`) keeps the rules in the host-tested `relink::Relink`:
+a live lane of an older epoch is abandoned and owes nothing (`may_owe`
+false); `Link::abandon` retires every application connection first, then
+dropping the link closes both channels and the reservation. A lane whose pump
+fails is abandoned at once, and its debt stands for the verdict: the epoch
+moving within `VERDICT_GRACE_NS` (2 s) releases it, and otherwise
+`serve_owner` fails and `run_owner` exits the process, as every lane failure
+did before, because the coordinator keeps a live member's debt until its
+process dies. A setup goes in only when no lane is live, none awaits a
+verdict and it was reserved on the current epoch; one that arrives during a
+verdict waits for it, and one from an older epoch is dropped. A fresh `Link`
+joins; until joined it admits nothing. kaua-term-probe compiles `relink.rs`
+by path beside `paneplace.rs`. Host tests
+`a_lane_of_a_dead_compositor_is_abandoned_and_owes_nothing`,
+`a_failed_lane_is_released_when_the_epoch_moves_within_the_grace`,
+`a_failed_lane_with_no_verdict_must_exit_at_the_grace`,
+`nothing_goes_in_while_a_verdict_is_owed_or_for_a_dead_compositor` and
+`a_failure_with_no_live_lane_owes_no_verdict`; six mutants, each red. The
+owner's wiring is guest code with no host test.
+
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 
 In renderer mode (main.rs) a `TapError::Gone` from the console surface's event

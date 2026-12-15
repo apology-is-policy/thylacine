@@ -114,6 +114,13 @@ impl Link {
         self.seat.stop();
         let _ = self.interaction.seat(None);
     }
+    /// The lane goes (vote M100): every application connection retires
+    /// first, so each clipboard or interaction request in flight ends with
+    /// its connection; dropping the link then closes both channels and the
+    /// reservation.
+    pub fn abandon(mut self, apps: &mut impl Applications) -> Result<()> {
+        apps.retire(&mut self.interaction)
+    }
     /// Called before draining admission records. Coalescing may hide a removal,
     /// but never its new route incarnation. No app output exists yet; the app
     /// adapter must also deliver/retire the returned cancellation before ACK.

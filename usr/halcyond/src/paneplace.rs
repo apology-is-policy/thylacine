@@ -985,8 +985,13 @@ struct Shared {
     principal: u32,
     published: alloc::sync::Arc<core::sync::atomic::AtomicBool>,
     mail: libthyla_rs::sync::Mutex<Mailbox>,
-    seat: libthyla_rs::sync::Mutex<Option<crate::session_seat::Setup>>,
+    /// A lane's setup and the compositor epoch it was reserved on.
+    seat: libthyla_rs::sync::Mutex<Option<(u64, crate::session_seat::Setup)>>,
     may_owe: core::sync::atomic::AtomicBool,
+    /// Moved by the session each time its ring says the compositor is gone.
+    epoch: core::sync::atomic::AtomicU64,
+    /// This posting carries a seat lane (`post_on`).
+    laned: bool,
 }
 const _: () = assert!(core::mem::size_of::<Shared>() <= 16 * 1024);
 pub struct PanePlaceServer {
@@ -1026,8 +1031,10 @@ impl PanePlaceServer {
             user: String::from(user),
             principal: uid as u32,
             published: published.clone(),
-            seat: libthyla_rs::sync::Mutex::new(seat),
+            seat: libthyla_rs::sync::Mutex::new(seat.map(|s| (0, s))),
             may_owe: core::sync::atomic::AtomicBool::new(may_owe),
+            epoch: core::sync::atomic::AtomicU64::new(0),
+            laned: may_owe,
             mail: libthyla_rs::sync::Mutex::new(Mailbox {
                 routes: Routes::empty(),
                 hosts: halcyond::hostbindings::Desired::empty(),
@@ -1126,6 +1133,30 @@ impl PanePlaceServer {
         if changed {
             let _ = self.owner.wake();
         }
+    }
+    /// The session's ring said the compositor is gone (vote M100): the lane
+    /// set up on it owes nothing now, and a setup not yet taken is void.
+    pub fn compositor_gone(&mut self) {
+        if let Ok(shared) = self.owner.state() {
+            shared.epoch.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+            *shared.seat.lock() = None;
+        }
+        let _ = self.owner.wake();
+    }
+    /// After a re-attach, before the session's first present on `ring`:
+    /// reserve the new compositor's seat and hand the lane to the owner,
+    /// which joins it. Until it has joined the lane admits nothing.
+    pub fn rejoin(&mut self, ring: &tapestry::EventRing) -> Result<(), tapestry::TapError> {
+        let shared = self.owner.state().map_err(|_| tapestry::TapError::Connect)?;
+        if !shared.laned {
+            return Ok(());
+        }
+        let admission = tapestry::ordered::Channel::preopen(ring)?;
+        let (reservation, snapshot) = tapestry::seat::reserve(ring)?;
+        let epoch = shared.epoch.load(core::sync::atomic::Ordering::Acquire);
+        *shared.seat.lock() = Some((epoch, crate::session_seat::Setup { reservation, admission, snapshot }));
+        let _ = self.owner.wake();
+        Ok(())
     }
     pub fn runnable(&self) -> bool {
         self.owner
@@ -1251,7 +1282,7 @@ impl TestAfterJoin {
     }
 }
 fn run_owner(shared: &Shared, control: &libthyla_rs::service_worker::Control) -> Result<(), Error> {
-    let setup = shared.seat.lock().take();
+    let setup = shared.seat.lock().take().map(|(_, s)| s);
     let result = serve_owner(shared, control, setup);
     // A stopped or failed posted service cannot leave a dead resident name, and
     // only process death answers for a member that owes a cancellation. A member
@@ -1374,6 +1405,10 @@ fn serve_owner(
     let mut stopping = false;
     #[cfg(feature = "test-mode")]
     let mut owner_tally = halcyond::latency::OwnerTally::new();
+    let mut relink = halcyond::relink::Relink::new();
+    if seat.is_some() {
+        relink.installed(0);
+    }
     loop {
         control.drain_wake()?;
         if control.stopping() {
@@ -1384,11 +1419,55 @@ fn serve_owner(
                 return Ok(());
             }
         }
+        // Vote M100: a lane outlives no compositor. One the session has seen
+        // die is abandoned and owes nothing; a lane that failed on its own
+        // owes until the verdict, and without one process death answers.
+        let epoch = shared.epoch.load(core::sync::atomic::Ordering::Acquire);
+        if relink.outlived(epoch) {
+            if let Some(s) = seat.take() {
+                let routes = shared.mail.lock().routes;
+                s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?;
+            }
+            shared.may_owe.store(false, core::sync::atomic::Ordering::Release);
+        }
+        match relink.verdict(epoch, libthyla_rs::time::monotonic_ns()) {
+            halcyond::relink::Verdict::Released => {
+                shared.may_owe.store(false, core::sync::atomic::Ordering::Release);
+            }
+            halcyond::relink::Verdict::Exit => return Err(Error::Io),
+            halcyond::relink::Verdict::None | halcyond::relink::Verdict::Waiting => {}
+        }
+        if seat.is_none() && !stopping {
+            let pending = shared.seat.lock().take();
+            if let Some((e, setup)) = pending {
+                if relink.may_install(e, epoch) {
+                    // Reserved on a live coordinator: a lane that cannot
+                    // join owes it, so this error ends the process.
+                    let link = crate::session_seat::Link::new(setup, shared.principal)?;
+                    shared.may_owe.store(link.may_owe(), core::sync::atomic::Ordering::Release);
+                    seat = Some(link);
+                    relink.installed(e);
+                } else if e == epoch {
+                    // A verdict is owed first; keep the setup for after it.
+                    *shared.seat.lock() = Some((e, setup));
+                }
+            }
+        }
         if let Some(s) = seat.as_mut() {
             // Copy under the mailbox lock; release before any control I/O.
             let (routes, hosts) = { let m = shared.mail.lock(); (m.routes, m.hosts) };
             s.routes(routes, hosts);
-            s.pump_with(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?;
+            let pumped = s.pump_with(&mut Applications { conns: &mut conns, pool: &mut pool, routes });
+            shared.may_owe.store(s.may_owe(), core::sync::atomic::Ordering::Release);
+            if pumped.is_err() {
+                // Both channels close now, so nothing more crosses the lane
+                // whatever the verdict.
+                if let Some(s) = seat.take() {
+                    s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?;
+                }
+                relink.failed(libthyla_rs::time::monotonic_ns());
+                continue;
+            }
             #[cfg(feature="test-mode")]
             {
                 let changed = {
@@ -1514,7 +1593,7 @@ fn serve_owner(
         {
             0
         } else {
-            let deadline = [pool.deadline(), seat.as_ref().and_then(|s| s.deadline())]
+            let deadline = [pool.deadline(), seat.as_ref().and_then(|s| s.deadline()), relink.deadline()]
                 .into_iter().flatten().min();
             halcyond::servicepool::poll_timeout(libthyla_rs::time::monotonic_ns(), deadline)
         };
