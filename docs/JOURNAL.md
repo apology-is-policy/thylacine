@@ -23,6 +23,37 @@ needed the operator.
 
 ---
 
+## 2026-12-15 (corona, 05:03Z-06:28Z): the chain's own self-test failed on my last fix, and two more
+
+The note I compacted with said chain42 was running on f39k6 and "want 2498". The want was a prediction: neither f39k4
+nor f39k6 had ever been self-tested. chain42's first step failed at 05:06:53Z on QF13 (vg51: 1 bad of 146 rows),
+and the chain script went on past it into the tree legs -- had I not stopped it for another finding, the failure
+would have sat in the first line of a twelve-hour log. S29-113 (OPEN-BUGS 05:15:27Z): my S29-109 fix let the
+trailing-call strip take any word's call; 26p blanks a typedef's directive lines, so `typedef` `#ifdef NEVER` `u64`
+`#else` `u32` `#endif` `T(void);` became `u64 u32 T(void)` -- no C, and exactly the shape of `u64 T ALIGNED(8)` --
+and the strip took `T(void)`, leaving `u32` as the name. Reverting the strip alone (arm p8) reads QF13 again, which
+proves the cause; the previous session's pre-check killed p8 with QF23 and never re-ran QF13 on the candidate.
+patch26r reads each configuration the conditionals allow (configs(): one branch per group, none for a group with no
+#else, brace bodies blanked first, at most 16 or the merged text) and joins the names. chain43 now ABORTs when the
+self-test is not the expected count, and f39k8 was self-tested (2508 as expected) before chain43 started.
+
+Beside the chain, two more. S29-111 (OPEN-BUGS 05:06:42Z; older -- fin37 read every call a head): 26i's HEAD_FNS
+was asked wherever the name stood, so `#define F(x) for (;;)` then `#undef F`, `u32 F(int);`, `F(1) & *g;` read a
+loop head and an address (kx47a QH1, QH2 GAP on f39k6 and fin37); 26b's operand_macro() likewise kept a header's
+definition through the file's #undef (QO1). patch26q lifts the position rule into in_force() and asks it from
+both; a header's definition now falls to any earlier #undef (red-ward: both askers read clean). Arms q1-q5 die on
+kx47a; q6 (offsets asked of any text) on 26k's QL1/QL1c. S29-112 (OPEN-BUGS 05:13:07Z), found probing q6: a header
+macro's body at a use reads a macro its includer defines after the include as none -- a false red, valid code
+refused, listed and pinned (QZ5h, QZ6h; QZ6h opened by 26i's narrowing).
+
+The class question -- is any other macro set read wherever the name stands, clean-ward? -- went to clang as the
+oracle: every self-test case and kx row re-planted with an #undef after each .c #define (kx47u, 1476 variants) or
+after the includes for each header macro (kx47h, 171). Only 168 of 1647 compiled, and every GAP among them reads as
+its unmutated original (pinned and F cases). That is no evidence of absence beyond those 168; round 27's brief
+carries the class as item 15. The typedef differential f39k6 vs f39k8 over the ow tree differs in no C file.
+
+Open: chain43 on f39k8 (d9f04172, 156 rows) from 06:16:20Z; then the round 26 close and round 27's reviewer.
+
 ## 2026-12-15 (corona, 04:43Z-05:01Z): a self-audit while the chain ran found three more in the typedef reader
 
 chain42 had just started on f39k2 when a self-audit of the new typedef reader found S29-108; stopping a chain a few
