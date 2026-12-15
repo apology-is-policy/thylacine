@@ -1408,6 +1408,64 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 09:00Z onward: (eg) round 2 -- the same claim again, and a leak in /tmp; (ei) three "mutants" the reference already said hold
+
+**(eg) round 2** (on `4e387a32`; 0/0/0/5, all in tests and INDEX.md). My
+round-1 rewrite of `tests/INDEX.md` said "each check is a mutant that
+fails a test". That is round 1's defect again: a universal claim over a
+set I had not listed. The reviewer listed the checks and found four
+with no red mutant:
+- the sweep's `same_file(&opened, &st)`;
+- the device half of `rm_at`'s identity check;
+- the root device the clearing passes;
+- a test-named *file* routed as a holder.
+
+A fifth, the age judged on the opened directory, sat on my
+argument-only list even though the new hook could construct it.
+Fixed with one-field fakes at one chosen look (another inode, another
+device, an hour old), three new rounds, a leg and a fixture entry. The
+INDEX now names each check with the test that kills its mutant, and the
+three mutants that kill nothing and guard no removal (measured, not
+argued).
+
+Round 2 also found that my first fix moved a replaced leftover to
+`/tmp/away-<name>`, a name no sweep knows. That was real: one such
+directory from a round-1 mutant run was sitting in /tmp, and I removed
+it. Replacements now go into the test's own directory (`6fa74046`).
+
+Measured: 20 mutants red and 3 green as named, on macOS and on Linux
+(kora, GCC 16.2.1). Full suite at -j3: 100/100.
+
+ci/eg-3 is green except T1.1. `Manager / macos-15` was never taken by a
+runner, so I ran it here. My first local run failed in `build.rs`
+because I had left out the job's `STM_BUILD_DIR` (`ci.yml:164`); with it
+set as the job sets it, 202 + 2 + 36 passed.
+
+**(ei), found by kora's stage 1.** `roster_ack_buggy`,
+`roster_rm_nojoint_buggy` and `roster_q1ack1_buggy` exhaust their
+state space with no error, against the EXPECT "Deadlock reached" WIP 3
+gave them. `roster_4p1_q1ack_buggy` gives no verdict in 2 h. WIP 3
+measured those lines on the Pi batch before this branch's Terminating
+steps, so the deadlock it saw was the spec stopping at its bounds. The
+binding reference already said all four hold, with the same state
+counts kora measured: "JointAck is refuted by no run with one device
+per change"; "roster_ack_buggy holds at three". I had written EXPECTs
+from a batch run without reading the document that described these
+cfgs -- the generative-step lesson (M-PIN) again. Fixed in (dt) WIP 12
+(`32c7781e`):
+- three renames, to `roster_rm_ack`, `roster_rm_noj` and
+  `roster_3p1_noj`, each with a header saying what it shows;
+- `roster_4p1_q1ack_buggy` removed: it was `roster_4p1_noj` minus one
+  invariant.
+
+After that, no HEAVY cfg is a mutant with an unmeasured EXPECT.
+
+**Running into the compaction:**
+- ci/eg-3's last TLC job, then the land of (eg);
+- tlc-heavy/dt-1 (the GitHub API's DNS failed mid-run, so its waiter
+  was restarted to tolerate that);
+- kora stage 2: 36 clean cfgs, the first four clean in 45-165 s.
+
 ### 2026-12-15 07:58Z onward: (ef) landed (`3b4c4026`); (eg) -- a list of "the checks that stand behind another" that nobody had enumerated
 
 **(ef) landed** as Stratum main `3b4c4026`, a squash of `3d528edb` and
