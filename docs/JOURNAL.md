@@ -1408,6 +1408,89 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 11:00Z onward: (eg) landed (`8b89ba8f`); (ej) -- kora finds the mount pick taking a freed tree, and the code does too
+
+**(eg) landed.** ci/eg-3 (run 49506573731) finished: 27 jobs green, the
+three TSan jobs red on T1.1 only, Manager/macos-15 never collected (run
+here earlier, 202 + 2 + 36). `iw/land.sh` squashed eg `6fa74046` onto
+`3b4c4026` as Stratum main `8b89ba8f`, a fast-forward with no force;
+Codeberg is behind.
+
+**(ej), found by kora stage 2.** `quorum_pick_faults.cfg` is a clean
+cfg: every invariant must hold. On (dt)'s model (WIP 9, quorum.tla
+unchanged through WIP 12) TLC reported `MountIntact` violated at depth
+31 in 270 s. The trace, read step by step:
+- an open mounts T2, an orphan final nothing acknowledged, and writes
+  its claim at gen 4 on one device;
+- that device faults;
+- a later open takes a lower gen and gets its claim on T1 acknowledged
+  at gen 3, which frees T2;
+- the device comes back;
+- at gen 4 nothing could have been acknowledged, and the model's pick
+  takes any content held there, the stale claim among them.
+
+Both quorum.tla's header and the comment above `sync_pick_canonical`'s
+Phase 3 argue that this free choice is safe. A content that lost its
+tree "sits beside a claim acknowledged at auth_gen ... or below a gen
+acknowledged above it". The trace is the case the argument leaves out:
+the stale content sits *above* the acknowledged gen. (ed)'s false
+counterexample at depth 20 had stopped every earlier BFS before depth
+31, so main's model has the same gap underneath (a masking stack).
+
+**Is the code exposed?** The model's free choice is looser than the
+code, which takes the largest group, the lowest device index on a tie,
+so this exact trace is not one the code follows. Reading the
+uberblock's construction, a reservation stamps the session's allocator
+stats at commit (`ub_free_blocks`, sync.c:4720-4726). A claim stamps
+the stats of the tree it opened (:4405-4412). So a reservation and a
+claim naming one tree at one gen are two groups whenever the session
+wrote anything, and the model merges them. Also, `write_ub_to_all_devices`
+counts a device's write error and moves on, faulting nothing
+(:1800-1808). That makes a claim landing on one device in the middle of
+the order a real outcome.
+
+I worked out a 4-device sequence by hand and checked it with a guided
+TLC run: an ACTION_CONSTRAINT pins `dev_ring` and `dev_state` at each
+level through `TLCGet("level")`, with no SYMMETRY or VIEW. One trace,
+three models:
+
+| Model | Result |
+|---|---|
+| dt's model (any pick) | MountIntact violated at depth 34 (the control) |
+| largest-group pick, merged bytes | no error at depth 34 |
+| largest-group pick, a reservation with its own bytes (twin) | MountIntact violated at depth 34 |
+
+So the code's pick can make a freed tree canonical. The run that does
+it: one fault, two claim writes that fail on their first devices,
+crashes, and the stale claim on the lowest index.
+
+**A second gap, shorter.** I ran the twin model by BFS on kora (stage
+2 stopped by PID, with 22 roster cfgs and writeback still queued,
+because the fix changes roster.tla too). It fails `MountKeepsPublished`
+at depth 28 in 47 s. The evidence of the acknowledged T1 at gen 4 is a
+reservation and a claim, two groups of one, so nothing there is
+possible and the open falls to gen 3. There d3's and d4's slots are
+hidden (per (ai), a torn or unsettled copy, or a read error at open)
+and d2 is unknown. The only content the open sees is the orphan T2,
+possible as 1 + 2 hidden + 1 unknown, and it mounts it read-write. The
+pick weighs only contents it can see. When the hidden slots and unknown
+votes make a quorum, a content held only there could have been
+acknowledged and is never a competitor. The merged model never met
+this: its two T1 groups at gen 4 are one, possible, so the open read T1
+read-only.
+
+**Candidates, both in the model (scratchpad ej3, ej4):**
+- **A:** when nothing at the gen taken could have been acknowledged,
+  mount the tree of the newest gen below where something could have,
+  keeping the claim's gen. This is Paxos's free choice, made pointer-safe.
+- **U:** an unseen content competes. Hidden plus unknown reaching a
+  quorum counts as possible: the gen search stops there and the pick
+  refuses.
+
+A alone fails the depth-28 trace (it does not touch it). A + U is on
+kora now. The fix changes votes 153, 166 and 164's pick, so the choice
+goes to the operator once no lease is held.
+
 ### 2026-12-15 09:00Z onward: (eg) round 2 -- the same claim again, and a leak in /tmp; (ei) three "mutants" the reference already said hold
 
 **(eg) round 2** (on `4e387a32`; 0/0/0/5, all in tests and INDEX.md). My
