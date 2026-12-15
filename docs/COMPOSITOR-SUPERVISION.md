@@ -7,9 +7,10 @@ the driver restart policy, the kernel's seat designation binds the new
 incarnation, Lictor re-attaches, halcyond reconnects and re-creates its tiles
 instead of exiting, and applications lose their surfaces and reconnect. This
 document turns that direction into a contract. Votes M92 and M93 settled the
-two points M86 left open (section 9), and vote M94 ratified the whole. Vote
-M98 settled the client's "compositor gone" signal during implementation
-(section 10). Nothing here changes the kernel ABI.
+two points M86 left open (section 9), and vote M94 ratified the whole. Votes
+M98, M99 and M100 settled the client's "compositor gone" signal, the session's
+layout and its seat lane during implementation (section 10). Nothing here
+changes the kernel ABI.
 
 ## 1. What happens today
 
@@ -166,12 +167,14 @@ document. The client contract is kept.
   a client that touches one after that takes `snare:segv`, as the R2-F3 contract
   says.
 - **halcyond's session** keeps running. Its tiles' programs, transcripts,
-  scrollback, layout and theme are its own state and are kept. While
+  scrollback and theme are its own state and are kept, and so is its copy of
+  the layout (vote M99, section 10). While
   disconnected it keeps draining every tile's output into the transcript, so no
   program blocks on a full pipe. On reconnect it declares the session again,
-  re-creates the root surface and one surface per tile, and repaints everything
-  from its state. It logs out only if the compositor does not come back within
-  the supervisor's give-up bound.
+  re-creates the root surface, rebuilds the layout and one surface per tile,
+  and repaints everything from its state. Its seat lane and inline-media
+  service survive the gap (vote M100, section 10). It logs out only if the
+  compositor does not come back within the supervisor's give-up bound.
 - **The console renderer** (aurora, or halcyond in renderer mode) re-attaches
   the same way, so the login screen comes back.
 - **Other applications** (gallery, the demos, the media viewers) re-attach
@@ -257,3 +260,44 @@ Each witness runs both ways (with its fix removed it must fail).
    or the keeper has given up. A death the kernel reports as a transport
    error (`-EIO`) rather than a vanished server end, or one that no read was
    in flight to see, reads as `Closed`.
+
+2. **The layout comes back as last seen (vote M99, 2026-12-15).** The pane
+   tree is the compositor's, not halcyond's: halcyond reads tapestryd's
+   `layout` file, which shows only the workspace on screen, so a restarted
+   compositor starts with no tree and nobody else holds one. halcyond keeps a
+   copy of each workspace's tree as it last saw it on screen, the fold that
+   `halcyon layout save` makes, refreshed at every relayout. On reconnect it
+   rebuilds each workspace on its own connection with the libhalcyon skeleton
+   plan, returns every tile to its pane, and restores the active workspace and
+   the focus. A workspace that changed while off screen comes back as last
+   seen, less the tiles that are gone. Not chosen: a tapestryd file listing
+   every workspace's tree (exact, but an addition to the tapestry protocol),
+   and rebuilding only the workspace on screen.
+
+3. **The seat lane re-joins (vote M100, 2026-12-15).** halcyond's seat
+   control lane (its reservation and join, through which it owes the
+   clipboard cancellation before trusted input) and the admission channel
+   that carries its clipboard and terminal-binding requests are opened on its
+   compositor connection, and the inline-media service `/srv/halcyon-<user>`
+   is posted beside them. Before this vote any failure on that lane ended the
+   session. On `Gone` the lane's owner closes the old reservation and
+   admission channel, and every clipboard or interaction request in flight
+   completes as failed; the old channels are never reused, so no completion
+   from the old compositor can answer a request made on the new one. The
+   service stays posted and every pane keeps its token. While disconnected
+   the lane admits no new request. Once reconnected, before its first present
+   on the new connection, the session reserves the new compositor's seat and
+   hands the lane to the owner, which joins it and binds its terminals again;
+   until it has joined, the lane admits nothing. Each pane's route moves to
+   the pane that now hosts its tile. Not chosen: retiring the lane and
+   continuing without inline media or clipboard, and posting a fresh service
+   (running programs would keep dead tokens).
+
+   The owner runs beside the session and can see its lane fail before the
+   session's ring says `Gone`, and a lane can also fail while its coordinator
+   lives. The coordinator then keeps the member's debt until the member's
+   process dies, which is why a failed lane has always ended the process. So
+   a lane that fails on its own closes both channels at once and waits up to
+   2 s for the session's verdict: a `Gone` on the session's ring within that
+   time says the coordinator died with its compositor, and the lane owes
+   nothing; without one the process exits, as before.
