@@ -23,6 +23,37 @@ needed the operator.
 
 ---
 
+## 2026-12-16 (corona, 09:22Z-09:59Z): S29-130's real cause, three more older gaps, a kill row for every survivor
+
+This run picked up after a self-compaction. It fixed S29-130, found and fixed three older gaps while probing beside it, and
+gave each survivor of round 27's kill check (kc46) a kill row or an argument. chain45 is running on the result. Nothing
+has landed on the gate branch yet.
+
+- S29-130 is not about `?:`, as I had guessed when I enqueued it. A trace showed list_start() (fin39c.py:4499) reading any
+  `{` after a `{` as a nested initializer's. So in a block inside a block, `{ { u32 a = 1, *p = 0; *p = 1; } }`, no comma
+  separated declarators, a false red (s33/k35/kx49e NB1-NB5).
+- Probing its neighbour (a brace after `)`) found S29-131, older and a gap: a compound literal's list, `(struct q3){ x * y,
+  *p, 0 }`, read as a block, so `x * y, *p` read as a declaration hiding the parameter p (CL5, CL6). patch27i makes
+  list_start() ask init_brace(), as stmt_begins() already did. Cost: a block a function-like macro heads now reads as a
+  list, a listed false red (MB1). A scan of the real tree's 141 function-like macros (continuation lines joined) found
+  none heading a block.
+- Building r40:f2's kill row showed the text's variable rule cannot see an enumerator. That led to S29-132 and S29-133
+  (older, gaps F refuses): an enumerator in a block, or a declaration a macro's expansion makes of its argument, hides a
+  file-scope typedef's name, and the text still read `(W) & *g` as a cast (kx49g EN1-EN5, MD1-MD2). patch27j binds both
+  as objects for the `&` readers only. I checked each asker (operand_macro, object_group, macro_object): an object reads
+  the and there, so every change is red-ward. Controls (a macro taking W as a type, an inner block that ends) stay clean.
+- The patches alone passed the old table: 2629 cases as expected (09:34-09:41Z).
+- Kill rows, each run on the fix and on its arm's mutant: KA4 (a4), KA3 (a3), KE4 (e4), KF2a/b (f2), KC3 (c3: a 10-deep
+  chain asked whole first, then its tail shallow), KH3e (h3). For h3 I instrumented the branch over the whole self-test
+  first: it ran 184 times, all on two rows where operand_macro() refuses before asking, which is why no row had killed
+  it. r40:j3 survives and is argued: an object before `*` and a group holding a pointer is no C.
+- gen37: R27SO4 dropped (invalid C), 45 rows added (282). muts_r40: 53 arms (i1-i4 on 27i, j1-j7 on 27j).
+- The first cand50 self-test failed one case: round 26's twins36 had twinned KC3 into the documented gap. I reshaped KC3
+  so no twin script matches it rather than edit round 26's script; the rebuild passed 2673 as expected (09:51-09:58Z).
+- chain45 on fin39d (cand50, 562f9415) started 09:58:23Z: self-test, cls, the real tree's four legs, rg45 against fin38
+  and against fin39c, then the full kill check (kc47) again, because 27i/27j could in principle un-kill an arm.
+- Open: chain45's results; then the round 27 close on the gate branch (dirty, so round 28 follows).
+
 ## 2026-12-15/16 (corona, 20:50Z-09:17Z): round 27's fixes built and chained; my own self-audit found two more masks
 
 Round 27's reviewer (Opus 5.5 xhigh) returned 12 P3 findings against the round 26 close (8f9a59d30). This run built the
