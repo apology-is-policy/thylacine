@@ -8,9 +8,10 @@ incarnation, Lictor re-attaches, halcyond reconnects and re-creates its tiles
 instead of exiting, and applications lose their surfaces and reconnect. This
 document turns that direction into a contract. Votes M92 and M93 settled the
 two points M86 left open (section 9), and vote M94 ratified the whole. Votes
-M98, M99, M100 and M101 settled the client's "compositor gone" signal, the
-session's layout, its seat lane and its terminals' bindings during
-implementation (section 10). Nothing here changes the kernel ABI.
+M98 to M103 settled the client's "compositor gone" signal, the session's
+layout, its seat lane, its terminals' bindings, what the kernel's reaper leaves
+in a Vulkan client's mappings, and the SDL backend, during implementation
+(section 10). Nothing here changes the kernel ABI.
 
 ## 1. What happens today
 
@@ -180,7 +181,9 @@ document. The client contract is kept.
   the same way, so the login screen comes back.
 - **Other applications** (gallery, the demos, the media viewers) re-attach
   through the same libtapestry path. A Vulkan client on `/srv/warp` loses its
-  device (`VK_ERROR_DEVICE_LOST`) and must create a new one.
+  device (`VK_ERROR_DEVICE_LOST`) and must create a new one; its mapped device
+  memory stays mapped, as Vulkan requires (vote M102, section 10). SDL
+  applications re-attach inside the SDL backend (vote M103, section 10).
 - **Placement and input.** Window placement, focus and keyboard state are the
   new compositor's; halcyond re-applies its layout. Keys held across the gap are
   treated as released.
@@ -195,7 +198,9 @@ document. The client contract is kept.
   confers the same narrowed allowance from the same grant, and each incarnation
   is designated afresh by the kernel.
 - No kernel ABI changes. The kernel's designation rules already allow a new
-  incarnation once the old one is reaped.
+  incarnation once the old one is reaped. The one kernel change, zero pages
+  where the orphan reaper takes a Vulkan client's mapping (vote M102), changes
+  no syscall or format.
 
 ## 8. Verification
 
@@ -213,8 +218,10 @@ Each witness runs both ways (with its fix removed it must fail).
   it, and the next incarnation is designated only after RESTORED.
 - A compositor that crashes in a loop: the keeper gives up within the budget,
   and the secure attention key still works.
-- A client that keeps its old mapping past the grace takes `snare:segv`;
-  halcyond and the console renderer never do.
+- A client that keeps its old surface mapping past the grace takes
+  `snare:segv`; halcyond and the console renderer never do. A Vulkan client's
+  mapped device memory reads zeroes after the grace instead, and a client at
+  its page budget takes `snare:segv` when it touches it (vote M102).
 - Delivered in sub-chunks: (a) warden keeper and joey readiness; (b) Lictor
   retire, owner reset and held admission; (c) libtapestry re-attach; (d)
   halcyond session and renderer re-attach; (e) the other clients. Warden and
@@ -322,3 +329,32 @@ Each witness runs both ways (with its fix removed it must fail).
    the host watching its own binding and binding again by itself (a poll and a
    retry loop in every host, which cannot tell an observer's death from the
    kernel's other reasons to retire a binding), and accepting the loss.
+
+5. **A Vulkan client's mappings outlive its device (vote M102,
+   2026-12-16).** tapestryd also serves `/srv/warp`, so its death orphans a
+   Vulkan client's Warp GPU buffers and host-visible BAR ranges along with its
+   surfaces, and the kernel's orphan reaper (TAPESTRY.md R2-F3) unmapped them
+   all 2 s later. Vulkan says otherwise: after a device is lost, memory mapped
+   with `vkMapMemory` stays valid for host access, and only its contents are
+   undefined. So for those two kinds the reaper puts fresh zero pages at the
+   same addresses, charged to the client's own page budget as it touches
+   them. Nothing stays pinned to the dead compositor, and the client's
+   pointers stay good. A client already at its budget takes `snare:segv` when
+   it touches one. Surface (weave) mappings keep the old contract: a client
+   that ignored "compositor gone" past the grace takes `snare:segv`. Not
+   chosen: zero pages for surfaces too, and keeping the reap with the
+   divergence documented.
+
+6. **SDL applications re-attach (vote M103, 2026-12-16).** The SDL2 backend
+   (`usr/ports/sdl2/thylacine`) is a compositor client of its own, written in
+   C, not libtapestry. When its event reader sees the compositor gone, the
+   backend drops the window's surface and its mapping the next time the
+   application pumps events or updates its window, re-creates them on the
+   compositor that comes back within the keeper's horizon, invalidates SDL's
+   window surface and sends the application a resize and an expose, so it
+   repaints. Software and OSMesa applications (DOSBox-X, TyrQuake) carry on. A
+   context on `/srv/warp` loses its device as item 5 says, and vkQuake then
+   exits. An application that draws into its old window surface after the
+   grace without having pumped events since the death takes `snare:segv`, as
+   any surface client does. Not chosen: a later chunk, and quitting the
+   application cleanly.

@@ -1490,6 +1490,11 @@ freed DMA pages charged to nothing live. Resolution: the crash contract adds a
 a per-client shared-mapping budget (the I-32/#65 composition axis F9 opens), so
 the pin is bounded + accounted, not an unqualified "#847 keeps pages alive"
 feature. Both land with the G-2/G-3 crash-contract impl.
+Amended 2026-12-16 (vote M102, COMPOSITOR-SUPERVISION.md section 10): for Warp
+GPU buffers and host-visible BAR ranges the reaper leaves fresh zero pages at
+the same addresses, charged to the client's own page budget, because Vulkan
+keeps a lost device's mapped memory valid for host access. Weave mappings keep
+the `snare:segv` contract.
 
 **R2-F4 [P2] — the never-drop set + bounded buffer had no overflow disposition
 (a stalled client → compositor DoS).** Bound: the droppable class is exactly

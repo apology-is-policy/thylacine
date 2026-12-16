@@ -235,7 +235,9 @@ Every claim below was checked against the tree this session.
   `SYS_DMA_CREATE_WEAVE` (99) sets a create-immutable `KObj_DMA.weave` bit; the
   share path admits only that subtype; `SYS_WEFT_UNSHARE` (100) disarms;
   `Proc.shared_map_pages` is the I-32 fifth axis; a kernel reaper reclaims a dead
-  compositor's orphaned client mappings. **I-40 is enforced on both halves.** A
+  compositor's orphaned client mappings (a GPU buffer's or BAR range's address
+  then holds zero pages, so a lost Vulkan device's mappings stay valid:
+  COMPOSITOR-SUPERVISION.md section 10, vote M102). **I-40 is enforced on both halves.** A
   GPU buffer object is the same shape one step further.
 - **The PCI layer is capability-driven, not BAR-index-driven.** `PciDev::claim`
   resolves the four virtio capability regions by `cfg_type` through
