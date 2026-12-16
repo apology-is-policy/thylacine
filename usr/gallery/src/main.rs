@@ -28,8 +28,13 @@ use libthyla_rs::fs::File;
 use libthyla_rs::io;
 use libthyla_rs::time::{sleep, Duration};
 
-use tapestry::{FrameIntent, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_KEY};
-use view::{decode_jpeg, decode_png, jpeg_dimensions, png_dimensions, sniff, within_pixel_budget, Kind};
+use tapestry::{
+    FrameIntent, Surface, TapError, COMPOSITOR_RETURN_MS, TEV_CLOSE, TEV_CONFIGURE, TEV_KEY,
+};
+use view::{
+    decode_jpeg, decode_png, jpeg_dimensions, png_dimensions, sniff, within_pixel_budget, Kind,
+    Raster,
+};
 
 macro_rules! say {
     ($($a:tt)*) => {{
@@ -70,6 +75,7 @@ fn present_retrying(surf: &mut Surface) -> Result<(), TapError> {
     loop {
         match surf.present(None) {
             Ok(()) => return Ok(()),
+            Err(TapError::Gone) => return Err(TapError::Gone),
             Err(e) if start.elapsed().as_millis() as u64 >= PRESENT_RETRY_MS => return Err(e),
             Err(_) => {
                 let _ = sleep(Duration::from_millis(PRESENT_RETRY_DELAY_MS));
@@ -174,7 +180,7 @@ pub extern "C" fn rs_main() -> i64 {
     // pattern). The loop YIELDS the Surface directly, so there is no post-loop
     // `unwrap` whose soundness would silently depend on CONNECT_TRIES being
     // non-zero (F3).
-    let mut surf = 'connect: {
+    let surf = 'connect: {
         for i in 0..CONNECT_TRIES {
             match Surface::fullscreen() {
                 Ok(s) => break 'connect s,
@@ -193,9 +199,41 @@ pub extern "C" fn rs_main() -> i64 {
         return 1;
     };
     let title = alloc::format!("title Gallery · {}", path);
-    if let Err(e) = surf.surface_ctl(&title) {
-        eprintln!("gallery: could not name its pane: {:?}", e);
-        return 1;
+    // One pass per compositor. On `Gone` (COMPOSITOR-SUPERVISION 6) the pass
+    // ends, which drops the surface and its mapping before the kernel reaps
+    // them, and the next pass re-attaches to the compositor that comes back.
+    let mut next = Some(surf);
+    loop {
+        let mut surf = match next.take() {
+            Some(s) => s,
+            None => match Surface::fullscreen_within(COMPOSITOR_RETURN_MS) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("gallery: no compositor came back: {:?}", e);
+                    return 1;
+                }
+            },
+        };
+        match show(&mut surf, path, &title, &raster) {
+            Ok(code) => return code,
+            Err(Gone) => eprintln!("gallery: compositor gone; re-attaching"),
+        }
+    }
+}
+
+/// The compositor went away under a pass (`TapError::Gone`).
+struct Gone;
+
+/// Name, paint and serve one surface until the viewer exits (`Ok`, its exit
+/// code) or the compositor goes (`Err`).
+fn show(surf: &mut Surface, path: &str, title: &str, raster: &Raster) -> Result<i64, Gone> {
+    match surf.surface_ctl(title) {
+        Ok(()) => {}
+        Err(TapError::Gone) => return Err(Gone),
+        Err(e) => {
+            eprintln!("gallery: could not name its pane: {:?}", e);
+            return Ok(1);
+        }
     }
     // A still image: declare Static so the compositor does not pace us a frame
     // clock (we present once, and again only on a resize).
@@ -203,9 +241,13 @@ pub extern "C" fn rs_main() -> i64 {
 
     let (mut dw, mut dh) = (surf.w, surf.h);
     let fit = gallery::paint(surf.pixels(), dw, dh, &raster.argb, raster.w, raster.h);
-    if let Err(e) = present_retrying(&mut surf) {
-        eprintln!("gallery: present failed: {:?}", e);
-        return 1;
+    match present_retrying(surf) {
+        Ok(()) => {}
+        Err(TapError::Gone) => return Err(Gone),
+        Err(e) => {
+            eprintln!("gallery: present failed: {:?}", e);
+            return Ok(1);
+        }
     }
     say!(
         "gallery: {} {}x{} shown {}x{} at {},{} on {}x{}",
@@ -223,18 +265,19 @@ pub extern "C" fn rs_main() -> i64 {
     loop {
         let ev = match surf.wait_event() {
             Ok(ev) => ev,
+            Err(TapError::Gone) => return Err(Gone),
             Err(e) => {
                 eprintln!("gallery: event stream ended: {:?}", e);
-                return 1;
+                return Ok(1);
             }
         };
         match ev.kind {
             TEV_KEY => {
                 if gallery::is_exit_key(ev.code, ev.value, ev.rune) {
-                    return 0;
+                    return Ok(0);
                 }
             }
-            TEV_CLOSE => return 0,
+            TEV_CLOSE => return Ok(0),
             // A CONFIGURE is either a resize (handle_configure reweaves + returns
             // true) or a same-size full-REDRAW request (returns false after
             // invalidating the slots). Either Ok obliges a full repaint +
@@ -250,15 +293,20 @@ pub extern "C" fn rs_main() -> i64 {
                         dh = surf.h;
                     }
                     let _ = gallery::paint(surf.pixels(), dw, dh, &raster.argb, raster.w, raster.h);
-                    if let Err(e) = present_retrying(&mut surf) {
-                        eprintln!("gallery: re-present failed: {:?}", e);
-                        return 1;
+                    match present_retrying(surf) {
+                        Ok(()) => {}
+                        Err(TapError::Gone) => return Err(Gone),
+                        Err(e) => {
+                            eprintln!("gallery: re-present failed: {:?}", e);
+                            return Ok(1);
+                        }
                     }
                 }
                 Err(TapError::Busy) => {}
+                Err(TapError::Gone) => return Err(Gone),
                 Err(e) => {
                     eprintln!("gallery: configure failed: {:?}", e);
-                    return 1;
+                    return Ok(1);
                 }
             },
             _ => {}

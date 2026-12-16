@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 ## The re-attach's pace (December 15, M86 d)
 
@@ -64,7 +64,10 @@ keeper's horizon ([[sub-libdriver-discovery]]), pinned to libdriver's
 `KEEPER_HORIZON_MS` by a host test through a host-only dev-dependency; the
 guest build does not link libdriver. Dropping every `Surface` of the old ring
 before the kernel's orphan reaper runs, 2 s after the death, is the client's
-part.
+part. `Surface::fullscreen_within(within_ms)` is the whole re-attach for a
+one-surface client (gallery, tapestry-demo): a fresh private ring by
+`connect_within` and a fullscreen surface on it, a ring that dies before the
+surface is up tried again on the same pace, all within the one bound.
 
 A death the kernel reports as a transport error (`-EIO`) rather than a
 vanished server end, or one that no read was in flight to see (every
@@ -74,8 +77,8 @@ surface's queue full), reads as `Closed`. Host tests
 `a_failure_on_a_gone_ring_reads_gone_unless_the_compositor_answered_it`,
 `the_re_attach_waits_out_the_keepers_whole_horizon` and
 `the_re_attach_backs_off_to_its_cap`; eight mutants, each red on its test.
-The wrappers and `connect_within` are guest code with no host test; the
-runtime witness comes with the clients' re-attach.
+The wrappers, `connect_within` and `fullscreen_within` are guest code with no
+host test; the runtime witness comes with the clients' re-attach.
 
 ## A refused event read is asked again (December 15)
 

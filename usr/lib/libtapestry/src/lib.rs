@@ -466,6 +466,32 @@ impl Surface {
         Self::open_on_bound(ring, w, h, Mint::Content)
     }
 
+    /// A fullscreen surface on a fresh private ring, for a one-surface
+    /// client re-attaching after `Gone`: retried while no live compositor
+    /// has posted `/srv/tapestry`, and while one that answered dies before
+    /// the surface is up, for at most `within_ms` (`COMPOSITOR_RETURN_MS`).
+    /// Drop the old surface first: its mapping must go before the reaper's.
+    pub fn fullscreen_within(within_ms: u64) -> Result<Surface, TapError> {
+        let start = libthyla_rs::time::monotonic_ns();
+        let end = start.saturating_add(within_ms.saturating_mul(1_000_000));
+        let mut pace = Reattach::within(start, within_ms);
+        loop {
+            let now = libthyla_rs::time::monotonic_ns();
+            let ring = EventRing::connect_within(end.saturating_sub(now) / 1_000_000, 0)?;
+            match Self::fullscreen_on(&ring) {
+                Err(TapError::Gone) => {}
+                other => return other,
+            }
+            drop(ring);
+            let now = libthyla_rs::time::monotonic_ns();
+            if !pace.failed(now) {
+                return Err(TapError::Connect);
+            }
+            let pause = pace.wait_ms(now);
+            let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(pause));
+        }
+    }
+
     /// A private ring + session, and a W x H surface on it.
     pub fn open(w: u32, h: u32) -> Result<Surface, TapError> {
         let ring = EventRing::connect()?;
