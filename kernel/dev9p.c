@@ -2950,9 +2950,11 @@ static int dev9p_close(struct Spoor *c) {
         __atomic_store_n(&p->weft, NULL, __ATOMIC_RELEASE);
         // G-3 (R2-F3): leave the reaper's registry FIRST -- returning from
         // the unregister guarantees no sweep still holds wb, so the reads
-        // below see either the intact binding or the reaper's disarmed one
-        // (burrow NULLed under g_weft_reap_lock; clunk_unmap's identity
-        // guard then never matches and release's unref NULL-guards).
+        // below see either the intact binding or the one the reaper left:
+        // disarmed (burrow NULLed under g_weft_reap_lock; clunk_unmap's
+        // identity guard then never matches and release's unref NULL-guards)
+        // or, for a GPU buffer or a host-visible range, armed on the client's
+        // zero pages (vote M102: the clunk unmaps them as it would the buffer).
         weft_reap_unregister(wb);
         // G-2 (TAPESTRY.md §18.1 "the weave fid's clunk drops the client
         // mapping"): a WEAVE binding additionally unmaps the client's mapping

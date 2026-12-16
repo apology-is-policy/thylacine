@@ -6,6 +6,8 @@ title: "Weft — one page, two Procs, no copy"
 code:
   - kernel/weft.c
   - kernel/include/thylacine/weft.h
+  - kernel/test/test_weft_ring.c
+  - kernel/test/test_weft_share.c
 audit: hard
 guarded-by: [inv-i37, inv-i30, inv-i9, inv-i32]
 validated-by: [spec-weft, spec-weft-readiness, gate-smp]
@@ -15,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-11-14
+updated: 2026-12-16
 ---
 ## Purpose
 
@@ -213,10 +215,29 @@ If the compositor serving a framebuffer dies, a client's mapping keeps the pixel
 pages alive but semantically dead. Without intervention the client pins them
 until it exits.
 
-A kernel thread sweeps registered framebuffer bindings; one whose serving session
-has been dead past a grace period is force-reclaimed — the client's stale mapping
-is unmapped cross-Proc, its budget uncharged, the pin dropped. The client was
-warned; a later touch faults.
+A kernel thread sweeps the registered map-only bindings (framebuffers, GPU
+buffers, host-visible ranges); one whose serving session has been dead past a
+grace period is force-reclaimed — the server's pin dropped, the client's
+shared-in charge uncharged. A framebuffer's stale mapping is unmapped
+cross-Proc: the client was warned, and a later touch faults.
+
+A GPU buffer's or a host-visible range's mapping is **refilled** instead (vote
+M102, COMPOSITOR-SUPERVISION.md section 10): Vulkan keeps memory mapped from a
+lost device valid for host access, so the address stays mapped, over fresh
+demand-zero memory of the client's own at the same length and prot (never
+executable). The replace runs in the one hold of the space's lock — the old
+mapping's PTEs go, then the new mapping goes in — so no instant exists at which
+the address is unmapped. The zero pages are charged to the client as it touches
+them, like any lazy page, and a client at its cap takes `snare:segv` on the
+touch. The binding is re-armed on the zero Burrow and holds its construction
+ref, so the close unmaps the zero pages exactly as it would have unmapped the
+buffer, and the identity guard cannot meet a recycled Burrow. A slab shortfall
+changes nothing: the orphan stays mapped and registered, and the next sweep
+tries again. `weft.reap_refills_a_gpu_buffer` and
+`weft.reap_refills_a_hostmem_range` check the refill, the freed buffer, the
+re-armed binding and the close; `weft.reap_refill_at_cap_faults` the cap at the
+touch; `weft.reap_refill_retries_when_short` the shortfall (the VMA slab refused
+on test).
 
 The reaper parks indefinitely on an empty registry rather than ticking, so an
 idle machine has no periodic wakeup.
@@ -318,8 +339,8 @@ exit close as exits() does (the flag, then the quiesce) and checks the skip;
 unmapped.
 
 Registration and unregistration take the registry lock alone, never the table
-or a space lock. The close path unregisters before reading the binding, and the reaper nulls the
-region pointer under the registry lock, so neither side sees a half-reclaimed
+or a space lock. The close path unregisters before reading the binding, and the reaper repoints the
+region pointer (to nothing, or to a refill's zero Burrow) under the registry lock, so neither side sees a half-reclaimed
 binding.
 
 **The unmap-at-close guard** re-checks that the address still holds *this*

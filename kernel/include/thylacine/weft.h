@@ -370,11 +370,20 @@ enum weft_bind_kind {
     WEFT_BIND_HOSTMEM = 3,
 };
 
-// True for the map-only kinds (WEAVE | GPU_BO) -- the bindings with no ring
-// view, whose clunk unmaps and whose orphans the reaper force-reclaims.
+// True for the map-only kinds (WEAVE | GPU_BO | HOSTMEM) -- the bindings with
+// no ring view, whose clunk unmaps and whose orphans the reaper force-reclaims.
 static inline bool weft_kind_maponly(int kind) {
     return kind == WEFT_BIND_WEAVE || kind == WEFT_BIND_GPU_BO ||
            kind == WEFT_BIND_HOSTMEM;
+}
+
+// The map-only kinds whose orphan the reaper REFILLS rather than unmaps (vote
+// M102, COMPOSITOR-SUPERVISION.md section 10): Vulkan keeps memory mapped from
+// a lost device valid for host access, so a GPU buffer's or a host-visible
+// range's address stays mapped, over zero pages of the client's own. A weave
+// is a surface, and its orphan is unmapped.
+static inline bool weft_kind_refills(int kind) {
+    return kind == WEFT_BIND_GPU_BO || kind == WEFT_BIND_HOSTMEM;
 }
 
 // The per-data-fd binding recorded in dev9p_priv once a flow's ring / a
@@ -387,7 +396,8 @@ static inline bool weft_kind_maponly(int kind) {
 // (§18.1 "the weave fid's clunk drops the client mapping"; the RING mapping
 // keeps its audited vma_drain-at-exit lifetime).
 struct weft_binding {
-    struct Burrow *burrow;     // the ring / weave; the registration pin is held HERE
+    struct Burrow *burrow;     // the ring / weave / buffer, or the zero Burrow a reaper
+                               // refill put in its place; the binding's pin is held HERE
     u64            guest_va;   // where it is mapped in the guest (idempotent-MAP return)
     u32            ring_size;  // mapped byte length (== burrow size; diagnostics)
     u32            kind;       // enum weft_bind_kind (claim-time, immutable)
@@ -550,9 +560,26 @@ int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer);
 // touch takes snare:segv), the shared-in budget uncharges (inside
 // burrow_unmap), and the binding's registration pin drops so the pixel
 // chunk frees at once. The binding STRUCT itself is freed only by
-// dev9p_close (weft_binding_release) -- the reaper NULLs wb->burrow under
-// g_weft_reap_lock, and the close path unregisters under the same lock
-// before reading the binding, so neither side sees a half-reclaimed state.
+// dev9p_close (weft_binding_release) -- the reaper repoints wb->burrow under
+// g_weft_reap_lock (NULL, or a refill's zero Burrow), and the close path
+// unregisters under the same lock before reading the binding, so neither
+// side sees a half-reclaimed state.
+//
+// The refill (vote M102, COMPOSITOR-SUPERVISION.md section 10): a GPU_BO or
+// HOSTMEM orphan is not unmapped. In the one as->lock hold the reaper puts a
+// fresh demand-zero anonymous Burrow over the orphaned mapping, at its VA,
+// length and prot (never X), through the range replace: the old mapping's
+// PTEs go, its shared-in charge with it, and the new mapping is in before the
+// lock drops, so no instant exists at which the VA is unmapped -- a sibling
+// thread's touch either resolves through the old PTE before the hold or
+// faults after it into a zero page. The zero pages are the client's own,
+// charged to its space at the fault like any lazy page (a client at its cap
+// takes snare:segv on the touch). The binding re-arms on the zero Burrow,
+// holding its construction ref: the eventual clunk unmaps the zero pages
+// exactly as it would have unmapped the buffer, and the pin keeps the
+// identity guard from meeting a recycled Burrow. A slab shortfall leaves the
+// orphan mapped and registered for the next sweep: a one-second slip, never a
+// dangling client pointer.
 //
 // The liveness observation (the audit F4 contract note): the sweep reads
 // the session's dead latch (c->dead), which only an ACTIVE recv path sets
@@ -566,7 +593,9 @@ int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer);
 // (irqsave; the FIND-AND-PIN walk ONLY: it pins the target's space and takes
 // no space lock), and, after the walk, g_weft_reap_lock -> as->lock (the
 // per-page TLBI unmap; vma_drain takes it too, so the reap serializes here) ->
-// v->lock -> buddy. Acyclic: register runs lock-free (after the map's
+// v->lock -> buddy; a refill's slab allocations (the zero Burrow, its VMA)
+// nest under as->lock as every vma_alloc does. Acyclic: register runs
+// lock-free (after the map's
 // as->lock drop), unregister runs lock-free (dev9p_close), and nothing
 // under gptl or as->lock takes the reap lock. The deferred pin drop (burrow_unref
 // outside the reap lock) follows the weft_share_unregister discipline.
@@ -593,7 +622,7 @@ void weft_reap_unregister(struct weft_binding *wb);
 
 #ifdef KERNEL_TESTS
 // One sweep pass at `now_ns` (the kthread's body). Returns the number of
-// bindings force-reclaimed this pass.
+// bindings force-reclaimed (unmapped or refilled) this pass.
 int weft_reap_sweep(u64 now_ns);
 // A test's binding and a test's sweep. The kthread runs from boot, beside the
 // suite, on the real clock; a test's synthetic `now_ns` against a stamp the
