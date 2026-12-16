@@ -23,6 +23,20 @@ needed the operator.
 
 ---
 
+## 2026-12-16 (corona, 10:00Z-10:20Z): S29-134 stopped chain45; patch27k; chain45 relaunched
+
+- Probing beside chain45, the object-like twin of S29-133 was a gap: `#define DECLW u32 W = 3;` then `{ DECLW return (W) & *g; }`
+  still read `(W)` as a cast, because W never appears at the use and my 27j only bound a function-like call's argument
+  (s33/k35/kx49h OM1). I stopped chain45 three minutes in (measured: 09:58:23Z to about 10:01Z), not the ten I first
+  wrote in OPEN-BUGS; the correction is appended there.
+- Writing the fix (patch27k: declarers(w), the macros whose body declares the literal word or names such a macro) found
+  more of the same class: a function-like macro declaring a fixed name, a declarer passed by name to a macro that calls
+  it (my first draft required a call and missed it), and macros calling their own parameter (OM5-OM9). All now bind for
+  the `&` readers; controls stay clean. Ordinary declaration forms in a block were already red (FD1 TD1 AT1 MT1 UT1 ST1
+  CM1-CM3), so the gap was the macro-made declaration alone. A name a paste makes (`u32 W##n`) stays a documented boundary.
+- Four new arms (k1-k4) and the re-anchored j4/j6 all die on the probe rows. gen37 has 299 rows; cand51 (fin39e,
+  7042f95f) passed its self-test with 2690 cases as expected; chain45 restarted on it at 10:19:56Z.
+
 ## 2026-12-16 (corona, 09:22Z-09:59Z): S29-130's real cause, three more older gaps, a kill row for every survivor
 
 This run picked up after a self-compaction. It fixed S29-130, found and fixed three older gaps while probing beside it, and
