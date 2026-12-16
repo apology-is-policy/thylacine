@@ -7,7 +7,9 @@
  */
 #include "thyla_tap.h"
 
+#include <errno.h>
 #include <string.h>
+#include <time.h>
 
 #include <thyla/syscall.h>
 
@@ -212,7 +214,7 @@ int thyla_tap_read_events(ThylaTap *t, ThylaEvent *evs, int max)
         return 0;
     long n = t_read(t->event_fd, buf, cap);
     if (n < 0)
-        return -1;
+        return (int)n; /* the errno: the caller tells a dead session apart */
     if (n == 0)
         return 0; /* stream EOF: the surface retired under us */
     int count = (int)(n / THYLA_TEVENT_LEN);
@@ -228,6 +230,52 @@ int thyla_tap_read_events(ThylaTap *t, ThylaEvent *evs, int max)
         memcpy(&e->tick, r + 16, 8);
     }
     return count;
+}
+
+static uint64_t tap_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void tap_sleep_ns(uint64_t ns)
+{
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ns / 1000000000ull);
+    ts.tv_nsec = (long)(ns % 1000000000ull);
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    }
+}
+
+/* libtapestry connect_retry_ms: the pause after `attempt` failed tries. */
+static uint32_t tap_retry_ms(uint32_t attempt)
+{
+    uint32_t ms = 50u << (attempt < 16u ? attempt : 16u);
+    return ms < 500u ? ms : 500u;
+}
+
+int thyla_tap_open_within(ThylaTap *t, uint32_t w, uint32_t h,
+                          uint32_t within_ms)
+{
+    uint64_t now = tap_now_ns();
+    uint64_t end = now + (uint64_t)within_ms * 1000000ull;
+    uint32_t attempt = 0;
+
+    for (;;) {
+        uint64_t next;
+        if (thyla_tap_open(t, w, h) == 0)
+            return 0;
+        now = tap_now_ns();
+        if (now >= end)
+            return -1;
+        next = now + (uint64_t)tap_retry_ms(attempt) * 1000000ull;
+        if (next > end)
+            next = end;
+        if (attempt < 0xffffffffu)
+            attempt++;
+        tap_sleep_ns(next - now);
+    }
 }
 
 int thyla_tap_glsrc(ThylaTap *t, uint32_t ctx_pub)

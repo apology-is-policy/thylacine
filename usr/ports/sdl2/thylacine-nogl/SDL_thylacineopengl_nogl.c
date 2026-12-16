@@ -115,4 +115,16 @@ void THYLACINE_GL_DeleteContext(_THIS, SDL_GLContext context)
     (void)context;
 }
 
+void THYLACINE_GL_BeforeReattach(_THIS, SDL_Window *window)
+{
+    (void)_this;
+    (void)window;
+}
+
+void THYLACINE_GL_AfterReattach(_THIS, SDL_Window *window)
+{
+    (void)_this;
+    (void)window;
+}
+
 #endif /* SDL_VIDEO_DRIVER_THYLACINE */

@@ -114,8 +114,23 @@ int thyla_tap_title(ThylaTap *t, const char *title);
 
 /* Blocking read of up to `max` events (parks when none pending; returns
  * on the first delivery). Returns the record count, 0 on stream EOF
- * (surface retired under us), -1 on error. */
+ * (surface retired under us), or a negative errno: -EINTR and -EAGAIN leave
+ * the stream intact (read again); any other means the session is dead -- a
+ * compositor's death fails every read in flight (-EIO on this synchronous
+ * path; the device-gone -ENODEV is the Loom ring's). */
 int thyla_tap_read_events(ThylaTap *t, ThylaEvent *evs, int max);
+
+/* How long a client re-attaching after the compositor's death waits for one
+ * to come back: the warden keeper's horizon (libtapestry
+ * COMPOSITOR_RETURN_MS, libdriver KEEPER_HORIZON_MS). */
+#define THYLA_TAP_RETURN_MS 159000u
+
+/* thyla_tap_open on the compositor that comes back, within `within_ms`, on
+ * libtapestry's Reattach pace: the first try at once, each failed one
+ * followed by a pause of 50 ms doubling to 500 ms, and no try past the
+ * bound, so the last falls on it. Returns 0 or -1 (none came back). */
+int thyla_tap_open_within(ThylaTap *t, uint32_t w, uint32_t h,
+                          uint32_t within_ms);
 
 /* Ack a CONFIGURE resize offer (serial = ev.code) and swap onto the new
  * weave generation. Returns 0, -2 on a stale serial (E_AGAIN — drain
