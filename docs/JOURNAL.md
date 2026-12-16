@@ -1408,6 +1408,62 @@ depth 20. All seven quorum mutants still fail their own property, and
 `quorum_pick_buggy`'s EXPECT line is stale ("Deadlock reached"). Still
 open: the exhaustive run, which needs kora.
 
+### 2026-12-15 19:47Z to 2026-12-16 20:40Z: (dt) landed (`c2175cfe`); (ej) meets two more traces; votes 209-211
+
+**(dt) part 2: a clean model per push in every module.** Kora's sizing
+batches settled the review's P3-4. Eight small clean cfgs now run on every
+push (GitHub, ci/dt: at most 117 s, `extent_keyids_reflink`, 1327624
+states). Each extent, key_schema and writeback mutant sits one flag from
+one of them; the moved ones still stop on their own invariant. `lint` now
+refuses a module whose clean cfgs are all HEAVY. I checked that rule both
+ways on a scratch copy before trusting it. `roster_faults_noj` went the
+way of `roster_3p1_noj`. The cut-down five-device cfg I had planned did not
+fit: the smallest cut had 22.9M states and no verdict at 30 min, so those
+cfgs stay release-only (simulated weekly). One slip, caught before
+landing: I cited 33820038 states for `roster_faults_noj` from a weekly run
+that had checked (ej)'s tree, not (dt)'s; WIP 15 says so.
+
+**(dt) landed** as `c2175cfe` (tree-identical to dt `cf370357`; GitHub
+verified; Codeberg behind at `7dd103dd`). CI: 52 jobs green, Linux TSan
+red on T1.1 only. macOS off, macOS tsan and Manager/macos-15 were never
+given a runner in three attempts. (dt) changes no C, no Rust and no macOS
+job step, so main `8b89ba8f`'s results stand for them (off and Manager
+green, tsan on T1.1). One more T1.1 member found on the way:
+`fs->reuse_drop_fail_next`, seen as `fs_clean_reused_ino_locked`.
+
+**The quorum re-check on the corrected model.** 16 of 17 as expected,
+including `quorum_resloose_buggy` (the loose reservation keeps its trace).
+`quorum_pick_faults` failed `MountIntact` again, at depth 36. This time the
+reservation is not the cause. The last open steps down to gen 4 and
+treats d2's and d3's gen-4 slots as unreadable. That leaves one device's
+orphan claim, of a tree an acknowledged open had freed, as the only
+possible content. I read it against `sync.c` before calling it anything.
+The code climbs above the visible quorum gen only for away devices
+(`high = vqg` when none is away), so a crash tearing in-flight writes
+cannot produce it. It needs two media errors after a device fault, beyond
+the one fault the pool tolerates. But the code then claims the freed tree
+rather than refusing. **Vote 210: refuse beyond tolerance.**
+
+**Vote 209 (the five-device read-only residual).** The five-device model
+was clean to depth 28, which looked like an answer. I wrote a witness for
+"a read-only open with two devices away" as a step property, and it never
+fired. The positive control (a writing open) fired at depth 5. The reason:
+a correct read-only open changes no variable, so it is a stuttering step
+that `[][A]_vars` never sees. `ENABLED` is the right witness: read-only
+opens are enabled from depth 6. Then the setting the residual needs was
+searched for directly: not reached through depth 27 (5.3M states). So
+depth 28 never covered it. **Vote 209: guided search** (a constraint that
+puts both failures before the commits). **Vote 211:** a red weekly run
+opens an issue. I asked with no lease held; the questions waited about
+21 h.
+
+**Then the weekly runs answered.** On (ej)'s tree, `roster_rm4` (31 s),
+`roster_rm4_noj`, `roster_rmadd` and `roster_rmadd_noj` fail
+`ScanNotStuck`, and so do the simulations of both five-device cfgs. These
+HEAVY roster cfgs had never run under the step-down: WIP 3 ran the 26
+per-push ones. So the step-down (vote 207) leaves the scan stuck when a
+device is removed. (ej) does not land until that is understood.
+
 ### 2026-12-15 18:15Z onward: (ej) round 2 clean; quorum_pick_faults finds the model counted a reservation too loosely
 
 **(ej) review round 2 (on `aaa1c5ca`): 0 P0, 0 P1, 0 P2, 3 P3.** The round-1 fixes
