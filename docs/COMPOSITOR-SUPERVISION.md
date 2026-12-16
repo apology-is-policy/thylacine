@@ -8,9 +8,9 @@ incarnation, Lictor re-attaches, halcyond reconnects and re-creates its tiles
 instead of exiting, and applications lose their surfaces and reconnect. This
 document turns that direction into a contract. Votes M92 and M93 settled the
 two points M86 left open (section 9), and vote M94 ratified the whole. Votes
-M98, M99 and M100 settled the client's "compositor gone" signal, the session's
-layout and its seat lane during implementation (section 10). Nothing here
-changes the kernel ABI.
+M98, M99, M100 and M101 settled the client's "compositor gone" signal, the
+session's layout, its seat lane and its terminals' bindings during
+implementation (section 10). Nothing here changes the kernel ABI.
 
 ## 1. What happens today
 
@@ -173,8 +173,9 @@ document. The client contract is kept.
   program blocks on a full pipe. On reconnect it declares the session again,
   re-creates the root surface, rebuilds the layout and one surface per tile,
   and repaints everything from its state. Its seat lane and inline-media
-  service survive the gap (vote M100, section 10). It logs out only if the
-  compositor does not come back within the supervisor's give-up bound.
+  service survive the gap (vote M100, section 10), and its terminals bind
+  afresh to the new compositor (vote M101, section 10). It logs out only if
+  the compositor does not come back within the supervisor's give-up bound.
 - **The console renderer** (aurora, or halcyond in renderer mode) re-attaches
   the same way, so the login screen comes back.
 - **Other applications** (gallery, the demos, the media viewers) re-attach
@@ -287,8 +288,9 @@ Each witness runs both ways (with its fix removed it must fail).
    service stays posted and every pane keeps its token. While disconnected
    the lane admits no new request. Once reconnected, before its first present
    on the new connection, the session reserves the new compositor's seat and
-   hands the lane to the owner, which joins it and binds its terminals again;
-   until it has joined, the lane admits nothing. Each pane's route moves to
+   hands the lane to the owner, which joins it and binds its terminals again
+   once their hosts have bound afresh (item 4); until it has joined, the lane
+   admits nothing. Each pane's route moves to
    the pane that now hosts its tile. Not chosen: retiring the lane and
    continuing without inline media or clipboard, and posting a fresh service
    (running programs would keep dead tokens).
@@ -301,3 +303,22 @@ Each witness runs both ways (with its fix removed it must fail).
    2 s for the session's verdict: a `Gone` on the session's ring within that
    time says the coordinator died with its compositor, and the lane owes
    nothing; without one the process exits, as before.
+
+4. **Terminals bind afresh (vote M101, 2026-12-16).** A terminal's
+   interaction binding names its observer, the compositor that had posted
+   `/srv/tapestry` when the binding was made, and the kernel retires every
+   binding whose observer dies (HALCYON-INTERACTION-PTY-ABI.md,
+   kernel/pts.c). So after a restart no surviving terminal has a live
+   binding. Announcing the old ones to the new compositor only gets them
+   refused, and those terminals would run as plain terminals, without modal
+   state or native clipboard actions, until restarted. Once reconnected, after
+   its panes' routes have moved, halcyond drops every host binding it held and
+   sends each terminal host a `Rebind` record on its down channel
+   (KAUA-TERM.md). The host revokes its retired binding, binds its pts afresh
+   against the new compositor, and announces the new binding as it did at
+   spawn. halcyond accepts one announcement for each `Rebind` it sent, besides
+   the one at spawn; any other announcement still ends the terminal. A host
+   that cannot bind again stays an ordinary terminal and says so. Not chosen:
+   the host watching its own binding and binding again by itself (a poll and a
+   retry loop in every host, which cannot tell an observer's death from the
+   kernel's other reasons to retire a binding), and accepting the loss.

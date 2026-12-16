@@ -204,6 +204,11 @@ that expected child before confirming registration. Halcyon is not a binding
 role and does not call STATE itself; the wire announcement alone is no proof. The PID comparison relies on the kernel's
 existing never-reused PID contract; internal liveness still uses stripes. Both
 wire ends must ship together because unknown control subtags are fatal.
+A compositor restart retires every binding, because its observer died. Once
+reconnected, Halcyon sends each host a `Rebind` down record, and the host
+binds afresh against the new compositor and announces again. Halcyon accepts
+one announcement per `Rebind` besides the one at spawn
+(COMPOSITOR-SUPERVISION.md section 10, vote M101).
 Seal only the authority-bearing terminal host at spawn; do not silently seal
 ordinary applications. The precise spawn/seal checks use Aux's cleared H3+C
 base, including shared-address-space seal propagation and monotonic debug taint.
