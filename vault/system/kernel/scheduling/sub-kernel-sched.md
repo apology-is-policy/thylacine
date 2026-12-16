@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-16
 ---
 ## Purpose
 
@@ -333,8 +333,9 @@ neighbour has a link whichever CPU's tree holds it, and the three-way test that
 stood here until 2026-12-14 (`next || prev || head == t`) answered true for
 every CPU, so the free's walk of the trees (removed 2026-12-14) could unlink a
 peer's thread under CPU 0's lock (R29 F1; `scheduler.run_tree_match_is_exact`).
-`ready_on`'s double-insert guard asks the owner for any CPU, not only the
-target's. `insert_sorted` also sets the thread's `queue_mark` QUEUED, and the
+With the walk gone only the tests ask `in_run_tree`, so it is compiled under
+`KERNEL_TESTS`. `ready_on`'s double-insert guard reads the owner itself, for
+any CPU, not only the target's. `insert_sorted` also sets the thread's `queue_mark` QUEUED, and the
 tests' `sched_claim_for_test` (the tree named by the owner, confirmed under its
 lock) and `sched_remove_from_cpu_for_test` set it CLAIMED as they unlink:
 `thread_free` refuses a QUEUED thread that has not exited (M87).

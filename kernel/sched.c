@@ -186,7 +186,9 @@ static bool g_sched_hetero;
 // Forward declarations: sched_in_cpu_tree and sched_remove_from_cpu_for_test
 // (HMP section) read in_run_tree and unlink, which are defined further down
 // with the run-tree helpers.
+#ifdef KERNEL_TESTS
 static bool in_run_tree(struct CpuSched *cs, struct Thread *t);
+#endif
 static void unlink(struct CpuSched *cs, struct Thread *t);
 static bool cpu_has_queued_work(struct CpuSched *cs);
 
@@ -717,12 +719,15 @@ void bootcpu_idle_main(void) {
     for (;;) sched_idle_park(true);
 }
 
+#ifdef KERNEL_TESTS
 // True iff `t` is in `cs`'s run tree; exact under cs->lock, the one lock its
 // owner field is written under. The links cannot answer it: a thread with a
-// neighbour has a link whichever CPU's tree holds it.
+// neighbour has a link whichever CPU's tree holds it. Only the tests ask:
+// production frees only a dead thread (vote M87), so nothing walks for one.
 static bool in_run_tree(struct CpuSched *cs, struct Thread *t) {
     return __atomic_load_n(&t->run_tree_owner, __ATOMIC_RELAXED) == cs;
 }
+#endif
 
 // Insert `t` into `cs`'s band tree, sorted ascending by vd_t. Ties (equal
 // vd_t) place `t` AFTER existing equal-keyed nodes — FIFO within ties.

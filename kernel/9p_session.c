@@ -2045,6 +2045,16 @@ void p9_session_mark_async(struct p9_session *s, u16 tag) {
     s->n_async++;
 }
 
+u64 p9_session_park_events(const struct p9_session *s) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return 0;
+    return s->park_events;
+}
+
+bool p9_session_at_reserve(const struct p9_session *s, bool exempt) {
+    if (!s || s->magic != P9_SESSION_MAGIC || exempt) return false;
+    return s->n_bound_fids + s->n_reserved_slots >= P9_SESSION_FIDS_MAX - P9_FID_RESERVE;
+}
+
 #ifdef KERNEL_TESTS
 size_t p9_session_n_bound_fids(const struct p9_session *s) {
     if (!s) return 0;
@@ -2060,16 +2070,6 @@ size_t p9_session_n_parked_fids(const struct p9_session *s) {
 size_t p9_session_n_queued_fids(const struct p9_session *s, bool nonexempt) {
     if (!s || s->magic != P9_SESSION_MAGIC) return 0;
     return nonexempt ? s->n_queued_nonexempt : s->n_queued_fids;
-}
-
-u64 p9_session_park_events(const struct p9_session *s) {
-    if (!s || s->magic != P9_SESSION_MAGIC) return 0;
-    return s->park_events;
-}
-
-bool p9_session_at_reserve(const struct p9_session *s, bool exempt) {
-    if (!s || s->magic != P9_SESSION_MAGIC || exempt) return false;
-    return s->n_bound_fids + s->n_reserved_slots >= P9_SESSION_FIDS_MAX - P9_FID_RESERVE;
 }
 
 size_t p9_session_n_reserved_slots(const struct p9_session *s) {

@@ -446,9 +446,6 @@ int  p9_session_fid_unqueue(struct p9_session *s, u32 fid);
 // Charge a BOUND slot that is charged to nobody and neither parked nor queued,
 // as p9_session_charge_slot does a reserved one. -1, recording nothing, else.
 int  p9_session_charge_bound(struct p9_session *s, u32 fid, void *payer, bool share);
-size_t p9_session_n_parked_fids(const struct p9_session *s);
-// Fids queued to the closer: all, or only those queued for Procs that are not exempt.
-size_t p9_session_n_queued_fids(const struct p9_session *s, bool nonexempt);
 u64    p9_session_park_events(const struct p9_session *s);
 // A walk for a Proc that is not exempt finds every slot below the reserve in use
 // (ARCH 21.12 part 6).
@@ -885,6 +882,9 @@ bool  p9_session_set_owner(struct p9_session *s, u32 tag, void *owner);
 void  p9_session_mark_async(struct p9_session *s, u16 tag);
 #ifdef KERNEL_TESTS
 size_t p9_session_n_bound_fids(const struct p9_session *s);
+size_t p9_session_n_parked_fids(const struct p9_session *s);
+// Fids queued to the closer: all, or only those queued for Procs that are not exempt.
+size_t p9_session_n_queued_fids(const struct p9_session *s, bool nonexempt);
 size_t p9_session_n_reserved_slots(const struct p9_session *s);
 size_t p9_session_n_unsent_slots(const struct p9_session *s);
 size_t p9_session_n_reserved_nonexempt(const struct p9_session *s);
