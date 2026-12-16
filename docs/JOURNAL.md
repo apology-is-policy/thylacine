@@ -23,6 +23,36 @@ needed the operator.
 
 ---
 
+## 2026-12-15/16 (corona, 20:50Z-09:17Z): round 27's fixes built and chained; my own self-audit found two more masks
+
+Round 27's reviewer (Opus 5.5 xhigh) returned 12 P3 findings against the round 26 close (8f9a59d30). This run built the
+fixes into a candidate checker and chained it. Nothing has landed on the gate branch yet.
+
+- The fixes, all in work/nov03-mm1/r19-live/wit35: patches 27a-f, doc39 (F12 and the docstring), disc25 (F6: a
+  duration never reads as a kill), twins37 (F5), and gen37 (238 rows).
+- Self-audit beside it (W/mfl-self-r27.txt):
+  - SA27-2: the column probe. 100 of 2152 red rows hold a clang column with no text report; all 100 fall in documented
+    classes.
+  - SA27-3: my 27d read only some configurations past its cap, which could err clean for `&`. Now partial readings refuse.
+  - SA27-4: my twins37 missed cast-first groups, the very shape it exists for (29 twins became 40).
+  - SA27-5 / S29-128: an include under `#ifdef NEVER` counted as included (patch27g).
+  - SA27-6 / S29-129: check()'s setup read every header's macro bodies with no current file, so "in force" meant any
+    definition anywhere. A trace pinned it to header_macros(), not the per-file path I had patched first (patch27h).
+- Both masks (S29-128, S29-129) are older: fin38 has them too. 27e's fix had left them open. I stopped the chain twice to
+  fix them first.
+- The self-test failed once, on two fin30 rows that read a header's typedef in a file that never includes it (no C) and
+  on one twin that falls in a documented gap. Each was dispositioned; the triage file records how.
+- chain44 on fin39c (e4e09a54), 21:25Z-09:11Z:
+  - Self-test 2629 as expected.
+  - The real tree's four legs are identical to round 26's: 27a-h change no reading on the kernel.
+  - rg44: 39 divergences, all explained (35 gap rows now red, 3 false reds by design, F3's 2 fixed false reds, 1 invalid C).
+  - The reviewer's SO4 is itself invalid C (`-h` on a pointer); I missed that at reproduction.
+- Kill check kc46: 101 of 120 arms killed. Of the 19 survivors, five older arms now survive because the new in-force
+  test answers first. New rows kill q2, q4, r3s, d2 and e7.
+- Building r40:a4's kill row surfaced S29-130 (older): a false red on a list declared after a closed `?:`.
+- Open: S29-130; the remaining survivors (a3, a4, e4, f2, h3, c3, plus the argued and time-only ones); dropping SO4; a
+  rebuild and kill check of the survivors; then the round 27 close (dirty) and round 28.
+
 ## 2026-12-15 (corona, 18:35Z-20:48Z): round 27's report, reproduced; six fixes written, none built yet
 
 Before the report: my own column probe of S29-114 (scratchpad r27self/colfid.py: text legs + F unmuted, an F
