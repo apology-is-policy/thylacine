@@ -28,6 +28,11 @@ pub struct DownQueue {
     /// dropped (a stale tile would keep the old palette for life), latest
     /// wins, delivered before any key at a record boundary, like `resize`.
     palette: Option<Vec<u8>>,
+    /// COMPOSITOR-SUPERVISION 10 (vote M101): the host is to bind afresh after
+    /// a compositor restart; never dropped, ahead of keys at a record
+    /// boundary. One waiting absorbs another: the host answers each Rebind it
+    /// reads with at most one announcement.
+    rebind: Option<Vec<u8>>,
     /// The record being written; `off` bytes of it are already out. A partial
     /// write never interleaves with another record.
     inflight: Vec<u8>,
@@ -47,6 +52,7 @@ impl DownQueue {
             key_bytes: 0,
             resize: None,
             palette: None,
+            rebind: None,
             inflight: Vec::new(),
             off: 0,
         }
@@ -56,6 +62,7 @@ impl DownQueue {
         self.off == self.inflight.len()
             && self.resize.is_none()
             && self.palette.is_none()
+            && self.rebind.is_none()
             && self.keys.is_empty()
     }
 
@@ -81,11 +88,26 @@ impl DownQueue {
         self.palette = Some(rec.to_vec());
     }
 
+    /// Queue the encoded Rebind (vote M101). False when one already waits:
+    /// the two are one record, so one announcement is owed, not two.
+    pub fn push_rebind(&mut self, rec: &[u8]) -> bool {
+        if self.rebind.is_some() {
+            return false;
+        }
+        self.rebind = Some(rec.to_vec());
+        true
+    }
+
     /// The next byte to deliver, loading the next record at a boundary: the
     /// waiting Resize first, else the oldest key.
     pub fn next_byte(&mut self) -> Option<u8> {
         if self.off == self.inflight.len() {
-            self.inflight = match self.resize.take().or_else(|| self.palette.take()) {
+            self.inflight = match self
+                .resize
+                .take()
+                .or_else(|| self.palette.take())
+                .or_else(|| self.rebind.take())
+            {
                 Some(r) => r,
                 None => {
                     let k = self.keys.pop_front()?;
@@ -201,5 +223,23 @@ mod tests {
         assert!(!q.is_empty(), "loaded but unwritten is not empty");
         q.advance();
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_rebind_waits_once_and_goes_ahead_of_later_keys() {
+        let mut q = DownQueue::new();
+        assert!(q.push_key(&[7, 7, 7]));
+        assert_eq!(q.next_byte(), Some(7));
+        q.advance();
+        assert!(q.push_rebind(&[4, 0, 0, 0, 0]));
+        assert!(!q.push_rebind(&[4, 0, 0, 0, 0]), "a waiting rebind absorbs a second");
+        assert!(!q.is_empty());
+        assert!(q.push_key(&[8, 8]));
+        assert_eq!(
+            drain_all(&mut q),
+            alloc::vec![7, 7, 4, 0, 0, 0, 0, 8, 8],
+            "the key in flight completes, then the rebind, then later keys"
+        );
+        assert!(q.push_rebind(&[4, 0, 0, 0, 0]), "once delivered, a new one queues");
     }
 }

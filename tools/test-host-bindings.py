@@ -37,6 +37,9 @@ cases = [
      'exact_host_metadata_and_removal_at_capacity'),
     ('overwrite-live-host', 'return *old == host;', 'return true;',
      'exact_host_metadata_and_removal_at_capacity'),
+    ('unowed-announcement', 'if self.0 == 0 { return false; }\n        self.0 -= 1;',
+     'self.0 = self.0.saturating_sub(1);',
+     'a_host_announces_once_at_spawn_and_once_per_rebind'),
 ]
 with tempfile.TemporaryDirectory(prefix='thyla-host-bindings-') as tmp:
     out = Path(tmp)

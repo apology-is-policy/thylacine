@@ -62,7 +62,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -100,10 +100,10 @@ not shown since) is created plainly on the workspace that was on screen,
 restored last, where the compositor puts any new window; a tile with no pane
 at the end is ended, said, and the status bar says so. Then the placeholder
 goes, the tiles take the new pane ids, `PanePlaceServer::rekey` moves every
-route (same token, new incarnation: `Routes::rekeyed`) with its announced
-terminal host (`Desired::moved`), the lane re-joins (`rejoin`, before the
-first present), and scale, motion, theme and each tile's last status are said
-again. `closed` and `opened` are cleared: the old pane ids mean nothing to the
+route (same token, new incarnation: `Routes::rekeyed`) and drops every
+terminal host's binding, the lane re-joins (`rejoin`, before the first
+present), each tile's host is asked to bind afresh (vote M101, below), and
+scale, motion, theme and each tile's last status are said again. `closed` and `opened` are cleared: the old pane ids mean nothing to the
 new compositor. halcyond holds no key state (`map_key` drops a release), so no
 key is held across the gap. An undeclared session cannot switch workspaces and
 rebuilds only the one it lands on. Two readings of the votes, flagged for the
@@ -114,9 +114,8 @@ Host tests: `each_workspace_keeps_the_dump_it_last_showed`,
 `the_fold_keeps_the_tiles_their_order_weights_and_focus`,
 `a_tile_that_ended_off_screen_is_not_rebuilt`,
 `under_instrument_a_stacks_container_member_is_laid_flat`,
-`a_rekey_keeps_each_token_on_its_new_pane_with_a_new_lifetime` and
-`a_rekey_moves_each_announced_host_onto_its_new_route`, with libhalcyon's six
-executor tests; seven mutants, each red. The loop and the rebuild against a live compositor are
+`a_rekey_keeps_each_token_on_its_new_pane_with_a_new_lifetime`, with
+libhalcyon's six executor tests; six mutants, each red. The loop and the rebuild against a live compositor are
 guest code; the runtime witness is `ls-gpu-sever` with the keeper's restart
 leg (M86 e).
 
@@ -455,9 +454,22 @@ mean an application clipboard endpoint is enabled.
 
 ## Terminal observer registration (October 1)
 
-The session accepts one binding announcement from its sealed Kaua child and
+The session accepts one binding announcement from its sealed Kaua child (and
+one more per `Rebind`, below) and
 registers it with the actual child PID, leaf and owning Tapestry connection.
-Duplicate announcements retire the terminal. Refusal leaves ordinary input
+Duplicate announcements retire the terminal.
+
+A compositor's death retires every binding it observed (kernel/pts.c), so
+after a re-attach no tile's binding is live (vote M101,
+COMPOSITOR-SUPERVISION section 10 item 4). The rekey drops every host
+binding, and each tile's host is sent a `Rebind` down record
+(`DownQueue::push_rebind`: never dropped, ahead of keys, a waiting one absorbs
+a second). The host binds afresh against the new compositor and announces as
+at spawn. `hostbindings::Announces` counts what a host may still announce:
+one at spawn and one per `Rebind` queued; any other announcement retires the
+terminal. Host tests `a_rebind_waits_once_and_goes_ahead_of_later_keys` and
+`a_host_announces_once_at_spawn_and_once_per_rebind`, the latter also a
+`tools/test-host-bindings.py` counterexample (`unowed-announcement`). Refusal leaves ordinary input
 alive without interaction authority. This one-time synchronous setup does not
 nominate an app. The pure asynchronous broker and native channel are implemented; application
 nomination, session notification wiring, clipboard activation and the mode

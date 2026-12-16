@@ -40,14 +40,21 @@ impl Desired {
         true
     }
     fn contains(&self, host: Host) -> bool { self.slots.contains(&Some(host)) }
-    /// The hosts again on the routes a rekey made: the same sealed host and
-    /// binding on its token's new route; a host whose route went goes too.
-    pub fn moved(&self, to: &Routes) -> Self {
-        let mut out = Self::empty();
-        for (slot, h) in out.slots.iter_mut().zip(self.slots.iter()) {
-            *slot = h.and_then(|h| to.get(&h.route.token).map(|&route| Host { route, ..h }));
-        }
-        out
+}
+/// The binding announcements a sealed host may still make: one for its spawn
+/// and one per Rebind queued to it after a compositor restart (vote M101).
+/// Any other retires the terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Announces(u8);
+impl Announces {
+    pub fn at_spawn() -> Self { Self(1) }
+    /// A Rebind went into the host's queue.
+    pub fn asked(&mut self) { self.0 = self.0.saturating_add(1); }
+    /// An announcement arrived. False when none was owed.
+    pub fn take(&mut self) -> bool {
+        if self.0 == 0 { return false; }
+        self.0 -= 1;
+        true
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,18 +186,14 @@ mod tests {
         (a, r)
     }
     #[test]
-    fn a_rekey_moves_each_announced_host_onto_its_new_route() {
-        let mut rs = Routes::empty(); let mut d = Desired::empty();
-        let h = host(&mut rs, 1, 3); assert!(d.announce(&rs, h));
-        let g = host(&mut rs, 2, 4); assert!(d.announce(&rs, g));
-        let to = rs.rekeyed(&[(3, 8)]).unwrap();
-        let m = d.moved(&to);
-        let r = *to.get(&1).unwrap();
-        assert!(m.contains(Host { route: r, ..h }));
-        assert!(!m.contains(h));
-        assert!(!m.slots.iter().flatten().any(|x| x.binding == g.binding));
-        let mut b = Bindings::new();
-        assert_eq!(b.plan(&m, Some(0)).map(|a| a.host.route), Some(r));
+    fn a_host_announces_once_at_spawn_and_once_per_rebind() {
+        let mut a = Announces::at_spawn();
+        let spawn = [a.take(), a.take()];
+        assert_eq!(spawn, [true, false], "a second announcement with no Rebind retires the terminal");
+        a.asked();
+        a.asked();
+        let asked = [a.take(), a.take(), a.take()];
+        assert_eq!(asked, [true, true, false], "one announcement per Rebind asked, then none");
     }
     #[test]
     fn ordered_foreground_before_bind_is_provisional_and_exact() {

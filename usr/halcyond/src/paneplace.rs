@@ -1120,9 +1120,10 @@ impl PanePlaceServer {
         let _ = self.owner.wake();
     }
     /// The tiles moved to a rebuilt layout's panes (vote M100): every route
-    /// keeps its token on its tile's new pane under a new incarnation, and
-    /// each announced terminal host follows it. Images completed for the old
-    /// panes go with them.
+    /// keeps its token on its tile's new pane under a new incarnation. The
+    /// old compositor's death retired every terminal binding it observed, so
+    /// the hosts go; each announces a fresh one when asked (vote M101).
+    /// Images completed for the old panes go with them.
     pub fn rekey(&mut self, moved: &[(u32, u32)]) -> bool {
         let Ok(shared) = self.owner.state() else {
             return false;
@@ -1133,7 +1134,7 @@ impl PanePlaceServer {
                 m.failed = true;
                 return false;
             };
-            m.hosts = m.hosts.moved(&to);
+            m.hosts = halcyond::hostbindings::Desired::empty();
             m.routes = to;
             for slot in &mut m.completed {
                 *slot = None;

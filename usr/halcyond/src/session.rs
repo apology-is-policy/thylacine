@@ -284,7 +284,8 @@ struct SessionTile {
     cols: u16,
     rows: u16,
     dirty: bool,
-    binding_locator: Option<u64>,
+    /// The binding announcements its sealed host may still make.
+    announces: halcyond::hostbindings::Announces,
     /// The one-shot "this tile presents objects" witness (test builds).
     #[cfg(feature = "test-mode")]
     objs_said: bool,
@@ -472,7 +473,7 @@ impl SessionTile {
             cols,
             rows,
             dirty: true,
-            binding_locator: None,
+            announces: halcyond::hostbindings::Announces::at_spawn(),
             #[cfg(feature = "test-mode")]
             objs_said: false,
             #[cfg(feature = "test-mode")]
@@ -1047,10 +1048,10 @@ impl SessionTile {
                 Some(Ok((tag, payload))) => match parse_record(tag, &payload) {
                     Ok(rec) => {
                         if let Record::Control(kaua_term::Control::TerminalBinding(id)) = rec {
-                            // A sealed host may announce once. Kernel observer validation follows;
-                            // this locator alone never registers a controller.
-                            if self.binding_locator.is_some() { return Ingested::Crashed; }
-                            self.binding_locator = Some(id);
+                            // A sealed host announces once at spawn and once per Rebind
+                            // (vote M101). Kernel observer validation follows; this
+                            // locator alone never registers a controller.
+                            if !self.announces.take() { return Ingested::Crashed; }
                             // No compositor I/O on the UI owner. The executor validates
                             // this exact route and kernel binding on its ordered lane.
                             if let Some(p) = places.as_mut() {
@@ -1143,6 +1144,16 @@ impl SessionTile {
     /// palette; never dropped, ahead of keys (like the geometry record).
     fn queue_palette(&mut self, bytes: &[u8]) {
         self.down.push_palette(bytes);
+    }
+
+    /// Vote M101: ask the tile's pts host to bind afresh after a compositor
+    /// restart; each Rebind queued is one more announcement accepted.
+    fn queue_rebind(&mut self) {
+        let mut rec = Vec::new();
+        encode_input(&Input::Rebind, &mut rec);
+        if self.down.push_rebind(&rec) {
+            self.announces.asked();
+        }
     }
 
     /// Deliver queued input without ever blocking the compositor: natives
@@ -3538,6 +3549,12 @@ fn reattach_session(
         if let Err(e) = p.rejoin(&ring) {
             say!("halcyond: seat lane not rejoined ({:?}); clipboard and terminal interaction unavailable", e);
         }
+        // The old compositor's death retired every terminal's binding
+        // (vote M101): each host binds afresh against this one.
+        for t in tiles.values_mut() {
+            t.queue_rebind();
+        }
+        say!("halcyond: {} terminals asked to bind afresh", tiles.len());
     }
     if declared {
         request_env_scale(&ring);
