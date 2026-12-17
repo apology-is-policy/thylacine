@@ -23,6 +23,33 @@ needed the operator.
 
 ---
 
+## 2026-12-17 (corona, 17:45Z-19:10Z): round 29 dirty (8 P3, 5 masks), fixed as patch29a-f; chain49 running
+
+- Round 29's report (W/mfl-audit-r29.txt, extracted verbatim from the agent's handback; Opus 5.5 both ends): 0/0/0/8
+  P3. Every quoted line matched fin39g == ow 4d2a3c009 (md5 bf12e446). Enqueued as S29-150..157 before any fix; every
+  shape reproduced on my own cls line (s33/k35/kx55r.py, 53 shapes, cls65). F7's three kills re-derived on my own
+  mutant builds: each arm goes clean on exactly its killer shapes.
+- My own self-audit beside the reviewer was WRONG once: I called r41:f5's argument sound because one combination shape
+  (CZ1) was red. The reviewer's CZ3 is a combination the cover misses -- one agreeing probe is not an argument.
+- Self-found while reproducing: the reviewer showed the split-brace hazard in one direction (each #if branch closing a
+  brace); the other direction (each branch opening one) keeps a function's `{` open to the end of the file, so every
+  later function's parameters bind only the prototype (kx58s SO1-3, clang reads, the text missed). Also F4's typedef
+  face (MGT) and a macro-body face (KT1).
+- Wrong turn: I enqueued S29-158 (an index after `#define AT(x) 1 + x`) as an undocumented mask. It is documented
+  ("the base after an operand", docstring 380-383) and pinned by rows. My docstring search used the wrong words.
+  Withdrawn the same hour.
+- Fixes (r19-live/wit37): 29a a text that is not the file's own is neither file scope nor a place a name casts before
+  `&`; 29b the text legs REFUSE an #if group a branch of which opens or closes a brace it does not close (they read every
+  branch at once and cannot place a scope past it; the tree has none of 731); 29c an include the legs cannot read
+  (unresolved quoted, or angle outside the freestanding headers) unties surely_defined() and header typedefs after it;
+  29d an #if expression's key changes with every #define/#undef, and past the cap each branch's last word is a loose
+  typedef name; 29e shadowed() skips list braces (F6's false red); 29f the dead per-header TYPEDEF_SURE deleted.
+- F4 cost measured before choosing (three self-tests): the fixture never wrote t.h, so `#include "t.h"` itself tainted
+  every row (8 failures); with the fixture writing kernel/include/t.h, 4 rows change -- all ../tools/u.h rows, two of
+  which pinned an unsound answer (a guarded header an unseen header may pre-empt). They are now listed false positives.
+- cand56 (e23d066a, gen41 416 rows): refresh_order clean, self-test 2809 as expected, vg43 bad 1 (R27QF6, known).
+  chain49 running from 19:06Z (tree legs, rg48 fin39g vs cand56, kc51 with 24 new arms). Not yet closed.
+
 ## 2026-12-17 (corona, 02:20Z-17:45Z): round 28 reproduced, fixed, closed at 4d2a3c009; round 29 running
 
 - Round 28's report (W/mfl-audit-r28.txt, Opus 5.5 both ends) is dirty: 0/0/0/8 P3. Every shape reproduced on my own
