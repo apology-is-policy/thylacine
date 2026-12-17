@@ -23,7 +23,7 @@ needed the operator.
 
 ---
 
-## 2026-12-17 (corona, 02:20Z-04:12Z): round 28 reproduced, six fixes tested together, chain46 running
+## 2026-12-17 (corona, 02:20Z-04:45Z): round 28 reproduced, fixes tested; two bugs in my own fixes, chain47 running
 
 - Round 28's report (W/mfl-audit-r28.txt, Opus 5.5 both ends) is dirty: 0/0/0/8 P3. Every shape reproduced on my own
   cls line (s33/k35/kx51r.py, cls57.out). My self-audit beside it found S29-135 (a block a variadic macro's argument
@@ -44,8 +44,22 @@ needed the operator.
 - cand52's self-test failed one generated twin: `(T) *(g - M0)` where T lives only in tools/u.h, which the checker never
   reads -- round 26's documented gap, not a defect. Written out as R28KC2d (as gen35 did QB3d), twins36x excludes it.
   cand53 = fin39f 27ad5d41: 2760 as expected, derived per item (68 R28 rows + 2 twins over 2690).
-- chain46 (self-test, cls -> vg41, the four tree legs, rg46 fin39e vs fin39f, kc48 with muts_r41's 36 arms) running
-  from 04:10:32Z. Still open: S29-135..145 until round 28 closes on ow.
+- chain46 (self-test, cls -> vg41, the four tree legs, rg46 fin39e vs fin39f, kc48 with muts_r41's 36 arms) ran from
+  04:10:32Z; its self-test passed 2760 at 04:17Z. I stopped it at 04:28Z.
+- Why: while it ran I self-audited 28a-f and found 28b had opened a mask of its own (S29-146). Its file-scope rule
+  exempted "a #define's line" with in_directive() -- the very trap 28d had hit an hour earlier, which I fixed there and
+  did not sweep. On the view a body is read on, a compound literal a cast or a macro's group heads read as a function's
+  body: `#define LD(p) (u32)(u32){ 1 } & *p` made `& *p` an address (s33/k35/kx53a MV3v MV3m MV1g: red on fin39e, GAP
+  on fin39f, cls62.out). The tell was in my own kill arms: I had written r41:b6 (drop the clause) EXPECTING it to
+  survive as "equivalent, a body is read on a view" -- an arm expected to survive because its guard never fires means
+  the guard does not do what it was written for. The same pass found S29-147 (older; 28d incomplete): a macro's body
+  still cast a `_t` name before `&` (kx53b BT1, GAP on both). Both enqueued before any fix (OPEN-BUGS 04:28Z, 04:30Z).
+- Probed sound in the same pass: 28a's wider loose reading reaches shadowed()'s drop, but header_type_group() keeps every
+  `*` reader red (kx53a SX1 SX2); 28f's path cover takes 2.3 s on 200 three-way groups, as fin39e does.
+- Fix wit36/patch28g (init_brace() asks macro_body_at(); in a body no name casts before `&`), doc41, gen39 (+7 rows),
+  muts_r42 (5 arms) -> s46/cand54.py c84941eb, self-test 2767 as expected (2760 + 7 rows, no new twins). BT1c is the new
+  listed false red (HT3c's `_t` face). chain47 running from 04:41:25Z. Still open: S29-135..147 until round 28 closes on
+  ow.
 
 ## 2026-12-16/17 (corona, 10:20Z-02:20Z): chain45 clean; round 27 closed at a937d36ef; round 28 spawned
 
