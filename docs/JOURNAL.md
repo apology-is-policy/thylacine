@@ -23,6 +23,29 @@ needed the operator.
 
 ---
 
+## 2026-12-16/17 (corona, 10:20Z-02:20Z): chain45 clean; round 27 closed at a937d36ef; round 28 spawned
+
+- chain45 on fin39e (7042f95f, patch27a-k) ran 10:19:56Z-02:10:52Z: self-test 2690 as expected (365 through clang); on
+  the real tree no reading changed (tree8 [271, 73, 30], legdiff 0 lines differ, sweep and spy identical bar timestamps
+  and the count). Wall-clock rose (tree8 285 s vs 241 s); the unchanged old checker's own legdiff leg rose too (59 s vs
+  47 s), so the figure is a duration, not a reading.
+- rg45 (fin38 vs fin39e, 79 divergences) and rg45d (fin39c vs fin39e, 32) classed every shape against clang
+  (scratchpad s46/rgcls.py): 64 clean->red, each a gap clang sees; nine old reds now clean, each clean under clang
+  (F3's two, S29-130's seven); four listed false reds; two known (U1103 invalid C, BPA's count).
+- One correction came out of it. kx49h CM2, `{ { u32 a = 1, W = 2; return a + ((W) & *g); } }` beside a file typedef W,
+  reads clean on fin38 and fin39c where clang sees the access: S29-130's root also masked, not only reddened. I had
+  written (journal 10:00Z entry, and the S29-134 note) that CM1-CM3 were "red already" -- true on fin39d, which carries
+  27i, and so it hid that the older checkers missed CM2. Appended to OPEN-BUGS (02:13:29Z) and said in the close text.
+- kc47 ran every arm of rounds 25-27: 135 ran, 126 killed, none hung, 26 skipped as their code changed (the nine with
+  successors have them killed). Survivors: the null control and eight argued arms (r39:b4 j1 k1 k2, r38:c2, r40:c2 c4
+  j3). Round 26's argued six now: d4 killed (the reviewer's KD4), c3 c13 c14 killed by R27QF6 -- a row pinning QF6's
+  listed false count, which round 28 is asked to judge -- and k2, c2 still argued.
+- Round 27 closed on ow at a937d36ef (fin39e installed; row 407, GATES.md and the hwcap dossier via W/close27/*.py, each
+  dry-run first on copies; quaestor lint 0 fails), bundle verified. The close text corrects round 26's: its per-operator
+  claim held for the cast readers only (F1), five survivors were argued, not six (d4 was killed), and 19 arms skipped.
+- A dirty close, so round 28 (holotype-reviewer, Opus 5.5 xhigh, same family) reviews a937d36ef from
+  W/mfl-audit-r28-prompt.txt, running since 02:16Z.
+
 ## 2026-12-16 (corona, 10:00Z-10:20Z): S29-134 stopped chain45; patch27k; chain45 relaunched
 
 - Probing beside chain45, the object-like twin of S29-133 was a gap: `#define DECLW u32 W = 3;` then `{ DECLW return (W) & *g; }`
