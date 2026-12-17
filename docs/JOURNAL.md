@@ -23,6 +23,30 @@ needed the operator.
 
 ---
 
+## 2026-12-17 (corona, 02:20Z-04:12Z): round 28 reproduced, six fixes tested together, chain46 running
+
+- Round 28's report (W/mfl-audit-r28.txt, Opus 5.5 both ends) is dirty: 0/0/0/8 P3. Every shape reproduced on my own
+  cls line (s33/k35/kx51r.py, cls57.out). My self-audit beside it found S29-135 (a block a variadic macro's argument
+  holds, read as a list: `RUN(1, { u32 a = 1, W = 2; r = (W) & *g; })` a gap on fin37-fin39e), S29-136 (a compound
+  literal after `else`/`do`) and S29-145 (a typedef only an unused #define body declares made W sure file-wide). All
+  enqueued (OPEN-BUGS 02:19Z-03:07Z) before any fix.
+- Fixes wit36/patch28a-f. cls58 (fin39e vs 28a-e, 236 shapes) moved 20 shapes right and none wrong, but HT1/HT3 did
+  not move: 28d asked in_directive() to spot a macro's body, and the checker reads a body on classify_view(), whose
+  #define head is `;` plus blanks (traced: s47/dbg2.py). Fixed with body_spans() (macro_body_at()).
+- Wrong turn caught before any build: refresh_order on the draft flagged two ordering defects of my own -- 28c set
+  MULTI_DEFS after include_map(), which reads it (a stale set leaking from the previous check(): the next self-test case
+  or cls shape), and 28d's block_scope() asked init_brace(), which reads type sets per_file() refreshes only later. The
+  running cls59 was on the bad draft and was stopped; block_scope() is now structural (on valid C a typedef stands only
+  at file scope or in a block).
+- cls60 (the fixed draft, 261 shapes): 31 moved, every reproduced gap red, RB4 DT4 DT5 RB6 clean; one cost, HT3c (a
+  macro's body casting the file's own typedef before `&`, now an and: the tree has no such body) -- listed with DT1 DT2
+  SO7 VP1. KC2c stays the documented depth cut.
+- cand52's self-test failed one generated twin: `(T) *(g - M0)` where T lives only in tools/u.h, which the checker never
+  reads -- round 26's documented gap, not a defect. Written out as R28KC2d (as gen35 did QB3d), twins36x excludes it.
+  cand53 = fin39f 27ad5d41: 2760 as expected, derived per item (68 R28 rows + 2 twins over 2690).
+- chain46 (self-test, cls -> vg41, the four tree legs, rg46 fin39e vs fin39f, kc48 with muts_r41's 36 arms) running
+  from 04:10:32Z. Still open: S29-135..145 until round 28 closes on ow.
+
 ## 2026-12-16/17 (corona, 10:20Z-02:20Z): chain45 clean; round 27 closed at a937d36ef; round 28 spawned
 
 - chain45 on fin39e (7042f95f, patch27a-k) ran 10:19:56Z-02:10:52Z: self-test 2690 as expected (365 through clang); on
