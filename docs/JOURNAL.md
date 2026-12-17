@@ -23,7 +23,7 @@ needed the operator.
 
 ---
 
-## 2026-12-17 (corona, 02:20Z-04:45Z): round 28 reproduced, fixes tested; two bugs in my own fixes, chain47 running
+## 2026-12-17 (corona, 02:20Z-17:45Z): round 28 reproduced, fixed, closed at 4d2a3c009; round 29 running
 
 - Round 28's report (W/mfl-audit-r28.txt, Opus 5.5 both ends) is dirty: 0/0/0/8 P3. Every shape reproduced on my own
   cls line (s33/k35/kx51r.py, cls57.out). My self-audit beside it found S29-135 (a block a variadic macro's argument
@@ -58,8 +58,24 @@ needed the operator.
   `*` reader red (kx53a SX1 SX2); 28f's path cover takes 2.3 s on 200 three-way groups, as fin39e does.
 - Fix wit36/patch28g (init_brace() asks macro_body_at(); in a body no name casts before `&`), doc41, gen39 (+7 rows),
   muts_r42 (5 arms) -> s46/cand54.py c84941eb, self-test 2767 as expected (2760 + 7 rows, no new twins). BT1c is the new
-  listed false red (HT3c's `_t` face). chain47 running from 04:41:25Z. Still open: S29-135..147 until round 28 closes on
-  ow.
+  listed false red (HT3c's `_t` face). chain47 ran 04:41:25Z-16:56:49Z.
+- Wrong turn of my own, caught by chain47: its row check failed to compile gen39.py. My gen39 had forced gen38's writer
+  block to run, so my vg42 dry run (which imports gen39 through runpy) made it write its CALLER's argv: gen39.py overwrote
+  itself with case rows and cls60.out was emptied (04:34:25Z). The dry run had printed "bad 372 / NOCLS" and I read that as
+  a format difference -- the checker-of-the-checker lesson again. cand54 was built before the clobber (all 374 row names
+  verified in it); gen39 now writes only as __main__, cls60.out restored from the scratchpad copy (S29-148).
+- chain47's verdicts: tree8 [271, 73, 30] and legdiff 0 lines as round 27; rg47's 33 divergences each clang's way (27 gaps
+  closed, 4 false reds gone, 2 listed). legdiff's new-checker time read 435.5 s against 259.7 s in chain45; a head-to-head
+  pair (s46/ldtime.out, both orders) gave cand54 248.0/247.6 s and fin39e 264.4/236.6 s, so the checker costs the same.
+- The kill check had a hole the round 27 close carried: r40:d3 and r40:f4 were "killed" in kc47 only by CAP2n/CAP1n,
+  listed false reds -- the very pattern round 28's F7 objected to for QF6. The first kill rows I wrote did not discriminate:
+  configs() marks a reading partial by key count, and both readings always render all-false, which IS the compiled
+  configuration of a file with no #defines. Rows that #define two keys (KD3m, KF4m) kill both honestly (kc50). r39:b4 now
+  survives (28c holds its macro sure in none of KB4a-c; the variable test it drops is reached only where surely_defined()
+  errs): argued. r41:d7 counted equivalent (0 of 199 header-loop reads, instrumented); the dead assignment is queued.
+  Writing the rows surfaced S29-149, an unlisted false red (a typedef declared once per branch), now listed (KD3b).
+- Closed: fin39g = cand55 bf12e446 (cand54 plus rows and doc only, code byte-identical), self-test 2770, committed on ow as
+  4d2a3c009, bundle verified. Round 29 (Opus reviewing Opus) spawned on it. Still open: everything until round 29 is clean.
 
 ## 2026-12-16/17 (corona, 10:20Z-02:20Z): chain45 clean; round 27 closed at a937d36ef; round 28 spawned
 
