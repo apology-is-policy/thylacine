@@ -23,6 +23,33 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 13:12Z-13:47Z): an empty macro is refused, not stepped past; my own fix hid reads the installed checker catches; a list's later pointer was tracked nowhere
+
+- **S29-202 was one face of a family.** The open mask was a cast after an empty macro (`#define V E (void)`, `V cnt, *p;`). 297 shapes
+  against clang (`s33/k35/kx123s`) showed 44 gaps, and the plainest needs no cast at all: `#define E`, `E cnt, *p;` (S29-204; the
+  installed checker has it). Each reader that steps past an empty macro missed another place.
+- **A wrong turn caught before it was installed (S29-203).** Round 30's F10 fix blanked an empty macro after a `*` in every file. A
+  pointer NAMED like one -- the macro of a header the file does not include, undefined, or defined below -- lost its declarator and
+  every read: 14 shapes of 18 (`kx125s`), each red on the installed checker. I had the idea to extend that blanking to every place;
+  asking first what it did to a name that is no macro there is what showed it.
+- **The census chose the fix.** The kernel uses one such macro, `VISIBLE_IF_KERNEL_TESTS`, at file scope before a declaration, and no
+  attribute after a `*`; of 2153 macro names none is object-like and function-like both. So an empty or attribute macro is refused but
+  as a statement of its own or among a file-scope declaration's first words, and a macro of two kinds is refused (S29-206). 31u keeps
+  attributes only.
+- **A string literal was no operand (S29-205):** `sizeof "ab" * p[0]` read as a dereference under sizeof. It is a `0` now, as a character
+  constant has been since round 29, and so is a parameter with its `#`.
+- **S29-207, the ordinary one.** Asking whether the refusal's allowed places still read their pointers (`kx131s`), two did not, and
+  neither did the same line with no macro: `extern volatile u32 f(void), *p;` tracks no `p`. The list was only walked from a pointer, a
+  plain name or an array. 15 of 31 plain C lists passed (`kx132s`); only grouped pointers, `(*p)`, which the docstring lists, are left.
+- **Guards without a row:** 58 of round 48's 152 mutants survived its new rows. 26 of the 34 new arms have a killing shape now
+  (`kx129s`, `kx130s`), three guards were dead and went, the arms of the deleted code go with it. The older arms are owed a run on all rows.
+- **Evidence.** The draft with S29-202..206 reads the kernel with 0 errors, and its self-test differs from the older rows by refusals
+  alone but for the four rows judged before (663 rows). The draft with S29-207 is in its self-test as this is written.
+- **Open:** nothing is installed; freezing the rows, the documents' figures, the final candidate, the whole check under the bay, one
+  close for rounds 29 and 30, round 31.
+
+---
+
 ## 2026-12-21 (corona, 12:15Z-13:11Z): cand61's rows, mutants and close texts; three more masks, two of them found by asking my own guards for a row
 
 - **The draft's whole self-test, sorted by what each row gained** (`wit38/stdiff.py`): 537 older rows differ; 533 gain only refusals
