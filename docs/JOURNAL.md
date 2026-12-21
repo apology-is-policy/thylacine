@@ -23,6 +23,31 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 09:37Z-10:42Z): the premises stated, seven broken; S29-169..174, cand60; round 29 not closed
+
+- Still queued for the workstation bay. The round 30 brief I was drafting asks its reviewer to "state the premises that
+  remain, and break one" of every predicate that says a macro is in force. I did it myself first, and the first one I
+  wrote down was false: `surely_defined()` took the file's own directives for the only ones between a `#define` and its
+  use. A header's `#undef` stands there too. `#define X 1;`, an `#include` whose header holds `#undef X`, then `y = sp->X & *gp` is
+  plain C that reads the device, and the checker said nothing (UM1).
+- Six more fell the same way, each confirmed by clang, each older than this round, none in the kernel tree: a macro read
+  through another one no longer in force (`#define X Y`, `#undef Y`: S29-171), a body that begins with `&` used after an
+  operand (S29-170), a member whose name is a macro (`#define r q[0]`, `&sv->r`: S29-172), a word anywhere in an argument
+  that is pasted (S29-165 again), a name a later argument declares (S29-174), an included .c file (S29-169).
+- Fixes are patch30i-o. Where telling the cases apart would have needed new state, the gate refuses the spelling instead,
+  after a census: 0 of 415 files use any of them. Two gaps are listed, not fixed: S29-173 (a function named `typeof`) and
+  a `sizeof` that begins a pasted argument.
+- Wrong turns. (1) My first S29-174 fix did nothing: the module already had a `call_start()`, defined further down, which
+  silently replaced mine. No gate looked for a top-level name defined twice; `dups.py` does now. (2) I logged UV3-UV5 as
+  masks; they rest on a gap already listed (a header's macro naming a pointer only its includer declares), found by
+  running the same shape without the `#undef`. Corrected in OPEN-BUGS, and the pointer moved into the header shows the
+  real fault. (3) A first patch loop fed each step the wrong input; every draft is built by one script since.
+- cand60 replaces cand59 (whose self-test had passed) before the full check ran on it: 69 new rows, self-test
+  2984 as expected (365 through clang). Its 33 new mutants are each killed by a row; three guards they showed to be dead are
+  deleted.
+- Still open: round 29's close, the full check (chain52), round 30. "Fixed" here covers the shapes named above, on the text
+  legs and clang's word for each; no full check has run on cand60.
+
 ## 2026-12-21 (corona, 08:54Z-09:35Z): the argued mutants attacked while queued; S29-163..168, cand59; round 29 not closed
 
 - While chain50 waited for the workstation bay I took the mutants the kill checks call "argued equivalent" and tried to
