@@ -23,6 +23,20 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 20:09Z-20:49Z): the reviewer finished; a rerun of the known rows cannot show new ones
+
+- **The whole self-test caught what my quick rerun could not.** After a small refusal was added (S29-270) I had asked only the 370 rows known to change. The full run showed 447. The 77 more
+  were all that one refusal, too wide: it refused `cnt * B2(3)` with `#define B2 BIT`. It is not a needless one: of 960 generated forms of a macro reached by name, 395 hold an access the text
+  misses without it. It now lets pass a macro that can yield only an integer, an operand before a binary `*` or `&`, and a function's argument (S29-272). 52 rows keep their count and gain the refusal.
+- **My first form of that fix read tables before they were set.** It called a helper that depends on tables `check()` refreshes later, so an answer could come from the file tree checked before. The self-test's rows on the order
+  of refreshing said so at once.
+- **Fourteen rows tested nothing.** They used a header's macro in a `.c` file that did not include it, which no compiler takes. My comparison tool had them under "clean", because it dropped clang's own message that it could not parse
+  them. They have their `#include` now and answer as they always did; the tool has a class for the case (S29-274).
+- **Round 32's reviewer is done:** nothing severe, 2 medium and 15 minor findings, a dirty result. All are fixed or listed. Two things it only touched on turned out to be faults: an initializer's macro
+  (`LIST_HEAD_INIT`'s form) read as the end of a statement, and a real old miss, `cnt = W(3) (gp)[1];` where W's expansion ends in an open `if (..)` (S29-275, S29-276).
+- **State.** The draft is whole: code, rows and docstring, 4,138 rows, 0 failed (md5 ae380850). Nothing is installed. 794 planted faults, taken by rule from every changed line, are being tried on 593 shapes.
+  Then the guards none of them tells, round 33 on the new code, the full check, and the joint close of rounds 29 to 32.
+
 ## 2026-12-21 (corona, 19:31Z-20:07Z): a class called "refused" hid seven misses
 
 - **Two faults of the last step, found by going through what had been sorted.** 32s gives a name a stand-in where no definition of it can be in force.
