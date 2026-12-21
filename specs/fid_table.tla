@@ -86,7 +86,7 @@
 (* Abstractions, said so a green reads no larger:                          *)
 (*   - Slots are counted, not named: 9p_client.tla owns fid identity       *)
 (*     (I-11) and tag_pool.tla the tags a request also needs. Recycled fid *)
-(*     numbers are 9p_client.tla's.                                        *)
+(*     numbers are 9p_client.tla's (NumberExclusive).                      *)
 (*   - The per-Proc share (EMFILE) and the account's count are outside:    *)
 (*     the share refuses at once, before the table is read, and is         *)
 (*     uncharged at the Tclunk build, so no wait here depends on it.       *)

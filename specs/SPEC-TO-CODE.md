@@ -607,6 +607,10 @@ Pins ARCH §28 invariants:
 
 - **I-10** — Per-9P-session tag uniqueness.
 - **I-11** — Per-9P-session fid identity is stable for fid's open lifetime.
+  Since 2026-12-21 under recycled numbers (ARCH 21.12 part 4): `srv` and
+  `server_fids` model a server that executes requests in any order, and
+  `NumberExclusive` says no walk it has yet to execute names a number it has
+  bound, or one another such walk names.
 
 Plus two composition-layer properties from ROADMAP §7 + Stratum's
 `OS-INTEGRATION.md` §3 (pipelined client correctness):
@@ -628,21 +632,30 @@ Plus two composition-layer properties from ROADMAP §7 + Stratum's
 | `9p_client_buggy_fid_after_clunk.cfg` | IO on fid not in `bound_fids` (use after Tclunk) | `FidStability` (I-11) |
 | `9p_client_buggy_ooo_match.cfg` | Rmsg with tag T paired with `outstanding[fake_t]`'s op (wrong-tag mis-match) | `TagAndOpAccounting` |
 | `9p_client_buggy_unbounded.cfg` | Send fires past `MaxWindow` (no back-pressure) | `BoundedOutstanding` |
+| `9p_client_buggy_free_at_tclunk.cfg` | A number is free once its Tclunk is sent, so the next walk names it while the server still has it bound | `NumberExclusive` (I-11) |
+| `9p_client_buggy_free_at_abandon.cfg` | The number of a walk its caller abandoned is free at once, so a second walk names it while the server may still bind it | `NumberExclusive` (I-11) |
 
 ### TLC posture
 
-| cfg | Verdict | States generated / distinct / depth |
-|---|---|---|
-| `9p_client.cfg` (correct) | **Model checking completed. No error has been found.** | 462 / 197 / 9 |
-| `9p_client_buggy_tag_collision.cfg` | Invariant violated (expected) | 50 / 42 / depth 5 |
-| `9p_client_buggy_fid_after_clunk.cfg` | Invariant violated (expected) | 68 / 52 / depth 6 |
-| `9p_client_buggy_ooo_match.cfg` | Invariant violated (expected) | 60 / 45 / depth 5 |
-| `9p_client_buggy_unbounded.cfg` | Invariant violated (expected) | 64 / 47 / depth 5 |
+`specs/check-9p-client.sh` judges each cfg by the invariant it must report and
+pins the distinct states (`-workers 1`; TLC 2026-12-21):
 
-Bounded model: `TagIds = {t1, t2, t3}` (3 tags); `FidIds = {root, f1}`
-(2 fids); `RootFid = root`; `MaxWindow = 2`; `MaxOps = 3`. State space is
-small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
-— the spec's invariants catch each bug at the buggy-action step.
+| cfg | Verdict | Distinct states |
+|---|---|---|
+| `9p_client.cfg` (correct) | No error | 29210 |
+| `9p_client_buggy_tag_collision.cfg` | `TagAndOpAccounting` violated | 14 |
+| `9p_client_buggy_ooo_match.cfg` | `TagAndOpAccounting` violated | 112 |
+| `9p_client_buggy_async_clunk_tag_leak.cfg` | `TagAndOpAccounting` violated | 593 |
+| `9p_client_buggy_fid_after_clunk.cfg` | `FidStability` violated | 9 |
+| `9p_client_buggy_unbounded.cfg` | `BoundedOutstanding` violated | 41 |
+| `9p_client_buggy_free_at_tclunk.cfg` | `NumberExclusive` violated | 346 |
+| `9p_client_buggy_free_at_abandon.cfg` | `NumberExclusive` violated | 87 |
+
+The clean cfg has 3 tags, 3 fids (the root and two), `MaxWindow = 2` and
+`MaxOps = 5`; the buggy ones 2 fids and `MaxOps = 3`, which is enough for each
+to reach its violation. Until 2026-12-21 the model had no server: a walk could
+name a number whose Tclunk was still out and every invariant held (197 distinct
+states, clean).
 
 ### State machine
 
@@ -657,12 +670,15 @@ small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
 | `SendIO(t, fid)` — symlink / mknod / link / mkdir / unlinkat / renameat | Send `Tsymlink` / `Tmknod` / `Tlink` / `Tmkdir` / `Tunlinkat` / `Trenameat` (read-or-mutation-shaped; concurrent ops on same dfid permitted) | `kernel/9p_session.c::p9_session_send_symlink` / `_mknod` / `_link` / `_mkdir` / `_unlinkat` / `_renameat` (use the matching `p9_build_*`). Send-time precondition: dfid bound (+ fid bound for link). Dispatcher: qid-shape Rmsgs populate `out->created_qid`; empty-body Rmsgs are header-only validation. **Landed at P5-wire-mutation.** |
 | `SendIO(t, fid)` — readlink | Send `Treadlink` on tag `t` for `fid` (read-shaped; concurrent permitted) | `kernel/9p_session.c::p9_session_send_readlink` (uses `p9_build_treadlink`). Send-time precondition: fid bound. Dispatcher: surfaces zero-copy `out->readlink_target` + `out->readlink_target_len`. **Landed at P5-wire-mutation.** |
 | `SendIO(t, fid)` — rename | Send `Trename(fid, dfid, name)` on tag `t` (mutation-shaped; fid-exclusive — server-side identity moves) | `kernel/9p_session.c::p9_session_send_rename` (uses `p9_build_trename`). Send-time precondition: fid + dfid bound + no other in-flight op on fid. Dispatcher: Rrename is body-empty header validation. **Landed at P5-wire-mutation.** |
-| `SendClunk(t, fid)` — async | `p9_client_clunk_async` (FID-LIFECYCLE): the fire-and-forget Tclunk. The SPEC IS UNCHANGED for the clean model -- SendClunk already unbinds at send + holds the tag until `ReceiveOp(t)` frees it, and the spec never modeled a blocking submitter; `ReceiveOp` on a clunk tag IS the ownerless drain (who drains is below the abstraction; impl: a later op's elected reader via the #845 dispatch arm -> `clear_outstanding`). NEW buggy action `BuggyAsyncClunkLeakReceive` (+ `9p_client_buggy_async_clunk_tag_leak.cfg`): the ownerless Rclunk consumed off the wire WITHOUT freeing the tag -- a permanently burned `outstanding[]` slot; caught by `TagAndOpAccounting`. The impl's monotonic never-reused fid allocator makes the spec's finite-FidIds reuse traces a SUPERSET of the impl's. |
+| `SendClunk(t, fid)` — async | `p9_client_clunk_async` (FID-LIFECYCLE): the fire-and-forget Tclunk. The SPEC IS UNCHANGED for the clean model -- SendClunk already unbinds at send + holds the tag until `ReceiveOp(t)` frees it, and the spec never modeled a blocking submitter; `ReceiveOp` on a clunk tag IS the ownerless drain (who drains is below the abstraction; impl: a later op's elected reader via the #845 dispatch arm -> `clear_outstanding`). NEW buggy action `BuggyAsyncClunkLeakReceive` (+ `9p_client_buggy_async_clunk_tag_leak.cfg`): the ownerless Rclunk consumed off the wire WITHOUT freeing the tag -- a permanently burned `outstanding[]` slot; caught by `TagAndOpAccounting`. Its fid's number is held until that receive (`Reserved`), as the code holds the slot until the Rclunk (`slot_release`). |
 | `SendIO(t, fid)` — weft | Send `Tweft(fid)` on tag `t` (Weft-6; read-shaped — queries the flow's stable share_id + ring geometry; idempotent on the netd side; concurrent ops permitted) | `kernel/9p_session.c::p9_session_send_weft` (uses `p9_build_tweft`). Send-time precondition: fid bound. Dispatcher: the `op->kind == P9_TWEFT` arm populates `out->weft_geom` by value (no rmsg alias) via `p9_parse_rweft`; no fid-table mutation. `kernel/9p_client.c::p9_client_weft` copies the geom out. **Landed at Weft-6a-1.** This composes the existing `SendIO`/`ReceiveOp` tag-and-fid machinery (no `9p_client.tla` change; the buggy cfgs re-ran green). |
 | `SendIO(t, fid)` — lock / getlock | `Tlock` / `Tgetlock` on tag `t` for `fid` (read-shaped; B-3h) | `kernel/9p_session.c::p9_session_send_lock` / `p9_session_send_getlock`, driven by `kernel/9p_client.c::p9_client_lock` / `p9_client_getlock` |
 | `SendIO(t, fid)` — other families | `Tsync` / `Treflink` / `Tfallocate` / `Tfadvise` / xattr family on tag `t` for `fid` | Wire builders deferred to P5-wire-lock / -xattr / -stratum-ext; session-side dispatch handlers extend `p9_session_dispatch_rmsg` at each landing. |
 | `SendWalk(t, src, new)` | Send `Twalk(fid=src, newfid=new, n_names=N)` on tag `t` | `kernel/9p_session.c::p9_session_send_walk` (uses `p9_build_twalk`). Send-time precondition: src bound, new not bound, new ≠ root, no other in-flight op on new. **Landed at P5-session.** |
 | `SendClunk(t, fid)` | Send `Tclunk(fid)` on tag `t`; Send-time unbind | `kernel/9p_session.c::p9_session_send_clunk` (uses `p9_build_tclunk`). Send-time-unbinds fid from `bound_fids` BEFORE storing the outstanding entry. Send-time precondition: fid bound, fid ≠ root, no other in-flight op on fid. **Landed at P5-session.** |
+| `Reserved(f)` in `SendWalk` | A walk's build takes a number no request without an answer holds | `kernel/9p_session.c::walk_slot` (the lowest FREE slot) + `slot_reserve`; `slot_release` frees it at the Rclunk, a refused or partial walk, a take-back that sent nothing, or the Rflush. Witnesses: `9p_fid_table.reuse_after_release`, `9p_fid_table.flushed_walk_holds_slot`. |
+| `Abandon(t)` / `ServerCancel(t)` | A walk's caller gives up and a Tflush goes out; the server answers it by never executing a walk it had not started | `kernel/9p_client.c`'s Tflush on abandon (#845): the tag waits for the Rflush (`awaiting_flush`) and the slot with it (`holds_slot`); a late Rwalk binds the fid and the orphan sink clunks it. |
+| `ServerExecute(t)` / `ServerRefuse(t)` | The server's side, in any order | Stratum and the in-tree servers: a fid is gone before its Rclunk is sent, and a refused or partial walk binds nothing. |
 | `ReceiveOp(t)` | Receive `Rmsg.tag == t`; apply mutation per stored op kind | `kernel/9p_session.c::p9_session_dispatch_rmsg` (uses `p9_peek_header` + per-type `p9_parse_*`). Tag-indexed lookup pairs Rmsg with the correct outstanding op; Rlerror handled as a generic error response without fid mutation; type-mismatch rejected. **Landed at P5-session.** The model's Send puts tag and frame on the wire in one step, so a reply always follows its request. In the code a tag is taken before its frame is on the wire, and `kernel/9p_client.c::demux_frame_locked` latches the session dead on a reply on any active tag whose frame has not reached the wire (`struct p9_outstanding::sent`, set at every push; R19 and R20, 2026-12-08), which keeps the code inside the model; the spec and its cfgs are unchanged. |
 
 ### Modeling abstractions
@@ -694,6 +710,10 @@ small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
 | Buggy: fid after clunk | `specs/9p_client_buggy_fid_after_clunk.cfg` |
 | Buggy: out-of-order match | `specs/9p_client_buggy_ooo_match.cfg` |
 | Buggy: unbounded outstanding | `specs/9p_client_buggy_unbounded.cfg` |
+| Buggy: ownerless Rclunk leaks its tag | `specs/9p_client_buggy_async_clunk_tag_leak.cfg` |
+| Buggy: number free at the Tclunk | `specs/9p_client_buggy_free_at_tclunk.cfg` |
+| Buggy: number free at the abandon | `specs/9p_client_buggy_free_at_abandon.cfg` |
+| Checker | `specs/check-9p-client.sh` |
 
 ### Phase 5 impl progress
 
