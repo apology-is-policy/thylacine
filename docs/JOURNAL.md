@@ -23,6 +23,25 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 16:03Z-16:46Z): a fault for every new guard, 282 new cases, two gaps found by asking what each guard is for
+
+- **Half the new guards were untold.** 131 planted faults over the 480 newest shapes: 64 survived. Two lessons met here: a guard no test tells is
+  not a dead guard (S29-229), and a guard nobody can write a shape for usually is one. So each survivor got a directed shape
+  (`s33/k35/kx147s.py`, 72 of them) or lost its code. 19 are still to be settled.
+- **Writing the shapes found two misses no fuzzer had.** `static volatile enum e : __typeof__(x) { EA } v, *hp;` ended its list at the enum's
+  body (S29-237), and a `)` closing a group a macro opened ended a declaration's list (S29-238). Both are fixed in the draft with their rows.
+- **Asking what a guard is for removed one whole rule.** What stands before a declaration's `volatile` cannot change what it declares, so the cut at
+  a macro that ends the statement before it, two of the four macro sets behind it and a loop went (patch32g). Its price is four older rows
+  that are listed false reds now: `volatile u32 a SEMI u32 *p`, a semicolon hidden in a macro.
+- **Measured.** The draft before that change: all 3919 self-test cases as expected, 282 of them new, each want frozen from the checker and judged
+  by clang's own nodes. After it: 3915, the other four those rows; the kernel tree at 0 errors. Over 5,799 shapes nothing the withdrawn
+  candidate reports is newly missed: 33 went from reported to clean, and the one real access among them (a table macro's row handed by
+  name) is a listed gap the installed gate misses too.
+- **The full check asks sooner.** Its fault run now tries first the case that killed each fault before (`wit38/disc28.py`, 1077 faults with
+  a hint); the verdict's rules are the same. It compares the candidate with the installed gate rather than with the last withdrawn one.
+- **Still open:** the 19 faults, the rows for the 72 shapes, the whole self-test, tree and fuzzers on the last draft, then the full check under
+  the workstation bay, one close for rounds 29 to 31, and round 32. Nothing is installed; the gate in the tree is the older one.
+
 ## 2026-12-21 (corona, 15:20Z-16:01Z): round 31's report in, every finding fixed in a draft, nothing installed
 
 - **The round is dirty: 7 P2 and 10 P3 (Opus 5.5 throughout), and the newest code is where it broke.** Beside the four misses that stopped
