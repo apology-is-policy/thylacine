@@ -40,9 +40,11 @@
 # Usage: test-serial-bridge.py [path-to-relay]   (defaults to the sibling relay)
 # Exit 0 = PASS (both properties), 1 = FAIL.
 
+import atexit
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -56,8 +58,14 @@ BURST = 4 * 1024 * 1024   # 4 MiB -- >> any pipe/socket buffer
 PAYLOAD = b"A" * 65536
 
 
+def scratch(prefix):
+    d = tempfile.mkdtemp(prefix=prefix)
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    return d
+
+
 def measure_pushed():
-    d = tempfile.mkdtemp(prefix="sbtest-")
+    d = scratch("sbtest-")
     sockpath = os.path.join(d, "q.sock")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sockpath)
@@ -107,7 +115,7 @@ def run_exit_case(stdin_open: bool) -> str:
     # Drive the relay to a BrokenPipeError on stdout with expect either still
     # alive (stdin held open) or tearing down (stdin closed first), and return
     # its stderr exit record.
-    d = tempfile.mkdtemp(prefix="sbtest-exit-")
+    d = scratch("sbtest-exit-")
     sockpath = os.path.join(d, "q.sock")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sockpath)
@@ -153,7 +161,7 @@ def run_stall_case(stop_s: float) -> str:
     # -- a relay that is not running is not draining QEMU's serial socket, whose
     # capacity is only 8192 bytes (macOS; governed by QEMU's SO_SNDBUF, which we
     # cannot raise from this side). stop_s=0 is the CONTROL.
-    d = tempfile.mkdtemp(prefix="sbtest-stall-")
+    d = scratch("sbtest-stall-")
     sockpath = os.path.join(d, "q.sock")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sockpath)

@@ -253,6 +253,7 @@ def main():
         return 3
     src = open(BUILD_SH).read()
     run = Run(src, True)
+    runs = [run]
     fails = 0
     res = run.cases()
     for name in res:
@@ -265,13 +266,19 @@ def main():
                 print("FAIL mutant %s: anchor found %d times" % (mname, src.count(anchor)))
                 fails += 1
                 continue
-            mres = Run(src.replace(anchor, repl), False).cases()
+            runs.append(Run(src.replace(anchor, repl), False))
+            mres = runs[-1].cases()
             killed = not mres[case][0]
             print("%-4s mutant %s: case %s %s" % ("ok" if killed else "FAIL", mname, case,
                                                   "turns red" if killed else "stays green -- the case cannot see it"))
             fails += 0 if killed else 1
     print("test-test-levers: %s (%d case(s)%s)" % ("ALL PASS" if not fails else "%d FAIL" % fails, len(res),
                                                    ", %d mutant(s)" % len(MUTANTS) if args.mutants else ""))
+    for r in runs:
+        if fails:
+            print("kept: %s" % r.t)
+        else:
+            shutil.rmtree(r.t, ignore_errors=True)
     return 1 if fails else 0
 
 
