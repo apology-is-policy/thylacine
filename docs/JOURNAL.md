@@ -22,6 +22,44 @@ needed the operator.
 
 
 ---
+## 2026-12-21 13:58Z to 14:20Z: the evidence for thirteen changes; every cut of the real code
+
+**The thirteen.** One tree of thirteen changes to Stratum (branch nx, 0ac93aee) has 60 of its 61 CI jobs green and one running (macOS, thread sanitizer); a script lands it only if all 61 are green on that very tree (iw/land-nx.sh).
+The Pi had passed all 102 test programs on the tree before the last review's
+answers, and the six whose files changed since passed again on 0ac93aee;
+(dp)'s surviving broken version now fails a test, and (es)'s 26 all do. The
+drafted message for (es) said 27: the count had taken the unbroken baseline
+for one. Each count was read against its log before anything went out.
+
+**(eq) on the real code.** The new order of a slot's four copies was written
+last time and only type-checked. It now builds and passes on the Pi (151 of
+152 multi-device tests; the one left asserted that a first attempt writes four
+copies, where it writes two, and is corrected, its rerun not seen). The test that matters
+logs every write of a commit, cuts the power at each flush with every outcome
+(a slot whole, untouched, torn), opens the pool, and cuts that open the same
+way: 50 opens and about 475 end states on a healthy pool, as many with a
+device whose final fails, none without an answer. It has not yet been seen red
+on a broken order: that is the mutant run, waiting for the Pi.
+
+**Reading my own diff against the model found two things.** The level still
+began with a flush the model has the open make, so a final behind a failed
+device cost two flushes more and not the one claimed; and an open flushed and
+dropped its cache twice, for its pick and for its own scan. Both gone: an open
+costs one flush a device more than before, a commit on a healthy pool none.
+A branch for a device that is not there was removed too: no session that
+writes is short of one.
+
+**What the rules do not cover.** The search with two faults found stuck pools
+(420 states at three devices). Asked again with both faults on one disk, at
+each position, failing, missing or both: none. It takes two different disks,
+which is past what three tolerate, and the text now says so. A rule for
+retried commits was tried against it and left out: 270 stuck instead of 360.
+
+**Open.** (eq)'s mutants, its review (running), three of its model's verdicts
+(queued on GitHub), and what four 4 KiB reads a device cost a commit, not
+measured.
+
+---
 ## 2026-12-21 13:22Z to 13:56Z: a third review; every state of a slot instead of a sample
 
 **The third round found nothing blocking: 0/0/0/5.** Answered in the combined
