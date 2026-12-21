@@ -22,6 +22,40 @@ needed the operator.
 
 
 ---
+## 2026-12-21 23:24Z to 2026-12-21 23:43Z: three places that relied on nobody looking up
+
+**Review round 4 of Stratum's (ex) returned no P0 or P1 and three P2s, all new with the change.** The change makes
+an open look one generation above the newest any device shows, because a commit can stand there on slots that do
+not read. The looking itself held. What failed were three older pieces that were right only while nobody looked:
+
+- A pool of two wrote a commit's final to all four copies under one flush. A power cut tears that slot whole, which
+  was harmless until an open asked about that generation. With an old torn slot at the same generation on the other
+  disk, both votes are unreadable and every open refuses for good, both disks healthy.
+- A pool of one is exempt from looking (its own torn final would lock it out). After a cut add, with one slot
+  damaged, the larger roster looked, the pool of one did not, and the add's freed tree was mounted.
+- The scan decides whether a roster that refuses matters by the newest generation a device shows, which a damaged
+  slot lowers. That was the very cause of (ez), fixed in the pick and left in this gate.
+
+Fixed in `142a996f`: a final goes down in halves on any pool that ever had a second device, at one more flush a
+device a commit on a pair; the pool of one looks up where a device beside it shows a newer generation; a damaged
+slot can name its roster. In the reviewer's replay with the fixes in, 28 sets of one failing device and 40 failing
+pairs of five lose nothing, mount no freed tree and leave no pool stuck, a pool of one's own single copy apart.
+
+**The model that should have caught the first one had its start state all along.** `ubcopies.tla` has a pair, a
+lap-old torn device and a whole final. It also has its own copy of the pick, which I had not brought along when the
+rule changed in `quorum.tla` and `roster.tla`, so it went on passing. With the new pick it fails in 146 states. A
+rule that lives in three models changes in three models.
+
+**The red left over from before was a control with a rule its build never had.** `roster_cut_nolevel_buggy` stands
+for builds before an open levelled, and I had given it (ex)'s rule for cut finals, which removes the stuck state by
+another road. Without that rule it fails again, in 134 states.
+
+Not done: none of this has run as a test yet. Both machines are held, so one GitHub branch (run 50927743552) builds
+it, runs five test programs plain and under the address sanitizer, and takes each fix out in turn. One finding is
+queued and not fixed, (fa): three disks less one, with an old torn slot at the wrong place, refuse even a read-only
+open that could lose nothing.
+
+---
 ## 2026-12-21 22:36Z to 23:22Z: a proof that a line was redundant, and the replay that refuted it
 
 **Six planted faults that no test saw.** Fourteen faults went into Stratum's (ex) fix one at a time; eight
