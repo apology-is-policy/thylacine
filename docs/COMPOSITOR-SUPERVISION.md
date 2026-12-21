@@ -8,10 +8,10 @@ incarnation, Lictor re-attaches, halcyond reconnects and re-creates its tiles
 instead of exiting, and applications lose their surfaces and reconnect. This
 document turns that direction into a contract. Votes M92 and M93 settled the
 two points M86 left open (section 9), and vote M94 ratified the whole. Votes
-M98 to M103 settled the client's "compositor gone" signal, the session's
+M98 to M106 settled the client's "compositor gone" signal, the session's
 layout, its seat lane, its terminals' bindings, what the kernel's reaper leaves
-in a Vulkan client's mappings, and the SDL backend, during implementation
-(section 10). Nothing here changes the kernel ABI.
+in a Vulkan client's mappings, the SDL backend, and the `/dev/tapestry` mount,
+during implementation (section 10). Nothing here changes the kernel ABI.
 
 ## 1. What happens today
 
@@ -184,6 +184,11 @@ document. The client contract is kept.
   device (`VK_ERROR_DEVICE_LOST`) and must create a new one; its mapped device
   memory stays mapped, as Vulkan requires (vote M102, section 10). SDL
   applications re-attach inside the SDL backend (vote M103, section 10).
+- **`/dev/tapestry`** belongs to each login (votes M104 to M106, section 10). A
+  mount names one compositor and dies with it, so shells already running keep a
+  dead one. halcyond mounts the new compositor in its own namespace once it has
+  re-attached, for the terminals opened after that, and a new login mounts its
+  own. Tools that must work in any shell open `/srv/tapestry` themselves.
 - **Placement and input.** Window placement, focus and keyboard state are the
   new compositor's; halcyond re-applies its layout. Keys held across the gap are
   treated as released.
@@ -222,6 +227,13 @@ Each witness runs both ways (with its fix removed it must fail).
   `snare:segv`; halcyond and the console renderer never do. A Vulkan client's
   mapped device memory reads zeroes after the grace instead, and a client at
   its page budget takes `snare:segv` when it touches it (vote M102).
+- After a restart, `/dev/tapestry/ctl` still fails in a shell that was already
+  running, and answers in a terminal opened since and in a new login.
+  `halcyon layout save` works in all three. Without halcyond's mount the new
+  terminal's `ctl` fails; without newns's the new login's does.
+- A login that has only read its mount does not hold off the clean-up of its
+  empty panes: when a restore tool on a text login exits, the panes it left
+  empty close at once, as they did before logins had mounts.
 - Delivered in sub-chunks: (a) warden keeper and joey readiness; (b) Lictor
   retire, owner reset and held admission; (c) libtapestry re-attach; (d)
   halcyond session and renderer re-attach; (e) the other clients. Warden and
@@ -358,3 +370,42 @@ Each witness runs both ways (with its fix removed it must fail).
    grace without having pumped events since the death takes `snare:segv`, as
    any surface client does. Not chosen: a later chunk, and quitting the
    application cleanly.
+
+7. **Each login has its own `/dev/tapestry` (votes M104 to M106,
+   2026-12-21).** joey mounted `/srv/tapestry` there once at boot and every
+   login inherited the mount. A mount is one connection to one server, so after
+   a restart it named the dead compositor in every namespace, new logins
+   included, until a reboot. Plan 9 leaves a dead mount dead, and whoever needs
+   it mounts again. So:
+   - **newns mounts it for each login** (M104), beside `/mnt/mac`
+     (MAC-RUNNER.md 4.4). With no compositor it says nothing. Any other failure
+     is one line, and the login goes on with an empty `/dev/tapestry`. The
+     kernel bounds a service attach at 5 s (`SRVCONN_HANDSHAKE_DEADLINE_NS`),
+     so a compositor that hangs delays a login by no more than that.
+   - **joey unmounts its own after its boot check** (M105). tapestryd accepts
+     eight connections in all, and a mount holds one until the last process in
+     its namespace ends. One login therefore costs what joey's mount did, and
+     each further simultaneous login costs one more.
+   - **halcyond mounts it again after it re-attaches** (M106), in its own
+     namespace. A failure is one line and ends nothing.
+   - **`halcyon layout save` opens `/srv/tapestry` itself** (M104), as
+     `restore` does, so it works in a shell whose mount is dead.
+
+   The login's mount carries the login's identity. A write through it is judged
+   as the session's (HALCYON.md 13.6), where joey's was judged as joey's; the
+   login's programs could already get the same by opening `/srv/tapestry`. A
+   process that gives up the user's identity but keeps the namespace keeps the
+   mount, as it keeps `/mnt/mac`; one that must lose it needs a namespace of its
+   own.
+
+   tapestryd closes a departed session's empty panes when the user's last
+   connection goes (HALCYON.md 13.6). A login's mount would put that off until
+   logout, so only connections that have created a surface or changed the layout
+   count.
+
+   Not chosen: the login mount alone, which leaves `layout save` broken in the
+   session that survived; the tools alone, which leaves every login with the
+   dead mount; a kernel mount that finds its service again by name, a new
+   mechanism and ABI; keeping joey's mount as a fallback; raising the
+   connection limit; and leaving new terminals in a surviving session with the
+   dead mount.

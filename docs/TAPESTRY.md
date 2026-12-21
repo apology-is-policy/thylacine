@@ -914,8 +914,10 @@ Stage 0 (V1) ships ONLY `ctl` + `surface/` with one fullscreen surface; the
 `pane/` + `layout` layer arrives at G-6 (the §15 schema otherwise stands).
 "weave" as the map-fid name is the thematic proposal of record (the woven
 picture a client maps and draws into); `fb` is the fallback if it reads as
-obscuring. The tree is served by tapestryd over `/srv` + dev9p, mounted at
-`/dev/tapestry` by the boot chain (the /net mount precedent).
+obscuring. The tree is served by tapestryd over `/srv` + dev9p. Each login
+mounts it at `/dev/tapestry` for itself (votes M104 to M106,
+COMPOSITOR-SUPERVISION.md section 10 item 7); the boot chain mounts it only for
+its own check, and unmounts it again.
 
 A hosted surface's `title TEXT` writes the hosting pane's canonical tag and
 notifies the session to repaint its header. The surface owner cannot use this
