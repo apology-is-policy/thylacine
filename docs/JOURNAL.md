@@ -22,6 +22,50 @@ needed the operator.
 
 
 ---
+## 2026-12-21 17:53Z to 18:33Z: a mutant of a program that no longer exists
+
+The Stratum pool fix is one commit, eb0a3ce5, in full CI (ci/eq-1, run 50870182674).
+Not landed yet. Two things stood between the review and that push, and neither was in
+the plan.
+
+**A model mutant that could not fail.** `ubcopies_cache_buggy` breaks one rule on
+purpose and must be caught. After 65 minutes it was not, and I found that it had never
+been judged on the final rules. With its switch off, the model still gave each level a
+flush of its own, as a build of some days ago did. The code has none: what an open does
+first is a flush and a cache drop in one step. So the mutant described neither the code
+nor the code without that step. With the flush gone too it fails in 471 states and six
+seconds: a killed commit leaves half its reservation in the page cache, the open writes
+the other half beside it, and a cut tears all four copies. What the slower mutant did
+show is kept in the model's header: flushing without dropping the cache did no harm to
+the slots, on two devices with one fault (273,631 and 280,864 states). The drop is there
+for the bootstrap pages.
+
+**gcc's thread sanitizer would have been red in CI.** `test_sync_multi` had run past 20
+minutes there, where clang took under three, and the cap is 18. I had written "360 s
+looks enough" from clang's time. It was slow, not stuck: a scan asked each 4 KiB slot
+copy for zeroes in a byte loop, which clang turns into wide reads before it instruments
+them and gcc does not (141 us a slot by gcc on the Pi, 3.2 with one memcmp). With that,
+and the cut test's read-only handles off io_uring, gcc takes 236 and 389 s, clang 262.
+I told the operator that it makes real mounts cheaper too; measured, it does not: a blank
+slot costs 0.3 us more on the Pi, a written one is skipped at its first byte.
+
+**Green on the Pi** (WIP 35): 839 tests of the ten changed programs; the 92 other ctest
+programs on WIP 30. Of 92 planted faults, 92 caught. A commit takes 35.4 to 35.8 ms
+before the change and 35.6 to 36.0 after, on one disk.
+
+**Found beside it, (ey)**: `quorum_five` and `quorum_pick_faults` reach no verdict in the
+weekly model run's 5 h 45 min, so main's run of 2026-12-27 would be red. Neither had
+found a violation.
+
+**(ex), started in its own branch**: five disks, two crashes, two disks gone. The rule: a
+final beside a claim of its gen was never acknowledged. My first version broke
+`MountKeepsPublished` with a power loss: an open levelled the less held of two contents
+that name one tree, was cut, and left one vote each. Counted together they hold: three
+devices with a power loss (1,120,158 states), and the five-device scene itself (738,400),
+which is stuck without the rule. Owed: five devices from an empty pool, a mutant without
+the level, and a pool whose roster changes.
+
+---
 ## 2026-12-21 17:36Z to 17:52Z: the clause I took out as unreachable
 
 **Review round 4** (`iw/review-eq-r4.md`, 0/1/0/3) read the answers to round 3.
