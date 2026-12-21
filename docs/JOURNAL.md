@@ -22,6 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-12-21 10:30Z to 10:45Z: two more listing faults fixed; the four fixes stacked for one CI run
+
+**A test gcc would not build, and why the Mac said it was fine.** (dj) WIP 6
+stopped at its first build on the Pi: `uint8_t want = id == 900u ? 0u : 1u`
+is a narrowing gcc refuses and clang lets pass. The local type check ran
+clang only; it now runs gcc 15 beside it, and the unfixed file is its red
+control. The next red was the test's own: it made 2400 snapshots behind the
+filesystem and claimed no room for them, which the admission check caught,
+the mistake (dj) WIP 5 had already corrected in seven other places.
+
+**(dn): the listings of host files and of slate's dialogs** resumed by
+position, so a file removed between two replies hid another. host-fs now
+reads an open directory's names once and pages through them (Stratum
+804a328b). Every other listing was checked for the same fault: janus keeps
+its listing per open already, and /ctl's device lists go by a table whose
+slots never leave.
+
+**(dk): smaller than its entry said.** A listing's cursor cannot tell the
+last few hash values apart, and a name's hash can be chosen. The entry had
+it as a way to hide files; read again, only a name chosen that way can be
+hidden, so a user can hide a file of their own. So the fix is small: a
+create does not take those slots (Stratum 28e143df). Moving such hashes
+elsewhere was the other way, and would have put an entry an older build made
+out of its own lookup's reach.
+
+**One stack instead of four queues.** (er), (ej), (dj) and (dn) merge with
+one conflict (two tests added at one place) and go to CI as one tree,
+ci/st-1. It stood behind 37 model jobs of hours each, so the older roster
+run was cancelled, its finished results kept; what it still owed is listed
+in the work file and runs after the landing.
+
+Green so far on the Pi: (ej)'s nine mutants all red; (er)'s three suites,
+and main's loaders red on the two index tests; nine of (dj)'s ten suites
+bar the fixture above. **Not run yet:** (dn), (dk), (dj)'s mutants, the whole
+suite of the stack. Review round 4 of (ej) is still out.
+---
 ## 2026-12-21 10:16Z to 10:28Z: (dj)'s eight findings fixed, and a mount check with no test
 
 **The checks a mount makes of the dataset forest had no test.** (dj) round
