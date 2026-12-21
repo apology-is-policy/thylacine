@@ -23,6 +23,41 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 11:37Z-12:14Z): round 30 read; two ordinary-C masks, one of them in every leg; an oracle that is no AST query; round 29 not closed
+
+- Round 30 (Opus 5.5 xhigh on Opus 5.5's work, MODEL start == end) came back at 11:47Z: 0 P0, 0 P1, 2 P2, 9 P3
+  (`work/nov03-mm1/mfl-audit-r30.txt`, triage `mfl-triage-r30.txt`, OPEN-BUGS S29-188..199). Turning the order round was
+  right: a chain on cand60 would have been thrown away.
+- The two P2s are not exotic macros. `return (4 * p[0]);` was read as declaring `p` with the type `4`, so the access went
+  unreported (S29-188). My probes found 26 more of the same: a call's argument, an `if`, an initializer, a `for`
+  clause, where it hid three accesses, and the statement `x * gp[0];`. `declared_at()` errs toward yes, and its caller
+  took that yes as a licence to drop a use; the comment beside it had the polarity the wrong way round.
+- `__builtin_add_overflow(a, b, p)` stores through a device pointer post-indexed, the very instruction the gate exists to
+  stop, and all legs passed it, clang's too (S29-189). That one should have been found in round 1. Our "what clang sees" was
+  always the gate's own query, so a form the query does not name was invisible to the check and to its judge alike.
+- So there is a second judge now: `r19-live/wit38/ir.py` compiles each probe at -O0 and reads the volatile loads and stores
+  out of LLVM's IR. Control: with the old query it names all 13 blind builtins; with the new one, none. Over 64 other forms
+  (pointers to arrays, vectors, atomics, struct copies, asm operands) F has one blind spot left, an OpenCL vector's element
+  through `->`, which the text legs read.
+- Before the report I had attacked my own new patches and found 37 masks in 97 probes, one class: an operator that a macro's
+  body or argument supplies beside a pointer (`gp ID([0])`, `CAT(-, >)`, `ID(*) gp`, `#define M *`; S29-184). I stopped
+  reading spellings one by one. A body or an argument that is no phrase of its own is refused. The tree has none among the
+  bodies of 2153 macro names and the arguments of 28271 macro calls.
+- The same reasoning settled two of the reviewer's findings: an #include the legs cannot read is refused (S29-193; tree 0)
+  instead of tainting one more set, and an attribute after a `*` is blanked before any leg reads the text (S29-197).
+- "The last #define is the one in force" (S29-192) was assumed in three places and is false for every `#ifdef` pair and for
+  `#ifndef ST` / `#define ST() 0u` after a header's own. Now a definition is displaced only by an #undef that every
+  configuration compiles.
+- A wrong turn, caught by printing the messages: 500 older rows changed at once, and I first wrote that they had been
+  running without their types header. They had not; my count had missed that the self-test plants it. They include a header
+  outside the roots on purpose, which is now refused, so each gains one line.
+- Three of the new fixes were too broad and the older rows said so: a header included after an #undef defines the macro
+  again, a macro that renames an array member to a pointer one matters when an index follows, and a file's own loop macro
+  may share a function's name.
+- State: `wit38/build59.sh` = cand60 + patch31a-u (code 155fc75f before its rows and documents). An earlier build of it read the
+  tree with 0 errors in 80 s of CPU, as cand60 does; the final one's self-test and tree run are under way. Rows, mutants and documents for 31i-u are owed, so nothing is
+  committed on the form gate's branch. Rounds 29 and 30 close together; round 31 follows, as this is a dirty close.
+
 ## 2026-12-21 (corona, 10:47Z-11:34Z): round 30 before the chain; what stands beside a pointer; S29-175..182, a cand61 draft; round 29 not closed
 
 - The workstation is still not mine (Astra's hold ran out at 11:10Z; aux holds it now, to 15:15Z at the latest). `kora`
