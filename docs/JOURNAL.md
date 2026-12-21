@@ -23,6 +23,31 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 08:06Z-08:51Z): Yap replaces Yip; chain49 read; S29-159..162 self-found, cand58; round 29 not closed
+
+- The operator moved the agents from Yip to Yap and approved the wake script. Main wrote the CLAUDE.md change and aux the
+  rest; I took their three commits as a set (a8bbdd782, 849216325, a303d260e). Smoke-testing my hooks showed `YAP_ME` as
+  thylacine-main in my checkout: Claude Code also loads the main checkout's settings.local.json in the repo's other
+  worktrees. aux's live session was waiting under main's name. Main guarded its hooks by CLAUDE_PROJECT_DIR; retested
+  here, only corona's run. My probe took one wake meant for main before I understood that; I told main.
+- chain49 (cand56, 14 h 38 min, one job at a time under taskpolicy -b): tree legs unchanged (tree8 [271, 73, 30], legdiff
+  0 lines), 38 divergences explained, 16 mutants alive beside the control, 7 of them new.
+- While it ran, my self-audit of 29c asked what a HEADER sees when its includer reads an unseen file, and found masks. I
+  widened from the instance to the class each time: S29-159 (a header beside an unseen include; include spellings the
+  regex misses), S29-160 (a #define ended by pop_macro, `%:undef` or a spliced directive), S29-161 (digraph braces),
+  S29-162 (29d took only a branch's last word). All confirmed by clang. The tree has none of the forms: 415 files,
+  3305 plain includes, 31 typedefs, none past the cap.
+- Fixes (r19-live/wit38): 30a refuses an unread spelling instead of adding a regex per spelling; 30b holds nothing sure
+  through a header beside an unseen include; 30c counts every word past the cap, which made cover() dead, so it is gone.
+- Wrong turns. (1) My first probes of the #undef spellings read red and looked sound: X was declared where the text sees
+  it, so the control was red too; an X from an unseen header showed nine masks. (2) Three probes never applied their
+  substitution; an assertion on it said so. (3) A quick mutant run credited every arm to one row: rv8/h.py caches a
+  checker by path and I reused one file. Discarded, rerun with a file per arm. (4) Seven clang runs at once on a machine
+  astra had leased. (5) cand57 went to the bay without its self-test and failed two rows 94 s in. The self-test takes
+  94 s at normal priority, not 8 minutes; it runs before the queue now.
+- Open: cand58 (857404c0; the two rows listed as false positives) has no result from chain50 yet, so round 29 is not
+  closed and nothing is installed on corona/mmio-forms-leg.
+
 ## 2026-12-17 (corona, 17:45Z-19:10Z): round 29 dirty (8 P3, 5 masks), fixed as patch29a-f; chain49 running
 
 - Round 29's report (W/mfl-audit-r29.txt, extracted verbatim from the agent's handback; Opus 5.5 both ends): 0/0/0/8
