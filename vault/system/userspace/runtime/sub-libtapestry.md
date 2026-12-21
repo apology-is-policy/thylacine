@@ -90,8 +90,9 @@ tests `a_device_gone_completion_ends_every_stream_as_gone_after_its_backlog`,
 `the_re_attach_backs_off_to_its_cap`; eight mutants, each red on its test.
 The wrappers, `ask_gone`, `connect_within` and `fullscreen_within` are guest
 code with no host test; the runtime witnesses are `ls-gpu-sever` (the console
-and an SDL program re-attach) and `ls-halcyon-session-restart` (a session,
-once and then across two deaths in a row).
+and an SDL program re-attach), `ls-halcyon-session-restart` (a session,
+once and then across two deaths in a row) and `ls-halcyon-session-rebuild` (a
+session whose tiles' pixels do not fit one budget at once).
 
 ## A refused event read is asked again (December 15)
 
@@ -149,9 +150,26 @@ semantic surface while retiring hidden pixels. Fresh pixel generations bind
 weave/present fids; full unheld repaint precedes publication. Client mapping,
 Tapestry generation, backend import and scanout each retain their own lifetime
 obligation. There is no quota increase or forced reclaim. Legacy clients keep
-their prior lifecycle. The library exposes open_storage_claim_on, handle_storage,
+their prior lifecycle. The library exposes open_storage_claim_on, open_storage_on
+(the same where the compositor puts any new window), handle_storage,
 is_drawable and is_ready; the renderer must quiesce pixel borrows before handling
 storage, and withhold blind input until a successful repaint.
+
+`poll_event` answers a waiting Suspend offer ahead of the slot's other events
+(`ring::take_suspend`), and `poll_suspend` answers nothing else. `Surface.dormant`
+says that the compositor holds no pixels, so a size that arrives meanwhile is
+acknowledged and maps nothing. A resident surface can lack a mapping too: when a
+new generation does not fit beside the old, `reweave_once` closes the old one
+(`unmap`) and maps once more, and if that fails the surface stands with no
+pixels until its next CONFIGURE, of the same size included, or its next reveal.
+Host test
+`a_suspend_offer_is_taken_ahead_of_a_size_offer_and_nothing_else_moves`, two
+mutants, each red.
+
+`EventRing::gone` says whether the ring has been told of the compositor's death.
+It reaps first and makes no round trip. A client asks it before it paints after a
+wait of its own, because the kernel takes the mappings back 2 s after the death
+(`WEFT_REAP_GRACE_NS`) and `pixels` would then fault.
 
 [[spec-tapestry-storage]]:287states/7namedmutants; existing present model6clean/
 10namedmutants.122Tapestry+23library tests;11actual-source mutations. Native

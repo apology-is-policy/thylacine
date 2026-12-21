@@ -14,15 +14,16 @@
 #
 # Needs, in one boot:
 #   before:  both tiles' terminals bound; the bar reports a failing command (`false`); the
-#            pane's /dev/tapestry/ctl reads.
-#   restart: the keeper's restart, the session's re-attach with its two tiles and none lost,
-#            both terminals bound again, and the mount, in any order.
+#            pane's /dev/tapestry/ctl reads; the display goes to 125 % by Super+=.
+#   restart: the keeper's restart, the session's re-attach with its two tiles in their
+#            panes, both terminals bound again, the mount, and the 125 % said again, in any
+#            order.
 #   after:   the same terminal still runs commands (`stat`) and `halcyon layout save` works
 #            in it, while its /dev/tapestry/ctl fails, because its mount names the compositor
 #            that died. A terminal opened now reads the same file: one variable away.
 #   twice:   the compositor dies again, and the next one as soon as its layout shows a
 #            split, which a rebuild makes first. The session comes back whole on the one
-#            after: three tiles, none lost, and the terminal that did it runs commands.
+#            after: three tiles, each with a pane, and the terminal that did it runs commands.
 #   end:     every tile closes, the session logs out with code 0, and the login prompt
 #            returns on a console that re-attached behind the session.
 #
@@ -118,6 +119,15 @@ type "cat /dev/tapestry/ctl\n"
 bar_ended Ok "the pane's /dev/tapestry/ctl did not read before the restart"
 lc_step "the bar reports a failure, and the pane's /dev/tapestry/ctl reads"
 
+# A scale chosen now is this compositor's own; the next one starts from the session's word.
+key "meta_l+equal"
+lc_within 30 {
+    -ex "halcyond: scale 100 -> 125 " {}
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at Super+=" }
+    timeout { lc_fail "Super+= did not take the display to 125 %" }
+    eof { lc_fail "EOF at Super+=" }
+}
+
 type "echo 'create 61 53' > /dev/tapestry/surface/new\n"
 lc_within 30 {
     -re {test-gpu-sever: the transport to the broker is lost and the gpu client latched|test-gpu-sever: the transport is lost but the gpu client did NOT latch|halcyond: compositor gone|EXTINCTION:} {
@@ -136,20 +146,21 @@ lc_within 30 {
 # Told by four processes, so one alternation is asked until each line has been seen. The
 # binding count is the seat lane's, and the re-attach makes a new lane, so it counts from
 # nothing again. The bar's line is the session's first paint on the new compositor.
-set want {gone restart session asked bound mounted console bar}
+set want {gone restart scale session asked bound mounted console bar}
 set shown ""
 set seen {}
 while {[llength $seen] < [llength $want]} {
     lc_within 60 {
-        -re {halcyond: compositor gone; session re-attaching|warden: compositor -> restart 1/3 after [0-9]+ms|warden: compositor (-> restart [2-9]|gave up)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ lost\)|halcyond: the compositor did not come back|halcyond: [0-9]+ terminals asked to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: seat lane not rejoined[^\r\n]*[\r\n]|halcyond: /dev/tapestry (mounted again|not mounted again[^\r\n]*[\r\n])|aurora: console re-attached [0-9]+x[0-9]+ cells|halcyond: status bar [^\r\n]*running false panes [0-9]+|halcyond: session logout|EXTINCTION:} {
+        -re {halcyond: compositor gone; session re-attaching|warden: compositor -> restart 1/3 after [0-9]+ms|warden: compositor (-> restart [2-9]|gave up)[^\r\n]*[\r\n]|halcyond: scale [0-9a-z]+ requested \(as before the compositor restart\)|halcyond: (workspace [0-9]+ not rebuilt|workspace [0-9]+ rebuild stopped|tile [0-9]+ waits for a pane|[^\r\n]*placed anew|terminal [0-9]+ did not bind afresh)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ waiting for a pane\)|halcyond: the compositor did not come back|halcyond: [0-9]+ terminals to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: seat lane not rejoined[^\r\n]*[\r\n]|halcyond: /dev/tapestry (mounted again|not mounted again[^\r\n]*[\r\n])|aurora: console re-attached [0-9]+x[0-9]+ cells|halcyond: status bar [^\r\n]*running false panes [0-9]+|halcyond: session logout|EXTINCTION:} {
             set m [string trim $expect_out(0,string)]
             set k ""
             switch -glob -- $m {
                 "*EXTINCTION:*"                 { lc_extinction_fail "kernel extinction during the compositor's restart" }
                 "*compositor gone*"             { set k gone }
                 "*restart 1/3*"                 { set k restart }
-                "*re-attached (2 tile(s), 0 l*" { set k session }
-                "*: 2 terminals asked*"         { set k asked }
+                "*scale 125 requested*"         { set k scale }
+                "*re-attached (2 tile(s), 0 w*" { set k session }
+                "*: 2 terminals to bind*"       { set k asked }
                 "*bindings=2"                   { if {"asked" in $seen} { set k bound } }
                 "*bindings=*"                   { }
                 "*tapestry mounted again"       { set k mounted }
@@ -229,7 +240,7 @@ set back 0
 set seen {}
 while {$severs < 2 || $restarts < 2 || [llength $seen] < [llength $want]} {
     lc_within 60 {
-        -re {test-gpu-sever: the transport [^\r\n]*[\r\n]|halcyond: compositor gone; session re-attaching|warden: compositor (-> restart [0-9]+/[0-9]+|gave up)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ lost\)|halcyond: the compositor did not come back|halcyond: [0-9]+ terminals asked to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: /dev/tapestry mounted again|halcyond: tile [0-9]+ has no pane[^\r\n]*[\r\n]|aurora: console re-attached [0-9]+x[0-9]+ cells|halcyond: status bar [^\r\n]*running false panes [0-9]+|halcyond: session logout|EXTINCTION:} {
+        -re {test-gpu-sever: the transport [^\r\n]*[\r\n]|halcyond: compositor gone; session re-attaching|warden: compositor (-> restart [0-9]+/[0-9]+|gave up)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ waiting for a pane\)|halcyond: the compositor did not come back|halcyond: [0-9]+ terminals to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: /dev/tapestry mounted again|halcyond: tile [0-9]+ waits for a pane[^\r\n]*[\r\n]|aurora: console re-attached [0-9]+x[0-9]+ cells|halcyond: status bar [^\r\n]*running false panes [0-9]+|halcyond: session logout|EXTINCTION:} {
             set m [string trim $expect_out(0,string)]
             set k ""
             switch -glob -- $m {
@@ -237,8 +248,8 @@ while {$severs < 2 || $restarts < 2 || [llength $seen] < [llength $want]} {
                 "*and the gpu client latched*"  { incr severs; set seen {} }
                 "*compositor gone*"             { set seen [lsearch -all -inline -exact $seen console] }
                 "*compositor -> restart *"      { incr restarts; set seen {} }
-                "*re-attached (3 tile(s), 0 l*" { set k session; if {$severs < 2} { incr back } }
-                "*: 3 terminals asked*"         { set k asked }
+                "*re-attached (3 tile(s), 0 w*" { set k session; if {$severs < 2} { incr back } }
+                "*: 3 terminals to bind*"       { set k asked }
                 "*bindings=3"                   { if {"asked" in $seen} { set k bound } }
                 "*bindings=*"                   { }
                 "*tapestry mounted again"       { set k mounted }
@@ -264,7 +275,7 @@ if {$shown eq "Ok"} {
 }
 type "stat /srv/tapestry\n"
 bar_ended Ok "the terminal that outlived two deaths runs no command, or /srv/tapestry is not posted again"
-lc_step "two deaths in a row, the second [expr {$back ? "after the session had re-attached" : "before the session's rebuild was done"}]: three tiles came back, none lost"
+lc_step "two deaths in a row, the second [expr {$back ? "after the session had re-attached" : "before the session's rebuild was done"}]: three tiles came back, each in a pane"
 
 set out ""
 for {set press 1} {$press <= 6 && $out eq ""} {incr press} {

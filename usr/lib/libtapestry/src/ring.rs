@@ -11,8 +11,8 @@
 use alloc::vec::Vec;
 
 use crate::{
-    Event, PopFirst, TapError, EV_CAP, EV_REGION, MAX_RING_SURFACES, SLOT_QUEUE_CAP, TEVENT_LEN,
-    TEV_LAYOUT, UD_ASK, UD_EVENT,
+    Event, PopFirst, TapError, EV_CAP, EV_REGION, MAX_RING_SURFACES, SLOT_QUEUE_CAP,
+    STORAGE_SUSPEND, TEVENT_LEN, TEV_LAYOUT, TEV_STORAGE, UD_ASK, UD_EVENT,
 };
 
 pub(crate) struct Slot {
@@ -340,6 +340,18 @@ pub(crate) fn take_event(
     Ok(ev)
 }
 
+/// The first queued offer to give `slot`'s pixels back, ahead of the events
+/// before it, whose order stands. The compositor judges an offer by its token,
+/// so one answered early says nothing new.
+pub(crate) fn take_suspend(slots: &mut [Slot], slot: u16) -> Option<Event> {
+    let s = slots.get_mut(slot as usize)?;
+    let i = s
+        .pending
+        .iter()
+        .position(|e| e.kind == TEV_STORAGE && e.code == STORAGE_SUSPEND)?;
+    Some(s.pending.remove(i))
+}
+
 /// Whether some live slot holds an event routed after its owner drained it
 /// (one surface's poll reaps the whole ring, so a later pump can file an
 /// event for a surface the pass already serviced, and the ring fd no longer
@@ -564,6 +576,36 @@ mod tests {
         assert!(!s[i].closed);
         take_event(&mut s, i as u16, false).unwrap().unwrap();
         assert!(arm_wanted(&s[i]));
+    }
+
+    #[test]
+    fn a_suspend_offer_is_taken_ahead_of_a_size_offer_and_nothing_else_moves() {
+        // A tile whose workspace was left has both queued, the size first: in
+        // that order it would map pixels at a size nobody sees, only to give
+        // them back.
+        let mut s = new_slots();
+        let i = join(&mut s, 10).unwrap();
+        let ev = |kind, code| Event { kind, code, value: 0, rune: 0, mods: 0, flags: 0, tick: 0 };
+        let of = |s: &[Slot]| s[i as usize].pending.iter().map(|e| (e.kind, e.code)).collect::<Vec<_>>();
+        s[i as usize].pending = vec![
+            ev(crate::TEV_CONFIGURE, 7),
+            ev(TEV_STORAGE, crate::STORAGE_RESUME),
+            ev(crate::TEV_KEY, 1),
+            ev(TEV_STORAGE, STORAGE_SUSPEND),
+            ev(crate::TEV_KEY, 2),
+        ];
+        let got = take_suspend(&mut s, i).unwrap();
+        assert_eq!((got.kind, got.code), (TEV_STORAGE, STORAGE_SUSPEND));
+        let rest = vec![
+            (crate::TEV_CONFIGURE, 7),
+            (TEV_STORAGE, crate::STORAGE_RESUME),
+            (crate::TEV_KEY, 1),
+            (crate::TEV_KEY, 2),
+        ];
+        assert_eq!(of(&s), rest, "the rest keep their order");
+        assert!(take_suspend(&mut s, i).is_none(), "a resume offer waits its turn");
+        assert_eq!(of(&s), rest);
+        assert!(take_suspend(&mut s, MAX_RING_SURFACES as u16).is_none());
     }
 
     #[test]

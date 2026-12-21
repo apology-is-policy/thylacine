@@ -65,12 +65,52 @@ pub fn tile_of(tag: &str) -> Option<u32> {
     tag.parse().ok()
 }
 
+/// The keys of tiles that no pane took at a rebuild and that wait for one. The
+/// compositor numbers its panes up from 1 and never reaches them.
+const WAITING: u32 = 1 << 31;
+
+/// The key of the `k`th tile waiting for a pane.
+pub fn waiting_key(k: usize) -> u32 {
+    WAITING | k as u32
+}
+
+/// Whether a tile's key says it waits for a pane.
+pub fn is_waiting(key: u32) -> bool {
+    key & WAITING != 0
+}
+
+/// Where to place a tile the workspace on screen has no room for: a workspace
+/// not in use, else any other one.
+pub fn spill_order(shown: u8, live: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    let all = 1..=layout::MAX_WORKSPACES as u8;
+    all.clone()
+        .filter(|n| !live.contains(n))
+        .chain(all.filter(|n| live.contains(n)))
+        .filter(move |n| *n != shown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
     use libhalcyon::skeleton;
+
+    #[test]
+    fn a_tile_without_room_goes_to_a_free_workspace_first_and_never_to_the_one_shown() {
+        let to: Vec<u8> = spill_order(2, &[1, 2, 4]).collect();
+        assert_eq!(to, [3, 5, 6, 7, 8, 9, 1, 4]);
+        let all: Vec<u8> = (1..=9).collect();
+        let to: Vec<u8> = spill_order(9, &all).collect();
+        assert_eq!(to, [1, 2, 3, 4, 5, 6, 7, 8], "none free: the others, as they are");
+    }
+
+    #[test]
+    fn a_waiting_tiles_key_is_no_panes() {
+        assert!(is_waiting(waiting_key(0)) && is_waiting(waiting_key(31)));
+        assert_ne!(waiting_key(0), waiting_key(1));
+        assert!(!is_waiting(1) && !is_waiting(i32::MAX as u32));
+    }
 
     /// The console's leaf (1) backgrounded beside two tiles; 6 is focused.
     const WS1: &str = "epoch 4 focused 6 workspaces 1,3 active 1\n\

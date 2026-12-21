@@ -1147,6 +1147,31 @@ impl PanePlaceServer {
         }
         self.owner.wake().is_ok()
     }
+    /// A tile that waited for a pane has one now: its route alone moves to it.
+    pub fn rehome(&mut self, old: u32, new: u32) -> bool {
+        let Ok(shared) = self.owner.state() else {
+            return false;
+        };
+        {
+            let mut m = shared.mail.lock();
+            let Some(to) = m.routes.rehomed(old, new) else {
+                return false;
+            };
+            m.routes = to;
+            m.hosts.retain(&to);
+            for slot in &mut m.completed {
+                if slot.as_ref().is_some_and(|i| i.leaf == old) {
+                    *slot = None;
+                }
+            }
+            let Some(n) = m.revision.checked_add(1) else {
+                m.failed = true;
+                return false;
+            };
+            m.revision = n;
+        }
+        self.owner.wake().is_ok()
+    }
     pub fn set_budget(&mut self, per_image: u64, residual: u64) {
         let Ok(shared) = self.owner.state() else {
             return;
@@ -1162,8 +1187,10 @@ impl PanePlaceServer {
             let _ = self.owner.wake();
         }
     }
-    /// The session's ring said the compositor is gone (vote M100): the lane
-    /// set up on it owes nothing now, and a setup not yet taken is void.
+    /// The session's ring said its connection ended (vote M100): the lane set
+    /// up beside it ends, and a setup not yet taken is void. The coordinator
+    /// drops a member with no lane when its connection goes, so that one owes
+    /// nothing whether or not the compositor lives.
     pub fn compositor_gone(&mut self) {
         if let Ok(shared) = self.owner.state() {
             shared.epoch.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
@@ -1342,7 +1369,7 @@ fn serve_owner(
         test_seat_start_hold("before-join", Some(control));
     }
     let mut seat = match setup {
-        Some(s) => Some(crate::session_seat::Link::new(s, shared.principal)?),
+        Some(s) => Some(crate::session_seat::Link::new(s, shared.principal).map_err(|_| Error::Io)?),
         None => None,
     };
     const BRING_UP_NS: u64 = 4_000_000_000;
@@ -1434,6 +1461,8 @@ fn serve_owner(
     #[cfg(feature = "test-mode")]
     let mut owner_tally = halcyond::latency::OwnerTally::new();
     let mut relink = halcyond::relink::Relink::new();
+    // An ended lane until its verdict; never beside a live one.
+    let mut remains: Option<crate::session_seat::Remains> = None;
     if seat.is_some() {
         relink.installed(0);
     }
@@ -1447,19 +1476,22 @@ fn serve_owner(
                 return Ok(());
             }
         }
-        // Vote M100: a lane outlives no compositor. One the session has seen
-        // die is abandoned and owes nothing; a lane that failed on its own
-        // owes until the verdict, and without one process death answers.
+        // Vote M100: a lane outlives no compositor. It ends when the session
+        // sees its own connection end or when it fails, and owes until both
+        // its connections have said that the compositor closed them; without
+        // that, process death answers.
         let epoch = shared.epoch.load(core::sync::atomic::Ordering::Acquire);
         if relink.outlived(epoch) {
             if let Some(s) = seat.take() {
                 let routes = shared.mail.lock().routes;
-                s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?;
+                remains = Some(s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?);
             }
-            shared.may_owe.store(false, core::sync::atomic::Ordering::Release);
+            relink.ended(libthyla_rs::time::monotonic_ns());
         }
-        match relink.verdict(epoch, libthyla_rs::time::monotonic_ns()) {
+        let closed = remains.as_mut().map(|r| r.listen()).unwrap_or_default();
+        match relink.verdict(epoch, closed, libthyla_rs::time::monotonic_ns()) {
             halcyond::relink::Verdict::Released => {
+                remains = None;
                 shared.may_owe.store(false, core::sync::atomic::Ordering::Release);
             }
             halcyond::relink::Verdict::Exit => return Err(Error::Io),
@@ -1475,12 +1507,13 @@ fn serve_owner(
                             shared.may_owe.store(link.may_owe(), core::sync::atomic::Ordering::Release);
                             seat = Some(link);
                         }
-                        // Reserved on its coordinator, so a lane that cannot
-                        // join owes it, as one that failed: the verdict says
-                        // whether that coordinator died too.
-                        Err(_) => {
+                        // Its coordinator may have served its Join, so it owes
+                        // as a lane that failed does, until the verdict.
+                        Err(rest) => {
                             shared.may_owe.store(true, core::sync::atomic::Ordering::Release);
-                            relink.failed(libthyla_rs::time::monotonic_ns());
+                            remains = Some(rest);
+                            relink.ended(libthyla_rs::time::monotonic_ns());
+                            continue;
                         }
                     }
                 } else if e == epoch {
@@ -1496,12 +1529,10 @@ fn serve_owner(
             let pumped = s.pump_with(&mut Applications { conns: &mut conns, pool: &mut pool, routes });
             shared.may_owe.store(s.may_owe(), core::sync::atomic::Ordering::Release);
             if pumped.is_err() {
-                // Both channels close now, so nothing more crosses the lane
-                // whatever the verdict.
                 if let Some(s) = seat.take() {
-                    s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?;
+                    remains = Some(s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?);
                 }
-                relink.failed(libthyla_rs::time::monotonic_ns());
+                relink.ended(libthyla_rs::time::monotonic_ns());
                 continue;
             }
             #[cfg(feature="test-mode")]
@@ -1598,6 +1629,11 @@ fn serve_owner(
             n += 1;
             i
         });
+        // An ended lane's channels, in the live lane's two places.
+        for fd in remains.iter().flat_map(|r| r.fds()).flatten() {
+            poll[n] = TPollFd { fd, events: T_POLLIN, revents: 0 };
+            n += 1;
+        }
         // A full service must still accept-and-close excess endpoints. Omitting
         // the listener would strand their kernel 9P attach until a live peer
         // disconnects. One accept per pass keeps rejection work bounded.
@@ -1625,6 +1661,7 @@ fn serve_owner(
             }
         }
         let timeout = if seat.as_ref().is_some_and(|s| s.runnable())
+            || remains.as_ref().is_some_and(|r| r.runnable())
             || (!stopping && conns.iter().any(|c| c.runnable()))
         {
             0

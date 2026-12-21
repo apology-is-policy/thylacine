@@ -96,6 +96,20 @@ impl Routes {
         }
         Some(out)
     }
+    /// The route of one tile that found its pane after the others: `old` is
+    /// the key it waited under. Its token stays, under a new incarnation, and
+    /// no other route changes. None if `new` has a route already or the
+    /// incarnations run out.
+    pub fn rehomed(&self, old: u32, new: u32) -> Option<Self> {
+        let mut out = *self;
+        if let Some(r) = self.leaf(old) {
+            out.remove_leaf(old);
+            if !out.insert(r.token, new) {
+                return None;
+            }
+        }
+        Some(out)
+    }
     /// Retire old owners before acting on the replacement desired snapshot.
     pub fn retired_since(&self, old: &Self, mut retire: impl FnMut(Route)) {
         for &r in old.slots.iter().flatten() {
@@ -253,6 +267,18 @@ mod tests {
         r.retired_since(&old, |r| retired.push(r));
         assert_eq!(retired, [pin]);
         r.retired_since(&r, |_| panic!("unchanged route retired"));
+    }
+    #[test]
+    fn a_tile_that_found_its_pane_late_takes_its_route_along_and_no_other() {
+        let mut r = Routes::empty();
+        assert!(r.insert(10, 7) && r.insert(11, 1 << 31));
+        let (kept, waited) = (*r.get(&10).unwrap(), *r.get(&11).unwrap());
+        let to = r.rehomed(1 << 31, 9).unwrap();
+        assert!(to.current(kept), "another tile's route is untouched");
+        assert!(!to.current(waited), "nothing pinned to the wait resolves");
+        assert_eq!(to.get(&11).unwrap().leaf, 9);
+        assert!(r.rehomed(1 << 31, 7).is_none(), "a pane has one route");
+        assert!(r.rehomed(5, 9).unwrap().current(waited), "a tile with no route moves none");
     }
     #[test]
     fn full_table_and_exhaustion_still_allow_removal() {

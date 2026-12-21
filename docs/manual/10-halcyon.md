@@ -148,9 +148,12 @@ because of a fault, the system starts it again and the session continues. The
 screen shows a plain field for a moment, and then the tiles return to their
 places with their programs still running, their history kept, and the output
 produced in the meantime added to it. No action is needed. The tiles of the
-other workspaces return as they were when their workspace was last shown. A
-tile for which no pane can be made is ended together with its program, and the
-bottom rail then reports `TILES LOST IN THE COMPOSITOR RESTART`.
+other workspaces return as they were when their workspace was last shown.
+
+A tile that cannot return to its place is put where there is room, which can be
+another workspace. If no workspace has room, its program keeps running without a
+tile, and the bottom rail reports `TILES WAITING FOR ROOM`. Close a tile, and
+the waiting one takes its place within a second.
 
 A graphical program such as `gallery` or DOSBox-X opens its window again on the
 new server, which may put it in a different pane. A program that draws through

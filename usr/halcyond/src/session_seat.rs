@@ -2,7 +2,7 @@
 //! No Surface/EventRing or normal presentation wait is borrowed here. Public
 //! clipboard dispatch shares this owner with the native protocol adapter.
 //! All retirement callbacks finish before acknowledgement of a trusted episode.
-use halcyond::{hostbindings::{Bindings, Desired}, interaction::Interaction, paneroute::Routes};
+use halcyond::{hostbindings::{Bindings, Desired}, interaction::Interaction, paneroute::Routes, relink::Closed};
 use libhalcyon::seat_control::{Op, Participant, Snapshot};
 use libthyla_rs::{
     err::{Error, Result},
@@ -44,6 +44,8 @@ pub struct Link {
     routes: Routes,
     seat: Participant,
     next: u64,
+    /// What the lane's connections have said of their server ends.
+    closed: Closed,
     #[cfg(feature="test-mode")]
     first_join_lost: bool,
 }
@@ -52,29 +54,129 @@ pub const FIXED_BYTES: usize = core::mem::size_of::<Link>();
 fn now_ms() -> u64 {
     libthyla_rs::time::monotonic_ns() / 1_000_000
 }
+/// The kernel's device-gone (`T_E_NODEV`): the server end of the connection a
+/// request was on has closed (I-29, vote M107).
+const DEVICE_GONE: i32 = -19;
+
+/// What an ended lane keeps until its verdict (`halcyond::relink`): the
+/// reservation, and the channels it listens on for the end of their
+/// connections. What else they say is dropped.
+pub struct Remains {
+    channel: Option<Channel>,
+    admission: Option<tapestry::ordered::Channel>,
+    _reservation: File,
+    state: Snapshot,
+    next: u64,
+    closed: Closed,
+}
+impl Remains {
+    /// Take in what the channels said since the last call. A channel that can
+    /// say no more is let go.
+    pub fn listen(&mut self) -> Closed {
+        if self.channel.as_mut().is_some_and(|c| !hear_control(c, &mut self.state, &mut self.next, &mut self.closed)) {
+            self.channel = None;
+        }
+        if let Some(a) = self.admission.as_mut() {
+            match a.pump() {
+                Ok(()) => { let _ = a.take(); }
+                Err(e) => {
+                    self.closed.session |= e == tapestry::admission::Error::Transport(DEVICE_GONE);
+                    self.admission = None;
+                }
+            }
+        }
+        self.closed
+    }
+    /// The next `listen` has work no descriptor will announce.
+    pub fn runnable(&self) -> bool {
+        self.admission.as_ref().is_some_and(|a| a.runnable())
+    }
+    pub fn fds(&self) -> [Option<i32>; 2] {
+        [self.channel.as_ref().map(|c| c.poll_fd()), self.admission.as_ref().map(|a| a.poll_fd())]
+    }
+}
+/// One pass over an ended lane's control channel. It keeps a State request
+/// outstanding, which a living coordinator holds until the seat moves and a
+/// dead one's connection ends. False when the channel can say no more.
+fn hear_control(channel: &mut Channel, state: &mut Snapshot, next: &mut u64, closed: &mut Closed) -> bool {
+    if channel.pump().is_err() {
+        return false;
+    }
+    match channel.take().map(|done| done.result) {
+        None => {}
+        Some(Ok(reply)) => *state = reply.state,
+        Some(Err(e)) => {
+            closed.control |= e == tapestry::seat::Error::Transport(DEVICE_GONE);
+            return false;
+        }
+    }
+    let q = libhalcyon::seat_control::Request {
+        op: Op::State,
+        request: *next,
+        registration: state.registration,
+        generation: 0,
+        revision: state.revision,
+    };
+    match channel.start(q) {
+        Ok(()) => {
+            *next = next.saturating_add(1);
+            channel.pump().is_ok()
+        }
+        Err(tapestry::seat::Error::Busy) => true,
+        Err(_) => false,
+    }
+}
 impl Link {
-    pub fn new(setup: Setup, principal: u32) -> Result<Self> {
-        let interaction = Interaction::new(setup.snapshot.registration, principal)
-            .map_err(|_| Error::InvalidArgument)?;
+    /// A lane that cannot be set up is one that ended: what it opened is
+    /// handed back to listen on. The coordinator ties a member to a control
+    /// lane at its Join, so one whose channel never opened owes nothing past
+    /// the session's connection.
+    pub fn new(setup: Setup, principal: u32) -> core::result::Result<Self, Remains> {
+        let Setup { reservation, admission, snapshot } = setup;
+        let mut remains = Remains {
+            channel: None,
+            admission: None,
+            _reservation: reservation,
+            state: snapshot,
+            next: 1,
+            closed: Closed { control: true, session: false },
+        };
+        let Ok(interaction) = Interaction::new(snapshot.registration, principal) else {
+            return Err(remains);
+        };
+        let Ok(channel) = Channel::open() else {
+            return Err(remains);
+        };
+        remains.closed.control = false;
+        let Ok(admission) = tapestry::ordered::Channel::from_file(admission) else {
+            remains.channel = Some(channel);
+            return Err(remains);
+        };
         let mut link = Self {
-            channel: Channel::open().map_err(|_| Error::Io)?,
-            admission: Some(tapestry::ordered::Channel::from_file(setup.admission)
-                .map_err(|_| Error::Io)?),
+            channel,
+            admission: Some(admission),
             hosts: Desired::empty(),
             #[cfg(feature="test-mode")]
             bound_count: 0,
             bindings: Bindings::new(),
-            _reservation: setup.reservation,
+            _reservation: remains._reservation,
             interaction,
             queued: None,
             routes: Routes::empty(),
-            seat: Participant::new(setup.snapshot, now_ms()),
+            seat: Participant::new(snapshot, now_ms()),
             next: 1,
+            closed: Closed::default(),
             #[cfg(feature="test-mode")]
             first_join_lost: false,
         };
-        link.send(Op::Join)?;
-        Ok(link)
+        match link.send(Op::Join) {
+            Ok(()) => Ok(link),
+            Err(_) => Err(link.into_remains()),
+        }
+    }
+    fn into_remains(self) -> Remains {
+        let Self { channel, admission, _reservation, seat, next, closed, .. } = self;
+        Remains { channel: Some(channel), admission, _reservation, state: seat.state(), next, closed }
     }
     fn send(&mut self, op: Op) -> Result<()> {
         let request = self.next;
@@ -114,12 +216,12 @@ impl Link {
         self.seat.stop();
         let _ = self.interaction.seat(None);
     }
-    /// The lane goes (vote M100): every application connection retires
-    /// first, so each clipboard or interaction request in flight ends with
-    /// its connection; dropping the link then closes both channels and the
-    /// reservation.
-    pub fn abandon(mut self, apps: &mut impl Applications) -> Result<()> {
-        apps.retire(&mut self.interaction)
+    /// The lane ends (vote M100): every application connection retires first,
+    /// so each clipboard or interaction request in flight ends with its
+    /// connection. Nothing more is asked over the channels that remain.
+    pub fn abandon(mut self, apps: &mut impl Applications) -> Result<Remains> {
+        apps.retire(&mut self.interaction)?;
+        Ok(self.into_remains())
     }
     /// Called before draining admission records. Coalescing may hide a removal,
     /// but never its new route incarnation. No app output exists yet; the app
@@ -154,7 +256,10 @@ impl Link {
         if let Some(done) = self.interaction.age(now, self.seat.parked(now)) { apps.complete(done); }
         retire_overdue(&mut self.interaction, &mut self.admission, now)?;
         let admission = self.admission.as_mut().ok_or(Error::Io)?;
-        admission.pump().map_err(|_| Error::Io)?;
+        if let Err(e) = admission.pump() {
+            self.closed.session |= e == tapestry::admission::Error::Transport(DEVICE_GONE);
+            return Err(Error::Io);
+        }
         if let Some(record) = admission.take() {
             use libhalcyon::interaction_events::Body;
             match record.body {
@@ -223,7 +328,10 @@ impl Link {
         let reply = match done.result {
             Ok(r) => Some(r.state),
             Err(tapestry::seat::Error::Transport(-1)) => None,
-            Err(_) => return Err(Error::Io),
+            Err(e) => {
+                self.closed.control |= e == tapestry::seat::Error::Transport(DEVICE_GONE);
+                return Err(Error::Io);
+            }
         };
         #[cfg(feature="test-mode")]
         let rejoining = self.seat.joined() && done.request.op == Op::Join && reply.is_some();

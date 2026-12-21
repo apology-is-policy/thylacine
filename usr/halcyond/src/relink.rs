@@ -1,20 +1,30 @@
 //! The seat lane across a compositor restart (COMPOSITOR-SUPERVISION section
-//! 10, vote M100). A lane belongs to the compositor connection it was set up
-//! on, named by an epoch the session moves each time its ring says the
-//! compositor is gone. A lane of an older epoch is abandoned and owes nothing:
-//! the coordinator it owed a cancellation to died with that compositor. A lane
-//! that fails on its own is abandoned at once too, but its debt stands until
-//! the session's verdict: the epoch moving within the grace says the
-//! coordinator died; otherwise only process death answers for it, as before.
+//! 10, vote M100). A lane has two connections to one compositor process: its
+//! control lane, and the session's own, which carries its reservation and its
+//! admission channel. The coordinator in that process holds the member's debt
+//! until the member's process dies, so a lane that ends owes it, unless the
+//! coordinator died too. The kernel says which: it ends the reads on a
+//! connection whose server end closed with device-gone (I-29, vote M107), and
+//! a compositor that dies closes both at once. One that drops a single
+//! connection lives on, and only process death answers it.
 
-/// How long a failed lane waits for the session's verdict.
+/// How long an ended lane's connections have to say the compositor closed them.
 pub const VERDICT_GRACE_NS: u64 = 2_000_000_000;
+
+/// The connections of an ended lane that said device-gone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Closed {
+    /// The control lane.
+    pub control: bool,
+    /// The session's connection, by the lane's channel on it.
+    pub session: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// No failed lane awaits a verdict.
+    /// No ended lane awaits a verdict.
     None,
-    /// The failed lane's compositor died: it owes nothing.
+    /// The ended lane's compositor died: it owes nothing.
     Released,
     /// Within the grace.
     Waiting,
@@ -24,9 +34,9 @@ pub enum Verdict {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Relink {
-    /// The live lane's epoch.
+    /// The live lane's epoch: the session's count of compositors it saw die.
     link: Option<u64>,
-    /// A failed lane's epoch and the end of its grace.
+    /// An ended lane's epoch and the end of its grace.
     lost: Option<(u64, u64)>,
 }
 
@@ -40,30 +50,26 @@ impl Relink {
         self.link = Some(epoch);
     }
 
-    /// True when the live lane belongs to a compositor the session has since
-    /// seen die: the caller abandons it, and it owes nothing.
-    pub fn outlived(&mut self, epoch: u64) -> bool {
-        match self.link {
-            Some(e) if e != epoch => {
-                self.link = None;
-                true
-            }
-            _ => false,
-        }
+    /// True when the session has since seen the live lane's connection end:
+    /// the caller ends the lane, which owes until its verdict.
+    pub fn outlived(&self, epoch: u64) -> bool {
+        self.link.is_some_and(|e| e != epoch)
     }
 
-    /// The live lane failed at `now_ns`; the caller abandons it at once.
-    pub fn failed(&mut self, now_ns: u64) {
+    /// The live lane ended at `now_ns`.
+    pub fn ended(&mut self, now_ns: u64) {
         if let Some(e) = self.link.take() {
             self.lost = Some((e, now_ns.saturating_add(VERDICT_GRACE_NS)));
         }
     }
 
-    /// The verdict on a failed lane, given the session's epoch now.
-    pub fn verdict(&mut self, epoch: u64, now_ns: u64) -> Verdict {
+    /// The verdict on an ended lane, given what its connections said and the
+    /// session's epoch now, which moves when the session's own ring says its
+    /// connection ended.
+    pub fn verdict(&mut self, epoch: u64, closed: Closed, now_ns: u64) -> Verdict {
         match self.lost {
             None => Verdict::None,
-            Some((e, _)) if e != epoch => {
+            Some((e, _)) if closed.control && (closed.session || e != epoch) => {
                 self.lost = None;
                 Verdict::Released
             }
@@ -90,39 +96,52 @@ mod tests {
     use super::*;
 
     const G: u64 = VERDICT_GRACE_NS;
+    const NEITHER: Closed = Closed { control: false, session: false };
+    const CONTROL: Closed = Closed { control: true, session: false };
+    const SESSION: Closed = Closed { control: false, session: true };
+    const BOTH: Closed = Closed { control: true, session: true };
 
     #[test]
-    fn a_lane_of_a_dead_compositor_is_abandoned_and_owes_nothing() {
-        let mut r = Relink::new();
-        r.installed(0);
-        assert!(!r.outlived(0));
-        assert!(r.outlived(1));
-        assert!(!r.outlived(1));
-        assert_eq!(r.verdict(1, 0), Verdict::None);
-        assert!(r.may_install(1, 1));
-    }
-
-    #[test]
-    fn a_failed_lane_is_released_when_the_epoch_moves_within_the_grace() {
+    fn a_lane_that_heard_both_ends_close_owes_nothing_whatever_the_session_knows() {
+        // The session's thread may be busy for longer than the grace: the
+        // lane's own two connections are enough.
         let mut r = Relink::new();
         r.installed(3);
-        r.failed(100);
+        r.ended(100);
         assert_eq!(r.deadline(), Some(100 + G));
-        assert_eq!(r.verdict(3, 100), Verdict::Waiting);
-        assert_eq!(r.verdict(3, 100 + G - 1), Verdict::Waiting);
-        assert_eq!(r.verdict(4, 100 + G - 1), Verdict::Released);
-        assert_eq!(r.verdict(4, 100 + G), Verdict::None);
+        assert_eq!(r.verdict(3, NEITHER, 100), Verdict::Waiting);
+        assert_eq!(r.verdict(3, CONTROL, 100), Verdict::Waiting);
+        assert_eq!(r.verdict(3, BOTH, 100 + 5 * G), Verdict::Released);
+        assert_eq!(r.verdict(3, NEITHER, 100 + 5 * G), Verdict::None);
         assert_eq!(r.deadline(), None);
     }
 
     #[test]
-    fn a_failed_lane_with_no_verdict_must_exit_at_the_grace() {
+    fn the_sessions_own_ring_answers_for_the_sessions_connection() {
         let mut r = Relink::new();
         r.installed(0);
-        r.failed(7);
-        assert_eq!(r.verdict(0, 7 + G - 1), Verdict::Waiting);
-        assert_eq!(r.verdict(0, 7 + G), Verdict::Exit);
-        assert_eq!(r.verdict(0, 7 + 2 * G), Verdict::Exit);
+        assert!(!r.outlived(0));
+        assert!(r.outlived(1));
+        r.ended(0);
+        assert!(!r.outlived(1), "ended already");
+        assert_eq!(r.verdict(1, NEITHER, 1), Verdict::Waiting);
+        assert_eq!(r.verdict(1, CONTROL, 1), Verdict::Released);
+    }
+
+    #[test]
+    fn a_coordinator_that_lives_is_answered_by_process_death() {
+        // It dropped the session's connection and kept the control lane.
+        let mut r = Relink::new();
+        r.installed(0);
+        r.ended(7);
+        assert_eq!(r.verdict(1, SESSION, 7 + G - 1), Verdict::Waiting);
+        assert_eq!(r.verdict(1, SESSION, 7 + G), Verdict::Exit);
+        assert_eq!(r.verdict(1, SESSION, 7 + 2 * G), Verdict::Exit);
+        // Or the reverse, with the session's connection still up.
+        let mut r = Relink::new();
+        r.installed(0);
+        r.ended(7);
+        assert_eq!(r.verdict(0, CONTROL, 7 + G), Verdict::Exit);
     }
 
     #[test]
@@ -130,21 +149,22 @@ mod tests {
         let mut r = Relink::new();
         r.installed(0);
         assert!(!r.may_install(0, 0), "a lane is live");
-        r.failed(0);
+        r.ended(0);
         assert!(!r.may_install(1, 1), "a verdict is owed");
-        assert_eq!(r.verdict(1, 0), Verdict::Released);
+        assert_eq!(r.verdict(1, CONTROL, 0), Verdict::Released);
         assert!(!r.may_install(0, 1), "set up on a dead compositor");
         assert!(r.may_install(1, 1));
     }
 
     #[test]
-    fn a_failure_with_no_live_lane_owes_no_verdict() {
+    fn an_end_with_no_live_lane_owes_no_verdict() {
         let mut r = Relink::new();
-        r.failed(5);
-        assert_eq!(r.verdict(0, 5 + G), Verdict::None);
+        r.ended(5);
+        assert_eq!(r.deadline(), None);
+        assert_eq!(r.verdict(0, NEITHER, 5 + G), Verdict::None);
         r.installed(0);
         assert!(r.outlived(1));
-        r.failed(5);
-        assert_eq!(r.verdict(1, 5 + G), Verdict::None);
+        r.ended(5);
+        assert_eq!(r.verdict(1, NEITHER, 5 + G), Verdict::Exit);
     }
 }

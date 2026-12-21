@@ -172,8 +172,8 @@ document. The client contract is kept.
   the layout (vote M99, section 10). While
   disconnected it keeps draining every tile's output into the transcript, so no
   program blocks on a full pipe. On reconnect it declares the session again,
-  re-creates the root surface, rebuilds the layout and one surface per tile,
-  and repaints everything from its state. Its seat lane and inline-media
+  says its theme, scale and motion, rebuilds the layout with one surface per
+  tile, and repaints everything from its state. No restart ends a program. Its seat lane and inline-media
   service survive the gap (vote M100, section 10), and its terminals bind
   afresh to the new compositor (vote M101, section 10). It logs out only if
   the compositor does not come back within the supervisor's give-up bound.
@@ -299,9 +299,25 @@ Each witness runs both ways (with its fix removed it must fail).
    plan, returns every tile to its pane, and restores the active workspace and
    the focus. A workspace that changed while off screen comes back as last
    seen, less the tiles that are gone. A rebuild is kept only on a living
-   compositor's answer: if that one dies too, a tile that found no pane is not
-   ended, the copies stay as they were, and both wait for the next. Not
-   chosen: a tapestryd file listing every workspace's tree (exact, but an
+   compositor's answer: if that one dies too, the copies stay as they were for
+   the next. The rebuild starts from the pane of the session's first surface on
+   the new compositor, which becomes the surface of the tile planned there, and
+   a tree that another client's returning window disturbed is grown once more.
+
+   Every surface is created one pixel in size, and each tile takes its size
+   when the compositor shows it. The pixels a program maps are bounded
+   (128 MiB), and a full-screen tile at 1920x1080 takes 24 MiB, so a rebuild
+   that created every tile at its full size would run out at the sixth; at rest
+   the tiles off screen hold no pixels (TAPESTRY-STORAGE.md). For the same
+   reason a tile whose new size cannot be mapped keeps its program and shows
+   nothing until its next size or its next showing.
+
+   A rebuild ends no program. A tile with no pane in the copies (one moved to a
+   workspace not shown since) is placed like a new window on the workspace on
+   screen. So is one whose pane could not be made, and if that workspace has no
+   room it goes to an unused one, then to any other. If none has room it runs on
+   without a pane, the status bar says so, and it is offered to the compositor
+   again every second. Not chosen: a tapestryd file listing every workspace's tree (exact, but an
    addition to the tapestry protocol), and rebuilding only the workspace on
    screen.
 
@@ -325,16 +341,19 @@ Each witness runs both ways (with its fix removed it must fail).
    continuing without inline media or clipboard, and posting a fresh service
    (running programs would keep dead tokens).
 
-   The owner runs beside the session and can see its lane fail before the
-   session's ring says `Gone`, and a lane can also fail while its coordinator
-   lives. The coordinator then keeps the member's debt until the member's
-   process dies, which is why a failed lane has always ended the process. So
-   a lane that fails on its own closes both channels at once and waits up to
-   2 s for the session's verdict: a `Gone` on the session's ring within that
-   time says the coordinator died with its compositor, and the lane owes
-   nothing; without one the process exits, as before. A lane that cannot be set
-   up on the compositor that came back is a lane that failed, and waits for the
-   same verdict.
+   A lane can also fail while its coordinator lives. The coordinator then keeps
+   the member's debt until the member's process dies, which is why a failed
+   lane has always ended the process. The kernel tells the two apart, one
+   connection at a time: device-gone says that this connection's server end
+   closed. A compositor that dies closes the lane's two connections, the control
+   lane and the session's own, and one that lives may still drop either. So a
+   lane that ends, whether it failed or the session's ring said `Gone`, keeps
+   its channels and listens on both, and owes nothing once both connections
+   have said device-gone (the session's ring may speak for its own). Without
+   that within 2 s the process exits, as before. The lane does not wait for the
+   session's thread, which may be busy for longer. A lane that cannot be set up
+   on the compositor that came back is a lane that ended, and waits for the same
+   answer.
 
 4. **Terminals bind afresh (vote M101, 2026-12-16).** A terminal's
    interaction binding names its observer, the compositor that had posted
@@ -348,7 +367,10 @@ Each witness runs both ways (with its fix removed it must fail).
    sends each terminal host a `Rebind` record on its down channel
    (KAUA-TERM.md). The host revokes its retired binding, binds its pts afresh
    against the new compositor, and announces the new binding as it did at
-   spawn. halcyond accepts one announcement for each `Rebind` it sent, besides
+   spawn. Each host opens a connection of its own to the compositor to do so,
+   and the compositor refuses a ninth, so the hosts are asked one at a time: the
+   next when the last has announced, or after a second. One that has not
+   answered is asked again after the rest, three times in all. halcyond accepts one announcement for each `Rebind` it sent, besides
    the one at spawn, and the newest stands, since a second death can come
    before the answer to the first `Rebind`; any other announcement still ends
    the terminal. A host that cannot bind again stays an ordinary terminal and

@@ -166,6 +166,10 @@ pub const TEV_PTR_LEAVE: u16 = 11;
 pub const TEV_CHORD: u16 = 12;
 /// Opt-in pixel storage: code 1 suspend / 2 resume, value+rune = u64 token.
 pub const TEV_STORAGE: u16 = 13;
+/// `TEV_STORAGE`'s codes: the compositor asks for the pixels of a surface off
+/// screen, or offers a shown one new pixels.
+pub const STORAGE_SUSPEND: u16 = 1;
+pub const STORAGE_RESUME: u16 = 2;
 
 /// A decoded tevent record (section 18.4; 24 bytes on the wire).
 #[derive(Clone, Copy, Debug)]
@@ -381,6 +385,10 @@ pub struct Surface {
     single_slot: bool,
     storage_enabled: bool,
     storage_ready: bool,
+    /// The compositor holds no pixels for the surface (a suspend it accepted,
+    /// not yet resumed). Pixels may also be missing here alone, when a resize
+    /// it granted could not be mapped.
+    dormant: bool,
 }
 
 #[cfg(feature = "guest")]
@@ -583,6 +591,10 @@ impl Surface {
     pub fn open_storage_claim_on(ring: &EventRing, w: u32, h: u32, token: u128) -> Result<Surface, TapError> {
         Self::open_on_bound_inner(ring, w, h, Mint::Claim(token), true)
     }
+    /// `open_storage_claim_on` where the compositor puts any new window.
+    pub fn open_storage_on(ring: &EventRing, w: u32, h: u32) -> Result<Surface, TapError> {
+        Self::open_on_bound_inner(ring, w, h, Mint::Content, true)
+    }
     fn open_on_bound(ring: &EventRing, w: u32, h: u32, mint: Mint) -> Result<Surface, TapError> {
         Self::open_on_bound_inner(ring, w, h, mint, false)
     }
@@ -743,6 +755,7 @@ impl Surface {
             single_slot: false,
             storage_enabled,
             storage_ready: !storage_enabled,
+            dormant: false,
         })
     }
 
@@ -775,6 +788,11 @@ impl Surface {
             // may have skipped transfers while we were hidden, so EVERY slot's
             // host-side content is now suspect (GPU-DESIGN 4.5.8b).
             self.invalidate_slots();
+            if self.storage_enabled && !self.dormant && !self.is_drawable() {
+                // The resize to this size could not be mapped: once more.
+                let r = self.install_weave(Some((cw, ch)));
+                return r.map(|()| true).map_err(|e| self.ring.verdict(e));
+            }
             return Ok(false);
         }
         self.reweave(cw, ch, ev.code)?;
@@ -794,7 +812,10 @@ impl Surface {
     /// A failure AFTER a successful ack (map/open trouble) leaves the
     /// server on the new generation with this client still holding the
     /// old mapping: presents would show the new generation's zeroed
-    /// slots. Callers treat any non-Busy error as fatal for the surface.
+    /// slots. Callers treat any non-Busy error as fatal for the surface,
+    /// except on a storage surface, which stands: it keeps its old pixels
+    /// when the compositor refused, and has none when the new ones could not
+    /// be mapped, until the next CONFIGURE or the next hide and reveal.
     pub fn reweave(&mut self, w: u32, h: u32, serial: u16) -> Result<(), TapError> {
         let r = self.reweave_once(w, h, serial);
         r.map_err(|e| self.ring.verdict(e))
@@ -808,11 +829,29 @@ impl Surface {
             return Err(errno_to_taperror(rc));
         }
 
-        if self.storage_enabled && !self.is_drawable() {
+        if self.dormant {
             self.w=w; self.h=h; self.stride=w*4;
             return Ok(()); // dormant geometry acknowledgement, no pixel map
         }
-        self.install_weave(Some((w,h)))
+        match self.install_weave(Some((w,h))) {
+            // The new pixels did not fit beside the old, which are no use to
+            // the new generation: give those back and ask once more.
+            Err(TapError::Map) if self.storage_enabled => {
+                self.unmap();
+                self.w=w; self.h=h; self.stride=w*4;
+                self.install_weave(Some((w,h)))
+            }
+            r => r,
+        }
+    }
+
+    /// Close the pixel fids; their clunk gives the mapping back.
+    fn unmap(&mut self) {
+        self.map_va=0; self.storage_ready=false; self.invalidate_slots();
+        for fd in [&mut self.weave_fd, &mut self.present_fd] {
+            let old=core::mem::replace(fd,-1);
+            if old >= 0 { unsafe { t_close(old) }; }
+        }
     }
 
     fn install_weave(&mut self, expected: Option<(u32,u32)>) -> Result<(), TapError> {
@@ -899,18 +938,15 @@ impl Surface {
         let token = (ev.rune as u64) << 32 | ev.value as u64;
         if token == 0 || ev.mods != 0 || ev.flags != 0 { return Err(TapError::Protocol); }
         match ev.code {
-            1 => {
+            STORAGE_SUSPEND => {
                 // A visibility reversal can refuse: retain the old mapping
                 // until Rwrite so that refusal leaves a usable resident image.
                 self.storage_command("suspend", token)?;
-                self.map_va=0; self.storage_ready=false; self.invalidate_slots();
-                for fd in [&mut self.weave_fd, &mut self.present_fd] {
-                    let old=core::mem::replace(fd,-1);
-                    if old >= 0 { unsafe { t_close(old) }; }
-                }
+                self.dormant=true;
+                self.unmap();
                 Ok(false)
             }
-            2 => {
+            STORAGE_RESUME => {
                 self.storage_command("resume", token)?;
                 if let Err(e) = self.install_weave(None) {
                     // Failed setup holds no new fid. Retire only the exact
@@ -918,6 +954,7 @@ impl Surface {
                     let _ = self.storage_command("abort", token);
                     return Err(e);
                 }
+                self.dormant=false;
                 Ok(true)
             }
             _ => Err(TapError::Protocol),
@@ -982,8 +1019,11 @@ impl Surface {
         let base = self.map_va + (self.cur_slot as u64) * self.slot_stride;
         let count = (self.w as usize) * (self.h as usize);
         // SAFETY: the mapped weave covers nslots * slot_stride bytes and
-        // slot_stride >= w*h*4; the mapping is RW for the Proc's lifetime
-        // (held by the weave fid + the kernel share machinery).
+        // slot_stride >= w*h*4. The mapping is RW while the weave fid is open
+        // and the compositor lives; the kernel takes it back
+        // `WEFT_REAP_GRACE_NS` (2 s) after the compositor's death, so a client
+        // drops its surfaces on `Gone`, and asks `EventRing::gone` before it
+        // paints after a wait of its own.
         unsafe { core::slice::from_raw_parts_mut(base as *mut u32, count) }
     }
 
@@ -1198,10 +1238,27 @@ impl Surface {
 
     /// Non-blocking event poll: reap what the ring has completed, re-arm.
     /// Once the backlog is drained, `Err(Closed)` if the compositor retired
-    /// this surface, and `Err(Gone)` if the compositor is gone.
+    /// this surface, and `Err(Gone)` if the compositor is gone. An offer to
+    /// give a storage surface's pixels back comes ahead of its other events:
+    /// a surface off screen takes a new size without mapping it.
     pub fn poll_event(&mut self) -> Result<Option<Event>, TapError> {
         self.ring.poll()?;
-        self.ring.core.borrow_mut().take_event(self.slot)
+        let mut core = self.ring.core.borrow_mut();
+        if let Some(ev) = ring::take_suspend(&mut core.slots, self.slot) {
+            return Ok(Some(ev));
+        }
+        core.take_event(self.slot)
+    }
+
+    /// The next offer to give this surface's pixels back, if one has come; its
+    /// other events stay queued. `Err(Gone)` if the compositor is gone.
+    pub fn poll_suspend(&mut self) -> Result<Option<Event>, TapError> {
+        self.ring.poll()?;
+        let mut core = self.ring.core.borrow_mut();
+        if core.gone {
+            return Err(TapError::Gone);
+        }
+        Ok(ring::take_suspend(&mut core.slots, self.slot))
     }
 
     /// Block until an event for THIS surface is available, then return it
@@ -1526,6 +1583,14 @@ impl EventRing {
             TapError::Gone => Err(TapError::Gone),
             _ => Ok(()),
         }
+    }
+
+    /// Whether the ring has been told that the compositor is gone, reaping
+    /// what has completed first. No round trip.
+    pub fn gone(&self) -> bool {
+        let mut core = self.core.borrow_mut();
+        let _ = core.pump(false);
+        core.gone
     }
 
     fn global_ctl_once(&self, cmd: &str) -> Result<(), TapError> {

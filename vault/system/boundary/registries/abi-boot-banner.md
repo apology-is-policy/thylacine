@@ -52,6 +52,7 @@ mirrors:
   - "tools/interactive/ls-graphical-sak-blank.exp (EXTINCTION: only -- a restore that gives the compositor's frame up, told to the compositor)"
   - "tools/interactive/ls-gpu-sever.exp (EXTINCTION: only -- a latched gpu client ends the compositor's loop)"
   - "tools/interactive/ls-halcyon-session-restart.exp (EXTINCTION: only -- a session across a compositor restart)"
+  - "tools/interactive/ls-halcyon-session-rebuild.exp (EXTINCTION: only -- a session's whole layout across a compositor restart)"
   - "tools/interactive/ls-mac-line.exp (EXTINCTION: only -- the line to the Mac, /srv/mac, against a fake app)"
   - "tools/interactive/ls-mac-folders.exp (EXTINCTION: only -- the shared folders through the guest's kernel, against the Mac app)"
   - "tools/interactive/ls-graphical-sak-soak.exp (EXTINCTION: only -- the seat's return, cycled)"

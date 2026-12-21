@@ -16,6 +16,7 @@ code:
   - usr/halcyond/src/session_seat.rs
   - usr/halcyond/src/relink.rs
   - usr/halcyond/src/relayout.rs
+  - usr/halcyond/src/rebinds.rs
   - usr/halcyond/src/lib.rs
   - usr/halcyond/src/clipboard.rs
   - usr/halcyond/src/clipbroker.rs
@@ -84,31 +85,54 @@ status 1.
 The copy (vote M99) is `relayout::Copies`: the `layout` dump each reconcile
 reads, kept per workspace number and dropped once the header no longer lists
 it. A try (`reattach_session`) makes a new SQPOLL ring, declares `session on`
-again and creates a fullscreen placeholder. `rebuild` folds each copy against
-the tiles alive (`relayout::fold`: each leaf's tag carries its old pane id; a
-pane with no live tile, the console's included, is pruned as `layout restore`
-prunes the environment's; under Instrument a stack's container members are
-laid flat) and grows it with `skeleton::plan` and `libhalcyon::dump::build`,
-the restore tool's executor: the workspace the compositor opened on beside the
-placeholder (`skeleton::anchor_split`, as the tool grows beside its own), each
-other one from the root that `workspace <n>` mints for the session. Each
-planned leaf is claimed for its tile (`mint_claim`, the tile's tag written
-back, `open_storage_claim_on`) and the plan's focus replayed before the next
-workspace, so the vanish rule never takes one half built; a build that stops
-closes the empty leaves it left. A tile no copy places (moved to a workspace
-not shown since) is created plainly on the workspace that was on screen,
-restored last, where the compositor puts any new window. The rebuild is kept
+again and creates the session's first surface there, one pixel in size. Before
+anything is laid out, `restate` says the theme, the scale and the motion again;
+a scale chosen while the session ran (Super+=) was the dead compositor's, so the
+same display coming back at another one is given the sheet's.
+
+`rebuild` folds each copy against the tiles alive (`relayout::fold`: each leaf's
+tag carries its old pane id; a pane with no live tile, the console's included,
+is pruned as `layout restore` prunes the environment's; under Instrument a
+stack's container members are laid flat) and grows it (`grow`) with
+`skeleton::plan` and `libhalcyon::dump::build`, the restore tool's executor: the
+workspace the compositor opened on out of the first surface's own pane, which
+the tile planned there takes over, each other one out of the root that
+`workspace <n>` mints for the session. A build whose tree moved under it
+(`BuildError::Diverged`, another client's window arriving) is undone and grown
+once more. Each other planned leaf is claimed for its tile (`claim_pane`, the
+tile's tag written back), the panes are read back, since another client may have
+moved or closed one, and the plan's focus is replayed before the next workspace,
+so the vanish rule never takes one half built; a build that stops closes the
+empty leaves it left.
+
+A tile no copy places, or whose pane could not be made, is created plainly on
+the workspace that was on screen, restored last, where the compositor puts any
+new window; refused there, on the workspaces of `relayout::spill_order`, unused
+ones first. One that no workspace takes keeps its program and its route under a
+key no pane has (`relayout::waiting_key`), and `place_waiting` offers it again
+every second. Nothing in a rebuild ends a program.
+
+Every surface a rebuild makes is minted at `UNSIZED`, one pixel. The kernel
+bounds the pixels one process maps (`PROC_SHARED_MAP_MAX_PAGES`, 128 MiB), and a
+1920x1080 tile maps three slots of 8 MiB, so six at their full size do not fit,
+while a session at rest holds only the pixels it shows. `SessionTile.sized` is
+false until the first CONFIGURE or Resume gives the tile its size, and until
+then nothing is fitted, painted or typed into it. The tiles off screen at the
+end give their pixels back first (`give_back_pixels`, at most 500 ms), so that a
+size offered while their workspace was being rebuilt maps nothing. A resize
+refused later says so and leaves the tile and its program standing.
+
+The rebuild is kept
 only on a living compositor's answer (`EventRing::alive`, [[sub-libtapestry]]):
 one that died part way fails it whole, every tile runs on for the next try, and
 the copies stay as they were, since the ones it read back may be short. With
-that answer a tile with no pane
-at the end is ended, said, and the status bar says so. Then the placeholder
-goes, the tiles take the new pane ids, `PanePlaceServer::rekey` moves every
-route (same token, new incarnation: `Routes::rekeyed`) and drops every
+that answer the tiles take the new pane ids, `PanePlaceServer::rekey` moves every
+route (same token, new incarnation: `Routes::rekeyed`; a waiting tile's moves
+alone when it finds its pane, `Routes::rehomed`) and drops every
 terminal host's binding, the lane re-joins (`rejoin`, before the first
-present), each tile's host is asked to bind afresh (vote M101, below), and
-scale, motion, theme and each tile's last status are said again. `closed` and `opened` are cleared: the old pane ids mean nothing to the
-new compositor. Last, with a tile left to serve, `mount_tapestry` mounts `/srv/tapestry` at
+present), each tile's host is asked to bind afresh in turn (vote M101, below),
+and each tile's last status is said again. `closed` and `opened` are cleared: the old pane ids mean nothing to the
+new compositor. Last, `mount_tapestry` mounts `/srv/tapestry` at
 `/dev/tapestry` again in halcyond's own namespace (vote M106, COMPOSITOR-SUPERVISION section
 10 item 7), which every terminal spawned from then on copies; the mount [[sub-newns]] made at
 login names the dead compositor, and terminals already running keep it. It says `halcyond:
@@ -118,14 +142,32 @@ rebuilds only the one it lands on. Two readings of the votes, flagged for the
 audit: a pane holding no tile is not rebuilt, and a tile moved to a workspace
 not shown since comes back on the one shown.
 
+The kernel takes a dead compositor's mappings back after 2 s, so no wait of the
+session's own may stand between the death and `session_gone`. The loop asks
+`EventRing::gone`, which makes no round trip, before it paints; `session_gone`
+runs before any tile of the same pass is torn down; and a teardown does not
+wait. `SessionTile::hang_up` closes the terminal's down channel and hands the
+child to a list that `reap_dying` polls every 25 ms, killing past
+`TEARDOWN_GRACE_MS`. Only Restart still waits in place (`into_parts`), and the
+loop asks the ring again after it.
+
 Host tests: `each_workspace_keeps_the_dump_it_last_showed`,
 `the_fold_keeps_the_tiles_their_order_weights_and_focus`,
 `a_tile_that_ended_off_screen_is_not_rebuilt`,
 `under_instrument_a_stacks_container_member_is_laid_flat`,
-`a_rekey_keeps_each_token_on_its_new_pane_with_a_new_lifetime`, with
-libhalcyon's six executor tests; six mutants, each red. The loop and the rebuild against a live compositor are
-guest code; the runtime witness is `ls-halcyon-session-restart`, which kills
-the compositor under two tiles, and then two compositors in a row under three.
+`a_rekey_keeps_each_token_on_its_new_pane_with_a_new_lifetime`,
+`a_tile_without_room_goes_to_a_free_workspace_first_and_never_to_the_one_shown`,
+`a_waiting_tiles_key_is_no_panes`,
+`a_tile_that_found_its_pane_late_takes_its_route_along_and_no_other`, with
+libhalcyon's six executor tests; eleven mutants, each red. The loop and the rebuild against a live compositor are
+guest code with two runtime witnesses. `ls-halcyon-session-restart` kills
+the compositor under two tiles, at a scale chosen in the session, and then two
+compositors in a row under three. `ls-halcyon-session-rebuild` kills it at
+1920x1080 under a weighted split on one workspace and six stacked full-screen
+terminals on another, and compares `halcyon layout save` before and after: the
+stack's to the byte, and on the first workspace the session's own tiles, since
+the console's pane takes its place again by itself. No scenario reaches a tile
+that waits for a pane.
 
 ## The seat lane outlives a compositor restart (December 15, vote M100)
 
@@ -137,26 +179,33 @@ the owner has not taken; `rejoin(&ring)`, called after a re-attach and before
 the session's first present there, reserves the new compositor's seat and
 preopens its admission channel, and hands the owner the setup with the epoch
 it was reserved on (a posting made by `post`, with no lane, skips it). The
-owner (`serve_owner`) keeps the rules in the host-tested `relink::Relink`:
-a live lane of an older epoch is abandoned and owes nothing (`may_owe`
-false); `Link::abandon` retires every application connection first, then
-dropping the link closes both channels and the reservation. A lane whose pump
-fails is abandoned at once, and its debt stands for the verdict: the epoch
-moving within `VERDICT_GRACE_NS` (2 s) releases it, and otherwise
-`serve_owner` fails and `run_owner` exits the process, as every lane failure
-did before, because the coordinator keeps a live member's debt until its
-process dies. A setup goes in only when no lane is live, none awaits a
+owner (`serve_owner`) keeps the rules in the host-tested `relink::Relink`. A
+live lane ends when it is of an older epoch or when its pump fails.
+`Link::abandon` retires every application connection first and returns the
+lane's `Remains`: its reservation and its two channels, which
+the owner listens on (`listen`, their descriptors in its wait) for one thing,
+the kernel's device-gone (I-29, vote M107). The control channel keeps a State
+request outstanding so that there is a read for the kernel to end. The lane owes
+until its control connection has said it and the session's connection has too, by
+the lane's admission channel or by the session's own ring (the epoch moved). One
+connection alone does not say that the coordinator died: a compositor may drop
+one and live, and then holds the member's debt until the process dies. Without
+both within `VERDICT_GRACE_NS` (2 s) `serve_owner` fails and `run_owner` exits
+the process, as every lane failure did before. The lane's own two channels are
+enough, so a session thread busy for longer than the grace costs nothing. A
+setup goes in only when no lane is live, none awaits a
 verdict and it was reserved on the current epoch; one that arrives during a
-verdict waits for it, and one from an older epoch is dropped. A fresh `Link`
-joins; until joined it admits nothing. One that cannot be made owes what a
-failed lane owes and waits for the same verdict, since its compositor may have
-died too. kaua-term-probe compiles `relink.rs`
+verdict waits for it, and one from an older epoch is dropped: the coordinator
+forgets a member with no control lane when its connection goes. A fresh `Link`
+joins; until joined it admits nothing. One that cannot be made hands back what
+it opened and waits for the same verdict; a control channel that never opened
+counts as closed, for the same reason. kaua-term-probe compiles `relink.rs`
 by path beside `paneplace.rs`. Host tests
-`a_lane_of_a_dead_compositor_is_abandoned_and_owes_nothing`,
-`a_failed_lane_is_released_when_the_epoch_moves_within_the_grace`,
-`a_failed_lane_with_no_verdict_must_exit_at_the_grace`,
+`a_lane_that_heard_both_ends_close_owes_nothing_whatever_the_session_knows`,
+`the_sessions_own_ring_answers_for_the_sessions_connection`,
+`a_coordinator_that_lives_is_answered_by_process_death`,
 `nothing_goes_in_while_a_verdict_is_owed_or_for_a_dead_compositor` and
-`a_failure_with_no_live_lane_owes_no_verdict`; six mutants, each red. The
+`an_end_with_no_live_lane_owes_no_verdict`; six mutants, each red. The
 owner's wiring is guest code with no host test.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
@@ -476,7 +525,12 @@ COMPOSITOR-SUPERVISION section 10 item 4). The rekey drops every host
 binding, and each tile's host is sent a `Rebind` down record
 (`DownQueue::push_rebind`: never dropped, ahead of keys, a waiting one absorbs
 a second). The host binds afresh against the new compositor and announces as
-at spawn. `hostbindings::Announces` counts what a host may still announce:
+at spawn. Each opens its own connection to `/srv/tapestry` to do it, and
+[[sub-tapestryd]] refuses a ninth, so `rebinds::Rebinds` asks one terminal at a time: the next on the
+announcement, or after 1 s, a silent one again after the rest, three asks in all
+(host tests `one_terminal_is_asked_at_a_time_and_an_answer_brings_the_next`,
+`a_silent_terminal_is_asked_three_times_and_then_said` and
+`a_late_answer_counts_and_a_terminal_gone_is_not_asked`; five mutants, each red). `hostbindings::Announces` counts what a host may still announce:
 one at spawn and one per `Rebind` queued. The newest of a route's own host stands
 (`Desired::announce`), because a second compositor death can come before the answer to
 the first `Rebind`; the lane unbinds the one it replaces first. Another process never
