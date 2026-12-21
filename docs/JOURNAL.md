@@ -22,6 +22,36 @@ needed the operator.
 
 
 ---
+## 2026-12-21 17:36Z to 17:52Z: the clause I took out as unreachable
+
+**Review round 4** (`iw/review-eq-r4.md`, 0/1/0/3) read the answers to round 3.
+Its P1 is mine alone. An open stops writing once the disks left cannot make a
+quorum; it also learns that it is read-only from the answer to a write. With one
+disk of three marked FAULTED and another gone, one is left to write, so the stop
+asked nobody, and an open that had worked was refused for good. My first version
+had the clause that prevents it. I removed it in WIP 25 because the test I wrote
+for it assumed something false, and concluded that nothing could reach it. One
+wrong test is not a proof that a state does not exist. The clause is back, with the
+reviewer's chain as a test.
+
+Its other points, all taken: a forked child could wait for ever on the new lock (the
+backend is asked first now); the lock, and the order of two reads, had no test that
+could see them gone; and the cut test cut no dead open, the one writable open a pool
+has when a disk is gone for good. It does now: 1103 states, every one answered,
+with the dead disk away or back. Ten sentences in contracts and documents no longer
+match the code; those are still to be corrected.
+
+**Two planted faults of 87 survived**, both weak tests and not weak code. Since
+finals are in halves on three disks, "four copies, one flush" happens on pools of
+one or two alone, and the test of its rule had three; and another looked for the
+flush before a final, skipped the first copy when there was none, and was satisfied
+by the second half's. A change of one rule had hollowed out the tests of two others
+that still passed. Both fixed; 90 faults run again.
+
+**Sanitizers** on the ten programs' tree of WIP 30: clang's thread sanitizer and the
+address sanitizer are clean, the longest program 163 s, under the 360 s CI allows.
+
+---
 ## 2026-12-21 17:21Z to 17:36Z: six tests that were wrong, four because an open now stops
 
 **The first suites on the final tree** of the Stratum pool fix (branch eq). Six
