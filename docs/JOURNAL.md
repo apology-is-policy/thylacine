@@ -22,6 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-12-21 12:27Z to 13:00Z: a guard in place of handlers; an order that was only half right
+
+**The test runner no longer leaves a test behind.** The signal handlers are
+gone. A guard process, in a group of its own, holds the read end of a pipe only
+the runner can write, and ends the running test at its end; a test waits for a
+byte that comes after the guard knows of it. 26 of 26 on ARM64 Linux and on
+macOS, and 18 broken variants each caught by a test of its own name (Stratum
+`2e8c6c2d`). One variant was red for a second reason too. Repeated 300 times it
+was the variant's own closed pipe, and never happened with the rule in place.
+
+**The other review's minor points are in** (`662dbf46`): an index's verify
+writes nothing in its handle, the header says when a second free is allowed,
+and the pool's node count is compared with the nodes the index names. That
+comparison catches the one variant the reviewer expected to survive. All 23 red.
+
+**CI's second run failed one test, in five jobs, and it was the test.** It still
+wanted the order of writes from before the last fix. Every other suite passed,
+and clang's thread sanitizer on Linux reported nothing.
+
+**A question about one write order found a hole in another.** I was looking for
+a way to stage the commit's reservation without a flush, and read a simulated
+failure instead of counting it. The mechanism, a torn slot that votes for every
+content, applies to the level I was about to land: it wrote the copies that
+lacked the bytes first, in index order, so two good copies of another content
+could be in flight beside two torn ones. A cut there leaves the slot saying
+nothing, which is what the two rounds are for. Copies that do not settle go
+first now, and the test starts from all 256 holdings where it had started from
+32 (side branch `6cb72684`; its run is not in). Five review rounds, the
+variants and random simulation had all missed it.
+
+**The free version of the reservation is not enough alone.** Two copies before
+the commit's one barrier and two after it cost no flush, and with write faults
+the simulation still finds two pools refused for good (0.7 million opens). The
+open's claim has to be staged with it. Not proposed until something stronger
+than random walks agrees.
+
 ## 2026-12-21 12:03Z to 12:25Z: a review's advice taken, a check that found an old fault, a harness that hung its own driver
 
 **All that is left of the Stratum tidy is one tree.** Twelve changes merge into
