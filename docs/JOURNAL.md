@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-12-21 22:36Z to 22:59Z: a proof that a line was redundant, and the replay that refuted it
+## 2026-12-21 22:36Z to 23:22Z: a proof that a line was redundant, and the replay that refuted it
 
 **Six planted faults that no test saw.** Fourteen faults went into Stratum's (ex) fix one at a time; eight
 turned a test red. One of the other six was the scan's refusal check looking two generations above its
@@ -48,9 +48,18 @@ tests that catch two of them, which read as two holes; one was the list, the oth
 And a time limit cut a run off with a fault still in the Pi's copy of `sync.c`; it was put back before the
 next build, and the script for single faults now restores the file however it ends.
 
-State: `deac6e79` on the private branch; test_sync_multi, test_sync and test_sb 316 of 316 at `ba8c865b`, the
-test added since run alone. Open: review round 4, 97 short model configurations (six verdicts so far, all
-as expected), the 31 long ones, CI, landing.
+**Two reds in the models, neither in the code.** `quorum_ex3_nolevel` lost an acknowledged commit. An open now
+writes over what only damaged slots make possible, which is sound because it first puts that content on a
+quorum; that configuration, of the builds before that step, had been given the new permission without the
+step, which no build ever had. Ten such configurations have those builds' own open now, and the mix is a control
+(`quorum_writes_nolevel_buggy`). And nine five-disk configurations of `quorum_cut.tla` never could have run in
+CI: the tool finds a module by the name's prefix and theirs said `quorum`. My runs had named the module by hand.
+They are renamed (`quorum_cut_dead*`, `quorum_cut_ex5*`), and `tlc-matrix.py lint` asks the module for every
+name a configuration uses, which would have caught it in a second.
+
+State: `16e53f17` on the private branch (models, one comment and texts since `deac6e79`, which is in review); test_sync_multi, test_sync and test_sb 316 of 316 at `ba8c865b`, the
+test added since run alone. Open: review round 4, the short model configurations (four runs on GitHub),
+the long ones, CI, landing.
 
 ---
 ## 2026-12-21 22:13Z to 22:33Z: a sentence in the fix was false one gen higher
