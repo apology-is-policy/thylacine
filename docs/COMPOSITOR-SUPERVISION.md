@@ -277,9 +277,17 @@ Each witness runs both ways (with its fix removed it must fail).
    refused within the 30 s window, and the start whose refusal lands past it,
    each start at most the 500 ms back-off cap, the 10 s readiness wait and a
    1 s allowance. Within it every incarnation the keeper will start is ready,
-   or the keeper has given up. A death the kernel reports as a transport
-   error (`-EIO`) rather than a vanished server end, or one that no read was
-   in flight to see, reads as `Closed`.
+   or the keeper has given up.
+
+   The reason does not depend on who meets the death first. A compositor's end
+   closes both ways at once, so a client can meet it as the reader's
+   end-of-file or as a send the connection refuses, and the kernel calls both
+   device-gone (ARCHITECTURE.md section 28, I-29); a read submitted afterwards
+   is answered the same way. A ring with no read in flight has been told
+   nothing, so when a call on it fails libtapestry asks, with one read of the
+   session's own `ctl`; a client about to act on the failure of a call of its
+   own asks through `EventRing::alive`. Only a stream that broke while the
+   compositor lived (`-EIO`, a malformed frame) reads as `Closed`.
 
 2. **The layout comes back as last seen (vote M99, 2026-12-15).** The pane
    tree is the compositor's, not halcyond's: halcyond reads tapestryd's
@@ -290,7 +298,9 @@ Each witness runs both ways (with its fix removed it must fail).
    rebuilds each workspace on its own connection with the libhalcyon skeleton
    plan, returns every tile to its pane, and restores the active workspace and
    the focus. A workspace that changed while off screen comes back as last
-   seen, less the tiles that are gone. Not chosen: a tapestryd file listing
+   seen, less the tiles that are gone. A tile with no pane is ended only on a
+   living compositor's answer: if that one dies too, the tile waits for the
+   next. Not chosen: a tapestryd file listing
    every workspace's tree (exact, but an addition to the tapestry protocol),
    and rebuilding only the workspace on screen.
 
@@ -321,7 +331,9 @@ Each witness runs both ways (with its fix removed it must fail).
    a lane that fails on its own closes both channels at once and waits up to
    2 s for the session's verdict: a `Gone` on the session's ring within that
    time says the coordinator died with its compositor, and the lane owes
-   nothing; without one the process exits, as before.
+   nothing; without one the process exits, as before. A lane that cannot be set
+   up on the compositor that came back is a lane that failed, and waits for the
+   same verdict.
 
 4. **Terminals bind afresh (vote M101, 2026-12-16).** A terminal's
    interaction binding names its observer, the compositor that had posted

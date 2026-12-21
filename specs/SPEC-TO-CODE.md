@@ -1823,7 +1823,9 @@ BEFORE the impl (spec `6db71fa`).
 |---|---|---|
 | `Admit(o)` | `kernel/loom.c::loom_submit_one` -> `p9_client_submit_async` (an async op goes in-flight) | (the op holds a tag; only on a live session) |
 | `ReplyComplete(o)` | `kernel/9p_client.c::demux_frame_locked` -> `loom_async_complete` -> `loom_post_cqe` (the #841 demux + the CQE post, one `c->lock` step) | (the ok terminal) |
-| `SessionDies(devgone)` | `kernel/9p_client.c::client_mark_dead_locked(c, true)` (each in-flight async op `on_complete(-P9_E_NODEV)`) -- reached automatically via `reader_recv_frame` returning `0` (peer-gone EOF) at the 3 reader sites, or explicitly via `p9_client_mark_devgone` | DeathResultFaithful (the devgone reason -> `err_devgone`), SessionDeathCompletes (no op left in-flight) |
+| `SessionDies(devgone)` | `kernel/9p_client.c::client_mark_dead_locked(c, true)` (each in-flight async op `on_complete(-P9_E_NODEV)`) -- `ReaderSeesEof`: `reader_recv_frame` returning `0` (peer-gone EOF) at the 3 reader sites; `SenderRefused`: a send refused with `P9_TRANSPORT_HUNGUP` at the 6 send sites; or explicitly via `p9_client_mark_devgone` | DeathReasonFaithful (whoever meets it), DeathResultFaithful (the devgone reason -> `err_devgone`), SessionDeathCompletes (no op left in-flight) |
+| `PeerGoes` | `kernel/srvconn.c::srvconn_teardown` (both rings' EOF in one critical section), a pipe's last reader closing | (the client has not noticed yet) |
+| `LateSubmit(o)` | `p9_client_submit_async`'s `c->dead` arm: completes at once with `client_death_status_locked` | DeathResultFaithful |
 | `SessionDies(transport)` | `client_mark_dead_locked(c, false)` (the existing ~8 protocol/error sites + `reader_recv_frame` returning `-1`) | DeathResultFaithful (a transport death -> `err_transport`, the unchanged `-EIO`) |
 | `LateReply(o)` (buggy double) | the impl forecloses it: `demux_frame_locked` drops the tag's registration BEFORE completing, so a late reply on a death-completed op dispatches OWNERLESS (no 2nd CQE) | NoDoubleTerminal |
 | `Reap(o)` | userspace advances `cq_head` | (drains the CQ) |
@@ -1834,7 +1836,9 @@ reply-vs-death race), DevgoneOnlyFromDevgoneSession, ResultSetIffTerminal,
 ViaDeathImpliesDead + the `EventuallyTerminates` liveness witness.
 
 Pre-commit gate: `loom_devgone.cfg` clean GREEN + `loom_devgone_liveness.cfg` +
-the 3 buggy cfgs (`loom_devgone_buggy_drops_reason` [-> DeathResultFaithful: the
+the 5 buggy cfgs (`loom_devgone_buggy_sender_generic` [-> DeathReasonFaithful: a send
+that meets the death first] / `loom_devgone_buggy_late_submit` [-> DeathResultFaithful:
+an op after the death] / `loom_devgone_buggy_drops_reason` [-> DeathResultFaithful: the
 pre-step-4 behavior masking devgone] / `loom_devgone_buggy_leaks_inflight` [->
 SessionDeathCompletes: an op hangs past removal] / `loom_devgone_buggy_double` [->
 NoDoubleTerminal]) confirmed failing on any change to the death-reason threading,

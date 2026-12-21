@@ -924,3 +924,16 @@ early-console `chosen/stdout-path` selection is kernel.
   infrastructure is exactly what the PCIe/USB sources (step 6) reuse, and net-2's
   `netd` is then born discovery-driven. §3/§5/§7/§15/§16 + ARCH §22.7 updated to
   match. **Next**: 5d-1.
+- **2026-12-21 (one death, one reason)**: a vanished server reaches its client two
+  ways, the reader's EOF and a send the torn stream refuses, and which takes the
+  client's lock first is a race. Only the first was device-gone; a send that met the
+  death first marked the session a transport failure, so every op in flight completed
+  `-EIO`, and so did every op submitted after any death. A compositor's clients then
+  read its death as their own surface's end and exited instead of re-attaching
+  (COMPOSITOR-SUPERVISION.md 10.1). Now a transport's refused send says the peer is
+  gone (`P9_TRANSPORT_HUNGUP`: a torn `/srv` connection, a pipe with no reader), the
+  client keeps the first death's reason, and a late op is answered with it. The
+  synchronous path still returns `-EIO`. The private service protocol's own errors
+  (`kernel/loom_service_*.c`) are not changed: it maps every stream failure to `-EIO`.
+  Model: `loom_devgone.tla` gains the two observers and the late submit, with a buggy
+  configuration for each.
