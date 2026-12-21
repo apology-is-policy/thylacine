@@ -23,6 +23,34 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 18:17Z-18:48Z): the review before the long check, and a refusal that was too broad
+
+- **The order changed, and it paid within minutes.** Two candidates had been withdrawn because a review found faults after or during their
+  100-minute check. The workstation was busy for an hour, so round 32 (Opus 5.5 xhigh on Opus 5.5's code) read the frozen draft first
+  (`cand63.py`, md5 c6e9fbca). Its first four findings were on file by 18:28Z, minutes after the start; no machine time was lost.
+- **What it found first was mine, from the same evening.** Patch 32m refuses a macro's name where it is no use of the macro. I had measured that
+  the tree holds none and called that enough. The reviewer wrote 28 small files of Linux, BSD and libc idioms: 13 were refused, 12 by this one rule. A
+  struct's member `min`, `#undef memcpy` before `memcpy`, an X-macro's table in a header, a function under `#ifdef CONFIG_X` with a macro stub
+  in the `#else`. **"The tree has none" measures today's tree; a gate lives with tomorrow's.** S29-245..251, each enqueued before its fix.
+- **The fix is two mechanisms, not twelve exceptions.** (32o) A function-like macro's name that no `(` can follow is replaced, in the text the
+  readers see, by a word of the same length no file holds, so the some thirty tables keyed by name cannot take it for the macro. (32q) Where a
+  macro's name may be no use of it, the file is read twice, as it is and with the name standing for itself, and refused only if the two readings differ.
+- **The first version of 32o lost seven accesses, and the older cases showed them.** Whether a `(` may follow a name has to follow the real
+  arguments: an empty one between, an alias of the macro called, a pasted name. Each changed case was asked of clang (`r32keep/rowsclang.py`).
+- **And that check had a hole of its own.** It stopped at the first case only clang judges, so "7 misses, then none" was said of a part of the list: 34
+  of 150 on the last run gave it away, against the self-test's own count. Repaired, it prints how many it did: 150 of 150, no access missed.
+  **A comparison says how many it compared, beside how many there were.**
+- **Four older gaps closed beside it (32p),** three of them in the installed gate too (S29-252..254): a later parameter's struct body ended a
+  parameter's scope; a list whose second `#if` branch begins with the star; a name volatile in one branch and plain in the other bound as the later.
+- **A figure corrected.** The close message said 666 older rows change. Counted from the two checkers (`oldrows.py`): 902 on cand63, none losing a report.
+  It must be counted again on the new draft.
+- **Evidence on the new code** (md5 ce171be6, not frozen): the 4138 cases with the wants they had before 32m: 150 differ, 77 of them refused, none misses an access
+  clang sees, 5 count one it does not (two documented, three to name); the kernel tree 0 errors. Nothing is installed; the build still uses fin39g.
+- **Beside it, idle power is ready to run:** `q-ih7.sh` splits the idle floor by its three wakers on QEMU 11.1.3, its predictions written first. The old split (10.0.2) was
+  a spin the new emulator no longer has.
+- **Open.** Round 32 still runs. Owed on the new draft: older rows' names and wants (rows37 again), faults for the new guards, the docstring, the tree
+  through clang, then the long check.
+
 ## 2026-12-21 (corona, 17:24Z-18:16Z): a comparison read by class hid a miss, and a rule instead of a chase
 
 - **The miss had been in a list I had already "read".** Two comparisons with the installed gate listed shapes the draft no longer reports. 63 of
