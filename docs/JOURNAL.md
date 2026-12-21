@@ -65,6 +65,15 @@ race detectors where main is red, but for one suite gcc's cut at its time
 limit. A failed assertion now ends its test ((es), 24 of 24, not reviewed).
 Two reviews are running: round 5 of the open, and round 1 of four small fixes.
 
+**Later, to 11:59Z.** The 39 variants: 36 caught, 3 not. One had switched off an
+early return that repeated the refusal below it, so the return went. Two were
+gaps in tests: no case for a name put back in a dead slot, and a vanished name
+that happened to be the last one listed. The review of the four small fixes
+came back 0/0/1/6. Its one P2 was already red on the Pi: a send of a snapshot
+with no tree now sends nothing, and three old tests had made such snapshots by
+hand and expected the live data. Two independent looks met at one fault, and
+the code was right in both.
+
 ---
 ## 2026-12-21 11:02Z to 11:26Z: an open that trusted the page cache, and a fix of mine that wedged a pool
 
