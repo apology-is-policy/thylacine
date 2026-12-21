@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-12-21 13:01Z to 13:20Z: two reviews answered; the page cache again
+
+**Nothing blocking came back.** The test runner and the node lists: 0/0/0/11.
+The fixes nobody had read: 0/0/3/3. All are answered in code or text, and a
+third round over the answers is out (`iw/review-fx-r3-brief.md`).
+
+**The level still had a hole, and it was the page cache.** An open that is
+killed while it writes a slot's first two copies leaves them unflushed, and
+they read as written. The next open then wrote the other two: four in flight,
+and a power cut could take them all. One flush before the first round closes it
+(Stratum `d5b8df39`). The reviewer found it with a small model that keeps the
+cache over a kill and empties it at a cut. Mine had no kills in it, and the
+(eq) work needs them.
+
+**A live tree could be freed.** Both reviewers found it independently. An
+allocator handle kept over a commit that failed has the pool's own tree marked
+to be freed; attached again, the next commit freed it. No caller keeps a handle
+today. A load now takes those frees back (`503681e7`). The test written for all
+six indexes found one more: the allocator roots' load added to what was there
+instead of replacing it.
+
+**The runner counts failures in shared memory.** A pipe protocol of letters is
+gone: the runner, the test and what it forks share a page, so a process that
+closed everything, or one of a test run in place, still fails its test. The
+guard is no child of the runner's any more, so a driver that kills a runner
+with its children leaves it (`3ed51e8b`). 30 of 30 on macOS; 26 variants, one
+of which survived until its case was sharper.
+
+**CI went red on a model that was right.** A broken model breaks two invariants
+a state apart, and TLC's workers decide which is met first. The tool now checks
+such a model on the invariant it must break (`1e21061f`, a thirteenth change,
+(et)). It is on main too, so it could have gone red there at any push.
+
+**My own mistakes, caught by runs.** A test asked an already reversed list for
+a name; an injected failure used the label offsets of a smaller device; a
+variant hung because the runner waited for a guard I had made stay.
+
+**Open.** CI on `dd49ae7e` (run 50809542763), the whole suite on the Pi, the
+third review round. Then the thirteen changes land in one push.
+
 ## 2026-12-21 12:27Z to 13:00Z: a guard in place of handlers; an order that was only half right
 
 **The test runner no longer leaves a test behind.** The signal handlers are
