@@ -22,6 +22,30 @@ needed the operator.
 
 
 ---
+## 2026-12-21 19:17Z to 19:40Z: a rule that did too much
+
+The review of the five-disk fix (P0 0, P1 1, P2 0, P3 5; same model family, fresh context)
+broke it. The rule threw a commit's final out wherever a claim stood beside it. An open that
+declares disks dead can put that final on a majority after the claim; the rule then threw
+away what three of five disks held, the next open went on from the older tree, and its claim
+and the dead open's were two trees at one gen. Two disks gone, and no open answers, for
+good: the state the change was there to remove, on a pool today's code opens.
+
+**The rule now only settles a tie.** It is asked where two contents could each have been
+acknowledged, which is where the open refused before, so it changes no answer an open gave.
+Branch ex, 74a49161. The review's chain is a test and a model config, each failing under
+the old rule.
+
+**Chosen by search, not by argument.** The models had no open that declares disks dead,
+which is why nothing I had measured could see this. A new search has them: five disks, each
+of the ten pairs that may fail, four rules, every run to its end. Today's code is stuck for
+every pair, the first rule for each pair with disk 0 in it, the tie rule for none, in the
+same number of states as today's code. A fourth idea, numbering the opens, lost acknowledged
+commits: a number orders nothing until a majority has recorded it, which is a round and a
+format field more.
+
+**Landing.** The pool fix's CI stood at 60 of 62 jobs green at 19:35Z, none red.
+
 ## 2026-12-21 18:47Z to 19:17Z: the argument stood on the wrong leg
 
 The Stratum pool fix is still in full CI (d5ef992f, ci/eq-3, run 50872657230): 31 of 62
