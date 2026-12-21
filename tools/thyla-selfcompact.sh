@@ -35,7 +35,6 @@ set -uo pipefail
 
 STATE_DIR="${THYLA_SELFCOMPACT_DIR:-$HOME/.claude/thyla-selfcompact}"   # overridable so the gate can be tested without touching real state
 LOG="$STATE_DIR/log.tsv"
-YIP="$HOME/.local/bin/yip"
 BELAY_AT=2                      # consecutive no-progress compactions tolerated
 
 CHECK=0
@@ -202,10 +201,6 @@ printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ROLE" "${HEAD:0
 mv "$NOTE" "$NOTE_PENDING"
 printf 'role=%s\nhead=%s\nreason=%s\nat=%s\npane=%s\n' \
     "$ROLE" "$HEAD" "$REASON" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TMUX_PANE" > "$NOTE_PENDING.meta"
-
-# The peers' half: a compacted agent has lost the TEXTURE of recent exchanges
-# even where the facts survive, so a peer should re-state rather than assume.
-[ -x "$YIP" ] && "$YIP" busy "compacted at ${HEAD:0:8} -- context reset, re-state anything subtle" >/dev/null 2>&1
 
 # --- do it ----------------------------------------------------------------
 # THE NUDGE IS NOT OPTIONAL DRESSING -- WITHOUT IT THE FAR SIDE NEVER WAKES.

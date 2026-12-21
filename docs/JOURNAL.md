@@ -1464,6 +1464,42 @@ HEAVY roster cfgs had never run under the step-down: WIP 3 ran the 26
 per-push ones. So the step-down (vote 207) leaves the scan stuck when a
 device is removed. (ej) does not land until that is understood.
 
+### 2026-12-16 20:42Z to 2026-12-21 08:15Z: (ej) the stuck roster scan; a vote asked on a premise that failed; Yip to Yap
+
+The six red roster configs are one shape. A device add or remove is cut by
+a crash; the new roster's pick steps down (vote 207) to the change's
+reservation, which carries the old roster, so it is not the new roster's to
+answer; and the old roster cannot answer either, because an unacknowledged
+claim sits more than one gen past it. roster_rm4's trace is 14 states.
+
+The wrong turn: rm4_cc and rmadd_cc (the code's own vote count) were clean
+and exhaustive, so I told the operator the code avoids the trap, asked vote
+212 on that, and got "Model the code's count" while four more code-count
+runs were still going. tlc-heavy/ej-3 (run 49903322607) then failed
+ScanNotStuck in roster_4p1_cc and roster_4p1_noj_cc: the code's count gets
+stuck on an add. The question should have waited for those runs. Vote 212 is
+recorded as answered on a refuted premise and will be asked again.
+
+What the add shows: in 4p1_cc the old roster's pick does answer, and it is
+the scan-wide bound (sync.c sync_newest_past) that refuses, on the added
+device, which the old roster does not have. So prototype B, which raises the
+gen only past the picked roster's own devices and which I had measured on
+rm4 alone (clean, about 1M states), would not clear it. Prototype A was
+refuted by TLC (rm4 still red, rm4_cc newly red). Prototype C raises past
+every handle read and drops an answer when another content above it could
+have been acknowledged. It is written and parses; TLC has not run on it.
+
+Vote 213 narrowed vote 210: beyond tolerance, refuse only where the
+unreadable slots could change the answer. Not implemented.
+
+The operator moved the agents from Yip to Yap (e66028c73, 34b69ce8d). The
+two lease ledgers disagreed within the hour: Yip listed the workstation free
+while Astra held it on Yap. My wake hooks set YAP_ME in the main checkout's
+settings, which every worktree's session also loads, so aux had a waiter
+running under my name; corona found it. The hooks now test
+CLAUDE_PROJECT_DIR and set the name themselves. tools/thyla-selfcompact.sh
+no longer calls yip.
+
 ### 2026-12-15 18:15Z onward: (ej) round 2 clean; quorum_pick_faults finds the model counted a reservation too loosely
 
 **(ej) review round 2 (on `aaa1c5ca`): 0 P0, 0 P1, 0 P2, 3 P3.** The round-1 fixes
