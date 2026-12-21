@@ -6,13 +6,13 @@ title: "VMAs — the per-Proc address-space description, and where W^X is actual
 code: [kernel/vma.c, kernel/include/thylacine/vma.h, kernel/test/test_anon_merge.c]
 audit: hard
 guarded-by: [inv-i12, inv-i7, inv-i32, inv-i44]
-validated-by: [spec-cow, spec-capacity, prose, gate-smp]
+validated-by: [spec-cow, spec-capacity, spec-payer, prose, gate-smp]
 locks: [lock-vma]
 hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-08-03
-updated: 2026-10-19
+updated: 2026-11-14
 ---
 ## Purpose
 
@@ -29,12 +29,31 @@ tearing it down.
 ## Contract
 
 `vma_alloc(start, end, prot, burrow, offset)` mints a descriptor and takes a
-**mapping** reference on the Burrow. `vma_free` drops it. `vma_insert` links
+**mapping** reference on the Burrow. `vma_free` drops it. `vma_insert_in` links
 into an address space's sorted list or rejects an overlap (-1) or the VMA cap (`-T_E_NOMEM`, B-1a'
-round 4, F18); `vma_remove` unlinks, and extincts on a VMA its list does not
-hold (`vma_linked_in`, exact for a VMA in that list or in none);
+round 4, F18); `vma_remove_in` unlinks, and extincts on a VMA its list does not
+hold (`vma_linked_in`, exact for a VMA in that list or in none); `vma_insert_in`
+and `vma_remove_in` keep the space's `shared_maps` count of shared anonymous
+mappings (votes 120 + 122; the only two places a mapping is linked or unlinked,
+and a linked VMA's Burrow never changes, so the count is exact), and before the
+count drops `vma_remove_in` folds the share family's taint into the space's
+`guards_ever`, so a taint taken through another member outlives this space's
+mapping, and then lowers the count with a release store; the image join reads
+the count (acquire), the family and `guards_ever` without this lock (audit round
+37 P2-1: a clone holds it across its whole copy), so it sees the mapping or the
+fold, never neither (an `mprotect` split shrinks the original and inserts the
+pieces, a merge removes a piece beside its counted survivor, so the count never
+passes through zero while the bytes stay mapped; a `MAP_FIXED` replace of the
+last shared piece is an unmap, then a map). The fold sees every stamp that
+covers bytes this space read: a debugger writes a target only while holding it
+stopped, a stop needs the debug owner, and the attach stamps the family first;
+a full fence ahead of the fold orders this CPU's earlier user loads before its
+family and taint reads (audit round 38 F4 -- the range's uninstall, a broadcast
+TLBI and DSB, gives the same order, but the fence keeps the fold from relying
+on its caller);
 `vma_lookup` finds the VMA covering an address; `vma_find_gap` finds somewhere
-to put a new one; `vma_drain` tears the whole list down at Proc death.
+to put a new one; `vma_drain_in` tears the whole list down when the address
+space's last owner drops it.
 
 DISTRO D-3 added three operations for file-backed phenotype mmap.
 `vma_replace_range_in` is the **MAP_FIXED replace** primitive -- since B-1a' the
@@ -83,12 +102,17 @@ chain, on `deferred_free_next`, of Burrows whose last mapping went, for
 its detach's errno; and `vma_drain_in` hands `burrow_free_deferred` its whole
 chain in one call (the function walks `deferred_free_next` itself since B-1a').
 
-**Five rejections at `vma_alloc`**, and the order they are written in is not
+`vma_args_ok` answers the rejections below without allocating, so a caller can
+tell a refused shape from a slab shortfall, `vma_alloc`'s other NULL. `burrow_map_in`
+does.
+
+**Six rejections at `vma_alloc`**, and the order they are written in is not
 the order they matter in:
 
 | rejected | why |
 |---|---|
 | `WRITE \| EXEC` | [[inv-i12]] — **the single user-side W^X gate** |
+| `EXEC` over a FILE Burrow outside the exec class (`!file_exec`) | [[inv-i36]] -- the fault arm syncs a FILE page by its Burrow's class, so an executable mapping of any other Burrow would fetch pages no fill synced; a protect never adds X, so this constructor is the one gate (audit round 32 F2) |
 | `WRITE` without `READ` | AArch64 has no write-only AP encoding, so a W-only request would silently map *readable*. Rejecting keeps the VMA's prot and the PTE's meaning identical |
 | `start >= end`, misalignment | a range that is not a range |
 | null Burrow | a mapping with nothing behind it (except a guard — below) |
@@ -106,7 +130,7 @@ page to fault; promoting at the one constructor keeps them so. The ceiling
 
 A **guard VMA** is the deliberate exception to the last: `prot == 0`, no
 Burrow, existing only to occupy address space. Two things follow from prot 0
-and both are wanted — `vma_insert`'s overlap rejection keeps anything else out
+and both are wanted — `vma_insert_in`'s overlap rejection keeps anything else out
 of the range, and the fault handler's permission check fails for read, write
 *and* instruction alike, so it returns before it can dereference the null
 Burrow. That is the unmapped page below the user stack: an overflow faults
@@ -120,7 +144,18 @@ interval tree would be more machinery than the problem has.
 
 The sortedness buys three things beyond insertion order. `vma_lookup` can stop
 early: once a node starts above the target, no later node can contain it.
-`vma_insert` finds its slot and detects overlap in the same single pass.
+`vma_insert_in` finds its slot and detects overlap in the same single pass.
+`vma_insert_after_in` is the same insert for a caller that already knows the
+slot -- right after a cursor mapping in the list, or at the head for NULL: it
+compares only the cursor and its successor, which is exact because every
+mapping before the cursor ends before it starts and every one after the
+successor starts after it, and refuses with -1 when the span does not fit
+there. Both share one link half (`vma_link_in`: the I-32 VMA charge, the link,
+the shared-map count, the merge bias), so the cap and the count cannot drift
+between them. The fork builds its child through the cursor form, in the
+parent's order, which makes a clone linear in the parent's mappings
+([[sub-kernel-addrspace]] Performance); before it each child mapping was a walk
+from the head, quadratic in the region count.
 `vma_find_gap` is a single forward sweep carrying a candidate base that jumps
 past each blocking VMA — first-fit, lowest gap, one pass.
 
@@ -164,7 +199,8 @@ nothing, not even a PTE.
 
 *Phase 2 uninstalls the range's leaf PTEs* (`vma_uninstall_range_in(as, ..)`:
 the range clear mapping by mapping, so a FILE mapping's leaves refund the
-holder's charge -- the round-2 close, `addrspace_uncharge_file` -- by subtree,
+holder's charge -- the round-2 close, `addrspace_uncharge_file` -- and a
+non-payer's shared anonymous leaves refund the sharer's -- by subtree,
 reclaiming the tables it empties -- [[sub-kernel-mmu]]) BEFORE any page is freed or any mapping
 changes: hardware resolves a PTE without `as->lock`, so a stale PTE or TLB
 entry would alias a recycled page.
@@ -178,7 +214,10 @@ names the slots -- because the only refund paths walk mappings and the
 Burrow's own free is Proc-agnostic, so a slot that stopped being mapped while
 still resident would be charged for the rest of the address space's life
 (`capacity.tla`'s `NoOrphan`; the B-1a audit's F5, and the piece-detach bug
-before it). Then the shape. A WHOLE mapping goes through `vma_remove_in` +
+before it). An `ANON_SHARED` mapping's overlap is never released
+(`lazy_release_admits` names `ANON_LAZY` alone): another space may still map
+those slots, and the pages go with the Burrow, refunded through its payer
+record ([[spec-payer]]'s `NoFreedLeaf`; [[sub-kernel-burrow]]). Then the shape. A WHOLE mapping goes through `vma_remove_in` +
 `vma_free_settled_deferred`, its Burrow chained onto `*out_dead` if that drop
 was the last, with a NULL `settle_as` (settle nothing: the form
 `vma_free_deferred` spells) unless it is the eager case below; a `SHARED_IN`
@@ -245,7 +284,7 @@ path the boundary did not see. The precheck is the whole refusal set, decided
 BEFORE the first mutation: a malformed range or word (`-T_E_INVAL`); a hole, a
 guard, or no room for the split pieces (`-T_E_NOMEM`); a shared-in mapping, a
 CODE alias, a hardware mapping (MMIO / DMA / HOSTMEM -- `reprotect_admits`
-admits only ANON, ANON_LAZY and FILE), or a `prot` above the ceiling
+admits only ANON, ANON_LAZY, ANON_SHARED and FILE), or a `prot` above the ceiling
 (`-T_E_ACCES`). A refusal leaves every mapping exactly as it was, which is
 STRONGER than Linux, where a failed `mprotect` may have changed part of the
 range.
@@ -290,6 +329,32 @@ the NEW prot ([[sub-kernel-fault]] step 2: refused at none, read-only at R,
 writable at RW). A resident page costs one re-fault and nothing else: its slot
 and its charge stay, as Linux keeps a PROT_NONE mapping's contents;
 `SYS_BURROW_DECOMMIT` is how pages are returned.
+
+### A payer mapping pays no leaf (2026-11-13; operator vote 118; votes 117 + 119 on 2026-11-14)
+
+`VMA_FLAG_PAYER` marks a mapping of a record-paid Burrow -- a private image
+([[sub-kernel-image]]) or shared anonymous memory -- in the space that pays
+for its pages ([[sub-kernel-burrow]]). Its leaves are installed uncharged
+([[sub-kernel-fault]]), and `vma_uninstall_range_in` refunds none of them; an
+unflagged mapping's leaves are refunded per type, a FILE leaf through
+`addrspace_uncharge_file` and an ANON_SHARED leaf through
+`addrspace_uncharge_pages` (the fault charged it as anon data). Only two
+places set it:
+
+- `vma_payer_mark_fresh` flags a just-allocated mapping, which holds no
+  leaf, when its Burrow carries a payer record and the payer is the space
+  being mapped into (no type test: the record is the fact). `burrow_map_in`
+  and `vma_replace_range_in` call it after `vma_alloc`.
+- `vma_payer_adopt_in`, under `as->lock`, runs when a space has become
+  the payer by a hand-over. It uninstalls every leaf of each of the space's
+  unflagged mappings of the Burrow, each refunded because the mapping is still
+  unflagged, and then flags them.
+
+It is never derived onto an existing mapping: that mapping's leaves were
+charged, and their uninstall must refund them. A split piece copies it with
+the rest of `flags`, since the piece's leaves were installed under it.
+`clone_one_vma` keeps only the ceiling, so a fork's child is a holder, not the
+payer. It is one of the `VMA_FLAG_STATE_MASK` bits.
 
 ## Data structures
 
@@ -351,7 +416,7 @@ list rather than two views of it. [[lock-vma]] moved with it.
 
 **That lock serializes this list**, and every mutator holds it: the
 attach and share paths, the detach and share-teardown paths, and — since G-3 —
-`vma_drain` itself, which retired its lockless exemption when the weft reaper
+`vma_drain_in` itself, which retired its lockless exemption when the weft reaper
 gained a cross-Proc reclaim that holds a *target's* lock across a
 multi-millisecond unmap loop. The reaper is why draining now takes a lock it is
 otherwise uncontended on.
@@ -397,7 +462,7 @@ F5 caught the split's replace-free. It is latent today only because `/bin` execs
 come from the non-sleeping devramfs; it becomes live for a 9P-paged exec text
 Burrow (D-4/D-5).
 
-**The header does not say this, and the gap has widened.** `vma_insert`'s
+**The header does not say this, and the gap has widened.** `vma_insert_in`'s
 docblock still reads "Phase 5+ multi-thread Procs need a per-Proc lock around the
 list; documented as a trip-hazard when added" — while `vma_find_gap`'s docblock,
 twenty-five lines below it in the same file, instructs the caller to hold the lock
@@ -511,7 +576,7 @@ cut and decides every refusal in phase 1 (a refusal after the uninstall costs a
 re-fault; one after a release costs an orphan); that any path freeing a Burrow under
 `as->lock` routes through the deferred free (a FILE Burrow's `spoor_clunk`
 sleeps) and never drops the `out_free` it is handed; and that every new mutator
-takes `vma_lock` — the header will not tell you to.
+takes `as->lock` — the header will not tell you to.
 
 Since B-1a, five more: that `vma_reprotect_precheck_in` refuses exactly the
 set `vma_reprotect_range_in` cannot handle (the second runs the first, so a
@@ -534,13 +599,13 @@ region survives on this Proc's own claim, and that a TRIMMED eager mapping
 refunds nothing; that the
 headroom formula counts the removals the range makes before the piece it adds
 (and the caller's `extra_vmas`), so `vma_replace_range_in`'s insert stays
-infallible; and that no caller loops the exact-match removers (`vma_remove` /
+infallible; and that no caller loops the exact-match removers (`vma_remove_in` /
 `burrow_unmap`) over a range -- they remain whole-mapping removers for the
 paths that own a whole mapping, and the range core is the only cutter.
 
 A separate rule governs the geometry-driven *removers* rather than this file's
 own arithmetic: **`vma_detach_range_in` removes by geometry alone (as
-`vma_remove` / `burrow_unmap` match by it), so any syscall that hands it a
+`vma_remove_in` / `burrow_unmap` match by it), so any syscall that hands it a
 user-supplied `(vaddr, length)` must decide that the caller is entitled to
 unmap what lies THERE before the range runs.**
 `SYS_BURROW_DETACH` decides it by **identity** (ARCH 6.5, operator-ratified
@@ -652,7 +717,7 @@ fails. All three were sabotage-measured.
 
 ## Tests
 
-`kernel/test/test_vma.c` — eleven unit tests exercising this file directly: the four `vma_find_gap` tests (`vma.find_gap_smoke`, `_no_fit`, `_constraints`, `_straddle`), and
+`kernel/test/test_vma.c` — twelve unit tests exercising this file directly: the four `vma_find_gap` tests (`vma.find_gap_smoke`, `_no_fit`, `_constraints`, `_straddle`), and
 `vma.alloc_free_smoke` (alloc/free; the `vma_total_allocated`/`_freed` counters
 advance), `vma.alloc_constraints` (the rejections — zero-length, reversed,
 unaligned, `WRITE|EXEC`, null Burrow — each return NULL),
@@ -662,9 +727,18 @@ overlaps return -1; an adjacent range touching at a boundary is accepted — the
 half-open semantic), `vma.insert_sorted_invariant` (insert in mixed order, walk
 ascending), `vma.drain_releases_all` (insert four, drain, assert
 `burrow_mapping_count` returns to baseline — the `vma_alloc` <-> `burrow_map`
-symmetry), and `vma.linked_in_tracks_the_list` (the predicate the remove guard
+symmetry), `vma.linked_in_tracks_the_list` (the predicate the remove guard
 asks, over a never-inserted, sole, head, interior and tail VMA, each removed
-shape, and a forged predecessor and successor). `vma.range_is_mapped` (`test_capacity.c`, B-1b): a four-page
+shape, and a forged predecessor and successor), and
+`vma.insert_after_checks_neighbours` (the cursor insert: the cursor check
+refuses an overlap and a span that belongs before the cursor, the successor check
+an overlap and a span that belongs PAST the successor while overlapping nothing --
+the leg a mere overlap test would pass (audit round 39 F2) -- each refused span
+then fits at its own cursor, a span touching its neighbour's end fits, the list
+ends sorted with every back link right, and no insert walks --
+`g_vma_insert_steps_for_test`, which counts every node `vma_insert_in`'s walk
+visits on the thread named in `g_vma_insert_steps_owner_for_test`, so no other
+Proc's insert moves a witness's count). `vma.range_is_mapped` (`test_capacity.c`, B-1b): a four-page
 reservation answers whole / part true and past / below / empty false; with the
 middle two pages detached, across the hole false and each remnant true; and
 the decommit core over the same shape -- across the hole `T_E_NOMEM`, a
@@ -764,8 +838,9 @@ and successors) and clears each one's share of the range with
 `mmu_uninstall_user_range` (which returns the valid leaves it cleared since
 the close); a FILE mapping's count is refunded to the space
 (`addrspace_uncharge_file`: the Image cache's pages are charged to each holder
-per leaf the fault installs, [[sub-kernel-fault]]), every other type's pages
-settle with their own release. Tables the range empties are reclaimed as
+per leaf the fault installs, [[sub-kernel-fault]]), as is an ANON_SHARED
+mapping's that is not the payer's (`addrspace_uncharge_pages`, since
+2026-11-14); every other type's pages settle with their own release. Tables the range empties are reclaimed as
 before; guards and holes cost nothing; the caller holds `as->lock`. The
 refund can never exceed the charge because every FILE leaf install charges
 first and refunds itself when the leaf was already there, and no other path
@@ -881,3 +956,13 @@ same Burrow in one space, which merges.
 
 [[moc-kernel-memory]] · [[sub-kernel-fault]] · [[sub-kernel-mmu]] ·
 [[sub-kernel-burrow]] · [[inv-i12]] · [[inv-i7]] · [[inv-i32]]
+
+## Private ring sharing and fork exclusion
+
+VMA_FLAG_PRIVATE_RING is kernel-only state, preserved by protect and splitting.
+COW clone omits every tagged piece before its ordinary kind dispatch, including
+read-only aliases. Ordinary registered I/O buffers must never receive this tag;
+they keep existing clone semantics. No user mapping flag or permission ceiling
+is added. Native split/clone tests and two intended source mutations distinguish
+private omission from accidentally omitting ordinary lazy buffers.
+

@@ -46,9 +46,6 @@ pub enum ParseErrorKind {
     /// `<<"TAG` opened but the matching closing `"` was not found
     /// before end-of-line.
     UnterminatedHeredocTag,
-    /// `=~ /pat` opened but the matching `/` was not found before
-    /// EOF or newline.
-    UnterminatedRegex,
     /// `$` was followed by no name at top-level scan position.
     EmptyVarName,
     /// `$#` with no name following.
@@ -77,6 +74,9 @@ pub enum ParseErrorKind {
     /// The token stream ended mid-construct (after an `if (`, after
     /// `let`, etc.). `expected` describes what was being parsed.
     UnexpectedEof { expected: &'static str },
+    /// The same inside a closed group or a substitution, where no further line can supply
+    /// it: only `UnexpectedEof` tells the line editor to wait for more.
+    UnexpectedEndOfExpr { expected: &'static str },
     /// A bare identifier was required (after `let`, after `fn`, as
     /// the loop variable in `for (NAME in ...)`) but the token was
     /// something else (a keyword, an operator, a quoted string, ...).
@@ -150,9 +150,10 @@ pub enum ParseErrorKind {
     /// Input nesting exceeded the parser's recursion bound -- either the
     /// `()`/`{}` bracket nesting within one token stream (subshells, brace
     /// blocks, control-flow bodies, arith groups) or the `$(...)` command-
-    /// substitution re-lex depth. A graceful error rather than overflowing
-    /// the 256 KiB EL0 stack into a guard-page snare:segv (which would kill
-    /// the shell Proc -> logout). See PARSE_MAX_NESTING / PARSE_MAX_RELEX.
+    /// substitution re-lex depth, or the stack itself when those multiply. A
+    /// graceful error rather than overflowing the EL0 stack into a guard-page
+    /// snare:segv (which would kill the shell Proc -> logout). See
+    /// PARSE_MAX_NESTING / PARSE_MAX_RELEX and `crate::stack`.
     RecursionLimit,
 }
 
@@ -180,7 +181,6 @@ impl fmt::Display for ParseError {
             ParseErrorKind::UnterminatedHeredocTag => {
                 f.write_str("unterminated heredoc tag (missing closing `\"`)")
             }
-            ParseErrorKind::UnterminatedRegex => f.write_str("unterminated regex literal"),
             ParseErrorKind::EmptyVarName => f.write_str("empty variable name after `$`"),
             ParseErrorKind::EmptyVarLenName => f.write_str("empty variable name after `$#`"),
             ParseErrorKind::EmptyVarNoSplitName => f.write_str("empty variable name after `$\"`"),
@@ -192,6 +192,9 @@ impl fmt::Display for ParseError {
             }
             ParseErrorKind::UnexpectedEof { expected } => {
                 write!(f, "unexpected end of input; expected {}", expected)
+            }
+            ParseErrorKind::UnexpectedEndOfExpr { expected } => {
+                write!(f, "unexpected end of expression; expected {}", expected)
             }
             ParseErrorKind::ExpectedIdent => f.write_str("expected an identifier"),
             ParseErrorKind::EmptyPipelineElement => {

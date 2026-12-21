@@ -7,6 +7,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -20,12 +21,47 @@ func gitOut(root string, args ...string) string {
 	return string(out)
 }
 
+// mergedParents: the commits a merge in progress brings in (MERGE_HEAD), none
+// outside a merge.
+func mergedParents(root string) []string {
+	p := strings.TrimSpace(gitOut(root, "rev-parse", "--git-path", "MERGE_HEAD"))
+	if p == "" {
+		return nil
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(root, p)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	return strings.Fields(string(b))
+}
+
+// takenFrom: whether the staged file is, byte for byte, one of the merged
+// parents' copy. A note both sides added stands as either wrote it; a third
+// text, or a merge's own edit, is a change like any other.
+func takenFrom(root string, parents []string, path string) bool {
+	if len(parents) == 0 {
+		return false
+	}
+	staged := strings.TrimSpace(gitOut(root, "rev-parse", "-q", "--verify", ":"+path))
+	for _, c := range parents {
+		if staged != "" && staged ==
+			strings.TrimSpace(gitOut(root, "rev-parse", "-q", "--verify", c+":"+path)) {
+			return true
+		}
+	}
+	return false
+}
+
 func stagedChecks(root string, reg *Registry) (fails, warns []string) {
 	entries := stagedEntries(root)
 	stagedPaths := map[string]bool{}
 	for _, e := range entries {
 		stagedPaths[e.path] = true
 	}
+	parents := mergedParents(root)
 	addedChgRaw := ""
 	for _, e := range entries {
 		if e.st == "A" && strings.HasPrefix(e.path, "vault/record/changes/") {
@@ -34,6 +70,9 @@ func stagedChecks(root string, reg *Registry) (fails, warns []string) {
 	}
 	for _, e := range entries {
 		if e.st != "M" || !strings.HasPrefix(e.path, "vault/record/") {
+			continue
+		}
+		if takenFrom(root, parents, e.path) {
 			continue
 		}
 		oldRaw := gitOut(root, "show", "HEAD:"+e.path)

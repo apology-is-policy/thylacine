@@ -16,7 +16,9 @@
 #include <thylacine/types.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/rendez.h>   // 8a-1b-beta: embedded per-Thread debug_rendez
+#include <thylacine/poll.h>     // table_owed, lock_owed
 
+struct CpuSched;
 struct Proc;
 struct Rendez;
 struct exception_context;   // 8a-1c: /proc/<pid>/regs trapframe pointer (debug_trapframe)
@@ -42,8 +44,9 @@ _Static_assert(THREAD_STATE_INVALID == 0,
                "(P2-A audit R4 F46 close)");
 
 // Thread.caught_wait (ARCH 8.8.3). NONE: not in a wait, so the thread reaches
-// an EL0-return tail soon. UNWINDS: in a wait a caught note unwinds. HOLDS: in
-// a wait that rides a caught note out, which the posting walk never designates.
+// an EL0-return tail soon. UNWINDS: in a wait a caught note unwinds, from the
+// moment a table governs the Proc. HOLDS: in a wait that rides a caught note out,
+// which the posting walk never designates.
 enum caught_wait {
     CAUGHT_WAIT_NONE    = 0,
     CAUGHT_WAIT_UNWINDS = 1,
@@ -68,9 +71,9 @@ struct Thread {
     // cpu_switch_context call saves into it.
     struct Context     ctx;
 
-    // Kernel stack. 16 KiB usable (THREAD_KSTACK_SIZE) + 16 KiB guard,
-    // allocated as one 32 KiB order-3 chunk via alloc_pages; the bottom
-    // THREAD_KSTACK_GUARD_PAGES are mapped no-access. kstack_base is the
+    // Kernel stack. 32 KiB of the stack range (mmu.h): the low 16 KiB are never
+    // mapped and the high 16 KiB (THREAD_KSTACK_SIZE) are four pages, which may
+    // sit anywhere in RAM, so kva_to_pa means nothing here. kstack_base is the
     // LOW address (guard base); ctx.sp is set to kstack_base +
     // THREAD_KSTACK_TOTAL_SIZE (the top) on thread_create and grows down
     // through the 16 KiB usable region, faulting into the guard on overflow.
@@ -82,10 +85,9 @@ struct Thread {
     // cpu_switch_context on a host-stalled secondary -> buddy-LIFO recycle of
     // the slot+kstack -> the stalled CPU's late register-save corrupts the
     // recycled thread's ctx.sp -> wild SP faults in its own guard). Fixed by
-    // the on_cpu gate in thread_free (DEBUGGING-PLAYBOOK 6.12). Separately,
-    // a dedicated per-CPU exception/IRQ stack is still NOT implemented (a
-    // kernel IRQ builds its frame on the interrupted thread's own kstack);
-    // that is unrelated to #788 and remains a documented future hardening.
+    // the on_cpu gate in thread_free (DEBUGGING-PLAYBOOK 6.12). A kernel IRQ
+    // builds its frame on the interrupted thread's own kstack; only a frame
+    // that would land in the guard goes elsewhere (vectors.S el1h_sync).
     void              *kstack_base;
     size_t             kstack_size;
 
@@ -107,6 +109,12 @@ struct Thread {
     u32                band;            // SCHED_BAND_* (sched.h)
     struct Thread     *runnable_next;
     struct Thread     *runnable_prev;
+    // The CPU whose run tree links this thread (in its band list or as its
+    // head); NULL when none does. Written only under that CPU's run-tree lock,
+    // by insert_sorted and unlink, so a match read under a CPU's lock is exact:
+    // the links alone cannot say which CPU's tree holds a thread that has a
+    // neighbour.
+    struct CpuSched   *run_tree_owner;
 
     // P2-Bb + #811 (ARCH §8.8.1): rendez backref. NULL when not sleeping on a
     // Rendez. ONLY the owning Thread mutates it -- SET at register (in sleep /
@@ -180,23 +188,24 @@ struct Thread {
     // constants + energy model are the deferred EAS tuning (ARCH §8.4.4 "the
     // verification boundary"), landing on real heterogeneous hardware. Occupies
     // the 4 bytes of on_cpu/cpu_pinned tail padding before timerwait_next -- no
-    // struct-size change (the _Static_assert below still pins 1136).
+    // struct-size change.
     u32                util;
 
-    // P5-tsleep: deadline-bounded Rendez sleep. A thread inside a
-    // deadlined tsleep() is linked onto the global timer-wait list
-    // (kernel/sched.c) via timerwait_{next,prev}; sched_tick() scans
-    // that list on every timer fire and wakes any thread whose
-    // sleep_deadline has passed. sleep_deadline is an architectural-
-    // counter value (timer_get_counter units, 0 = unset); sleep_timedout
-    // is set by the timeout wake so tsleep's resume can return
-    // TSLEEP_TIMEDOUT. All four fields are touched only under the
-    // timer-wait lock and r->lock; both links NULL when the thread is
-    // not in a deadlined tsleep. Modeled by specs/tsleep.tla.
+    // P5-tsleep, C8b: deadline-bounded Rendez sleep. A thread inside a
+    // deadlined tsleep() is linked on one per-CPU timer base (kernel/sched.c)
+    // via timerwait_{next,prev}, sorted by sleep_deadline, an architectural-
+    // counter value (timer_get_counter units, 0 = unset). The links and the
+    // deadline are touched only under the base's lock; a wake leaves them, and
+    // the thread unlinks itself as it runs. sleep_timedout is set by the
+    // timeout wake, under r->lock, so tsleep's resume can return
+    // TSLEEP_TIMEDOUT. timer_base_cpu is the base's CPU + 1, 0 when on none,
+    // written under that base's lock and read without it by the owner.
+    // Modeled by specs/tsleep.tla.
     struct Thread     *timerwait_next;
     struct Thread     *timerwait_prev;
     u64                sleep_deadline;
     bool               sleep_timedout;
+    u16                timer_base_cpu;
 
     // P6-pouch-threads (sub-chunk 9): clear-child-tid address — the
     // user-VA of a 4-byte word the kernel atomically zeroes + torpor-
@@ -229,13 +238,14 @@ struct Thread {
     // P6-pouch-signals-impl (sub-chunk 13a): note-delivery state per Thread.
     //
     // `note_mask`  — bit per NOTE_BIT_* (see <thylacine/notes.h>). Bit set
-    //                means this Thread defers delivery of that note (queue
-    //                entry is left in place; another Thread of the Proc, or
-    //                a future unmask, picks it up). Written ONLY by the owning
-    //                thread: SYS_NOTE_MASK, the phenotype rt_sigprocmask row,
-    //                the Linux delivery store, and the sigreturn restore --
-    //                never while that thread is inside a sleep/tsleep/torpor
-    //                (the lock-free read in thread_die_pending relies on this).
+    //                defers that note (the entry stays queued for a peer or a
+    //                later unmask). Before the thread is linked its creator
+    //                writes it (rfork_internal, both spawn arms; the link's lock
+    //                release orders that store); after, ONLY the owner writes
+    //                it: SYS_NOTE_MASK, the phenotype rt_sigprocmask row, SYS_NOTE_WAIT
+    //                before its wait, a delivery's store, SYS_NOTED's restore, the
+    //                tail's -- never inside a sleep/tsleep/torpor (thread_die_pending
+    //                relies on this).
     //
     // `in_handler` — true while an async note handler is RUNNING on this
     //                Thread (between the EL0-return-tail dispatch and the
@@ -255,6 +265,10 @@ struct Thread {
     //                  SYS_NOTED syscall's exception_context.
     u64                note_mask;
     bool               in_handler;
+    // enum caught_wait: the kind of wait the thread is in, published under its
+    // wait_lock on entry to sleep/tsleep, where the walk re-checks a pick.
+    // Owner-written; KP_ZERO is CAUGHT_WAIT_NONE.
+    u8                 caught_wait;
     // ARCH 8.8.3 (dec-2026-10-12-note-target): the caught-note families the
     // posting walk claimed on this thread's behalf -- a designation, the
     // walk's choice of who takes the note. The walk sets bits under this
@@ -263,24 +277,35 @@ struct Thread {
     // exit), and thread_caught_note_claim turns one into note_claim when it
     // unwinds. Atomic: written across threads. KP_ZERO; not rfork-propagated;
     // exec clears it.
-    u8                 note_target;
-    // enum caught_wait: the kind of wait the thread is in, published under its
-    // wait_lock on entry to sleep/tsleep, where the walk re-checks a pick.
-    // Owner-written; KP_ZERO is CAUGHT_WAIT_NONE.
-    u8                 caught_wait;
-    u8                 _pad_in_handler[5];   // explicit 8-byte alignment
+    u16                note_target;
+    // The user-pool pages this thread's kernel memory is charged as (ARCH
+    // 7.3.5): THREAD_POOL_PAGES, or 0 for a kproc thread that is the reserve's.
+    // Set at create, before anything can free the thread; returned once, by
+    // thread_destroy. Carved from in_handler's pad -- no size change.
+    u8                 pool_pages;
+    // NOTE_WF_* (notes.h), for the call in hand: SYS_NOTE_WAIT and the phenotype's
+    // rt_sigsuspend and rt_sigtimedwait set them, and the EL0-return tail ends them.
+    // Owner-only; KP_ZERO; a fork, being a call of its own, never sees them set.
+    u8                 note_wait_flags;
+    // ARCH 7.6.4: the note families posted at this thread by name (tkill,
+    // tgkill, pthread_kill, raise). No other thread can take them, whatever its
+    // mask. A poster sets a bit holding the Proc's threads_lock; the owner's
+    // tail, or a discard or the self-managing mark holding that lock, clears it,
+    // each by an atomic op whose old value says who took the note. q->lock does not guard it. KP_ZERO;
+    // not inherited by a spawn or a fork; survives exec, as the queue does.
+    u16                note_direct;
     u64                note_saved_regs[31];   // x0..x30
     u64                note_saved_sp_el0;
     u64                note_saved_elr;
     u64                note_saved_spsr;
-    // The PRE-handler note_mask, saved by the phenotype delivery path beside
-    // the register block and restored by the phenotype's rt_sigreturn -- the
-    // kernel-side twin of the frame's uc_sigmask (the frame is written for
-    // reading; this is what the restore reads). Meaningful only while
-    // in_handler is true AND the delivery was the Linux path; the native
-    // path neither writes nor restores it (a native handler's mask change
-    // persists past noted). Part of the handler-execution snapshot a fork
-    // from inside a handler copies to the child.
+    // The mask to put back (ARCH 8.8.3). While in_handler: the mask the interrupted
+    // code ran under, which every delivery writes beside the register block and
+    // SYS_NOTED's restore reads, on both phenotypes -- the kernel-side twin of a Linux
+    // frame's uc_sigmask (the frame is written for reading). While NOTE_WF_MASK_HELD:
+    // the mask a wait of SYS_NOTE_WAIT replaced, which its handler's return or its
+    // tail puts back. Never both: such a wait holds the slot only outside a handler.
+    // Part of the handler-execution snapshot a fork from inside a handler copies to
+    // the child.
     u64                note_saved_mask;
     // SYS_NOTED(NDFLT) needs to know the note name to apply the default
     // action (`exits(name)` for the v1.0 supported set). Captured at
@@ -297,7 +322,7 @@ struct Thread {
     // takes a peer's wait_lock to READ rendez_blocked_on and wake it, so the
     // cascade-vs-register read/write is serialized (acquire/release on
     // group_exit_msg alone loses the wakeup in the miss case). wait_lock is
-    // the OUTERMOST wait-lock: order wait_lock -> g_timerwait.lock -> r->lock,
+    // the OUTERMOST wait-lock: order wait_lock -> a timer base's lock -> r->lock,
     // and it is NEVER held across sched() (a sleeper that held it would
     // deadlock the cascade). Zero (KP_ZERO from the SLUB cache) == unlocked,
     // so no explicit init is needed.
@@ -427,7 +452,7 @@ struct Thread {
     // stepping (the step-over-breakpoint dance: a thread stopped AT a bp would
     // re-trap on the resume instead of stepping, so switch_in loads that bp
     // disabled for this thread's step). Both set only while the target is
-    // fully-stopped (the `step` verb, under g_proc_table_lock) + on the local
+    // fully-stopped (the `step` verb, under the target's threads_lock) + on the local
     // CPU under IRQ-mask; read (ACQUIRE) in the ctx-switch install. KP_ZERO inits
     // them (not stepping); NOT propagated by rfork.
     bool               debug_ss_armed;
@@ -500,32 +525,28 @@ struct Thread {
     // padding before debug_stepover_va -- no size change.
     bool               note_interruptible;
 
-    // ARCH 8.8.3: the caught-note families whose unwind this thread claimed
-    // (thread_caught_note_claim), mirrored in proc_flags' claim sub-field. A
-    // claim ends at the thread's next EL0-return tail, delivered or not
-    // (notes_deliver_at_el0_return releases it). Owner-only; KP_ZERO inits it
-    // 0; not rfork-propagated; exec clears it. Also fits that padding.
-    u8                 note_claim;
-
     u64                debug_stepover_va;
 
     // prowl-1 (docs/PROWL-DESIGN.md section 3.1; I-8/I-17 untouched): cumulative
     // on-CPU time telemetry. run_ns accumulates (now - switched_in_at) at every
-    // switch-OUT; the per-Proc cpu_ns a /proc reader reports is the sum over
-    // p->threads (proc_cpu_ns, under g_proc_table_lock). READ-ONLY -- NO
+    // switch-OUT and at every tick the thread is running on (so a thread that
+    // keeps its CPU is charged within a tick); the per-Proc cpu_ns a /proc reader reports is the sum over
+    // p->threads (proc_cpu_ns, under p->threads_lock). READ-ONLY -- NO
     // scheduling decision reads run_ns, so EEVDF placement / the vd_t math /
     // liveness / latency are byte-unchanged; this is telemetry, not policy.
     //
-    // Concurrency: run_ns is written ONLY by this thread's own switch-out, which
-    // runs on exactly one CPU at a time (I-21 on_cpu -- a thread is never on two
-    // CPUs), so there is a single writer. A cross-Proc reader (devproc / devctl)
+    // Concurrency: run_ns is written at this thread's own switch-out and by
+    // the tick that interrupts it, both on the one CPU it is running on with
+    // IRQs masked (I-21 on_cpu -- a thread is never on two CPUs), so there is
+    // a single writer at a time. A cross-Proc reader (devproc / devctl)
     // uses __atomic_load_n and the writer __atomic_store_n for a coherent
     // snapshot -- the page_count/thread_count lockless-reader pattern. RELAXED
     // is sufficient: the value is a monotonic counter the reader diffs across
     // polls (htop's method); no other memory is ordered against it.
     //
-    // switched_in_at is the last switch-IN timestamp (timer_now_ns). It is
-    // owner-local -- set at switch-in and read at switch-out, both on this
+    // switched_in_at is the instant run_ns was last brought up to (the last
+    // switch-IN, or the last tick's fold; timer_now_ns). It is owner-local --
+    // set at switch-in and by the tick, read at switch-out, all on this
     // thread's own CPU (a thread does not migrate WHILE running) -- so it needs
     // no atomics. 0 == "never switched in": the boot thread + the per-CPU idles
     // become current WITHOUT a sched() switch-in stamp, so their first switch-out
@@ -582,7 +603,14 @@ struct Thread {
     u64                nsleeps;
     u64                nmigrations;
     u16                last_cpu;
-    u16                _pad_prowl3[3];
+    // ARCH 8.8.3: the caught-note families whose unwind this thread claimed
+    // (thread_caught_note_claim), mirrored in Proc.note_caught's claim half. A
+    // claim ends at the thread's next EL0-return tail, delivered or not
+    // (notes_deliver_at_el0_return releases it). Owner-only; KP_ZERO inits it
+    // 0; not rfork-propagated; exec clears it. Carved from this pad when a
+    // family word outgrew the byte beside note_interruptible.
+    u16                note_claim;
+    u16                _pad_prowl3[2];
 
     // Task #96: the FP/SIMD half of the note-delivery context save.
     //
@@ -607,10 +635,57 @@ struct Thread {
     // _Alignas(16) is REQUIRED, not decorative: fp_save_area/fp_restore_area
     // reach it with STP/LDP (SIMD&FP) pair instructions.
     _Alignas(16) u8    note_saved_fp[FP_AREA_SIZE];
+
+    // The walks this thread owes while it holds g_proc_table_lock
+    // (proc_wake_or_owe), drained by its proc_table_lock_release before the
+    // release returns (specs/poll_owed.tla ChainDrained): empty whenever the
+    // thread is outside the lock. Under g_proc_table_lock.
+    struct poll_owed_chain table_owed;
+
+    // The walks this thread owes while it holds a deferring lock (a 9P
+    // client's c->lock, g_dev9p_poll_lock), and how many it holds: the
+    // release that leaves it in none drains the chain (specs/poll_defer.tla
+    // ChainDrained). Only this thread touches either.
+    struct poll_defer_chain lock_owed;
+    u32                     defer_depth;
+
+    // ARCH 8.8.3, the kernel's restart. For the call in hand: may the tail re-issue
+    // it (note_restartable, set where note_interruptible is), did a wait of it
+    // unwind for a caught note (note_call_unwound, set by thread_caught_note_-
+    // unwinds, and not note_unwound, the 9P reader's), and the x0 it came in with
+    // (note_call_x0). syscall_dispatch_body sets them and the EL0-return tail
+    // ends them, so a tail reached from anything but a syscall finds them clear.
+    // Owner-only; KP_ZERO inits them; not rfork-propagated.
+    bool                    note_restartable;
+    bool                    note_call_unwound;
+    // Why this thread's last Dev.walk or walk_attrs returned NULL, as a T_E_* code, 0
+    // for a plain miss (dev_walk_failed, read by dev_walk; ERRORS.md ER-2). A slot, since
+    // c can be a shared Spoor and the query form has no nc, and only dev9p has a reason to
+    // give. Sits in defer_depth's trailing pad. Owner-only; KP_ZERO inits it; not rfork-propagated.
+    u16                     walk_errno;
+    u64                     note_call_x0;
+
+    // The account paying for pool_pages, with a reference for as long as it does.
+    // NULL exactly when pool_pages is 0. Set and cleared with pool_pages.
+    struct MemoryAccount   *pool_sponsor;
 };
 
-_Static_assert(sizeof(struct Thread) == 1760,
-               "notetarget carved note_target + caught_wait (2 x u8) from "
+_Static_assert(sizeof(struct Thread) == 1808,
+               "run_tree_owner (a pointer) went in after runnable_prev: 1792 -> "
+               "1808 (measured with -fdump-record-layouts); the thread cache "
+               "keeps 2 objects per 4 KiB slab. "
+               "Before that MM-1 appended pool_sponsor (a pointer), and item 11c appended "
+               "note_restartable + note_call_unwound (2 bools) + walk_errno (u16) "
+               "into defer_depth's trailing pad and note_call_x0 (u64) after it: "
+               "1776 -> 1792, with no pad; the thread cache keeps 2 objects per "
+               "4 KiB slab. "
+               "Before that the deferred-walk chunk appended lock_owed (a pointer) + "
+               "defer_depth (u32) after table_owed: 1760 -> 1776 (12 bytes + "
+               "4 trailing pad to the 16-byte alignment); the thread cache "
+               "keeps 2 objects per 4 KiB slab. "
+               "Before that the poll hook chunk appended table_owed (a pointer) after "
+               "note_saved_fp, into the 8 bytes of tail pad -- NO size change. "
+               "Before that: notetarget carved note_target + caught_wait (2 x u8) from "
                "in_handler's explicit pad -- no size change. "
                "aux item 7 (2026-08-17) inserted note_saved_mask (u64) after "
                "note_saved_spsr: every later field moves +8 and the 8-byte "
@@ -660,19 +735,29 @@ _Static_assert(__builtin_offsetof(struct Thread, magic) == 0,
 // Default kernel stack size per thread. 4 pages × 4 KiB = 16 KiB.
 // Matches ARCHITECTURE.md §7.3 (THREAD_STACK_SIZE = 16 KiB).
 //
-// P2-Dc adds a 4-page (16 KiB) guard region BELOW the kstack. Total
-// allocation per thread is 8 pages = 32 KiB at order=3 from buddy.
-// The guard pages are no-access in the kernel direct map (P3-Bca) — a
-// stack-overflow access faults, the exception handler reports it, and
-// extinction("kstack overflow") fires.
+// A 16 KiB guard BELOW the kstack, the same size though it costs nothing: it is
+// address space in the kernel stack range (mmu.h), with no memory behind it. A
+// span twice the stack's size, aligned to itself, is what lets vectors.S tell a
+// guard address from a stack address by one bit; and no frame the compiler lays
+// out jumps a guard that large.
 #define THREAD_KSTACK_SIZE         (16 * 1024)
 #define THREAD_KSTACK_GUARD_SIZE   (16 * 1024)
 #define THREAD_KSTACK_TOTAL_SIZE   (THREAD_KSTACK_SIZE + THREAD_KSTACK_GUARD_SIZE)
-#define THREAD_KSTACK_TOTAL_ORDER  3                  // 8 pages = 32 KiB
-#define THREAD_KSTACK_GUARD_PAGES  4                  // bottom 4 pages
+#define THREAD_KSTACK_PAGES        4u                 // what backs the usable half
+#define THREAD_KSTACK_GUARD_PAGES  4u                 // the guard's span, unbacked
 
-// Freed stacks kept with their guard still no-access, for the next create:
-// 1 MiB of the TCB reserve (phys.h) at most.
+#ifdef KERNEL_TESTS
+// A block as large as a stack's whole span, for fixtures that fake a stack in the
+// direct map.
+#define THREAD_KSTACK_TOTAL_ORDER  3
+#endif
+
+// What a user Proc's thread costs the user pool (mm/phys.h, ARCH 7.3.5): the
+// stack's pages plus one page for its slot. kproc's threads cost it nothing.
+#define THREAD_POOL_PAGES          (THREAD_KSTACK_PAGES + 1u)
+
+// Freed stacks kept mapped, for the next create: 512 KiB of the TCB reserve
+// (phys.h) at most.
 #define THREAD_KSTACK_CACHE_MAX    32
 
 // The kernel-stack WATERMARK (ARCH 8.12).
@@ -699,10 +784,18 @@ _Static_assert(__builtin_offsetof(struct Thread, magic) == 0,
 
 u32  thread_kstack_used(const struct Thread *t, u32 *budget_words);
 
+#ifdef KERNEL_TESTS
 // How many freed stacks the cache holds, and release every one of them to the
 // buddy (answers how many it released).
 u32  thread_kstack_cache_count(void);
 u32  thread_kstack_cache_drain(void);
+u32  thread_kstack_slots_in_use(void);   // the range's slots taken, cached stacks included
+u32  thread_kstack_pages_in_use(void);   // pages mapped in the range
+// Makes one step of the next new stack's making fail: 1 to THREAD_KSTACK_PAGES a
+// page, +1 the slot, +2 the map. Pending reads it back, 0 once it has fired.
+void thread_kstack_refuse_step(u32 step);
+u32  thread_kstack_refuse_pending(void);
+#endif // KERNEL_TESTS
 
 // "current thread" is held in TPIDR_EL1, the per-CPU OS-use register.
 // Accessed by inline mrs / msr — no function call overhead in the
@@ -769,8 +862,11 @@ struct Thread *thread_create_bootcpu_idle(void (*entry)(void), void *stack_top);
 // trampoline which then blr's `entry`. Adds to proc->threads list.
 //
 // Returns NULL on OOM (Thread alloc fail or kstack alloc fail; cleanup
-// is internal), or when the tid space is spent (thread_tid_space_spent: a
-// permanent refusal, not a retryable one).
+// is internal), when the user pool refuses the thread's charge (a non-exempt
+// Proc's thread costs THREAD_POOL_PAGES, ARCH 7.3.5), or when the id space is
+// spent (proc_id_space_spent: a permanent refusal, not a retryable one). A
+// Proc's first thread takes the pid as its tid; every later one draws a fresh
+// id (ARCH 7.3.4).
 //
 // `entry` takes no argument. For arg-passing (P2-D rfork), use
 // thread_create_with_arg below.
@@ -789,31 +885,48 @@ struct Thread *thread_create_with_arg(struct Proc *proc,
                                       void (*entry)(void *),
                                       void *arg);
 
+// A kproc kthread that works for `owner` (a Loom's SQPOLL poller): it lives
+// and dies in kproc, but its kernel memory is charged to the user pool as
+// `owner`'s thread would be, refused when the pool refuses `owner`. The charge
+// needs nothing of `owner` after the create: it returns when the thread is freed.
+struct Thread *thread_create_kthread_for(struct Proc *owner,
+                                         void (*entry)(void *),
+                                         void *arg);
+
 // P6-pouch-threads (sub-chunk 9): create a USER-mode Thread in `proc`.
 // Sibling of thread_create_with_arg, but instead of running `entry` in
 // EL1 the new thread will eret to EL0 at user_entry_va running on
 // user_sp_va, with x0 = user_arg and TPIDR_EL0 = user_tls_va.
 //
 // SLUB-allocates the Thread descriptor + 16 KiB kstack (same kstack
-// layout as the EL1-side helpers); ctx is laid out so the first
-// cpu_switch_context into the new thread lands at thread_user_trampoline,
-// which release-pairs sched_finish_task_switch + unmasks IRQs + erets
-// to EL0 at user_entry_va.
+// layout as the EL1-side helpers) and builds the thread's EL0 frame at the
+// top of the kstack; the first cpu_switch_context into the new thread lands
+// at thread_user_trampoline, which takes the EL0-return tail over that frame
+// (thread-model C7), so a thread spawned into a stopped Proc parks before its
+// first instruction.
 //
 // Caller-provided values are NOT validated here — the syscall handler
-// is responsible for the user-VA bound + alignment checks. The kernel
-// trampoline programs them verbatim into ELR_EL1 / SP_EL0 / TPIDR_EL0;
+// is responsible for the user-VA bound + alignment checks. They are
+// programmed verbatim into the frame's ELR / SP_EL0 and ctx's TPIDR_EL0;
 // a malformed address will fault at EL0 (which translates into a
 // user-mode extinction for the misbehaving Proc, not a kernel issue).
 //
 // Returns the new Thread on success, NULL on OOM (Thread cache or
-// kstack alloc fail) or a spent tid space (thread_tid_space_spent).
+// kstack alloc fail) or a spent id space (proc_id_space_spent).
 struct Thread *thread_create_user(struct Proc *proc,
                                   u64 user_entry_va,
                                   u64 user_sp_va,
                                   u64 user_arg,
                                   u64 user_tls_va);
+// The same Thread, built but NOT linked into `proc`: the user spawn arms admit
+// it with proc_thread_admit, or free it with thread_free_unlinked.
+struct Thread *thread_alloc_user(struct Proc *proc,
+                                 u64 user_entry_va,
+                                 u64 user_sp_va,
+                                 u64 user_arg,
+                                 u64 user_tls_va);
 
+#ifdef KERNEL_TESTS
 // LINEAGE L-3b: build the child's EL0 frame for a forked Thread.
 //
 // The DECISION half of thread_create_forked, split out because it is the part
@@ -841,6 +954,7 @@ struct Thread *thread_create_user(struct Proc *proc,
 void fork_frame_init(struct exception_context *dst,
                      const struct exception_context *src,
                      u64 child_sp);
+#endif // KERNEL_TESTS
 
 // LINEAGE L-3b: create a USER-mode Thread that RESUMES a saved EL0 frame
 // rather than entering at a fresh entry point.
@@ -857,9 +971,9 @@ void fork_frame_init(struct exception_context *dst,
 // `ctx` syscall_dispatch already holds. It is copied (via fork_frame_init)
 // onto the top of the child's own fresh kernel stack, exactly where
 // KERNEL_ENTRY would have built it, and ctx.sp points at it; the child's
-// first switch-in lands in thread_fork_trampoline, which runs the same
-// first-entry die-check thread_user_trampoline does and then falls into the
-// SHARED exception-return path rather than a second hand-rolled eret.
+// first switch-in lands in thread_user_trampoline, which takes the shared
+// EL0-return tail over that frame, exactly as a spawned thread's first entry
+// does (thread-model C7).
 //
 // FP/SIMD is inherited from the LIVE registers (fp_save_area), not from the
 // caller's saved Context -- the caller is running, so its Context holds
@@ -881,20 +995,38 @@ struct Thread *thread_create_forked(struct Proc *proc,
                                     const struct exception_context *frame,
                                     u64 child_sp,
                                     u64 child_tls);
+// Built but not linked, as thread_alloc_user.
+struct Thread *thread_alloc_forked(struct Proc *proc,
+                                   const struct exception_context *frame,
+                                   u64 child_sp,
+                                   u64 child_tls);
 
-// Release a Thread descriptor + its kstack. Caller must ensure the
-// thread is not current (current_thread() != t) and not still on any
-// runqueue. Extincts on violation.
+// Release a Thread descriptor + its kstack: a kernel thread, by its joiner, or
+// a thread that never ran, by its creator. Caller must ensure the thread is not
+// current (current_thread() != t). An exited user thread is thread_reap_dead's.
+// Extincts on violation.
 void thread_free(struct Thread *t);
 
-// True once the tid space is spent (alloc_next_tid refuses). A create that
-// failed then reports EAGAIN, a system limit, rather than ENOMEM.
-bool thread_tid_space_spent(void);
-
-// The in-Proc reap's halves (proc_reap_exited_threads): unlink under the
-// caller's g_proc_table_lock hold, then free with no lock held.
-void thread_unlink_from_proc_locked(struct Thread *t);
+// The thread list's link (ARCH 7.3.1), under the caller's hold of the Proc's
+// threads_lock; it counts the thread live. thread_free_unlinked frees a thread
+// that was never admitted to a list.
+void thread_link_into_proc_locked(struct Thread *t, struct Proc *p);
 void thread_free_unlinked(struct Thread *t);
+
+// The free of an exited user thread, by the resume path of its last switch-out
+// and by nothing else (ARCH 7.3.2, I-48): IRQs masked, on_cpu just cleared, no
+// lock held. Folds its run time and stack depth into the Proc, clears a debug
+// focus naming it, unlinks it and frees it.
+void thread_reap_dead(struct Thread *t);
+
+// The one writer of state = THREAD_EXITING: under t->proc's threads_lock, and
+// it takes t out of live_threads. Nothing t runs after it may sleep.
+void thread_commit_exiting_locked(struct Thread *t);
+
+// A kernel thread's terminal commit on its own Proc (kproc, or a test's), with
+// the lock taken here. The caller keeps IRQs masked from before this call to
+// its final sched().
+void thread_kthread_retire(void);
 
 // Direct context switch from current_thread to `next`. Updates state
 // fields (prev → RUNNABLE, next → RUNNING), parks `next` in TPIDR_EL1,
@@ -915,14 +1047,31 @@ void thread_free_unlinked(struct Thread *t);
 // was written when preemption-via-IRQ did not yet exist.
 void thread_switch(struct Thread *next);
 
+#ifdef KERNEL_TESTS
 // #101 regression hook (test-only; 0 in production). thread_switch busy-spins
 // this many ns inside its torn window when nonzero, forcing a preempt to land
 // there -> a deterministic guard for the IRQ-mask discipline. Set/reset by
 // context.switch_irq_safe only.
 extern volatile u64 g_thread_switch_test_window_ns;
 
+// Tests only (thread.kernel_memory_charged_to_the_pool): the pool's charge as
+// thread_reap_dead found it and at its unlink, for threads of the watched pid.
+extern volatile int g_thread_reap_watch_pid;
+extern volatile u32 g_thread_reap_pool_found;
+extern volatile u32 g_thread_reap_pool_at_unlink;
+
 // Diagnostic.
 u64 thread_total_created(void);
 u64 thread_total_destroyed(void);
+
+// The kernel suite's list of the kproc threads its tests make (kernel/test/
+// test.c): thread_release takes each kproc thread off it before the Thread can
+// be recycled, so an entry never names a freed one.
+void test_kthread_forget(struct Thread *t);
+#endif // KERNEL_TESTS
+
+// How many thread_free calls waited out an in-flight switch away from their
+// victim (#788); boot_main reports a non-zero count.
+u64 thread_free_oncpu_waits(void);
 
 #endif // THYLACINE_THREAD_H

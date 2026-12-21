@@ -20,37 +20,29 @@
 
 #include <thylacine/context.h>
 #include <thylacine/extinction.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
+#include <thylacine/smp.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
+#include <thylacine/visibility.h>
 
-#include "../arch/arm64/exception.h" // LINEAGE L-3b: struct exception_context -- the forked child's EL0 frame
+#include "../arch/arm64/exception.h" // struct exception_context -- a first entry's EL0 frame
 #include "../arch/arm64/mmu.h"
 #include "../arch/arm64/timer.h"   // #101: timer_now_ns for the test-window spin hook
 #include "../mm/phys.h"
 #include "../mm/slub.h"
 
-// P2-Dc: 32 KiB total allocation per thread = 4 stack pages + 4 guard
-// pages. order=3 = 8 pages from buddy. The guard pages are marked
-// no-access via mmu_set_no_access so a stack-overflow access faults.
-_Static_assert((1u << THREAD_KSTACK_TOTAL_ORDER) * PAGE_SIZE == THREAD_KSTACK_TOTAL_SIZE,
-               "THREAD_KSTACK_TOTAL_ORDER must produce THREAD_KSTACK_TOTAL_SIZE bytes");
+// A stack's span: 4 pages of guard with nothing behind them under 4 pages of stack.
+_Static_assert(THREAD_KSTACK_PAGES * PAGE_SIZE == THREAD_KSTACK_SIZE,
+               "THREAD_KSTACK_PAGES must back THREAD_KSTACK_SIZE bytes");
 _Static_assert(THREAD_KSTACK_GUARD_PAGES * PAGE_SIZE == THREAD_KSTACK_GUARD_SIZE,
                "THREAD_KSTACK_GUARD_PAGES * PAGE_SIZE must equal THREAD_KSTACK_GUARD_SIZE");
 
 static struct kmem_cache *g_thread_cache;
 static struct Thread     *g_kthread;
-// P6-pouch-threads (sub-chunk 9a) audit F4 close: atomic u32 (was non-
-// atomic int). Multi-thread Procs now allow concurrent sys_thread_spawn
-// calls from peer Threads on different CPUs; the prior non-atomic `++`
-// races and can yield duplicate tids (R/M/W collision on the counter),
-// breaking pthread_self uniqueness. Mirrors the proc_alloc g_next_pid
-// discipline (P3-A: atomic fetch-add + u32 + INT_MAX guard). The public
-// per-Thread `tid` type stays signed `int` — the cast at assignment is
-// well-defined for u32 < 2^31.
-static u32                g_next_tid = 0;
 static u64                g_thread_created;
 static u64                g_thread_destroyed;
 // #788: count of thread_free calls that had to spin for an in-flight
@@ -64,82 +56,75 @@ static u64                g_thread_free_oncpu_waits;
 // cpu_switch_context) so a timer-tick preempt is GUARANTEED to land there.
 // context.switch_irq_safe sets this, runs a round trip, resets it -> a
 // deterministic fail-pre/pass-post guard for the #101 IRQ-mask discipline.
-volatile u64              g_thread_switch_test_window_ns;
+VISIBLE_IF_KERNEL_TESTS volatile u64              g_thread_switch_test_window_ns;
 
-u64 thread_free_oncpu_waits(void);
+#ifdef KERNEL_TESTS
+// Tests only: a reaped thread of the Proc with this pid records the pool's
+// charge as thread_reap_dead found it and as it stood at the unlink. 0 watches
+// nothing (kproc's threads never come here).
+volatile int              g_thread_reap_watch_pid;
+volatile u32              g_thread_reap_pool_found;
+volatile u32              g_thread_reap_pool_at_unlink;
+#endif
 u64 thread_free_oncpu_waits(void) {
     return __atomic_load_n(&g_thread_free_oncpu_waits, __ATOMIC_RELAXED);
 }
 
-// Allocate the next monotonic tid, or -1 once the space is spent. tids are
-// never reused (a stale tid must never name another thread), so the counter
-// is CUMULATIVE, not a count of live threads: an unprivileged create/join
-// loop walks it toward INT_MAX in hours. Spent is therefore a refusal the
-// creator reports, never an extinction (I-32). The counter saturates instead
-// of wrapping, so it never yields the -1 sentinel or a tid a live thread
-// may still hold.
-static int alloc_next_tid(void) {
-    u32 cur = __atomic_load_n(&g_next_tid, __ATOMIC_RELAXED);
-    do {
-        if (cur >= 0x7fffffffu) return -1;
-    } while (!__atomic_compare_exchange_n(&g_next_tid, &cur, cur + 1u, true,
-                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    return (int)cur;
+// The tid a new thread of `proc` is born with, or -1 once the id space is
+// spent for its payer (`exempt`: the TCB's tail is open to it). Procs and
+// threads share one id space (proc_id_alloc) and a Proc's
+// first thread takes the pid, so a main thread's tid is its pid (ARCH 7.3.4);
+// every later thread draws. The first create to set PROC_FLAG_MAIN_TID wins
+// the pid, so it goes to exactly one thread even if two creates race. kproc's
+// threads always draw: its 0 is the boot thread's.
+static int thread_id_for(struct Proc *proc, bool exempt) {
+    if (proc != kproc() &&
+        !(__atomic_fetch_or(&proc->proc_flags, PROC_FLAG_MAIN_TID, __ATOMIC_RELAXED) &
+          PROC_FLAG_MAIN_TID))
+        return proc->pid;
+    return proc_id_alloc(exempt);
 }
 
-bool thread_tid_space_spent(void) {
-    return __atomic_load_n(&g_next_tid, __ATOMIC_RELAXED) >= 0x7fffffffu;
-}
-
-#ifdef KERNEL_TESTS
-// Test hook (the *_for_test convention; absent from the header): replace the
-// tid counter, returning the old value, so a test can park it at the edge of
-// the space and restore it afterwards.
-u32 thread_tid_counter_swap_for_test(u32 v);
-u32 thread_tid_counter_swap_for_test(u32 v) {
-    return __atomic_exchange_n(&g_next_tid, v, __ATOMIC_RELAXED);
-}
-#endif
-
-// P6-pouch-threads (sub-chunk 9a) audit F1 close: link/unlink under
-// g_proc_table_lock so concurrent walkers (proc_count_live_peers_locked,
-// wait_pid's reap-loop pre-unlink_child snapshot) observe a coherent
-// list. Pre-9a the lock was unnecessary because Procs were single-
-// threaded (only one writer per Proc, ever). Multi-thread Procs at 9a
-// introduce a second writer (sys_thread_spawn from another peer Thread
-// on a peer CPU) — without the lock, a walker can see `p->threads =
-// new_head` published before `new_head->next_in_proc = old_head` is
-// visible (aarch64 weak memory), terminate the walk at the new head,
-// and miss the previously-existing threads. Taking the lock makes the
-// (head, next_in_proc, thread_count) trio a single linearizable
-// observation.
-//
-// Boot ordering: proc_init runs before thread_init (kernel/main.c), so
-// g_proc_table_lock is initialized by the time thread_init's first call
-// arrives. Boot is single-CPU; the lock is uncontended there. SMP arrives
-// later with thread_init_per_cpu_idle, by which point the lock is fully
-// live.
-static void thread_link_into_proc(struct Thread *t, struct Proc *p) {
-    irq_state_t s = proc_table_lock_acquire();
+// The thread list and its counts live under the Proc's own threads_lock
+// (thread-model C3, ARCH 7.3.1). 9a audit F1 first put link/unlink under a lock
+// (g_proc_table_lock then) so a walker on a weakly ordered CPU never sees the
+// head published before the new head's next link; every walker holds the same
+// lock, so (head, links, thread_count, live_threads) is one linearizable
+// observation. kproc is allocated by proc_init before thread_init's first link,
+// and KP_ZERO leaves its lock unlocked.
+void thread_link_into_proc_locked(struct Thread *t, struct Proc *p) {
+    ASSERT_TL_HELD(p);
+    if (t->state == THREAD_EXITING) extinction("thread_link: linking an EXITING thread");
+    // The compositor's leg of ARCH 8.3 and its bound. The role is untrusted and free to
+    // make threads, so the band is rationed where each joins, under the lock, before it
+    // can be placed: two joining at once cannot both read room for one.
+    if ((__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_SEAT_CLIENT) &&
+        p->live_threads < SEAT_CLIENT_BAND_THREADS)
+        t->band = SCHED_BAND_INTERACTIVE;
     t->prev_in_proc = NULL;
     t->next_in_proc = p->threads;
     if (p->threads) p->threads->prev_in_proc = t;
     p->threads = t;
     // #65 audit F6: atomic to match the sibling page_count/child_count counters
     // so the LOCKLESS cross-Proc /proc reader (devproc, which holds no lock) gets
-    // a coherent snapshot. The write stays under g_proc_table_lock; the atomic
-    // only adds the release the lockless reader's acquire pairs with. Under-lock
-    // readers (the exit/reap logic) stay plain -- the lock serializes them.
+    // a coherent snapshot. The write stays under the lock; the atomic only adds
+    // the release the lockless reader's acquire pairs with. Under-lock readers
+    // stay plain -- the lock serializes them.
     __atomic_fetch_add(&p->thread_count, 1, __ATOMIC_RELEASE);
-    proc_table_lock_release(s);
+    p->live_threads++;
 }
 
-// The caller holds g_proc_table_lock. Split out so proc_reap_exited_threads can
-// find an exited peer and unlink it in ONE hold: the unlink is the claim, so no
-// second reaper of the same Proc can find it afterwards. (extinction takes no
-// proc-table lock, so extincting while holding it is safe.)
-void thread_unlink_from_proc_locked(struct Thread *t) {
+static void thread_link_into_proc(struct Thread *t, struct Proc *p) {
+    irq_state_t s = proc_threads_lock(p);
+    thread_link_into_proc_locked(t, p);
+    proc_threads_unlock(p, s);
+}
+
+// The caller holds t->proc->threads_lock. Split out so thread_reap_dead folds a
+// dead thread into its Proc and unlinks it in one hold.
+static void thread_unlink_from_proc_locked(struct Thread *t) {
     struct Proc *p = t->proc;
+    ASSERT_TL_HELD(p);
     if (t->prev_in_proc) {
         t->prev_in_proc->next_in_proc = t->next_in_proc;
     } else {
@@ -153,12 +138,56 @@ void thread_unlink_from_proc_locked(struct Thread *t) {
     t->next_in_proc = NULL;
     t->prev_in_proc = NULL;
     __atomic_fetch_sub(&p->thread_count, 1, __ATOMIC_RELEASE);   // #65 audit F6
+    // A thread freed without ever exiting (a create its caller abandoned, a
+    // test's never-readied thread) still counted as live.
+    if (t->state != THREAD_EXITING) {
+        if (p->live_threads <= 0) extinction("thread_unlink: live_threads underflow");
+        p->live_threads--;
+        proc_exec_live_dropped_locked(p);
+    }
 }
 
 static void thread_unlink_from_proc(struct Thread *t) {
-    irq_state_t s = proc_table_lock_acquire();
+    struct Proc *p = t->proc;
+    irq_state_t s = proc_threads_lock(p);
+    // A freed thread's time stays in its Proc's total, as a reaped one's does:
+    // cpu_ns never goes backwards (a reader takes a drop for a reused pid).
+    p->reaped_run_ns += __atomic_load_n(&t->run_ns, __ATOMIC_RELAXED);
     thread_unlink_from_proc_locked(t);
-    proc_table_lock_release(s);
+    proc_threads_unlock(p, s);
+}
+
+// The one writer of THREAD_EXITING (ARCH 7.3.1). Under the Proc's
+// threads_lock, so live_threads and every walk agree on which threads are live:
+// a walk that finds t RUNNING under the lock knows t has not committed.
+void thread_commit_exiting_locked(struct Thread *t) {
+    struct Proc *p = t->proc;
+    ASSERT_TL_HELD(p);
+    if (t->state == THREAD_EXITING) extinction("thread_commit_exiting: already EXITING");
+    if (p->live_threads <= 0)       extinction("thread_commit_exiting: live_threads underflow");
+    t->state = THREAD_EXITING;
+    p->live_threads--;
+    proc_exec_live_dropped_locked(p);
+#ifdef KERNEL_TESTS
+    if (proc_count_live_peers_locked(p, NULL) != p->live_threads)
+        extinction("thread_commit_exiting: live_threads disagrees with the thread list");
+    // I-48's bound: each CPU holds at most one exited thread not yet freed, the
+    // one running its exit tail or the one its resume path is freeing.
+    if (p != kproc() &&
+        p->thread_count - p->live_threads > (int)smp_cpu_online_count())
+        extinction("thread_commit_exiting: more exited threads than CPUs (I-48)");
+#endif
+}
+
+// A kernel thread's terminal commit: the caller masks IRQs across this, its
+// exited-flag RELEASE and its final sched(), so its joiner never finds it
+// EXITING and still preemptible.
+void thread_kthread_retire(void) {
+    struct Thread *self = current_thread();
+    if (!self || !self->proc) extinction("thread_kthread_retire with no current thread");
+    irq_state_t s = proc_threads_lock(self->proc);
+    thread_commit_exiting_locked(self);
+    proc_threads_unlock(self->proc, s);
 }
 
 // The kernel-stack watermark (ARCH 8.12). See thread.h for why it exists.
@@ -174,79 +203,164 @@ static void kstack_poison(void *base) {
         *p++ = THREAD_KSTACK_POISON;
 }
 
-// The kernel stack cache. A block's guard is made no-access once, when
-// it leaves the buddy, and stays that way while the block waits here between
-// threads, so a create that finds one pays no guard toggle and no TLB
-// invalidate, and a free that finds room pays none either. At most
-// THREAD_KSTACK_CACHE_MAX blocks; past that a freed stack goes back to the
-// buddy. LIFO, so the block reused is the one written most recently. A leaf
-// lock: nothing is taken under it.
-static spin_lock_t g_kstack_cache_lock = SPIN_LOCK_INIT;
+// The kernel stack range's slots. One word per L3 table's worth of stacks, so a
+// word's first bit and the table it needs are the same question. Lowest first, so
+// the tables in use follow the peak number of stacks and not the history.
+#define KSTACK_SLOT_WORD_BITS 64u
+#define KSTACK_SLOT_WORDS     ((u32)(KSTACK_RANGE_SIZE >> 21))
+_Static_assert((1u << 21) / THREAD_KSTACK_TOTAL_SIZE == KSTACK_SLOT_WORD_BITS,
+               "a slot word covers exactly one L3 table's stacks");
+_Static_assert((KSTACK_RANGE_BASE & (THREAD_KSTACK_TOTAL_SIZE - 1u)) == 0,
+               "every slot is aligned to its own size, which vectors.S's one-bit test needs");
+_Static_assert(KSTACK_RANGE_SIZE / THREAD_KSTACK_TOTAL_SIZE >=
+               DIRECTMAP_USABLE_RAM_MAX / THREAD_KSTACK_SIZE,
+               "RAM runs out before slots do, so the range refuses no thread the pool admits");
+
+// A leaf: guards the cache and the slot map. Nothing is taken under it. A scan of
+// the map runs under it with IRQs off, 64 KiB at the very worst, and only when
+// nearly every slot in the machine is taken.
+static spin_lock_t g_kstack_lock = SPIN_LOCK_INIT;
+static u64         g_kstack_slots[KSTACK_SLOT_WORDS];  // a set bit is a slot in use
+static u32         g_kstack_slot_hint;                 // no word below it has a clear bit
+
+// The stack cache. A freed stack waits here mapped, so a create that finds one and
+// a free that finds room touch no page table and invalidate nothing. At most
+// THREAD_KSTACK_CACHE_MAX; past that a freed stack is unmapped and its pages and
+// slot go back. LIFO, so the stack reused is the one written most recently.
 static void       *g_kstack_cache[THREAD_KSTACK_CACHE_MAX];
 static u32         g_kstack_cache_n;
 
+#ifdef KERNEL_TESTS
+static u32 g_kstack_pages_for_test;      // pages behind the range now
+static u32 g_kstack_refuse_step;         // the step of kstack_new to refuse, once
+#endif
+
+static bool kstack_step_refused(u32 step) {
+#ifdef KERNEL_TESTS
+    if (__atomic_load_n(&g_kstack_refuse_step, __ATOMIC_RELAXED) == step) {
+        __atomic_store_n(&g_kstack_refuse_step, 0u, __ATOMIC_RELAXED);
+        return true;
+    }
+#endif
+    (void)step;
+    return false;
+}
+
 static void *kstack_cache_pop(void) {
     void *base = NULL;
-    irq_state_t s = spin_lock_irqsave(&g_kstack_cache_lock);
+    irq_state_t s = spin_lock_irqsave(&g_kstack_lock);
     if (g_kstack_cache_n != 0)
         base = g_kstack_cache[--g_kstack_cache_n];
-    spin_unlock_irqrestore(&g_kstack_cache_lock, s);
+    spin_unlock_irqrestore(&g_kstack_lock, s);
     return base;
 }
 
-// A kernel stack for a new thread: the cached block freed last, else a fresh
-// block with its guard made no-access. Either way the whole usable region is
-// poisoned before it is handed out. That resets the watermark, and it is the
-// only thing that keeps a dead thread's frames from being readable on the next
-// thread's stack: a reused block is never zeroed. NULL on OOM.
+static u64 kstack_slot_take(void) {
+    u64 va = 0;
+    irq_state_t s = spin_lock_irqsave(&g_kstack_lock);
+    for (u32 w = g_kstack_slot_hint; w < KSTACK_SLOT_WORDS; w++) {
+        if (g_kstack_slots[w] == ~0ull) continue;
+        u32 bit = (u32)__builtin_ctzll(~g_kstack_slots[w]);
+        g_kstack_slots[w] |= 1ull << bit;
+        g_kstack_slot_hint = w;
+        va = KSTACK_RANGE_BASE +
+             ((u64)w * KSTACK_SLOT_WORD_BITS + bit) * THREAD_KSTACK_TOTAL_SIZE;
+        break;
+    }
+    spin_unlock_irqrestore(&g_kstack_lock, s);
+    return va;
+}
+
+static void kstack_slot_put(u64 va) {
+    u64 i = (va - KSTACK_RANGE_BASE) / THREAD_KSTACK_TOTAL_SIZE;
+    u32 w = (u32)(i / KSTACK_SLOT_WORD_BITS);
+    u64 bit = 1ull << (i % KSTACK_SLOT_WORD_BITS);
+    irq_state_t s = spin_lock_irqsave(&g_kstack_lock);
+    if (!(g_kstack_slots[w] & bit))
+        extinction_with_addr("kstack slot freed twice", (uintptr_t)va);
+    g_kstack_slots[w] &= ~bit;
+    if (w < g_kstack_slot_hint) g_kstack_slot_hint = w;
+    spin_unlock_irqrestore(&g_kstack_lock, s);
+}
+
+static void kstack_pages_counted(int delta) {
+#ifdef KERNEL_TESTS
+    __atomic_add_fetch(&g_kstack_pages_for_test, (u32)delta, __ATOMIC_RELAXED);
+#endif
+    (void)delta;
+}
+
+// A slot and four pages, mapped. No KP_ZERO: the poison covers them whole. The
+// pages need not be contiguous, so a fragmented buddy refuses no thread. NULL on
+// OOM, with everything given back.
+static void *kstack_new(void) {
+    paddr_t pa[THREAD_KSTACK_PAGES];
+    u32 got = 0;
+    for (; got < THREAD_KSTACK_PAGES; got++) {
+        struct page *pg = kstack_step_refused(got + 1u) ? NULL : alloc_pages(0, 0);
+        if (!pg) goto fail;
+        pa[got] = page_to_pa(pg);
+        kstack_pages_counted(1);
+    }
+    u64 va = kstack_step_refused(THREAD_KSTACK_PAGES + 1u) ? 0 : kstack_slot_take();
+    if (!va) goto fail;
+    if (kstack_step_refused(THREAD_KSTACK_PAGES + 2u) ||
+        !mmu_kstack_map(va + THREAD_KSTACK_GUARD_SIZE, pa, THREAD_KSTACK_PAGES)) {
+        kstack_slot_put(va);
+        goto fail;
+    }
+    return (void *)(uintptr_t)va;
+fail:
+    while (got != 0) {
+        free_pages(pa_to_page(pa[--got]), 0);
+        kstack_pages_counted(-1);
+    }
+    return NULL;
+}
+
+// A kernel stack for a new thread: the cached one freed last, else a new one.
+// Either way the whole usable region is poisoned before it is handed out. That
+// resets the watermark, and it is the only thing that keeps a dead thread's
+// frames from being readable on the next thread's stack: a reused stack is never
+// zeroed. NULL on OOM.
 static void *kstack_alloc(void) {
     void *base = kstack_cache_pop();
-    if (!base) {
-        // No KP_ZERO: nothing reads the guard, and the poison covers the usable
-        // region whole.
-        struct page *pg = alloc_pages(THREAD_KSTACK_TOTAL_ORDER, 0);
-        if (!pg) return NULL;
-        paddr_t pa = page_to_pa(pg);
-        // The block is 32-KiB-aligned, so its guard pages share one L3 (one
-        // 2 MiB region): one call, one batch of invalidates.
-        if (!mmu_set_no_access_range(pa, THREAD_KSTACK_GUARD_PAGES)) {
-            free_pages(pg, THREAD_KSTACK_TOTAL_ORDER);
-            return NULL;
-        }
-        base = pa_to_kva(pa);
-    }
-    kstack_poison(base);
+    if (!base) base = kstack_new();
+    if (base) kstack_poison(base);
     return base;
 }
 
-// Back to the buddy. The guard pages become normal RW first: whoever is handed
-// these pages next, for any purpose, expects to be able to use them, so a
-// guard that cannot be restored is never freed.
+// Its pages and its slot go back only after no CPU can translate it: the slot's
+// next owner maps other pages there, and these go to whoever asks next.
 static void kstack_release(void *base) {
-    paddr_t pa = kva_to_pa(base);
-    if (!mmu_restore_normal_range(pa, THREAD_KSTACK_GUARD_PAGES))
-        extinction("kstack_release: a kernel stack's guard could not be restored");
-    free_pages(pa_to_page(pa), THREAD_KSTACK_TOTAL_ORDER);
+    u64 va = (u64)(uintptr_t)base;
+    paddr_t pa[THREAD_KSTACK_PAGES];
+    mmu_kstack_unmap(va + THREAD_KSTACK_GUARD_SIZE, pa, THREAD_KSTACK_PAGES);
+    for (u32 i = 0; i < THREAD_KSTACK_PAGES; i++)
+        free_pages(pa_to_page(pa[i]), 0);
+    kstack_pages_counted(-(int)THREAD_KSTACK_PAGES);
+    kstack_slot_put(va);
 }
 
-// A dead thread's stack: cached with its guard intact while there is room,
-// released otherwise. The caller has seen the thread's last switch-out
-// complete (on_cpu clear), so nothing executes on the block any more.
+// A dead thread's stack: cached, still mapped, while there is room, released
+// otherwise. The caller has seen the thread's last switch-out complete (on_cpu
+// clear), so nothing executes on it any more.
 static void kstack_free(void *base) {
-    irq_state_t s = spin_lock_irqsave(&g_kstack_cache_lock);
+    irq_state_t s = spin_lock_irqsave(&g_kstack_lock);
     if (g_kstack_cache_n < THREAD_KSTACK_CACHE_MAX) {
         g_kstack_cache[g_kstack_cache_n++] = base;
         base = NULL;
     }
-    spin_unlock_irqrestore(&g_kstack_cache_lock, s);
+    spin_unlock_irqrestore(&g_kstack_lock, s);
     if (base)
         kstack_release(base);
 }
 
+#ifdef KERNEL_TESTS
 u32 thread_kstack_cache_count(void) {
-    irq_state_t s = spin_lock_irqsave(&g_kstack_cache_lock);
+    irq_state_t s = spin_lock_irqsave(&g_kstack_lock);
     u32 n = g_kstack_cache_n;
-    spin_unlock_irqrestore(&g_kstack_cache_lock, s);
+    spin_unlock_irqrestore(&g_kstack_lock, s);
     return n;
 }
 
@@ -256,6 +370,28 @@ u32 thread_kstack_cache_drain(void) {
         kstack_release(base);
     return n;
 }
+
+u32 thread_kstack_slots_in_use(void) {
+    u32 n = 0;
+    irq_state_t s = spin_lock_irqsave(&g_kstack_lock);
+    for (u32 w = 0; w < KSTACK_SLOT_WORDS; w++)
+        n += (u32)__builtin_popcountll(g_kstack_slots[w]);
+    spin_unlock_irqrestore(&g_kstack_lock, s);
+    return n;
+}
+
+u32 thread_kstack_pages_in_use(void) {
+    return __atomic_load_n(&g_kstack_pages_for_test, __ATOMIC_RELAXED);
+}
+
+void thread_kstack_refuse_step(u32 step) {
+    __atomic_store_n(&g_kstack_refuse_step, step, __ATOMIC_RELAXED);
+}
+
+u32 thread_kstack_refuse_pending(void) {
+    return __atomic_load_n(&g_kstack_refuse_step, __ATOMIC_RELAXED);
+}
+#endif // KERNEL_TESTS
 
 // Bytes of kernel stack this thread has ever used. 0 for a thread with no
 // kstack of its own (the bootstrap/idle threads run on a per-CPU BSS stack and
@@ -274,8 +410,9 @@ u32 thread_kstack_cache_drain(void) {
 // scan is a masked window an unprivileged program can inflate by spawning
 // threads. `budget_words` (NULL = unlimited, for tests and one-off callers)
 // is decremented per word examined; a caller that finds it 0 on return MUST
-// treat the answer as a LOWER BOUND and say so, because a truncated scan
-// returns a SHALLOWER number than the truth -- the gauge-reads-zero trap.
+// DROP the answer: a scan cut short stopped below the true frontier, so it
+// reads DEEPER than the truth. What such a caller may still report is its
+// figure over the threads it scanned whole, and that one is a lower bound.
 u32 thread_kstack_used(const struct Thread *t, u32 *budget_words) {
     if (!t || !t->kstack_base)
         return 0;
@@ -285,7 +422,7 @@ u32 thread_kstack_used(const struct Thread *t, u32 *budget_words) {
                                    + THREAD_KSTACK_TOTAL_SIZE);
     while (p < end && *p == THREAD_KSTACK_POISON) {
         if (budget_words) {
-            if (*budget_words == 0u) break;     // exhausted: answer is a floor
+            if (*budget_words == 0u) break;     // exhausted: the answer overstates
             (*budget_words)--;
         }
         p++;
@@ -309,7 +446,7 @@ void thread_init(void) {
     g_thread_cache = kmem_cache_create("thread",
                                        sizeof(struct Thread),
                                        _Alignof(struct Thread),
-                                       KMEM_CACHE_PANIC_ON_FAIL);
+                                       0);
     if (!g_thread_cache) extinction("kmem_cache_create(thread) returned NULL");
 
     g_kthread = kmem_cache_alloc(g_thread_cache, KP_ZERO);
@@ -355,9 +492,6 @@ void thread_init(void) {
 
     thread_link_into_proc(g_kthread, kproc());
     __atomic_fetch_add(&g_thread_created, 1u, __ATOMIC_RELAXED);
-    // Boot-only single-CPU assignment; subsequent allocations use
-    // alloc_next_tid (atomic).
-    __atomic_store_n(&g_next_tid, 1u, __ATOMIC_RELAXED);
 
     // Park kthread in TPIDR_EL1 as the current thread. From now on,
     // current_thread() returns g_kthread (until the first thread_switch).
@@ -388,8 +522,8 @@ struct Thread *thread_init_per_cpu_idle(unsigned cpu_idx) {
     // it has no portable per-thread kstack, so try_steal must never
     // migrate it (sched.c, audit F2 / I-21).
     t->magic  = THREAD_MAGIC;
-    t->tid    = alloc_next_tid();
-    if (t->tid < 0) extinction("thread_init: tid space spent at boot");
+    t->tid    = proc_id_alloc(true);
+    if (t->tid < 0) extinction("thread_init: id space spent at boot");
     t->state  = THREAD_RUNNING;
     t->proc   = kproc();
     t->weight = 1;
@@ -441,8 +575,8 @@ struct Thread *thread_create_bootcpu_idle(void (*entry)(void), void *stack_top) 
     // kstack_base stays NULL (KP_ZERO) -- runs on the dedicated BSS stack, owns
     // no per-thread kstack (thread_free's free_pages is gated on kstack_base).
     t->magic  = THREAD_MAGIC;
-    t->tid    = alloc_next_tid();
-    if (t->tid < 0) extinction("thread_create_bootcpu_idle: tid space spent at boot");
+    t->tid    = proc_id_alloc(true);
+    if (t->tid < 0) extinction("thread_create_bootcpu_idle: id space spent at boot");
     t->state  = THREAD_RUNNABLE;           // ready()-able by sched_install_bootcpu_idle
     t->proc   = kproc();
     t->weight = 1;
@@ -464,54 +598,49 @@ struct Thread *thread_create_bootcpu_idle(void (*entry)(void), void *stack_top) 
     return t;
 }
 
-// Internal: shared body of thread_create + thread_create_with_arg.
-// `entry_void` is the entry pointer (no arg or void* arg form — the
-// trampoline doesn't distinguish; x0 is loaded from x20 unconditionally).
-// `arg` is parked in ctx.x20; for no-arg entries pass NULL and the entry
-// just ignores x0 (caller-saved).
-//
-// P2-Dc: kstack layout — 8 pages total (32 KiB) at order=3.
-//
-//   page 0 (lowest)  ┐
-//   page 1           │  guard region (16 KiB no-access)
-//   page 2           │
-//   page 3           ┘
-//   page 4           ┐
-//   page 5           │  usable kstack (16 KiB RW)
-//   page 6           │
-//   page 7 (highest) ┘  ctx.sp starts at top of page 7
-//
-// Stack grows DOWN. An overflow past page 4 hits the guard at page 3,
-// where the L3 PTE is invalid in the kernel direct map (P3-Bca) →
-// permission/translation fault → exception handler reports stack-
-// overflow extinction.
-//
-// P3-Bca: kstack VAs are kernel direct-map KVAs (pa_to_kva of the
-// alloc'd PA). Pre-P3-Bca they were PA-as-VA via TTBR0 identity; P3-Bd
-// retires TTBR0 identity entirely so the direct-map form is the durable
-// one. The PA is recovered via kva_to_pa for free + guard restore.
-static struct Thread *thread_create_internal(struct Proc *proc,
-                                             void *entry_void,
-                                             void *arg) {
-    if (!g_thread_cache) extinction("thread_create before thread_init");
-    if (!proc)           extinction("thread_create with NULL proc");
-    if (!entry_void)     extinction("thread_create with NULL entry");
-    if (proc->magic != PROC_MAGIC)
-        extinction("thread_create with corrupted proc");
+// What a thread's kernel memory costs the user pool (ARCH 7.3.5): its stack
+// block and its slot, the slot as a whole page though the slab packs two.
+_Static_assert(sizeof(struct Thread) <= PAGE_SIZE, "a thread's slot is charged as one page");
+_Static_assert(THREAD_POOL_PAGES <= 255, "Thread.pool_pages is a u8");
 
-    // The tid first: a spent tid space refuses before anything is allocated
+static void thread_pool_return(u32 pool, struct MemoryAccount *sponsor) {
+    if (!pool) return;
+    capacity_uncharge(pool);
+    account_refund(sponsor, CLASS_META, pool);
+    account_unref(sponsor);
+}
+
+// A new thread of `proc` whose kernel memory `payer` is charged for, with the
+// fields every create shares set: the tid, the pool charge, the slot and the
+// stack, in that order, each undone if a later one fails. NULL when the id
+// space is spent, the pool refuses `payer`, or memory is short. kproc pays
+// nothing (its threads are the reserve's); an exempt payer is counted, never
+// refused, as in alloc_user_pages.
+static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
+    // The tid first: a spent id space refuses before anything is allocated
     // (one a later failure burns is skipped, never reused).
-    int tid = alloc_next_tid();
+    int tid = thread_id_for(proc, proc_resource_exempt(payer));
     if (tid < 0) return NULL;
 
-    struct Thread *t = kmem_cache_alloc(g_thread_cache, KP_ZERO);
-    if (!t) return NULL;
+    u32 pool = (payer == kproc()) ? 0u : THREAD_POOL_PAGES;
+    if (pool && !capacity_charge(pool, proc_resource_exempt(payer))) return NULL;
+    struct MemoryAccount *sponsor = pool ? payer->account : NULL;
+    if (sponsor) {
+        account_ref(sponsor);
+        account_charge(sponsor, CLASS_META, pool);
+    }
 
-    // P2-Dc / P3-Bca: the guard pages below the stack are no-access in the
-    // direct map; kstack_alloc hands the block out guarded and poisoned.
+    struct Thread *t = kmem_cache_alloc(g_thread_cache, KP_ZERO);
+    if (!t) {
+        thread_pool_return(pool, sponsor);
+        return NULL;
+    }
+
+    // kstack_alloc hands the stack out mapped and poisoned.
     void *kalloc_base = kstack_alloc();
     if (!kalloc_base) {
         kmem_cache_free(g_thread_cache, t);
+        thread_pool_return(pool, sponsor);
         return NULL;
     }
 
@@ -530,6 +659,39 @@ static struct Thread *thread_create_internal(struct Proc *proc,
     t->weight      = 1;
     t->band        = SCHED_BAND_NORMAL;
     t->slice_remaining = THREAD_DEFAULT_SLICE_TICKS;
+    t->pool_pages  = (u8)pool;
+    t->pool_sponsor = sponsor;
+    return t;
+}
+
+// Internal: shared body of thread_create + thread_create_with_arg.
+// `entry_void` is the entry pointer (no arg or void* arg form — the
+// trampoline doesn't distinguish; x0 is loaded from x20 unconditionally).
+// `arg` is parked in ctx.x20; for no-arg entries pass NULL and the entry
+// just ignores x0 (caller-saved).
+//
+// A stack's span, low to high:
+//
+//   [base, base + 16 KiB)   the guard: address space with nothing behind it
+//   [base + 16 KiB, top)    usable: four pages; ctx.sp starts at the top
+//
+// It grows DOWN, and the vector catches a frame that would land in the guard
+// (vectors.S el1h_sync).
+static struct Thread *thread_create_internal(struct Proc *proc,
+                                             struct Proc *payer,
+                                             void *entry_void,
+                                             void *arg) {
+    if (!g_thread_cache) extinction("thread_create before thread_init");
+    if (!proc)           extinction("thread_create with NULL proc");
+    if (!entry_void)     extinction("thread_create with NULL entry");
+    if (proc->magic != PROC_MAGIC)
+        extinction("thread_create with corrupted proc");
+    if (!payer || payer->magic != PROC_MAGIC)
+        extinction("thread_create with a NULL or corrupted payer");
+
+    struct Thread *t = thread_new(proc, payer);
+    if (!t) return NULL;
+    void *kalloc_base = t->kstack_base;
 
     // Lay out the initial saved context so the first cpu_switch_context
     // into this thread lands at thread_trampoline, which blr's entry.
@@ -565,94 +727,97 @@ static struct Thread *thread_create_internal(struct Proc *proc,
 }
 
 struct Thread *thread_create(struct Proc *proc, void (*entry)(void)) {
-    return thread_create_internal(proc, (void *)(uintptr_t)entry, NULL);
+    return thread_create_internal(proc, proc, (void *)(uintptr_t)entry, NULL);
 }
 
 struct Thread *thread_create_with_arg(struct Proc *proc,
                                       void (*entry)(void *),
                                       void *arg) {
-    return thread_create_internal(proc, (void *)(uintptr_t)entry, arg);
+    return thread_create_internal(proc, proc, (void *)(uintptr_t)entry, arg);
 }
 
-// P6-pouch-threads (sub-chunk 9): create a Thread that on first dispatch
-// erets to EL0 — the substrate for pthread_create.
-//
-// Same body as thread_create_internal but ctx.lr points at
-// thread_user_trampoline (not thread_trampoline) and the four user-mode
-// arguments are parked in the callee-saved ctx slots that
-// cpu_switch_context reloads before `ret`:
-//
-//   ctx.x19 = user_sp_va    — SP_EL0 install before eret
-//   ctx.x20 = user_arg      — moved to x0 (AAPCS64 arg-0) before eret
-//   ctx.x21 = user_entry_va — moved to ELR_EL1 before eret
-//   ctx.x22 = user_tls_va   — written to TPIDR_EL0 before eret
-//
-// thread_user_trampoline (arch/arm64/context.S) consumes those four
-// slots, does the userland_enter dance inline (so x0 = arg survives the
-// GPR-zeroing sweep), and erets. See its asm comment for the discipline.
-//
-// The kstack layout (16 KiB usable + 16 KiB guard) is identical to the
-// EL1-side helpers; trampoline runs at EL1 for the brief window between
-// schedule-in and eret. The kstack stays valid past the eret because
-// every later exception (syscall, IRQ, fault) lands on it.
+struct Thread *thread_create_kthread_for(struct Proc *owner,
+                                         void (*entry)(void *),
+                                         void *arg) {
+    return thread_create_internal(kproc(), owner, (void *)(uintptr_t)entry, arg);
+}
+
+// The EL0 frame a thread's first entry erets from, carved off the TOP of its
+// own fresh kernel stack: the exact address KERNEL_ENTRY would have put it at
+// had the thread taken a real exception (SP_EL1 at entry, minus
+// EXCEPTION_CTX_SIZE). thread_user_trampoline hands it to the shared
+// EL0-return tail, whose KERNEL_EXIT loads are sp-relative and whose
+// `add sp, sp, #EXCEPTION_CTX_SIZE` lands exactly on the stack top, as from
+// any other return. sizeof(struct exception_context) is EXCEPTION_CTX_SIZE
+// (288), a multiple of 16, and THREAD_KSTACK_TOTAL_SIZE is page-aligned, so
+// the frame is 16-aligned without rounding -- checked rather than assumed,
+// because a misaligned SP at the eret is an alignment fault at EL1 with the
+// frame half-restored.
+static struct exception_context *thread_first_frame(void *kalloc_base) {
+    u64 ktop = (u64)(uintptr_t)kalloc_base + THREAD_KSTACK_TOTAL_SIZE;
+    struct exception_context *cf =
+        (struct exception_context *)(uintptr_t)(ktop - sizeof(*cf));
+    if (((u64)(uintptr_t)cf & 15u) != 0)
+        extinction("thread_first_frame: misaligned first exception frame");
+    return cf;
+}
+
+// P6-pouch-threads (sub-chunk 9): a Thread whose first dispatch enters EL0 --
+// the substrate for pthread_create. Its frame is a fresh one (every field zero,
+// ELR = entry, SPSR = EL0t with DAIF clear, SP_EL0 = sp; el0_birth_frame_init)
+// with x0 = arg, and TPIDR_EL0 comes from ctx, which cpu_switch_context loads
+// at the switch-in. The first switch-in lands in thread_user_trampoline, which
+// takes the EL0-return tail over the frame (thread-model C7, F-7), so a thread
+// spawned into a stopped Proc parks before its first instruction.
 //
 // TTBR0 is baked to the kernel value (ASID 0) at create exactly as in
 // thread_create_internal (RW-1 B-F1); the rolling-ASID user value is installed
 // by the context-switch pre-hook before the first switch. A userspace Proc
 // always has pgtable_root != 0 post-exec_setup; the syscall handler rejects
 // thread_spawn from threads not on a userspace Proc upstream.
+struct Thread *thread_alloc_user(struct Proc *proc,
+                                 u64 user_entry_va,
+                                 u64 user_sp_va,
+                                 u64 user_arg,
+                                 u64 user_tls_va) {
+    if (!g_thread_cache) extinction("thread_alloc_user before thread_init");
+    if (!proc)           extinction("thread_alloc_user with NULL proc");
+    if (proc->magic != PROC_MAGIC)
+        extinction("thread_alloc_user with corrupted proc");
+
+    struct Thread *t = thread_new(proc, proc);
+    if (!t) return NULL;
+    void *kalloc_base = t->kstack_base;
+
+    struct exception_context *cf = thread_first_frame(kalloc_base);
+    el0_birth_frame_init(cf, user_entry_va, user_sp_va);
+    cf->regs[0] = user_arg;
+
+    t->ctx.sp  = (u64)(uintptr_t)cf;
+    t->ctx.lr  = (u64)(uintptr_t)thread_user_trampoline;
+    t->ctx.tpidr_el0 = user_tls_va;
+    // RW-1 B-F1: kernel TTBR0 (ASID 0); the pre-hook installs the rolling-ASID
+    // user value before the first switch. See thread_create_internal.
+    t->ctx.ttbr0 = (u64)mmu_kernel_ttbr0_pa();
+
+    __atomic_fetch_add(&g_thread_created, 1u, __ATOMIC_RELAXED);
+    return t;
+}
+
 struct Thread *thread_create_user(struct Proc *proc,
                                   u64 user_entry_va,
                                   u64 user_sp_va,
                                   u64 user_arg,
                                   u64 user_tls_va) {
-    if (!g_thread_cache) extinction("thread_create_user before thread_init");
-    if (!proc)           extinction("thread_create_user with NULL proc");
-    if (proc->magic != PROC_MAGIC)
-        extinction("thread_create_user with corrupted proc");
-
-    // The tid first: a spent tid space refuses before anything is allocated
-    // (one a later failure burns is skipped, never reused).
-    int tid = alloc_next_tid();
-    if (tid < 0) return NULL;
-
-    struct Thread *t = kmem_cache_alloc(g_thread_cache, KP_ZERO);
-    if (!t) return NULL;
-
-    void *kalloc_base = kstack_alloc();
-    if (!kalloc_base) {
-        kmem_cache_free(g_thread_cache, t);
-        return NULL;
-    }
-
-    t->magic       = THREAD_MAGIC;
-    t->tid         = tid;
-    t->state       = THREAD_RUNNABLE;
-    t->proc        = proc;
-    t->kstack_base = kalloc_base;
-    t->kstack_size = THREAD_KSTACK_TOTAL_SIZE;
-    t->weight      = 1;
-    t->band        = SCHED_BAND_NORMAL;
-    t->slice_remaining = THREAD_DEFAULT_SLICE_TICKS;
-
-    // Park the four user-mode args in callee-saved ctx slots.
-    t->ctx.x19 = user_sp_va;
-    t->ctx.x20 = user_arg;
-    t->ctx.x21 = user_entry_va;
-    t->ctx.x22 = user_tls_va;
-    t->ctx.lr  = (u64)(uintptr_t)thread_user_trampoline;
-    t->ctx.sp  = (u64)((uintptr_t)kalloc_base + THREAD_KSTACK_TOTAL_SIZE);
-    // RW-1 B-F1: kernel TTBR0 (ASID 0); the pre-hook installs the rolling-ASID
-    // user value before the first switch. See thread_create_internal.
-    t->ctx.ttbr0 = (u64)mmu_kernel_ttbr0_pa();
-
-    thread_link_into_proc(t, proc);
-    __atomic_fetch_add(&g_thread_created, 1u, __ATOMIC_RELAXED);
+    struct Thread *t = thread_alloc_user(proc, user_entry_va, user_sp_va,
+                                         user_arg, user_tls_va);
+    if (t) thread_link_into_proc(t, proc);
     return t;
 }
 
 // LINEAGE L-3b. Contract + rationale in thread.h; this is deliberately the
 // whole of the decision, so a test can reach it without a Proc.
+VISIBLE_IF_KERNEL_TESTS
 void fork_frame_init(struct exception_context *dst,
                      const struct exception_context *src,
                      u64 child_sp) {
@@ -673,65 +838,28 @@ void fork_frame_init(struct exception_context *dst,
     dst->sp      = child_sp;
 }
 
-struct Thread *thread_create_forked(struct Proc *proc,
-                                    const struct exception_context *frame,
-                                    u64 child_sp,
-                                    u64 child_tls) {
-    if (!g_thread_cache) extinction("thread_create_forked before thread_init");
-    if (!proc)           extinction("thread_create_forked with NULL proc");
+struct Thread *thread_alloc_forked(struct Proc *proc,
+                                   const struct exception_context *frame,
+                                   u64 child_sp,
+                                   u64 child_tls) {
+    if (!g_thread_cache) extinction("thread_alloc_forked before thread_init");
+    if (!proc)           extinction("thread_alloc_forked with NULL proc");
     if (proc->magic != PROC_MAGIC)
-        extinction("thread_create_forked with corrupted proc");
-    if (!frame)          extinction("thread_create_forked with NULL frame");
+        extinction("thread_alloc_forked with corrupted proc");
+    if (!frame)          extinction("thread_alloc_forked with NULL frame");
 
-    // The tid first: a spent tid space refuses before anything is allocated
-    // (one a later failure burns is skipped, never reused).
-    int tid = alloc_next_tid();
-    if (tid < 0) return NULL;
-
-    struct Thread *t = kmem_cache_alloc(g_thread_cache, KP_ZERO);
+    struct Thread *t = thread_new(proc, proc);
     if (!t) return NULL;
+    void *kalloc_base = t->kstack_base;
 
-    void *kalloc_base = kstack_alloc();
-    if (!kalloc_base) {
-        kmem_cache_free(g_thread_cache, t);
-        return NULL;
-    }
-
-    t->magic       = THREAD_MAGIC;
-    t->tid         = tid;
-    t->state       = THREAD_RUNNABLE;
-    t->proc        = proc;
-    t->kstack_base = kalloc_base;
-    t->kstack_size = THREAD_KSTACK_TOTAL_SIZE;
-    t->weight      = 1;
-    t->band        = SCHED_BAND_NORMAL;
-    t->slice_remaining = THREAD_DEFAULT_SLICE_TICKS;
-
-    // Carve the child's EL0 frame off the TOP of its own fresh kernel stack --
-    // the exact address KERNEL_ENTRY would have put it at had the child taken a
-    // real exception (SP_EL1 at entry, minus EXCEPTION_CTX_SIZE). That is what
-    // lets thread_fork_trampoline hand the child to the SHARED exception-return
-    // path instead of open-coding a second eret: KERNEL_EXIT's loads are
-    // sp-relative and its `add sp, sp, #EXCEPTION_CTX_SIZE` lands exactly on
-    // the stack top, as from any other return.
-    //
-    // sizeof(struct exception_context) is EXCEPTION_CTX_SIZE (288), a multiple
-    // of 16, and THREAD_KSTACK_TOTAL_SIZE is page-aligned, so the frame is
-    // 16-aligned without rounding -- asserted rather than assumed, because a
-    // misaligned SP at the eret is an alignment fault at EL1 with the frame
-    // half-restored.
-    u64 ktop = (u64)(uintptr_t)kalloc_base + THREAD_KSTACK_TOTAL_SIZE;
-    struct exception_context *cf =
-        (struct exception_context *)(uintptr_t)(ktop - sizeof(*cf));
-    if (((u64)(uintptr_t)cf & 15u) != 0)
-        extinction("thread_create_forked: misaligned child exception frame");
+    struct exception_context *cf = thread_first_frame(kalloc_base);
     fork_frame_init(cf, frame, child_sp);
 
     // The trampoline runs on this same stack BELOW the frame, so its own C
     // calls cannot disturb it.
     t->ctx.sp  = (u64)(uintptr_t)cf;
-    t->ctx.lr  = (u64)(uintptr_t)thread_fork_trampoline;
-    // Programmed VERBATIM, exactly as thread_create_user does. The "0 means
+    t->ctx.lr  = (u64)(uintptr_t)thread_user_trampoline;
+    // Programmed VERBATIM, exactly as thread_alloc_user does. The "0 means
     // inherit the caller's TLS" ABI decision belongs to the syscall handler,
     // which has the caller in scope; resolving it here would need this layer to
     // read a live system register on the caller's behalf.
@@ -751,19 +879,81 @@ struct Thread *thread_create_forked(struct Proc *proc,
     // alignment requirement.
     fp_save_area(&t->ctx.fp_v[0]);
 
-    thread_link_into_proc(t, proc);
     __atomic_fetch_add(&g_thread_created, 1u, __ATOMIC_RELAXED);
+    return t;
+}
+
+struct Thread *thread_create_forked(struct Proc *proc,
+                                    const struct exception_context *frame,
+                                    u64 child_sp,
+                                    u64 child_tls) {
+    struct Thread *t = thread_alloc_forked(proc, frame, child_sp, child_tls);
+    if (t) thread_link_into_proc(t, proc);
     return t;
 }
 
 static void thread_release(struct Thread *t, bool unlink);
 
+// The last step of every free. Nothing can reach t any more.
+static void thread_destroy(struct Thread *t) {
+    u32 pool = t->pool_pages;
+    struct MemoryAccount *sponsor = t->pool_sponsor;
+    if (t->kstack_base)
+        kstack_free(t->kstack_base);
+    kmem_cache_free(g_thread_cache, t);
+    thread_pool_return(pool, sponsor);
+    __atomic_fetch_add(&g_thread_destroyed, 1u, __ATOMIC_RELAXED);
+}
+
+// ARCH 7.3.2. The caller is the resume path of t's last switch-out: it read t
+// EXITING while on_cpu still pinned it, then cleared on_cpu and released the
+// run-queue lock, and IRQs stay masked. Nothing else frees a user thread, so no
+// claim is needed. Nothing writes a dead stack, so its depth is read before the
+// lock. t->proc outlives the unlock: wait_pid frees it only after reading
+// thread_count 0 under the same lock.
+void thread_reap_dead(struct Thread *t) {
+    if (t->magic != THREAD_MAGIC)    extinction("thread_reap_dead of a corrupted or freed Thread");
+    if (t->state != THREAD_EXITING)  extinction("thread_reap_dead of a thread that has not exited");
+    struct Proc *p = t->proc;
+    if (!p || p == kproc())          extinction("thread_reap_dead of a kernel thread");
+    u32 used = thread_kstack_used(t, NULL);
+#ifdef KERNEL_TESTS
+    bool watched = p->pid == __atomic_load_n(&g_thread_reap_watch_pid, __ATOMIC_ACQUIRE);
+    if (watched) g_thread_reap_pool_found = capacity_pool_charged();
+#endif
+    // The pool charge returns before the unlink, not at thread_destroy: once
+    // thread_count reads 0 a waiter frees the Proc and returns, and the pool
+    // it then reads must hold nothing of the child's. The memory follows a
+    // moment later; the reserve covers that slack (one thread per CPU).
+    u32 pool = t->pool_pages;
+    struct MemoryAccount *sponsor = t->pool_sponsor;
+    t->pool_pages = 0;
+    t->pool_sponsor = NULL;
+    thread_pool_return(pool, sponsor);
+    irq_state_t s = proc_threads_lock(p);
+    p->reaped_run_ns += __atomic_load_n(&t->run_ns, __ATOMIC_RELAXED);
+    if (used > p->reaped_kstack_peak) {
+        p->reaped_kstack_peak = used;
+        p->reaped_kstack_tid  = t->tid;
+    }
+    // The debug focus is validated by pointer against p->threads; a freed slot
+    // recycled into a new Thread of p would match it.
+    if (__atomic_load_n(&p->debug_focus_thread, __ATOMIC_ACQUIRE) == t)
+        __atomic_store_n(&p->debug_focus_thread, NULL, __ATOMIC_RELEASE);
+    thread_unlink_from_proc_locked(t);
+#ifdef KERNEL_TESTS
+    if (watched) g_thread_reap_pool_at_unlink = capacity_pool_charged();
+#endif
+    proc_threads_unlock(p, s);
+    thread_destroy(t);
+}
+
 void thread_free(struct Thread *t) {
     thread_release(t, true);
 }
 
-// For a Thread its caller already unlinked under g_proc_table_lock (the in-Proc
-// reap). It is off every list, so nothing can find it; the gates below still run.
+// For a Thread allocated and never admitted to a list (a spawn refused at
+// admission). Nothing can find it; the gates below still run.
 void thread_free_unlinked(struct Thread *t) {
     if (t && (t->next_in_proc || t->prev_in_proc || (t->proc && t->proc->threads == t)))
         extinction("thread_free_unlinked of a Thread still on its Proc's list");
@@ -782,6 +972,16 @@ static void thread_release(struct Thread *t, bool unlink) {
                                   extinction("thread_free of uninitialized Thread");
     if (t->state == THREAD_RUNNING)
                                   extinction("thread_free of RUNNING thread");
+    // The next tick would walk it: tsleep's way out is the only way off a timer base.
+    if (t->timer_base_cpu)        extinction("thread_free of a thread on a timer base");
+    // ChainDrained (specs/poll_owed.tla, poll_defer.tla): a thread leaves every
+    // lock it held, and each release drained what it owed.
+    if (t->defer_depth || t->lock_owed.head || t->table_owed.head)
+                                  extinction("thread_free of a thread still owing hook walks");
+    // An exited user thread belongs to the resume path of its last switch-out
+    // (ARCH 7.3.2); a second free here would race it.
+    if (t->state == THREAD_EXITING && t->proc != kproc())
+                                  extinction("thread_free of an exited user thread (its resume path frees it)");
 
     // If t was RUNNABLE and sitting in a run tree, remove it before
     // unlinking from the proc list. sched_remove_if_runnable walks all
@@ -831,10 +1031,9 @@ static void thread_release(struct Thread *t, bool unlink) {
     // the freed thread -- 0/20 at -smp 1 vs 2/20 at -smp 4), ~10-20% on the
     // exact clean binary, riding the #789 E-core host-stall that widens the
     // SLEEPING..on_cpu-cleared window past the caller's drain. on_cpu is the
-    // canonical "stack/ctx still in use" signal; gate on it. Mirrors the
-    // reap-path spin in wait_pid (proc.c). thread_free is always called
-    // lock-free, so the spin cannot deadlock; it is bounded by the single
-    // in-flight switch (the peer always resumes and clears on_cpu).
+    // canonical "stack/ctx still in use" signal; gate on it. thread_free is
+    // always called lock-free, so the spin cannot deadlock; it is bounded by
+    // the single in-flight switch (the peer always resumes and clears on_cpu).
     if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_add(&g_thread_free_oncpu_waits, 1u, __ATOMIC_RELAXED);
         while (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) {
@@ -842,14 +1041,16 @@ static void thread_release(struct Thread *t, bool unlink) {
         }
     }
 
+#ifdef KERNEL_TESTS
+    // The suite reads a listed thread under the list's lock, which this takes:
+    // so it never reads one freed here.
+    if (t->proc == kproc()) test_kthread_forget(t);
+#endif
+
     if (unlink)
         thread_unlink_from_proc(t);
 
-    if (t->kstack_base)
-        kstack_free(t->kstack_base);
-
-    kmem_cache_free(g_thread_cache, t);
-    __atomic_fetch_add(&g_thread_destroyed, 1u, __ATOMIC_RELAXED);
+    thread_destroy(t);
 }
 
 void thread_switch(struct Thread *next) {
@@ -867,16 +1068,17 @@ void thread_switch(struct Thread *next) {
     // gates above -- `next` MUST be off-CPU AND off-tree. Off-CPU: switching
     // into a thread still mid-ctx-save on a peer CPU (on_cpu==true) loads a
     // half-written ctx (the #788 class the on_cpu protocol exists to close);
-    // gate it loudly. Off-tree (runnable_next/prev NULL): a tree-resident
-    // target would stay dispatchable by a peer pick_next after we mark it
-    // RUNNING+on_cpu -> two CPUs on one kstack. All current callers satisfy
-    // both (fresh threads never ready()'d, or the round-trip partner whose
-    // on_cpu the destination's sched_finish_task_switch cleared in program
-    // order before this runs); the tree case is left as a documented contract
-    // rather than a gate to avoid a false trip on a link field a future
-    // scheduler refactor might repurpose.
+    // gate it loudly. Off-tree: a tree-resident target would stay
+    // dispatchable by a peer pick_next after we mark it RUNNING+on_cpu -> two
+    // CPUs on one kstack. run_tree_owner names the tree that holds it, which
+    // the links cannot (a lone band head has none); gated too. All current
+    // callers satisfy both (fresh threads never ready()'d, or the round-trip
+    // partner whose on_cpu the destination's sched_finish_task_switch cleared
+    // in program order before this runs).
     if (__atomic_load_n(&next->on_cpu, __ATOMIC_ACQUIRE))
         extinction("thread_switch into an on_cpu thread (half-saved ctx)");
+    if (__atomic_load_n(&next->run_tree_owner, __ATOMIC_RELAXED))
+        extinction("thread_switch into a queued thread");
 
     // #101: mask IRQs across the ENTIRE mutate+switch+resume window. The
     // set_current_thread(next)-before-cpu_switch_context sequence leaves a
@@ -915,14 +1117,14 @@ void thread_switch(struct Thread *next) {
     // wait/wake. Use sched's per-CPU prev_to_clear_on_cpu via the
     // public arm/consume helpers.
     __atomic_store_n(&next->on_cpu, true, __ATOMIC_RELAXED);
+    sched_note_switch_in(next, (u16)smp_cpu_idx_self());
     sched_arm_clear_on_cpu(prev);
     set_current_thread(next);
 
-    // RW-1 B-F1: install next's rolling-ASID TTBR0 before the asm switch (a
-    // no-op for the kernel threads thread_switch is used with, but kept
-    // uniform with sched()'s switch path; B-2e2: it also records the CPU's
-    // space, NULL here, which must be true at every switch). IRQs are masked
-    // here (#101 above).
+    // RW-1 B-F1: install next's rolling-ASID TTBR0 before the asm switch,
+    // uniform with sched()'s switch path: the asm reads the ASID this composes
+    // to know whether next holds V state, and B-2e2's record of the CPU's space
+    // must be true at every switch. IRQs are masked here (#101 above).
     sched_install_asid_ttbr0(next);
 
     // #101 regression hook (test-only; g_thread_switch_test_window_ns is 0 in
@@ -969,5 +1171,7 @@ void thread_switch(struct Thread *next) {
     spin_unlock_irqrestore(NULL, sw_irq);
 }
 
+#ifdef KERNEL_TESTS
 u64 thread_total_created(void)   { return __atomic_load_n(&g_thread_created, __ATOMIC_RELAXED); }
 u64 thread_total_destroyed(void) { return __atomic_load_n(&g_thread_destroyed, __ATOMIC_RELAXED); }
+#endif // KERNEL_TESTS

@@ -12,15 +12,15 @@
 //
 //   tsleep.past_deadline_immediate
 //     A deadline already in the past + cond false → tsleep returns
-//     TSLEEP_TIMEDOUT immediately, never enqueuing on the Rendez or the
-//     timer-wait list.
+//     TSLEEP_TIMEDOUT immediately, never enqueuing on the Rendez or a
+//     timer base.
 //
 //   tsleep.woken_before_deadline
 //     Two-thread handoff. A consumer tsleeps with a far deadline; boot
 //     sets cond and wakeup()s it before the deadline. The consumer
 //     resumes, sees cond true, returns TSLEEP_AWOKEN — cond wins the
-//     race against the (unreached) deadline. Exercises the eager
-//     timer-wait unlink in wakeup() (tsleep.tla NoStaleTimerEntry).
+//     race against the (unreached) deadline. The consumer takes its own
+//     timer entry off on its way out (tsleep.tla NoStaleTimerEntry).
 //
 //   tsleep.timeout_via_tick
 //     Two-thread handoff. A consumer tsleeps with a short deadline;
@@ -35,9 +35,12 @@
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>
+#include <thylacine/smp.h>
+#include <thylacine/spinlock.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
+#include "../../arch/arm64/gic.h"
 #include "../../arch/arm64/timer.h"
 
 // ---------------------------------------------------------------------------
@@ -130,15 +133,30 @@ static volatile u32  g_tsl_ran;
 static volatile int  g_tsl_ret;
 static u64           g_tsl_deadline;
 static struct Rendez g_tsl_rendez;
-static volatile bool g_tsl_exited;   // #109: terminal-park reap handshake
+// The consumer's own rendez backref as its tsleep returned. Read after the reap:
+// the slot thread is freed at its last switch-out, so it is never read after.
+static struct Rendez *volatile g_tsl_backref;
 
-static void tsl_consumer_entry(void) {
+// The consumer runs in a test_dying slot: a thread of a fresh Proc, so a kill
+// ends its tsleep (#811), and the runner's sweep kills and reaps one a failed
+// test left -- before the next test re-initialises the rendez it sleeps on.
+static struct test_dying g_tsl_slot;
+
+static void tsl_consumer_entry(void *arg) {
+    (void)arg;
     g_tsl_ran++;                                         // → 1: pre-tsleep
     g_tsl_ret = tsleep(&g_tsl_rendez, tsl_cond_check, NULL, g_tsl_deadline);
+    g_tsl_backref = __atomic_load_n(&current_thread()->rendez_blocked_on, __ATOMIC_RELAXED);
     g_tsl_ran++;                                         // → 2: post-tsleep
-    // #109: terminal EXITING park (was for(;;)sched()); boot reaps via
-    // test_kthread_join_free once it observes g_tsl_ran == 2.
-    test_kthread_park_terminal(&g_tsl_exited);
+}
+
+// Waits for the consumer's fn to return, then reaps it. False if it never
+// returned -- the slot is the sweep's then -- or if the reap failed.
+static bool tsl_reap(void) {
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_tsl_slot));
+    if (!test_dying_done(&g_tsl_slot)) return false;
+    test_dying_reap(&g_tsl_slot);
+    return g_tsl_slot.proc == NULL;
 }
 
 // ---------------------------------------------------------------------------
@@ -149,7 +167,7 @@ void test_tsleep_woken_before_deadline(void) {
     g_tsl_cond     = 0;
     g_tsl_ran      = 0;
     g_tsl_ret      = -1;
-    g_tsl_exited   = false;
+    g_tsl_backref  = &g_tsl_rendez;   // until the consumer records its own
     rendez_init(&g_tsl_rendez);
     // A far deadline — the wakeup must win this race.
     g_tsl_deadline = timer_now_ns() + 60ull * 1000000000ull;   // +60 s
@@ -157,19 +175,18 @@ void test_tsleep_woken_before_deadline(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), tsl_consumer_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_tsl_slot, tsl_consumer_entry, NULL, /*dead_now=*/false),
+                "start the consumer");
 
     // Yield to consumer: it runs, increments to 1, tsleeps (cond 0,
     // deadline far) → SLEEPING; sched picks boot back.
-    TEST_YIELD_UNTIL(g_tsl_ran >= 1u && consumer->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(g_tsl_ran >= 1u && test_dying_parked(&g_tsl_slot));
 
     TEST_EXPECT_EQ(g_tsl_ran, 1u,
         "consumer must have run once before sleeping");
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_tsl_slot),
         "consumer must be SLEEPING inside tsleep");
-    TEST_EXPECT_EQ(g_tsl_rendez.waiter, consumer,
+    TEST_ASSERT(test_dying_is(&g_tsl_slot, g_tsl_rendez.waiter),
         "consumer must be the rendez waiter");
 
     // Producer: set cond, wake. The wakeup beats the 60 s deadline.
@@ -177,14 +194,14 @@ void test_tsleep_woken_before_deadline(void) {
     int n = wakeup(&g_tsl_rendez);
 
     TEST_EXPECT_EQ(n, 1, "wakeup reported exactly one waiter woken");
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_tsl_slot),
         "consumer left the rendez after wakeup");
     TEST_ASSERT(g_tsl_rendez.waiter == NULL,
         "rendez waiter must be cleared after wakeup");
     // #811 (ARCH §8.8.1): the waker no longer clears rendez_blocked_on; the
     // owner clears it on its tsleep-resume under wait_lock. Until the consumer
     // resumes (the sched() below) its backref still points at the rendez.
-    TEST_ASSERT(consumer->rendez_blocked_on == &g_tsl_rendez,
+    TEST_ASSERT(test_dying_view(&g_tsl_slot).blocked_on == &g_tsl_rendez,
         "consumer rendez backref persists until the owner resumes (#811)");
 
     // Yield: consumer resumes inside tsleep, re-checks cond (now true),
@@ -195,11 +212,11 @@ void test_tsleep_woken_before_deadline(void) {
         "consumer must have run again post-wake");
     TEST_EXPECT_EQ(g_tsl_ret, TSLEEP_AWOKEN,
         "tsleep must return TSLEEP_AWOKEN — cond met before the deadline");
-    // #811: the owner cleared its backref on its tsleep-resume.
-    TEST_ASSERT(consumer->rendez_blocked_on == NULL,
-        "consumer rendez backref cleared on the owner's tsleep-resume (#811)");
 
-    test_kthread_join_free(consumer, &g_tsl_exited);
+    TEST_ASSERT(tsl_reap(), "the consumer returned and was reaped");
+    // #811: the owner cleared its backref on its tsleep-resume.
+    TEST_ASSERT(g_tsl_backref == NULL,
+        "consumer rendez backref cleared on the owner's tsleep-resume (#811)");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after consumer freed");
 }
@@ -212,7 +229,7 @@ void test_tsleep_timeout_via_tick(void) {
     g_tsl_cond     = 0;
     g_tsl_ran      = 0;
     g_tsl_ret      = -1;
-    g_tsl_exited   = false;
+    g_tsl_backref  = &g_tsl_rendez;   // until the consumer records its own
     rendez_init(&g_tsl_rendez);
     // A short deadline; boot never wakes the consumer — the scheduler-
     // tick scan must.
@@ -221,19 +238,18 @@ void test_tsleep_timeout_via_tick(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), tsl_consumer_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_tsl_slot, tsl_consumer_entry, NULL, /*dead_now=*/false),
+                "start the consumer");
 
     // Yield to consumer: runs, increments to 1, tsleeps (cond 0,
     // deadline +10 ms) → SLEEPING; sched picks boot back.
-    TEST_YIELD_UNTIL(g_tsl_ran >= 1u && consumer->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(g_tsl_ran >= 1u && test_dying_parked(&g_tsl_slot));
 
     TEST_EXPECT_EQ(g_tsl_ran, 1u,
         "consumer must have run once before sleeping");
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_tsl_slot),
         "consumer must be SLEEPING inside tsleep");
-    TEST_EXPECT_EQ(g_tsl_rendez.waiter, consumer,
+    TEST_ASSERT(test_dying_is(&g_tsl_slot, g_tsl_rendez.waiter),
         "consumer must be the rendez waiter");
 
     // Spin yielding until the timer-tick scan times the consumer out and
@@ -249,10 +265,10 @@ void test_tsleep_timeout_via_tick(void) {
         "tsleep must return TSLEEP_TIMEDOUT — deadline passed, no wakeup");
     TEST_ASSERT(g_tsl_rendez.waiter == NULL,
         "rendez waiter must be cleared after the timeout wake");
-    TEST_ASSERT(consumer->rendez_blocked_on == NULL,
-        "consumer rendez backref must be cleared after the timeout wake");
 
-    test_kthread_join_free(consumer, &g_tsl_exited);
+    TEST_ASSERT(tsl_reap(), "the consumer returned and was reaped");
+    TEST_ASSERT(g_tsl_backref == NULL,
+        "consumer rendez backref must be cleared after the timeout wake");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after consumer freed");
 }
@@ -265,7 +281,7 @@ void test_tsleep_timeout_via_tick(void) {
 // common deadline, all time out on the same tick — exercising
 // timerwait_tick's one-at-a-time wake loop across multiple iterations
 // (P5-tsleep-scale / audit F6: the scan wakes a herd one thread per
-// g_timerwait.lock acquisition, not all under one hold).
+// base lock acquisition, not all under one hold).
 
 #define TSL_HERD_N 3
 
@@ -297,7 +313,7 @@ void test_tsleep_herd_timeout(void) {
 
     struct Thread *c[TSL_HERD_N];
     for (unsigned i = 0; i < TSL_HERD_N; i++) {
-        c[i] = thread_create_with_arg(kproc(), tsl_herd_consumer,
+        c[i] = test_kthread_create_with_arg(tsl_herd_consumer,
                                       (void *)(uintptr_t)i);
         TEST_ASSERT(c[i] != NULL,
             "thread_create_with_arg(herd consumer) failed");
@@ -320,9 +336,10 @@ void test_tsleep_herd_timeout(void) {
             "each herd consumer's tsleep must return TSLEEP_TIMEDOUT");
     }
 
-    for (unsigned i = 0; i < TSL_HERD_N; i++) {
-        test_kthread_join_free(c[i], &g_tsl_herd_exited[i]);
-    }
+    bool joined = true;
+    for (unsigned i = 0; i < TSL_HERD_N; i++)
+        if (!test_kthread_join_free(c[i], &g_tsl_herd_exited[i])) joined = false;
+    if (!joined) return;
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after the herd is freed");
 }
@@ -354,6 +371,42 @@ static void ed_consumer(void *arg) {
     test_kthread_park_terminal(&g_ed_exited[i]);
 }
 
+// The runner's ender for the timer-wait tests (test_kthreads_end): a consumer a
+// test that failed left asleep has its condition set and is woken, so it runs to
+// its park long before its deadline. A Rendez no test has set up is zeroed, which
+// is its initial state.
+void timerwait_test_end_kthreads(void) {
+    g_ed_cond = 1;
+    for (unsigned i = 0; i < ED_N; i++) (void)wakeup(&g_ed_rendez[i]);
+}
+
+// timerwait.ender_wakes_a_stranded_consumer
+//   A deadlined consumer its test left asleep is woken by the runner's ender and
+//   runs to its park long before its deadline.
+void test_timerwait_ender_wakes_a_stranded_consumer(void) {
+    g_ed_cond = 0;
+    g_ed_done = 0;
+    rendez_init(&g_ed_rendez[0]);
+    g_ed_exited[0] = false;
+    g_ed_deadline[0] = timer_now_ns() + 60ull * 1000000000ull;
+    struct Thread *c = test_kthread_create_with_arg(ed_consumer, (void *)(uintptr_t)0);
+    TEST_ASSERT(c != NULL, "thread_create_with_arg(ed consumer) failed");
+    ready(c);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    bool asleep = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+    (void)test_kthreads_end();
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_ed_exited[0], __ATOMIC_ACQUIRE));
+    bool parked = __atomic_load_n(&g_ed_exited[0], __ATOMIC_ACQUIRE);
+    if (!parked) {
+        g_ed_cond = 1;
+        (void)wakeup(&g_ed_rendez[0]);
+    }
+    bool freed = test_kthread_join_free(c, &g_ed_exited[0]);
+    TEST_ASSERT(asleep, "premise: the consumer slept");
+    TEST_ASSERT(parked, "the ender woke a stranded consumer before its deadline");
+    TEST_ASSERT(freed, "control: the consumer was freed");
+}
+
 void test_timerwait_earliest_deadline(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
@@ -372,13 +425,13 @@ void test_timerwait_earliest_deadline(void) {
 
     struct Thread *c[ED_N];
     for (unsigned i = 0; i < ED_N; i++) {
-        c[i] = thread_create_with_arg(kproc(), ed_consumer, (void *)(uintptr_t)i);
+        c[i] = test_kthread_create_with_arg(ed_consumer, (void *)(uintptr_t)i);
         TEST_ASSERT(c[i] != NULL, "thread_create_with_arg(ed consumer) failed");
         ready(c[i]);
     }
 
     // Yield until both consumers have parked in tsleep (SLEEPING + linked on
-    // g_timerwait). The cap turns a stuck park into a clean failure.
+    // this CPU's timer base). The cap turns a stuck park into a clean failure.
     for (u64 spin = 0; spin < 100000000ull &&
          !(c[0]->state == THREAD_SLEEPING && c[1]->state == THREAD_SLEEPING);
          spin++) {
@@ -405,13 +458,310 @@ void test_timerwait_earliest_deadline(void) {
     TEST_EXPECT_EQ(g_ed_done, (u32)ED_N,
         "both consumers must have resumed and finished");
 
-    for (unsigned i = 0; i < ED_N; i++) {
-        test_kthread_join_free(c[i], &g_ed_exited[i]);
-    }
+    bool joined = true;
+    for (unsigned i = 0; i < ED_N; i++)
+        if (!test_kthread_join_free(c[i], &g_ed_exited[i])) joined = false;
+    if (!joined) return;
     TEST_EXPECT_EQ(timerwait_earliest_deadline(), 0ull,
         "earliest deadline back to 0 after both sleepers wake + free");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after both consumers freed");
+}
+
+// ---------------------------------------------------------------------------
+// timerbase.* -- the per-CPU timer bases (specs/tsleep.tla).
+// ---------------------------------------------------------------------------
+//
+// No secondary's tick runs in the test phase, so every sleeper here, whatever CPU it
+// runs on, links on cpu0's base, and that is the base the walk reads. A wake leaves the
+// entry on the base; its owner takes it off, and a tick that finds it first wakes nothing.
+
+#define TB_N    6
+#define TB_S    1000000000ull
+#define TB_MS   1000000ull
+#define TB_TRIES 6u
+
+static volatile int  g_tb_cond[TB_N];
+static struct Rendez g_tb_rendez[TB_N];
+static u64           g_tb_deadline[TB_N];
+static volatile int  g_tb_ret[TB_N];
+static volatile int  g_tb_cpu[TB_N];
+static volatile bool g_tb_done[TB_N];
+static volatile bool g_tb_exited[TB_N];
+
+static int tb_cond(void *arg) { return g_tb_cond[(unsigned)(uintptr_t)arg]; }
+
+static void tb_consumer(void *arg) {
+    unsigned i = (unsigned)(uintptr_t)arg;
+    g_tb_cpu[i] = (int)smp_cpu_idx_self();
+    g_tb_ret[i] = tsleep(&g_tb_rendez[i], tb_cond, arg, g_tb_deadline[i]);
+    __atomic_store_n(&g_tb_done[i], true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_tb_exited[i]);
+}
+
+static struct Thread *tb_create(unsigned i, u64 deadline_ns) {
+    rendez_init(&g_tb_rendez[i]);
+    g_tb_cond[i]     = 0;
+    g_tb_ret[i]      = -1;
+    g_tb_cpu[i]      = -1;
+    g_tb_deadline[i] = deadline_ns;
+    g_tb_done[i]     = false;
+    g_tb_exited[i]   = false;
+    return test_kthread_create_with_arg(tb_consumer, (void *)(uintptr_t)i);
+}
+
+// On this CPU, to its sleep: *c is NULL on a failure. A short deadline may be gone
+// before the consumer gets to sleep, so done ends the wait too.
+static void tb_start(struct Thread **c, unsigned i, u64 deadline_ns) {
+    struct Thread *t = tb_create(i, deadline_ns);
+    *c = NULL;
+    TEST_ASSERT(t != NULL, "thread_create_with_arg(timerbase consumer) failed");
+    ready(t);
+    TEST_YIELD_UNTIL(t->state == THREAD_SLEEPING ||
+                     __atomic_load_n(&g_tb_done[i], __ATOMIC_ACQUIRE));
+    *c = t;
+}
+
+// On a secondary, to its sleep. A spin: only the IPI's dispatch there is being waited for.
+static void tb_start_on_peer(struct Thread **c, unsigned i, u64 deadline_ns, unsigned peer) {
+    struct Thread *t = tb_create(i, deadline_ns);
+    *c = NULL;
+    TEST_ASSERT(t != NULL, "thread_create_with_arg(timerbase consumer) failed");
+    ready_on(peer, t);
+    (void)gic_send_ipi(peer, IPI_RESCHED);
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (t->state != THREAD_SLEEPING &&
+           !__atomic_load_n(&g_tb_done[i], __ATOMIC_ACQUIRE) && timer_now_ns() < dl)
+        __asm__ __volatile__("yield" ::: "memory");
+    *c = t;
+}
+
+static void tb_expect_base(struct Thread *const *want, unsigned n, const char *what) {
+    struct Thread *got[TB_N];
+    struct Thread *tail = NULL;
+    u64 earliest = ~0ull;
+    unsigned count = timer_base_walk_for_test(got, TB_N, &tail, &earliest);
+    TEST_EXPECT_EQ(count, n, what);
+    for (unsigned k = 0; k < n; k++) TEST_EXPECT_EQ(got[k], want[k], what);
+    TEST_EXPECT_EQ(tail, n ? want[n - 1] : NULL, what);
+    TEST_EXPECT_EQ(earliest, n ? want[0]->sleep_deadline : 0ull, what);
+}
+
+// The wake leaves the entry; the owner, running, takes it off before it returns.
+static void tb_finish(struct Thread *c, unsigned i) {
+    g_tb_cond[i] = 1;
+    TEST_EXPECT_EQ(wakeup(&g_tb_rendez[i]), 1, "wakeup found the sleeper");
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_tb_done[i], __ATOMIC_ACQUIRE));
+    TEST_EXPECT_EQ(g_tb_ret[i], TSLEEP_AWOKEN, "the woken consumer saw its condition");
+    TEST_EXPECT_EQ(c->timer_base_cpu, 0u, "the consumer left no entry behind");
+}
+
+void test_timerbase_sorted_and_fifo(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    tb_expect_base(NULL, 0, "no timed sleeper at test entry");
+
+    u64 now = timer_now_ns();
+    // c[1] and c[3] share one value: equal deadlines expire in the order they slept.
+    u64 d[TB_N] = { now + 40 * TB_S, now + 20 * TB_S, now + 30 * TB_S,
+                    now + 20 * TB_S, now + 25 * TB_S, now + 50 * TB_S };
+    struct Thread *c[TB_N];
+    for (unsigned i = 0; i < 4; i++) {
+        tb_start(&c[i], i, d[i]);
+        TEST_ASSERT(c[i] != NULL && c[i]->state == THREAD_SLEEPING,
+            "a far-deadline consumer must reach its sleep");
+    }
+    struct Thread *four[] = { c[1], c[3], c[2], c[0] };
+    tb_expect_base(four, 4, "sorted by deadline, then by the order they slept");
+
+    tb_finish(c[3], 3);
+    struct Thread *no_middle[] = { c[1], c[2], c[0] };
+    tb_expect_base(no_middle, 3, "off the middle: both neighbours relinked");
+
+    tb_finish(c[0], 0);
+    struct Thread *no_tail[] = { c[1], c[2] };
+    tb_expect_base(no_tail, 2, "off the tail: the tail moved back");
+
+    tb_finish(c[1], 1);
+    struct Thread *no_head[] = { c[2] };
+    tb_expect_base(no_head, 1, "off the head: head and earliest moved on");
+
+    tb_start(&c[4], 4, d[4]);
+    TEST_ASSERT(c[4] != NULL, "consumer 4 must start");
+    struct Thread *new_head[] = { c[4], c[2] };
+    tb_expect_base(new_head, 2, "a nearer deadline links at the head");
+
+    tb_start(&c[5], 5, d[5]);
+    TEST_ASSERT(c[5] != NULL, "consumer 5 must start");
+    struct Thread *new_tail[] = { c[4], c[2], c[5] };
+    tb_expect_base(new_tail, 3, "a later deadline links at the tail");
+
+    tb_finish(c[4], 4);
+    tb_finish(c[2], 2);
+    tb_finish(c[5], 5);
+    tb_expect_base(NULL, 0, "the base is empty after the last owner left");
+
+    bool joined = true;
+    for (unsigned i = 0; i < TB_N; i++)
+        if (!test_kthread_join_free(c[i], &g_tb_exited[i])) joined = false;
+    if (!joined) return;
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumers freed");
+}
+
+void test_timerbase_wake_takes_no_timer_lock(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct Rendez empty = RENDEZ_INIT;
+    struct Thread *timed, *plain;
+    tb_start(&timed, 0, timer_now_ns() + 60 * TB_S);
+    TEST_ASSERT(timed != NULL && timed->state == THREAD_SLEEPING,
+        "the deadlined consumer must reach its sleep");
+    tb_start(&plain, 1, 0);
+    TEST_ASSERT(plain != NULL && plain->state == THREAD_SLEEPING,
+        "the plain consumer must reach its sleep");
+
+    // A wake that took this lock would spin here on a lock this thread holds, to the
+    // boot's timeout. No TEST_ macro under it: one would return with the lock held.
+    irq_state_t s = timer_base_lock_for_test();
+    int n_empty = wakeup(&empty);
+    g_tb_cond[0] = 1;
+    int n_timed = wakeup(&g_tb_rendez[0]);
+    g_tb_cond[1] = 1;
+    int n_plain = wakeup(&g_tb_rendez[1]);
+    u16 mark = __atomic_load_n(&timed->timer_base_cpu, __ATOMIC_RELAXED);
+    bool still_sleeping = timed->state == THREAD_SLEEPING;
+    timer_base_unlock_for_test(s);
+
+    TEST_EXPECT_EQ(n_empty, 0, "an empty rendez wakes nobody");
+    TEST_EXPECT_EQ(n_timed, 1, "the deadlined sleeper was woken");
+    TEST_EXPECT_EQ(n_plain, 1, "the plain sleeper was woken");
+    TEST_ASSERT(!still_sleeping, "the wake took effect under the held base lock");
+    TEST_EXPECT_NE(mark, 0u, "the wake left the timer entry for its owner");
+
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE) &&
+                     __atomic_load_n(&g_tb_done[1], __ATOMIC_ACQUIRE));
+    TEST_EXPECT_EQ(g_tb_ret[0], TSLEEP_AWOKEN, "the deadlined consumer saw its condition");
+    TEST_EXPECT_EQ(g_tb_ret[1], TSLEEP_AWOKEN, "the plain consumer saw its condition");
+    TEST_EXPECT_EQ(timed->timer_base_cpu, 0u, "the owner took its entry off");
+    tb_expect_base(NULL, 0, "the base is empty after the owner left");
+
+    TEST_KTHREAD_JOIN(timed, &g_tb_exited[0]);
+    TEST_KTHREAD_JOIN(plain, &g_tb_exited[1]);
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumers freed");
+}
+
+void test_timerbase_stale_entry_fires_no_wake(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    tb_expect_base(NULL, 0, "no timed sleeper at test entry");
+
+    // The wake must beat the deadline for the entry to go stale. When the tick gets
+    // there first the attempt proves nothing, so the next takes a longer deadline.
+    struct Thread *c = NULL;
+    bool won = false;
+    for (unsigned attempt = 0; attempt < TB_TRIES && !won; attempt++) {
+        tb_start(&c, 0, timer_now_ns() + (2ull * TB_MS << attempt));
+        TEST_ASSERT(c != NULL, "the consumer must start");
+        if (wakeup(&g_tb_rendez[0]) == 1) {
+            won = true;
+        } else {
+            TEST_YIELD_UNTIL(__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE));
+            TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
+        }
+    }
+    TEST_ASSERT(won, "the wake never beat the deadline in any attempt");
+
+    // This thread holds the CPU past the deadline with IRQs on: the tick finds the entry
+    // expired while its owner, runnable, has not run to take it off.
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    spin_preempt_inc();
+    while (__atomic_load_n(&c->timer_base_cpu, __ATOMIC_RELAXED) != 0 && timer_now_ns() < dl)
+        __asm__ __volatile__("yield" ::: "memory");
+    u16  mark     = __atomic_load_n(&c->timer_base_cpu, __ATOMIC_RELAXED);
+    int  state    = (int)c->state;
+    bool timedout = c->sleep_timedout;
+    g_tb_cond[0]  = 1;
+    spin_preempt_dec();
+
+    TEST_EXPECT_EQ(mark, 0u, "the tick took the stale entry off");
+    TEST_EXPECT_EQ(state, (int)THREAD_RUNNABLE, "and left its owner runnable, not woken twice");
+    TEST_ASSERT(!timedout, "and did not record a timeout on a thread already woken");
+
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE));
+    TEST_EXPECT_EQ(g_tb_ret[0], TSLEEP_AWOKEN, "the owner returned AWOKEN, its wake intact");
+    tb_expect_base(NULL, 0, "the base is empty after the stale entry went");
+
+    TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumer freed");
+}
+
+void test_timerbase_secondary_links_on_cpu0(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    tb_expect_base(NULL, 0, "no timed sleeper at test entry");
+    const unsigned peer = 1;
+
+    struct Thread *c;
+    tb_start_on_peer(&c, 0, timer_now_ns() + 60 * TB_S, peer);
+    TEST_ASSERT(c != NULL, "the consumer must start");
+    TEST_EXPECT_EQ(c->state, THREAD_SLEEPING, "the consumer must reach its sleep on the peer");
+    TEST_EXPECT_EQ(g_tb_cpu[0], (int)peer, "the consumer must have run on the peer");
+    TEST_EXPECT_EQ(c->timer_base_cpu, 1u, "a secondary with no tick links on cpu0's base");
+    struct Thread *one[] = { c };
+    tb_expect_base(one, 1, "cpu0's base holds the secondary's sleeper");
+    tb_finish(c, 0);
+    TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
+
+    // The deadline must outlast the walk to the peer for the tick to be what ends the
+    // wait: sleep_timedout says it was.
+    bool by_tick = false;
+    for (unsigned attempt = 0; attempt < TB_TRIES && !by_tick; attempt++) {
+        tb_start_on_peer(&c, 0, timer_now_ns() + (10ull * TB_MS << attempt), peer);
+        TEST_ASSERT(c != NULL, "the consumer must start");
+        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+        while (!__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
+        TEST_ASSERT(__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE),
+            "cpu0's tick must end a secondary's timed sleep");
+        TEST_EXPECT_EQ(g_tb_ret[0], TSLEEP_TIMEDOUT, "no one woke it: the deadline ended it");
+        by_tick = c->sleep_timedout;
+        TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
+    }
+    TEST_ASSERT(by_tick, "no attempt's deadline outlasted the walk to the peer");
+    tb_expect_base(NULL, 0, "the base is empty after the timeout");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumer freed");
+}
+
+// The runner's ender for this suite (test_kthreads_end): a consumer a test that
+// failed left asleep has its condition set and is woken, so it runs to its park.
+// A Rendez no test has set up is zeroed, which is its initial state.
+void timerbase_test_end_kthreads(void) {
+    for (unsigned i = 0; i < TB_N; i++) {
+        g_tb_cond[i] = 1;
+        (void)wakeup(&g_tb_rendez[i]);
+    }
+}
+
+// timerbase.ender_wakes_a_stranded_consumer
+//   A consumer its test left asleep, on a peer where there is one, is woken by the
+//   runner's ender and runs to its park rather than stopping the suite; unpinned,
+//   the wake queues it on the waking CPU. The deadline outlasts every wait here.
+void test_timerbase_ender_wakes_a_stranded_consumer(void) {
+    bool smp = smp_cpu_count() >= 2;
+    struct Thread *c;
+    if (smp) tb_start_on_peer(&c, 0, timer_now_ns() + 40 * TB_S, 1);
+    else tb_start(&c, 0, timer_now_ns() + 40 * TB_S);
+    TEST_ASSERT(c != NULL, "the consumer must start");
+    bool asleep = c->state == THREAD_SLEEPING;
+    (void)test_kthreads_end();
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE));
+    bool done = __atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE);
+    int ret = g_tb_ret[0];
+    if (!done) {
+        g_tb_cond[0] = 1;
+        (void)wakeup(&g_tb_rendez[0]);
+    }
+    TEST_KTHREAD_JOIN(c, &g_tb_exited[0]);
+    TEST_ASSERT(asleep, "premise: the consumer slept");
+    TEST_ASSERT(done, "the ender woke a stranded consumer and it ran");
+    TEST_EXPECT_EQ(ret, TSLEEP_AWOKEN, "the wake, not its deadline, ended its sleep");
 }
 
 // ---------------------------------------------------------------------------
@@ -447,4 +797,11 @@ void test_tickless_target_cnt(void) {
     // turns it into a fire-ASAP, so an overdue sleeper is serviced immediately.
     TEST_EXPECT_EQ(tickless_target_cnt(now, now - 500, backstop), now - 500,
         "past deadline -> selected as-is (the one-shot clamp fires it ASAP)");
+}
+
+// The runner's claim on this suite's slot: a consumer a failed test left is
+// killed and reaped by its sweep, which leaves its rendez empty for the next
+// test's init. Nothing else of it outlives the test, so there is no release.
+bool test_tsleep_owns_thread(const struct test_dying *d) {
+    return d == &g_tsl_slot;
 }

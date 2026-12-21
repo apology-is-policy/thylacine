@@ -53,34 +53,7 @@
 #include "../../arch/arm64/timer.h"   // PTY-1f: the sleeper thunk's deadlines
 #include <thylacine/page.h>           // PTY-4e #19: the torpor sleeper's page
 #include <thylacine/torpor.h>         // PTY-4e #19: the preserved-wait probe
-
-void test_proc_rfork_basic_smoke(void);
-void test_proc_rfork_exits_status(void);
-void test_proc_rfork_stress_1000(void);
-void test_proc_cascading_rfork_wait_smoke(void);
-void test_proc_cascading_rfork_stress(void);
-void test_proc_orphan_reparent_smoke(void);
-void test_proc_orphan_diag_uses_cons_path(void);
-void test_proc_orphan_reparent_to_init(void);
-void test_proc_console_attached_smoke(void);
-void test_proc_stripes_smoke(void);
-void test_proc_legate_scope_teardown(void);
-void test_proc_legate_teardown_except_and_zero(void);
-void test_proc_legate_teardown_from_zombie_chokepoint(void);
-
-// Test-harness hooks (kept out of proc.h; no production caller). The legate
-// teardown walk + the synthetic-Proc table splice let the test verify the walk
-// flags every scope member -- the actual death fires at the EL0 die-check,
-// which kernel test threads (EL1) never reach, so the flag is the observable.
-extern void proc_test_link(struct Proc *p);
-extern void proc_test_unlink(struct Proc *p);
-extern void proc_test_link_child(struct Proc *parent, struct Proc *p);
-extern void proc_test_legate_teardown(u32 scope_id, struct Proc *except);
-extern s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw);
-extern void proc_test_set_init(struct Proc *p);
-extern void proc_exec_drop_image_state_for_test(struct Proc *p,
-                                                struct Thread *t,
-                                                u32 pheno);          // #247 + Design D
+#include <thylacine/devctl.h>
 
 static volatile u32 g_proc_test_ran;
 static volatile u64 g_cpu_run_count[DTB_MAX_CPUS];
@@ -973,9 +946,8 @@ void test_proc_group_terminate_smoke(void) {
     TEST_ASSERT(p->group_exit_msg == NULL,
         "a fresh Proc must not be group-terminating (KP_ZERO -> NULL)");
 
-    // First group-terminate publishes the msg. Also exercises the empty-bucket
-    // torpor_wake_all_for_proc + the empty p->threads cascade walk +
-    // smp_resched_others -- all safe no-ops here (no torpor waiters, no peers).
+    // First group-terminate publishes the msg. Also exercises the empty p->threads
+    // cascade walk + smp_resched_others -- safe no-ops here (no peers).
     // #811: proc_group_terminate's contract requires g_proc_table_lock held
     // (the cascade walks p->threads, which races thread_free). p has no threads
     // so the walk is empty, but hold the lock so the test models the contract.
@@ -1047,6 +1019,49 @@ static void stripes_child_entry(void *arg) {
     exits("ok");
 }
 
+// Real process table / incarnation lookup; synthetic Procs are unscheduled.
+// Changing the image pointer below isolates the refund predicate, not a claim
+// of the future private-ring exec integration. Restore it before proc_free.
+static const char *sqpoll_ticket_fixture(void) {
+    struct Proc *p = proc_alloc(), *q = proc_alloc();
+    if (!p || !q) {
+        if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+        if (q) { q->state = PROC_STATE_ZOMBIE; proc_free(q); }
+        return "ticket fixture allocation";
+    }
+    struct ProcSqpollTicket t = {0}, u = {0};
+    struct AddrSpace *original = p->as;
+    const char *error = NULL;
+#define TICKET_CHECK(cond, msg) do { if (!(cond)) { error = msg; goto done; } } while (0)
+    p->principal_id = 1000;
+    p->thread_budget = 2;
+    p->live_threads = 1;
+    proc_test_link(p); proc_test_link(q);
+    TICKET_CHECK(!proc_sqpoll_ticket_charge(p->stripes, q->as, &t), "ticket wrong image");
+    TICKET_CHECK(proc_sqpoll_ticket_charge(p->stripes, original, &t), "ticket admission");
+    TICKET_CHECK(!proc_sqpoll_ticket_charge(p->stripes, original, &u), "ticket cap");
+    p->live_threads = 0;
+    TICKET_CHECK(!proc_sqpoll_ticket_charge(p->stripes, original, &t), "ticket occupied");
+    TICKET_CHECK(proc_sqpoll_ticket_charge(p->stripes, original, &u), "ticket second");
+    proc_test_unlink(p); p->as = q->as; proc_test_link(p);
+    proc_sqpoll_ticket_release(&t);
+    TICKET_CHECK(p->loom_sqpoll_count == 1 && !t.stripes, "ticket refund across image change");
+    proc_sqpoll_ticket_release(&t);
+    TICKET_CHECK(p->loom_sqpoll_count == 1, "ticket duplicate refund");
+    proc_test_unlink(p); p->as = original; proc_test_link(p);
+    // The second ticket survives actual descriptor destruction. No pointer to
+    // that descriptor is retained by the ticket or dereferenced by release.
+    proc_test_unlink(p); p->state = PROC_STATE_ZOMBIE; proc_free(p); p = NULL;
+    proc_sqpoll_ticket_release(&u);
+    TICKET_CHECK(!u.stripes && !q->loom_sqpoll_count, "ticket release after reap");
+done:
+    proc_sqpoll_ticket_release(&t); proc_sqpoll_ticket_release(&u);
+    if (p) { proc_test_unlink(p); p->as = original; p->live_threads = 0; p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+    proc_test_unlink(q); q->state = PROC_STATE_ZOMBIE; proc_free(q);
+#undef TICKET_CHECK
+    return error;
+}
+
 // proc.stripes_smoke
 //   Verifies the P5-corvus-srv per-Proc identity tag:
 //     * proc_stripes(NULL) is 0 — the fail-closed sentinel.
@@ -1056,6 +1071,8 @@ static void stripes_child_entry(void *arg) {
 //     * an rfork'd child's tag is non-zero and differs from its
 //       parent's — the tag is minted, never inherited.
 void test_proc_stripes_smoke(void) {
+    const char *ticket_error = sqpoll_ticket_fixture();
+    TEST_ASSERT(ticket_error == NULL, ticket_error);
     // Fail-closed: a NULL Proc reads as stripes 0.
     TEST_EXPECT_EQ(proc_stripes(NULL), (u64)0,
         "proc_stripes(NULL) must be 0 (fail-closed sentinel)");
@@ -1741,6 +1758,17 @@ void test_proc_wait_pid_syscall_packed_flag(void) {
 // PTY-1f: the job-control stop -- the second stop owner (specs/pty_stop.tla)
 // =============================================================================
 
+// The sole thread of a live, single-threaded child. Read under the child's
+// threads_lock and kept past it: the thread exits only once the caller
+// releases it, and the resume path of its last switch-out then frees it (ARCH
+// 7.3.2), so a caller must not touch the pointer after the release.
+static struct Thread *js_sole_thread(struct Proc *c) {
+    irq_state_t s = proc_threads_lock(c);
+    struct Thread *t = c->threads;
+    proc_threads_unlock(c, s);
+    return t;
+}
+
 // Count queued notes named `name` in p's queue (under q->lock).
 static u32 js_note_count(struct Proc *p, const char *name) {
     struct NoteQueue *q = p->notes;
@@ -1751,7 +1779,7 @@ static u32 js_note_count(struct Proc *p, const char *name) {
         const char *a = q->ring[idx].name, *b = name;
         while (*a && *a == *b) { a++; b++; }
         if (*a == *b) found++;
-        idx = (idx + 1) % NOTE_QUEUE_DEPTH;
+        idx = (idx + 1) % NOTE_RING_SLOTS;
     }
     spin_unlock(&q->lock);
     return found;
@@ -1763,7 +1791,6 @@ static u32 js_note_count(struct Proc *p, const char *name) {
 // BOTH clear. A resume that cleared the other owner's flag is exactly the
 // BUGGY_DOUBLE_STOP counterexample (a tty:cont running a debugger-stopped
 // thread); this is its deterministic regression.
-void test_proc_job_stop_owner_algebra(void);
 void test_proc_job_stop_owner_algebra(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -1851,7 +1878,6 @@ static void js_sleeper_thunk(void *arg) {
     exits("ok");
 }
 
-void test_proc_job_stop_park_report_cont_live(void);
 void test_proc_job_stop_park_report_cont_live(void) {
     __atomic_store_n(&g_js_release, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_js_sleeper_proc, (struct Proc *)NULL, __ATOMIC_RELEASE);
@@ -1867,10 +1893,9 @@ void test_proc_job_stop_park_report_cont_live(void) {
     TEST_EXPECT_EQ((int)c->job_stop_req, 1, "the child is job-stopped");
 
     // The child's (only) thread must land parked on its OWN debug_rendez --
-    // the sleep-detour park driven by the job owner. Bounded poll; the head
-    // pointer is stable for an ALIVE unreaped child (only the reap mutates
-    // the thread list), and rendez_blocked_on is read under its wait_lock.
-    struct Thread *th = c->threads;
+    // the sleep-detour park driven by the job owner. Bounded poll;
+    // rendez_blocked_on is read under its wait_lock.
+    struct Thread *th = js_sole_thread(c);
     TEST_ASSERT(th != NULL, "the child has a thread");
     bool parked = false;
     for (int i = 0; i < 2000000 && !parked; i++) {
@@ -1911,7 +1936,6 @@ void test_proc_job_stop_park_report_cont_live(void) {
 // unpinned. Deterministic regression: after a full stop/report/cont/report
 // round, a SECOND TSTP fan must stop the group again (fresh park, fresh
 // latch, fresh report), and a second cont must release it to a clean exit.
-void test_proc_job_stop_recycle(void);
 void test_proc_job_stop_recycle(void) {
     __atomic_store_n(&g_js_release, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_js_sleeper_proc, (struct Proc *)NULL, __ATOMIC_RELEASE);
@@ -1922,7 +1946,7 @@ void test_proc_job_stop_recycle(void) {
     TEST_YIELD_UNTIL((c = __atomic_load_n(&g_js_sleeper_proc,
                                           __ATOMIC_ACQUIRE)) != NULL);
 
-    struct Thread *th = c->threads;
+    struct Thread *th = js_sole_thread(c);
     TEST_ASSERT(th != NULL, "the child has a thread");
     int st = -42;
 
@@ -1967,13 +1991,12 @@ void test_proc_job_stop_recycle(void) {
 }
 
 // PTY-4e #19 ROOT FIX: a job stop must PRESERVE a torpor-timed wait, never
-// complete it. The stop cascade formerly reused the DEATH cascade's
-// torpor_wake_all_for_proc, which fabricates a completed wait (awoken=1) --
+// complete it. The stop cascade formerly fabricated a completed wait (awoken=1) --
 // immaterial for a dying Proc, but a STOPPED one survives: the fabricated
 // TORPOR_OK rode back to EL0 at resume, so a time::sleep-based job (e.g.
 // /bin/sleep) "finished" the moment fg resumed it, fg returned Done, and a
 // second ^Z found no job (the live re-stop hang). The fix
-// (torpor_stop_wake_all_for_proc) wakes WITHOUT completing: the woken
+// wakes WITHOUT completing: the woken
 // waiter's tsleep re-loop takes the 8c-2 stop detour, parks, and on resume
 // re-registers with its original deadline. This test pins the whole shape:
 // a child blocked in a 60 s torpor wait is stopped (parks, wait intact),
@@ -2000,7 +2023,6 @@ static void tsp_sleeper_thunk(void *arg) {
     exits("ok");
 }
 
-void test_proc_job_stop_preserves_torpor_wait(void);
 void test_proc_job_stop_preserves_torpor_wait(void) {
     __atomic_store_n(&g_tsp_done, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_tsp_proc, (struct Proc *)NULL, __ATOMIC_RELEASE);
@@ -2012,7 +2034,7 @@ void test_proc_job_stop_preserves_torpor_wait(void) {
     struct Proc *c;
     TEST_YIELD_UNTIL((c = __atomic_load_n(&g_tsp_proc,
                                           __ATOMIC_ACQUIRE)) != NULL);
-    struct Thread *th = c->threads;
+    struct Thread *th = js_sole_thread(c);
     TEST_ASSERT(th != NULL, "the child has a thread");
 
     // Stop: the fan wakes the torpor waiter (non-completing) -> the tsleep
@@ -2059,6 +2081,74 @@ void test_proc_job_stop_preserves_torpor_wait(void) {
     TEST_EXPECT_EQ(st, 0, "clean exit after stop/cont/wake");
 }
 
+// A death reaches a futex waiter that is asleep.
+void test_proc_group_death_wakes_a_torpor_waiter(void) {
+    __atomic_store_n(&g_tsp_done, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tsp_proc, (struct Proc *)NULL, __ATOMIC_RELEASE);
+    g_tsp_rc = (s64)-999;
+
+    int pid = rfork(RFPROC, tsp_sleeper_thunk, NULL);
+    TEST_ASSERT(pid > 0, "rfork torpor sleeper failed");
+    struct Proc *c;
+    TEST_YIELD_UNTIL((c = __atomic_load_n(&g_tsp_proc,
+                                          __ATOMIC_ACQUIRE)) != NULL);
+    struct Thread *th = js_sole_thread(c);
+    TEST_ASSERT(th != NULL, "the child has a thread");
+
+    bool asleep = false;
+    for (int i = 0; i < 2000000 && !asleep; i++) {
+        irq_state_t ws = spin_lock_irqsave(&th->wait_lock);
+        asleep = th->rendez_blocked_on != NULL;
+        spin_unlock_irqrestore(&th->wait_lock, ws);
+        if (!asleep) sched();
+    }
+    TEST_ASSERT(asleep, "the child sleeps in its torpor wait");
+    TEST_EXPECT_EQ(g_tsp_done, 1u, "CONTROL: the wait has not returned");
+
+    {
+        irq_state_t s = proc_table_lock_acquire();
+        proc_group_terminate(c, NOTE_SIG_KILL, "fail");
+        proc_table_lock_release(s);
+    }
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_tsp_done, __ATOMIC_ACQUIRE) >= 2u);
+    TEST_EXPECT_EQ(g_tsp_rc, (s64)TORPOR_OK, "the death unwound the wait");
+
+    int st = -42;
+    TEST_EXPECT_EQ(wait_pid_for(pid, 0, &st), pid, "reap the sleeper");
+}
+
+// A death published before the wait reaches its sleep: tsleep's register-then-observe
+// is what keeps the waiter out of it.
+static void tdb_thunk(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    s64 va = sys_burrow_attach_for_proc(self, PAGE_SIZE);
+    if (va <= 0) exits("burrow_attach failed");
+    {
+        irq_state_t s = proc_table_lock_acquire();
+        proc_group_terminate(self, NOTE_SIG_KILL, "fail");
+        proc_table_lock_release(s);
+    }
+    __atomic_store_n(&g_tsp_done, 1u, __ATOMIC_RELEASE);
+    // A resident demand-zero word equal to what is expected, so this registers. What
+    // tells is the time: sleeping through the death takes the 60 s deadline against the
+    // caller's 2 s budget. TORPOR_OK alone proves nothing, as the earlier gates answer it.
+    g_tsp_rc = sys_torpor_wait_for_proc(self, (u64)va, 0, 60ll * 1000000ll);
+    __atomic_store_n(&g_tsp_done, 2u, __ATOMIC_RELEASE);
+    exits("ok");
+}
+
+void test_proc_group_death_before_a_torpor_wait(void) {
+    __atomic_store_n(&g_tsp_done, 0u, __ATOMIC_RELEASE);
+    g_tsp_rc = (s64)-999;
+    int pid = rfork(RFPROC, tdb_thunk, NULL);
+    TEST_ASSERT(pid > 0, "rfork failed");
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_tsp_done, __ATOMIC_ACQUIRE) >= 2u);
+    TEST_EXPECT_EQ(g_tsp_rc, (s64)TORPOR_OK, "the wait did not sleep through the death");
+    int st = -42;
+    TEST_EXPECT_EQ(wait_pid_for(pid, 0, &st), pid, "reap the waiter");
+}
+
 // The POSIX orphan rules, both halves (2.4.3):
 //   (a) the TSTP-side stop-suppression -- an uncaught susp on an ORPHANED
 //       group (no ALIVE same-session out-of-group parent of any member) is
@@ -2092,7 +2182,6 @@ static void js_anchor_thunk(void *arg) {
 // notes_proc_has_live_handler both load ->sigtab with a bare acquire and no lock
 // exec holds, and notes_post targets ANOTHER Proc on every call, so freeing here
 // is a use-after-free. That is what this pins.
-void test_proc_exec_reset_dispositions(void);
 void test_proc_exec_reset_dispositions(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -2113,11 +2202,11 @@ void test_proc_exec_reset_dispositions(void) {
                                   .restorer = 0x400100, .mask = 0x2ull };
     struct viv_ksigaction lst = { .handler = 0x400200, .flags = 0x10000000ull,
                                   .restorer = 0x400300, .mask = 0x4ull };
-    _Static_assert(VIV_SIGNOTE_TTY_CONT + 1u == VIV_SIGNOTE_COUNT,
+    _Static_assert(VIV_SIGNOTE_USR2 + 1u == VIV_SIGNOTE_COUNT,
                    "the last-entry seed must sit at COUNT-1");
     TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_INTERRUPT, &ign), "seed IGN");
     TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_TTY_HUP, &hnd), "seed handler");
-    TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_TTY_CONT, &lst), "seed COUNT-1");
+    TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_USR2, &lst), "seed COUNT-1");
     p->sigtab     = tab;
     p->handler_va = 0x400000ull;
 
@@ -2132,7 +2221,7 @@ void test_proc_exec_reset_dispositions(void) {
                 got.mask == 0x2ull,
                 "pre: the accessor hands back the fields installed WITH the "
                 "handler (the install publishes handler last)");
-    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_TTY_CONT, &got),
+    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_USR2, &got),
                 "pre: the last entry really has a handler");
 
     // Driven through the exec path's extracted note-side helper (see
@@ -2182,7 +2271,6 @@ void test_proc_exec_reset_dispositions(void) {
     proc_free(p);
 }
 
-void test_proc_job_stop_orphan_rule(void);
 void test_proc_job_stop_orphan_rule(void) {
     // Each leg records, releases its fixture, then asserts: a failing assert
     // returns, and a fixture left linked holds every later drain of kproc's
@@ -2296,7 +2384,7 @@ void test_proc_job_stop_orphan_rule(void) {
         c_hup     = js_note_count(c, NOTE_NAME_TTY_HUP);
         c_cont    = js_note_count(c, NOTE_NAME_TTY_CONT);
         c_latched = (__atomic_load_n(&c->proc_flags, __ATOMIC_ACQUIRE) &
-                     PROC_FLAG_TTY_TERMINATE_PENDING) != 0;
+                     PROC_FLAG_HUP_TERMINATE_PENDING) != 0;
         c2_req    = (int)c2->job_stop_req;
         c2_hup    = js_note_count(c2, NOTE_NAME_TTY_HUP);
         c_run_hup = js_note_count(c_run, NOTE_NAME_TTY_HUP);
@@ -2328,8 +2416,6 @@ void test_proc_job_stop_orphan_rule(void) {
         "its running member got no hup");
 }
 
-void test_proc_dying_takes_no_stop(void);
-
 static bool dts_is_stopped(const char *s) {
     const char *w = "STOPPED";
     while (*s && *s == *w) { s++; w++; }
@@ -2343,7 +2429,6 @@ static bool dts_is_stopped(const char *s) {
 // it with a live Proc one variable (group_exit_msg) apart, so a deliver that
 // refused every Proc would fail too.
 void test_proc_dying_takes_no_stop(void) {
-    extern const char *devctl_procs_state_name_for_test(const struct Proc *p);
     struct Proc *live  = proc_alloc();
     struct Proc *dying = proc_alloc();
     TEST_ASSERT(live != NULL && dying != NULL, "proc_alloc live/dying");
@@ -2367,8 +2452,8 @@ void test_proc_dying_takes_no_stop(void) {
     // A stop made before the kill leaves the job flag set: the column must
     // still not call the dying Proc STOPPED.
     __atomic_store_n(&dying->job_stop_req, 1u, __ATOMIC_RELEASE);
-    bool live_col  = dts_is_stopped(devctl_procs_state_name_for_test(live));
-    bool dying_col = dts_is_stopped(devctl_procs_state_name_for_test(dying));
+    bool live_col  = dts_is_stopped(proc_state_word(live));
+    bool dying_col = dts_is_stopped(proc_state_word(dying));
 
     s = proc_table_lock_acquire();
     proc_debug_resume(live);
@@ -2391,9 +2476,6 @@ void test_proc_dying_takes_no_stop(void) {
     TEST_ASSERT(live_col, "/ctl/procs shows the job-stopped live Proc STOPPED");
     TEST_ASSERT(!dying_col, "/ctl/procs does not show a dying Proc STOPPED");
 }
-
-void test_proc_exec_drops_image_note_state(void);
-void test_proc_kill_forces_final_close(void);
 
 // #247: a successful exec must drop every note-side thing that names the OLD
 // image -- including the in-handler LATCH, which the reset missed.

@@ -4,7 +4,19 @@ type: sub
 title: "halcyond — the Halcyon environment client: the transcript renderer and the per-user session compositor"
 parent: moc-userspace-shell-tui
 code:
+  - tools/interactive/ls-halcyon-modes.exp
+  - tools/interactive/ls-halcyon-hidden-storage.exp
+  - tools/interactive/ls-halcyon-storage-output.exp
+  - usr/halcyond/src/hostbindings.rs
+  - tools/test-host-bindings.py
+  - tools/fixtures/interaction-protocol.rs
+  - tools/test-pane-routes.py
+  - usr/halcyond/src/interaction.rs
+  - usr/halcyond/src/controllers.rs
+  - usr/halcyond/src/session_seat.rs
   - usr/halcyond/src/lib.rs
+  - usr/halcyond/src/clipboard.rs
+  - usr/halcyond/src/clipbroker.rs
   - usr/halcyond/src/main.rs
   - usr/halcyond/src/transcript.rs
   - usr/halcyond/src/layout.rs
@@ -15,6 +27,7 @@ code:
   - usr/halcyond/src/chromeset.rs
   - usr/halcyond/src/menu.rs
   - usr/halcyond/src/menuset.rs
+  - usr/halcyond/src/modeview.rs
   - usr/halcyond/src/status.rs
   - usr/halcyond/src/statusset.rs
   - usr/halcyond/src/session.rs
@@ -37,6 +50,8 @@ code:
   - usr/halcyond/src/inlineaccum.rs
   - usr/halcyond/Cargo.toml
   - usr/halcyond/src/viewtest.rs
+  - usr/halcyond/src/latency.rs
+  - tools/interactive/ls-halcyon-paste-latency.exp
 audit: hard
 guarded-by: []
 validated-by: [prose, gate-interactive]
@@ -45,8 +60,323 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-09-29
+updated: 2026-12-01
 ---
+## No tick re-runs a pass: the pre-block check (November 18, vote 144, round 48)
+
+FRAME is opt-in (TAPESTRY 18.4) and halcyond arms none, so nothing wakes it
+15-60 times a second any more. Two things that tick had been covering for
+now get a pass of their own, in both loops, just before the unified poll
+blocks. (1) A stranded event: every surface's `poll_event` pumps the one
+shared ring, so a later pump in the pass (the chrome, the bar, the rail, or
+the console poll at the top of the console loop) can file an event for a
+surface the pass already drained, and the ring fd no longer shows it --
+`EventRing::take_stranded` ([[sub-libtapestry]]) reports it. (2) An owed
+notice: a rail action or a menu choice can `notify` after the bar's
+`refresh` ran; `StatusBar::notice_owed` compares a sequence `notify` bumps
+with the value `refresh` last saw. The session loop `continue`s; the console
+loop polls with timeout 0. Both are gated on the bar being announced (before
+that `refresh` never runs, and the check would spin), and both clear on the
+pass they cause, so neither can spin. Found by round 48 (F1 P2, F2 P3).
+
+## Modal status presentation
+
+`modeview` supplies five labels and opaque Nora-compatible palette roles for
+both legacy and Instrument status painters. Each painter reserves the maximum
+label width across all five modes so mode transitions do not move adjacent
+slots. Context gives way to the chip: long legacy notices are truncated to
+half the bar, Instrument host labels to one third. Labels use contrasting
+black/white ink; this brightness rule is not a measured accessibility guarantee.
+
+The session derives only its existing transcript states from the focused leaf:
+Normal without an anchor is NOR, Normal with an anchor is VIS, otherwise APP.
+No application identity/title or alternate-screen guess produces INS/CMD.
+Application reports, read-only flags and the complete text/caret/clipboard arc
+remain unconnected. Menus preserve the transcript base mode. The existing
+fullscreen and SAK chrome policies are unchanged. Status diagnostics include
+mode/slot coordinates, keyed on actual mode transitions rather than every paint.
+Validation:558 host tests, native CI build/CPU1 boot1830/1830, and
+`ls-halcyon-modes` plus the Lantern graphical regression at1280x800. Host
+painter cases cover both profiles at100/200percent and800/1280pixel widths;
+this is not native800x720 or Pi qualification.
+
+## Hidden terminal pixel residency (October 4)
+
+Terminal content uses the opt-in TAPESTRY-STORAGE lifecycle. Dormant tiles keep
+jobs/transcripts and dirty state, consume output, and skip pixel, caret and
+held-frame wake work. Resume maps fresh pixels and fully repaints before input
+is forwarded. A refused reveal preserves the job and displays a bounded notice;
+switch away/back retries. New-terminal admission failure also displays a notice.
+No private heap or shared-map quota increase. Full-width16PTY/14controllerF10
+and hidden-output/resize witnesses pass at1280x800; broader qualification and
+actual failed-reveal notice capture remain open. See interaction status.
+
+## Prepared application transaction integration
+
+[[sub-halcyond-interaction-record]] owns fragmented HIN1 records and replay
+lifetimes. [[sub-halcyond-service-wire]] exposes transport capacity and remaining
+budget hooks. Their application dispatcher and HSC output barrier are not yet
+active. Host Bindings retains foreground snapshots received on the ordered
+compositor channel, including snapshots before the Bind decision. Lookup needs
+remote success, a live exact route and the current desired host; retirement and
+failed Bind discard observations. SAK retires controller contexts while keeping
+the kernel terminal observer. Interaction::publish_on uses the observed binding
+and foreground with freshly supplied Peer metadata and app context names. It
+cannot infer app ownership from a path token or unacknowledged subject zero.
+
+## Trusted terminal host handoff
+
+The UI receives the one-shot binding locator from its sealed kaua-term child.
+`PanePlaceServer::bind_host` captures the child PID and exact live Route under
+the mailbox lock; it performs no compositor I/O. Missing routes refuse only
+interaction registration, preserving the pane's terminal. Host metadata is a
+fixed 32-entry desired table, pruned with route removal. It is not an application
+registration endpoint and does not make a path token an authority credential.
+
+The seat can move under any request `session_seat::Link` has in flight, so a refusal
+re-samples and restores no authority (`seat_control::Participant`); a seat recovery
+moves the generation ([[dec-2026-11-02-seat-failure-retires-generation]]), and a Join
+refused for that reason must not end the session. A chord can also land during
+session start, which is a wait and not a failure: a first Join it refuses samples
+until the seat is normal and joins at the new generation
+(`tools/interactive/ls-graphical-sak-start.exp`). Any other seat link error ends the
+service. `paneplace` then exits the whole process if the member may owe a cancellation
+(`Participant::may_owe`) or the service was published, because only process death
+answers for a member the table holds (`tools/interactive/ls-graphical-sak-unread.exp`).
+A member the table refused owes nothing, so its failure leaves the session running
+without the service.
+`session_seat::Link` dispatches Bind/Unbind through the already-preopened ordered
+HIA channel on the dedicated service executor. Interaction supplies the shared
+request sequence and transport slot. `hostbindings::Bindings` separately tracks
+remote observer obligations: raw successful Bind requires cleanup even if the
+local receipt became unusable. Cleanup precedes replacement on the same leaf;
+ordered Retired before a late Decision cannot resurrect an observer. A refusal
+is attempted at most once per normal seat generation. ENOENT confirms absence;
+EPERM does not. Full tables retain old cleanup obligations and wait for room.
+
+Seat suspension clears local controller authority while the compositor retains
+its terminal observer. An enabled NORMAL snapshot restores Interaction's seat
+generation. The independent HSC pump runs first; no console diagnostic is printed
+by the service executor. Test counters cross the mailbox and print from the UI.
+All-flight expiry closes the ordered channel before notifying terminal closure:
+Channel field order drops/joins the ring before releasing its registered buffer.
+A posted executor failure keeps the existing process-exit policy. A deliberately
+stalled-lane runtime teardown experiment remains an activation requirement.
+
+The desired table is bounded at 4096 bytes and the remote-obligation table at
+4096 bytes by compile-time assertions; exact route storage remains bounded at
+2048 bytes. No new connections, threads, syscalls or dynamic payload storage.
+Focused host fixtures cover coalescing, exact metadata, full-table draining,
+late success, retirement, refusal and suspension, including intended mutations.
+Current measured native evidence and limits are in HALCYON-INTERACTION-STATUS
+and work/oct3-hi-bindings. Public clipboard dispatch remains disabled.
+
+## Pane route lifetimes
+
+The fixed desired route table in paneroute allocates nonzero monotone local
+incarnations. Re-registering a live pair is idempotent; live token retargeting
+and duplicate leaves refuse. Coalescing remove/recreate cannot hide retirement,
+even with identical token and leaf. Removal remains possible at capacity and
+allocator exhaustion. The table has a 2048-byte compile-time metadata ceiling.
+
+Media fids pin their route on the first walk into a token directory. Every
+subsequent walk/clone, open, read, write and stat requires that exact lifetime;
+stale operations return ENOENT and release a matching partial accumulator.
+Clunk still works. Completions carry the incarnation and are rechecked at both
+mailbox publication and UI drain. The service compares desired snapshots and
+retires missing broker routes before consuming the next admission record.
+No new authority, endpoint, connection capacity or dynamic payload allocation
+is added. Public clipboard dispatch remains gated; see work/oct2-hi-routes and
+HALCYON-INTERACTION-STATUS for measured verification and remaining adapters.
+
+## Deferred output retirement
+
+The common stream pump accepts explicit parked replies and exact-ticket resumption.
+Media adapters continue to return immediate replies; publication still precedes
+Rwrite. Stream cancellation discards unsent output/input, while partial output
+permanently closes the connection. The interaction adapter must also retire its
+own semantic/cache state before HSC acknowledgement. That adapter remains gated.
+
+Interaction exposes drain_required even when a cancelled CHECK's expiry returns
+no second app result. The transport owner must drain or close/join before reuse.
+Current focused results are in HALCYON-INTERACTION-STATUS and
+work/oct2-hi-replies; public clipboard dispatch remains disabled.
+
+## Initial seat and control deadlines
+
+Some(0) is the initial normal seat; only None removes membership. Both the
+controller table and shared owner preserve that distinction. Seat revocation
+retires scopes even when a later join carries the same generation.
+
+While the seat is away from normal the compositor answers nothing, so neither kind of
+deadline below runs out against it. `Interaction::age` gives an unreported flight its
+full time back while the Link reads the seat parked and once more at the first pass
+that reads it not parked, however long after the last parked pass that comes (the
+owner runs on the seat's replies, never on a clock of the seat's), and `paneplace`'s bring-up loop
+refreshes its 4 s and tells the thread waiting in `ServiceWorker::new` that it is
+alive. Both stop at `seat_control::PARKED_CEILING_MS`, so a session that cannot start
+still reaches login's console fallback. A stopping owner's flight keeps aging. No
+guest witness drives a flight through an episode: nothing in the tree starts one
+there, and the host test covers `age`.
+
+Every shared-owner request carries the existing 30-second admission allowance.
+Expiry of host control or publication returns one failure without freeing its
+transport slot. Provisional publication is retired, and exact late completion
+only drains. Completion checks time independently of the timer pass. Clock
+regression fails closed; deadline overflow is refused before mutation. Confirmed
+channel closure retires modes/transfers and permanently disables that owner.
+The runtime adapter must close/join the real channel before notifying closure;
+these pure transitions alone do not implement I/O teardown or public dispatch.
+
+507 host tests, 63 owner cases with 15 intended counterexamples and 37 controller
+cases with eight counterexamples pass; guest Halcyon/probe compile. Native results
+and limits are recorded in the interaction status. No clipboard activation is
+claimed. Review is single-agent and the October 2 gate waiver still applies.
+
+## Local ordered-stream progress
+
+The ordered exchange exposes runnable local work: a deliverable retained record
+or a read/write needing submission. The service folds this into its poll timeout,
+so consuming a record rearms the channel without waiting for an unrelated seat
+State timeout. Pending I/O and decisions awaiting their write CQE do not spin.
+HSC remains first in the executor pass; no extra timer or authority is introduced.
+
+## Ordered ownership consumption
+
+The session service owns an HIO1 channel alongside independent HSC cancellation.
+HSC pumps first. Ordered terminal/focus/retirement records resolve leaf plus
+binding to an exact local controller route; stale bindings cannot retire a
+replacement. Reset retires payload/controller state without adding seat membership.
+Stream faults take the existing posted-service fatal exit. Public application
+registration and decision dispatch remain disabled pending reply retirement,
+control deadlines and the complete resource ledger. See the interaction status
+for native evidence and the remaining modal/clipboard work.
+
+## Shared interaction execution owner (October 2)
+
+The session's HSC Link now holds `Interaction`: the existing controller table
+and Broker with one request sequence and one in-flight transport slot. Local
+cancellation does not permit reuse until the exact completion drains. Bind
+tracks route incarnation before an entry exists; host Unbind retires local
+transfers before sending. CHECK refuses zero focus epochs. Seat transitions
+retire both subsystems before HSC acknowledgement; a late reply cannot recreate
+authority even after restoration. Focus loss alone retains the mode record and
+the earliest Get/Commit boundary. Combined inline metadata is at most 18 KiB;
+the guarded service stack is 128 KiB, with peak usage not measured here.
+
+499 host tests, 49 actual-source schedules, nine owner mutants and no_std guest
+binary check pass; the existing 37-test/eight-mutant controller gate also passes.
+The native probe includes the same owner modules; its initial missing-import
+build failure is retained. The corrected full image passes CPU1 1830/1830 and
+physical F10 SAK in 89.07s, with inspected 1280x800 screenshots. Its controller
+table is empty while app dispatch is off: populated cancellation remains host
+evidence. Limits and artifacts are in the phase status and `work/oct2-hi-owner/`.
+Single-agent review only.
+
+HIA application dispatch stays idle, and the public endpoint stays disabled.
+Ordered authenticated event delivery, control/publication timeout teardown,
+partial application replies, total resource accounting and clients remain owed.
+
+## Controller lifecycle core (October 2)
+
+`controllers` is a pure terminal adapter core, now held by the
+service executor through Interaction. It reserves 32 entries and at most one pending publication,
+with no heap allocation and a compile-time 16 KiB metadata ceiling. A host
+Terminal record carries exact local route incarnation, leaf, observer binding,
+foreground epoch, context and epoch. Peer carries a freshly sampled connection
+incarnation, live process stripes and principal; neither is decoded authority.
+
+Prepare burns a monotone controller generation and emits HIA Publish. Exact
+successful receipt, normal seat/foreground and fresh matching peer are required
+before authority lookup succeeds. Refusal retires that provisional entry;
+wrong/old requests cannot consume another entry. The eventual channel owner
+must serialize all HIA operations with one sequence and retain borrowed storage
+through cancellation. This core neither opens descriptors nor performs kernel
+checks. Each clipboard admission still uses the existing compositor CHECK.
+
+Mode records contain a 64-byte inline UTF-8 label, readonly bit, mode and strictly
+increasing sequence. Invalid reports preserve prior state. Presentation selects
+an exact focused route; unknown/pending owners return no report. Retirement
+invokes a synchronous callback with the old broker Owner. Both foreground epoch
+and nominated subject are checked, because an ACK can replace a nomination at
+the same epoch. Seat restoration never resurrects old scopes. Focus-only changes
+retain registration and use the broker's separate ordered admission boundary.
+
+Verification: 487 host tests; 37 combined actual-source schedules including 11
+controller cases; eight named mutants; no_std guest library compile. Evidence
+and self-review: `work/oct2-hi-controllers/`. Runtime event delivery, dispatch,
+reply retirement, clients and the aggregate resource ledger remain activation
+prerequisites; no new graphical result is claimed. The operator-approved visual
+direction is now accent-filled chips and proportional NOR/VIS background blocks
+with contrasting text, plus an INS bar; native implementation is still owed.
+
+## Clipboard seat-ordering seam
+
+The session media service now runs on one dedicated `ServiceWorker`, replacing
+its readiness-only worker. It owns the two protocol connections, Broker, idle
+HIA channel and independent HSC cancellation lane. UI commands are a fixed
+32-route desired-state table plus budgets; results are two moved raster slots.
+No mutable transport/graphics buffer is lent between owners. Exact routing
+tokens survive to publication, which precedes the client's successful Rwrite.
+A leaf reused under a new token cannot consume an old completion.
+
+The HSC link applies local cancellation before exact-generation/revision ACK.
+The broker is empty because the public application clipboard adapter is still
+disabled. Future application reply queues must be cancelled/retired before ACK;
+the current empty-owner test is not proof for that unfinished adapter.
+Independent progress, physical F10 while GPU/present are parked, bounded refusal,
+media delivery without UI service, posted-process failure/repost and graphical
+regressions are recorded in HALCYON-INTERACTION-STATUS. Lictor still owns all
+trusted display/input. No new kernel role or syscall is introduced.
+
+## Pending clipboard admission (October 1)
+
+`clipbroker` owns the Clipboard and one pending compositor decision. Routing
+supplies authenticated Authority and an exact connection/fid-incarnation/request
+Target; these are not peer-decoded credentials. Get pins bytes and Commit
+validates the upload and generation before CHECK. A matching reply consumes
+that pending action once. Wrong/late/duplicate replies cannot authorize a new
+action. The 30-second deadline joins the payload store's next deadline.
+
+Ordered focus-loss epochs cancel Begin and unprepared writes. Get/Commit keep
+the earliest loss boundary and may finish only with a receipt that precedes it;
+later returned focus cannot revive them. A read already admitted can finish
+after focus changes. Controller loss, peer disconnect, exact cancellation and
+trusted-seat generation changes release pending tickets; SAK cancels all
+transfers, retaining only the committed clipboard value. Public service
+activation still requires peer/controller binding and delivery of ordered
+revocation/seat notifications to this owner. Native probe success does not
+mean an application clipboard endpoint is enabled.
+
+## Terminal observer registration (October 1)
+
+The session accepts one binding announcement from its sealed Kaua child and
+registers it with the actual child PID, leaf and owning Tapestry connection.
+Duplicate announcements retire the terminal. Refusal leaves ordinary input
+alive without interaction authority. This one-time synchronous setup does not
+nominate an app. The pure asynchronous broker and native channel are implemented; application
+nomination, session notification wiring, clipboard activation and the mode
+widget remain unfinished.
+
+
+## October 1 integration verification
+
+Qualified Main/Aux are composed with the owned PollWorker/Stream service:
+nonblocking acceptance and principal admission precede connection publication;
+watch retirement precedes reuse; buffered work remains runnable; failed service
+publication still ends the poster. Aux's limit read and Quiet counters preserve
+that ownership path. Tokens route same-principal media; they do not authorize
+foreground clipboard access. No live clipboard endpoint is enabled.
+
+The combined tree passes the full 2275-test Mac host gate, 1830-test boot,
+native observer/readiness/service-wire, graphical media/Lantern/manual, three
+F10 SAK scenarios at 1280x800, and all 50 default/UBSan SMP boots with no failure
+classifications. One ignored Haul and 69 stranded libutopia host tests remain;
+no new Pi hardware, Linux host or minimum-display qualification is claimed.
+The review is single-agent. Evidence: `work/oct1-reconciliation/` and
+`docs/HALCYON-INTERACTION-STATUS.md`.
+
+
 ## Purpose
 
 `halcyond` is the rich-transcript console renderer -- the first inhabitant of
@@ -56,6 +386,36 @@ the fontdue rasterizer + atlas cache, the paper-light stylesheet, and the
 per-frame **cartoon** display list ([[sub-cartoon]]) that an in-process CPU
 executor weaves into a [[sub-libtapestry]] surface. It is the format-fuzz
 frontier for the display: every byte it renders is untrusted app output.
+
+## Native integration update (October 3)
+
+The nondefault interaction-qualification build dispatches HIN1 operations through
+Link/Interaction; see HALCYON-INTERACTION-STATUS for current qualification.
+It samples peers per frame and receipt, retires application connections before
+HSC ACK, and enforces the 32/2/4 pool. The image residual reserves protocol,
+clipboard and native metadata separately from media. Deadline polling uses the
+earliest transfer/admission/handshake expiry. Full pressure/activation remains
+HI1-R24; modal/editor clients are not delivered by this adapter alone.
+
+## Qualification allocation accounting (October 4)
+
+The opt-in interaction build logs native Conn/Link/Shared/Pool sizes and slot
+count when its protocol owner starts. Link exposes its fixed size separately
+from retained payloads. The startup heap number is process-wide and precedes
+Link construction; it is not a worker peak. These diagnostics support HI1-R24's
+still-open complete ledger. They do not change quotas or activate interaction
+in normal builds. Existing full-size pressure reaches the shared-map ceiling;
+see the unratified HALCYON-HIDDEN-WEAVE-REVIEW scope proposal.
+
+## Saturated listener progress (October 4)
+
+The service continues polling and accepting its listener while all native slots
+are occupied. One excess endpoint per pass is closed before Conn or buffer
+allocation; it cannot wait indefinitely for an admitted peer to disconnect.
+Existing peers keep their allocations and rotating work budget. HSC is still
+processed first. The listener is omitted only while the service is stopping.
+The native service-capacity fixture proves the old blocked attach, prompt
+refusal with two media peers retained, and three waves of close/reuse.
 
 ## Contract
 
@@ -81,7 +441,57 @@ console trio; on `/srv/tapestry` the `layout` file (visible leaves), `pane/<id>/
 `/lib/halcyon/renderer` (joey's system-renderer choice) and
 `/lib/halcyon/session` (login's per-user choice) -- both one-token, fail-safe.
 
+## Prepared connection admission
+
+The pure library exports `servicepool`, owned by [[sub-halcyond-service-wire]].
+It reserves controller/media/handshake capacity and retains retiring quotas until
+watch reclamation. No production adapter calls it yet: session media keeps two
+connections and clipboard remains unavailable. Capacity checks cannot replace
+kernel host ownership or ordered Tapestry focus admission.
+
 ## Mechanism
+
+### Session clipboard storage (HI-1b; no live endpoint yet)
+
+`clipboard::Clipboard` is the pure storage half. Its nonzero session generation
+must be freshly chosen by the future session broker. `Owner` combines the
+broker's authenticated connection identity with the issued controller/context
+scope; it is not taken on trust from request bytes. Exact owner equality gates
+chunks, cancellation and admission completion. One transfer per controller is
+shared across its contexts, and each session has two write slots and two read
+slots. The current value plus these four slots conservatively reserve at most
+5 MiB payload. Capacity, not written length, is counted; shared read buffers may
+be counted twice. This is the storage ledger only: connection buffers and the
+complete 7.375 MiB service ledger remain an adapter obligation.
+
+BeginCopy follows a successful broker focus check. It reserves the full declared
+capacity before returning a transfer. Contiguous nonempty chunks cannot exceed
+16 KiB or the declared extent. `prepare_commit` requires full canonical UTF-8,
+compares the expected generation and serializes all pending commits. Its ticket
+freezes staging before the broker asks for authoritative focus admission.
+`publish` consumes that ticket, checks its lifetime and moves the preallocated
+immutable buffer into the current value without allocation or text scanning.
+Generation exhaustion refuses rather than wrapping. Cancellation cannot undo an
+already published value. Source exit retains the current value.
+
+Get pins the current `Rc<Vec<u8>>` before the focus request; the pending read is
+unreadable until its matching ticket is admitted. Later copies cannot mix its
+bytes or alter its generation. Admitted reads can finish after focus loss;
+unfinished writes are cancelled by the ordered focus-loss callback. Peer/context
+loss and trusted-seat takeover cancel pending and admitted transfers, making
+late tickets stale. The future adapter must serialize those callbacks with
+Tapestry replies; these pure methods neither authenticate focus nor prove that
+integration. They are not connected to the pane service yet.
+
+Thirty-second idle and 120-second absolute deadlines use monotonic milliseconds.
+`next_deadline` integrates with an event-loop timeout without a polling timer.
+An operation that observes expiry returns Timeout and retires its slot; an ID
+already reaped by `expire` is Gone. Wrong owner is Denied, generation mismatch
+Conflict, pool/identifier exhaustion Busy, malformed offsets/text Invalid,
+oversize input TooLarge, and refused payload reservation NoMemory. Chunk and
+read failures leave contents untouched and do not refresh deadlines. The fixed
+slot arrays, transfer metadata and bounded Rc control blocks do not grow with
+traffic; the final adapter must include their sizes in its metadata ledger.
 
 ### lib is the brain, bin is the body
 
@@ -90,10 +500,106 @@ LIB is pure logic over injected bytes -- zero syscalls, host-tested
 (`cargo test -p halcyond --lib --no-default-features`); the BIN
 (`required-features = ["guest"]`) owns the syscalls, the Surface, and the event
 loop. The `test-mode` feature (default on) gates the renderer's test levers
-(the `#wedge` internal verb -- THE GATE's wedged-owner proof). Each bin module
+(the `#wedge` internal verb -- THE GATE's wedged-owner proof). The production
+build (`TEST_LEVERS=n`, vote 136) compiles it out; a test-mode halcyond says
+`halcyond: test levers compiled in` at startup, ahead of the session branch so
+both renderer paths say it, and build.sh's verdict keys on that text in the
+binary ([[sub-substrate-build]]). Each bin module
 (`chromeset` / `menuset` / `statusset` / `session` / `main`) is the syscalling
 twin of a lib module and nothing else (the H-3b-4 split: both halves in the lib
 broke the host-test build).
+
+### The latency record (test builds)
+
+`test-mode` also feeds `latency.rs` (lib; compiled only for host tests and
+test-mode builds, `#[cfg(any(test, feature = "test-mode"))]`; host-tested with
+its own mutants) from the session loop, so a test build records rendering and
+input latency instead of a still image being called smooth (HALCYON-INTERACTION
+12; AS-4f). A BURST opens at the first key a tile's input queue accepts
+(`queue_key` returns whether it took the key; a refused key counts `dropped`; the
+menu's command text is not a key) and nothing else opens one, so the record adds
+no wake to an idle session. The burst ends once no key or answer has come for
+600 ms AND no tile that took one of its keys (`lat_took`) has presented new
+program output for 2 s, with no first unanswered key still owed and no taken key
+still in halcyond's down queue; 5 s after the last of those events whatever is
+owed or queued; or 30 s after it opened (`cut=1`, only when it had not already
+quieted). Per tile the first unanswered key is stamped (the record counts open
+stamps itself, so a tile that leaves mid-burst still counts as owed); the
+program's next output (`Ingested::Live`) marks it echoed and the tile's next
+successful present answers it: `first-output`, from the key entering the queue to
+that present. That output may answer an OLDER key, so under a backlog
+first-output is a lower bound, not input latency. `settle` is the burst's last key
+to the present after the last program output on a tile that took its keys: when
+the screen caught up with everything typed, backlog included, as long as the
+program never paused longer than 2 s mid-backlog -- a longer pause ends the burst,
+later output is outside the record, and settle is then a lower bound. Output on a
+tile that took no key neither extends a burst nor counts. Every tile render +
+present while a burst is open is a frame sample (chrome, status and rail presents
+are not); busy is the wait's return to the next wait; wakes count the wait's
+returns. `owed-tiles` counts open stamps and `queued-tiles` the tiles still
+holding a taken key; a key riding behind an answered one is not checked one by
+one. The line:
+`halcyond: latency: keys= dropped= answered= owed-tiles= queued-tiles= first-output-us p50= p99= max= settle-us= frames= frame-us p50= p99= max= busy-max-us= wakes= span-ms= cut= over=`.
+While a burst is open its end is folded into the loop's wait, the only change the
+record makes to the loop. The segment measured starts when halcyond queues the
+key: tapestryd's routing from the device is outside it, and an event can sit
+unread across the tail of one busy stretch and the head of the next (at most
+twice busy-max). A device-side stamp would need a timestamp in the tevent, whose
+`tick` is the display clock on a version-pinned wire (TAPESTRY 18.4).
+
+Two wake tallies say why halcyond's threads woke, counting only wakes that came
+anyway (neither adds a deadline). The session loop's (`IdleTally`, the UI thread,
+while no burst is open): iterations, how long each wait was armed for (`long` 1 s
+or more or unbounded -- the minute clock is always folded in, so a wait is never
+unbounded today -- `short` under 50 ms), poll returns by cause (timeout, the ring,
+an up-pipe, anything else), `bare` ring wakes after which no tile event was drained
+(the chrome, status and rail surfaces share the ring and are not counted by kind),
+the tile surface events drained (`events`, `kinds` naming the first four with
+counts) and tile presents: `halcyond: idle wakes: polls= ms= ... said=`, said after
+1000 polls (`said=polls`), at the first poll 5 s into a stretch (`said=time`), and
+when a burst ends the stretch (`said=burst`, said after that burst's own line, so its
+console write is not inside the burst it describes). The
+service worker's (`OwnerTally`, the place service's owner thread in
+`paneplace.rs`, always): waits armed zero (something runnable) / short / long,
+timeouts, and which entries were ready (control, seat, admission, listener, a
+connection): `halcyond: owner wakes: polls= ms= ...`, on the same cadence. The
+other idle half is outside halcyond: `kaua-term-probe --paste-latency wakes` reads
+`/proc/<pid>/sched` in one read (the kernel renders it afresh per read and commits
+whole rows only, so the probe drops a file whose rows do not match its `threads:`
+count, and a pid whose `name:` changed) around a silent window and says each
+process's and each waking thread's dispatches -- only for processes the session
+user may read (owner or CAP_HOSTOWNER: halcyond and the panes' programs, not
+tapestryd or the system services, which it counts as `skipped`).
+`ls-halcyon-paste-latency` runs both on the paste image and on a control image
+without the interaction work (checked against halcyond's own interaction line),
+says every number as an `LS-CI RECORD:` line in the transcript (lc_step reaches
+only the steps file), gives every wait one deadline fixed when it starts, and
+fails only on a record that is missing or does not add up. A command typed just
+before a judged burst has its own burst line seen through first, so the two cannot
+merge (they did under a 150 ms per-key stall: one 114-key burst). Its ut paste checks the
+content end to end: the probe's `mark` line is typed first, the 4,000-capital
+paste and forty keys follow in one burst, and Enter runs `mark`, which requires
+every typed key in order plus the whole paste and says after how many keys the
+paste landed. Its runs (2026-11-17: 8fe41cb57, 6a2dda6d6, 550564b07, e6e723cf9)
+measured typing at a first output p50 of 2.4-3.5 ms in both images, 10.2 ms under the
+4,000-byte ut paste (settle 84.5 ms), and an idle halcyond at 88-141 dispatches a
+second over its two threads in both images: the
+UI thread ~70 polls a second, ~60 of them a TEV_FRAME on a tile surface that it
+drops (tapestryd ticks every visible surface, at 15 Hz once the console is
+quiet), and the service worker ~46-57 a second, nearly all on its control channel
+plus the seat at ~8 a second (owner tallies, 550564b07; OPEN-BUGS
+2026-11-17T11:10Z). The control wakes were `take_completed`'s: the session loop
+calls it on every pass, and it woke the owner every time. It now wakes the owner
+only when it freed a completion slot (a dropped stale-route image frees one too),
+the one mailbox change it makes that the owner's admission reads; every other
+mailbox write already wakes the owner itself (routes, hosts, a changed budget).
+Measured after the change (q-ow1 on 8352efe6f): the owner's control wakes fell
+from 88-90% of its polls to 0-1%, and an idle halcyond from ~110-140 to 60-75
+dispatches a second; what remains is the UI thread's frame ticks and the seat's
+~8 a second. A typing outlier first seen after it does not follow it: ten
+interleaved rounds against its base (q-ow3) had typing samples past 15 ms in 0 of
+10 runs with it and 1 of 10 without, and the slow frames on both sides were slow
+presents -- time inside the synchronous write to tapestryd, not halcyond's.
 
 ### The console data flow
 
@@ -796,6 +1302,22 @@ while the reader is back in history an append keeps them there -- so the
 indicator never reports "at end" until they return.** The picker reuses the same
 arithmetic through `thumb_raw` with its own smaller floor (`PICKER_MIN_THUMB`).
 
+### Bounded service transport (HI-1)
+
+Both media servers now explicitly mark accepted connections nonblocking and use
+[[sub-halcyond-service-wire]] for framing, reply offsets and bounded turns. A
+partial reply is retained until writable; complete buffered input makes the UI
+loop runnable without another read edge. Connection order rotates within the
+shared service deadline. The session server transfers its listener and accepted
+handles into PollWorker and appends one notification fd to the UI poll set.
+Retirement keeps handles alive until the old poll returns; server Drop joins.
+The console keeps direct polling/RAII close. A published session-service failure
+ends the posting compositor: closing a listener alone cannot unpost a service.
+The image residual charges the worker's 72 KiB reservation. Existing one-console/
+two-session capacity and routing/image rules remain; there is no live clipboard
+endpoint. The full 38-connection ledger and session recovery remain separate
+activation obligations.
+
 ### The inline-media place channel (I-47; the `view` reader side)
 
 halcyond receives decoded rasters from a short-lived `view` process and injects
@@ -1037,7 +1559,15 @@ anchors are the H-2 / H-3b / H-3c / H-3d / KT-1 trigger rows +
 
 ## Error paths
 
-A tile's crash is contained (frozen affordance), not fatal. A refused claim
+A tile's crash is contained (frozen affordance), not fatal. The place servers
+(`placesrv`, `paneplace`) serve a connection whose peer hung up to its end
+through the shared pump ([[sub-halcyond-service-wire]]; vote M58): POLLHUP and
+POLLERR no longer close it before its buffered requests run, only POLLNVAL does.
+paneplace does so only while the peer lives: it asks again who its peer is before
+every request, a dead peer fails that, and the refusal closes the connection, so
+a dead peer's backlog goes with it (vote M62). placesrv asks nothing per request
+and drains fully.
+A refused claim
 (surface pool at cap) closes the leaf rather than leaving the keyboard routed
 into a focused empty leaf. A refused `session on` runs undeclared. A refused
 chrome/menu/status mint or verb is said once and retried on the next reconcile.
@@ -1080,7 +1610,11 @@ presents are a recorded optimization.
 - **The identity of spawned tiles.** halcyond spawns every kaua-term with
   `.caps(!T_CAP_SET_IDENTITY)`; the kernel intersects with login's `SHELL_CAPS`,
   so no tile program can spawn as another principal (the C-F1 P0: `Command`
-  inherits all caps by default).
+  inherits all caps by default). The terminal host additionally receives
+  T_SPAWN_PERM_SEAL atomically at spawn, before its first instruction. Its
+  ordinary slave-side application uses the default unsealed spawn; H3+C clears
+  seals across that child boundary. No authority binding or clipboard endpoint
+  is activated by the seal alone.
 - **The declared seat.** The takeover rule (idle vs hosting), the retry +
   undeclared fallback, the re-declare after the first mint; a refusal must never
   exit into the login loop.
@@ -1129,6 +1663,12 @@ presents are a recorded optimization.
 
 ## Caveats
 
+- **FIXED 2026-11-04: Alt reached no tile.** `map_key` took no modifiers, so Alt-P arrived as a plain `p` and ut's paste key could not be pressed on any real session. `ls-ut-paste` was green past it because it writes `ESC p` to its own pts. Alt now stays on a rune, and kaua-term sends the ESC. A rune-less nav key still drops it.
+  Alt stays only on a printable ASCII rune (audit round 5): ESC before a control byte reads
+  back from a tile's parser as Escape alone, and Nora would leave Insert on Alt-Backspace.
+  `[` and `O` are out too (round 6): ESC before either opens a sequence, and the next key is
+  eaten as its parameter.
+
 - `GlyphSource::regen()` must be the ONLY eviction: cache, table and pages move
   together; the executor's gen check is the belt.
 - The layout cache keys (width, sheet.gen, atlas gen) by block id; the open
@@ -1152,6 +1692,14 @@ presents are a recorded optimization.
   lines there wait for its close. Tracked in OPEN-BUGS.
 
 ## Tests
+
+- **HI-1b, September 24:** 335/335 Halcyon library tests pass on Linux/aarch64,
+  including nine clipboard storage tests for generations, pinning, ownership,
+  deferred publication, cancellation, expiry and capacity bounds. Evidence:
+  `work/hi1b-pi-deadline-fixed.log`. No live clipboard adapter is tested yet.
+
+
+
 
 - **The I-47 close (2026-09-29): 445 lib tests, all green.**
   `a_block_lays_one_raster_per_picture_and_width` (one picture on the page and in
@@ -1693,6 +2241,45 @@ unthrottled; the size half of the raster key untested, with `LaidImage` carrying
 a size its raster could contradict (it now carries none); and view's 16-bit PNG
 peak misstated (zune holds the inflated stream beside its output).
 
+## The session states its scale (2026-11-13)
+
+`request_env_scale` writes the gated `scale` verb once at the start of every
+session that declared itself, after the declaration, whatever `/env/HALCYON_SCALE` holds
+(HALCYON-SCALE 6): `scale <pct>` for one of the five values, `scale auto` for
+no word, an empty one or `auto`, and `scale auto` with a line said for anything
+else. The rule is `libhalcyon::scale::stated`, pure and host-tested
+([[sub-libhalcyon]]); this function reads the file, sends the verb through the
+per-pass budget's retries, and says what became of it: `halcyond: scale auto
+requested (/env/HALCYON_SCALE absent)`, or `refused E`, or `not admitted
+(budget)`, the last word in the brackets being `absent`, `set` or `ignored`.
+
+Before this the function returned when the file was absent, and it has been
+absent in every session there has been: nothing in the tree puts
+`/env/HALCYON_SCALE` or `/env/HALCYON_MOTION` into a session's environment
+(login seeds HOME, USER, PATH and the names git and OpenSSL need, and neither
+of these). [[sub-tapestryd]]'s override is the seat's and it keeps it across a
+logout, so a chord's step stood for whoever logged in next, and `scale auto`
+had no sender. A session now puts the last one's override down by stating its
+own. `request_env_motion` beside it is sent on the same ground.
+
+What it does not do. The login screen between two sessions keeps the last
+override, and so does a session that is not declared (`connect`), whose
+declaration is lost before the verb, or whose statement is refused: it states
+nothing. A session compositor that is started again states `scale auto`
+again, which puts down a chord's step of that same session.
+
+`tools/interactive/ls-halcyon-scale-session.exp` drives it: one user's two
+sessions, Super+= to 125 in the first, and the second must make the compositor
+say `scale 125 -> 100 (auto)` and begin at 100. Against a scripted guest the
+scenario reads as wanted in 18 cases, 16 of them faults. In a guest
+(2026-11-13, a5f56dd09) it ran green: the verb is admitted at a session's
+start, one Super+Shift+Q logged the first session out, and the second said
+`tapestryd: scale 125 -> 100 (auto)` and `halcyond: scale auto requested
+(/env/HALCYON_SCALE absent)` and began at 100; with the statement taken out
+(a control bake that also kept the pointer's base) the second session began
+at 125. The `scale <pct>` arm has run nowhere but in the host test, since
+nothing sets the variable.
+
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)
 
@@ -1721,3 +2308,12 @@ Completion rechecks the current cap before replying, so a split during upload
 cannot report success for a now-oversized raster. Session uploads require a
 nonzero HPL2 image ID, and a token whose pane disappeared returns ENOENT;
 the legacy console's id-less wire path remains separate.
+
+## Application request dispatch (October 3)
+
+[[sub-halcyond-application]] now owns eight HIN1 transaction fids per connection,
+all ten operation dispatches, exact asynchronous completion/cancellation and
+borrowed snapshot responses. It composes the existing Interaction authority owner
+with the record layer; it is not a new authority table. Its decision entry checks
+fresh peer metadata before Publish and CHECK. The native 9P adapter and aggregate
+HSC output barrier remain unwired; public clipboard access is still disabled.

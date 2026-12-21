@@ -5,10 +5,14 @@ parent: moc-kernel-entry
 title: "The syscall dispatcher — argument marshalling, the staging tiers, and where a gate is allowed to live"
 code:
   - kernel/syscall.c
+  - kernel/test/test_argwidth_probe.c
   - kernel/test/test_syscall.c
+  - usr/argwidth-probe/argwidth-probe.c
+  - tools/check-arg-width.py
   - kernel/test/test_spawn_cwd.c
   - kernel/test/test_spawn_env.c
   - kernel/test/test_sys_spawn_full_argv.c
+  - kernel/test/test_exec_namespace.c
 audit: hard
 guarded-by: [inv-i12, inv-i13, inv-i32, inv-i22, inv-i27, inv-i34, inv-i43, inv-i44]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -19,8 +23,90 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-11-02
+updated: 2026-12-14
 ---
+## Every installing call answers EMFILE for a full table (2026-12-10, operator vote M75)
+
+A call that would install a handle into a Proc whose table has no free slot
+answers -T_E_MFILE, the installer's own answer passed up ([[sub-kernel-handle]]):
+SYS_OPEN's core and SYS_WALK_CREATE's (through `sys_open_finish`, which lost its
+per-core `full_rc`), SYS_WALK_OPEN, the pty watch, SYS_PIPE, SYS_HANDLE_DUP, the
+9P attaches, the srv accept, the console and note opens, and the hardware
+creates through `allowance_handle_alloc`. They answered the flat -1, or ENOMEM
+(the #80 seam's comment at the walk-open is gone). A revoked allowance keeps
+each hardware create's own refusal. `SYS_PCI_IRQ_CREATE`'s is EACCES at its
+gate and at its commit alike: a revoke that won the race between the two
+answered ENOMEM until vote M78 (2026-12-14;
+`allowance.pci_irq_create_revoke_at_commit_is_eacces`, through
+`pci_irq_revokes_at_commit_for_test`). The spawn thunks install into a fresh
+child's table, which cannot be full, and exit on a miss.
+
+The Linux phenotype's `pipe2` answers the same EMFILE for a full table, and
+ENFILE -- Linux's own answer (`create_pipe_files`) -- for a pipe that cannot
+be made, which the native `SYS_PIPE` passes up as -1
+(`vivarium.pipe2_full_table_and_failed_pipe_answer_apart`, through
+`pipe_fail_creates_for_test`).
+
+## SYS_WALK_OPEN's crossings answer the Dev's reason (FT-2, 2026-11-30)
+
+`sys_walk_open_handler` crosses a mount at its source and at the Spoor it reaches with
+`stalk_cross_mounts(..., &cw)` ([[sub-kernel-stalk]]), and a failed cross returns `-cw`:
+the Dev's recorded walk refusal (`ENFILE` for a full fid table, ARCH 21.12), else
+`T_E_IO`, where it returned `-T_E_IO` for every refusal.
+`kernel/test/test_exec_namespace.c`, which tests `exec_resolve_from_namespace`, passes NULL
+for the reason.
+
+## SYS_RENAME answers EXDEV across devices; a readdir run's names are checked; fsync takes either right (2026-11-14, votes M15, M22, M22a)
+
+`spoor_rename_in_dirs` (SYS_RENAME and the phenotype's renameat) first asks whether the two directories are one
+device: the same Dev and the same instance of it, `od->dev != nd->dev || od->devno != nd->devno`. Two devices answer
+`-T_E_XDEV` before the missing-slot check (`-T_E_OPNOTSUPP`) and before the permission stats, so a move between two
+devices is EXDEV whatever either Dev would have said, as Linux compares mounts before it asks the file system. dev9p
+mints one devno per attach session (`dev9p_attach_client` runs once per session), so two 9P sessions are two
+devices, and the devno is the st_dev a stat reports. The case a guest meets is its /tmp (bound from its home's
+Stratum session) against /mnt/mac (the Mac app's session). `mv` answers EXDEV with POSIX's copy-then-remove
+([[sub-coreutils-filters]]). Older kernels answered EINVAL, or EOPNOTSUPP for a source Dev with no rename slot.
+Test: `dev9p.rename_in_dirs_two_devs` (ramfs and dev9p both ways, two dev9p sessions both ways, and the controls
+within one device, which reach the slot check and the stat).
+
+`spoor_readdir_run`, the run every directory listing passes through (native SYS_READDIR, the phenotype's
+getdents64, and a union's merged run), refuses a run holding an entry whose name is empty or holds '/' or NUL:
+`-T_E_IO`, a malformed stream, as Linux's `verify_dirent_name` refuses it; the walk is `p9_dirent_run_check`
+([[sub-kernel-ninep-wire]]), which Loom's READDIR asks too ([[sub-kernel-loom]]). A recursive walker (rm -r, cp -r, mv's
+removal) joins each name to the path it lists, so a server's '/' would steer it out of that tree (I-28, I-14). The
+refusal returns before the caller commits the cookie, so a retry reads the same run again. "." and ".." pass, and
+the walkers skip them by name. Test: `dev9p.readdir_refuses_bad_names` (the responder's name knob `g_rd_name`).
+
+`sys_fsync_for_proc` (SYS_FSYNC; viv's FSYNC degrades to it) takes a handle holding RIGHT_READ or RIGHT_WRITE, as
+POSIX fsync works on a descriptor opened only for reading: `mv` syncs its destination directory through a reading
+open before it removes the source (vote M22). A navigation (T_OPATH, CWALKONLY) handle syncs too, where Linux
+answers EBADF, because corvus's rename-swap barrier syncs its directories through one (vote M22a,
+IDENTITY-DESIGN 9.2). A handle with neither right answers EBADF and nothing is sent. Test: `dev9p.fsync_rights`.
+
+## Session registry factory
+
+Native call 134 copies at most sixteen 40-byte route records into bounded
+kernel scratch before construction. It checks the explicit factory role before
+copyin; source-fd validation takes and releases a handle snapshot. Invalid
+flags/count, copy faults, wrong handle kind/rights, private source roots,
+allocation failure and full descriptor tables fail without publishing a root.
+All spawn-permission entry paths retain the shared grant check; public bit 10
+cannot be delegated by a caller lacking internal factory role bit 29.
+The C/kernel, C/libt and Rust compiled ABI witnesses agree on number, bit and
+record layout. See [[sub-kernel-devsrv]].
+
+Since the join with main (2026-11-03) every number from 44 through 138 is
+assigned; the table's holes are 26, 30 and 43.
+`syscall.native_holes_unassigned` (`kernel/test/test_syscall.c`) pins them by
+the unknown arm's own counter, `syscall_unknown_count()`, rather than by the -1
+that arm answers, because many native handlers refuse zeroed arguments with the
+same -1. Its controls leave the counter alone: 134 answers the factory-role gate
+and 138, whose empty name is its own refusal, answers EINVAL.
+
+Native call 138 is POSTNOTE_TID, which posts to one thread of the caller's own Proc
+([[sub-kernel-syscall-abi]], [[sub-kernel-notes]]). It shares `postnote_copy_name` with
+`SYS_POSTNOTE`.
+
 ## SYS_WSTAT on a resolved Spoor (2026-10-22, G12)
 
 `sys_wstat_for_proc` splits into `wstat_prepare` (the mask sanity, the per-field
@@ -200,10 +286,16 @@ slot; EINVAL describes a missing current thread/process. Linux kill (129) is a
 Vivarium TIER2 row, consumed before native dispatch. The metadata does not
 protect against concurrent close/reuse. See [[sub-kernel-syscall-abi]].
 
+## SYS_ACCOUNT (2026-11-03, MM-1)
+
+140 is SYS_ACCOUNT ([[abi-memory-account]]), whose arm serves the query on the caller's
+own account. The empty 139 reaches the unknown arm, and `syscall.native_holes_unassigned`
+pins that, with 140 as a control that does not.
+
 ## Trusted-seat and nonblocking entries
 
-Native calls 121/122/123 are TRUSTED_SEAT, SEAT_IMPORT and SET_NONBLOCK.
-[[abi-trusted-seat]] and [[abi-native-nonblock]] pin
+Native calls 121/122/123 are TRUSTED_SEAT, SEAT_IMPORT and SET_NONBLOCK;
+the native ceiling is now 140 (the reserved ACCOUNT; [[sub-kernel-vivarium]]). [[abi-trusted-seat]] and [[abi-native-nonblock]] pin
 the mirrors. TRUSTED_SEAT snapshots the bounded 544-byte envelope before taking
 the process lock, scrubs temporary key material and validates copyout. SEAT_IMPORT
 checks the bound service, owned live peer connection and DMA allowance before
@@ -268,7 +360,7 @@ them. Only then is `x8` read and switched on.
 Most arms then behave as before: read arguments from `x0..x5`, call a handler,
 write the result to `x0`, return. Three arms never return — the two exit calls
 and the thread-exit call, which abandon the frame on the exiting thread's kernel
-stack until the reaper collects it. Three others take **the frame itself** and
+stack until the resume path of its last switch-out frees it ([[inv-i48]]). Three others take **the frame itself** and
 so break the uniform result-write; see below.
 
 An unknown number writes `-T_E_NOSYS` (38, Linux's `ENOSYS`) and returns.
@@ -328,7 +420,9 @@ distinguishable things:
   renumber that falls through, so descriptor teardown keeps exactly one
   implementation. That implementation, `SYS_CLOSE`, returns `-EBADF` for a dead
   descriptor and, since 2026-10-07, `-EIO` when the last close's Dev hook failed
-  (a dev9p write-behind flush) -- the descriptor gone either way
+  (a dev9p write-behind flush), and since 2026-11-17 `-ENOSPC` or `-EDQUOT` when
+  the server refused that flush for space (vote M28) -- the descriptor gone either
+  way
   ([[sub-kernel-handle]]'s `handle_close_report`). And a phenotyped `read`, `write`, `readv`, `writev`,
   `pread64` or `pwrite64` on a socket whose connect a signal interrupted
   finishes that connect first
@@ -427,9 +521,9 @@ arrives in two incompatible register layouts:
   three arguments explicitly and the native reader is a four-line register read.
 
 The gate-placement rule generalises to this shape and the code says so
-explicitly. In execve, the multi-thread gate sits in the core rather than in
-each front end **so it cannot be forgotten by one** — at the cost of a wasted
-argument copy on a refusing path, which is the right trade. The argument blob's
+explicitly. In execve, the multi-thread claim (thread-model C5; before it, an
+up-front refusal) sits in the core rather than in each front end **so it cannot
+be forgotten by one**. The argument blob's
 packing contract is validated in the core for the same reason and a sharper one:
 the stack builder *extincts* on a NUL count that disagrees with the argument
 count, so a mis-packed blob from either front end must become a clean `-EINVAL`
@@ -439,11 +533,12 @@ in either front end into an error return instead of a dead kernel.
 ### execve's ordering is the file's most consequential, and it is ordered by what can still fail
 
 The sequence is: copy both user-side vectors into kernel memory (after this the
-user addresses mean something else entirely) → gate → resolve the program in
-the **caller's** namespace, through the same helper every spawn uses so exec and
+user addresses mean something else entirely) → resolve the program in the
+**caller's** namespace, through the same helper every spawn uses so exec and
 spawn cannot diverge on what is executable → build the whole new image in a
-**detached** address space → commit → stamp identity → consume close-on-exec →
-rewrite the frame.
+**detached** address space → claim the process (`exec_claim_or_drop`: with live
+peers, doom them and wait until the caller is alone, [[sub-kernel-proc]]) →
+commit → stamp identity → consume close-on-exec → rewrite the frame.
 
 Two placements in that list are load-bearing and each carries its reason in the
 source:
@@ -452,6 +547,13 @@ source:
   load failure leaves it running its old image untouched. On failure the
   detached space is the only reference and its release drains whatever got
   mapped.
+- **The claim comes after the last thing that can fail.** A refused claim
+  (another exec, or a group death, holds the process) or one a group death
+  abandons means this thread is dying too, so its error never reaches EL0;
+  `exec_claim_or_drop` drops the new space and the program file and returns
+  EAGAIN, and the caller dies at its EL0-return die-check. Claimed earlier, a
+  load failure would have doomed the peers of a process that then keeps running
+  its old image.
 - **Everything that closes or renames happens *after* the last thing that can
   fail.** The name and executable-path stamps land after the commit, because a
   process advertising a program it is not running is worse than one that is
@@ -484,7 +586,9 @@ own environment.
 `SPAWN_PERM_*` bits the parent asks to stamp on the child — `MAY_POST_SERVICE`
 (the child may register a `/srv/<name>` server, [[sub-kernel-devsrv]]),
 `CONSOLE_TRUSTED` (the SAK re-grant anchor), `CONSOLE_OWNER` (the Ctrl-C target),
-the I-32 `MAY_RAISE_PAGE_BUDGET` above, the arm-6 `SESSION_HANGUP` (below), and
+the I-32 `MAY_RAISE_PAGE_BUDGET` above and its thread twin
+`MAY_RAISE_THREAD_BUDGET` (bit 10, thread-model C6; the same one-hop gate, the
+thunk's `proc_mark_may_raise_thread_budget`), the arm-6 `SESSION_HANGUP` (below), and
 the (U) `SEAL` (bit 9; `NOTRACE` until the F5 widening) — which stamps
 `PROC_FLAG_NODUMP` and `PROC_FLAG_NOTRACE` through the same one-way setters
 `SYS_SET_DUMPABLE(0)` and `SYS_SET_TRACEABLE(0)` use. That keeps the SPAWN_PERM
@@ -522,13 +626,16 @@ load-bearing:
   that can post services must not be able to confer the console-trust used for
   hostowner elevation — that would collapse [[inv-i27]] — so only a
   console-attached process grants it.
-- **`MAY_POST_SERVICE` and `CONSOLE_OWNER` are holder-delegable: console-attached
-  OR an existing `MAY_POST_SERVICE` holder** (the A-5b one-hop delegation). This
-  is what lets init — the console root — confer `MAY_POST_SERVICE` on
-  `/sbin/login`, which, now a holder, re-confers it on the per-user proxy and
-  confers `CONSOLE_OWNER` on the session shell, none of the later links being
-  console-attached. It is the same one-hop shape the I-32 raise authority takes,
-  applied to a different bit.
+- **`MAY_POST_SERVICE` is holder-delegable: console-attached OR an existing
+  holder** (the A-5b one-hop delegation). This is what lets init — the console
+  root — confer it on `/sbin/login`, which, now a holder, re-confers it on the
+  per-user proxy, neither later link being console-attached. It is the same
+  one-hop shape the I-32 raise authority takes, applied to a different bit.
+- **`CONSOLE_OWNER` takes console-attached OR the session factory**
+  (`PROC_FLAG_SESSION_REGISTRY`, which joey gives only login). A console owner's
+  every thread reads `/dev/cons` into INTERACTIVE with no ration, and
+  `MAY_POST_SERVICE` is held by OS servers and a session's own compositor.
+  Login's session shell is the tree's one grant.
 - **`SESSION_HANGUP` takes the same holder-delegable one-hop shape** (arm-6,
   IDENTITY-DESIGN 9.9.1), and its `apply_spawn_perms` arm is the only one in the
   family that does two steps: `proc_setsid(child)` — the child becomes a fresh
@@ -668,9 +775,9 @@ It answers each refusal's errno: `T_E_NOENT` for a missing component,
 `T_E_NOTDIR` for a target that is not a directory, `T_E_ACCES` for a refused
 search (the walk's or the final X check's), `T_E_INVAL` for an empty, over-long
 or NUL-bearing path or a name the walk cannot name back, and a failing stat's
-or re-walk's own errno (`T_E_IO` when it carries none). A Dev's walk carries no
-errno, so a 9P walk that fails for any reason -- a dead session, a caught note
-that interrupts it -- answers `T_E_NOENT`, as for `SYS_OPEN`. `SYS_CHDIR` passes
+or re-walk's own errno (`T_E_IO` when it carries none). A walk's own reason crosses
+as it does for `SYS_OPEN`, and only a miss reads `T_E_NOENT` (ERRORS.md ER-2).
+`SYS_CHDIR` passes
 it through, with `T_E_FAULT` for a bad buffer
 and `T_E_NOMEM` for the store; until then it answered every failure the bare -1
 that pouch and Go read as `EPERM` (ERRORS.md's binding rule). The landed name
@@ -693,11 +800,29 @@ the args, and an allocation failure there ends the child (`fail-cwd`) with the
 thunk's other pre-EL0 failures. The spawner's own dot never moves: the child's
 Territory is rfork's clone.
 
+**The spawn's thread-budget tail (thread-model C6, ARCH 7.3.5).** When
+`ext_flags` carries `SPAWN_EXT_THREADS`, the handler reads the 8-byte
+`sys_spawn_ext_threads` tail (`thread_budget`, `threads_flags`) after the cwd
+tail when `SPAWN_EXT_CWD` is set too, else at the record's address + 104. It
+reads it before the cwd tail, as it allocates nothing: an unreadable tail is
+`T_E_FAULT`, a nonzero `threads_flags` -1 (the unknown-bits rule), a
+`thread_budget` of 0 `T_E_INVAL` (clear the bit to inherit). The gate site
+(`sys_spawn_full_argv_cwd_for_proc`, its trailing `req_threads`, 0 = inherit)
+resolves it with `proc_spawn_thread_budget_resolve` ([[sub-kernel-proc]]) and
+refuses -1 on a 0 answer; the args carry the decided budget and the thunk
+stores it in the child before EL0, while the thunk is the child's only thread,
+so no admission has read the value it replaces. A held spawn returns only
+after that stamp (it parks later), which is what lets a caller read the
+budget at once. Regressions: `spawn_cwd.thread_budget_resolves`
+(`kernel/test/test_spawn_cwd.c`, which holds the cwd tail's `spawn_cwd.*` too);
+the `sys_spawn_full_argv.*` validate legs (`kernel/test/test_sys_spawn_full_argv.c`); joey's `probe_thread_budget`
+([[sub-stratum-boot]]) drives the real ABI, both tails included.
+
 **The spawn's environment tail (2026-10-28, [[dec-2026-10-28-spawn-env]], restated in
 [[dec-2026-10-29-spawn-env-r2]]).**
 When `ext_flags` carries `SPAWN_EXT_ENV`, the handler reads the 16-byte
-`sys_spawn_ext_env` tail at the record's address + 104, plus the cwd tail's 16
-when its bit is set. It checks the fields before it
+`sys_spawn_ext_env` tail at the record's address + 104 plus the cwd tail's 16
+and the thread tail's 8 when their bits are set. It checks the fields before it
 allocates anything: an unreadable tail is `T_E_FAULT`, a nonzero `env_flags`
 -1 (the unknown-bits rule), an `env_len` past `SYS_SPAWN_ENV_DATA_MAX`
 `T_E_2BIG`, a block that is not user memory `T_E_FAULT`. After the cwd copy it
@@ -710,16 +835,29 @@ with `env_from_block` ([[sub-kernel-content]]), so a malformed block fails the
 spawn with that errno before any child exists. The body hands the built group
 to the child in the spawn args and forks with `RFCENVG`, so the child is born
 with no environment rather than a copy of the spawner's; a refused spawn
-returns the group to the gate site, which frees it. The thunk installs it first, before the cwd and before
+returns the group to the gate site, which frees it. A static assert pins the
+offset arithmetic to the cwd and thread tails, so a tail on another lower bit
+fails the build until the handler counts it. The thunk installs it first, before the cwd and before
 `exec_setup_from_spoor` projects `/env` onto the new stack: an install cannot
 fail, and once it has run the group is the child's and is freed with it on
 every exit below. The spawner's own environment never changes. Regressions:
-`spawn_env.*` (`kernel/test/test_spawn_env.c`: the parse and its refusals, the
-in-place refill, a held child's environment against the block, the inherit
-control and an empty block, and refused spawns that make no child); the
+`spawn_env.*` (`kernel/test/test_spawn_env.c`: the parse and its refusals, `.`
+and `..` among them against `.a` and `...`, the in-place refill, a held child's
+environment against the block with its first id 1 (born empty, not a refilled
+copy), the inherit control and an empty block, refused spawns that make no
+child, and a spawn of a missing program whose built group the live Env count
+sees freed); the
 `sys_spawn_full_argv.validate_req` leg for the new bit; joey's
 `probe_spawn_env` ([[sub-stratum-boot]]) drives the real ABI, the tail after
-the cwd tail included.
+each earlier tail included.
+
+When `ext_flags` carries `SPAWN_EXT_ACCOUNT`, the handler reads the 8-byte
+`sys_spawn_ext_account` tail after the lower tails whose bits are set: an unreadable tail is
+`T_E_FAULT`, a nonzero `account_flags` -1 (the unknown-bits rule). It resolves the handle last,
+just before the entry, as `T_E_BADF` when it is absent or another kind, and holds it across
+the entry, so the child is born under that account and receives no handle to it. The tail
+carries the account and no authority beyond naming one the caller already controls
+([[sub-kernel-accounts]]).
 
 ### The identity cape: one admission rule per word, a stamp before publication, two inners (2026-09-23)
 
@@ -900,8 +1038,20 @@ The kernel half is thin because the Dev vtable **always** took an explicit offse
 syscall-layer sugar. So `sys_read_for_proc` and `sys_write_for_proc` were
 refactored onto a shared inner (`spoor_read_common` / `spoor_write_common`)
 carrying a `positioned` flag: cleared, it reads `c->offset` and advances it after
-the transfer, byte-identical to the pre-existing bodies; set, it passes the
-caller's offset straight through and touches the cursor on no path.
+the transfer; set, it passes the caller's offset straight through and touches the
+cursor on no path. The read side's cursor is an acquire load and a release
+advance (`__atomic_add_fetch`, 2026-11-13): what a Dev published beside the cursor
+before its read returned, devctl's `/ctl/procs` snapshot in `Spoor.aux`, is seen
+by the next read at the advanced cursor on another CPU. As plain accesses, a
+second thread sharing the open file could see the advanced cursor and not the
+snapshot, and read end of file in the table's middle (audit round 29 F2). Two
+threads reading one open file at once still share one cursor, as on Plan 9;
+only the ordering is promised. The add keeps two reads from losing an advance,
+but the cursor's other writers stay plain (`spoor_write_on`, weft's fast paths,
+lseek, readdir's cookie), and a read and its advance are not one step: two
+readers can both read the bytes at one cursor. POSIX 2.9.7 asks read, write and
+lseek on a shared regular file to be atomic with respect to each other (Linux's
+`f_pos_lock`); that is owed, as its own item.
 
 Three positioned-specific gates guard the offset, and their ORDER is load-bearing:
 
@@ -955,7 +1105,12 @@ follows a link and answers EEXIST), and after the retry that case answers
 -T_E_NOENT, never EEXIST (`stalk.open_create_exists_before_access`'s
 `p_lnk` leg). Ported code's `mkdir(p) < 0 && errno
 != EEXIST` relies on Linux's lookup-then-may_create order
-(`stalk.open_create_exists_before_access`).
+(`stalk.open_create_exists_before_access`). A probe a caught note or a death
+ended answers -T_E_INTR, and the create returns it, not EACCES (audit round 10
+of M15, F1; the test's `n_kid` leg). A union's merged readdir ends the same
+way: a member's readdir failing while the call's note mark is set, or a dedup
+probe answering -T_E_INTR, stops the merge, which returns the entries it has
+gathered, else EINTR ([[sub-kernel-stalk]]; `stalk.union_note_ends_the_search`).
 
 ### The hardware-mint sequence, and where the same idea is factored and where it is copied
 
@@ -1036,9 +1191,18 @@ that identity refusal is observable from Thylacine at all
 
 The single exit also clears the thread's `note_interruptible`, which the
 vivarium dispatcher sets for a Linux call on signal(7)'s list
-([[sub-kernel-vivarium]]). Clearing it at the one exit is what keeps a wait
+([[sub-kernel-vivarium]]) and `native_note_class` sets for a native call on the same
+list where a table governs ([[sub-kernel-notes]]), `SYS_FILE_LOCK`'s waiting take (F_SETLKW)
+among them. The class is asked only with a handler
+or a notes fd present, so a program that only ignores SIGPIPE pays no stat per open
+file. Both also record `note_call_x0` and `note_restartable`, which the return tail
+reads and clears, for the kernel's re-issue under `SA_RESTART`. Clearing it at the one exit is what keeps a wait
 outside that syscall -- a page-in at EL0, the next syscall's own waits -- from
 inheriting its interruptibility ([[dec-2026-09-29-caught-signal-slow-calls]]).
+Most classed handlers never clear the flag themselves. `notes.native_class` witnesses
+the clear through the real wrapper: it presets the flag, dispatches `SYS_GETPID` and
+reads the flag cleared. As its control, the handler called alone leaves the flag set.
+No table governs the harness's Proc, so the classifier cannot overwrite the preset.
 
 ### The body runs with interrupts ON (ARCH 8.12)
 
@@ -1191,13 +1355,23 @@ gates conferring the *authority*; the raise it authorises is still bounded by
 the hard maximum. Both thread-create arms (`sys_thread_spawn_handler` and
 `viv_clone_thread`) first refuse a dying Proc -EAGAIN (`group_exit_msg` set: a
 thread made then would only die at its first die-check, after a kstack
-allocation, and the spawner dies at the call's own return), then free the
-Proc's exited peers
-(`proc_reap_exited_threads`, [[sub-kernel-thread]]), then ask
-`proc_thread_cap_ok`, so the thread cap counts what is alive plus what exited
-since the last create, not every thread the Proc ever ran. A create that then
-fails on a spent tid space answers EAGAIN, a system limit, not ENOMEM. The Loom SQPOLL
-setup, the budget's third consumer, frees them too before `proc_sqpoll_charge`.
+allocation, and the spawner dies at the call's own return), then pre-check
+`proc_thread_cap_ok`; both reads are lockless early refusals, and
+`proc_thread_admit` decides both exactly under [[lock-proc-threads]]. Both copy
+the creating thread's `note_mask` into the new thread before that admit links it
+(operator vote 2026-10-29, POSIX `pthread_create`; [[sub-kernel-notes]]): no
+reader reaches an unlinked thread, and the mask is owner-written after. The cap
+counts live threads (`live_threads`, operator vote 7): a thread stops counting at
+its EXITING commit, and its joiner is woken only after that commit, so a Proc at
+the cap that has just joined a thread can start another at once, though the
+thread stays on the list until the resume path of its last switch-out frees it,
+at most one per CPU ([[inv-i48]], [[inv-i32]], [[sub-kernel-thread]]). A create
+that then fails on a spent id space answers EAGAIN, a system limit, not ENOMEM;
+one the user pool refuses (its stack and slot, [[sub-kernel-thread]]) answers
+ENOMEM. The cap is the Proc's `thread_budget` (thread-model C6; 4096 by
+default, was the fixed `PROC_THREAD_MAX` 256). The Loom SQPOLL setup, the
+budget's third consumer, charges through `proc_sqpoll_charge` against the same
+count.
 
 **[[inv-i34]]** — the three hardware-mint handlers carry the CreateBegin /
 CreateCommit pair described above. The allowance is what bounds them; this file
@@ -1265,8 +1439,8 @@ threshold so small transfers never pay the extra handle lookup.
   the two placements are not interchangeable.** The grant check must run before
   the argument copy-in so a refusal has no user-memory dependency to probe; the
   stamp must run in the child's thunk before `exec_setup`, so no user-mode
-  instruction of the child precedes it. A delegable bit (`MAY_POST_SERVICE`,
-  `CONSOLE_OWNER`) widens the trust chain by one hop; `CONSOLE_TRUSTED` never
+  instruction of the child precedes it. A delegable bit (`MAY_POST_SERVICE`)
+  widens the trust chain by one hop; `CONSOLE_TRUSTED` never
   delegates, because a service-poster conferring console-trust would breach
   [[inv-i27]]. The tail `extinction` in `apply_spawn_perms` is the proof the two
   sites agree.
@@ -1351,11 +1525,6 @@ threshold so small transfers never pay the extra handle lookup.
   case today — every native symbol the table can emit has an arm, and a
   compile-time assertion pins the native/Linux boundary constant — but the
   guarantee is a census, not a mechanism.
-- **execve cannot say "not executable".** POSIX's `ENOEXEC` has no entry in the
-  errno registry, so a load failure reports `EINVAL`. The registry is ABI-bearing
-  and additions need signoff, so the gap is tracked rather than closed by fiat.
-  It matters at the shell: `ENOEXEC` is how a shell learns to re-run a file as a
-  script, and until the code exists a shell cannot make that distinction.
 - **The environment's bounds answer a different error code than argv's, on
   purpose.** Over-long environment data answers `E2BIG` — a caller acts on the
   difference, since it says the request was well-formed and splitting will work —
@@ -1370,6 +1539,16 @@ threshold so small transfers never pay the extra handle lookup.
   two surfaces that were each sound alone.
 
 ## Caveats
+
+**A word-sized uaccess takes an aligned address or none (2026-11-10).** The
+32-bit crossings fault on an unaligned address when the page behind it is
+device memory, and that fault is fatal by design ([[sub-kernel-exception]]), so
+every handler either refuses an unaligned word pointer or reads the word byte
+by byte. The Linux-phenotype `accept` was the one that did neither: it loaded
+and stored the guest's `addrlen` with the 32-bit primitives straight from the
+guest's register. It now uses the byte-wise helpers its `getsockopt` sibling
+already used. No Proc could reach the fault (a Linux-phenotype Proc cannot hold
+a device mapping), which is why no test turns red without the change.
 
 - **Two syscalls of identical shape disagree about oversized buffers, and the
   disagreement is a fix applied to one of them.** Both the working-directory
@@ -1431,6 +1610,14 @@ threshold so small transfers never pay the extra handle lookup.
   accurate description of `dma_handle.c` sitting on top of `syscall.c`'s copy,
   which is how a reader is most likely to believe the parameterisation is here.
 
+## Spawn budget ownership predicate (AS-2a)
+
+The pre-EL0 spawn budget stamp uses `addrspace_owner_count(as) == 1` rather than
+the total descriptor reference count. Kernel retirement pins confer no process
+sharing, so they cannot masquerade as an owner and suppress the resolved budget.
+Actual shared address spaces retain their existing cap. This changes no syscall
+record or memory limit; [[sub-kernel-addrspace]] owns the new internal distinction.
+
 ## Provenance
 
 [[chg-2026-08-03-syscall-dispatch-sweep]] established the file.
@@ -1460,8 +1647,8 @@ gate metadata authority (#47), the `T_WSTAT_SIZE` content/metadata split, the
 from docs/reference/73: the two-site security split (`spawn_perm_grant_check` at
 the entry before the user-VA read, `apply_spawn_perms` in the child thunk before
 `exec_setup`, closing the SMP mark-after-spawn race), the per-bit rules
-(`CONSOLE_TRUSTED` never-delegable I-27, `MAY_POST_SERVICE`/`CONSOLE_OWNER`
-holder-delegable one-hop), and the I-2 non-propagation (perm bits are spawn-time,
+(`CONSOLE_TRUSTED` never-delegable I-27, `MAY_POST_SERVICE` holder-delegable
+one-hop, `CONSOLE_OWNER` from the session factory), and the I-2 non-propagation (perm bits are spawn-time,
 not `cap_mask`).
 
 [[chg-2026-09-06-positioned-io-absorb]] folds the SYS_PREAD/PWRITE syscall-layer
@@ -1480,6 +1667,14 @@ two inners (the section above).
 
 2026-09-24 (B): `SYS_ATTACH_9P_SRV` refuses the cape flag; the `/srv` cape is
 the poster's mark alone (the section above).
+
+[[chg-2026-10-22-thread-model-c1]]: the thread-create arms and the SQPOLL
+charge no longer free exited peers; the resume path of each one's last
+switch-out does.
+
+Thread-model C6 (2026-10-27): the `SPAWN_EXT_THREADS` tail and
+`SPAWN_PERM_MAY_RAISE_THREAD_BUDGET`; `SYS_SET_TID_ADDRESS` / VIV `gettid`
+answer a main thread's tid, which is now its pid.
 
 ## A diagnostic on this path emits ONE unit, never a run of `uart_*` calls (2026-08-18)
 
@@ -1708,12 +1903,88 @@ Deleted: `detach_one_locked` and `detach_args_check` (their bodies are the
 core's phases), and every `PROC_PAGE_MAX` / `PROC_PAGE_HARD_MAX` mention in
 this file's comments. The holotype audit of this surface is owed.
 
+## Cleared Aux integration (2026-09-24)
+`sys_loom_setup_handler` supplies the caller's resource-exemption verdict to
+`loom_create` and binds ring identity before publication. Both independent
+contracts survive the Astra merge;1691/1691 kernel tests pass on the merged CI
+image. The new Aux test calls use the existing non-exempt false argument.
+
+## Loom private routing (NA-1, 2026-10-12)
+
+The SETUP handler sends PRIVATE_SERVICE or SERVICE_BUFFERS to
+`loom_private_setup_held_for_proc`, everything else to
+`sys_loom_setup_held_for_proc`, and returns a refusal's negative errno. The legacy path
+returns the errnos of LOOM.md 8.2a (operator vote 7, 2026-10-13; it answered -1
+before). REGISTER ops 2..9 go to `sys_loom_register_private`, which
+copies the op's fixed-size record once, onto the stack for up to 64 bytes and into
+kmalloc'd memory for TARGET and POOL, and results return through
+`loom_record_copyout_user`. HANDLES on a private ring is -EOPNOTSUPP.
+BUFFERS and ENTER branch on `loom_is_private`. Both held setups hand the handler its own
+ring reference, kept across the params copyout; a copyout fault on either ring
+kind passes it to `sys_loom_setup_rollback`, which closes the descriptor and
+detaches the ring only while they still name this ring (2026-10-13: by number
+and by range before, which a sibling thread's reuse turned against its own
+file or mapping). Without the qualification lever,
+every private arm is -EOPNOTSUPP. `sys_weft_share_for_proc` refuses a
+private-ring VMA, so no other Proc can map one ([[sub-kernel-weft]]). Mechanism
+and fixes: [[sub-kernel-loom-bridge]].
+
+A descriptor that names no ring (a dead slot, or a handle of another kind)
+answers -T_E_BADF from ENTER and, once its arguments pass, from REGISTER: the
+legacy ops in every image, the private ops in the qualification image (without
+the lever a private op answers -T_E_OPNOTSUPP before any lookup). An unknown
+REGISTER op answers -T_E_INVAL (operator vote 6, 2026-10-13; before it ENTER
+and the legacy REGISTER answered -1, which ERRORS.md forbids). A client tells
+a ring closed under it from its own error by this answer. The legacy
+REGISTER's argument refusals come first: -T_E_INVAL for nargs over the cap,
+-T_E_FAULT for an array the kernel cannot read (vote 7). An argument wider than
+its declared type is refused, never truncated (vote 8, ERRORS.md principle 6):
+`sys_hidx_arg` turns a descriptor above 31 bits into an index that names
+nothing, so the lookup answers -T_E_BADF after the default image's private-op
+-T_E_OPNOTSUPP; an op, entries count, ENTER count or flags word above 32 bits
+answers -T_E_INVAL before any lookup, and nargs is checked at full width on
+both routes. Pins: `loom.setup_rejects`, `loom.setup_resource_refusals`,
+`loom.register_rejects`, `loom.register_buffers_rejects`,
+`loom.sqpoll_charges_thread_budget`, and `loom-bridge-probe`'s
+`ordinary_refusals`, run in both images.
+
+## Terminal interaction suboperations
+
+SYS_PTY_REGISTER subops 16..21 use [[abi-pty-interaction]]. BIND borrows two
+RIGHT_READ Spoors, resolves the real master, and takes observer stripes from
+an actual devsrv client or SrvConn-backed dev9p root. It refuses the slave side,
+server endpoints and other transports. Spoors stay held until the process/pts
+check completes. No PID argument supplies observer identity. Existing ptyfs
+subops 0..2 keep their server-only gates.
+
+STATE/ACK/CHECK validate exact sizes and user ranges; ACK/CHECK copy into a kernel
+record before the lifecycle/pts hold, STATE copies out afterward. UNBIND/WATCH
+refuse nonzero unused arguments. WATCH installs only RIGHT_READ; handle-table
+failure clunks the new Spoor, releasing its bounded reservation. Allocation and
+uaccess never run under the process or pts spinlocks. Private reservation/read/
+poll operations 32..35 have no native dispatch path.
+
+Fresh role, incarnation, group, principal and epoch checks live in
+[[sub-kernel-pts]]. The frontend cannot replace them with its earlier fd lookup.
+A copyout fault may lose a consumed watch notification; the caller recovers via
+STATE. A successful CHECK applies only to that admission, not a reusable token.
+
+A KERNEL_TESTS-only wrapper calls the actual static native PTY marshaller using
+the test thread's current process and TTBR0. Boot tests verify unmapped copyin/
+copyout faults, wrong record sizes, wrapping user ranges and unchanged nomination
+after failed copyin. This is fault-path coverage, not a positive EL0 client test.
+The wrapper adds no syscall operation and is excluded from the production build.
+
 ## B-1d: SYS_BURROW_MAP_FILE over the three D-3 cores (2026-09-24)
 
 **`sys_burrow_map_file_for_proc(p, fd, offset, length, prot, flags, addr)`**
 is the native door onto the three cores the phenotype's file-backed `mmap`
 rows already used, so the vouching, the eager copy and the Image cache are each
-spelled once. It decides the native word and dispatches:
+spelled once. (The phenotype's row, `viv_mmap`, looks its descriptor up once in
+Linux's order, turns a readable `/dev/zero` into the anonymous call (vote 115)
+and hands the held Spoor to the cores' bodies; the native door does neither,
+since native code asks for anonymous memory directly, and keeps its
+length-first order.) It decides the native word and dispatches:
 
 - no `BURROW_MAP_FIXED` -> `sys_mmap_file_for_proc` (arm 1: a kernel-chosen
   window, R or R|X, through the Image cache);
@@ -1722,11 +1993,25 @@ spelled once. It decides the native word and dispatches:
 - FIXED with a file -> `sys_mmap_fixed_file_for_proc` (arm 2: R or R|X
   through the Image cache, RW as `mmap_eager_copy`'s private copy).
 
+Both Image-cache arms pass `image_lookup_or_create_at` the mapper's space and
+its I-32 verdict (vote 118): a private image's every minted page is charged
+to the space that created the mapping ([[sub-kernel-image]],
+[[sub-kernel-fault]]). They key the Image on the qid version their size probe
+answered with (`spoor_file_size_vers`), not the descriptor's open-time one, so
+a mapping made after a write on the client finds no Image from before it
+(LARDER-DESIGN 12.6).
+
 The order is fixed and observable: the prot and flag masks, W|X (`-EACCES`),
 W without R (`-EINVAL`, no write-only AP), then per arm -- a nonzero `addr`
 without FIXED (`-EINVAL`), fd -1 without FIXED (`-EBADF`), W without FIXED
 (`-EACCES`), X or a nonzero offset on the anonymous window, a file map without
-R -- and only then the cores, which own the lookups, the window check
+R -- and only then the cores, which own the lookups (`sys_lookup_mapping_spoor`,
+Linux's relative descriptor order, after the cores' own length and window
+checks: one naming nothing or opened `O_PATH` is `-EBADF`, one
+not open for reading `-EACCES` -- until audit round 32 they answered `-EBADF`
+and `-EINVAL` for the last two; `vivarium.mmap_descriptor_errnos` drives both
+cores, with a readable descriptor reaching the `may_back_mapping` floor as the
+control), the window check
 (`mmap_fixed_window`: `[EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP]`), the
 vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a mount not marked
 `MNOEXEC`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
@@ -1825,7 +2110,7 @@ Spoor its socktab row caches (resolved on the socket's first poll; polled via
 `sys_poll_for_proc_spoors`, [[sub-kernel-poll]]); its borrowed `pre[]` follows
 the V-5d F1 compaction while the owning `ready[]` array stays in caller order
 and is released on every return. `connect` resolves `data` privately and hands
-that reference to `handle_replace`. `accept` resolves `listen`, `remote` and
+that reference to `handle_replace_hooked`. `accept` resolves `listen`, `remote` and
 `data` privately and installs only `data`, with `handle_alloc` (a full table
 is EMFILE, as Linux answers it; it was ECONNABORTED). An unconnected UDP
 `sendto` and `recvmsg` resolve `data` per call (`viv_sock_resolve`) and move the
@@ -1927,6 +2212,11 @@ sleep that a caught note ended, with what was left, and through
 shell's s64 straight into `x0`, so 101 and 115 never reach the native
 `SYS_JIT_CREATE` and `SYS_PCI_IRQ_CREATE` arms for a Linux caller.
 
+`SYS_PCI_IRQ_CREATE`'s two permission refusals, no `CAP_HW_CREATE` and a function outside the
+caller's allowance, are `-EACCES`; they were `-T_E_PERM`, the flat -1 ERRORS forbids a handler.
+`sys_burrow_map_file_for_proc` translates the same value from the file-map cores for its native
+caller, and the Linux phenotype's arms keep EPERM.
+
 ## A `kill` note forces a final close already under way (2026-10-07)
 
 `SYS_POSTNOTE`'s kill cascade (`postnote_kill_cascade_locked`) terminates the
@@ -1945,9 +2235,14 @@ three numbers from `viv_tier2` (`tkill` and `tgkill` refuse an id <= 0 with
 `EINVAL` first, as Linux does). The walk's context gained two fields:
 
 - `target_tid` (> 0): the target is the Proc holding that thread, found with
-  `proc_holds_tid_locked` under `g_proc_table_lock`, the lock every thread
-  list walk holds (#811); a `tgkill` whose tgid is a different Proc names no
-  thread (`ESRCH`).
+  `proc_holds_tid`, which walks the candidate's threads under its thread lock
+  ([[lock-proc-threads]]); a `tgkill` whose tgid is a different Proc names no
+  thread (`ESRCH`). Tids and pids are one id space (thread-model C6), so a tid
+  never equals another Proc's pid, and a main thread's tid is its pid, so
+  `tgkill(pid, pid)` names the main thread, as Linux programs assume. Both spawn arms build the thread unlinked and admit it with
+  `proc_thread_admit` (the claim and the cap again, then the link, in one hold),
+  after lockless pre-checks that spare a doomed spawn its allocation; each reads
+  the new tid before `ready()`.
 - `err`: with `result` -1, why, as `SYS_POSTNOTE` answers it since S-3 (below):
   `ESRCH` for a mismatched tgid, `EACCES` for the gate, `notes_post`'s own
   `EINVAL` or `EAGAIN`. `viv_kill` turns `EACCES` back into Linux's `EPERM`.
@@ -1961,7 +2256,14 @@ them, as Linux's prototypes do: a guest may leave the high half of a register
 unspecified.
 `viv_kill_for_test` drives the real shell with an explicit caller and a NULL
 `ctx`; a self-directed `snare:*` death answers 1 there instead of ending the
-harness (`notes.kill_family_gate`).
+harness (`notes.kill_family_gate`). A tid goes to `proc_note_thread` with the caller
+as sender, which only a self-managing target's queue records
+(`notes.direct_fallback_records_its_sender`).
+
+`rt_sigaction`'s tail is `viv_sigaction_settled`: what a stored disposition means for
+what is already pending. One that ignores discards it (`notes_discard_name`); one that
+terminates rouses every peer with a pending word (`proc_note_direct_rouse`,
+[[sub-kernel-notes]]). `viv_sigaction_settled_for_test` drives it.
 
 ## SYS_POSTNOTE answers errnos; a self-posted fault snare ends the caller (2026-10-14, S-3)
 
@@ -2079,6 +2381,148 @@ aliases, `arch_icache_sync_range` invalidates the whole I-cache once per page,
 do; no current target takes that path (QEMU and the Pi are PIPT,
 `arch/arm64/hwfeat.h`). Both were weighed in the B-2e2 audit (round 1, F4, P3)
 and left as they are.
+## Argument width (2026-10-13, vote 8)
+
+Every argument reaches a handler as a whole register, and a handler that reads
+a narrower type refuses a value that does not fit instead of casting the high
+bits away (ERRORS.md principle 6; the forms are in [[sub-kernel-syscall-abi]]).
+The helpers sit at the top of `syscall.c`: `sys_hidx_arg` (a descriptor wider
+than an index becomes -1, so the lookup refuses it after any check that
+precedes the lookup), `sys_s32_arg` (pids, poll's timeout: exactly the
+sign-extension an `int` binding produces) and `sys_word32_arg` (torpor's
+expected value: either extension). An unsigned 32-bit word is compared against
+`0xffffffff` where the cast used to be, so every earlier refusal keeps its
+order. `tools/check-arg-width.py` runs in `build_ramfs` beside the invariant
+registry check, self-tests first, and fails on any cast to a narrower type in
+`syscall.c` of a raw word (a `u64` parameter, a register read from the
+exception frame such as `ctx->regs[0]`, or a `u64` local copied from one) that
+no full-width compare, mask with a 64-bit complement or helper precedes. The
+frame rule found `sys_rfork_handler`, which took the whole frame and cast its
+flags word down: it now refuses a flags word wider than 32 bits with -EINVAL,
+and `fork.rfork_arg_rejection` pins it against the RFPROC leg one bit away. A
+deliberate narrowing carries a `// width:`
+note on its line or the line above (exits' status byte, pci_claim's packed
+ordinal, a protection word `burrow_prot_word_check` or `sys_attach_9p_flags_ok`
+already refused). It reads the cast, not the value: a constant bound named in
+capitals passes unread, and a comparison whose result is ignored would pass,
+so the audit still reads each guard. Functions named `viv_*` are exempt: they
+translate Linux calls, whose narrowing is Linux's ([[sub-kernel-vivarium]]).
+`/bin/argwidth-probe`, spawned by `syscall.argwidth_probe`, makes each covered
+call twice from EL0, the second time with a bit set above the declared width,
+and requires the refusal from the wide call and anything else from the narrow
+one. A narrow call that could change a shared file (wstat) names a closed
+descriptor, so it passes the width check and stops at the lookup's -1: the
+probe runs inside the suite, and a chmod of a ramfs binary would outlive it.
+Not covered at runtime, because their refusals share the flat -1 (ER-3)
+or need hardware or a service: the hardware handles (irq_wait, mmio_map,
+dma_map, dma_segments, pci_info, burrow_from_hostmem), weft_map, mount,
+attach_9p and attach_9p_srv, srv_accept and srv_peer, the tty pair,
+walk_create and the create form of open. Those rest on the static check.
+
+**Width audit round 1 append (2026-10-14).** `sys_lookup_root_source` (chroot,
+pivot_root) and `sys_resolve_dir_wr` (unlink, both rename directories) cast a
+raw fd down unchecked; both now take `sys_hidx_arg`. The width checker had
+never read them: its function pattern stopped at a `*` in the return type. It
+now reads pointer-returning functions, ignores a `// width:` inside a string,
+and counts a compare as a guard only when its statement refuses (returns, or
+opens a block that returns). `spoor_create_install`'s rights cast carries a
+note naming its callers' full-width omode check, which the old rule had taken
+from a strip. The native arms now live in `syscall_native_switch`; the
+phenotype branch stays in `syscall_dispatch_body`. Probe pairs: unlink's
+parent fd and rename's two directory fds, through a path handle and a missing
+name. chroot and pivot_root are covered statically only (the probe shares its
+parent's namespace).
+
+**Width audit round 2 append (2026-10-14).** The checker keeps char literals
+whole when it strips comments (a `'"'` had paired with a string's quote and
+blanked the rest of its line), and a compare on a cast of the word (`(u32)x >=
+N`) no longer counts as a guard: it is a low-half compare. A guard that returns
+any value counts, `return 0;` included; the cast never sees the wide word,
+and the answer's errno is review's question. Self-test cases charq, castcmp,
+castmask and clamp.
+
+**Width audit round 3 append (2026-10-14).** The checker normalises spacing
+before it searches for a guard, so `(u32)  x >= N` is still a cast compare
+(self-test castnote), and the mask guard takes the same uncast rule.
+
+The guard search normalises every run of whitespace, newlines included, so a
+cast split from its word across a line is still a cast compare (self-test
+castnl).
+
+## A failed call publishes no descriptor (2026-10-14, vote 10)
+
+Twelve sites installed a descriptor and, on a later failure, closed it by
+number. A peer thread could close and reuse the number in between and have
+its own file closed. The sweep moved every one of them onto the reserved slot
+of [[sub-kernel-handle]] ([[dec-2026-10-14-descriptor-slot-reservation]]).
+The pattern is reserve, do the work that can fail, install last.
+
+- **The open and create cores take a finish policy** (`struct
+  sys_open_finish`: `cloexec`, `dir_required`, `keep`). `sys_open_finish`
+  checks O_DIRECTORY on the resolved Spoor's qid before anything is
+  installed. It sets close-on-exec in the install's own hold
+  (`handle_alloc_cloexec`), or hands the Spoor back instead of installing
+  it. `sys_open_kpath_how` and `sys_open_create_kpath_how` thread the policy
+  through `open_create_try_create` and `spoor_create_install`. The `_for_proc`
+  names keep their old behaviour with a NULL policy.
+- `sys_copy_open_path` is SYS_OPEN's user-path copy, shared with the
+  phenotype's openat and fchmodat.
+- `sys_wstat_spoor_consume` is the wstat core's second half: field words
+  already checked, the Spoor's reference consumed. fchmodat calls it on a
+  Spoor it never installed.
+- **pipe**: `sys_pipe_reserve` takes both numbers and creates the pipe,
+  `sys_pipe_install` fills both, and `sys_pipe_abandon` returns both. Native
+  SYS_PIPE is reserve plus install. A table with one free number now refuses
+  before anything is published, where it used to install the read end and
+  close it.
+
+- **connect**: `viv_sock_connect_dial` takes the socket's ctl Spoor once and
+  runs `viv_sock_connect_dial_on` on it. The dial is written to it, and
+  `handle_replace_hooked` swaps only while the number still names it
+  ([[sub-kernel-vivarium]]). `viv_socket_for_test` drives the real socket arm
+  through `viv_tier2`.
+- **The socket arms' row lookup** (`viv_sock_row`) refuses a number that is not
+  live before it reads the row, so a reserved number's row is EBADF.
+- **close's hook** (`viv_socktab_drop_closing`) drops the row inside the
+  handle-table hold that answers whether the number is reserved
+  (`handle_locked_unless_reserved`, [[sub-kernel-handle]]).
+
+`sys_open_kpath_for_proc` still answers -1 for a full table, and
+`spoor_create_install` still answers -ENOMEM; `sys_open_finish` takes each
+core's answer as `full_rc`. The phenotype sites are in [[sub-kernel-vivarium]].
+
+## The socket verb arms prove their ctl (2026-10-19, 17:09Z)
+
+`viv_sock_pin_ctl` is the one place the three arms that write netd a ctl verb
+reach the fd: it pins with `sys_lookup_rw_handle` and keeps the pin only if
+`viv_socktab_ctl_is` says it is the row's own ctl, before any side effect (the
+identity, its lifecycle and the refusal errnos are in [[sub-kernel-vivarium]]).
+None of the three writes by number any more; `spoor_write_common` keeps its
+native callers.
+
+- **connect.** `viv_sock_connect_dial` pins through it -- RIGHT_WRITE for a
+  fresh dial, no right for a CONNECTING finish, which writes nothing -- and
+  `viv_sock_connect_dial_on`'s swap is `handle_replace_hooked` with connect's
+  commit (`viv_socktab_connected_locked`) as the hook, so the swap and the
+  CONNECTED transition are one step ([[sub-kernel-handle]]). The commit carries
+  the ctl Spoor the swap took out, so it also lands on a row a peer re-made
+  with that identity. A refused swap whose same-epoch row is CONNECTED returns
+  0: a peer finished the same connect.
+- **the datagram sendto.** `viv_sock_dgram_sendto` copies and parses the
+  destination and hands it to `viv_sock_dgram_send`, which pins, writes the
+  re-dial to the pin, and holds the pin through the data open and the send: a
+  fid on connection N keeps netd from handing N to another socket while data is
+  opened by path. A caught signal during the re-dial stays EINTR; any other
+  short write is ECONNREFUSED.
+- **listen.** `viv_sock_listen` pins after its decide and writes the announce to
+  the pin.
+
+Test drivers beside the others: `viv_listen_for_test` (the real arm through
+`viv_tier2`), `viv_sock_dgram_send_for_test` (past the parse, with a kernel
+address and an empty payload, so no user memory is read), and the KERNEL_TESTS
+hook `viv_sock_pin_hook_for_test`, which runs a test's stand-in peer thread
+between an arm's row read and its pin.
+
 
 ## Lazy reservations share one core, and it merges (2026-10-19, B-3e vote 2)
 
@@ -2106,3 +2550,30 @@ the identity check the weft clunk already made (G-2 audit F1). Without it a
 sibling thread could swap its own lazy mapping in at the VA and have it
 removed, and with the merge the orphaned slots became an extinction
 ([[sub-kernel-burrow]], OPEN-BUGS 20:36Z).
+
+## Shared anonymous memory through the mmap row (2026-11-14, votes 117 + 119)
+
+`lazy_reserve_core(p, length, align, prot, ceiling, shared)` gained the mint's
+ceiling and a shared bit. A shared reservation never extends a neighbour (an
+extension serves the range from another Burrow, which would make private
+memory shared or shared memory private), and neither does one under a ceiling
+below RW; otherwise it mints `burrow_create_anon_shared(length, p->as,
+exempt)` -- the payer set BEFORE `burrow_map`, so `vma_payer_mark_fresh` flags
+the creator's mapping ([[sub-kernel-vma]]) -- or the private lazy Burrow, then
+sets the ceiling. The two existing callers pass `(VMA_PROT_RW, false)` and are
+unchanged. `sys_mmap_anon_core(p, length, prot, ceiling, shared)` is the
+phenotype's anonymous body over it (`prot` above the ceiling `-T_E_ACCES`, a
+zero length `-T_E_INVAL`, a length past `BURROW_RESERVE_MAX` `-T_E_NOMEM`), and
+`sys_mmap_fixed_anon_core(p, addr, length, prot, ceiling, shared)` is the
+`MAP_FIXED` overlay's, which `sys_mmap_fixed_anon_for_proc` (the native door's
+arm 3) wraps at `(VMA_PROT_RW, false)`. `sys_get_mapping_spoor` reports the
+descriptor's write right beside its read right, for `viv_mmap`'s `/dev/zero`
+rules, which answer a length past the window (`ENOMEM`) before any of them
+([[sub-kernel-vivarium]] has the order and the mapping of each case).
+
+The madvise row's release split in two: `advise_release_core(p, vaddr, length,
+shared_ok)` is the shape-checking body, `sys_burrow_decommit_core` its
+`shared_ok = false` form (`MADV_FREE`; the native 84 still flattens it to -1)
+and `sys_burrow_dontneed_core` its `shared_ok = true` form (`MADV_DONTNEED`),
+which over a shared mapping only uninstalls ([[sub-kernel-burrow]]). No
+syscall number, native word or Linux row was added.

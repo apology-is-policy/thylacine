@@ -1,11 +1,14 @@
 ---
 id: sub-corvus
 type: sub
-title: "corvus — the key agent: one session, one keypair in mlock'd RAM, and a design whose justification was deleted underneath it"
+title: "corvus — the key agent and connection-owned authentication records"
 parent: moc-userspace
 code:
   - usr/corvus/src/main.rs
   - usr/corvus/src/provincia.rs
+  - usr/corvus/src/sessions.rs
+  - usr/corvus/src/lib.rs
+  - tools/test-corvus-sessions.py
   - usr/corvus/Cargo.toml
 audit: hard
 guarded-by: [inv-i22, inv-i23]
@@ -13,20 +16,36 @@ validated-by: [spec-corvus, prose, gate-smp]
 locks: []
 hazards: []
 abis: []
-design: ["docs/CORVUS-DESIGN.md", "docs/IDENTITY-DESIGN.md"]
+design: ["docs/CORVUS-DESIGN.md", "docs/IDENTITY-DESIGN.md", "docs/USER-AUTHORITY-DESIGN.md"]
 created: 2026-08-04
-updated: 2026-09-18
+updated: 2026-11-10
 ---
+
+## Administrative authority specification
+
+`docs/USER-AUTHORITY-DESIGN.md` is approved for implementation,
+tracked by [[arc-user-authority]]. It does not describe implemented Admin scopes,
+mandates or transaction verbs. Existing code remains the as-built contract.
+The operator approved the detailed contract after reviewing `44d158c3`.
+Runtime implementation and exact numeric ABI reservations are still pending.
+
 ## Graphical Lex curiata
 
 Corvus uses the kernel's current episode to select its serial or graphical
-transport. The graphical transport sends bounded semantic identity/capability/term
+transport: QUERY's `code` states the medium, and the seat's phase plays no part
+([[dec-2026-11-02-seat-episode-medium]]). When the kernel says no episode is open,
+one ended between the `sak` note and the query: Corvus reports it, prompts nowhere
+and sends no END, since an END could close a newer episode. The graphical transport sends bounded semantic identity/capability/term
 frames to [[sub-lictor]], waits for their actual visibility acknowledgement, then
 reads key bytes only from the generation-bound kernel queue. Mask counts are
 separate from authorization content. Key verification, wrong-key counters,
 eligibility, requester-incarnation revalidation and request expiry remain Corvus
 policy. A graphical grant is held until physical restoration; Corvus ends the
 episode and waits for that commit before releasing the deferred success reply.
+It sends END only while QUERY still names its own graphical episode, and reads a
+commit as normal at the generation it holds: a failure's return to normal moves
+the generation, and the reply is then an internal error
+([[dec-2026-11-02-seat-failure-retires-generation]]).
 The terminal tool receives status and capabilities, never the authorization key.
 
 ## Purpose
@@ -67,7 +86,17 @@ imperium level includes DAC_OVERRIDE, CHOWN, KILL and POST_SERVICE; the tool
 can restrict it, never expand it. The pending peer is revalidated before
 conferral, and the propagating grant is redeemed through the kernel. Key
 state, eligibility and rate limits remain corvus-owned. See [[sub-imperium]]
-and `docs/IMPERIUM-DESIGN.md §11` for the integrated contract.
+and `docs/IMPERIUM-DESIGN.md §11` for the integrated contract. The request's
+60-s window runs from the request to the SAK; a SAK past it answers TIMEOUT
+without a prompt, and the key prompt then has its own 60 s from the SAK, so a
+requester cannot time a verdict into the person's typing. Every trusted panel
+closes only on Enter or Esc, or its bound, and swallows every other byte
+(`console_wait_dismiss`), so the rest of a key typed into a panel never reaches
+the surface the episode returns to ([[dec-2026-11-05-panels-enter-or-esc]]). A
+verdict waits on both media, and waits even when its frame was not confirmed
+visible; on serial it says `press Enter` under the outcome (`compose_verdict_panel`;
+`im3-lex-curiata` arm 1 types a letter at it). Until vote 70's audit a serial verdict
+did not wait at all.
 
 
 Graphical service ownership was approved on 2026-09-18; see
@@ -76,8 +105,8 @@ Graphical service ownership was approved on 2026-09-18; see
 `docs/GRAPHICAL-SAK-OWNERSHIP.md` and `docs/GRAPHICAL-SAK-PORTABILITY.md`.
 The service is a TCB member. Corvus must not accept secrets before exclusive
 presentation/input acknowledgement, or bypass existing request/grant validation.
-Pi 400/Pi 500 require independent hardware qualification. This is approved design,
-not implemented behavior; serial remains the enforced path. Halcyon and Beacon
+Pi 400/Pi 500 require independent hardware qualification. Graphical episodes are implemented and runtime-tested; serial is an explicit
+recovery setting. Halcyon and Beacon
 must never collect the Imperium key through an ordinary surface.
 
 **Reached as a 9P server.** corvus posts `/srv/corvus` and serves a
@@ -297,12 +326,14 @@ a fresh phrase shown only to them.
 
 ## Data structures
 
-**`Session`** — a single global slot: an active flag, the user name and
-its length, the token, the unwrapped keypair, and the identifier of the
-connection that ran the successful AUTH. Installed whole, cleared whole;
-there is no in-place setter for the user or the keypair, which is how the
-"a session's identity never changes" property is made unexpressible rather
-than checked. The keypair is volatile-wiped on clear.
+**`Sessions` / `Session`** — eight records, bounded by the existing connection
+limit. Each immutable record contains the owning Proc stripes, connection id,
+principal id, user, token and unwrapped keypair. AUTH refuses a second record
+for the same owner or connection and checks token uniqueness. Every token
+lookup compares all token bytes in every slot. Only the owning connection's
+close or owner-authenticated SESSION_CLOSE clears it; clear volatile-wipes
+user, token and keypair. Borrowed tokens select a record but cannot retire it.
+Server exit clears the whole table even after a loop error.
 
 **`Conn`** — the per-connection arena: the handle, a monotonic
 process-unique identifier assigned at accept, the peer snapshot, the 9P
@@ -334,26 +365,35 @@ corvus is single-threaded. One `poll` over the listener and every live
 connection, then a service pass; no locks, no shared mutable state across
 threads, and none of the wait/wake reasoning the kernel notes carry.
 
-The interesting consequence is that "single-threaded" does not mean
-"single-client". Up to eight connections are live at once, they interleave
-at request granularity, and the *global* session is the shared state
-between them. Two mechanisms make that safe, and only one of them is
-written down:
+**A full table waits.** The listener stays in the poll set at index 0 and is
+asked about (`POLLIN`) only while `conns.len() < MAX_CONNS`. At eight
+connections it is asked nothing: a connect that waits on the kernel's accept
+backlog is then not an event, the poll parks (for good, or until a pending
+imperium request's expiry), and the waiting client is bounded by its own
+handshake deadline. The listener's
+hang-up is reported whether asked or not, so the teardown arm is unchanged.
+A connection that closes ends the poll through its own entry; the next pass
+has room, asks again, and accepts what waited. This rests on two kernel
+properties the suite holds: a listener reports `POLLIN` only when asked
+(`svc_listener_poll`), and a wake that finds nothing asked about sleeps again
+rather than returning (`poll.devsrv_listener_unasked_parks`,
+[[sub-kernel-poll]]). On the device, `/bin/srvfull-probe` in joey's ladder
+fills the table, leaves one connect waiting, reads corvus's CPU time across
+the wait (a quarter of the window is the bar; a loop that never sleeps takes
+all of it, whether it returns to EL0 or turns inside the kernel, since a
+running thread is charged at every tick), then frees a slot and requires the
+waiting connect to be served ([[sub-stratum-boot]]).
 
-- **The AUTH gate.** A second AUTH while a session is bound is refused
-  with PermissionDenied. This is what actually prevents one client
-  overwriting another's session — and its consequence is that corvus
-  serves one *user* at a time, not one connection at a time.
-- **The ownership tag.** The session records which connection created it,
-  and only that connection's close — or an explicit, token-authenticated
-  SESSION_CLOSE — clears it. A non-owning bearer-token connection
-  disconnecting must not wipe a live login session, because the storage
-  coordinator presents the login token over its own transient connection
-  to pull a home DEK, and mid-session legate elevation re-presents the
-  same token. The identifier is monotonic and **skips zero on the 64-bit
-  wrap**, because zero is the "no owner" sentinel: a recycled id that
-  aliased it would let an unrelated connection's close pass the ownership
-  gate and wipe a session it never created.
+Up to eight connections interleave at request granularity. D7 removes the
+single global AUTH slot: independent owners, including the same principal,
+may authenticate concurrently. WRAP/UNWRAP and token-bearing clearance calls
+select the exact token's record. CLEARANCE_ACTIVATE_SELF checks whether the
+kernel-stamped principal has a live authenticated record. No selected-session
+global or cross-dispatch borrow is used. The actual module's three host tests
+and four deliberate mutants cover owner retirement, collision, reuse and wipe;
+real login overlap supplies the userspace integration witness.
+
+The following AUTH-gate history describes the implementation before D7.
 
 ### The AUTH gate is a narrowing, not a design — and it cost a capability
 
@@ -502,22 +542,24 @@ boot-fatal and it is spawned once — but the time-windowed, persisted limit
 covering authentication as well is a separate design item that has not
 landed.
 
-**Multi-session** is the standing lift. The session table is one slot; the
-design's model already permits a set of session records keyed by owner,
-and the connection-ownership tag is the piece that was added in
-anticipation. What remains is making the session per-connection rather
-than global, and the AUTH gate's refusal is what stands in for it today.
+**Multi-session** is implemented by D7 as described above. The historical
+single-slot caveats below explain its origin; they no longer describe AUTH.
 
 **No `Tflush`.** The 9P server has no flush handler, because the
 kernel-internal client is single-flight — it blocks for each reply before
 issuing the next request, so no request is ever outstanding to cancel. A
 pipelined client would need one; this is the transport-layer twin of the
-same not-yet-multiplexed posture the single session slot describes above.
+separate transport constraint; multiple AUTH records do not implement Tflush.
 
 **Rate limiting does not cover authentication.** Repeated wrong-passphrase
 AUTH attempts are bounded only by the cost of Argon2id itself.
 
 ## Caveats
+
+- **The session table is the crate's library half (2026-11-04).** `sessions.rs` and the
+  three bounds it holds moved behind `src/lib.rs`, so `tools/test-rust.sh` runs its tests,
+  which no gate had compiled. The server stays the binary, and its dependencies sit
+  behind `backend`. The guest's text is the same size with functions in a different order.
 
 - **The justification for the single global session names a kernel cap
   that no longer exists** (task #148, **still open, re-measured
@@ -538,11 +580,13 @@ AUTH attempts are bounded only by the cost of Argon2id itself.
   Two of the nineteen are in `main.rs` itself: the session-table comment and
   the file header, both using it to justify the same decision.
 
-  **"The live bound is a global 64" was wrong — there is no bound.**
-  `srvconn_create` is a plain `kmalloc` of a linked-list node with no cap of
-  any kind: no per-Proc limit, no global limit, no fixed table. corvus's own
-  `MAX_CONNS = 8` is the only ceiling anywhere on this path, and it is
-  corvus's. Where the 64 came from is unrecoverable; the nearest 64 in the
+  **"The live bound is a global 64" was wrong.** No 64 bounds this path.
+  `srvconn_create_in` reserves a connection's credits against three budgets
+  before it allocates — `SRV_CREDITS_GLOBAL` 256, `SRV_CREDITS_SESSIONS` 192,
+  `SRV_CREDITS_DOMAIN` 96; a default-class connection costs 1, a bulk one 4
+  ([[sub-kernel-srvconn]]) — and corvus's own `MAX_CONNS = 8` is corvus's.
+  (When this caveat was first written the create was a plain `kmalloc` with no
+  cap of any kind.) Where the 64 came from is unrecoverable; the nearest 64 in the
   header is `SRVCONN_PATH_MAX`, a *path length*. The shape is worth more
   than the number: **a stale constant does not stay in the note that quotes
   it — it gets reused as a premise next door**, where it names no constant
@@ -576,22 +620,6 @@ AUTH attempts are bounded only by the cost of Argon2id itself.
   **false at the unknown-verb arm**, which stages and continues. That is the
   one a real client reaches. A new fail-stop condition written on the
   strength of that comment would silently keep the connection open.
-
-- **A full connection table plus a waiting connection is a spin, and the
-  comment calls it a deferral** (task #149, **still open; both ends
-  verified in the kernel 2026-08-16**). When the table is full corvus
-  declines to accept and continues. The listener's readiness probe sets
-  POLLIN whenever the accept backlog is non-empty — level-triggered, under
-  the registry lock — so the infinite-timeout poll returns immediately every
-  iteration, no work is done, and the loop burns a processor until a slot
-  frees. Same root as the caveat above: while the per-process cap existed
-  this branch was unreachable, so writing it as benign cost nothing.
-
-  The two constants make the window as wide as it can be rather than as
-  narrow: corvus serves **8** connections and the kernel's accept backlog
-  holds **16**, so the spin is reachable across a range twice corvus's own
-  capacity. The comment's "the backlog will drain as conns close" is true
-  and describes the outcome, not the cost of arriving at it.
 
 - **The file header describes a daemon four arcs younger than this one**
   (task #150, **still open, re-read 2026-08-16**). It states that storage is

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-11-02
+updated: 2026-11-30
 ---
 ## Purpose
 
@@ -68,7 +68,8 @@ int           stalk_cross_mounts(p, probe, struct Spoor **out, bool *crossed_phe
 // union helpers (UM), exposed for the fd/rename create-dest and remove-parent:
 struct Spoor *stalk_union_member_holding(p, point, const char *leaf, int *errp);
 struct Spoor *stalk_union_create_member (p, point, int *errp);
-bool          stalk_union_has_child(p, dir, const char *name, u32 namelen);
+int           stalk_union_has_child(p, dir, const char *name, u32 namelen);  // 1 / 0 / -T_E_INTR
+bool          stalk_call_ended(void);   // a caught note or a death ended this call
 ```
 
 - `start` is **BORROWED** — stalk never refs or clunks it. Since #844 every
@@ -269,9 +270,29 @@ per member in declared order, and returns the **first hit**:
   (a dead 9P session, a transient clone OOM — UM-8 F8), is not a directory,
   denies X-search, or simply lacks the component is **skipped**, not an error —
   unlike a lone directory, where an X denial is `EACCES`. Only exhausting all
-  members is a miss (`ENOENT`); `*errp` is set only on a clone OOM. This is the
-  correction for the bug where an earlier member's fault hid a name a later
-  member held.
+  members is a miss (`ENOENT`), unless a member could not say: a failed cross or
+  X-stat, or a walk whose reason is not `ENOENT`. Then "absent" is not known, and
+  `*errp` carries the first such reason when no member holds the name
+  (`union_walk_failure`); it is also set on a clone OOM. The skip is the correction
+  for the bug where an earlier member's fault hid a name a later member held, and
+  the reason keeps a lookup that could not answer from creating the file in an
+  `MCREATE` member (`stalk.union_walk_failure`,
+  `stalk.create_refuses_on_a_failed_walk`).
+- **A caught note or a death ends the search** (audit round 10 of M15, F1). A
+  member failure while the call's note mark is set (`t->note_call_unwound`,
+  set by every caught-note unwind and kept until an op's own reply stands) or
+  while a death is pending is no skip: `stalk_call_ended()` is asked at the top
+  of each member and where the loop ends, and the search returns `EINTR` (ARCH
+  8.8.3: a call that sees a caught note returns EINTR and sleeps no more). A
+  later member would be walked with the note claimed, and an op whose reply
+  beats its Tflush clears the mark and succeeds, so a hit there would be a file
+  the path does not name. A server's own `EINTR` leaves no mark: that member
+  refused, and is skipped. The same holds in `stalk_union_member_holding`, at
+  the union create's target cross (`EINTR`, not `EIO`), in the union open's
+  member snapshot (the open fails rather than list short for its life), and in
+  `stalk_union_has_child` (`-T_E_INTR`). Pinned by
+  `stalk.union_note_ends_the_search`: a noted arm and a control one variable
+  away (the same refusal as a server's own) at each site, and a death arm.
 - **First-hit wins**, in declared order, mirroring the readdir dedup —
   `stalk_union_has_child` is the name-presence probe that merge uses (no perm
   check, no symlink follow, because dedup is about presence, not access).
@@ -632,6 +653,15 @@ returning each walked component's full attributes. Then:
   root. A full BIND walk's leaf is exempt (the quarry/descent machinery
   owns it). A prefix re-walk that no longer matches (racing
   unlink/rename) fails `T_E_NOENT`, as a sequential racer would.
+- **A failed run**: NULL with a reason other than a miss or a caught note's `EINTR`,
+  on a run of more than one name, is taken one component at a time, whose X-checks come first. A server may
+  answer a failure past its first name with an Rlerror for the whole op, as Stratum
+  does for a mid-run EIO, and only the base was checked, so the reason would otherwise
+  tell a caller with no search on `secret` that `secret/x` exists
+  (`stalk.fused_failure_keeps_the_x_gate`). A miss with a run of one is reported as it
+  stands. A caught note's `EINTR` names no component, and a step would walk again with
+  the note claimed, so the resolution fails with it at once (M15 round 6 F4;
+  `dev9p.m23_stalk_eintr_names_no_component`).
 - **Partial, no split**: the miss at component k is real; report NOENT
   only after `sts[k-1]` passes the X-check (the invariant's last
   obligation).
@@ -684,7 +714,10 @@ path has no quarry-cross) discards the cached open (`spoor_clunk` waits for
 nothing: a loose open sends nothing, and a strict open's kept fid clunks
 asynchronously) and falls back to the normal walk, whose split/cross machinery
 owns the crossing. A NULL return reveals nothing — the observable outcome
-is the normal path's.
+is the normal path's — unless the Dev recorded why with `dev_walk_failed`:
+the resolver clears `walk_errno` before the call, and a NULL with it set fails
+the open with that errno (dev9p's holder leg, interrupted by a caught note or
+ended by a death, with the file's run still held; M15 round 5, R5b-F3).
 
 ### The final hop
 
@@ -705,6 +738,13 @@ A failed final `Dev.open` reads the 9P open errno before unwinding its
 unpublished quarry. `stalk_err` returns its positive magnitude to SYS_OPEN;
 unknown/non-9P errors remain EIO. Resource admission errors no longer collapse
 into transport failure. [[sub-kernel-ninep-dev9p]] owns the per-open record.
+
+**Only the final open may unwind for a caught note.** A walk that a note unwound has no
+answer about the name, and a connect or an accept would fail for it. `stalk_core` wraps
+`stalk_resolve`: it saves the thread's `note_interruptible` and clears it for the
+resolution, the final `dev->open` alone runs with the saved value, and the wrapper
+restores it on the way out. The walk rides the note out, as a Linux path lookup does, and
+the open's wait then takes it. Test: `stalk.open_is_the_only_interruptible_step`.
 
 ## Data structures
 
@@ -796,21 +836,41 @@ The X-search is open-time-only: perms are snapshotted at resolve time;
 ## Error paths
 
 `stalk_err` writes exactly one cause per NULL return: `T_E_NOENT` (walk
-miss — dev9p NULL, devramfs `nqid != 1`, partial-run miss, split re-walk
-race), `T_E_ACCES` (any X-search or final R/W `perm_check` denial),
+miss — a NULL with no reason, a server's `ENOENT`, devramfs `nqid != 1`, partial-run
+miss, split re-walk race), a failed walk's own reason through `dev_walk`, by value
+(ERRORS.md ER-2: only a miss reads `ENOENT`), `T_E_ACCES` (any X-search or final R/W `perm_check` denial),
 `T_E_INVAL` (unknown amode, NULL start/path, over-long component, trail /
 logical-depth overflow, Dev without walk/open, a NUL-bearing symlink target),
 `T_E_LOOP` (D-1: the symlink follow budget of 40 exhausted, or `O_NOFOLLOW`
 meeting a final symlink under `STALK_OPEN`), a propagated stat errno
 via `err_code` (magnitude of `[-4095,-2]`; `-1` and out-of-range collapse
-to `T_E_IO` — never errno 1), or `T_E_IO` (OOM, cross failure, transport).
+to `T_E_IO` — never errno 1), or `T_E_IO` (OOM, a cross failure with no recorded
+reason, transport).
 `stalk_stat` additionally returns `-1` with `*errp` on a NULL `out`.
-The walk-NULL arm deliberately reports NOENT for the rare deep failures
-(session-dead, OOM) too: the kernel's own `perm_check` is the ACCES
-authority, so a walk NULL is never a masked permission denial (ER-2 — a
-walk-vtable errno out-param — is the in-flight refinement; see Seams). A failure
-past the first name of a batched walk reaches this arm only from the per-component
-loop, after the sentinel, so the gate before that name has run.
+The kernel's own `perm_check` is the ACCES authority for what the resolver gates; a
+server's own `EACCES` crosses by value like any other reason, and so does a cross
+failure's (FT-2, 2026-11-30): `clone_walk_zero(src, int *why)` walks through `dev_walk`,
+and when the Dev refuses with a recorded reason (a full fid table's `T_E_NFILE`, ARCH
+21.12) sets `*why` to it; a malformed reply or no reason leaves `T_E_IO`, and success
+sets 0. `stalk_cross_src`, `stalk_cross_from` and the public
+`stalk_cross_mounts(p, probe, out, crossed_pheno, int *why)` thread it. Every resolve
+site starts a local at `T_E_IO` and fails the walk with it, quarry clones and union
+members included (`union_walk_failure` takes the member's reason); readdir paths pass
+NULL. Until this a crossing or a zero-component walk answered `EIO` for every refusal,
+so a full table read as a device fault. Test: `stalk.cross_mount_reason` (the tip
+crossing, the final quarry and a "." quarry each answer `ENFILE`; a refusal with no
+reason answers `EIO`; with the clone allowed the walk reaches its target).
+`stalk_union_has_child` calls the vtable raw on purpose: the readdir merge's presence
+probe reports nothing. A member
+that cannot answer that probe reads as not holding the name, so the later entry is still
+listed: a name may show twice in a listing, and is never lost to a member that could not
+say. A probe a caught note or a death ended answers `-T_E_INTR` instead, and its caller
+fails the call: the merged readdir returns what it has gathered, else `EINTR`, and
+create's existence check returns `EINTR` ([[sub-kernel-syscall-dispatch]]). No create or
+unlink follows from it; both ask `stalk_union_member_holding`.
+A failure past the first name of a batched walk reaches the walk-NULL arm only from the
+per-component loop, after dev9p's sentinel or the arm's own fallback, so the gate before
+that name has run.
 
 ## Performance
 

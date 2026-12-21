@@ -123,11 +123,13 @@ Enforcement: the two-axis gate at each debug read/write site (the
 OR `CAP_HOSTOWNER`/`CAP_DEBUG`, NULL->deny); every `/proc` authority refusal --
 this gate, kproc, either seal, the I-26 kill gate, the owner-or-hostowner reads and
 the none wall -- answers `EACCES`, as `/ctl/kernel-base` and `/ctl/kstack` do, ERRORS.md's binding rule for a permission denial
-(2026-10-06; it answered a bare -1 before, which pouch and Go read as `EPERM`), while
+(2026-10-06; it answered a bare -1 before, which Go read as `EPERM` and pouch as `EIO`), while
 a target that is gone, not ALIVE, not stopped, or held by another ctl stays the
-generic -1; the stopped-only guard on mem/reg access; HW
+generic -1, and a `mem` copy that found the target space's lock busy on all eight
+tries (3.2) answers `EBUSY` (operator vote 134); the stopped-only guard on mem/reg access; HW
 breakpoints (never software `BRK`) preserving I-12/I-36; the cross-Proc VA->PA
-walk confined to the target `pgtable_root` under the target `vma_lock`; the
+walk confined to the target `pgtable_root` under the target space's lock (only
+tried inside the table-lock hold, 3.2); the
 handle-lifetime-tied stop ownership. Validation: `specs/debug_stop.tla` (the
 stop/continue/step SM) + prose in this doc + ARCH §28 + the focused 8a audits +
 the SMP gate.
@@ -430,7 +432,24 @@ principal — not for a spawn that changes no identity, which publishes nothing 
 with, and not for a `CAP_HOSTOWNER` reader, whose admission never consulted the
 identity at all. So the ordering is no longer derived. `proc_seal` is the **only**
 writer of both bits and stamps them under `g_proc_table_lock`; every `/proc` reader
-that tests them runs under that same lock (`proc_for_each`) and renders there too. A
+that tests them runs under that same lock (`proc_for_each`) and renders there too --
+except `ns` and `maps`, which render after the lock drops (a namespace shed, or a
+fork's clone of the space, can hold the lock the render needs for a long walk) and then
+ask their admission again under the lock, refusing what they rendered if a seal landed
+meanwhile (`maps` holds its space by a lifetime pin taken under the lock). `mem`
+copies inside the hold that admitted it, but that hold never *waits* for the target
+space's lock, which a sharing sibling's fork can hold across a whole clone: when the
+lock is busy, `mem` pins the space, drops the hold without copying, waits for the
+space's lock outside with interrupts on, and then runs the resolve, the gates and the
+copy again from the start -- a resume, a death or a seal in the gap is judged afresh --
+up to eight tries (operator vote 132, 2026-11-15), and then it answers `EBUSY`
+(operator vote 134, 2026-11-16), never the generic -1, so a debugger can tell a busy
+lock from a target that resumed or died. Any holder can cause that answer, not only a
+sibling: a `maps` reader, which anyone may run against an unsealed target, renders
+under the same lock, and the lock is not fair, so readers that keep it busy can use
+up the eight tries (audit round 40 F5). The target was found stopped on every try,
+and a retry may succeed. Linux and 9front sleep on the lock instead and never give
+this answer. A
 read therefore happens entirely before a seal or entirely after it, whichever axis
 admitted the reader — including against a Proc that seals *itself* and then loads a
 secret. `SPAWN_PERM_SEAL`'s two bits land in one critical section, so no reader ever
@@ -540,8 +559,10 @@ under `g_proc_table_lock`*, which is also the lock `proc_exec_replace` swaps `->
 under and the lock every debug gate already holds. So it is exact at the instant of
 the access, and a fork racing alongside cannot defeat it: a child published after
 the check is bounded by the parent the check already weighed (I-2). The fast path
-is `addrspace_ref_count == 1` — no sharing, no walk — which is the overwhelmingly
-common case, so a per-operation join costs nothing in the ordinary one.
+is a sole owner, `addrspace_owner_count <= 1`, asked after the space's record of the
+holders that have left it (below; the share family's part, 3.4) -- no other owner, no
+walk -- which is the overwhelmingly common case, so a
+per-operation join costs nothing in the ordinary one.
 
 **`shared` is "references, minus the zombies the traversal saw".** It asks whether
 another Proc could still *use* the image, and a ZOMBIE cannot: an attach refuses a
@@ -605,7 +626,10 @@ what the parent held. Three things leaked that way: a code region, which is
 aliases); an MMIO, DMA or PCI BAR window, which is the I-34 allowance's (B-2b audit
 r3 F3: L-3 keeps a shared space's device mapped for the surviving sharer, so a
 capless same-principal peer covered the child and wrote the device through its
-`mem`); and a seal, since seals do not cross fork while the secret the seal kept is
+`mem` -- as the audit reasoned it; since 2026-11-10 `mem` refuses a device window
+outright, and before that the write ended the kernel on the emulated machine
+rather than reaching the device, so the cover rule is now the second guard on
+that path and the only one on a DMA window, which is RAM); and a seal, since seals do not cross fork while the secret the seal kept is
 still in the shared bytes. So the `AddrSpace` keeps `caps_ever`, the OR of the caps
 of every holder that has left it, and `guards_ever`, the OR of those holders'
 `NODUMP`, `NOTRACE` and `DEBUG_TAINTED` bits, and the join ORs both in, sole mapper
@@ -670,6 +694,230 @@ the image, even after the aliases or the windows are gone.
   peer whose caps cover the driver's covers its orphan, exactly as it covers the
   live driver.
 
+### 3.4 The join across address spaces: shared anonymous memory (operator votes 120 and 122, 2026-11-14)
+
+> **An image whose space maps shared anonymous memory also includes every image of
+> its share family: the address spaces that a chain of forks has joined through
+> shared anonymous memory. The family keeps one record of the guards of every Proc
+> that has held a member image, and the join reads that record.** Cover must cover
+> every Proc in the family. `NOTRACE` or `NODUMP` on any of them refuses control or
+> extraction. No Proc elevates while its space belongs to a family and maps shared
+> anonymous memory.
+
+**The defect (audit round 35 F1).** Section 3.3's join is computed over the Procs
+sharing ONE `AddrSpace`. Shared anonymous memory (`MAP_SHARED|MAP_ANONYMOUS`, vote
+117) is the first writable memory a fork shares between TWO spaces: the child's
+space maps the parent's `BURROW_TYPE_ANON_SHARED` Burrow itself, with no copy. So a
+parent holding elevation-only caps forks a child, the I-2 carve strips the child,
+and a same-owner debugger that covers only the child writes the parent's bytes
+through `/proc/<child>/mem`. The same shape defeats the seals: `NODUMP` on the
+parent does not refuse reading the child's `mem`. It also defeats the elevation
+refusal: the parent can elevate in place while it still shares the memory, which
+is the state the refusal exists to prevent. Linux never meets this, because Linux
+elevates by a setuid exec and exec drops every shared mapping. Thylacine elevates
+in place, so the mapping survives.
+
+**Why a family, not a record per Burrow (operator vote 122; audit round 36 F1).**
+The first build of vote 120 kept the record on each shared Burrow, and the join
+found those Burrows by walking the target's mappings under `g_proc_table_lock` with
+interrupts off. Round 36 showed that the walk had no practical bound. One shared
+mapping and a fork armed it, and the space could then hold `PROC_VMA_MAX` (65,536)
+mappings at no page cost. After that, every reader of its `maps` paid two full walks
+and each of its forks paid three, all under the global lock. `format_maps` bounds its
+own hold by its output buffer for exactly this reason. The operator chose a record
+per family instead. It is read in constant time and adds no limit, at the price of
+precision described below. The other option, a cap on the shared regions one space
+may map, would have kept the per-Burrow record exact but added a new `ENOMEM` to
+`mmap`.
+
+**The record.** A `ShareFamily` holds `caps` and `guards` (the `NODUMP`, `NOTRACE`
+and `DEBUG_TAINTED` bits). Both are atomics, and nothing clears them. The record
+also holds a reference count, one reference per member space. Each `AddrSpace`
+carries two fields for it:
+
+- `family` points at the space's family. It is NULL until the space's first share.
+- `shared_maps` counts the space's shared anonymous mappings. `vma_insert_in` and
+  `vma_remove_in` keep it, under `as->lock`, and they are the only two places a
+  mapping is linked or unlinked. The join reads it without that lock.
+
+**Joining a family.** Only a fork maps a shared anonymous Burrow into a second space
+(`addrspace_clone`; `burrow_share_into` refuses the type), so only a fork joins one:
+
+- **At the clone.** `addrspace_clone` gives the child's unpublished space the
+  parent's family, or a new one when the parent has none.
+- **At the publication.** `proc_image_share_fork_locked` runs in the `rfork_internal`
+  publication hold, beside the taint inheritance. When the parent's space has no
+  family, it links the parent's space to the child's. That write is made under
+  `g_proc_table_lock` alone, once, and never undone, so every reader holding that
+  lock sees a stable pointer. Two readers do not hold it, and both are sound on
+  either value. A concurrent clone that reads NULL gives its child a new family,
+  which its own publication moves onto the parent's (the rival arm below). An unmap
+  fold that reads NULL folds nothing, and loses nothing: the child's family holds
+  nothing until the publication's ORs, and what those add is the parent's own.
+  Taking the parent's `as->lock` here would make the publication wait, with the
+  global lock held, on a clone of the parent, which holds that lock across its
+  whole copy (audit round 37 P2-1).
+- **A rival fork.** A peer thread's fork may give the parent a family between this
+  fork's clone and its publication. If it does, the publication moves the child's
+  space onto the parent's family, and the spare record is freed after the hold.
+
+A space gets a family only at its own birth, as a fork's child, or at its first
+sharing fork, as the parent. So two families never meet and never need merging.
+Exec's fresh space starts in none.
+
+**Writing the record.** Both writers run under `g_proc_table_lock`:
+
+- **The publication.** It ORs into the family the parent's whole join, the parent's
+  own word and the child's word.
+- **The stamp.** `proc_image_stamp_locked` ORs a seal or the taint into every Proc on
+  the stamped Proc's space, and now into that space's family as well.
+
+**Reading the record.** The join reads `shared_maps`, the family record and the
+space's own record of departed holders without taking any address space's lock. A
+space with a family and at least one shared anonymous mapping ORs the family record
+into the join's caps and flags and is `shared`. The count is read first, with
+acquire. The unmap fold writes the family's taint into the space's record and only
+then lowers the count, with a release store. So a join that sees the count lowered
+also sees the fold. The fold itself must see every stamp that covers bytes the
+space read before it unmapped them. A debugger writes a target only while holding
+it stopped, a stop needs the debug owner, and the attach stamps the target's family
+before it takes the slot, so the stamp happens before any write it covers. A full
+fence ahead of the fold orders the CPU's earlier user loads, a load of such a write
+among them, before the fold's family and taint reads (audit round 38 F4). The
+range's uninstall, a broadcast TLBI and DSB, gives the same order, but it sits in
+the caller. No VMA operation takes the count through zero while the bytes
+stay mapped:
+
+- a split inserts its pieces while the original still counts;
+- a merge removes a piece while the survivor still counts;
+- a `MAP_FIXED` replace that unmaps the last shared piece and maps a fresh region in
+  its place is an unmap followed by a map, and the join may observe the state
+  between them.
+
+An earlier draft took `as->lock` for this read (round 36's close). That made every
+join, taint read and elevation check under the global lock wait on any holder of a
+family space's lock, including a clone, which holds it across its whole copy (audit
+round 37 P2-1). The lock-free read also removes the `g_cap_grants.lock -> as->lock`
+edge that the clearance redeem's join took.
+
+**What the family costs in precision.** The family is coarser than the bytes, in two
+ways. The operator accepted both, and both refuse more than strictly needed, never
+less:
+
+- A seal, taint or cap of any family member binds every member image that maps
+  shared anonymous memory, even one that never mapped the region that member shares.
+- In a member space, every shared anonymous mapping counts as shared, including one
+  made after the fork that no other space maps.
+
+**Why one snapshot at the fork is enough.** Caps grow only by elevation, and
+elevation is refused for every Proc whose space belongs to a family and maps shared
+anonymous memory. So once the publication has run, no sharer's caps grow. Before it,
+the publication reads the parent's join under the lock that the elevation paths
+hold. An elevation that raced ahead of the publication is therefore in the snapshot,
+and one that comes after is refused. A Proc that joins a member space later, such as
+an `RFMEM` peer or a later fork's child, carries caps bounded by a Proc already
+weighed (I-2). A seal or taint taken after the fork arrives through the stamp.
+
+A member space that has unmapped all its shared anonymous memory may elevate, and
+that is sound. Its image no longer holds bytes that another member can reach: only a
+fork maps a shared Burrow into a space, and the clone goes from parent to child. If
+the space later maps new shared memory and forks again, that publication ORs its
+raised caps into the family.
+
+One fork needs care: a fork that is still in flight when the elevation lands (audit
+round 37 P1-1). Its clone copied the parent's image while the parent still mapped
+the shared memory, so the child maps it. If a peer thread then unmaps it and
+elevates, a carve that read the parent's caps only at that moment would hand the
+raised caps to a child whose image another member may already have debugged. The
+carve therefore bounds the child twice: by the parent's caps read before the clone,
+and by its caps now (`proc_fork_carve`). The result is the caps the parent held both
+when the image was taken and at the carve. Without the race, the two reads are
+equal. With it, the fork is linearized at its clone, which is the moment that fixed
+the child's image.
+
+**`shared` means "in a family, while mapping shared memory".** The record cannot tell
+when another member unmapped its share or died, so the refusal is conservative. A Proc
+that needs to elevate unmaps its shared memory first, which is what Linux's setuid
+exec does implicitly. The record itself is never lifted, because bytes that a
+departed sharer wrote, or kept secrets in, are still there.
+
+**The taint follows the image across spaces, and outlives the mapping.** A debug
+stamp through one member goes on the family record, not on the word of any Proc in
+the other spaces: nothing can find those Procs cheaply. So every reader of the taint
+asks the IMAGE through `proc_image_tainted_locked`. It checks the Proc's word, its
+space's departed-holder record and, while the space maps shared anonymous memory, the
+family's record. Those readers are the elevation refusal, the interaction bind's
+sealed-and-untainted gate (`pts_interaction_locked`) and the fork's taint
+inheritance. Because the taint is monotone in every direction (3.3), three points
+also write it down where the record would otherwise lose it:
+
+- An unmap of shared anonymous memory (`vma_remove_in`) ORs the family's taint into
+  the space's `guards_ever` before it lowers `shared_maps` with a release store. A
+  reader, which loads the count with acquire first, therefore sees either the
+  mapping or the fold, never neither.
+- The exec swap puts the image's taint on the Proc's word before the space goes.
+- A fork inherits the parent's image taint, not only its word.
+
+A taint stamped through the family after this space unmapped all its shared memory
+does not reach it: that debug control happened after this image stopped holding the
+bytes.
+
+**A self-attach taints the image (operator vote 123; audit round 36 F4).** A fork
+child whose caps were stripped can attach to its own `ctl`, through the reflexive
+arm of the owner axis. The attach stamps the child's image, and with it the family
+record. The sharing parent can then never elevate while it maps the shared memory.
+Because the unmap fold and the exec carry write the taint down, it cannot elevate
+after those either. The operator kept this behaviour. The attach claims the debug
+slot, and the `ctl` descriptor that holds the claim can be handed to anyone, so the
+claim marks every image the slot reaches. It only ever restricts, and a parent that
+shares writable memory with a child already trusts that child with those bytes. The
+same already happens within one space: a vfork child's attach taints its parent.
+
+**Cost.** Constant per join and per taint read: a few atomic loads, with no lock and
+no wait. The stamp and the publication touch the family record and the parent's
+family pointer, and take no address space's lock. The clone may allocate one small
+record. An ordinary space has no family and pays a NULL test.
+
+**Witnesses.** These tests cover the join across spaces, and each has a control one
+variable away (the same fork over a private map):
+
+- `devproc.share_join_cover`, `devproc.share_join_elevation`,
+  `devproc.share_join_seals`, `devproc.share_join_taint` and
+  `devproc.share_join_fork_and_exec`;
+- `pts.bind_weighs_shared_taint`.
+
+Five more cover the family itself:
+
+- `devproc.share_family_rival_fork` covers the rival fork's re-link. It also checks
+  that the re-linked child's caps land in the family the parent reads.
+- `devproc.share_family_counts_every_piece` covers the count across an `mprotect`
+  split.
+- `devproc.share_family_lifetime` covers the record's reference count.
+- `devproc.share_family_second_fork_adopts` covers a clone of a space that already
+  has a family. The clone takes the family's reference, and the publication hands
+  nothing back.
+- `devproc.share_family_fork_in_flight` covers the carve's two bounds against an
+  unmap and an elevation landing between the clone and the carve.
+
+The fork's inheritance and the exec swap run on a kernel-thread child's own thread.
+Only a fork from EL0 clones a space, so three things in `rfork_internal` are checked
+by review alone: the publication's call site, the spare put after the hold, and the
+read of the parent's caps before the clone. The witnesses run the publication, and
+call the carve, as it does.
+
+**What this does NOT close.**
+
+- **Weft `SHARED_IN` regions** (`burrow_share_into`) are writable in two spaces
+  too, netd's and its client's, and they stay out of the join (operator vote 125,
+  settled). Such a region is a protocol buffer that the server validates (I-37). It
+  carries only that client's traffic and confers no authority of netd's. Joining
+  netd's caps into the client's image would put every weft client out of its owner's
+  debugger's reach and gain nothing. The residue is that a `NODUMP` netd's ring bytes
+  can be read through the client's `mem`, and those bytes are the client's own
+  traffic.
+- A COW child's *private* copies are untouched: whether a copy of a secret is
+  itself secret is still decision A.
+
 ## 4. 8a-1 — the software-checkpoint tier
 
 The first landing: a working cross-Proc inspector — stop a target at a checkpoint,
@@ -687,7 +935,7 @@ files today: `status`, `cmdline`, `ctl`, `ns`. The debug surface adds flat files
 | File | Mode | Semantics |
 |---|---|---|
 | `ctl` (extend) | `0600` | debug verbs (§4.3), per-verb I-39 gate, ADDED to the existing kill/killgrp parser |
-| `mem` | `0600` | RW the target's user memory via its `pgtable_root`; **stopped-only** for both R and W (I-39); a non-resident VA (unfaulted lazy-anon / REVENANT FILE) reads as "not resident" |
+| `mem` | `0600` | RW the target's user memory via its `pgtable_root`; **stopped-only** for both R and W (I-39); a non-resident VA (unfaulted lazy-anon / REVENANT FILE) reads as "not resident", and so does a device window (an MMIO, PCI BAR or host-memory leaf: its address is not RAM, the kernel has no pointer to copy through, and a byte copy is not a device access; Linux's remote access refuses a `VM_IO` mapping too, unless its driver supplies an `access` method) |
 | `regs` | `0600` | RW the saved EL0 GPR frame (`x0..x30`, `SP_EL0`, `ELR_EL1`, `SPSR_EL1`); writes stopped-only |
 | `fpregs` | `0600` | RW the saved FP/SIMD frame; stopped-only writes |
 | `wait` | `0400` | read blocks until the target stops at a trap/checkpoint (the debugger's stop-notification channel) |
@@ -824,8 +1072,8 @@ Every `uaccess_*` and every `pgtable_root` reader today operates on the CURRENT
 - **Memory.** A non-growing VA->PA walk cloned from `mmu_install_user_pte`
   (descend L0..L3 via `pa_to_kva` per level, bail on any `!PTE_VALID`, read the
   leaf, `pa_to_kva(leaf_pa)` for direct-map access) against the *target's*
-  `pgtable_root`, taken under the target's `vma_lock` for a coherent VMA/PTE
-  snapshot. An empty L3 (an unfaulted `BURROW_TYPE_ANON_LAZY` or REVENANT
+  `pgtable_root`, taken under the target space's lock (`as->lock`, only tried
+  inside the table-lock hold, 3.2) for a coherent VMA/PTE snapshot. An empty L3 (an unfaulted `BURROW_TYPE_ANON_LAZY` or REVENANT
   `BURROW_TYPE_FILE` page) reads as "not resident" — the debug reader does NOT
   drive `userland_demand_page` on the target (that path assumes `current` is the
   faulting Proc and would fault-in on the debugger's behalf; v1.0 reports
@@ -1451,7 +1699,10 @@ the fallback is main, never the head.** `p->threads` is head-inserted, so the he
 is the *newest* thread, not the oldest, and its tid is not the pid (tids come from
 one kernel-wide counter). A thread that has exited stays at the head, EXITING,
 until a live peer reaps it (`proc_reap_exited_threads`) -- in a stopped target,
-for the whole stop, and `devproc_all_threads_parked` skips it. Taking the head
+for the whole stop, and `devproc_all_threads_parked` skips it. (Since
+thread-model C1, 2026-10-22, the resume path of its last switch-out frees it,
+so it stays at the head only while it finishes on its CPU; the rule below
+covers that window.) Taking the head
 made a manual stop of a Go target whose newest M had exited read `regs` /
 `fpregs` / `kregs` as -1, and made `step` arm the dying thread: the step never
 fired and the resume let the target run free. So `devproc_focus_thread` now
@@ -1461,7 +1712,7 @@ the caught-note pick uses; Linux's `/proc/<pid>/` is likewise the thread-group
 leader) -- and NULL when every thread is exiting, which every caller refuses.
 Neither arm returns an EXITING thread, because `apply_regs` and `step` have no
 EXITING gate of their own. The per-thread `/proc/<pid>/thread/<tid>/` layer, which
-lets the debugger choose, remains v1.x. Regressions: the focus-selection leg of
+lets the debugger choose, is §5h. Regressions: the focus-selection leg of
 `devproc.debug_stop_start_resume` (every arm) and the F-4 leg of `devproc.debug_regs` (read, write and an exited
 focus through the real regs path).
 
@@ -2270,6 +2521,21 @@ that:
 This restores DeathWinsOverStop (§6) and `pty_stop.tla`'s DeathWinsOverJobStop
 in a region neither model reaches.
 
+**An exec's claim reads the same way, for a while.** Once a thread's exec has
+claimed the Proc (ARCH 7.3.3), every other thread is doomed and dies at its next
+die check, and the execer waits for them. `proc_stop_requested` answers false
+while the claim holds, so the doomed die instead of parking, and the execer's
+wait does not park either. Parked, it would hold the exec until the stop
+cleared, and the stopped-only surface would find a target whose one live thread
+is parked and whose others are EXITING. Unlike a death, the claim ends: the swap
+clears it, and the flags a stop set, before or during the exec, still stand. So
+the new image parks at its first EL0 return, and `stop` and `waitstop` keep
+waiting, and report the new image stopped. The delivers do not refuse an
+exec-held Proc, and a parent's wait reports a latched stop as it does any other
+stop. The mem/reg gate refuses the Proc while the claim holds, as it refuses a
+dying one. Linux refuses to begin a group stop while `group_exec_task` is set,
+and its exec waits killable, not stoppable.
+
 **What does not change.** The latch's arming, and its wake for every thread
 outside a stop park; every other sleep,
 including a stopped thread's outer syscall wait once its stop clears; the stop,
@@ -2361,3 +2627,143 @@ STOPPED column), and the spec
 with its cfgs. Nothing in userspace
 changes but the witnesses (`/debug-probe`, `/jc-probe` and their child
 `/debug-child`).
+
+## 5h. Per-thread files — `/proc/<pid>/thread/<tid>/` (thread-model C7)
+
+Operator-voted 2026-10-21 (thread-model decision 6: "yes, with the debugger's
+focus kept for breakpoints"). Designed 2026-10-28.
+
+**The gap.** The Proc-level debug files report one thread: the focus, the thread
+whose breakpoint, step or watchpoint stopped the Proc, else main (§5c.7). A
+debugger of a multi-thread target -- a Go program's Ms, a pthreads program --
+wants every thread's registers at a stop: Delve lists the threads and reads each
+one's frame to place every goroutine. Through the Proc-level files it can read
+only the focus or main, so a goroutine parked on any other M has no frame to
+show. The focus stays as it is, because it is what makes a breakpoint report
+coherent (§5c.7); the per-thread layer sits beside it and names a thread
+explicitly.
+
+**The layout.**
+
+| Path | Kind | Contents |
+|---|---|---|
+| `/proc/<pid>/thread/` | directory (`0555`) | one directory per live thread of the Proc, named by its decimal tid |
+| `/proc/<pid>/thread/<tid>/` | directory (`0555`) | `regs`, `fpregs`, `kregs`, `kstack` |
+| `.../<tid>/regs`, `fpregs` | `0600` | the named thread's saved EL0 frame and FP/SIMD state, in the Proc-level formats (§4.1) |
+| `.../<tid>/kregs` | `0400` | the named thread's kernel-side frame and `tpidr_el0` (§4.1) |
+| `.../<tid>/kstack` | `0400` | the named thread's symbolized kernel stack (§5b) |
+
+Each file has the format, the mode and the gates of the Proc-level file of the
+same name; only the thread differs. `regs` and `fpregs` read and write, and both
+directions need the Proc fully stopped; `kregs` reads under the same stop; all
+three pass the I-39 gate, and their reads the dump seal (§3.2). `kstack` reads a
+settled thread with no stop (§5b) and prints `#0  <running>` for one on a CPU.
+The kernel half of `kregs` and the raw addresses of `kstack` go only to the
+`CAP_DEBUG`/`CAP_HOSTOWNER` tier (I-16), as at the Proc level. A thread that is
+exiting, or no longer the Proc's, has no files: the walk to it fails, and an
+open file whose thread has gone reads as not found, the result a reaped Proc's
+files give.
+
+Three things stay per Proc. `mem` is one address space shared by every thread.
+`ctl` and `wait` run and watch the Proc as a whole: a stop parks every thread,
+and `start` resumes every thread (the all-stop model; Delve's own on Linux).
+`status` and `sched` already describe the Proc, and `sched` lists every thread's
+scheduler row.
+
+**Stepping one thread: `step <tid>` on the Proc's `ctl`.** `step` with no operand
+steps the focus, else main, as before; `step <tid>` steps the named thread, under
+the same conditions (the writer holds the debug slot, the Proc is fully stopped)
+and with the same result: the thread runs one instruction, its EC 0x32 re-stops
+the Proc through `proc_debug_fault_stop`, and the stepped thread becomes the
+focus, so the Proc-level files then report it. As with the operand-less step,
+the resume is the Proc's: every parked thread runs until that re-stop, and only
+the named thread is single-stepped. Its step-over of a breakpoint at its PC is
+its own (the breakpoint is loaded disabled for that thread alone), so no other
+thread passes the breakpoint unseen. A tid that names no live thread of the
+Proc refuses the write. The thread-model review (THREAD-MODEL-REVIEW-FABLE
+6.4) listed a per-thread `ctl`; this design has none. The debug slot is owned by
+the open Proc-level `ctl` file (§7.2: `debug_owner` is that Spoor, released when it
+closes), and every run-control verb checks that its writer is that file. A
+per-thread `ctl` is a different open file and could not show that it belongs to
+the slot's owner. Giving it a slot of its own would admit a second debugger;
+tying it to the first would need a second ownership mechanism beside the one
+§7.2 audited. Linux names the thread the same way: `PTRACE_SINGLESTEP` takes a
+tid, on the tracer's single attachment to the process. There the other threads
+stay stopped while one steps; here the step resumes the Proc, as GDB's default
+stepping does.
+
+**Qids.** The Proc-level encoding is unchanged, `(pid << 32) | kind`, with one new
+kind for the `thread` directory. A per-thread object's path is
+`(tid << 32) | PQS_TID_FLAG | kind`, where the kind is the tid directory's or one
+of the four files', and its `qid.vers` is the pid -- Plan 9's devproc keeps the
+pid in the version the same way (`PID(q) = q.vers`). The flag keeps the two path
+spaces apart: Procs and threads draw from one id space and a main thread's tid
+is its pid (ARCHITECTURE 7.3.4), so without it `/proc/5/regs` (the focus) and
+`/proc/5/thread/5/regs` (thread 5) would share a path. The pid cannot share the
+path with the tid: both run to 31 bits and the kind needs room of its own.
+
+Every use resolves afresh: the pid to its Proc under `g_proc_table_lock`, then the
+tid in that Proc's thread list under its `threads_lock` (ARCHITECTURE 7.3.1; every
+lookup of a thread by tid walks the list under that lock). Nothing holds a
+thread pointer between operations, so a thread that exits between the walk and
+the read, or a Proc reaped while a file stays open, leaves a name that resolves
+to nothing. An exec gives the execer the pid as its tid and retires its old tid
+(7.3.4); a file opened through the old tid then resolves to nothing, and the
+thread is found again under the pid.
+
+**Who sees the threads.** Listing `/proc/<pid>/thread/` and walking to a tid are
+both gated: the caller must be the target's owner or hold `CAP_HOSTOWNER` (OQ-4,
+the gate on `sched`, which already discloses every tid), or be debug-authorized
+for it (I-39, so a `CAP_DEBUG` debugger reaches the files it is entitled to
+read). The walk is gated as well as the listing, because the set of tids is the
+information the gate protects, and a walk that answered for any tid would
+disclose it one probe at a time. Walking to `thread` itself is ungated, as every
+Proc-level name is. The files keep their own gates; passing the walk gate grants
+nothing beyond the names.
+
+**Listing `/proc`.** The per-thread layer is a directory tree an operator browses,
+so devproc gains `readdir` for its four directory kinds (seam-932's devproc half;
+`ls /proc` failed with `EOPNOTSUPP` until now). The root lists the pids, the pid
+directory its files and `thread`, the thread directory the live tids, and a tid
+directory its four files. A caller running as none sees only its own pid at the
+root, the `/ctl/procs` rule (`devproc_none_walled`); the thread directory lists
+under the gate above. Each entry's cookie is the resume point, as the readdir
+contract requires (strictly increasing, never 0): the id plus one for pids and
+tids, the entry's position plus one in a fixed directory. The id listings are
+generated in increasing id order from the cookie on each call, with no snapshot
+held between calls: a call takes the next run of ids above the cookie in one
+pass under the lock, so a Proc or thread created during a listing appears if
+its id lies beyond the cookie, and one that ends is not listed again. Ids are
+never reused, apart from the exec's pid move, which keeps the pid in use, so an
+id once listed is never listed again under a different object.
+
+**Invariants.** No new §28 invariant. I-39 holds: the per-thread files expose
+exactly what the Proc-level files expose about the focus, for a thread the
+caller names, behind the same gates and stop rules, and `step <tid>` is the
+existing step with a chosen target. The walk gate is OQ-4's, extended by I-39.
+`debug_stop.tla` and `debug_step.tla` do not model which thread a file reports,
+so neither changes.
+
+**Tests.** Kernel tests: the thread directory of a multi-thread Proc lists each
+live tid once, in increasing order, across buffers too small for the whole
+listing; a reader neither owning the Proc nor holding `CAP_HOSTOWNER` or debug
+authority can neither list it nor walk to a tid, while its owner and a
+`CAP_DEBUG` holder can; with the Proc stopped, each thread's `regs` reads that
+thread's frame, including when the newest thread has exited (the thread-model
+review's C7 gate), and a write lands in the named thread's frame only; `step
+<tid>` arms the named thread and no other and refuses a tid that is not the
+Proc's; once a thread has gone, its open `regs` and `kstack` refuse a read and
+its open directory a listing, with the bare -1 a program sees as `I/O error`
+(the manual's wording); a thread's object refuses a control
+verb, even one forged from the qids the walk does make; the root, pid and tid
+directories list completely and resume from their cookies. Each is run red
+first. The kernel fixture parks no thread a resume can wake, so the step's fire
+and the focus it sets are witnessed elsewhere: by `specs/debug_step.tla`, and in
+the guest by the debug-probe `threads` leg, which steps one thread of a
+multi-thread target whose newest thread has exited and reads the Proc-level
+`regs` as that thread.
+
+**Scope.** `kernel/devproc.c` (the walk, the qid encoding, the per-thread
+readers and the step operand, `readdir`, the stat modes) and the manual's
+processes section. The Ambush port reads the Proc-level files today; teaching it
+the per-thread layer is the debugger's change, and follows this one.

@@ -7,8 +7,8 @@
 // directly (which the irqfwd tests already cover at the kernel layer).
 //
 // Setup:
-//   1. devramfs_lookup("bin/irq-probe", ...) — pre-built userspace ELF
-//      from the cpio. Graceful skip if not built (fresh checkout).
+//   1. test_probe_stage("bin/irq-probe", ...) — the pre-built userspace ELF
+//      from the cpio, copied into test scratch.
 //   2. gic_set_pending_spi(intid) — manually pend selected SPI
 //      at GICD_ISPENDR<n>.bit. The IRQ is now pending but not yet
 //      enabled (no driver has gic_enable_irq'd it), so the GIC keeps
@@ -81,9 +81,8 @@
 //     mutated under r->lock; sleep returns when cond is true. Pins
 //     scheduler.tla I-9 NoMissedWakeup at runtime.
 //
-// If /irq-probe wasn't built (fresh checkout where `tools/build.sh
-// userspace` hasn't run yet), the test prints a skip notice and
-// returns PASS. Production / CI always builds the full ramfs.
+// A missing /irq-probe FAILS the test when the image carries userspace
+// (bin/joey); a userspace-less image makes it a counted skip.
 
 #include "test.h"
 
@@ -98,17 +97,8 @@
 #include "../../arch/arm64/gic.h"
 #include "../../arch/arm64/uart.h"
 
-void test_irq_probe_rfork_with_caps(void);
-
 // The kernel selects a synthetic SPI and passes it as argv[1]. The userspace
 // probe has no platform/vector constant that can drift from MSI reservations.
-
-// 8-aligned static buffer for the loaded ELF blob (R5-G F61 alignment
-// requirement on the Ehdr cast in exec_setup). Sized to match the P4-K
-// convention (16 KiB) after every userspace binary dropped under 16 KiB
-// with -z max-page-size=4096 applied to both Rust and C toolchains.
-#define IRQ_PROBE_BLOB_MAX 16384
-static _Alignas(16) u8 g_irq_probe_blob[IRQ_PROBE_BLOB_MAX];
 
 struct irq_probe_exec_args {
     const void *blob;
@@ -161,20 +151,13 @@ static void irq_probe_exec_thunk(void *arg) {
 void test_irq_probe_rfork_with_caps(void) {
     u32 intid = test_irq_choose_spi();
     TEST_ASSERT(intid != 0xffffffffu, "topology needs a synthetic test SPI");
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = devramfs_lookup("bin/irq-probe", &cpio_blob, &size);
-    if (rc != 0) {
-        uart_puts("    [skip] /bin/irq-probe not in ramfs (build with: tools/build.sh all)\n");
-        return;
-    }
-
-    TEST_ASSERT(size <= IRQ_PROBE_BLOB_MAX,
-                "irq-probe binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_irq_probe_blob[i] = src[i];
+    int rc = test_probe_stage("bin/irq-probe", &staged, &size);
+    if (rc != 0) return;
+    struct irq_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /irq-probe size=");
     uart_putdec((u64)size);
@@ -191,13 +174,13 @@ void test_irq_probe_rfork_with_caps(void) {
     bool pended = gic_set_pending_spi(intid);
     TEST_ASSERT(pended, "gic_set_pending_spi failed for selected SPI");
 
-    struct irq_probe_exec_args args = {
-        .blob = g_irq_probe_blob, .size = size, .intid = intid
+    *args = (struct irq_probe_exec_args){
+        .blob = staged, .size = size, .intid = intid
     };
 
     // Grant the child CAP_HW_CREATE (kproc has CAP_ALL = CAP_HW_CREATE
     // at v1.0; AND-with-parent yields CAP_HW_CREATE on the child).
-    int pid = rfork_with_caps(RFPROC, irq_probe_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, irq_probe_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /irq-probe");
 

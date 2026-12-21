@@ -84,18 +84,17 @@ nearest pending wake; on any wake it resumes the normal periodic tick.
 ### 3.1 The one-shot deadline
 
 The wake an idle CPU must still honor is a deadlined sleeper
-(`tsleep`/`torpor`): a thread on the global `g_timerwait` list whose
+(`tsleep`/`torpor`): a thread on this CPU's timer base whose
 `sleep_deadline` (a `CNTVCT` counter value) will pass. The idle CPU arms:
 
 ```
-target_cnt = min( earliest g_timerwait deadline (if any),
+target_cnt = min( earliest deadline on this CPU's base (if any),
                   now + TICKLESS_IDLE_BACKSTOP )
 arm one-shot at target_cnt   (CNTV_TVAL = target_cnt - now, clamped)
 ```
 
-- `earliest g_timerwait deadline`: a new `timerwait_earliest_deadline()` helper,
-  an O(n) min-scan over the global list under `g_timerwait.lock` (n is the count
-  of deadlined sleepers -- small). Returns 0 if none.
+- `earliest deadline`: `timerwait_earliest_deadline()`, one load of the base's
+  `earliest`, the head's deadline, kept under the base's lock. Returns 0 if none.
 - `TICKLESS_IDLE_BACKSTOP`: a long bounded cap (proposed **100 ms**; tunable) so
   an idle CPU wakes at most ~10x/s even with no pending deadline. This is the
   defense-in-depth answer to the documented dropped-IPI hazard (smp.c:145: a
@@ -156,15 +155,13 @@ another CPU). The whole restore runs under the same `spin_lock_irqsave(NULL)`
 region as the arm + WFI, so it completes before the pending IRQ is taken at the
 unmask -- a placed thread never runs un-ticked.
 
-### 3.4 Per-CPU, global deadline list
+### 3.4 Per-CPU: each CPU covers its own timer base
 
-Each CPU independently goes tickless when *its* idle thread is selected. The
-`g_timerwait` list is global, so multiple idle CPUs may each arm a one-shot to
-the same earliest deadline (redundant coverage). At the deadline they all wake,
-one wins `g_timerwait.lock` + `timerwait_tick` wakes the sleeper, the others find
-nothing expired and re-arm. This is SAFE and simple; the redundant wakes are
-bounded by ncpus and occur only at actual deadlines (rare vs the retired
-1 kHz x ncpus). A v1.x refinement could designate a single deadline-owner CPU.
+Each CPU independently goes tickless when *its* idle thread is selected, and
+covers its own timer base only (ARCHITECTURE.md 8.8). A sleeper links on the CPU
+it runs on, which then goes on to idle with that deadline in its base, so no
+other CPU owes it a wake. The exception is a secondary with no armed tick, which
+links on cpu0's base and kicks cpu0, whose next park reads the new head.
 
 ---
 
@@ -186,7 +183,7 @@ spin_lock_irqsave(NULL)
 sched_set_idle_in_wfi(true)        // register: peers will now IPI us on work
 sched()                            // observe: nothing runnable -> idle selected
 // --- tickless arm (new) ---
-D = timerwait_earliest_deadline()              // under g_timerwait.lock
+D = timerwait_earliest_deadline()              // one load, no lock
 arm one-shot at tickless_target_cnt(now, D, BACKSTOP)   // min(D, now+BACKSTOP)
 // --------------------------
 wfi
@@ -213,9 +210,10 @@ CPU which, on its own idle-enter, arms to the new nearest -- and if that adder i
 a running CPU it is still periodically ticking and `timerwait_tick` catches it
 within a tick. No deadline is lost.
 
-**Lock order:** the arm takes `g_timerwait.lock` (a near-outer lock; `wakeup()`
-already takes it as its OUTER lock) only to read the earliest deadline, then
-releases it before WFI -- no new cycle (`g_timerwait.lock` -> nothing).
+**Lock order:** the arm reads the base's `earliest` with no lock, so it adds no
+edge at all. A stale read costs one early wake or, for a link from another CPU,
+the wait until that link's kick lands: `gic_send_ipi` orders the store before the
+IPI. The test phase gates the kick off, and the backstop then bounds it.
 
 **Timekeeping is unaffected.** `CLOCK_MONOTONIC`/`REALTIME` read `CNTVCT_EL0`
 (the always-running counter), NOT the tick (`timer_now_ns`, timer.c:185). The
@@ -544,3 +542,37 @@ re-measure.
 **THE ROOT CAUSE (the reason there is no further guest fix).** The boot "regression" is **HVF deep-park vCPU resume latency, NOT a guest bug.** Wake-source telemetry (`sched_wc_stats.tickless_{ipi,oneshot}_wakes`, in the `boot-wc:` banner) measured **99.85% of tickless parks woken by an IPI** (not the backstop) -- the wake path is push-complete. But resuming a DEEP-parked vCPU via SGI costs **~0.85 ms under HVF vs ~7 us hot** -- an emulation artifact (HVF GICv2-MMIO vmexits + the host vCPU-thread resume; #299/#890), not a scheduler defect. On bare metal an SGI to a WFI'd core is hardware-fast (~ns), so the tickless+kick design gives fast boot + ~0% idle THERE = the ideal. The 4 ms re-poll keeps the dev-loop vCPUs warm -> ~0.09 ms IPI resumes -> **HVF boot ~7 s (= tickful gold) vs ~17-35 s at 100 ms**, at ~5% HVF idle (vs 0.3%). The kick earns its place as the fast (~1 ms) parallel-surplus catch (cpubench starvation -34..-60% across parallel modes); the SEQUENTIAL boot is dominated by the per-wake latency the re-poll mitigates. v1.x: an adaptive (warm-while-active / deep-when-idle) or accel-gated backstop reclaims 0.3% HVF idle without the dev-boot cost. **Bare-metal confirmation owed at Lazarus/RPi.**
 
 **Validation:** spec gate GREEN; in-kernel suite 972/972 (incl. `scheduler.cpu_surplus_for_kick`); HVF boot-ms A/B (tickless+kick @ 4 ms = 7.2-8.6 s vs the tickful `--no-tickless` gold 7.1 s; the 100 ms deep-park was 16-35 s); focused Opus-4.8-max audit + concurrent self-audit CLEAN **0 P0 / 0 P1 / 0 P2 / 2 P3** (both pre-existing test-fragility; `memory/audit_ti4_closed_list.md`); SMP gate. NO new §28 invariant (composes I-8 + I-9). The `cpubench` (13-mode) + the `THYLACINE_NO_TICKLESS` build flag (the tickful gold-standard lever) are the durable compass.
+
+### 9.9 The newidle pull (2026-11-20)
+
+TI-4's two mechanisms -- push placement onto an idle CPU and the busy side's
+kick -- left one path with no steal at all. A CPU whose real thread BLOCKS
+reaches its idle through `pick_next`: the pinned in-tree idle sits in
+`BAND_IDLE`, so `pick_next` returns it and `sched()` never calls
+`balance_pull`. When the idle's last switch-out was inside `sched_idle_park`
+(one of the park's own `sched()` calls dispatched that thread, for example a
+sleeper the post-WFI `timerwait_tick()` woke locally), it resumes there, past
+that `sched()`, and parks with `starved` set over a peer's queue. (A thread the
+IPI's IRQ-return preemption dispatched instead leaves the idle outside the
+park, and the next park's top `sched()` steals.) Only its one-shot,
+a busy peer's tick kick or a placement onto it ended that park. Measured on
+HVF (q-ps5, work/nov03-mm1/ps5): 4 of 43 slow wakes were a thread placed on an
+idle CPU that sat stalled by the host for 5.5-6.2 ms while another CPU went idle
+7-820 us after the wake and parked over it until its backstop.
+
+The fix is the third mechanism Linux has, newidle balance (`pick_next_task_fair`
+pulls before it picks idle). Plan 9's single run queue never needed it. In the
+park's #363 loop, once the CPU's own tree is empty and a peer has queued work, one more
+`sched()` runs with the idle current, finds nothing local and steals. An
+unchanged per-CPU switch count (`nctxt`) means nothing was taken (pinned work,
+a contended peer lock), and the CPU parks as before; the kick still covers the
+contended case. It is gated on `g_sched_notify_enabled` with the other two, so
+a test-phase park behaves as before. The pull sits ahead of the tickless arm,
+so a `THYLACINE_NO_TICKLESS` build pulls too: the tickful gold baseline now
+includes it, and the recorded gold numbers (9.8 and the TI-4 validation's
+7.1 s) predate it, so a tickless-vs-gold comparison re-measures the gold first. Spec: `sched_rebalance.tla`'s `Pull` (an optional, unfair action:
+it only clears a busy peer's surplus and makes an unparked idle CPU run, so
+`NoLostWake` and `Park` are untouched, and the kick stays the guaranteed
+rebalance), and a steal by an idle CPU inside `sched_alpha.tla`'s Steal
+envelope; `sched_tickless.tla`'s Park is unchanged. Witness:
+`scheduler.idle_park_steals_before_parking`.

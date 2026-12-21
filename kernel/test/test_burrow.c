@@ -45,37 +45,14 @@
 #include "test.h"
 
 #include <thylacine/dev.h>          // REVENANT R-1: devnone as the backing Dev for a test Spoor
+#include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/proc.h>
 #include <thylacine/spoor.h>        // REVENANT R-1: spoor_alloc/clunk + spoor_total_freed
 #include <thylacine/types.h>
 #include <thylacine/burrow.h>
 #include <thylacine/vma.h>         // AS-R9: VMA_PROT_RW for the unmap-refusal witness
-
-// REVENANT R-1: the buddy free-page counter (mm/phys.h) — witness for the
-// resident-page-free assertion; forward-declared to avoid a relative mm include.
-u64 phys_free_pages(void);
-
-void test_vmo_create_close_round_trip(void);
-void test_vmo_refcount_lifecycle(void);
-void test_vmo_map_unmap_lifecycle(void);
-void test_vmo_handles_x_mappings_matrix(void);
-void test_vmo_via_handle_table(void);
-void test_vmo_handle_table_orphan_cleanup(void);
-void test_vmo_size_overflow_rejected(void);
-void test_vmo_dup_oom_rollback(void);
-// REVENANT R-1: BURROW_TYPE_FILE lifecycle.
-void test_vmo_file_create_close_round_trip(void);
-void test_vmo_file_create_failure_retains_spoor(void);
-void test_vmo_file_map_unmap_lifecycle(void);
-void test_vmo_file_resident_pages_freed(void);
-void test_burrow_backing_pages_matches_alloc(void);
-// AS-R9: settled drops + the JIT remaining-reference premise.
-void test_burrow_settled_drop_retains_nonfinal_charge(void);
-void test_burrow_settled_drop_exact_payer(void);
-void test_burrow_settled_mapping_drop_defers_free(void);
-void test_burrow_unmap_failure_leaves_mapping_attached(void);
-void test_burrow_unmap_interior_start_refused(void);
+#include "../../mm/phys.h"
 
 // Convenience: test "did we free a BURROW this turn" by snapshot diff.
 static u64 created_diff_snap;
@@ -398,8 +375,8 @@ void test_vmo_dup_oom_rollback(void) {
     // (burrow_ref → count + 1); the alloc failed; the release fires
     // (burrow_unref → count - 1). Net: count unchanged.
     hidx_t failed = handle_dup(p, parent, RIGHT_READ);
-    TEST_EXPECT_EQ(failed, -1,
-        "dup past PROC_HANDLE_MAX must return -1");
+    TEST_EXPECT_EQ(failed, -T_E_MFILE,
+        "dup past PROC_HANDLE_MAX must answer EMFILE");
     TEST_EXPECT_EQ(burrow_handle_count(v), PROC_HANDLE_MAX,
         "handle_dup's acquire/release rollback must net to zero "
         "(count unchanged after failed dup)");
@@ -458,7 +435,7 @@ void test_vmo_file_create_close_round_trip(void) {
     struct Spoor *s = spoor_alloc(&devnone);
     TEST_ASSERT(s != NULL, "spoor_alloc(&devnone) NULL");
 
-    struct Burrow *v = burrow_create_file(s, /*file_offset=*/0, /*length=*/8192);
+    struct Burrow *v = burrow_create_file(s, /*file_offset=*/0, /*length=*/8192, false);
     TEST_ASSERT(v != NULL, "burrow_create_file(8192) returned NULL");
     TEST_EXPECT_EQ(burrow_get_size(v), (size_t)8192, "FILE size rounds to 2 pages");
     TEST_EXPECT_EQ(burrow_handle_count(v), 1, "fresh FILE Burrow handle_count=1");
@@ -482,7 +459,7 @@ void test_vmo_file_create_failure_retains_spoor(void) {
     struct Spoor *s = spoor_alloc(&devnone);
     TEST_ASSERT(s != NULL, "spoor_alloc NULL");
 
-    struct Burrow *v = burrow_create_file(s, 0, 0);     // length 0 → reject
+    struct Burrow *v = burrow_create_file(s, 0, 0, false);     // length 0 → reject
     TEST_EXPECT_EQ(v, NULL, "burrow_create_file(length=0) must return NULL");
     TEST_EXPECT_EQ(spoor_total_freed() - spoor_freed_before, (u64)0,
         "a rejected create must NOT clunk the caller's Spoor (no ref taken)");
@@ -502,7 +479,7 @@ void test_vmo_file_map_unmap_lifecycle(void) {
     struct Spoor *s = spoor_alloc(&devnone);
     TEST_ASSERT(s != NULL, "spoor_alloc NULL");
 
-    struct Burrow *v = burrow_create_file(s, 0, 4096);
+    struct Burrow *v = burrow_create_file(s, 0, 4096, false);
     TEST_ASSERT(v != NULL, "burrow_create_file NULL");
 
     burrow_acquire_mapping(v);                  // mapping_count = 1 (FILE liveness arm)
@@ -546,7 +523,7 @@ void test_vmo_file_resident_pages_freed(void) {
     for (int it = 0; it < ITERS; it++) {
         struct Spoor *s = spoor_alloc(&devnone);
         TEST_ASSERT(s != NULL, "spoor_alloc NULL");
-        struct Burrow *v = burrow_create_file(s, 0, PAGES_PER * 4096);
+        struct Burrow *v = burrow_create_file(s, 0, PAGES_PER * 4096, false);
         TEST_ASSERT(v != NULL, "burrow_create_file NULL");
         for (int i = 0; i < PAGES_PER; i++)
             burrow_file_install_page_for_test(v, (size_t)i);
@@ -842,7 +819,7 @@ void test_burrow_unmap_failure_leaves_mapping_attached(void) {
 // is the probe for which it is the ONLY guard left -- a tail-aligned interior
 // page, whose want_end equals the VMA's own end, so the end-mismatch check
 // passes too. Delete the start check and this call stops refusing: it
-// uninstalls the tail page and then vma_remove()s the WHOLE two-page VMA, a
+// uninstalls the tail page and then vma_remove_in()s the WHOLE two-page VMA, a
 // partial unmap silently accepted as a full teardown, leaving the head page's
 // PTEs installed over a Burrow whose mapping reference is gone. That is why it
 // gets its own fixture: unlike the wrapped-end probe, which collapses onto the

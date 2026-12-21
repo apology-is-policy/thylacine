@@ -3,15 +3,24 @@ id: sub-kernel-addrspace
 type: sub
 title: "The shared address space and the copy-on-write break"
 parent: moc-kernel-memory
-code: ["kernel/addrspace.c", "kernel/include/thylacine/addrspace.h", "kernel/cow.c", "kernel/include/thylacine/cow.h"]
+code: ["kernel/addrspace.c", "kernel/include/thylacine/addrspace.h", "kernel/cow.c", "kernel/include/thylacine/cow.h", "tools/test-addrspace-lifetime.py", "tools/host-tests/addrspace-lifetime.c"]
 audit: hard
 guarded-by: [inv-i44, inv-i32]
-validated-by: [spec-cow, spec-capacity, gate-smp]
+validated-by: [spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-vma, lock-cow]
 design: ["docs/LINEAGE.md", "docs/ARCHITECTURE.md"]
 created: 2026-08-06
-updated: 2026-10-08
+updated: 2026-11-14
 ---
+
+## Shared retention design review
+
+addrspace_charge_shared_map still enforces PROC_SHARED_MAP_MAX_PAGES per
+address space; it is separate from the capacity-derived private-page budget.
+The approved replacement is docs/SHARED-MEMORY-ACCOUNTING.md, reviewed with the
+async prerequisite in docs/ASYNC-MEMORY-DESIGN-REVIEW.md. No replacement account,
+pressure API or relaxed mapping admission is implemented by those drafts.
+
 ## Purpose
 
 "Two Procs, one address space" was **unrepresentable** until L-1, because
@@ -36,11 +45,13 @@ stay on `Proc`.
 
 | Entry | Effect |
 |---|---|
-| `addrspace_alloc(page_budget)` | fresh L0 table, `ref = 1`; **NULL on a 0 budget** |
-| `addrspace_ref(as)` | +1; extincts on NULL or on a dead object |
-| `addrspace_unref(as)` | -1; the last drop **drains the VMA list**, destroys the table, frees |
+| `addrspace_alloc(page_budget)` | fresh L0 table, `ref = owners = 1`; **NULL on a 0 budget** |
+| `addrspace_ref(as)` (tests build only; production takes `addrspace_try_ref`) | +1 owner and total lifetime; requires a live owner |
+| `addrspace_unref(as)` | -1 owner; last owner drains VMAs while retaining its total reference, then releases that reference |
+| `addrspace_pin/unpin(as)` | kernel descriptor lifetime only, taken while a live owner or pin exists and cannot go across the call (the caller's own, or a linked Proc naming the space under `g_proc_table_lock`); final total drop destroys page tables and descriptor, never drains VMAs, so an unpin is never under `as->lock`. Production callers: the `/proc/<pid>/maps` render ([[sub-kernel-devproc]]), which pins under `g_proc_table_lock` and renders after it; the `/proc/<pid>/mem` copy ([[sub-kernel-devproc]]), which pins a space whose lock it found busy there, waits for that lock after it and unpins outside every lock (operator vote 132); and the weft orphan reaper ([[sub-kernel-weft]]), which pins there and unmaps after it, dropping the pin outside every lock |
 | `addrspace_clone(src, exempt)` | the COW fork; a fresh space, or NULL having freed everything |
-| `addrspace_ref_count(as)` | for "am I the last holder" only — **not a lock** |
+| `addrspace_owner_count(as)` | constructor/Proc ownership snapshot for sharing and last-driver predicates; not a lock |
+| `addrspace_ref_count(as)` | total lifetime including kernel pins; diagnostic only, not a mapping count |
 | `addrspace_charge_*` / `uncharge_*` | the six I-32 counter operations, per address space only: the machine-wide bound is physical and lives with the allocator ([[sub-kernel-mm-phys]]; B-1a' round-1 close) |
 | `addrspace_charge_table(as, exempt)` / `addrspace_uncharge_table(as)` | one hardware page table charged to the space (`page_count` + the `pgtable_pages` telemetry) or returned; the MMU calls them around `alloc_user_pages` / `free_pages` ([[sub-kernel-mmu]]; B-1a' audit F1) |
 | `addrspace_charge_file(as, exempt)` / `addrspace_uncharge_file(as, n)` | one mapped FILE page charged to the space (`page_count` + the `file_pages` telemetry) per leaf the fault installs; `n` returned per leaf a range clear removes ([[sub-kernel-fault]], [[sub-kernel-vma]]; B-1a' audit F8) |
@@ -91,7 +102,26 @@ which is the Linux memcg shape; and `addrspace_charge_table` /
 the Image cache's; the mapping is the holder's -- charged per leaf installed,
 refunded per leaf cleared; `file_pages`; the round-2 audit's F8)
 (`/proc/<pid>/status` `tables:` and `file:`; the capacity probe's data census
-is `pages:` minus both). The
+is `pages:` minus both).
+
+**Every uncharge floors its count at zero, and counts the refund it could
+not cover.** A refund past zero is a broken pairing -- a double refund, or a
+refund to the wrong space -- and the floor alone made it read as a smaller
+number wherever the count sat low, which is how a mutant that refunded a
+payer's leaves twice stayed green. So each of the five (`page_count`,
+`vma_count`, `shared_map_pages`, `file_pages`, `pgtable_pages`) still floors,
+and I-32 still fails clean, but the refund is also added to one global count,
+`addrspace_overrefunds`: `/ctl/memory`'s `overrefund:` line
+([[sub-kernel-devctl]]), and a per-test check in the suite's runner
+([[sub-substrate-kernel-suite]]), which reads and clears it in one exchange, while a
+test that refunds past zero on purpose takes back exactly the counts it made, floored
+(`addrspace_overrefunds_forgive_for_test`) -- the memory accounts' `unpaired` shape
+([[sub-kernel-accounts]]) for the space's own counts. `file_pages` and
+`pgtable_pages` refund `page_count` first, so one short refund can count
+twice; `addrspace.overrefund_is_counted` isolates each of the five, with an
+exact refund as its control.
+
+The
 address space carries a `u64 id` from a global counter at `addrspace_alloc`
 -- never reused, unlike a pid -- because the eager charge record
 ([[sub-kernel-burrow]]) must name the space that PAID: a non-CLOEXEC Loom that
@@ -121,7 +151,7 @@ nothing for it to miss.
 the latent-P1 shape, and the cost of getting it right immediately was one
 line.
 
-**The drain moved to the last reference (L-3), and that is a fix rather
+**The drain moved to the last owner reference (L-3), and that is a fix rather
 than a tidy-up.** It used to run in `proc_free` and in
 `proc_exec_replace`, which was correct only while `ref` could never exceed
 1: draining at *a death* and draining at *the last reference* are the same
@@ -152,9 +182,9 @@ reset itself.
 so a stale entry is reachable only under this address space's own ASID,
 and the rollover's per-CPU flush runs before that value can go live again
 ([[sub-kernel-asid]]). Each caller separately owes only "no CPU translates
-under this ASID *now*" — `proc_free` by having reaped and `on_cpu`-spun
-every thread, `proc_exec_replace` by writing the new TTBR0 (a *different*
-ASID) and `isb`-ing first. `vma_drain` issues **no TLBI at all**, measured
+under this ASID *now*" — `proc_free` by running only after every thread has
+switched out for the last time and been freed ([[inv-i48]]), `proc_exec_replace` by writing the new TTBR0 (a *different*
+ASID) and `isb`-ing first. `vma_drain_in` issues **no TLBI at all**, measured
 at L-2; an earlier claim that it did was fiction.
 
 **The clone is three phases, and the order is the whole safety argument.**
@@ -191,6 +221,7 @@ and never learns a fork was attempted.
 |---|---|---|
 | `ANON_LAZY` | **cloned ONCE per source Burrow**, both sides flagged COW | per-page ownership exists to break; the pieces a protect left all map the one clone (the cursor, below) |
 | `FILE` | **shared** | read-only by construction; sharing is the point of the I-36 Image cache |
+| `ANON_SHARED` | **shared, writable** (2026-11-14, votes 117 + 119) | sharing is the point: `MAP_SHARED` memory, the first writable share across a fork. The child's VMA names the parent's Burrow with the ceiling as its only flags -- no `VMA_FLAG_COW` (so `vma_is_cow` leaves the parent's writable leaves in place) and no `VMA_FLAG_PAYER` (the child is a sharer, paying its own leaves; [[sub-kernel-burrow]]'s payer record pays the pages). Nothing is charged at the fork |
 | `ANON` with a read-only CEILING | **shared** | one indivisible buddy block that nothing can EVER write -- the ceiling, not the current prot (B-1a) |
 | `ANON` with WRITE in its ceiling | **refused** | no per-page ownership for a break to take, and a raise could make it writable again |
 | guard | reproduced as a guard | dropping it silently deletes the child's stack guard page |
@@ -265,7 +296,7 @@ have a buggy cfg in [[spec-cow]].
 
 ## Data structures
 
-`struct AddrSpace` — 72 bytes, asserted (a drift alarm, not an ABI).
+`struct AddrSpace` — 80 bytes, asserted (a drift alarm, not an ABI).
 `ref` / `lock` / `pgtable_root` / `context_id` / `vmas` / `page_count` /
 `vma_count` / `shared_map_pages` / `page_budget` / `page_peak` /
 `pgtable_pages` (B-1a' audit F1: the hardware tables inside `page_count`,
@@ -274,9 +305,38 @@ telemetry) / `guards_ever` and `caps_ever` (2026-10-08,
 [[dec-2026-10-08-image-holder-record]]: the image's record of the Procs that have
 left it -- their `NODUMP` / `NOTRACE` / `DEBUG_TAINTED` bits and their caps,
 ORed in at each departure and never cleared; the I-39 image join weighs them,
-[[sub-kernel-proc]]; they replaced B-2b audit r2's `code_vmas`) / `id` (a u64
-from a global counter, never reused; the eager charge record's key, audit F4).
-The struct is 80 bytes.
+[[sub-kernel-proc]]; they replaced B-2b audit r2's `code_vmas`; since vote 120
+`guards_ever` also takes the family's taint when the space unmaps shared anonymous memory,
+[[sub-kernel-vma]]) / `family` and `shared_maps` (votes 120 + 122,
+DEBUG-FS-DESIGN 3.4: the space's share family, a refcounted `struct ShareFamily`
+record of the `caps` and `guards` of every Proc that has held a member image,
+NULL until the space's first sharing fork; `addrspace_clone` gives a child that
+maps shared anonymous memory the parent's family or a new one
+(`share_family_new`; OOM fails the fork), the publication sets the parent's
+under `g_proc_table_lock` alone with a release store (the clone, under `lock`,
+reads it with acquire and is sound on either value: NULL gives its child a new
+family that its publication moves onto the parent's; audit round 37 P2-1); a
+second fork's clone takes the family's reference (`share_family_get`); never
+cleared on a published space; the
+final lifetime put drops the reference (`share_family_put`). `shared_maps`
+counts the space's shared anonymous mappings, kept by `vma_insert_in` /
+`vma_remove_in` under `lock` and read by the join without it, [[sub-kernel-vma]];
+the family joins the image only while it is nonzero, [[sub-kernel-proc]]) / `id` (a u64
+from a global counter, never reused; the eager charge record's key, audit F4)
+/ `owners` (AS-2a: process/constructor owners, excluding kernel descriptor pins) /
+`quiesced` (set under `lock` by `addrspace_quiesce_mapped_devices` before its
+lock-free walk, never cleared: from then the list is the death path's, and the
+weft reaper, which reads it under `lock`, unmaps nothing more here;
+[[sub-kernel-death]]) /
+`paid_burrows` (the record-paid Burrows whose payer record names this space --
+private images since vote 118, shared anonymous memory since vote 119 -- under
+`g_payer_lock`, never `as->lock`; [[sub-kernel-burrow]]).
+The struct is 112 bytes (`quiesced` sits in the tail padding after `shared_maps`). `addrspace_destroy` calls
+`burrow_payers_lapse` after `vma_drain_in`: the record-paid Burrows only this
+space held were freed by the drain (refunding a count that dies with the
+space), and every record left -- an image or a shared region surviving in a
+fork's child -- lapses before a kernel pin could let the descriptor outlive
+its owners. `page_count` includes the pages such a record charges this space.
 
 `context_id` lives here because **the ASID names a translation table**,
 which is what the allocator always semantically meant. Two Procs sharing
@@ -427,11 +487,18 @@ and the I-32 axes bound far below.
 
 `alloc`/`ref`/`unref` are O(1) plus a page-table create/destroy. The clone
 is **three walks of the parent's VMA list** under one lock hold — two full
-passes plus the per-VMA build — so its cost is linear in region count, and
-it runs with interrupts off. A `fork` in an address space with tens of
-thousands of regions is therefore a long interrupts-off hold; nothing
-bounds it today beyond `PROC_VMA_MAX`, and that is recorded as a seam
-rather than measured.
+passes plus the per-VMA build — and the build inserts each child mapping
+after the last one built (`vma_insert_after_in` through a tail cursor), so
+the whole clone is linear in region count (plus the resident pages each
+Burrow clone shares). It was not linear before 2026-11-14: each child
+mapping was a `vma_insert_in` walk from the head of the child's list, so a
+clone of N regions visited about N^2/2 nodes -- some 2x10^9 at
+`PROC_VMA_MAX` (65536), an estimate never measured -- while every thread
+asking for the parent's lock waited (audit round 37 P2-1; OPEN-BUGS
+2026-11-14T17:55:58Z). `cow.clone_builds_in_order` pins the build at zero
+walk steps. A `fork` in an address space with tens of thousands of regions
+is still a long hold of the parent's lock, linear now, bounded only by
+`PROC_VMA_MAX`; that is recorded as a seam rather than measured.
 
 The counter CAS loops are uncontended in the common case. The COW lock is
 held for a single compare; contention exists only between concurrent
@@ -481,9 +548,14 @@ What a change must re-establish:
 
 ## Seams
 
-- **The clone's unbounded walk.** Three passes under one interrupts-off
-  hold, linear in VMA count. The [[lock-vma]] discipline requires
-  consumers to bound their own walks, and this one does not.
+- **The clone's unbounded walk.** Three passes under one hold of the
+  parent's lock, linear in VMA count (the build was quadratic until the
+  tail cursor, 2026-11-14). The [[lock-vma]] discipline requires consumers
+  to bound their own walks, and this one does not. Two /proc readers still
+  wait on a space's lock while holding `g_proc_table_lock` with interrupts
+  off (`format_maps`, the mem copy), so a long clone stalls them and every
+  CPU behind the table lock -- OPEN-BUGS 2026-11-14T17:55:58Z, the half
+  this change does not close.
 - **A per-page hashed lock array** for [[lock-cow]], recorded and
   deliberately not taken now: contention is only between concurrent
   breaks, each holding the lock for a single compare.
@@ -559,7 +631,11 @@ the last drop frees), `addrspace.kproc_has_none` (kproc's `as` stays NULL),
 closed on a kernel-only Proc), `addrspace.proc_alloc_in_shares` (an
 `RFPROC|RFMEM` child shares the parent's space), and
 `addrspace.share_drains_at_last_ref` (the VMA drain runs at the last unref, not
-the first death — the L-3 fix). The COW break's two arms are pinned by
+the first death — the L-3 fix). `cow.clone_builds_in_order` (`test_cow.c`):
+a parent of 64 alternating lazy and guard mappings clones to a child whose
+list is the parent's, in order, with every back link right, and the clone's
+inserts walk no node; the control is an ordinary insert above the child's
+mappings, whose walk visits every one of them. The COW break's two arms are pinned by
 [[spec-cow]]'s buggy cfgs and exercised at runtime through the fork path.
 
 B-1a (`kernel/test/test_protect.c`, [[sub-kernel-protect-witness]]):
@@ -586,5 +662,62 @@ dying with pages, nodes and an eager region returns all of it) and
 spawn-resolve test exercises the raise from a narrowed parent -- the only
 parent a raise can matter to when the default is already the maximum.
 
+## Kernel descriptor pins (AS-2a)
+
+Kernel pins retain the exact account and page-table storage, not arbitrary VMAs.
+Only the last owner runs the potentially sleeping FILE-mapping drain, before
+releasing its total reference. Concurrent unpins cannot free that reference out
+from under the drain. A single final-total atomic transition controls destruction;
+no independent pair of zero tests can free twice. Pins cannot create an owner
+from an ownerless descriptor, install TTBR0 or translate user addresses.
+Independent Burrow references keep registered I/O buffers alive. The existing
+no-CPU-under-old-ASID requirement remains at final owner teardown.
+
+Proc authority-image join/stamping and last-driver quiescence, plus spawn budget
+stamping, count owners. Retirement is not another process sharing authority.
+The current accounting cap stays in force; this prerequisite is not the approved
+replacement shared-memory account hierarchy. Ownerless legacy counters may retain
+non-admitting residue until final descriptor destruction.
+
+The host fixture (`tools/test-addrspace-lifetime.py`) compiles the actual
+declaration and lifecycle, the release/destroy pair with it, and the actual
+`addrspace_quiesce_mapped_devices`; allocator, VMA drain, page-table destruction
+and the device resets are host doubles, and its VMA list is real nodes the walk
+can follow. The drain double has the kernel's external linkage, so a mutant
+that removes destroy's only drain still compiles and meets its assertion; so
+does the double for `burrow_payers_lapse`, which refuses a lapse after
+the last lifetime drop (it compares the space against the last pointer the
+`kfree` double freed, and so refuses before it would read freed memory); the
+cases count one lapse to each destroy and, after their own drain checks, see
+it stamped after the drain. Three mutants are
+the lapse's: none, before the drain, after the lifetime drop; the missing one
+also runs on the release/destroy case alone. Its mutants carry the last-owner/last-pin counterexamples onto the
+split: a release that drains while another owner remains, a destroy without its
+drain or with its lifetime drop first, a last-owner release that drops the
+lifetime destroy still needs, a release that calls itself last one owner early.
+Two more are the devices': no quiesce, and quiesce after the drain. A direct
+case drives `addrspace_release` and `addrspace_destroy` apart and observes the
+interval between them: the space ownerless and still held by the last owner's
+lifetime reference, its mappings and devices untouched, a pin dropped inside
+the interval freeing nothing, then destroy stopping the device before the drain
+and freeing once. Its controls: a release that tears down early (the device
+quiesce moved into release), which only this case can see; and, run on this
+case alone, a last release that drops its lifetime and a lifetime drop that
+frees under a live reference (the kernel's own drain-before-free extinction).
+Each mutant is killed by its named assertion, ordinary and under ASan/UBSan. Native
+process/device/refund tests are recorded in ASYNC-SERVICE-SELF-REVIEW.md. Source
+extraction excludes clone/MMU code; existing COW/capacity models do not model
+this descriptor-pin distinction.
+
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)
+
+## Private ring sharing and fork exclusion
+
+Private-ring admission and addrspace_try_ref serialize under the AS lock.
+Only one process owner may start a guard; any outstanding guard refuses another
+owner. Each guard owns a kernel descriptor pin until local retirement, including
+after last-owner mapping drain. proc_alloc_in handles refusal through ordinary
+unpublished rollback. The count uses former padding: sizeof AddrSpace remains80.
+Native Proc/COW tests and actual-source ASan/UBSan concurrency/mutations qualify
+the helpers; private runtime consumers remain pending.

@@ -39,6 +39,7 @@
 
 #include <thylacine/dma_handle.h>
 #include <thylacine/extinction.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/types.h>
 
@@ -50,13 +51,11 @@ static u64  g_dma_created;
 static u64  g_dma_live;
 static bool g_dma_initialized;
 
-u64 kobj_dma_total_created(void) {
-    return __atomic_load_n(&g_dma_created, __ATOMIC_RELAXED);
-}
-
+#ifdef KERNEL_TESTS
 u64 kobj_dma_live_count(void) {
     return __atomic_load_n(&g_dma_live, __ATOMIC_RELAXED);
 }
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // Init.
@@ -292,6 +291,9 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
             kfree(k);
             return NULL;
         }
+        // The whole buddy block, tail included: section 7 of
+        // SHARED-MEMORY-ACCOUNTING charges what was taken, not the logical length.
+        account_sponsor_block(pages, account_current());
         k->blk[i].pages = pages;
         k->blk[i].order = order;
         k->blk[i].pa    = page_to_pa(pages);
@@ -374,6 +376,8 @@ void kobj_dma_unref(struct KObj_DMA *k) {
     }
 }
 
+#ifdef KERNEL_TESTS
 void kobj_dma_destroy(struct KObj_DMA *k) {
     kobj_dma_unref(k);
 }
+#endif // KERNEL_TESTS

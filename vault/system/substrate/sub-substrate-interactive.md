@@ -5,13 +5,27 @@ parent: moc-substrate
 title: "LS-CI — the only harness that can type, and its fault taxonomy"
 code:
   - tools/test-interactive.sh
+  - tools/lib/ci-pool.sh
+  - tools/test-ci-pool.sh
+  - tools/interactive/readiness.exp
+  - tools/interactive/readiness-qualification.exp
+  - tools/interactive/service-readiness-failure.exp
+  - tools/interactive/service-wire.exp
+  - tools/interactive/service-capacity.exp
+  - tools/interactive/ls-halcyon-clipboard-pty-capacity.exp
   - tools/interactive/lib.exp
   - tools/interactive/serial-bridge.py
   - tools/interactive/serial-listen.py
   - tools/interactive/test-serial-bridge.py
   - tools/interactive/ls-halcyon-session-instrument.exp
+  - tools/interactive/ls-halcyon-clipboard.exp
+  - tools/interactive/ls-halcyon-clipboard-async.exp
+  - tools/interactive/ls-nora-stopped-copy.exp
+  - tools/interactive/ls-ut-paste.exp
+  - tools/interactive/ls-halcyon-paste-flow.exp
   - tools/interactive/ls-halcyon-session-media.exp
   - tools/interactive/ls-halcyon-session-dosbox.exp
+  - tools/interactive/ls-halcyon-session-route.exp
   - tools/interactive/pci-net-load.exp
   - tools/interactive/pci-net-load-peer.py
   - tools/interactive/gfx_media.py
@@ -47,7 +61,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-10-06
+updated: 2026-12-10
 ---
 ## Purpose
 
@@ -57,6 +71,78 @@ closes the chardev — so no keystroke is ever delivered, and two interactive
 regressions shipped silently through a fully green suite: LS-1 (the UART was
 never master-enabled for RX) and LS-2 (external command stdout/stderr were
 dropped). This is the only harness that can catch that class.
+
+## Native service backpressure fixture
+
+`service-wire` requires the CI Imperium clearance and key, checks the eligibility
+list before SAK, and explicitly enables serial recovery for that test VM. Lean
+production login provisioning alone is insufficient. The native probe posts
+its own temporary byte service only after POST_SERVICE is conferred, uses real
+SrvConn rings, stalls one reply reader, verifies another peer progresses and
+checks resumed replies byte-for-byte. It does not exercise the graphical UI.
+
+The service probe also posts a real 9P server that withholds an ordered WRITE
+reply until the production 30-second deadline retires its ring. An original
+Rwrite sent before Rflush is isolated from a fresh ring on the retained client
+session. This tests joined local callback retirement, not remote rollback.
+The scenario permits 75 seconds for this probe including its existing checks.
+
+`ls-halcyon-clipboard` requires the explicit interaction qualification option;
+it skips without it. With a matching image it verifies 20,000 bytes across two
+processes, enters physical Ctrl+Alt+F10 with a retained read snapshot, requires
+the old application connection to fail afterward, then rebinds and checks that
+the session value survived. It captures the trusted scene and restored workspace.
+This is not the pending/partial-output SAK or multi-session capacity witness.
+
+`ls-halcyon-clipboard-async` is the same workflow over a private ring, and it needs the
+private-async kernel as well: its header has the bake and the boot. One boot runs the
+probe once per submission of the client's run, held before the submission and after it,
+with physical Ctrl+Alt+F10 at each. See [[sub-interaction-native]] for what a run checks.
+It skips without the image, and it has not yet run.
+
+`ls-ut-paste` needs the same bake and posting. Its probe hosts a real ut on a pts against
+[[sub-loom-fixture]]: the key puts text in the line and nothing runs until Enter, a line too
+long or with a tab refuses aloud, and with the server stopped at the paste, typing runs and
+Enter or Ctrl-C ends the fetch at once.
+
+`ls-halcyon-paste-flow` needs the qualification session bake with the private ring, and
+no posting. It types into a real Nora and a real ut in the session's tiles, and the
+probe's `--paste-flow` verbs read the result over a blocking connection and from the
+files. Nora's alt-screen line, its `nora: clipboard` lines and its exit line are the
+syncs: the mode chip does not follow an application yet.
+
+A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
+reads the block as one pattern and arms nothing, so it waits out its time and returns,
+whatever arrived. `tools/check-expect-forms.py` refuses that form on every build.
+
+`ls-nora-stopped-copy` needs the private-async kernel on the CI image and posts through
+`imperium post`. Its probe hosts a real Nora on a pts of its own against
+[[sub-loom-fixture]], since ut cannot give a child an environment and the session's service
+cannot be stopped. The same keys run first against the service that answers. Then the server
+stops mid-copy, and typed text must reach the file before the client's deadline ends the
+session. The client must then give up and say so, typing must go on, and Nora must leave with
+a second copy held. It skips without the image.
+
+## Full native service capacity witness
+
+`service-capacity` uses the existing CI POST_SERVICE fixture to post the actual
+native pane adapter. Two promoted media clients stay connected while a separate
+child attempts a third kernel 9P attach. It must fail within 1.5 seconds without
+closing either admitted peer; afterward their limit reads must still work and a
+freed slot must admit a replacement. Three waves check reclamation. Before the
+listener repair the child remained blocked. This is the default two-media-slot
+witness, not a substitute for the full graphical controller/session workload.
+
+## Existing PTY-envelope clipboard witness
+
+`ls-halcyon-clipboard-pty-capacity` requires the nondefault interaction build.
+It retains fourteen real foreground controller processes in half-width tabs,
+beside two other shells, filling the existing sixteen-PTY envelope. Physical
+Ctrl+Alt+F10 runs a no-pending-request trusted episode. Each controller is then
+focused and must observe its old connection closed before reconnecting through
+fresh Hello/Bind/Get/Cancel/Unbind. No synthetic peer identity is supplied.
+This witness does not replace the failed larger/full-size pressure run or
+qualify a thirty-two-controller/multiple-session allocation guarantee.
 
 ## Contract
 
@@ -71,7 +157,17 @@ dropped). This is the only harness that can catch that class.
 - `LS_CI_JOBS` scenarios run at once (**3** by default — but see the
   caveats, the file says otherwise twice).
 - Per-scenario bounded retry (`LS_CI_ATTEMPTS`, default 3); a scenario fails
-  only if ALL attempts fail.
+  only if ALL attempts fail. A deterministic break fails every attempt; a race
+  fails some, so a pass after a failed attempt keeps rc 0 but prints
+  `LS-CI: UNEXPLAINED` and the scenario's name after the verdict, on both exits.
+  Each failed attempt's evidence stays in `ls-ci-<name>.attempt<N>.{log,steps}`.
+- A needle reads one console write. The kernel keeps one write whole against other
+  writers and promises nothing between two, so a needle across two can miss when
+  another process's line lands inside. `tools/check-console-lines.py`, run by
+  `build.sh`, fails on one. It reads a needle given literally, through a proc that
+  passes an argument on to expect, or through a variable set to a literal, and its
+  last line counts the ones it cannot read. It does not see a line whose text is all
+  variable with its newline written separately, nor a writer helper it does not name.
 - Scenario exit 77 = SKIP (a missing optional host artifact).
 
 ## Mechanism
@@ -92,6 +188,18 @@ the prompt on every keystroke via cursor positioning, so the typed line
 never appears as contiguous bytes and is unmatchable. Scenarios assert on
 output tokens that cannot appear in the input anyway — a `tr a-z A-Z`
 upper-cased token, a `cat:` stderr prefix.
+
+**The serial console rides the socket on every host.** Until 2026-10-29 only
+macOS did; Linux spawned QEMU on expect's pty, the serial's only buffer, which
+expect drains only inside an `expect`. While a scenario typed long lines (the
+editor's redraw output grows with the square of the line) the pty filled,
+PL011's blocking write napped under QEMU's big lock, and every device froze
+with the console -- the #125 mechanism below, which nothing confines to one
+host. Measured on thyla-pi under KVM: pty legs left QMP unanswered for 5.9 s
+and 5.5 s, the main thread in a futex while a vCPU napped outside KVM_RUN, and
+the frozen virtio-gpu made lictor latch a healthy engine dead; the same leg
+over the socket peaked at 31 ms, the bridge reporting no stall.
+`LS_CI_TRANSPORT=pty` keeps the direct spawn for A/B work only.
 
 **The relay is `serial-bridge.py`, never `nc`, and it spools.** Two distinct
 bugs wore one symptom here:
@@ -151,6 +259,30 @@ unrun they rot — "the exit-record check exists precisely because
 hard-fails; a broken relay would otherwise surface as a mysterious guest
 failure in every scenario.
 
+**A measurement that died is no reading, never 0 bytes.** The capacity arm's
+writer reports its count on stdout; the arm takes a count only from a writer
+that exited 0 and printed an integer. Anything else prints `[4] sndbuf N: NO
+READING -- the measurement exited rc=..., stdout ..., stderr '<its last line>'`,
+the leg reads `no reading`, and the verdict is `console capacity NOT MEASURED
+(the reason is above)` -- still a failure on macOS, where the arm is the check.
+Reading the empty output of a writer that crashed as `0 bytes absorbed` blamed
+the buffer for the crash: that is how a fleet preflight (2026-12-09) reported
+`IS BROKEN` with nothing to say why. A writer dying after accept with
+`OSError: [Errno 55] No buffer space available` now names itself.
+
+**The listener's path appears only once it listens.** Waiters poll for the
+path and connect the moment it exists — `lib.exp` before it starts the relay,
+the preflight's capacity arm — so a listener bound at the path and listened a
+moment later left a window in which that connect was refused, and the relay
+reports a refused connect as `connect-refused`, the signature of a qemu that
+died at startup. One preflight died of it (2026-11-17: `ConnectionRefusedError`
+in the capacity arm's 8 KiB leg). The wrapper now binds under a private name,
+listens, and only then renames onto the path; the rename keeps the socket, so a
+connect by the published path reaches the listener. The preflight's fifth arm
+holds bind and listen 0.5 s apart and demands that a connect at first sight
+succeed, and that first sight come after the hold: the old order is refused
+every time (shown both ways when the arm landed).
+
 **Evidence before the kill, and the `ps` state is the discriminator.**
 `lc_fail` records `vm-at-fail: pid N stat=<S>` *before* killing anything.
 The state splits "qemu exited" (`Z*` — Tcl lazy-reaps, so a dead child
@@ -174,16 +306,20 @@ and only the guest's own state at that instant separates a real regression from 
 timing miss. Same discipline as `vm-at-fail`, one layer in: `vm-at-fail` records
 THAT the guest was alive; the probe asks it WHY.
 
-**Four outcomes, and three of them are not the guest.**
+**Five outcomes, and four of them are not the guest.**
 
 | Outcome | Counts as | Meaning |
 |---|---|---|
 | guest FAIL | red | all attempts failed, no harness fingerprint — a real regression |
 | INFRA-FAIL | red | the VM never started; QEMU's own words recorded under `INFRA:` |
 | HARNESS-FAIL | red | every attempt cut by the relay losing its reader while the VM was ALIVE (#60) |
+| IMAGE-FAIL | red | this image cannot run the scenario: `lc_refuse` (lc_require_image) or lc_login's session arm wrote `IMAGE:`; never retried |
 | SKIP (77) | not a result | the scenario declined; retrying cannot change it |
 
-INFRA and HARNESS still make the gate **RED**: "the scenario's remaining
+An `IMAGE:` marker stops the retries at the attempt that wrote it: the same
+image refuses the scenario every time, so a retry would only burn a boot and
+three would be summed as a guest regression (OPEN-BUGS 2026-10-29T02:58Z).
+INFRA, HARNESS and IMAGE still make the gate **RED**: "the scenario's remaining
 legs never ran, so coverage was LOST. It is only attributed honestly."
 Requiring EVERY attempt to carry the fingerprint is what keeps HARNESS from
 failing open — one timeout, EXTINCTION, or genuine qemu exit among the
@@ -236,9 +372,10 @@ Concurrency.
 
 **Accel is not a speed knob, and G-3's anchor set is the best structure in
 the file.** `run-vm.sh` derives the CPU model *and* the GIC version from
-it: hvf gives `-cpu host` + GICv2, tcg gives `-cpu max` + GICv3 (HVF cannot
-do v3 here at all — its emulated GICv3 distributor trips an `isv`
-data-abort assert). So every scenario moved to HVF stops covering GICv3 and
+it: hvf gives `-cpu host` + GICv2, tcg gives `-cpu max` + GICv3 (by default;
+`THYLACINE_GIC=3` runs under HVF since 2026-11-10, when the `isv` data-abort
+assert turned out to be the kernel's own post-indexed store to a distributor
+register, [[sub-kernel-gic]]). So every scenario moved to HVF stops covering GICv3 and
 `-cpu max`, and #166 is the standing proof that a scenario can go **inert
 under HVF while still reporting PASS** — the worst outcome available, a
 green test that quietly stopped testing.
@@ -349,8 +486,22 @@ the in-kernel harness cannot type either.
 
 Every non-pass prints the steps file, a transcript tail, and the path to
 every attempt's preserved evidence. The summary line breaks the count into
-guest / INFRA / HARNESS and states plainly that only the guest failures say
+guest / INFRA / HARNESS / IMAGE and states plainly that only the guest failures say
 anything about Thylacine.
+
+A shell gate booted on a Halcyon-session image fails at login and names the
+image (2026-10-29). The bare `tools/build.sh` default is such an image
+(HALCYON_SESSION=y bakes `/lib/halcyon/session` into the pool). `lc_login`
+matches login's own `login: session compositor (halcyond) spawned` line beside
+the shell banner and fails naming `--config ci`. Before, the gate waited out
+the boot budget as "shell never came up after auth". The wrapper still counts
+this as a guest failure and retries it (OPEN-BUGS 2026-10-29T02:58Z).
+`lc_require_image {needs}` refuses an image before the boot, reading
+`build/pool-contents`. The need `shell` refuses a pool whose payloads list
+`SESSION`. A payload label (`CLADE`, `QUAKE`) refuses a pool that does not list
+it. An absent record, or one with no `payloads=` line, refuses outright. It
+prints `LS-CI FAIL: image refused: ...` and exits 1 without lc_fail's VM
+evidence, because no VM exists yet. Only the Warp scenarios call it so far.
 
 ## Performance
 
@@ -445,7 +596,12 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      running on the zoom leg, whose pattern interpolates the width. Every
      guest line ends `\r`, so the anchor is `([0-9]+)\r`; mid-line captures
      anchor on the literal that follows. Swept across the fleet in the same
-     change (19 sites; the `regexp` ones read whole files and are exempt).
+     change (19 sites; the `regexp` ones read whole files and are exempt --
+     except a transcript read while the guest still writes it: its last line
+     can be the part of a line one read ended inside, so a reader of the LAST
+     matching line takes only lines that reached their `\r` and waits for an
+     unfinished one; `header_of` in `ls-halcyon-session-instrument` failed a
+     replayed correct guest on `... at 4,38 63` until it did, 2026-11-24).
   2. **A poll loop exits on the WHOLE state its asserts read.**
      `ls-halcyon-session-instrument` polled screendumps until the second
      prompt's lambda appeared, then asserted the cwd and the turnstile on
@@ -485,7 +641,98 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      `halcyond: theme ...; profile <word>` line. NOT tapestryd's boot line:
      the compositor is spawned before the pivot to the pool, so its startup
      read of `/lib/halcyon/profile` always misses and it says `built-in` on
-     every image, until a halcyond pushes the bundle.
+     every image, until a halcyond pushes the bundle. One image therefore does
+     not run the fleet: docs/agent/GATES.md lists the lever sets a whole-fleet
+     run bakes, and `ls-halcyon-session-route` runs whole on one of them only,
+     the image with both the console renderer and the session compositor; on a
+     session image whose console is aurora's it runs reduced, and its pass line
+     says so.
+- **Two more (2026-11-12, the whole-fleet run before the async landing).**
+
+  6. **A catch-all failure arm ends on the line's terminator.** An expect that
+     accepts one exact line and fails on "any other line of that kind"
+     (`-ex "nora: EXIT path=quit code=0"`, then
+     `-re {nora: EXIT path=[a-z]+[^\r\n]*}`) fails a correct guest whenever
+     the serial delivers the accepted line in two reads: the second arm matches
+     the first half. `ls-halcyon-paste-flow` failed three attempts of three
+     that way on its first boot (`Nora left another way: nora: EXIT path=quit `,
+     and once `path=qu`). The arm is `-re {(...[^\r\n]*)[\r\n]}` and reports
+     capture 1; `ls-halcyon.exp`'s `menu ran:` arm had the same shape and was
+     passing on chunk boundaries. Rule 1 is the same hazard for a number; this
+     one is for a line. A scripted serial that splits the line shows both
+     states for no boot.
+  7. **A host tool's missing dependency is a SKIP before boot.**
+     `ls-halcyon-pointer` once read the cursor plane with a
+     `tools/interactive/vnc_capture.py` that needed Pillow; on a host without
+     it the scenario booted, drove the guest, and reported the Python
+     traceback as a guest failure, three attempts running, and a preflight
+     (`lc_require_host_pil`) then made it a SKIP. Since 2026-11-13 (vote 96)
+     no capture needs anything past Python's standard library:
+     vnc_capture.py writes its PNGs itself (`def write_png(path, width,
+     height, pixels, channels)`), with Pillow's rounding where it composes
+     the cursor, so a capture is the same bytes as before, and
+     ls-halcyon-pointer reads its flat scene with
+     `tools/interactive/png_extrema.py` (gfx_fp's `read_png`). The
+     preflight went with the dependency. The rule stands for the next host
+     tool a scenario adds: exit 77 with the reason before a VM starts, and
+     make the consumer's own import, not a weaker one.
+  8. **A line the guest prints during bring-up is awaited under the boot
+     budget.** `lc_boot` returns at the spawn on the socket transport, so a
+     wait that follows it is still the boot's. `ls-gfx` claimed aurora's
+     `#129 feed selftest PASS` with `lc_expect`, the command budget (30 s per
+     job, 90 s at three), for a line printed at the end of bring-up. A lone
+     HVF boot reaches the line before it at 76 s, and with three at a time
+     the scenarios that stop at that line took 83 to 90 s in the two
+     whole-fleet runs of 2026-11-12, so the second run failed one attempt
+     of `ls-gfx` with the boot still inside joey's job-control probe. The
+     wait takes `lc_boot_timeout` now and names the selftest's own FAIL
+     line; `pts-probe` already did the same for a line joey prints late. Of
+     the 121 scenarios that boot, no other has its first wait under the
+     command budget.
+  9. **A transcript is looked at once and then waited on, never polled
+     between sleeps.** expect reads the serial only inside a wait, and
+     `log_file` holds only what a wait has read, so a loop that re-reads
+     the transcript file around `after` sees the same bytes every time: it
+     succeeds on its first look or never. `ls-gfx-jpeg`,
+     `ls-gfx-inline-view` and `ls-gfx-age` polled that way for a line that
+     can come after the scenario first looks (halcyond's posting and
+     injection lines, aurora's bring-up line). Their gates passed only
+     because each awaited line happened to be read before the loop started.
+     A scripted serial that prints the line 2.5 s late showed each old form
+     red and the new one green (work/nov03-mm1/fake-gfxpoll, 2026-11-12 and
+     2026-11-16). `lc_logged path re seconds what` (lib.exp) looks in what
+     has been read and otherwise waits for the line with an expect arm. An
+     extinction or EOF in that wait is its own failure. It returns the
+     `regexp -inline` list, or an empty list on a timeout. The four scenarios
+     use it, `ls-halcyon-session-route` included, which already waited after
+     its one look.
+- **One more (2026-11-24, the M41 fleet's inst pass).**
+
+  10. **A count read while a layout is being built is a count of a tree
+     that is not the result.** `halcyon layout restore` builds the welcome
+     in steps (a placeholder pane beside the shell, its leaf split for the
+     tour, the placeholder removed), and halcyond's footer paints the pane
+     count of whichever tree its last reconcile read. `ls-halcyon-session-
+     instrument` took the welcome's count from the footer's first paint of
+     two or more. On the M41 fleet's inst pass (2026-11-24) that paint said
+     3, from leaves `[1, 3, 4, 6]`, before the settled 2 from `[1, 6, 3]`,
+     and the scenario's later `panes $N` waits could not match; it passed on
+     its retry. It now reads the count once the welcome is settled: the
+     tour's header is a strip of the shell's height, disjoint from the
+     shell's, and the footer's last paint equals halcyond's last `pane count`
+     say. A strip is a hosted pane (an empty one's chrome is its full-height
+     placard), and the tour can be hosted only after the restore tool's
+     connection has gone: tapestryd answers a claim on a leaf another
+     connection split with `E_AGAIN` until that connection retires, after
+     its last change to the tree. The geometry wait before it accepted any
+     two disjoint headers, a placard included, and its shell header could
+     predate the restore's last move; the prompt leg now reads the headers
+     the settle wait checked. Both attempts' serial, replayed through the
+     scenario's own legs: the old form red on the failing attempt and green
+     on the passing one, the new form green on both and on two harder feeds
+     (the tour's strip line split mid-number; a shell header said before
+     the restore's move), each with the final headers, and each settle
+     condition red on its own when the line it waits for is removed.
 - `ls-gfx-session-image`'s fail-fast arm waited for `leaf=N REFUSED`, a word
   halcyond never wrote (its line is `leaf=N cache refused`), so a refused raster
   showed as a 60 s timeout that blamed the routing. It matches the refusal line
@@ -498,6 +745,43 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
 the fail-probe (the burned-retry decider), the #230 second-monitor per-slot
 isolation, and the #224 refinement of the in-tree refusal.
 
+
+## The compositor's console-owner gate witness
+
+`ls-gfx-panes` asserts tapestryd's determinism gate (operator vote 136, #880;
+[[sub-tapestryd]]) just before the battery's PASS line. The battery spawns
+itself as `tapestry-battery --not-console-owner`, because a process-group
+leader cannot `setsid` and the battery is one under ut's job control. The child
+probes the screen while it is still in the console-owning session it inherited,
+then calls `setsid` and writes the probe, `test-mode on` and `tick` again on the
+same conn. The probe must be admitted the first time and all three refused the
+second, and the ctl read must still say `test-mode off`. `tick` separates the
+gates: admitted with the mode off it answers E_INVAL, refused it answers E_PERM.
+The scenario waits for two lines from two processes: tapestryd's refusal line,
+which shows which gate fired, and the child's verdict line. They can arrive in
+either order, so one regex alternation collects both, because two separate
+arms could consume one of them unseen. Every alternative ends on fixed text or
+a line end: an open `[^\r\n]*` matches the moment its prefix arrives and keeps
+only the bytes then in the buffer, so the first version of the FAIL arm
+reported "tapestry-battery: FAIL co" (round 43 F1). The loop collects every
+refusal line's count until the verdict, and requires exactly 1, 2, 4, 8 (the
+child's refusals are the boot's first eight, and tapestryd says only those at a
+power-of-two count); it has an `eof` arm. Simulated with lines split across
+writes (work/nov03-mm1/sim43): the old FAIL arm lost the reason, the new one
+keeps it. The arm classifies each match on
+`expect_out(0,string)`, the whole match, never on a numbered group: expect 5.45
+leaves a group that took no part in a match at its previous value, so a test
+such as `expect_out(1,string) ne ""` stays true after any earlier regex set
+group 1, and the first version of this leg could therefore never see its
+verdict line (round 42, F1). That simulation fed each line in one write, so it
+could not see the open FAIL arm above; the real run (TM1, q-tm1) did.
+
+After `hold OK` the battery checks that determinism mode ends with the conn
+that turned it on: a second `/srv/tapestry` conn writes `test-mode on`, the ctl
+read must say so, the conn closes, and within 3 s the ctl read must say
+`test-mode off`. The scenario waits for `battery: test-mode ends with the conn
+that turned it on`; a battery FAIL in that window fails it with the guest's
+reason.
 
 ## Session media and backend verification
 
@@ -531,6 +815,41 @@ The fixture must use the explicit CI image (`HALCYON_SESSION=n`): automatic
 Halcyon login consumes the serial session and invalidates these serial-driving
 scenarios. The updated harness comment removes the obsolete Linux-only server
 restriction. Native Haul tests also pass 53/53 including live server interop.
+
+## Per-attempt pool fallback and readiness witness
+
+The sourced tools/lib/ci-pool.sh always populates the per-scenario destination
+before boot. A key-coherent snapshot supplies pristine state; otherwise each
+attempt copies the current base into its isolated slot and does not claim a
+pristine snapshot. LS_CI_POOL_RESTORE=0 seeds a missing slot from the base, then
+retains that scenario's mutations across retries for deliberate contamination
+reproduction. Missing sources and partial/failed copies refuse boot.
+
+The previous early returns for missing snapshots or opted-out restore left the
+slot absent even though run_attempt exported its path. QEMU then omitted the
+pool device and joey failed with ENODEV. The unchanged-image control reproduced
+this. tools/test-ci-pool.sh covers absent/coherent/stale snapshots, retry
+isolation, opt-out seeding/retention and failed-copy/missing-source refusal on
+Linux and macOS. The diagnostic no longer calls absent-snapshot runs shared.
+
+The readiness scenario runs the native worker probe and requires a live shell
+pipeline afterward. Its failure matcher waits for a complete diagnostic line;
+matching only the prefix previously stopped QEMU before a negative control's
+reason reached the log. No automatic retry is used for qualification. The gate
+honors the requested accelerator, so the same scenario can run under KVM/HVF.
+
+## Controlled native readiness fixture
+
+readiness-qualification and service-readiness-failure require a probe built with
+`--features readiness-qualification`, which a bake with `READINESS_QUAL=y`
+(`THYLACINE_READINESS_QUALIFICATION=1`, [[sub-substrate-build]]) produces, and the
+same variable set when they run.
+Absent the explicit fixture flag they exit 77 (SKIP, not PASS) before boot.
+The first controls before/after-poll schedules and acquisition rollback; the
+second uses the same CI Imperium enrollment as service-wire and checks registry
+recovery after a failing poster exits. Both require a live shell pipeline after
+the exact probe PASS line. Wrong feature/image builds fail, not silently skip.
+The failure probe is not a graphical compositor/Warden recovery test.
 
 LR-1 (2026-09-28) added a remote-realm leg to each Haul gate and a local one to
 `ergo-1`, every typed line piped through `tr a-z A-Z` so its echo cannot

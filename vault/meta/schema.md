@@ -48,6 +48,8 @@ R3. **The Record plane is append-only.** A Record note's body freezes when it
     lands. Corrections are new notes with `supersedes`. The only permitted
     later edits are the designated closure fields (§5.3), and only alongside a
     change note that links them.
+    A merge that takes the other side's note as it stands there edits nothing;
+    a third text does.
 
 R4. **Citations by symbol and test name, not file:line.** `file:line` rots;
     symbols and test names survive refactors and stay greppable. Line numbers
@@ -418,7 +420,9 @@ in this section (the R6 mirror-drift hazard applied to the schema itself),
 and never swap the frontmatter parser for a real YAML library: **the
 restricted subset is schema law** — scalars, single-line `[a, b]` flow
 lists, block `- item` lists, flow maps kept raw (presence-only); a
-multi-line flow list fails loudly rather than parsing.
+multi-line flow list fails loudly rather than parsing, and so does a key
+repeated within one block (a YAML reader keeps one of the values without a
+word, so an older `updated:` could win).
 
 Subcommands: `lint` (below; the hook runs `quaestor lint --staged`),
 `render` (rewrite generated view bodies), `closed <sub-id>` (the

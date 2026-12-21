@@ -2,14 +2,14 @@
 id: sub-kernel-burrow
 type: sub
 parent: moc-kernel-memory
-title: "The Burrow — a memory object with two refcounts and six backings"
-code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c"]
+title: "The Burrow — a memory object with two refcounts and eight backings"
+code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c", "kernel/test/test_shared_anon.c"]
 audit: hard
 guarded-by: [inv-i7, inv-i32, inv-i44]
-validated-by: [spec-burrow, spec-cow, spec-capacity, gate-smp]
+validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-10-19
+updated: 2026-11-19
 ---
 ## Purpose
 
@@ -26,8 +26,10 @@ until *both* reach zero.
 
 ## Contract
 
-**Creation** is per-backing-type and there are six of them, each returning a
-Burrow with `handle_count = 1, mapping_count = 0`:
+**Creation** is per-backing-type, each constructor returning a Burrow with
+`handle_count = 1, mapping_count = 0` (the table is the general ones; HOSTMEM,
+a PCI host-memory window, is minted by `burrow_create_hostmem` from a held
+PCI object):
 
 | constructor | backing | shape |
 |---|---|---|
@@ -37,11 +39,15 @@ Burrow with `handle_count = 1, mapping_count = 0`:
 | `burrow_create_file` | a byte range of a file, via a pinned Spoor | **sparse** |
 | `burrow_create_anon_lazy` | anonymous, demand-zeroed | **sparse** |
 | `burrow_create_code` | anonymous, demand-zeroed — identical to lazy anon (B-2a, 2026-10-07; one contiguous chunk before) | **sparse** |
+| `burrow_create_anon_shared(size, payer, exempt)` | anonymous, demand-zeroed — lazy anon's backing, with a payer record naming the creating space (operator votes 117 + 119, 2026-11-14) | **sparse**, shared by fork |
 
 **Refcounting** is four calls: `burrow_ref`/`burrow_unref` on the handle side,
-`burrow_acquire_mapping`/`burrow_release_mapping` on the mapping side. The
-mapping pair is not for general use — the VMA layer owns it — but is public so
-the lifecycle can be exercised in isolation against the model.
+`burrow_acquire_mapping` and the release on the mapping side — the VMA layer
+drops through `burrow_release_mapping_freed` and
+`burrow_release_mapping_settled_deferred`. The mapping calls are not for
+general use — the VMA layer owns them; the plain `burrow_release_mapping` is
+compiled only with the tests, which exercise the lifecycle in isolation against
+the model.
 
 **Mapping** is `burrow_map(p, v, vaddr, length, prot)` / `burrow_unmap`, which
 install and remove a VMA and take the mapping ref as a side effect.
@@ -68,9 +74,15 @@ pieces a protect cut, every refusal decided before the first release, and since
 B-1b speaking errno (`-T_E_NOMEM` for a hole, `-T_E_INVAL` for a mapping the
 release cannot apply to) for the phenotype `madvise` row and the Pouch wrapper
 -- the native `SYS_BURROW_DECOMMIT` still flattens to -1;
+`burrow_dontneed(p, vaddr, length)` (2026-11-14, the phenotype's
+`MADV_DONTNEED`) is the same core, `burrow_advise_release_in`, with shared
+ranges admitted: over an ANON_SHARED mapping it only uninstalls this space's
+leaves (a sharer's refunded, [[sub-kernel-vma]]) and releases no page, so the
+next touch maps the page that is there; the decommit (`MADV_FREE`, the native
+call) still refuses a shared range;
 `burrow_release_lazy_range_in(as, v, lo, hi)` is the per-mapping half the
 decommit and the range detach both loop over, returning the slots it released.
-`burrow_lazy_resident_count` is O(1) (the pagemap keeps the count) and
+`burrow_lazy_resident_count` (the tests' reader; production reads `burrow_lazy_footprint`) is O(1) (the pagemap keeps the count) and
 `burrow_lazy_footprint` adds the map's node pages to it.
 `burrow_image_resident_count(v)` / `burrow_image_strip(v, want)` are the FILE-side
 pair the Image cache's reclaim uses (the round-2 close, below): the resident
@@ -140,13 +152,14 @@ deliberately so: it is the tripwire for a future caller that frees without it.
 ### Eager and sparse are two different lifetimes
 
 Two types hold **one contiguous chunk** in `pages` with an `order`; the free
-arm calls `free_pages` once. Three types hold a **sparse per-page slot table** --
+arm calls `free_pages` once. Four types hold a **sparse per-page slot table** --
 the pagemap `pm` ([[sub-kernel-pagemap]]; B-1a' replaced the flat `filepages`
 array), each slot absent until faulted in, its nodes allocated as slots fill and
 charged to the mapping address space for ANON_LAZY and CODE (uncharged for FILE, the
-Image cache's posture; a FILE map's PAGES are charged to each space that maps
+Image cache's posture, and for ANON_SHARED, whose map outlives any one sharer; a
+FILE map's PAGES are charged to each space that maps
 them, per leaf, by the fault -- [[sub-kernel-fault]]) -- and the free arm destroys it, putting every resident
-page (a plain free for FILE, a COW put for ANON_LAZY and CODE) and freeing the nodes.
+page (a plain free for FILE and ANON_SHARED, a COW put for ANON_LAZY and CODE) and freeing the nodes.
 
 **CODE moved from the first group to the second at B-2a (2026-10-07).** A JIT
 region is a reservation -- JavaScriptCore reserves its whole pool at startup
@@ -167,7 +180,7 @@ That split is the reason the type-dispatched free arm exists at all, and it is
 also why the per-type **liveness check** on every mapping acquire reads a
 different field per type: `pages` for the contiguous types, the held hardware
 object for the foreign ones, the pinned Spoor for file-backed, `pagemap_live`
-for lazy-anon. For the sparse types an EMPTY map is the normal freshly-mapped
+for lazy anon, code and shared anon. For the sparse types an EMPTY map is the normal freshly-mapped
 (or fully decommitted) state, not a use-after-free — so their check is on the
 map's liveness, not its contents.
 
@@ -292,13 +305,30 @@ under the caller's `as->lock` — and qualifies on `freed || shared_out`, readin
 at drop time rather than before the drop can only **add** a reason to settle,
 never miss one that mattered.
 
+**One implementation per decision (AS-R9 self-audit).** The first cut of this
+repair left the `{0,0}` dual-counter decision written *twice* — once in
+`burrow_unref_freed` / `burrow_release_mapping_{freed,deferred}` and again in the
+settled forms — which is the same drift hazard the claim refactor above exists to
+avoid, reintroduced one layer down. It also left
+`burrow_release_mapping_deferred` with no callers at all, since
+`vma_free_deferred` had moved to the settled path. The two unsettled forms that
+have callers are now thin wrappers over the settled ones (the mapping-freed form
+adding only the inline free its non-deferred contract promises), so each decision
+has exactly one copy and a caller that holds no charge record still has a name to
+call that does not make it pass NULLs; the callerless deferred one was deleted
+(the AS-R9 backport's audit, P3-1). The settled forms carry the *historical* extinction
+bodies, so the wrappers' messages are unchanged; none of those bodies is in the
+`tools/test-fault.sh` matched set, so they are prose rather than tooling ABI.
+
 Five callers were migrated: `loom_drop_pin_settling`, Loom's displaced
 registered-buffer pins, Weft's share unregister and owner orphan sweep, and the
 eager-ANON arm of `vma_detach_range_in` (through `vma_free_settled_deferred`,
 of which `vma_free_deferred` is now the no-payer wrapper — [[sub-kernel-vma]]).
 On main the stand-alone `burrow_charge_claim`, `burrow_charge_restore` and
-`burrow_is_shared_out` were then **deleted** rather than kept: `SYS_JIT_DESTROY`
-settles by footprint since B-2a and never used them, so after the migration
+`burrow_is_shared_out` were then **deleted** rather than kept (corona, which
+had kept the pair for its older `SYS_JIT_DESTROY`, took the deletion when it
+merged main on 2026-10-21): `SYS_JIT_DESTROY` settles by footprint since B-2a
+and never used them, so after the migration
 nothing called them, and a claim that can be taken outside a drop is the
 primitive this defect was made of.
 
@@ -339,6 +369,134 @@ A nonzero claim also replaced the older "is this an eager anon VMA" boolean
 outright, and is **strictly narrower**: an eager region that was never charged
 now refunds nothing instead of a recomputed occupancy. Attribution rather than
 an enumeration of shapes.
+
+### A private image's payer record (2026-11-13; operator vote 118)
+
+The charge record above is keyed by an address-space id and settled by the
+drop that frees the region. That serves an eager region with one holder. A
+private FILE Burrow (vote 114) needs more. Its pages are charged as faults
+mint them, possibly by a forked holder that cannot name the payer by id, and
+its last mapping may be any holder's. So it carries its own record:
+`payer_record`, `payer`, `payer_charge_pages`, `payer_exempt`, and
+the `paid_next`/`paid_prev` links of the payer's list
+`AddrSpace.paid_burrows`. Every field but `payer_record` lives under one global
+leaf lock, `g_payer_lock`. It is global because a dying space must reach
+every record that names it without taking the Burrows' locks in some order,
+and it costs nothing visible because a mint is a 9P read away. Nothing is
+acquired inside it; the charge and refund are the space counter's CAS loops.
+
+The invariant: `payer_charge_pages` is the Burrow's resident page count (for
+ANON_SHARED, plus its pagemap's node pages, operator vote 121) plus at
+most one page per address space that a fill has charged and is installing
+(charge and install in one hold of the faulting space's `as->lock`, no sleep
+between -- one in flight per space; a shared anonymous Burrow, below, can have
+several spaces mid-mint at once), and a non-NULL `payer` has paid exactly
+`payer_charge_pages`. The law is [[spec-payer]]'s, model-checked since
+2026-11-14 for both classes.
+
+- `burrow_payer_set` marks the Burrow record-paid and links the payer, once,
+  before the Burrow is published. It admits FILE and ANON_SHARED only and
+  extincts on any other type.
+- `burrow_mint_charge` charges up to `want` pages to the payer, cut to its
+  headroom, and adds them to the record. A lapsed record is first handed to the
+  faulter, which is charged the whole residency as well. The cap binds unless
+  both the payer and the faulter are exempt (audit round 34 F6: the payer's
+  recorded exemption alone used to waive it for any holder). Callers charge a
+  page right before installing it, never across a read (round 34 F1).
+- `burrow_mint_headroom` answers how many of `want` the same charge could
+  take now, charging nothing; the cluster sizes its window with it.
+- `burrow_record_install` (the ANON_SHARED fault, vote 121, and a private
+  image's FILE fills, vote 124) installs a minted page with
+  the nodes its slot's path lacks charged through the record as well, all of
+  them or none (`pagemap_install_paid` with the record as the node payer), on
+  a mint's terms: the same payer choice, so a node charge can hand a lapsed
+  record over and the caller adopts after it too; a node a racer made
+  unnecessary is refunded like a loser's mint. No path takes a slot out of a
+  record-paid Burrow, so its nodes live until `pagemap_destroy`, and the free
+  refunds them with the record. A private image is never cached, so the
+  image-cache strip never takes its slots either.
+- `burrow_mint_refund` takes back mints that did not end resident, from
+  the record and from whoever pays now. A hand-over charged the new payer the
+  whole record, so the refund always belongs to the current payer.
+- The FILE and ANON_SHARED free arms (`burrow_payer_release`) refund the
+  record whole to the current payer and unlink it.
+- `burrow_payers_lapse` runs in `addrspace_destroy` after the drain
+  ([[sub-kernel-addrspace]]). Every record still naming the dying space drops
+  its payer and keeps its count, so the pointer never outlives the descriptor,
+  and the next mint hands the record over.
+- `burrow_map_in` marks a fresh mapping into the payer's space as a payer
+  mapping (`vma_payer_mark_fresh`, [[sub-kernel-vma]]).
+
+What a lapsed record leaves -- resident pages no live space pays for until a
+survivor mints -- is the residue ARCH section 28 I-32 states, bounded per
+survivor by the private images and shared anonymous Burrows it maps.
+
+### Shared anonymous memory (2026-11-14; operator votes 117 + 119)
+
+`BURROW_TYPE_ANON_SHARED` is the memory a fork shares: the phenotype's
+`MAP_SHARED|MAP_ANONYMOUS` and a shared `/dev/zero` map through a descriptor
+open for writing ([[sub-kernel-vivarium]]). Its backing is ANON_LAZY's -- a
+pagemap, demand-zero -- and it is a TYPE, not a flag on a lazy Burrow,
+because every private-lazy test in the tree is `type == BURROW_TYPE_ANON_LAZY`
+(`vma_is_cow`, `burrow_clone_cow`, `lazy_release_admits`, `extend_admits`,
+populate, swap), so each refuses shared memory by default; the census before
+the build found every other admission (the share, Loom, weft) fails closed for
+a new type as well. Admitted where it was named on purpose: the acquire's
+liveness arm, the free, `reprotect_admits`, the DONTNEED arm of the release
+core, `burrow_lazy_resident_count` and the tests' slot reader.
+
+`burrow_create_anon_shared(size, payer, exempt)` is the lazy constructor with
+the type, then `burrow_payer_set(v, payer, exempt)`: vote 119 is "the creator
+pays", vote 118's record extended. The creating space pays every page any
+sharer mints; its own leaves are free (its mappings carry `VMA_FLAG_PAYER`);
+every other sharer pays one page per leaf it installs, refunded at every
+uninstall ([[sub-kernel-fault]], [[sub-kernel-vma]]). The payer's death lapses
+the record; the next sharer to mint is charged the residency plus its page and
+its mappings are adopted. An unmap never releases a shared page, whoever's
+mapping it is -- a sharer's unmap cannot know whether another space still maps
+the page -- so the pages go at the free and not before ([[inv-i7]]). The free
+arm refunds the record whole to whoever pays now (the last mapping may be any
+sharer's), then destroys the map with a plain page free: the pages are this
+Burrow's alone, because a fork shares the Burrow and never clones it
+([[sub-kernel-addrspace]]), and the map's nodes were charged to no space
+until operator vote 121 put them in the record.
+
+The witnesses are `kernel/test/test_shared_anon.c`, each driving the real
+paths (the phenotype's mint core, the fault arm, `addrspace_clone`, the munmap
+and madvise cores) and taking a floor under every count it compares back to a
+baseline: `shared_anon.fork_shares_the_page` (one physical page behind both
+leaves; the private map beside it, one variable away, gets a copy; the fork
+charges the child the private clone's footprint and nothing for the shared
+page),
+`creator_pays_every_mint`, `unmap_keeps_the_page`, `detach_keeps_the_page` (the
+whole-mapping `burrow_unmap` reaches the release with no type check of its own,
+where the munmap's range detach checks first, so the release's admission is
+all that keeps a sharer's page; added 2026-11-14 after procs7's MS7 showed no
+test reached that caller), `creator_death_hands_over`,
+`install_loser_refunds` (a probe runs the rival's fault between the loser's
+charge and its install), `protect_split_keeps_payer`,
+`dontneed_keeps_contents`, `refused_mint_refunds` (a full pool before the
+page, and before the map's first node, and a payer capped one page short of
+that node: each refusal takes the mint back), `nodes_paid_by_record` (vote
+121: across a two-level map the record and the payer's count hold every
+node, the child pays only its leaf, and the free refunds it all) and
+`node_charge_hand_over_adopts` (the creator pays when the child faults; the
+payer lapses inside the mint, so the node charge makes the hand-over and the
+fault adopts again), `node_charge_takes_all_or_none` (audit round 36 F2: a
+payer with room for the page and one of a path's two nodes is refused whole,
+and neither the record nor the payer keeps a part) and
+`node_leftovers_refunded` (round 36 F2: the pagemap probe lets the child build
+the path in the first installer's window, and the first installer refunds the
+two nodes it no longer needs).
+
+**No share record on the Burrow (operator vote 122, 2026-11-14; DEBUG-FS-DESIGN
+3.4).** Vote 120's first build kept the image guards of every sharer on each
+ANON_SHARED Burrow (`share_caps`, `share_guards`, `share_spaces`), found by a walk
+of the target's mappings; audit round 36 F1 showed that walk unbounded, and the
+record moved to the share family of the address spaces
+([[sub-kernel-addrspace]], [[sub-kernel-proc]]). A Burrow carries nothing for the
+image join; its type alone (`BURROW_TYPE_ANON_SHARED`) is what `vma_insert_in`
+counts.
 
 ### The cross-Proc share
 
@@ -399,8 +557,8 @@ unchanged and merely costs the range a re-fault. A resident page keeps its slot
 and its charge across a protect to none, as Linux keeps a `PROT_NONE`
 mapping's contents; returning pages is `burrow_decommit`'s job.
 
-The precheck admits ANON, ANON_LAZY and FILE only (`reprotect_admits`, in
-[[sub-kernel-vma]]). CODE is the I-42 pair -- one charge, two aliases, neither
+The precheck admits ANON, ANON_LAZY, ANON_SHARED and FILE only
+(`reprotect_admits`, in [[sub-kernel-vma]]). CODE is the I-42 pair -- one charge, two aliases, neither
 a plain mapping -- and MMIO / DMA / HOSTMEM are [[inv-i34]] windows whose
 permissions were conferred, not chosen. X is never a target; the mechanism
 refuses it in the precheck and the boundary refuses it before any lookup.
@@ -423,6 +581,8 @@ which clears every cursor it set before it unlocks, on every outcome -- a
 cursor that outlived the clone would name a Burrow a failed child's drain may
 already have freed. Nothing else reads it ([[sub-kernel-addrspace]] owns the
 clone; `cow.clone_dedupes_split_pieces` counts exactly two holders per page).
+An ANON_SHARED Burrow never reaches the cursor: the fork maps the source
+itself, every piece of it ([[sub-kernel-addrspace]]).
 
 The clone's slot table is a `pagemap_mirror` (B-1a'): `burrow_clone_cow(src, exempt)`
 allocates the struct, an empty map of the same count, and a pool of exactly
@@ -439,6 +599,13 @@ shares taken. The header says the caller charges the clone's footprint
 ref lands; as built `clone_one_vma` charges the resident count only, so the
 clone's nodes are uncharged ([[sub-kernel-pagemap]] Seams).
 
+`burrow_create_file` names the system cache as its map's node sponsor: [[sub-kernel-pagemap]].
+
+`burrow_create_file` also takes the Burrow's **exec class** (`file_exec`, the
+Image key's `exec`): the fault arm syncs every page filled into an exec-class
+Burrow, and `vma_args_ok` refuses an executable mapping of a FILE Burrow
+outside the class (audit round 32 F2; [[sub-kernel-fault]], [[sub-kernel-vma]]).
+
 ## Data structures
 
 `struct Burrow`: magic, type, size, page count, the lock, the two counts, the
@@ -447,8 +614,10 @@ charge record (`charge_as_id` / `charge_pages` / `shared_out`), B-1a's
 source's lock during one clone -- NULL at all other times), and then a
 union-by-convention of per-type fields — `pages`/`order` for contiguous
 backings, a hardware-object pointer and PA for the foreign ones, a Spoor plus
-file offset plus cache-key scalars for file-backed (`file_devno` is the whole
-64-bit devno, as [[sub-kernel-image]]'s key requires), the pagemap `pm` (32
+file offset plus, for file-backed, the file's identity, which the maps listing
+reads (`file_devno`, the whole 64-bit devno, and `file_qid_path`; the Image
+cache's key is read from the Spoor, [[sub-kernel-image]]; round 6 F10 retired
+`file_qid_vers` and `file_dc`, written at create and read by nothing), the pagemap `pm` (32
 bytes, embedded) shared between file-backed and lazy-anon
 ([[sub-kernel-pagemap]]).
 
@@ -500,7 +669,11 @@ reclaim-safe 1.
 
 [[inv-i7]] — the pages live iff at least one count is above zero. Both
 directions are failures: freeing early is a use-after-free, freeing late is a
-leak, and the model checks it as an iff for that reason.
+leak, and the model checks it as an iff for that reason. For ANON_SHARED that
+iff is the whole of the page lifetime: no unmap, decommit or DONTNEED releases
+a shared page, only the free does ([[spec-payer]]'s `NoFreedLeaf`; its
+`BUGGY_UNMAP_RELEASES` keeps every book exact while freeing a page a peer
+still maps, which is why the law is not an accounting one).
 
 [[inv-i32]] participates through `burrow_backing_pages`: this layer is where a
 Proc's page charge is computed, and the eager types charge occupancy at create
@@ -557,8 +730,8 @@ the page). Both have a named buggy cfg in [[spec-cow]].
 
 Constructors return NULL on allocation failure, having released anything they
 took. `burrow_map` returns -1 on misalignment, zero length, an address-space
-overflow, an address above the user ceiling, a W+X protection, a VMA overlap, or
-allocation failure — and `-T_E_NOMEM` when the address space is at its VMA cap
+overflow, an address above the user ceiling, a W+X protection, or a VMA overlap —
+and `-T_E_NOMEM` when the slab has no Vma or the address space is at its VMA cap
 (the resource refusal reported as one since B-1a' round 4, F18) — with no state
 changed on any of them.
 
@@ -649,6 +822,27 @@ is ever *about* the preamble.
 The model is three types behind for the same reason, and that gap is
 substantive rather than cosmetic: it predates the sparse backings entirely. See
 [[spec-burrow]] for what that does and does not leave unproven.
+
+## Exact payer retained after process exit (AS-2a)
+
+The settled drops take the exact live AddrSpace instead of consulting a Proc
+(`burrow_unref_settled` is the Proc wrapper). The asynchronous caller holds a
+descriptor pin, and since AS-R9 it settles
+through the drop itself: `burrow_unref_settled_in(b, as, &refund)` takes the
+record inside the hold that decides finality, so only the drop that destroys the
+storage refunds, exactly once, to the pinned address space. (This section first
+prescribed claim before the release and restore on a nonfinal drop; AS-R9 showed
+that shape writes through a freed Burrow when another holder's final drop lands
+between the two.) The leaf lock and claim-once semantics are unchanged; no PID
+lookup or successor image can receive the refund. A native test destroys the
+Proc, rejects a fresh address space as payer, and settles the pinned original
+account after the last buffer release; tests read a live record under its
+leaf lock rather than claiming it. The stand-alone claim/restore pair, in both
+its Proc form and the exact-AddrSpace `_in` form AS-2a added for this cleanup,
+is deleted (above). The legacy shared-out
+detach policy is unchanged, and the new MM hierarchy is not implemented here.
+Evidence is in ASYNC-SERVICE-SELF-REVIEW.md, whose claim/restore paragraph
+AS-R9 superseded (noted there).
 
 ## Provenance
 
@@ -770,6 +964,23 @@ when their leaves went ([[sub-kernel-vma]]), and an idle image has none. The
 protect, the unmap, the decommit and the detach's phase 2 clear their leaves
 through `vma_uninstall_range_in` now, mapping by mapping, so a FILE mapping's
 refund lands on the right counter.
+
+## The test file is claimed, not newly described (2026-10-07)
+
+`kernel/test/test_burrow.c` was UNOWNED -- `quaestor owner` put it among the 109
+unclaimed files under `kernel/test`, which is how a test file ends up describing
+a surface nobody is responsible for. It is claimed here because this dossier owns
+the code it exercises, which is the convention the memory dossiers already follow
+(vma, fault, addrspace and pagemap each claim their own).
+
+Nothing new is asserted by the claim: the five AS-R9 witnesses it added --
+`settled_drop_retains_nonfinal_charge`, `settled_drop_exact_payer`,
+`settled_mapping_drop_defers_free`, `unmap_failure_leaves_mapping_attached`,
+`unmap_interior_start_refused` -- are already described above, each beside the
+arm of the repair it pins. What changes is that churn in that file now flags THIS
+dossier, which is the point of ownership.
+
+`burrow_map_in` answers `-T_E_NOMEM` for a Vma the slab refused and for the VMA cap, and `-1` for an argument the caller got wrong or an overlap. Exec reads that `-1` as the image's fault, and a shell runs a file at fault as a script.
 
 ## The lazy bias and the extension (2026-10-19, B-3e vote 2)
 

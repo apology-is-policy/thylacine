@@ -1,0 +1,250 @@
+#!/usr/bin/expect -f
+# ls-graphical-sak-pointer -- what the pointer did across a trusted-path
+# episode is no program's.
+#
+# An absolute device says where the pointer is, and the compositor makes a
+# program's motion out of two positions that follow each other. A trusted-path
+# episode comes between two positions: the seat's owner gathers nothing for
+# the compositor while it is on, and the compositor forgets the position
+# before it when the seat comes back, which it learns from the reply that
+# carries the first events after it. So the first position after an episode
+# is a place, and the one after that is its own motion and nothing more.
+#
+# One boot of the session image on a 1280x800 display at scale 100, a plain
+# fixture zoomed over it (`tapestry-battery --rel-watch`: it says each
+# relative motion its surface is handed, and a numbered mark at Enter):
+#
+#   before:  the pointer is put at 200,400 and then at 360,400. The fixture
+#            says one motion, 160 0.
+#   during:  secure attention with nothing pending. On the trusted screen the
+#            pointer goes to 1000,400, and Enter ends the episode. The fixture
+#            says nothing: no motion, and no mark for an Enter that was the
+#            trusted screen's.
+#   after:   the compositor says the seat is back. The pointer is put at
+#            1040,400 and then at 1200,400, and the first thing the fixture
+#            says is one motion, 160 0. Counted from 360 the first position
+#            would have been a motion of 680, the pointer's way across the
+#            trusted screen; counted from the position made on the trusted
+#            screen, 40. Then Enter: the fixture says its first mark. Then
+#            Escape: it says it is done, and nothing between the two.
+#
+# The fixture is handed its events in the order the compositor made them, and
+# after the episode every line it says is read, in order. That is what makes
+# "no motion" and "no Enter" readings. What a broker that had kept the
+# episode's input would hand on, it hands on with the first events after the
+# seat's return, before anything pressed or moved after it: the trusted
+# screen's Enter would be a mark said before the motion, which is why the
+# positions come first and the key after them.
+#
+# What it cannot see. While the episode is on, the compositor's pass sits in
+# a request the seat's owner parks (the logs say so), so no drain is read
+# then: the leg during the episode holds because of that, not because the
+# compositor hands a drain at a phase that is not 0 to no program, and that
+# rule (`SeatEpoch`'s `Episode` and `away`) has host tests and mutants only.
+# The owner's first reply after the return carries no events (the restoring
+# arm clears them), so the reading that finds the seat back never comes with
+# this scenario's positions, and a compositor that handed a drain's events
+# on before reading its seat would pass too. The fixture says motion, Enter
+# and Escape: another key, a button, a release, or a program other than the
+# focused one would go unseen.
+#
+# Requires the session image:
+#   THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_SERIAL_SAK) 0
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+proc key {chord} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} {
+        lc_fail $e
+    }
+    after 700
+}
+proc type {text} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp $text} e]} {
+        lc_fail $e
+    }
+}
+# The tablet's axis value whose pixel, as the compositor scales it to a
+# 1280x800 screen, is exactly x,y.
+proc move {x y} {
+    global repo qmp
+    set ax [expr {min(32767, ((2*$x+1)*32767)/(2*1279))}]
+    set ay [expr {min(32767, ((2*$y+1)*32767)/(2*799))}]
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -p "abs $ax $ay"} e]} {
+        lc_fail $e
+    }
+    after 700
+}
+# The next line this scenario reads of the fixture's, the compositor's or
+# corvus's, whichever comes first in the stream. One pattern: expect takes the
+# first ARM that matches anywhere in what it has read, not the first LINE, so
+# an arm a line later would swallow the line before it.
+proc next_line {what} {
+    set line ""
+    lc_within 30 {
+        -re {(rel-watch: rel -?\d+ -?\d+|rel-watch: mark \d+|rel-watch: done|corvus: imperium: SAK with nothing pending|tapestryd: seat back generation=\d+)[^\r\n]*[\r\n]} {
+            set line $expect_out(1,string)
+        }
+        -re {EXTINCTION:} {
+            lc_extinction_fail "$what"
+        }
+        timeout {
+            lc_fail "30s without $what"
+        }
+        eof {
+            lc_fail "EOF waiting for $what"
+        }
+    }
+    return $line
+}
+# The next of those lines must be the motion dx,dy.
+proc motion {dx dy what} {
+    set line [next_line "the motion $dx $dy ($what)"]
+    if {[regexp {^rel-watch: rel (-?\d+) (-?\d+)$} $line -> gx gy]} {
+        if {"$gx $gy" ne "$dx $dy"} {
+            lc_fail "$what: the fixture was handed a motion of $gx $gy, not $dx $dy"
+        }
+    } elseif {[string match "rel-watch: mark *" $line]} {
+        lc_fail "$what: the fixture said a mark where a motion of $dx $dy was due"
+    } else {
+        lc_fail "$what: read '$line' where a motion of $dx $dy was due"
+    }
+    lc_pass "$what: a motion of $dx $dy"
+}
+
+lc_boot
+set timeout $lc_boot_timeout
+expect {
+    -ex "Thylacine login: " {
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "boot"
+    }
+    timeout {
+        lc_fail "no login"
+    }
+    eof {
+        lc_fail "EOF before login"
+    }
+}
+lc_raw_send "michael\r" "login user"
+expect {
+    -ex "password: " {
+    }
+    timeout {
+        lc_fail "no password prompt"
+    }
+    eof {
+        lc_fail "EOF before password"
+    }
+}
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+expect {
+    -ex "login: session compositor (halcyond) spawned" {
+    }
+    -ex "Thylacine textual shell" {
+        # A lever the image lacks is a SKIP, never a FAIL.
+        puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session\
+ compositor. Bake with: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+        lc_quit
+        exit 77
+    }
+    timeout {
+        lc_fail "no graphical session"
+    }
+    eof {
+        lc_fail "EOF at session start"
+    }
+}
+set timeout 60
+expect {
+    -re {halcyond: status bar [^\r\n]*running false panes 2} {
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "session"
+    }
+    timeout {
+        lc_fail "welcome and shell did not become ready"
+    }
+}
+
+after 1200
+type "tapestry-battery --rel-watch\n"
+lc_expect "rel-watch: ready" "the motion fixture"
+key meta_l+f
+
+# Before: a place, and then a motion of its own.
+move 200 400
+move 360 400
+motion 160 0 "before the episode"
+
+# During: the pointer moves on the trusted screen, and Enter ends an episode
+# with nothing pending. Corvus's line and the compositor's come from two
+# processes, in either order.
+key ctrl+alt+f10
+lc_expect "lictor: trusted scanout active generation=" "the trusted screen is up"
+move 1000 400
+key ret
+set ended 0
+set back 0
+while {!($ended && $back)} {
+    set line [next_line "the episode's end and the seat's return (ended=$ended back=$back)"]
+    if {[regexp {^rel-watch: rel (-?\d+) (-?\d+)$} $line -> gx gy]} {
+        lc_fail "a motion of $gx $gy reached the fixture while the trusted screen was up"
+    } elseif {[string match "rel-watch: mark *" $line]} {
+        lc_fail "the trusted screen's Enter reached the fixture: it said a mark before the episode's end and the seat's return had both been read"
+    } elseif {[string match "corvus: *" $line]} {
+        set ended 1
+    } elseif {[string match "tapestryd: seat back *" $line]} {
+        if {$back} {
+            lc_fail "the seat was said to be back twice for one episode"
+        }
+        set back 1
+    } else {
+        lc_fail "read '$line' while the episode's end and the seat's return were due"
+    }
+}
+lc_pass "the episode ended, the compositor said the seat is back, and the fixture was handed nothing"
+
+# After: two positions before any key. The first line the fixture says must
+# be the second position's motion.
+move 1040 400
+move 1200 400
+set line [next_line "the fixture's first line after the episode"]
+if {[string match "rel-watch: mark *" $line]} {
+    lc_fail "the trusted screen's Enter reached the fixture: it said a mark after the seat came back, and no key had been pressed since"
+} elseif {[regexp {^rel-watch: rel (-?\d+) (-?\d+)$} $line -> gx gy]} {
+    if {"$gx $gy" eq "680 0"} {
+        lc_fail "the first position after the episode was handed on as a motion of 680 0: 680 0 is the pointer's way across the trusted screen"
+    } elseif {"$gx $gy" eq "40 0"} {
+        lc_fail "the first position after the episode was handed on as a motion of 40 0: it was counted from the position made on the trusted screen"
+    } elseif {"$gx $gy" ne "160 0"} {
+        lc_fail "after the episode the fixture's first motion is $gx $gy, want 160 0"
+    }
+} else {
+    lc_fail "after the episode the fixture's first line is '$line', want a motion of 160 0"
+}
+lc_pass "the first position after the episode is a place and the second its own motion: 160 0, with no mark and no motion before it"
+
+# The first Enter the fixture is handed is the one pressed now, and it is
+# handed nothing between that and its exit.
+key ret
+set line [next_line "the fixture's mark after the episode"]
+if {$line ne "rel-watch: mark 1"} {
+    lc_fail "after the episode's motion the fixture said '$line', want its first mark"
+}
+key esc
+set line [next_line "the fixture's exit"]
+if {$line ne "rel-watch: done"} {
+    lc_fail "after its first mark the fixture said '$line', want its exit: it was handed more than was pressed after the episode"
+}
+lc_pass "the Enter pressed after the episode is the fixture's first, and nothing follows it"
+lc_pass "the pointer's way across a trusted episode reached no program"
+lc_quit

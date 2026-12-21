@@ -3,7 +3,7 @@ id: sub-kernel-dev
 type: sub
 title: "The Dev vtable and the bestiary — the interface every namespace resolves through"
 parent: moc-kernel-namespace
-code: ["kernel/dev.c", "kernel/include/thylacine/dev.h", "kernel/devnone.c", "kernel/null.c", "kernel/zero.c", "kernel/full.c"]
+code: ["kernel/dev.c", "kernel/include/thylacine/dev.h", "kernel/devnone.c", "kernel/null.c", "kernel/zero.c", "kernel/full.c", "kernel/test/test_dev.c"]
 audit: light
 guarded-by: []
 validated-by: [gate-smp]
@@ -12,20 +12,26 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-11-02
+updated: 2026-11-19
 ---
 ## The lock slots (B-3h2, 2026-10-29)
 
 Five slots serve [[sub-kernel-filelock]] (ARCH 9.6.11):
 - `lock(c, type, start, len, test)` acts as the open file `c` and never
-  waits. A conflict is `-T_E_AGAIN`.
+  waits on a conflict: a conflict is `-T_E_AGAIN`. An unlock that could not be
+  sent for want of memory is sent again, after a wait only a death ends, until
+  the server answers it or drops the owner's locks anyway (2026-11-06). In an
+  exit's close it is sent once, and what it owes goes to a closer while another
+  reference holds the open, and otherwise with the fid's clunk (2026-11-09).
 - `lock_owner(c, &err)` mints an unpublished Spoor naming the same file
   through its own fid: the Proc owner.
 - `lock_same_file(a, b)` is non-blocking. It is asked only of two Spoors of
   the same Dev.
 - `lock_sync(c, DEV_LOCK_SYNC_RELEASE)` lands `c`'s staged writes, for any open
   of the file in the Proc, before a
-  release.
+  release. A flush a caught note cancelled answers `-T_E_INTR` with the thread's
+  `note_call_unwound` still set and the run staged, and a lock call then answers
+  EINTR ([[sub-kernel-filelock]]).
 - `lock_ident(c)` learns once which file `c` names, and can answer ESTALE.
 - `wstat_bind(c)` readies `c` before SYS_WSTAT reads the stat its policy judges,
   so that stat is the file's own rather than its state at open. A failure refuses
@@ -100,12 +106,12 @@ Spoor is clunked -- a clunk frees the Dev-private struct holding the cause.
 ```c
 int          dev_register(struct Dev *d);       // appends; EXTINCTS on any rejection
 void         dev_init(void);                    // spoor_init + register + walk ->init()
-struct Dev  *dev_lookup_by_dc(int dc);          // NULL if absent
-struct Dev  *dev_lookup_by_name(const char *);  // NULL if absent
-int          dev_count(void);                   // registered, excluding the sentinel
+struct Dev  *dev_lookup_by_dc(int dc);          // NULL if absent (tests build only)
+struct Dev  *dev_lookup_by_name(const char *);  // NULL if absent (tests build only)
+int          dev_count(void);                   // registered, excluding the sentinel (tests build only)
 
 struct Spoor *dev_simple_attach(struct Dev *d, u8 qtype);   // alloc + qid{0,0,qtype}
-struct Spoor *dev_simple_open(struct Spoor *c, int omode);  // set COPEN + mode
+struct Spoor *dev_simple_open(struct Spoor *c, int omode);  // set COPEN + mode, offset 0
 void          dev_simple_close(struct Spoor *c);            // clear COPEN
 
 extern struct Dev *bestiary[];                     // BESTIARY_MAX + 1, NULL-terminated
@@ -119,14 +125,19 @@ bestiary, a `.wstat_native` slot on a Dev that does not set
 are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
-**Sixteen of the 30 slots are mandatory; fourteen are NULL-permitted.**
+**Sixteen of the 40 slots are mandatory; twenty-four are NULL-permitted.**
 The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
-`open_cached`, `fsync`, `readdir`, `rename`, `unlink`, `readlink`, `remote`,
-`poll`, and the remote-readiness triple `poll_snapshot` / `poll_snapshot_release`
-/ `poll_arm`. A NULL slot has a defined meaning per slot, and the
+`open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
+`readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
+`poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
+the five lock slots, `wstat_bind`, `fd_close`, `lock_held` and
+`content_versioned` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
-`fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP and a NULL
+`fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL
+`fsync_report` tells a ring FSYNC nothing (vote M32: what a Loom FSYNC whose
+Tfsync succeeded is told; called under the 9P client's lock, so it takes only
+a leaf lock and never blocks), and a NULL
 `stat_native` makes `SYS_FSTAT` answer -T_E_IO. So one absent slot is a
 graceful default and another is a hard refusal, and only the header says
 which.
@@ -210,10 +221,21 @@ register outside `dev_init` — `devpipe` from `pipe.c` and `dev9p` from
 
 **The simple-leaf helpers** exist because most kernel Devs are one
 file: `dev_simple_attach` allocates and stamps a qid of `{path 0,
-vers 0, type qtype}`; `dev_simple_open` sets `COPEN` and records the
-mode; `dev_simple_close` clears `COPEN`. `dev_simple_open` is
-deliberately idempotent — re-opening updates the mode, matching the
-Plan 9 idiom.
+vers 0, type qtype}`; `dev_simple_open` sets `COPEN`, records the
+mode and starts the cursor at 0; `dev_simple_close` clears `COPEN`.
+The cursor is Plan 9's `devopen`: every open's caller (stalk's quarry,
+the single-hop walk-open, a union member's root) opens a walk clone,
+and `spoor_clone` copied the source's offset. Before 2026-11-13 it was
+left there: an `openat` from a `/proc` directory a readdir had read
+started `status` at the readdir cookie's byte, and a mounted `/ctl/procs`
+whose reader had read into it was crossed at that reader's offset (audit
+round 29 F1). dev9p and devsrv already started at 0; devenv's open went
+through `dev_simple_open` and carried the offset too (only its create
+reset it), so this fixes it with the rest. devcap (write-only control
+files) and devpipe (streams) do not read by offset, and devnone never
+opens. `devproc.open_rewinds` walks from a root whose
+offset is a readdir cookie, checks the clone carried it, and requires
+the opened `status` to start at 0 and read from its first line.
 
 **`devnone`** is the no-op Dev (`dc='-'`), registered first, and it is
 better than it looks. Its documented role is an audit guard — "any
@@ -264,13 +286,27 @@ is matched on `dc` alone, the conservative direction. A NEW per-walk
 stamper that leaves the flag false makes the shed drop live mounts, which
 is why the flag is opt-in to the *unsafe* behaviour's accommodation and
 the assigners of `devno` are an enumerated set.
-`no_file_mapping` (2026-10-28) says this Dev's files back no file
-mapping: both mapping cores refuse it with `ENODEV`, after the exec floor
-(an executable mapping answers `EPERM` first, Linux's order) and before
-the Image cache.
-`devenv` sets it, because a variable has no version (the Image cache keys
-pages on `qid.vers`) and its open Spoor holds the environment it was opened
-in, which a cached mapping would keep alive past every handle.
+`may_back_mapping` says this Dev's files may back a file mapping; every
+other Dev's files are refused by both mapping cores with `ENODEV`, after
+the exec floor (an executable mapping answers `EPERM` first, Linux's
+order) and before the Image cache. It is opt-in, as `may_back_exec` is
+(operator vote 113, 2026-11-13; it replaced the opt-out `no_file_mapping`
+of 2026-10-28), and only dev9p and devramfs set it. The Image cache keys
+pages on (dc, devno, qid.path, qid.vers), holds a Spoor reference past the
+mapper and past every close, and serves a later mapper of the same key the
+bytes the first mapper's Spoor read. So a Dev whose files keep state per
+open or render per reader stays out: devenv's variables have no version and
+their Spoor holds an environment, a `/ctl/procs` open file holds a snapshot
+page rendered for its reader, a pipe end holds its ring, a `/srv` endpoint
+its connection (audit round 30 F1). Sharing is a second question, the
+per-file slot `content_versioned` (vote 114, round 31 F1): dev9p, which
+reaches every userspace server, answers per session from the Larder's L1e
+latch; devramfs answers yes; a NULL slot means no, and the file maps
+privately, its own Burrow, never cached, freed with its last mapping. `dev_register` refuses a Dev that sets `may_back_exec` without
+`may_back_mapping`: an exec image is served from the same cache, and the
+phenotype maps executables through the mapping cores. `dev.mapping_is_opt_in`
+holds the registered set to exactly dev9p and devramfs, holds that no Dev
+outside it answers `content_versioned`, and that devramfs files answer yes.
 
 `bestiary[]` is `BESTIARY_MAX + 1` (33) pointers with a NULL sentinel
 at `dev_count`. `g_dev_count` and `g_dev_init_done` are plain statics.
@@ -289,7 +325,8 @@ This is worth stating explicitly rather than leaving as an absence: the
 registry is the one piece of Dev infrastructure that is genuinely
 single-threaded, and a future dynamic-Dev path (hot-plug, a driver
 registering at runtime) would need a lock that does not exist today and
-would invalidate every lockless `dev_lookup_by_dc` call site.
+would invalidate every lockless reader of `bestiary[]` (`format_devices`'
+walk; the `dev_lookup_*` helpers are compiled only with the tests).
 
 ## Invariants enforced
 
@@ -314,6 +351,18 @@ Two disciplines, split by who is at fault:
 - **Operations return NULL / -1.** `dev_lookup_*` return NULL for an
   absent Dev; the trivial Devs' unsupported ops return -1 or NULL;
   `devnone` returns failure from everything.
+- **A failed walk may say why.** `walk` and `walk_attrs` answer NULL with no errno,
+  which reads as "no such name". A Dev with another reason records it with
+  `dev_walk_failed(-errno)` just before the NULL, in `Thread.walk_errno`. A caller that
+  reports errnos goes through `dev_walk` or `dev_walk_attrs`, which clear the slot,
+  call the vtable and hand the reason through `*why` (0: a plain miss), ahead of any
+  cleanup that could walk again. Per thread rather than an out-param on the vtable:
+  only dev9p has a reason, every other Dev would carry a parameter it ignores, and a
+  caller that skips the wrapper keeps today's miss, which fails safe. A value the Dev
+  passes is bounded by `stalk_err_code`: `-1` and anything outside `[-4095,-2]` read
+  `T_E_IO`. ERRORS.md ER-2. `open_cached` uses the same slot: a NULL after
+  `dev_walk_failed` fails the open with that errno, a NULL without it takes the normal
+  path ([[sub-kernel-stalk]]).
 
 `dev_simple_attach` propagates a `spoor_alloc` NULL. The helpers are
 NULL-safe in their Spoor argument.

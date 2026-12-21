@@ -204,3 +204,19 @@
 # and F_OFD_* (the open file owns), and flock (the open file, the whole file),
 # over SYS_FILE_LOCK 137.
 0065-pouch-file-locks.patch
+# 0066 (thread-model C7, vote 2026-10-29): a new thread starts with its creator's
+# signal mask -- start() and start_c11() restore it via __restore_sigs.
+0066-pouch-thread-inherits-mask.patch
+# 0067 (thread-model C7): a thrd_create thread registers clear_child_tid + its tid
+# as start() does -- without it thrd_join hangs.
+0067-pouch-c11-thread-registers.patch
+# 0068 (thread-model C4, operator votes 5 and 14): pthread_kill and raise name one thread over SYS_postnote_tid; kill(pid) stays process-directed.
+0068-pouch-thread-directed-kill.patch
+# 0069 (operator vote 15): SIGUSR1 and SIGUSR2 are the usr1 and usr2 notes.
+0069-pouch-usr-notes.patch
+# 0070 (operator votes 18, 19 and 20): the kernel's note table, and the calls a note can interrupt.
+0070-pouch-note-table.patch
+# 0071 (operator vote 23): a failed spawn says why; only a miss reads ENOENT.
+0071-pouch-spawn-errno.patch
+# 0072 (operator vote 24): the kernel owns the mask; sigsuspend, sigtimedwait, sa_mask and SA_RESETHAND.
+0072-pouch-note-wait.patch

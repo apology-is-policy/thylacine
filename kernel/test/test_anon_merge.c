@@ -50,25 +50,7 @@
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
 
-void test_pagemap_grow_keeps_every_page(void);
-void test_anon_merge_adjacent_reserves_share_one_mapping(void);
-void test_anon_merge_growth_crosses_every_shape(void);
-void test_anon_merge_hole_refill_joins_the_pieces(void);
-void test_anon_merge_successor_extends_into_its_offset_room(void);
-void test_anon_merge_never_across_a_boundary(void);
-void test_anon_merge_refused_growth_falls_back(void);
-void test_anon_merge_fork_clones_the_merged_burrow(void);
-void test_anon_merge_unmap_releases_lazy_slots(void);
-void test_anon_merge_second_bias_is_never_extended(void);
-void test_anon_merge_another_space_is_never_extended(void);
 
-extern s64 sys_burrow_reserve_for_proc(struct Proc *p, u64 length_raw, u64 prot_raw,
-                                       u64 align_log2);
-extern s64 sys_burrow_attach_lazy_for_proc(struct Proc *p, u64 length_raw);
-extern s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw);
-extern s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
-extern s64 sys_burrow_protect_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw,
-                                       u64 prot_raw, u64 flags_raw);
 
 #define P            PAGE_SIZE
 #define PR_R         ((u64)BURROW_PROT_READ)

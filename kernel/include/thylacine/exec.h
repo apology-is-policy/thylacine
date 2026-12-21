@@ -317,8 +317,8 @@ _Static_assert(((EXEC_INIT_STRUCTURED(0, 0) + 15ull) & ~15ull)
 //     dispose of the Proc (proc_free with state=ZOMBIE) on any
 //     non-zero return.
 //
-// Returns 0 on success; -1 on any failure (ELF parse error, alignment
-// violation, VMA SLUB OOM, page allocation OOM).
+// Returns 0 on success; -T_E_NOMEM for a refused allocation; -1 on any other
+// failure (ELF parse error, alignment violation).
 //
 // `*entry_out`: ELF e_entry (the EL0 entry PC). Caller writes to
 //               ELR_EL1 before the eret to EL0.
@@ -329,6 +329,7 @@ _Static_assert(((EXEC_INIT_STRUCTURED(0, 0) + 15ull) & ~15ull)
 int exec_setup(struct Proc *p, const void *blob, size_t blob_size,
                u64 *entry_out, u64 *sp_out);
 
+#ifdef KERNEL_TESTS
 // exec_setup_with_argv — extended entry that threads argv through to the
 // initial-stack layout (P6-pouch-stratumd-boot sub-chunk 16b-alpha). Same
 // contract as exec_setup but the System V frame carries argc + argv[]
@@ -347,14 +348,15 @@ int exec_setup(struct Proc *p, const void *blob, size_t blob_size,
 //       by SYS_SPAWN_ARGV_MAX (512). Caller's invariant: argv_data has
 //       exactly `argc` NUL terminators.
 //
-// Returns 0 on success; -1 on any failure (ELF parse error, alignment
-// violation, VMA SLUB OOM, page allocation OOM, argv invariant
+// Returns 0 on success; -T_E_NOMEM for a refused allocation; -1 on any other
+// failure (ELF parse error, alignment violation, argv invariant
 // violation). The argv_data buffer is read-only from this function's
 // perspective; the caller retains ownership and is responsible for
 // freeing it after this returns.
 int exec_setup_with_argv(struct Proc *p, const void *blob, size_t blob_size,
                          const char *argv_data, u32 argv_data_len, u32 argc,
                          u64 *entry_out, u64 *sp_out);
+#endif // KERNEL_TESTS
 
 // REVENANT R-4: bounds for the file-backed exec path (exec_setup_from_spoor).
 //
@@ -471,6 +473,7 @@ int exec_load_into(struct AddrSpace *as, bool exempt, struct Proc *nsp,
 #define EXEC_ARGV_MAX       512u
 #define EXEC_ARGV_DATA_MAX  65536u
 
+#ifdef KERNEL_TESTS
 // exec_interp_argv -- the DISTRO D-4 argv block for the interpreter route:
 //
 //     [interp, "--argv0", orig_argv0, "--", orig_path, orig argv[1..]]
@@ -486,10 +489,14 @@ int exec_load_into(struct AddrSpace *as, bool exempt, struct Proc *nsp,
 // dead kernel rather than a failed exec. It is also the only place the
 // `--argv0` claim can be discriminated at all -- nothing in a container can
 // produce a vector whose argv[0] differs from the path it resolved.
+// *err_out (OPTIONAL) says why on NULL, as a T_E_* code: E2BIG for the bound, NOMEM
+// for a refused allocation, EINVAL for a block no syscall entry would pass.
 char *exec_interp_argv(const char *interp, u32 interp_len,
                        const char *path, u32 path_len,
                        const char *argv_data, u32 argv_data_len, u32 argc,
-                       u32 *out_len, u32 *out_argc);
+                       u32 *out_len, u32 *out_argc, int *err_out);
+void exec_interp_argv_refuse_for_test(bool on);
+#endif // KERNEL_TESTS
 
 // exec_resolve_from_namespace (#58 / REVENANT R-4) -- resolve `name` in `p`'s
 // namespace and PIN the resulting executable Spoor (the ref transfers to the
@@ -501,16 +508,19 @@ char *exec_interp_argv(const char *interp, u32 interp_len,
 // Declared here because DISTRO D-4 made exec.c a caller: the interpreter path
 // resolves through exactly the same gate the program did, so there is one
 // answer to "what is executable from this namespace" and not two.
+// exec_resolve_interp -- the same, saying why in *errp on NULL: the walk's reason, as
+// exec_resolve_from_namespace_ex has it. For a PT_INTERP, whose program's phenotype governs.
+struct Spoor *exec_resolve_interp(struct Proc *p, const char *name, size_t name_len,
+                                  size_t *size_out, int *errp);
+
+// exec_image_check -- is this a file a child could load? 0 if so, including an image with a
+// PT_INTERP, whose interpreter is the load's to resolve. -T_E_NOEXEC if it is not an image;
+// -T_E_ACCES if it may not run: no reader, or I-12 or the NX rule refuses it; a failed read's
+// -errno or -T_E_NOMEM, which say nothing about the file. BORROWS exe.
+int exec_image_check(struct Spoor *exe, size_t exe_size);
+
 struct Spoor *exec_resolve_from_namespace(struct Proc *p, const char *name,
                                           size_t name_len, size_t *size_out);
-
-// _ex variant (VIVARIUM section 13): also reports, via *pheno_out (OPTIONAL),
-// whether the resolution crossed an MPHENO_LINUX mount -- the /viv/bin subtree
-// phenotype declaration channel. Only the SYS_SPAWN_FULL_ARGV path (the sole
-// fresh-phenotype declarer) passes non-NULL; the plain wrapper above passes NULL.
-struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *name,
-                                             size_t name_len, size_t *size_out,
-                                             bool *pheno_out);
 
 // exec_stage_env -- project `p`'s /env into the packed "NAME=VALUE\0" block
 // exec_load_into takes (#140). The one place a Proc's environment becomes an
@@ -531,21 +541,18 @@ struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *name,
 int exec_stage_env(struct Proc *p, char **data_out, u32 *len_out,
                    u32 *count_out);
 
-// Kernel→EL0 transition (asm in arch/arm64/userland.S). Sets
-// ELR_EL1 = entry_pc, SP_EL0 = user_sp, SPSR_EL1 = 0 (PSTATE = EL0t,
-// all DAIF clear), zeros every GPR, then eret. Never returns —
-// transitions atomically to EL0.
-//
-// At v1.0 P3-Ed this is the only path from kernel to EL0. Phase 5+
-// syscall-return path uses the existing exception-exit ERET via
-// .Lexception_return for the syscall-return case.
+// A kernel-entry thread's first entry to EL0 (asm in arch/arm64/vectors.S;
+// thread-model C7). Builds a fresh EL0 frame below the caller's stack (every
+// field zero, ELR = entry_pc, SPSR = EL0t with DAIF clear, SP_EL0 = user_sp)
+// and takes the EL0-return tail over it -- the preempt check, the die-check,
+// the stop leg, the notes leg -- before KERNEL_EXIT erets. Never returns.
 __attribute__((noreturn))
 extern void userland_enter(u64 entry_pc, u64 user_sp);
 
 // The birth hold's first entry (asm in arch/arm64/vectors.S; DEBUG-FS-DESIGN
-// 5f): the same (entry_pc, user_sp) contract, but it builds the EL0 frame and
-// takes the EL0-return tail over it, parking at the birth park while the child
-// is held. Only a SPAWN_DEBUG_HELD child's thunk calls it. Never returns.
+// 5f): userland_enter's frame and tail, with the birth park as its stop leg,
+// so the child also parks while it is held. Only a SPAWN_DEBUG_HELD child's
+// thunk calls it. Never returns.
 __attribute__((noreturn))
 extern void userland_enter_held(u64 entry_pc, u64 user_sp);
 
@@ -567,6 +574,10 @@ extern void userland_enter_held(u64 entry_pc, u64 user_sp);
 #ifdef KERNEL_TESTS
 void exec_icache_last_for_test(u64 *addr_out, size_t *len_out);
 u64  exec_icache_calls_for_test(void);
+// While on, exec's AT_RANDOM draw is refused as an unseeded pool refuses it.
+// The arming test releases it before any assert, so a failure cannot leave
+// every later exec refused.
+void exec_random_refuse_for_test(bool on);
 #endif
 
 #endif // THYLACINE_EXEC_H

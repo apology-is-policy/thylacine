@@ -24,6 +24,7 @@
 // joey returns non-zero on any failed assertion — that is the boot-path
 // regression signal.
 
+#include <thyla/account.h>
 #include <thyla/syscall.h>
 #include <thyla/poll.h>
 #include "../pouch-hello/pouch-census.h"
@@ -37,6 +38,20 @@
 #    include "corvus_system_recovery_phrase.h"
 #  endif
 #endif
+
+// One console write: another process's line can land between two, and a
+// scenario reads a spawn line whole. An overlong line keeps its newline.
+static void joey_put_line(const char *const *parts, size_t count) {
+    char line[160];
+    size_t len = 0;
+    for (size_t i = 0; i < count; i++) {
+        for (const char *p = parts[i]; *p && len < sizeof(line) - 1; p++) {
+            line[len++] = *p;
+        }
+    }
+    if (len == 0 || line[len - 1] != '\n') line[len++] = '\n';
+    (void)t_puts(line, len);
+}
 
 static const char *itoa_dec(long v, char *buf, size_t buf_sz) {
     if (buf_sz == 0) return "";
@@ -62,6 +77,50 @@ static const char *itoa_dec(long v, char *buf, size_t buf_sz) {
 }
 
 // =============================================================================
+// The resident services' memory account (SHARED-MEMORY-ACCOUNTING section 13): joey keeps
+// its control and each service is born under it, so what services hold is apart from what
+// sessions hold. -1 until main makes it, and a service spawn then refuses.
+static long g_services_account = -1;
+static unsigned long long g_services_incarnation;
+
+// A spawn record with the account tail behind it, at +104 as the kernel reads it.
+struct joey_service_record {
+    struct t_sys_spawn_args a;
+    struct t_sys_spawn_ext_account acct;
+};
+
+static int joey_services_account_init(void) {
+    struct t_account_child_rec r = {
+        .h = { .version = T_ACCOUNT_VERSION, .size = sizeof(r) },
+    };
+    long h = t_account(T_ACCOUNT_SELF, T_ACCOUNT_CHILD, &r, sizeof(r));
+    if (h < 0) return -1;
+    g_services_account = h;
+    g_services_incarnation = r.created;
+    return 0;
+}
+
+// t_spawn_with_perms' shape (no argv), under the services' account.
+static long joey_spawn_service(const char *name, size_t name_len,
+                               const unsigned int *fds, unsigned int fd_count,
+                               unsigned long cap_mask, unsigned long perm_flags) {
+    if (g_services_account < 0) return -1;
+    struct joey_service_record rec = {
+        .a = {
+            .name_va    = (unsigned long)name,
+            .fd_list_va = (unsigned long)fds,
+            .name_len   = (unsigned int)name_len,
+            .fd_count   = fd_count,
+            .perm_flags = (unsigned int)perm_flags,
+            .ext_flags  = T_SPAWN_EXT_ACCOUNT,
+            .cap_mask   = cap_mask,
+        },
+        .acct = { .account_h = (unsigned int)g_services_account,
+                  .incarnation = g_services_incarnation },
+    };
+    return t_spawn_full_argv(&rec.a);
+}
+
 // #80: the long-lived-daemon registry -- what makes the reaper's line decidable
 // =============================================================================
 // reap_adopted_orphans (below) drains joey's ready zombies with a wait-ANY, so
@@ -482,6 +541,30 @@ static int smoke_drain(long rd, unsigned char *acc, size_t acc_cap,
     }
 }
 
+// smoke_drain_head -- smoke_drain, echoing only the first echo_cap bytes, for a child
+// whose EXPECTED failure prints far more than the check reads: a Go runtime throw dumps
+// every goroutine whatever GOTRACEBACK says, and the boot log pays for each byte.
+// *unechoed counts what was read and not echoed.
+static int smoke_drain_head(long rd, unsigned char *acc, size_t acc_cap,
+                            size_t *acc_len, size_t echo_cap, size_t *unechoed) {
+    size_t echoed = 0;
+    *acc_len = 0;
+    *unechoed = 0;
+    for (;;) {
+        unsigned char buf[256];
+        long n = t_read(rd, buf, sizeof(buf));
+        if (n < 0) return -1;
+        if (n == 0) return 0;
+        size_t show = (size_t)n;
+        if (show > echo_cap - echoed) show = echo_cap - echoed;
+        if (show) (void)t_puts((const char *)buf, show);
+        echoed += show;
+        *unechoed += (size_t)n - show;
+        for (long i = 0; i < n && *acc_len < acc_cap; i++)
+            acc[(*acc_len)++] = buf[i];
+    }
+}
+
 // PROBE_REAP_MAX_SEC -- the bound on how long joey waits for a boot probe to
 // exit before it force-kills it and moves on. Generous versus any probe's real
 // runtime (the pouch hellos and nocturne-probe all finish in a second or two,
@@ -668,14 +751,13 @@ static int pouch_smoke_core(const char *name, size_t name_len,
         (void)t_close(rd);
         return -1;
     }
-    // 2048 B headroom -- pouch-hello-sockets prints 1331 B of test progress
-    // (measured 2026-09-23, after the xproc-gate leg; was ~850 B before it)
-    // lines and the marker "<bin>: exit 0" must land inside the window. Earlier
-    // 512 B sized for the leaner pre-sub-chunk-12 pouch binaries; bumped so the
-    // marker is never truncated out (the failure mode looks like "expected
-    // marker absent" even when the child exited cleanly).
+    // The size of the pipe's ring, which is what a reap-first child's output is
+    // bounded by: pouch-hello-signals prints 2385 B (measured 2026-11-05, after its
+    // note-wait legs) and the marker "<bin>: exit 0" comes last, so it must land inside
+    // the window. A shorter one reads "expected marker absent" for a child that
+    // exited cleanly.
     int status = -1;
-    unsigned char acc[2048];
+    unsigned char acc[4096];
     size_t acc_len = 0;
     if (drain_first) {
         // Third-party / unbounded-output child (the run_viv_bundle order): drain
@@ -1091,11 +1173,10 @@ static int do_pouch_hello_smoke(void) {
     // Exercises every site of the 0007-pouch-signals boundary-line patch:
     //   - sigaction(SIGINT, &h)       sigaction.c -> __pouch_sigtab + mask adjust
     //   - raise(SIGINT)               raise.c -> SYS_postnote(pid=0=self,"interrupt",9)
-    //   - bootstrap __pouch_note_handler dispatches via __pouch_note_name_eq
+    //   - __pouch_note_handler dispatches via __pouch_note_name_eq
     //   - SYS_NOTED(NCONT) restores the saved user context, raise() returns 0
-    //   - sigaction(SIGINT, SIG_IGN)  bootstrap fast-paths to NCONT without
-    //                                  invoking the user handler
-    //   - sigaction(SIGUSR1, ...)     -> EINVAL (unsupported signum)
+    //   - sigaction(SIGINT, SIG_IGN)  the kernel's row drops the note at the post
+    //   - sigaction(SIGALRM, ...)     -> EINVAL (unsupported signum)
     //   - deaths: children that abort(), fail an assert(), brk #1 and NULL-
     //     store read WIFSIGNALED SIGABRT/SIGABRT/SIGTRAP/SIGSEGV (gcpark-b);
     //     raise(SIGABRT) and kill(getpid(), SIGABRT) read SIGABRT (S-2)
@@ -2511,14 +2592,14 @@ static int do_corvus_bringup(long storage_dup_fd) {
     // console-attached, so the kernel's console-attached-caller gate on
     // perm-granting accepts it. Inert until a SAK fires (no SAK at boot -- the
     // automated harness cannot inject a BREAK).
-    long corvus_pid = t_spawn_with_perms(
+    long corvus_pid = joey_spawn_service(
         corvus_name, sizeof(corvus_name) - 1,
         corvus_fds, 1,
         T_CAP_LOCK_PAGES | T_CAP_CSPRNG_READ | T_CAP_GRANT_HOSTOWNER
             | T_CAP_GRANT_CLEARANCE,
         T_SPAWN_PERM_MAY_POST_SERVICE | T_SPAWN_PERM_CONSOLE_TRUSTED);
     if (corvus_pid <= 0) {
-        t_putstr("joey: t_spawn_with_perms(\"corvus\") FAILED\n");
+        t_putstr("joey: joey_spawn_service(\"corvus\") FAILED\n");
         return 1;
     }
     joey_daemon_record(corvus_pid, "corvus");   // #80
@@ -3448,8 +3529,9 @@ static int do_corvus_bringup(long storage_dup_fd) {
 // service-posting grant-root (console-attached in do_login_e2e; a persistent
 // MAY_POST_SERVICE holder in the post-relinquish getty loop -- see joey_thunk).
 // login is NOT granted CONSOLE_TRUSTED, so I-27 (only corvus is console-attached
-// during a session) is untouched.
-#define LOGIN_PERMS ((unsigned int)T_SPAWN_PERM_MAY_POST_SERVICE)
+// during a session) is untouched. SESSION_REGISTRY is the session factory's role,
+// which is also what lets login name the session shell as console owner.
+#define LOGIN_PERMS ((unsigned int)(T_SPAWN_PERM_MAY_POST_SERVICE | T_SPAWN_PERM_SESSION_REGISTRY))
 
 #if THYLA_BOOT_PROBES  /* #61: login + recover boot-test E2E helpers */
 // do_login_e2e -- prove the /sbin/login orchestration NON-interactively on the
@@ -3567,6 +3649,121 @@ static int login_e2e_run(const char *user, size_t ulen,
     return 0;
 }
 
+// D7 live-session witness. Keep real login input pipes open, so the shells,
+// proxies and private registries coexist. No /dev/consctl endowment: independent
+// pipe sessions must not race the physical console's line discipline.
+struct registry_login_probe { long pid, input, output; };
+static int registry_probe_expect(long fd, const char *want, size_t len) {
+    size_t matched = 0;
+    char tail[257] = {0};
+    for (int turns = 0; turns < 120; turns++) {
+        struct pollfd pf = {.fd = (int)fd, .events = POLLIN, .revents = 0};
+        long n = t_poll(&pf, 1, 500);
+        if (n < 0) { t_putstr("D7 probe: poll error\n"); return -1; }
+        if (!n) continue;
+        unsigned char buf[257];
+        long got = t_read(fd, buf, sizeof(buf)-1);
+        if (got <= 0) { t_putstr("D7 probe: read EOF/error\n"); return -1; }
+        buf[got] = 0;
+        for (long j = 0; j <= got; j++) tail[j] = (char)buf[j];
+        for (long j = 0; j < got; j++) {
+            matched = buf[j] == (unsigned char)want[matched] ? matched + 1 : 0;
+            if (matched == len) return 0;
+        }
+    }
+    t_putstr("D7 probe timeout; last output: "); t_putstr(tail); t_putstr("\n");
+    return -1;
+}
+static int registry_probe_send(struct registry_login_probe *p, const char *text, size_t len) {
+    return write_all(p->input, (const unsigned char *)text, len);
+}
+static int registry_probe_start(struct registry_login_probe *p, const char *creds, size_t len) {
+    long in = -1, out = -1;
+    p->pid = p->input = p->output = -1;
+    if (t_pipe(&in, &p->input) < 0) return -1;
+    if (t_pipe(&p->output, &out) < 0) { t_close(in); t_close(p->input); p->input = -1; return -1; }
+    static const char name[] = "/bin/login";
+    static const char args[] = "login\0--no-session\0";
+    unsigned int fds[3] = {(unsigned int)in, (unsigned int)out, (unsigned int)out};
+    struct t_sys_spawn_args req = {
+        .name_va = (unsigned long)name, .name_len = sizeof(name)-1,
+        .argv_data_va = (unsigned long)args, .argv_data_len = sizeof(args)-1, .argc = 2,
+        .fd_list_va = (unsigned long)fds, .fd_count = 3,
+        .perm_flags = LOGIN_PERMS, .cap_mask = LOGIN_CAPS,
+    };
+    p->pid = t_spawn_full_argv(&req);
+    t_close(in); t_close(out);
+    if (p->pid < 0) return -1;
+    if (registry_probe_send(p, creds, len) < 0) return -1;
+    static const char ready[] = "echo d7-ready | tr a-z A-Z\r";
+    if (registry_probe_send(p, ready, sizeof(ready)-1) < 0) return -1;
+    return registry_probe_expect(p->output, "D7-READY", 8);
+}
+static int registry_probe_finish(struct registry_login_probe *p) {
+    if (p->input >= 0) t_close(p->input);
+    if (p->output >= 0) t_close(p->output);
+    p->input = p->output = -1;
+    if (p->pid < 0) return 0;
+    int status = -1;
+    long rc = t_wait_pid_for((int)p->pid, 0, &status);
+    p->pid = -1;
+    return rc > 0 && status == 0 ? 0 : -1;
+}
+static int registry_login_overlap(void) {
+    struct registry_login_probe ps[4];
+    for (int i = 0; i < 4; i++) ps[i].pid = ps[i].input = ps[i].output = -1;
+    static const char a[] = "michael\ncorrect-horse-battery-staple-v1\n";
+    static const char b[] = "cora\nkora\n";
+    static const char c[] = "susan\nanatomy-trombone-glacier-velvet-42\n";
+    int rc = -1;
+    if (registry_probe_start(&ps[0], a, sizeof(a)-1) ||
+        registry_probe_start(&ps[1], b, sizeof(b)-1) ||
+        registry_probe_start(&ps[2], c, sizeof(c)-1)) goto done;
+    t_putstr("joey: D7 three distinct login sessions simultaneously ready\n");
+    if (registry_probe_start(&ps[3], a, sizeof(a)-1)) goto done;
+    t_putstr("joey: D7 second same-user session ready\n");
+    if (registry_probe_finish(&ps[3])) goto done;
+    // The surviving login must retain its home/DEK and ability to execute.
+    static const char check[] = "echo d7-survived > /home/michael/d7-survived\rcat /home/michael/d7-survived | tr a-z A-Z\r";
+    if (registry_probe_send(&ps[0], check, sizeof(check)-1) ||
+        registry_probe_expect(ps[0].output, "D7-SURVIVED", 11)) goto done;
+    t_putstr("joey: D7 same-user logout preserved surviving home\n");
+    rc = 0;
+done:
+    for (int i = 3; i >= 0; i--) if (registry_probe_finish(&ps[i])) rc = -1;
+    if (rc) t_putstr("joey: D7 overlapping login probe FAILED\n");
+    else t_putstr("joey: D7 overlapping login probe PASS\n");
+    return rc;
+}
+
+// Distinct names must retire with the session instead of accumulating boot
+// tombstones. Test-only accounts are idempotent on a preserved CI pool.
+static int registry_login_cycles(void) {
+    static const char pass[] = "d7-fixture-password";
+    for (unsigned i = 0; i < 20; i++) {
+        char user[] = "d7user00";
+        user[6] = (char)('0' + i / 10); user[7] = (char)('0' + i % 10);
+        long fd = connect_corvus();
+        if (fd < 0) { t_putstr("D7 cycles: connect failed\n"); return -1; }
+        unsigned char tx[128], rx[512], st = 255;
+        size_t rlen = 0, n = build_user_create(tx, user, 8, pass, sizeof(pass)-1);
+        int rc = corvus_exchange(fd, 5, tx, n, rx, sizeof(rx), &st, &rlen);
+        (void)t_explicit_bzero(rx, sizeof(rx)); // recovery enrollment reply
+        t_close(fd);
+        if (rc || (st != 0 && st != 2)) {
+            char num[32];
+            t_putstr("D7 cycles: create "); t_putstr(user);
+            t_putstr(" transport="); t_putstr(itoa_dec(rc, num, sizeof(num)));
+            t_putstr(" status="); t_putstr(itoa_dec(st, num, sizeof(num))); t_putstr("\n");
+            return -1;
+        }
+        // On st=2 the actual login proves this is the existing fixture account.
+        if (login_e2e_run(user, 8, pass, sizeof(pass)-1)) return -1;
+    }
+    t_putstr("joey: D7 twenty distinct login/logout cycles PASS\n");
+    return 0;
+}
+
 static int do_login_e2e(void) {
     // michael FIRST (the historical single-user gate), then cora -- the
     // second-user leg whose fresh /srv/home-cora post exercises the shared
@@ -3577,7 +3774,26 @@ static int do_login_e2e(void) {
     if (login_e2e_run("michael", 7,
                       "correct-horse-battery-staple-v1", 31) != 0)
         return -1;
-    return login_e2e_run("cora", 4, "kora", 4);
+    if (login_e2e_run("cora", 4, "kora", 4)) return -1;
+    if (registry_login_overlap()) return -1;
+    if (registry_login_cycles()) return -1;
+#if THYLA_D7_HOLD_LOGINS
+    // Explicit test image only: retain these two real pipe-backed sessions
+    // while the interactive getty authenticates the third user and exercises
+    // Haul. They have no physical-console line-discipline endowment. The VM
+    // harness owns the lifetime; ordinary and production images omit this.
+    static struct registry_login_probe held[2];
+    static const char b[] = "cora\nkora\n";
+    static const char c[] = "susan\nanatomy-trombone-glacier-velvet-42\n";
+    for (int i = 0; i < 2; i++) held[i].pid = held[i].input = held[i].output = -1;
+    if (registry_probe_start(&held[0], b, sizeof(b)-1) ||
+        registry_probe_start(&held[1], c, sizeof(c)-1)) {
+        for (int i = 1; i >= 0; i--) (void)registry_probe_finish(&held[i]);
+        return -1;
+    }
+    t_putstr("joey: D7 holding cora and susan for three-user Haul test\n");
+#endif
+    return 0;
 }
 
 // A-5c-c-2: do_recover_e2e -- prove the /sbin/login `!recover` UX drives a LIVE
@@ -3676,10 +3892,16 @@ static int do_recover_e2e(void) {
 // can be consumed here iff its by-pid wait has not started yet, which the
 // call placement avoids: the sweep runs only between session waits in the
 // getty loop, never between a spawn and its by-pid wait.
+//
+// The packed word, unlike the raw one, tells a death by note from an exit: the
+// raw word reads 1 for every kill, so a debuggee ended by EXITKILL, a daemon
+// that faulted and a program that exited 1 all printed the same line. A
+// stop/continue report needs WAIT_UNTRACED/WAIT_CONTINUED, so this wait sees
+// exits only.
 static void reap_adopted_orphans(void) {
     for (;;) {
         int st = 0;
-        long r = t_wait_pid_for(-1, WAIT_WNOHANG, &st);
+        long r = t_wait_pid_for(-1, WAIT_WNOHANG | WAIT_PACKED, &st);
         if (r <= 0) break;
         // #80: decide the case instead of hedging. The audit-F3 neutral wording
         // existed only because joey could not tell an adopted orphan from one
@@ -3703,8 +3925,13 @@ static void reap_adopted_orphans(void) {
             t_putstr("joey: reaped adopted orphan pid=");
         }
         t_putstr(itoa_dec(r, nb, sizeof(nb)));
-        t_putstr(" status=");
-        t_putstr(itoa_dec(st, nb, sizeof(nb)));
+        if (WAIT_IF_SIGNALED(st)) {
+            t_putstr(" signal=");
+            t_putstr(itoa_dec(WAIT_TERMSIG(st), nb, sizeof(nb)));
+        } else {
+            t_putstr(" status=");
+            t_putstr(itoa_dec(WAIT_EXITSTATUS(st), nb, sizeof(nb)));
+        }
         t_putstr("\n");
     }
 }
@@ -4866,7 +5093,7 @@ static int probe_spawn_cwd(void) {
     int stayed = al == 1 && after[0] == '/';
     (void)t_chdir(saved, (unsigned long)sl);
 
-    if (!a_ok || !p_ok || unreaped || hz >= 0 || pb <= 0 || pc != -1 || r_nf != -2 || r_nd != -20 || r_em != -22 ||
+    if (!a_ok || !p_ok || unreaped || hz >= 0 || pb <= 0 || pc != -2 || r_nf != -2 || r_nd != -20 || r_em != -22 ||
         r_fl != -1 || r_bit != -1 || !stayed) {
         t_putstr("joey: spawn-cwd probe FAILED abs=");
         t_putstr(itoa_dec(pa, nb, sizeof(nb)));
@@ -4883,7 +5110,7 @@ static int probe_spawn_cwd(void) {
         t_putstr(hz >= 0 ? "yes" : "no");
         t_putstr(" rel-no-tail=");
         t_putstr(itoa_dec(pc, nb, sizeof(nb)));
-        t_putstr(" (want -1) nope=");
+        t_putstr(" (want -2) nope=");
         t_putstr(itoa_dec(r_nf, nb, sizeof(nb)));
         t_putstr(" (want -2) file=");
         t_putstr(itoa_dec(r_nd, nb, sizeof(nb)));
@@ -4902,6 +5129,119 @@ static int probe_spawn_cwd(void) {
     return 0;
 }
 
+// The thread-budget tail (ARCH 7.3.5), driven through the REAL ABI: alone at
+// +104, and after the cwd tail when both bits are set -- the offset the handler
+// computes. Held spawns, so the child's stamped budget is read through
+// /proc/<pid>/status ("threadcap:") before it runs; each is then killed and
+// reaped. joey holds no MAY_RAISE_THREAD_BUDGET, so it may lower and not
+// raise. Boot-fatal.
+struct sthr_record {
+    struct t_sys_spawn_args        base;
+    struct t_sys_spawn_ext_threads thr;
+};
+_Static_assert(__builtin_offsetof(struct sthr_record, thr) == 104,
+               "a lone threads tail sits directly after the 104-byte record");
+struct sboth_record {
+    struct t_sys_spawn_args        base;
+    struct t_sys_spawn_ext_cwd     cwd;
+    struct t_sys_spawn_ext_threads thr;
+};
+_Static_assert(__builtin_offsetof(struct sboth_record, thr) == 120,
+               "the threads tail follows the cwd tail, in bit order");
+
+static long sthr_spawn(unsigned int budget, unsigned int flags) {
+    static const char nm[] = "/bin/hello";
+    struct sthr_record rec = {
+        .base = {
+            .name_va     = (unsigned long)nm,
+            .name_len    = sizeof(nm) - 1,
+            .ext_flags   = T_SPAWN_EXT_THREADS,
+            .debug_flags = T_SPAWN_DEBUG_HELD,
+        },
+        .thr = { .thread_budget = budget, .threads_flags = flags },
+    };
+    return t_spawn_full_argv(&rec.base);
+}
+
+static int probe_thread_budget(void) {
+    char nb[24], got[64];
+    unsigned int mine = 0;
+    if (!proc_status_field(t_getpid(), "threadcap:", 10, &mine) || mine < 2u) {
+        t_putstr("joey: thread-budget probe: cannot read joey's own threadcap\n");
+        return -1;
+    }
+    int unreaped = 0;
+
+    // (a) The control: no tail, the child inherits joey's budget.
+    long pi = scwd_spawn("/bin/hello", 10, 0u, NULL, 0u, 0u);
+    unsigned int bi = 0;
+    int ri = pi > 0 && proc_status_field(pi, "threadcap:", 10, &bi);
+    if (pi > 0 && !scwd_kill_reap(pi)) unreaped++;
+
+    // (b) A lone tail lowering it, which needs no authority.
+    long pl = sthr_spawn(mine - 1u, 0u);
+    unsigned int bl = 0;
+    int rl = pl > 0 && proc_status_field(pl, "threadcap:", 10, &bl);
+    if (pl > 0 && !scwd_kill_reap(pl)) unreaped++;
+
+    // (c) Both tails: the threads tail is read from after the cwd tail.
+    static const char nm[] = "/bin/hello";
+    static const char dir[] = "/bin";
+    struct sboth_record both = {
+        .base = {
+            .name_va     = (unsigned long)nm,
+            .name_len    = sizeof(nm) - 1,
+            .ext_flags   = T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS,
+            .debug_flags = T_SPAWN_DEBUG_HELD,
+        },
+        .cwd = { .cwd_va = (unsigned long)dir, .cwd_len = sizeof(dir) - 1, .cwd_flags = 0u },
+        .thr = { .thread_budget = 3u, .threads_flags = 0u },
+    };
+    long pb = t_spawn_full_argv(&both.base);
+    unsigned int bb = 0;
+    int rb = pb > 0 && proc_status_field(pb, "threadcap:", 10, &bb);
+    long gb = (pb > 0) ? scwd_child_cwd(pb, got, sizeof(got)) : -1;
+    int cwd_ok = gb > 0 && scwd_eq(got, "/bin");
+    if (pb > 0 && !scwd_kill_reap(pb)) unreaped++;
+
+    // (d) Refusals: a raise without the authority, past the hard max, a zero
+    //     budget (EINVAL: clear the bit to inherit), an unknown flag bit.
+    long r_up   = sthr_spawn(mine + 1u, 0u);
+    long r_max  = sthr_spawn(0xFFFFFFFFu, 0u);
+    long r_zero = sthr_spawn(0u, 0u);
+    long r_fl   = sthr_spawn(1u, 1u);
+    long refused[4] = { r_up, r_max, r_zero, r_fl };
+    for (int i = 0; i < 4; i++)
+        if (refused[i] > 0 && !scwd_kill_reap(refused[i])) unreaped++;
+
+    if (!ri || bi != mine || !rl || bl != mine - 1u || !rb || bb != 3u || !cwd_ok ||
+        r_up > 0 || r_max > 0 || r_zero != -22 /* EINVAL */ || r_fl != -1 || unreaped) {
+        t_putstr("joey: thread-budget probe FAILED mine=");
+        t_putstr(itoa_dec((long)mine, nb, sizeof(nb)));
+        t_putstr(" inherit=");
+        t_putstr(itoa_dec(ri ? (long)bi : -1L, nb, sizeof(nb)));
+        t_putstr(" lowered=");
+        t_putstr(itoa_dec(rl ? (long)bl : -1L, nb, sizeof(nb)));
+        t_putstr(" both=");
+        t_putstr(itoa_dec(rb ? (long)bb : -1L, nb, sizeof(nb)));
+        t_putstr(cwd_ok ? " cwd=/bin" : " cwd=wrong");
+        t_putstr(" raise=");
+        t_putstr(itoa_dec(r_up, nb, sizeof(nb)));
+        t_putstr(" max=");
+        t_putstr(itoa_dec(r_max, nb, sizeof(nb)));
+        t_putstr(" zero=");
+        t_putstr(itoa_dec(r_zero, nb, sizeof(nb)));
+        t_putstr(" flag=");
+        t_putstr(itoa_dec(r_fl, nb, sizeof(nb)));
+        t_putstr(" unreaped=");
+        t_putstr(itoa_dec(unreaped, nb, sizeof(nb)));
+        t_putstr("\n");
+        return -1;
+    }
+    t_putstr("joey: probe thread-budget OK (inherited; lowered alone and after a cwd tail; raise, over-max, zero and unknown-flag refused)\n");
+    return 0;
+}
+
 // The spawn environment tail (ARCH 9.7; dec-2026-10-28-spawn-env), driven
 // through the REAL ABI: T_SPAWN_EXT_ENV announcing a tail after whichever
 // earlier tails are set, the handler's one copy of the records, the spawner's
@@ -4910,7 +5250,7 @@ static int probe_spawn_cwd(void) {
 // its own; each is then killed and reaped. Boot-fatal.
 union senv_record {
     struct t_sys_spawn_args base;
-    unsigned char           b[104 + 16 + 16];
+    unsigned char           b[104 + 16 + 8 + 16];
 };
 
 static void senv_put(unsigned char *dst, const void *src, unsigned int n) {
@@ -4922,8 +5262,8 @@ static void senv_put(unsigned char *dst, const void *src, unsigned int n) {
 // after the earlier ones in bit order. The environment tail is written at its
 // place even when its bit is clear, so a caller can leave a poison tail there
 // that the kernel must not read.
-static long senv_spawn(unsigned int ext, const char *blk, unsigned int len,
-                       unsigned int flags) {
+static long senv_spawn(unsigned int ext, unsigned int threads,
+                       const char *blk, unsigned int len, unsigned int flags) {
     static const char nm[] = "/bin/hello";
     static const char dir[] = "/bin";
     union senv_record rec;
@@ -4937,6 +5277,11 @@ static long senv_spawn(unsigned int ext, const char *blk, unsigned int len,
         struct t_sys_spawn_ext_cwd c = { (unsigned long)dir, sizeof(dir) - 1, 0u };
         senv_put(rec.b + off, &c, sizeof(c));
         off += sizeof(c);
+    }
+    if (ext & T_SPAWN_EXT_THREADS) {
+        struct t_sys_spawn_ext_threads t = { threads, 0u };
+        senv_put(rec.b + off, &t, sizeof(t));
+        off += sizeof(t);
     }
     struct t_sys_spawn_ext_env e = { (unsigned long)blk, len, flags };
     senv_put(rec.b + off, &e, sizeof(e));
@@ -4990,7 +5335,7 @@ static int probe_spawn_env(void) {
 
     // (a) A lone tail: the child's environment is exactly the block.
     static const char blk[] = "PE_A=1\0PE_B=two\0";
-    long pa = senv_spawn(T_SPAWN_EXT_ENV, blk, sizeof(blk) - 1, 0u);
+    long pa = senv_spawn(T_SPAWN_EXT_ENV, 0u, blk, sizeof(blk) - 1, 0u);
     long ga = (pa > 0) ? senv_environ(pa, got, sizeof(got)) : -1;
     int a_ok = pa > 0 && senv_eq(got, ga, blk, sizeof(blk) - 1);
     if (pa > 0 && !scwd_kill_reap(pa)) unreaped++;
@@ -4998,46 +5343,59 @@ static int probe_spawn_env(void) {
     // The control: no bit, a POISON tail behind the record (a NULL block, a
     // length and flags no tail may carry). Read, it refuses the spawn; ignored,
     // the child gets a copy of joey's environment.
-    long pp = senv_spawn(0u, (const char *)0, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    long pp = senv_spawn(0u, 0u, (const char *)0, 0xFFFFFFFFu, 0xFFFFFFFFu);
     long gp = (pp > 0) ? senv_environ(pp, got, sizeof(got)) : -1;
     int p_ok = pp > 0 && senv_eq(got, gp, mine, ml);
     if (pp > 0 && !scwd_kill_reap(pp)) unreaped++;
 
-    // The same control behind the cwd tail: the poison sits at +120, where a
-    // kernel that took the cwd bit for the env bit would read it.
-    long pq = senv_spawn(T_SPAWN_EXT_CWD, (const char *)0, 0xFFFFFFFFu, 0xFFFFFFFFu);
-    long gq = (pq > 0) ? senv_environ(pq, got, sizeof(got)) : -1;
-    int pcombo_ok = pq > 0 && senv_eq(got, gq, mine, ml);
-    if (pcombo_ok) {
-        long cl = scwd_child_cwd(pq, cwdb, sizeof(cwdb));
-        pcombo_ok = cl > 0 && scwd_eq(cwdb, "/bin");
+    // The same control behind each earlier tail: the poison sits at +120, +112
+    // and +128, where a kernel that took another tail's bit for the env bit
+    // would read it.
+    unsigned int pcombos[3] = { T_SPAWN_EXT_CWD, T_SPAWN_EXT_THREADS,
+                                T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS };
+    int pcombo_ok = 1;
+    for (int k = 0; k < 3; k++) {
+        long pc = senv_spawn(pcombos[k], 3u, (const char *)0, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        long gc = (pc > 0) ? senv_environ(pc, got, sizeof(got)) : -1;
+        int ok = pc > 0 && senv_eq(got, gc, mine, ml);
+        if ((pcombos[k] & T_SPAWN_EXT_CWD) && ok) {
+            long cl = scwd_child_cwd(pc, cwdb, sizeof(cwdb));
+            ok = cl > 0 && scwd_eq(cwdb, "/bin");
+        }
+        if (!ok) pcombo_ok = 0;
+        if (pc > 0 && !scwd_kill_reap(pc)) unreaped++;
     }
-    if (pq > 0 && !scwd_kill_reap(pq)) unreaped++;
 
     // (b) An empty block is an empty environment.
-    long pe = senv_spawn(T_SPAWN_EXT_ENV, (const char *)0, 0u, 0u);
+    long pe = senv_spawn(T_SPAWN_EXT_ENV, 0u, (const char *)0, 0u, 0u);
     long ge = (pe > 0) ? senv_environ(pe, got, sizeof(got)) : -1;
     if (pe > 0 && !scwd_kill_reap(pe)) unreaped++;
 
     // (c) A repeated name is held once, with the later value.
     static const char dup[] = "PE_A=1\0PE_A=2\0";
     static const char dup_want[] = "PE_A=2\0";
-    long pd = senv_spawn(T_SPAWN_EXT_ENV, dup, sizeof(dup) - 1, 0u);
+    long pd = senv_spawn(T_SPAWN_EXT_ENV, 0u, dup, sizeof(dup) - 1, 0u);
     long gd = (pd > 0) ? senv_environ(pd, got, sizeof(got)) : -1;
     int d_ok = pd > 0 && senv_eq(got, gd, dup_want, sizeof(dup_want) - 1);
     if (pd > 0 && !scwd_kill_reap(pd)) unreaped++;
 
-    // (d) The tail's offset follows the earlier tail: after the cwd tail (+120),
-    //     both tails honoured.
+    // (d) The tail's offset follows the earlier tails: after the cwd tail
+    //     (+120), after the thread tail (+112), after both (+128).
     static const char one[] = "PE_C=3\0";
-    long pc = senv_spawn(T_SPAWN_EXT_CWD | T_SPAWN_EXT_ENV, one, sizeof(one) - 1, 0u);
-    long gc = (pc > 0) ? senv_environ(pc, got, sizeof(got)) : -1;
-    int combo_ok = pc > 0 && senv_eq(got, gc, one, sizeof(one) - 1);
-    if (combo_ok) {
-        long cl = scwd_child_cwd(pc, cwdb, sizeof(cwdb));
-        combo_ok = cl > 0 && scwd_eq(cwdb, "/bin");
+    unsigned int combos[3] = { T_SPAWN_EXT_CWD, T_SPAWN_EXT_THREADS,
+                               T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS };
+    int combo_ok = 1;
+    for (int k = 0; k < 3; k++) {
+        long pc = senv_spawn(combos[k] | T_SPAWN_EXT_ENV, 3u, one, sizeof(one) - 1, 0u);
+        long gc = (pc > 0) ? senv_environ(pc, got, sizeof(got)) : -1;
+        int ok = pc > 0 && senv_eq(got, gc, one, sizeof(one) - 1);
+        if ((combos[k] & T_SPAWN_EXT_CWD) && ok) {
+            long cl = scwd_child_cwd(pc, cwdb, sizeof(cwdb));
+            ok = cl > 0 && scwd_eq(cwdb, "/bin");
+        }
+        if (!ok) combo_ok = 0;
+        if (pc > 0 && !scwd_kill_reap(pc)) unreaped++;
     }
-    if (pc > 0 && !scwd_kill_reap(pc)) unreaped++;
 
     // (e) Refusals, each one variable away from leg (a): no '=', a '/' in a
     //     name, the name "..", an unterminated block, a value one byte past ENV_PROBE_VALUE,
@@ -5051,15 +5409,15 @@ static int probe_spawn_env(void) {
     for (unsigned int i = 0; i < ENV_PROBE_VALUE + 1u; i++) senv_big[2 + i] = 'v';
     senv_big[3 + ENV_PROBE_VALUE] = '\0';
     const unsigned int known = T_SPAWN_EXT_FLAGS_ALL;
-    long r_eq  = senv_spawn(T_SPAWN_EXT_ENV, noeq, sizeof(noeq) - 1, 0u);
-    long r_sl  = senv_spawn(T_SPAWN_EXT_ENV, slash, sizeof(slash) - 1, 0u);
-    long r_dd  = senv_spawn(T_SPAWN_EXT_ENV, dotdot, sizeof(dotdot) - 1, 0u);
-    long r_un  = senv_spawn(T_SPAWN_EXT_ENV, unterm, sizeof(unterm) - 1, 0u);
-    long r_val = senv_spawn(T_SPAWN_EXT_ENV, senv_big, ENV_PROBE_VALUE + 4u, 0u);
-    long r_len = senv_spawn(T_SPAWN_EXT_ENV, blk, T_SYS_SPAWN_ENV_DATA_MAX + 1u, 0u);
-    long r_ptr = senv_spawn(T_SPAWN_EXT_ENV, (const char *)0, 8u, 0u);
-    long r_fl  = senv_spawn(T_SPAWN_EXT_ENV, blk, sizeof(blk) - 1, 1u);
-    long r_bit = senv_spawn(T_SPAWN_EXT_ENV | (~known & (known + 1u)), blk, sizeof(blk) - 1, 0u);
+    long r_eq  = senv_spawn(T_SPAWN_EXT_ENV, 0u, noeq, sizeof(noeq) - 1, 0u);
+    long r_sl  = senv_spawn(T_SPAWN_EXT_ENV, 0u, slash, sizeof(slash) - 1, 0u);
+    long r_dd  = senv_spawn(T_SPAWN_EXT_ENV, 0u, dotdot, sizeof(dotdot) - 1, 0u);
+    long r_un  = senv_spawn(T_SPAWN_EXT_ENV, 0u, unterm, sizeof(unterm) - 1, 0u);
+    long r_val = senv_spawn(T_SPAWN_EXT_ENV, 0u, senv_big, ENV_PROBE_VALUE + 4u, 0u);
+    long r_len = senv_spawn(T_SPAWN_EXT_ENV, 0u, blk, T_SYS_SPAWN_ENV_DATA_MAX + 1u, 0u);
+    long r_ptr = senv_spawn(T_SPAWN_EXT_ENV, 0u, (const char *)0, 8u, 0u);
+    long r_fl  = senv_spawn(T_SPAWN_EXT_ENV, 0u, blk, sizeof(blk) - 1, 1u);
+    long r_bit = senv_spawn(T_SPAWN_EXT_ENV | (~known & (known + 1u)), 0u, blk, sizeof(blk) - 1, 0u);
     long refused[9] = { r_eq, r_sl, r_dd, r_un, r_val, r_len, r_ptr, r_fl, r_bit };
     for (int i = 0; i < 9; i++)
         if (refused[i] > 0 && !scwd_kill_reap(refused[i])) unreaped++;
@@ -5109,7 +5467,59 @@ static int probe_spawn_env(void) {
         t_putstr("\n");
         return -1;
     }
-    t_putstr("joey: probe spawn-env OK (block exact, inherit without the bit, alone and behind the cwd tail, empty, repeat, after the cwd tail; 9 refusals)\n");
+    t_putstr("joey: probe spawn-env OK (block exact, inherit without the bit behind every tail combination, empty, repeat, after each earlier tail; 9 refusals)\n");
+    return 0;
+}
+
+// One run of go-threads (300 goroutines locked to 300 Ms at once) as a user,
+// who is not exempt from the thread budget: `budget` 0 inherits joey's, else
+// a SPAWN_EXT_THREADS tail sets it. Drained to EOF first (EOF is the child's
+// exit), since a Go fatal error can print past the pipe's ring. A budgeted run is
+// meant to die in a runtime throw, whose dump of 300 goroutines is about 440 KB, so
+// only what the check reads is echoed. Returns 0 with *status and whether the output
+// named a refused thread create, -1 if the run could not be made or reaped.
+static int go_threads_run(unsigned int budget, int *status, int *refused) {
+    long rd = -1, wr = -1;
+    if (t_pipe(&rd, &wr) < 0) return -1;
+    unsigned int fds[3] = { (unsigned int)wr, (unsigned int)wr, (unsigned int)wr };
+    static const char nm[] = "go-threads";
+    struct sthr_record rec = {
+        .base = {
+            .name_va        = (unsigned long)nm,
+            .argv_data_va   = (unsigned long)nm,
+            .fd_list_va     = (unsigned long)fds,
+            .name_len       = sizeof(nm) - 1,
+            .argv_data_len  = sizeof(nm),
+            .argc           = 1,
+            .fd_count       = 3,
+            .principal_id   = 1000u,
+            .primary_gid    = 1000u,
+            .identity_flags = T_SPAWN_IDENTITY_SET,
+            .ext_flags      = budget ? T_SPAWN_EXT_THREADS : 0u,
+        },
+        .thr = { .thread_budget = budget, .threads_flags = 0u },
+    };
+    long pid = t_spawn_full_argv(&rec.base);
+    (void)t_close(wr);
+    if (pid <= 0) {
+        (void)t_close(rd);
+        return -1;
+    }
+    unsigned char acc[2048];
+    size_t len = 0, unechoed = 0;
+    int drained = smoke_drain_head(rd, acc, sizeof(acc), &len,
+                                   budget ? sizeof(acc) : (size_t)-1, &unechoed);
+    (void)t_close(rd);
+    long reaped = reap_bounded(pid, status, PROBE_REAP_MAX_SEC);
+    if (unechoed) {
+        char nb[24];
+        t_putstr("\njoey: go-threads: ");
+        t_putstr(itoa_dec((long)unechoed, nb, sizeof(nb)));
+        t_putstr(" more bytes of the budgeted run's output not echoed\n");
+    }
+    if (drained < 0 || reaped != pid) return -1;
+    static const char needle[] = "failed to create new OS thread";
+    *refused = mem_contains(acc, len, needle, sizeof(needle) - 1);
     return 0;
 }
 
@@ -5981,19 +6391,15 @@ static int probe100_errno(void) {
     long rc_whence    = t_lseek(fd, 0, 99);
     long rc_negoff    = t_lseek(fd, -1, T_SEEK_SET);
 
-    // #102 F6: whence is 32 bits wide, so junk in the HIGH half of x2 must not
-    // reject a valid seek. Linux's SYSCALL_DEFINE narrows `unsigned int whence`
-    // by construction and VIVARIUM's T1 table renumbers lseek onto this very
-    // handler with the argument words copied verbatim -- so before the fix a
-    // guest whose compiler left rubbish above bit 31 got EINVAL for a seek
-    // Linux performs. libt's t_lseek takes a long, which is what lets a NATIVE
-    // probe pose the question at all.
-    //
-    // The pair is the point. The first leg alone would pass under a handler
-    // that stopped range-checking whence entirely; the second says the low half
-    // is still being read, so together they pin narrowing rather than removal.
-    long rc_hiwhence  = t_lseek(fd, 0, (1L << 32) | T_SEEK_SET);   // valid -> 0
-    long rc_hibad     = t_lseek(fd, 0, (1L << 32) | 99);           // still -22
+    // ERRORS.md principle 6 (operator vote 8, 2026-10-13): a whence that does
+    // not fit 32 bits is refused, never narrowed. #102 F6 narrowed it here so a
+    // Linux guest's junk above bit 31 could not refuse a seek Linux performs;
+    // the vivarium's lseek row now narrows that word before this handler runs,
+    // so the guest keeps Linux's truncation and the native ABI refuses. libt's
+    // t_lseek takes a long, which is what lets a NATIVE probe pose the question.
+    // rc_rew below is the same seek with a clean word, one bit away.
+    long rc_hiwhence  = t_lseek(fd, 0, (1L << 32) | T_SEEK_SET);   // too wide -> -22
+    long rc_hibad     = t_lseek(fd, 0, (1L << 32) | 99);           // -22
 
     // Bad-buffer rejects on a GOOD fd -> EFAULT (-14). 0x7000_0000_0000 is
     // 112 TiB: below UACCESS_USER_VA_TOP (2^47 = 128 TiB) so it PASSES the
@@ -6037,8 +6443,8 @@ static int probe100_errno(void) {
     if (rc_seek_bad  != -9)  bad = 1;
     if (rc_whence    != -22) bad = 1;
     if (rc_negoff    != -22) bad = 1;
-    if (rc_hiwhence  != 0)   bad = 1;   // #102 F6: high half ignored
-    if (rc_hibad     != -22) bad = 1;   // ...but the low half still checked
+    if (rc_hiwhence  != -22) bad = 1;   // vote 8: refused, never narrowed
+    if (rc_hibad     != -22) bad = 1;
     if (rc_wfault    != -14) bad = 1;
     if (rc_rfault    != -14) bad = 1;
     // The read leg's PRECONDITIONS are asserted too: if either the seeding
@@ -6072,7 +6478,7 @@ static int probe100_errno(void) {
     t_putstr(itoa_dec(rc_seed, nb, sizeof(nb)));
     t_putstr(" rew=");
     t_putstr(itoa_dec(rc_rew, nb, sizeof(nb)));
-    t_putstr(bad ? " [want -9 -9 -9 -9 -22 -22 0 -22 -14 -14 16 0])\n" : ")\n");
+    t_putstr(bad ? " [want -9 -9 -9 -9 -22 -22 -22 -22 -14 -14 16 0])\n" : ")\n");
     return bad ? -1 : 0;
 }
 
@@ -6199,25 +6605,899 @@ static long walk_open_in_bin(const char *name, size_t name_len, unsigned long om
 // daemon's whole remaining output budget, and one diagnostic burst past it
 // blocks a stratumd thread mid-write -- under the FS that wedges the whole
 // system (proven live: an instrumented stratumd deadlocked a boot at the
-// first over-budget print). This drainer thread owns the pipe's read end for
-// the daemon's lifetime, forwarding every chunk to the console so stratumd
-// output is never back-pressured and post-startup diagnostics stay visible
-// in the boot log. Blocks in t_read (death-interruptible, #811); EOF means
-// stratumd exited, so the thread exits with it.
-static unsigned char sd_drain_stack[16384] __attribute__((aligned(16)));
+// first over-budget print). So two threads own the pipe for the daemon's
+// lifetime. One thread cannot both keep reading and print: a console write
+// parks for as long as an IM-1 episode is open (joey is not console-attached
+// after the boot), and a reader parked there reads nothing (measured: a 20 s
+// episode held stratumd's writer for 15 s). The READER never touches the
+// console; it copies the pipe into a ring. The PRINTER writes the ring to the
+// console, and an episode parks it and nothing else. What a full ring cannot
+// hold is dropped and counted, and a line says how much, standing where it
+// was lost: the reader holds SD_RING_RESERVE bytes back from data for that
+// line, and writes it once the bytes stop coming (the count is final then) or
+// room returns; a line written while the console is frozen may take the
+// reserve, and the next gap's line then waits for room. The reader waits only in
+// t_poll and t_read; the printer in t_torpor_wait and in t_puts, where an episode
+// parks it; all of them are death-interruptible (#811). EOF means
+// stratumd exited; the printer ends once it has printed everything, a gap
+// still open at EOF on its line last. The build reads the built reader's
+// reachable system calls (tools/check-drain-reader.py): a console write there
+// would bring the freeze back, and the boot selftest cannot see one.
+#define SD_RING_SIZE    16384u   // a power of two
+#define SD_RING_RESERVE 128u     // one gap line (sd_gap_line asserts it fits)
+#define SD_GAP_QUIET_MS 50       // no bytes for this long: the gap's count is final
+#define SD_PRINT_MAX    256u
+#define SD_RETRY_US     10000L   // a console write that took nothing goes again after this,
+#define SD_RETRY_MAX_US 1000000L // doubling to this while the console keeps taking nothing
 
-static void sd_stderr_drain_main(void *arg) {
-    long fd = (long)arg;
-    for (;;) {
-        unsigned char b[256];
-        long n = t_read(fd, b, sizeof(b));
-        if (n <= 0) break;
-        (void)t_puts((const char *)b, (size_t)n);
+struct sd_drain {
+    long fd;                                              // the pipe's read end
+    long (*sink)(void *ctx, const char *buf, size_t len); // the console, or a selftest's
+    void *sink_ctx;
+    int  quiet_ms;            // SD_GAP_QUIET_MS; -1 (a selftest's) leaves a gap open to EOF
+    unsigned char ring[SD_RING_SIZE];
+    unsigned long head;       // bytes ever put: the reader's to write
+    unsigned long tail;       // bytes ever printed: the consumer's to write (the printer,
+                              // or the settle when the printer did not spawn)
+    unsigned int  seq;        // the printer waits on it; the reader bumps it after each put
+    unsigned long gap;        // bytes dropped since the last gap line: the reader's
+    unsigned char last;       // the last byte put: the reader's
+    unsigned long final_gap;  // the gap still open at EOF, for the printer to report
+    int           reader_done;
+    // What sd_drain_settle reads to tell that the drainer has caught up: a
+    // chunk is counted as woken before its bytes leave the pipe, and handled
+    // once they are in the ring or in a gap's count.
+    unsigned long woken;
+    unsigned long handled;
+    int           done;       // the reader has ended and the printer printed all it put
+    int           no_printer; // the printer did not spawn: the settle prints instead
+};
+
+static struct sd_drain sd_drain;
+static unsigned char sd_read_stack[16384] __attribute__((aligned(16)));
+static unsigned char sd_print_stack[16384] __attribute__((aligned(16)));
+// joey's main thread's: whether the drainer runs, and the fd its exit polls.
+static int sd_drain_up;
+static long sd_drain_fd = -1;
+
+static long sd_console_sink(void *ctx, const char *buf, size_t len) {
+    (void)ctx;
+    return t_puts(buf, len);
+}
+
+// The line a gap leaves in the output, on a line of its own. Returns its length.
+static unsigned long sd_gap_line(char *out, unsigned long dropped, unsigned char last) {
+    static const char pre[] = "joey: ";
+    static const char post[] = " bytes of stratumd output dropped here: "
+                               "the console was not taking output\n";
+    _Static_assert(1 + (sizeof(pre) - 1) + 20 + (sizeof(post) - 1) <= SD_RING_RESERVE,
+                   "a gap line must fit in the reserve");
+    char num[24];
+    const char *n = itoa_dec((long)dropped, num, sizeof(num));
+    unsigned long len = 0;
+    if (last != '\n') out[len++] = '\n';
+    for (unsigned long i = 0; i < sizeof(pre) - 1; i++) out[len++] = pre[i];
+    for (unsigned long i = 0; n[i]; i++) out[len++] = n[i];
+    for (unsigned long i = 0; i < sizeof(post) - 1; i++) out[len++] = post[i];
+    return len;
+}
+
+static unsigned long sd_ring_room(const struct sd_drain *d) {
+    return SD_RING_SIZE - (d->head - __atomic_load_n(&d->tail, __ATOMIC_ACQUIRE));
+}
+
+static void sd_ring_copy(struct sd_drain *d, const void *src, unsigned long n) {
+    const unsigned char *b = (const unsigned char *)src;
+    unsigned long head = d->head;
+    for (unsigned long i = 0; i < n; i++) d->ring[(head + i) & (SD_RING_SIZE - 1u)] = b[i];
+    if (n) d->last = b[n - 1];
+    __atomic_store_n(&d->head, head + n, __ATOMIC_RELEASE);
+}
+
+static void sd_wake_printer(struct sd_drain *d) {
+    __atomic_fetch_add(&d->seq, 1u, __ATOMIC_RELEASE);
+    (void)t_torpor_wake(&d->seq, 1u);
+}
+
+// The open gap's line, if the ring has room for it.
+static void sd_gap_close(struct sd_drain *d) {
+    char line[SD_RING_RESERVE];
+    unsigned long len = sd_gap_line(line, d->gap, d->last);
+    if (sd_ring_room(d) < len) return;
+    sd_ring_copy(d, line, len);
+    __atomic_store_n(&d->gap, 0UL, __ATOMIC_RELEASE);
+}
+
+// Bytes behind an open gap wait for its line, so the line stands where the
+// loss was: they go in after it only when the reserve is left whole behind
+// them, and otherwise join the gap.
+static void sd_ring_put(struct sd_drain *d, const unsigned char *b, unsigned long n) {
+    if (d->gap) {
+        char line[SD_RING_RESERVE];
+        unsigned long len = sd_gap_line(line, d->gap, d->last);
+        if (sd_ring_room(d) < len + n + SD_RING_RESERVE) {
+            __atomic_store_n(&d->gap, d->gap + n, __ATOMIC_RELEASE);
+            return;
+        }
+        sd_ring_copy(d, line, len);
+        __atomic_store_n(&d->gap, 0UL, __ATOMIC_RELEASE);
     }
+    unsigned long room = sd_ring_room(d);
+    unsigned long fit = room > SD_RING_RESERVE ? room - SD_RING_RESERVE : 0;
+    if (fit > n) fit = n;
+    sd_ring_copy(d, b, fit);
+    if (fit < n) __atomic_store_n(&d->gap, n - fit, __ATOMIC_RELEASE);
+}
+
+// One console write from the ring's tail; the tail advances by what the sink took. The
+// consumer's alone: the printer, or the settle when there is no printer.
+static long sd_print_chunk(struct sd_drain *d, unsigned long head) {
+    unsigned long tail = d->tail;
+    unsigned long off = tail & (SD_RING_SIZE - 1u);
+    unsigned long len = head - tail;
+    if (len > SD_RING_SIZE - off) len = SD_RING_SIZE - off;
+    if (len > SD_PRINT_MAX) len = SD_PRINT_MAX;
+    long w = d->sink(d->sink_ctx, (const char *)&d->ring[off], (size_t)len);
+    if (w > 0)
+        __atomic_store_n(&d->tail, tail + ((unsigned long)w < len ? (unsigned long)w : len),
+                         __ATOMIC_RELEASE);
+    return w;
+}
+
+// The gap still open at EOF, on its line after everything else. Returns 1 once written.
+static int sd_print_final_gap(struct sd_drain *d, unsigned long *done_bytes) {
+    unsigned long g = __atomic_load_n(&d->final_gap, __ATOMIC_RELAXED);
+    if (!g) return 1;
+    char line[SD_RING_RESERVE];
+    unsigned long tail = d->tail;
+    unsigned char last = tail ? d->ring[(tail - 1u) & (SD_RING_SIZE - 1u)] : (unsigned char)'\n';
+    unsigned long len = sd_gap_line(line, g, last);
+    while (*done_bytes < len) {
+        long w = d->sink(d->sink_ctx, line + *done_bytes, (size_t)(len - *done_bytes));
+        if (w <= 0) return 0;
+        *done_bytes += (unsigned long)w < len - *done_bytes ? (unsigned long)w : len - *done_bytes;
+    }
+    return 1;
+}
+
+static void sd_reader_main(void *arg) {
+    struct sd_drain *d = (struct sd_drain *)arg;
+    for (;;) {
+        // The poll is only a wait; a poll that fails still reads, so the pipe
+        // is never left unread. With a gap open it also ends on a quiet spell.
+        struct pollfd pfd = { .fd = (int)d->fd, .events = POLLIN, .revents = 0 };
+        long pr = t_poll(&pfd, 1, d->gap ? d->quiet_ms : -1);
+        if (pr == 0) {
+            if (d->gap) {
+                sd_gap_close(d);
+                sd_wake_printer(d);
+            }
+            continue;
+        }
+        __atomic_fetch_add(&d->woken, 1UL, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        unsigned char b[256];
+        long n = t_read(d->fd, b, sizeof(b));
+        if (n > 0) {
+            sd_ring_put(d, b, (unsigned long)n);
+            sd_wake_printer(d);
+        }
+        __atomic_fetch_add(&d->handled, 1UL, __ATOMIC_RELEASE);
+        if (n <= 0) break;
+    }
+    __atomic_store_n(&d->final_gap, d->gap, __ATOMIC_RELAXED);
+    __atomic_store_n(&d->reader_done, 1, __ATOMIC_RELEASE);
+    sd_wake_printer(d);
     t_thread_exit();
 }
 
-int main(void) {
+// A short count is a write an episode (or the #67 deadline) cut off: the rest goes
+// again, and the episode parks it. A write that took nothing waits and goes again,
+// the wait doubling to SD_RETRY_MAX_US while nothing is taken: each try may hold the
+// console's writer role for the #67 deadline, and every other writer queues behind
+// it. Meanwhile the reader drops what the ring cannot hold.
+static void sd_printer_main(void *arg) {
+    struct sd_drain *d = (struct sd_drain *)arg;
+    unsigned int pacer = 0;
+    long backoff = SD_RETRY_US;
+    unsigned long line_done = 0;
+    for (;;) {
+        unsigned int s = __atomic_load_n(&d->seq, __ATOMIC_ACQUIRE);
+        unsigned long head = __atomic_load_n(&d->head, __ATOMIC_ACQUIRE);
+        long w;
+        if (head != d->tail) {
+            w = sd_print_chunk(d, head);
+        } else if (!__atomic_load_n(&d->reader_done, __ATOMIC_ACQUIRE)) {
+            (void)t_torpor_wait(&d->seq, s, -1);
+            continue;
+        } else if (__atomic_load_n(&d->head, __ATOMIC_ACQUIRE) != d->tail) {
+            continue;
+        } else if (sd_print_final_gap(d, &line_done)) {
+            break;
+        } else {
+            w = 0;
+        }
+        if (w > 0) {
+            backoff = SD_RETRY_US;
+        } else {
+            (void)t_torpor_wait(&pacer, 0u, backoff);
+            backoff = backoff * 2 > SD_RETRY_MAX_US ? SD_RETRY_MAX_US : backoff * 2;
+        }
+    }
+    __atomic_store_n(&d->done, 1, __ATOMIC_RELEASE);
+    t_thread_exit();
+}
+
+// joey's exit ends both drainer threads with it, so what stratumd wrote last -- why it
+// refused the boot attach, say -- would never reach the console. Before joey returns,
+// wait until the drainer has caught up: the pipe empty (a poll, which takes nothing
+// from it), every chunk woken also handled, the ring printed with no gap open (after
+// the pipe's end, the last gap's line printed too), and the count handled unchanged,
+// for SD_SETTLE_QUIET parks in a row. A chunk is always somewhere this looks: in the
+// pipe, woken and not yet handled, in the ring not yet printed, or counted in an open
+// gap. Bounded, so a daemon that keeps writing, or a console an episode holds, cannot
+// hold the end of the boot: SD_SETTLE_PARKS parks, and with no printer at most a ring's
+// worth and one write printed here, then the last gap's line.
+#define SD_SETTLE_PARK_MS 10
+#define SD_SETTLE_QUIET 3
+#define SD_SETTLE_PARKS 100
+// Returns 1 once caught up, 0 after `parks` parks without. With no printer, joey's main
+// thread is the ring's consumer here and prints what the ring holds, the open gap at EOF
+// included; it can, because joey returns only before it gives the console up (after,
+// session_getty_loop never returns), so no episode can park it. The pipe at EOF stays
+// readable (POLLHUP), so once the reader has seen EOF the pipe no longer counts.
+static int sd_drain_settle_on(struct sd_drain *d, long fd, int parks) {
+    unsigned pacer = 0;
+    unsigned long seen = __atomic_load_n(&d->handled, __ATOMIC_ACQUIRE);
+    unsigned long line_done = 0;
+    unsigned long budget = SD_RING_SIZE;
+    int quiet = 0, final_printed = 0;
+    for (int i = 0; i < parks; i++) {
+        if (__atomic_load_n(&d->done, __ATOMIC_ACQUIRE)) return 1;
+        if (__atomic_load_n(&d->no_printer, __ATOMIC_ACQUIRE)) {
+            // Up to the head seen now, so a daemon that keeps writing cannot keep this
+            // loop going; and no more than the budget over the whole settle.
+            unsigned long stop = __atomic_load_n(&d->head, __ATOMIC_ACQUIRE);
+            while (d->tail != stop && budget) {
+                long w = sd_print_chunk(d, stop);
+                if (w <= 0) break;
+                budget -= (unsigned long)w < budget ? (unsigned long)w : budget;
+            }
+            if (!final_printed && __atomic_load_n(&d->reader_done, __ATOMIC_ACQUIRE)
+                && __atomic_load_n(&d->head, __ATOMIC_ACQUIRE) == d->tail)
+                final_printed = sd_print_final_gap(d, &line_done);
+        }
+        (void)t_torpor_wait(&pacer, 0u, (long)SD_SETTLE_PARK_MS * 1000L);
+        int ended = __atomic_load_n(&d->reader_done, __ATOMIC_ACQUIRE);
+        struct pollfd pfd = { .fd = (int)fd, .events = POLLIN, .revents = 0 };
+        int pending = !ended && t_poll(&pfd, 1, 0) > 0;
+        unsigned long handled = __atomic_load_n(&d->handled, __ATOMIC_ACQUIRE);
+        unsigned long woken = __atomic_load_n(&d->woken, __ATOMIC_ACQUIRE);
+        int printed = __atomic_load_n(&d->head, __ATOMIC_ACQUIRE)
+                          == __atomic_load_n(&d->tail, __ATOMIC_ACQUIRE)
+                      && (ended ? (__atomic_load_n(&d->no_printer, __ATOMIC_ACQUIRE)
+                                       ? final_printed : 0)
+                                : __atomic_load_n(&d->gap, __ATOMIC_ACQUIRE) == 0);
+        quiet = (!pending && woken == handled && printed && handled == seen) ? quiet + 1 : 0;
+        seen = handled;
+        if (quiet >= SD_SETTLE_QUIET) return 1;
+    }
+    return 0;
+}
+
+static void sd_drain_settle(void) {
+    if (sd_drain_up) (void)sd_drain_settle_on(&sd_drain, sd_drain_fd, SD_SETTLE_PARKS);
+}
+
+#if THYLA_BOOT_PROBES
+// The drainer's promise, without stratumd or an episode, as far as a stand-in can show
+// it: a sink that parks until thawed plays the frozen console. While it takes nothing,
+// the pipe's writer is never held up; what is printed is the stream in order, every
+// loss counted on a line where it happened. The selftest runs while joey is still
+// console-attached, so it cannot see a reader that writes to the real console; the
+// build checks that instead (tools/check-drain-reader.py). Four legs:
+//   1. frozen, the bytes stop: the reader's line after the quiet spell; one line more
+//      joins a gap behind that line's newline (one it opens, or one a quiet close
+//      mid-burst left open); the settle must not call the frozen ring caught up, before
+//      the extra line (no gap open) or after it (its gap open).
+//   2. frozen, no quiet timer: the ring printed with the gap still open, and EOF with
+//      the gap's line not yet printed, are both not caught up; exactly one line, the
+//      printer's, at EOF, written in pieces.
+//   3. 40 KiB through a running console (the ring wraps), then frozen while 32 KiB
+//      arrive, then thawed while 96 KiB more arrive; no quiet timer, so only bytes
+//      arriving behind the gap close it. The sink takes nothing now and then.
+//   4. no printer: the settle prints the ring while the reader still runs; with no gap
+//      open and a console that takes nothing it is not caught up; while stratumd writes
+//      all the time it prints (a sink that writes a line each call), it is not caught up
+//      and prints no more than a ring's worth and one write; with a gap open it is not
+//      caught up; at EOF, while the console takes nothing, it is not caught up and still
+//      ends; then it prints the gap's line.
+#define SD_PROBE_LINE     256u
+#define SD_PROBE_WAIT_MS  30000   // a passing run never waits this long; the harness's timeout is the backstop
+#define SD_PROBE_SMALL    (SD_RING_SIZE + 4096u)
+#define SD_PROBE_L3_RUN    160u   // leg 3's lines through a running console
+#define SD_PROBE_L3_FROZEN 128u   // then while frozen
+#define SD_PROBE_L3_THAW   384u   // then thawed
+// Every write is one line and every read asks for one, so from an empty pipe each read takes
+// exactly one line, and a read adds at most one gap line (at most SD_RING_RESERVE bytes); with
+// leg 3's one gap left at EOF, this bounds what leg 3 can print.
+#define SD_PROBE_BIG ((SD_PROBE_L3_RUN + SD_PROBE_L3_FROZEN + SD_PROBE_L3_THAW) \
+                      * (SD_PROBE_LINE + SD_RING_RESERVE) + SD_RING_RESERVE)
+#define SD_PROBE_L4_SEED   2u     // leg 4: lines in the ring before the settle that feeds
+#define SD_PROBE_L4_TAIL   80u    // then this many at once, more than the ring holds
+// Leg 4 prints only from its settles: three that print (at most a ring's worth and one write
+// each) and the gap's line at the end.
+#define SD_PROBE_L4_CAP (3u * (SD_RING_SIZE + SD_PRINT_MAX) + SD_RING_RESERVE)
+struct sd_probe_run {
+    struct sd_drain d;
+    long          wr;
+    unsigned long lines[3];      // leg 3's phases; legs 1, 2 and 4 use lines[0] alone
+    unsigned long extra;         // leg 1: lines main writes once the quiet spell's line is put
+    int           mode;          // the writer's shape: 1 one burst, 3 leg 3's, 4 leg 4's
+    unsigned long sink_max;      // the sink takes at most this much a call
+    unsigned int  zero_every;    // the sink takes nothing on every n-th call (0: never)
+    unsigned int  frozen;
+    unsigned int  wrote;
+    unsigned int  phase1_done;   // legs 3 and 4: the writer's first phases are written
+    unsigned int  go;            // legs 3 and 4: main lets the writer's last phase start
+    unsigned int  feed;          // leg 4: each sink call writes the stream's next line
+    int           feed_failed;
+    unsigned long next_line;     // leg 4: the next line main writes, then the writer
+    unsigned int  refuse;        // the sink takes nothing, without parking
+    int           writer_failed;
+    unsigned long written;
+    unsigned long sink_calls, sink_zeros;
+    unsigned char *out;
+    unsigned long out_cap, out_len;
+    unsigned long seen;          // every byte the sink took, kept or not
+    unsigned char stacks[3][8192] __attribute__((aligned(16)));
+};
+static struct sd_probe_run sd_probe_runs[4];
+static int sd_probe_l1_skipped;  // leg 1's look with no gap open did not run
+static unsigned char sd_probe_out_small[2][SD_PROBE_SMALL];
+static unsigned char sd_probe_out_big[SD_PROBE_BIG];
+static unsigned char sd_probe_out_l4[SD_PROBE_L4_CAP];
+
+static unsigned char sd_probe_byte(unsigned long at) {
+    unsigned long line = at / SD_PROBE_LINE, col = at % SD_PROBE_LINE;
+    if (col == SD_PROBE_LINE - 1u) return (unsigned char)'\n';
+    if (col == 0) return (unsigned char)'L';
+    if (col == 1) return (unsigned char)('0' + line / 100u % 10u);
+    if (col == 2) return (unsigned char)('0' + line / 10u % 10u);
+    if (col == 3) return (unsigned char)('0' + line % 10u);
+    if (col == 4) return (unsigned char)' ';
+    return (unsigned char)('a' + (line + col) % 26u);
+}
+
+static int sd_probe_write_lines(struct sd_probe_run *r, unsigned long from, unsigned long n,
+                                int paced);
+static long sd_probe_sink(void *ctx, const char *buf, size_t len) {
+    struct sd_probe_run *r = (struct sd_probe_run *)ctx;
+    while (__atomic_load_n(&r->frozen, __ATOMIC_ACQUIRE))
+        (void)t_torpor_wait(&r->frozen, 1u, -1);
+    r->sink_calls++;
+    if (__atomic_load_n(&r->refuse, __ATOMIC_ACQUIRE)) return 0;
+    if (r->zero_every && r->sink_calls % r->zero_every == 0) {
+        r->sink_zeros++;
+        return 0;
+    }
+    size_t take = len < r->sink_max ? len : r->sink_max;
+    for (size_t i = 0; i < take && r->out_len < r->out_cap; i++)
+        r->out[r->out_len++] = (unsigned char)buf[i];
+    __atomic_store_n(&r->seen, r->seen + take, __ATOMIC_RELEASE);
+    // Leg 4's stratumd, writing while the settle prints: a line a call, more than the call
+    // takes, so until the settle's budget is spent a line is always in the pipe, being read,
+    // in the ring unprinted or counted in a gap, whatever the threads' timing.
+    if (__atomic_load_n(&r->feed, __ATOMIC_ACQUIRE) && !r->feed_failed) {
+        if (sd_probe_write_lines(r, r->next_line, 1, 0) != 0) r->feed_failed = 1;
+        else r->next_line++;
+    }
+    return (long)take;
+}
+
+static int sd_probe_write_lines(struct sd_probe_run *r, unsigned long from, unsigned long n,
+                                int paced) {
+    unsigned char line[SD_PROBE_LINE];
+    unsigned int pacer = 0;
+    for (unsigned long l = from; l < from + n; l++) {
+        for (unsigned long c = 0; c < SD_PROBE_LINE; c++)
+            line[c] = sd_probe_byte(l * SD_PROBE_LINE + c);
+        unsigned long off = 0;
+        while (off < SD_PROBE_LINE) {
+            long w = t_write(r->wr, line + off, SD_PROBE_LINE - off);
+            if (w <= 0) return -1;
+            off += (unsigned long)w;
+            __atomic_store_n(&r->written, l * SD_PROBE_LINE + off, __ATOMIC_RELEASE);
+        }
+        // Paced: the next line only once the consumer has moved its index past this one,
+        // so nothing is dropped, every byte goes through the ring, and the reader's next
+        // look at the index sees it moved (the sink's own count runs ahead of the index).
+        for (int t = 0; paced && t < SD_PROBE_WAIT_MS
+                        && __atomic_load_n(&r->d.tail, __ATOMIC_ACQUIRE) < (l + 1) * SD_PROBE_LINE;
+             t++)
+            (void)t_torpor_wait(&pacer, 0u, 1000L);
+        if (paced && __atomic_load_n(&r->d.tail, __ATOMIC_ACQUIRE) < (l + 1) * SD_PROBE_LINE)
+            return -1;
+    }
+    return 0;
+}
+
+// Waits, a millisecond at a time and bounded, until cond(r) holds; returns cond(r).
+static int sd_probe_writer_wait(int (*cond)(struct sd_probe_run *), struct sd_probe_run *r) {
+    unsigned int pacer = 0;
+    for (int t = 0; t < SD_PROBE_WAIT_MS && !cond(r); t++) (void)t_torpor_wait(&pacer, 0u, 1000L);
+    return cond(r);
+}
+static int sd_probe_go(struct sd_probe_run *r) {
+    return __atomic_load_n(&r->go, __ATOMIC_ACQUIRE) != 0;
+}
+// Leg 3's thaw: the printer has freed room for the frozen phase's gap line, a line behind
+// it and the reserve, so the first thawed line closes that gap at once, with its count as
+// the frozen phase left it.
+static int sd_probe_thaw_room(struct sd_probe_run *r) {
+    return __atomic_load_n(&r->d.tail, __ATOMIC_ACQUIRE)
+        >= r->lines[0] * SD_PROBE_LINE + SD_RING_RESERVE + SD_PROBE_LINE;
+}
+
+static void sd_probe_write_main(void *arg) {
+    struct sd_probe_run *r = (struct sd_probe_run *)arg;
+    unsigned int pacer = 0;
+    if (r->mode == 1) {
+        if (sd_probe_write_lines(r, 0, r->lines[0], 0) != 0) r->writer_failed = 1;
+    } else if (r->mode == 3) {
+        if (sd_probe_write_lines(r, 0, r->lines[0], 1) != 0) r->writer_failed = 1;
+        if (!r->writer_failed) {
+            __atomic_store_n(&r->frozen, 1u, __ATOMIC_RELEASE);
+            if (sd_probe_write_lines(r, r->lines[0], r->lines[1], 0) != 0) r->writer_failed = 1;
+        }
+        __atomic_store_n(&r->phase1_done, 1u, __ATOMIC_RELEASE);
+        if (!r->writer_failed && (!sd_probe_writer_wait(sd_probe_go, r)
+                                  || !sd_probe_writer_wait(sd_probe_thaw_room, r)))
+            r->writer_failed = 1;
+        // One line a millisecond: faster than nothing, slower than the reader, so
+        // bytes keep arriving while the thawed printer makes room.
+        for (unsigned long l = r->lines[0] + r->lines[1];
+             !r->writer_failed && l < r->lines[0] + r->lines[1] + r->lines[2]; l++) {
+            if (sd_probe_write_lines(r, l, 1, 0) != 0) r->writer_failed = 1;
+            (void)t_torpor_wait(&pacer, 0u, 1000L);
+        }
+    } else {
+        if (sd_probe_write_lines(r, 0, r->lines[0], 0) != 0) r->writer_failed = 1;
+        __atomic_store_n(&r->phase1_done, 1u, __ATOMIC_RELEASE);
+        if (!r->writer_failed && !sd_probe_writer_wait(sd_probe_go, r)) r->writer_failed = 1;
+        // After main's seed and the sink's feed, from the line they reached.
+        if (!r->writer_failed
+            && sd_probe_write_lines(r, r->next_line, SD_PROBE_L4_TAIL, 0) != 0)
+            r->writer_failed = 1;
+    }
+    __atomic_store_n(&r->wrote, 1u, __ATOMIC_RELEASE);
+    t_thread_exit();
+}
+
+// Parks in 10 ms steps until cond(r) holds or ms run out; returns cond(r).
+static int sd_probe_until(int (*cond)(struct sd_probe_run *), struct sd_probe_run *r, int ms) {
+    unsigned int pacer = 0;
+    for (int t = 0; t < ms && !cond(r); t += 10) (void)t_torpor_wait(&pacer, 0u, 10000L);
+    return cond(r);
+}
+static int sd_probe_wrote_all(struct sd_probe_run *r) {
+    return __atomic_load_n(&r->wrote, __ATOMIC_ACQUIRE) != 0;
+}
+static int sd_probe_phase1(struct sd_probe_run *r) {
+    return __atomic_load_n(&r->phase1_done, __ATOMIC_ACQUIRE) != 0;
+}
+static int sd_probe_pipe_drained(struct sd_probe_run *r) {
+    struct pollfd pfd = { .fd = (int)r->d.fd, .events = POLLIN, .revents = 0 };
+    return t_poll(&pfd, 1, 0) == 0
+        && __atomic_load_n(&r->d.woken, __ATOMIC_ACQUIRE)
+               == __atomic_load_n(&r->d.handled, __ATOMIC_ACQUIRE);
+}
+static int sd_probe_line_while_frozen(struct sd_probe_run *r) {
+    return sd_probe_pipe_drained(r)
+        && __atomic_load_n(&r->d.head, __ATOMIC_ACQUIRE) > SD_RING_SIZE - SD_RING_RESERVE;
+}
+static int sd_probe_gap_closed(struct sd_probe_run *r) {
+    return __atomic_load_n(&r->d.gap, __ATOMIC_ACQUIRE) == 0;
+}
+static int sd_probe_ring_printed(struct sd_probe_run *r) {
+    return __atomic_load_n(&r->d.head, __ATOMIC_ACQUIRE)
+        == __atomic_load_n(&r->d.tail, __ATOMIC_ACQUIRE);
+}
+static int sd_probe_reader_ended(struct sd_probe_run *r) {
+    return __atomic_load_n(&r->d.reader_done, __ATOMIC_ACQUIRE) != 0;
+}
+static int sd_probe_printed_all(struct sd_probe_run *r) {
+    return __atomic_load_n(&r->d.done, __ATOMIC_ACQUIRE) != 0;
+}
+static void sd_probe_freeze(struct sd_probe_run *r, unsigned int on) {
+    __atomic_store_n(&r->frozen, on, __ATOMIC_RELEASE);
+    if (!on) (void)t_torpor_wake(&r->frozen, 0xffffffffu);
+}
+
+static int sd_probe_fail(const char *what, unsigned long leg, unsigned long n) {
+    char nb[24];
+    t_putstr("joey: #370 drainer selftest FAILED: leg ");
+    t_putstr(itoa_dec((long)leg, nb, sizeof(nb)));
+    t_putstr(": ");
+    t_putstr(what);
+    t_putstr(itoa_dec((long)n, nb, sizeof(nb)));
+    t_putstr("\n");
+    return -1;
+}
+
+// What the sink took, read back against the stream: runs of the stream's bytes, each
+// starting exactly where the bytes before it and the losses counted between them end,
+// and gap lines. A gap line's count is above 0, and it starts with a newline exactly
+// when the byte before it is not one. A run that ends on the stream's own newline and
+// a line that begins with one look alike, so both readings are tried.
+struct sd_probe_shape {
+    unsigned long lines;         // gap lines
+    unsigned long first_run;     // stream bytes before the first gap line
+    unsigned long first_gap_at;  // the stream offset the first gap line stands at
+    unsigned long first_count;   // the first gap line's count
+    unsigned long runs_after;    // stream bytes after the first gap line
+    unsigned long reach;         // the furthest printed byte the reading got to
+};
+
+static unsigned long sd_probe_gap_line_at(const struct sd_probe_run *r, unsigned long p,
+                                          unsigned long *count) {
+    static const char pre[] = "joey: ";
+    static const char post[] = " bytes of stratumd output dropped here: "
+                               "the console was not taking output\n";
+    unsigned long q = p;
+    unsigned char prev = p ? r->out[p - 1] : (unsigned char)'\n';
+    if (prev != '\n') {
+        if (q >= r->out_len || r->out[q] != '\n') return 0;
+        q++;
+    }
+    for (unsigned long i = 0; i < sizeof(pre) - 1; i++, q++)
+        if (q >= r->out_len || r->out[q] != (unsigned char)pre[i]) return 0;
+    unsigned long v = 0, digits = 0;
+    while (q < r->out_len && r->out[q] >= '0' && r->out[q] <= '9' && digits < 20) {
+        v = v * 10u + (unsigned long)(r->out[q++] - '0');
+        digits++;
+    }
+    if (digits == 0 || v == 0) return 0;
+    for (unsigned long i = 0; i < sizeof(post) - 1; i++, q++)
+        if (q >= r->out_len || r->out[q] != (unsigned char)post[i]) return 0;
+    *count = v;
+    return q - p;
+}
+
+// Recurses only where both readings fit (rare: a run that ends one byte short of a
+// stream newline), so its depth is the number of such places, not of gap lines.
+static int sd_probe_read_back(const struct sd_probe_run *r, unsigned long p, unsigned long c,
+                              unsigned long total, struct sd_probe_shape *sh, int depth) {
+    while (p < r->out_len) {
+        if (p > sh->reach) sh->reach = p;
+        unsigned long n = 0, len = sd_probe_gap_line_at(r, p, &n);
+        int byte_fits = c < total && r->out[p] == sd_probe_byte(c);
+        if (len && c + n <= total) {
+            if (!byte_fits) {
+                if (sh->lines++ == 0) {
+                    sh->first_gap_at = c;
+                    sh->first_count = n;
+                }
+                p += len;
+                c += n;
+                continue;
+            }
+            if (depth >= 32) return 0;
+            struct sd_probe_shape t = *sh;
+            if (t.lines++ == 0) {
+                t.first_gap_at = c;
+                t.first_count = n;
+            }
+            if (sd_probe_read_back(r, p + len, c + n, total, &t, depth + 1)) {
+                *sh = t;
+                return 1;
+            }
+            if (t.reach > sh->reach) sh->reach = t.reach;
+        }
+        if (!byte_fits) return 0;
+        if (sh->lines == 0) sh->first_run++;
+        else sh->runs_after++;
+        p++;
+        c++;
+    }
+    return c == total;
+}
+
+static long sd_probe_leg(struct sd_probe_run *r, unsigned long leg, int quiet_ms, int printer) {
+    long rd = -1, wr = -1;
+    unsigned long total = (r->lines[0] + r->lines[1] + r->lines[2] + r->extra) * SD_PROBE_LINE;
+    const unsigned long kept = SD_RING_SIZE - SD_RING_RESERVE;
+    if (t_pipe(&rd, &wr) < 0) return sd_probe_fail("t_pipe returned ", leg, 0);
+    r->d.fd = rd;
+    r->d.sink = sd_probe_sink;
+    r->d.sink_ctx = r;
+    r->d.quiet_ms = quiet_ms;
+    r->wr = wr;
+    r->frozen = (leg == 1 || leg == 2) ? 1u : 0u;
+    if (!printer) __atomic_store_n(&r->d.no_printer, 1, __ATOMIC_RELEASE);
+    if (t_thread_spawn(sd_reader_main, (void *)(r->stacks[0] + sizeof(r->stacks[0])),
+                       (void *)&r->d, (void *)0) < 0)
+        return sd_probe_fail("the reader did not spawn ", leg, 0);
+    if (printer && t_thread_spawn(sd_printer_main, (void *)(r->stacks[1] + sizeof(r->stacks[1])),
+                                  (void *)&r->d, (void *)0) < 0)
+        return sd_probe_fail("the printer did not spawn ", leg, 0);
+    if (t_thread_spawn(sd_probe_write_main, (void *)(r->stacks[2] + sizeof(r->stacks[2])),
+                       (void *)r, (void *)0) < 0)
+        return sd_probe_fail("the writer did not spawn ", leg, 0);
+
+    if (leg == 4) {
+        if (!sd_probe_until(sd_probe_phase1, r, SD_PROBE_WAIT_MS) || r->writer_failed)
+            return sd_probe_fail("the first burst did not finish; it wrote ", leg,
+                                 __atomic_load_n(&r->written, __ATOMIC_ACQUIRE));
+        if (!sd_probe_until(sd_probe_pipe_drained, r, SD_PROBE_WAIT_MS))
+            return sd_probe_fail("the reader did not drain the first burst; handled ", leg,
+                                 r->d.handled);
+        if (__atomic_load_n(&r->d.gap, __ATOMIC_ACQUIRE) != r->lines[0] * SD_PROBE_LINE - kept)
+            return sd_probe_fail("the open gap counts ", leg, r->d.gap);
+        if (sd_drain_settle_on(&r->d, rd, 20) != 0)
+            return sd_probe_fail("the settle with no printer called a ring with a gap open "
+                                 "caught up; gap ", leg, r->d.gap);
+        if (!sd_probe_ring_printed(r))
+            return sd_probe_fail("the settle with no printer did not print the ring; it "
+                                 "printed ", leg, r->out_len);
+        // stratumd writes all the while the settle prints: the sink feeds the pipe a line a
+        // call, from two lines put in the ring first. It prints no more than its budget
+        // and one write.
+        r->next_line = r->lines[0];
+        if (sd_probe_write_lines(r, r->next_line, SD_PROBE_L4_SEED, 0) != 0)
+            return sd_probe_fail("the seed lines were not written; wrote ", leg,
+                                 __atomic_load_n(&r->written, __ATOMIC_ACQUIRE));
+        r->next_line += SD_PROBE_L4_SEED;
+        if (!sd_probe_until(sd_probe_pipe_drained, r, SD_PROBE_WAIT_MS))
+            return sd_probe_fail("the reader did not take the seed lines; handled ", leg,
+                                 r->d.handled);
+        // The seed closed the first burst's gap (the reader zeroes it before it counts the
+        // chunk handled): no gap open, the pipe quiet and a console that takes nothing, so
+        // only the ring's unprinted bytes can keep the settle from "caught up", whatever
+        // the timing -- unlike leg 1's look, which a quiet close mid-burst skips.
+        if (__atomic_load_n(&r->d.gap, __ATOMIC_ACQUIRE) != 0)
+            return sd_probe_fail("the seed lines did not close the first burst's gap; gap ",
+                                 leg, r->d.gap);
+        unsigned long held_out = r->out_len;
+        __atomic_store_n(&r->refuse, 1u, __ATOMIC_RELEASE);
+        int held = sd_drain_settle_on(&r->d, rd, 20);
+        __atomic_store_n(&r->refuse, 0u, __ATOMIC_RELEASE);
+        if (held != 0 || r->out_len != held_out)
+            return sd_probe_fail("the settle with no printer called a ring it could not print "
+                                 "caught up; printed ", leg, r->out_len - held_out);
+        unsigned long seen0 = __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&r->feed, 1u, __ATOMIC_RELEASE);
+        int caught = sd_drain_settle_on(&r->d, rd, 20);
+        __atomic_store_n(&r->feed, 0u, __ATOMIC_RELEASE);
+        unsigned long took = __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE) - seen0;
+        if (r->feed_failed)
+            return sd_probe_fail("a line the sink fed the pipe was not written; wrote ", leg,
+                                 __atomic_load_n(&r->written, __ATOMIC_ACQUIRE));
+        if (caught != 0)
+            return sd_probe_fail("the settle with no printer called a daemon still writing "
+                                 "caught up; it printed ", leg, took);
+        if (took > SD_RING_SIZE + SD_PRINT_MAX)
+            return sd_probe_fail("the settle with no printer printed more than a ring's worth "
+                                 "and one write while stratumd kept writing; it printed ", leg,
+                                 took);
+        __atomic_store_n(&r->go, 1u, __ATOMIC_RELEASE);
+    }
+    if (leg == 3) {
+        if (!sd_probe_until(sd_probe_phase1, r, SD_PROBE_WAIT_MS) || r->writer_failed)
+            return sd_probe_fail("the paced or frozen phase did not finish; it wrote ", leg,
+                                 __atomic_load_n(&r->written, __ATOMIC_ACQUIRE));
+        if (!sd_probe_until(sd_probe_pipe_drained, r, SD_PROBE_WAIT_MS))
+            return sd_probe_fail("the reader did not drain the frozen phase; handled ", leg,
+                                 r->d.handled);
+        if (__atomic_load_n(&r->d.gap, __ATOMIC_ACQUIRE) != r->lines[1] * SD_PROBE_LINE - kept)
+            return sd_probe_fail("the gap of the frozen phase counts ", leg, r->d.gap);
+        sd_probe_freeze(r, 0u);
+        __atomic_store_n(&r->go, 1u, __ATOMIC_RELEASE);
+    }
+    if (!sd_probe_until(sd_probe_wrote_all, r, SD_PROBE_WAIT_MS) || r->writer_failed)
+        return sd_probe_fail("the pipe's writer was held up; it wrote ", leg,
+                             __atomic_load_n(&r->written, __ATOMIC_ACQUIRE));
+    if (!sd_probe_until(sd_probe_pipe_drained, r, SD_PROBE_WAIT_MS))
+        return sd_probe_fail("the reader did not drain the pipe; handled ", leg, r->d.handled);
+    if (leg == 2 && __atomic_load_n(&r->d.gap, __ATOMIC_ACQUIRE) != total - kept)
+        return sd_probe_fail("the open gap counts ", leg, r->d.gap);
+    if (leg == 1) {
+        if (!sd_probe_until(sd_probe_line_while_frozen, r, SD_PROBE_WAIT_MS))
+            return sd_probe_fail("no gap line once the bytes stopped; the ring holds ", leg,
+                                 __atomic_load_n(&r->d.head, __ATOMIC_ACQUIRE));
+        // The quiet spell's line took the reserve and ends the ring on a newline, so a line
+        // more, still frozen, joins a gap opened behind that newline, and that gap's line
+        // (the reader's after the thaw, or the printer's at EOF) must not start with one.
+        if (r->d.last != (unsigned char)'\n')
+            return sd_probe_fail("the ring does not end on the quiet spell's line; last byte ",
+                                 leg, r->d.last);
+        // No gap open, the pipe quiet and the console frozen: only the ring's unprinted bytes
+        // keep the settle from "caught up". The quiet close zeroes the gap just after it
+        // publishes head; a close mid-burst (the writer stalled past the quiet spell) leaves
+        // a later gap open with no room for its line, and then this is skipped.
+        if (!sd_probe_until(sd_probe_gap_closed, r, 1000))
+            sd_probe_l1_skipped = 1;
+        else if (sd_drain_settle_on(&r->d, rd, 20) != 0)
+            return sd_probe_fail("the settle called a frozen ring with no gap open caught up; "
+                                 "unprinted ", leg, r->d.head - r->d.tail);
+        // The quiet close publishes head before it zeroes the gap, so the gap read here may
+        // still be the old one; head is what tells: the line must put nothing in the ring.
+        // Its count is the read-back's to check.
+        unsigned long h0 = __atomic_load_n(&r->d.head, __ATOMIC_ACQUIRE);
+        if (sd_probe_write_lines(r, r->lines[0], r->extra, 0) != 0)
+            return sd_probe_fail("the line after the quiet spell was not written; wrote ", leg,
+                                 __atomic_load_n(&r->written, __ATOMIC_ACQUIRE));
+        if (!sd_probe_until(sd_probe_pipe_drained, r, SD_PROBE_WAIT_MS))
+            return sd_probe_fail("the reader did not take the line after the quiet spell; "
+                                 "handled ", leg, r->d.handled);
+        if (__atomic_load_n(&r->d.head, __ATOMIC_ACQUIRE) != h0)
+            return sd_probe_fail("the line after the quiet spell's line went into the ring; "
+                                 "it put ", leg, r->d.head - h0);
+        if (__atomic_load_n(&r->d.gap, __ATOMIC_ACQUIRE) < r->extra * SD_PROBE_LINE)
+            return sd_probe_fail("the line after the quiet spell's line joined no gap; gap ",
+                                 leg, r->d.gap);
+        if (sd_drain_settle_on(&r->d, rd, 20) != 0)
+            return sd_probe_fail("the settle called a frozen ring caught up; unprinted ", leg,
+                                 r->d.head - r->d.tail);
+        sd_probe_freeze(r, 0u);
+    }
+    if (leg == 2) {
+        // Thawed with no quiet timer and no bytes behind it, the gap stays open once the
+        // ring is printed; then EOF with its line held up by a frozen console.
+        sd_probe_freeze(r, 0u);
+        if (!sd_probe_until(sd_probe_ring_printed, r, SD_PROBE_WAIT_MS))
+            return sd_probe_fail("the thawed printer did not print the ring; printed ", leg,
+                                 r->out_len);
+        if (sd_drain_settle_on(&r->d, rd, 20) != 0)
+            return sd_probe_fail("the settle called a ring with a gap open caught up; gap ",
+                                 leg, r->d.gap);
+        sd_probe_freeze(r, 1u);
+    }
+    if (leg == 4) {
+        // The tail came with nothing printing it: more than the ring holds.
+        total = __atomic_load_n(&r->written, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&r->d.gap, __ATOMIC_ACQUIRE) == 0)
+            return sd_probe_fail("the 80-line tail opened no gap; head ", leg, r->d.head);
+        if (sd_drain_settle_on(&r->d, rd, 20) != 0 || !sd_probe_ring_printed(r))
+            return sd_probe_fail("the settle with no printer did not print the ring and stop "
+                                 "short of the open gap; printed ", leg, r->out_len);
+    }
+    (void)t_close(wr);
+    if (!sd_probe_until(sd_probe_reader_ended, r, SD_PROBE_WAIT_MS))
+        return sd_probe_fail("the reader did not see EOF; handled ", leg, r->d.handled);
+    if (leg == 2 && __atomic_load_n(&r->d.final_gap, __ATOMIC_ACQUIRE) != total - kept)
+        return sd_probe_fail("the gap open at EOF counts ", leg, r->d.final_gap);
+    if (leg == 4) {
+        if (__atomic_load_n(&r->d.final_gap, __ATOMIC_ACQUIRE) == 0)
+            return sd_probe_fail("no gap open at EOF; head ", leg, r->d.head);
+        // A console that takes nothing: not caught up, and the settle still ends.
+        unsigned long out0 = r->out_len;
+        __atomic_store_n(&r->refuse, 1u, __ATOMIC_RELEASE);
+        int caught = sd_drain_settle_on(&r->d, rd, 20);
+        __atomic_store_n(&r->refuse, 0u, __ATOMIC_RELEASE);
+        if (caught != 0 || r->out_len != out0)
+            return sd_probe_fail("the settle with no printer called the drain caught up while "
+                                 "the console took nothing; printed ", leg, r->out_len - out0);
+    }
+    if (leg == 2) {
+        if (sd_drain_settle_on(&r->d, rd, 20) != 0)
+            return sd_probe_fail("the settle called the drain caught up before the last gap's "
+                                 "line was printed; printed ", leg, r->out_len);
+        sd_probe_freeze(r, 0u);
+    }
+    if (printer && !sd_probe_until(sd_probe_printed_all, r, SD_PROBE_WAIT_MS))
+        return sd_probe_fail("the printer did not finish; printed ", leg, r->out_len);
+    if (sd_drain_settle_on(&r->d, rd, 100) != 1)
+        return sd_probe_fail("the settle did not see a drained ring caught up; printed ", leg,
+                             r->out_len);
+    (void)t_close(rd);
+
+    struct sd_probe_shape sh = { 0, 0, 0, 0, 0, 0 };
+    if (r->seen != r->out_len)
+        return sd_probe_fail("the sink overflowed its capture: took ", leg, r->seen);
+    if (!sd_probe_read_back(r, 0, 0, total, &sh, 0))
+        return sd_probe_fail("what was printed is not the stream with its losses counted; it "
+                             "parts at printed byte ", leg, sh.reach);
+    if (leg != 3 && sh.first_run != kept)
+        return sd_probe_fail("the bytes kept before the first loss are ", leg, sh.first_run);
+    if (leg == 2 && sh.lines != 1)
+        return sd_probe_fail("gap lines at EOF: ", leg, sh.lines);
+    if (leg == 4 && sh.lines < 2)
+        return sd_probe_fail("gap lines (the first burst's and EOF's at least): ", leg, sh.lines);
+    if (leg == 3) {
+        if (sh.first_gap_at != (r->lines[0] * SD_PROBE_LINE) + kept)
+            return sd_probe_fail("the first gap line stands at stream offset ", leg, sh.first_gap_at);
+        if (sh.first_count != r->lines[1] * SD_PROBE_LINE - kept)
+            return sd_probe_fail("the first gap line counts ", leg, sh.first_count);
+        if (sh.runs_after == 0)
+            return sd_probe_fail("no bytes after the first gap line; printed ", leg, r->out_len);
+        if (r->sink_zeros == 0)
+            return sd_probe_fail("the sink never took nothing; calls ", leg, r->sink_calls);
+        if (__atomic_load_n(&r->d.head, __ATOMIC_ACQUIRE) <= 2u * SD_RING_SIZE)
+            return sd_probe_fail("the ring did not wrap twice; put ", leg, r->d.head);
+    }
+    return (long)sh.lines;
+}
+
+static int sd_drain_selftest(void) {
+    static const unsigned long lines[4][3] = {
+        { 256, 0, 0 }, { 256, 0, 0 },
+        { SD_PROBE_L3_RUN, SD_PROBE_L3_FROZEN, SD_PROBE_L3_THAW }, { 256, 0, 0 } };
+    static const int mode[4] = { 1, 1, 3, 4 };
+    static const int quiet[4] = { SD_GAP_QUIET_MS, -1, -1, -1 };
+    // Legs 2 and 4 take less a call than a gap line is long, so its line goes in pieces.
+    static const unsigned long sink_max[4] = { 100, 40, 100, 40 };
+    long got[4];
+    for (unsigned long i = 0; i < 4; i++) {
+        struct sd_probe_run *r = &sd_probe_runs[i];
+        for (int k = 0; k < 3; k++) r->lines[k] = lines[i][k];
+        r->extra = i == 0 ? 1u : 0u;
+        r->mode = mode[i];
+        r->sink_max = sink_max[i];
+        r->out = i == 2 ? sd_probe_out_big : i == 3 ? sd_probe_out_l4 : sd_probe_out_small[i];
+        r->out_cap = i == 2 ? sizeof(sd_probe_out_big)
+                   : i == 3 ? sizeof(sd_probe_out_l4) : sizeof(sd_probe_out_small[0]);
+        r->zero_every = i == 2 ? 25u : 0u;
+        got[i] = sd_probe_leg(r, i + 1, quiet[i], i != 3);
+        if (got[i] < 0) return -1;
+    }
+    char nb[24];
+    t_putstr("joey: #370 drainer selftest PASS (a stand-in frozen console never held the pipe's "
+             "writer; the stream printed in order, every loss counted where it happened: ");
+    t_putstr(itoa_dec(got[0], nb, sizeof(nb)));
+    t_putstr(" line(s) around a quiet spell, 1 at EOF in pieces, ");
+    t_putstr(itoa_dec(got[2], nb, sizeof(nb)));
+    t_putstr(" across a thaw mid-stream and a wrap; the settle waits for the ring, an open "
+             "gap and the last line, and with no printer prints them within its budget");
+    if (sd_probe_l1_skipped)
+        t_putstr("; leg 1's look with no gap open was skipped: a quiet close came mid-burst");
+    t_putstr(")\n");
+    return 0;
+}
+#endif
+
+#if THYLA_BOOT_PROBES
+// What the service's own /proc/<pid>/account says: a spawn that dropped its tail leaves the
+// service on joey's account and nothing else notices, because nothing refuses yet.
+static int joey_service_is_on_its_account(long pid) {
+    char num[24], path[64], text[256];
+    const char *n = itoa_dec(pid, num, sizeof(num));
+    static const char pre[] = "/proc/", post[] = "/account";
+    size_t len = 0;
+    for (size_t i = 0; i < sizeof(pre) - 1; i++) path[len++] = pre[i];
+    for (size_t i = 0; n[i]; i++) path[len++] = n[i];
+    for (size_t i = 0; i < sizeof(post) - 1; i++) path[len++] = post[i];
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, path, len, T_OREAD);
+    long got = fd >= 0 ? t_read(fd, text, sizeof(text)) : -1;
+    if (fd >= 0) (void)t_close(fd);
+    static const char key[] = "incarnation: ";
+    unsigned long long seen = 0;
+    int digits = 0;
+    if (got > (long)sizeof(key) - 1) {
+        for (long i = (long)sizeof(key) - 1; i < got && text[i] >= '0' && text[i] <= '9'; i++) {
+            seen = seen * 10 + (unsigned long long)(text[i] - '0');
+            digits++;
+        }
+    }
+    if (digits == 0 || seen != g_services_incarnation) {
+        t_putstr("joey: a service is not on the services account FAILED\n");
+        return -1;
+    }
+    return 0;
+}
+
+// Each daemon joey has recorded so far. A dropped tail on any one spawn leaves only that
+// service behind.
+static int joey_services_are_on_their_account(void) {
+    for (unsigned int i = 0; i < g_joey_daemon_count; i++) {
+        if (joey_service_is_on_its_account(g_joey_daemons[i].pid) != 0) return -1;
+    }
+    t_putstr("joey: services account witnessed on its running services\n");
+    return 0;
+}
+#endif
+
+static int joey_main(void) {
     char buf[24];
     t_putstr("joey: hello from /bin/joey (real userspace binary, loaded from ramfs)\n");
 
@@ -6230,6 +7510,11 @@ int main(void) {
         return 1;
     }
 
+    if (joey_services_account_init() != 0) {
+        t_putstr("joey: services account FAILED\n");
+        return 1;
+    }
+
 #if THYLA_BOOT_PROBES
     // #80: gate the daemon-registry decision logic BEFORE the first real record.
     // Pure logic, no environment dependence -> a failure here is always a real
@@ -6238,6 +7523,13 @@ int main(void) {
     if (joey_daemon_registry_selftest() != 0) return 1;
     t_putstr("joey: #80 daemon-registry selftest PASS "
              "(record + lookup + miss + overflow latch)\n");
+#endif
+
+#if THYLA_BOOT_PROBES
+    // #370: the stratumd drainer's reader/printer split, before stratumd needs it.
+    // Pure logic on joey's own pipe and threads, so a failure is a real defect:
+    // boot-fatal, as above.
+    if (sd_drain_selftest() != 0) return 1;
 #endif
 
 #if THYLA_BOOT_PROBES
@@ -6825,6 +8117,31 @@ int main(void) {
             }
             t_putstr("joey: go-goroutines reaped status=0 -- GOOS=thylacine Stage 2 RUNS in-VM\n");
             g_go_goroutines = "PASS";
+
+            // The thread budget against Go's M model (ARCH 7.3.5; review F-5):
+            // built beside go-goroutines, so absent only if this one failed to
+            // build. Under the default budget 300 locked Ms fit; under 256 the
+            // runtime's refused create is fatal -- the control that shows the
+            // first run reached past 256.
+            int ok_st = -1, ok_ref = 0, cap_st = -1, cap_ref = 0;
+            int ok_rc  = go_threads_run(0u, &ok_st, &ok_ref);
+            int cap_rc = go_threads_run(256u, &cap_st, &cap_ref);
+            if (ok_rc != 0 || ok_st != 0 || ok_ref ||
+                cap_rc != 0 || cap_st == 0 || !cap_ref) {
+                char nb[24];
+                t_putstr("joey: go-threads FAILED default rc=");
+                t_putstr(itoa_dec(ok_rc, nb, sizeof(nb)));
+                t_putstr(" status=");
+                t_putstr(itoa_dec(ok_st, nb, sizeof(nb)));
+                t_putstr(ok_ref ? " refused-create" : "");
+                t_putstr(" | budget-256 rc=");
+                t_putstr(itoa_dec(cap_rc, nb, sizeof(nb)));
+                t_putstr(" status=");
+                t_putstr(itoa_dec(cap_st, nb, sizeof(nb)));
+                t_putstr(cap_ref ? " refused-create\n" : " (want a refused create)\n");
+                return 1;
+            }
+            t_putstr("joey: go-threads OK (300 locked Ms as a user under the default budget; a 256 budget refuses the create, fatally to Go)\n");
         }
     }
 
@@ -7279,7 +8596,7 @@ int main(void) {
         // whose manifest declares `caps = ["csprng"]` (tapestryd, which mints
         // the one-shot placement claims). I-2: a child holds at most its
         // parent's caps, so the warden must hold the bit to pass it down.
-        struct t_sys_spawn_args wreq = {
+        struct joey_service_record wrec = { .a = {
             .name_va       = (unsigned long)wd_name,
             .argv_data_va  = (unsigned long)wd_argv,
             .name_len      = sizeof(wd_name) - 1,
@@ -7287,12 +8604,18 @@ int main(void) {
             .argc          = wd_argc,
             .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ,
             .perm_flags    = T_SPAWN_PERM_MAY_POST_SERVICE | T_SPAWN_PERM_SEAT_MANAGER,
-        };
-        long wd_pid = t_spawn_full_argv(&wreq);
+            .ext_flags     = T_SPAWN_EXT_ACCOUNT,
+        }, .acct = { .account_h = (unsigned int)g_services_account,
+                     .incarnation = g_services_incarnation } };
+        long wd_pid = g_services_account < 0 ? -1 : t_spawn_full_argv(&wrec.a);
         if (wd_pid <= 0) {
             t_putstr("joey: t_spawn(\"warden\") FAILED\n");
             return 1;
         }
+#if THYLA_BOOT_PROBES
+        // The drivers it binds outlive it and are born under what it was born under.
+        if (joey_service_is_on_its_account(wd_pid) != 0) return 1;
+#endif
         int wd_status = -1;
         long wd_reaped = t_wait_pid_for((int)wd_pid, 0, &wd_status);
         if (wd_reaped != wd_pid || wd_status != 0) {
@@ -7640,6 +8963,7 @@ int main(void) {
     if (probe_cl5_page_budget() != 0) return 1;
     // The spawn cwd tail, driven through the real ABI.
     if (probe_spawn_cwd() != 0) return 1;
+    if (probe_thread_budget() != 0) return 1;
     // The spawn environment tail, driven through the real ABI.
     if (probe_spawn_env() != 0) return 1;
     // Menagerie devhw: prove /hw is reachable + walkable through the REAL
@@ -7748,7 +9072,7 @@ int main(void) {
         // "--ctl-listen"(13) + "/srv/stratum-ctl"(17) + "--corvus-socket"(16) +
         // "/srv/corvus/ctl"(16) + "--system-uid"(13) + "4294967294"(11) +
         // "--fs-workers"(13) + "4"(2) = 177.
-        struct t_sys_spawn_args sd_req = {
+        struct joey_service_record sd_rec = { .a = {
             .name_va       = (unsigned long)sd_name,
             .argv_data_va  = (unsigned long)sd_argv_data,
             .fd_list_va    = 0,
@@ -7757,7 +9081,7 @@ int main(void) {
             .argc          = 14,
             .fd_count      = 0,
             .perm_flags    = (unsigned int)T_SPAWN_PERM_MAY_POST_SERVICE,
-            .ext_flags     = 0,
+            .ext_flags     = T_SPAWN_EXT_ACCOUNT,
             // F1 fix validation (P6 hardening #2): grant CAP_CSPRNG_READ
             // so stratumd's libsodium sodium_init reaches getrandom
             // successfully and progresses into stm_fs_mount. Pre-F1-fix,
@@ -7770,7 +9094,8 @@ int main(void) {
             // `reason="snare:abort"` user-fault line (F1 wasn't, mallocng
             // still asserts -- but cleanly, NOT as kernel extinction).
             .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ,
-        };
+        }, .acct = { .account_h = (unsigned int)g_services_account,
+                     .incarnation = g_services_incarnation } };
 
         // Install a pipe whose write-end becomes stratumd's fd 1 + fd 2
         // (both stdout and stderr). Joey reads from the rd-end to capture
@@ -7787,10 +9112,10 @@ int main(void) {
         // pipe's write-end so stratumd's libc stderr writes are captured.
         unsigned int sd_fds[3] = { (unsigned int)sd_wr, (unsigned int)sd_wr,
                                     (unsigned int)sd_wr };
-        sd_req.fd_list_va = (unsigned long)sd_fds;
-        sd_req.fd_count = 3;
+        sd_rec.a.fd_list_va = (unsigned long)sd_fds;
+        sd_rec.a.fd_count = 3;
 
-        long sd_pid = t_spawn_full_argv(&sd_req);
+        long sd_pid = g_services_account < 0 ? -1 : t_spawn_full_argv(&sd_rec.a);
         if (sd_pid <= 0) {
             t_putstr("joey: stratumd-boot t_spawn_full_argv FAILED\n");
             (void)t_close(sd_rd);
@@ -7883,18 +9208,22 @@ int main(void) {
             if (sd_srv_fd >= 0) {
                 t_putstr("joey: stratumd-boot /srv/stratum-fs bound + ready "
                          "(deterministic readiness handshake)\n");
-                // #370: hand the pipe's read end to the drainer thread for
-                // the daemon's lifetime. Joey stops reading it here; the
-                // drainer keeps stratumd's output from ever back-pressuring
-                // (see sd_stderr_drain_main). Ownership of sd_rd transfers:
-                // joey must not read or close it past this point. Spawn
-                // failure is non-fatal -- the boot proceeds with the old
-                // undrained (wedge-prone, but bounded-output) behavior.
-                long sd_drain_tid = t_thread_spawn(
-                    sd_stderr_drain_main,
-                    (void *)(sd_drain_stack + sizeof(sd_drain_stack)),
-                    (void *)sd_rd, (void *)0);
-                if (sd_drain_tid < 0) {
+                // #370: hand the pipe's read end to the drainer's two threads
+                // for the daemon's lifetime (see struct sd_drain). Joey stops
+                // reading it here: joey must not read or close it past this
+                // point (its exit polls it, which takes nothing:
+                // sd_drain_settle). The reader is the half that keeps stratumd
+                // from ever blocking on its output, so it goes first. Spawn
+                // failure is non-fatal.
+                sd_drain.fd = sd_rd;
+                sd_drain.sink = sd_console_sink;
+                sd_drain.sink_ctx = (void *)0;
+                sd_drain.quiet_ms = SD_GAP_QUIET_MS;
+                long sd_read_tid = t_thread_spawn(
+                    sd_reader_main,
+                    (void *)(sd_read_stack + sizeof(sd_read_stack)),
+                    (void *)&sd_drain, (void *)0);
+                if (sd_read_tid < 0) {
                     // No drainer owns the fd; close it so post-startup
                     // stratumd writes fail fast (EPIPE) instead of
                     // blocking on a full never-read pipe -- the degraded
@@ -7903,13 +9232,34 @@ int main(void) {
                     t_putstr("joey: stratumd stderr drainer spawn FAILED "
                              "(#370: daemon diagnostics silenced)\n");
                 } else {
-                    t_putstr("joey: stratumd stderr drainer up (#370)\n");
+                    sd_drain_fd = sd_rd;
+                    sd_drain_up = 1;
+                    // Without the printer the reader still drains, so stratumd
+                    // never blocks; its output stays in the ring or is counted,
+                    // and reaches the console only if the boot ends while joey
+                    // still owns the console (the settle prints it then).
+                    long sd_print_tid = t_thread_spawn(
+                        sd_printer_main,
+                        (void *)(sd_print_stack + sizeof(sd_print_stack)),
+                        (void *)&sd_drain, (void *)0);
+                    if (sd_print_tid < 0) {
+                        __atomic_store_n(&sd_drain.no_printer, 1, __ATOMIC_RELEASE);
+                        t_putstr("joey: stratumd output printer spawn FAILED "
+                                 "(#370: stratumd is drained; its output shows only "
+                                 "if the boot ends here)\n");
+                    } else {
+                        t_putstr("joey: stratumd stderr drainer up (#370)\n");
+                    }
                 }
             }
         }
 
         if (sd_srv_fd < 0) {
-            t_putstr("joey: stratumd-boot /srv/stratum-fs: stratumd died before signaling readiness (FATAL at 16c)\n");
+            if (sd_ready) {
+                t_putstr("joey: stratumd-boot /srv/stratum-fs: stratumd signalled readiness but the service did not open (FATAL at 16c)\n");
+            } else {
+                t_putstr("joey: stratumd-boot /srv/stratum-fs: stratumd died before signaling readiness (FATAL at 16c)\n");
+            }
             // Bounded-drain stratumd's stderr so any final diagnostic
             // msg lands in the boot log. No t_wait_pid here: stratumd
             // is a long-running daemon (16c+) and never zombifies, so
@@ -11131,6 +12481,32 @@ int main(void) {
     if (do_login_e2e() != 0) {
         return 1;
     }
+
+    // === A server at a full pool waits ===
+    // Spawn /bin/srvfull-probe: per server (corvus, and netd where /srv/net is
+    // posted) it fills the connection pool, leaves one connect waiting, and
+    // reads the server's CPU time across that wait -- a loop that keeps asking
+    // about a listener it cannot accept from never sleeps. It then frees a slot
+    // and requires the waiting connect to be served. Run by joey because only
+    // the system principal (or a hostowner) reads another Proc's CPU time, and
+    // here because corvus is up and the login E2Es are reaped. Standing
+    // connections (joey's /net mount, a held login) only shorten the fill.
+    {
+        const char sf_name[] = "/bin/srvfull-probe";
+        long sf_pid = t_spawn(sf_name, sizeof(sf_name) - 1);
+        if (sf_pid <= 0) {
+            t_putstr("joey: t_spawn(\"srvfull-probe\") FAILED\n");
+            return 1;
+        }
+        int sf_status = -1;
+        long sf_reaped = t_wait_pid_for((int)sf_pid, 0, &sf_status);
+        if (sf_reaped != sf_pid || sf_status != 0) {
+            t_putstr("joey: srvfull PROBE FAILED\n");
+            return 1;
+        }
+        t_putstr("joey: srvfull PROBE OK (a server at a full pool waits, "
+                 "and serves the waiting connect)\n");
+    }
 #endif /* THYLA_BOOT_PROBES (login + recover boot-test E2Es) */
 
     // === PTY-2a: spawn /bin/ptyfs + mount /dev/pts (the pseudoterminal server) ===
@@ -11147,11 +12523,11 @@ int main(void) {
     {
         char pbuf[24];
         const char ptyfs_name[] = "/bin/ptyfs"; // #58: post-pivot /bin bind
-        long ptyfs_pid = t_spawn_with_perms(ptyfs_name, sizeof(ptyfs_name) - 1,
+        long ptyfs_pid = joey_spawn_service(ptyfs_name, sizeof(ptyfs_name) - 1,
                                             NULL, 0, 0,
                                             T_SPAWN_PERM_MAY_POST_SERVICE);
         if (ptyfs_pid <= 0) {
-            t_putstr("joey: t_spawn_with_perms(\"ptyfs\") FAILED\n");
+            t_putstr("joey: joey_spawn_service(\"ptyfs\") FAILED\n");
             return 1;
         }
         joey_daemon_record(ptyfs_pid, "ptyfs");   // #80
@@ -11290,14 +12666,17 @@ int main(void) {
         // that, and is therefore the meaningful gate.
         {
             const char dio_name[] = "/bin/diorama";
-            long dio_pid = t_spawn_with_perms(dio_name, sizeof(dio_name) - 1,
+            long dio_pid = joey_spawn_service(dio_name, sizeof(dio_name) - 1,
                                               NULL, 0, 0,
                                               T_SPAWN_PERM_MAY_POST_SERVICE);
             if (dio_pid <= 0) {
-                t_putstr("joey: t_spawn_with_perms(\"diorama\") FAILED\n");
+                t_putstr("joey: joey_spawn_service(\"diorama\") FAILED\n");
                 return 1;
             }
             joey_daemon_record(dio_pid, "diorama");   // #80
+#if THYLA_BOOT_PROBES
+            if (joey_services_are_on_their_account() != 0) return 1;
+#endif
             // Bounded liveness connect (the ptyfs/corvus idiom): its selftest
             // runs BEFORE the post, so a successful connect also gates a silent
             // selftest failure.
@@ -12333,7 +13712,7 @@ int main(void) {
         // REAL /bin/ut on a freshly-minted pts (the ptyhost shape) and
         // scripts the ladder against the master: the session dance + prompt;
         // a clean fg run under jc (own pgrp + terminal handoff, proven by the
-        // tr-uppercase trick); `sleep 30` foregrounded on the pts + ^Z ->
+        // tr-uppercase trick); a ticking job foregrounded on the pts + ^Z ->
         // tty:susp default-STOP -> the WAIT_UNTRACED stop-report -> the
         // `[1]+ Stopped` line ON THE PTS (the reroute proof); `jobs` shows it
         // Stopped; `fg` -> SYS_TTY_CONT resume -> a SECOND ^Z re-stops it
@@ -12484,21 +13863,24 @@ int main(void) {
                 // MAY_POST_SERVICE (I-47): halcyond posts /srv/halcyon for the
                 // inline-media place channel. Harmless to aurora, which posts no
                 // service; the bit is a capability to post, not an obligation.
-                long aur_pid = t_spawn_with_perms(
+                long aur_pid = joey_spawn_service(
                     rname, rname_len,
                     /*fds=*/(const unsigned int *)0, /*fd_count=*/0,
                     /*cap_mask=*/0,
                     T_SPAWN_PERM_CONSOLE_RENDERER | T_SPAWN_PERM_MAY_POST_SERVICE);
                 if (aur_pid <= 0) {
-                    t_putstr("joey: t_spawn_with_perms(console renderer) FAILED\n");
+                    t_putstr("joey: joey_spawn_service(console renderer) FAILED\n");
                     return 1;
                 }
                 joey_daemon_record(aur_pid, rlabel);   // #80
-                t_putstr("joey: ");
-                t_putstr(rlabel);
-                t_putstr(" spawned pid=");
-                t_putstr(itoa_dec(aur_pid, dbuf, sizeof(dbuf)));
-                t_putstr(" (the console renderer; the gate's scanout owner)\n");
+#if THYLA_BOOT_PROBES
+                if (joey_services_are_on_their_account() != 0) return 1;
+#endif
+                const char *spawned[] = {
+                    "joey: ", rlabel, " spawned pid=", itoa_dec(aur_pid, dbuf, sizeof(dbuf)),
+                    " (the console renderer; the gate's scanout owner)\n",
+                };
+                joey_put_line(spawned, sizeof(spawned) / sizeof(spawned[0]));
             }
         } else {
             t_putstr("joey: /srv/tapestry absent (no GPU environment); skipping\n");
@@ -12921,4 +14303,11 @@ int main(void) {
     }
     session_getty_loop(console_fd, consctl_fd);
     return 1;   // unreachable -- session_getty_loop never returns
+}
+
+// Every return of joey's ends the boot; stratumd's last words go out first.
+int main(void) {
+    int rc = joey_main();
+    sd_drain_settle();
+    return rc;
 }

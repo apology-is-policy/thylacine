@@ -471,6 +471,9 @@ The main `handles.cfg` keeps `SrvKObjs = {}`, so the P5-corvus-srv additions (th
 | `handles_buggy_spawn_fds_elevate.cfg` | `BUGGY_SPAWN_FDS_ELEVATE = TRUE` | `SpawnFdsRightsMonotonic` | 3 | 133 |
 | `handles_buggy_rfork_hostowner.cfg` | `BUGGY_RFORK_HOSTOWNER = TRUE` | `CapsCeiling` (elevation-only strip) | 5 | 553 |
 | `handles_buggy_srv_walk_tx.cfg`     | `BUGGY_SRV_WALK_TX = TRUE`       | `WalkChildIsSrv`       | 3 | 330 |
+| `handles_buggy_account.cfg`         | `BUGGY_ACCOUNT_TRANSFER = TRUE`  | `AccountHandlesAtOrigin` | 4 | 351 |
+
+MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandlesAtOrigin`. `handles_account.cfg` is the clean proof with the partition non-empty and sessions open: 21,600 distinct states, depth 12. The main `handles.cfg` and the three descriptor cfgs keep `AccountKObjs = {}`, so their graphs do not change. With the conjunct removed, `handles_buggy_account.cfg` runs clean through 1,520,640 distinct states, which is the control that the invariant is what catches it.
 
 | Spec action | Source location | Notes |
 |---|---|---|
@@ -483,6 +486,7 @@ The main `handles.cfg` keeps `SrvKObjs = {}`, so the P5-corvus-srv additions (th
 | `HandleTransferVia9P(src, dst, h, new_rights)` | (Phase 4: `kernel/handle.c::handle_transfer_via_9p`) | The transfer codepath is **defined** at P2-Fc as a stub (returns -ENOTSUP at v1.0); the policy gates (TxKObjs ∈ TransferableTypes, RightTransfer ∈ rights, session open, new_rights ⊆ rights) are coded against the spec actions. Phase 4 wires the actual 9P payload extraction. |
 | `BuggyHwTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | The transfer switch in §18.3 has NO case for KObj_MMIO/IRQ/DMA/Interrupt. `_Static_assert` over the kobj_kind enum ensures every kind is accounted for; a future addition that's transferable must be added explicitly. |
 | (NO spec action -- a declared MODEL GAP, 2026-09-21) | `kernel/syscall.c::sys_seat_import_handler` (`SYS_SEAT_IMPORT` = 122) | The ONE kernel-mediated exception to I-5 (ARCH section 28 I-5 row; `docs/GRAPHICAL-SAK-OWNERSHIP.md`). It mints a SECOND `KObj_DMA` handle, in a Proc that is not the creator, on a buffer the creator still holds -- so `HwHandlesAtOrigin`, read literally, does not describe the tree any more, and `handles.tla` has no action for it (the model's hw partition has exactly one holder per kobj). It is NOT `BuggyHwTransfer`: nothing moves (the creator keeps its handle, the import is a refcount pin via `kobj_dma_ref`), nothing is caller-named (the buffer is resolved by `weft_share_claim_from(share_id, peer.stripes)` -- a share the ACCEPTED CONNECTION PEER's live incarnation registered, never a PA or a handle index from the caller), and the admissible set is two kinds only (`dma->weave` / `dma->gpu_bo`; MMIO, IRQ, PCI, plain DMA, ANON and hostmem are refused). The caller must be the boot-designated seat service (`proc_is_seat_service`), hold `CAP_HW_CREATE`, and pass its own I-34 allowance (`allowance_permits` + `allowance_handle_alloc`, the revoke-raced two-step). Validated by PROSE + the in-session review (spec-first is suspended for new surfaces); if spec-first is re-enabled here, the owed change is an `ImportPin(svc, peer, k)` action plus `HwHandlesAtOrigin` weakened to "origin, OR the designated seat service through a live peer share", with a buggy cfg for the caller-named-buffer form. Runtime witness: `ls-graphical-sak*.exp` (the positive path); the refusal arms have NO kernel test yet -- owed. |
+| `BuggyAccountTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | The five-way partition's static asserts in `handle.h` and the same absent cases as `BuggyHwTransfer`. |
 | `BuggyDirectTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | No syscall exists in the impl that transfers a handle directly between procs. The only cross-proc handle path is via 9P (Phase 4). |
 | `ReduceCaps(p, lost)` | (Phase 5+: future cap-drop syscall) | At v1.0 there is no in-kernel caller of capability reduction. The spec's precondition `CapHwCreate \in lost => no hw handles in p` (P4-Ib refinement) is forward-looking — the future syscall must enumerate `p->handles` and reject if any has `kobj_kind_is_hw(kind)` (R9 F150 implementer note in caps.h). |
 | `BuggyCapsElevate(p, gained)` | (none — bug class statically prevented) | No impl syscall ever ORs in elevated bits to `p->caps`. Catch surface narrowed at P4-Ic3 to "bits beyond ceiling" (not "bits not currently held") — see F162 commentary in `handles.tla` near `BuggyCapsElevate`. |
@@ -506,6 +510,7 @@ The main `handles.cfg` keeps `SrvKObjs = {}`, so the P5-corvus-srv additions (th
 | `HwResourceExclusive` (at most one alive handle per hw kobj across all procs) | `kobj_mmio_create`'s `g_mmio_claims` overlap scan + `kobj_irq_create`'s `g_intid_claimed` bitmap. P4-Ib + P4-Ic2 kernel-MMIO-reservation. **DMA case (P4-Ic5b1b)**: `kobj_dma_create` calls `alloc_pages` which returns a fresh contiguous page chunk per allocation; the buddy allocator's free-list partitioning structurally prevents two live `KObj_DMA` from sharing PA. No explicit claim table is needed because the page allocator IS the claim layer. |
 | `HwHandleImpliesCap` (every hw-handle holder has CAP_HW_CREATE) | Syscall handlers gate on `__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE` before allocating. `ReduceCaps` (spec; future syscall) refuses to drop CAP_HW_CREATE while holding hw handles (R9 F150 implementer note). |
 | `WalkChildIsSrv` (every via="walk" handle points at a `KObj_Srv` kobj) | `devsrv`'s walk op allocates the child Spoor with the `KObj_Srv` kind; `/srv` being its own Dev makes this structural. Pins CORVUS-DESIGN.md C-22 (the connection's kernel-stamped identity is unforgeable across a 9P walk). P5-corvus-srv-impl-a3 (the `devsrv` walk op). |
+| `AccountHandlesAtOrigin` (every `KObj_Account` handle held by the Proc that made it) | `KOBJ_ACCOUNT` is absent from `KOBJ_KIND_TRANSFERABLE_MASK`, so `handle_slot_may_alias` refuses it to `handle_dup`, `handle_dup_to` and the fork copy, and `sys_bump_inherit_fds` takes only `KOBJ_SPOOR`. `SPAWN_EXT_ACCOUNT` names the handle and gives the child none. `account.handle_is_the_control`, `account.fork_does_not_copy_the_handle`, `capacity-probe`'s `account-child` mode and `account-exec-closes`. |
 | `SrvHandlesAtOrigin` (every `KObj_Srv` handle held by its origin proc) | `KObj_Srv` is non-transferable *structurally*: absent from `KOBJ_KIND_TRANSFERABLE_MASK` (so `kobj_kind_is_transferable(KOBJ_SRV)` is false), placed in the third partition `KOBJ_KIND_SRV_MASK`; three pairwise-disjoint + one completeness `_Static_assert` over the kobj_kind masks pin the partition. `handle_dup` rejects it via `!kobj_kind_is_transferable` (NoSrvDup). Any cross-Proc transfer path gates on `kobj_kind_is_transferable`, which excludes it. **Landed P5-corvus-srv-impl-a1** (the `KObj_Srv` kind + the masks + the `handle_dup` rejection). |
 
 ### P2-Fa landed
@@ -654,10 +659,11 @@ small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
 | `SendIO(t, fid)` — rename | Send `Trename(fid, dfid, name)` on tag `t` (mutation-shaped; fid-exclusive — server-side identity moves) | `kernel/9p_session.c::p9_session_send_rename` (uses `p9_build_trename`). Send-time precondition: fid + dfid bound + no other in-flight op on fid. Dispatcher: Rrename is body-empty header validation. **Landed at P5-wire-mutation.** |
 | `SendClunk(t, fid)` — async | `p9_client_clunk_async` (FID-LIFECYCLE): the fire-and-forget Tclunk. The SPEC IS UNCHANGED for the clean model -- SendClunk already unbinds at send + holds the tag until `ReceiveOp(t)` frees it, and the spec never modeled a blocking submitter; `ReceiveOp` on a clunk tag IS the ownerless drain (who drains is below the abstraction; impl: a later op's elected reader via the #845 dispatch arm -> `clear_outstanding`). NEW buggy action `BuggyAsyncClunkLeakReceive` (+ `9p_client_buggy_async_clunk_tag_leak.cfg`): the ownerless Rclunk consumed off the wire WITHOUT freeing the tag -- a permanently burned `outstanding[]` slot; caught by `TagAndOpAccounting`. The impl's monotonic never-reused fid allocator makes the spec's finite-FidIds reuse traces a SUPERSET of the impl's. |
 | `SendIO(t, fid)` — weft | Send `Tweft(fid)` on tag `t` (Weft-6; read-shaped — queries the flow's stable share_id + ring geometry; idempotent on the netd side; concurrent ops permitted) | `kernel/9p_session.c::p9_session_send_weft` (uses `p9_build_tweft`). Send-time precondition: fid bound. Dispatcher: the `op->kind == P9_TWEFT` arm populates `out->weft_geom` by value (no rmsg alias) via `p9_parse_rweft`; no fid-table mutation. `kernel/9p_client.c::p9_client_weft` copies the geom out. **Landed at Weft-6a-1.** This composes the existing `SendIO`/`ReceiveOp` tag-and-fid machinery (no `9p_client.tla` change; the buggy cfgs re-ran green). |
-| `SendIO(t, fid)` — other families | `Tlock` / `Tsync` / `Treflink` / `Tfallocate` / `Tfadvise` / xattr family on tag `t` for `fid` | Wire builders deferred to P5-wire-lock / -xattr / -stratum-ext; session-side dispatch handlers extend `p9_session_dispatch_rmsg` at each landing. |
+| `SendIO(t, fid)` — lock / getlock | `Tlock` / `Tgetlock` on tag `t` for `fid` (read-shaped; B-3h) | `kernel/9p_session.c::p9_session_send_lock` / `p9_session_send_getlock`, driven by `kernel/9p_client.c::p9_client_lock` / `p9_client_getlock` |
+| `SendIO(t, fid)` — other families | `Tsync` / `Treflink` / `Tfallocate` / `Tfadvise` / xattr family on tag `t` for `fid` | Wire builders deferred to P5-wire-lock / -xattr / -stratum-ext; session-side dispatch handlers extend `p9_session_dispatch_rmsg` at each landing. |
 | `SendWalk(t, src, new)` | Send `Twalk(fid=src, newfid=new, n_names=N)` on tag `t` | `kernel/9p_session.c::p9_session_send_walk` (uses `p9_build_twalk`). Send-time precondition: src bound, new not bound, new ≠ root, no other in-flight op on new. **Landed at P5-session.** |
 | `SendClunk(t, fid)` | Send `Tclunk(fid)` on tag `t`; Send-time unbind | `kernel/9p_session.c::p9_session_send_clunk` (uses `p9_build_tclunk`). Send-time-unbinds fid from `bound_fids` BEFORE storing the outstanding entry. Send-time precondition: fid bound, fid ≠ root, no other in-flight op on fid. **Landed at P5-session.** |
-| `ReceiveOp(t)` | Receive `Rmsg.tag == t`; apply mutation per stored op kind | `kernel/9p_session.c::p9_session_dispatch_rmsg` (uses `p9_peek_header` + per-type `p9_parse_*`). Tag-indexed lookup pairs Rmsg with the correct outstanding op; Rlerror handled as a generic error response without fid mutation; type-mismatch rejected. **Landed at P5-session.** |
+| `ReceiveOp(t)` | Receive `Rmsg.tag == t`; apply mutation per stored op kind | `kernel/9p_session.c::p9_session_dispatch_rmsg` (uses `p9_peek_header` + per-type `p9_parse_*`). Tag-indexed lookup pairs Rmsg with the correct outstanding op; Rlerror handled as a generic error response without fid mutation; type-mismatch rejected. **Landed at P5-session.** The model's Send puts tag and frame on the wire in one step, so a reply always follows its request. In the code a tag is taken before its frame is on the wire, and `kernel/9p_client.c::demux_frame_locked` latches the session dead on a reply on any active tag whose frame has not reached the wire (`struct p9_outstanding::sent`, set at every push; R19 and R20, 2026-12-08), which keeps the code inside the model; the spec and its cfgs are unchanged. |
 
 ### Modeling abstractions
 
@@ -714,12 +720,12 @@ small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
 
 ### Reference
 
-- `stratum/v2/docs/reference/20-9p.md` — Stratum's 9P2000.L server wire
+- `stratum/docs/reference/20-9p.md` — Stratum's 9P2000.L server wire
   semantics (the canonical contract Thylacine binds to).
-- `stratum/v2/docs/reference/23-9p_client.md` — Stratum's reference
+- `stratum/docs/reference/23-9p_client.md` — Stratum's reference
   C-side client (sync, one-op-at-a-time; Thylacine's kernel client
   pipelines per `ARCH §21`).
-- `stratum/v2/docs/OS-INTEGRATION.md` — OS-side integration manual.
+- `stratum/docs/OS-INTEGRATION.md` — OS-side integration manual.
 - `ARCHITECTURE.md §10.2` + `§14` + `§28` — Thylacine-side dialect +
   integration + invariants.
 
@@ -754,8 +760,15 @@ ProcCap (CapHostowner). Datasets identified by their owner user
 file limitation on record/function constants; the convention matches
 the live system (`thylacine/users/<name>` dataset path).
 
-Safety: TLC-clean — `corvus.cfg` explores 186,493,573 states /
-21,641,580 distinct, depth 32, ~3min36s wall time on 8 cores. The
+Safety: TLC-clean — `corvus.cfg` explores 1,176,000,397 states /
+121,784,148 distinct (re-measured 2026-10-27 at thread-model C5's close,
+rolling TLC 2026.10.26, ~1 h on the Mac; the earlier pin, 186,493,573 /
+21,641,580 at depth 32, predates P5-corvus-srv-impl's audit close, whose
+append-only `connections_history` ledger multiplied the space and was never
+re-pinned). The buggy rows' counts below are the original pins; the
+2026-10-27 re-run used `-workers auto`, whose counts at a violation vary, and
+every buggy cfg checks the `Invariants` conjunction, so TLC reports
+`Invariants` violated rather than the conjunct named in the table. The
 P5-corvus-srv-impl-a2 post-gate extension added the connection-layer
 variables `service_marked` / `service_poster` (replacing the prior
 one-shot `service_posted` BOOLEAN) / `service_posters`, the actions
@@ -764,7 +777,7 @@ one-shot `service_posted` BOOLEAN) / `service_posters`, the actions
 
 | Config | Flag | Invariant | Result | Distinct | Depth |
 |---|---|---|---|---|---|
-| `corvus.cfg`                              | all flags FALSE | `Invariants` | clean | 21641580 | 32 |
+| `corvus.cfg`                              | all flags FALSE | `Invariants` | clean | 121784148 | — |
 | `corvus_buggy_unwrap_cross_user.cfg`      | `BUGGY_UNWRAP_CROSS_USER`       | `UnwrapOwnerOnly`        | violation | 82 | 4 |
 | `corvus_buggy_auth_binding_mutate.cfg`    | `BUGGY_AUTH_BINDING_MUTATE`     | `SessionUserImmutable`   | violation | 85 | 5 |
 | `corvus_buggy_admin_without_proc_cap.cfg` | `BUGGY_ADMIN_WITHOUT_PROC_CAP`  | `AdminRequiresProcCap`   | violation | 83 | 5 |
@@ -800,7 +813,7 @@ Spec actions ↔ impl mapping (impl filled in at P5-corvus-bringup):
 | `BuggyElevateWithoutConsole` | (none — bug class prevented by `peer_console_bit?` precondition) | Same shape; bug = missing precondition. |
 | `BuggyTransferRebind` | (none — bug class prevented by the SessionTransfer impl COPYING bound_user from src) | Critical impl discipline: the transfer path MUST take bound_user from the existing session by reference, not from any request-supplied field. |
 | `PostService(p)` | `kernel/syscall.c::sys_post_service_for_proc` + `kernel/devsrv.c::srv_reserve`/`srv_commit` (as-built; landed P5-corvus-srv-impl-a2) | `SYS_POST_SERVICE` registers the caller as the `/srv/<name>` server. Gated on `proc_may_post_service` (spec precondition `p \in service_marked`). Reserve-then-commit two-phase so a failed `handle_alloc` rolls back (`srv_abort`). The kernel owns all transport (C-23). corvus's startup `SYS_POST_SERVICE("corvus")` call lands at P5-corvus-srv-impl-b. |
-| `ServiceTombstone` | `kernel/devsrv.c::srv_proc_exit_notify`, called from `kernel/proc.c::exits` (as-built; landed P5-corvus-srv-impl-a2) | On poster exit the kernel flips the service `LIVE → TOMBSTONED`: the name stays reserved, re-postable only by a joey-marked Proc. Poster identity is held by value (`stripes`), so a reaped poster is no UAF. |
+| `ServiceTombstone` | `kernel/devsrv.c::srv_proc_exit_notify`, called by the poster's last live thread out on either exit path (`kernel/proc.c::proc_exit_last_out`; as-built since P5-corvus-srv-impl-a2, moved there by thread-model C5) | On poster exit the kernel flips the service `LIVE → TOMBSTONED`: the name stays reserved, re-postable only by a joey-marked Proc. Poster identity is held by value (`stripes`), so a reaped poster is no UAF. |
 | `SrvBind(cn, p)` | `kernel/devsrv.c::srv_conn_open_for_proc` + `kernel/srvconn.c::srvconn_create` (kernel; landed P5-corvus-srv-impl-a3b) + `kernel/syscall.c::sys_srv_connect_handler` (production client-open path; landed P5-corvus-srv-impl-b2) | The kernel mints a fresh per-Proc connection (transport pair + dedicated synchronous `p9_client`) when Proc p opens `/srv/corvus`, stamping the peer identity. `SRV_CONN_PER_PROC_MAX = 1` enforces "one connection per LIVE connection per Proc" structurally; the cap is checked at `srv_conn_open_for_proc` entry and decremented in `handle_close`'s KOBJ_SRV arm — allowing reconnect after teardown. |
 | `ConnTeardown(cn)` | `kernel/handle.c::handle_close` KOBJ_SRV arm + `kernel/srvconn.c::srvconn_teardown` (idempotent LIVE→TORN; landed across P5-corvus-srv-impl-a3a/a3b/b2) | A client closes its KObj_Srv handle → `handle_close` runs the KOBJ_SRV close-time dispatch → `srvconn_teardown` flips state LIVE→TORN under both channel locks, sets EOF on both rings, wakes pollers + accept_rendez. The per-Proc `srv_conn_count` decrements via the magic discriminator BEFORE `handle_release_obj` (the last unref can clobber the magic). After teardown the same Proc may open a fresh connection (`SrvBind` re-fires). F5 close (P5-corvus-srv-impl audit): the corvus.tla model gained a `connections_history` parallel APPEND-ONLY variable so the post-hoc identity invariant `ConnOpIdentityIsKernelTruth` stays sound across reconnects — the live `connections` set shrinks on teardown; the history set retains every binding ever minted for the invariant check. |
 | `SrvAccept(cn)` | `kernel/syscall.c::sys_srv_accept_handler` (kernel; landed P5-corvus-srv-impl-a3b) + `usr/corvus/src/main.rs::srv_server_loop` (corvus accept loop; landed P5-corvus-srv-impl-b3b) | corvus accepts a kernel-bound connection; it never mints transport itself. The b3b accept loop polls `[listener, conns...]`; on listener-readiness it calls `t_srv_accept(listener)` (gets a `KObj_Spoor` connection endpoint) then `t_srv_peer(handle)` (gets the `TSrvPeerInfo` 24-byte by-value identity snapshot). |
@@ -859,71 +872,81 @@ abstraction of the cross-CPU work-stealing case.
 
 ## tsleep.tla — P5-tsleep (deadline-bounded Rendez sleep)
 
-Status: **landed at P5-tsleep.** Models `tsleep` — `sleep` plus a
+Status: **landed at P5-tsleep, restated at C8b (per-CPU timer bases).** Models `tsleep` — `sleep` plus a
 deadline — and the three-way wake race it introduces: the condition,
-`wakeup`, and the timer (the `sched_tick` scan of the global timer-wait
-list). A focused sibling of `scheduler.tla`, on the `sched_ctxsw.tla` /
+`wakeup`, and the timer (`sched_tick` expiring the head of its CPU's timer
+base). A focused sibling of `scheduler.tla`, on the `sched_ctxsw.tla` /
 `pipe.tla` precedent: `scheduler.tla` already proves the check-then-
 sleep atomicity for `sleep` (and `tsleep`'s no-deadline path *is*
 `sleep`), so `tsleep.tla` models only the new surface — the deadline.
 
 State universe: one waiter, one Rendez, one deadline (`Rendez` is
 single-waiter by construction, so one sleeper exercises the whole race;
-`MaxSleeps` bounds the spurious-wakeup re-sleep loop). CONSTANTS:
-`HAS_DEADLINE` (FALSE = the no-deadline path), `BUGGY_LAZY_UNLINK`,
+`MaxSleeps` bounds the spurious-wakeup re-sleep loop). One base is modelled.
+`Commit` is blocked by a tick holding the Rendez lock and not by one holding
+only the base's, since the owner may be on another CPU by then. The correct
+configuration never reaches that freedom (a tick in `"base"` means the entry
+is linked, so the owner has not left); `BUGGY_UNLINK_EARLY` does. CONSTANTS: `HAS_DEADLINE` (FALSE = the no-deadline
+path), `BUGGY_OWNER_KEEPS`, `BUGGY_CLEAR_FIRST`, `BUGGY_UNLINK_EARLY`,
 `BUGGY_TIMEOUT_STALE`, `BUGGY_RECHECK_ORDER`.
 
 | Config | Flags | Checked | Result | Distinct |
 |---|---|---|---|---|
-| `tsleep.cfg`                     | all FALSE, `HAS_DEADLINE`  | `Invariants` | clean (depth 10) | 52 |
-| `tsleep_nodeadline.cfg`          | `HAS_DEADLINE=FALSE`       | `Invariants` | clean | 18 |
-| `tsleep_liveness.cfg`            | all FALSE, `Spec_Live`     | `Invariants` + `TsleepTerminates` | clean | 37 |
-| `tsleep_buggy_lazy_unlink.cfg`   | `BUGGY_LAZY_UNLINK`        | `NoStaleTimerEntry` | violation (depth 3) | 15 |
-| `tsleep_buggy_double_wake.cfg`   | `BUGGY_LAZY_UNLINK` + `BUGGY_TIMEOUT_STALE` | `NoDoubleWake` | violation (depth 5) | 58 |
-| `tsleep_buggy_recheck_order.cfg` | `BUGGY_RECHECK_ORDER`      | `TimeoutSound` | violation (depth 4) | 56 |
-| `tsleep_buggy_wedge.cfg`         | `HAS_DEADLINE=FALSE`, `Spec_Live` | `TsleepTerminates` | violation (stutter) | 13 |
+| `tsleep.cfg`                     | all FALSE, `HAS_DEADLINE`  | `Invariants` | clean (depth 15) | 106 |
+| `tsleep_nodeadline.cfg`          | `HAS_DEADLINE=FALSE`       | `Invariants` | clean (depth 12) | 24 |
+| `tsleep_liveness.cfg`            | all FALSE, `Spec_Live`     | `Invariants` + `TsleepTerminates` | clean | 73 |
+| `tsleep_buggy_owner_keeps.cfg`   | `BUGGY_OWNER_KEEPS`        | `NoStaleTimerEntry` | violation (4 states) | 20 |
+| `tsleep_buggy_clear_first.cfg`   | `BUGGY_CLEAR_FIRST`        | `TimerEntryHasRendez` | violation (4 states) | 21 |
+| `tsleep_buggy_unlink_early.cfg`  | `BUGGY_UNLINK_EARLY`       | `RendezOutlivesTick` | violation (7 states) | 45 |
+| `tsleep_buggy_double_wake.cfg`   | `BUGGY_TIMEOUT_STALE`      | `NoDoubleWake` | violation (7 states) | 39 |
+| `tsleep_buggy_recheck_order.cfg` | `BUGGY_RECHECK_ORDER`      | `TimeoutSound` | violation (4 states) | 36 |
+| `tsleep_buggy_wedge.cfg`         | `HAS_DEADLINE=FALSE`, `Spec_Live` | `TsleepTerminates` | violation (stutter) | 17 |
 
 Spec action ↔ impl mapping:
 
 | Spec action | Source location | Notes |
 |---|---|---|
-| `Commit` | `kernel/sched.c::tsleep()` loop body | The cond-first-then-deadline evaluation + the enqueue (`timerwait_link` + `r->waiter` + `SLEEPING`). Both first entry and every resume. |
-| `Wakeup` | `kernel/sched.c::wakeup()` → `wake_rendez_waiter(…, false)` | `wakeup` does the `timerwait_unlink` under `g_timerwait.lock`, releases it, then `wake_rendez_waiter` runs the transition under `r->lock`. |
-| `Timeout` | `kernel/sched.c::timerwait_tick()` → `wake_rendez_waiter(…, true)` | The `sched_tick` scan, one thread per `g_timerwait.lock` acquisition (P5-tsleep-scale): `timerwait_unlink` + the `state==SLEEPING && r->waiter==t` re-check + the wake, all under `g_timerwait.lock` + `r->lock` held continuously. Skips an `on_cpu` thread (woken next tick). |
+| `Commit` | `kernel/sched.c::tsleep_common()` loop body | The cond-first-then-deadline evaluation + the enqueue (`timer_base_link` + `r->waiter` + `SLEEPING`). Both first entry and every resume. Under `r->lock`, so not while the tick holds it. |
+| `Wakeup` | `kernel/sched.c::wakeup()` → `wake_rendez_waiter(…, false)` | `r->lock` alone. The entry stays; `pc` goes to `woken`. |
+| `TickPick` | `kernel/sched.c::timerwait_tick()` | Under the base's lock: the first expired entry not `on_cpu`, and its `rendez_blocked_on`. The model has no `on_cpu`: it may pick any expired entry, a superset. |
+| `TickLock` | `kernel/sched.c::timerwait_tick()` | Takes `r->lock`, then `timer_base_unlink`. |
+| `TickFire` | `kernel/sched.c::timerwait_tick()` → `wake_rendez_waiter(…, true)` | The `state==SLEEPING && r->waiter==t` re-check, the wake on a hit, both locks dropped. On a stale entry, nothing. |
+| `OwnerLeave` | `kernel/sched.c::tsleep_common()` resume path | `timer_base_leave`, then the clear of `rendez_blocked_on`. A set mark takes the base's lock, so a tick holding it blocks this; a clear mark takes no lock. |
 | `SetCond` / `AdvanceTime` | the producer's cond mutation / the monotonic counter | Environment actions — not kernel code. |
-| `BuggyLazyUnlink` | (none — `wakeup` + `timerwait_tick` both `timerwait_unlink` before readying) | Eager unlink is the discipline; lazy removal is the bug. |
-| `BuggyTimeoutStale` | (none — `timerwait_tick` re-checks `state==SLEEPING && r->waiter==t`) | The scan re-validates before waking. |
-| `BuggyRecheckOrder` | (none — `tsleep`'s loop checks `cond` before the timeout) | cond-first is success precedence. |
+| `BUGGY_OWNER_KEEPS` | (none — every way out of `tsleep_common` is off the base, and an extinction at the exit says so) | |
+| `BUGGY_CLEAR_FIRST` | (none — `timer_base_leave` precedes the clear) | The tick extincts on a linked entry with no rendez. |
+| `BUGGY_UNLINK_EARLY` | (none — `timerwait_tick` unlinks under `r->lock`) | The mark-clear path skips the base's lock, and `r->lock` is what stops it leaving. |
+| `BUGGY_TIMEOUT_STALE` | (none — `timerwait_tick` re-checks `state==SLEEPING && r->waiter==t`) | The tick re-validates before waking. |
+| `BUGGY_RECHECK_ORDER` | (none — `tsleep`'s loop checks `cond` before the timeout) | cond-first is success precedence. |
 
 Spec invariant ↔ impl enforcement:
 
 | Spec invariant | Source enforcement |
 |---|---|
-| `NoStaleTimerEntry` | The eager `timerwait_unlink` in `wakeup` (under `g_timerwait.lock`) and in `timerwait_tick`. A thread is on the list iff in a deadlined `tsleep`. |
-| `NoDoubleWake` | The `r->waiter` single-consumer check + `timerwait_tick`'s `state==SLEEPING` re-check: `wakeup` and the timeout scan are mutually exclusive — whichever fires first clears `r->waiter` and unlinks the thread. |
+| `NoStaleTimerEntry` | `timer_base_leave` on the resume path and the unlink in each undo arm. An entry exists from the commit to the owner's leaving; the extinction at `tsleep_common`'s exit checks it. |
+| `TimerEntryHasRendez` | The owner clears `rendez_blocked_on` only after it is off the base. |
+| `RendezOutlivesTick` | The unlink under `r->lock`: an owner that reads its mark clear takes `r->lock` before it can return, so the tick is done with `r` by then. |
+| `NoDoubleWake` | The `r->waiter` single-consumer check + the tick's `state==SLEEPING` re-check: whichever waker fires first clears `r->waiter`, and a stale entry fires nothing. |
 | `WokenSound` / `TimeoutSound` | `tsleep`'s resume re-checks `cond` first; only a false `cond` consults `sleep_timedout` / the deadline. Success precedence. |
 | `SleepingHasWaiter` | `tsleep` sets `r->waiter` and `SLEEPING` together under `r->lock`. |
-| `TsleepTerminates` (liveness) | The deadline + the periodic `timerwait_tick` scan: a hung producer (no `wakeup`, `cond` never true) still sees the wait end at the deadline. |
+| `TsleepTerminates` (liveness) | The deadline + the periodic `timerwait_tick`: a hung producer (no `wakeup`, `cond` never true) still sees the wait end at the deadline. |
 
 The spec's `Expired == HAS_DEADLINE /\ (timedout_flag \/ deadline_passed)`
 lumps **two** impl mechanisms that `Commit` consults: `t->sleep_timedout`
-(set by `timerwait_tick`, the `Timeout` action) and the synchronous
+(set by `timerwait_tick`, `TickFire`) and the synchronous
 `timer_get_counter() >= deadline_cnt` read in `tsleep`'s loop (the entry
 / spurious-resume path — no dedicated spec action; modeled implicitly by
 `AdvanceTime` + `Commit`). Both yield `TIMEDOUT` only with `cond` false,
 so `TimeoutSound` covers both.
 
-P5-tsleep-scale (audit F6) reworked `timerwait_tick` to wake a herd of
-expired sleepers one thread per `g_timerwait.lock` acquisition rather
-than under one hold. No spec change: each thread is still unlinked +
-woken atomically (both locks held continuously across its wake), which
-is exactly what the single-waiter `Timeout` action models — the
-inter-thread lock release is below the one-sleeper model's resolution
-and introduces no race (independent per-thread processing composes).
+Below the model's resolution, and argued in the code: `timerwait_tick` wakes
+one thread per acquisition of the base's lock; each base has its own lock
+and its own tick; and a secondary with no armed tick links on cpu0's base.
+Per-thread processing composes, so a one-sleeper model covers each.
 
 cfgs run with `-deadlock`; `tsleep.tla`'s `Done` self-loop keeps a
 legitimate terminal state from tripping the deadlock check. See
-`docs/reference/16-rendez.md` (the `tsleep` section).
+`vault/specs/spec-tsleep.md`.
 
 ## poll.tla — P5-poll-spec (spec landed); P5-poll-a (mechanism + SYS_POLL + devpipe poll); P5-poll-b (devsrv poll); the RE-ARM (2026-09-21)
 
@@ -1107,7 +1130,94 @@ cfgs run with `-deadlock`; `poll.tla`'s `Done` self-loop keeps a
 legitimate terminal state from tripping the deadlock check. See
 ARCH §23.3.
 
+**The walk's Walk/Reach split (2026-10-28, the poll chunk; operator vote 12).**
+`MakeReady` no longer flags the hook in the same step: `Walk(f)` records that a
+walk OWES the listed hook a reach (`owed`), `Reach(f)` sets the flag and wakes
+(weak fairness). NoMissedPoll / HookedReadyIsFlagged accept an owed hook; new
+invariant OwedIsListed; the re-arm's unhook clears what walks owed. Buggy cfgs
+`walk_drops_owed` -> NoMissedPoll, `walk_stalls` -> StableReadyReturns. Walk <->
+the producer's wake call; Reach <-> the batch of `poll_walk` that reaches the
+hook. The batching itself is `poll_walk.tla`'s. Clean counts re-pinned in the
+vault note from the 2026-10-27 run (poll 22276, poll_armfail 461108, ...);
+check-poll.sh does not pin them.
+
+## poll_walk.tla — the poll chunk P-a/P-b (operator vote 12, 2026-10-27; spec-first)
+
+Status: **spec landed 49c3e034b; mechanism 73fc51435; TLC all cfgs as claimed
+(2026-10-27).** One list, hooks churning with no fairness, two producers walking
+in batches of K behind stack bookmarks.
+
+| Spec | Code |
+|---|---|
+| `Batch(w)` (one hold, up to K hooks, park behind the last) | `poll_walk` in `kernel/poll.c`: `POLL_WAKE_BATCH`, the park behind `last`, the resume from `mark->next` + `poll_list_unlink` |
+| `Register(k)` (push at the head) | `poll_waiter_list_register` |
+| `Unregister(k)` | `poll_waiter_list_unregister` (O(1), both neighbour checks) |
+| a walk stepping over another's bookmark | the `POLL_MARK_MAGIC` skip in `poll_walk` |
+| Covered / NoStray / MarkIffParked / WalkEnds | runtime: `poll.wake_reaches_every_hook_in_batches`, `wake_batches_owe_only_older_hooks`, `wake_steps_over_another_walks_bookmark`, `wake_bookmark_alone_reads_empty` |
+
+Buggy cfgs: `tail_insert` -> WalkEnds, `tail_insert_stray` -> NoStray,
+`resume_skips` -> Covered, `mark_ends` -> Covered. Each test above was shown red
+under a code sabotage on cc82c1d17 (S1, S2b, S3, S4).
+
+## poll_owed.tla — the poll chunk P-c/P-d (operator vote 13, 2026-10-27; spec-first)
+
+Status: **spec landed ea54736c8; mechanism dfa2fe372 + e9aeccb4f; console
+episode 8d18a87cd; TLC all cfgs as claimed.** Walks owed under
+`g_proc_table_lock` (IRQSAVE; it is also what keeps a Proc alive).
+
+| Spec | Code |
+|---|---|
+| `Acquire(h)` / `Release(h)` | `proc_table_lock_acquire` / `proc_table_lock_release` -- the ONLY path to the lock; the holder in `g_proc_table_holder`; a mismatched release extincts |
+| `Event(h, o)` (owe once) | `proc_wake_or_owe` -> `poll_owe` at the six `child_waiters` sites, `notes_post` (+ re-enqueue callers) and `cons_episode_wake_all` |
+| Release's pop + bookmark at the head, under the lock | `poll_owed_begin` inside `proc_table_lock_release` |
+| `Batch(h)` after the drop | `poll_waiter_list_wake_from` |
+| `Unlink(o)` (cancel) | `poll_owed_cancel` in `proc_unlink_child` / `proc_test_unlink` |
+| `Free(o)` (wait for no bookmark) | `proc_free`: extinction on a chained record, then `poll_waiter_list_await_unmarked` (yields the CPU: audit F1) |
+
+Buggy cfgs: `skip_drain` -> ChainDrained, `skip_drain_live` -> OwedReached,
+`no_cancel` / `free_no_wait` / `begin_after_unlock` -> NoUAF, `owe_joins_walk` ->
+OwedCovered, `drain_all` -> DrainEnds. Runtime: `poll.owed_walk_runs_at_the_table_release`,
+`owed_records_chain_once_and_cancel`, `owed_walk_owes_only_hooks_behind_the_bookmark`,
+`notes_post_under_the_table_lock_owes_its_walk`, `reap_cancels_the_walks_owed_to_a_proc`,
+`cons_episode_walks_owed_under_the_table_lock` -- each shown red under sabotage.
+The model's drainer has weak fairness; the same-CPU starvation of a preempted
+drainer by a never-preempted waiter is below it (runtime:
+`poll.await_yields_to_a_drainer_on_its_cpu`).
+
+## poll_defer.tla — the poll chunk P-e (operator vote 13; spec-first)
+
+Status: **spec landed 543dacebf, fairness fixed f6f49c134 (the outermost release
+strongly fair); mechanism 96f259231 (+ d1a0bf094 build fix, 71402f7f6, cc82c1d17);
+TLC all cfgs as claimed.** Walks deferred past a deferring lock: a 9P client's
+`c->lock`, and `g_dev9p_poll_lock` around it.
+
+| Spec | Code |
+|---|---|
+| `Lock(h)` / `Unlock(h)` (depth; the outermost drains) | `client_lock` / `client_unlock`, `dpl_lock` / `dpl_unlock` -> `poll_defer_enter` / `poll_defer_exit` |
+| `Event(h, o)` (test-and-set under the list lock; tryget) | `poll_wake_deferred` |
+| `Pop(h)` (unchain + clear + bookmark, one hold) + `Batch(h)` + put | the drain in `poll_defer_exit` |
+| `Close(h, o)` | `p9_client_close` -> the srvconn transport's close (teardown + `srvconn_unref` under `c->lock`) |
+| REF owners (`Get` / `Put`) | srvconn (`srvconn_defer_tryget` / `srvconn_unref`), pipe ring (`pipe_defer_tryget` / `pipe_ring_unref`) |
+| WAIT owners (`Detach` + `Free`) | `loom_free` after its abandon loop, `p9_client_destroy`, `p9_loopback_destroy`, `p9_mq_loopback_destroy` -> `poll_deferred_await` |
+
+Buggy cfgs: `no_get` / `put_at_pop` / `free_ignores_chain` / `split_pop` ->
+NoUAF, `split_owe` -> OneChain, `drain_inner` -> NoWalkUnderLock, `skip_drain` ->
+ChainDrained, `skip_drain_live` -> OwedReached, `skip_drain_free` -> FreeEnds,
+`owe_joins_walk` -> OwedCovered. Runtime: `poll.deferred_walk_runs_at_the_outermost_release`,
+`deferred_ref_owner_holds_a_ref_across_the_walk`, `deferred_walks_a_dying_owner_at_once`,
+`deferred_await_waits_out_an_owed_walk`, `srvconn_send_under_a_client_lock_owes_its_walk`,
+`srvconn_close_under_a_client_lock_outlives_its_walks`,
+`pipe_hangup_under_a_client_lock_owes_its_walk`, `await_yields_to_a_drainer_on_its_cpu`,
+`9p_client.transport_walk_runs_after_the_client_lock` -- each shown red under
+sabotage. `dpl_lock`'s deferral has no dedicated test.
+
 ## cons_poll.tla — P7-LS-8a (the pollable-console deferred poll-wake; spec-first re-enabled)
+
+**Poll chunk note (2026-10-28, P-d):** the episode's four list walks are now
+owed under the process table lock (`proc_wake_or_owe`) and run at
+`proc_console_sak_from`'s release -- on the console manager, before its relay --
+so `Begin`'s atomic Begin + WalkBoth still abstracts the code. No change to this
+module.
 
 Status: **spec landed at LS-8 scripture; the mechanism lands at LS-8a
 (source map filled then).** Models the LS-8a DEFERRED poll-wake: the
@@ -1157,11 +1267,32 @@ cfgs run with `-deadlock`; the `Done` self-loop keeps the legitimate
 terminal state from tripping the deadlock check (the lost-wake stuck state
 is PRE-terminal, so it is still caught). See ARCH §23.5.1 + I-9.
 
-## futex.tla — DROPPED (2026-05-23 spec-to-code suspension)
+## torpor.tla — the wake and the record's lifetime (thread-model C8)
 
-Never written. The `torpor` wait-on-address primitive (Phase 6) is
-prose-validated (`kernel/torpor.c` + `torpor.h` reasoning + the focused
-audit); `death_wake.tla` covers the death-wake interaction (I-9 generalized).
+Replaces the `futex.tla` the 2026-05-23 suspension dropped; the overhaul's plan names it.
+`death_wake.tla` still covers the death-wake interaction (I-9 generalized).
+
+| Spec | Code |
+|---|---|
+| `WaitLink` | `sys_torpor_wait_for_proc`: the under-lock load, `torpor_append_locked` |
+| `SleepRead`, `SleepCommit` | `tsleep_noteintr` on the waiter's rendez with `torpor_cond_awoken`: the rendez's lock from the cond through registering |
+| `Deadline`, `CaughtNote` | `timerwait_tick`; tsleep's caught arm, which asks the cond first |
+| `Stop`, `Resume` | `proc_stop_wake_sleepers_locked`'s rendez wake and the stop detour: on no rendez, still linked |
+| `Unlink`, `Leave` | the bucket lock's second hold in WAIT, then the wait for `wake_held` |
+| `WakeMark` | `sys_torpor_wake_for_proc`'s walk with `torpor_mark_awoken` |
+| `WakeUnlock`, `WakeDeliver` | the lock's release, then `wakeup` and the clear of `wake_held` |
+| `NoUseAfterFree` | `wake_held`; a record's frame outlives the batch |
+| `CountHonest` | `torpor_mark_awoken`'s answer is the count; tsleep's cond-first order |
+| `OldestFirst` | the tail append and the walk from the head |
+| `NoStranded` | the walk goes on past a mark that did not count |
+| `NoLostWake` | the compare and the link are one hold |
+| `MarkedSleeperIsHeld` | the mark takes the rendez's lock; `torpor.mark_takes_the_rendez_lock` stops a waiter in that window |
+
+Buggy cfgs: `no_wait`, `lifo`, `count_any`, `eintr_any`, `unlocked_check`, `stop_at_mark`, `unlocked_mark`, each
+with the invariant it breaks in the module's header. What it does not model: two buckets, since a lock per bucket
+changes nothing a single bucket's order depends on; and the hash. A stop or a caught note that
+wakes a waiter before a mark reaches it lands in the code as an uncounted OK, which the model
+reaches only through `Deadline`: the same state and the same count.
 
 ## notes.tla — DROPPED (2026-05-23 spec-to-code suspension)
 
@@ -1186,7 +1317,7 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 
 | Spec action | Code site (as-built, PTY-2a/2b — userspace `ptyfs`) | Invariant pinned |
 |---|---|---|
-| `CookData` (a non-signal input byte becomes ring data) | `server.rs::Ptys::master_write` — the per-byte input cook (ICRNL → ISIG → ICANON assembly/flush \| raw push into `m2s`) | `RingConserved` (`SignalXorByte`'s data leg): every consumed non-signal byte is ring data (assembled-then-flushed or raw). |
+| `CookData` (a non-signal input byte becomes ring data) | `server.rs::Ptys::master_write` — the per-byte input cook (ICRNL → ISIG → ICANON assembly/flush \| raw push into `m2s`) | `RingConserved` (`SignalXorByte`'s data leg): every consumed non-signal byte is ring data on the raw arm; the cooked arm's assembly and its dispositions sit above the model (`spec-pty`). |
 | `CookSignal` (an ISIG control char raises, is NOT a byte) | `server.rs::Ptys::master_write` — the ISIG arm (collect the class into `p.sigs`, `continue` = never enqueued, never echoed); raised by `h_write`'s master arm via the pts-scoped `t_tty_signal` | `SignalXorByte`: signal XOR data per consumed byte (the `signal_also_byte` counterexample). `SignalToFgOnly` rides the kernel seam (the server names only `(pts_id, class)`). |
 | `SlaveWrite` (the slave produces output toward the master) | `server.rs::Ptys::slave_write` — the ONLCR output cook into `s2m` (pair-atomic expansion; back-pressure short count) | ring conservation on the output direction. |
 | `SlaveDrain` / `MasterDrain` (a reader drains its ring) | `server.rs::Ptys::slave_read` / `master_read` → `ring_drain` (Data while non-empty **regardless of the peer's closure** = drain-then-EOF) | `TeardownDrainsThenEof` (the `lost_teardown_byte` counterexample): a byte in the ring is delivered before EOF. |
@@ -1302,7 +1433,7 @@ resolution maps onto the existing actions + invariants (the Loom-3 precedent):
 
 | Spec action / invariant | Loom-6a source location | Notes |
 |---|---|---|
-| `UserRegister(obj)` → `reg` slot | `kernel/loom.c::loom_register_buffers` / `loom_resolve_buf` | the registered-buffer TABLE is a second concrete realization of the abstract `reg` slot: `vma_lookup` → one writable anon Burrow → `burrow_ref` the pin + snapshot the contiguous-direct-map kva + len; all-or-nothing install (resolve under `p->vma_lock`, swap under `l->lock`, unref displaced outside both). |
+| `UserRegister(obj)` → `reg` slot | `kernel/loom.c::loom_register_buffers` / `loom_resolve_buf` | the registered-buffer TABLE is a second concrete realization of the abstract `reg` slot: `vma_lookup` → one writable anon Burrow → `burrow_ref` the pin + snapshot the contiguous-direct-map kva + len; all-or-nothing install (resolve under `p->as->lock`, swap under `l->lock`, unref displaced outside both). |
 | `Consume(o)`: `sqe_arg ∈ ValidArgs` + pin `reg` | `kernel/loom.c::loom_submit_payload` (was `loom_submit_rw`; generalized at 6b-1) | the submit gate: resolve + pin the file handle (`spoor_ref`) AND the registered buffer (an independent `burrow_ref`) together under `l->lock`; bounds-check the `[buf_off, buf_off+len)` slice against the KERNEL snapshot (`ActedArgValidated` — an OOB slice is `arg_bad` → rejected); rights-gate (the *builder* + the *required right* are opcode-selected: WRITE→`RIGHT_WRITE`, every read-shaped op→`RIGHT_READ`). |
 | `Dispatch(o)`: act on `snap_arg` + `snap_obj` (`ArgPinnedToSnapshot` + `ObjPinnedToSnapshot`) | `kernel/loom.c::loom_build_read`/`write`/`readdir`/`readlink`/`getattr`/`statfs` | the builder reads only the op's submit-time snapshot (`op->op_fid`/`op_offset`/`op_count`/`buf_kva`) under `c->lock`; WRITE reads the pinned buffer slice; never re-reads the shared SQE fields, never re-resolves `buf_idx`. |
 | `PostCqe(o)`: no re-resolve (`ObjPinnedToSnapshot`) | `kernel/loom.c::loom_payload_result` in `loom_async_complete` | the read-shaped ops copy the reply INTO the pinned buffer (`min(reply_len, op_count)`, under `c->lock`): READ/READDIR/READLINK stream bytes; GETATTR/STATFS copy the fixed `struct p9_attr`/`p9_statfs` (the Loom output ABI, `_Static_assert`-pinned). The result is the byte count; the pin is never re-resolved at completion. |
@@ -1341,7 +1472,7 @@ gate; the formal focused audit lands at Loom-6c over the whole 6a+6b surface.
 
 ## loom_sq.tla — SQ-1 (the SQ slot handoff; spec-first, 2026-10-12)
 
-Status: **TLC-green** (run on corona/async-memory 46f07edc2, `work/oct12-sq1/tlc-20261012T072500Z` there; the spec files are identical here).
+Status: **TLC-green** (run `work/oct12-sq1/tlc-20261012T072500Z`, HEAD 46f07edc2).
 A focused module: `loom.tla` gives every op its own slot and copies atomically at
 `Consume`, so it cannot reach a position handed back to the producer and refilled
 between the head publication and the copy. That window was live in
@@ -1361,10 +1492,18 @@ changes the consume ORDER, which `loom.tla` abstracts): clean 2429, liveness
 | `loom_sq_buggy_unlocked_claim.cfg` | `BUGGY_UNLOCKED_CLAIM` | `FifoFidelity` | violation | 104 |
 | `loom_sq_buggy_unlocked_claim_exclusive.cfg` | `BUGGY_UNLOCKED_CLAIM` | `ClaimExclusive` | violation | 11 |
 
+A violating run stops at the first counterexample it finds. How many distinct
+states it has explored by then depends on how many TLC workers raced to it, but
+the verdict does not. Main's re-run of `loom_sq_buggy_unlocked_claim.cfg` in its
+own tree (2026-10-12, landing cc422b913) stopped at 110 states with 4 workers
+and 51 with 1, against 104 here. Read the Distinct column on a violation row as
+"this run", not as a value to reproduce. Clean rows explore the whole space and
+do not vary.
+
 | Spec action | Source location | Notes |
 |---|---|---|
 | `Produce` | `usr/lib/libthyla-rs/src/loom.rs::Ring::try_submit` | acquire `sq_head`, refuse when `tail - head >= entries`, write the SQE and its 1:1 index, release `sq_tail`. The only SQ producer in the tree. |
-| `Claim` | `kernel/loom.c::loom_drain_sq` under `l->lock` | CORRECT: read the index and copy the SQE (or count it dropped) while still holding the head. |
+| `Claim` | `kernel/loom.c::loom_drain_sq` (and `kernel/loom_service_frontend.c::loom_private_submit`) under `l->lock` | CORRECT: read the index and copy the SQE (or count it dropped) while still holding the head. |
 | `Finish` | `kernel/loom.c::loom_sq_release` | advance the private head and release-store the published mirror, still under `l->lock`; the ONLY writer of either (the runner's derived guard checks it). Its KERNEL_TESTS hook is the runtime `Produce` at the permission itself: `loom.sq_release_after_copy` / `_after_index` / `_after_copy_chain`. |
 | `Terminated` | -- | stutter so TLC's deadlock check stays on everywhere else. |
 
@@ -1464,13 +1603,83 @@ audits established by prose. The clean cfg is TLC-green; `death_wake_buggy.cfg`
 | `SleepBegin` / `AcquireLock` / `RegisterObserve` (the CORRECT register-then-observe under `wlock`) | `kernel/sched.c::sleep` + `tsleep` — take per-Thread `wait_lock`, register (`rendez_blocked_on` + `THREAD_SLEEPING`), re-check `group_exit_msg` (+ the LS-5 latch via `thread_die_pending`) BEFORE dropping the lock + sleeping | `NoLostDeathWake` / `NoStuckSleeper` (I-9): a registered-then-observed sleeper either sees `gflag` and dies or is found+woken by the walk. |
 | `RegisterBuggy` / `SleepBegin` buggy leg (observe BEFORE register, OUTSIDE the lock) | (none — the anti-pattern the impl does NOT do; the buggy cfg only) | the lost-wake window: `BUGGY_OBSERVE_BEFORE_REGISTER` makes `NoLostDeathWake` fail. |
 | `CascadeSet` (publish `gflag` once) | `kernel/proc.c::proc_group_terminate` — the set-once `group_exit_msg` RELEASE CAS | set-once; the RELEASE precedes the per-Thread walk. |
-| `CascadeWalk(t)` (per-Thread wake under `~wlock[t]`) | `proc_group_terminate` / `proc_interrupt_terminate_wake` — walk `p->threads` under `g_proc_table_lock`, take each peer's `wait_lock`, read `rendez_blocked_on`, `wakeup()` (Option-A stack-pin: lock held across the wake) | the cascade wakes only a SLEEPING peer it can lock (never one mid reg-obs). |
+| `CascadeWalk(t)` (per-Thread wake under `~wlock[t]`) | `proc_death_wake_locked` (since thread-model C5 the one walk `proc_group_terminate` and exec's claim, `proc_exec_claim`, share; every `rendez_blocked_on` including `debug_rendez`) and `proc_interrupt_terminate_wake` (the same walk minus `debug_rendez`) — walk `p->threads` under the Proc's `threads_lock` (thread-model C3; it was `g_proc_table_lock`), take each peer's `wait_lock`, read `rendez_blocked_on`, `wakeup()` (Option-A stack-pin: lock held across the wake) | the cascade wakes only a SLEEPING peer it can lock (never one mid reg-obs). |
 | `Resume(t)` / `RunCheckpoint(t)` (die at the EL0-return tail) | `arch/arm64/exception.c::el0_return_die_check` (sync + IRQ-from-EL0 tails) — a flagged Thread `sched()`s away noreturn; a woken sleeper returns `*_INTR` then dies at the tail | `ZombieImpliesAllDead` (I-24): no Thread runs at EL0 after the ZOMBIE transition. |
 | `ProcReap` (last out → ZOMBIE, set once) | `proc.c::thread_exit_self` / `exits` last-Thread-out `proc_become_zombie_locked` | exactly-once ZOMBIE; `EventuallyReaps` (liveness) is the witness the hang cannot occur. |
 
 Pre-commit gate: `death_wake.cfg` clean GREEN + `death_wake_buggy.cfg`
 counterexample confirmed, on any change to `sleep`/`tsleep`'s register-then-observe,
 the `wait_lock`/`rendez_blocked_on` protocol, or `proc_group_terminate`'s cascade.
+
+---
+
+## thread_reap.tla — the thread lifecycle (thread-model C3 first; C1, C5 and C6 extend it)
+
+Spec-first RE-ENABLED for the thread lifecycle (operator vote 2026-10-21,
+thread-model decision 1: the Thread reclamation invariant + spec-first, the vote
+naming C3's per-Proc thread lock as covered). Model-first: the spec lands before
+the code (C3a), and C3b's code is written to it. This first part models one Proc's
+thread admission, the EXITING commit, the last thread out (decide, drop every lock,
+close), the group claim and `wait_pid` (ARCH §7.3.1). Every action is ONE critical
+section; each buggy cfg splits one of them in two with the lock free between.
+C1 (C1a spec-first, then C1b) adds the final switch-out, the reaper and the free,
+exec's wait for its dead peers and `wait_pid` freeing only the Proc (ARCH §7.3.2,
+section 28 I-48, Thread reclamation). C5 (spec-first again) replaces exec's single
+action with the claim that dooms every other thread, the abandon on group death and
+the swap (ARCH §7.3.3, LINEAGE L-2b); exits split into a voluntary one, which has no
+fairness, and a death-driven one, which has it, so an exec is shown to end only
+because its claim kills its peers.
+C6 (spec-first) adds identity: `pidtid`, the threads whose tid is the pid
+(ARCH §7.3.4). The Proc's first thread holds it; the execer takes it at the swap.
+
+| Spec action | Code site | Invariant pinned |
+|---|---|---|
+| `Admit(s, t)` (one `threads_lock` hold: claim + cap checked against the live count (`CapCount`), then linked, `live++`; `s` a RUNNING thread of the Proc) | `kernel/proc.c::proc_thread_admit` from both user spawn arms (`kernel/syscall.c::sys_thread_spawn_handler` + `viv_clone_thread`), after an unlinked `thread_alloc_*` | `NoAdmitAfterClaim` (C0's refusal, now exact), `CapExact` (the thread budget exact, no longer a TOCTOU floor), `ExitedNotCharged` (no create is refused while the live count has room, so a join followed by a create succeeds though the joined thread awaits its reaper; operator vote 7, 2026-10-22), `ListBound` (the list exceeds the cap only by threads on a CPU or in a reaper's hand), `LiveMatches` |
+| `CapCount` with `BUGGY_CAP_COUNTS_EXITED` | (none after vote 7 -- the C3/C1b shape: `proc_thread_room_locked` charged `thread_count`, so a joined thread counted until its resume path freed it) | `thread_reap_buggy_cap_counts_exited` violates `ExitedNotCharged` |
+| `AdmitCheck` / `AdmitLink` (`BUGGY_ADMIT_SPLIT`) | (none -- the pre-C3 shape: the lockless claim pre-check, then `proc_thread_cap_ok`, then `thread_create_user`'s link, three holds; both checks survive as lockless pre-checks, decided again inside the admit) | `thread_reap_buggy_admit_claim` violates `NoAdmitAfterClaim`; `thread_reap_buggy_admit_cap` violates `CapExact` |
+| `AdmitFree(t)` (`BUGGY_SPAWNER_FREE`) | (none -- a creation path that is not a RUNNING thread of the Proc; the code asserts the spawner is) | `thread_reap_buggy_spawner` violates `CloseStable` |
+| `Claim` (under `g_proc_table_lock` AND `threads_lock`) | `kernel/proc.c::group_terminate` -- the set-once `group_exit_msg` CAS + code/sig/close flags inside the Proc's thread lock, callers holding `g_proc_table_lock` | a reader under either lock reads the claim exactly |
+| `ExitDecide(t)` (one `threads_lock` hold: another live -> commit EXITING + `live--`; else the last out -> "closing") | `kernel/proc.c::thread_exit_self` / `exits_term`, via `thread_commit_exiting_locked` (the only writer of `THREAD_EXITING`) | `OneLastOut`, `NoOrphanedProc`, `LiveMatches` |
+| `ExitRead` / `ExitApply` (`BUGGY_COUNT_SPLIT`) | (none -- the read of the live count and the commit in separate holds) | `thread_reap_buggy_count` violates `NoOrphanedProc` (both see another live, neither is last, nobody publishes ZOMBIE) |
+| `CloseDone(t)` (one `g_proc_table_lock` hold: the commit under the nested `threads_lock`, then ZOMBIE) | the last-out tail of `thread_exit_self` / `exits_term`: `proc_release_territory_at_exit`, the commit, `proc_become_zombie_locked` | `CloseStable` (the drop-and-retake's premise), `ZombieImpliesAllExiting` |
+| `CloseZombie` / `CloseCommit` (`BUGGY_ZOMBIE_BEFORE_COMMIT`) | (none -- ZOMBIE published in a hold before the commit) | `thread_reap_buggy_zombie` violates `ZombieImpliesAllExiting` (`wait_pid_for` extincts on a ZOMBIE with a live thread) |
+| `SwitchOut(t)` (the final `sched()` of an EXITING thread; the resume path that clears `on_cpu` keeps it in a local) | `kernel/sched.c`: both resume tails (`sched()` after `cpu_switch_context`, `sched_finish_task_switch` for a new thread's trampoline) read the decision (EXITING, not `g_kproc`) BEFORE the RELEASE clear of `prev->on_cpu`, while `on_cpu` still pins the thread | `NoParkedDead`, `ExitedThreadsFreed` |
+| `ReapUnlink(t)` / `ReapUnlock(t)` (the reaper: one `threads_lock` hold to fold, clear the focus and unlink; the unlock is its last touch of the Proc) | `kernel/thread.c::thread_reap_dead`, called by both resume tails after the run-queue lock is released and before interrupts are restored; it frees the stack and the slot after the unlock | `ExactlyOnce` (no claim: no other path frees a user thread), `NoFreeOnCpu`, `ProcFreedLast` |
+| `FreeEarly(t)` (`BUGGY_FREE_ON_CPU`) | (none -- a free on THREAD_EXITING alone, without the final switch-out: the #788 shape) | `thread_reap_buggy_free_on_cpu` violates `NoFreeOnCpu` |
+| `Sweep(t)` (`BUGGY_TWO_REAPERS`, `BUGGY_REAP_AT_SPAWN`) | (none after C1 -- the shapes C1 deletes: `proc_reap_exited_threads` at each spawn and at exec, and `wait_pid_for`'s per-thread `thread_free` walk) | `thread_reap_buggy_two_reapers` violates `ExactlyOnce`; `thread_reap_buggy_reap_at_spawn` violates `ExitedThreadsFreed` (the 10-19 freeze's leftover, `seam-exited-threads-wait-for-a-create`) |
+| `ExecClaim(s)` (one `threads_lock` hold, after the new image loaded: refused under the group claim or another exec's, else `exec_task = s`) | `kernel/proc.c::proc_exec_claim` from `kernel/syscall.c::sys_execve_core`, between `exec_load_into`'s success and `proc_exec_replace`; then the death wake (`proc_death_wake_locked`, factored out of `group_terminate`) | `OneExecer`, `DoomedNeverLast` |
+| `Doomed(t)` / `DeathReaches(t)` (an exec by another thread is death) | `kernel/include/thylacine/proc.h::proc_exec_dooms`, read by `kernel/notes.c::thread_die_pending` + `thread_group_death_pending`, `kernel/proc.c::el0_return_die_check` + `el0_stop_park`'s death checks; refused by `proc_thread_admit` and the spawn pre-checks; `caught_candidate` skips a doomed thread | `ExecResolves`; `thread_reap_buggy_doom_missed` (the predicate lacks the exec leg) violates it |
+| `DieDecide(t)` / `ExitDecide(t)` (the exit body, driven by a death or not) | `thread_exit_self` from the die-checks, or from the thread's own exit; `exits_term` sends a thread an exec dooms there as it sends one in a dying group, and `sys_exit_group_handler` makes no group claim for it, so a doomed thread's own `exits()` or exit_group is an exit body, never a `Claim` (ARCH 7.3.3, operator vote 2026-10-26) | (fairness: only a death obliges an exit) |
+| `ExecCheck` / `ExecDoom` (`BUGGY_EXEC_PERTHREAD`) | (none -- LINEAGE L-2b's first sketch: per-thread die flags, the own-flag check and the peers' flags in two holds) | `thread_reap_buggy_exec_perthread` violates `DoomedNeverLast` (two execs doom each other; the last closes the Proc with no group death) |
+| `ExecAbort(s)` (group death reaches the execer: claim cleared, exec abandoned) | `kernel/proc.c::proc_exec_claim`'s wait: `sleep_death_only` until `live_threads == 1`, woken by `proc_exec_live_dropped_locked` at each `live_threads` decrement; returns failure on `thread_group_death_pending(self)` and `sys_execve_core` drops the new image | `ExecResolves` |
+| `ExecSwap(s)` (the swap, once `s` is the only thread on the list; clears the claim; `s` takes the pid as its tid, C6) | `kernel/proc.c::proc_exec_replace`: waits for `thread_count == 1` under the thread lock, then re-checks it at the swap under `g_proc_table_lock` with the thread lock nested, and there clears `exec_task` and sets `self->tid = p->pid` | `NoSwapWhileOnCpu` (F-1, and no peer of the old image survives); `thread_reap_buggy_exec_early` (the swap once the caller is the only LIVE thread) violates it. `PidNamesOne` (the old main has left the list before the execer takes its tid -- its free may follow -- so a tid lookup of the pid, which walks the list under the thread lock, finds one thread) |
+| `Init`'s `pidtid = {Main}` (C6: a Proc's first thread takes the pid) | `kernel/thread.c::thread_id_for` (the first create to set `PROC_FLAG_MAIN_TID` takes `proc->pid`; every later create draws from `kernel/proc.c::proc_id_alloc`, the one id space) | `PidNamesOne` |
+| `ExecClaim(s)` with `BUGGY_PID_AT_CLAIM` | (none -- the execer taking the pid in the claim's hold, while the old main may still be linked and live) | `thread_reap_buggy_pid_at_claim` violates `PidNamesOne` |
+| `WaitPid` (C1: frees only the Proc, once the count read under the zombie's thread lock is zero) | `kernel/proc.c::wait_pid_for`: after `proc_unlink_child`, waits for `thread_count == 0` read under the zombie's `threads_lock`, then `proc_free` | `ProcFreedLast`, `EventuallyReaped`; `thread_reap_buggy_waitpid_unlocked` (a bare load of the count) violates `ProcFreedLast` |
+
+What the model does not see, so the green reads no larger: two Procs (the
+one-thread-lock-per-CPU rule, which the kernel asserts under KERNEL_TESTS), the
+death-wake walk itself (`death_wake.tla`), CPUs (the reaper running before its CPU
+runs anything else is the resume path's code, not an action), kernel threads (freed
+by their joiners), and the clear-child-tid store, which follows the commit and must not sleep
+(`demand_page_locked` refuses the file page-in to a thread that is not RUNNING;
+a kernel test pins it). Nor does it see who makes the group claim: `Claim` is
+enabled whenever none is made, so the lone exit a doomed thread takes at its own
+`exits()` lies inside behaviours the model already explores. So does the other
+order: `exits_term`'s live-peer path and exit_group read the exec claim, then
+make the group claim after an unlock, so an exec claim taken between the two is
+met by a `Claim` during its wait, which `ExecAbort` answers. And `WF(DieDecide)`
+assumes a death that reaches a thread is taken: a thread whose death is held
+(`thread_death_held`, here `loom_free`'s join of its SQPOLL kthread) defers it
+until the join returns. That bound lies outside the model, so `ExecResolves`
+holds only as far as the join ends. (The other hold, an exit close, is the last
+live thread's, which a doomed thread never is.)
+
+Pre-commit gate: `specs/check-thread-reap.sh` -- the clean cfg green at its pinned
+state count and every buggy cfg violating the named invariant -- on any change to
+thread admission, the EXITING commit, the last-out close, the group claim,
+the final switch-out and its reaper, exec's claim, wake and wait, any death
+predicate's exec leg, or `wait_pid_for`'s zombie wait.
 
 ---
 
@@ -1509,7 +1718,7 @@ the spec's own F1 (ownerless reservation reclaim the impl never had — the
 
 | Spec action | Code site | Invariant pinned |
 |---|---|---|
-| `FastSwitch(c, p)` | `arch/arm64/asid.c::asid_check_and_switch` generation-match fast path — lockless `xchg` publish into `active_asids[cpu]` | `NoActiveAlias`: the publish makes the ASID visible to a concurrent rollover BEFORE the TTBR0 write |
+| `FastSwitch(c, p)` | `arch/arm64/asid.c::asid_check_and_switch` generation-match fast path — lockless `xchg` publish into `active_asids[cpu]` | `NoActiveAlias`: the publish makes the ASID visible to a concurrent rollover BEFORE the switch writes or keeps TTBR0 |
 | `SlowSwitch(c, p)` | `asid.c::new_context` under `g_asid_lock` — claim a free ASID or roll the generation (reset bitmap; preserve each CPU's active ASID into `reserved_asids[cpu]`; set per-CPU `flush_pending`) | `ActiveClaimed` + rollover preserves active/reserved (a running CPU is never yanked) |
 | `Deschedule(c)` | the context switch away from a Proc (the per-CPU active slot becomes reclaimable only via the rollover's reserve pass) | — |
 | `CacheTranslation(c)` | (hardware TLB fill; no code site) — cleared by the `flush_pending` local `tlbi` consumed at the next switch | `NoStaleTLB`: no CPU runs on a translation cached under a previous generation's aliasing |
@@ -1556,6 +1765,14 @@ peek) is a model *stutter* (no state change), trivially within the envelope.
 
 Pre-commit gate: `sched_alpha.cfg` + `sched_alpha_3cpu.cfg` clean on any
 change to the on_cpu protocol, the pinned-idle dispatch, or `try_steal`.
+
+**Model gaps, named (merge audit r2, 2026-11-04).** `IsPinned(t) == t \in CPUs`: the only
+pinned threads here are idles, and idles never sleep, so no pinned thread is ever Placed.
+The boot thread and pinned kthreads do sleep, so this model's green never covered a pinned
+thread's wake (`select_target_cpu` returning its `last_cpu`; test
+`scheduler.pinned_wake_goes_home`). And no scheduler model has bands (`scheduler.tla` has
+none, `sched_oncpu.tla` says it is band-agnostic), so I-8's liveness cfgs say nothing about
+any leg of ARCH 8.3. Both rest on prose and tests.
 
 ## allowance.tla — Menagerie build-arc 2 (the hardware allowance; spec-first re-enabled, model-first)
 
@@ -1684,7 +1901,7 @@ a role wake and a readiness wake each reach the sleeping ENTER.
 |---|---|---|
 | `Start(s)` / `Elect(s)` | `kernel/9p_client.c::client_wait`: entry clears `sending`; the loop top returns on `done`, elects on `!c->reader_active` (`be_reader = false`), else clears a stale `be_reader` (F7) and sleeps on `rpc->rendez` (`rpc_wait_cond`) | sending is folded into `Start`: the handoff skips a sender, and a sender self-elects on arrival |
 | `ReadFrame(s, o)` | `client_wait`'s reader loop: `reader_recv_frame` + `demux_frame_locked`; its own reply ends the loop, then `reader_active = false` and `client_handoff_reader_locked(c, rpc)` in the same `c->lock` hold | |
-| `StopReader(s)` | the reader's recv unwound at a frame boundary (`stop_unwound`): release, hand off, `client_debug_stop_park` -- one `c->lock` hold | stands for every early departure: a caught note (`noteintr`), a death-interrupted recv (the reader loop's `client_self_dying()` break), the send path's one-frame self-pump (`client_pump_or_park_locked`) |
+| `StopReader(s)` | the reader's recv unwound at a frame boundary (`stop_unwound`): release, hand off, `client_debug_stop_park` -- one `c->lock` hold | stands for every early departure: a caught note (`noteintr`), a death-interrupted recv (the reader loop's `client_self_dying()` break), the send path's self-pump (`client_pump_or_park_locked`). The self-pump of a back-pressured frame first waits holding the role for a reply's bytes or room for the frame (`client_room_or_reply_locked`, votes M65/M66): that is `reading` -- its reply hook on the readiness list catches every arrival, as the recv's wait does -- and its departure unread on room, a death, a stop or (before the session is OPEN, vote M70) the transport's deadline is this action (release + handoff in one `c->lock` hold; the lapse also latches the still-private client dead) |
 | `StopWaiter(s)` / `Resume(s)` | `client_wait`'s stop arm: a designee re-hands off (`be_reader` cleared), then `client_debug_stop_park` sets `rpc->stop_parked` under `c->lock` and clears it when the park returns | the non-reader sleep unwinds on a stop (`stop_unwinds`) to reach the arm. The designee branch also stands for F6 (a dying designee hands the role on at the loop top) and the caught-note bounce after the non-reader sleep: each leaves without parking, which is a park whose resume never comes |
 | `Handoff(...)` | `client_handoff_reader_locked`: designate a not-done, not-designated, sync, not-`sending`, not-`stop_parked` op and wake it; else `if (!c->reader_active && c->role_waiters) poll_waiter_list_wake(&c->role_waiters_list)` | the spec takes ANY candidate (the code: the lowest tag) |
 | `ServerReply(o)` | the server's reply reaching the client's stream; the backend walks its readiness list after the fill (`srvconn` `cn->poll_list`; the pipe's poll list) | a SET over-approximates the FIFO |
@@ -1791,6 +2008,47 @@ TLC 2026-10-07, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
 `.abandon_flush_fits_full_share` + `9p_session.flush_headroom_grows_table`
 (`FlushAlwaysFits`), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
 (the async share).
+
+## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first; reworked at the round-1 audit; KClose's fairness dropped at round 2, every count unchanged)
+
+Written before the code for `dec-2026-11-25-fid-table` (ARCH 21.12, votes
+M50 + M52), because the defect is a liveness failure: one process filled a
+session's fid table, exited, and no walk got a slot again (its closes' slots
+stayed reserved, and nothing read their Rclunks). One session, slots counted
+(`9p_client.tla` owns fid identity, I-11; `tag_pool.tla` the tags). Three sync
+issuers (walk, hold at will, use, close without waiting). A reservation is
+staged (built, not pushed: the sender stopped or back-pressured) or on the
+wire; a staged request killed is taken back with no frame. Replies are read
+only while a reader is active; a waiting walk elects itself reader and blocks
+in the transport until a frame arrives. `Cap = 2`. The round-1 audit's F1 (a
+waiter reading with every reservation off the wire never sees the take-back)
+added the staged states and `BUGGY_PUMP_STAGED`; its F5 dropped the Loom issuer
+(Loom walks run only on private sessions, where READY holds a walk back while
+a slot is owed).
+
+| Spec action | Implementation site |
+|---|---|
+| `Take(s)` | `p9_session_send_walk` / `_walkgetattr`'s `slot_reserve` (the slot starts `slot_unsent`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` |
+| `WPush(s)` / `CPush(s)` | `client_send_flow`'s whole-frame push (before a pending stop parks it) or `p9_client_submit_async`'s, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
+| `WTakeBack(s)` / `CTakeBack(s)` | `CLIENT_SEND_NEVER` -> `client_take_back_unsent_locked` (`abort_unsent` frees a walk's slot; `retract_unsent` re-binds a Tclunk's fid) + a progress signal; `KClose(s)` the closer kthread's Tclunk for the handed fid |
+| `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`; `BUGGY_REFUSE_AT_ONCE` = the as-built `return -1` -> `-P9_E_IO` |
+| `Recv(s)` | `P9_SLOT_OWED` -> `client_pump_or_park_locked` (reader when none is active); with `P9_SLOT_STAGED` the waiter parks (`client_park_for_progress_locked`); `BUGGY_PUMP_STAGED` pumps on STAGED too |
+| `ReplyWalk(s)` | `slot_bind` / `clear_outstanding` -> `slot_release` |
+| `Close(s)` / `ReadClunk(s)` | `p9_client_clunk_nowait` / `_async` (send-time unbind + reserve) / the ownerless Rclunk arm of `demux_frame_locked` |
+| `Use(s)` / `UseDone(s)` | any sync op on a bound fid (its thread waits, so reads) |
+
+| Cfg | Verdict | States |
+|---|---|---|
+| `fid_table.cfg` | clean: TypeOK, SlotsFit; WalkProgress | 1002 distinct |
+| `fid_table_buggy_refuse_at_once.cfg` | WalkProgress violated (the as-built kernel: EIO whenever full, nothing read) | 957 distinct |
+| `fid_table_buggy_wait_no_read.cfg` | WalkProgress violated (a waiter that does not read waits on replies nobody reads) | 957 distinct |
+| `fid_table_buggy_pump_staged.cfg` | WalkProgress violated (a waiter reads with the only reservation staged; the take-back sends no frame) | 1137 distinct |
+
+TLC 2026-11-25, `-workers 1 -lncheck final`. Checker: `specs/check-fid-table.sh`
+(verdicts by name, counts pinned; negative control: a wrong clean pin and the
+clean cfg listed as buggy each fail it). Regressions: the kernel tests
+`9p_client.full_fid_*` (`full_fid_staged_slot_parks` is `BUGGY_PUMP_STAGED`'s)
+and the device witness `ls-fid-table`, red on the as-built kernel.
 
 ## net_poll.tla — net-6b (the dev9p.poll readiness bridge); rewritten for #98 (the SAMPLE/ARM split, 2026-09-28; spec-first re-enabled, model-first)
 
@@ -2230,6 +2488,24 @@ regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25
 - `Block`/`DrainLocally`/`Register`/`Park` ↔ the existing idle-enter + local-run
   paths. `DrainLocally` is UNFAIR: a CPU-bound producer need not yield, so the
   kick is the only GUARANTEED rebalance.
+- `Pull(i, b)` (added 2026-11-20) ↔ the newidle pull in `sched_idle_park`: after
+  the #363 loop, `if (g_sched_notify_enabled && sched_has_runnable_work())` one
+  more `sched()` with the idle current finds nothing local and steals
+  (`pick_next` NULL -> `balance_pull`); an unchanged `cs->nctxt` breaks to the
+  park. `registered[i]` is the `idle_in_wfi` set at the top of the park; the
+  dispatch clears it (`sched()`: `idle_in_wfi = (next == idle)`). UNFAIR and
+  optional: the pull can meet a contended peer lock or pinned work, and work can
+  arrive after the look, so `Park` carries no "looked first" guard and the kick
+  stays the guaranteed rebalance. The envelope argument: `Pull` only clears a
+  running peer's surplus and makes an unparked, unpending idle CPU run, so it
+  writes neither `parked` nor `pending` -- `NoLostWake` and the register-then-
+  observe obligation cannot change; where the work lands is inside
+  `sched_alpha.tla`'s Steal. Its `~pending[i]` guard is faithful (a CPU with
+  pushed work runs it locally: `pick_next` before `balance_pull`) but not
+  discriminated here: the model holds one unit of surplus, so a pending CPU never
+  coexists with stealable surplus (a guard-dropped mutant stays green). Its
+  `~parked[i]` guard is: dropping it violates `ParkedImpliesRegistered` and, on
+  its own, `RunningImpliesNotParked`.
 
 ### Bug class (executable counterexamples)
 
@@ -2245,10 +2521,16 @@ regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25
 
 - `sched_rebalance.cfg` (clean, 3 CPUs): `TypeOK` + `NoLostWake` +
   `PendingImpliesNotRunning` + `SurplusImpliesRunning` + `ParkedImpliesRegistered`
-  + the `EventuallyParallelized` liveness (WF on `Overload` + `Dispatch`). GREEN —
-  117 distinct states.
-- `sched_rebalance_buggy_nokick.cfg` (2 CPUs): `EventuallyParallelized` VIOLATED.
+  + `RunningImpliesNotParked` + the `EventuallyParallelized` liveness (WF on
+  `Overload` + `Dispatch`). GREEN — 117 distinct states (295 generated; 289
+  before `Pull`, whose targets Overload + Dispatch already reach).
+- `sched_rebalance_buggy_nokick.cfg` (2 CPUs): `EventuallyParallelized` VIOLATED
+  (19 distinct with `Pull`, 15 before: an unfair pull may never fire).
 - `sched_rebalance_buggy_nolift.cfg` (2 CPUs): `NoLostWake` VIOLATED.
+- 2026-11-20 throwaway checks on the `Pull` change: dropping `~parked[i]` ->
+  `ParkedImpliesRegistered` violated (and `RunningImpliesNotParked` with that
+  invariant removed); an `OnlyProducerRuns` invariant under `BUGGY_NO_KICK` ->
+  violated (`Pull` is reachable); dropping `~pending[i]` -> green (above).
 
 The 100 ms backstop (defense-in-depth vs a dropped kick) is ORTHOGONAL and
 deliberately unmodeled (as in `sched_tickless`), so `buggy_nokick` is a clean
@@ -2357,11 +2639,12 @@ populate) + documented in LARDER-DESIGN §3.2/§11.
 - `fs_cache.cfg` (single-writer; Files={f1,f2}, Capacity=1, MaxCvers=2):
   `Invariants` = `TypeOk` + `CacheNeverAhead` + `Bounded` +
   `NoStalePastRevalidation` + `NoWrongRead` (ABSOLUTE single-writer). GREEN —
-  72 distinct states.
+  288 distinct states (TLC 2026-11-16, with the write-through in two steps;
+  72 before the split).
 - `fs_cache_external.cfg` (external writer): `SafetyCore` (incl.
   `NoStalePastRevalidation` — the gate holds vs an out-of-band writer). GREEN —
-  213 distinct states. NoWrongRead deliberately unchecked (the accepted
-  within-episode window).
+  852 distinct states (TLC 2026-11-16; 213 before the split). NoWrongRead
+  deliberately unchecked (the accepted within-episode window).
 - `fs_cache_liveness.cfg` (external writer, WF(Open)+WF(Evict)):
   `WriteEventuallyVisible`. GREEN, non-vacuous.
 
@@ -2383,7 +2666,254 @@ mutation surface (install/evict/invalidate) is untouched.
 - `fs_cache_buggy_stale_serve.cfg`: `NoStalePastRevalidation` VIOLATED (Open
   keeps a stale entry validated) — a 4-state counterexample.
 - `fs_cache_buggy_no_invalidate.cfg`: `NoWrongRead` VIOLATED (a read serves the
-  guest's own stale write) — a 4-state counterexample.
+  guest's own stale write) — a 5-state counterexample since the write-through
+  split (2026-11-16; 4 before).
+
+### Write-behind (LARDER-DESIGN 12, G1 13) and the client's holder (vote M23, 12.6)
+
+`StageWrite(f, o)` / `FlushClose(f, o)` are `wb_write_prepare` /
+`wb_flush_locked`; `FlushClose`'s `Refetch` arm (EnableFlushPopulate) is G1's
+own-page install on the err==0 full-land arm. Vote M23 (2026-11-15) named the
+opens: `stage[f][o]` is one `dev9p_priv`'s run, holding the token it staged. A
+`Read(f, o)` by an open with no stage of its own serves the cache only when no
+other open holds a stage (the observing legs: open, read, fstat, fsync, stat by
+name flush the holder first). A write-through is two steps (votes M24/M24a,
+2026-11-16): `OwnWriteBegin(f, o)` is its leg (`wb_holder_flush` with
+`changing`), which needs every other open's stage landed (the changing legs:
+write, truncating open, wstat, Loom registration through another open land the
+holder's run and drop its anchor) and pins the file (`wpend[f][o]`, the leg's
+`struct wb_pin` linked in the bucket); `OwnWriteLand(f, o)` is the wire op and
+its invalidate (`p9_client_write` and the attr/page drops in `dev9p_write`,
+then the unpin). `StageWrite(f, o)` needs no other open's stage (one registered
+holder per client and file) and no other open's pin (`wb_register` refuses an
+open while a pin stands, and the leg dropped the old holder's anchor);
+`FlushClose(f, o)` lands its own open's token; a refused run is
+`FlushRefused(f, o)` (the next section). An open's or a stat's populate
+is judged by the `Read` that serves it, so the model's read leg stands for the
+open and stat legs. Two impl mechanisms are beneath the model, each pinned by a
+runtime test instead: the fidless cached open's own leg (its per-open snapshot
+is not modelled; `dev9p.m23_cached_open_of_a_held_file_falls_back`), and the own
+install's gen guard (LARDER-DESIGN 13: `FlushClose` lands and installs in one
+step, and with the pin no write lands between them, so no cfg can show the
+guard; it is the impl's second layer). TLC 2026-11-18 (Files={f1,f2},
+Capacity=1, MaxCvers=3, Opens={o1,o2}; the non-staging cfgs above run
+Opens={o1}); every cfg as wanted (aux-gate resid/m15-tlc-fscache.sh):
+- `fs_cache_wb.cfg` (EnableStaging, EnableFlushPopulate): `InvariantsWb` =
+  `SafetyCore` + `NoWrongRead` + `NoLostStage` + `OneHolder`. GREEN -- 15776
+  distinct states (6960 before a live holder's refused flush, 1860 before the
+  write-through split).
+- `fs_cache_wb_nopop.cfg` (the same without EnableFlushPopulate; the green
+  control one variable from each peer cfg, which run without it): GREEN --
+  15776 distinct states.
+- `fs_cache_buggy_skip_staged.cfg`: `NoWrongRead` VIOLATED (the holder's own
+  read misses its run).
+- `fs_cache_buggy_lost_stage.cfg`: `NoLostStage` VIOLATED (a stage cleared
+  without landing).
+- `fs_cache_buggy_populate_unflushed.cfg`: `CacheNeverAhead` VIOLATED (the
+  own-page install on a lost flush).
+- `fs_cache_buggy_peer_skips_staged.cfg` (M23, audit round 4 of M15 F1):
+  `NoWrongRead` VIOLATED -- open o1 stages, open o2 reads the cache (4 states).
+- `fs_cache_buggy_peer_unordered.cfg` (M23): `NoWrongRead` VIOLATED -- o1
+  stages, o2's write-through passes its leg and lands, o1's own read serves its
+  older token (5 states: Init, stage, begin, land, read; before the split the
+  trace was 4 states, which this entry once gave as 5).
+- `fs_cache_buggy_peer_unordered_lost.cfg` (M23; the same with `NoWrongRead`
+  left out): o1's flush lands the older token over the newer write and
+  `NoLostStage` is VIOLATED (5 states: Init, stage, begin, land, flush).
+- `fs_cache_buggy_skip_keeps_entry.cfg` (BUGGY_SKIP_KEEPS_ENTRY, audit round 4
+  of M15 F4): `NoStalePastRevalidation` VIOLATED -- an open whose populate the
+  gen guard discards keeps the entry from before it and trusts it, as
+  `larder_attr_serve` (which asks no version) would serve it; an external
+  writer makes that entry stale (open populate; external write; the skipped
+  open keeps the stale entry validated). 26 distinct states, TLC v1.8.0
+  (2026-11-23).
+- `fs_cache_buggy_unpinned.cfg` (M24/M24a, audit round 5 of M15 F1; one
+  variable from `fs_cache_wb.cfg`): `InvariantsWb` VIOLATED at `NoWrongRead` --
+  o1's write-through passes its leg with nothing staged, o2 starts staging while
+  it is in flight, the write lands, and o2's own read serves its stage under the
+  newer content (5 states: Init, begin, stage, land, read). That is the model's
+  symptom of the race; the stale own-page serve audit round 5 found needs the
+  flush's land and install as two steps, and `FlushClose` is one, so the
+  install's guard is pinned by `dev9p.m24_guard_skips_the_own_install`.
+
+### A file's name and the reuse of a number (votes M31, M33 and M34, LARDER-DESIGN 12.6 and 13)
+
+Audit round 8 of M15 (F3) found the model silent on what a file is: its Files
+were single incarnations, while Stratum's qid.path is the inode number alone,
+freed at the last unlink while opens of the file stand and given to the next
+file created. A model file is now `(qid.path, generation)`: `Files` are
+numbers, `gen[f]` the incarnation the number names now, and `Reuse(f)` gives a
+deleted file's number to the next file created. Every open is bound to the
+incarnation its fid was made on (`inc`) and named where its fid is made
+(`name`, fixed for its life: round 8 F2); every holder, pin and lost-run record
+is compared by `Same`. State of another generation is a deleted file's.
+
+Audit round 9 (F1, F7) found two things that model left out. It excluded a dead
+open's reads as acting "on a file the number no longer names", but `dev9p_read`
+and `stat_native` look the Larder up by number: an open of a deleted file was
+served the next file's own pages and attributes (F1, P1, vote M34). `Read`
+admits a dead open now; every entry carries the incarnation whose content it
+holds (`cache.einc`) and the name its serve compares (`cache.ename`), and
+`Serves` is the impl's rule. And its records were shallow (F7): only a dead
+holder's run was ever refused, `FlushClose` always landed, `Fsync` was the
+report alone, and `NamesTrue`/`RecordsTrue` followed from `Mint` and the refusal
+by construction. `FlushRefused` refuses a live holder's run too (it may land in
+part, so the file's content takes a fresh token), and `FsyncLeg` is an fsync
+answered by its own leg's refusal (vote M25); `bad_tell` and `tells` record
+each arm apart, so each has its witness and its counterexample.
+
+Audit round 10 (S-17, F2, F5) found three more. The model had no open without
+a name, so every rule for one was pinned by runtime tests alone, as round 9's
+F1 had been a stated exclusion: `EnableUnnamed` mints one (`Unnamed`, the
+failed Tgetattr). It is served nothing, registers and stages nothing, samples
+the current sequence, takes no refusal from a holder named by a generation on
+its leg, and reports by number, the `"unnamed"` arm vote M35 accepted. Its
+report marked the record told (F2), so a deleted file's unnamed open that found
+the live file's record by number hid the loss from the live file's next opens:
+it marks nothing now (`NoMisdirectedSeen`, the history flag `bad_seen`). And
+`CacheOfLiveFile` held by construction (F5): the guest's own reuse drops the
+entry and every install is the live incarnation's, so a serve checking one
+direction passed every cfg. `ExternalReuse` reuses a number without this
+session's create, the Larder keeping the deleted file's entry; there the name
+check must refuse an older entry as well as a newer one. The unnamed and
+external cfgs run one file: their rules are within one number, and two files
+multiply the unnamed state space past a practical run (one file: 14848
+distinct states, against 2870 without unnamed opens; the two-file run of the
+S-17 draft was stopped at 39 million states with its queue still growing).
+
+| Spec action / operator | Impl site |
+|---|---|
+| `Same(a, b)` | `kernel/dev9p.c::wb_same`, at the registry's find (`wb_reg_find_locked`), the pin's (`wb_pin_find_locked`) and the record's (`wb_loss_find_locked`). |
+| `Serves(n, e)` | `kernel/larder.c::own_serves` and `attr_serves`; a page read from the server is checked by version instead (the `e->cvers == want_cvers` arm of `larder_page_serve_who`), the same test, since Stratum starts a reused number's version past the old file's. The open's side is `kernel/dev9p.c::wb_who_of`: a generation serves under it, NONE by number; an unnamed plain file is served neither (`Unnamed`; `BUGGY_UNNAMED_SERVE` serves it by number). An older generation's entry is refused as a newer one's is (`BUGGY_SERVE_OLDER` admits it; only `ExternalReuse` leaves one in place). |
+| `ReadCache(f, o)` | `dev9p_read` (`larder_attr_fresh_size_who`, `larder_page_serve_who`) and `dev9p_stat_native` (`larder_attr_serve_who`), each with the open's who. The cached open has no open's name yet: it checks its hint (`larder_pages_cover_who`) by the generation the Larder's attributes hold for the leaf (by number without one), and its snapshot (`larder_pages_snapshot_who`) by the would-be open's name, on a loose session the Larder's generation at mint and on a strict one the reply's (round 10 F5). |
+| `cache[f].ename` (`einc` is the model's truth) | `struct larder_page_ent`'s `own_has_gen`/`own_gen`, set by `larder_page_install_own_run` from the holder's `wb_holder_key`; `struct larder_attr_ent`'s `gen_known`/`gen`, the reply's generation. |
+| `Mint(f, o)` (the name and the sample, where the fid is made) | `dev9p_walk` (a plain walk to a plain file: `wb_name_learn(p, path, true)`, one Tgetattr on the new fid asking BASIC and GEN that also fills the attribute entry (vote M36), before the walk publishes the priv; a caught note or a death fails the walk (round 9 F3); a clone that walks no name copies its source's), `walk_attrs_pass` (the Twalkgetattr's generation), `dev9p_create` (`wb_name_learn(p, path, false)`), `dev9p_open_cached` (the Larder's identity for the leaf); each then `wb_open_sample`, and `dev9p_open` samples again under the same name. With `EnableUnnamed` the Tgetattr fails and the open has no name (`DEV9P_WB_FAILED`): `wb_open_sample` gives it the current sequence. |
+| `Reuse(f)` | not an impl site: Stratum's inode reuse (`si_gen` bumps; the old file's fids answer `ESTALE`). The guest's own create drops the child's Larder entry (`dev9p_create`). |
+| `ExternalReuse(f)` | not an impl site: another client's or another session's create of the next file at the number. No invalidate reaches this session's Larder, which keeps the deleted file's entries; `own_serves` and `attr_serves` refuse them to the new file's opens by generation. |
+| `FlushRefused(f, o)` | `wb_flush_locked`'s refused arm, for any holder: `wb_loss_record` under `wb_holder_key`, as the closer's job records a run it gives up. |
+| `FsyncLeg(f, o, p)` | `dev9p_fsync`: `wb_holder_flush(..., &refused)` lands p's run and meets its refusal (recorded in `wb_flush_locked`), `wb_loss_report` catches the open up past it, and `refused` is the answer (vote M25). An unnamed open's leg takes no refusal from a named holder (`!(k.unnamed && hg[i])`, vote M35: `FsyncLeg`'s `Unnamed` guard; `BUGGY_UNNAMED_LEG_TOLD` drops it). |
+| `OwnWriteDead(f, o)` | `dev9p_write`: the wire op's error goes back to the writer, then `wb_unpin`. |
+| `Fsync(f, o)` | `wb_loss_report` at `dev9p_fsync` and at `dev9p_fsync_report` (the ring's FSYNC, vote M32). An unnamed key reports by number, the `"unnamed"` arm, and catches its open up but marks no record told (`if (!k.unnamed) r->seen = true`, round 10 F2: `marks`; `BUGGY_UNNAMED_MARKS_SEEN` marks). |
+| `StageWrite`, `OwnWriteBegin`, `Read` (their peers under `Same`) | `wb_register` refuses only under a Same name, and an open with no name registers nothing (`wb_named`: `StageWrite`'s `name[f][o] # Unnamed`); `wb_holder_flush`'s leg skips a holder or pin of another generation (a named key matches at most one entry; an unnamed key visits every holder at the number, S-15). |
+
+| Spec name | Obligation |
+|---|---|
+| `NoWrongRead` (with reuse) | a deleted file's open is never served another incarnation's own page or attribute: the serve compares the open's name with the entry's (vote M34). With `ExternalReuse` the Larder holds an older incarnation's entry too, and the comparison refuses it to a newer open (round 10 F5). |
+| `CacheOfLiveFile` | definitional for the guest's own reuse (`Reuse` drops the entry, and every install is the live incarnation's). It stands for the guest's create dropping the number's attribute and pages before the new file's install (`dev9p_create`), so an entry served to a dead open is always another incarnation's; pinned by `dev9p.create_invalidates_reused_child` and `dev9p.create_invalidates_reused_child_pages`. Not checked with `ExternalReuse`, which breaks it by design (round 10 F5). |
+| `NoMisdirectedLoss` (`NoMisdirectedReport`, `NoMisdirectedLeg`) | a record names its file by number and generation, and so does the open that samples and reports it, and a named open's leg reaches only its own file's holder: no fsync is told another file's loss, through its report or its own leg. An open with no name reports by number: its `"unnamed"` arm is admitted, the cost vote M35 accepted (`NeverMisToldUnnamed` shows it reachable). |
+| `NoMisdirectedSeen` (round 10 F2) | a record is marked told only by an fsync of its own incarnation: its file's later opens sample past a marked record. An unnamed key marks nothing (`wb_loss_report`), pinned by `dev9p.m35_unnamed_report_marks_no_record_told`. TLC's shortest counterexample marks a deleted file's record, which takes no later opens; the harmful mark, a deleted file's unnamed open marking the live file's record, is 7 states (Init, unnamed mint, reuse, mint, stage, refuse, fsync), measured on a scratch copy with the flag narrowed to the live file's records. |
+| `DeadStateSkipped` | a dead file's stage or pin never stands under a name Same as a live open's: a leg skips it, it refuses no registration. An open with no name is outside it (vote M35: its legs and pin go by number). |
+| `NamesTrue`, `RecordsTrue` | definitional here (`Mint` names by `gen[f]`, a refusal records `inc[f][o]`); they keep the buggy flags honest. The obligation they stand for is the impl's, pinned outside the model: a plain walk's Tgetattr asks about the walk's own new fid (`dev9p.m33_plain_walk_names_the_file` asserts the Tgetattr's fid is the Twalk's newfid), and Stratum answers a fid whose number was reused with `ESTALE`, never the new file's generation (`h_getattr`). |
+| `OneHolder` (per incarnation) | one holder per client and file; a dead holder may stand beside the new file's. |
+
+The model's open with no name is the failed Tgetattr's (`EnableUnnamed`); its
+rules are pinned at runtime too: served no own page or attribute
+(`dev9p.m34_unnamed_file_misses_m34a_unnamed_dir_by_number`), registering
+nothing and writing through, its legs and pin by number, taking no refusal from
+a named holder, stopping every holder's buffering on a change, and marking no
+record told (`dev9p.m33_unnamed_open_writes_through`,
+`dev9p.m33_the_name_does_not_move`,
+`dev9p.m35_unnamed_leg_takes_no_named_refusal`,
+`dev9p.m35a_unnamed_change_stops_the_holder`,
+`dev9p.m35_unnamed_report_marks_no_record_told`). Outside the model (its server
+always reports the generation): a strict session's open, which asks no
+Tgetattr, is unnamed too but samples by number (`wb_open_sample`). Pinned by
+runtime tests instead: an unnamed leg visits every holder at its number
+(registration is not modelled apart from staging, and `PeersClear` already asks
+every Same holder clear: `dev9p.s15_unnamed_leg_visits_every_holder`,
+`dev9p.s15_leg_visits_past_its_batch`, `dev9p.s15_leg_resumes_after_a_closer`);
+an unnamed directory handle is served by number (vote M34a); a server that
+reports no generation keeps number-only names, vote M31's allowance
+(`dev9p.m33_plain_walk_names_the_file`); the record table's capacity (an
+evicted record tells less, never another file's loss); and a loss racing an
+open's sample, told to it as if the open came first.
+The serve by name is pinned by `dev9p.m34_dead_open_no_other_files_own_page` and
+`dev9p.m34_dead_open_no_other_files_attr`; the name at each mint by
+`dev9p.m33_plain_walk_names_the_file`, `dev9p.m33_plain_walk_to_a_dir_asks_nothing`,
+`dev9p.m33_plain_walked_holder_is_named`,
+`dev9p.m33_plain_walked_open_skips_a_dead_holder`,
+`dev9p.m33_clone_keeps_the_name`, `dev9p.m36_plain_walk_fills_the_larder`,
+`dev9p.f3_plain_walk_note_fails_the_walk` and the `dev9p.m31_*` tests.
+
+TLC 2026-11-18 (Files={f1,f2}, Capacity=1, MaxCvers=3, Opens={o1,o2},
+MaxGen=2; the round 10 cfgs Files={f1}); all thirty-four fs_cache cfgs as
+wanted (aux-gate resid/m15-tlc-fscache.sh). The twenty-six earlier ones keep
+their verdicts, distinct-state counts and trace lengths through round 10:
+- `fs_cache_reuse.cfg` (from `fs_cache_wb.cfg`: EnableReuse, MaxGen 0 -> 2, and
+  the invariants `InvariantsReuse` adds): every one of them. GREEN -- 10544250
+  distinct states (2494548 before round 9).
+- `fs_cache_reuse_told.cfg`: `NeverToldReport` VIOLATED by design, the witness
+  that the report tells: a live holder's run is refused and recorded, and an
+  fsync of the same file is told of it (4 states: Init, stage, refuse, fsync),
+  `InvariantsReuse` holding throughout.
+- `fs_cache_reuse_told_leg.cfg`: `NeverToldLeg` VIOLATED by design: an fsync's
+  leg meets its own file's holder's refused run and answers with it (3 states:
+  Init, stage, leg).
+- `fs_cache_reuse_coexist.cfg`: `NeverBothHold` VIOLATED by design, the
+  witness that the new file's open holds beside the dead holder (5 states).
+- `fs_cache_reuse_served.cfg`: `NeverServedReused` VIOLATED by design: after a
+  reuse and the new file's populate, a new open of it can be served from the
+  Larder (4 states: Init, reuse, open, mint).
+- `fs_cache_buggy_number_key.cfg` (BUGGY_NUMBER_KEY, the key before M31):
+  `DeadStateSkipped` VIOLATED (4 states).
+- `fs_cache_buggy_number_key_told.cfg` (the same, `DeadStateSkipped` left out,
+  the report's arm): `NoMisdirectedReport` VIOLATED -- a deleted file's open is
+  told, by its report, the new file's refused run (6 states: Init, reuse, mint,
+  stage, refuse, fsync).
+- `fs_cache_buggy_number_key_told_leg.cfg` (the leg's arm): `NoMisdirectedLeg`
+  VIOLATED -- a deleted file's open's leg meets the new file's holder and
+  answers with its refusal (5 states: Init, reuse, mint, stage, leg).
+- `fs_cache_buggy_unnamed_walk.cfg` (BUGGY_UNNAMED_WALK, before M33):
+  `DeadStateSkipped` VIOLATED (4 states).
+- `fs_cache_buggy_unnamed_walk_told.cfg` (the same, `DeadStateSkipped` and
+  `NoWrongRead` left out): `NoMisdirectedLoss` VIOLATED -- the new file's open,
+  named by number alone, holds, and a deleted file's open's leg meets it and
+  answers with its refusal (5 states).
+- `fs_cache_buggy_number_serve.cfg` (BUGGY_NUMBER_SERVE, the serve before M34):
+  `NoWrongRead` VIOLATED -- after a reuse and the new file's populate, a deleted
+  file's open is served the new file's entry (4 states: Init, reuse, open,
+  read).
+- `fs_cache_reuse_unnamed.cfg` (from `fs_cache_reuse.cfg`: Files {f1},
+  EnableUnnamed): every invariant of `InvariantsReuse`. GREEN -- 14848 distinct
+  states.
+- `fs_cache_reuse_unnamed_told.cfg`: `NeverToldUnnamed` VIOLATED by design, the
+  witness that an open with no name hears its own file's loss (5 states: Init,
+  stage, mint, refuse, fsync).
+- `fs_cache_reuse_unnamed_residue.cfg`: `NeverMisToldUnnamed` VIOLATED by
+  design, vote M35's accepted cost: the new file's open with no name is told the
+  deleted file's refused run by number (6 states: Init, stage, reuse, mint,
+  refuse, fsync).
+- `fs_cache_buggy_unnamed_serve.cfg` (BUGGY_UNNAMED_SERVE, vote M34's unnamed
+  clause dropped): `NoWrongRead` VIOLATED -- a deleted file's open with no name
+  is served the new file's entry (5 states: Init, mint, reuse, open, read).
+- `fs_cache_buggy_unnamed_leg_told.cfg` (BUGGY_UNNAMED_LEG_TOLD, before vote
+  M35): `NoMisdirectedLoss` VIOLATED -- the new file's open with no name answers
+  its fsync with the refusal its leg met at the deleted file's holder (5 states:
+  Init, stage, reuse, mint, leg).
+- `fs_cache_buggy_unnamed_marks_seen.cfg` (BUGGY_UNNAMED_MARKS_SEEN, before
+  round 10 F2): `NoMisdirectedSeen` VIOLATED. TLC's shortest: the new file's
+  open with no name is told the deleted file's refused run and marks that record
+  told (6 states: Init, stage, reuse, mint, refuse, fsync), a mark no later open
+  reads, since a deleted file takes none. The harmful direction, a deleted
+  file's open with no name marking the live file's record, is 7 states (an
+  invariant restricted to it, on a scratch copy of the model).
+- `fs_cache_reuse_external.cfg` (from `fs_cache_reuse.cfg`: Files {f1},
+  EnableExternalReuse, `CacheOfLiveFile` left out): every invariant listed.
+  GREEN -- 3375 distinct states.
+- `fs_cache_buggy_serve_older.cfg` (BUGGY_SERVE_OLDER): `NoWrongRead` VIOLATED
+  -- after another client's reuse of the number, the new file's open is served
+  the deleted file's entry (5 states: Init, open, external reuse, mint, read).
+  Without an external reuse the flag stays green: `CacheOfLiveFile` holds there,
+  so no entry is older than any open's name (a scratch one-file copy of
+  `fs_cache_reuse.cfg` with the flag: GREEN, 2870 distinct states).
+
+The fifteen earlier cfgs run with `EnableReuse = FALSE`, where every open is
+live and every name the same. The ones without staging keep their figures
+(`fs_cache.cfg` 288, `fs_cache_external.cfg` and `fs_cache_liveness.cfg` 852
+distinct states); the staging ones also refuse a live holder's flush now:
+`fs_cache_wb.cfg` 15776 and `fs_cache_wb_nopop.cfg` 15776 distinct states
+(6960 before round 9), and each buggy cfg its counterexample at its earlier
+length.
 
 ---
 
@@ -2394,16 +2924,18 @@ docs/DEBUG-FS-DESIGN.md section 6) -- the 6th instance of re-enabling point (a).
 Written + TLC-green BEFORE the 8a-1 impl. Models the stop/continue/step state
 machine and its composition with the death path (#811/#68) -- an SMP wait/wake
 race on the most bug-prone lineage in the tree, the class the runtime tests are
-blind to (the death_wake / loom / asid / allowance precedent). Two clean cfgs
+blind to (the death_wake / loom / asid / allowance precedent). Three clean cfgs
 TLC-green -- `debug_stop.cfg` (Safety = NoLostStop + NoEL0AfterStopped +
 ExactlyOnceResume + StopImpliesOwned + NoEL0WhileHeld + SpawnReturnsAfterBirth
-[the birth two vacuous without HELD]; PROPERTIES EventuallyAllDead
++ NoEL0BornStopped [the birth two vacuous without HELD, the last without a
+Spawned Thread]; PROPERTIES EventuallyAllDead
 [DeathWinsOverStop] + EventuallyResumed [NoStrand] + EventuallyLaunchedDies +
 EventuallyStopSettles + NoEretIntoDeath + ParkEndsOnlyInDeath) and
 `debug_stop_held.cfg` (the birth hold, DEBUG-FS-DESIGN 5f: the same plus
-EventuallyHoldResolved + BirthWaitReleases + HoldMonotone) -- and 17 buggy
-cfgs, each a counterexample on its named property. `specs/check-debug-stop.sh`
-runs all 19 and checks each verdict.
+EventuallyHoldResolved + BirthWaitReleases + HoldMonotone) and
+`debug_stop_spawn.cfg` (a Thread spawned mid-run, inside a stop or out of one:
+thread-model C7, F-7) -- and 18 buggy cfgs, each a counterexample on its named
+property. `specs/check-debug-stop.sh` runs all 21 and checks each verdict.
 
 **The stop machinery LANDED at 8a-1b-beta** -- the code sites below are as-built
 (the mapping was a reservation at 8a-1a). The impl faithfully realizes the model:
@@ -2417,6 +2949,7 @@ they read a stopped frame, off the race surface).
 |---|---|---|---|---|
 | `debug_stop.cfg` | all knobs FALSE (2 Threads) | `Safety` + `EventuallyAllDead` + `EventuallyResumed` + `EventuallyLaunchedDies` + `EventuallyStopSettles` + `NoEretIntoDeath` + `ParkEndsOnlyInDeath` | clean | 12830 |
 | `debug_stop_held.cfg` | `HELD` (1 Thread) | the above + `EventuallyHoldResolved` + `BirthWaitReleases` + `HoldMonotone` | clean | 17330 |
+| `debug_stop_spawn.cfg` | `Spawned = {t2}` (2 Threads, t2 nascent) | as `debug_stop.cfg` | clean | 24485 |
 | `debug_stop_buggy_park_before_die.cfg` | `BUGGY_STOP_BEFORE_DIE` | `EventuallyAllDead` | violation | 1480 |
 | `debug_stop_buggy_lost_stop.cfg` | `BUGGY_OBSERVE_BEFORE_REGISTER` | `NoLostStop` | violation | 128 |
 | `debug_stop_buggy_double_wake.cfg` | `BUGGY_DOUBLE_WAKE` | `ExactlyOnceResume` | violation | 720 |
@@ -2434,6 +2967,7 @@ they read a stopped frame, off the race surface).
 | `debug_stop_buggy_tail_latch_erets.cfg` | `BUGGY_TAIL_LATCH_ERETS` (1 Thread) | `NoLostStop` | violation | 679 |
 | `debug_stop_buggy_latch_ends_stop.cfg` | `HELD` + `BUGGY_LATCH_ENDS_STOP` | `ParkEndsOnlyInDeath` | violation | 1817 |
 | `debug_stop_buggy_spawner_latch_returns.cfg` | `HELD` + `BUGGY_SPAWNER_LATCH_RETURNS` | `SpawnReturnsAfterBirth` | violation | 133 |
+| `debug_stop_buggy_spawn_at_el0.cfg` | `Spawned = {t2}` + `BUGGY_SPAWN_AT_EL0` | `NoEL0BornStopped` | violation | 244 |
 
 Distinct counts are TLC with `-workers 1` (re-measured 2026-09-30 by
 `specs/check-debug-stop.sh`). A multi-worker run stops a safety violation at a
@@ -2446,7 +2980,7 @@ spawner a latch of its own (`slatch`).
 
 | Spec action | Code site (as-built, 8a-1b-beta) | Invariant pinned |
 |---|---|---|
-| `TailStep` (die-check FIRST, then the stop handshake) | `arch/arm64/vectors.S` EL0-return tail: `.Lel0_sync_return` (`bl el0_return_stop_check` AFTER `el0_return_die_check` and BEFORE `notes_deliver_at_el0_return`, whose re-pass runs both again for a stop the notes leg applies -- `tail_order.tla`) + the `0x480` IRQ slot (AFTER `el0_return_die_check`). The leg is `kernel/proc.c::el0_return_stop_check` (fast-path load, else the park loop) | `EventuallyAllDead` (DeathWinsOverStop): the die-check precedes the stop-check; the loop re-checks `group_exit_msg` (-> `thread_exit_self`) on every wake so a resume never eret-s a dying Thread. `BUGGY_STOP_BEFORE_DIE` = the leg ordered before the die-check. |
+| `TailStep` (die-check FIRST, then the stop handshake) | `arch/arm64/vectors.S` EL0-return tail: `.Lel0_return` (`bl el0_return_stop_check` AFTER `el0_return_die_check` and BEFORE `notes_deliver_at_el0_return`, whose re-pass runs both again for a stop the notes leg applies -- `tail_order.tla`) + the `0x480` IRQ slot (AFTER `el0_return_die_check`). The leg is `kernel/proc.c::el0_return_stop_check` (fast-path load, else the park loop) | `EventuallyAllDead` (DeathWinsOverStop): the die-check precedes the stop-check; the loop re-checks `group_exit_msg` (-> `thread_exit_self`) on every wake so a resume never eret-s a dying Thread. `BUGGY_STOP_BEFORE_DIE` = the leg ordered before the die-check. |
 | `Acquire` / `RegisterObserve` (register-then-observe UNDER `wlock`; proceed only while no death is published; a latch at the handshake parks the Thread all the same) | `kernel/proc.c::el0_stop_park` (the loop both stop legs share; the tail's leg `el0_return_stop_check` passes `stop_park_wake_cond`) parks via `sleep_death_only(&t->debug_rendez, wake_cond, p)` -- `kernel/sched.c::sleep_common` in its death-only mode takes the per-Thread `wait_lock`, registers `rendez_blocked_on = &t->debug_rendez` + `THREAD_SLEEPING`, re-checks the cond BEFORE sleeping, and returns early only for `group_exit_msg` (`thread_group_death_pending`), never for a latch. The proceed path re-checks `group_exit_msg` (ACQUIRE) after `wake_cond` passes | `NoLostStop` (I-9): a Thread the debugger confirms is genuinely parked. `NoEretIntoDeath`: the EXITKILL release (`devproc_debug_release_cb`) terminates and THEN clears the stop, both RELEASE, so a Thread that read the cleared flag sees the terminate at the re-check. `BUGGY_NO_DEATH_RECHECK` = no re-check (`no_death_recheck_tail`). The pre-5g exits for a latch (`LatchExit`) are knobs here and on `ResumeThread`. |
 | `RegisterBuggy` (observe BEFORE register, OUTSIDE the lock) | (none -- the anti-pattern the impl does NOT do; the buggy cfg only) | `BUGGY_OBSERVE_BEFORE_REGISTER` makes `NoLostStop` fail. |
 | `Confirm(t)` (the delivery walk marks t confirmed-parked under `~wlock[t]`) | `kernel/devproc.c::devproc_stopscan_cb` -- walk `p->threads` under `g_proc_table_lock`, read `rendez_blocked_on == &peer->debug_rendez` under each peer `wait_lock`, confirm when `debug_stop_req` is set (the model's `sflag`) and every thread is `parked && on_cpu==false` (a job stop or a birth hold parks threads too, and neither is a debug stop). A dying target (`group_exit_msg` set) reads gone and ends the wait instead: its closer no longer parks for a stop (DEBUG-FS-DESIGN 5g), and the model's death is its Threads reaching `dead`, below this. Delivery: `kernel/proc.c::proc_debug_stop_deliver` sets the flag + `smp_resched_others()` (a broadcast reschedule IPI kicks an EL0-running peer to its `0x480` tail; targeted STOP_SGI is a v1.x optimization) | the confirm sees only a genuinely-parked Thread (mutual exclusion on `wait_lock` vs `RegisterObserve`). |
@@ -2463,9 +2997,10 @@ spawner a latch of its own (`slatch`).
 | `MarkExitkill` (the `exitkill` verb -> mark a launched target die-with-launcher; 5d) | `kernel/devproc.c`: the `exitkill` ctl verb (`devproc_debug_walk_cb` / `CTL_VERB_EXITKILL`) sets `target->debug_exitkill = true`, owner-gated (`target->debug_owner == c`, under `g_proc_table_lock`). Ambush: `pkg/proc/native/proc_thylacine.go::Launch` sends it after attach+stop; `Attach` does not | (the mark; the invariant it feeds is `EventuallyLaunchedDies` on `ReleaseSlot`). |
 | `ReleaseSlot` (detach / ctl-fd close / debugger death -> resume, OR terminate a launched target) | `kernel/devproc.c`: the `detach` verb branch (`devproc_debug_walk_cb`, which CLEARS `debug_exitkill` -> resume) + the ctl-fd close hook (`devproc_close` -> `devproc_debug_release_cb`, incl. #68/#926 close-at-exit) clear `debug_owner`; the close hook branches on `debug_exitkill`: an `exitkill`-marked ALIVE target is `proc_group_terminate`d (5d, the EXITKILL refinement -- the #811 cascade wakes the debug-parked threads to die at the die-check), else `proc_debug_resume` (clear the stop + wake all parked) | `EventuallyResumed` (NoStrand) for an attached target + `EventuallyLaunchedDies` for a launched one: the handle-lifetime-tied slot resumes-OR-terminates the target on release. `BUGGY_STRAND_ON_CLOSE` = the release neither clears the stop nor wakes; `BUGGY_EXITKILL_IGNORED` = a launched target is resumed (orphaned) instead of terminated. |
 | `SetGflag` / the death legs | `kernel/proc.c::proc_group_terminate` (the set-once `group_exit_msg`) + `el0_return_die_check` | death completes even against a live debugger holding a stop (the death cascade wakes debugger-parked Threads via `rendez_blocked_on`). |
+| `Spawn(t)` (a running Thread spawns `t`, refused once the group is dying; `t` is born at the tail, its first entry, and the ghost `born` records it when a stop stands) | the spawn arms (`kernel/syscall.c::sys_thread_spawn_handler`, the clone arm, `rfork`) refuse a dying Proc (`group_exit_msg`) before `proc_thread_admit` decides exactly; the new Thread's frame is built at its kstack top (`kernel/thread.c::thread_alloc_user` / `thread_alloc_forked` via `thread_first_frame` + `kernel/proc.c::el0_birth_frame_init`), and its first switch-in lands in `arch/arm64/vectors.S::thread_user_trampoline`, which takes `.Lel0_return`. An exec thunk's `userland_enter` builds the same frame and takes the same tail | `NoEL0BornStopped`: a Thread born while a stop stands runs no EL0 instruction before the stop clears. `BUGGY_SPAWN_AT_EL0` = the pre-C7 first entry, which erets straight from registers and meets the stop only at its first trap (`spawn_at_el0`). Runtime: `first_entry.spawn_into_stop_parks` (a thread spawned into a job-stopped Proc parks on a fresh frame at its entry; the control, with no stop, faults at the unmapped entry) and `first_entry.exec_into_stop_parks` (`/hello` exec'd with a stop pending parks at its entry; with none it exits 0). |
 
-Pre-commit gate: `debug_stop.cfg` + `debug_stop_held.cfg` clean GREEN + all 17
-buggy cfgs confirmed (`specs/check-debug-stop.sh`), on any change to the
+Pre-commit gate: `debug_stop.cfg` + `debug_stop_held.cfg` + `debug_stop_spawn.cfg`
+clean GREEN + all 18 buggy cfgs confirmed (`specs/check-debug-stop.sh`), on any change to the
 EL0-return tail stop leg (`el0_return_stop_check`), the shared park loop
 (`el0_stop_park`, its register-then-observe `sleep_death_only` on
 `debug_rendez` and its death re-check), the death-only sleep itself
@@ -2473,6 +3008,8 @@ EL0-return tail stop leg (`el0_return_stop_check`), the shared park loop
 stop-delivery cascade (`proc_debug_stop_deliver`), the resume cascade
 (`proc_debug_resume`), the ctl-fd-close resume (`devproc_close`), the birth
 park (`userland_enter_held`, `el0_birth_park`, `birth_park_wake_cond`), the
+first entries (`thread_user_trampoline`, `userland_enter`, `thread_first_frame`,
+`el0_birth_frame_init`, and the spawn arms' dying-Proc refusals), the
 hold's writers (`proc_birth_hold_*_locked`), the STOP / START / detach handling
 of the hold, the birth wait (`spawn_await_birth`, `await_child_release`), or
 the orphan rule, or to the park predicate (`proc_stop_requested` and its death
@@ -2618,6 +3155,15 @@ tick while a peer that could unwind slept on.
 | `caught_target_buggy_release_no_wake.cfg` | `BUGGY_RELEASE_NO_WAKE` | the same | violation (`NoStrand`) | 165597 |
 | `caught_target_buggy_irq_no_notes.cfg` | `BUGGY_IRQ_NO_NOTES` | the same | violation (`NoStrand`) | 613245 |
 | `caught_target_buggy_stale_keeps.cfg` | `BUGGY_STALE_KEEPS` | the same | violation (`NoStrand`) | 616829 |
+| `caught_target_direct.cfg` | none; one process-directed post, one direct, a caught family | `TypeOK` + `OneClaimant` + `NoStolenDirect` + `NoStrand` + `NoDirectStrand` | clean | 795560 |
+| `caught_target_direct_fatal.cfg` | none; the same, a family whose default terminates (`DIRECT_FATAL`) | the same | clean | 434763 |
+| `caught_target_buggy_direct_to_queue.cfg` | `BUGGY_DIRECT_TO_QUEUE` (no process-directed post) | the invariants | violation (`NoStolenDirect`) | 57 |
+| `caught_target_buggy_direct_claims.cfg` | `BUGGY_DIRECT_CLAIMS` | the invariants | violation (`OneClaimant`) | 993 |
+| `caught_target_buggy_direct_needs_claim.cfg` | `BUGGY_DIRECT_NEEDS_CLAIM` | the invariants + `NoDirectStrand` | violation (`NoDirectStrand`) | 812160 |
+| `caught_target_buggy_direct_no_rouse.cfg` | `BUGGY_DIRECT_NO_ROUSE` | the same | violation (`NoDirectStrand`) | 792792 |
+| `caught_target_buggy_direct_no_observe.cfg` | `BUGGY_DIRECT_NO_OBSERVE` | the same | violation (`NoDirectStrand`) | 813712 |
+| `caught_target_buggy_fatal_unwinds_only.cfg` | `BUGGY_FATAL_UNWINDS_ONLY`, `DIRECT_FATAL` | the same | violation (`NoDirectStrand`) | 422531 |
+| `caught_target_buggy_direct_stale_mask.cfg` | `BUGGY_DIRECT_STALE_MASK` | the same | violation (`NoDirectStrand`) | 3174542 |
 
 Each counterexample was read for its mechanism, not only its verdict: the
 designee blocks in a hold wait holding the family while a peer sleeps in an
@@ -2635,9 +3181,37 @@ designation lands after its release, and the thread carries it into an
 unwinding wait while a peer sleeps in one (`STALE_KEEPS`). The 2-thread counts
 were re-pinned after the revision above (from 140075 clean).
 
+Thread-directed notes (ARCH 7.6.4; the C4 chunk of the thread-model overhaul)
+extended the model the same way: a word `dq` per thread, a post that names its
+target, and a ghost `stolen` that a delivery of the named note by any other
+thread sets. `NoStolenDirect` is `~stolen`, and `NoDirectStrand` says the word
+never stays set while its one thread could take it. The existing cfgs keep their
+counts, since `MAX_DIRECT = 0` disables the post. Each new counterexample was read
+for its mechanism on the final model: a peer's tick tail takes the note the post
+named (`DIRECT_TO_QUEUE`, which is what `tkill` did before this chunk); a direct
+unwind takes the family while a peer holds its designation (`DIRECT_CLAIMS`); a
+peer's designation keeps the target from unwinding as it enters a wait, the peer's
+tail takes the queue's note and releases, and with the queue empty no walk comes
+back, so the target sleeps on over its own note (`DIRECT_NEEDS_CLAIM`); the post leaves the target asleep in an unwinding
+wait (`DIRECT_NO_ROUSE`); the post lands before the target enters a wait, the
+entry does not read the word, and nothing wakes it (`DIRECT_NO_OBSERVE`, the I-9
+shape); a fatal note leaves its target in a hold wait (`FATAL_UNWINDS_ONLY`); the
+target unmasks, enters a wait with its word empty, and the post skips the rouse on
+the mask it still reads (`DIRECT_STALE_MASK`).
+
+The post rouses a masked target, because a rouse gated on the mask is the store-buffer
+litmus test: the owner's plain store of `note_mask` and acquire read of the word, and
+the poster's OR and read of the mask, can each see the other's old value. The model
+cannot produce that order, since `Mask` and its tail's read are one step, so the
+ghost `wasMasked` stands for the stale read. It is `FALSE` in every other cfg and
+moves no count; in its own cfg it stays set, a stronger staleness than a store buffer
+holds, so that cfg's space (3174542 states) is by far the largest. A disposition turning fatal after the post is not modelled either:
+`DIRECT_FATAL` is a constant, and `proc_note_direct_rouse` is held by
+`rendez.direct_note_turns_fatal_when_the_handler_goes`.
+
 | Spec action | Code site (as-built) | Property pinned |
 |---|---|---|
-| `Post` | `notes_post` arming the caught bit, then the poster's `proc_caught_note_wake` under `g_proc_table_lock` (every caught-note poster; a release and an exit run it too) | -- |
+| `Post` | `notes_post` arming the caught bit, then the poster's `proc_caught_note_wake`, whose walk holds the Proc's `threads_lock` (every caught-note poster; a release and an exit run it too) | -- |
 | `Walk1` (re-wake every holder in an unwinding wait; pick a candidate, never `wskip`) | `kernel/proc.c::proc_caught_note_walk` (`proc_caught_note_wake` is the walk with no skip): the holder pass under each thread's `wait_lock` (`note_claim` / `note_target` holding a queued, claimed family, `caught_wait == CAUGHT_WAIT_UNWINDS` -> `wakeup`), then `caught_pick`, which reads `caught_candidate` (not `THREAD_EXITING`, the family unmasked, no handler, `caught_wait != CAUGHT_WAIT_HOLDS`) without the lock | `NoStrand` (`NO_REKICK` drops the holder pass) |
 | `Walk2` (re-check, designate) | `caught_designate`: the pick's `wait_lock` taken, `caught_candidate` again (`Fresh`: the wait's kind and the exit read exactly there, the mask and the handler flag exactly only for a blocked thread), then the CAS of the family's claim bit (caught set, claim clear) and `note_target`; a stale pick is re-picked with the same skip, and after `CAUGHT_REPICKS` the walk wakes every unwinding sleeper (`caught_wake_unwinders`) | `OneClaimant` (`DOUBLE_DESIGNATE` drops the open check); `NoStrand` (`UNLOCKED_DESIGNATE` drops the re-check) |
 | `EnterUWait` / `EnterHWait` / `Handoff` | `kernel/sched.c::sleep_caught_wait_enter`, called by `sleep_common` / `tsleep_common` under `wait_lock` on entry: `caught_wait` published (`thread_caught_wait_kind`; a thread in a handler waits as `HOLDS`), the outer kind restored on every exit (the stop park nests a wait in a wait); a designation the wait cannot honour, every family for a hold wait and a masked one for an unwinding wait (`uentry`), dropped by `notes_handoff_target`, which walks if the note is queued, before the thread blocks | `NoStrand` (`NO_HANDOFF`; `STALE_KEEPS` keeps the `uentry` designation) |
@@ -2645,13 +3219,24 @@ were re-pinned after the revision above (from 140075 clean).
 | `Unwound` / `FlushDone` / `ContWait` | the 9P client's caught-note unwind: `Tflush`, then the flush wait, killable only (ARCH 8.8.3 *A 9P wait honours flush(5)*); the claim kept to the tail | -- (the flush's end is a fairness assumption) |
 | `Irq` | `arch/arm64/vectors.S` `0x480` -> `.Lel0_return` (#964) | `NoStrand` (`IRQ_NO_NOTES`) |
 | `Deliver` / `Release` | `kernel/notes.c::notes_deliver_at_el0_return`: the delivery loop, then `notes_release_claims` (the claim and the designation; a walk skipping the releaser while the note is queued) | `NoStrand` (`RELEASE_NO_WAKE`) |
-| `Exit` | `kernel/proc.c::thread_exit_self` -> `notes_exit_drop_locked`: the claim and the designation dropped and the walk run under the `g_proc_table_lock` hold that commits `THREAD_EXITING` | `NoStrand` (`EXIT_KEEPS`) |
+| `Exit` | `kernel/proc.c::thread_exit_self` -> `notes_exit_drop_locked`: the claim and the designation dropped and the walk run under the `threads_lock` hold that commits `THREAD_EXITING` | `NoStrand` (`EXIT_KEEPS`) |
+| `PostDirect` | `kernel/proc.c::proc_note_thread`, under `p->threads_lock` alone (ARCH 7.3.1 has no `threads_lock` <-> `q->lock` edge): the tid found, an atomic OR of `Thread.note_direct`, then under the target's `wait_lock` the rouse, masked or not: `caught_rouse_locked` for a caught note, any rendez but `debug_rendez` plus a kick for a fatal one | `NoStolenDirect` (`DIRECT_TO_QUEUE`); `NoDirectStrand` (`DIRECT_NO_ROUSE`, `FATAL_UNWINDS_ONLY`, `DIRECT_STALE_MASK`) |
+| `DirectEnds` / `UnwindDirect` | `kernel/notes.c::thread_caught_note_claim`: an unmasked direct bit with a live handler returns true without touching `note_claim` or `note_target`; `thread_die_pending` for a fatal one, whose mask gate is the only one | `OneClaimant` (`DIRECT_CLAIMS`); `NoDirectStrand` (`DIRECT_NEEDS_CLAIM`) |
+| `HoldEnds` / `ResumeHold` | `thread_die_pending` in `sleep_common` and `tsleep_common`, register-then-observe and post-`sched()`: it ends every wait but the debug stop | `NoDirectStrand` (`FATAL_UNWINDS_ONLY`) |
+| The reads in `EnterUWait` / `EnterHWait` / `Handoff` | the same predicates, read under `wait_lock` on entry, the lock the post's rouse takes | `NoDirectStrand` (`DIRECT_NO_OBSERVE`) |
+| `TakesDirect` / `Deliver` | `kernel/notes.c::notes_tail_candidate_locked` (a queued kill, then the lowest unmasked direct bit, then the queue's FIFO) and `notes_tail_consume_locked` (a `fetch_and`, last, that delivers nothing if a discard took the bit) | `NoStolenDirect` |
+| `DeliverFatal` | the tail's `exits_note`, the group's one death | `NoDirectStrand` |
 
 Abstracted, said so the green reads no larger: one note family; a delivered
 note's handler is one bit (`inh`) that `rt_sigreturn` clears; discarded and
 uncaught notes (the terminate latch's wake is `death_wake.tla`'s and §8.8.2's);
 the preference order; the kick (the tick is the fairness that matters, a kick
-only makes it prompt); a call enters at most `MAX_WAITS` waits. The kernel
+only makes it prompt); a call enters at most `MAX_WAITS` waits. For a direct note,
+also: one post, so no coalescing; `SIG_IGN` at the post and in
+`notes_discard_name`'s walk; the self-managing fallback to the queue and
+`notes_mark_self_managing`'s move; a native Proc's direct note, which rides its
+waits out as a queued caught note does (`proc_caught_note_eintr_ready`), and is
+left out of the model. The kernel
 tests in `test_rendez.c` (`rendez.caught_note_prefers_awake`, `_poster_first`,
 `_handoff` (sleep and tsleep), `_exit_drop`, `_holder_rewake`,
 `_native_kicks_only`, `_repick_fallback` (the model's `Walk2` re-picks
@@ -2660,13 +3245,17 @@ sleeper instead, which this test holds with forced stale picks), and the
 rewritten `_one_unwind` and `_release_wakes_peer`), viv-pheno-probe L331-L333
 (a running main takes `SIGCHLD` with a polling peer undisturbed) and jc-probe's
 spinint and spinnote rungs (a native spinner ended by Ctrl-C, and one whose
-handler runs) hold the code to it.
+handler runs) hold the code to it. `test_rendez.c`'s `rendez.direct_note_*`, `test_notes.c`'s
+`notes.direct_*`, viv-pheno-probe L339-L343 and pouch-hello-threads' `kill-*` and
+`raise-masked` legs hold the direct half.
 
-Pre-commit gate: `specs/check-caught-target.sh` (the clean cfg at its pinned
-count, the 8 buggy cfgs violating their named properties), on any change to
+Pre-commit gate: `specs/check-caught-target.sh` (the 3 clean cfgs at their pinned
+counts, the 15 buggy cfgs violating their named properties), on any change to
 `proc_caught_note_walk`, `thread_caught_note_claim`, `notes_release_claims`,
 `sleep_caught_wait_enter`, `notes_handoff_target`, `notes_exit_drop_locked`,
-or where a claim or a designation is set or cleared.
+`proc_note_thread`, `notes_tail_candidate_locked`, `notes_tail_consume_locked`,
+`thread_die_pending`, or where a claim, a designation or a direct bit is set or
+cleared.
 
 ## tapestry_present.tla — T-1 (the surface present/weave lifecycle; spec-first re-enabled, model-first)
 
@@ -2963,14 +3552,15 @@ the kernel invariants):
   `Free` fires kernel-side when the client's `mapped` ref also drops,
   #847).
 - **`ServerDeath` (serverRef drops AT ONCE; armed dies; the client
-  mapping survives)** ↔ the tapestryd Proc's reap: the RW-7 quiesce
-  resets its virtio devices, `weft_share_release_owner` GCs the
+  mapping survives)** ↔ the tapestryd Proc's death (its last thread
+  out, `proc_exit_last_out`): the RW-7 quiesce in the handle close
+  resets its virtio devices, then `weft_share_release_owner` GCs the
   unclaimed registry entries (`armed` := FALSE), the #847 client
   mapping keeps the pages backed (`RefImpliesBacked` across the crash —
   the R2-F2 non-vacuity check), and **the R2-F3 reaper**
   (`kernel/weft.c::weft_reap_sweep` + the kproc kthread) force-reclaims
   the orphaned client mapping after `WEFT_REAP_GRACE_NS`: the
-  cross-Proc unmap under `g_proc_table_lock` + the target's `vma_lock`
+  cross-Proc unmap under the target space's lock (pinned under `g_proc_table_lock`, locked after it)
   re-checks the G-2-audit-F1 identity guard, the budget uncharges, and
   the registration pin drops so the pixel chunk frees at reclaim.
   Regressions `weft.reap_{orphan_reclaimed,live_session_untouched,
@@ -3345,6 +3935,110 @@ longer says the counter is blind; `capacity_buggy_extend_alias.cfg` must
 violate `NoAlias` with `ChargeConserved`, `NoOrphan` and `ZeroRead` ahead of
 it and holding.
 
+## `payer.tla` -- the payer record: pages that outlive the mapping that faulted them (vote 119, 2026-11-14)
+
+**Model-first, written before the code it constrains**, under two
+re-enablements at once: this is a share across fork (I-44, the LINEAGE surface,
+`cow.tla`'s) and a page-accounting law (I-32, `capacity.tla`'s). `capacity.tla`
+cannot carry it, because a record-paid Burrow breaks both of that model's
+premises on purpose: several address spaces map it, its pages stay resident
+when a mapping goes, and its free CAN refund (the record names who pays). The
+same record has carried a private image's pages since vote 118, which no model
+covered; this one covers both classes.
+
+The binding below names the code as built (the record's rename off its
+`file_` prefix a718ffba8; the shared arm 4683127c2), each row confirmed
+against that tree. The vault note is spec-payer.
+
+- **`Fork(p, c)`** -> `kernel/addrspace.c::clone_one_vma`, the
+  `BURROW_TYPE_ANON_SHARED` arm (and the FILE arm, for a private image): the
+  child's VMA names the parent's Burrow (`vma_alloc` takes the mapping ref)
+  with `flags = src->flags & VMA_FLAG_MAX_MASK` -- no `VMA_FLAG_COW`, no
+  `VMA_FLAG_PAYER`. Nothing is charged. `vma_is_cow` is false for it, so the
+  parent's leaves stay writable.
+- **`Charge(sp, s)`** -> `arch/arm64/fault.c`, the shared arm's miss (and
+  `file_install_locked` / `file_cluster_install_slot` for an image):
+  `burrow_mint_charge(v, p->as, exempt, 1)` under `g_payer_lock` --
+  `mint_payer_locked` picks the payer, a lapsed record makes the faulter the
+  payer at `owed = payer_charge_pages`, `paid_link_locked` links it -- then
+  `payer_adopt_if_due` (`vma_payer_adopt_in`: each unflagged mapping's leaves
+  uninstalled and refunded, the flag set) before anything can bail. The
+  model's `Charge` adopts atomically with every charge; the image cluster
+  charges its read-ahead slot by slot after the faulting slot, so it adopts
+  again after the read-ahead (audit round 35 F2: a read-ahead charge can make
+  the hand-over, and the model, adopting at every charge, could not show the
+  missing second adopt). The nodes (the shared arm's, vote 121; a private
+  image's, vote 124) are charged the same way, inside the install (next row),
+  so the shared arm adopts again after the install and the image's single
+  fill adopts once, after it (audit round 38 F3: the adoption it also made
+  between the two charges was redundant); the cluster's faulting slot is
+  followed by its first adopt, and its read-ahead slots lack no node.
+- **`Install(sp)`** -> `burrow_record_install(v, p->as, slot, newpg, ..)` in
+  the shared arm and in both image fills (`pagemap_install_paid` with the
+  record as the node payer; a cached image, which has no record, passes
+  `pagemap_install(.., NULL, ..)`): rc 0 the page is the
+  Burrow's; rc 1 a peer won (in ANOTHER address space, possibly), so the loser
+  frees its page and `burrow_mint_refund(v, 1)` refunds whoever pays NOW (the
+  image fills' loser arms: `demand_page.file_private_single_fill_loser_refunds`,
+  `..._cluster_loser_refunds`, audit round 38 F2). Then
+  the leaf, at step 5: charged (`addrspace_charge_pages`) iff
+  `!(vma->flags & VMA_FLAG_PAYER)`. A node the slot's path lacks is one more
+  `Charge` -- `record_node_charge`, all the path's nodes or none, through
+  `mint_payer_locked` like a page, so it can make the hand-over -- and a node
+  a racer made unnecessary is a loser's refund (`record_node_uncharge`); a
+  linked node is resident until the free and no space maps it, which is the
+  model's slot minted and then unmapped, so the record laws cover nodes with
+  no second unit kind.
+- **`Hit(sp, s)`** -> the shared arm's resident hit: `payer_adopt_if_due`, then
+  the leaf on the same rule.
+- **`Uninstall(sp, s)`** -> `kernel/vma.c::vma_uninstall_range_in`, the
+  per-leaf refund for an unflagged mapping of a record-paid Burrow (reached
+  from the phenotype's `MADV_DONTNEED` over a shared range, the protect paths,
+  the adopt itself).
+- **`Unmap(sp, s)`** -> `vma_detach_range_in`: the uninstall (above), then NO
+  release -- `lazy_release_admits` admits `ANON_LAZY` alone -- then the
+  geometry. The whole mapping's drop is `vma_free_settled_deferred`; the last
+  one anywhere reaches `burrow_free_internal`.
+- **`FreeOrKeep`** -> `burrow_free_internal`'s `ANON_SHARED` arm (and FILE's,
+  for a private image): `burrow_payer_release` refunds `payer_charge_pages` to
+  the payer if the record has one and unlinks it, then `pagemap_destroy`.
+- **`Die(sp)`** -> `kernel/addrspace.c::addrspace_destroy`: `vma_drain_in`,
+  then `burrow_payers_lapse(as)` (every record on `as->paid_burrows` unlinked,
+  its count kept), then `addrspace_lifetime_put`.
+- **`RecordIsResidency` / `ChargeExact`** -> the kernel tests
+  `shared_anon.*` (the creator charged per mint by any sharer; a child's leaf
+  charged and its own pages free; the loser's refund; the hand-over at the
+  creator's death charging the residency; the adopt) and the vote 118
+  `demand_page.file_private_*` set for the image class.
+- **`NoFreedLeaf`** -> `shared_anon.unmap_keeps_the_page` (the payer unmaps
+  every mapping it has, and the child's leaf still names the page, its
+  contents intact) and `shared_anon.dontneed_keeps_contents` (a DONTNEED
+  uninstalls and releases nothing).
+- **`PayerIsLive` / `DeadUntouched`** -> the lapse in `addrspace_destroy`,
+  witnessed by the host fixture `tools/host-tests/addrspace-lifetime.c` (the
+  lapse after the drain, before the last lifetime drop) and
+  `shared_anon.creator_death_hands_over`.
+- **`LapseOnlyAtDeath`** -> there is no settle on an unmap for a record-paid
+  Burrow: `settle_as` in `vma_detach_range_in` is non-NULL only for eager
+  `BURROW_TYPE_ANON` (#131's rule is that type's alone).
+
+What the model cannot see, said so the green reads no larger: one Burrow; no
+cap, exemption or pool -- they bound how much is charged, never to whom (the
+shared arm's nodes ARE charged to whom the record says, vote 121, and so are
+a private image's, vote 124, as the `Install` row maps them); the
+descriptor's lifetime (the host fixture's); and no geometry below "which slots
+a space maps", so a split's carriage of the payer flag, the protect paths and
+the fixed overlay are the kernel tests'. A space's own steps are atomic in the
+model because its `as->lock` serializes them; only the mint is split, at the
+two locks it takes in turn.
+
+Gate: `specs/check-payer.sh`. `payer.cfg` clean (three spaces, two slots),
+15603 distinct and 89443 generated states, pinned at the first TLC run
+(2026-11-14); the seven buggy cfgs each violate their named
+invariant -- three of them with a law that must HOLD listed ahead
+(`loser_keeps_charge`: ChargeExact; `unmap_releases`: RecordIsResidency and
+ChargeExact; `unmap_lapses`: ChargeExact).
+
 ---
 
 ## Spec-first re-enablement record (moved verbatim from CLAUDE.md, 2026-08-05)
@@ -3436,3 +4130,112 @@ those six is not a bug but a CONTROL -- `syscall_irqs_kthread` -- whose
 violation is the pass, and the gate's header says why at length, because
 reading that row as a defect and "fixing" it would delete the only evidence
 that the clean rows mean anything.
+
+## tapestry_storage.tla — cooperative hidden pixels (October 4)
+
+Scope approved in cfa478824, TAPESTRY-STORAGE.md. Companion to the existing
+present/slot model; it preserves that model's DMA, composition and retirement
+obligations. Model first: no production implementation in this checkpoint.
+
+Two never-reused generations and three visibility epochs explore 287 states,
+depth 20. Client, server, backend and scanout holders are distinct. All seven
+mutants fail their named safety invariant: stale offers (OfferFresh), old fids
+(FidFresh), resume after destroy (NoResurrection), release under a mapping
+(ClientBacked), release under backend work (DeviceBacked), suspension while
+bound (SuspendedUnbound), and publishing before full paint (FirstFrameComplete).
+`specs/check-tapestry-storage.py` verifies exact verdicts and the clean fingerprint.
+No fairness or eventual-resume claim: unavailable memory/device can refuse reveal.
+
+The client drain is structural in this companion, discharged by tapestry_present's
+existing RecycleGate and completion proof. Allocation refusal is stuttering;
+Abort models partial resume setup. Visibility actions invalidate older offers.
+The finite counters stop; they never wrap. Geometry, 9P encoding, SAK control
+progress and exact native mapping accounting remain implementation/runtime tests.
+
+## loom_service.tla — private service lifecycle (AS-0, October 4)
+
+Approved ASYNC-SERVICE-LIFECYCLE.md, scripture4722f34e8. Model-before-runtime:
+no action is claimed to bind to a live private handler yet. AS-1/2 must add the
+actual source binding for Admit, completion commit, Abort, Finish, Retire and
+reuse. Existing legacy Loom specs remain binding for their paths.
+
+One slot/two incarnations, a one-entry CQ and independently retained peer refs:
+5,828 states, depth28, seven named safety/temporal counterexamples. Run
+`specs/check-loom-service.py`. No peer fairness; local execution/CQ draining are
+weakly fair. Terminal result commit is distinct from later CQ delivery. See
+vault/specs/spec-loom-service.md for blind spots; byte encoding is checked by
+`tools/check-loom-service-abi.py`, not this model.
+
+## loom_service_buffers.tla — explicit payload leases (October 4)
+
+Scripture30695b43e, ABI3eb14ae73. Claim reserves a member; Reply commits bytes
+and a pending MORE; Deliver publishes CQE+receipt; Ack releases only CQ capacity;
+Return releases the exact payload; Stop/Finalize/Retire terminate scope work
+without consumer/peer progress. Reuse represents fully released pool replacement.
+These actions are design obligations, not claims of current handler coverage.
+AS-2 must add actual-source bindings as each runtime transition is introduced.
+
+Two clean configurations:464 and6416 states; eleven named mutant failures.
+Run specs/check-loom-service-buffers.py. No fairness on reply, delivery, CQ ack,
+payload return or peer close. Only local cleanup is weakly fair. One stream,
+no physical alias/weak-memory proof; see spec-loom-service-buffers for bounds.
+
+The pool core now binds Claim to loom_pool_claim, Reply's metadata commit to
+loom_pool_commit, Deliver's metadata transition to loom_pool_deliver, Return
+to loom_pool_return and Stop's member release to loom_pool_release_busy in
+kernel/loom_service_pool.c. Actual payload copy, paired shared-CQ publication,
+cancellation locking and scope Finalize/Retire remain owner integration gates.
+No new core helper reads CQ head.
+
+## loom_service_index.tla -- indexed CONNECT lifetime (October 9)
+
+The companion to loom_service.tla refines its atomic Connect/Retire transitions
+into prepared storage, index installation, native publication, accept wake,
+entry pins, local abort, terminal delivery and unlink/final release. Two
+incarnations, up to two pins and one owner yield89 reachable clean states; six
+named counterexamples detect missing installer root, exposed installing state,
+publication after abort, collection under a live entry, collection before a
+terminal is delivered and stale incarnation lookup. The existing lifecycle
+model separately checks5828 states and peer-independent retirement liveness.
+
+Prepare binds to loom_private_connect_prepare; Install/Publish/WakeDone to
+loom_engine_adopt and loom_private_connect_publish across Ll/unlocked accept
+wake; Get/Put to loom_engine_get/put; Abort to loom_engine_abort; LocalAbort to
+loom_private_connect_step after actual cursor abort; Deliver to
+loom_private_post_terminal (or detached discard); Collect/Free to
+loom_engine_collect + loom_private_connect_release; Reap to
+loom_private_connect_reap. Metadata and request pins are separately checked by
+actual-C fixtures. Run tools/check-loom-service-index.py --logs <fresh-dir>.
+No claim of C weak-memory correctness, allocator behavior, wire/parser safety,
+whole-ring close queue progress or multi-scope fairness from this finite model.
+Those require separate source review, native witnesses and runtime gates.
+
+## handle_slots.tla -- descriptor numbers under a call that can fail after it knows its number (2026-10-14, vote 10)
+
+| Spec | Code | Notes |
+|---|---|---|
+| `CTake` (correct arm) | `kernel/handle.c::handle_reserve` | the lowest free number becomes RESERVED |
+| `CInstall` | `handle_install_reserved`, `handle_dup_into_reserved` | fills only this call's reservation |
+| `CUnreserve` | `handle_unreserve` | a failed call returns its number |
+| `PClose` | `handle_close` | a reserved number is not live: EBADF |
+| `PAlloc` | `handle_install_locked`'s scan, `handle_reserve` | both want magic 0 |
+| `PDup3` | `handle_dup_to` | a reserved target answers `HANDLE_DUP_TO_BUSY` (the phenotype's EBUSY) |
+| `CTake` + `CFailByNumber` (BUGGY_CLOSE_BY_NUMBER) | the twelve pre-sweep sites | `handle_slots_buggy_close_by_number.cfg` (NoForeignClose) and `handle_slots_buggy_published.cfg` (FailedPublishesNothing) |
+| `PDup3` without the refusal (BUGGY_DUP3_TAKES_RESERVED) | -- | `handle_slots_buggy_dup3.cfg` (InstallFillsOwnReservation) |
+
+The model has one failing call and one peer thread; the sites, the finish
+policy and the vivarium shells are in the sub-kernel-handle /
+sub-kernel-syscall-dispatch / sub-kernel-vivarium dossiers.
+
+What the clean cfg does NOT show. It holds NoForeignClose and
+FailedPublishesNothing by construction: with the buggy arm off, no action
+writes a number the call does not own, so those two invariants are guards
+against the buggy arms, not evidence about the clean one (InstallFillsOwnReservation
+and the dup3 refusal are the clean cfg's real content). The peer never
+reserves, so two reserving calls racing for one number are argued (each
+reservation is taken under the table lock) rather than modelled. The vivarium
+socket table's rows and the lock order between its lock and the handle table's
+are outside the model entirely: the order is held by the leaf guard
+(`spin_leaf_refuse` in every handle-table acquire, `socktab_lock` marking the
+socket table's holds), which extincts on the first inverted acquire.
+

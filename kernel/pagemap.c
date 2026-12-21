@@ -6,6 +6,7 @@
 
 #include <thylacine/addrspace.h>
 #include <thylacine/extinction.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 
 #include "../mm/phys.h"
@@ -25,8 +26,9 @@ static inline struct page *node_page(void *kva) {
     return pa_to_page(kva_to_pa(kva));
 }
 
-static struct page *node_alloc(bool exempt) {
-    struct page *pg = alloc_user_pages(0, KP_ZERO, exempt);
+static struct page *node_alloc(struct MemoryAccount *sponsor, bool exempt) {
+    if (!sponsor) sponsor = account_current();
+    struct page *pg = alloc_user_pages_for(sponsor, 0, KP_ZERO, exempt);
     if (pg) pg->refcount = 0;
     return pg;
 }
@@ -52,6 +54,7 @@ int pagemap_init(struct pagemap *pm, size_t count) {
     if (!pm)        return -1;
     if (count == 0) return -1;
     pm->count = 0; pm->depth = 0; pm->nodes = 0; pm->resident = 0; pm->root = NULL;
+    pm->node_sponsor = NULL;
 
     if (count <= PAGEMAP_INLINE_MAX) {
         void *leaf = kmalloc(count * sizeof(struct page *), KP_ZERO);
@@ -118,9 +121,24 @@ static void **path_build(struct pagemap *pm, size_t idx, struct page **pool, u32
     return node;
 }
 
+static bool as_node_charge(void *ctx, u32 n, bool exempt) {
+    return addrspace_charge_pages((struct AddrSpace *)ctx, n, exempt);
+}
+
+static void as_node_uncharge(void *ctx, u32 n) {
+    addrspace_uncharge_pages((struct AddrSpace *)ctx, n);
+}
+
 int pagemap_install(struct pagemap *pm, spin_lock_t *lock, size_t idx,
                     struct page *pg, struct AddrSpace *as, bool exempt,
                     struct page **out_winner) {
+    struct pagemap_payer ap = { as_node_charge, as_node_uncharge, as };
+    return pagemap_install_paid(pm, lock, idx, pg, as ? &ap : NULL, exempt, out_winner);
+}
+
+int pagemap_install_paid(struct pagemap *pm, spin_lock_t *lock, size_t idx,
+                         struct page *pg, const struct pagemap_payer *payer,
+                         bool exempt, struct page **out_winner) {
     if (out_winner) *out_winner = NULL;
     if (!pm || !lock || !pg)  return -1;
 
@@ -168,32 +186,37 @@ int pagemap_install(struct pagemap *pm, spin_lock_t *lock, size_t idx,
             u32 left = 0;
             for (u32 i = 0; i < pool_n; i++)
                 if (pool[i]) { free_pages(pool[i], 0); pool[i] = NULL; left++; }
-            if (left && as) addrspace_uncharge_pages(as, left);
+            if (left && payer) payer->uncharge(payer->ctx, left);
             return rc;
         }
         spin_unlock(lock);
 
         // Allocate the shortfall, charged FIRST so a cap hit allocates nothing.
         u32 need = missing - pool_n;
-        if (as && !addrspace_charge_pages(as, need, exempt)) goto fail;
+        if (payer && !payer->charge(payer->ctx, need, exempt)) goto fail;
         u32 got = 0;
         while (got < need) {
-            struct page *np = node_alloc(exempt);
+            struct page *np = node_alloc(pm->node_sponsor, exempt);
             if (!np) break;
             pool[pool_n++] = np;
             got++;
         }
         if (got < need) {
-            if (as) addrspace_uncharge_pages(as, need - got);   // the part never allocated
+            if (payer) payer->uncharge(payer->ctx, need - got);   // the part never allocated
             goto fail;
         }
+#ifdef KERNEL_TESTS
+        // The window a rival installer can build the path in: the shortfall
+        // charged and allocated, the lock dropped.
+        if (g_pagemap_install_probe_for_test) g_pagemap_install_probe_for_test(pm, idx);
+#endif
     }
 
 fail:;
     u32 left = 0;
     for (u32 i = 0; i < pool_n; i++)
         if (pool[i]) { free_pages(pool[i], 0); pool[i] = NULL; left++; }
-    if (left && as) addrspace_uncharge_pages(as, left);
+    if (left && payer) payer->uncharge(payer->ctx, left);
     return -1;
 }
 
@@ -262,9 +285,13 @@ void pagemap_take(struct pagemap *pm, spin_lock_t *lock, size_t idx,
 
 static u64 g_pagemap_walk_steps;
 
+#ifdef KERNEL_TESTS
+void (*g_pagemap_install_probe_for_test)(struct pagemap *pm, size_t idx);
+
 u64 pagemap_walk_steps(void) {
     return __atomic_load_n(&g_pagemap_walk_steps, __ATOMIC_RELAXED);
 }
+#endif // KERNEL_TESTS
 
 // The first slot under entry `e` of the level-`level` node on the path to
 // `idx`: idx's prefix above that level, then `e`, then zeros.
@@ -406,7 +433,7 @@ bool pagemap_swap(struct pagemap *pm, spin_lock_t *lock, size_t idx,
 u32 pagemap_pool_alloc(struct page **pool, u32 n, bool exempt) {
     u32 got = 0;
     for (; got < n; got++) {
-        pool[got] = node_alloc(exempt);
+        pool[got] = node_alloc(NULL, exempt);
         if (!pool[got]) break;
     }
     return got;
@@ -524,7 +551,7 @@ int pagemap_grow(struct pagemap *pm, spin_lock_t *lock, size_t count,
     if (need) {
         if (as && !addrspace_charge_pages(as, need, exempt)) return -1;
         for (u32 i = 0; i < need; i++) {
-            pool[i] = node_alloc(exempt);
+            pool[i] = node_alloc(pm->node_sponsor, exempt);
             if (pool[i]) continue;
             for (u32 k = 0; k < i; k++) free_pages(pool[k], 0);
             if (as) addrspace_uncharge_pages(as, need);

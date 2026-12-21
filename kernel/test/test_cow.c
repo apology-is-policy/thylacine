@@ -49,6 +49,7 @@
 #include <thylacine/image.h>                // B-1a' audit F20: nothing idle for the reclaim
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/thread.h>             // the step counter keys on this thread
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
 
@@ -79,21 +80,6 @@
 //     fork is refused whole. Also pins that a REFUSED clone leaves the parent
 //     completely untouched -- no half-flagged VMAs, no gratuitously dropped PTEs
 //     -- which is why the flag/write-protect pass runs only on success.
-
-void test_cow_set_sole_never_inherits(void);
-void test_cow_get_put_reports_last_holder(void);
-void test_cow_break_decide_is_sole(void);
-void test_burrow_lazy_free_is_conditional_on_share(void);
-void test_cow_burrow_clone_shares_resident_pages(void);
-void test_cow_addrspace_clone_shares_and_writeprotects(void);
-void test_cow_addrspace_clone_refuses_and_leaves_parent_intact(void);
-void test_cow_clone_shares_readonly_eager_anon(void);
-void test_cow_break_read_then_write_copies(void);
-void test_cow_break_sole_holder_takes_in_place(void);
-void test_cow_break_copy_pins_the_original_until_replaced(void);
-void test_cow_read_queued_behind_break_is_handled(void);
-void test_cow_break_copy_releases_the_share_on_a_failed_replace(void);
-void test_cow_break_copy_last_share_frees_after_the_replace(void);
 
 // One page's worth of Burrow -- enough for every property here, and it keeps
 // the filepages[] allocation identical between the two differential runs.
@@ -246,11 +232,9 @@ void test_burrow_lazy_free_is_conditional_on_share(void) {
     TEST_ASSERT(pa != NULL, "run A: populate");
     TEST_EXPECT_EQ((u64)cow_page_share_for_test(pa), 1ull,
                    "populate establishes the page as solely held");
-    magazines_drain_all();
-    u64 before_a = phys_free_pages();
+    u64 before_a = test_free_pages_settled();
     burrow_unref(va);
-    magazines_drain_all();
-    u64 delta_a = phys_free_pages() - before_a;
+    u64 delta_a = test_free_pages_settled() - before_a;
 
     // Run B -- co-held, as a fork's second Burrow would hold it. Identical
     // teardown, so the filepages[] kfree contributes identically and cancels.
@@ -259,11 +243,9 @@ void test_burrow_lazy_free_is_conditional_on_share(void) {
     TEST_ASSERT(pb != NULL, "run B: populate");
     cow_page_get(pb);                       // the simulated co-holder
     TEST_EXPECT_EQ((u64)cow_page_share_for_test(pb), 2ull, "run B is co-held");
-    magazines_drain_all();
-    u64 before_b = phys_free_pages();
+    u64 before_b = test_free_pages_settled();
     burrow_unref(vb);
-    magazines_drain_all();
-    u64 delta_b = phys_free_pages() - before_b;
+    u64 delta_b = test_free_pages_settled() - before_b;
 
     // THE claim: the co-held teardown returns exactly one page FEWER. Stated as
     // the difference so nothing depends on what else the teardown frees.
@@ -445,7 +427,121 @@ void test_cow_clone_shares_readonly_eager_anon(void) {
     drop_proc_for_cow(parent);
 }
 
+// The fork builds the child in the parent's order, each mapping after the last
+// (vma_insert_after_in), so a clone walks no insert list: linear in the
+// parent's mappings. The control is an ordinary insert into the child, whose
+// walk visits every mapping below it -- the counter counts.
+#define CLONE_ORDER_N 64u
+
+void test_cow_clone_builds_in_order(void) {
+    struct Proc *parent = proc_alloc();
+    TEST_ASSERT(parent != NULL, "proc_alloc");
+    // Lazy pieces (the COW arm) and guards (the guard arm), alternating.
+    u32 mapped = 0;
+    for (u32 i = 0; i < CLONE_ORDER_N; i++) {
+        const u64 va = COW_TEST_VA + (u64)i * 2u * COW_ONE_PAGE;
+        int rc = -1;
+        if (i & 1u) {
+            struct Vma *g = vma_alloc_guard(va, va + COW_ONE_PAGE);
+            if (g) {
+                spin_lock(&parent->as->lock);
+                rc = vma_insert_in(parent->as, true, g);
+                spin_unlock(&parent->as->lock);
+                if (rc != 0) vma_free(g);
+            }
+        } else {
+            struct Burrow *b = burrow_create_anon_lazy(COW_ONE_PAGE);
+            if (b) {
+                rc = burrow_map(parent, b, va, COW_ONE_PAGE, VMA_PROT_RW);
+                burrow_unref(b);
+            }
+        }
+        if (rc != 0) break;
+        mapped++;
+    }
+
+    g_vma_insert_steps_owner_for_test = current_thread();
+    const u64 steps0 = g_vma_insert_steps_for_test;
+    struct AddrSpace *child = addrspace_clone(parent->as, /*exempt=*/true);
+    const u64 clone_steps = g_vma_insert_steps_for_test - steps0;
+
+    bool same = child != NULL, linked = true;
+    u32 n = 0;
+    u64 ctrl_steps = 0;
+    int crc = -1;
+    if (child) {
+        struct Vma *pv = parent->as->vmas, *cv = child->vmas, *cprev = NULL;
+        for (; pv && cv; pv = pv->next, cv = cv->next, n++) {
+            if (pv->vaddr_start != cv->vaddr_start || pv->vaddr_end != cv->vaddr_end) same = false;
+            if (cv->prev != cprev) linked = false;
+            cprev = cv;
+        }
+        if (pv || cv) same = false;
+
+        const u64 va = COW_TEST_VA + (u64)CLONE_ORDER_N * 2u * COW_ONE_PAGE;
+        struct Vma *g = vma_alloc_guard(va, va + COW_ONE_PAGE);
+        if (g) {
+            const u64 s0 = g_vma_insert_steps_for_test;
+            spin_lock(&child->lock);
+            crc = vma_insert_in(child, true, g);
+            spin_unlock(&child->lock);
+            ctrl_steps = g_vma_insert_steps_for_test - s0;
+            if (crc != 0) vma_free(g);
+        }
+        addrspace_unref(child);
+    }
+    g_vma_insert_steps_owner_for_test = NULL;
+    drop_proc_for_cow(parent);
+
+    TEST_EXPECT_EQ(mapped, CLONE_ORDER_N, "the parent's mappings");
+    TEST_ASSERT(child != NULL, "the clone");
+    TEST_ASSERT(same, "the child's list is the parent's, in order");
+    TEST_ASSERT(linked, "and each back link names its predecessor");
+    TEST_ASSERT(n >= CLONE_ORDER_N, "every mapping compared");
+    TEST_EXPECT_EQ(clone_steps, 0ull, "the clone walked no insert list: each mapping went after the last");
+    TEST_EXPECT_EQ(crc, 0, "control: an insert above the child's mappings");
+    TEST_EXPECT_EQ(ctrl_steps, (u64)n, "control: its walk visits every mapping below it");
+}
+
+// Private ring omission is selective. Protect must preserve its kernel tag,
+// and ordinary I/O/storage VMAs retain their existing COW behavior.
+static const char *private_ring_clone_failure(void) {
+    struct AddrSpace *as = addrspace_alloc(proc_default_page_budget());
+    struct Burrow *ring = burrow_create_anon(2 * PAGE_SIZE, false);
+    struct Burrow *buffer = burrow_create_anon_lazy(PAGE_SIZE);
+    if (!as || !ring || !buffer) {
+        addrspace_unref(as); burrow_unref(ring); burrow_unref(buffer);
+        return "private COW fixtures";
+    }
+    spin_lock(&as->lock);
+    int r = burrow_map_in(as, true, ring, COW_TEST_VA, 2 * PAGE_SIZE, VMA_PROT_RW);
+    int b = burrow_map_in(as, true, buffer, COW_TEST_VA + 4 * PAGE_SIZE, PAGE_SIZE, VMA_PROT_RW);
+    struct Vma *rv = vma_lookup_in(as, COW_TEST_VA);
+    if (rv) rv->flags |= VMA_FLAG_PRIVATE_RING;
+    int protected = r == 0 ? burrow_protect_in(as, true, COW_TEST_VA, PAGE_SIZE,
+                                               VMA_PROT_READ, false) : -1;
+    rv = vma_lookup_in(as, COW_TEST_VA);
+    struct Vma *tail = vma_lookup_in(as, COW_TEST_VA + PAGE_SIZE);
+    bool tagged = rv && tail && rv != tail && (rv->flags & VMA_FLAG_PRIVATE_RING) &&
+                  (tail->flags & VMA_FLAG_PRIVATE_RING);
+    spin_unlock(&as->lock);
+    struct AddrSpace *child = addrspace_clone(as, true);
+    bool omitted = child && !vma_lookup_in(child, COW_TEST_VA) &&
+                   !vma_lookup_in(child, COW_TEST_VA + PAGE_SIZE);
+    struct Vma *bv = child ? vma_lookup_in(child, COW_TEST_VA + 4 * PAGE_SIZE) : NULL;
+    bool copied = bv && bv->burrow != buffer && (bv->flags & VMA_FLAG_COW);
+    bool refs = burrow_mapping_count(ring) == 2;
+    addrspace_unref(child); addrspace_unref(as); burrow_unref(ring); burrow_unref(buffer);
+    if (!(r == 0 && b == 0 && protected == 0 && tagged))
+        return "private ring protect/split keeps kernel-only tag on both pieces";
+    if (!(omitted && refs)) return "COW child omits private ring mapping and reference";
+    if (!copied) return "COW child still clones ordinary user buffer";
+    return NULL;
+}
+
 void test_cow_addrspace_clone_refuses_and_leaves_parent_intact(void) {
+    const char *private_failure = private_ring_clone_failure();
+    TEST_ASSERT(private_failure == NULL, private_failure);
     struct Proc *parent = proc_alloc();
     TEST_ASSERT(parent != NULL, "proc_alloc");
 
@@ -911,12 +1007,12 @@ static void f20_last_share_probe(struct Proc *p, struct page *original) {
     if (g_f20_probe_calls++ != 0) return;
     // The other holder's mapping goes: its share is put (2 -> 1). The Burrow's
     // free runs deferred, after the parent's own lock; the buddy sits below
-    // every lock held here, and the harness's secondaries are parked, so the
-    // magazine drain is the quiescent one it is documented as.
+    // every lock held here. The drain takes each set's own lock, so it is safe;
+    // what the count below still needs is that no peer refills a set between
+    // the drain and the sample.
     vma_drain_in(g_f20_parent->as);
     g_f20_share_after_drain = cow_page_share_for_test(original);
-    magazines_drain_all();
-    g_f20_free_at_probe = phys_free_pages();
+    g_f20_free_at_probe = test_free_pages_settled();
 }
 
 void test_cow_break_copy_last_share_frees_after_the_replace(void) {
@@ -962,8 +1058,7 @@ void test_cow_break_copy_last_share_frees_after_the_replace(void) {
                    "at the probe, the other holder gone, the copy's own share is the LAST -- "
                    "held through the drain (put early, the drain would have freed the "
                    "original under the child's live read-only leaf)");
-    magazines_drain_all();
-    TEST_EXPECT_EQ(phys_free_pages(), g_f20_free_at_probe + 1ull,
+    TEST_EXPECT_EQ(test_free_pages_settled(), g_f20_free_at_probe + 1ull,
                    "after the replace the last share's put returned the original to the "
                    "buddy, exactly once");
 

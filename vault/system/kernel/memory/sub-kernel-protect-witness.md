@@ -19,7 +19,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-09-23
-updated: 2026-10-19
+updated: 2026-11-04
 ---
 ## Purpose
 
@@ -34,6 +34,14 @@ access, because that is a `snare:segv` death and only a spawned Proc can die.
 Since B-1a' (2026-09-23) the dossier also owns `/capacity-probe`, the EL0 half
 of the capacity contract; its in-kernel half, `kernel/test/test_capacity.c`,
 is [[sub-kernel-pagemap]]'s.
+
+/capacity-probe's last legs, since MM-1b (2026-11-03), are SYS_ACCOUNT's query from EL0: the record's
+header checks and its copies, including a read-only page that gets through the header and
+is stopped on the way out, which is what the kernel suite cannot reach from a thread with
+no user memory. The account is shared with every other Proc while it runs, so a figure is
+asserted only where they cannot move it past the test ([[sub-kernel-accounts]]). Since MM-1c
+The tails leg's child also checks the environment and cwd its spawn named, and the parent prints what it reports. `account_control_legs` adds CHILD and SET_LIMITS from EL0, and spawns `capacity-probe
+account-child` under a new account, whose exit status names the fault.
 
 ## Contract
 

@@ -31,33 +31,16 @@
 #include <thylacine/burrow.h>       // #106/#122: burrow_backing_pages + share_into
 #include <thylacine/exec.h>         // #122: EXEC_USER_BURROW_BASE/TOP for the gap search
 #include <thylacine/extinction.h>
+#include <thylacine/notes.h>        // C3: NOTE_SIG_KILL for the claim leg
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/syscall.h>
+#include <thylacine/thread.h>       // C3: thread_alloc_user + proc_thread_admit
 #include <thylacine/types.h>
 #include <thylacine/vma.h>          // #122: vma_find_gap + VMA_PROT_RW
 
 #include "../include/thylacine/errno.h"
-
-// The _for_proc inners of the burrow SVC handlers (non-static cores in
-// kernel/syscall.c), driven directly -- the same pattern test_sys_burrow uses.
-extern s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw);
-extern s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
-
-// Test-only Proc list helpers (no production caller; defined in kernel/proc.c).
-extern void proc_test_link(struct Proc *p);
-extern void proc_test_unlink(struct Proc *p);
-
-void test_resource_exempt_only_system(void);
-void test_resource_page_charge_caps(void);
-void test_resource_thread_cap_ok(void);
-void test_resource_child_cap_ok(void);
-void test_resource_child_count_tracks_list(void);
-void test_resource_child_count_rfork_reap(void);
-void test_resource_page_cap_attach_enforced(void);
-void test_resource_vma_cap(void);
-void test_resource_attach_charges_buddy_rounded(void);
-void test_resource_detach_shared_in_keeps_page_count(void);
+#include "../../mm/phys.h"         // C6: the thread budget's hard max is the pool's
 
 #define A_REAL_USER 1000u
 
@@ -119,8 +102,12 @@ void test_resource_page_charge_caps(void) {
     // Uncharge everything, then an over-uncharge clamps at 0 (no underflow).
     proc_page_uncharge(p, CAP);
     TEST_EXPECT_EQ(p->as->page_count, 0u, "full uncharge -> 0");
+    u64 o0 = addrspace_overrefunds();
     proc_page_uncharge(p, 50u);
+    u64 over = addrspace_overrefunds() - o0;
+    addrspace_overrefunds_forgive_for_test(over < 1u ? over : 1u);
     TEST_EXPECT_EQ(p->as->page_count, 0u, "over-uncharge clamps at 0 (no underflow)");
+    TEST_EXPECT_EQ(over, 1u, "and the over-uncharge is counted");
 
     // Overflow guard: a charge whose sum would wrap u32 is refused even though
     // it is "under the cap" arithmetic-wise after wrap.
@@ -328,24 +315,101 @@ void test_resource_measured_compile_needs_raise(void) {
     res_drop(p); res_drop(sys);
 }
 
+// The cap reads the live count (ARCH 7.3.2, vote 7); the counts are set at the
+// boundary without that many real threads, and both are zeroed for proc_free.
 void test_resource_thread_cap_ok(void) {
     struct Proc *p = res_make(A_REAL_USER);   // non-exempt
 
-    p->thread_count = PROC_THREAD_MAX - 1;
+    // The budget a Proc is born with (ARCH 7.3.5): 4096, or fewer if the pool
+    // cannot hold that many threads.
+    const u32 max = proc_thread_budget_hard_max();
+    TEST_EXPECT_EQ(p->thread_budget,
+                   max < PROC_THREAD_BUDGET_DEFAULT ? max : PROC_THREAD_BUDGET_DEFAULT,
+                   "a Proc is seeded with min(4096, the hard max)");
+    TEST_EXPECT_EQ(max, capacity_pool_pages() / THREAD_POOL_PAGES,
+                   "the hard max is as many threads as the pool holds");
+    const int cap = (int)p->thread_budget;
+
+    p->thread_count = p->live_threads = cap - 1;
     TEST_ASSERT(proc_thread_cap_ok(p), "below the thread cap -> ok");
-    p->thread_count = PROC_THREAD_MAX;
+    p->thread_count = p->live_threads = cap;
     TEST_ASSERT(!proc_thread_cap_ok(p), "at the thread cap -> refused");
-    p->thread_count = PROC_THREAD_MAX + 5;
+    p->thread_count = p->live_threads = cap + 5;
     TEST_ASSERT(!proc_thread_cap_ok(p), "over the thread cap -> refused");
+    // Exited threads awaiting their reapers stay on the list but do not count.
+    p->thread_count = cap + 3;
+    p->live_threads = cap - 1;
+    TEST_ASSERT(proc_thread_cap_ok(p), "exited threads not yet freed are not charged");
+    // The cap is the Proc's own budget, read at each decision.
+    p->thread_budget = 7u;
+    p->thread_count = p->live_threads = 6;
+    TEST_ASSERT(proc_thread_cap_ok(p), "below a lowered budget -> ok");
+    p->thread_count = p->live_threads = 7;
+    TEST_ASSERT(!proc_thread_cap_ok(p), "at a lowered budget -> refused");
 
     struct Proc *sys = res_make((u32)PRINCIPAL_SYSTEM);
-    sys->thread_count = PROC_THREAD_MAX + 100;
+    sys->thread_count = sys->live_threads = (int)sys->thread_budget + 100;
     TEST_ASSERT(proc_thread_cap_ok(sys), "exempt is unbounded by the thread cap");
 
     TEST_ASSERT(!proc_thread_cap_ok(NULL), "NULL -> refused (fail-closed)");
 
-    p->thread_count = 0; sys->thread_count = 0;   // reset for proc_free's gate
+    p->thread_count = p->live_threads = 0;
+    sys->thread_count = sys->live_threads = 0;
     res_drop(p); res_drop(sys);
+}
+
+// The admit decides the cap and the claim in the hold that links (ARCH 7.3.1,
+// thread_reap.tla CapExact / NoAdmitAfterClaim). Each leg replays a race in
+// sequence: spawn A's lockless pre-check passes, a rival then changes the
+// answer, and A's admit must refuse -- the split shape linked A on the
+// pre-check's word. The rival's own admit is the positive control.
+static void res_admit_free(struct Thread *t, bool admitted) {
+    if (admitted) thread_free(t);
+    else          thread_free_unlinked(t);
+}
+
+void test_resource_thread_admit_exact(void) {
+    struct Proc *p = res_make(A_REAL_USER);   // non-exempt
+
+    // Cap: A and B both pre-check at cap-1; B is admitted, A is refused. The
+    // cap reads the live count, set at the boundary without that many threads.
+    const int cap = (int)p->thread_budget;
+    p->thread_count = p->live_threads = cap - 1;
+    struct Thread *a = thread_alloc_user(p, 0x1000u, 0x2000u, 0u, 0u);
+    struct Thread *b = thread_alloc_user(p, 0x1000u, 0x2000u, 0u, 0u);
+    TEST_ASSERT(a && b, "two unlinked threads built for p");
+    bool pre_a = proc_thread_cap_ok(p);
+    bool pre_b = proc_thread_cap_ok(p);
+    bool adm_b = proc_thread_admit(p, b);
+    bool adm_a = proc_thread_admit(p, a);
+    int  cap_count = p->thread_count, cap_live = p->live_threads;
+    res_admit_free(a, adm_a);
+    res_admit_free(b, adm_b);
+
+    // Claim: A pre-checks no claim, a kill claims, A's admit is refused.
+    p->thread_count = p->live_threads = 0;
+    struct Thread *c = thread_alloc_user(p, 0x1000u, 0x2000u, 0u, 0u);
+    TEST_ASSERT(c != NULL, "an unlinked thread built for p");
+    bool pre_c = __atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) == NULL;
+    irq_state_t s = proc_table_lock_acquire();
+    proc_group_terminate(p, NOTE_SIG_KILL, "killed");
+    proc_table_lock_release(s);
+    bool adm_c = proc_thread_admit(p, c);
+    int  claim_count = p->thread_count, claim_live = p->live_threads;
+    res_admit_free(c, adm_c);
+
+    TEST_ASSERT(pre_a && pre_b, "premise: both pre-checks passed at cap-1");
+    TEST_ASSERT(adm_b, "control: the first admit at cap-1 links");
+    TEST_ASSERT(!adm_a, "the second admit at the cap is refused, whatever its pre-check said");
+    TEST_EXPECT_EQ(cap_count, cap, "exactly the cap is linked");
+    TEST_EXPECT_EQ(cap_live, cap, "exactly the cap is counted live");
+    TEST_ASSERT(pre_c, "premise: the pre-check read no claim");
+    TEST_ASSERT(!adm_c, "an admit after the claim is refused, whatever its pre-check said");
+    TEST_EXPECT_EQ(claim_count, 0, "nothing linked into the claimed Proc");
+    TEST_EXPECT_EQ(claim_live, 0, "nothing counted live in the claimed Proc");
+
+    p->thread_count = p->live_threads = 0;   // reset for proc_free's gate
+    res_drop(p);
 }
 
 void test_resource_child_cap_ok(void) {
@@ -411,6 +475,7 @@ void test_resource_page_cap_attach_enforced(void) {
     // The 2-page attach would push to cap+1 -> refused at the cap check, which
     // precedes burrow_create_anon (nothing allocated).
     const u32 cap = p->as->page_budget;
+    const u32 pc0 = __atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE);
     __atomic_store_n(&p->as->page_count, cap - 1u, __ATOMIC_RELEASE);
     s64 over = sys_burrow_attach_for_proc(p, 2u * PAGE_SIZE);
     TEST_EXPECT_EQ(over, (s64)(-T_E_NOMEM), "over-cap attach -> -ENOMEM");
@@ -429,30 +494,32 @@ void test_resource_page_cap_attach_enforced(void) {
     TEST_EXPECT_EQ(__atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE), cap - 1u,
                    "detach uncharged 1 page");
 
-    __atomic_store_n(&p->as->page_count, 0u, __ATOMIC_RELEASE);   // the parked count, undone
+    __atomic_store_n(&p->as->page_count, pc0, __ATOMIC_RELEASE);   // the parked count, undone
     res_drop(p);
 
     // An exempt Proc's attach bypasses the cap in the real syscall path.
     struct Proc *sys = res_make((u32)PRINCIPAL_SYSTEM);
     const u32 scap = sys->as->page_budget;
+    const u32 spc0 = __atomic_load_n(&sys->as->page_count, __ATOMIC_ACQUIRE);
     __atomic_store_n(&sys->as->page_count, scap - 1u, __ATOMIC_RELEASE);
     s64 ex = sys_burrow_attach_for_proc(sys, 2u * PAGE_SIZE);
     TEST_ASSERT(ex >= 0, "exempt attach past the cap succeeds");
     TEST_EXPECT_EQ(__atomic_load_n(&sys->as->page_count, __ATOMIC_ACQUIRE), scap + 1u,
                    "exempt charged past the cap");
     (void)sys_burrow_detach_for_proc(sys, (u64)ex, 2u * PAGE_SIZE);
-    __atomic_store_n(&sys->as->page_count, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&sys->as->page_count, spc0, __ATOMIC_RELEASE);
     res_drop(sys);
 }
 
 // I-32 FOURTH axis (overcommit, ARCH section 6.5): proc_vma_charge bounds live VMAs
 // at PROC_VMA_MAX -- the DoS a free SYS_BURROW_ATTACH_LAZY reservation would open.
 // Mirrors the page-charge cap test (no 65536 real VMAs; pre-set vma_count near the
-// boundary). proc_vma_charge requires p->as->vma_lock in production for EXACTNESS under
+// boundary). proc_vma_charge requires p->as->lock in production for EXACTNESS under
 // contention; this single-threaded test calls it directly (the __atomic ops are
 // coherent without the lock when no peer races).
 void test_resource_vma_cap(void) {
     struct Proc *p = res_make(A_REAL_USER);   // non-exempt
+    const u32 vc0 = __atomic_load_n(&p->as->vma_count, __ATOMIC_ACQUIRE);
 
     // Boundary: charge at MAX-1 succeeds (-> MAX), the next is refused (no over-cap).
     __atomic_store_n(&p->as->vma_count, PROC_VMA_MAX - 1u, __ATOMIC_RELEASE);
@@ -466,22 +533,27 @@ void test_resource_vma_cap(void) {
     TEST_EXPECT_EQ(p->as->vma_count, PROC_VMA_MAX - 1u, "uncharge re-opens a slot");
     TEST_ASSERT(proc_vma_charge(p), "charge succeeds again after uncharge");
 
-    // Over-uncharge clamps at 0 (no underflow).
+    // Over-uncharge clamps at 0 (no underflow), and is counted.
     __atomic_store_n(&p->as->vma_count, 0u, __ATOMIC_RELEASE);
+    u64 o0 = addrspace_overrefunds();
     proc_vma_uncharge(p);
+    u64 over = addrspace_overrefunds() - o0;
+    addrspace_overrefunds_forgive_for_test(over < 1u ? over : 1u);
     TEST_EXPECT_EQ(p->as->vma_count, 0u, "over-uncharge clamps at 0 (no underflow)");
+    TEST_EXPECT_EQ(over, 1u, "and the over-uncharge is counted");
 
     // Saturation guard: a charge on a maxed counter is refused (no wrap).
     __atomic_store_n(&p->as->vma_count, 0xFFFFFFFFu, __ATOMIC_RELEASE);
     TEST_ASSERT(!proc_vma_charge(p), "saturated counter refuses a charge");
-    __atomic_store_n(&p->as->vma_count, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->as->vma_count, vc0, __ATOMIC_RELEASE);
 
     // Exempt Procs (PRINCIPAL_SYSTEM) bypass the cap; the count is still maintained.
     struct Proc *sys = res_make((u32)PRINCIPAL_SYSTEM);
+    const u32 svc0 = __atomic_load_n(&sys->as->vma_count, __ATOMIC_ACQUIRE);
     __atomic_store_n(&sys->as->vma_count, PROC_VMA_MAX, __ATOMIC_RELEASE);
     TEST_ASSERT(proc_vma_charge(sys), "exempt charges past the cap");
     TEST_EXPECT_EQ(sys->as->vma_count, PROC_VMA_MAX + 1u, "exempt is unbounded by the cap");
-    __atomic_store_n(&sys->as->vma_count, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&sys->as->vma_count, svc0, __ATOMIC_RELEASE);
 
     res_drop(p); res_drop(sys);
 }
@@ -645,6 +717,6 @@ void test_resource_detach_shared_in_keeps_page_count(void) {
                    "the shared-in charge IS refunded (by burrow_unmap, off the flag)");
 
     burrow_unref(v);                                  // drop our construction ref
-    __atomic_store_n(&p->as->page_count, 0u, __ATOMIC_RELEASE);
+    proc_page_uncharge(p, kPre);                      // undo the load-bearing pre-charge
     res_drop(p);
 }

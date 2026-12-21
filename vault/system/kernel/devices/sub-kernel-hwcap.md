@@ -22,7 +22,7 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-09-17
+updated: 2026-11-10
 ---
 ## Purpose
 
@@ -60,15 +60,24 @@ from.
 
 **A register range is external to the allocator, so it needs a table.** A
 fixed-size array of live claims, scanned under one lock for overlap before
-anything is allocated. The overlap predicate is the symmetric one — two ranges
+anything is allocated. A claim is refused before that scan if it shares a byte
+with the machine's memory bank (`phys_range_touches_ram`) or reaches past the
+physical address size a translation can output (`mmu_pa_bits`: the CPU's own
+size where that is under the 40 bits the kernel programs). The first keeps a
+holder of the broad allowance from mapping the kernel's memory as if it were a
+device; the second keeps out a leaf whose first use is an address size fault,
+which on a 36-bit CPU (an Apple core under its hypervisor) begins at 64 GiB
+(both since 2026-11-10). The overlap predicate is the symmetric one — two ranges
 overlap iff each starts before the other ends — which admits *adjacency*: a range
 beginning exactly where another ends is contiguous but distinct, and is allowed.
 Creation also rejects a range that is unaligned, zero-length, wrapping, or past
 the address width the translation tables can hold. That last check exists to
-convert a fault into a refusal: without it the create would succeed and the
-kernel would take an unhandled fault later, on the driver's first access, when the
-mapping layer rejected the same address. **Rejecting at the door turns a kernel
-death into a clean failure return** — the same move the area makes elsewhere.
+convert a late failure into a refusal: without it the create would succeed and
+the driver's first access would fault with no leaf to install, since the
+mapping layer rejects the same address (the driver dies of `snare:segv`; a
+kernel copy on its behalf fails). **Rejecting at the door turns a death on
+first use into a clean failure return** — the same move the area makes
+elsewhere.
 
 **A DMA buffer comes from the allocator, so there is no table at all.** The page
 allocator already hands out disjoint chunks; its partitioning *is* the exclusivity
@@ -197,6 +206,8 @@ bus-mastering cleared so the dead device stops writing, MEM-decode KEPT so the
 client's BAR keeps answering. Full MEM-decode disable is deferred to the last
 unreference, once the last hostmem Burrow (hence the last client mapping) is
 gone.
+
+**Who pays (MM-1).** `dma_create_body` sponsors each buddy block to the caller's account for its whole order, outside the capacity pool, and `free_pages` refunds it. This only watches: [[sub-kernel-accounts]].
 
 ## Data structures
 
@@ -453,6 +464,16 @@ BAR claims. A failed reset cannot authorize vector reuse.
 compiler's post-indexed store in a table-clearing loop reproduced QEMU/HVF's
 ISV assertion; disassembly records the failing instruction and its removal.
 The corrected HVF run passes the real MSI-X RNG test and boot gate.
+
+Every kernel file that maps device memory reaches it through this header. The
+interrupt controller, the console UART, the clock and the virtio-mmio transport
+were the last to move ([[sub-kernel-gic]] has the mechanism and the access that
+proved it). `tools/check-mmio-forms.py`, fatal in the build, refuses a
+dereference of a cast to a volatile integer pointer outside two named uses on
+ordinary memory, a file that calls the mapper without including the header, and
+an accessor whose template is no longer one base-only load or store. It is a
+gate on the idiom: a device pointer dereferenced through a typed variable would
+pass it, and for that the witness is a boot under a trapping hypervisor.
 
 The claim's `irq_faulted` state is distinct from revocation. A live routing
 readback failure masks MSI-X and INTx without waiting for device reset in IRQ

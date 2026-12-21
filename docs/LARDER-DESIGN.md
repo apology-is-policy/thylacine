@@ -194,9 +194,11 @@ Three sub-caches share the owner + key:
 **The three hooks (per sub-cache):**
 - **Serve** — at the top of `dev9p_stat_native` / `dev9p_walk_attrs` (and the
   per-component `dev9p_walk`) / `dev9p_read`: if a valid entry exists, return it
-  and skip the RPC.
+  and skip the RPC. A serve through a handle (`dev9p_stat_native`, `dev9p_read`)
+  also asks whether the entry is the handle's file (votes M34 and M34a, 13).
 - **Populate** — after each `getattr` / `walkgetattr` / `read` reply: install the
-  attr / dentry+qid / pages, tagged with the reply's `cvers`.
+  attr / dentry+qid / pages, tagged with the reply's `cvers`. The plain walk's
+  Tgetattr (12.6, vote M36) is such a reply.
 - **Invalidate** — at `dev9p_write` (the file's pages + bump its cached entry),
   and at create / rename / unlink (the parent's dentries), and on a `cvers`
   mismatch at open (drop + refetch).
@@ -229,7 +231,13 @@ is resolved via `walk_attrs` before it is read). The proxy is not identical to t
 true property (a future server that speaks POUNCE but streams, or a
 content-versioned FS without POUNCE, would need an explicit attach-time capability
 — a clean v1.x add), but it is sound for the v1.0 server set (Stratum, netd) and
-fail-safe in the direction that matters. This is the only non-Stratum dev9p client
+fail-safe in the direction that matters. The latch stands for one more property of
+the server, beyond the cache's: a `Tfsync` takes an unopened fid and commits the
+whole pool whichever fid carries it (Stratum's), which `dev9p_fsync` relies on to
+sync a loose cached open whose name no longer reaches its file, through the start
+the open kept (FID-LIFECYCLE cached open; 2026-11-15, audit round 4 of M15, F5). A
+server that speaks POUNCE but syncs only the fid's own file needs the same explicit
+capability. (The Mac app refuses the fused walk, so `/mnt/mac` never latches.) This is the only non-Stratum dev9p client
 at v1.0 — corvus is a byte-mode SrvConn (not dev9p), so it has no Larder; `/proc`
 / `/ctl` / `/env` / `/dev` are native kernel Devs (not dev9p), so they bypass the
 Larder entirely.
@@ -598,7 +606,13 @@ proven-in-principle to delivered.
   those, so there is NO privilege / X-search / I-28 consequence; the content is
   untouched; `nlink` staleness is largely moot at v1.0 (no sync `link`/`symlink`/
   `mknod` path — hardlinks are Loom-only, the seam above). Bounded by the next
-  own-write or LRU eviction. The fix needs the moved/unlinked file's `qid.path`
+  own-write or LRU eviction. All of this holds only while the number still names
+  the file. Stratum frees the number at the last unlink while fids stand and gives
+  it to the next file created, and audit round 9 of vote M15 found that a held fid
+  of the deleted file was then served the next file's attributes, and its own
+  pages too: content, across principals sharing the session. Votes M34 and M34a
+  (2026-11-18) close it by the file's name (13, "An own page names its writer's
+  file"). The fix needs the moved/unlinked file's `qid.path`
   (not available at the rename/unlink site, which takes parent + name), so it is a
   v1.x refinement, not a v1.0 code fix. (The *reused-ino* twin — a create at a
   freed ino serving a prior occupant's stale attr AND now pages — IS fixed at v1.0
@@ -731,9 +745,14 @@ Fuchsia minfs writeback) all buffer client-side under close-to-open.
      WRITE, a READ, an FSYNC, a SETATTR -- meets a priv with nothing staged.
      A latched flush error fails the registration, as it fails fsync: no Loom
      op consults the latch, and a registered priv can latch nothing new, since
-     it never stages. The registration also drops the file's Larder pages:
+     it never stages. A lost run of the file is told all the same: a ring
+     FSYNC whose Tfsync succeeds is told it, as fsync is (12.6, vote M32). The registration also drops the file's Larder pages:
      a flush installs them as own-write pages, which skip the version check,
-     and the ring's writes bypass the Larder. Before 2026-10-07 a Loom FSYNC
+     and the ring's writes bypass the Larder. Every registration of a plain
+     file drops them, the holder's or another open's: another open's
+     registration lands the holder's run as own pages too (12.6), and before
+     2026-11-16 it kept them (audit round 5 of vote M15). Before 2026-10-07
+     a Loom FSYNC
      on a staged priv reached the server ahead of the staged bytes. The rest
      of the Larder half of the Loom bypass (section 9's L1c/L1d seam) is
      separate and still open.
@@ -749,12 +768,13 @@ Fuchsia minfs writeback) all buffer client-side under close-to-open.
      stays visible).
 - **fstat on the staging fd** patches `size = max(server_size,
   stage_off + stage_len)` (the Go truncate-gate/buildid pattern needs the
-  post-write size mid-open). Path-stats via OTHER fids see the last-flushed
-  state — legal under close-to-open (the file is open-dirty).
+  post-write size mid-open). Any other stat of the file -- an fstat through
+  another open, a stat by name -- first flushes the run (12.6, vote M23), so
+  it reports the size, version and times after the flush.
 - **Shared-cache coherence**: the attr + page invalidates move from per-WRITE
   to per-FLUSH (the bytes reach the server exactly at flush; 19.6k invalidate
   pairs become ~1.4k). Same-priv readers never see stale (the overlay wins);
-  other-priv readers are close-to-open-legal until the close flush.
+  a reader through any other open on the client flushes the run first (12.6).
 - **Error semantics (the voted NFS model, honestly bounded by the ABI)**: a
   flush failure (ENOSPC/EIO) LATCHES on the priv; every subsequent
   write/fsync on that fd returns the latched errno (so a streaming writer
@@ -783,7 +803,8 @@ Fuchsia minfs writeback) all buffer client-side under close-to-open.
   not flush, and neither does `Dev.close` at a last reference, which can fall on
   any thread: the run goes to a closer, with the fid's clunk when no reference
   remains and as a job of its own when a map or a Loom op still holds the file
-  (ARCH 7.9.1 part C). The closer writes it and then DROPS the file's attr and pages instead of
+  (ARCH 7.9.1 part C). Either way the client's other opens still find the run
+  until the closer has written it (12.6). The closer writes it and then DROPS the file's attr and pages instead of
   installing them as OWN, because that late write is unordered with the
   file's later writers (the G1 write-populate premise holds only for a flush
   inside the open). The flush itself tells which it is: with the append anchor
@@ -863,6 +884,24 @@ without flushing — the lost-write class; the next open reads the pre-write
 server content). The byte-granular overlay split (below/within/past the run)
 is beneath the token abstraction — pinned by the kernel tests instead.
 
+(Vote M23, 2026-11-15.) The model's `staged` slot was per-file and every
+`Read` served it -- the client-wide behaviour of 12.6 -- while the code staged
+per open. The model now names the opens (`Opens`): an open's stage holds the
+token it staged (`stage[f][o]`, 0 for none); a `Read` by an open with no stage
+of its own serves the cache only when NO open holds a stage of the file (the
+observing legs); a write-through needs every open's stage landed first (the
+changing legs); a stage needs no other open's stage outstanding (the one
+holder); and `FlushClose` lands the token its own open holds, not the newest.
+Two buggy cfgs pin the new classes: `fs_cache_buggy_peer_skips_staged` (a read
+through another open serves the cache while a stage is held -- audit round 4's
+F1: `NoWrongRead` red) and `fs_cache_buggy_peer_unordered` (a write through
+another open lands while an older stage is held: the holder's own read then
+serves its older bytes over the newer write, `NoWrongRead` red, and its flush
+puts the older content back, `NoLostStage` red with the read left out). An
+open's or a stat's populate is
+judged by the `Read` that serves it, so the open and stat legs are the read
+leg in the model.
+
 ### 12.5 Projected effect
 
 19.6k → ~1.4k wire writes (85 MB / 128-KiB flushes + the sub-cap tails at
@@ -870,6 +909,289 @@ close). W-A+W-B ≈ −0.7..0.9 s of the post-F2 936 ms write band, plus the
 queueing ripple on the other bands (the pre-F2→F2 step showed wga/read
 shrinking ~40% from depth relief alone). F2+F1 projects S3 ≈ 2.5–2.8 s vs the
 2648 bar; the wga cold band is the reserve lever.
+
+### 12.6 One file, one client: the held bytes are the client's (vote M23, 2026-11-15)
+
+Until 2026-11-15 a run belonged to the open that staged it, so another program
+on the same client saw the file only as of its last flush. Audit round 4 of
+vote M15 found what that costs: `mv` of a system-mount file that another
+program held open for writing copied the flushed part and then removed the
+source, so bytes `write()` had reported done were lost. The precedents 12.1
+cites keep one page cache per file per client (v9fs `cache=loose` writeback,
+the Linux NFS client), so every program on the client sees a write the moment
+it returns. The operator voted that Thylacine do the same (vote M23,
+"Client-wide, inside M15").
+
+**The rule.** On one client, a file's held bytes are the client's. They are
+flushed before another open's operation on the file:
+- **Observing** -- an open of the file, in any mode (the fidless cached open
+  checks before it trusts its hint); a read, an fstat or an fsync through
+  another open; a stat by name. The holder keeps staging.
+- **Changing** -- a write through another open; a truncating open; a wstat
+  through another open or by name; a Loom registration of another open. The
+  held bytes are older than the change, so they land first. Then the holder
+  STOPS staging (its anchor drops, as its own wstat drops it), since a truncate
+  or a write from elsewhere leaves its anchor no longer the file's known end,
+  and its later writes go straight through. The change also pins the file
+  until it has reached the server and dropped what it staled, so no open
+  becomes the holder in between (the pin, below).
+
+The holder's own operations are unchanged: its reads overlay, its fstat
+patches the size, its writes keep 12.2's rules, and its changes pin as every
+other change does (the pin, below). So writes from two opens land
+in the order their callers made them, as in one page cache. The vote named the
+open, stat and read legs. The changing legs and fsync follow from the same
+rule: a second writer's change is ordered after the first writer's held bytes,
+and fsync on any descriptor writes back the file's dirty pages, as Linux's
+does. Both only ever flush sooner or stage less.
+
+**The holder registry.** At most one open per client and file stages: the
+holder. A create- or OTRUNC-born open registers when it becomes eligible, and
+its anchor is set before its entry is linked, so a leg that finds the entry
+finds the anchor. If another open already holds the file, or a pin stands on
+it, the new one is not eligible and writes through for its life; its OTRUNC
+open is a changing leg, so the old holder stops staging too, and neither
+stages until the holder's last close. The registry is a fixed
+hash of client and qid.path whose entries name the file by number and
+generation (below), each bucket under its own spinlock, and the
+entry is the priv's own, or, past its last reference, its closer job's (below). Lock order: a bucket lock, then the holder's
+`wb_lock`. Nothing takes a bucket lock under `wb_lock`, and no wire I/O happens
+under either. A leg looks the holder up. When the holder holds bytes or has a
+flush in the air, the leg takes a reference on the holder's Spoor -- only while
+it has one: a Spoor whose last reference has gone is closing, and leaves the
+registry before its memory goes (`spoor_tryref`) -- then flushes outside every
+lock through `wb_flush_locked`, which waits out a flush already in flight
+(12.2's single-flight). A changing leg on a holder with nothing held drops the
+anchor in place. The holder leaves the registry at its last close once its run
+is gone, or at its last reference, where a run it still holds keeps its place
+as the closer's job. A last close that finds a run while another reference
+stands (a map, a Loom op, a leg) hands the run to a lock-flush job, and the
+holder leaves once that job's flush has ended with nothing held. A leg's flush
+still in the air at that moment keeps it registered until its last reference,
+which costs another open its staging, never a byte.
+
+**A file's name (votes M31 and M33, 2026-11-18).** Stratum's qid.path is the inode
+number alone. It frees the number at the last unlink, while opens of the file
+stand (their fids then answer `ESTALE`), and gives it to the next file created.
+Audit round 7 of vote M15 found what that did to state keyed by the number: a
+new file on a dead file's number could not stage, every leg of it flushed the
+dead holder's run into an `ESTALE` that was recorded as the new file's loss, and
+a loss the dead file left unheard was told to the new file's opens. So every
+entry, pin and lost-run record names its file by number and generation, as
+Linux's NFS client names a file by a handle that carries the generation. On a
+session that stages (loose and cacheable) every open of a plain file is named
+where its fid is made (vote M33, 2026-11-18): the walk that asks attributes
+learns the generation from its Twalkgetattr; a plain walk that lands on a plain
+file asks it with one Tgetattr on the new fid, as Linux's 9P client asks it
+whenever it makes an inode from a fid (the resolver walks one name at a time on
+any path that holds `..`, at a union member, and on a server without the fused
+walk), and asks the basic attributes in the same request, whose reply fills the
+Larder's attribute entry under the walk's install guard, so a stat after the
+walk is served (vote M36, 2026-11-18, as Linux asks `P9_STATS_BASIC |
+P9_STATS_GEN`); a clone that walks no name names its source's file; a create
+asks once, with a Tgetattr on the new fid; a cached open takes it from the
+Larder's entry for the leaf, as a stat by name does. Every open, navigation
+handle and Loom registration of the file is so named before its leg, its
+registration and its sample, and the file locks then ask nothing more of a
+named open. An open's name is fixed when it is made: a generation the file
+locks learn later does not change it, so its sample and its report read the
+same records (round 8 F2).
+State of another generation is a deleted file's: a leg skips it, it refuses no
+registration, and no open of the new file samples or is told its record. A dead
+holder's refusal is recorded under its own generation, so only its own file's
+opens are told of it. A server that reports no generation keeps number-only
+names. An open whose Tgetattr failed (no memory, the file gone, a server's
+refusal) has no name, and so has an open made before its session named files
+(before its first attribute-returning walk made it cacheable). A caught note or
+a death during a plain walk's Tgetattr fails the walk instead, as every wait in
+a call does (ARCH 8.8.3: a caller that sees its note RETURNS -T_E_INTR and never
+sleeps again in the same call), and a restarted call names its open; a
+create's keeps the open unnamed, its file already made. The resolver keeps the
+same rule across a union's members: a member whose cross, search check or walk
+fails once the call's note is caught (the mark stands until an operation's own
+reply) or while its thread dies ends the search with `EINTR` instead of trying
+the next member, which could resolve the path to a file an earlier member
+shadows; the readdir merge returns what it has gathered, else `EINTR` (audit
+round 10 of M15, F1). A server's own `EINTR` is that member's refusal, and the
+next member is tried. An open with no name
+registers nothing and writes through, and is told only losses recorded after it
+was made. Its legs go by number, since any holder at the number may be its own
+file's: a leg lands every holder's held run at the number, not only the first
+it finds, and its change stops every holder at the number staging (vote M35a,
+2026-11-18), but it takes no refusal from a holder named by a generation (vote
+M35, 2026-11-18). Such an open hears a loss only through the record, past its
+sample -- which may include a deleted file's later loss -- and so M31's "the
+dead writer's refusal reaches only that writer" holds for every leg. Its pin
+goes by number. A strict session never stages, so it keeps no holder, pin
+or record for an open to be named against, and asks nothing.
+
+**The pin (votes M24 and M24a, 2026-11-16).** A leg that runs before the
+holder registers is ordered with nothing. Audit round 5 of vote M15 found a
+write that passed its leg while no open held the file, stalled, and reached
+the server after a new holder's flush; the flush had installed its run as own
+pages, which then served bytes the server no longer held, and a truncate
+landing the same way leaves the holder's anchor past the file's end. The same
+order opens when the leg finds a holder that closes before the change lands.
+So every changing operation pins the file in its leg, under the bucket lock,
+whether or not it found a holder (vote M24a), and keeps the pin until its wire
+operation has answered and it has dropped the attr and pages that operation
+staled, on every return. A pin is a record on the operation's own stack, linked
+in the bucket beside the entries. While any pin on the file stands, an open
+that would become the holder is refused and writes through for its life, as an
+open that finds a holder does. A truncating open's own pin passes to its
+registration under that same bucket lock, so it never refuses itself.
+
+The holder's own changes pin too (vote M26, 2026-11-17). Audit round 6 of vote
+M15 found the holder's own truncate unordered: its wire operation runs outside
+its `wb_lock`, and another thread's last close takes the holder out of the
+registry while nothing is staged, so a new truncating open could register,
+stage and flush before that truncate landed, and its anchor would then stand
+past the file's end. So the holder's write, wstat and Loom registration keep
+the pin their leg links, as any other open's do. A write the holder stages
+holds it only while it stages: a staged byte reaches the server through a
+flush, which the holder's entry orders (the entry stays while a run is held
+or a flush is in the air). Linux's analogue is the inode lock that every write
+and truncate take, whoever makes them.
+
+**What a leg's flush can end in.** Landed: the operation goes on and sees the
+bytes. Refused by the server: as with any failed flush, the run is dropped and
+the error latches on the holder, whose next write, fsync or last close reports
+it; the operation goes on and sees the file without those bytes. A refusal is
+reported as `EIO`, unless the server refused for space (`ENOSPC`, `EDQUOT`),
+which passes through (vote M28, 2026-11-17: Linux's `mapping_set_error` rule).
+A server's `EINTR` or `EAGAIN` would tell the caller to try again, and the
+retry would find nothing held and return 0 for bytes that are gone. An fsync is
+the exception (vote M25, 2026-11-16): an fsync whose leg ran a refused flush,
+or waited one out, returns that error, as Linux reports a writeback error to
+the descriptor whose fsync waited on the writeback, and the holder keeps its
+latch for its own report. That includes a refusal that retired between the
+leg's look, which found the run held, and its flush, which found nothing left.
+A later fsync through a third open, which flushes nothing, is told of the
+refusal once, by the record below (vote M30a), as Linux tells every
+descriptor's next fsync; the fsync whose leg returned it is not told it again.
+Only a refusal the server answered counts: a flush
+cancelled by a caught note or cut short by a death keeps its run. Cancelled by
+a caught note on the leg's own thread: flush(5) never applied the Twrite, the
+run stays held, and the operation returns `EINTR`. It did not happen, so no
+stat or read answers as if the bytes were not there. A death on the leg's
+thread: the run stays held for the next flusher. Either way the operation
+ends there: the fidless cached open fails the open with the leg's error and
+does not fall back to the normal open, whose leg would wait again.
+
+**A stat by name asks again.** The walk-fused getattr (POUNCE) learns which
+file it reached only from the walk. When the leaf is a held file, the leg
+flushes and the stat asks again: the query form walks again, and the bind form
+gives back the fid it bound and walks again. So the size, version and times it
+returns are those after the flush. It asks once more, not until nothing is
+held: bytes staged after the flush are concurrent with the stat.
+
+**A new mapping.** A file mapping's size probe is a stat through its
+descriptor, an observing leg, and the mapping keys its shared Image on the
+version that probe fetched. Before 2026-11-16 the key was the version the
+descriptor was opened at, so a mapping made through a descriptor opened before
+another open's write found the Image from before the write, while a read on
+the same descriptor saw the new bytes (audit round 5 of vote M15). A mapping
+already made keeps its pages, as ever.
+
+A mapping made through an open that can stage (a create- or OTRUNC-born open
+that became the holder) is private (vote M29, 2026-11-17). Its pages fill
+through that open's read, whose overlay serves staged bytes the server may yet
+refuse, so they are never shared: its Image is its own and never registered,
+as an unversioned file's is (vote 114). Another program's mapping fills through
+its own open, whose read leg lands the holder's run first.
+
+**A writer killed in its last close.** Its run goes to a closer as 12.2 says.
+When a map or a Loom op still holds the file, the closer's job holds it too and
+the open stays registered: a leg flushes the run itself or waits out the
+closer's flush (12.2's single-flight). With the fid's clunk, the run used to
+leave the registry with the open, so every open missed it until the closer had
+written it. Now the hand-off job takes the open's place in the registry, under
+the bucket lock and before it is queued, and leaves at its release, once the
+closer has written the run and clunked the fid. (The closer sends the run again
+while the fid is bound when memory or a server's EIO stopped it, which is why
+the run stays with this job and not the lock-flush job, whose flush drops a
+refused run.) A leg that finds the job, or a holder whose
+last reference has gone and whose close is handing its run on, waits until the
+entry has gone and looks again. The operation then asks the server, because the
+closer drops the attr and pages it wrote. A caught note on the leg's thread ends
+the wait with `EINTR` and a death ends it with `EIO`: the operation did not
+happen. When the job cannot be queued for memory, the run is lost loudly as
+before and leaves the registry with the job. No leg runs on a closer: its jobs
+write a run, flush an open and release its locks, and clunk. So a closer never
+waits for a job.
+
+**A lost run (votes M27 and M30a, 2026-11-17).** A run can be lost where no
+program hears it: a closer's job spends its retries or is never queued for
+memory, a lock-flush job's flush is refused past the last close, or a last close
+whose answer reaches no program (an exit's close, or a thread that never
+returns to EL0) has its flush refused. A refusal that another open's leg met
+reaches the holder only through its latch. So every lost run is recorded
+against the file on its client, once, as Linux's errseq records a writeback
+error against the inode: a refused run at its refusal, under the holder's
+`wb_lock`, which every leg reads the latch under, so no leg reports a refusal
+before it is recorded; a closer's run when its job gives it up, before the job
+leaves the registry, so a leg waiting on the job finds the record when it stops
+waiting. The record holds a sequence and whether any open has been told. An
+open samples the file's record at its open: the current sequence once some open
+has been told, the one before it while none has, so an open made after a loss
+nobody heard is told too. A navigation handle, which fsync accepts (vote
+M22a), samples at its walk. An fsync is told every loss since its open was last
+told, once: it returns the refusal its leg met (vote M25), else a record past
+its sample, as `EIO` (or the space errno, as above), and either way it catches
+its open up to the record and marks the record told; the holder's own fsync,
+which answers with its latch, does the same. An open with no name catches
+itself up but marks nothing told: the record it found by number may be another
+incarnation's (a deleted file's open finds the live file's), whose own later
+opens must still be told (audit round 10 of M15, F2). An fsync told of a loss still
+writes back its own open's run first, as Linux's writes back before it reports,
+and skips only the Tfsync. So a peer is told of a
+holder's refusal even when the holder heard it from a write or an fsync, as
+Linux tells every descriptor's next fsync, and no open is told of one loss
+twice. The table is per client and bounded, and its lock is a leaf, taken under
+the holder's `wb_lock` at a refusal. The oldest record is evicted; an evicted
+loss is then told only where it was before: the holder's latch, the fsync whose
+leg met it, and the console line of a loss no program hears.
+
+**What stays.** A cached open serves its open-time snapshot (close-to-open;
+FID-LIFECYCLE 3.3). Its open flushed every held byte before the snapshot was
+taken, and its reads and fstat see no later write of any kind. Loom: a
+registration is a changing leg, but a ring's later operations pass no leg, so
+a file that another open starts to stage after the registration is the open
+Loom seam (`seam-larder-loom-bypass`, section 9). A ring's FSYNC whose
+Tfsync succeeds is told the file's lost runs as an fsync is, once, and lands
+nothing first (vote M32, 2026-11-18). Another client of the same
+server (a second session) sees a file as of its last flush: close-to-open
+between clients, as between two NFS clients. Strict mounts stage nothing
+(12.3).
+
+**G1's premise across opens.** Section 13's own-page install rests on no
+mutation of the file landing between a flush's freeze and its install. Before
+this section that held only for the flushing open. A changing operation on the
+client either finds the holder, and its leg waits out the holder's flush, or
+pinned the file before the holder registered, which refuses the registration;
+the holder's own change keeps its pin, so a holder that leaves in the middle of
+one is not replaced until it has landed (vote M26).
+So no change from this client lands inside a holder's flush, and the install's
+guard (13) holds the premise against anything that argument misses.
+
+**Cost.** Each read, write, open, fstat, stat by name and fsync of a plain file
+on a loose cacheable client looks the file up: one bucket lock and an empty
+bucket in the common case, and nothing at all while no open stages anywhere.
+A changing operation also pins and unpins, the holder's own included, two
+bucket locks whether or not anything stages, beside the wire operation it
+orders. A strict client runs no leg at all: it never stages (12.3), and its
+`loose` flag is fixed at attach.
+The measured mix -- one writer per file, read after its close -- never meets a
+holder. A program that stats a file while another program writes it pays a
+flush per stat, as an NFS client's `getattr` writes dirty pages back first.
+
+**Spec.** `fs_cache.tla` names the opens (12.4). A write-through is two steps
+there, its leg and its land, and `fs_cache_buggy_unpinned.cfg` shows the race
+the pin closes in the model's terms: a stage started while another open's
+write is in flight, read back under the newer content. The stale own-page
+serve that audit round 5 found needs the flush's land and its install as two
+steps, and the model's `FlushClose` is one, so the install's guard (13) is
+pinned by a runtime test.
 
 ---
 
@@ -895,12 +1217,54 @@ only when the existing page is OWN and ends exactly at the new run's start
 (never a hole, never a mixed cvers/own page); the failed/partial-flush arm
 keeps the fail-safe whole-file drop.
 
-**No populate gen guard on the own install** -- the resurrection class the
-guard closes is a READ-populate racing an invalidate (pre-mutation bytes
-re-installed); an own install's bytes are the writer's just-landed content,
-and no same-file mutation can land concurrently: the caller holds the wb
-flush freeze (`wb_flushers > 0` excludes same-file stagers and orders
-overlapping through-writes behind the flush -- the SA-F1 single-flight).
+**An own page names its writer's file (votes M34 and M34a, 2026-11-18).** The
+single-writer premise makes an own page the current content of a FILE, but the
+cache is keyed by the inode number, and Stratum gives a deleted file's number
+to the next file created while opens of the deleted file stand (12.6, "A
+file's name"). Audit round 9 of vote M15 found such an open served the next
+file's own pages, and its fstat the next file's attributes. So an own page
+records the name its writer registered under (the holder's generation, or
+none on a server that reports none), and the attribute entry keeps the
+generation its reply carried. A read, a mapping fill or an fstat through a
+handle is served an own page or an attribute only when the handle's name is
+the same generation; a handle named on a server that reports no generation is
+served by number. A plain file's handle with no name (its Tgetattr failed, or
+it was made before its session named files) is served neither: it asks the
+server, which answers a deleted file's fid with `ESTALE`. A directory's handle
+with no name (the attach root, a directory a plain walk reached) is served the
+attributes by number (vote M34a), so the resolver's per-directory search check
+stays a cache hit; the residue is that a deleted directory's unnamed handle
+can report the next occupant's metadata, never content (a directory has no own
+pages), and a walk from it answers `ESTALE`. A page a read populated stays
+version-gated and serves any handle whose open-time version matches: Stratum
+starts a reused number's version past the old file's (`si_cvers` = prior + 1),
+so a version match never crosses files. A serve by name (a stat by name, the
+walk serve) resolves the name to the current file and keeps its own rule.
+`fs_cache.tla` models it: a deleted file's open reads through the Larder, every
+entry carries its incarnation and the name its serve compares, and
+`fs_cache_buggy_number_serve.cfg` shows the serve by number giving a deleted
+file's open the next file's entry.
+
+**The own install's guard (votes M24 and M24a, 2026-11-16).** The read
+populate's guard closes a read racing an invalidate (pre-mutation bytes
+re-installed). An own install's bytes are the writer's just-landed content,
+and until 2026-11-16 it took no guard: no same-file mutation could overtake
+them while the caller held the flush freeze (`wb_flushers > 0` excludes
+same-file stagers and orders overlapping through-writes behind the flush --
+the SA-F1 single-flight). Audit round 5 of vote M15 found a write through
+another open that passed its leg before the holder registered: ordered with
+nothing, it landed after the flush, and the install served the flush's bytes
+as own pages over it. 12.6's pin closes that order; the guard is the second
+layer. The flush snapshots the Larder's generation after freezing its run and
+before sending it: a change whose drop comes before the snapshot reached the
+server before the run did. At the land, under one hold of the Larder lock, the
+flush asks whether any event naming the file (an attr or page drop) landed
+since the snapshot. If one did, the install is skipped and the file's pages
+drop, as a failed flush drops them. If none did, the flush drops the attr and installs
+the run's pages, each page under its own hold and only while no event naming
+the file has landed since that drop; one that has stops the install and drops
+the file's pages. The guard is G4's qid-scoped ring (14): an event on another
+file never skips the install, and a window past the ring drops the pages.
 
 **G1b (range-scoped write-through invalidate).** The measured killer: the
 buildid rewrite (a ~100-byte in-place pwrite cmd/go performs on every built
@@ -989,6 +1353,15 @@ requires an own-write to THAT file, and its invalidate logs that qid.
 Ring-log correctness: for a window n <= RING, slot `s % RING` (s in the window)
 was last written by seq s itself -- a later same-residue writer would exceed
 gen -- so the scan sees exactly the in-window events.
+
+A skipped ATTR fill also drops the key's entry (2026-11-15, audit round 4 of
+M15, F4; `fs_cache.tla` `OpenSkipped` and its `buggy_skip_keeps_entry` cfg).
+The entry there may be older than the open whose fetch was skipped, and
+`larder_attr_serve` answers an fstat or a stat by name without asking the
+entry's version, so a kept entry answered for the file as it was before that
+open -- under another writer, a stat staler than the open's own revalidation.
+A page is served only at the reading open's version, and a dentry promises no
+open-time revalidation, so their skips leave what is there.
 
 ### What this does NOT change
 

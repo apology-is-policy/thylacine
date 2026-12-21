@@ -3,7 +3,7 @@ id: sub-kernel-jobctl
 type: sub
 title: "Job control — the second owner of the stop park, the catchability gate, and the POSIX orphan rule"
 parent: moc-kernel-execution
-code: [kernel/proc.c, kernel/include/thylacine/proc.h]
+code: [kernel/proc.c, kernel/include/thylacine/proc.h, usr/susp-mask-child/src/main.rs, usr/pouch-hello/pouch-hello-susp.c]
 audit: hard
 guarded-by: [inv-i20, inv-i39, inv-i9, inv-i19]
 validated-by: [spec-pty-stop, spec-debug-stop, prose, gate-smp]
@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md section 4"]
 created: 2026-08-03
-updated: 2026-10-08
+updated: 2026-11-12
 ---
 ## Purpose
 
@@ -230,7 +230,8 @@ The per-member order is hangup, then the terminate wake, then continue, then
 the caught-note wake, then the job resume: POSIX's order for a newly orphaned
 stopped group (SIGHUP, then SIGCONT). A member that dies of the hangup records
 `SIGHUP` for its parent's packed wait (gcpark-b, 2026-10-12; [[sub-kernel-death]]).
-The hangup arms the terminate latch, and
+The hangup arms `tty:hup`'s terminate latch (`PROC_FLAG_HUP_TERMINATE_PENDING`;
+`tty:quit` has its own since 2026-11-09), and
 the wake unwinds the member's blocked threads to die at their tails. The
 caught-note wake comes after **both** posts because a member may ignore the
 hangup and still catch the continue; a wake between them would find nothing
@@ -245,11 +246,19 @@ caught continue waits for the resume the same way.
 **Death wins from inside a stop** — the same clause the debugger's stop must
 satisfy, restated against the second owner. Without it, killing a Ctrl-Z'd job
 would hang forever. Group death clears neither flag, so the park predicate reads
-false once the group's exit message is published (`proc_stop_requested`): the
+false once the group's exit message is published (`proc_stop_requested`), and so it
+does once the Proc's death is committed (ARCH 8.8.2, [[sub-kernel-notes]]): the
 dying Proc's last thread, which reads no death while it closes its handles,
 never parks for the stop, and one parked while its group lived leaves when it
 dies. The flags a stop set before the kill stay set, because the tail reads
-them (below). A dying Proc takes no new stop: `proc_job_stop_one_locked`
+them (below). **No stop parks an exec either** (thread-model C5, SF-1): the park
+predicate also reads false while another thread's exec holds the process
+(`exec_task`, [[sub-kernel-proc]]), as Linux's group stop refuses while
+`group_exec_task` is set. Otherwise the execer's death-only claim wait took the
+sleep path's stop detour, parked with the claim held while its doomed peers
+were exiting, and devproc read the target as fully stopped under the dying
+threads' final switch ([[sub-kernel-devproc]]); the stop stands, and the new
+image meets it. A dying Proc takes no new stop: `proc_job_stop_one_locked`
 refuses it under the table lock (the terminate's lock), so a Ctrl-Z or
 `/proc` `suspend` after the kill sets no flag and latches no report for the
 parent — `pty_stop.tla`'s `StopJob` is guarded so — and `/ctl/procs` shows a
@@ -284,7 +293,7 @@ debugger's flag discipline exactly, because the park predicate reads both (and,
 when either is set, `group_exit_msg`, acquire-loaded too).
 
 The catchability gate reads the handler address, the process flags, and each
-thread's note mask lock-free. The thread walk is pinned by the caller's lock;
+thread's note mask lock-free. The thread walk holds the member's thread lock, taken per member under the fan's `g_proc_table_lock` ([[lock-proc-threads]]);
 the mask is owner-written, so the cross-thread load is a benign race made
 explicit.
 
@@ -377,6 +386,15 @@ not derivable from the primitives: a fourth stop source would have to make it
 afresh, exactly as the self-stop did when it chose freshness-plus-orphan over
 the gate.
 
+## Process membership versus cleanup lifetime (AS-2a)
+
+Kernel descriptor pins are not Procs and never join a session or process group.
+The AddrSpace owner/total split in [[sub-kernel-addrspace]] leaves job-control
+membership, stop ownership, wait reports and orphan decisions on their existing
+Proc-table paths. An ownerless accounting descriptor can outlive reaping without
+creating a live group member. The fresh CPU1 boot includes the existing job-control
+tests; this prerequisite makes no new stop-protocol or graphical qualification.
+
 ## Provenance
 
 [[arc-pty]] sub-chunks PTY-1e (the report latches and the wait selectors) and
@@ -412,6 +430,51 @@ shown `STOPPED` even with a flag set before the kill.
 From the terminal side, `pts.tty_tstp_stop_cont_seam` and
 `pts.teardown_hup_cont` drive the same machinery through the real entry
 points.
+
+**The delivered stop has two witnesses in the guest, and neither types its key
+on a clock.** `jc-probe`'s `maskstop` rung, which joey hosts on every boot,
+runs `/susp-mask-child`. The child masks the terminal family, so the fan posts
+the suspend where it would have stopped. The child reads the queued note back
+with `SYS_NOTE_WAIT`'s pending form, which takes nothing off the queue, writes
+`MASKHELD`, keeps ticking a counted number of times, and unmasks; the stop
+lands on that syscall's return to EL0, in `proc_job_stop_self`. The unmask
+follows the note by the child's own count, so no interval orders the driver's
+`^Z` against it: a driver held up for any time short of its watchdog finds the
+child still masked.
+`tools/interactive/pty-susp-pouch.exp` stops a Pouch program
+(`pouch-hello-susp`) with `^Z` and proves the stop by the absence of the
+program's lines, bracketed by advancing lines. The program writes a counted
+line every 250 ms whoever holds the terminal, because the shell takes the
+terminal back as soon as a stop is reported: a program that wrote only while
+it held the terminal would be silent after `Stopped` whether or not it was
+ever parked. At most one line may follow `Stopped`: the program parks at its
+next return to EL0, so one write can still complete after the latch, the one
+it was inside or one it entered on another CPU before the stop reached it.
+After `fg` the scenario reads two lines, since the first may carry a `held`
+worked out before the stop. The program installs no handler, so this leg is
+the default stop of a Proc whose dispositions the kernel reads from the Pouch
+note table; the stop taken later at the EL0 return tail is the mask rung's.
+The line says `held` only while the
+program leads a group of its own and that group is the terminal's foreground
+group (`tcgetpgrp`), and the scenario types its key after reading one, so the
+key is typed at a job that can take it. The shell spawns a job,
+puts it in a group and then hands it the terminal, and a key typed before the
+last of those reaches the shell: `pty-4.exp` and `item10-ctrlc.exp` wait the
+same way on `debug-child fgtick` (`lc_expect_fgtick`). The group must be the
+program's own because a job is born in the shell's group, which holds the
+terminal (no spawn call takes a birth group; the shell's `setpgid` follows the
+spawn): "my group is the foreground group" is true before the handoff, false
+in the middle of it and true after it, and a tick from the first of those
+would be followed by a key typed in the second. `pty-4.exp` holds the token to
+its meaning with a job started in the background, which must write none until
+`fg`. The shell gives a background job a pipe for fd 0, so `debug-child fgtick`
+asks the terminal through the first of fd 0, 1 and 2 that reaches it, and
+says `FGNOTTY` when none does. A slave answers only members of its session,
+so a slave that answers is the controlling terminal; a master would answer
+anyone, and a job has none on those three; the query needs read rights on
+the fd, which the terminal fds a job inherits from the shell carry. Both
+waits of that leg before `fg` fail on `FGNOTTY`, because a job that refused
+is as quiet as one that waits.
 
 ## Referenced by
 
@@ -483,3 +546,52 @@ paths, or the first line of the ZOMBIE transition, which now records the
 departing holder in its space before the legate teardown and the orphan rule run.
 None touches sessions, process groups, the group note fan, the terminal seam or
 the job-control stop.
+## Interaction epochs on membership changes
+
+Successful setsid/setpgid invalidates any nomination of the changing process
+before publishing new sid/pgid, under lifecycle then pts. Successful terminal
+ACQUIRE/SET_FG also advances the pts epoch, including redundant calls. These
+operations never wait for compositor acknowledgement. Interaction CHECK samples
+membership and epoch together; the ordinary signal/foreground snapshot behavior
+is unchanged. See [[sub-kernel-pts]].
+
+## AS-2b admission (October 4)
+
+Private service identity capture uses the existing process-table walk lock and
+returns values only. It does not change foreground groups, signals or stopping.
+Exact address-space matching distinguishes an exec successor from the creator
+image even when stripes remains unchanged. No new sharing guard is active yet.
+
+## Private ring sharing and fork exclusion
+
+RFMEM's proc_alloc_in path now refuses while the source AS has a private-ring
+guard. Admission is serialized with setup under the AS lock, not a racy owner
+count precheck. Ordinary fork omits tagged ring VMAs; job-control semantics stay
+unchanged. Private mode is still unavailable to userspace.
+
+## Private worker budget lifetime
+
+ProcSqpollTicket serializes its charge/refund under the existing lifecycle lock,
+without a signal, wake, allocation or scheduler callback. Admission uses the
+ordinary thread-plus-SQPOLL limit and refuses a group already terminating. The
+private owner must invoke it outside Loom/protocol locks. This does not alter
+job-control ownership or stop/resume behavior; see [[sub-kernel-proc]].
+
+## 2026-10-07: flagged by co-tenancy, nothing owed (AS-R9)
+
+`kernel/proc.c` moved +6 lines since this dossier's date and `quaestor stale`
+flagged it, as it flags every owner of that file -- churn is measured per FILE,
+not per surface ([[chg-2026-08-15-stale-by-cotenancy]], which recorded the same
+disposition for this surface once before).
+
+The entire delta is ONE hunk: `handle_private_exec_latch(p)` plus its five-line
+comment inside `proc_exec_replace`. Checked by bounded token count against this
+dossier's own material rather than by eye:
+
+    proc_exec_replace        1 mention, in this dossier's own 2026-08-16 co-tenancy entry -- not in its material
+    handle_private_exec_latch / private_exec   0
+    close_on_exec                              0
+
+The single hit is this dossier's own prior record of the same disposition, which is the third time the same file has flagged it. Sessions, process groups, the group note fan, the terminal seam and the job-control stop are all untouched by the hunk. The fact is owed by [[sub-kernel-proc]], which owns
+`proc_exec_replace`, and it is recorded there. Dated current rather than left
+flagged, so the next session does not redo this check.

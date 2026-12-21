@@ -15,7 +15,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-09-23
+updated: 2026-11-11
 ---
 ## Purpose
 
@@ -143,7 +143,10 @@ prover keeps the maps-row equality and adds `size >= 8 MiB`, a 4 MiB
 `volatile` frame touched at both ends (fatal under 1 MiB), and every worker's
 `---p` row of exactly its `guardsize` immediately below its `stackaddr` in
 `/proc/<pid>/maps` — the guard VMA exists; `/pouch-hello-guard` proves it
-faults ([[sub-pouch-mem]]).
+faults ([[sub-pouch-mem]]). Each worker takes the table with one `read`, not
+stdio: the kernel renders it afresh on every read and the other workers'
+stacks are mapped and unmapped meanwhile, so 1 KiB refills would stitch rows
+from different tables and could count a guard row twice or not at all.
 
 ## Data structures
 
@@ -164,7 +167,7 @@ the normalization cannot sign-extend a negative into a near-`UINT32_MAX`
 
 - **[[inv-i9]] (consumer side).** Every pouch wait is a torpor
   `(addr, expected, timeout)` whose compare-and-register the kernel does
-  under `torpor_lock`; pouch's obligation is to pass an expected value it
+  under a bucket's lock; pouch's obligation is to pass an expected value it
   read before the decision to wait, which musl's futex idiom already
   guarantees. The F1 clamp bug was the one place pouch broke the contract
   — not by losing a wake, but by turning a legal wait into a spin.
@@ -188,7 +191,7 @@ disable the handoff and hang every `pthread_join`.
 A spawn is one syscall. An uncontended lock/unlock never enters the
 kernel (musl's userspace fast path is untouched). A contended wait is one
 torpor call; since the #343 lock-free mismatch return, a wait whose value
-already changed does not even take `torpor_lock`.
+already changed does not even take a bucket's lock.
 
 ## Prosecution
 
@@ -232,20 +235,59 @@ the caller's Proc).
 - The sched-failure early-exit branch is unexercised by
   `/pouch-hello-threads`.
 - `/pouch-hello-threads` reads the kernel's `threads:` line of
-  `/proc/<pid>/status` in two legs. exited-counted runs before any other thread
-  exists: four workers held behind a mutex cannot finish during a create, so
-  once joined all four are still counted (5 with main), the positive control
-  that the reading sees exited threads at all. join-churn then starts and joins
-  300 workers one after another, past `PROC_THREAD_MAX`, and requires 2..ncpu+1
-  counted afterwards: main, the last worker, and one worker per other CPU still
-  finishing when the last create ran. joey runs it as the system principal,
-  which the cap exempts, so only the count shows a leak there; with the in-Proc
-  reap disabled the leg read 310 (2026-10-20).
-- C11 `thrd_create` (the `start_c11` path) is patched but untested.
+  `/proc/<pid>/status` in three legs. The kernel frees an exited thread when
+  its CPU switches away from it ([[inv-i48]]), so a joined thread is counted
+  only while it finishes on its CPU. held-counted runs before any other thread
+  exists: four workers held behind a mutex are counted (5 with main), the
+  positive control that the reading sees the workers at all. exited-freed joins
+  them and, creating nothing, waits up to 5 s for the count to read 1; a kernel
+  that freed exited threads only at a create would leave all five. join-churn
+  starts and joins 300 workers one after another, past the old fixed cap of 256
+  (the budget is 4096 by default since thread-model C6), and
+  requires 1..ncpu counted afterwards: main and at most one worker per other
+  CPU still finishing. joey runs it as the system principal, which the cap
+  exempts, so only the count shows a leak there; with no reap at all the leg
+  read 310 (2026-10-20).
+- **A new thread starts with its creator's signal mask** (POSIX; thread-model
+  C7, operator vote 2026-10-29). `pthread_create` blocks every application
+  signal across `SYS_THREAD_SPAWN`, the kernel starts the thread with that mask,
+  and the thread's first act restores its creator's own: `start()` and
+  `start_c11()` call `__restore_sigs(&args->sig_mask)` (0065), where `start()`
+  used the `SYS_rt_sigprocmask` sentinel (ENOSYS) and so ran every thread
+  unmasked, and upstream's `start_c11()` restores nothing. The `mask` leg makes a
+  thread while main blocks SIGINT (it reads SIGINT blocked) and, as the control,
+  one while SIGINT is open (it reads it open). That leg reads the TLS shadow,
+  which `__restore_sigs` writes whatever the kernel did, so two more legs reach
+  past it (C7 audit r2 F2): `mask-c11` is the same pair through `thrd_create`
+  (the `start_c11` path, untested until then), and `mask-queued` is the kernel
+  half -- main catches SIGINT, blocks and raises it so it queues, makes and joins
+  a thread, and unblocks; the handler must run on main, where a newborn the
+  kernel started unmasked would have taken it at its first entry.
+- **`pthread_kill` names one thread since 0067 (thread-model C4, 2026-11-02).**
+  It was the `SYS_tkill` sentinel, so it answered ENOSYS, and `raise` posted a
+  process-directed note a peer could take, although POSIX makes `raise` the same as
+  `pthread_kill(pthread_self())`. Both now call `SYS_postnote_tid` (138), under the
+  killlock for `pthread_kill`. SIGABRT is `snare:abort`. Signal 0 posts nothing, a
+  signal with no note is EINVAL, and a `tty:*` one is EPERM. A blocked worker's wait rides the note out
+  ([[sub-kernel-notes]]'s seams), so `kill-blocked` asks only that the worker takes it
+  no later than the call's end. `kill-worker` (a spinning worker takes it, main does
+  not), `kill-masked` and `raise-masked` (a masked target keeps it while an open main
+  is left alone, and the unblock delivers) and `kill-answers` pin the rest; `kill-usr` is `kill-worker` with `SIGUSR1`, which has
+  its note since 0068 (2026-11-02), and `kill-answers` uses `SIGALRM` for a signal with none.
+  `mask-queued` moved to `kill(getpid())`: `raise` now waits on its own thread, which
+  no newborn can take from, so the leg would prove nothing.
+- **C11 `thrd_create` works since 0066 (2026-10-29).** Until then `start_c11()`
+  never registered `&__thread_list_lock` as clear_child_tid (0004 re-armed that
+  handoff in `start()` only, having replaced musl's `CLONE_CHILD_CLEARTID`
+  clone), so a C11 thread exited holding the thread-list lock and `thrd_join`,
+  and every later thread create, waited forever. `mask-c11` found it by hanging
+  C7's phase f boot; it had passed as "patched but untested" since 0004.
 
 ## Provenance
 
 [[chg-2026-05-23-p6-threads-b]] (0004 + [[adt-threads9b-r1]], 2 P1) →
 #111 / #112 (the tid ordering, kernel-side; see
 [[sub-kernel-thread]]) → [[chg-2026-07-20-g7a-sdl-seam]] (0022,
-`nanosleep` onto torpor for the SDL frame pacers).
+`nanosleep` onto torpor for the SDL frame pacers) →
+[[chg-2026-10-22-thread-model-c1]] (the `threads:` legs follow the free at the
+switch).

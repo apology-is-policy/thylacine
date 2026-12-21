@@ -65,57 +65,59 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**571 owned · 43 unowned · 614 files (92% owned) · ~10967 unswept lines.**
+**754 owned · 36 unowned · 790 files (95% owned) · ~12022 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **78 files, ~38699 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **101 files, ~51941 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
-| usr/warp-prove | 0 | 1 | 4349 |
-| kernel | 132 | 13 | 2001 |
-| usr/pouch-hello | 24 | 14 | 1751 |
+| usr/warp-prove | 0 | 1 | 6348 |
+| usr/pouch-hello | 26 | 13 | 2005 |
 | usr/ports | 19 | 5 | 1691 |
-| usr/kaua-term | 3 | 1 | 276 |
+| kernel | 196 | 10 | 1237 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
-| usr/libthyla-rs | 29 | 1 | 196 |
+| usr/libthyla-rs | 37 | 1 | 196 |
 | arch | 41 | 2 | 146 |
-| usr/susp-mask-child | 0 | 1 | 139 |
-| usr/lib | 70 | 1 | 72 |
+| usr/lib | 131 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
-| usr/tapestryd | 8 | 2 | 21 |
+| usr/tapestryd | 18 | 1 | 2 |
 | mm | 8 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
-| usr/coreutils | 67 | 0 | 0 |
-| usr/corvus | 2 | 0 | 0 |
+| usr/coreutils | 69 | 0 | 0 |
+| usr/corvus | 4 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
 | usr/diorama | 2 | 0 | 0 |
 | usr/gallery | 2 | 0 | 0 |
 | usr/halcyon | 2 | 0 | 0 |
-| usr/halcyond | 32 | 0 | 0 |
+| usr/halcyond | 45 | 0 | 0 |
 | usr/haul | 6 | 0 | 0 |
 | usr/httpd | 1 | 0 | 0 |
 | usr/https | 1 | 0 | 0 |
 | usr/imperium | 1 | 0 | 0 |
 | usr/joey | 1 | 0 | 0 |
+| usr/kaua-term | 4 | 0 | 0 |
 | usr/lantern | 4 | 0 | 0 |
-| usr/lictor | 25 | 0 | 0 |
+| usr/lictor | 35 | 0 | 0 |
 | usr/login | 1 | 0 | 0 |
+| usr/loom-fixture | 1 | 0 | 0 |
 | usr/loom-stress | 1 | 0 | 0 |
 | usr/manual | 7 | 0 | 0 |
 | usr/muster | 2 | 0 | 0 |
 | usr/net-echo | 1 | 0 | 0 |
 | usr/netd | 3 | 0 | 0 |
 | usr/netdev-driver | 1 | 0 | 0 |
+| usr/newns | 1 | 0 | 0 |
 | usr/nocturne-vol | 1 | 0 | 0 |
 | usr/nocturned | 3 | 0 | 0 |
-| usr/nora | 13 | 0 | 0 |
+| usr/nora | 14 | 0 | 0 |
 | usr/protect-guard-child | 1 | 0 | 0 |
 | usr/prowl | 3 | 0 | 0 |
 | usr/ptyfs | 2 | 0 | 0 |
 | usr/ptyhost | 1 | 0 | 0 |
 | usr/quarry | 1 | 0 | 0 |
 | usr/sntp | 1 | 0 | 0 |
-| usr/utopia | 30 | 0 | 0 |
+| usr/susp-mask-child | 1 | 0 | 0 |
+| usr/utopia | 32 | 0 | 0 |
 | usr/view | 2 | 0 | 0 |
 | usr/virtio-blk-rw | 1 | 0 | 0 |
 | usr/virtio-gpu | 1 | 0 | 0 |
@@ -123,6 +125,7 @@ Excluded as harness and counted here rather than dropped: **78 files, ~38699 lin
 | usr/virtio-mmio-source | 1 | 0 | 0 |
 | usr/virtio-net-arp | 1 | 0 | 0 |
 | usr/virtio-net-loop | 1 | 0 | 0 |
+| usr/virtio-serial | 4 | 0 | 0 |
 | usr/viv | 2 | 0 | 0 |
 | usr/warden | 1 | 0 | 0 |
 
@@ -130,40 +133,34 @@ Excluded as harness and counted here rather than dropped: **78 files, ~38699 lin
 
 | file | lines |
 |---|---:|
-| usr/warp-prove/src/main.rs | 4349 |
+| usr/warp-prove/src/main.rs | 6348 |
 | usr/ports/gnumake/config.h | 1357 |
-| kernel/include/thylacine/errno.h | 419 |
-| usr/pouch-hello/pouch-hello-net.c | 293 |
-| kernel/include/thylacine/smp.h | 282 |
+| usr/pouch-hello/pouch-hello-net.c | 618 |
+| kernel/include/thylacine/spinlock.h | 287 |
 | usr/pouch-hello/pouch-hello.c | 277 |
-| usr/kaua-term/src/cmdline.rs | 276 |
-| kernel/include/thylacine/spinlock.h | 275 |
+| kernel/include/thylacine/smp.h | 274 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 262 |
 | usr/pouch-hello/pouch-hello-pty.c | 231 |
-| kernel/include/thylacine/context.h | 201 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |
 | usr/ports/gnumake/generated/glob.h | 163 |
-| kernel/include/thylacine/9p_srvconn_transport.h | 160 |
-| kernel/cpio.c | 152 |
-| usr/susp-mask-child/src/main.rs | 139 |
+| kernel/cpio.c | 154 |
 | usr/pouch-hello/pouch-hello-reentry.c | 133 |
 | usr/pouch-hello/pouch-hello-mallocng-torture.c | 126 |
-| kernel/include/thylacine/9p_transport_loopback.h | 99 |
-| kernel/include/thylacine/9p_transport_mq.h | 96 |
+| kernel/include/thylacine/9p_transport_loopback.h | 102 |
+| kernel/include/thylacine/9p_transport_mq.h | 99 |
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
-| kernel/include/thylacine/9p_spoor_transport.h | 85 |
+| kernel/include/thylacine/9p_spoor_transport.h | 87 |
 | usr/pouch-hello/pouch-hello-getrandom.c | 79 |
 | arch/arm64/psci.c | 78 |
 | kernel/include/thylacine/vdso.h | 73 |
 | usr/lib/pouch/compiler-rt/aarch64-thylacine.c | 72 |
-| usr/pouch-hello/pouch-hello-susp.c | 71 |
 | arch/arm64/psci.h | 68 |
 | kernel/vdso.c | 68 |
 | usr/ports/gnumake/generated/fnmatch.h | 64 |
 | usr/pouch-hello/pouch-hello-printf.c | 64 |
+| kernel/include/thylacine/cpio.h | 63 |
 | usr/bus-probe-child/src/main.rs | 63 |
-| kernel/include/thylacine/cpio.h | 61 |
 | usr/ports/rust/r1-hello/src/main.rs | 60 |
 | usr/pouch-hello/pouch-hello-env.c | 57 |
 | usr/pouch-hello/pouch-hello-argv.c | 51 |
@@ -171,6 +168,5 @@ Excluded as harness and counted here rather than dropped: **78 files, ~38699 lin
 | usr/pouch-hello/pouch-hello-stdio.c | 42 |
 | usr/pouch-hello/pouch-hello-fault.c | 40 |
 | kernel/include/thylacine/types.h | 30 |
-| usr/tapestryd/src/lib.rs | 19 |
 | usr/tapestryd/src/skein.rs | 2 |
 <!-- generated:end -->

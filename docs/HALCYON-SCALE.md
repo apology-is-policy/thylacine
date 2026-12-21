@@ -87,31 +87,56 @@ processes that paint chrome and glyphs, and what the bakes need.
   wins when they disagree beyond one step (a monitor lying about one
   axis must not blow the other up).
 - **From the EDID**, negotiated (the driver acks `F_EDID` when offered)
-  and read once at boot after `GET_DISPLAY_INFO` and again on `mode
-  auto`: `VIRTIO_GPU_CMD_GET_EDID` for scanout 0 -> `virtio_gpu_resp_edid
+  and read once at boot after `GET_DISPLAY_INFO`, again on `mode
+  auto`, and after every display event (`docs/AURORA-CONFIG.md` 3.4):
+  `VIRTIO_GPU_CMD_GET_EDID` for scanout 0 -> `virtio_gpu_resp_edid
   { size, edid[1024] }`. The size in millimetres comes from the FIRST
   detailed timing descriptor (bytes 54.., image size = byte 66 | (byte
   68 >> 4) << 8 by byte 67 | (byte 68 & 0xF) << 8), falling back to the
   basic parameters' centimetres (bytes 21, 22) x 10. A missing feature,
-  a refused command, a size of 0 or over 2000 mm on either axis, or a
+  a refused command, a size of 0 or over 2000 mm on either axis, an
+  aspect ratio written where the size goes (16:9 or 16:10 as centimetres,
+  millimetres or tenths of them; added 2026-11-12 under the operator's
+  standing authorization of 2026-09-01 -- there are displays that do
+  this, the "size" reads as hundreds of DPI, and mutter's
+  `calculate_scale` gives such a monitor 1.0), or a
   checksum that fails is a GARBAGE EDID and yields 100 -- fail-safe to
   the 1.0 the whole tree is built and gated at, said once on the boot
   line with the raw millimetres.
 - **Overrides, in precedence order**: the `scale <pct>` ctl verb (section
-  4) beats everything for the rest of the session; `scale auto`
-  re-derives. The user's `/env/HALCYON_SCALE` is not a third source: the
-  session compositor reads it at start and WRITES the verb (section 6).
+  4) beats everything until it is replaced or put down; `scale auto`
+  puts it down and re-derives. An override is the seat's, not a
+  session's: the compositor keeps it across a logout, so every session
+  that declares itself states its scale at its start (section 6) and the
+  override of the one before it ends there; one that does not, or whose
+  statement is refused, leaves it standing, as the login screen between
+  two sessions does. The user's `/env/HALCYON_SCALE` is not a third
+  source: the session compositor reads it at start and WRITES the verb
+  (section 6).
 - **The platform's declaration** (SC-5, 2026-09-08): `thylacine.scale=<pct>`
   on the kernel command line, read ONCE at boot from `/hw/chosen/bootargs`
   (the channel joey's opt-outs and aurora's display mode already ride;
   QEMU's `-append`). When present and one of the five values it IS the
-  derived scale -- `scale auto` and a `mode` change return to it, not to
-  the EDID -- because a declaration outranks a measurement: it exists for
+  derived scale (carried to the mode that stands: the second paragraph
+  after this one) -- `scale auto` and a `mode` change return to it, not
+  to the EDID -- because a declaration outranks a measurement: it exists for
   the display whose EDID cannot say (QEMU's synthetic one claims 100 DPI at
-  any size -- the cocoa backend passes no physical size and virtio-gpu has
-  no DPI property -- so a 2560x1600 scanout shown 1:1 on a retina panel
-  derived 100 and cost four chords per boot) and for the panel whose EDID
-  lies. Prior art: plan9.ini's `monitor=`/`vgasize=` (the boot side
+  any size -- the guest of a cocoa window is told no physical size at its
+  start and virtio-gpu has no DPI property -- so a 2560x1600 scanout shown
+  1:1 on a retina panel derived 100 and cost four chords per boot) and for
+  the panel whose EDID lies. (QEMU's source, `ui/cocoa.m` at v10.0.2 and at
+  v11.1.3, does fill the millimetres, from the window's share of the host's
+  screen. Measured 2026-11-13 under 10.0.2, the QEMU `tools/run-vm.sh`
+  runs: the guest of a cocoa window with `THYLACINE_HIDPI=1` read `edid
+  650x406 mm for 2560x1600 px` at its start, which is the synthetic 100
+  DPI, and was told of no display in that whole boot. Read in that
+  version's source and not shown by a run: the report at the start is made
+  before the application has finished launching, where `updateUIInfo`
+  drops it (`ui/cocoa.m:698`, called from `:2152`), and after it only a
+  resize, a change of screen or a choice of console reports. Not
+  measured: what a guest reads once the window is resized or moved to
+  another screen, and any of it under 11.) Prior art: plan9.ini's
+  `monitor=`/`vgasize=` (the boot side
   declares the display; the component that owns the decision reads it),
   Linux's `video=` parameter, Fuchsia's board-level `display_pixel_density`
   (a device-tier declaration that outranks the EDID). Not a pool file: the
@@ -121,6 +146,92 @@ processes that paint chrome and glyphs, and what the bakes need.
   it from `THYLACINE_SCALE=<pct>`; `THYLACINE_HIDPI=1` implies 200 unless
   told otherwise; nothing is emitted otherwise, so every gate at 1.0 is
   untouched. The boot line names the source: `scale 200 (declared)`.
+  Lictor's trusted screen reads the same declaration, and the EDID after it,
+  by itself, at its own start and after each change of its display, and
+  draws at the nearest whole scale
+  (`docs/GRAPHICAL-SAK-OWNERSHIP.md`, "The trusted screen's scale"); the verb
+  and the session's setting do not reach it.
+
+  **Carried to the mode (amended twice on 2026-11-12 under the operator's
+  standing authorization of 2026-09-01).** The declaration is the
+  DISPLAY's: it stands in for the millimetres the EDID cannot say, and it
+  is carried to a mode as millimetres carry themselves (half the pixels
+  over the same millimetres are half the DPI). The display is the host's
+  rect, in its pixels, as the compositor last read it: at boot, by `mode
+  auto`, and at every display event, whether the mode follows the host or
+  is pinned (`docs/AURORA-CONFIG.md` 3.4). The host is taken to show the
+  mode whole on that rect and as large as it goes, keeping its shape, so
+  the side that fills the rect says how large a pixel of the mode is: the
+  derived scale is the declaration times the larger of the mode's width
+  over the rect's and its height over the rect's, brought to the nearest
+  of the five values (`libhalcyon::display::carried_pct`). A 5120x2880
+  display declared at 200 whose mode is 2560x1440 derives 100, which is
+  what Lictor's trusted screen reads for that mode; 1024x768 on 2000x1280
+  fills its height, 768 rows of 1280, and derives 125. At the rect's own
+  size the factor is one and the declaration stands as it is. The boot
+  line still says `(declared)`; the number beside it is the carried one.
+
+  The first amendment carried the declaration through a mode the
+  compositor FITTED from the rect. Before it the declaration stood
+  unchanged through the fit, and such a session came up with everything
+  at twice its size (seen in a guest 2026-11-12: `mode 2560x1440 for a
+  display of 5120x2880` beside `scale 200 (declared)`). The second
+  carries it to a mode ASKED FOR BY SIZE as well (`mode W H`, aurora's
+  startup push of a persisted mode), which had kept the declaration as it
+  was. That was right only for a host that shows such a mode a pixel to a
+  pixel. QEMU's own window does not under `THYLACINE_HIDPI=1`
+  (zoom-to-fit keeps the window and scales the mode): a 1280x800 mode
+  picked in a 2560x1600 window declared at 200 was drawn at 200 and then
+  enlarged twice over. It also set the two sources against each other: a
+  scale from the EDID has always followed a mode asked for by size,
+  because the millimetres stay and the pixels change. The second
+  amendment also has a display event under a PINNED mode read the display
+  again, rect and EDID, and derive the scale again from them, for either
+  source; the mode stands. Before it that scale stood until something
+  else derived one, so a window resized, or moved to another display,
+  under a mode picked by size kept the old scale. (The Mac app declares
+  nothing: it tells the guest its window in pixels and in millimetres, so
+  its scale is the EDID's. An earlier text of this section named it among
+  the hosts where a mode asked for by size comes out enlarged. That was
+  wrong; what was wrong under the app is the pinned case.) An override
+  (the verb, the chord) stands through all of it, as before.
+
+  Prior art: mutter works a default scale out per monitor MODE, from that
+  mode's pixels over the panel's size (`calculate_scale`), and keeps a
+  scale the user chose; macOS gives each display mode a size in points
+  and one in pixels, and documents that the backing scale "can vary based
+  on the configured display mode"; Parallels' Scaled setting runs the
+  guest at half the Retina panel's pixels a side at 100 percent, and its
+  Best for Retina at all of them at 200; Plan 9 from User Space reads the
+  display's density again at every `getwindow`, so at every resize, and
+  its macOS devdraw when the window's backing changes; a Linux guest's
+  virtio-gpu driver answers the display event by reading the EDID and the
+  display info again. Original Plan 9 has no scale to carry.
+
+  What the carry does not reach (recorded 2026-11-12, the second audit
+  round on it; the third item rewritten with the second amendment):
+  - **The floor.** A scale is never under 100, so under a mode at half its
+    display a declaration of 100, 125, 150 or 175 gives a session at 2,
+    1.6, 1.33 and 1.14 times the size declared. Only 200 halves exactly.
+  - **The trusted screen fits by its own bound.** Lictor keeps a display
+    that tapestryd must halve (3840x2160 or 3456x2160 under the 64 MiB
+    weave). There a declaration of 100 or 125 has the session at twice
+    the trusted screen's size; from 150 the two agree. Where both fit
+    the same mode they agree at every declaration.
+  - **A host that does not fill its rect with the mode.** The carry takes
+    it that a mode smaller than the rect is enlarged to it. A host that
+    shows such a mode a pixel to a pixel, in the middle of a rect it goes
+    on reporting, has the session at the mode's share of the declaration:
+    too small. None this is run under does. QEMU 11's own window without
+    zoom-to-fit takes the mode's size in its backing pixels and reports
+    that as its rect (read in its source at v11.1.3, not measured), so
+    the factor is one; with zoom-to-fit, and in the Mac app, the mode is
+    enlarged to the rect. (QEMU 10's window reports
+    its size in points, `ui/cocoa.m` before 11.0: on a Retina panel its
+    rect is half the pixels it shows, and a declaration made for the
+    panel is wrong there for every mode.) A push of the mode that already
+    stands changes neither the mode nor the scale; the verb pins it all
+    the same.
 
 ## 4. The authority and the channel
 
@@ -204,12 +315,31 @@ LOGICAL pixels, scaled at the carve like the rest.
   cleared (heights depend on metrics now), every tile reflowed and its
   pts resized, chrome + status + menu repainted at their new surface
   sizes (the CONFIGUREs deliver those).
-- **The user's override**: `/env/HALCYON_SCALE=<pct>` (the `/env` device;
-  halcyond already reads `HALCYON_SESSION` and `HALCYON_PALETTE` there)
-  -- the session compositor writes `scale <pct>` once at start, after
-  `session on`. It is a preference, not a source: the compositor stays
-  the authority and the ctl the channel, so the carve and the paint can
-  never disagree.
+- **The session states its scale**: the session compositor writes the
+  verb once at start, after `session on`, whatever the user's word in
+  `/env/HALCYON_SCALE` (the `/env` device; halcyond already reads
+  `HALCYON_SESSION` and `HALCYON_PALETTE` there): `scale <pct>` when it
+  holds one of the five values; `scale auto` when it is absent, empty or
+  the word `auto`; `scale auto` and a line said when it holds anything
+  else (`libhalcyon::scale::stated`, host-tested). It is a preference,
+  not a source: the compositor stays the authority and the ctl the
+  channel, so the carve and the paint can never disagree.
+- **Why it is written with no preference to send** (2026-11-13, ratified
+  under the standing 2026-09-01 authorization): an override outlives the
+  session that set it (section 3), and until this rule nothing sent
+  `scale auto` -- a chord's step, or one user's preference, stood for
+  whoever logged in next. The rule is the tree's own twice over: login
+  resets the palette before every session's push so that the push of the
+  session before dies there (AURORA-CONFIG 3.2, reset-first), and the
+  session forwards the motion preference even when it agrees with the
+  default, because a preference sent only when it differs cannot be told
+  from silence. Turned down: the compositor putting the override down when
+  the session departs (that step runs while login prints its prompt and
+  says nothing, and it would make the compositor a second writer of what
+  a session states); an override per session beside one for the console
+  (two levels where one statement does). The limit: between two sessions
+  the last override stands on the login screen. Witness:
+  `tools/interactive/ls-halcyon-scale-session.exp`.
 - **A live control**: two chord actions, `ScaleStep(+1)` / `ScaleStep(-1)`
   (one 25% step, clamped) and `ScaleReset` (`scale auto`), on the RUNTIME
   chord table (`chords.rs`; remappable by the gated `chord` verb like the
@@ -301,3 +431,5 @@ LOGICAL pixels, scaled at the carve like the rest.
   the platform's declaration `thylacine.scale=<pct>` (section 3) as the
   derived scale's first source, so a HiDPI guest boots at 2.0 without the
   four chords; `scale auto` returns to the declaration, not the EDID.
+  (Since 2026-11-12 a fitted mode carries the declaration by its factor:
+  section 3.)

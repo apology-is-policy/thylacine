@@ -149,6 +149,70 @@ impl File {
         Self::open_create_at_path(path.as_ref(), T_OWRITE | T_OTRUNC, true, false, 0o644)
     }
 
+    /// Close the file and report what the close reports: a write the server
+    /// had not yet taken (dev9p's write-behind) fails here, where dropping the
+    /// `File` would lose the error.
+    pub fn close(self) -> Result<()> {
+        let fd = self.handle.raw();
+        core::mem::forget(self);
+        // SAFETY: fd is this File's live handle; forgetting `self` keeps its
+        // Drop from closing the slot a second time.
+        let rc = unsafe { t_close(fd as i64) };
+        Error::from_syscall_return(rc).map(|_| ())
+    }
+
+    /// Flush the file's data and metadata to stable storage (SYS_FSYNC). A write
+    /// the server had not taken fails here. A handle opened only for reading
+    /// will do, a directory's included: syncing one makes a rename in it
+    /// durable.
+    pub fn sync_all(&self) -> Result<()> {
+        // SAFETY: a live handle; datasync 0 asks for the metadata too.
+        let rc = unsafe { crate::t_fsync(self.handle.raw() as i64, 0) };
+        Error::from_syscall_return(rc).map(|_| ())
+    }
+
+    // Descriptor-relative operations. `self` is a directory handle (`T_OPATH`
+    // carries the write right `unlink_at` and `rename_at` need); `name` is
+    // resolved from it, never from a path walked again, so a link swapped in
+    // above the directory cannot redirect the operation.
+
+    /// Open `name` relative to this directory with `omode`; `T_OPATH |
+    /// T_ONOFOLLOW` opens a final link itself.
+    pub fn open_at(&self, name: &str, omode: u32) -> Result<File> {
+        // SAFETY: name is a valid &str (ptr+len); self is a live handle.
+        let rc = unsafe { t_open(self.handle.raw() as i64, name.as_ptr(), name.len(), omode) };
+        let fd = Error::from_syscall_return(rc)?;
+        Ok(File {
+            handle: Handle::from_raw(fd as i32, Rights::READ | Rights::WRITE | Rights::TRANSFER),
+        })
+    }
+
+    /// Remove the entry `name` from this directory: an empty directory when
+    /// `dir`, otherwise anything that is not a directory (a link itself).
+    pub fn unlink_at(&self, name: &str, dir: bool) -> Result<()> {
+        let flags = if dir { crate::T_UNLINK_REMOVEDIR } else { 0 };
+        // SAFETY: name is a valid &str (ptr+len); self is a live handle.
+        let rc = unsafe { crate::t_unlink(self.handle.raw() as i64, name.as_ptr(), name.len(), flags) };
+        Error::from_syscall_return(rc).map(|_| ())
+    }
+
+    /// Rename `old` in this directory to `new` in `to`, replacing what `new`
+    /// names atomically. One device only: two answer `CrossesDevices`.
+    pub fn rename_at(&self, old: &str, to: &File, new: &str) -> Result<()> {
+        // SAFETY: both names are valid &str (ptr+len); both handles are live.
+        let rc = unsafe {
+            crate::t_rename(
+                self.handle.raw() as i64,
+                old.as_ptr(),
+                old.len(),
+                to.handle.raw() as i64,
+                new.as_ptr(),
+                new.len(),
+            )
+        };
+        Error::from_syscall_return(rc).map(|_| ())
+    }
+
     /// The underlying raw handle index. For interop with code that
     /// passes raw `fd`s through other syscalls; libthyla-rs callers
     /// should prefer `Read`/`Write`/`Seek`.
@@ -166,6 +230,16 @@ impl File {
     #[inline]
     pub fn rights(&self) -> Rights {
         self.handle.rights()
+    }
+
+    /// Own a second handle to this same open object, with the same rights.
+    /// Offset and open-object state are shared; closing either handle leaves
+    /// the other live. The kernel refuses any stale or overstated rights.
+    pub fn try_clone(&self) -> Result<File> {
+        let fd = Error::from_syscall_return(unsafe {
+            crate::t_dup(self.as_raw_fd() as i64, self.rights().bits())
+        })?;
+        Ok(File::from_raw_handle(Handle::from_raw(fd as i32, self.rights())))
     }
 
     /// Fetch the file's metadata via SYS_FSTAT.

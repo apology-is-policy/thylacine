@@ -38,21 +38,6 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
-s64 sys_read_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len);
-s64 sys_write_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len);
-s64 sys_fstat_for_proc(struct Proc *p, u64 hraw, struct t_stat *out_k);
-
-void test_syscall_dispatch_unknown(void);
-void test_syscall_dispatch_puts_smoke(void);
-void test_syscall_dispatch_exits_ok(void);
-void test_syscall_dispatch_exits_fail(void);
-void test_syscall_dispatch_exit_group_code(void);
-void test_syscall_dispatch_args_in_x0_to_x5(void);
-void test_syscall_dispatch_set_tid_address(void);
-void test_syscall_opath_walkonly_no_byte_io(void);
-void test_syscall_dispatch_symlink_reads(void);
-void test_syscall_fstat_errnos(void);
-
 void test_syscall_dispatch_unknown(void) {
     struct exception_context ctx;
     for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
@@ -69,6 +54,80 @@ void test_syscall_dispatch_unknown(void) {
     TEST_SYSCALL_DISPATCH(&ctx);
     TEST_EXPECT_EQ((s64)ctx.regs[0], -(s64)T_E_NOSYS,
         "SYS_GETPID with bit 32 set is an unknown number");
+}
+
+// 26, 30 and 43 hold no native syscall on this tree, and 129..141 are all assigned,
+// with SYS_NOTE_DISPOSE at 139 under its own collision assert in vivarium.c. A
+// native number assigned in a hole needs that argument too, so the holes are pinned
+// here -- by the unknown arm's own
+// counter, not by the answer: a handler landing in one could refuse zeroed arguments
+// the same way. A native number assigned in one fails this test; the fix is a
+// per-number collision assert for each vivarium row at that number, and then this pin
+// moves. The suite runs before init, so the only unknown calls in flight are the ones
+// tests make.
+void test_syscall_native_holes_unassigned(void) {
+    static const u64 holes[] = { 26, 30, 43 };
+    for (u64 k = 0; k < sizeof(holes) / sizeof(holes[0]); k++) {
+        struct exception_context hc;
+        for (int i = 0; i < 31; i++) hc.regs[i] = 0;
+        hc.regs[8] = holes[k];
+        u64 was = syscall_unknown_count();
+        TEST_SYSCALL_DISPATCH(&hc);
+        TEST_EXPECT_EQ(syscall_unknown_count() - was, 1ull,
+            "a native number the table leaves empty must reach the unknown arm");
+        TEST_EXPECT_EQ((s64)hc.regs[0], -(s64)T_E_NOSYS,
+            "and answer the unknown arm's ENOSYS");
+    }
+
+    // The control one variable away: 134 IS assigned, and from this kernel
+    // thread it stops at the factory-role gate without touching the unknown
+    // arm. Without it the loop above is satisfied by a dispatcher that counts
+    // every call as unknown.
+    struct exception_context ctx;
+    for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
+    ctx.regs[8] = SYS_SRV_REGISTRY_NEW;
+    u64 before = syscall_unknown_count();
+    TEST_SYSCALL_DISPATCH(&ctx);
+    TEST_EXPECT_EQ(syscall_unknown_count() - before, 0ull,
+        "134 is SYS_SRV_REGISTRY_NEW: it never reaches the unknown arm");
+    TEST_EXPECT_EQ((s64)ctx.regs[0], (s64)-T_E_ACCES,
+        "134 is SYS_SRV_REGISTRY_NEW: its role gate answers, not the unknown arm");
+
+    for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
+    ctx.regs[8] = SYS_POSTNOTE_TID;
+    before = syscall_unknown_count();
+    TEST_SYSCALL_DISPATCH(&ctx);
+    TEST_EXPECT_EQ(syscall_unknown_count() - before, 0ull,
+        "138 is SYS_POSTNOTE_TID: it never reaches the unknown arm");
+    TEST_EXPECT_EQ((s64)ctx.regs[0], (s64)-T_E_INVAL,
+        "138 is SYS_POSTNOTE_TID: an empty name is its own refusal");
+
+    for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
+    ctx.regs[8] = SYS_ACCOUNT;
+    before = syscall_unknown_count();
+    TEST_SYSCALL_DISPATCH(&ctx);
+    TEST_EXPECT_EQ(syscall_unknown_count() - before, 0ull,
+        "140 is SYS_ACCOUNT: it never reaches the unknown arm");
+    TEST_EXPECT_EQ((s64)ctx.regs[0], (s64)-T_E_INVAL,
+        "140 is SYS_ACCOUNT: operation 0 is its own refusal");
+
+    for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
+    ctx.regs[8] = SYS_NOTE_DISPOSE;
+    before = syscall_unknown_count();
+    TEST_SYSCALL_DISPATCH(&ctx);
+    TEST_EXPECT_EQ(syscall_unknown_count() - before, 0ull,
+        "139 is SYS_NOTE_DISPOSE: it never reaches the unknown arm");
+    TEST_EXPECT_EQ((s64)ctx.regs[0], (s64)-T_E_INVAL,
+        "139 is SYS_NOTE_DISPOSE: an empty name is its own refusal");
+
+    for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
+    ctx.regs[8] = SYS_NOTE_WAIT;
+    before = syscall_unknown_count();
+    TEST_SYSCALL_DISPATCH(&ctx);
+    TEST_EXPECT_EQ(syscall_unknown_count() - before, 0ull,
+        "141 is SYS_NOTE_WAIT: it never reaches the unknown arm");
+    TEST_EXPECT_EQ((s64)ctx.regs[0], (s64)-T_E_INVAL,
+        "141 is SYS_NOTE_WAIT: a suspend with a timeout is its own refusal");
 }
 
 void test_syscall_dispatch_puts_smoke(void) {

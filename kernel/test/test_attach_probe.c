@@ -16,7 +16,7 @@
 //        responder loop reads framed Tmsgs from rx, builds Rmsgs,
 //        writes them to tx. Loop exits on rx EOF (when the probe
 //        closes its tx_fd).
-//     3. rfork(RFPROC, probe_exec_thunk, &args) — userspace probe
+//     3. rfork(RFPROC, probe_exec_thunk, args) — userspace probe
 //        Proc. The thunk INSTALLS c2s_wr as KOBJ_SPOOR fd 0 and
 //        s2c_rd as fd 1 in the probe's handle table BEFORE
 //        exec_setup → the probe's main() finds the transport fds
@@ -68,13 +68,6 @@
 #include "../../arch/arm64/uart.h"
 
 #include <thylacine/9p_wire.h>
-
-void test_attach_probe_round_trip(void);
-
-// attach-probe ≈ 15 KiB at the current libt + inline-stub footprint.
-// 32 KiB cap matches the /pipe-probe headroom.
-#define ATTACH_PROBE_BLOB_MAX 32768
-static _Alignas(16) u8 g_attach_probe_blob[ATTACH_PROBE_BLOB_MAX];
 
 // =============================================================================
 // Kernel-thread 9P responder.
@@ -298,7 +291,7 @@ static void responder_thread_entry(void) {
     // park left this thread RUNNABLE forever -- the scheduler ran it on every
     // CPU (work-steal bounced it), pinning all cores at idle.
     (void)spin_lock_irqsave(NULL);
-    current_thread()->state = THREAD_EXITING;
+    thread_kthread_retire();   // the EXITING commit, under its Proc's threads_lock
     __atomic_store_n(&g_responder_exited, true, __ATOMIC_RELEASE);
     sched();
     extinction("responder_thread_entry: returned from terminal sched");
@@ -377,20 +370,13 @@ static void attach_probe_exec_thunk(void *arg) {
 // =============================================================================
 
 void test_attach_probe_round_trip(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = devramfs_lookup("bin/attach-probe", &cpio_blob, &size);
-    if (rc != 0) {
-        uart_puts("    [skip] /bin/attach-probe not in ramfs (build with: tools/build.sh all)\n");
-        return;
-    }
-
-    TEST_ASSERT(size <= ATTACH_PROBE_BLOB_MAX,
-                "attach-probe binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_attach_probe_blob[i] = src[i];
+    int rc = test_probe_stage("bin/attach-probe", &staged, &size);
+    if (rc != 0) return;
+    struct attach_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /attach-probe size=");
     uart_putdec((u64)size);
@@ -438,20 +424,26 @@ void test_attach_probe_round_trip(void) {
     g_responder_n_uname      = 0xDEADBEEFu;
     __atomic_store_n(&g_responder_exited, false, __ATOMIC_RELAXED);
 
-    struct Thread *responder = thread_create(kproc(), responder_thread_entry);
+    struct Thread *responder = test_kthread_create(responder_thread_entry);
     TEST_ASSERT(responder != NULL, "thread_create responder");
     ready(responder);
 
     // 3. rfork the probe Proc + exec. Handle_alloc inside the thunk
     //    consumes the c2s_wr / s2c_rd refs.
-    struct attach_probe_exec_args args = {
-        .blob         = g_attach_probe_blob,
+    *args = (struct attach_probe_exec_args){
+        .blob         = staged,
         .size         = size,
         .tx_for_probe = c2s_wr,
         .rx_for_probe = s2c_rd,
     };
 
-    int pid = rfork(RFPROC, attach_probe_exec_thunk, &args);
+    int pid = rfork(RFPROC, attach_probe_exec_thunk, args);
+    if (pid <= 0) {
+        // The thunk never ran, so the probe's two ends are still ours: closing them
+        // gives the responder its end of file, and it exits rather than read forever.
+        spoor_clunk(c2s_wr);
+        spoor_clunk(s2c_rd);
+    }
     TEST_ASSERT(pid > 0, "rfork failed for /attach-probe");
 
     int status = -42;

@@ -3,13 +3,13 @@ id: sub-kernel-sched-smp
 type: sub
 parent: moc-kernel-scheduling
 title: "The SMP protocol — on_cpu, work-stealing, the idle, and the tickless park"
-code: ["kernel/sched.c", "kernel/smp.c", "arch/arm64/context.S"]
+code: ["kernel/sched.c", "kernel/smp.c", "arch/arm64/context.S", "kernel/include/thylacine/context.h"]
 audit: hard
-guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9]
-validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, gate-smp]
+guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
+validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-08-14
+updated: 2026-11-20
 ---
 ## Purpose
 
@@ -33,14 +33,24 @@ between two steps of a sequence that reads, in source, like a single act.
   but "wait". The only inter-CPU edge that guards context reuse is the
   RELEASE-clear paired with an ACQUIRE-load.
 - A CPU-pinned Thread (`cpu_pinned`) never migrates. Every per-CPU idle
-  and `kthread` are pinned.
+  and `kthread` are pinned. A wake reads `last_cpu` for its home and not the
+  waker's CPU, which is what `ready()` hands `select_target_cpu`. `ready_on`
+  extincts on a pinned thread placed off the CPU it last ran on, and sends its wake
+  IPI past the gate that keeps parked secondaries quiet in the test phase, since an
+  idle peer cannot steal it and a parked secondary has no tick to find it.
 - An idle CPU announces itself (`idle_in_wfi`) **before** it parks, so a
   peer that places work either sees the announcement and kicks it, or the
   IPI it sends lands pending and the WFI exits on it. This is
   register-then-observe, and it is [[inv-i9]] on the placement path.
-- Secondary CPUs are quiescent during the in-kernel test phase: no
-  self-wake, no stealing, no timer. Production turns all three on at one
-  transition point.
+- In production an idle CPU looks for work **before** it parks: it parks
+  over neither its own queue nor a peer's stealable thread, only over work
+  it cannot take (pinned, or behind a peer lock it could not try-take) or
+  work that arrived after its look and was announced to another idle peer.
+- Secondary CPUs are quiescent during the in-kernel test phase because
+  nothing wakes them: no timer, no notify IPI (so no push placement, no
+  busy-side kick, no newidle pull). Stealing itself is not gated, so a
+  secondary that a test wakes may steal. Production turns the wakes on at
+  the transition after the suite.
 
 ## Mechanism
 
@@ -51,17 +61,36 @@ between two steps of a sequence that reads, in source, like a single act.
    harmless).
 2. `cs->prev_to_clear_on_cpu = prev` and `cs->pending_release_lock = &cs->lock`
    — two handoffs parked in the *CPU's* slot, not the thread's.
-3. `cpu_switch_context(&prev->ctx, &next->ctx)`.
+3. `cpu_switch_context(&prev->ctx, &next->ctx)`. It reads two things from TTBR0
+   and no flag. A zero ASID field (top 16 bits) means a kernel thread, which holds
+   no V state: prev's side skips the save, next's side skips the load, and the
+   registers go on holding the last EL0 thread's values, already in its Context,
+   until the next EL0 thread's load replaces all of them. An equal value means one
+   space: the MSR is skipped. One ISB closes every path. `sched_record_space`'s DSB
+   stays even when the record does not change, because it also completes prev's
+   cache maintenance before prev can run on another CPU.
 4. Whoever resumes on this CPU — either a thread returning from its own
-   `sched()`, or a fresh thread arriving at `thread_trampoline` and
-   calling `sched_finish_task_switch` — reads *that CPU's* two handoff
+   `sched()`, or a fresh thread arriving at `thread_trampoline` (or, for a
+   user thread's first switch-in, `thread_user_trampoline` in the vector
+   file since thread-model C7) and calling `sched_finish_task_switch` —
+   reads *that CPU's* two handoff
    slots, RELEASE-clears `prev->on_cpu`, and releases the lock.
+5. If `prev` was an exited user thread, that same resume path frees it
+   (`sched_resume_tail`, [[inv-i48]]), still with interrupts masked.
 
 Step 4 is the subtle one. The resuming thread re-reads `this_cpu_sched()`
 rather than using the `cs` in its own stack frame, because after
 `cpu_switch_context` it may be on a **different CPU** than when it
 entered — work-stealing moved it. The handoff is keyed to the CPU, so
 whoever lands here finds the right `prev` and the right lock.
+
+Step 5 decides before step 4 clears. Whether `prev` is `THREAD_EXITING` in a
+user Proc is read while `on_cpu` still pins it: once `on_cpu` is false a
+sleeping `prev` may be woken and stolen, and could exit and be freed on
+another CPU before this one looks. An exited thread is never woken (nothing
+wakes a thread past its commit), so a `prev` read as exited stays this
+CPU's to free. The free takes [[lock-proc-threads]] only after the run-queue
+lock is released ([[sub-kernel-sched]]).
 
 **Work-stealing.** `try_steal` (wrapped as `balance_pull`, a shape that
 can later host a push path) runs with this CPU's lock **held** and
@@ -106,7 +135,7 @@ unreachable rather than merely unused.
 cpu0's idle runs on `g_bootcpu_idle_stack` — a `struct secondary_stack`
 identical to a secondary's, with a leading guard page mapped no-access —
 because cpu0's `_boot_stack` belongs to `kthread`, which is suspended
-mid-`wait_pid` once init blocks.
+mid-`wait_pid_for` once init blocks.
 
 **`idle_in_wfi` accuracy (F7).** The flag means "this CPU's current
 thread is its idle", and it is maintained in two places: the idle loop
@@ -136,12 +165,12 @@ where the busy-side kick rebalances instead).
 **The idle park** (`sched_idle_park`, shared by cpu0's `bootcpu_idle_main`
 and each secondary's `per_cpu_main` tail) is one IRQ-masked region:
 
-    mask -> idle_in_wfi = true -> sched() -> [#363 re-check loop]
+    mask -> idle_in_wfi = true -> sched() -> [#363 re-check + newidle pull loop]
          -> sample starved -> arm one-shot -> WFI
          -> idle_in_wfi = false -> classify wake source
          -> re-arm periodic tick -> timerwait_tick() -> charge -> unmask
 
-Three parts of that are load-bearing rather than incidental:
+Four parts of that are load-bearing rather than incidental:
 
 - The **flag before the arm and the WFI** is the register-then-observe
   that makes the arm-race safe ([[spec-sched-tickless]]).
@@ -153,6 +182,27 @@ Three parts of that are load-bearing rather than incidental:
   restart its loop — it resumes *inside* the park, past its own
   `sched()`, headed for the arm and the WFI — and no IPI exists for a
   local self-requeue.
+- The **newidle pull**, in the same loop, stops it parking over a *peer's*
+  stealable thread. A CPU whose real thread blocks reaches its idle through
+  `pick_next`, because the in-tree idle sits in a band like any other, so
+  that `sched()` never ran `balance_pull`. When the idle last switched out
+  inside the park (one of the park's own `sched()` calls dispatched the
+  thread, for example a sleeper the post-WFI `timerwait_tick()` woke
+  locally), it resumes past that `sched()` with no steal of its own. A
+  thread the IPI's IRQ-return preemption dispatched instead leaves the idle
+  outside the park, and the next park's top `sched()` steals as before.
+  Without the pull the CPU slept
+  until its one-shot, a busy peer's tick kick or a placement onto it, while
+  the thread waited on a peer that might itself be slow to run it (measured
+  under HVF: 5-6 ms behind a stalled target). With the idle current and its
+  own tree empty, one more `sched()` finds nothing local and steals. An
+  unchanged `nctxt` means nothing was taken (pinned work, a contended lock),
+  and the CPU parks; the busy-side kick still covers the contended case. A
+  taken thread runs, and when it blocks the idle resumes inside the loop.
+  Gated on `g_sched_notify_enabled`, like the push placement and the kick,
+  so a test-phase park behaves as before. Linux does the same (newidle balance
+  from `pick_next_task_fair`); Plan 9's single run queue never needed it.
+  Modelled as `Pull` in [[spec-sched-rebalance]].
 - The **wake-to-running restore** does two jobs. `timer_arm_this_cpu()`
   re-arms the periodic tick so a CPU woken from tickless idle runs the
   placed thread with slice accounting live. But re-arming also
@@ -173,7 +223,9 @@ peer kicks one peer to come steal.
 **Secondary bring-up** (`kernel/smp.c`). PSCI `CPU_ON` at the computed PA
 of the `secondary_entry` trampoline; the trampoline flips `g_cpu_online`,
 applies PAC keys, programs the MMU, and long-branches to `per_cpu_main`
-at the high VA. `per_cpu_main` sets VBAR, enables FP and EL0 counter
+at the high VA, the trampoline having installed VBAR there first (#214).
+`per_cpu_main` verifies VBAR (`exception_vectors_verify` extincts unless it holds
+the high-VA table; since 2026-10-27 it re-sets nothing), enables FP and EL0 counter
 access, brings up per-PE debug and hardware identity, creates and parks
 this CPU's idle in TPIDR_EL1, runs `sched_init`, brings up the per-CPU
 GIC and attaches the IPI, then flips `g_cpu_alive` — the flag the boot
@@ -187,6 +239,20 @@ wake-IPIs off. Before those flip, a secondary is parked in WFI and woken
 only by an explicit IPI. (Without the timer gate, a secondary self-waking
 on its own tick stole a test thread and surfaced as
 `thread_free of RUNNING thread`.)
+
+Production flips them in that order, the timer flag first. A secondary arms
+its tick (`smp_secondary_arm_tick_once`) at whichever comes first: the top
+of its idle loop, or the first IPI it takes after the flag. The IPI leg is
+the one that matters. A parked secondary has no timer, so an IPI is its only
+way out of WFI, and `gic_dispatch` runs the handler before
+`preempt_check_irq` can dispatch what that IPI placed. A thread pushed onto
+it, or stolen by it after a kick, therefore runs with the tick armed, bar
+the few instructions before a thread the masked park dispatched first
+unmasks (a masked region cannot be preempted either way). After the
+broadcast every secondary is armed or holds an IPI that arms it. Before 2026-11-20 the arm was
+at the loop top only and notifications went on first, so a thread pushed
+onto a secondary between the two, or racing its first IPI, ran with no tick
+until it blocked. Witness: `smp.push_onto_unarmed_secondary_arms_first`.
 
 ### Real silicon broke four things at once (#214, Pi 400 / KVM)
 
@@ -272,7 +338,7 @@ re-entrancy guard is recorded here and nowhere in a Mechanism section
 | `g_cpu_alive[]` | `per_cpu_main` finished — the signal `smp_init` waits on |
 | `g_secondary_boot_stacks[]` | 7 × (4 KiB guard + 16 KiB usable), page-aligned |
 | `g_bootcpu_idle_stack` | the same shape, for cpu0's idle (#867) |
-| `g_exception_stacks[]` | RESERVED — unused at runtime under uniform EL1h |
+| `g_overflow_stacks[]` | 8 of the same shape: what a thread stack's overflow frame and the dump run on ([[sub-kernel-exception]]) |
 | `g_pac_keys[8]` | derived once by the primary, applied by every CPU |
 | `g_ipi_resched_count[]` | per-CPU IPI receive counter (observability) |
 | `g_secondary_preempt_enabled` | the #810 production gate |
@@ -316,6 +382,9 @@ re-entrancy guard is recorded here and nowhere in a Mechanism section
   push placement, the busy-side kick, and the backstop between them.
 - **[[inv-i9]]** — the idle arm-race: no work-arrival is lost between
   announcing idle and parking.
+- **[[inv-i48]]** — thread reclamation. A user thread is freed by the
+  resume half of its own last switch-out, after its context is saved and
+  its `on_cpu` cleared, and by nothing else.
 
 ## Error paths
 
@@ -354,6 +423,9 @@ a half-initialized CPU that reaches the idle loop is worse than no CPU.
   directly.
 - **`on_cpu == true` is never trusted for safety.** Any new reader that
   branches on true must wait for false instead.
+- **The exited read precedes the `on_cpu` clear.** Moving the
+  `THREAD_EXITING` test in `sched_resume_tail` after the RELEASE store lets
+  two CPUs free one thread.
 - **`idle_in_wfi` is maintained at BOTH sites.** The idle loop's explicit
   set and `sched()`'s `(next == cs->idle)` cover disjoint cases; dropping
   either re-opens a stale-idle advertisement.
@@ -363,6 +435,11 @@ a half-initialized CPU that reaches the idle loop is worse than no CPU.
   the placement IPI on a bare-volatile flag a peer can read stale-FALSE
   reintroduces up-to-backstop placement latency — the exact class #363
   closed. The comment at the site forbids it in words for this reason.
+- **An idle CPU covers its own timer base and no other.** Every other base
+  has its own CPU ([[sub-kernel-rendez]]). A secondary marks `tick_armed`
+  (`sched_mark_tick_armed`, inside `smp_secondary_arm_tick_once`, on either leg);
+  until then its sleepers link on cpu0's base and kick cpu0, so no deadline
+  sits on a base with no tick.
 - **The park's ordering is fixed**: announce, then `sched()`, then the
   re-check loop, then arm, then WFI. Any reordering breaks either the
   register-then-observe or the #363 guard.
@@ -387,10 +464,8 @@ a half-initialized CPU that reaches the idle loop is worse than no CPU.
 
 ## Caveats
 
-- `g_exception_stacks` is allocated and asserted but **unused at
-  runtime**: under uniform EL1h every exception frame is built on the
-  interrupted thread's own kernel stack. It is a pre-allocated landing
-  pad for a future dedicated overflow/SError stack.
+- Only the frame of a thread stack's overflow leaves that thread's stack: every other
+  exception frame is built on the interrupted thread's own kernel stack.
 - A spurious IPI is harmless by design — the handler is a counter bump —
   which is what lets every `idle_in_wfi` read be a relaxed hint.
 - The steal-invariant asserts in `pick_next` and `try_steal` are not
@@ -415,4 +490,5 @@ idle and the work-conservation response are [[arc-tickless-idle]]
 [[chg-2026-06-22-ti4-work-conservation]]).
 
 Absorbed `docs/reference/17-smp-bringup.md` and the SMP half of
-`docs/reference/15-scheduler.md` at [[chg-2026-08-01-sched-sweep]].
+`docs/reference/15-scheduler.md` at [[chg-2026-08-01-sched-sweep]]. Step 5
+is [[chg-2026-10-22-thread-model-c1]].

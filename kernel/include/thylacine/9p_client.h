@@ -197,6 +197,34 @@ struct p9_reader_hook {
 
 struct p9_attached;
 
+// Exclusive native service progress. The enclosing scope owns this storage and
+// backend until client destruction, and never exports the client as a Spoor.
+struct p9_client_progress {
+    struct p9_transport_progress io;
+    struct p9_handshake_progress handshake;
+    struct p9_rpc *sending;
+    bool rx_next;
+};
+
+// Lost write-behind runs (LARDER-DESIGN 12.6, votes M27, M30a): one record per
+// file, for the next fsync of each open not yet told, as Linux's errseq. dev9p
+// keeps the policy; this is only the table. The lock is a leaf: nothing is taken
+// under it (dev9p takes it under an open's wb_lock at a refusal).
+#define P9_WB_LOSS_MAX 16u
+struct p9_wb_loss {
+    u64  path;
+    u64  gen;      // the file's generation, when has_gen (vote M31)
+    bool has_gen;
+    u64  seq;      // 0: a free slot
+    int  err;      // positive errno
+    bool seen;     // some open has been told
+};
+struct p9_wb_losses {
+    spin_lock_t       lock;
+    u64               seq;     // the last sequence handed out; 0 until a loss
+    struct p9_wb_loss rec[P9_WB_LOSS_MAX];
+};
+
 struct p9_client {
     u32                  magic;
     // Per-client lock. Protects the session's tag table (with each tag's
@@ -207,6 +235,7 @@ struct p9_client {
     spin_lock_t          lock;
     struct p9_session    session;
     struct p9_transport  transport;
+    struct p9_client_progress *progress; // NULL legacy; immutable after private bind
     // Shared outbound Tmsg buffer. Used only under c->lock during the
     // build+send of one op (serialized), so the elected-reader pipeline can
     // share it across ops without per-op allocation. NOTE (#375): on c2s
@@ -228,6 +257,7 @@ struct p9_client {
     u8                   out_buf_inline[P9_CLIENT_OUT_BUF_MAX];
     u8                  *out_buf;
     u32                  out_buf_cap;
+    bool                 out_buf_owned; // only legacy allocated bulk storage is freed here
     size_t               recv_cap;     // transport recv-buf cap; per-rpc reply_buf size
     // Pipeline state (ARCH §21.10). The rpc registered on a tag's session
     // entry (its `owner`) is the submitter's p9_rpc for the op holding the
@@ -285,13 +315,17 @@ struct p9_client {
     u64                  orphan_kept;
     // #349 send flow control. A send whose c2s ring is transiently FULL (under
     // #841 pipelining + concurrent large frames) is back-pressure, NOT a death:
-    // the sender drains the reply path + retries (client_send_flow). A reader
+    // the sender waits, then retries from its spill (client_send_flow). What
+    // frees c2s is the server's read of a request, not its reply (vote M65): a
+    // server may read requests and hold their replies. So the sender waits for
+    // whichever comes first, reader progress or room for its frame. A reader
     // bumps send_progress + (iff send_waiters) wakes the parked senders on each
-    // demux and on reader departure -- so a continuously-busy pipeline cannot
-    // starve a sender (it retries on every reader-progress edge, not just on
-    // reader-exit). send_progress + send_waiters are under c->lock; a parked
-    // sender's cond reads send_progress under ITS OWN rendez lock -- the poll()
-    // register-then-observe pattern (I-9, no lost wake; poll.tla).
+    // demux and on reader departure; room is announced on the transport's room
+    // list (p9_transport send_ready), which only the server's drains of c2s and
+    // a teardown walk (vote M66). send_progress, send_waiters and send_parks are
+    // under c->lock; a parked sender's cond reads send_progress and its room
+    // hook's flag under ITS OWN rendez lock -- the poll() register-then-observe
+    // pattern (I-9, no lost wake; poll.tla).
     //
     // MULTI-WAITER (R2-F1): the client is shared across every Proc whose territory
     // resolves through its dev9p mount, so N senders can be back-pressured at once.
@@ -304,6 +338,7 @@ struct p9_client {
     struct poll_waiter_list send_waiters_list;
     u64                  send_progress;
     u32                  send_waiters;
+    u64                  send_parks;    // parks ever made; send_waiters counts those listed now
     // Threads waiting for the reader role itself, not for a reply: a fan-in
     // waiter (a Loom ENTER or SQPOLL kthread, the dev9p poll kthread) whose
     // async reply sits unread while another thread holds the role (LOOM.md
@@ -314,6 +349,11 @@ struct p9_client {
     // Under c->lock.
     struct poll_waiter_list role_waiters_list;
     u32                  role_waiters;
+    // Both lists are walked under c->lock, so their walks are deferred past
+    // it (poll.h, poll_wake_deferred). The client is their WAIT owner: no op
+    // is in flight at destroy, which awaits both.
+    struct poll_deferred send_owed;
+    struct poll_deferred role_owed;
     // The dev9p poll kthread's fan-in entry for this client (dev9p_poll.c).
     // One kthread, so one entry per client and no cap; written by that thread
     // alone, so no lock. poll_pin is the session ref it holds across the pump
@@ -411,9 +451,11 @@ struct p9_client {
     // op -- evict/dedup clunks run outside it). Fids die with the session, so
     // destroy needs no wire teardown.
     struct p9_dirfid_cache dirfid;
+    struct p9_wb_losses  wb_loss;
     // Diagnostics.
     u32                  total_ops;
     u32                  total_errors;
+    u32                  unsent_resends;   // sends again of a frame that never left
 };
 
 // Stamp the identity cape on a client no other thread can reach yet: the
@@ -448,6 +490,17 @@ int  p9_client_init(struct p9_client *c,
                      u32 root_fid, u32 msize,
                      struct p9_transport_ops transport_ops,
                      u8 *recv_buf, size_t recv_cap);
+
+// Allocation-free initialization for an exclusive owner with precharged storage.
+// Both buffers must hold the proposed msize and remain disjoint from each other
+// and *c, exclusively owned through destroy (including progress_abort callbacks).
+// init failure leaves the caller owning both buffers; destroy never frees them.
+// The client must be fresh or previously destroyed, never concurrently in use.
+// This does not itself bind the private transport or grant service authority.
+int p9_client_init_preallocated(struct p9_client *c, u32 root_fid, u32 msize,
+                                struct p9_transport_ops transport_ops,
+                                u8 *recv_buf, size_t recv_cap,
+                                u8 *send_buf, u32 send_cap);
 
 // Tear down: clobbers magic, destroys session + transport.
 void p9_client_destroy(struct p9_client *c);
@@ -513,11 +566,13 @@ int  p9_client_walk(struct p9_client *c,
                      const u8 *const *names, const size_t *name_lens,
                      u16 *out_nwqid, struct p9_qid *out_qids);
 
+#ifdef KERNEL_TESTS
 // Convenience: walk a single component from `src_fid` to `new_fid`.
 int  p9_client_walk_one(struct p9_client *c,
                          u32 src_fid, u32 new_fid,
                          const u8 *name, size_t name_len,
                          struct p9_qid *out_qid);
+#endif // KERNEL_TESTS
 
 // Fused walk+getattr (POUNCE, Twalkgetattr 140; docs/POUNCE-DESIGN.md):
 // p9_client_walk's contract PLUS each walked component's full attribute
@@ -535,6 +590,7 @@ int  p9_client_walkgetattr(struct p9_client *c,
                            u16 *out_nwqid, struct p9_qid *out_qids,
                            struct p9_attr *out_attrs);
 
+#ifdef KERNEL_TESTS
 // Clunk (release) a fid, waiting for the Rclunk. Returns 0 once the Tclunk is
 // on the wire and answered -- or on the wire with its waiter dying or
 // interrupted, since a Tclunk is never flushed (FID-LIFECYCLE section 9): it
@@ -546,6 +602,7 @@ int  p9_client_walkgetattr(struct p9_client *c,
 // (its fids died with it) or the fid cannot be clunked here (unbound, the
 // root, a live op on it).
 int  p9_client_clunk(struct p9_client *c, u32 fid);
+#endif // KERNEL_TESTS
 
 // Fire-and-forget clunk (FID-LIFECYCLE async-clunk): send the Tclunk, do NOT
 // block on Rclunk. The fid unbinds at send (I-11; the number is never reused);
@@ -605,12 +662,20 @@ int  p9_client_write(struct p9_client *c, u32 fid, u64 offset,
 
 int  p9_client_getattr(struct p9_client *c, u32 fid,
                         u64 request_mask, struct p9_attr *out_attr);
+// p9_client_getattr, but a Tgetattr that never reached the wire (its reply
+// buffer, or its frame's spill, could not be allocated) is sent again until the
+// server answers. The wait between sends ends at a death, and at a caught note
+// where the thread opted in (-P9_E_INTR).
+int  p9_client_getattr_patient(struct p9_client *c, u32 fid,
+                               u64 request_mask, struct p9_attr *out_attr);
 int  p9_client_setattr(struct p9_client *c, u32 fid,
                         const struct p9_setattr *attr);
 int  p9_client_readdir(struct p9_client *c, u32 fid, u64 offset,
                         u32 count, u8 *out_data, u32 *out_count);
+#ifdef KERNEL_TESTS
 int  p9_client_statfs(struct p9_client *c, u32 fid,
                        struct p9_statfs *out_statfs);
+#endif // KERNEL_TESTS
 int  p9_client_fsync(struct p9_client *c, u32 fid, u32 datasync);
 
 // Tlock / Tgetlock (B-3h, ARCH 9.6.11). A conflict is *status ==
@@ -619,6 +684,20 @@ int  p9_client_fsync(struct p9_client *c, u32 fid, u32 datasync);
 int  p9_client_lock(struct p9_client *c, u32 fid, u8 type, u32 flags,
                     u64 start, u64 length, const u8 *client, u16 client_len,
                     u8 *status);
+// A Tlock UNLCK that never reached the wire told the server nothing, and on a
+// live session nothing else releases the range before the fid's clunk. So it is
+// sent again, after a wait no note ends, up to `max_resends` times:
+// P9_RESEND_UNBOUNDED, for a thread a kill reaches, until it is answered;
+// P9_RESEND_CLOSER, about a second, a closer's own patience. -P9_E_UNSENT: it
+// never left (that bound, or a death). A dead session or an unbound fid ends it
+// at once, and the server drops the fid's locks in both. Otherwise
+// p9_client_lock's contract.
+#define P9_RESEND_UNBOUNDED  0xffffffffu
+#define P9_RESEND_CLOSER     21u   // 1, 2, ... 32 ms, then 15 x 64: 1023 ms, as a
+                                   // closer's own ten doubling retries
+int  p9_client_unlock(struct p9_client *c, u32 fid, u64 start, u64 length,
+                      const u8 *client, u16 client_len, u32 max_resends,
+                      u8 *status);
 int  p9_client_getlock(struct p9_client *c, u32 fid, u8 type,
                        u64 start, u64 length, const u8 *client, u16 client_len,
                        struct p9_getlock *out);
@@ -648,24 +727,8 @@ int  p9_client_weftio(struct p9_client *c, u32 fid,
 // Mutation operations.
 // =============================================================================
 
-int  p9_client_symlink(struct p9_client *c, u32 fid,
-                        const u8 *name, size_t name_len,
-                        const u8 *symtgt, size_t symtgt_len,
-                        u32 gid, struct p9_qid *out_qid);
-
-int  p9_client_mknod(struct p9_client *c, u32 dfid,
-                      const u8 *name, size_t name_len,
-                      u32 mode, u32 major, u32 minor, u32 gid,
-                      struct p9_qid *out_qid);
-
-int  p9_client_rename(struct p9_client *c, u32 fid, u32 dfid,
-                       const u8 *name, size_t name_len);
-
 int  p9_client_readlink(struct p9_client *c, u32 fid,
                          u8 *out_target, u16 *out_target_len);
-
-int  p9_client_link(struct p9_client *c, u32 dfid, u32 fid,
-                     const u8 *name, size_t name_len);
 
 int  p9_client_mkdir(struct p9_client *c, u32 dfid,
                       const u8 *name, size_t name_len,
@@ -700,7 +763,9 @@ bool   p9_client_is_open(const struct p9_client *c);
 // fid is a real leak; on a dead session the fid died with it, and an unbound
 // fid has nothing to leak (or its Tclunk is already on the wire).
 bool   p9_client_fid_held(struct p9_client *c, u32 fid);
+#ifdef KERNEL_TESTS
 size_t p9_client_inflight(const struct p9_client *c);
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // Asynchronous (Loom) front-end (Loom-2b; the pluggable-completion seam).
@@ -735,6 +800,19 @@ typedef int (*p9_session_build_fn)(struct p9_session *s, u8 *out, size_t cap,
 int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
                            p9_session_build_fn build, void *build_ctx);
 
+// Bind a fresh, unpublished client to caller-owned progress storage; queues
+// version without I/O. No peer wait. Borrow ends only at client destruction.
+int p9_client_progress_bind(struct p9_client *c, struct p9_client_progress *p,
+                            struct p9_transport_try_ops ops, u32 principal,
+                            u64 deadline_ns);
+// One transport callback and at most one complete reply per visit. Alternates
+// partial TX/RX so a full sender cannot starve replies. Returns 0 pending,
+// 1 ready/progress, or negative terminal error. Caller supplies monotonic time.
+int p9_client_progress_step(struct p9_client *c, u64 now_ns);
+// Abort only this exclusive client, complete every accepted RPC exactly once,
+// and detach all parser/TX borrows locally. Does not free enclosing storage.
+void p9_client_progress_abort(struct p9_client *c);
+
 // The result of p9_client_reader_pump_ready (a SIGNED enum).
 enum p9_pump_result {
     P9_PUMP_DEAD     = -1,  // the session is dead (its ops have their errors)
@@ -755,10 +833,20 @@ enum p9_pump_result {
 // SQPOLL kthread, the dev9p poll kthread) or by whoever holds the role.
 int p9_client_reader_pump_ready(struct p9_client *c);
 
+#ifdef KERNEL_TESTS
 // Hand the elected-reader role to a pending SYNC op (async ops are skipped --
 // they have no thread to run the reader loop). Exposed for the handoff-skip
 // regression; the reader loop uses the internal locked form.
 void p9_client_handoff_reader(struct p9_client *c);
+
+// Run `fn` on `c` between a back-pressured frame's failed push and its wait's
+// room sample, with c->lock dropped; NULL disarms. One client at a time.
+void p9_client_test_set_backpressure_hook(struct p9_client *c,
+                                          void (*fn)(struct p9_client *c));
+// The test runner's release, after every test: disarms the hook and says
+// whether a test left it armed.
+bool p9_client_test_backpressure_hook_release(void);
+#endif // KERNEL_TESTS
 
 // Hook `h` to learn when pumping `c` could make progress. Returns -P9_E_IO if
 // the session is dead or its transport closed, and 0 if a frame waits on a
@@ -785,6 +873,7 @@ void p9_client_reader_unhook(struct p9_client *c, struct p9_reader_hook *h);
 // reclaim). The caller must NOT touch the engine for `rpc` afterward.
 void p9_client_abandon_async(struct p9_client *c, struct p9_rpc *rpc);
 
+#ifdef KERNEL_TESTS
 // Mark the whole session DEVICE-GONE (MENAGERIE.md section 10): latch it dead
 // and complete every in-flight ASYNC (Loom) op with a -P9_E_NODEV terminal CQE
 // -- the device-gone result, distinct from the generic -P9_E_IO a transport
@@ -797,6 +886,7 @@ void p9_client_abandon_async(struct p9_client *c, struct p9_rpc *rpc);
 // (a no-op on an already-dead session: its in-flight slots are cleared). Under
 // c->lock internally. NULL / magic-mismatch safe.
 void p9_client_mark_devgone(struct p9_client *c);
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // Errno convention.
@@ -839,8 +929,15 @@ void p9_client_mark_devgone(struct p9_client *c);
                               // Tclunk could not be sent on a live session (its fid
                               // is still bound; FID-LIFECYCLE section 9). Nothing
                               // reached the server; the session is intact.
+#define P9_E_NFILE   23       // ENFILE (== T_E_NFILE): a walk naming a new fid found
+                              // the session's fid table full of bound fids, with no
+                              // reply owed that would free a slot (ARCH 21.12).
 #define P9_E_INTR     4       // EINTR (== T_E_INTR); item 11 caught-note unwind of a
                               // blocked client read/wait -- the thread LIVES, the note
                               // delivers at its EL0-return tail (11b-9p, ARCH 8.8.3)
+#define P9_E_UNSENT 4096      // no wire ecode (map_error stops at 4095): a frame that
+                              // never reached the wire, from p9_client_unlock and
+                              // p9_client_getattr_patient. dev9p_wire_errno folds it
+                              // to EIO before it can reach a program.
 
 #endif  // THYLACINE_9P_CLIENT_H

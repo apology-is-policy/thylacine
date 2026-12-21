@@ -14,7 +14,7 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 3.7.1", "docs/IDENTITY-DESIGN.md section 9.6"]
 created: 2026-08-02
-updated: 2026-10-22
+updated: 2026-10-27
 ---
 ## perm_create_mode: the umask, then the directory's bound (2026-10-19, B-3e M8)
 
@@ -177,7 +177,7 @@ a stat whose only set field is the creator as owner.
 ## Concurrency
 
 No locks. `p->caps` is read with an **acquire** load at both sites, because
-`proc_become_legate` is a cross-thread writer since A-4a and a plain load
+`proc_become_legate_locked` is a cross-thread writer since A-4a and a plain load
 would be C11-racy (RW-5 F2).
 
 The identity fields need no synchronisation: identity is immutable on a
@@ -251,3 +251,12 @@ belong in the clearance set.
 [[chg-2026-08-02-authority-sweep]] · [[chg-2026-09-06-9p-identity-absorb]]
 (the F1 `rights_for_omode` table + the caller-policy disclaim, folded at the
 docs/reference retirement).
+
+## AS-2b admission (October 4)
+
+ProcAccessIdentity is an immutable principal/group/capability value. Ordinary
+perm_check delegates to perm_check_identity using a fresh atomic caps sample;
+async admission can use the same owner-first policy without a synthetic Proc or
+kernel-worker credentials. The empty-want guard precedes overrides, and no
+principal bypasses DAC. Each operation captures once at admission; retaining a
+ring does not grant a permanent capability cache.

@@ -93,6 +93,9 @@
 // event overflowing the bounded queue WEDGES the surface (force-retire +
 // CLOSE), never blocks and never drops a control event for a live client.
 
+#[path = "interaction.rs"]
+mod interaction;
+
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -104,9 +107,10 @@ use libthyla_rs::{
     t_hostmem_refcount, t_srv_peer, t_weft_share, t_weft_unshare, TDmaSeg, TSrvPeerInfo,
     T_DMA_MAP_PA_SCATTERED, T_GID_SYSTEM, T_PRINCIPAL_INVALID, T_PRINCIPAL_NONE,
     T_PRINCIPAL_SYSTEM, T_PROT_READ, T_PROT_WRITE, T_RIGHT_MAP, T_RIGHT_READ, T_RIGHT_WRITE,
-    T_SRV_PEER_FLAG_CONSOLE_RENDERER,
+    T_SRV_PEER_FLAG_CONSOLE_OWNER, T_SRV_PEER_FLAG_CONSOLE_RENDERER,
 };
 use tapestryd::skein::{self, Seg};
+use tapestryd::motion::AbsBase;
 use tapestryd::va::VaWindow;
 
 /// Present-pressure window for the idle throttle (#164): two adjacent
@@ -122,9 +126,10 @@ const PRESENT_BURST_WINDOW_MS: u64 = 250;
 const PRESENT_BURST_MIN: u32 = 4;
 
 use tapestryd::chords::{ChordAction, Chords};
+use libhalcyon::display::{self, Follow};
 use libhalcyon::scale;
 use libhalcyon::theme::Metrics;
-use crate::gpu::{FenceTag, FencedErr, Gpu};
+use crate::gpu::{failure_cause, Engine, FailureCause, FenceTag, FencedErr, Gpu};
 use tapestryd::pane::{self, rect_union, Dir, Layout, Mode, Rect, Role, Status};
 use libdriver::Error;
 
@@ -336,6 +341,9 @@ const WARP_CTX_FENCE_MAX: usize = crate::gpu::FENCED_SLOTS / 2;
 /// been named at least once before the abandonment machinery could touch it.
 #[cfg(feature = "test-mode")]
 const WARP_WATCH_MS: u64 = 30_000;
+/// How long the pointer waits to try the backend again after a refusal. A refusal
+/// costs the backend nothing: it answers from its lane's state.
+const CURSOR_RETRY_MS: u128 = 250;
 const _: () = {
     // Round-6 F2: the share is a DIVISION, so it silently degenerates.
     // At FENCED_SLOTS = 1 the cap is 0 and `fences_in_flight >= 0` is
@@ -883,6 +891,8 @@ pub const TEV_LAYOUT: u16 = 10;
 pub const TEV_PTR_LEAVE: u16 = 11;
 /// HALCYON-INSTRUMENT 9.3 (I-7): a picker/help chord to the rail owner.
 pub const TEV_CHORD: u16 = 12;
+/// TAPESTRY-STORAGE v1: code 1 suspend / 2 resume, value+rune = u64 token.
+pub const TEV_STORAGE: u16 = 13;
 
 #[derive(Clone, Copy)]
 pub struct Tevent {
@@ -957,6 +967,9 @@ impl FrameIntent {
 }
 
 struct Surface {
+    // Pixel residency is independent of this surface/hosting incarnation.
+    storage: tapestryd::storage::Storage,
+    cursor: libhalcyon::cursor::Shape,
     gen: u32,        // the slot-reuse guard (net-3d); fids capture it at bind
     owner_conn: u64, // F2: the minting conn's id
     /// The minting conn's peer PROCESS (the kernel's per-Proc `stripes`
@@ -1120,6 +1133,9 @@ struct Surface {
     /// reference/139 "Frame intent": whether the idle throttle may drop this
     /// surface's rate. Default Static; set via the `intent` ctl verb.
     intent: FrameIntent,
+    /// TAPESTRY 18.4: FRAME reaches this surface only while armed (`frame
+    /// on|off`). Default off -- an idle client is never woken by the clock.
+    frame_armed: bool,
 }
 
 /// The deferred flush a held present leaves behind. The pixel work
@@ -1206,28 +1222,62 @@ pub(crate) const COMPOSITOR_CTX: u32 = lictor::limits::COMPOSITOR_CTX;
 /// point; latching COMPOSITOR_CTX would take GPU composition down before it
 /// began. Destroyed after each attempt; never re-minted.
 const CONV_PROBE_CTX_BASE: u32 = COMPOSITOR_CTX + 1;
+/// The request variants a convention class tries, in order.
+const BLIT_VARIANTS: [BlitVariant; 3] = [BlitVariant::Plain, BlitVariant::SrcNeg, BlitVariant::DstNeg];
+/// Attempts one convention probe makes: four classes, each its variants plus
+/// one confirmation.
+const CONV_PROBE_ATTEMPTS: u32 = 4 * (BLIT_VARIANTS.len() as u32 + 1);
+/// The ids one convention probe may spend (`conv_attempt_once` refuses past
+/// it): an id is spent by a made or stalled create, and an attempt is retried
+/// at most `BRINGUP_STALL_RETRIES` times after a revived stall.
+const CONV_PROBE_CTX_SPAN: u32 = CONV_PROBE_ATTEMPTS * (1 + BRINGUP_STALL_RETRIES);
 
 /// V-3b-1c-2 (Model B): the per-client VENUS device-ctx ids -- `WARP_VENUS_CTX_BASE
 /// + slot`, one per warp slot (`0..MAX_WARP_CTXS`). A dedicated band chosen to
 /// clear, by construction, every other ctx id in this daemon: dev_ctx
 /// (`1..=MAX_WARP_CTXS`), the gpu probe ids (all `< COMPOSITOR_CTX`, i.e. <= 203),
 /// `COMPOSITOR_CTX` (0x100) itself, and the conv-probe throwaways
-/// (`CONV_PROBE_CTX_BASE + seq`). The GUARANTEE against the conv range is
+/// (`CONV_PROBE_CTX_BASE + seq`); the compose probe's `COMPOSE_PROBE_CTX` sits
+/// above it. The GUARANTEE against the conv range is
 /// STRUCTURAL: `seq` is a function-local counter reset per `comp_measure_conventions`
-/// run and bumped once per bring-up blit attempt (~a dozen), so conv ids stay near
-/// `0x101..0x110` -- far below this 0x200 base, with the +64 gap in the assert as
-/// wide margin. (The `debug_assert` in `conv_attempt` is a DEBUG-build belt only --
-/// `[profile.release]` compiles it out of the shipped daemon, so it is not the
-/// witness in production; the structural bound is.) The venus ctxs are also lazily
+/// run, spent only by a create that made (or a stall may have made) a context, and
+/// `conv_attempt_once` refuses an attempt past `CONV_PROBE_CTX_SPAN`, which the
+/// assert below keeps under this base. (The `debug_assert` in `conv_attempt_once` is
+/// a DEBUG-build belt only -- `[profile.release]` compiles it out of the shipped
+/// daemon; the span check is the bound in production.) The venus ctxs are also lazily
 /// minted at client ring-mint time, long after the conv throwaways are destroyed,
 /// so the separation is temporal as well as numeric.
 const WARP_VENUS_CTX_BASE: u32 = 0x200;
 const _: () = assert!(
     WARP_VENUS_CTX_BASE > COMPOSITOR_CTX
-        && (WARP_VENUS_CTX_BASE as usize) > (COMPOSITOR_CTX as usize) + 64
+        && CONV_PROBE_CTX_BASE + CONV_PROBE_CTX_SPAN <= WARP_VENUS_CTX_BASE
         && MAX_WARP_CTXS < 0x100,
     "venus ctx band must clear COMPOSITOR_CTX + the conv-probe range and not wrap"
 );
+/// The composition probe's throwaway context (`warp_present_compose_probe`),
+/// above every band here: the conv range ends under the venus band, which ends
+/// under this.
+const COMPOSE_PROBE_CTX: u32 = CONV_PROBE_CTX_BASE + 900;
+const _: () = assert!(
+    COMPOSE_PROBE_CTX >= WARP_VENUS_CTX_BASE + MAX_WARP_CTXS as u32,
+    "the compose probe ctx must clear the venus band"
+);
+/// Stall shots a boot's `warp-stall-create` / `-destroy` / `-free` lever has. A
+/// stall is engine-wide, so the lever cannot act on its caller's ctx alone the way
+/// `warp-hold` does (#178); it aims at the caller's own next device-context create,
+/// its own ctx's destroy, or the free of the next BO it destroys, and is bounded in
+/// count instead, and a client spending the shots denies only the lever. Five
+/// readback arms of four attempts each: CREATE, DESTROY, FREE, YIELD, APART.
+#[cfg(feature = "test-mode")]
+const TEST_STALL_SHOTS: u8 = 20;
+/// What an armed stall shot meets.
+#[cfg(feature = "test-mode")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StallAim {
+    Create,
+    Destroy,
+    Free,
+}
 
 /// The renderer's MEASURED blit-box conventions (Warp-C C-3, GPU-DESIGN
 /// 4.5.11): how a box named in guest rows must be issued so the rows land
@@ -1308,6 +1358,13 @@ const CONV_ROWS: usize = 16;
 /// read finds the copy executed and does not drain the client's queue; the
 /// verdict lags a latch by at most two periods (`comp_health_tick`).
 const HEALTH_PERIOD: u64 = 4;
+
+/// A bring-up step a GPU stall failed runs again (`Comp::stall_retried`):
+/// while the stall stands it waits STALL_POLL_MS between tries (the broker
+/// answers revived or dead within 30 s); a stall begun and revived inside
+/// the step is retried at most this many times.
+const BRINGUP_STALL_RETRIES: u32 = 3;
+const STALL_POLL_MS: u64 = 50;
 
 /// One composition op (Warp-C C-3): the surface-space source rect and the
 /// screen-space destination rect it lands on, source-agnostic -- the same
@@ -1465,6 +1522,94 @@ const MODE_MAX_H: u32 = 2160;
 /// The kernel's KOBJ_DMA_WEAVE_MAX_SIZE (dma_handle.h) -- the per-weave
 /// framebuffer-class cap a fullscreen surface at the new mode must fit.
 const WEAVE_MAX_SIZE: u64 = 64 * 1024 * 1024;
+/// The mode a display starts at when its host prefers a size that no whole
+/// number takes to one that can be made.
+const MODE_DEFAULT: (u32, u32) = (1024, 768);
+
+/// The bytes of one fullscreen client surface at `w x h`: WEAVE_SLOTS
+/// page-rounded buffers, as `alloc_weave` sizes it.
+fn surface_bytes(w: u32, h: u32) -> u64 {
+    let slot = (((w as u64) * 4 * (h as u64)) + PAGE - 1) & !(PAGE - 1);
+    slot * (WEAVE_SLOTS as u64)
+}
+
+/// Is `w x h` a mode at all: inside the coarse bounds, and (F3) its
+/// fullscreen TRIPLE-buffered surface inside the per-weave cap? A mode
+/// past the cap could be set, and the renderer's immediate fullscreen
+/// create would then fail, blanking the console.
+fn mode_in_bounds(w: u32, h: u32) -> bool {
+    (MODE_MIN_W..=MODE_MAX_W).contains(&w)
+        && (MODE_MIN_H..=MODE_MAX_H).contains(&h)
+        && surface_bytes(w, h) <= WEAVE_MAX_SIZE
+}
+
+/// F3-follow-up (the max-resolution display-brick, reported 2026-07-23):
+/// the STATIC cap is not enough -- the kernel's DMA allocator can fail
+/// BELOW KOBJ_DMA_WEAVE_MAX_SIZE (fragmentation / physical RAM). A
+/// 2560x1440 surface (44 MiB, < the 64 MiB cap) allocated its
+/// single-buffered SCREEN fine but its triple-buffered SURFACE weave then
+/// failed -1 -> the geometry was committed, so aurora's reweave died ->
+/// retire -> the display disconnected (and, persisted, bricked every boot).
+/// So the real allocations are made, and released, before a mode is taken
+/// by the `mode` verb, by the boot, or by a followed display event: the
+/// screen and one fullscreen surface, held together, which is the least a
+/// display of that mode has. On a change the standing screen and surfaces
+/// are still there, so the new is tried beside the old, as the change will
+/// have them. It is a test at one moment, not a reservation: what is
+/// allocated between it and the change can still make the change fail,
+/// which then leaves the standing mode as it was.
+fn mode_can_be_made(w: u32, h: u32) -> bool {
+    let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
+    let screen_size = ((w as u64) * 4 * (h as u64) + PAGE - 1) & !(PAGE - 1);
+    let screen = unsafe { t_dma_create_weave(screen_size, rights) };
+    if screen < 0 {
+        say!("tapestryd: mode {}x{} refused -- screen weave {} unallocatable ({})", w, h, screen_size, screen);
+        return false;
+    }
+    let size = surface_bytes(w, h);
+    let probe = unsafe { t_dma_create_weave(size, rights) };
+    unsafe { t_close(screen) };
+    if probe < 0 {
+        say!(
+            "tapestryd: mode {}x{} refused -- surface weave {} unallocatable ({})",
+            w,
+            h,
+            size,
+            probe
+        );
+        return false;
+    }
+    unsafe { t_close(probe) };
+    true
+}
+
+/// The stall lever's display half (`thylacine.test-latch-dead`): a display
+/// event for a host of a lever height has one command retire past its
+/// deadline (`tapestryd::display_stall`).
+#[cfg(feature = "test-mode")]
+use tapestryd::display_stall::{Aim as DisplayStall, Step as StallStep};
+
+/// What became of an asking of the host's display.
+enum Followed {
+    /// The mode is the one fitted to the host's display (under a pin: the
+    /// one that stands), the device took the bind of its screen where the
+    /// display is composed, and the scale is the one for the two.
+    Done,
+    /// The host shows no display (its output is disabled, or it tells a
+    /// size past what a display is taken to report): nothing to follow.
+    NoDisplay,
+    /// The host's size leads to no mode that can be made: the one that
+    /// stood stands, on the display that is now. Some: the bind of its
+    /// screen or the EDID's answer is still owed, as in `Unfinished`.
+    NoMode(Option<u32>),
+    /// The device did not answer, or the change was not made: the mode
+    /// that stood stands. It may be made, later.
+    Failed(u32),
+    /// The mode is the one fitted to the host's display (under a pin: the
+    /// one that stands), and the bind of its screen or the EDID's answer
+    /// is still owed: to be asked again, and not a refusal.
+    Unfinished(u32),
+}
 
 /// What scanout 0 references (G-6). `Boot` = untouched since startup (the
 /// kernel test pattern stays until a first present -- the stage-0 look);
@@ -1569,6 +1714,10 @@ fn owner_unpack(v: u64) -> Option<(usize, u32)> {
 
 pub struct Comp {
     pub gpu: Gpu,
+    /// The mode follows the host's display: so from boot, until an explicit
+    /// `mode W H` pins one (which then stands whatever the host's window
+    /// does); `mode auto` follows again.
+    follow: Follow,
     /// HALCYON-SCALE 4: the display scale in percent (100/125/150/175/200)
     /// -- derived from the EDID at boot and on `mode auto`, overridden by
     /// the `scale` verb / chords; published as `scale <pct>` in the ctl.
@@ -1582,6 +1731,12 @@ pub struct Comp {
     /// display whose EDID cannot say, QEMU's, or lies). None = the EDID
     /// derives. Never written after probe.
     declared: Option<u16>,
+    /// The host's display, in its pixels, as it was last read: at probe, by
+    /// `mode auto`, and at every display event, whether the mode follows it
+    /// or is pinned. A declared scale is the display's, so it is carried to
+    /// the standing mode by the mode's size over this (`display::carried_pct`),
+    /// whoever chose the mode. None: a display with no size.
+    display: Option<(u32, u32)>,
     /// `Metrics::at(scale)`: the ONE table every carve and paint here reads
     /// (halcyond reads the same function at the same percent).
     pub metrics: Metrics,
@@ -1672,6 +1827,38 @@ pub struct Comp {
     /// structural repaint heals the screen. Read as `composed-gpu-dead` in
     /// the global ctl.
     comp_gpu_dead: bool,
+    /// The broker accepted the test-latch-dead lever (read in the global
+    /// ctl, so a witness asks the state rather than racing a boot line).
+    #[cfg(feature = "test-mode")]
+    pub test_latch_armed: bool,
+    /// The gpu-sever lever is armed and has not fired (main.rs).
+    #[cfg(feature = "test-mode")]
+    pub test_sever_armed: bool,
+    /// The lever's health-step stall has been asked for (once per boot).
+    #[cfg(feature = "test-mode")]
+    test_stall_aimed: bool,
+    /// The lever's bring-up stalls (the compositor ctx create, one
+    /// blit-convention attempt) have been asked for, once each per boot.
+    #[cfg(feature = "test-mode")]
+    test_stall_ctx_aimed: bool,
+    #[cfg(feature = "test-mode")]
+    test_stall_conv_aimed: bool,
+    /// The lever's display half: which step the next shot is for, and the
+    /// host size it was aimed by.
+    #[cfg(feature = "test-mode")]
+    test_stall_display: DisplayStall,
+    /// The connection whose next device-context create, its ctx's destroy, or
+    /// its next BO's free meets a stall shot (`warp-stall-create`, `-destroy`,
+    /// `-free`), and the shots this boot has left.
+    #[cfg(feature = "test-mode")]
+    test_stall_aim: Option<(u64, StallAim)>,
+    #[cfg(feature = "test-mode")]
+    test_stall_left: u8,
+    /// A health copy met a GPU stall and no copy has verified since.
+    comp_health_unknown: bool,
+    /// Health copies (the per-tick step or the attach-time copy) that met a
+    /// GPU stall, monotone (`composed-gpu-stalls` in the global ctl).
+    comp_health_stalls: u32,
     /// A latch asked for a structural repaint; `frame_tick` performs it.
     comp_repaint_pending: bool,
     /// The tick the compositor context's health was last attended to: at
@@ -1711,7 +1898,8 @@ pub struct Comp {
     rb_wanted: VecDeque<(usize, u32)>,
     /// The C-6 census (global ctl `comp-readback`): issued; landed (composed
     /// at completion); dropped (the surface moved on -- retired, resized,
-    /// re-adopted -- between issue and completion, or the engine died);
+    /// re-adopted -- between issue and completion, or the engine died, or
+    /// it was released unpublished behind an abandoned chain (vote 81));
     /// coalesced (presents that enqueued instead of issuing); abandoned
     /// (never retired in FENCE_ABANDON_MS -- the client's ctx poisoned, its
     /// backing possibly still being written).
@@ -1720,6 +1908,10 @@ pub struct Comp {
     rb_dropped: u64,
     rb_coalesced: u64,
     rb_abandoned: u64,
+    /// The last landed compositor readback's wait in Lictor and its run on the
+    /// device (operator vote 81: parked, then publication to retirement).
+    rb_last_parked_ms: u32,
+    rb_last_exec_ms: u32,
     /// Warp-C C-4: the present-path cost census (see `Cost`).
     cost: [CostCell; Cost::COUNT],
     /// The arm the present being dispatched took -- set inside `present`,
@@ -1730,16 +1922,36 @@ pub struct Comp {
     probe_count: u32,
     /// The container tree (G-6): hosting, geometry, focus.
     layout: Layout,
+    seat_coordinator: Option<crate::seat_coordinator::Owner>,
+    interaction_seat: Option<u64>,
+    interactions: [Option<interaction::Binding>; pane::MAX_PANES],
+    ordered: [Option<interaction::Feed>; MAX_CONNS],
+    next_ordered: u64,
     screen: Option<Screen>,
     scanout: Scanout,
-    /// Warp-4: the resource id the DEVICE currently scans out (0 = none/
-    /// disabled). `scanout` is the mode-machine's INTENT; this is the
+    /// Warp-4: the resource id the DEVICE is taken to scan out (0 = none/
+    /// disabled): that of the last bind that was accepted, or 0 after a
+    /// disable, accepted or not. Read as knowledge through `scans`.
+    /// `scanout` is the mode-machine's INTENT; this is the
     /// device's truth -- they diverge across the soft-Off windows (the
     /// 1037-style defer keeps the old pixels bound until the next
     /// present-COMPLETE). The GL death-falls key on THIS: an unref of the
     /// scanned-out resource is the one order the display cannot survive,
     /// and only the device truth can name which resource that is.
     bound_res: u32,
+    /// Paces `bind_pump` while the device is not known to scan what is
+    /// shown.
+    bind_again: display::Backoff,
+    /// Said once per stretch in which a direct scanout is not known to be
+    /// scanned.
+    direct_unsettled_said: bool,
+    /// The EDID held may be that of the display that was: a mode was taken
+    /// for a new one, or an event came under a pinned mode, and the EDID
+    /// has not been answered since.
+    edid_stale: bool,
+    /// The scale last derived from an EDID that was this display's (100
+    /// with none): what `derive_scale` answers while the one held is stale.
+    scale_derived: u16,
     /// How many times the DEVICE refused a display unbind (round-2 F1).
     /// The self-test's `unbind=` arm consumes this: round-1 F5 rebuilt the
     /// witness to observe the ISSUE ORDER and round-1 F8 exposed the
@@ -1781,6 +1993,9 @@ pub struct Comp {
     teardown_conn: Option<u64>,
     /// The FRAME clock (section 18.4): a synthesized fixed-rate tick.
     pub tick: u64,
+    /// Ticks that fell due inside a pass that had already ticked, folded into
+    /// it: `tick + ticks_coalesced` counts every tick that fell due.
+    pub ticks_coalesced: u64,
     pub clock_hz: u32,
     /// HALCYON-INSTRUMENT 10 + 9.5 as amended: do the compositor's own
     /// transitions run? Pushed by the DECLARED session as the `motion` verb,
@@ -1859,17 +2074,21 @@ pub struct Comp {
     /// seeded with the stage-0 defaults, remapped by the gated `chord`
     /// ctl verb. Also holds the inter-pane `gaps` inset.
     chords: Chords,
+    /// Last hardware-acknowledged normal pointer, invalidated at seat resume.
+    cursor_sent: Option<(u8, u16, u32, u32)>,
+    /// When the pointer backend last refused an update, if the last answer was
+    /// a refusal. A stall ends by itself, so this retries rather than latches.
+    cursor_refused: Option<Instant>,
     /// The pointer's last display position (G-7c; tablet-absolute, scaled
     /// by the input drain). Buttons/scroll route by it.
     ptr_x: u32,
     ptr_y: u32,
-    /// The last ABSOLUTE motion's display position -- the base for the
-    /// synthesized TEV_PTR_REL deltas. Separate from ptr_x/ptr_y so
-    /// relative-device motion never poisons the abs delta base (each
-    /// source's deltas are computed within its own frame); None until
-    /// the first abs motion (the seed emits no delta -- the initial
-    /// (0,0)->position jump is placement, not motion).
-    abs_last: Option<(u32, u32)>,
+    /// The base the synthesized TEV_PTR_REL deltas are counted from: the
+    /// tablet's last display position and the mode it is a pixel of, while
+    /// nothing else has moved the pointer since (tapestryd::motion).
+    /// Separate from ptr_x/ptr_y, which the mouse moves too. A position
+    /// with no base only seeds it: the jump to it is placement, not motion.
+    abs_last: AbsBase,
     /// HALCYON-INSTRUMENT 9.1 (I-3): the CHROME surface the pointer is over
     /// (slot, gen) as of the last routed motion -- the one that hears
     /// TEV_PTR_LEAVE when the routing moves off it. None over content, the
@@ -1891,6 +2110,17 @@ pub struct Comp {
     /// `tick` ctl writes) and TPRESENT_HOLD is accepted.
     #[cfg(feature = "test-mode")]
     test_mode: bool,
+    /// The conn that turned determinism mode on. The mode ends with it:
+    /// retire_conn runs `test-mode off` for it, so a battery that dies with
+    /// the clock frozen does not leave every surface frozen for whoever
+    /// comes next (vote 136 narrowed who may unfreeze).
+    #[cfg(feature = "test-mode")]
+    test_mode_conn: Option<u64>,
+    /// Determinism-verb refusals so far, every conn: one is said on the
+    /// console only when this reaches a power of two, with the total -- the
+    /// connect-refused rule -- so no client can flood the console or silence
+    /// it.
+    determinism_refusals: u64,
     /// Warp-2c: the GPU-seam context slots + the monotonic public-id
     /// sequences (the pane discipline -- tree names are never reused).
     warp_ctxs: [Option<WarpCtx>; MAX_WARP_CTXS],
@@ -1951,6 +2181,21 @@ pub struct Comp {
     /// abandoned chain. The vindication destroys WARP_VENUS_CTX_BASE+slot once
     /// the device is proven finished, exactly as dev_ctx is deferred.
     warp_ctx_venus_vindicate: [bool; MAX_WARP_CTXS],
+    /// A destroy owed on each slot's device context (`slot + 1`) and on its
+    /// venus one: a create a stall met may exist host-side, and lictor keeps
+    /// its reservation, and a standing stall refuses a destroy before staging.
+    /// `warp_destroy_owed` runs them once the engine is live (GPU-DESIGN 4.5.15).
+    warp_ctx_destroy_owed: [bool; MAX_WARP_CTXS],
+    warp_ctx_venus_destroy_owed: [bool; MAX_WARP_CTXS],
+    /// The pub each slot last carried (0: none yet), held from reissue while
+    /// the slot has a ctx, is condemned, or owes a destroy.
+    warp_ctx_slot_pub: [u32; MAX_WARP_CTXS],
+    /// Monotone, for the warp ctl: destroys owed (each debt once), owed
+    /// destroys completed, and device-context destroys that did not complete.
+    /// A recovery inside one serve pass leaves the gauges as they were.
+    warp_owed_incurred: u32,
+    warp_owed_ran: u32,
+    warp_destroy_failed: u32,
     warp_ctx_seq: u32,
     warp_bo_seq: u32,
     warp_ring_seq: u32,
@@ -2043,6 +2288,18 @@ struct CtxProbe {
 
 /// A GPU-seam rendering context (Warp-2c). Owned by one conn; the DEVICE
 /// ctx id is its slot + 1 (reused only after the synchronous CTX_DESTROY).
+/// How a warp device-context destroy ended (GPU-DESIGN 4.5.15).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarpDestroy {
+    /// The context is gone; its id may be minted again.
+    Done,
+    /// A stall refused it before staging or met it: lictor keeps the id named
+    /// and destroyable, and the destroy is owed until the engine is live.
+    Owed,
+    /// The device or lictor answered a refusal, or the engine is dead: the host
+    /// may still hold the context.
+    Refused,
+}
 struct WarpCtx {
     owner_conn: u64,
     pub_id: u32,
@@ -2071,6 +2328,10 @@ struct WarpCtx {
     /// so the client's share is not shortened by a fence it did not issue,
     /// and never counted in `fence_signaled` (the client's #210 ledger).
     comp_rb_in_flight: u32,
+    /// The client's last retired readback: how long Lictor parked it behind the
+    /// ctx's earlier chains, and publication to retirement (vote 81).
+    rb_parked_ms: u32,
+    rb_exec_ms: u32,
     fence_signaled: u64,
     fence_reported: u64,
     /// Multi-queue F3: the dense per-TIMELINE completion counts. A
@@ -2083,6 +2344,13 @@ struct WarpCtx {
     /// -- the server's single reported cursor would let two parked readers
     /// steal each other's wakes).
     timeline_signaled: [u64; WARP_TIMELINES],
+    /// Chains of this context released unpublished (vote 81): never run, so
+    /// never counted. Nonzero latches the fence stream over for good (EOF, no
+    /// fenced work): its count can never catch up honestly, and resuming it
+    /// at a vindication would answer later waits over draws and readbacks
+    /// that never ran. Device liveness stays `fence_poisoned`'s, so destroy
+    /// and reclamation follow the vindication as before.
+    released: u64,
     /// #210 ledger reconciliation: every fenced write that REACHED the
     /// dispatch funnel (rx), split by outcome (minted / E_AGAIN refused /
     /// other error). The client's `issued` counts its successful fenced
@@ -2477,10 +2745,30 @@ struct GlAdopt {
 const NO_SURFACE: Option<Surface> = None;
 
 impl Comp {
-    pub fn new(gpu: Gpu, declared: Option<u16>, bundle: libhalcyon::instrument::Bundle) -> Comp {
+    pub fn start_seat_coordinator(&mut self) -> Result<(), libdriver::Error> {
+        self.seat_coordinator = Some(crate::seat_coordinator::start().map_err(|_|libdriver::Error::Hardware)?);
+        Ok(())
+    }
+
+    pub fn new(mut gpu: Gpu, declared: Option<u16>, bundle: libhalcyon::instrument::Bundle) -> Comp {
         let theme = bundle.theme;
+        // The host's rect is whatever its window happens to be, and the
+        // driver adopts any of it. A first mode whose fullscreen surface
+        // cannot be made would come up with a screen and no session on it,
+        // so the first mode is found as `mode auto` finds one.
+        let host = (gpu.width, gpu.height);
+        let fitted = display::fit_mode(host.0, host.1, |w, h| {
+            mode_in_bounds(w, h) && mode_can_be_made(w, h)
+        });
+        let first = fitted.unwrap_or(MODE_DEFAULT);
+        if first != host {
+            say!("tapestryd: mode {}x{} for a display of {}x{}", first.0, first.1, host.0, host.1);
+            gpu.width = first.0;
+            gpu.height = first.1;
+        }
+        let shown_on = (host.0 > 0 && host.1 > 0).then_some(host);
         let (derived, src) = match declared {
-            Some(p) => (p, "declared"),
+            Some(p) => (display::carried_pct(shown_on, first, p), "declared"),
             None => (
                 match gpu.edid_mm {
                     Some((mm_w, mm_h)) => scale::scale_pct(gpu.width, gpu.height, mm_w, mm_h),
@@ -2502,9 +2790,14 @@ impl Comp {
         say!("tapestryd: scale {} ({})", scale, src);
         Comp {
             gpu,
+            // Not seeded with the broker's count as it is now: an event it
+            // counted since its own start may be newer than the size it started
+            // with, which is the size this display starts from.
+            follow: Follow::new(),
             scale,
             scale_override: None,
             declared,
+            display: shown_on,
             metrics: bundle.at(scale).metrics,
             theme,
             bundle,
@@ -2528,6 +2821,24 @@ impl Comp {
             poke_hist_flush: [0; 8],
             comp_conv: None,
             comp_gpu_dead: false,
+            #[cfg(feature = "test-mode")]
+            test_latch_armed: false,
+            #[cfg(feature = "test-mode")]
+            test_sever_armed: false,
+            #[cfg(feature = "test-mode")]
+            test_stall_aimed: false,
+            #[cfg(feature = "test-mode")]
+            test_stall_ctx_aimed: false,
+            #[cfg(feature = "test-mode")]
+            test_stall_display: DisplayStall::new(),
+            #[cfg(feature = "test-mode")]
+            test_stall_conv_aimed: false,
+            #[cfg(feature = "test-mode")]
+            test_stall_aim: None,
+            #[cfg(feature = "test-mode")]
+            test_stall_left: TEST_STALL_SHOTS,
+            comp_health_unknown: false,
+            comp_health_stalls: 0,
             comp_repaint_pending: false,
             comp_verify_tick: u64::MAX,
             comp_verify_pending: false,
@@ -2541,14 +2852,25 @@ impl Comp {
             rb_dropped: 0,
             rb_coalesced: 0,
             rb_abandoned: 0,
+            rb_last_parked_ms: 0,
+            rb_last_exec_ms: 0,
             cost: [CostCell::default(); Cost::COUNT],
             cost_arm: Cost::PresentOther,
             probe_tick: u64::MAX,
             probe_count: 0,
             layout: Layout::new(),
+            seat_coordinator: None,
+            interaction_seat: None,
+            interactions: core::array::from_fn(|_| None),
+            ordered: core::array::from_fn(|_| None),
+            next_ordered: 1,
             screen: None,
             scanout: Scanout::Boot,
             bound_res: 0,
+            bind_again: display::Backoff::new(),
+            direct_unsettled_said: false,
+            edid_stale: false,
+            scale_derived: scale,
             unbind_refused: 0,
             pending_direct: None,
             pending_bind_refused_said: false,
@@ -2558,6 +2880,7 @@ impl Comp {
             session_conns: Vec::new(),
             teardown_conn: None,
             tick: 0,
+            ticks_coalesced: 0,
             clock_hz: 60,
             motion: true,
             present_bucket_start: None,
@@ -2575,8 +2898,10 @@ impl Comp {
             menu_reason: "retire",
             chord_down: [0; KEYCODE_SPAN / 64],
             chords: Chords::new(),
+            cursor_sent: None,
+            cursor_refused: None,
             ptr_x: 0,
-            abs_last: None,
+            abs_last: AbsBase::new(),
             ptr_over: None,
             track_hover: None,
             drag: None,
@@ -2584,12 +2909,21 @@ impl Comp {
             ptr_y: 0,
             #[cfg(feature = "test-mode")]
             test_mode: false,
+            #[cfg(feature = "test-mode")]
+            test_mode_conn: None,
+            determinism_refusals: 0,
             warp_ctxs: [WARP_NO_CTX; MAX_WARP_CTXS],
             warp_ctx_slot_poisoned: [false; MAX_WARP_CTXS],
             warp_ctx_leaked: core::array::from_fn(|_| Vec::new()),
             warp_ctx_leaked_probe: core::array::from_fn(|_| None),
             warp_ctx_vindicate: [0; MAX_WARP_CTXS],
             warp_ctx_venus_vindicate: [false; MAX_WARP_CTXS],
+            warp_ctx_destroy_owed: [false; MAX_WARP_CTXS],
+            warp_ctx_venus_destroy_owed: [false; MAX_WARP_CTXS],
+            warp_ctx_slot_pub: [0; MAX_WARP_CTXS],
+            warp_owed_incurred: 0,
+            warp_owed_ran: 0,
+            warp_destroy_failed: 0,
             warp_ctx_seq: 0,
             warp_bo_seq: 0,
             warp_ring_seq: 0,
@@ -2643,9 +2977,10 @@ impl Comp {
         }
     }
 
-    pub fn next_conn_id(&mut self) -> u64 {
-        self.conn_seq = self.conn_seq.wrapping_add(1);
-        self.conn_seq
+    pub fn next_conn_id(&mut self) -> Option<u64> {
+        // Connection identities outlive individual fids and must never repeat.
+        self.conn_seq = self.conn_seq.checked_add(1)?;
+        Some(self.conn_seq)
     }
 
     fn surf(&self, n: usize) -> Option<&Surface> {
@@ -2673,8 +3008,11 @@ impl Comp {
     /// Mint a surface slot for `conn_id` (F9 caps enforced by the caller).
     fn mint(&mut self, conn_id: u64, peer: u64, principal: u32) -> Option<usize> {
         let n = self.surfaces.iter().position(|s| s.is_none())?;
-        self.gen_seq = self.gen_seq.wrapping_add(1);
+        // Surface incarnations used by pending admission must never repeat.
+        self.gen_seq = self.gen_seq.checked_add(1)?;
         self.surfaces[n] = Some(Surface {
+            storage: tapestryd::storage::Storage::new(),
+            cursor: libhalcyon::cursor::Shape::Arrow,
             gen: self.gen_seq,
             owner_conn: conn_id,
             owner_peer: peer,
@@ -2699,6 +3037,7 @@ impl Comp {
             is_rail: false,
             shown_slot: None,
             intent: FrameIntent::Static,
+            frame_armed: false,
             comp_attached: false,
             gpu_said: false,
             held: None,
@@ -3021,6 +3360,125 @@ impl Comp {
         }
     }
 
+    /// Storage visibility is placement, not focus or missed FRAME ticks.
+    fn storage_visible(&self, n: usize) -> bool {
+        self.surface_target(n).is_some() && self.surf(n).is_some_and(|s| !s.backgrounded)
+    }
+    fn storage_unbound(&self, n: usize) -> bool {
+        self.surf(n).is_some_and(|s| s.gl_src.is_none() && (self.bound_res == 0 ||
+            (!s.res_ids.contains(&self.bound_res) && !s.old_weave.as_ref()
+                .is_some_and(|(_, ids)| ids.contains(&self.bound_res)))))
+    }
+    fn storage_sync(&mut self) {
+        let mut wedged = Vec::new();
+        for n in 0..MAX_SURFACES {
+            if !self.surf(n).is_some_and(|s| s.storage.enabled()) { continue; }
+            let visible = self.storage_visible(n);
+            let unbound = self.storage_unbound(n);
+            let offer = self.surf_mut(n).unwrap().storage.reconcile(visible, unbound);
+            if let Some(o) = offer {
+                let ev = Tevent { kind: TEV_STORAGE, code: o.kind as u16,
+                    value: o.token as u32, rune: (o.token >> 32) as u32,
+                    mods: 0, flags: 0, tick: self.tick };
+                if !self.push_event(n, ev) { wedged.push(n); }
+            }
+        }
+        for n in wedged { self.retire(n); }
+    }
+    /// Caller already proved no bound scanout and invalidated pixel admission.
+    /// Existing Lictor pins survive ambiguous backend retire completion; neither
+    /// this handle close nor the client's later clunk bypasses those references.
+    fn storage_retire_pixels(&mut self, n: usize) {
+        let s = self.surf_mut(n).unwrap();
+        let current = s.weave.take();
+        let ids = core::mem::replace(&mut s.res_ids, [0; WEAVE_SLOTS as usize]);
+        let old = s.old_weave.take();
+        s.shown_slot = None;
+        s.held = None;
+        s.slot_stride = 0;
+        s.comp_attached = false;
+        s.res_stale = [true; WEAVE_SLOTS as usize];
+        s.ack_deferred = false;
+        s.slots_presented = 0;
+        s.patchwork = false;
+        if let Some(w) = current { self.release_gen(&w, &ids); }
+        if let Some((w, ids)) = old { self.release_gen(&w, &ids); }
+    }
+    fn storage_ctl(&mut self, n: usize, command: &str) -> Result<(), u32> {
+        if command == "1" {
+            let s = self.surf_mut(n).ok_or(p9::E_NOENT)?;
+            if s.storage.enabled() { return Ok(()); }
+            if s.weave.is_none() || s.chrome_bind.is_some() || s.is_menu || s.is_status || s.is_rail
+                || s.gl_src.is_some() { return Err(p9::E_INVAL); }
+            s.storage.enable();
+            self.storage_sync();
+            return Ok(());
+        }
+        let mut words = command.split_ascii_whitespace();
+        let verb = words.next().ok_or(p9::E_INVAL)?;
+        let raw = words.next().ok_or(p9::E_INVAL)?;
+        if !raw.bytes().all(|b| b.is_ascii_digit()) || words.next().is_some() { return Err(p9::E_INVAL); }
+        let token: u64 = raw.parse().map_err(|_| p9::E_INVAL)?;
+        self.storage_sync(); // current placement, including a visibility reversal
+        match verb {
+            "suspend" => {
+                let safe = !self.storage_visible(n) && self.storage_unbound(n);
+                self.surf_mut(n).ok_or(p9::E_NOENT)?.storage.suspend(token, safe).map_err(|_| E_AGAIN)?;
+                self.storage_retire_pixels(n);
+                #[cfg(feature = "test-mode")]
+                say!("tapestryd: storage suspended surface {} token {}", n, token);
+            }
+            "resume" => {
+                if !self.storage_visible(n) { return Err(E_AGAIN); }
+                let target = self.surface_target(n).ok_or(E_AGAIN)?;
+                self.surf_mut(n).ok_or(p9::E_NOENT)?.storage.resume(token).map_err(|_| E_AGAIN)?;
+                let allocated = self.alloc_weave(n, target.w, target.h);
+                let (weave, stride, ids, attached) = match allocated {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self.surf_mut(n).unwrap().storage.abort(token);
+                        return Err(e);
+                    }
+                };
+                let s = self.surf_mut(n).unwrap();
+                s.weave = Some(weave); s.slot_stride = stride; s.res_ids = ids;
+                s.comp_attached = attached; s.w = target.w; s.h = target.h;
+                s.state = SurfState::Woven; s.res_stale = [true; WEAVE_SLOTS as usize];
+                s.shown_slot = None; s.held = None; s.offered = None;
+                s.slots_presented = 0; s.patchwork = false; s.presents = 0;
+                #[cfg(feature = "test-mode")]
+                say!("tapestryd: storage resumed surface {} token {} generation {} {}x{}",
+                    n, token, s.storage.generation(), s.w, s.h);
+                self.reconcile();
+            }
+            "abort" => {
+                if !self.storage_unbound(n) { return Err(E_AGAIN); }
+                self.surf_mut(n).ok_or(p9::E_NOENT)?.storage.abort(token).map_err(|_| E_AGAIN)?;
+                self.storage_retire_pixels(n);
+                // Repaint the compositor floor, never retain a failed image.
+                self.geom_sig = self.geom_sig.wrapping_add(1);
+                self.reconcile();
+            }
+            _ => return Err(p9::E_INVAL),
+        }
+        Ok(())
+    }
+    fn storage_presented(&mut self, n: usize) {
+        let pending = match self.surf_mut(n) {
+            Some(s) => {
+                s.storage.presented();
+                s.offered.filter(|(_, w, h)| *w != s.w || *h != s.h)
+            }
+            None => return,
+        };
+        // A configure can arrive during a resume's first repaint, with no
+        // displaced weave to trigger the ordinary deferred-resize re-offer.
+        if let Some((_, w, h)) = pending {
+            if !self.emit_configure_to(n, w, h) { self.retire(n); return; }
+        }
+        self.reconcile();
+    }
+
     fn release_gen(&mut self, w: &Weave, res_ids: &[u32; WEAVE_SLOTS as usize]) {
         if let Some(id) = w.share_id {
             let rc = unsafe { t_weft_unshare(id) };
@@ -3100,13 +3558,14 @@ impl Comp {
             );
             return false;
         }
-        if !self.comp_ctx_health() {
+        if let Err(why) = self.comp_ctx_health() {
             self.comp_attach_refused += 1;
             say!(
-                "tapestryd: comp-attach surface {} res {}..{}: SKIPPED (compositor ctx unhealthy)",
+                "tapestryd: comp-attach surface {} res {}..{}: SKIPPED ({})",
                 n,
                 r0,
-                rl
+                rl,
+                why
             );
             return false;
         }
@@ -3163,11 +3622,41 @@ impl Comp {
     /// context executed a command buffer just now. A latched context (a
     /// prior ILLEGAL_RESOURCE, 4.5.4a) drops the copy silently and the
     /// poison survives.
-    fn comp_ctx_health(&mut self) -> bool {
+    /// The error names the cause for the caller's skip line: only a failure
+    /// the device answered says the context is unhealthy.
+    fn comp_ctx_health(&mut self) -> Result<(), &'static str> {
         // A deferred verify in flight is superseded: this synchronous copy
         // overwrites the pair it was going to read (`comp_health_tick`).
         self.comp_verify_pending = false;
-        self.comp_health_issue() && self.comp_health_read()
+        let stalls = self.gpu.stalls;
+        if self.comp_health_issue() && self.comp_health_read() {
+            self.comp_health_verified();
+            return Ok(());
+        }
+        Err(match failure_cause(stalls, self.gpu.stalls, self.gpu.engine) {
+            FailureCause::Stall => {
+                self.comp_health_no_verdict();
+                "a GPU stall met the health copy"
+            }
+            FailureCause::EngineDead => "GPU engine dead",
+            FailureCause::Answer => "compositor ctx unhealthy",
+        })
+    }
+
+    /// A health copy a GPU stall left unknown: counted, said once per run of
+    /// unknowns, and the next copy that completes decides.
+    fn comp_health_no_verdict(&mut self) {
+        self.comp_health_stalls = self.comp_health_stalls.wrapping_add(1);
+        if !core::mem::replace(&mut self.comp_health_unknown, true) {
+            say!("tapestryd: composition health step met a GPU stall -- no verdict, re-verifying");
+        }
+    }
+
+    /// A health copy completed and read back the mark.
+    fn comp_health_verified(&mut self) {
+        if core::mem::take(&mut self.comp_health_unknown) {
+            say!("tapestryd: compositor ctx verified after a GPU stall -- GPU composition stays ON");
+        }
     }
 
     /// The ISSUE half of the health copy: repaint the mark, poison the
@@ -3504,11 +3993,11 @@ impl Comp {
             );
             return;
         }
-        if !self.comp_ctx_health() {
+        if let Err(why) = self.comp_ctx_health() {
             self.comp_attach_refused += 1;
             say!(
-                "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: SKIPPED (compositor ctx unhealthy)",
-                ctx_pub, bo_pub, res_id, sn
+                "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: SKIPPED ({})",
+                ctx_pub, bo_pub, res_id, sn, why
             );
             return;
         }
@@ -3763,7 +4252,7 @@ impl Comp {
     /// not anticipate it; anything the decode cannot place fails CLOSED for
     /// that class.
     fn comp_measure_conventions(&mut self) -> Option<BlitConv> {
-        let p = self.conv_probe_build()?;
+        let p = self.stall_retried("blit-convention probe build", |c| c.conv_probe_build())?;
         let mut seq = 0u32;
         let r = self.conv_measure(&p, &mut seq);
         self.conv_probe_undo(p);
@@ -3792,7 +4281,10 @@ impl Comp {
                 core::ptr::write_volatile((p.bo_va as *mut u32).add(i), u[i]);
             }
         }
-        if self.gpu.transfer(p.slot_res, 0, 0, 0, 1, 4).is_err() {
+        let seeded = self.stall_retried("blit-convention seed", |c| {
+            c.gpu.transfer(p.slot_res, 0, 0, 0, 1, 4).ok()
+        });
+        if seeded.is_none() {
             say!("tapestryd: blit-conv: slot seed transfer failed");
             return None;
         }
@@ -3836,7 +4328,11 @@ impl Comp {
         let cls = if scaled { "S" } else { "U" };
         let mult: usize = if scaled { 2 } else { 1 };
         let mut found: Option<ClassConv> = None;
-        for variant in [BlitVariant::Plain, BlitVariant::SrcNeg, BlitVariant::DstNeg] {
+        #[cfg(feature = "test-mode")]
+        if !bo && scaled {
+            self.test_stall_bringup(true);
+        }
+        for variant in BLIT_VARIANTS {
             let dh = 2 * mult as u32;
             let words = Self::conv_words(p.scr_res, src_res, variant, false, false, 4, 0, 2, 1, dh);
             let rows = match self.conv_attempt(p, seq, |c, ctx| c.submit_blits(ctx, &[words])) {
@@ -4118,23 +4614,42 @@ impl Comp {
     /// the target's guest rows back, destroy the context. `None` = a
     /// device-level failure of the scaffolding, never a verdict about the
     /// request (a refused request reads as an untouched -- all-zero --
-    /// target, which the decode reports as "no clean run").
+    /// target, which the decode reports as "no clean run"); one a stall
+    /// caused is tried again on a fresh context.
     fn conv_attempt<F>(&mut self, p: &ConvProbe, seq: &mut u32, body: F) -> Option<[u32; CONV_ROWS]>
     where
-        F: FnOnce(&mut Self, u32) -> Result<(), Error>,
+        F: Fn(&mut Self, u32) -> Result<(), Error>,
     {
-        let ctx = CONV_PROBE_CTX_BASE + *seq;
+        self.stall_retried("blit-convention attempt", |c| c.conv_attempt_once(p, seq, &body))
+    }
+
+    fn conv_attempt_once<F>(&mut self, p: &ConvProbe, seq: &mut u32, body: &F) -> Option<[u32; CONV_ROWS]>
+    where
+        F: Fn(&mut Self, u32) -> Result<(), Error>,
+    {
         // The conv throwaways must never climb into the venus ctx band
-        // (V-3b-1c-2); if this ever fires the WARP_VENUS_CTX_BASE gap is too
-        // small and the two families could alias.
+        // (V-3b-1c-2): past the span the attempt fails closed.
+        if *seq >= CONV_PROBE_CTX_SPAN {
+            return None;
+        }
+        let ctx = CONV_PROBE_CTX_BASE + *seq;
         debug_assert!(
             ctx < WARP_VENUS_CTX_BASE,
             "conv probe ctx climbed into the venus band"
         );
-        *seq += 1;
+        let stalls = self.gpu.stalls;
         if self.gpu.ctx_create(ctx, b"tapestry-conv").is_err() {
+            // A create a stall failed may exist host-side (lictor keeps its
+            // reservation): spend the id and destroy it. One refused before
+            // the device, or by it, made nothing, so its id is tried again --
+            // a standing stall's retries must not walk the band.
+            if self.gpu.stalls != stalls || self.gpu.engine == Engine::Dead {
+                *seq += 1;
+                let _ = self.gpu.ctx_destroy(ctx);
+            }
             return None;
         }
+        *seq += 1;
         let ok = self.gpu.ctx_attach_resource(ctx, p.slot_res).is_ok()
             && self.gpu.ctx_attach_resource(ctx, p.bo_res).is_ok()
             && self.gpu.ctx_attach_resource(ctx, p.scr_res).is_ok();
@@ -4232,6 +4747,7 @@ impl Comp {
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, size as usize) };
         let res = self.next_res_id();
         let h = if kind == 2 { CONV_ROWS as u32 } else { 4 };
+        let stalls = self.gpu.stalls;
         let created = if kind == 0 {
             self.gpu.resource_create_2d(res, 1, h).is_ok()
         } else {
@@ -4253,6 +4769,11 @@ impl Comp {
                 .is_ok()
         };
         if !created {
+            // A create a stall failed may exist host-side (lictor keeps its
+            // reservation): unref it like a made one.
+            if self.gpu.stalls != stalls {
+                let _ = self.gpu.resource_unref(res);
+            }
             Self::window_unmap(&mut self.va, va, size, "conv probe");
             unsafe { t_close(fd) };
             return None;
@@ -4354,16 +4875,42 @@ impl Comp {
         Some(p.content)
     }
 
-    /// HALCYON-SCALE 3: the platform's declaration while one stands, else
-    /// the scale the display's EDID implies for its current pixel geometry
-    /// (100 without one).
-    fn derive_scale(&self) -> u16 {
+    /// HALCYON-SCALE 3: the platform's declaration while one stands, carried
+    /// to the standing mode by its size over the display's as last read,
+    /// else the scale the display's EDID implies for its current pixel
+    /// geometry (100 without one). An EDID that may not be this display's is
+    /// asked for again first; while it is not answered, the scale last
+    /// derived from one that was: old millimetres over new pixels is no
+    /// one's DPI, and the scale that stands may be an override's.
+    fn derive_scale(&mut self) -> u16 {
         if let Some(p) = self.declared {
-            return p;
+            return display::carried_pct(self.display, (self.gpu.width, self.gpu.height), p);
         }
-        match self.gpu.edid_mm {
-            Some((mm_w, mm_h)) => scale::scale_pct(self.gpu.width, self.gpu.height, mm_w, mm_h),
-            None => scale::SCALE_MIN,
+        if self.edid_stale && self.gpu.engine == Engine::Live {
+            self.read_edid();
+        }
+        if !self.edid_stale {
+            self.scale_derived = match self.gpu.edid_mm {
+                Some((mm_w, mm_h)) => scale::scale_pct(self.gpu.width, self.gpu.height, mm_w, mm_h),
+                None => scale::SCALE_MIN,
+            };
+        }
+        self.scale_derived
+    }
+
+    /// Ask the display's EDID. True if it was answered: no EDID is an
+    /// answer (the scale is then 100), no answer is not.
+    fn read_edid(&mut self) -> bool {
+        match self.gpu.query_edid() {
+            Ok(mm) => {
+                self.gpu.edid_mm = mm;
+                self.edid_stale = false;
+                true
+            }
+            Err(_) => {
+                self.edid_stale = true;
+                false
+            }
         }
     }
 
@@ -4483,9 +5030,16 @@ impl Comp {
     /// millimetres over new pixels is a new DPI -- unless a verb/chord
     /// override is in force, which stands until `scale auto`.
     fn rescale_after_mode(&mut self) {
+        self.rescale("mode");
+    }
+
+    /// The scale derived again, for the reason said: `mode` for a mode that
+    /// changed, `display` for a display that changed under a mode that
+    /// stands.
+    fn rescale(&mut self, why: &str) {
         if self.scale_override.is_none() {
             let p = self.derive_scale();
-            self.apply_scale(p, "mode");
+            self.apply_scale(p, why);
         }
     }
 
@@ -4619,23 +5173,34 @@ impl Comp {
     /// for that long, then the CPU path heals them) -- freeze-and-report on
     /// a ~130 ms clock instead of a 16 ms one, and the compositor's context
     /// latches only on our own defect or a host reset, never by a client's
-    /// hand (contexts are separate). Fail closed: an errored step is a latch.
+    /// hand (contexts are separate). Fail closed: an errored step is a latch
+    /// -- unless a GPU stall overlapped the tick (GPU-DESIGN 4.5.15), which
+    /// leaves some step's outcome unknown and so says nothing about the
+    /// context: that tick takes no verdict, its present is composed by the
+    /// CPU, and the next tick issues a fresh copy.
     fn comp_health_tick(&mut self) -> bool {
+        // A second present in a tick rides the first one's verdict, a
+        // no-verdict tick's included: within the two-period lag above.
         if self.comp_verify_tick == self.tick {
             return true;
         }
         self.comp_verify_tick = self.tick;
         let t0 = Instant::now();
+        let stalls = self.gpu.stalls;
         let mut ok = true;
+        let mut verified = false;
         let due = self.comp_verify_pending
             && self.tick.wrapping_sub(self.comp_verify_issue_tick) >= HEALTH_PERIOD;
         if due {
             self.comp_verify_pending = false;
             let t1 = Instant::now();
             ok = self.comp_health_read();
+            verified = ok;
             self.cost_add(Cost::HealthRead, t1);
         }
         if ok && !self.comp_verify_pending {
+            #[cfg(feature = "test-mode")]
+            self.test_stall_health_step();
             let t1 = Instant::now();
             let issued = self.comp_health_issue();
             self.cost_add(Cost::HealthIssue, t1);
@@ -4648,10 +5213,99 @@ impl Comp {
         }
         self.cost_add(Cost::Health, t0);
         if ok {
+            if verified {
+                self.comp_health_verified();
+            }
             return true;
         }
-        self.comp_gpu_latch("health copy failed after a composition blit");
+        // A failure leaves nothing pending, so the next tick issues afresh.
+        match failure_cause(stalls, self.gpu.stalls, self.gpu.engine) {
+            FailureCause::Stall => self.comp_health_no_verdict(),
+            FailureCause::EngineDead => self.comp_gpu_latch("the GPU engine is dead"),
+            FailureCause::Answer => {
+                self.comp_gpu_latch("compositor ctx latched: health copy failed after a composition blit")
+            }
+        }
         false
+    }
+
+    /// The lever's compositor half: once GPU composition runs, the next
+    /// health step's first command retires past its deadline. The shot is
+    /// bound to this connection's next request, the step's first upload,
+    /// so neither the broker's owed-free pass nor a takeover can take it.
+    #[cfg(feature = "test-mode")]
+    fn test_stall_health_step(&mut self) {
+        if !self.test_latch_armed || self.test_stall_aimed || self.composed_gpu == 0 {
+            return;
+        }
+        self.test_stall_aimed = true;
+        if self.gpu.test_stall_shot() {
+            say!("tapestryd: test-latch-dead: the next health step retires past its deadline");
+        } else {
+            say!("tapestryd: test-latch-dead: health-step stall REFUSED by the broker");
+        }
+    }
+
+    /// The lever's bring-up halves: the compositor ctx's create (`conv`
+    /// false) and one blit-convention attempt each retire past their
+    /// deadline, once per boot. Each shot is bound to this connection's
+    /// next request, which is that step's context create.
+    #[cfg(feature = "test-mode")]
+    fn test_stall_bringup(&mut self, conv: bool) {
+        if !self.test_latch_armed {
+            return;
+        }
+        let (aimed, what) = if conv {
+            (&mut self.test_stall_conv_aimed, "the next blit-convention attempt")
+        } else {
+            (&mut self.test_stall_ctx_aimed, "the compositor ctx create")
+        };
+        if core::mem::replace(aimed, true) {
+            return;
+        }
+        if self.gpu.test_stall_shot() {
+            say!("tapestryd: test-latch-dead: {} retires past its deadline", what);
+        } else {
+            say!("tapestryd: test-latch-dead: {} stall REFUSED by the broker", what);
+        }
+    }
+
+    /// Bring-up runs once, so a step a GPU stall failed is run again rather
+    /// than read as the host's answer (GPU-DESIGN 4.5.15): the step must
+    /// leave nothing behind when it fails. A dead engine, or a failure the
+    /// device answered, ends it as before.
+    fn stall_retried<T>(&mut self, what: &str, mut step: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
+        let mut said = false;
+        let mut revived = 0;
+        loop {
+            let stalls = self.gpu.stalls;
+            // A step begun on a stalled engine was refused, whatever a
+            // cleanup parked inside it read once the engine revived.
+            let begun_stalled = self.gpu.engine == Engine::Stalled;
+            if let Some(v) = step(self) {
+                if said {
+                    say!("tapestryd: {} verified after a GPU stall", what);
+                }
+                return Some(v);
+            }
+            match failure_cause(stalls, self.gpu.stalls, self.gpu.engine) {
+                FailureCause::Stall => {}
+                FailureCause::Answer if begun_stalled => {}
+                FailureCause::EngineDead | FailureCause::Answer => return None,
+            }
+            if self.gpu.engine == Engine::Stalled {
+                let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(STALL_POLL_MS));
+            } else {
+                revived += 1;
+                if revived > BRINGUP_STALL_RETRIES {
+                    say!("tapestryd: {} met a GPU stall on every try -- failing closed", what);
+                    return None;
+                }
+            }
+            if !core::mem::replace(&mut said, true) {
+                say!("tapestryd: {} met a GPU stall -- no verdict, retrying", what);
+            }
+        }
     }
 
     /// One-shot per surface: the first present the GPU composed says so.
@@ -4732,9 +5386,9 @@ impl Comp {
         Ok(())
     }
 
-    /// The compositor context stopped executing after a composition blit:
-    /// GPU composition goes OFF, sticky, and the screen is repainted
-    /// structurally (chrome + the CONFIGURE fan) so every pane heals through
+    /// The compositor context stopped executing after a composition blit, or
+    /// the engine died: GPU composition goes OFF, sticky, and the screen is
+    /// repainted structurally (chrome + the CONFIGURE fan) so every pane heals through
     /// the CPU path. Freeze-and-report, never freeze-and-lie (4.5.4b).
     fn comp_gpu_latch(&mut self, why: &str) {
         if self.comp_gpu_dead {
@@ -4742,7 +5396,7 @@ impl Comp {
         }
         self.comp_gpu_dead = true;
         say!(
-            "tapestryd: composed pixels = CPU (compositor ctx latched: {}) -- GPU composition OFF, sticky",
+            "tapestryd: composed pixels = CPU ({}) -- GPU composition OFF, sticky",
             why
         );
         // A structural repaint at the next tick (`frame_tick`): the geometry
@@ -5275,7 +5929,7 @@ impl Comp {
 
     fn resize_ack_inner(&mut self, n: usize, w: u32, h: u32, serial: u16) -> Result<(), u32> {
         let s = self.surf(n).ok_or(p9::E_BADF)?;
-        if s.weave.is_none() {
+        if s.weave.is_none() && (!s.storage.enabled() || s.storage.resident()) {
             return Err(p9::E_INVAL); // no generation to reweave
         }
         let (os, ow, oh) = s.offered.ok_or(p9::E_INVAL)?;
@@ -5292,6 +5946,11 @@ impl Comp {
         if w != ow || h != oh {
             return Err(p9::E_INVAL); // the ack must echo the offer
         }
+        if s.storage.enabled() && !s.storage.resident() {
+            let s = self.surf_mut(n).unwrap();
+            s.w = w; s.h = h; s.offered = None;
+            return Ok(()); // semantic geometry only, no hidden allocation
+        }
         if w == s.w && h == s.h {
             // A same-size offer (the redraw request) acked: legal no-op.
             self.surf_mut(n).unwrap().offered = None;
@@ -5304,10 +5963,13 @@ impl Comp {
             return Err(E_AGAIN);
         }
 
+        let next_storage = s.storage.resized().map_err(|_| E_AGAIN)?;
         // Reweave: mint the new generation FIRST (a failure leaves the
         // current one untouched and the offer standing for a retry).
         let (weave, slot_stride, res_ids, comp_attached) = self.alloc_weave(n, w, h)?;
         let s = self.surf_mut(n).unwrap();
+        s.storage = next_storage;
+        if s.storage.enabled() { s.shown_slot = None; }
         let old = s.weave.take().unwrap();
         let old_res = s.res_ids;
         s.old_weave = Some((old, old_res));
@@ -5381,7 +6043,8 @@ impl Comp {
             // tears). Printing the anchor first keeps the timing the anchor
             // had; the armed line is a record, and a witnessed import
             // implies it anyway.
-            self.comp_probe = self.warp_probe_build(COMPOSITOR_CTX);
+            self.comp_probe =
+                self.stall_retried("comp-attach witness build", |c| c.warp_probe_build(COMPOSITOR_CTX));
             match self.comp_probe.as_ref() {
                 Some(p) => say!(
                     "tapestryd: comp-attach witness armed (probe res {},{})",
@@ -5426,7 +6089,8 @@ impl Comp {
             // `warp_hprobe_build`), after the anchors like everything else
             // that costs round trips.
             if self.comp_conv.is_some() {
-                self.comp_hprobe = self.warp_hprobe_build(COMPOSITOR_CTX);
+                self.comp_hprobe =
+                    self.stall_retried("comp-health pair build", |c| c.warp_hprobe_build(COMPOSITOR_CTX));
                 match self.comp_hprobe.as_ref() {
                     Some(p) => say!(
                         "tapestryd: comp-health verify on buffer pair (res {},{}), period {} ticks",
@@ -5454,7 +6118,19 @@ impl Comp {
         if !self.gpu.virgl {
             return false;
         }
-        if self.gpu.ctx_create(COMPOSITOR_CTX, b"tapestry").is_err() {
+        // A create a stall failed may have run host-side (lictor keeps its
+        // reservation), so a retry destroys first and never meets its own
+        // context; a destroy of a context never made is refused, harmlessly.
+        let mut again = false;
+        let made = self.stall_retried("compositor ctx create", |c| {
+            #[cfg(feature = "test-mode")]
+            c.test_stall_bringup(false);
+            if core::mem::replace(&mut again, true) {
+                let _ = c.gpu.ctx_destroy(COMPOSITOR_CTX);
+            }
+            c.gpu.ctx_create(COMPOSITOR_CTX, b"tapestry").ok()
+        });
+        if made.is_none() {
             say!("tapestryd: compositor ctx create failed -- staying on the CPU composed path");
             return false;
         }
@@ -5684,47 +6360,346 @@ impl Comp {
     /// aurora startup push lands here; the surface then creates at the
     /// new geometry).
     fn set_mode(&mut self, w: u32, h: u32) -> Result<(), u32> {
-        if !(MODE_MIN_W..=MODE_MAX_W).contains(&w) || !(MODE_MIN_H..=MODE_MAX_H).contains(&h) {
-            return Err(p9::E_INVAL);
-        }
-        // F3: reject a mode whose fullscreen TRIPLE-buffered surface would
-        // exceed the per-weave cap -- else set_mode would succeed but the
-        // renderer's immediate fullscreen create fails, blanking the
-        // console. The page-rounded slot stride matches alloc_weave.
-        let slot = (((w as u64) * 4 * (h as u64)) + PAGE - 1) & !(PAGE - 1);
-        let surf_size = slot * (WEAVE_SLOTS as u64);
-        if surf_size > WEAVE_MAX_SIZE {
+        if !mode_in_bounds(w, h) {
             return Err(p9::E_INVAL);
         }
         if w == self.gpu.width && h == self.gpu.height {
             return Ok(()); // same mode: a push of the current value no-ops
         }
-        // F3-follow-up (the max-resolution display-brick, reported 2026-07-23):
-        // the STATIC cap is not enough -- the kernel's contiguous-DMA
-        // allocator can fail BELOW KOBJ_DMA_WEAVE_MAX_SIZE (buddy max-order /
-        // fragmentation / physical RAM). A 2560x1440 surface (44 MiB, < the
-        // 64 MiB cap) allocated its single-buffered SCREEN fine but its
-        // triple-buffered SURFACE weave then failed -1 -> set_mode had
-        // committed the geometry, so aurora's reweave died -> retire ->
-        // the display disconnected (and, persisted, bricked every boot).
-        // PRE-FLIGHT the real fullscreen surface allocation and reject the
-        // mode if it cannot back a surface -- the current working geometry
-        // stands, the OSD apply is refused (never persisted), and a
-        // startup push of a too-big persisted mode is rejected so aurora
-        // comes up at the default (the self-heal in aurora clears it).
-        let probe =
-            unsafe { t_dma_create_weave(surf_size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
-        if probe < 0 {
-            say!(
-                "tapestryd: mode {}x{} refused -- surface weave {} unallocatable ({})",
-                w,
-                h,
-                surf_size,
-                probe
-            );
+        // The current working geometry stands on a refusal: the OSD apply
+        // is refused (never persisted), and a startup push of a too-big
+        // persisted mode is rejected (the self-heal in aurora clears it).
+        if !mode_can_be_made(w, h) {
             return Err(p9::E_NOMEM);
         }
-        unsafe { t_close(probe) };
+        // The display it is shown on is the one last read, and stays so.
+        self.change_mode(w, h)
+    }
+
+    /// The mode for a host that prefers `host_w x host_h`: that size, or it
+    /// over or times a whole number, the first that is a mode and whose
+    /// surface can be made (the mode that stands is known to be). None: the
+    /// host's size leads to no mode, and the one that stands stays.
+    fn mode_for_host(&self, host_w: u32, host_h: u32) -> Option<(u32, u32)> {
+        let cur = (self.gpu.width, self.gpu.height);
+        display::fit_mode(host_w, host_h, |w, h| {
+            mode_in_bounds(w, h) && ((w, h) == cur || mode_can_be_made(w, h))
+        })
+    }
+
+    /// The lever's display half, aimed: a host of a lever height, once a
+    /// size.
+    #[cfg(feature = "test-mode")]
+    fn test_stall_aim_host(&mut self, host_w: u32, host_h: u32) {
+        self.test_stall_display.aim((host_w, host_h), self.test_latch_armed);
+    }
+
+    /// The shot, called just before the step it is for. It is bound to
+    /// this connection's next request, so neither the broker's owed-free
+    /// pass nor a takeover between the two can take it.
+    #[cfg(feature = "test-mode")]
+    fn test_stall_shot(&mut self, which: StallStep) {
+        if !self.test_stall_display.take(which) {
+            return;
+        }
+        let what = match which {
+            StallStep::Mode => "the mode's bind",
+            StallStep::Switch => "the bind of the switch to direct",
+            StallStep::Edid => "the display's EDID",
+        };
+        if self.gpu.test_stall_shot() {
+            say!("tapestryd: test-latch-dead: {} retires past its deadline", what);
+        } else {
+            say!("tapestryd: test-latch-dead: {} stall REFUSED by the broker", what);
+        }
+    }
+
+    /// Ask the host what it prefers and take the mode for it, then the
+    /// scale its EDID gives that mode: `mode auto`, and what a display
+    /// event leads to while the mode follows the host. `Failed` and
+    /// `Unfinished` are the two worth asking again: the first left the mode
+    /// that stood, the second changed it and owes the rest.
+    fn follow_display(&mut self) -> Followed {
+        // No display to follow (the output is disabled) is an answer. The
+        // device failing to answer is not.
+        let (host_w, host_h) = match self.gpu.query_display_info() {
+            Ok(Some(host)) => host,
+            Ok(None) => return Followed::NoDisplay,
+            Err(_) => return Followed::Failed(E_IO),
+        };
+        // A shot aimed for another display is not this one's.
+        #[cfg(feature = "test-mode")]
+        self.test_stall_display.followed((host_w, host_h));
+        let Some((w, h)) = self.mode_for_host(host_w, host_h) else {
+            say!("tapestryd: no mode for a display of {}x{}; {}x{} stands",
+                host_w, host_h, self.gpu.width, self.gpu.height);
+            // The mode that stands is shown on the display that is now.
+            return match self.display_read(host_w, host_h, "display") {
+                Followed::Unfinished(e) => Followed::NoMode(Some(e)),
+                _ => Followed::NoMode(None),
+            };
+        };
+        if (w, h) != (host_w, host_h) {
+            say!("tapestryd: mode {}x{} for a display of {}x{}", w, h, host_w, host_h);
+        }
+        if (w, h) != (self.gpu.width, self.gpu.height) {
+            #[cfg(feature = "test-mode")]
+            self.test_stall_aim_host(host_w, host_h);
+            let changed = self.change_mode(w, h);
+            // A change that reached no bind spends no shot on a later one,
+            // and one that failed is followed by no switch and no EDID.
+            #[cfg(feature = "test-mode")]
+            self.test_stall_display.changed(changed.is_ok());
+            if let Err(e) = changed {
+                // The mode that stood is shown on the display that is now,
+                // as where there is no mode for it. The change is asked
+                // again.
+                let _ = self.display_read(host_w, host_h, "display");
+                return Followed::Failed(e);
+            }
+        }
+        // From here the mode is the one for the host: what fails now is
+        // owed, not refused.
+        self.display_read(host_w, host_h, "mode")
+    }
+
+    /// A display event under a pinned mode: the mode stands, and the host
+    /// is asked what it is shown on now, for the scale.
+    fn display_under_pin(&mut self) -> Followed {
+        match self.gpu.query_display_info() {
+            Ok(Some((host_w, host_h))) => self.display_read(host_w, host_h, "display"),
+            Ok(None) => Followed::NoDisplay,
+            Err(_) => Followed::Failed(E_IO),
+        }
+    }
+
+    /// The host's display was read, and the mode is settled: the scale for
+    /// the two. `why` is what `apply_scale` says of a scale that changes.
+    /// The EDID held is the display's that was until this one's is read,
+    /// and nothing derives a scale from it meanwhile.
+    fn display_read(&mut self, host_w: u32, host_h: u32, why: &str) -> Followed {
+        self.display = Some((host_w, host_h));
+        self.edid_stale = true;
+        if !self.composed_bind_holds() {
+            return Followed::Unfinished(E_IO);
+        }
+        // A declared scale is carried by the two sizes alone, and both are
+        // known: it does not wait for the EDID.
+        if self.declared.is_some() {
+            self.rescale(why);
+        }
+        // The EDID is asked with it: a change of display is the one time
+        // it changes, and it can change under a mode that does not. Not
+        // answered, the scale stands until it is.
+        #[cfg(feature = "test-mode")]
+        self.test_stall_shot(StallStep::Edid);
+        if !self.read_edid() {
+            return Followed::Unfinished(E_IO);
+        }
+        self.rescale(why);
+        Followed::Done
+    }
+
+    /// Is the device known to scan `res`? `bound_res` is what it is taken
+    /// to scan, by the last bind that was accepted, and that is knowledge
+    /// only while no scanout command since was sent and left unanswered:
+    /// one that was may still be executed (the proxy's `scanout_unsettled`).
+    fn scans(&self, res: u32) -> bool {
+        !self.gpu.scanout_unsettled && self.bound_res == res
+    }
+
+    /// Is the device known to scan the screen, where the display is
+    /// composed? `reconcile` enters the composed state whether or not its
+    /// bind was taken.
+    fn composed_bound(&self) -> bool {
+        if self.scanout != Scanout::Composed {
+            return true;
+        }
+        match &self.screen {
+            Some(s) => self.scans(s.res),
+            None => true,
+        }
+    }
+
+    /// Bind the screen again if the display is composed and the device is
+    /// not known to scan it. False if it still is not afterwards. An
+    /// accepted bind settles what the device scans: it takes its commands
+    /// in order, so a bind sent before this one and never answered was
+    /// executed before it or never will be.
+    fn composed_bind_holds(&mut self) -> bool {
+        if self.composed_bound() {
+            return true;
+        }
+        let Some(res) = self.screen.as_ref().map(|s| s.res) else { return true };
+        let (w, h) = (self.gpu.width, self.gpu.height);
+        // An engine that is not live takes no command: the bind is refused
+        // before it is sent, which is no attempt and must not lengthen the
+        // wait for the next one.
+        let sent = self.gpu.engine == Engine::Live;
+        let after_blank = self.gpu.restore_blanked;
+        if self.gpu.set_scanout(res, w, h).is_err() {
+            if sent {
+                self.bind_again.failed(libthyla_rs::time::monotonic_ns() / 1_000_000);
+            }
+            return false;
+        }
+        self.bound_res = res;
+        // After the bind, as in `reconcile` (#57): a flush reaches only a
+        // scanout bound to the resource.
+        let _ = self.gpu.flush(res, 0, 0, w, h);
+        if after_blank {
+            say!("tapestryd: scanout composed ({}x{}) res {} bound again: the seat returned to a blank output", w, h, res);
+        } else {
+            say!("tapestryd: scanout composed ({}x{}) res {} bound, late", w, h, res);
+        }
+        // What the host holds of the screen is not known either: nothing
+        // pushed while the device did not answer reached it. So all of it
+        // is established again: a structural pass repaints, pushes the
+        // whole buffer and has every client draw, and a switch to direct
+        // that was pending begins again with its own request to draw.
+        self.pending_direct = None;
+        self.geom_sig = self.geom_sig.wrapping_add(1);
+        self.reconcile();
+        self.composed_bound()
+    }
+
+    /// Once a pass, while the engine is live and the device is not known
+    /// to scan what is shown. Composed: the screen is bound again, which
+    /// nothing else would do -- a display that stays composed never binds
+    /// its screen a second time. Direct: the client is asked to draw, and
+    /// its present binds (`scans`). Paced by `display::Backoff` for as
+    /// long as it takes.
+    pub fn bind_pump(&mut self) {
+        let owed = match self.scanout {
+            Scanout::Composed => !self.composed_bound(),
+            Scanout::Direct(_) => self.gpu.scanout_unsettled,
+            // Nothing is shown: there is nothing to put right.
+            Scanout::Boot | Scanout::Off => false,
+        };
+        if !owed {
+            self.bind_again.reset();
+            self.direct_unsettled_said = false;
+            return;
+        }
+        let now_ms = libthyla_rs::time::monotonic_ns() / 1_000_000;
+        if !self.bind_again.ready(now_ms) {
+            return;
+        }
+        self.engine_as_it_stands();
+        if self.gpu.engine != Engine::Live {
+            return;
+        }
+        match self.scanout {
+            Scanout::Direct(n) => {
+                if !core::mem::replace(&mut self.direct_unsettled_said, true) {
+                    say!("tapestryd: scanout direct {} is not known to be scanned; its client is asked to draw", n);
+                }
+                self.bind_again.failed(now_ms);
+                let (dw, dh) = (self.gpu.width, self.gpu.height);
+                if !self.emit_configure_to(n, dw, dh) {
+                    self.retire(n);
+                }
+            }
+            _ => {
+                let _ = self.composed_bind_holds();
+            }
+        }
+    }
+
+    /// The engine's state, asked again if it reads Live. Under the news
+    /// broker it is the last invocation's, and a stall begun since is told
+    /// only by the next news, so a pump about to act on a Live engine would
+    /// count a bind or an asking the broker refused before sending it as
+    /// one made. A state that is not Live is not asked: its end is GPU news,
+    /// which the fence pump takes, adopting the state it ends in.
+    fn engine_as_it_stands(&mut self) -> Engine {
+        if self.gpu.engine == Engine::Live {
+            let _ = self.gpu.refresh();
+        }
+        self.gpu.engine
+    }
+
+    /// Once a pass: has the host's display changed (the broker counts the
+    /// device's display events, and every reply carries the count)? The
+    /// mode follows once the count has stood for `display::QUIET_MS`,
+    /// unless an explicit `mode W H` pinned it.
+    pub fn display_pump(&mut self) {
+        let now_ms = libthyla_rs::time::monotonic_ns() / 1_000_000;
+        let n = self.gpu.display_events();
+        match self.follow.step(n, now_ms) {
+            display::Step::Wait => {}
+            step @ (display::Step::Ask | display::Step::Pinned) => match self.engine_as_it_stands() {
+                Engine::Dead => say!("tapestryd: display event {}: not followed, the device is dead", n),
+                // Nothing asked of a stalled engine is answered, and the
+                // broker ends a stall itself: it answers again, or it
+                // declares the device dead. Nothing is attempted, so the
+                // event waits for one of the two without a count.
+                Engine::Stalled => {
+                    if self.follow.hold(now_ms) {
+                        say!("tapestryd: display event {}: the device is stalled; to be asked when it answers", n);
+                    }
+                }
+                Engine::Live => {
+                    // A pinned mode stands whatever the host's window does.
+                    // What it is shown on is the host's to say all the same.
+                    let pinned = step == display::Step::Pinned;
+                    let followed = if pinned {
+                        say!("tapestryd: display event {}: the mode is pinned and stands", n);
+                        self.display_under_pin()
+                    } else {
+                        say!("tapestryd: display event {}: asking the host", n);
+                        self.follow_display()
+                    };
+                    // An asking that was made and failed is counted whatever
+                    // the engine is afterwards: a stall that began inside
+                    // every asking would otherwise have the change begun
+                    // again without end, a screen made and given up each
+                    // time. The wait runs from the failure, which a stalled
+                    // step puts well after the pass began.
+                    let again = |comp: &mut Self| {
+                        comp.gpu.engine != Engine::Dead
+                            && comp.follow.retry(libthyla_rs::time::monotonic_ns() / 1_000_000)
+                    };
+                    match followed {
+                        Followed::Done if pinned => {
+                            let (dw, dh) = self.display.unwrap_or((0, 0));
+                            say!(
+                                "tapestryd: display event {}: {}x{} at {}% on a display of {}x{}",
+                                n, self.gpu.width, self.gpu.height, self.scale, dw, dh);
+                        }
+                        Followed::Done => say!(
+                            "tapestryd: display event {}: followed, {}x{} at {}%",
+                            n, self.gpu.width, self.gpu.height, self.scale),
+                        Followed::NoMode(None) => {}
+                        Followed::NoDisplay => say!(
+                            "tapestryd: display event {}: no display to follow; {}x{} stands",
+                            n, self.gpu.width, self.gpu.height),
+                        Followed::Failed(e) => {
+                            let tail = if again(self) { ", to be asked again" } else { "" };
+                            let what = if pinned { "its display not read" } else { "not followed" };
+                            say!("tapestryd: display event {}: {} (errno {}){}", n, what, e, tail);
+                        }
+                        Followed::Unfinished(e) | Followed::NoMode(Some(e)) => {
+                            let tail = if again(self) { ", to be asked again" } else { "" };
+                            say!(
+                                "tapestryd: display event {}: the mode is {}x{}, not finished (errno {}){}",
+                                n, self.gpu.width, self.gpu.height, e, tail);
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    /// The change itself, to a mode already judged one that can be made.
+    fn change_mode(&mut self, w: u32, h: u32) -> Result<(), u32> {
+        // A bind that is owed, first: no screen is made while the device is
+        // not known to scan the standing one. An accepted bind also has the
+        // broker let go of what an unanswered one left parked, so a change
+        // that is begun again and again parks one given-up screen at most.
+        if !self.composed_bind_holds() {
+            return Err(E_IO);
+        }
         say!(
             "tapestryd: mode {}x{} -> {}x{} (scanout {})",
             self.gpu.width,
@@ -5733,24 +6708,23 @@ impl Comp {
             h,
             self.scanout_name()
         );
-        // Section 10: a placed card was clamped to the display this replaces,
-        // and what it reached names the old geometry -- a dismiss after the
-        // swap would put back the wrong pixels at the wrong rects. Dismissed
-        // first, as a modal opening ends a divider drag.
-        if self.menu.is_some() {
-            self.menu_dismiss("mode");
-        }
+        // The new screen first. Until it exists nothing of the standing
+        // display is touched, so a change whose screen cannot be made (it
+        // may be one nobody asked for: the host's window moved) costs
+        // nothing.
         let new = match self.alloc_screen(w, h) {
             Some(s) => s,
             None => return Err(p9::E_NOMEM),
         };
-        // Held pushes reference the OLD geometry/screen; a deferred push
-        // against the new one would land wrong bytes at wrong rects. The
-        // CONFIGURE fan below makes every client repaint.
-        for n in 0..MAX_SURFACES {
-            if let Some(s) = self.surf_mut(n) {
-                s.held = None;
-            }
+        // Section 10: a placed card was clamped to the display this replaces,
+        // and what it reached names the old geometry -- a dismiss after the
+        // swap would put back the wrong pixels at the wrong rects. Dismissed
+        // before it, as a modal opening ends a divider drag. Before the
+        // bind too: a dismiss retires a surface, which must find the
+        // standing display whole. So a change whose bind is not taken has
+        // by then closed an open menu.
+        if self.menu.is_some() {
+            self.menu_dismiss("mode");
         }
         // F2: for a DISPLAYED (Composed) scanout, rebind to the new screen
         // BEFORE committing any state -- and roll back cleanly on failure.
@@ -5760,14 +6734,33 @@ impl Comp {
         // still a local here, so a failed rebind frees it and leaves the
         // old screen + geometry byte-for-byte intact.
         if self.scanout == Scanout::Composed {
+            #[cfg(feature = "test-mode")]
+            self.test_stall_shot(StallStep::Mode);
             if self.gpu.set_scanout(new.res, w, h).is_err() {
                 say!("tapestryd: mode rebind failed; old geometry retained");
                 self.free_screen(new);
+                // Not accepted is not the same as not executed: a bind
+                // whose deadline passed may still be executed, and the
+                // device would then scan the screen just given up (the
+                // broker keeps its resource until a later bind is
+                // accepted). The scanout is then unsettled, and
+                // `bind_pump` binds the standing screen again.
                 return Err(E_IO);
             }
             // The device now scans new.res (zeroed; reconcile's structural
             // repaint fills it this dispatch); old.res is no longer bound.
             self.bound_res = new.res;
+        }
+        // Held pushes reference the OLD geometry/screen; a deferred push
+        // against the new one would land wrong bytes at wrong rects. The
+        // CONFIGURE fan below makes every client repaint. Dropped only
+        // now, with nothing left that can fail: a change that is not made
+        // sends no CONFIGURE, and a present dropped for it would not be
+        // made again.
+        for n in 0..MAX_SURFACES {
+            if let Some(s) = self.surf_mut(n) {
+                s.held = None;
+            }
         }
         // Commit: the old screen is now un-scanned (rebound above) or was
         // never bound (Boot/Off/Direct) -- either way safe to free.
@@ -5779,6 +6772,13 @@ impl Comp {
             self.free_screen(o);
         }
         self.reconcile();
+        // Said after the change, of what the device then scans: the line at
+        // the top says what was begun.
+        if self.composed_bound() {
+            say!("tapestryd: mode {}x{} is up (scanout {})", w, h, self.scanout_name());
+        } else {
+            say!("tapestryd: mode {}x{} is set; the display is not bound to its screen", w, h);
+        }
         Ok(())
     }
 
@@ -7576,7 +8576,8 @@ impl Comp {
             // must agree: a lone foreground leaf beside a zero-rect
             // backgrounded one is borderless (recompute counts foreground
             // leaves), and this conjunct is the guard that it stayed so.
-            let full = self.surf(n).is_some_and(|s| s.w == dw && s.h == dh)
+            let full = self.surf(n).is_some_and(|s| s.w == dw && s.h == dh
+                && (!s.storage.enabled() || s.storage.phase() == tapestryd::storage::Phase::Resident))
                 && active_vis[0].2
                     == (Rect {
                         x: 0,
@@ -7731,6 +8732,8 @@ impl Comp {
                     // so it is the witness that the screen the display is
                     // being handed exists; printing "composed" before it, as
                     // this line once did, reported an intent as an event.
+                    #[cfg(feature = "test-mode")]
+                    self.test_stall_shot(StallStep::Mode);
                     if self.gpu.set_scanout(sres, dw, dh).is_ok() {
                         self.bound_res = sres;
                         say!(
@@ -7740,6 +8743,10 @@ impl Comp {
                             sres
                         );
                     } else {
+                        // The composed state is entered all the same (the
+                        // arms below compose into the screen); `bound_res`
+                        // does not name the screen, and `bind_pump` asks
+                        // again.
                         say!(
                             "tapestryd: scanout composed ({}x{}) res {} BIND FAILED -- display keeps the previous scanout",
                             dw, dh, sres
@@ -7806,6 +8813,7 @@ impl Comp {
             }
         }
         self.focus_sync();
+        self.storage_sync();
     }
 
     /// Emit the TEV_FOCUS lost/gained pair when the focused surface
@@ -7821,6 +8829,7 @@ impl Comp {
         }
         let prev = self.last_focus;
         self.last_focus = cur; // set first: a wedge-retire below re-enters
+        if let Some(n) = prev { self.interaction_focus_lost(n); }
         let t = self.tick;
         let focus_ev = |value: u32| Tevent {
             kind: TEV_FOCUS,
@@ -8116,6 +9125,17 @@ impl Comp {
             let _ = self.gpu.flush(res, r.x, r.y, r.w, r.h);
         }
         self.cost_add(Cost::Flush, t0);
+    }
+
+    /// `test-mode off`: no stuck regions -- every hold is flushed -- and the
+    /// FRAME clock runs again.
+    #[cfg(feature = "test-mode")]
+    fn test_mode_end(&mut self) {
+        for n in 0..MAX_SURFACES {
+            self.release_held(n);
+        }
+        self.test_mode = false;
+        self.test_mode_conn = None;
     }
 
     /// Flush surface `n`'s held region (F13 release; also the implicit
@@ -8750,7 +9770,24 @@ impl Comp {
     /// the intermediate passes (a crash with N tiles is one transition to
     /// `Direct(console)`, not N-1 composed passes of dead tiles beside it);
     /// the last retire already sees a declared conn hosting nothing.
+    fn retire_seat_declaration(&mut self, conn_id: u64) {
+        if let Some(owner) = &self.seat_coordinator {
+            if owner.state().and_then(|s| s.table.lock().declaration_gone(conn_id)
+                .map_err(|_| libthyla_rs::err::Error::Io)).is_err() {
+                // Console writes may park during the trusted episode.
+                unsafe { libthyla_rs::t_exit_group(1); }
+            }
+        }
+    }
     fn retire_conn(&mut self, conn_id: u64) {
+        // Before any surface/GPU teardown that might park during SAK.
+        self.retire_seat_declaration(conn_id);
+        #[cfg(feature = "test-mode")]
+        if self.test_mode && self.test_mode_conn == Some(conn_id) {
+            say!("tapestryd: test-mode off: conn {} that turned it on closed", conn_id);
+            self.test_mode_end();
+        }
+        self.ordered_remove(conn_id);
         let seat = self.session_declared(conn_id);
         self.teardown_conn = Some(conn_id);
         for n in 0..MAX_SURFACES {
@@ -9036,6 +10073,14 @@ impl Comp {
                 return true;
             }
         }
+        if ev.kind == TEV_STORAGE {
+            // Latest state replaces an unread offer; ctl validates delivered
+            // old tokens too. No queue growth under repeated visibility flips.
+            if let Some(old) = s.events.iter_mut().find(|e| e.kind == TEV_STORAGE) {
+                *old = ev;
+                return true;
+            }
+        }
         if ev.kind == TEV_CONFIGURE {
             // Unacked CONFIGUREs coalesce -- only the latest serial matters
             // (section 18.3): replace a queued unread one WHOLESALE.
@@ -9164,10 +10209,12 @@ impl Comp {
         })
     }
 
-    /// Emit the FRAME tick to every VISIBLE hosted surface (G-6: hidden
-    /// surfaces -- tab-background, unhosted -- get no pacing signal; a
-    /// paced client naturally suspends while hidden). Wedged surfaces
-    /// retire inline.
+    /// Emit the FRAME tick to every ARMED, VISIBLE hosted or chrome surface
+    /// (TAPESTRY 18.4: delivery is opt-in, `frame on`; G-6: hidden surfaces
+    /// -- tab-background, unhosted -- get no pacing signal, so a paced
+    /// client naturally suspends while hidden). The rest of the tick -- the
+    /// compositor's own work -- runs whether or not any surface is armed.
+    /// Wedged surfaces retire inline.
     pub fn frame_tick(&mut self) {
         self.tick += 1;
         let t = self.tick;
@@ -9175,6 +10222,7 @@ impl Comp {
         // per frame -- the motion between ticks coalesces to its last
         // position; the release and Escape apply the final one themselves.
         self.drag_apply();
+        self.cursor_sync();
         // Warp-C C-3: a GPU-composition latch asked for a structural repaint
         // (chrome + the redraw CONFIGURE fan). Run it HERE, at the tick,
         // never inline in the present dispatch that found the latch: the
@@ -9187,17 +10235,27 @@ impl Comp {
             self.reconcile();
         }
         self.comp_replay_deferred_imports();
+        self.storage_sync();
         // d-1b: a backgrounded SYSTEM leaf (a session holds the display) gets no
         // FRAME -- that is exactly what makes the console renderer's FRAME-driven
-        // loop go dormant while the session owns the display.
+        // loop go dormant while the session owns the display. The arm is one
+        // more condition on top of visibility, never a substitute for it.
         let mut vis: Vec<usize> = self
             .layout
             .visible_hosted()
             .iter()
-            .filter(|v| self.surf(v.1).map_or(false, |s| !s.backgrounded))
+            .filter(|v| {
+                self.surf(v.1)
+                    .map_or(false, |s| s.frame_armed && !s.backgrounded && s.storage.resident())
+            })
             .map(|v| v.1)
             .collect();
-        vis.extend(self.visible_chrome().iter().map(|v| v.0));
+        vis.extend(
+            self.visible_chrome()
+                .iter()
+                .filter(|v| self.surf(v.0).map_or(false, |s| s.frame_armed))
+                .map(|v| v.0),
+        );
         for n in vis {
             let ev = Tevent {
                 kind: TEV_FRAME,
@@ -9268,14 +10326,28 @@ impl Comp {
     /// follow their original live surface/generation; authorization Enter/Escape
     /// never enter this path. Layout and surviving focus remain unchanged.
     pub fn seat_resumed(&mut self) {
+        // Lictor hid the normal plane before trusted activation. Even an
+        // unchanged pointer must be republished for this normal seat epoch.
+        self.cursor_sent = None;
+        // What the pointer did over the trusted screen is no program's motion:
+        // the first position after it is a place.
+        self.abs_last.forget();
         for code in 0..KEYCODE_SPAN {
             if self.key_owner[code] != 0 { self.key_event(code as u16, 0, 0, 0); }
         }
+        self.buttons_dropped();
+        self.key_owner.fill(0); self.chord_down.fill(0);
+        self.comp_repaint_pending = true;
+    }
+
+    /// A pointer device's stream lost events (SYN_DROPPED): a release may
+    /// have been among them, so every button still held is let go, which
+    /// also ends a divider drag. The pointer's position is left alone.
+    pub fn buttons_dropped(&mut self) {
         for button in 0..BTNCODE_SPAN {
             if self.btn_owner[button] != 0 { self.ptr_btn(BTN_BASE + button as u16, false, 0); }
         }
-        self.key_owner.fill(0); self.btn_owner.fill(0); self.chord_down.fill(0);
-        self.comp_repaint_pending = true;
+        self.btn_owner.fill(0);
     }
 
     /// Deliver a key to the FOCUSED leaf's surface (G-6 routing).
@@ -9484,27 +10556,29 @@ impl Comp {
     /// drain). Also synthesizes the TEV_PTR_REL delta from the previous
     /// abs position -- the abs-only-frontend mouse-look path (QEMU cocoa
     /// with a tablet present never produces host rel events); the first
-    /// abs motion only seeds the base. Edge-stall is inherent to an abs
-    /// source (the host cursor stops at the window edge); the relative
-    /// device is exact.
+    /// abs motion, the first after motion from the relative device and the
+    /// first in another mode only seed the base. Edge-stall is inherent to an abs source (the
+    /// host cursor stops at the window edge); the relative device is
+    /// exact.
     pub fn ptr_move(&mut self, px: u32, py: u32, mods: u16) {
-        if let Some((lx, ly)) = self.abs_last {
-            let (dx, dy) = (px as i32 - lx as i32, py as i32 - ly as i32);
-            if dx != 0 || dy != 0 {
-                self.ptr_rel_emit(dx, dy, mods);
-            }
+        let mode = (self.gpu.width, self.gpu.height);
+        if let Some((dx, dy)) = self.abs_last.at(mode, px, py) {
+            self.ptr_rel_emit(dx, dy, mods);
         }
-        self.abs_last = Some((px, py));
         self.ptr_commit(px, py, mods);
     }
 
     /// RELATIVE pointer motion (the mouse drain): emit the EXACT deltas
     /// to the focused surface (unclamped -- mouse-look must not stall at
     /// the display edge), then accumulate into the pointer position so
-    /// button/click routing follows the relative device too. abs_last is
-    /// untouched (per-source delta frames).
+    /// button/click routing follows the relative device too. It ends the
+    /// run the abs deltas are counted in: a frontend that moves one pointer
+    /// through both devices sends positions again from where this motion
+    /// left the pointer, and counted from the position before it the first
+    /// of them would hand a program this motion a second time.
     pub fn ptr_move_rel(&mut self, dx: i32, dy: i32, mods: u16) {
         self.ptr_rel_emit(dx, dy, mods);
+        self.abs_last.forget();
         let (dw, dh) = (self.gpu.width as i32, self.gpu.height as i32);
         // Saturating (round-4 F2): `dx`/`dy` arrive from the device via a
         // saturating accumulator, so their ceiling IS i32::MAX -- a plain
@@ -9575,6 +10649,62 @@ impl Comp {
                 Some((m.n, sx, sy))
             }
             None => self.ptr_target(px, py),
+        }
+    }
+
+    /// Resolve the shape afresh from live surface ownership each frame: slot
+    /// reuse, layout changes, menu dismissal and scale changes cannot leave a
+    /// stale client's shape latched on another surface. No saved backdrop.
+    fn cursor_sync(&mut self) {
+        use libhalcyon::cursor::Shape;
+        if self.gpu.width == 0 || self.gpu.height == 0 {
+            return;
+        }
+        if self.cursor_refused.is_some_and(|t| t.elapsed().as_millis() < CURSOR_RETRY_MS) {
+            return;
+        }
+        self.ptr_x = self.ptr_x.min(self.gpu.width - 1);
+        self.ptr_y = self.ptr_y.min(self.gpu.height - 1);
+        let track = if self.menu.is_none() {
+            self.drag
+                .map(|d| (d.cid, d.idx))
+                .or_else(|| self.track_under(self.ptr_x, self.ptr_y))
+        } else {
+            None
+        };
+        let shape = track
+            .and_then(|(id, _)| self.layout.slot_of_id(id))
+            .and_then(|slot| self.layout.get(slot))
+            .and_then(|p| match p.kind {
+                pane::Kind::Container { mode: Mode::SplitH, .. } => Some(Shape::ResizeHorizontal),
+                pane::Kind::Container { mode: Mode::SplitV, .. } => Some(Shape::ResizeVertical),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                self.ptr_route(self.ptr_x, self.ptr_y)
+                    .and_then(|(n, _, _)| self.surf(n))
+                    .map_or(Shape::Arrow, |s| s.cursor)
+            });
+        let state = (shape as u8, self.scale, self.ptr_x, self.ptr_y);
+        if self.cursor_sent == Some(state) {
+            return;
+        }
+        match self.gpu.cursor(state.0, state.1, state.2, state.3, true) {
+            Ok(()) => {
+                self.cursor_sent = Some(state);
+                if self.cursor_refused.take().is_some() {
+                    say!("tapestryd: pointer backend accepted an update again");
+                }
+            }
+            Err(_) => {
+                // A stalled command's outcome is unknown, so the plane may hold this
+                // state or the last: only an accepted update says which.
+                self.cursor_sent = None;
+                if self.cursor_refused.is_none() {
+                    say!("tapestryd: pointer backend refused an update; retrying");
+                }
+                self.cursor_refused = Some(Instant::now());
+            }
         }
     }
 
@@ -10143,9 +11273,15 @@ impl Comp {
                 // With no rail -- the legacy profile, or a seat whose rail is
                 // not up -- there is nobody to ask, so the compositor closes
                 // it here exactly as it always did.
+                // 9.5 as amended 2026-11-13: never a pane that hosts a system
+                // surface (the console renderer's, where the login prompt is),
+                // with or without a session: closed with no rail, the renderer
+                // exits and the boot has no login prompt again.
                 let f = self.layout.focused;
                 if let Some(id) = self.layout.id_of(f) {
-                    if !self.deliver_chord(3, id) {
+                    if self.layout.subtree_surfaces(f).into_iter().any(|n| self.system_surface(n)) {
+                        say!("tapestryd: chord close refused: pane {} hosts a system surface", id);
+                    } else if !self.deliver_chord(3, id) {
                         let _ = self.pane_cmd(Actor::Renderer, (0, 0), id, "close");
                     }
                 }
@@ -10232,7 +11368,12 @@ struct Fid {
     path: u64,
     gen: u32, // the surface generation captured at bind (0 for static qids)
     opened: bool,
+    pixel_gen: u64, // capture at open; checked only by opted-in pixel files
+    interaction: Option<interaction::Transaction>,
 }
+// Includes the exact request/decision cache; fixed across all eight connections.
+const _: () = assert!(core::mem::size_of::<Fid>() <= 160);
+const _: () = assert!(MAX_CONNS * MAX_FIDS * 160 == 640 * 1024);
 
 enum Disp {
     Reply(usize),
@@ -10415,6 +11556,16 @@ impl Comp {
             .map(|c| c.pub_id)
     }
 
+    /// The GL device ctx of this conn's ctx, if it has one (#178).
+    #[cfg(feature = "test-mode")]
+    fn wctx_dev_of_conn(&self, conn: u64) -> Option<u32> {
+        self.warp_ctxs
+            .iter()
+            .flatten()
+            .find(|c| c.owner_conn == conn)
+            .map(|c| c.dev_ctx)
+    }
+
     /// Warp-4: the ACTIVE GL adoption for surface `n`, or None. Active =
     /// the surface names a live ctx (`glsrc`), that ctx's consent names
     /// this surface INCARNATION back (slot + gen), the consented BO is
@@ -10447,7 +11598,8 @@ impl Comp {
         // time, so gating on those would collapse composition to the 2D
         // weave constantly. Returning `None` degrades to a stale frame,
         // which both call sites already handle.
-        if c.fence_poisoned {
+        // A stream with released chains lacks their draws for good (vote 81).
+        if c.fence_poisoned || c.released > 0 {
             return None;
         }
         let (slot, gen, src) = c.present_to?;
@@ -10681,7 +11833,7 @@ impl Comp {
             // same-image re-poke arm (new content in the bound res).
             // PokeBind therefore brackets scanout+flush (the paint
             // included); PokeFlush counts re-pokes alone.
-            if self.bound_res != g.res_id {
+            if !self.scans(g.res_id) {
                 let tb = Instant::now();
                 let ok = self.direct_bind_adopted(&g, w, h);
                 let bns = tb.elapsed().as_nanos() as u64;
@@ -10825,8 +11977,12 @@ impl Comp {
         {
             return None; // one ctx per client
         }
-        let slot = (0..MAX_WARP_CTXS)
-            .find(|&i| self.warp_ctxs[i].is_none() && !self.warp_ctx_slot_poisoned[i])?;
+        // A slot is reused only once every device context it carried is gone
+        // or refused for good: an owed venus destroy holds it too, so the pub
+        // it last carried stays held (below) while the broker may name it.
+        let slot = (0..MAX_WARP_CTXS).find(|&i| {
+            self.warp_ctxs[i].is_none() && !self.warp_ctx_slot_poisoned[i] && !self.warp_ctx_venus_destroy_owed[i]
+        })?;
         // Heap rows BEFORE any device state (#204): a failed allocation
         // fails the mint with nothing to unwind. The graveyard row is
         // reserved to the full cap here so `warp_park_leaked` -- which has
@@ -10850,7 +12006,20 @@ impl Comp {
             return None;
         }
         let dev_ctx = (slot as u32) + 1;
+        #[cfg(feature = "test-mode")]
+        self.test_stall_take(conn, StallAim::Create);
         if self.gpu.ctx_create(dev_ctx, b"warp").is_err() {
+            // A create a stall met may exist host-side, and lictor keeps its
+            // reservation (GPU-DESIGN 4.5.15), so this id would be refused for
+            // good and every later mint would pick this slot again. Condemn it;
+            // the destroy owed for it runs once the engine is live. Judged on
+            // the reply's own span, as lictor judges it: a stall met between
+            // two requests leaves lictor releasing the id.
+            if self.gpu.stalls != self.gpu.stalls_begun || self.gpu.engine == Engine::Dead {
+                self.warp_ctx_slot_poisoned[slot] = true;
+                self.warp_owe(slot, false);
+                say!("tapestryd: warp ctx slot {} create met a stall -- condemned, its destroy owed", slot);
+            }
             return None;
         }
         // Never mint 0: it is `warp_ctx_vindicate`'s "no condemned slot"
@@ -10859,12 +12028,22 @@ impl Comp {
         // ctx_destroy a live host context and un-poison a legitimately
         // condemned one. Same 2^32 family as the deferred res_seq wrap, but
         // that one was dispositioned "verified to fail closed" -- this
-        // sibling fails OPEN, and skipping the value costs nothing.
-        self.warp_ctx_seq = self.warp_ctx_seq.wrapping_add(1);
-        if self.warp_ctx_seq == 0 {
-            self.warp_ctx_seq = 1;
-        }
-        let pub_id = self.warp_ctx_seq;
+        // sibling fails OPEN, and skipping the value costs nothing. Nor a pub
+        // a slot still carries: a live ctx's, or a condemned or owed slot's,
+        // whose released-stream record in the broker outlives the ctx until
+        // its device context's destroy completes (vote 81 r4 F4).
+        let held = |p: u32| {
+            (0..MAX_WARP_CTXS).any(|s| {
+                self.warp_ctx_slot_pub[s] == p
+                    && (self.warp_ctxs[s].is_some()
+                        || self.warp_ctx_slot_poisoned[s]
+                        || self.warp_ctx_destroy_owed[s]
+                        || self.warp_ctx_venus_destroy_owed[s])
+            })
+        };
+        let pub_id = tapestryd::warp_ids::next_ctx_pub(self.warp_ctx_seq, held);
+        self.warp_ctx_seq = pub_id;
+        self.warp_ctx_slot_pub[slot] = pub_id;
         self.warp_ctxs[slot] = Some(WarpCtx {
             owner_conn: conn,
             pub_id,
@@ -10874,9 +12053,12 @@ impl Comp {
             rings: 1,
             fences_in_flight: 0,
             comp_rb_in_flight: 0,
+            rb_parked_ms: 0,
+            rb_exec_ms: 0,
             fence_signaled: 0,
             fence_reported: 0,
             timeline_signaled: [0; WARP_TIMELINES],
+            released: 0,
             fenced_rx: 0,
             fenced_minted: 0,
             fenced_again: 0,
@@ -11007,6 +12189,7 @@ impl Comp {
             Self::window_unmap(win, va, size, "warp probe");
             unsafe { t_close(fd) };
         };
+        let stalls = self.gpu.stalls;
         let created = if buffer {
             self.gpu.resource_create_3d(
                 res_id,
@@ -11037,11 +12220,15 @@ impl Comp {
             )
         };
         if created.is_err() {
-            undo(&mut self.gpu, &mut self.va, 0, res_id);
+            // A create a stall failed may exist host-side, and lictor keeps
+            // its reservation: unref it like a made one.
+            let stage = if self.gpu.stalls != stalls { 1 } else { 0 };
+            undo(&mut self.gpu, &mut self.va, stage, res_id);
             return None;
         }
         if self.gpu.ctx_attach_resource(dev_ctx, res_id).is_err() {
-            undo(&mut self.gpu, &mut self.va, 1, res_id);
+            // A stalled attach may have linked host-side: detach too.
+            undo(&mut self.gpu, &mut self.va, 2, res_id);
             return None;
         }
         if self
@@ -12142,8 +13329,16 @@ impl Comp {
             return Ok(v);
         }
         let slot = self.wctx_slot(ctx_pub).ok_or(p9::E_NOENT)?;
+        if self.warp_ctx_venus_destroy_owed[slot] {
+            return Err(E_IO);
+        }
         let v = WARP_VENUS_CTX_BASE + slot as u32;
         if self.gpu.ctx_create_venus(v).is_err() {
+            // As in `wctx_mint`: the id is owed a destroy before it is tried again.
+            if self.gpu.stalls != self.gpu.stalls_begun || self.gpu.engine == Engine::Dead {
+                self.warp_owe(slot, true);
+                say!("tapestryd: warp ctx slot {} venus-ctx create met a stall -- its destroy owed", slot);
+            }
             return Err(E_IO);
         }
         self.warp_ctxs[slot].as_mut().unwrap().venus_ctx = Some(v);
@@ -13219,11 +14414,7 @@ impl Comp {
             Some(t) => t,
             None => return "noscaffold",
         };
-        let ctx = CONV_PROBE_CTX_BASE + 900;
-        debug_assert!(
-            ctx < WARP_VENUS_CTX_BASE,
-            "compose probe ctx climbed into the venus band"
-        );
+        let ctx = COMPOSE_PROBE_CTX;
         let mut verdict = "noscaffold";
         if self.gpu.ctx_create(ctx, b"tapestry-cmp").is_ok() {
             // The presentable must attach at all. W-3a measured this layer
@@ -13567,9 +14758,10 @@ impl Comp {
                 unsafe { t_close(b.dma_fd) };
             }
         }
-        // The probe rides the same proof (#240 audit F3). Its device-side
-        // refs went at the park -- as a BO's do -- so only the guest backing
-        // was waiting on this.
+        // The probe rides the same proof (#240 audit F3). Its device frees
+        // went to the broker at the park, as a BO's do: one a chain could
+        // still reach the broker owes and pays once none can, so only the
+        // guest backing waited on this.
         if let Some(p) = self.warp_ctx_leaked_probe[slot].take() {
             for (va, fd) in [(p.mark_va, p.mark_fd), (p.sent_va, p.sent_fd)] {
                 Self::warp_probe_undo_guest(&mut self.va, va, fd, p.size);
@@ -13759,8 +14951,20 @@ impl Comp {
             // no live device work. (The WEDGE arm above defers the venus destroy
             // to the vindication -- F1.) A refused destroy condemns the slot
             // exactly as dev_ctx does.
-            if let Some(v) = c.venus_ctx {
-                if self.gpu.ctx_destroy(v).is_err() {
+            let venus_r = match c.venus_ctx {
+                Some(v) => {
+                    debug_assert_eq!(v, WARP_VENUS_CTX_BASE + slot as u32);
+                    self.warp_ctx_destroy_id(slot, true)
+                }
+                None => WarpDestroy::Done,
+            };
+            match venus_r {
+                WarpDestroy::Done => {}
+                WarpDestroy::Owed => say!(
+                    "tapestryd: warp ctx slot {} venus-ctx destroy met a stall on clean retire -- owed",
+                    slot
+                ),
+                WarpDestroy::Refused => {
                     self.warp_ctx_slot_poisoned[slot] = true;
                     say!(
                         "tapestryd: warp ctx slot {} venus-ctx destroy REFUSED on clean retire -- condemned",
@@ -13775,13 +14979,154 @@ impl Comp {
             // slot rather than mint into a live id. No `warp_ctx_vindicate`
             // stamp: nothing can prove this one safe later, and a permanent
             // condemnation that `warp_poisoned_slots` reports is honest.
-            if self.gpu.ctx_destroy(c.dev_ctx).is_err() {
-                self.warp_ctx_slot_poisoned[slot] = true;
-                say!(
-                    "tapestryd: warp ctx slot {} destroy REFUSED on clean retire -- condemned",
-                    slot
-                );
+            debug_assert_eq!(c.dev_ctx, slot as u32 + 1);
+            #[cfg(feature = "test-mode")]
+            self.test_stall_take(c.owner_conn, StallAim::Destroy);
+            match self.warp_ctx_destroy_id(slot, false) {
+                WarpDestroy::Done => {}
+                WarpDestroy::Owed => {
+                    self.warp_ctx_slot_poisoned[slot] = true;
+                    // A refused venus destroy keeps the slot condemned for good.
+                    if venus_r == WarpDestroy::Refused {
+                        self.warp_ctx_destroy_owed[slot] = false;
+                    }
+                    say!(
+                        "tapestryd: warp ctx slot {} destroy met a stall on clean retire -- condemned until it runs",
+                        slot
+                    );
+                }
+                WarpDestroy::Refused => {
+                    self.warp_ctx_slot_poisoned[slot] = true;
+                    say!(
+                        "tapestryd: warp ctx slot {} destroy REFUSED on clean retire -- condemned",
+                        slot
+                    );
+                }
             }
+        }
+    }
+
+    /// Destroy slot `slot`'s device context (`venus`: its venus one). One a
+    /// stall refused or met is owed: lictor leaves the id destroyable, and a
+    /// repeat of a destroy that ran is harmless. An answered refusal is final.
+    fn warp_ctx_destroy_id(&mut self, slot: usize, venus: bool) -> WarpDestroy {
+        let id = if venus { WARP_VENUS_CTX_BASE + slot as u32 } else { slot as u32 + 1 };
+        let r = if self.gpu.ctx_destroy(id).is_ok() {
+            WarpDestroy::Done
+        } else if failure_cause(self.gpu.stalls_begun, self.gpu.stalls, self.gpu.engine) == FailureCause::Stall {
+            WarpDestroy::Owed
+        } else {
+            WarpDestroy::Refused
+        };
+        if r == WarpDestroy::Owed {
+            self.warp_owe(slot, venus);
+        } else if venus {
+            self.warp_ctx_venus_destroy_owed[slot] = false;
+        } else {
+            self.warp_ctx_destroy_owed[slot] = false;
+        }
+        if r != WarpDestroy::Done {
+            self.warp_destroy_failed = self.warp_destroy_failed.wrapping_add(1);
+        }
+        r
+    }
+
+    /// Owe slot `slot`'s device-context destroy (`venus`: its venus one),
+    /// counting each new debt once however often a stall meets its runs.
+    fn warp_owe(&mut self, slot: usize, venus: bool) {
+        let owed = if venus { &mut self.warp_ctx_venus_destroy_owed[slot] } else { &mut self.warp_ctx_destroy_owed[slot] };
+        if !*owed {
+            *owed = true;
+            self.warp_owed_incurred = self.warp_owed_incurred.wrapping_add(1);
+        }
+    }
+
+    /// Run the owed destroys once the engine is live. Ordered after the create's
+    /// revival, a completed destroy leaves the id free whichever way that create
+    /// went, so a slot with no context in it is mintable again. One a stall
+    /// meets again stays owed. An answered refusal leaves its slot condemned
+    /// for good, its pub held: lictor keeps a refused id named.
+    fn warp_destroy_owed(&mut self) {
+        for slot in 0..MAX_WARP_CTXS {
+            for venus in [true, false] {
+                let owed = if venus { self.warp_ctx_venus_destroy_owed[slot] } else { self.warp_ctx_destroy_owed[slot] };
+                if !owed || self.gpu.engine != Engine::Live {
+                    continue;
+                }
+                let r = self.warp_ctx_destroy_id(slot, venus);
+                if r == WarpDestroy::Done {
+                    self.warp_owed_ran = self.warp_owed_ran.wrapping_add(1);
+                }
+                match r {
+                    WarpDestroy::Done if !venus => {
+                        // A destroy a vindication owed leaves the backings that
+                        // vindication proved free of the device.
+                        if self.warp_ctx_vindicate[slot] != 0 {
+                            self.warp_free_leaked(slot);
+                            self.warp_ctx_vindicate[slot] = 0;
+                        }
+                        debug_assert!(self.warp_ctxs[slot].is_none() && self.warp_ctx_leaked[slot].is_empty());
+                        self.warp_ctx_slot_poisoned[slot] = false;
+                        say!("tapestryd: warp ctx slot {} owed destroy ran -- recovered", slot);
+                    }
+                    WarpDestroy::Done => {
+                        say!("tapestryd: warp ctx slot {} owed venus-ctx destroy ran", slot)
+                    }
+                    WarpDestroy::Owed => {}
+                    WarpDestroy::Refused if venus => {
+                        // As on clean retire: condemned for good, so a dev
+                        // destroy still owed must not recover the slot.
+                        self.warp_ctx_slot_poisoned[slot] = true;
+                        self.warp_ctx_destroy_owed[slot] = false;
+                        say!("tapestryd: warp ctx slot {} owed venus-ctx destroy REFUSED -- condemned", slot);
+                    }
+                    WarpDestroy::Refused => {
+                        say!("tapestryd: warp ctx slot {} owed destroy REFUSED -- stays condemned", slot)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Arm the stall lever for `conn`: one connection at a time, re-arming
+    /// one's own aim costs nothing, and each other arm spends a shot of the
+    /// boot's.
+    #[cfg(feature = "test-mode")]
+    fn test_stall_arm(&mut self, conn: u64, aim: StallAim) -> Result<(), u32> {
+        match self.test_stall_aim {
+            Some(armed) if armed == (conn, aim) => return Ok(()),
+            Some(_) => return Err(p9::E_AGAIN),
+            None => {}
+        }
+        if self.test_stall_left == 0 {
+            return Err(p9::E_PERM);
+        }
+        self.test_stall_left -= 1;
+        self.test_stall_aim = Some((conn, aim));
+        Ok(())
+    }
+
+    /// Aim the armed shot at `conn`'s create, destroy or BO free. The broker
+    /// binds a shot to this connection's next request and spends it there,
+    /// so none is left for another command.
+    #[cfg(feature = "test-mode")]
+    fn test_stall_take(&mut self, conn: u64, aim: StallAim) {
+        if self.test_stall_aim != Some((conn, aim)) {
+            return;
+        }
+        self.test_stall_aim = None;
+        if aim == StallAim::Free {
+            // The free is the last command a BO's retire sends: the client
+            // sends the shot just before it (`Gpu::test_stall_at_next_unref`).
+            self.gpu.test_stall_at_next_unref();
+            say!("tapestryd: warp-stall: the BO's free retires past its deadline");
+            return;
+        }
+        let what = if aim == StallAim::Create { "the next device ctx create" } else { "the ctx's destroy" };
+        if self.gpu.test_stall_shot() {
+            say!("tapestryd: warp-stall: {} retires past its deadline", what);
+        } else {
+            say!("tapestryd: warp-stall: stall shot at {} REFUSED by the broker", what);
         }
     }
 
@@ -14638,7 +15983,13 @@ impl Comp {
                 let mut b = self.warp_ctxs[slot].as_mut().unwrap().bos[j]
                     .take()
                     .unwrap();
+                #[cfg(feature = "test-mode")]
+                self.test_stall_take(conn, StallAim::Free);
                 let leaked = Self::wbo_retire(&mut self.gpu, &mut self.va, dev_ctx, &mut b, poisoned);
+                #[cfg(feature = "test-mode")]
+                if self.gpu.test_stall_unref_unspent() {
+                    say!("tapestryd: warp-stall: stall shot at the BO's free LOST -- the retire sent none");
+                }
                 if leaked > 0 {
                     self.warp_park_leaked(slot, b);
                 }
@@ -14661,6 +16012,10 @@ impl Comp {
 
     /// Conn teardown, warp half: retire every ctx this conn owns.
     fn warp_retire_conn(&mut self, conn: u64) {
+        #[cfg(feature = "test-mode")]
+        if self.test_stall_aim.is_some_and(|(c, _)| c == conn) {
+            self.test_stall_aim = None;
+        }
         // The hold release lives in `wctx_retire` (round-8 F1), which this
         // calls -- one chokepoint rather than three that must agree.
         for i in 0..MAX_WARP_CTXS {
@@ -14861,6 +16216,12 @@ impl Comp {
             self.rb_abandoned += 1;
             return;
         }
+        // Vote 81: released unpublished, so the device never ran it and its
+        // park behind a chain that never retired is no completed wait either.
+        if tag.released {
+            self.rb_dropped += 1;
+            return;
+        }
         // The stall the device paid for this frame's backlog (F2b's
         // measurement): `cost readback-wait` carries n / sum / max.
         self.cost_add(Cost::ReadbackWait, rec.issued);
@@ -14873,6 +16234,10 @@ impl Comp {
             self.rb_dropped += 1;
             return;
         }
+        // Only a readback that landed reports its timing: a refused or released
+        // one ran for no time, and a zero there would read as the rule holding.
+        self.rb_last_parked_ms = tag.parked_ms;
+        self.rb_last_exec_ms = tag.exec_ms;
         let same_gen = self.surf(rec.surf).map_or(false, |s| s.gen == rec.gen);
         let same_adoption = self.gl_adoption(rec.surf).map_or(false, |g| {
             // The kind pin (W-3c-2): img and bo pub ids are separate
@@ -14908,9 +16273,13 @@ impl Comp {
     /// only the wedge-leak path can orphan one. A compositor-owned tag
     /// (C-6) is ALSO routed to `comp_readback_retired`, before the retire
     /// pump below can free the backing it read into.
-    pub fn warp_service_fences(&mut self) {
-        self.gpu.poll_completions();
-        for tag in self.gpu.take_completions() {
+    /// `news`: Lictor said a fence list or the engine's state changed. Only
+    /// then are the lists asked for (and the engine's state adopted from the
+    /// replies); the pumps below run every pass, on state of their own.
+    pub fn warp_service_fences(&mut self, news: bool) {
+        // Lictor pumps the ring every pass before it tells, so a take is enough.
+        let completions = if news { self.gpu.take_completions() } else { Vec::new() };
+        for tag in completions {
             for c in self.warp_ctxs.iter_mut().flatten() {
                 if c.pub_id != tag.ctx_pub {
                     continue;
@@ -14918,6 +16287,9 @@ impl Comp {
                 c.fences_in_flight = c.fences_in_flight.saturating_sub(1);
                 if tag.comp {
                     c.comp_rb_in_flight = c.comp_rb_in_flight.saturating_sub(1);
+                } else if tag.readback && tag.ok {
+                    c.rb_parked_ms = tag.parked_ms;
+                    c.rb_exec_ms = tag.exec_ms;
                 }
                 if tag.abandoned {
                     // NOT a completion: the chain may still be live
@@ -14927,6 +16299,17 @@ impl Comp {
                     // poisons the client's ctx the same way -- the device
                     // may still be writing that client's BO backing.
                     c.fence_poisoned = true;
+                } else if tag.released {
+                    // Vote 81: a parked chain the device never saw, released
+                    // because its context's prefix was abandoned or the
+                    // engine died. Its fence never signals and is never
+                    // counted: the dense count would pass the abandoned fence
+                    // ahead of it. A client chain latches this context's
+                    // stream over (`released`); a compositor readback's
+                    // release touches only the compositor's census.
+                    if !tag.comp {
+                        c.released += 1;
+                    }
                 } else if !tag.comp {
                     // #210 ROOT CAUSE FIX: count completions DENSELY per
                     // ctx instead of publishing the device-GLOBAL max
@@ -14976,7 +16359,8 @@ impl Comp {
         // its ctx (and the slot it may have condemned) recover -- without
         // this, one client could burn all 8 ctx slots in ~62 s and kill
         // the seam for the whole box permanently (round-3 F2).
-        for v in self.gpu.take_vindications() {
+        let vindications = if news { self.gpu.take_vindications() } else { Vec::new() };
+        for v in vindications {
             // #210 audit F1: a vindication IS a completion -- the device
             // provably finished one abandoned chain -- so the dense fence
             // count must take it, or the ctx is left one short of the
@@ -15038,7 +16422,15 @@ impl Comp {
             // and can be freed HERE rather than waiting for it to die.
             // Both counters reset with them: an uncharge is honest exactly
             // when it is paired with the drop that FREES (the #130/#131
-            // rule), and these pages are genuinely returned. Without this
+            // rule), and these pages are genuinely returned -- the guest half
+            // here, and the broker's pins when it pays the frees it took at
+            // the park: on this same proof nothing on the device reaches the
+            // BOs, and a later chain that could parks until they are paid
+            // (GPU-DESIGN 4.5.15; such a chain goes only in the window after
+            // the device was too slow to answer the repeat of a free its ctx
+            // holds), so a busy ctx cannot hold them off: the pins go once
+            // the chains already on the device retire and the device answers
+            // a repeat in time. Without this
             // a vindicated-but-still-live ctx stayed charged for memory it
             // no longer held, and once `leaked_count` hit the cap it could
             // never build another backing -- bricked while healthy.
@@ -15074,43 +16466,53 @@ impl Comp {
             // refuse and never reached the venus arm, so a healthy-engine dev
             // mismatch stranded venus_ctx too (both host ctxs leaked where the
             // venus one could have been reclaimed). Each id is independently
-            // condemn-on-refuse; the slot recovers only when BOTH are gone.
-            let dev_ok = self.gpu.ctx_destroy((slot as u32) + 1).is_ok();
-            if !dev_ok {
-                say!(
+            // condemn-on-refuse. No later vindication of this ctx comes, so a
+            // destroy a stall refused or met is owed (`warp_destroy_owed` then
+            // recovers the slot) rather than left for one.
+            let dev_r = self.warp_ctx_destroy_id(slot, false);
+            match dev_r {
+                WarpDestroy::Done => {}
+                WarpDestroy::Owed => say!(
+                    "tapestryd: warp ctx slot {} dev-ctx destroy met a stall at vindication -- owed",
+                    slot
+                ),
+                WarpDestroy::Refused => say!(
                     "tapestryd: warp ctx slot {} dev-ctx destroy REFUSED at vindication -- slot stays condemned",
                     slot
-                );
+                ),
             }
             // V-3b-2 F1: destroy the venus_ctx the leak arm deferred, now that
             // the device is provably finished (the poisoned-slot gate above
-            // covers venus chains -- same pub_id). The flag clears on success, so
-            // this is idempotent under the multi-chain vindication that reaches
-            // here only once no poisoned slot for this ctx remains; a refused
-            // venus destroy leaves the flag set for the next retry. dev_ctx =
-            // slot+1 needs no such flag -- the `warp_ctx_vindicate` stamp is its
-            // own "owed" marker, cleared only at the recovery below.
-            let mut venus_ok = true;
+            // covers venus chains -- same pub_id). The flag clears once the
+            // destroy is done or owed, so this runs once per vindicated ctx;
+            // an answered refusal keeps it and the slot condemned for good.
+            let mut venus_r = WarpDestroy::Done;
             if self.warp_ctx_venus_vindicate[slot] {
-                if self
-                    .gpu
-                    .ctx_destroy(WARP_VENUS_CTX_BASE + slot as u32)
-                    .is_ok()
-                {
-                    self.warp_ctx_venus_vindicate[slot] = false;
-                } else {
-                    venus_ok = false;
-                    say!(
+                venus_r = self.warp_ctx_destroy_id(slot, true);
+                match venus_r {
+                    WarpDestroy::Done => self.warp_ctx_venus_vindicate[slot] = false,
+                    WarpDestroy::Owed => {
+                        self.warp_ctx_venus_vindicate[slot] = false;
+                        say!(
+                            "tapestryd: warp ctx slot {} venus-ctx destroy met a stall at vindication -- owed",
+                            slot
+                        );
+                    }
+                    WarpDestroy::Refused => say!(
                         "tapestryd: warp ctx slot {} venus-ctx destroy REFUSED at vindication -- slot stays condemned",
                         slot
-                    );
+                    ),
                 }
             }
-            // A refused destroy on EITHER id leaves the slot poisoned (never
-            // recycled, so neither derived id can re-mint into a live host ctx);
-            // a later vindication retries whatever remains. Recover only when
-            // both host ctxs are provably gone.
-            if !dev_ok || !venus_ok {
+            // An answered refusal on EITHER id leaves the slot poisoned for good
+            // (never recycled, so neither derived id can re-mint into a live
+            // host ctx); an owed dev destroy recovers it when it runs, and an
+            // owed venus one fails that slot's venus mints until it runs.
+            if venus_r == WarpDestroy::Refused {
+                self.warp_ctx_destroy_owed[slot] = false;
+                continue;
+            }
+            if dev_r != WarpDestroy::Done {
                 continue;
             }
             // Only now are the parked backings provably free of the device.
@@ -15122,6 +16524,7 @@ impl Comp {
                 slot
             );
         }
+        self.warp_destroy_owed();
         self.warp_pump_retires();
         // C-6: a completion or a vindication may have freed the reserved
         // slot; issue the next wanted readback (after the retires above, so
@@ -15186,13 +16589,6 @@ impl Comp {
         }
     }
 
-    /// Does the serve loop need its 1 ms fence pace? A DEAD engine never
-    /// retires anything, so counting its stuck slots would pin the clamp
-    /// forever (self-found SF-1, same family as audit F6).
-    pub fn warp_fences_pending(&self) -> bool {
-        !self.gpu.engine_dead() && self.gpu.fenced_in_flight() > 0
-    }
-
     /// SUBMIT_3D from the ctx submit file: one Twrite = one atomic opaque
     /// submission on the fenced lane. Returns the fence id (the fence
     /// file's completion record).
@@ -15217,7 +16613,7 @@ impl Comp {
     /// its issued-minus-signaled model never sees a fence it did not issue.
     fn warp_fenced_admit(&mut self, ctx_pub: u32, conn: u64) -> Result<u32, u32> {
         let c = self.wctx(ctx_pub, conn).ok_or(p9::E_NOENT)?;
-        if c.fence_poisoned {
+        if c.fence_poisoned || c.released > 0 {
             return Err(E_IO);
         }
         let own = c.fences_in_flight.saturating_sub(c.comp_rb_in_flight);
@@ -15419,6 +16815,8 @@ pub struct Conn {
     out_buf: Vec<u8>,
     defer: bool,
     pending_reads: Vec<PendingRead>,
+    ordered_fid: Option<u32>,
+    ordered_read: Option<(u32, u16)>,
     pending_fences: Vec<PendingFence>,
     pending_ring_fences: Vec<PendingRingFence>,
     /// Per-fid generation pins for the regenerating text files (ctl,
@@ -15432,6 +16830,13 @@ pub struct Conn {
     /// Entries die at clunk and at session reset (Tversion) and conn
     /// death; a fresh offset-0 read replaces the pin.
     text_snaps: Vec<(u32, u64, Vec<u8>)>,
+    // One HSR transaction per connection, not per 512-fid table. The highest
+    // request survives clunk so fid reuse cannot replay an old reservation.
+    #[cfg(feature = "test-mode")]
+    seat_park_next: bool,
+    seat_fid: Option<u32>,
+    seat_transaction: Option<(libhalcyon::seat_control::Request,
+        core::result::Result<libhalcyon::seat_control::Reply, u32>)>,
 }
 
 const NO_FID: Option<Fid> = None;
@@ -15516,9 +16921,15 @@ impl Conn {
             out_buf: Vec::new(),
             defer: false,
             pending_reads: Vec::new(),
+            ordered_fid: None,
+            ordered_read: None,
             pending_fences: Vec::new(),
             pending_ring_fences: Vec::new(),
             text_snaps: Vec::new(),
+            #[cfg(feature = "test-mode")]
+            seat_park_next: false,
+            seat_fid: None,
+            seat_transaction: None,
         }
     }
 
@@ -15537,6 +16948,8 @@ impl Conn {
                 path,
                 gen,
                 opened: false,
+                interaction: None,
+                pixel_gen: 0,
             });
             return true;
         }
@@ -15547,6 +16960,8 @@ impl Conn {
                     path,
                     gen,
                     opened: false,
+                    interaction: None,
+                pixel_gen: 0,
                 });
                 true
             }
@@ -15566,6 +16981,11 @@ impl Conn {
     }
 
     fn fid_clunk(&mut self, comp: &mut Comp, fid: u32) {
+        if self.ordered_fid == Some(fid) {
+            self.ordered_fid = None; self.ordered_read = None;
+            comp.ordered_remove(self.conn_id);
+        }
+        if self.seat_fid == Some(fid) { self.seat_fid = None; }
         let mut gone: Option<Fid> = None;
         if let Some(i) = self.fid_find(fid) {
             gone = self.fids[i].take();
@@ -15607,11 +17027,14 @@ impl Conn {
         comp.retire_conn(self.conn_id);
         comp.warp_retire_conn(self.conn_id);
         self.fids = [NO_FID; MAX_FIDS];
+        self.seat_fid = None;
         // A new session gets a new one-shot budget (fid-lift audit F5): the
         // reset empties the table, so a table that fills AGAIN deserves its
         // own witness -- a spent latch here silenced the second fill.
         self.fid_full_said = false;
         self.pending_reads.clear();
+        self.ordered_fid = None;
+        self.ordered_read = None;
         self.pending_fences.clear();
         self.pending_ring_fences.clear();
         self.text_snaps.clear();
@@ -15624,6 +17047,8 @@ impl Conn {
         comp.retire_conn(self.conn_id);
         comp.warp_retire_conn(self.conn_id);
         self.pending_reads.clear();
+        self.ordered_fid = None;
+        self.ordered_read = None;
         self.pending_fences.clear();
         self.pending_ring_fences.clear();
         self.text_snaps.clear();
@@ -16144,6 +17569,8 @@ impl Conn {
                 path,
                 gen,
                 opened: true,
+                interaction: None,
+                pixel_gen: 0,
             });
             let q = self.qid_of(path);
             return p9::build_rlopen(&mut self.out_buf, tag, &q, 0);
@@ -16168,6 +17595,8 @@ impl Conn {
                 path,
                 gen: 0,
                 opened: true,
+                interaction: None,
+                pixel_gen: 0,
             });
             let q = self.qid_of(path);
             return p9::build_rlopen(&mut self.out_buf, tag, &q, 0);
@@ -16188,6 +17617,8 @@ impl Conn {
                 path,
                 gen: 0,
                 opened: true,
+                interaction: None,
+                pixel_gen: 0,
             });
             let q = self.qid_of(path);
             return p9::build_rlopen(&mut self.out_buf, tag, &q, 0);
@@ -16223,6 +17654,10 @@ impl Conn {
         if is_pane(f.path) && comp.layout.slot_of_id(pane_id(f.path)).is_none() {
             return self.err(tag, p9::E_NOENT);
         }
+        let pixel_gen = if is_surf(f.path) {
+            comp.surf(surf_n(f.path)).map_or(0, |s| s.storage.generation())
+        } else { 0 };
+        self.fids[i].as_mut().unwrap().pixel_gen = pixel_gen;
         self.fids[i].as_mut().unwrap().opened = true;
         let q = self.qid_of(f.path);
         p9::build_rlopen(&mut self.out_buf, tag, &q, 0)
@@ -16244,6 +17679,30 @@ impl Conn {
         let cap = ((self.msize as usize).saturating_sub(p9::P9_HDR_LEN + 4)).min(a.count as usize);
 
         if f.path == P_CTL {
+            if self.ordered_fid == Some(a.fid) {
+                if a.offset != 0 || cap < libhalcyon::interaction_events::RECORD_BYTES || self.ordered_read.is_some() {
+                    return self.err(tag,p9::E_INVAL);
+                }
+                return match comp.ordered_pop(self.conn_id) {
+                    Ok(Some(record)) => p9::build_rread(&mut self.out_buf,tag,&record.encode()),
+                    Ok(None) => {self.ordered_read=Some((a.fid,tag)); self.defer=true; Ok(0)},
+                    Err(e) => self.err(tag,e),
+                };
+            }
+            if self.seat_fid == Some(a.fid) {
+                let (_, result) = self.seat_transaction.ok_or(())?;
+                let reply = match result { Ok(r) => r.encode(), Err(e) => return self.err(tag,e) };
+                let off = usize::try_from(a.offset).unwrap_or(usize::MAX).min(reply.len());
+                let end = off.saturating_add(cap).min(reply.len());
+                return p9::build_rread(&mut self.out_buf,tag,&reply[off..end]);
+            }
+
+            if let Some(transaction)=f.interaction {
+                let reply = match transaction.result { Ok(b) => b, Err(e) => return self.err(tag,e) };
+                let off=(a.offset as usize).min(reply.len());
+                let end=off.saturating_add(cap).min(reply.len());
+                return p9::build_rread(&mut self.out_buf,tag,&reply[off..end]);
+            }
             // `display W H` first: the line a client parses to size a
             // fullscreen create (placement stays hidden -- D5 -- but the
             // DISPLAY geometry is global, not placement).
@@ -16263,6 +17722,25 @@ impl Conn {
                     comp.menu_text()
                 ),
             );
+            // The clock's rate, measured in the guest: the tick counters and
+            // the monotonic time of this same render (ls-gfx-throttle).
+            #[cfg(feature = "test-mode")]
+            let _ = core::fmt::write(
+                &mut s,
+                format_args!(
+                    "clock-ns {}\ncoalesced {}\n",
+                    Instant::now().since_boot().as_nanos(),
+                    comp.ticks_coalesced
+                ),
+            );
+            match comp.cursor_sent {
+                Some((shape, scale, x, y)) => {
+                    let name = libhalcyon::cursor::Shape::from_code(shape).unwrap().name();
+                    let _ = core::fmt::write(&mut s, format_args!("cursor {} {} {} {} {}\n",
+                        name, scale, x, y, if comp.cursor_refused.is_some() { "failed" } else { "ready" }));
+                }
+                None => s.push_str(if comp.cursor_refused.is_some() { "cursor failed\n" } else { "cursor pending\n" }),
+            }
             // Warp-C C-3: which composed-pixel path presents are taking,
             // and whether the GPU one latched off. Both paths must stay
             // live wherever the seam exists (4.5.9), so a silent slide to
@@ -16270,10 +17748,21 @@ impl Conn {
             let _ = core::fmt::write(
                 &mut s,
                 format_args!(
-                    "composed gpu {} cpu {}\ncomposed-gpu-dead {}\n",
-                    comp.composed_gpu, comp.composed_cpu, comp.comp_gpu_dead as u32
+                    "composed gpu {} cpu {}\ncomposed-gpu-dead {}\ncomposed-gpu-stalls {}\n",
+                    comp.composed_gpu,
+                    comp.composed_cpu,
+                    comp.comp_gpu_dead as u32,
+                    comp.comp_health_stalls
                 ),
             );
+            #[cfg(feature = "test-mode")]
+            if comp.test_latch_armed {
+                s.push_str("test-latch-dead armed\n");
+            }
+            #[cfg(feature = "test-mode")]
+            if comp.test_sever_armed {
+                s.push_str("test-gpu-sever armed\n");
+            }
             // Warp-C C-4: the present-path cost census, one line per op
             // class -- `cost <kind> <n> <sum_us> <max_us>`, cumulative since
             // boot (a reader diffs snapshots). Every kind is printed, zero or
@@ -16655,6 +18144,35 @@ impl Conn {
                 // The fixed-size prefix ends HERE; everything below grows
                 // with the live-ctx count and is deliberately non-critical.
                 gcrit_end = s.len();
+                // Destroys owed on warp device contexts (GPU-DESIGN 4.5.15) and
+                // the slots condemned meanwhile or for good; then, monotone, the
+                // engine's stalls as the seam last saw them, the debts incurred
+                // and paid, and the destroys that did not complete.
+                let _ = core::fmt::write(
+                    &mut s,
+                    format_args!(
+                        "ctx-owed {} venus-owed {} slots-condemned {} gpu-stalls {} owed-incurred {} owed-ran {} destroy-failed {}\n",
+                        comp.warp_ctx_destroy_owed.iter().filter(|&&o| o).count(),
+                        comp.warp_ctx_venus_destroy_owed.iter().filter(|&&o| o).count(),
+                        comp.warp_ctx_slot_poisoned.iter().filter(|&&o| o).count(),
+                        comp.gpu.stalls,
+                        comp.warp_owed_incurred,
+                        comp.warp_owed_ran,
+                        comp.warp_destroy_failed
+                    ),
+                );
+                // The broker's owed frees; then, monotone, those owed, paid
+                // by a repeat, and given up; then its retirements unfinished;
+                // then, monotone, the times its pass stood down, and the
+                // frees it tried first as a parked context's turn.
+                let f = comp.gpu.frees_owed();
+                let _ = core::fmt::write(
+                    &mut s,
+                    format_args!(
+                        "frees-owed {} frees-incurred {} frees-paid {} frees-leaked {} frees-retiring {} frees-stood-down {} frees-parked-first {}\n",
+                        f.owed, f.incurred, f.paid, f.leaked, f.retiring, f.stood_down, f.parked_first
+                    ),
+                );
                 // W-4 stall observability: one row per HELD fenced slot, so a
                 // wedged chain is NAMED (op class + owner + age), not just a
                 // missing count. Empty when all slots are free. BELOW the
@@ -16664,12 +18182,17 @@ impl Conn {
                 // 512-byte snapshot -- the round-2 F6 blindness, reintroduced
                 // by rows built for the same hunt. The unbounded thing goes
                 // last.
-                for (i, fid, cpub, ridx, rb, cm, age) in comp.gpu.fenced_held() {
+                // Vote 81: a parked chain holds its slot without being on
+                // the device, so it gets its own row (age = time parked).
+                for (i, fid, cpub, ridx, rb, cm, age, parked) in comp.gpu.fenced_held() {
                     let _ = core::fmt::write(
                         &mut s,
                         format_args!(
-                            "fenced-held slot={} fence={} ctx={} ring={} rb={} comp={} age_ms={}\n",
-                            i, fid, cpub, ridx, rb as u32, cm as u32, age
+                            "{} slot={} fence={} ctx={} ring={} rb={} comp={} {}={}\n",
+                            if parked { "fenced-parked" } else { "fenced-held" },
+                            i, fid, cpub, ridx, rb as u32, cm as u32,
+                            if parked { "parked_ms" } else { "age_ms" },
+                            age
                         ),
                     );
                 }
@@ -16690,6 +18213,15 @@ impl Conn {
                     );
                 }
             }
+            // Vote 81: the last landed compositor readback's park and its run on
+            // the device. Below the fixed prefix: a census, not a client key.
+            let _ = core::fmt::write(
+                &mut s,
+                format_args!(
+                    "rb-last-parked-ms {} rb-last-exec-ms {}\n",
+                    comp.rb_last_parked_ms, comp.rb_last_exec_ms
+                ),
+            );
             // ROUND-3 F4: the per-ctx ctl got a runtime width report and its
             // global sibling -- widened by six lines in the same arc -- got
             // only an ordering convention. Same check, same reason: a
@@ -16856,6 +18388,18 @@ impl Conn {
                         let refused = comp.wctx(id, self.conn_id).map_or(0, |c| c.create_refused);
                         let _ =
                             core::fmt::write(&mut s, format_args!("create-refused {}\n", refused));
+                        // Vote 81: the last readback's park and its run on the device.
+                        let (parked, exec) =
+                            comp.wctx(id, self.conn_id).map_or((0, 0), |c| (c.rb_parked_ms, c.rb_exec_ms));
+                        let _ = core::fmt::write(
+                            &mut s,
+                            format_args!("readback-parked-ms {}\nreadback-exec-ms {}\n", parked, exec),
+                        );
+                        // Vote 81: the released chains that ended the stream. A
+                        // client learns that from the fence file's EOF, so the
+                        // count stays out of the prefix it parses.
+                        let released = comp.wctx(id, self.conn_id).map_or(0, |c| c.released);
+                        let _ = core::fmt::write(&mut s, format_args!("released {}\n", released));
                     }
                     // Audit F11: the "keep the client-critical keys inside a
                     // 255-byte snapshot" discipline above was a comment with
@@ -16916,7 +18460,8 @@ impl Conn {
                         return p9::build_rread(&mut self.out_buf, tag, &[]);
                     }
                     let c = comp.wctx(id, self.conn_id).unwrap();
-                    if c.fence_poisoned {
+                    // Vote 81: released chains end the stream for good too.
+                    if c.fence_poisoned || c.released > 0 {
                         // Stream over: a fence of this ctx was abandoned
                         // and can never signal (round-2 F7). UNCONDITIONAL
                         // since round-5 F2 -- the old `&& fence_signaled <=
@@ -17137,7 +18682,7 @@ impl Conn {
             }
             FK_WEAVE => {
                 let surf = comp.surf(n).unwrap();
-                if surf.state == SurfState::Minted {
+                if surf.state == SurfState::Minted || surf.weave.is_none() || !surf.storage.admits(f.pixel_gen) {
                     return self.err(tag, p9::E_INVAL);
                 }
                 let mut s = String::new();
@@ -17413,6 +18958,42 @@ impl Conn {
         }
     }
 
+    fn seat_reservation(&mut self, comp: &Comp, fid: u32, bytes: &[u8]) -> core::result::Result<(), u32> {
+        use libhalcyon::seat_control::{Op, Peer, Reply, Request};
+        let q = Request::decode(bytes).ok_or(p9::E_INVAL)?;
+        if !matches!(q.op,Op::Reserve|Op::Withdraw) { return Err(p9::E_INVAL); }
+        if self.seat_fid.is_some_and(|old| old != fid) { return Err(p9::E_BUSY); }
+        if let Some((old,result)) = self.seat_transaction {
+            if old == q { return if self.seat_fid == Some(fid) { result.map(|_|()) } else { Err(p9::E_INVAL) }; }
+            if q.request <= old.request { return Err(p9::E_INVAL); }
+        }
+        let result = (|| {
+            #[cfg(feature = "test-mode")]
+            if q.op == Op::Reserve && crate::test_refuse_first_reserve() { return Err(p9::E_PERM); }
+            let mut info = TSrvPeerInfo::default();
+            if !comp.session_declared(self.conn_id) || self.peer_stripes == 0
+                || unsafe { t_srv_peer(self.handle,&mut info) } != 0
+                || info.alive != 1 || info.stripes != self.peer_stripes { return Err(p9::E_PERM); }
+            let shared = comp.seat_coordinator.as_ref().ok_or(p9::E_BUSY)?
+                .state().map_err(|_|E_IO)?;
+            let mut table = shared.table.lock();
+            let peer = Peer {stripes:info.stripes,declaration:self.conn_id};
+            let state = match q.op {
+                Op::Reserve => table.reserve(peer).map_err(crate::seat_coordinator::errno)?,
+                Op::Withdraw => {
+                    let mut state = table.reservation(peer,q.registration).map_err(crate::seat_coordinator::errno)?;
+                    table.withdraw(peer,q.registration).map_err(crate::seat_coordinator::errno)?;
+                    state.enabled=false;
+                    state
+                }
+                _ => return Err(p9::E_INVAL),
+            };
+            Ok(Reply {op:q.op,request:q.request,state})
+        })();
+        self.seat_fid=Some(fid); self.seat_transaction=Some((q,result));
+        result.map(|_|())
+    }
+
     fn h_write(&mut self, comp: &mut Comp, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
         let a = match p9::parse_twrite(tmsg) {
             Ok(a) => a,
@@ -17428,6 +19009,41 @@ impl Conn {
         }
 
         if f.path == P_CTL {
+            if a.data.starts_with(b"HIO1") {
+                if a.offset != 0 || a.data != libhalcyon::interaction_events::SELECT || f.interaction.is_some()
+                    || self.seat_fid == Some(a.fid) || self.ordered_fid.is_some()
+                    || !self.peer_is_declared_session(comp) {
+                    return self.err(tag,p9::E_PERM);
+                }
+                return match comp.ordered_install(self.conn_id) {
+                    Ok(()) => {self.ordered_fid=Some(a.fid); p9::build_rwrite(&mut self.out_buf,tag,a.count)},
+                    Err(e) => self.err(tag,e),
+                };
+            }
+            if self.ordered_fid == Some(a.fid) {
+                if a.offset != 0 {return self.err(tag,p9::E_INVAL);}
+                return match self.ordered_control(comp,i,a.data) {
+                    Ok(()) => p9::build_rwrite(&mut self.out_buf,tag,a.count),
+                    Err(e) => self.err(tag,e),
+                };
+            }
+            if a.data.starts_with(b"HSR1") {
+                if a.offset != 0 || f.interaction.is_some() {return self.err(tag,p9::E_INVAL);}
+                return match self.seat_reservation(comp,a.fid,a.data) {
+                    Ok(())=>p9::build_rwrite(&mut self.out_buf,tag,a.count),
+                    Err(e)=>self.err(tag,e),
+                };
+            }
+            if self.seat_fid == Some(a.fid) {return self.err(tag,p9::E_BUSY);}
+
+            if a.data.starts_with(b"HIA1") {
+                if a.offset!=0 {return self.err(tag,p9::E_INVAL);}
+                return match self.interaction_control(comp,i,a.data) {
+                    Ok(())=>p9::build_rwrite(&mut self.out_buf,tag,a.count),
+                    Err(e)=>self.err(tag,e),
+                };
+            }
+            if f.interaction.is_some() { return self.err(tag, p9::E_BUSY); }
             return match self.global_ctl(comp, a.data) {
                 Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
                 Err(e) => self.err(tag, e),
@@ -17508,6 +19124,39 @@ impl Conn {
                 return match comp.wring_set_noscan(ctx_pub, self.conn_id, ridx, on) {
                     Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
                     Err(e) => self.err(tag, e),
+                };
+            }
+            if s == "warp-stall-create" || s == "warp-stall-destroy" || s == "warp-stall-free" {
+                // The caller's own next create, which a conn with its one ctx
+                // has none of; its own ctx's destroy; or the free of the next
+                // BO it destroys.
+                let aim = match s {
+                    "warp-stall-create" => StallAim::Create,
+                    "warp-stall-destroy" => StallAim::Destroy,
+                    _ => StallAim::Free,
+                };
+                if comp.wctx_of_conn(self.conn_id).is_some() != (aim != StallAim::Create) {
+                    return self.err(tag, p9::E_INVAL);
+                }
+                return match comp.test_stall_arm(self.conn_id, aim) {
+                    Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
+                    Err(e) => self.err(tag, e),
+                };
+            }
+            if s == "warp-defer-frees on" || s == "warp-defer-frees off" {
+                // The broker passes over the owed frees the caller's own GL
+                // device ctx can reach, so a chain of it submitted meanwhile
+                // meets one (#178: its own ctx only; the broker bounds the
+                // arms, sixteen a boot of two seconds at most). It only delays
+                // frees that ctx can reach.
+                let dev = match comp.wctx_dev_of_conn(self.conn_id) {
+                    Some(d) => d,
+                    None => return self.err(tag, p9::E_INVAL),
+                };
+                return if comp.gpu.test_owed_defer(dev, s.ends_with(" on")) {
+                    p9::build_rwrite(&mut self.out_buf, tag, a.count)
+                } else {
+                    self.err(tag, p9::E_AGAIN)
                 };
             }
             if s == "warp-hold on" || s == "warp-hold off" || s == "warp-abandon" {
@@ -17686,6 +19335,35 @@ impl Conn {
                 Err(e) => self.err(tag, e),
             },
             FK_PRESENT => {
+                if !comp.surf(n).is_some_and(|s| s.weave.is_some() && s.storage.admits(f.pixel_gen)) {
+                    return self.err(tag, p9::E_STALE);
+                }
+                let repainting = comp.surf(n).is_some_and(|s| s.storage.enabled()
+                    && s.storage.phase() == tapestryd::storage::Phase::Repainting);
+                #[cfg(feature = "test-mode")]
+                if core::mem::take(&mut self.seat_park_next) {
+                    // Deterministic qualification only: hold this owned present
+                    // until the independent coordinator observes QUIESCING,
+                    // then issue a real ordinary GPU RPC. No completion or
+                    // acknowledgement is synthesized by this fixture.
+                    let end = libthyla_rs::time::monotonic_ns() + 4_000_000_000;
+                    loop {
+                        let phase = comp.seat_coordinator.as_ref()
+                            .and_then(|o| o.state().ok())
+                            .and_then(|s| {
+                                let reply = self.seat_transaction.as_ref()?.1.as_ref().ok()?;
+                                s.table.lock().reservation(libhalcyon::seat_control::Peer {
+                                    stripes: self.peer_stripes, declaration: self.conn_id,
+                                }, reply.state.registration).ok().map(|s| s.phase)
+                            });
+                        if phase == Some(1) { break; }
+                        if libthyla_rs::time::monotonic_ns() >= end {
+                            return self.err(tag, E_IO);
+                        }
+                        unsafe { libthyla_rs::t_poll(core::ptr::null_mut(), 0, 10); }
+                    }
+                    if comp.gpu.query_display_info().is_err() { return self.err(tag, E_IO); }
+                }
                 // Warp-C C-4: the whole dispatch is timed and charged to
                 // the arm it took (`present` records the arm).
                 let t0 = Instant::now();
@@ -17693,6 +19371,10 @@ impl Conn {
                 let r = self.present(comp, n, a.data);
                 let arm = comp.cost_arm;
                 comp.cost_add(arm, t0);
+                if repainting {
+                    if r.is_ok() { comp.storage_presented(n); }
+                    else if let Some(s) = comp.surf_mut(n) { s.shown_slot = None; }
+                }
                 match r {
                     Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
                     Err(e) => self.err(tag, e),
@@ -17787,6 +19469,9 @@ impl Conn {
             // the fenced lane sitting beside it.
             Some("verify") => {
                 let c = comp.wctx(id, self.conn_id).ok_or(p9::E_NOENT)?;
+                if c.released > 0 {
+                    return Err(E_IO);
+                }
                 if c.fences_in_flight > 0 || c.fence_poisoned {
                     return Err(p9::E_AGAIN);
                 }
@@ -18025,6 +19710,22 @@ impl Conn {
                     Err(p9::E_NOENT)
                 }
             }
+            // A test lever: one stall shot on the broker's next repeat of this
+            // BO's free, should the free be owed (#178: the caller's own BO;
+            // the broker bounds the shots, twelve a boot, each gone in 2 s).
+            #[cfg(feature = "test-mode")]
+            Some("stall-repay") => {
+                let res = comp
+                    .wbo(id, self.conn_id)
+                    .map(|(_, b)| b.res_id)
+                    .filter(|&r| r != 0)
+                    .ok_or(p9::E_NOENT)?;
+                if comp.gpu.test_owed_stall(res) {
+                    Ok(())
+                } else {
+                    Err(p9::E_AGAIN)
+                }
+            }
             _ => Err(p9::E_INVAL),
         }
     }
@@ -18198,6 +19899,15 @@ impl Conn {
         .map(|_| ())
     }
 
+    /// Revalidate the declared session against current kernel peer metadata.
+    fn peer_is_declared_session(&self, comp:&Comp)->bool {
+        let mut info=TSrvPeerInfo::default();
+        comp.session_declared(self.conn_id) && self.peer_stripes!=0
+            && unsafe {t_srv_peer(self.handle,&mut info)}==0
+            && info.alive==1 && info.stripes==self.peer_stripes
+            && info.principal_id==self.peer_principal
+    }
+
     /// cfg-3 (AURORA-CONFIG.md section 3.3): does this conn's LIVE peer
     /// hold the console-RENDERER role? t_srv_peer resolves the identity
     /// fresh under the proc-table lock, so a moved/died role revokes on
@@ -18210,15 +19920,35 @@ impl Conn {
         info.alive == 1 && (info.flags & T_SRV_PEER_FLAG_CONSOLE_RENDERER) != 0
     }
 
-    /// The ONLY intentionally-ungated global-ctl verbs (SA-1): the section
-    /// 18.6 determinism surface, which a NON-renderer (the in-guest
-    /// battery) must drive in test builds and which is #880-feature-
-    /// stripped to E_OPNOTSUPP in production. The gate is a DENYLIST of
-    /// exactly this set, not an allowlist of the known authority prefixes
-    /// -- so every FUTURE global verb (gaps/chord/a typo) is gated BY
-    /// CONSTRUCTION, realizing the scripture's "a new global verb defaults
-    /// to GATED" (an allowlist would silently ungate a verb added without
-    /// touching the gate line).
+    /// Vote 136 (#880; TAPESTRY.md 18.6): may this conn's LIVE peer drive
+    /// the determinism verbs? `test-mode on` stalls every surface's clock
+    /// and `probe-screen` reads a composed-screen texel (a GPU readback) and
+    /// says it on the console, so only the console renderer or the person
+    /// at the keyboard may: a peer whose session
+    /// owns the console AND whose principal is a user principal. The
+    /// console-owner axis is keyed on the SESSION, so the principal half is
+    /// what refuses a SYSTEM or `none` process inside the console session.
+    /// Read fresh per write via t_srv_peer, like peer_is_renderer;
+    /// fail-closed on any error.
+    fn peer_may_drive_determinism(&self) -> bool {
+        let mut info = TSrvPeerInfo::default();
+        if unsafe { t_srv_peer(self.handle, &mut info) } != 0 {
+            return false;
+        }
+        info.alive == 1
+            && ((info.flags & T_SRV_PEER_FLAG_CONSOLE_RENDERER) != 0
+                || ((info.flags & T_SRV_PEER_FLAG_CONSOLE_OWNER) != 0
+                    && principal_is_session(info.principal_id)))
+    }
+
+    /// The section 18.6 determinism verbs: judged by
+    /// peer_may_drive_determinism, not by the renderer gate, because the
+    /// in-guest battery (the logged-in user's program, not the renderer)
+    /// drives them.
+    fn is_determinism_ctl(s: &str) -> bool {
+        s == "test-mode on" || s == "test-mode off" || s == "tick" || s.starts_with("probe-screen ")
+    }
+
     /// The pane-tree actor this conn is, for this write (per write:
     /// revocation-correct for the renderer axis, like the global-ctl gate;
     /// the principal axis is immutable so its cache is sound).
@@ -18258,12 +19988,21 @@ impl Conn {
         Ok(())
     }
 
+    /// The ONLY intentionally-ungated global-ctl verb (SA-1): `release`,
+    /// whose F2 arm already limits it to the caller's own surfaces. The
+    /// gate is a DENYLIST of exactly this set, not an allowlist of the
+    /// known authority prefixes -- so every FUTURE global verb (gaps/chord/
+    /// a typo) is gated BY CONSTRUCTION, realizing the scripture's "a new
+    /// global verb defaults to GATED" (an allowlist would silently ungate a
+    /// verb added without touching the gate line).
     fn is_ungated_ctl(s: &str) -> bool {
-        s == "test-mode on"
-            || s == "test-mode off"
-            || s == "tick"
-            || s.starts_with("release")
-            || s.starts_with("probe-screen ")
+        Self::is_release_ctl(s)
+    }
+
+    /// `release` or `release <surface>` -- a whole word, so a future verb
+    /// that merely begins with "release" is not exempted with it.
+    fn is_release_ctl(s: &str) -> bool {
+        s == "release" || s.starts_with("release ")
     }
 
     /// The leaf id of a WELL-FORMED tile-status verb (`tag <id> status
@@ -18286,6 +20025,13 @@ impl Conn {
     fn global_ctl(&mut self, comp: &mut Comp, data: &[u8]) -> Result<(), u32> {
         let s = core::str::from_utf8(data).map_err(|_| p9::E_INVAL)?;
         let s = s.trim();
+        #[cfg(feature = "test-mode")]
+        if s == "test-seat-park-next-present" {
+            if !comp.session_conns.iter().any(|&(id, _)| id == self.conn_id)
+                || self.seat_transaction.is_none() { return Err(p9::E_PERM); }
+            self.seat_park_next = true;
+            return Ok(());
+        }
         if let Some(rest) = s.strip_prefix("session ") {
             // The display handoff is a DECLARATION, made by the session
             // compositor on its own conn: a Session principal only (the
@@ -18412,6 +20158,7 @@ impl Conn {
                 }
                 "off" => {
                     let seat = comp.session_declared(self.conn_id);
+                    comp.retire_seat_declaration(self.conn_id);
                     comp.session_conns.retain(|&(c, _)| c != self.conn_id);
                     // The mirror of the declare above, and TY-6 F7: a seat
                     // that gives the display back must give the display's
@@ -18453,9 +20200,10 @@ impl Conn {
         // global verb -- mode, clock-rate, and every future global
         // mutation -- admits only a conn whose LIVE peer holds the
         // console-renderer role. Checked per write (revocation-correct).
-        // Default-DENY: only the determinism verbs are exempt (see
-        // is_ungated_ctl); ctl READS stay ungated (the geometry query,
-        // a separate read path).
+        // Default-DENY: only `release` is exempt (see is_ungated_ctl), and
+        // the determinism verbs meet peer_may_drive_determinism instead
+        // (vote 136); ctl READS stay ungated (the geometry query, a separate
+        // read path).
         // H-4d: the menu verbs (`menu place` / `menu dismiss`) are ALSO the
         // declared session compositor's -- the arms below still require the
         // menu surface to be the caller's own process's.
@@ -18500,7 +20248,23 @@ impl Conn {
         let session_motion_verb = s.starts_with("motion ")
             && comp.session_declared(self.conn_id)
             && comp.conn_hosts(self.conn_id);
-        if !Self::is_ungated_ctl(s)
+        // Vote 136: the determinism verbs meet their own gate, judged before
+        // any arm runs -- so a refused caller sees E_PERM in every build,
+        // never the stripped build's E_OPNOTSUPP.
+        if Self::is_determinism_ctl(s) {
+            if !self.peer_may_drive_determinism() {
+                comp.determinism_refusals = comp.determinism_refusals.saturating_add(1);
+                if comp.determinism_refusals.is_power_of_two() {
+                    say!(
+                        "tapestryd: determinism verb refused: conn {} (principal {}) is neither the console renderer nor the console owner ({} refused so far)",
+                        self.conn_id,
+                        self.peer_principal,
+                        comp.determinism_refusals
+                    );
+                }
+                return Err(p9::E_PERM);
+            }
+        } else if !Self::is_ungated_ctl(s)
             && !self.peer_is_renderer()
             && !session_menu_verb
             && !session_status_verb
@@ -18566,22 +20330,37 @@ impl Conn {
             return Ok(());
         }
         if s == "mode auto" {
-            // Re-probe the host's preferred rect and adopt it (base
-            // virtio-gpu reports one rect, not a mode list). Absent or
-            // probe-failed: fail soft, current mode stands. The EDID is
-            // re-queried with it (a hotplug is the one time it changes).
-            let probed = comp.gpu.query_display_info().ok().flatten();
-            return match probed {
-                Some((w, h)) => {
-                    let r = comp.set_mode(w, h);
-                    if r.is_ok() {
-                        comp.gpu.edid_mm = comp.gpu.query_edid().unwrap_or(None);
-                        comp.rescale_after_mode();
-                    }
-                    r
+            // Re-probe the host's preferred rect and take the mode for it
+            // (base virtio-gpu reports one rect, not a mode list), and
+            // follow the host's display from here on. A verb that is
+            // refused left the mode that stood, and a pinned mode pinned,
+            // as the setting its sender then keeps says it is.
+            let r = match comp.follow_display() {
+                Followed::Done => Ok(()),
+                // The mode is the host's, which is what was asked: the
+                // pass asks again for what is owed.
+                Followed::Unfinished(_) => {
+                    comp.follow.again(libthyla_rs::time::monotonic_ns() / 1_000_000);
+                    Ok(())
                 }
-                None => Err(p9::E_AGAIN),
+                Followed::NoDisplay => Err(p9::E_AGAIN),
+                // Refused: the mode that stood stands, pinned if it was.
+                // What its display's read left owed is the pass's to ask.
+                Followed::NoMode(owed) => {
+                    if owed.is_some() {
+                        comp.follow.again(libthyla_rs::time::monotonic_ns() / 1_000_000);
+                    }
+                    Err(p9::E_NOMEM)
+                }
+                Followed::Failed(e) => Err(e),
             };
+            if r.is_ok() {
+                comp.follow.unpin();
+                say!(
+                    "tapestryd: mode auto: {}x{} at {}%, following the host",
+                    comp.gpu.width, comp.gpu.height, comp.scale);
+            }
+            return r;
         }
         if let Some(rest) = s.strip_prefix("mode ") {
             let mut it = rest.split_ascii_whitespace();
@@ -18602,6 +20381,9 @@ impl Conn {
             // new DPI -- re-derive unless a verb/chord override stands.
             let r = comp.set_mode(w, h);
             if r.is_ok() {
+                // A mode asked for by size is pinned: it stands whatever
+                // the host's window does, until `mode auto`.
+                comp.follow.pin();
                 comp.rescale_after_mode();
             }
             return r;
@@ -18731,14 +20513,11 @@ impl Conn {
         {
             if s == "test-mode on" {
                 comp.test_mode = true;
+                comp.test_mode_conn = Some(self.conn_id);
                 return Ok(());
             }
             if s == "test-mode off" {
-                // No stuck regions: leaving the mode flushes every hold.
-                for n in 0..MAX_SURFACES {
-                    comp.release_held(n);
-                }
-                comp.test_mode = false;
+                comp.test_mode_end();
                 return Ok(());
             }
             if s == "tick" {
@@ -18750,11 +20529,11 @@ impl Conn {
             }
             // Warp-C C-3: the composed screen's PIXEL ORACLE -- read one
             // texel of the screen back and say it. Test-mode only (a
-            // client-triggered sync round trip; #880 strip class), ungated
-            // like the other determinism verbs (the in-guest battery is not
-            // the renderer), rate-limited per tick. Not gated on
-            // `test_mode` being ON: the battery's pixel stages run before it
-            // enters determinism mode.
+            // client-triggered sync round trip; #880 strip class), behind
+            // the determinism gate above (vote 136: renderer or console
+            // owner), rate-limited per tick. Not gated on `test_mode` being
+            // ON: the battery's pixel stages run before it enters
+            // determinism mode.
             if let Some(rest) = s.strip_prefix("probe-screen ") {
                 let mut it = rest.split_ascii_whitespace();
                 let x: u32 = it
@@ -18781,8 +20560,8 @@ impl Conn {
             // opened by the commit that claimed to close it. They exist
             // in exactly one place now: the W_CTL arm, scoped to the
             // caller's own ctx -- which a tapestry client does not have.
-            if let Some(rest) = s.strip_prefix("release") {
-                let rest = rest.trim();
+            if Self::is_release_ctl(s) {
+                let rest = s["release".len()..].trim();
                 if rest.is_empty() {
                     for n in 0..MAX_SURFACES {
                         if comp.surf(n).map_or(false, |s| s.owner_conn == self.conn_id) {
@@ -18802,7 +20581,7 @@ impl Conn {
         #[cfg(not(feature = "test-mode"))]
         if s.starts_with("test-mode")
             || s == "tick"
-            || s.starts_with("release")
+            || Self::is_release_ctl(s)
             || s.starts_with("probe-screen ")
         {
             return Err(p9::E_OPNOTSUPP); // stripped for production (#880)
@@ -18813,6 +20592,16 @@ impl Conn {
     fn surface_ctl(&mut self, comp: &mut Comp, n: usize, data: &[u8]) -> Result<(), u32> {
         let s = core::str::from_utf8(data).map_err(|_| p9::E_INVAL)?;
         let s = s.trim();
+        if let Some(name) = s.strip_prefix("cursor ") {
+            let shape = libhalcyon::cursor::Shape::parse(name).ok_or(p9::E_INVAL)?;
+            // h_write resolved the live generation and owning connection.
+            // The preference takes effect only while this surface is hovered.
+            comp.surf_mut(n).ok_or(p9::E_NOENT)?.cursor = shape;
+            return Ok(());
+        }
+        if let Some(rest) = s.strip_prefix("storage ") {
+            return comp.storage_ctl(n, rest);
+        }
         if let Some(rest) = s.strip_prefix("create ") {
             let mut it = rest.split_ascii_whitespace();
             let w: u32 = it
@@ -18953,6 +20742,15 @@ impl Conn {
                 }
                 _ => return Err(p9::E_INVAL), // chrome needs a bind; content, menu + status take none
             };
+            #[cfg(feature = "test-mode")]
+            if comp.test_sever_armed && (w, h) == (61, 53) {
+                comp.test_sever_armed = false;
+                if comp.gpu.test_sever() {
+                    say!("tapestryd: test-gpu-sever: the transport to the broker is lost and the gpu client latched");
+                } else {
+                    say!("tapestryd: test-gpu-sever: the transport is lost but the gpu client did NOT latch");
+                }
+            }
             return comp.create(n, w, h, host);
         }
         if s == "destroy" {
@@ -18974,6 +20772,27 @@ impl Conn {
             let intent = FrameIntent::parse(rest.trim()).ok_or(p9::E_INVAL)?;
             if let Some(surf) = comp.surf_mut(n) {
                 surf.intent = intent;
+            }
+            return Ok(());
+        }
+        if let Some(rest) = s.strip_prefix("frame ") {
+            // TAPESTRY 18.4: arm or disarm FRAME delivery to this surface.
+            // Disarming also drops the queued FRAME, so no tick reaches the
+            // surface after this Rwrite but one a read already carried.
+            let armed = match rest.trim() {
+                "on" => true,
+                "off" => false,
+                _ => return Err(p9::E_INVAL),
+            };
+            if let Some(surf) = comp.surf_mut(n) {
+                surf.frame_armed = armed;
+                if !armed {
+                    surf.events.retain(|e| e.kind != TEV_FRAME);
+                }
+                // Test builds: a gate can see a pacer arm (SDL's would
+                // otherwise show only as a slower present rate).
+                #[cfg(feature = "test-mode")]
+                say!("tapestryd: surface {} frame {}", n, if armed { "on" } else { "off" });
             }
             return Ok(());
         }
@@ -19023,6 +20842,7 @@ impl Conn {
                 comp.gl_retarget(n);
                 return Ok(());
             }
+            if comp.surf(n).is_some_and(|s| s.storage.enabled()) { return Err(p9::E_INVAL); }
             let v: u32 = rest.parse().map_err(|_| p9::E_INVAL)?;
             if !comp
                 .warp_ctxs
@@ -19125,6 +20945,11 @@ impl Conn {
             }
         }
 
+        let covers_full = rects_cover_full(&rects, w, h);
+        let st = &comp.surf(n).ok_or(p9::E_BADF)?.storage;
+        if !st.accepts_present(st.generation(), covers_full, hold) {
+            return Err(p9::E_INVAL);
+        }
         // #164: past every validation gate = a well-formed present, on
         // any routing arm below. Malformed spam never reaches this line,
         // so it cannot hold the clock awake; hidden-surface presents are
@@ -19155,7 +20980,6 @@ impl Conn {
         // (rects_cover_full): the battery's multi-rect leg presents the
         // full frame as two tiles, which a single-full-rect shortcut
         // falsely latched (the moveB pane-center regression).
-        let covers_full = rects_cover_full(&rects, w, h);
         let mut latched = false;
         if let Some(s) = comp.surf_mut(n) {
             s.slots_presented |= 1 << slot;
@@ -19263,6 +21087,8 @@ impl Conn {
                         return Err(E_IO);
                     }
                 }
+                #[cfg(feature = "test-mode")]
+                comp.test_stall_shot(StallStep::Switch);
                 if comp.gpu.set_scanout(res, w, h).is_ok() {
                     // Verdict-gated (round-7 F3 -- the round-4 F4 shape at
                     // its THIRD site; the img arms were fixed, this one
@@ -19324,9 +21150,11 @@ impl Conn {
                 // cost shape, so it rides the same census row rather than
                 // hollowing the battery's arm-name table with a twin.
                 comp.cost_arm = Cost::PresentDirectGl;
-                if comp.bound_res != g.res_id {
-                    // Defensive (mode-machine-unreachable: every adoption
-                    // change routes through the pending switch): rebind
+                if !comp.scans(g.res_id) {
+                    // Reached after a scanout command that was not
+                    // answered (the same id on both sides of the line
+                    // below), and otherwise defensive: every adoption
+                    // change routes through the pending switch. Rebind
                     // rather than flush a non-scanned-out resource, which
                     // the spec drops silently. Family-dispatched (W-3c-2):
                     // an img rebind must be SET_SCANOUT_BLOB.
@@ -19378,7 +21206,7 @@ impl Conn {
             // what every display stack does. The offset loses its slot base.
             let res = res_ids[slot as usize];
             comp.cost_arm = Cost::PresentDirect2d;
-            if comp.bound_res != res {
+            if !comp.scans(res) {
                 let t0 = Instant::now();
                 if comp.gpu.set_scanout(res, w, h).is_err() {
                     return Err(E_IO);
@@ -20065,6 +21893,7 @@ impl Conn {
         // Cancel site 4 (Tflush): the held reply under oldtag dies; per 9P
         // the client reuses oldtag only after this Rflush.
         self.pending_reads.retain(|pr| pr.tag != a.oldtag);
+        if self.ordered_read.is_some_and(|(_,tag)| tag == a.oldtag) {self.ordered_read = None;}
         self.pending_fences.retain(|pf| pf.tag != a.oldtag);
         self.pending_ring_fences.retain(|pf| pf.tag != a.oldtag);
         p9::build_rflush(&mut self.out_buf, tag)
@@ -20120,6 +21949,9 @@ impl Conn {
         if !comp.surf_owned(n, self.conn_id, f.gen) {
             return self.err(tag, p9::E_NOENT);
         }
+        if !comp.surf(n).is_some_and(|s| s.weave.is_some() && s.storage.admits(f.pixel_gen)) {
+            return self.err(tag, p9::E_BADF);
+        }
         match comp.weft_ensure(n) {
             Some((share_id, size)) => p9::build_rweft(&mut self.out_buf, tag, share_id, size, 0),
             None => self.err(tag, p9::E_NOMEM),
@@ -20131,6 +21963,19 @@ impl Conn {
     /// Deliver held event reads whose surfaces have events (or died: EOF).
     /// False = the conn's transport failed (caller closes it).
     pub fn poll_events(&mut self, comp: &mut Comp) -> bool {
+        if let Some((_,tag)) = self.ordered_read {
+            match comp.ordered_pop(self.conn_id) {
+                Ok(Some(record)) => {
+                    self.ordered_read=None;
+                    if !self.deliver_read(tag,&record.encode()) {return false;}
+                }
+                Err(e) => {
+                    self.ordered_read=None;
+                    if !self.deliver_error(tag,e) {return false;}
+                }
+                Ok(None) => {}
+            }
+        }
         let mut i = 0;
         while i < self.pending_reads.len() {
             let pr = self.pending_reads[i];
@@ -20181,7 +22026,7 @@ impl Conn {
                 // stranded the reader with neither record nor EOF
                 // (round-2 F7) -- end the stream so the client learns.
                 // Unconditional since round-5 F2 -- see the h_read twin.
-                Some(c) if c.fence_poisoned => None,
+                Some(c) if c.fence_poisoned || c.released > 0 => None,
                 Some(c) if c.fence_signaled > c.fence_reported => Some(c.fence_signaled),
                 Some(_) => {
                     i += 1;
@@ -20234,6 +22079,12 @@ impl Conn {
         true
     }
 
+    fn deliver_error(&mut self, tag:u16, code:u32)->bool {
+        self.out_buf.clear(); self.out_buf.resize(SRV_MSIZE_USIZE,0);
+        match p9::build_rlerror(&mut self.out_buf,tag,code) {
+            Ok(len)=>self.send_all(len), Err(_)=>false,
+        }
+    }
     fn deliver_read(&mut self, tag: u16, data: &[u8]) -> bool {
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
@@ -20282,4 +22133,3 @@ fn parse_u32(name: &[u8]) -> Option<u32> {
     }
     Some(v)
 }
-

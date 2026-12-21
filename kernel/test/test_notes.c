@@ -29,6 +29,7 @@
 
 #include <thylacine/dev.h>
 #include <thylacine/notes.h>
+#include <thylacine/poll.h>     // vote 35: sys_poll_sleep_for
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
@@ -41,66 +42,6 @@
 #include "../../arch/arm64/exception.h"  // #15: struct exception_context
 #include "../../arch/arm64/timer.h"
 #include "../../mm/slub.h"          // V-6b: a real sigtab, so proc_free frees it
-
-// #15: test-support hooks + the harness's Proc-table linkage (see the
-// "Test support" blocks in kernel/notes.c and kernel/proc.c -- deliberately
-// absent from the headers, so every consumer extern-declares them).
-extern u32  notes_name_terminate_latch_for_test(const char *name);
-extern const char *notes_known_name_for_test(u32 i);
-extern const char *notes_snare_death_name_for_test(u32 i);
-extern int  notes_noted_default(struct exception_context *ctx, struct Thread *t);
-extern int  notes_noted_restore(struct exception_context *ctx, struct Thread *t);
-extern void proc_test_link(struct Proc *p);
-extern void proc_test_link_child(struct Proc *parent, struct Proc *p);
-extern void proc_test_unlink(struct Proc *p);
-extern s64  sys_postnote_cross_for_test(struct Proc *caller, int target_pid,
-                                        const char *name);   // #241
-extern s64  viv_kill_for_test(struct Proc *caller, int pid, int tid, u64 sig);
-extern s64  sys_postnote_self_for_test(struct Proc *caller,
-                                       const char *name);    // aux#253
-extern s64  sys_postnote_probe_for_test(struct Proc *caller, u64 pid_raw);
-
-void test_notes_queue_alloc_free_smoke(void);
-void test_notes_post_dequeue_smoke(void);
-void test_notes_post_ordering(void);
-void test_notes_unknown_name_rejected(void);
-void test_notes_snare_forge_rejected(void);
-void test_notes_queue_full_returns_eagain(void);
-void test_notes_coalesce_synthetic(void);
-void test_notes_mask_defers(void);
-void test_notes_kill_dequeue_smoke(void);
-void test_notes_kill_bypasses_mask(void);
-void test_notes_reenqueue_head_smoke(void);
-void test_notes_fd_read_skips_kill(void);
-void test_notes_fd_peek_skips_kill(void);
-void test_notes_post_child_exit_helper(void);
-void test_notes_post_pipe_helper(void);
-void test_notes_proc_lifecycle(void);
-void test_notes_peek_does_not_pop(void);
-void test_notes_interrupt_terminate_gate(void);
-void test_notes_self_managing_flag(void);
-void test_notes_intr_latch_lifecycle(void);
-void test_notes_die_pending_predicate(void);
-void test_notes_death_reaches_predicate(void);
-void test_notes_forced_close_lifts_the_hold(void);
-void test_notes_caught_note_latch_lifecycle(void);
-void test_notes_caught_note_deliverable_predicate(void);
-void test_notes_caught_note_claim_once(void);
-void test_notes_handler_escape_predicate(void);
-void test_notes_caught_note_stop_dequeue_drains(void);
-void test_notes_fstat_reports_chr(void);
-void test_notes_linux_sigign_discard(void);
-void test_notes_default_action_table(void);
-void test_notes_death_signal_table(void);
-void test_notes_ndflt_dispatch(void);
-void test_notes_kill_terminates_single_thread(void);
-void test_notes_ndflt_stop_discarded_after_cont(void);
-void test_notes_susp_gate_reads_phenotype_sigtab(void);   // #251
-void test_notes_masked_susp_stops_at_delivery(void);      // #252
-void test_notes_stop_dequeue_picks_its_own_note(void);     // the class-blind pop
-void test_notes_class_scans_read_phenotype_sigtab(void);   // c8ab2744 F1
-void test_notes_discard_name_purges_pending(void);        // the install-time SIG_IGN discard
-void test_notes_self_kill_through_full_ring(void);        // aux#253
 
 // ---------------------------------------------------------------------------
 // queue_alloc_free_smoke
@@ -308,6 +249,7 @@ void test_notes_mask_defers(void) {
 
     // Simulate a Thread with interrupt masked (bit 0).
     struct Thread fake_t;
+    fake_t.note_direct = 0;
     fake_t.note_mask = (1u << NOTE_BIT_INTERRUPT);
 
     // Dequeue with the masked Thread: skip "interrupt", return "pipe".
@@ -373,6 +315,7 @@ void test_notes_kill_bypasses_mask(void) {
 
     // Thread with EVERY supported bit masked.
     struct Thread fake_t;
+    fake_t.note_direct = 0;
     fake_t.note_mask = (1u << NOTE_BIT_INTERRUPT) | (1u << NOTE_BIT_KILL) |
                        (1u << NOTE_BIT_PIPE) | (1u << NOTE_BIT_CHILD_EXIT);
 
@@ -667,6 +610,7 @@ void test_notes_interrupt_terminate_gate(void) {
 
     // A Thread with `interrupt` masked: not deliverable -> no terminate.
     struct Thread fake_t;
+    fake_t.note_direct = 0;
     fake_t.note_mask = (1u << NOTE_BIT_INTERRUPT);
     spin_lock(&p->notes->lock);
     d = notes_interrupt_should_terminate_locked(p, &fake_t);
@@ -754,13 +698,14 @@ void test_notes_intr_latch_lifecycle(void) {
     TEST_ASSERT(!proc_intr_terminate_pending(p),
                 "handler-bearing Proc never arms");
 
-    // (d) Unregistering does not retro-arm; the NEXT post re-evaluates.
+    // (d) Unregistering re-reads what is queued (ARCH 8.8.3): the two interrupts
+    // posted past the handler have no handler now, and a wait must not ride them out.
     notes_set_handler(p, 0u);
-    TEST_ASSERT(!proc_intr_terminate_pending(p),
-                "unregister does not retro-arm");
+    TEST_ASSERT(proc_intr_terminate_pending(p),
+                "unregister arms from the queue");
     TEST_EXPECT_EQ(notes_post(p, "interrupt", 0u, NULL, true), 0, "post 3");
     TEST_ASSERT(proc_intr_terminate_pending(p),
-                "post after unregister re-arms");
+                "the latch stands across another post");
 
     // (e) Drain-clear: three interrupts queued; the latch survives popping
     // the first two and clears on the LAST.
@@ -839,6 +784,14 @@ void test_notes_intr_latch_lifecycle(void) {
 // thread_die_pending — the widened #811 sleep predicate: group-exit death
 // (mask-blind) OR the terminate latch gated by the thread's own mask.
 
+// The note a committed death names, read by its text against the name expected,
+// not by the table pointer both sides would share.
+static bool dp_named(const char *got, const char *want) {
+    if (!got) return false;
+    while (*got && *got == *want) { got++; want++; }
+    return *got == *want;
+}
+
 void test_notes_die_pending_predicate(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc succeeded");
@@ -847,6 +800,7 @@ void test_notes_die_pending_predicate(void) {
     // (the LS-5b fake-thread idiom, plus the proc binding; #68 F1 added the
     // exit-close gate, so the flag must be explicitly initialized here).
     struct Thread fake_t;
+    fake_t.note_direct = 0;
     fake_t.proc              = p;
     fake_t.note_mask         = 0u;
     fake_t.exit_close_active = false;
@@ -855,12 +809,14 @@ void test_notes_die_pending_predicate(void) {
     TEST_ASSERT(!thread_die_pending(NULL), "NULL thread -> false");
     TEST_ASSERT(!thread_die_pending(&fake_t), "fresh Proc -> false");
 
-    // Latch leg: armed + unmasked -> true; masked -> false (masking defers).
+    // Latch leg: masked -> false (masking defers), and a deferring read commits
+    // nothing. The unmasked read commits the death (ARCH 8.8.2), so it is
+    // latch_read_commits_the_death's, on a Proc of its own.
     TEST_EXPECT_EQ(notes_post(p, "interrupt", 0u, NULL, true), 0, "post");
-    TEST_ASSERT(thread_die_pending(&fake_t), "armed + unmasked -> true");
     fake_t.note_mask = (1u << NOTE_BIT_INTERRUPT);
     TEST_ASSERT(!thread_die_pending(&fake_t),
                 "armed + MASKED -> false (the thread defers)");
+    TEST_ASSERT(notes_death_committed(p) == NULL, "a deferring read commits nothing");
 
     // Death leg: group_exit_msg overrides the mask (death is not deferrable).
     __atomic_store_n(&p->group_exit_msg, "killed", __ATOMIC_RELEASE);
@@ -898,6 +854,8 @@ void test_notes_die_pending_predicate(void) {
     (void)notes_dequeue_for_fd_locked(p, NULL, &got);
     spin_unlock(&p->notes->lock);
     TEST_ASSERT(!thread_die_pending(&fake_t), "drained -> false");
+    TEST_ASSERT(notes_death_committed(p) == NULL,
+                "no read along the way committed a death (the group leg comes first)");
 
     // RW-0 F3 (defense-in-depth): the latch leg never fires for kproc, even
     // with the flag FORCED onto proc_flags (the arm site refuses kproc; this
@@ -922,6 +880,7 @@ void test_notes_death_reaches_predicate(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc succeeded");
     struct Thread fake_t;
+    fake_t.note_direct = 0;
     fake_t.proc              = p;
     fake_t.exit_close_active = false;
     fake_t.kthread_join_active = false;
@@ -951,6 +910,7 @@ void test_notes_forced_close_lifts_the_hold(void) {
     TEST_ASSERT(p != NULL, "proc_alloc succeeded");
     __atomic_store_n(&p->group_exit_msg, "killed", __ATOMIC_RELEASE);
     struct Thread fake_t;
+    fake_t.note_direct = 0;
     fake_t.proc                = p;
     fake_t.note_mask           = 0u;
     fake_t.exit_close_active   = true;
@@ -1005,6 +965,7 @@ void test_notes_pipe_die_pending(void) {
     TEST_ASSERT(p != NULL, "proc_alloc succeeded");
 
     struct Thread fake_t;
+    fake_t.note_direct = 0;
     fake_t.proc              = p;
     fake_t.note_mask         = 0u;
     fake_t.exit_close_active = false;
@@ -1016,18 +977,21 @@ void test_notes_pipe_die_pending(void) {
     TEST_EXPECT_EQ(notes_post(p, "pipe", 0u, NULL, true), 0, "post pipe");
     TEST_ASSERT(proc_intr_terminate_pending(p),
                 "pipe post fires the wake gate (#237: PIPE in the class mask)");
-    TEST_ASSERT(thread_die_pending(&fake_t),
-                "armed + unmasked -> true (the #237 behaviour; FALSE pre-fix)");
 
-    // Masking NOTE_BIT_PIPE defers -- the native-runtime EPIPE-not-death path.
+    // Masking NOTE_BIT_PIPE defers -- the native-runtime EPIPE-not-death path --
+    // and a deferring read commits nothing.
     fake_t.note_mask = (1u << NOTE_BIT_PIPE);
     TEST_ASSERT(!thread_die_pending(&fake_t),
                 "armed + pipe MASKED -> false (libthyla-rs / libt / Go mask it)");
+    TEST_ASSERT(notes_death_committed(p) == NULL, "a deferring read commits nothing");
 
-    // Per-family precision: masking an UNRELATED family never defers pipe.
+    // Per-family precision, read without committing: masking an UNRELATED family
+    // never defers pipe.
     fake_t.note_mask = (1u << NOTE_BIT_INTERRUPT);
-    TEST_ASSERT(thread_die_pending(&fake_t),
-                "interrupt masked, pipe unmasked -> true (per-family latch)");
+    TEST_EXPECT_EQ(notes_latch_for_test(__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE),
+                                        &fake_t),
+                   PROC_FLAG_PIPE_TERMINATE_PENDING,
+                   "interrupt masked, pipe unmasked -> the pipe latch (per-family)");
 
     // Death overrides the pipe mask (death is not deferrable).
     fake_t.note_mask = (1u << NOTE_BIT_PIPE);
@@ -1047,8 +1011,18 @@ void test_notes_pipe_die_pending(void) {
     TEST_ASSERT(!thread_die_pending(&fake_t), "drained -> latch clears -> false");
     TEST_ASSERT(!proc_intr_terminate_pending(p), "drained -> wake gate clears");
 
+    // Armed and unmasked for this thread, the read is true and commits the death
+    // by pipe (the #237 behaviour; FALSE pre-fix), with interrupt masked.
+    TEST_EXPECT_EQ(notes_post(p, "pipe", 0u, NULL, true), 0, "post pipe again");
+    fake_t.note_mask = (1u << NOTE_BIT_INTERRUPT);
+    bool open_ = thread_die_pending(&fake_t);
+    const char *committed = notes_death_committed(p);
+
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
+
+    TEST_ASSERT(open_, "armed + pipe unmasked -> true (the #237 behaviour; FALSE pre-fix)");
+    TEST_ASSERT(dp_named(committed, NOTE_NAME_PIPE), "and the read commits the death by pipe");
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,6 +1040,7 @@ void test_notes_term_die_pending(void) {
     TEST_ASSERT(p != NULL, "proc_alloc succeeded");
 
     struct Thread fake_t;
+    fake_t.note_direct = 0;
     fake_t.proc                = p;
     fake_t.note_mask           = 0u;
     fake_t.exit_close_active   = false;
@@ -1077,11 +1052,11 @@ void test_notes_term_die_pending(void) {
     int  post  = notes_post(p, NOTE_NAME_TERM, 0u, NULL, false);
     u32  flags = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE);
     bool gate  = proc_intr_terminate_pending(p);
-    bool open_ = thread_die_pending(&fake_t);
-    fake_t.note_mask = (1u << NOTE_BIT_INTERRUPT);
-    bool intr_masked = thread_die_pending(&fake_t);
     fake_t.note_mask = (1u << NOTE_BIT_TERM);
     bool term_masked = thread_die_pending(&fake_t);
+    bool masked_none = notes_death_committed(p) == NULL;
+    fake_t.note_mask = (1u << NOTE_BIT_INTERRUPT);
+    u32  intr_masked = notes_latch_for_test(flags, &fake_t);
     fake_t.note_mask = 0u;
     struct Note got;
     got.name[0] = 0;
@@ -1091,6 +1066,9 @@ void test_notes_term_die_pending(void) {
     bool got_term = got.name[0] == 't' && got.name[1] == 'e' && got.name[2] == 'r' &&
                     got.name[3] == 'm' && got.name[4] == 0;
     bool drained  = thread_die_pending(&fake_t);
+    int  repost   = notes_post(p, NOTE_NAME_TERM, 0u, NULL, false);
+    bool open_    = thread_die_pending(&fake_t);
+    const char *committed = notes_death_committed(p);
 
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
@@ -1102,11 +1080,15 @@ void test_notes_term_die_pending(void) {
     TEST_ASSERT((flags & PROC_FLAG_TERM_TERMINATE_PENDING) != 0, "term arms its own latch");
     TEST_ASSERT((flags & PROC_FLAG_INTR_TERMINATE_PENDING) == 0, "and not interrupt's");
     TEST_ASSERT(gate, "the wake gate fires on term");
-    TEST_ASSERT(open_, "armed + unmasked -> true");
-    TEST_ASSERT(intr_masked, "interrupt masked, term unmasked -> true (per-family)");
     TEST_ASSERT(!term_masked, "term masked -> false");
+    TEST_ASSERT(masked_none, "and that read commits nothing");
+    TEST_EXPECT_EQ(intr_masked, PROC_FLAG_TERM_TERMINATE_PENDING,
+                   "interrupt masked, term unmasked -> term's latch (per-family)");
     TEST_ASSERT(deq >= 0 && got_term, "the queued note is term");
     TEST_ASSERT(!drained, "drained -> the latch clears -> false");
+    TEST_EXPECT_EQ(repost, 0, "term posted again");
+    TEST_ASSERT(open_, "armed + unmasked -> true");
+    TEST_ASSERT(dp_named(committed, NOTE_NAME_TERM), "and the read commits the death by term");
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,6 +1184,7 @@ void test_notes_caught_note_deliverable_predicate(void) {
     p->state = PROC_STATE_ALIVE;
 
     struct Thread fake_t;
+    fake_t.note_direct = 0;
     fake_t.proc               = p;
     fake_t.note_mask          = 0u;
     fake_t.exit_close_active  = false;
@@ -1270,11 +1253,11 @@ void test_notes_caught_note_deliverable_predicate(void) {
 
     // kproc guard: forced caught bits never make a kproc thread deliverable.
     fake_t.proc = kproc();
-    __atomic_or_fetch(&kproc()->note_caught, (u16)CAUGHT_LATCH_MASK,
+    __atomic_or_fetch(&kproc()->note_caught, CAUGHT_LATCH_MASK,
                       __ATOMIC_RELEASE);
     TEST_ASSERT(!thread_caught_note_deliverable(&fake_t),
                 "kproc guarded even when the caught sub-field is forced");
-    __atomic_and_fetch(&kproc()->note_caught, (u16)~CAUGHT_LATCH_MASK,
+    __atomic_and_fetch(&kproc()->note_caught, ~CAUGHT_LATCH_MASK,
                        __ATOMIC_RELEASE);
 
     p->state = PROC_STATE_ZOMBIE;
@@ -1293,14 +1276,18 @@ void test_notes_caught_note_deliverable_predicate(void) {
 // while its note is still queued, the note is open to another thread (round-2
 // F1 -- a tail that ended short of the note stranded it). Families claim
 // independently.
-void notes_release_claims_for_test(struct Thread *t);
-
 void test_notes_caught_note_claim_once(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc succeeded");
     p->state     = PROC_STATE_ALIVE;
     p->phenotype = PHENO_LINUX;
-    notes_set_handler(p, 0x1000u);
+    struct viv_sigtab *tab = (struct viv_sigtab *)kzalloc(sizeof(struct viv_sigtab), 0);
+    TEST_ASSERT(tab != NULL, "sigtab alloc");
+    p->sigtab = tab;                    // freed by proc_free
+    const struct viv_ksigaction hand = { .handler = 0x1000, .flags = 0, .restorer = 0x2000,
+                                         .mask = 0 };
+    TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_INTERRUPT, &hand), "catch interrupt");
+    TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_CHILD_EXIT, &hand), "catch child_exit");
 
     static struct Thread a, b, c;       // BSS-zeroed, reset each run
     a.proc = b.proc = c.proc = p;
@@ -1332,7 +1319,7 @@ void test_notes_caught_note_claim_once(void) {
     bool c4    = thread_caught_note_claim(&c);
     // a's tail releases its claim with an interrupt still queued.
     notes_release_claims_for_test(&a);
-    u8   a_rec = a.note_claim;
+    u16  a_rec = a.note_claim;
     bool c5    = thread_caught_note_claim(&c);
     // Drain the rest: every caught bit clears, and the claims stay with their
     // owners until their tails.
@@ -1470,7 +1457,7 @@ void test_notes_caught_note_stop_dequeue_drains(void) {
     // realistic arm needs a phenotype per-signal sigtab; forcing the bit tests
     // the FIX -- does the stop-dequeue drain it? -- with the same end state.)
     __atomic_or_fetch(&p->note_caught,
-                      (u16)(1u << (CAUGHT_LATCH_SHIFT + NOTE_BIT_TTY)),
+                      1u << (CAUGHT_LATCH_SHIFT + NOTE_BIT_TTY),
                       __ATOMIC_RELEASE);
     TEST_ASSERT(proc_caught_note_pending(p),
                 "caught-TTY bit armed (simulated caught tty:winch sibling)");
@@ -1545,8 +1532,8 @@ void test_notes_fstat_reports_chr(void) {
 // note AT GENERATION, exactly as Linux does -- and reports SUCCESS, because on
 // Linux `kill()` to a process ignoring the signal succeeds.
 //
-// The queue is directly observable here, which no in-guest leg can manage (a
-// Linux guest has no notes fd and rt_sigpending is ENOSYS). The guest-side
+// The queue is directly observable here, which an in-guest leg can see only through
+// rt_sigpending, for what the thread holds. The guest-side
 // generator DOES exist since V-6c -- fd 0 is a reader-less pipe write end, so
 // viv-pheno-probe raises SIGPIPE at will; its L205-L216 legs drive the
 // install-time twin of this hook (notes_discard_name) through rt_sigaction.
@@ -1676,22 +1663,24 @@ void test_notes_discard_name_purges_pending(void) {
     TEST_ASSERT(rk == 1 && notes_name_is_kill(got.name), "the kill survived the purge");
     TEST_EXPECT_EQ(p->notes->count, 0u, "queue empty");
 
-    // Per-CLASS drain: tty:hup and tty:quit share the TTY terminate latch.
-    // Discarding one name leaves the latch armed for the other; discarding
-    // the other clears it.
+    // Per-NOTE drain: tty:hup and tty:quit each arm their own latch, so the
+    // latch a committed death leaves names its note. Discarding one clears its
+    // own latch and leaves the other's.
     TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_TTY_HUP, 0u, NULL, true), 0, "post tty:hup");
     TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_TTY_QUIT, 0u, NULL, true), 0, "post tty:quit");
     TEST_ASSERT((__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE)
-                 & PROC_FLAG_TTY_TERMINATE_PENDING) != 0u,
-                "the tty pair armed the TTY latch");
+                 & (PROC_FLAG_QUIT_TERMINATE_PENDING | PROC_FLAG_HUP_TERMINATE_PENDING)) ==
+                (PROC_FLAG_QUIT_TERMINATE_PENDING | PROC_FLAG_HUP_TERMINATE_PENDING),
+                "the tty pair armed both latches");
     TEST_EXPECT_EQ(notes_discard_name(p, NOTE_NAME_TTY_HUP), 1u, "tty:hup removed");
     TEST_ASSERT((__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE)
-                 & PROC_FLAG_TTY_TERMINATE_PENDING) != 0u,
-                "TTY latch stays while tty:quit remains (per-class drain)");
+                 & (PROC_FLAG_QUIT_TERMINATE_PENDING | PROC_FLAG_HUP_TERMINATE_PENDING)) ==
+                PROC_FLAG_QUIT_TERMINATE_PENDING,
+                "tty:hup's latch drained, tty:quit's stays");
     TEST_EXPECT_EQ(notes_discard_name(p, NOTE_NAME_TTY_QUIT), 1u, "tty:quit removed");
     TEST_ASSERT((__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE)
-                 & PROC_FLAG_TTY_TERMINATE_PENDING) == 0u,
-                "removing the last of the class drained the TTY latch");
+                 & PROC_FLAG_QUIT_TERMINATE_PENDING) == 0u,
+                "removing tty:quit drained its latch");
     TEST_EXPECT_EQ(p->notes->count, 0u, "queue empty again");
 
     // Every removal is a real dequeue: a full ring purged of one name has room
@@ -1774,9 +1763,9 @@ void test_notes_default_action_table(void) {
     TEST_EXPECT_EQ((int)notes_name_terminate_latch_for_test(NOTE_NAME_INTERRUPT),
                    (int)PROC_FLAG_INTR_TERMINATE_PENDING, "interrupt -> INTR latch");
     TEST_EXPECT_EQ((int)notes_name_terminate_latch_for_test(NOTE_NAME_TTY_QUIT),
-                   (int)PROC_FLAG_TTY_TERMINATE_PENDING, "tty:quit -> TTY latch");
+                   (int)PROC_FLAG_QUIT_TERMINATE_PENDING, "tty:quit -> QUIT latch");
     TEST_EXPECT_EQ((int)notes_name_terminate_latch_for_test(NOTE_NAME_TTY_HUP),
-                   (int)PROC_FLAG_TTY_TERMINATE_PENDING, "tty:hup -> TTY latch");
+                   (int)PROC_FLAG_HUP_TERMINATE_PENDING, "tty:hup -> HUP latch");
     TEST_EXPECT_EQ((int)notes_name_terminate_latch_for_test(NOTE_NAME_TTY_SUSP),
                    0, "tty:susp -> NO latch (it stops, it does not die)");
     TEST_EXPECT_EQ((int)notes_name_terminate_latch_for_test(NOTE_NAME_TTY_WINCH),
@@ -1819,7 +1808,7 @@ static u32 ndflt_note_count(struct Proc *p, const char *name) {
             if (name[i] == 0) break;
         }
         if (eq) found++;
-        idx = (idx + 1) % NOTE_QUEUE_DEPTH;
+        idx = (idx + 1) % NOTE_RING_SLOTS;
     }
     spin_unlock(&q->lock);
     return found;
@@ -2110,6 +2099,8 @@ static void kfg_thread(struct Thread *t, struct Proc *p, int tid) {
     t->proc              = p;
     t->tid               = tid;
     t->note_mask         = 0;
+    t->note_direct       = 0;
+    t->state             = THREAD_RUNNING;
     t->next_in_proc      = NULL;
     t->rendez_blocked_on = NULL;
     p->threads           = t;
@@ -2143,14 +2134,18 @@ void test_notes_kill_family_gate(void) {
     s64 r_xabrt  = viv_kill_for_test(caller, child->pid, 0, VIV_SIGABRT);
     s64 r_sabrt  = viv_kill_for_test(caller, caller->pid, 0, VIV_SIGABRT);
     s64 r_range  = viv_kill_for_test(caller, child->pid, 0, 65);
+    u32 const intr_bit = 1u << NOTE_BIT_INTERRUPT;
     s64 r_tkill  = viv_kill_for_test(caller, 0, kth.tid, VIV_SIGINT);
+    u32 c_word1  = __atomic_load_n(&kth.note_direct, __ATOMIC_ACQUIRE);
     u32 c_intr   = ndflt_note_count(child, NOTE_NAME_INTERRUPT);
     s64 r_tgbad  = viv_kill_for_test(caller, other->pid, kth.tid, VIV_SIGINT);
     s64 r_tgok   = viv_kill_for_test(caller, child->pid, kth.tid, VIV_SIGINT);
+    u32 c_word2  = __atomic_load_n(&kth.note_direct, __ATOMIC_ACQUIRE);
     u32 c_intr2  = ndflt_note_count(child, NOTE_NAME_INTERRUPT);
     s64 r_toth   = viv_kill_for_test(caller, 0, oth.tid, VIV_SIGINT);
     s64 r_notid  = viv_kill_for_test(caller, 0, NO_TID, VIV_SIGINT);
     s64 r_tself  = viv_kill_for_test(caller, 0, cth.tid, VIV_SIGTERM);
+    u32 s_word   = __atomic_load_n(&cth.note_direct, __ATOMIC_ACQUIRE);
     u32 s_term   = ndflt_note_count(caller, NOTE_NAME_TERM);
     s64 r_sprobe = viv_kill_for_test(caller, 0, 0, 0);
     child->state = PROC_STATE_ZOMBIE;
@@ -2187,15 +2182,18 @@ void test_notes_kill_family_gate(void) {
     TEST_EXPECT_EQ(r_xabrt, -(s64)T_E_INVAL, "SIGABRT to another Proc: a snare death is its own");
     TEST_EXPECT_EQ(r_sabrt, (s64)1, "SIGABRT to itself reaches the snare:abort death");
     TEST_EXPECT_EQ(r_range, -(s64)T_E_INVAL, "signal 65 is out of range");
-    TEST_EXPECT_EQ(r_tkill, (s64)0, "tkill(child's tid) posts to the child");
-    TEST_EXPECT_EQ(c_intr, 1u, "the child holds the interrupt");
+    TEST_EXPECT_EQ(r_tkill, (s64)0, "tkill(child's tid) posts at that thread");
+    TEST_EXPECT_EQ(c_word1, intr_bit, "the named thread holds the interrupt");
+    TEST_EXPECT_EQ(c_intr, 0u, "and none of it reached the Proc's queue");
     TEST_EXPECT_EQ(r_tgbad, -(s64)T_E_SRCH, "tgkill with a tgid that does not hold the tid");
     TEST_EXPECT_EQ(r_tgok, (s64)0, "tgkill(child, child's tid) posts");
-    TEST_EXPECT_EQ(c_intr2, 2u, "a second interrupt queued");
+    TEST_EXPECT_EQ(c_word2, intr_bit, "a second interrupt coalesces, as a standard signal does");
+    TEST_EXPECT_EQ(c_intr2, 0u, "and the queue stays empty");
     TEST_EXPECT_EQ(r_toth, -(s64)T_E_PERM, "tkill(a non-child's tid) is EPERM");
     TEST_EXPECT_EQ(r_notid, -(s64)T_E_SRCH, "tkill(no such tid) is ESRCH");
     TEST_EXPECT_EQ(r_tself, (s64)0, "tkill(own tid) is self-directed");
-    TEST_EXPECT_EQ(s_term, 1u, "and the caller holds its own term");
+    TEST_EXPECT_EQ(s_word, 1u << NOTE_BIT_TERM, "and the caller's own thread holds the term");
+    TEST_EXPECT_EQ(s_term, 0u, "and the queue does not");
     TEST_EXPECT_EQ(r_sprobe, (s64)0, "kill(0, 0) probes the caller");
     TEST_EXPECT_EQ(r_dead, (s64)0, "a dead, unreaped child accepts it, as Linux's zombie does");
     TEST_EXPECT_EQ(c_term3, 1u, "and nothing was queued to it");
@@ -2204,6 +2202,757 @@ void test_notes_kill_family_gate(void) {
     TEST_EXPECT_EQ(r_drange, -(s64)T_E_INVAL, "signal 65 to the dead child: EINVAL, not the zombie's 0");
     TEST_EXPECT_EQ(r_ntty, -(s64)T_E_INVAL, "SIGHUP to no such pid: EINVAL before ESRCH");
     TEST_EXPECT_EQ(r_odead, -(s64)T_E_PERM, "a dead non-child reads EPERM: the gate is asked first");
+}
+
+// ---------------------------------------------------------------------------
+// Thread-directed notes (ARCH 7.6.4; specs/caught_target.tla). Two fixture threads
+// of one Proc: neither runs, so each read is of what a post left. test_rendez.c
+// holds the legs that need a thread actually blocked.
+// ---------------------------------------------------------------------------
+#define DN_TID_A 0x3f000011
+#define DN_TID_B 0x3f000012
+#define DN_NO_TID 0x3f0000fe
+#define DN_HANDLER_VA 0x1000ull
+
+static struct Thread g_dn_a, g_dn_b;
+
+static struct Proc *dn_proc(void) {
+    struct Proc *p = proc_alloc();
+    if (!p) return NULL;
+    p->state = PROC_STATE_ALIVE;
+    kfg_thread(&g_dn_a, p, DN_TID_A);
+    kfg_thread(&g_dn_b, p, DN_TID_B);
+    g_dn_b.next_in_proc = &g_dn_a;
+    return p;
+}
+
+static void dn_free(struct Proc *p) {
+    p->threads = NULL;
+    p->state   = PROC_STATE_ZOMBIE;
+    proc_free(p);
+}
+
+static u32 dn_word(const struct Thread *t) {
+    return __atomic_load_n(&t->note_direct, __ATOMIC_ACQUIRE);
+}
+
+static bool dn_same_name(const char *a, const char *b) {
+    for (u32 i = 0; i < NOTE_NAME_MAX; i++) {
+        if (a[i] != b[i]) return false;
+        if (a[i] == 0) return true;
+    }
+    return true;
+}
+
+// The sender the newest queued note of this name recorded, or ~0u with none queued.
+static u32 dn_queued_sender(struct Proc *p, const char *name) {
+    struct NoteQueue *q = p->notes;
+    u32 sender = ~0u;
+    spin_lock(&q->lock);
+    u32 idx = q->head;
+    for (u32 n = 0; n < q->count; n++) {
+        if (dn_same_name(q->ring[idx].name, name)) sender = q->ring[idx].sender_pid;
+        idx = (idx + 1) % NOTE_RING_SLOTS;
+    }
+    spin_unlock(&q->lock);
+    return sender;
+}
+
+static int dn_pop(struct Proc *p, struct Note *out) {
+    spin_lock(&p->notes->lock);
+    int r = notes_dequeue_locked(p, NULL, out);
+    spin_unlock(&p->notes->lock);
+    return r;
+}
+
+// A bit can stand for one name only because every name a program may post owns its
+// family. A row added to the table is checked here without anyone extending a list.
+void test_notes_direct_names_own_their_family(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    p->handler_va = DN_HANDLER_VA;
+    u32 seen = 0, walked = 0;
+    const char *name;
+    for (u32 i = 0; (name = notes_known_name_for_test(i)) != NULL; i++) {
+        walked++;
+        int bit = notes_direct_bit(name);
+        bool want = notes_name_user_postable(name) && !notes_name_is_kill(name);
+        TEST_EXPECT_EQ(bit >= 0, want, "a name may land on the word iff a program may post it, and it is not kill");
+        if (bit < 0) continue;
+        TEST_ASSERT((u32)bit < 8u * sizeof(g_dn_a.note_direct), "the family fits note_direct");
+        TEST_ASSERT(!(seen & (1u << (u32)bit)), "two postable names share a family: the word could not say which");
+        seen |= 1u << (u32)bit;
+        // What the word says back is the name that was posted.
+        TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, name, NULL), 0, "the post lands");
+        struct Note n;
+        int direct = -2;
+        TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_a, &n, &direct), 1, "and the thread has a candidate");
+        TEST_EXPECT_EQ(direct, bit, "the word's bit");
+        TEST_ASSERT(dn_same_name(n.name, name), "whose name is the name posted");
+        struct Note got;
+        TEST_EXPECT_EQ(notes_tail_consume_for_test(p, &g_dn_a, direct, &got), 1, "consumed");
+    }
+    TEST_ASSERT(walked > 4 && seen != 0, "the walk saw the table");
+    TEST_ASSERT(notes_direct_bit(NOTE_NAME_INTERRUPT) == NOTE_BIT_INTERRUPT &&
+                notes_direct_bit(NOTE_NAME_TERM) == NOTE_BIT_TERM &&
+                notes_direct_bit(NOTE_NAME_PIPE) == NOTE_BIT_PIPE &&
+                notes_direct_bit(NOTE_NAME_CHILD_EXIT) == NOTE_BIT_CHILD_EXIT,
+                "the four a program can post");
+    TEST_ASSERT(notes_direct_bit(NOTE_NAME_KILL) < 0 && notes_direct_bit(NOTE_NAME_TTY_HUP) < 0 &&
+                notes_direct_bit(NOTE_NAME_SAK) < 0 && notes_direct_bit("snare:segv") < 0 &&
+                notes_direct_bit("nope") < 0, "never kill, a kernel-only name, or nonsense");
+    dn_free(p);
+}
+
+void test_notes_direct_reaches_only_its_thread(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    p->handler_va = DN_HANDLER_VA;
+    u32 const intr = 1u << NOTE_BIT_INTERRUPT, term = 1u << NOTE_BIT_TERM;
+    struct Note n, got;
+    int direct;
+
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_INTERRUPT, NULL), 0, "post at a");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), intr, "a holds it");
+    TEST_EXPECT_EQ(dn_word(&g_dn_b), 0u, "b does not");
+    TEST_EXPECT_EQ(p->notes->count, 0u, "nor does the Proc's queue");
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_b, &n, &direct), 0, "b's tail finds nothing");
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_a, &n, &direct), 1, "a's tail finds it");
+    TEST_EXPECT_EQ(direct, (int)NOTE_BIT_INTERRUPT, "on the word");
+
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_INTERRUPT, NULL), 0, "a second post");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), intr, "coalesces");
+
+    // Masked, it waits on this thread: the peer still cannot have it.
+    g_dn_a.note_mask = intr;
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_a, &n, &direct), 0, "masked: a's tail passes");
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_b, &n, &direct), 0, "and b's still finds nothing");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), intr, "it stays");
+    g_dn_a.note_mask = 0;
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_a, &n, &direct), 1, "unmasked: a's tail takes it");
+    TEST_EXPECT_EQ(notes_tail_consume_for_test(p, &g_dn_a, direct, &got), 1, "consumed");
+    TEST_ASSERT(dn_same_name(got.name, NOTE_NAME_INTERRUPT), "the interrupt");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "exactly once: the word is clear");
+    TEST_EXPECT_EQ(notes_tail_consume_for_test(p, &g_dn_a, direct, &got), 0, "and a second consume finds nothing");
+
+    // The control, one variable away: a queued note reaches the peer's tail, so
+    // b's refusals above were the word's doing.
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true), 0, "queue an interrupt");
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_b, &n, &direct), 1, "control: b can take a queued note");
+    TEST_EXPECT_EQ(direct, -1, "from the queue");
+
+    // The thread's own note comes first, as Linux's dequeue takes private before
+    // shared. Lowest family first on the word.
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "post term at a");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), term, "a holds term");
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_a, &n, &direct), 1, "a's tail");
+    TEST_EXPECT_EQ(direct, (int)NOTE_BIT_TERM, "takes its own before the queued interrupt");
+    TEST_ASSERT(dn_same_name(n.name, NOTE_NAME_TERM), "the term");
+
+    // A queued kill beats everything: it is the group's end.
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_KILL, 0u, NULL, true), 0, "queue a kill");
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_a, &n, &direct), 1, "a's tail");
+    TEST_EXPECT_EQ(direct, -1, "takes the kill first");
+    TEST_ASSERT(notes_name_is_kill(n.name), "and it is the kill");
+    dn_free(p);
+}
+
+void test_notes_direct_post_gates(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    p->handler_va = DN_HANDLER_VA;
+    u32 const term = 1u << NOTE_BIT_TERM;
+
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_NO_TID, NOTE_NAME_TERM, NULL), -(int)T_E_SRCH, "no such thread");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_KILL, NULL), -(int)T_E_INVAL, "kill never lands on the word");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TTY_HUP, NULL), -(int)T_E_INVAL, "nor a kernel-only name");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_NO_TID, "nope", NULL), -(int)T_E_INVAL, "the name is judged before the tid");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "nothing landed");
+
+    // An exiting thread accepts it and nothing receives it, as a dead child does.
+    g_dn_a.state = THREAD_EXITING;
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "an exiting thread answers 0");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "and holds nothing");
+    g_dn_a.state = THREAD_RUNNING;
+
+    p->state = PROC_STATE_ZOMBIE;
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "a dead Proc answers 0");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "and holds nothing");
+    p->state = PROC_STATE_ALIVE;
+
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "control: alive and running, it lands");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), term, "on a");
+    __atomic_store_n(&g_dn_a.note_direct, 0, __ATOMIC_RELEASE);
+
+    // SYS_POSTNOTE_TID past its copy: the name, then the tid, then any death.
+    TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_TID_A, "nope"), -(s64)T_E_INVAL, "a bad name");
+    TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_NO_TID, "nope"), -(s64)T_E_INVAL, "a bad name before a bad tid");
+    TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_TID_A, NOTE_NAME_TTY_HUP), -(s64)T_E_INVAL, "a kernel-only name");
+    TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_NO_TID, NOTE_NAME_TERM), -(s64)T_E_SRCH, "a thread that is gone");
+    TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_NO_TID, NOTE_NAME_KILL), -(s64)T_E_SRCH, "ends nothing, even for kill");
+    TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_NO_TID, "snare:segv"), -(s64)T_E_SRCH, "or a snare");
+    TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_TID_A, "snare:segv"), (s64)1, "a named thread reaches the snare death");
+    TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_TID_B, NOTE_NAME_TERM), (s64)0, "a plain post");
+    TEST_EXPECT_EQ(dn_word(&g_dn_b), term, "lands on the thread it named");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "and no other");
+    dn_free(p);
+}
+
+void test_notes_direct_ignored_and_discarded(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    struct viv_sigtab *tab = (struct viv_sigtab *)kzalloc(sizeof(struct viv_sigtab), 0);
+    TEST_ASSERT(tab != NULL, "sigtab alloc");
+    p->sigtab    = tab;                // freed by proc_free
+    p->phenotype = PHENO_LINUX;
+    u32 const intr = 1u << NOTE_BIT_INTERRUPT, term = 1u << NOTE_BIT_TERM;
+
+    // Both threads hold an interrupt, a term on a beside it. rt_sigaction ignoring
+    // interrupt reaches every thread, and only that family.
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_INTERRUPT, NULL), 0, "post at a");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "and term at a");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_B, NOTE_NAME_INTERRUPT, NULL), 0, "post at b");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), intr | term, "a holds both");
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true), 0, "and one queued");
+    TEST_EXPECT_EQ(notes_discard_name(p, NOTE_NAME_INTERRUPT), 3u, "the queue's and both words'");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), term, "a keeps term");
+    TEST_EXPECT_EQ(dn_word(&g_dn_b), 0u, "b holds nothing");
+    TEST_EXPECT_EQ(p->notes->count, 0u, "the queue is empty");
+    TEST_EXPECT_EQ(notes_discard_name(p, NOTE_NAME_INTERRUPT), 0u, "a second discard finds nothing");
+    TEST_EXPECT_EQ(notes_discard_name(p, NOTE_NAME_KILL), 0u, "a kill is never discarded");
+
+    // Ignored already: the post refuses it, so it never takes a bit.
+    struct viv_ksigaction ign = { .handler = VIV_SIG_IGN, .flags = 0, .restorer = 0, .mask = 0 };
+    TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_INTERRUPT, &ign), "SIG_IGN interrupt");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_B, NOTE_NAME_INTERRUPT, NULL), 0, "an ignored post answers 0");
+    TEST_EXPECT_EQ(dn_word(&g_dn_b), 0u, "and holds nothing");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_B, NOTE_NAME_PIPE, NULL), 0, "control: pipe is not ignored");
+    TEST_EXPECT_EQ(dn_word(&g_dn_b), 1u << NOTE_BIT_PIPE, "and lands");
+    dn_free(p);
+}
+
+// The race the candidate + consume split exists for: q->lock does not guard the
+// word, so an rt_sigaction on a peer can take a bit between the tail's peek and its
+// consume. Then the tail delivers nothing; it must never run the frame it built on
+// whatever note came next.
+void test_notes_direct_candidate_discarded_delivers_nothing(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    p->handler_va = DN_HANDLER_VA;
+    struct Note n, got;
+    int direct;
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_CHILD_EXIT, 0u, NULL, true), 0, "a queued note behind it");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_INTERRUPT, NULL), 0, "post at a");
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_a, &n, &direct), 1, "the tail peeks");
+    TEST_EXPECT_EQ(direct, (int)NOTE_BIT_INTERRUPT, "the word's");
+    TEST_EXPECT_EQ(notes_discard_name(p, NOTE_NAME_INTERRUPT), 1u, "a peer's rt_sigaction takes it");
+    TEST_EXPECT_EQ(notes_tail_consume_for_test(p, &g_dn_a, direct, &got), 0, "the consume finds it gone");
+    TEST_EXPECT_EQ(p->notes->count, 1u, "and popped nothing else");
+
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_INTERRUPT, NULL), 0, "control: post again");
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_a, &n, &direct), 1, "peek");
+    TEST_EXPECT_EQ(notes_tail_consume_for_test(p, &g_dn_a, direct, &got), 1, "undisturbed, it is consumed");
+    TEST_ASSERT(dn_same_name(got.name, NOTE_NAME_INTERRUPT), "the interrupt");
+    dn_free(p);
+}
+
+// A note whose default ends the Proc, read at the moment of asking, for this thread.
+void test_notes_direct_die_predicate(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    u32 const term = 1u << NOTE_BIT_TERM;
+
+    TEST_ASSERT(!thread_die_pending(&g_dn_a), "fresh: a would not die");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "post term at a, no handler");
+    TEST_EXPECT_EQ(p->notes->count, 0u, "the queue holds nothing");
+    TEST_ASSERT(!thread_die_pending(&g_dn_b), "b, which it does not name, does not");
+    TEST_ASSERT(!proc_intr_terminate_pending(p), "and no group latch armed");
+
+    g_dn_a.note_mask = term;
+    TEST_ASSERT(!thread_die_pending(&g_dn_a), "masked, it waits behind that thread's mask");
+    g_dn_a.note_mask = 0;
+
+    // Read at use, not latched at the post: a handler makes it a caught note.
+    __atomic_store_n(&p->handler_va, DN_HANDLER_VA, __ATOMIC_RELEASE);
+    TEST_ASSERT(!thread_die_pending(&g_dn_a), "with a handler it is caught");
+    __atomic_store_n(&p->handler_va, 0ull, __ATOMIC_RELEASE);
+
+    // A note whose default is to ignore never kills.
+    u32 word = dn_word(&g_dn_a);
+    __atomic_store_n(&g_dn_a.note_direct, 1u << NOTE_BIT_CHILD_EXIT, __ATOMIC_RELEASE);
+    TEST_ASSERT(!thread_die_pending(&g_dn_a), "child_exit's default ignores");
+    __atomic_store_n(&g_dn_a.note_direct, word, __ATOMIC_RELEASE);
+    TEST_ASSERT(notes_death_committed(p) == NULL, "no read so far committed a death");
+
+    // Unmasked and with no handler, it is fatal, and the read commits the group's
+    // death by term on term's latch (ARCH 8.8.2): b's waits end too, mask and all,
+    // as the group death a's tail runs would end them.
+    TEST_ASSERT(thread_die_pending(&g_dn_a), "losing the handler makes it fatal: a dies of it");
+    TEST_ASSERT(dp_named(notes_death_committed(p), NOTE_NAME_TERM), "a's read committed the death by term");
+    TEST_EXPECT_EQ(__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_TERMINATE_PENDING_MASK,
+                   PROC_FLAG_TERM_TERMINATE_PENDING, "on term's latch alone");
+    g_dn_b.note_mask = ~0ull;
+    TEST_ASSERT(thread_die_pending(&g_dn_b), "and b, every note masked, now ends its waits");
+    g_dn_b.note_mask = 0;
+    __atomic_store_n(&g_dn_a.note_direct, 0, __ATOMIC_RELEASE);
+    dn_free(p);
+}
+
+// A caught note unwinds its one taker with no family claim, in a phenotype Proc;
+// a native wait rides it out (item 11c).
+void test_notes_direct_deliverable_takes_no_claim(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    struct viv_sigtab *tab = (struct viv_sigtab *)kzalloc(sizeof(struct viv_sigtab), 0);
+    TEST_ASSERT(tab != NULL, "sigtab alloc");
+    p->sigtab    = tab;                // freed by proc_free
+    p->phenotype = PHENO_LINUX;
+    struct viv_ksigaction hand = { .handler = 0x1000, .flags = 0, .restorer = 0x2000, .mask = 0 };
+    TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_INTERRUPT, &hand), "catch interrupt");
+    g_dn_a.note_interruptible = true;
+    g_dn_b.note_interruptible = true;
+    u32 const intr = 1u << NOTE_BIT_INTERRUPT;
+
+    TEST_ASSERT(!thread_caught_note_deliverable(&g_dn_a), "fresh: nothing to deliver");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_INTERRUPT, NULL), 0, "post at a");
+    TEST_ASSERT(thread_caught_note_deliverable(&g_dn_a), "a's listed wait would unwind");
+    TEST_ASSERT(!thread_caught_note_deliverable(&g_dn_b), "b's would not");
+    TEST_ASSERT(!thread_die_pending(&g_dn_a), "and it is caught, not fatal");
+    TEST_ASSERT(thread_caught_note_claim(&g_dn_a), "a's unwind test passes");
+    TEST_EXPECT_EQ(__atomic_load_n(&g_dn_a.note_claim, __ATOMIC_ACQUIRE), 0u, "holding no claim");
+    TEST_EXPECT_EQ(__atomic_load_n(&p->note_caught, __ATOMIC_ACQUIRE), 0u, "and arming no family bit");
+
+    g_dn_a.note_mask = intr;
+    TEST_ASSERT(!thread_caught_note_deliverable(&g_dn_a), "masked: not deliverable");
+    g_dn_a.note_mask = 0;
+    g_dn_a.in_handler = true;
+    TEST_ASSERT(!thread_caught_note_deliverable(&g_dn_a), "in a handler: not deliverable (N-3)");
+    g_dn_a.in_handler = false;
+    g_dn_a.note_interruptible = false;
+    TEST_ASSERT(!thread_caught_note_deliverable(&g_dn_a), "a wait a signal may not interrupt rides it out");
+    g_dn_a.note_interruptible = true;
+    TEST_ASSERT(thread_caught_note_deliverable(&g_dn_a), "control: all three lifted, deliverable");
+    g_dn_a.note_interruptible = false;
+    g_dn_b.note_interruptible = false;
+    dn_free(p);
+}
+
+// A Proc reading its notes from an fd has no per-thread reader, and runs no handler.
+void test_notes_direct_self_managing_uses_the_queue(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    p->handler_va = DN_HANDLER_VA;
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "post at a");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_B, NOTE_NAME_INTERRUPT, NULL), 0, "post at b");
+    TEST_EXPECT_EQ(p->notes->count, 0u, "before the mark, each on its word");
+    __atomic_store_n(&p->handler_va, 0ull, __ATOMIC_RELEASE);
+
+    notes_mark_self_managing(p);
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "the mark moves a's word");
+    TEST_EXPECT_EQ(dn_word(&g_dn_b), 0u, "and b's");
+    TEST_EXPECT_EQ(ndflt_note_count(p, NOTE_NAME_TERM), 1u, "to the queue the fd reads");
+    TEST_EXPECT_EQ(ndflt_note_count(p, NOTE_NAME_INTERRUPT), 1u, "both of them");
+    TEST_EXPECT_EQ(dn_queued_sender(p, NOTE_NAME_TERM), 0u, "a moved note records no sender");
+
+    TEST_ASSERT(p->pid != 0, "a sender is told from none by its pid");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_PIPE, p), 0, "after the mark");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "a post takes no bit");
+    TEST_EXPECT_EQ(ndflt_note_count(p, NOTE_NAME_PIPE), 1u, "and joins the queue");
+    TEST_EXPECT_EQ(dn_queued_sender(p, NOTE_NAME_PIPE), (u32)p->pid, "with its sender");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_CHILD_EXIT, NULL), 0, "control: no sender");
+    TEST_EXPECT_EQ(dn_queued_sender(p, NOTE_NAME_CHILD_EXIT), 0u, "control: none recorded");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_NO_TID, NOTE_NAME_PIPE, NULL), -(int)T_E_SRCH, "the tid is still judged");
+    dn_free(p);
+}
+
+// Every way a program reaches the self-managing fallback names who sent the note.
+void test_notes_direct_fallback_records_its_sender(void) {
+    struct Proc *caller = proc_alloc();
+    struct Proc *child  = proc_alloc();
+    TEST_ASSERT(caller && child, "proc_alloc x2");
+    proc_test_link(caller);
+    proc_test_link_child(caller, child);
+    static struct Thread cth, kth;
+    kfg_thread(&cth, caller, 0x3f000021);
+    kfg_thread(&kth, child,  0x3f000022);
+    notes_mark_self_managing(caller);
+    notes_mark_self_managing(child);
+
+    s64 r_cross = viv_kill_for_test(caller, child->pid, kth.tid, VIV_SIGINT);
+    u32 s_cross = dn_queued_sender(child, NOTE_NAME_INTERRUPT);
+    s64 r_self  = viv_kill_for_test(caller, 0, cth.tid, VIV_SIGTERM);
+    u32 s_self  = dn_queued_sender(caller, NOTE_NAME_TERM);
+    s64 r_tid   = sys_postnote_tid_for_test(caller, cth.tid, NOTE_NAME_PIPE);
+    u32 s_tid   = dn_queued_sender(caller, NOTE_NAME_PIPE);
+    u32 caller_pid = (u32)caller->pid;
+
+    child->state = PROC_STATE_ZOMBIE;
+    proc_test_unlink(child);
+    child->threads = NULL;
+    proc_free(child);
+    proc_test_unlink(caller);
+    caller->threads = NULL;
+    caller->state   = PROC_STATE_ZOMBIE;
+    proc_free(caller);
+
+    TEST_ASSERT(caller_pid != 0, "a sender is told from none by its pid");
+    TEST_EXPECT_EQ(r_cross, (s64)0, "tgkill at a child's thread posts");
+    TEST_EXPECT_EQ(s_cross, caller_pid, "and the child's queue names the parent");
+    TEST_EXPECT_EQ(r_self, (s64)0, "tkill at the caller's own thread posts");
+    TEST_EXPECT_EQ(s_self, caller_pid, "and names the caller");
+    TEST_EXPECT_EQ(r_tid, (s64)0, "SYS_POSTNOTE_TID posts");
+    TEST_EXPECT_EQ(s_tid, caller_pid, "and names the caller");
+}
+
+// A direct post answered 0 before the mark, so the move to the queue cannot be refused.
+// A post is still refused at the depth; each moved family takes a slot past it, and a
+// move of a name still queued coalesces, which is why those slots cannot run out.
+void test_notes_direct_move_survives_a_full_ring(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    TEST_ASSERT(p->pid != 0, "a post's sender is told from a move's none");
+    p->handler_va = DN_HANDLER_VA;
+    for (u32 i = 0; i < NOTE_QUEUE_DEPTH; i++)
+        TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, i, p, false), 0, "fill to the depth");
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, 99u, p, false), -(int)T_E_AGAIN, "the depth refuses a post");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "term at a");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_PIPE, NULL), 0, "pipe at a");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_CHILD_EXIT, NULL), 0, "child_exit at a");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_B, NOTE_NAME_INTERRUPT, NULL), 0, "interrupt at b");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_B, NOTE_NAME_TERM, NULL), 0, "term at b");
+
+    notes_mark_self_managing(p);
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "the mark emptied a's word");
+    TEST_EXPECT_EQ(dn_word(&g_dn_b), 0u, "and b's");
+    TEST_EXPECT_EQ(p->notes->count, NOTE_QUEUE_DEPTH + 4u, "each family took a slot past the depth");
+    TEST_EXPECT_EQ(ndflt_note_count(p, NOTE_NAME_TERM), 1u, "term from two words is one family");
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_TERM, 98u, p, false), -(int)T_E_AGAIN, "past the depth a post is refused");
+
+    // A pop past the depth still has its slot to go back to, as kill's re-enqueue needs.
+    struct Note n;
+    TEST_EXPECT_EQ(dn_pop(p, &n), 1, "a pop past the depth");
+    spin_lock(&p->notes->lock);
+    int re = notes_reenqueue_head_locked(p->notes, &n);
+    spin_unlock(&p->notes->lock);
+    TEST_EXPECT_EQ(re, 0, "and its re-enqueue");
+    TEST_EXPECT_EQ(p->notes->count, NOTE_QUEUE_DEPTH + 4u, "leaves the count");
+
+    for (u32 i = 0; i < NOTE_QUEUE_DEPTH; i++) {
+        TEST_EXPECT_EQ(dn_pop(p, &n), 1, "the posts first");
+        TEST_EXPECT_EQ(n.arg, i, "in the order posted");
+        TEST_EXPECT_EQ(n.sender_pid, (u32)p->pid, "with their sender");
+    }
+    int last_bit = -1;
+    for (u32 i = 0; i < 4u; i++) {
+        TEST_EXPECT_EQ(dn_pop(p, &n), 1, "then the moved families");
+        TEST_ASSERT(notes_direct_bit(n.name) > last_bit, "each once, in bit order");
+        last_bit = notes_direct_bit(n.name);
+        TEST_EXPECT_EQ(n.sender_pid, 0u, "with no sender");
+    }
+    TEST_EXPECT_EQ(p->notes->count, 0u, "drained");
+
+    // The next fill crosses the ring's last slot, so the walks below wrap there.
+    for (u32 i = 0; i < NOTE_QUEUE_DEPTH; i++)
+        TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, 100u + i, p, false), 0, "fill again");
+    __atomic_and_fetch(&p->proc_flags, ~PROC_FLAG_SELF_MANAGING_NOTES, __ATOMIC_RELEASE);
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "term again");
+    notes_mark_self_managing(p);
+    TEST_EXPECT_EQ(p->notes->count, NOTE_QUEUE_DEPTH + 1u, "takes a slot past the depth");
+    __atomic_and_fetch(&p->proc_flags, ~PROC_FLAG_SELF_MANAGING_NOTES, __ATOMIC_RELEASE);
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "term once more");
+    notes_mark_self_managing(p);
+    TEST_EXPECT_EQ(p->notes->count, NOTE_QUEUE_DEPTH + 1u, "coalesces with the one queued");
+    TEST_EXPECT_EQ(ndflt_note_count(p, NOTE_NAME_TERM), 1u, "one term");
+    for (u32 i = 0; i < NOTE_QUEUE_DEPTH; i++) {
+        TEST_EXPECT_EQ(dn_pop(p, &n), 1, "the wrapped fill");
+        TEST_EXPECT_EQ(n.arg, 100u + i, "in order across the wrap");
+    }
+    TEST_EXPECT_EQ(dn_pop(p, &n), 1, "then term");
+    TEST_ASSERT(dn_same_name(n.name, NOTE_NAME_TERM), "named term");
+    TEST_EXPECT_EQ(p->notes->count, 0u, "drained again");
+    dn_free(p);
+}
+
+// A consumed direct note goes back when its frame's push faults. If a peer opened the
+// note fd while it was out, nothing will ever read a word again, so it goes to the queue.
+void test_notes_direct_unconsume_after_the_mark_goes_to_the_queue(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    p->handler_va = DN_HANDLER_VA;
+    const u32 term = 1u << (u32)NOTE_BIT_TERM;
+    struct Note n;
+    int direct = -1;
+
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL), 0, "post at a");
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(p, &g_dn_a, &n, &direct), 1, "a's tail finds it");
+    TEST_EXPECT_EQ(direct, (int)NOTE_BIT_TERM, "on the word");
+    TEST_EXPECT_EQ(notes_tail_consume_for_test(p, &g_dn_a, direct, &n), 1, "and consumes it");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "the word is empty");
+    notes_tail_unconsume_for_test(p, &g_dn_a, direct, &n);
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), term, "control: with no mark it goes back on the word");
+    TEST_EXPECT_EQ(p->notes->count, 0u, "control: and not to the queue");
+
+    TEST_EXPECT_EQ(notes_tail_consume_for_test(p, &g_dn_a, direct, &n), 1, "consumed again");
+    notes_mark_self_managing(p);
+    notes_tail_unconsume_for_test(p, &g_dn_a, direct, &n);
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "after the mark no word holds it");
+    TEST_EXPECT_EQ(ndflt_note_count(p, NOTE_NAME_TERM), 1u, "the queue does");
+    dn_free(p);
+}
+
+// The user-defined notes: each terminates by default and records its own signal, on
+// a latch of its own, so blocking one leaves the other fatal. Red before they existed,
+// when neither name was a note and the post was refused.
+void test_notes_usr_notes_die_apart(void) {
+    static const struct {
+        const char *name;
+        u32 bit, other_bit, latch, other_latch;
+        int sig;
+    } rows[2] = {
+        { NOTE_NAME_USR1, NOTE_BIT_USR1, NOTE_BIT_USR2, PROC_FLAG_USR1_TERMINATE_PENDING,
+          PROC_FLAG_USR2_TERMINATE_PENDING, 10 },
+        { NOTE_NAME_USR2, NOTE_BIT_USR2, NOTE_BIT_USR1, PROC_FLAG_USR2_TERMINATE_PENDING,
+          PROC_FLAG_USR1_TERMINATE_PENDING, 12 },
+    };
+    for (u32 i = 0; i < 2u; i++) {
+        struct Proc *p = proc_alloc();
+        TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+
+        struct Thread fake_t;
+        fake_t.note_direct         = 0;
+        fake_t.proc                = p;
+        fake_t.note_mask           = 0u;
+        fake_t.exit_close_active   = false;
+        fake_t.kthread_join_active = false;
+
+        const char *name = rows[i].name;
+        bool fresh = thread_die_pending(&fake_t);
+        int  dfl   = (int)notes_default_action(name);
+        int  sig   = notes_death_signal(name);
+        int  bit   = notes_direct_bit(name);
+        int  post  = notes_post(p, name, 0u, NULL, false);
+        u32  flags = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE);
+        bool gate  = proc_intr_terminate_pending(p);
+        fake_t.note_mask = (u64)1u << rows[i].bit;
+        bool own_masked = thread_die_pending(&fake_t);
+        bool masked_none = notes_death_committed(p) == NULL;
+        fake_t.note_mask = (u64)1u << rows[i].other_bit;
+        u32  other_masked = notes_latch_for_test(flags, &fake_t);
+        fake_t.note_mask = 0u;
+        struct Note got;
+        got.name[0] = 0;
+        spin_lock(&p->notes->lock);
+        int deq = notes_dequeue_for_fd_locked(p, NULL, &got);
+        spin_unlock(&p->notes->lock);
+        bool got_it  = dn_same_name(got.name, name);
+        bool drained = thread_die_pending(&fake_t);
+        int  repost  = notes_post(p, name, 0u, NULL, false);
+        bool open_   = thread_die_pending(&fake_t);
+        bool named   = dp_named(notes_death_committed(p), name);
+
+        p->state = PROC_STATE_ZOMBIE;
+        proc_free(p);
+
+        TEST_ASSERT(!fresh, "fresh Proc -> false");
+        TEST_EXPECT_EQ(dfl, (int)NOTE_DFL_TERMINATE, "its default action is TERMINATE");
+        TEST_EXPECT_EQ(sig, rows[i].sig, "a death by it records its own signal");
+        TEST_EXPECT_EQ(bit, (int)rows[i].bit, "a program may aim it at a thread, on its own bit");
+        TEST_EXPECT_EQ(post, 0, "a userspace post of it is accepted");
+        TEST_ASSERT((flags & rows[i].latch) != 0, "it arms its own latch");
+        TEST_ASSERT((flags & rows[i].other_latch) == 0, "and not its twin's");
+        TEST_ASSERT(gate, "the wake gate fires on it");
+        TEST_ASSERT(!own_masked, "itself masked -> false");
+        TEST_ASSERT(masked_none, "and that read commits nothing");
+        TEST_EXPECT_EQ(other_masked, rows[i].latch, "its twin masked -> its own latch (per-family)");
+        TEST_ASSERT(deq >= 0 && got_it, "the queued note is it");
+        TEST_ASSERT(!drained, "drained -> the latch clears -> false");
+        TEST_EXPECT_EQ(repost, 0, "posted again");
+        TEST_ASSERT(open_, "armed + unmasked -> true");
+        TEST_ASSERT(named, "and the read commits the death by it");
+    }
+}
+
+static u32 fb_latch(const struct Proc *p) {
+    return (__atomic_load_n(&p->note_caught, __ATOMIC_ACQUIRE) & CAUGHT_LATCH_MASK) >> CAUGHT_LATCH_SHIFT;
+}
+static u32 fb_claim(const struct Proc *p) {
+    return (__atomic_load_n(&p->note_caught, __ATOMIC_ACQUIRE) & CAUGHT_CLAIM_MASK) >> CAUGHT_CLAIM_SHIFT;
+}
+
+// A family bit a byte cannot hold, through every word it passes: the latch, the claim
+// half, a thread's claim, its designation, a hand-off, and the direct word's post,
+// consume, unconsume, discard and move. Each is a cast a narrower type turns into 0,
+// which compiles.
+void test_notes_family_past_the_first_byte(void) {
+    const u32 usr1 = 1u << NOTE_BIT_USR1, usr2 = 1u << NOTE_BIT_USR2;
+
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    p->state     = PROC_STATE_ALIVE;
+    p->phenotype = PHENO_LINUX;
+    struct viv_sigtab *tab = (struct viv_sigtab *)kzalloc(sizeof(struct viv_sigtab), 0);
+    TEST_ASSERT(tab != NULL, "sigtab alloc");
+    p->sigtab = tab;                    // freed by proc_free
+    const struct viv_ksigaction hand = { .handler = 0x1000, .flags = 0, .restorer = 0x2000,
+                                         .mask = 0 };
+    TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_USR1, &hand), "catch usr1");
+    TEST_ASSERT(viv_sigtab_set(tab, VIV_SIGNOTE_USR2, &hand), "catch usr2");
+
+    static struct Thread a, b;          // BSS-zeroed, reset each run
+    a.proc = b.proc = p;
+    a.note_mask = b.note_mask = 0u;
+    a.exit_close_active = b.exit_close_active = false;
+    a.in_handler = b.in_handler = false;
+    a.note_interruptible = b.note_interruptible = true;
+    a.note_claim = b.note_claim = 0u;
+    a.note_target = b.note_target = 0u;
+    a.note_direct = b.note_direct = 0u;
+
+    int  post   = notes_post(p, NOTE_NAME_USR2, 0u, NULL, true);
+    u32  latch  = fb_latch(p);
+    bool a1     = thread_caught_note_claim(&a);
+    u32  a_rec  = a.note_claim;
+    u32  held   = fb_claim(p);
+    bool b1     = thread_caught_note_claim(&b);
+
+    // A drain clears its latch bit and leaves the claim half alone.
+    struct Note got;
+    spin_lock(&p->notes->lock);
+    int  drain  = notes_dequeue_for_fd_locked(p, NULL, &got);
+    spin_unlock(&p->notes->lock);
+    u32  latch0 = fb_latch(p);
+    u32  held1  = fb_claim(p);
+    notes_release_claims_for_test(&a);
+    u32  a_rec0 = a.note_claim;
+    u32  held0  = fb_claim(p);
+
+    // A designation of the family becomes the claim when its thread unwinds.
+    int  post2  = notes_post(p, NOTE_NAME_USR2, 0u, NULL, true);
+    __atomic_or_fetch(&p->note_caught, usr2 << CAUGHT_CLAIM_SHIFT, __ATOMIC_RELEASE);
+    b.note_target = (u16)usr2;
+    bool b2     = thread_caught_note_claim(&b);
+    u32  b_rec  = b.note_claim;
+    u32  b_tgt  = b.note_target;
+    notes_release_claims_for_test(&b);
+
+    // A hand-off keeps the family it is told to, and gives up the claim bit otherwise.
+    __atomic_or_fetch(&p->note_caught, usr2 << CAUGHT_CLAIM_SHIFT, __ATOMIC_RELEASE);
+    a.note_target = (u16)usr2;
+    notes_handoff_target(&a, (u16)usr2);
+    u32  kept   = a.note_target;
+    u32  heldk  = fb_claim(p);
+    notes_handoff_target(&a, 0u);
+    u32  gone   = a.note_target;
+    u32  heldg  = fb_claim(p);
+
+    // Two families at once. Giving one up leaves the other's claim alone, a masked
+    // designation stays when its twin becomes the claim, and an exit gives up only
+    // what the thread holds: a mask cast to 16 bits would clear the whole claim half.
+    const u32 both = usr1 | usr2;
+    __atomic_or_fetch(&p->note_caught, both << CAUGHT_CLAIM_SHIFT, __ATOMIC_RELEASE);
+    a.note_target = (u16)usr1;
+    notes_handoff_target(&a, 0u);
+    u32  held2  = fb_claim(p);
+
+    int  post3  = notes_post(p, NOTE_NAME_USR1, 0u, NULL, true);
+    __atomic_or_fetch(&p->note_caught, both << CAUGHT_CLAIM_SHIFT, __ATOMIC_RELEASE);
+    b.note_mask   = usr2;
+    b.note_target = (u16)both;
+    bool b3     = thread_caught_note_claim(&b);
+    u32  b_rec3 = b.note_claim;
+    u32  b_tgt3 = b.note_target;
+    b.note_mask   = 0u;
+    b.note_target = 0u;
+    notes_release_claims_for_test(&b);
+
+    __atomic_or_fetch(&p->note_caught, both << CAUGHT_CLAIM_SHIFT, __ATOMIC_RELEASE);
+    a.note_claim  = (u16)usr1;
+    irq_state_t ts = proc_threads_lock(p);
+    notes_exit_drop_locked(&a);
+    proc_threads_unlock(p, ts);
+    u32  a_rec3 = a.note_claim;
+    u32  held3  = fb_claim(p);
+
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+
+    TEST_EXPECT_EQ(post, 0, "a caught usr2 is accepted");
+    TEST_EXPECT_EQ(latch, usr2, "its bit in the latch half");
+    TEST_ASSERT(a1, "the first sleeper claims it");
+    TEST_EXPECT_EQ(a_rec, usr2, "and records it");
+    TEST_EXPECT_EQ(held, usr2, "its bit in the claim half");
+    TEST_ASSERT(!b1, "a second sleeper is refused: the claim was seen");
+    TEST_ASSERT(drain >= 0, "the drain pops it");
+    TEST_EXPECT_EQ(latch0, 0u, "the latch bit cleared");
+    TEST_EXPECT_EQ(held1, usr2, "the claim survived the drain");
+    TEST_EXPECT_EQ(a_rec0, 0u, "the release empties the thread's record");
+    TEST_EXPECT_EQ(held0, 0u, "and the claim half");
+    TEST_EXPECT_EQ(post2, 0, "a second usr2 is accepted");
+    TEST_ASSERT(b2, "the designee unwinds");
+    TEST_EXPECT_EQ(b_rec, usr2, "its designation became its claim");
+    TEST_EXPECT_EQ(b_tgt, 0u, "and went");
+    TEST_EXPECT_EQ(kept, usr2, "a hand-off keeping the family leaves the designation");
+    TEST_EXPECT_EQ(heldk, usr2, "and the claim bit");
+    TEST_EXPECT_EQ(gone, 0u, "one that does not gives the designation up");
+    TEST_EXPECT_EQ(heldg, 0u, "and the claim bit");
+    TEST_EXPECT_EQ(held2, usr2, "a hand-off of usr1 leaves usr2's claim");
+    TEST_EXPECT_EQ(post3, 0, "a caught usr1 is accepted");
+    TEST_ASSERT(b3, "a designee of both, usr2 masked, unwinds");
+    TEST_EXPECT_EQ(b_rec3, usr1, "for usr1 alone");
+    TEST_EXPECT_EQ(b_tgt3, usr2, "and keeps the masked designation");
+    TEST_EXPECT_EQ(a_rec3, 0u, "an exit empties the thread's record");
+    TEST_EXPECT_EQ(held3, usr2, "and gives up its own family only");
+
+    struct Proc *d = dn_proc();
+    TEST_ASSERT(d != NULL, "proc_alloc succeeded");
+    d->handler_va = DN_HANDLER_VA;
+    struct Note n;
+    int direct = -1;
+    TEST_EXPECT_EQ(proc_note_thread(d, DN_TID_A, NOTE_NAME_USR2, NULL), 0, "post at a");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), usr2, "on a's word");
+    TEST_EXPECT_EQ(dn_word(&g_dn_b), 0u, "and not b's");
+    TEST_EXPECT_EQ(notes_tail_candidate_for_test(d, &g_dn_a, &n, &direct), 1, "a's tail finds it");
+    TEST_EXPECT_EQ(direct, (int)NOTE_BIT_USR2, "as this family");
+    TEST_ASSERT(dn_same_name(n.name, NOTE_NAME_USR2), "by name");
+    TEST_EXPECT_EQ(notes_tail_consume_for_test(d, &g_dn_a, direct, &n), 1, "and consumes it");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "the word is empty");
+    notes_tail_unconsume_for_test(d, &g_dn_a, direct, &n);
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), usr2, "an unconsume puts it back");
+    TEST_EXPECT_EQ(notes_discard_name(d, NOTE_NAME_USR2), 1u, "a discard takes it");
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "off the word");
+    TEST_EXPECT_EQ(proc_note_thread(d, DN_TID_A, NOTE_NAME_USR2, NULL), 0, "post again");
+    notes_mark_self_managing(d);
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "the mark empties the word");
+    TEST_EXPECT_EQ(ndflt_note_count(d, NOTE_NAME_USR2), 1u, "into the queue");
+    dn_free(d);
+}
+
+// NOTE_RING_SPARE is one per family, and a full ring must take every family a program
+// can aim at a thread: the table is walked, so a new row is counted.
+void test_notes_every_direct_family_fits_past_a_full_ring(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    p->handler_va = DN_HANDLER_VA;
+    for (u32 i = 0; i < NOTE_QUEUE_DEPTH; i++)
+        TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, i, p, false), 0, "fill to the depth");
+    u32 families = 0;
+    const char *name;
+    for (u32 i = 0; (name = notes_known_name_for_test(i)) != NULL; i++) {
+        if (notes_direct_bit(name) < 0) continue;
+        families++;
+        TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, name, NULL), 0, "the post lands");
+    }
+    TEST_ASSERT(families >= 6u, "interrupt, pipe, child_exit, term, usr1 and usr2 at least");
+    notes_mark_self_managing(p);
+    TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "the mark emptied the word");
+    TEST_EXPECT_EQ(p->notes->count, NOTE_QUEUE_DEPTH + families, "every family past the depth");
+    TEST_EXPECT_EQ(ndflt_note_count(p, NOTE_NAME_INTERRUPT), NOTE_QUEUE_DEPTH + 1u,
+                   "a move coalesces only at sender 0, and the fill's interrupts name theirs");
+    for (u32 i = 0; (name = notes_known_name_for_test(i)) != NULL; i++) {
+        if (notes_direct_bit(name) < 0 || dn_same_name(name, NOTE_NAME_INTERRUPT)) continue;
+        TEST_EXPECT_EQ(ndflt_note_count(p, name), 1u, "and each is queued once");
+    }
+    dn_free(p);
 }
 
 // aux#253: the SELF arm's twin of the above. Round-2 F4 -- a self `kill` used
@@ -3137,16 +3886,13 @@ void test_notes_class_scans_read_phenotype_sigtab(void) {
 }
 
 // -----------------------------------------------------------------------------
-// notes.phenotype_sigreturn_restores_mask -- the mask half of a phenotype
-// sigreturn (Linux restores uc_sigmask; here the kernel-side note_saved_mask
-// the Linux delivery path wrote beside the registers), and its NATIVE control:
-// a native noted leaves the mask exactly as the handler left it (the as-built
-// rule; the field is not written for it). Both legs use the SAME thread
-// contents, so an unconditional restore fails the control and a missing
-// restore fails the phenotype leg. vivarium.handler_mask covers the value the
-// delivery path stores; the probe's L237-L244 cover the wiring end to end.
+// notes.phenotype_sigreturn_restores_mask -- the mask half of a sigreturn (Linux
+// restores uc_sigmask; here the kernel-side note_saved_mask the delivery wrote beside
+// the registers), on both phenotypes: operator vote 24 ended the native rule that a
+// mask changed inside a handler stayed changed. A missing restore fails either leg.
+// vivarium.handler_mask covers the value the delivery path stores; the probe's
+// L237-L244 cover the wiring end to end.
 // -----------------------------------------------------------------------------
-void test_notes_phenotype_sigreturn_restores_mask(void);
 void test_notes_phenotype_sigreturn_restores_mask(void) {
     struct Proc *m = proc_alloc();
     if (m == NULL) {
@@ -3176,7 +3922,7 @@ void test_notes_phenotype_sigreturn_restores_mask(void) {
     bool a_left    = !th.in_handler;
     u64  a_elr     = ctx.elr;
 
-    // ---- LEG B: NATIVE, same contents -- the mask is left alone. -------
+    // ---- LEG B: NATIVE, same contents -- the restore puts PRE back. -----
     m->phenotype = PHENO_NATIVE;
     th.in_handler      = true;
     th.note_saved_mask = PRE;
@@ -3201,25 +3947,27 @@ void test_notes_phenotype_sigreturn_restores_mask(void) {
     TEST_ASSERT(a_mask == PRE, "A: PHENO_LINUX sigreturn restores the PRE-handler mask");
     TEST_EXPECT_EQ(b_rc, 0, "B: the native restore succeeds");
     TEST_ASSERT(b_left, "B: the handler is left");
-    TEST_ASSERT(b_mask == HAND, "B: a NATIVE noted leaves the mask as the handler left it (control)");
+    TEST_ASSERT(b_mask == PRE, "B: a NATIVE noted restores the PRE-handler mask too");
     TEST_EXPECT_EQ(c_rc, -1, "C: not in a handler -> refused");
     TEST_ASSERT(c_mask == HAND, "C: a refused restore touches nothing");
 }
 
-// The EL0 fault arm's latch act: a fault taken while a terminate latch is
-// pending ends the thread with that note at the fault, because the tail it
-// would otherwise wait for defers notes inside a handler or on a bad SP, and
-// the faulting instruction would re-execute forever. Driven from an rfork'd
-// child, since the helper acts on the calling thread. Returning is the defect
-// in the live case: the child then leaves with 7, not the note's 1.
+// The EL0 fault arm's act: a page-in that gave up because the death predicate
+// read true for a latch, which committed the death, ends the thread with that
+// note at the fault, because the tail it would otherwise wait for defers notes
+// inside a handler or on a bad SP, and the faulting instruction would re-execute
+// forever. Driven from an rfork'd child in the fault path's order (the read, then
+// the arm), since the helper acts on the calling thread. Returning is the defect:
+// the child then leaves with 7, not the note's 1.
 static volatile int g_fdl_pending;
 
 static void fdl_live_entry(void *arg) {
     (void)arg;
     struct Thread *t = current_thread();
     (void)notes_post(t->proc, "interrupt", 0u, NULL, true);
-    g_fdl_pending = thread_die_pending(t) ? 1 : 0;
-    notes_fault_dying_latch(t);
+    g_fdl_pending = (__atomic_load_n(&t->proc->proc_flags, __ATOMIC_ACQUIRE) &
+                     PROC_FLAG_INTR_TERMINATE_PENDING) ? 1 : 0;
+    if (thread_die_pending(t)) notes_fault_dying_latch(t);
     exits_code(7, "returned");
 }
 
@@ -3244,10 +3992,29 @@ static const char *fdl_zombie_msg(int pid) {
     }
 }
 
+// The ZOMBIE's death word: the terminate latches and the commit bit, or ~0u when
+// the child is not a ZOMBIE inside the budget. Read before the reap frees it.
+static u32 fdl_zombie_word(int pid) {
+    struct Proc *c = proc_find_by_pid(pid);
+    if (!c) return ~0u;
+    u64 deadline = timer_now_ns() + 2000000000ull;
+    for (;;) {
+        irq_state_t s = proc_table_lock_acquire();
+        bool z = c->state == PROC_STATE_ZOMBIE;
+        u32 w = __atomic_load_n(&c->proc_flags, __ATOMIC_ACQUIRE) &
+                (PROC_FLAG_TERMINATE_PENDING_MASK | PROC_FLAG_TERMINATE_COMMITTED);
+        proc_table_lock_release(s);
+        if (z) return w;
+        if (timer_now_ns() >= deadline) return ~0u;
+        sched();
+    }
+}
+
 void test_notes_fault_dying_latch_live_note_exits(void) {
     g_fdl_pending = -1;
     int pid = rfork(RFPROC, fdl_live_entry, NULL);
     const char *msg = pid > 0 ? fdl_zombie_msg(pid) : NULL;
+    u32 word = pid > 0 ? fdl_zombie_word(pid) : ~0u;
     int st = -1;
     int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
     TEST_ASSERT(pid > 0, "rfork");
@@ -3256,41 +4023,555 @@ void test_notes_fault_dying_latch_live_note_exits(void) {
     TEST_EXPECT_EQ(st, 1, "the child died of the note (1), not by returning (7)");
     TEST_ASSERT(msg != NULL && fdl_str_eq(msg, NOTE_NAME_INTERRUPT),
                 "the child's exit message is the note's name, not a snare:*");
+    TEST_EXPECT_EQ(word, PROC_FLAG_INTR_TERMINATE_PENDING | PROC_FLAG_TERMINATE_COMMITTED,
+                   "the page-in's read committed the death it died of (ARCH 8.8.2)");
 }
 
-// The stale half: a latch whose class has no default-terminating note queued
-// is cleared; one whose note is live but masked by THIS thread is kept, since a
-// peer may still die of it -- and the call returns.
-static volatile int g_fdl_returned;
-static volatile u32 g_fdl_flags_after;
+// ---------------------------------------------------------------------------
+// ARCH 8.8.2 (vote 35): a latch's unwind commits the death
+// ---------------------------------------------------------------------------
 
-static void fdl_stale_entry(void *arg) {
-    (void)arg;
+static struct Thread g_cd_a, g_cd_m;
+
+static void cd_thread(struct Thread *t, struct Proc *p, u64 mask) {
+    t->note_direct         = 0;
+    t->proc                = p;
+    t->note_mask           = mask;
+    t->exit_close_active   = false;
+    t->kthread_join_active = false;
+}
+
+static u32 cd_latches(const struct Proc *p) {
+    return __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) &
+           (PROC_FLAG_TERMINATE_PENDING_MASK | PROC_FLAG_TERMINATE_COMMITTED);
+}
+
+static void cd_free(struct Proc *p) {
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+}
+
+// Reading true for a latch commits the death. A peer that masks both pending notes
+// defers and commits nothing; the unmasked read commits, leaving armed only the
+// latch it acted on (the first in the fixed order), which names the note. A post
+// after the commit arms nothing, a handler installed after it revokes nothing, and
+// the masked peer now reads true: a committed death is not deferrable.
+void test_notes_latch_read_commits_the_death(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    cd_thread(&g_cd_a, p, 0u);
+    cd_thread(&g_cd_m, p, (1ull << NOTE_BIT_INTERRUPT) | (1ull << NOTE_BIT_TERM));
+
+    int  post_i  = notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+    int  post_t  = notes_post(p, NOTE_NAME_TERM, 0u, NULL, false);
+    bool m_first = thread_die_pending(&g_cd_m);
+    u32  before  = cd_latches(p);
+    bool a_read  = thread_die_pending(&g_cd_a);
+    u32  after   = cd_latches(p);
+    const char *named = notes_death_committed(p);
+    int  post_u  = notes_post(p, NOTE_NAME_USR1, 0u, NULL, false);
+    u32  posted  = cd_latches(p);
+    notes_set_handler(p, 0x1000ull);
+    u32  handled = cd_latches(p);
+    bool m_now   = thread_die_pending(&g_cd_m);
+    cd_free(p);
+
+    TEST_EXPECT_EQ(post_i, 0, "interrupt posted");
+    TEST_EXPECT_EQ(post_t, 0, "term posted");
+    TEST_ASSERT(!m_first, "a peer masking both defers");
+    TEST_EXPECT_EQ(before, PROC_FLAG_INTR_TERMINATE_PENDING | PROC_FLAG_TERM_TERMINATE_PENDING,
+                   "and commits nothing: both latches armed, no commit");
+    TEST_ASSERT(a_read, "the unmasked read is true");
+    TEST_EXPECT_EQ(after, PROC_FLAG_INTR_TERMINATE_PENDING | PROC_FLAG_TERMINATE_COMMITTED,
+                   "and commits, leaving armed the one latch it acted on");
+    TEST_ASSERT(dp_named(named, NOTE_NAME_INTERRUPT), "which names the interrupt");
+    TEST_EXPECT_EQ(post_u, 0, "a post after the commit is queued");
+    TEST_EXPECT_EQ(posted, after, "but arms no latch");
+    TEST_EXPECT_EQ(handled, after, "a handler installed after the commit revokes nothing");
+    TEST_ASSERT(m_now, "and the masked peer now reads true");
+}
+
+// The clear wins when it comes first: a handler installed before any read clears
+// the latch at its re-read, the read is false, and nothing is committed. One
+// variable away from latch_read_commits_the_death: the order.
+void test_notes_latch_clear_first_lets_it_live(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    cd_thread(&g_cd_a, p, 0u);
+
+    int  post    = notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+    u32  armed   = cd_latches(p);
+    notes_set_handler(p, 0x1000ull);
+    u32  cleared = cd_latches(p);
+    bool read    = thread_die_pending(&g_cd_a);
+    const char *named = notes_death_committed(p);
+    cd_free(p);
+
+    TEST_EXPECT_EQ(post, 0, "interrupt posted");
+    TEST_EXPECT_EQ(armed, PROC_FLAG_INTR_TERMINATE_PENDING, "the post armed its latch");
+    TEST_EXPECT_EQ(cleared, 0u, "the handler's re-read cleared it");
+    TEST_ASSERT(!read, "so the read is false");
+    TEST_ASSERT(named == NULL, "and nothing is committed");
+}
+
+// The commit takes the latch its reader has unmasked, not the first one armed, and
+// a later reader with nothing masked finds that death, not its own first latch.
+void test_notes_commit_takes_the_readers_latch(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    cd_thread(&g_cd_m, p, 1ull << NOTE_BIT_INTERRUPT);
+    cd_thread(&g_cd_a, p, 0u);
+
+    int  post_i = notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+    int  post_t = notes_post(p, NOTE_NAME_TERM, 0u, NULL, false);
+    bool m_read = thread_die_pending(&g_cd_m);
+    u32  after  = cd_latches(p);
+    bool a_read = thread_die_pending(&g_cd_a);
+    u32  later  = cd_latches(p);
+    const char *named = notes_death_committed(p);
+    cd_free(p);
+
+    TEST_EXPECT_EQ(post_i, 0, "interrupt posted");
+    TEST_EXPECT_EQ(post_t, 0, "term posted");
+    TEST_ASSERT(m_read, "a reader masking interrupt reads term's latch");
+    TEST_EXPECT_EQ(after, PROC_FLAG_TERM_TERMINATE_PENDING | PROC_FLAG_TERMINATE_COMMITTED,
+                   "and commits term's, clearing interrupt's");
+    TEST_ASSERT(a_read, "an unmasked reader after it reads true");
+    TEST_EXPECT_EQ(later, after, "and changes nothing");
+    TEST_ASSERT(dp_named(named, NOTE_NAME_TERM), "the death is term's");
+}
+
+// Every terminate-default note with a latch round-trips: its latch is one bit, no
+// other note shares it, the latch names it back, and every latch is some note's.
+// Walked from the note table, so a row added with a latch and no name, or two
+// notes on one latch, fails here.
+void test_notes_latch_names_its_note(void) {
+    u32  seen = 0, rows = 0;
+    bool single = true, unique = true, round = true;
+    for (u32 i = 0;; i++) {
+        const char *name = notes_known_name_for_test(i);
+        if (!name) break;
+        u32 latch = notes_name_terminate_latch_for_test(name);
+        if (!latch) continue;
+        rows++;
+        if (latch & (latch - 1u)) single = false;
+        if (seen & latch) unique = false;
+        seen |= latch;
+        if (!dp_named(notes_latch_note_name_for_test(latch), name)) round = false;
+    }
+    TEST_ASSERT(rows >= 7u, "the walk found the latched notes");
+    TEST_ASSERT(single, "each latch is one bit");
+    TEST_ASSERT(unique, "no two notes share a latch");
+    TEST_ASSERT(round, "each latch names its note back");
+    TEST_EXPECT_EQ(seen, PROC_FLAG_TERMINATE_PENDING_MASK, "and every latch is some note's");
+    TEST_ASSERT(notes_latch_note_name_for_test(0u) == NULL, "no latch names nothing");
+}
+
+// The child as a Linux phenotype with every row at its default, so the tail takes
+// the phenotype's paths: its SIG_DFL terminate arm, and notes_deliver_linux_locked
+// once a row catches. proc_free frees the sigtab.
+static bool cd_linux(struct Proc *p) {
+    if (!p->sigtab) p->sigtab = (struct viv_sigtab *)kzalloc(sizeof(struct viv_sigtab), 0);
+    if (!p->sigtab) return false;
+    p->phenotype = PHENO_LINUX;
+    return true;
+}
+
+static const struct viv_ksigaction g_cd_hand = {
+    .handler = 0x1000, .flags = 0, .restorer = 0x2000, .mask = 0 };
+
+// A handler for `interrupt`, the way each phenotype installs one: the native
+// SYS_NOTIFY body, or rt_sigaction's row and its settle.
+static void cd_catch(struct Proc *p, bool linux_pheno) {
+    if (!linux_pheno) {
+        notes_set_handler(p, 0x1000ull);
+        return;
+    }
+    (void)viv_sigtab_set(p->sigtab, VIV_SIGNOTE_INTERRUPT, &g_cd_hand);
+    viv_sigaction_settled_for_test(p, VIV_SIGNOTE_INTERRUPT, &g_cd_hand);
+}
+
+// The poll false-0 class (OPEN-BUGS 2026-11-04): an untimed sleep unwinds for the
+// interrupt's latch and answers 0 on the footing that the thread dies, then a
+// handler arrives. The unwind committed the death, so the thread dies of the
+// interrupt at its die check instead of living with the 0 -- native and phenotype.
+// The control, one variable away from the phenotype leg, installs the handler
+// first: the sleep answers EINTR and the thread lives. It runs as the phenotype
+// because a caught note interrupts a wait only where a table governs the Proc
+// (ARCH 8.8.3), and with a deadline, so a caught note that failed to interrupt
+// reads 0 here rather than holding the suite.
+#define PZ_HANDLER_FIRST 1u
+#define PZ_LINUX         2u
+
+static volatile s64 g_pz_rc;
+static volatile int g_pz_lived;
+
+static void pz_entry(void *arg) {
+    u32 mode = (u32)(u64)arg;
+    bool handler_first = (mode & PZ_HANDLER_FIRST) != 0;
+    bool linux_pheno   = (mode & PZ_LINUX) != 0;
     struct Thread *t = current_thread();
     struct Proc *p = t->proc;
-    t->note_mask |= (1u << NOTE_BIT_INTERRUPT);
-    (void)notes_post(p, "interrupt", 0u, NULL, true);
-    __atomic_or_fetch(&p->proc_flags, PROC_FLAG_PIPE_TERMINATE_PENDING, __ATOMIC_RELEASE);
-    notes_fault_dying_latch(t);
-    g_fdl_returned = 1;
-    g_fdl_flags_after = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE);
+    if (linux_pheno && !cd_linux(p)) exits_code(9, "setup");
+    t->note_interruptible = true;              // as the syscall's own, on signal(7)'s list
+    (void)notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+    if (handler_first) cd_catch(p, linux_pheno);
+    g_pz_rc = sys_poll_sleep_for(handler_first ? 3000 : -1);
+    t->note_interruptible = false;
+    if (!handler_first) cd_catch(p, linux_pheno);
+    el0_return_die_check();
+    g_pz_lived = 1;
+    exits_code(7, "lived");
+}
+
+static int pz_run(u32 mode, s64 *rc, int *lived) {
+    g_pz_rc    = 0x7fff;
+    g_pz_lived = 0;
+    int pid = rfork(RFPROC, pz_entry, (void *)(u64)mode);
+    int st  = -1;
+    int got = pid > 0 ? wait_pid_for(pid, WAIT_PACKED, &st) : -1;
+    *rc    = g_pz_rc;
+    *lived = g_pz_lived;
+    return (pid > 0 && got == pid) ? st : -1;
+}
+
+void test_notes_poll_zero_is_a_death(void) {
+    s64 rc = 0, lrc = 0, crc = 0;
+    int lived = 0, llived = 0, clived = 0;
+    int st  = pz_run(0u, &rc, &lived);
+    int lst = pz_run(PZ_LINUX, &lrc, &llived);
+    int cst = pz_run(PZ_LINUX | PZ_HANDLER_FIRST, &crc, &clived);
+    TEST_EXPECT_EQ(rc, 0ll, "native: the untimed sleep answered 0 for the latch");
+    TEST_EXPECT_EQ(lived, 0, "native: a handler installed after the unwind did not let the thread live");
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT), "native: it died of the interrupt (SIGINT)");
+    TEST_EXPECT_EQ(lrc, 0ll, "phenotype: the untimed sleep answered 0 for the latch");
+    TEST_EXPECT_EQ(llived, 0, "phenotype: rt_sigaction after the unwind did not let the thread live");
+    TEST_EXPECT_EQ(lst, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT), "phenotype: it died of SIGINT");
+    TEST_EXPECT_EQ(crc, -(s64)T_E_INTR, "control: handler first, and the sleep answers EINTR");
+    TEST_EXPECT_EQ(clived, 1, "control: the thread lives");
+    TEST_EXPECT_EQ(cst, (int)WAIT_STATUS_EXITED(7), "control: and leaves by its own exit");
+}
+
+// The tail hands no note to a handler once the death is committed: a thread that
+// passed its die check before the commit, and reaches delivery after a handler
+// arrived, dies of the note instead of running the handler. The tail runs with an
+// sp a native frame refuses (new_sp 0), so in the control, with nothing committed,
+// the note stays queued and the thread lives.
+static volatile int g_th_lived;
+
+#define TH_COMMIT 1u
+#define TH_LINUX  2u
+
+static void th_entry(void *arg) {
+    u32 mode = (u32)(u64)arg;
+    struct Thread *t = current_thread();
+    struct Proc *p = t->proc;
+    if ((mode & TH_LINUX) && !cd_linux(p)) exits_code(9, "setup");
+    (void)notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+    if (mode & TH_COMMIT) (void)thread_die_pending(t);
+    cd_catch(p, (mode & TH_LINUX) != 0);
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    ctx.sp = NOTE_NAME_MAX;
+    irq_state_t s = spin_lock_irqsave(NULL);   // the tail runs masked (#713)
+    notes_deliver_at_el0_return(&ctx);
+    spin_unlock_irqrestore(NULL, s);
+    g_th_lived = 1;
+    exits_code(7, "lived");
+}
+
+static int th_run(u32 mode, int *lived) {
+    g_th_lived = 0;
+    int pid = rfork(RFPROC, th_entry, (void *)(u64)mode);
+    int st  = -1;
+    int got = pid > 0 ? wait_pid_for(pid, WAIT_PACKED, &st) : -1;
+    *lived = g_th_lived;
+    return (pid > 0 && got == pid) ? st : -1;
+}
+
+// A tail that dies of a note's default, with no handler to hand it to, commits
+// that death before it lets q->lock go: the note stays queued while the Proc
+// dies, and a peer's tail that met it after a handler arrived would hand it on.
+// Read from the ZOMBIE's word; tail_hands_no_committed_note shows what the
+// commit then refuses.
+#define TU_LINUX      1u
+#define TU_IN_HANDLER 2u
+
+static void tu_entry(void *arg) {
+    u32 mode = (u32)(u64)arg;
+    struct Thread *t = current_thread();
+    if ((mode & TU_LINUX) && !cd_linux(t->proc)) exits_code(9, "setup");
+    (void)notes_post(t->proc, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+    if (mode & TU_IN_HANDLER) {                        // a syscall made from a handler
+        t->in_handler = true;
+        // The handler runs below the frame its delivery pushed, so the phenotype's
+        // escape check (thread_note_handler_escaped) keeps it in the handler.
+        t->note_saved_sp_el0 = (u64)NOTE_NAME_MAX + 0x1000u;
+    }
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    ctx.sp = NOTE_NAME_MAX;
+    irq_state_t s = spin_lock_irqsave(NULL);   // the tail runs masked (#713)
+    notes_deliver_at_el0_return(&ctx);
+    spin_unlock_irqrestore(NULL, s);
+    exits_code(7, "lived");
+}
+
+static int tu_run(u32 mode, u32 *word) {
+    int pid = rfork(RFPROC, tu_entry, (void *)(u64)mode);
+    *word   = pid > 0 ? fdl_zombie_word(pid) : ~0u;
+    int st  = -1;
+    int got = pid > 0 ? wait_pid_for(pid, WAIT_PACKED, &st) : -1;
+    return (pid > 0 && got == pid) ? st : -1;
+}
+
+void test_notes_tail_death_commits_its_note(void) {
+    u32 word = 0, lword = 0;
+    int st  = tu_run(0u, &word);
+    int lst = tu_run(TU_LINUX, &lword);
+    u32 const want = PROC_FLAG_INTR_TERMINATE_PENDING | PROC_FLAG_TERMINATE_COMMITTED;
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT), "native: the tail ended it by the interrupt");
+    TEST_EXPECT_EQ(word, want, "native: the uncaught arm committed that death first");
+    TEST_EXPECT_EQ(lst, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT), "phenotype: SIG_DFL ended it by SIGINT");
+    TEST_EXPECT_EQ(lword, want, "phenotype: the SIG_DFL arm committed that death first");
+}
+
+// The tail holds every note while a handler runs, but a fatal default does not
+// wait for it (a syscall made from inside the handler ends the Proc), and that
+// death commits before the lock goes, as the uncaught arm's does.
+void test_notes_handler_tail_death_commits_its_note(void) {
+    u32 word = 0, lword = 0;
+    int st  = tu_run(TU_IN_HANDLER, &word);
+    int lst = tu_run(TU_IN_HANDLER | TU_LINUX, &lword);
+    u32 const want = PROC_FLAG_INTR_TERMINATE_PENDING | PROC_FLAG_TERMINATE_COMMITTED;
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT), "native: the in-handler tail ended it by the interrupt");
+    TEST_EXPECT_EQ(word, want, "native: and committed that death first");
+    TEST_EXPECT_EQ(lst, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT), "phenotype: the in-handler tail ended it by SIGINT");
+    TEST_EXPECT_EQ(lword, want, "phenotype: and committed that death first");
+}
+
+void test_notes_tail_hands_no_committed_note(void) {
+    int lived = 0, clived = 0, llived = 0, lclived = 0;
+    int st   = th_run(TH_COMMIT, &lived);
+    int cst  = th_run(0u, &clived);
+    int lst  = th_run(TH_COMMIT | TH_LINUX, &llived);
+    int lcst = th_run(TH_LINUX, &lclived);
+    TEST_EXPECT_EQ(lived, 0, "native, committed: the tail did not return");
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT),
+                   "native: it died of the interrupt, which the handler never ran for");
+    TEST_EXPECT_EQ(clived, 1, "native control: nothing committed, the tail returned");
+    TEST_EXPECT_EQ(cst, (int)WAIT_STATUS_EXITED(7), "native control: and the thread left by its own exit");
+    TEST_EXPECT_EQ(llived, 0, "phenotype, committed: the tail did not return");
+    TEST_EXPECT_EQ(lst, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT),
+                   "phenotype: it died of SIGINT, which the handler never ran for");
+    TEST_EXPECT_EQ(lclived, 1, "phenotype control: nothing committed, the tail returned");
+    TEST_EXPECT_EQ(lcst, (int)WAIT_STATUS_EXITED(7), "phenotype control: and the thread left by its own exit");
+}
+
+// What a committed death refuses, as group death does: a stop parks no thread of
+// the Proc, an exec cannot claim it, and it spawns no child. The control, one
+// variable away, is the same child with nothing committed: all three proceed.
+static volatile int g_cr_stop, g_cr_claim, g_cr_fork;
+
+static void cr_grandchild(void *arg) {
+    (void)arg;
+    exits_code(0, "grandchild");
+}
+
+static void cr_entry(void *arg) {
+    struct Thread *t = current_thread();
+    struct Proc *p = t->proc;
+    if (arg) {
+        (void)notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+        (void)thread_die_pending(t);
+    }
+    __atomic_store_n(&p->job_stop_req, 1u, __ATOMIC_RELEASE);
+    g_cr_stop = proc_stop_requested(p) ? 1 : 0;
+    __atomic_store_n(&p->job_stop_req, 0u, __ATOMIC_RELEASE);
+    g_cr_claim = proc_exec_claim(p);
+    if (g_cr_claim == 0) {
+        irq_state_t s = proc_threads_lock(p);
+        __atomic_store_n(&p->exec_task, (struct Thread *)NULL, __ATOMIC_RELEASE);
+        proc_threads_unlock(p, s);
+    }
+    g_cr_fork = rfork(RFPROC, cr_grandchild, NULL);
+    if (g_cr_fork > 0) {
+        int st = -1;
+        (void)wait_pid_for(g_cr_fork, 0, &st);
+    }
     exits_code(0, "ok");
 }
 
-void test_notes_fault_dying_latch_clears_only_stale(void) {
-    g_fdl_returned = 0;
-    g_fdl_flags_after = 0;
-    int pid = rfork(RFPROC, fdl_stale_entry, NULL);
-    int st = -1;
+static bool cr_run(bool commit, int *stop, int *claim, int *fork) {
+    g_cr_stop = g_cr_claim = g_cr_fork = -99;
+    int pid = rfork(RFPROC, cr_entry, commit ? (void *)1 : NULL);
+    int st  = -1;
     int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
-    TEST_ASSERT(pid > 0, "rfork");
-    TEST_EXPECT_EQ(got, pid, "reaped the child");
-    TEST_EXPECT_EQ(g_fdl_returned, 1, "no unmasked live note: the call returned");
-    TEST_EXPECT_EQ(st, 0, "the child left by its own exit");
-    TEST_ASSERT((g_fdl_flags_after & PROC_FLAG_PIPE_TERMINATE_PENDING) == 0,
-                "the stale pipe latch (no pipe note queued) was cleared");
-    TEST_ASSERT((g_fdl_flags_after & PROC_FLAG_INTR_TERMINATE_PENDING) != 0,
-                "the live interrupt latch this thread masks was kept");
+    *stop  = g_cr_stop;
+    *claim = g_cr_claim;
+    *fork  = g_cr_fork;
+    return pid > 0 && got == pid;
+}
+
+// A thread parked for a stop that wakes under a committed death ends the Proc by
+// its note instead of going on to the eret: a commit reads as no stop at all
+// (proc_stop_requested), so without the park's own check a resume, or the read
+// itself, would let it run EL0 code. Driven at the tail's stop leg with a job
+// stop owned and the death committed after the die check. The control, one
+// variable away, owns no stop: the leg's fast path returns, so the death above
+// is the park's.
+static volatile int g_sp_lived;
+
+static void sp_entry(void *arg) {
+    struct Thread *t = current_thread();
+    struct Proc *p = t->proc;
+    (void)notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+    (void)thread_die_pending(t);
+    if (arg) __atomic_store_n(&p->job_stop_req, 1u, __ATOMIC_RELEASE);
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    irq_state_t s = spin_lock_irqsave(NULL);   // the tail runs masked (#713)
+    el0_return_stop_check(&ctx);
+    spin_unlock_irqrestore(NULL, s);
+    __atomic_store_n(&p->job_stop_req, 0u, __ATOMIC_RELEASE);
+    g_sp_lived = 1;
+    exits_code(7, "lived");
+}
+
+// A park the death fails to end would hold the suite: past a deadline, resume the
+// job as a cont does (the owner's clear, then the debug_rendez wake), so a missing
+// death reads as a return, lived 1, not a hang.
+static void sp_unpark_after(int pid, u64 budget_ns) {
+    struct Proc *c = proc_find_by_pid(pid);
+    if (!c) return;
+    u64 deadline = timer_now_ns() + budget_ns;
+    for (;;) {
+        irq_state_t s = proc_table_lock_acquire();
+        bool z = c->state == PROC_STATE_ZOMBIE;
+        proc_table_lock_release(s);
+        if (z) return;
+        if (timer_now_ns() >= deadline) break;
+        sched();
+    }
+    __atomic_store_n(&c->job_stop_req, 0u, __ATOMIC_RELEASE);
+    irq_state_t ts = proc_threads_lock(c);
+    for (struct Thread *x = c->threads; x; x = x->next_in_proc) {
+        irq_state_t ws = spin_lock_irqsave(&x->wait_lock);
+        if (x->rendez_blocked_on == &x->debug_rendez) wakeup(&x->debug_rendez);
+        spin_unlock_irqrestore(&x->wait_lock, ws);
+    }
+    proc_threads_unlock(c, ts);
+}
+
+static int sp_run(bool stop, int *lived) {
+    g_sp_lived = 0;
+    int pid = rfork(RFPROC, sp_entry, stop ? (void *)1 : NULL);
+    if (pid > 0) sp_unpark_after(pid, 2000000000ull);
+    int st  = -1;
+    int got = pid > 0 ? wait_pid_for(pid, WAIT_PACKED, &st) : -1;
+    *lived = g_sp_lived;
+    return (pid > 0 && got == pid) ? st : -1;
+}
+
+void test_notes_stop_park_meets_a_commit(void) {
+    int lived = 0, clived = 0;
+    int st  = sp_run(true, &lived);
+    int cst = sp_run(false, &clived);
+    TEST_EXPECT_EQ(lived, 0, "a stop owned under a committed death: the park did not return");
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT), "it ended the Proc by the interrupt");
+    TEST_EXPECT_EQ(clived, 1, "control: no stop owned, the leg returned");
+    TEST_EXPECT_EQ(cst, (int)WAIT_STATUS_EXITED(7), "control: and the thread left by its own exit");
+}
+
+void test_notes_committed_death_refuses(void) {
+    int stop, claim, fork, cstop, cclaim, cfork;
+    bool ran  = cr_run(true, &stop, &claim, &fork);
+    bool cran = cr_run(false, &cstop, &cclaim, &cfork);
+    TEST_ASSERT(ran && cran, "both children ran and were reaped");
+    TEST_EXPECT_EQ(cstop, 1, "control: a job stop is asked of a live Proc");
+    TEST_EXPECT_EQ(cclaim, 0, "control: an exec claims it");
+    TEST_ASSERT(cfork > 0, "control: and it spawns a child");
+    TEST_EXPECT_EQ(stop, 0, "committed: no stop is asked of it");
+    TEST_EXPECT_EQ(claim, -1, "committed: no exec claims it");
+    TEST_EXPECT_EQ(fork, -1, "committed: and it spawns no child");
+}
+
+// A fault taken under a committed death ends the Proc by its note even once a
+// handler for that note is installed: the arm's pick finds the note caught, and
+// the faulting instruction would re-execute into the same fault. The control,
+// one variable away, commits nothing: the handler's re-read clears the latch, and
+// the arm returns.
+static volatile int g_fc_returned;
+
+static void fc_entry(void *arg) {
+    struct Thread *t = current_thread();
+    struct Proc *p = t->proc;
+    (void)notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+    if (arg) (void)thread_die_pending(t);
+    notes_set_handler(p, 0x1000ull);
+    notes_fault_dying_latch(t);
+    g_fc_returned = 1;
+    exits_code(7, "returned");
+}
+
+static int fc_run(bool commit, int *returned) {
+    g_fc_returned = 0;
+    int pid = rfork(RFPROC, fc_entry, commit ? (void *)1 : NULL);
+    int st  = -1;
+    int got = pid > 0 ? wait_pid_for(pid, WAIT_PACKED, &st) : -1;
+    *returned = g_fc_returned;
+    return (pid > 0 && got == pid) ? st : -1;
+}
+
+void test_notes_fault_arm_meets_a_commit(void) {
+    int returned = 0, creturned = 0;
+    int st  = fc_run(true, &returned);
+    int cst = fc_run(false, &creturned);
+    TEST_EXPECT_EQ(returned, 0, "committed: the fault arm did not return");
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT), "it ended the Proc by the interrupt");
+    TEST_EXPECT_EQ(creturned, 1, "control: nothing committed, the arm returned");
+    TEST_EXPECT_EQ(cst, (int)WAIT_STATUS_EXITED(7), "control: and the thread left by its own exit");
+}
+
+// A tail dying of one note's default under a death committed by another dies of
+// the committed one, the note every other thread's die check reads. Interrupt is
+// queued ahead of term and the death committed by term's latch (a read with
+// interrupt masked), so the uncaught arm's pick, interrupt, is not the committed
+// note. The control, one variable away, commits nothing: the tail dies of
+// interrupt, the first queued.
+static void td_entry(void *arg) {
+    struct Thread *t = current_thread();
+    struct Proc *p = t->proc;
+    (void)notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+    (void)notes_post(p, NOTE_NAME_TERM, 0u, NULL, false);
+    if (arg) {
+        t->note_mask |= 1ull << NOTE_BIT_INTERRUPT;
+        (void)thread_die_pending(t);
+        t->note_mask &= ~(1ull << NOTE_BIT_INTERRUPT);
+    }
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    ctx.sp = NOTE_NAME_MAX;
+    irq_state_t s = spin_lock_irqsave(NULL);   // the tail runs masked (#713)
+    notes_deliver_at_el0_return(&ctx);
+    spin_unlock_irqrestore(NULL, s);
+    exits_code(7, "lived");
+}
+
+static int td_run(bool commit) {
+    int pid = rfork(RFPROC, td_entry, commit ? (void *)1 : NULL);
+    int st  = -1;
+    int got = pid > 0 ? wait_pid_for(pid, WAIT_PACKED, &st) : -1;
+    return (pid > 0 && got == pid) ? st : -1;
+}
+
+void test_notes_tail_dies_of_the_committed_note(void) {
+    int st  = td_run(true);
+    int cst = td_run(false);
+    TEST_EXPECT_EQ(st, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_TERM),
+                   "committed by term: the tail picking interrupt died of term");
+    TEST_EXPECT_EQ(cst, (int)WAIT_STATUS_SIGNALED(NOTE_SIG_INT),
+                   "control: nothing committed, it died of interrupt, the first queued");
 }
 
 // gcpark-b: the signal each death by note records, row by row (the same reason
@@ -3477,10 +4758,10 @@ void test_notes_postnote_errnos(void) {
     TEST_EXPECT_EQ(r_snare, -(s64)T_E_INVAL, "a snare to another Proc is EINVAL: a fault is its own");
     TEST_EXPECT_EQ(p_self, (s64)0, "probe of oneself is 0");
     TEST_EXPECT_EQ(p_zero, (s64)0, "probe of pid 0, the self sentinel, is 0");
-    TEST_EXPECT_EQ(p_w0, -(s64)T_E_ACCES,
-                   "probe of 2^32 is kproc through the gate, as a post of it is: EACCES");
+    TEST_EXPECT_EQ(p_w0, -(s64)T_E_INVAL,
+                   "probe of 2^32 is no pid, as a post of it is: EINVAL");
     TEST_EXPECT_EQ(p_child, (s64)0, "probe of a child is 0");
-    TEST_EXPECT_EQ(p_wide, (s64)0, "probe of 2^32 + child pid reads the child, as a post does");
+    TEST_EXPECT_EQ(p_wide, -(s64)T_E_INVAL, "probe of 2^32 + child pid is no pid, as a post of it is");
     TEST_EXPECT_EQ(p_other, -(s64)T_E_ACCES, "probe of a non-child is EACCES: the post's gate");
     TEST_EXPECT_EQ(p_nopid, -(s64)T_E_SRCH, "probe of no such pid is ESRCH");
     TEST_EXPECT_EQ(p_up, -(s64)T_E_ACCES, "a child's probe of its parent is EACCES");
@@ -3537,4 +4818,550 @@ void test_notes_self_death_snare(void) {
     TEST_ASSERT(notes_self_death_snare("snare:segvx") == NULL, "nor is a longer name");
     TEST_ASSERT(notes_self_death_snare(NOTE_NAME_TERM) == NULL, "an ordinary note is not a death");
     TEST_ASSERT(notes_self_death_snare(NULL) == NULL, "NULL is refused");
+}
+
+// ---------------------------------------------------------------------------
+// The note table (ARCH 8.8.3)
+// ---------------------------------------------------------------------------
+
+static const u64 NT_HANDLER = 0x1000u;   // never entered: nothing here returns to EL0
+
+static struct Proc *nt_proc(u64 handler) {
+    struct Proc *p = proc_alloc();
+    if (!p) return NULL;
+    p->state = PROC_STATE_ALIVE;
+    if (handler) notes_set_handler(p, handler);
+    return p;
+}
+
+static void nt_free(struct Proc *p) {
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+}
+
+static void nt_drain(struct Proc *p) {
+    struct Note got;
+    spin_lock(&p->notes->lock);
+    while (notes_dequeue_for_fd_locked(p, NULL, &got)) { }
+    spin_unlock(&p->notes->lock);
+}
+
+static u32 nt_queued(struct Proc *p) {
+    spin_lock(&p->notes->lock);
+    u32 n = p->notes->count;
+    spin_unlock(&p->notes->lock);
+    return n;
+}
+
+static bool nt_latch(const struct Proc *p, u32 flag) {
+    return (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & flag) != 0;
+}
+
+// Every refusal is one argument away from a call this test goes on to accept, so
+// none is answered by a gate in front of the one it names.
+void test_notes_table_refusals(void) {
+    struct Proc *p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+
+    s64 r_kill   = sys_note_dispose_for_proc(p, NOTE_NAME_KILL, NOTE_DISP_IGNORE, 0);
+    s64 r_name   = sys_note_dispose_for_proc(p, "nosuch", NOTE_DISP_IGNORE, 0);
+    s64 r_sak    = sys_note_dispose_for_proc(p, NOTE_NAME_SAK, NOTE_DISP_IGNORE, 0);
+    s64 r_disp   = sys_note_dispose_for_proc(p, NOTE_NAME_USR1, 3u, 0);
+    s64 r_flags  = sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT, 8u);
+    s64 r_ignfl  = sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_IGNORE,
+                                             NOTE_DISP_RESTART);
+    s64 r_dflfl  = sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_DEFAULT,
+                                             NOTE_DISP_RESTART);
+    notes_set_handler(p, 0u);
+    s64 r_nohand = sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT, 0);
+
+    TEST_EXPECT_EQ(r_kill, -(s64)T_E_INVAL, "kill has no disposition");
+    TEST_EXPECT_EQ(r_name, -(s64)T_E_INVAL, "a name no table knows");
+    TEST_EXPECT_EQ(r_sak, -(s64)T_E_INVAL, "the trusted path has no row");
+    TEST_EXPECT_EQ(r_disp, -(s64)T_E_INVAL, "a disposition past caught");
+    TEST_EXPECT_EQ(r_flags, -(s64)T_E_INVAL, "an unknown flag");
+    TEST_EXPECT_EQ(r_ignfl, -(s64)T_E_INVAL, "restart on an ignored row");
+    TEST_EXPECT_EQ(r_dflfl, -(s64)T_E_INVAL, "restart on a default row");
+    TEST_EXPECT_EQ(r_nohand, -(s64)T_E_INVAL, "a caught row with nothing to enter");
+    TEST_ASSERT(!notes_table_governs(p), "a refusal does not make the table govern");
+    TEST_ASSERT(p->sigtab == NULL, "a refusal allocates no table");
+
+    notes_set_handler(p, NT_HANDLER);
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT,
+                                             NOTE_DISP_RESTART), 0,
+                   "caught, restarting, with a handler");
+    TEST_ASSERT(notes_table_governs(p), "a written row governs");
+    TEST_ASSERT(p->sigtab != NULL, "the row has its table");
+    struct viv_ksigaction row;
+    TEST_ASSERT(viv_sigtab_note_handler(p->sigtab, VIV_SIGNOTE_USR1, &row), "the row is live");
+    TEST_EXPECT_EQ(row.handler, VIV_NATIVE_CAUGHT, "as the token, never an address");
+    TEST_EXPECT_EQ(row.flags, (u64)VIV_SA_RESTART, "and asks for the restart");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_TERM, NOTE_DISP_IGNORE, 0), 0,
+                   "the argument the flag refusals differ by");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_TERM, NOTE_DISP_DEFAULT, 0), 0,
+                   "and default takes no flag either");
+    nt_free(p);
+
+    p = nt_proc(0u);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_DEFAULT, 0), 0,
+                   "default on a Proc with no table");
+    TEST_ASSERT(p->sigtab == NULL, "needs none: a missing table reads as default");
+    TEST_ASSERT(notes_table_governs(p), "but it has spoken");
+    nt_free(p);
+
+    p = nt_proc(0u);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_IGNORE, 0), 0,
+                   "ignoring needs no handler");
+    proc_mark_self_managing_notes(p);
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR2, NOTE_DISP_CAUGHT, 0), 0,
+                   "nor does a caught row whose reader is an fd");
+    nt_free(p);
+}
+
+// One family from the low word and one from the high, since the two are held apart
+// by a bit index past 7 (ARCH 8.8.3; the usr1 chunk).
+static void nt_rows_govern_one(const char *name, enum viv_signote sn, u32 latch) {
+    struct Proc *p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+
+    TEST_EXPECT_EQ(notes_post(p, name, 0u, NULL, true), 0, "no table: post");
+    TEST_ASSERT(proc_caught_note_pending(p), "no table: the handler is a catch-all");
+    TEST_ASSERT(!nt_latch(p, latch), "no table: no terminate latch");
+    TEST_ASSERT(!notes_direct_is_fatal(p, name), "no table: a direct note is not fatal");
+    nt_drain(p);
+
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_TERM, NOTE_DISP_CAUGHT, 0), 0,
+                   "another note's row makes the table govern");
+    TEST_ASSERT(notes_table_governs(p), "governs");
+
+    TEST_EXPECT_EQ(notes_post(p, name, 0u, NULL, true), 0, "default row: post");
+    TEST_ASSERT(nt_latch(p, latch), "default row: the handler is not this note's");
+    TEST_ASSERT(!proc_caught_note_pending(p), "default row: nothing caught");
+    TEST_ASSERT(notes_direct_is_fatal(p, name), "default row: a direct note is fatal");
+    TEST_ASSERT(!notes_direct_ignored(p, name), "default row: and not ignored");
+    nt_drain(p);
+    TEST_ASSERT(!nt_latch(p, latch), "default row: drained");
+
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, name, NOTE_DISP_CAUGHT, 0), 0, "caught row");
+    TEST_EXPECT_EQ(notes_post(p, name, 0u, NULL, true), 0, "caught row: post");
+    TEST_ASSERT(proc_caught_note_pending(p), "caught row: caught");
+    TEST_ASSERT(!nt_latch(p, latch), "caught row: no terminate latch");
+    TEST_ASSERT(!notes_direct_is_fatal(p, name), "caught row: a direct note is not fatal");
+    TEST_ASSERT(!notes_direct_ignored(p, name), "caught row: nor ignored");
+    nt_drain(p);
+    TEST_ASSERT(!proc_caught_note_pending(p), "caught row: drained");
+
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, name, NOTE_DISP_IGNORE, 0), 0, "ignored row");
+    TEST_ASSERT(viv_sigtab_note_ignored(p->sigtab, sn), "the ignored row is this note's");
+    TEST_EXPECT_EQ(notes_post(p, name, 0u, NULL, true), 0, "ignored row: the post succeeds");
+    TEST_EXPECT_EQ(nt_queued(p), 0u, "ignored row: and drops the note");
+    TEST_ASSERT(notes_direct_ignored(p, name), "ignored row: a direct note is ignored");
+    TEST_ASSERT(!notes_direct_is_fatal(p, name), "ignored row: and not fatal");
+    TEST_ASSERT(!nt_latch(p, latch), "ignored row: no terminate latch");
+    TEST_ASSERT(!proc_caught_note_pending(p), "ignored row: nothing caught");
+    nt_free(p);
+}
+
+void test_notes_table_rows_govern(void) {
+    nt_rows_govern_one(NOTE_NAME_INTERRUPT, VIV_SIGNOTE_INTERRUPT,
+                       PROC_FLAG_INTR_TERMINATE_PENDING);
+    nt_rows_govern_one(NOTE_NAME_USR1, VIV_SIGNOTE_USR1, PROC_FLAG_USR1_TERMINATE_PENDING);
+}
+
+// A caught row outlives what it was written against: a fork carries the row and
+// leaves the notes fd's mark behind, and a peer's SYS_NOTIFY(0) can cross a dispose.
+// With nobody to take the note the row reads as the default, or SIGTERM and ^C could
+// not end the Proc. The handler is stored directly: SYS_NOTIFY(0) takes the rows back.
+void test_notes_table_token_needs_a_taker(void) {
+    struct Proc *p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_INTERRUPT, NOTE_DISP_CAUGHT, 0), 0,
+                   "the row, with a handler to write it against");
+
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true), 0, "handler: post");
+    TEST_ASSERT(proc_caught_note_pending(p), "handler: caught");
+    TEST_ASSERT(!nt_latch(p, PROC_FLAG_INTR_TERMINATE_PENDING), "handler: no terminate latch");
+    TEST_ASSERT(!notes_direct_is_fatal(p, NOTE_NAME_INTERRUPT), "handler: not fatal");
+    TEST_ASSERT(!notes_proc_default_applies(p, NOTE_NAME_INTERRUPT), "handler: no default");
+    nt_drain(p);
+
+    __atomic_store_n(&p->handler_va, 0ull, __ATOMIC_RELEASE);
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true), 0, "no taker: post");
+    TEST_ASSERT(nt_latch(p, PROC_FLAG_INTR_TERMINATE_PENDING), "no taker: the default terminates");
+    TEST_ASSERT(!proc_caught_note_pending(p), "no taker: nothing caught");
+    TEST_ASSERT(notes_direct_is_fatal(p, NOTE_NAME_INTERRUPT), "no taker: a direct note is fatal");
+    TEST_ASSERT(notes_proc_default_applies(p, NOTE_NAME_INTERRUPT), "no taker: the default applies");
+
+    // Opening the notes fd gives the row a taker, so what is queued is judged again.
+    notes_mark_self_managing(p);
+    TEST_ASSERT(proc_caught_note_pending(p), "the open: the queued note reads as caught");
+    TEST_ASSERT(!nt_latch(p, PROC_FLAG_INTR_TERMINATE_PENDING), "the open: no terminate latch");
+    nt_drain(p);
+
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true), 0, "fd reader: post");
+    TEST_ASSERT(proc_caught_note_pending(p), "fd reader: the row may unwind its wait");
+    TEST_ASSERT(!nt_latch(p, PROC_FLAG_INTR_TERMINATE_PENDING), "fd reader: no terminate latch");
+    TEST_ASSERT(!notes_direct_is_fatal(p, NOTE_NAME_INTERRUPT), "fd reader: not fatal");
+    nt_drain(p);
+    nt_free(p);
+
+    // A guest's row is an address, and that address may have the token's value.
+    struct Proc *g = nt_proc(0);
+    TEST_ASSERT(g != NULL, "proc_alloc");
+    g->phenotype = PHENO_LINUX;
+    g->sigtab = (struct viv_sigtab *)kzalloc(sizeof(struct viv_sigtab), 0);
+    TEST_ASSERT(g->sigtab != NULL, "the guest's table");
+    const struct viv_ksigaction act = { .handler = VIV_NATIVE_CAUGHT, .flags = 0,
+                                        .restorer = 0, .mask = 0 };
+    (void)viv_sigtab_set(g->sigtab, VIV_SIGNOTE_INTERRUPT, &act);
+    TEST_EXPECT_EQ(notes_post(g, NOTE_NAME_INTERRUPT, 0u, NULL, true), 0, "guest: post");
+    TEST_ASSERT(proc_caught_note_pending(g), "guest: caught, with no handler_va");
+    TEST_ASSERT(!nt_latch(g, PROC_FLAG_INTR_TERMINATE_PENDING), "guest: no terminate latch");
+    nt_drain(g);
+    nt_free(g);
+}
+
+void test_notes_table_reread(void) {
+    struct viv_ksigaction row;
+
+    // A table arriving over a queued note re-judges it, both ways and back.
+    struct Proc *p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_USR1, 0u, NULL, true), 0, "post usr1");
+    TEST_ASSERT(proc_caught_note_pending(p), "the catch-all caught it");
+    TEST_ASSERT(!nt_latch(p, PROC_FLAG_USR1_TERMINATE_PENDING), "and armed no terminate");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR2, NOTE_DISP_IGNORE, 0), 0,
+                   "a row for another note");
+    TEST_ASSERT(notes_table_governs(p), "the table governs");
+    TEST_ASSERT(nt_latch(p, PROC_FLAG_USR1_TERMINATE_PENDING),
+                "usr1's row is default now, so it terminates");
+    TEST_ASSERT(!proc_caught_note_pending(p), "and is no longer caught");
+    TEST_EXPECT_EQ(nt_queued(p), 1u, "the note stays");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT, 0), 0,
+                   "usr1 caught");
+    TEST_ASSERT(!nt_latch(p, PROC_FLAG_USR1_TERMINATE_PENDING), "a handler disarms the latch");
+    TEST_ASSERT(proc_caught_note_pending(p), "and catches what is queued");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_IGNORE, 0), 0,
+                   "usr1 ignored");
+    TEST_EXPECT_EQ(nt_queued(p), 0u, "ignoring discards what is pending");
+    TEST_ASSERT(!nt_latch(p, PROC_FLAG_USR1_TERMINATE_PENDING), "no latch");
+    TEST_ASSERT(!proc_caught_note_pending(p), "nothing caught");
+    nt_free(p);
+
+    // SYS_NOTIFY(0): a caught row has nothing left to enter. An ignored row was
+    // never a handler.
+    p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR2, NOTE_DISP_IGNORE, 0), 0,
+                   "usr2 ignored");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_INTERRUPT, NOTE_DISP_CAUGHT, 0), 0,
+                   "interrupt caught");
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true), 0, "post interrupt");
+    TEST_ASSERT(proc_caught_note_pending(p), "caught");
+    notes_set_handler(p, 0u);
+    TEST_ASSERT(!viv_sigtab_note_handler(p->sigtab, VIV_SIGNOTE_INTERRUPT, &row),
+                "the caught row went back to default");
+    TEST_ASSERT(viv_sigtab_note_ignored(p->sigtab, VIV_SIGNOTE_USR2), "the ignored row stayed");
+    TEST_ASSERT(proc_intr_terminate_pending(p), "the queued note terminates now");
+    TEST_ASSERT(!proc_caught_note_pending(p), "and is not caught");
+    nt_free(p);
+
+    // A self-managing reader takes child_exit from its fd, so a default row whose
+    // default is to ignore cannot throw it away; only asking to ignore does. The
+    // second Proc is that reader's control, one flag away.
+    p = nt_proc(0u);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    proc_mark_self_managing_notes(p);
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_CHILD_EXIT, 0u, NULL, true), 0, "post child_exit");
+    TEST_EXPECT_EQ(nt_queued(p), 1u, "queued");
+    TEST_ASSERT(proc_caught_note_pending(p), "an fd reader with no table: the latch stands for its poll to read");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_CHILD_EXIT, NOTE_DISP_DEFAULT, 0), 0,
+                   "default");
+    TEST_EXPECT_EQ(nt_queued(p), 1u, "the fd reader keeps it");
+    TEST_ASSERT(!proc_caught_note_pending(p), "and a table's default row catches nothing");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_CHILD_EXIT, NOTE_DISP_IGNORE, 0), 0,
+                   "ignore");
+    TEST_EXPECT_EQ(nt_queued(p), 0u, "asked to, it goes");
+    nt_free(p);
+
+    p = nt_proc(0u);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_CHILD_EXIT, 0u, NULL, true), 0, "post child_exit");
+    TEST_EXPECT_EQ(nt_queued(p), 1u, "queued");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_CHILD_EXIT, NOTE_DISP_DEFAULT, 0), 0,
+                   "default");
+    TEST_EXPECT_EQ(nt_queued(p), 0u, "with no fd reader, nothing would ever consume it");
+    nt_free(p);
+}
+
+// The commit of the phenotype comes before the reset in exec, and the hook writes
+// neither: the Linux leg stores it first, as proc_exec_replace does.
+static void nt_exec_one(u32 pheno) {
+    static struct Thread th;
+    th.magic = THREAD_MAGIC;
+    struct viv_ksigaction row;
+
+    struct Proc *p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    th.proc = p;
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_IGNORE, 0), 0,
+                   "usr1 ignored");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_INTERRUPT, NOTE_DISP_CAUGHT, 0), 0,
+                   "interrupt caught");
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true), 0, "post interrupt");
+    TEST_ASSERT(proc_caught_note_pending(p), "precondition: the interrupt is caught");
+    TEST_ASSERT(!proc_intr_terminate_pending(p), "precondition: and armed no terminate");
+    TEST_ASSERT(viv_sigtab_note_ignored(p->sigtab, VIV_SIGNOTE_USR1),
+                "precondition: an ignored row");
+    TEST_ASSERT(viv_sigtab_note_handler(p->sigtab, VIV_SIGNOTE_INTERRUPT, &row),
+                "precondition: a caught row");
+
+    p->phenotype = pheno;
+    proc_exec_drop_image_state_for_test(p, &th, pheno);
+
+    TEST_ASSERT(p->handler_va == 0, "the handler was an address in the old image");
+    TEST_ASSERT(!nt_latch(p, PROC_FLAG_NOTE_TABLE), "the flag is the image's");
+    TEST_ASSERT(!viv_sigtab_note_handler(p->sigtab, VIV_SIGNOTE_INTERRUPT, &row),
+                "the token cannot reach a Linux sigframe");
+    TEST_ASSERT(proc_intr_terminate_pending(p), "the queued interrupt is the default's now");
+    TEST_ASSERT(!proc_caught_note_pending(p), "and nobody's to catch");
+    if (pheno == PHENO_LINUX) {
+        TEST_ASSERT(notes_table_governs(p), "a Linux image's table governs by phenotype");
+        TEST_ASSERT(viv_sigtab_note_ignored(p->sigtab, VIV_SIGNOTE_USR1),
+                    "and POSIX keeps the ignored row");
+        TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_USR1, 0u, NULL, true), 0, "post usr1");
+        TEST_EXPECT_EQ(nt_queued(p), 1u, "it is dropped, leaving the interrupt alone");
+    } else {
+        TEST_ASSERT(!notes_table_governs(p), "a native image has said nothing");
+        TEST_ASSERT(!viv_sigtab_note_ignored(p->sigtab, VIV_SIGNOTE_USR1),
+                    "and Plan 9 clears every row");
+    }
+    th.proc = NULL;
+    nt_free(p);
+}
+
+void test_notes_table_exec(void) {
+    nt_exec_one(PHENO_NATIVE);
+    nt_exec_one(PHENO_LINUX);
+}
+
+static void nt_settle_ctx(struct exception_context *ctx) {
+    for (size_t k = 0; k < sizeof(*ctx); k++) ((u8 *)ctx)[k] = 0;
+    ctx->elr     = 0x8000u;
+    ctx->sp      = 0x10000000u;
+    ctx->regs[0] = (u64)-(s64)T_E_INTR;
+}
+
+// ctx as the call left it, or as the rewind makes it, with the mark gone either way.
+static void nt_settle_expect(struct Thread *t, struct exception_context *ctx, bool rewinds,
+                             u64 x0_kept) {
+    notes_call_settle(ctx, t);
+    TEST_EXPECT_EQ(ctx->elr, rewinds ? 0x7ffcull : 0x8000ull, "the pc");
+    TEST_EXPECT_EQ(ctx->regs[0], rewinds ? 0x77ull : x0_kept, "x0");
+    TEST_ASSERT(!t->note_call_unwound, "the mark is the call's, and the call is over");
+}
+
+// No handler ran, so the settle is the whole restart. Each arm is one variable from
+// the first, which rewinds.
+void test_notes_restart_settle(void) {
+    static struct Thread th;
+    struct exception_context ctx;
+    const u64 eintr = (u64)-(s64)T_E_INTR;
+    th.magic = THREAD_MAGIC;
+    th.note_call_x0 = 0x77u;
+
+    struct Proc *p = nt_proc(0u);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    th.proc = p;
+
+    nt_settle_ctx(&ctx);
+    th.note_call_unwound = true; th.note_restartable = true;
+    nt_settle_expect(&th, &ctx, true, 0u);
+
+    // Anything can put -4 in x0: an Rlerror(4) from a server is an error to report.
+    nt_settle_ctx(&ctx);
+    th.note_call_unwound = false; th.note_restartable = true;
+    nt_settle_expect(&th, &ctx, false, eintr);
+
+    nt_settle_ctx(&ctx);
+    th.note_call_unwound = true; th.note_restartable = false;
+    nt_settle_expect(&th, &ctx, false, eintr);
+
+    // sigsuspend under NOHAND: not on signal(7)'s list, and re-issued all the same when
+    // no handler ran, as Linux's ERESTARTNOHAND.
+    nt_settle_ctx(&ctx);
+    th.note_call_unwound = true; th.note_restartable = false;
+    th.note_wait_flags = NOTE_WF_NOHAND;
+    nt_settle_expect(&th, &ctx, true, 0u);
+    th.note_wait_flags = 0;
+
+    // A stack the tail refuses: it takes nothing, so a re-issue would find the same note.
+    nt_settle_ctx(&ctx);
+    ctx.sp = 0u;
+    th.note_call_unwound = true; th.note_restartable = true;
+    nt_settle_expect(&th, &ctx, false, eintr);
+
+    // A 9P call that lost its flush returns its reply with the mark set.
+    nt_settle_ctx(&ctx);
+    ctx.regs[0] = 5u;
+    th.note_call_unwound = true; th.note_restartable = true;
+    nt_settle_expect(&th, &ctx, false, 5u);
+
+    th.proc = NULL;
+    nt_free(p);
+
+    // A self-managing reader asked for EINTR: it wakes to read its fd.
+    p = nt_proc(0u);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    th.proc = p;
+    proc_mark_self_managing_notes(p);
+    nt_settle_ctx(&ctx);
+    th.note_call_unwound = true; th.note_restartable = true;
+    nt_settle_expect(&th, &ctx, false, eintr);
+    th.proc = NULL;
+    nt_free(p);
+
+    // A caught note still pending is what the call must answer for. Masked, it is no
+    // reason to fail the call, so the same state rewinds.
+    p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    th.proc = p;
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT,
+                                             NOTE_DISP_RESTART), 0, "usr1 caught");
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_USR1, 0u, NULL, true), 0, "post usr1");
+    nt_settle_ctx(&ctx);
+    th.note_call_unwound = true; th.note_restartable = true;
+    nt_settle_expect(&th, &ctx, false, eintr);
+    th.note_mask = 1u << NOTE_BIT_USR1;
+    nt_settle_ctx(&ctx);
+    th.note_call_unwound = true; th.note_restartable = true;
+    nt_settle_expect(&th, &ctx, true, 0u);
+    th.note_mask = 0u;
+    th.proc = NULL;
+    nt_free(p);
+}
+
+// The mark is set where the wait unwinds, for a table's caught note, and the call's
+// own class is what lets it.
+void test_notes_unwind_sets_the_mark(void) {
+    static struct Thread th;
+    th.magic = THREAD_MAGIC;
+    th.note_interruptible = true;
+    th.note_call_unwound = false;
+
+    struct Proc *p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    th.proc = p;
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_USR1, 0u, NULL, true), 0, "post usr1");
+    TEST_ASSERT(proc_caught_note_pending(p), "the catch-all's note is armed");
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "no table: Plan 9's catch-all rides it out");
+    TEST_ASSERT(!th.note_call_unwound, "no table: no mark");
+
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT, 0), 0,
+                   "usr1 caught");
+    th.note_interruptible = false;
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "a call off the list rides it out");
+    TEST_ASSERT(!th.note_call_unwound, "and leaves no mark");
+    th.note_interruptible = true;
+    TEST_ASSERT(thread_caught_note_unwinds(&th), "a listed wait unwinds");
+    TEST_ASSERT(th.note_call_unwound, "and marks the call");
+    notes_release_claims_for_test(&th);
+    th.note_call_unwound = false;
+    th.note_interruptible = false;
+    th.proc = NULL;
+    nt_free(p);
+}
+
+static void nt_class_expect(struct Thread *t, struct Proc *p, u64 nr, u64 x0, u64 x2, u64 x3,
+                            bool intr, bool restart) {
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    ctx.regs[0] = x0;
+    ctx.regs[2] = x2;
+    ctx.regs[3] = x3;
+    ctx.regs[8] = nr;
+    t->note_interruptible = !intr;      // so an arm that wrote nothing cannot pass
+    t->note_restartable   = !restart;
+    native_note_class_for_test(t, p, &ctx);
+    TEST_EXPECT_EQ(t->note_interruptible, intr, "may a caught note interrupt it");
+    TEST_EXPECT_EQ(t->note_restartable, restart, "may it re-issue");
+}
+
+// SYS_FILE_LOCK's class lives in its op word, x1.
+static void nt_class_expect_op(struct Thread *t, struct Proc *p, u64 nr, u64 op,
+                               bool intr, bool restart) {
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    ctx.regs[1] = op;
+    ctx.regs[8] = nr;
+    t->note_interruptible = !intr;
+    t->note_restartable   = !restart;
+    native_note_class_for_test(t, p, &ctx);
+    TEST_EXPECT_EQ(t->note_interruptible, intr, "may a caught note interrupt it");
+    TEST_EXPECT_EQ(t->note_restartable, restart, "may it re-issue");
+}
+
+// ARCH 8.8.3: the dispatcher's one exit clears the flag whatever the handler
+// left, and most classed handlers never clear it, so without the exit the next
+// call's waits (a close's among them) would unwind for a caught note.
+static void nt_dispatch_exit_clears(void) {
+    struct Thread *t = current_thread();
+    // CONTROL: no table governs the harness's Proc, so the classifier never runs
+    // and the flag preset here survives into the handler.
+    TEST_ASSERT(t && t->proc && !notes_table_governs(t->proc),
+                "the harness's Proc is governed by no note table");
+    t->note_interruptible = true;       // as a classed handler returns it
+    (void)sys_getpid_handler(0, 0, 0, 0);
+    bool handler_left = t->note_interruptible;
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    ctx.regs[8] = SYS_GETPID;
+    t->note_interruptible = true;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    bool exit_left = t->note_interruptible;
+    t->note_interruptible = false;
+    TEST_EXPECT_EQ(handler_left, true, "CONTROL: SYS_GETPID's handler leaves the flag as it found it");
+    TEST_EXPECT_EQ(exit_left, false, "the dispatcher's exit clears the call's interruptibility");
+}
+
+void test_notes_native_class(void) {
+    static struct Thread th;
+    th.magic = THREAD_MAGIC;
+    struct Proc *p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    th.proc = p;
+    hidx_t rd = -1, wr = -1;
+    TEST_EXPECT_EQ(sys_pipe_for_proc(p, &rd, &wr), 0, "pipe");
+
+    nt_class_expect(&th, p, SYS_WAIT_PID, 0, 0, 0, true, true);
+    nt_class_expect(&th, p, SYS_SRV_ACCEPT, 0, 0, 0, true, true);
+    nt_class_expect(&th, p, SYS_TORPOR_WAIT, 0, (u64)-1LL, 0, true, true);
+    nt_class_expect(&th, p, SYS_TORPOR_WAIT, 0, 0, 0, true, false);
+    nt_class_expect(&th, p, SYS_TORPOR_WAIT, 0, 1000u, 0, true, false);
+    nt_class_expect(&th, p, SYS_POLL, 0, 0, 0, true, false);
+    nt_class_expect(&th, p, SYS_OPEN, 0, 0, SYS_WALK_OPEN_OINTR | 2u, true, true);
+    nt_class_expect(&th, p, SYS_OPEN, 0, 0, 2u, false, false);
+    nt_class_expect(&th, p, SYS_READ, (u64)rd, 0, 0, true, true);
+    nt_class_expect(&th, p, SYS_WRITE, (u64)wr, 0, 0, true, true);
+    nt_class_expect(&th, p, SYS_PREAD, (u64)rd, 0, 0, true, true);
+    nt_class_expect(&th, p, SYS_PWRITE, (u64)wr, 0, 0, true, true);
+    nt_class_expect(&th, p, SYS_READ, 60u, 0, 0, false, false);
+    nt_class_expect(&th, p, SYS_CLOSE, (u64)rd, 0, 0, false, false);
+    // F_SETLKW is on signal(7)'s list; F_SETLK, an unlock and F_GETLK are not.
+    nt_class_expect_op(&th, p, SYS_FILE_LOCK, SYS_FILE_LOCK_WR | SYS_FILE_LOCK_WAIT, true, true);
+    nt_class_expect_op(&th, p, SYS_FILE_LOCK,
+                       SYS_FILE_LOCK_RD | SYS_FILE_LOCK_WAIT | SYS_FILE_LOCK_PROC, true, true);
+    nt_class_expect_op(&th, p, SYS_FILE_LOCK, SYS_FILE_LOCK_WR, false, false);
+    nt_class_expect_op(&th, p, SYS_FILE_LOCK, SYS_FILE_LOCK_UN | SYS_FILE_LOCK_WAIT, false, false);
+    nt_class_expect_op(&th, p, SYS_FILE_LOCK,
+                       SYS_FILE_LOCK_WR | SYS_FILE_LOCK_WAIT | SYS_FILE_LOCK_TEST, false, false);
+
+    th.note_interruptible = false;
+    th.note_restartable   = false;
+    th.proc = NULL;
+    nt_free(p);
+
+    nt_dispatch_exit_clears();
 }

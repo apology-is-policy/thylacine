@@ -43,18 +43,6 @@
 #include "../../arch/arm64/gic.h"
 #include "../../arch/arm64/uart.h"
 
-void test_virtio_input_probe_rfork_with_caps(void);
-
-// 16 KiB blob cap. P4-K landed `-z max-page-size=4096` in
-// usr/.cargo/config.toml, which closed rust-lld's 64-KiB
-// MAXPAGESIZE-driven file gap; the virtio-input release ELF now lives
-// at ~11 KiB (versus ~72 KiB pre-flag). 16 KiB gives ~5 KiB headroom
-// per probe + keeps the kernel-side .bss reservation modest. Earlier
-// composed-driver binaries (virtio-blk / virtio-net) keep their
-// pre-P4-K 96-KiB caps; tightening those is a separate sub-chunk.
-#define VIRTIO_INPUT_PROBE_BLOB_MAX 32768
-static _Alignas(16) u8 g_virtio_input_probe_blob[VIRTIO_INPUT_PROBE_BLOB_MAX];
-
 struct virtio_input_probe_exec_args {
     const void *blob;
     size_t      size;
@@ -95,27 +83,17 @@ static void virtio_input_probe_exec_thunk(void *arg) {
 }
 
 void test_virtio_input_probe_rfork_with_caps(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = devramfs_lookup("bin/virtio-input", &cpio_blob, &size);
-    if (rc != 0) {
-        uart_puts("    [skip] /bin/virtio-input not in ramfs (build with: tools/build.sh all)\n");
-        return;
-    }
+    int rc = test_probe_stage("bin/virtio-input", &staged, &size);
+    if (rc != 0) return;
+    struct virtio_input_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     struct virtio_mmio_dev *input_dev =
-        virtio_mmio_find_by_device_id(VIRTIO_DEVICE_ID_INPUT);
-    if (!input_dev) {
-        uart_puts("    [skip] no virtio-mmio slot with DeviceID=18 (run-vm.sh missing -device virtio-keyboard-device, or THYLACINE_NO_INPUT=1?)\n");
-        return;
-    }
-
-    TEST_ASSERT(size <= VIRTIO_INPUT_PROBE_BLOB_MAX,
-                "virtio-input binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_virtio_input_probe_blob[i] = src[i];
+        test_virtio_device(VIRTIO_DEVICE_ID_INPUT, "thylacine.virtio-input");
+    if (!input_dev) return;
 
     // P4-K-events: compute the slot's GIC SPI from the MMIO base, and
     // pre-pend it before spawning the child. On QEMU virt:
@@ -152,11 +130,11 @@ void test_virtio_input_probe_rfork_with_caps(void) {
     bool pended = gic_set_pending_spi(input_intid);
     TEST_ASSERT(pended, "gic_set_pending_spi failed for virtio-input SPI (out of GIC range?)");
 
-    struct virtio_input_probe_exec_args args = {
-        .blob = g_virtio_input_probe_blob, .size = size
+    *args = (struct virtio_input_probe_exec_args){
+        .blob = staged, .size = size
     };
 
-    int pid = rfork_with_caps(RFPROC, virtio_input_probe_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, virtio_input_probe_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /virtio-input");
 

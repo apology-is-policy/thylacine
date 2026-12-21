@@ -40,7 +40,7 @@ that would catch it — has the owning dossier been updated since the row last
 changed on main? — is the next increment, tracked as task #169.
 
 <!-- generated:begin -->
-**204 declared surfaces · 200 covered by a hard-audit dossier · 4 soft-owned · 0 unowned · 0 unparsed · 26 cited path(s) that do not resolve.**
+**258 declared surfaces · 249 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 0 unparsed · 27 cited path(s) that do not resolve.**
 
 ### Cited paths that do not resolve
 
@@ -54,6 +54,7 @@ changed on main? — is the next increment, tracked as task #169.
 | A-5c RECOVER recovery keyslot (corvus) | `usr/corvus-mint` | no such file in the tree |
 | B-3g G12-b: Pouch's utimensat sets times over SYS_WSTAT's time bits; c… | `arch/aarch64/syscall_arch.h` | no such file in the tree |
 | B-3h file locks: `SYS_FILE_LOCK` (137) naming its owner (the open file… | `specs/locks.tla` | no such file in the tree |
+| Exception entry + EL0-entry trampolines | `arch/arm64/userland.S` | no such file in the tree |
 | Hardware allowance / I-34 (Menagerie build-arc 2) | `kernel/libt/libthyla-rs` | no such file in the tree |
 | Initial bringup | `init/init.c` | no such file in the tree |
 | Monotonic-clock vDSO page (#343) | `kernel/user` | **possibly a documented NEGATIVE — read the claim** |
@@ -77,8 +78,13 @@ changed on main? — is the next increment, tracked as task #169.
 
 | declared surface | state | why |
 |---|---|---|
+| **HI-1 HIN1 bodies, framing and clipboard text validation** | soft-owned | owned by [[sub-libhalcyon]], none `audit: hard` |
+| HI-1 native readiness worker | soft-owned | owned by [[sub-libthyla-rs]], none `audit: hard` |
 | Host-side pool populate via existing `stratumd + stratum-fs` (host build infra) | soft-owned | owned by [[sub-substrate-build]], none `audit: hard` |
 | Kaua console-TUI substrate: the cons/consctl backend + the ut raw-mode dance (LS-7) | soft-owned | owned by [[sub-kaua]], [[sub-nora-engine]], [[sub-nora-host]], [[sub-nora-view]] (+2 more), none `audit: hard` |
+| Rust registered payload ownership | soft-owned | owned by [[sub-libthyla-rs]], none `audit: hard` |
+| The Mac app's boundary with QEMU: the display listener, the upload, the keys (the Mac runn… | soft-owned | owned by [[sub-libhalcyon]], none `audit: hard` |
+| The Mac app's end of the line: the 9P2000.L server over snarf and the shared folders (the … | soft-owned | owned by [[sub-libthyla-rs]], none `audit: hard` |
 | Thylacine mkfs RNG seed pinning | soft-owned | owned by [[sub-substrate-build]], none `audit: hard` |
 | mesa W-3d: the WSI DIRECT path -- vn_wsi_thylacine + the no-eager-mint marker + the img cl… | soft-owned | owned by [[sub-substrate-remote-host]], none `audit: hard` |
 <!-- generated:end -->

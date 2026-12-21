@@ -1,7 +1,7 @@
 // 9P2000.L wire codec (P5-wire bring-up subset).
 //
 // Per ARCH §10.2 (9P dialect) + `specs/9p_client.tla` (the spec this codec
-// will eventually service) + `stratum/v2/docs/reference/20-9p.md` (the
+// will eventually service) + `stratum/docs/reference/20-9p.md` (the
 // canonical server's wire-format reference). 9P2000.L is the Linux-extended
 // 9P dialect that v9fs speaks; the diod project's protocol description
 // (https://github.com/chaos/diod/blob/master/protocol.md) defines the
@@ -143,7 +143,7 @@
 #define P9_RREAD       117u
 #define P9_TWRITE      118u
 #define P9_RWRITE      119u
-// Stratum extensions (per stratum/v2/include/stratum/9p.h):
+// Stratum extensions (per stratum/include/stratum/9p.h):
 #define P9_TBIND       124u
 #define P9_RBIND       125u
 #define P9_TUNBIND     126u
@@ -228,6 +228,7 @@ struct p9_qid {
 
 // QID type bits (mirrors Stratum's STM_9P_QT*).
 #define P9_QTDIR        0x80u
+#define P9_QTAPPEND     0x40u
 #define P9_QTFILE       0x00u
 #define P9_QTSYMLINK    0x02u
 #define P9_QTAUTH       0x08u
@@ -259,6 +260,7 @@ _Static_assert((P9_POLL_SNAPSHOT & P9_POLL_MASK) == 0,
 // =============================================================================
 
 int p9_pack_u8 (u8 *out, size_t cap, u8  v);
+#ifdef KERNEL_TESTS
 int p9_pack_u16(u8 *out, size_t cap, u16 v);
 int p9_pack_u32(u8 *out, size_t cap, u32 v);
 int p9_pack_u64(u8 *out, size_t cap, u64 v);
@@ -269,6 +271,7 @@ int p9_pack_qid(u8 *out, size_t cap, const struct p9_qid *q);
 // success, -1 on overflow OR slen > UINT16_MAX. Caller responsible for
 // enforcing per-spec caps (e.g., P9_NAME_MAX = 255 for path components).
 int p9_pack_str(u8 *out, size_t cap, const u8 *s, size_t slen);
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // Primitive unpackers — read from `in`, advance, return bytes consumed,
@@ -276,6 +279,7 @@ int p9_pack_str(u8 *out, size_t cap, const u8 *s, size_t slen);
 // =============================================================================
 
 int p9_unpack_u8 (const u8 *in, size_t remaining, u8  *out);
+#ifdef KERNEL_TESTS
 int p9_unpack_u16(const u8 *in, size_t remaining, u16 *out);
 int p9_unpack_u32(const u8 *in, size_t remaining, u32 *out);
 int p9_unpack_u64(const u8 *in, size_t remaining, u64 *out);
@@ -287,6 +291,7 @@ int p9_unpack_qid(const u8 *in, size_t remaining, struct p9_qid *q);
 // before consuming *out_ptr.
 int p9_unpack_str(const u8 *in, size_t remaining,
                   const u8 **out_ptr, u16 *out_len);
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // Header peek: extract size + type + tag without consuming the body.
@@ -295,6 +300,15 @@ int p9_unpack_str(const u8 *in, size_t remaining,
 
 int p9_peek_header(const u8 *in, size_t len,
                    u32 *size, u8 *type, u16 *tag);
+
+// The complete 9P2000.L dirents (qid[13] offset[8] type[1] name[s]) at the head
+// of buf[0..len): their byte length, the last one's cookie in *last_cookie
+// (untouched when there is none), or -T_E_IO when a name is not one path
+// component -- empty, or holding a '/' or a NUL (Linux's verify_dirent_name). A
+// truncated trailing entry is not counted and its name not asked. SYS_READDIR
+// and Loom's READDIR both ask it, so a server cannot steer a walker that joins
+// a listed name to the path it lists out of that tree (I-28, I-14).
+long p9_dirent_run_check(const u8 *buf, long len, u64 *last_cookie);
 
 // =============================================================================
 // High-level Tmsg builders. Each returns the total Tmsg length (including
@@ -353,7 +367,7 @@ int p9_parse_rattach(const u8 *in, size_t len,
 // the actual count returned; *nwqid <= qid_cap is enforced by the parser.
 // Per the protocol, *nwqid <= nwname from the matching Twalk; the parser
 // doesn't see Twalk, so the caller-cap-bound (R111 doctrine from
-// stratum/v2/docs/reference/23-9p_client.md §"Five trust boundaries")
+// stratum/docs/reference/23-9p_client.md §"Five trust boundaries")
 // is the load-bearing check here.
 int p9_parse_rwalk(const u8 *in, size_t len,
                    u16 *tag, u16 *nwqid,
@@ -627,6 +641,7 @@ int p9_parse_rreaddir(const u8 *in, size_t len,
                       u16 *tag, u32 *count,
                       const u8 **data_ptr, u32 data_cap);
 
+#ifdef KERNEL_TESTS
 // Unpack one 9P2000.L dirent record from the dirent stream.
 //   record: [qid: 13][offset: u64][type: u8][name: str]
 // `out_name_ptr` points INTO `in` (zero-copy); caller copies if needed.
@@ -635,6 +650,7 @@ int p9_unpack_dirent(const u8 *in, size_t remaining,
                      struct p9_qid *out_qid, u64 *out_offset,
                      u8 *out_type,
                      const u8 **out_name_ptr, u16 *out_name_len);
+#endif // KERNEL_TESTS
 
 // Tstatfs: filesystem statistics for `fid`.
 int p9_build_tstatfs(u8 *out, size_t cap, u16 tag, u32 fid);
@@ -825,12 +841,14 @@ struct p9_weft_geom {
 // Tweft: request a zero-copy ring for the flow bound to `fid`.
 int p9_build_tweft(u8 *out, size_t cap, u16 tag, u32 fid);
 
+#ifdef KERNEL_TESTS
 // Tweft parse (server / test side): extract the target fid.
 int p9_parse_tweft(const u8 *in, size_t len, u16 *tag, u32 *fid);
 
 // Rweft: the server's ring grant -- share_id + geometry.
 int p9_build_rweft(u8 *out, size_t cap, u16 tag,
                    const struct p9_weft_geom *geom);
+#endif // KERNEL_TESTS
 
 // Rweft parse (client side): extract share_id + geometry.
 int p9_parse_rweft(const u8 *in, size_t len,
@@ -859,12 +877,14 @@ int p9_parse_rweft(const u8 *in, size_t len,
 int p9_build_tweftio(u8 *out, size_t cap, u16 tag,
                      u32 fid, u32 off, u32 len, u32 dir);
 
+#ifdef KERNEL_TESTS
 // Tweftio parse (server / test side): extract the descriptor + direction.
 int p9_parse_tweftio(const u8 *in, size_t len, u16 *tag,
                      u32 *fid, u32 *off, u32 *xfer_len, u32 *dir);
 
 // Rweftio: the count of payload bytes the consumer actually moved.
 int p9_build_rweftio(u8 *out, size_t cap, u16 tag, u32 count);
+#endif // KERNEL_TESTS
 
 // Rweftio parse (client side): extract the moved-byte count.
 int p9_parse_rweftio(const u8 *in, size_t len, u16 *tag, u32 *count);

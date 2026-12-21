@@ -23,6 +23,7 @@
 struct Proc;
 struct Burrow;
 struct AddrSpace;   // LINEAGE L-1/L-2: the *_in forms address by address space
+struct Thread;
 
 // VMA permission bits. Map to PTE_KERN_TEXT/RO/RW + user-bit at PTE
 // installation time (P3-Db). At v1.0 P3-Da these are policy markers
@@ -38,7 +39,7 @@ struct AddrSpace;   // LINEAGE L-1/L-2: the *_in forms address by address space
 // VMA_FLAG_SHARED_IN (G-2; TAPESTRY.md §18.12 R2-F3): this VMA was installed by
 // burrow_share_into — the backing Burrow is ANOTHER Proc's memory (a netd flow
 // ring or a tapestryd weave) mapped cross-Proc into this one. Set by
-// burrow_share_into after vma_insert (under the same vma_lock hold); read at
+// burrow_share_into after vma_insert (under the same as->lock hold); read at
 // the two flagged-VMA teardown sites (burrow_unmap + vma_drain) to uncharge the
 // per-client shared-mapping budget (Proc.shared_map_pages) exactly once per
 // charge. The budget invariant: shared_map_pages == Σ pages of SHARED_IN VMAs.
@@ -62,6 +63,24 @@ struct AddrSpace;   // LINEAGE L-1/L-2: the *_in forms address by address space
 // write into a segfault.
 #define VMA_FLAG_COW        (1u << 1)
 
+// AS-2: kernel-owned private Loom SQ/CQ mapping. Never a userspace map flag.
+// COW fork omits it; protect/range splits retain it. Only the private ring
+// setup path may stamp it, never registration of an ordinary user I/O buffer.
+#define VMA_FLAG_PRIVATE_RING (1u << 2)
+
+// VMA_FLAG_PAYER (votes 118 + 119; ARCH 25.4, the REVENANT private-page charge
+// addendum and the LINEAGE shared anonymous memory addendum): this VMA maps a
+// Burrow with a payer record -- a PRIVATE FILE one or an ANON_SHARED one --
+// into the space that pays for its pages, so its leaves are not charged (the
+// mint was) and their uninstall refunds nothing. Set on a FRESH mapping into the payer's own space
+// (vma_payer_mark_fresh) or by vma_payer_adopt_in, which first
+// uninstalls -- and so refunds -- every leaf the space holds into the Burrow.
+// A split piece copies it (the piece's leaves were installed under it); a
+// fork's child does not get it (clone_one_vma keeps only the ceiling), and
+// it is never derived onto an existing mapping, whose leaves were charged.
+#define VMA_FLAG_PAYER   (1u << 3)
+
+
 // The permission CEILING (B-1a; ARCH 6.5 "The permission ceiling"; I-12): bits
 // 8..10 of `flags` hold the VMA_PROT_* set this mapping may never be raised past.
 // Fixed by the mint and lowered only by PROTECT_SEAL; nothing raises it.
@@ -77,12 +96,13 @@ struct AddrSpace;   // LINEAGE L-1/L-2: the *_in forms address by address space
 // the eager-anon SHARE arm sound: an eager mapping is shared across a fork only
 // when its CEILING excludes WRITE, since the current prot can be raised back.
 //
-// Lives in `flags` so struct Vma stays 64 bytes. The two bits below it are the
-// mapping's STATE (shared-in, COW); the D-3b split's "no flags" refusal reads
+// Lives in `flags` so struct Vma stays 64 bytes. The low bits below it are the
+// mapping's STATE (shared-in, COW, private ring); the D-3b split's "no flags" refusal reads
 // the state bits only (VMA_FLAG_STATE_MASK).
 #define VMA_FLAG_MAX_SHIFT  8
 #define VMA_FLAG_MAX_MASK   (7u << VMA_FLAG_MAX_SHIFT)
-#define VMA_FLAG_STATE_MASK (VMA_FLAG_SHARED_IN | VMA_FLAG_COW)
+#define VMA_FLAG_STATE_MASK (VMA_FLAG_SHARED_IN | VMA_FLAG_COW | VMA_FLAG_PRIVATE_RING | \
+                             VMA_FLAG_PAYER)
 
 // VMA_MAGIC at offset 0 — SLUB freelist clobber defense (mirrors
 // struct Proc / struct Thread / struct Burrow / struct Handle pattern).
@@ -121,6 +141,16 @@ static inline void vma_set_prot_max(struct Vma *v, u32 prot) {
 // Bring up the VMA subsystem (allocate the SLUB cache). Must run after
 // slub_init; before any vma_alloc.
 void vma_init(void);
+
+// Whether vma_alloc's arguments are ones it can take, so that a NULL from it after a
+// yes is the slab's refusal and no fault of the caller's.
+struct Burrow;
+bool vma_args_ok(u64 vaddr_start, u64 vaddr_end, u32 prot,
+                 const struct Burrow *burrow, u64 burrow_offset);
+
+#ifdef KERNEL_TESTS
+void vma_refuse_alloc_for_test(bool on);
+#endif
 
 // Allocate a fresh Vma descriptor. Initializes magic + the passed
 // fields; next/prev set to NULL (caller's responsibility to insert
@@ -175,16 +205,8 @@ bool vma_free_freed(struct Vma *v);
 // event vma_free_freed's bool does. See burrow_free_deferred + deferred_free_next.
 struct Burrow *vma_free_deferred(struct Vma *v, bool *out_freed);
 
-// AS-R9: the settled form -- frees the Vma and drops its mapping ref through
-// burrow_release_mapping_settled_deferred, so the payer's I-32 charge is settled
-// in the SAME lock interval that decides whether the drop freed the region.
-// `payer` is the exact AddrSpace incarnation that paid, or NULL to settle
-// nothing; *out_refund is the pages to refund outside the Burrow's leaf lock,
-// nonzero only when this drop qualified. vma_free_deferred is this with no
-// payer.
-struct Burrow *vma_free_settled_deferred(struct Vma *v, const struct AddrSpace *payer,
-                                         bool *out_freed, u32 *out_refund);
 
+#ifdef KERNEL_TESTS
 // Insert `v` into Proc `p`'s sorted VMA list. Rejects overlap with
 // any existing VMA in the list. Returns 0 on success, -1 on overlap
 // (caller must vma_free the rejected VMA themselves; this function
@@ -194,10 +216,7 @@ struct Burrow *vma_free_settled_deferred(struct Vma *v, const struct AddrSpace *
 // Phase 5+ multi-thread Procs need a per-Proc lock around the list;
 // documented as a trip-hazard when added.
 int vma_insert(struct Proc *p, struct Vma *v);
-
-// Remove `v` from Proc `p`'s VMA list. Caller still owns the Vma
-// after the remove (typically calls vma_free next).
-void vma_remove(struct Proc *p, struct Vma *v);
+#endif // KERNEL_TESTS
 
 // Look up the VMA covering `vaddr`. Returns the matching Vma * or
 // NULL. O(N) at v1.0 (sorted list walk; Phase 5+ RB-tree is O(log N)).
@@ -217,9 +236,9 @@ struct Vma *vma_lookup(struct Proc *p, u64 vaddr);
 // overlaps no existing VMA — vma_insert's overlap rejection is the
 // backstop, but a correct find never trips it.
 //
-// Caller must hold the serializing lock (Proc.vma_lock) across the
+// Caller must hold the serializing lock (AddrSpace.lock) across the
 // find AND the subsequent vma_insert — the same single-mutator
-// discipline vma_insert / vma_remove already assume.
+// discipline vma_insert / vma_remove_in already assume.
 int vma_find_gap(struct Proc *p, u64 length,
                  u64 window_start, u64 window_end, u64 *out_vaddr);
 
@@ -248,11 +267,13 @@ int vma_find_gap_aligned(struct Proc *p, u64 length, u64 align,
 int vma_extend_anon_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 length,
                        u32 prot, u64 win_lo, u64 win_hi);
 
+#ifdef KERNEL_TESTS
 // Walk every VMA in Proc `p`'s list and free it. Used at proc_free
 // to release all VMAs (and decrement their VMOs' mapping counts).
 // Caller (proc_free) calls this BEFORE handle_table_free — handle
 // closure of BURROW handles independently decrements burrow->handle_count.
 void vma_drain(struct Proc *p);
+#endif // KERNEL_TESTS
 
 // B-1a' (ARCH 6.5 "Range detach"): remove [vaddr, vaddr+length) from the
 // address space, whatever it cuts -- the Linux munmap shape, and the primitive
@@ -342,11 +363,22 @@ int vma_replace_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
 // `exempt` is the I-32 policy verdict for whoever the address space is being
 // built FOR. Passing it in rather than a Proc keeps this layer free of identity.
 int         vma_insert_in(struct AddrSpace *as, bool exempt, struct Vma *v);
+// vma_insert_in for a caller that knows where v goes: right after prev, a
+// mapping in as's list (NULL: at the head). O(1); -1 when v does not fit there,
+// as for an overlap. The fork builds the child in ascending order through it.
+int         vma_insert_after_in(struct AddrSpace *as, bool exempt, struct Vma *v,
+                                struct Vma *prev);
 void        vma_remove_in(struct AddrSpace *as, struct Vma *v);
+#ifdef KERNEL_TESTS
+// Every list node an insert's walk visits (vma_insert_in; the cursor form walks
+// none), counted only on the owner thread, so no other Proc's insert moves it.
+extern u64            g_vma_insert_steps_for_test;
+extern struct Thread *g_vma_insert_steps_owner_for_test;
 // True iff v sits in as's list, by its links and the head -- for a Vma in as's
 // list or in none; one interior to another space's list reads linked.
 // vma_remove_in extincts on a Vma for which this is false. Caller holds as->lock.
 bool        vma_linked_in(const struct AddrSpace *as, const struct Vma *v);
+#endif // KERNEL_TESTS
 struct Vma *vma_lookup_in(struct AddrSpace *as, u64 vaddr);
 
 // #199: lowest-addressed VMA overlapping [lo, hi), or NULL. Caller holds
@@ -368,8 +400,18 @@ bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi);
 // and refunded here per leaf cleared; every other type's pages settle with
 // their own release. Tables the range empties are reclaimed
 // (mmu_uninstall_user_range). Returns the leaves cleared. CALLER MUST HOLD
-// as->lock; the range may cover holes and mappings of any type.
+// as->lock; the range may cover holes and mappings of any type. A payer
+// mapping of a private image (VMA_FLAG_PAYER) refunds no leaf: none was
+// charged (vote 118).
 long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi);
+
+// Vote 118. vma_payer_mark_fresh: `v` was just allocated and holds no
+// leaf; flag it if it maps a private image into that image's payer `as`.
+// vma_payer_adopt_in: `as` has become the payer of private image `b` (a
+// hand-over); uninstall every leaf of each of its unflagged mappings of `b`
+// (each refunded, it was charged) and flag them. CALLER HOLDS as->lock.
+void vma_payer_mark_fresh(struct AddrSpace *as, struct Vma *v);
+void vma_payer_adopt_in(struct AddrSpace *as, struct Burrow *b);
 void        vma_drain_in(struct AddrSpace *as);
 
 // B-1a: the permission change (ARCH 6.5 "The permission ceiling"). Move every
@@ -426,9 +468,11 @@ bool vma_reprotect_is_noop_in(struct AddrSpace *as, u64 vaddr, u64 length,
 int  vma_reprotect_headroom_in(struct AddrSpace *as, bool exempt, u64 vaddr,
                               u64 length);
 
+#ifdef KERNEL_TESTS
 // Diagnostic accessors.
 u64      vma_total_allocated(void);
 u64      vma_total_freed(void);
 u64      vma_scan_steps(void);      // nodes visited by vma_next_overlap_in (audit F2)
+#endif // KERNEL_TESTS
 
 #endif // THYLACINE_VMA_H

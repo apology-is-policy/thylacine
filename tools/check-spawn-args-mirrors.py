@@ -67,6 +67,8 @@ GO_TYPE = "spawnArgs"
 # The kernel struct's 8-byte fields that are not user addresses; every other one
 # must be named *_va.
 NON_ADDRESS_U64 = {"cap_mask"}
+# The same for a tail: its 8-byte fields are addresses unless named here.
+TAIL_NON_ADDRESS_U64 = {"sys_spawn_ext_account": {"incarnation"}}
 # The record's tails (SPAWN_EXT_*, announced by ext_flags): each kernel tail
 # struct and its in-tree mirrors, held to the same rules as the record. The go
 # fork declares none until it sends one; a `type spawnExt<...> struct` it
@@ -76,9 +78,13 @@ GO_TAIL = re.compile(r"^\s*type\s+(spawnExt\w*)\s+struct\b", re.M)
 EXT_TAILS = [
     ("sys_spawn_ext_cwd", [("libt", "t_sys_spawn_ext_cwd", "c"),
                            ("libthyla-rs", "TSpawnExtCwd", "rust")]),
+    ("sys_spawn_ext_threads", [("libt", "t_sys_spawn_ext_threads", "c"),
+                               ("libthyla-rs", "TSpawnExtThreads", "rust")]),
     ("sys_spawn_ext_env", [("libt", "t_sys_spawn_ext_env", "c"),
                            ("libthyla-rs", "TSpawnExtEnv", "rust"),
                            ("pouch-env", "pouch_spawn_ext_env", "patch")]),
+    ("sys_spawn_ext_account", [("libt", "t_sys_spawn_ext_account", "c"),
+                               ("libthyla-rs", "TSpawnExtAccount", "rust")]),
 ]
 # Tail mirrors that live outside the MIRRORS files: pouch's env tail comes in its
 # own patch, after the one that mirrors the record.
@@ -93,7 +99,7 @@ POUCH_MIRROR_NAME = re.compile(
 # posix_spawn returns a refused tail's -T_E value as this libc's errno, which
 # holds only while the kernel's values are the Linux ones (docs/ERRORS.md).
 KERNEL_ERRNO = "kernel/include/thylacine/errno.h"
-POUCH_ERRNOS = {"T_E_2BIG": 7, "T_E_NOMEM": 12, "T_E_FAULT": 14, "T_E_INVAL": 22}
+POUCH_ERRNOS = {"T_E_2BIG": 7, "T_E_NOEXEC": 8, "T_E_LIBBAD": 80, "T_E_NOMEM": 12, "T_E_FAULT": 14, "T_E_INVAL": 22}
 
 # aarch64 LP64: every type here is naturally aligned (alignment == size).
 C_SIZES = {
@@ -348,8 +354,9 @@ def u64_class_errs(text, struct=None):
         wide = {name for name, size, count, _ in parse_fields(text, struct, "kernel", label)
                 if size == 8 and count == 1}
         return [f"{label}: {name} is 8 bytes but not named *_va (a user address) "
-                f"-- a tail carries addresses only, so name it *_va"
-                for name in sorted(wide) if not name.endswith("_va")]
+                f"-- name it *_va, or list it in TAIL_NON_ADDRESS_U64 if it is no address"
+                for name in sorted(wide)
+                if not name.endswith("_va") and name not in TAIL_NON_ADDRESS_U64.get(struct, ())]
     struct = main_struct
     wide = {name for name, size, count, _ in parse_fields(text, struct, "kernel", label)
             if size == 8 and count == 1}

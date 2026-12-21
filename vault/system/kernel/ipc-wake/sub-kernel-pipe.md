@@ -3,13 +3,13 @@ id: sub-kernel-pipe
 type: sub
 parent: moc-kernel-ipc-wake
 title: "pipe — the connected Spoor pair over a shared ring"
-code: ["kernel/pipe.c", "kernel/include/thylacine/pipe.h"]
+code: ["kernel/pipe.c", "kernel/include/thylacine/pipe.h", "kernel/test/test_pipe.c"]
 audit: hard
 guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-10-06
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -81,6 +81,13 @@ byte-transport under the 9P spoor-transport adapter.
   (one pipe, one inode; starts at 1 so the historical unset 0 stays
   distinguishable). `.seekable` stays false — fstat-able ≠ seekable
   (RW-4 R2-F2 decoupling, pinned by `sys_prw.pipe_not_seekable`).
+- `.may_back_mapping` unset (2026-11-13, audit round 30 F1; file mapping is
+  opt-in since vote 113): both mapping cores answer `ENODEV` for a pipe end, as Linux does for a FIFO. A file mapping is
+  kept in the Image cache with a Spoor reference, past the mapper and past
+  every close, so a mapped end would keep its ring alive: up to 65536 uncharged
+  rings per address space. A pipe has no bytes at an offset to map.
+  `pipe.backs_no_mapping` asks both cores through a Proc's handles and requires
+  the ring freed at the second close.
 
 ## Mechanism
 
@@ -132,18 +139,55 @@ A partial-failure path never exercises the close path's ref logic.
 
 ## Data structures
 
-`struct pipe_ring` — **56-byte header + 4096 buf, size-pinned**:
-magic, atomic `ref`, count/head/tail, two EOF flags, `r->lock`, and ONE
-embedded `poll_waiter_list` (`poll_list`, offset 40) — the whole waiter
-story, pollers and blocked readers/writers alike. (It was an 88-byte
-header with two single-waiter Rendezes until the multi-waiter lift
-replaced both with the 16-byte list.) The ring is kmalloc'd — 4152 bytes
-routes through the large path as an **order-1 (8 KiB) allocation**,
-~4 KiB slack per live pipe.
+`struct pipe_ring` — **152-byte header + 4096 buf, size-pinned**:
+magic, atomic `ref`, count/head/tail, two EOF flags, `r->lock`, the
+embedded `poll_waiter_list` `poll_list` (offset 40) — every poller and
+blocked reader/writer — and its deferred-walk record `poll_owed` (offset
+56), then the `room_list` (offset 96) and its record `room_owed` (offset
+112), which hold only the 9P transport's room hooks (vote M66). (It was an
+88-byte header with two single-waiter Rendezes until the multi-waiter lift
+replaced both with the 16-byte list; the records came in at 96, the room
+list at 152.) The ring is kmalloc'd — 4248 bytes routes through the large
+path as an **order-1 (8 KiB) allocation**, ~4 KiB slack per live pipe.
 `struct pipe_endpoint` — 16 B, SLUB-cached, `{magic, ring,
-is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level).
+is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests build only).
 
 ## Concurrency
+
+- **`pipe_frame_fits(write_end, need, pw)`** (vote M65, 2026-12-02): the 9P
+  transport's room sample for a pipe-backed mount's tx. Under `r->lock` it
+  answers whether a whole frame of `need` bytes fits (`PIPE_BUF_SIZE - count
+  >= need`, the `CNBFRAME` write's own test) or the next write fails at once
+  (either end hung up or closed, or not a pipe's write end), and files `pw` on
+  `r->room_list` with the sample, so a read that frees room after it walks
+  the hook. False for a frame larger than the ring. The 9P client's
+  back-pressured sender waits on it beside reply progress
+  ([[sub-kernel-ninep-client]]).
+- **The room list** (vote M66, 2026-12-03): `r->room_list` holds only those
+  room hooks, and only what frees room or fails the next write at once walks
+  it -- a read that drains bytes, either end's close and the hang-up, each
+  `poll_wake_deferred(&r->room_owed)` beside the `poll_list` walk -- never a
+  write, so a frame waiting for room sleeps through the stream queued ahead
+  of it (Plan 9's `Queue` keeps writers on `q->wr`, readers on `q->rr`).
+  `room_owed` is REF-owned like `poll_owed`. Witnesses (the 9P client's
+  back-pressure over two pipes): `spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, `spoor_transport.backpressured_send_fails_once_the_server_stops_reading` and
+  `spoor_transport.backpressured_self_pump_ends_at_a_death` (the hang-up's walk
+  is the only wake a self-pumping sender gets at a death), and
+  `poll.pipe_room_walk_under_a_client_lock_is_owed` (the hang-up's and the
+  write end's close's room walks owed under `c->lock`, each holding a ring
+  reference); test accessors `pipe_room_hooks_for_test`,
+  `pipe_bytes_for_test`, `pipe_ring_refs_for_test`; `pipe_fail_creates_for_test(n)`
+  refuses the next `n` `pipe_create` calls as a failed allocation would.
+- **The ring's list walk is a REF-owned deferred record** (the poll chunk,
+  2026-10-28, [[chg-2026-10-28-poll-hook-walks]]): all five `r->poll_list` walks are
+  `poll_wake_deferred(&r->poll_owed)`. A pipe that is a 9P transport's tx is
+  written (`CNBFRAME`) and hung up under the client's `c->lock`; there the walk
+  is owed and holds a ring reference (`pipe_defer_tryget`, CAS inc-not-zero)
+  until the drain drops it with `pipe_ring_unref`, factored from
+  `devpipe_close` -- so a ring whose ends both close under the lock outlives
+  them until it is walked (test
+  `poll.pipe_hangup_under_a_client_lock_owes_its_walk`). The ring header grew
+  by the 40-byte record (56 -> 96).
 
 - The ring ref is `__atomic` ACQ_REL (r15-b F234,
   [[fnd-r15b-f234]]): two CPUs closing the two endpoints
@@ -211,15 +255,16 @@ unregister.
 - `.seekable` must stay false and `size` must stay 0 (#96's two
   pinned properties).
 - The rollback ladder's aux-detach must precede the clunk.
+- `.may_back_mapping` must stay unset: a mapped end outlives every close.
 
 ## Seams
 
-- **No `SA_RESTART`.** A Linux reader or writer whose handler was
-  installed with `SA_RESTART` gets `-EINTR` where Linux would restart the
-  call — the documented DEGRADED gap (VIVARIUM 6.22). git's
-  `xread`/`xwrite` and busybox's `safe_read`/`safe_write` retry EINTR; an
-  unmodified program that relies on the restart does not. The item-11 seam this section carried (a pipe wait that only death
-  ended) closed with [[chg-2026-10-05-signal7-list]].
+- **`SA_RESTART` is the kernel's, since item 11c.** A pipe wait a caught note unwinds
+  with nothing moved answers `-T_E_INTR`, and the kernel re-issues the call under
+  `SA_RESTART`, for a Linux guest and a native table alike ([[sub-kernel-notes]]). A
+  native read or write of a pipe opts in by `native_note_class`. A write that moved
+  bytes returns its count. The item-11 seam this section carried (a pipe wait that only
+  death ended) closed with [[chg-2026-10-05-signal7-list]].
 
 The pouch `pipe(2)` translation landed long ago. The "multi-waiter
 direction queues (never needed — poll covers it)" this section once

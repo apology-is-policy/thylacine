@@ -33,16 +33,18 @@
 //                 a read lock, flock, fchmod and futimens. Before the lock it
 //                 reads what it saw at open, and once locked what the last
 //                 holder wrote.
-//   downgrade   : a write lock converted to a read lock lands the holder's
-//                 staged append first, so the reader it admits reads it.
+//   downgrade   : an append under a write lock is seen by a peer's open, which
+//                 lands the staged run itself (vote M23), and the reader the
+//                 conversion to a read lock admits reads it.
 //   whence      : SEEK_CUR locks the byte under a real cursor and SEEK_END the
 //                 byte before the end, neither moving the cursor.
 //   mapped      : a map holds no lock: a flock goes at the descriptor's last
 //                 close, whether the map went first or is still held. Each half
 //                 has a file of its own, since only a file's first map pins the
 //                 descriptor's own Spoor.
-//   mapped-write: a staged byte reaches the server at the last close while a
-//                 map of it is still held.
+//   mapped-write: a byte the map reads is on the server after the descriptor's
+//                 last close, while the map is still held, and another open
+//                 reads it.
 //   errors      : a write lock through a read-only descriptor and flock
 //                 LOCK_EX on one are EBADF, an OFD request with a pid and a
 //                 bad whence are EINVAL, a range past LLONG_MAX is EOVERFLOW,
@@ -407,14 +409,16 @@ static int leg_cached_inherited(int fd) {
     return 0;
 }
 
-// fd was born by its create, so its appends stage in the kernel. The child's
-// fstat shows the byte has not reached the server until the conversion lands it.
+// fd was born by its create, so its appends stage in the kernel, and a peer's open
+// lands the staged run before it looks (vote M23): the child, opening the file
+// while fd holds the write lock, sees the append. No open on the session sees a
+// staged run, so staging itself is the kernel suite's to pin.
 static int leg_downgrade(int fd) {
     off_t end = lseek(fd, 0, SEEK_END);
     if (end < 0) return fail("downgrade: lseek");
     if (lk(fd, F_SETLK, 'w', 0, 1) != 0) return fail("downgrade: F_SETLK WRLCK");
     if (write(fd, "y", 1) != 1) return fail("downgrade: the append");
-    if (child("size", num(0, end), 0, 0, 0, 0) != 0) return fail("downgrade: the append was not staged");
+    if (child("size", num(0, end + 1), 0, 0, 0, 0) != 0) return fail("downgrade: a peer's open does not see the append");
     if (lk(fd, F_SETLK, 'r', 0, 1) != 0) return fail("downgrade: the conversion");
     if (child("rbyte", num(0, end), "y", 0, 0, 0) != 0) return fail("downgrade: the reader it admitted does not read the append");
     printf("pouch-hello-locks: downgrade ok\n");
@@ -470,9 +474,10 @@ static int leg_mapped_write(void) {
     void *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, w, 0);
     if (m == MAP_FAILED) return fail("mapped-write: mmap");
     if (*(volatile char *)m != 'z') return fail("mapped-write: the map does not read the staged byte");
-    if (child(FILE_M3, "size", "0", 0, 0, 0) != 0) return fail("mapped-write: the byte was not staged");
+    // No look from another open before the close: it would land the staged byte
+    // itself (vote M23). Staging itself is the kernel suite's to pin.
     if (close(w) != 0) return fail("mapped-write: close");
-    if (child(FILE_M3, "size", "1", 0, 0, 0) != 0) return fail("mapped-write: the byte stayed staged past the last close");
+    if (child(FILE_M3, "size", "1", 0, 0, 0) != 0) return fail("mapped-write: the byte is not on the server after the last close");
     if (child(FILE_M3, "rbyte", "0", "z", 0, 0) != 0) return fail("mapped-write: another open does not read the byte");
     if (munmap(m, 4096) != 0) return fail("mapped-write: munmap");
     if (unlink(FILE_M3) != 0) return fail("mapped-write: unlink");

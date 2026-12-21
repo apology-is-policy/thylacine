@@ -38,6 +38,7 @@ cpus=4
 mem_mib="${THYLACINE_MEM_MIB:-2048}"
 gdb_flags=()
 share_flags=()
+no_share=0
 snapshot=""
 extra_qemu_args=()
 
@@ -59,7 +60,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --no-share)
-            share_flags=()
+            no_share=1
             shift
             ;;
         --snapshot)
@@ -310,9 +311,16 @@ fi
 # pointer (EV_REL deltas -- mouse-look). QEMU's input routing sends rel
 # events to it uniquely (the tablet's handler masks BTN|ABS only; the
 # wheel rides BTN), so an untargeted QMP `rel` injection is deterministic.
-# Host frontends feed it only in relative/grabbed modes -- cocoa with a
-# tablet present sends absolute always (isAbsoluteEnabled), which is why
-# tapestryd ALSO synthesizes rel deltas from consecutive abs motion.
+# Host frontends feed it only in relative/grabbed modes, and which mode a
+# frontend is in is its console's: QEMU goes by the pointer device bound
+# to the console, or with none bound by the one whose driver came up last
+# (ui/input.c, qemu_input_is_absolute), which in a guest of ours is this
+# mouse. Read that way cocoa turns relative once the guest's mouse is up
+# (ui/cocoa.m asks qemu_input_is_absolute of its console), and holds the
+# Mac's pointer from then if it is in the window already, or else from the
+# next click in it; that has not been looked at in a cocoa window.
+# tapestryd ALSO synthesizes rel deltas from consecutive abs motion, for a
+# frontend that stays absolute.
 # ORDERING IS LOAD-BEARING (mouse_flags expands AFTER gpu+rng, never
 # here): qemu-virt PCI INTx has only FOUR shared lines ((slot+pin)%4)
 # and KObj_IRQ is exclusive-per-INTID, so the IRQ-CLAIMING functions
@@ -399,16 +407,34 @@ if [[ "${THYLACINE_NO_GPU:-0}" != "1" && "${THYLACINE_DISPLAY:-none}" != "consol
     # head (the ls-gfx-live #31 leg). cocoa keeps the canonical device set
     # (its View menu switches consoles interactively).
     # Drop the vestigial MMIO gpu ONLY when a real display backend binds
-    # QemuConsole 0 (vnc/egl-headless/dbus-gl, and gpu->cocoa): there gpu0 must
-    # take console 0, and gpu-mmio0 would squat it. gpu-headless is -nographic
+    # QemuConsole 0 (vnc/egl-headless/dbus-gl/dbus/app, and gpu->cocoa): there
+    # gpu0 must take console 0, and gpu-mmio0 would squat it. gpu-headless is -nographic
     # (NO backend), so QEMU only maintains a console surface for a BOUND scanout
     # -- keep gpu-mmio0 (exactly the default -nographic device set) or gpu0's
     # scanout gets no surface and aurora waits forever for its first present.
-    if [[ "${THYLACINE_DISPLAY:-none}" == vnc:* || "${THYLACINE_DISPLAY:-none}" == "egl-headless" \
-       || "${THYLACINE_DISPLAY:-none}" == "dbus-gl" || "${THYLACINE_DISPLAY:-none}" == "gpu" ]]; then
+    if [[ "${THYLACINE_DISPLAY:-none}" == vnc:* || "${THYLACINE_DISPLAY:-none}" == "vnc-unix" || "${THYLACINE_DISPLAY:-none}" == "egl-headless" \
+       || "${THYLACINE_DISPLAY:-none}" == "dbus-gl" || "${THYLACINE_DISPLAY:-none}" == "gpu" \
+       || "${THYLACINE_DISPLAY:-none}" == "dbus" || "${THYLACINE_DISPLAY:-none}" == "app" ]]; then
         gpu_flags=(
             -device "$gpu_dev,id=gpu0,disable-legacy=on$gpu_res$pci_gpu_addr"
         )
+    fi
+    # The Mac app's posture binds the tablet to the display the app draws. The app addresses a
+    # click to gpu0, and QEMU hands a console's own device all of an event, the place and the
+    # button as one report; with the tablet bound to nothing the place goes to the tablet and
+    # the button to the mouse (the handler taking BTN whose driver came up last), and QEMU hands
+    # the mouse its report first: a guest can see the press before the move to its place. A bind
+    # to a display that does not exist yet fails without a word, so here the tablet is declared
+    # after gpu0: gpu0 is one PCI slot lower than in the other postures and the tablet one
+    # higher (the NIC, the sound card and the GPU stay on three INTx lines). Only here, because
+    # an unaddressed QMP `abs` finds no handler on a machine whose tablet is bound to a display,
+    # and the gates inject unaddressed.
+    if [[ "${THYLACINE_DISPLAY:-none}" == "app" && "${THYLACINE_NO_INPUT:-0}" != "1" ]]; then
+        input_flags=(
+            -device "virtio-keyboard-device,id=kbd0"
+            -device "virtio-keyboard-pci,id=kbd-pci0,disable-legacy=on"
+        )
+        gpu_flags+=(-device "virtio-tablet-pci,id=tab-pci0,disable-legacy=on,display=gpu0,head=0")
     fi
 fi
 # The cocoa backend under HiDPI: zoom-to-fit maps the (doubled) guest
@@ -436,12 +462,10 @@ fi
 if [[ "${THYLACINE_FULL_GRAB:-1}" != "0" ]]; then
     cocoa_display="$cocoa_display,full-grab=on"
 fi
-# show-cursor=on draws the HOST pointer over the window. A STOPGAP, not the
-# fix: tapestryd sets up the virtio-gpu cursor queue but never issues
-# UPDATE_CURSOR, so the guest draws no pointer of its own and one is
-# invisible on VNC or any other display. Drop this once the guest does.
-# THYLACINE_SHOW_CURSOR=0 opts out.
-if [[ "${THYLACINE_SHOW_CURSOR:-1}" != "0" ]]; then
+# Halcyon supplies its own pointer through Lictor's cursor plane. Showing
+# another host arrow would mask guest-pointer failures and duplicate it.
+# The explicit override is useful only for diagnosing an older guest image.
+if [[ "${THYLACINE_SHOW_CURSOR:-0}" != "0" ]]; then
     cocoa_display="$cocoa_display,show-cursor=on"
 fi
 
@@ -482,7 +506,7 @@ fi
 # 9P host share — appears at /host inside the guest once the 9P client lands
 # (P1-A: no client yet, so the QEMU virtfs entry is benign overhead). Per
 # TOOLING.md §4 (the hot-reload mechanism). Default-on; --no-share disables.
-if [[ ${#share_flags[@]} -eq 0 ]] && [[ "${THYLACINE_NO_SHARE:-0}" != "1" ]]; then
+if [[ "$no_share" != 1 && "${THYLACINE_NO_SHARE:-0}" != "1" ]]; then
     mkdir -p "$REPO_ROOT/share"
     share_flags=(
         -virtfs "local,path=$REPO_ROOT/share,mount_tag=host0,security_model=none,id=host0"
@@ -570,6 +594,21 @@ fi
 #                             (headless live-display; the ls-gfx-live #31
 #                             leg -- gpu-mmio0 is dropped so gpu0 binds
 #                             QemuConsole 0, see gpu_flags above)
+#   THYLACINE_DISPLAY=app     the Mac app's display (docs/MAC-RUNNER.md 4.2):
+#                             QEMU opens no window; the app attaches over
+#                             a QMP socket and draws gpu0 itself. The gpu
+#                             deployment, so serial goes quiet after boot.
+#                             The app keeps the monitor it attaches through
+#                             for as long as it runs, and a monitor serves
+#                             one client at a time: attach it to
+#                             build/qmp-gate.sock, and the tools' default,
+#                             build/qmp.sock, stays theirs.
+#   THYLACINE_DISPLAY=dbus    the same display with serial left live, for a
+#                             test that logs in over serial and looks at
+#                             the picture through a D-Bus client. The
+#                             tablet is bound to nothing here, as in every
+#                             posture but app: a run that tries the app's
+#                             pointer uses app.
 case "${THYLACINE_DISPLAY:-none}" in
     none)  display_flags=(-nographic) ;;
     # DISPLAY-MODES.md the two production postures. console (mode 1): serial is
@@ -587,6 +626,13 @@ case "${THYLACINE_DISPLAY:-none}" in
     # mode 1a; cocoa is the operator-facing one.
     gpu-headless) display_flags=(-nographic) ;;
     cocoa) display_flags=(-display "$cocoa_display") ;;
+    vnc-unix)
+        if [[ -z "${THYLACINE_VNC_SOCKET:-}" ]]; then
+            echo "run-vm.sh: vnc-unix requires THYLACINE_VNC_SOCKET" >&2
+            exit 2
+        fi
+        display_flags=(-display "vnc=unix:$THYLACINE_VNC_SOCKET")
+        ;;
     vnc:*) display_flags=(-display "vnc=127.0.0.1:${THYLACINE_DISPLAY#vnc:}") ;;
     # Headless GL for the Warp arc: needs a Linux host with an openable DRM
     # render node (docs/GPU-HOST-SETUP.md; tools/gl-host-probe.sh rung 6 is
@@ -611,13 +657,20 @@ case "${THYLACINE_DISPLAY:-none}" in
     # (no screendump, no VNC): it is the lane for measuring the guest's own
     # present costs, and only that.
     dbus-gl) display_flags=(-display dbus,p2p=on,gl=on) ;;
-    *)     echo "run-vm.sh: unknown THYLACINE_DISPLAY='${THYLACINE_DISPLAY}' (none|console|gpu|gpu-headless|cocoa|vnc:N|egl-headless|dbus-gl)" >&2
+    # The 2D D-Bus display a client attaches to (the Mac app, or a probe): QMP
+    # `getfd` + `add_client` hand it one end of a socket pair, and it registers
+    # a listener on console 0. No GL, so the scanout is the guest's 2D resource
+    # and QMP screendump still reads it. `dbus` is testing-hybrid; `app` is the
+    # gpu deployment (the token below) on the same backend.
+    dbus|app) display_flags=(-display dbus,p2p=on) ;;
+    *)     echo "run-vm.sh: unknown THYLACINE_DISPLAY='${THYLACINE_DISPLAY}' (none|console|gpu|gpu-headless|cocoa|vnc:N|vnc-unix|egl-headless|dbus-gl|dbus|app)" >&2
            exit 2 ;;
 esac
 
-# -cpu model + GIC version default off the chosen accel. HVF wants -cpu host +
-# GICv2: its emulated GICv3 distributor MMIO trips an `isv` data-abort assert,
-# and the GICv2 MMIO CPU interface is the HVF-on-Apple enabler (Lazarus W2). KVM
+# -cpu model + GIC version default off the chosen accel. HVF gets -cpu host +
+# GICv2, the configuration its scenario fleet was measured on (Lazarus W2);
+# THYLACINE_GIC=3 works under HVF too, QEMU's emulated GICv3 and ITS included,
+# and is what QEMU 11.1's in-kernel HVF irqchip requires. KVM
 # (Linux hosts, e.g. thyla-pi) wants -cpu host + gic-version=host so the guest
 # GIC is the in-kernel one matching the silicon (GIC-400 = v2 on BCM2711 -- the
 # kernel autodetects v2-vs-v3 from DTB either way). TCG wants -cpu max (full
@@ -730,19 +783,52 @@ fi
 if [[ "${THYLACINE_VIEWTEST:-0}" == "1" ]]; then
     append_tokens+=("thylacine.viewtest")
 fi
+# Test lever (ls-gpu-dead): a test-mode tapestryd arms lictor to latch the GPU
+# engine dead when a 97x89 surface retires, the state a command that missed
+# its synchronous deadline leaves. Gated off by default.
+if [[ "${THYLACINE_TEST_LATCH_DEAD:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-latch-dead")
+fi
+# Test lever (ls-graphical-sak-chained): a test-mode tapestryd has lictor make the
+# next two trusted takeovers wait twice in series. Gated off by default.
+if [[ "${THYLACINE_TEST_LATCH_CHAINED:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-latch-chained")
+fi
+# Test lever (ls-graphical-sak-blank): a test-mode tapestryd has lictor refuse the next
+# trusted episode's rebind of its frame, so the seat returns to a blank output. Gated off
+# by default.
+if [[ "${THYLACINE_TEST_LATCH_RESTORE:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-latch-restore")
+fi
+# Test lever (ls-gpu-sever): a test-mode tapestryd loses its own transport to
+# lictor at the create of a 61x53 surface, so its GPU client latches failed with
+# no news from the broker. Gated off by default.
+if [[ "${THYLACINE_TEST_GPU_SEVER:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-gpu-sever")
+fi
+# Test levers: a test-mode halcyond holds session start at each window a chord can
+# land in (ls-graphical-sak-start), or fails with its first Join unread
+# (ls-graphical-sak-unread). Gated off by default.
+if [[ "${THYLACINE_TEST_SEAT_START:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-seat-start")
+fi
+if [[ "${THYLACINE_TEST_SEAT_UNREAD:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-seat-unread")
+fi
 # DISPLAY-MODES.md the display-mode signal. The kernel has no cmdline parser;
 # the guest reads this back through /hw/chosen/bootargs (aurora, joey). Only the
 # two EXPLICIT production values emit it -- the testing-hybrid backends
-# (cocoa/vnc/egl-headless/dbus-gl) and the -nographic default stay tokenless so
+# (cocoa/vnc/egl-headless/dbus-gl/dbus) and the -nographic default stay tokenless so
 # serial keeps flowing and no existing gate churns. Substring-matched by both
 # readers, so the full key=value token discriminates console from gpu.
 case "${THYLACINE_DISPLAY:-none}" in
     console)            append_tokens+=("thylacine.display=console") ;;
-    gpu|gpu-headless)   append_tokens+=("thylacine.display=gpu") ;;
+    gpu|gpu-headless|app) append_tokens+=("thylacine.display=gpu") ;;
 esac
 # HALCYON-SCALE 3 (SC-5): the platform's scale declaration. QEMU's synthetic
-# EDID claims 100 DPI at any size (cocoa passes no physical size; virtio-gpu
-# has no DPI property), so a HiDPI scanout derived 100 and cost four chords
+# EDID claims 100 DPI at any size (the guest of a cocoa window is told no
+# physical size at its start; virtio-gpu has no DPI property), so a HiDPI
+# scanout derived 100 and cost four chords
 # per boot. THYLACINE_SCALE=<pct> declares it (tapestryd reads the token at
 # boot; one of 100/125/150/175/200, anything else is said and ignored);
 # THYLACINE_HIDPI=1 implies 200 unless THYLACINE_SCALE says otherwise.
@@ -753,10 +839,6 @@ if [[ -z "$scale_decl" && "${THYLACINE_HIDPI:-0}" != "0" ]]; then
 fi
 if [[ -n "$scale_decl" ]]; then
     append_tokens+=("thylacine.scale=${scale_decl}")
-fi
-append_flags=()
-if (( ${#append_tokens[@]} > 0 )); then
-    append_flags=(-append "${append_tokens[*]}")
 fi
 
 # Nocturne N-1 (docs/NOCTURNE.md section 4.3): the virtio-sound function
@@ -803,6 +885,22 @@ if [[ "${THYLACINE_NO_AUDIO:-0}" != "1" ]]; then
     audio_flags+=(-device "virtio-sound-pci,id=snd-pci0,audiodev=snd0,streams=$snd_streams,disable-legacy=on$pci_sound_addr")
 fi
 
+# THYLACINE_MAC_LINE=<socket path>: the line to the Mac (docs/MAC-RUNNER.md 4.4). A virtio
+# console function whose one port, org.thylacine.mac, is a unix socket QEMU listens on (one
+# client at a time, taken again after a disconnect); the Mac app, or tools/mac-app-fake.py,
+# connects to it. The guest's usr/virtio-serial posts /srv/mac. Launched after every other
+# PCI function, so it moves none of their slots.
+mac_flags=()
+if [[ -n "${THYLACINE_MAC_LINE:-}" ]]; then
+    case "$THYLACINE_MAC_LINE" in
+        *,*) echo "run-vm.sh: THYLACINE_MAC_LINE cannot hold a comma, QEMU's option separator: '$THYLACINE_MAC_LINE'" >&2
+             exit 2 ;;
+    esac
+    mac_flags=(-chardev "socket,id=mac,path=$THYLACINE_MAC_LINE,server=on,wait=off"
+               -device "virtio-serial-pci,id=mac-pci0,max_ports=2,disable-legacy=on"
+               -device "virtserialport,chardev=mac,name=org.thylacine.mac,nr=1")
+fi
+
 # THYLACINE_QEMU_EXTRA: whitespace-separated arguments appended verbatim, for a
 # caller that cannot reach this script's own argv (the interactive gates spawn
 # it with a fixed command line). The diagnostic lever: e.g.
@@ -812,12 +910,104 @@ if [[ -n "${THYLACINE_QEMU_EXTRA:-}" ]]; then
     extra_qemu_args+=("${_env_extra[@]}")
 fi
 
+# What this boot attached, declared to the kernel as bootargs words, one per
+# instance (vote 17). QEMU's virt machine always has 32 virtio-mmio slots and an
+# empty one reads DeviceID 0, and a PCI scan or a DTB read can miss a device the
+# same way, so only the launcher knows what it asked for: a kernel test FAILS
+# when what it needs was declared and is absent, or is present undeclared, and
+# skips (counted) when it was not declared. Derived from every -device and
+# -virtfs argument QEMU is given, extras included, so it cannot drift from them:
+# thylacine.virtio-<kind> per virtio-mmio device and thylacine.virtio-pci-<kind>
+# per virtio PCI function, where the kind names the virtio DeviceID, not the
+# model (keyboard, mouse, tablet, multitouch and input-host are input; gpu-gl
+# and gpu-rutabaga are gpu), and -virtfs is the virtio-9p PCI function it makes.
+# QEMU also makes devices from -drive (unless if=none or if=pflash), -hd[a-d],
+# -cdrom, -nic and -net, and takes a -device as JSON or with driver= after
+# another key; the extras may use none of these, since the walk could not
+# declare what they attach.
+_prev=
+for _arg in ${extra_qemu_args[@]+"${extra_qemu_args[@]}"}; do
+    _implicit=
+    case "${_prev#-}" in
+        -drive|drive)
+            case ",$_arg," in *,if=none,*|*,if=pflash,*) ;; *) _implicit=1 ;; esac ;;
+        -hd[a-d]|hd[a-d]|-cdrom|cdrom) _implicit=1 ;;
+        -nic|nic|-net|net) [[ "$_arg" == none ]] || _implicit=1 ;;
+        -device|device)
+            _spec=${_arg%%,*}
+            [[ "$_arg" != \{* && ( "$_spec" != *=* || "$_spec" == driver=* ) ]] || _implicit=1 ;;
+    esac
+    if [[ -n "$_implicit" ]]; then
+        echo "run-vm.sh: '$_prev $_arg' attaches a device the launcher cannot declare;" \
+             "attach it with -device (a -drive if=none or -netdev backend beside it)" >&2
+        exit 2
+    fi
+    _prev=$_arg
+done
+# THYLACINE_NO_RNG=1 attaches neither: on a CPU without RNDR (HVF, -cpu
+# cortex-a72) the kernel then has no strong entropy and refuses userspace
+# (vote 18; tools/test-fault.sh no_entropy). Like THYLACINE_NO_GPU, it moves
+# every PCI function after rng_pci0 up a slot (audio, the mouse, the share,
+# any extra). That puts the sound function on the NIC's INTx line (slot 5),
+# which matters only where INTx is used (THYLACINE_ITS=off): there, add
+# THYLACINE_NO_AUDIO=1.
+rng_flags=()
+if [[ "${THYLACINE_NO_RNG:-0}" != "1" ]]; then
+    rng_flags=(-device virtio-rng-device,id=rng0 -device virtio-rng-pci,id=rng_pci0)
+fi
+_prev=
+for _arg in ${pool_flags[@]+"${pool_flags[@]}"} ${disk_flags[@]+"${disk_flags[@]}"} \
+            ${net_flags[@]+"${net_flags[@]}"} ${input_flags[@]+"${input_flags[@]}"} \
+            ${gpu_flags[@]+"${gpu_flags[@]}"} ${rng_flags[@]+"${rng_flags[@]}"} ${audio_flags[@]+"${audio_flags[@]}"} \
+            ${mouse_flags[@]+"${mouse_flags[@]}"} ${display_flags[@]+"${display_flags[@]}"} \
+            ${share_flags[@]+"${share_flags[@]}"} ${mac_flags[@]+"${mac_flags[@]}"} ${extra_qemu_args[@]+"${extra_qemu_args[@]}"}; do
+    if [[ "$_prev" == -device || "$_prev" == --device ]]; then
+        _spec=${_arg%%,*}
+        _spec=${_spec#driver=}
+        _spec=${_spec%-non-transitional}
+        _spec=${_spec%-transitional}
+        case "$_spec" in
+            virtio-*-device) _bus=; _kind=${_spec#virtio-}; _kind=${_kind%-device} ;;
+            virtio-*-pci)    _bus=pci-; _kind=${_spec#virtio-}; _kind=${_kind%-pci} ;;
+            *)               _kind= ;;
+        esac
+        case "$_kind" in
+            keyboard|mouse|tablet|multitouch|input-host) _kind=input ;;
+            gpu-gl|gpu-rutabaga) _kind=gpu ;;
+        esac
+        [[ -z "$_kind" ]] || append_tokens+=("thylacine.virtio-$_bus$_kind")
+    elif [[ "$_prev" == -virtfs || "$_prev" == --virtfs ]]; then
+        append_tokens+=("thylacine.virtio-pci-9p")
+    fi
+    _prev=$_arg
+done
+if [[ "$cpus" =~ ^[0-9]+$ ]] && (( cpus >= 2 )); then
+    append_tokens+=("thylacine.smp")
+fi
+# An MSI controller, when the launcher can know the machine has one: GICv2
+# always carries a v2m frame, and GICv3 under TCG an ITS unless its=off. Under
+# hvf with its=auto a GICv3 machine has one either way: QEMU's own GICv3 brings
+# the ITS, and Apple's in-kernel one (QEMU 11.1), which has no ITS, makes the
+# machine add the v2m frame. Under KVM, and under hvf with its=on, the ITS
+# depends on what the host supports, which the launcher cannot see, so nothing
+# is declared and the MSI tests do not require it.
+case "$gicv:${THYLACINE_ITS:-auto}:$accel" in
+    2:*|3:on:tcg|3:auto:tcg|3:auto:hvf) append_tokens+=("thylacine.msi") ;;
+esac
+append_flags=()
+if (( ${#append_tokens[@]} > 0 )); then
+    append_flags=(-append "${append_tokens[*]}")
+fi
+
 # Canonical QEMU flags per TOOLING.md §3.
 #
 # disk_flags (P4-Ic5b2) comes BEFORE virtio-rng-device because QEMU
 # assigns virtio-mmio slots in reverse-creation order, so the first
 # -device lands at slot 31. virtio-blk-probe scans 0..31 either way;
 # the ordering keeps slot 31 conventionally the "primary device."
+# The guest MMIO drivers require VirtIO 1.0 (transport version 2).
+# QEMU builds can default to legacy transport; pin the device contract on
+# every host instead of relying on a distributor-specific default.
 # QEMU 11.1 moved HVF's default irqchip into the host kernel (Apple's vGIC,
 # GICv3 only) and refuses a GICv2 machine there. The userspace irqchip still
 # offers v2, and only the -accel spelling can ask for it -- it cannot be
@@ -835,6 +1025,7 @@ if [[ "$accel" == hvf && "$gicv" == 2 ]]; then
     fi
 fi
 exec qemu-system-aarch64 \
+    -global virtio-mmio.force-legacy=false \
     ${accel_flags[@]+"${accel_flags[@]}"} \
     -machine "virt,gic-version=$gicv$machine_accel$its_machine_opt" \
     -cpu "$cpu" \
@@ -848,8 +1039,7 @@ exec qemu-system-aarch64 \
     ${net_flags[@]+"${net_flags[@]}"} \
     ${input_flags[@]+"${input_flags[@]}"} \
     ${gpu_flags[@]+"${gpu_flags[@]}"} \
-    -device virtio-rng-device,id=rng0 \
-    -device virtio-rng-pci,id=rng_pci0 \
+    ${rng_flags[@]+"${rng_flags[@]}"} \
     ${audio_flags[@]+"${audio_flags[@]}"} \
     ${mouse_flags[@]+"${mouse_flags[@]}"} \
     ${display_flags[@]+"${display_flags[@]}"} \
@@ -858,4 +1048,5 @@ exec qemu-system-aarch64 \
     ${qmp_flags[@]+"${qmp_flags[@]}"} \
     ${gdb_flags[@]+"${gdb_flags[@]}"} \
     ${share_flags[@]+"${share_flags[@]}"} \
+    ${mac_flags[@]+"${mac_flags[@]}"} \
     ${extra_qemu_args[@]+"${extra_qemu_args[@]}"}

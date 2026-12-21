@@ -117,14 +117,23 @@ static bool slot_available(const struct p9_session *s) {
 
 static struct p9_outstanding *entry(struct p9_session *s, u32 t);
 
+// A reservation is made at the build, before the frame is pushed: it starts
+// unsent, and the push marks it on the wire (p9_session_mark_sent).
 static void slot_reserve(struct p9_session *s, u16 t) {
-    entry(s, t)->holds_slot = true;
+    struct p9_outstanding *e = entry(s, t);
+    e->holds_slot  = true;
+    e->slot_unsent = true;
     s->n_reserved_slots++;
+    s->n_unsent_slots++;
 }
 
 static void slot_release(struct p9_session *s, u16 t) {
     struct p9_outstanding *e = entry(s, t);
     if (!e->holds_slot) return;
+    if (e->slot_unsent) {
+        e->slot_unsent = false;
+        s->n_unsent_slots--;
+    }
     e->holds_slot = false;
     s->n_reserved_slots--;
 }
@@ -165,7 +174,9 @@ static void entry_zero(struct p9_outstanding *e) {
     e->awaiting_flush = false;
     e->owner_waits    = false;
     e->abandoned      = false;
+    e->sent           = false;
     e->holds_slot     = false;
+    e->slot_unsent    = false;
     e->flush_oldtag   = 0;
     e->walk_nwname    = 0;
     e->flush_tag      = 0;
@@ -315,6 +326,7 @@ int p9_session_init(struct p9_session *s, u32 root_fid, u32 msize) {
     for (size_t i = 0; i < P9_SESSION_MAX_FIDS; i++) s->bound_fids[i] = 0;
     s->n_bound_fids     = 0;
     s->n_reserved_slots = 0;
+    s->n_unsent_slots   = 0;
     for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&s->tags0.e[i]);
     s->tags0.n_active   = 0;
     s->tags0.n_sync     = 0;
@@ -342,6 +354,7 @@ void p9_session_destroy(struct p9_session *s) {
     s->state            = P9_SESS_CLOSED;
     s->n_bound_fids     = 0;
     s->n_reserved_slots = 0;
+    s->n_unsent_slots   = 0;
     for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&s->tags0.e[i]);
     s->tags0.n_active   = 0;
     s->tags0.n_sync     = 0;
@@ -1205,6 +1218,13 @@ static int dispatch_rversion(struct p9_session *s,
     int rc = p9_parse_rversion(rmsg, len, &tag, &msize, &version_ptr, &version_len);
     if (rc < 0) return -1;
     if (tag != P9_NOTAG) return -1;
+    // AS-R1: parsing a version string is not agreement on the dialect. This
+    // engine only implements 9P2000.L. Refuse before publishing VERSIONED;
+    // otherwise an "unknown" reply can enable .L operations on a non-.L peer.
+    if (version_len != sizeof(P9_DEFAULT_VERSION)) return -1;
+    for (size_t i = 0; i < sizeof(P9_DEFAULT_VERSION); i++)
+        if (version_ptr[i] != P9_DEFAULT_VERSION[i]) return -1;
+    if (msize < P9_HDR_LEN || s->msize < P9_HDR_LEN) return -1;
     // Negotiate down: per spec the server's msize is the final value.
     s->negotiated_msize  = (msize <= s->msize) ? msize : s->msize;
     s->state             = P9_SESS_VERSIONED;
@@ -1293,7 +1313,7 @@ static int apply_rmsg(struct p9_session *s, struct p9_outstanding *op,
         if (tag_check != tag) return -1;
         // Per 9P2000.L: bind new_fid into the fid table at Rwalk time
         // (server-side WalkBindsWithCurrentGen — see
-        // `stratum/v2/docs/reference/20-9p.md` §"fid.tla composition"), and only
+        // `stratum/docs/reference/20-9p.md` §"fid.tla composition"), and only
         // for a full walk: a shorter one bound nothing on the server, and its
         // caller, which asked for every name, reports the walk failed.
         if (nwqid != op->walk_nwname) {
@@ -1646,6 +1666,41 @@ bool p9_session_has_free_tag(struct p9_session *s) {
     return alloc_tag(s, false) >= 0;
 }
 
+// The client asks before a walk that names a new fid, so the walk reads while a
+// reply is owed, parks while every reserved slot's frame is still off the wire,
+// and fails ENFILE when only bound fids fill the table (ARCH 21.12). A foreign
+// or destroyed session (bad magic) reads FULL; the client checks c->dead first.
+enum p9_slot_room p9_session_slot_room(const struct p9_session *s) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return P9_SLOT_FULL;
+    if (slot_available(s)) return P9_SLOT_FREE;
+    if (s->n_reserved_slots > s->n_unsent_slots) return P9_SLOT_OWED;
+    return s->n_reserved_slots > 0 ? P9_SLOT_STAGED : P9_SLOT_FULL;
+}
+
+// One call per push records both: the frame may now be answered, and a slot it
+// holds is owed that answer.
+bool p9_session_mark_sent(struct p9_session *s, u16 tag) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return false;
+    struct p9_outstanding *e = entry(s, tag);
+    if (!e || !e->active) return false;
+    e->sent = true;
+    if (!e->holds_slot || !e->slot_unsent) return false;
+    e->slot_unsent = false;
+    s->n_unsent_slots--;
+    return true;
+}
+
+int p9_session_reserve_tags(struct p9_session *s, u32 tags) {
+    if (!s || s->magic != P9_SESSION_MAGIC || !tags || tags > P9_TAG_LIMIT) return -1;
+    while (s->n_chunks * P9_TAG_CHUNK < tags)
+        if (grow(s) < 0) return -1;
+    // The last chunk holds 0xFFFF, NOTAG, which names no request: the table
+    // stops below it, as an unreserved one does.
+    u32 end = s->n_chunks * P9_TAG_CHUNK;
+    s->tag_limit = end < P9_TAG_LIMIT ? end : P9_TAG_LIMIT;
+    return 0;
+}
+
 bool p9_session_has_flush_tag(struct p9_session *s) {
     if (!s) return false;
     if (s->magic != P9_SESSION_MAGIC) return false;
@@ -1708,6 +1763,7 @@ void p9_session_mark_async(struct p9_session *s, u16 tag) {
     s->n_async++;
 }
 
+#ifdef KERNEL_TESTS
 size_t p9_session_n_bound_fids(const struct p9_session *s) {
     if (!s) return 0;
     if (s->magic != P9_SESSION_MAGIC) return 0;
@@ -1719,3 +1775,10 @@ size_t p9_session_n_reserved_slots(const struct p9_session *s) {
     if (s->magic != P9_SESSION_MAGIC) return 0;
     return s->n_reserved_slots;
 }
+
+size_t p9_session_n_unsent_slots(const struct p9_session *s) {
+    if (!s) return 0;
+    if (s->magic != P9_SESSION_MAGIC) return 0;
+    return s->n_unsent_slots;
+}
+#endif // KERNEL_TESTS

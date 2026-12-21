@@ -112,6 +112,55 @@ proc lc_pool_has {label} {
     return [expr {[lsearch -exact [split [string trim $labels] " "] $label] >= 0}]
 }
 
+# Refuse, BEFORE the boot, an image whose pool cannot run this scenario, naming
+# the lever that bakes what is missing. Without it the wrong image boots for the
+# whole budget and fails as something else: a Halcyon-session pool reached login
+# and timed out at "shell never came up", a clade-less one at "no composed-entry
+# line within 900s". `needs` holds `shell` (login must reach ut on the serial
+# console) and payload labels the pool must hold (CLADE, GLQUAKE, QUAKE, ...). Every
+# answer comes from build/pool-contents, so an absent record refuses: there is
+# nothing to tell "not baked" from "not recorded".
+proc lc_require_image {needs} {
+    set m [file join $::lc_repo build pool-contents]
+    if {![file readable $m]} {
+        lc_refuse "no bake record ($m), so nothing says what this pool holds -- re-bake, and on a GL host re-sync (tools/warp-host.sh sync ships it)"
+    }
+    set fh [open $m r]
+    set body [read $fh]
+    close $fh
+    if {![regexp -line {^payloads=(.*)$} $body -> labels]} {
+        lc_refuse "$m has no payloads= line, so this pool's populate never finished -- re-bake"
+    }
+    set labels [split [string trim $labels] " "]
+    foreach need $needs {
+        if {$need eq "shell"} {
+            if {[lsearch -exact $labels SESSION] >= 0} {
+                lc_refuse "this pool boots the Halcyon session (HALCYON_SESSION=y bakes /lib/halcyon/session): login starts halcyond, never a serial shell -- a shell gate needs tools/build.sh kernel --config ci"
+            }
+        } elseif {[lsearch -exact $labels $need] < 0} {
+            switch -- $need {
+                CLADE      { set how "THYLACINE_BAKE_CLADE=1 with build/clade/stage staged (tools/forage.sh clade)" }
+                GLQUAKE    { set how "THYLACINE_BAKE_CLADE=1 over a clade stage assembled with build/clade/gl/tyr-glquake present" }
+                VIRGLPROVE { set how "THYLACINE_BAKE_CLADE=1 over a clade stage assembled with build/clade/gl/virgl-prove present" }
+                QUAKE      { set how "build/quake/stage/id1/pak0.pak staged before the bake" }
+                default    { set how "the bake lever for $need" }
+            }
+            lc_refuse "this pool has no $need payload (payloads: [join $labels { }]) -- bake it with $how"
+        }
+    }
+    lc_step "image holds: $needs"
+}
+
+# A refusal before any VM exists: none of lc_fail's VM evidence applies, and its
+# infra check would misreport "the VM never started" as the cause. The IMAGE:
+# marker tells test-interactive.sh that no retry can change the verdict.
+proc lc_refuse {msg} {
+    lc_step "REFUSED: $msg"
+    lc_step "IMAGE: $msg"
+    send_user "\nLS-CI FAIL: image refused: $msg\n"
+    exit 1
+}
+
 proc lc_step {msg} {
     if {[info exists ::env(LS_CI_STEPS)]} {
         catch {
@@ -513,11 +562,20 @@ proc lc_boot {} {
     # console (incl. the qemu monitor mux) rides a UNIX SOCKET, bridged into
     # the expect pty by serial-bridge.py -- a bounded-park pump whose periodic
     # re-entry level-checks the pty, immune to lost wakeups by construction.
-    # LS_CI_TRANSPORT=pty forces the direct spawn (Linux CI / A-B debugging);
-    # LS_CI_TRANSPORT=sock forces the bridge anywhere.
+    #
+    # Linux takes the socket too (2026-10-29). A pty is the serial's only
+    # buffer there, and expect drains it only inside an `expect`: while a
+    # scenario types long lines (the editor's redraw output is quadratic in
+    # line length) the pty fills, PL011's blocking write naps under QEMU's
+    # big lock, and every device freezes with the console -- #125's
+    # mechanism, which nothing about it confines to macOS. MEASURED on
+    # thyla-pi (KVM): pty legs left QMP unanswered 5.9 s and 5.5 s, the main
+    # thread in a futex while a vCPU napped outside KVM_RUN, and the frozen
+    # virtio-gpu latched lictor's engine dead on a healthy device; the same
+    # leg over the socket peaked at 31 ms with the bridge reporting no stall.
+    # LS_CI_TRANSPORT=pty forces the direct spawn (A-B debugging only).
     set transport [expr {[info exists ::env(LS_CI_TRANSPORT)] \
-        ? $::env(LS_CI_TRANSPORT) \
-        : ([string equal $::tcl_platform(os) "Darwin"] ? "sock" : "pty")}]
+        ? $::env(LS_CI_TRANSPORT) : "sock"}]
     if {$transport eq "sock"} {
         set sock /tmp/thyla-serial-[pid].sock
         # Global: lc_vm_infra_check reads it on failure to tell a VM that never
@@ -552,9 +610,10 @@ proc lc_boot {} {
             -chardev socket,id=ser0,fd={SERIALFD},server=on,wait=on,mux=on \
             -mon chardev=ser0,mode=readline \
             > $vmlog 2>@1 &]
-        # This now proves serial-listen.py BOUND the socket -- it no longer
-        # proves qemu came up, because the listener exists before qemu is
-        # exec'd. A qemu that dies at startup is caught instead at the relay's
+        # This proves serial-listen.py LISTENS on the socket (it publishes the
+        # path only after listen(), so the relay's connect cannot fall between
+        # bind and listen) -- it no longer proves qemu came up, because the
+        # listener exists before qemu is exec'd. A qemu that dies at startup is caught instead at the relay's
         # connect(): its fds close with it, the listener is destroyed, and the
         # connect is REFUSED -- which the bridge reports as
         # `reason=connect-refused` and lc_fail surfaces as bridge-at-fail.
@@ -674,6 +733,46 @@ proc lc_extinction_fail {msg} {
     lc_fail $msg
 }
 
+# A bounded wait. `expect -timeout N {arms}` reads the block as one literal pattern and
+# matches nothing, and tools/check-expect-forms.py refuses it. The arms run in the caller's
+# frame. A `return` in one leaves only this proc, and a `break` or `continue` in one is an
+# error, so an arm sets a flag instead.
+proc lc_within {seconds arms} {
+    global timeout
+    set saved $timeout
+    set timeout $seconds
+    set code [catch {uplevel 1 [list expect $arms]} result options]
+    set timeout $saved
+    return -options $options $result
+}
+
+# For a scenario that keeps its own transcript (`log_file -a $path`) and needs a line the
+# guest may print on either side of the one it last matched: look in what has been read,
+# and failing that wait for it. A transcript polled between sleeps cannot grow, because
+# expect reads the serial only inside a wait. Returns what `regexp -inline` does (the
+# match, then its captures), and an empty list after $seconds without one.
+proc lc_logged {path re seconds what} {
+    global timeout
+    log_file
+    set f [open $path r]
+    fconfigure $f -translation binary
+    set body [read $f]
+    close $f
+    log_file -a $path
+    set m [regexp -inline -- $re $body]
+    if {[llength $m] > 0} { return $m }
+    set saved $timeout
+    set timeout $seconds
+    expect {
+        -re $re           { set m [regexp -inline -- $re $expect_out(0,string)] }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction while waiting for $what" }
+        timeout           {}
+        eof               { lc_fail "unexpected EOF while waiting for $what" }
+    }
+    set timeout $saved
+    return $m
+}
+
 # Wait for an EXACT string, with extinction / timeout / eof as hard failures.
 # `phase` is a label for the failure message. Uses the command timeout.
 proc lc_expect {pat phase} {
@@ -699,6 +798,29 @@ proc lc_expect_re {pat phase} {
         timeout         { lc_fail "timeout (${lc_cmd_timeout}s) waiting for regex \[$pat\] during '$phase'" }
         eof             { lc_fail "unexpected EOF during '$phase'" }
     }
+}
+
+# Wait until the foreground job says it holds the terminal. The job is
+# `debug-child fgtick`, which writes FGTICK only while it leads a process group
+# of its own and that group is the terminal's foreground group (pty-4.exp's
+# background leg holds it to that). ut spawns a job, puts it in a group and then
+# hands it the terminal, and a ^Z or ^C typed before the last of those reaches
+# ut and never the job. `count` is 1 for a job just started. After a stop and a
+# `fg` it is 2: one FGTICK can have been inside its write when the stop landed
+# and reach us after the resume, and a second cannot.
+proc lc_expect_fgtick {count phase} {
+    global lc_cmd_timeout timeout
+    set timeout $lc_cmd_timeout
+    for {set i 0} {$i < $count} {incr i} {
+        expect {
+            -re {FGTICK[\r\n]} { }
+            -re {FGNOTTY}     { lc_fail "the job found no terminal of its session on fd 0, 1 or 2 during '$phase'" }
+            -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during '$phase'" }
+            timeout           { lc_fail "timeout (${lc_cmd_timeout}s) waiting for the job to hold the terminal during '$phase'" }
+            eof               { lc_fail "unexpected EOF during '$phase'" }
+        }
+    }
+    lc_step "saw: $phase"
 }
 
 # Type a command line + Enter (CR -- a raw terminal sends CR; LS-1 made login +
@@ -831,6 +953,10 @@ proc lc_login {user pass} {
     lc_raw_send "$pass\r" "login password"
     expect {
         -ex "Thylacine textual shell" { lc_step "shell up -- login OK (LS-1)" }
+        -ex "login: session compositor (halcyond) spawned" {
+            lc_step "IMAGE: login started halcyond (HALCYON_SESSION=y) -- a shell gate needs tools/build.sh kernel --config ci"
+            lc_fail "this image boots the Halcyon session (HALCYON_SESSION=y): login started halcyond, and no shell comes to the serial console -- a shell gate needs tools/build.sh kernel --config ci"
+        }
         -ex "login incorrect"         { lc_fail "auth rejected for $user -- the credential is known-good, so suspect #233 FIRST: a byte that reaches the console between login's password prompt and its noecho consctl flip is echoed AND then discarded by the flip's TCSAFLUSH line-reset, truncating the passphrase. Look for an echoed character immediately after 'password: ' in the preserved log; that is the fingerprint. Fixed by ordering (mode set BEFORE the prompt) -- a recurrence means the window reopened." }
         -re {EXTINCTION:}             { lc_extinction_fail "extinction during login/provision" }
         timeout                       { lc_fail "shell never came up after auth (login/provision stall?)" }

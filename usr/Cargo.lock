@@ -293,6 +293,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "corvus-authority"
+version = "0.1.0"
+
+[[package]]
 name = "corvus-crypto"
 version = "0.1.0"
 dependencies = [
@@ -833,6 +837,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "interaction-native"
+version = "0.1.0"
+dependencies = [
+ "libhalcyon",
+ "loom-client",
+]
+
+[[package]]
 name = "irq-bench"
 version = "0.1.0"
 dependencies = [
@@ -881,8 +893,14 @@ dependencies = [
 name = "kaua-term-probe"
 version = "0.1.0"
 dependencies = [
+ "inlinewire",
+ "interaction-native",
  "kaua-term",
+ "libhalcyon",
+ "libtapestry",
  "libthyla-rs",
+ "ptyhold",
+ "vt",
 ]
 
 [[package]]
@@ -962,6 +980,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 name = "libtapestry"
 version = "0.1.0"
 dependencies = [
+ "libhalcyon",
  "libthyla-rs",
 ]
 
@@ -969,6 +988,7 @@ dependencies = [
 name = "libthyla-rs"
 version = "0.1.0"
 dependencies = [
+ "loom-client",
  "ninep",
  "thyla-heap",
 ]
@@ -1026,6 +1046,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-client"
+version = "0.1.0"
+
+[[package]]
+name = "loom-death-probe"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
+name = "loom-fixture"
+version = "0.1.0"
+dependencies = [
+ "libhalcyon",
+ "libthyla-rs",
+]
+
+[[package]]
+name = "loom-native-probe"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "loom-smoke"
 version = "0.1.0"
 dependencies = [
@@ -1048,6 +1094,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mac-line-probe"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
+name = "macline"
+version = "0.1.0"
+
+[[package]]
 name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1058,6 +1115,7 @@ name = "manual"
 version = "0.1.0"
 dependencies = [
  "beacon",
+ "libc",
  "libthyla-rs",
  "thyla-heap",
 ]
@@ -1148,6 +1206,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "newns"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "ninep"
 version = "0.1.0"
 
@@ -1198,9 +1263,12 @@ dependencies = [
 name = "nora"
 version = "0.1.0"
 dependencies = [
+ "interaction-native",
  "kaua",
+ "libhalcyon",
  "libthyla-rs",
  "parley",
+ "vt",
 ]
 
 [[package]]
@@ -1864,6 +1932,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "srvfull-probe"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2113,6 +2188,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 name = "utopia-shell"
 version = "0.1.0"
 dependencies = [
+ "interaction-native",
  "libhalcyon",
  "libthyla-rs",
  "libutopia",
@@ -2191,6 +2267,15 @@ name = "virtio-net-probe"
 version = "0.1.0"
 dependencies = [
  "libthyla-rs",
+]
+
+[[package]]
+name = "virtio-serial"
+version = "0.1.0"
+dependencies = [
+ "libdriver",
+ "libthyla-rs",
+ "macline",
 ]
 
 [[package]]

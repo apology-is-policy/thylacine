@@ -304,8 +304,10 @@ void territory_init(void);
 // Accessor for kproc's initial Territory.
 struct Territory *kpgrp(void);
 
+#ifdef KERNEL_TESTS
 // SLUB-allocate a fresh empty Territory with ref=1. Returns NULL on OOM.
 struct Territory *territory_alloc(void);
+#endif // KERNEL_TESTS
 
 // Allocate a new Territory and deep-copy parent's bindings + mounts into
 // it. For every cloned mount entry, spoor_ref(source) is called — each
@@ -313,8 +315,7 @@ struct Territory *territory_alloc(void);
 // OOM (parent unchanged). Models the spec's ForkClone action.
 struct Territory *territory_clone(struct Territory *parent);
 
-// Strong refs, one per Proc that uses the namespace. territory_ref needs one
-// already held (extinction on a released Territory). The last territory_unref
+// Strong refs, one per Proc that uses the namespace. The last territory_unref
 // releases the contents on the caller's thread -- every mount entry's source
 // and root_spoor by spoor_clunk, which may sleep, then dot_path -- and drops
 // the strong refs' weak count.
@@ -325,7 +326,6 @@ struct Territory *territory_clone(struct Territory *parent);
 // it under g_proc_table_lock while the Proc still names the Territory).
 // territory_weak_unref never releases contents and never sleeps; the last drop
 // of either kind frees the struct. All four are safe to call on NULL.
-void territory_ref(struct Territory *p);
 void territory_unref(struct Territory *p);
 void territory_weak_ref(struct Territory *p);
 void territory_weak_unref(struct Territory *p);
@@ -378,6 +378,7 @@ int cwd_join(const char *dot, const char *input, u64 inlen,
 // Bind (path-to-path).
 // =============================================================================
 
+#ifdef KERNEL_TESTS
 // bind: add the edge `dst -> src` to `territory`'s bind graph. Walking
 // `dst` in this territory will subsequently produce `src`. Cycle-checked:
 // rejects if adding the edge would create a cycle.
@@ -400,6 +401,7 @@ int bind(struct Territory *territory, path_id_t src, path_id_t dst);
 // (Renamed from `unmount` at P5-attach-mount — `unmount` is now the
 // mount-table primitive below.)
 int unbind(struct Territory *territory, path_id_t src, path_id_t dst);
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // Mount (graft-a-Spoor-at-a-path).
@@ -657,6 +659,7 @@ int territory_chroot(struct Territory *territory, struct Spoor *source);
 //        source is NULL.
 int territory_pivot_root(struct Territory *territory, struct Spoor *source);
 
+#ifdef KERNEL_TESTS
 // Diagnostic.
 int  territory_nbinds(struct Territory *territory);
 int  territory_nmounts(struct Territory *territory);
@@ -673,6 +676,7 @@ int  territory_mount_check(struct Territory *territory);
 // Tests: the next `n` mount-node allocations (mount(), territory_clone) fail
 // as an allocation failure would. Returns how many were still to fail.
 u32  territory_mount_fail_nodes_for_test(u32 n);
+#endif // KERNEL_TESTS
 
 // territory_format_ns (#66): the namespace listing of /proc/<pid>/ns. One line
 // per mount entry, in table order:
@@ -681,7 +685,8 @@ u32  territory_mount_fail_nodes_for_test(u32 n);
 // (territory_root_pheno; Design D, VIVARIUM 13.10.3) -- "root: pheno-linux\n".
 // The mount-point name is the entry's ref-held mp_path (I-33; "?" when unknown);
 // the source name is its Spoor's ->path, or "#<dc>" (the Plan 9 device spec)
-// when the source is a device root with no namespace name.
+// when the source is a device root with no namespace name. A name writes space,
+// tab, newline and backslash as \040 \011 \012 \134 (operator vote 97).
 //
 // The listing is as long as the table, so this copies a window of it: the
 // listing's bytes from `off`, at most `cap` of them, ending at the last line end

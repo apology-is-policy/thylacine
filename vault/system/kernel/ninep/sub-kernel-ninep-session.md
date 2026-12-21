@@ -3,17 +3,48 @@ id: sub-kernel-ninep-session
 type: sub
 title: "9P session state machine (9p_session)"
 parent: moc-kernel-ninep
-code: [kernel/9p_session.c, kernel/include/thylacine/9p_session.h]
+code: [kernel/9p_session.c, kernel/include/thylacine/9p_session.h, kernel/test/test_9p_session.c]
 audit: hard
 guarded-by: [inv-i10, inv-i11]
-validated-by: [spec-9p-client, spec-tag-pool, gate-smp]
+validated-by: [spec-9p-client, spec-tag-pool, spec-fid-table, gate-smp]
 locks: []
 hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-11-02
+updated: 2026-12-08
 ---
+## On the wire (R19-R21, 2026-12-08)
+
+Each outstanding entry carries `sent`, false from `mark_outstanding` (its
+`entry_zero`) until a push calls `p9_session_mark_sent(s, tag)`: every blocking
+push in its own lock hold, the private engine's cursor and handshake at a
+frame's last byte (a no-op for an inactive or out-of-table tag). The same call
+clears a held slot's `slot_unsent` and returns true when it did; it replaced
+`p9_session_slot_pushed` (R21). The client's demux kills the
+session on a reply to an active tag that is not yet sent
+([[sub-kernel-ninep-client]]); the session itself reads the flag nowhere.
+
+## The slot room (FT-2, 2026-11-30; ARCH 21.12)
+
+Each reservation (`slot_reserve`, FID-LIFECYCLE section 9) starts unsent: `slot_unsent`
+on its outstanding entry, counted in the session's `n_unsent_slots`.
+`p9_session_mark_sent(s, tag)` clears the mark once the whole frame is on the wire, and
+returns true only when it changed. `slot_release` clears it too, and the
+reset paths zero the counter. `p9_session_slot_room(s)` answers a walk that names a new
+fid with one of four values:
+
+- `P9_SLOT_FREE` -- bound plus reserved is under `P9_SESSION_MAX_FIDS`.
+- `P9_SLOT_OWED` -- the table is at the cap and some reservation is on the wire
+  (`n_reserved_slots > n_unsent_slots`), so a reply will free or bind a slot.
+- `P9_SLOT_STAGED` -- the table is at the cap and every reservation is still off the wire.
+- `P9_SLOT_FULL` -- nothing is reserved (every slot bound), or the session is foreign or
+  destroyed.
+
+The four values are the model's guards ([[spec-fid-table]]); the client's waits are in
+[[sub-kernel-ninep-client]]. `p9_outstanding` stays 40 bytes. `p9_session_n_unsent_slots`
+is a KERNEL_TESTS accessor.
+
 ## Tlock and Tgetlock (B-3h, 2026-10-29)
 
 `p9_session_send_lock` and `p9_session_send_getlock` build the two requests
@@ -66,6 +97,14 @@ retirement rules are mechanically enforced.
   `has_flush_tag`, `async_room`, `n_bound_fids`, `n_reserved_slots`.
   `has_free_tag` and `has_flush_tag` may grow the table (the chunk stays), so
   they take a non-const session.
+- `p9_session_reserve_tags(s, tags)` allocates the chunks `tags` tags need and caps
+  `tag_limit` at the end of the chunks the table then holds (a reservation the first chunk
+  already covers allocates nothing), before the session is in use; a reservation reaching the last chunk still
+  stops below 0xFFFF (NOTAG names no request), as an unreserved table does: filled, it holds
+  a request on every tag below NOTAG and then refuses an op and a Tflush alike (R22-R23,
+  2026-12-08; `9p_session.reserved_tags_never_admit_notag`). `tag_limit`'s writers are init
+  (P9_TAG_LIMIT), the reservation and tests. After it `has_free_tag` never allocates: a
+  private Loom session uses it because it asks for a tag under the ring's lock.
 - The tag table, for the client (2026-10-07): `p9_session_entry(tag)` (NULL
   past the table), `p9_session_next_active(&tag)` (the active entry at the
   lowest tag at or above it, idle chunks skipped), `p9_session_owner` /
@@ -86,7 +125,10 @@ retirement rules are mechanically enforced.
 (Tattach/Rattach, binds `root_fid`) → OPEN → CLOSED. Tversion never enters
 the tag table — it uses NOTAG (0xFFFF, never allocated) and the dispatcher
 special-cases Rversion in state INIT, negotiating msize DOWN to
-`min(server, proposed)`.
+`min(server, proposed)`. It validates the exact supported 9P2000.L dialect
+and refuses a negotiated size smaller than a frame header before publishing
+VERSIONED; syntax alone is not protocol agreement.
+`9p_session.version_handshake` includes those refusal regressions.
 
 **Tag table (2026-10-07, ARCH 21.11, `dec-2026-10-07-tag-pool`)**: tag value
 == table index, tags 0..0xFFFE (`P9_TAG_LIMIT`). Chunk 0 (`tags0`,
@@ -110,7 +152,9 @@ The shares (part 2): an op (any T but Tflush) is admitted only while
 free entry. A victim has at most one Tflush and keeps its tag until the
 Rflush, so flushes never outnumber ops and `2 * P9_OPS_MAX <= P9_TAG_LIMIT`
 (a `_Static_assert`) leaves a Tflush a tag always, short of a failed chunk
-allocation. Async ops (`mark_async`, `n_async`) are admitted by the client
+allocation. That headroom is the unreserved table's: a reservation can cap
+`tag_limit` below `2 * ops_max` (the private engine's does), and that engine
+sends no Tflush. Async ops (`mark_async`, `n_async`) are admitted by the client
 only while `n_async < async_max` (`P9_ASYNC_MAX` = 16384). `ops_max`,
 `async_max` and `tag_limit` are session fields set from the constants at
 init; tests lower them (a `tag_limit` at the share stands in for a failed

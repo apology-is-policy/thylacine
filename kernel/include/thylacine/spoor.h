@@ -337,6 +337,12 @@ struct Spoor *spoor_alloc(struct Dev *d);
 // Extincts on NULL / corrupted magic / ref <= 0 (UAF defense).
 void spoor_ref(struct Spoor *c);
 
+// Take a reference only while one is held: false once the count reached 0,
+// when the last holder's close is running (the storage stays valid until
+// that close returns). For a caller that finds c through a registry its
+// close leaves, under the registry's lock (dev9p's holder registry).
+bool spoor_tryref(struct Spoor *c);
+
 // Decrement ref. If ref reaches 0, free the Spoor (releases SLUB slot;
 // magic is clobbered).
 //
@@ -397,6 +403,7 @@ void spoor_fd_ref(struct Spoor *c);
 bool spoor_fd_drop(struct Spoor *c);
 bool spoor_fd_open(const struct Spoor *c);
 
+#ifdef KERNEL_TESTS
 // Cumulative diagnostic counters. Tests use these to verify lifecycle
 // transitions:
 //   - spoor_total_allocated increments on every successful spoor_alloc /
@@ -405,6 +412,7 @@ bool spoor_fd_open(const struct Spoor *c);
 //   - At any state, (allocated - freed) == live Spoor count.
 u64 spoor_total_allocated(void);
 u64 spoor_total_freed(void);
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // Walkqid allocation (P4-C — devs that implement non-trivial walks).
@@ -435,6 +443,10 @@ int spoor_stat_native(struct Spoor *c, struct t_stat *out);
 // the Dev cannot answer (no stat_native / stat error). The caller owns the
 // failure policy -- see image.h's file_limit contract.
 u64 spoor_file_size(struct Spoor *c);
+
+// The same, and the version the stat answered with in *vers_out (untouched on
+// UNKNOWN): a file mapping keys its Image on it (image_lookup_or_create_at).
+u64 spoor_file_size_vers(struct Spoor *c, u32 *vers_out);
 
 // =============================================================================
 // Namespace name retention (#66 -- the Plan 9 Chan.path; I-33). The bridge

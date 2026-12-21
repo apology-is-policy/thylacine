@@ -4,7 +4,17 @@ type: sub
 title: "libhalcyon -- the Daylight tokens, the save format, and the restore planner"
 parent: moc-userspace-runtime
 code:
+  - usr/lib/libhalcyon/src/interaction_events.rs
+  - usr/lib/libhalcyon/src/seat_control.rs
+  - usr/lib/libhalcyon/src/interaction_control.rs
+  - usr/lib/libhalcyon/src/interaction_client.rs
+  - usr/lib/libhalcyon/src/interaction_client_tests.rs
   - usr/lib/libhalcyon/src/lib.rs
+  - usr/lib/libhalcyon/src/cursor.rs
+  - usr/lib/libhalcyon/src/interaction_wire.rs
+  - usr/lib/libhalcyon/src/interaction_body.rs
+  - usr/lib/libhalcyon/src/interaction_frame.rs
+  - usr/lib/libhalcyon/include/halcyon_interaction.h
   - usr/lib/libhalcyon/src/theme.rs
   - usr/lib/libhalcyon/src/layout.rs
   - usr/lib/libhalcyon/src/skeleton.rs
@@ -14,6 +24,7 @@ code:
   - usr/lib/libhalcyon/src/toml.rs
   - usr/lib/libhalcyon/src/carve.rs
   - usr/lib/libhalcyon/src/scale.rs
+  - usr/lib/libhalcyon/src/display.rs
   - usr/lib/libhalcyon/src/motion.rs
   - usr/lib/libhalcyon/Cargo.toml
   - usr/halcyon/src/lib.rs
@@ -25,10 +36,54 @@ validated-by: [prose]
 locks: []
 hazards: []
 abis: [abi-halcyon-palette]
-design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md"]
+design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-09-29
+updated: 2026-11-13
 ---
+## Ordered ownership codec and journal
+
+`interaction_events` defines the strict 80-byte HIO1 notification/decision record,
+a 64-record journal and contiguous-sequence receiver. Sequence gaps, malformed
+records or journal overflow poison the history. Initial normal seat generation
+zero is valid; it is not absence of seat membership. Inline journal storage is
+bounded to 8 KiB. See HALCYON-INTERACTION-ORDERED for the field table and limits.
+
+## Seat control core (October 2)
+
+`seat_control` supplies strict HSR1/HSC1 codecs and an allocation-free bounded
+Coordinator. Kernel-derived Peer identity is separate from decoded records.
+Eight slots retain live cancellation obligations across notification, EOF and
+failed episodes. Exact peer/lane/generation/revision checks, fresh rejoin,
+request/identity exhaustion and an initially unknown seat all fail closed.
+`Participant` is one lane owner's seat decisions with the I/O left out: given a
+completed exchange it says whether to revoke, which generation normal authority
+returns at and what to send next. The owner only executes that, so every arm runs on
+a host. Its private `Refusals` says which refused requests it re-samples from: a
+Cancelled, a Retire, and a Join once per snapshot, first Join included, since a Join
+refused twice at one snapshot raced nothing and retrying would spin. A member that
+has not joined samples and waits: `Coordinator::sample` reads a reserving peer's own
+record before its lane is pinned, and pins nothing and certifies nothing.
+`Participant::may_owe` holds from the send of a Join, because the table serves one
+before its reply can be read, and only a refusal of a first Join clears it.
+`Participant::parked` says the compositor cannot answer, so that time is not the
+member's to account for. It stops holding `PARKED_CEILING_MS` (120 s) after the first
+reply away, whatever replies follow: the kernel gives FAILED no deadline and a held
+key keeps it there. `tools/test-seat-control.py` runs the actual-core schedules and
+fails its named mutations at their intended assertions. This does not activate HIN1.
+
+## Renderer admission codec (October 1)
+
+`interaction_control` pins internal HIA1 requests (80 bytes) and replies
+(40 bytes), with exact lengths, reserved-zero and operation-specific validation.
+It is distinct from application HIN1. Replies echo operation/request ID and
+focus/seat/foreground epochs; consumers must match a single pending operation.
+They are never transferable authority. Clipboard activation remains separate.
+
+
+## Shared capacity
+
+The existing pane limit now lives in `layout::MAX_PANES` (32), shared by Tapestry and the HIN1 controller bound. `MAX_CONTROLLERS` derives from it with a u16 representability assertion; wire values and capacity are unchanged.
+
 ## Purpose
 
 The Halcyon environment library (HALCYON.md 13): the shared pieces of the
@@ -65,6 +120,29 @@ everything else is pure `no_std` + `alloc` -- the TOML subset is the crate's
 OWN module, not a dependency.
 
 ## Contract
+
+The HIN1 contract pins a 24-byte little-endian header, ten exact request and
+response bodies, existing 9P errno mappings, bounds and canonical text rules.
+`interaction_body` borrows decoded data, rejects trailing or reserved bytes and
+checks nonzero identities and transfer bounds. Chunk bytes remain raw until the
+whole clipboard value can be validated; a UTF-8 sequence may cross chunks.
+The C mirror uses byte offsets rather than native structs. Twenty frozen vectors
+are consumed by Rust and an independent C encoder in `tools/test-interaction-wire.py`.
+
+`interaction_frame::Receiver` withholds a record until its contiguous writes
+complete. It validates the fixed header and declared extent before reserving
+body storage, accounts actual capacity, and poisons on every failure until reset.
+Its allowance includes its own reservation; a service must subtract reservations
+of every other fid before calling it. The receiver does not implement aggregate
+accounting, replay, controller authorization or clipboard storage. Accepting a
+header or typed body never admits an operation. Those service obligations remain
+in `docs/HALCYON-INTERACTION-ABI.md` and the approved interaction design.
+
+Tests cover every split and truncation, malformed fields, wrong response identity,
+poison/reset, exact extents and budget contraction. All 148 library tests and the
+C fixtures passed on Linux/aarch64 on September 24; no clipboard runtime is yet
+implemented or claimed. This checkpoint has single-agent self-review under the
+operator's direction, not an independent adversarial audit.
 
 `theme::DAYLIGHT` is the `Theme` (colours + syntax), `theme::METRICS` the
 `Metrics`, `theme::hairline(&Theme)` the derived rule colour, and
@@ -260,7 +338,20 @@ and turns the pure crate into acts: `layout save|restore|list|delete` and
 exercises is still adjudicated in [[sub-tapestryd]], not conferred by anything it
 holds (it takes no capability, no `SPAWN_PERM`, and adds no server verb -- the
 authority is the user's own principal). Its welcome transcript points at the tile's
-namespace listing by pid, `/proc/<pid>/ns`: devproc serves no `self`.
+namespace listing by pid, `/proc/<pid>/ns`: devproc serves no `self`. Its title
+deck says what `/` is mounted from: `ns_root_source`, in the pure lib and
+host-tested, takes the source of the `mount / <src>` line, unescaped (the
+kernel writes space, tab, newline and backslash as `\040 \011 \012 \134`,
+vote 97), and none for a union's covered entry; it splits the listing on
+newlines only, so a name ending in a carriage return keeps it, and the caller
+decodes the listing lossily, so a name elsewhere that is not UTF-8 costs only
+its own line. The herald shows a control character in the name as `?`. The tour's
+"Loaded systems" list is init's children among every Proc `/proc` lists
+([[sub-libthyla-rs]] `procs::list`), at most ten by pid; a set it cannot read
+whole shows no list. A tile's output is pixels, so the tour says one line on the
+serial console, `halcyon: welcome shown (tier T) systems N`: the tier it went out
+at and how many systems it listed. `ls-gfx-session` reads both and fails on
+`systems 0`.
 
 - **`name_is_valid` closes traversal by construction.** A layout name is one path
   component, `[A-Za-z0-9._-]`, no leading `-` (so a name never reads as an option),
@@ -541,7 +632,12 @@ lesson: a bound applied on the wrong side of a conversion is not a bound.
 **Two untrusted inputs, both fail-safe.** `parse_edid_mm` reads device bytes
 (VESA E-EDID 1.4) and returns `None` unless the block is 128 bytes with the
 fixed header, a wrapping checksum of zero, and BOTH axes within
-`1..=EDID_MM_MAX` (2 m -- larger is not a monitor); the first detailed timing
+`1..=EDID_MM_MAX` (2 m -- larger is not a monitor), and the pair not an aspect
+ratio written where the size goes (`aspect_as_size`: 16:9 or 16:10 as
+centimetres, millimetres or tenths of them; there are displays that do this,
+the pair reads as hundreds of pixels to the inch, and it picked 200% for the
+session and two for the trusted screen on a display of 100%; mutter's
+`calculate_scale` gives such a monitor 1.0); the first detailed timing
 descriptor carries the millimetres when its pixel clock is non-zero, otherwise
 the basic parameters' centimetres stand in. `declared_scale` reads the kernel
 command line for the LAST whole-word `thylacine.scale=<pct>` token -- word
@@ -552,10 +648,161 @@ for the display whose EDID cannot say (QEMU's synthetic one) or lies; a token
 that is not one of the five values is `Declared::Invalid`, said once and
 ignored, and the EDID stands.
 
-**Tests.** 6 host tests: the operator's snap rule, the five values and their
-steps, the pixel helpers' rounding, the EDID parse's fail-safe arms, a short
+**`nearest_pct(pct)`** is the nearest of the five values to any percent: round
+half up to a step of 25, then into 100..=200. It is for a percent that was
+worked out and not chosen. `display::carried_pct` keeps the same rule on the
+exact share, and calls this only for a display with no size; a percent a
+person gives is still refused when it is not one of the five. The sum is made
+in `u32`, so the largest `u16` there is lands on 200.
+
+**`stated(word)`** is what a session states of the scale at its start
+(HALCYON-SCALE 6), from the user's `/env/HALCYON_SCALE` word alone: one of the
+five values is `Stated::Pct`; no word, an empty one or `auto` is `Stated::Auto`;
+anything else is `Stated::Unknown`, which the session says and then treats as
+`Auto`. There is no arm for saying nothing: an override is the seat's and
+outlives the session that set it, so [[sub-halcyond]] writes the verb at every
+start. It is the twin of `motion::stated`, and for the same reason: a
+preference sent only when it differs cannot be told from silence.
+
+**Tests.** 9 host tests: the operator's snap rule, the five values and their
+steps, every `u16` having a nearest of the five with each boundary between two
+of them, the pixel helpers' rounding, the EDID parse's fail-safe arms, an aspect
+ratio where the size goes being no size (and a size a millimetre off one being
+a size), a short
 millimetre axis never truncating off the table (the clamp-ordering regression),
-and the declaration being the last whole-word token with a table value.
+the declaration being the last whole-word token with a table value, and a
+session stating a scale whatever the user's word (eight mutants of `stated`,
+each red in that test).
+
+**`scale.rs` has a second crate's tests.** The Mac app compiles this file into
+its own unit tests (`macrunner/app/src/main.rs`, a `#[path]` module) and sweeps
+two million views through `parse_edid_mm` and `scale_pct`
+([[sub-macrunner-app]]). A change here is not done until `cargo test` has run
+in `macrunner/app`: the guard for an aspect ratio went in without it and that
+test was red for two commits (the second audit round's G1).
+
+## `display` -- the mode for a host's size, and when to follow it (2026-11-11)
+
+`display.rs` holds the pure rules of `docs/AURORA-CONFIG.md` 3.4 as amended:
+which mode a display takes for the size its host prefers, when a change of that
+size is followed, and how often something that stays owed is tried again.
+[[sub-tapestryd]] uses all three; [[sub-lictor]] uses the first for its trusted
+screen.
+
+**`fit_mode(host_w, host_h, can)`** returns the host's size if `can` accepts it,
+else that size over 2, times 2, over 3, times 3, over 4, times 4
+(`FIT_MAX_FACTOR`), the first `can` accepts; `None` when none is accepted or the
+host's size has a zero side. The caller's `can` is its own bound: the
+compositor's is the mode's range and a probe allocation of a screen and one
+full-screen surface held together, Lictor's is `render::fits`. The factor is whole on purpose: the host
+shows a guest pixel as k by k of its own (or k by k of the guest's as one), so
+nothing is filtered, and a scale from the EDID needs no rule here, because the
+EDID's millimetres under half the pixels are half the DPI and `scale_pct`
+halves by itself (a declared scale has `carried_pct`, below). A division that reaches zero is never offered to `can`; a product past
+`u32` is skipped. The largest size a display is taken to report, 8192 a side,
+is 2048 at a quarter, which is why the factor stops at 4.
+
+**`own_pct(host, own, declared, mm)`** is the display scale, in `scale_pct`'s
+percent, of a screen of `own` pixels shown on a display of `host` pixels. A
+declared scale is the display's, so it is carried over by the larger of the
+screen's two shares of the display, width over width and height over height:
+the host is taken to show the screen whole and as large as its rect lets it,
+keeping its shape, so the side that fills the rect says how large a pixel of
+the screen is. For a screen that is its display over or times a whole number
+the two shares are one (until 2026-11-12 it was the widths' alone, which is
+the same there). A display with no width or no height carries nothing. With
+none declared it is what the display's
+millimetres make of the screen's own pixels; with neither it is 100. A screen
+made at half its display's size is at half its display's scale. It is not held
+to the session's five values: [[sub-lictor]] rounds it to a whole scale for its
+trusted screen. A session's scale is `carried_pct`'s, which takes the same two
+shares and does not go through this whole percent.
+
+**`carried_pct(display, own, declared)`** is the scale a session derives
+while its platform declares one (`docs/HALCYON-SCALE.md` 3 as amended twice on
+2026-11-12). The declaration is the display's, and `display` is the host's
+rect as it was last read. Whoever chose the mode, it is the declaration by
+the larger of the mode's two shares of the display, as `own_pct` takes them,
+brought to the nearest of the five: half a display declared at 200 is 100,
+never under 100 and never over 200, and 1024x768 on 2000x1280, which fills
+its height, is 120 and so 125. It is brought to its step in one division,
+half up, and not through `own_pct`'s whole percent, which has dropped the
+remainder: 1760x1100 on 2560x1600 at 200 is 137.5 and so 150, where 137 would
+be 125 (round R1 F4). The rounding is needed and not only the range: a display
+of odd sides halves to a mode a pixel short of half, and 200 carried to it is
+under 100 by a hair. A display with no width or no height is no factor. `None` is
+a display that was never read, and gives the declaration as it is. (Between
+the two amendments `None` stood for a mode asked for by size, which kept the
+declaration.) [[sub-tapestryd]] is its only caller, at its boot and in
+`derive_scale`.
+
+**`Follow`** is the timing. The device's driver counts the display events it
+takes; a compositor hands that count and a millisecond clock to `step` once a
+pass. A count that moved starts (or restarts) a quiet time of `QUIET_MS`, 150;
+when the count has stood that long `step` answers `Ask` once, or `Pinned` once
+if `pin` was called since the last `unpin`, and `Wait` otherwise. So a train of
+events is one asking, after its last; several events between two passes are one
+change; and the count may wrap, since only a change of it is read. `Follow::new`
+starts at a count of zero, as the driver does, so a first count that is not zero
+is an event since the driver's own first question. `unpin` does not ask by
+itself (its caller does) and leaves an event that is still waiting out its quiet
+time to be asked for when it ends. A clock that reads earlier than the event is
+a `Wait`, not a wrap.
+
+An asking can be pointless to make, or fail, for a reason that passes, and the
+caller tells the two apart by whether anything was asked. The device is stalled
+before the asking and says so, and nothing is asked of it: the caller calls
+`hold`, and `step` answers `Ask` again after the quiet time, with no count.
+`hold` is true the first time for an event, so that the caller says it once. Or
+the asking was made and failed (a change the device did not take, an allocation
+that failed, a stall that began inside the asking): the caller calls `retry`,
+and `step` answers `Ask` again after a wait that doubles from twice the quiet
+time. `retry` is false once `RETRY_MAX` (6) askings have been made again, 18.9 s
+in all, and the event is forgotten. `renew` starts that count again for
+something a doing left owed: Lictor calls it when a making succeeded and the
+image before it was not let go of, so that the release has all six askings
+whatever the making took. Holds between failed askings neither spend
+those askings nor give them back, and a hold waits the quiet time whatever the
+last failure's wait was. An event that arrives during either wait takes the old
+one's place, with all its askings and its own first `hold`.
+
+A hold is uncounted because it costs nothing and because the device's driver
+ends a stall itself, by answering again or by declaring the device dead, and
+the caller stops at the second. That bounds one stall. It does not bound an
+event: an event is held again for every stall that is standing when its asking
+comes. What is bounded for an event is what costs something, the askings made.
+
+`again` starts an asking after the quiet time with all its askings, as a moved
+count does (`step` calls it). A caller that asked the host itself, outside
+`step`, calls it when what it began is not finished, so that the pass finishes
+it; under a pinned mode the answer is `Pinned`, as for an event.
+
+**`Backoff`** is for something that failed and stays owed for as long as it
+fails, such as a display's bind to its screen. `ready(now)` is true until the
+first `failed(now)`, then again once a wait has passed that doubles with each
+failure from twice the quiet time to `QUIET_MS << BACKOFF_MAX_SHIFT` (9.6 s
+at 6) and stays there; `reset` starts it afresh. It never gives up. Its caller
+decides when there is no point in trying, which for the compositor is a dead
+device.
+
+**Tests.** 12 host tests: a screen's scale each way it is known, at half and at
+twice its display's size, of another shape than its display each way, and
+with a display that has no width or no height (`own_pct`); a declared scale
+carried to a mode at its display's size, under it and over it, with odd sides
+and a factor that is not whole, to a mode of another shape, to one wider than
+its display's shape, to one half way between two of the five, to one larger
+than its display, on a display with one side missing, and kept where the
+display was never read (`carried_pct`);
+the fitted sizes for the Macs' full screens and for
+Lictor's limits, the order of the factors, and the refusals; an event followed
+at exactly the quiet time and once; a train; the wrap and a first count that is
+not zero; the askings made again, their waits and their end; an event held
+while the device is stalled, said once, and its askings still whole afterwards;
+holds between failed askings, six of each in turn, with the sixth failure still
+the last; `again` with no event, after spent askings, and under a pin; the
+backoff's waits over 40 failures, its reset and its clock edges; the pin in
+each order against a waiting event. Each of 32 changes to the file turns one of
+them red (`aux-gate/macrunner/mut/a3b_mut.py`, a scratch harness, not a gate).
 
 ## `motion` -- section 10's movement, and the rule deciding whether it runs
 
@@ -751,5 +998,81 @@ read `/lib/halcyon.rc`, a system path. The five usage lines and the tour's code
 span now say `~/lib/halcyon...`; code comments keep the notation. Found by the
 Operator's Manual chunk, which writes `~/` for the same reason.
 
+## `interaction_client` -- the HIN1 client with no I/O (AS-4b, 2026-11-03)
+
+`interaction_client::Client` is the protocol a UI host needs and no transport. An
+adapter asks `next_step` what to start (connect, write, read, close) and reports
+what happened. The host asks `next_deadline` to bound its poll and takes `Event`s.
+Nothing in it can block, so a stopped server costs a deadline and never a frozen
+loop.
+
+Two lanes, because the server takes one outstanding request per fid: control carries
+Hello, Bind and Mode, transfer carries one copy or paste. A mode report therefore
+passes a parked Get. Mode reports coalesce: one in flight, the latest behind it. Bind
+retries, on Gone or Busy, 8 times 20 ms apart, as a deadline. Reconnects back off
+from 250 ms to 8 s and stop after 8 tries until the host asks for something, so a
+process refused its binding does not hammer the server.
+
+A job still waiting on its first answer goes again, once, if the bound connection it was
+using is lost (vote 60). A SAK closes an idle connection and nothing says so until its next
+use, and a Get changes nothing, so the first key after a trusted-path episode works.
+`reruns` counts these, since a job that recovers reports nothing.
+
+A commit is never retried. Once its record has been handed to the transport, a lost
+connection or a missed deadline reports `CopyUnknown`; a refusal the server chose is
+a definite `CopyFailed`. A paste is delivered whole and checked as text, or not at
+all. A failed job's open transfer is released first, since it holds one of the
+session's slots until it expires. `cancel` closes the connection, because only that is
+sure to end a request the server has stopped answering.
+
+The tests run real HIN1 records against a scripted server
+(`interaction_client_tests.rs`). Its native adapter is [[sub-interaction-native]]. The
+guest witnesses are separate chunks (ASYNC-SERVICE-LIFECYCLE, "AS-4 adoption design").
+
+**`BadHandle` is `ESTALE` (116)** (operator vote 2026-11-04 (66)). It was `EBADF`, but the
+kernel reads a server's `EBADF` as `EIO`, which is no value in the table, so a refusal that
+named a dead fid would have read as a lost link. `failure()` no longer reads 9.
+
+**What a refusal means depends on where it came.** The server answers a request on the
+write that finishes its record, so success there means the request ran. An errno on a
+reply's read is therefore no answer, whatever its value: it ends the connection, and on a
+commit's reply the outcome is unknown. On the write, a value in the HIN1 table is a refusal.
+A record the server could not take poisons its fid until the fid closes
+(`usr/halcyond/src/apprecord.rs`), and the values that does it are also what a whole request
+can be refused with, so `Invalid`, `TooLarge`, `NoMemory` and `Unsupported` end the connection
+rather than be guessed at, as does any refusal part way through a record. Otherwise every
+later request on that fid would be refused for ever. A mode report refused that way is not
+sent again until the host reports anew, or a server that always refuses it would be
+connected to for ever. A `Denied` bind is asked again on the reconnect schedule, since a seat
+away for a trusted episode answers it and comes back on its own, and the schedule bounds what
+a real denial costs. Only the host asking restores the schedule: being bound is not having
+come back, and a server that binds and then fails the report it was bound for would otherwise
+be connected to for ever. No exchange outlives the job lifetime, however steadily its reply
+trickles, and a request parked on its write, where the real server parks one, is held to the
+same deadlines as one parked on its reply; a commit parked there may have landed, so it is
+unknown.
+
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)
+
+## Standard pointer geometry
+
+`cursor` defines the five standard shapes, scaled hotspots, clipped placement,
+premultiplied rasterization and composition onto a cursor-free software scene.
+Lictor uses the same pixels in its private VirtIO cursor plane. The software
+helper is not a qualification claim for a future framebuffer backend: its
+caller must supply the complete scene and correct damage. The CPU mirror of a
+GPU-only surface is not such a scene (`docs/HALCYON-INTERACTION.md` section 14).
+
+## Borrowed HIN1 response encoding (October 3)
+
+interaction_body::Response::encoded returns EncodedResponse with a 64-byte
+inline prefix and borrowed payload. copy_range copies directly into caller
+storage at any bounded position; overflow/beyond-end offsets produce EOF. The
+existing encode convenience function uses this same representation and one final
+Vec allocation, removing its separate temporary body allocation. All prior typed
+bounds and wire values remain unchanged. An explicit Read fixture checks every
+offset/count combination and unchanged output tails; Hello uses the full64-byte
+prefix. The payload pointer remains the caller's admitted snapshot. This supplies
+no lifetime/authority itself; [[sub-halcyond-application]] revalidates the transfer
+before borrowing it. All169 libhalcyon host tests pass.

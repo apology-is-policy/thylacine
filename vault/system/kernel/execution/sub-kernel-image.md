@@ -3,7 +3,7 @@ id: sub-kernel-image
 type: sub
 parent: moc-kernel-execution
 title: "The Image cache — one copy of a binary's text, and a proof that eviction cannot race a mapper"
-code: [kernel/image.c, kernel/include/thylacine/image.h]
+code: [kernel/image.c, kernel/include/thylacine/image.h, kernel/test/test_image.c]
 audit: hard
 guarded-by: [inv-i36, inv-i7, inv-i32]
 validated-by: [prose, gate-smp]
@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-09-23
+updated: 2026-11-19
 ---
 ## Purpose
 
@@ -43,6 +43,31 @@ consumed nothing.
 That asymmetry is the part a caller gets wrong. The function reads like a
 lookup and behaves like a transfer.
 
+**Only versioned content is cached (operator vote 114, round 31 F1).** Before
+the search, the lookup asks the Spoor's Dev `content_versioned`. A file that
+answers no -- every file of a dev9p session not latched cacheable, netd's
+among them, and a dev9p open that can stage (vote M29: its reads overlay
+bytes the server may yet refuse) -- is created un-registered, as a bypass is: its Burrow holds the
+Spoor exactly as long as a mapping does and never answers a hit, so whatever
+the server keeps for that open (a connection slot) goes with the last
+mapping, no later mapper is served its bytes, and none inherits its size.
+A private image is never registered, so it never answers a hit whatever the
+order; asking before the search also keeps an unversioned open from taking a
+versioned entry's Burrow (round 32 F4 corrected the reason given here).
+
+**A private image's pages are its payer's (operator vote 118, 2026-11-13).**
+`image_lookup_or_create` takes the address space the caller is about to map
+the image into and its I-32 verdict (`payer`, `payer_exempt`). The private arm
+hands both to `burrow_payer_set` before the Burrow is returned, so the
+image is born with a payer: the mapping cores pass the mapper's space, exec the
+space it is building. So does the BYPASS arm (audit round 34 F2): an image the
+full cache cannot register is never served to another mapper and never
+idle-reclaimable, a private image in all but how it got there. A cached image ignores both; its pages stay the system
+cache's, shared and idle-reclaimable (below). A NULL payer is legal and leaves
+the record lapsed, so the first faulter that mints pays; the unit tests that
+never fault pass it. The record, the mint charge and the refund are
+[[sub-kernel-burrow]]'s; the fills that charge are [[sub-kernel-fault]]'s.
+
 The key is seven fields: device class, device number, qid path, **qid version**,
 file offset, page-rounded size, and executability. Three of those carry
 arguments worth stating.
@@ -60,12 +85,29 @@ gets a new version, so it is a different key and misses the old entry; a Proc
 that already exec'd stays pinned to the bytes it started with. No invalidation
 path exists because none is needed.
 
+**A file mapping keys on the version its size probe fetched**, not the one its
+descriptor was opened at: `image_lookup_or_create_at(..., key_vers)`, which the
+`mmap` arms call with `spoor_file_size_vers`'s answer; `image_lookup_or_create`
+keys on the Spoor's own version, which is current for exec's fresh open. A
+write on the same client after an open moves the file's version on, and keyed
+on the open-time version a later mapping would find the Image from before the
+write (LARDER-DESIGN 12.6; M15 round 5, R5b-F8).
+`image.mapping_keys_on_the_probe_version` holds it: keyed on the descriptor's
+version the lookup misses the probe-keyed Image, keyed on the probe's it hits
+(the control).
+
 **Executability is in the key because of a fault-arm coupling.** A crafted ELF
 can declare two `PT_LOAD`s over an identical file window with different X bits.
 Without that field they would share one Burrow mapped at two protections, and
 the fault handler's I-cache sync is gated on whether the fill is executable — so
 a non-executable fill could leave an executable mapping of the same pages
-unsynced. Splitting the key makes a dual-protection Burrow unconstructible. A
+unsynced. Each Burrow takes the key's executability as its **exec class**
+(`file_exec`): the fault handler syncs every fill of an exec-class Burrow,
+whichever mapping faulted, and `vma_args_ok` refuses an executable mapping of
+any other. The class, not the key alone, is what holds: a protect can cut an
+RX mapping of one Burrow down to R, so a dual-protection Burrow IS
+constructible, and a fill through the R piece is executed by the RX piece
+(audit round 32 F2; the key once claimed to make it unconstructible). A
 legitimate binary never notices: the same segment always carries the same bit.
 
 ## Mechanism
@@ -304,9 +346,17 @@ pool's reserve under pressure and charged its pages to their holders
 
 `image.*` drives it in isolation with synthetic Spoors: hit and miss, distinct
 files, the version discriminator, distinct offsets within one file, the
-executability split, table exhaustion, and the zero-length reject. The idle-evict
+executability split, table exhaustion, and the zero-length reject.
+`image.private_unless_versioned` holds two mappings of one identity off an
+unversioned Dev apart, each clunking its Spoor at its last unref and keeping
+its own size, with the versioned fake caching the same identity as the
+control. The idle-evict
 helper exists both for test isolation and as a real regression on the
-detach-under-lock / unref-outside lifetime.
+detach-under-lock / unref-outside lifetime. That eviction can only take an
+idle entry, so every `image.*` test that takes a ref reads its values first,
+drops its refs, and asserts last: an assertion returns from the test, and a
+ref stranded by a failing one is a live entry no later eviction can take,
+which turns every later cache count red.
 `demand_page.idle_image_reclaimed_under_pressure` drives the reclaim end to
 end (the pool parked full; one allocation; the image stripped and still
 cached; the next lookup a hit) and `demand_page.file_pages_charge_the_holder`

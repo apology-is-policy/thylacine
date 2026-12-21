@@ -26,8 +26,11 @@
 #                first draft did) would have made this target permanently red and
 #                therefore useless.
 #   NO-HOST   -- it CANNOT be host-tested: it depends on `libthyla-rs`
-#                unconditionally, whose `_start` inline asm cannot assemble for
-#                the host (`.type _start, %function` is ELF, not Mach-O).
+#                unconditionally. On a Mach-O host its `_start` inline asm cannot
+#                assemble (`.type _start, %function` is ELF); on an ELF host that
+#                assembles, and its `#[panic_handler]` collides with std's in the
+#                test harness (E0152). Or it is an OUTSIDE crate (below) and this
+#                is not its host.
 #   NO-TESTS  -- it host-builds fine and runs no test.
 #
 # STRANDED cuts across all five, and it is the figure that matters most. It is
@@ -69,9 +72,41 @@ HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
 # passes, matched by name. This table decides only what RUNS -- the stranded
 # count is derived regardless -- so a crate missing from it shows up as
 # stranded, never as quietly passing.
+#
+# libutopia's second pass runs the shell's evaluator and REPL against libthyla-rs's
+# `host-test` stubs, where every syscall answers ENOSYS. The stubs are aarch64
+# instructions, so another host skips that pass and reports its tests stranded.
+#
 FEATURE_PASSES=(
     "cornucopia:scale"
+    "libutopia:host-test"
+    "libthyla-rs:host-test"
 )
+
+# Crates outside usr/'s workspace, each its own workspace with its own lockfile,
+# as `dir:host`: run where the host triple ends in `host`, and NO-HOST elsewhere,
+# where every test they declare is STRANDED. Each is a std program, so its tests
+# run in its own harness, every target, as `cargo test` in its directory runs
+# them. macrunner/app is the Mac app (AppKit, Metal): only a Mac builds it. Until
+# 2026-11-14 nothing here ran it, and one of its tests stood red for a day unseen.
+OUTSIDE=(
+    "macrunner/app:apple-darwin"
+)
+
+# libthyla-rs itself has no pass WITHOUT the stubs (its `_start` is guest
+# assembly), so its `host-test` pass is its only one: the loop below takes it in
+# place of the default pass, and a failure of it is a FAIL, never NO-HOST. Named
+# crate by crate: any other crate whose default pass stops building against
+# libthyla-rs is NO-HOST with its tests stranded, and a feature pass that still
+# builds must not make it read PASS.
+ONLY_PASS=(
+    "libthyla-rs:host-test"
+)
+
+# What a crate the host cannot build says: libthyla-rs's ELF-only `_start` asm, a
+# cargo refusal to build it for this target at all, or its panic handler against
+# std's.
+NOHOST_RE='\.type _start, %function|could not compile `libthyla-rs`|the lang item is first defined in crate `libthyla_rs`'
 
 # The crates to try. With no arguments: every workspace member, read from the
 # manifest rather than from a hand-kept list here -- a list transcribed into this
@@ -90,6 +125,23 @@ else
                 | sort)
 fi
 
+# An OUTSIDE crate's name -> its directory and host, from its own manifest, so a
+# renamed package cannot drop out of the run.
+declare -A outdir=()
+declare -A outhost=()
+for entry in "${OUTSIDE[@]}"; do
+    found=0
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        outdir["$name"]="${entry%%:*}"
+        outhost["$name"]="${entry#*:}"
+        found=$(( found + 1 ))
+        (( $# > 0 )) || crates+=("$name")
+    done < <(cd "$REPO_ROOT/${entry%%:*}" && cargo metadata --no-deps --format-version 1 2>/dev/null \
+                | python3 -c 'import json,sys; [print(p["name"]) for p in json.load(sys.stdin)["packages"]]')
+    (( found > 0 )) || { echo "test-rust: cargo metadata named no package in ${entry%%:*}" >&2; exit 2; }
+done
+
 (( ${#crates[@]} > 0 )) || { echo "test-rust: no crates to test" >&2; exit 2; }
 
 # name -> source directory, for the stranded-test count below. Read from the
@@ -102,6 +154,9 @@ done < <(cd "$USR_DIR" && cargo metadata --no-deps --format-version 1 2>/dev/nul
             | python3 -c 'import json,sys
 for p in json.load(sys.stdin)["packages"]:
     print(p["name"] + "\t" + p["manifest_path"])')
+for name in "${!outdir[@]}"; do
+    cratesrc["$name"]="$REPO_ROOT/${outdir[$name]}/src"
+done
 
 # How many `#[test]` attributes a crate's sources declare. Anchored at the start
 # of a line, because a comment that mentions `#[test]` is not a test --
@@ -164,11 +219,13 @@ collect_names() {
 # How many compiler warnings a pass reports for the crate's OWN test build.
 # Summed from cargo's per-crate footer, so a dependency's warnings are not
 # charged to it. Printed, never fatal: a gate that fails on warnings gets
-# bypassed, and one that swallows them hid the doubled `#[test]` above.
+# bypassed, and one that swallows them hid the doubled `#[test]` above. The
+# footer names the target: `(lib test)`, or `(bin "<name>" test)` for an
+# OUTSIDE program's harness.
 crate_warnings() {
     local n
-    n="$(awk -v c="warning: \`$2\` (lib test) generated " \
-            'index($0, c) == 1 {for(i=1;i<=NF;i++) if($i=="generated") print $(i+1)}' "$1" \
+    n="$(awk -v c="warning: \`$2\` (" \
+            'index($0, c) == 1 && index($0, " test) generated ") {for(i=1;i<=NF;i++) if($i=="generated") print $(i+1)}' "$1" \
             | paste -sd+ - | bc 2>/dev/null || true)"
     echo "${n:-0}"
 }
@@ -177,6 +234,10 @@ crate_warnings() {
 cargo_test() {
     local crate="$1" log="$2"
     shift 2
+    if [[ -n "${outdir[$crate]:-}" ]]; then
+        ( cd "$REPO_ROOT/${outdir[$crate]}" && cargo test "$@" 2>&1 ) > "$log"
+        return
+    fi
     # `--lib` only: a bin target is `no_main` + `no_std` and cannot link a test
     # harness. The caller takes the status with `|| rc=$?`, so a failure is
     # CLASSIFIED below rather than killing the run under errexit -- the whole
@@ -199,8 +260,24 @@ for crate in "${crates[@]}"; do
     log="$logdir/$crate.log"
     names="$logdir/$crate.names"
     : > "$names"
+    if [[ -n "${outhost[$crate]:-}" && "$HOST_TRIPLE" != *"${outhost[$crate]}" ]]; then
+        nohost+=("$crate")
+        continue
+    fi
     rc=0
     cargo_test "$crate" "$log" || rc=$?
+
+    # A crate in ONLY_PASS that the host cannot build without its feature: that
+    # pass is its only one, and is classified below like a default pass.
+    only=""
+    if (( rc != 0 )) && [[ "$HOST_TRIPLE" == aarch64-* ]] && grep -qE "$NOHOST_RE" "$log"; then
+        for entry in "${ONLY_PASS[@]}"; do
+            [[ "$entry" == "$crate:host-test" ]] || continue
+            only="$entry"
+            rc=0
+            cargo_test "$crate" "$log" --features host-test || rc=$?
+        done
+    fi
 
     if (( rc == 0 )); then
         ok=1
@@ -208,6 +285,8 @@ for crate in "${crates[@]}"; do
         for entry in "${FEATURE_PASSES[@]}"; do
             (( ok )) || break
             [[ "${entry%%:*}" == "$crate" ]] || continue
+            [[ "$entry" != "$only" ]] || continue
+            [[ "${entry#*:}" != host-test || "$HOST_TRIPLE" == aarch64-* ]] || continue
             flog="$logdir/$crate.features.log"
             frc=0
             cargo_test "$crate" "$flog" --features "${entry#*:}" || frc=$?
@@ -252,9 +331,16 @@ for crate in "${crates[@]}"; do
         continue
     fi
 
-    # The host-impossible signature: libthyla-rs's ELF-only `_start` asm, or a
-    # cargo refusal to build it for this target at all.
-    if grep -qE '\.type _start, %function|could not compile `libthyla-rs`' "$log"; then
+    # A crate's only pass failing is a failure whatever its log says: "could not
+    # compile `libthyla-rs`" is also what a broken test of libthyla-rs prints.
+    if [[ -n "$only" ]]; then
+        fail+=("$crate")
+        echo "--- FAIL $crate (--features host-test, its only pass) ---"
+        tail -25 "$log"
+        continue
+    fi
+
+    if grep -qE "$NOHOST_RE" "$log"; then
         nohost+=("$crate")
     else
         fail+=("$crate")
@@ -286,7 +372,7 @@ for c in "${pass[@]:-}"; do
         line+=", $gap STRANDED (declared, compiled into no pass)"
         note_stranded "$c" "$gap"
     elif (( gap < 0 )); then
-        line+=" -- $(( -gap )) more than its sources declare (a macro-generated test?)"
+        line+=" -- $(( -gap )) more than its sources declare (a macro-generated test, or a #[path] file from outside src/?)"
     fi
     if (( ${warnings[$c]:-0} > 0 )); then
         line+=", ${warnings[$c]} compiler WARNING(s)"
@@ -320,7 +406,10 @@ fi
 for c in "${nohost[@]:-}"; do
     [[ -n "$c" ]] || continue
     d="$(declared_tests "$c")"
-    if (( d > 0 )); then
+    if [[ -n "${outhost[$c]:-}" ]]; then
+        printf '  NO-HOST   %-24s runs on *%s only -- %s test(s) STRANDED here\n' "$c" "${outhost[$c]}" "$d"
+        note_stranded "$c" "$d"
+    elif (( d > 0 )); then
         printf '  NO-HOST   %-24s cannot host-test -- %s test(s) STRANDED\n' "$c" "$d"
         note_stranded "$c" "$d"
     else

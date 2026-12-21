@@ -37,7 +37,7 @@
 //   - burrow_map(Proc, Burrow, vaddr, length, prot): public mapping entry —
 //     calls vma_alloc + vma_insert. Returns 0/-1.
 //   - burrow_unmap(Proc, vaddr, length): public unmap entry — calls
-//     vma_remove + vma_free. Returns 0/-1.
+//     vma_remove_in + vma_free. Returns 0/-1.
 //
 // At v1.0 P3-Db:
 //   - Anonymous VMOs only. alloc_pages(order, KP_ZERO) for the chunk.
@@ -49,6 +49,7 @@
 #include <thylacine/addrspace.h>     // LINEAGE L-4a: addrspace_charge_pages for the populate charge
 #include <thylacine/cow.h>           // LINEAGE L-4b: the per-page COW share count
 #include <thylacine/extinction.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/mmio_handle.h>   // P4-Ic1: kobj_mmio_ref/unref for MMIO Burrows
 #include <thylacine/dma_handle.h>    // P4-Ic5b1b: kobj_dma_ref/unref for DMA Burrows
 #include <thylacine/pci_handle.h>    // V-2: kobj_pci_ref/unref for HOSTMEM Burrows
@@ -56,6 +57,7 @@
 #include <thylacine/proc.h>
 #include <thylacine/spoor.h>        // REVENANT: spoor_ref/clunk + SPOOR_MAGIC + qid for BURROW_TYPE_FILE
 #include <thylacine/types.h>
+#include <thylacine/visibility.h>
 #include <thylacine/vma.h>
 #include <thylacine/burrow.h>
 #include <thylacine/pagemap.h>   // B-1a': the charged sparse slot table
@@ -65,10 +67,11 @@
 #include "../mm/slub.h"
 
 _Static_assert(sizeof(((struct Burrow *)0)->file_devno) == sizeof(((struct Spoor *)0)->devno),
-               "a FILE Burrow's key copy carries the whole devno");
+               "a FILE Burrow's copy carries the whole devno");
 
-// B-1a': the pagemap's per-page hooks. A FILE slot's page is the Image cache's
-// alone (a plain free); an ANON_LAZY slot's page may be COW-shared with a
+// B-1a': the pagemap's per-page hooks. A FILE or ANON_SHARED slot's page is its
+// Burrow's alone, never COW-shared (a plain free; a shared Burrow is shared by
+// mapping it, never by cloning it); an ANON_LAZY slot's page may be COW-shared with a
 // fork sibling's Burrow, so it leaves through its share count (the buddy gets
 // it only from the last holder); a clone takes one share per page it mirrors.
 static void file_put_page(struct page *pg, void *ctx) {
@@ -190,6 +193,9 @@ struct Burrow *burrow_create_anon(size_t size, bool exempt) {
     return v;
 }
 
+static struct Burrow *burrow_create_mmio_range(struct KObj_MMIO *kobj_mmio,
+                                       u64 offset, size_t length);
+
 // P4-Ic1: Wrap a KObj_MMIO in a Burrow. Holds a reference on the
 // underlying KObj_MMIO so the PA claim survives the caller's eventual
 // handle_close. handle_count=1 is the "construction reference" pattern
@@ -199,7 +205,8 @@ struct Burrow *burrow_create_mmio(struct KObj_MMIO *kobj_mmio) {
     return burrow_create_mmio_range(kobj_mmio, 0, kobj_mmio->size);
 }
 
-struct Burrow *burrow_create_mmio_range(struct KObj_MMIO *kobj_mmio,
+// Subrange retains the entire parent MMIO claim (including protected holes).
+static struct Burrow *burrow_create_mmio_range(struct KObj_MMIO *kobj_mmio,
                                        u64 offset, size_t length) {
     if (!g_vmo_cache) extinction("burrow_create_mmio before burrow_init");
     if (!kobj_mmio) return NULL;
@@ -344,7 +351,8 @@ struct Burrow *burrow_create_hostmem(struct KObj_PCI *kobj_pci, u64 pa,
 // page_count/size rounding, but allocates NO backing pages: the per-page
 // physical pages fault in lazily (R-2) into the sparse pagemap (B-1a'), which
 // allocates nothing until a slot is first installed.
-struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t length) {
+struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t length,
+                                  bool exec) {
     if (!g_vmo_cache) extinction("burrow_create_file before burrow_init");
     if (!spoor)       return NULL;
     if (spoor->magic != SPOOR_MAGIC)
@@ -362,12 +370,15 @@ struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t l
 
     // The sparse per-page pagemap: page_count slots, none resident. The R-2
     // fault arm installs a slot on the first fault to that page (allocating
-    // the map's nodes on the way, uncharged for FILE -- the Image cache's
-    // posture, bounded by EXEC_FILE_MAX); burrow_free_internal destroys it.
+    // the map's nodes on the way: a cached image's uncharged to any space --
+    // the system cache's posture, bounded by EXEC_FILE_MAX -- a private
+    // image's through its payer record, vote 124); burrow_free_internal
+    // destroys it. Either way the pool sponsor is the system cache's.
     if (pagemap_init(&v->pm, page_count) != 0) {
         kmem_cache_free(g_vmo_cache, v);
         return NULL;     // no ref taken: caller still owns `spoor`
     }
+    v->pm.node_sponsor = account_system_cache();
 
     v->magic         = VMO_MAGIC;
     v->type          = BURROW_TYPE_FILE;
@@ -382,13 +393,12 @@ struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t l
     // spoor_clunks it on the last unref (the I-30 pin held for the Burrow's life).
     v->spoor         = spoor;
     v->file_offset   = file_offset;
+    v->file_exec     = exec;
     // KP_ZERO zeroed the struct, and 0 is a REAL size (an empty file, where
     // every page is past EOF) -- the no-bound default must be explicit (#194).
     v->file_limit    = BURROW_FILE_LIMIT_UNKNOWN;
-    v->file_dc       = spoor->dc;
     v->file_devno    = spoor->devno;
     v->file_qid_path = spoor->qid.path;
-    v->file_qid_vers = spoor->qid.vers;
     g_vmo_created++;
     return v;
 }
@@ -416,8 +426,8 @@ struct Burrow *burrow_create_anon_lazy(size_t size) {
     // nothing per reserved page (B-1a'; the flat array this replaced was 8 B
     // per page, uncharged, and the reason every reservation had a cap). The
     // demand-zero fault arm installs a slot on first touch, charging the
-    // nodes it needs to the mapping address space; burrow_free_internal
-    // destroys the map.
+    // nodes it needs to the mapping address space (a shared Burrow's to its
+    // payer record, vote 121); burrow_free_internal destroys the map.
     if (pagemap_init(&v->pm, page_count) != 0) {
         kmem_cache_free(g_vmo_cache, v);
         return NULL;
@@ -432,6 +442,18 @@ struct Burrow *burrow_create_anon_lazy(size_t size) {
     v->pages         = NULL;         // LAZY: no contiguous alloc_pages chunk
     v->order         = 0;
     g_vmo_created++;
+    return v;
+}
+
+// Votes 117 + 119: the anonymous Burrow a fork shares. Its backing is the lazy
+// one above; the type and the record are set while this is the only reference,
+// so no mapping, fault or free can see the Burrow without both.
+struct Burrow *burrow_create_anon_shared(size_t size, struct AddrSpace *payer,
+                                         bool exempt) {
+    struct Burrow *v = burrow_create_anon_lazy(size);
+    if (!v) return NULL;
+    v->type = BURROW_TYPE_ANON_SHARED;
+    burrow_payer_set(v, payer, exempt);
     return v;
 }
 
@@ -709,6 +731,227 @@ int burrow_lazy_extend(struct AddrSpace *as, bool exempt, struct Burrow *v,
     return 0;
 }
 
+// =============================================================================
+// Votes 118 + 119: the payer record of a PRIVATE FILE Burrow or an ANON_SHARED
+// one (burrow.h; ARCH 25.4, the REVENANT row's private-page charge addendum and
+// the LINEAGE row's shared anonymous memory addendum; specs/payer.tla).
+//
+// One global leaf lock rather than v->lock: the record names an ADDRESS SPACE,
+// and the space's teardown must reach every record that names it (its
+// paid_burrows list) without holding the Burrows' own locks in some order. Taken
+// with nothing acquired inside it -- the charge and refund are lock-free CAS
+// loops on the space's counter -- so it nests under as->lock or v->lock and
+// never the other way round. A FILE mint is a 9P read away and a shared
+// anonymous one a page allocation away, and the hold is a few loads and a CAS,
+// so one lock for the machine costs nothing that shows.
+//
+// The record's invariant: payer_charge_pages is the Burrow's resident page
+// count, plus its linked pagemap nodes (votes 121 + 124), plus what each
+// fill has charged and not yet installed -- at most one page per address space,
+// and with it the nodes its slot's path lacks: the cluster charges slot by slot
+// at its install, the single fill and the shared demand-zero fill their one
+// page, each under the faulting space's as->lock with no sleep between the
+// charge and the install, and a shared Burrow's sharers each fault under their
+// own -- and a non-NULL payer has paid exactly payer_charge_pages. Every
+// transition below keeps both halves.
+// =============================================================================
+
+static spin_lock_t g_payer_lock = SPIN_LOCK_INIT;
+
+static void paid_link_locked(struct Burrow *v, struct AddrSpace *as, bool exempt) {
+    v->payer        = as;
+    v->payer_exempt = exempt;
+    v->paid_prev    = NULL;
+    v->paid_next    = as->paid_burrows;
+    if (as->paid_burrows) as->paid_burrows->paid_prev = v;
+    as->paid_burrows = v;
+}
+
+static void paid_unlink_locked(struct Burrow *v) {
+    struct AddrSpace *as = v->payer;
+    if (v->paid_prev) v->paid_prev->paid_next = v->paid_next;
+    else              as->paid_burrows = v->paid_next;
+    if (v->paid_next) v->paid_next->paid_prev = v->paid_prev;
+    v->paid_next    = NULL;
+    v->paid_prev    = NULL;
+    v->payer        = NULL;
+    v->payer_exempt = false;
+}
+
+void burrow_payer_set(struct Burrow *v, struct AddrSpace *as, bool exempt) {
+    if (!v || (v->type != BURROW_TYPE_FILE && v->type != BURROW_TYPE_ANON_SHARED))
+        extinction("burrow_payer_set on a Burrow that is neither FILE nor ANON_SHARED");
+    spin_lock(&g_payer_lock);
+    if (v->payer_record || v->payer)
+        extinction("burrow_payer_set twice on one Burrow");
+    v->payer_record = true;
+    if (as) paid_link_locked(v, as, exempt);
+    spin_unlock(&g_payer_lock);
+}
+
+// Who would pay a mint into `v` now, what that payer still owes before it can
+// take one (a hand-over's residency), and whether the cap binds. The cap is
+// waived only when both the payer and the faulter are exempt: the faulter's
+// verdict decides every other charge a fault takes, and a payer's recorded
+// exemption must not carry a non-exempt holder past it.
+static struct AddrSpace *mint_payer_locked(struct Burrow *v, struct AddrSpace *faulter,
+                                           bool exempt, u32 *owed, bool *pexempt,
+                                           bool *capfree) {
+    struct AddrSpace *payer = v->payer;
+    *pexempt = v->payer_exempt;
+    *owed    = 0;
+    // A lapsed record: the faulter becomes the payer, and a payer pays the
+    // whole residency -- the pages its dead predecessor paid for are still
+    // resident, and the invariant says the payer has paid every one of them.
+    if (!payer) {
+        payer    = faulter;
+        *pexempt = exempt;
+        *owed    = v->payer_charge_pages;
+    }
+    *capfree = *pexempt && exempt;
+    return payer;
+}
+
+// How many of `want` the payer could take now, after what it owes (0..want).
+static u32 mint_take_locked(struct AddrSpace *payer, u32 owed, bool capfree, u32 want) {
+    u32 take = want;
+    if (!capfree) {
+        u32 budget = __atomic_load_n(&payer->page_budget, __ATOMIC_RELAXED);
+        u32 used   = __atomic_load_n(&payer->page_count,  __ATOMIC_RELAXED);
+        u32 head   = budget > used ? budget - used : 0;
+        if (head <= owed) return 0;                     // not even one page
+        if (take > head - owed) take = head - owed;
+    }
+    if (take > 0xFFFFFFFFu - owed) return 0;            // the sum would wrap: refuse
+    return take;
+}
+
+u32 burrow_mint_headroom(struct Burrow *v, struct AddrSpace *faulter, bool exempt,
+                              u32 want) {
+    if (!v || !v->payer_record || !faulter || want == 0) return 0;
+    spin_lock(&g_payer_lock);
+    u32 owed; bool pexempt, capfree;
+    struct AddrSpace *payer = mint_payer_locked(v, faulter, exempt, &owed, &pexempt, &capfree);
+    u32 take = mint_take_locked(payer, owed, capfree, want);
+    spin_unlock(&g_payer_lock);
+    return take;
+}
+
+// `all`: the whole of `want` or nothing (a path's nodes are no use in part).
+static u32 mint_charge(struct Burrow *v, struct AddrSpace *faulter, bool exempt,
+                       u32 want, bool all) {
+    if (!v || !v->payer_record || !faulter || want == 0) return 0;
+    spin_lock(&g_payer_lock);
+    u32 owed; bool pexempt, capfree;
+    struct AddrSpace *payer = mint_payer_locked(v, faulter, exempt, &owed, &pexempt, &capfree);
+    u32 n = 0;
+    for (;;) {
+        u32 take = mint_take_locked(payer, owed, capfree, want);
+        if (!take || (all && take < want)) break;
+        // The CAS loop re-decides against the cap; a refusal here means the
+        // count grew past this snapshot's headroom, so look again. Each lap
+        // follows a charge that landed, so the loop ends.
+        if (addrspace_charge_pages(payer, owed + take, capfree)) { n = take; break; }
+        if (capfree) break;                             // only a wrapping counter refuses it
+    }
+    if (n) {
+        if (payer != v->payer) paid_link_locked(v, payer, pexempt);
+        v->payer_charge_pages += n;
+    }
+    spin_unlock(&g_payer_lock);
+    return n;
+}
+
+u32 burrow_mint_charge(struct Burrow *v, struct AddrSpace *faulter, bool exempt,
+                            u32 want) {
+    return mint_charge(v, faulter, exempt, want, false);
+}
+
+// The node half of a mint (operator vote 121): the pagemap's nodes are charged
+// through the record like the pages they index, so the payer pays them, a
+// hand-over owes them, and the free refunds them with the rest. A node is
+// freed only by pagemap_destroy (no path takes a slot out of a Burrow that
+// carries a record), so nothing refunds one before the free does.
+struct record_node_payer {
+    struct Burrow    *v;
+    struct AddrSpace *faulter;
+};
+
+static bool record_node_charge(void *ctx, u32 n, bool exempt) {
+    struct record_node_payer *rp = ctx;
+    return mint_charge(rp->v, rp->faulter, exempt, n, true) == n;
+}
+
+static void record_node_uncharge(void *ctx, u32 n) {
+    struct record_node_payer *rp = ctx;
+    burrow_mint_refund(rp->v, n);
+}
+
+int burrow_record_install(struct Burrow *v, struct AddrSpace *faulter, size_t slot,
+                          struct page *pg, bool exempt, struct page **out_winner) {
+    if (!v || !v->payer_record || !faulter)
+        extinction("burrow_record_install without a payer record");
+    struct record_node_payer rp = { v, faulter };
+    struct pagemap_payer pp = { record_node_charge, record_node_uncharge, &rp };
+    return pagemap_install_paid(&v->pm, &v->lock, slot, pg, &pp, exempt, out_winner);
+}
+
+void burrow_mint_refund(struct Burrow *v, u32 pages) {
+    if (!v || pages == 0) return;
+    spin_lock(&g_payer_lock);
+    if (!v->payer_record || pages > v->payer_charge_pages) {
+        spin_unlock(&g_payer_lock);
+        extinction("burrow_mint_refund of pages the record does not hold");
+    }
+    v->payer_charge_pages -= pages;
+    if (v->payer) addrspace_uncharge_pages(v->payer, pages);
+    spin_unlock(&g_payer_lock);
+}
+
+bool burrow_payer_is(struct Burrow *v, const struct AddrSpace *as) {
+    if (!v || !as || !v->payer_record) return false;
+    spin_lock(&g_payer_lock);
+    bool is = (v->payer == as);
+    spin_unlock(&g_payer_lock);
+    return is;
+}
+
+void burrow_payers_lapse(struct AddrSpace *as) {
+    if (!as) return;
+    spin_lock(&g_payer_lock);
+    while (as->paid_burrows)
+        paid_unlink_locked(as->paid_burrows);   // the record keeps its count
+    spin_unlock(&g_payer_lock);
+}
+
+// The free arms' half (FILE and ANON_SHARED): {h:0,m:0}, so no mint is in
+// flight (a FILE faulter holds a handle pin across its fill; a shared one
+// faults through a mapping, which holds the Burrow).
+static void burrow_payer_release(struct Burrow *v) {
+    spin_lock(&g_payer_lock);
+    if (v->payer) {
+        addrspace_uncharge_pages(v->payer, v->payer_charge_pages);
+        paid_unlink_locked(v);
+    }
+    v->payer_charge_pages = 0;
+    spin_unlock(&g_payer_lock);
+}
+
+#ifdef KERNEL_TESTS
+u32 burrow_payer_charge_pages_for_test(struct Burrow *v) {
+    spin_lock(&g_payer_lock);
+    u32 n = v ? v->payer_charge_pages : 0;
+    spin_unlock(&g_payer_lock);
+    return n;
+}
+struct AddrSpace *burrow_payer_for_test(struct Burrow *v) {
+    spin_lock(&g_payer_lock);
+    struct AddrSpace *as = v ? v->payer : NULL;
+    spin_unlock(&g_payer_lock);
+    return as;
+}
+#endif
+
 // Internal: release pages + struct when both counts have reached 0.
 // The caller has already verified the precondition.
 //
@@ -790,6 +1033,12 @@ static void burrow_free_internal(struct Burrow *v) {
         // sleep is safe. The spoor==NULL double-free guard mirrors MMIO/DMA.
         if (!v->spoor)
             extinction("burrow_free_internal(FILE) with spoor already NULL (double-free)");
+        // Vote 118: a private image's record is refunded whole, to whoever
+        // pays it now -- the last mapping to go may be any holder's. Its
+        // nodes are in the record (vote 124), so destroying them owes nothing
+        // more; no path strips a private image's slots (it is never cached).
+        if (v->payer_record)
+            burrow_payer_release(v);
         if (pagemap_live(&v->pm))
             pagemap_destroy(&v->pm, file_put_page, NULL);
         spoor_clunk(v->spoor);
@@ -828,6 +1077,21 @@ static void burrow_free_internal(struct Burrow *v) {
         // reach here (specs/capacity.tla, NoOrphan): a Burrow freed through a
         // detach arrives empty.
         pagemap_destroy(&v->pm, lazy_put_page, NULL);
+        break;
+    case BURROW_TYPE_ANON_SHARED:
+        // Votes 117 + 119: the last mapping in any space is gone, so the
+        // pages go now and not before (I-7) -- no unmap released one, since a
+        // sharer's unmap cannot know whether another space still maps the
+        // page. The record is refunded whole, to whoever pays it now (the
+        // last mapping may be any sharer's). The pages are this Burrow's
+        // alone (a fork shares the Burrow, never clones it), so the free is
+        // plain; the map's nodes are in the record too (vote 121), so the
+        // refund covers them and destroying them owes nothing more.
+        if (!pagemap_live(&v->pm))
+            extinction("burrow_free_internal(ANON_SHARED) with the pagemap already destroyed (double-free)");
+        if (v->payer_record)
+            burrow_payer_release(v);
+        pagemap_destroy(&v->pm, file_put_page, NULL);
         break;
     case BURROW_TYPE_INVALID:
     default:
@@ -881,6 +1145,7 @@ void burrow_ref(struct Burrow *v) {
 // cannot drift between the settled and unsettled spellings. A charge-settling
 // caller wants the settled form directly; this one exists for the callers that
 // hold no charge record.
+VISIBLE_IF_KERNEL_TESTS
 bool burrow_unref_freed(struct Burrow *v) {
     return burrow_unref_settled_in(v, NULL, NULL);
 }
@@ -942,13 +1207,15 @@ void burrow_acquire_mapping(struct Burrow *v) {
         break;
     case BURROW_TYPE_ANON_LAZY:
     case BURROW_TYPE_CODE:
+    case BURROW_TYPE_ANON_SHARED:
         // Overcommit: liveness is the pagemap. It MAY be empty (no page faulted
         // in yet, or fully decommitted) -- the normal state, not a UAF (mirror
         // FILE). Not live only post-free (the {0,0} resurrection guard above
-        // already covers the freed case). I-42: CODE has the same backing.
+        // already covers the freed case). I-42: CODE has the same backing, and
+        // so does ANON_SHARED (votes 117 + 119), whose second mapping is a fork's.
         if (!pagemap_live(&v->pm)) {
             spin_unlock(&v->lock);
-            extinction("burrow_acquire_mapping of ANON_LAZY/CODE BURROW with a dead pagemap (UAF)");
+            extinction("burrow_acquire_mapping of ANON_LAZY/CODE/ANON_SHARED BURROW with a dead pagemap (UAF)");
         }
         break;
     case BURROW_TYPE_INVALID:
@@ -971,7 +1238,9 @@ bool burrow_release_mapping_freed(struct Burrow *v) {
     return dead != NULL;
 }
 
+#ifdef KERNEL_TESTS
 void burrow_release_mapping(struct Burrow *v) { (void)burrow_release_mapping_freed(v); }
+#endif // KERNEL_TESTS
 
 // D-3c F1: free a Burrow the caller took off a deferred-free stack. Runs the
 // same burrow_free_internal every unref/release-mapping funnels into -- but at
@@ -1017,7 +1286,9 @@ static u32 burrow_charge_claim_locked(struct Burrow *v, const struct AddrSpace *
     // zero pages is meaningless, so zero pages IS "nothing held". The key is
     // the ADDRESS SPACE that paid (B-1a' audit F4): a pid survives exec, and a
     // handle that outlives the outgoing space (a non-CLOEXEC Loom) would
-    // otherwise refund against the successor's space, which never paid. A
+    // otherwise refund against the successor's space, which never paid.
+    // A kernel pin can retain the exact payer after its final Proc exits, so
+    // the settled drops pass this AddrSpace, never a dead Proc pointer. A
     // record whose space has died is never claimed -- that space's count died
     // with it and the region's pages return to the pool when they are freed
     // -- so there is nothing left to settle and the record simply stays.
@@ -1134,11 +1405,14 @@ int burrow_map_in(struct AddrSpace *as, bool exempt, struct Burrow *v,
         "USER_VA_TOP must equal mmu_install_user_pte's (vaddr >> 47) bound");
     if (vaddr + length > USER_VA_TOP) return -1;
 
-    // Delegate constraint validation (W+X reject, prot value) to vma_alloc.
-    // It returns NULL on any constraint violation OR on SLUB OOM, and
-    // takes burrow_acquire_mapping internally on success.
+    // The constraints (W+X reject, prot value) are the caller's doing. A NULL past
+    // them is the slab's, a resource refusal the caller may report as one, and exec
+    // must: its -1 says the image is at fault, and a shell runs that as a script.
+    // vma_alloc takes burrow_acquire_mapping internally on success.
+    if (!vma_args_ok(vaddr, vaddr + length, prot, v, /*offset=*/0)) return -1;
     struct Vma *vma = vma_alloc(vaddr, vaddr + length, prot, v, /*offset=*/0);
-    if (!vma) return -1;
+    if (!vma) return -(int)T_E_NOMEM;
+    vma_payer_mark_fresh(as, vma);
 
     // vma_insert refuses an overlap (-1) or the VMA cap (-T_E_NOMEM: a resource
     // refusal the caller may report as one, B-1a' audit F18). Either way the
@@ -1161,9 +1435,9 @@ int burrow_map_in(struct AddrSpace *as, bool exempt, struct Burrow *v,
 // before its first release, which is the same hardware argument (a PTE resolves
 // without as->lock, so it must be gone before the page or mapping it justified)
 // with no wasted teardown.
-int burrow_map_fixed_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
-                        struct Burrow *v, u64 vaddr, size_t length, u32 prot,
-                        u64 burrow_offset, struct Burrow **out_free) {
+static int burrow_map_fixed_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
+                               struct Burrow *v, u64 vaddr, size_t length, u32 prot,
+                               u64 burrow_offset, struct Burrow **out_free) {
     // F7 (re-audit round 3): out_free MANDATORY -- a NULL would leak the replaced
     // Burrows (vma_free_deferred does not free). Fail loud at entry, F6 parity.
     if (!out_free) extinction("burrow_map_fixed_in without out_free (would leak the replaced Burrow)");
@@ -1192,6 +1466,7 @@ int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
 
 // B-1a: the permission ceiling's mutation. See burrow.h for the contract and
 // vma.h for the all-or-nothing argument.
+VISIBLE_IF_KERNEL_TESTS
 int burrow_protect_in(struct AddrSpace *as, bool exempt,
                       u64 vaddr, size_t length, u32 prot, bool seal) {
     if (!as)                            return -(int)T_E_INVAL;
@@ -1230,8 +1505,21 @@ int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal
     return burrow_protect_in(p->as, proc_resource_exempt(p), vaddr, length, prot, seal);
 }
 
-int burrow_unmap_reporting(struct Proc *p, u64 vaddr, size_t length,
-                           bool *out_freed, struct Burrow **out_free) {
+static int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t length,
+                                     bool *out_freed, struct Burrow **out_free);
+
+// burrow_unmap, additionally reporting whether removing this mapping was the
+// drop that freed the Burrow's pages (see burrow_unref_freed above). *out_freed
+// is written on every path, including the -1 ones (false).
+// D-3c F1: `out_free`, when non-NULL, DEFERS the Burrow free: the function
+// removes the VMA + drops the mapping ref under the caller's as->lock but
+// returns the dead Burrow (or NULL) via *out_free instead of freeing it inline;
+// the caller frees it with burrow_free_deferred after the unlock (the FILE arm's
+// spoor_clunk may sleep). NULL keeps the inline free (non-sleeping ANON/CODE/DMA
+// callers via burrow_unmap). *out_free is written whenever it is non-NULL,
+// including the -1 paths (NULL).
+static int burrow_unmap_reporting(struct Proc *p, u64 vaddr, size_t length,
+                                  bool *out_freed, struct Burrow **out_free) {
     if (!p) {
         if (out_freed) *out_freed = false;
         if (out_free)  *out_free  = NULL;
@@ -1240,8 +1528,10 @@ int burrow_unmap_reporting(struct Proc *p, u64 vaddr, size_t length,
     return burrow_unmap_reporting_in(p->as, vaddr, length, out_freed, out_free);
 }
 
-int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t length,
-                              bool *out_freed, struct Burrow **out_free) {
+// burrow_unmap_reporting against a named address space (burrow_unmap_in's
+// contract in burrow.h). Caller holds as->lock.
+static int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t length,
+                                     bool *out_freed, struct Burrow **out_free) {
     if (out_freed) *out_freed = false;
     if (out_free)  *out_free  = NULL;
     if (!as) return -1;
@@ -1301,7 +1591,7 @@ int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t length,
     (void)burrow_release_lazy_range_in(as, vma, vma->vaddr_start, vma->vaddr_end);
 
     // G-2: a SHARED_IN VMA's teardown uncharges the client's shared-in budget
-    // (paired with burrow_share_into's charge; same p->vma_lock hold, so the
+    // (paired with burrow_share_into's charge; same p->as->lock hold, so the
     // pairing is exact). Covers both the explicit SYS_BURROW_DETACH of a
     // shared VA and the weave-fid clunk unmap.
     if (vma->flags & VMA_FLAG_SHARED_IN)
@@ -1390,12 +1680,26 @@ u32 burrow_release_lazy_range_in(struct AddrSpace *as, const struct Vma *v,
     return freed;
 }
 
-// burrow_decommit_in: the madvise(MADV_DONTNEED) analog (SYS_BURROW_DECOMMIT).
-// See burrow.h for the contract. B-1a': the range may span the pieces a protect
+// What madvise(MADV_DONTNEED) applies to beyond the decommit's plain lazy
+// mappings: shared anonymous memory (votes 117 + 119), whose pages it only
+// unmaps -- they stay in the Burrow, so the next touch reads what is there, as
+// Linux's zap over shmem does.
+static bool dontneed_admits(const struct Vma *v) {
+    if (lazy_release_admits(v))                             return true;
+    if (!v || !v->burrow || v->burrow->magic != VMO_MAGIC) return false;
+    if (v->flags & VMA_FLAG_SHARED_IN)                      return false;
+    return v->burrow->type == BURROW_TYPE_ANON_SHARED;
+}
+
+// burrow_advise_release_in: the madvise(MADV_DONTNEED) analog (SYS_BURROW_DECOMMIT).
+// See burrow_decommit and burrow_dontneed in burrow.h for the contracts. B-1a': the range may span the pieces a protect
 // cut, so it is walked as a range -- one scan from the head, then successors
 // (the B-1a audit's F2 shape) -- with every refusal decided before the first
-// PTE goes, so a refused call changes nothing.
-int burrow_decommit_in(struct AddrSpace *as, u64 vaddr, size_t length) {
+// PTE goes, so a refused call changes nothing. `shared_ok` is the phenotype's
+// MADV_DONTNEED, which admits shared anonymous ranges too and releases only
+// the private ones (burrow_release_lazy_range_in refuses the rest).
+static int burrow_advise_release_in(struct AddrSpace *as, u64 vaddr, size_t length,
+                                    bool shared_ok) {
     if (!as)                         return -(int)T_E_INVAL;
     if (length == 0)                 return -(int)T_E_INVAL;
     if (vaddr & (PAGE_SIZE - 1))     return -(int)T_E_INVAL;
@@ -1411,7 +1715,8 @@ int burrow_decommit_in(struct AddrSpace *as, u64 vaddr, size_t length) {
     for (struct Vma *v = vma_next_overlap_in(as, vaddr, end);
          v && v->vaddr_start < end; v = v->next) {
         if (v->vaddr_start > cur)          return -(int)T_E_NOMEM;   // a hole
-        if (!lazy_release_admits(v))       return -(int)T_E_INVAL;   // not ours to release
+        if (!(shared_ok ? dontneed_admits(v) : lazy_release_admits(v)))
+            return -(int)T_E_INVAL;                                  // not ours to release
         cur = v->vaddr_end;
     }
     if (cur < end)                         return -(int)T_E_NOMEM;   // a hole at the tail
@@ -1424,6 +1729,9 @@ int burrow_decommit_in(struct AddrSpace *as, u64 vaddr, size_t length) {
 
     // 3. Release each mapping's overlap: pages + emptied nodes freed, page_count
     //    uncharged for both. A later touch re-faults a fresh zero page + re-charges.
+    //    A shared overlap is not released (another space may map its pages,
+    //    I-7): step 2's uninstall was the whole of its advice, and refunded
+    //    a sharer's leaves.
     for (struct Vma *v = vma_next_overlap_in(as, vaddr, end);
          v && v->vaddr_start < end; v = v->next) {
         u64 lo = v->vaddr_start > vaddr ? v->vaddr_start : vaddr;
@@ -1435,9 +1743,15 @@ int burrow_decommit_in(struct AddrSpace *as, u64 vaddr, size_t length) {
 
 int burrow_decommit(struct Proc *p, u64 vaddr, size_t length) {
     if (!p || !p->as) return -(int)T_E_INVAL;
-    return burrow_decommit_in(p->as, vaddr, length);
+    return burrow_advise_release_in(p->as, vaddr, length, false);
 }
 
+int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length) {
+    if (!p || !p->as) return -(int)T_E_INVAL;
+    return burrow_advise_release_in(p->as, vaddr, length, true);
+}
+
+#ifdef KERNEL_TESTS
 // burrow_lazy_resident_count: O(1) since B-1a' -- the pagemap keeps the count.
 // Read under v->lock (caller holds as->lock; order as->lock -> v->lock). NOT
 // const-qualified: it TAKES v->lock (a logically-const observation that
@@ -1445,12 +1759,14 @@ int burrow_decommit(struct Proc *p, u64 vaddr, size_t length) {
 u32 burrow_lazy_resident_count(struct Burrow *v) {
     if (!v || v->magic != VMO_MAGIC)        return 0;
     if (v->type != BURROW_TYPE_ANON_LAZY &&
-        v->type != BURROW_TYPE_CODE)        return 0;
+        v->type != BURROW_TYPE_CODE &&
+        v->type != BURROW_TYPE_ANON_SHARED) return 0;
     spin_lock(&v->lock);
     u32 n = pagemap_live(&v->pm) ? (u32)pagemap_resident(&v->pm) : 0;
     spin_unlock(&v->lock);
     return n;
 }
+#endif // KERNEL_TESTS
 
 u32 burrow_lazy_footprint(struct Burrow *v) {
     if (!v || v->magic != VMO_MAGIC)        return 0;
@@ -1479,7 +1795,8 @@ u32 burrow_image_resident_count(struct Burrow *v) {
 // (B-1a' audit F14). The take runs under v->lock and every free outside it
 // (leaf order: the buddy sits below v->lock). No address space is refunded:
 // a FILE page's holders were refunded when their leaves went, and an idle
-// image has none; the map's nodes were never charged to a space.
+// image has none; a cached image's nodes were never charged to a space (only
+// a private image's are, vote 124, and a private image is never cached).
 u32 burrow_image_strip(struct Burrow *v, u32 want) {
     if (!v || v->magic != VMO_MAGIC)        return 0;
     if (v->type != BURROW_TYPE_FILE)        return 0;
@@ -1556,13 +1873,13 @@ u32 burrow_image_strip(struct Burrow *v, u32 want) {
 //   weft.tla::ShareBoundedByFlow: free iff both share refs gone).
 //
 //   Lock order (acyclic across Procs). burrow_map requires the CALLER's
-//   dst->vma_lock, then vma_alloc takes v->lock: dst->vma_lock -> v->lock.
-//   Proc A holds A->vma_lock -> v->lock; Proc B holds B->vma_lock -> v->lock.
-//   The vma_locks are distinct per-Proc leaf-ward locks; v->lock is the single
-//   inner lock both reach -- no cycle, no cross-Proc deadlock.
+//   dst->as->lock, then vma_alloc takes v->lock: dst->as->lock -> v->lock.
+//   Proc A holds A->as->lock -> v->lock; Proc B holds B->as->lock -> v->lock.
+//   Space locks are leaf-ward (two sharers of one space take the same one); v->lock
+//   is the single inner lock all reach -- no cycle, no cross-Proc deadlock.
 //
 // PRECONDITIONS:
-//   - The caller MUST hold dst->vma_lock (this installs a VMA in dst -- the
+//   - The caller MUST hold dst->as->lock (this installs a VMA in dst -- the
 //     #713 / RW-1 C-F2 vmas-mutator discipline, like burrow_map).
 //   - The caller MUST guarantee `v` stays alive across the call (a held
 //     handle/mapping ref, OR a higher-level lock excluding a concurrent
@@ -1619,7 +1936,7 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot) {
     // mapping. The pages are the SHARER's commit (netd's page_count /
     // tapestryd's DMA pool) -- dst->page_count is deliberately NOT charged;
     // this axis is what bounds a client's cross-Proc pin, including across a
-    // sharer crash (the orphaned-weave leg). Exact under dst->vma_lock (the
+    // sharer crash (the orphaned-weave leg). Exact under dst->as->lock (the
     // precondition). v->size is always a page multiple, and bounded well
     // under u32 pages by BURROW_ATTACH_MAX / KOBJ_DMA_WEAVE_MAX_SIZE.
     u32 npages = (u32)(length / PAGE_SIZE);
@@ -1636,11 +1953,11 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot) {
     // Flag the freshly-installed VMA so its teardown (burrow_unmap /
     // vma_drain) uncharges exactly once -- the charge/uncharge pairing rides
     // the VMA, covering every removal path (explicit detach, the weave-fid
-    // clunk unmap, exit drain). We still hold dst->vma_lock, and burrow_map
+    // clunk unmap, exit drain). We still hold dst->as->lock, and burrow_map
     // just inserted the VMA at exactly vaddr, so the lookup cannot miss; a
     // miss here is structural corruption of the vmas list under the held lock.
     struct Vma *vma = vma_lookup(dst, vaddr);
-    if (!vma) extinction("burrow_share_into: installed VMA vanished under vma_lock");
+    if (!vma) extinction("burrow_share_into: installed VMA vanished under as->lock");
     vma->flags |= VMA_FLAG_SHARED_IN;
 
     // #131: mark the region shared-out. This is what lets the SHARER's own
@@ -1724,7 +2041,7 @@ int burrow_mapping_count(const struct Burrow *v) {
 // production caller (SYS_HOSTMEM_REFCOUNT) runs IRQ-masked end-to-end, and masking
 // cannot serialize two CPUs; only v->lock can. Under v->lock every count mutation
 // is excluded, so both reads reflect one instant. The sole caller holds the target
-// Proc's as->lock, and vma_lock/as->lock -> v->lock is the established nesting
+// Proc's as->lock, and as->lock -> v->lock is the established nesting
 // (burrow_map -> vma_alloc -> burrow_acquire_mapping), so this cannot deadlock.
 // Takes v (non-const): it locks. Returns 0 for a NULL/dead Burrow (never a
 // reclaim-safe 1).
@@ -1737,10 +2054,10 @@ int burrow_total_refs(struct Burrow *v) {
     return refs;
 }
 
+#ifdef KERNEL_TESTS
 u64 burrow_total_created(void)    { return g_vmo_created; }
 u64 burrow_total_destroyed(void)  { return g_vmo_destroyed; }
 
-#ifdef KERNEL_TESTS
 // REVENANT R-1 test hooks — let test_burrow.c exercise the FILE-Burrow
 // resident-page free path before the R-2 fault arm exists to populate slots.
 size_t burrow_file_page_count_for_test(const struct Burrow *v) {
@@ -1778,8 +2095,9 @@ struct page *burrow_file_slot_for_test(const struct Burrow *v, size_t idx) {
 struct page *burrow_lazy_slot_for_test(const struct Burrow *v, size_t idx) {
     if (!v || v->magic != VMO_MAGIC)
         extinction("burrow_lazy_slot_for_test: bad Burrow");
-    if (v->type != BURROW_TYPE_ANON_LAZY && v->type != BURROW_TYPE_CODE)
-        extinction("burrow_lazy_slot_for_test: not an ANON_LAZY or CODE Burrow");
+    if (v->type != BURROW_TYPE_ANON_LAZY && v->type != BURROW_TYPE_CODE &&
+        v->type != BURROW_TYPE_ANON_SHARED)
+        extinction("burrow_lazy_slot_for_test: not an ANON_LAZY, CODE or ANON_SHARED Burrow");
     return pagemap_get(&v->pm, idx);
 }
 #endif

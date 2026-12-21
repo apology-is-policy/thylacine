@@ -12,6 +12,10 @@
 #   T-export:          the map from clean symbols onto build.sh's heterogeneous
 #                      knobs (incl. the TICKLESS->no_tickless INVERSION and the
 #                      DEV_ACCOUNTS CMake def); a wrong mapping fails here.
+#   T-emit-honored:    build/.config must record an honoured legacy env var;
+#                      drop bc__export_env's write-back and it fails.
+#   T-show-writes-nothing: --show-config and a failed build leave build/.config
+#                      as the last good build wrote it.
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -26,7 +30,7 @@ eq()   { if [[ "$2" == "$3" ]]; then ok "$1 ($2)"; else bad "$1: want '$3', got 
 
 echo "== defaults =="
 bc_reset
-eq "default KASLR"        "$(bc_get KASLR)"        "n"
+eq "default TESTS"        "$(bc_get TESTS)"        "n"
 eq "default DEV_ACCOUNTS" "$(bc_get DEV_ACCOUNTS)" "y"
 eq "default BUILD_TYPE"   "$(bc_get BUILD_TYPE)"   "debug"
 eq "default CHUNK_DOSBOX"  "$(bc_get CHUNK_DOSBOX)"  "y"
@@ -39,8 +43,6 @@ eq "default CHUNK_LIBTESTS (slow + foraged -> off)" "$(bc_get CHUNK_LIBTESTS)" "
 echo "== preset: production =="
 bc_reset; bc_apply_preset production
 eq "prod BUILD_TYPE"    "$(bc_get BUILD_TYPE)"    "release"
-eq "prod KASLR"         "$(bc_get KASLR)"         "y"
-eq "prod HARDENING"     "$(bc_get HARDENING_FULL)" "y"
 eq "prod TESTS"         "$(bc_get TESTS)"         "n"
 eq "prod DEV_ACCOUNTS"  "$(bc_get DEV_ACCOUNTS)"  "y"
 
@@ -58,11 +60,32 @@ eq "dev TESTS"          "$(bc_get TESTS)"         "n"
 
 echo "== T-precedence: fragment overrides preset, --set overrides fragment =="
 bc_reset; bc_apply_preset dev
-eq "dev KASLR (pre)"    "$(bc_get KASLR)"         "n"
-bc_apply_fragment kaslr
-eq "frag KASLR override" "$(bc_get KASLR)"        "y"
-bc_set BUILD_TYPE=release
-eq "cli BUILD_TYPE override" "$(bc_get BUILD_TYPE)" "release"
+eq "dev BUILD_TYPE (pre)" "$(bc_get BUILD_TYPE)"   "debug"
+bc_apply_fragment release
+eq "frag BUILD_TYPE override" "$(bc_get BUILD_TYPE)" "release"
+bc_set BUILD_TYPE=debug
+eq "cli BUILD_TYPE override" "$(bc_get BUILD_TYPE)" "debug"
+
+echo "== T-retired: a profile naming KASLR or HARDENING_FULL still loads =="
+# Every image has KASLR and the hardening flags, so the two symbols were retired
+# (operator vote 2026-10-27). A profile the wizard wrote before still names them:
+# it must load, name each one, and apply the line after them -- not abort.
+tmp="$(mktemp)"; printf 'KASLR=y\nHARDENING_FULL=y\nBUILD_TYPE=release\n' > "$tmp"
+bc_reset; bc_load_file "$tmp" 2> "$tmp.err"; rc=$?
+eq "stale profile loads" "$rc" "0"
+eq "stale profile: the line after the retired ones applies" "$(bc_get BUILD_TYPE)" "release"
+if grep -q "unknown symbol 'KASLR'" "$tmp.err" && grep -q "unknown symbol 'HARDENING_FULL'" "$tmp.err"; then
+    ok "stale profile: each retired symbol is named"; else bad "stale profile: each retired symbol is named"; fi
+# ... and the file holding it, so the operator knows which profile to edit.
+if grep -q -F "$tmp: ignoring 'KASLR=y'" "$tmp.err"; then
+    ok "stale profile: the file and its line are named"; else bad "stale profile: the file and its line are named"; fi
+rm -f "$tmp" "$tmp.err"
+# Every shipped preset and fragment loads without a warning: a key the schema
+# no longer has would be dropped on every build that names the file.
+for cfg in "$BC_DIR_CONFIGS"/*.config "$BC_DIR_CONFIGS"/fragments/*.config; do
+    bc_reset; w="$(bc_load_file "$cfg" 2>&1 >/dev/null)"
+    eq "${cfg#"$BC_DIR_CONFIGS"/} loads without a warning" "$w" ""
+done
 
 echo "== T-implies: BOOT_PROBES=y auto-raises DEV_ACCOUNTS =="
 bc_reset; bc_set BOOT_PROBES=y; bc_set DEV_ACCOUNTS=n
@@ -82,25 +105,24 @@ eq "control: DOSBOX=y keeps CHUNK_DUKE3D" "$(bc_get CHUNK_DUKE3D)" "y"
 
 echo "== validation: bad value + unknown symbol rejected =="
 bc_reset
-if bc_set KASLR=maybe 2>/dev/null; then bad "bad value accepted"; else ok "bad value rejected"; fi
+if bc_set TESTS=maybe 2>/dev/null; then bad "bad value accepted"; else ok "bad value rejected"; fi
 if bc_set DOSBOX_CPU_PRESET=turbo 2>/dev/null; then bad "bad preset accepted"; else ok "bad preset (turbo) rejected"; fi
 if bc_set DOSBOX_CPU_PRESET=486 2>/dev/null; then ok "preset 486 accepted"; else bad "preset 486 rejected"; fi
 if bc_set_one BOGUS y 2>/dev/null; then bad "unknown symbol accepted"; else ok "unknown symbol rejected"; fi
 
 echo "== T-export: symbols -> build.sh knobs (incl. TICKLESS inversion + DEV_ACCOUNTS) =="
-build_type=""; kernel_tests=""; boot_probes=""; hardening_full=""; kaslr=""
-sanitize="__unset__"; no_tickless=""; dev_accounts=""; extra_cmake_args=()
+build_type=""; kernel_tests=""; boot_probes=""
+sanitize="__unset__"; no_tickless=""; dev_accounts=""; private_async_qual=""; extra_cmake_args=()
 unset THYLACINE_BAKE_GOROOT THYLACINE_BAKE_CLADE THYLACINE_BAKE_DOSBOX THYLACINE_BAKE_DUKE3D THYLACINE_BAKE_TOMBRAIDER THYLACINE_DOSBOX_CPU_PRESET THYLACINE_BAKE_WEBKIT 2>/dev/null || true
 bc_reset; bc_apply_preset production; bc_resolve 2>/dev/null; bc_export
 eq "export THYLACINE_BAKE_WEBKIT (n -> 0)" "${THYLACINE_BAKE_WEBKIT:-}" "0"
 eq "export build_type"    "$build_type"    "Release"
 eq "export kernel_tests"  "$kernel_tests"  "OFF"
 eq "export boot_probes"   "$boot_probes"   "OFF"
-eq "export hardening_full" "$hardening_full" "ON"
-eq "export kaslr"         "$kaslr"         "ON"
 eq "export sanitize (none->empty)" "$sanitize" ""
 eq "export no_tickless (TICKLESS=y -> OFF)" "$no_tickless" "OFF"
 eq "export dev_accounts (DEV_ACCOUNTS=y -> ON)" "$dev_accounts" "ON"
+eq "export private_async_qual (n by default -> OFF)" "$private_async_qual" "OFF"
 eq "export THYLACINE_BAKE_GOROOT" "${THYLACINE_BAKE_GOROOT:-}" "1"
 eq "export THYLACINE_BAKE_CLADE"  "${THYLACINE_BAKE_CLADE:-}"  "0"
 eq "export THYLACINE_BAKE_DOSBOX (y -> 1)" "${THYLACINE_BAKE_DOSBOX:-}" "1"
@@ -112,6 +134,45 @@ export THYLACINE_BAKE_CLADE=1                       # production sets CLADE=n (-
 bc_reset; bc_apply_preset production; bc_export
 eq "honor pre-set THYLACINE_BAKE_CLADE" "${THYLACINE_BAKE_CLADE:-}" "1"
 unset THYLACINE_BAKE_CLADE
+
+echo "== T-emit-honored: build/.config records the honoured value, not the one it overrode =="
+# Fails without bc__export_env's write-back: the shim honoured the var while the
+# record kept the preset's n (a CLADE=1 bake once wrote 'CHUNK_CLADE = n').
+emitted() { sed -n "s/^$1 *= *\([^ ]*\).*/\1/p" "$2"; }
+tmp="$(mktemp)"
+export THYLACINE_BAKE_CLADE=1
+bc_reset; bc_apply_preset production; bc_resolve 2>/dev/null; bc_export; bc_emit_config "$tmp"
+eq "emit an honoured bool (1 -> y)" "$(emitted CHUNK_CLADE "$tmp")" "y"
+export THYLACINE_BAKE_CLADE=yes
+bc_reset; bc_apply_preset production; bc_resolve 2>/dev/null; bc_export; bc_emit_config "$tmp"
+eq "emit a malformed honoured value as itself" "$(emitted CHUNK_CLADE "$tmp")" "yes"
+unset THYLACINE_BAKE_CLADE
+bc_reset; bc_apply_preset production; bc_resolve 2>/dev/null; bc_export; bc_emit_config "$tmp"
+eq "emit with no var set (control): the preset's n" "$(emitted CHUNK_CLADE "$tmp")" "n"
+unset THYLACINE_BAKE_CLADE
+rm -f "$tmp"
+
+echo "== T-show-writes-nothing: --show-config prints the config, never the record =="
+# Fails while --show-config emits: it once rewrote the record of the image in
+# build/ with a config no image was built from. A copy of the tree, so the real
+# build/ is never at stake.
+shtmp="$(mktemp -d)"
+mkdir -p "$shtmp/tools" "$shtmp/build"
+# Every file build.sh sources before it resolves the config comes too: a
+# missing one kills the copy before --show-config, and both checks below read
+# as failures of the thing they test.
+cp tools/build.sh tools/build-config.sh tools/stratum-src.sh "$shtmp/tools/"
+cp -R configs "$shtmp/configs"
+printf 'the record of the last build\n' > "$shtmp/build/.config"
+show_out="$("$shtmp/tools/build.sh" --config production --show-config 2>&1)"
+eq "show leaves build/.config as the last build wrote it" "$(cat "$shtmp/build/.config")" "the record of the last build"
+if grep -q '^CHUNK_CLADE ' <<<"$show_out"; then ok "show still prints the resolved config"; else bad "show still prints the resolved config"; fi
+# A build that fails after resolving its config (the copy lacks the checkers the
+# dispatch runs first) must leave the record too; the .part proves it got that far.
+"$shtmp/tools/build.sh" nonesuch --config production >/dev/null 2>&1 && bad "the copied build failed" || ok "the copied build failed"
+if [[ -f "$shtmp/build/.config.part" ]]; then ok "the failed build resolved its config (.config.part)"; else bad "the failed build resolved its config (.config.part)"; fi
+eq "a failed build leaves build/.config as the last build wrote it" "$(cat "$shtmp/build/.config")" "the record of the last build"
+rm -rf "${shtmp:?}"
 
 echo "== emit: build/.config is written + grouped =="
 tmp="$(mktemp)"; bc_reset; bc_apply_preset dev; bc_resolve 2>/dev/null; bc_emit_config "$tmp"
@@ -190,6 +251,57 @@ THYLACINE_HALCYON_PROFILE=instrument; export THYLACINE_HALCYON_PROFILE
 bc_reset; bc_apply_preset ci; bc_export
 eq "a caller-set PROFILE outranks the ci pin" "${THYLACINE_HALCYON_PROFILE:-}" "instrument"
 unset THYLACINE_HALCYON_PROFILE
+
+# Explicitly nondefault: a release preset must not expose the new endpoint.
+unset THYLACINE_INTERACTION_QUALIFICATION
+bc_reset; bc_apply_preset production; bc_export
+eq "production interaction qualification OFF" "${THYLACINE_INTERACTION_QUALIFICATION:-}" "0"
+unset THYLACINE_INTERACTION_QUALIFICATION
+bc_reset; bc_apply_preset default
+eq "default interaction qualification OFF" "$(bc_get HALCYON_INTERACTION_QUALIFICATION)" "n"
+bc_set HALCYON_INTERACTION_QUALIFICATION=y; bc_export
+eq "explicit interaction qualification export" "${THYLACINE_INTERACTION_QUALIFICATION:-}" "1"
+unset THYLACINE_INTERACTION_QUALIFICATION
+
+# The private-async qualification kernel is in no preset: every one leaves it n,
+# and only an explicit set turns the kernel knob ON.
+for paq_preset in "$BC_DIR_CONFIGS"/*.config; do
+    paq_name="$(basename "$paq_preset" .config)"
+    bc_reset; bc_apply_preset "$paq_name"; bc_resolve 2>/dev/null
+    eq "preset $paq_name leaves private async qualification n" "$(bc_get PRIVATE_ASYNC_QUAL)" "n"
+done
+bc_reset; bc_apply_preset default; bc_set PRIVATE_ASYNC_QUAL=y; bc_resolve 2>/dev/null
+private_async_qual=""; bc_export
+eq "explicit private async qualification -> ON" "$private_async_qual" "ON"
+
+# The readiness probe's feature puts test hooks in every binary: in no preset, and
+# exported only when set.
+for rq_preset in "$BC_DIR_CONFIGS"/*.config; do
+    rq_name="$(basename "$rq_preset" .config)"
+    unset THYLACINE_READINESS_QUALIFICATION
+    bc_reset; bc_apply_preset "$rq_name"; bc_resolve 2>/dev/null; bc_export
+    eq "preset $rq_name leaves readiness qualification n" "$(bc_get READINESS_QUAL)" "n"
+    eq "preset $rq_name exports readiness qualification 0" "${THYLACINE_READINESS_QUALIFICATION:-}" "0"
+done
+unset THYLACINE_READINESS_QUALIFICATION
+bc_reset; bc_apply_preset default; bc_set READINESS_QUAL=y; bc_export
+eq "explicit readiness qualification export" "${THYLACINE_READINESS_QUALIFICATION:-}" "1"
+unset THYLACINE_READINESS_QUALIFICATION
+
+# The test levers (vote 136): stripped by the production preset only, and
+# exported both ways (build.sh keys the strip on the exported value).
+for tl_preset in "$BC_DIR_CONFIGS"/*.config; do
+    tl_name="$(basename "$tl_preset" .config)"
+    unset THYLACINE_TEST_LEVERS
+    bc_reset; bc_apply_preset "$tl_name"; bc_resolve 2>/dev/null; bc_export
+    if [[ "$tl_name" == production ]]; then want_tl=n want_env=0; else want_tl=y want_env=1; fi
+    eq "preset $tl_name leaves test levers $want_tl" "$(bc_get TEST_LEVERS)" "$want_tl"
+    eq "preset $tl_name exports test levers $want_env" "${THYLACINE_TEST_LEVERS:-}" "$want_env"
+done
+unset THYLACINE_TEST_LEVERS
+bc_reset; bc_apply_preset ci; bc_set TEST_LEVERS=n; bc_export
+eq "explicit test levers n export" "${THYLACINE_TEST_LEVERS:-}" "0"
+unset THYLACINE_TEST_LEVERS
 
 echo
 if [[ "$fail" == 0 ]]; then echo "ALL PASS"; exit 0; else echo "FAILURES"; exit 1; fi

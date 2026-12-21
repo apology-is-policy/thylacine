@@ -46,6 +46,14 @@ struct Proc;
 // all-free at alloc; handle_close zeros the slot on release).
 #define HANDLE_MAGIC 0x48414e444c45BAD2ULL    // 'HANDLE' | 0xBAD2
 
+// HANDLE_RESERVED -- a number a call holds and has not filled yet (Linux's
+// get_unused_fd_flags). Not free: no scan and no dup3 takes it. Not live: get,
+// close, replace, the flag setters, close-on-exec, the fork copy and the count
+// pass it by. Only the reserving call fills it or returns it, so a failed call
+// never publishes a descriptor and never unwinds another thread's
+// (vault dec-2026-10-14-descriptor-slot-reservation).
+#define HANDLE_RESERVED 0x5245534552564544ULL // 'RESERVED'
+
 // Per ARCH §18.2. Eight kinds. Order matters — _Static_asserts pin the
 // enum values to specific bits in the transferable + hw masks below.
 enum kobj_kind {
@@ -61,17 +69,19 @@ enum kobj_kind {
     KOBJ_SRV        = 9,    // a /srv service or connection object, non-transferable (P5-corvus-srv)
     KOBJ_LOOM       = 10,   // a Loom ring (KObj_Loom), non-transferable (Loom-2a)
     KOBJ_PCI        = 11,   // a claimed VirtIO-PCI function (KObj_PCI), hardware, non-transferable (pci-1b)
-    KOBJ_KIND_COUNT = 12,
+    KOBJ_ACCOUNT    = 12,   // control of a memory account (MM-1c), non-transferable
+    KOBJ_KIND_COUNT = 13,
 };
 
 // _Static_assert pins KIND_COUNT — adding a new kind requires bumping
-// this constant + extending the transferable/hw/srv/loom masks below +
+// this constant + extending the transferable/hw/srv/loom/account masks below +
 // reviewing every switch over kobj_kind in the kernel (per ARCH §18.3 typed
 // transferability).
-_Static_assert(KOBJ_KIND_COUNT == 12,
+_Static_assert(KOBJ_KIND_COUNT == 13,
                "kobj_kind drift: when adding a new kind, update "
                "KOBJ_KIND_TRANSFERABLE_MASK / KOBJ_KIND_HW_MASK / "
-               "KOBJ_KIND_SRV_MASK / KOBJ_KIND_LOOM_MASK + every switch over "
+               "KOBJ_KIND_SRV_MASK / KOBJ_KIND_LOOM_MASK / "
+               "KOBJ_KIND_ACCOUNT_MASK + every switch over "
                "kobj_kind (handle_release_obj, handle_acquire_obj).");
 
 // Per ARCH §28 I-4 + I-5 + §18.2: handles are partitioned into three
@@ -111,6 +121,12 @@ _Static_assert(KOBJ_KIND_COUNT == 12,
 #define KOBJ_KIND_LOOM_MASK \
     (1u << KOBJ_LOOM)
 
+// MM-1c: KObj_Account is non-transferable + non-hardware, a fifth partition, so a
+// budget's control stays with the Proc that subdivided it and authority can only narrow
+// down the Proc tree (operator vote 58). docs/SHARED-MEMORY-ACCOUNTING.md section 13.
+#define KOBJ_KIND_ACCOUNT_MASK \
+    (1u << KOBJ_ACCOUNT)
+
 _Static_assert((KOBJ_KIND_TRANSFERABLE_MASK & KOBJ_KIND_HW_MASK) == 0,
                "transferable + hw kind masks must be disjoint");
 _Static_assert((KOBJ_KIND_TRANSFERABLE_MASK & KOBJ_KIND_SRV_MASK) == 0,
@@ -123,11 +139,19 @@ _Static_assert((KOBJ_KIND_HW_MASK & KOBJ_KIND_LOOM_MASK) == 0,
                "hw + loom kind masks must be disjoint");
 _Static_assert((KOBJ_KIND_SRV_MASK & KOBJ_KIND_LOOM_MASK) == 0,
                "srv + loom kind masks must be disjoint");
+_Static_assert((KOBJ_KIND_TRANSFERABLE_MASK & KOBJ_KIND_ACCOUNT_MASK) == 0,
+               "transferable + account kind masks must be disjoint");
+_Static_assert((KOBJ_KIND_HW_MASK & KOBJ_KIND_ACCOUNT_MASK) == 0,
+               "hw + account kind masks must be disjoint");
+_Static_assert((KOBJ_KIND_SRV_MASK & KOBJ_KIND_ACCOUNT_MASK) == 0,
+               "srv + account kind masks must be disjoint");
+_Static_assert((KOBJ_KIND_LOOM_MASK & KOBJ_KIND_ACCOUNT_MASK) == 0,
+               "loom + account kind masks must be disjoint");
 _Static_assert((KOBJ_KIND_TRANSFERABLE_MASK | KOBJ_KIND_HW_MASK |
-                KOBJ_KIND_SRV_MASK | KOBJ_KIND_LOOM_MASK)
+                KOBJ_KIND_SRV_MASK | KOBJ_KIND_LOOM_MASK | KOBJ_KIND_ACCOUNT_MASK)
                    == (((1u << KOBJ_KIND_COUNT) - 1u) & ~(1u << KOBJ_INVALID)),
                "every kobj_kind except KOBJ_INVALID must be classified "
-               "into exactly one of the four partitions");
+               "into exactly one of the five partitions");
 
 // Per ARCH §18.2. Handle rights — bitmask of what the holder can do.
 typedef u32 rights_t;
@@ -224,7 +248,7 @@ struct HandleTable {
     // Fgrp lock. Peer threads of a multi-threaded Proc share one HandleTable,
     // so a sibling's handle_close must not free a slot's obj or zero the slot
     // under a concurrent handle_get. Plain spin_lock (process-context only --
-    // handle ops never run from IRQ; matches p->vma_lock). KP_ZERO at
+    // handle ops never run from IRQ; matches p->as->lock). KP_ZERO at
     // handle_table_alloc inits it unlocked. The obj refcount (bumped under
     // this lock in handle_get/dup, dropped OUTSIDE it in handle_put/close)
     // carries the obj's lifetime past the lock release.
@@ -235,6 +259,10 @@ struct HandleTable {
     // It covers the lock-owner entries as well, for the same reason.
     spin_lock_t   lock;
     u32           nlockowners;   // live entries: lockowners[0, nlockowners)
+    // Objects ever installed at a number of this table (under `lock`). A
+    // reservation is not an install, so a call that fails after reserving
+    // leaves it unchanged: the tests' witness that nothing was published.
+    u64           installs;
     u64           cloexec[HANDLE_CLOEXEC_WORDS];
     struct lock_owner_ent lockowners[PROC_LOCK_OWNER_MAX];
     struct Handle slots[PROC_HANDLE_MAX];
@@ -242,10 +270,11 @@ struct HandleTable {
 
 _Static_assert(sizeof(struct lock_owner_ent) == 16, "lock_owner_ent: 16 bytes");
 _Static_assert(sizeof(struct HandleTable) ==
-                   8 + 8 * HANDLE_CLOEXEC_WORDS + 16 * PROC_LOCK_OWNER_MAX +
+                   16 + 8 * HANDLE_CLOEXEC_WORDS + 16 * PROC_LOCK_OWNER_MAX +
                    24 * PROC_HANDLE_MAX,
-               "HandleTable size pinned at 8 (lock + count) + the cloexec bitmap "
-               "+ the lock owners + PROC_HANDLE_MAX * sizeof(Handle)");
+               "HandleTable size pinned at 8 (lock + count) + the install count "
+               "+ the cloexec bitmap + the lock owners + PROC_HANDLE_MAX * "
+               "sizeof(Handle)");
 _Static_assert(sizeof(struct HandleTable) <= 32768,
                "the table stays one order-3 allocation");
 _Static_assert(HANDLE_CLOEXEC_WORDS * 64 >= PROC_HANDLE_MAX,
@@ -280,13 +309,44 @@ void handle_table_free(struct HandleTable *t);
 //   for kinds whose underlying impl isn't yet integrated (test paths);
 //   production callers always pass a valid obj.
 //
-// Returns the slot index on success, -1 on validation failure or
-// table-full.
+// Returns the slot index on success, -T_E_MFILE when the table has no free
+// slot (every caller passes it up: operator vote M75), and -1 on a
+// validation failure, which only a kernel caller's bug reaches.
 //
 // Maps to specs/handles.tla::HandleAlloc(p, k, granted).
 hidx_t handle_alloc(struct Proc *p, enum kobj_kind kind,
                     rights_t rights, void *obj);
 
+// handle_alloc with the close-on-exec bit set in the same hold (O_CLOEXEC).
+hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
+                            rights_t rights, void *obj, bool cloexec);
+
+// The three-step life of a descriptor whose call can still fail after it knows
+// its number (a copy-out, a row keyed on the number). handle_reserve takes the
+// lowest free index >= from (-T_E_MFILE when none is free, -1 for a `from`
+// outside the table). handle_install_reserved fills it and
+// cannot fail: its arguments obey handle_alloc's contract, and a bad one, or a
+// slot that is not this call's reservation, is a kernel bug and extincts.
+// handle_dup_into_reserved fills it with a dup of `src` under handle_dup_posix's
+// rules; handle_dup_posix_checked's negative errno, with the reservation kept,
+// when src is not live or may not be duplicated. handle_unreserve returns an
+// unfilled reservation.
+hidx_t handle_reserve(struct Proc *p, hidx_t from);
+void   handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
+                               rights_t rights, void *obj, bool cloexec);
+int    handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec);
+void   handle_unreserve(struct Proc *p, hidx_t h);
+#ifdef KERNEL_TESTS
+bool   handle_is_reserved(struct Proc *p, hidx_t h);
+#endif // KERNEL_TESTS
+// Runs fn(arg) under the table lock unless `h` is a reservation, and says
+// whether it ran. A reservation cannot be taken while fn runs, so fn's answer
+// holds against every reserving call. Any lock fn takes must be a leaf
+// (spinlock.h): the table lock is refused inside one.
+bool   handle_locked_unless_reserved(struct Proc *p, hidx_t h,
+                                     void (*fn)(void *), void *arg);
+
+#ifdef KERNEL_TESTS
 // Release a handle. Returns 0 on success, -1 if the slot is empty
 // (already-closed or never-allocated) or out-of-range. The slot is zeroed
 // under the table lock; the object's release (a Spoor's clunk, which may
@@ -294,17 +354,33 @@ hidx_t handle_alloc(struct Proc *p, enum kobj_kind kind,
 //
 // Maps to specs/handles.tla::HandleClose(p, h).
 int handle_close(struct Proc *p, hidx_t h);
+#endif // KERNEL_TESTS
 
 // handle_close that also returns, in *close_rc, what the object's last close
 // reported: 0, or a Dev close hook's negative error (close(2)'s EIO). The caller
 // hands that to a program; without it, a last close reports its own loss.
 int handle_close_report(struct Proc *p, hidx_t h, int *close_rc);
 
-// Swap what a LIVE handle denotes, in place, keeping the same slot index.
+// handle_close, but only while slot h still names (kind, obj); -1 and the slot
+// untouched otherwise (and for a NULL obj). For an unwind that must not close a
+// number a sibling thread has since closed and reused. Pointer equality is
+// identity only while the caller holds its OWN reference on obj: without one,
+// obj can be freed and a new object installed at h from the same address.
+// A guarded HandleClose(p, h): it adds no transition the spec lacks.
+int handle_close_obj(struct Proc *p, hidx_t h, enum kobj_kind kind, const void *obj);
+
+#ifdef KERNEL_TESTS
+// Swap what a LIVE handle denotes, in place, keeping the same slot index, and
+// only while the slot still names `expect` -- an object the caller holds its
+// OWN reference on, so its address cannot be freed and handed to a newcomer.
+// connect() sleeps between choosing the socket and the swap; a number a peer
+// thread closed and reused meanwhile names another object and is refused,
+// never swapped out from under that thread.
 // Returns 0 on success, -1 on any refusal (out-of-range h, empty slot, bad
-// args, or a kind outside the permitted pair). On success the outgoing object
-// is released exactly once; on any refusal nothing is touched and the caller
-// still owns the reference it passed in.
+// args, a kind outside the permitted pair, or a slot that no longer names
+// `expect`). On success the outgoing object is released exactly once; on any
+// refusal nothing is touched and the caller still owns the reference it passed
+// in.
 //
 // WHY THIS EXISTS, AND WHY IT IS THIS NARROW (VIVARIUM V-5, docs/VIVARIUM.md
 // section 5.5.1). A Linux `connect()` must turn the guest's socket fd from the
@@ -335,8 +411,19 @@ int handle_close_report(struct Proc *p, hidx_t h, int *close_rc);
 // the phenotype's socket translators, which have already validated the guest's
 // arguments. Exposing it as a syscall would be a new ABI with none of the
 // above applied by whoever called it.
-int handle_replace(struct Proc *p, hidx_t h, enum kobj_kind kind,
-                   rights_t rights, void *obj);
+int handle_replace(struct Proc *p, hidx_t h, const void *expect,
+                   enum kobj_kind kind, rights_t rights, void *obj);
+#endif // KERNEL_TESTS
+
+// The same swap with a hook run INSIDE its hold -- after the slot names `obj`,
+// before the lock drops, and only when the swap happened. For state beside the
+// table keyed by its indices (the phenotype socket table), this makes the swap
+// and that state's change ONE step to a reader of both. The hook may take leaf
+// locks only (the socket table's nests here: handle -> socktab) and must neither
+// sleep nor allocate. `under_lock == NULL` is the plain replace.
+int handle_replace_hooked(struct Proc *p, hidx_t h, const void *expect,
+                          enum kobj_kind kind, rights_t rights, void *obj,
+                          void (*under_lock)(void *arg), void *arg);
 
 // Look up a handle into a caller-owned snapshot, with a reference HELD on
 // the underlying kobj. Returns 0 on success (*out filled: kind / rights /
@@ -379,15 +466,16 @@ void handle_endow_drop(struct Proc *p, struct Spoor *c);
 // example by adding bits not in parent's rights, which this check
 // rejects at runtime.
 //
-// Returns the new slot index on success, -1 on:
+// Returns the new slot index on success, -T_E_MFILE when the table is full,
+// and -1 on:
 //   - h out-of-range / empty slot
 //   - new_rights NOT a subset of parent's rights (rights elevation)
 //   - new_rights == 0 or has bits outside RIGHT_ALL
-//   - table full
 //
 // Maps to specs/handles.tla::HandleDup(p, h, new_rights).
 hidx_t handle_dup(struct Proc *p, hidx_t h, rights_t new_rights);
 
+#ifdef KERNEL_TESTS
 // LINEAGE L-3c: copy `src`'s handle table into `dst` -- the fd inheritance a
 // forked child gets and a spawned child does not. Called from rfork_internal
 // on the FORK shape only; `dst` must be a freshly-allocated, still-unpublished
@@ -424,6 +512,7 @@ hidx_t handle_dup(struct Proc *p, hidx_t h, rights_t new_rights);
 // the same size. Returns the number of slots copied (a diagnostic, and what
 // the regression tests assert on).
 int handle_table_copy_into(struct Proc *dst, struct Proc *src);
+#endif // KERNEL_TESTS
 
 // The same copy with a hook run INSIDE the source-lock hold -- after every
 // slot is copied, before either lock drops. For state that lives BESIDE the
@@ -437,6 +526,7 @@ int handle_table_copy_into(struct Proc *dst, struct Proc *src);
 int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
                                   void (*under_src_lock)(void *arg), void *arg);
 
+#ifdef KERNEL_TESTS
 // #151: dup with the parent's rights carried VERBATIM, installing at the lowest
 // free index >= min_idx, and with the new descriptor's close-on-exec flag set to
 // `cloexec`. This is POSIX dup / F_DUPFD / F_DUPFD_CLOEXEC; handle_dup above is
@@ -457,6 +547,7 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
 // slot, non-transferable kind, devsrv Spoor, table full) plus an out-of-range
 // min_idx.
 hidx_t handle_dup_posix(struct Proc *p, hidx_t h, hidx_t min_idx, bool cloexec);
+#endif // KERNEL_TESTS
 // B-3b: handle_dup_posix with the refusal's reason, decided under the table
 // lock: the new index, or -T_E_BADF (no live source), -T_E_INVAL (min_idx out of
 // range), -T_E_ACCES (a kind the alias rules refuse), -T_E_MFILE (no free slot
@@ -506,10 +597,13 @@ int handle_dup_posix_checked(struct Proc *p, hidx_t h, hidx_t min_idx,
 // Returns `new_h` on success, -1 on: either index out of range, old == new_h
 // (refused rather than made a no-op -- the caller's own EINVAL should have
 // caught it, and a primitive that cannot corrupt beats one that happens not
-// to), an empty `old`, or a source the alias gate rejects.
+// to), an empty `old`, or a source the alias gate rejects; HANDLE_DUP_TO_BUSY
+// when `new_h` is another call's reservation (Linux's EBUSY).
+#define HANDLE_DUP_TO_BUSY (-2)
 hidx_t handle_dup_to(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec);
 // Same atomic operation with checked errno results. Source/alias failures
-// are decided under the table lock, never re-queried after failure.
+// are decided under the table lock, never re-queried after failure. A target
+// that is another call's reservation answers -T_E_BUSY.
 int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec);
 
 // #151: read / write a slot's close-on-exec flag. Returns 0 or 1 (get) and 0
@@ -518,9 +612,11 @@ int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec
 // A caller that wants an fd born with the flag set does alloc-then-set rather
 // than passing it through handle_alloc, which would mean touching ~100 call
 // sites for one bit. The window between the two is provably empty: only exec
-// consumes the flag, execve refuses unless it is the Proc's only live thread
-// (proc_exec_alone), and the caller IS a live thread mid-syscall -- so no exec
-// can run between the alloc and the set.
+// consumes the flag, exec's commit waits until it is the Proc's only live
+// thread (proc_exec_claim), and the caller IS a live thread mid-syscall that
+// cannot commit its exit before its own die-check at the call's end -- no path
+// between the alloc and the set reaches one -- so no exec can commit between
+// them.
 int handle_set_cloexec(struct Proc *p, hidx_t h, bool on);
 int handle_get_cloexec(struct Proc *p, hidx_t h);
 
@@ -571,8 +667,12 @@ void handle_lock_owner_retire(struct Proc *p, struct Spoor *owner);
 
 // Run Dev.lock_sync(how) on every Spoor in p's table that names owner's file.
 // May sleep; takes no lock across a sync. A release runs on every one and
-// answers 0; an acquire stops at the first failure and answers it.
-int handle_lock_sync_file(struct Proc *p, struct Spoor *owner, u32 how);
+// answers 0, unless stop_cancelled and a caught note cancelled one's flush: it
+// stops there and answers -T_E_INTR, the mark still set. A take asks that; an
+// unlock, which nothing may refuse, does not. An acquire stops at the first
+// failure and answers it.
+int handle_lock_sync_file(struct Proc *p, struct Spoor *owner, u32 how,
+                          bool stop_cancelled);
 
 // Diagnostics: p's live lock-owner entries.
 u32  handle_lock_owner_count(struct Proc *p);
@@ -586,12 +686,13 @@ u32  handle_lock_owner_count(struct Proc *p);
 // second reason.
 int handle_close_on_exec(struct Proc *p);
 
+#ifdef KERNEL_TESTS
 // Type classifiers. Map to specs/handles.tla's TxKObjs / HwKObjs /
 // SrvKObjs partitions. kobj_kind_is_transferable returns true for
 // Process / Thread / BURROW / Spoor; kobj_kind_is_hw for MMIO / IRQ /
-// DMA / Interrupt; kobj_kind_is_srv for Srv. Exactly one is true for
-// every kind except KOBJ_INVALID (and any out-of-range value), for
-// which all three return false.
+// DMA / Interrupt / PCI; kobj_kind_is_srv for Srv. At most one is true,
+// and none is for KOBJ_INVALID, for any out-of-range value, and for the
+// two kinds these three do not name: Loom and Account.
 bool kobj_kind_is_transferable(enum kobj_kind k);
 bool kobj_kind_is_hw(enum kobj_kind k);
 bool kobj_kind_is_srv(enum kobj_kind k);
@@ -600,8 +701,17 @@ bool kobj_kind_is_srv(enum kobj_kind k);
 // diagnostics, not perf-critical).
 int handle_table_count(const struct HandleTable *t);
 
+// p's table's install count (struct HandleTable.installs).
+u64 handle_table_installs(struct Proc *p);
+
 // Diagnostics — cumulative cache statistics.
 u64 handle_total_allocated(void);
 u64 handle_total_freed(void);
+#endif // KERNEL_TESTS
+
+// Infallible exec commit, before the image swap. Leaf latches only; descriptor
+// removal and wakes follow outside the process-table lock through
+// handle_close_on_exec.
+void handle_private_exec_latch(struct Proc *p);
 
 #endif // THYLACINE_HANDLE_H

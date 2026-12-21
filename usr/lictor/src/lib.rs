@@ -9,15 +9,20 @@ pub mod endpoint;
 pub mod wire;
 pub mod model;
 pub mod render;
+mod typography;
 
 pub mod skein;
 pub mod keymap;
 pub mod limits;
+pub mod quiescence;
 pub mod fence;
+pub mod cursor_queue;
+pub mod eventq;
 #[cfg(feature = "backend")]
 pub mod backend;
 pub mod gpu_api;
 pub mod framing;
+pub mod news;
 #[cfg(feature = "guest")]
 pub mod rpc_client;
 #[cfg(feature = "guest")]

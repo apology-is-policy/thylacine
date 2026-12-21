@@ -90,36 +90,6 @@
 #include <thylacine/vivarium.h>
 #include <thylacine/vma.h>
 
-void test_protect_reserve_mints_exactly(void);
-void test_protect_reserve_refusals(void);
-void test_protect_raise_and_write_keeps_contents(void);
-void test_protect_x_refused_before_lookup(void);
-void test_protect_ceiling_bounds_raise(void);
-void test_protect_seal_lowers_ceiling(void);
-void test_protect_split_three_way_then_merge(void);
-void test_protect_grow_ladder_stays_two_vmas(void);
-void test_protect_refusals_change_nothing(void);
-void test_protect_multi_vma_and_hole(void);
-void test_protect_pte_uninstalled_then_reinstalled_at_prot(void);
-void test_protect_cow_split_then_break(void);
-void test_cow_clone_dedupes_split_pieces(void);
-void test_cow_clone_refuses_eager_anon_with_writable_ceiling(void);
-void test_sys_burrow_detach_piece_frees_only_its_pages(void);
-void test_protect_range_walk_is_linear(void);
-void test_protect_uninstall_range_skips_absent_subtrees(void);
-void test_protect_noop_protect_needs_no_headroom(void);
-void test_sys_mmap_fixed_anon_w_alone_maps_rw(void);
-
-// The non-static inners of the SVC handlers (kernel/syscall.c).
-extern s64 sys_burrow_reserve_for_proc(struct Proc *p, u64 length_raw, u64 prot_raw,
-                                       u64 align_log2);
-extern s64 sys_burrow_protect_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw,
-                                       u64 prot_raw, u64 flags_raw);
-extern s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw);
-extern s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
-extern s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
-extern s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw, u32 pr);
-
 #define P            PAGE_SIZE
 #define PR_NONE      ((u64)BURROW_PROT_NONE)
 #define PR_R         ((u64)BURROW_PROT_READ)
@@ -416,8 +386,7 @@ void test_protect_seal_lowers_ceiling(void) {
 }
 
 void test_protect_split_three_way_then_merge(void) {
-    magazines_drain_all();
-    u64 free0  = phys_free_pages();
+    u64 free0  = test_free_pages_settled();
     u64 vmas0  = vma_total_allocated() - vma_total_freed();
 
     struct Proc *p = mk();
@@ -474,8 +443,7 @@ void test_protect_split_three_way_then_merge(void) {
     TEST_EXPECT_EQ(p->as->vma_count, 1u,       "count follows the merge");
 
     drop(p);
-    magazines_drain_all();
-    TEST_EXPECT_EQ(phys_free_pages(), free0, "no page leaked across split + merge + teardown");
+    TEST_EXPECT_EQ(test_free_pages_settled(), free0, "no page leaked across split + merge + teardown");
     TEST_EXPECT_EQ(vma_total_allocated() - vma_total_freed(), vmas0, "no Vma struct leaked");
 }
 
@@ -754,8 +722,7 @@ void test_cow_clone_refuses_eager_anon_with_writable_ceiling(void) {
 }
 
 void test_sys_burrow_detach_piece_frees_only_its_pages(void) {
-    magazines_drain_all();
-    u64 free0 = phys_free_pages();
+    u64 free0 = test_free_pages_settled();
 
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -795,8 +762,7 @@ void test_sys_burrow_detach_piece_frees_only_its_pages(void) {
     TEST_EXPECT_EQ(count_vmas(p->as), 0u, "nothing mapped");
 
     drop(p);
-    magazines_drain_all();
-    TEST_EXPECT_EQ(phys_free_pages(), free0, "every page came back");
+    TEST_EXPECT_EQ(test_free_pages_settled(), free0, "every page came back");
 }
 
 // =============================================================================

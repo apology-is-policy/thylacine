@@ -3,17 +3,75 @@ id: sub-kernel-srvconn
 type: sub
 title: "srvconn — the /srv per-connection byte transport"
 parent: moc-kernel-srv
-code: [kernel/srvconn.c, kernel/include/thylacine/srvconn.h]
+code: [kernel/srvconn.c, kernel/include/thylacine/srvconn.h, kernel/test/test_srvconn.c, tools/test-srvconn-admission.py]
 audit: hard
 guarded-by: [inv-i9]
 validated-by: [prose, gate-smp]
-locks: [lock-srvconn-chan-lock]
+locks: [lock-srvconn-chan-lock, lock-srv-admission]
 hazards: [haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-10-06
+updated: 2026-12-08
 ---
+## Admission (October 1, D7)
+
+One admission lock reserves all applicable counters before allocation:
+96 credits per session, 192 for sessions combined, and 256 globally.
+Default connections cost one credit (128 KiB of rings); bulk connections cost
+four (512 KiB). Counts remain separate from credits. The charge is captured
+before allocation and retained independently of later protocol negotiation.
+Boot/internal connections use the global bound only. At most 16 session
+domains may remain retained. Constructors in flight and torn but referenced
+transports count; teardown never releases their tickets. Allocation rollback
+and final destruction return tickets only after storage is freed.
+
+A registry owns a refcounted `SrvDomain`; each admitted connection owns another
+reference. Connections do not retain the registry, so no registry/backlog cycle
+is introduced. The last domain reference returns its domain slot. A routed
+resident connection charges the requesting private view, not its boot provider.
+`/ctl/9p-sessions` exposes each connection's class (session or boot) with its
+own domain's live count and credits on the connection's row
+(`srvconn_ctl_row.domain_used`, `.domain_credits`), and the aggregate, global
+and retained-domain figures once, on the file's summary line; they are
+observations, not authorization inputs.
+
+The predecessor CAS reserved only the global count. The new single-lock
+transaction replaces it so an over-limit session cannot reserve boot margin,
+even transiently. No allocation, storage free or final domain release occurs
+under the admission lock. The diagnostic list lock may precede admission;
+admission never enters the list or a registry lock.
+
+The actual-source host fixture checks all allocation failures, reentrant
+construction, independent session quotas, aggregate and global saturation,
+rollback and retained teardown, and that a connection carries both ends'
+principals (distinct values; a server principal stamped from the peer's is a
+mutant). The focused fixture includes weighted mixed-class boundaries and intended
+mutants for bulk charging and exact final return. Real kernel
+fixtures cover domain retirement and route charging. These are focused
+functional checks, not a new SMP/sanitizer qualification.
+
+The October 3 implementation is qualified by 50 clean boots across default
+SMP1/4/8 and UBSan SMP4/8, eleven intended source-fixture mutants, and native
+service/media/SAK checks. No total-memory, clipboard, Pi or ASan claim follows.
+
+## Weighted admission (October 3)
+
+The ratified contract is `docs/HALCYON-INTERACTION-CONNECTION-BUDGET.md`.
+Global and combined ring ceilings remain 32/24 MiB; one session may consume
+12 MiB. These are ring bounds, not total kernel memory. At least one credit per
+connection also bounds object counts; the service's independent slot/handshake
+limits still apply. Compile-time assertions tie charges to both ring classes.
+
+`srv_domain_snapshot` samples counts, credits and retained domains under one
+admission lock. `srv_domain_counts` (tests build only) preserves its count-only interface; production reads `srv_domain_snapshot`. The
+connection captures `credit_charge`; final destruction copies it before freeing
+the object and returns it only after all transport storage is freed. Partial
+construction returns the identical reserved charge after rollback. Saturation
+returns ENOSPC before allocation, including a bulk request with only three
+credits left. Boot may borrow unused global credits; sessions cannot consume
+the 64-credit protected margin. No namespace or privilege semantics change.
+
 ## Event-loop I/O
 
 `srvconn_io_nonblock` shares the same rings and channel locks as blocking
@@ -28,6 +86,10 @@ A POLLOUT result alone guarantees neither a complete frame nor a full buffer;
 `srvconn.nonblocking_backpressure` covers that exact short-space condition,
 empty reads, role contention and teardown. `s2c_frames` counts completed
 requested server buffers; a partial nonblocking prefix does not increment it.
+`srvconn_io_nonblock_user` is the same call for an EL0 op (devsrv's
+`CNONBLOCK` arms): its client arms answer -1, the ring untouched, once the
+kernel 9P client has taken the conn, read under the channel lock (**The
+take**); the kernel client's own progress ops call `srvconn_io_nonblock`.
 
 ## Purpose
 
@@ -55,10 +117,13 @@ both consumers block instead of failing.
 
 Declarations in `kernel/include/thylacine/srvconn.h`.
 
-**Lifecycle** — `srvconn_create(peer_stripes, peer_pid, peer_principal,
-peer_console, server_stripes, server_principal, msize)` (born LIVE, ref 1; rejects any msize outside the
-two-point class set `{SRVCONN_MSIZE, SRVCONN_BULK_MSIZE}`; NULL on OOM
-with no partial state) · `srvconn_ref`/`srvconn_unref` (atomic; last
+**Lifecycle** — `srvconn_create_in(domain, err, peer_stripes, peer_pid,
+peer_principal, peer_console, server_stripes, server_principal, msize)` (born
+LIVE, ref 1; rejects any msize outside the two-point class set
+`{SRVCONN_MSIZE, SRVCONN_BULK_MSIZE}` (`-T_E_INVAL`); reserves the class's
+credits against the global, domain and session budgets before it allocates
+(`srvconn_reserve`, `-T_E_NOSPC`); NULL with `*err` set on any refusal or OOM,
+with no partial state; `srvconn_create` is the tests' domain-less wrapper) · `srvconn_ref`/`srvconn_unref` (atomic; last
 unref = teardown + magic-clobber + free the rings + the struct; extincts
 on underflow/corrupt magic) · `srvconn_teardown` (LIVE→TORN, idempotent;
 EOF both rings + wake everything) · `srvconn_is_live` ·
@@ -76,7 +141,9 @@ flip on a published conn would corrupt a live 9P session) ·
 `srvconn_set_kernel_attached` / `srvconn_is_kernel_attached`
 (release/acquire pair; once set, a userspace close of the client
 endpoint must NOT tear the rings down — they are load-bearing for the
-kernel client; teardown migrates to the transport adapter's close) ·
+kernel client; teardown migrates to the transport adapter's close; the set
+is the take, which ends the EL0 client's I/O in flight -- **The take**,
+below) ·
 `srvconn_set_cape` / `srvconn_cape` (the service's DMSRVCAPE mark,
 IDENTITY-DESIGN 3.2: set at mint before publication with
 `set_byte_mode`'s contract, RELEASE; read with ACQUIRE, false on a NULL or
@@ -90,8 +157,11 @@ publication, RELEASE; read with ACQUIRE, false on a NULL or corrupted conn;
 marking a NULL, corrupted or kernel-attached conn extincts. The helper
 stamps it on the session in either mode, because it is a label).
 
-**Deadline** — `srvconn_set_client_deadline(cn, abs_ns)` (0 = none). The
-deadline bounds the WHOLE client recv, role wait included. Callers arm it
+**Deadline** — `srvconn_set_client_deadline(cn, abs_ns)` (0 = none), read
+back by `srvconn_client_deadline(cn)` (both extinct on a bad conn). The
+deadline bounds the WHOLE client recv, role wait included, and through the
+transport's `deadline` op the kernel client's handshake room wait too (vote
+M70, [[sub-kernel-ninep-transport]]). Callers arm it
 per-op (handshake: `SRVCONN_HANDSHAKE_DEADLINE_NS` = 5 s); the steady-state
 kernel client deliberately runs deadline-0 (block until reply/EOF/death
 — the #841 posture; see [[sub-kernel-ninep-transport]]). The
@@ -106,14 +176,71 @@ conn's HUP/ERR, with the hook filed on `poll_list` under both chan locks
 `c->lock`, so `c->lock` ranks above `c2s.lock`; every s2c fill already
 walks `poll_list`, so no new wake site was needed.
 
+**Room** — the transport's `send_ready` op (vote M65, 2026-12-02) is
+`srvconn_client_send_ready(cn, need, pw)`: c2s free space >= `need`, or a
+send that fails at once (c2s at EOF, `need` past the ring), with the hook
+filed on the conn's `room_list` under `c2s.lock` -- the lock every c2s drain
+holds while it consumes, before its walk -- so room freed after the sample
+finds the hook. The 9P client's back-pressured sender waits on it beside
+reply progress ([[sub-kernel-ninep-client]]): a server may read requests and
+hold their replies. The room list (vote M66, 2026-12-03) holds only those
+hooks and is walked only where c2s room appears or the send fails at once:
+devsrv's three server reads of c2s (`srvconn_server_recv`,
+`srvconn_server_recv_blocking`, `srvconn_io_nonblock` reading c2s), each
+`poll_wake_deferred(&cn->room_owed)` beside the `poll_list` walk, and the
+teardown; `poll_list` would wake a parked sender on every ring mutation.
+`room_owed` is REF-owned like `poll_owed`. Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump`.
+
+**The take** (vote M67, 2026-12-07). `srvconn_set_kernel_attached` runs in
+`srvconn_attach_dev9p_root` as the adapter commits, before the Tversion
+([[sub-kernel-ninep-attach]]). devsrv refuses EL0 I/O on a kernel-attached
+client endpoint at entry, but that check reads the flag once, outside any ring
+lock, so an op already past it could touch a ring after the attach: a byte
+write parked on a full c2s put its tail into the kernel session's stream once
+the server drained, and a read could take a reply the kernel client waits for.
+The take is a test-and-set holding `c2s.lock` then `s2c.lock` (the
+`srvconn_poll` order). A conn taken already answers false, and the attach
+refuses with the bare -1 before any byte or deadline write, without tearing
+the first mount down (vote M68: a second kernel client would share its tags
+and its server's fids). A take that sets the flag wakes `c2s.wrendez`,
+`s2c.rendez`, both `role_owed` lists and `poll_list`, and every EL0
+ring touch re-reads the flag under the lock of the ring it touches. The kernel
+9P client calls `srvconn_client_recv` and `srvconn_io_nonblock` itself
+(`9p_srvconn_transport.c`), so EL0 has its own names: `srvconn_client_recv_user`,
+`srvconn_io_nonblock_user` (its client arms) and `srvconn_client_send_blocking`,
+which only devsrv calls. After the take a parked EL0 write returns the bytes it
+wrote before it (-1 if none; those bytes are the attacher's own prefix, like
+bytes left in c2s before the attach), an EL0 read returns -1 with s2c unread,
+an EL0 client op takes no role and queues behind none (`CHAN_ROLE_TAKEN`; an
+EL0 contender's role condition reads the flag, so one queued before the take,
+even behind the kernel's reader, ends at it), and a client poller finds the
+endpoint `POLLNVAL` (`devsrv_poll` re-reads the flag after its sample, for a
+poller whose registration the take overtook). No new errno. One wait remains
+(vote M69): an EL0 role holder stopped in its wait keeps the role until it
+resumes, so the attach's handshake can wait for it up to its 5 s deadline,
+then fail and tear the conn down -- no power a sharer of the handle lacks,
+since writing before the attach fails it too. Every other wait of the
+handshake reads that deadline as well: the recv, and since vote M70 the
+Tattach's wait for room in c2s ([[sub-kernel-ninep-client]]).
+Plan 9's mount(2) and Linux's trans=fd leave the descriptor usable after the
+mount; devsrv's refusal (stalk-3b-E F1) is stricter, and the take makes it
+hold for ops in flight. Witnesses ([[sub-kernel-devsrv]]):
+`devsrv.kernel_attach_ends_a_parked_write`, `..._ends_a_parked_read`,
+`..._refuses_ops_past_the_entry_check`,
+`..._never_queues_el0_behind_the_kernel_reader`,
+`..._wakes_the_client_pollers`, `..._ends_el0_role_waits`,
+`..._answers_a_poll_registering_after_it`; the refusal,
+`9p_srvconn_transport.second_attach_refused` ([[sub-kernel-ninep-attach]]).
+
 **Transport calls** (sentinel returns, not -EXXX):
 
 | Call | Blocking? | >0 | 0 | −1 |
 |---|---|---|---|---|
 | `srvconn_client_send` | no | bytes accepted | ring full | torn / bad args |
 | `srvconn_client_send_frame` | no | whole frame written | no room (all-or-nothing back-pressure) | torn / bad args / frame > ring (framing bug) |
-| `srvconn_client_send_blocking` | yes (c2s room) | whole n, or partial-then-EOF | — | EOF before any byte / bad args / death |
+| `srvconn_client_send_blocking` (EL0's only) | yes (c2s room) | whole n, or partial then EOF or the take | — | EOF or the take before any byte / bad args / death |
 | `srvconn_client_recv` | yes (s2c data) | bytes read | EOF (torn + drained) | deadline / death / bad args |
+| `srvconn_client_recv_user` (EL0) | yes (s2c data) | bytes read | EOF (torn + drained) | the take (s2c unread) / deadline / death / bad args |
 | `srvconn_client_recv_now` | no (2026-10-06, the 9P `recv_now`) | bytes read | EOF (torn + drained) | bad args; `-T_E_AGAIN` when s2c is empty or another reader holds the role |
 | `srvconn_server_send` | no | bytes accepted | ring full | torn / bad args |
 | `srvconn_server_send_blocking` | yes (s2c room) | whole n, or partial-then-EOF | — | EOF before any byte / bad args / death |
@@ -184,8 +311,9 @@ The per-chunk walk in both blocking sends is the [[fnd-cf3b-r1-f1]]
 argument applied symmetrically: the poller is the drainer the send may be
 about to park waiting for.
 
-**Diagnostics** — `srvconn_total_created`/`_freed` (the difference is
-the live count; [[sub-kernel-devsrv]]'s global soft cap reads it).
+**Diagnostics** — `srvconn_total_created`/`_freed`, compiled only with the
+tests (the difference is the live count). Admission does not read them: it is
+`srvconn_reserve`'s credits.
 
 ## Mechanism
 
@@ -222,7 +350,15 @@ pattern): hook registered under the chan lock BEFORE tsleep re-samples
 the flag under the waiter's rendez lock — register-then-observe, no lost
 wake ([[inv-i9]]); the hook is unregistered before the frame pops (no
 stale hook). The acquire honors a deadline (used by the client recv) and
-is death-interruptible; TIMEDOUT/INTR return WITHOUT the role.
+is death-interruptible; TIMEDOUT/INTR return WITHOUT the role. It answers
+its own codes (`CHAN_ROLE_HELD`, `_TIMEDOUT`, `_INTR`, `_TAKEN`), not
+tsleep's: `TSLEEP_TIMEDOUT` is 0, and until 2026-12-07 a contender timed out
+at the role wait read that 0 as the role held, went on as the holder and
+released the sleeping holder's role, so a third reader could sleep on the
+same single-waiter `rendez` (witness
+`srvconn.role_timeout_keeps_the_holders_role`). An EL0 client op on a taken
+conn gets `CHAN_ROLE_TAKEN` (**The take**); an EL0 contender's role
+condition reads the flag, so the take ends its wait.
 `chan_role_release` clears the flag under the lock then wakes the whole
 list. The role conds deliberately carry NO `|| eof` term (CF-3 B F2 —
 [[fnd-cf3b-r1-f2]]): a contender woken by teardown while the unwinding
@@ -352,13 +488,27 @@ Constants: `SRVCONN_MSIZE` 32 KiB (default class) · `SRVCONN_BULK_MSIZE`
 128 KiB (the DMSRVBULK class; = `SYS_RW_MAX`, so one max byte-I/O
 syscall maps to one RPC) · ring cap = 2× class (2×64 KiB default,
 2×256 KiB bulk — heap, owned by the conn, NOT #65-charged; bounded by
-`SRV_MAX_CONNS` instead) · `SRVCONN_HANDSHAKE_DEADLINE_NS` 5 s ·
-`SRVCONN_OP_DEADLINE_NS` 30 s (sized to corvus's worst-case
-Argon2id+AEGIS+ML-KEM verb on emulated targets) · `SRVCONN_PATH_MAX` 64
+`SRV_MAX_CONNS` instead) · `SRVCONN_HANDSHAKE_DEADLINE_NS` 5 s (the
+only client deadline: the steady-state client runs none, #841; the 30 s
+`SRVCONN_OP_DEADLINE_NS` it replaced is gone) · `SRVCONN_PATH_MAX` 64
 · `SRVCONN_ROOT_FID` 1. Kernel-internal struct — no size assert; only
 the magic offset is pinned.
 
 ## Concurrency
+
+**The conn's three hook lists are REF-owned deferred records** (the poll chunk,
+2026-10-28, [[chg-2026-10-28-poll-hook-walks]]): every walk of `poll_list` and of either channel's
+`role_waiters` is `poll_wake_deferred` on `poll_owed` / `role_owed`. Outside a
+deferring lock it walks at once; under a 9P client's `c->lock` (the client's
+`srvconn_client_send_frame`, and the transport's hangup and close, which run
+`srvconn_teardown`) it owes the walk and takes a conn reference
+(`srvconn_defer_tryget`, CAS inc-not-zero), dropped by the drain after the walk
+(`srvconn_unref`). `p9_client_close` tears the conn down and drops the
+transport's reference under `c->lock`; the owed walks keep the conn alive and the
+drain's last put frees it after the lock (test
+`poll.srvconn_close_under_a_client_lock_outlives_its_walks`: all four lists'
+walks owed, `room_list`'s too, each holding a reference). A teardown inside
+the last unref finds the count at zero and walks its (empty) lists at once.
 
 Locks: [[lock-srvconn-chan-lock]] (two instances; the dual-lock pair) +
 the conn `state` lock. Rendez/list locks never nest inside a chan lock
@@ -394,7 +544,7 @@ blocking client send.
 
 ## Error paths
 
-The sentinel table under Contract is exhaustive; beyond it: `srvconn_create`
+The sentinel table under Contract is exhaustive; beyond it: `srvconn_create_in`
 returns NULL on OOM (struct or either ring — partial allocations freed)
 or a non-class msize; `srvconn_ref`/`unref`/`teardown`/`set_*` extinct
 on a NULL/corrupted conn (accessors and `is_live`/`msize`
@@ -432,7 +582,7 @@ What an auditor attacks here (the CLAUDE.md CF-3 B row absorbed):
   all-or-nothing `send_frame` must never partial-write (desync) and its
   free-space bound must read `ch->cap`, never a compile-time constant
   (the freeb wedge class).
-- **The class policy**: `srvconn_create` rejects any msize outside the
+- **The class policy**: `srvconn_create_in` rejects any msize outside the
   two-point set — an arbitrary ring_msize is an arbitrary kernel-memory
   demand.
 - **Teardown atomicity**: the dual-lock EOF latch (a poller observing
@@ -444,6 +594,12 @@ What an auditor attacks here (the CLAUDE.md CF-3 B row absorbed):
   conn must extinct, and so must `set_cape` on a kernel-attached one (a
   late mark would cape a session whose stats the Larder already holds
   uncaped).
+- **The take**: `kernel_attached` flips under both ring locks, and every
+  EL0 ring touch re-reads it under the lock it mutates under; a check outside
+  the lock is the window the take closed. Its wake set must reach every
+  parked EL0 party (`c2s.wrendez`, `s2c.rendez`, both role lists,
+  `poll_list`), and the take must test before it writes (a second attach is
+  refused and the first mount left alone).
 - **Identity fail-closure**: every accessor revalidates magic — a freed
   conn must degrade to "no identity", never a stale tag.
 
@@ -516,9 +672,9 @@ and wakes on the reply), `poll.devsrv_server_pollout_wakes_on_client_drain`,
 `poll.devsrv_client_kernel_attached_pollnval`,
 `poll.timeout_survives_a_busy_list`.
 
-`kernel/test/test_srvconn.c` — 14 `srvconn.*` cases (roster verified
-against `kernel/test/test.c`): `create_destroy` · `roundtrip` ·
-`ring_capacity` · `recv_blocks_then_wakes` ·
+`kernel/test/test_srvconn.c` — 16 `srvconn.*` cases (roster verified
+against `kernel/test/test.c`, 2026-12-07): `create_destroy` · `roundtrip` ·
+`nonblocking_backpressure` · `ring_capacity` · `recv_blocks_then_wakes` ·
 `server_send_blocks_then_drain_wakes` (#348; non-vacuous — pre-fix
 returned 0, no park) · `recv_deadline_timeout` · `teardown_eofs` ·
 `teardown_wakes_blocked` (revert-probed against the teardown wake) ·
@@ -526,7 +682,10 @@ returned 0, no park) · `recv_deadline_timeout` · `teardown_eofs` ·
 · `client_send_blocking_backpressure` · `client_send_blocking_poll_edge`
 (the F1 regression — a poller parked on the empty ring must wake WHILE
 the >cap send is in flight) · `role_park_second_writer` (A-then-B frame
-atomicity) · `role_park_second_reader` · plus the srv_client byte-mode
+atomicity) · `role_park_second_reader` ·
+`role_timeout_keeps_the_holders_role` (a contender timed out at the role
+wait leaves the role with its sleeping holder) · `ctl_counters` · plus the
+srv_client byte-mode
 suite exercising these rings end-to-end (listed under
 [[sub-kernel-devsrv]] Tests). The remote mark's carry is covered there
 (`srv_client.remote_post`: a remote service mints marked conns, a plain one
@@ -534,3 +693,15 @@ plain conns) and at the attach (`9p_srvconn_transport.remote_attach`,
 [[sub-kernel-ninep-attach]]). Threaded cases use the cooperative harness
 + the #109 terminal-park reap handshake + `SC_YIELD_UNTIL` observable
 waits.
+
+
+## Private progress witness (AS-1)
+
+The nonblocking-backpressure kernel test also drives a fresh, exclusively owned
+connection through the real p9_srvconn_progress_ops adapter: byte-at-a-time
+version/attach, busy reader-role refusal, captured principal, full-response-only
+readiness, terminal abort and a peer reference surviving local release. The
+adapter reuses srvconn_io_nonblock and srvconn_teardown; it acquires/releases no
+reference itself. This preserves the ordinary final-reference charge rule.
+Private Loom admission/retirement is not activated by the fixture; progress
+and qualification are tracked in docs/ASYNC-SERVICE-STATUS.md.

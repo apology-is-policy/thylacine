@@ -11,7 +11,7 @@
  *   linked into the TTBR1 high half per ARCH §6.2 ("Kernel modules +
  *   KASLR" region 0xFFFF_A000_*). PIE relocations (R_AARCH64_RELATIVE
  *   entries in .rela.dyn) let the boot stub slide the runtime VA by a
- *   randomized 2 MiB-aligned offset, applied via the slide computed
+ *   randomized 8 MiB-aligned offset, applied via the slide computed
  *   in arch/arm64/kaslr.c. The boot stub runs at LMA initially (TTBR0
  *   identity-maps the low 4 GiB), applies relocations, sets up TTBR1
  *   to map the randomized high VA range to LMA, then long-branches
@@ -146,7 +146,7 @@ SECTIONS
      * -z norelro -z nopack-relative-relocs, because lld still wants
      * the dynamic-section family resident. They're tiny (a few hundred
      * bytes total) and live in the loaded image; mmu.c's L3 mapping
-     * for the kernel's 2 MiB block covers them transparently. */
+     * of the kernel's 8 MiB region covers them transparently. */
     .dynamic   : ALIGN(8) { *(.dynamic) }
     .dynsym    : ALIGN(8) { *(.dynsym) }
     .dynstr    : ALIGN(8) { *(.dynstr) }
@@ -238,6 +238,14 @@ ASSERT((_boot_stack_bottom - _boot_stack_guard) == PAGE_SIZE,
 ASSERT((_kernel_end - _kernel_start)
        + (KERNEL_LOAD_PA & (0x800000 - 1)) < 0x800000,
        "Kernel image + firmware reservation overflow the 8 MiB L3 mapping at kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)). Either shrink the image or widen the L3 mapping in arch/arm64/mmu.c::build_page_tables (KERNEL_L3_TABLES) + this assert + kaslr.h KASLR_ALIGN_BITS.")
+
+/* A floor 256 KiB under that line. The UBSan test image is the largest, every
+ * test static grows it, and the gates that build it run rarely, so the line
+ * above is met late, by every sanitizer build at once. Failing here leaves room
+ * to move large test statics to the heap (test_scratch, kernel/test/test.h). */
+ASSERT((_kernel_end - _kernel_start)
+       + (KERNEL_LOAD_PA & (0x800000 - 1)) + 0x40000 <= 0x800000,
+       "Kernel image + firmware reservation within 256 KiB of the 8 MiB L3 mapping: move large test statics to the heap (test_scratch in kernel/test/test.h), or see the assert above for widening the mapping.")
 
 /* The 8 MiB L3 region must lie within a single 1 GiB L2 table.
  * build_page_tables wires its 2 MiB slices as KERNEL_L3_TABLES

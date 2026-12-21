@@ -33,7 +33,7 @@ convention is the whole mapping; a module whose note is named otherwise
 reads as missing, which is the intended pressure.
 
 <!-- generated:begin -->
-**43 dossiered · 0 missing · 43 modules.**
+**56 dossiered · 2 missing · 58 modules.**
 
 | module | spec note | state |
 |---|---|---|
@@ -46,10 +46,13 @@ reads as missing, which is the intended pressure.
 | cons_poll.tla | [[spec-cons-poll]] | dossiered |
 | corvus.tla | [[spec-corvus]] | dossiered |
 | cow.tla | [[spec-cow]] | dossiered |
+| death_commit.tla | [[spec-death-commit]] | dossiered |
 | death_wake.tla | [[spec-death-wake]] | dossiered |
 | debug_step.tla | [[spec-debug-step]] | dossiered |
 | debug_stop.tla | [[spec-debug-stop]] | dossiered |
+| fid_table.tla | [[spec-fid-table]] | dossiered |
 | fs_cache.tla | [[spec-fs-cache]] | dossiered |
+| handle_slots.tla | `spec-handle-slots` | **missing** |
 | handles.tla | [[spec-handles]] | dossiered |
 | imperium.tla | [[spec-imperium]] | dossiered |
 | loom.tla | [[spec-loom]] | dossiered |
@@ -57,11 +60,20 @@ reads as missing, which is the intended pressure.
 | loom_multishot.tla | [[spec-loom-multishot]] | dossiered |
 | loom_order.tla | [[spec-loom-order]] | dossiered |
 | loom_role.tla | [[spec-loom-role]] | dossiered |
+| loom_service.tla | [[spec-loom-service]] | dossiered |
+| loom_service_buffers.tla | [[spec-loom-service-buffers]] | dossiered |
+| loom_service_index.tla | `spec-loom-service-index` | **missing** |
 | loom_sq.tla | [[spec-loom-sq]] | dossiered |
+| mandate.tla | [[spec-mandate]] | dossiered |
+| mandate_commit.tla | [[spec-mandate-commit]] | dossiered |
 | net_poll.tla | [[spec-net-poll]] | dossiered |
 | net_poll_teardown.tla | [[spec-net-poll-teardown]] | dossiered |
+| payer.tla | [[spec-payer]] | dossiered |
 | pipe.tla | [[spec-pipe]] | dossiered |
 | poll.tla | [[spec-poll]] | dossiered |
+| poll_defer.tla | [[spec-poll-defer]] | dossiered |
+| poll_owed.tla | [[spec-poll-owed]] | dossiered |
+| poll_walk.tla | [[spec-poll-walk]] | dossiered |
 | pty.tla | [[spec-pty]] | dossiered |
 | pty_stop.tla | [[spec-pty-stop]] | dossiered |
 | reader_frame.tla | [[spec-reader-frame]] | dossiered |
@@ -75,8 +87,11 @@ reads as missing, which is the intended pressure.
 | tag_pool.tla | [[spec-tag-pool]] | dossiered |
 | tail_order.tla | [[spec-tail-order]] | dossiered |
 | tapestry_present.tla | [[spec-tapestry-present]] | dossiered |
+| tapestry_storage.tla | [[spec-tapestry-storage]] | dossiered |
 | territory.tla | [[spec-territory]] | dossiered |
 | territory_shed.tla | [[spec-territory-shed]] | dossiered |
+| thread_reap.tla | [[spec-thread-reap]] | dossiered |
+| torpor.tla | [[spec-torpor]] | dossiered |
 | tsleep.tla | [[spec-tsleep]] | dossiered |
 | weft.tla | [[spec-weft]] | dossiered |
 | weft_readiness.tla | [[spec-weft-readiness]] | dossiered |

@@ -75,10 +75,11 @@ tools/test-smp-classify.sh
 # `test-a72` and `check-v80-floor` -- one screen down, in this block -- did not.
 # test-fault builds one kernel per provoker and PASSes iff each EXTINCTIONs with
 # its expected message: the ONLY proof that the canary / W^X / BTI / the two
-# stack guards / the idle guard / the recursion arm actually FIRE, as opposed to
+# stack guards / the idle guard / the recursion arm / the no-entropy refusal
+# (vote 18; a launch with no RNDR and no virtio-rng) actually FIRE, as opposed to
 # merely being compiled in. Its absence from every gate is how #244 --
 # recursive_kernel_fault emitting nothing at all -- hid for about a month.
-tools/test-fault.sh                 # all 7 variants    (or: make test-fault)
+tools/test-fault.sh                 # every variant     (or: make test-fault)
 tools/test-fault.sh canary_smash    # one variant       (-v for log dumps)
 
 # verify-kaslr multi-boots and PASSes iff the slide varies across N: ROADMAP
@@ -87,6 +88,23 @@ tools/test-fault.sh canary_smash    # one variant       (-v for log dumps)
 # slide that never moves -- the same shape as test.sh being blind to LSE above.
 tools/verify-kaslr.sh               # 10 boots          (or: make verify-kaslr)
 tools/verify-kaslr.sh -n 25 -v      # more boots, print each offset
+
+# Every host checker at once (tools/test-*.py, each with --mutants and --sanitize
+# where it takes them). They read the tree's own sources -- a kernel function
+# found by name, a header by a text anchor -- so a change ANYWHERE that renames,
+# moves or wraps that text breaks them; run this after any such change, not only
+# after one to the checker's own surface. An unbuilt series broke two of them on
+# 2026-10-27 with no failure anywhere. Host only; minutes. Logs default to
+# build/host-checkers/<stamp>/. Name checkers to run a subset.
+tools/test-host-checkers.sh
+tools/test-host-checkers.sh test-magazines test-sqpoll-ticket
+
+# The per-CPU magazines' host witness (vote 16, vault gate-magazines-tsan): the
+# actual mm/magazines.c bodies under ThreadSanitizer, three CPUs churning while
+# a fourth drains. --mutants adds three one-sided lock drops and the pre-lock
+# source pinned at b057de8eb; each must draw a race report, and the clean leg
+# none. Homebrew LLVM; guest twin: the suite's phys.drain_meets_live_owners.
+python3 -I tools/test-magazines.py --mutants --logs <dir>
 
 # Host boundary checkers. Each tools/test-<name>.py compiles the code it names
 # from this tree beside tools/host-tests/<name>.c with mocked owners, under ASan
@@ -98,11 +116,13 @@ tools/verify-kaslr.sh -n 25 -v      # more boots, print each offset
 # both sets as this gate does), and this gate adds each
 # checker's mutant legs, which prove it still refuses its defect. The checkers
 # and their mutants are derived (tools/host-tests/*.c, each driver's --help),
-# and a checker that declares no mutant fails. Needs build/pouch/musl-src
+# and a checker that declares no mutant fails. A driver taking --logs is told
+# apart by its usage: --sanitize when it has it, its --mutants as one leg, or,
+# with no such flag, the mutants it runs every time, read from its log. Needs build/pouch/musl-src
 # (tools/build.sh sysroot). Red-checked 2026-10-19: a planted
 # VIV_NATIVE_CEILING 132 fails the build at the check, and a sabotaged kill.c
 # in a musl copy fails exactly the three kill-probe legs that read it.
-tools/test-host-boundaries.sh       # 8 checkers, 50 legs, 35 s measured
+tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c, 8 at once: 27 checkers, 174 legs, 167 s
 
 # Warp-6 V-0 (the Venus gate). `warp-host.sh venus` boots the remote GL host
 # TWICE -- once with `venus=on,blob=on,hostmem=256M` and once WITHOUT -- and
@@ -143,10 +163,92 @@ tools/check-v80-floor.py            # fast: source + the ramfs binaries (~7 s)
 tools/check-v80-floor.py --all      # + /clade + /goroot   (or: make check-floor)
 make test-a72                       # boot on -cpu cortex-a72 (ARMv8.0-only)
 
+# Cross-file declarations (votes 19 + 20, 2026-10-27; .claude/rules/kernel-code.md).
+# Runs in every `build.sh kernel`, after the link, on that configuration's TUs:
+# FATAL, no skip switch, self-test first. One name, one type across every TU of
+# the kernel ELF (kernel/, arch/, mm/, lib/, generated); no .c declares a name it
+# does not define, at file or block scope; a struct/union tag is defined in one
+# file; every name a TU sees is defined in the configuration (C or a C file's
+# own file-scope asm, .S globals, or the linker script -- a test hook's
+# prototype left outside #ifdef KERNEL_TESTS fails this on a production build,
+# not the link). The compiler cannot see any
+# of the four: it compares a declaration with its definition only inside one
+# TU. Run it by hand on another build directory:
+tools/check-decls.py --build-dir build/kernel    # 0 ok; non-zero on a violation or a tree it cannot read
+tools/check-decls.py --self-test                 # each rule turns red on a seeded case
+
+# Deferring-lock helpers (aux, the corona join, 2026-10-29). Three locks defer or
+# owe hook walks (specs/poll_defer.tla, poll_owed.tla) and work only if every
+# acquire and release goes through the helper: a raw release after the helper's
+# acquire compiles, passes, and loses the walks the thread defers after it. The
+# join merged eighteen such sites with no conflict. FATAL in build.sh, textual
+# (comments and literals blanked, calls matched across lines, headers read;
+# client names derived from their declarations), self-test first: a planted raw
+# site per file, split over lines, through an alias, a _raw variant, a store to
+# .value, a re-init, just past a helper's closing brace, a client lock through a
+# header member, parenthesised, cast, or in a header inline, each red; comment,
+# string, .value-read and own-lock controls green; each helper renamed, red; and
+# load() must return the client header:
+tools/check-lock-helpers.py                      # 0 ok; names each raw site
+tools/check-lock-helpers.py --self-test
+
+# Device-access form (aux, the Mac runner arc, 2026-11-10). A hypervisor emulates
+# a trapped device access from the abort's instruction syndrome, and ARM supplies
+# one only for a load or store of a single general register with no writeback.
+# A plain `*(volatile u32 *)p = v` leaves the form to the compiler: it chose a
+# post-indexed store for GICD_ICFGR, and GICv3 did not boot under HVF until
+# 2026-11-10 (QEMU asserts on ISV=0). arch/arm64/mmio.h pins the form. FATAL in
+# build.sh, textual, the in-kernel tests included, self-test first (22 cases,
+# each naming the rule that must fire): the old idiom in nine spellings (cast
+# then index, split over lines, type first, size_t, __volatile__, const after
+# the star), in a header inline, in a test, one more site in an allowed file,
+# an allowance gone stale, a mapper without mmio.h, a writeback template in
+# mmio.h, each red; the idiom in a line comment, a block comment and a string,
+# a cast passed on and never dereferenced, and an include by relative path,
+# green. It gates the IDIOM; the witness for the paths a boot reaches is a boot
+# under HVF or KVM (QEMU's `-trace hvf_data_abort` prints each abort's isv):
+tools/check-mmio-forms.py                        # 0 ok; names each site
+tools/check-mmio-forms.py --self-test
+
+# Kernel-to-userspace prot-bit mirror (corona, 2026-10-07). Userspace cannot
+# include a kernel header, so VMA_PROT_* and BURROW_PROT_* are RETYPED in
+# usr/lib/libt and usr/lib/libthyla-rs behind a comment asking the author to keep
+# them equal -- and the kernel's own copies are pinned by _Static_assert while
+# this edge had nothing on it. Drift is silent and W^X-adjacent (I-12): a prot
+# meant as EXEC arrives as something else, presenting as a wrong-permission
+# fault rather than a refusal. The check is DERIVED (both sides enumerated, so
+# an APPENDED bit is seen) and refuses outright when a side yields zero
+# constants. An absence is reported rather than failed -- a composite
+# (VMA_PROT_RW) or a bit named only so its refusal can be spelled
+# (BURROW_PROT_EXEC) has no business in userspace -- and --expect-unmirrored
+# pins the absence COUNT, which is what makes an unmirrored new bit fail with no
+# allowlist to maintain. NOT yet wired into build.sh: the wiring belongs with
+# the next bake, not with a run that is mid-gate.
+tools/check-prot-mirror.py                       # 0 agree / 1 drift / 2 cannot measure
+tools/check-prot-mirror.py --expect-unmirrored 5 # today's absence count
+
+# The native Loom client cores: C in libt (thyla/loom_client/, NA-2b) and the
+# Rust twins in usr/lib/loom-client (NA-3). Host only, no boot, a few minutes. Every host test under ASan + UBSan with no recovery
+# (a control proves a signed overflow fails that build), then at -O2 with
+# NDEBUG cores; a test passes only by exiting 0 AND printing its own PASS line.
+# Then the cores built with libt's exact flags for aarch64-none-elf: no mem*
+# import, and every public function linked under --no-undefined; an -O0
+# control must fail that link on memcpy. Then the Rust twins' tests with cargo,
+# in the dev profile and in the guest's release profile; each run must pass every
+# #[test] the crate declares, with no build warning. The mutant drivers
+# work/oct12-na2b/na2b-mutants.py (C) and work/oct12-na3/na3-mutants.py (Rust)
+# are the discrimination evidence behind it. Last, the Rust ring's ownership
+# witnesses (tools/test-loom-rust-ownership.py): raw registration must be unsafe,
+# and a range borrow can neither alias a mutable one nor outlive its buffer.
+make test-loom-client               # or: tools/test-loom-client.sh [--out DIR]
+
 # Interactive E2E regression net (LS-CI): expect/PTY drives a REAL console --
 # login + assert rendered command output (the test that would have caught LS-1).
+# A needle must read one console write: tools/check-console-lines.py, run by
+# build.sh, fails if one spans two.
 # Optional gate (SKIPs without `expect`). THYLACINE_ACCEL=tcg default; bounded
-# retry (LS_CI_ATTEMPTS=3) tolerates host-timing flakes.
+# retry (LS_CI_ATTEMPTS=3). A pass after a failed attempt keeps rc 0 but prints
+# `LS-CI: UNEXPLAINED` under the verdict: read it, a race fails SOME attempts.
 # REFUSES to start (exit 2) if a VM from this tree is already running (#224):
 # its reaper is tree-wide `pkill -9`, so it would SIGKILL a boot it does not
 # own -- presenting to the other gate as "qemu GONE, guest healthy" -- and both
@@ -156,6 +258,24 @@ make test-a72                       # boot on -cpu cortex-a72 (ARMv8.0-only)
 # A bare build is the Halcyon-default image since 2026-09-09, where login
 # spawns the session compositor and the 35 shell-driving scenarios find no
 # `ut` prompt. See "Build + test commands" above.
+# ONE IMAGE DOES NOT RUN THE FLEET. A scenario that reads a lever the image lacks SKIPs
+# (77) and prints its bake line; the harness reports SKIPPED, which is not coverage. A
+# whole-fleet run is one pass per image, and a scenario that skipped on every one of them
+# has not run. The levers go before `tools/build.sh kernel --config ci`:
+#   (none)                                             the shell-driving scenarios
+#   THYLACINE_HALCYON=1 THYLACINE_HALCYON_SESSION=0    halcyond as the console renderer:
+#       ls-halcyon, ls-gfx-gallery, ls-gfx-jpeg, ls-gfx-inline-view (and, with
+#       THYLACINE_HALCYON_PROFILE=instrument added, ls-halcyon-instrument)
+#   THYLACINE_HALCYON_SESSION=1                        the session compositor, legacy bar
+#   THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument
+#       the session compositor with the Instrument bar: the ls-graphical-* scenarios and
+#       the ones that read the bar's log line
+#   THYLACINE_HALCYON=1 THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument
+#       both renderers. ls-halcyon-session-route runs WHOLE only here: it needs the
+#       console renderer's place channel posted while a session pane asks for it. On the
+#       session image above it runs reduced, and its pass line says so.
+# Other scenarios name further levers in their own SKIP line (the clipboard and readiness
+# qualifications; the bare default image for ls-halcyon-manual).
 tools/test-interactive.sh               # full set (or: make test-interactive)
 tools/test-interactive.sh ls-ci         # one scenario by name
 

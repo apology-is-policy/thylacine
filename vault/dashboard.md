@@ -14,15 +14,18 @@ Generated — do not edit between the markers (`quaestor render`).
 | arc | status | chunks |
 |---|---|---|
 | [[arc-arch81]] | active | 1 |
+| [[arc-astra-halcyon-followup]] | active | 4 |
 | [[arc-boosty]] | active | 5 |
 | [[arc-clade]] | active | 7 |
 | [[arc-corvus-srv]] | active | 3 |
 | [[arc-deep-smp-review]] | active | 4 |
 | [[arc-go-build]] | active | 27 |
 | [[arc-go-ide]] | active | 2 |
+| [[arc-halcyon-interaction]] | active | 11 |
 | [[arc-holotype-rw]] | active | 9 |
 | [[arc-identity-detour]] | active | 12 |
 | [[arc-life-support]] | active | 2 |
+| [[arc-mac-runner]] | active | 3 |
 | [[arc-net]] | active | 14 |
 | [[arc-phase1-foundation]] | complete | 3 |
 | [[arc-phase2-lifecycle]] | active | 4 |
@@ -34,11 +37,12 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-revenant]] | complete | 0 |
 | [[arc-tapestry]] | active | 3 |
 | [[arc-tickless-idle]] | active | 2 |
+| [[arc-user-authority]] | active | 2 |
 | [[arc-vault]] | active | 33 |
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 80
+## Open seams: 77
 
 - [[seam-220-netd-listener-poll]] (sub-netd-server)
 - [[seam-240-lo-redial]] (sub-netd-server)
@@ -60,9 +64,9 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-console-chrome-on-handoff]] (sub-tapestryd)
 - [[seam-cwg-parenthetical-refuted]] (sub-kernel-boot-sequence)
 - [[seam-death-cascade-smp-harness]] (sub-kernel-death)
+- [[seam-dirent-type-is-qid-type]] (sub-kernel-devproc)
 - [[seam-dtb-blob-internally-trusted]] (sub-kernel-dtb)
 - [[seam-eevdf-math]] (sub-kernel-sched)
-- [[seam-exited-threads-wait-for-a-create]] (sub-kernel-thread)
 - [[seam-exiting-tails-never-sleep]] (sub-kernel-death)
 - [[seam-expect-channel-close]] (sub-substrate-interactive)
 - [[seam-f-notif-unwired]] (sub-kernel-weft, sub-kernel-loom)
@@ -73,6 +77,7 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-hwcap-boot-cpu-only]] (sub-kernel-boot-sequence, sub-kernel-alternatives)
 - [[seam-kaslr-link-va-unchecked]] (sub-kernel-kaslr, sub-kernel-boot-entry)
 - [[seam-kobj-handle-release]] (sub-stratum-bdev)
+- [[seam-kstack-va-predictable]] (sub-kernel-thread)
 - [[seam-larder-cacheable-proxy]] (sub-kernel-larder, sub-kernel-ninep-dev9p)
 - [[seam-larder-lazy-array-robustness]] (sub-kernel-larder)
 - [[seam-larder-loom-bypass]] (sub-kernel-larder)
@@ -84,11 +89,10 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-loom-sqpoll-p3s]] (sub-kernel-loom, sub-kernel-poll)
 - [[seam-mm-directmap-cap-absolute]] (sub-kernel-mm-phys)
 - [[seam-mount-graph-unmodeled]] (sub-kernel-territory)
+- [[seam-native-exec-drops-sig-ign]] (sub-kernel-notes, sub-pouch-signal)
 - [[seam-netd-host-tests]] (sub-netd-server, sub-netd-nic)
 - [[seam-nuname-trust-stamp]] (sub-kernel-syscall-dispatch, sub-kernel-ninep-attach)
 - [[seam-poll-heap-waiters]] (sub-kernel-poll)
-- [[seam-poll-hooks-per-list]] (sub-kernel-poll)
-- [[seam-poll-srv-registry-retain]] (sub-kernel-poll)
 - [[seam-pouch-dirfd]] (sub-pouch-fs)
 - [[seam-pouch-dup2-target]] (sub-pouch-process)
 - [[seam-pouch-errno-channel]] (sub-pouch-seam, sub-pouch-fs, sub-pouch-net)
@@ -98,7 +102,6 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-pouch-select-fd-bound]] (sub-pouch-net)
 - [[seam-pouch-sendmsg]] (sub-pouch-net)
 - [[seam-pouch-sigmask-per-thread]] (sub-pouch-signal)
-- [[seam-pouch-sigtstp-ignore]] (sub-pouch-signal, sub-pouch-tty)
 - [[seam-pouch-sock-single-user]] (sub-pouch-net)
 - [[seam-proc-find-no-refcount]] (sub-kernel-proc)
 - [[seam-proc-name-torn-read]] (sub-kernel-devproc, sub-kernel-devctl, sub-kernel-proc)
@@ -107,28 +110,26 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-rfork-flags-unimplemented]] (sub-kernel-proc)
 - [[seam-runq-rbtree]] (sub-kernel-sched)
 - [[seam-sak-revoke-note]] (sub-kernel-proc)
+- [[seam-self-managing-handler-no-restart]] (sub-kernel-notes)
 - [[seam-slub-debug-mode]] (sub-kernel-mm-slub)
 - [[seam-sparse-mpidr]] (sub-kernel-sched-smp)
 - [[seam-srv-9p-connect-unit]] (sub-kernel-devsrv)
-- [[seam-srv-registry-lifecycle]] (sub-kernel-devsrv)
+- [[seam-stratum-final-eviction-failure]] (sub-stratum-session)
 - [[seam-stratum-notify-peercred]] (sub-stratum-session, sub-stratum-server)
 - [[seam-tapestry-battery-unowned]] (sub-tapestryd)
 - [[seam-tickless-bare-metal]] (sub-kernel-sched-smp)
-- [[seam-timerwait-sharding]] (sub-kernel-rendez)
 - [[seam-torpor-cross-proc]] (sub-kernel-torpor)
-- [[seam-torpor-lock-wake-spin]] (sub-kernel-torpor)
-- [[seam-torpor-reclaim-uaccess]] (sub-kernel-torpor)
 - [[seam-viv-tier2-frame]] (sub-kernel-syscall-abi, sub-kernel-vivarium)
 - [[seam-warp-prove-unowned]] (sub-tapestryd)
 
 ## Recent changes
 
-- 2026-11-03 [[chg-2026-11-03-b3h-first-boots]] — B-3h's first boots: two wrong tests, a survivor, a budget
-- 2026-11-02 [[chg-2026-11-02-b3h-audit-r1-fixes]] — B-3h audit round 1's fixes
-- 2026-11-02 [[chg-2026-11-02-b3h-audit-r2-fixes]] — B-3h audit round 2's fixes
-- 2026-11-02 [[chg-2026-11-02-b3h-audit-r3-fixes]] — B-3h audit round 3's fixes
-- 2026-11-02 [[chg-2026-11-02-b3h-audit-r4-fixes]] — B-3h audit round 4's fixes
-- 2026-11-02 [[chg-2026-11-02-b3h-audit-r5-fixes]] — B-3h audit round 5's fixes
-- 2026-11-02 [[chg-2026-11-02-b3h-audit-r6-fixes]] — B-3h audit round 6's fixes
-- 2026-11-02 [[chg-2026-11-02-b3h-sa3-write-count]] — A server write count is bounded by the request
+- 2026-11-20 [[chg-2026-11-20-arm-on-ipi]] — A secondary's first IPI after the preemption flag arms its tick: the boot-transition window closed
+- 2026-11-20 [[chg-2026-11-20-newidle-pull]] — An idle CPU steals before it parks: the newidle pull, the one path TI-4 left with no steal
+- 2026-11-20 [[chg-2026-11-20-ubsan-headroom-close]] — Test scratch and the 256 KiB link floor, as closed: the measured headroom, the audit, the args structs
+- 2026-11-20 [[chg-2026-11-20-ubsan-headroom]] — Large test buffers move to runner-owned heap scratch, and the link fails 256 KiB under the 8 MiB window
+- 2026-11-12 [[chg-2026-11-12-aux-display-follow]] — The guest takes a mode for any host size and follows its window
+- 2026-11-11 [[chg-2026-11-11-aux-mac-app-audit-r3]] — The Mac app: audit round 3's seven findings
+- 2026-11-11 [[chg-2026-11-11-aux-mac-app-audit]] — The Mac app after its first window: the guest's pointer, and two audit rounds
+- 2026-11-11 [[chg-2026-11-11-aux-mac-app-size]] — The Mac app tells the guest the window's size
 <!-- generated:end -->

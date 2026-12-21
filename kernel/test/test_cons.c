@@ -48,103 +48,11 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
-void test_cons_blocking_read_wakeup(void);
-void test_cons_tx_role_serializes_writers(void);
-void test_cons_tx_room_wait_and_deadline(void);
-void test_cons_ring_fill_drain(void);
-void test_cons_ring_full_refuses(void);
-void test_cons_rx_can_accept_boundary(void);
-void test_cons_full_line_fits_ring(void);            // #129 (ring holds a max line)
-void test_cons_full_ring_never_blocks_sak(void);     // #129 (I-27)
-void test_cons_feed_write_short_on_full(void);       // #129 defect (1)
-void test_cons_refused_byte_is_not_echoed(void);     // #129-audit F3
-void test_cons_serial_silent_gate(void);             // DISPLAY-MODES.md 1b
-void test_cons_serial_silent_sak_restores(void);     // DISPLAY-MODES.md 1b audit F2
-void test_cons_rx_holdback_reoffer(void);            // #129-audit F2
-void test_cons_rx_holdback_not_stranded(void);       // #136-audit F1
-void test_cons_ring_claim_core_returns_holding(void);  // the extinction ring claim
-void test_cons_ring_claim_core_bounded_when_held(void);
-void test_cons_ring_unclaimed_on_clean_boot(void);
-
 // Defined with the LS-8b cooking tests further down; forward-declared so the
 // #129 tests above them can use the same two helpers rather than open-coding a
 // second drain/settle pair that could drift from these.
 static long cons_drain(u8 *buf, long n);
 static void cons_settle_mgr(void);
-void test_cons_ctrlc_consumed(void);
-void test_cons_break_sets_sak(void);
-void test_cons_read_busy_guard(void);
-void test_cons_read_bad_args(void);
-void test_cons_console_owner_intr(void);
-void test_proc_revoke_console_attached(void);
-void test_cons_sak_revoke_regrant(void);
-void test_cons_sak_failsafe_revoke_only(void);
-void test_cons_sak_idempotent_flood(void);
-void test_cons_sak_via_console_mgr(void);
-void test_cons_sak_does_not_terminate_trusted(void);
-void test_cons_sak_attaches_from_relinquished_state(void);
-void test_cons_episode_requires_arm(void);                // IM-1: the trusted EPISODE
-void test_cons_episode_begins_on_sak(void);
-void test_cons_episode_discards_pending_input(void);
-void test_cons_episode_freezes_nonattached_reader(void);
-void test_cons_episode_freezes_nonattached_writer(void);
-void test_cons_episode_freezes_feed_consctl_poll(void);
-void test_cons_episode_frozen_poller_follows_end(void);
-void test_cons_episode_prior_poller_not_woken_by_keys(void);
-void test_cons_episode_end_restores(void);
-void test_cons_episode_repeat_sak_idempotent(void);
-void test_cons_episode_gate(void);
-void test_cons_episode_relinquish_ends(void);
-void test_cons_episode_trusted_death_ends(void);
-void test_cons_episode_saved_owner_death(void);
-void test_cons_episode_mode_write_straddling_begin(void);
-void test_cons_episode_feed_straddling_begin(void);
-void test_cons_episode_repeat_sak_keeps_saved_owner(void);
-void test_cons_episode_fixture_fails_clean(void);
-void test_proc_console_relinquish(void);              // A-5a (I-27)
-void test_proc_console_relinquish_other_owner(void);  // A-5a (self-only)
-void test_cons_console_open(void);                    // A-5a (SYS_CONSOLE_OPEN)
-void test_uart_rx_path_enabled(void);                 // #943 console-RX guard
-void test_uart_putc_tx_bounded(void);                 // #67 bounded TX spin
-void test_cons_poll_readiness(void);                  // LS-8a (POLLIN/POLLOUT sample)
-void test_cons_poll_deferred_wake(void);              // LS-8a (the I-9 deferred relay)
-void test_cons_termios_default(void);                 // LS-8b (default == pre-LS-8b)
-void test_cons_cook_canonical_line(void);             // LS-8b (assemble + erase + deliver)
-void test_cons_cook_echo_off_no_output(void);         // LS-8b (the ECHO-off hard guarantee)
-void test_cons_cook_isig_toggle(void);                // LS-8b (Ctrl-C note vs data byte)
-void test_cons_cook_icrnl(void);                      // LS-8b (input CR -> NL)
-void test_cons_cook_onlcr_output(void);               // LS-8b (output NL -> CR NL)
-void test_cons_consctl_parse(void);                   // LS-8b (+/-flag parse + malformed)
-void test_cons_consctl_render(void);                  // LS-8b (read-back render)
-void test_cons_cook_line_overflow(void);              // LS-8b (bounded line buffer)
-void test_cons_cook_mode_flip_delivers(void);         // PTY-DESIGN: a mode write delivers, never discards
-void test_cons_cook_isig_discards_pending_line(void); // PTY-DESIGN: an ISIG char discards the pending line (F5)
-void test_cons_cook_canonical_poll_edge(void);        // LS-8b audit F2a (whole-line poll edge)
-
-// cons.c test hooks + the extern Dev (read slot ignores the Spoor arg, so the
-// tests pass NULL). proc.c test helpers (the test_proc.c / test_devproc.c pattern).
-extern struct Dev devcons;
-extern void proc_test_link(struct Proc *p);
-extern void proc_test_unlink(struct Proc *p);
-extern struct Proc *proc_test_console_owner(void);   // A-4c-2 SAK assertions
-
-// A-5a: the SYS_CONSOLE_OPEN core + the shared read-via-handle helper (the
-// test_sys_pipe.c pattern). devcons_read ignores the Spoor and drains the
-// global ring, so the opened handle is a valid console reader.
-extern hidx_t sys_console_open_for_proc(struct Proc *p);
-extern s64 sys_read_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len);
-
-// #943: the PL011 RX path lives in arch/arm64/uart.c.
-extern bool uart_rx_path_enabled(void);
-
-// #67: uart_putc's bounded-TXFF-spin self-test lives in arch/arm64/uart.c
-// (needs the static PL011 base + register offsets).
-extern bool uart_selftest_tx_bounded(void);
-
-// #75-audit F2: the stalled-consumer emulator (arch/arm64/uart.c) + the clock
-// the deadline assertion reads.
-extern void uart_test_tx_stall(bool on);
-extern u64  timer_now_ns(void);
 
 // #943 regression: the PL011 RX path must be live after boot (CR.UARTEN|RXE).
 // QEMU's PL011 resets with UARTEN clear, so this FAILS on the pre-fix kernel
@@ -247,7 +155,7 @@ void test_cons_blocking_read_wakeup(void) {
     g_cbr_ran = 0; g_cbr_ret = -1; g_cbr_byte = -1; g_cbr_exited = false;
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), cbr_consumer_entry);
+    struct Thread *consumer = test_kthread_create(cbr_consumer_entry);
     TEST_ASSERT(consumer != NULL, "thread_create(consumer)");
     ready(consumer);
 
@@ -259,8 +167,9 @@ void test_cons_blocking_read_wakeup(void) {
     // matters (the verdict is already latched in `err`), and cons_test_reset
     // clears whatever is left in the ring.
     if (g_cbr_ran < 2) cons_rx_input((u8)'z', false);
-    test_kthread_join_free(consumer, &g_cbr_exited);
+    bool joined = test_kthread_join_free(consumer, &g_cbr_exited);
     cons_test_reset();
+    if (!joined) return;
 
     TEST_ASSERT(err == NULL, err ? err : "cons_blocking_read_dance");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after consumer freed");
@@ -325,42 +234,6 @@ void test_cons_ring_full_refuses(void) {
     cons_test_reset();
 }
 
-// #174/#129 backpressure predicate: cons_rx_can_accept() is what the PL011 RX
-// drain checks BEFORE reading a byte out of the FIFO -- on false it leaves the
-// byte in the FIFO and masks RX rather than pulling in a byte the ring may not
-// be able to take.
-//
-// #129 changed the RESERVATION, and this test pins the change rather than the
-// number. The predicate must go false while the ring STILL HAS ROOM, because the
-// byte it authorizes may be a canonical terminator that flushes CONS_LINE_MAX + 1
-// bytes at once. A test that only checked "false at capacity" would pass on the
-// pre-#129 one-byte gate -- the bug -- so the load-bearing assertion is the one
-// that fails on that gate: refusal while free room is still positive.
-void test_cons_rx_can_accept_boundary(void) {
-    const u32 reserve    = CONS_LINE_MAX + 1u;      // the worst-case cooked flush
-    // The predicate is `count + reserve <= CONS_RING_SIZE`, so the highest count
-    // it still accepts at is CONS_RING_SIZE - reserve; one more push crosses it.
-    const u32 accept_max = 512u - reserve;          // CONS_RING_SIZE - reserve
-
-    cons_test_reset();
-    TEST_ASSERT(cons_rx_can_accept(), "empty ring accepts");
-    for (u32 i = 0; i <= accept_max; i++) {
-        TEST_ASSERT(cons_rx_can_accept(), "at or below the reservation, accepts");
-        cons_rx_input((u8)(0x80u | (i & 0x7fu)), false);
-    }
-    // count == accept_max + 1: fewer than `reserve` slots remain, so a maximal
-    // flush no longer provably fits and admitting another byte is unsafe.
-    TEST_ASSERT(!cons_rx_can_accept(),
-                "refuses while the ring still has room -- reserving, not full");
-
-    // The pin: the ring is NOT full here. A one-byte gate would have said yes.
-    TEST_ASSERT(cons_rx_input((u8)0xAAu, false),
-                "the ring itself still accepts -- the gate is reserving, not full");
-
-    cons_test_reset();
-    TEST_ASSERT(cons_rx_can_accept(), "reset frees the ring");
-}
-
 // #129: the sizing regression. A maximal cooked line (CONS_LINE_MAX chars +
 // Enter = CONS_LINE_MAX + 1 ring bytes) must survive INTACT on an empty ring.
 //
@@ -390,6 +263,76 @@ void test_cons_full_line_fits_ring(void) {
     for (u32 i = 0; i < CONS_LINE_MAX; i++) if (lbuf[i] != 'A') all_a = false;
     TEST_ASSERT(all_a, "every line byte is intact");
     cons_settle_mgr();
+}
+
+static void cons_feed_text(const char *s) {
+    while (*s) (void)cons_rx_input((u8)*s++, false);
+}
+
+// A canonical read ends at its line, and a read shorter than the line leaves the rest
+// for the next. A raw read takes what is there, newlines and all.
+void test_cons_read_ends_at_its_line(void) {
+    static u8 first[16], second[16], head[16], tail[16], whole[16];
+    cons_test_reset();
+    sched();
+    cons_test_set_termios(CONS_ICANON);
+    cons_feed_text("one\ntwo\n");
+    long first_n = cons_drain(first, (long)sizeof(first));
+    long second_n = (cons_test_rx_count() > 0u) ? cons_drain(second, (long)sizeof(second)) : -1;
+    cons_feed_text("abc\n");
+    long head_n = cons_drain(head, 2);
+    long tail_n = (cons_test_rx_count() > 0u) ? cons_drain(tail, (long)sizeof(tail)) : -1;
+    cons_test_set_termios(0u);
+    cons_feed_text("a\nb");
+    long whole_n = cons_drain(whole, (long)sizeof(whole));
+    cons_settle_mgr();
+
+    TEST_EXPECT_EQ(first_n, 4L, "the first read takes the first line and no more");
+    TEST_ASSERT(first[0] == 'o' && first[3] == '\n', "and it is one + NL");
+    TEST_EXPECT_EQ(second_n, 4L, "the second line waited for the second read");
+    TEST_ASSERT(second[0] == 't' && second[3] == '\n', "and it is two + NL");
+    TEST_EXPECT_EQ(head_n, 2L, "a read shorter than the line takes what it asked for");
+    TEST_EXPECT_EQ(tail_n, 2L, "the rest of that line stays for the next read");
+    TEST_ASSERT(tail[0] == 'c' && tail[1] == '\n', "and it is c + NL");
+    TEST_EXPECT_EQ(whole_n, 3L, "a raw read does not stop at a newline");
+}
+
+// A control byte in a canonical line echoes as ^X and erases as two columns. A tab
+// echoes as itself, and raw echo is unchanged. The line itself holds the byte.
+void test_cons_control_byte_echoes_as_caret(void) {
+    static u8 caret[16], erase[16], tab[16], raw[16], line[16];
+    cons_test_reset();
+    sched();
+    cons_test_set_termios(CONS_ICANON | CONS_ECHO);
+    cons_test_echo_capture(true);
+    (void)cons_rx_input(0x1bu, false);
+    u32 caret_n = cons_test_echo_captured(caret, sizeof(caret));
+    cons_test_echo_capture(true);
+    (void)cons_rx_input(0x7fu, false);
+    u32 erase_n = cons_test_echo_captured(erase, sizeof(erase));
+    cons_test_echo_capture(true);
+    (void)cons_rx_input((u8)'\t', false);
+    u32 tab_n = cons_test_echo_captured(tab, sizeof(tab));
+    (void)cons_rx_input(0x01u, false);
+    (void)cons_rx_input((u8)'\n', false);
+    long line_n = cons_drain(line, (long)sizeof(line));
+    cons_test_set_termios(CONS_ECHO);
+    cons_test_echo_capture(true);
+    (void)cons_rx_input(0x1bu, false);
+    u32 raw_n = cons_test_echo_captured(raw, sizeof(raw));
+    cons_settle_mgr();
+
+    TEST_EXPECT_EQ((long)caret_n, 2L, "a control byte echoes in two columns");
+    TEST_ASSERT(caret[0] == '^' && caret[1] == '[', "and they read ^[");
+    TEST_EXPECT_EQ((long)erase_n, 6L, "erasing it takes back both columns");
+    TEST_ASSERT(erase[0] == '\b' && erase[1] == ' ' && erase[3] == '\b' && erase[5] == '\b',
+                "back, space, back, twice");
+    TEST_EXPECT_EQ((long)tab_n, 1L, "a tab echoes as itself");
+    TEST_EXPECT_EQ((long)tab[0], (long)'\t', "and it is the tab");
+    TEST_EXPECT_EQ(line_n, 3L, "the line holds tab, the control byte and its newline");
+    TEST_EXPECT_EQ((long)line[1], 1L, "the line holds the byte itself, not its caret");
+    TEST_EXPECT_EQ((long)raw_n, 1L, "raw echo stays one byte");
+    TEST_EXPECT_EQ((long)raw[0], 0x1bL, "and it is the byte");
 }
 
 // #129 (I-27): a full ring must NEVER block the SAK or a cooked Ctrl-C. Both are
@@ -614,106 +557,173 @@ void test_cons_serial_silent_sak_restores(void) {
     TEST_ASSERT(cleared, "F2: SAK cleared serial_silent -- trusted serial path restored");
 }
 
-// #129-audit F2: the 1-byte UART holdback -- the mechanism that makes a refusal
-// LOSSLESS for the serial producer -- had no coverage of any kind. It is entered
-// only when a peer producer takes the room between the lockless pre-check and
-// the under-lock push, an SMP interleaving no deterministic test produces, so it
-// is seeded directly through the test hooks.
-//
-// Pins the four properties whose failures are ALL SILENT (a lost or doubled
-// keystroke, no counter, no log -- the #95 signature): re-offered before the
-// FIFO; cleared only on acceptance; never delivered twice; held implies paused.
-void test_cons_rx_holdback_reoffer(void) {
-    static u8 hbuf[1024];
-    cons_test_reset();
-
-    // Seed a held byte, then fill the ring so the re-offer MUST be refused.
-    uart_test_rx_force_hold((u8)'H', false);
-    bool seeded  = uart_test_rx_held(NULL, NULL);
-    bool paused0 = uart_test_rx_paused();
+// Vote 73: the serial side queue. cons_rx_receive is the PL011 drain's entry and
+// never refuses. Behind a full raw ring, a BREAK and an ISIG Ctrl-C act as read
+// while data waits its turn; the reader's drain moves it, in order, and the
+// queued Ctrl-C never becomes data. Sample under the mgr hold, reset (which
+// clears both flags) before releasing it, then assert (#133).
+void test_cons_rx_side_sak_and_intr_behind_full_ring(void) {
+    static u8 sbuf[1024];
+    cons_test_reset();                           // raw + ISIG, the boot default
+    cons_test_mgr_hold(true);
     while (cons_rx_input((u8)0xAAu, false)) { }
-
-    // A pump against a full ring keeps holding -- not dropped, not delivered.
-    uart_rx_pump();
-    bool still_held = uart_test_rx_held(NULL, NULL);
-    bool paused1    = uart_test_rx_paused();
-
-    // Drain the filler. Observe depth with cons_test_rx_count, NEVER by draining
-    // an empty ring: cons_drain is devcons.read, which PARKS when there is
-    // nothing to read, so a wrong expectation would hang the boot instead of
-    // failing (#133 -- a test's failure must not destroy the run).
-    u32 before = cons_test_rx_count();
-    long drained = (before > 0u) ? cons_drain(hbuf, (long)sizeof(hbuf)) : 0;
-
-    // Pump: the held byte lands, exactly once.
-    uart_rx_pump();
-    bool cleared = !uart_test_rx_held(NULL, NULL);
-    u32  depth   = cons_test_rx_count();
-    long got     = (depth > 0u) ? cons_drain(hbuf, (long)sizeof(hbuf)) : 0;
-    long first   = (got > 0) ? (long)hbuf[0] : -1;
-
-    // A second pump must not resurrect it -- and a pump that SUCCEEDS must leave
-    // RX unpaused, or the console stays deaf with nothing left to wake it (the
-    // #129-audit F1 terminal state, reached here by the ordinary route).
-    uart_rx_pump();
-    u32  again    = cons_test_rx_count();
-    bool resumed  = !uart_test_rx_paused();
-
+    cons_rx_receive((u8)'a', false);
+    cons_rx_receive((u8)'b', false);
+    cons_rx_receive(0x03u, false);
+    bool intr   = cons_test_intr_pending();
+    cons_test_intr_consume();                    // posted, as console_mgr would
+    cons_rx_receive(0x00u, true);
+    bool sak    = cons_test_sak_pending();
+    cons_rx_receive((u8)'c', false);
+    u32  queued = cons_test_side_count();
+    u32  ring0  = cons_test_rx_count();
+    long first  = cons_drain(sbuf, (long)sizeof(sbuf));
+    u32  ring1  = cons_test_rx_count();
+    long second = (ring1 > 0u) ? cons_drain(sbuf, (long)sizeof(sbuf)) : 0;
+    bool abc    = second == 3 && sbuf[0] == (u8)'a' && sbuf[1] == (u8)'b' && sbuf[2] == (u8)'c';
+    u32  left   = cons_test_side_count();
+    bool again  = cons_test_intr_pending();
     cons_test_reset();
-    uart_test_rx_release_hold();     // belt-and-braces; the runner also sweeps
+    cons_test_mgr_hold(false);
 
-    TEST_ASSERT(seeded,  "seeded: a byte is held");
-    TEST_ASSERT(paused0, "seeded: RX is paused (held implies paused)");
-    TEST_ASSERT(still_held, "a REFUSED re-offer KEEPS the byte");
-    TEST_ASSERT(paused1,    "and stays paused");
-    TEST_EXPECT_EQ(drained, 512L, "the filler drained");
-    TEST_ASSERT(cleared, "an ACCEPTED re-offer clears the hold");
-    TEST_EXPECT_EQ((long)depth, 1L, "the held byte reached the ring, exactly ONCE");
-    TEST_EXPECT_EQ(first, (long)'H', "and it is the byte that was held");
-    TEST_EXPECT_EQ((long)again, 0L, "a cleared hold is not re-delivered");
-    TEST_ASSERT(resumed, "a drained pump RESUMES RX -- it does not leave it masked");
+    TEST_ASSERT(intr, "a Ctrl-C behind a full ring signals as read");
+    TEST_ASSERT(!again, "and only then: its move raised no second interrupt");
+    TEST_ASSERT(sak,  "a BREAK behind a full ring is the SAK as read");
+    TEST_EXPECT_EQ((long)queued, 4L, "a, b, the signalled Ctrl-C and c wait; the BREAK does not");
+    TEST_EXPECT_EQ((long)ring0, 512L, "nothing jumped the queue into the ring");
+    TEST_EXPECT_EQ(first, 512L, "the reader drains the filler");
+    TEST_EXPECT_EQ((long)ring1, 3L, "and its drain moved the queue: three data bytes");
+    TEST_ASSERT(abc, "a, b, c in order; the queued Ctrl-C is not data");
+    TEST_EXPECT_EQ((long)left, 0L, "the queue is empty after the move");
+    cons_settle_mgr();
 }
 
-// #136-audit F1: the drain must never fall out of its budget loop with a byte
-// HELD and RX UNPAUSED. ARCH sect 25.4 (the LS-8 #129 addendum) states that
-// state -- `g_rx_held_valid && !g_rx_paused` -- "must stay unreachable", and
-// pre-fix it was reachable: the last budget unit is spent on a refusal whose
-// pause_and_recheck then LIFTS, and the `continue` lands on a failed loop test.
-//
-// The stranded byte is not recovered by anything scheduled: it lives in a
-// software variable, not the FIFO, so it raises neither RXRIS nor the RX
-// timeout (the hardware re-fire that covers the ordinary budget-hit exit), and
-// uart_rx_pump short-circuits on !g_rx_paused. It waits for an unrelated later
-// arrival -- a keystroke that vanishes and reappears when the user types again.
-//
-// Reaching it deterministically needs the PEER-PRODUCER divergence, which is
-// what cons_test_force_full models: cons_ring_room() reports full so the push
-// arms refuse, while cons_rx_can_accept() (which reads the count, not the room)
-// still reports room so the recheck lifts. Every iteration therefore burns one
-// budget unit and lifts, until the loop falls out -- the exact shape.
-//
-// '\n' is the held byte deliberately: with the default CANONICAL termios a
-// plain character is buffered into the line and never consults the room, so it
-// would be ACCEPTED on iteration 1 and never reach the strand. The terminator
-// takes the flush arm (`room < line_len + 1` -> `0 < 1`), which refuses.
-void test_cons_rx_holdback_not_stranded(void) {
+// Vote 73: a Ctrl-C that has to wait signals at once but discards in order. The
+// partial line typed before it goes and the line after it survives, exactly as
+// with room in the ring. Without the in-order marker "xyz" would survive into
+// the next line. A canonical read ends at its line, so the two lines take two reads.
+void test_cons_rx_side_cooked_intr_in_order(void) {
+    static u8 cbuf[1024];
+    cons_test_reset();
+    cons_test_mgr_hold(true);
+    for (u32 i = 0; i < 512u - 3u; i++) cons_rx_input((u8)(0x80u | (i & 0x7fu)), false);
+    cons_test_set_termios(CONS_ICANON | CONS_ISIG);   // cooked, no echo; room 3
+    const char *in = "abc\nxyz";
+    for (int i = 0; in[i]; i++) cons_rx_receive((u8)in[i], false);
+    u32  line   = cons_test_line_len();
+    cons_rx_receive(0x03u, false);
+    bool intr   = cons_test_intr_pending();
+    cons_rx_receive((u8)'q', false);
+    cons_rx_receive((u8)'\n', false);
+    u32  queued = cons_test_side_count();
+    long first  = cons_drain(cbuf, (long)sizeof(cbuf));
+    long second = 0;
+    for (int r = 0; r < 2 && cons_test_rx_count() > 0u; r++)
+        second += cons_drain(cbuf + second, (long)sizeof(cbuf) - second);
+    const char *want = "abc\nq\n";
+    bool exact  = second == 6;
+    for (int i = 0; exact && i < 6; i++) exact = cbuf[i] == (u8)want[i];
+    u32  line1  = cons_test_line_len();
+    cons_test_reset();
+    cons_test_mgr_hold(false);
+
+    TEST_EXPECT_EQ((long)line, 3L, "abc assembles: ordinary cooked bytes need no ring room");
+    TEST_ASSERT(intr, "the waiting Ctrl-C signalled as read");
+    TEST_EXPECT_EQ((long)queued, 7L, "the refused Enter, x y z, the Ctrl-C, q, Enter wait");
+    TEST_EXPECT_EQ(first, 509L, "the reader drains the filler");
+    TEST_ASSERT(exact, "abc NL q NL: the Ctrl-C discarded xyz in its place, nothing else");
+    TEST_EXPECT_EQ((long)line1, 0L, "nothing left assembling");
+    cons_settle_mgr();
+}
+
+// Vote 73, the audit's second half: with more than 255 bytes committed and
+// unread, cooked typing still assembles and nothing waits. The old drain
+// reserved a whole line's room before reading any byte, so RX paused here.
+void test_cons_rx_side_cooked_typing_past_half(void) {
+    cons_test_reset();
+    for (u32 i = 0; i < 300u; i++) cons_rx_input((u8)'A', false);
+    cons_test_set_termios(CONS_ICANON | CONS_ISIG);
+    for (int i = 0; i < 10; i++) cons_rx_receive((u8)'t', false);
+    u32 line   = cons_test_line_len();
+    u32 queued = cons_test_side_count();
+    u32 ring   = cons_test_rx_count();
     cons_test_reset();
 
-    uart_test_rx_force_hold((u8)'\n', false);
-    cons_test_force_full(true);
-    uart_rx_pump();                  // burns the budget lifting + re-refusing
-    cons_test_force_full(false);
+    TEST_EXPECT_EQ((long)line, 10L, "ten typed bytes assemble behind 300 unread");
+    TEST_EXPECT_EQ((long)queued, 0L, "none of them waits");
+    TEST_EXPECT_EQ((long)ring, 300L, "the ring is untouched");
+}
 
-    bool held   = uart_test_rx_held(NULL, NULL);
-    bool paused = uart_test_rx_paused();
-
-    uart_test_rx_release_hold();
+// Vote 73 decides a waiting byte when the drain reads it. A Ctrl-C read with ISIG
+// clear is data, and stays data when ISIG is set before it moves into the ring.
+void test_cons_rx_side_literal_intr_stays_data(void) {
+    static u8 lbuf[1024];
     cons_test_reset();
+    cons_test_mgr_hold(true);
+    cons_test_set_termios(0u);                   // raw, ISIG clear
+    while (cons_rx_input((u8)0xAAu, false)) { }
+    cons_rx_receive(0x03u, false);
+    bool intr0  = cons_test_intr_pending();
+    u32  queued = cons_test_side_count();
+    cons_test_set_termios(CONS_ISIG);
+    long first  = cons_drain(lbuf, (long)sizeof(lbuf));
+    u32  ring1  = cons_test_rx_count();
+    long second = (ring1 > 0u) ? cons_drain(lbuf, (long)sizeof(lbuf)) : 0;
+    bool data   = second == 1 && lbuf[0] == 0x03u;
+    bool intr1  = cons_test_intr_pending();
+    cons_test_reset();
+    cons_test_mgr_hold(false);
 
-    // Sample first, assert after (#133): a TEST_ASSERT is fail-and-return, so
-    // asserting before the release would strand RX masked for the rest of boot.
-    TEST_ASSERT(!(held && !paused),
-                "the drain never exits with a byte HELD and RX UNPAUSED");
+    TEST_ASSERT(!intr0, "a Ctrl-C read with ISIG clear signals nothing");
+    TEST_EXPECT_EQ((long)queued, 1L, "it waits behind the full ring");
+    TEST_EXPECT_EQ(first, 512L, "the reader drains the filler");
+    TEST_ASSERT(data, "the move hands it on as data");
+    TEST_ASSERT(!intr1, "ISIG set meanwhile does not make it an interrupt");
+    cons_settle_mgr();
+}
+
+// Vote 73: past the queue's capacity the newest byte is dropped and counted; a
+// Ctrl-C there takes the newest entry's place (that byte counted), a second
+// adds nothing, and the SAK still acts. What drains is the queue's data in
+// order and nothing else.
+void test_cons_rx_side_full_drops_and_counts(void) {
+    static u8 fbuf[1024];
+    cons_test_reset();
+    cons_test_mgr_hold(true);
+    while (cons_rx_input((u8)0xAAu, false)) { }
+    for (u32 i = 0; i < 4095u; i++) cons_rx_receive((u8)'d', false);
+    cons_rx_receive((u8)'e', false);
+    for (int i = 0; i < 5; i++) cons_rx_receive((u8)'f', false);
+    u32  full    = cons_test_side_count();
+    u32  drops5  = cons_rx_drop_side();
+    cons_rx_receive(0x03u, false);
+    cons_rx_receive(0x03u, false);
+    bool intr    = cons_test_intr_pending();
+    u32  drops6  = cons_rx_drop_side();
+    cons_rx_receive(0x00u, true);
+    bool sak     = cons_test_sak_pending();
+    long filler  = cons_drain(fbuf, (long)sizeof(fbuf));
+    long total   = 0;
+    bool only_d  = true;
+    for (int round = 0; round < 64 && cons_test_rx_count() > 0u; round++) {
+        long n = cons_drain(fbuf, (long)sizeof(fbuf));
+        for (long i = 0; i < n; i++) if (fbuf[i] != (u8)'d') only_d = false;
+        total += n;
+    }
+    u32  left    = cons_test_side_count();
+    cons_test_reset();
+    cons_test_mgr_hold(false);
+
+    TEST_EXPECT_EQ((long)full, 4096L, "the queue holds its capacity");
+    TEST_EXPECT_EQ((long)drops5, 5L, "the five past it are dropped and counted");
+    TEST_ASSERT(intr, "a Ctrl-C at a full queue still signals");
+    TEST_EXPECT_EQ((long)drops6, 6L, "it displaced the newest byte, counted; the second added nothing");
+    TEST_ASSERT(sak, "the SAK acts at a full queue");
+    TEST_EXPECT_EQ(filler, 512L, "the filler drains first");
+    TEST_EXPECT_EQ(total, 4095L, "then the 4095 queued data bytes");
+    TEST_ASSERT(only_d, "all of them d: the displaced e, the dropped f and both Ctrl-Cs are not data");
+    TEST_EXPECT_EQ((long)left, 0L, "the queue empties");
+    cons_settle_mgr();
 }
 
 // #129 defect (1): cons_feed_write -- the graphical console's keyboard -- must
@@ -749,6 +759,47 @@ void test_cons_feed_write_short_on_full(void) {
     TEST_EXPECT_EQ(cons_feed_write(feed, 1L), 0L, "full ring -> 0 accepted, not -1");
     cons_test_reset();
     cons_settle_mgr();
+}
+
+// #129's rule for a lone Ctrl-C holds for one behind a refused terminator in one
+// write: it is not held up, and it takes the line with it. A raw one waits its turn.
+void test_cons_feed_intr_behind_refused_line(void) {
+    static const u8 cooked[] = { 'x', '\n', 'w', 0x03u, 'y' };
+    static const u8 raw[] = { 'q', 0x03u };
+    static const u8 lone[] = { 0x03u };
+    static u8 sink[1024];
+
+    cons_test_reset();
+    cons_test_mgr_hold(true);
+    while (cons_rx_input((u8)0xAAu, false)) { }
+    cons_test_set_termios(CONS_ICANON | CONS_ISIG);
+    long cooked_took = cons_feed_write(cooked, (long)sizeof(cooked));
+    bool cooked_intr = cons_test_intr_pending();
+    cons_test_mgr_hold(false);
+    long full = cons_drain(sink, (long)sizeof(sink));
+    (void)cons_rx_input((u8)'\n', false);
+    long line = (cons_test_rx_count() > 0u) ? cons_drain(sink, (long)sizeof(sink)) : -1;
+    u8 first = sink[0];
+
+    cons_test_reset();
+    cons_test_mgr_hold(true);
+    while (cons_rx_input((u8)0xAAu, false)) { }
+    long raw_took = cons_feed_write(raw, (long)sizeof(raw));
+    bool raw_intr = cons_test_intr_pending();
+    long lone_took = cons_feed_write(lone, (long)sizeof(lone));
+    bool lone_intr = cons_test_intr_pending();
+    cons_test_mgr_hold(false);
+    cons_settle_mgr();
+
+    TEST_EXPECT_EQ(cooked_took, 5L, "the Ctrl-C behind the refused line is not held up");
+    TEST_ASSERT(cooked_intr, "the Ctrl-C behind the refused line raised its note");
+    TEST_EXPECT_EQ(full, 512L, "the committed lines stand");
+    TEST_EXPECT_EQ(line, 2L, "it took the line with it, and what followed it cooks");
+    TEST_EXPECT_EQ((long)first, (long)'y', "what followed it is the line");
+    TEST_EXPECT_EQ(raw_took, 0L, "a raw Ctrl-C waits its turn behind a refused byte");
+    TEST_ASSERT(!raw_intr, "a raw Ctrl-C behind a refused byte raises nothing yet");
+    TEST_EXPECT_EQ(lone_took, 1L, "alone, a raw Ctrl-C goes");
+    TEST_ASSERT(lone_intr, "alone, a raw Ctrl-C raises its note");
 }
 
 // #95/#129: the input counters must actually COUNT, per site.
@@ -1985,6 +2036,7 @@ void test_cons_cook_isig_discards_pending_line(void) {
     cons_rx_input((u8)'\n', false);
     u32  c_cnt = cons_test_rx_count();
     long c_n   = (c_cnt > 0u) ? cons_drain(c_buf, (long)sizeof(c_buf)) : -1;
+    long c2_n  = (cons_test_rx_count() > 0u) ? cons_drain(&c_buf[2], (long)sizeof(c_buf) - 2) : -1;
 
     // ---- TEAR DOWN, then ASSERT. ------------------------------------------
     cons_settle_mgr();
@@ -2006,7 +2058,8 @@ void test_cons_cook_isig_discards_pending_line(void) {
                 "B: ab 03 cd NL in order -- the discard is gated on ISIG-consumption, not on the byte");
 
     TEST_EXPECT_EQ((long)c_cnt, 4L, "C: the committed x+NL and the later y+NL are both in the ring");
-    TEST_EXPECT_EQ(c_n, 4L, "C: drained 4 bytes");
+    TEST_EXPECT_EQ(c_n, 2L, "C: the first read took its line");
+    TEST_EXPECT_EQ(c2_n, 2L, "C: and the second read the next");
     TEST_ASSERT(c_buf[0] == 'x' && c_buf[1] == '\n' && c_buf[2] == 'y' && c_buf[3] == '\n',
                 "C: x NL y NL -- the ^C discarded only the pending ab, never the ring");
 }
@@ -2404,7 +2457,7 @@ void test_cons_tx_role_serializes_writers(void) {
     // never looked ABOVE it -- the SETUP asserts kept the hazard the rest of the
     // test had just been rewritten to avoid. A window's discipline starts where
     // the window opens, not where the interesting code does.
-    struct Thread *w = thread_create(kproc(), txr_writer);
+    struct Thread *w = test_kthread_create(txr_writer);
     TEST_ASSERT(w != NULL, "thread_create");
 
     cons_test_echo_capture(true);
@@ -2454,8 +2507,9 @@ void test_cons_tx_role_serializes_writers(void) {
 
     // Cleanup FIRST -- unconditionally, before any assert can return.
     cons_test_echo_capture(false);
-    test_kthread_join_free(w, &g_txr_exited);
+    bool joined = test_kthread_join_free(w, &g_txr_exited);
     cons_settle_mgr();
+    if (!joined) return;
 
     // Now it is safe to fail: the role is dropped, capture is disarmed, and the
     // contender is joined, so a red assert costs one test rather than the boot.
@@ -2511,13 +2565,17 @@ static u8 g_txw_fill[TXW_FILL_MAX];
 
 static volatile u32  g_txw_ran;
 static volatile long g_txw_ret;
-static volatile bool g_txw_exited;
 
-static void txw_writer(void) {
+// The contender runs in a test_dying slot: a thread of a fresh Proc, so a kill
+// ends one parked in the role or room wait (each returns on its own Proc's
+// death, #811), and the runner's sweep kills and reaps one a failed test left.
+static struct test_dying g_txw_slot;
+
+static void txw_writer(void *arg) {
+    (void)arg;
     g_txw_ran++;
     g_txw_ret = cons_output_write(" ", 1);   // SPACE: see the filler note below
     g_txw_ran++;
-    test_kthread_park_terminal(&g_txw_exited);
 }
 
 void test_cons_tx_room_wait_and_deadline(void) {
@@ -2578,7 +2636,6 @@ void test_cons_tx_room_wait_and_deadline(void) {
     // --- (B) the room-wait I-9 wake -----------------------------------------
     g_txw_ran = 0;
     g_txw_ret = -999;
-    g_txw_exited = false;
 
     // Part (A) asserted only AFTER its unstall, and part (B) does the same --
     // it records into locals across the stalled window and asserts once the
@@ -2596,11 +2653,10 @@ void test_cons_tx_room_wait_and_deadline(void) {
     u32  b_cnt_full = cons_test_tx_ring_count();
     u32  waits0     = cons_test_tx_room_waits();
 
-    struct Thread *w = thread_create(kproc(), txw_writer);
+    bool w = test_dying_start(&g_txw_slot, txw_writer, NULL, /*dead_now=*/false);
     u32 b_waits = waits0, b_ran_parked = 0, b_cnt_parked = 0;
     u32 b_freed = 0, b_cnt_left = 0, b_ran_silent = 0;
-    if (w != NULL) {
-        ready(w);
+    if (w) {
         // Wait for the PARK ITSELF, not for a proxy. Inferring the park from
         // "it ran and has not finished" would be both timing-dependent and
         // vacuous if we freed a slot before the writer reached the wait. The
@@ -2629,7 +2685,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
     // and the join below would have nothing to join.
     u32  b_ran_done = 0;
     long b_ret      = -999;
-    if (w != NULL) {
+    if (w) {
         cons_tx_drain_from_irq();
         TEST_YIELD_UNTIL_SOFT(g_txw_ran >= 2u);
         b_ran_done = g_txw_ran;
@@ -2638,7 +2694,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
     cons_test_tx_ring_free(cap, true);
     u32 b_cnt_end = cons_test_tx_ring_count();
 
-    TEST_ASSERT(w != NULL, "thread_create");
+    TEST_ASSERT(w, "start the contender");
     TEST_EXPECT_EQ((u32)b_filled, cap, "ring filled to capacity without parking");
     TEST_EXPECT_EQ(b_cnt_full, cap, "ring full");
     TEST_ASSERT(b_waits > waits0, "the contender PARKED on the room-wait");
@@ -2653,7 +2709,8 @@ void test_cons_tx_room_wait_and_deadline(void) {
                    "cons_tx_drain_from_irq would instead time out and return 0");
     TEST_EXPECT_EQ(b_cnt_end, 0u, "filler discarded");
 
-    test_kthread_join_free(w, &g_txw_exited);
+    TEST_YIELD_UNTIL(test_dying_done(&g_txw_slot));
+    test_dying_reap(&g_txw_slot);
     cons_settle_mgr();
 }
 
@@ -2703,10 +2760,6 @@ void test_cons_tx_room_wait_and_deadline(void) {
 // any cons_drain_read(). cons_drain_read SLEEPS on an armed-but-empty drain,
 // so reading first would turn a pre-fix run into a BOOT HANG instead of a
 // failed test -- and a hang reports nothing.
-
-extern int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name,
-                                       size_t name_len,
-                                       const u32 *fds, u32 fd_count);
 
 void test_cons_sys_puts_uses_shared_console_path(void) {
     struct Thread *t = current_thread();
@@ -2766,7 +2819,6 @@ void test_cons_sys_puts_uses_shared_console_path(void) {
 // the real boot, before any test could observe the role. The durable coverage
 // for the call site is the SMP gate itself, which is what surfaced the bug and
 // is the honest thing to say rather than implying this test covers it.
-void test_cons_kernel_writer_bracket(void);
 void test_cons_kernel_writer_bracket(void) {
     TEST_ASSERT(!cons_test_tx_role_held(), "role starts free");
 
@@ -2966,9 +3018,10 @@ void test_cons_tx_unit_echo_atomic(void) {
 // producer's sequence must ascend. Under per-byte pushes the frames mix within
 // a few units. The overlap witness (each side samples the other's in-emit flag
 // before each unit) says whether the interleave was actually exercised this
-// boot; with < 2 CPUs the test prints a SKIP note and returns (one CPU cannot
-// interleave two pushers). Sabotage S1/S2 (per-byte pushes on either side)
-// -> torn frames whenever the emits overlapped.
+// boot; it needs a second CPU (one CPU cannot interleave two pushers), so it
+// FAILS on one when the launcher declared thylacine.smp and skips otherwise.
+// Sabotage S1/S2 (per-byte pushes on either side) -> torn frames whenever the
+// emits overlapped.
 
 #define TUS_UNITS   60u
 #define TUS_UNIT    64u
@@ -3029,10 +3082,8 @@ void test_cons_tx_unit_smp_no_tear(void) {
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
     TEST_ASSERT(2u * TUS_UNITS * TUS_UNIT < cap, "the two producers must fit the ring together");
     unsigned cpus = smp_cpu_count();
-    if (cpus < 2) {
-        uart_puts(" (SKIP: one CPU -- two pushers cannot interleave) ");
+    if (!test_requires(cpus >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
-    }
 
     g_tus_a_done = g_tus_b_done = 0;
     g_tus_a_busy = g_tus_b_busy = false;
@@ -3046,8 +3097,8 @@ void test_cons_tx_unit_smp_no_tear(void) {
     cons_test_tx_ring_free(cap, true);
     u32 d0 = cons_test_tx_dropped();
 
-    struct Thread *ta = thread_create(kproc(), tus_diag_thread);
-    struct Thread *tb = thread_create(kproc(), tus_writer_thread);
+    struct Thread *ta = test_kthread_create(tus_diag_thread);
+    struct Thread *tb = test_kthread_create(tus_writer_thread);
     if (ta) ready(ta);
     if (tb) ready(tb);
     // Wake the secondaries so they steal (the work-stealing smoke's method).
@@ -3082,9 +3133,11 @@ void test_cons_tx_unit_smp_no_tear(void) {
         if (!ok) torn++;
     }
 
-    if (ta) test_kthread_join_free(ta, &g_tus_a_exited);
-    if (tb) test_kthread_join_free(tb, &g_tus_b_exited);
+    bool joined = true;
+    if (ta && !test_kthread_join_free(ta, &g_tus_a_exited)) joined = false;
+    if (tb && !test_kthread_join_free(tb, &g_tus_b_exited)) joined = false;
     cons_settle_mgr();
+    if (!joined) return;
 
     TEST_ASSERT(ta != NULL && tb != NULL, "thread_create");
     TEST_EXPECT_EQ(a_done, TUS_UNITS, "the diag producer finished");
@@ -3335,6 +3388,32 @@ void test_cons_episode_discards_pending_input(void) {
     TEST_ASSERT(err == NULL, err ? err : "discards pending input");
 }
 
+// Vote 73: serial bytes the ring had no room for before the SAK wait in the
+// side queue; BEGIN discards them with the ring, so the trusted reader's first
+// byte is still a post-SAK byte.
+void test_cons_rx_side_discarded_at_begin(void) {
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    cons_test_set_termios(CONS_ISIG);          // raw: a full ring refuses the next byte
+    while (cons_rx_input((u8)0xAAu, false)) { }
+    cons_rx_receive((u8)'k', false);
+    const char *err = NULL;
+    if (cons_test_side_count() != 1u)          err = "a pre-SAK byte waits in the side queue";
+    if (!err) {
+        cons_test_sak_dispatch();
+        if (!cons_episode_active())            err = "episode open";
+        else if (cons_test_side_count() != 0u) err = "BEGIN discarded the side queue";
+        else if (cons_test_rx_count() != 0u)   err = "BEGIN discarded the ring";
+    }
+    if (!err) {
+        cons_rx_receive((u8)'z', false);
+        if (cons_test_rx_count() != 1u)        err = "a post-BEGIN byte goes straight to the ring";
+        else if (cons_test_side_count() != 0u) err = "...not to the queue";
+    }
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "the side queue is pre-SAK input");
+}
+
 // The reader FREEZE, end to end on a real parked reader. A non-attached
 // kthread parks on data holding the slot; BEGIN makes it VACATE (slot free,
 // parked on the episode list); a key byte lands and it does NOT take it; the
@@ -3363,7 +3442,7 @@ void test_cons_episode_freezes_nonattached_reader(void) {
     g_epr_ran = 0; g_epr_ret = -1; g_epr_byte = -1; g_epr_exited = false;
 
     const char *err = NULL;
-    struct Thread *reader = thread_create(kproc(), epr_reader_entry);
+    struct Thread *reader = test_kthread_create(epr_reader_entry);
     if (!reader) err = "thread_create(reader)";
     if (!err) {
         ready(reader);
@@ -3414,7 +3493,7 @@ void test_cons_episode_freezes_nonattached_reader(void) {
     // episode list), a byte unblocks a reader still parked on data, then join.
     (void)cons_episode_end();
     if (reader && g_epr_ran < 2) cons_rx_input((u8)'z', false);
-    if (reader) test_kthread_join_free(reader, &g_epr_exited);
+    if (reader && !test_kthread_join_free(reader, &g_epr_exited)) return;
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "reader freeze dance");
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
@@ -3448,7 +3527,7 @@ void test_cons_episode_freezes_nonattached_writer(void) {
     cons_test_echo_capture(true);
     struct Thread *w = NULL;
     if (!err) {
-        w = thread_create(kproc(), epw_writer_entry);
+        w = test_kthread_create(epw_writer_entry);
         if (!w) err = "thread_create(writer)";
     }
     if (!err) {
@@ -3477,7 +3556,7 @@ void test_cons_episode_freezes_nonattached_writer(void) {
         else if (cons_test_echo_captured(cap, sizeof cap) != 2u) err = "its byte reached the sink after END";
     }
     (void)cons_episode_end();
-    if (w) test_kthread_join_free(w, &g_epw_exited);
+    if (w && !test_kthread_join_free(w, &g_epw_exited)) return;
     cons_test_echo_capture(false);
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "writer freeze dance");
@@ -3561,7 +3640,7 @@ static struct Thread *epp_start(void) {
     g_epp_fd = (hidx_t)handle_alloc(g_epp_proc, KOBJ_SPOOR, RIGHT_READ, cs);
     if (g_epp_fd < 0) { spoor_clunk(cs); return NULL; }
     g_epp_result = -999; g_epp_revents = 0; g_epp_exited = false;
-    struct Thread *t = thread_create(kproc(), epp_poll_entry);
+    struct Thread *t = test_kthread_create(epp_poll_entry);
     if (!t) return NULL;
     ready(t);
     return t;
@@ -3587,20 +3666,22 @@ static bool epp_settle(struct Thread *t, u64 min, u64 *count) {
 
 // Ends a poll the test could not end: BEGIN (discards input) + a byte + END,
 // both transitions walking both lists, so a hook on either list re-samples an
-// unfrozen console with a byte waiting. Then reap. Safe on every path.
-static void epp_finish(struct Thread *t, struct ep_fixture *f) {
+// unfrozen console with a byte waiting. Then reap. Safe on every path: a poller
+// that never exits keeps g_epp_proc and the fixture, and the answer is false.
+static bool epp_finish(struct Thread *t, struct ep_fixture *f) {
     if (t && __atomic_load_n(&g_epp_result, __ATOMIC_ACQUIRE) == -999) {
         if (!cons_episode_active()) cons_test_sak_dispatch();
         cons_rx_input((u8)'z', false);
         (void)proc_console_episode(f->trusted, SYS_CONSOLE_EPISODE_END);
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_epp_result, __ATOMIC_ACQUIRE) != -999);
     }
-    if (t) test_kthread_join_free(t, &g_epp_exited);
+    if (t && !test_kthread_join_free(t, &g_epp_exited)) return false;
     if (g_epp_proc) {
         g_epp_proc->state = PROC_STATE_ZOMBIE;
         proc_free(g_epp_proc);
         g_epp_proc = NULL;
     }
+    return true;
 }
 
 void test_cons_episode_frozen_poller_follows_end(void) {
@@ -3624,8 +3705,9 @@ void test_cons_episode_frozen_poller_follows_end(void) {
         if (g_epp_result != 1)            err = "the key after END reached the poller (it re-registered on poll_list)";
         else if (g_epp_revents != POLLIN) err = "revents = POLLIN";
     }
-    epp_finish(t, &f);
+    bool joined = epp_finish(t, &f);
     cons_test_mgr_hold(false);
+    if (!joined) return;
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "frozen poller across END");
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
@@ -3659,8 +3741,9 @@ void test_cons_episode_prior_poller_not_woken_by_keys(void) {
         if (g_epp_result != 1)            err = "END reached the poller on the episode list";
         else if (g_epp_revents != POLLIN) err = "revents = POLLIN (the byte the authority left)";
     }
-    epp_finish(t, &f);
+    bool joined = epp_finish(t, &f);
     cons_test_mgr_hold(false);
+    if (!joined) return;
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "prior poller across the episode");
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
@@ -4011,9 +4094,7 @@ void test_cons_episode_fixture_fails_clean(void) {
 #include <thylacine/seat.h>
 #include <thylacine/caps.h>
 #include <thylacine/devcap.h>
-void proc_test_seat_reset(void);
-int proc_test_serial_sak(int posture);
-void test_cons_graphical_seat_gate(void);
+#include "../../arch/arm64/timer.h"
 static int seat_test_key(struct Proc *p, u32 code, u32 down, u8 byte) {
     struct seat_message m;
     seat_zero(&m, sizeof(m));
@@ -4107,6 +4188,8 @@ void test_cons_graphical_seat_gate(void) {
     m.generation = generation;
     SEAT_CHECK(proc_seat_op(service, SEAT_RESTORED, &m) == 0 && m.phase == SEAT_NORMAL,
                "a failed seat recovers once the backend restored normal output");
+    SEAT_CHECK(m.generation == generation + 1, "the recovery retires the failed generation");
+    generation = m.generation;
     // The second reserved chord: Delete is absent from compact keyboards.
     SEAT_CHECK(seat_test_key(service, 97, 1, 0) == 0, "right ctrl");
     SEAT_CHECK(seat_test_key(service, 100, 1, 0) == 0, "right alt");
@@ -4129,9 +4212,8 @@ cleanup:
 // The authority commit and the two failure rules that are not visible from the
 // happy path: a held grant redeems only after RESTORED; a failure cancels it and
 // a later recovery releases nothing; and a seat failure never closes an
-// episode the seat did not open (a serial episode runs while the seat is
+// episode the seat did not open (a serial episode opens while the seat is
 // NORMAL -- closing it would unfreeze the console under a serial key entry).
-void test_cons_graphical_seat_grant_and_failure(void);
 static int seat_test_grant(struct Proc *corvus, u64 generation, u64 caps, u64 stripes, u64 session) {
     struct seat_message m;
     seat_zero(&m, sizeof(m));
@@ -4189,6 +4271,7 @@ void test_cons_graphical_seat_grant_and_failure(void) {
     SEAT_CHECK(cap_redeem_grant_for_writer(requester, CAP_DAC_OVERRIDE) == -1, "no authority while restoring");
     m.generation = generation;
     SEAT_CHECK(proc_seat_op(service, SEAT_RESTORED, &m) == 0 && m.phase == SEAT_NORMAL, "restored");
+    SEAT_CHECK(m.generation == generation, "a commit keeps its generation: Corvus reads that as committed");
     SEAT_CHECK(cap_redeem_grant_for_writer(requester, CAP_DAC_OVERRIDE) == (long)CAP_USE_WRITE_LEN,
                "restoration commits the grant");
 
@@ -4209,7 +4292,7 @@ void test_cons_graphical_seat_grant_and_failure(void) {
 
     // (3) A NORMAL-phase seat failure leaves a SERIAL episode alone.
     SEAT_CHECK(proc_console_sak() && cons_episode_active(), "serial episode opens while the seat is NORMAL");
-    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(service, SEAT_STATUS, &m) == 0, "the live generation");
     SEAT_CHECK(proc_seat_op(service, SEAT_FAIL, &m) == 0 && m.phase == SEAT_FAILED, "seat fails underneath it");
     SEAT_CHECK(cons_episode_active(), "a seat failure must not close a serial episode");
     SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0 && !cons_episode_active(),
@@ -4232,8 +4315,6 @@ cleanup:
 // and the two seat Procs dying mid-episode go through the REAL ZOMBIE
 // chokepoint. Each failure closes the seat's own episode, and a dead client's
 // slot is free again once the service has recovered.
-void proc_test_seat_expire(void);
-void test_cons_graphical_seat_deadline_and_death(void);
 enum { EPD_ROLE_SEAT_CLIENT = 3, EPD_ROLE_SEAT_SERVICE = 4 };
 static struct Proc *volatile g_seat_child;
 
@@ -4353,9 +4434,158 @@ cleanup:
 #undef SEAT_CHECK
 }
 
-// The SERVICE dies mid-episode: the episode closes, the seat is FAILED with no
+// A takeover behind a GPU backlog: the service renews the quiesce deadline while
+// its engine still retires work. Only the service, only its own generation, only
+// while QUIESCING, never past the chord's limit, and never an expired quiesce.
+void test_cons_graphical_seat_renew(void) {
+    struct ep_fixture f;
+    struct Proc *service = NULL;
+    const char *err = NULL;
+    struct seat_message m;
+    u64 generation = 0, limit = 0, d0 = 0, d1 = 0, near = 0, after = 0;
+    proc_test_seat_reset();
+    bool setup = ep_setup(&f, true, true);
+    service = proc_alloc();
+#define SEAT_CHECK(test, why) do { if (!(test)) { err = why; goto cleanup; } } while (0)
+    SEAT_CHECK(setup && service, "seat fixture");
+    SEAT_CHECK(proc_set_seat_service(service) == 0, "service");
+    SEAT_CHECK(seat_test_chord(service, &generation), "chord");
+    d0 = proc_test_seat_deadline(&limit);
+    SEAT_CHECK(d0 != 0 && limit > d0 && limit - d0 == SEAT_QUIESCE_LIMIT_NS - SEAT_QUIESCE_NS,
+               "the chord sets the deadline and the limit");
+
+    seat_zero(&m, sizeof(m));
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(service, SEAT_RENEW, &m) == 0 && m.phase == SEAT_QUIESCING, "the service renews");
+    after = timer_now_ns();
+    d1 = proc_test_seat_deadline(NULL);
+    SEAT_CHECK(d1 >= d0 && d1 <= after + SEAT_QUIESCE_NS && d1 < limit,
+               "a renewal moves the deadline on by one window, short of the limit");
+
+    seat_zero(&m, sizeof(m));
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(f.trusted, SEAT_RENEW, &m) == -1, "Corvus cannot renew");
+    seat_zero(&m, sizeof(m));
+    m.generation = generation + 1;
+    SEAT_CHECK(proc_seat_op(service, SEAT_RENEW, &m) == -1, "another generation cannot be renewed");
+    SEAT_CHECK(proc_test_seat_deadline(NULL) == d1, "refused renewals leave the deadline");
+
+    // Capped: a limit one second out takes the deadline no further than it.
+    near = timer_now_ns() + 1000000000ull;
+    proc_test_seat_limit(near);
+    seat_zero(&m, sizeof(m));
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(service, SEAT_RENEW, &m) == 0 && proc_test_seat_deadline(NULL) == near,
+               "a renewal stops at the limit");
+    // Spent: a limit in the past refuses, and the deadline stays.
+    proc_test_seat_limit(1);
+    seat_zero(&m, sizeof(m));
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(service, SEAT_RENEW, &m) == -1 && proc_test_seat_deadline(NULL) == near,
+               "a spent limit refuses the renewal");
+    // Expired: the op fails the seat first, so a renewal cannot revive it.
+    proc_test_seat_limit(timer_now_ns() + SEAT_QUIESCE_LIMIT_NS);
+    proc_test_seat_expire();
+    seat_zero(&m, sizeof(m));
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(service, SEAT_RENEW, &m) == -1, "an expired quiesce is not renewed");
+    SEAT_CHECK(proc_seat_op(service, SEAT_STATUS, &m) == 0 && m.phase == SEAT_FAILED,
+               "the expiry failed the seat");
+    SEAT_CHECK(seat_test_recover(service, generation), "recovered");
+
+    // Not QUIESCING: an open episode is not a takeover.
+    SEAT_CHECK(seat_test_open(service, f.trusted, &generation) && cons_episode_active(), "episode opens");
+    seat_zero(&m, sizeof(m));
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(service, SEAT_RENEW, &m) == -1, "an exclusive seat is not renewed");
+cleanup:
+    proc_test_seat_reset();
+    ep_teardown(&f);
+    if (service) { service->state = PROC_STATE_ZOMBIE; proc_free(service); }
+    TEST_ASSERT(err == NULL, err ? err : "graphical seat renew");
+#undef SEAT_CHECK
+}
+
+// What Corvus reads from SEAT_QUERY: the medium, or ~0u when the query is refused.
+static u32 seat_test_medium(struct Proc *corvus, u32 *phase) {
+    struct seat_message m;
+    seat_zero(&m, sizeof(m));
+    if (proc_seat_op(corvus, SEAT_QUERY, &m) != 0) return ~0u;
+    if (phase) *phase = m.phase;
+    return m.code;
+}
+
+void test_cons_graphical_seat_episode_medium(void) {
+    struct ep_fixture f;
+    struct Proc *service = NULL;
+    const char *err = NULL;
+    struct seat_message m;
+    u64 generation = 0;
+    u32 phase = ~0u;
+    proc_test_seat_reset();
+    bool setup = ep_setup(&f, true, true);
+    service = proc_alloc();
+#define SEAT_CHECK(test, why) do { if (!(test)) { err = why; goto cleanup; } } while (0)
+    SEAT_CHECK(setup && service, "seat fixture");
+    service->state = PROC_STATE_ALIVE;
+    SEAT_CHECK(proc_set_seat_service(service) == 0, "service");
+    (void)proc_test_serial_sak(1);
+    SEAT_CHECK(seat_test_medium(f.trusted, &phase) == SEAT_MEDIUM_NONE && phase == SEAT_NORMAL, "idle: no episode");
+    SEAT_CHECK(seat_test_medium(f.owner, NULL) == ~0u, "only Corvus asks");
+
+    // SEAT_FAIL needs a live generation, and only a chord moves one off zero.
+    SEAT_CHECK(seat_test_chord(service, &generation), "a chord gives the seat a generation");
+    seat_zero(&m, sizeof(m));
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(service, SEAT_FAIL, &m) == 0 && seat_test_recover(service, generation), "back to NORMAL");
+
+    // NORMAL with an episode is serial: the positive control for the window
+    // below, one variable away. A failure leaves a serial episode open, so
+    // FAILED reads serial too, and the medium cannot be read off the phase.
+    SEAT_CHECK(proc_console_sak() && cons_episode_active(), "serial episode");
+    SEAT_CHECK(seat_test_medium(f.trusted, &phase) == SEAT_MEDIUM_SERIAL && phase == SEAT_NORMAL, "NORMAL reads serial");
+    SEAT_CHECK(proc_seat_op(service, SEAT_STATUS, &m) == 0, "the live generation");
+    SEAT_CHECK(proc_seat_op(service, SEAT_FAIL, &m) == 0 && cons_episode_active(), "a failure spares a serial episode");
+    SEAT_CHECK(seat_test_medium(f.trusted, &phase) == SEAT_MEDIUM_SERIAL && phase == SEAT_FAILED, "FAILED reads serial");
+    SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0, "the serial episode ends");
+    SEAT_CHECK(proc_seat_op(service, SEAT_STATUS, &m) == 0 && seat_test_recover(service, m.generation), "the seat recovers");
+    SEAT_CHECK(seat_test_medium(f.trusted, NULL) == SEAT_MEDIUM_NONE, "END leaves no episode");
+
+    // A graphical episode, and QUERY's code no longer shares the mask length.
+    SEAT_CHECK(seat_test_open(service, f.trusted, &generation), "graphical episode");
+    SEAT_CHECK(seat_test_medium(f.trusted, &phase) == SEAT_MEDIUM_GRAPHICAL && phase == SEAT_EXCLUSIVE, "EXCLUSIVE reads graphical");
+    seat_zero(&m, sizeof(m));
+    m.generation = generation; m.value = 5;
+    SEAT_CHECK(proc_seat_op(f.trusted, SEAT_MASK, &m) == 0, "mask");
+    SEAT_CHECK(seat_test_medium(f.trusted, NULL) == SEAT_MEDIUM_GRAPHICAL, "the mask length does not reach QUERY");
+    seat_zero(&m, sizeof(m));
+    SEAT_CHECK(proc_seat_op(service, SEAT_STATUS, &m) == 0 && m.code == 5, "STATUS keeps the mask length");
+
+    // The window: a seat back at NORMAL before Corvus asks. A phase-only reader
+    // would prompt here on a console nothing has frozen.
+    seat_zero(&m, sizeof(m));
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(service, SEAT_FAIL, &m) == 0 && !cons_episode_active(), "the failure closes the seat's episode");
+    SEAT_CHECK(seat_test_medium(f.trusted, NULL) == SEAT_MEDIUM_NONE, "FAILED with no episode reads none");
+    SEAT_CHECK(seat_test_recover(service, generation), "the service restores at once");
+    SEAT_CHECK(seat_test_medium(f.trusted, &phase) == SEAT_MEDIUM_NONE && phase == SEAT_NORMAL,
+               "NORMAL with no episode reads none, not serial");
+
+    // An episode that ended properly is no episode, while the seat restores.
+    SEAT_CHECK(seat_test_open(service, f.trusted, &generation), "second graphical episode");
+    SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0, "END");
+    SEAT_CHECK(seat_test_medium(f.trusted, &phase) == SEAT_MEDIUM_NONE && phase == SEAT_RESTORING, "RESTORING reads none");
+cleanup:
+    (void)proc_test_serial_sak(1);
+    proc_test_seat_reset();
+    ep_teardown(&f);
+    if (service) { service->state = PROC_STATE_ZOMBIE; proc_free(service); }
+    TEST_ASSERT(err == NULL, err ? err : "graphical seat episode medium");
+#undef SEAT_CHECK
+}
+
+// The SERVICE dies mid-episode: the episode closes, the seat is NORMAL with no
 // owner, and nothing a survivor holds can drive it (the ops are service-gated).
-void test_cons_graphical_seat_service_death(void);
 void test_cons_graphical_seat_service_death(void) {
     struct ep_fixture f;
     const char *err = NULL;
@@ -4373,31 +4603,140 @@ void test_cons_graphical_seat_service_death(void) {
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_epd_state, __ATOMIC_ACQUIRE) != 0);
     struct Proc *service = __atomic_load_n(&g_seat_child, __ATOMIC_ACQUIRE);
     SEAT_CHECK(g_epd_state == 1 && service && proc_is_seat_service(service), "the child bound as the service");
+    SEAT_CHECK(proc_set_seat_client(f.owner) == 0, "a live compositor holds the client slot");
+    (void)proc_test_serial_sak(1);
+    // Control, one variable away: a FAILED seat whose service LIVES still
+    // refuses the serial BREAK -- it recovers through RESTORED -- so the
+    // BREAK below opens because the service died, not because FAILED stopped
+    // mattering.
+    SEAT_CHECK(seat_test_open(service, f.trusted, &generation) && cons_episode_active(), "first episode");
+    seat_zero(&m, sizeof(m));
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(service, SEAT_FAIL, &m) == 0 && m.phase == SEAT_FAILED, "the live service fails it");
+    SEAT_CHECK(!proc_console_sak() && !cons_episode_active(),
+               "control: serial cannot take over a failed seat whose service lives");
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(service, SEAT_RESTORED, &m) == 0 && m.phase == SEAT_NORMAL, "the live service restores it");
     SEAT_CHECK(seat_test_open(service, f.trusted, &generation) && cons_episode_active(), "episode over a live service");
     __atomic_store_n(&g_epd_state, 2, __ATOMIC_RELEASE);
     SEAT_CHECK(epd_reap(pid) == pid, "reaped the service child");
     pid = -1;
     SEAT_CHECK(!cons_episode_active(), "the service's death closed its episode");
     seat_zero(&m, sizeof(m));
-    SEAT_CHECK(proc_seat_op(f.trusted, SEAT_QUERY, &m) == 0 && m.phase == SEAT_FAILED,
-               "Corvus reads a failed seat");
-    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(f.trusted, SEAT_QUERY, &m) == 0 && m.phase == SEAT_NORMAL,
+               "the service's death ends the seat: Corvus reads NORMAL");
+    SEAT_CHECK(m.code == SEAT_MEDIUM_NONE, "and no episode: a note still in flight prompts nowhere");
     SEAT_CHECK(proc_seat_op(f.trusted, SEAT_RESTORED, &m) == -1 && proc_seat_op(f.owner, SEAT_RESTORED, &m) == -1,
-               "no survivor recovers an ownerless seat");
-    // The refusal must be the SEAT's: with the serial posture enabled, the
-    // same BREAK opens an episode the moment the seat is NORMAL again.
-    (void)proc_test_serial_sak(1);
-    SEAT_CHECK(!proc_console_sak() && !cons_episode_active(),
-               "and serial cannot take over a failed graphical seat");
-    proc_test_seat_reset();
-    SEAT_CHECK(proc_console_sak() && cons_episode_active(), "control: the same BREAK opens over a NORMAL seat");
-    SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0, "control episode ends");
+               "no survivor speaks for the dead service");
+    SEAT_CHECK(proc_console_sak() && cons_episode_active(),
+               "the serial BREAK reaches the console with the service dead and its client alive");
+    SEAT_CHECK(seat_test_medium(f.trusted, NULL) == SEAT_MEDIUM_SERIAL, "and Corvus reads serial");
+    SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0, "the serial episode ends");
 cleanup:
     if (pid > 0) { __atomic_store_n(&g_epd_state, 2, __ATOMIC_RELEASE); (void)epd_reap(pid); }
     (void)proc_test_serial_sak(1);
     proc_test_seat_reset();
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "graphical seat service death");
+#undef SEAT_CHECK
+}
+
+// A service Proc that exits through the real chokepoint when told to. Binding it
+// again after a death is the proof that the role did not dangle.
+static int seat_test_spawn_service(struct Proc **service) {
+    *service = NULL;
+    g_epd_state = 0;
+    g_seat_child = NULL;
+    int pid = rfork(RFPROC, seat_child, (void *)(long)EPD_ROLE_SEAT_SERVICE);
+    if (pid <= 0) return pid;
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_epd_state, __ATOMIC_ACQUIRE) != 0);
+    if (g_epd_state == 1) *service = __atomic_load_n(&g_seat_child, __ATOMIC_ACQUIRE);
+    return pid;
+}
+
+// The service dies with authority in flight, per phase. A commit keeps Corvus's
+// generation and a death moves it, which is all that tells Corvus's post-END poll
+// they apart; the control below is the same fixture with the service alive.
+void test_cons_graphical_seat_service_death_grant(void) {
+    struct ep_fixture f;
+    struct Proc *service = NULL, *committed = NULL, *requester = NULL;
+    const char *err = NULL;
+    struct seat_message m;
+    u64 generation = 0;
+    int pid = -1;
+    proc_test_seat_reset();
+    cap_reset_table();
+    bool setup = ep_setup(&f, true, true);
+    committed = proc_alloc();
+    requester = proc_alloc();
+#define SEAT_CHECK(test, why) do { if (!(test)) { err = why; goto cleanup; } } while (0)
+#define SEAT_KILL() do { \
+        __atomic_store_n(&g_epd_state, 2, __ATOMIC_RELEASE); \
+        SEAT_CHECK(epd_reap(pid) == pid, "reaped the service child"); \
+        pid = -1; \
+    } while (0)
+    SEAT_CHECK(setup && committed && requester, "seat fixture");
+    committed->state = PROC_STATE_ALIVE;
+    requester->state = PROC_STATE_ALIVE;
+    f.trusted->caps |= CAP_GRANT_CLEARANCE;
+    (void)proc_test_serial_sak(1);
+    u64 stripes = proc_stripes(requester);
+
+    pid = seat_test_spawn_service(&service);
+    SEAT_CHECK(pid > 0 && service, "the first service binds");
+    SEAT_CHECK(seat_test_open(service, f.trusted, &generation), "control: the episode opens");
+    SEAT_CHECK(seat_test_grant(f.trusted, generation, CAP_DAC_OVERRIDE, proc_stripes(committed), 0x2B1) == 0,
+               "control: the grant is held");
+    SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0 && seat_test_recover(service, generation),
+               "control: the live service restores");
+    seat_zero(&m, sizeof(m));
+    SEAT_CHECK(proc_seat_op(f.trusted, SEAT_QUERY, &m) == 0 && m.phase == SEAT_NORMAL && m.generation == generation,
+               "control: Corvus reads NORMAL at its generation");
+    SEAT_CHECK(cap_redeem_grant_for_writer(committed, CAP_DAC_OVERRIDE) == (long)CAP_USE_WRITE_LEN,
+               "control: that restoration committed the grant");
+
+    // RESTORING: Corvus has sent END and is polling for the commit.
+    SEAT_CHECK(seat_test_open(service, f.trusted, &generation), "the next episode opens");
+    SEAT_CHECK(seat_test_grant(f.trusted, generation, CAP_DAC_OVERRIDE, stripes, 0x2B2) == 0 && cap_pending_count() == 1,
+               "a grant is held");
+    SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0, "END");
+    SEAT_KILL();
+    SEAT_CHECK(cap_pending_count() == 0, "the service's death in RESTORING cancels the held grant");
+    SEAT_CHECK(cap_redeem_grant_for_writer(requester, CAP_DAC_OVERRIDE) == -1, "and it never redeems");
+    seat_zero(&m, sizeof(m));
+    SEAT_CHECK(proc_seat_op(f.trusted, SEAT_QUERY, &m) == 0 && m.phase == SEAT_NORMAL, "Corvus reads NORMAL");
+    SEAT_CHECK(m.generation != generation, "at a moved generation, so it does not report a commit");
+
+    // EXCLUSIVE: the prompt is up.
+    pid = seat_test_spawn_service(&service);
+    SEAT_CHECK(pid > 0 && service, "the dead service's role did not dangle");
+    SEAT_CHECK(seat_test_open(service, f.trusted, &generation) && cons_episode_active(), "episode under a new service");
+    SEAT_CHECK(seat_test_grant(f.trusted, generation, CAP_DAC_OVERRIDE, stripes, 0x2B3) == 0 && cap_pending_count() == 1,
+               "a grant is held again");
+    SEAT_KILL();
+    SEAT_CHECK(cap_pending_count() == 0, "the service's death in EXCLUSIVE cancels the held grant");
+    SEAT_CHECK(cap_redeem_grant_for_writer(requester, CAP_DAC_OVERRIDE) == -1, "and that one never redeems");
+    SEAT_CHECK(!cons_episode_active(), "it closes the seat's episode");
+    SEAT_CHECK(seat_test_medium(f.trusted, NULL) == SEAT_MEDIUM_NONE, "and Corvus reads no episode");
+
+    // NORMAL under a serial episode, which the service's death does not own.
+    pid = seat_test_spawn_service(&service);
+    SEAT_CHECK(pid > 0 && service, "a third service binds");
+    SEAT_CHECK(proc_console_sak() && cons_episode_active(), "a serial episode opens");
+    SEAT_KILL();
+    SEAT_CHECK(cons_episode_active(), "the service's death spares a serial episode");
+    SEAT_CHECK(seat_test_medium(f.trusted, NULL) == SEAT_MEDIUM_SERIAL, "and Corvus still reads serial");
+    SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0, "Corvus ends it");
+cleanup:
+    if (pid > 0) { __atomic_store_n(&g_epd_state, 2, __ATOMIC_RELEASE); (void)epd_reap(pid); }
+    (void)proc_test_serial_sak(1);
+    cap_reset_table();
+    proc_test_seat_reset();
+    ep_teardown(&f);
+    if (committed) { committed->state = PROC_STATE_ZOMBIE; proc_free(committed); }
+    if (requester) { requester->state = PROC_STATE_ZOMBIE; proc_free(requester); }
+    TEST_ASSERT(err == NULL, err ? err : "graphical seat service death with a grant");
+#undef SEAT_KILL
 #undef SEAT_CHECK
 }
 
@@ -4423,7 +4762,6 @@ static void ccr_feed(void *arg) {
     (void)cons_rx_input((u8)'z', false);
 }
 
-void test_cons_caught_note_ends_read(void);
 void test_cons_caught_note_ends_read(void) {
     cons_test_reset();
     struct Proc *lin = test_caught_proc(true);
@@ -4464,7 +4802,6 @@ static bool cce_begin(void *arg) {
     return cons_test_episode_parked() == 1u && !cons_test_reader_busy();
 }
 
-void test_cons_caught_note_ends_frozen_read(void);
 void test_cons_caught_note_ends_frozen_read(void) {
     // At the door: a non-attached reader that starts while an episode is open.
     struct ep_fixture f;
@@ -4513,7 +4850,6 @@ static void ccs_free_and_feed(void *arg) {
     (void)cons_rx_input((u8)'z', false);
 }
 
-void test_cons_caught_note_ends_slot_wait(void);
 void test_cons_caught_note_ends_slot_wait(void) {
     // An ATTACHED reader during an episode waits for a busy slot, where any
     // other reader would fail BUSY.
@@ -4561,7 +4897,6 @@ static void ccw_end_episode(void *arg) {
     (void)cons_episode_end();
 }
 
-void test_cons_caught_note_ends_write_waits(void);
 void test_cons_caught_note_ends_write_waits(void) {
     u8 got[8];
 
@@ -4610,7 +4945,6 @@ void test_cons_caught_note_ends_write_waits(void) {
 // before the write starts: the wait's own first look claims it, and neither
 // the deadline nor the #67 drop that ends a stalled write is reached. The
 // drop counter is what tells the two apart, not the time taken.
-void test_cons_caught_note_ends_room_wait(void);
 void test_cons_caught_note_ends_room_wait(void) {
     const u32 cap = cons_test_tx_ring_capacity();
     TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
@@ -4668,7 +5002,6 @@ void test_cons_caught_note_ends_room_wait(void) {
 // the drain armed and the serial side loud: a caught note with nothing out
 // (EINTR), a caught note with one byte out, and the #67 deadline with one byte
 // out. The filler goes in before the drain arms, so it is never mirrored.
-void test_cons_short_write_mirrors_what_went_out(void);
 void test_cons_short_write_mirrors_what_went_out(void) {
     const u32 cap = cons_test_tx_ring_capacity();
     TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
@@ -4750,7 +5083,6 @@ static void cdw_writer(void) {
     test_kthread_park_terminal(&g_cdw_exited);
 }
 
-void test_cons_congested_write_whole_in_drain(void);
 void test_cons_congested_write_whole_in_drain(void) {
     const u32 cap = cons_test_tx_ring_capacity();
     TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
@@ -4771,7 +5103,7 @@ void test_cons_congested_write_whole_in_drain(void) {
     int  arm    = cons_drain_open();
     u32  waits0 = cons_test_tx_room_waits();
     struct Thread *w = (fill == (long)(cap - 2u) && arm == 0)
-                     ? thread_create(kproc(), cdw_writer) : NULL;
+                     ? test_kthread_create(cdw_writer) : NULL;
     bool parked = false;
     if (w != NULL) {
         ready(w);
@@ -4790,8 +5122,9 @@ void test_cons_congested_write_whole_in_drain(void) {
         cons_drain_close();
     }
     bool done = w != NULL && g_cdw_ran >= 2u;
-    if (done) test_kthread_join_free(w, &g_cdw_exited);
+    bool joined = !done || test_kthread_join_free(w, &g_cdw_exited);
     cons_settle_mgr();
+    if (!joined) return;
 
     bool whole = false;
     for (long i = 0; i + 4 <= gn; i++) {
@@ -4825,7 +5158,6 @@ static long cfr_read_retry(void *arg) {
     return cons_input_read(g_ccr_buf, (long)sizeof(g_ccr_buf));
 }
 
-void test_cons_caught_note_frozen_retry_waits(void);
 void test_cons_caught_note_frozen_retry_waits(void) {
     struct ep_fixture f;
     TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
@@ -4849,4 +5181,12 @@ void test_cons_caught_note_frozen_retry_waits(void) {
         "the retry after END waited for the held slot rather than taking the guard's -1");
     TEST_EXPECT_EQ(leg.rc, 1L, "once the holder let go, the retry took the slot and read the byte");
     TEST_ASSERT(!still_held, "the retry released the slot");
+}
+
+// The runner's claim on this suite's slot: a contender a failed test left is
+// killed and reaped by its sweep. The TX ring it wrote is the console's, which
+// every later writer shares and none re-initialises over a live one, so there
+// is no release.
+bool test_cons_owns_thread(const struct test_dying *d) {
+    return d == &g_txw_slot;
 }

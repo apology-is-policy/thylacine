@@ -115,6 +115,12 @@ and they grow with it. Dragging a divider stops at a limit, and a chord that
 would take a pane past one has no effect: on a display 1280 pixels wide, a
 row holds at most four panes side by side.
 
+A hidden terminal keeps running and receiving output. Halcyon can release its
+pixel buffers while retaining its transcript, then repaint when it becomes
+visible. If the status bar reports that a tab's display is unavailable, its
+program is still alive. Switch away and back to retry after display resources
+become available. Text input is withheld until the tab has repainted.
+
 ### Close a tile
 
 Super+Shift+Q closes the focused tile. If a command is still running in it,
@@ -129,6 +135,11 @@ a pane's only tile, which is reported as `FINAL TILE IS PROTECTED` on the
 bottom rail, and the menu's Close is unavailable for such a tile. Super+Shift+Q
 has no such restriction, which is how a pane's last tile, and finally the
 session, is closed.
+
+Super+Shift+Q never closes the console's tile, where the login prompt is
+shown, in any profile, whether or not a session is running. Nothing changes on
+the screen, and `tapestryd` reports `chord close refused` on the serial
+console. The login prompt stays, and the next login starts a session as usual.
 
 ### Use workspaces
 
@@ -168,6 +179,31 @@ session tile: `y` only ends it, and `p` returns to typing without pasting.
 Escape enters Normal mode only while the tile shows its ordinary screen. A
 full-screen program receives Escape itself, and a tile that switches to such a
 program leaves Normal mode. The mouse wheel does not scroll a tile's history.
+
+### Read the mode indicator
+
+The bottom status bar shows the focused tile's interaction mode in a filled
+chip. `NOR` uses the normal accent when Halcyon is navigating the transcript;
+`VIS` uses violet while a transcript selection is active. Returning to typing
+shows `APP`: the application has the keyboard and has not reported an editing
+mode to Halcyon. `APP` does not mean that the application is in Insert mode.
+The chip follows keyboard focus, rather than the pointer. It uses the same
+colour roles as Nora and includes a text label, so colour is not the only cue.
+
+Application mode reporting is not connected yet. Nora continues to show its
+own mode inside its tile; the system chip cannot currently display Nora's
+Insert, Normal, Visual or Command state. The chip adds no clipboard actions.
+
+### Paste into a shell
+
+Press Alt-P at a shell prompt. The text on the session clipboard lands in the line
+at the cursor, and nothing runs until you press Enter. Pasted lines stay together,
+so Enter runs them all.
+
+The shell pastes all of the text or none of it. It says why above the prompt when
+the line would pass its 64 KiB limit, or when the text has a tab or control
+character. Pressing Enter or Ctrl-C before the text arrives cancels the paste.
+Ctrl-Y still brings back the last text you cut in that shell.
 
 ### Open a menu on an object
 
@@ -228,7 +264,9 @@ it. Escape closes the picker without changing the theme.
 
 Super+= enlarges everything on the display by 25 percent, up to 200 percent,
 Super+- reduces it, down to 100 percent, and Super+0 restores the scale
-measured from the display. The scale applies to the whole display.
+measured from the display. The scale applies to the whole display. A scale
+chosen with these keys stays after you log out, on the screen where you log
+in, and the next session starts again at the scale measured from the display.
 
 ### Save and restore layouts
 
@@ -340,7 +378,14 @@ that file, so they change with the bindings. The theme picker, the key
 reference, Super+K and Super+Shift+Q are carried out by the session
 compositor: `tapestryd` delivers those chords to it through the top rail. The
 legacy profile has no rails, so there the first three chords have no effect,
-and `tapestryd` closes a tile on Super+Shift+Q itself, without asking.
+and `tapestryd` closes a tile on Super+Shift+Q itself, without asking. In every
+profile, `tapestryd` refuses Super+Shift+Q for a pane that holds a surface of
+the system's rather than of a user's session, such as the console renderer's.
+
+Keys reach a tile's program in the order they were typed, Ctrl-C included. When
+a program that reads its terminal raw stops reading, and its terminal holds as
+much input as it can, Ctrl-C waits behind the keys typed before it, as it does
+on Linux. Close the tile to end such a program.
 
 ### Rich text and the character grid
 
@@ -378,6 +423,12 @@ which is why a program cannot delete the transcript.
 
 The session's transcripts share one memory budget. When the budget is
 exhausted, the oldest lines are removed first.
+
+The pixel buffers used to display a terminal have a separate lifetime and
+budget from its transcript and private heap. Hiding a tab can release these
+shared mappings without erasing text or suspending the program. Revealing it
+creates fresh buffers and paints the retained terminal state before accepting
+input. Other graphical applications keep their own buffer policy.
 
 ### When a tile's program ends
 

@@ -42,6 +42,7 @@
 #include <thylacine/env.h>      // V-4b-6: env_render_environ -- /proc/<pid>/environ
 #include <thylacine/errno.h>    // T_E_SRCH -- a step whose target died (DEBUG-FS-DESIGN 5.5)
 #include <thylacine/exec.h>     // V-4b-2: EXEC_USER_STACK_BASE / EXEC_USER_VDSO_BASE -- maps role tags
+#include <thylacine/memaccount.h>  // MM-1: /proc/<pid>/account
 #include <thylacine/extinction.h>
 #include <thylacine/joey.h>   // 8a-2c F2: boot_is_complete() -- gate hwverify to the boot window
 #include <thylacine/notes.h>  // gcpark-b: NOTE_SIG_KILL -- EXITKILL records a kill
@@ -65,6 +66,8 @@
 #include "../arch/arm64/halls_symtab.h" // 8a-1b-gamma-3: halls_symbolize -- on-target kstack symbolization
 #include "../arch/arm64/kaslr.h"        // 8a-1b-gamma-3: kaslr_get_offset -- kstack link-translation
 #include "../mm/slub.h"                 // 8a-2b: kzalloc/kfree -- the lazy debug_hw table
+#include <thylacine/devproc.h>
+#include <thylacine/visibility.h>
 
 // =============================================================================
 // Qid path encoding.
@@ -72,6 +75,8 @@
 //
 // path = 0                         => root /proc directory (QTDIR).
 // path = (pid << 32) | subkind     => per-pid object, subkind != 0.
+// path = (tid << 32) | PQS_TID_FLAG | subkind, with qid.vers = pid
+//                                  => per-thread object (DEBUG-FS-DESIGN 5h).
 //
 // Subkinds form a closed set; PROC_QSUB_RESERVED == 0 marks the root.
 
@@ -97,7 +102,17 @@ enum {
     PQS_MAPS     = 15,       // /proc/<pid>/maps             (QTFILE; VIVARIUM V-4b-2; RO, the VMA table)
     PQS_ENVIRON  = 16,       // /proc/<pid>/environ          (QTFILE; VIVARIUM V-4b-6; RO, owner-or-CAP_HOSTOWNER)
     PQS_IMPERIUM = 17,       // /proc/<pid>/imperium         (QTFILE; IM-2; RO, owner-or-CAP_HOSTOWNER: the legate scope + what flows)
+    PQS_THREAD_DIR = 18,     // /proc/<pid>/thread/          (QTDIR; thread-model C7, DEBUG-FS-DESIGN 5h)
+    PQS_TID_DIR  = 19,       // /proc/<pid>/thread/<tid>/    (QTDIR; per-thread, under PQS_TID_FLAG)
+    PQS_ACCOUNT  = 20,       // /proc/<pid>/account          (QTFILE; MM-1; RO, owner-or-CAP_HOSTOWNER)
 };
+
+// Marks a per-thread path. Its qid.vers carries the pid, as Plan 9's devproc
+// keeps it (PID(q) = q.vers): both ids run to 31 bits, so the path has no room
+// for the pid beside the tid and the kind. A main thread's tid is its pid (one
+// id space, ARCH 7.3.4), so without the flag /proc/<pid>/thread/<pid>/regs and
+// /proc/<pid>/regs -- thread <pid>, and the focus -- would share a path.
+#define PQS_TID_FLAG 0x80000000u
 
 #define PROC_QID_ROOT_PATH  0ULL
 
@@ -110,7 +125,27 @@ static inline int proc_qid_pid(u64 path) {
 }
 
 static inline u32 proc_qid_kind(u64 path) {
-    return (u32)path;
+    return (u32)path & ~PQS_TID_FLAG;
+}
+
+static inline bool proc_qid_is_tid(u64 path) {
+    return ((u32)path & PQS_TID_FLAG) != 0;
+}
+
+static inline u64 tid_qid_make(int tid, u32 subkind) {
+    return ((u64)(u32)tid << 32) | PQS_TID_FLAG | (u64)subkind;
+}
+
+// The pid a qid names: the path's high half for a per-pid object, the version
+// for a per-thread one.
+static inline int devproc_qid_pid(const struct Qid *q) {
+    return proc_qid_is_tid(q->path) ? (int)q->vers : proc_qid_pid(q->path);
+}
+
+// The tid a per-thread qid names, or -1 for a per-pid object, whose debug files
+// report the focus, else main. Ids never go below 0, and 0 itself is kproc's.
+static inline int devproc_qid_tid(const struct Qid *q) {
+    return proc_qid_is_tid(q->path) ? (int)(u32)(q->path >> 32) : -1;
 }
 
 // =============================================================================
@@ -139,10 +174,25 @@ static const struct proc_pid_file g_proc_pid_files[] = {
     { "sched",   PQS_SCHED   },
     { "environ", PQS_ENVIRON },
     { "imperium", PQS_IMPERIUM },
+    { "account", PQS_ACCOUNT },
 };
 
 #define PROC_PID_FILE_COUNT \
     (sizeof(g_proc_pid_files) / sizeof(g_proc_pid_files[0]))
+
+// The per-thread files (DEBUG-FS-DESIGN 5h): the Proc-level kinds of the same
+// names, read for the named thread instead of the focus.
+static const struct proc_pid_file g_proc_tid_files[] = {
+    { "regs",   PQS_REGS   },
+    { "fpregs", PQS_FPREGS },
+    { "kregs",  PQS_KREGS  },
+    { "kstack", PQS_KSTACK },
+};
+
+#define PROC_TID_FILE_COUNT \
+    (sizeof(g_proc_tid_files) / sizeof(g_proc_tid_files[0]))
+
+#define PROC_THREAD_DIR_NAME "thread"
 
 // =============================================================================
 // Tiny formatters (no libc; inline for the synthetic-text fields).
@@ -208,16 +258,6 @@ static size_t fmt_hex(char *buf, size_t cap, size_t off, u64 v) {
     return (size_t)n;
 }
 
-// Translate proc_state to printable form.
-static const char *state_name(enum proc_state s) {
-    switch (s) {
-    case PROC_STATE_INVALID: return "INVALID";
-    case PROC_STATE_ALIVE:   return "ALIVE";
-    case PROC_STATE_ZOMBIE:  return "ZOMBIE";
-    default:                 return "?";
-    }
-}
-
 // =============================================================================
 // File-content generators. Each writes up to `cap` bytes; returns the
 // number of bytes that would be produced for the WHOLE file (so the
@@ -227,11 +267,10 @@ static const char *state_name(enum proc_state s) {
 // status: name + pid + state + threads + cpu_ns + ppid + principal/gid +
 // pages/children + exit_status (if zombie). prowl-1 brought this to Plan 9
 // parity (name + CPU time + parent + owner). PRECONDITION: called under
-// g_proc_table_lock (via proc_for_each -> devproc_read_cb) -- proc_cpu_ns walks
-// p->threads, and p->parent is read here, both stable only under that lock.
+// g_proc_table_lock (via proc_for_each -> devproc_read_cb), which keeps p alive
+// and p->parent stable; proc_cpu_ns takes p->threads_lock for its own walk.
 // `caller` is the reading Proc (NULL is no one); cpu_ns is "-" unless it is
 // p's owner or a hostowner.
-bool devproc_owner_or_hostowner(const struct Proc *caller, const struct Proc *target);
 static size_t format_status(const struct Proc *caller, struct Proc *p, char *buf, size_t cap) {
     size_t off = 0;
     size_t n;
@@ -246,12 +285,18 @@ static size_t format_status(const struct Proc *caller, struct Proc *p, char *buf
     n = fmt_str(buf, cap, off, "\n");             if (!n) return 0; off += n;
 
     n = fmt_str(buf, cap, off, "state:   ");      if (!n) return 0; off += n;
-    n = fmt_str(buf, cap, off, state_name(p->state)); if (!n) return 0; off += n;
+    n = fmt_str(buf, cap, off, proc_state_word(p)); if (!n) return 0; off += n;
     n = fmt_str(buf, cap, off, "\n");             if (!n) return 0; off += n;
 
     int tc = __atomic_load_n(&p->thread_count, __ATOMIC_ACQUIRE);  // #65 F6: lockless reader
     n = fmt_str(buf, cap, off, "threads: ");      if (!n) return 0; off += n;
     n = fmt_sdec(buf, cap, off, tc);              if (!n && tc != 0) return 0; off += n;
+    n = fmt_str(buf, cap, off, "\n");             if (!n) return 0; off += n;
+    // The thread budget (ARCH 7.3.5). Not "tbudget:": readers match keys as
+    // substrings, and "budget:" is the page budget's.
+    u32 tbudget = __atomic_load_n(&p->thread_budget, __ATOMIC_ACQUIRE);
+    n = fmt_str(buf, cap, off, "threadcap:");     if (!n) return 0; off += n;
+    n = fmt_sdec(buf, cap, off, (int)tbudget);    if (!n && tbudget != 0) return 0; off += n;
     n = fmt_str(buf, cap, off, "\n");             if (!n) return 0; off += n;
 
     // prowl-1: cumulative on-CPU time (ns; the reader diffs it for %CPU) + the
@@ -260,7 +305,7 @@ static size_t format_status(const struct Proc *caller, struct Proc *p, char *buf
     // accrues it per key); anyone else reads "-".
     n = fmt_str(buf, cap, off, "cpu_ns:  ");      if (!n) return 0; off += n;
     if (devproc_owner_or_hostowner(caller, p)) {
-        u64 cpu_ns = proc_cpu_ns(p);              // caller holds g_proc_table_lock
+        u64 cpu_ns = proc_cpu_ns(p);              // takes p->threads_lock
         n = fmt_udec(buf, cap, off, (unsigned long)cpu_ns); if (!n) return 0; off += n;
     } else {
         n = fmt_str(buf, cap, off, "-");          if (!n) return 0; off += n;
@@ -342,10 +387,9 @@ static size_t format_status(const struct Proc *caller, struct Proc *p, char *buf
 // deep-internals view: the summary (%cpu / state / mem) stays all-visible via
 // /ctl/procs + /proc/<pid>/status, but this per-thread internal detail is gated
 // at the READ site to owner-or-CAP_HOSTOWNER (devproc_sched_authorized).
-// PRECONDITION: called under g_proc_table_lock (via devproc_read_cb) -- the
-// p->threads walk + the per-thread reads are stable only under that lock
-// (every unlink from p->threads holds it, thread_free's and the in-Proc reap's;
-// the #95 walk-safety proc_cpu_ns relies on the same).
+// PRECONDITION: called under g_proc_table_lock (via devproc_read_cb), which
+// pins p; the p->threads walk holds p->threads_lock (every unlink from
+// p->threads holds it, thread_free's and thread_reap_dead's -- ARCH 7.3.1).
 static const char *sched_band_name(u32 band) {
     switch (band) {
     case SCHED_BAND_INTERACTIVE: return "INTR";
@@ -388,6 +432,7 @@ static size_t format_sched(struct Proc *p, char *buf, size_t cap) {
     // display-column read, but the atomic load documents it + is TSan-clean; the
     // sched_dump_runnable precedent; single-copy-atomic, never torn, a
     // mid-transition snapshot is acceptable for telemetry).
+    irq_state_t ts = proc_threads_lock(p);
     for (struct Thread *t = p->threads; t; t = t->next_in_proc) {
         size_t row = off;
         u64 nsched = __atomic_load_n(&t->nsched, __ATOMIC_RELAXED);
@@ -418,6 +463,7 @@ static size_t format_sched(struct Proc *p, char *buf, size_t cap) {
         n = fmt_str(buf, cap, row, "\n"); if (!n) break; row += n;
         off = row;   // commit the complete row
     }
+    proc_threads_unlock(p, ts);
     return off;
 }
 
@@ -472,11 +518,13 @@ static size_t format_cwd(struct Proc *p, char *buf, size_t cap) {
 //
 //   perms  4 chars: r/w/x from vma->prot, then p|s. `s` iff VMA_FLAG_SHARED_IN
 //          -- the backing Burrow is ANOTHER Proc's memory mapped cross-Proc
-//          (a netd flow ring / a tapestryd weave), which is exactly Linux's
-//          MAP_SHARED sense (writes propagate). A FILE Burrow is read-only and
+//          (a netd flow ring / a tapestryd weave) -- or the Burrow is
+//          ANON_SHARED, the memory a fork shares: exactly Linux's MAP_SHARED
+//          sense (writes propagate). A FILE Burrow is read-only and
 //          shared by the Image cache, but writes cannot propagate through it,
 //          so it is `p` -- matching Linux's MAP_PRIVATE file mapping.
-//   type   the backing: anon | lazy | file | mmio | dma | none. `none` is a
+//   type   the backing: anon | lazy | file | mmio | dma | code | hostmem |
+//          shared | none. `none` is a
 //          guard VMA (vma_alloc_guard is the only producer of a NULL burrow).
 //   file   `<devno>:<qid.path>` for a FILE Burrow, else "-". These are the
 //          cache-key SCALARS the Burrow sampled at create -- deliberately NOT
@@ -491,14 +539,12 @@ static size_t format_cwd(struct Proc *p, char *buf, size_t cap) {
 //          diorama translates into Linux's [stack] / [vdso] tags -- so no
 //          consumer has to hardcode the layout.
 //
-// Lock: p->vma_lock, nested under the g_proc_table_lock proc_for_each already
-// holds. That order is ESTABLISHED and audited in this file -- devproc_mem_walk_-
-// cb (8a-1b-gamma-1) takes exactly this pair for the cross-Proc /proc/<pid>/mem
-// copy, on the recorded ground that vma_lock is a leaf below g_proc_table_lock
-// (nothing under vma_lock takes g_proc_table_lock). The walk is bounded CPU
-// under the leaf: no alloc, no block, no nested Burrow lock (every field read
-// is a plain scalar on the Burrow, and the VMA's mapping ref keeps that Burrow
-// alive for the whole walk).
+// Lock: the space's own lock (`as->lock`), taken by format_maps_in after the
+// table walk -- devproc_read pins the space under g_proc_table_lock and renders
+// under no other lock, interrupts on. The walk is bounded CPU under the leaf:
+// no alloc, no block, no nested Burrow lock (every field read is a plain scalar
+// on the Burrow, and the VMA's mapping ref keeps that Burrow alive for the
+// whole walk).
 //
 // Truncation: the format_sched row-commit idiom -- a row is built at a scratch
 // offset and committed only once it wholly fits, so an address space with more
@@ -509,7 +555,7 @@ static size_t format_cwd(struct Proc *p, char *buf, size_t cap) {
 // That truncation is ALSO what bounds the lock hold: the first field that does
 // not fit breaks the loop, so the walk is bounded by the OUTPUT BUFFER (~30
 // rows), not by the VMA count. A Proc sitting at PROC_VMA_MAX (65536 VMAs)
-// therefore holds vma_lock -- and IRQs -- for tens of rows, not 65536. Do not
+// therefore holds the space's lock for tens of rows, not 65536. Do not
 // "fix" the truncation by continuing the walk past a full buffer without
 // re-deriving that bound.
 //
@@ -546,6 +592,7 @@ static const char *maps_type_name(const struct Vma *v) {
     // (rw-p vs r-xp).
     case BURROW_TYPE_CODE:      return "code";
     case BURROW_TYPE_HOSTMEM:   return "hostmem";
+    case BURROW_TYPE_ANON_SHARED: return "shared";
     default:                    return "?";
     }
 }
@@ -592,13 +639,17 @@ static bool maps_is_code(const struct Vma *v) {
 }
 
 // A row's permission class: r, w, x and the share flag as four bits, so the
-// class names the perms column exactly and nothing else about the row.
+// class names the perms column exactly and nothing else about the row. The
+// share flag is Linux's 's': another space's memory mapped in here, or shared
+// anonymous memory, which a fork's other side sees written.
 enum { MAPS_CLASSES = 16 };
 static u32 maps_class(const struct Vma *v) {
+    bool shared = (v->flags & VMA_FLAG_SHARED_IN) ||
+                  (v->burrow && v->burrow->type == BURROW_TYPE_ANON_SHARED);
     return ((v->prot & VMA_PROT_READ)  ? 1u : 0u) |
            ((v->prot & VMA_PROT_WRITE) ? 2u : 0u) |
            ((v->prot & VMA_PROT_EXEC)  ? 4u : 0u) |
-           ((v->flags & VMA_FLAG_SHARED_IN) ? 8u : 0u);
+           (shared ? 8u : 0u);
 }
 
 static void maps_class_perms(u32 cls, char perms[5]) {
@@ -635,7 +686,7 @@ static bool maps_put_redacted(u32 cls, char *buf, size_t cap, size_t *off) {
 // walk, and that stop is the one place the aliases' positions can still show:
 // it takes more code aliases below the last row printed than the buffer holds
 // rows, and an address space that holds that many prints no code rows at all.
-static size_t format_maps(struct Proc *p, bool show_code, char *buf, size_t cap) {
+static size_t format_maps_in(struct AddrSpace *as, bool show_code, char *buf, size_t cap) {
     size_t off = 0, n;
     n = fmt_str(buf, cap, off, "start-end perms off type file role\n");
     if (!n) return 0;
@@ -645,7 +696,7 @@ static size_t format_maps(struct Proc *p, bool show_code, char *buf, size_t cap)
     // LINEAGE L-1: a kernel-only Proc (kproc, which the /proc walk reaches) has
     // no address space and so no mappings -- the header alone, which is exactly
     // what an empty VMA list produced before the extraction.
-    if (!p->as) return off;
+    if (!as) return off;
 
     // Every redacted row has the same length; take it from the formatter itself.
     // Asked of every read, whoever reads, so a row that outgrew the probe would
@@ -661,10 +712,13 @@ static size_t format_maps(struct Proc *p, bool show_code, char *buf, size_t cap)
     bool   complete  = true;
     for (u32 c = 0; c < MAPS_CLASSES; c++) withheld[c] = 0;
 
-    irq_state_t vs = spin_lock_irqsave(&p->as->lock);
-    for (struct Vma *v = p->as->vmas; v; v = v->next) {
+    // No interrupt mask: this runs after the table walk, under no other lock,
+    // and no handler takes a space's lock, so a long holder (a fork's clone)
+    // costs this CPU its wait, never its tick.
+    spin_lock(&as->lock);
+    for (struct Vma *v = as->vmas; v; v = v->next) {
         // The house SLUB-clobber defense every vma.c list walker runs
-        // (vma_lookup / vma_insert / vma_remove / vma_find_gap). Not optional
+        // (vma_lookup / vma_insert / vma_remove_in / vma_find_gap). Not optional
         // here just because this is a diagnostic read: a freed entry's
         // `burrow` is a dangling pointer, and dereferencing it below would
         // copy freed slab bytes into a file EL0 reads -- an I-13 leak. Loud is
@@ -678,7 +732,7 @@ static size_t format_maps(struct Proc *p, bool show_code, char *buf, size_t cap)
         }
         if (!maps_put_vma(v, buf, cap, &off)) { complete = false; break; }
     }
-    spin_unlock_irqrestore(&p->as->lock, vs);
+    spin_unlock(&as->lock);
 
     if (nwithheld == 0 || !complete) return off;
     // Room for the withheld rows comes from dropping whole rows off the end.
@@ -787,24 +841,76 @@ static bool parse_decimal(const char *s, int *out) {
 // Returns true on success (filling *out_qid); false on miss. Special
 // names: ".." goes up.
 
-static bool walk_one(u64 cur_path, const char *name,
+static bool devproc_name_eq(const char *a, const char *b) {
+    int j = 0;
+    while (a[j] && b[j] && a[j] == b[j]) j++;
+    return a[j] == 0 && b[j] == 0;
+}
+
+static bool devproc_debug_authorized_locked(const struct Proc *caller,
+                                            const struct Proc *target);
+static struct Thread *devproc_tid_thread_locked(struct Proc *target, int tid);
+
+// Who may list /proc/<pid>/thread/ and walk to a tid (DEBUG-FS-DESIGN 5h): the
+// target's owner or a CAP_HOSTOWNER holder (OQ-4, the gate on sched, which
+// already discloses every tid), or a caller debug-authorized for it (I-39). The
+// walk is gated with the listing: the tid set is what the gate protects, and a
+// walk that answered for any tid would give it away one probe at a time. The
+// caller holds g_proc_table_lock, as both predicates require.
+static bool devproc_threads_visible_locked(const struct Proc *caller,
+                                           const struct Proc *target) {
+    return devproc_owner_or_hostowner(caller, target) ||
+           devproc_debug_authorized_locked(caller, target);
+}
+
+struct devproc_tidwalk_ctx {
+    int          pid;
+    int          tid;
+    struct Proc *caller;
+    bool         found;
+};
+
+static int devproc_tidwalk_cb(struct Proc *target, void *arg) {
+    struct devproc_tidwalk_ctx *w = (struct devproc_tidwalk_ctx *)arg;
+    if (target->pid != w->pid) return 0;
+    if (devproc_threads_visible_locked(w->caller, target)) {
+        irq_state_t ts = proc_threads_lock(target);
+        w->found = devproc_tid_thread_locked(target, w->tid) != NULL;
+        proc_threads_unlock(target, ts);
+    }
+    return 1;
+}
+
+static bool walk_one(const struct Qid *cur, const char *name,
                      struct Qid *out_qid) {
     out_qid->path = 0;
     out_qid->vers = 0;
     out_qid->type = 0;
     out_qid->pad[0] = out_qid->pad[1] = out_qid->pad[2] = 0;
 
-    // ".." — go up one level.
+    u64  cur_path = cur->path;
+    u32  cur_kind = proc_qid_kind(cur_path);
+    bool cur_tid  = proc_qid_is_tid(cur_path);
+
+    // ".." — go up one level: a file to its directory, a directory to the one
+    // that lists it, the root to itself (the dev's root is the apex).
     if (name[0] == '.' && name[1] == '.' && name[2] == '\0') {
-        if (cur_path == PROC_QID_ROOT_PATH) {
-            // root's parent is itself (the dev's root is the apex).
-            out_qid->path = PROC_QID_ROOT_PATH;
-            out_qid->type = QTDIR;
+        out_qid->type = QTDIR;
+        if (cur_tid) {
+            int pid = devproc_qid_pid(cur);
+            if (cur_kind == PQS_TID_DIR) {
+                out_qid->path = proc_qid_make(pid, PQS_THREAD_DIR);
+            } else {
+                out_qid->path = tid_qid_make(devproc_qid_tid(cur), PQS_TID_DIR);
+                out_qid->vers = (u32)pid;
+            }
             return true;
         }
-        // From any /proc/<pid>/ dir or file, ".." → root.
-        out_qid->path = PROC_QID_ROOT_PATH;
-        out_qid->type = QTDIR;
+        if (cur_path == PROC_QID_ROOT_PATH || cur_kind == PQS_PID_DIR) {
+            out_qid->path = PROC_QID_ROOT_PATH;
+            return true;
+        }
+        out_qid->path = proc_qid_make(proc_qid_pid(cur_path), PQS_PID_DIR);
         return true;
     }
 
@@ -819,16 +925,44 @@ static bool walk_one(u64 cur_path, const char *name,
         return true;
     }
 
-    // From /proc/<pid>/: name should be one of the known files.
-    u32 cur_kind = proc_qid_kind(cur_path);
+    // From /proc/<pid>/thread/<tid>/: one of the per-thread files.
+    if (cur_tid) {
+        if (cur_kind != PQS_TID_DIR) return false;
+        for (size_t i = 0; i < PROC_TID_FILE_COUNT; i++) {
+            if (devproc_name_eq(g_proc_tid_files[i].name, name)) {
+                out_qid->path = tid_qid_make(devproc_qid_tid(cur), g_proc_tid_files[i].kind);
+                out_qid->vers = cur->vers;
+                out_qid->type = QTFILE;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // From /proc/<pid>/thread/: a decimal tid, gated, of a live thread.
+    if (cur_kind == PQS_THREAD_DIR) {
+        struct devproc_tidwalk_ctx w = { .pid = proc_qid_pid(cur_path), .found = false };
+        if (!parse_decimal(name, &w.tid)) return false;
+        struct Thread *self = current_thread();
+        w.caller = self ? self->proc : NULL;
+        proc_for_each(devproc_tidwalk_cb, &w);
+        if (!w.found) return false;
+        out_qid->path = tid_qid_make(w.tid, PQS_TID_DIR);
+        out_qid->vers = (u32)w.pid;
+        out_qid->type = QTDIR;
+        return true;
+    }
+
+    // From /proc/<pid>/: name should be one of the known files, or thread/.
     if (cur_kind == PQS_PID_DIR) {
+        int pid = proc_qid_pid(cur_path);
+        if (devproc_name_eq(PROC_THREAD_DIR_NAME, name)) {
+            out_qid->path = proc_qid_make(pid, PQS_THREAD_DIR);
+            out_qid->type = QTDIR;
+            return true;
+        }
         for (size_t i = 0; i < PROC_PID_FILE_COUNT; i++) {
-            const char *f = g_proc_pid_files[i].name;
-            // strcmp inline (no libc).
-            int j = 0;
-            while (f[j] && name[j] && f[j] == name[j]) j++;
-            if (f[j] == 0 && name[j] == 0) {
-                int pid = proc_qid_pid(cur_path);
+            if (devproc_name_eq(g_proc_pid_files[i].name, name)) {
                 out_qid->path = proc_qid_make(pid, g_proc_pid_files[i].kind);
                 out_qid->type = QTFILE;
                 return true;
@@ -891,7 +1025,7 @@ static struct Walkqid *devproc_walk(struct Spoor *c, struct Spoor *nc,
     int n = 0;
     for (int i = 0; i < nname; i++) {
         struct Qid next;
-        if (!walk_one(cur->qid.path, name[i], &next)) {
+        if (!walk_one(&cur->qid, name[i], &next)) {
             break;        // miss; stop and return what we have
         }
         cur->qid = next;
@@ -935,6 +1069,10 @@ static u32 devproc_mode_for_kind(u32 kind) {
     // about ANOTHER user's authority -- the sched/environ posture (0400 + the
     // owner-or-CAP_HOSTOWNER gate at the read site), not status's 0444.
     case PQS_IMPERIUM: return T_S_IFREG | 0400u;
+    // What a session holds is another user's business, the sched posture. Text for the
+    // shell and diagnostics: SHARED-MEMORY-ACCOUNTING section 13 forbids parsing it to
+    // decide policy.
+    case PQS_ACCOUNT: return T_S_IFREG | 0400u;
     // V-4b-6: 0400 -- Linux's own mode for environ, and for Linux's own reason.
     // Environment variables are where secrets live by universal convention
     // (tokens, passwords, keys), and unlike exe/cwd/ns/maps nothing AMBIENT
@@ -951,7 +1089,9 @@ static u32 devproc_mode_for_kind(u32 kind) {
     case PQS_EXE:
     case PQS_CWD:
     case PQS_MAPS:    return T_S_IFREG | 0444u;   // V-4a-0 / V-4b-1 / V-4b-2: info files, ns's posture
-    case PQS_PID_DIR: return T_S_IFDIR | 0555u;
+    case PQS_PID_DIR:
+    case PQS_THREAD_DIR:
+    case PQS_TID_DIR: return T_S_IFDIR | 0555u;
     default:          return 0u;                  // no type, no perms -- see stat_native
     }
 }
@@ -973,6 +1113,7 @@ static u32 devproc_mode_for_kind(u32 kind) {
 // was a UAF). A non-zero callback return early-stops at the matched pid.
 struct devproc_stat_ctx {
     int  pid;
+    int  tid;        // a per-thread object's thread, which must still be live; -1 = none
     bool found;
     u32  uid;
     u32  gid;
@@ -980,6 +1121,12 @@ struct devproc_stat_ctx {
 static int devproc_stat_cb(struct Proc *p, void *arg) {
     struct devproc_stat_ctx *s = (struct devproc_stat_ctx *)arg;
     if (p->pid != s->pid) return 0;          // continue
+    if (s->tid >= 0) {
+        irq_state_t ts = proc_threads_lock(p);
+        bool live = devproc_tid_thread_locked(p, s->tid) != NULL;
+        proc_threads_unlock(p, ts);
+        if (!live) return 1;                  // the named thread has gone
+    }
     s->found = true;
     s->uid   = p->principal_id;
     s->gid   = p->primary_gid;
@@ -1012,7 +1159,7 @@ static int devproc_stat_native(struct Spoor *c, struct t_stat *out) {
         return 0;
     }
     u32 kind = proc_qid_kind(path);
-    int pid  = proc_qid_pid(path);
+    int pid  = devproc_qid_pid(&c->qid);
 
     u32 mode = devproc_mode_for_kind(kind);
     // A qid whose subkind this Dev cannot classify is not a typeless file; it
@@ -1022,7 +1169,8 @@ static int devproc_stat_native(struct Spoor *c, struct t_stat *out) {
     // is exactly the failure the type bits above exist to prevent.
     if (mode == 0)                   return -1;
 
-    struct devproc_stat_ctx s = { .pid = pid, .found = false, .uid = 0, .gid = 0 };
+    struct devproc_stat_ctx s = { .pid = pid, .tid = devproc_qid_tid(&c->qid),
+                                  .found = false, .uid = 0, .gid = 0 };
     proc_for_each(devproc_stat_cb, &s);           // snapshot the owner under the lock
     if (!s.found)                    return -1;   // gone since walk
 
@@ -1034,7 +1182,8 @@ static int devproc_stat_native(struct Spoor *c, struct t_stat *out) {
     out->nlink    = 1;
     out->blksize  = 4096;
     out->qid_path = path;
-    out->qid_type = (kind == PQS_PID_DIR) ? QTDIR : QTFILE;
+    out->qid_type = (kind == PQS_PID_DIR || kind == PQS_THREAD_DIR ||
+                     kind == PQS_TID_DIR) ? QTDIR : QTFILE;
     return 0;
 }
 
@@ -1064,7 +1213,9 @@ static int devproc_debug_release_cb(struct Proc *p, void *arg) {
     p->debug_exitkill = false;                      // the mark dies with the slot
     hwdebug_bp_clear_all(p->debug_hw);              // 8a-2b-1: a dead debugger's breakpoints are disarmed (else the orphaned target re-traps forever)
     hwdebug_wp_clear_all(p->debug_hw);              // 8a-2b-3: likewise its watchpoints (else the orphaned target re-traps on the watched access forever)
+    irq_state_t ts = proc_threads_lock(p);
     proc_debug_cancel_steps_locked(p);              // and its pending step (else the next attacher gets a stop it never asked for)
+    proc_threads_unlock(p, ts);
     if (exitkill && p->state == PROC_STATE_ALIVE) {
         // 5d EXITKILL (I-39 die-with-launcher; DEBUG-FS §5d): a debugger-LAUNCHED
         // target dies with its launcher -- the Plan 9 NoStrand-resume would orphan it
@@ -1097,7 +1248,9 @@ static int devproc_debug_release_cb(struct Proc *p, void *arg) {
         // its wake condition (RELEASE here and in the CAS, ACQUIRE there). Matches
         // proc_debug_resume's clears minus the wake, which the cascade already did.
         __atomic_store_n(&p->debug_stop_req, 0u, __ATOMIC_RELEASE);
+        ts = proc_threads_lock(p);                  // the focus is threads_lock state
         __atomic_store_n(&p->debug_focus_thread, NULL, __ATOMIC_RELEASE);
+        proc_threads_unlock(p, ts);
     } else {
         proc_debug_resume(p);                       // 8a-1b-beta: a dead/detached debugger provably resumes an ATTACHED (or already-dying) quarry (ReleaseSlot -> NoStrand)
     }
@@ -1157,10 +1310,11 @@ static int devproc_close(struct Spoor *c) {
 // seal or a none wall landed during the render.
 // prowl-3b: forward-declared so devproc_read_cb (below) can apply the OQ-4 gate;
 // the definition sits with the other authority predicates (after
-// devproc_kill_authorized). Non-static -- the test suite exercises it.
+// devproc_kill_authorized).
+VISIBLE_IF_KERNEL_TESTS
 bool devproc_sched_authorized(const struct Proc *caller, const struct Proc *target);
+VISIBLE_IF_KERNEL_TESTS
 bool devproc_extract_authorized(const struct Proc *caller, const struct Proc *target);
-bool devproc_none_walled(const struct Proc *caller, const struct Proc *target);
 // Forward-declared STATIC: devproc_read_cb (below) asks devproc_read_sealed, and
 // sits above the definitions.
 static bool devproc_kind_is_image(u32 kind);
@@ -1170,8 +1324,10 @@ static bool devproc_dump_sealed_against(const struct Proc *caller,
                                         const struct Proc *target);
 static bool devproc_read_sealed(const struct Proc *caller, const struct Proc *target,
                                 u32 kind);
+VISIBLE_IF_KERNEL_TESTS
 size_t devproc_sched_read_gated(const struct Proc *caller, struct Proc *target,
                                 char *buf, size_t cap, bool *denied);
+VISIBLE_IF_KERNEL_TESTS
 size_t devproc_imperium_read_gated(const struct Proc *caller, struct Proc *target,
                                    char *buf, size_t cap, bool *denied);
 
@@ -1185,7 +1341,7 @@ size_t devproc_imperium_read_gated(const struct Proc *caller, struct Proc *targe
 // neither owner nor CAP_HOSTOWNER), returns 0, and formats NOTHING (no partial
 // leak); otherwise formats target's per-thread block. `target` is resolved +
 // pinned alive under g_proc_table_lock by the real caller (devproc_read_cb).
-// Non-static: test-driven.
+VISIBLE_IF_KERNEL_TESTS
 size_t devproc_sched_read_gated(const struct Proc *caller, struct Proc *target,
                                 char *buf, size_t cap, bool *denied) {
     if (!devproc_sched_authorized(caller, target)) { *denied = true; return 0; }
@@ -1245,7 +1401,7 @@ static size_t format_imperium(struct Proc *p, char *buf, size_t cap) {
 // them -- the same wrong parenthetical audit F10 struck at devproc.c:1051 and
 // :2392, which this copy outlived.) Same policy predicate as sched/environ
 // (devproc_owner_or_hostowner), deliberately NOT the I-39 debug predicate.
-// Non-static: test-driven.
+VISIBLE_IF_KERNEL_TESTS
 size_t devproc_imperium_read_gated(const struct Proc *caller, struct Proc *target,
                                    char *buf, size_t cap, bool *denied) {
     if (!devproc_owner_or_hostowner(caller, target)) { *denied = true; return 0; }
@@ -1253,12 +1409,57 @@ size_t devproc_imperium_read_gated(const struct Proc *caller, struct Proc *targe
     return format_imperium(target, buf, cap);
 }
 
+// The same fill SYS_ACCOUNT answers with, so the two views cannot disagree in kind. The
+// account is held while p is, and the caller holds g_proc_table_lock over p.
+static size_t format_account(const struct Proc *p, char *buf, size_t cap) {
+    static const char *const class_names[ACCOUNT_CLASSES] = {
+        [CLASS_ALLOC] = "alloc", [CLASS_RETAIN] = "retain",
+        [CLASS_META] = "meta", [CLASS_DEVICE] = "device",
+    };
+    struct account_query q;
+    account_query_fill(p->account, &q);
+
+    size_t off = 0;
+    size_t n;
+    n = fmt_str(buf, cap, off, "incarnation: "); if (!n) return 0; off += n;
+    n = fmt_udec(buf, cap, off, (unsigned long)q.h.incarnation); if (!n) return 0; off += n;
+    n = fmt_str(buf, cap, off, "\nheadroom: "); if (!n) return 0; off += n;
+    n = fmt_udec(buf, cap, off, (unsigned long)q.headroom); if (!n) return 0; off += n;
+    n = fmt_str(buf, cap, off, "\nlimiting: "); if (!n) return 0; off += n;
+    n = fmt_str(buf, cap, off, class_names[q.limiting]); if (!n) return 0; off += n;
+    n = fmt_str(buf, cap, off, "\n"); if (!n) return 0; off += n;
+    for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
+        n = fmt_str(buf, cap, off, class_names[cls]); if (!n) return 0; off += n;
+        n = fmt_str(buf, cap, off, ": used "); if (!n) return 0; off += n;
+        n = fmt_udec(buf, cap, off, (unsigned long)q.c[cls].used); if (!n) return 0; off += n;
+        n = fmt_str(buf, cap, off, " reserved "); if (!n) return 0; off += n;
+        n = fmt_udec(buf, cap, off, (unsigned long)q.c[cls].reserved); if (!n) return 0; off += n;
+        n = fmt_str(buf, cap, off, " limit "); if (!n) return 0; off += n;
+        if (q.c[cls].limit == ~0ull) n = fmt_str(buf, cap, off, "none");
+        else n = fmt_udec(buf, cap, off, (unsigned long)q.c[cls].limit);
+        if (!n) return 0;
+        off += n;
+        n = fmt_str(buf, cap, off, "\n"); if (!n) return 0; off += n;
+    }
+    return off;
+}
+
+VISIBLE_IF_KERNEL_TESTS
+size_t devproc_account_read_gated(const struct Proc *caller, struct Proc *target,
+                                  char *buf, size_t cap, bool *denied) {
+    if (!devproc_owner_or_hostowner(caller, target)) { *denied = true; return 0; }
+    *denied = false;
+    return format_account(target, buf, cap);
+}
+
 struct devproc_read_ctx {
     int                 pid;
     u32                 kind;
     struct Territory   *ns;         // ns: ref-held, rendered after the walk
     bool                recheck;    // ns: the second look, after the render
-    bool                same;       // ns: the Proc still holds that Territory
+    bool                same;       // ns: the Proc still holds that Territory; maps: that space
+    struct AddrSpace   *as;         // maps: pinned, rendered after the walk
+    bool                show_code;  // maps: the code rows' verdict when it was pinned
     char               *buf;
     size_t              cap;
     size_t              total;
@@ -1313,9 +1514,20 @@ static int devproc_read_cb(struct Proc *p, void *arg) {
         break;
     case PQS_EXE:     r->total = format_exe(p, r->buf, r->cap);     break;  // V-4a-0
     case PQS_CWD:     r->total = format_cwd(p, r->buf, r->cap);     break;  // V-4b-1
-    case PQS_MAPS:                             // V-4b-2; B-2b: the code rows' addresses
-        r->total = format_maps(p, devproc_maps_code_visible_locked(r->caller, p),
-                               r->buf, r->cap);
+    case PQS_MAPS:                             // V-4b-2; B-2b; rendered by devproc_read, unlocked
+        if (r->recheck) {
+            r->same = p->as == r->as &&
+                      devproc_maps_code_visible_locked(r->caller, p) == r->show_code;
+            break;
+        }
+        // A pin, not the space's lock: that is taken for the render, after the
+        // table lock drops, so a long holder of it (a fork's clone) never stalls
+        // this walk with interrupts off. A Proc in the table owns its space (an
+        // exec swaps it under this lock; the reap unlinks before proc_free drops
+        // it), so the pin is taken from a live owner.
+        r->as        = p->as;
+        r->show_code = devproc_maps_code_visible_locked(r->caller, p);
+        if (r->as) addrspace_pin(r->as);
         break;
     case PQS_CTL:     r->total = format_ctl_read(p, r->buf, r->cap); break;  // 8a-2a hwverify result; else empty
     case PQS_SCHED:                            // prowl-3b: OQ-4 owner-or-CAP_HOSTOWNER
@@ -1323,6 +1535,9 @@ static int devproc_read_cb(struct Proc *p, void *arg) {
         break;
     case PQS_IMPERIUM:                         // IM-2: owner-or-CAP_HOSTOWNER
         r->total = devproc_imperium_read_gated(r->caller, p, r->buf, r->cap, &r->denied);
+        break;
+    case PQS_ACCOUNT:                          // MM-1: owner-or-CAP_HOSTOWNER
+        r->total = devproc_account_read_gated(r->caller, p, r->buf, r->cap, &r->denied);
         break;
     default:          break;                  // kind pre-validated by the caller
     }
@@ -1355,7 +1570,6 @@ static long devproc_environ_read(struct Spoor *c, void *buf, long n, s64 off);
 static void (*g_ns_test_window)(void);
 static struct Thread *g_ns_test_owner;
 
-void devproc_ns_test_set_window_hook(void (*fn)(void));
 void devproc_ns_test_set_window_hook(void (*fn)(void)) {
     __atomic_store_n(&g_ns_test_owner, fn ? current_thread() : NULL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ns_test_window, fn, __ATOMIC_RELEASE);
@@ -1366,9 +1580,79 @@ static inline void devproc_ns_test_window(void) {
     if (fn && __atomic_load_n(&g_ns_test_owner, __ATOMIC_RELAXED) == current_thread())
         fn();
 }
+
+static void (*g_maps_test_window)(void);
+static struct Thread *g_maps_test_owner;
+
+void devproc_maps_test_set_window_hook(void (*fn)(void)) {
+    __atomic_store_n(&g_maps_test_owner, fn ? current_thread() : NULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_maps_test_window, fn, __ATOMIC_RELEASE);
+}
+
+static inline void devproc_maps_test_window(void) {
+    void (*fn)(void) = __atomic_load_n(&g_maps_test_window, __ATOMIC_ACQUIRE);
+    if (fn && __atomic_load_n(&g_maps_test_owner, __ATOMIC_RELAXED) == current_thread())
+        fn();
+}
+
+// Between the render and the recheck: what lands here must still refuse the read.
+static void (*g_maps_test_rendered)(void);
+static struct Thread *g_maps_test_rendered_owner;
+
+void devproc_maps_test_set_rendered_hook(void (*fn)(void)) {
+    __atomic_store_n(&g_maps_test_rendered_owner, fn ? current_thread() : NULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_maps_test_rendered, fn, __ATOMIC_RELEASE);
+}
+
+static inline void devproc_maps_test_rendered(void) {
+    void (*fn)(void) = __atomic_load_n(&g_maps_test_rendered, __ATOMIC_ACQUIRE);
+    if (fn && __atomic_load_n(&g_maps_test_rendered_owner, __ATOMIC_RELAXED) == current_thread())
+        fn();
+}
+
+static void (*g_mem_test_found)(struct Proc *);
+static void (*g_mem_test_dropped)(struct AddrSpace *);
+static void (*g_mem_test_waited)(struct AddrSpace *);
+static struct Thread *g_mem_test_owner;
+
+void devproc_mem_test_set_hooks(void (*found)(struct Proc *),
+                                void (*dropped)(struct AddrSpace *),
+                                void (*waited)(struct AddrSpace *)) {
+    __atomic_store_n(&g_mem_test_owner, (found || dropped || waited) ? current_thread() : NULL,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mem_test_found, found, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mem_test_dropped, dropped, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mem_test_waited, waited, __ATOMIC_RELEASE);
+}
+
+static inline void devproc_mem_test_found(struct Proc *target) {
+    void (*fn)(struct Proc *) = __atomic_load_n(&g_mem_test_found, __ATOMIC_ACQUIRE);
+    if (fn && __atomic_load_n(&g_mem_test_owner, __ATOMIC_RELAXED) == current_thread())
+        fn(target);
+}
+
+static inline void devproc_mem_test_dropped(struct AddrSpace *as) {
+    void (*fn)(struct AddrSpace *) = __atomic_load_n(&g_mem_test_dropped, __ATOMIC_ACQUIRE);
+    if (fn && __atomic_load_n(&g_mem_test_owner, __ATOMIC_RELAXED) == current_thread())
+        fn(as);
+}
+
+static inline void devproc_mem_test_waited(struct AddrSpace *as) {
+    void (*fn)(struct AddrSpace *) = __atomic_load_n(&g_mem_test_waited, __ATOMIC_ACQUIRE);
+    if (fn && __atomic_load_n(&g_mem_test_owner, __ATOMIC_RELAXED) == current_thread())
+        fn(as);
+}
 #else
 static inline void devproc_ns_test_window(void) {}
+static inline void devproc_maps_test_window(void) {}
+static inline void devproc_maps_test_rendered(void) {}
+static inline void devproc_mem_test_found(struct Proc *target) { (void)target; }
+static inline void devproc_mem_test_dropped(struct AddrSpace *as) { (void)as; }
+static inline void devproc_mem_test_waited(struct AddrSpace *as) { (void)as; }
 #endif
+
+// A maps read whose space an exec keeps replacing stops after this many renders.
+#define DEVPROC_MAPS_TRIES 4u
 
 static long devproc_read(struct Spoor *c, void *buf, long n, s64 off) {
     if (!c || !buf) return -1;
@@ -1377,7 +1661,12 @@ static long devproc_read(struct Spoor *c, void *buf, long n, s64 off) {
     if (off < 0) return -1;
 
     u32 kind = proc_qid_kind(c->qid.path);
-    int  pid = proc_qid_pid(c->qid.path);
+    int  pid = devproc_qid_pid(&c->qid);
+
+    // A per-thread object reads only through its four debug paths below; its
+    // directory lists through readdir.
+    if (proc_qid_is_tid(c->qid.path) && kind != PQS_REGS && kind != PQS_FPREGS &&
+        kind != PQS_KREGS && kind != PQS_KSTACK) return -1;
 
     // mem is a VA-addressed cross-Proc read (I-39 + stopped-only), not a
     // formatted info file -- its own path (gamma), before the format dispatch.
@@ -1394,7 +1683,8 @@ static long devproc_read(struct Spoor *c, void *buf, long n, s64 off) {
     // readdir). ctl is write-only at v1.0 (reads return empty; Plan 9: ctl is
     // for commands). Validate the kind BEFORE the lookup so the callback only
     // formats the readable file kinds.
-    if (c->qid.path == PROC_QID_ROOT_PATH || kind == PQS_PID_DIR) return -1;
+    if (c->qid.path == PROC_QID_ROOT_PATH || kind == PQS_PID_DIR ||
+        kind == PQS_THREAD_DIR) return -1;
     // NOTE: this whitelist is the FOURTH place a new readable file must be
     // registered (after g_proc_pid_files, devproc_read_cb, and proc_qid_mode),
     // and the only one whose omission fails SILENTLY as a plain -1 rather than
@@ -1406,7 +1696,8 @@ static long devproc_read(struct Spoor *c, void *buf, long n, s64 off) {
     // machinery, and adding one would route it there as well, formatting nothing.
     if (kind != PQS_STATUS && kind != PQS_CMDLINE && kind != PQS_NS &&
         kind != PQS_CTL && kind != PQS_EXE && kind != PQS_SCHED &&
-        kind != PQS_CWD && kind != PQS_MAPS && kind != PQS_IMPERIUM) return -1;
+        kind != PQS_CWD && kind != PQS_MAPS && kind != PQS_IMPERIUM &&
+        kind != PQS_ACCOUNT) return -1;
 
     // prowl-3b (OQ-4): capture the reading Proc BEFORE the lock so the gated
     // PQS_SCHED kind can be authorized against the target found inside the walk.
@@ -1421,7 +1712,7 @@ static long devproc_read(struct Spoor *c, void *buf, long n, s64 off) {
     if (kind == PQS_NS && (size_t)n < cap) cap = (size_t)n;
     struct devproc_read_ctx r = {
         .pid = pid, .kind = kind, .ns = NULL, .recheck = false, .same = false,
-        .buf = content, .cap = cap, .total = 0, .windowed = false, .found = false,
+        .as = NULL, .show_code = false, .buf = content, .cap = cap, .total = 0, .windowed = false, .found = false,
         .caller = caller, .denied = false,
     };
     proc_for_each(devproc_read_cb, &r);
@@ -1442,6 +1733,31 @@ static long devproc_read(struct Spoor *c, void *buf, long n, s64 off) {
         if (!r.found) return -1;              // gone since the render
         if (r.denied) return -T_E_ACCES;
         if (!r.same) return -1;               // the Proc's Territory changed (unreachable today)
+    }
+    if (kind == PQS_MAPS) {
+        // Rendered outside the table lock as ns is, and admitted again under it
+        // after the render; a space an exec replaced meanwhile is rendered anew.
+        for (u32 tries = 1; ; tries++) {
+            devproc_maps_test_window();
+            r.total = format_maps_in(r.as, r.show_code, content, cap);
+            devproc_maps_test_rendered();
+            struct AddrSpace *rendered = r.as;
+            r.recheck = true;
+            r.found   = false;
+            r.same    = false;
+            proc_for_each(devproc_read_cb, &r);
+            addrspace_unpin(rendered);        // past the walk: the last pin frees
+            if (!r.found) return -1;          // gone since the render
+            if (r.denied) return -T_E_ACCES;
+            if (r.same) break;
+            if (tries == DEVPROC_MAPS_TRIES) return -1;
+            r.recheck = false;
+            r.found   = false;
+            r.as      = NULL;
+            proc_for_each(devproc_read_cb, &r);
+            if (!r.found) return -1;
+            if (r.denied) return -T_E_ACCES;
+        }
     }
 
     // A whole file is sliced at `off`; a window already starts there.
@@ -1499,7 +1815,8 @@ static bool devproc_same_owner(const struct Proc *caller, const struct Proc *tar
 // admin — is deliberately NOT a kill axis. The A-4 capability split keeps
 // fs-admin and process-kill orthogonal (mirrors Linux CAP_DAC_OVERRIDE vs
 // CAP_KILL). No identity bypasses (I-22 — the cap axes are capabilities, never
-// identities). Non-static: the kernel test suite exercises the predicate.
+// identities).
+VISIBLE_IF_KERNEL_TESTS
 bool devproc_kill_authorized(const struct Proc *caller, const struct Proc *target) {
     if (!caller || !target)                            return false;
     // Self, always: a none Proc owns no other Proc, but it still owns itself, as
@@ -1515,17 +1832,6 @@ bool devproc_kill_authorized(const struct Proc *caller, const struct Proc *targe
     return false;
 }
 
-// prowl-3b (PROWL-DESIGN.md OQ-4): the deep-internals visibility gate for
-// /proc/<pid>/sched (the per-thread scheduler view). Owner-or-CAP_HOSTOWNER --
-// the operator's-or-owner's view: the SUMMARY (name / %cpu / state / mem) stays
-// all-visible via /ctl/procs + /proc/<pid>/status (the Plan 9 all-pids posture),
-// but a process's deep per-thread scheduler internals are the owner's own or the
-// host owner's. STRICTLY NARROWER than the kill / debug gates: CAP_KILL and
-// CAP_DEBUG are deliberately NOT axes (reading scheduler telemetry is neither
-// killing nor debugging -- keep the capability split orthogonal, I-22); no
-// identity bypasses. Composes I-1 (a confined user sees full detail only on its
-// own Procs) + the /ctl visibility-not-authority posture; NO new §28 invariant.
-// Non-static: the kernel test suite exercises the predicate.
 // The owner-or-host-owner policy, shared by every per-Proc file that discloses
 // MORE than devproc's ambient all-pids-visible set (prowl-3b's OQ-4 gate on
 // sched; V-4b-6's on environ). Extracted rather than copied so the two cannot
@@ -1681,12 +1987,24 @@ static bool devproc_read_sealed(const struct Proc *caller, const struct Proc *ta
 // that is not ambient to begin with. Authority first, then the seal -- the order is
 // for legibility, not safety: both run under g_proc_table_lock, which is what makes
 // the pair atomic against proc_seal.
+VISIBLE_IF_KERNEL_TESTS
 bool devproc_extract_authorized(const struct Proc *caller, const struct Proc *target) {
     if (!caller || !target)                            return false;
     if (!devproc_owner_or_hostowner(caller, target))   return false;   // authority
     return !devproc_read_sealed(caller, target, PQS_ENVIRON);           // the seal
 }
 
+// prowl-3b (PROWL-DESIGN.md OQ-4): the deep-internals visibility gate for
+// /proc/<pid>/sched (the per-thread scheduler view). Owner-or-CAP_HOSTOWNER --
+// the operator's-or-owner's view: the SUMMARY (name / %cpu / state / mem) stays
+// all-visible via /ctl/procs + /proc/<pid>/status (the Plan 9 all-pids posture),
+// but a process's deep per-thread scheduler internals are the owner's own or the
+// host owner's. STRICTLY NARROWER than the kill / debug gates: CAP_KILL and
+// CAP_DEBUG are deliberately NOT axes (reading scheduler telemetry is neither
+// killing nor debugging -- keep the capability split orthogonal, I-22); no
+// identity bypasses. Composes I-1 (a confined user sees full detail only on its
+// own Procs) + the /ctl visibility-not-authority posture; NO new §28 invariant.
+VISIBLE_IF_KERNEL_TESTS
 bool devproc_sched_authorized(const struct Proc *caller, const struct Proc *target) {
     return devproc_owner_or_hostowner(caller, target);
 }
@@ -1717,8 +2035,7 @@ bool devproc_sched_authorized(const struct Proc *caller, const struct Proc *targ
 // would stop the kernel) and a PROC_FLAG_NOTRACE target (the SYS_SET_TRACEABLE(0)
 // no-trace seam — e.g. the login session Proc, DEBUG-FS-DESIGN §8) are refused
 // whatever the authority axes say: kproc before them, the seam after, and no cap
-// holder can debug either. Non-static: the
-// kernel test suite exercises the predicate.
+// holder can debug either.
 static bool devproc_debug_authorized_locked(const struct Proc *caller,
                                             const struct Proc *target) {
     if (!caller || !target)                            return false;
@@ -1783,15 +2100,17 @@ static bool devproc_debug_authorized_locked(const struct Proc *caller,
     return true;
 }
 
-// The public predicate: takes g_proc_table_lock, which the image join needs and
-// which every /proc gate site already holds (they run inside proc_for_each, and
-// call the _locked form directly). The kernel tests are the callers that do not.
+// The locking form, for the kernel tests: the image join needs g_proc_table_lock,
+// which every /proc gate site already holds (they run inside proc_for_each and
+// call the _locked form directly).
+#ifdef KERNEL_TESTS
 bool devproc_debug_authorized(const struct Proc *caller, const struct Proc *target) {
     irq_state_t s = proc_table_lock_acquire();
     bool ok = devproc_debug_authorized_locked(caller, target);
     proc_table_lock_release(s);
     return ok;
 }
+#endif
 
 // May `caller` see where `target`'s code aliases lie (format_maps)? Debug
 // authority over it, or the target itself: the reflexive case is stated rather
@@ -1805,12 +2124,14 @@ static bool devproc_maps_code_visible_locked(const struct Proc *caller,
 }
 
 // The kernel tests' entry: takes the lock the image join needs.
+#ifdef KERNEL_TESTS
 bool devproc_maps_code_visible(const struct Proc *caller, const struct Proc *target) {
     irq_state_t s = proc_table_lock_acquire();
     bool ok = devproc_maps_code_visible_locked(caller, target);
     proc_table_lock_release(s);
     return ok;
 }
+#endif
 
 // =============================================================================
 // 8a-1b-gamma: /proc/<pid>/mem -- cross-Proc user-memory RW (I-39; DEBUG-FS 4.5).
@@ -1819,8 +2140,8 @@ bool devproc_maps_code_visible(const struct Proc *caller, const struct Proc *tar
 // True iff every non-EXITING thread of `target` is parked on its OWN debug_rendez
 // with on_cpu==false -- the "fully stopped" predicate a coherent cross-Proc
 // mem/reg access relies on (specs/debug_stop.tla NoEL0AfterStopped). Caller holds
-// g_proc_table_lock (the p->threads walk is stable under it -- both mutators,
-// thread_free and the in-Proc reap, hold it); reads rendez_blocked_on under each
+// target->threads_lock (the p->threads walk is stable under it -- both mutators,
+// thread_free and thread_reap_dead, hold it); reads rendez_blocked_on under each
 // peer's wait_lock (the
 // same lock the park's register-then-observe takes, so it never sees a thread
 // about to proceed to EL0), then the #788 spin-until-off_cpu read (a thread
@@ -1854,11 +2175,14 @@ bool devproc_maps_code_visible(const struct Proc *caller, const struct Proc *tar
 // by construction: nothing becomes newly readable. And it converges -- a
 // RUNNABLE peer gets dispatched, re-checks its cond, and (if the stop still
 // holds) re-registers as SLEEPING, so the caller's poll terminates.
+VISIBLE_IF_KERNEL_TESTS
 bool devproc_park_state_is_settled(bool registered, bool on_cpu, int state) {
     return registered && !on_cpu && state == THREAD_SLEEPING;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 bool devproc_all_threads_parked(struct Proc *target) {
+    ASSERT_TL_HELD(target);
     for (struct Thread *peer = target->threads; peer; peer = peer->next_in_proc) {
         if (peer->state == THREAD_EXITING) continue;   // dying -- need not park
         irq_state_t ws = spin_lock_irqsave(&peer->wait_lock);
@@ -1879,9 +2203,13 @@ bool devproc_all_threads_parked(struct Proc *target) {
 }
 
 // The mem/reg access gate (I-39 + stopped-only, DEBUG-FS 3): the target is ALIVE,
-// a debugger stop is pending, AND every thread is parked. Caller holds
-// g_proc_table_lock. (A ZOMBIE/dying target is refused -- its pgtable_root may be
-// torn down; its memory is meaningless to inspect.)
+// a debugger stop is pending, AND every thread is parked. The _locked form's
+// caller holds g_proc_table_lock AND target->threads_lock; the plain form takes
+// the latter, for a caller that uses no Thread * afterwards -- what it found
+// stays true while g_proc_table_lock is held, since a resume and a death both
+// need that lock and a parked target has no running thread to spawn or reap.
+// (A ZOMBIE/dying target is refused -- its pgtable_root may be torn down; its
+// memory is meaningless to inspect.)
 //
 // PTY-1f: DELIBERATELY reads debug_stop_req ONLY -- a job-stopped Proc
 // (job_stop_req, the second stop owner) is NOT debugger-stopped: its threads
@@ -1892,7 +2220,8 @@ bool devproc_all_threads_parked(struct Proc *target) {
 // debug_stop_req and finds the threads already parked -> fully-stopped
 // immediately; correct and cheap. Do NOT generalize this read to
 // proc_stop_requested.
-static bool devproc_target_fully_stopped(struct Proc *target) {
+static bool devproc_target_fully_stopped_locked(struct Proc *target) {
+    ASSERT_TL_HELD(target);
     if (target->state != PROC_STATE_ALIVE) return false;
     if (__atomic_load_n(&target->debug_stop_req, __ATOMIC_ACQUIRE) == 0) return false;
     // 8a-1c holotype F1: a group-terminating target is DYING, not debug-stopped.
@@ -1902,17 +2231,33 @@ static bool devproc_target_fully_stopped(struct Proc *target) {
     // peers, so without this a dying target reads "fully stopped" and the reg/
     // kstack readers (which read the focus thread's t->ctx) would race the
     // non-settled dying thread (a torn read; bounded to no-UAF only because the
-    // reader holds g_proc_table_lock, pinning the Thread alive). Death wins: a
+    // reader holds threads_lock, pinning the Thread alive). Death wins: a
     // target with a pending group_exit_msg is never fully-stopped. Serialized
-    // with proc_group_terminate's set (both under g_proc_table_lock).
+    // with proc_group_terminate's set (it holds both locks).
     if (__atomic_load_n(&target->group_exit_msg, __ATOMIC_ACQUIRE) != NULL) return false;
+    // An exec's doomed threads are EXITING on the same exit path, and its
+    // claim is set under threads_lock, held here (ARCH 7.3.3).
+    if (__atomic_load_n(&target->exec_task, __ATOMIC_ACQUIRE) != NULL) return false;
     return devproc_all_threads_parked(target);
+}
+
+static bool devproc_target_fully_stopped(struct Proc *target) {
+    irq_state_t ts = proc_threads_lock(target);
+    bool stopped = devproc_target_fully_stopped_locked(target);
+    proc_threads_unlock(target, ts);
+    return stopped;
 }
 
 // The g_proc_table_lock hold spans the resolve + gate + walk + copy, so the
 // per-op copy is clamped: the debugger loops for a larger range (a rare debug
 // path, not a hot one). One page keeps the global-lock hold to a page-copy.
 #define DEBUG_MEM_CHUNK  ((long)4096)
+
+// The hold never waits for the target space's lock, which a sharing (RFMEM)
+// sibling's fork holds across a whole clone (DEBUG-FS-DESIGN 3.2): a walk that
+// finds it busy pins the space, and the caller waits outside and walks again.
+// After this many busy walks the copy answers EBUSY (vote 134).
+#define DEBUG_MEM_TRIES  8u
 
 struct devproc_mem_ctx {
     int          target_pid;
@@ -1922,17 +2267,19 @@ struct devproc_mem_ctx {
     long         len;        // clamped to <= DEBUG_MEM_CHUNK
     bool         is_write;
     long         result;     // >=0 bytes moved (short at a hole/RO), -T_E_ACCES refused, -1 not-found / not stopped
+    struct AddrSpace *busy;  // its lock was held: pinned here, waited for and unpinned by the caller
 };
 
-// Resolve + I-39 gate + stopped-only gate + the cross-Proc copy, all under
-// g_proc_table_lock (proc_for_each). mmu_cross_proc_read/write take no sleeping
-// lock (a direct-map memcpy), and target->vma_lock is a leaf below
-// g_proc_table_lock (acyclic: nothing under vma_lock takes g_proc_table_lock) --
-// so the copy is safe under the lock, which also pins the target ALIVE across it
-// (no reap-UAF of pgtable_root).
+// Resolve + I-39 gate + stopped-only gate + the cross-Proc copy, all in one
+// g_proc_table_lock hold (proc_for_each), which keeps the target stopped (a
+// resume and a death both need it) and alive (no reap-UAF of pgtable_root).
+// mmu_cross_proc_read/write take no sleeping lock (a direct-map memcpy). The
+// space's lock nests below the table lock but is only TRIED here: the hold
+// is global, and its holder may be doing a long walk.
 static int devproc_mem_walk_cb(struct Proc *target, void *arg) {
     struct devproc_mem_ctx *m = (struct devproc_mem_ctx *)arg;
     if (target->pid != m->target_pid) return 0;   // keep walking
+    devproc_mem_test_found(target);
     if (target == kproc())                              { m->result = -T_E_ACCES; return 1; }
     if (!devproc_debug_authorized_locked(m->caller, target))   { m->result = -T_E_ACCES; return 1; }  // I-39
     // The dump seal refuses EXTRACTION, and reading a target's memory is the largest
@@ -1942,11 +2289,19 @@ static int devproc_mem_walk_cb(struct Proc *target, void *arg) {
         && devproc_read_sealed(m->caller, target, PQS_MEM)) { m->result = -T_E_ACCES; return 1; }
     if (!devproc_target_fully_stopped(target))          { m->result = -1; return 1; }  // stopped-only
 
-    irq_state_t vs = spin_lock_irqsave(&target->as->lock);
+    // Interrupts are already masked (proc_for_each), so the plain try serves.
+    // A busy space is pinned -- the target, a live owner, links it under this
+    // lock -- and nothing is copied: the caller waits, then judges it all again.
+    struct AddrSpace *as = target->as;
+    if (!spin_trylock(&as->lock)) {
+        addrspace_pin(as);
+        m->busy = as;
+        return 1;
+    }
     m->result = m->is_write
-        ? mmu_cross_proc_write(target->as->pgtable_root, m->vaddr, m->kbuf, m->len)
-        : mmu_cross_proc_read(target->as->pgtable_root,  m->vaddr, m->kbuf, m->len);
-    spin_unlock_irqrestore(&target->as->lock, vs);
+        ? mmu_cross_proc_write(as->pgtable_root, m->vaddr, m->kbuf, m->len)
+        : mmu_cross_proc_read(as->pgtable_root,  m->vaddr, m->kbuf, m->len);
+    spin_unlock(&as->lock);
     // Its own stamp rather than the attach's: this path requires authority and a
     // stopped target, NOT the debug-owner slot, so a caller that never attached
     // can reach it while somebody else holds the target stopped.
@@ -1964,7 +2319,7 @@ static long devproc_mem_rw(struct Spoor *c, void *buf, long n, s64 off, bool is_
     if (!t || !t->proc) return -1;
 
     struct devproc_mem_ctx m = {
-        .target_pid = proc_qid_pid(c->qid.path),
+        .target_pid = devproc_qid_pid(&c->qid),
         .caller     = t->proc,
         .vaddr      = (u64)off,
         .kbuf       = buf,
@@ -1972,8 +2327,25 @@ static long devproc_mem_rw(struct Spoor *c, void *buf, long n, s64 off, bool is_
         .is_write   = is_write,
         .result     = -1,
     };
-    proc_for_each(devproc_mem_walk_cb, &m);
-    return m.result;   // -T_E_ACCES refused, -1 not-found / not stopped; else bytes moved (0 = a hole at off)
+    for (u32 tries = 1; ; tries++) {
+        m.busy   = NULL;
+        m.result = -1;   // a walk that never finds the pid answers -1, whatever the last try left
+        proc_for_each(devproc_mem_walk_cb, &m);
+        struct AddrSpace *busy = m.busy;
+        if (!busy) return m.result;   // -T_E_ACCES refused, -1 not-found / not stopped; else bytes moved (0 = a hole at off)
+        // Busy on every try answers EBUSY, never the -1 a debugger reads as
+        // "resumed or gone": the target was found stopped each time (vote 134).
+        // Under no lock, interrupts on: wait the holder out, then walk again
+        // from the resolve -- a resume, a death or a seal may land meanwhile.
+        devproc_mem_test_dropped(busy);
+        if (tries < DEBUG_MEM_TRIES) {
+            spin_lock(&busy->lock);
+            spin_unlock(&busy->lock);
+            devproc_mem_test_waited(busy);
+        }
+        addrspace_unpin(busy);        // past the walk: the last pin frees
+        if (tries == DEBUG_MEM_TRIES) return -T_E_BUSY;
+    }
 }
 
 // =============================================================================
@@ -1987,13 +2359,12 @@ static long devproc_mem_rw(struct Spoor *c, void *buf, long n, s64 off, bool is_
 // the step verb report. proc_debug_fault_stop sets p->debug_focus_thread to the
 // bp/step/wp-firing M (a Go breakpoint fires on whichever M runs the migrated
 // goroutine, NOT main); a manual stop / attach leaves it NULL. The
-// pointer is validated against the CURRENT p->threads under g_proc_table_lock
-// (every caller holds it): NO UAF, and the load-bearing reason is the GPTL PIN
-// (#95-audit F1), NOT a stop gate -- every unlink from p->threads holds this
-// lock and comes before the free: wait_pid_for's thread_free loop, run after
-// proc_unlink_child put the target out of proc_for_each's reach, and the in-Proc
-// reap, which clears a focus naming the thread it frees in the same hold. A
-// pointer that matches an
+// pointer is validated against the CURRENT p->threads under p->threads_lock
+// (every caller holds it, across the whole use of the result): NO UAF, and the
+// load-bearing reason is the lock PIN (#95-audit F1; ARCH 7.3.1), NOT a stop
+// gate -- every unlink from p->threads holds this lock and comes before the
+// free: thread_reap_dead, which clears a focus naming the thread it frees in
+// the same hold, and the joiner and creator frees. A pointer that matches an
 // in-list thread is therefore a LIVE struct; this validation loop IS the safety
 // net (do NOT delete it as "redundant" -- the 8b settled kstack drops the
 // fully-stopped gate, so this loop is the only thing turning a stale/foreign focus
@@ -2002,15 +2373,17 @@ static long devproc_mem_rw(struct Spoor *c, void *buf, long n, s64 off, bool is_
 //
 // The fallback is main, never the list head: p->threads is head-inserted, so the
 // head is the NEWEST thread, and one that has exited stays there, EXITING, until
-// a live peer reaps it (proc_reap_exited_threads) -- in a stopped target, for the
-// whole stop, while devproc_all_threads_parked skips it. Neither arm returns an
+// the resume path of its last switch-out frees it (ARCH 7.3.2), while
+// devproc_all_threads_parked skips it. Neither arm returns an
 // EXITING thread: apply_regs and the step verb have no EXITING gate of their own
 // (a step armed on an exiting thread never fires, and the resume lets the target
 // run free). NULL when every thread is exiting; each caller refuses NULL. The
 // other gates (on_cpu / a valid trapframe) are re-checked by each caller
-// downstream. NON-static so the selection is unit-testable (#95-audit F3;
-// the focus-selection leg of devproc.debug_stop_start_resume).
+// downstream. Visible to the tests so the selection is unit-testable
+// (#95-audit F3; the focus-selection leg of devproc.debug_stop_start_resume).
+VISIBLE_IF_KERNEL_TESTS
 struct Thread *devproc_focus_thread(struct Proc *target) {
+    ASSERT_TL_HELD(target);
     struct Thread *focus = __atomic_load_n(&target->debug_focus_thread, __ATOMIC_ACQUIRE);
     if (focus)
         for (struct Thread *th = target->threads; th; th = th->next_in_proc)
@@ -2019,23 +2392,48 @@ struct Thread *devproc_focus_thread(struct Proc *target) {
     return proc_main_thread_locked(target);
 }
 
+// The thread a per-thread file names (DEBUG-FS-DESIGN 5h): the live thread
+// `tid` of `target`, or NULL once it has exited or left the Proc. Every lookup
+// of a thread by tid walks the list under target->threads_lock (ARCH 7.3.1),
+// and the caller holds it across its whole use of the result -- the pin
+// devproc_focus_thread relies on. An EXITING thread is never returned, for
+// devproc_focus_thread's reason: apply_regs and the step verb have no EXITING
+// gate of their own. Ids are never reused but by an exec's pid move, which
+// happens with the old main already off the list, so one thread answers.
+static struct Thread *devproc_tid_thread_locked(struct Proc *target, int tid) {
+    ASSERT_TL_HELD(target);
+    for (struct Thread *th = target->threads; th; th = th->next_in_proc)
+        if (th->tid == tid)
+            return th->state == THREAD_EXITING ? NULL : th;
+    return NULL;
+}
+
+// The thread a debug file reports: the named one for a per-thread file
+// (tid >= 0), else the focus, else main.
+static struct Thread *devproc_named_thread(struct Proc *target, int tid) {
+    return tid >= 0 ? devproc_tid_thread_locked(target, tid)
+                    : devproc_focus_thread(target);
+}
+
 // Build the target focus thread's regs (the EL0 trapframe at the kstack top) or
 // fpregs (t->ctx's saved FP/SIMD) into `out`. Returns the struct size, or 0 on
 // failure (no live thread / no kstack). The trapframe is at kstack_base +
 // kstack_size - EXCEPTION_CTX_SIZE (the outermost EL0->EL1 KERNEL_ENTRY frame;
 // a debug-parked thread always entered from EL0, so it is valid). It is kernel
 // memory (TTBR1) -- a plain deref, no cross-Proc walk. Caller holds
-// g_proc_table_lock + has gated I-39 + fully-stopped (so on_cpu==false: the
-// frame + ctx are settled, not being written by a live cpu_switch_context).
+// g_proc_table_lock + target->threads_lock (the focus pointer's pin) + has gated
+// I-39 + fully-stopped (so on_cpu==false: the frame + ctx are settled, not being
+// written by a live cpu_switch_context).
 // `raw` admits kregs's kernel half (the CAP_DEBUG/CAP_HOSTOWNER tier; see below).
-static long devproc_build_regs(struct Proc *target, u32 kind, u8 *out, bool raw) {
-    struct Thread *th = devproc_focus_thread(target);   // 8c-2 #95: the M at the stop (else main)
+// `tid` names the thread of a per-thread file; -1 reads the focus, else main.
+static long devproc_build_regs(struct Proc *target, int tid, u32 kind, u8 *out, bool raw) {
+    struct Thread *th = devproc_named_thread(target, tid);   // 8c-2 #95: the M at the stop (else main)
     // 8a-1c holotype F1 (defense-in-depth): never read an EXITING thread's
     // ctx/trapframe -- it is running its exit path (the final sched() writes
-    // t->ctx). devproc_focus_thread never selects one, and a user Proc's thread
-    // is marked EXITING only under the g_proc_table_lock this caller holds, so
-    // the state clause is unreachable and no test can redden it: defense in
-    // depth only. The witnesses are the selector's (devproc.debug_regs leg c).
+    // t->ctx). devproc_named_thread never selects one, and a user Proc's thread
+    // is marked EXITING only under the threads_lock this caller holds, so the
+    // state clause is unreachable and no test can redden it: defense in depth
+    // only. The witnesses are the selector's (devproc.debug_regs leg c).
     if (!th || th->state == THREAD_EXITING) return 0;
 
     // 8a-1b-gamma-3: kregs reads t->ctx (the saved KERNEL-side callee-saved
@@ -2108,10 +2506,11 @@ static long devproc_build_regs(struct Proc *target, u32 kind, u8 *out, bool raw)
 // (SP_EL0), pc (ELR_EL1). pstate (SPSR_EL1) is DELIBERATELY NOT written -- an
 // arbitrary SPSR could eret the target to EL1 (privilege escalation), so the
 // saved SPSR is kept (step-related SPSR.SS is 8a-2). fpregs: all fields (no
-// privilege bits). Caller holds g_proc_table_lock + gated fully-stopped.
-static void devproc_apply_regs(struct Proc *target, u32 kind, const u8 *in) {
+// privilege bits). Caller holds g_proc_table_lock + target->threads_lock + gated
+// fully-stopped.
+static void devproc_apply_regs(struct Proc *target, int tid, u32 kind, const u8 *in) {
     if (kind == PQS_KREGS) return;   // 8a-1b-gamma-3: kregs is RO (no write path routes here; defensive)
-    struct Thread *th = devproc_focus_thread(target);   // 8c-2 #95: write the M at the stop (else main)
+    struct Thread *th = devproc_named_thread(target, tid);   // 8c-2 #95: write the M at the stop (else main)
     if (!th || !th->kstack_base || th->kstack_size < EXCEPTION_CTX_SIZE) return;
 
     if (kind == PQS_REGS) {
@@ -2138,6 +2537,7 @@ static void devproc_apply_regs(struct Proc *target, u32 kind, const u8 *in) {
 
 struct devproc_regs_ctx {
     int          target_pid;
+    int          tid;       // the per-thread file's thread; -1 = the focus, else main
     struct Proc *caller;
     u32          kind;      // PQS_REGS or PQS_FPREGS
     void        *kbuf;      // the kernel staging buffer
@@ -2146,6 +2546,8 @@ struct devproc_regs_ctx {
     bool         is_write;
     long         result;    // >=0 bytes moved (0 = off past EOF), -T_E_ACCES refused, -1 not-found / not stopped
 };
+
+static long devproc_regs_locked(struct Proc *target, struct devproc_regs_ctx *r);
 
 static int devproc_regs_walk_cb(struct Proc *target, void *arg) {
     struct devproc_regs_ctx *r = (struct devproc_regs_ctx *)arg;
@@ -2156,7 +2558,20 @@ static int devproc_regs_walk_cb(struct Proc *target, void *arg) {
     // an EL0 register); writes are control -- NOTRACE's, through the gate above.
     if (!r->is_write
         && devproc_read_sealed(r->caller, target, r->kind)) { r->result = -T_E_ACCES; return 1; }
-    if (!devproc_target_fully_stopped(target))          { r->result = -1; return 1; }  // stopped-only
+    // The focus thread is read and written under target->threads_lock, held
+    // from the gate to the end of the copy (ARCH 7.3.1).
+    irq_state_t ts = proc_threads_lock(target);
+    r->result = devproc_regs_locked(target, r);
+    proc_threads_unlock(target, ts);
+    // Control of a sharer's REGISTERS is control of the shared image: point its
+    // pc at a store and it writes the bytes for you. So a register write taints
+    // exactly as a memory write does (an image stamp: g_proc_table_lock state).
+    if (r->is_write && r->result > 0) proc_mark_debug_tainted_locked(target);
+    return 1;
+}
+
+static long devproc_regs_locked(struct Proc *target, struct devproc_regs_ctx *r) {
+    if (!devproc_target_fully_stopped_locked(target))   return -1;  // stopped-only
 
     // Build the current struct, apply the [off,off+n) slice (write) or copy it
     // out (read). The build-overlay-apply write path makes a PARTIAL write use
@@ -2167,23 +2582,18 @@ static int devproc_regs_walk_cb(struct Proc *target, void *arg) {
     // devproc_debug_authorized and the kstack reader.
     bool raw = (__atomic_load_n(&r->caller->caps, __ATOMIC_ACQUIRE)
                 & (CAP_HOSTOWNER | CAP_DEBUG)) != 0;
-    long size = devproc_build_regs(target, r->kind, scratch, raw);
-    if (size == 0)       { r->result = -1; return 1; }   // no live thread / no kstack
-    if (r->off >= size)  { r->result = 0;  return 1; }   // off past EOF -> 0
+    long size = devproc_build_regs(target, r->tid, r->kind, scratch, raw);
+    if (size == 0)       return -1;   // no live thread / no kstack
+    if (r->off >= size)  return 0;    // off past EOF -> 0
     long avail = size - (long)r->off;
     long cnt = (r->n < avail) ? r->n : avail;
     if (r->is_write) {
         for (long i = 0; i < cnt; i++) scratch[r->off + i] = ((const u8 *)r->kbuf)[i];
-        devproc_apply_regs(target, r->kind, scratch);
-        // Control of a sharer's REGISTERS is control of the shared image: point
-        // its pc at a store and it writes the bytes for you. So a register write
-        // taints exactly as a memory write does.
-        if (cnt > 0) proc_mark_debug_tainted_locked(target);
+        devproc_apply_regs(target, r->tid, r->kind, scratch);
     } else {
         for (long i = 0; i < cnt; i++) ((u8 *)r->kbuf)[i] = scratch[r->off + i];
     }
-    r->result = cnt;
-    return 1;
+    return cnt;
 }
 
 static long devproc_regs_rw(struct Spoor *c, void *buf, long n, s64 off, bool is_write) {
@@ -2194,7 +2604,8 @@ static long devproc_regs_rw(struct Spoor *c, void *buf, long n, s64 off, bool is
     if (!t || !t->proc) return -1;
 
     struct devproc_regs_ctx r = {
-        .target_pid = proc_qid_pid(c->qid.path),
+        .target_pid = devproc_qid_pid(&c->qid),
+        .tid        = devproc_qid_tid(&c->qid),
         .caller     = t->proc,
         .kind       = proc_qid_kind(c->qid.path),
         .kbuf       = buf,
@@ -2218,7 +2629,7 @@ enum ctl_verb {
     CTL_VERB_STOP,     // 8a-1b-beta: park the target's threads; block until stopped/exit
     CTL_VERB_START,    // 8a-1b-beta: resume the target (non-blocking)
     CTL_VERB_WAITSTOP, // 8a-1b-beta: block until the target is stopped/exits
-    CTL_VERB_STEP,     // 8a-2b-2: single-step the focus thread one instruction; block until re-stopped
+    CTL_VERB_STEP,     // 8a-2b-2: single-step the focus thread (5h: or `step <tid>`'s) one instruction; block until re-stopped
     CTL_VERB_HWVERIFY, // 8a-2a: arm ("hwverify <hexva>") / disarm ("hwverify off") the self-scoped HW-breakpoint verify
     CTL_VERB_HWBREAK,  // 8a-2b-1: arm a real per-Proc HW breakpoint ("hwbreak <hexva>"; slot-owner + stopped-only)
     CTL_VERB_HWRMBREAK,// 8a-2b-1: disarm a per-Proc HW breakpoint ("hwrmbreak <hexva>")
@@ -2312,6 +2723,33 @@ static enum hwverify_arg parse_hwverify_arg(const char *s, long n, u64 *va_out) 
 // Delegates to the hwverify scan (verb-skip + separator + optional-0x hex +
 // overflow guard); a numeric token yields the VA, and "off" (not a VA) is
 // correctly rejected. Returns true + *va_out on success.
+// `step`'s optional operand (DEBUG-FS-DESIGN 5h): the tid of the thread to step.
+// *tid_out is -1 when there is none -- the focus, else main, as before. A
+// decimal under the walk's rules (parse_decimal: no leading zero, at most
+// 2^31 - 1) names a thread; anything else after the verb refuses the write.
+static bool parse_ctl_step_tid(const char *s, long n, int *tid_out) {
+    *tid_out = -1;
+    long i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    while (i < n && s[i] != ' '  && s[i] != '\t' && s[i] != '\n' &&
+                    s[i] != '\r' && s[i] != '\0') i++;            // the verb
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i >= n || s[i] == '\n' || s[i] == '\r' || s[i] == '\0') return true;
+    long start = i;
+    u64 v = 0;
+    while (i < n && s[i] >= '0' && s[i] <= '9') {
+        v = v * 10 + (u64)(s[i] - '0');
+        if (v > 0x7fffffffu) return false;
+        i++;
+    }
+    long len = i - start;
+    if (len == 0 || (len > 1 && s[start] == '0')) return false;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i < n && s[i] != '\n' && s[i] != '\r' && s[i] != '\0') return false;
+    *tid_out = (int)v;
+    return true;
+}
+
 static bool parse_ctl_hexva(const char *s, long n, u64 *va_out) {
     u64 v = 0;
     if (parse_hwverify_arg(s, n, &v) != HWVERIFY_ARG_VA) return false;
@@ -2510,7 +2948,9 @@ static int devproc_debug_walk_cb(struct Proc *target, void *arg) {
         // A pending step dies with the slot, as at a whole-Proc stop: left
         // armed, the focus thread's step trap would stop the target for whoever
         // attached next (a spurious step EC after this is benign).
+        irq_state_t ts = proc_threads_lock(target);
         proc_debug_cancel_steps_locked(target);
+        proc_threads_unlock(target, ts);
         // 5f: an explicit detach is the debugger's choice to run the target, so
         // it releases a birth hold too (before the resume's wake). The IMPLICIT
         // release -- the ctl fd closing without detach -- deliberately does not
@@ -2685,6 +3125,7 @@ static int devproc_hwwatch_walk_cb(struct Proc *target, void *arg) {
 // instruction; the caller then blocks until fully-stopped.
 struct devproc_step_ctx {
     int           target_pid;
+    int           tid;      // `step <tid>`'s thread; -1 = the focus, else main
     struct Proc  *caller;   // I-39
     struct Spoor *ctl;      // must == target->debug_owner (slot ownership)
     int           result;   // 0 not found, +1 armed+resumed, -T_E_ACCES refused, -1 not-stopped / no-thread / not the slot owner
@@ -2695,9 +3136,22 @@ static int devproc_step_walk_cb(struct Proc *target, void *arg) {
     if (target == kproc())                            { s->result = -T_E_ACCES; return 1; } // undebuggable
     if (!devproc_debug_authorized_locked(s->caller, target)) { s->result = -T_E_ACCES; return 1; } // I-39
     if (target->debug_owner != s->ctl)                { s->result = -1; return 1; } // slot owner
-    if (!devproc_target_fully_stopped(target))        { s->result = -1; return 1; } // stopped-only
-    struct Thread *th = devproc_focus_thread(target);   // 8c-2 #95: the M at the stop (step targets it), else main
-    if (!th)                                          { s->result = -1; return 1; } // no thread to step
+    // The focus pointer is valid only under target->threads_lock: held from the
+    // gate through the step writes, and dropped before the resume, which takes it.
+    irq_state_t ts = proc_threads_lock(target);
+    if (!devproc_target_fully_stopped_locked(target)) {                              // stopped-only
+        proc_threads_unlock(target, ts);
+        s->result = -1;
+        return 1;
+    }
+    // 8c-2 #95: the M at the stop (step targets it), else main; `step <tid>`
+    // names its thread (DEBUG-FS-DESIGN 5h).
+    struct Thread *th = devproc_named_thread(target, s->tid);
+    if (!th) {                                                                       // no thread to step
+        proc_threads_unlock(target, ts);
+        s->result = -1;
+        return 1;
+    }
 
     // The step-over VA: if the thread's PC (its trapframe's ELR) sits at an armed
     // breakpoint, mark that bp to be skipped during the step (hwdebug_switch_in
@@ -2713,6 +3167,7 @@ static int devproc_step_walk_cb(struct Proc *target, void *arg) {
     }
     th->debug_stepover_va = stepover;
     __atomic_store_n(&th->debug_ss_armed, true, __ATOMIC_RELEASE);
+    proc_threads_unlock(target, ts);
 
     // Resume: clear debug_stop_req + wake the parked threads. The focus thread runs one
     // instruction with SS armed (SPSR.SS set by el0_return_stop_check, MDSCR.SS by
@@ -2721,6 +3176,21 @@ static int devproc_step_walk_cb(struct Proc *target, void *arg) {
     s->result = 1;
     return 1;
 }
+
+#ifdef KERNEL_TESTS
+// Test hooks: step's operand parse, and one arming pass of the step verb, since
+// the write itself blocks until the target re-stops.
+bool devproc_parse_step_tid_for_test(const char *s, long n, int *tid_out) {
+    return parse_ctl_step_tid(s, n, tid_out);
+}
+
+int devproc_step_arm_for_test(int pid, int tid, struct Proc *caller, struct Spoor *ctl) {
+    struct devproc_step_ctx s = { .target_pid = pid, .tid = tid, .caller = caller,
+                                  .ctl = ctl, .result = 0 };
+    proc_for_each(devproc_step_walk_cb, &s);
+    return s.result;
+}
+#endif
 
 // Scan a target (by pid) for full debug-stop. state: -1 gone/not-found, 0
 // not-yet-stopped, 1 fully stopped, 2 slot released (debug_owner != ctl). "Fully
@@ -2754,20 +3224,22 @@ static int devproc_stopscan_cb(struct Proc *target, void *arg) {
     // be a job stop or a birth hold, and neither opens the stopped-only surface
     // (devproc_target_fully_stopped reads debug_stop_req for the same reason),
     // so reporting them as stopped hands the debugger a refusal on its next read.
+    irq_state_t ts = proc_threads_lock(target);
     s->state = (__atomic_load_n(&target->debug_stop_req, __ATOMIC_ACQUIRE) != 0 &&
                 devproc_all_threads_parked(target)) ? 1 : 0;   // + the gamma-shared "fully parked" predicate
+    proc_threads_unlock(target, ts);
     return 1;
 }
 
-// Test hook (the *_for_test convention: absent from the header, extern-declared
-// by the harness, no production caller): one pass of the scan stop and waitstop
-// poll, since waitstop itself would block on a target that never stops.
-int devproc_debug_stop_state_for_test(int pid, struct Spoor *ctl);
+#ifdef KERNEL_TESTS
+// Test hook: one pass of the scan stop and waitstop poll, since waitstop
+// itself would block on a target that never stops.
 int devproc_debug_stop_state_for_test(int pid, struct Spoor *ctl) {
     struct devproc_stopscan_ctx s = { .target_pid = pid, .ctl = ctl, .state = -1 };
     proc_for_each(devproc_stopscan_cb, &s);
     return s.state;
 }
+#endif
 
 // tsleep cond for the stop-wait poll: never wakes on the cond (only the deadline
 // does), so tsleep is a pure timed sleep between re-scans.
@@ -2825,8 +3297,8 @@ static int devproc_debug_wait_stopped(int pid, struct Spoor *ctl) {
 #define DEBUG_KSTACK_BUF         2048
 
 // Walk + symbolize the focus thread's kernel stack into `buf`; return the byte
-// length (0 if no walkable thread). Runs under g_proc_table_lock in the cb; the
-// walk reads only the target's own USABLE kstack (guard excluded) + the .rodata
+// length (0 if no walkable thread). Runs under the target's threads_lock in the
+// cb (the focus thread's pin); the walk reads only the target's own USABLE kstack (guard excluded) + the .rodata
 // symtab -- no sleep, no alloc. Truncates at a whole-line boundary if `cap` fills
 // (best-effort; the shallow checkpoint stack fits easily -- a deep 8a-2 bp stack
 // past 2 KiB is a v1.x offset-aware multi-read).
@@ -2846,11 +3318,12 @@ static int devproc_debug_wait_stopped(int pid, struct Spoor *ctl) {
 // link-relative -> reveals no slide), which IS the "why is it hung" diagnostic.
 // (8b-1d holotype F1: without this, an unprivileged owner reads its own koff off a
 // settled focus thread -- 8b widened the pre-existing 8a owner-attach-and-stop path.)
-static size_t devproc_format_kstack(struct Proc *target, char *buf, size_t cap, bool raw) {
-    struct Thread *th = devproc_focus_thread(target);   // 8c-2 #95: the M at the stop (else main)
+static size_t devproc_format_kstack(struct Proc *target, int tid, char *buf, size_t cap,
+                                    bool raw) {
+    struct Thread *th = devproc_named_thread(target, tid);   // 8c-2 #95: the M at the stop (else main)
     // 8a-1c holotype F1 (defense-in-depth): never walk an EXITING thread's
     // ctx/kstack -- it is executing its exit path on that stack. Unreachable
-    // through devproc_focus_thread, as in devproc_build_regs.
+    // through devproc_named_thread, as in devproc_build_regs.
     if (!th || th->state == THREAD_EXITING || !th->kstack_base) return 0;
     if (th->kstack_size <= THREAD_KSTACK_GUARD_SIZE) return 0;   // no usable region
     // 8b: a running thread has no meaningful saved frame (live regs are in HW).
@@ -2875,7 +3348,11 @@ static size_t devproc_format_kstack(struct Proc *target, char *buf, size_t cap, 
         u64 addr = frames[i];
         u64 link = halls_link_addr(addr, koff);
         u64 soff = 0;
-        const char *name = halls_symbolize(link, &soff);   // .rodata table; NULL if unresolved
+        // .rodata table; NULL if unresolved. Frames 1.. are return addresses,
+        // named at their call; frame 0 is a resume PC (a never-run thread's is
+        // its trampoline's first instruction).
+        const char *name = i == 0 ? halls_symbolize(link, &soff)
+                                  : halls_symbolize_return(link, &soff);
         size_t r;
         r = fmt_str(buf, cap, off, "#");        if (!r) return ls; off += r;
         r = fmt_udec(buf, cap, off, i);         if (!r) return ls; off += r;
@@ -2904,6 +3381,7 @@ static size_t devproc_format_kstack(struct Proc *target, char *buf, size_t cap, 
 
 struct devproc_kstack_ctx {
     int          target_pid;
+    int          tid;       // the per-thread file's thread; -1 = the focus, else main
     struct Proc *caller;
     char        *buf;
     size_t       cap;
@@ -2920,8 +3398,9 @@ static int devproc_kstack_walk_cb(struct Proc *target, void *arg) {
     // 8b: the SETTLED-thread inspect -- NO debug-stop required (unlike mem/regs/
     // kregs/wait, which keep the fully_stopped gate). devproc_format_kstack gates
     // the focus thread on on_cpu==false; the walk is bounded to the thread's own kstack
-    // (memory-safe) + runs under g_proc_table_lock (the Thread lifetime pin). This
-    // is what lets 8b inspect a thread blocked DEEP in a syscall (sleep -> rendez).
+    // (memory-safe) + runs under target->threads_lock (the Thread lifetime pin, ARCH
+    // 7.3.1: a running target's own reap unlinks under it). This is what lets 8b
+    // inspect a thread blocked DEEP in a syscall (sleep -> rendez).
     //
     // I-16 (8b-1d holotype F1): raw slid kernel addresses reveal the KASLR slide, so
     // they go ONLY to the CAP_DEBUG/CAP_HOSTOWNER tier (the /ctl/kernel-base tier);
@@ -2930,7 +3409,16 @@ static int devproc_kstack_walk_cb(struct Proc *target, void *arg) {
     // CAP_HOSTOWNER is console-gated ADMIN_ELEVATE, outside CAP_GRANTABLE_CLEARANCE.)
     bool raw = (__atomic_load_n(&k->caller->caps, __ATOMIC_ACQUIRE)
                 & (CAP_HOSTOWNER | CAP_DEBUG)) != 0;
-    k->total  = devproc_format_kstack(target, k->buf, k->cap, raw);
+    irq_state_t ts = proc_threads_lock(target);
+    if (k->tid >= 0 && !devproc_tid_thread_locked(target, k->tid)) {
+        // A per-thread file whose thread has gone reads as not found, as a reaped
+        // Proc's files do; the focus fallback, with no thread, reads empty.
+        proc_threads_unlock(target, ts);
+        k->result = -1;
+        return 1;
+    }
+    k->total  = devproc_format_kstack(target, k->tid, k->buf, k->cap, raw);
+    proc_threads_unlock(target, ts);
     k->result = 1;
     return 1;
 }
@@ -2944,7 +3432,8 @@ static long devproc_kstack_read(struct Spoor *c, void *buf, long n, s64 off) {
 
     char content[DEBUG_KSTACK_BUF];
     struct devproc_kstack_ctx k = {
-        .target_pid = proc_qid_pid(c->qid.path),
+        .target_pid = devproc_qid_pid(&c->qid),
+        .tid        = devproc_qid_tid(&c->qid),
         .caller     = t->proc,
         .buf        = content,
         .cap        = sizeof(content),
@@ -3019,7 +3508,7 @@ static int devproc_environ_walk_cb(struct Proc *target, void *arg) {
     }
     // Renders under target->env's lock, nested inside the g_proc_table_lock
     // proc_for_each already holds. That edge is NEW but acyclic on the same
-    // ground as ns_lock and vma_lock: env->lock is a LEAF -- nothing held under
+    // ground as ns_lock and as->lock: env->lock is a LEAF -- nothing held under
     // it takes g_proc_table_lock (env.c touches no other kernel lock but the
     // slab's). g_proc_table_lock is what keeps `target` -- and so its Env --
     // alive for the render, since env_free runs from proc_free.
@@ -3043,7 +3532,7 @@ static long devproc_environ_read(struct Spoor *c, void *buf, long n, s64 off) {
     if (n > DEVPROC_ENVIRON_READ_MAX) n = DEVPROC_ENVIRON_READ_MAX;
 
     struct devproc_environ_ctx k = {
-        .target_pid = proc_qid_pid(c->qid.path),
+        .target_pid = devproc_qid_pid(&c->qid),
         .caller     = t->proc,
         .buf        = buf,
         .n          = n,
@@ -3097,16 +3586,16 @@ static int devproc_waitscan_cb(struct Proc *target, void *arg) {
     return 1;
 }
 
-// Test hook (the *_for_test convention: absent from the header, extern-declared
-// by the harness, no production caller): one pass of the scan /proc/<pid>/wait
-// (ctl NULL) and step (the slot owner's ctl) poll.
-int devproc_wait_state_for_test(int pid, struct Proc *caller, struct Spoor *ctl);
+#ifdef KERNEL_TESTS
+// Test hook: one pass of the scan /proc/<pid>/wait (ctl NULL) and step (the
+// slot owner's ctl) poll.
 int devproc_wait_state_for_test(int pid, struct Proc *caller, struct Spoor *ctl) {
     struct devproc_waitscan_ctx w = { .target_pid = pid, .caller = caller, .ctl = ctl,
                                       .state = -1 };
     proc_for_each(devproc_waitscan_cb, &w);
     return w.state;
 }
+#endif
 
 // The wait's verdict on one scan state: +1 stopped, 0 exited/gone,
 // DEVPROC_WAIT_RELEASED for a step's wait whose slot was released, -T_E_ACCES refused,
@@ -3120,12 +3609,12 @@ static int devproc_wait_verdict(int state) {
     return DEVPROC_WAIT_POLL;                        // 0: ALIVE, not yet stopped
 }
 
-// Test hook (the *_for_test convention: absent from the header, extern-declared
-// by the harness, no production caller): the verdict for one scan state.
-int devproc_wait_verdict_for_test(int state);
+#ifdef KERNEL_TESTS
+// Test hook: the verdict for one scan state.
 int devproc_wait_verdict_for_test(int state) {
     return devproc_wait_verdict(state);
 }
+#endif
 
 // Block until a wait event. Returns +1 stopped, 0 exited/gone,
 // DEVPROC_WAIT_RELEASED (a step's wait, ctl set) slot released, -T_E_ACCES
@@ -3157,11 +3646,12 @@ static long devproc_step_result(int ev, long n) {
     return devproc_walk_fail(ev);
 }
 
-// Test hook (the *_for_test convention): the step write's return for a verdict.
-long devproc_step_result_for_test(int ev, long n);
+#ifdef KERNEL_TESTS
+// Test hook: the step write's return for a verdict.
 long devproc_step_result_for_test(int ev, long n) {
     return devproc_step_result(ev, n);
 }
+#endif
 
 static long devproc_wait_read(struct Spoor *c, void *buf, long n, s64 off) {
     if (!c || !buf || n < 0) return -1;
@@ -3170,7 +3660,7 @@ static long devproc_wait_read(struct Spoor *c, void *buf, long n, s64 off) {
     struct Thread *t = current_thread();
     if (!t || !t->proc) return -1;
 
-    int ev = devproc_wait_block(proc_qid_pid(c->qid.path), t->proc, NULL);
+    int ev = devproc_wait_block(devproc_qid_pid(&c->qid), t->proc, NULL);
     if (ev < 0) return devproc_walk_fail(ev);   // refused, or caller death-interrupted
     const char *msg = (ev == 1) ? "stopped\n" : "exited\n";
 
@@ -3195,6 +3685,8 @@ static long devproc_write(struct Spoor *c, const void *buf, long n, s64 off) {
     if (n < 0) return -1;
 
     u32 kind = proc_qid_kind(c->qid.path);
+    // A per-thread object writes only its register files.
+    if (proc_qid_is_tid(c->qid.path) && kind != PQS_REGS && kind != PQS_FPREGS) return -1;
     // mem: a VA-addressed cross-Proc write (I-39 + stopped-only + W^X). `off` is
     // the target VA -- NOT ignored, unlike the ctl control message below.
     if (kind == PQS_MEM) return devproc_mem_rw(c, (void *)buf, n, off, true);
@@ -3234,7 +3726,7 @@ static long devproc_write(struct Spoor *c, const void *buf, long n, s64 off) {
         // per-thread install via a stopped debuggee). "off" disarms; a hex VA
         // (user-half, 4-byte aligned) arms bp0. The delivery result is read back
         // from this same ctl file (devproc_read_cb PQS_CTL).
-        int target = proc_qid_pid(c->qid.path);
+        int target = devproc_qid_pid(&c->qid);
         if (target != t->proc->pid) return -1;    // self-test only
         u64 va = 0;
         switch (parse_hwverify_arg((const char *)buf, n, &va)) {
@@ -3251,7 +3743,7 @@ static long devproc_write(struct Spoor *c, const void *buf, long n, s64 off) {
 
     if (v == CTL_VERB_ATTACH || v == CTL_VERB_DETACH) {
         struct devproc_debug_ctx d = {
-            .target_pid = proc_qid_pid(c->qid.path),
+            .target_pid = devproc_qid_pid(&c->qid),
             .caller     = t->proc,
             .ctl        = c,
             .verb       = v,
@@ -3263,7 +3755,7 @@ static long devproc_write(struct Spoor *c, const void *buf, long n, s64 off) {
 
     if (v == CTL_VERB_STOP || v == CTL_VERB_START || v == CTL_VERB_WAITSTOP ||
         v == CTL_VERB_EXITKILL) {
-        int pid = proc_qid_pid(c->qid.path);
+        int pid = devproc_qid_pid(&c->qid);
         enum debug_runctl op = (v == CTL_VERB_STOP)     ? DBG_RC_STOP     :
                                (v == CTL_VERB_START)    ? DBG_RC_START    :
                                (v == CTL_VERB_EXITKILL) ? DBG_RC_EXITKILL : DBG_RC_WAITSTOP;
@@ -3279,12 +3771,16 @@ static long devproc_write(struct Spoor *c, const void *buf, long n, s64 off) {
     }
 
     if (v == CTL_VERB_STEP) {
-        // 8a-2b-2: single-step the focus thread one instruction. Arm + resume under
+        // 8a-2b-2: single-step the focus thread, or the one `step <tid>` names
+        // (DEBUG-FS-DESIGN 5h), one instruction. Arm + resume under
         // the lock, then block (outside the lock) until the target re-stops (the
         // step completed) / exits / the slot is released; -1 only if the CALLER was
         // death-interrupted, -T_E_SRCH if the target died or the slot went first.
-        int pid = proc_qid_pid(c->qid.path);
-        struct devproc_step_ctx s = { .target_pid = pid, .caller = t->proc, .ctl = c, .result = 0 };
+        int pid = devproc_qid_pid(&c->qid);
+        int tid;
+        if (!parse_ctl_step_tid((const char *)buf, n, &tid)) return -1;
+        struct devproc_step_ctx s = { .target_pid = pid, .tid = tid, .caller = t->proc,
+                                      .ctl = c, .result = 0 };
         proc_for_each(devproc_step_walk_cb, &s);
         if (s.result != 1) return devproc_walk_fail(s.result);
         // Block until the step COMPLETES + the target RE-stops. Must poll
@@ -3315,7 +3811,7 @@ static long devproc_write(struct Spoor *c, const void *buf, long n, s64 off) {
         bool add = (v == CTL_VERB_HWBREAK);
         struct debug_hw *spare = add ? (struct debug_hw *)kzalloc(sizeof(struct debug_hw), 0) : NULL;
         struct devproc_hwbp_ctx h = {
-            .target_pid = proc_qid_pid(c->qid.path),
+            .target_pid = devproc_qid_pid(&c->qid),
             .caller     = t->proc,
             .ctl        = c,
             .add        = add,
@@ -3344,7 +3840,7 @@ static long devproc_write(struct Spoor *c, const void *buf, long n, s64 off) {
         if (va == 0 || va >= UACCESS_USER_VA_TOP) return -1;   // user-half only
         struct debug_hw *spare = add ? (struct debug_hw *)kzalloc(sizeof(struct debug_hw), 0) : NULL;
         struct devproc_hwwatch_ctx h = {
-            .target_pid = proc_qid_pid(c->qid.path),
+            .target_pid = devproc_qid_pid(&c->qid),
             .caller     = t->proc,
             .ctl        = c,
             .add        = add,
@@ -3365,7 +3861,7 @@ static long devproc_write(struct Spoor *c, const void *buf, long n, s64 off) {
         // (unlike the debug STOP/WAITSTOP): the flag is set + the reschedule IPI
         // issued, and the target parks at its own stop checkpoint asynchronously.
         struct devproc_job_ctx j = {
-            .target_pid = proc_qid_pid(c->qid.path),
+            .target_pid = devproc_qid_pid(&c->qid),
             .caller     = t->proc,
             .resume     = (v == CTL_VERB_RESUME),
             .result     = 0,
@@ -3375,7 +3871,7 @@ static long devproc_write(struct Spoor *c, const void *buf, long n, s64 off) {
     }
 
     struct devproc_kill_ctx k = {
-        .target_pid = proc_qid_pid(c->qid.path),
+        .target_pid = devproc_qid_pid(&c->qid),
         .caller     = t->proc,
         .result     = 0,
     };
@@ -3395,6 +3891,186 @@ static void devproc_remove(struct Spoor *c) {
 static int devproc_wstat(struct Spoor *c, u8 *dp, int n) {
     (void)c; (void)dp; (void)n;
     return -1;
+}
+
+// =============================================================================
+// readdir (DEBUG-FS-DESIGN 5h; seam-932's devproc half).
+// =============================================================================
+//
+// The root lists the pids, a pid directory its files and thread/, a thread
+// directory the live tids, a tid directory its four files. A cookie is the
+// entry's resume point, strictly increasing and never 0 (the readdir contract):
+// the id plus one for a pid or a tid, the position plus one in a fixed
+// directory. An id listing keeps no snapshot between calls: each pass takes the
+// next run of ids at or above the cookie, ascending, under the lock, so an id
+// created during a listing appears when it lies past the cookie and one that
+// ends is not listed again. Ids are never reused but by an exec's pid move,
+// which keeps the pid in use (ARCH 7.3.4), so no cookie names two objects.
+
+#define DEVPROC_READDIR_BATCH 16
+
+// The smallest ids >= lo seen so far, ascending, at most DEVPROC_READDIR_BATCH.
+struct devproc_idbatch {
+    u32 lo;
+    u32 n;
+    int id[DEVPROC_READDIR_BATCH];
+};
+
+static void devproc_idbatch_offer(struct devproc_idbatch *b, int v) {
+    if (v < 0 || (u32)v < b->lo) return;
+    if (b->n == DEVPROC_READDIR_BATCH && v >= b->id[b->n - 1]) return;
+    u32 i = (b->n < DEVPROC_READDIR_BATCH) ? b->n++ : b->n - 1;   // full: the largest goes
+    while (i > 0 && b->id[i - 1] > v) {
+        b->id[i] = b->id[i - 1];
+        i--;
+    }
+    b->id[i] = v;
+}
+
+struct devproc_pidlist_ctx {
+    struct Proc           *caller;
+    struct devproc_idbatch b;
+};
+
+// A caller running as none sees only its own pid (the /ctl/procs rule).
+static int devproc_pidlist_cb(struct Proc *p, void *arg) {
+    struct devproc_pidlist_ctx *l = (struct devproc_pidlist_ctx *)arg;
+    if (!devproc_none_walled(l->caller, p)) devproc_idbatch_offer(&l->b, p->pid);
+    return 0;
+}
+
+struct devproc_tidlist_ctx {
+    int                    pid;
+    struct Proc           *caller;
+    long                   result;   // 0 not found, 1 listed, -T_E_ACCES refused
+    struct devproc_idbatch b;
+};
+
+static int devproc_tidlist_cb(struct Proc *target, void *arg) {
+    struct devproc_tidlist_ctx *l = (struct devproc_tidlist_ctx *)arg;
+    if (target->pid != l->pid) return 0;
+    if (!devproc_threads_visible_locked(l->caller, target)) {
+        l->result = -T_E_ACCES;
+        return 1;
+    }
+    // A user Proc's thread turns EXITING only under this lock, so the state read
+    // here is stable for the pass (devproc_focus_thread's argument).
+    irq_state_t ts = proc_threads_lock(target);
+    for (struct Thread *th = target->threads; th; th = th->next_in_proc)
+        if (th->state != THREAD_EXITING) devproc_idbatch_offer(&l->b, th->tid);
+    proc_threads_unlock(target, ts);
+    l->result = 1;
+    return 1;
+}
+
+// One 9P2000.L dirent, the wire format the SYS_READDIR handler parses: qid(13:
+// type, vers, path) + offset(8 LE) + type(1) + name_len(2 LE) + name. devenv and
+// devpci write vers 0; a per-thread qid carries the pid there. Returns the entry
+// size, or 0 if it does not fit (whole entries only).
+static long devproc_emit_dirent(u8 *out, long cap, long pos, u64 qpath, u32 qvers,
+                                u8 qtype, u64 cookie, const char *name, u32 nlen) {
+    long entry = 24 + (long)nlen;
+    if (pos + entry > cap) return 0;
+    out[pos + 0] = qtype;
+    for (int b = 0; b < 4; b++) out[pos + 1 + b]  = (u8)(qvers >> (8 * b));
+    for (int b = 0; b < 8; b++) out[pos + 5 + b]  = (u8)(qpath >> (8 * b));
+    for (int b = 0; b < 8; b++) out[pos + 13 + b] = (u8)(cookie >> (8 * b));
+    out[pos + 21] = qtype;
+    out[pos + 22] = (u8)(nlen & 0xffu);
+    out[pos + 23] = (u8)((nlen >> 8) & 0xffu);
+    for (u32 i = 0; i < nlen; i++) out[pos + 24 + (long)i] = (u8)name[i];
+    return entry;
+}
+
+static u32 devproc_cstr_len(const char *s) {
+    u32 n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+// A pid or tid directory: its fixed entries, by position.
+static long devproc_readdir_fixed(struct Spoor *c, u8 *out, long n, s64 off) {
+    bool tid_dir = proc_qid_is_tid(c->qid.path);
+    int  pid     = devproc_qid_pid(&c->qid);
+    int  tid     = devproc_qid_tid(&c->qid);
+    struct devproc_stat_ctx s = { .pid = pid, .tid = tid, .found = false };
+    proc_for_each(devproc_stat_cb, &s);
+    if (!s.found) return -1;                       // the Proc, or the thread, has gone
+
+    const struct proc_pid_file *files = tid_dir ? g_proc_tid_files : g_proc_pid_files;
+    u64 nfiles = tid_dir ? PROC_TID_FILE_COUNT : PROC_PID_FILE_COUNT;
+    u64 total  = nfiles + (tid_dir ? 0 : 1);       // a pid directory also lists thread/
+    long pos = 0;
+    for (u64 i = (u64)off; i < total; i++) {
+        const char *name;
+        u64 qpath;
+        u8  qtype;
+        if (i < nfiles) {
+            name  = files[i].name;
+            qpath = tid_dir ? tid_qid_make(tid, files[i].kind)
+                            : proc_qid_make(pid, files[i].kind);
+            qtype = QTFILE;
+        } else {
+            name  = PROC_THREAD_DIR_NAME;
+            qpath = proc_qid_make(pid, PQS_THREAD_DIR);
+            qtype = QTDIR;
+        }
+        long e = devproc_emit_dirent(out, n, pos, qpath, tid_dir ? (u32)pid : 0u, qtype,
+                                     i + 1, name, devproc_cstr_len(name));
+        if (e == 0) return pos == 0 ? -1 : pos;    // resume from the last cookie
+        pos += e;
+    }
+    return pos;
+}
+
+// The root or a thread directory: ids at or above `off`, ascending.
+static long devproc_readdir_ids(struct Spoor *c, u8 *out, long n, s64 off) {
+    if ((u64)off > PROC_ID_LAST) return 0;         // past the last id
+    bool root = c->qid.path == PROC_QID_ROOT_PATH;
+    int  pid  = root ? 0 : devproc_qid_pid(&c->qid);
+    struct Thread *self = current_thread();
+    struct Proc *caller = self ? self->proc : NULL;
+    u32 lo = (u32)off;
+    long pos = 0;
+    for (;;) {
+        struct devproc_idbatch b;
+        if (root) {
+            struct devproc_pidlist_ctx l = { .caller = caller, .b = { .lo = lo, .n = 0 } };
+            proc_for_each(devproc_pidlist_cb, &l);
+            b = l.b;
+        } else {
+            struct devproc_tidlist_ctx l = { .pid = pid, .caller = caller, .result = 0,
+                                             .b = { .lo = lo, .n = 0 } };
+            proc_for_each(devproc_tidlist_cb, &l);
+            if (l.result != 1) return pos > 0 ? pos : (l.result < 0 ? l.result : -1);
+            b = l.b;
+        }
+        for (u32 i = 0; i < b.n; i++) {
+            char name[12];
+            size_t nlen = fmt_udec(name, sizeof(name), 0, (u64)b.id[i]);
+            u64 qpath = root ? proc_qid_make(b.id[i], PQS_PID_DIR)
+                             : tid_qid_make(b.id[i], PQS_TID_DIR);
+            long e = devproc_emit_dirent(out, n, pos, qpath, root ? 0u : (u32)pid, QTDIR,
+                                         (u64)b.id[i] + 1, name, (u32)nlen);
+            if (e == 0) return pos == 0 ? -1 : pos;    // resume from the last cookie
+            pos += e;
+        }
+        if (b.n < DEVPROC_READDIR_BATCH) return pos;   // nothing above the last id
+        lo = (u32)b.id[b.n - 1] + 1;
+    }
+}
+
+static long devproc_readdir(struct Spoor *c, void *buf, long n, s64 off) {
+    if (!c || !buf) return -1;
+    if (n <= 0)     return 0;
+    if (off < 0)    return -1;
+    u64 path = c->qid.path;
+    u32 kind = proc_qid_kind(path);
+    if (path == PROC_QID_ROOT_PATH || kind == PQS_THREAD_DIR)
+        return devproc_readdir_ids(c, (u8 *)buf, n, off);
+    if (kind == PQS_PID_DIR || kind == PQS_TID_DIR)
+        return devproc_readdir_fixed(c, (u8 *)buf, n, off);
+    return -1;                                     // a file does not enumerate
 }
 
 static struct Spoor *devproc_power(struct Spoor *c, int on) {
@@ -3433,6 +4109,7 @@ struct Dev devproc = {
     .bread    = devproc_bread,
     .write    = devproc_write,
     .bwrite   = devproc_bwrite,
+    .readdir  = devproc_readdir,
 
     .remove   = devproc_remove,
     .wstat    = devproc_wstat,

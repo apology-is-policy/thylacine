@@ -72,14 +72,39 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end);
 // c->lock. False -- and nothing done -- for anything but a pipe's write end.
 bool pipe_hangup_write(struct Spoor *write_end);
 
+// Whether a whole frame of `need` bytes fits the ring a pipe's write end feeds
+// (a CNBFRAME write commits whole frames only), or the next write fails at once
+// (an end hung up or closed, or not a pipe's write end). False for a frame no
+// ring could hold. With `pw` non-NULL the hook goes on the ring's room list
+// under the ring lock, which every read that drains bytes walks, and every
+// close and hang-up; no write does. Spinlock only, so it is legal under the 9P
+// client's c->lock.
+bool pipe_frame_fits(struct Spoor *write_end, long need, struct poll_waiter *pw);
+
 // Read a pipe's read end without sleeping, whatever its O_NONBLOCK: what it
 // holds, 0 at EOF, -T_E_AGAIN when it is empty. For the kernel's own reads of
 // an end it shares with EL0 (the 9P transport), where the shared flag is not
 // the kernel's to set. -T_E_BADF for anything but a pipe's read end.
 long pipe_read_now(struct Spoor *read_end, void *buf, long n);
 
+#ifdef KERNEL_TESTS
 // Diagnostic counters (ring-level; one ring per pipe pair).
 u64 pipe_total_allocated(void);
 u64 pipe_total_freed(void);
+#endif // KERNEL_TESTS
+
+#ifdef KERNEL_TESTS
+// Tests only: the hooks on the ring's wait-list, `end` either end of the pipe.
+u32 pipe_poll_hooks_for_test(struct Spoor *end);
+// Tests only: the hooks on the ring's room list (pipe_frame_fits).
+u32 pipe_room_hooks_for_test(struct Spoor *end);
+// Tests only: the ring's references (one per open end, one per owed walk).
+int pipe_ring_refs_for_test(struct Spoor *end);
+// Tests only: the bytes the ring holds, under its lock.
+u32 pipe_bytes_for_test(struct Spoor *end);
+// Tests only: refuse the next `n` pipe_create calls as a failed allocation
+// would; returns the count it replaces.
+u32 pipe_fail_creates_for_test(u32 n);
+#endif
 
 #endif  // THYLACINE_PIPE_H

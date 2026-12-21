@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: [docs/9P-EXTENSIONS.md]
 created: 2026-07-31
-updated: 2026-10-29
+updated: 2026-11-19
 ---
 ## Tlock and Tgetlock (B-3h, 2026-10-29)
 
@@ -46,15 +46,24 @@ Three layers of API, all in `9p_wire.h`:
 
 - **Primitives**: `p9_pack_u8/u16/u32/u64/qid/str` and the matching
   `p9_unpack_*`; `p9_peek_header` (size/type/tag without consuming the body);
-  `p9_unpack_dirent` (one record out of an Rreaddir stream).
+  `p9_unpack_dirent` (one record out of an Rreaddir stream). `p9_pack_u8`,
+  `p9_pack_qid` and `p9_unpack_dirent` are compiled only with the tests.
+- **`p9_dirent_run_check`** (2026-11-14, vote M15): walks an Rreaddir run and returns the length of its complete
+  records (a truncated last one is left for the next read), setting the last one's cookie. A record whose name is
+  empty or holds '/' or NUL refuses the whole run, `-T_E_IO`, as Linux's `verify_dirent_name` does: a walker that
+  joins each name to the path it lists (rm -r, cp -r, mv's removal) would otherwise be steered out of the tree
+  (I-28, I-14). SYS_READDIR's run ([[sub-kernel-syscall-dispatch]]) and Loom's READDIR ([[sub-kernel-loom]]) both
+  ask it.
 - **Builders** (`p9_build_t*`): version, attach, walk, clunk, flush, lopen,
   lcreate, read, write, getattr, setattr, readdir, statfs, fsync, the
   mutation family (symlink/mknod/rename/readlink/link/mkdir/renameat/
   unlinkat), and the extensions — `p9_build_twalkgetattr` (POUNCE),
   `p9_build_tweft`/`p9_build_rweft`, `p9_build_tweftio`/`p9_build_rweftio`
-  (Weft; both directions exist because netd builds the R-side).
+  (Weft; the kernel issues only the T-side -- the R-builders are compiled
+  only with the tests, which play the server).
 - **Parsers** (`p9_parse_r*`): one per R-message, plus `p9_parse_tweft`/
-  `p9_parse_tweftio` for the server side of the kernel-issued extension ops.
+  `p9_parse_tweftio`, the tests' server side of the kernel-issued extension
+  ops (tests build only).
 
 Error convention: non-negative = bytes written/consumed (0 = parser success);
 negative = refused (NULL out-param, buffer too small, malformed frame, wrong
@@ -114,7 +123,9 @@ side), the shared `P9_TWALKGETATTR` **140**/141, `P9_TWEFT` **142**/143,
 `P9_TWEFTIO` **144**/145. The Weft pair was born 134/135/136/137 and
 renumbered at #371 after latently colliding with Stratum's Tfadvise/Tpin —
 the standing rule is: allocate from the shared registry document, never from
-one project's enum alone. `P9_QTPOLL` (0x01) is the readiness-file qid bit
+one project's enum alone. `P9_QTAPPEND` (0x40) is 9P's append-only bit, which
+dev9p carries to the kernel's `QTAPPEND` (round 31 F5). `P9_QTPOLL` (0x01) is
+the readiness-file qid bit
 [[sub-kernel-ninep-dev9p-poll]] keys on, and `P9_POLL_MASK` /
 `P9_POLL_SNAPSHOT` encode a readiness Tread's offset: the poll events in the
 low 16 bits, bit 16 asking for a snapshot the server answers at once, any

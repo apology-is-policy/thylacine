@@ -15,7 +15,7 @@ design:
   - "docs/ARCHITECTURE.md section 5"
   - "docs/reference/08-exception.md"
 created: 2026-08-02
-updated: 2026-08-16
+updated: 2026-11-20
 ---
 ## Purpose
 
@@ -128,6 +128,8 @@ spillover — I-12 (W^X) begins as a *layout* property here, before any PTE
 exists; its enforcement home is the MMU, unswept. The boot stack lives in BSS with a guard page immediately below it, so an
 overflow takes a translation fault instead of quietly eating BSS.
 
+The image, with the firmware's reservation in front of it, must fit the 8 MiB region the MMU maps at page grain (ARCH 6.2), and one assertion fails a link that overflows it. A second fails 256 KiB earlier. The UBSan test image is the largest, every test static grows it, and the gates that build it run rarely, so without the floor the first warning was every sanitizer build failing at once. The floor is a build-policy margin, not the limit ARCH 6.2 names: that stays the window assertion. The remedy the floor's message names is moving large test buffers to the heap through the harness's `test_scratch` ([[sub-substrate-kernel-suite]]), as ARCH 6.2 already asks, not lowering the floor.
+
 Read-only metadata tables — the uaccess fixup table, the alternatives table and
 its replacements — are placed inside `.rodata` with bracketing symbols. All three
 use PC-relative offsets rather than absolute addresses, which is what keeps them
@@ -158,10 +160,22 @@ must be genuinely leaf, and the constraint is documented at the call rather than
 assumed — with the compiler's output checked, since leaf-ness is a property of
 what was generated and not of what was written.
 
-**The vector base is installed here, before any C runs.** It had previously been
-left at its UNKNOWN reset value until later in bring-up, which meant a fault
-taken by a secondary in that window vectored somewhere arbitrary — the failure
-mode being silence, since a wrong vector base does not report anything.
+**The vector base is installed here, before any C runs, on every CPU.** It used
+to stay at its UNKNOWN reset value until later in bring-up: on a secondary until
+`per_cpu_main` (fixed by #214), and on the boot CPU until 2026-10-27, when
+`exception_init` set it only after the allocators were up. A fault in that window
+vectored somewhere arbitrary, and the failure mode was silence, since a wrong
+vector base reports nothing. The boot CPU now installs it twice. At the load PA,
+right after the BSS clear and before the first C call, so a fault in pre-MMU C
+reaches `fault.c` and prints through the extinction path's MMU-off arm; the PA
+stays fetchable after `mmu_enable` through the TTBR0 identity. Then at the high
+VA, before the long branch to `boot_main`, because `boot_main` later retires that
+identity. A secondary installs only the high VA, after its MMU is on: it must
+take no exception with the MMU off, since the MMU-off extinction path skips the
+console claim on the premise that one CPU runs then. C installs nothing:
+`exception_vectors_verify`, called by `boot_main` and `per_cpu_main`, extincts
+unless VBAR_EL1 already holds the high-VA table, so a lost install fails every
+boot instead of reopening the silent window.
 
 ## Invariants enforced
 
@@ -270,4 +284,5 @@ build-time assertions — link address, boot stack size, guard page size, and tw
 about the kernel image fitting inside the fixed page-grain mapping without
 straddling a table boundary. Those two are the only mechanical protection against
 a layout change that would silently place kernel bytes outside the region the MMU
-maps at page granularity.
+maps at page granularity. Re-read 2026-11-20: a sixth assertion, the floor 256 KiB under the 8 MiB window
+([[chg-2026-11-20-ubsan-headroom]]).

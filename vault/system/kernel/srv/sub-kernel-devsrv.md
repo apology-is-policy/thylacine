@@ -3,17 +3,78 @@ id: sub-kernel-devsrv
 type: sub
 title: "devsrv — the /srv service registry, Dev, and accept/peer syscalls"
 parent: moc-kernel-srv
-code: [kernel/devsrv.c, kernel/include/thylacine/devsrv.h, kernel/test/test_devsrv.c]
+code: [kernel/devsrv.c, kernel/include/thylacine/devsrv.h, kernel/test/test_devsrv.c, tools/test-srv-registry-abi.py, tools/test-srv-registry-factory.py, kernel/test/test_devsrv_conn.c, tools/test-service-admission.py, tools/host-tests/service-admission.c]
 audit: hard
 guarded-by: [inv-i1]
 validated-by: [spec-corvus, gate-smp]
-locks: [lock-srv-registry-lock]
+locks: [lock-srv-registry-lock, lock-srv-posting]
 hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/CORVUS-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-10-06
+updated: 2026-12-07
 ---
+## D7 implementation (October 1)
+
+Login now creates and MREPL-mounts a mortal private registry before AUTH.
+`SYS_SRV_REGISTRY_NEW` (134) requires the explicit one-hop factory role
+(public spawn bit 10, internal Proc bit 29), a boot O_PATH root, and a
+validated immutable manifest of at most 16 forty-byte routes. It returns
+an owned root descriptor; it does not mount on behalf of userspace.
+The source reference is private, with no boot fallback in the namespace.
+
+Eleven resident names are routed; local posts cannot shadow them, even while
+a resident is offline. Opens resolve current trusted boot postings, preserve
+D8, recheck posting generation on enqueue, and charge the requesting view's
+domain. Capability-posted boot names cannot satisfy a resident route.
+Route qids occupy the high half; local monotonically allocated qids the low.
+
+Each poster owns a deduplicated list of covering registry references.
+`Proc.srv_post_lock` serializes reserve/handle-install/commit with the death
+latch. Death marks posting closed, detaches the list, then drains matching
+posts and drops references outside that lock; `proc_free` covers rollback.
+The registry lock never surrounds allocation or teardown. Handle, poll,
+namespace and service-leaf references retain their earlier lifetime rules.
+See [[sub-kernel-srvconn]] for the ratified 96/192/256 credit admission
+(default1/bulk4) and retained-domain lifetime. Private names, resident routes
+and the 16-entry accept backlog are unchanged.
+
+The older capacity diagnosis below is historical. The implementation and its
+multi-session dependencies are under final verification in
+`work/oct1-srv-sessions/`; no Main landing or sanitizer/SMP result is implied.
+
+## Ratified D7 completion
+
+[[dec-2026-10-01-session-registries]] approves the private registry factory,
+fixed resident routes, posting-membership lifecycle and charged resource domains.
+See `docs/SRV-SESSION-REGISTRY-DESIGN.md`; this is a contract, not an activation
+claim. [[seam-srv-registry-lifecycle]] remains open until runtime verification.
+
+## October 1 capacity recheck
+
+The stable Main/Aux reconciliation still defines `SRV_MAX_SERVICES` as 16.
+Trusted-service tombstones retain names and slots; the restricted recycling of
+capability-posted tombstones does not reclaim boot/home services. The September
+15/16 one-user observation remains historical, not a fresh occupancy measurement.
+Both registry drain and poster exit still have capacity-scaled stack arrays.
+The open repair must address headroom and stale-handle lifetime together, with
+three-user/service-post coverage; increasing the constant alone is insufficient.
+See `docs/ASTRA-2026-09-24-STATUS.md` for the reconciled operator queue.
+
+
+## Listener lifetime prerequisite (October 1)
+
+`devsrv.registry_lifecycle` now removes all namespace/create references while
+keeping a listener, retains a handle snapshot and registers a poll waiter,
+closes the original handle, then sweeps the hook before the final put. The
+registry is destroyed exactly at that final put. `devsrv.post_rollback` also
+checks that a full handle table leaks no provisional ref on a mortal registry.
+The default 1830-test boot passes; three deliberate source mutants fail at the
+intended assertions. All 50 default/UBSan SMP boots pass with zero failures
+or timing exceptions. Four relevant existing model mutants still produce
+their expected counterexamples. Single-agent self-review only. Evidence:
+`work/oct1-srv-lifetime/`. This does not close the capacity/session-policy seam.
+
 ## Nonblocking endpoints
 
 `CNONBLOCK` selects `srvconn_io_nonblock` on raw client/server transport
@@ -125,7 +186,11 @@ service-ref Spoor; the return is the connection ENDPOINT as a KOBJ_SPOOR
 Spoor: a **dev9p root** for a 9P-mode service (the two-step
 `srvconn_attach_dev9p_root` Tversion+Tattach — the 9P-unification shared
 with `SYS_ATTACH_9P_SRV`) or a **CSRVCLIENT byte-conn Spoor** for a
-byte-mode one. Opening the registry ROOT is a plain directory open
+byte-mode one. A failed 9P-mode attach tears the conn down, so the poster's
+accept sees a dead conn -- except a refused take (`err` 0, vote M68), whose
+conn carries another mount; unreachable for the conn the open just minted,
+which it takes first, but the helper's contract binds the caller
+([[sub-kernel-ninep-attach]]). Opening the registry ROOT is a plain directory open
 (#957 — `cd /srv` / `ls /srv` work; `devsrv_stat_native` reports QTDIR
 0555 SYSTEM / a service leaf as QTFILE 0444; devsrv is NOT
 `perm_enforced` — per-territory mount visibility, not rwx, is the
@@ -137,7 +202,8 @@ accept. Gates: a KObj_Srv handle with `RIGHT_READ` whose obj magic is
 released immediately — the registry entry is registry-owned and outlives
 the handle), PLUS the stripes match `svc->poster_stripes == proc_stripes(p)`
 (rejects a stale handle into a tombstoned-and-rebound service). Blocks
-in `srv_accept_blocking`; wraps the dequeued SrvConn in a pre-opened
+in `srv_accept_interruptible`, which a caught note ends with nothing taken (item 11c;
+`srv_accept_blocking` is the same wait with no such end); wraps the dequeued SrvConn in a pre-opened
 server-endpoint conn Spoor (`devsrv_make_conn_spoor`) installed as a
 KOBJ_SPOOR handle; on any endpoint-build failure the connection is torn
 down so the client wakes with EOF rather than waiting on a server it
@@ -173,6 +239,14 @@ one immortal boot registry; kproc's `/srv` mount holds it forever) ·
 `srv_lookup_in`/`srv_commit`/`srv_abort`/`srv_proc_exit_notify` ·
 counters. `srv_registry_reset` is test-only (undeclared in the header).
 
+**No file mapping** (2026-11-13, audit round 30 F1). devsrv leaves
+`may_back_mapping` unset (file mapping is opt-in, vote 113), so both mapping
+cores answer `ENODEV`. A file mapping is kept
+in the Image cache with a Spoor reference, past the mapper and past every
+close, so a mapped endpoint would hold its connection open: the service would
+keep a client that never leaves. An endpoint has no bytes at an offset to map.
+`devsrv.registered` asserts the flag is unset.
+
 ## Mechanism
 
 **The registry**: a heap `SrvRegistry` — magic @0, atomic ref, one
@@ -198,7 +272,9 @@ wrong-geometry or wrongly-caped connection in the new poster's backlog --
 a client must be caped exactly when the poster it lands with posted the
 service caped). A LIVE or RESERVING name is never displaced.
 
-**Tombstoning**: `exits()` → `srv_proc_exit_notify` → every LIVE entry
+**Tombstoning**: the poster's last live thread out (`proc_exit_last_out`, on
+either exit path, before the handle close; [[sub-kernel-death]]) →
+`srv_proc_exit_notify` → every LIVE entry
 whose `poster_stripes` matches flips to TOMBSTONED (identity cleared),
 its accept backlog is drained — each pending SrvConn collected under the
 lock, then torn down + unref'd OUTSIDE it so the blocked client wakes
@@ -236,14 +312,13 @@ entry is unreachable and cannot be unmounted by name -- it holds its slot and
 its source ref until the namespace ends (B-1d-v audit round 3, F3; the general
 fix is a generation in the mount key, tracked in OPEN-BUGS).
 
-**open=connect** (`devsrv_open_connect`): global soft cap
-(`created − freed ≥ SRV_MAX_CONNS` fails fast; the hard bound is the
-per-service backlog under the lock) → resolve the service and capture
+**open=connect** (`devsrv_open_connect`): resolve the service and capture
 `poster_stripes` + `poster_principal` + `mode` + `ring_msize` + `cape` under
-the registry lock ATOMICALLY with the LIVE check → `srvconn_create` (identity
-by value, the connector's principal and the poster's among it -- the conn's
-two ends in `/ctl/9p-sessions`, [[dec-2026-10-06-9p-sessions-ends]]; create
-ref 1) → byte-mode flag and cape mark if selected
+the registry lock ATOMICALLY with the LIVE check → enforce connect authority →
+`srvconn_create_in` (atomically reserve global capacity before allocation;
+identity by value, the connector's principal and the poster's among it -- the
+conn's two ends in `/ctl/9p-sessions`, [[dec-2026-10-06-9p-sessions-ends]];
+create ref 1) → byte-mode flag and cape mark if selected
 (`srvconn_set_byte_mode` / `srvconn_set_cape`, both before publication)
 → +1 ref
 for the backlog slot → `srv_backlog_push_locked` (re-checks LIVE
@@ -261,7 +336,13 @@ accept sees a dead conn, never a half-connected client.
 CSRVCLIENT direction flag. CLIENT endpoint: kernel-attached → −1 (the
 stalk-3b F1 guard — [[fnd-stalk3b-r1-f1]]: after `SYS_ATTACH_9P_SRV`
 wraps the rings, a userspace read would drain Rread bytes meant for the
-kernel client); else blocking client recv / blocking client send.
+kernel client); else blocking client recv / blocking client send. The
+client arms call the EL0 names (`srvconn_client_recv_user`,
+`srvconn_io_nonblock_user`, `srvconn_client_send_blocking`), which re-read the
+flag under the ring lock: an op already past the entry check when
+`SYS_ATTACH_9P_SRV` takes the conn ends there -- a parked write with the
+bytes it wrote, a parked read with -1, unread ([[sub-kernel-srvconn]] **The
+take**, vote M67, 2026-12-07).
 SERVER endpoint: byte-mode (acquire-load paired with the mint-time
 release) → blocking server recv; 9P-mode → NON-blocking recv (the
 corvus poll-then-read shape); writes → the blocking server send
@@ -294,7 +375,11 @@ though `devsrv_read` and `devsrv_write` both branch on it — a client was
 sampled as a server. A `CSRVCLIENT` Spoor on a **kernel-attached** conn
 answers `POLLNVAL` without registering anything: the rings belong to the
 kernel 9P client, the same reason read/write refuse it (the stalk-3b-E F1
-guard's third site). Roots and svc-refs report no events.
+guard's third site). A poller listed before the attach is woken by the take
+and finds `POLLNVAL` on its next sample; one whose registration the take
+overtook gets `POLLNVAL` from the same call, which re-reads the flag after the
+sample and unregisters its hook (register, then observe; KERNEL_TESTS hook
+`g_devsrv_poll_test_hook`, released by the test runner). Roots and svc-refs report no events.
 
 ## Data structures
 
@@ -322,7 +407,7 @@ Constants: `SRV_NAME_MAX` 32 · `SRV_MAX_SERVICES` 16 (raised 8→16 at
 #30 when permanent tombstones filled the registry at the login prompt;
 the raise discipline + the ~2 KiB drain-stack cost live in the header
 comment) · `SRV_ACCEPT_BACKLOG` 16 (a connect past a full backlog fails
-fast) · `SRV_MAX_CONNS` 64 (the global soft cap bounding worst-case
+fast) · `SRV_MAX_CONNS` 64 (the allocator's atomic reservation bound limiting
 ring memory at ≈32 MiB all-bulk).
 
 ## Concurrency
@@ -330,8 +415,10 @@ ring memory at ≈32 MiB all-bulk).
 **Accept identity pin (2026-09-17).** `srv_accept_blocking(svc, stripes)`
 validates LIVE state and caller ownership, then acquires `accept_active` under
 the registry lock. A second concurrent accept fails instead of entering the
-single-waiter Rendez. Rebind and recycling both refuse an active pin. This is
-necessary because `exits_code` tombstones before its peer threads quiesce.
+single-waiter Rendez. Rebind and recycling both refuse an active pin. The
+tombstone comes only from the poster's last live thread out, after every
+accepter (a thread of the poster) has unwound (thread-model C5); the pin keeps
+that true without relying on the order.
 Every wake/EOF/interruption path releases the pin before returning; slot reuse
 cannot hide a tombstone from an old blocked accepter. The kernel regression
 runs a real blocked accept, checks concurrent refusal, wakes it through
@@ -347,9 +434,11 @@ single-threaded on the accept path — a documented precondition, not a
 guard). Registry-ref discipline: every devsrv Spoor INSTANCE carrying
 `aux = reg` holds exactly one ref (the mounted root, each cross-clone,
 each svc-ref), dropped at `devsrv_close`; `spoor_ref` on the same
-instance adds none. The mortal-registry ordering obligation
-([[fnd-stalk3a-r1-f2]]) is the standing constraint on any future
-non-immortal registry.
+instance adds none. Every listener table slot and every `handle_get`
+snapshot now holds an additional covering registry ref. Poll keeps its
+snapshot until after unregistering its waiter. This discharges the raw-listener
+allocation-lifetime obligation ([[fnd-stalk3a-r1-f2]]); per-registry poster
+termination and session activation remain separate, unfinished work.
 
 ## Invariants enforced
 
@@ -398,7 +487,7 @@ What an auditor attacks here:
   captured INSIDE the registry-lock block that checks LIVE, beside mode and
   cape, because a tombstone-then-rebind could otherwise name a different
   service's posting authority than the one connected to. `p->caps` is read with
-  an ACQUIRE load (`proc_become_legate` is a cross-thread writer). The self-post
+  an ACQUIRE load (`proc_become_legate_locked` is a cross-thread writer). The self-post
   exemption keys on `stripes`, a FRESH PER-PROC tag, so it means exactly the
   same Proc -- prosecute any reading that would admit a child or a Proc group,
   and that `proc_stripes` fail-closing to 0 cannot match a LIVE service's
@@ -433,6 +522,12 @@ What an auditor attacks here:
   CLIENT-only (suppressing the server-side EOF re-opens the #841 boot
   hang; tearing down the client side EOFs a load-bearing mount — the 16c
   smoking gun); unknown magic stays an extinction.
+- **The take's window**: the entry checks read `kernel_attached` outside the
+  ring locks, so only the srvconn EL0 calls' re-check under the lock makes
+  them hold for an op in flight. A devsrv client arm must call the EL0 names,
+  never the kernel client's `srvconn_client_recv` or `srvconn_io_nonblock`;
+  and `devsrv_poll` must answer from a re-read after its sample, not from the
+  entry check alone.
 - **The poster gates**: accept's stripes match (a stale handle into a
   rebound service must not accept the new poster's clients); peer's
   poster gate + the CSRVCLIENT reject + the #844 capture-before-clunk
@@ -440,9 +535,10 @@ What an auditor attacks here:
 - **The peer read's fail-closure**: every mutable field rides ONE
   alive-gated walk — a dead peer must never yield stale caps, a stale
   renderer grant, or a reused pid.
-- **The mortal-registry obligation**: any future non-immortal registry
-  must order its last unref after every handle into `entries[]` closes,
-  or give those holders covering refs ([[seam-srv-registry-lifecycle]]).
+- **Mortal-registry lifetime**: listener slots and handle snapshots keep
+  `entries[]` alive with covering registry refs. Poll must unregister before
+  its final put; raw internal pointers need a covering root/registry ref
+  ([[seam-srv-registry-lifecycle]]).
 - **I-1**: no EL0-reachable path may bind a registry other than through
   a mounted root's aux.
 
@@ -473,8 +569,10 @@ What an auditor attacks here:
   code post-stalk-3c (the only KObj_Srv obj is a listener; conn
   endpoints are Spoors) — retained as a corruption canary
   ([[fnd-stalk3c-r1-f1]]).
-- The listener handle's obj points INTO `entries[]`; closing it is a
-  no-op (the entry's lifetime is the poster's, tombstoned never freed).
+- The listener handle's obj points INTO `entries[]`; closing it releases
+  its covering registry ref, without unposting or freeing its trusted name.
+  A failed handle allocation aborts the reservation, then drops the provisional
+  ref. Namespace roots can disappear before listeners without freeing them.
 - `srv_lookup_in` returns a pointer whose `state` may change after the
   call — every consumer re-validates under the lock (the push and the
   accept both do).
@@ -512,7 +610,14 @@ alone, a union at the registry root leaves `/srv/b` its service node) ·
 `open_root_dir` (#957) · `stat_native_root` · `accept_immediate` ·
 `accept_blocks_then_wakes` · `conn_io` · `conn_release` ·
 `poster_exit_drains_backlog` · `kernel_attached_io_refused` (stalk-3b
-F1) · `kernel_attached_server_close_eofs` (#841) · `srv_peer_identity` ·
+F1) · `kernel_attached_server_close_eofs` (#841) ·
+`kernel_attach_ends_a_parked_write` · `kernel_attach_ends_a_parked_read` ·
+`kernel_attach_refuses_ops_past_the_entry_check` ·
+`kernel_attach_never_queues_el0_behind_the_kernel_reader` ·
+`kernel_attach_wakes_the_client_pollers` · `kernel_attach_ends_el0_role_waits` ·
+`kernel_attach_answers_a_poll_registering_after_it` (the take, 2026-12-07; each records
+what it saw, tears the conn down and joins its threads before it asserts) ·
+`srv_peer_identity` ·
 `srv_peer_dead_peer` · `srv_peer_gate` · `srv_peer_bad_args` ·
 `srv_peer_renderer_flag` (cfg-3). Plus 5 `srv_client.*` driving the
 production create=post/open=connect cores end-to-end
@@ -543,3 +648,19 @@ tail runs for every arm, so deleting the check masked it), when the rebind
 identity check was deleted, and when connect stopped capturing it. The 9p-mode
 connect has NO unit case ([[seam-srv-9p-connect-unit]]); the boot E2E
 (joey/login/legate → corvus + stratumd) is its regression.
+
+## AS-2b admission (October 4)
+
+Private-service targets retain the actual CWALKONLY native registry view, fixed
+service slot and its generation. A name alone, or a generation from another
+slot, cannot identify a replacement. Strict targets reject byte/cape/remote.
+Preparation captures route/mode/domain and reserves weighted connection storage;
+publication separately rechecks LIVE/generation under the registry lock. The
+caller serializes publish with cancellation and wakes outside its lock. Admission
+holds the registry until local release; an accepted endpoint holds actual
+connection storage/credits until its final release. Legacy opens use the same
+core and still perform their normal blocking handshake afterward. Preparation
+also captures the poster's principal with the post, and the connection is
+stamped with both ends' principals by value; the host fixture
+(`tools/test-service-admission.py`) checks both, and its mutants drop the
+poster's from the capture or stamp the peer's in its place.

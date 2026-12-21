@@ -24,13 +24,16 @@
 #include <thylacine/cons.h>
 #include <thylacine/caps.h>
 #include <thylacine/dev.h>
+#include <thylacine/dev9p.h>        // dev9p_poll_test_under_lock
 #include <thylacine/devsrv.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/notes.h>
 #include <thylacine/pipe.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
+#include <thylacine/smp.h>         // smp_cpu_idx_self
 #include <thylacine/spoor.h>
 #include <thylacine/srvconn.h>
 #include <thylacine/thread.h>
@@ -38,56 +41,7 @@
 
 // V-5c-2: poll.sleep_for_waits MEASURES the sleep, so it needs the clock.
 #include "../../arch/arm64/timer.h"
-
-extern s64 sys_poll_for_proc(struct Proc *p, struct pollfd *kfds,
-                             u64 nfds, s32 timeout_ms);
-
-// devsrv test-support — non-static cores of the SYS_POST_SERVICE +
-// SYS_SRV_ACCEPT syscall + the test-only registry reset.
-extern int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h);
-extern void srv_registry_reset(void);
-
-// #103: the console Dev + its IRQ-side input hook + the test drive of the
-// deferred-wake relay -- to exercise a real sys_poll_for_proc-blocked thread
-// woken through the cons deferred path (nora's exact path).
-extern struct Dev devcons;
-
-void test_poll_ready_immediately_pollin(void);
-void test_poll_ready_immediately_pollout(void);
-void test_poll_timeout_zero_not_ready(void);
-void test_poll_timeout_positive_fires(void);
-void test_poll_block_then_wake_pollin(void);
-void test_poll_pollhup_on_close_write_end(void);
-void test_poll_multi_fd_one_ready(void);
-void test_poll_bad_fd_revents_pollnval(void);
-void test_poll_bad_args_rejected(void);
-void test_poll_always_ready_null_dev_poll(void);
-void test_poll_pollerr_on_write_after_read_close(void);
-void test_poll_unregister_after_fast_path(void);
-
-void test_poll_devsrv_listener_immediate_pollin(void);
-void test_poll_devsrv_listener_empty_not_ready(void);
-void test_poll_devsrv_listener_block_then_wake(void);
-void test_poll_devsrv_listener_pollhup_on_tombstone(void);
-void test_poll_devsrv_conn_pollin_on_send(void);
-void test_poll_devsrv_conn_pollout_immediate(void);
-void test_poll_devsrv_conn_pollhup_on_teardown(void);
-void test_poll_devsrv_conn_block_then_wake_pollin(void);
-void test_poll_devsrv_client_row(void);
-void test_poll_devsrv_client_wakes_on_reply_only(void);
-void test_poll_devsrv_server_pollout_wakes_on_client_drain(void);
-void test_poll_devsrv_client_pollout_wakes_on_server_blocking_drain(void);
-void test_poll_devsrv_client_kernel_attached_pollnval(void);
-void test_poll_devsrv_client_wakes_on_teardown(void);
-void test_poll_timeout_survives_a_busy_list(void);
-void test_poll_death_ends_a_noise_driven_poll(void);
-void test_poll_stop_parks_a_noise_driven_poll(void);
-void test_poll_noise_keeps_it_looping(void);
-void test_poll_noise_keeps_the_deadline(void);
-void test_poll_null_obj_spoor_pollnval(void);
-void test_poll_mixed_spoor_and_srv(void);
-void test_poll_max_nfds(void);
-void test_poll_pre_resolved_spoor(void);
+#include <thylacine/syscall.h>
 
 // =============================================================================
 // Helpers: test Proc + per-test Spoor → fd installation.
@@ -100,8 +54,7 @@ static struct Proc *make_test_proc(void) {
 
 static void drop_test_proc(struct Proc *p) {
     if (!p) return;
-    p->state = PROC_STATE_ZOMBIE;
-    proc_free(p);
+    test_proc_free_drained(p);
 }
 
 // Install a Spoor into p's handle table by TRANSFERRING the caller's
@@ -220,25 +173,38 @@ void test_poll_timeout_positive_fires(void) {
 
 static volatile s64    g_poll_result;
 static volatile s16    g_poll_revents;
-static volatile bool   g_poll_exited;
 static struct Proc    *g_pollee_proc;
 static hidx_t          g_pollee_fd;
 
+// The pollers run in a test_dying slot: a thread of a fresh Proc, so a kill ends
+// one parked in poll (the park returns on the death of its own Proc, #811, not
+// the polled one), and the runner's sweep kills and reaps one a failed test
+// left. The Proc each polls is its test's, passed to sys_poll_for_proc.
+static struct test_dying g_poll_slot;
+
+// Waits for the poller's fn to return, then reaps it. False if it never
+// returned -- the slot is the sweep's then, and the poller may still read its
+// fixture, which must stay -- or if the reap failed (with its own message).
+static bool poll_reap(void) {
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_poll_slot));
+    if (!test_dying_done(&g_poll_slot)) return false;
+    test_dying_reap(&g_poll_slot);
+    return g_poll_slot.proc == NULL;
+}
+
 // Block on a single fd with timeout=-1 (forever). Record poll's return
-// + the revents of pollfds[0], then park TERMINALLY. Every poller entry here
-// publishes its detail fields first and its result LAST, with a release store
-// the waiters acquire-load: a waiter that sees the result then reads the rest.
-// A trailing bare sched() was a YIELD: the helper stayed RUNNABLE, an idle peer
-// could steal and run it, and the thread_free that reaped it raced a running
-// thread (B-0 audit round 5 F2/F3).
-static void consumer_poll_forever_entry(void) {
+// + the revents of pollfds[0], and return: the slot's entry parks the thread.
+// Every poller entry here publishes its detail fields first and its result
+// LAST, with a release store the waiters acquire-load: a waiter that sees the
+// result then reads the rest.
+static void consumer_poll_forever_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = g_pollee_fd, .events = POLLIN, .revents = 0 },
     };
     s64 r = sys_poll_for_proc(g_pollee_proc, pfds, 1, -1);
     g_poll_revents = pfds[0].revents;
     __atomic_store_n(&g_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_poll_exited);
 }
 
 void test_poll_block_then_wake_pollin(void) {
@@ -252,16 +218,15 @@ void test_poll_block_then_wake_pollin(void) {
 
     g_pollee_proc  = p;
     g_pollee_fd    = hrd;
-    g_poll_result  = -999; g_poll_exited = false;
+    g_poll_result  = -999;
     g_poll_revents = 0;
 
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_forever_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
     // Yield. Consumer enters sys_poll_for_proc, scans (no data), tsleep
     // on its private rendez.
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "consumer SLEEPING in poll");
 
     // Boot side: write a byte to the pipe. devpipe_write calls
@@ -270,7 +235,7 @@ void test_poll_block_then_wake_pollin(void) {
     static const u8 payload = 0xAB;
     long n = wr->dev->write(wr, &payload, 1, 0);
     TEST_EXPECT_EQ(n, 1L, "boot writes 1 byte");
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "consumer left the rendez after poll-list signal");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
@@ -278,11 +243,7 @@ void test_poll_block_then_wake_pollin(void) {
     TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN,
         "consumer's revents = POLLIN");
 
-    // Reap the poll helper: it parked in a trailing sched() (RUNNABLE, never
-    // returns from its entry). Without this it leaks as a runnable thread for
-    // the rest of the boot -- the band-NORMAL half of the #857 quiescence
-    // pollution. Matches test_cons / test_sched hygiene.
-    test_kthread_join_free(consumer, &g_poll_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -297,20 +258,19 @@ void test_poll_pollhup_on_close_write_end(void) {
 
     g_pollee_proc  = p;
     g_pollee_fd    = hrd;
-    g_poll_result  = -999; g_poll_exited = false;
+    g_poll_result  = -999;
     g_poll_revents = 0;
 
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_forever_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "consumer SLEEPING in poll");
 
     // Boot side: close the write end via the handle table — drops the
     // ring's ref, marks write_eof, walks poll list, wakes consumer.
     TEST_EXPECT_EQ(handle_close(p, hwr), 0, "close write end");
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "consumer wakes after write-end close");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
@@ -318,7 +278,7 @@ void test_poll_pollhup_on_close_write_end(void) {
     TEST_ASSERT((g_poll_revents & POLLHUP) != 0,
         "consumer's revents includes POLLHUP (POSIX hang-up)");
 
-    test_kthread_join_free(consumer, &g_poll_exited);          // reap the parked poll helper (see block_then_wake)
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -351,17 +311,16 @@ void test_poll_cons_deferred_block_then_wake(void) {
 
     g_pollee_proc  = p;
     g_pollee_fd    = hc;
-    g_poll_result  = -999; g_poll_exited = false;
+    g_poll_result  = -999;
     g_poll_revents = 0;
 
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_forever_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
 
     // Consumer enters sys_poll_for_proc on the cons fd: cons_poll registers a
     // waiter on g_cons.poll_list; the empty ring is not POLLIN-ready; tsleep.
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "consumer SLEEPING in poll on /dev/cons");
 
     // Producer (the IRQ side): a data byte arms poll_wake_pending + wakes
@@ -390,15 +349,15 @@ void test_poll_cons_deferred_block_then_wake(void) {
     // the wake is in flight, so waiting for it is sound and bounded.
     bool pending_first = cons_test_pollwake_pending();
     if (!pending_first)
-        TEST_YIELD_UNTIL(consumer->state != THREAD_SLEEPING);
-    TEST_ASSERT(pending_first || consumer->state != THREAD_SLEEPING,
+        TEST_YIELD_UNTIL(!test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(pending_first || !test_dying_parked(&g_poll_slot),
         "data byte armed poll_wake_pending");
 
     // Deferred: state read FIRST. If the poller is awake, re-read the flag; a
     // flag still armed at the LATER read was armed at the earlier one too, so
     // the wake cannot have come from the relay -- it came from IRQ context,
     // which is the defect under test.
-    bool woken_first = (consumer->state != THREAD_SLEEPING);
+    bool woken_first = !test_dying_parked(&g_poll_slot);
     TEST_ASSERT(!woken_first || !cons_test_pollwake_pending(),
         "the IRQ producer did NOT wake the real poller (deferred)");
 
@@ -412,8 +371,8 @@ void test_poll_cons_deferred_block_then_wake(void) {
     // relay has run, synchronously here or on the peer, so the wake is in
     // flight and the deadline still fails loudly if the #103 defect returns.
     cons_test_service_deferred();
-    TEST_YIELD_UNTIL(consumer->state != THREAD_SLEEPING);
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    TEST_YIELD_UNTIL(!test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "the deferred relay woke the real /dev/cons poller (the #103 assertion)");
     TEST_ASSERT(!cons_test_pollwake_pending(), "relay consumed poll_wake_pending");
 
@@ -424,8 +383,9 @@ void test_poll_cons_deferred_block_then_wake(void) {
     TEST_EXPECT_EQ(g_poll_result, 1L, "consumer's poll returns 1");
     TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN, "consumer's revents = POLLIN");
 
-    test_kthread_join_free(consumer, &g_poll_exited);
+    bool joined = poll_reap();
     cons_test_reset();
+    if (!joined) return;
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);   // #92-audit F4: re-settle, verified
     drop_test_proc(p);
 }
@@ -707,18 +667,17 @@ void test_poll_devsrv_listener_empty_not_ready(void) {
 // Block-then-wake harness state for the listener-poll thread.
 static volatile s64 g_listener_poll_result;
 static volatile s16 g_listener_poll_revents;
-static volatile bool g_listener_poll_exited;
 static struct Proc *g_listener_proc;
 static hidx_t       g_listener_fd;
 
-static void listener_poll_forever_entry(void) {
+static void listener_poll_forever_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = g_listener_fd, .events = POLLIN, .revents = 0 },
     };
     s64 r = sys_poll_for_proc(g_listener_proc, pfds, 1, -1);
     g_listener_poll_revents = pfds[0].revents;
     __atomic_store_n(&g_listener_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_listener_poll_exited);
 }
 
 void test_poll_devsrv_listener_block_then_wake(void) {
@@ -731,14 +690,13 @@ void test_poll_devsrv_listener_block_then_wake(void) {
 
     g_listener_proc         = corvus;
     g_listener_fd           = (hidx_t)svc_h;
-    g_listener_poll_result  = -999; g_listener_poll_exited = false;
+    g_listener_poll_result  = -999;
     g_listener_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), listener_poll_forever_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_poll_slot, listener_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "listener-poll is SLEEPING on its private rendez");
 
     // Boot side: a client open=connects -> devsrv_open_connect enqueues +
@@ -749,7 +707,7 @@ void test_poll_devsrv_listener_block_then_wake(void) {
     TEST_ASSERT(cs != NULL, "client open=connect to /srv/corvus");
     int client_h = handle_alloc(client, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs);
     TEST_ASSERT(client_h >= 0, "client connects → wakes the poll list");
-    TEST_EXPECT_NE(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "listener-poll wakes after the connect");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_listener_poll_result, __ATOMIC_ACQUIRE) != -999);
@@ -757,7 +715,7 @@ void test_poll_devsrv_listener_block_then_wake(void) {
     TEST_EXPECT_EQ((s64)g_listener_poll_revents, (s64)POLLIN,
         "wakeup revents = POLLIN");
 
-    test_kthread_join_free(poller, &g_listener_poll_exited);            // reap the parked poll helper (see block_then_wake)
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     srv_registry_reset();
     drop_test_proc(client);
     drop_test_proc(corvus);
@@ -773,14 +731,13 @@ void test_poll_devsrv_listener_pollhup_on_tombstone(void) {
 
     g_listener_proc         = corvus;
     g_listener_fd           = (hidx_t)svc_h;
-    g_listener_poll_result  = -999; g_listener_poll_exited = false;
+    g_listener_poll_result  = -999;
     g_listener_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), listener_poll_forever_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_poll_slot, listener_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "listener-poll is SLEEPING");
 
     // Boot side: reset the registry, which tombstones every service and
@@ -788,7 +745,7 @@ void test_poll_devsrv_listener_pollhup_on_tombstone(void) {
     // tombstone-as-readiness-edge — corvus's listener-poll should not
     // hang past its service's death).
     srv_registry_reset();
-    TEST_EXPECT_NE(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "listener-poll wakes on the tombstone");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_listener_poll_result, __ATOMIC_ACQUIRE) != -999);
@@ -796,7 +753,84 @@ void test_poll_devsrv_listener_pollhup_on_tombstone(void) {
     TEST_ASSERT((g_listener_poll_revents & POLLHUP) != 0,
         "tombstone revents includes POLLHUP");
 
-    test_kthread_join_free(poller, &g_listener_poll_exited);            // reap the parked poll helper (see block_then_wake)
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
+    drop_test_proc(corvus);
+}
+
+// A full server leaves its listener in the poll set and asks nothing of it. The
+// waiting connect must not make that poll return: unasked, a backlog is not an
+// event, a later connect's wake finds nothing asked about and sleeps again, and
+// only the service's death -- reported whether asked or not -- ends the wait.
+static void listener_poll_unasked_entry(void *arg) {
+    (void)arg;
+    struct pollfd pfds[1] = {
+        { .fd = g_listener_fd, .events = 0, .revents = 0 },
+    };
+    s64 r = sys_poll_for_proc(g_listener_proc, pfds, 1, -1);
+    g_listener_poll_revents = pfds[0].revents;
+    __atomic_store_n(&g_listener_poll_result, r, __ATOMIC_RELEASE);
+}
+
+void test_poll_devsrv_listener_unasked_parks(void) {
+    srv_registry_reset();
+
+    struct Proc *corvus = make_marked_test_proc();
+    TEST_ASSERT(corvus != NULL, "corvus proc");
+    int svc_h = post_svc_byte(corvus, "corvus", 6);
+    TEST_ASSERT(svc_h >= 0, "post \"corvus\"");
+
+    struct Proc *client = make_test_proc();
+    TEST_ASSERT(client != NULL, "client proc");
+    struct Spoor *cs = connect_byte(client, "corvus");
+    TEST_ASSERT(cs != NULL, "a connect waits on the backlog");
+    int client_h = handle_alloc(client, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs);
+    TEST_ASSERT(client_h >= 0, "client handle");
+
+    // The control one variable away: asked, the same backlog is an event.
+    struct pollfd asked[1] = { { .fd = svc_h, .events = POLLIN, .revents = 0 } };
+    TEST_EXPECT_EQ(sys_poll_for_proc(corvus, asked, 1, 0), 1L,
+        "asked about POLLIN, the waiting connect is reported");
+    struct pollfd unasked[1] = { { .fd = svc_h, .events = 0, .revents = 0 } };
+    TEST_EXPECT_EQ(sys_poll_for_proc(corvus, unasked, 1, 0), 0L,
+        "unasked, the waiting connect is not an event");
+    TEST_EXPECT_EQ((s64)unasked[0].revents, 0L, "unasked listener revents = 0");
+
+    g_listener_proc         = corvus;
+    g_listener_fd           = (hidx_t)svc_h;
+    g_listener_poll_result  = -999;
+    g_listener_poll_revents = 0;
+
+    TEST_ASSERT(test_dying_start(&g_poll_slot, listener_poll_unasked_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
+        "the unasked poll parks with a connect waiting");
+
+    // A second connect wakes the listener's poll list. Nothing asked about is
+    // ready, so the poller goes back to sleep without returning.
+    u64 resleeps = poll_total_resleeps();
+    struct Proc *client2 = make_test_proc();
+    TEST_ASSERT(client2 != NULL, "second client proc");
+    struct Spoor *cs2 = connect_byte(client2, "corvus");
+    TEST_ASSERT(cs2 != NULL, "a second connect waits");
+    int client2_h = handle_alloc(client2, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs2);
+    TEST_ASSERT(client2_h >= 0, "second client handle");
+    TEST_YIELD_UNTIL(poll_total_resleeps() > resleeps);
+    TEST_ASSERT(poll_total_resleeps() > resleeps,
+        "the second connect's wake found nothing asked about and slept again");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_EXPECT_EQ(__atomic_load_n(&g_listener_poll_result, __ATOMIC_ACQUIRE), -999L,
+        "the unasked poll has not returned");
+
+    srv_registry_reset();
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_listener_poll_result, __ATOMIC_ACQUIRE) != -999);
+    TEST_EXPECT_EQ(g_listener_poll_result, 1L, "the service's death ends the wait");
+    TEST_ASSERT((g_listener_poll_revents & POLLHUP) != 0,
+        "POLLHUP is reported to a poller that asked for nothing");
+
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
+    drop_test_proc(client2);
+    drop_test_proc(client);
     drop_test_proc(corvus);
 }
 
@@ -914,18 +948,17 @@ void test_poll_devsrv_conn_pollhup_on_teardown(void) {
 // Block-then-wake harness state for the connection-poll thread.
 static volatile s64 g_conn_poll_result;
 static volatile s16 g_conn_poll_revents;
-static volatile bool g_conn_poll_exited;
 static struct Proc *g_conn_poll_proc;
 static hidx_t       g_conn_poll_fd;
 
-static void conn_poll_forever_entry(void) {
+static void conn_poll_forever_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = g_conn_poll_fd, .events = POLLIN, .revents = 0 },
     };
     s64 r = sys_poll_for_proc(g_conn_poll_proc, pfds, 1, -1);
     g_conn_poll_revents = pfds[0].revents;
     __atomic_store_n(&g_conn_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_conn_poll_exited);
 }
 
 void test_poll_devsrv_conn_block_then_wake_pollin(void) {
@@ -948,14 +981,13 @@ void test_poll_devsrv_conn_block_then_wake_pollin(void) {
 
     g_conn_poll_proc    = corvus;
     g_conn_poll_fd      = (hidx_t)conn_h;
-    g_conn_poll_result  = -999; g_conn_poll_exited = false;
+    g_conn_poll_result  = -999;
     g_conn_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), conn_poll_forever_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_poll_slot, conn_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "connection-poll is SLEEPING — c2s empty");
 
     // Boot side: the kernel-client side queues bytes → POLLIN edge wakes
@@ -963,7 +995,7 @@ void test_poll_devsrv_conn_block_then_wake_pollin(void) {
     static const u8 frame[3] = { 0xDE, 0xAD, 0xBE };
     TEST_EXPECT_EQ(srvconn_client_send(cn, frame, 3), 3L,
         "client-side queues 3 bytes");
-    TEST_EXPECT_NE(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "connection-poll wakes on the send");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_conn_poll_result, __ATOMIC_ACQUIRE) != -999);
@@ -971,7 +1003,7 @@ void test_poll_devsrv_conn_block_then_wake_pollin(void) {
     TEST_EXPECT_EQ((s64)g_conn_poll_revents, (s64)POLLIN,
         "wakeup revents = POLLIN");
 
-    test_kthread_join_free(poller, &g_conn_poll_exited);            // reap the parked poll helper (see block_then_wake)
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     srv_registry_reset();
     drop_test_proc(client);
     drop_test_proc(corvus);
@@ -992,10 +1024,10 @@ static hidx_t        g_cp_fd;
 static s16           g_cp_events;
 static s32           g_cp_timeout;
 static volatile s64  g_cp_result;
-static volatile bool g_cp_exited;
 static volatile s16  g_cp_revents;
 
-static void cp_poll_entry(void) {
+static void cp_poll_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = g_cp_fd, .events = g_cp_events, .revents = 0 },
     };
@@ -1004,7 +1036,6 @@ static void cp_poll_entry(void) {
     // g_cp_revents, possibly from another CPU.
     g_cp_revents = pfds[0].revents;
     __atomic_store_n(&g_cp_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_cp_exited);
 }
 
 struct cp_fixture {
@@ -1084,12 +1115,11 @@ void test_poll_devsrv_client_wakes_on_reply_only(void) {
 
     g_cp_proc = f.client;  g_cp_fd = (hidx_t)f.client_h;
     g_cp_events = POLLIN;  g_cp_timeout = 30000;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
 
     // c2s FILL: the server's POLLIN edge, noise for this poller. Pre-fix the
     // server-endpoint sample called this POLLIN and the poll returned 1 with
@@ -1098,14 +1128,14 @@ void test_poll_devsrv_client_wakes_on_reply_only(void) {
     u64 resleeps = poll_total_resleeps();
     static const u8 req[3] = { 1, 2, 3 };
     TEST_EXPECT_EQ(srvconn_client_send(f.cn, req, 3), 3L, "request queued");
-    TEST_YIELD_UNTIL(poll_total_resleeps() > resleeps && poller->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(poll_total_resleeps() > resleeps && test_dying_parked(&g_poll_slot));
     TEST_EXPECT_EQ(g_cp_result, -999L, "the client's own request does not end its poll");
 
     // c2s DRAIN: the client's POLLOUT edge, which it did not ask about.
     resleeps = poll_total_resleeps();
     u8 in[8];
     TEST_EXPECT_EQ(srvconn_server_recv(f.cn, in, sizeof in), 3L, "server consumes it");
-    TEST_YIELD_UNTIL(poll_total_resleeps() > resleeps && poller->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(poll_total_resleeps() > resleeps && test_dying_parked(&g_poll_slot));
     TEST_EXPECT_EQ(g_cp_result, -999L, "nor does the server reading it");
 
     // s2c FILL: the edge this poller asked about. Pre-fix nothing walked the
@@ -1116,7 +1146,7 @@ void test_poll_devsrv_client_wakes_on_reply_only(void) {
     TEST_EXPECT_EQ(g_cp_result, 1L, "the reply ends it");
     TEST_EXPECT_EQ((s64)g_cp_revents, (s64)POLLIN, "revents = POLLIN");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     cp_teardown(&f);
 }
 
@@ -1136,19 +1166,18 @@ void test_poll_devsrv_server_pollout_wakes_on_client_drain(void) {
 
     g_cp_proc = f.corvus;  g_cp_fd = (hidx_t)f.conn_h;
     g_cp_events = POLLOUT; g_cp_timeout = -1;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
 
     TEST_ASSERT(srvconn_client_recv(f.cn, chunk, sizeof chunk) > 0, "the client drains");
     TEST_YIELD_UNTIL(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
     TEST_EXPECT_EQ(g_cp_result, 1L, "the drain ends the server's poll");
     TEST_EXPECT_EQ((s64)g_cp_revents, (s64)POLLOUT, "revents = POLLOUT");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     cp_teardown(&f);
 }
 
@@ -1175,12 +1204,11 @@ void test_poll_devsrv_client_pollout_wakes_on_server_blocking_drain(void) {
 
     g_cp_proc = f.client;  g_cp_fd = (hidx_t)f.client_h;
     g_cp_events = POLLOUT; g_cp_timeout = 3000;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
 
     const char *err = NULL;
     u64 drained = timer_now_ns();
@@ -1196,14 +1224,11 @@ void test_poll_devsrv_client_pollout_wakes_on_server_blocking_drain(void) {
         err = "it returns 1";
     else if (!err && g_cp_revents != POLLOUT)
         err = "revents = POLLOUT";
-    // A kernel without the walk returns at the 3 s timeout: wait it out so the
-    // poller is reaped, never freed while still asleep. A poll that outlasts
-    // even that is left parked WITH its fixture: its timeout pass still reads it.
-    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
-    if (__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999) {
-        test_kthread_join_free(poller, &g_cp_exited);
-        cp_teardown(&f);
-    }
+    // A kernel without the walk returns at the 3 s timeout: wait it out, then
+    // reap the poller and free its fixture. A poll that outlasts even that keeps
+    // its fixture (its timeout pass still reads it), and the sweep ends it.
+    if (poll_reap()) cp_teardown(&f);
+    else if (!err) err = "the poller returned and was reaped";
     TEST_ASSERT(err == NULL, err ? err : "client POLLOUT on the blocking drain");
 }
 
@@ -1221,12 +1246,11 @@ void test_poll_devsrv_client_wakes_on_teardown(void) {
 
     g_cp_proc = f.client;  g_cp_fd = (hidx_t)f.client_h;
     g_cp_events = POLLIN;  g_cp_timeout = 3000;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
 
     const char *err = NULL;
     u64 torn = timer_now_ns();
@@ -1241,14 +1265,11 @@ void test_poll_devsrv_client_wakes_on_teardown(void) {
         err = "it returns 1";
     else if ((g_cp_revents & POLLHUP) == 0)
         err = "revents carries POLLHUP (s2c.eof, the direction the client reads)";
-    // A kernel without the walk returns at the 3 s timeout: wait it out so the
-    // poller is reaped, never freed while still asleep. A poll that outlasts
-    // even that is left parked WITH its fixture: its timeout pass still reads it.
-    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
-    if (__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999) {
-        test_kthread_join_free(poller, &g_cp_exited);
-        cp_teardown(&f);
-    }
+    // A kernel without the walk returns at the 3 s timeout: wait it out, then
+    // reap the poller and free its fixture. A poll that outlasts even that keeps
+    // its fixture (its timeout pass still reads it), and the sweep ends it.
+    if (poll_reap()) cp_teardown(&f);
+    else if (!err) err = "the poller returned and was reaped";
     TEST_ASSERT(err == NULL, err ? err : "client POLLIN woken by the teardown");
 }
 
@@ -1336,13 +1357,12 @@ void test_poll_timeout_survives_a_busy_list(void) {
 
     g_cp_proc = p;         g_cp_fd = h;
     g_cp_events = POLLIN;  g_cp_timeout = 50;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
     busy_reset();
     u64 resleeps0 = poll_total_resleeps();
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
     TEST_YIELD_UNTIL(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
 
     TEST_EXPECT_EQ(g_cp_result, 0L, "timed out");
@@ -1352,7 +1372,7 @@ void test_poll_timeout_survives_a_busy_list(void) {
     TEST_ASSERT(g_busy_last_sample_ns - g_busy_first_sample_ns < BUSY_LATE_NS,
         "returned at ITS deadline, not when the producer went quiet");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -1383,45 +1403,52 @@ static void pn_poll_entry(void) {
     g_pn_return_ns = timer_now_ns();
     g_pn_revents   = pfds[0].revents;
     __atomic_store_n(&g_pn_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_pn_exited);
+    test_thread_park_terminal(&g_pn_exited);
 }
 
-// Start a poll(-1) on the busy Dev from a thread of a fresh Proc. NULL on any
-// failure (nothing started).
-static struct Thread *pn_start(void) {
+// Start a poll(-1) on the busy Dev from a thread of a fresh Proc, and return its
+// tid: the thread is freed at its last switch-out, so it is named, never kept.
+// 0 on any failure (nothing started).
+static int pn_start(void) {
     g_pn_proc = proc_alloc();
-    if (!g_pn_proc) return NULL;
+    if (!g_pn_proc) return 0;
     g_pn_fd = install_spoor(g_pn_proc, dev_simple_attach(&g_busy_dev, 0), RIGHT_READ);
-    if (g_pn_fd < 0) return NULL;
+    if (g_pn_fd < 0) return 0;
     busy_reset();
     g_pn_result = -999; g_pn_revents = 0; g_pn_return_ns = 0; g_pn_exited = false;
     struct Thread *poller = thread_create(g_pn_proc, pn_poll_entry);
-    if (!poller) return NULL;
+    if (!poller) return 0;
+    int tid = poller->tid;
     ready(poller);
-    return poller;
+    return tid;
 }
 
 // Ends a poll the test could not end (a kernel without the fix): stop the
 // noise, report POLLIN, walk the list; then reap. Safe on every path.
-static void pn_finish(struct Thread *poller) {
+static void pn_finish(int poller) {
     if (poller) {
         __atomic_store_n(&g_pn_proc->debug_stop_req, 0u, __ATOMIC_RELEASE);
-        (void)wakeup(&poller->debug_rendez);
+        test_thread_wake(g_pn_proc, poller, true);
         g_busy_ready = true;
         poll_waiter_list_wake(&g_busy_list);
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_pn_result, __ATOMIC_ACQUIRE) != -999);
-        test_kthread_join_free(poller, &g_pn_exited);
+        test_thread_join_last(g_pn_proc, &g_pn_exited);
     }
     if (g_pn_proc) {
-        g_pn_proc->state = PROC_STATE_ZOMBIE;
-        proc_free(g_pn_proc);
+        test_proc_free_drained(g_pn_proc);
         g_pn_proc = NULL;
     }
     busy_reset();
 }
 
+// Parked for the stop: asleep on its own debug_rendez.
+static bool pn_stop_parked(int tid) {
+    struct test_thread_view v = test_thread_view(g_pn_proc, tid);
+    return v.present && v.state == THREAD_SLEEPING && v.on_debug_rendez;
+}
+
 void test_poll_death_ends_a_noise_driven_poll(void) {
-    struct Thread *poller = pn_start();
+    int poller = pn_start();
     const char *err = poller ? NULL : "poller setup";
     if (!err) {
         TEST_YIELD_UNTIL_SOFT(g_busy_samples >= 3);
@@ -1442,7 +1469,7 @@ void test_poll_death_ends_a_noise_driven_poll(void) {
 }
 
 void test_poll_stop_parks_a_noise_driven_poll(void) {
-    struct Thread *poller = pn_start();
+    int poller = pn_start();
     const char *err = poller ? NULL : "poller setup";
     if (!err) {
         TEST_YIELD_UNTIL_SOFT(g_busy_samples >= 3);
@@ -1451,11 +1478,9 @@ void test_poll_stop_parks_a_noise_driven_poll(void) {
     if (!err) {
         u64 stopped = timer_now_ns();
         __atomic_store_n(&g_pn_proc->debug_stop_req, 1u, __ATOMIC_RELEASE);
-        TEST_YIELD_UNTIL_SOFT((poller->state == THREAD_SLEEPING &&
-                               poller->rendez_blocked_on == &poller->debug_rendez) ||
+        TEST_YIELD_UNTIL_SOFT(pn_stop_parked(poller) ||
                               timer_now_ns() - stopped >= BUSY_LATE_NS);
-        if (!(poller->state == THREAD_SLEEPING &&
-              poller->rendez_blocked_on == &poller->debug_rendez))
+        if (!pn_stop_parked(poller))
             err = "the stop parked the poller on its debug_rendez before the producer went quiet";
         else if (!poll_waiter_list_empty(&g_busy_list))
             err = "the loop parks with its hook OFF the list";
@@ -1472,7 +1497,7 @@ void test_poll_stop_parks_a_noise_driven_poll(void) {
         // with readiness waiting: the resumed pass re-registers and returns it.
         g_busy_ready = true;
         __atomic_store_n(&g_pn_proc->debug_stop_req, 0u, __ATOMIC_RELEASE);
-        (void)wakeup(&poller->debug_rendez);
+        test_thread_wake(g_pn_proc, poller, true);
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_pn_result, __ATOMIC_ACQUIRE) != -999);
         if (g_pn_result != 1)               err = "the resumed poll returns the readiness";
         else if (g_pn_revents != POLLIN)    err = "revents = POLLIN";
@@ -1500,7 +1525,7 @@ void test_poll_stop_parks_a_noise_driven_poll(void) {
 #define POINT_WATCH_NS (100ull * 1000ull * 1000ull)
 
 void test_poll_noise_keeps_it_looping(void) {
-    struct Thread *poller = pn_start();
+    int poller = pn_start();
     const char *err = poller ? NULL : "poller setup";
     if (!err) {
         TEST_YIELD_UNTIL_SOFT(g_busy_samples >= 3);
@@ -1547,13 +1572,12 @@ void test_poll_noise_keeps_the_deadline(void) {
 
     g_cp_proc = p;         g_cp_fd = h;
     g_cp_events = POLLIN;  g_cp_timeout = POINT_TIMEOUT_MS;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
     busy_reset();
     u64 bs0 = g_busy_samples;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
     TEST_YIELD_UNTIL(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
 
     TEST_EXPECT_EQ(g_cp_result, 0L, "timed out");
@@ -1563,7 +1587,7 @@ void test_poll_noise_keeps_the_deadline(void) {
     TEST_ASSERT(g_busy_last_sample_ns - g_busy_first_sample_ns < BUSY_LATE_NS,
         "returned at its deadline, not when the producer went quiet");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -1676,7 +1700,8 @@ void test_poll_max_nfds(void) {
 // POLLNVAL, exactly as the unresolved entry beside it must.
 static struct Spoor *g_pre_spoor;
 
-static void consumer_poll_pre_forever_entry(void) {
+static void consumer_poll_pre_forever_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = 40, .events = POLLIN, .revents = 0 },
     };
@@ -1684,7 +1709,6 @@ static void consumer_poll_pre_forever_entry(void) {
     s64 r = sys_poll_for_proc_spoors(g_pollee_proc, pfds, 1, -1, pre);
     g_poll_revents = pfds[0].revents;
     __atomic_store_n(&g_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_poll_exited);
 }
 
 void test_poll_pre_resolved_spoor(void) {
@@ -1726,13 +1750,12 @@ void test_poll_pre_resolved_spoor(void) {
     int ref2 = __atomic_load_n(&rd2->ref, __ATOMIC_ACQUIRE);
     g_pollee_proc  = p;
     g_pre_spoor    = rd2;
-    g_poll_result  = -999; g_poll_exited = false;
+    g_poll_result  = -999;
     g_poll_revents = 0;
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_pre_forever_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING, "consumer SLEEPING on the pre Spoor");
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_pre_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot), "consumer SLEEPING on the pre Spoor");
     int ref_asleep = __atomic_load_n(&rd2->ref, __ATOMIC_ACQUIRE);
 
     static const u8 payload2 = 0xA5;
@@ -1740,7 +1763,7 @@ void test_poll_pre_resolved_spoor(void) {
     TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
     TEST_EXPECT_EQ(g_poll_result, 1L, "the woken poll returns 1");
     TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN, "...with POLLIN");
-    test_kthread_join_free(consumer, &g_poll_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     TEST_EXPECT_EQ(ref_asleep, ref2 + 1, "the sleeping poll HELD one reference");
     TEST_EXPECT_EQ(__atomic_load_n(&rd2->ref, __ATOMIC_ACQUIRE), ref2,
                    "...and released it after the wake");
@@ -1760,7 +1783,6 @@ void test_poll_pre_resolved_spoor(void) {
 // waited at all would also satisfy -- the phenotype has no clock_gettime row,
 // so the guest cannot tell the difference. Here timer_now_ns() is reachable, so
 // this is the half that proves the sleep is a sleep.
-void test_poll_sleep_for_waits(void);
 void test_poll_sleep_for_waits(void) {
     // A zero timeout is a no-op, not a trip through the scheduler.
     u64 t0 = timer_now_ns();
@@ -1829,7 +1851,6 @@ static struct test_caught_leg cpq_leg(bool linux_pheno, bool primed, s32 timeout
     return leg;
 }
 
-void test_poll_caught_note_ends_park(void);
 void test_poll_caught_note_ends_park(void) {
     struct test_caught_leg leg = cpq_leg(true, false, -1, false);
     struct test_caught_leg ctl = cpq_leg(false, false, -1, false);
@@ -1845,7 +1866,6 @@ void test_poll_caught_note_ends_park(void) {
 }
 
 // The order, with the note already pending as the call starts.
-void test_poll_caught_note_after_readiness_before_deadline(void);
 void test_poll_caught_note_after_readiness_before_deadline(void) {
     struct test_caught_leg rdy  = cpq_leg(true, true,  -1, true);
     struct test_caught_leg none  = cpq_leg(true, false, -1, true);
@@ -1883,10 +1903,9 @@ static void pcn_poll_entry(void) {
     t->note_interruptible = false;
     g_pcn_return_ns = timer_now_ns();
     __atomic_store_n(&g_pcn_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_pcn_exited);
+    test_thread_park_terminal(&g_pcn_exited);
 }
 
-void test_poll_caught_note_ends_a_noise_driven_poll(void);
 void test_poll_caught_note_ends_a_noise_driven_poll(void) {
     busy_reset();
     g_pcn_result = -999; g_pcn_return_ns = 0; g_pcn_exited = false;
@@ -1922,8 +1941,8 @@ void test_poll_caught_note_ends_a_noise_driven_poll(void) {
         poll_waiter_list_wake(&g_busy_list);
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_pcn_result, __ATOMIC_ACQUIRE) != -999);
         if (__atomic_load_n(&g_pcn_result, __ATOMIC_ACQUIRE) != -999) {
-            test_kthread_join_free(poller, &g_pcn_exited);
-            reaped = __atomic_load_n(&g_pcn_exited, __ATOMIC_ACQUIRE);
+            test_thread_join_last(g_pcn_proc, &g_pcn_exited);
+            reaped = test_proc_threads_freed(g_pcn_proc);
         }
     }
     if (reaped) test_caught_proc_free(g_pcn_proc, NULL);
@@ -1946,7 +1965,6 @@ static long cps_sleep(void *arg) {
 // last leg is pause() itself: with no deadline tsleep takes sleep_common's
 // caught arm, not tsleep_common's, and a kernel without the opt-in leaves it
 // asleep for good (the fixture keeps its Proc).
-void test_poll_caught_note_ends_pause(void);
 void test_poll_caught_note_ends_pause(void) {
     g_cps_timeout = 300;
     struct Proc *lin = test_caught_proc(true);
@@ -1981,4 +1999,918 @@ void test_poll_caught_note_ends_pause(void) {
     TEST_ASSERT(forever.on_post && forever.joined,
         "a caught note ends pause() itself, which has no deadline to end it");
     TEST_EXPECT_EQ(forever.rc, -(long)T_E_INTR, "no timeout: EINTR");
+}
+
+// =============================================================================
+// The walk in batches (vote 12; specs/poll_walk.tla). Hooks on a private list,
+// each with its own Rendez nobody sleeps on, so a reach is only its flag.
+// =============================================================================
+
+#define TPW_N (3u * POLL_WAKE_BATCH + 5u)
+static struct poll_waiter_list g_tpw_list;
+static struct Rendez           g_tpw_r[TPW_N + 1];
+static struct poll_waiter      g_tpw[TPW_N + 1];   // [TPW_N] is a spare, never listed at setup
+static u32  g_tpw_batches;
+static u32  g_tpw_hooks_seen;
+static bool g_tpw_ok;
+
+static void tpw_setup(u32 n) {
+    poll_waiter_list_init(&g_tpw_list);
+    for (u32 i = 0; i <= TPW_N; i++) {
+        rendez_init(&g_tpw_r[i]);
+        poll_waiter_init(&g_tpw[i], &g_tpw_r[i]);
+    }
+    for (u32 i = 0; i < n; i++) poll_waiter_list_register(&g_tpw_list, &g_tpw[i]);
+    g_tpw_batches = 0;
+    g_tpw_hooks_seen = 0;
+    g_tpw_ok = true;
+}
+
+static void tpw_teardown(void) {
+    g_poll_wake_batch_hook = NULL;
+    for (u32 i = 0; i <= TPW_N; i++) poll_waiter_list_unregister(&g_tpw[i]);
+}
+
+static void tpw_count_batch(struct poll_waiter_list *l) {
+    g_tpw_batches++;
+    g_tpw_hooks_seen = poll_waiter_list_count_for_test(l);
+    if (l != &g_tpw_list || poll_waiter_list_empty(l)) g_tpw_ok = false;
+}
+
+void test_poll_wake_reaches_every_hook_in_batches(void) {
+    tpw_setup(TPW_N);
+    g_poll_wake_batch_hook = tpw_count_batch;
+    poll_waiter_list_wake(&g_tpw_list);
+    g_poll_wake_batch_hook = NULL;
+
+    u32 reached = 0;
+    for (u32 i = 0; i < TPW_N; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    TEST_EXPECT_EQ(reached, TPW_N, "the walk reached every listed hook");
+    TEST_EXPECT_EQ(g_tpw_batches, (TPW_N - 1u) / POLL_WAKE_BATCH,
+        "it dropped the lock between every two batches of POLL_WAKE_BATCH");
+    TEST_EXPECT_EQ(g_tpw_hooks_seen, TPW_N,
+        "between batches every hook stays listed and the bookmark is not counted");
+    TEST_ASSERT(g_tpw_ok, "between batches the list is the walked one and reads non-empty");
+    TEST_EXPECT_EQ(poll_waiter_list_count_for_test(&g_tpw_list), TPW_N,
+        "the bookmark left with the walk");
+    tpw_teardown();
+}
+
+// Hooks are pushed at the head, so the first batch reaches g_tpw[n-1] down to
+// g_tpw[n-POLL_WAKE_BATCH] and g_tpw[0] comes last.
+#define TPW_M (2u * POLL_WAKE_BATCH + 3u)
+
+static void tpw_churn_once(struct poll_waiter_list *l) {
+    if (g_tpw_batches++ != 0) return;
+    // A hook the walk owes leaves before it is reached: it is owed nothing.
+    poll_waiter_list_unregister(&g_tpw[0]);
+    // A hook registered after the walk began sampled for itself.
+    poll_waiter_list_register(l, &g_tpw[TPW_N]);
+    // A reached hook comes back (a re-arm): a new registration, owed nothing.
+    poll_waiter_list_unregister(&g_tpw[TPW_M - 1]);
+    g_tpw[TPW_M - 1].ready = false;
+    poll_waiter_list_register(l, &g_tpw[TPW_M - 1]);
+}
+
+void test_poll_wake_batches_owe_only_older_hooks(void) {
+    tpw_setup(TPW_M);
+    g_poll_wake_batch_hook = tpw_churn_once;
+    poll_waiter_list_wake(&g_tpw_list);
+    g_poll_wake_batch_hook = NULL;
+
+    TEST_EXPECT_EQ(g_tpw_batches, 2u, "the walk took three batches");
+    TEST_ASSERT(!g_tpw[0].ready, "a hook that left before its reach was not reached");
+    TEST_ASSERT(!g_tpw[TPW_N].ready, "a hook registered mid-walk was not reached (NoStray)");
+    TEST_ASSERT(!g_tpw[TPW_M - 1].ready, "a re-registered hook was not reached twice");
+    u32 reached = 0;
+    for (u32 i = 1; i < TPW_M - 1; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    TEST_EXPECT_EQ(reached, TPW_M - 2u, "every other hook it owed was reached (Covered)");
+    tpw_teardown();
+}
+
+static u32 g_tpw_depth;
+
+static void tpw_nested_walk(struct poll_waiter_list *l) {
+    if (g_tpw_depth != 0) return;
+    if (g_tpw_batches++ != 0) return;
+    for (u32 i = 0; i < TPW_M; i++) g_tpw[i].ready = false;
+    g_tpw_depth = 1;
+    poll_waiter_list_wake(l);       // steps over the outer walk's bookmark
+    g_tpw_depth = 0;
+    u32 reached = 0;
+    for (u32 i = 0; i < TPW_M; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    if (reached != TPW_M) g_tpw_ok = false;
+}
+
+void test_poll_wake_steps_over_another_walks_bookmark(void) {
+    tpw_setup(TPW_M);
+    g_tpw_depth = 0;
+    g_poll_wake_batch_hook = tpw_nested_walk;
+    poll_waiter_list_wake(&g_tpw_list);
+    g_poll_wake_batch_hook = NULL;
+
+    TEST_ASSERT(g_tpw_batches >= 1u, "the outer walk parked at least once");
+    TEST_ASSERT(g_tpw_ok, "a walk begun while another was parked reached every hook");
+    TEST_EXPECT_EQ(poll_waiter_list_count_for_test(&g_tpw_list), TPW_M,
+        "both bookmarks left with their walks");
+    tpw_teardown();
+}
+
+static void tpw_drain_all(struct poll_waiter_list *l) {
+    if (g_tpw_batches++ != 0) return;
+    for (u32 i = 0; i < TPW_M; i++) poll_waiter_list_unregister(&g_tpw[i]);
+    // Only the walk's own bookmark is left.
+    if (!poll_waiter_list_empty(l)) g_tpw_ok = false;
+    if (poll_waiter_list_count_for_test(l) != 0) g_tpw_ok = false;
+}
+
+void test_poll_wake_bookmark_alone_reads_empty(void) {
+    tpw_setup(TPW_M);
+    g_poll_wake_batch_hook = tpw_drain_all;
+    poll_waiter_list_wake(&g_tpw_list);
+    g_poll_wake_batch_hook = NULL;
+
+    TEST_EXPECT_EQ(g_tpw_batches, 1u, "the walk parked once, then found the list drained");
+    TEST_ASSERT(g_tpw_ok, "a list holding only a bookmark reads empty");
+    TEST_ASSERT(poll_waiter_list_empty(&g_tpw_list), "and the bookmark left with the walk");
+    tpw_teardown();
+}
+
+// One hook per list per call: the same fd twice parks with one hook on the
+// ring's list, and both entries report the readiness.
+static void consumer_poll_twice_entry(void *arg) {
+    (void)arg;
+    struct pollfd pfds[2] = {
+        { .fd = g_pollee_fd, .events = POLLIN, .revents = 0 },
+        { .fd = g_pollee_fd, .events = POLLIN, .revents = 0 },
+    };
+    s64 r = sys_poll_for_proc(g_pollee_proc, pfds, 2, -1);
+    g_poll_revents = (s16)(pfds[0].revents & pfds[1].revents);
+    __atomic_store_n(&g_poll_result, r, __ATOMIC_RELEASE);
+}
+
+void test_poll_one_hook_per_list_per_call(void) {
+    struct Proc *p = make_test_proc();
+    struct Spoor *rd = NULL, *wr = NULL;
+    TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "pipe_create");
+    hidx_t hrd = install_spoor(p, rd, RIGHT_READ);
+    hidx_t hwr = install_spoor(p, wr, RIGHT_WRITE);
+    TEST_ASSERT(hrd >= 0 && hwr >= 0, "fds installed");
+
+    g_pollee_proc  = p;
+    g_pollee_fd    = hrd;
+    g_poll_result  = -999;
+    g_poll_revents = 0;
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_twice_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot), "consumer SLEEPING in poll");
+    TEST_EXPECT_EQ(pipe_poll_hooks_for_test(rd), 1u,
+        "one hook on the ring's list for two entries of one call");
+
+    static const u8 payload = 0x5A;
+    TEST_EXPECT_EQ(wr->dev->write(wr, &payload, 1, 0), 1L, "boot writes 1 byte");
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
+    TEST_EXPECT_EQ(g_poll_result, 2L, "both entries report ready");
+    TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN, "each entry's revents = POLLIN");
+    TEST_EXPECT_EQ(pipe_poll_hooks_for_test(rd), 0u, "the call left no hook");
+
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
+    drop_test_proc(p);
+}
+
+// Which hook the dedupe keeps, for two objects on one list (a pipe's read and
+// write ends share the ring's list). A write after the read end's sample starts
+// a walk that parks, past TDD_FILL hooks pushed ahead of the read end's, before
+// the write end registers; the write end's hook goes on at the head, behind the
+// walk. Only the EARLIER hook is still ahead of that walk, so dropping it
+// instead of the later one leaves the poller asleep with the byte unread.
+#define TDD_FILL POLL_WAKE_BATCH
+static struct Rendez      g_tdd_fill_r[TDD_FILL];
+static struct poll_waiter g_tdd_fill[TDD_FILL];
+static struct Spoor      *g_tdd_rd;
+static struct Spoor      *g_tdd_wr;
+static hidx_t             g_tdd_fd_wr;
+static struct Thread     *g_tdd_writer;
+static volatile bool      g_tdd_go, g_tdd_parked, g_tdd_released, g_tdd_writer_exited;
+static volatile u32       g_tdd_batches, g_tdd_hooks_at_release;
+static volatile bool      g_tdd_staged;
+
+static bool tdd_wait(volatile bool *flag) {
+    u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (!__atomic_load_n(flag, __ATOMIC_ACQUIRE)) {
+        if (timer_now_ns() >= deadline) return false;
+        sched();
+    }
+    return true;
+}
+
+static void tdd_scan(u64 i) {
+    struct Proc *poller = __atomic_load_n(&g_poll_slot.proc, __ATOMIC_ACQUIRE);
+    if (!poller || current_thread()->proc != poller || g_tdd_staged) return;
+    if (i == 0) {
+        for (u32 k = 0; k < TDD_FILL; k++)
+            (void)g_tdd_rd->dev->poll(g_tdd_rd, POLLIN, &g_tdd_fill[k]);
+        __atomic_store_n(&g_tdd_go, true, __ATOMIC_RELEASE);
+        (void)tdd_wait(&g_tdd_parked);
+        return;
+    }
+    g_tdd_hooks_at_release = pipe_poll_hooks_for_test(g_tdd_rd);
+    g_tdd_staged = true;
+    __atomic_store_n(&g_tdd_released, true, __ATOMIC_RELEASE);
+}
+
+static void tdd_batch(struct poll_waiter_list *l) {
+    (void)l;
+    if (current_thread() != g_tdd_writer) return;
+    g_tdd_batches++;
+    __atomic_store_n(&g_tdd_parked, true, __ATOMIC_RELEASE);
+    (void)tdd_wait(&g_tdd_released);
+}
+
+static void tdd_writer_entry(void) {
+    if (tdd_wait(&g_tdd_go)) {
+        static const u8 byte = 0x5A;
+        (void)g_tdd_wr->dev->write(g_tdd_wr, &byte, 1, 0);
+    }
+    test_kthread_park_terminal(&g_tdd_writer_exited);
+}
+
+static void consumer_poll_both_ends_entry(void *arg) {
+    (void)arg;
+    struct pollfd pfds[2] = {
+        { .fd = g_pollee_fd, .events = POLLIN, .revents = 0 },
+        { .fd = g_tdd_fd_wr, .events = 0,      .revents = 0 },
+    };
+    s64 r = sys_poll_for_proc(g_pollee_proc, pfds, 2, -1);
+    g_poll_revents = pfds[0].revents;
+    __atomic_store_n(&g_poll_result, r, __ATOMIC_RELEASE);
+}
+
+void test_poll_dedupe_keeps_the_earlier_hook(void) {
+    struct Proc *p = make_test_proc();
+    struct Spoor *rd = NULL, *wr = NULL;
+    TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "pipe_create");
+    hidx_t hrd = install_spoor(p, rd, RIGHT_READ);
+    hidx_t hwr = install_spoor(p, wr, RIGHT_WRITE);
+    TEST_ASSERT(hrd >= 0 && hwr >= 0, "fds installed");
+    for (u32 k = 0; k < TDD_FILL; k++) {
+        rendez_init(&g_tdd_fill_r[k]);
+        poll_waiter_init(&g_tdd_fill[k], &g_tdd_fill_r[k]);
+    }
+
+    g_tdd_rd = rd; g_tdd_wr = wr; g_tdd_fd_wr = hwr;
+    g_pollee_proc = p; g_pollee_fd = hrd;
+    g_poll_result = -999; g_poll_revents = 0;
+    g_tdd_go = g_tdd_parked = g_tdd_released = g_tdd_writer_exited = false;
+    g_tdd_staged = false; g_tdd_batches = 0; g_tdd_hooks_at_release = 0;
+    g_tdd_writer = test_kthread_create(tdd_writer_entry);
+    TEST_ASSERT(g_tdd_writer != NULL, "thread_create");
+    // The hooks go in before the poller starts: its first scan is tdd_scan's.
+    g_poll_scan_hook = tdd_scan;
+    g_poll_wake_batch_hook = tdd_batch;
+    if (!test_dying_start(&g_poll_slot, consumer_poll_both_ends_entry, NULL,
+                          /*dead_now=*/false)) {
+        g_poll_scan_hook = NULL;
+        g_poll_wake_batch_hook = NULL;
+        thread_free(g_tdd_writer);      // never readied: nothing else holds it
+        g_tdd_writer = NULL;
+        TEST_ASSERT(false, "start the poller");
+    }
+    ready(g_tdd_writer);
+
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
+    bool woke = __atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999;
+    g_poll_scan_hook = NULL;
+    g_poll_wake_batch_hook = NULL;
+    __atomic_store_n(&g_tdd_released, true, __ATOMIC_RELEASE);
+    if (!woke) {
+        static const u8 again = 0x5B;   // a fresh walk from the head frees it
+        (void)wr->dev->write(wr, &again, 1, 0);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
+    }
+    bool joined = test_kthread_join_free(g_tdd_writer, &g_tdd_writer_exited);
+    if (!poll_reap()) joined = false;
+    for (u32 k = 0; k < TDD_FILL; k++) poll_waiter_list_unregister(&g_tdd_fill[k]);
+    if (!joined) return;
+
+    TEST_ASSERT(g_tdd_parked && g_tdd_batches == 1u,
+        "the write's walk parked once, behind the hooks ahead of the read end's");
+    TEST_EXPECT_EQ(g_tdd_hooks_at_release, TDD_FILL + 1u,
+        "the write end's hook was dropped: one of this call's hooks is listed");
+    TEST_ASSERT(woke, "the walk begun before the second registration woke the poller");
+    TEST_EXPECT_EQ(g_poll_result, 1L, "the read end reports ready");
+    TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN, "with POLLIN");
+    TEST_EXPECT_EQ(pipe_poll_hooks_for_test(rd), 0u, "nothing is left on the ring's list");
+    drop_test_proc(p);
+}
+
+// =============================================================================
+// Walks owed under the table lock (vote 13; specs/poll_owed.tla).
+// =============================================================================
+
+
+static struct poll_owed g_tpo;
+static bool g_tpo_irqs_were_on;
+
+// Between two batches of the owed walk: the table lock is not held (IRQs are
+// as they were before it was taken), and the walk's bookmark is listed -- the
+// pin proc_free waits out.
+static void tpo_check_batch(struct poll_waiter_list *l) {
+    g_tpw_batches++;
+    if (proc_table_held_for_test()) g_tpw_ok = false;
+    if (g_tpo_irqs_were_on && irqs_masked()) g_tpw_ok = false;
+    if (poll_waiter_list_marks_for_test(l) != 1u) g_tpw_ok = false;
+}
+
+void test_poll_owed_walk_runs_at_the_table_release(void) {
+    tpw_setup(TPW_N);
+    poll_owed_init(&g_tpo, &g_tpw_list);
+    g_tpo_irqs_were_on = !irqs_masked();
+    TEST_ASSERT(g_tpo_irqs_were_on, "the test runs with IRQs on (else the IRQ check is empty)");
+    g_poll_wake_batch_hook = tpo_check_batch;
+
+    irq_state_t s = proc_table_lock_acquire();
+    proc_wake_or_owe(&g_tpo);
+    proc_wake_or_owe(&g_tpo);
+    bool owed = g_tpo.chain == &current_thread()->table_owed;
+    bool once = current_thread()->table_owed.head == &g_tpo && g_tpo.next == NULL;
+    u32 reached_held = 0;
+    for (u32 i = 0; i < TPW_N; i++) reached_held += g_tpw[i].ready ? 1u : 0u;
+    proc_table_lock_release(s);
+    g_poll_wake_batch_hook = NULL;
+
+    TEST_ASSERT(owed, "an event under the table lock owes the walk to the holder");
+    TEST_ASSERT(once, "a second event owes nothing more (the record is chained once)");
+    TEST_EXPECT_EQ(reached_held, 0u, "nothing was walked under the lock");
+    u32 reached = 0;
+    for (u32 i = 0; i < TPW_N; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    TEST_EXPECT_EQ(reached, TPW_N, "the release walked every hook");
+    TEST_EXPECT_EQ(g_tpw_batches, (TPW_N - 1u) / POLL_WAKE_BATCH,
+        "one walk, in batches");
+    TEST_ASSERT(g_tpw_ok, "between batches: unlocked, IRQs on, the bookmark listed");
+    TEST_ASSERT(g_tpo.chain == NULL && current_thread()->table_owed.head == NULL,
+        "nothing is owed after the release (ChainDrained)");
+    TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(&g_tpw_list), 0u,
+        "the bookmark left with the walk");
+
+    // Without the lock the same call walks at once.
+    for (u32 i = 0; i < TPW_N; i++) g_tpw[i].ready = false;
+    proc_wake_or_owe(&g_tpo);
+    reached = 0;
+    for (u32 i = 0; i < TPW_N; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    TEST_EXPECT_EQ(reached, TPW_N, "unlocked, the walk runs in the call");
+    TEST_ASSERT(g_tpo.chain == NULL, "and owes nothing");
+    tpw_teardown();
+}
+
+void test_poll_owed_records_chain_once_and_cancel(void) {
+    poll_waiter_list_init(&g_tpw_list);
+    struct poll_owed_chain c = { NULL }, c2 = { NULL };
+    struct poll_owed a, b, d;
+    poll_owed_init(&a, &g_tpw_list);
+    poll_owed_init(&b, &g_tpw_list);
+    poll_owed_init(&d, &g_tpw_list);
+
+    poll_owe(&c, &a);
+    poll_owe(&c, &b);
+    poll_owe(&c, &a);           // owed already: stays where it is
+    poll_owe(&c2, &a);          // even on another chain
+    TEST_ASSERT(c.head == &b && b.next == &a && a.prev == &b && a.next == NULL,
+        "a record is chained once");
+    TEST_ASSERT(a.chain == &c && c2.head == NULL, "a record owed elsewhere is not re-chained");
+
+    poll_owe(&c, &d);           // d, b, a
+    poll_owed_cancel(&b);       // the middle
+    TEST_ASSERT(c.head == &d && d.next == &a && a.prev == &d && b.chain == NULL,
+        "a cancel unlinks from the middle");
+    poll_owed_cancel(&b);       // idempotent
+    poll_owed_cancel(&d);       // the head
+    TEST_ASSERT(c.head == &a && a.prev == NULL, "a cancel unlinks the head");
+
+    struct poll_waiter mark;
+    struct poll_waiter_list *l = poll_owed_begin(&c, &mark);
+    TEST_ASSERT(l == &g_tpw_list && a.chain == NULL && c.head == NULL,
+        "begin pops the record and returns its list");
+    TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(l), 1u, "with the bookmark listed");
+    poll_waiter_list_wake_from(l, &mark);
+    TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(l), 0u, "the finished walk unlisted it");
+    TEST_ASSERT(poll_owed_begin(&c, &mark) == NULL, "nothing owed: begin returns NULL");
+}
+
+void test_poll_owed_walk_owes_only_hooks_behind_the_bookmark(void) {
+    tpw_setup(TPW_M);
+    struct poll_owed_chain c = { NULL };
+    poll_owed_init(&g_tpo, &g_tpw_list);
+    poll_owe(&c, &g_tpo);
+    struct poll_waiter mark;
+    struct poll_waiter_list *l = poll_owed_begin(&c, &mark);
+    // Registered after the walk began: in front of the bookmark.
+    poll_waiter_list_register(&g_tpw_list, &g_tpw[TPW_N]);
+    poll_waiter_list_wake_from(l, &mark);
+
+    u32 reached = 0;
+    for (u32 i = 0; i < TPW_M; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    TEST_EXPECT_EQ(reached, TPW_M, "every hook listed at the begin was reached");
+    TEST_ASSERT(!g_tpw[TPW_N].ready, "a hook registered after the begin was not (NoStray)");
+    TEST_EXPECT_EQ(poll_waiter_list_count_for_test(&g_tpw_list), TPW_M + 1u,
+        "every hook stays listed");
+    TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(&g_tpw_list), 0u, "the bookmark left");
+    tpw_teardown();
+}
+
+void test_poll_notes_post_under_the_table_lock_owes_its_walk(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL && p->notes != NULL, "proc_alloc with a notes queue");
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    poll_waiter_list_register(&p->notes->poll_list, &pw);
+
+    irq_state_t s = proc_table_lock_acquire();
+    int rc = notes_post(p, "pipe", 1u, NULL, true);
+    bool owed = p->notes->owed.chain != NULL;
+    bool early = pw.ready;
+    proc_table_lock_release(s);
+    TEST_EXPECT_EQ(rc, 0, "the post landed");
+    TEST_ASSERT(owed, "a post under the table lock owes the queue's walk");
+    TEST_ASSERT(!early, "and walks nothing under it");
+    TEST_ASSERT(pw.ready, "the release walked it");
+    TEST_ASSERT(p->notes->owed.chain == NULL, "nothing is owed after");
+
+    pw.ready = false;
+    TEST_EXPECT_EQ(notes_post(p, "pipe", 2u, NULL, true), 0, "an unlocked post");
+    TEST_ASSERT(pw.ready && p->notes->owed.chain == NULL, "walks in the call");
+
+    poll_waiter_list_unregister(&pw);
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+}
+
+// The child chains its own records on a chain no thread drains, then exits:
+// only the reap's cancel takes them off, and proc_free extincts on a record
+// still chained.
+static struct poll_owed_chain g_tpo_stray;
+static volatile u32 g_tpo_child_ran;
+
+static void tpo_child_owes_then_exits(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    irq_state_t s = proc_table_lock_acquire();
+    poll_owe(&g_tpo_stray, &self->child_owed);
+    poll_owe(&g_tpo_stray, &self->notes->owed);
+    proc_table_lock_release(s);
+    g_tpo_child_ran = 1;
+    exits("ok");
+}
+
+void test_poll_reap_cancels_the_walks_owed_to_a_proc(void) {
+    g_tpo_stray.head = NULL;
+    g_tpo_child_ran = 0;
+    int pid = rfork(RFPROC, tpo_child_owes_then_exits, NULL);
+    TEST_ASSERT(pid > 0, "rfork");
+    int status = -1;
+    TEST_EXPECT_EQ(wait_pid(&status), pid, "the child was reaped and freed");
+    TEST_EXPECT_EQ(g_tpo_child_ran, 1u, "the child chained its records");
+    TEST_ASSERT(g_tpo_stray.head == NULL, "the reap took both off their chain");
+}
+
+// The console episode's wake (P-d): its four list walks are owed when the
+// transition runs under the table lock, as every production transition does.
+void test_poll_cons_episode_walks_owed_under_the_table_lock(void) {
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    poll_waiter_list_register(cons_test_episode_waiters(), &pw);
+
+    irq_state_t s = proc_table_lock_acquire();
+    cons_test_episode_wake_all();
+    u32 owed = 0;
+    for (struct poll_owed *o = current_thread()->table_owed.head; o; o = o->next) owed++;
+    bool early = pw.ready;
+    proc_table_lock_release(s);
+
+    TEST_EXPECT_EQ(owed, 4u, "a transition under the table lock owes all four console walks");
+    TEST_ASSERT(!early, "and walks none of them under it");
+    TEST_ASSERT(pw.ready, "the release walked them");
+    TEST_ASSERT(current_thread()->table_owed.head == NULL, "nothing is owed after");
+    poll_waiter_list_unregister(&pw);
+}
+
+// =============================================================================
+// Walks deferred past a deferring lock (vote 13; specs/poll_defer.tla). The
+// tests count the deferring locks with poll_defer_enter/exit directly, as
+// client_lock and dpl_lock do around their spinlocks.
+// =============================================================================
+
+static struct poll_deferred g_tpd;
+
+// Between two batches of the drained walk: no deferring lock is counted, IRQs
+// are as before, and the walk's bookmark is listed (what poll_deferred_await
+// waits out).
+static void tpd_check_batch(struct poll_waiter_list *l) {
+    g_tpw_batches++;
+    if (current_thread()->defer_depth != 0) g_tpw_ok = false;
+    if (irqs_masked()) g_tpw_ok = false;
+    if (poll_waiter_list_marks_for_test(l) != 1u) g_tpw_ok = false;
+}
+
+static u32 tpd_reached(u32 n) {
+    u32 reached = 0;
+    for (u32 i = 0; i < n; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    return reached;
+}
+
+void test_poll_deferred_walk_runs_at_the_outermost_release(void) {
+    tpw_setup(TPW_N);
+    poll_deferred_init(&g_tpd, &g_tpw_list, NULL, NULL);
+    struct Thread *t = current_thread();
+    TEST_ASSERT(!irqs_masked(), "the test runs with IRQs on (else the IRQ check is empty)");
+    g_poll_wake_batch_hook = tpd_check_batch;
+
+    poll_defer_enter();                 // the poll lock
+    poll_defer_enter();                 // a client's lock inside it
+    poll_wake_deferred(&g_tpd);
+    poll_wake_deferred(&g_tpd);
+    bool owed = g_tpd.chain == &t->lock_owed;
+    bool once = t->lock_owed.head == &g_tpd && g_tpd.next == NULL;
+    u32 reached_held = tpd_reached(TPW_N);
+    poll_defer_exit();                  // the inner release
+    bool still_owed = g_tpd.chain == &t->lock_owed;
+    u32 reached_inner = tpd_reached(TPW_N);
+    poll_defer_exit();                  // the outermost
+    g_poll_wake_batch_hook = NULL;
+
+    TEST_ASSERT(owed, "an event inside a deferring lock owes the walk to the thread");
+    TEST_ASSERT(once, "a second event owes nothing more (the record is chained once)");
+    TEST_EXPECT_EQ(reached_held, 0u, "nothing was walked inside the locks");
+    TEST_ASSERT(still_owed, "the inner release does not drain (NoWalkUnderLock)");
+    TEST_EXPECT_EQ(reached_inner, 0u, "and walks nothing");
+    TEST_EXPECT_EQ(tpd_reached(TPW_N), TPW_N, "the outermost release walked every hook");
+    TEST_EXPECT_EQ(g_tpw_batches, (TPW_N - 1u) / POLL_WAKE_BATCH, "one walk, in batches");
+    TEST_ASSERT(g_tpw_ok, "between batches: no lock counted, IRQs on, the bookmark listed");
+    TEST_ASSERT(g_tpd.chain == NULL && t->lock_owed.head == NULL && t->defer_depth == 0,
+        "nothing is owed after the release (ChainDrained)");
+    TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(&g_tpw_list), 0u,
+        "the bookmark left with the walk");
+
+    // Outside every deferring lock the same call walks at once.
+    for (u32 i = 0; i < TPW_N; i++) g_tpw[i].ready = false;
+    poll_wake_deferred(&g_tpd);
+    TEST_EXPECT_EQ(tpd_reached(TPW_N), TPW_N, "unlocked, the walk runs in the call");
+    TEST_ASSERT(g_tpd.chain == NULL, "and owes nothing");
+    tpw_teardown();
+}
+
+// The dev9p poll lock defers through its own wrappers: an event under it owes
+// the walk, and the walk runs at its release with no lock counted on this
+// thread -- the spin lock dropped before the drain, not after.
+static bool g_tdl_owed;
+static u32  g_tdl_reached_held;
+static bool g_tdl_counted;
+
+static void tdl_owe(void *arg) {
+    struct poll_deferred *d = (struct poll_deferred *)arg;
+    poll_wake_deferred(d);
+    g_tdl_owed = d->chain == &current_thread()->lock_owed;
+    g_tdl_reached_held = tpd_reached(TPW_N);
+}
+
+static void tdl_check_batch(struct poll_waiter_list *l) {
+    tpd_check_batch(l);
+    if (current_thread()->preempt_count != 0u) g_tdl_counted = true;
+}
+
+void test_poll_dev9p_poll_lock_defers_its_walks(void) {
+    tpw_setup(TPW_N);
+    poll_deferred_init(&g_tpd, &g_tpw_list, NULL, NULL);
+    TEST_ASSERT(!irqs_masked(), "the test runs with IRQs on (else the IRQ check is empty)");
+    g_tdl_owed = false; g_tdl_reached_held = 0; g_tdl_counted = false;
+    g_poll_wake_batch_hook = tdl_check_batch;
+    dev9p_poll_test_under_lock(tdl_owe, &g_tpd);
+    g_poll_wake_batch_hook = NULL;
+
+    TEST_ASSERT(g_tdl_owed, "an event under the poll lock owes its walk to the thread");
+    TEST_EXPECT_EQ(g_tdl_reached_held, 0u, "nothing was walked under the lock");
+    TEST_EXPECT_EQ(tpd_reached(TPW_N), TPW_N, "the release walked every hook");
+    TEST_EXPECT_EQ(g_tpw_batches, (TPW_N - 1u) / POLL_WAKE_BATCH, "one walk, in batches");
+    TEST_ASSERT(!g_tdl_counted, "between batches this thread counts no lock (unlocked first)");
+    TEST_ASSERT(g_tpw_ok, "between batches: depth 0, IRQs on, the bookmark listed");
+    TEST_ASSERT(g_tpd.chain == NULL && current_thread()->lock_owed.head == NULL &&
+                current_thread()->defer_depth == 0, "nothing is owed after the release");
+    tpw_teardown();
+}
+
+// A REF owner's test double: a count, and a put that checks the walk it ends
+// is over.
+static int  g_tpd_ref;
+static u32  g_tpd_puts;
+static bool g_tpd_put_after_walk;
+
+static bool tpd_tryget(void *owner) {
+    if (owner != &g_tpd_ref || g_tpd_ref <= 0) return false;
+    g_tpd_ref++;
+    return true;
+}
+
+static void tpd_put(void *owner) {
+    if (owner != &g_tpd_ref) return;
+    g_tpd_ref--;
+    g_tpd_puts++;
+    g_tpd_put_after_walk = tpd_reached(TPW_M) == TPW_M &&
+                           poll_waiter_list_marks_for_test(&g_tpw_list) == 0u;
+}
+
+static const struct poll_defer_ops g_tpd_ops = { .tryget = tpd_tryget, .put = tpd_put };
+
+void test_poll_deferred_ref_owner_holds_a_ref_across_the_walk(void) {
+    tpw_setup(TPW_M);
+    poll_deferred_init(&g_tpd, &g_tpw_list, &g_tpd_ops, &g_tpd_ref);
+    g_tpd_ref = 1;                      // the transport's
+    g_tpd_puts = 0;
+    g_tpd_put_after_walk = false;
+
+    poll_defer_enter();
+    poll_wake_deferred(&g_tpd);
+    poll_wake_deferred(&g_tpd);
+    int held = g_tpd_ref;
+    g_tpd_ref--;                        // the transport's close drops its own
+    poll_defer_exit();
+    TEST_EXPECT_EQ(held, 2, "the owe took one reference, once");
+    TEST_EXPECT_EQ(g_tpd_puts, 1u, "the walk's end dropped it");
+    TEST_ASSERT(g_tpd_put_after_walk, "after the walk was over, its bookmark gone");
+    TEST_EXPECT_EQ(g_tpd_ref, 0, "no reference leaked (RefExact)");
+    tpw_teardown();
+}
+
+// An owner already in its free has no poller: the owe that cannot take a
+// reference walks at once instead of chaining a record nothing pins.
+void test_poll_deferred_walks_a_dying_owner_at_once(void) {
+    tpw_setup(TPW_M);
+    poll_deferred_init(&g_tpd, &g_tpw_list, &g_tpd_ops, &g_tpd_ref);
+    g_tpd_ref = 0;
+    g_tpd_puts = 0;
+    poll_defer_enter();
+    poll_wake_deferred(&g_tpd);
+    bool chained = g_tpd.chain != NULL;
+    u32 reached = tpd_reached(TPW_M);
+    poll_defer_exit();
+    TEST_ASSERT(!chained, "nothing was chained");
+    TEST_EXPECT_EQ(reached, TPW_M, "the walk ran in the call");
+    TEST_EXPECT_EQ(g_tpd_puts, 0u, "and dropped nothing it never took");
+    TEST_EXPECT_EQ(g_tpd_ref, 0, "the count was left alone");
+    tpw_teardown();
+}
+
+// A WAIT owner's free waits out a walk another thread owes it. The child owes
+// the walk and then holds its deferring lock for TPD_HOLD_NS before draining:
+// an await that returned before the drain would find the hooks unreached.
+#define TPD_HOLD_NS (20ull * 1000ull * 1000ull)
+static volatile u32 g_tpd_owed;
+static volatile u32 g_tpd_go;
+
+static void tpd_child_owes_then_drains(void *arg) {
+    (void)arg;
+    poll_defer_enter();
+    poll_wake_deferred(&g_tpd);
+    __atomic_store_n(&g_tpd_owed, 1u, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_tpd_go, __ATOMIC_ACQUIRE)) sched();
+    u64 t0 = timer_now_ns();
+    while (timer_now_ns() - t0 < TPD_HOLD_NS) sched();
+    poll_defer_exit();
+    exits("ok");
+}
+
+void test_poll_deferred_await_waits_out_an_owed_walk(void) {
+    tpw_setup(TPW_M);
+    poll_deferred_init(&g_tpd, &g_tpw_list, NULL, NULL);
+    g_tpd_owed = 0;
+    g_tpd_go = 0;
+    int pid = rfork(RFPROC, tpd_child_owes_then_drains, NULL);
+    TEST_ASSERT(pid > 0, "rfork");
+    while (!__atomic_load_n(&g_tpd_owed, __ATOMIC_ACQUIRE)) sched();
+    bool owed = g_tpd.chain != NULL;
+    __atomic_store_n(&g_tpd_go, 1u, __ATOMIC_RELEASE);
+    poll_deferred_await(&g_tpd);
+    u32 reached = tpd_reached(TPW_M);
+    bool clear = g_tpd.chain == NULL && poll_waiter_list_marks_for_test(&g_tpw_list) == 0u;
+    int status = -1;
+    TEST_EXPECT_EQ(wait_pid(&status), pid, "the child was reaped");
+    TEST_ASSERT(owed, "the child owed the walk before the await began");
+    TEST_EXPECT_EQ(reached, TPW_M, "the await returned only after the owed walk was over");
+    TEST_ASSERT(clear, "with the record off every chain and no bookmark listed");
+    tpw_teardown();
+}
+
+// A srvconn send under a client's lock (the client holds c->lock across its
+// transport's send) owes the poll_list walk and holds the conn across it.
+void test_poll_srvconn_send_under_a_client_lock_owes_its_walk(void) {
+    struct SrvConn *cn = srvconn_create(0, 1, PRINCIPAL_INVALID, false, 0,
+                                        PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    TEST_ASSERT(cn != NULL, "srvconn_create");
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    poll_waiter_list_register(&cn->poll_list, &pw);
+
+    u8 frame[16] = { 16, 0, 0, 0 };
+    poll_defer_enter();
+    long put = srvconn_client_send_frame(cn, frame, (long)sizeof(frame));
+    bool owed = cn->poll_owed.chain != NULL;
+    bool early = pw.ready;
+    int held = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
+    poll_defer_exit();
+    TEST_EXPECT_EQ(put, (long)sizeof(frame), "the frame went in");
+    TEST_ASSERT(owed, "the send under the lock owed the conn's walk");
+    TEST_ASSERT(!early, "and walked nothing under it");
+    TEST_EXPECT_EQ(held, 2, "the owed walk holds a conn reference");
+    TEST_ASSERT(pw.ready, "the release walked it");
+    TEST_EXPECT_EQ(__atomic_load_n(&cn->ref, __ATOMIC_RELAXED), 1, "and dropped the reference");
+    poll_waiter_list_unregister(&pw);
+    srvconn_unref(cn);
+}
+
+// p9_client_close: the transport's close tears the conn down and drops its
+// reference under c->lock. The walks the teardown owes keep the conn alive,
+// and the drain's last put frees it, after the lock.
+void test_poll_srvconn_close_under_a_client_lock_outlives_its_walks(void) {
+    struct SrvConn *cn = srvconn_create(0, 1, PRINCIPAL_INVALID, false, 0,
+                                        PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    TEST_ASSERT(cn != NULL, "srvconn_create");
+    struct Rendez r[4];
+    struct poll_waiter pw[4];
+    struct poll_waiter_list *lists[4] = {
+        &cn->c2s.role_waiters, &cn->s2c.role_waiters, &cn->poll_list, &cn->room_list };
+    for (u32 i = 0; i < 4u; i++) {
+        rendez_init(&r[i]);
+        poll_waiter_init(&pw[i], &r[i]);
+        poll_waiter_list_register(lists[i], &pw[i]);
+    }
+    u64 freed0 = srvconn_total_freed();
+    poll_defer_enter();
+    srvconn_teardown(cn);
+    u32 owed = 0;
+    for (struct poll_deferred *d = current_thread()->lock_owed.head; d; d = d->next) owed++;
+    int held = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
+    bool early = pw[0].ready || pw[1].ready || pw[2].ready || pw[3].ready;
+    // The pollers see the hangup and leave; then the transport's reference
+    // goes, which is not the last.
+    for (u32 i = 0; i < 4u; i++) poll_waiter_list_unregister(&pw[i]);
+    srvconn_unref(cn);
+    u64 freed_held = srvconn_total_freed();
+    poll_defer_exit();
+    TEST_ASSERT(!early, "the teardown under the lock walked nothing");
+    TEST_EXPECT_EQ(owed, 4u, "the teardown owed all four conn walks");
+    TEST_EXPECT_EQ(held, 5, "each owed walk holds a conn reference");
+    TEST_EXPECT_EQ(freed_held, freed0, "the owed walks kept the conn alive past its close");
+    TEST_EXPECT_EQ(srvconn_total_freed(), freed0 + 1u, "the drain's last put freed it");
+    TEST_ASSERT(current_thread()->lock_owed.head == NULL, "nothing is owed after");
+}
+
+// The pipe a 9P transport writes and hangs up under c->lock: the ring's walk
+// is owed, and the ring outlives both ends' closes until it is walked.
+void test_poll_pipe_hangup_under_a_client_lock_owes_its_walk(void) {
+    struct Spoor *rd = NULL, *wr = NULL;
+    TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "pipe_create");
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    short rev = rd->dev->poll(rd, POLLIN, &pw);
+    TEST_EXPECT_EQ(rev & (POLLIN | POLLHUP), 0, "an empty pipe is not ready; the hook is listed");
+
+    poll_defer_enter();
+    TEST_ASSERT(pipe_hangup_write(wr), "the hangup");
+    bool early = pw.ready;
+    poll_defer_exit();
+    TEST_ASSERT(!early, "the hangup under the lock walked nothing");
+    TEST_ASSERT(pw.ready, "the release walked the ring");
+    poll_waiter_list_unregister(&pw);
+
+    pw.ready = false;
+    (void)rd->dev->poll(rd, POLLIN, &pw);
+    u64 freed0 = pipe_total_freed();
+    poll_defer_enter();
+    spoor_clunk(wr);                    // owes the ring's walk: a poller is listed
+    poll_waiter_list_unregister(&pw);   // which leaves before its end closes
+    spoor_clunk(rd);
+    u64 freed_held = pipe_total_freed();
+    poll_defer_exit();
+    TEST_EXPECT_EQ(freed_held, freed0, "the owed walk kept the ring past both closes");
+    TEST_EXPECT_EQ(pipe_total_freed(), freed0 + 1u, "the drain's put freed it");
+}
+
+// The room hook a 9P transport files on its tx pipe: the hangup and the write
+// end's close under c->lock owe the room list's walk, and the owed walk holds
+// the ring until it ends. An empty wait list owes nothing.
+void test_poll_pipe_room_walk_under_a_client_lock_is_owed(void) {
+    struct Spoor *rd = NULL, *wr = NULL;
+    TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "premise: pipe_create");
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    bool fits = pipe_frame_fits(wr, 1, &pw);
+    bool listed = pipe_room_hooks_for_test(wr) == 1u && pipe_poll_hooks_for_test(wr) == 0u;
+    int refs0 = pipe_ring_refs_for_test(rd);
+
+    poll_defer_enter();
+    bool hung = pipe_hangup_write(wr);
+    u32 owed = 0;
+    for (struct poll_deferred *d = current_thread()->lock_owed.head; d; d = d->next) owed++;
+    bool early = pw.ready;
+    int refs_owed = pipe_ring_refs_for_test(rd);
+    poll_defer_exit();
+    bool walked = pw.ready;
+    int refs_walked = pipe_ring_refs_for_test(rd);
+
+    pw.ready = false;
+    poll_defer_enter();
+    spoor_clunk(wr);                    // owes the room walk again: the hook is listed
+    u32 owed2 = 0;
+    for (struct poll_deferred *d = current_thread()->lock_owed.head; d; d = d->next) owed2++;
+    int refs_closed = pipe_ring_refs_for_test(rd);
+    poll_waiter_list_unregister(&pw);   // which leaves before the walk
+    poll_defer_exit();
+    int refs_after = pipe_ring_refs_for_test(rd);
+    u64 freed0 = pipe_total_freed();
+    spoor_clunk(rd);
+    u64 freed1 = pipe_total_freed();
+
+    TEST_ASSERT(fits && listed, "premise: one hook, on the tx ring's room list alone");
+    TEST_EXPECT_EQ(refs0, 2, "premise: one ring reference per end");
+    TEST_ASSERT(hung, "premise: the hangup");
+    TEST_ASSERT(!early, "the hangup under the lock walked nothing");
+    TEST_EXPECT_EQ(owed, 1u, "it owed the room walk, and nothing for the empty wait list");
+    TEST_EXPECT_EQ(refs_owed, 3, "the owed walk holds a ring reference");
+    TEST_ASSERT(walked, "the release walked the room hook");
+    TEST_EXPECT_EQ(refs_walked, 2, "and dropped the reference");
+    TEST_EXPECT_EQ(owed2, 1u, "the write end's close under the lock owed the room walk");
+    TEST_EXPECT_EQ(refs_closed, 2, "the owed walk held the ring past that end's close");
+    TEST_EXPECT_EQ(refs_after, 1, "the release dropped it");
+    TEST_EXPECT_EQ(freed1, freed0 + 1u, "the read end's close freed the ring");
+}
+
+// Audit r1 F1: a free in a syscall body (never preempted) awaits a walk whose
+// drainer is a kthread preempted between two batches on the SAME CPU. An await
+// that only spins never lets the drainer back on -- the thread waited on
+// cannot run -- so it hangs; it must yield the CPU. Both threads are pinned to
+// one CPU so a peer cannot rescue the drainer.
+static struct Thread *volatile g_tpd_drainer;
+static volatile u32  g_tpd_parked;
+static volatile bool g_tpd_drainer_done;
+
+static void tpd_park_between_batches(struct poll_waiter_list *l) {
+    (void)l;
+    if (current_thread() != g_tpd_drainer) return;
+    if (__atomic_fetch_add(&g_tpd_parked, 1u, __ATOMIC_ACQ_REL) != 0) return;
+    sched();                            // runnable, its bookmark listed, off the CPU
+}
+
+static void tpd_drainer_entry(void) {
+    poll_defer_enter();
+    poll_wake_deferred(&g_tpd);
+    poll_defer_exit();                  // the drain parks once between batches
+    test_kthread_park_terminal(&g_tpd_drainer_done);
+}
+
+void test_poll_await_yields_to_a_drainer_on_its_cpu(void) {
+    tpw_setup(TPW_N);
+    poll_deferred_init(&g_tpd, &g_tpw_list, NULL, NULL);
+    struct Thread *me = current_thread();
+    bool was_pinned = me->cpu_pinned;
+    me->cpu_pinned = true;
+    g_tpd_parked = 0;
+    g_tpd_drainer_done = false;
+    struct Thread *k = test_kthread_create(tpd_drainer_entry);
+    TEST_ASSERT(k != NULL, "thread_create");
+    k->cpu_pinned = true;
+    g_tpd_drainer = k;
+    g_poll_wake_batch_hook = tpd_park_between_batches;
+    me->in_syscall = 1u;                // no timer preemption from here on
+    ready_on(smp_cpu_idx_self(), k);
+    while (!__atomic_load_n(&g_tpd_parked, __ATOMIC_ACQUIRE)) sched();
+    bool marked = poll_waiter_list_marks_for_test(&g_tpw_list) == 1u;
+    poll_deferred_await(&g_tpd);
+    u32 reached = tpd_reached(TPW_N);
+    me->in_syscall = 0u;
+    g_poll_wake_batch_hook = NULL;
+    me->cpu_pinned = was_pinned;
+    TEST_KTHREAD_JOIN(k, &g_tpd_drainer_done);
+    TEST_ASSERT(marked, "the drainer parked with its bookmark listed");
+    TEST_EXPECT_EQ(reached, TPW_N, "the await let the drainer finish its walk");
+    TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(&g_tpw_list), 0u, "the bookmark left");
+    tpw_teardown();
+}
+
+// The runner's claim on this suite's slot: a poller a failed test left is killed
+// and reaped by its sweep. A reaped poller leaves nothing listed (poll's sweep
+// unhooks on every exit), and what it polled is its test's own, never a later
+// test's, so there is no release: a failed test's Procs and objects are leaked,
+// not freed -- the srv registry or the console may still name them.
+bool test_poll_owns_thread(const struct test_dying *d) {
+    return d == &g_poll_slot;
 }

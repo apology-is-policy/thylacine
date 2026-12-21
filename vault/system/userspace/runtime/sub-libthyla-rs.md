@@ -4,6 +4,8 @@ type: sub
 title: "libthyla-rs — the native runtime: RAII over the handle table, one error type, and two invariants it makes unexpressible"
 parent: moc-userspace-runtime
 code:
+  - usr/lib/libthyla-rs/src/service_worker.rs
+  - usr/kaua-term-probe/src/service_owner.rs
   - usr/lib/libthyla-rs/src/alloc.rs
   - usr/lib/libthyla-rs/src/cap.rs
   - usr/lib/libthyla-rs/src/env.rs
@@ -21,10 +23,16 @@ code:
   - usr/lib/libthyla-rs/src/io.rs
   - usr/lib/libthyla-rs/src/jit.rs
   - usr/lib/libthyla-rs/src/loom.rs
+  - usr/lib/libthyla-rs/src/loom/ring_abi.rs
   - usr/lib/libthyla-rs/src/net.rs
   - usr/lib/libthyla-rs/src/notes.rs
   - usr/lib/libthyla-rs/src/poll.rs
+  - usr/lib/libthyla-rs/src/poll_worker.rs
+  - usr/lib/libthyla-rs/src/poll_worker/qualification.rs
+  - usr/kaua-term-probe/src/readiness_qualification.rs
+  - usr/lib/libthyla-rs/src/pty_observer.rs
   - usr/lib/libthyla-rs/src/process.rs
+  - usr/lib/libthyla-rs/src/procs.rs
   - usr/lib/libthyla-rs/src/rand.rs
   - usr/lib/libthyla-rs/src/sched.rs
   - usr/lib/libthyla-rs/src/territory.rs
@@ -43,8 +51,40 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-11-02
+updated: 2026-12-10
 ---
+## TooManyFilesInSystem (FT-2, 2026-11-30)
+
+`Error::TooManyFilesInSystem` maps errno 23 (`T_E_NFILE`, `ENFILE`) both ways and displays
+"too many files open in system": a 9P session's fid table is full of bound fids (ARCH
+21.12). Musl's `ENFILE` is the same 23, so Pouch programs read it unchanged.
+
+## TooManyOpenFiles (vote M75, 2026-12-10)
+
+`Error::TooManyOpenFiles` maps errno 24 (`T_E_MFILE`, `EMFILE`) both ways and displays
+"too many open files": the Proc's handle table has no free slot, which every
+installing call now answers (it read `Other(24)`, or `Io` where the kernel answered
+-1). Musl's `EMFILE` is the same 24.
+
+## Dedicated service owner (October 2)
+
+`ServiceWorker<S>` owns shared state, four nonblocking pipe FDs and a 128-KiB
+stack plus 4-KiB guard. Its child borrows those allocations until kernel clear-tid
+join. Setup waits five seconds past the worker's last notice, and explicit shutdown
+has a five-second bound; ambiguous join
+retains storage until Proc exit rather than freeing live memory. Drop emits no
+ordinary console write, which could park during SAK. Pipe bytes are coalesced
+wake hints; durable caller state and stop/status atomics carry meaning. Reads
+drain bounded 64-byte batches; EAGAIN on a write means a wake already exists.
+
+The API deliberately differs from PollWorker: the service owner runs protocol
+work itself and never borrows rendering state. Native tests cover progress while
+the UI waits, fault notice, joined/idempotent stop, partial-pipe FD rollback and
+16,384 wake hints. The explicit `poll-worker-test` feature also supplies service
+constructor/publication/loop fault hooks for opt-in probe images. Default builds
+contain no armed fault controls. Media failure tests now assert executor-driven
+Proc exit and registry repost, not PollWorker's old UI error seam.
+
 ## Purpose
 
 The runtime every *authored* Thylacine program stands on. The native half of
@@ -75,6 +115,10 @@ SRV_ACCEPT and SRV_PEER wrappers; it grants itself no authority in userspace.
 eighth class in `NoteClass::ALL`. The runtime does not mask it at startup (it
 masks only `pipe`), so a native program with no handler and no notes reader
 dies of a `term` by the kernel's default, as of an `interrupt`.
+
+**The `usr1` and `usr2` notes (2026-11-02).** `T_NOTE_BIT_USR1` is 8, `T_NOTE_BIT_USR2`
+is 9 and `T_NOTE_MASK_SUPPORTED` 0x3ff; `NoteClass::ALL` has ten classes. Bit positions
+are `u8` here, and every mask built from one shifts a `u64`, so nothing narrows them.
 
 **`notes::send` reports the kernel's reason (2026-10-14).** `SYS_POSTNOTE`
 answers errnos ([[dec-2026-10-14-postnote-errnos]]), and `send` maps them
@@ -233,6 +277,94 @@ the ported libc's splitter, and this — each getting it wrong differently. That
 is the argument for the principle: when N layers each normalize, they each
 normalize wrong, and the fix is not to fix N implementations but to have one.
 
+### A kernel-rendered file is read with one read
+
+devctl renders a `/ctl` leaf, and devproc most `/proc/<pid>` text files
+(status, sched, maps, cmdline, exe, cwd, imperium, account), WHOLE on every
+`read` and copies out from the caller's offset; nothing ties a second read to
+the first rendering. A reader that loops to end-of-file therefore mixes
+renderings whenever the file grew in between -- and it grows whenever a number
+in it gains a digit, which a running Proc's `CPU_NS` can do at any scheduler
+tick. `io::slurp` reads 8 KiB at a time, so it returns the first rendering
+followed by the tail of the second; `Read::read_to_end`, a ported program's
+stdio and Go's `os.ReadFile` read 1 KiB or less at a time, so their seams fall
+inside the table. `cat /ctl/procs` has been seen to end in such a fragment
+line, and `ps`, reading the same way, met a line it could not parse and fell
+back to its verbatim output (2026-11-11).
+
+`io::read_rendered` reads such a file with ONE read into a `RENDERED_MAX`
+buffer, twice `KERNEL_RENDER_MAX` (4096, devctl's `DEVCTL_READ_BUF`; devproc's
+`DEVPROC_READ_BUF` is 2048), and refuses a read that fills it (`OutOfRange`).
+Halcyon's `ctl_field` calls it. `procs::read_status` (under `ps`, prowl,
+srvfull-probe, Halcyon's loaded-systems list and diorama's parent walk),
+prowl's `read_ctl_file`, diorama's `read_native`, joey's status readers and the
+probes that parse such text (capacity-probe, cpubench, exec-probe, lsp-probe,
+u-job-test) do the same thing with one `read` into a buffer of their own, sized
+to the kernel's and without the refusal. A buffer only as large as the kernel's
+cannot tell a whole text from a cut one by its length, so `procs::field` and
+diorama's `parse_kv_dec` read only lines that end in a newline: a status cut
+at `ppid:    4` names no parent (host test `a_cut_last_line_is_no_field`).
+`read_rendered`'s host tests feed
+it a reader whose second read answers from a longer rendering (`read_rendered`
+returns the first, and `slurp` beside it returns the splice), a rendering of
+exactly `KERNEL_RENDER_MAX` bytes (returned whole), and a reader that fills
+any buffer (refused).
+
+Two `/proc/<pid>` files are NOT of this kind and must be read to end-of-file:
+`ns` and `environ` are served in windows. Each read returns the bytes from the
+caller's offset on -- at most 2048 of `ns`, ending at a line end, and at most
+8192 of `environ` -- so one read is one window. `ns`, `ls`'s mount realms and
+Halcyon's `root_source` read `ns` to the end (`io::slurp`, `slurp_capped`), and
+a listing without its `binds:` line was cut; `env` and joey's
+spawn-environment witness read `environ` to the end. The host test
+`a_windowed_file_needs_the_loop` shows `read_rendered` returning only the
+first window of such a file.
+
+A read longer than the kernel's 4 KiB stack scratch (`SYS_RW_STACK`) goes
+through a transient bounce buffer charged to the caller, and when that charge
+or its allocation is refused the kernel shortens the read to 4 KiB instead of
+failing it (`sys_read_handler`). 4 KiB still holds any whole rendering today's
+buffers produce. A render buffer grown past 4 KiB would break that: a
+shortened read would return a cut rendering that does not fill the 8 KiB
+buffer, so the refusal would not see it.
+
+The refusal never fires against today's kernel, and it is not a completeness
+check: when a table outgrows the kernel's own buffer the kernel drops whole
+rows and the read still looks complete (srvfull-probe checks the margin
+instead). A generic reader -- `cat`, a ported program's stdio -- still loops
+and can still show a spliced tail. Whether the kernel should hand a
+read-to-EOF reader one rendering (a length latched at the first read, or a
+per-open snapshot) is an open design question, not settled here.
+
+### The process set is read from `/proc` (`procs`)
+
+A program that reasons over EVERY Proc -- a listing, a monitor, "is there a
+Proc named X" -- does not read `/ctl/procs`: that table holds only the rows
+that fit one page, and it ends with a cut line when some
+did not. `procs::pids` lists `/proc`, whose directory is whole at any number of
+Procs (ascending pids), and `procs::read_status` takes one
+`/proc/<pid>/status` with one read into a `STATUS_MAX` (2048, devproc's
+`DEVPROC_READ_BUF`) buffer. `Row::parse` turns that text into the nine fields
+`/ctl/procs` prints (`None` when a field is missing or is not a number, `-`
+for a withheld `cpu_ns`), `row` and `list` compose the two. `ps`, prowl,
+srvfull-probe and Halcyon's loaded-systems list read rows; diorama reads the
+status itself for a parent pid.
+
+A row is one instant of its Proc. The set is not: a Proc that ends between the
+listing and its status read is skipped (`read_status` answers `None` when the
+open finds no such pid, and also when a read fails with an I/O error and a
+second open finds none; a read that is denied is an error), and one born after
+the listing passed its pid is seen by the next call.
+Pids are never reused, so no row is another Proc's. A status that is read but
+does not parse is an error (`Io`), never an absence. `field` matches a key at
+the start of a line only, so `pid` does not find `ppid`, and reads only lines
+that end in a newline.
+
+`list` costs the square of the set on today's kernel: one open and one read
+per Proc, and the kernel walks its Proc table under the table lock for each
+(the open's pid lookup, the read's walk), where one read of `/ctl/procs` was
+one walk. That belongs to the Proc table's locking (#62), not to this module.
+
 ### The 9P serving codec (`ninep`)
 
 `ninep` is the `no_std`/`no_alloc` 9P2000.L wire codec for a native program that
@@ -243,6 +375,23 @@ session state, no fid table, no tag allocation — those live in the server abov
 it. Only the server side landed; the client side (T-builders + R-parsers) is a
 mechanical mirror deferred until a native program needs to make *outgoing* 9P
 calls.
+
+Its `E_*` errnos are what a server answers in `Rlerror`. `E_STALE` is the one to use when
+a client must tell a dead handle from a lost link, since the kernel reads `E_BADF` as `EIO`
+(vote 66).
+
+It speaks every message the kernel's client sends (2026-11-14, for the Mac app's server,
+[[sub-mac-app-line]]), as well as the read side:
+- the creating and naming half: Tlcreate, Tmkdir, Tsymlink, Tmknod, Tlink, Trename, Trenameat
+  and Tunlinkat;
+- Treadlink, Tsetattr, Tstatfs and Tfsync, with Tlock and Tgetlock.
+Each layout is the kernel's builder's (`kernel/9p_wire.c`), field for field. A name such a
+message carries is one path element, never empty and at most 255 bytes, and the parser refuses
+any other. `build_rgetattr_attr` carries every Rgetattr field (times, blocks, rdev), and
+`build_rgetattr` is its case with those zero. Each reply has the exact length the kernel's
+strict parser takes (a host test per shape). A host test reads every message number the crate
+names against the kernel's header, so neither can move alone. Mutants of the layouts each turn
+a test red (aux-gate resid/ic-mut.py).
 
 It is a crate of its own, `usr/lib/ninep`, which libthyla-rs re-exports as
 `libthyla_rs::ninep`, so no caller names it differently. libthyla-rs cannot be
@@ -299,9 +448,10 @@ silicon) decode the emulated access.
 
 A plain `read_volatile` is functionally correct but lets LLVM choose the
 addressing mode; once the `#[inline(always)]` driver helpers fold into a
-register-dense caller, LLVM emits pre-indexed writeback (`str w, [x, #imm]!`) or
-unscaled `stur`/`ldur` — both `ISV=0`, which trips HVF's `assert(isv)` and kills
-the guest. This was #890, and its signature was that *kernel* virtio worked under
+register-dense caller, LLVM emits a writeback form (`str w, [x, #imm]!`) —
+`ISV=0`, which trips HVF's `assert(isv)` and kills the guest. (An unscaled
+`stur`/`ldur` has no writeback and does carry a syndrome: measured under HVF,
+2026-11-10.) This was #890, and its signature was that *kernel* virtio worked under
 HVF while *userspace* tripped: the kernel's out-of-line accessors stayed base-only
 (ISV=1) by construction, the inlined userspace ones did not. The primitives ship
 for all four widths (`mmio_read8`/`16`/`32`/`64` plus the writes) and are the
@@ -358,8 +508,12 @@ None crossing a boundary; every ABI record belongs to
   (`TSpawnExtEnv`, at +104, or at +120 after a cwd tail, each pairing one
   `#[repr(C)]` record). Its block is the caller's live `/env`, listed and read
   variable by variable from `/env` itself, so it needs no `/proc` in the
-  caller's namespace (a variable unset between the listing and its read is
-  skipped; any other failure fails `spawn`), with the calls applied in order --
+  caller's namespace. Each value is taken in one read into a 4096-byte buffer
+  (the kernel's value bound), under one hold of the group's lock, so a writer
+  replacing it cannot hand the child half of each (`env::var` reads once for
+  the same reason). A variable unset between the listing and its read, or
+  removed after its open (a bare `Io`), is skipped; any other failure fails
+  `spawn`, with the calls applied in order --
   or only the calls after `env_clear` -- and it becomes the child's whole
   environment. The caller's own `/env` never changes. A key that is empty or
   holds `=` or a NUL, or a value holding a NUL, fails `spawn` with
@@ -390,6 +544,12 @@ None crossing a boundary; every ABI record belongs to
   instruction words as their in-memory bytes, which is the instruction stream
   only on a little-endian target, and a const assertion says so. `destroy`
   reports the kernel's answer; `Drop` makes the same call and discards it.
+
+- `Command::account(handle)` -- the memory account the child is born under, a handle from
+  `t_account_child`, sent as the `T_SPAWN_EXT_ACCOUNT` tail. `spawn` packs every tail with one
+  `SpawnRecord`, in bit order. Without the call, the child is on the caller's account.
+  `t_account_child` and `t_account_set_limits` are the two control calls, and `t_account_query_of`
+  reads an account through its handle ([[abi-memory-account]]).
 
 ## Concurrency
 
@@ -693,6 +853,21 @@ base-only instruction (ISV=1) so HVF can decode the emulated access -- a plain
 `read_volatile` can inline to a writeback/unscaled form (ISV=0) that trips HVF's
 `assert(isv)` (#890, the kernel-worked-userspace-tripped signature).
 
+2026-11-14 (vote M15): `Error::CrossesDevices` (18, "invalid cross-device link"), `FileTooLarge` (27),
+`ReadOnlyFilesystem` (30) and `NameTooLong` (36), each with its `as_errno`, `From<i32>` and Display, so `mv` can
+branch on a rename between two devices and a Mac share's refusal reads "read-only file system" instead of "kernel
+error (errno 30)". `tools/check-err-rs.py` holds the three tables to each other at every build. `File::close(self)
+-> Result<()>` closes with the kernel's answer instead of Drop's silence: `SYS_CLOSE` reports a dev9p write-behind
+failure latched since the last write as EIO, and a copy that ignored it would report success for bytes the server
+never took. `fs::create_dir_open(path, mode)` creates a directory with `mode & 0o777` (the umask applies) and keeps
+the reading open `SYS_OPEN_CREATE` returns, so a caller examines the directory it made through that handle, not by a
+stat of its path, which a rename in between could point at another directory (M15 round 4, F3).
+`fs::create_dir_mode(path, mode)` is that create with the handle closed, and `create_dir` is
+`create_dir_mode(path, 0o755)`, unchanged for its callers. For votes M19-M21, the calls a walk by descriptor needs:
+`File::open_at(name, omode)` (SYS_OPENAT relative to the handle; `T_OPATH | T_ONOFOLLOW` examines an entry without
+following it), `unlink_at(name, dir)`, `rename_at(old, &to, new)`, `File::sync_all()` (SYS_FSYNC) and
+`ReadDir::from_file(f)` (the listing of a directory already opened for reading).
+
 2026-10-22: `Error::Unsupported` (95), "operation not supported". G12 made
 `SYS_WSTAT` answer `T_E_OPNOTSUPP` for a Dev with no metadata slot (every Dev
 but dev9p, so `/dev/null`) and for dev9p's fidless cached open, which reached
@@ -746,6 +921,170 @@ create a masked MSI-X endpoint, select config/queue vectors, verify readback,
 and reset/unwind before INTx fallback. `PCI_IRQ_MODE` accepts auto, intx or msix;
 forced MSI-X fails instead of silently falling back. `mode()` and `vector()`
 retain the kernel-reported selection, and drivers skip ISR reads in MSI-X mode.
-This helper runs before DMA setup; a subsequent driver reset would erase the
-selected vectors and is forbidden until rollback or shutdown. Full fallback
-fault-injection and the cross-controller matrix remain required.
+This helper runs before DMA setup; a bare driver reset afterwards would erase the
+selected vectors. `PciIrq::reset_virtio_device` is the one reset after
+initialization: the same bounded reset, then the same vectors selected and read
+back again, the endpoint armed throughout; the driver then starts the device as
+after `for_virtio`. virtio-serial uses it to take back a transmit buffer QEMU
+keeps (vote M56, [[sub-mac-line]]). Full fallback fault-injection and the
+cross-controller matrix remain required.
+
+## Terminal interaction capacity error
+
+`Error::NoSpace` maps ENOSPC=28 in both directions and reports "no space left".
+The kernel terminal interaction pool uses it for bounded capacity or identifier
+exhaustion. Existing unknown-error passthrough and the -1 sentinel treatment are
+unchanged. The `pty_interaction` records remain pure ABI definitions.
+
+## Typed terminal observer client
+
+`pty_observer::BindingId` accepts only nonzero locators up to INT64_MAX and is
+copyable. Construction from an announced locator confers no role; every syscall
+rechecks the actual process. `bind` borrows master and observer descriptor numbers,
+`state` supplies a fully initialized 80-byte output, and `acknowledge`/`check` build
+the exact versioned 24-byte input. Subject zero is allowed for APP acknowledgement;
+it cannot pass the kernel's CHECK. A CHECK result does not prove graphical focus.
+Unbinding is explicit, so dropping a copied locator cannot revoke another holder.
+
+`watch` adopts the new read-only descriptor in an owning File. Watch implements
+AsFd for the existing PollSet; Drop closes only this watch, not its binding. A
+read returns one complete state, None on retirement, or the existing WouldBlock
+error for an unchanged revision. Partial records are Io errors. The state has
+only integer fields and compile-time assertions rule out padding; a mutable byte
+view is valid for native reads. Other kernel errors use the shared typed mapping.
+No wrapper allocates a maximum buffer or polls periodically. AArch64 checks and the production native EL0 probe pass. Actual application
+use and positive observer ACK/CHECK remain the integration obligation in the
+Halcyon interaction status.
+
+The native `kaua-term-probe --observer` scenario exercises positive STATE copyout,
+watch read/poll/Drop/reopen, observer-only ACK/CHECK refusal and retirement over
+real ptyfs and Tapestry transports. A supervisor spawns the binding process sealed;
+that process also checks an ordinary child's seals are clear. The probe is added
+beside the existing transport test, which keeps its no-argument behavior. Runtime
+results belong to the interaction status, not to the probe's mere existence.
+
+## Native readiness aggregation
+
+`poll_worker::PollWorker::new(capacity)` accepts 1..63 watches, reserving the
+64th native poll entry for configuration and shutdown. It starts one thread,
+registers its clear-child-tid word before publishing startup, and returns only
+after observing that handshake. The worker reads no application data and grants
+no authority. `AsFd` exposes its private notification reader; `take_ready`
+returns a fixed batch. Every ready slot is disarmed until explicit `rearm`.
+
+`register(&File, interest)` duplicates the open object before publishing it.
+`File::try_clone` uses existing SYS_DUP (12) with the wrapper's current rights;
+the kernel rejects amplification. File offset/open-object state remain shared,
+and each descriptor owns its reference. Native raw `t_dup` now mirrors the
+existing C wrapper; no syscall number or behavior changed.
+
+`register_owned(File, interest)` instead consumes the sole owned descriptor,
+closing it on registration refusal. This is required for /srv listeners and
+connection Spoors: the kernel's NoSrvSpoorDup contract deliberately rejects their
+duplication. It is not an exception to that rule. `with_fd(id, closure)` resolves
+a live slot under the mutex, releases the mutex and invokes the closure while
+holding exclusive access to the owner. Removal/shutdown therefore cannot occur;
+the worker cannot close a live slot. The returned integer is borrowed for that
+closure only and may not be closed or retained for later unsafe I/O. No mutable
+slot reference escapes synchronization. This path adds no allocation.
+
+A WatchId includes a process-local monotone worker identity, slot and registration
+generation. Every arm has another monotone ticket. `remove` immediately rejects
+further use of the ID, but the worker retains its owned handle until returning from
+its previous poll; only then can the slot be recycled. Old results require both
+matching registration and arm tickets. A token from another worker is refused.
+All counters refuse exhaustion rather than wrap. Full tables report Busy;
+retired entries can briefly keep a table full until the worker reclaims them.
+
+Shared metadata and each pipe's pending-byte latch are protected by one mutex.
+A producer writes only to an empty private pipe; its consumer drains exactly that
+one byte before clearing the latch under the same lock. Poll, allocation, final
+reference close and join run outside the lock. Both endpoints stay owned until
+join. All descriptors have one poll entry even for combined READ/WRITE interest.
+The worker blocks indefinitely on readiness; startup and shutdown have separate
+five-second waits, not periodic service polling.
+
+Allocation bounds are compile-time asserted: boxed metadata at most 4096 bytes,
+returned batch at most 4096 bytes, owner at most 32 bytes, plus a 64 KiB worker
+stack and a 4 KiB guard reservation. Temporary poll/ticket/retirement arrays use
+that stack. There are at most capacity owned watch handles plus four pipe handles
+and one thread, with no request queue or application-buffer allocation.
+`shutdown` joins before freeing anything borrowed by the worker. On ambiguous
+join failure it retains ownership for retry; Drop reports and retains that
+storage until process teardown. Allocation/setup/spawn errors unwind acquired
+objects; partial pipe construction is exercised by actual handle exhaustion.
+
+The native readiness probe covers 39 service slots, the 63-slot constructor,
+readiness before registration, one-shot disarming, re-arm, independent peer
+progress, 64 close/reuse cycles, cross-worker token refusal, joined shutdown and
+partial setup rollback. Named mutants remove disarming and worker-ID checks;
+both must fail their corresponding diagnostic, followed by a restored pass.
+The existing two-connection session media server now uses this worker.
+`free_slots` includes retired entries until reclamation completes; listener
+admission therefore waits for the worker's reclamation notice. The compositor
+charges MEMORY_RESERVE (72 KiB) against its image residual.
+
+The nondefault poll-worker-test feature adds bounded before/after-poll gates,
+one-shot acquisition faults, and test-only stack/context accounting. Its native
+probe controls stale-result/rearm and last-slot retirement schedules; separate
+negative controls must fail the named assertions. The opt-in service-failure
+probe checks unpublished rollback and process-exit/repost, not Warden recovery.
+See the interaction status for actual results and outstanding expanded-service
+qualification. No production ABI or externally writable fault control exists.
+
+## Private Loom ABI module and open ownership work
+
+The private-service mirror `service_abi` moved into the loom-client crate in
+NA-3 ([[sub-loom-client]]), beside the Rust client cores that use it, and is
+re-exported here as `loom::service_abi`. Its 30 constants and 10 repr(C) records
+still match kernel and native C under the independent byte gate. The ring
+records (`Params`, `Sqe`, `Cqe`, `BufReg` and a `RingHdr` struct) moved into
+`loom/ring_abi.rs`, a file with no crate dependency that
+tools/check-loom-service-abi.py compiles against the ring layout table; `loom.rs`
+re-exports the public names and derives its header offsets from `RingHdr`.
+NA-4b adds the private client: `loom::native` re-exports the adapter
+([[sub-loom-native-adapter]]), and `ThylaKernel` implements its `Kernel` trait,
+one system call per method (SYS_LOOM_SETUP/REGISTER/ENTER, poll on one
+descriptor, close, SYS_BURROW_ATTACH/DETACH, the monotonic clock), with the poll
+bits asserted equal to `T_POLL*` at compile time. `ServiceRing` names the ring;
+its setup succeeds only in the qualification image.
+
+The legacy `Ring` passes the kernel's errno through `Error::from_syscall_return`
+(2026-10-13; it reported every SETUP, REGISTER and ENTER refusal as
+`InvalidArgument`): a ring descriptor that names nothing reads as `BadHandle`,
+a page cap as `NoMemory`, and so on (LOOM.md 8.2a). No caller matched
+`InvalidArgument`; libtapestry maps every Ring error to its own `Loom` error
+or passes `as_errno()` into `Transport`.
+
+AS-R8 raw registration is now explicitly unsafe: integer VAs carry the full
+asynchronous lifetime and alias-exclusion obligation through terminal completion
+or local retirement, including wait errors and table replacement. The owned pool
+API remains an AS-3 gate; these declarations alone do not provide it.
+
+## Registered payload ownership correction (AS-R8)
+
+`Ring::register_buffers` is an unsafe raw API. A kernel pin keeps allocation
+backing alive; it does not authorize overlapping Rust references during I/O.
+The caller must exclude accesses through every alias and retain that obligation
+after a failed enter, cancellation request or table replacement until actual
+completion/retirement. It cannot infer retirement from CQ head movement.
+
+`RegisteredBuffer::as_slice_range(Range<usize>) -> Option<&[u8]>` and
+`as_mut_range -> Option<&mut [u8]>` check ordered in-bounds ranges before directly
+forming only that slice, with no intermediate reference to the whole registered
+allocation. Empty end ranges work; reversed/overflow-shaped ranges fail. These
+methods do not inspect kernel state: raw registration's caller must ensure the
+chosen range is locally owned. The future safe pool wrapper will own that state.
+
+`WeftFlow::tx_buf` and `rx_buf` now return Result slices, refusing WouldBlock while
+inflight is set. This covers successful admission followed by an enter/reap
+error: wait preserves inflight on those errors, and neither getter can create a
+reference until the matching terminal CQE is consumed. Ordinary successful
+push/wait/pop use is unchanged apart from explicit Result handling. The separate
+Weft readiness header retains its atomic protocol.
+
+Actual Loom module compile-fail tests require unsafe registration and reject
+range alias/drop misuse. Actual Weft getters/wait are exercised with controlled
+enter/reap failures; two removed-guard mutations fail the named borrow assertions.
+These host syscall doubles do not qualify real transport ownership. Native
+caller build, boot and graphical results are in ASYNC-SERVICE-STATUS.md.

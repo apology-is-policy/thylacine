@@ -21,16 +21,22 @@
 #include "test.h"
 
 #include "../../arch/arm64/mmu.h"        // 8a-1b-gamma-1: mmu_install_user_pte + mmu_cross_proc_* + pa_to_kva
+#include "../../arch/arm64/gic.h"        // gic_dist_pa: a physical address that is a device on every machine
 #include "../../arch/arm64/exception.h"  // 8a-1b-gamma-2: struct exception_context (the regs test's synthetic trapframe)
+#include "../../arch/arm64/halls.h"
+#include "../../arch/arm64/halls_symtab.h"
+#include "../../arch/arm64/kaslr.h"
 #include "../../mm/phys.h"               // alloc_pages / free_pages
 #include "../../mm/slub.h"               // kmalloc -- the ns windows test's buffers
 
+#include <thylacine/addrspace.h>       // vote 120: addrspace_clone -- the fork the share join records
 #include <thylacine/burrow.h>          // V-4b-2: burrow_create_anon/map -- /proc/<pid>/maps
 #include <thylacine/caps.h>
 #include <thylacine/dev.h>
 #include <thylacine/env.h>             // V-4b-6: env_create/write -- /proc/<pid>/environ
 #include <thylacine/errno.h>
 #include <thylacine/exec.h>            // V-4b-2: EXEC_USER_STACK_BASE -- the maps role tag
+#include <thylacine/memaccount.h>      // MM-1: /proc/<pid>/account
 #include <thylacine/page.h>
 #include <thylacine/notes.h>
 #include <thylacine/path.h>            // V-4a-0: /proc/<pid>/exe
@@ -43,73 +49,8 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
-
-void test_devproc_bestiary_smoke(void);
-void test_devproc_attach_returns_dir(void);
-void test_devproc_walk_root_to_kproc_dir(void);
-void test_devproc_walk_unknown_pid_misses(void);
-void test_devproc_walk_to_status_file(void);
-void test_devproc_walk_dotdot_to_root(void);
-void test_devproc_read_status_format(void);
-void test_devproc_read_cmdline_kproc(void);
-void test_devproc_read_ns_format(void);
-void test_devproc_read_ctl_returns_zero(void);
-void test_devproc_write_ctl_rejects(void);
-void test_devproc_read_dir_returns_neg1(void);
-void test_devproc_read_partial_offset(void);
-// A-4b: cross-process kill via /proc/<pid>/ctl.
-void test_devproc_kill_authorized_predicate(void);
-void test_devproc_none_owns_nothing(void);    // IDENTITY-DESIGN reserved ids: Plan 9's nonone
-void test_devproc_none_walled(void);
-void test_devproc_stat_native_ctl_owner(void);
-void test_devproc_write_ctl_kill_dispatch(void);
-void test_devproc_ctl_suspend_resume_dispatch(void);   // prowl-4: job-control stop/cont verb
-// 8a-1b: the I-39 debug gate + the attach/detach/close slot lifecycle.
-void test_devproc_debug_authorized_predicate(void);
-void test_devproc_debug_cap_cover_predicate(void);
-void test_devproc_debug_cap_cover_attach(void);
-void test_devproc_debug_attach_detach_lifecycle(void);
-void test_devproc_debug_stop_start_resume(void);
-void test_devproc_debug_birth_hold_ctl(void);
-void test_devproc_debug_mem(void);
-void test_devproc_debug_regs(void);
-void test_devproc_debug_kregs_kstack_wait(void);
-void test_devproc_debug_kstack_settled(void);
-void test_devproc_debug_step_cancel_on_stop(void);
-void test_devproc_read_exe(void);            // VIVARIUM V-4a-0
-void test_devproc_read_cwd(void);            // VIVARIUM V-4b-1
-void test_devproc_maps(void);                // VIVARIUM V-4b-2
-void test_devproc_environ(void);             // VIVARIUM V-4b-6
-// prowl-3b: /proc/<pid>/sched read + the OQ-4 owner-or-CAP_HOSTOWNER gate.
-void test_devproc_sched_gate_predicate(void);
-void test_devproc_sched_read_gated(void);
-void test_devproc_read_sched_format(void);
-// #133: the settled-park decision (a stale park must not read as stopped).
-void test_devproc_park_state_settled(void);
-// IM-2: /proc/<pid>/imperium (the legate scope; owner-or-CAP_HOSTOWNER).
-void test_devproc_imperium_read_gated(void);
-void test_devproc_read_imperium_format(void);
-
-// A-4b + 8a-1b impl hooks (non-static in kernel/devproc.c) + Proc test helpers
-// (non-static in kernel/proc.c; the test_proc.c / test_devsrv_conn.c pattern).
-bool devproc_kill_authorized(const struct Proc *caller, const struct Proc *target);
-bool devproc_debug_authorized(const struct Proc *caller, const struct Proc *target);
-bool devproc_sched_authorized(const struct Proc *caller, const struct Proc *target);
-bool devproc_owner_or_hostowner(const struct Proc *caller, const struct Proc *target);
-bool devproc_extract_authorized(const struct Proc *caller, const struct Proc *target);
-bool devproc_maps_code_visible(const struct Proc *caller, const struct Proc *target);
-bool devproc_none_walled(const struct Proc *caller, const struct Proc *target);
-size_t devctl_format_procs_for_test(const struct Proc *reader, char *buf, size_t cap);
-size_t devproc_sched_read_gated(const struct Proc *caller, struct Proc *target,
-                                char *buf, size_t cap, bool *denied);
-size_t devproc_imperium_read_gated(const struct Proc *caller, struct Proc *target,
-                                   char *buf, size_t cap, bool *denied);   // IM-2
-extern void proc_test_link(struct Proc *p);
-extern void proc_test_unlink(struct Proc *p);
-void devproc_ns_test_set_window_hook(void (*fn)(void));
-void proc_release_territory_at_exit_for_test(struct Proc *p);
-bool devproc_park_state_is_settled(bool registered, bool on_cpu, int state);
-bool devproc_all_threads_parked(struct Proc *target);
+#include <thylacine/devctl.h>
+#include <thylacine/devproc.h>
 
 // =============================================================================
 // Helpers.
@@ -356,6 +297,34 @@ void test_devproc_walk_dotdot_to_root(void) {
     spoor_unref(root);
 }
 
+// An open starts the cursor at 0 (dev_simple_open, Plan 9 devopen). The walk
+// clones copy their source's offset, and a readdir of /proc leaves its cookie
+// there, so an openat from that directory used to read status from the
+// cookie's byte on. The carried offset is checked first: the premise, so a
+// clone that started at 0 anyway cannot pass the test for the open.
+void test_devproc_open_rewinds(void) {
+    static char buf[512];
+    struct Spoor *root = devproc.attach("");
+    TEST_ASSERT(root != NULL, "attach /proc");
+    root->offset = 81;               // a readdir of the root leaves its cookie here
+    struct Spoor *piddir = walk_one(root, "0");
+    spoor_unref(root);
+    struct Spoor *status = piddir ? walk_one(piddir, "status") : NULL;
+    if (piddir) spoor_unref(piddir);
+    s64 carried = status ? status->offset : -1;
+    bool opened = status != NULL && devproc.open(status, 0) != NULL;
+    s64 at = status ? status->offset : -1;
+    long got = opened ? devproc.read(status, buf, (long)sizeof buf, at) : -1;
+    if (opened) spoor_clunk(status);
+    else if (status) spoor_unref(status);
+
+    TEST_EXPECT_EQ(carried, (s64)81, "the walk clones carry the directory's offset");
+    TEST_ASSERT(opened, "open /proc/0/status");
+    TEST_EXPECT_EQ(at, (s64)0, "the open starts the cursor at 0");
+    TEST_ASSERT(got > 5 && buf[0] == 'n' && buf[1] == 'a' && buf[2] == 'm' && buf[3] == 'e' && buf[4] == ':',
+                "a read at the cursor starts with the status's first line");
+}
+
 void test_devproc_read_status_format(void) {
     struct Spoor *c = open_status_for_pid(0);
     TEST_ASSERT(c != NULL, "open /proc/0/status OK");
@@ -377,13 +346,42 @@ void test_devproc_read_status_format(void) {
     TEST_ASSERT(contains(buf, (size_t)got, "principal:"), "status contains 'principal:'");
 
     spoor_clunk(c);
+
+    // The state word is /ctl/procs's own: a job-stopped Proc reads STOPPED here
+    // too, and ALIVE again once continued (the pair is one variable apart, so
+    // a status that never said STOPPED and one that always did both fail).
+    struct Proc *js = proc_alloc();
+    TEST_ASSERT(js != NULL, "proc_alloc for the job-stop leg");
+    js->state = PROC_STATE_ALIVE;
+    proc_test_link(js);
+    struct Spoor *sc = open_status_for_pid(js->pid);
+    bool took = false, stopped_shown = false, alive_shown = false;
+    if (sc) {
+        irq_state_t s = proc_table_lock_acquire();
+        took = proc_job_stop_proc(js);
+        proc_table_lock_release(s);
+        long g1 = devproc.read(sc, buf, 512, 0);
+        stopped_shown = g1 > 0 && contains(buf, (size_t)g1, "state:   STOPPED\n");
+        s = proc_table_lock_acquire();
+        proc_job_cont_proc(js);
+        proc_table_lock_release(s);
+        long g2 = devproc.read(sc, buf, 512, 0);
+        alive_shown = g2 > 0 && contains(buf, (size_t)g2, "state:   ALIVE\n");
+        spoor_clunk(sc);
+    }
+    proc_test_unlink(js);
+    js->state = PROC_STATE_ZOMBIE;
+    proc_free(js);
+    TEST_ASSERT(sc != NULL, "open the linked Proc's status");
+    TEST_ASSERT(took, "the linked Proc takes the job stop");
+    TEST_ASSERT(stopped_shown, "status shows a job-stopped Proc STOPPED");
+    TEST_ASSERT(alive_shown, "status shows it ALIVE once continued");
 }
 
 // prowl-1 (PROWL-DESIGN.md section 3): the telemetry substrate --
 //   (a) proc_set_name extracts the basename correctly, and
 //   (b) the ctx-switch run_ns accounting is LIVE: kproc's cpu_ns accrues
 //       after forced yields and never decreases.
-void test_proc_cpu_ns_accounting(void);
 void test_proc_cpu_ns_accounting(void) {
     // (a) proc_set_name basename extraction -- pure, on a stack Proc (only
     // p->name is touched, so no other field need be valid).
@@ -401,6 +399,16 @@ void test_proc_cpu_ns_accounting(void) {
     // Truncation: a > PROC_NAME_MAX-1 name stays NUL-terminated within bounds.
     proc_set_name(&tp, "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 41);
     TEST_ASSERT(tp.name[PROC_NAME_MAX - 1u] == '\0', "long name stays NUL-terminated");
+    // The name is printed raw into line- and column-shaped text: a byte that
+    // would forge a line, a column or a terminal command is stored as '?'.
+    proc_set_name(&tp, "/bin/a b", 8);
+    TEST_ASSERT(streq(tp.name, "a?b"), "a space in the basename is stored as '?'");
+    proc_set_name(&tp, "x\nstate:   ZOMBIE", 17);
+    TEST_ASSERT(streq(tp.name, "x?state:???ZOMBIE"), "a newline cannot start a forged line");
+    proc_set_name(&tp, "e\033[2Jt\177\200\377\t.", 11);
+    TEST_ASSERT(streq(tp.name, "e?[2Jt????."), "ESC, DEL, high bytes and a tab are stored as '?'");
+    proc_set_name(&tp, "!~", 2);
+    TEST_ASSERT(streq(tp.name, "!~"), "the first and last printable graphics are kept");
 
     // (b) run_ns accounting. sched() yields kthread to its CPU's idle and back;
     // each yield switches kthread OUT so its run_ns accrues (proc_cpu_ns sums
@@ -424,12 +432,93 @@ void test_proc_cpu_ns_accounting(void) {
     TEST_ASSERT(cpu_ns2 >= cpu_ns, "cpu_ns is monotonic across polls");
 }
 
+// A thread is charged while it runs, not only when it is switched out: one
+// that is never switched (a loop inside a syscall body, which the tick will not
+// preempt) would otherwise read as idle for as long as it ran. The window is
+// counted in ticks charged to this thread (its slice counts them down), not in
+// time, and the bounds are relations between values read in one masked
+// section, so a window the host stretched cannot break one.
+struct cpu_run_reading { u64 run_ns, stamp, nsched, now; s64 slice; };
+static struct cpu_run_reading cpu_run_read(struct Thread *t) {
+    struct cpu_run_reading r;
+    irq_state_t s = spin_lock_irqsave(NULL);   // no tick between these reads
+    r.run_ns = __atomic_load_n(&t->run_ns, __ATOMIC_RELAXED);
+    r.stamp  = t->switched_in_at;
+    r.nsched = t->nsched;
+    r.slice  = t->slice_remaining;
+    r.now    = timer_now_ns();
+    spin_unlock_irqrestore(NULL, s);
+    return r;
+}
+
+void test_proc_cpu_ns_running_thread(void) {
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t != NULL, "current thread present");
+    _Static_assert(THREAD_DEFAULT_SLICE_TICKS > 3, "three ticks fit inside one slice");
+    struct cpu_run_reading a = { 0 }, b = { 0 };
+    bool judged = false;
+    // A wake that displaces this thread mid-window would charge it at the
+    // switch and prove nothing, so only a window with no switch in it counts.
+    for (int attempt = 0; attempt < 8 && !judged; attempt++) {
+        sched();                              // a fresh slice and a fresh stamp
+        a = cpu_run_read(t);
+        u64 cap = a.now + 500ull * 1000ull * 1000ull;
+        for (;;) {                            // keep the CPU for three ticks
+            s64 left = __atomic_load_n(&t->slice_remaining, __ATOMIC_RELAXED);
+            if (left > a.slice || a.slice - left >= 3 || timer_now_ns() >= cap) break;
+        }
+        b = cpu_run_read(t);
+        judged = b.nsched == a.nsched && b.slice <= a.slice && a.slice - b.slice >= 3;
+    }
+    TEST_ASSERT(judged, "one window in eight took three ticks without a switch");
+    u64 gained = b.run_ns - a.run_ns;
+    TEST_ASSERT(gained > 0, "a thread that kept its CPU across three ticks was charged");
+    TEST_ASSERT(gained == b.stamp - a.stamp,
+        "what it was charged is exactly how far the stamp moved (nothing twice, nothing lost)");
+    TEST_ASSERT(b.stamp <= b.now, "and the stamp is not ahead of the clock");
+    // Ticks are a period apart, so the third fold is two periods past the first.
+    TEST_ASSERT(gained >= 1000ull * 1000ull, "three ticks charged it at least 1 ms");
+}
+
+// A thread freed by its joiner leaves its time in its Proc's total, as a reaped
+// one does. The worker's time is read once it has published its exit (a lower
+// bound on its final run_ns: its last switch-out may still add to it).
+static volatile bool g_cnf_exited;
+static void cnf_worker(void) {
+    u64 t0 = timer_now_ns();
+    while (timer_now_ns() - t0 < 3ull * 1000ull * 1000ull) { /* run */ }
+    test_kthread_park_terminal(&g_cnf_exited);
+}
+
+static u64 cnf_reaped(struct Proc *p) {
+    irq_state_t s = proc_threads_lock(p);
+    u64 v = p->reaped_run_ns;
+    proc_threads_unlock(p, s);
+    return v;
+}
+
+void test_proc_cpu_ns_survives_thread_free(void) {
+    struct Proc *kp = kproc();
+    __atomic_store_n(&g_cnf_exited, false, __ATOMIC_RELEASE);
+    struct Thread *w = test_kthread_create(cnf_worker);
+    TEST_ASSERT(w != NULL, "worker created");
+    ready(w);
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (!__atomic_load_n(&g_cnf_exited, __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
+    TEST_ASSERT(__atomic_load_n(&g_cnf_exited, __ATOMIC_ACQUIRE), "the worker ran to its exit");
+    u64 ran = __atomic_load_n(&w->run_ns, __ATOMIC_RELAXED);
+    TEST_ASSERT(ran > 0, "the worker was charged for its 3 ms");
+    u64 before = cnf_reaped(kp);
+    TEST_KTHREAD_JOIN(w, &g_cnf_exited);
+    u64 after = cnf_reaped(kp);
+    TEST_ASSERT(after - before >= ran, "a freed thread's time stays in its Proc's total");
+}
+
 // prowl-3a: the per-thread scheduler counters (nsched/nsleeps/nmigrations/
 // last_cpu) + the per-CPU idle_ns accessor -- the /proc/<pid>/sched + /ctl/cpu
 // substrate. Drives the SAME forced-yield vehicle as the run_ns test above: a
 // yield switches the running thread OUT then a peer/idle switches it back IN, so
 // nsched grows; the burned slice guarantees a real switch rather than a no-op.
-void test_sched_prowl_counters(void);
 void test_sched_prowl_counters(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t != NULL, "current thread present");
@@ -509,7 +598,6 @@ void test_devproc_read_ns_format(void) {
 // starting where the last ended, return at most the buffer, each ends on a line,
 // and together they are exactly the listing territory_format_ns renders whole,
 // binds last. The mounts come off before anything is asserted.
-void test_devproc_ns_reads_past_the_buffer(void);
 void test_devproc_ns_reads_past_the_buffer(void) {
     enum { NMNT = 48, CAP = 8192, CHUNK = 4096 };
     struct Territory *k = kpgrp();
@@ -623,7 +711,6 @@ static void nsw_exit(void) {
     g_nsw_weak_left = g_nsw_weak_held == 2 ? t->weak : -1;
 }
 
-void test_devproc_ns_admission_after_render(void);
 void test_devproc_ns_admission_after_render(void) {
     static void (*const window[])(void) = { nsw_nothing, nsw_seal, nsw_exit, nsw_unlink };
     enum { LEGS = (int)(sizeof(window) / sizeof(window[0])) };
@@ -1166,6 +1253,15 @@ void test_devproc_stat_native_ctl_owner(void) {
     TEST_EXPECT_EQ(devproc.stat_native(status, &st), 0, "stat_native(status) ok");
     TEST_EXPECT_EQ(st.mode, (u32)(T_S_IFREG | 0444u),
                    "status mode = S_IFREG|0444 (world-readable)");
+    {
+        struct Spoor *acct = walk_one(piddir, "account");
+        TEST_ASSERT(acct != NULL, "walk account");
+        struct t_stat acct_st;
+        TEST_EXPECT_EQ(devproc.stat_native(acct, &acct_st), 0, "stat account");
+        TEST_EXPECT_EQ(acct_st.mode, (u32)(T_S_IFREG | 0400u),
+                       "account mode = S_IFREG|0400 (the gate is at the read site)");
+        spoor_unref(acct);
+    }
     spoor_unref(status);
 
     // The FILE-TYPE bits (V-4b-5). S_ISDIR/S_ISREG read S_IFMT alone, so a bare
@@ -1724,6 +1820,8 @@ void test_devproc_dump_seal_disclosure(void) {
           "sched is telemetry -- it still reads when sealed" },
         { "imperium", false, "control: imperium reads while unsealed",
           "imperium is the kernel's attestation -- it still reads when sealed (I-25)" },
+        { "account",  false, "control: account reads while unsealed",
+          "account is telemetry -- it still reads when sealed" },
         { "environ",  true,  "control: environ reads while unsealed",
           "the dump seal refuses environ" },
     };
@@ -1737,7 +1835,7 @@ void test_devproc_dump_seal_disclosure(void) {
     struct Spoor *f[NFILES];
     long before[NFILES], after[NFILES];
     bool premise = false;
-    long other_environ = -2, other_maps = -2;
+    long other_environ = -2, other_maps = -2, other_account = -2;
     char buf[512];
     for (int i = 0; i < NFILES; i++) { f[i] = NULL; before[i] = -2; after[i] = -2; }
 
@@ -1766,10 +1864,13 @@ void test_devproc_dump_seal_disclosure(void) {
         proc_test_link(other);
         struct Spoor *oe = open_pidfile_for(other->pid, "environ", 0);
         struct Spoor *om = open_pidfile_for(other->pid, "maps", 0);
+        struct Spoor *oa = open_pidfile_for(other->pid, "account", 0);
         other_environ = oe ? devproc.read(oe, buf, (long)sizeof(buf), 0) : -2;
         other_maps    = om ? devproc.read(om, buf, (long)sizeof(buf), 0) : -2;
+        other_account = oa ? devproc.read(oa, buf, (long)sizeof(buf), 0) : -2;
         if (oe) spoor_clunk(oe);
         if (om) spoor_clunk(om);
+        if (oa) spoor_clunk(oa);
         proc_test_unlink(other);
     }
     if (target) { target->state = PROC_STATE_ZOMBIE; proc_free(target); }
@@ -1785,6 +1886,8 @@ void test_devproc_dump_seal_disclosure(void) {
         else                TEST_ASSERT(after[i] >= 0, files[i].sealed_msg);
     }
     TEST_ASSERT(other_maps >= 0, "control: an unsealed cross-principal maps read is ambient");
+    TEST_EXPECT_EQ(other_account, (long)-T_E_ACCES,
+                   "another principal's account is refused through the read dispatch");
     TEST_EXPECT_EQ(other_environ, (long)-T_E_ACCES,
                    "environ refuses a cross-principal reader that holds no CAP_HOSTOWNER (EACCES)");
 }
@@ -2044,8 +2147,6 @@ static void birth_hold_target_free(struct Proc *p) {
 // asserts: a failing assert returns, and a target left attached and stopped in
 // the proc table stalls whichever later test walks it.
 #define BHC_UNSEEN 0xDEADu
-
-int devproc_debug_stop_state_for_test(int pid, struct Spoor *ctl);
 
 static u32 bhc_hold(struct Proc *p) {
     return __atomic_load_n(&p->debug_birth_hold, __ATOMIC_ACQUIRE);
@@ -2333,8 +2434,6 @@ void test_devproc_debug_stop_start_resume(void) {
     //     thread of the debugger resumes the target, whose step trap then finds
     //     no owner and delivers no stop, so waiting for the re-stop would last
     //     until the target exits. /proc/<pid>/wait (ctl NULL) is not slot-bound.
-    extern int devproc_wait_state_for_test(int pid, struct Proc *caller,
-                                           struct Spoor *ctl);
     struct Spoor *gctl = open_ctl_for_pid(tgt->pid);
     long g_attach = 0, g_stop = 0, g_detach = 0;
     int g_owned = -9, g_released = -9, g_wait = -9;
@@ -2385,7 +2484,6 @@ void test_devproc_debug_stop_start_resume(void) {
                    "the resumed target reads not-yet to /proc/<pid>/wait, which the slot does not bind");
     // The scan's state only ends the wait through its verdict: a released slot
     // must END it, where a live, not-yet-stopped target polls on.
-    extern int devproc_wait_verdict_for_test(int state);
     int v_released = devproc_wait_verdict_for_test(2);
     int v_gone     = devproc_wait_verdict_for_test(-1);
     int v_stopped  = devproc_wait_verdict_for_test(1);
@@ -2399,7 +2497,6 @@ void test_devproc_debug_stop_start_resume(void) {
     TEST_ASSERT(v_notyet != 1 && v_notyet != 0 && v_notyet != -1 && v_notyet != v_released,
                 "a live target not yet stopped polls on");
     // And the step write answers each verdict: only a re-stop completes the step.
-    extern long devproc_step_result_for_test(int ev, long n);
     TEST_EXPECT_EQ(devproc_step_result_for_test(v_stopped, 5L), 5L,
                    "a re-stopped target completes the step");
     TEST_EXPECT_EQ(devproc_step_result_for_test(v_gone, 5L), (long)(-T_E_SRCH),
@@ -2431,7 +2528,6 @@ void test_devproc_debug_stop_start_resume(void) {
     // freestanding kernel does not link). ft is never linked into the proc table;
     // the lock is the selector's contract. Recorded under it, asserted after the
     // stack Threads are unlinked.
-    extern struct Thread *devproc_focus_thread(struct Proc *target);
     struct Proc *ft = proc_alloc();
     TEST_ASSERT(ft != NULL, "alloc focus-select target");
     ft->state = PROC_STATE_ALIVE;
@@ -2440,7 +2536,7 @@ void test_devproc_debug_stop_start_resume(void) {
     fhth.state = THREAD_RUNNABLE;  fmth.state = THREAD_RUNNABLE;
     fhth.next_in_proc = &fmth;  fmth.next_in_proc = NULL;
     struct Thread *sel[8];
-    irq_state_t fs = proc_table_lock_acquire();
+    irq_state_t fs = proc_threads_lock(ft);
     struct Thread *ft_saved = ft->threads;   // NULL for a fresh proc_alloc
     ft->threads = &fhth;                       // head = fhth (newest), tail = fmth (main)
     ft->debug_focus_thread = NULL;   sel[0] = devproc_focus_thread(ft);
@@ -2455,7 +2551,7 @@ void test_devproc_debug_stop_start_resume(void) {
     fhth.state = THREAD_EXITING;     sel[7] = devproc_focus_thread(ft);
     ft->threads = ft_saved;        // unlink the stack Threads before free
     ft->debug_focus_thread = NULL;
-    proc_table_lock_release(fs);
+    proc_threads_unlock(ft, fs);
     ft->state = PROC_STATE_ZOMBIE;
     proc_free(ft);
     TEST_ASSERT(sel[0] == &fmth, "focus NULL -> main (the oldest thread), not the head");
@@ -2479,7 +2575,6 @@ void test_devproc_debug_stop_start_resume(void) {
 // whole-Proc stop does (8a-2c F1): left armed, the head's step trap would stop
 // the target for whoever attached next, before it asked. A zeroed stack Thread
 // carries the armed step; the target is linked so its ctl resolves.
-void test_devproc_debug_release_cancels_step(void);
 void test_devproc_debug_release_cancels_step(void) {
     struct Thread *tt = current_thread();
     TEST_ASSERT(tt && tt->proc, "test thread has a proc");
@@ -2589,95 +2684,148 @@ void test_devproc_debug_mem(void) {
     tgt->principal_id = caller->principal_id;   // owner -> I-39 authorized
     tgt->state        = PROC_STATE_ALIVE;
 
-    const u64 RW_VA  = 0x20000000ull;   // 512 MiB, user-half
-    const u64 RO_VA  = 0x20001000ull;   // + one page
-    const u64 GAP_VA = 0x20002000ull;   // + two pages: never mapped (a hole)
+    const u64 RW_VA     = 0x20000000ull;   // 512 MiB, user-half
+    const u64 RO_VA     = 0x20001000ull;   // + one page
+    const u64 GAP_VA    = 0x20002000ull;   // + two pages: never mapped (a hole)
+    const u64 DEV_VA    = 0x20003000ull;   // a device window behind the Device attribute
+    const u64 DEVWB_VA  = 0x20004000ull;   // the same device address behind Normal-WB (a cached host-memory window)
+    const u64 DEVNC_VA  = 0x20005000ull;   // ... and behind Normal-NC (a write-combining one)
+    const u64 RAMDEV_VA = 0x20006000ull;   // the RW page again, behind the Device attribute
+    const u64 DEV2_VA   = 0x20007000ull;   // a device window directly after that RAM page
 
     struct page *rw_pg = alloc_pages(0, KP_ZERO);
     struct page *ro_pg = alloc_pages(0, KP_ZERO);
     TEST_ASSERT(rw_pg && ro_pg, "alloc backing pages");
     paddr_t rw_pa = page_to_pa(rw_pg), ro_pa = page_to_pa(ro_pg);
+    paddr_t dev_pa = (paddr_t)gic_dist_pa();
+    bool exempt = proc_resource_exempt(tgt);
     u8 *rw_kva = (u8 *)pa_to_kva(rw_pa);
     u8 *ro_kva = (u8 *)pa_to_kva(ro_pa);
     for (int i = 0; i < 64; i++) { rw_kva[i] = (u8)(0xA0 + i); ro_kva[i] = (u8)(0x50 + i); }
-    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, proc_resource_exempt(tgt), RW_VA, rw_pa, VMA_PROT_RW,   false), 0, "map RW page");
-    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, proc_resource_exempt(tgt), RO_VA, ro_pa, VMA_PROT_READ, false), 0, "map RO page");
+    // No CPU ever loads this tree, so a leaf whose attribute does not suit what
+    // is behind it has no effect beyond what the resolver reads from it.
+    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RW_VA, rw_pa, VMA_PROT_RW,   false), 0, "map RW page");
+    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RO_VA, ro_pa, VMA_PROT_READ, false), 0, "map RO page");
+    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, DEV_VA,  dev_pa, VMA_PROT_RW, true), 0, "map a device leaf");
+    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, DEV2_VA, dev_pa, VMA_PROT_RW, true), 0, "map a second device leaf");
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, exempt, DEVWB_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_WB), 0,
+                   "map the device address behind Normal-WB");
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, exempt, DEVNC_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_NC), 0,
+                   "map the device address behind Normal-NC");
+    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RAMDEV_VA, rw_pa, VMA_PROT_RW, true), 0,
+                   "map the RW page behind the Device attribute");
 
     // --- Layer 1: the raw cross-Proc resolver ---
+    paddr_t root = tgt->as->pgtable_root;
     u8 buf[64], wbuf[64];
-    long got = mmu_cross_proc_read(tgt->as->pgtable_root, RW_VA, buf, 64);
+    long got = mmu_cross_proc_read(root, RW_VA, buf, 64);
     TEST_EXPECT_EQ(got, 64L, "cross_proc_read reads the RW page span");
     bool match = true; for (int i = 0; i < 64; i++) if (buf[i] != (u8)(0xA0 + i)) match = false;
     TEST_ASSERT(match, "cross_proc_read returns the RW page bytes");
 
     for (int i = 0; i < 64; i++) wbuf[i] = (u8)(0x11 + i);
-    TEST_EXPECT_EQ(mmu_cross_proc_write(tgt->as->pgtable_root, RW_VA, wbuf, 64), 64L, "cross_proc_write writes the RW page");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, RW_VA, wbuf, 64), 64L, "cross_proc_write writes the RW page");
     match = true; for (int i = 0; i < 64; i++) if (rw_kva[i] != (u8)(0x11 + i)) match = false;
     TEST_ASSERT(match, "cross_proc_write landed the bytes in the target page");
 
     // RO leaf: read OK, write REFUSED (W^X / Image cache) + the page untouched.
-    TEST_EXPECT_EQ(mmu_cross_proc_read(tgt->as->pgtable_root, RO_VA, buf, 64), 64L, "cross_proc_read reads an RO page");
-    TEST_EXPECT_EQ(mmu_cross_proc_write(tgt->as->pgtable_root, RO_VA, wbuf, 64), 0L, "cross_proc_write REFUSES an RO leaf");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root, RO_VA, buf, 64), 64L, "cross_proc_read reads an RO page");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, RO_VA, wbuf, 64), 0L, "cross_proc_write REFUSES an RO leaf");
     TEST_ASSERT(ro_kva[0] == 0x50, "the RO page was NOT modified by the refused write");
 
     // A non-resident VA -> 0 (not resident; no fault-in).
-    TEST_EXPECT_EQ(mmu_cross_proc_read(tgt->as->pgtable_root,  GAP_VA, buf,  64), 0L, "read of a hole returns 0");
-    TEST_EXPECT_EQ(mmu_cross_proc_write(tgt->as->pgtable_root, GAP_VA, wbuf, 64), 0L, "write of a hole returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root,  GAP_VA, buf,  64), 0L, "read of a hole returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, GAP_VA, wbuf, 64), 0L, "write of a hole returns 0");
+
+    // A device window is refused like a hole, both ways: it has no RAM behind
+    // it, so there is nothing in the direct map to copy from or to.
+    TEST_ASSERT(!phys_pa_is_ram(dev_pa) && phys_pa_is_ram(rw_pa),
+                "premise: the distributor is not RAM and an allocated page is");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root,  DEV_VA, buf,  64), 0L, "read of a device leaf returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, DEV_VA, wbuf, 64), 0L, "write of a device leaf returns 0");
+
+    // What decides is the address, not the leaf's memory attribute: a device
+    // address behind a Normal attribute is refused, and RAM behind the Device
+    // attribute is served.
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root,  DEVWB_VA, buf,  64), 0L, "read of a device address behind Normal-WB returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, DEVWB_VA, wbuf, 64), 0L, "write of a device address behind Normal-WB returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root,  DEVNC_VA, buf,  64), 0L, "read of a device address behind Normal-NC returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, DEVNC_VA, wbuf, 64), 0L, "write of a device address behind Normal-NC returns 0");
+    for (int i = 0; i < 64; i++) buf[i] = 0;
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root, RAMDEV_VA, buf, 64), 64L, "read of RAM behind the Device attribute returns the bytes");
+    match = true; for (int i = 0; i < 64; i++) if (buf[i] != (u8)(0x11 + i)) match = false;
+    TEST_ASSERT(match, "RAM behind the Device attribute reads as the RW page");
+
+    // A copy that runs off a page stops at the first page it may not touch.
+    // Control first: across two RAM pages it does not stop.
+    const u64 EDGE = PAGE_SIZE - 32;
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root, RW_VA + EDGE, buf, 64), 64L, "control: a read across two RAM pages is whole");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root, RO_VA + EDGE, buf, 64), 32L, "a read that runs into a hole is short at the boundary");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root, RAMDEV_VA + EDGE, buf, 64), 32L, "a read that runs into a device window is short at the boundary");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, RAMDEV_VA + EDGE, wbuf, 64), 32L, "a write that runs into a device window is short at the boundary");
+    TEST_ASSERT(rw_kva[EDGE] == wbuf[0] && rw_kva[PAGE_SIZE - 1] == wbuf[31], "the short write landed its first 32 bytes");
 
     // --- Layer 2: the devproc mem-file path (I-39 + stopped-only) ---
-    proc_test_link(tgt);
-    struct Spoor *mem = open_mem_for_pid(tgt->pid);
-    TEST_ASSERT(mem != NULL, "open /proc/<pid>/mem");
-
-    // NOT stopped -> refused (stopped-only; DEBUG-FS 3).
-    tgt->debug_stop_req = 0;
-    TEST_EXPECT_EQ(devproc.read(mem, buf, 64, (s64)RW_VA), (long)-1, "mem read of a NOT-stopped target is refused");
-    TEST_EXPECT_EQ(devproc.write(mem, wbuf, 64, (s64)RW_VA), (long)-1, "mem write of a NOT-stopped target is refused");
-
-    // Stopped (thread-less -> vacuously fully-stopped) -> read/write work.
-    tgt->debug_stop_req = 1;
-    got = devproc.read(mem, buf, 64, (s64)RW_VA);
-    TEST_EXPECT_EQ(got, 64L, "mem read of a stopped target returns the bytes");
-    match = true; for (int i = 0; i < 64; i++) if (buf[i] != (u8)(0x11 + i)) match = false;   // the layer-1 write
-    TEST_ASSERT(match, "mem read returns the RW page bytes");
-
-    for (int i = 0; i < 64; i++) wbuf[i] = (u8)(0x77 + i);
-    bool mem_untainted_before =
-        (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) == 0;
-    TEST_EXPECT_EQ(devproc.write(mem, wbuf, 64, (s64)RW_VA), 64L, "mem write of a stopped target");
-    TEST_ASSERT(rw_kva[0] == 0x77, "mem write landed in the target page");
     // The mem path needs authority and a stopped target but NOT the debug-owner
     // slot, so a caller that never attached reaches it -- which is why it carries
-    // its own taint stamp rather than leaning on the attach's. SAMPLED here and
-    // verdicted after the cleanup below, with this test's other late verdicts: an
-    // assertion placed between here and proc_free returns on failure with a
-    // LINKED, ALIVE, spoor-open Proc and two pages still held, and the next test
-    // to call wait_pid then wedges the entire boot instead of reporting this one
-    // red. Measured -- that is exactly what the mem-stamp sabotage leg did.
-    bool mem_tainted_after =
-        (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) != 0;
-    TEST_EXPECT_EQ(devproc.read(mem, buf, 64, (s64)GAP_VA), 0L, "mem read of a hole returns 0");
+    // its own taint stamp rather than leaning on the attach's. Every result here
+    // is SAMPLED and judged after the cleanup below: an assertion placed between
+    // the link and proc_free returns on failure with a LINKED, ALIVE, spoor-open
+    // Proc and two pages still held, and the next test to call wait_pid then
+    // wedges the entire boot instead of reporting this one red. Measured -- that
+    // is exactly what the mem-stamp sabotage leg did.
+    proc_test_link(tgt);
+    struct Spoor *mem = open_mem_for_pid(tgt->pid);
+    bool caller_plain = !(caller->caps & (CAP_HOSTOWNER | CAP_DEBUG));
+    long ns_read = -99, ns_write = -99, st_read = -99, st_write = -99, dev_write = -99;
+    long hole_read = -99, dev_read = -99, devwb_read = -99, edge_read = -99, other_read = -99;
+    long nd_control = -99, nd_read = -99, nd_write = -99;
+    bool st_match = false, mem_untainted_before = false, mem_tainted_after = false;
+    u8 st_landed = 0, nd_landed = 0;
+    if (mem) {
+        // NOT stopped -> refused (stopped-only; DEBUG-FS 3).
+        tgt->debug_stop_req = 0;
+        ns_read  = devproc.read(mem, buf, 64, (s64)RW_VA);
+        ns_write = devproc.write(mem, wbuf, 64, (s64)RW_VA);
 
-    // Non-owner (a target owned by a different principal; caller has no debug
-    // cap) -> refused even while stopped (I-39).
-    TEST_ASSERT(!(caller->caps & (CAP_HOSTOWNER | CAP_DEBUG)),
-                "test caller lacks CAP_HOSTOWNER/CAP_DEBUG (the denied case is meaningful)");
-    tgt->principal_id = (caller->principal_id == 0x0D0D0D0Du) ? 0x0E0E0E0Eu : 0x0D0D0D0Du;
-    TEST_EXPECT_EQ(devproc.read(mem, buf, 64, (s64)RW_VA), (long)-T_E_ACCES,
-                   "mem read by a non-owner (no CAP_DEBUG) is refused (I-39, EACCES)");
+        // Stopped (thread-less -> vacuously fully-stopped) -> read/write work.
+        tgt->debug_stop_req = 1;
+        st_read = devproc.read(mem, buf, 64, (s64)RW_VA);
+        st_match = true; for (int i = 0; i < 64; i++) if (buf[i] != (u8)(0x11 + i)) st_match = false;   // the layer-1 write
 
-    // The dump seal refuses the READ direction only (DEBUG-FS-DESIGN 3.2): reading
-    // memory is extraction; writing it is control and answers to NOTRACE. LAST,
-    // because the bit is one-way. Back to the owner, still stopped, with a positive
-    // control one variable away from the seal.
-    tgt->principal_id = caller->principal_id;
-    long nd_control = devproc.read(mem, buf, 64, (s64)RW_VA);
-    proc_seal(tgt, PROC_FLAG_NODUMP);
-    long nd_read = devproc.read(mem, buf, 64, (s64)RW_VA);
-    for (int i = 0; i < 64; i++) wbuf[i] = (u8)(0x33 + i);
-    long nd_write  = devproc.write(mem, wbuf, 64, (s64)RW_VA);
-    u8   nd_landed = rw_kva[0];
-    spoor_clunk(mem);
+        // The refused device write comes BEFORE the taint is sampled clear: a
+        // write that moved no byte stamps nothing.
+        for (int i = 0; i < 64; i++) wbuf[i] = (u8)(0x77 + i);
+        dev_write = devproc.write(mem, wbuf, 64, (s64)DEV_VA);
+        mem_untainted_before =
+            (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) == 0;
+        st_write  = devproc.write(mem, wbuf, 64, (s64)RW_VA);
+        st_landed = rw_kva[0];
+        mem_tainted_after =
+            (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) != 0;
+        hole_read  = devproc.read(mem, buf, 64, (s64)GAP_VA);
+        dev_read   = devproc.read(mem, buf, 64, (s64)DEV_VA);
+        devwb_read = devproc.read(mem, buf, 64, (s64)DEVWB_VA);
+        edge_read  = devproc.read(mem, buf, 64, (s64)(RAMDEV_VA + EDGE));
+
+        // Non-owner (a target owned by a different principal; caller has no debug
+        // cap) -> refused even while stopped (I-39).
+        tgt->principal_id = (caller->principal_id == 0x0D0D0D0Du) ? 0x0E0E0E0Eu : 0x0D0D0D0Du;
+        other_read = devproc.read(mem, buf, 64, (s64)RW_VA);
+
+        // The dump seal refuses the READ direction only (DEBUG-FS-DESIGN 3.2): reading
+        // memory is extraction; writing it is control and answers to NOTRACE. LAST,
+        // because the bit is one-way. Back to the owner, still stopped, with a positive
+        // control one variable away from the seal.
+        tgt->principal_id = caller->principal_id;
+        nd_control = devproc.read(mem, buf, 64, (s64)RW_VA);
+        proc_seal(tgt, PROC_FLAG_NODUMP);
+        nd_read = devproc.read(mem, buf, 64, (s64)RW_VA);
+        for (int i = 0; i < 64; i++) wbuf[i] = (u8)(0x33 + i);
+        nd_write  = devproc.write(mem, wbuf, 64, (s64)RW_VA);
+        nd_landed = rw_kva[0];
+        spoor_clunk(mem);
+    }
 
     // Cleanup: free MY backing pages (proc_pgtable_destroy leaves leaf data pages
     // to the VMA layer), then the tree via proc_free.
@@ -2687,12 +2835,196 @@ void test_devproc_debug_mem(void) {
     tgt->state = PROC_STATE_ZOMBIE;
     proc_free(tgt);
 
+    TEST_ASSERT(mem != NULL, "open /proc/<pid>/mem");
+    TEST_EXPECT_EQ(ns_read,  (long)-1, "mem read of a NOT-stopped target is refused");
+    TEST_EXPECT_EQ(ns_write, (long)-1, "mem write of a NOT-stopped target is refused");
+    TEST_EXPECT_EQ(st_read, 64L, "mem read of a stopped target returns the bytes");
+    TEST_ASSERT(st_match, "mem read returns the RW page bytes");
+    TEST_EXPECT_EQ(dev_write, 0L, "mem write of a device window returns 0");
+    TEST_ASSERT(mem_untainted_before, "premise: the mem target was untainted before the write, the refused device write included");
+    TEST_EXPECT_EQ(st_write, 64L, "mem write of a stopped target");
+    TEST_ASSERT(st_landed == 0x77, "mem write landed in the target page");
+    TEST_ASSERT(mem_tainted_after, "a mem WRITE stamps the debug taint on the target");
+    TEST_EXPECT_EQ(hole_read, 0L, "mem read of a hole returns 0");
+    TEST_EXPECT_EQ(dev_read, 0L, "mem read of a device window returns 0");
+    TEST_EXPECT_EQ(devwb_read, 0L, "mem read of a device address behind Normal-WB returns 0");
+    TEST_EXPECT_EQ(edge_read, 32L, "mem read that runs into a device window is short at the boundary");
+    TEST_ASSERT(caller_plain, "test caller lacks CAP_HOSTOWNER/CAP_DEBUG (the denied case is meaningful)");
+    TEST_EXPECT_EQ(other_read, (long)-T_E_ACCES, "mem read by a non-owner (no CAP_DEBUG) is refused (I-39, EACCES)");
     TEST_EXPECT_EQ(nd_control, 64L, "control: the owner's mem read of a stopped target returns the bytes");
     TEST_EXPECT_EQ(nd_read, (long)-T_E_ACCES, "the dump seal refuses a mem READ (EACCES)");
     TEST_EXPECT_EQ(nd_write, 64L, "the dump seal does not refuse a mem WRITE -- that is control, NOTRACE's");
     TEST_ASSERT(nd_landed == 0x33, "the mem write to the NODUMP target landed");
-    TEST_ASSERT(mem_untainted_before, "premise: the mem target was untainted before the write");
-    TEST_ASSERT(mem_tainted_after, "a mem WRITE stamps the debug taint on the target");
+}
+
+// The mem copy never waits for the target space's lock inside the table-lock
+// hold (DEBUG-FS-DESIGN 3.2, vote 132). `found` runs as each walk finds the
+// target, before its gates: it counts the walk and, while a leg wants the space
+// busy, takes the space's lock -- the real lock, so the copy's try really fails,
+// as it would against a sibling's clone (no gate takes that lock). `dropped`
+// gives it back from the caller's wait point, and `waited` runs after the wait,
+// before the unpin. Each leg reads where the wait ran (interrupts masked means a
+// table-lock hold, which is always taken irqsave; the same probe under the hold
+// is the control), how many walks and waits the read took, and the space's
+// references at the drop and after the wait (the pin) and after the read
+// (balanced).
+static struct Proc      *g_mb_target;
+static struct AddrSpace *g_mb_holding;
+static u32  g_mb_busy_left, g_mb_walks, g_mb_drops, g_mb_waits;
+static bool g_mb_held_masked, g_mb_drop_masked, g_mb_lift_stop, g_mb_unlink;
+static int  g_mb_drop_refs, g_mb_wait_refs;
+
+static void mb_found(struct Proc *target) {
+    g_mb_walks++;
+    g_mb_held_masked = irqs_masked();
+    if (g_mb_busy_left == 0) return;
+    g_mb_busy_left--;
+    spin_lock(&target->as->lock);
+    g_mb_holding = target->as;
+}
+
+static void mb_dropped(struct AddrSpace *as) {
+    g_mb_drops++;
+    if (irqs_masked()) g_mb_drop_masked = true;
+    g_mb_drop_refs = addrspace_ref_count(as);
+    if (g_mb_lift_stop) g_mb_target->debug_stop_req = 0;   // a resume in the gap
+    if (g_mb_holding == as) { g_mb_holding = NULL; spin_unlock(&as->lock); }
+    if (g_mb_unlink) proc_test_unlink(g_mb_target);         // gone in the gap
+}
+
+static void mb_waited(struct AddrSpace *as) {
+    g_mb_waits++;
+    g_mb_wait_refs = addrspace_ref_count(as);
+}
+
+void test_devproc_mem_waits_outside_the_hold(void) {
+    // control, busy once, busy always, stop lifted in the gap, busy once on a write,
+    // gone in the gap
+    enum { LEGS = 6 };
+    static const u32  busy[LEGS] = { 0, 1, 100, 1, 1, 1 };
+    static const bool lift[LEGS] = { false, false, false, true, false, false };
+    static const bool wr[LEGS]   = { false, false, false, false, true, false };
+    static const bool gone[LEGS] = { false, false, false, false, false, true };
+    long got[LEGS];
+    u32  walks[LEGS], drops[LEGS], waits[LEGS];
+    bool held_masked[LEGS], drop_masked[LEGS], bytes_ok[LEGS], stranded[LEGS];
+    bool untainted_before_write = false;
+    int  refs_before[LEGS], drop_refs[LEGS], wait_refs[LEGS], refs_after[LEGS];
+    u8   buf[64], wbuf[64];
+
+    // The premise of the wait's probe: this thread runs unmasked outside any hold.
+    bool outside_masked = irqs_masked();
+    struct Thread *tt = current_thread();
+    TEST_ASSERT(tt && tt->proc, "test thread has a proc");
+    struct Proc *tgt = proc_alloc();
+    TEST_ASSERT(tgt != NULL && tgt->as, "alloc the mem target");
+    tgt->principal_id = tt->proc->principal_id;   // owner -> I-39 authorized
+    tgt->state        = PROC_STATE_ALIVE;
+
+    const u64 VA = 0x20000000ull;
+    struct page *pg = alloc_pages(0, KP_ZERO);
+    if (!pg) { tgt->state = PROC_STATE_ZOMBIE; proc_free(tgt); }
+    TEST_ASSERT(pg != NULL, "alloc the backing page");
+    u8 *kva = (u8 *)pa_to_kva(page_to_pa(pg));
+    for (int i = 0; i < 64; i++) kva[i] = (u8)(0xC0 + i);
+    int map_rc = mmu_install_user_pte(tgt->as, proc_resource_exempt(tgt), VA,
+                                      page_to_pa(pg), VMA_PROT_RW, false);
+    proc_test_link(tgt);
+    struct Spoor *mem = open_mem_for_pid(tgt->pid);
+
+    g_mb_target = tgt;
+    for (int l = 0; l < LEGS; l++) {
+        tgt->debug_stop_req = 1;
+        g_mb_busy_left   = busy[l];
+        g_mb_lift_stop   = lift[l];
+        g_mb_unlink      = gone[l];
+        g_mb_walks       = 0;
+        g_mb_drops       = 0;
+        g_mb_waits       = 0;
+        g_mb_held_masked = false;
+        g_mb_drop_masked = false;
+        g_mb_drop_refs   = -1;
+        g_mb_wait_refs   = -1;
+        refs_before[l]   = addrspace_ref_count(tgt->as);
+        for (int i = 0; i < 64; i++) { buf[i] = 0; wbuf[i] = (u8)(0x10 * l + i); }
+        if (wr[l])
+            untainted_before_write =
+                (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) == 0;
+        devproc_mem_test_set_hooks(mb_found, mb_dropped, mb_waited);
+        if (!mem)       got[l] = -2;
+        else if (wr[l]) got[l] = devproc.write(mem, wbuf, 64, (s64)VA);
+        else            got[l] = devproc.read(mem, buf, 64, (s64)VA);
+        devproc_mem_test_set_hooks(NULL, NULL, NULL);
+        if (gone[l]) proc_test_link(tgt);
+        // A walk that took the lock and then did not report it busy would leave
+        // it held, and the next leg's take would never return.
+        stranded[l] = g_mb_holding != NULL;
+        if (g_mb_holding) { spin_unlock(&g_mb_holding->lock); g_mb_holding = NULL; }
+        walks[l]       = g_mb_walks;
+        drops[l]       = g_mb_drops;
+        waits[l]       = g_mb_waits;
+        held_masked[l] = g_mb_held_masked;
+        drop_masked[l] = g_mb_drop_masked;
+        drop_refs[l]   = g_mb_drop_refs;
+        wait_refs[l]   = g_mb_wait_refs;
+        refs_after[l]  = addrspace_ref_count(tgt->as);
+        bool ok = true;
+        for (int i = 0; i < 64; i++)
+            if (wr[l] ? kva[i] != (u8)(0x10 * l + i) : buf[i] != kva[i]) ok = false;
+        bytes_ok[l] = ok;
+    }
+    g_mb_target = NULL;
+    bool tainted = (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) != 0;
+
+    if (mem) spoor_clunk(mem);
+    proc_test_unlink(tgt);
+    free_pages(pg, 0);
+    tgt->state = PROC_STATE_ZOMBIE;
+    proc_free(tgt);
+
+    TEST_ASSERT(!outside_masked, "premise: the test thread runs with interrupts unmasked");
+    TEST_EXPECT_EQ(map_rc, 0, "map the target's page");
+    TEST_ASSERT(mem != NULL, "open /proc/<pid>/mem");
+    for (int l = 0; l < LEGS; l++) {
+        TEST_ASSERT(!stranded[l], "no walk kept the space's lock it found held");
+        TEST_ASSERT(held_masked[l], "control: the probe reads masked under the table lock");
+        TEST_EXPECT_EQ(refs_after[l], refs_before[l], "the read's pins are all dropped");
+    }
+    TEST_EXPECT_EQ(got[0], 64L, "control: an uncontended read copies");
+    TEST_ASSERT(bytes_ok[0], "control: the bytes are the page's");
+    TEST_EXPECT_EQ((long)walks[0], 1L, "control: one walk");
+    TEST_EXPECT_EQ((long)drops[0], 0L, "control: no drop");
+    TEST_EXPECT_EQ((long)waits[0], 0L, "control: no wait");
+
+    TEST_EXPECT_EQ((long)drops[1], 1L, "busy once: the walk dropped the hold to wait");
+    TEST_ASSERT(!drop_masked[1], "busy once: the wait runs outside the table lock");
+    TEST_EXPECT_EQ(drop_refs[1], refs_before[1] + 1, "busy once: the space is pinned at the drop");
+    TEST_EXPECT_EQ((long)waits[1], 1L, "busy once: one wait");
+    TEST_EXPECT_EQ(wait_refs[1], refs_before[1] + 1, "busy once: still pinned after the wait");
+    TEST_EXPECT_EQ((long)walks[1], 2L, "busy once: a second walk");
+    TEST_EXPECT_EQ(got[1], 64L, "busy once: the second walk copies");
+    TEST_ASSERT(bytes_ok[1], "busy once: the bytes are the page's");
+
+    TEST_EXPECT_EQ(got[2], (long)-T_E_BUSY, "busy always: the read answers EBUSY, not the not-stopped -1");
+    TEST_EXPECT_EQ((long)walks[2], (long)8, "busy always: eight walks");
+    TEST_EXPECT_EQ((long)drops[2], (long)8, "busy always: each one dropped the hold");
+    TEST_EXPECT_EQ((long)waits[2], (long)7, "busy always: the last drop does not wait");
+    TEST_ASSERT(!drop_masked[2], "busy always: no wait under the table lock");
+
+    TEST_EXPECT_EQ((long)drops[3], 1L, "stop lifted: one drop");
+    TEST_EXPECT_EQ((long)walks[3], 2L, "stop lifted: the read walks again (the gate refuses the second)");
+    TEST_EXPECT_EQ(got[3], -1L, "stop lifted: the second walk's gate refuses");
+
+    TEST_EXPECT_EQ((long)walks[4], 2L, "write: a second walk");
+    TEST_EXPECT_EQ(got[4], 64L, "write: the second walk writes");
+    TEST_ASSERT(bytes_ok[4], "write: the bytes landed");
+    TEST_ASSERT(untainted_before_write, "premise: the target was untainted before the write");
+    TEST_ASSERT(tainted, "write: the target carries the debug taint");
+
+    TEST_EXPECT_EQ((long)drops[5], 1L, "gone in the gap: one drop");
+    TEST_EXPECT_EQ((long)waits[5], 1L, "gone in the gap: the wait ran before the re-walk");
+    TEST_EXPECT_EQ((long)walks[5], 1L, "gone in the gap: the re-walk does not find the pid");
+    TEST_EXPECT_EQ(got[5], -1L, "gone in the gap: the read answers -1, not EBUSY");
 }
 
 // 8a-1b-gamma-2: /proc/<pid>/regs + fpregs -- the saved EL0 register frames of a
@@ -2827,6 +3159,21 @@ void test_devproc_debug_regs(void) {
     if (regs3) spoor_clunk(regs3);
     __atomic_store_n(&tgt->group_exit_msg, (const char *)NULL, __ATOMIC_RELEASE);
 
+    // (a') An exec's claim (ARCH 7.3.3): its doomed threads die on the same exit
+    //      path, so a claimed target is not stopped either. The claim names th,
+    //      parked here, which no live exec can do; only the gate's reading of a
+    //      held claim is under test. The seal's control below reads the same
+    //      target once the claim is gone.
+    irq_state_t cs = proc_threads_lock(tgt);
+    __atomic_store_n(&tgt->exec_task, &th, __ATOMIC_RELEASE);
+    proc_threads_unlock(tgt, cs);
+    struct Spoor *regs_x = open_pidfile_for(tgt->pid, "regs", 2);
+    long exec_claim_rc = regs_x ? devproc.read(regs_x, &ur, (long)sizeof(ur), 0) : -2;
+    if (regs_x) spoor_clunk(regs_x);
+    cs = proc_threads_lock(tgt);
+    __atomic_store_n(&tgt->exec_task, (struct Thread *)NULL, __ATOMIC_RELEASE);
+    proc_threads_unlock(tgt, cs);
+
     // (b) The EXITING backstop: all-EXITING peers are SKIPPED by
     //     all_threads_parked (vacuously parked, group_exit_msg already NULL
     //     again), so the read must refuse rather than report an exiting thread
@@ -2850,10 +3197,10 @@ void test_devproc_debug_regs(void) {
     ex.magic = THREAD_MAGIC;
     ex.state = THREAD_EXITING;
     tgt->debug_stop_req = 1;
-    irq_state_t xs = proc_table_lock_acquire();
+    irq_state_t xs = proc_threads_lock(tgt);
     ex.next_in_proc = &th;
     tgt->threads    = &ex;
-    proc_table_lock_release(xs);
+    proc_threads_unlock(tgt, xs);
     u64 f4_main_pc = tf->elr;
     struct Spoor *regs5 = open_pidfile_for(tgt->pid, "regs", 2);
     ur.pc = 0;
@@ -2868,9 +3215,9 @@ void test_devproc_debug_regs(void) {
     u64  f4_focus_pc = ur.pc;
     __atomic_store_n(&tgt->debug_focus_thread, NULL, __ATOMIC_RELEASE);
     if (regs5) spoor_clunk(regs5);
-    xs = proc_table_lock_acquire();
+    xs = proc_threads_lock(tgt);
     tgt->threads = &th;
-    proc_table_lock_release(xs);
+    proc_threads_unlock(tgt, xs);
 
     // The dump seal refuses regs/fpregs READS (extraction) and neither WRITE
     // (control, NOTRACE's). LAST, because the bit is one-way and every leg above
@@ -2903,6 +3250,8 @@ void test_devproc_debug_regs(void) {
 
     TEST_EXPECT_EQ(hf1_msg_rc, (long)-1,
                    "regs of a group-terminating target is refused (HF1)");
+    TEST_EXPECT_EQ(exec_claim_rc, (long)-1,
+                   "regs of a target an exec holds is refused (ARCH 7.3.3)");
     TEST_EXPECT_EQ(hf1_exiting_rc, (long)-1,
                    "regs with every thread EXITING is refused (HF1; the selector returns NULL)");
     TEST_ASSERT(f4_main_pc != 0, "premise: main's pc is nonzero, so a failed read cannot match it");
@@ -3228,6 +3577,100 @@ void test_devproc_debug_kstack_settled(void) {
     TEST_EXPECT_EQ(slen_exiting, 0L, "8b F3: every thread EXITING -> empty read (never walk a dying thread)");
 }
 
+static void put_str(char *b, size_t cap, size_t *n, const char *s) {
+    while (*s && *n + 1 < cap) b[(*n)++] = *s++;
+    b[*n] = '\0';
+}
+
+// devproc's fmt_hex form: "0x" and the minimal lowercase digits.
+static void put_hex(char *b, size_t cap, size_t *n, u64 v) {
+    char d[16];
+    int m = 0;
+    do { u64 x = v & 0xfu; d[m++] = (char)(x < 10u ? ('0' + x) : ('a' + (x - 10u))); v >>= 4; } while (v);
+    put_str(b, cap, n, "0x");
+    while (m && *n + 1 < cap) b[(*n)++] = d[--m];
+    b[*n] = '\0';
+}
+
+// kstack names a saved LR at its call, and frame 0 at itself. Both frames hold
+// the same address, a function's first instruction, read from the real symbol
+// table: as frame 0 it is a never-run thread's resume PC (its trampoline's
+// entry), named proc_alloc+0x0; as frame 1 it is the return address of a call
+// that ended the function before it, which is where the frame is.
+void test_devproc_debug_kstack_names_returns_at_call(void) {
+    struct Thread *tt = current_thread();
+    TEST_ASSERT(tt && tt->proc, "test thread has a proc");
+    struct Proc *caller = tt->proc;
+    TEST_ASSERT(!(caller->caps & (CAP_HOSTOWNER | CAP_DEBUG)),
+                "test caller lacks CAP_HOSTOWNER/CAP_DEBUG (the owner axis prints names only)");
+
+    u64 code = (u64)(uintptr_t)proc_alloc;
+    u64 link = halls_link_addr(code, kaslr_get_offset());
+    u64 entry_off = 1, call_off = 1;
+    const char *entry_name = halls_symbolize(link, &entry_off);
+    const char *call_name  = halls_symbolize(link - 4u, &call_off);
+    TEST_ASSERT(entry_name && entry_off == 0u,
+                "proc_alloc's entry is a symbol start in the linked table (not the stub)");
+    TEST_ASSERT(call_name != (const char *)0, "a symbol owns the instruction before it");
+
+    struct Proc *tgt = proc_alloc();
+    TEST_ASSERT(tgt != NULL, "alloc debug target");
+    tgt->principal_id = caller->principal_id;   // owner -> I-39 authorized
+    tgt->state        = PROC_STATE_ALIVE;
+
+    struct page *kstk = alloc_pages(THREAD_KSTACK_TOTAL_ORDER, KP_ZERO);
+    if (!kstk) { tgt->state = PROC_STATE_ZOMBIE; proc_free(tgt); }
+    TEST_ASSERT(kstk != NULL, "alloc synthetic kstack");
+    u8 *kbase = (u8 *)pa_to_kva(page_to_pa(kstk));
+
+    // One frame record whose next fp ends the walk: frames #0 and #1.
+    u8 *fp0 = kbase + THREAD_KSTACK_TOTAL_SIZE - 256;
+    *(volatile u64 *)fp0       = 0;
+    *(volatile u64 *)(fp0 + 8) = code;
+
+    struct Thread th;
+    for (size_t i = 0; i < sizeof(th); i++) ((u8 *)&th)[i] = 0;
+    th.magic             = THREAD_MAGIC;
+    th.state             = THREAD_SLEEPING;
+    th.kstack_base       = kbase;
+    th.kstack_size       = THREAD_KSTACK_TOTAL_SIZE;
+    th.on_cpu            = false;
+    th.rendez_blocked_on = NULL;
+    th.next_in_proc      = NULL;
+    th.ctx.fp            = (u64)(uintptr_t)fp0;
+    th.ctx.lr            = code;
+
+    tgt->threads        = &th;
+    tgt->debug_stop_req = 0;
+    proc_test_link(tgt);
+
+    char sbuf[256]; for (size_t i = 0; i < sizeof(sbuf); i++) sbuf[i] = 0;
+    long slen = -999;
+    struct Spoor *ks = open_pidfile_for(tgt->pid, "kstack", 0);
+    if (ks) { slen = devproc.read(ks, sbuf, (long)sizeof(sbuf) - 1, 0); spoor_clunk(ks); }
+
+    proc_test_unlink(tgt);
+    tgt->threads = NULL;
+    free_pages(kstk, THREAD_KSTACK_TOTAL_ORDER);
+    tgt->state = PROC_STATE_ZOMBIE;
+    proc_free(tgt);
+
+    char want[256];
+    size_t wn = 0;
+    put_str(want, sizeof(want), &wn, "#0  ");
+    put_str(want, sizeof(want), &wn, entry_name);
+    put_str(want, sizeof(want), &wn, "+0x0\n#1  ");
+    put_str(want, sizeof(want), &wn, call_name);
+    put_str(want, sizeof(want), &wn, "+");
+    put_hex(want, sizeof(want), &wn, call_off + 4u);
+    put_str(want, sizeof(want), &wn, "\n");
+
+    TEST_ASSERT(wn + 1 < sizeof(want), "the expected text fits");
+    TEST_EXPECT_EQ(slen, (long)wn, "kstack is the two named frames");
+    TEST_ASSERT(streq(sbuf, want),
+                "frame 0 named at its address, frame 1 at its call with the return address's offset");
+}
+
 // =============================================================================
 // VIVARIUM V-4a-0: /proc/<pid>/exe -- the executable's namespace name.
 // =============================================================================
@@ -3412,6 +3855,160 @@ void test_devproc_maps(void) {
 // B-2b: who may see where a Proc's code aliases lie. Driven with synthetic
 // (caller, target) pairs, the prowl-5-F4 precedent; the read path that consults it
 // is pinned end to end by test_devproc_maps_code_redacted.
+// Votes 117 + 119: a shared anonymous mapping renders as Linux's does -- the
+// share flag and its own type -- beside a private lazy mapping one variable
+// away (the same mint, not shared), which stays 'p' and "lazy".
+void test_devproc_maps_shared_anon(void) {
+    struct Proc *tgt = proc_alloc();
+    TEST_ASSERT(tgt != NULL, "alloc maps target");
+    tgt->state = PROC_STATE_ALIVE;
+    proc_test_link(tgt);
+    const u64 sva = 0x0000000010000000ull, pva = 0x0000000010002000ull;
+    struct Burrow *bs = burrow_create_anon_shared(PAGE_SIZE, tgt->as, false);
+    int rcs = bs ? burrow_map(tgt, bs, sva, PAGE_SIZE, VMA_PROT_RW) : -1;
+    if (bs) burrow_unref(bs);
+    struct Burrow *bp = burrow_create_anon_lazy(PAGE_SIZE);
+    int rcp = bp ? burrow_map(tgt, bp, pva, PAGE_SIZE, VMA_PROT_RW) : -1;
+    if (bp) burrow_unref(bp);
+
+    char buf[1024];
+    for (size_t i = 0; i < sizeof(buf); i++) buf[i] = (char)0xAA;
+    long n = -999;
+    struct Spoor *c = open_pidfile_for(tgt->pid, "maps", 0);
+    if (c) { n = devproc.read(c, buf, (long)sizeof(buf) - 1, 0); spoor_clunk(c); }
+    if (n > 0) buf[n] = '\0'; else buf[0] = '\0';
+
+    proc_test_unlink(tgt);
+    tgt->state = PROC_STATE_ZOMBIE;
+    proc_free(tgt);
+
+    TEST_EXPECT_EQ((long)rcs, 0L, "mapped the shared mapping");
+    TEST_EXPECT_EQ((long)rcp, 0L, "mapped the private one");
+    TEST_ASSERT(n > 0, "/proc/<pid>/maps reads non-empty");
+    TEST_ASSERT(contains(buf, (size_t)n, "0x10000000-0x10001000 rw-s 0x0 shared - -\n"),
+                "the shared row: rw-s, type shared");
+    TEST_ASSERT(contains(buf, (size_t)n, "0x10002000-0x10003000 rw-p 0x0 lazy - -\n"),
+                "control: the private row stays rw-p, type lazy");
+}
+
+// The maps read pins the space under g_proc_table_lock and renders it after the
+// walk, so a long holder of the space's lock never stalls the table lock; what
+// admitted the read is asked again under the lock after the render. Each leg
+// acts in the window between the pin and the render, on a target mapping one
+// page at 0x10000000: a page mapped there shows (the render follows the walk),
+// a seal refuses the read, an exec-shaped swap of the space renders the new
+// space (a second render), and a target unlinked there reads as gone. A last
+// leg seals AFTER the render, before the read is admitted again: a read that
+// asked before it rendered would hand the rows out. The idle leg reads the
+// space's references in the window, where the pin must be held; every leg checks
+// that the read dropped it, and the swap's second pin, on the other space.
+static struct Proc *g_mw_target, *g_mw_other;
+static int          g_mw_calls, g_mw_map_rc, g_mw_window_refs;
+
+static void mw_nothing(void) {
+    g_mw_calls++;
+    g_mw_window_refs = addrspace_ref_count(g_mw_target->as);
+}
+static void mw_map(void) {
+    g_mw_calls++;
+    struct Burrow *b = burrow_create_anon_lazy(PAGE_SIZE);
+    g_mw_map_rc = b ? burrow_map(g_mw_target, b, 0x10004000ull, PAGE_SIZE, VMA_PROT_RW) : -1;
+    if (b) burrow_unref(b);
+}
+static void mw_seal(void)   { g_mw_calls++; proc_seal(g_mw_target, PROC_FLAG_NODUMP); }
+static void mw_unlink(void) { g_mw_calls++; proc_test_unlink(g_mw_target); }
+static void mw_swap(void) {
+    if (g_mw_calls++ != 0) return;              // one exec: the second render is the new space
+    irq_state_t s = proc_table_lock_acquire();
+    struct AddrSpace *as = g_mw_target->as;
+    g_mw_target->as = g_mw_other->as;
+    g_mw_other->as  = as;
+    proc_table_lock_release(s);
+}
+
+void test_devproc_maps_render_after_the_walk(void) {
+    static void (*const window[])(void)   = { mw_nothing, mw_map, mw_seal, mw_swap, mw_unlink, NULL };
+    static void (*const rendered[])(void) = { NULL, NULL, NULL, NULL, NULL, mw_seal };
+    enum { LEGS = (int)(sizeof(window) / sizeof(window[0])) };
+    long got[LEGS];
+    bool built[LEGS], first_row[LEGS], new_row[LEGS], other_row[LEGS];
+    int  calls[LEGS], refs_before[LEGS], refs_after[LEGS], orefs_before[LEGS], orefs_after[LEGS];
+    char buf[1024];
+    struct Thread *th = current_thread();
+    TEST_ASSERT(th && th->proc, "test thread has a proc");
+    g_mw_map_rc = -9;
+    g_mw_window_refs = -1;
+    for (int i = 0; i < LEGS; i++) {
+        got[i] = -2;
+        built[i] = first_row[i] = new_row[i] = other_row[i] = false;
+        calls[i] = refs_before[i] = refs_after[i] = orefs_before[i] = orefs_after[i] = -1;
+        struct Proc *tgt = proc_alloc();
+        struct Proc *oth = proc_alloc();
+        struct Burrow *b = burrow_create_anon_lazy(PAGE_SIZE);
+        struct Burrow *ob = burrow_create_anon_lazy(PAGE_SIZE);
+        if (tgt && oth && b && ob) {
+            tgt->principal_id = th->proc->principal_id;
+            tgt->state        = PROC_STATE_ALIVE;
+            tgt->caps         = 0;
+            built[i] = burrow_map(tgt, b, 0x10000000ull, PAGE_SIZE, VMA_PROT_RW) == 0 &&
+                       burrow_map(oth, ob, 0x10008000ull, PAGE_SIZE, VMA_PROT_RW) == 0;
+        }
+        if (b)  burrow_unref(b);
+        if (ob) burrow_unref(ob);
+        struct AddrSpace *own = tgt ? tgt->as : NULL;
+        struct AddrSpace *oas = oth ? oth->as : NULL;
+        if (built[i]) {
+            proc_test_link(tgt);
+            struct Spoor *f = open_pidfile_for(tgt->pid, "maps", 0);
+            g_mw_target = tgt;
+            g_mw_other  = oth;
+            g_mw_calls  = 0;
+            refs_before[i]  = addrspace_ref_count(own);
+            orefs_before[i] = addrspace_ref_count(oas);
+            devproc_maps_test_set_window_hook(window[i]);
+            devproc_maps_test_set_rendered_hook(rendered[i]);
+            for (size_t k = 0; k < sizeof(buf); k++) buf[k] = 0;
+            got[i] = f ? devproc.read(f, buf, (long)sizeof(buf) - 1, 0) : -3;
+            devproc_maps_test_set_rendered_hook(NULL);
+            devproc_maps_test_set_window_hook(NULL);
+            calls[i] = g_mw_calls;
+            refs_after[i]  = addrspace_ref_count(own);
+            orefs_after[i] = addrspace_ref_count(oas);
+            const size_t n = got[i] > 0 ? (size_t)got[i] : 0;
+            first_row[i] = contains(buf, n, "0x10000000-0x10001000 rw-p");
+            new_row[i]   = contains(buf, n, "0x10004000-0x10005000 rw-p");
+            other_row[i] = contains(buf, n, "0x10008000-0x10009000 rw-p");
+            if (f) spoor_clunk(f);
+            if (tgt->as != own) {                   // undo the swap
+                oth->as = tgt->as;
+                tgt->as = own;
+            }
+            if (window[i] != mw_unlink) proc_test_unlink(tgt);
+        }
+        if (tgt) { tgt->state = PROC_STATE_ZOMBIE; proc_free(tgt); }
+        if (oth) { oth->state = PROC_STATE_ZOMBIE; proc_free(oth); }
+    }
+
+    for (int i = 0; i < LEGS; i++) TEST_ASSERT(built[i], "each leg's target and its other space");
+    for (int i = 0; i < LEGS; i++) {
+        TEST_EXPECT_EQ(refs_after[i], refs_before[i], "the read dropped its pin");
+        TEST_EXPECT_EQ(orefs_after[i], orefs_before[i], "and any pin on the other space (the swap's second render)");
+    }
+    TEST_ASSERT(got[0] > 0 && first_row[0], "control: past an idle window, the target's row");
+    TEST_EXPECT_EQ(calls[0], 1, "control: one render");
+    TEST_EXPECT_EQ(g_mw_window_refs, refs_before[0] + 1, "the walk pinned the space it renders");
+    TEST_EXPECT_EQ(g_mw_map_rc, 0, "the window mapped a second page");
+    TEST_ASSERT(got[1] > 0 && first_row[1] && new_row[1],
+                "a page mapped after the walk shows: the render follows it");
+    TEST_EXPECT_EQ(got[2], (long)-T_E_ACCES, "a seal landing before the render refuses the read");
+    TEST_EXPECT_EQ(calls[3], 2, "the swap: a second render");
+    TEST_ASSERT(got[3] > 0 && other_row[3] && !first_row[3],
+                "an exec-shaped swap renders the new space, not the one pinned first");
+    TEST_EXPECT_EQ(got[4], -1L, "a Proc gone during the render reads as gone");
+    TEST_EXPECT_EQ(calls[5], 1, "the seal landed after the render");
+    TEST_EXPECT_EQ(got[5], (long)-T_E_ACCES, "a seal landing after the render, before the read is admitted, refuses it");
+}
+
 void test_devproc_maps_code_visible(void) {
     struct Proc *caller = proc_alloc();
     struct Proc *target = proc_alloc();
@@ -3449,11 +4046,6 @@ void test_devproc_maps_code_visible(void) {
     TEST_ASSERT(self_notrace, "B-2b: but a Proc always sees its own code addresses");
     TEST_ASSERT(!nobody, "B-2b: a reader with no Proc sees none");
 }
-
-s64 sys_jit_create_region(struct Proc *p, u64 length_raw, u64 *out_w, u64 *out_x);
-s64 sys_jit_create_sealed_region(struct Proc *p, const u8 *ksrc, u64 usrc,
-                                 u64 length_raw, u64 *out_exec);
-s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va);
 
 // "0x<hex>-": how a maps row starting at `va` begins (fmt_hex's format).
 static void maps_va_prefix(u64 va, char out[24]) {
@@ -4310,6 +4902,7 @@ void test_devproc_park_state_settled(void) {
     pt->state = PROC_STATE_ALIVE;
     struct Thread pth;
     pth.proc = pt;
+    pth.note_direct = 0;
     pth.next_in_proc = NULL;
     spin_lock_init(&pth.wait_lock);
     pth.rendez_blocked_on = &pth.debug_rendez;    // registered in the debug park
@@ -4318,10 +4911,14 @@ void test_devproc_park_state_settled(void) {
     pt->threads = &pth;
 
     pth.state = THREAD_SLEEPING;
-    TEST_ASSERT(devproc_all_threads_parked(pt),
-                "the walk reports a SLEEPING registered peer as parked");
+    irq_state_t pts = proc_threads_lock(pt);
+    bool parked_sleeping = devproc_all_threads_parked(pt);
     pth.state = THREAD_RUNNABLE;
-    TEST_ASSERT(!devproc_all_threads_parked(pt),
+    bool parked_woken = devproc_all_threads_parked(pt);
+    proc_threads_unlock(pt, pts);
+    TEST_ASSERT(parked_sleeping,
+                "the walk reports a SLEEPING registered peer as parked");
+    TEST_ASSERT(!parked_woken,
                 "the walk reports a WOKEN registered peer as NOT parked -- this is "
                 "the wiring, and the pure assertions above cannot see it");
 
@@ -4390,6 +4987,59 @@ void test_devproc_imperium_read_gated(void) {
     TEST_ASSERT(!denied && contains(buf, n, "propagating 0 rods 0 axe 0 caps 0x800 until 12345"),
                 "plain member line: nothing flows, JIT held shows in caps only");
 
+    caller->state = PROC_STATE_ZOMBIE;
+    target->state = PROC_STATE_ZOMBIE;
+    proc_free(caller);
+    proc_free(target);
+}
+
+// MM-1: /proc/<pid>/account, behind the sched posture, and the figures as a fill reads
+// them from the account the target really has.
+void test_devproc_account_read_gated(void) {
+    struct Proc *caller = proc_alloc();
+    struct Proc *target = proc_alloc();
+    TEST_ASSERT(caller && target, "proc_alloc caller + target");
+    target->principal_id = 0xA11CEu;
+
+    char buf[512];
+    bool denied;
+    size_t n;
+
+    caller->principal_id = 0xB0Bu;
+    caller->caps         = 0;
+    denied = false;
+    n = devproc_account_read_gated(caller, target, buf, sizeof(buf), &denied);
+    TEST_ASSERT(denied && n == 0, "non-owner account read denied, no bytes");
+
+    caller->caps = CAP_DAC_OVERRIDE;
+    denied = false;
+    n = devproc_account_read_gated(caller, target, buf, sizeof(buf), &denied);
+    TEST_ASSERT(denied && n == 0, "CAP_DAC_OVERRIDE is not a read axis");
+
+    caller->principal_id = 0xA11CEu;
+    caller->caps         = 0;
+    denied = true;
+    n = devproc_account_read_gated(caller, target, buf, sizeof(buf), &denied);
+    TEST_ASSERT(!denied && n > 0, "owner account read allowed");
+    TEST_ASSERT(contains(buf, n, "incarnation: 1\n"), "a fresh Proc reads the boot account");
+
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "an account of the target's own");
+    account_unref(target->account);
+    target->account = a;
+    account_charge(a, CLASS_META, 2);
+
+    caller->principal_id = 0xB0Bu;
+    caller->caps         = CAP_HOSTOWNER;
+    denied = true;
+    n = devproc_account_read_gated(caller, target, buf, sizeof(buf), &denied);
+    TEST_ASSERT(!denied && n > 0, "CAP_HOSTOWNER account read allowed");
+    TEST_ASSERT(!contains(buf, n, "incarnation: 1\n"), "the target's account, not the boot one");
+    TEST_ASSERT(contains(buf, n, "alloc: used 0 reserved 0 limit "), "alloc line");
+    TEST_ASSERT(contains(buf, n, "meta: used 8192 reserved 0 limit "), "meta line, in bytes");
+    TEST_ASSERT(contains(buf, n, "device: used 0 reserved 0 limit none\n"), "device has no ceiling");
+
+    account_refund(a, CLASS_META, 2);
     caller->state = PROC_STATE_ZOMBIE;
     target->state = PROC_STATE_ZOMBIE;
     proc_free(caller);
@@ -4868,4 +5518,602 @@ void test_devproc_zombie_status_signal(void) {
     TEST_ASSERT(index_of(e, (size_t)le, "exit:    1\n") >= 0 &&
                 index_of(e, (size_t)le, "signal:") < 0,
                 "an exit(1) shows no signal line");
+}
+
+// =============================================================================
+// Vote 120 (DEBUG-FS-DESIGN 3.4): the image join across address spaces.
+// =============================================================================
+//
+// Shared anonymous memory is the first writable memory a fork shares between
+// TWO spaces, so a guard on either image must weigh the other side: the share
+// family record the fork's publication writes (proc_image_share_fork_locked,
+// vote 122), the stamp that reaches it, and the join that reads it. Each witness forks a
+// real addrspace_clone of a parent's space and runs the publication's record
+// write as rfork_internal does, under the lifecycle lock -- a kernel test cannot
+// reach a fork that continues at EL0 (test_fork.c says why). The control for each
+// is the same fork over a PRIVATE map, one variable away, and every premise pins
+// that the two spaces are separate (owner counts of one), so the single-space
+// join of section 3.3 cannot be what answers.
+struct sj_pair {
+    struct Proc      *p, *c;
+    struct AddrSpace *cown;     // the child's own space, parked while it runs the clone
+    struct AddrSpace *clone;
+    u64               va;
+    bool              linked;
+};
+
+static u32 sj_me(void) {
+    struct Thread *th = current_thread();
+    return th && th->proc ? th->proc->principal_id : 0xA11CEu;
+}
+
+static void sj_fork_len(struct sj_pair *s, bool shared, caps_t pcaps, u32 pseal, u64 len) {
+    s->p = proc_alloc();
+    s->c = proc_alloc();
+    if (!s->p || !s->c) return;
+    const u32 me = sj_me();
+    s->p->principal_id = s->c->principal_id = me;
+    s->p->state = s->c->state = PROC_STATE_ALIVE;
+    s->p->caps = pcaps;
+    s->c->caps = 0;                                   // the carve stripped the child
+    s64 va = sys_mmap_anon_core(s->p, len, VMA_PROT_RW, VMA_PROT_RW, shared);
+    if (va <= 0) return;
+    s->va = (u64)va;
+    if (pseal) proc_seal(s->p, pseal);                // sealed BEFORE the fork
+    s->clone = addrspace_clone(s->p->as, false);
+    if (!s->clone) return;
+    s->cown  = s->c->as;
+    s->c->as = s->clone;
+    proc_test_link(s->p);
+    proc_test_link(s->c);
+    s->linked = true;
+    irq_state_t st = proc_table_lock_acquire();
+    struct ShareFamily *spare = proc_image_share_fork_locked(s->p, s->c);
+    proc_table_lock_release(st);
+    share_family_put(spare);
+}
+
+static void sj_fork(struct sj_pair *s, bool shared, caps_t pcaps, u32 pseal) {
+    sj_fork_len(s, shared, pcaps, pseal, PAGE_SIZE);
+}
+
+static void sj_undo(struct sj_pair *s) {
+    if (s->linked) { proc_test_unlink(s->c); proc_test_unlink(s->p); }
+    if (s->c) {
+        if (s->clone) { s->c->as = s->cown; addrspace_unref(s->clone); }
+        s->c->state = PROC_STATE_ZOMBIE;
+        proc_free(s->c);
+    }
+    if (s->p) { s->p->state = PROC_STATE_ZOMBIE; proc_free(s->p); }
+}
+
+// Two spaces, one owner each, and the page shared (one Burrow behind both) or
+// private (the COW clone), as the fixture says.
+static bool sj_premise(const struct sj_pair *s, bool shared) {
+    if (!s->linked || s->p->as == s->c->as) return false;
+    if (addrspace_owner_count(s->p->as) > 1 || addrspace_owner_count(s->c->as) > 1) return false;
+    struct Vma *pv = vma_lookup(s->p, s->va), *cv = vma_lookup(s->c, s->va);
+    if (!pv || !cv || !pv->burrow || !cv->burrow) return false;
+    return shared ? (pv->burrow == cv->burrow &&
+                     pv->burrow->type == BURROW_TYPE_ANON_SHARED)
+                  : (pv->burrow != cv->burrow);
+}
+
+static long sj_read_maps(int pid) {
+    char buf[512];
+    struct Spoor *m = open_pidfile_for(pid, "maps", 0);
+    long r = m ? devproc.read(m, buf, (long)sizeof(buf), 0) : -2;
+    if (m) spoor_clunk(m);
+    return r;
+}
+
+// Chain A: the parent holds a cap the child's carve stripped; a same-owner peer
+// that covers only the child must not drive the memory the two share.
+void test_devproc_share_join_cover(void) {
+    struct sj_pair sh = { 0 }, pv = { 0 };
+    sj_fork(&sh, true, CAP_KILL, 0);
+    sj_fork(&pv, false, CAP_KILL, 0);
+    struct Proc *b = proc_alloc();
+    bool premise = false, into_shared = true, into_private = false, covering = false;
+    if (sh.linked && pv.linked && b) {
+        b->principal_id = sj_me();
+        b->state = PROC_STATE_ALIVE;
+        b->caps = 0;
+        premise = sj_premise(&sh, true) && sj_premise(&pv, false);
+        into_shared  = devproc_debug_authorized(b, sh.c);   // THE REGRESSION
+        into_private = devproc_debug_authorized(b, pv.c);
+        b->caps = CAP_KILL;
+        covering     = devproc_debug_authorized(b, sh.c);
+    }
+    if (b) { b->state = PROC_STATE_ZOMBIE; proc_free(b); }
+    sj_undo(&pv);
+    sj_undo(&sh);
+
+    TEST_ASSERT(premise, "premise: two spaces, one owner each, the page shared (or private)");
+    TEST_ASSERT(!into_shared,
+                "the join across spaces: a peer not covering the parent is refused the child sharing its memory");
+    TEST_ASSERT(into_private, "control: the same fork over a private map leaves the child debuggable");
+    TEST_ASSERT(covering, "control: a peer covering the parent too is admitted");
+}
+
+// Chain B: no sharer elevates while it maps the shared Burrow; unmapping it
+// lifts the refusal (the record says ever-shared, the walk says while-mapped).
+void test_devproc_share_join_elevation(void) {
+    struct sj_pair sh = { 0 }, pv = { 0 };
+    sj_fork(&sh, true, 0, 0);
+    sj_fork(&pv, false, 0, 0);
+    bool premise = false;
+    int child_rc = 0, parent_rc = 0, private_rc = 1, after_rc = 1;
+    caps_t refused_caps = CAP_ALL;
+    s64 um = -1;
+    if (sh.linked && pv.linked) {
+        premise    = sj_premise(&sh, true) && sj_premise(&pv, false);
+        private_rc = proc_become_legate(pv.p, CAP_KILL, 1u, 0u, 0u);   // control first
+        child_rc   = proc_become_legate(sh.c, CAP_KILL, 1u, 0u, 0u);
+        parent_rc  = proc_become_legate(sh.p, CAP_KILL, 1u, 0u, 0u);
+        refused_caps = __atomic_load_n(&sh.p->caps, __ATOMIC_ACQUIRE);
+        um       = sys_munmap_range_for_proc(sh.p, sh.va, PAGE_SIZE);
+        after_rc = proc_become_legate(sh.p, CAP_KILL, 1u, 0u, 0u);
+    }
+    sj_undo(&pv);
+    sj_undo(&sh);
+
+    TEST_ASSERT(premise, "premise: two spaces, one owner each, the page shared (or private)");
+    TEST_EXPECT_EQ(private_rc, 0, "control: a parent whose fork shares nothing becomes a legate");
+    TEST_ASSERT(child_rc != 0, "the child mapping the shared Burrow does not elevate");
+    TEST_ASSERT(parent_rc != 0, "the parent mapping it does not elevate either");
+    TEST_EXPECT_EQ((long)refused_caps, (long)0, "the refused redeem conferred nothing");
+    TEST_EXPECT_EQ(um, (s64)0, "the parent unmaps the shared page");
+    TEST_EXPECT_EQ(after_rc, 0, "unmapped, an untainted parent elevates again");
+}
+
+// The seals reach across: NODUMP taken by the parent after the fork (the
+// stamp) or before it (the publication's record) seals the child's maps, and
+// NOTRACE after the fork refuses control of the child.
+void test_devproc_share_join_seals(void) {
+    struct sj_pair sh = { 0 }, pv = { 0 }, sb = { 0 }, pb = { 0 };
+    sj_fork(&sh, true, 0, 0);
+    sj_fork(&pv, false, 0, 0);
+    sj_fork(&sb, true, 0, PROC_FLAG_NODUMP);
+    sj_fork(&pb, false, 0, PROC_FLAG_NODUMP);
+    struct Proc *b = proc_alloc();
+    bool premise = false, ctl_before = false, ctl_after = true, ctl_private = false;
+    long before = -2, after = 0, private_after = -2, pre_shared = 0, pre_private = -2;
+    if (sh.linked && pv.linked && sb.linked && pb.linked && b) {
+        b->principal_id = sj_me();
+        b->state = PROC_STATE_ALIVE;
+        b->caps = 0;
+        premise = sj_premise(&sh, true) && sj_premise(&pv, false) &&
+                  sj_premise(&sb, true) && sj_premise(&pb, false) &&
+                  (sh.c->proc_flags & (PROC_FLAG_NODUMP | PROC_FLAG_NOTRACE)) == 0 &&
+                  (sb.c->proc_flags & (PROC_FLAG_NODUMP | PROC_FLAG_NOTRACE)) == 0;
+        before = sj_read_maps(sh.c->pid);
+        proc_seal(sh.p, PROC_FLAG_NODUMP);
+        proc_seal(pv.p, PROC_FLAG_NODUMP);
+        after         = sj_read_maps(sh.c->pid);
+        private_after = sj_read_maps(pv.c->pid);
+        ctl_before  = devproc_debug_authorized(b, sh.c);
+        proc_seal(sh.p, PROC_FLAG_NOTRACE);
+        proc_seal(pv.p, PROC_FLAG_NOTRACE);
+        ctl_after   = devproc_debug_authorized(b, sh.c);
+        ctl_private = devproc_debug_authorized(b, pv.c);
+        pre_shared  = sj_read_maps(sb.c->pid);
+        pre_private = sj_read_maps(pb.c->pid);
+    }
+    if (b) { b->state = PROC_STATE_ZOMBIE; proc_free(b); }
+    sj_undo(&pb);
+    sj_undo(&sb);
+    sj_undo(&pv);
+    sj_undo(&sh);
+
+    TEST_ASSERT(premise, "premise: four forks, separate spaces, no child carrying a seal of its own");
+    TEST_ASSERT(before >= 0, "control: the child's maps reads before any seal");
+    TEST_EXPECT_EQ(after, (long)-T_E_ACCES,
+                   "the stamp: the parent's NODUMP after the fork seals the sharing child's maps");
+    TEST_ASSERT(private_after >= 0, "control: a private fork's child is not sealed by its parent");
+    TEST_ASSERT(ctl_before, "control: unsealed, the peer may control the child");
+    TEST_ASSERT(!ctl_after, "the stamp: the parent's NOTRACE refuses control of the sharing child");
+    TEST_ASSERT(ctl_private, "control: a private fork's child stays controllable");
+    TEST_EXPECT_EQ(pre_shared, (long)-T_E_ACCES,
+                   "the publication: NODUMP taken before the fork seals the sharing child's maps");
+    TEST_ASSERT(pre_private >= 0, "control: the same, over a private fork, does not");
+}
+
+// The taint reaches across and outlives the mapping: a debug stamp through the
+// child taints the parent's IMAGE (the record, not the parent's word), the
+// parent stays tainted after it unmaps the shared page (folded into its space's
+// record), and so it still does not elevate.
+void test_devproc_share_join_taint(void) {
+    struct sj_pair sh = { 0 }, pv = { 0 };
+    sj_fork(&sh, true, 0, 0);
+    sj_fork(&pv, false, 0, 0);
+    bool premise = false, p_tainted = false, pv_tainted = true, still = false;
+    u32 word = PROC_FLAG_DEBUG_TAINTED;
+    s64 um = -1;
+    int rc = 0;
+    if (sh.linked && pv.linked) {
+        premise = sj_premise(&sh, true) && sj_premise(&pv, false) &&
+                  ((sh.p->proc_flags | sh.c->proc_flags |
+                    pv.p->proc_flags | pv.c->proc_flags) & PROC_FLAG_DEBUG_TAINTED) == 0;
+        irq_state_t st = proc_table_lock_acquire();
+        proc_mark_debug_tainted_locked(sh.c);
+        proc_mark_debug_tainted_locked(pv.c);
+        p_tainted  = proc_image_tainted_locked(sh.p);
+        pv_tainted = proc_image_tainted_locked(pv.p);
+        word = __atomic_load_n(&sh.p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED;
+        proc_table_lock_release(st);
+        um = sys_munmap_range_for_proc(sh.p, sh.va, PAGE_SIZE);
+        st = proc_table_lock_acquire();
+        still = proc_image_tainted_locked(sh.p);
+        proc_table_lock_release(st);
+        rc = proc_become_legate(sh.p, CAP_KILL, 1u, 0u, 0u);
+    }
+    sj_undo(&pv);
+    sj_undo(&sh);
+
+    TEST_ASSERT(premise, "premise: two forks, separate spaces, nobody tainted yet");
+    TEST_ASSERT(p_tainted, "the taint through the child reaches the sharing parent's image");
+    TEST_EXPECT_EQ(word, 0u, "carried by the record, not stamped on the parent's word");
+    TEST_ASSERT(!pv_tainted, "control: a private fork's parent is not tainted by its child");
+    TEST_EXPECT_EQ(um, (s64)0, "the parent unmaps the shared page");
+    TEST_ASSERT(still, "the taint outlives the mapping (folded into the space's record)");
+    TEST_ASSERT(rc != 0, "so the parent still does not elevate");
+}
+
+// The two taint carriers that run on a Proc's own thread: the fork's
+// inheritance (a child of a tainted IMAGE is born tainted) and the exec swap's
+// (the image's taint goes on the word before the image goes). A thunk child --
+// a real Proc on its own thread, fresh space -- maps one page, has a second
+// space cloned from it with the publication's record written (the sj_fork
+// shape: rfork_internal's own clone needs an EL0 fork context), the far side
+// debugged, then forks a grandchild and execs itself. Over a private map the
+// same steps taint neither.
+static struct {
+    bool premise;
+    u32  grandchild_word;   // the grandchild's own taint bit, read on its thread
+    u32  exec_word;         // the thunk's taint bit after its exec
+    int  done;
+} g_sjr;
+
+static void sjr_grandchild_thunk(void *arg) {
+    (void)arg;
+    g_sjr.grandchild_word = __atomic_load_n(&current_thread()->proc->proc_flags, __ATOMIC_ACQUIRE)
+                          & PROC_FLAG_DEBUG_TAINTED;
+    exits("ok");
+}
+
+static void sjr_thunk(void *arg) {
+    const bool shared = arg != NULL;
+    struct Proc *me = current_thread()->proc;
+    s64 va = sys_mmap_anon_core(me, PAGE_SIZE, VMA_PROT_RW, VMA_PROT_RW, shared);
+    struct AddrSpace *clone = va > 0 ? addrspace_clone(me->as, false) : NULL;
+    struct Proc *far = clone ? proc_alloc() : NULL;
+    struct AddrSpace *fown = NULL;
+    if (far) {
+        fown = far->as;
+        far->as = clone;
+        far->principal_id = me->principal_id;
+        far->state = PROC_STATE_ALIVE;
+        irq_state_t st = proc_table_lock_acquire();
+        struct ShareFamily *spare = proc_image_share_fork_locked(me, far);
+        proc_mark_debug_tainted_locked(far);
+        g_sjr.premise = (__atomic_load_n(&me->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) == 0 &&
+                        (__atomic_load_n(&far->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) != 0;
+        proc_table_lock_release(st);
+        share_family_put(spare);
+        int gpid = rfork_with_caps(RFPROC, sjr_grandchild_thunk, NULL, CAP_NONE);
+        int gst = -1;
+        if (gpid <= 0 || wait_pid_for(gpid, 0, &gst) != gpid) g_sjr.premise = false;
+        struct AddrSpace *nas = addrspace_alloc(me->page_budget);
+        if (nas) {
+            proc_exec_replace(me, nas, me->phenotype);
+            g_sjr.exec_word = __atomic_load_n(&me->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED;
+            g_sjr.done = 1;
+        }
+        far->as = fown;
+        far->state = PROC_STATE_ZOMBIE;
+        proc_free(far);
+    }
+    if (clone) addrspace_unref(clone);
+    exits("ok");
+}
+
+static void sjr_run(bool shared, bool *premise, u32 *gword, u32 *eword) {
+    g_sjr.premise = false;
+    g_sjr.grandchild_word = shared ? 0u : PROC_FLAG_DEBUG_TAINTED;   // the losing value
+    g_sjr.exec_word       = shared ? 0u : PROC_FLAG_DEBUG_TAINTED;
+    g_sjr.done = 0;
+    int pid = rfork_with_caps(RFPROC, sjr_thunk, shared ? (void *)1 : NULL, CAP_NONE);
+    int st = -1;
+    int reaped = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    *premise = pid > 0 && reaped == pid && g_sjr.premise && g_sjr.done == 1;
+    *gword = g_sjr.grandchild_word;
+    *eword = g_sjr.exec_word;
+}
+
+void test_devproc_share_join_fork_and_exec(void) {
+    bool sp = false, pp = false;
+    u32 sg = 0, se = 0, pg = PROC_FLAG_DEBUG_TAINTED, pe = PROC_FLAG_DEBUG_TAINTED;
+    sjr_run(true, &sp, &sg, &se);
+    sjr_run(false, &pp, &pg, &pe);
+    TEST_ASSERT(sp && pp, "premise: each thunk shared (or not) its page, the far side debugged, forked and exec'd");
+    TEST_ASSERT(sg != 0, "a child forked from a shared image debugged elsewhere is born tainted");
+    TEST_ASSERT(se != 0, "and the image's taint goes on the word at exec");
+    TEST_EXPECT_EQ(pg, 0u, "control: a private fork's child is born clean");
+    TEST_EXPECT_EQ(pe, 0u, "control: and its exec leaves the word clean");
+}
+
+// Vote 122 (DEBUG-FS-DESIGN 3.4): a rival fork. Two forks of one parent each
+// clone before either publishes, so each clone gives its child a NEW family
+// (the parent has none yet). The first publication links the parent to its
+// child's family; the second finds the parent in another one and must move its
+// child onto it and hand the spare back -- or a debug stamp through that child
+// would land in a family no other space reads. The first child, which needed
+// no move, is the control, and the live-record count is a second axis: one
+// family for three spaces, the spare freed.
+void test_devproc_share_family_rival_fork(void) {
+    const u64 base = share_family_live_for_test();
+    struct Proc *p = proc_alloc(), *ca = proc_alloc(), *cb = proc_alloc();
+    struct AddrSpace *aown = NULL, *bown = NULL, *aclone = NULL, *bclone = NULL;
+    struct ShareFamily *fa = NULL, *fb = NULL, *spare_a = NULL, *spare_b = NULL;
+    bool premise = false, linked = false, a_kept = false, b_moved = false, b_recorded = false;
+    bool p_clean = false, p_tainted = false, a_tainted = false;
+    u64 live_two = 0, live_one = 0;
+    if (p && ca && cb) {
+        const u32 me = sj_me();
+        p->principal_id = ca->principal_id = cb->principal_id = me;
+        p->state = ca->state = cb->state = PROC_STATE_ALIVE;
+        // Only the rival child holds CAP_KILL, so only its publication can put
+        // it in a family: it must land in the one the parent reads.
+        p->caps = ca->caps = 0;
+        cb->caps = CAP_KILL;
+        s64 va = sys_mmap_anon_core(p, PAGE_SIZE, VMA_PROT_RW, VMA_PROT_RW, true);
+        aclone = va > 0 ? addrspace_clone(p->as, false) : NULL;
+        bclone = aclone ? addrspace_clone(p->as, false) : NULL;
+        if (bclone) {
+            aown = ca->as; ca->as = aclone;
+            bown = cb->as; cb->as = bclone;
+            fa = aclone->family;
+            fb = bclone->family;
+            live_two = share_family_live_for_test();
+            proc_test_link(p); proc_test_link(ca); proc_test_link(cb);
+            linked = true;
+            premise = fa && fb && fa != fb && !p->as->family && live_two == base + 2u;
+        }
+        // Without the two families the reads below have nothing to read: the
+        // test fails at its premise instead of dereferencing a missing one.
+        if (premise) {
+            irq_state_t st = proc_table_lock_acquire();
+            spare_a = proc_image_share_fork_locked(p, ca);
+            // Read before the rival runs: nobody yet has given the family
+            // CAP_KILL, so b_recorded below can come only from the rival.
+            const bool a_no_kill = (__atomic_load_n(&fa->caps, __ATOMIC_ACQUIRE) & CAP_KILL) == 0;
+            spare_b = proc_image_share_fork_locked(p, cb);      // THE RIVAL
+            a_kept  = spare_a == NULL && ca->as->family == fa && p->as->family == fa && a_no_kill;
+            b_moved = spare_b == fb && cb->as->family == fa;
+            b_recorded = (__atomic_load_n(&fa->caps, __ATOMIC_ACQUIRE) & CAP_KILL) != 0;
+            p_clean = !proc_image_tainted_locked(p);
+            proc_mark_debug_tainted_locked(cb);
+            p_tainted = proc_image_tainted_locked(p);
+            a_tainted = proc_image_tainted_locked(ca);
+            proc_table_lock_release(st);
+            share_family_put(spare_a);
+            share_family_put(spare_b);
+            live_one = share_family_live_for_test();
+        }
+    }
+    if (linked) { proc_test_unlink(cb); proc_test_unlink(ca); proc_test_unlink(p); }
+    if (cb) {
+        if (bclone) { cb->as = bown; addrspace_unref(bclone); }
+        cb->state = PROC_STATE_ZOMBIE; proc_free(cb);
+    }
+    if (ca) {
+        if (aclone) { ca->as = aown; addrspace_unref(aclone); }
+        ca->state = PROC_STATE_ZOMBIE; proc_free(ca);
+    }
+    if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+    const u64 live_end = share_family_live_for_test();
+
+    TEST_ASSERT(premise, "premise: two clones before either publication, each in a new family, the parent in none");
+    TEST_ASSERT(a_kept, "control: the first publication links the parent to its child's family and hands nothing back");
+    TEST_ASSERT(b_moved, "the rival publication moves its child onto the parent's family and hands its own back");
+    TEST_ASSERT(b_recorded, "and records its child's caps in that family, not the one it handed back");
+    TEST_ASSERT(p_clean, "premise: nobody tainted before the stamp");
+    TEST_ASSERT(p_tainted, "a debug stamp through the moved child reaches the parent's image");
+    TEST_ASSERT(a_tainted, "and the other child's: one family for the three spaces");
+    TEST_EXPECT_EQ(live_one, base + 1u, "the spare is freed: one live family record");
+    TEST_EXPECT_EQ(live_end, base, "and none once every member space is gone");
+}
+
+// Vote 122: the count the family's join reads follows every piece of a split
+// shared mapping. The parent maps three shared pages and forks; protecting the
+// middle page splits the mapping into three; unmapping the first piece leaves
+// two, so the parent still does not elevate. Unmapping the rest lets it: the
+// control is the same Proc with nothing shared left.
+void test_devproc_share_family_counts_every_piece(void) {
+    struct sj_pair sh = { 0 };
+    sj_fork_len(&sh, true, 0, 0, 3u * PAGE_SIZE);
+    bool premise = false;
+    u32 whole = 0, split = 0, two = 9, none = 9;
+    s64 pr = -1, um1 = -1, um2 = -1;
+    int refused = 0, admitted = 1;
+    if (sh.linked) {
+        premise = sj_premise(&sh, true) && sh.p->as->family != NULL &&
+                  sh.p->as->family == sh.c->as->family;
+        whole = sh.p->as->shared_maps;
+        pr    = sys_burrow_protect_for_proc(sh.p, sh.va + PAGE_SIZE, PAGE_SIZE,
+                                            (u64)BURROW_PROT_READ, 0);
+        split = sh.p->as->shared_maps;
+        um1   = sys_munmap_range_for_proc(sh.p, sh.va, PAGE_SIZE);
+        two   = sh.p->as->shared_maps;
+        refused = proc_become_legate(sh.p, CAP_KILL, 1u, 0u, 0u);   // THE REGRESSION
+        um2   = sys_munmap_range_for_proc(sh.p, sh.va + PAGE_SIZE, 2u * PAGE_SIZE);
+        none  = sh.p->as->shared_maps;
+        admitted = proc_become_legate(sh.p, CAP_KILL, 1u, 0u, 0u);
+    }
+    sj_undo(&sh);
+
+    TEST_ASSERT(premise, "premise: two spaces in one family over three shared pages");
+    TEST_EXPECT_EQ(whole, 1u, "one shared mapping before the split");
+    TEST_EXPECT_EQ(pr, (s64)0, "the middle page is protected read-only");
+    TEST_EXPECT_EQ(split, 3u, "the split counts every piece");
+    TEST_EXPECT_EQ(um1, (s64)0, "the first piece is unmapped");
+    TEST_EXPECT_EQ(two, 2u, "two pieces still counted");
+    TEST_ASSERT(refused != 0, "still mapping shared memory, the parent does not elevate");
+    TEST_EXPECT_EQ(um2, (s64)0, "the rest is unmapped");
+    TEST_EXPECT_EQ(none, 0u, "nothing shared left");
+    TEST_EXPECT_EQ(admitted, 0, "control: with nothing shared left, the untainted parent elevates");
+}
+
+// Vote 122: the family record's references, one per member space. A sharing
+// fork makes one record for two spaces; the child's space leaving drops one
+// and the record stays for the parent; the parent's leaving frees it. A fork
+// over a private map makes none (the control).
+void test_devproc_share_family_lifetime(void) {
+    const u64 base = share_family_live_for_test();
+    struct sj_pair sh = { 0 }, pv = { 0 };
+    sj_fork(&sh, true, 0, 0);
+    const u64 after_shared = share_family_live_for_test();
+    sj_fork(&pv, false, 0, 0);
+    const u64 after_private = share_family_live_for_test();
+    bool premise = false, one_record = false, private_none = false;
+    u64 child_gone = 0;
+    if (sh.linked && pv.linked) {
+        premise = sj_premise(&sh, true) && sj_premise(&pv, false);
+        one_record = sh.p->as->family != NULL && sh.p->as->family == sh.c->as->family &&
+                     __atomic_load_n(&sh.p->as->family->refs, __ATOMIC_ACQUIRE) == 2u;
+        private_none = pv.p->as->family == NULL && pv.c->as->family == NULL;
+        // Off the table while its space is swapped, so no walker meets the
+        // clone being freed; back on it with its own, as sj_undo expects.
+        proc_test_unlink(sh.c);
+        sh.c->as = sh.cown;
+        addrspace_unref(sh.clone);
+        sh.clone = NULL;
+        proc_test_link(sh.c);
+        child_gone = share_family_live_for_test();
+    }
+    sj_undo(&pv);
+    sj_undo(&sh);
+    const u64 end = share_family_live_for_test();
+
+    TEST_ASSERT(premise, "premise: two forks, separate spaces, one shared and one private");
+    TEST_EXPECT_EQ(after_shared, base + 1u, "a sharing fork makes one family record");
+    TEST_ASSERT(one_record, "both spaces point at it, one reference each");
+    TEST_EXPECT_EQ(after_private, base + 1u, "control: a private fork makes none");
+    TEST_ASSERT(private_none, "control: and neither of its spaces is in a family");
+    TEST_EXPECT_EQ(child_gone, base + 1u, "the child's space leaving keeps the record for the parent");
+    TEST_EXPECT_EQ(end, base, "the parent's leaving frees it");
+}
+
+// The second fork of a space already in a family (audit round 37 P3-1): the
+// clone gives the child the parent's family and takes its reference, so the
+// publication has nothing to move or hand back. A missing reference would
+// free the record under its members at their puts; a broken count therefore
+// keeps an extra reference here, so it fails this test rather than the boot.
+void test_devproc_share_family_second_fork_adopts(void) {
+    const u64 base = share_family_live_for_test();
+    struct sj_pair sh = { 0 };
+    sj_fork(&sh, true, 0, 0);
+    struct Proc *c2 = proc_alloc();
+    struct AddrSpace *c2own = NULL, *clone2 = NULL;
+    struct ShareFamily *f = NULL, *spare = NULL;
+    bool premise = false, adopted = false, linked2 = false;
+    u32 refs_clone = 0, refs_pub = 0;
+    u64 live = 0;
+    if (sh.linked && c2) {
+        f = sh.p->as->family;
+        premise = f != NULL && f == sh.c->as->family &&
+                  __atomic_load_n(&f->refs, __ATOMIC_ACQUIRE) == 2u;
+        clone2 = premise ? addrspace_clone(sh.p->as, false) : NULL;
+        if (clone2) {
+            adopted    = clone2->family == f;
+            refs_clone = __atomic_load_n(&f->refs, __ATOMIC_ACQUIRE);
+            if (refs_clone != 3u) share_family_get(f);
+            c2own = c2->as;
+            c2->as = clone2;
+            c2->principal_id = sj_me();
+            c2->state = PROC_STATE_ALIVE;
+            proc_test_link(c2);
+            linked2 = true;
+            irq_state_t st = proc_table_lock_acquire();
+            spare = proc_image_share_fork_locked(sh.p, c2);
+            refs_pub = __atomic_load_n(&f->refs, __ATOMIC_ACQUIRE);
+            proc_table_lock_release(st);
+            share_family_put(spare);
+            live = share_family_live_for_test();
+        }
+    }
+    if (c2) {
+        if (linked2) proc_test_unlink(c2);
+        if (clone2) { c2->as = c2own; addrspace_unref(clone2); }
+        c2->state = PROC_STATE_ZOMBIE;
+        proc_free(c2);
+    }
+    sj_undo(&sh);
+    const u64 end = share_family_live_for_test();
+
+    TEST_ASSERT(premise, "premise: a parent and its child in one family, one reference each");
+    TEST_ASSERT(adopted, "the second clone gives its child the parent's family");
+    TEST_EXPECT_EQ(refs_clone, 3u, "and takes the family's reference for it");
+    TEST_ASSERT(spare == NULL, "the publication has nothing to hand back");
+    TEST_EXPECT_EQ(refs_pub, 3u, "nor to take: one reference per member space");
+    TEST_EXPECT_EQ(live, base + 1u, "one record for the three spaces");
+    TEST_EXPECT_EQ(end, base, "and none once every member space is gone");
+}
+
+// A fork in flight across "unmap, then elevate" (audit round 37 P1-1). The
+// clone copies the parent's image while it maps the shared page, so the
+// child would map it too; a peer thread then unmaps it, a debugger stamps the
+// family through the first child (it covered that family, which held nothing
+// elevated), and the parent redeems a propagating clearance -- admitted, its
+// image no longer reaching the family. The carve then runs with the caps the
+// parent held before its clone: the child carries none of what the parent
+// gained after the image was taken. The control is a fork begun after the
+// elevation, whose carve propagates it, so the refusal is the clone-time
+// bound's and not a scope that never propagates. The clone in rfork_internal
+// is EL0-only, so its read before the clone is review's; the carve is the
+// one it calls.
+void test_devproc_share_family_fork_in_flight(void) {
+    struct sj_pair sh = { 0 };
+    sj_fork(&sh, true, 0, 0);
+    struct AddrSpace *clone2 = NULL;
+    struct ShareFamily *f = NULL;
+    bool premise = false, adopted = false;
+    caps_t in_flight = CAP_KILL, after = 0, held = 0;
+    s64 um = -1;
+    int rc = -1;
+    u32 refs = 0;
+    if (sh.linked) {
+        f = sh.p->as->family;
+        const caps_t at_clone = __atomic_load_n(&sh.p->caps, __ATOMIC_ACQUIRE);
+        clone2 = f ? addrspace_clone(sh.p->as, false) : NULL;
+        if (clone2) {
+            adopted = clone2->family == f &&
+                      __atomic_load_n(&clone2->shared_maps, __ATOMIC_ACQUIRE) == 1u;
+            refs = __atomic_load_n(&f->refs, __ATOMIC_ACQUIRE);
+            if (refs != 3u) share_family_get(f);
+            um = sys_munmap_range_for_proc(sh.p, sh.va, PAGE_SIZE);
+            irq_state_t st = proc_table_lock_acquire();
+            proc_mark_debug_tainted_locked(sh.c);
+            proc_table_lock_release(st);
+            rc = proc_become_legate(sh.p, CAP_KILL, 1u, 0u, LEGATE_FLAG_PROPAGATING);
+            held = __atomic_load_n(&sh.p->caps, __ATOMIC_ACQUIRE);
+            const caps_t mask = CAP_ALL | CAP_ELEVATION_ONLY;
+            in_flight = proc_fork_carve(sh.p, at_clone, mask).caps;   // THE REGRESSION
+            after     = proc_fork_carve(sh.p, held, mask).caps;
+            premise = at_clone == 0 && (held & CAP_KILL) != 0;
+        }
+    }
+    if (clone2) addrspace_unref(clone2);
+    sj_undo(&sh);
+
+    TEST_ASSERT(f != NULL && adopted, "premise: the fork in flight maps the shared page, in the parent's family");
+    TEST_EXPECT_EQ(refs, 3u, "premise: its space holds a reference to the family");
+    TEST_EXPECT_EQ(um, (s64)0, "a peer thread unmaps the parent's shared page");
+    TEST_EXPECT_EQ(rc, 0, "unmapped and untainted, the parent elevates (vote 122)");
+    TEST_ASSERT(premise, "premise: the parent held nothing before the clone and CAP_KILL now");
+    TEST_EXPECT_EQ((long)(in_flight & CAP_KILL), 0L,
+                   "the fork in flight carries none of what the parent gained after its clone");
+    TEST_ASSERT((after & CAP_KILL) != 0,
+                "control: a fork begun after the elevation propagates it");
 }

@@ -58,8 +58,9 @@ Ctrl-C after unmounting its clients.
 Provision a token file separately and restrict its permissions with
 `chmod 600 /path/to/token`. For a mount in the current shell, enter
 `imperium post` and complete the physical SAK and trusted key prompt.
-The currently supported trusted path is serial; QEMU's serial monitor sends
-BREAK with Ctrl-A, then b. In the elevated shell:
+In Halcyon, press Ctrl+Alt+F10 to enter the trusted authorization dialog.
+Serial recovery, when explicitly enabled at boot, uses QEMU monitor BREAK
+(Ctrl-A, then b). In the elevated shell:
 
 ```sh
 mkdir -p /tmp/remote
@@ -73,6 +74,18 @@ abdicate
 
 Replace the example address, token path and filename with your server's values.
 `abdicate` ends the elevated scope and its background relays.
+
+The posted name belongs to this login session. Another login has its own
+`/srv`, even for the same username, so its services neither collide with nor
+become visible in yours. Resident names such as `corvus` and `net` are reserved
+and cannot be replaced by a Haul post. Log out to retire the session registry;
+trusted names are not recycled while that registry remains live.
+
+If a connection is refused for lack of space, close unused mounts or relays
+and retry. Each session permits 16 retained service connections, all sessions
+together 48, within the system-wide limit of 64. A closed connection still
+counts while another endpoint retains it; raising privileges does not bypass
+these bounds.
 
 ### Confirm that a directory is remote
 
@@ -284,9 +297,9 @@ never marked, because no program mounted it.
 copy of its shell's, and compares the absolute path of each entry it lists with
 the mount-point names in that list. The name of a mount point is recorded when
 the mount is made, so a mount point that is listed under a different name, for
-example through a bind, shows the realm the directory has without the mount. The
-list does not quote names, and a mount point whose name contains whitespace is
-not recognized reliably.
+example through a bind, shows the realm the directory has without the mount. A
+name holding a space, tab, newline or backslash is written in the list with an
+escape (`\040`, `\011`, `\012`, `\134`), and the tools read it back as the name.
 
 ### How links in a remote tree resolve
 

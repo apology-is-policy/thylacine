@@ -40,6 +40,12 @@
 #include <thylacine/errno.h>
 #include <thylacine/types.h>
 
+#ifdef KERNEL_TESTS
+#include <thylacine/caps.h>       // caps_t, in the tests' declarations below
+#include <thylacine/handle.h>     // hidx_t, likewise
+#include <thylacine/vivarium.h>   // enum viv_signote, struct viv_ksigaction, likewise
+#endif
+
 // Syscall numbers. v1.0 P3-Ec stable; new syscalls append.
 enum {
     SYS_EXITS       = 0,
@@ -450,7 +456,8 @@ enum {
     // P5-poll-a: SYS_POLL(fds_va, nfds, timeout_ms) → ready-fd count / -1
     //   x0 = fds_va        user-VA pointer to a `struct pollfd[nfds]` array
     //                      (8 B each; layout pinned by <thylacine/poll.h>)
-    //   x1 = nfds          1..PROC_HANDLE_MAX = 64
+    //   x1 = nfds          0..PROC_HANDLE_MAX = 64. 0 sleeps for the timeout, and
+    //                      x0 is not read: a caught note ends it with -T_E_INTR.
     //   x2 = timeout_ms    s32: <0 = block indefinitely, 0 = non-blocking,
     //                           >0 = block at most this many milliseconds
     // The multi-fd wait primitive (ARCH §23.3; specs/poll.tla). Parks the
@@ -460,7 +467,7 @@ enum {
     // per pollfd; a partial write fault scrubs already-written bytes.
     //
     // Returns -1 on:
-    //   - nfds == 0 or > PROC_HANDLE_MAX
+    //   - nfds > PROC_HANDLE_MAX
     //   - fds_va outside the user-VA bound (or fds_va == 0 with nfds > 0)
     //   - a partial-write fault on the revents writeback
     //
@@ -695,8 +702,8 @@ enum {
     //
     // SYS_TORPOR_WAIT(addr_va, expected, timeout_us) → 0 / -errno
     //   x0 = addr_va      user-VA pointer to a 4-byte aligned u32 word
-    //   x1 = expected     compare against *addr_va under the kernel
-    //                     `torpor_lock`; if they don't match, return 0
+    //   x1 = expected     compare against *addr_va under the kernel's
+    //                     bucket lock; if they don't match, return 0
     //                     immediately (fast path — userspace re-evaluates)
     //   x2 = timeout_us   s64 — < 0 = block indefinitely; >= 0 = block
     //                     at most this many microseconds (TORPOR_MAX_TIMEOUT_US
@@ -712,10 +719,9 @@ enum {
     //                     permission-denied at load
     //   -ETIMEDOUT (-110) timeout lapsed with no wake
     //
-    // No-lost-wakeup proof (CLAUDE.md "Spec-to-code suspended" —
-    // validated by reasoning, not specs/futex.tla): the consumer
-    // atomically (under torpor_lock) loads *addr_va and registers
-    // before sleeping; the producer's WAKE takes the same torpor_lock
+    // No-lost-wakeup proof (specs/torpor.tla): the consumer
+    // atomically (under its bucket's lock) loads *addr_va and registers
+    // before sleeping; the producer's WAKE takes the same lock
     // to walk. Lock-acquire/release pairing handles all interleavings —
     // either WAKE-unlock precedes WAIT-lock (consumer sees the
     // producer's store, returns 0 without sleep), or WAIT-lock precedes
@@ -767,46 +773,48 @@ enum {
     // Allocates a new Thread + 16 KiB kstack in the CALLING Proc (same
     // pgtable_root + ASID — the new thread shares the caller's address
     // space). The new Thread is registered on the run-tree as RUNNABLE;
-    // the first dispatch lands at thread_user_trampoline which erets to
-    // EL0 at entry_va running on sp_va with TPIDR_EL0 = tls_va + x0 = arg.
+    // the first dispatch lands at thread_user_trampoline, which takes the
+    // EL0-return tail over a frame entering EL0 at entry_va on sp_va with
+    // x0 = arg (TPIDR_EL0 = tls_va from ctx).
     //
     // Returns the new thread's tid (positive int) on success. Returns
     // negative -errno on failure (Linux/musl-numeric; pouch's
     // syscall_ret.c decodes [-4095, -2]):
     //   -EINVAL  bad alignment / out-of-bound entry_va / out-of-bound
     //            sp_va / out-of-bound tls_va / bad ptid_va / caller is kproc
-    //   -EAGAIN  per-Proc thread cap (PROC_THREAD_MAX) reached (#65, I-32)
-    //   -ENOMEM  kstack alloc fail / Thread cache alloc fail
+    //   -EAGAIN  the Proc's thread budget reached (#65, I-32; ARCH 7.3.5),
+    //            or the id space spent
+    //   -ENOMEM  the user pool refused the thread's charge, or the kstack /
+    //            Thread cache alloc failed
     // The ptid publish is best-effort: a fault writing *ptid_va (a buggy
     // caller; the address passed align+bound but is unmapped) is tolerated
     // -- the spawn still succeeds and the tid is returned in x0 -- mirroring
     // the exit-time clear_child_tid store's discipline.
     //
-    // The new Thread inherits no user state from the caller — the entry
-    // function is the responsible adult. fd inheritance is implicit
-    // (single handle table per Proc); register state is the four parked
-    // args + zeros.
+    // The new Thread inherits no user state from the caller but its note
+    // mask (POSIX pthread_create; ARCH 7.6.2) -- the entry function is the
+    // responsible adult. fd inheritance is implicit (single handle table per
+    // Proc); register state is the four parked args + zeros.
     SYS_THREAD_SPAWN = 41,   // arg: entry_va, sp_va, arg, tls_va, ptid_va
 
     // SYS_THREAD_EXIT — terminate the calling Thread. NEVER returns.
     //   (no args)
     //
-    // Atomically:
-    //   1. If clear_child_tid != 0 on this Thread (set via
+    // In order (thread_exit_self, proc.h):
+    //   1. Commit THREAD_EXITING under p->threads_lock; the LAST live
+    //      thread first closes the Proc's handles, then commits and
+    //      transitions the Proc to ZOMBIE (exit_status 0, or the group
+    //      claim's) + wakes the parent's child_waiters.
+    //   2. If clear_child_tid != 0 on this Thread (set via
     //      SYS_SET_TID_ADDRESS): uaccess_store_u32(0) at that user-VA +
-    //      torpor_wake(UINT32_MAX) on the same address. Best-effort —
-    //      a failed store (page unmapped) skips the wake but does not
-    //      extinct.
-    //   2. Mark self THREAD_EXITING under g_proc_table_lock.
-    //   3. If this is the LAST non-EXITING thread in the Proc, also
-    //      transition the Proc to ZOMBIE with exit_status = 0 + wake
-    //      parent's child_waiters (mirrors exits() with status 0).
-    //   4. yield via sched(); never returns.
+    //      torpor_wake(UINT32_MAX) on the same address. Best-effort --
+    //      a failed store skips the wake but does not extinct.
+    //   3. yield via sched(); never returns.
     //
-    // After-exit reaping: the Thread descriptor + kstack stay
-    // allocated, counted against PROC_THREAD_MAX, until the Proc's
-    // next thread create frees them (proc_reap_exited_threads) or,
-    // once the whole Proc is dead, wait_pid's reap does.
+    // After-exit reaping: the Thread descriptor + kstack are freed by
+    // the resume path of the thread's last switch-out (ARCH 7.3.2). It
+    // stops counting against the thread budget at step 1's commit, before
+    // step 2 wakes a joiner.
     //
     // Never returns to userspace — userspace must treat any return as
     // a kernel bug. The x0 the SVC dispatch writes on a fall-through
@@ -934,7 +942,9 @@ enum {
     //   x0 = new_mask         the new mask (bit set = defer that note)
     //   x1 = old_mask_out_va  user-VA pointer to a u64; the previous mask
     //                          is written there if old_mask_out_va != 0
-    // The mask is per-Thread (POSIX pthread_sigmask semantics).
+    // The mask is per-Thread (POSIX pthread_sigmask semantics). A new thread
+    // starts with its creator's mask (SYS_THREAD_SPAWN and the phenotype's
+    // clone); a native exec clears it.
     // Unsupported bits are tolerated (set but unused) so future supported-
     // note additions don't break old userspace that wrote a wider mask.
     //
@@ -975,7 +985,10 @@ enum {
     // (exec_build_init_stack lays out argc / argv[] / envp[] / auxv +
     // strings region; pouch's musl _start exposes argv to main).
     //
-    // Returns the child's pid on success (positive), -1 on any failure:
+    // Returns the child's pid on success (positive), a -T_E_* on failure, the walk's
+    // own reason, -T_E_NOEXEC for a file that is no image and -T_E_ACCES for one I-12 or
+    // the NX rule refuses among them. An interpreter is the child's to load, so one that
+    // is missing or no image reads a pid and a child that exits. The failures:
     //   - req_va outside the user-VA bound / unmapped at struct-copy time
     //   - any field outside its documented bounds (name_len, argv_data_len,
     //     argc, fd_count, perm_flags, cap_mask — same as the legacy
@@ -1522,12 +1535,13 @@ enum {
     //                  rights snapshotted (the I-30 submit-time-pin substrate).
     //                  LOOM_REGISTER_BUFFERS -> a struct loom_buf_reg[nargs].
     //   x3 = nargs   : 0..LOOM_MAX_REG_HANDLES (or LOOM_MAX_REG_BUFFERS).
-    // -EBADF: loom_fd or a listed fd is not open. -EFAULT: the array is
-    // unreadable. A dev9p Spoor's write-behind flush failing, or an error an
-    // earlier flush latched, returns that errno (-ENOSPC, the server's -EIO, a
-    // caught note's -EINTR; operator vote 2026-10-07). -EINVAL otherwise:
-    // loom_fd not a Loom, an unknown op, nargs out of range, a non-KOBJ_SPOOR
-    // fd, a buffer range that is not one writable anon VMA.
+    // -EBADF: loom_fd names no ring (closed, or not a Loom), or a listed fd is
+    // not open or not a Spoor. -EFAULT: the array is unreadable. A dev9p
+    // Spoor's write-behind flush failing, or an error an earlier flush latched,
+    // returns that errno (-ENOSPC, the server's -EIO, a caught note's -EINTR;
+    // operator vote 2026-10-07). -EINVAL otherwise: an unknown op, nargs out of
+    // range, a buffer range that is not one writable anon VMA. loom_fd, op and
+    // nargs are refused, never truncated, when they do not fit 32 bits.
     SYS_LOOM_REGISTER = 67,  // arg: loom_fd (x0), op (x1), arg_va (x2), nargs (x3)
 
     // SYS_LOOM_ENTER(loom_fd, to_submit, min_complete, flags) -> n / -1  (Loom-3)
@@ -1540,7 +1554,10 @@ enum {
     //                       by in-flight ops -- never blocks for completions that
     //                       cannot arrive). The wait is death-interruptible (#811).
     //   x3 = flags        : LOOM_ENTER_* (LOOM_ENTER_GETEVENTS / _NONBLOCK).
-    // Returns the number of SQEs consumed (>= 0), or -1 on bad args. Per-op
+    // Returns the number of SQEs consumed (>= 0), -T_E_BADF when loom_fd names
+    // no ring (a descriptor wider than an index names none), or -T_E_INVAL
+    // for an unknown flag; to_submit, min_complete and flags are refused
+    // (-T_E_INVAL), never truncated, when they do not fit 32 bits. Per-op
     // failures (bad opcode / handle / rights) surface as an error CQE (result <
     // 0), NOT a syscall error -- the SQE was still consumed. v1.0 dispatches the
     // no-payload opcodes (NOP / FSYNC); the payload opcodes (READ/WRITE/GETATTR/
@@ -1998,7 +2015,7 @@ enum {
     //   map would admit a state in which an RX alias exists with no writer (or
     //   a writer with no RX), and would put the rollback for a half-installed
     //   pair on the caller. Here the pair is installed under a single
-    //   vma_lock hold and either both aliases exist or neither does -- on a
+    //   as->lock hold and either both aliases exist or neither does -- on a
     //   W^X boundary that atomicity is worth more than the flexibility. It is
     //   also exactly the shape the scripture specifies for the userspace
     //   layer: "create -> (writer_ptr, exec_ptr)".
@@ -2131,21 +2148,15 @@ enum {
     // On FAILURE the caller's address space is COMPLETELY untouched and the
     // error is a real -errno:
     //   -T_E_NOENT / -T_E_ACCES / -T_E_NOTDIR ...  the path did not resolve
-    //   -T_E_NOEXEC   resolved, but not a loadable static ELF for this machine
+    //   -T_E_NOEXEC   resolved, but not a runnable image
+    //   -T_E_LIBBAD   a good program whose interpreter is not a runnable image
     //   -T_E_NOMEM    out of memory building the new image
     //   -T_E_FAULT    a user pointer was unreadable
     //   -T_E_INVAL    an argument was out of bounds
-    //   -T_E_AGAIN    the Proc has more than one live thread (see below)
     //
-    // v1.0 LIMIT -- multi-threaded callers are REFUSED with -T_E_AGAIN rather
-    // than half-served. POSIX says exec terminates every thread but the caller;
-    // doing that needs a "terminate THESE threads" primitive, and the only one
-    // the tree has (proc_group_terminate) is Proc-wide and set-once-never-cleared
-    // by design (I-24), so exempting the execer from it would permanently
-    // break a LATER kill of the same Proc. The real primitive is its own chunk
-    // on the death lineage (LINEAGE.md section 7, L-2b). Nothing in the arc is
-    // blocked by this: a vfork child, a fork child and a shell are all
-    // single-threaded when they exec.
+    // A thread that loses the claim to a peer's execve, or finds the Proc dying,
+    // does not come back: it dies with the others. The caller's peers die with
+    // the old image (ARCH 7.9.1), so no thread count refuses this call.
     SYS_EXECVE = 104,
 
     // SYS_RFORK(flags, child_sp, child_tls)
@@ -2545,7 +2556,8 @@ enum {
     // free index at or above it (dup, F_DUPFD). Validate Proc, flags and the
     // source's full-width bound (EBADF). Exact form: the target's bound
     // (EBADF), distinct indices (EINVAL), then under the table lock a
-    // non-live source (EBADF) and a forbidden alias kind (EACCES). Lowest
+    // non-live source (EBADF), a forbidden alias kind (EACCES) and a target
+    // that is another call's reserved number (EBUSY, as Linux's dup2). Lowest
     // form, all under the lock: a non-live source (EBADF, so a closed fd
     // outranks a bad floor), the floor's bound (EINVAL), a forbidden alias
     // kind (EACCES), no free index at or above the floor (EMFILE).
@@ -2572,9 +2584,11 @@ enum {
     // and a spawned child inherits it.
     SYS_UMASK = 133,
 
-    // 134 is corona's SYS_SRV_REGISTRY_NEW (operator vote 2026-10-19), unused
-    // on this branch until it lands.
-    //
+    // D7: a session's private /srv registry root (docs/SRV-SESSION-REGISTRY-
+    // DESIGN.md). Vote 13 (2026-10-19) fixed it at 134 so the branches could land
+    // in any order; vivarium.c argues Linux's rt_sigaction there.
+    SYS_SRV_REGISTRY_NEW = 134, // boot O_PATH fd, 40-byte routes, count, flags=0
+
     // The native symlink reads (operator vote 2026-10-20,
     // dec-2026-10-20-native-lstat-readlink): entries over the two cores the
     // phenotype's readlinkat and newfstatat already call. Both resolve `path`
@@ -2615,6 +2629,143 @@ enum {
     //   test of _UN is -T_E_INVAL. -T_E_NOLCK when the file's Dev serves no
     //   locks, the server refuses, or the Proc's owner table is full.
     SYS_FILE_LOCK = 137,
+
+    // SYS_POSTNOTE_TID(tid, name_va, name_len): post a note at ONE thread of the
+    // caller's own Proc (ARCH 7.6.4; operator vote 2026-11-02). It reaches no
+    // other Proc: SYS_POSTNOTE's parent gate is for Procs, and a thread is only
+    // ever named from inside its own.
+    //   x0 = tid        a thread of the caller's Proc, or 0 for the caller
+    //   x1 = name_va    as SYS_POSTNOTE
+    //   x2 = name_len   as SYS_POSTNOTE
+    //
+    // Only that thread takes the note, at its next EL0-return with the note's
+    // bit unmasked; a masked note stays pending on it, never on a peer. `kill`
+    // and a self-chosen snare death end the whole Proc, whichever thread is
+    // named. Pending notes of one family at one thread coalesce.
+    //
+    // Returns 0 on success, else a negative errno:
+    //   -T_E_INVAL  as SYS_POSTNOTE's name rules; a tid wider than an int
+    //   -T_E_FAULT  name_va outside the user-VA bound / unmapped
+    //   -T_E_SRCH   the caller's Proc holds no such thread
+    //   -T_E_AGAIN  a Proc reading its notes from an fd, with a full queue
+    // The name is judged before the tid, and the tid before any death.
+    //
+    // Linux's 138 is rt_sigqueueinfo, an ENOSYS row consumed before the native
+    // switch (vivarium.c).
+    SYS_POSTNOTE_TID = 138,
+
+    // SYS_NOTE_DISPOSE(name_va, name_len, disposition, flags): write this Proc's
+    // row for one note in its table (ARCH 8.8.3; operator vote 18, 2026-11-03).
+    //   x0 = name_va     as SYS_POSTNOTE
+    //   x1 = name_len    as SYS_POSTNOTE
+    //   x2 = disposition NOTE_DISP_DEFAULT, _IGNORE or _CAUGHT
+    //   x3 = flags       on a caught row, any of NOTE_DISP_RESTART, _RESETHAND,
+    //                    _NODEFER, and NOTE_DISP_MASK(m); otherwise 0
+    //
+    // From the first call until the next exec the table governs this Proc:
+    //   - a note whose row is default takes the kernel's default and never reaches
+    //     the handler;
+    //   - an ignored note is dropped at the post, and one already pending goes now;
+    //   - a caught note runs handler_va, and interrupts a wait on signal(7)'s list.
+    // Under NOTE_DISP_RESTART the kernel re-issues a restartable call the note
+    // interrupted. A Proc reading its notes from an fd writes a caught row to let
+    // the note interrupt a listed wait; the note stays queued for the fd, and the
+    // kernel never restarts for it. The write re-reads what is already pending, so
+    // a note stranded behind a wait is judged by the new row.
+    //
+    // A handler a row caught runs with the thread's mask, plus NOTE_DISP_MASK's notes,
+    // plus the note's own family unless NOTE_DISP_NODEFER; SYS_NOTED puts the mask back
+    // whatever the handler did to it. No note reaches a thread in a handler in any case,
+    // so this is the mask the handler reads and what a fork or thread it makes inherits.
+    // Under NOTE_DISP_RESETHAND the row goes back to the default as the handler is
+    // entered. The handler receives the row's flags in x2.
+    //
+    // Returns 0 on success, else a negative errno:
+    //   -T_E_INVAL  as SYS_POSTNOTE's name rules; a name with no row (`sak`, any
+    //               snare), and `kill`; a disposition or flag this does not name;
+    //               a mask bit no note has; any flag on a row that is not caught; a
+    //               caught row with no handler and no notes fd to take it
+    //   -T_E_FAULT  name_va outside the user-VA bound / unmapped
+    //   -T_E_NOMEM  no memory for the table
+    //
+    // Explicitly 139, the next free number. Linux's 139 is rt_sigreturn, which
+    // viv_linux_dispatch intercepts before the table (vivarium.c).
+    SYS_NOTE_DISPOSE = 139,
+
+    // SYS_ACCOUNT(handle, op, rec_va, rec_size), with thylacine/account.h's records
+    // (SHARED-MEMORY-ACCOUNTING.md sections 13 and 14, operator votes 47, 48 and 58).
+    // Serves ACCOUNT_QUERY, ACCOUNT_CHILD and ACCOUNT_SET_LIMITS, on a KOBJ_ACCOUNT handle
+    // or ACCOUNT_SELF, which must arrive sign-extended. Returns 0 or CHILD's new handle, or:
+    //   -T_E_INVAL      op names no operation; rec_size, version, size, flags or pad
+    //                   is wrong; incarnation is 0 on a handle (0 is ACCOUNT_SELF's)
+    //   -T_E_STALE      incarnation is another account's (operator vote 76)
+    //   -T_E_OPNOTSUPP  an operation with no code behind it yet
+    //   -T_E_BADF       a handle that is not a live KOBJ_ACCOUNT of the caller's
+    //   -T_E_ACCES      SET_LIMITS on ACCOUNT_SELF, or a limit above an ancestor's
+    //   -T_E_NOSPC      CHILD at the depth limit
+    //   -T_E_NOMEM      CHILD with no pool or memory
+    //   -T_E_MFILE      CHILD with no free handle slot
+    //   -T_E_FAULT      the record is not memory of the caller it may read, and write
+    //                   for QUERY and CHILD, in which case any part of it may have
+    //                   been written
+    //
+    // Linux's 140 is setpriority, which has no row, so a Linux Proc takes ENOSYS before
+    // the native switch (vivarium.c).
+    SYS_ACCOUNT = 140,
+
+    // SYS_NOTE_WAIT(how, set, rec_va, timeout_ns): wait for a note under a mask of the
+    // call's own, or take one with no handler (ARCH 8.8.3; operator vote 24,
+    // 2026-11-03). POSIX sigsuspend and sigtimedwait, with no window between the mask
+    // and the wait.
+    //
+    // NOTE_WAIT_SUSPEND: x1 = the mask for the wait, as SYS_NOTE_MASK; x2 = 0; x3 < 0.
+    //   Waits until a caught note's handler has run, under that mask plus the row's,
+    //   and answers -T_E_INTR, under NOTE_DISP_RESTART as well. The handler's return
+    //   puts the caller's mask back. A note no handler takes leaves the wait standing,
+    //   so a stop and a cont do not end it. In a handler no other handler can run: the
+    //   call waits until a note the mask admits is queued and answers -T_E_INTR, and
+    //   that note runs when the handler returns.
+    //
+    // NOTE_WAIT_TAKE: x1 = a take word; x2 = a struct note_record *, or 0; x3 = the
+    //   timeout in ns, < 0 for none, 0 to poll. Takes the note the word names, the
+    //   caller's thread-directed ones first and then the oldest queued, masked or not,
+    //   and runs no handler for it. POSIX has the caller block the set first: a note it
+    //   left unmasked may reach a handler or its default on another thread. Answers 0.
+    //
+    // NOTE_WAIT_POLL: x1 = the mask for the call, as SYS_NOTE_MASK; x2 = a struct pollfd *;
+    //   x3 = the timeout in ns, < 0 for none, 0 not to wait, rounded up to the poll's ms;
+    //   x4 = nfds, up to POLL_MAX_NFDS, 0 to sleep for the timeout. POSIX ppoll and
+    //   pselect, with no window between the mask and the wait. Answers the ready count,
+    //   0 at the deadline. With either answer the caller's mask is back before it returns
+    //   and no handler has run for a note only the call's mask let in. A caught note that
+    //   ends the wait runs its handler under the call's mask, and -T_E_INTR, with no
+    //   restart under NOTE_DISP_RESTART, as poll's. A fatal note the call's mask lets in
+    //   ends the Proc under that mask. In a handler no note can end the call, only a ready
+    //   fd or its deadline. A Proc no table governs gets the mask and the wait, and no note
+    //   ends it but a fatal one. A self-managing Proc's EINTR says a note is on its fd.
+    //   x4 is read by this form alone.
+    //
+    // NOTE_WAIT_PENDING: x1, x2 and x3 = 0. POSIX sigpending: answers a take word naming
+    //   what is queued for this thread and its mask holds. In a handler, every note is
+    //   held.
+    //
+    // A take word: 1 << NOTE_BIT_* names a family; NOTE_TAKE_TTY_* name one row of the
+    // tty family, whose rows share a mask bit, so that waiting for a winch does not eat
+    // a hangup. `kill` and the snare family cannot be named.
+    //
+    // Returns a negative errno otherwise:
+    //   -T_E_INTR   a caught note outside the wait's set ran its handler, or is about to
+    //   -T_E_AGAIN  the timeout passed (NOTE_WAIT_TAKE)
+    //   -T_E_INVAL  a form or word this does not name; rec_va or a timeout on a suspend;
+    //               NOTE_WAIT_SUSPEND in a Proc no table governs, where no note could
+    //               end the wait; nfds over the bound; an argument NOTE_WAIT_PENDING
+    //               does not take
+    //   -T_E_FAULT  rec_va outside the user-VA bound / unmapped; the note stays queued.
+    //               The pollfd array likewise
+    //
+    // Explicitly 141, the next free number after SYS_ACCOUNT. Linux's 141 is
+    // getpriority, which has no row (vivarium.c).
+    SYS_NOTE_WAIT = 141,
 
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
@@ -2770,6 +2921,67 @@ _Static_assert(__builtin_offsetof(struct t_jit_region, exec_va) == 8,   "t_jit_r
 #define PTY_REG_SLAVE  1u
 #define PTY_REG_FREE   2u
 
+// HI-1 terminal ownership ABI; kernel observation and admission operations.
+// SYS_PTY_REGISTER subops 16..21: docs/HALCYON-INTERACTION-PTY-ABI.md.
+// Existing server-only subops 0..2 keep their contract. Records are little-endian
+// on the native AArch64 ABI. No padding, pointer fields or userspace bearer grant.
+#define PTY_INTERACTION_BIND 16u
+#define PTY_INTERACTION_UNBIND 17u
+#define PTY_INTERACTION_WATCH 18u
+#define PTY_INTERACTION_STATE 19u
+#define PTY_INTERACTION_ACK 20u
+#define PTY_INTERACTION_CHECK 21u
+#define PTY_INTERACTION_VERSION 1u
+#define PTY_INTERACTION_STATE_BYTES 80u
+#define PTY_INTERACTION_CHECK_BYTES 24u
+#define PTY_INTERACTION_LIVE 1u
+#define PTY_INTERACTION_ACKNOWLEDGED 2u
+#define PTY_INTERACTION_ID_MAX 0x7fffffffffffffffULL
+
+struct t_pty_interaction_state {
+    u32 version;
+    u32 flags;
+    u64 binding_id;
+    u64 pts_id;
+    u64 foreground_epoch;
+    u64 acknowledged_epoch;
+    u64 revision;
+    u32 controlling_sid;
+    u32 foreground_pgid;
+    u64 subject_stripes;
+    u64 binder_stripes;
+    u32 binder_pid;
+    u32 reserved;
+};
+_Static_assert(sizeof(struct t_pty_interaction_state) == 80, "t_pty_interaction_state: size");
+_Static_assert(_Alignof(struct t_pty_interaction_state) == 8, "t_pty_interaction_state: alignment");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, version) == 0, "t_pty_interaction_state: version");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, flags) == 4, "t_pty_interaction_state: flags");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, binding_id) == 8, "t_pty_interaction_state: binding_id");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, pts_id) == 16, "t_pty_interaction_state: pts_id");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, foreground_epoch) == 24, "t_pty_interaction_state: foreground_epoch");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, acknowledged_epoch) == 32, "t_pty_interaction_state: acknowledged_epoch");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, revision) == 40, "t_pty_interaction_state: revision");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, controlling_sid) == 48, "t_pty_interaction_state: controlling_sid");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, foreground_pgid) == 52, "t_pty_interaction_state: foreground_pgid");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, subject_stripes) == 56, "t_pty_interaction_state: subject_stripes");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, binder_stripes) == 64, "t_pty_interaction_state: binder_stripes");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, binder_pid) == 72, "t_pty_interaction_state: binder_pid");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, reserved) == 76, "t_pty_interaction_state: reserved");
+
+struct t_pty_interaction_check {
+    u32 version;
+    u32 size;
+    u64 expected_epoch;
+    u64 subject_stripes;
+};
+_Static_assert(sizeof(struct t_pty_interaction_check) == 24, "t_pty_interaction_check: size");
+_Static_assert(_Alignof(struct t_pty_interaction_check) == 8, "t_pty_interaction_check: alignment");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_check, version) == 0, "t_pty_interaction_check: version");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_check, size) == 4, "t_pty_interaction_check: size");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_check, expected_epoch) == 8, "t_pty_interaction_check: expected_epoch");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_check, subject_stripes) == 16, "t_pty_interaction_check: subject_stripes");
+
 // SYS_TTY_SIGNAL classes. Values are ABI (append-only). The class carries
 // no payload; WINCH consumers re-read the winsize from the pts ctl (the
 // server-owned half of the seam).
@@ -2910,12 +3122,12 @@ _Static_assert(__builtin_offsetof(struct t_pci_info, shm)         == 208, "t_pci
 // the human hits Ctrl-C on /dev/cons. This is console-*owner* ("who receives
 // Ctrl-C"), strictly DISTINCT from console-*attach* (PROC_FLAG_CONSOLE_ATTACHED
 // / SPAWN_PERM_CONSOLE_TRUSTED, the SAK + hostowner-elevation gate, I-27): the
-// owner bit NEVER confers attach, so I-27 is untouched. Gated like
-// MAY_POST_SERVICE (a console-attached granter OR a Proc that already holds
-// MAY_POST_SERVICE), so trusted /sbin/login -- holding MAY_POST_SERVICE from
-// joey -- confers it on the session shell `ut`. NOT a cap (rfork does not
-// propagate it); the child becomes the owner but, lacking MAY_POST_SERVICE,
-// cannot itself re-designate the owner.
+// owner bit NEVER confers attach, so I-27 is untouched. Gated to a
+// console-attached granter OR the session factory (PROC_FLAG_SESSION_REGISTRY),
+// so trusted /sbin/login -- holding that role from joey -- confers it on the
+// session shell `ut`, and no other service poster can. NOT a cap (rfork does not
+// propagate it); the child becomes the owner but, lacking the role, cannot
+// itself re-designate the owner.
 #define SPAWN_PERM_CONSOLE_OWNER     (1u << 2)
 // SPAWN_PERM_CONSOLE_RENDERER (G-4; TAPESTRY.md section 18.12 R2-F6) records
 // the spawned child as the bound console RENDERER (g_console_renderer) -- the
@@ -3015,6 +3227,15 @@ _Static_assert(__builtin_offsetof(struct t_pci_info, shm)         == 208, "t_pci
 // acquires a gate, this bit needs the same one or it becomes a bypass. NOT a cap
 // (rfork does not propagate proc_flags).
 #define SPAWN_PERM_SEAL              (1u << 9)
+// SPAWN_PERM_MAY_RAISE_THREAD_BUDGET (thread-model C6, ARCH 7.3.5) stamps
+// PROC_FLAG_MAY_RAISE_THREAD_BUDGET on the child: the authority to spawn a
+// child whose thread budget (SPAWN_EXT_THREADS) exceeds the spawner's own. The
+// page-budget bit's rules exactly: gated one-hop (a console-attached granter
+// or a holder), a raise still bounded by proc_thread_budget_hard_max(),
+// lowering needs no authority, NOT a cap (rfork does not propagate it) though
+// the budget itself is inherited.
+#define SPAWN_PERM_MAY_RAISE_THREAD_BUDGET (1u << 10)
+#define SPAWN_PERM_SESSION_REGISTRY (1u << 11)
 #define SPAWN_PERM_ALL               (SPAWN_PERM_MAY_POST_SERVICE | \
                                       SPAWN_PERM_CONSOLE_TRUSTED | \
                                       SPAWN_PERM_CONSOLE_OWNER | \
@@ -3024,7 +3245,25 @@ _Static_assert(__builtin_offsetof(struct t_pci_info, shm)         == 208, "t_pci
                                       SPAWN_PERM_SEAT_MANAGER | \
                                       SPAWN_PERM_SEAT_SERVICE | \
                                       SPAWN_PERM_SEAT_CLIENT | \
-                                      SPAWN_PERM_SEAL)
+                                      SPAWN_PERM_SEAL | \
+                                      SPAWN_PERM_MAY_RAISE_THREAD_BUDGET | \
+                                      SPAWN_PERM_SESSION_REGISTRY)
+// Derived from the list, as PROC_FLAGS_ALL's check is: the bits are disjoint iff
+// the union's popcount is the sum of theirs, so two perms given one bit fail here.
+_Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
+    __builtin_popcount(SPAWN_PERM_MAY_POST_SERVICE) +
+    __builtin_popcount(SPAWN_PERM_CONSOLE_TRUSTED) +
+    __builtin_popcount(SPAWN_PERM_CONSOLE_OWNER) +
+    __builtin_popcount(SPAWN_PERM_CONSOLE_RENDERER) +
+    __builtin_popcount(SPAWN_PERM_MAY_RAISE_PAGE_BUDGET) +
+    __builtin_popcount(SPAWN_PERM_SESSION_HANGUP) +
+    __builtin_popcount(SPAWN_PERM_SEAT_MANAGER) +
+    __builtin_popcount(SPAWN_PERM_SEAT_SERVICE) +
+    __builtin_popcount(SPAWN_PERM_SEAT_CLIENT) +
+    __builtin_popcount(SPAWN_PERM_SEAL) +
+    __builtin_popcount(SPAWN_PERM_MAY_RAISE_THREAD_BUDGET) +
+    __builtin_popcount(SPAWN_PERM_SESSION_REGISTRY),
+    "two SPAWN_PERM_* bits alias");
 
 // A-1a (docs/IDENTITY-DESIGN.md §9.1): sys_spawn_args.identity_flags bits.
 // SPAWN_IDENTITY_SET requests that the child be born with the principal_id
@@ -3112,8 +3351,13 @@ _Static_assert(__builtin_offsetof(struct t_pci_info, shm)         == 208, "t_pci
 // cwd fails the spawn with chdir's errno and no child exists. Ungated: the cwd
 // is a name, re-resolved under the child's own identity at every use.
 #define SPAWN_EXT_CWD                (1u << 0)
-// Bit 1 is SPAWN_EXT_THREADS (the child's thread budget) on the trees that
-// carry the thread model; this tree has no such tail and refuses the bit (-1).
+// SPAWN_EXT_THREADS: a struct sys_spawn_ext_threads sets the child's thread
+// budget (ARCH 7.3.5), as page_budget sets its page budget, except that the
+// tail's presence is the request: a budget of 0 is EINVAL (clear the bit to
+// inherit). At or below the spawner's own needs no authority; above it needs
+// PROC_FLAG_MAY_RAISE_THREAD_BUDGET; over proc_thread_budget_hard_max() is
+// refused (-1), never clamped.
+#define SPAWN_EXT_THREADS            (1u << 1)
 // SPAWN_EXT_ENV: a struct sys_spawn_ext_env names the child's WHOLE environment
 // (ARCH 9.7; dec-2026-10-28-spawn-env): env_len bytes of NUL-terminated
 // "NAME=VALUE" records at env_va, the argv packing. The child's /env holds
@@ -3127,7 +3371,13 @@ _Static_assert(__builtin_offsetof(struct t_pci_info, shm)         == 208, "t_pci
 // Ungated: the spawner could write the same variables into its own /env before
 // spawning.
 #define SPAWN_EXT_ENV                (1u << 2)
-#define SPAWN_EXT_FLAGS_ALL          (SPAWN_EXT_CWD | SPAWN_EXT_ENV)
+// SPAWN_EXT_ACCOUNT: a struct sys_spawn_ext_account names the memory account the child
+// is born under, by a KOBJ_ACCOUNT handle of the spawner's own (not a live one of that
+// kind: -T_E_BADF) and that account's incarnation (0: -T_E_INVAL; another: -T_E_STALE). No gate: the handle is the authority, and it only ever names a
+// descendant of the spawner's account, so the child's budget can only be narrower.
+// docs/SHARED-MEMORY-ACCOUNTING.md section 13.
+#define SPAWN_EXT_ACCOUNT            (1u << 3)
+#define SPAWN_EXT_FLAGS_ALL          (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT)
 
 // SYS_SPAWN_FULL_ARGV hardware-allowance descriptor (Menagerie build-arc step
 // 5). The warden fills this in user memory and points sys_spawn_args.
@@ -3440,6 +3690,32 @@ _Static_assert(__builtin_offsetof(struct t_kernel_regs, tpidr_el0) == 104, "t_ke
 // P9_QTSYMLINK bit when the server's Tgetattr mode does not already carry it;
 // the value must stay POSIX S_IFLNK (0120000).
 #define T_S_IFLNK   0120000u
+// A socket's data or listen file, for a Dev that serves one (netd). Fstat's type
+// is how the kernel knows a read of it may wait for a peer (ARCH 8.8.3).
+#define T_S_IFSOCK  0140000u
+
+// SYS_NOTE_DISPOSE's dispositions and flags (ARCH 8.8.3). The row's mask rides in the
+// flags word, so no register is read that a caller with no mask left unset.
+#define NOTE_DISP_DEFAULT    0u
+#define NOTE_DISP_IGNORE     1u
+#define NOTE_DISP_CAUGHT     2u
+#define NOTE_DISP_RESTART    1u
+#define NOTE_DISP_RESETHAND  2u
+#define NOTE_DISP_NODEFER    4u
+#define NOTE_DISP_FLAGS      (NOTE_DISP_RESTART | NOTE_DISP_RESETHAND | NOTE_DISP_NODEFER)
+#define NOTE_DISP_MASK_SHIFT 16u
+#define NOTE_DISP_MASK(m)    ((u64)(m) << NOTE_DISP_MASK_SHIFT)
+
+// SYS_NOTE_WAIT's forms, and a take word's rows of the tty family.
+#define NOTE_WAIT_SUSPEND    0u
+#define NOTE_WAIT_TAKE       1u
+#define NOTE_WAIT_POLL       2u
+#define NOTE_WAIT_PENDING    3u
+#define NOTE_TAKE_TTY_WINCH  (1ull << 16)
+#define NOTE_TAKE_TTY_SUSP   (1ull << 17)
+#define NOTE_TAKE_TTY_CONT   (1ull << 18)
+#define NOTE_TAKE_TTY_QUIT   (1ull << 19)
+#define NOTE_TAKE_TTY_HUP    (1ull << 20)
 
 // SYS_WSTAT valid-mask bits (A-2a; IDENTITY-DESIGN.md §9.5). Which of the
 // (mode, uid, gid, size, times) arguments the kernel applies. Chosen to
@@ -3610,6 +3886,13 @@ _Static_assert(__builtin_offsetof(struct t_kernel_regs, tpidr_el0) == 104, "t_ke
 // O_PATH handle IS (and is a valid SYS_CHROOT target). When set, the
 // access bits are ignored (the handle carries no byte-I/O open).
 #define SYS_WALK_OPEN_OPATH        0x80u
+// ARCH 8.8.3 (operator vote 20, 2026-11-03): this open's wait for the peer is one a
+// caught note may interrupt, returning -T_E_INTR, and SA_RESTART may re-issue it.
+// Pouch sets it on the one open that waits for a peer (accept's listen, connect's
+// data). SYS_OPEN only, and only on a Proc whose table governs; stripped before
+// anything sees it. Outside SYS_WALK_OPEN_OMODE_VALID, so every other open refuses
+// it. A regular open stays uninterruptible.
+#define SYS_WALK_OPEN_OINTR        0x2000u
 // D-1 (DISTRO.md section 4.3): do NOT follow a symlink at the path's FINAL
 // component -- the Linux O_NOFOLLOW / lstat-shape resolution flag. Consumed by
 // SYS_OPEN (threaded into the resolver as STALK_NOFOLLOW; the bit is STRIPPED
@@ -3654,6 +3937,8 @@ _Static_assert(__builtin_offsetof(struct t_kernel_regs, tpidr_el0) == 104, "t_ke
 _Static_assert(SYS_WALK_OPEN_OAPPEND == 0x40u &&
                (SYS_WALK_OPEN_OMODE_VALID & SYS_WALK_OPEN_OAPPEND) != 0,
                "SYS_WALK_OPEN_OAPPEND must be a bit inside SYS_WALK_OPEN_OMODE_VALID");
+_Static_assert((SYS_WALK_OPEN_OMODE_VALID & SYS_WALK_OPEN_OINTR) == 0,
+               "only SYS_OPEN's handler admits SYS_WALK_OPEN_OINTR");
 // #50 (VIVARIUM.md section 6.24): the EXCLUSIVE-create modifier, at the value
 // the comment above pre-reserved for it. Meaningful ONLY to SYS_OPEN_CREATE
 // (create-first, once; an existing leaf answers -T_E_EEXIST -- atomic at the
@@ -3985,7 +4270,22 @@ _Static_assert(__builtin_offsetof(struct sys_spawn_ext_cwd, cwd_len) == 8,
 _Static_assert(__builtin_offsetof(struct sys_spawn_ext_cwd, cwd_flags) == 12,
                "sys_spawn_ext_cwd.cwd_flags at ABI offset 12");
 
-// The SPAWN_EXT_ENV tail, after the tails of the lower bits that are set, else
+// The SPAWN_EXT_THREADS tail, after the SPAWN_EXT_CWD tail when that bit is
+// set too, else directly after the record.
+struct sys_spawn_ext_threads {
+    u32 thread_budget;  // 1..proc_thread_budget_hard_max(); 0 -> T_E_INVAL
+    u32 threads_flags;  // must be 0 -> else -1, the unknown-bits rule
+};
+_Static_assert(sizeof(struct sys_spawn_ext_threads) == 8,
+               "struct sys_spawn_ext_threads is a SYS_SPAWN_FULL_ARGV ABI type -- "
+               "8 bytes, no implicit padding; tools/check-spawn-args-mirrors.py "
+               "compares its mirrors with it.");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_threads, thread_budget) == 0,
+               "sys_spawn_ext_threads.thread_budget at ABI offset 0");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_threads, threads_flags) == 4,
+               "sys_spawn_ext_threads.threads_flags at ABI offset 4");
+
+// The SPAWN_EXT_ENV tail, after the cwd and thread tails whose bits are set, else
 // directly after the record. Every tail before it is a multiple of 8 bytes, so
 // env_va is always 8-aligned.
 struct sys_spawn_ext_env {
@@ -4004,6 +4304,24 @@ _Static_assert(__builtin_offsetof(struct sys_spawn_ext_env, env_len) == 8,
 _Static_assert(__builtin_offsetof(struct sys_spawn_ext_env, env_flags) == 12,
                "sys_spawn_ext_env.env_flags at ABI offset 12");
 
+// The SPAWN_EXT_ACCOUNT tail, after every lower tail whose bit is set, else directly
+// after the record.
+struct sys_spawn_ext_account {
+    u32 account_h;      // the spawner's KOBJ_ACCOUNT handle
+    u32 account_flags;  // must be 0 -> else -1, the unknown-bits rule
+    u64 incarnation;    // the account's; 0 is not an answer, as it is for no handle
+};
+_Static_assert(sizeof(struct sys_spawn_ext_account) == 16,
+               "struct sys_spawn_ext_account is a SYS_SPAWN_FULL_ARGV ABI type -- "
+               "16 bytes, no implicit padding; tools/check-spawn-args-mirrors.py "
+               "compares its mirrors with it.");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_account, incarnation) == 8,
+               "sys_spawn_ext_account.incarnation at ABI offset 8");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_account, account_h) == 0,
+               "sys_spawn_ext_account.account_h at ABI offset 0");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_account, account_flags) == 4,
+               "sys_spawn_ext_account.account_flags at ABI offset 4");
+
 struct exception_context;
 
 // Dispatch entry called from arch/arm64/exception.c::exception_sync_lower_el
@@ -4013,22 +4331,28 @@ struct exception_context;
 //
 // SYS_EXITS doesn't return — it transitions through the kernel's exits()
 // path and sched()'s context-switch picks another thread. The user
-// thread is left in EXITING state until it is freed (wait_pid's reap,
-// or sooner a peer's thread create).
+// thread is left in EXITING state until the resume path of its last
+// switch-out frees it (ARCH 7.3.2).
 void syscall_dispatch(struct exception_context *ctx);
+
+struct Spoor;
+
+#ifdef KERNEL_TESTS
+// Calls that reached the native switch's unknown arm (defined in syscall.c).
+// A test tells "no native handler" from a handler that also answers -1 by it.
+u64 syscall_unknown_count(void);
 
 // The follow-up round's F1 gate predicate (defined in syscall.c): SYS_ATTACH_9P
 // admits pipe pairs ONLY -- the spoor transport is sound solely over a
 // non-blocking tx, and CNBFRAME is honored by devpipe alone (a /srv byte-conn or
 // a dev9p file tx BLOCKS under the 9P client's held c->lock, the #360 lock-
-// across-sleep extinction). Non-static so the regression (test_pipe.c) exercises
-// the ACTUAL predicate the handler gates on, not a re-derivation.
-struct Spoor;
+// across-sleep extinction). The regression (test_pipe.c) exercises the ACTUAL
+// predicate the handler gates on, not a re-derivation.
 bool sys_attach_9p_ends_are_pipes(const struct Spoor *tx, const struct Spoor *rx);
+#endif // KERNEL_TESTS
 
 // The identity cape's and the remote declaration's two admission predicates
-// (defined in syscall.c; non-static so the regressions exercise the handlers'
-// own rules):
+// (defined in syscall.c; the regressions exercise the handlers' own rules):
 //   - the flags word: SYS_ATTACH_9P takes SYS_ATTACH_9P_CAPE and
 //     SYS_ATTACH_9P_REMOTE (`srv` false); SYS_ATTACH_9P_SRV takes
 //     SYS_ATTACH_9P_LOOSE only;
@@ -4036,6 +4360,244 @@ bool sys_attach_9p_ends_are_pipes(const struct Spoor *tx, const struct Spoor *rx
 //     bits only, and DMSRVCAPE only beside DMSRVBYTE (DMSRVREMOTE with
 //     either mode).
 bool sys_attach_9p_flags_ok(u64 flags, bool srv);
+#ifdef KERNEL_TESTS
 bool sys_srv_post_perm_ok(u32 perm);
+#endif // KERNEL_TESTS
+
+struct AddrSpace;
+struct Burrow;
+struct KObj_PCI;
+struct Proc;
+struct spawn_allowance;
+struct srv_route;
+
+#ifdef KERNEL_TESTS
+// The in-kernel tests' reach into syscall.c (.claude/rules/kernel-code.md,
+// "Cross-file declarations"): hooks compiled only with the tests, and
+// functions that are static in a production build (VISIBLE_IF_KERNEL_TESTS).
+void apply_spawn_perms(struct Proc *p, u32 perm_flags);
+u64 burrow_lazy_len_from_args(u64 x0, u64 x1, u64 flags, u64 fd_raw);
+s64 exec_claim_or_drop_for_test(struct Proc *p, struct AddrSpace *nas, struct Spoor *exe);
+s64 hostmem_refcount_query(struct Proc *p, u64 va, u64 len);
+int hostmem_resolve_subrange(const struct KObj_PCI *k, u64 shmid, u64 offset,
+                             u64 length, u64 *base_pa_out);
+struct Burrow *mmap_eager_copy_for_test(struct AddrSpace *as, bool exempt,
+                                        struct Spoor *sp, u64 offset, u64 length);
+int spawn_perm_grant_check(struct Proc *p, u32 perm_flags);
+int spoor_devclass(struct Spoor *c);
+s64 spoor_rename_in_dirs(struct Proc *p, struct Spoor *od, struct Spoor *nd,
+                         const char *old_name, const char *new_name);
+s64 spoor_readdir_run(struct Spoor *c, u8 *scratch, long want,
+                      u64 *last_cookie_out);
+s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
+                           const u8 *aname, u64 aname_len, u64 n_uname,
+                           u64 flags);
+s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
+                               const u8 *aname, u64 aname_len,
+                               u64 n_uname, u64 flags);
+s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw);
+s64 sys_burrow_attach_lazy_for_proc(struct Proc *p, u64 length_raw);
+s64 sys_burrow_decommit_core(struct Proc *p, u64 vaddr_raw, u64 length_raw);
+s64 sys_burrow_dontneed_core(struct Proc *p, u64 vaddr_raw, u64 length_raw);
+s64 sys_burrow_decommit_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
+s64 sys_burrow_map_file_for_proc(struct Proc *p, u64 fd_raw, u64 offset,
+                                 u64 length_raw, u64 prot_raw, u64 flags_raw,
+                                 u64 addr_raw);
+s64 sys_burrow_protect_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw,
+                                u64 prot_raw, u64 flags_raw);
+s64 sys_burrow_reserve_for_proc(struct Proc *p, u64 length_raw, u64 prot_raw,
+                                u64 align_log2);
+s64 sys_clock_gettime_handler(u64 clk_id, u64 ts_va, u64 a2, u64 a3);
+s64 sys_clock_settime_handler(u64 clk_id, u64 ts_va, u64 a2, u64 a3);
+s64 sys_close_for_test(struct Proc *p, u64 h);
+hidx_t sys_console_open_for_proc(struct Proc *p);
+s64 sys_dir_landed_name(struct Proc *p, const char *path, u64 len,
+                        char *joined, u32 joined_cap,
+                        char *name, u32 name_cap);
+s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries);
+__attribute__((noreturn)) void sys_exit_group_for_test(u64 status);
+s64 sys_getgid_handler(u64 a0, u64 a1, u64 a2, u64 a3);
+s64 sys_getpid_handler(u64 a0, u64 a1, u64 a2, u64 a3);
+s64 sys_getuid_handler(u64 a0, u64 a1, u64 a2, u64 a3);
+s64 sys_icache_sync_for_proc(struct Proc *p, u64 vaddr, u64 length);
+s64 sys_jit_create_for_proc(struct Proc *p, u64 length_raw, u64 out_va);
+s64 sys_jit_create_region(struct Proc *p, u64 length_raw,
+                          u64 *out_writer, u64 *out_exec);
+s64 sys_jit_create_sealed_region(struct Proc *p, const u8 *ksrc, u64 usrc,
+                                 u64 length_raw, u64 *out_exec);
+s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va);
+int sys_mlockall_for_proc(struct Proc *p, u32 flags);
+s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
+                           bool exec, u64 offset);
+s64 sys_mmap_anon_core(struct Proc *p, u64 length_raw, u32 prot, u32 ceiling,
+                       bool shared);
+s64 sys_mmap_fixed_anon_core(struct Proc *p, u64 addr, u64 length_raw, u32 pr,
+                             u32 ceiling, bool shared);
+s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
+                                 u32 pr);
+s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
+                                 u64 length_raw, u32 pr, u64 offset);
+int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
+                       struct Spoor *mountpoint, u32 flags);
+s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
+s64 sys_open_create_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
+                                   const char *kpath, u64 klen,
+                                   u64 omode_raw, u64 perm_raw);
+s64 sys_open_finish_for_test(struct Proc *p, const char *kpath, u64 klen,
+                             u64 omode, bool create, u64 perm, bool cloexec,
+                             bool dir_required, struct Spoor **keep);
+s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1);
+s64 sys_pci_info_handler(u64 hraw, u64 info_va);
+s64 sys_pci_map_bar_handler(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw);
+int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr);
+s64 sys_postnote_cross_for_test(struct Proc *caller, int target_pid,
+                                const char *name);
+s64 sys_postnote_self_for_test(struct Proc *caller, const char *name);
+s64 sys_postnote_tid_for_test(struct Proc *caller, int tid, const char *name);
+s64 sys_note_wait_handler(u64 how, u64 set, u64 rec_va, u64 timeout_raw, u64 nfds_raw);
+s64 sys_note_dispose_for_proc(struct Proc *p, const char *name, u64 disposition,
+                              u64 flags);
+s64 sys_pread_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len, s64 off);
+s64 sys_pty_register_for_proc(struct Proc *p, u64 op, u64 a1, u64 a2, u64 a3);
+s64 sys_pwrite_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len,
+                        s64 off);
+s64 sys_read_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len);
+s64 sys_rfork_handler(struct exception_context *ctx);
+s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id);
+int sys_set_dumpable_for_proc(struct Proc *p, u32 dumpable);
+int sys_set_traceable_for_proc(struct Proc *p, u32 traceable);
+int sys_spawn_for_proc(struct Proc *p, const char *name, size_t name_len);
+int sys_spawn_full_argv_cwd_for_proc(struct Proc *p,
+        const char *name, size_t name_len,
+        const char *argv_data, u32 argv_data_len, u32 argc,
+        const u32 *fds, u32 fd_count,
+        caps_t cap_mask, u32 perm_flags,
+        bool set_identity, u32 principal_id, u32 primary_gid,
+        const u32 *supp_gids, u32 supp_gid_count,
+        const struct spawn_allowance *want_allowance,
+        u32 req_budget, u32 pheno_flags, u32 debug_flags,
+        const char *cwd, u32 cwd_len, u32 req_threads);
+struct MemoryAccount;
+int sys_spawn_full_argv_env_for_proc(struct Proc *p,
+        const char *name, size_t name_len,
+        const char *argv_data, u32 argv_data_len, u32 argc,
+        const u32 *fds, u32 fd_count,
+        caps_t cap_mask, u32 perm_flags,
+        bool set_identity, u32 principal_id, u32 primary_gid,
+        const u32 *supp_gids, u32 supp_gid_count,
+        const struct spawn_allowance *want_allowance,
+        u32 req_budget, u32 pheno_flags, u32 debug_flags,
+        const char *cwd, u32 cwd_len, u32 req_threads,
+        bool env_set, const char *env_block, u32 env_len,
+        struct MemoryAccount *account);
+int sys_spawn_full_argv_debug_for_proc(struct Proc *p,
+        const char *name, size_t name_len,
+        const char *argv_data, u32 argv_data_len, u32 argc,
+        const u32 *fds, u32 fd_count,
+        caps_t cap_mask, u32 perm_flags,
+        bool set_identity, u32 principal_id, u32 primary_gid,
+        const u32 *supp_gids, u32 supp_gid_count,
+        const struct spawn_allowance *want_allowance,
+        u32 req_budget, u32 pheno_flags, u32 debug_flags);
+int sys_spawn_full_argv_for_proc(struct Proc *p,
+                                 const char *name, size_t name_len,
+                                 const char *argv_data, u32 argv_data_len,
+                                 u32 argc,
+                                 const u32 *fds, u32 fd_count,
+                                 caps_t cap_mask, u32 perm_flags);
+int sys_spawn_full_argv_identity_for_proc(struct Proc *p,
+        const char *name, size_t name_len,
+        const char *argv_data, u32 argv_data_len, u32 argc,
+        const u32 *fds, u32 fd_count,
+        caps_t cap_mask, u32 perm_flags,
+        bool set_identity, u32 principal_id, u32 primary_gid,
+        const u32 *supp_gids, u32 supp_gid_count,
+        const struct spawn_allowance *want_allowance);
+int sys_spawn_full_argv_validate_req(const struct sys_spawn_args *req);
+int sys_spawn_full_for_proc(struct Proc *p, const char *name, size_t name_len,
+                            const u32 *fds, u32 fd_count, caps_t cap_mask);
+void sys_spawn_unbump_fds(struct Proc *p, struct Spoor *const *bumped, u32 n);
+int sys_spawn_with_caps_for_proc(struct Proc *p, const char *name, size_t name_len,
+                                 caps_t cap_mask);
+int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_len,
+                                const u32 *fds, u32 fd_count);
+int sys_spawn_with_perms_for_proc(struct Proc *p,
+                                  const char *name, size_t name_len,
+                                  const u32 *fds, u32 fd_count,
+                                  caps_t cap_mask, u32 perm_flags);
+int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h);
+int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
+                          struct srv_peer_info *out);
+s64 sys_srv_registry_new_for_proc(struct Proc *p, u64 source_fd,
+    const struct srv_route *routes, u64 count, u64 flags);
+s64 sys_stat_for_proc(struct Proc *p, const char *path, u64 path_len,
+                      u32 stalk_flags, struct t_stat *out_k);
+s64 sys_thread_spawn_for_test(u64 entry_va, u64 sp_va, u64 arg_va, u64 tls_va, u64 ptid_va);
+s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg);
+s64 sys_tty_signal_for_proc(struct Proc *p, u64 pts_id, u64 sig_class);
+int sys_unmount_for_proc(struct Proc *p, struct Spoor *mountpoint);
+s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
+                                   const char *kname, u64 klen,
+                                   u64 omode_raw, u64 perm_raw);
+s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw);
+s64 sys_write_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len);
+s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
+                       u32 uid, u32 gid, u64 size,
+                       const struct t_timespec *times);
+s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
+                      u64 in_ordinal);
+s64 viv_accept_for_test(struct Proc *p, u64 fd);
+s64 viv_clone_thread_for_test(struct exception_context *ctx, const u64 *args);
+u64 viv_dirent64_encode_run(const u8 *src, u64 src_len,
+                            u8 *dst, u64 dst_cap,
+                            u64 *last_cookie_out);
+s64 viv_dup3_for_test(struct Proc *p, u64 oldfd, u64 newfd, u64 flags);
+s64 viv_dup_for_test(struct Proc *p, u64 fd);
+s64 viv_fcntl_for_test(struct Proc *p, u64 fd, u64 cmd, u64 arg);
+bool file_is_slow_for_test(struct Proc *p, u64 fd);
+struct Thread;
+void native_note_class_for_test(struct Thread *t, struct Proc *p,
+                                const struct exception_context *ctx);
+s64 viv_getdents64_for_test(struct Proc *p, u64 fd, u64 dirp, u64 count);
+s64 viv_getsockopt_for_test(struct Proc *p, u64 fd, u64 level, u64 optname,
+                            u64 optval_va, u64 optlen_va);
+s64 viv_kill_for_test(struct Proc *caller, int pid, int tid, u64 sig);
+void viv_sigaction_settled_for_test(struct Proc *p, enum viv_signote note,
+                                    const struct viv_ksigaction *act);
+bool viv_linux_dispatch_for_test(struct exception_context *ctx, struct Proc *p);
+s64 viv_listen_for_test(struct Proc *p, u64 fd);
+s64 viv_pipe2_for_test(struct Proc *p, u64 fds_va, u64 flags);
+s64 viv_readv_for_test(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt);
+s64 viv_recvfrom_empty_for_test(struct Proc *p, u64 fd);
+s64 viv_recvmsg_for_test(struct Proc *p, u64 fd, u64 msg_va);
+s64 viv_sendto_empty_for_test(struct Proc *p, u64 fd);
+s64 viv_sock_connect_for_test(struct Proc *p, u64 fd, const u8 ip4[4], u16 port);
+s64 viv_sock_dgram_send_for_test(struct Proc *p, u64 fd, const u8 ip4[4], u16 port);
+s32 viv_sock_pending_error_for_test(struct Proc *p, u64 fd);
+void viv_sock_pin_hook_for_test(void (*hook)(struct Proc *, u64));
+s64 viv_socket_for_test(struct Proc *p, u64 domain, u64 type, u64 protocol);
+s64 viv_writev_for_test(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt);
+u32 pci_irq_revokes_at_commit_for_test(u32 n);
+s64 sys_fstat_for_proc(struct Proc *p, u64 hraw, struct t_stat *out_k);
+s64 sys_fsync_for_proc(struct Proc *p, hidx_t h, u64 datasync_raw);
+s64 sys_getppid_for_test(struct Proc *p);
+s64 sys_getppid_handler(u64 a0, u64 a1, u64 a2, u64 a3);
+s64 sys_handle_dup_to_for_test(struct Proc *p, u64 old, u64 target, u64 flags);
+s64 sys_handle_flags_get_for_test(struct Proc *p, u64 h);
+s64 sys_handle_flags_set_for_test(struct Proc *p, u64 h, u64 flags);
+s64 sys_lstat_handler(u64 path_va, u64 path_len_raw, u64 stat_va);
+s64 sys_postnote_probe_for_test(struct Proc *caller, u64 pid_raw);
+s64 sys_pread_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off);
+s64 sys_pwrite_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off);
+s64 sys_readlink_handler(u64 path_va, u64 path_len_raw, u64 buf_va, u64 bufsiz);
+s64 sys_readlink_target_for_proc(struct Proc *p, const char *path, u64 path_len,
+                                 char *tgt);
+s64 sys_umask_for_test(struct Proc *p, u64 mask);
+s64 sys_umask_handler(u64 a0, u64 a1, u64 a2, u64 a3);
+s64 sys_wstat_spoor_for_proc(struct Proc *p, struct Spoor *c,
+                             u32 valid, u32 mode, u32 uid, u32 gid,
+                             const struct t_timespec *times);
+s64 viv_umask_for_test(struct Proc *p, u64 mask);
+#endif // KERNEL_TESTS
 
 #endif // THYLACINE_SYSCALL_H

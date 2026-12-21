@@ -4,6 +4,11 @@ type: sub
 parent: moc-substrate
 title: "The build — targets, the ledger, and the four guards on a stale artifact"
 code:
+  - .gitignore
+  - third_party/rust/smoltcp/.vscode/settings.json
+  - third_party/rust/thiserror/build/probe.rs
+  - third_party/libsodium/builds/msvc/build/buildall.bat
+  - third_party/libsodium/builds/msvc/build/buildbase.bat
   - tools/build.sh
   - tools/mkcpio.py
   - tools/mkdisk.py
@@ -15,6 +20,9 @@ code:
   - tools/configure.sh
   - tools/test-configure.sh
   - tools/check-flag-words.py
+  - tools/check-audit-rows.py
+  - tools/check-test-registry.py
+  - tools/check-test-dying-slots.py
   - tools/test-host-boundaries.sh
   - tools/stratum-src.sh
   - tools/test-stratum-src.sh
@@ -25,7 +33,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-11-12
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -55,6 +63,27 @@ know the resulting state rather than inferring it from the target name.
 
 ## Mechanism
 
+### Fresh-checkout vendor integrity
+
+Generic `build/` and `.vscode/` ignore rules also match inside vendored source.
+Exact exceptions in `.gitignore` preserve smoltcp's editor settings,
+thiserror's build probe and libsodium's two MSVC build scripts. These are
+upstream source, not generated artifacts. Cargo validates the Rust files
+against each crate's `.cargo-checksum.json`, so omitting them aborts a fresh
+worktree's build before compilation. The MSVC files do not participate in the
+ARM build, but must remain present to preserve the vendored tree.
+
+The September 24 repair was verified by enumerating all Cargo manifest paths
+and SHA-256 hashes, restoring the two absent Rust files only after hash
+comparison, comparing both libsodium files between the established Main/Aux
+checkouts, and completing a fresh `tools/build.sh kernel`. The broader local
+check is `git ls-files --others --ignored --exclude-standard third_party/`:
+review any result before vendoring or landing. A clean clone cannot detect
+files that were never committed; run that check in the populated source tree
+as well. An automatic build guard is a separate Aux follow-up.
+
+See [[chg-2026-09-24-vendor-checkout-integrity]].
+
 ### Typed configuration and external inputs
 
 `build-config.sh` loads the typed configuration axes, presets and fragments;
@@ -64,18 +93,160 @@ inputs, while `forage.sh` resolves and checks those inputs before a build.
 silently substitute downloaded bytes for a pinned archive. DOSBox and game
 baking follow the same configured input path as the existing toolchain.
 
-Stratum's source is the one input found by a rule and not a fixed path.
-`stratum-src.sh` gives `$STRATUM_SRC` when it is set, else the checkout at
-`~/projects/stratum`: its root when the tree is there
-(`src/btree_engine/engine.c`), its `v2/` when the checkout still has the layout
-from before Stratum's tree moved to the repository's root. The second arm exists
-so that the day the shared checkout moves, a worktree whose branch already
-carries this rule keeps building; it goes once no checkout needs it. The same
-file drops a Stratum build directory (`build/host-stratum`,
+The display-group `HALCYON_INTERACTION_QUALIFICATION` bool defaults off in all
+presets. Its environment shim is `THYLACINE_INTERACTION_QUALIFICATION`; the
+Rust build maps the enabled value to `halcyond/interaction-qualification` and
+logs it. This development option exposes the HIN1 adapter and expanded pool
+for HI1-R24 qualification. Normal builds keep media-only discovery. Tests pin
+the production/default refusal and explicit enabled export.
+
+The kernel-group `PRIVATE_ASYNC_QUAL` bool, default off and in no preset, sets
+the CMake option `THYLACINE_PRIVATE_ASYNC_QUALIFICATION`. CMake announces the build as not a
+release default, and `build.sh` builds that kernel into
+`build/kernel-private-async-qual`, so a qualification build never replaces
+`build/kernel`. It routes the reserved private Loom ABI
+([[sub-kernel-loom-bridge]]). `test-build-config.sh` pins both the refusal and
+the export.
+
+The compile-group `TEST_LEVERS` bool (operator vote 136, #880), default on and
+off only in `configs/production.config`, has the environment shim
+`THYLACINE_TEST_LEVERS`. The display stack's test levers live behind the
+`test-mode` cargo feature of tapestryd, halcyond and lictor
+(`TEST_LEVER_BINS`), and that feature is a default one. With `TEST_LEVERS=n`
+the workspace `cargo build` leaves the three out (`--workspace --exclude
+tapestryd --exclude halcyond --exclude lictor`, derived from
+`TEST_LEVER_BINS`), and one more invocation builds them, `-p tapestryd -p
+halcyond -p lictor --no-default-features --features
+tapestryd/guest,halcyond/guest,lictor/backend` (plus
+`halcyond/interaction-qualification` when that is on; it moves out of the
+workspace invocation, where halcyond is no longer selected). Leaving them out
+of the workspace build is what keeps corvus and caps-probe clean: Cargo's
+resolver 2 unifies a shared dependency's features across one invocation, so
+building lictor, or tapestryd (whose `test-mode` turns lictor's on), with its
+defaults would link a test-mode lictor library into both, and no by-content
+check of their binaries could see it. So before building, `test_mode_packages`
+asks Cargo's own resolver (`cargo tree -e normal,build -f '{p}|{f}'` over each
+invocation's exact selection and features) which crates get `test-mode`: none
+in either invocation under `n`, and each lever crate in the default build
+under `y`, plus lictor again with lictor left out of the selection -- the
+positive controls: the first shows the check can fire, the second that it
+sees a `test-mode` reaching a crate only through another crate's features
+(tapestryd's turns lictor's on), which is the path to corvus and caps-probe.
+The parse strips the ` (*)` cargo appends to a repeated package's line before
+reading its features.
+`READINESS_QUAL=y` is refused with `TEST_LEVERS=n`, because the readiness
+probe puts libthyla-rs's test hooks in every binary. Then, in every build, a
+verdict by content (`test_levers_verdict`): each lever crate says `test levers
+compiled in` at startup from code under the feature, so build.sh greps the
+three binaries for that text and fails a stripped build that still carries
+it, and a default build that lacks it, because a missing marker would make
+the stripped build's absence prove nothing. It runs twice: on the binaries
+just built (each must exist), and in `build_ramfs` on the binaries actually
+staged (a missing one is skipped), so `build.sh ramfs` after a build of
+another config, or a host that skipped the Rust step, cannot stage an earlier
+build's levers into a `TEST_LEVERS=n` image. The ledger records which held,
+and `check-production.sh --all` fails unless the production build's ledger
+says `test levers: STRIPPED`, so a build that skipped the Rust step cannot
+pass having checked nothing. `test-build-config.sh` pins that only production
+sets n and that both values export. The Rust step is its own function,
+`build_userspace_rust`, called plainly so `set -e` still applies, and every
+cargo call in it also returns explicitly on failure. `tools/test-test-levers.py`
+(a host checker) drives it against a stub cargo that records each invocation
+and models resolver 2 for the lever crates: the exact build commands under y
+and n, the interaction-qualification placement, the readiness refusal before
+any cargo call, both controls, the content verdict both ways, the staged
+verdict's place in `build_ramfs`, and the resolver check against the REAL
+cargo on the real workspace. Its `--mutants` pass removes each check in turn
+and requires the matching case to go red.
+
+The compile-group `READINESS_QUAL` bool, default off and in no preset, has the
+environment shim `THYLACINE_READINESS_QUALIFICATION`; the Rust build maps it to
+`kaua-term-probe/readiness-qualification` and logs it. The feature turns on
+libthyla-rs's `poll-worker-test` hooks, which Cargo unifies across the workspace
+build, so every binary in that image carries them: a fixture image, never a
+release. `readiness-qualification.exp` and `service-readiness-failure.exp` boot it
+([[sub-substrate-interactive]]). `test-build-config.sh` pins that no preset sets
+it, that each exports 0, and that an explicit set exports 1.
+
+KASLR (I-16) and the kernel hardening flags are not configuration: every
+image has both ([[dec-2026-10-27-build-knobs]]). The schema has no `KASLR` or
+`HARDENING_FULL` symbol and `build.sh` no `--kaslr` or `--hardening-full`.
+A profile that still names a symbol the schema lacks loads anyway:
+`bc_set_one` names the symbol, `bc_load_file` names the file and the line it
+skips, and the lines after it apply. On the command line an unknown `--set`
+symbol, an unknown flag or a missing `--with` fragment stops the build.
+`test-build-config.sh` pins the stale-profile load and that every shipped
+preset and fragment loads without a warning.
+
+A legacy `THYLACINE_*` variable the caller already set wins over the config
+(the D-b transition shim), and `bc_export` writes the value it honoured back
+into the config, so `build/.config` records what the later stages read: a
+`THYLACINE_BAKE_CLADE=1` bake records `CHUNK_CLADE = y` over the preset's `n`.
+A bool's `1`/`0` reads back as `y`/`n`, and any other value is recorded as
+itself. Until 2026-10-29 the record kept the overridden value. The record says
+what was asked for, not what landed: a clade bake with no staged toolchain is
+skipped with a warning, and populate's "payloads verified PRESENT" line is the
+content truth. `configure.sh` writes profiles through the same emitter but
+never exports, so a profile records the user's choices, not the shell's. Only a
+build that succeeds writes `build/.config`: it emits `.config.part` once the
+config resolves and moves it into place after its target returns, so
+`--show-config` (which prints and writes nothing) and a failed build leave the
+last good build's record. Until 2026-10-29 the record was written before any
+stage ran, so either could leave it naming a config no image had been built
+from.
+
+`build/pool-contents` is the content record of the pool. The mint writes it
+fresh, and populate appends `payloads=` only after it has stat-verified each
+payload in the pool. Under `THYLACINE_MKFS_PRESERVE=1` neither runs, so the
+old record survives with its pool. Since 2026-10-29 the payloads include
+`SESSION` when the Halcyon session lever baked `/lib/halcyon/session`. It is a
+mode, not optional content, recorded so a host-side gate (`lc_require_image`)
+can refuse a session pool before it boots one. `GLQUAKE` and `VIRGLPROVE`
+arrived the same day: `stage_clade` stages `tyr-glquake` and `virgl-prove` only
+when `build/clade/gl` holds them, so `CLADE` (verified by `clang++`) does not
+imply either.
+
+The lever selects a kernel, never a ramfs. `build/ramfs.cpio` is shared by every
+kernel dir, so its contents cannot differ by image. The bridge's EL0 probe,
+`loom-bridge-probe`, therefore sits in the curated `usr_bins` list of every
+image. The kernel test holds it to the verdict its own lever implies.
+
+Stratum's source is `$STRATUM_SRC` when it is set, else the checkout at
+`~/projects/stratum` (`stratum-src.sh`). Its tree is at the repository's root;
+a source is taken as Stratum's tree only when `src/btree_engine/engine.c` is
+there. A checkout from before the tree moved to the root (2026-11-14) has it
+under `v2/` and the old prototype's tree at the root, which configures but has
+no `stratumd` target: building it fails with a CMake error that names no fix.
+So it is refused first, with the `git -C <checkout> pull --ff-only` that brings
+it up to date (local changes put away first) or an up-to-date `STRATUM_SRC` as
+the way out; so is a source that is not Stratum's tree, cannot be read, is not a
+directory, or is not there, each said as such. `kernel`, `all` and `stratumd`
+refuse before any step runs, so no kernel, userspace or sysroot work (a sysroot
+rebuild empties `build/pouch`) is spent on a build that cannot finish;
+`build_stratumd` and `build_stratum_host_tools` refuse again on their own paths,
+and the host tools' stale check reads a refused source as stale, so the `pool`
+step reaches the refusal rather than taking tools built from the old tree as
+current. `THYLACINE_MKFS_PRESERVE=1` with both files present is decided before
+the stale check: it runs no host tool and needs no source. The stale check
+watches `third_party/` too, since BLAKE3 and xxHash are compiled into the
+tools. The same file drops a Stratum build directory (`build/host-stratum`,
 `build/pouch/stratumd-cmake`) whose `CMakeCache.txt` names another source tree,
 since CMake refuses to configure it and the directory is only a cache; trees
-are compared by their real paths, and nothing is dropped for a source that is
-not there. `test-stratum-src.sh` runs both rules against made-up checkouts.
+are compared by their real paths (`CDPATH` ignored, a name starting with a dash
+still a name), and nothing is dropped for a refused source, so a `STRATUM_SRC`
+that is briefly wrong costs no warm build. (A checkout pulled to the new layout
+drops its dirs once, since they were configured from its `v2/`.) A tree that is
+gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
+`cd` into it is caught, never left to end the build without a word, and a cache
+that cannot be read is kept for CMake to report. `test-stratum-src.sh` runs
+these rules against made-up checkouts (each call of the build-dir rule as
+build.sh makes it, under errexit, seen to return), and build.sh's own functions,
+sliced from it with each one's single definition checked: the stale check, and
+the builders with `cmake` stubbed, which must refuse before they configure,
+drop or delete anything. The manifest's probe for the checkout is the same file,
+so `forage.sh status` reports a checkout from before the move as absent, and
+`forage.sh stratum` on a checkout behind its upstream names the pull rather than
+reporting it gathered (a checkout already there is fetched, never merged).
 
 An input the manifest does not declare is invisible twice over: `forage.sh
 status` cannot report it missing, and whatever it feeds degrades without a
@@ -181,11 +352,17 @@ every parent precedes its children, which devramfs requires
 ([[dec-2026-09-25-devramfs-directories]], [[sub-kernel-content]]). It packed the
 top level only until B-1d, and so dropped the staged `lib/` without a word.
 `build_ramfs` stages every program and data file into `ramfs-src/bin/` and the
-loader's files into `ramfs-src/lib/`; nothing else goes at the top, so no staged
+loader's files into `ramfs-src/lib/` (the Go probes from `go_bins`, which
+`build_go_probes` cross-compiles; `go-threads`, the thread-budget probe joey
+runs, joined them with thread-model C6); nothing else goes at the top, so no staged
 name can meet one of the kernel's synthetic mount points
 ([[dec-2026-09-25-initrd-bin-directory]]; the flat layout had carried the
 native `env` under the `/env` mount point since G15). The bake always passes
-`--require bin/joey`, and when the sysroot has `libc.so` also `--require
+`--require bin/joey --require bin/stratumd` (joey spawns stratumd from the
+archive to mount the root; the copy of `build/pouch/progs/stratumd` is quiet
+when it is absent, as after a sysroot rebuild empties `build/pouch`, so the
+require is what makes such a bake fail; 2026-11-16), and when the sysroot has
+`libc.so` also `--require
 lib/libc.so --require lib/libdlprobe.so --require bin/pouch-hello-dlopen`:
 `mkcpio.py` re-reads the archive it wrote, and a missing entry deletes the
 archive and fails the build, so no stale `ramfs.cpio` survives for `test.sh` to
@@ -346,11 +523,13 @@ decoder without the flat -1 row is refused). Upstream musl's decoder reads -1
 as EPERM, and Pouch's reads it as EIO, so a wrapper that hands the seam -EPERM
 passes a mock and answers EIO on the device. All eight were run by nothing until this
 date, so a renumbered mirror could drift with every build green.
-`host_boundary_check` runs named drivers in parallel, each into a fresh
+`host_boundary_check` runs named drivers in parallel, 8 at once because macOS scans
+each new executable serially and a longer queue eats a fixture's run timeout, each into a fresh
 `build/host-boundaries/<set>/<name>`, and stops the build with the failing
-log's tail: the native three (handle target replacement, the descriptor
-handlers, the handle query) before any target except `clean`, and the Pouch
-adapters in `build_sysroot`, step 2b, on the musl tree just patched.
+log's tail: the native set before any target except `clean`, and the Pouch
+adapters in `build_sysroot`, step 2b, on the musl tree just patched. The drivers
+follow two conventions, told apart by each one's own usage: a positional output
+and `--cc`, or `--logs` (and `--sanitize` when it has it), required or not.
 `host_boundary_sets` derives both sets as the gate below does, from
 `tools/host-tests/*.c`, a driver whose usage names a musl tree being Pouch's:
 a test with no driver stops the build, and an empty set is refused, where the
@@ -358,7 +537,9 @@ two hand lists it replaced (round 1 F4) would have let a new checker join no
 build. `tools/test-host-boundaries.sh` runs every checker clean and under each
 mutant it declares (50 legs in 35 s when it landed), deriving the set the same way
 and the mutants from each driver's `--help`; a checker that declares no mutant
-fails it. A planted `VIV_NATIVE_CEILING` 132 stops the build at the check,
+fails it. A `--logs` driver runs its own `--mutants` as one leg, and one with no
+mutant flag must run them every time: it prints a PASS line per case, the control
+included, so a clean log with fewer than two fails it. A planted `VIV_NATIVE_CEILING` 132 stops the build at the check,
 naming the pin. Moving patch 0057's getppid number stops it there too, since
 the native handle-query checker pins that line; the Pouch call site's red is a
 kill.c body only `test-pouch-kill-probe.py` reads (2026-10-19: step 2b refused,
@@ -385,7 +566,7 @@ the same toolchain (`$GOFORK/bin/go`) with the same environment, so the file
 selection cannot change between them and the artifact needs no check of its
 own. Whether `Launch` still acts on the constant is
 behaviour, which `/ambush-probe` checks at the entry. The ramfs also carries
-`/bin/ambush-notelf`, an executable that is not an ELF image, for stage D's
+`/bin/ambush-nointerp`, an executable whose header names an interpreter that does not exist, for stage D's
 abandoned-launch leg (DELVE-PORT-DESIGN section 7 (b)).
 
 **A fourth guard warns about a stage the main chain never refreshes.** The
@@ -860,3 +1041,112 @@ below the target/ledger granularity (no target-set change).
 [[chg-2026-09-06-9p-identity-absorb]] folds the A-3 bake-value pass absorbed from
 docs/reference/100: the `PRINCIPAL_SYSTEM` no-brick stamping (`stratum-mkfs
 --root-uid` + `stratumd --bake-owner-uid`).
+
+## Cleared Aux integration (2026-09-24)
+The native workspace and ramfs lists retain Lantern, the existing capacity and
+bus probes, and the optional Track-R r1hello fixture together. Corvus authority
+is a workspace library, not a staged executable. Merged CI build and production
+shape compile; no absent optional fixture is counted as coverage.
+
+## The argument width check (2026-10-13)
+
+`build_ramfs` runs `tools/check-arg-width.py` on `kernel/syscall.c` right after
+the invariant registry check: fatal, no skip switch, self-testing (it refuses to
+run if its own planted cases do not read as expected). It fails a build that
+casts a raw syscall argument to a narrower type with no full-width check first
+(ERRORS.md principle 6; [[sub-kernel-syscall-dispatch]]).
+
+## The drain reader check (2026-11-16)
+
+`build_ramfs` runs `tools/check-drain-reader.py` on the built joey right after
+the expect form check: fatal, no skip switch, its self-test first. joey's
+stratumd drain reader must never write to the console, or an IM-1 episode parks
+it and stratumd blocks on its full pipe; joey's boot selftest runs while joey
+still owns the console and cannot see that ([[sub-stratum-boot]]). The check
+disassembles joey with `$LLVM_PREFIX/bin/llvm-objdump`, follows every direct
+call and branch from `sd_reader_main` by target address (functions keyed by
+start address, never by name), and the fall-through out of any function whose
+last instruction can fall through (a conditional branch, a call or system call
+that returns, any other instruction), and fails unless each system call it reaches is
+on an allowlist by name, the numbers read from the kernel's enum. It fails
+closed on an indirect call, branch or return, a branch to an address that
+starts no function, a branch form past the ARMv8.0 floor, a call number that is
+not a constant (a move from the zero register is 0) in the straight run before
+its `svc`, or a reader in which it
+does not find both a poll and a read.
+
+## The audit-trigger row check (2026-10-28)
+
+`build_ramfs` runs `tools/check-audit-rows.py` after the argument width check:
+fatal, no skip switch, its self-test first. A session finds its row in
+`docs/AUDIT-TRIGGERS.md` by the first cell, so the check fails a build when a
+first cell occurs twice, or when an unpushed merge (reachable from HEAD, not
+from any origin ref) lost a row its parents carried or dropped one parent's
+change to a row whole, and the tree being built still shows it. It compares
+each row against every merge base; a row whose first cell differs from the
+base's has no anchor, so only the loss and copy halves judge it. A resolution
+that meant it names the row in an `Audit-row-dropped:` or
+`Audit-row-one-side:` trailer, on the merge or any later unpushed commit. A
+row the resolution retitled reads as lost; the report names the merge's new
+row that opens the same way.
+`--merge REV` reads one merge of history unfiltered: at the corona main merge
+c59c2a6fb it reports the lost VMO / BURROW row and the four rows it copied.
+
+## The skip verdict check (2026-11-19)
+
+`build_ramfs` runs `tools/test-skip-verdict.py` after the audit-trigger row
+check: fatal, about 7 s, its output in `build/skip-verdict.log` and the last
+20 lines of it on a failure. It checks the kernel suite's skip verdict (vote
+17) on the host: a copy of `tools/run-vm.sh` runs to its exec under a
+stand-in QEMU in a temp tree, once per launcher configuration, and the
+bootargs each configuration declares must be exactly the skips `tools/test.sh`'s
+skip block lets pass as not coverage; then the block's own refusals, each with
+its acceptance one variable away. A boot from the tree is never touched. Until
+then nothing ran it, and it went stale for nine days: f48fc214c made run-vm.sh
+declare an MSI controller for GICv3 under hvf, and the check still wanted none
+(fixed in 35af3e4ce). The operator put it in the build (vote M39, 2026-11-19).
+
+## The kernel test registry check (2026-10-28)
+
+`build_kernel` runs `tools/check-test-registry.py` after the cross-file
+declaration check, in every configuration (it reads the sources, not the
+build): fatal, self-test first. A kernel test runs only if
+`kernel/test/test.c`'s `g_tests` names it, so the check fails a build when a
+non-static `void test_*(void)` under `kernel/test/` or a `test_registry.h`
+declaration is not an entry, when an entry's function or name appears twice,
+or when an entry has no definition its pattern parses (so a definition it
+cannot read fails instead of escaping). `test_devcap_clearance_audio_graph`
+ran zero times for 51 days that way; the check fails the tree just before its
+registration (a3144a8c5^) on exactly that test.
+
+The pheno bundle supplies `pheno-notelf` and `pheno-empty`, 0755, for viv-pheno-probe's L369 and L370.
+`pheno-badinterp` is a one-`PT_INTERP` header naming `/pheno-notelf`, for L373. `pheno-wx` is one W+X `PT_LOAD`, for L374. The ramfs carries `/bin/exec-notelf` and `/bin/exec-empty` for `execve.interpreter_says_why` and `/bin/exec-wx` for `execve.policy_refusal_says_eacces`: the kernel tests run before the bundle is mounted, so a bundle file cannot serve them.
+
+## The test_dying slot check (2026-12-09)
+
+`build_kernel` runs `tools/check-test-dying-slots.py` right after the test registry check, in every
+configuration: textual, fatal, self-test first. A `struct test_dying` slot stays on the kernel suite
+runner's list for the whole boot and is read after every test ([[sub-substrate-kernel-suite]]), so it
+must have static storage, and the harness cannot tell a stack slot at run time: `test_dying_start` runs
+on the boot thread, whose stack has no Thread bounds. The check fails a build when an object of that
+type under `kernel/test/` is not a file-scope `static` declaration, when a `test_dying_start` call does
+not pass `&<slot>` or `&<slot>[<index>]` for a static slot of the same file (an element of a static
+array is static), or when a mention of the type or the call has a shape it cannot parse; and it fails when it finds no call at all, so a renamed call cannot make it pass
+vacuously.
+
+Since 2026-12-10 the same script checks the kernel test threads, which the runner lists because none can
+be killed ([[sub-substrate-kernel-suite]]). It fails a build when a call under `kernel/test/` makes a
+`kproc` thread anywhere but in the bodies of `test.c`'s `test_kthread_create`,
+`test_kthread_create_with_arg` and `test_kthread_create_for`: any `thread_create_kthread_for` call, and
+any `thread_create` or `thread_create_with_arg` whose first argument mentions `kproc()` or names a variable
+the same file assigns or initialises from an expression that mentions it (an array initialiser included).
+It fails too when it finds no listing call, so it cannot pass vacuously. A Proc pointer that reaches a
+create through a parameter or a return value is past it; the one such site (`test_switch_cost.c`'s
+`sc_pair`) takes NULL for a kernel thread now and calls the wrapper itself.
+
+## The fid-table witness's driver (FT-2, 2026-11-30)
+
+`pouch_bins` and the Pouch install loop carry `pouch-hello-fdfull`, the driver of
+`tools/interactive/ls-fid-table.exp` (ARCH 21.12). `<file> census` opens one file until an
+open is refused and reports the errno, then closes 8 and opens once more;
+`<file> duo <n>` opens n close-on-exec, runs the census as its child and waits for it.

@@ -28,8 +28,19 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-10-29
+updated: 2026-11-04
 ---
+## October 1 spawn and foreground recheck
+
+Both old operator findings remain in the stable Main/Aux source. The external
+spawn error arm records status 127 and errstr but returns Normal; the REPL's
+error printer runs only for evaluator Err, so it gives no spawn diagnostic.
+Foreground launch still makes the child runnable before `jc_place_in_group`
+and terminal handoff. The new debugger birth-hold facility is not used by
+these shell paths; its release/abort contract needs review before any reuse.
+These are source confirmations, not new runtime scheduling measurements.
+
+
 ## Purpose
 
 AST to effects. Where [[sub-utopia-parser]] touches nothing outside its own
@@ -260,8 +271,11 @@ open the whole path degrades to a plain blocking by-pid wait.
 On a pts the routing inverts — the kernel fans a terminal signal to the
 foreground *process group* — so `run_foreground_jc` places the job in its own
 group, hands that group the terminal, waits stop-aware (`WAIT_UNTRACED`), and
-restores the terminal and the prompt line discipline on **every** outcome
-including a stop. No note forwarding happens on this path. Every job-control arm
+takes the terminal back and rewrites the line discipline on **every** outcome
+including a stop. What it rewrites is `mode_after_child`: cooked while a line or a note
+handler is running (`Env.line_running`, set by the REPL), the prompt's mode otherwise.
+On entry it writes `CHILD_MODE` only when neither is, since the job is already running
+and may have set modes of its own. No note forwarding happens on this path. Every job-control arm
 is inert while `job_control` is `None`, so the console path is unchanged by the
 existence of the other one.
 
@@ -358,7 +372,7 @@ through `note_class_for_name`, where any `tty:`-prefixed name (`tty:susp`,
 'tty:susp'` masks the whole tty family — matched by prefix rather than by
 enumerating the five, because before this arm existed that exact `mask note
 'tty:susp'` parsed, ran its body, and masked nothing. `term` maps to its own
-`NoteClass::Term` (2026-10-13).
+`NoteClass::Term` (2026-10-13), and `usr1` and `usr2` to theirs (2026-11-02).
 
 ### `kill` sends `term` by default (2026-10-13)
 
@@ -414,7 +428,7 @@ their glob metas: a quoted `'*'` in a `case` arm is still a wildcard (Caveats).
 
 ### The recursion bound is ONE counter with two entry points
 
-`EVAL_MAX_DEPTH` (64) bounds the eval stack the way the parser's three counters
+`EVAL_MAX_DEPTH` (64) bounds the eval stack the way the parser's counters
 bound the parse stack — but here a single counter is the deliberate choice, and
 the reason is written at both charge sites: *"Shares Env's eval-depth counter
 with eval_block so the bound holds across mixed function/source/subst nesting."*
@@ -422,6 +436,19 @@ A shell mixes its recursion shapes in one expression (`fn f { echo $(f) }`
 recurses through a function call, a substitution and a block on each turn), so
 per-shape counters would each stay under their own bound while the stack
 overflowed anyway. See Prosecution for what that buys and what it costs.
+
+What the counter cannot see is the expression between two levels. The parser allows one
+60 groups of 250 operators deep, and evaluating it takes 6575 KiB in the measured host
+build, against 8 MiB. So `eval_expr`, `eval_statement` and the counter's own entry also
+ask `crate::stack` ([[sub-utopia-parser]] has the check) and answer `RecursionLimit`.
+`eval_statement` needs its own because a case arm's statement reaches it again with no
+block in between. A glob's walk is a worklist since the same day: a long pattern over a
+deep tree costs heap, and no open directory waits on a descent.
+A function's body and a note handler are `Rc`s shared with the tree, since copying one
+recurses with no check at all. A positional reads only the innermost frame a call bound `*`
+in, so a body given fewer arguments than its caller reads empty, not the caller's. A `^`
+stops at 64 MiB of product with `ListTooLong`: running out of memory ends whoever touches the
+next page.
 
 ## Data structures
 
@@ -494,7 +521,9 @@ recursion is a message and a prompt rather than a dead shell.
 Not a measured surface. One deliberate cost control: the loop interrupt poll is
 strided (every 128 iterations) so a hot pure-eval loop does not pay a `try_read`
 syscall per turn, bounding Ctrl-C latency to a handful of iterations instead of
-one.
+one. A function call polls on the same stride, because a body recursing through `try` takes exponential time with no loop in it.
+
+`Env` marks the count of writes to `$errstr` as each statement begins. The REPL prints `$errstr` only if it was written since that mark, so an error that wrote nothing prints its own kind and not an earlier statement's text.
 
 ## Prosecution
 
@@ -566,6 +595,13 @@ one.
   `docs/UT-NORA-ERGONOMICS.md`.
 
 ## Caveats
+
+- **The `backend` half's tests run (2026-11-04).** `expr`, `stmt`, `env` and `repl` hold
+  69 tests that no machine had compiled. They run in `tools/test-rust.sh`'s `host-test`
+  pass, against libthyla-rs's ENOSYS stubs, so a pass there means the test took no real
+  syscall. Three failed on their first run, and each stood for documented syntax that did
+  not parse ([[sub-utopia-parser]]). The evaluator gained rc's `~`, any element against any
+  pattern, and an index in a command word.
 
 - **OPEN, the operator's vote (2026-09-23): a QUOTED glob meta in a `case` arm
   or a `matches` is still a wildcard.** `case $x { '*' => ... }` matches every

@@ -19,7 +19,9 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
+#include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
+#include "../mm/phys.h"
 #include "../mm/slub.h"
 
 // Claim table. At v1.0 P4-Ib a static array bounds the number of
@@ -41,6 +43,7 @@ static u64               g_mmio_created;
 static u64               g_mmio_live;
 static bool              g_mmio_initialized;
 
+#ifdef KERNEL_TESTS
 u64 kobj_mmio_total_created(void) {
     return __atomic_load_n(&g_mmio_created, __ATOMIC_RELAXED);
 }
@@ -48,6 +51,7 @@ u64 kobj_mmio_total_created(void) {
 u64 kobj_mmio_live_count(void) {
     return __atomic_load_n(&g_mmio_live, __ATOMIC_RELAXED);
 }
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // Init.
@@ -138,7 +142,14 @@ struct KObj_MMIO *kobj_mmio_create(u64 pa, size_t size) {
     // the syscall entry point instead so a malformed userspace request
     // gets a clean -1 instead of a kernel termination. Mirrors
     // `mmu_map_mmio`'s IPS check at mmu.c:668.
-    if ((pa + size - 1) >> 40)            return NULL;
+    // (2026-11-10: the bound is the size the CPU implements where that is
+    // smaller, since such a leaf takes an address size fault instead.)
+    if ((pa + size - 1) >> mmu_pa_bits()) return NULL;
+    // A device window is never the machine's memory bank. The reservations
+    // below keep a claim off the kernel's devices; this keeps it off the
+    // kernel's memory, which a holder of the broad allowance could otherwise
+    // map as if it were one.
+    if (phys_range_touches_ram(pa, size)) return NULL;
 
     struct KObj_MMIO *k = kmalloc(sizeof(*k), KP_ZERO);
     if (!k) return NULL;
@@ -263,10 +274,6 @@ void kobj_mmio_unref(struct KObj_MMIO *k) {
     }
 }
 
-void kobj_mmio_destroy(struct KObj_MMIO *k) {
-    kobj_mmio_unref(k);
-}
-
 // =============================================================================
 // R10 F154 (P1) close: kernel-MMIO reservation.
 // =============================================================================
@@ -319,7 +326,6 @@ static void reserve_kernel_range(u64 pa, size_t size, const char *what) {
     uart_puts(" size="); uart_puthex64((u64)size); uart_puts("\n");
 }
 #ifdef KERNEL_TESTS
-bool kobj_mmio_test_reservation_union(void);
 bool kobj_mmio_test_reservation_union(void) {
     struct mmio_claim claims[KOBJ_MMIO_MAX];
     for (size_t i = 0; i < sizeof(claims); i++) ((volatile u8 *)claims)[i] = 0;
@@ -474,16 +480,7 @@ void kobj_mmio_reserve_kernel_ranges(void) {
     // configuration drift, ECAM enumeration interference).
 }
 
-int kobj_mmio_kernel_reserved_count(void) {
-    int n = 0;
-    irq_state_t s = spin_lock_irqsave(&g_mmio_lock);
-    for (int i = 0; i < KOBJ_MMIO_MAX; i++) {
-        if (g_mmio_claims[i].owner == KOBJ_MMIO_KERNEL_RESERVED) n++;
-    }
-    spin_unlock_irqrestore(&g_mmio_lock, s);
-    return n;
-}
-
+#ifdef KERNEL_TESTS
 bool kobj_mmio_pa_claimed(u64 pa, size_t size) {
     if (size == 0) return false;
     if (size > (u64)-1 - pa) return false;  // overflow ⇒ caller mis-use
@@ -492,3 +489,4 @@ bool kobj_mmio_pa_claimed(u64 pa, size_t size) {
     spin_unlock_irqrestore(&g_mmio_lock, s);
     return claimed;
 }
+#endif // KERNEL_TESTS

@@ -1,4 +1,3 @@
-#include <thylacine/seat.h>
 // Process descriptor management (P2-A) + rfork/exits/wait lifecycle (P2-D).
 //
 // Per ARCHITECTURE.md §7.2 + §7.4 + §7.9. P2-A established the bare
@@ -7,10 +6,8 @@
 // initial Thread; exits transitions Proc to ZOMBIE; wait_pid reaps
 // zombie children.
 //
-// At v1.0 P2-D, only RFPROC is supported in rfork — territory, fd
-// table, address space, credentials, etc. land in subsequent P2 sub-
-// chunks. Multi-thread Procs and the Linux clone() flag translation
-// land at Phase 5+ with the syscall surface.
+// rfork takes RFPROC or RFPROC|RFMEM (ARCH 7.4). A thread is not an rfork:
+// see SYS_THREAD_SPAWN and vivarium's clone arms.
 //
 // Bootstrap order (kernel/main.c calls in this order):
 //   1. slub_init      — kmem_cache_create can allocate now
@@ -26,6 +23,7 @@
 #include <thylacine/env.h>
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/handle.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/notes.h>
@@ -36,9 +34,12 @@
 #include <thylacine/poll.h>        // child_waiters multi-waiter reap (#344)
 #include <thylacine/territory.h>
 #include <thylacine/proc.h>
+#include <thylacine/perm.h>
+#include <thylacine/pts.h>
 #include <thylacine/dtb.h>
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>
+#include <thylacine/seat.h>
 #include <thylacine/smp.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/syscall.h>     // IM-1: SYS_CONSOLE_EPISODE_ARM / _END (the op ABI)
@@ -46,6 +47,7 @@
 #include <thylacine/torpor.h>
 #include <thylacine/types.h>
 #include <thylacine/virtio.h>
+#include <thylacine/visibility.h>
 #include <thylacine/vivarium.h>  // viv_sigtab_reset -- exec resets dispositions in place
 #include <thylacine/vma.h>
 #include <thylacine/weft.h>
@@ -58,19 +60,7 @@
 #include "../arch/arm64/uart.h"
 #include "../mm/phys.h"           // B-1a': capacity_pool_pages (the default budget)
 #include "../mm/slub.h"
-
-// Declared here rather than by including <thylacine/vivarium.h> ON PURPOSE.
-// `struct viv_sigtab` stays INCOMPLETE in this file (proc.h forward-declares
-// it), so proc.c can hold the pointer and hand it to vivarium.c but cannot
-// reach into the layout -- which is what keeps exec's disposition reset a
-// single call to the owning module instead of a field walk that drifts from it.
-// The three are the phenotype's fork/exec signal-state rule (ARCH 7.6, POSIX):
-// rfork copies the table (viv_sigtab_clone_into: the child gets its OWN
-// table, or NULL when the parent has none), execve resets CAUGHT rows only
-// (viv_sigtab_reset_caught: SIG_IGN survives), and the native full reset stays.
-void viv_sigtab_reset(struct viv_sigtab *tab);
-void viv_sigtab_reset_caught(struct viv_sigtab *tab);
-int  viv_sigtab_clone_into(struct Proc *child, const struct Proc *parent);
+#include <thylacine/addrspace.h>
 
 static struct kmem_cache *g_proc_cache;
 static struct Proc       *g_kproc;
@@ -85,21 +75,18 @@ static struct Proc       *g_kproc;
 // the lock-free accessor proc_init_proc() pairs acquire with the
 // store-release.
 static struct Proc       *g_init_proc;
-// R6-A F107: u32 (was int). Signed-overflow on `int` atomic_fetch_add at
-// INT_MAX is UB per C11 5.1.2.4; u32 has defined modular wrap. Cast to
-// int at p->pid assignment with an INT_MAX guard so the public PID type
-// stays signed (sentinel -1 for errors). v1.0 doesn't approach overflow
-// (test PIDs reach low thousands), but the discipline future-proofs
-// against long-running systems and uniformly with R5-H F90's u32-wrap-
-// correct-but-type-fragile concern for g_try_steal_rotate.
-static u32                g_next_pid = 0;
+// The one id space Procs and threads draw from (proc_id_alloc): the next id
+// to hand out. A refused draw leaves it where it is, and it never moves past
+// PROC_ID_LAST + 1.
+static u64                g_next_id;
+static bool               g_init_id_taken;
 static u64                g_proc_created;
 static u64                g_proc_destroyed;
 
 // P5-corvus-srv: monotonic source of per-Proc `stripes` identity tags.
 // A u64 — incremented once per Proc creation, it cannot wrap in any
-// physically realizable runtime (unlike g_next_pid's u32, which carries
-// an explicit INT_MAX guard). Value 0 is never handed out: stripes == 0
+// physically realizable runtime (unlike the pid, which must fit an int and
+// so ends at PROC_ID_LAST). Value 0 is never handed out: stripes == 0
 // is the reserved fail-closed sentinel. proc_init seeds it to 1.
 static u64                g_next_stripes;
 
@@ -122,18 +109,23 @@ static u32                g_next_legate_scope;
 //
 // LOCK ORDER:
 //
-//   `exits()` holds proc_table_lock through the wake of parent's
-//   child_waiters — poll_waiter_list_wake takes the list lock (nested)
-//   then, for each registered waiter, sets pw->ready and signals that
-//   waiter's private rendez. Order: proc_table_lock → list → rendez.
+//   An event under proc_table_lock that wakes a child_waiters (a child's
+//   death, an adopted zombie, an exec's vfork release, a stop, a continue,
+//   a birth-hold change) does not walk the list there: the lock is IRQSAVE,
+//   so the walk would keep the CPU masked for as many hooks as the list
+//   holds, however poll_waiter_list_wake batches it. It OWES the walk
+//   (proc_wake_or_owe chains the list's child_owed on the holder's
+//   table_owed) and proc_table_lock_release walks it. Order: proc_table_lock
+//   → list for the walk's begin; list → rendez for the walk, unlocked.
 //
-//   This bracketing is REQUIRED to defeat a self-audit-found race:
-//   without it, between exits's release of proc_table_lock and exits's
-//   call to poll_waiter_list_wake(&parent->child_waiters), the parent
-//   could be reaped + freed by the grandparent's wait_pid (which also
-//   takes proc_table_lock — but acquires AFTER our release, blocking us
-//   not at all). Holding proc_table_lock through the wake ensures the
-//   parent stays alive until the wake completes.
+//   The walk used to run under the lock to defeat a self-audit-found race:
+//   between exits's release of proc_table_lock and its wake, the parent
+//   could be reaped + freed by the grandparent's wait_pid (which takes
+//   proc_table_lock AFTER our release, blocking us not at all). The owed
+//   walk's bookmark defeats it now (specs/poll_owed.tla): the release lists
+//   it at the head of the list while still holding the lock, the reap
+//   (proc_unlink_child, under the lock) cancels the Proc's owed walks, and
+//   proc_free waits for every bookmark to leave its lists.
 //
 //   #344 (the multi-waiter lift). wait_pid_for no longer sleeps on a
 //   single-waiter `child_done` Rendez with a `wait_pid_cond` that walks
@@ -144,10 +136,10 @@ static u32                g_next_legate_scope;
 //   design fought, on three grounds:
 //
 //     (1) Acyclic by construction. The register (poll_waiter_list_-
-//         register) and the wake (poll_waiter_list_wake) both run UNDER
-//         proc_table_lock and take the list lock nested inside it:
+//         register) and the owed walk's begin (poll_owed_begin) both run
+//         UNDER proc_table_lock and take the list lock nested inside it:
 //         proc_table_lock → list. The rendez lock is taken strictly
-//         INSIDE the list-locked wake (list → rendez) and, separately,
+//         INSIDE the list-locked walk (list → rendez) and, separately,
 //         by a parked Thread's own sleep cond-check (rendez only). NO
 //         path takes the rendez lock then acquires proc_table_lock, so
 //         proc_table_lock → list → rendez has no cycle. The old
@@ -168,8 +160,9 @@ static u32                g_next_legate_scope;
 //         discipline). The no-zombie scan AND the poll_waiter_list_-
 //         register run in ONE proc_table_lock critical section. A child
 //         that becomes ZOMBIE *after* that section must take proc_table_-
-//         lock (after our release), so it finds our already-registered
-//         waiter and sets pw->ready + wakes — the parked Thread re-scans
+//         lock (after our release), so the walk it owes begins behind our
+//         already-registered waiter, sets pw->ready + wakes — the parked
+//         Thread re-scans
 //         and reaps. A child that became ZOMBIE *before* our scan is seen
 //         by the scan directly. `pw->ready` is only the wake RELAY; the
 //         re-scan is the readiness truth, so a spurious/non-matching wake
@@ -188,24 +181,38 @@ static u32                g_next_legate_scope;
 // CASCADING-EXITS RACE (R5-H F75):
 //   Without this lock, parent A's `proc_reparent_children` walk could
 //   rewrite child B's `parent` pointer concurrently with B's `exits()`
-//   reading the same field at `poll_waiter_list_wake(&p->parent->child_-
-//   waiters)`. If B holds the stale (pre-reparent) pointer in a register
+//   reading the same field at `proc_wake_or_owe(&p->parent->child_-
+//   owed)`. If B holds the stale (pre-reparent) pointer in a register
 //   and A's subsequent ZOMBIE + parent-wake chain causes A to be reaped +
 //   freed before B's wake line fires, B accesses freed-A → UAF on the
-//   wait list. This lock serializes A's mutation with B's read; the
-//   wake-inside-lock structure additionally prevents the
-//   reaped-between-release-and-wake variant.
+//   wait list. This lock serializes A's mutation with B's read; the owed
+//   walk's bookmark, listed before the lock drops and awaited by
+//   proc_free, additionally prevents the reaped-between-release-and-wake
+//   variant.
 //
 // SPIN_LOCK_IRQSAVE used uniformly: at v1.0 P3-A, no IRQ handler
 // modifies Proc lineage state, but the discipline future-proofs against
 // notes/signals (Phase 5+) that may surface from IRQ context.
 static spin_lock_t g_proc_table_lock = SPIN_LOCK_INIT;
+// The lock's holder, written by the holder alone, inside the lock: a thread
+// that reads itself here holds it (proc_wake_or_owe). Only
+// proc_table_lock_acquire / _release take and drop the lock, so this stays
+// true; NULL for a holder with no thread (early boot).
+static struct Thread *g_proc_table_holder;
+
+VISIBLE_IF_KERNEL_TESTS
+u32 proc_default_page_budget(void);
 
 // Initialize a freshly-allocated Proc descriptor. Caller has already
 // passed KP_ZERO to kmem_cache_alloc, so all fields are zero/NULL on
 // entry; this only sets the non-zero-default values.
 static void proc_init_fields(struct Proc *p, int pid) {
     p->magic = PROC_MAGIC;
+    // rfork_internal overwrites it with the parent's; a Proc with neither is the boot
+    // account's, never a null sponsor.
+    p->account = account_root();
+    account_ref(p->account);
+    spin_lock_init(&p->srv_post_lock);
     p->pid   = pid;
     // PTY-1a: a parentless Proc is its own session + group leader (sid =
     // pgid = pid). rfork_internal overwrites both with the parent's (a
@@ -221,10 +228,12 @@ static void proc_init_fields(struct Proc *p, int pid) {
     // fault in a single anon page. rfork_internal overwrites it with the
     // parent's.
     p->page_budget = proc_default_page_budget();
+    p->thread_budget = proc_default_thread_budget();   // likewise; 0 would admit no thread
     // M8: the same chokepoint, for the same reason -- KP_ZERO's 0 is the widest
     // creation mask. rfork_internal overwrites it with the parent's.
     p->umask = PROC_UMASK_DEFAULT;
     poll_waiter_list_init(&p->child_waiters);   // #344: multi-waiter child-reap
+    poll_owed_init(&p->child_owed, &p->child_waiters);
     // P3-Bcb: pgtable_root + context_id left at 0 by KP_ZERO. proc_alloc
     // (post-phys_init) installs a real pgtable_root and leaves context_id 0
     // for the rolling allocator to stamp at first switch; proc_init (kproc,
@@ -243,7 +252,7 @@ void proc_init(void) {
     g_proc_cache = kmem_cache_create("proc",
                                      sizeof(struct Proc),
                                      8,
-                                     KMEM_CACHE_PANIC_ON_FAIL);
+                                     0);
     if (!g_proc_cache) {
         extinction("kmem_cache_create(proc) returned NULL");
     }
@@ -285,7 +294,8 @@ void proc_init(void) {
     // load side (proc_total_created) may be observed from secondary CPUs
     // post-bring-up; using atomic ops uniformly avoids torn-read hazards.
     __atomic_fetch_add(&g_proc_created, 1u, __ATOMIC_RELAXED);
-    g_next_pid = 1u;       // R6-A F107: u32 (was int).
+    // 0 is kproc's and its boot thread's; 1 waits for init (rfork_init).
+    __atomic_store_n(&g_next_id, (u64)PROC_ID_INIT + 1u, __ATOMIC_RELAXED);
 
     // P5-corvus-srv: seed the stripes counter at 1 (0 is the reserved
     // fail-closed sentinel) and stamp kproc with the first tag. kproc
@@ -330,12 +340,12 @@ struct Proc *kproc(void) {
 // runs before proc_link_child publishes the child), so this cannot recurse.
 void proc_set_exe_path(struct Proc *p, struct Path *path) {
     if (!p) return;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Path *old = p->exe_path;
     path_ref(path);        // NULL-safe
     p->exe_path = path;
     path_unref(old);       // NULL-safe
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 
 // 2B-F3: publish `p` as init (the orphan-adopter). Called once per boot
@@ -346,14 +356,15 @@ void proc_set_exe_path(struct Proc *p, struct Path *path) {
 void proc_publish_init(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC)
         extinction("proc_publish_init: NULL or corrupted Proc");
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     bool dup = (g_init_proc != NULL);
     if (!dup)
         __atomic_store_n(&g_init_proc, p, __ATOMIC_RELEASE);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     if (dup) extinction("proc_publish_init: init already published");
 }
 
+#ifdef KERNEL_TESTS
 // Lock-free accessor (tests, diagnostics). Acquire pairs with the
 // publish/clear store-release; NULL means "init not up" (pre-joey boot,
 // or init died -- both fall back to kproc as the orphan-adopter).
@@ -364,37 +375,65 @@ struct Proc *proc_init_proc(void) {
 struct Proc *proc_alloc(void) {
     return proc_alloc_in(NULL, proc_default_page_budget());
 }
+#endif // KERNEL_TESTS
 
 // B-1a' (ARCH 6.5 "Capacity, and the I-32 default"; proc.h): both figures are
 // the user pool. Two names because they are two decisions -- what a Proc
 // starts with, and what a spawn may raise it to -- that happen to coincide.
-u32 proc_default_page_budget(void)  { return capacity_pool_pages(); }
+VISIBLE_IF_KERNEL_TESTS u32 proc_default_page_budget(void)  { return capacity_pool_pages(); }
 u32 proc_page_budget_hard_max(void) { return capacity_pool_pages(); }
+u32 proc_thread_budget_hard_max(void) { return capacity_pool_pages() / THREAD_POOL_PAGES; }
+u32 proc_default_thread_budget(void) {
+    u32 max = proc_thread_budget_hard_max();
+    return max < PROC_THREAD_BUDGET_DEFAULT ? max : PROC_THREAD_BUDGET_DEFAULT;
+}
 
-// The next pid, or -1 once the space is spent. Pids are never recycled
-// (session_hangup_cb's isolation leans on it), so the counter is cumulative
-// and a spawn loop walks it toward INT_MAX; spent is a refusal, never an
-// extinction (I-32). Saturating instead of wrapping keeps -1 the sentinel and
-// every pid unique.
-static int alloc_next_pid(void) {
-    u32 cur = __atomic_load_n(&g_next_pid, __ATOMIC_RELAXED);
+// Ids are never recycled (a stale pid or tid never names another Proc or
+// thread; session_hangup_cb's isolation leans on it), so the counter is
+// cumulative and a spawn or create/join loop walks it toward the end of the
+// positive ints in hours; spent is a refusal the creator reports, never an
+// extinction (I-32). A user's draw stops PROC_ID_TCB_TAIL short of the end
+// and leaves the counter unmoved when refused, so no churn of a user's can
+// spend the ids the TCB spawns with (ARCH 7.3.4).
+int proc_id_alloc(bool exempt) {
+    u64 last = exempt ? PROC_ID_LAST : PROC_ID_USER_LAST;
+    u64 id = __atomic_load_n(&g_next_id, __ATOMIC_RELAXED);
     do {
-        if (cur >= 0x7fffffffu) return -1;
-    } while (!__atomic_compare_exchange_n(&g_next_pid, &cur, cur + 1u, true,
+        if (id > last) return -1;
+    } while (!__atomic_compare_exchange_n(&g_next_id, &id, id + 1u, true,
                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    return (int)cur;
+    return (int)id;
+}
+
+bool proc_id_space_spent(bool exempt) {
+    return __atomic_load_n(&g_next_id, __ATOMIC_RELAXED) >
+           (exempt ? PROC_ID_LAST : PROC_ID_USER_LAST);
 }
 
 #ifdef KERNEL_TESTS
-// Test hook (the *_for_test convention; absent from the header): replace the
-// pid counter, returning the old value.
-u32 proc_pid_counter_swap_for_test(u32 v);
-u32 proc_pid_counter_swap_for_test(u32 v) {
-    return __atomic_exchange_n(&g_next_pid, v, __ATOMIC_RELAXED);
+// Test hook: replace the id counter, returning the old value, so a test can
+// park it at the end of the space and restore it afterwards.
+u64 proc_id_counter_swap_for_test(u64 v) {
+    return __atomic_exchange_n(&g_next_id, v, __ATOMIC_RELAXED);
 }
 #endif
 
+VISIBLE_IF_KERNEL_TESTS
+void proc_free(struct Proc *p);
+static struct Proc *proc_alloc_id(struct AddrSpace *share, u32 page_budget, int id,
+                                  bool exempt);
+
+#ifdef KERNEL_TESTS
 struct Proc *proc_alloc_in(struct AddrSpace *share, u32 page_budget) {
+    return proc_alloc_id(share, page_budget, 0,
+                         proc_resource_exempt(current_thread()->proc));
+}
+#endif
+
+// `id` 0 draws the pid from the id space, as a TCB creator's draw when
+// `exempt`; PROC_ID_INIT is init's, taken once.
+static struct Proc *proc_alloc_id(struct AddrSpace *share, u32 page_budget, int id,
+                                  bool exempt) {
     if (!g_proc_cache) extinction("proc_alloc before proc_init");
     struct Proc *p = kmem_cache_alloc(g_proc_cache, KP_ZERO);
     if (!p) return NULL;
@@ -442,8 +481,10 @@ struct Proc *proc_alloc_in(struct AddrSpace *share, u32 page_budget) {
     // as->context_id, so one space is one ASID however many Procs hold it, and
     // I-31 needs nothing new.
     if (share) {
-        addrspace_ref(share);
-        p->as = share;
+        // Private-ring guard and this owner reservation use the same AS lock.
+        // A check of owner_count before allocation would race a ring setup.
+        // On refusal leave as NULL for the ordinary unpublished rollback below.
+        if (addrspace_try_ref(share)) p->as = share;
     } else {
         // I-32 (A): seed the new space's enforced cap from the CALLER's
         // authorization, passed in rather than read off the half-built Proc.
@@ -499,9 +540,9 @@ struct Proc *proc_alloc_in(struct AddrSpace *share, u32 page_budget) {
     // other state.
     //
     // R6-A F107: the public PID type stays signed (`int`) so -1 remains the
-    // error sentinel. A spent pid space is a refusal through the same rollback
-    // as any other failure here (alloc_next_pid saturates; it never wraps).
-    int pid = alloc_next_pid();
+    // error sentinel. A spent id space is a refusal through the same rollback
+    // as any other failure here.
+    int pid = id ? id : proc_id_alloc(exempt);
     if (pid < 0) {
         p->state = PROC_STATE_ZOMBIE;
         proc_free(p);
@@ -561,8 +602,8 @@ struct Proc *proc_alloc_in(struct AddrSpace *share, u32 page_budget) {
 // the quiescence argument is live_peers == 0 (every peer has committed
 // EXITING, whose residual execution never touches the table, and no new
 // peer can spawn without a RUNNING thread); at proc_free all threads are
-// reaped; at exec the caller is the Proc's one live thread (proc_exec_alone,
-// re-checked under g_proc_table_lock at the swap). Returns the device count
+// reaped; at exec the caller is the Proc's one thread (proc_exec_claim,
+// re-checked under p->threads_lock at the swap). Returns the device count
 // for the regression tests.
 //
 // RESIDUAL (round-3 F1, trust-envelope): a driver that FULLY releases its
@@ -636,15 +677,14 @@ int addrspace_quiesce_mapped_devices(struct AddrSpace *as) {
     if (!as) return 0;
     int reset = 0;
     // The walk reads the list without its lock, and the weft reaper is the one
-    // cross-Proc writer of it: it unmaps under the lock, reaches a space only
-    // through a live Proc's `->as` under g_proc_table_lock, and skips a Proc that
-    // is non-ALIVE, or in its exit close while holding the space alone (both read
-    // under that lock). Every caller is in one of those cases or past them: the
-    // exit close walks only a space it holds alone, exec has swapped `->as` off
-    // the space, and at the last reference no Proc names it. So no new unmap
-    // starts here, and taking and dropping the lock waits out one already under
-    // way.
+    // cross-Proc writer of it: it unmaps under the lock, and only while
+    // `quiesced` is clear, which it reads under that lock. Setting the flag
+    // under the lock therefore waits out an unmap already under way and keeps
+    // every later one out. Every caller walks a space no other owner holds (the
+    // exit close and the reap read one owner; at the last owner none is left),
+    // so nothing else here wants the list again before its drain.
     spin_lock(&as->lock);
+    as->quiesced = true;
     spin_unlock(&as->lock);
     for (struct Vma *v = as->vmas; v; v = v->next) {
         struct Burrow *b = v->burrow;
@@ -665,6 +705,7 @@ int addrspace_quiesce_mapped_devices(struct AddrSpace *as) {
     return reset;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 int proc_quiesce_owned_devices(struct Proc *p) {
     if (!p) return 0;
     int reset = quiesce_fd_devices(p->handles);
@@ -710,22 +751,19 @@ int proc_quiesce_owned_devices(struct Proc *p) {
     // addrspace_unref therefore repeats it before the drain frees anything; this
     // call stays for what must be quiet before this Proc's own handles close, since
     // a DMA buffer held only by a handle frees at that close.
-    if (addrspace_ref_count(p->as) == 1)
+    if (addrspace_owner_count(p->as) == 1)
         reset += addrspace_quiesce_mapped_devices(p->as);
     return reset;
 }
 
 #ifdef KERNEL_TESTS
 // Devices reset by exec's walk (a), summed over every exec, and the stamp of its
-// latest run (the *_for_test convention: extern-declared by the harness).
-u64 addrspace_teardown_stamp(void);
+// latest run.
 static u64 g_exec_device_resets;
 static u64 g_exec_walk_a_seq;
-u64 proc_exec_device_resets_for_test(void);
 u64 proc_exec_device_resets_for_test(void) {
     return __atomic_load_n(&g_exec_device_resets, __ATOMIC_ACQUIRE);
 }
-u64 proc_exec_walk_a_seq_for_test(void);
 u64 proc_exec_walk_a_seq_for_test(void) {
     return __atomic_load_n(&g_exec_walk_a_seq, __ATOMIC_ACQUIRE);
 }
@@ -746,6 +784,7 @@ static void addrspace_record_holder(struct AddrSpace *as, const struct Proc *p) 
                       __ATOMIC_RELAXED);
 }
 
+VISIBLE_IF_KERNEL_TESTS
 void proc_free(struct Proc *p) {
     if (!p)                       extinction("proc_free(NULL)");
     // Magic check catches double-free and corrupt-Proc passes. SLUB's
@@ -755,12 +794,22 @@ void proc_free(struct Proc *p) {
     if (p == g_kproc)             extinction("proc_free attempted on kproc");
     if (p->thread_count)          extinction("proc_free with live threads (caller must drain)");
     if (p->threads)               extinction("proc_free with non-NULL threads list");
+    if (p->live_threads)          extinction("proc_free with live_threads != 0");
     if (p->children)              extinction("proc_free with live children (caller must reap or re-parent)");
     // P2-D: state must be ZOMBIE (came through exits) — no other path
     // legitimately reaches proc_free in the lifecycle. ALIVE means we
     // forgot exits; INVALID means we're freeing an uninitialized Proc.
     if (p->state != PROC_STATE_ZOMBIE)
         extinction("proc_free of non-ZOMBIE Proc (lifecycle violation)");
+
+    // specs/poll_owed.tla Free. The reap cancelled the walks owed to this
+    // Proc's lists (an unpublished Proc never owed one) and no event can reach
+    // it now; the walks begun before the reap keep a bookmark on its lists
+    // until they finish, and nothing below may run until then.
+    if (p->child_owed.chain || (p->notes && p->notes->owed.chain))
+        extinction("proc_free of a Proc still owed a hook walk (the reap did not cancel it)");
+    poll_waiter_list_await_unmarked(&p->child_waiters);
+    if (p->notes) poll_waiter_list_await_unmarked(&p->notes->poll_list);
 
     // RW-7 R3-F1: stop any virtio device this Proc drove BEFORE vma_drain /
     // handle_table_free free its KObj_DMA pages back to the buddy (a still-
@@ -770,6 +819,7 @@ void proc_free(struct Proc *p) {
     // quiesce + NULL the table); this does real work only for the direct
     // `state=ZOMBIE; proc_free()` orphan/rollback paths whose table is
     // still intact (round-2 F4).
+    srv_proc_exit_notify(p); // also covers construction/rollback frees
     proc_quiesce_owned_devices(p);
 
     // Every proc_free that does not follow a reap frees a Proc that was never
@@ -876,24 +926,28 @@ void proc_free(struct Proc *p) {
     p->sigtab = NULL;
 
     // VIVARIUM V-5: release the per-Proc Linux socket table, same discipline.
-    // A socket's ctl/data Spoors live in the handle table, and the table's own
-    // cached readiness Spoors (NP-5) were released with it at exit
-    // (proc_close_handles_at_exit). On the direct `state=ZOMBIE; proc_free()`
-    // paths that never ran that close, any still cached are clunked here, with
-    // the same Tclunk the handle_table_free above sends there.
+    // A socket's ctl/data Spoors live in the handle table, and the Spoors the
+    // rows hold -- the readiness cache (NP-5) and each socket()-born row's ctl
+    // identity -- were released with it at exit (proc_close_handles_at_exit).
+    // On the direct `state=ZOMBIE; proc_free()` paths that never ran that close,
+    // any still held are clunked here, with the same Tclunk the
+    // handle_table_free above sends there.
     viv_socktab_free(p->socktab);
     p->socktab = NULL;
 
     // (The address space was released above, before handle_table_free -- see
     // the P3-Da comment there for why that ordering, and addrspace.h for why
     // dropping the page table needs no TLB maintenance.)
+    account_unref(p->account);
     kmem_cache_free(g_proc_cache, p);
     // R5-H F79: atomic counter bump.
     __atomic_fetch_add(&g_proc_destroyed, 1u, __ATOMIC_RELAXED);
 }
 
 u64 proc_total_created(void)   { return __atomic_load_n(&g_proc_created, __ATOMIC_RELAXED); }
+#ifdef KERNEL_TESTS
 u64 proc_total_destroyed(void) { return __atomic_load_n(&g_proc_destroyed, __ATOMIC_RELAXED); }
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // P4-C: Proc lookup for devproc (by pid + iterate-all).
@@ -927,9 +981,9 @@ static struct Proc *proc_find_by_pid_walk(struct Proc *root, int pid) {
 }
 
 struct Proc *proc_find_by_pid(int pid) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *p = proc_find_by_pid_walk(kproc(), pid);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return p;
 }
 
@@ -945,9 +999,9 @@ static int proc_for_each_walk(struct Proc *root,
 }
 
 int proc_for_each(int (*callback)(struct Proc *p, void *arg), void *arg) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     int rv = proc_for_each_walk(kproc(), callback, arg);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return rv;
 }
 
@@ -967,9 +1021,9 @@ int proc_for_each(int (*callback)(struct Proc *p, void *arg), void *arg) {
 // translation.
 int proc_parent_pid(struct Proc *p) {
     if (!p) return 0;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     int ppid = p->parent ? p->parent->pid : 0;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return ppid;
 }
 
@@ -1012,14 +1066,17 @@ static int pgrp_exists_cb(struct Proc *q, void *arg) {
 // the caller was its leader (wired at PTY-1d).
 int proc_setsid(struct Proc *p) {
     if (!p) return -1;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     if (p->pgid == (u32)p->pid) {
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+        proc_table_lock_release(s);
         return -T_E_ACCES;              // POSIX EPERM: already a group leader
     }
+    struct pts_wakes wakes = { .n = 0 };
+    pts_interaction_invalidate_locked(p, false, &wakes);
     p->sid  = (u32)p->pid;
     p->pgid = (u32)p->pid;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
+    pts_interaction_wake(&wakes);
     return p->pid;
 }
 
@@ -1038,7 +1095,7 @@ int proc_setsid(struct Proc *p) {
 int proc_setpgid(struct Proc *self, int pid, int pgid) {
     if (!self) return -1;
     if (pgid < 0) return -T_E_INVAL;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *target = NULL;
     if (pid == 0 || pid == self->pid) {
         target = self;
@@ -1048,23 +1105,26 @@ int proc_setpgid(struct Proc *self, int pid, int pgid) {
         }
     }
     if (!target || target->state != PROC_STATE_ALIVE) {
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+        proc_table_lock_release(s);
         return -T_E_SRCH;
     }
     if (target->sid != self->sid || (u32)target->pid == target->sid) {
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+        proc_table_lock_release(s);
         return -T_E_ACCES;
     }
     u32 want = (pgid == 0) ? (u32)target->pid : (u32)pgid;
     if (want != (u32)target->pid) {
         struct pgrp_scan_ctx ctx = { .pgid = want, .sid = self->sid };
         if (!proc_for_each_walk(kproc(), pgrp_exists_cb, &ctx)) {
-            spin_unlock_irqrestore(&g_proc_table_lock, s);
+            proc_table_lock_release(s);
             return -T_E_ACCES;          // POSIX EPERM: no such group in session
         }
     }
+    struct pts_wakes wakes = { .n = 0 };
+    pts_interaction_invalidate_locked(target, false, &wakes);
     target->pgid = want;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
+    pts_interaction_wake(&wakes);
     return 0;
 }
 
@@ -1077,19 +1137,19 @@ int proc_setpgid(struct Proc *self, int pid, int pgid) {
 // the same lock, so the deref is safe).
 int proc_getpgid(struct Proc *self, int pid) {
     if (!self) return -1;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *target = (pid == 0) ? self : proc_find_by_pid_walk(kproc(), pid);
     int rv = target ? (int)target->pgid : -T_E_SRCH;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return rv;
 }
 
 int proc_getsid(struct Proc *self, int pid) {
     if (!self) return -1;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *target = (pid == 0) ? self : proc_find_by_pid_walk(kproc(), pid);
     int rv = target ? (int)target->sid : -T_E_SRCH;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return rv;
 }
 
@@ -1127,6 +1187,10 @@ static void proc_unlink_child(struct Proc *parent, struct Proc *child) {
     }
     child->sibling = NULL;
     child->parent  = NULL;
+    // specs/poll_owed.tla Unlink: no walk begins on a reaped Proc. Its threads
+    // are gone, so the walks owed to its lists owe no hook anything.
+    poll_owed_cancel(&child->child_owed);
+    if (child->notes) poll_owed_cancel(&child->notes->owed);
     // #65 (I-32): keep child_count == list length. Guarded so a (corruption-
     // induced) zero never wraps to UINT32_MAX.
     if (__atomic_load_n(&parent->child_count, __ATOMIC_RELAXED) > 0)
@@ -1223,7 +1287,7 @@ static void proc_reparent_children(struct Proc *p) {
             adopted_zombie = true;
     }
     if (adopted_zombie)
-        poll_waiter_list_wake(&adopter->child_waiters);
+        proc_wake_or_owe(&adopter->child_owed);
 }
 
 // =============================================================================
@@ -1275,6 +1339,7 @@ void proc_page_uncharge(struct Proc *p, u32 npages) {
     addrspace_uncharge_pages(p->as, npages);
 }
 
+#ifdef KERNEL_TESTS
 bool proc_vma_charge(struct Proc *p) {
     if (!p || !p->as) return false;   // no address space: nothing to charge
     return addrspace_charge_vma(p->as, proc_resource_exempt(p));
@@ -1284,6 +1349,7 @@ void proc_vma_uncharge(struct Proc *p) {
     if (!p || !p->as) return;         // no address space: nothing to uncharge
     addrspace_uncharge_vma(p->as);
 }
+#endif // KERNEL_TESTS
 
 bool proc_shared_map_charge(struct Proc *p, u32 npages) {
     if (!p || !p->as) return false;   // no address space: nothing to charge
@@ -1295,54 +1361,148 @@ void proc_shared_map_uncharge(struct Proc *p, u32 npages) {
     addrspace_uncharge_shared_map(p->as, npages);
 }
 
+// SQPOLL kthreads share the budget (fid-lift audit F1): the Proc's workers,
+// whether they run under it or under kproc on its behalf. The live count, not
+// thread_count: a thread stops counting at its EXITING commit, after which its
+// joiner is woken, so a Proc that joined a thread may start another at once
+// (ARCH 7.3.2, vote 7). The exited threads not yet freed are one per CPU.
+static bool proc_thread_room_locked(struct Proc *p) {
+    ASSERT_TL_HELD(p);
+    return proc_resource_exempt(p) ||
+           (u32)p->live_threads + (u32)p->loom_sqpoll_count <
+               __atomic_load_n(&p->thread_budget, __ATOMIC_RELAXED);
+}
+
 bool proc_thread_cap_ok(struct Proc *p) {
     if (!p) return false;
-    if (proc_resource_exempt(p)) return true;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
-    // SQPOLL kthreads share the budget (fid-lift audit F1): the Proc's
-    // workers, whether they run under it or under kproc on its behalf.
-    bool ok = p->thread_count + p->loom_sqpoll_count < PROC_THREAD_MAX;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    irq_state_t s = proc_threads_lock(p);
+    bool ok = proc_thread_room_locked(p);
+    proc_threads_unlock(p, s);
+    return ok;
+}
+
+#ifdef KERNEL_TESTS
+// A test runs a function at the top of the admits made by the thread that set
+// it, so a claim lands between a spawn arm's lockless pre-checks and its admit
+// (NULL clears). Compiled out of production.
+static void (*g_admit_test_hook)(struct Proc *);
+static struct Thread *g_admit_test_owner;
+
+void proc_thread_admit_test_set_hook(void (*fn)(struct Proc *)) {
+    __atomic_store_n(&g_admit_test_owner, fn ? current_thread() : NULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_admit_test_hook, fn, __ATOMIC_RELEASE);
+}
+#endif
+
+bool proc_thread_admit(struct Proc *p, struct Thread *nt) {
+    if (!p || !nt || nt->proc != p) extinction("proc_thread_admit: thread not built for this Proc");
+#ifdef KERNEL_TESTS
+    void (*hook)(struct Proc *) = __atomic_load_n(&g_admit_test_hook, __ATOMIC_ACQUIRE);
+    if (hook && __atomic_load_n(&g_admit_test_owner, __ATOMIC_RELAXED) == current_thread())
+        hook(p);
+#endif
+    irq_state_t s = proc_threads_lock(p);
+    // The claim is written under this lock (group_terminate), so the read is
+    // exact: a thread linked now is one the death-wake walk will find. So is
+    // an exec's (proc_exec_claim): a thread linked under it would only die.
+    bool ok = __atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) == NULL &&
+              p->exec_task == NULL &&
+              proc_thread_room_locked(p);
+    if (ok) thread_link_into_proc_locked(nt, p);
+    proc_threads_unlock(p, s);
     return ok;
 }
 
 // Charge one SQPOLL kthread against the creating Proc's thread budget.
-// Check-and-increment under one lock hold (unlike the thread path's
-// check-then-create, a Loom setup has no other serialization point).
-// Always counts -- exempt Procs skip only the CAP, so the uncharge is
+// Check-and-increment under one lock hold, as proc_thread_admit does for a
+// thread. Always counts -- exempt Procs skip only the CAP, so the uncharge is
 // unconditional.
 bool proc_sqpoll_charge(struct Proc *p) {
     if (!p) return false;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
-    if (!proc_resource_exempt(p) &&
-        p->thread_count + p->loom_sqpoll_count >= PROC_THREAD_MAX) {
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
-        return false;
-    }
-    p->loom_sqpoll_count++;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
-    return true;
+    irq_state_t s = proc_threads_lock(p);
+    bool ok = proc_thread_room_locked(p);
+    if (ok) p->loom_sqpoll_count++;
+    proc_threads_unlock(p, s);
+    return ok;
 }
 
 void proc_sqpoll_uncharge(struct Proc *p) {
     if (!p) return;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_threads_lock(p);
     if (p->loom_sqpoll_count > 0) p->loom_sqpoll_count--;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_threads_unlock(p, s);
 }
 
+// Private rings may retire after creator exec/reap. Resolve by permanent
+// stripes only under the process-table lock; no saved Proc address is read.
+// Ticket consumption and decrement share that lock, including duplicate release.
+struct sqpoll_ticket_ctx {
+    u64 stripes;
+    const struct AddrSpace *as;
+    bool release;
+    bool charged;
+};
+static int sqpoll_ticket_cb(struct Proc *p, void *arg) {
+    struct sqpoll_ticket_ctx *c = arg;
+    if (p->stripes != c->stripes) return 0;
+    // The worker count, the live count it is admitted beside and the group
+    // claim are all written under the Proc's thread lock, which nests inside
+    // the table lock this walk holds.
+    irq_state_t s = proc_threads_lock(p);
+    if (c->release) {
+        // An exec changes as, not the Proc's worker count. Zombie still has a
+        // ledger; a fully reaped creator simply does not appear in the walk.
+        if (p->loom_sqpoll_count > 0) p->loom_sqpoll_count--;
+    } else if (p->state == PROC_STATE_ALIVE &&
+               __atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) == NULL &&
+               p->as == c->as && p->loom_sqpoll_count < 0x7fffffff &&
+               proc_thread_room_locked(p)) {
+        p->loom_sqpoll_count++;
+        c->charged = true;
+    }
+    proc_threads_unlock(p, s);
+    return 1;
+}
+bool proc_sqpoll_ticket_charge(u64 stripes, const struct AddrSpace *as,
+                               struct ProcSqpollTicket *ticket) {
+    if (!stripes || !as || !ticket) return false;
+    irq_state_t s = proc_table_lock_acquire();
+    struct sqpoll_ticket_ctx c = { stripes, as, false, false };
+    if (!ticket->stripes) {
+        proc_for_each_walk(kproc(), sqpoll_ticket_cb, &c);
+        if (c.charged) ticket->stripes = stripes;
+    }
+    proc_table_lock_release(s);
+    return c.charged;
+}
+void proc_sqpoll_ticket_release(struct ProcSqpollTicket *ticket) {
+    if (!ticket) return;
+    irq_state_t s = proc_table_lock_acquire();
+    struct sqpoll_ticket_ctx c = { ticket->stripes, NULL, true, false };
+    ticket->stripes = 0;
+    if (c.stripes) proc_for_each_walk(kproc(), sqpoll_ticket_cb, &c);
+    proc_table_lock_release(s);
+}
+
+VISIBLE_IF_KERNEL_TESTS
 bool proc_child_cap_ok(struct Proc *p) {
     if (!p) return false;
     if (proc_resource_exempt(p)) return true;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     bool ok = p->child_count < PROC_CHILD_MAX;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return ok;
 }
 
 // prowl-1 (PROWL-DESIGN.md section 3.2): stamp p->name with the basename of
 // `path` (the last '/'-delimited component). See proc.h for the concurrency
 // note (set once in the Proc's own exec path before it runs at EL0).
+//
+// The name is printed raw into text that is read by line and by column
+// (/proc/<pid>/status, /ctl/procs, the console), and a file name may hold any
+// byte but '/' and NUL: a newline would forge a line there, a space a column,
+// ESC a terminal command. So the name has one alphabet, the printable ASCII
+// graphics, and every other byte is stored as '?'.
 void proc_set_name(struct Proc *p, const char *path, size_t len) {
     if (!p || !path || len == 0) return;
     size_t start = 0;
@@ -1350,91 +1510,73 @@ void proc_set_name(struct Proc *p, const char *path, size_t len) {
         if (path[i] == '/') start = i + 1u;
     if (start >= len) return;   // trailing-slash / empty basename -- keep prior
     size_t j = 0;
-    for (size_t i = start; i < len && path[i] != '\0' && j < PROC_NAME_MAX - 1u; i++)
-        p->name[j++] = path[i];
+    for (size_t i = start; i < len && path[i] != '\0' && j < PROC_NAME_MAX - 1u; i++) {
+        u8 c = (u8)path[i];
+        p->name[j++] = (c > 0x20u && c < 0x7fu) ? (char)c : '?';
+    }
     p->name[j] = '\0';
 }
 
+// The word /ctl/procs and /proc/<pid>/status show for p's state: its lifecycle
+// state, except that an ALIVE Proc under a job stop (a Ctrl-Z, a monitor's
+// suspend) reads STOPPED -- the Unix ps T state, Plan 9's Stopped. The debugger's
+// stop is not shown: it is the debugger's own view (I-39). A dying Proc is not
+// stopped (DEBUG-FS-DESIGN 5g): its last thread runs its exit whatever stop it
+// had. Both flags are read atomically; the caller pins p.
+const char *proc_state_word(const struct Proc *p) {
+    if (p->state == PROC_STATE_ALIVE &&
+        __atomic_load_n(&p->job_stop_req, __ATOMIC_ACQUIRE) != 0 &&
+        __atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) == NULL)
+        return "STOPPED";
+    switch (p->state) {
+    case PROC_STATE_INVALID: return "INVALID";
+    case PROC_STATE_ALIVE:   return "ALIVE";
+    case PROC_STATE_ZOMBIE:  return "ZOMBIE";
+    default:                 return "?";
+    }
+}
+
 // prowl-1 (PROWL-DESIGN.md section 3.1): the per-Proc cumulative on-CPU time =
-// sum of run_ns over the threads. PRECONDITION: caller holds g_proc_table_lock
-// (the threads-list mutation domain -- the formatters call this from inside
-// proc_for_each). Each run_ns is a single-writer field read __atomic for a
-// coherent cross-CPU snapshot (the page_count reader pattern).
-u64 proc_cpu_ns(const struct Proc *p) {
+// sum of run_ns over the threads, walked under p->threads_lock (the list's
+// mutation domain); the caller pins p. Each run_ns is a single-writer field read
+// __atomic for a coherent cross-CPU snapshot (the page_count reader pattern).
+u64 proc_cpu_ns(struct Proc *p) {
     if (!p) return 0;
+    irq_state_t s = proc_threads_lock(p);
     u64 total = p->reaped_run_ns;
     for (const struct Thread *t = p->threads; t; t = t->next_in_proc)
         total += __atomic_load_n(&t->run_ns, __ATOMIC_RELAXED);
+    proc_threads_unlock(p, s);
     return total;
 }
 
 // proc_kstack_peak -- the deepest kernel stack any of this Proc's threads has
 // EVER reached, and the tid that reached it (ARCH 8.12). Mirrors proc_cpu_ns
-// exactly, including its safety argument: the p->threads walk is sound because
-// every caller holds g_proc_table_lock (the #95 walk-safety), so no peer can
-// thread_free out from under it.
+// exactly, including its safety argument: the walk holds p->threads_lock, under
+// which every unlink runs, so no peer can be freed out from under it.
 //
 // Scanning a thread that is RUNNING right now is deliberate and its answer is
 // honest: a running thread only ever pushes the frontier LOWER, so a
 // concurrent write makes the reported depth deeper, never shallower. The
 // number is a floor, which is the direction a stack-headroom question wants.
-u32 proc_kstack_peak(const struct Proc *p, int *tid_out, u32 *budget_words) {
+u32 proc_kstack_peak(struct Proc *p, int *tid_out, u32 *budget_words) {
     if (tid_out) *tid_out = 0;
     if (!p) return 0;
+    irq_state_t s = proc_threads_lock(p);
     u32 peak = p->reaped_kstack_peak;
     if (peak && tid_out) *tid_out = p->reaped_kstack_tid;
     for (const struct Thread *t = p->threads; t; t = t->next_in_proc) {
+        // A spent budget ends the walk here: the caller drops this Proc's
+        // number, and each thread left would cost a load for nothing.
+        if (budget_words && *budget_words == 0u) break;
         u32 used = thread_kstack_used(t, budget_words);
         if (used > peak) {
             peak = used;
             if (tid_out) *tid_out = t->tid;
         }
     }
+    proc_threads_unlock(p, s);
     return peak;
-}
-
-// An exited peer is dead for good once on_cpu clears: sched() never re-inserts
-// a THREAD_EXITING prev, ready_on refuses any non-RUNNABLE thread, and an
-// exiting tail never sleeps -- so no CPU will run it or switch out of it again.
-// That is the predicate wait_pid's zombie loop frees on, applied one thread at a
-// time while the Proc lives. Each pass finds a dead peer and unlinks it in one
-// g_proc_table_lock hold: the unlink is the claim (a concurrent reaper of the
-// same Proc no longer finds it), and every walker that can reach a Thread holds
-// that lock, so none is mid-walk over it when it is freed. The kstack scan runs
-// under the lock on purpose -- folding after the unlink would let /ctl/kstack
-// see the thread in neither place -- and is bounded by one stack.
-void proc_reap_exited_threads(void) {
-    struct Thread *self = current_thread();
-    struct Proc   *p    = self ? self->proc : NULL;
-    if (!p || p == g_kproc) return;
-    for (;;) {
-        irq_state_t s = proc_table_lock_acquire();
-        struct Thread *dead = NULL;
-        for (struct Thread *t = p->threads; t; t = t->next_in_proc) {
-            if (t != self && t->state == THREAD_EXITING &&
-                !__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) {
-                dead = t;
-                break;
-            }
-        }
-        if (!dead) {
-            proc_table_lock_release(s);
-            return;
-        }
-        p->reaped_run_ns += __atomic_load_n(&dead->run_ns, __ATOMIC_RELAXED);
-        u32 used = thread_kstack_used(dead, NULL);
-        if (used > p->reaped_kstack_peak) {
-            p->reaped_kstack_peak = used;
-            p->reaped_kstack_tid  = dead->tid;
-        }
-        // The debug focus is validated by pointer against p->threads; a freed
-        // slot recycled into a new Thread of p would match it.
-        if (__atomic_load_n(&p->debug_focus_thread, __ATOMIC_ACQUIRE) == dead)
-            __atomic_store_n(&p->debug_focus_thread, NULL, __ATOMIC_RELEASE);
-        thread_unlink_from_proc_locked(dead);
-        proc_table_lock_release(s);
-        thread_free_unlinked(dead);
-    }
 }
 
 // The whole-system peak: the deepest kernel stack ANY live thread has ever
@@ -1497,9 +1639,25 @@ static void rfork_rollback_unpublished(struct Proc *child, struct Thread *ct) {
     proc_free(child);
 }
 
+// The fork's caps carve (I-2; IM-2, imperium.tla Fork / Flow): the child holds
+// what the parent held both when its image was taken and now, under the
+// spawn mask, with elevation-only caps stripped unless the parent's scope
+// propagates them (rfork_internal says why each part).
+VISIBLE_IF_KERNEL_TESTS
+struct proc_fork_carve proc_fork_carve(const struct Proc *parent, caps_t caps_at_clone,
+                                       caps_t caps_mask) {
+    struct proc_fork_carve k;
+    caps_t now = __atomic_load_n(&parent->caps, __ATOMIC_ACQUIRE);
+    k.scope = __atomic_load_n(&parent->legate_scope_id, __ATOMIC_ACQUIRE);
+    k.flow  = (k.scope != 0u && (parent->legate_flags & LEGATE_FLAG_PROPAGATING) != 0u)
+            ? parent->legate_caps : (caps_t)0;
+    k.caps  = ((now & caps_at_clone) & caps_mask) & ~(CAP_ELEVATION_ONLY & ~k.flow);
+    return k;
+}
+
 static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
                           caps_t caps_mask, const struct fork_context *fc,
-                          bool birth_hold) {
+                          bool birth_hold, bool init, struct MemoryAccount *account) {
     // RFPROC alone, or RFPROC|RFMEM (LINEAGE L-3). The remaining reserved flags
     // -- RFNAMEG, RFFDG, RFCRED, RFNOTEG, RFNOWAIT, RFREND, RFENVG -- still
     // extinct: each shares a different per-Proc structure and each arrives with
@@ -1600,6 +1758,14 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // we drop ours below, leaving exactly the child's. That is also why the failure
     // paths need nothing bespoke -- proc_alloc_in's own rollback drops the child's
     // reference, and our unref then takes the last one.
+    // The caps the parent holds as its image is taken (audit round 37 P1-1),
+    // read BEFORE the clone: the carve below bounds the child by these as well
+    // as by the parent's caps then. A peer thread can unmap the parent's
+    // shared anonymous memory and elevate between the clone and the carve --
+    // vote 122 admits that elevation, the parent's image no longer reaching
+    // the family -- but this child's image still maps the memory, debugged
+    // by a member that never covered what the parent gained.
+    const caps_t caps_at_clone = __atomic_load_n(&parent->caps, __ATOMIC_ACQUIRE);
     struct AddrSpace *cloned = NULL;
     if (fc && !(flags & RFMEM)) {
         // proc_resource_exempt(parent) is the CHILD's verdict: identity is
@@ -1615,8 +1781,9 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // (addrspace_clone) and a shared one keeps its own (the RFMEM argument),
     // so the parameter only governs the case that would otherwise be wrong.
     struct Proc *child =
-        proc_alloc_in(cloned ? cloned : ((flags & RFMEM) ? parent->as : NULL),
-                      parent->page_budget);
+        proc_alloc_id(cloned ? cloned : ((flags & RFMEM) ? parent->as : NULL),
+                      parent->page_budget, init ? PROC_ID_INIT : 0,
+                      proc_resource_exempt(parent));
     if (cloned) addrspace_unref(cloned);   // hand sole ownership to the child
     if (!child) return -1;
 
@@ -1650,12 +1817,10 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // reads nonzero; a parent mid-redeem reads 0 and its child is born
     // unscoped -- the fork linearizes before the redeem, the only consistent
     // answer. The tag inherit below keys on the same load.
-    caps_t parent_caps = __atomic_load_n(&parent->caps, __ATOMIC_ACQUIRE);
-    u32    pscope      = __atomic_load_n(&parent->legate_scope_id, __ATOMIC_ACQUIRE);
-    caps_t flow        = (pscope != 0u &&
-                          (parent->legate_flags & LEGATE_FLAG_PROPAGATING) != 0u)
-                       ? parent->legate_caps : (caps_t)0;
-    child->caps = (parent_caps & caps_mask) & ~(CAP_ELEVATION_ONLY & ~flow);
+    struct proc_fork_carve carve = proc_fork_carve(parent, caps_at_clone, caps_mask);
+    u32    pscope = carve.scope;
+    caps_t flow   = carve.flow;
+    child->caps = carve.caps;
 
     // A-1a: identity is INHERITED across rfork (the durable principal-id +
     // groups flow parent -> child unchanged). This is the opposite of caps
@@ -1708,6 +1873,15 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // a raise from the build root down to cc1. A raise is a spawn-time decision
     // (sys_spawn_args.page_budget, authority-gated); rfork alone never widens it.
     child->page_budget    = parent->page_budget;
+    // The same aggregate account, so a fork resets nothing (section 4), or the descendant
+    // a spawn named. This is the only writer, before the Proc is published, so no reader of
+    // child->account can meet a change: a Proc's account is set at birth and never again.
+    account_unref(child->account);
+    child->account = account ? account : parent->account;
+    account_ref(child->account);
+    // The thread budget likewise (ARCH 7.3.5): a Go program a build driver
+    // spawned keeps the budget the driver was given.
+    child->thread_budget  = __atomic_load_n(&parent->thread_budget, __ATOMIC_RELAXED);
     child->principal_id   = parent->principal_id;
     child->primary_gid    = parent->primary_gid;
     // M8: POSIX fork semantics. Another thread of the parent may be exchanging
@@ -1793,23 +1967,42 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // rule, ARCH 7.6): the child inherits every signal disposition -- caught
     // and ignored -- in a table of its OWN, so the immortal-per-Proc lifetime
     // that keeps the lock-free cross-Proc readers safe (#254) is unchanged. A
-    // NULL parent table is all-SIG_DFL and leaves the child's NULL. Native
-    // Procs: nothing crosses rfork (the handler_va precedent). On OOM
+    // NULL parent table is all-SIG_DFL and leaves the child's NULL. On OOM
     // child->sigtab stays NULL and proc_free's kfree is a clean no-op (the
     // allowance/env discipline above); the fork fails rather than producing a
     // child with the wrong dispositions. The mask half is copied onto the child
     // thread below, once it exists.
-    if (parent->phenotype == PHENO_LINUX &&
+    //
+    // A native fork too (ARCH 8.8.3): the child runs the parent's image, so its
+    // handler and table are the parent's, as Plan 9's sysrfork copies p->notify.
+    // Only `fc`: a native spawn has no fork context and is on its way to an image
+    // these addresses mean nothing in. The table's flag crosses at the publication.
+    //
+    // A peer may be in its first sigaction now: NOTIFY, then the row, then the flag.
+    // One read of the flag decides the clone and the publication, and the handler is
+    // read after it, so a child that takes a row also takes what the row was written
+    // against. A peer's SYS_NOTIFY(0) can still cross this, and then the child's row
+    // has no taker and reads as the default (notes_row_has_taker).
+    bool native_fork_notes = parent->phenotype != PHENO_LINUX && fc != NULL;
+    bool note_table_crosses =
+        native_fork_notes && (__atomic_load_n(&parent->proc_flags, __ATOMIC_ACQUIRE) &
+                              PROC_FLAG_NOTE_TABLE);
+    if ((parent->phenotype == PHENO_LINUX || note_table_crosses) &&
         viv_sigtab_clone_into(child, parent) != 0) {
         child->state = PROC_STATE_ZOMBIE;
         proc_free(child);
         return -1;
     }
+    if (native_fork_notes)
+        __atomic_store_n(&child->handler_va,
+                         __atomic_load_n(&parent->handler_va, __ATOMIC_ACQUIRE),
+                         __ATOMIC_RELAXED);
 
     // P5-hostowner-a: child->proc_flags starts 0 (KP_ZERO from proc_alloc).
-    // ONE bit is copied from the parent, at the publication below and nowhere
-    // else: PROC_FLAG_DEBUG_TAINTED, which is a RESTRICTION and must cross
-    // because the child's memory is the parent's debugged memory. Every other
+    // TWO bits are copied from the parent, at the publication below and nowhere
+    // else. PROC_FLAG_DEBUG_TAINTED is a RESTRICTION and must cross because the
+    // child's memory is the parent's debugged memory. PROC_FLAG_NOTE_TABLE says
+    // the table just copied governs, and confers nothing. Every other
     // bit -- every one that CONFERS anything -- is deliberately not copied. In
     // particular PROC_FLAG_CONSOLE_ATTACHED is never conferred by
     // rfork: console-attachment grows ONLY via an explicit
@@ -1903,12 +2096,14 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
         proc_free(child);
         return -1;
     }
-    // POSIX fork(2), the mask half (the phenotype only): the child's thread
-    // starts with the CALLING thread's note_mask. Written before ready() -- the
-    // child has not run, so no reader can race the plain store; the mask is
-    // owner-written thereafter (rt_sigprocmask). Native keeps a zero mask (the
-    // rfork rule).
-    if (parent->phenotype == PHENO_LINUX) {
+    // POSIX fork(2), the mask half: the child's thread starts with the CALLING
+    // thread's note_mask. Written before ready() -- the child has not run, so no
+    // reader can race the plain store; the mask is owner-written thereafter
+    // (rt_sigprocmask, SYS_NOTE_MASK). A native fork's handler crossed above, so its
+    // mask crosses too: a caller that blocked its notes around the fork, to fix up the
+    // child first, would otherwise have a handler run in a child born unmasked. A
+    // native spawn keeps a zero mask (ARCH 7.6).
+    if (parent->phenotype == PHENO_LINUX || fc != NULL) {
         ct->note_mask = t->note_mask;
         // And the HANDLER-EXECUTION SNAPSHOT (the d3a11c8e round's F1): this
         // design keeps the interrupted user context KERNEL-side -- the sigframe
@@ -1926,8 +2121,10 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
         // is the PRE-handler context it resumes at after its sigreturn. The
         // fork+exec / fork+_exit shapes were already fine (exec clears the
         // block, #247; _exit never returns); the flag is written last, once the
-        // block is whole. Native: a Plan 9 child is not notified (sysrfork), and
-        // no native handler crosses rfork either (the handler_va precedent).
+        // block is whole. A native fork the same, since its handler crosses: a
+        // Pouch child returning from the handler it forked in reaches SYS_NOTED,
+        // which refuses a thread not in a handler. Plan 9's child is not notified
+        // (sysrfork), but its noted is not called from a libc dispatcher either.
         //
         // The list below is EVERYTHING notes_noted_restore reads -- the round's
         // lesson was that a copy rule written from the standard's field list
@@ -1968,9 +2165,13 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // dies at this syscall's own return tail. Without the re-check the
     // v1.0 straggler was merely an unelevated Proc with a stale tag; with
     // caps propagating it is the escape TLC finds in four steps.
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
-    if (__atomic_load_n(&parent->group_exit_msg, __ATOMIC_ACQUIRE) != NULL) {
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+    irq_state_t s = proc_table_lock_acquire();
+    // A committed death refuses too (ARCH 8.8.2). It is set by a lock-free swap,
+    // so one landing just after this read leaves a child, as a fork just before a
+    // kill does.
+    if (__atomic_load_n(&parent->group_exit_msg, __ATOMIC_ACQUIRE) != NULL ||
+        notes_death_committed(parent)) {
+        proc_table_lock_release(s);
         rfork_rollback_unpublished(child, ct);
         return -1;
     }
@@ -1998,10 +2199,21 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // COW child gets a private COPY, where whether a copy of a secret is itself
     // secret is decision A -- still the operator's open question, which
     // inheriting here would settle by accident.
-    u32 pflags = __atomic_load_n(&parent->proc_flags, __ATOMIC_ACQUIRE);
-    if (pflags & PROC_FLAG_DEBUG_TAINTED)
+    // The parent's IMAGE taint, not only its word (vote 120): memory it shares
+    // with another space may have been under a debugger there, and the parent
+    // was never stamped for it (proc_image_tainted_locked).
+    if (proc_image_tainted_locked(parent))
         __atomic_fetch_or(&child->proc_flags, PROC_FLAG_DEBUG_TAINTED,
                           __ATOMIC_RELAXED);
+    if (note_table_crosses)
+        __atomic_fetch_or(&child->proc_flags, PROC_FLAG_NOTE_TABLE, __ATOMIC_RELAXED);
+
+    // Shared anonymous memory the clone mapped into the child's new space
+    // (votes 120 + 122; DEBUG-FS-DESIGN 3.4): the share family links both
+    // spaces and takes the parent's whole join and both words in this hold,
+    // before any gate can see the child, so from here every guard on either
+    // image weighs the other side too. A spare record is put after the hold.
+    struct ShareFamily *spare_family = proc_image_share_fork_locked(parent, child);
 
     // The birth hold (DEBUG-FS-DESIGN 5f), in the same hold as the publication
     // and for the taint's reason: the orphan rule runs under this lock at the
@@ -2014,7 +2226,8 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
                          __ATOMIC_RELEASE);
 
     proc_link_child(parent, child);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
+    share_family_put(spare_family);
 
     // Capture the pid BEFORE the child can run, and do not dereference `child`
     // past this point. Once ready() has published the thread, a PEER THREAD of
@@ -2076,12 +2289,12 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
 }
 
 int rfork(unsigned flags, void (*entry)(void *), void *arg) {
-    return rfork_internal(flags, entry, arg, CAP_NONE, NULL, false);
+    return rfork_internal(flags, entry, arg, CAP_NONE, NULL, false, false, NULL);
 }
 
 int rfork_forked(unsigned flags, const struct fork_context *fc) {
     if (!fc) extinction("rfork_forked with NULL fork_context");
-    return rfork_internal(flags, NULL, NULL, CAP_NONE, fc, false);
+    return rfork_internal(flags, NULL, NULL, CAP_NONE, fc, false, false, NULL);
 }
 
 // The caps-bearing fork: identical to rfork_forked but with an explicit
@@ -2097,17 +2310,30 @@ int rfork_forked(unsigned flags, const struct fork_context *fc) {
 int rfork_forked_with_caps(unsigned flags, const struct fork_context *fc,
                            caps_t caps_mask) {
     if (!fc) extinction("rfork_forked_with_caps with NULL fork_context");
-    return rfork_internal(flags, NULL, NULL, caps_mask, fc, false);
+    return rfork_internal(flags, NULL, NULL, caps_mask, fc, false, false, NULL);
 }
 
 int rfork_with_caps(unsigned flags, void (*entry)(void *), void *arg,
                     caps_t caps_mask) {
-    return rfork_internal(flags, entry, arg, caps_mask, NULL, false);
+    return rfork_internal(flags, entry, arg, caps_mask, NULL, false, false, NULL);
 }
 
+int rfork_spawn_under(unsigned flags, void (*entry)(void *), void *arg,
+                      caps_t caps_mask, bool held, struct MemoryAccount *account) {
+    return rfork_internal(flags, entry, arg, caps_mask, NULL, held, false, account);
+}
+
+#ifdef KERNEL_TESTS
 int rfork_spawn_held(unsigned flags, void (*entry)(void *), void *arg,
                      caps_t caps_mask) {
-    return rfork_internal(flags, entry, arg, caps_mask, NULL, true);
+    return rfork_internal(flags, entry, arg, caps_mask, NULL, true, false, NULL);
+}
+#endif
+
+int rfork_init(void (*entry)(void *), void *arg, caps_t caps_mask) {
+    if (__atomic_exchange_n(&g_init_id_taken, true, __ATOMIC_RELAXED))
+        extinction("rfork_init: init's pid is already taken");
+    return rfork_internal(RFPROC, entry, arg, caps_mask, NULL, false, true, NULL);
 }
 
 // =============================================================================
@@ -2142,6 +2368,7 @@ void proc_mark_console_attached(struct Proc *p) {
 // Atomic AND -- the bit is multi-writer (see proc_mark_console_attached). A
 // no-op on a NULL/corrupt Proc (fail-closed). The caller pins owner lifetime
 // (proc_console_sak holds g_proc_table_lock with the owner ALIVE-checked).
+VISIBLE_IF_KERNEL_TESTS
 void proc_revoke_console_attached(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC) return;
     __atomic_and_fetch(&p->proc_flags, ~PROC_FLAG_CONSOLE_ATTACHED, __ATOMIC_RELAXED);
@@ -2183,7 +2410,7 @@ static struct Proc *g_console_trusted_proc;   // BSS NULL
 static struct {
     struct Proc *service;
     struct Proc *client;
-    u64 generation, frame_sequence, visible_sequence, deadline;
+    u64 generation, frame_sequence, visible_sequence, deadline, quiesce_limit;
     u64 grant_stripes;
     u32 grant_session;
     u32 phase, frame_len, masked_len;
@@ -2197,9 +2424,9 @@ static void proc_seat_fail_locked(void);
 
 
 void proc_set_console_owner(struct Proc *p) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     g_console_owner = p;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 
 // proc_is_console_owner -- true iff `p` is the current g_console_owner (the
@@ -2213,9 +2440,9 @@ void proc_set_console_owner(struct Proc *p) {
 // foreground program OUT of the INTERACTIVE band (audit F1). Fail-closed on NULL.
 bool proc_is_console_owner(const struct Proc *p) {
     if (!p) return false;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     bool yes = (g_console_owner == p);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return yes;
 }
 
@@ -2223,6 +2450,7 @@ bool proc_is_console_owner(const struct Proc *p) {
 // PURE (no globals) so the gate logic is unit-testable. owner_sid==0 means "no
 // owner" (e.g. post-SAK, which sets g_console_owner=NULL) -> never a match, so a
 // session-less (sid 0) caller never spuriously matches a no-owner console.
+VISIBLE_IF_KERNEL_TESTS
 bool console_session_match(u32 owner_sid, u32 caller_sid) {
     return owner_sid != 0u && owner_sid == caller_sid;
 }
@@ -2239,10 +2467,10 @@ bool console_session_match(u32 owner_sid, u32 caller_sid) {
 // discipline, the g_console_owner header above).
 bool proc_console_owner_in_session(const struct Proc *p) {
     if (!p) return false;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     u32 owner_sid = g_console_owner ? g_console_owner->sid : 0u;
     u32 caller_sid = p->sid;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return console_session_match(owner_sid, caller_sid);
 }
 
@@ -2268,7 +2496,7 @@ static void proc_console_owner_restore_locked(void) {
 }
 
 void proc_set_console_trusted(struct Proc *p) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *prev = g_console_trusted_proc;
     g_console_trusted_proc = p;
     // IM-1: the episode ARM is a property of the authority's IDENTITY -- a
@@ -2281,15 +2509,7 @@ void proc_set_console_trusted(struct Proc *p) {
         cons_episode_disarm();
         if (cons_episode_abandon()) proc_console_owner_restore_locked();
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
-}
-
-bool proc_is_console_trusted(const struct Proc *p) {
-    if (!p) return false;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
-    bool yes = (g_console_trusted_proc == p);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
-    return yes;
+    proc_table_lock_release(s);
 }
 
 // g_console_renderer is the single bound console RENDERER (G-4, the R2-F6
@@ -2315,9 +2535,9 @@ int proc_set_console_renderer(struct Proc *p) {
         extinction("proc_set_console_renderer on corrupted Proc");
     if (p->state != PROC_STATE_ALIVE)
         extinction("proc_set_console_renderer on non-ALIVE Proc");
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     if (g_console_renderer != NULL) {
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+        proc_table_lock_release(s);
         return -1;
     }
     g_console_renderer = p;
@@ -2325,7 +2545,7 @@ int proc_set_console_renderer(struct Proc *p) {
     // informational; the pointer under g_proc_table_lock is the authority the
     // gates compare against).
     __atomic_or_fetch(&p->proc_flags, PROC_FLAG_CONSOLE_RENDERER, __ATOMIC_RELAXED);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return 0;
 }
 
@@ -2334,16 +2554,24 @@ int proc_set_console_renderer(struct Proc *p) {
 // implies a live holder; never dereferences.
 bool proc_is_console_renderer(const struct Proc *p) {
     if (!p) return false;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     bool yes = (g_console_renderer == p);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return yes;
 }
 
+bool proc_console_renderer_held(void) {
+    irq_state_t s = proc_table_lock_acquire();
+    bool held = (g_console_renderer != NULL);
+    proc_table_lock_release(s);
+    return held;
+}
+
+#ifdef KERNEL_TESTS
 struct Proc *proc_test_console_renderer(void) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *r = g_console_renderer;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return r;
 }
 
@@ -2351,14 +2579,15 @@ struct Proc *proc_test_console_renderer(void) {
 // only via proc_become_zombie_locked; tests claim on the live test thread's
 // Proc / synthetic Procs and must restore boot state).
 void proc_test_clear_console_renderer(void) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     if (g_console_renderer != NULL) {
         __atomic_and_fetch(&g_console_renderer->proc_flags,
                            ~PROC_FLAG_CONSOLE_RENDERER, __ATOMIC_RELAXED);
     }
     g_console_renderer = NULL;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
+#endif
 
 // Post the `interrupt` note (Ctrl-C) to the current console owner. Runs in the
 // console_mgr kthread's process context. Reads g_console_owner + posts under
@@ -2395,9 +2624,9 @@ int notes_post_pgrp(u32 pgid, const char *name, u32 arg) {
     if (pgid == 0 || !name) return 0;
     struct pgrp_post_ctx ctx = { .pgid = pgid, .name = name, .arg = arg,
                                  .posted = 0 };
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     proc_for_each_walk(kproc(), pgrp_post_cb, &ctx);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return ctx.posted;
 }
 
@@ -2408,14 +2637,14 @@ int notes_post_pgrp(u32 pgid, const char *name, u32 arg) {
 int notes_post_pid(int pid, const char *name, u32 arg) {
     if (pid <= 0 || !name) return 0;
     int posted = 0;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *q = proc_find_by_pid_walk(kproc(), pid);
     if (q && q->state == PROC_STATE_ALIVE) {
         if (notes_post(q, name, arg, NULL, true) == 0) posted = 1;
         proc_interrupt_terminate_wake(q);
         proc_caught_note_wake(q);   // item 11: the caught-note twin
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return posted;
 }
 
@@ -2433,9 +2662,9 @@ static int pgrp_in_sid_cb(struct Proc *q, void *arg) {
 bool proc_pgrp_in_session(u32 pgid, u32 sid) {
     if (pgid == 0) return false;
     struct pgrp_in_sid_ctx ctx = { .pgid = pgid, .sid = sid, .found = false };
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     proc_for_each_walk(kproc(), pgrp_in_sid_cb, &ctx);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return ctx.found;
 }
 
@@ -2449,7 +2678,7 @@ bool proc_pgrp_in_session(u32 pgid, u32 sid) {
 // a tty-signal target; the notes_post_pgrp precedent), so a bringup winch
 // posts nothing.
 void proc_console_post_winch(void) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *owner = g_console_owner;
     if (owner && owner->magic == PROC_MAGIC &&
         owner->state == PROC_STATE_ALIVE && owner->pgid != 0u) {
@@ -2458,11 +2687,11 @@ void proc_console_post_winch(void) {
                                      .arg = 0u, .posted = 0 };
         proc_for_each_walk(kproc(), pgrp_post_cb, &ctx);
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 
 void proc_console_post_interrupt(void) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *owner = g_console_owner;
     if (owner && owner->magic == PROC_MAGIC && owner->state == PROC_STATE_ALIVE) {
         notes_post(owner, "interrupt", 0u, NULL, true);
@@ -2481,7 +2710,7 @@ void proc_console_post_interrupt(void) {
         // g_proc_table_lock is held, satisfying both wakes' contract.
         proc_caught_note_wake(owner);
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 
 // A-5a (I-27 carry): `p` relinquishes its own console-attach. The attach-bit
@@ -2495,7 +2724,7 @@ void proc_console_post_interrupt(void) {
 // only the caller's Proc), so this never revokes another Proc.
 void proc_console_relinquish(struct Proc *p) {
     if (!p) return;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     proc_revoke_console_attached(p);   // atomic AND on proc_flags
     if (g_console_owner == p) g_console_owner = NULL;
     // IM-1: a relinquish drops EVERY console role p holds, the saved pre-SAK
@@ -2513,7 +2742,7 @@ void proc_console_relinquish(struct Proc *p) {
         if (g_seat.phase != SEAT_NORMAL) proc_seat_fail_locked();
         if (cons_episode_abandon()) proc_console_owner_restore_locked();
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 
 // A-4c-2: the SAK transition (I-27 trusted-path handoff). Called from the
@@ -2532,23 +2761,24 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
     // introduces no g_proc_table_lock -> g_cons.lock edge.
     bool        begin = false;
     const char *why;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     if (seat) {
         if (g_seat.service != seat || g_seat.generation != generation ||
                 g_seat.phase != SEAT_QUIESCING || timer_now_ns() >= g_seat.deadline) {
-            spin_unlock_irqrestore(&g_proc_table_lock, s);
+            proc_table_lock_release(s);
             return false;
         }
         for (u32 i = 0; i < sizeof(g_seat.held); i++) {
             if (g_seat.held[i]) {
-                spin_unlock_irqrestore(&g_proc_table_lock, s);
+                proc_table_lock_release(s);
                 return false;
             }
         }
     } else if (g_seat.phase != SEAT_NORMAL) {
         // A serial BREAK cannot redirect a live/failed graphical episode into
-        // a different medium. Recovery must first rebuild its trusted owner.
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+        // a different medium. A live owner recovers its seat (RESTORED); a dead
+        // one's seat is already NORMAL.
+        proc_table_lock_release(s);
         return false;
     }
     struct Proc *owner   = g_console_owner;
@@ -2622,8 +2852,9 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
     // holding BREAK is one gesture). BEGIN and the `sak` note both happen
     // HERE, under the lock that ALIVE-checked the trusted Proc: its death /
     // relinquish / replacement (the same lock) is ordered entirely before or
-    // after, so an episode never opens behind a consumer that just left, and
-    // corvus can never read the note and find no episode behind it. BEGIN
+    // after, so an episode never opens behind a consumer that just left. The
+    // note can outlive its episode: a seat can fail and close it before corvus
+    // reads the note, so corvus asks SEAT_QUERY's medium before it prompts. BEGIN
     // first, note second: a refused post (a Proc with no queue -- not a live
     // Proc, but the fail-safe costs one call) closes the episode again, because
     // an episode nobody was told about is a frozen console. The caught-note
@@ -2646,7 +2877,7 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
         g_seat.phase = begin ? SEAT_EXCLUSIVE : SEAT_FAILED;
         g_seat.deadline = timer_now_ns() + 90000000000ull;
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 
     // One line per SAK, in the caller's process context, via the #126
     // non-spinning emitter: the harness's witness that a BREAK reached the
@@ -2666,7 +2897,6 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
 // Kernel-only fixture posture, compiled out of production. The test runner
 // restores -1 BEFORE launching userspace; no syscall can change this setting.
 static int g_test_serial_sak = -1;
-int proc_test_serial_sak(int posture);
 int proc_test_serial_sak(int posture) {
     return __atomic_exchange_n(&g_test_serial_sak, posture, __ATOMIC_ACQ_REL);
 }
@@ -2680,37 +2910,7 @@ static bool serial_sak_configured(void) {
     int fixture = __atomic_load_n(&g_test_serial_sak, __ATOMIC_ACQUIRE);
     if (fixture >= 0) return fixture != 0;
 #endif
-    struct dtb_node_entry node, prop;
-    u32 root_cursor = 0;
-    const char chosen[] = "chosen", bootargs[] = "bootargs";
-    const char token[] = "thylacine.serial-sak=1";
-    while (dtb_node_iter(DTB_NODE_ROOT, &root_cursor, &node)) {
-        if (!node.is_node || node.namelen != sizeof(chosen) - 1) continue;
-        u32 i = 0;
-        while (i < node.namelen && node.name[i] == chosen[i]) i++;
-        if (i != node.namelen) continue;
-        u32 cursor = 0;
-        while (dtb_node_iter(node.off, &cursor, &prop)) {
-            if (prop.is_node || prop.namelen != sizeof(bootargs) - 1) continue;
-            i = 0;
-            while (i < prop.namelen && prop.name[i] == bootargs[i]) i++;
-            if (i != prop.namelen) continue;
-            // Require a complete whitespace-delimited token, not a substring
-            // such as serial-sak=10 or another parameter's value.
-            for (u32 at = 0; at < prop.datalen && prop.data[at]; ) {
-                while (at < prop.datalen && (prop.data[at] == ' ' || prop.data[at] == '\t')) at++;
-                u32 start = at;
-                while (at < prop.datalen && prop.data[at] && prop.data[at] != ' ' && prop.data[at] != '\t') at++;
-                if (at - start == sizeof(token) - 1) {
-                    i = 0;
-                    while (i < sizeof(token) - 1 && prop.data[start + i] == (u8)token[i]) i++;
-                    if (i == sizeof(token) - 1) return true;
-                }
-            }
-            return false;
-        }
-    }
-    return false;
+    return dtb_bootargs_has_token("thylacine.serial-sak=1");
 }
 
 bool proc_console_sak(void) {
@@ -2720,25 +2920,36 @@ bool proc_console_sak(void) {
 }
 
 #ifdef KERNEL_TESTS
-void proc_test_seat_reset(void);
 void proc_test_seat_reset(void) {
-    irq_state_t lock = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t lock = proc_table_lock_acquire();
     seat_zero(&g_seat, sizeof(g_seat));
-    spin_unlock_irqrestore(&g_proc_table_lock, lock);
+    proc_table_lock_release(lock);
 }
 // The deadlines are 5 s and 90 s of wall clock; a test cannot wait them out.
-void proc_test_seat_expire(void);
 void proc_test_seat_expire(void) {
-    irq_state_t lock = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t lock = proc_table_lock_acquire();
     g_seat.deadline = 0;
-    spin_unlock_irqrestore(&g_proc_table_lock, lock);
+    proc_table_lock_release(lock);
+}
+// The renewal limit is 35 s of wall clock: a test moves it instead.
+void proc_test_seat_limit(u64 limit) {
+    irq_state_t lock = proc_table_lock_acquire();
+    g_seat.quiesce_limit = limit;
+    proc_table_lock_release(lock);
+}
+u64 proc_test_seat_deadline(u64 *limit) {
+    irq_state_t lock = proc_table_lock_acquire();
+    u64 deadline = g_seat.deadline;
+    if (limit) *limit = g_seat.quiesce_limit;
+    proc_table_lock_release(lock);
+    return deadline;
 }
 #endif
 
 bool proc_is_seat_service(struct Proc *p) {
-    irq_state_t lock = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t lock = proc_table_lock_acquire();
     bool yes = p && g_seat.service == p;
-    spin_unlock_irqrestore(&g_proc_table_lock, lock);
+    proc_table_lock_release(lock);
     return yes;
 }
 bool proc_is_seat_manager(struct Proc *p) {
@@ -2796,6 +3007,50 @@ static void proc_image_join_one(struct Proc *q, struct proc_image_walk *w) {
     if (q->state == PROC_STATE_ZOMBIE) w->zombies++;
 }
 
+// What `as`'s records add to its image: the space's own record of departed
+// holders, and -- while the space maps shared anonymous memory -- its share
+// family's (votes 120 + 122; DEBUG-FS-DESIGN 3.4). O(1): the family replaced a
+// walk of the space's mappings that had no practical bound (audit round 36
+// F1). Read without as->lock, which a clone of this space holds across the
+// whole copy, so a reader under g_proc_table_lock never waits on one (audit
+// round 37 P2-1). The family pointer is stable under g_proc_table_lock, which
+// the caller holds (the publication writes a published space's under it).
+// vma_remove_in folds the family's taint into guards_ever and THEN lowers the
+// count with a release store, so a count read here (acquire) that shows the
+// unmap is followed by a guards_ever read that shows the fold: the mapping
+// counted, or the fold, never neither. No VMA operation takes the count
+// through zero while the bytes stay mapped (a split inserts its pieces before
+// a merge removes one, the survivor still counted); a replace that unmaps
+// the last piece and maps a fresh one in its place is an unmap, then a map.
+struct proc_image_record {
+    caps_t caps;
+    u32    guards;
+    bool   shared;
+};
+
+static void proc_image_record_locked(struct AddrSpace *as, struct proc_image_record *r) {
+    r->caps = CAP_NONE;
+    r->guards = 0;
+    r->shared = false;
+    if (!as) return;
+    struct ShareFamily *f = __atomic_load_n(&as->family, __ATOMIC_ACQUIRE);
+    if (f && __atomic_load_n(&as->shared_maps, __ATOMIC_ACQUIRE)) {
+        r->caps   = __atomic_load_n(&f->caps, __ATOMIC_ACQUIRE);
+        r->guards = __atomic_load_n(&f->guards, __ATOMIC_ACQUIRE);
+        r->shared = true;
+    }
+    r->caps   |= __atomic_load_n(&as->caps_ever, __ATOMIC_ACQUIRE);
+    r->guards |= __atomic_load_n(&as->guards_ever, __ATOMIC_ACQUIRE);
+}
+
+bool proc_image_tainted_locked(const struct Proc *p) {
+    if (!p || p->magic != PROC_MAGIC) extinction("proc_image_tainted_locked: NULL or corrupted Proc");
+    if (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) return true;
+    struct proc_image_record r;
+    proc_image_record_locked(p->as, &r);
+    return (r.guards & PROC_FLAG_DEBUG_TAINTED) != 0;
+}
+
 void proc_image_join_locked(const struct Proc *p, struct ProcImageJoin *out) {
     if (!out) extinction("proc_image_join_locked: NULL out");
     out->caps   = CAP_NONE;
@@ -2803,14 +3058,22 @@ void proc_image_join_locked(const struct Proc *p, struct ProcImageJoin *out) {
     out->shared = false;
     if (!p || !p->as) return;
 
-    // The holders that have LEFT the image, sole mapper or not: what they held is
-    // still in the bytes (a creator's code aliases, a driver's device windows, a
-    // sealed parent's secrets), and no live mapper's word names it any more. The
-    // record is written under this lock at the ZOMBIE transition and the exec
-    // swap, so a holder is in the record before a reap can take it out of the
-    // walk below.
-    out->caps  |= __atomic_load_n(&p->as->caps_ever, __ATOMIC_RELAXED);
-    out->flags |= __atomic_load_n(&p->as->guards_ever, __ATOMIC_RELAXED);
+    // The records: the holders that have LEFT the image, sole mapper or not --
+    // what they held is still in the bytes (a creator's code aliases, a
+    // driver's device windows, a sealed parent's secrets), and no live
+    // mapper's word names it any more; the record is written under this lock
+    // at the ZOMBIE transition and the exec swap, so a holder is in the record
+    // before a reap can take it out of the walk below. And the other address
+    // spaces this image reaches through shared anonymous memory: the share
+    // family's record holds every member's caps and guards, departed ones
+    // included, and while this space maps shared anonymous memory it makes
+    // the image shared. Asked before the sole-owner return below, which knows
+    // only this space.
+    struct proc_image_record r;
+    proc_image_record_locked(p->as, &r);
+    out->caps  |= r.caps;
+    out->flags |= r.guards;
+    if (r.shared) out->shared = true;
 
     // No other reference at all: nothing to join, and no traversal to pay for.
     // This is the overwhelmingly common case, which is what keeps a per-operation
@@ -2825,7 +3088,8 @@ void proc_image_join_locked(const struct Proc *p, struct ProcImageJoin *out) {
     // I-2 publication bound: a child published after the check carries caps
     // bounded by the parent this join already weighed, so it widens nothing the
     // check admitted.
-    int refs = addrspace_ref_count(p->as);
+    // Kernel-only retirement pins retain storage, never a competing mapper.
+    int refs = addrspace_owner_count(p->as);
     if (refs <= 1) return;
 
     struct proc_image_walk w = { .target = p, .out = out, .zombies = 0, .bits = 0 };
@@ -2846,7 +3110,63 @@ void proc_image_join_locked(const struct Proc *p, struct ProcImageJoin *out) {
     // true -- which is the direction that matters, since a missed sharer here is
     // a privilege question rather than a cosmetic one.
     u32 others = (u32)(refs - 1);
-    out->shared = others > w.zombies;
+    if (others > w.zombies) out->shared = true;
+}
+
+struct ShareFamily *proc_image_share_fork_locked(struct Proc *parent, struct Proc *child) {
+    if (!parent || parent->magic != PROC_MAGIC || !child || child->magic != PROC_MAGIC)
+        extinction("proc_image_share_fork_locked: NULL or corrupted Proc");
+    struct AddrSpace *cas = child->as, *pas = parent->as;
+    if (!cas || !pas || cas == pas) return NULL;
+    // The clone puts a child that maps shared anonymous memory in a family; the
+    // child is unpublished, so nothing has unmapped anything of it yet.
+    if (cas->shared_maps && !cas->family)
+        extinction("proc_image_share_fork_locked: a sharing child space outside any family");
+    if (!cas->family) return NULL;
+
+    // Link the parent's space to the child's family -- or, if a rival fork by
+    // a peer thread gave the parent one after this fork's clone read it, move
+    // the child onto the parent's: a space is in one family, and the parent's
+    // is published. A published space's pointer is written only here, under
+    // this lock, once (NULL to a family), and without the parent's as->lock,
+    // which a clone holds across its copy (audit round 37 P2-1). The two
+    // readers that do not hold this lock see it either way and are sound
+    // either way: a clone that reads NULL gives its child a new family, which
+    // its own publication moves onto this one (the arm below); an unmap fold
+    // that reads NULL folds nothing, and misses nothing, because the child's
+    // family is empty until the ORs below and what they add is the parent's
+    // own (its join and word, and a child that inherits from it). A stamp
+    // through the child comes after this hold, and the fold's fence orders
+    // the parent's reads of any bytes it covers before the fold (vma_remove_in).
+    struct ShareFamily *spare = NULL;
+    struct ShareFamily *pf = pas->family;
+    if (!pf) {
+        share_family_get(cas->family);
+        __atomic_store_n(&pas->family, cas->family, __ATOMIC_RELEASE);
+    } else if (pf != cas->family) {
+        share_family_get(pf);
+        spare = cas->family;
+        cas->family = pf;
+    }
+
+    // Everything that could drive these bytes from the parent's side: its
+    // whole join (the Procs on its space, the space's departed holders, and
+    // its family's record), its own word, and the child's. Read in the hold
+    // that publishes the child, the one every elevation path holds, so an
+    // elevation that raced ahead is weighed here and one that comes after
+    // finds the image shared and is refused.
+    struct ProcImageJoin j;
+    proc_image_join_locked(parent, &j);
+    caps_t caps = j.caps
+                | __atomic_load_n(&parent->caps, __ATOMIC_ACQUIRE)
+                | __atomic_load_n(&child->caps, __ATOMIC_ACQUIRE);
+    u32 guards = (j.flags
+                  | __atomic_load_n(&parent->proc_flags, __ATOMIC_ACQUIRE)
+                  | __atomic_load_n(&child->proc_flags, __ATOMIC_ACQUIRE))
+               & PROC_IMAGE_GUARDS;
+    __atomic_fetch_or(&cas->family->caps, caps, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&cas->family->guards, guards, __ATOMIC_RELEASE);
+    return spare;
 }
 
 static void proc_image_stamp_one(struct Proc *q, struct proc_image_walk *w) {
@@ -2854,11 +3174,22 @@ static void proc_image_stamp_one(struct Proc *q, struct proc_image_walk *w) {
         __atomic_fetch_or(&q->proc_flags, w->bits, __ATOMIC_RELAXED);
 }
 
-void proc_image_stamp_locked(struct Proc *p, u32 bits) {
+// OR `bits` into `p` AND into every other mapper of its address space (zombies
+// included), and into its space's share family record -- a restriction on the
+// image binds every door to it. Caller holds g_proc_table_lock, and no address
+// space's lock.
+
+static void proc_image_stamp_locked(struct Proc *p, u32 bits) {
     if (!p || p->magic != PROC_MAGIC)
         extinction("proc_image_stamp_locked: NULL or corrupted Proc");
     __atomic_fetch_or(&p->proc_flags, bits, __ATOMIC_RELAXED);
-    if (!p->as || addrspace_ref_count(p->as) <= 1) return;
+    // And every other space this image reaches through shared anonymous
+    // memory (votes 120 + 122): the bits go on the share family's record,
+    // which every member's join reads. The pointer is stable under this lock.
+    u32 guards = bits & PROC_IMAGE_GUARDS;
+    if (p->as && p->as->family && guards)
+        __atomic_fetch_or(&p->as->family->guards, guards, __ATOMIC_RELEASE);
+    if (!p->as || addrspace_owner_count(p->as) <= 1) return;
     struct proc_image_walk w = { .target = p, .out = NULL, .zombies = 0, .bits = bits };
     proc_image_visit(proc_image_stamp_one, &w);
 }
@@ -2904,13 +3235,13 @@ static void proc_seal_locked(struct Proc *p, u32 bits) {
 }
 void proc_seal(struct Proc *p, u32 bits) {
     if (!p) return;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     proc_seal_locked(p, bits);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 
 int proc_set_seat_service(struct Proc *p) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     int rc = -1;
     if (p && !g_seat.service && !g_seat.client) {
         u64 generation = g_seat.generation;
@@ -2922,28 +3253,30 @@ int proc_set_seat_service(struct Proc *p) {
         proc_seal_locked(p, PROC_FLAG_NODUMP | PROC_FLAG_NOTRACE);
         rc = 0;
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return rc;
 }
 
 // Warden designates the normal compositor at spawn. It remains untrusted:
 // this role only admits broker requests, never physical input or private frames.
+// Its one other effect is the band (ARCH 8.3), so only a designation that took sets it.
 int proc_set_seat_client(struct Proc *p) {
-    irq_state_t lock = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t lock = proc_table_lock_acquire();
     int rc = -1;
     if (p && g_seat.service && !g_seat.client && g_seat.phase == SEAT_NORMAL) {
         g_seat.client = p;
+        __atomic_fetch_or(&p->proc_flags, PROC_FLAG_SEAT_CLIENT, __ATOMIC_RELEASE);
         rc = 0;
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, lock);
+    proc_table_lock_release(lock);
     return rc;
 }
 
 // Caller holds the proc-table lock. Failing cancels the held grant, scrubs the
 // secret queue and closes the episode the SEAT opened. It never closes an
-// episode the seat does not own: a serial episode runs only while the seat is
-// NORMAL (proc_console_sak_from refuses otherwise), so abandoning on a
-// NORMAL-phase failure would unfreeze the console under a serial key entry.
+// episode the seat does not own: a serial episode opens only while the seat is
+// NORMAL (proc_console_sak_from refuses otherwise) and may outlast it, and
+// abandoning one here would unfreeze the console under a serial key entry.
 // Ordinary pixels come back only through SEAT_RESTORED, never from here.
 static void proc_seat_fail_locked(void) {
     bool owns_episode = g_seat.phase == SEAT_EXCLUSIVE;
@@ -2957,6 +3290,26 @@ static void proc_seat_fail_locked(void) {
     if (owns_episode && cons_episode_abandon()) proc_console_owner_restore_locked();
 }
 
+// A seat back at NORMAL through a failure retires its generation. Corvus polls
+// after END, and NORMAL at the generation it holds is how it knows the restore
+// committed the grant; a failure cancelled that grant. Not at the failure itself:
+// Lictor keys its failure notice on the generation it activated.
+static void seat_retire_generation_locked(void) {
+    if (g_seat.generation != ~0ull) g_seat.generation++;
+}
+
+// Where the console episode runs, for Corvus to read instead of inferring it
+// from the phase: a seat can reach NORMAL after the SAK that posted its note and
+// before Corvus asks, and a serial prompt then sits on a console nothing froze.
+// An active episode is the seat's only while the seat is EXCLUSIVE: BEGIN from a
+// seat sets EXCLUSIVE, and END and every abandon leave it, all under
+// g_proc_table_lock. The seat cannot open one over a serial episode, and a
+// failure never closes a serial one, which is why FAILED can read serial.
+static u32 seat_episode_medium_locked(void) {
+    if (!cons_episode_active()) return SEAT_MEDIUM_NONE;
+    return g_seat.phase == SEAT_EXCLUSIVE ? SEAT_MEDIUM_GRAPHICAL : SEAT_MEDIUM_SERIAL;
+}
+
 static bool seat_attention_held(void) {
     bool ctrl = g_seat.held[SEAT_KEY_LEFTCTRL] || g_seat.held[SEAT_KEY_RIGHTCTRL];
     bool alt  = g_seat.held[SEAT_KEY_LEFTALT]  || g_seat.held[SEAT_KEY_RIGHTALT];
@@ -2966,7 +3319,7 @@ static bool seat_attention_held(void) {
 int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
     if (!p || !m) return -1;
     if (op == SEAT_ACK) return proc_console_sak_from(p, m->generation) ? 0 : -1;
-    irq_state_t lock = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t lock = proc_table_lock_acquire();
     bool service = g_seat.service == p;
     bool corvus = g_console_trusted_proc == p;
     int rc = -1;
@@ -2998,7 +3351,8 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
             g_seat.key_head = g_seat.key_len = 0;
             seat_zero(g_seat.frame, sizeof(g_seat.frame));
             seat_zero(g_seat.keys, sizeof(g_seat.keys));
-            g_seat.deadline = now + 5000000000ull;
+            g_seat.deadline = now + SEAT_QUIESCE_NS;
+            g_seat.quiesce_limit = now + SEAT_QUIESCE_LIMIT_NS;
         } else if (g_seat.phase == SEAT_EXCLUSIVE && m->value == 1 &&
                 g_seat.frame_sequence != 0 && g_seat.visible_sequence == g_seat.frame_sequence) {
             if (m->length > sizeof(g_seat.keys) - g_seat.key_len) {
@@ -3014,6 +3368,14 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
     }
     if (!m->generation || m->generation != g_seat.generation) goto done;
     if (op == SEAT_FAIL && service) { proc_seat_fail_locked(); rc = 0; goto status; }
+    // An expired quiesce has already failed above, so a renewal only ever extends a
+    // live one, and never past the limit the chord set.
+    if (op == SEAT_RENEW && service && g_seat.phase == SEAT_QUIESCING) {
+        if (now >= g_seat.quiesce_limit) goto done;
+        u64 renewed = now + SEAT_QUIESCE_NS;
+        g_seat.deadline = renewed < g_seat.quiesce_limit ? renewed : g_seat.quiesce_limit;
+        rc = 0; goto status;
+    }
     // RESTORED closes RESTORING (the episode ended; commit its grant) and also
     // FAILED (nothing to commit: the failure already cancelled the grant and
     // zeroed its identity, so this arm can release no authority). Without the
@@ -3022,6 +3384,7 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
     if (op == SEAT_RESTORED && service &&
             (g_seat.phase == SEAT_RESTORING || g_seat.phase == SEAT_FAILED)) {
         for (u32 i = 0; i < sizeof(g_seat.held); i++) if (g_seat.held[i]) goto done;
+        bool failed = g_seat.phase == SEAT_FAILED;
         // Physical restore + release drainage have completed. This grant-lock
         // release is the authority commit, ordered with failure by our lock.
         if (g_seat.grant_stripes && !cap_release_seat_grant(
@@ -3029,6 +3392,7 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
             proc_seat_fail_locked(); goto done;
         }
         g_seat.phase = SEAT_NORMAL;
+        if (failed) seat_retire_generation_locked();
         g_seat.grant_stripes = g_seat.grant_session = 0;
         g_seat.masked_len = 0;
         seat_zero(g_seat.keys, sizeof(g_seat.keys));
@@ -3093,7 +3457,7 @@ status:
     seat_zero(m, sizeof(*m));
     m->generation = g_seat.generation;
     m->sequence = g_seat.frame_sequence;
-    m->code = g_seat.masked_len;
+    m->code = op == SEAT_QUERY ? seat_episode_medium_locked() : g_seat.masked_len;
     m->value = g_seat.frame_sequence && g_seat.visible_sequence == g_seat.frame_sequence;
     m->phase = g_seat.phase;
     if (service) {
@@ -3101,7 +3465,7 @@ status:
         seat_copy(m->data, g_seat.frame, g_seat.frame_len);
     }
 done:
-    spin_unlock_irqrestore(&g_proc_table_lock, lock);
+    proc_table_lock_release(lock);
     return rc;
 }
 
@@ -3114,7 +3478,7 @@ done:
 int proc_console_episode(struct Proc *p, u32 op) {
     if (!p) return -1;
     int rc = -1;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     if (g_console_trusted_proc == p) {
         switch (op) {
         case SYS_CONSOLE_EPISODE_ARM:
@@ -3137,32 +3501,34 @@ int proc_console_episode(struct Proc *p, u32 op) {
             break;
         }
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return rc;
 }
 
+#ifdef KERNEL_TESTS
 struct Proc *proc_test_console_owner_pre_sak(void) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *o = g_console_owner_pre_sak;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return o;
 }
 
 struct Proc *proc_test_console_trusted(void) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *t = g_console_trusted_proc;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return t;
 }
 
 // Test-only: read g_console_owner (the SAK-transition target assertion in
 // kernel/test/test_cons.c). Externed in the test (the proc_test_link pattern).
 struct Proc *proc_test_console_owner(void) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *o = g_console_owner;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return o;
 }
+#endif
 
 // =============================================================================
 // P5-corvus-srv-impl-a2: the /srv service-registry post-gate.
@@ -3176,6 +3542,17 @@ struct Proc *proc_test_console_owner(void) {
 // discipline as console-attachment: kernel-stamped, never cleared, never
 // propagated by rfork. specs/corvus.tla pins it as MarkMayPost gating
 // PostService.
+
+void proc_mark_session_registry(struct Proc *p) {
+    if (!p || p->magic != PROC_MAGIC || p->state != PROC_STATE_ALIVE)
+        extinction("proc_mark_session_registry: invalid Proc");
+    __atomic_or_fetch(&p->proc_flags, PROC_FLAG_SESSION_REGISTRY, __ATOMIC_RELAXED);
+}
+
+bool proc_may_create_srv_registry(const struct Proc *p) {
+    return p && p->magic == PROC_MAGIC &&
+        (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_SESSION_REGISTRY);
+}
 
 void proc_mark_may_post_service(struct Proc *p) {
     if (!p)                    extinction("proc_mark_may_post_service(NULL)");
@@ -3233,6 +3610,34 @@ u32 proc_spawn_budget_resolve(const struct Proc *parent, u32 req) {
     if (req <= inherited) return req;           // reduction needs no authority
     if (proc_may_raise_page_budget(parent)) return req;
     return 0;                                   // raise without authority -> refuse
+}
+
+// The thread budget's decision, the page budget's rules (ARCH 7.3.5).
+u32 proc_spawn_thread_budget_resolve(const struct Proc *parent, u32 req) {
+    if (!parent) return 0;
+    u32 inherited = __atomic_load_n(&parent->thread_budget, __ATOMIC_RELAXED);
+    if (inherited == 0) inherited = proc_default_thread_budget();
+    if (req == 0) return inherited;
+    if (req > proc_thread_budget_hard_max()) return 0;   // refuse (never silently clamp)
+    if (req <= inherited) return req;                   // reduction needs no authority
+    if (proc_may_raise_thread_budget(parent)) return req;
+    return 0;
+}
+
+void proc_mark_may_raise_thread_budget(struct Proc *p) {
+    if (!p)                    extinction("proc_mark_may_raise_thread_budget(NULL)");
+    if (p->magic != PROC_MAGIC)
+        extinction("proc_mark_may_raise_thread_budget on corrupted Proc");
+    if (p->state != PROC_STATE_ALIVE)
+        extinction("proc_mark_may_raise_thread_budget on non-ALIVE Proc");
+    __atomic_or_fetch(&p->proc_flags, PROC_FLAG_MAY_RAISE_THREAD_BUDGET,
+                      __ATOMIC_RELAXED);
+}
+
+bool proc_may_raise_thread_budget(const struct Proc *p) {
+    if (!p || p->magic != PROC_MAGIC) return false;
+    return (__atomic_load_n(&p->proc_flags, __ATOMIC_RELAXED)
+            & PROC_FLAG_MAY_RAISE_THREAD_BUDGET) != 0;
 }
 
 // CL-5: the page-budget raise authority. Same one-way / atomic-RMW / never-
@@ -3335,10 +3740,8 @@ bool proc_caught_note_pending(const struct Proc *p) {
 // serialization -- with wait_lock HELD ACROSS wakeup (Option A) so a torpor
 // waiter's stack rendez cannot be popped out from under the waker.
 //
-// Deliberate deltas from the death template (see the proc.h contract):
-// no torpor_wake_all_for_proc (torpor waiters are reachable through
-// rendez_blocked_on, and tsleep's widened register-then-observe closes the
-// register-after-walk race) and a kick of each thread running elsewhere in
+// Deliberate delta from the death template (see the proc.h contract):
+// a kick of each thread running elsewhere in
 // place of smp_resched_others. Since #964 the IRQ-from-EL0 tail carries the
 // notes leg, so IPI_RESCHED makes a thread spinning at EL0 take the interrupt
 // at once rather than at its next tick; only the CPUs running a thread of `p`
@@ -3358,6 +3761,7 @@ void proc_interrupt_terminate_wake(struct Proc *p) {
     if (p == g_kproc) return;            // belt: the arm never latches kproc
     if (p->state != PROC_STATE_ALIVE) return;
     if (!proc_intr_terminate_pending(p)) return;
+    irq_state_t s = proc_threads_lock(p);
     for (struct Thread *peer = p->threads; peer; peer = peer->next_in_proc) {
         irq_state_t ws = spin_lock_irqsave(&peer->wait_lock);
         struct Rendez *r = peer->rendez_blocked_on;
@@ -3365,10 +3769,11 @@ void proc_interrupt_terminate_wake(struct Proc *p) {
         spin_unlock_irqrestore(&peer->wait_lock, ws);
         sched_kick_thread(peer);
     }
+    proc_threads_unlock(p, s);
 }
 
 // item 11 (ARCH 8.8.3): the CAUGHT-note twin of proc_interrupt_terminate_wake,
-// on the same lock contract (CALLER HOLDS g_proc_table_lock; see the proc.h
+// on the same lock contract (it takes p->threads_lock; see the proc.h
 // contract), gated on the caught-note sub-field instead of the terminate latch.
 // Interrupt-posting sites call it right after proc_interrupt_terminate_wake: for
 // a given post exactly one of the two latches is armed (uncaught -> terminate;
@@ -3382,16 +3787,19 @@ void proc_caught_note_wake(struct Proc *p) {
 }
 
 // ARCH 8.8.3, "Which thread takes a caught note" (operator votes 2026-10-12;
-// specs/caught_target.tla). A candidate for family `fam` is not exiting (read
-// under g_proc_table_lock, which every walk holds), has the family unmasked,
+// specs/caught_target.tla). A candidate for family `fam` is not exiting and not
+// doomed by an exec (both read under p->threads_lock, which every walk holds),
+// has the family unmasked,
 // runs no handler, and is not in a wait that holds. The mask and the handler
-// flag are the thread's own, written without a lock, so they read exactly only
+// flag are the thread's own (thread.h), written without a lock: exact only
 // while it is blocked (it wrote them before it published its wait under
 // wait_lock); an awake thread designated on a stale value gives the
 // designation up at its tail or at its next wait (caught_target.tla Fresh,
 // BUGGY_STALE_KEEPS).
-static bool caught_candidate(const struct Thread *x, u32 fam) {
+static bool caught_candidate(const struct Proc *p, const struct Thread *x, u32 fam) {
     if (x->state == THREAD_EXITING) return false;
+    // An exec has doomed it: it dies at its tail before the notes leg runs.
+    if (proc_exec_dooms(p, x)) return false;
     if (__atomic_load_n(&x->note_mask, __ATOMIC_RELAXED) & fam) return false;
     if (__atomic_load_n(&x->in_handler, __ATOMIC_RELAXED)) return false;
     return __atomic_load_n(&x->caught_wait, __ATOMIC_RELAXED) != CAUGHT_WAIT_HOLDS;
@@ -3410,25 +3818,28 @@ static bool caught_waits(const struct Thread *x, u8 kind) {
 // signal, waking it from an interruptible sleep even while a worker runs.
 static struct Thread *caught_pick(struct Proc *p, u32 fam, struct Thread *poster,
                                   struct Thread *skip) {
+    ASSERT_TL_HELD(p);
     struct Thread *main_t = proc_main_thread_locked(p);
     if (main_t == skip) main_t = NULL;
-    if (poster && poster != skip && caught_candidate(poster, fam)) return poster;
+    if (poster && poster != skip && caught_candidate(p, poster, fam)) return poster;
     static const u8 order[2] = { CAUGHT_WAIT_NONE, CAUGHT_WAIT_UNWINDS };
     for (u32 i = 0; i < 2u; i++) {
-        if (main_t && caught_candidate(main_t, fam) && caught_waits(main_t, order[i]))
+        if (main_t && caught_candidate(p, main_t, fam) && caught_waits(main_t, order[i]))
             return main_t;
         for (struct Thread *x = p->threads; x; x = x->next_in_proc)
-            if (x != skip && caught_candidate(x, fam) && caught_waits(x, order[i]))
+            if (x != skip && caught_candidate(p, x, fam) && caught_waits(x, order[i]))
                 return x;
     }
     return NULL;
 }
 
 // Make a designee take its note: wake it if it is blocked in an unwinding wait,
-// else kick it, so a thread running at EL0 takes an IRQ into its tail. Caller
+// else kick it, so a thread running at EL0 takes an IRQ into its tail. Until a
+// table governs the Proc, a wait of that kind rides the note out and the first
+// row's re-read is what ends it, so a wake here would be for nothing. Caller
 // holds x->wait_lock.
 static void caught_rouse_locked(struct Thread *x) {
-    if (caught_waits(x, CAUGHT_WAIT_UNWINDS)) {
+    if (caught_waits(x, CAUGHT_WAIT_UNWINDS) && notes_table_governs(x->proc)) {
         struct Rendez *r = x->rendez_blocked_on;
         if (r && r != &x->debug_rendez) wakeup(r);
         return;
@@ -3444,18 +3855,18 @@ enum { CAUGHT_DESIGNATED, CAUGHT_SETTLED, CAUGHT_STALE };
 #define CAUGHT_REPICKS 4u
 
 #ifdef KERNEL_TESTS
-// The *_for_test convention: the next `n` designations in `p` go stale, as when
+// Test hook: the next `n` designations in `p` go stale, as when
 // each pick enters a wait that holds between the pick and the re-check. Returns
 // what the last count left unconsumed; (NULL, 0) resets.
 static struct Proc *g_caught_stale_proc;
 static u32          g_caught_stale_left;
-u32 caught_force_stale_for_test(struct Proc *p, u32 n);
 u32 caught_force_stale_for_test(struct Proc *p, u32 n) {
     __atomic_store_n(&g_caught_stale_proc, p, __ATOMIC_RELEASE);
     return __atomic_exchange_n(&g_caught_stale_left, n, __ATOMIC_ACQ_REL);
 }
-u32 caught_repicks_for_test(void);
 u32 caught_repicks_for_test(void) { return CAUGHT_REPICKS; }
+static u32 g_caught_walks;
+u32 caught_walks_for_test(void) { return __atomic_load_n(&g_caught_walks, __ATOMIC_ACQUIRE); }
 static bool caught_forced_stale(const struct Proc *p) {
     if (__atomic_load_n(&g_caught_stale_proc, __ATOMIC_ACQUIRE) != p) return false;
     u32 left = __atomic_load_n(&g_caught_stale_left, __ATOMIC_ACQUIRE);
@@ -3478,15 +3889,15 @@ static int caught_designate(struct Proc *p, struct Thread *x, u32 fam) {
 #endif
     int rc = CAUGHT_STALE;
     irq_state_t ws = spin_lock_irqsave(&x->wait_lock);
-    if (caught_candidate(x, fam)) {
+    if (caught_candidate(p, x, fam)) {
         rc = CAUGHT_SETTLED;
-        u16 flags = __atomic_load_n(&p->note_caught, __ATOMIC_ACQUIRE);
+        u32 flags = __atomic_load_n(&p->note_caught, __ATOMIC_ACQUIRE);
         while ((flags & (fam << CAUGHT_LATCH_SHIFT)) &&
                !(flags & (fam << CAUGHT_CLAIM_SHIFT))) {
             if (__atomic_compare_exchange_n(&p->note_caught, &flags,
-                                            (u16)(flags | (fam << CAUGHT_CLAIM_SHIFT)),
+                                            flags | (fam << CAUGHT_CLAIM_SHIFT),
                                             false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                __atomic_or_fetch(&x->note_target, (u8)fam, __ATOMIC_RELEASE);
+                __atomic_or_fetch(&x->note_target, (u16)fam, __ATOMIC_RELEASE);
                 caught_rouse_locked(x);
                 rc = CAUGHT_DESIGNATED;
                 break;
@@ -3500,19 +3911,113 @@ static int caught_designate(struct Proc *p, struct Thread *x, u32 fam) {
 // Wake every thread blocked in an unwinding wait with `fam` unmasked: they race
 // for the claim, and one unwinds. The fallback when the picks keep going stale.
 static void caught_wake_unwinders(struct Proc *p, u32 fam) {
+    ASSERT_TL_HELD(p);
     for (struct Thread *x = p->threads; x; x = x->next_in_proc) {
         irq_state_t ws = spin_lock_irqsave(&x->wait_lock);
         struct Rendez *r = x->rendez_blocked_on;
-        if (caught_candidate(x, fam) && caught_waits(x, CAUGHT_WAIT_UNWINDS) &&
+        if (caught_candidate(p, x, fam) && caught_waits(x, CAUGHT_WAIT_UNWINDS) &&
             r && r != &x->debug_rendez)
             wakeup(r);
         spin_unlock_irqrestore(&x->wait_lock, ws);
     }
 }
 
+// End whatever wait `x` is in but a debug stop, so it reads its note word again.
+static void note_rouse_fatal_locked(struct Thread *x) {
+    struct Rendez *r = x->rendez_blocked_on;
+    if (r && r != &x->debug_rendez) wakeup(r);
+    sched_kick_thread(x);
+}
+
+// A disposition just became terminate, so a direct note a peer was riding out is
+// now fatal, and only that peer's own wait or tail reads its word. The caller stored
+// the disposition first: a post whose hold of threads_lock comes after this one's
+// reads the new disposition itself, and one before it has set the bit seen here.
+void proc_note_direct_rouse(struct Proc *p) {
+    if (!p || p->magic != PROC_MAGIC || p == g_kproc) return;
+    struct Thread *self = current_thread();
+    irq_state_t s = proc_threads_lock(p);
+    for (struct Thread *x = p->threads; x; x = x->next_in_proc) {
+        if (x == self || __atomic_load_n(&x->note_direct, __ATOMIC_ACQUIRE) == 0) continue;
+        irq_state_t ws = spin_lock_irqsave(&x->wait_lock);
+        note_rouse_fatal_locked(x);
+        spin_unlock_irqrestore(&x->wait_lock, ws);
+    }
+    proc_threads_unlock(p, s);
+}
+
+// ARCH 7.6.4: post `name` at the one thread `tid` of `p`. The caller pins `p`
+// (it is the caller's own, or g_proc_table_lock is held). A thread not yet freed
+// but past THREAD_EXITING accepts the note and nothing receives it, as a dead
+// child accepts one from its parent. `sender` is what a queued note records.
+//
+// Reading the disposition and setting the bit share one hold of threads_lock, the
+// hold notes_discard_name's walk comes after its disposition store: see there.
+// Rousing the target under its wait_lock pairs with the register-then-observe in
+// sleep_common and tsleep_common, which read the word under that lock (I-9).
+int proc_note_thread(struct Proc *p, int tid, const char *name, struct Proc *sender) {
+    if (!p || p->magic != PROC_MAGIC || p == g_kproc) return -(int)T_E_SRCH;
+    int bit = notes_direct_bit(name);
+    if (bit < 0) return -(int)T_E_INVAL;
+
+    irq_state_t s = proc_threads_lock(p);
+    struct Thread *x = p->threads;
+    while (x && x->tid != tid) x = x->next_in_proc;
+    if (!x) {
+        proc_threads_unlock(p, s);
+        return -(int)T_E_SRCH;
+    }
+    bool to_queue = false, on_word = false;
+    if (p->state == PROC_STATE_ALIVE && x->state != THREAD_EXITING) {
+        to_queue = proc_is_self_managing_notes(p);
+        if (!to_queue && !notes_direct_ignored(p, name)) {
+            __atomic_or_fetch(&x->note_direct, (u16)(1u << (u32)bit), __ATOMIC_RELEASE);
+            on_word = true;
+            // Masked or not. The owner writes its mask with no lock and no fence, so
+            // a read here can see the old mask while the owner, having unmasked,
+            // reads a word without this bit, and each misses the other. The reader's
+            // re-check under wait_lock is the precision: a masked sleeper parks again.
+            if (x != current_thread()) {
+                irq_state_t ws = spin_lock_irqsave(&x->wait_lock);
+                if (notes_direct_is_fatal(p, name))
+                    note_rouse_fatal_locked(x);
+                else
+                    caught_rouse_locked(x);
+                spin_unlock_irqrestore(&x->wait_lock, ws);
+            }
+        }
+    }
+    proc_threads_unlock(p, s);
+    // A taker in SYS_NOTE_WAIT blocked the family, so nothing above woke it. After the
+    // bit: it hooks the queue's list before it reads the word.
+    if (on_word) proc_wake_or_owe(&p->notes->owed);
+    if (!to_queue) return 0;
+
+    // A self-managing Proc reads its notes from an fd, which has no per-thread
+    // reader, and runs no handler: the note joins the queue.
+    int rc = notes_post(p, name, 0u, sender, false);
+    if (rc == 0) {
+        proc_interrupt_terminate_wake(p);
+        proc_caught_note_wake(p);
+    }
+    return rc;
+}
+
 void proc_caught_note_walk(struct Proc *p, struct Thread *skip) {
     if (!p || p->magic != PROC_MAGIC) return;
     if (p == g_kproc) return;            // belt: the arm never latches kproc
+    irq_state_t s = proc_threads_lock(p);
+    proc_caught_note_walk_locked(p, skip);
+    proc_threads_unlock(p, s);
+}
+
+void proc_caught_note_walk_locked(struct Proc *p, struct Thread *skip) {
+    if (!p || p->magic != PROC_MAGIC) return;
+    if (p == g_kproc) return;            // belt: the arm never latches kproc
+    ASSERT_TL_HELD(p);
+#ifdef KERNEL_TESTS
+    __atomic_add_fetch(&g_caught_walks, 1u, __ATOMIC_RELEASE);
+#endif
     if (p->state != PROC_STATE_ALIVE) return;
     if (!proc_caught_note_pending(p)) return;
     const bool     pheno  = proc_caught_note_eintr_ready(p);
@@ -3538,8 +4043,8 @@ void proc_caught_note_walk(struct Proc *p, struct Thread *skip) {
         }
     }
 
-    // Every family queued and held by nobody gets one thread. A native Proc's
-    // waits never unwind for a caught note (item 11c), so its walk only kicks.
+    // Every family queued and held by nobody gets one thread. A Proc no table
+    // governs never unwinds a wait for a caught note, so its walk only kicks.
     // No pick means no thread can take the note soon; any thread's tail still
     // delivers it.
     u32 open = caught & ~held & NOTE_MASK_SUPPORTED;
@@ -3645,12 +4150,42 @@ bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
     return true;
 }
 
-// proc_caps_by_stripes — caps-only wrapper over the richer snapshot. Keeps
-// the existing SYS_SRV_PEER + spec-mapped API (and its NULL-out rejection;
-// specs/corvus.tla ConnOpPeerWasLive) unchanged for current callers.
-bool proc_caps_by_stripes(u64 stripes, caps_t *caps_out) {
-    if (!caps_out) return false;
-    return proc_peer_snapshot_by_stripes(stripes, caps_out, NULL, NULL, NULL, NULL, NULL);
+// AS-2 admission identity. As with peer_snapshot_cb, no Proc pointer escapes
+// the table walk. Exec swaps p->as under this same lock; an old ring cannot
+// capture the successor image even though exec preserves the Proc's stripes.
+bool proc_service_identity_snapshot(const struct Proc *p,
+                                    struct ProcServiceIdentity *out) {
+    if (!out) return false;
+    *out = (struct ProcServiceIdentity){0};
+    if (!p || !proc_stripes(p)) return false;
+    perm_identity_from_proc(p, &out->access);
+    out->stripes = proc_stripes(p);
+    out->pid = p->pid;
+    out->console_attached = proc_is_console_attached(p);
+    return true;
+}
+
+struct service_snapshot_ctx {
+    u64 stripes;
+    const struct AddrSpace *as;
+    struct ProcServiceIdentity *out;
+    bool found;
+};
+static int service_snapshot_cb(struct Proc *p, void *arg) {
+    struct service_snapshot_ctx *c = arg;
+    if (p->state != PROC_STATE_ALIVE || p->stripes != c->stripes || p->as != c->as)
+        return 0;
+    c->found = proc_service_identity_snapshot(p, c->out);
+    return c->found ? 1 : 0;
+}
+bool proc_service_snapshot_by_stripes(u64 stripes, const struct AddrSpace *as,
+                                      struct ProcServiceIdentity *out) {
+    if (!out) return false;
+    *out = (struct ProcServiceIdentity){0};
+    if (!stripes || !as) return false;
+    struct service_snapshot_ctx c = { stripes, as, out, false };
+    proc_for_each(service_snapshot_cb, &c);
+    return c.found;
 }
 
 // A-1a: proc_apply_identity — the single audited identity mutation site.
@@ -3776,17 +4311,19 @@ int proc_become_legate_locked(struct Proc *p, u64 caps_to_or, u32 session_id,
     return 0;
 }
 
+#ifdef KERNEL_TESTS
 // For callers that do NOT already hold g_proc_table_lock. The clearance redeem
 // is not one of them: it takes the lifecycle lock itself, before the grant
 // table, and calls the _locked form above.
 int proc_become_legate(struct Proc *p, u64 caps_to_or, u32 session_id,
                        u64 valid_until, u32 legate_flags) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     int rc = proc_become_legate_locked(p, caps_to_or, session_id, valid_until,
                                        legate_flags);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return rc;
 }
+#endif // KERNEL_TESTS
 
 // Teardown walk context + callback. The callback group-terminates every Proc
 // carrying `scope_id` except `except` (the legate root on its own exit, which
@@ -3834,6 +4371,7 @@ static int legate_teardown_cb(struct Proc *m, void *arg) {
 // PRECONDITION: caller holds g_proc_table_lock (uses the LOCKED proc_for_each_walk;
 // proc_for_each would re-take it -> deadlock). The flag read pairs (ACQUIRE) with
 // proc_become_legate's RELEASE store; legate_scope_id is its coherent companion.
+VISIBLE_IF_KERNEL_TESTS
 void proc_legate_teardown_if_root(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC) return;
     if (!(__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_LEGATE_ROOT))
@@ -3872,8 +4410,9 @@ static int session_hangup_cb(struct Proc *m, void *arg) {
     if (m == g_kproc)      return 0;
     // ISOLATION DEPENDENCY (arm-6 F1): sid == leader-pid identifies EXACTLY the
     // leader's genuine fork-descendants ONLY because pids never recycle
-    // (g_next_pid is strictly monotonic + saturates at INT_MAX, where proc_alloc
-    // refuses, rather than wrapping). A member's sid is set only to its own pid (setsid)
+    // (the id space is strictly monotonic and ends at PROC_ID_LAST, where
+    // proc_alloc refuses, rather than wrapping; an exec moves a pid between
+    // threads of one Proc, never to another). A member's sid is set only to its own pid (setsid)
     // or inherited from its parent (rfork), so the value leader-pid propagates
     // solely down the leader's subtree. If pid recycling is ever introduced (a
     // free-list / a wrap), a stale sid on an orphaned member of a DEFUNCT
@@ -3885,7 +4424,12 @@ static int session_hangup_cb(struct Proc *m, void *arg) {
     return 0;   // visit every Proc
 }
 
-void proc_session_hangup_if_leader(struct Proc *p) {
+// arm-6 (IDENTITY-DESIGN §9.9.1) -- if `p` leads its own session (sid == pid)
+// armed with PROC_FLAG_SESSION_HANGUP, group-terminate every OTHER ALIVE Proc
+// sharing its sid. The session-lifecycle sibling of the legate teardown above
+// (same chokepoint, same held-lock contract, NOT I-26-gated). A non-armed Proc
+// or an armed non-leader is a no-op. PRECONDITION: caller holds g_proc_table_lock.
+static void proc_session_hangup_if_leader(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC) return;
     if (!(__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_SESSION_HANGUP))
         return;
@@ -3900,10 +4444,105 @@ void proc_session_hangup_if_leader(struct Proc *p) {
 // locked's walk; the lock is `static` here so we expose helpers rather
 // than the symbol.
 irq_state_t proc_table_lock_acquire(void) {
-    return spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    __atomic_store_n(&g_proc_table_holder, current_thread(), __ATOMIC_RELAXED);
+    return s;
 }
+
+// specs/poll_owed.tla Release: each walk this hold owed begins here, under
+// the lock -- a bookmark at the head of its list, pinning the list's Proc --
+// and finishes after the drop, IRQs on and preemptible. Then the lock is
+// retaken for the next. Only this thread's own walks: another holder's events
+// chain on that holder.
 void proc_table_lock_release(irq_state_t s) {
+    struct Thread *t = current_thread();
+    if (__atomic_load_n(&g_proc_table_holder, __ATOMIC_RELAXED) != t)
+        extinction("proc_table_lock_release by a thread that did not take it through proc_table_lock_acquire");
+    if (t) {
+        struct poll_waiter mark;
+        struct poll_waiter_list *l;
+        while ((l = poll_owed_begin(&t->table_owed, &mark)) != NULL) {
+            __atomic_store_n(&g_proc_table_holder, NULL, __ATOMIC_RELAXED);
+            spin_unlock_irqrestore(&g_proc_table_lock, s);
+            poll_waiter_list_wake_from(l, &mark);
+            s = spin_lock_irqsave(&g_proc_table_lock);
+            __atomic_store_n(&g_proc_table_holder, t, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_store_n(&g_proc_table_holder, NULL, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&g_proc_table_lock, s);
+}
+
+void proc_wake_or_owe(struct poll_owed *o) {
+    struct Thread *t = current_thread();
+    if (t && __atomic_load_n(&g_proc_table_holder, __ATOMIC_RELAXED) == t)
+        poll_owe(&t->table_owed, o);
+    else
+        poll_waiter_list_wake(o->list);
+}
+
+#ifdef KERNEL_TESTS
+bool proc_table_held_for_test(void) {
+    struct Thread *t = current_thread();
+    return t && __atomic_load_n(&g_proc_table_holder, __ATOMIC_RELAXED) == t;
+}
+#endif
+
+#ifdef KERNEL_TESTS
+// The one-threads_lock-per-CPU rule (ARCH 7.3.1), made checkable: the slot names
+// the Proc whose lock this CPU holds. Only the holding CPU touches its slot, and
+// only with IRQs masked, so the CPU cannot change under it.
+static const struct Proc *g_tl_held[DTB_MAX_CPUS];
+
+static unsigned tl_cpu(void) {
+    unsigned c = smp_cpu_idx_self();
+    if (c >= DTB_MAX_CPUS) extinction("threads_lock: cpu index out of range");
+    return c;
+}
+
+// Stable after the unmask: a holder runs IRQ-masked, so if this thread holds no
+// thread lock, no holder can be on the CPU it reads.
+static const struct Proc *tl_held_here(void) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    const struct Proc *h = g_tl_held[tl_cpu()];
+    spin_unlock_irqrestore(NULL, s);
+    return h;
+}
+
+void proc_threads_assert_held(const struct Proc *p, const char *who) {
+    (void)who;
+    if (tl_held_here() != p)
+        extinction("threads_lock: a _locked thread-list walker without its Proc's lock");
+}
+
+const struct Proc *proc_threads_held_here_for_test(void) {
+    return tl_held_here();
+}
+#endif
+
+irq_state_t proc_threads_lock(struct Proc *p) {
+    // IRQs first: the held-slot check below must run on the CPU that takes the
+    // lock, and a second acquire of the same Proc's lock would spin forever
+    // before any check after it could fire.
+    irq_state_t s = spin_lock_irqsave(NULL);
+#ifdef KERNEL_TESTS
+    unsigned c = tl_cpu();
+    if (g_tl_held[c])
+        extinction("threads_lock: a second Proc's thread lock on one CPU");
+    g_tl_held[c] = p;
+#endif
+    spin_lock(&p->threads_lock);
+    return s;
+}
+
+void proc_threads_unlock(struct Proc *p, irq_state_t s) {
+#ifdef KERNEL_TESTS
+    unsigned c = tl_cpu();
+    if (g_tl_held[c] != p)
+        extinction("threads_lock: released by a CPU that does not hold it");
+    g_tl_held[c] = NULL;
+#endif
+    spin_unlock_irqrestore(&p->threads_lock, s);
 }
 
 // P6-pouch-threads (sub-chunk 9): the clear-child-tid handoff shared by
@@ -3914,7 +4553,7 @@ void proc_table_lock_release(irq_state_t s) {
 // unmapped tidptr silently skips the wake without extinction.
 //
 // The store-then-wake order matters: the joiner's torpor_wait re-checks
-// the user word inside torpor_lock; the lock acquire pairs with this
+// the user word inside its bucket's lock; the lock acquire pairs with this
 // store's preceding lock-release sequence (the producer side of the
 // Linux-futex discipline). Same as torpor's standard producer pattern.
 static void thread_clear_child_tid_handoff(struct Thread *t, struct Proc *p) {
@@ -3946,12 +4585,13 @@ static void proc_orphan_rule_locked(struct Proc *dying);
 
 // The parent's side of p's exit (proc.h). Everything here runs UNDER
 // g_proc_table_lock, which keeps the parent alive through it.
+VISIBLE_IF_KERNEL_TESTS
 void proc_exit_notify_parent_locked(struct Proc *p) {
     struct Proc *par = p->parent;
     if (!par) return;
     // #344 multi-waiter: every Thread of the parent waiting in wait_pid_for
-    // is woken to re-scan. Lock order: proc_table_lock -> list -> rendez.
-    poll_waiter_list_wake(&par->child_waiters);
+    // is woken to re-scan, by the walk this hold owes (proc_wake_or_owe).
+    proc_wake_or_owe(&par->child_owed);
     // P6-pouch-signals-impl (sub-chunk 13a): the synthetic `child_exit` note.
     // notes_post takes the queue lock + the poll_list.lock + (after dropping
     // the queue lock) the queue's Rendez lock -- all compose with
@@ -3969,6 +4609,8 @@ void proc_exit_notify_parent_locked(struct Proc *p) {
     proc_caught_note_wake(par);
 }
 
+static void proc_birth_hold_orphan_rule_locked(struct Proc *p);
+
 // Internal: common Proc-ZOMBIE transition body shared by exits() and
 // thread_exit_self(). MUST be called UNDER g_proc_table_lock. The Proc
 // must be ALIVE; transitions to ZOMBIE, captures exit_msg/exit_status,
@@ -3981,10 +4623,11 @@ void proc_exit_notify_parent_locked(struct Proc *p) {
 // msg:    captured by reference; caller-owned (typically a string
 //         literal). NULL becomes "ok".
 static void proc_become_zombie_locked(struct Proc *p, int status, int sig,
-                                      const char *msg) {
+                                      const char *msg, struct pts_wakes *wakes) {
     // The departure record, under the lock every image join reads it under, and
     // before any reap can unlink p out of the joins' traversal.
     addrspace_record_holder(p->as, p);
+    pts_interaction_invalidate_locked(p, true, wakes);
 
     // A-4a (I-25): if p is a legate ROOT, tear down its scope as it dies. Placed
     // at this chokepoint (not in exits() alone) so the sweep fires on EVERY death
@@ -4022,14 +4665,25 @@ static void proc_become_zombie_locked(struct Proc *p, int status, int sig,
     // with its own lock released); the parked-waiter wakes are the
     // child_waiters precedent below.
     // The compositor is an untrusted client: losing it mid-episode fails the
-    // episode, losing it in NORMAL fails nothing (warden may seat a new one).
+    // episode, losing it in NORMAL fails nothing and frees the slot.
     if (g_seat.client == p) {
         if (g_seat.phase != SEAT_NORMAL) proc_seat_fail_locked();
         g_seat.client = NULL;
     }
+    // The service is the seat's only owner, and nothing replaces it: warden
+    // leaves a persistent service unsupervised once it is READY. A seat left
+    // FAILED could never be restored, and it would refuse the serial BREAK for
+    // the boot. So its death fails the seat (cancelling the grant, scrubbing
+    // the secrets, closing the episode the seat opened) and then ends it as
+    // RESTORED from FAILED does, releasing nothing. A seat with no service
+    // routes no input and no frame, so NORMAL lends the client nothing.
     if (g_seat.service == p) {
         proc_seat_fail_locked();
         g_seat.service = NULL;
+        g_seat.phase = SEAT_NORMAL;
+        seat_retire_generation_locked();
+        seat_zero(g_seat.held, sizeof(g_seat.held));
+        g_seat.masked_len = 0;
     }
     if (g_console_trusted_proc == p && g_seat.phase != SEAT_NORMAL)
         proc_seat_fail_locked();
@@ -4094,7 +4748,7 @@ static void proc_become_zombie_locked(struct Proc *p, int status, int sig,
 // write_eof was never delivered (kernel/pipe.c).
 //
 // CALLED FROM two places, both BEFORE the ZOMBIE transition and both gated
-// on live_peers == 0 under g_proc_table_lock (round-2 F2 retired the old
+// on live_threads == 1 under p->threads_lock (round-2 F2 retired the old
 // thread_count==1 gate -- thread_count counts unreaped EXITING peers):
 //   (1) exits() (the voluntary-exit last live thread -- single-thread
 //       Procs AND joined-then-exits native multi-thread Procs);
@@ -4114,7 +4768,7 @@ static void proc_become_zombie_locked(struct Proc *p, int status, int sig,
 //     mid-close (a UAF). The reaper only ever touches ZOMBIE Procs.
 //   - The table has exactly ONE potential toucher: at site (1)
 //     thread_count == 1 (no peers exist); at site (2) every peer has
-//     committed THREAD_EXITING under g_proc_table_lock, and an EXITING
+//     committed THREAD_EXITING under p->threads_lock, and an EXITING
 //     peer's remaining execution (clear-child-tid handoff + sched()) never
 //     touches the handle table, while no new peer can appear (spawning
 //     requires a RUNNING thread in this Proc and the closer is the only
@@ -4164,23 +4818,23 @@ static void proc_close_handles_at_exit(struct Proc *p) {
         handle_table_free(p->handles);
         p->handles = NULL;
         // The Linux socket rows go with the fds they describe, and with them the
-        // readiness Spoors the rows cache (NP-5): each holds a netd fid, which a
-        // zombie must not pin until its parent reaps it -- the reason the handle
-        // table itself closes here. Inside exit_close_active for the same
+        // Spoors the rows hold (NP-5's readiness cache, the ctl identity): each
+        // holds a netd fid, which a zombie must not pin until its parent reaps
+        // it -- the reason the handle table itself closes here. Inside exit_close_active for the same
         // close-time Tclunk. NULL-safe (a native Proc has no table).
         viv_socktab_reset(__atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE));
         closer->exit_close_active = false;
     }
 }
 
-// Test hook (the *_for_test convention; deliberately absent from the header):
-// the at-exit close, driven on a Proc a test built and never ran. The closer
+#ifdef KERNEL_TESTS
+// Test hook: the at-exit close, driven on a Proc a test built and never ran. The closer
 // flag lands on the calling test thread and is cleared before return, as at a
 // real exit.
-void proc_close_handles_at_exit_for_test(struct Proc *p);
 void proc_close_handles_at_exit_for_test(struct Proc *p) {
     proc_close_handles_at_exit(p);
 }
+#endif
 
 // The window between a last thread's commit to exit and its final close: a
 // kill landing there must find the close marked (ARCH 7.9.1 part B). A test
@@ -4190,7 +4844,6 @@ void proc_close_handles_at_exit_for_test(struct Proc *p) {
 static void (*g_exit_close_test_window)(void);
 static struct Thread *g_exit_close_test_owner;
 
-void proc_exit_close_test_set_window_hook(void (*fn)(void));
 void proc_exit_close_test_set_window_hook(void (*fn)(void)) {
     __atomic_store_n(&g_exit_close_test_owner, fn ? current_thread() : NULL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_exit_close_test_window, fn, __ATOMIC_RELEASE);
@@ -4212,7 +4865,6 @@ static inline void exit_close_test_window(void) {}
 static void (*g_exit_tail_test_hook)(void);
 static struct Thread *g_exit_tail_test_owner;
 
-void proc_exit_tail_test_set_hook(void (*fn)(void));
 void proc_exit_tail_test_set_hook(void (*fn)(void)) {
     __atomic_store_n(&g_exit_tail_test_owner, fn ? current_thread() : NULL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_exit_tail_test_hook, fn, __ATOMIC_RELEASE);
@@ -4260,36 +4912,37 @@ static void proc_release_territory_at_exit(struct Proc *p, irq_state_t *s) {
     struct Territory *dead = p->territory;
     if (!dead) return;
     p->territory = NULL;                                  // detach UNDER the lock
-    spin_unlock_irqrestore(&g_proc_table_lock, *s);
+    proc_table_lock_release(*s);
     territory_unref(dead);                                // sleep-legal, lock dropped
-    *s = spin_lock_irqsave(&g_proc_table_lock);
+    *s = proc_table_lock_acquire();
 }
 
 // The release above, driven on a Proc a test built and never ran: the ns
 // read's window test exits its target between the read's two looks.
 #ifdef KERNEL_TESTS
-void proc_release_territory_at_exit_for_test(struct Proc *p);
 void proc_release_territory_at_exit_for_test(struct Proc *p) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     proc_release_territory_at_exit(p, &s);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 #endif
 
 // Internal: count peer Threads that are NOT in THREAD_EXITING state
 // (i.e. still live — RUNNING / RUNNABLE / SLEEPING / etc.) AND are not
-// `self`. MUST be called UNDER g_proc_table_lock.
+// `self`. MUST be called UNDER p->threads_lock. The decisions read
+// p->live_threads; this walk is thread_commit_exiting_locked's KERNEL_TESTS
+// cross-check of it.
 //
 // What the lock buys: synchronization with the THREAD_EXITING write
-// path — exits() and thread_exit_self() both write `t->state =
-// THREAD_EXITING` under this lock. Holding the lock here means the
+// path — thread_commit_exiting_locked, its one writer, runs under this
+// lock. Holding the lock here means the
 // `state != THREAD_EXITING` check is sound: an EXITING peer was
 // committed before any reader holding the lock could observe it as
 // non-EXITING.
 //
 // What the lock does NOT buy: synchronization with RUNNING ↔ RUNNABLE
 // ↔ SLEEPING transitions, which run under per-CPU sched cs->lock
-// (sched.c) NOT under g_proc_table_lock. The plain reads here can
+// (sched.c) NOT under threads_lock. The plain reads here can
 // observe stale RUNNING/RUNNABLE/SLEEPING values — and that's fine,
 // because all three compare-equal as "live" (!= THREAD_EXITING) and
 // the check doesn't distinguish them. F5 audit close: any future
@@ -4298,6 +4951,7 @@ void proc_release_territory_at_exit_for_test(struct Proc *p) {
 // that. Also: the link/unlink of p->threads itself runs under this
 // lock (F1 audit close), so the list walk is coherent.
 int proc_count_live_peers_locked(struct Proc *p, struct Thread *self) {
+    ASSERT_TL_HELD(p);
     int n = 0;
     for (struct Thread *peer = p->threads; peer; peer = peer->next_in_proc) {
         if (peer == self) continue;
@@ -4308,9 +4962,11 @@ int proc_count_live_peers_locked(struct Proc *p, struct Thread *self) {
 
 // p->threads is head-inserted (thread_link_into_proc), so the oldest thread not
 // exiting is the last one on the list. The plain state reads are sound for the
-// reason above: a user Proc's thread is marked EXITING under g_proc_table_lock.
-// (kproc's kthreads mark themselves without it; no caller passes kproc.)
+// reason above: every thread is marked EXITING under its Proc's threads_lock.
+// It walks rather than trusting live_threads because the test fixtures splice
+// threads in without the link that counts them.
 struct Thread *proc_main_thread_locked(struct Proc *p) {
+    ASSERT_TL_HELD(p);
     struct Thread *main_t = NULL;
     for (struct Thread *x = p->threads; x; x = x->next_in_proc)
         if (x->state != THREAD_EXITING) main_t = x;
@@ -4396,6 +5052,8 @@ void proc_fault_terminate(const char *name, uintptr_t faulting_addr) {
     // snare:* per-Proc-termination contract the pre-#809 thread_count>1
     // extinction predated and violated. The dependency that branch waited
     // on (cross-thread shootdown) has landed; the branch is now retired.
+    // The one exception is a thread an exec has doomed: exits_term lets it
+    // leave alone, and the Proc lives on (ARCH 7.3.3).
     //
     // The uart line preserves pre-#3a visibility: a faulting binary
     // announces pid + reason + addr on the boot log. The death records the
@@ -4430,12 +5088,19 @@ void proc_fault_terminate(const char *name, uintptr_t faulting_addr) {
         cons_diag_line_puts(&dl, " lr=");
         cons_diag_line_puthex64(&dl, t->debug_trapframe->regs[30]);
     }
-    cons_diag_line_puts(&dl, " -- terminating Proc\n");
+    // A thread an exec by another thread has doomed dies alone, and the Proc
+    // goes on into the new image (ARCH 7.3.3), so the line names the thread
+    // (docs/ERRORS.md).
+    bool alone = __atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) == NULL &&
+                 proc_exec_dooms(p, t);
+    cons_diag_line_puts(&dl, alone ? " -- terminating thread (an exec holds the Proc)\n"
+                                   : " -- terminating Proc\n");
     cons_diag_line_emit(&dl);
 
     exits_note(name);
-    /* UNREACHABLE -- exits_note is noreturn (single-thread: sched; multi-
-       thread: thread_exit_self after the group cascade) */
+    /* UNREACHABLE -- exits_note is noreturn (the last live thread: sched;
+       otherwise thread_exit_self, after the group cascade or, when an exec
+       dooms this thread, alone) */
 }
 
 // #91: the string-only wrapper preserving the native Plan 9 exits(string)
@@ -4468,6 +5133,27 @@ void exits_note(const char *name) {
     exits_signalled(sig, name);
 }
 
+// What a Proc's death owes before the ZOMBIE a reaper waits for, run by the
+// last live thread once, on either exit path, in the RUNNING+ALIVE window.
+// Never earlier: a thread that is not the last may leave a Proc that lives on,
+// as a doomed thread leaves an exec's (ARCH 7.3.3). The Proc's /srv services
+// are tombstoned and their backlogs drained to EOF (specs/corvus.tla
+// ServiceTombstone) and its pending /cap grants dropped; then its handles close
+// (`close`); then the weft shares the kernel never claimed go with their I-30
+// pins (weft.tla ShareBoundedByFlow). The weft release follows the close, whose
+// first step quiesces the Proc's devices, because a pin can be a DMA or hostmem
+// Burrow's last reference (RW-7 R3-F1). The registries take only their own leaf
+// locks, so this runs with no lock held.
+static void proc_exit_last_out(struct Proc *p, bool close) {
+    srv_proc_exit_notify(p);
+    cap_proc_exit_notify(p);
+    if (close) {
+        exit_close_test_window();
+        proc_close_handles_at_exit(p);
+    }
+    weft_share_release_owner(p);
+}
+
 // The body every exit and every death by note shares: `code` and `sig` are the
 // status the ZOMBIE records (Proc.exit_status / term_sig).
 static void exits_term(int code, int sig, const char *msg) {
@@ -4483,39 +5169,6 @@ static void exits_term(int code, int sig, const char *msg) {
     if (p == g_kproc)        extinction("exits from kproc (boot thread)");
     if (p->state != PROC_STATE_ALIVE)
                              extinction("exits from non-ALIVE proc (double exits?)");
-    // v1.0 P6-pouch-threads (sub-chunk 9): multi-thread Procs are now
-    // allowed via SYS_THREAD_SPAWN. exits() declares program-wide
-    // termination, which v1.0 REQUIRES all peer Threads to have already
-    // EXITED — the pthread_join contract guarantees this when the
-    // program is well-formed. A peer in RUNNING / RUNNABLE / SLEEPING
-    // state at this point indicates an un-joined Thread (programmer
-    // error). Cross-thread shootdown (Linux's CLONE_THREAD-style
-    // exit_group) is a v1.x extension.
-
-    // P5-corvus-srv-impl-a2: tombstone any /srv service this Proc posted
-    // (specs/corvus.tla ServiceTombstone). Done here — p still ALIVE,
-    // still this thread's own valid Proc — and BEFORE the g_proc_table_-
-    // lock acquire: srv_proc_exit_notify takes only the leaf registry
-    // lock, so it never enters a lock-ordering relation with
-    // g_proc_table_lock. exits() is the sole termination path at v1.0
-    // (proc.c: state reaches ZOMBIE only through here); a future async-
-    // kill path must call srv_proc_exit_notify too.
-    srv_proc_exit_notify(p);
-
-    // P5-hostowner-b-a: drop any pending /cap grant targeting this Proc.
-    // Same discipline as srv_proc_exit_notify — leaf grant-table lock,
-    // no relation with g_proc_table_lock. Safety doesn't strictly need
-    // this (stripes are fresh per Proc — a recycled pid gets a fresh
-    // stripes, no accidental elevation), but cleanup frees the table slot.
-    cap_proc_exit_notify(p);
-
-    // Weft-6a-2: GC any per-flow ring this Proc registered (SYS_WEFT_SHARE) but
-    // that the kernel never claimed -- drops each I-30 registration pin so a
-    // netd that shared a ring then died can't leak it (weft.tla ShareBounded-
-    // ByFlow). Same leaf-lock discipline (g_weft_lock, no relation with
-    // g_proc_table_lock). No-op for the overwhelming majority (only netd ever
-    // registers shares).
-    weft_share_release_owner(p);
 
     // P3-A (R5-H F75 close): all lineage mutations + parent wakeup
     // happen UNDER g_proc_table_lock atomically. The previous code did
@@ -4534,9 +5187,10 @@ static void exits_term(int code, int sig, const char *msg) {
     // and touches NO lineage state, so the old r->lock → proc_table_lock
     // inversion candidate (wait_pid_cond) no longer exists.
     //
-    // t->state = THREAD_EXITING also under lock so wait_pid's reap-path
-    // observes consistent (p->state == ZOMBIE AND ct->state == EXITING).
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    // The EXITING commit runs under p->threads_lock nested in this hold, and
+    // the ZOMBIE publish follows it in the same hold, so wait_pid's reap path
+    // observes a consistent (p->state == ZOMBIE AND every thread EXITING).
+    irq_state_t s = proc_table_lock_acquire();
 
     // A-4a (I-25) legate-root scope teardown is NOT inline here: it fires in
     // proc_become_zombie_locked (the shared ZOMBIE chokepoint), so a root that
@@ -4544,34 +5198,45 @@ static void exits_term(int code, int sig, const char *msg) {
     // has live peers; or a kill / SYS_EXIT_GROUP) sweeps its scope too -- not
     // only the clean single-thread exit. A-4a audit F1.
 
+    // The decision reads the claim and the live count in one threads_lock
+    // hold: both are written under it (the claim under g_proc_table_lock too).
+    irq_state_t ts = proc_threads_lock(p);
+
     // I-24: a group's termination status is decided once, by the first claim.
     // A thread that reaches exits() after the claim -- an exit_group or a kill
     // it did not see, or a fault taken while the group was dying -- leaves as a
     // peer does, and thread_exit_self reaps with the claimed status; the
     // last-thread path below would record this call's status over it. A claim
     // made after this check finds this exit already decided.
-    if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) != NULL) {
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+    //
+    // An exec by another thread holds the Proc the same way (ARCH 7.3.3): this
+    // thread is doomed, and it leaves alone, as Linux's do_group_exit does
+    // while group_exec_task is set; the Proc goes on into the new image. The
+    // claim is written under this lock. Either way thread_exit_self never makes
+    // this thread the ZOMBIE without a group claim: the execer stays live until
+    // it swaps, and only a group death, read first here, ends a claim early.
+    if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) != NULL ||
+        proc_exec_dooms(p, t)) {
+        proc_threads_unlock(p, ts);
+        proc_table_lock_release(s);
         thread_exit_self();
-        extinction("exits: thread_exit_self returned in a dying group");
+        extinction("exits: thread_exit_self returned for a thread leaving alone");
     }
 
-    // Peer-Thread check (multi-thread Proc gate): every peer Thread MUST
-    // be in THREAD_EXITING state already. wait_pid's reap loop later
-    // walks p->threads and frees each, so the count itself is not
-    // restricted — only that none is live.
-    int live_peers = proc_count_live_peers_locked(p, t);
-    if (live_peers != 0) {
+    // live_threads counts t: any other live thread means peers to shoot down.
+    if (p->live_threads != 1) {
         // #811 (ARCH §8.8.1, closes #809-audit F4): a whole-Proc exits() with
         // live peers is no longer a kernel extinction. Route through the SAME
         // universal cascade as exit_group -- flag + wake every sleeping peer +
-        // IPI-kick running peers (under the lock proc_group_terminate now
-        // requires) -- then self-exit. Each peer dies at its EL0-return
-        // die-check; the last Thread out reaps the Proc with this msg's status
-        // (thread_exit_self reads the recorded group_exit_msg). A well-formed
-        // multi-thread program joins its peers first and never reaches here.
+        // IPI-kick running peers (group_terminate takes threads_lock itself,
+        // under the g_proc_table_lock it requires) -- then self-exit. Each peer
+        // dies at its EL0-return die-check; the last Thread out reaps the Proc
+        // with this msg's status (thread_exit_self reads the recorded
+        // group_exit_msg). A well-formed multi-thread program joins its peers
+        // first and never reaches here.
+        proc_threads_unlock(p, ts);
         group_terminate(p, code, sig, msg, false);
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+        proc_table_lock_release(s);
         thread_exit_self();
         extinction("exits: thread_exit_self returned after group terminate");
     }
@@ -4580,12 +5245,11 @@ static void exits_term(int code, int sig, const char *msg) {
     // handles HERE, in the same RUNNING+ALIVE window thread_exit_self uses --
     // so inherited pipe write ends deliver EOF at process TERMINATION, not at
     // reap (a shell draining `$(cmd)` sees EOF immediately). The gate is the
-    // live_peers determination, NOT thread_count: thread_count counts
-    // EXITING peers until they are freed (at the Proc's next thread create,
-    // or at reap), so a well-formed
-    // native multi-thread program that joins its workers then calls exits()
-    // arrives with thread_count > 1 and live_peers == 0 -- the old
-    // thread_count==1 gate skipped its close entirely and the #926
+    // live count, NOT thread_count: thread_count counts EXITING peers until
+    // the resume path of each one's last switch-out frees it (ARCH 7.3.2), so
+    // a well-formed native multi-thread program that joins its workers then
+    // calls exits() can arrive with thread_count > 1 and live_threads == 1 -- the
+    // old thread_count==1 gate skipped its close entirely and the #926
     // drain-before-reap deadlock survived on that path. Window soundness is
     // the thread_exit_self argument verbatim: every peer has committed
     // EXITING (whose residual execution never touches the handle table), no
@@ -4597,47 +5261,45 @@ static void exits_term(int code, int sig, const char *msg) {
     // deliberately left queued -- and a racing cross-Proc kill can set
     // group_exit_msg mid-close; either would short-circuit the write-behind
     // flush + Tclunk without the flag).
-    if (p->handles) {
-        // The final-close mark, published under the lock a kill decides
-        // under: a kill that takes it after this point finds the close under
-        // way and forces it (ARCH 7.9.1 part B). Set inside the close too.
+    //
+    // The final-close mark is published in the decision's threads_lock hold,
+    // which a kill's claim also takes: a kill after this point finds the close
+    // under way and forces it (ARCH 7.9.1 part B). Set inside the close too.
+    bool close = p->handles != NULL;
+    if (close)
         __atomic_or_fetch(&p->proc_flags, PROC_FLAG_EXIT_CLOSING, __ATOMIC_RELEASE);
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
-        exit_close_test_window();
-        proc_close_handles_at_exit(p);
-        s = spin_lock_irqsave(&g_proc_table_lock);
-        if (proc_count_live_peers_locked(p, t) != 0)
-            extinction("exits: peer appeared during handle close");
-    }
+    proc_threads_unlock(p, ts);
+    proc_table_lock_release(s);
+    proc_exit_last_out(p, close);
+    s = proc_table_lock_acquire();
 
     // Part D (arm-6, IDENTITY-DESIGN 9.9.1): release the namespace at exit, not
     // reap, so a zombie stops pinning its inherited per-user home 9P mount.
     // Same last-live-thread window as the handle close (drops + retakes the
-    // lock to sleep in territory_unref); the peer-appeared re-check mirrors it.
+    // lock to sleep in territory_unref).
     proc_release_territory_at_exit(p, &s);
-    if (proc_count_live_peers_locked(p, t) != 0)
-        extinction("exits: peer appeared during territory release");
 
-    proc_become_zombie_locked(p, code, sig, msg);
+    // The commit, re-checking that the window stayed closed, then the ZOMBIE
+    // publish: proc_become_zombie_locked runs under g_proc_table_lock alone,
+    // since it reaches other Procs' thread locks.
+    ts = proc_threads_lock(p);
+    if (p->live_threads != 1)
+        extinction("exits: a peer appeared during the last-out close");
+    thread_commit_exiting_locked(t);
+    proc_threads_unlock(p, ts);
 
-    // Mark the executing thread EXITING so sched() leaves it out of the
-    // run tree (it will be reaped by the parent's wait_pid).
-    t->state = THREAD_EXITING;
+    struct pts_wakes wakes = { .n = 0 };
+    proc_become_zombie_locked(p, code, sig, msg, &wakes);
 
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
+    pts_interaction_wake(&wakes);
 
-    // F3 audit close: clear-child-tid handoff runs AFTER the EXITING
-    // commit (and the Proc-zombie transition above) so any joiner woken
-    // by the torpor_wake observes a consistent state — the EXITING write
-    // is visible via the spin_unlock_irqrestore's release pairing with
-    // the joiner's subsequent acquire of any synchronizing lock. Without
-    // this order, a joiner could resume, return from pthread_join, call
-    // exits(), and trip the "exits with live peer threads" extinction
-    // against our still-RUNNING worker self. uaccess_store_u32 may
-    // demand-page (vma_lock + buddy); torpor_wake takes torpor_lock —
-    // both compose with proc_table_lock (no path takes proc_table_lock
-    // while holding either), so doing them AFTER the lock release keeps
-    // the original lock-order discipline.
+    // F3 audit close: the clear-child-tid handoff runs AFTER the EXITING
+    // commit (and the ZOMBIE transition) so any joiner woken by the
+    // torpor_wake observes a consistent state -- the EXITING write is visible
+    // through the unlock's release, paired with the joiner's acquire of any
+    // synchronizing lock. It runs with no lock held (torpor_wake takes
+    // a bucket's lock); its store may fault but never sleeps (demand_page_locked).
     thread_clear_child_tid_handoff(t, p);
 
     // Yield. Will not return — we're EXITING, sched() doesn't re-insert,
@@ -4672,29 +5334,30 @@ void thread_exit_self(void) {
     if (t->state != THREAD_RUNNING)
                              extinction("thread_exit from non-RUNNING thread (defensive — kernel state corruption?)");
 
-    // F3 audit close: do NOT run the clear-child-tid handoff yet. The
-    // EXITING transition must commit FIRST so that a joiner woken by
-    // the torpor_wake observes a state-consistent producer (running
-    // → EXITING) before it can resume + call exits(); see the F3
-    // prosecution chain in `memory/audit_p6_pouch_threads_9a_closed_-
-    // list.md`. The handoff happens below, AFTER the spin_unlock.
-
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
-
-    int live_peers = proc_count_live_peers_locked(p, t);
-    bool become_zombie = (live_peers == 0);
+    // ARCH 7.3.1: the decision is one p->threads_lock hold. live_threads counts
+    // t, so the last live thread reads 1. A non-last exit takes nothing else.
+    irq_state_t s = proc_threads_lock(p);
+    bool become_zombie = (p->live_threads == 1);
+    if (!become_zombie) {
+        thread_commit_exiting_locked(t);
+        // ARCH 8.8.3: a designation ends at the exit commit; a family whose note
+        // is still queued goes to another thread (caught_target.tla
+        // BUGGY_EXIT_KEEPS).
+        notes_exit_drop_locked(t);
+        proc_threads_unlock(p, s);
+    }
 
     // I-24 + ARCH 7.9.1 part B (dec-2026-10-13-exit-wins-final-close): the last
-    // thread out reads the group claim HERE, under the lock a kill decides
-    // under, and marks its final close in the same hold, as exits() does. A
-    // claim already made decides the status (an exit_group, a kill, a fault in
-    // the dying group); with none, the SYS_THREAD_EXIT convention, status 0 /
-    // "ok", stands, and a kill that lands later only forces the close. Read
-    // after the close, such a kill reaped as SIGKILL; marked only inside the
-    // close, a kill between this unlock and that store claimed first and forced
-    // nothing, so a wedged server held the dying Proc until a second kill.
-    // group_exit_code and group_term_sig are written by the claim's winner under
-    // this lock, so the three fields are one claim's.
+    // thread out reads the group claim HERE, under the lock a kill's claim is
+    // written under, and marks its final close in the same hold, as exits()
+    // does. A claim already made decides the status (an exit_group, a kill, a
+    // fault in the dying group); with none, the SYS_THREAD_EXIT convention,
+    // status 0 / "ok", stands, and a kill that lands later only forces the
+    // close. Read after the close, such a kill reaped as SIGKILL; marked only
+    // inside the close, a kill between this unlock and that store claimed first
+    // and forced nothing, so a wedged server held the dying Proc until a second
+    // kill. group_exit_code and group_term_sig are written by the claim's winner
+    // under this lock, so the three fields are one claim's.
     const char *zmsg  = "ok";
     int         zcode = 0;
     int         zsig  = 0;
@@ -4707,110 +5370,89 @@ void thread_exit_self(void) {
         }
         if (p->handles)
             __atomic_or_fetch(&p->proc_flags, PROC_FLAG_EXIT_CLOSING, __ATOMIC_RELEASE);
-    }
+        proc_threads_unlock(p, s);
 
-    // #68 (completes the #926 multi-thread seam): the LAST Thread out closes
-    // the Proc's handles HERE, in a deliberately-opened RUNNING+ALIVE window
-    // BEFORE the ZOMBIE transition -- so inherited pipe write ends deliver
-    // EOF at process termination, not at reap. Pre-#68 a multi-thread Proc
-    // (every Go binary) kept its fds until proc_free, so a parent draining
-    // the child's stdout to EOF BEFORE reaping deadlocked: EOF needed the
-    // reap, the reap needed the parent's wait, the wait waited on EOF (the
-    // nora gofmt-on-save hang; ut's `$(go ...)` substitution wedge).
-    //
-    // Why the window is sound (the same three properties as exits()'s
-    // single-thread close, re-derived for the last-out):
-    //   - t is still RUNNING (EXITING is written below, after re-taking the
-    //     lock), so a sleep-capable close hook is legal.
-    //   - p is still ALIVE (the ZOMBIE transition is below), so wait_pid
-    //     cannot reap + thread_free us mid-close.
-    //   - live_peers == 0 means every peer has committed THREAD_EXITING
-    //     (under this lock) -- an EXITING peer executes only its own
-    //     thread_exit_self tail (clear-child-tid handoff + sched()), which
-    //     never touches the handle table; and no new peer can appear because
-    //     SYS_THREAD_SPAWN requires a RUNNING thread in this Proc and t --
-    //     here -- is the only one. The determination is therefore STABLE
-    //     across the unlock; the recount below is a structural assert, not a
-    //     retry.
-    //
-    // The close runs under exit_close_active (set INSIDE
-    // proc_close_handles_at_exit -- round-2 F1 hoisted it so exits()'s site
-    // is covered too): group_exit_msg is set on EVERY SYS_EXIT_GROUP -- a
-    // clean exit_group(0) included -- and without the flag
-    // thread_die_pending() reads true for the closer, so every
-    // sleep-capable close hook short-circuited (SLEEP_INTR / the 9P
-    // client_self_dying send refusal): the dev9p write-behind close-flush
-    // silently DROPPED its staged bytes (data loss for a file left open at
-    // a multi-thread exit -- accepted write()s must survive exit, the page
-    // cache contract) and the close-time Tclunk was never sent (a
-    // server-side fid leak per open dev9p fd). Pre-#68 both ran on the
-    // REAPER's (non-dying) thread and worked; the flag restores exactly
-    // that behavior inside the new window. The re-admitted wedged-server
-    // strand is RELOCATED from the parent (where it hung the shell's
-    // wait_pid) onto the already-dying Proc, where a kill breaks it: a
-    // kill that finds the Proc terminating lifts the flag's hold
-    // (proc_group_kill), the close's waits unwind as a death, and what it
-    // cannot finish goes to the closer (ARCH 7.9.1 parts B and C). proc_free's
-    // handle_table_free remains the fallback for orphan/rollback paths
-    // (idempotent: p->handles is NULLed by the close).
-    if (become_zombie && p->handles) {
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
-        exit_close_test_window();
-        proc_close_handles_at_exit(p);
-        s = spin_lock_irqsave(&g_proc_table_lock);
-        if (proc_count_live_peers_locked(p, t) != 0)
-            extinction("thread_exit: peer appeared during last-out handle close");
-    }
+        // #68 (completes the #926 multi-thread seam): the LAST Thread out closes
+        // the Proc's handles HERE, in a deliberately-opened RUNNING+ALIVE window
+        // BEFORE the ZOMBIE transition -- so inherited pipe write ends deliver
+        // EOF at process termination, not at reap. Pre-#68 a multi-thread Proc
+        // (every Go binary) kept its fds until proc_free, so a parent draining
+        // the child's stdout to EOF BEFORE reaping deadlocked: EOF needed the
+        // reap, the reap needed the parent's wait, the wait waited on EOF (the
+        // nora gofmt-on-save hang; ut's `$(go ...)` substitution wedge).
+        //
+        // Why the window is sound with no lock held (specs/thread_reap.tla
+        // CloseStable):
+        //   - t is still RUNNING (EXITING is committed below), so a
+        //     sleep-capable close hook is legal.
+        //   - p is still ALIVE (the ZOMBIE transition is below), so wait_pid
+        //     cannot reap + thread_free us mid-close.
+        //   - live_threads == 1 means every peer has committed THREAD_EXITING
+        //     under threads_lock -- an EXITING peer executes only its own
+        //     tail (clear-child-tid handoff + sched()), which never touches the
+        //     handle table; and no new peer can appear, because admission
+        //     (proc_thread_admit) needs a RUNNING thread of this Proc to spawn
+        //     and t -- here -- is the only one. The decision is therefore STABLE
+        //     across the unlock; the recount below is a structural assert, not a
+        //     retry.
+        //
+        // The close runs under exit_close_active (set INSIDE
+        // proc_close_handles_at_exit -- round-2 F1 hoisted it so exits()'s site
+        // is covered too): group_exit_msg is set on EVERY SYS_EXIT_GROUP -- a
+        // clean exit_group(0) included -- and without the flag
+        // thread_die_pending() reads true for the closer, so every
+        // sleep-capable close hook short-circuited (SLEEP_INTR / the 9P
+        // client_self_dying send refusal): the dev9p write-behind close-flush
+        // silently DROPPED its staged bytes (data loss for a file left open at
+        // a multi-thread exit -- accepted write()s must survive exit, the page
+        // cache contract) and the close-time Tclunk was never sent (a
+        // server-side fid leak per open dev9p fd). Pre-#68 both ran on the
+        // REAPER's (non-dying) thread and worked; the flag restores exactly
+        // that behavior inside the new window. The re-admitted wedged-server
+        // strand is RELOCATED from the parent (where it hung the shell's
+        // wait_pid) onto the already-dying Proc, where a kill breaks it: a
+        // kill that finds the Proc terminating lifts the flag's hold
+        // (proc_group_kill), the close's waits unwind as a death, and what it
+        // cannot finish goes to the closer (ARCH 7.9.1 parts B and C). proc_free's
+        // handle_table_free remains the fallback for orphan/rollback paths
+        // (idempotent: p->handles is NULLed by the close).
+        proc_exit_last_out(p, p->handles != NULL);
 
-    if (become_zombie) {
+        irq_state_t g = proc_table_lock_acquire();
         // Part D (arm-6, IDENTITY-DESIGN 9.9.1): release the namespace at exit
         // (detach-under-lock + unref-outside) BEFORE the zombie transition, so a
         // zombie stops pinning its inherited per-user home 9P mount. Same
-        // last-live-thread window as the handle close above; the peer re-check
-        // mirrors it (no RUNNING peer exists to spawn one during the unref).
-        proc_release_territory_at_exit(p, &s);
-        if (proc_count_live_peers_locked(p, t) != 0)
-            extinction("thread_exit: peer appeared during territory release");
-        // This Thread is the last live one. Proc transitions to ZOMBIE with the
-        // status read at the commit above (#91: a group claim carries the REAL
-        // exit byte, so a phenotype exit_group(N) reaches the parent's wait as
-        // WEXITSTATUS == N; gcpark-b: and the claim's signal).
-        proc_become_zombie_locked(p, zcode, zsig, zmsg);
+        // last-live-thread window as the handle close above.
+        proc_release_territory_at_exit(p, &g);
+        // The commit and the ZOMBIE publish share this g_proc_table_lock hold,
+        // so wait_pid_for (which checks under it) never sees a ZOMBIE whose last
+        // thread has not committed (thread_reap.tla ZombieImpliesAllExiting).
+        // The commit is under threads_lock, which proc_become_zombie_locked must
+        // not run under: it reaches the parent's and other Procs' thread locks.
+        s = proc_threads_lock(p);
+        if (p->live_threads != 1)
+            extinction("thread_exit: a peer appeared during the last-out close");
+        thread_commit_exiting_locked(t);
+        notes_exit_drop_locked(t);
+        proc_threads_unlock(p, s);
+        // The status read at the decision above (#91: a group claim carries the
+        // REAL exit byte, so a phenotype exit_group(N) reaches the parent's wait
+        // as WEXITSTATUS == N; gcpark-b: and the claim's signal).
+        struct pts_wakes wakes = { .n = 0 };
+        proc_become_zombie_locked(p, zcode, zsig, zmsg, &wakes);
+        proc_table_lock_release(g);
+        pts_interaction_wake(&wakes);
     }
-
-    t->state = THREAD_EXITING;
-    // ARCH 8.8.3: a designation ends at the exit commit; a family whose note is
-    // still queued goes to another thread (caught_target.tla BUGGY_EXIT_KEEPS).
-    notes_exit_drop_locked(t);
-
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
 
     exit_tail_test_hook();
 
-    // F3 audit close: clear-child-tid handoff runs HERE — after the
-    // EXITING commit so a joiner waking from the torpor_wake never
-    // observes us as RUNNING in any subsequent peer-state walk. The
-    // handoff still runs OUTSIDE proc_table_lock to preserve the
-    // existing lock-order discipline (uaccess_store_u32 may
-    // demand-page → vma_lock + buddy; torpor_wake → torpor_lock —
-    // neither composes with proc_table_lock).
+    // F3 audit close: the clear-child-tid handoff runs HERE, after the EXITING
+    // commit, so a joiner that reads the zeroed word finds us EXITING -- every
+    // live-peer decision relies on it --
+    // and with no lock held (torpor_wake takes a bucket's lock). The store may
+    // fault but never sleeps: demand_page_locked refuses a thread that is not
+    // RUNNING the one page-in that would.
     thread_clear_child_tid_handoff(t, p);
-
-    // If we became zombie, also do the srv / cap notifies (the leaf-lock
-    // discipline allows them outside proc_table_lock — same as exits()).
-    // Skipped on the non-last path: a Proc still ALIVE has live /srv
-    // posts and pending /cap grants that should NOT be tombstoned.
-    if (become_zombie) {
-        srv_proc_exit_notify(p);
-        cap_proc_exit_notify(p);
-        weft_share_release_owner(p);   // Weft-6a-2: GC un-claimed per-flow shares
-        // #68: the handle close already ran ABOVE (the pre-ZOMBIE
-        // RUNNING+ALIVE window), so the EOF-on-death contract now covers
-        // multi-thread Procs AND the killed-single-thread path (both reach
-        // here) -- the #926 asymmetry is closed. proc_free's
-        // handle_table_free remains the fallback for orphan/rollback paths
-        // and for hooks a death-flagged close skipped.
-    }
 
     sched();
     extinction("thread_exit_self: returned from sched (impossible)");
@@ -4826,10 +5468,10 @@ void thread_exit_self(void) {
 // force-torn-down from outside; the IPI is a latency accelerant, not a
 // synchronous stop. See proc.h for the contract + ARCH §7.9.1 for the design.
 //
-// CONTRACT: the caller MUST hold g_proc_table_lock. The universal death-wake
-// (#811, ARCH §8.8.1) walks p->threads, and that list is mutated (peers
-// self-remove on exit) only under g_proc_table_lock -- a lockless walk would
-// race a concurrent thread_free into a use-after-free. All callers comply: the
+// CONTRACT: the caller MUST hold g_proc_table_lock and no threads_lock; the
+// body takes p->threads_lock (ARCH 7.3.1) for the claim and the universal
+// death-wake (#811, ARCH §8.8.1), whose walk of p->threads would otherwise race
+// a concurrent thread_free into a use-after-free. All callers comply: the
 // kill walk_cb runs under proc_for_each's lock; sys_exit_group_handler and
 // exits() acquire it around this call. Holding it also serializes every
 // group-termination, so the CAS below only guards idempotency for a serialized
@@ -4851,10 +5493,10 @@ void thread_exit_self(void) {
 // ACQUIRE pairing (allowance.c F4).
 struct Allowance *proc_allowance_install_locked(struct Proc *p, struct Allowance *na) {
     if (!p) return NULL;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Allowance *old = p->allowance;
     __atomic_store_n(&p->allowance, na, __ATOMIC_RELEASE);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return old;
 }
 
@@ -4869,21 +5511,94 @@ struct Allowance *proc_allowance_install_locked(struct Proc *p, struct Allowance
 // costs no stack in a syscall frame.
 static _Alignas(16) const u8 g_fp_zero_area[FP_AREA_SIZE];
 
-bool proc_exec_alone(struct Proc *p) {
-    if (!p || p->magic != PROC_MAGIC) return false;
+// The death wake (#811, ARCH 8.8.1), run under p->threads_lock after a death
+// is published -- group termination's claim, or an exec's (proc_exec_claim) --
+// so that every thread of p asleep returns to the die-check that reads it.
+// AFTER the publish: a thread that registers after the walk re-observes the
+// death in its post-register check (register-then-observe; I-9).
+//
+// EVERY thread blocked in a sleep()/tsleep() Rendez sleep, a futex (torpor) waiter
+// on its private rendez among them, so it returns *_INTR -- which closed the 7.9.1 residual where an indefinite
+// poll(-1) / pipe / devnotes_read sleeper was never woken and its Proc never
+// reaped (the #809-audit F1 hang). The only record of "Thread T sleeps on
+// Rendez R" is t->rendez_blocked_on, read under T's wait_lock -- the SAME lock
+// the sleeper's register-then-observe takes -- and wait_lock is HELD ACROSS
+// wakeup (Option A, ARCH 8.8.1) so a torpor waiter's stack-allocated rendez
+// cannot be popped from under the waker. A RUNNING thread reads NULL and is
+// skipped (it reaches its own die-check); wakeup re-validates r->waiter under
+// r->lock, so one already woken is a no-op. Order: threads_lock -> wait_lock ->
+// (wakeup: r->lock); only the owner writes
+// rendez_blocked_on.
+static void proc_death_wake_locked(struct Proc *p) {
+    ASSERT_TL_HELD(p);
+    for (struct Thread *peer = p->threads; peer; peer = peer->next_in_proc) {
+        irq_state_t ws = spin_lock_irqsave(&peer->wait_lock);
+        struct Rendez *r = peer->rendez_blocked_on;
+        if (r) wakeup(r);
+        spin_unlock_irqrestore(&peer->wait_lock, ws);
+    }
+}
+
+// ARCH 7.3.3 (thread-model C5, LINEAGE L-2b; specs/thread_reap.tla ExecClaim,
+// ExecAbort). The cond of the execer's sleep: it is the only live thread.
+// Lock-free, as a sleep cond must be: live_threads changes under the thread
+// lock, and each decrement that leaves one calls wakeup after it.
+static int proc_exec_alone_cond(void *arg) {
+    const struct Proc *p = arg;
+    return __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED) == 1;
+}
+
+int proc_exec_claim(struct Proc *p) {
     struct Thread *self = current_thread();
-    if (!self || self->proc != p)     return false;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
-    bool alone = (proc_count_live_peers_locked(p, self) == 0);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
-    return alone;
+    if (!p || p->magic != PROC_MAGIC || !self || self->proc != p)
+        extinction("proc_exec_claim: not a thread of the Proc");
+
+    // The group claim is written under this lock too, so both reads are exact.
+    // A held claim is another exec's, which has doomed this thread. A committed
+    // death (ARCH 8.8.2) is set by a lock-free swap, so this read is not exact:
+    // one landing after it crosses the exec, since no latch write may clear it,
+    // and the new image dies of it at its first EL0 return.
+    irq_state_t s = proc_threads_lock(p);
+    if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) != NULL ||
+        notes_death_committed(p) || p->exec_task != NULL) {
+        proc_threads_unlock(p, s);
+        return -1;
+    }
+    // RELEASE pairs with proc_exec_dooms's ACQUIRE at each die-check.
+    __atomic_store_n(&p->exec_task, self, __ATOMIC_RELEASE);
+    bool alone = p->live_threads == 1;
+    if (!alone) proc_death_wake_locked(p);
+    proc_threads_unlock(p, s);
+    if (alone) return 0;
+
+    // A doomed thread running at EL0 elsewhere takes its die-check at the IPI
+    // rather than at its next tick, as group termination kicks.
+    smp_resched_others();
+
+    // Only group death ends this early (sleep_death_only): a terminate latch is
+    // the new image's to meet, its handler reset to the default. The decrement
+    // of live_threads that leaves one wakes us (proc_exec_live_dropped_locked).
+    if (sleep_death_only(&p->exec_rendez, proc_exec_alone_cond, p) == SLEEP_OK)
+        return 0;
+
+    s = proc_threads_lock(p);
+    if (p->exec_task == self)
+        __atomic_store_n(&p->exec_task, NULL, __ATOMIC_RELEASE);
+    proc_threads_unlock(p, s);
+    return -1;
+}
+
+void proc_exec_live_dropped_locked(struct Proc *p) {
+    ASSERT_TL_HELD(p);
+    if (p->exec_task != NULL && p->live_threads == 1)
+        wakeup(&p->exec_rendez);
 }
 
 // The note-side half of "drop everything that names the OUTGOING image",
 // factored out of proc_exec_replace so it can be driven directly by a test --
 // the exec path itself cannot be, since it demands current_thread()->proc == p
 // and performs a real TTBR0 swap. Its caller supplies the single-live-thread
-// guarantee (proc_exec_alone, re-checked under the lock at the swap); nothing
+// guarantee (proc_exec_claim, re-checked under the lock at the swap); nothing
 // here re-establishes it.
 //
 // Keep this the ONE place the note-side reset happens. Splitting it -- an
@@ -4892,6 +5607,10 @@ bool proc_exec_alone(struct Proc *p) {
 static void proc_exec_drop_image_state(struct Proc *p, struct Thread *self,
                                        u32 pheno) {
     __atomic_store_n(&p->handler_va, 0ull, __ATOMIC_RELEASE);
+    // ARCH 8.8.3: the table's governance over a native Proc is the image's, as
+    // its handler is. A Linux image's table governs by its phenotype. Atomic AND:
+    // the word is multi-writer (the SAK kthread).
+    __atomic_and_fetch(&p->proc_flags, ~PROC_FLAG_NOTE_TABLE, __ATOMIC_RELEASE);
 
     // VIVARIUM V-6b Linux dispositions, reset IN PLACE -- the table is NOT
     // freed here (#254). It used to be, with the pointer NULLed, under no lock:
@@ -4902,7 +5621,7 @@ static void proc_exec_drop_image_state(struct Proc *p, struct Thread *self,
     //
     // The free's old justification named ONE reader ("notes_deliver_at_el0_
     // return, which runs on a thread of THIS Proc") and concluded from
-    // proc_exec_alone that there was nobody else. The single-THREAD half was
+    // the sole-live-thread gate that there was nobody else. The single-THREAD half was
     // true; the single-READER half was not, and the gap is invisible from the
     // free's own line. Resetting IN PLACE loses nothing (a reset row reads
     // SIG_DFL by the SIG_DFL==0 argument in viv_sigtab_reset), so keeping the
@@ -5019,7 +5738,7 @@ static void proc_exec_drop_image_state(struct Proc *p, struct Thread *self,
     // the walk sets one under this thread's wait_lock, so both are cleared
     // under it: a designation made after the clear has its claim bit too.
     irq_state_t ws = spin_lock_irqsave(&self->wait_lock);
-    __atomic_and_fetch(&p->note_caught, (u16)~CAUGHT_CLAIM_MASK, __ATOMIC_RELEASE);
+    __atomic_and_fetch(&p->note_caught, ~CAUGHT_CLAIM_MASK, __ATOMIC_RELEASE);
     __atomic_store_n(&self->note_claim, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&self->note_target, 0, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&self->wait_lock, ws);
@@ -5028,26 +5747,29 @@ static void proc_exec_drop_image_state(struct Proc *p, struct Thread *self,
     // outgoing image; carried across, it would make the new image's first
     // console read wait for a slot the single-reader guard should refuse.
     self->cons_frozen_unwound = false;
+
+    // The queue survives and the dispositions just changed, so what is pending is
+    // judged by the new image's (ARCH 8.8.3). A note the old image caught is the
+    // default's now, and arms what a post now would.
+    notes_disposition_reread(p);
 }
 
-// Test hook (the *_for_test convention; deliberately absent from the header --
-// the harness extern-declares it and there is no production caller). The
-// precondition is unenforced here and therefore stated: `p` must have no live
-// thread but `t` -- exec establishes that (proc_exec_alone, re-checked under
+#ifdef KERNEL_TESTS
+// Test hook. The precondition is unenforced here and therefore stated: `p` must have no live
+// thread but `t` -- exec establishes that (proc_exec_claim, re-checked under
 // g_proc_table_lock at the swap); the table is written without a lock, so
 // driving this on a RUNNING Proc would interleave a whole-table reset with that
 // Proc's own viv_sigtab_set. The test drives it on a Proc it built and never
 // scheduled.
-void proc_exec_drop_image_state_for_test(struct Proc *p, struct Thread *t, u32 pheno);
 void proc_exec_drop_image_state_for_test(struct Proc *p, struct Thread *t, u32 pheno) {
     proc_exec_drop_image_state(p, t, pheno);
 }
+#endif
 
 #ifdef KERNEL_TESTS
-static u64 g_exec_peer_oncpu_waits;
-u64 proc_exec_peer_oncpu_waits_for_test(void);
-u64 proc_exec_peer_oncpu_waits_for_test(void) {
-    return __atomic_load_n(&g_exec_peer_oncpu_waits, __ATOMIC_ACQUIRE);
+static u64 g_exec_peer_waits;
+u64 proc_exec_peer_waits_for_test(void) {
+    return __atomic_load_n(&g_exec_peer_waits, __ATOMIC_ACQUIRE);
 }
 #endif
 
@@ -5056,31 +5778,22 @@ u64 proc_exec_peer_oncpu_waits_for_test(void) {
 // switch-out. Its tail stores the clear-child-tid word through this Proc's
 // translation (thread_clear_child_tid_handoff): into a page addrspace_destroy
 // frees, by a stale TLB entry, or, by a fault that demand-pages through p->as,
-// into the NEW image once it is installed. So the swap waits for every peer's
-// last switch-out. The spin runs outside the lock, as wait_pid's does, since
-// a tail may take it. A peer seen under the lock stays allocated across the
-// spin: while p is ALIVE only a RUNNING thread of p frees a peer
-// (proc_reap_exited_threads), and the execing thread is the only one. The
-// spin ends because a tail runs straight to its own sched(): sleep extincts on
-// a thread that is not RUNNING (seam-exiting-tails-never-sleep), and
+// into the NEW image once it is installed. So the swap waits until the caller
+// is the only thread on the list (F-1, ARCH 7.3.2): a peer leaves the list only
+// when the resume path of its last switch-out frees it, so none is on a CPU.
+// The wait ends because a tail runs straight to its own sched(): sleep extincts
+// on a thread that is not RUNNING (seam-exiting-tails-never-sleep), and
 // preempt_check_irq does not switch one out.
-static void proc_exec_wait_peers_off_cpu(struct Proc *p, struct Thread *self) {
+static void proc_exec_wait_alone(struct Proc *p) {
     for (;;) {
-        struct Thread *busy = NULL;
-        irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
-        for (struct Thread *t = p->threads; t; t = t->next_in_proc) {
-            if (t != self && __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) {
-                busy = t;
-                break;
-            }
-        }
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
-        if (!busy) return;
+        irq_state_t s = proc_threads_lock(p);
+        int n = __atomic_load_n(&p->thread_count, __ATOMIC_RELAXED);
+        proc_threads_unlock(p, s);
+        if (n == 1) return;
 #ifdef KERNEL_TESTS
-        __atomic_fetch_add(&g_exec_peer_oncpu_waits, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_exec_peer_waits, 1u, __ATOMIC_RELEASE);
 #endif
-        while (__atomic_load_n(&busy->on_cpu, __ATOMIC_ACQUIRE))
-            __asm__ __volatile__("yield" ::: "memory");
+        __asm__ __volatile__("yield" ::: "memory");
     }
 }
 
@@ -5091,27 +5804,55 @@ void proc_exec_replace(struct Proc *p, struct AddrSpace *nas, u32 new_pheno) {
     if (!self || self->proc != p)
         extinction("proc_exec_replace: not the execing thread");
 
-    // Every peer is EXITING (admission counted no live one, and only a live
-    // thread creates one). Wait until each is off its CPU, then free them: the
-    // new image starts as this thread alone, with its whole thread budget, as
-    // Linux's de_thread leaves it.
-    proc_exec_wait_peers_off_cpu(p, self);
-    proc_reap_exited_threads();
+    // Every peer is EXITING: proc_exec_claim returned once this thread was the
+    // only live one, and while the claim holds only a live thread could admit
+    // another. Wait until each is freed: the new image starts as this thread
+    // alone, with its whole thread budget, as Linux's de_thread leaves it.
+    proc_exec_wait_alone(p);
 
     struct AddrSpace *old;
+    struct pts_wakes wakes = { .n = 0 };
     {
-        irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+        irq_state_t s = proc_table_lock_acquire();
         // The single-thread precondition is re-checked HERE, inside the same
         // critical section as the swap, rather than trusted from the caller's
         // earlier probe. A peer cannot actually appear in between -- creating one
         // needs a running thread of this Proc and we are the only one -- but
         // proving that from the code, at the moment it matters, is cheaper than
         // asking a future reader to reconstruct it.
-        if (proc_count_live_peers_locked(p, self) != 0) {
-            spin_unlock_irqrestore(&g_proc_table_lock, s);
-            extinction("proc_exec_replace: a live peer thread appeared");
+        irq_state_t ts = proc_threads_lock(p);
+        bool alone = p->live_threads == 1 &&
+                     __atomic_load_n(&p->thread_count, __ATOMIC_RELAXED) == 1;
+        // The claim ends with the old image: nothing is left for it to doom,
+        // and the new image may spawn. The new image's main thread is this
+        // one, so it takes the pid as its tid (ARCH 7.3.4); its old tid is
+        // retired. The old main has left the list (thread_count is 1; its
+        // free may still be running on its reaper's CPU), so the pid names one
+        // thread ON THE LIST, and every lookup of a thread by tid walks the
+        // list under this lock (thread_reap.tla PidNamesOne).
+        if (alone) {
+            __atomic_store_n(&p->exec_task, NULL, __ATOMIC_RELEASE);
+            self->tid = p->pid;
         }
+        proc_threads_unlock(p, ts);
+        if (!alone) {
+            proc_table_lock_release(s);
+            extinction("proc_exec_replace: a peer thread appeared");
+        }
+        pts_interaction_invalidate_locked(p, true, &wakes);
+        // Latch every private ring shut before the image it was admitted against
+        // stops being this Proc's. Infallible and leaf-only: the descriptors are
+        // removed, and their waiters woken, by handle_close_on_exec outside this
+        // lock -- nothing here may sleep or fail, because the swap below cannot
+        // be unwound.
+        handle_private_exec_latch(p);
         old   = p->as;
+        // The image this Proc leaves may be tainted where its own word is not
+        // (votes 120 + 122: shared memory debugged through another member of
+        // its share family, or tainted memory it unmapped); the taint survives exec, so it goes on the
+        // word before the image does.
+        if (proc_image_tainted_locked(p))
+            __atomic_fetch_or(&p->proc_flags, PROC_FLAG_DEBUG_TAINTED, __ATOMIC_RELAXED);
         addrspace_record_holder(old, p);
         p->as = nas;
 
@@ -5121,17 +5862,19 @@ void proc_exec_replace(struct Proc *p, struct AddrSpace *nas, u32 new_pheno) {
         // here, in the same critical section, rather than anywhere later where
         // it could be reordered against the thing it reports.
         //
-        // Under the lock for proc_become_zombie_locked's reason: the parent
-        // cannot exit while we hold it, so it is alive through the wake and no
-        // wake is lost (I-9). Waking unconditionally rather than testing
+        // Owed under the lock for proc_become_zombie_locked's reason: the
+        // parent cannot exit while we hold it, and the release begins the walk
+        // before it drops the lock, so the parent stays alive through it and
+        // no wake is lost (I-9). Waking unconditionally rather than testing
         // whether anyone is suspended is deliberate -- a spurious wake costs a
         // re-scan, whereas a test would be a second place that has to agree
         // with the park about who is waiting.
         if (p->parent)
-            poll_waiter_list_wake(&p->parent->child_waiters);
+            proc_wake_or_owe(&p->parent->child_owed);
 
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+        proc_table_lock_release(s);
     }
+    pts_interaction_wake(&wakes);
 
     // Design D (VIVARIUM 13.10.4): the ONE store of the new image's phenotype,
     // here in the infallible commit region and nowhere earlier. Before the
@@ -5163,13 +5906,16 @@ void proc_exec_replace(struct Proc *p, struct AddrSpace *nas, u32 new_pheno) {
     __atomic_store_n(&p->phenotype, new_pheno, __ATOMIC_RELEASE);
 
     // Every cross-Proc reader of `->as` resolves its target under
-    // g_proc_table_lock. /proc/<pid>/{maps,mem} and /ctl/procs finish with it
-    // inside that walk, so after the section above none of them is holding
-    // `old`. The weft reaper keeps `old`'s LOCK past its walk, by the pointer
-    // it captured there, never by re-reading ours; if the drop below is the
-    // last, its drain takes that lock first and so waits for the reaper rather
-    // than freeing under it. That is what makes the drop safe rather than a
-    // race.
+    // g_proc_table_lock. /ctl/procs finishes with it inside that walk, so after
+    // the section above it is not holding `old`. /proc/<pid>/maps, the weft
+    // reaper and /proc/<pid>/mem (when it found the space's lock busy) PIN the
+    // space they found there and use only that pointer afterwards, never
+    // re-reading ours: the pin keeps the descriptor and its page table past the
+    // drop below. maps reads and the reaper unmaps under `old`'s lock, which the
+    // drain takes too, so each sees the list whole or drained (and the reaper,
+    // finding the drain's quiesce flag, does not unmap at all); mem only takes
+    // and releases that lock, then resolves the Proc afresh. That is what makes
+    // the drop safe rather than a race.
 
     // Put the NEW translation in the hardware before touching the old one. After
     // the isb inside this call, no fetch or access on this CPU walks `old`, and
@@ -5296,6 +6042,13 @@ static void group_terminate(struct Proc *p, int code, int sig, const char *msg,
     // near-leaf), so g_proc_table_lock -> al->lock is the new, acyclic edge.
     proc_revoke_allowance(p);
 
+    // ARCH 7.3.1: the claim is written under p->threads_lock as well as the
+    // caller's g_proc_table_lock, so a reader holding either reads it exactly
+    // -- the spawn admit and the exit decision hold only the former, rfork's
+    // refusal and the orphan rule only the latter. The death-wake walk below
+    // needs the same lock.
+    irq_state_t ts = proc_threads_lock(p);
+
     // Flag the Proc for group termination. Set-once via CAS: the first
     // caller's msg wins; a racing second group-terminate (two threads both
     // exit_group, or exit_group racing a kill) is a no-op for the flag but
@@ -5307,10 +6060,9 @@ static void group_terminate(struct Proc *p, int code, int sig, const char *msg,
                                     false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
         // #91: record the companion exit code EXACTLY ONCE, in the set-once
         // winner branch, so group_exit_code always corresponds to the winning
-        // group_exit_msg. A plain store: this Proc's g_proc_table_lock (the
-        // caller's #811 precondition, held for the p->threads walk below) is the
-        // sole ordering vs thread_exit_self's read, which holds the same lock. A
-        // racing loser (a second exit_group, or a kill racing the exit) writes
+        // group_exit_msg. A plain store: threads_lock, held here, is the
+        // ordering vs thread_exit_self's read, which holds it too. A racing
+        // loser (a second exit_group, or a kill racing the exit) writes
         // NEITHER field, so no torn (msg, code) pair can be observed.
         // gcpark-b: the signal is the same claim's third field.
         p->group_exit_code = code;
@@ -5326,40 +6078,11 @@ static void group_terminate(struct Proc *p, int code, int sig, const char *msg,
         __atomic_or_fetch(&p->proc_flags, PROC_FLAG_EXIT_CLOSE_FORCED,
                           __ATOMIC_RELEASE);
 
-    // Wake every futex (torpor) sleeper of p so it returns from torpor_wait to
-    // its EL0-return die-check. MUST run AFTER the flag set: a peer that
-    // registers in torpor_wait after this walk re-observes the now-set flag in
-    // torpor_wait's post-register check (register-then-observe; I-9). The
-    // torpor lock-order (torpor_lock) is strictly below g_proc_table_lock, so
-    // this composes under the lock the contract now requires.
-    torpor_wake_all_for_proc(p);
-
-    // Universal death-wake (#811, ARCH §8.8.1): wake EVERY peer blocked in a
-    // sleep()/tsleep() rendez sleep so it returns *_INTR and dies at its EL0-
-    // return die-check -- closing the §7.9.1 residual where an indefinite
-    // poll(-1) / pipe / devnotes_read sleeper was never woken and its Proc was
-    // never reaped (the #809-audit F1 hang). The only record of "Thread T
-    // sleeps on Rendez R" is the reverse pointer t->rendez_blocked_on: read it
-    // under the peer's wait_lock -- the SAME lock the sleeper's register-then-
-    // observe takes, which is the I-9 serialization -- and wakeup() the Rendez.
-    //
-    // wait_lock is HELD ACROSS wakeup (Option A, ARCH §8.8.1): it pins the peer
-    // so a torpor waiter's STACK-allocated w.rendez (rendez_blocked_on can
-    // point into a sleeping peer's kernel stack frame) cannot be popped out
-    // from under the waker. rendez_blocked_on is non-NULL exactly while the
-    // owner is registered-and-sleeping (set/cleared only by the owner, under
-    // wait_lock); a RUNNING peer reads NULL and is skipped (it reaches its own
-    // die-check). wakeup() re-validates r->waiter under r->lock, so a peer
-    // already woken on its normal path (or by torpor_wake_all above) is a safe
-    // no-op. Lock order: g_proc_table_lock -> wait_lock -> (wakeup:
-    // g_timerwait.lock -> r->lock); acyclic (only the owner WRITES
-    // rendez_blocked_on; the cascade only READS it, under wait_lock).
-    for (struct Thread *peer = p->threads; peer; peer = peer->next_in_proc) {
-        irq_state_t ws = spin_lock_irqsave(&peer->wait_lock);
-        struct Rendez *r = peer->rendez_blocked_on;
-        if (r) wakeup(r);
-        spin_unlock_irqrestore(&peer->wait_lock, ws);
-    }
+    // The death wake: every futex sleeper and every Rendez sleeper of p
+    // returns to its die-check. After the flag set, so a peer that registers
+    // after the walk re-observes the flag (register-then-observe; I-9).
+    proc_death_wake_locked(p);
+    proc_threads_unlock(p, ts);
 
     // Kick any peer RUNNING in userspace on another CPU so it traps + hits its
     // IRQ-from-EL0 die-check without waiting for a timer tick (Linux
@@ -5378,15 +6101,12 @@ void proc_group_kill(struct Proc *p) {
 }
 
 void el0_return_die_check(void) {
-    // NO interrupt-state assert here, and the absence is deliberate: this
-    // function HAS NO UNIFORM interrupt-state contract. Some callers arrive
-    // masked (.Lel0_return, which both lower-EL vectors take, and
-    // thread_fork_trampoline), but userland_enter calls it UNMASKED ON
-    // PURPOSE -- userland.S puts it before the `msr daifset, #0xf` precisely
-    // so a die-path exit never enters that window (#713-safe by placement).
-    // The property belongs to the PATH, not to this function; it is asserted
-    // in el0_return_stop_check, which only .Lel0_return's legs call, on the way
-    // to KERNEL_EXIT under an INHERITED mask.
+    // NO interrupt-state assert here. Every EL0 path calls it masked -- the
+    // EL0-return tail (both lower-EL vectors and every first entry since
+    // thread-model C7), the birth tail, and the notes leg's re-pass -- but the
+    // kernel tests call it from kernel-entry threads with IRQs on. The
+    // property belongs to the PATH: el0_return_stop_check and the notes leg
+    // assert it on the way to KERNEL_EXIT under an INHERITED mask.
     struct Thread *t = current_thread();
     if (!t || t->magic != THREAD_MAGIC) return;
     struct Proc *p = t->proc;
@@ -5398,10 +6118,9 @@ void el0_return_die_check(void) {
     // all). Undetected it pins this CPU non-preemptible forever -- the sched()
     // assert needs a sleep, and a CPU-bound EL0 loop never sleeps. Checked
     // FIRST: the die path below calls thread_exit_self -> sched(), which would
-    // report the leak as a misleading "lock-across-sleep". Runs on BOTH EL0
-    // return tails (sync + IRQ, vectors.S); a leak on the first-enter path
-    // (userland_enter, no die-check) is caught at the thread's next kernel
-    // round-trip. One load on an already-hot line + a predictable branch.
+    // report the leak as a misleading "lock-across-sleep". Runs on every EL0
+    // return (sync, IRQ, and each thread's first entry; vectors.S). One load
+    // on an already-hot line + a predictable branch.
     if (t->preempt_count != 0u)
         sched_report_el0_leak();
 
@@ -5426,16 +6145,24 @@ void el0_return_die_check(void) {
         proc_for_each(legate_teardown_cb, &tctx);
     }
 
-    if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) != NULL) {
-        // The Proc is group-terminating; self-terminate. thread_exit_self
+    if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) != NULL ||
+        proc_exec_dooms(p, t)) {
+        // The Proc is group-terminating, or another thread's exec holds it
+        // (ARCH 7.3.3); self-terminate. thread_exit_self
         // marks self EXITING and, if this is the last live Thread, transitions
-        // the Proc to ZOMBIE with the recorded group_exit_msg status. NEVER
+        // the Proc to ZOMBIE with the recorded group_exit_msg status (never an
+        // exec's victim: the execer stays live until it swaps). NEVER
         // returns (sched() away) -- so on the sync tail the subsequent
         // notes_deliver is skipped, and on the IRQ tail the eret is never
         // reached (#713-safe: no interruptible ELR-set..eret window is entered
         // on the die path).
         thread_exit_self();
     }
+
+    // ARCH 8.8.2 (vote 35): a committed death ends the Proc by the note it names,
+    // before this tail stops or delivers a note.
+    const char *committed = notes_death_committed(p);
+    if (committed) exits_note(committed);
 }
 
 // =============================================================================
@@ -5475,6 +6202,23 @@ static int stop_park_wake_cond(void *arg) {
 // the IRQ tail (DEBUG-FS-DESIGN 4.2); group death does not return. A latched
 // interrupt does neither: the thread stays parked, and meets the note as the
 // park returns, or on the IRQ tail at its next checkpoint (DEBUG-FS-DESIGN 5g).
+// The stop park's death check: group death and an exec's doom end the thread,
+// a committed death (ARCH 8.8.2) ends the Proc by the note it names. A resume
+// lets a parked thread go on to the eret, so the park must meet a commit that
+// landed after the tail's die check, as it meets group death.
+static void el0_stop_park_death(struct Thread *t, struct Proc *p) {
+    if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) != NULL ||
+        proc_exec_dooms(p, t)) {
+        t->debug_trapframe = NULL;   // 8a-1c holotype F2: don't die with a dangling frame pointer
+        thread_exit_self();          // noreturn
+    }
+    const char *committed = notes_death_committed(p);
+    if (committed) {
+        t->debug_trapframe = NULL;
+        exits_note(committed);       // noreturn
+    }
+}
+
 static void el0_stop_park(struct exception_context *ctx, struct Thread *t,
                           struct Proc *p, int (*wake_cond)(void *)) {
     // 8a-1c: publish the EL0-entry trapframe pointer (== the current SP at the
@@ -5493,11 +6237,11 @@ static void el0_stop_park(struct exception_context *ctx, struct Thread *t,
         // flagged while we were parked woke debug_rendez (proc_group_terminate's
         // cascade reads rendez_blocked_on == &debug_rendez under wait_lock), so
         // we resume here and die rather than re-parking. group_exit_msg is the
-        // model's `gflag`.
-        if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) != NULL) {
-            t->debug_trapframe = NULL;   // 8a-1c holotype F2: don't die with a dangling frame pointer
-            thread_exit_self();          // noreturn
-        }
+        // model's `gflag`. An exec by another thread kills a parked thread the
+        // same way (ARCH 7.3.3); its claim woke debug_rendez too. A committed
+        // death wakes no park itself; the group termination its committer runs
+        // at its own tail does.
+        el0_stop_park_death(t, p);
 
         // Resumed (specs/debug_stop.tla ResumeThread -> proceed): start / detach
         // / ctl-fd close cleared the debug flag via proc_debug_resume, AND/OR
@@ -5516,10 +6260,9 @@ static void el0_stop_park(struct exception_context *ctx, struct Thread *t,
             // just before the terminate reads the cleared flags here. The
             // terminate is ordered before the clear wake_cond ACQUIRE-read
             // (both RELEASE), so this load sees it: a dying thread never erets.
-            if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) != NULL) {
-                t->debug_trapframe = NULL;
-                thread_exit_self();          // noreturn
-            }
+            // A committed death reads as no stop at all (proc_stop_requested),
+            // so a parked thread that wakes under one ends here too.
+            el0_stop_park_death(t, p);
             // 8a-2b-2 (specs/debug_step.tla Tail->stepping): a step-resume arms the
             // arm64 SS machine in the frame the eret restores -- SPSR.SS (bit 21) =
             // active-not-pending, so exactly ONE EL0 instruction executes before
@@ -5614,6 +6357,9 @@ void el0_birth_frame_init(struct exception_context *ctx, u64 entry, u64 sp) {
     ctx->sp   = sp;      // SP_EL0
 }
 
+VISIBLE_IF_KERNEL_TESTS
+void proc_birth_hold_mark_parked_locked(struct Proc *p);
+
 void el0_birth_park(struct exception_context *ctx) {
     // The #713 guard, for the tail's reason: userland_enter_held masked before
     // entering the birth tail, which runs masked to KERNEL_EXIT; the notes leg
@@ -5634,9 +6380,9 @@ void el0_birth_park(struct exception_context *ctx) {
     // thread is not yet registered on its rendez, so a debugger's stop can land
     // before it is; the stop's own wait covers that, because it waits for the
     // park to settle (5e).
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     proc_birth_hold_mark_parked_locked(p);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 
     // Group death never returns from the park, and a latched interrupt does not
     // end it: a held child stays held until it is released, or converted and
@@ -5663,7 +6409,8 @@ void el0_birth_park(struct exception_context *ctx) {
 // with its close. The park is death-only:
 // a latched interrupt waits for the stop to clear, and the caller's own wait,
 // re-checking then, unwinds for it if it is one that does (DEBUG-FS-DESIGN
-// 5g). sleep()'s `r != &debug_rendez` detour gate skips the
+// 5g). A committed death (ARCH 8.8.2) reads as the stop cleared, and the group
+// termination its committer runs at its own tail is the wake. sleep()'s `r != &debug_rendez` detour gate skips the
 // stop-check for this nested park (r == debug_rendez here), so there is no
 // recursion. specs/debug_stop.tla: the sleeper's register-then-observe park
 // (StopWakesSleeper -> the handshake -> "stopped"); NoLostStop +
@@ -5685,13 +6432,11 @@ int proc_stop_sleeper_park(struct Thread *t) {
 // flag under its wait_lock, and DETOURS to park on its own debug_rendez
 // (8c-2 stop-of-a-sleeper, DEBUG-FS-DESIGN 5c.2 -- the multi-thread-Go-target
 // fix: an idle futex-parked M never reaches the EL0-return tail on its own).
-// This is proc_group_terminate's death-wake cascade's SHAPE, with ONE
-// deliberate difference (#19): the NON-COMPLETING torpor_stop_wake_all_for_proc
-// for the futex (torpor) waiters -- the death walk's completing wake fabricates
-// TORPOR_OK, which a SURVIVING stopped Proc observes at resume (a time::sleep
-// job "finishes" the instant fg resumes it); the stop wake preserves the wait
-// (the woken sleeper reparks + re-registers its original deadline). Then the
-// per-peer wait_lock rendez wake for every other blocking sleep, verbatim. The caller's RELEASE
+// This is proc_group_terminate's death-wake cascade: the per-peer wait_lock rendez
+// wake for every blocking sleep, a futex (torpor) waiter among them. It sets no
+// futex mark, so that waiter's cond stays false and it reparks with its wait and its
+// original deadline (#19: a completed wait here made a time::sleep job "finish" the
+// instant fg resumed it). The caller's RELEASE
 // store of its stop flag happens-before each wake AND before each peer's
 // wait_lock acquire here, so the woken sleeper's ACQUIRE-read of the flag
 // under its wait_lock observes the stop -- no stop-wake is lost between the
@@ -5702,26 +6447,15 @@ int proc_stop_sleeper_park(struct Thread *t) {
 // the park waits on (a resume or group death ends it, and each wakes it
 // itself), so the wake could only be absorbed, with the cost the latch walk's
 // skip describes (proc_interrupt_terminate_wake). wakeup() re-validates
-// r->waiter under r->lock, so a peer already woken (or by torpor_wake_all) is
+// r->waiter under r->lock, so a peer already woken is
 // a safe no-op; wait_lock held across wakeup pins a torpor waiter's stack
-// rendez. LOCK CONTRACT: caller holds g_proc_table_lock
-// (pins p->threads); order g_proc_table_lock -> wait_lock -> (wakeup: r->lock);
-// torpor_lock strictly below g_proc_table_lock. The EL0-running-peer IPI kick
+// rendez. LOCK CONTRACT: caller holds p->threads_lock (pins p->threads); order
+// threads_lock -> wait_lock -> (wakeup: r->lock). The EL0-running-peer IPI kick
 // is SEPARATE (smp_resched_others below) -- it is group-GLOBAL (a broadcast to
 // every online CPU), so a fan-out over N members issues it ONCE after the walk
 // (audit F2), not per-member.
 static void proc_stop_wake_sleepers_locked(struct Proc *p) {
-    // PTY-4e (#19): the NON-COMPLETING torpor wake. The death cascade's
-    // torpor_wake_all_for_proc fabricates a completed wait (awoken=1) --
-    // immaterial for a dying Proc, but a STOPPED one SURVIVES: the fabricated
-    // TORPOR_OK rode back to EL0 at resume and made every torpor-timed wait
-    // (time::sleep -> /bin/sleep) "finish" instead of continuing -- the
-    // resumed job exited, fg returned Done, and a second ^Z found no job (the
-    // #19 hang). The non-completing wake leaves `awoken` clear, so the woken
-    // waiter's tsleep re-loop takes the 8c-2 stop detour and parks with the
-    // wait PRESERVED -- on resume it re-registers with its original deadline
-    // (parks-and-reparks; the Linux SIGSTOP-over-futex_wait restart shape).
-    torpor_stop_wake_all_for_proc(p);
+    ASSERT_TL_HELD(p);
     for (struct Thread *peer = p->threads; peer; peer = peer->next_in_proc) {
         irq_state_t ws = spin_lock_irqsave(&peer->wait_lock);
         struct Rendez *r = peer->rendez_blocked_on;
@@ -5742,25 +6476,27 @@ static void proc_stop_wake_cascade_locked(struct Proc *p) {
     smp_resched_others();
 }
 
-// proc_debug_cancel_steps_locked -- see proc.h. Under g_proc_table_lock, so
+// proc_debug_cancel_steps_locked -- see proc.h. Under p->threads_lock, so
 // p->threads is stable; the RELEASE store pairs with hwdebug_switch_in's and
 // el0_return_stop_check's ACQUIRE reads of debug_ss_armed. (v1.0 arms only the
 // focus thread, so this is usually a one-element clear.)
 void proc_debug_cancel_steps_locked(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC) return;
+    ASSERT_TL_HELD(p);
     for (struct Thread *peer = p->threads; peer; peer = peer->next_in_proc) {
         __atomic_store_n(&peer->debug_ss_armed, false, __ATOMIC_RELEASE);
         peer->debug_stepover_va = 0;
     }
 }
 
-bool proc_debug_stop_deliver(struct Proc *p) {
-    if (!p || p->magic != PROC_MAGIC) return false;
-    if (p == g_kproc) return false;   // kproc is never debuggable (undebuggable at the gate too)
+// The deliver's body: the caller holds g_proc_table_lock (debug_owner, the
+// birth hold) and p->threads_lock (the walks, and the claim read exactly).
+static bool proc_debug_stop_deliver_locked(struct Proc *p) {
+    ASSERT_TL_HELD(p);
 
     // A dying Proc takes no new stop (DEBUG-FS-DESIGN 5g): death wins, so the
     // flag would serve no park and no report. The terminate's set-once CAS runs
-    // under g_proc_table_lock, which the caller holds, so this read is exact.
+    // under p->threads_lock, which the caller holds, so this read is exact.
     if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) != NULL) return false;
 
     // Set the stop flag BEFORE the kick (the I-9 shape, mirror of
@@ -5784,6 +6520,15 @@ bool proc_debug_stop_deliver(struct Proc *p) {
     return true;
 }
 
+bool proc_debug_stop_deliver(struct Proc *p) {
+    if (!p || p->magic != PROC_MAGIC) return false;
+    if (p == g_kproc) return false;   // kproc is never debuggable (undebuggable at the gate too)
+    irq_state_t ts = proc_threads_lock(p);
+    bool ok = proc_debug_stop_deliver_locked(p);
+    proc_threads_unlock(p, ts);
+    return ok;
+}
+
 // proc_debug_fault_stop -- see proc.h. The EC-path (hardware fire) counterpart
 // of proc_debug_stop_deliver: it takes g_proc_table_lock so it serializes with a
 // concurrent detach / ctl-fd close (devproc_debug_walk_cb / devproc_debug_release
@@ -5800,9 +6545,11 @@ bool proc_debug_stop_deliver(struct Proc *p) {
 // (proc_for_each -> callback -> proc_debug_stop_deliver -> smp_resched_others).
 bool proc_debug_fault_stop(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC) return false;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
-    // proc_debug_stop_deliver's caller (this frame) now holds g_proc_table_lock.
-    bool deliver = (p->debug_owner != NULL) && proc_debug_stop_deliver(p);
+    if (p == g_kproc) return false;
+    irq_state_t s = proc_table_lock_acquire();
+    // The focus is threads_lock state, stored in the deliver's own hold.
+    irq_state_t ts = proc_threads_lock(p);
+    bool deliver = (p->debug_owner != NULL) && proc_debug_stop_deliver_locked(p);
     if (deliver) {
         // 8c-2 #95: the firing M becomes the debug-fs FOCUS, so
         // /proc/<pid>/{regs,kregs,kstack} + step report the M at the stop, not
@@ -5817,7 +6564,8 @@ bool proc_debug_fault_stop(struct Proc *p) {
         if (ct && ct->proc == p)
             __atomic_store_n(&p->debug_focus_thread, ct, __ATOMIC_RELEASE);
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_threads_unlock(p, ts);
+    proc_table_lock_release(s);
     return deliver;
 }
 
@@ -5836,6 +6584,8 @@ void proc_debug_resume(struct Proc *p) {
     // at the tail AFTER this walk re-observes the cleared flag under its wait_lock
     // (via the wait_lock release/acquire sync with this walk) and proceeds without
     // parking; a thread that registered BEFORE the walk is found + woken below.
+    // The focus and the walk are threads_lock state (ARCH 7.3.1).
+    irq_state_t ts = proc_threads_lock(p);
     __atomic_store_n(&p->debug_stop_req, 0u, __ATOMIC_RELEASE);
 
     // 8c-2 #95: the FOCUS is valid only for the stop we are leaving -- clear it so
@@ -5851,14 +6601,16 @@ void proc_debug_resume(struct Proc *p) {
     // &peer->debug_rendez), never a peer legitimately sleeping in a syscall.
     // wait_lock is held across wakeup (Option A, ARCH 8.8.1): it pins the peer so
     // its debug_rendez cannot be resumed + reused under the waker. Lock order
-    // g_proc_table_lock (caller-held) -> wait_lock -> (wakeup) g_timerwait.lock ->
-    // r->lock; acyclic (only the owner WRITES rendez_blocked_on).
+    // g_proc_table_lock (caller-held) -> threads_lock -> wait_lock -> (wakeup)
+    // r->lock; acyclic (only the owner WRITES
+    // rendez_blocked_on).
     for (struct Thread *peer = p->threads; peer; peer = peer->next_in_proc) {
         irq_state_t ws = spin_lock_irqsave(&peer->wait_lock);
         if (peer->rendez_blocked_on == &peer->debug_rendez)
             wakeup(&peer->debug_rendez);
         spin_unlock_irqrestore(&peer->wait_lock, ws);
     }
+    proc_threads_unlock(p, ts);
 }
 
 // The birth hold (DEBUG-FS-DESIGN 5f). Once published by rfork_internal, the
@@ -5872,7 +6624,7 @@ void proc_debug_resume(struct Proc *p) {
 static void proc_birth_hold_set_locked(struct Proc *p, u32 v) {
     __atomic_store_n(&p->debug_birth_hold, v, __ATOMIC_RELEASE);
     if (p->parent)
-        poll_waiter_list_wake(&p->parent->child_waiters);
+        proc_wake_or_owe(&p->parent->child_owed);
 }
 
 void proc_birth_hold_convert_locked(struct Proc *p) {
@@ -5900,6 +6652,7 @@ void proc_birth_hold_release_locked(struct Proc *p) {
     proc_birth_hold_set_locked(p, BIRTH_HOLD_NONE);
 }
 
+VISIBLE_IF_KERNEL_TESTS
 void proc_birth_hold_mark_parked_locked(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC) return;
     if (__atomic_load_n(&p->debug_birth_hold, __ATOMIC_RELAXED) != BIRTH_HOLD_UNBORN)
@@ -5907,7 +6660,7 @@ void proc_birth_hold_mark_parked_locked(struct Proc *p) {
     proc_birth_hold_set_locked(p, BIRTH_HOLD_PARKED);
 }
 
-void proc_birth_hold_orphan_rule_locked(struct Proc *p) {
+static void proc_birth_hold_orphan_rule_locked(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC) return;
     for (struct Proc *c = p->children; c; c = c->sibling) {
         if (c->state != PROC_STATE_ALIVE) continue;
@@ -5930,7 +6683,7 @@ void proc_birth_hold_orphan_rule_locked(struct Proc *p) {
 // (job_stop_req), per-owner set/clear (StopCompatI39 / BUGGY_DOUBLE_STOP).
 // All helpers run under g_proc_table_lock (the fan-outs take it; the
 // notes_post_pgrp precedent covers every nested edge: q->lock for the posts,
-// torpor_lock + wait_lock -> r->lock for the cascade, the poll-waiter list
+// wait_lock -> r->lock for the cascade, the poll-waiter list
 // for the parent wake).
 // =============================================================================
 
@@ -5944,7 +6697,8 @@ void proc_birth_hold_orphan_rule_locked(struct Proc *p) {
 // A dying Proc takes no new stop (DEBUG-FS-DESIGN 5g; pty_stop.tla's StopJob is
 // guarded ~gflag): death wins, and a stop report for a child about to become a
 // zombie would be false. The terminate's set-once CAS runs under
-// g_proc_table_lock, so the check is exact.
+// g_proc_table_lock (and m's threads_lock), so the check is exact. The sleeper
+// walk takes m->threads_lock, one member at a time (ARCH 7.3.1).
 // Returns true iff it stopped `m` (a fresh stop -- the caller issues ONE
 // group-global reschedule IPI after the fan if any member stopped, F2).
 static bool proc_job_stop_one_locked(struct Proc *m) {
@@ -5955,12 +6709,14 @@ static bool proc_job_stop_one_locked(struct Proc *m) {
     __atomic_store_n(&m->job_stop_req, 1u, __ATOMIC_RELEASE);
     m->stop_report_pending = true;
     m->cont_report_pending = false;
+    irq_state_t ts = proc_threads_lock(m);
     proc_stop_wake_sleepers_locked(m);   // the IPI is hoisted to the fan (F2)
+    proc_threads_unlock(m, ts);
     // The PTY-1e WAIT_UNTRACED edge: a parent parked in wait_pid_for
     // re-scans on any child_waiters wake (the latch was set above under the
     // SAME lock its re-scan takes -- register-then-observe holds exactly as
     // for the zombie wake).
-    if (m->parent) poll_waiter_list_wake(&m->parent->child_waiters);
+    if (m->parent) proc_wake_or_owe(&m->parent->child_owed);
     return true;
 }
 
@@ -5989,13 +6745,15 @@ static void proc_job_resume_one_locked(struct Proc *m) {
     __atomic_store_n(&m->job_stop_req, 0u, __ATOMIC_RELEASE);
     m->cont_report_pending = true;
     m->stop_report_pending = false;   // an unreported stop is superseded
+    irq_state_t ts = proc_threads_lock(m);
     for (struct Thread *peer = m->threads; peer; peer = peer->next_in_proc) {
         irq_state_t ws = spin_lock_irqsave(&peer->wait_lock);
         if (peer->rendez_blocked_on == &peer->debug_rendez)
             wakeup(&peer->debug_rendez);
         spin_unlock_irqrestore(&peer->wait_lock, ws);
     }
-    if (m->parent) poll_waiter_list_wake(&m->parent->child_waiters);
+    proc_threads_unlock(m, ts);
+    if (m->parent) proc_wake_or_owe(&m->parent->child_owed);
 }
 
 // The tty:susp catchability gate (round-2 R2-F3; the LS-5
@@ -6024,18 +6782,23 @@ static void proc_job_resume_one_locked(struct Proc *m) {
 // registered concurrently with the decision orders before-or-after it,
 // indistinguishable from the signal arriving a moment earlier (the POSIX
 // signal race; the LS-5c latch coherence concern does not apply since no
-// latch is armed here). The thread walk is pinned by the caller's
-// g_proc_table_lock; note_mask is owner-written (SYS_NOTE_MASK), so the
-// cross-thread load is the same benign-race read, made explicit atomic.
+// latch is armed here). The thread walk holds m->threads_lock; note_mask is
+// owner-written once the thread is linked (thread.h), so the cross-thread load
+// is the same benign-race read, made explicit atomic.
 static bool proc_tty_susp_would_stop_locked(struct Proc *m) {
     if (!notes_proc_default_applies(m, NOTE_NAME_TTY_SUSP)) return false;
     if (proc_is_self_managing_notes(m)) return false;
+    bool any = false;
+    irq_state_t ts = proc_threads_lock(m);
     for (struct Thread *th = m->threads; th; th = th->next_in_proc) {
         if ((__atomic_load_n(&th->note_mask, __ATOMIC_RELAXED) &
-             (1ull << NOTE_BIT_TTY)) == 0)
-            return true;
+             (1ull << NOTE_BIT_TTY)) == 0) {
+            any = true;
+            break;
+        }
     }
-    return false;   // every thread masks the tty family (or no threads)
+    proc_threads_unlock(m, ts);
+    return any;   // false: every thread masks the tty family (or no threads)
 }
 
 // The POSIX orphaned-pgrp predicate: `pgid` is orphaned iff NO ALIVE member
@@ -6193,7 +6956,7 @@ int proc_job_stop_pgrp(u32 pgid) {
     if (pgid == 0) return 0;
     struct job_stop_ctx ctx = { .pgid = pgid, .orphaned = false,
                                 .affected = 0, .any_stopped = false };
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     ctx.orphaned = pgrp_orphaned_locked(pgid, NULL);
     proc_for_each_walk(g_kproc, job_stop_cb, &ctx);
     // ONE group-global reschedule IPI after every member's job_stop_req is set
@@ -6202,7 +6965,7 @@ int proc_job_stop_pgrp(u32 pgid) {
     // needs no kick). Every stopped member's OWN sleepers were already woken
     // per-member inside proc_job_stop_one_locked.
     if (ctx.any_stopped) smp_resched_others();
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return ctx.affected;
 }
 
@@ -6229,7 +6992,7 @@ int proc_job_stop_pgrp(u32 pgid) {
 bool proc_job_stop_self(struct Proc *m) {
     if (!m || m->magic != PROC_MAGIC) return false;
     bool stopped = false;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     // #240: the SECOND premise. The orphan re-check below covers the shell-
     // DEATH variant of "nobody can resume this"; nothing covered carrier
     // loss, where the shell is alive and the terminal is gone. Both are the
@@ -6245,7 +7008,7 @@ bool proc_job_stop_self(struct Proc *m) {
     // only reaches its tail when something traps it. Sleeping peers were woken
     // inside the one_locked helper.
     if (stopped) smp_resched_others();
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return stopped;
 }
 
@@ -6264,9 +7027,9 @@ static int job_cont_cb(struct Proc *q, void *arg) {
 int proc_job_cont_pgrp(u32 pgid) {
     if (pgid == 0) return 0;
     struct job_cont_ctx ctx = { .pgid = pgid, .visited = 0 };
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     proc_for_each_walk(g_kproc, job_cont_cb, &ctx);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return ctx.visited;
 }
 
@@ -6394,6 +7157,7 @@ static int child_wait_ready_cond(void *arg) {
 //
 // Caller holds g_proc_table_lock: `state` and `as` are both written under it,
 // and the list walk that produced `child` needs it anyway.
+VISIBLE_IF_KERNEL_TESTS
 bool vfork_child_released(const struct Proc *parent, const struct Proc *child) {
     if (!parent || parent->magic != PROC_MAGIC)
         extinction("vfork_child_released: bad parent");
@@ -6417,14 +7181,14 @@ static void await_child_release(struct Proc *p, int child_pid,
     poll_waiter_init(&pw, &self_rendez);
 
     for (;;) {
-        irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+        irq_state_t s = proc_table_lock_acquire();
 
         struct Proc *child = NULL;
         for (struct Proc *c = p->children; c; c = c->sibling) {
             if (c->pid == child_pid) { child = c; break; }
         }
         if (released(p, child)) {
-            spin_unlock_irqrestore(&g_proc_table_lock, s);
+            proc_table_lock_release(s);
             break;
         }
 
@@ -6432,7 +7196,7 @@ static void await_child_release(struct Proc *p, int child_pid,
         // over from the previous iteration cannot make this park spin.
         poll_waiter_init(&pw, &self_rendez);
         poll_waiter_list_register(&p->child_waiters, &pw);
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+        proc_table_lock_release(s);
 
         int sl = sleep_death_only(&self_rendez, child_wait_ready_cond, &pw);
         poll_waiter_list_unregister(&pw);
@@ -6453,6 +7217,15 @@ static void vfork_await_release(struct Proc *p, int child_pid) {
     await_child_release(p, child_pid, vfork_child_released);
 }
 
+#ifdef KERNEL_TESTS
+// Test hook: the vfork parent's park, which only a user fork reaches, taken by
+// a kernel-entry thread of the Proc under test for a child it made with
+// RFPROC|RFMEM.
+void vfork_await_release_for_test(struct Proc *p, int child_pid) {
+    vfork_await_release(p, child_pid);
+}
+#endif
+
 // The held spawn's release decision (DEBUG-FS-DESIGN 5f): the child reached its
 // birth park or had its hold released (anything but UNBORN), died, or left the
 // list. Unlike the vfork release this IS a record -- nothing else already
@@ -6461,6 +7234,7 @@ static void vfork_await_release(struct Proc *p, int child_pid) {
 // death wakes it through proc_become_zombie_locked as it does for vfork.
 // Not-found counts as released for vfork_child_released's reason: hanging a
 // parent that cannot recover is the worse of the two dispositions.
+VISIBLE_IF_KERNEL_TESTS
 bool spawn_birth_released(const struct Proc *parent, const struct Proc *child) {
     if (!parent || parent->magic != PROC_MAGIC)
         extinction("spawn_birth_released: bad parent");
@@ -6519,7 +7293,7 @@ int wait_pid_for(int want_pid, int flags, int *status_out) {
         // same lock during their ZOMBIE transition, so we either see
         // the pre-transition state (no zombie yet → sleep) or the post-
         // transition state (zombie ready to reap).
-        irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+        irq_state_t s = proc_table_lock_acquire();
 
         // Single scan: find a MATCHING zombie to reap (exit outranks the
         // PTY-1e reports) + the first reportable latched child; also note
@@ -6568,7 +7342,7 @@ int wait_pid_for(int want_pid, int flags, int *status_out) {
 
         if (!any_match) {
             // No matching child (none at all, or none with want_pid).
-            spin_unlock_irqrestore(&g_proc_table_lock, s);
+            proc_table_lock_release(s);
             ret = -1;
             goto out;
         }
@@ -6579,64 +7353,45 @@ int wait_pid_for(int want_pid, int flags, int *status_out) {
                        : zombie->term_sig ? WAIT_STATUS_SIGNALED(zombie->term_sig)
                        :                    WAIT_STATUS_EXITED(zombie->exit_status);
 
-            // P6-pouch-threads (sub-chunk 9): multi-thread Procs are
-            // allowed. Every Thread in zombie->threads must be EXITING
-            // (the program-exit gate enforces this — see exits() /
-            // thread_exit_self()). Sanity-check ALL threads INSIDE the
-            // lock; the per-thread state writes happen under the same
-            // lock so the observation is consistent.
-            if (!zombie->threads) {
-                spin_unlock_irqrestore(&g_proc_table_lock, s);
-                extinction("wait_pid: zombie with no threads");
-            }
+            // Every Thread still on zombie->threads must be EXITING (the
+            // program-exit gate enforces this -- see exits() /
+            // thread_exit_self()); the list may already be empty, each thread
+            // freed by the resume path of its last switch-out (ARCH 7.3.2).
+            // Checked under the zombie's threads_lock, nested in this hold:
+            // the last commit and the ZOMBIE publish share one
+            // g_proc_table_lock hold, so the observation is consistent
+            // (thread_reap.tla ZombieImpliesAllExiting).
+            irq_state_t zs = proc_threads_lock(zombie);
             for (struct Thread *ct = zombie->threads; ct; ct = ct->next_in_proc) {
                 if (ct->state != THREAD_EXITING) {
-                    spin_unlock_irqrestore(&g_proc_table_lock, s);
+                    proc_threads_unlock(zombie, zs);
+                    proc_table_lock_release(s);
                     extinction("wait_pid: zombie thread not in EXITING state");
                 }
             }
+            if (zombie->live_threads != 0) {
+                proc_threads_unlock(zombie, zs);
+                proc_table_lock_release(s);
+                extinction("wait_pid: zombie with live_threads != 0");
+            }
+            proc_threads_unlock(zombie, zs);
 
             proc_unlink_child(p, zombie);
 
-            spin_unlock_irqrestore(&g_proc_table_lock, s);
+            proc_table_lock_release(s);
 
-            // Outside the lock: spin on on_cpu, then free EVERY Thread in
-            // p->threads + proc_free. We released the lock to avoid
-            // holding it across thread_free's multi-CPU run-tree walk
-            // (which acquires every CPU's cs->lock). Lock order would
-            // be: g_proc_table_lock → cs->lock. No reverse exists
-            // (sched/ready/wakeup never touch lineage state), so holding
-            // both would be safe — but releasing first reduces lock-hold
-            // time.
-            //
-            // P2-Dd-pre on_cpu spin: each EXITING thread had its state
-            // set under proc_table_lock + then yielded via sched(); the
-            // destination CPU's resume code clears on_cpu via
-            // cs->prev_to_clear_on_cpu. Without this spin, thread_free
-            // could race with a destination CPU still mid-switch
-            // (TPIDR_EL1 briefly points at ct). Mirrors the on_cpu
-            // spin in wakeup() (P2-Cf).
-            //
-            // Walk-with-next discipline: thread_free unlinks ct from
-            // zombie->threads + decrements thread_count, so capture
-            // next BEFORE the free. The list is doubly-linked so an
-            // unlinked node's `next_in_proc` stays valid for the
-            // capture-then-free idiom (the unlink resets it to NULL
-            // AFTER we've read it). Loop terminates when zombie->threads
-            // becomes NULL — every thread freed, thread_count reaches 0.
-            struct Thread *ct = zombie->threads;
-            while (ct) {
-                while (__atomic_load_n(&ct->on_cpu, __ATOMIC_ACQUIRE)) {
-                    __asm__ __volatile__("yield" ::: "memory");
-                }
-                struct Thread *next = ct->next_in_proc;
-                thread_free(ct);
-                ct = next;
+            // wait_pid frees only the Proc, once its last thread is freed. A
+            // zero read under the lock means the last reaper has dropped it,
+            // its last touch of the Proc (thread_reap.tla ProcFreedLast). The
+            // wait is bounded by one switch and one free per remaining thread,
+            // each on its own CPU.
+            for (;;) {
+                zs = proc_threads_lock(zombie);
+                int left = __atomic_load_n(&zombie->thread_count, __ATOMIC_RELAXED);
+                proc_threads_unlock(zombie, zs);
+                if (left == 0) break;
+                __asm__ __volatile__("yield" ::: "memory");
             }
-
-            // thread_free walks unlinked every Thread; thread_count == 0
-            // and threads == NULL by here — proc_free's preconditions
-            // are met.
             proc_free(zombie);
 
             if (status_out) *status_out = status;
@@ -6652,7 +7407,7 @@ int wait_pid_for(int want_pid, int flags, int *status_out) {
             int pid = reportee->pid;
             if (report_cont) reportee->cont_report_pending = false;
             else             reportee->stop_report_pending = false;
-            spin_unlock_irqrestore(&g_proc_table_lock, s);
+            proc_table_lock_release(s);
             if (status_out)
                 *status_out = report_cont ? WAIT_STATUS_CONTINUED
                                           : WAIT_STATUS_STOPPED;
@@ -6663,7 +7418,7 @@ int wait_pid_for(int want_pid, int flags, int *status_out) {
         // A matching child is alive but not yet a zombie.
         if (nohang) {
             // WAIT_WNOHANG: report "not ready" without blocking.
-            spin_unlock_irqrestore(&g_proc_table_lock, s);
+            proc_table_lock_release(s);
             ret = 0;
             goto out;
         }
@@ -6680,7 +7435,7 @@ int wait_pid_for(int want_pid, int flags, int *status_out) {
         // cannot make this park spin.
         poll_waiter_init(&pw, &self_rendez);
         poll_waiter_list_register(&p->child_waiters, &pw);
-        spin_unlock_irqrestore(&g_proc_table_lock, s);
+        proc_table_lock_release(s);
 
         // Park on our OWN rendez; child_wait_ready_cond reads ONLY pw->ready.
         // On any wake we unregister + loop to re-scan under the lock -- the
@@ -6715,31 +7470,33 @@ out:
     return ret;
 }
 
+#ifdef KERNEL_TESTS
 // wait_pid — reap ANY zombie child, blocking. The pervasive (any,
 // blocking) case; thin wrapper over wait_pid_for. Plan 9 wait(2) shape.
 int wait_pid(int *status_out) {
     return wait_pid_for(-1, 0, status_out);
 }
+#endif // KERNEL_TESTS
 
 // =============================================================================
-// Test support — NOT a production API; deliberately absent from proc.h.
+// Test support: the process-table fixtures, compiled only with the tests.
 // =============================================================================
 //
 // A production Proc is spliced into the kproc-rooted process table by
 // rfork (proc_link_child); a Proc the in-kernel test harness allocates
 // directly with proc_alloc is not. proc_for_each / proc_find_by_pid only
-// see linked Procs, so a test exercising proc_caps_by_stripes against a
-// bare proc_alloc'd Proc must link it first. The harness extern-declares
-// these; they have no production caller.
+// see linked Procs, so a test exercising proc_peer_snapshot_by_stripes against a
+// bare proc_alloc'd Proc must link it first.
 
+#ifdef KERNEL_TESTS
 // proc_test_link — splice `p` in as a child of kproc.
 void proc_test_link(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC)
         extinction("proc_test_link: NULL or corrupted Proc");
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     __atomic_fetch_or(&p->proc_flags, PROC_FLAG_TEST_FIXTURE, __ATOMIC_RELEASE);
     proc_link_child(kproc(), p);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 
 // proc_test_link_child -- link `p` as a child of `parent` (the PTY-1f
@@ -6752,19 +7509,19 @@ void proc_test_link(struct Proc *p) {
 void proc_test_link_child(struct Proc *parent, struct Proc *p) {
     if (!parent || !p || p->magic != PROC_MAGIC)
         extinction("proc_test_link_child: NULL or corrupted Proc");
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     __atomic_fetch_or(&p->proc_flags, PROC_FLAG_TEST_FIXTURE, __ATOMIC_RELEASE);
     proc_link_child(parent, p);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 
 // proc_test_orphan_rule -- run the orphaned-pgrp rule for `dying` exactly as
 // its exit does (proc_become_zombie_locked), under g_proc_table_lock, without
 // the rest of the exit.
 void proc_test_orphan_rule(struct Proc *dying) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     proc_orphan_rule_locked(dying);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 
 // proc_test_set_init — point g_init_proc at `p` (NULL restores the
@@ -6772,9 +7529,9 @@ void proc_test_orphan_rule(struct Proc *dying) {
 // so the 2B-F3 reparent-to-init test can simulate a live init during
 // the pre-joey test phase and restore afterward.
 void proc_test_set_init(struct Proc *p) {
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     __atomic_store_n(&g_init_proc, p, __ATOMIC_RELEASE);
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
 }
 
 // proc_test_unlink — remove `p` from its parent's children list (kproc for
@@ -6783,7 +7540,7 @@ void proc_test_set_init(struct Proc *p) {
 // so the table holds no dangling pointer.
 void proc_test_unlink(struct Proc *p) {
     if (!p) return;
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     struct Proc *par = p->parent ? p->parent : kproc();
     for (struct Proc **pp = &par->children; *pp; pp = &(*pp)->sibling) {
         if (*pp == p) {
@@ -6797,7 +7554,9 @@ void proc_test_unlink(struct Proc *p) {
     }
     p->parent  = NULL;
     p->sibling = NULL;
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    poll_owed_cancel(&p->child_owed);   // as proc_unlink_child
+    if (p->notes) poll_owed_cancel(&p->notes->owed);
+    proc_table_lock_release(s);
 }
 
 // proc_test_release_leaked -- the runner's backstop for fixtures a failing test
@@ -6811,11 +7570,10 @@ void proc_test_unlink(struct Proc *p) {
 // marked child of kproc, its subtree with it, and return how many (the first
 // `max` pids land in `pids`). The memory stays allocated, threads and all: the
 // failed test may have left pointers to it anywhere.
-u32 proc_test_release_leaked(int *pids, u32 max);
 u32 proc_test_release_leaked(int *pids, u32 max) {
     u32 n = 0;
     struct Proc *kp = kproc();
-    irq_state_t s = spin_lock_irqsave(&g_proc_table_lock);
+    irq_state_t s = proc_table_lock_acquire();
     for (struct Proc **pp = &kp->children; *pp; ) {
         struct Proc *c = *pp;
         if (!(__atomic_load_n(&c->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_TEST_FIXTURE)) {
@@ -6830,7 +7588,7 @@ u32 proc_test_release_leaked(int *pids, u32 max) {
         if (n < max) pids[n] = c->pid;
         n++;
     }
-    spin_unlock_irqrestore(&g_proc_table_lock, s);
+    proc_table_lock_release(s);
     return n;
 }
 
@@ -6843,4 +7601,33 @@ u32 proc_test_release_leaked(int *pids, u32 max) {
 void proc_test_legate_teardown(u32 scope_id, struct Proc *except) {
     struct legate_teardown_ctx tctx = { .scope_id = scope_id, .except = except };
     proc_for_each(legate_teardown_cb, &tctx);
+}
+#endif
+
+
+// HI-1: a fresh process lookup and pts comparison share ONE lifecycle hold.
+// Iterative parent/sibling traversal uses O(1) stack at arbitrary fork depth.
+// Returned pointers are borrowed only within that hold, never retained by pts.
+struct Proc *proc_pts_live_locked(u64 stripes) {
+    if (!stripes) return NULL;
+    struct Proc *root = kproc();
+    for (struct Proc *q = root; q;) {
+        if (q->state == PROC_STATE_ALIVE && proc_stripes(q) == stripes) return q;
+        if (q->children) { q = q->children; continue; }
+        while (q != root && !q->sibling) q = q->parent;
+        if (q == root) break;
+        q = q->sibling;
+    }
+    return NULL;
+}
+
+s64 proc_pts_interaction(struct Proc *p, u64 op, struct pts_interaction_call *call) {
+    if (!p || !call) return -T_E_INVAL;
+    struct pts_wakes wakes = { .n = 0 };
+    irq_state_t irq = proc_table_lock_acquire();
+    s64 result = proc_pts_live_locked(proc_stripes(p)) == p
+        ? pts_interaction_locked(p, op, call, &wakes) : -T_E_NOENT;
+    proc_table_lock_release(irq);
+    pts_interaction_wake(&wakes);
+    return result;
 }

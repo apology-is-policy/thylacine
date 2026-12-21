@@ -24,17 +24,30 @@
 bool phys_init(void);
 
 // Diagnostic accessors used by the boot banner.
+#define DIRECTMAP_USABLE_RAM_MAX (8ull << 30)   // what the direct map reaches: 8 GiB
+
 u64 phys_total_pages(void);     // total pages in the zone
 u64 phys_free_pages(void);      // free pages in the buddy, all orders; per-CPU magazines hold more
 u64 phys_reserved_pages(void);  // total - free, computed at init
 
-// #808: page table pages consumed by the boot-time direct-map page-map
-// (mmu_pagemap_directmap, driven from phys_init). Boot-banner diagnostic.
-u64 phys_directmap_table_pages(void);
+// True iff `pa` lies in the zone: the RAM the buddy allocator manages,
+// reservations included. Every page the allocator hands out is in it and has a
+// writable direct-map alias; a device's registers are outside it and have no
+// alias at all.
+bool phys_pa_is_ram(paddr_t pa);
 
+// True iff [pa, pa + size) shares a byte with the memory bank the DTB names:
+// the zone, and what the direct map's cap left out above it. The caller has
+// shown the range does not wrap.
+bool phys_range_touches_ram(paddr_t pa, u64 size);
+
+#ifdef KERNEL_TESTS
 // Buddy zone bounds [base, end) after the direct-map 8 GiB-reach cap.
-// NULL args are skipped. Used by the #808 page-map sweep test.
+// NULL args are skipped. Used by the direct-map sweep test.
 void phys_zone_bounds(paddr_t *base, paddr_t *end);
+// The end of the memory bank before the cap (== the zone's end under 8 GiB).
+paddr_t phys_ram_end(void);
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // B-1a' (ARCH 6.5 "Capacity, and the I-32 default"): the user pool.
@@ -68,11 +81,18 @@ void phys_zone_bounds(paddr_t *base, paddr_t *end);
 // The reserve is max(CAPACITY_RESERVE_MIN_PAGES, total / 8), clamped to half
 // the machine so a tiny guest still boots with a usable pool. 256 MiB is the
 // TCB's measured ceiling with headroom: the Larder caches at most 128 MiB
-// (LARDER_PAGE_ENTRIES), the DMA envelope 64 MiB, the slabs, kernel stacks and
-// the L0 root (one per thread / address space -- the thread and child axes --
-// plus at most THREAD_KSTACK_CACHE_MAX stacks cached between threads, 1 MiB),
-// DMA buffers (the warden's allowance, I-34), the direct map's tables. The
-// Image cache is NOT reserve memory: a cached file's pages are user pages,
+// (LARDER_PAGE_ENTRIES), the DMA envelope 64 MiB, the slabs, the L0 root (one
+// per address space -- the child axis), kproc's kernel stacks plus at most
+// THREAD_KSTACK_CACHE_MAX stacks cached between threads (512 KiB), DMA buffers
+// (the warden's allowance, I-34), the kernel stack range's L3 tables. A user
+// Proc's thread is NOT reserve memory: its kernel stack and slot are charged to
+// the pool (THREAD_POOL_PAGES, capacity_charge), so a thread bomb runs into the
+// pool's bound, never the reserve's (ARCH 7.3.5). What it leaves behind is one
+// table per 64 stacks, and a table is never freed, so the tables are bounded by
+// pool / (64 * THREAD_POOL_PAGES) pages, 1/320 of the pool, and stay until
+// reboot. The direct map asks the reserve for nothing: its tables are in the
+// image. Nor is the Image cache
+// reserve memory: a cached file's pages are user pages,
 // charged to the pool like every other, and they are what the pool reclaims
 // under pressure -- an idle image (cached, mapped by no one) is stripped of
 // its pages before a user allocation is refused, the way Plan 9's imagereclaim
@@ -90,6 +110,18 @@ u32  capacity_reserve_pages(void);  // the TCB reserve
 // then allocated like alloc_pages, then tagged PG_USER so free_pages returns
 // the charge. NULL, with nothing charged, when the pool or the buddy refuses.
 struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt);
+// The same with the account named: alloc_user_pages charges the caller's own.
+struct MemoryAccount;
+struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
+                                  unsigned flags, bool exempt);
+
+// The kernel memory a user Proc's existence costs that is not a user page (a
+// thread's kernel stack and slot, ARCH 7.3.5): charged to the same pool, with
+// the same bound and the same reclaim under pressure, by its owner, who keeps
+// the count and returns it exactly once. false, with nothing charged, when the
+// pool refuses. Same calling context as alloc_user_pages.
+bool capacity_charge(u32 npages, bool exempt);
+void capacity_uncharge(u32 npages);
 
 // The reclaim step under pressure (B-1a' audit F8): when a NON-exempt
 // allocation would take the pool past its bound, alloc_user_pages calls the
@@ -102,6 +134,7 @@ struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt);
 typedef u32 (*capacity_reclaim_fn)(u32 npages);
 void capacity_set_reclaim(capacity_reclaim_fn fn);
 
+#ifdef KERNEL_TESTS
 // Tests only: hold `npages` of the pool without allocating (an exempt charge,
 // never refused), and give them back.
 void capacity_pool_park_for_test(u32 npages);
@@ -109,11 +142,14 @@ void capacity_pool_unpark_for_test(u32 npages);
 // The runner releases whatever a test left parked, after every test, and
 // reddens a test that passed while leaking it; answers the pages released.
 u32 capacity_pool_unpark_all_for_test(void);
+// The pages of every block whose head carries `flag`: the blocks that exist, as
+// against what any counter says of them.
+u64 phys_block_pages_for_test(u32 flag);
+#endif // KERNEL_TESTS
 
 // Public allocation API per ARCHITECTURE.md §6.3.
 struct page *alloc_pages(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
-struct page *alloc_pages_node(int node, unsigned order, unsigned flags);
 
 void *kpage_alloc(unsigned flags);   // single 4 KiB page; returns PA-as-void*
 void  kpage_free(void *p);

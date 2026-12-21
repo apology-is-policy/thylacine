@@ -12,8 +12,18 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-11-02
+updated: 2026-11-16
 ---
+## Session factory handoff
+
+Kernel bootstrap stamps Joey with the explicit session-registry factory role.
+Userspace Joey delegates it only to login, whose first namespace operation
+creates the private resident-service view. CI boot probes exercise three
+users, same-principal overlap and twenty distinct login/logout cycles. The
+extra THYLA_D7_HOLD_LOGINS fixture is default-OFF and exists solely to hold
+two pipe-fed logins during a third interactive Haul session; normal production
+builds do not retain fixture users.
+
 ## Purpose
 
 Take the machine from a read-only initrd to a disk-backed root. joey spawns
@@ -115,7 +125,40 @@ fall back to within dlmalloc's kept top of the base with no trim asked for and
 to the base after one; a 32 MiB block returns every page while a small block
 stays live; a reservation switch releases the emptied first reservation; and the
 churn is timed on either side of dlmalloc's trim threshold. Boot-fatal
-(`joey: /heap-probe FAILED`). The CL-5 probe (`probe_cl5_page_budget`)
+(`joey: /heap-probe FAILED`). **The full-pool rung (2026-11-10).** After the
+login E2E, under `THYLA_BOOT_PROBES`, joey spawns `/bin/srvfull-probe` and
+requires status 0. Per server (`/srv/corvus` always; `/srv/net` wherever it is
+posted, else a `NOT PROBED` line -- and `tools/test.sh` requires netd's OK line
+on every boot where netd served `/net`) the probe opens one
+connection of its own and starts a holder child with a pipe at its fd 0. The
+holder writes a byte when it starts and one per connect that returns; when no
+byte has come for 250 ms the probe takes it to be waiting at a full pool and
+reads the server's `cpu_ns` from `/proc/<pid>/status` twice, 400 ms apart (one
+read call each: the kernel renders these files afresh on every read, so a
+paged read stitches two renders). It then closes its own connection, the
+holder's waiting connect must be served, and the holder reports the instants
+that connect began and returned. The inference is checked against that
+report: the attempt is judged only if the connect began before the first
+reading, returned after the probe began to free its slot, and returned within
+one quiet of it; and only if the holder completed no further connect after the
+quiet (one that did had stalled between connects, and nothing was waiting).
+An attempt that fails a check is taken again with twice the quiet (three
+attempts), and so is one whose waiting connect was served before the quiet had
+passed. Two ends are not retaken: a holder whose waiting connect is refused
+with no later connect (`REARM`: the server did not serve it once a slot
+freed), and a holder that ends any other way. The probe cannot see the pool's
+size; "one waiting at a full pool" is a connect that outlasts the quiet and
+the window after every earlier one returned inside the quiet, and that the
+probe's own free then serves at once. The server's pid comes from the process
+set read from `/proc` (libthyla-rs's `procs::list`, whole at any number of
+Procs): no Proc of that name, or two, fails the probe. The waiting connect
+waits about 650 ms
+however long the holder took to start. The bar is a quarter of the window: a server
+that keeps asking about a listener it cannot accept from never sleeps and
+takes all of it ([[sub-corvus]], [[sub-netd-nic]]). It runs in joey's ladder
+because only the system principal or a hostowner reads another Proc's CPU
+time. Boot-fatal (`joey: srvfull PROBE FAILED`); it adds about a second per
+server to the boot. The CL-5 probe (`probe_cl5_page_budget`)
 reads joey's OWN `budget:` from its status file (`proc_status_field`) rather
 than restating a constant, asks for one page more (refused: a raise without
 authority) and for `0xFFFFFFFF` (refused at validation: over the hard maximum
@@ -136,9 +179,21 @@ killed through its ctl and reaped. Boot-fatal. Probe83's chdir legs ask the
 errno too: `f/..` -20, `nope/..` -2, and `f` named whole -20 (the resolver's own
 directory check, not the walk's).
 
+**The thread budget, through the real ABI (thread-model C6, ARCH 7.3.5).**
+`probe_thread_budget` runs after the cwd probe. It reads joey's own budget from
+its `/proc/<pid>/status` `threadcap:` line, then spawns `/bin/hello` held: with
+no tail the child inherits joey's budget; a lone `SPAWN_EXT_THREADS` tail
+(`struct sthr_record`, tail at +104) lowers it by one with no authority; both
+tails (`struct sboth_record`, threads tail at +120) set budget 3 and cwd
+`/bin` together, which pins the kernel reading the threads tail after the cwd
+tail; a raise by one, a budget past the hard maximum (0xFFFFFFFF), a zero
+budget (-22) and an unknown `threads_flags` bit (-1) are refused -- joey holds
+no raise authority, as for the page budget. Each child is killed and reaped.
+Boot-fatal.
+
 **The spawn environment tail, through the real ABI (2026-10-28,
-[[dec-2026-10-28-spawn-env]]).** `probe_spawn_env` runs after the cwd
-probe. It first sets `PE_JOEY=here` in joey's own `/env`, so the
+[[dec-2026-10-28-spawn-env]]).** `probe_spawn_env` runs after the thread
+budget probe. It first sets `PE_JOEY=here` in joey's own `/env`, so the
 spawner's environment and the block cannot read alike, and unsets it after.
 Each record (`union senv_record`) always writes the environment tail at its
 offset, so a leg can clear the bit and leave a poisoned tail in place. It spawns
@@ -146,11 +201,12 @@ offset, so a leg can clear the bit and leave a poisoned tail in place. It spawns
 runs:
 - the block arrives exactly;
 - with the bit clear, the poisoned tail is never read and the child carries
-  joey's environment -- at +104, and behind a cwd tail (+120), the cwd still
-  landing;
+  joey's environment -- at +104, and behind a cwd tail (+120), a thread tail
+  (+112) and both (+128), the cwd still landing;
 - an empty block gives an empty environment;
 - a repeated name arrives once, with the later value;
-- the tail is read at +120 after a cwd tail, and the cwd still lands.
+- the tail is read at +120 after a cwd tail, +112 after a thread tail and +128
+  after both, and the cwd still lands.
 Refused, with no child: a record with no `=` (-22), a `/` in a name (-22), the
 name `..` (-22), an unterminated block (-22), a value past 4096 bytes (-7), a length past 32768
 (-7), a NULL pointer with a length (-14), a nonzero `env_flags` (-1) and the
@@ -158,6 +214,16 @@ next unknown `ext_flags` bit (-1). joey's own environment is checked unchanged.
 Boot-fatal. Both probes derive the next unknown bit from libt's
 `T_SPAWN_EXT_FLAGS_ALL`, which the mirror check holds to the kernel's, so a new
 tail cannot turn an "unknown bit" leg into a garbage-tail read.
+
+**go-threads, the budget against Go's M model.** Inside the go-goroutines
+success branch, `go_threads_run` spawns `/bin/go-threads` (300 goroutines,
+each locked to its own M at once) as principal 1000, so the budget applies
+(joey is exempt), its output on a pipe drained to EOF before `reap_bounded`.
+Under the inherited default budget it must exit 0 with no refused create;
+under a 256 budget set by the tail it must die with the Go runtime's
+"failed to create new OS thread" -- the control that the first run reached
+past 256. Either failing returns joey 1. Absent only if the Go fork was absent
+at build, like go-goroutines.
 
 **The readiness wire, read directly (#98 NP-3b, 2026-09-28).** Before its
 net-6b polls, joey reads the udp connection's `ready` file with `t_pread`, and
@@ -217,14 +283,137 @@ the token is found even when it straddles two chunks. The harness's 180 s
 boot timeout is the only outer backstop — for a stratumd that hangs *alive*
 without signalling, which is a stratumd bug and not a host-speed race.
 
-**After readiness, a dedicated thread owns the pipe for the daemon's
-lifetime.** joey stops reading at handoff. Without the drainer, a full pipe
+**After readiness, two threads own the pipe for the daemon's lifetime.**
+joey stops reading at handoff. Without a standing reader, a full pipe
 blocks a stratumd thread mid-write — and under the FS that wedges the
 **whole system**, proven live when an instrumented stratumd deadlocked a
-boot. If the drainer fails to spawn joey *closes* the read end instead, so
-later writes fail fast with EPIPE: the degraded mode is silenced
-diagnostics, never an FS wedge. Same failure shape as the LS-CI relay's
-back-pressure bug — see [[haz-unread-pipe-wedge]].
+boot. Same failure shape as the LS-CI relay's back-pressure bug -- see
+[[haz-unread-pipe-wedge]].
+
+One thread cannot both keep reading and print. joey gives up the console
+after the boot, so its console writes park for as long as an IM-1 episode
+(a SAK's trusted prompt) is open: the freeze of every writer that is not
+console-attached is the anti-spoof property. Until 2026-11-15 one drainer
+did both, and an episode parked it mid-forward: measured with a probe
+stratumd and a held 20 s episode, nothing was read, and stratumd's writing
+thread sat blocked for 15 s once 4 KiB was waiting (operator vote 131 chose
+the split). Now the **reader** never touches the console: it copies the
+pipe into a 16 KiB ring (`struct sd_drain`). The **printer** writes the ring
+to the console, and an episode parks it and nothing else; a short count is
+written again, never skipped. A write that took nothing goes again after
+10 ms, the wait doubling to a second while nothing is taken: each try may
+hold the console's writer role for the #67 deadline, and every other writer
+queues behind it. A full ring drops what does not fit and counts it -- with
+no episode too, when a burst outruns the console: measured, a 65,600-byte
+burst with no episode dropped 49,342 bytes, where the single drainer printed
+all of it by slowing stratumd to console speed (247 ms); operator vote 133 kept the
+drop, so stratumd is never slowed. The count is printed on a line of its
+own -- `joey: N bytes of stratumd output dropped here: the console was not
+taking output` -- standing where the bytes were lost: the reader holds 128
+bytes back from data for that line and writes it once no bytes have come
+for 50 ms (the count is final then), or when room returns; a line written
+while the console is frozen may take the reserve, and the next gap's line
+then waits for room. Bytes that arrive behind an open gap wait for its
+line. A gap still open at EOF is reported by the printer after the rest.
+
+If the reader fails to spawn joey *closes* the read end, so later writes
+fail fast with EPIPE: the degraded mode is silenced diagnostics, never an
+FS wedge. If only the printer fails, the reader still drains: stratumd never
+blocks, and its output stays in the ring or is counted. It reaches the
+console only if the boot ends while joey still owns the console: the settle
+(below) prints it then.
+
+**A boot selftest proves the split without stratumd or an episode**
+(`sd_drain_selftest`, BOOT_PROBES, boot-fatal). A sink that parks until
+thawed stands in for the frozen console and takes at most 100 bytes a call
+(40 in legs 2 and 4, less than a gap line, so the line goes in pieces), as an
+episode's boundary cuts a write short. Four legs, each through a pipe of
+joey's own; in every leg the pipe's writer must never be held up, frozen
+sink or not:
+
+1. Frozen while 64 KiB arrive, then the bytes stop: the reader's line must
+   come after the quiet spell. That line takes the reserve and ends the ring
+   on a newline, so one extra line, still frozen, joins a gap behind it (one
+   it opens, or one a quiet close mid-burst left open) and puts nothing in
+   the ring; that gap's line (the reader's after the thaw, or the printer's
+   at EOF) must not start with a newline. The settle must not call the frozen
+   ring caught up, both before the extra line, with no gap open (so only the
+   ring's unprinted bytes can say no; skipped, and the PASS line says so, when
+   a quiet close mid-burst left a gap open), and after it, with its gap open.
+2. Frozen with no quiet timer: thawed, the ring is printed with the gap still
+   open, and the settle must not call that caught up; frozen again at EOF,
+   with the gap's line not yet printed, it must not either. Exactly one line,
+   the printer's.
+3. 40 KiB through a running console (the ring wraps), then frozen while
+   32 KiB arrive, then thawed while 96 KiB more arrive at a line a
+   millisecond. There is no quiet timer, so only bytes arriving behind the
+   gap close it, and the sink takes nothing on every 25th call. The writer
+   moves from the paced phase to the frozen one only once the printer's
+   index has passed the last paced byte, and writes the first thawed line
+   only once the printer has freed room for the gap's line, that line and
+   the reserve, so the frozen phase's gap (16,512) and where its line stands
+   are exact.
+4. No printer: the settle prints the ring while the reader still runs and
+   must not call the open gap caught up. Two lines put in the ring close that
+   gap; with no gap open, the pipe quiet and a console that takes nothing, it
+   must not call the ring caught up (only the unprinted bytes can say no,
+   whatever the timing). Then stratumd writes all the time the settle prints:
+   the sink writes the stream's next line each time it is called, so until the
+   settle's budget is spent a line is always in the pipe, being read, in the
+   ring or counted in a gap, whatever the threads' timing; the settle must not
+   call that caught up and must print no more than a ring's worth and one
+   write. Then
+   80 lines arrive with nothing printing them, more than the ring holds: the
+   settle prints the ring and must not call the open gap caught up. At EOF,
+   with a console that takes nothing, it must not call the drain caught up
+   and must still end; then it prints the gap's line.
+
+What each sink took is read back against the stream: runs of the stream's
+bytes, each starting exactly where the bytes before it and the losses counted
+between them end, and gap lines whose counts are above 0 and which start
+with a newline exactly when the byte before is not one. Legs 1 and 2 must
+keep exactly the first 16,256 bytes (the ring less the reserve), as must
+leg 4, and leg 3's
+first line must stand at stream offset 57,216 (its 40 KiB plus 16,256)
+and count exactly 16,512.
+
+The selftest runs while joey still owns the console, so it cannot see a
+reader that writes to the real console. **The build checks that instead**:
+`tools/check-drain-reader.py` disassembles the built joey, follows every
+direct call and branch from `sd_reader_main` by its target address (never a
+symbol name: two static functions may share one), and fails unless each
+system call it reaches is poll, read, a futex wake, thread exit or exit (by
+name, the numbers from the kernel's enum). A function whose last
+instruction can fall through (anything but an unconditional branch, a
+return, a trap, an exit call, or a call to a function that never returns)
+runs on into the next, which is followed too. It fails closed on an indirect
+call, branch or return, a branch or a fall-through to an address that starts
+no function, a branch form past the ARMv8.0 floor, or a call number that is
+not a constant (a move from the zero register is 0) in the straight run of
+instructions before its `svc`. Its self-test runs first, and
+`tools/build.sh` stops on either failing.
+
+**joey's exit waits for the drainer to catch up.** Every return of joey's
+`main` ends the boot, and joey's exit ends both drainer threads with it, so what
+stratumd wrote last -- why it refused the boot attach, say -- never reached the
+console: on 2026-11-12 a failed attach extincted with no cause, and finding it
+meant reading three trees. `main` now wraps `joey_main`. Once the drainer is up,
+`sd_drain_settle` parks 10 ms at a time until three parks in a row find the
+pipe empty (a zero-timeout poll, which takes nothing from the reader), every
+chunk the reader has woken for also handled, the ring printed with no gap
+open (after the end of the pipe, the last gap's line printed too), and the
+count handled unmoved; or until the printer has printed everything after the
+end of the pipe. The reader waits in a poll and counts a chunk as woken
+before the read that takes its bytes out of the pipe, so a chunk is always
+in one place the settle looks: still in the pipe, woken and not yet handled,
+in the ring not yet printed, or counted in an open gap. With no printer, the
+settle is the ring's consumer and prints what it holds, up to the head it
+sees at each park and at most a ring's worth (16 KiB) and one write in all,
+then the last gap's line; it can, because joey returns only before it gives the console up,
+so no episode can park it. It gives up after 100 parks, so a daemon that
+keeps writing, or a console an episode holds, holds the end of the boot for
+about a second, and with no printer for at most the console time of the
+16 KiB and one write more.
 
 **The attach opts into loose cache mode, and the premise is written down.**
 `T_ATTACH_9P_LOOSE` on the SYSTEM mount asserts: this pool's block device
@@ -314,6 +503,12 @@ root; its post-pivot spawns name `/bin/<prog>`, which also resolves before the
 pivot. A pre-pivot probe therefore sees `/bin` as its working directory (the
 `coreutil-smoke` `pwd` leg).
 
+**The resident services share a memory account (MM-1c, vote 58).** Joey makes it in `main`
+before its probes, and a failure is fatal. Corvus, ptyfs, diorama and the console renderer are
+born under it through `joey_spawn_service`, and `stratumd` through its own record. Under
+`THYLA_BOOT_PROBES`, `joey_service_is_on_its_account` checks that on ptyfs and is boot-fatal
+([[sub-kernel-accounts]]).
+
 **`/dev/pts` is grafted separately, after the swap, once ptyfs is up** — it is
 not one of the carried handles because its tree does not exist until joey
 spawns `/bin/ptyfs`. After the spawn and a liveness connect, joey does a fresh
@@ -359,16 +554,48 @@ diagnostic in precisely the branch whose diagnostic mattered most. The
 kernel now waits by pid (#94), so joey's own status is what the extinction
 reports.
 
+**The adopted-orphan reaper.** A Proc whose parent exits is reparented to joey,
+and its zombie waits in joey's children until joey reaps it.
+`reap_adopted_orphans` drains every zombie that is ready with a non-blocking
+wait-any and never blocks: it stops at 0 (live children remain) or -1 (none).
+It cannot take a child joey is tracking, because every wait joey makes for a
+child it spawned is by pid, and the sweep runs only between session waits in the
+getty loop, never between a spawn and its wait. Each reap prints one line. A pid
+in the daemon registry is labelled `DAEMON EXITED`, a registry that overflowed
+is labelled UNKNOWN, and anything else is an adopted orphan; the kernel's
+adoption line (`proc: orphan pid=... name=...`) names which Proc it was. The
+sweep asks for the packed wait word, so the line ends `signal=N` for a death by
+note and `status=N` for an exit (operator vote 2026-10-28; docs/ERRORS.md "The
+wait status"). The raw word reads 1 for every kill, which once let a debuggee
+ended by EXITKILL, a faulted daemon and a program that exited 1 print the same
+line. dap-probe leaves one orphan on purpose, its abandoned debuggee
+([[sub-parley]]), which this sweep reaps as `signal=9`.
+
 ## Data structures
 
 The spawn is one `t_sys_spawn_args`: flat NUL-separated argv (14 strings,
-173 bytes) plus an fd list installing one pipe write-end as fds 0, 1 and 2.
+177 bytes) plus an fd list installing one pipe write-end as fds 0, 1 and 2.
 
 ## Concurrency
 
-Sequential until the drainer thread is spawned. The drainer then runs for
-the daemon's lifetime, forwarding to the console; it exits when stratumd
-does.
+Sequential until the drainer's threads are spawned. They then run for the
+daemon's lifetime and end when stratumd does. The ring is single-producer,
+single-consumer: the reader alone writes `head` (bytes ever put), the gap
+count and the ring's free bytes; the consumer alone writes `tail` (bytes ever
+printed) and reads only bytes below `head`. The consumer is the printer, or,
+when the printer did not spawn (`no_printer`, set on that failure, so a
+forgotten store leaves no second consumer), the settle on joey's main thread.
+Each publishes its index with a release store and loads the other's with
+acquire, so the reader overwrites no byte the consumer has not finished with. The printer sleeps on a torpor
+word the reader bumps after every put (and at EOF): it loads the word before
+it checks `head`, so a put between the check and the wait changes the word
+and the wait returns at once (I-9). The reader advances its two counts with
+release atomics, with a full fence between the woken count and its read;
+joey's exit path reads them, `head`, `tail` and the gap with acquire loads
+(`sd_drain_settle`), and only polls the pipe, never reads it; it writes `tail`
+only as the consumer, when there is no printer. A poll of the
+reader's that fails is only a wait cut short: it still reads, so the pipe is
+never left unread.
 
 ## Invariants enforced
 
@@ -389,8 +616,9 @@ surface is unswept).
 
 ## Error paths
 
-Every step returns 1 and fails the boot. The one deliberate non-fatality is
-the drainer spawn.
+Every step returns 1 and fails the boot, and every return first waits for
+the drainer to catch up (above). The deliberate non-fatalities are the
+drainer's two spawns.
 
 **The `/bin/system.key` metadata probe asserts each refusal's errno
 (2026-10-22, G12).** On the read-only boot FS it checks that SYS_WSTAT
@@ -437,9 +665,15 @@ event-driven; no timing constant appears in this path.
 - The loose-mode premise list is a claim about the whole system, not this
   file. A change that gives some other writer access to this pool revokes
   it here.
-- The readiness read must keep draining, and the drainer must keep owning
-  the pipe. A reader that stops reading wedges the FS.
-- `wait_pid` must not be reintroduced on the daemon path.
+- The readiness read must keep draining, and the reader must keep owning
+  the pipe. A reader that stops reading wedges the FS, and the reader must
+  never call anything that can park on the console: an IM-1 episode would
+  stop it for its whole length.
+- joey's own code ends joey only by returning from `joey_main`. A fault, a
+  kill, or a stack-canary failure (libt's `__stack_chk_fail` calls SYS_EXITS
+  directly) skips `main`'s wrapper, and stratumd's last words are lost then;
+  an exit added that skips it loses them again.
+- A blocking reap (`wait_pid_for`) must not be reintroduced on the daemon path.
 
 ## Seams
 
@@ -523,14 +757,15 @@ event-driven; no timing constant appears in this path.
   this dossier.
 
   The rest of the file is init's other jobs and nothing in the vault describes
-  any of them: the long-lived-daemon registry and the adopted-orphan reaper; the
+  any of them: the long-lived-daemon registry (the adopted-orphan reaper that
+  reads it is under Mechanism since 2026-10-28); the
   ~850-line identity-daemon bringup and its wire helpers; the boundary-line smoke
   suite; the exec, fork and foreign-shell gates; the login and recovery
   end-to-end runs; the **session getty loop, which is what init actually spends
   its life doing**; the language-toolchain and GL gates; and seven numbered
   regression probes. Searching the vault for the terms that name these — the
   foreign-shell gate, the identity-daemon bringup, the smoke suite, the
-  toolchain gate, the orphan reaper's own function — returns **zero notes each**.
+  toolchain gate — returns **zero notes each**.
   The 2026-09-04/05 churn enlarged exactly this region: the session getty loop
   gained the login-spawned per-user `halcyond --session` bootstrap (KT-1.5d-1a),
   and the smoke suite gained a kaua-term transport boot-prove and the VIVARIUM

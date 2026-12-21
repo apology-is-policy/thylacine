@@ -3,7 +3,7 @@ id: sub-kernel-territory
 type: sub
 title: "Territory — the per-Proc namespace (mount table, root, cwd)"
 parent: moc-kernel-namespace
-code: ["kernel/territory.c", "kernel/include/thylacine/territory.h", "kernel/test/test_territory_mount.c", "kernel/test/test_territory_chroot.c", "kernel/test/test_territory_pivot_root.c", "kernel/test/test_sys_mount.c", "usr/symlink-probe/src/main.rs"]
+code: ["kernel/territory.c", "kernel/include/thylacine/territory.h", "kernel/test/test_territory.c", "kernel/test/test_territory_mount.c", "kernel/test/test_territory_chroot.c", "kernel/test/test_territory_pivot_root.c", "kernel/test/test_sys_mount.c", "usr/symlink-probe/src/main.rs"]
 audit: hard
 guarded-by: [inv-i1, inv-i3, inv-i33]
 validated-by: [spec-territory, gate-smp]
@@ -69,7 +69,7 @@ gates (`EINVAL` for flags, `EBADF` for the source, `ENOTDIR` for Plan 9's
 `Emount`) before the table op. Only the NULL guards EL0 cannot reach stay
 a bare `-1` ([[sub-kernel-syscall-dispatch]]).
 
-- `bind` — `0` / `-1` cycle / `-2` duplicate / `-3` table full / `-4` self-bind.
+- `bind` (tests build only) — `0` / `-1` cycle / `-2` duplicate / `-3` table full / `-4` self-bind.
 - `mount` — `0` (added OR idempotent no-op) / `-1` bad arg / `-2` the
   table holds `PGRP_MOUNT_CAP` entries, or would pass it (a union's first
   mount adds two) / `-3` would create a mount cycle / `-4` the entries
@@ -114,7 +114,11 @@ section below.
 
 **Two cycle checks, one modeled.** `would_create_cycle` guards the bind
 graph (fixed-point reachability over `binds[]`) — it is what
-`specs/territory.tla::NoCycle` proves. `would_create_mount_cycle` guards
+`specs/territory.tla::NoCycle` proves. No production code binds: `bind`,
+`unbind` and this check are compiled only with the in-kernel tests (since
+2026-10-27), so the model covers the graph the production kernel does not
+have, and the check production runs is the unmodeled one
+([[seam-mount-graph-unmodeled]]). `would_create_mount_cycle` guards
 the MOUNT identity graph — the same reachability question over `(dc, devno,
 qid.path)` keys — rejecting a self-mount or a cross-tree oscillation with
 `-3`. It answers it with a pass over the points: from the source's key, each
@@ -257,6 +261,15 @@ boot's literal `/bin`, so `dot_path` stays clean.
 
 **`territory_format_ns`** renders `/proc/<pid>/ns` under `ns_lock`: one
 `mount <point> <source>` line per entry in table order, then `binds: N`.
+`ns_emit_path` writes space, tab, newline and backslash in either name as
+`\040 \011 \012 \134` (operator vote 97, 2026-11-13; Linux's mountinfo
+escapes): unescaped, a name's tail moved into the next field, and a name
+holding a newline and the text of a line forged a mount line of its own.
+`territory.render_escapes_names` mounts a point whose name holds all four and
+a whole mount line's text, under a source whose name holds a space, and
+requires exactly one mount line, escaped, then `binds: 0`; the 9P origin
+site is witnessed by `dev9p.origin_format_ns` ([[sub-kernel-ninep-dev9p]]).
+The contract in territory.h says the same.
 The listing is as long as the table, so the function copies a window of
 it — the bytes from the read's offset, at most the caller's room, ending at
 the last line end among them (#66b F2: no partial line where a whole one
@@ -338,7 +351,7 @@ with their asserts.
 
 `magic` sits at offset 0 deliberately — SLUB's freelist write on
 `kmem_cache_free` clobbers exactly that word, so a double-free is caught
-at the next `territory_ref`/`unref` rather than corrupting silently.
+at the next `territory_unref` or `territory_clone` rather than corrupting silently.
 `territory_clone` additionally range-checks `nbinds` against its
 compile-time cap before the bind copy, and `nmounts` / `npoints`
 (`nmounts <= PGRP_MOUNT_CAP`, `npoints <= nmounts`) before sizing its
@@ -564,8 +577,8 @@ parent and writes only the child. RFNAMEG (cross-Proc sharing) does not
 exist at v1.0, so a Territory has exactly one Proc except for the peer
 Threads that share it.
 
-[[inv-i3]] — the DAG. Enforced twice: `would_create_cycle` on binds,
-`would_create_mount_cycle` on the mount identity graph. A union at a point is
+[[inv-i3]] — the DAG. Enforced in production by `would_create_mount_cycle` on
+the mount identity graph; `would_create_cycle` guards binds in the tests build. A union at a point is
 a SET of members at one identity, not a cycle: the cycle check keys on the
 mount identity, so stacking members at the same point adds no edge.
 
@@ -640,7 +653,7 @@ The bind cycle check is fixed-point reachability: O(N²) worst case at
 N = 8 binds (~64 inner iterations). The mount cycle check visits each
 point reachable from the source's key once and looks up each of its
 members' source keys by hash, so it costs the reachable members, at most
-the table. Both run once per `bind`/`mount`, never on the resolution
+the table. Both run once per `mount` (and per the tests' `bind`), never on the resolution
 path.
 
 The shed finds a device instance's points by scanning every point (the
@@ -975,9 +988,8 @@ refused. The operator voted Plan 9's shape under a DoS cap (ARCH 9.1).
   `unmount`'s member and covered entry, the shed's dropped entries) is
   chained in removal order on a `struct mount_dead`, with any point it left
   empty, and `mount_dead_release` drops each entry's `mp_path`, clunks its
-  source and frees the nodes once the lock is dropped. The node caches are
-  created without `KMEM_CACHE_PANIC_ON_FAIL`: an allocation failure refuses
-  a mount or a spawn, never panics.
+  source and frees the nodes once the lock is dropped. An allocation failure
+  refuses a mount or a spawn, never panics.
 - **Passes, not arrays.** The cycle check and the shed walk the points as a
   graph. `mvisit_next` opens a pass by bumping `Territory.mvisit`; when it
   wraps it clears every point's mark first. A point reached is marked with
@@ -1061,3 +1073,11 @@ authority — [[inv-i43]]); this file owns both.
 absorbed from docs/reference/77: a persistent Proc that chroots pins its root
 Spoor (and the 9P session behind it) for life, since v1.0 has no unchroot -- the
 reason long-running init uses short-lived child probes, not its own chroot.
+
+## Raw Loom caller ownership (October 4)
+
+The symlink probe's Loom registration is explicitly unsafe with a serialized
+payload lifetime. mklink now terminates the probe on an unresolved syscall/wait
+failure instead of allowing an expected-error leg to reuse its buffer. Completed
+negative CQEs still exercise ordinary DAC error checks. No namespace ABI or
+Territory mechanism changed.

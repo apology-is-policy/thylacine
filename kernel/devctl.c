@@ -33,22 +33,27 @@
 #include <thylacine/addrspace.h>  // B-1a': the user pool figures (/ctl/memory)
 #include <thylacine/caps.h>
 #include <thylacine/cons.h>      // #95: cons_rx_drops + cons_tx_drops (/ctl/cons)
+#include <thylacine/memaccount.h>  // MM-1: the ledger lines of /ctl/memory
 #include <thylacine/dev.h>
 #include <thylacine/extinction.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
 #include <thylacine/smp.h>
 #include <thylacine/spoor.h>
-#include <thylacine/srvconn.h>   // #210: srvconn_ctl_iterate (/ctl/9p-sessions)
+#include <thylacine/srvconn.h>
+#include <thylacine/devsrv.h>   // #210: srvconn_ctl_iterate (/ctl/9p-sessions)
 #include <thylacine/syscall.h>   // V-4b-5: struct t_stat + T_S_IF* (devctl_stat_native)
 #include <thylacine/thread.h>   // ARCH 8.12: THREAD_KSTACK_* (/ctl/kstack)
-#include <thylacine/thread.h>
 #include <thylacine/types.h>
 
 #include "../arch/arm64/gic.h"      // V-4c-2b: gic_cpu_irq_count (/proc/stat intr)
 #include "../arch/arm64/hwfeat.h"   // V-4c-2b: hw_cpu_ident + linux_hwcap (/proc/cpuinfo)
 #include "../arch/arm64/kaslr.h"
 #include "../mm/phys.h"
+#include "../mm/slub.h"        // kmalloc: /ctl/procs's per-open snapshot
+#include <thylacine/devctl.h>
+#include <thylacine/devproc.h>
+#include <thylacine/visibility.h>
 
 // =============================================================================
 // Qid encoding.
@@ -138,13 +143,6 @@ static size_t fmt_gated_udec(char *buf, size_t cap, size_t off, bool shown, u64 
     return shown ? fmt_udec(buf, cap, off, (unsigned long)v) : fmt_str(buf, cap, off, "-");
 }
 
-// devproc.c: owner (same principal, never none) or CAP_HOSTOWNER; the caller
-// holds g_proc_table_lock, as format_procs_cb does.
-bool devproc_owner_or_hostowner(const struct Proc *caller, const struct Proc *target);
-// devproc.c: true when a reader running as none may not see target (Plan 9's
-// nonone; IDENTITY-DESIGN's reserved ids).
-bool devproc_none_walled(const struct Proc *caller, const struct Proc *target);
-
 // IMPERIUM-DESIGN 11.3 item 10: a counter that moves whenever any Proc runs --
 // per-CPU idle time, context switches and interrupts, the runnable count, the
 // park counts -- changes once per key the trusted episode's authority handles on
@@ -152,8 +150,8 @@ bool devproc_none_walled(const struct Proc *caller, const struct Proc *target);
 // counters are the system principal's: shown exactly to PRINCIPAL_SYSTEM (the
 // TCB, and the boot benchmarks) and to a CAP_HOSTOWNER holder. Both fields are
 // cross-thread writable (proc_apply_identity, proc_become_legate), hence the
-// atomic loads. Non-static: test-driven.
-bool devctl_system_counters_readable(const struct Proc *reader);
+// atomic loads.
+VISIBLE_IF_KERNEL_TESTS
 bool devctl_system_counters_readable(const struct Proc *reader) {
     if (!reader) return false;
     if (__atomic_load_n(&reader->principal_id, __ATOMIC_ACQUIRE) == PRINCIPAL_SYSTEM)
@@ -161,48 +159,28 @@ bool devctl_system_counters_readable(const struct Proc *reader) {
     return (__atomic_load_n(&reader->caps, __ATOMIC_ACQUIRE) & CAP_HOSTOWNER) != 0;
 }
 
-static const char *state_name(enum proc_state s) {
-    switch (s) {
-    case PROC_STATE_INVALID: return "INVALID";
-    case PROC_STATE_ALIVE:   return "ALIVE";
-    case PROC_STATE_ZOMBIE:  return "ZOMBIE";
-    default:                 return "?";
-    }
-}
-
-// prowl-4: the /ctl/procs STATE column shows the effective run-state -- an ALIVE
-// Proc with job_stop_req set (a monitor `suspend`, or a Ctrl-Z via the pts path)
-// reads STOPPED (the Unix `ps` T state), so a suspend is VISIBLE in the list.
-// The DEBUG stop (debug_stop_req, the attach-gated debugger stop) is deliberately
-// NOT surfaced here -- it is the debugger's private I-39 view, not a job-control
-// state a monitor should expose. job_stop_req is read atomically (a cross-Proc
-// reader holds g_proc_table_lock via proc_for_each but no per-Proc lock). A
-// dying Proc is not stopped (DEBUG-FS-DESIGN 5g): its last thread runs its exit
-// close whatever stop it had, so it shows its own state.
-static const char *procs_state_name(const struct Proc *p) {
-    if (p->state == PROC_STATE_ALIVE &&
-        __atomic_load_n(&p->job_stop_req, __ATOMIC_ACQUIRE) != 0 &&
-        __atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE) == NULL)
-        return "STOPPED";
-    return state_name(p->state);
-}
-
-// Test hook (the *_for_test convention: absent from the header, extern-declared
-// by the harness, no production caller): the STATE column's word for `p`.
-const char *devctl_procs_state_name_for_test(const struct Proc *p);
-const char *devctl_procs_state_name_for_test(const struct Proc *p) {
-    return procs_state_name(p);
-}
-
 // =============================================================================
 // Per-leaf content generators.
 // =============================================================================
 
 // procs: column-aligned PID/state/threads listing.
+//
+// The table holds the rows that fit one snapshot (PROCS_SNAP_CAP, 4092 bytes),
+// not every Proc: the walk stops at the first row that does not fit
+// (format_procs), and the table then ends with PROCS_CUT_LINE, whose room is
+// kept free for it. It is rendered once per open file (procs_snap). A reader that
+// needs every Proc lists /proc -- a directory, with no such bound -- and reads
+// each status.
+#define PROCS_HEADER   "PID    PPID    NAME    STATE    THREADS    PAGES    TABLES    CHILDREN    CPU_NS\n"
+#define PROCS_CUT_LINE "(cut: more processes than the table holds; /proc lists them all)\n"
+#define PROCS_CUT_LEN  (sizeof(PROCS_CUT_LINE) - 1u)
+
 struct procs_fmt_state {
     char              *buf;
     size_t             cap;
     size_t             off;
+    size_t             last;        // where the newest row starts
+    bool               in_reserve;  // that row ends inside the cut line's room
     bool               overflow;
     const struct Proc *reader;
 };
@@ -210,6 +188,13 @@ struct procs_fmt_state {
 static int format_procs_cb(struct Proc *p, void *arg) {
     struct procs_fmt_state *s = (struct procs_fmt_state *)arg;
     if (devproc_none_walled(s->reader, p)) return 0;   // a none reader: its own row only
+    // Only the table's LAST row may take the cut line's room. Another row
+    // follows the one that did, so that one goes and the table is cut there.
+    if (s->in_reserve) {
+        s->off = s->last;
+        s->overflow = true;
+        return 1;
+    }
     size_t row = s->off;   // a row is committed whole or not at all
     size_t n;
 
@@ -243,7 +228,7 @@ static int format_procs_cb(struct Proc *p, void *arg) {
     if (!n) goto full;
     s->off += n;
 
-    n = fmt_str(s->buf, s->cap, s->off, procs_state_name(p));   // prowl-4: STOPPED if job-stopped
+    n = fmt_str(s->buf, s->cap, s->off, proc_state_word(p));
     if (!n) goto full;
     s->off += n;
 
@@ -291,8 +276,8 @@ static int format_procs_cb(struct Proc *p, void *arg) {
     }
 
     // prowl-1: cumulative on-CPU time (ns) as the trailing column -- the reader
-    // diffs it across polls for %CPU. proc_cpu_ns walks p->threads; safe here
-    // because format_procs runs under g_proc_table_lock (proc_for_each). Shown
+    // diffs it across polls for %CPU. proc_cpu_ns walks p->threads under
+    // p->threads_lock; format_procs pins p (proc_for_each). Shown
     // only to the row's owner or a hostowner (IMPERIUM-DESIGN 11.3 item 10): the
     // trusted episode's authority accrues it per key.
     n = fmt_str(s->buf, s->cap, s->off, "    ");
@@ -309,6 +294,8 @@ static int format_procs_cb(struct Proc *p, void *arg) {
     if (!n) goto full;
     s->off += n;
 
+    s->last = row;
+    s->in_reserve = s->off > s->cap - PROCS_CUT_LEN;
     return 0;        // continue iteration
 
 full:
@@ -320,31 +307,37 @@ full:
 }
 
 static size_t format_procs(const struct Proc *reader, char *buf, size_t cap) {
-    size_t off = 0;
-    size_t n;
-    n = fmt_str(buf, cap, off, "PID    PPID    NAME    STATE    THREADS    PAGES    TABLES    CHILDREN    CPU_NS\n");
-    if (!n) return 0;
-    off += n;
+    size_t off = fmt_str(buf, cap, 0, PROCS_HEADER);
+    // A buffer without room for the header and the cut line renders nothing:
+    // a table is never short without saying so.
+    if (!off || cap - off < PROCS_CUT_LEN) return 0;
 
-    // #57a F3: format_procs_cb now early-returns (non-zero = STOP) on the first
-    // overflow, so proc_for_each stops walking once the DEVCTL_READ_BUF fills
-    // instead of visiting every Proc under g_proc_table_lock with IRQs off.
-    // Now that /ctl/procs is EL0-reachable (the mount), this bounds an
-    // unprivileged tight-loop read's lock-hold to O(buffer) rather than
-    // O(total-procs). The remaining O(N)-worst-case proc-table walk under the
-    // global IRQ-off lock (find/kill) is the pre-existing scalability pattern
-    // tracked to the #62 perf backlog (per-Proc locks / RCU).
-    struct procs_fmt_state s = { buf, cap, off, false, reader };
+    // The callback stops the walk at the first row that does not fit, so a
+    // reader that is shown every row holds g_proc_table_lock, IRQs off, for
+    // the rows that fit rather than for every Proc; a row whose CPU_NS the
+    // reader may see also walks that Proc's threads (proc_cpu_ns). A reader
+    // behind the none wall is shown one row and never fills the buffer: its
+    // walk visits every Proc, which is the cost of any /proc/<pid>/status
+    // read. Each of these walks under this lock belongs to the #62 backlog
+    // (per-Proc locks / RCU).
+    struct procs_fmt_state s = {
+        .buf = buf, .cap = cap, .off = off, .last = off,
+        .in_reserve = false, .overflow = false, .reader = reader,
+    };
     proc_for_each(format_procs_cb, &s);
+    // Every row began at or below cap - PROCS_CUT_LEN (the header's check, then
+    // in_reserve), and s.off is where one began: the line fits.
+    if (s.overflow) s.off += fmt_str(buf, cap, s.off, PROCS_CUT_LINE);
     return s.off;
 }
 
-// Test hook (the *_for_test convention): /ctl/procs formatted into a buffer of
-// the caller's size, so a test can make any row the one that overflows.
-size_t devctl_format_procs_for_test(const struct Proc *reader, char *buf, size_t cap);
+#ifdef KERNEL_TESTS
+// Test hook: /ctl/procs formatted into a buffer of the caller's size, so a
+// test can make any row the one that does not fit.
 size_t devctl_format_procs_for_test(const struct Proc *reader, char *buf, size_t cap) {
     return format_procs(reader, buf, cap);
 }
+#endif
 
 // ARCH 8.12's kernel-stack watermark, per Proc and as a whole-system peak.
 //
@@ -359,13 +352,35 @@ size_t devctl_format_procs_for_test(const struct Proc *reader, char *buf, size_t
 // push its own frontier lower while we look.
 // ARCH 8.12 audit F2: the whole walk runs under g_proc_table_lock WITH IRQS
 // MASKED, and each thread's scan costs MORE the SHALLOWER the thread is (it
-// stops at the first touched word). PROC_THREAD_MAX is 256, so an unbounded
-// walk lets any Proc -- it needs no privilege to spawn threads, only the
-// READER is gated -- inflate that masked window without limit. Bound the total
-// at 1 MiB of loads: a normal system (tens of threads, ~1750 words each) never
-// reaches it, and a hostile one truncates VISIBLY rather than silently
-// reporting a shallower peak than the truth.
+// stops at the first touched word). A Proc's thread budget is 4096 by default
+// (ARCH 7.3.5), so an unbounded walk lets any Proc -- it needs no privilege to
+// spawn threads, only the READER is gated -- inflate that masked window without
+// limit. Bound the total at 1 MiB of loads: a normal system (tens of threads,
+// ~1750 words each) never reaches it, and a hostile one truncates VISIBLY
+// rather than silently reporting a shallower peak than the truth.
 enum { KSTACK_SCAN_BUDGET_WORDS = 131072u };
+
+// What one Proc's visit costs that budget, in words: its threads lock taken
+// and dropped and its reaped peak read, priced at about the scan of 1 KiB of
+// stack. A Proc that has reaped every thread costs no scan, so without a
+// price on the visit a farm of zombies -- which any program may leave behind
+// -- rides the walk for free, and the walk is as long as the farm.
+enum { KSTACK_VISIT_WORDS = 128u };
+
+// The table's end, whose room no row may take: the cut line when a row did not
+// fit, the budget line when the scan ran out, then the whole-system peak with
+// each of its numbers at its widest. A table short of a row with no sign
+// reads as "no other thread", and one without its peak has lost the figure
+// the file is for.
+#define KSTACK_HEAD_MAX    (sizeof("usable:    4294967295\nguard:     4294967295\n\n" \
+                                   "PID    NAME    PEAK    TID\n") - 1u)
+#define KSTACK_CUT_LINE    "(cut: more processes than the table holds)\n"
+#define KSTACK_BUDGET_LINE "\n(scan budget exhausted -- rows above are partial and " \
+                           "peak is a LOWER BOUND)\n"
+#define KSTACK_PEAK_MAX    (sizeof("\npeak:      4294967295    pid -2147483648" \
+                                   "    tid -2147483648\n") - 1u)
+#define KSTACK_TAIL_MAX    (sizeof(KSTACK_CUT_LINE) - 1u + \
+                            sizeof(KSTACK_BUDGET_LINE) - 1u + KSTACK_PEAK_MAX)
 
 struct kstack_fmt_state {
     char  *buf;
@@ -383,12 +398,23 @@ static int format_kstack_cb(struct Proc *p, void *arg) {
     struct kstack_fmt_state *s = (struct kstack_fmt_state *)arg;
     size_t n;
     int    tid  = 0;
-    u32    used = proc_kstack_peak(p, &tid, &s->budget);
+
+    // Every Proc pays for its visit before it is looked at, so the budget
+    // bounds the walk's length as well as its scans.
+    if (s->budget <= KSTACK_VISIT_WORDS) {
+        s->budget = 0u;
+        s->truncated = true;
+        return 1;
+    }
+    s->budget -= KSTACK_VISIT_WORDS;
+    u32 used = proc_kstack_peak(p, &tid, &s->budget);
 
     if (s->budget == 0u) {
-        // The scan ran out mid-walk. Every number from here on would be a
-        // floor, so stop and let the caller SAY the peak is a lower bound --
-        // a silently-truncated watermark is worse than no watermark.
+        // The scan ran out inside this Proc. A scan cut short stopped below
+        // the true frontier, so its number reads DEEPER than the truth: drop
+        // it, stop, and let the caller SAY the peak is a lower bound over the
+        // Procs scanned whole -- a silently-truncated watermark is worse than
+        // no watermark.
         s->truncated = true;
         return 1;
     }
@@ -400,6 +426,11 @@ static int format_kstack_cb(struct Proc *p, void *arg) {
     }
     if (used == 0)
         return 0;                       // no kstack of its own; nothing to say
+    // Past the first row that did not fit the walk goes on for the peak alone,
+    // so the peak covers every Proc and the rows shown stay the walk's first.
+    // The budget bounds that walk: every Proc pays for its visit.
+    if (s->overflow)
+        return 0;
 
     size_t row = s->off;
     n = fmt_sdec(s->buf, s->cap, s->off, p->pid);
@@ -438,11 +469,10 @@ static int format_kstack_cb(struct Proc *p, void *arg) {
 full:
     s->off = row;   // the rows that fit, each one whole
     s->overflow = true;
-    return 1;
+    return 0;
 }
 
-static size_t format_kstack(const struct Proc *reader, char *buf, size_t cap) {
-    (void)reader;
+static size_t format_kstack_budget(char *buf, size_t cap, u32 budget_words) {
     size_t off = 0, n;
 
     n = fmt_str(buf, cap, off, "usable:    ");   if (!n) return 0; off += n;
@@ -453,21 +483,18 @@ static size_t format_kstack(const struct Proc *reader, char *buf, size_t cap) {
     if (!n) return 0; off += n;
     n = fmt_str(buf, cap, off, "\n\nPID    NAME    PEAK    TID\n");
     if (!n) return 0; off += n;
+    if (cap - off < KSTACK_TAIL_MAX) return 0;
 
-    struct kstack_fmt_state s = { buf, cap, off, false, 0, 0, 0,
-                                  KSTACK_SCAN_BUDGET_WORDS, false };
+    // Rows end where the table's end begins, so the end always fits.
+    struct kstack_fmt_state s = { buf, cap - KSTACK_TAIL_MAX, off, false, 0, 0, 0,
+                                  budget_words, false };
     proc_for_each(format_kstack_cb, &s);
     off = s.off;
-    if (s.overflow) return off;
 
-    // The whole-system peak LAST, so a truncated read still loses the
-    // per-Proc rows before it loses the number a gate actually asserts on.
-    if (s.truncated) {
-        n = fmt_str(buf, cap, off,
-                    "\n(scan budget exhausted -- rows above are partial and "
-                    "peak is a LOWER BOUND)\n");
-        if (!n) return off; off += n;
-    }
+    // What is missing, then the whole-system peak: over every Proc the walk
+    // reached, its row shown or not.
+    if (s.overflow)  off += fmt_str(buf, cap, off, KSTACK_CUT_LINE);
+    if (s.truncated) off += fmt_str(buf, cap, off, KSTACK_BUDGET_LINE);
     n = fmt_str(buf, cap, off, "\npeak:      "); if (!n) return off; off += n;
     n = fmt_udec(buf, cap, off, (unsigned long)s.peak);
     if (!n) return off; off += n;
@@ -480,6 +507,25 @@ static size_t format_kstack(const struct Proc *reader, char *buf, size_t cap) {
     n = fmt_str(buf, cap, off, "\n");            if (!n) return off; off += n;
     return off;
 }
+
+static size_t format_kstack(const struct Proc *reader, char *buf, size_t cap) {
+    (void)reader;
+    return format_kstack_budget(buf, cap, KSTACK_SCAN_BUDGET_WORDS);
+}
+
+#ifdef KERNEL_TESTS
+// Test hooks: /ctl/kstack formatted into a buffer of the caller's size, so a
+// test can make any row the one that does not fit, and with a scan budget of
+// the caller's, so it can make any Proc the one the budget ends at.
+size_t devctl_format_kstack_for_test(const struct Proc *reader, char *buf, size_t cap) {
+    return format_kstack(reader, buf, cap);
+}
+size_t devctl_format_kstack_budget_for_test(char *buf, size_t cap, u32 budget_words) {
+    return format_kstack_budget(buf, cap, budget_words);
+}
+u32 devctl_kstack_budget_words_for_test(void) { return KSTACK_SCAN_BUDGET_WORDS; }
+u32 devctl_kstack_visit_words_for_test(void)  { return KSTACK_VISIT_WORDS; }
+#endif
 
 static size_t format_memory(const struct Proc *reader, char *buf, size_t cap) {
     (void)reader;
@@ -512,6 +558,19 @@ static size_t format_memory(const struct Proc *reader, char *buf, size_t cap) {
     n = fmt_str(buf, cap, off, "charged:  "); if (!n) return 0; off += n;
     n = fmt_udec(buf, cap, off, capacity_pool_charged()); off += n;
     n = fmt_str(buf, cap, off, " pages\n"); if (!n) return 0; off += n;
+
+    // MM-1: the accounts' count of the same pages, and the pairings they caught broken.
+    n = fmt_str(buf, cap, off, "ledger:   "); if (!n) return 0; off += n;
+    n = fmt_udec(buf, cap, off, account_pool_share()); off += n;
+    n = fmt_str(buf, cap, off, " pages\n"); if (!n) return 0; off += n;
+
+    n = fmt_str(buf, cap, off, "unpaired: "); if (!n) return 0; off += n;
+    n = fmt_udec(buf, cap, off, account_unpaired()); off += n;
+    n = fmt_str(buf, cap, off, "\n"); if (!n) return 0; off += n;
+
+    n = fmt_str(buf, cap, off, "overrefund: "); if (!n) return 0; off += n;
+    n = fmt_udec(buf, cap, off, addrspace_overrefunds()); off += n;
+    n = fmt_str(buf, cap, off, "\n"); if (!n) return 0; off += n;
 
     return off;
 }
@@ -706,7 +765,7 @@ static size_t format_cpu(const struct Proc *reader, char *buf, size_t cap) {
 // Do not read these as five of a kind -- #129 split them into two classes:
 //
 //   rx_bp_raw     -- ring full in raw/cbreak mode: the byte was REFUSED, and the
-//   rx_bp_flush      producer (PL011 FIFO / holdback, or cons_feed_write's short
+//   rx_bp_flush      producer (the serial side queue, or cons_feed_write's short
 //                    count) still holds it. NOT loss. Non-zero means the console
 //                    was pushed harder than the reader drained -- a load signal,
 //                    normal on a busy or briefly-stalled console.
@@ -724,6 +783,10 @@ static size_t format_cpu(const struct Proc *reader, char *buf, size_t cap) {
 //                    PROMPT_MODE before it drains, so a ring's worth of pasted
 //                    complete lines into a non-reading job plus a trailing
 //                    partial line meets a full ring at the re-arm.
+//   rx_drop_side  -- a real drop: a serial byte that met a FULL side queue
+//                    (vote 73). The serial drain reads every byte so a BREAK
+//                    or a Ctrl-C is never stuck behind it; past the queue's
+//                    4096 entries, the newest is dropped.
 //   tx_*          -- the output side (#75/#126), unchanged.
 static size_t format_cons(const struct Proc *reader, char *buf, size_t cap) {
     (void)reader;
@@ -731,19 +794,20 @@ static size_t format_cons(const struct Proc *reader, char *buf, size_t cap) {
     u32 tx_dropped = 0, tx_room_waits = 0;
     cons_rx_counters(&rx_bp_raw, &rx_bp_flush, &rx_drop_line, &rx_drop_ring);
     u32 rx_drop_modeflush = cons_rx_drop_modeflush();
+    u32 rx_drop_side = cons_rx_drop_side();
     cons_tx_drops(&tx_dropped, &tx_room_waits);
 
-    static const char *const labels[7] = {
+    static const char *const labels[8] = {
         "rx_bp_raw:     ", "rx_bp_flush:   ",
         "rx_drop_line:  ", "rx_drop_ring:  ",
-        "rx_drop_modeflush: ",
+        "rx_drop_modeflush: ", "rx_drop_side:  ",
         "tx_dropped:    ", "tx_room_waits: ",
     };
-    u32 vals[7] = { rx_bp_raw, rx_bp_flush, rx_drop_line, rx_drop_ring,
-                    rx_drop_modeflush, tx_dropped, tx_room_waits };
+    u32 vals[8] = { rx_bp_raw, rx_bp_flush, rx_drop_line, rx_drop_ring,
+                    rx_drop_modeflush, rx_drop_side, tx_dropped, tx_room_waits };
 
     size_t off = 0, n;
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         n = fmt_str(buf, cap, off, labels[i]);              if (!n) return off; off += n;
         n = fmt_udec(buf, cap, off, (unsigned long)vals[i]); if (!n) return off; off += n;
         n = fmt_str(buf, cap, off, "\n");                   if (!n) return off; off += n;
@@ -784,10 +848,11 @@ static bool ctl_9p_shown(const struct ctl_9p_fmt *f, u32 end_a, u32 end_b) {
     return f->who == end_a || f->who == end_b;
 }
 
-// A reader running as none is no end, so it has no row of its own, and the rows
-// name other Procs' connections (peer pid, label, mode, liveness): Plan 9's
-// nonone() keeps them from none (IDENTITY-DESIGN's reserved ids). A hostowner
-// reader is `sys`, as the wall exempts it.
+// A reader running as none is no end, so it has no row of its own, and every
+// line names or counts other Procs' connections (peer pid, label, mode,
+// liveness): Plan 9's nonone() keeps them from none (IDENTITY-DESIGN's reserved
+// ids). A hostowner reader is `sys`, as the wall exempts it. Asked once, by
+// format_9p_sessions, so no emitter can stand outside it.
 static bool ctl_9p_row_hidden(const struct ctl_9p_fmt *f) {
     return !f->sys && f->who == PRINCIPAL_NONE;
 }
@@ -796,7 +861,6 @@ static bool ctl_9p_row_hidden(const struct ctl_9p_fmt *f) {
 // are: the reader gets the rows that fit, each one whole.
 static bool format_9p_conn_cb(const struct srvconn_ctl_row *row, void *arg) {
     struct ctl_9p_fmt *f = (struct ctl_9p_fmt *)arg;
-    if (ctl_9p_row_hidden(f)) return true;
     bool shown = ctl_9p_shown(f, row->peer_principal, row->server_principal);
     size_t line = f->off;
     size_t n;
@@ -807,6 +871,11 @@ static bool format_9p_conn_cb(const struct srvconn_ctl_row *row, void *arg) {
 #define EMIT_GDEC(v) do { if (shown) EMIT_DEC(v); else EMIT_STR("-"); } while (0)
     EMIT_STR("conn peer=");   EMIT_DEC(row->peer_pid);
     EMIT_STR(" msize=");      EMIT_DEC(row->msize);
+    // Its own domain's figures only: the summary line carries the global ones
+    // once, and a row that repeated them crowded the session rows out of the read.
+    EMIT_STR(row->session_domain ? " session=" : " boot="); EMIT_DEC(row->domain_used);
+    EMIT_STR(" credits="); EMIT_DEC(row->domain_credits);
+    EMIT_STR("/"); EMIT_DEC(row->session_domain ? SRV_CREDITS_DOMAIN : SRV_CREDITS_GLOBAL);
     EMIT_STR(row->byte_mode ? " byte" : " 9p");
     EMIT_STR(row->kernel_attached ? " ka" : " -");
     EMIT_STR(row->state == 1 ? " live" : " torn");
@@ -841,7 +910,6 @@ static bool format_9p_sess_cb(const char *label, int id, u32 msize,
                               u32 owner, u32 server,
                               const struct p9_client_ctl *snap, void *arg) {
     struct ctl_9p_fmt *f = (struct ctl_9p_fmt *)arg;
-    if (ctl_9p_row_hidden(f)) return true;
     bool shown = ctl_9p_shown(f, owner, server);
     size_t line = f->off;
     size_t n;
@@ -874,24 +942,57 @@ static bool format_9p_sess_cb(const char *label, int id, u32 msize,
     }
     EMIT_STR("\n");
     return true;
+}
+
+// Emit the bounded global summary first; detail may fill the 4 KiB read buffer.
+// Snapshot takes only admission lock, before the diagnostic-list walk begins.
+static bool format_9p_admission(struct ctl_9p_fmt *f) {
+    struct srv_admission_snapshot s;
+    srv_domain_snapshot(NULL, &s);
+    size_t line = f->off;
+    size_t n;
+    EMIT_STR("admission count="); EMIT_DEC(s.global_count);
+    EMIT_STR(" guests="); EMIT_DEC(s.session_count);
+    EMIT_STR(" boot="); EMIT_DEC(s.local_count);
+    EMIT_STR(" credits="); EMIT_DEC(s.global_credits);
+    EMIT_STR("/"); EMIT_DEC(SRV_CREDITS_GLOBAL);
+    EMIT_STR(" guestcredits="); EMIT_DEC(s.session_credits);
+    EMIT_STR("/"); EMIT_DEC(SRV_CREDITS_SESSIONS);
+    EMIT_STR(" bootcredits="); EMIT_DEC(s.local_credits);
+    EMIT_STR(" domainlimit="); EMIT_DEC(SRV_CREDITS_DOMAIN);
+    EMIT_STR(" domains="); EMIT_DEC(s.domains);
+    EMIT_STR("/"); EMIT_DEC(SRV_MAX_DOMAINS);
+    EMIT_STR(" creditbytes="); EMIT_DEC(SRV_CREDIT_BYTES);
+    EMIT_STR("\n");
+    return true;
 #undef EMIT_STR
 #undef EMIT_DEC
 #undef EMIT_GDEC
 }
 
+// One read is all of this file a reader gets, and the session rows come last.
+// A render that left a row out says so on its last line, whose room no row may
+// take: rows that are missing are then never mistaken for rows that do not exist.
+#define P9S_CUT_LINE "(cut: more rows than the table holds)\n"
+#define P9S_CUT_LEN  (sizeof(P9S_CUT_LINE) - 1u)
+
 static size_t format_9p_sessions(const struct Proc *reader, char *buf, size_t cap) {
     struct ctl_9p_fmt f = { buf, cap, 0, false, devctl_system_counters_readable(reader),
         reader ? __atomic_load_n(&reader->principal_id, __ATOMIC_ACQUIRE) : PRINCIPAL_INVALID };
-    srvconn_ctl_iterate(format_9p_conn_cb, &f);
+    if (ctl_9p_row_hidden(&f) || cap < P9S_CUT_LEN) return 0;
+    f.cap = cap - P9S_CUT_LEN;
+    if (format_9p_admission(&f)) srvconn_ctl_iterate(format_9p_conn_cb, &f);
     if (!f.full) p9_attached_ctl_iterate(format_9p_sess_cb, &f);
+    if (f.full) f.off += fmt_str(buf, cap, f.off, P9S_CUT_LINE);
     return f.off;
 }
 
-// Test hook (the *_for_test convention): /ctl/9p-sessions as `reader` sees it.
-size_t devctl_format_9p_sessions_for_test(const struct Proc *reader, char *buf, size_t cap);
+#ifdef KERNEL_TESTS
+// Test hook: /ctl/9p-sessions as `reader` sees it.
 size_t devctl_format_9p_sessions_for_test(const struct Proc *reader, char *buf, size_t cap) {
     return format_9p_sessions(reader, buf, cap);
 }
+#endif
 
 // =============================================================================
 // Per-leaf table.
@@ -933,9 +1034,10 @@ static const struct ctl_leaf *leaf_for_kind(u32 kind) {
 // KASLR). The other leaves stay world-readable (Plan 9 introspection); procs,
 // cpu, sched and 9p-sessions render the fields IMPERIUM-DESIGN 11.3 item 10
 // withholds as "-" per reader.
-// Non-static so the deny/allow regression test can drive it with synthetic
+// Visible to the tests so the deny/allow regression can drive it with synthetic
 // callers (devctl.perm_enforced is false -- the gate is at the read site, the
 // devproc kill-gate idiom). `caller` is the reading Proc; NULL -> deny.
+VISIBLE_IF_KERNEL_TESTS
 bool devctl_kernel_base_readable(const struct Proc *caller) {
     if (!caller) return false;
     return (__atomic_load_n(&caller->caps, __ATOMIC_ACQUIRE) & CAP_HOSTOWNER) != 0;
@@ -1021,6 +1123,9 @@ static struct Walkqid *devctl_walk(struct Spoor *c, struct Spoor *nc,
             return NULL;
         }
     }
+    // spoor_clone copied c's aux: a /ctl/procs snapshot belongs to the open file
+    // that read it, and two closes must never free one.
+    cur->aux = NULL;
 
     int n = 0;
     for (int i = 0; i < nname; i++) {
@@ -1100,26 +1205,126 @@ static struct Spoor *devctl_create(struct Spoor *c, const char *name, int omode,
     return NULL;
 }
 
-static int devctl_close(struct Spoor *c) {
-    dev_simple_close(c);
-    return 0;
-}
-
-// prowl-1 bumped 512 -> 2048: /ctl/procs formats the WHOLE listing into this
-// stack buffer (paginated by `off`), and the NAME + CPU_NS columns widen each
+// prowl-1 bumped 512 -> 2048: /ctl/procs rendered into this stack buffer (it
+// now renders into its snapshot page, PROCS_SNAP_CAP below), and
+// the NAME + CPU_NS columns widen each
 // proc line ~2x, so 512 would truncate (via the format_procs_cb overflow
 // early-return) at ~9 procs -- fewer than a booted system runs. 2048 fits ~30
 // proc lines; a 2 KiB frame on the 16 KiB kstack is safe on the shallow Dev-read
 // path. Every /ctl leaf shares this cap (all fit comfortably).
 //
-// #210 bumped 2048 -> 4096: /ctl/9p-sessions emits ~120 bytes per live
-// conn + per session; a busy boot (fs + stratumd + corvus + ptyfs + warp
-// x2 + login sessions) runs ~15 rows ≈ 1.8 KiB and 2048 would truncate
-// under exactly the multi-session load the file exists to diagnose. The
-// caveat stands: the fmt re-runs per read() at each offset, so counters
-// may advance between pages — read the whole file in one call (any read
-// with n >= the content size) for a consistent snapshot.
+// #210 bumped 2048 -> 4096: /ctl/9p-sessions emits a 133-byte summary, 80 to
+// 110 bytes per live conn and 105 to 115 per session; the gate image's boot
+// (15 conns, 10 sessions) is about 2.5 KiB and 2048 would cut it under exactly
+// the multi-session load the file exists to diagnose. Past 4096 the render
+// ends with its cut line (P9S_CUT_LINE). The
+// caveat stands for every leaf but /ctl/procs: the fmt re-runs per read() at
+// each offset, so counters may advance between pages — read the whole file in
+// one call (any read with n >= the content size) for a consistent snapshot.
 #define DEVCTL_READ_BUF 4096
+_Static_assert(DEVCTL_READ_BUF >= sizeof(PROCS_HEADER) - 1u + PROCS_CUT_LEN,
+               "/ctl/procs: the read buffer holds the header and the cut line");
+_Static_assert(DEVCTL_READ_BUF >= KSTACK_HEAD_MAX + KSTACK_TAIL_MAX,
+               "/ctl/kstack: the read buffer holds the header and the table's end");
+
+// /ctl/procs is rendered once per open file, into a procs_snap: the first read
+// at offset 0 renders it and publishes it in Spoor.aux by compare-and-swap, and
+// every read of that open file, at any offset, is served from it (vote 108, the
+// shape of Linux's seq_file single_open). Immutable once published; freed by
+// devctl_close at the last reference; a walk clone never inherits it
+// (devctl_walk). Exactly one page: kmalloc serves a request past
+// SLUB_MAX_OBJECT_SIZE from alloc_pages, and a page is the most it costs.
+#define PROCS_SNAP_CAP (DEVCTL_READ_BUF - sizeof(u32))
+struct procs_snap {
+    u32  len;
+    char text[PROCS_SNAP_CAP];
+};
+_Static_assert(sizeof(struct procs_snap) == DEVCTL_READ_BUF,
+               "/ctl/procs: a snapshot is exactly one page");
+_Static_assert(PROCS_SNAP_CAP >= sizeof(PROCS_HEADER) - 1u + PROCS_CUT_LEN,
+               "/ctl/procs: a snapshot holds the header and the cut line");
+
+#ifdef KERNEL_TESTS
+static u64 g_procs_snaps_held;                    // allocated, not yet freed
+static void (*g_procs_snap_race)(void *);
+static void *g_procs_snap_race_arg;
+u64 devctl_procs_snaps_held_for_test(void) {
+    return __atomic_load_n(&g_procs_snaps_held, __ATOMIC_ACQUIRE);
+}
+// Runs once, inside the next /ctl/procs render, after it rendered and before
+// it publishes: a read there plays a second thread arriving at offset 0.
+void devctl_procs_snap_race_for_test(void (*fn)(void *), void *arg) {
+    g_procs_snap_race_arg = arg;
+    g_procs_snap_race = fn;
+}
+#endif
+
+static void procs_snap_free(struct procs_snap *s) {
+    kfree(s);
+#ifdef KERNEL_TESTS
+    __atomic_sub_fetch(&g_procs_snaps_held, 1, __ATOMIC_ACQ_REL);
+#endif
+}
+
+// The open file's snapshot: rendered and published now, or, when another read
+// of the same open file published first, that one. NULL when no page is free.
+static const struct procs_snap *procs_snap_take(struct Spoor *c, const struct ctl_leaf *leaf,
+                                                const struct Proc *reader) {
+    struct procs_snap *s = kmalloc(sizeof(*s), 0);
+    if (!s) return NULL;
+#ifdef KERNEL_TESTS
+    __atomic_add_fetch(&g_procs_snaps_held, 1, __ATOMIC_ACQ_REL);
+#endif
+    s->len = (u32)leaf->fmt(reader, s->text, PROCS_SNAP_CAP);
+#ifdef KERNEL_TESTS
+    void (*race)(void *) = g_procs_snap_race;
+    if (race) {
+        g_procs_snap_race = NULL;
+        race(g_procs_snap_race_arg);
+    }
+#endif
+    void *first = NULL;
+    if (__atomic_compare_exchange_n(&c->aux, &first, s, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return s;
+    procs_snap_free(s);
+    return first;
+}
+
+static long procs_snap_serve(const struct procs_snap *s, u8 *out, long n, s64 off) {
+    if ((u64)off >= s->len) return 0;
+    size_t copy = s->len - (size_t)off;
+    if (copy > (size_t)n) copy = (size_t)n;
+    for (size_t i = 0; i < copy; i++) out[i] = (u8)s->text[(size_t)off + i];
+    return (long)copy;
+}
+
+static int devctl_close(struct Spoor *c) {
+    if (c->aux) {   // a /ctl/procs snapshot; the last reference is ours
+        procs_snap_free(c->aux);
+        c->aux = NULL;
+    }
+    dev_simple_close(c);
+    return 0;
+}
+
+// Every leaf but /ctl/procs renders afresh into a stack buffer. noinline is
+// load-bearing: inlined, content[] would sit in devctl_read's frame on the
+// /ctl/procs path too, which renders into its snapshot page instead.
+__attribute__((noinline))
+static long devctl_read_rendered(const struct ctl_leaf *leaf, const struct Proc *reader,
+                                 void *buf, long n, s64 off) {
+    char content[DEVCTL_READ_BUF];
+    size_t total = leaf->fmt(reader, content, DEVCTL_READ_BUF);
+
+    if ((size_t)off >= total) return 0;
+    size_t avail = total - (size_t)off;
+    size_t copy = avail > (size_t)n ? (size_t)n : avail;
+
+    u8 *out = (u8 *)buf;
+    for (size_t i = 0; i < copy; i++) out[i] = (u8)content[(size_t)off + i];
+    return (long)copy;
+}
 
 static long devctl_read(struct Spoor *c, void *buf, long n, s64 off) {
     if (!c || !buf) return -1;
@@ -1145,7 +1350,7 @@ static long devctl_read(struct Spoor *c, void *buf, long n, s64 off) {
     // discloses no address, so I-16 is not the issue here -- the cost is. Its
     // formatter walks every live Proc under g_proc_table_lock with IRQs MASKED
     // and scans each thread's 16 KiB stack for the poison boundary, recomputed
-    // on EVERY read() at every offset (devctl leaves are stateless). Left
+    // on EVERY read() at every offset (only /ctl/procs keeps a rendering). Left
     // world-readable, a `while(1) pread(...)` loop would hold a CPU masked and
     // block every fork/exit/wait behind the proc-table lock -- defeating, on
     // that CPU, the very interrupt-latency property ARCH 8.12 exists to
@@ -1157,16 +1362,20 @@ static long devctl_read(struct Spoor *c, void *buf, long n, s64 off) {
         if (!devctl_kernel_base_readable(reader)) return -T_E_ACCES;   // a refusal: ERRORS.md
     }
 
-    char content[DEVCTL_READ_BUF];
-    size_t total = leaf->fmt(reader, content, sizeof(content));
-
-    if ((size_t)off >= total) return 0;
-    size_t avail = total - (size_t)off;
-    size_t copy = avail > (size_t)n ? (size_t)n : avail;
-
-    u8 *out = (u8 *)buf;
-    for (size_t i = 0; i < copy; i++) out[i] = (u8)content[(size_t)off + i];
-    return (long)copy;
+    // /ctl/procs: one rendering per open file, so no read joins a second
+    // rendering's tail to the first one's head. Every open starts its cursor at
+    // 0 (dev_simple_open), so a read past 0 with nothing kept is a positioned
+    // read with no first read; it answers end of file.
+    if (kind == CTL_KIND_PROCS) {
+        const struct procs_snap *s = __atomic_load_n(&c->aux, __ATOMIC_ACQUIRE);
+        if (!s) {
+            if (off > 0) return 0;
+            s = procs_snap_take(c, leaf, reader);
+            if (!s) return -T_E_NOMEM;
+        }
+        return procs_snap_serve(s, (u8 *)buf, n, off);
+    }
+    return devctl_read_rendered(leaf, reader, buf, n, off);
 }
 
 static struct Block *devctl_bread(struct Spoor *c, long n, s64 off) {

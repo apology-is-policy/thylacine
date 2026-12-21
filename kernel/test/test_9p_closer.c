@@ -29,44 +29,11 @@
 #include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
+#include <thylacine/syscall.h>     // SYS_FILE_LOCK_*
 #include <thylacine/thread.h>
 
 #include "../../arch/arm64/uart.h"
 #include <thylacine/types.h>
-
-void test_p9_closer_dying_close_delivers_tclunk(void);
-void test_p9_closer_exit_close_hands_off_tclunk(void);
-void test_p9_closer_dying_close_hands_off_staged_run(void);
-void test_p9_closer_dying_lock_release_flushes_shared_run(void);
-void test_p9_closer_forced_exit_close_hands_off_flush(void);
-void test_p9_closer_kthread_close_hands_off_staged_run(void);
-void test_p9_closer_dying_last_close_with_holder(void);
-void test_p9_closer_job_loses_a_run_loudly(void);
-void test_p9_closer_dying_last_close_of_a_root(void);
-void test_p9_closer_job_waits_out_a_peer_flush(void);
-void test_p9_closer_job_drops_a_flush_that_retired_first(void);
-void test_p9_closer_job_reports_a_first_jobs_loss(void);
-void test_p9_closer_dying_close_reports_a_retired_flush(void);
-void test_p9_closer_unheard_close_reports_its_loss(void);
-void test_p9_closer_job_keeps_what_landed_inside_the_open(void);
-void test_p9_closer_close_job_retries_a_refused_write(void);
-void test_p9_closer_first_kill_forces_exits_close(void);
-void test_p9_closer_kill_in_final_close_keeps_exit(void);
-void test_p9_closer_kill_at_final_close_start_forces_it(void);
-void test_p9_closer_loom_register_flushes_staged_run(void);
-extern void proc_close_handles_at_exit_for_test(struct Proc *p);
-extern void proc_exit_close_test_set_window_hook(void (*fn)(void));
-void test_p9_closer_stalled_session_holds_one_closer(void);
-void test_p9_closer_flushed_walk_fid_clunked(void);
-void test_p9_closer_failed_spawn_retried_by_hand_off(void);
-void test_p9_closer_hand_off_inside_failed_spawn_retried(void);
-void test_p9_closer_hand_off_inside_spawn_no_duplicate(void);
-void test_p9_closer_clunk_killed_while_self_pumping(void);
-void test_p9_closer_orphan_oom_on_dead_session_quiet(void);
-
-// test_9p_client.c: the shared canned 9P2000.L replies.
-int canonical_responder(void *ctx, const u8 *req, size_t req_len,
-                        u8 *resp, size_t resp_cap);
 
 static struct p9_closer_stats closer_now(void) {
     struct p9_closer_stats st;
@@ -101,6 +68,9 @@ struct srv_rec {
     u32 nwrite_refused;
     u32 nlock;
     u32 lock_at;     // nmsg at the last Tlock
+    u32 ngetattr;
+    u32 fail_unlocks;      // answer this many Tlock UNLCKs with Rlerror(fail_unlock_ecode)
+    u32 fail_unlock_ecode;
     u8  lock_type;
     u16 lock_cid_len;
 };
@@ -182,12 +152,25 @@ static int rec_responder(void *ctx, const u8 *req, size_t req_len,
             r->lock_type = req[11];
             if (req_len >= 38) r->lock_cid_len = (u16)req[36] | (u16)req[37] << 8;
             __atomic_store_n(&r->nlock, r->nlock + 1, __ATOMIC_RELEASE);
+            if (req[11] == P9_LOCK_TYPE_UNLCK && r->fail_unlocks) {
+                r->fail_unlocks--;
+                u32 ec = r->fail_unlock_ecode;
+                if (resp_cap < 11) return -1;
+                resp[0] = 11; resp[1] = resp[2] = resp[3] = 0;
+                resp[4] = P9_RLERROR;
+                resp[5] = (u8)tag; resp[6] = (u8)(tag >> 8);
+                resp[7] = (u8)ec; resp[8] = (u8)(ec >> 8);
+                resp[9] = (u8)(ec >> 16); resp[10] = (u8)(ec >> 24);
+                return 11;
+            }
             if (resp_cap < P9_HDR_LEN + 1) return -1;
             resp[0] = 8; resp[1] = resp[2] = resp[3] = 0;
             resp[4] = P9_RLOCK;
             resp[5] = (u8)tag; resp[6] = (u8)(tag >> 8);
             resp[7] = P9_LOCK_SUCCESS;
             return 8;
+        } else if (type == P9_TGETATTR) {
+            __atomic_store_n(&r->ngetattr, r->ngetattr + 1, __ATOMIC_RELEASE);
         } else if (type == P9_TFSYNC) {
             r->fsync_at = r->nmsg;
             __atomic_store_n(&r->nfsync, r->nfsync + 1, __ATOMIC_RELEASE);
@@ -341,7 +324,7 @@ void test_p9_closer_exit_close_hands_off_tclunk(void) {
                                  (const u8 *)"u", 1, NULL);
         TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_ec_thread));
     }
-    if (started) test_dying_reap(&g_ec_thread);
+    if (started && test_dying_done(&g_ec_thread)) test_dying_reap(&g_ec_thread);
     u32 budget = p9_mq_loopback_eagain_budget(&g_mq_a);
     TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, fid));
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
@@ -349,9 +332,11 @@ void test_p9_closer_exit_close_hands_off_tclunk(void) {
     bool clunked = srv_clunked(&g_rec_a, fid);
     bool unbound = !p9_session_fid_bound(&a->client->session, fid);
 
-    spoor_clunk(root);
-    p9_attached_unref(a);                        // the construction reference, last
-    p9_mq_loopback_destroy(&g_mq_a);
+    if (!g_ec_thread.proc) {                     // a dropper still running keeps it all
+        spoor_clunk(root);
+        p9_attached_unref(a);                    // the construction reference, last
+        p9_mq_loopback_destroy(&g_mq_a);
+    }
 
     TEST_ASSERT(started, "a closing thread");
     TEST_ASSERT(returned, "the exit close returned without waiting");
@@ -406,7 +391,7 @@ static bool wbc_open(struct wbc *w) {
     struct Spoor *nc = spoor_clone(w->root);
     if (!nc) return false;
     struct Walkqid *wq = dev9p.walk(w->root, nc, NULL, 0);
-    if (!wq) { spoor_clunk(nc); return false; }
+    if (!wq) { nc->aux = NULL; spoor_unref(nc); return false; }   // it shares root's priv
     walkqid_free(wq);
     w->f = dev9p.create(nc, "wbfile", 1 /*OWRITE*/, 0644u, 1000u);
     if (!w->f) { spoor_clunk(nc); return false; }
@@ -594,7 +579,7 @@ void test_p9_closer_forced_exit_close_hands_off_flush(void) {
     struct p9_closer_stats st = closer_now();
     struct srv_rec rec = g_rec_a;
     u64 budget = dev9p_wb_budget_used();
-    wbc_end(&w);
+    if (!g_wbc_thread.proc) wbc_end(&w);        // a closer still running keeps it
 
     TEST_ASSERT(opened, "a staged file on a closer session");
     TEST_ASSERT(started, "a closing thread");
@@ -644,7 +629,7 @@ void test_p9_closer_kthread_close_hands_off_staged_run(void) {
         g_kc_exited = false;
         hold_reader(w.a->client, true);
         p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);
-        t = thread_create(kproc(), kc_entry);
+        t = test_kthread_create(kc_entry);
         if (t) {
             ready(t);
             TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_kc_done, __ATOMIC_ACQUIRE));
@@ -654,7 +639,7 @@ void test_p9_closer_kthread_close_hands_off_staged_run(void) {
         wbc_unstall(&w);
         if (t) {
             TEST_YIELD_UNTIL(__atomic_load_n(&g_kc_done, __ATOMIC_ACQUIRE));
-            test_kthread_join_free(t, &g_kc_exited);
+            TEST_KTHREAD_JOIN(t, &g_kc_exited);
         }
         TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
@@ -1204,6 +1189,348 @@ void test_p9_closer_close_job_retries_a_refused_write(void) {
     TEST_EXPECT_EQ(budget, w.budget0, "the run's budget charge came back");
 }
 
+// LARDER-DESIGN 12.6: the run a killed writer's last reference hands to a closer
+// stays findable. Its job takes the open's place in the holder registry until
+// its release, so another open's fsync of the file waits for the closer's write
+// and clunk instead of reaching the server first. Every send meets a full ring
+// until the server is let answer, so the closer holds the run while the peer's
+// leg runs. Rlcreate and Rlopen name the same qid.path here.
+static struct Spoor      *g_pw_peer;
+static struct test_dying  g_pw_thread;
+static int                g_pw_rc;
+
+static void pw_fsync(void *arg) {
+    (void)arg;
+    g_pw_rc = dev9p.fsync(g_pw_peer, 0);
+}
+
+static struct Spoor *pw_open_peer(struct wbc *w) {
+    struct Spoor *nc = spoor_clone(w->root);
+    if (!nc) return NULL;
+    const char *names[1] = { "wbfile" };
+    struct Walkqid *wq = dev9p.walk(w->root, nc, names, 1);
+    if (!wq || wq->nqid != 1) {
+        // Unbound, the clone shares root's priv: detach it, never clunk it.
+        if (wq) walkqid_free(wq);
+        nc->aux = NULL;
+        spoor_unref(nc);
+        return NULL;
+    }
+    walkqid_free(wq);
+    struct Spoor *o = dev9p.open(nc, 0 /*OREAD*/);
+    if (!o) spoor_clunk(nc);
+    return o;
+}
+
+void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    u32 holders0 = dev9p_wb_holders();
+    u64 waits0   = dev9p_wb_leg_waits();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    bool peered = false, started = false, handed = false;
+    bool peer_started = false, waited = false, peer_done = false;
+    u32  holders_held = 0, fsync_held = 0, write_held = 0;
+    g_pw_peer = NULL;
+    if (opened) {
+        g_pw_peer = pw_open_peer(&w);
+        peered = g_pw_peer != NULL;
+    }
+    if (peered) {
+        hold_reader(w.a->client, true);
+        p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);
+        g_t1_spoor = w.f;
+        g_wbc_crc  = 1;
+        started = test_dying_start(&g_wbc_thread, wbc_drop, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_wbc_thread));
+            handed = test_dying_done(&g_wbc_thread);
+            if (handed) test_dying_reap(&g_wbc_thread);
+        }
+        holders_held = dev9p_wb_holders();
+        g_pw_rc = 1;
+        peer_started = test_dying_start(&g_pw_thread, pw_fsync, NULL, /*dead_now=*/false);
+        if (peer_started) {
+            TEST_YIELD_UNTIL_SOFT(dev9p_wb_leg_waits() > waits0 ||
+                                  test_dying_done(&g_pw_thread));
+            waited = dev9p_wb_leg_waits() > waits0;
+        }
+        fsync_held = __atomic_load_n(&g_rec_a.nfsync, __ATOMIC_ACQUIRE);
+        write_held = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+        wbc_unstall(&w);
+        if (peer_started) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_pw_thread));
+            peer_done = test_dying_done(&g_pw_thread);
+            if (peer_done) test_dying_reap(&g_pw_thread);
+        }
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct p9_closer_stats st = closer_now();
+    struct srv_rec rec = g_rec_a;
+    u32 holders_end = dev9p_wb_holders();
+    int pcc = peered && peer_done ? wbc_fd_close(g_pw_peer) : 0;
+    u64 budget = dev9p_wb_budget_used();
+    if (!g_wbc_thread.proc && !g_pw_thread.proc) wbc_end(&w);   // a thread still running keeps it
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_ASSERT(peered, "a peer open of the same file");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_ASSERT(handed, "its last close returned without the server");
+    TEST_EXPECT_EQ((u64)holders_held, (u64)holders0 + 1ull,
+                   "the run's job took the open's place in the registry");
+    TEST_ASSERT(peer_started, "a peer thread");
+    TEST_ASSERT(waited, "the peer's fsync waited for the run");
+    TEST_EXPECT_EQ((u64)fsync_held, 0ull, "and sent nothing meanwhile");
+    TEST_EXPECT_EQ((u64)write_held, 0ull, "while the closer could not write (control)");
+    TEST_ASSERT(peer_done, "the peer's fsync returned once the server answered");
+    TEST_EXPECT_EQ((u64)(s64)g_pw_rc, 0ull, "and succeeded");
+    TEST_EXPECT_EQ((u64)(s64)g_wbc_crc, 0ull, "the killed close reports nothing lost");
+    TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "the closer wrote the run");
+    TEST_EXPECT_EQ((u64)rec.write_len, (u64)WBC_LEN, "all of it");
+    TEST_EXPECT_EQ((u64)rec.write_sum, (u64)wbc_sum(), "the bytes write() took");
+    TEST_ASSERT(rec.write_at < rec.clunk_at, "then the Tclunk");
+    TEST_EXPECT_EQ((u64)rec.nfsync, 1ull, "one Tfsync");
+    TEST_ASSERT(rec.clunk_at < rec.fsync_at, "after the closer's job was done");
+    TEST_EXPECT_EQ((u64)holders_end, (u64)holders0, "the job left the registry at its release");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "one close job ran");
+    TEST_EXPECT_EQ(st.job_errors, base.job_errors, "and it lost nothing");
+    TEST_EXPECT_EQ(budget, w.budget0, "the run's budget charge came back");
+    TEST_EXPECT_EQ((u64)(s64)pcc, 0ull, "the peer closes");
+}
+
+// LARDER-DESIGN 12.6: a holder's last descriptor closes staged on a thread that
+// may not wait while another reference keeps the open (a map, a Loom op), so a
+// closer job does its flush. Once that job has landed the run the open leaves
+// the registry, though its last reference has not gone: another open of the
+// file may hold it meanwhile.
+void test_p9_closer_lock_flush_job_leaves_the_registry(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    u32 holders0 = dev9p_wb_holders();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    bool started = false, handed = false, early_clunk = true;
+    u32  holders_open = 0, holders_job = 0;
+    struct srv_rec rec_job = {0};
+    if (opened) {
+        holders_open = dev9p_wb_holders();
+        spoor_ref(w.f);                  // what a map or a Loom op holds
+        g_t1_spoor = w.f;
+        g_wbc_crc  = 1;
+        started = test_dying_start(&g_wbc_thread, wbc_drop, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_wbc_thread));
+            handed = test_dying_done(&g_wbc_thread);
+            if (handed) test_dying_reap(&g_wbc_thread);
+        }
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) >= 1 &&
+                              closer_quiet());
+        holders_job = dev9p_wb_holders();
+        rec_job     = g_rec_a;
+        early_clunk = srv_clunked(&g_rec_a, w.fid);
+        spoor_clunk(w.f);                // the last reference
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct p9_closer_stats st = closer_now();
+    u32 holders_end = dev9p_wb_holders();
+    bool clunked = opened && srv_clunked(&g_rec_a, w.fid);
+    u64 budget = dev9p_wb_budget_used();
+    if (!g_wbc_thread.proc) wbc_end(&w);        // a dropper still running keeps it
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_EXPECT_EQ((u64)holders_open, (u64)holders0 + 1ull, "the create-born open holds the file");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_ASSERT(handed, "its last close returned without the server");
+    TEST_EXPECT_EQ((u64)(s64)g_wbc_crc, 0ull, "and reports nothing lost");
+    TEST_EXPECT_EQ((u64)rec_job.nwrite, 1ull, "a closer job wrote the run");
+    TEST_EXPECT_EQ((u64)rec_job.write_len, (u64)WBC_LEN, "all of it");
+    TEST_EXPECT_EQ((u64)rec_job.write_sum, (u64)wbc_sum(), "the bytes write() took");
+    TEST_ASSERT(!early_clunk, "the fid stays bound: another reference keeps the open");
+    TEST_EXPECT_EQ((u64)holders_job, (u64)holders0,
+                   "the open left the registry once its run landed, before its last reference");
+    TEST_ASSERT(clunked, "the last reference clunks the fid");
+    TEST_EXPECT_EQ((u64)holders_end, (u64)holders0, "and the registry is as it was");
+    TEST_EXPECT_EQ(st.job_errors, base.job_errors, "nothing lost");
+    TEST_EXPECT_EQ(budget, w.budget0, "the run's budget charge came back");
+}
+
+// Vote M27: a run a closer's job loses reached no program, so it is recorded
+// against the file, and an open made before the loss hears it at its next fsync,
+// once. Here the server refuses the close job's write on every try.
+void test_p9_closer_close_job_loss_reaches_a_peer_fsync(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), peered = false, started = false;
+    struct Spoor *peer = NULL;
+    int f1 = 1, f2 = 1;
+    u32 nfs1 = 0xffffffffu, nfs2 = 0xffffffffu;
+    if (opened) {
+        peer   = pw_open_peer(&w);
+        peered = peer != NULL;
+    }
+    if (peered) {
+        p9_close_flush_quiet_for_test(true);
+        g_rec_a.fail_writes = 64;        // past every retry
+        g_t1_spoor = w.f;
+        g_wbc_crc  = 1;
+        started = test_dying_start(&g_wbc_thread, wbc_drop, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+            test_dying_reap(&g_wbc_thread);
+        }
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));   // the retries take about a second
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        g_rec_a.fail_writes = 0;
+        p9_close_flush_quiet_for_test(false);
+        f1   = dev9p.fsync(peer, 0);
+        nfs1 = __atomic_load_n(&g_rec_a.nfsync, __ATOMIC_ACQUIRE);
+        f2   = dev9p.fsync(peer, 0);
+        nfs2 = __atomic_load_n(&g_rec_a.nfsync, __ATOMIC_ACQUIRE);
+    }
+    struct p9_closer_stats st = closer_now();
+    struct srv_rec rec = g_rec_a;
+    int pcc = peered ? wbc_fd_close(peer) : 0;
+    u64 budget = dev9p_wb_budget_used();
+    wbc_end(&w);
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_ASSERT(peered, "a peer open of the same file");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_EXPECT_EQ((u64)(s64)g_wbc_crc, 0ull, "its close reports nothing: the job carries the run");
+    TEST_ASSERT(rec.nwrite_refused >= 2u, "the server refused the job's write, try after try");
+    TEST_EXPECT_EQ(st.job_errors, base.job_errors + 1, "and the job lost the run");
+    TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO, "the peer's next fsync hears the loss");
+    TEST_EXPECT_EQ((u64)nfs1, 0ull, "before any Tfsync");
+    TEST_EXPECT_EQ((u64)(s64)f2, 0ull, "once");
+    TEST_EXPECT_EQ((u64)nfs2, 1ull, "the next fsync syncs");
+    TEST_EXPECT_EQ((u64)(s64)pcc, 0ull, "the peer closes");
+    TEST_EXPECT_EQ(budget, w.budget0, "the run's budget charge came back");
+}
+
+// The hand-off arms that lose a run before any closer has it -- no job could be
+// allocated, or no closer entry for it -- record it as a closer's job does (votes
+// M27, M30a): the run never reached the server, the dying close reports the loss
+// to its caller, and a peer opened before hears it at its next fsync, once, before
+// any Tfsync. The fid is clunked all the same.
+static void closer_hand_off_loss(bool node) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), peered = false, started = false, clunked = false;
+    struct Spoor *peer = NULL;
+    int f1 = 1, f2 = 1;
+    u32 nfs1 = 0xffffffffu, nfs2 = 0xffffffffu, left = 0xffffffffu;
+    if (opened) {
+        peer   = pw_open_peer(&w);
+        peered = peer != NULL;
+    }
+    if (peered) {
+        p9_close_flush_quiet_for_test(true);
+        if (node) (void)p9_closer_fail_nodes_for_test(1);
+        else      (void)dev9p_wb_fail_close_jobs_for_test(1);
+        g_t1_spoor = w.f;
+        g_wbc_crc  = 1;
+        started = test_dying_start(&g_wbc_thread, wbc_drop, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+            test_dying_reap(&g_wbc_thread);
+        }
+        left = node ? p9_closer_fail_nodes_for_test(0) : dev9p_wb_fail_close_jobs_for_test(0);
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        clunked = srv_clunked(&g_rec_a, w.fid);
+        p9_close_flush_quiet_for_test(false);
+        f1   = dev9p.fsync(peer, 0);
+        nfs1 = __atomic_load_n(&g_rec_a.nfsync, __ATOMIC_ACQUIRE);
+        f2   = dev9p.fsync(peer, 0);
+        nfs2 = __atomic_load_n(&g_rec_a.nfsync, __ATOMIC_ACQUIRE);
+    }
+    struct srv_rec rec = g_rec_a;
+    int pcc = peered ? wbc_fd_close(peer) : 0;
+    u64 budget = dev9p_wb_budget_used();
+    wbc_end(&w);
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_ASSERT(peered, "a peer open of the same file");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_EXPECT_EQ((u64)left, 0ull, node ? "the closer entry's allocation failed"
+                                         : "the close job's allocation failed");
+    TEST_EXPECT_EQ((u64)(s64)g_wbc_crc, (u64)(s64)-T_E_NOMEM, "the dying close reports the loss to its caller");
+    TEST_EXPECT_EQ((u64)rec.nwrite, 0ull, "the run never reached the server");
+    TEST_ASSERT(clunked, "the fid is clunked all the same");
+    TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO, "the peer's next fsync hears the loss");
+    TEST_EXPECT_EQ((u64)nfs1, 0ull, "before any Tfsync");
+    TEST_EXPECT_EQ((u64)(s64)f2, 0ull, "once");
+    TEST_EXPECT_EQ((u64)nfs2, 1ull, "the next fsync syncs");
+    TEST_EXPECT_EQ((u64)(s64)pcc, 0ull, "the peer closes");
+    TEST_EXPECT_EQ(budget, w.budget0, "the run's budget charge came back");
+}
+
+void test_p9_closer_hand_off_job_oom_reaches_a_peer_fsync(void)  { closer_hand_off_loss(false); }
+void test_p9_closer_hand_off_node_oom_reaches_a_peer_fsync(void) { closer_hand_off_loss(true); }
+
+// The same for a lock-flush job: a last close on a thread that may not wait,
+// with another reference keeping the open, hands its flush to a job, and the
+// server refuses it past the last close.
+void test_p9_closer_lock_flush_job_loss_reaches_a_peer_fsync(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), peered = false, started = false;
+    struct Spoor *peer = NULL;
+    int f1 = 1, f2 = 1;
+    u32 nfs1 = 0xffffffffu, nfs2 = 0xffffffffu, refused = 0;
+    if (opened) {
+        peer   = pw_open_peer(&w);
+        peered = peer != NULL;
+    }
+    if (peered) {
+        p9_close_flush_quiet_for_test(true);
+        g_rec_a.fail_writes = 1;         // a job alone runs once
+        spoor_ref(w.f);                  // what a map or a Loom op holds
+        g_t1_spoor = w.f;
+        g_wbc_crc  = 1;
+        started = test_dying_start(&g_wbc_thread, wbc_drop, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+            test_dying_reap(&g_wbc_thread);
+        }
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rec_a.nwrite_refused, __ATOMIC_ACQUIRE) >= 1 &&
+                              closer_quiet());
+        refused = __atomic_load_n(&g_rec_a.nwrite_refused, __ATOMIC_ACQUIRE);
+        g_rec_a.fail_writes = 0;
+        p9_close_flush_quiet_for_test(false);
+        f1   = dev9p.fsync(peer, 0);
+        nfs1 = __atomic_load_n(&g_rec_a.nfsync, __ATOMIC_ACQUIRE);
+        f2   = dev9p.fsync(peer, 0);
+        nfs2 = __atomic_load_n(&g_rec_a.nfsync, __ATOMIC_ACQUIRE);
+        spoor_clunk(w.f);                // the last reference
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct p9_closer_stats st = closer_now();
+    int pcc = peered ? wbc_fd_close(peer) : 0;
+    u64 budget = dev9p_wb_budget_used();
+    wbc_end(&w);
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_ASSERT(peered, "a peer open of the same file");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_EXPECT_EQ((u64)(s64)g_wbc_crc, 0ull, "its close reports nothing: a job flushes");
+    TEST_EXPECT_EQ((u64)refused, 1ull, "the server refused the job's flush");
+    TEST_EXPECT_EQ(st.job_errors, base.job_errors + 1, "which the job reported");
+    TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO, "the peer's next fsync hears the loss");
+    TEST_EXPECT_EQ((u64)nfs1, 0ull, "before any Tfsync");
+    TEST_EXPECT_EQ((u64)(s64)f2, 0ull, "once");
+    TEST_EXPECT_EQ((u64)nfs2, 1ull, "the next fsync syncs");
+    TEST_EXPECT_EQ((u64)(s64)pcc, 0ull, "the peer closes");
+    TEST_EXPECT_EQ(budget, w.budget0, "the run's budget charge came back");
+}
+
 // An exits() close sets no group_exit_msg, so its first kill wins the CAS; the
 // final-close mark the at-exit close sets is what makes that kill find the close
 // under way and force it (part B). The Proc's own thread runs the real at-exit
@@ -1257,7 +1584,7 @@ void test_p9_closer_first_kill_forces_exits_close(void) {
     struct p9_closer_stats st = closer_now();
     struct srv_rec rec = g_rec_a;
     u64 budget = dev9p_wb_budget_used();
-    wbc_end(&w);
+    if (!g_wbc_thread.proc) wbc_end(&w);        // a closer still running keeps it
 
     TEST_ASSERT(opened, "a staged file on a closer session");
     TEST_ASSERT(started, "a closing thread");
@@ -1286,7 +1613,7 @@ void test_p9_closer_first_kill_forces_exits_close(void) {
 // commit's unlock and the close, where only a mark published at the commit
 // lets a first kill find the close under way.
 static struct Proc   *volatile g_xw_proc;
-static struct Thread *volatile g_xw_thread;
+static volatile int            g_xw_tid;
 static volatile bool           g_xw_last_out;
 static volatile bool           g_xw_window;
 static volatile bool           g_xw_hook_ran;
@@ -1305,7 +1632,7 @@ static void xw_child(void *arg) {
     g_xc_fd = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, g_t1_spoor);
     if (g_xc_fd < 0) { spoor_clunk(g_t1_spoor); exits_code(3, "no handle"); }
     if (g_xw_window) proc_exit_close_test_set_window_hook(xw_window_kill);
-    __atomic_store_n(&g_xw_thread, current_thread(), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_xw_tid, current_thread()->tid, __ATOMIC_RELEASE);
     __atomic_store_n(&g_xw_proc, self, __ATOMIC_RELEASE);
     if (g_xw_last_out) thread_exit_self();
     exits_code(5, "five");
@@ -1316,12 +1643,13 @@ static bool xw_zombie(void) {
     return p && __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROC_STATE_ZOMBIE;
 }
 
+// The child's thread is freed at its last switch-out (ARCH 7.3.2), which a
+// kill in the close window can bring before this runs, so it is read by tid.
 static bool xw_in_close(void) {
-    struct Proc   *p = __atomic_load_n(&g_xw_proc, __ATOMIC_ACQUIRE);
-    struct Thread *t = __atomic_load_n(&g_xw_thread, __ATOMIC_ACQUIRE);
-    return p && t &&
+    struct Proc *p = __atomic_load_n(&g_xw_proc, __ATOMIC_ACQUIRE);
+    return p &&
            (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_EXIT_CLOSING) &&
-           __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+           test_thread_sleeping(p, __atomic_load_n(&g_xw_tid, __ATOMIC_ACQUIRE));
 }
 
 struct xw_obs {
@@ -1354,7 +1682,7 @@ static void xw_run(bool last_out, bool window, struct xw_obs *o) {
         g_t1_spoor    = w.f;                     // the child's handle table adopts it
         g_xc_fd       = -1;
         g_xw_proc     = NULL;
-        g_xw_thread   = NULL;
+        g_xw_tid      = 0;
         g_xw_last_out = last_out;
         g_xw_window   = window;
         g_xw_hook_ran = false;
@@ -1842,12 +2170,11 @@ static void self_pump_body(void) {
 
 void test_p9_closer_clunk_killed_while_self_pumping(void) {
     g_sp_a = NULL;
-    g_sp_dying.t = NULL;
     self_pump_body();
     // After a failed assertion the sender may still wait in A's recv: let it
     // go and reap it before its session goes. No assertion here (see above).
     if (g_stall.inited) stall_release(&g_stall);
-    if (g_sp_dying.t) {
+    if (g_sp_dying.proc) {
         test_dying_kill(&g_sp_dying);
         u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
         while (!__atomic_load_n(&g_sp_dying.exited, __ATOMIC_ACQUIRE) &&
@@ -1956,4 +2283,605 @@ void test_p9_closer_orphan_oom_on_dead_session_quiet(void) {
     spoor_clunk(root);
     p9_attached_unref(a);
     p9_mq_loopback_destroy(&g_mq_a);
+}
+
+// =============================================================================
+// An unlock that never left for want of memory is sent again. A Tlock UNLCK
+// whose reply buffer cannot be allocated never reaches the wire, and on a live
+// session nothing would release the range before the fid's clunk: the aux
+// join's audit round 3 F2, where the unlock a lock call owes when its
+// descriptor was closed during the call kept the Proc's lock for its life
+// while the call answered EBADF. The reply buffer is kmalloc(recv_cap), so a
+// recv_cap past any order the buddy allocator serves makes every send fail
+// until it is put back. A lock call's unlock (dev9p.lock, the re-check's path)
+// and a last close's (dev9p.fd_close) wait until the server answers. An exit's
+// close sends once and leaves the rest to the clunk. A closer's, for a close on
+// a thread a death has reached, waits about a second, then says what it could
+// not do. And a close's whole-file unlock first learns the file's identity
+// (dev9p.lock_ident), which waits as the unlock does.
+// =============================================================================
+
+#define UO_STARVED ((size_t)1 << 40)
+
+struct uo {
+    struct p9_attached *a;
+    struct Spoor       *root;
+    struct Spoor       *f;
+    u32                 fid;
+    size_t              cap0;
+};
+
+// A leg whose sender never returned leaves its session behind rather than free
+// what that sender reads, and every later leg refuses to start beside it.
+static bool g_uo_abandoned;
+
+static bool uo_open(struct uo *u) {
+    if (g_uo_abandoned) return false;
+    g_rec_a = (struct srv_rec){0};
+    if (p9_mq_loopback_init(&g_mq_a, rec_responder, &g_rec_a) != 0) return false;
+    u->a = closer_session(p9_mq_loopback_ops_for(&g_mq_a));
+    if (!u->a) { p9_mq_loopback_destroy(&g_mq_a); return false; }
+    u->root = p9_attached_root_spoor(u->a);
+    if (u->root) {
+        // The attach syscall's stamp, which the closer's hand-off needs.
+        struct dev9p_priv *rp = (struct dev9p_priv *)u->root->aux;
+        rp->attached_owner = u->a;
+        p9_attached_ref(u->a);
+        u->f = spoor_clone(u->root);
+    }
+    if (u->f) {
+        const char *name = "victim";
+        struct Walkqid *w = dev9p.walk(u->root, u->f, &name, 1);
+        if (w) {
+            walkqid_free(w);
+            u->fid = ((struct dev9p_priv *)u->f->aux)->fid;
+        } else {
+            spoor_clunk(u->f);
+            u->f = NULL;
+        }
+    }
+    u->cap0 = u->a->client->recv_cap;
+    return u->root && u->f;
+}
+
+static void uo_end(struct uo *u) {
+    if (!u->a) return;
+    if (u->f) spoor_clunk(u->f);
+    if (u->root) spoor_clunk(u->root);
+    p9_attached_unref(u->a);                     // the construction reference, last
+    p9_mq_loopback_destroy(&g_mq_a);
+}
+
+// The leg's teardown, once nothing it started still runs.
+static void uo_finish(struct uo *u, bool sender_gone) {
+    if (sender_gone) uo_end(u);
+    else             g_uo_abandoned = true;
+}
+
+static void uo_set_cap(struct p9_client *c, size_t cap) {
+    spin_lock(&c->lock);
+    c->recv_cap = cap;
+    spin_unlock(&c->lock);
+}
+
+static u32 uo_resends(struct p9_client *c) {
+    spin_lock(&c->lock);
+    u32 n = c->unsent_resends;
+    spin_unlock(&c->lock);
+    return n;
+}
+
+static u32 uo_nlock(void)    { return __atomic_load_n(&g_rec_a.nlock, __ATOMIC_ACQUIRE); }
+static u32 uo_ngetattr(void) { return __atomic_load_n(&g_rec_a.ngetattr, __ATOMIC_ACQUIRE); }
+
+// A take the server grants, so that the open holds a lock its close must give up.
+static int uo_take(struct uo *u) {
+    return dev9p.lock(u->f, SYS_FILE_LOCK_WR, 0, 0, NULL);
+}
+
+enum uo_mode { UO_UNLOCK, UO_CLOSE, UO_IDENT };
+
+static struct Spoor  *g_uo_spoor;
+static volatile int   g_uo_rc;
+static volatile bool  g_uo_done;
+static volatile bool  g_uo_exited;
+static enum uo_mode   g_uo_mode;
+
+static void uo_entry(void) {
+    int rc;
+    switch (g_uo_mode) {
+    case UO_CLOSE: rc = dev9p.fd_close(g_uo_spoor, /*heard=*/true);              break;
+    case UO_IDENT: rc = dev9p.lock_ident(g_uo_spoor);                            break;
+    default:       rc = dev9p.lock(g_uo_spoor, SYS_FILE_LOCK_UN, 0, 0, NULL);  break;
+    }
+    g_uo_rc = rc;
+    __atomic_store_n(&g_uo_done, true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_uo_exited);
+}
+
+// The sender runs on a kernel thread while every send is refused. It must still
+// be waiting after two sends were refused, with nothing on the wire; once the
+// buffer can be had, it sends, and the server sees it once.
+struct uo_out {
+    bool thread, waited, joined;
+    u32  nlock_starved, nlock_end, ngetattr_starved, ngetattr_end, resends;
+    u8   type_end;
+    int  rc;
+};
+
+static void uo_starve_and_feed(struct uo *u, enum uo_mode mode, struct uo_out *o) {
+    struct p9_client *c = u->a->client;
+    u32 nlock0 = uo_nlock(), ga0 = uo_ngetattr();
+    g_uo_spoor  = u->f;
+    g_uo_rc     = 1;
+    g_uo_done   = false;
+    g_uo_exited = false;
+    g_uo_mode   = mode;
+    u32 r0 = uo_resends(c);
+    uo_set_cap(c, UO_STARVED);
+    struct Thread *t = test_kthread_create(uo_entry);
+    o->thread = t != NULL;
+    if (t) {
+        ready(t);
+        TEST_YIELD_UNTIL_SOFT(uo_resends(c) >= r0 + 2 ||
+                              __atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE));
+    }
+    o->nlock_starved    = uo_nlock() - nlock0;
+    o->ngetattr_starved = uo_ngetattr() - ga0;
+    o->waited = t && uo_resends(c) >= r0 + 2 &&
+                !__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE);
+    uo_set_cap(c, u->cap0);
+    if (t) {
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE));
+        if (__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE))
+            o->joined = test_kthread_join_free(t, &g_uo_exited);
+    }
+    o->nlock_end    = uo_nlock() - nlock0;
+    o->ngetattr_end = uo_ngetattr() - ga0;
+    o->type_end     = g_rec_a.lock_type;
+    o->resends      = uo_resends(c) - r0;
+    o->rc           = g_uo_rc;
+}
+
+void test_p9_closer_unlock_waits_out_a_reply_oom(void) {
+    struct uo u = {0};
+    bool opened = uo_open(&u);
+    int  prc = 1;
+    u32  ctl_nlock = 0;
+    bool ctl_bound = false;
+    struct uo_out o = {0};
+    if (opened) {
+        // CONTROL: the starvation reaches the wire's send. A plain Tlock UNLCK
+        // fails without the server seeing it, and the fid stays bound.
+        struct p9_client *c = u.a->client;
+        uo_set_cap(c, UO_STARVED);
+        u8 st = P9_LOCK_ERROR;
+        prc = p9_client_lock(c, u.fid, P9_LOCK_TYPE_UNLCK, 0, 0, 0, NULL, 0, &st);
+        uo_set_cap(c, u.cap0);
+        ctl_nlock = uo_nlock();
+        ctl_bound = p9_session_fid_bound(&c->session, u.fid);
+
+        uo_starve_and_feed(&u, UO_UNLOCK, &o);
+    }
+    uo_finish(&u, !o.thread || o.joined);
+
+    TEST_ASSERT(opened, "a walked file on its own session");
+    TEST_EXPECT_EQ((u64)(s64)prc, (u64)(s64)-P9_E_IO,
+                   "CONTROL: an unlock with no reply buffer fails");
+    TEST_EXPECT_EQ(ctl_nlock, 0u, "CONTROL: and never reaches the server");
+    TEST_ASSERT(ctl_bound, "CONTROL: the fid stays bound, so the server holds its locks");
+    TEST_ASSERT(o.thread, "a kernel thread");
+    TEST_ASSERT(o.waited, "dev9p's unlock waits, sending again, while no buffer can be had");
+    TEST_ASSERT(o.joined, "and returns once it can be had");
+    TEST_EXPECT_EQ(o.nlock_starved, 0u, "nothing reached the server meanwhile");
+    TEST_EXPECT_EQ((u64)(s64)o.rc, 0, "then the unlock is answered");
+    TEST_EXPECT_EQ(o.nlock_end, 1u, "one Tlock reached the server");
+    TEST_EXPECT_EQ((u32)o.type_end, (u32)P9_LOCK_TYPE_UNLCK, "and it unlocks");
+}
+
+void test_p9_closer_close_unlock_waits_out_a_reply_oom(void) {
+    struct uo u = {0};
+    bool opened = uo_open(&u);
+    int  trc = 1;
+    bool held = false, held_after = true;
+    struct uo_out o = {0};
+    if (opened) {
+        trc = uo_take(&u);
+        held = dev9p.lock_held(u.f);
+        uo_starve_and_feed(&u, UO_CLOSE, &o);
+        held_after = dev9p.lock_held(u.f);
+    }
+    uo_finish(&u, !o.thread || o.joined);
+
+    TEST_ASSERT(opened, "a walked file on its own session");
+    TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
+    TEST_ASSERT(held, "CONTROL: the open holds a lock its close must give up");
+    TEST_ASSERT(o.thread, "a kernel thread");
+    TEST_ASSERT(o.waited, "the last close waits, sending again, while no buffer can be had");
+    TEST_ASSERT(o.joined, "and returns once it can be had");
+    TEST_EXPECT_EQ(o.nlock_starved, 0u, "nothing reached the server meanwhile");
+    TEST_EXPECT_EQ((u64)(s64)o.rc, 0, "then the close returns");
+    TEST_EXPECT_EQ(o.nlock_end, 1u, "one Tlock reached the server");
+    TEST_EXPECT_EQ((u32)o.type_end, (u32)P9_LOCK_TYPE_UNLCK, "and it unlocks");
+    TEST_ASSERT(!held_after, "the open holds nothing after its close");
+}
+
+// An exit's close (exit_close_active, as proc_close_handles_at_exit sets it)
+// may not wait for memory: its Proc's is freed at reap, after the close. It
+// sends once and returns. The unlock it could not send stays owed, and with
+// nothing else holding the open, the clunk that follows releases it.
+static struct test_dying g_uo_dying;
+static volatile int      g_uo_dying_rc;
+
+static void uo_exit_close(void *arg) {
+    struct Thread *self = current_thread();
+    self->exit_close_active = true;
+    g_uo_dying_rc = dev9p.fd_close((struct Spoor *)arg, /*heard=*/false);
+    self->exit_close_active = false;
+}
+
+void test_p9_closer_exit_close_unlock_sends_once(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct uo u = {0};
+    bool opened = uo_open(&u);
+    int  trc = 1;
+    bool started = false, returned = false, reaped = false;
+    bool owed = false, clunked = false, quiet = false;
+    u32  nlock0 = 0, nlock_starved = 1, nlock_end = 1, resends = 1;
+    struct p9_closer_stats st = base;
+    if (opened) {
+        struct p9_client *c = u.a->client;
+        trc = uo_take(&u);
+        nlock0 = uo_nlock();
+        u32 r0 = uo_resends(c);
+        g_uo_dying_rc = 1;
+        uo_set_cap(c, UO_STARVED);
+        started = test_dying_start(&g_uo_dying, uo_exit_close, u.f, /*dead_now=*/false);
+        if (started) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
+        returned      = started && test_dying_done(&g_uo_dying);
+        resends       = uo_resends(c) - r0;
+        nlock_starved = uo_nlock() - nlock0;
+        owed          = dev9p.lock_held(u.f);
+        uo_set_cap(c, u.cap0);
+        if (started && !returned) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
+        if (started && test_dying_done(&g_uo_dying)) {
+            test_dying_reap(&g_uo_dying);
+            reaped = true;
+            // The open's last reference: its clunk releases what the fid holds.
+            spoor_clunk(u.f);
+            u.f = NULL;
+            TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, u.fid));
+            TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        }
+        clunked   = srv_clunked(&g_rec_a, u.fid);
+        quiet     = closer_quiet();
+        nlock_end = uo_nlock() - nlock0;
+        st        = closer_now();
+    }
+    uo_finish(&u, !started || reaped);
+
+    TEST_ASSERT(opened, "a walked file on its own session");
+    TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
+    TEST_ASSERT(started, "a thread in its exit's close");
+    TEST_ASSERT(returned, "the exit's close returns while no buffer can be had");
+    TEST_EXPECT_EQ((u64)(s64)g_uo_dying_rc, 0, "and reports nothing");
+    TEST_EXPECT_EQ(resends, 0u, "its unlock was sent once, never again");
+    TEST_EXPECT_EQ(nlock_starved, 0u, "and never reached the server");
+    TEST_ASSERT(owed, "the unlock stays owed");
+    TEST_ASSERT(clunked, "the last reference's clunk reaches the server");
+    TEST_EXPECT_EQ(nlock_end, 0u, "and it is all the server saw: the clunk releases the locks");
+    TEST_EXPECT_EQ(st.jobs, base.jobs, "no close job: nothing else held the open");
+    TEST_EXPECT_EQ(st.unlocks_lost, base.unlocks_lost, "nothing was reported lost");
+    TEST_ASSERT(quiet, "the pool is quiet again");
+}
+
+// A refusal is the server's answer, never an unlock that never left: an exit's
+// close owes nothing after one, whatever the ecode -- EAGAIN, which a frame that
+// never left once shared, and EINTR, which a caught note's flush shares, though
+// a close has no note to take.
+void test_p9_closer_exit_close_refused_unlock_is_answered(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    static const u32 ecodes[2] = { T_E_AGAIN, T_E_INTR };
+    struct uo u = {0};
+    bool opened = uo_open(&u);
+    int  trc[2] = { 1, 1 };
+    bool started[2] = { false, false }, reaped[2] = { false, false };
+    bool owed[2] = { true, true };
+    u32  nlock[2] = { 0, 0 };
+    if (opened) {
+        for (int i = 0; i < 2; i++) {
+            trc[i] = uo_take(&u);
+            u32 nlock0 = uo_nlock();
+            g_rec_a.fail_unlock_ecode = ecodes[i];
+            g_rec_a.fail_unlocks      = 1;
+            g_uo_dying_rc = 1;
+            started[i] = test_dying_start(&g_uo_dying, uo_exit_close, u.f, /*dead_now=*/false);
+            if (started[i]) {
+                TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
+                if (test_dying_done(&g_uo_dying)) {
+                    test_dying_reap(&g_uo_dying);
+                    reaped[i] = true;
+                }
+            }
+            nlock[i] = uo_nlock() - nlock0;
+            owed[i]  = dev9p.lock_held(u.f);
+            g_rec_a.fail_unlocks = 0;
+            if (!reaped[i]) break;
+        }
+    }
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    bool quiet = closer_quiet();
+    struct p9_closer_stats st = closer_now();
+    uo_finish(&u, !started[0] || (reaped[0] && (!started[1] || reaped[1])));
+
+    // Each round says which it is, so a red names the ecode without a reading of
+    // the code.
+    static const char *const take_msg[2] = {
+        "EAGAIN round: the take is granted", "EINTR round: the take is granted" };
+    static const char *const ret_msg[2] = {
+        "EAGAIN round: the exit's close returns", "EINTR round: the exit's close returns" };
+    static const char *const sent_msg[2] = {
+        "EAGAIN round: its one unlock reached the server, which refused it",
+        "EINTR round: its one unlock reached the server, which refused it" };
+    static const char *const owed_msg[2] = {
+        "EAGAIN round: a refusal is an answer, nothing stays owed",
+        "EINTR round: a refusal is an answer, nothing stays owed" };
+    TEST_ASSERT(opened, "a walked file on its own session");
+    for (int i = 0; i < 2; i++) {
+        TEST_EXPECT_EQ((u64)(s64)trc[i], 0, take_msg[i]);
+        TEST_ASSERT(started[i] && reaped[i], ret_msg[i]);
+        TEST_EXPECT_EQ(nlock[i], 1u, sent_msg[i]);
+        TEST_ASSERT(!owed[i], owed_msg[i]);
+    }
+    TEST_EXPECT_EQ(st.jobs, base.jobs, "no close job");
+    TEST_EXPECT_EQ(st.unlocks_lost, base.unlocks_lost, "nothing was reported lost");
+    TEST_ASSERT(quiet, "the pool is quiet again");
+}
+
+// A death reaches the closing thread, and another reference keeps the open
+// alive: its close hands the unlock to a closer, whose send is refused the same
+// way. The closer waits too, about a second, as for its own sends.
+static void uo_dying_close(void *arg) {
+    g_uo_dying_rc = dev9p.fd_close((struct Spoor *)arg, /*heard=*/false);
+}
+
+void test_p9_closer_closer_unlock_waits_out_a_reply_oom(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct uo u = {0};
+    bool opened = uo_open(&u);
+    int  trc = 1;
+    bool started = false, waited = false, quiet = false, held_after = true;
+    u32  r0 = 0, nlock0 = 0, nlock_starved = 0, nlock_end = 0;
+    u8   type_end = 0;
+    struct p9_closer_stats st = base;
+    if (opened) {
+        struct p9_client *c = u.a->client;
+        trc = uo_take(&u);
+        nlock0 = uo_nlock();
+        r0 = uo_resends(c);
+        spoor_ref(u.f);                          // the reference that keeps it alive
+        g_uo_dying_rc = 1;
+        uo_set_cap(c, UO_STARVED);
+        started = test_dying_start(&g_uo_dying, uo_dying_close, u.f, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
+            TEST_YIELD_UNTIL_SOFT(uo_resends(c) >= r0 + 2);
+        }
+        nlock_starved = uo_nlock() - nlock0;
+        waited = started && test_dying_done(&g_uo_dying) && uo_resends(c) >= r0 + 2;
+        uo_set_cap(c, u.cap0);
+        if (started) {
+            TEST_YIELD_UNTIL_SOFT(uo_nlock() > nlock0);
+            TEST_YIELD_UNTIL_SOFT(closer_quiet());
+            if (test_dying_done(&g_uo_dying)) test_dying_reap(&g_uo_dying);
+        }
+        quiet      = closer_quiet();
+        nlock_end  = uo_nlock() - nlock0;
+        type_end   = g_rec_a.lock_type;
+        held_after = dev9p.lock_held(u.f);
+        st = closer_now();
+        spoor_clunk(u.f);                        // the extra reference
+    }
+    uo_finish(&u, quiet && !g_uo_dying.proc);   // a closer still running keeps the leg
+
+    TEST_ASSERT(opened, "a walked file on its own session");
+    TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_EXPECT_EQ((u64)(s64)g_uo_dying_rc, 0, "its close returns at once");
+    TEST_ASSERT(waited, "the closer waits, sending again, while no buffer can be had");
+    TEST_EXPECT_EQ(nlock_starved, 0u, "nothing reached the server meanwhile");
+    TEST_EXPECT_EQ(nlock_end, 1u, "then the closer's Tlock reached the server");
+    TEST_EXPECT_EQ((u32)type_end, (u32)P9_LOCK_TYPE_UNLCK, "and it unlocks");
+    TEST_ASSERT(!held_after, "the open holds nothing");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "one close job ran");
+    TEST_EXPECT_EQ(st.unlocks_lost, base.unlocks_lost, "nothing was reported lost");
+    TEST_ASSERT(quiet, "the pool is quiet again");
+}
+
+// The same, but the shortage outlasts the closer's patience: it gives up after
+// P9_RESEND_CLOSER sends and says so (`9p: close: unlock of fid`, counted). The
+// open keeps the lock until its last reference clunks the fid.
+void test_p9_closer_closer_unlock_gives_up_loudly(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct uo u = {0};
+    bool opened = uo_open(&u);
+    int  trc = 1;
+    bool started = false, quiet = false, owed = false;
+    u32  nlock0 = 0, nlock_end = 1, resends = 0;
+    struct p9_closer_stats st = base;
+    if (opened) {
+        struct p9_client *c = u.a->client;
+        trc = uo_take(&u);
+        nlock0 = uo_nlock();
+        u32 r0 = uo_resends(c);
+        spoor_ref(u.f);                          // the reference that keeps it alive
+        g_uo_dying_rc = 1;
+        p9_close_flush_quiet_for_test(true);     // the line this leg makes on purpose
+        uo_set_cap(c, UO_STARVED);
+        started = test_dying_start(&g_uo_dying, uo_dying_close, u.f, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
+            // About a second of waits: two yield budgets cover it.
+            TEST_YIELD_UNTIL_SOFT(closer_now().unlocks_lost > base.unlocks_lost);
+            TEST_YIELD_UNTIL_SOFT(closer_now().unlocks_lost > base.unlocks_lost);
+            TEST_YIELD_UNTIL_SOFT(closer_quiet());
+            if (test_dying_done(&g_uo_dying)) test_dying_reap(&g_uo_dying);
+        }
+        quiet     = closer_quiet();
+        resends   = uo_resends(c) - r0;
+        nlock_end = uo_nlock() - nlock0;
+        owed      = dev9p.lock_held(u.f);
+        st        = closer_now();
+        uo_set_cap(c, u.cap0);
+        p9_close_flush_quiet_for_test(false);
+        spoor_clunk(u.f);                        // the extra reference
+    }
+    uo_finish(&u, quiet && !g_uo_dying.proc);   // a closer still running keeps the leg
+
+    TEST_ASSERT(opened, "a walked file on its own session");
+    TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_EXPECT_EQ((u64)(s64)g_uo_dying_rc, 0, "its close returns at once");
+    TEST_EXPECT_EQ(st.unlocks_lost, base.unlocks_lost + 1, "the closer gives up and says so");
+    TEST_EXPECT_EQ(resends, P9_RESEND_CLOSER, "after its bound of sends again");
+    TEST_EXPECT_EQ(nlock_end, 0u, "none of which reached the server");
+    TEST_ASSERT(owed, "the open still holds the lock, for its last reference's clunk");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "one close job ran");
+    TEST_ASSERT(quiet, "the pool is quiet again");
+}
+
+// A closer's unlock that the server refuses is answered, not lost: Stratum
+// answers ESTALE for a file unlinked or replaced under the lock, whose records
+// went with it. No line, no count, and the grant is gone.
+void test_p9_closer_closer_refused_unlock_is_answered(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct uo u = {0};
+    bool opened = uo_open(&u);
+    int  trc = 1;
+    bool started = false, quiet = false, held_after = true;
+    u32  nlock0 = 0, nlock_end = 0;
+    struct p9_closer_stats st = base;
+    if (opened) {
+        trc = uo_take(&u);
+        nlock0 = uo_nlock();
+        spoor_ref(u.f);                          // the reference that keeps it alive
+        g_uo_dying_rc = 1;
+        g_rec_a.fail_unlock_ecode = T_E_STALE;
+        g_rec_a.fail_unlocks      = 1;
+        started = test_dying_start(&g_uo_dying, uo_dying_close, u.f, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
+            TEST_YIELD_UNTIL_SOFT(uo_nlock() > nlock0 && closer_quiet());
+            if (test_dying_done(&g_uo_dying)) test_dying_reap(&g_uo_dying);
+        }
+        quiet      = closer_quiet();
+        nlock_end  = uo_nlock() - nlock0;
+        held_after = dev9p.lock_held(u.f);
+        st         = closer_now();
+        g_rec_a.fail_unlocks = 0;
+        spoor_clunk(u.f);                        // the extra reference
+    }
+    uo_finish(&u, quiet && !g_uo_dying.proc);   // a closer still running keeps the leg
+
+    TEST_ASSERT(opened, "a walked file on its own session");
+    TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_EXPECT_EQ((u64)(s64)g_uo_dying_rc, 0, "its close returns at once");
+    TEST_EXPECT_EQ(nlock_end, 1u, "the closer's one unlock reached the server, which refused it");
+    TEST_EXPECT_EQ(st.unlocks_lost, base.unlocks_lost, "a refusal is no loss: nothing reported");
+    TEST_ASSERT(!held_after, "and the grant is gone");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "one close job ran");
+    TEST_ASSERT(quiet, "the pool is quiet again");
+}
+
+// A close's whole-file unlock through a Proc's lock owner first learns the
+// identity of the file closed (handle.c, lock_owners_on_close). A Tgetattr lost
+// to the same shortage would lose that unlock one round trip earlier, so it is
+// sent again too.
+void test_p9_closer_lock_ident_waits_out_a_reply_oom(void) {
+    struct uo u = {0};
+    bool opened = uo_open(&u);
+    int  prc = 1;
+    u32  ctl_ga = 1;
+    u8   ident0 = 0xff, ident_end = DEV9P_IDENT_UNKNOWN;
+    struct uo_out o = {0};
+    if (opened) {
+        struct p9_client *c = u.a->client;
+        struct dev9p_priv *fp = (struct dev9p_priv *)u.f->aux;
+        ident0 = __atomic_load_n(&fp->lock_ident, __ATOMIC_ACQUIRE);
+        // CONTROL: the starvation reaches a Tgetattr's send.
+        struct p9_attr at;
+        u32 g0 = uo_ngetattr();
+        uo_set_cap(c, UO_STARVED);
+        prc = p9_client_getattr(c, u.fid, P9_GETATTR_GEN, &at);
+        uo_set_cap(c, u.cap0);
+        ctl_ga = uo_ngetattr() - g0;
+
+        uo_starve_and_feed(&u, UO_IDENT, &o);
+        ident_end = __atomic_load_n(&fp->lock_ident, __ATOMIC_ACQUIRE);
+    }
+    uo_finish(&u, !o.thread || o.joined);
+
+    TEST_ASSERT(opened, "a walked file on its own session");
+    TEST_EXPECT_EQ((u32)ident0, (u32)DEV9P_IDENT_UNKNOWN,
+                   "CONTROL: the walked file's identity is not known yet");
+    TEST_EXPECT_EQ((u64)(s64)prc, (u64)(s64)-P9_E_IO,
+                   "CONTROL: a Tgetattr with no reply buffer fails");
+    TEST_EXPECT_EQ(ctl_ga, 0u, "CONTROL: and never reaches the server");
+    TEST_ASSERT(o.thread, "a kernel thread");
+    TEST_ASSERT(o.waited, "the identity learn waits, sending again, while no buffer can be had");
+    TEST_ASSERT(o.joined, "and returns once it can be had");
+    TEST_EXPECT_EQ(o.ngetattr_starved, 0u, "nothing reached the server meanwhile");
+    TEST_EXPECT_EQ((u64)(s64)o.rc, 0, "then it is answered");
+    TEST_EXPECT_EQ(o.ngetattr_end, 1u, "one Tgetattr reached the server");
+    TEST_ASSERT(ident_end != DEV9P_IDENT_UNKNOWN, "and the file's identity is known");
+}
+
+// The wait ends when the session dies, with no buffer ever had: the server drops
+// the fid's locks with the session, and nothing could send the unlock now.
+void test_p9_closer_unlock_ends_when_its_session_dies(void) {
+    struct uo u = {0};
+    bool opened = uo_open(&u);
+    bool thread = false, waited = false, returned = false, joined = false;
+    u32  nlock_end = 1;
+    int  rc = 1;
+    if (opened) {
+        struct p9_client *c = u.a->client;
+        g_uo_spoor  = u.f;
+        g_uo_rc     = 1;
+        g_uo_done   = false;
+        g_uo_exited = false;
+        g_uo_mode   = UO_UNLOCK;
+        u32 r0 = uo_resends(c);
+        uo_set_cap(c, UO_STARVED);
+        struct Thread *t = test_kthread_create(uo_entry);
+        thread = t != NULL;
+        if (t) {
+            ready(t);
+            TEST_YIELD_UNTIL_SOFT(uo_resends(c) >= r0 + 2 ||
+                                  __atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE));
+            waited = uo_resends(c) >= r0 + 2 &&
+                     !__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE);
+            p9_client_mark_devgone(c);
+            TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE));
+            returned = __atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE);
+            if (returned) joined = test_kthread_join_free(t, &g_uo_exited);
+        }
+        rc        = g_uo_rc;
+        nlock_end = uo_nlock();
+        uo_set_cap(c, u.cap0);
+    }
+    uo_finish(&u, !thread || joined);
+
+    TEST_ASSERT(opened, "a walked file on its own session");
+    TEST_ASSERT(thread, "a kernel thread");
+    TEST_ASSERT(waited, "CONTROL: the unlock is waiting, sending again, when the session dies");
+    TEST_ASSERT(returned, "the session's death ends the wait");
+    TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-T_E_IO, "the unlock answers EIO");
+    TEST_EXPECT_EQ(nlock_end, 0u, "nothing reached the server");
 }

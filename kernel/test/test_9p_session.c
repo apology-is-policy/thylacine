@@ -17,68 +17,6 @@
 #include <thylacine/9p_wire.h>
 #include <thylacine/types.h>
 
-void test_9p_session_init_destroy(void);
-void test_9p_session_version_handshake(void);
-void test_9p_session_attach_handshake(void);
-void test_9p_session_walk_round_trip(void);
-void test_9p_session_clunk_round_trip(void);
-void test_9p_session_clunk_send_time_unbinds(void);
-void test_9p_session_dispatch_rlerror(void);
-void test_9p_session_walk_to_root_refused(void);
-void test_9p_session_walk_to_bound_fid_refused(void);
-void test_9p_session_walk_from_unbound_fid_refused(void);
-void test_9p_session_clunk_root_refused(void);
-void test_9p_session_clunk_with_inflight_on_fid_refused(void);
-void test_9p_session_fid_after_clunk_refused(void);
-void test_9p_session_dispatch_wrong_tag_rejected(void);
-void test_9p_session_dispatch_wrong_type_rejected(void);
-void test_9p_session_close_with_inflight_refused(void);
-void test_9p_session_state_gate_send_walk_before_open(void);
-void test_9p_session_walk_reply_overcount(void);
-void test_9p_session_mutates_mark(void);
-void test_9p_session_mutates_kinds(void);
-void test_9p_session_lopen_round_trip(void);
-void test_9p_session_lcreate_round_trip(void);
-void test_9p_session_read_round_trip(void);
-void test_9p_session_write_round_trip(void);
-void test_9p_session_lopen_with_inflight_on_fid_refused(void);
-void test_9p_session_read_permits_concurrent(void);
-void test_9p_session_io_from_unbound_fid_refused(void);
-void test_9p_session_io_before_open_refused(void);
-void test_9p_session_getattr_round_trip(void);
-void test_9p_session_setattr_round_trip(void);
-void test_9p_session_readdir_round_trip(void);
-void test_9p_session_statfs_round_trip(void);
-void test_9p_session_weft_round_trip(void);
-void test_9p_session_weftio_round_trip(void);
-void test_9p_session_fsync_round_trip(void);
-void test_9p_session_setattr_with_inflight_on_fid_refused(void);
-void test_9p_session_getattr_permits_concurrent(void);
-void test_9p_session_meta_from_unbound_fid_refused(void);
-void test_9p_session_symlink_round_trip(void);
-void test_9p_session_mknod_round_trip(void);
-void test_9p_session_rename_round_trip(void);
-void test_9p_session_readlink_round_trip(void);
-void test_9p_session_link_round_trip(void);
-void test_9p_session_mkdir_round_trip(void);
-void test_9p_session_renameat_round_trip(void);
-void test_9p_session_unlinkat_round_trip(void);
-void test_9p_session_rename_with_inflight_on_fid_refused(void);
-void test_9p_session_unlinkat_permits_concurrent(void);
-void test_9p_session_mutation_from_unbound_fid_refused(void);
-void test_9p_session_flush_reclaims_both(void);
-void test_9p_session_late_reply_does_not_free_awaiting_flush(void);
-void test_9p_session_abort_unsent_reclaims_tag(void);
-void test_9p_session_flush_rollback_restores_victim(void);
-void test_9p_session_clunk_retract_after_peer_fill(void);
-void test_9p_session_flushed_walk_late_reply_binds(void);
-void test_9p_session_flushed_reply_honoured_for_waiting_owner(void);
-void test_9p_session_flush_retract_restores_live_op(void);
-void test_9p_session_flush_owner_waits_keeps_fid_live(void);
-void test_9p_session_flush_names_no_fid(void);
-void test_9p_session_flush_headroom_grows_table(void);
-void test_9p_session_sync_owner_index(void);
-
 // 4 KiB scratch buffer.
 static u8 g_buf[4096];
 
@@ -234,10 +172,23 @@ void test_9p_session_version_handshake(void) {
     TEST_EXPECT_EQ((u64)s.negotiated_msize, (u64)8192, "negotiated msize = server's smaller value");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TVERSION, "result kind = TVERSION");
     TEST_EXPECT_EQ((u64)r.version_len, (u64)8, "version string len");
+
+    // AS-R1: syntax alone is not protocol agreement. Rejection precedes
+    // VERSIONED publication and applies to legacy and private clients alike.
+    p9_session_init(&s, 0, 16384);
+    len = synth_rversion(g_buf, sizeof(g_buf), 8192);
+    g_buf[len - 1] = 'M';  // 9P2000.M is not implemented
+    rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
+    TEST_EXPECT_EQ(rc, -1, "unsupported dialect refused");
+    TEST_EXPECT_EQ((u64)s.state, (u64)P9_SESS_INIT, "bad dialect leaves INIT");
+    len = synth_rversion(g_buf, sizeof(g_buf), 0);
+    rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
+    TEST_EXPECT_EQ(rc, -1, "zero msize refused");
+    TEST_EXPECT_EQ((u64)s.state, (u64)P9_SESS_INIT, "bad msize leaves INIT");
 }
 
 void test_9p_session_attach_handshake(void) {
-    struct p9_session s;
+    static struct p9_session s;      // under the 8192-byte frame bound
     p9_session_init(&s, /*root_fid=*/0, 8192);
 
     // Drive Tversion + Rversion.
@@ -789,7 +740,7 @@ void test_9p_session_flush_owner_waits_keeps_fid_live(void) {
 }
 
 void test_9p_session_clunk_round_trip(void) {
-    struct p9_session s;
+    static struct p9_session s;      // under the 8192-byte frame bound
     drive_session_open(&s, /*root_fid=*/0);
     // Walk + bind fid 7.
     int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 7, 1, g_wnames, g_wlens);
@@ -2127,7 +2078,7 @@ static u32 fill_op_share(struct p9_session *s, u32 n, u16 *first) {
 // the flush-less abandon the headroom exists to prevent.
 void test_9p_session_flush_headroom_grows_table(void) {
     const u32 share = P9_TAG_CHUNK;
-    struct p9_session s;
+    static struct p9_session s;      // two would nearly fill a thread stack
     TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
     s.ops_max = share;
     u16 first = P9_NOTAG;
@@ -2145,7 +2096,7 @@ void test_9p_session_flush_headroom_grows_table(void) {
     u64 after = p9_session_inflight(&s);
     p9_session_destroy(&s);
 
-    struct p9_session c;
+    static struct p9_session c;
     TEST_EXPECT_EQ(drive_session_open(&c, 0), 0, "open (control)");
     c.ops_max   = share;
     c.tag_limit = share;
@@ -2163,6 +2114,78 @@ void test_9p_session_flush_headroom_grows_table(void) {
     TEST_EXPECT_EQ(after, (u64)(share - 1), "and frees the flush and its victim");
     TEST_EXPECT_EQ((u64)cheld, (u64)share, "control: the share filled");
     TEST_ASSERT(cflen < 0, "control: capped at the share, the Tflush finds no tag");
+}
+
+// A session whose owner reserved its tags up front never grows again: past them, with
+// the op share wide open, there is no tag and no new chunk. One variable away, the same
+// fill on an unreserved table grows it, so the fill does reach the point that allocates.
+void test_9p_session_reserved_tags_cap_the_table(void) {
+    const u32 tags = P9_TAG_CHUNK + 1u;
+    const u32 cap  = 2u * P9_TAG_CHUNK;
+    static struct p9_session s;      // under the 8192-byte frame bound
+    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+    int reserved = p9_session_reserve_tags(&s, tags);
+    u32 chunks = s.n_chunks, limit = s.tag_limit;
+    s.ops_max = cap + 1u;
+    u16 first = P9_NOTAG;
+    u32 held = fill_op_share(&s, cap, &first);
+    bool none = !p9_session_has_free_tag(&s);
+    u32 after = s.n_chunks;
+    bool too_many = p9_session_reserve_tags(&s, P9_TAG_LIMIT + 1u) != 0;
+    p9_session_destroy(&s);
+
+    struct p9_session c;
+    TEST_EXPECT_EQ(drive_session_open(&c, 0), 0, "open (control)");
+    c.ops_max = cap + 1u;
+    u16 cfirst = P9_NOTAG;
+    u32 cheld = fill_op_share(&c, cap, &cfirst);
+    bool cfree = p9_session_has_free_tag(&c);
+    u32 cafter = c.n_chunks;
+    p9_session_destroy(&c);
+
+    TEST_EXPECT_EQ(reserved, 0, "the reservation succeeds");
+    TEST_EXPECT_EQ((u64)chunks, 2ull, "one tag past a chunk allocates one more");
+    TEST_EXPECT_EQ((u64)limit, (u64)cap, "and caps the table at what it allocated");
+    TEST_EXPECT_EQ((u64)held, (u64)cap, "every reserved tag is usable");
+    TEST_ASSERT(none, "past them there is no tag");
+    TEST_EXPECT_EQ((u64)after, 2ull, "and no new chunk");
+    TEST_ASSERT(too_many, "a reservation past the tag space refuses");
+    TEST_EXPECT_EQ((u64)cheld, (u64)cap, "control: the fill");
+    TEST_ASSERT(cfree, "control: an unreserved table has another tag");
+    TEST_EXPECT_EQ((u64)cafter, 3ull, "control: on a chunk it grew for it");
+}
+
+// A reservation of the whole tag space allocates the chunk holding 0xFFFF, NOTAG, which
+// names no request; the table still stops below it, as an unreserved one does: filled,
+// it holds a request on every tag below NOTAG, and past them neither an op nor a Tflush
+// finds a tag. One variable away, a reservation a chunk short caps at its own chunk's end.
+void test_9p_session_reserved_tags_never_admit_notag(void) {
+    static struct p9_session s;      // under the 8192-byte frame bound
+    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+    int reserved = p9_session_reserve_tags(&s, P9_TAG_LIMIT);
+    u32 chunks = s.n_chunks, limit = s.tag_limit;
+    s.ops_max = P9_TAG_LIMIT + 1u;   // the share never refuses first: only the table can
+    u16 first = P9_NOTAG;
+    u32 held = fill_op_share(&s, P9_TAG_LIMIT + 1u, &first);
+    bool no_op = !p9_session_has_free_tag(&s);
+    bool no_flush = !p9_session_has_flush_tag(&s);
+    p9_session_destroy(&s);
+
+    static struct p9_session c;
+    TEST_EXPECT_EQ(drive_session_open(&c, 0), 0, "open (control)");
+    int creserved = p9_session_reserve_tags(&c, P9_TAG_LIMIT - P9_TAG_CHUNK);
+    u32 cchunks = c.n_chunks, climit = c.tag_limit;
+    p9_session_destroy(&c);
+
+    TEST_EXPECT_EQ(reserved, 0, "premise: the whole tag space reserves");
+    TEST_EXPECT_EQ((u64)chunks, (u64)P9_TAG_CHUNKS, "premise: every chunk, the last holding 0xFFFF");
+    TEST_EXPECT_EQ((u64)limit, (u64)P9_NOTAG, "the table stops below NOTAG");
+    TEST_EXPECT_EQ((u64)held, (u64)P9_TAG_LIMIT, "every tag below NOTAG takes a request, NOTAG none");
+    TEST_ASSERT(no_op && no_flush, "past them neither an op nor a Tflush finds a tag");
+    TEST_EXPECT_EQ(creserved, 0, "control: a reservation a chunk short");
+    TEST_EXPECT_EQ((u64)cchunks, (u64)(P9_TAG_CHUNKS - 1u), "control: one chunk fewer");
+    TEST_EXPECT_EQ((u64)climit, (u64)((P9_TAG_CHUNKS - 1u) * P9_TAG_CHUNK),
+                   "control: caps at its own chunk's end");
 }
 
 // The reader handoff walks only the entries a sync waiter owns, skipping every

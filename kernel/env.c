@@ -30,9 +30,11 @@
 // Every Env is made by env_alloc and freed by env_destroy, so this is exact.
 static u64 g_env_live;
 
+#ifdef KERNEL_TESTS
 u64 env_live_count(void) {
     return __atomic_load_n(&g_env_live, __ATOMIC_RELAXED);
 }
+#endif // KERNEL_TESTS
 
 static struct EnvEntry *env_table_alloc(int cap) {
     return (struct EnvEntry *)kmalloc(sizeof(struct EnvEntry) * (size_t)cap, KP_ZERO);

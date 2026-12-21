@@ -67,6 +67,21 @@ struct t_file_lock; // <thylacine/syscall.h>; SYS_FILE_LOCK's TEST answer
 extern struct Walkqid dev_walk_attrs_unsupported;
 #define DEV_WALK_ATTRS_UNSUPPORTED (&dev_walk_attrs_unsupported)
 
+// Why a walk failed. Dev.walk and Dev.walk_attrs answer NULL with no errno of their
+// own, so a Dev with a reason other than "no such name" records it with
+// dev_walk_failed(-errno) just before that NULL, and a caller that reports errnos goes
+// through dev_walk or dev_walk_attrs, whose *why is the reason as a T_E_* code, or 0 for
+// a plain miss (ERRORS.md ER-2). The reason is read as the Dev returns, ahead of any
+// cleanup that could walk again.
+struct Spoor;
+struct t_stat;
+void dev_walk_failed(int rc);
+struct Walkqid *dev_walk(struct Spoor *c, struct Spoor *nc, const char **name, int nname,
+                         int *why);
+struct Walkqid *dev_walk_attrs(struct Spoor *c, struct Spoor *nc, const char **names,
+                               const size_t *name_lens, int nname, struct t_stat *sts,
+                               int *why);
+
 // The Plan 9 Dev vtable. ARCH §9.2 verbatim with C99 const additions on
 // input strings (read-only inputs that were `char *` in 9front; we
 // preserve the original typing for buffer params + `void *`/`u8 *` for
@@ -122,18 +137,22 @@ struct Dev {
     // `.stat_native != NULL` and the inference turned out to be wrong.
     bool         may_back_exec;
 
-    // no_file_mapping -- this Dev's files back no file mapping (mmap, its
-    // MAP_FIXED twin, burrow_map_file): both mapping cores refuse it with
-    // -T_E_NODEV, Linux's answer for a file whose driver has no mmap, after the
-    // argument, handle and exec checks (an exec request answers the exec floor's
-    // -T_E_PERM first: Linux checks noexec before mmap). A mapping is served
-    // from the Image cache, keyed on (dc, devno, qid.path, qid.vers) and holding
-    // a Spoor reference for as long as the entry is cached, so a file whose content
-    // changes without a qid.vers bump can serve old bytes to a later mapping,
-    // and whatever the Spoor keeps alive outlives every handle. devenv sets it:
-    // a variable has no version, any holder may write it, and its open Spoor
-    // holds the Env it was opened in.
-    bool         no_file_mapping;
+    // may_back_mapping -- this Dev's files may back a file mapping (mmap, its
+    // MAP_FIXED twin, burrow_map_file). Every other Dev's files are refused by
+    // both mapping cores with -T_E_NODEV, Linux's answer for a file whose driver
+    // has no mmap, after the argument, handle and exec checks (an exec request
+    // answers the exec floor's -T_E_PERM first: Linux checks noexec before mmap).
+    // Only a Dev whose files are sized content may opt in: dev9p and devramfs.
+    // Opt-in, as may_back_exec is, because a Dev whose open Spoor keeps state
+    // alive (a /ctl/procs snapshot, a pipe ring, a /srv connection, an /env
+    // variable's Env) or whose bytes depend on the reader must never be
+    // mappable by forgetting a flag (vote 113). Whether a mapping is shared
+    // through the Image cache is a second question, asked per file of
+    // content_versioned below: dev9p reaches every userspace 9P server, and a
+    // session that has not proven itself a versioned content server maps
+    // privately (vote 114). A Dev that backs exec backs mappings too;
+    // dev_register enforces it.
+    bool         may_back_mapping;
 
     // devno_per_walker -- this Dev's walk stamps a devno that depends on WHO is
     // walking rather than on the instance walked (devenv: the calling Proc's
@@ -164,7 +183,8 @@ struct Dev {
     //                              ignores it and returns a fresh Spoor
     //                              inside the Walkqid. Walkqid->nqid
     //                              tells the caller how many components
-    //                              succeeded.
+    //                              succeeded. NULL with no dev_walk_failed
+    //                              reads as "no such name".
     //   stat(c, dp, n) — write 9P stat to dp[0:n]; returns bytes
     //                    written or -1 on failure.
     //   stat_native(c, out) — Thylacine-native fstat surface (P6-pouch-
@@ -237,7 +257,7 @@ struct Dev {
     //     no fid binds on either end (dev9p sends newfid=P9_NOFID), and
     //     w->spoor == NULL always. The 1-RPC stat.
     //   - NULL return: the walk failed at the FIRST component (or transport /
-    //     OOM). Nothing bound; nc untouched.
+    //     OOM), with its reason in dev_walk_failed. Nothing bound; nc untouched.
     struct Walkqid *(*walk_attrs)(struct Spoor *c, struct Spoor *nc,
                                   const char **names, const size_t *name_lens,
                                   int nname, struct t_stat *sts);
@@ -267,6 +287,10 @@ struct Dev {
     //     stale, OOM, wire failure). Nothing is bound and nothing is revealed
     //     to the caller; sts may be scribbled. The caller proceeds with the
     //     normal walk + open path, whose outcome is the observable one.
+    //   - NULL after dev_walk_failed(-errno): the open must not go on (dev9p:
+    //     a write-behind leg ended by a caught note or a death, LARDER-DESIGN
+    //     12.6), and the caller fails it with that errno. The caller zeroes the
+    //     thread's walk_errno before the call.
     struct Spoor *(*open_cached)(struct Spoor *c, const char *const *names,
                                  const size_t *name_lens, int nname,
                                  struct t_stat *sts);
@@ -337,6 +361,11 @@ struct Dev {
     //                        end-of-directory). NULL slot => SYS_READDIR
     //                        returns -1 (not a readdir-able directory).
     int            (*fsync)(struct Spoor *c, u32 datasync);
+    // fsync_report(c) -- what a Loom FSYNC whose Tfsync succeeded is told: 0, or
+    //   the negative errno of a lost run c's open has not been told of, once
+    //   (LARDER-DESIGN 12.6, vote M32). Called under the 9P client's lock: it
+    //   takes only a leaf lock and never blocks. NULL-permitted: told nothing.
+    int            (*fsync_report)(struct Spoor *c);
     long           (*readdir)(struct Spoor *c, void *buf, long n, s64 off);
 
     // Rename + unlink (FS-mutation foundation FS-gamma; IDENTITY-DESIGN.md
@@ -387,6 +416,16 @@ struct Dev {
     // session published. NULL-permitted: a NULL slot is never remote.
     bool           (*remote)(struct Spoor *c);
 
+    // content_versioned(c) -- are c's bytes versioned content, changed only
+    // with a qid.vers bump and the same for every reader of c's session? Then
+    // one Image of it may be shared between mappers and kept cached past its
+    // last unmap. Otherwise each mapping of it gets its own Burrow, never
+    // cached, which holds c only as long as a mapping does (vote 114; Linux
+    // holds a mapped file exactly as long as the mapping). NULL-permitted: a
+    // NULL slot is never versioned. Read lock-free; an answer may move from
+    // false to true, never back.
+    bool           (*content_versioned)(struct Spoor *c);
+
     // File locks (B-3h; ARCH 9.6.11). The lock state lives in the file's
     // server; these slots only forward to it. The first four are NULL-permitted
     // together: a Dev with no .lock answers SYS_FILE_LOCK -T_E_NOLCK. Each
@@ -395,7 +434,12 @@ struct Dev {
     //   lock(c, type, start, len, test) -- act as the owner c names: take
     //     (SYS_FILE_LOCK_RD / _WR) or drop (_UN) the range on c's own fid, or,
     //     with `test` non-NULL, ask without changing anything and fill *test.
-    //     Never waits: a conflict is -T_E_AGAIN, and the caller retries. A
+    //     Never waits on a conflict: it is -T_E_AGAIN, and the caller retries.
+    //     An unlock that could not be sent for want of memory is sent again,
+    //     after a wait only a death ends, until the server answers it or drops
+    //     the owner's locks anyway (a dead session); in an exit's close it is
+    //     sent once, and what it owes goes to a closer while another reference
+    //     holds the open, and otherwise with the fid's clunk. A
     //     granted take leaves c reading what the server holds (lock-to-unlock
     //     consistency); every set-lock sends only after c's staged writes land,
     //     since an unlock and a conversion each give something up.
@@ -407,7 +451,10 @@ struct Dev {
     //     under the handle-table spinlock: it must not block. It may answer by
     //     what the two Spoors already know of their files.
     //   lock_sync(c, how) -- DEV_LOCK_SYNC_RELEASE: land c's staged writes
-    //     before a set-lock on its file, by any open of it in the Proc. DEV_LOCK_SYNC_ACQUIRE: from now
+    //     before a set-lock on its file, by any open of it in the Proc;
+    //     -T_E_INTR, the thread's note_call_unwound still set, when a caught
+    //     note cancelled the flush (the run stays staged; a lock call then
+    //     answers EINTR). DEV_LOCK_SYNC_ACQUIRE: from now
     //     on c reads what the server holds (dev9p: a cached open leaves its
     //     snapshot); asked before a take on c's file, and a failure refuses
     //     the take.
@@ -526,6 +573,7 @@ extern struct Dev devenv;         // dc='E'  — /env per-Proc environment (G15,
 // test would let a server-backed fd impersonate the console.
 bool spoor_is_console(struct Spoor *sp);
 
+#ifdef KERNEL_TESTS
 // devramfs diagnostics (used by tests).
 int  devramfs_entry_count(void);       // loaded archive entries: files and directories
 int  devramfs_root_child_count(void);  // entries whose parent is the root
@@ -533,6 +581,7 @@ int  devramfs_synth_dir_count(void);   // count of synthetic mount-point dirs (s
 bool devramfs_initialized(void);
 int  devramfs_skipped_count(void);     // archive entries the load could not place
 bool devramfs_truncated(void);         // the archive overflowed the entry table
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // Shared helpers for leaf-file Devs (P4-B).
@@ -546,8 +595,8 @@ bool devramfs_truncated(void);         // the archive overflowed the entry table
 // dev_simple_attach: spoor_alloc + populate qid (path=0, vers=0, type
 // = the dev's qtype — typically QTFILE for a single-file leaf).
 //
-// dev_simple_open: mark COPEN + record the omode. Returns c on success,
-// NULL if c is NULL.
+// dev_simple_open: mark COPEN, record the omode and start the cursor at 0
+// (Plan 9 devopen). Returns c on success, NULL if c is NULL.
 //
 // dev_simple_close: clear COPEN. Per-Dev close hooks that need to
 // release aux state should call dev_simple_close last.
@@ -575,6 +624,7 @@ void dev_init(void);
 // by name will find it after this call returns.
 int dev_register(struct Dev *d);
 
+#ifdef KERNEL_TESTS
 // Look up a registered Dev by its device character. Returns NULL if no
 // dev matches. Linear scan; v1.0 cost is negligible (< 16 entries).
 struct Dev *dev_lookup_by_dc(int dc);
@@ -586,6 +636,7 @@ struct Dev *dev_lookup_by_name(const char *name);
 // Number of Devs registered (excluding the sentinel). Tests use this to
 // verify boot-time registration count.
 int dev_count(void);
+#endif // KERNEL_TESTS
 
 // spoor_open_errno — the cause a FAILED `Dev.open` left on `c`, dispatched by
 // the Spoor's Dev. Returns a value in [-4095,-2], or -1 when the Dev has no

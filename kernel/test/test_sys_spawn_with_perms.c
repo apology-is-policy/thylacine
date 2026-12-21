@@ -48,42 +48,7 @@
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
-
-extern int sys_spawn_with_perms_for_proc(struct Proc *p,
-                                         const char *name, size_t name_len,
-                                         const u32 *fds, u32 fd_count,
-                                         caps_t cap_mask, u32 perm_flags);
-
-// A-5b #827b: the per-bit grant gate, exported so the decision can be driven
-// directly on synthetic Procs (decoupled from the heavyweight spawn body).
-extern int spawn_perm_grant_check(struct Proc *p, u32 perm_flags);
-
-// LS-5: the perm-application helper (the bit->action mapping both spawn thunks
-// run) + the console-owner accessor, exported so the owner-set WIRING can be
-// driven deterministically — a real spawn races the child's fast exit clearing
-// g_console_owner, so the wiring is unobservable through a full spawn.
-extern void apply_spawn_perms(struct Proc *p, u32 perm_flags);
-extern struct Proc *proc_test_console_owner(void);
-
-void test_sys_spawn_with_perms_zero_perm_is_spawn_full(void);
-void test_sys_spawn_with_perms_console_attached_grants_may_post(void);
-void test_sys_spawn_with_perms_rejects_non_console_attached_parent(void);
-void test_sys_spawn_with_perms_rejects_unknown_perm_bits(void);
-void test_sys_spawn_with_perms_holder_delegates_may_post(void);
-void test_sys_spawn_with_perms_console_trusted_not_delegable(void);
-void test_sys_spawn_with_perms_console_owner_grant_gate(void);
-void test_sys_spawn_with_perms_console_owner_set_wiring(void);
-void test_sys_spawn_with_perms_seat_roles(void);
-
-extern void proc_test_seat_reset(void);
-// (U) F1: the I-39 debug-authority predicate, so the NOTRACE arm can assert the
-// CONSEQUENCE of the stamp and not merely that a bit landed in a word.
-// The seal's one-way setters (kernel/syscall.c); the test drives their re-enable
-// refusal directly (devproc's image gate is pinned in test_devproc.c).
-extern int sys_set_dumpable_for_proc(struct Proc *p, u32 dumpable);
-extern int sys_set_traceable_for_proc(struct Proc *p, u32 traceable);
-extern bool devproc_debug_authorized(const struct Proc *caller,
-                                     const struct Proc *target);
+#include <thylacine/devproc.h>
 
 static void drain_zombies(void) {
     int status = 0;
@@ -176,6 +141,36 @@ void test_sys_spawn_with_perms_rejects_non_console_attached_parent(void) {
     TEST_EXPECT_EQ(rc, -1,
         "perm_flags set + parent not console-attached → -1");
 
+    unprivileged->caps |= CAP_POST_SERVICE | CAP_TCB_DIAL | CAP_SET_IDENTITY;
+    proc_mark_console_attached(unprivileged);
+    TEST_EXPECT_EQ(spawn_perm_grant_check(unprivileged, SPAWN_PERM_SESSION_REGISTRY), -1,
+        "console and capabilities do not mint factory role");
+    struct Proc *valid_parent = current_thread()->proc;
+    TEST_ASSERT(!proc_may_create_srv_registry(valid_parent), "boot test caller lacks factory role");
+    caps_t parent_caps = valid_parent->caps;
+    valid_parent->caps |= CAP_SET_IDENTITY;
+    TEST_EXPECT_EQ(sys_spawn_with_perms_for_proc(valid_parent, "hello", 5,
+        NULL, 0, CAP_NONE, SPAWN_PERM_SESSION_REGISTRY), -1,
+        "legacy permission spawn refuses factory delegation");
+    TEST_EXPECT_EQ(sys_spawn_full_argv_for_proc(valid_parent, "hello", 5,
+        NULL, 0, 0, NULL, 0, CAP_NONE, SPAWN_PERM_SESSION_REGISTRY), -1,
+        "argv spawn refuses factory delegation");
+    TEST_EXPECT_EQ(sys_spawn_full_argv_debug_for_proc(valid_parent, "hello", 5,
+        NULL, 0, 0, NULL, 0, CAP_NONE, SPAWN_PERM_SESSION_REGISTRY,
+        true, 1000, 1000, NULL, 0, NULL, 0, 0, 0), -1,
+        "identity/budget/phenotype/debug spawn core refuses factory delegation");
+    valid_parent->caps = parent_caps;
+    proc_mark_session_registry(unprivileged);
+    TEST_EXPECT_EQ(spawn_perm_grant_check(unprivileged, SPAWN_PERM_SESSION_REGISTRY), 0,
+        "explicit factory holder delegates");
+    struct Proc *child = proc_alloc();
+    TEST_ASSERT(child, "factory stamp target");
+    apply_spawn_perms(child, 0);
+    TEST_ASSERT(!proc_may_create_srv_registry(child), "ordinary spawn has no factory role");
+    apply_spawn_perms(child, SPAWN_PERM_SESSION_REGISTRY);
+    TEST_ASSERT(proc_may_create_srv_registry(child), "explicit spawn stamps factory role");
+    child->state = PROC_STATE_ZOMBIE;
+    proc_free(child);
     // Clean up the throwaway Proc.
     unprivileged->state = PROC_STATE_ZOMBIE;
     proc_free(unprivileged);
@@ -260,10 +255,9 @@ void test_sys_spawn_with_perms_console_trusted_not_delegable(void) {
         "console-attached grants both bits");
 }
 
-// LS-5 (P1 console owner): SPAWN_PERM_CONSOLE_OWNER is gated the SAME way as
-// MAY_POST_SERVICE (a console-attached granter OR a Proc that already holds
-// MAY_POST_SERVICE), so trusted /sbin/login -- holding the bit from joey --
-// confers console ownership on the session shell. But it is NOT a back door to
+// LS-5 (P1 console owner): SPAWN_PERM_CONSOLE_OWNER takes a console-attached
+// granter OR the session factory's role, so trusted /sbin/login -- holding the role
+// from joey -- confers console ownership on the session shell. But it is NOT a back door to
 // CONSOLE_TRUSTED: a mere holder still cannot grant console-trust (I-27).
 void test_sys_spawn_with_perms_console_owner_grant_gate(void) {
     drain_zombies();
@@ -277,20 +271,34 @@ void test_sys_spawn_with_perms_console_owner_grant_gate(void) {
     TEST_EXPECT_EQ(spawn_perm_grant_check(holder, SPAWN_PERM_CONSOLE_OWNER), -1,
         "non-attached non-holder cannot grant CONSOLE_OWNER");
 
-    // A MAY_POST_SERVICE holder (trusted /sbin/login) confers CONSOLE_OWNER --
-    // gated identically to MAY_POST_SERVICE.
+    // Posting a service names no shell: OS servers hold that bit.
     proc_mark_may_post_service(holder);
+    TEST_EXPECT_EQ(spawn_perm_grant_check(holder, SPAWN_PERM_CONSOLE_OWNER), -1,
+        "a MAY_POST_SERVICE holder does not confer CONSOLE_OWNER");
+
+    // The session factory (trusted /sbin/login) does.
+    proc_mark_session_registry(holder);
     TEST_EXPECT_EQ(spawn_perm_grant_check(holder, SPAWN_PERM_CONSOLE_OWNER), 0,
-        "a MAY_POST_SERVICE holder confers CONSOLE_OWNER (LS-5 trusted login)");
+        "the session factory confers CONSOLE_OWNER (LS-5 trusted login)");
     TEST_EXPECT_EQ(spawn_perm_grant_check(holder,
         SPAWN_PERM_MAY_POST_SERVICE | SPAWN_PERM_CONSOLE_OWNER), 0,
-        "the holder confers MAY_POST_SERVICE + CONSOLE_OWNER together");
+        "the factory confers MAY_POST_SERVICE + CONSOLE_OWNER together");
 
     // CONSOLE_OWNER never unlocks CONSOLE_TRUSTED for a mere holder (I-27): the
     // SAK/elevation anchor stays console-attach-only.
     TEST_EXPECT_EQ(spawn_perm_grant_check(holder,
         SPAWN_PERM_CONSOLE_OWNER | SPAWN_PERM_CONSOLE_TRUSTED), -1,
         "CONSOLE_OWNER does not unlock CONSOLE_TRUSTED for a holder (I-27)");
+
+    // The same holder as the compositor warden designates (ARCH 8.3): it confers nothing.
+    // It keeps the factory's role here, so only the designation can be what refuses.
+    __atomic_fetch_or(&holder->proc_flags, PROC_FLAG_SEAT_CLIENT, __ATOMIC_RELEASE);
+    TEST_EXPECT_EQ(spawn_perm_grant_check(holder, SPAWN_PERM_CONSOLE_OWNER), -1,
+        "a designated compositor does not confer CONSOLE_OWNER");
+    TEST_EXPECT_EQ(spawn_perm_grant_check(holder, SPAWN_PERM_MAY_POST_SERVICE), -1,
+        "nor MAY_POST_SERVICE");
+    TEST_EXPECT_EQ(spawn_perm_grant_check(holder, 0u), 0,
+        "and a spawn asking for nothing is still allowed");
 
     holder->state = PROC_STATE_ZOMBIE;
     proc_free(holder);

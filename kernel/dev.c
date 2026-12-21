@@ -17,6 +17,8 @@
 #include <thylacine/extinction.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
+#include <thylacine/stalk.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 
 #include "../arch/arm64/uart.h"
@@ -60,6 +62,12 @@ int dev_register(struct Dev *d) {
         extinction("dev_register: .wstat_native without .perm_enforced "
                    "(#47: perm_wstat_check is the only wstat authority gate)");
 
+    // An exec image is served from the same Image cache a file mapping is, and
+    // the phenotype maps executable files through the mapping cores: a Dev that
+    // backs exec and refused mappings would be a contradiction (vote 113).
+    if (d->may_back_exec && !d->may_back_mapping)
+        extinction("dev_register: .may_back_exec without .may_back_mapping");
+
     // #98: readiness that lives in a server is all three remote slots or none,
     // and never beside .poll. The poll core calls the release and the arm of any
     // Dev whose snapshot slot it used, so a partial set is a NULL call at the
@@ -90,6 +98,7 @@ int dev_register(struct Dev *d) {
     return idx;
 }
 
+#ifdef KERNEL_TESTS
 struct Dev *dev_lookup_by_dc(int dc) {
     for (int i = 0; i < g_dev_count; i++) {
         if (bestiary[i]->dc == dc) return bestiary[i];
@@ -108,6 +117,7 @@ struct Dev *dev_lookup_by_name(const char *name) {
 int dev_count(void) {
     return g_dev_count;
 }
+#endif // KERNEL_TESTS
 
 // Helper for dev_init's banner — print a small unsigned without going
 // through uart_putdec's u64 widening (cheap enough at boot, but this
@@ -191,12 +201,15 @@ struct Spoor *dev_simple_attach(struct Dev *d, u8 qtype) {
     return c;
 }
 
-// dev_simple_open: mark COPEN + record omode. Idempotent — re-opening
-// an already-open Spoor just updates omode (matches Plan 9 idiom).
+// dev_simple_open: mark COPEN, record omode, and start the cursor at 0 (Plan 9
+// devopen). The Spoor being opened is a walk clone, and spoor_clone copied its
+// source's offset: a directory's readdir cookie, or the place a mounted file's
+// reader had reached.
 struct Spoor *dev_simple_open(struct Spoor *c, int omode) {
     if (!c) return NULL;
     c->flag |= COPEN;
     c->mode = omode;
+    c->offset = 0;
     return c;
 }
 
@@ -227,4 +240,27 @@ s64 spoor_open_errno(struct Spoor *c) {
     if (c->dc == DEV9P_DC) return dev9p_open_errno(c);
     if (c->dc == 's')      return devsrv_open_errno(c);   // devsrv's Dev char
     return -1;
+}
+
+void dev_walk_failed(int rc) {
+    current_thread()->walk_errno = (u16)stalk_err_code(rc);
+}
+
+struct Walkqid *dev_walk(struct Spoor *c, struct Spoor *nc, const char **name, int nname,
+                         int *why) {
+    struct Thread *t = current_thread();
+    t->walk_errno = 0;
+    struct Walkqid *w = c->dev->walk(c, nc, name, nname);
+    *why = w ? 0 : t->walk_errno;
+    return w;
+}
+
+struct Walkqid *dev_walk_attrs(struct Spoor *c, struct Spoor *nc, const char **names,
+                               const size_t *name_lens, int nname, struct t_stat *sts,
+                               int *why) {
+    struct Thread *t = current_thread();
+    t->walk_errno = 0;
+    struct Walkqid *w = c->dev->walk_attrs(c, nc, names, name_lens, nname, sts);
+    *why = w ? 0 : t->walk_errno;
+    return w;
 }

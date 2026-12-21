@@ -128,6 +128,15 @@
 // accidental. POSIX: E2BIG.
 #define T_E_2BIG       7
 
+// Not a runnable image: the file resolved and may be executed, and it is not
+// something this kernel can load. POSIX ENOEXEC. A shell reads it as "run this as
+// a script", so it is never the answer for a read that failed.
+#define T_E_NOEXEC     8
+
+// A good program whose interpreter is no image. POSIX has no name for it; the value is
+// Linux's ELIBBAD. A shell runs ENOEXEC as a script, and this program is not one.
+#define T_E_LIBBAD     80
+
 // No such device -- the BACKING SERVICE/DEVICE ENDPOINT disappeared. The
 // Loom device-gone terminal CQE (MENAGERIE.md section 10, the
 // "T_E_DEVGONE" class): when an in-flight Loom op's 9P session dies
@@ -300,8 +309,15 @@
 // keeps working.
 // ---------------------------------------------------------------------------
 
-// Too many open files -- the per-Proc socket table (VIV_SOCK_MAX) is full, or
-// no handle slot at or above a SYS_HANDLE_DUP_LOWEST floor is free (B-3b).
+// Too many files open in system -- a 9P session's fid table holds only bound
+// fids, so a walk naming a new fid finds no slot and no reply owed would free
+// one (ARCH 21.12). The table is shared by every Proc on the session.
+// POSIX: ENFILE.
+#define T_E_NFILE      23
+
+// Too many open files -- the per-Proc socket table (VIV_SOCK_MAX) is full, no
+// handle slot at or above a SYS_HANDLE_DUP_LOWEST floor is free (B-3b), or
+// SYS_ACCOUNT's CHILD has no slot for its new handle.
 // POSIX: EMFILE.
 #define T_E_MFILE      24
 
@@ -311,9 +327,11 @@
 // a failed TIOCGWINSZ) as "not a tty". POSIX: ENOTTY.
 #define T_E_NOTTY      25
 
-// No space left. Kernel-originated for one cause: a mount into a Territory
-// whose mount table is at its cap (SYS_MOUNT; operator vote 2026-10-19). A
-// server's ENOSPC (a full pool) crosses by value, as it always has.
+// No space left. Kernel-originated for three causes: a mount into a Territory
+// whose mount table is at its cap (SYS_MOUNT; operator vote 2026-10-19), a
+// fixed interaction pool or identifier space exhausted (HI-1), and a memory
+// account's child past the tree's depth (ACCOUNT_CHILD). A server's ENOSPC
+// (a full pool) crosses by value, as it always has.
 // POSIX: ENOSPC.
 #define T_E_NOSPC      28
 
@@ -366,10 +384,40 @@
 // Stale file handle: the file a descriptor names can no longer be reached
 // to act on it. Kernel-originated for a loose cached open (FID-LIFECYCLE
 // 3.3) whose re-walk no longer reaches the same qid.path and generation
-// (renamed away, unlinked or replaced). Signed off with PX-22's ESTALE
+// (renamed away, unlinked or replaced), and for a memory account named by an
+// incarnation that is not its own (SYS_ACCOUNT and the spawn account tail, operator
+// vote 76). Signed off with PX-22's ESTALE
 // (operator vote 2026-10-18 (28)); a server's ESTALE crosses by value.
 // POSIX: ESTALE.
 #define T_E_STALE      116
+
+// Cross-device link: a rename whose two directories are on different
+// devices -- two Devs, or two dev9p sessions. SYS_RENAME answers it
+// before the rename's own Dev op, before a Dev's missing rename slot and
+// before its permission checks, as Linux refuses a cross-mount rename
+// before it asks the file system;
+// a caller like `mv` reads it as "copy, then remove". Loom's RENAMEAT and
+// LINK answer it for a second handle on another session or Dev; a server
+// answers it by value. Kernels before it answered T_E_INVAL (T_E_OPNOTSUPP
+// for a source Dev with no rename slot). Operator vote M15 (2026-11-14).
+// POSIX: EXDEV.
+#define T_E_XDEV       18
+
+// File too large, read-only file system, file name too long: a server's
+// answer, crossing the [-4095,-2] Rlerror passthrough by value long
+// before these names (the Mac app answers EFBIG past its snarf bound and
+// EROFS in a read-only shared folder). Named with the operator's signoff
+// (vote M15, 2026-11-14); like T_E_ISDIR, they mint no new ABI value.
+// POSIX: EFBIG, EROFS, ENAMETOOLONG.
+#define T_E_FBIG       27
+#define T_E_ROFS       30
+#define T_E_NAMETOOLONG 36
+
+// Disk quota exceeded: a server's answer, crossing by value before this name.
+// Named with the operator's signoff (vote M28, 2026-11-17), minting no new ABI
+// value, because a refused write-behind run reports it unchanged, as ENOSPC.
+// POSIX: EDQUOT.
+#define T_E_DQUOT      122
 
 // ABI pins: changing a value here is an ABI break. The boundary-line
 // patch (and any future POSIX-aware userspace) depends on these
@@ -382,6 +430,7 @@ _Static_assert(T_E_INTR      == 4,   "T_E_INTR ABI pin (POSIX EINTR)");
 _Static_assert(T_E_OPNOTSUPP == 95,  "T_E_OPNOTSUPP ABI pin (POSIX EOPNOTSUPP)");
 // The V-5 socket family. Values read from musl's generic bits/errno.h, which
 // is what a Linux guest's libc compares against.
+_Static_assert(T_E_NFILE          == 23,  "T_E_NFILE ABI pin (POSIX ENFILE)");
 _Static_assert(T_E_MFILE          == 24,  "T_E_MFILE ABI pin (POSIX EMFILE)");
 _Static_assert(T_E_NOTTY          == 25,  "T_E_NOTTY ABI pin (POSIX ENOTTY)");
 _Static_assert(T_E_NOSPC          == 28,  "T_E_NOSPC ABI pin (POSIX ENOSPC)");
@@ -395,8 +444,15 @@ _Static_assert(T_E_NOTCONN        == 107, "T_E_NOTCONN ABI pin (POSIX ENOTCONN)"
 _Static_assert(T_E_CONNREFUSED    == 111, "T_E_CONNREFUSED ABI pin (POSIX ECONNREFUSED)");
 _Static_assert(T_E_NOLCK          == 37,  "T_E_NOLCK ABI pin (POSIX ENOLCK)");
 _Static_assert(T_E_STALE          == 116, "T_E_STALE ABI pin (POSIX ESTALE)");
+_Static_assert(T_E_XDEV           == 18,  "T_E_XDEV ABI pin (POSIX EXDEV)");
+_Static_assert(T_E_FBIG           == 27,  "T_E_FBIG ABI pin (POSIX EFBIG)");
+_Static_assert(T_E_ROFS           == 30,  "T_E_ROFS ABI pin (POSIX EROFS)");
+_Static_assert(T_E_NAMETOOLONG    == 36,  "T_E_NAMETOOLONG ABI pin (POSIX ENAMETOOLONG)");
+_Static_assert(T_E_DQUOT          == 122, "T_E_DQUOT ABI pin (POSIX EDQUOT)");
 _Static_assert(T_E_IO        == 5,   "T_E_IO ABI pin (POSIX EIO)");
 _Static_assert(T_E_2BIG      == 7,   "T_E_2BIG ABI pin (POSIX E2BIG)");
+_Static_assert(T_E_NOEXEC    == 8,   "T_E_NOEXEC ABI pin (POSIX ENOEXEC)");
+_Static_assert(T_E_LIBBAD    == 80,  "T_E_LIBBAD ABI pin (Linux ELIBBAD)");
 _Static_assert(T_E_NODEV     == 19,  "T_E_NODEV ABI pin (POSIX ENODEV)");
 _Static_assert(T_E_BADF      == 9,   "T_E_BADF ABI pin (POSIX EBADF)");
 _Static_assert(T_E_CHILD     == 10,  "T_E_CHILD ABI pin (POSIX ECHILD)");

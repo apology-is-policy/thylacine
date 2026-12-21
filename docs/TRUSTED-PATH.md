@@ -172,6 +172,75 @@ All planes, cursors, outputs, capture paths, DMA access and pending submissions
 are part of the exclusion proof. A simple-framebuffer node or CPU mapping alone
 is insufficient evidence. Backends must pass conformance tests before enablement.
 
+**A client's GPU work cannot reach the trusted scene, so takeover does not wait for it
+to retire** (operator vote 50, 2026-11-03). In that proof, a pending submission must be
+shown unable to reach the trusted image; it need not have retired. `Objects::valid_id`
+refuses a trusted id on every named route, a ctx-0 transfer included, the trusted image
+is never attached to a context, and only the broker binds scanouts. Waiting for every
+chain would let any client whose chain never retires deny the SAK, with no trusted
+screen and no notice, while a fake prompt stays on the glass. So takeover asks only that
+the cursor queue is idle and no synchronous chain is outstanding
+(`Gpu::takeover_clear`), and restoring asks only the second
+(`Gpu::synchronous_clear`).
+
+That settles a client's poison, not its backlog. The trusted paint is itself fenced, so
+on the host's one FIFO it runs behind whatever is already queued there. It can stall,
+and a stall is no answer from the device: the takeover starts over when the engine
+revives, under the kernel's deadline. A backlog delays the SAK. One longer than that
+deadline, or a host loop held that long, fails the episode with no trusted screen shown:
+the outputs stay as they were, or dark if the hold came after exclusion. That is not the
+stalled-participant case `HALCYON-INTERACTION-SEAT-REVIEW.md` approved, since an
+unprivileged client causes it. Operator vote 71 (2026-11-05) decided what it should do:
+while the engine is alive and draining, Lictor renews the kernel's deadline, up to a
+bound, with input withheld, so a chord ends in the trusted screen or a dead engine, and
+the screen looks hung for as long as the client queued. Measured before it on the Pi's
+V3D: behind a client's deep queue, six chords of six failed at the five-second deadline
+with the session's screen still up. Built (`SEAT_RENEW`): Lictor renews at once when it
+first sees the hold and then at most once a second while the device holds the takeover
+up, and the kernel stops at 35 s from the chord. With the cursor lane idle, the control
+queue holds it up stalled behind a chain or with a command not yet retired. Draining means the
+engine is working through what is ahead, not that something retired lately: one chain
+that runs for seconds retires nothing meanwhile and is renewed all the same, and a
+chain that never retires kills the engine at `FENCE_ABANDON_MS` (30 s), inside the
+bound. The cursor lane holds it up too (operator vote 79, 2026-11-09): no client submits
+there, but a cursor chain waits on the same host loop a client's readback holds, and the
+takeover cannot pass a lane whose late chain could still put the pointer plane over the
+trusted scene. Lictor renews while the lane's stall stands. A late retirement revives
+the lane and the takeover completes; at `FENCE_ABANDON_MS` the lane is abandoned, the
+wait ends, and the kernel's deadline fails the chord, with the abandonment on the log.
+An abandoned or failed lane holds the takeover past anything the control queue does, so
+it renews nothing, and Lictor says that the lane holds the takeover.
+The lane still comes back on its late retirement (vote 50). The two waits can run in
+series, since the paint and the activation each wait for an idle lane, and each is
+bounded 30 s from its own stall, so the second could still stand at the kernel's limit
+with the engine alive and nothing on the glass. Every wait is bounded from the chord as
+well (operator vote 80, 2026-11-09): at 33 s a control stall still standing kills the
+engine and a cursor stall abandons the lane. No renewal follows, so the kernel's limit
+fails the chord by 35 s, unless the abandoned chain retires first and the takeover goes
+through (vote 50's revival). A chord ends in the trusted screen, a dead engine, or a
+failure on the log. The cost falls on a takeover still waiting at 33 s: its stall dies
+however young, so a second wait in series dies younger than 30 s, and a takeover's own
+command that stalls after 33 s dies at the next seat step's reap if the chord is still
+live; otherwise the restore waits on it. The bound lives only across that reap, the one
+pump after a status read that saw the takeover still waiting, because the kernel fails
+an expired chord at its next call: any later pump could kill a stall only the restore
+waits on, and lose the display. Windows' secure desktop takes the same line through its GPU timeout:
+the trusted path waits on client work only to a fixed bound from the request.
+
+Before a chord is seen the gap is the serve loop's. A synchronous command waits at most
+`SUBMIT_DEADLINE_MS`, a client's readback ahead of it or not (operator vote 72), so a
+command behind a stall holds the loop about 600 ms. Keys typed meanwhile wait in the
+input device's 64-event ring, which fills in about that time at 30 ms a character, the
+pace of a paste or a password manager's auto-type; keys were measured lost that way behind
+a deep client queue, and none at 100 ms a character. Vote 72's second half closes that:
+Lictor's input thread drains the rings every 4 ms into a 4096-entry queue, whatever the
+serve loop is waiting on, and the serve loop takes the queue whole on its next pass. Seat
+logic stays on the serve loop. A key is lost now only if the input thread itself stops
+draining for about half a second at that pace, or if the queue fills: about a thousand
+keys behind a serve loop that stands still. An entry that finds the queue full is
+dropped, and that device's held keys are released at that point, as after a ring
+overrun. Written 2026-11-09, not yet booted.
+
 **As built:** the serial episode gates UART output to the attached trusted
 process. The QEMU graphical backend uses Lictor as the boot-trusted physical
 GPU/input owner, with Corvus semantic frames and kernel generation/visibility
@@ -179,8 +248,86 @@ checks. Tapestry holds only the normal broker role. Grants remain held until
 acknowledged restoration; owner failure cancels them before redemption. A failed
 episode (a deadline, a refused device step, a malformed frame) cancels its grant
 and then RECOVERS: the owner restores normal output and the kernel returns the
-seat to normal, releasing nothing. A seat failure never closes a serial episode
--- it closes only the episode the seat itself opened. The
+seat to normal, releasing nothing. The owner restores normal output whenever it
+*began* to displace it, not only when the takeover completed: a takeover that
+fails part-way may already have disabled outputs or bound the trusted image. A
+seat failure never closes a serial episode -- it closes only the episode the
+seat itself opened.
+
+**A device that can never quiesce again** (operator vote 30, 2026-10-29). If the
+GPU engine dies (GPU-DESIGN §4.5.15) during an episode, normal output can never
+be restored, and nothing can redraw the glass. The owner still ends the
+episode, without the device:
+- an episode that reached restoration fails first, so the kernel cancels its
+  grant and a failed device never commits authority;
+- RESTORED from FAILED then returns the seat to normal, releasing nothing. A
+  serial BREAK, which the kernel refuses into a failed graphical episode, works
+  again, and the compositor's requests are refused at once instead of parking.
+- If the takeover had begun, a frozen trusted frame (possibly the prompt) may
+  stay on the glass for the rest of the boot. Keystrokes typed into it must
+  reach no one, so the owner withholds keyboard and pointer input from the
+  compositor for the rest of the boot.
+
+The display is lost for the boot either way. Rejected:
+- keeping the seat failed for the boot, which loses the serial recovery medium
+  as well;
+- giving input back, which lets any client that can hang the host GPU for 30 s
+  receive a password typed into a frozen trusted prompt.
+
+**An owner that dies** (operator vote 36, 2026-10-29). Warden leaves Lictor
+unsupervised once it is READY, so nothing replaces a dead seat service, and a
+seat left failed would refuse the serial BREAK for the rest of the boot. The
+service's death therefore fails the seat -- the grant is cancelled, the secrets
+are scrubbed and an episode the seat opened is closed -- and then returns it to
+normal, as RESTORED from FAILED does, releasing nothing. A seat with no service
+routes no input and no frame, so a compositor that outlives the service gains
+nothing from it. A failed seat whose service lives still refuses the BREAK and
+recovers through RESTORED. On a boot with `thylacine.serial-sak=1` the serial
+console is how the operator recovers from here; without it nothing reaches the
+trusted path until a reboot, which fails closed. The display stays dark either
+way. Rejected:
+- admitting the BREAK into a failed seat that has no service, which recovers
+  the same way but leaves the seat reading FAILED with no owner able to restore
+  it;
+- restarting Lictor and Tapestry after READY, which is a change to warden, and
+  rebuilding the GPU state after a restart is unproven.
+
+**Where the episode runs** (operator vote 37, 2026-11-02). Both SAKs post Corvus
+the same `sak` note, and Corvus used to read the medium off the seat's phase:
+normal meant serial. A seat can reach normal between a graphical SAK's note and
+Corvus's SEAT_QUERY, when the service fails the episode and restores at once or
+when the service dies. Corvus then prompted for the key on the serial console
+with no episode open and nothing frozen, on any boot, the graphical-only posture
+included. SEAT_QUERY's `code` now states the medium, derived under the lock that
+orders every episode transition: 0 none, 1 serial, 2 graphical (active and
+EXCLUSIVE is graphical; any other active episode is serial, which a failed seat
+can also hold). Corvus prompts on what the kernel states. On none it reports the
+episode over and sends no END, since the kernel closed that episode and an END
+could close a newer one. Rejected:
+- refusing SYS_CONSOLE_OPEN to the trusted Proc outside an episode, alone or
+  beside the field: it enforces the same fact in the kernel, but alone it leaves
+  the medium inferred (a serial episode under a failed seat would be dropped),
+  and beside the field it can never fire while Corvus is correct;
+- reporting a normal seat with no episode as failed, which makes the reply's
+  phase stop being the seat's, and `finish` reads that phase.
+
+**A failure retires its generation.** After END, Corvus polls SEAT_QUERY and holds
+the requester's reply until the restore commits the grant. It reads a commit as
+normal at the generation it holds, so a seat that reaches normal through a failure,
+which cancelled the grant, must not read the same. Both such returns move the
+generation: the service's death and RESTORED from failed. A commit keeps it, and it
+moves at the return and not at the failure because Lictor keys its failure notice
+on the generation it activated. Corvus then answers the requester with an internal
+error, and the requester's redeem fails either way. The compositor's clients see the
+same move: Lictor stores the phase and generation from one RESTORED reply, so they
+never read a new phase with the old generation, and a Join that still loses a race
+with the seat is sampled again rather than ending the session. Corvus also asks before a
+graphical END: END names no episode, so one sent after a failure could close a
+serial episode the operator has just opened, eating its prompt and unfreezing the
+console. The query narrows that race to the two calls; only an END that names its
+generation would close it.
+
+The
 current backend uses the neutral field because private workspace capture is not
 implemented. Serial authorization requires `thylacine.serial-sak=1`; the QEMU dev
 launcher selects it unless `THYLACINE_SERIAL_SAK=0`.

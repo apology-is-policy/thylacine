@@ -12,13 +12,16 @@
 // space) + §28 invariants I-7 + I-12.
 
 #include "fault.h"
+#include "uaccess.h"
 
 #include "kaslr.h"
 #include "mmu.h"
+#include "sections.h"
 
 #include <thylacine/dev.h>           // REVENANT R-2: struct Dev (spoor->dev->read) for the FILE fault arm
 #include <thylacine/dma_handle.h>    // WEAVE-SKEIN: kobj_dma_pa_at for the DMA fault arm
 #include <thylacine/extinction.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/notes.h>      // thread_die_pending: a page-in failed by a death
@@ -35,13 +38,20 @@
 
 #ifdef KERNEL_TESTS
 void (*g_cow_copy_probe_for_test)(struct Proc *p, struct page *original);
+void (*g_shared_mint_probe_for_test)(struct Proc *p, struct Burrow *v, size_t slot);
+void (*g_cluster_readahead_probe_for_test)(struct Proc *p, struct Burrow *v);
+void (*g_file_mint_probe_for_test)(struct Proc *p, struct Burrow *v);
+u64 g_file_fill_syncs_for_test;
 #endif
 
-// Linker symbols — boot stack guard region + kernel image bounds.
-extern char _boot_stack_guard[];
-extern char _boot_stack_bottom[];
-extern char _kernel_start[];
-extern char _kernel_end[];
+// I-36: a page filled into an exec-class FILE Burrow is cleaned to PoU and the
+// I-cache invalidated before any leaf can name it (the fill sites say why).
+static void file_fill_sync(void *kva) {
+    arch_icache_sync_range(kva, PAGE_SIZE);
+#ifdef KERNEL_TESTS
+    __atomic_fetch_add(&g_file_fill_syncs_for_test, 1, __ATOMIC_RELAXED);
+#endif
+}
 
 // #806: per-CPU re-entrancy guard for the kernel-fault dispatch. A fault
 // taken WHILE handling a kernel fault (classically a wild current_thread()
@@ -76,6 +86,7 @@ static volatile bool g_in_kernel_fault[DTB_MAX_CPUS];
 // it, and with the wrong bit its write arm is simply unreachable: the store
 // re-installs read-only, re-faults, and loops forever.
 #define ESR_ISS_WNR_BIT    6
+#define ESR_ISS_FNV_BIT    10   /* FAR not valid (external aborts) */
 
 // FSC = ISS[5:0] for data and instruction aborts.
 #define FSC_MASK           0x3F
@@ -165,6 +176,12 @@ void fault_info_decode(u64 esr, u64 far, u64 elr, struct fault_info *out) {
         fsc == FSC_EXT_ABORT_L3;
 }
 
+bool fault_is_user_access_bus(const struct fault_info *fi) {
+    if (fi->is_instruction || fi->fsc != FSC_EXT_ABORT) return false;
+    bool far_not_valid = ((fi->esr >> ESR_ISS_FNV_BIT) & 1) != 0;
+    return far_not_valid || fi->vaddr < UACCESS_USER_VA_TOP;
+}
+
 // =============================================================================
 // Address-range classifiers.
 // =============================================================================
@@ -181,10 +198,11 @@ static u64 sym_to_pa(const void *sym) {
 
 // Returns the "kernel stack overflow" extinction message NAMING the guard
 // region that contains `addr`, or NULL if `addr` is in no active guard.
-// Three flavors: the boot CPU's _boot_stack guard (start.S), the per-secondary
-// boot-stack guards (P5-secondary-stack-guard), and the current thread's
-// per-thread kstack guard (P3-Bca; lower THREAD_KSTACK_GUARD_SIZE mapped
-// no-access in the kernel direct map). F4 (SMP soundness sweep, 2026-05-31):
+// Four flavors: the boot CPU's _boot_stack guard (start.S), the per-secondary
+// boot-stack guards (P5-secondary-stack-guard), the overflow stacks' guards, and
+// the current thread's guard in the stack range, reached here only by a stray
+// pointer: a thread whose SP is in its guard never gets this far (vectors.S
+// el1h_sync). F4 (SMP soundness sweep, 2026-05-31):
 // the message NAMES the flavor so a fault is never misattributed -- a
 // secondary's (or current-thread's) wild-SP fault must not read as a
 // "_boot_stack" overflow, which is exactly what left the F-B early-boot
@@ -222,7 +240,14 @@ static const char *stack_guard_overflow_msg(u64 addr) {
             return "kernel stack overflow (bootcpu-idle guard)";
     }
 
-    // Current thread's per-thread kstack guard (direct-map KVA).
+    // The overflow stacks' guard pages: what the dump running on one overran.
+    for (unsigned c = 0; c < DTB_MAX_CPUS; c++) {
+        u64 og_va = (u64)(uintptr_t)&g_overflow_stacks[c].guard[0];
+        if (addr >= og_va && addr < og_va + SECONDARY_STACK_GUARD_SIZE)
+            return "kernel stack overflow (overflow-stack guard)";
+    }
+
+    // Current thread's guard, in the stack range.
     struct Thread *t = current_thread();
     if (t && t->magic == THREAD_MAGIC && t->kstack_base) {
         u64 b = (u64)(uintptr_t)t->kstack_base;
@@ -346,6 +371,14 @@ enum fault_result arch_fault_handle(const struct fault_info *fi) {
                              (uintptr_t)fi->vaddr);
     }
 
+    // 5.5. Alignment fault (kernel-mode). An unaligned access to Device
+    //      memory always takes one, and before the MMU every access is to
+    //      Device memory: a misaligned field read in pre-MMU C lands here.
+    if (!fi->from_user && fi->is_alignment) {
+        extinction_with_addr("unhandled kernel alignment fault",
+                             (uintptr_t)fi->vaddr);
+    }
+
     // 6. User-mode fault — demand paging via the VMA tree (P3-Dc).
     //
     //    Routes through `userland_demand_page` which performs vma_lookup,
@@ -376,12 +409,12 @@ enum fault_result arch_fault_handle(const struct fault_info *fi) {
 // =============================================================================
 
 // REVENANT R-2: the FILE-fault "needs a page-in" request. demand_page_locked
-// fills this (under vma_lock) on a BURROW_TYPE_FILE miss -- the page is not yet
+// fills this (under as->lock) on a BURROW_TYPE_FILE miss -- the page is not yet
 // resident -- so userland_demand_page can do the BLOCKING dev->read OUTSIDE
-// vma_lock (a spinlock cannot be held across a 9P round-trip), then re-acquire
+// as->lock (a spinlock cannot be held across a 9P round-trip), then re-acquire
 // + re-validate + install-once. `burrow` is PINNED via burrow_ref here so it
 // (and its SLUB address) cannot be freed/reused while we sleep on the read --
-// the slow path drops that ref OUTSIDE vma_lock (the last unref's spoor_clunk
+// the slow path drops that ref OUTSIDE as->lock (the last unref's spoor_clunk
 // may sleep). This makes the post-read re-validation UAF- and ABA-safe.
 struct file_fault_req {
     bool           needed;       // a FILE miss occurred -> run the slow path
@@ -390,10 +423,22 @@ struct file_fault_req {
     u64            file_offset;  // byte offset in the backing file for this page
     u64            page_va;      // page-aligned fault VA (the PTE target)
     size_t         slot;         // page index within the Burrow's pagemap
-    bool           exec;         // mapping is executable -> I-cache sync the page-in
+    bool           exec;         // the Burrow's exec class -> I-cache sync the page-in
+    bool           no_page_in;   // in: the faulter holds a counted lock, so a miss refuses
 };
 
-// Locked core. Caller validated p and holds p->vma_lock across the whole
+// Vote 118: a space that has become the payer of private image `v` (it minted
+// into a lapsed record) turns its mappings of `v` into payer mappings -- their
+// charged leaves uninstalled and refunded -- before any leaf of theirs is
+// decided. A no-op for a cached image, a payer mapping, or a non-payer.
+// Caller holds p->as->lock.
+static void payer_adopt_if_due(struct Proc *p, struct Vma *vma, struct Burrow *v) {
+    if (v->payer_record && !(vma->flags & VMA_FLAG_PAYER) &&
+        burrow_payer_is(v, p->as))
+        vma_payer_adopt_in(p->as, v);
+}
+
+// Locked core. Caller validated p and holds p->as->lock across the whole
 // lookup -> burrow-resolve -> PTE-install sequence (see userland_demand_page).
 // On a BURROW_TYPE_FILE miss the page is not resident: this fills *freq (a
 // caller-zeroed request), pins the Burrow, and returns -- userland_demand_page
@@ -501,6 +546,9 @@ static enum fault_result demand_page_locked(struct Proc *p,
     // install (step 5), whichever arm resolved the page -- the resident hit
     // below, or the slow path's own install tails.
     bool    file_charge  = false;
+    // Votes 117 + 119: a shared anonymous leaf in a space that is not the
+    // Burrow's payer is charged to that space at the install, one page.
+    bool    shared_charge = false;
     // B-1a' audit F12: the page a copy-on-write COPY replaced, whose share is
     // released only after step 5 -- while this space's own read-only leaf can
     // still translate to it, that share is what keeps the other holder from
@@ -550,7 +598,7 @@ static enum fault_result demand_page_locked(struct Proc *p,
         // segment (burrow_byte_off < size was checked above, so slot is in range).
         struct Burrow *v = vma->burrow;
         size_t slot = (burrow_byte_off & ~(u64)(PAGE_SIZE - 1)) / PAGE_SIZE;
-        spin_lock(&v->lock);            // vma_lock -> v->lock (the established order)
+        spin_lock(&v->lock);            // as->lock -> v->lock (the established order)
         struct page *resident = pagemap_get(&v->pm, slot);
         spin_unlock(&v->lock);
         if (resident) {
@@ -558,13 +606,27 @@ static enum fault_result demand_page_locked(struct Proc *p,
             // so page_pa is the slot page's PA (no contiguous-chunk offset).
             page_pa = page_to_pa(resident);
             mair_idx = MAIR_IDX_NORMAL_WB;
-            file_charge = true;         // the mapping is this space's (audit F8)
+            // The mapping is this space's (audit F8) -- unless it is a payer
+            // mapping of a private image, whose mint paid (vote 118).
+            payer_adopt_if_due(p, vma, v);
+            file_charge = !(vma->flags & VMA_FLAG_PAYER);
             break;                      // -> step-5 PTE install (R+X for text)
         }
+        // A miss sleeps (the read, and the pin's last unref), and nothing past
+        // the EXITING commit may sleep (ARCH 7.3.1, seam-exiting-tails-never-
+        // sleep): the exit's clear-child-tid store runs after the commit, so a
+        // fault it takes here fails the store clean, as an unmapped tidptr
+        // does. Refused before the pin, so nothing is left to unref.
+        struct Thread *ft = current_thread();
+        if (ft && ft->state != THREAD_RUNNING) return FAULT_UNHANDLED_USER;
+        // Nor may a kernel access that holds a counted lock wait for the read:
+        // sched() refuses it, and EL0 can land a load there with a MAP_FIXED that
+        // beats it. The access takes its uaccess fixup, and its caller decides.
+        if (freq->no_page_in) return FAULT_UNHANDLED_USER;
         // Miss: pin the Burrow across the lockless read (so freq->burrow cannot
         // be freed/ABA'd while we sleep -- the VMA holds a mapping ref so the
         // Burrow is alive NOW, making burrow_ref safe). file_demand_page_slow
-        // drops this ref OUTSIDE vma_lock. Lock order vma_lock -> v->lock
+        // drops this ref OUTSIDE as->lock. Lock order as->lock -> v->lock
         // (burrow_ref takes v->lock internally).
         burrow_ref(v);
         freq->needed      = true;
@@ -573,7 +635,9 @@ static enum fault_result demand_page_locked(struct Proc *p,
         freq->file_offset = v->file_offset + (burrow_byte_off & ~(u64)(PAGE_SIZE - 1));
         freq->page_va     = page_va;
         freq->slot        = slot;
-        freq->exec        = (vma->prot & VMA_PROT_EXEC) != 0;  // text -> I-cache sync
+        // The Burrow's class, not this mapping's prot: an R piece cut from an
+        // RX mapping fills pages the RX piece (or another Proc) executes.
+        freq->exec        = v->file_exec;
         return FAULT_UNHANDLED_USER;    // ignored by the caller (freq->needed set)
     }
     case BURROW_TYPE_ANON_LAZY:
@@ -585,22 +649,22 @@ static enum fault_result demand_page_locked(struct Proc *p,
         // (charged once), and each alias installs its leaf at its OWN vma->prot
         // (RW for the writer, RX for the exec alias). No PTE is ever W AND X
         // because no VMA is: vma_alloc refuses the pair, and this arm adds no
-        // code-specific install that could bypass it (make_user_pte_l3 would
-        // encode W|X faithfully if asked). A CODE mapping is never VMA_FLAG_COW
-        // (addrspace_clone refuses CODE), so the copy-on-write branch below is
-        // ANON_LAZY's alone.
+        // code-specific install that could bypass it (make_user_pte_l3's own
+        // check is a backstop that extincts, not the gate). A CODE mapping is
+        // never VMA_FLAG_COW (addrspace_clone refuses CODE), so the copy-on-write
+        // branch below is ANON_LAZY's alone.
         //
         // Overcommit / I-32 (ARCH §6.5; SYS_BURROW_ATTACH_LAZY): demand-ZERO. The
         // page is allocated, zero-filled, and installed RW/XN on first touch. The
         // structural twin of the FILE arm but SIMPLER -- no backing read, so the
-        // whole fill runs under the already-held vma_lock (alloc_pages under vma_lock
-        // is the established order: SYS_BURROW_ATTACH holds vma_lock across
+        // whole fill runs under the already-held as->lock (alloc_pages under as->lock
+        // is the established order: SYS_BURROW_ATTACH holds as->lock across
         // burrow_create_anon -> alloc_pages). No slow path, no pin, no
         // death-interruptible read.
         struct Burrow *v = vma->burrow;
         size_t slot = (burrow_byte_off & ~(u64)(PAGE_SIZE - 1)) / PAGE_SIZE;
 
-        spin_lock(&v->lock);            // vma_lock -> v->lock (the established order)
+        spin_lock(&v->lock);            // as->lock -> v->lock (the established order)
         struct page *resident = pagemap_get(&v->pm, slot);
         spin_unlock(&v->lock);
         if (resident) {
@@ -737,8 +801,9 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         // the whole demand_page_locked) no sibling faulter of this address space
         // can touch the map -- they serialize on as->lock -- so the slot is still
         // empty here. The install's own re-check + loser-free is the audited
-        // FILE-arm install-once shape, defensive against a future shared-lazy
-        // mapping; the loser branch is unreachable today. B-1a': the install
+        // FILE-arm install-once shape, defensive here: the loser branch is
+        // unreachable for a Burrow one address space maps (shared anonymous
+        // memory has its own arm below, where it is live). B-1a': the install
         // also allocates the map's missing nodes -- outside v->lock, charged to
         // this address space BEFORE they are allocated -- so a cap hit or a
         // node OOM installs nothing and takes the same graceful per-Proc
@@ -761,6 +826,79 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         mair_idx = MAIR_IDX_NORMAL_WB;
         break;                              // -> step-5 PTE install at vma->prot
     }
+    case BURROW_TYPE_ANON_SHARED: {
+        // Votes 117 + 119 (ARCH 28 I-44 + I-32; specs/payer.tla): the
+        // anonymous memory a fork shares. Demand-zero like ANON_LAZY, entirely
+        // under the held as->lock (no slow path), but with three differences.
+        // (1) It is never COW: a fork maps this Burrow itself, so a write lands
+        // in the page every sharer sees, and the COW branch above is never
+        // reached (no shared VMA carries VMA_FLAG_COW). (2) The page, and any
+        // node its slot's path lacks, is paid by the Burrow's payer record,
+        // not by the faulter: the mint is charged to the payer (the creating
+        // space; after its death, the next minting faulter, which takes the
+        // residency over), and a leaf costs
+        // one page only in a space that is not the payer (step 5). (3) Sharers
+        // in OTHER address spaces fault the same slot under their OWN
+        // as->lock, so the install's loser branch is live here: the loser
+        // frees its page and refunds its mint to whoever pays now.
+        struct Burrow *v = vma->burrow;
+        size_t slot = (burrow_byte_off & ~(u64)(PAGE_SIZE - 1)) / PAGE_SIZE;
+        bool exempt = proc_resource_exempt(p);
+
+        spin_lock(&v->lock);            // as->lock -> v->lock (the established order)
+        struct page *resident = pagemap_get(&v->pm, slot);
+        spin_unlock(&v->lock);
+        if (resident) {
+            // A page lives until the Burrow does (I-7: no path releases one
+            // while any space maps the Burrow), so the hit may use it outside
+            // v->lock. A space that took the record over turns its mappings
+            // into payer mappings before this leaf is decided.
+            payer_adopt_if_due(p, vma, v);
+        } else {
+            // The charge BEFORE the page, so a cap hit allocates nothing; a
+            // hand-over this charge made is adopted before anything below can
+            // bail (the FILE fill's order).
+            if (!burrow_mint_charge(v, p->as, exempt, 1))
+                return FAULT_UNHANDLED_USER;    // the payer has no headroom
+            payer_adopt_if_due(p, vma, v);
+            // The pool charge is the requesting account's (alloc_user_pages;
+            // SHARED-MEMORY-ACCOUNTING 3), whoever the record charges.
+            struct page *newpg = alloc_user_pages(0, KP_ZERO, exempt);
+            if (!newpg) {
+                burrow_mint_refund(v, 1);
+                return FAULT_UNHANDLED_USER;    // OOM -> graceful per-Proc terminate
+            }
+#ifdef KERNEL_TESTS
+            if (g_shared_mint_probe_for_test)
+                g_shared_mint_probe_for_test(p, v, slot);
+#endif
+            // The nodes the slot's path lacks are charged through the record
+            // like the page (vote 121): the map outlives any one sharer, so
+            // it is the payer that holds them.
+            int irc = burrow_record_install(v, p->as, slot, newpg, exempt, &resident);
+            // That charge can make the hand-over too: the payer's space died
+            // on another CPU after the mint's charge. Adopt before any exit,
+            // as after the mint's.
+            payer_adopt_if_due(p, vma, v);
+            if (irc < 0) {
+                free_pages(newpg, 0);
+                burrow_mint_refund(v, 1);
+                return FAULT_UNHANDLED_USER;    // node OOM -> graceful per-Proc terminate
+            }
+            if (irc == 1) {
+                // Another sharer won the slot: its page is the one every
+                // sharer sees; ours never reached a slot, so a plain free.
+                free_pages(newpg, 0);
+                burrow_mint_refund(v, 1);
+            } else {
+                resident = newpg;
+            }
+        }
+        page_pa       = page_to_pa(resident);
+        mair_idx      = MAIR_IDX_NORMAL_WB;
+        shared_charge = !(vma->flags & VMA_FLAG_PAYER);
+        break;                              // -> step-5 PTE install at vma->prot
+    }
     case BURROW_TYPE_INVALID:
     default:
         return FAULT_UNHANDLED_USER;
@@ -774,6 +912,11 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
     // charge goes back. Audit F9: the copy-on-write break replaces in place.
     if (file_charge && !addrspace_charge_file(p->as, proc_resource_exempt(p)))
         return FAULT_UNHANDLED_USER;
+    // Votes 117 + 119: a sharer's leaf is anon data in its pages -- no file
+    // telemetry -- and goes back the same way (rc 1: a sibling thread's leaf
+    // is already there, paid for by its install).
+    if (shared_charge && !addrspace_charge_pages(p->as, 1, proc_resource_exempt(p)))
+        return FAULT_UNHANDLED_USER;
 #ifdef KERNEL_TESTS
     // The F12 witness fires at the last instant the original's share must
     // still be held: the leaf write is next (audit F20).
@@ -786,6 +929,7 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
            : mmu_install_user_pte_attr(p->as, proc_resource_exempt(p),
                                        page_va, page_pa, install_prot, mair_idx);
     if (rc != 0 && file_charge)          addrspace_uncharge_file(p->as, 1);
+    if (rc != 0 && shared_charge)        addrspace_uncharge_pages(p->as, 1);
     // B-1a' audit F12: the copy's original is released only now, when no leaf
     // of this space can translate to it (on a failed replace too: the Proc
     // dies, and the share must not leak). If that was the last share (the
@@ -800,11 +944,11 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
 // P3-Dc: userland_demand_page — VMA → BURROW → PTE install pipeline.
 //
 // P6 #713 root-cause fix (multi-thread-Proc SMP safety): serialize the whole
-// lookup -> burrow-resolve -> PTE-install under p->vma_lock. This completes
-// the vma_lock coverage the proc.h comment explicitly defers to "the
+// lookup -> burrow-resolve -> PTE-install under p->as->lock. This completes
+// the as->lock coverage the proc.h comment explicitly defers to "the
 // pouch-threads sub-chunk ... the page-fault vma_lookup reader" -- which the
 // threads lift never wired up. Pre-fix, the unlocked reader raced a sibling
-// thread's SYS_BURROW_DETACH (vma_remove + free_pages, under vma_lock): the
+// thread's SYS_BURROW_DETACH (vma_remove_in + free_pages, under as->lock): the
 // walker could follow a half-unlinked list to a freed VMA and install a leaf
 // PTE aliasing a buddy page already recycled into kernel (or another Proc's)
 // memory -> a wild/kernel pointer in the faulting Proc's address space (the
@@ -812,8 +956,8 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
 // faults that would otherwise race the intermediate page-table construction
 // in mmu_install_user_pte (a table linked twice, or reclaimed under a peer's
 // walk). Uncontended for
-// single-thread Procs (the v1.0 common case). Lock order vma_lock ->
-// buddy_lock matches SYS_BURROW_ATTACH (vma_lock held across
+// single-thread Procs (the v1.0 common case). Lock order as->lock ->
+// buddy_lock matches SYS_BURROW_ATTACH (as->lock held across
 // burrow_create_anon -> alloc_pages), so no inversion.
 // B-1a audit F1 (P1): the FILE slow path is the ONE fault arm whose admission
 // (step 2 of demand_page_locked, against vma->prot) and whose install are
@@ -841,14 +985,14 @@ static bool file_fault_still_admitted(const struct Vma *vma,
 }
 
 // REVENANT R-2 / I-36: file_install_locked -- the FILE slow-path tail, run
-// under the RE-ACQUIRED p->vma_lock. The Burrow is pinned (freq->burrow's
+// under the RE-ACQUIRED p->as->lock. The Burrow is pinned (freq->burrow's
 // burrow_ref, taken in demand_page_locked), so it cannot have been freed (nor
 // its SLUB address reused) while we slept on the read; but the VMA itself may
 // have been torn down (a sibling thread's SYS_BURROW_DETACH) or replaced, so
 // re-lookup + re-validate it still maps the SAME pinned FILE Burrow. Then
 // install-once under v->lock (a sibling faulter may have filled the slot during
 // our read -- benign double-read; the loser frees its page) and install the R+X
-// PTE. Does NOT drop the Burrow ref (the caller does, OUTSIDE vma_lock). `newpg`
+// PTE. Does NOT drop the Burrow ref (the caller does, OUTSIDE as->lock). `newpg`
 // is consumed on every path (stored into the slot, or freed).
 static enum fault_result file_install_locked(struct Proc *p,
                                              const struct fault_info *fi,
@@ -900,22 +1044,46 @@ static enum fault_result file_install_locked(struct Proc *p,
     }
 
     // B-1a': the install-once takes v->lock itself and allocates the map's
-    // missing nodes outside it, charged to no address space (a FILE Burrow's
-    // pages are the Image cache's, shared by every space that maps the file)
-    // but counted in the user pool like every user page; a node OOM or a pool
-    // refusal installs nothing and the fault is refused under the same
-    // per-Proc OOM policy as a page.
+    // missing nodes outside it, counted in the user pool like every user page;
+    // a node OOM or a pool refusal installs nothing and the fault is refused
+    // under the same per-Proc OOM policy as a page. A cached image's pages and
+    // nodes are the system cache's, shared by every space that maps the file.
+    // A private image's page is its payer's (vote 118): charged before the
+    // slot can take it, and refunded if it does not end resident; and so are
+    // the nodes its slot's path lacks (vote 124), all of them or none, through
+    // the same record, so a payer short of them is refused as for the page.
+    u32 minted = 0;
+    if (v->payer_record) {
+        minted = burrow_mint_charge(v, p->as, proc_resource_exempt(p), 1);
+        if (!minted) {
+            free_pages(newpg, 0);
+            return FAULT_UNHANDLED_USER; // the payer has no headroom: refused as a leaf is
+        }
+#ifdef KERNEL_TESTS
+        if (g_file_mint_probe_for_test) g_file_mint_probe_for_test(p, v);
+#endif
+    }
     struct page *resident = NULL;
-    int irc = pagemap_install(&v->pm, &v->lock, freq->slot, newpg, NULL,
-                              proc_resource_exempt(p), &resident);
+    int irc = v->payer_record
+        ? burrow_record_install(v, p->as, freq->slot, newpg, proc_resource_exempt(p), &resident)
+        : pagemap_install(&v->pm, &v->lock, freq->slot, newpg, NULL,
+                          proc_resource_exempt(p), &resident);
+    // Either charge can make the hand-over: the page's, or the nodes' when the
+    // payer's space died on another CPU after the page's. One adoption after
+    // both, before any exit, turns this space's mappings into payer mappings
+    // before any leaf of theirs is decided.
+    if (v->payer_record) payer_adopt_if_due(p, vma, v);
     if (irc < 0) {
         free_pages(newpg, 0);
-        return FAULT_UNHANDLED_USER;     // node OOM, or an impossible shape change; bail safe
+        burrow_mint_refund(v, minted);
+        return FAULT_UNHANDLED_USER;     // the payer cannot cover the nodes, a node OOM, or a shape change
     }
-    if (irc == 1)
+    if (irc == 1) {
         free_pages(newpg, 0);            // a sibling faulter won: discard the loser's freshly-read page
-    else
+        burrow_mint_refund(v, minted);
+    } else {
         resident = newpg;                // we win -- the Burrow owns newpg now
+    }
 
     // B-1a audit F1: the prot may have moved while we slept. The slot keeps
     // its page; no PTE is installed under a prot that never admitted this
@@ -926,41 +1094,44 @@ static enum fault_result file_install_locked(struct Proc *p,
     // I-12 holds by construction). Each FILE slot is its own order-0 page, so
     // the PA is the slot page's PA (no contiguous-chunk offset). The asid arg
     // is vestigial (all-ASID tlbi); pass 0 (RW-1 B-F1).
-    // B-1a' audit F8: the page is the Image cache's, but the MAPPING is this
+    // B-1a' audit F8: the page is the system cache's, but the MAPPING is this
     // space's -- charged to the holder per leaf installed, like a COW-shared
     // page, and refunded per leaf cleared (vma_uninstall_range_in). A refused
     // charge installs nothing; a leaf a sibling already installed (rc 1) was
-    // paid for by the sibling, so this charge goes back.
-    if (!addrspace_charge_file(p->as, proc_resource_exempt(p)))
+    // paid for by the sibling, so this charge goes back. A payer mapping of a
+    // private image pays no leaf: its mint did (vote 118).
+    bool leaf_charge = !(vma->flags & VMA_FLAG_PAYER);
+    if (leaf_charge && !addrspace_charge_file(p->as, proc_resource_exempt(p)))
         return FAULT_UNHANDLED_USER;
     int rc = mmu_install_user_pte(p->as, proc_resource_exempt(p), freq->page_va,
                                   page_to_pa(resident), vma->prot, /*device=*/false);
     if (rc != 0) {
-        addrspace_uncharge_file(p->as, 1);
+        if (leaf_charge) addrspace_uncharge_file(p->as, 1);
         if (rc < 0) return FAULT_UNHANDLED_USER;
     }
     return FAULT_HANDLED;
 }
 
 // REVENANT R-2 / I-36: file_demand_page_single -- the proven single-page
-// BURROW_TYPE_FILE fill, run with NO lock held (vma_lock was released by
+// BURROW_TYPE_FILE fill, run with NO lock held (as->lock was released by
 // userland_demand_page after demand_page_locked signalled the miss). Allocates a
 // fresh zeroed page, reads ONE page from the pinned backing Spoor (BLOCKS on the
 // 9P round-trip; #811-death-interruptible BY INHERITANCE from the dev9p read -- the
 // read returns < 0, userland_demand_page answers FAULT_USER_DYING, and the dying
 // thread ends at el0_return_die_check; no new wait/wake code), then re-acquires
-// vma_lock to install. Fail-closed: a read
+// as->lock to install. Fail-closed: a read
 // error -> FAULT_USER_BUS (snare:bus, I-36 condition 6), NEVER a silent zero-fill
 // of executable text. This is ALSO the read-ahead FALLBACK -- file_demand_page_
 // cluster degrades here on any staging/page alloc shortfall or a degenerate
 // 1-page cluster. Does NOT drop the Burrow pin: the file_demand_page_slow entry
-// drops it exactly once, OUTSIDE vma_lock, after the fill returns.
+// drops it exactly once, OUTSIDE as->lock, after the fill returns.
 static enum fault_result file_demand_page_single(struct Proc *p,
                                                const struct fault_info *fi,
                                                struct file_fault_req *freq) {
     enum fault_result r;
 
-    struct page *newpg = alloc_user_pages(0, KP_ZERO, proc_resource_exempt(p));
+    struct page *newpg = alloc_user_pages_for(account_system_cache(), 0, KP_ZERO,
+                                              proc_resource_exempt(p));
     if (!newpg) {
         r = FAULT_UNHANDLED_USER;        // OOM / pool refusal -> graceful per-Proc terminate
         goto out;
@@ -1004,12 +1175,14 @@ static enum fault_result file_demand_page_single(struct Proc *p,
     // prior occupant of this recycled PA -> wrong-instruction execution. The
     // race-loser's page (a sibling faulter won the slot) is discarded in
     // file_install_locked; whichever page backs the PTE was synced by ITS
-    // creator, so every installed text page is coherent. Non-exec FILE pages
-    // (R-only rodata since #45) skip the sync -- sound because each FILE
-    // Burrow backs ONE segment at ONE prot, so no page ever migrates from a
-    // non-exec to an exec mapping (REVENANT 4.6).
+    // creator, so every installed text page is coherent. A page of a Burrow
+    // outside the exec class (R-only rodata since #45) skips the sync -- sound
+    // because vma_args_ok refuses an executable mapping of such a Burrow and a
+    // protect never adds X. The class, not the faulting mapping's prot, decides:
+    // a protect can cut an exec-class mapping down to R, and a page that piece
+    // fills is one the RX piece then executes (EXEC-LOAD-DESIGN, rodata).
     if (freq->exec)
-        arch_icache_sync_range(kva, PAGE_SIZE);
+        file_fill_sync(kva);
 
     spin_lock(&p->as->lock);
     r = file_install_locked(p, fi, freq, newpg);
@@ -1041,8 +1214,12 @@ out:
 // fault. The Burrow pin is held across the whole batched read (freq->burrow), and
 // dropped once by the file_demand_page_slow entry.
 #define REVENANT_READAHEAD_PAGES 64u    // 256 KiB cluster (vs a 4 KiB single page)
+// Vote 124: a cluster never spans two pagemap leaves, so its read-ahead slots
+// need no node the faulting slot's path did not (file_cluster_install_slot).
+_Static_assert(PAGEMAP_NODE_ENTRIES % REVENANT_READAHEAD_PAGES == 0,
+               "a read-ahead cluster lies inside one pagemap leaf");
 
-// Install a filled cluster under the RE-ACQUIRED vma_lock: re-validate the VMA
+// Install a filled cluster under the RE-ACQUIRED as->lock: re-validate the VMA
 // still maps the SAME pinned FILE Burrow, install-once each cluster slot into
 // the pagemap (a sibling faulter may have won a slot -- benign; the loser page is
 // freed), then install ONLY the faulting slot's PTE (cluster-mates install on
@@ -1062,6 +1239,48 @@ out:
 // which FILE BYTES were read as well as which slots receive them, so a moved
 // geometry invalidates the cluster's whole contents at once. Since cstart is
 // derived from freq->slot, re-proving freq->slot re-proves the range.
+// One slot of a cluster: install `*pg` at slot `s` unless it is resident.
+// Returns the slot's resident page (ours or a sibling's), or NULL on a node
+// OOM or when the payer of a private image cannot take the page or the nodes
+// its path lacks (then *spent, and the caller mints no more). An adopted page
+// is taken from *pg; anything else stays there for the caller to free. Caller
+// holds p->as->lock.
+static struct page *file_cluster_install_slot(struct Proc *p, struct Burrow *v, size_t s,
+                                              struct page **pg, bool *spent) {
+    bool exempt = proc_resource_exempt(p);
+    if (v->payer_record) {
+        // A resident slot mints nothing, so it is charged nothing.
+        spin_lock(&v->lock);
+        struct page *have = pagemap_get(&v->pm, s);
+        spin_unlock(&v->lock);
+        if (have) return have;
+        if (!burrow_mint_charge(v, p->as, exempt, 1)) { *spent = true; return NULL; }
+#ifdef KERNEL_TESTS
+        if (g_file_mint_probe_for_test) g_file_mint_probe_for_test(p, v);
+#endif
+    }
+    // Vote 124: a private image's nodes go through its record like its pages.
+    // Only the faulting slot can lack any: the window lies inside one aligned
+    // REVENANT_READAHEAD_PAGES cluster, which divides a leaf's 512 slots, and
+    // the faulting slot installs first, so a read-ahead slot finds its whole
+    // path built. A refusal there would still end the read-ahead, never the
+    // fault.
+    struct page *winner = NULL;
+    int irc = v->payer_record
+        ? burrow_record_install(v, p->as, s, *pg, exempt, &winner)
+        : pagemap_install(&v->pm, &v->lock, s, *pg, NULL, exempt, &winner);
+    if (irc == 0) {
+        winner = *pg;                    // we win -- the Burrow owns it now
+        *pg = NULL;                      // adopted: the caller must not free it
+        return winner;
+    }
+    if (v->payer_record) {
+        burrow_mint_refund(v, 1);        // not minted after all
+        if (irc < 0) *spent = true;      // the payer cannot cover the path, or a node OOM
+    }
+    return irc < 0 ? NULL : winner;      // irc 1: a sibling won; *pg stays a loser
+}
+
 static enum fault_result file_install_cluster_locked(struct Proc *p,
                                                      const struct fault_info *fi,
                                                      struct file_fault_req *freq,
@@ -1080,33 +1299,42 @@ static enum fault_result file_install_cluster_locked(struct Proc *p,
         return FAULT_UNHANDLED_USER;     // geometry moved -> the cluster is stale
     struct Burrow *v = vma->burrow;
 
-    struct page *fault_pg = NULL;
     if (!pagemap_live(&v->pm) || cstart + ncluster > v->page_count)
         return FAULT_UNHANDLED_USER;     // impossible shape change; caller frees clpages
+    // freq->slot is in [cstart, cstart+ncluster) by construction; the
+    // defensive bail keeps the invariant local.
+    if (freq->slot < cstart || freq->slot >= cstart + ncluster)
+        return FAULT_UNHANDLED_USER;
     // B-1a': one install-once per slot, each taking v->lock itself and
-    // allocating the map's missing nodes outside it (no address-space charge
-    // -- the Image cache's posture -- but the pool's). A node OOM midway
-    // leaves the earlier slots adopted --
-    // the bytes are the Burrow's -- and the rest in clpages for the caller to
-    // free; the faulting slot decides the verdict below exactly as a lost
-    // race would.
-    for (size_t i = 0; i < ncluster; i++) {
-        size_t s = cstart + i;
-        struct page *winner = NULL;
-        int irc = pagemap_install(&v->pm, &v->lock, s, clpages[i], NULL,
-                                  proc_resource_exempt(p), &winner);
-        if (irc == 0) {
-            winner = clpages[i];             // we win -- the Burrow owns it now
-            clpages[i] = NULL;               // adopted: caller must not free it
-        } else if (irc < 0) {
-            winner = NULL;                   // node OOM: clpages[i] stays the caller's
-        }                                    // irc == 1: a sibling won; clpages[i] stays a loser
-        if (s == freq->slot) fault_pg = winner;
+    // allocating the map's missing nodes outside it (a cached image's charged
+    // to no address space; a private image's through its record, vote 124,
+    // and only the faulting slot's path can lack any). A node OOM midway leaves the earlier slots
+    // adopted -- the bytes are the Burrow's -- and the rest in clpages for the
+    // caller to free. Vote 118: a private image's page is charged to its payer
+    // here, slot by slot under this lock, never across the read (round 34
+    // F1); the faulting slot goes first, so a payer short of headroom refuses
+    // the fault rather than a read-ahead page, and the read-ahead stops at the
+    // first page it cannot pay for.
+    size_t fi0 = freq->slot - cstart;
+    bool spent = false;
+    struct page *fault_pg = file_cluster_install_slot(p, v, freq->slot, &clpages[fi0], &spent);
+    // A hand-over this fault made turns its mappings into payer mappings
+    // before any leaf of theirs is decided -- even if the fault fails below.
+    payer_adopt_if_due(p, vma, v);
+    if (!fault_pg) return FAULT_UNHANDLED_USER;     // refused, lost to an OOM, or no headroom
+#ifdef KERNEL_TESTS
+    if (g_cluster_readahead_probe_for_test)
+        g_cluster_readahead_probe_for_test(p, v);
+#endif
+    for (size_t i = 0; i < ncluster && !spent; i++) {
+        if (i == fi0) continue;
+        (void)file_cluster_install_slot(p, v, cstart + i, &clpages[i], &spent);
     }
-
-    // freq->slot is in [cstart, cstart+ncluster) by construction, so fault_pg is
-    // always set; defensive bail keeps the invariant local.
-    if (!fault_pg) return FAULT_UNHANDLED_USER;
+    // A read-ahead charge can make the hand-over too: the payer's space may
+    // die (on another CPU) between the faulting slot and its read-ahead, and
+    // the first read-ahead mint then makes this space the payer. Adopt again
+    // before the faulting leaf is decided (round 35 F2).
+    payer_adopt_if_due(p, vma, v);
 
     // B-1a audit F1: the cluster is adopted (the bytes are the Burrow's), but
     // the faulting page's PTE goes in only under a prot that still admits it.
@@ -1114,15 +1342,17 @@ static enum fault_result file_install_cluster_locked(struct Proc *p,
 
     // Install the leaf PTE at vma->prot (R+X for text, never writable -- W^X /
     // I-12). The asid arg is vestigial (all-ASID tlbi); pass 0.
-    // B-1a' audit F8: the faulting page's mapping is charged to the holder (the
-    // read-ahead pages are the cache's until a fault maps them); see the
-    // single-page tail.
-    if (!addrspace_charge_file(p->as, proc_resource_exempt(p)))
+    // B-1a' audit F8: the faulting page's mapping is charged to the holder
+    // (a cached image's read-ahead pages are the system cache's until a fault
+    // maps them; a private image's were charged to its payer as they were
+    // minted, vote 118); see the single-page tail, payer mappings included.
+    bool leaf_charge = !(vma->flags & VMA_FLAG_PAYER);
+    if (leaf_charge && !addrspace_charge_file(p->as, proc_resource_exempt(p)))
         return FAULT_UNHANDLED_USER;
     int rc = mmu_install_user_pte(p->as, proc_resource_exempt(p), freq->page_va,
                                   page_to_pa(fault_pg), vma->prot, /*device=*/false);
     if (rc != 0) {
-        addrspace_uncharge_file(p->as, 1);
+        if (leaf_charge) addrspace_uncharge_file(p->as, 1);
         if (rc < 0) return FAULT_UNHANDLED_USER;
     }
     return FAULT_HANDLED;
@@ -1163,6 +1393,23 @@ static enum fault_result file_demand_page_cluster(struct Proc *p,
     if (!freq->spoor || !freq->spoor->dev || !freq->spoor->dev->read)
         return FAULT_USER_BUS;           // no backing read -> fail closed (never zero-fill)
 
+    // Vote 118: a private image's read-ahead is its payer's. The payer's
+    // headroom SIZES the window here, charging nothing: the pages are charged
+    // one by one as the install adopts them (file_cluster_install_slot), so no
+    // charge is held across the read below. A window cut short restarts at the
+    // faulting slot and keeps what the payer could take; with no headroom at
+    // all the fault is refused, as a refused leaf is.
+    if (v->payer_record) {
+        u32 room = burrow_mint_headroom(v, p->as, proc_resource_exempt(p), (u32)ncluster);
+        if (!room) return FAULT_UNHANDLED_USER;
+        if (room < ncluster) {
+            cstart = freq->slot;
+            if (cend > cstart + room) cend = cstart + room;
+            ncluster = cend - cstart;
+            if (ncluster <= 1) return file_demand_page_single(p, fi, freq);
+        }
+    }
+
     // Staging buffer for ONE batched read of the whole cluster. KP_ZERO so a short
     // final read (EOF) leaves the tail zero (.bss-style fill), matching the single
     // path. order = smallest power-of-two >= ncluster. alloc failure -> degrade.
@@ -1200,12 +1447,13 @@ static enum fault_result file_demand_page_cluster(struct Proc *p,
     for (size_t i = 0; i < ncluster; i++) clpages[i] = NULL;
     bool alloc_ok = true;
     for (size_t i = 0; i < ncluster; i++) {
-        struct page *pg = alloc_user_pages(0, 0, proc_resource_exempt(p));  // fully memcpy'd below; no KP_ZERO
+        struct page *pg = alloc_user_pages_for(account_system_cache(), 0, 0,
+                                               proc_resource_exempt(p));  // fully memcpy'd below; no KP_ZERO
         if (!pg) { alloc_ok = false; break; }
         void *pkva = pa_to_kva(page_to_pa(pg));
         copy_page_words(pkva, sbuf + i * PAGE_SIZE);
         if (freq->exec)
-            arch_icache_sync_range(pkva, PAGE_SIZE);
+            file_fill_sync(pkva);
         clpages[i] = pg;
     }
     free_pages(stage, sorder);           // staging consumed (memcpy'd out)
@@ -1215,7 +1463,7 @@ static enum fault_result file_demand_page_cluster(struct Proc *p,
         return file_demand_page_single(p, fi, freq);
     }
 
-    // Install under the re-acquired vma_lock; free any un-adopted (loser/bail)
+    // Install under the re-acquired as->lock; free any un-adopted (loser/bail)
     // pages OUTSIDE v->lock (file_install_cluster_locked NULL'd the adopted ones).
     spin_lock(&p->as->lock);
     enum fault_result r =
@@ -1228,7 +1476,7 @@ static enum fault_result file_demand_page_cluster(struct Proc *p,
 
 // REVENANT R-2 / I-36: the BURROW_TYPE_FILE slow-path ENTRY. Runs the read-ahead
 // cluster fill (which degrades to the single-page path as needed), then drops the
-// Burrow pin exactly once, OUTSIDE vma_lock (the last unref's burrow_free_internal
+// Burrow pin exactly once, OUTSIDE as->lock (the last unref's burrow_free_internal
 // -> spoor_clunk may sleep -- leaf-lock discipline).
 static enum fault_result file_demand_page_slow(struct Proc *p,
                                                const struct fault_info *fi,
@@ -1237,8 +1485,9 @@ static enum fault_result file_demand_page_slow(struct Proc *p,
     // #194 / Linux fidelity: a page WHOLLY past the backing file's last page is
     // SIGBUS on Linux, and demand-zeroing it here would mint real memory the
     // I-32 page axis never sees (anonymous in effect, accounted as FILE, i.e.
-    // not at all -- the R-5 uncharged posture is justified by SHARED FILE BYTES,
-    // which these pages are not). Refuse BEFORE any allocation: nothing is
+    // not at all -- the R-5 uncharged posture is justified by FILE BYTES, shared
+    // or, for a private image, bounded by the mapping that holds them; these
+    // pages are neither). Refuse BEFORE any allocation: nothing is
     // minted, so nothing needs charging. The file's final PARTIAL page still
     // zero-fills past EOF (the read-short path), matching Linux. file_limit is
     // creation-time (close-to-open posture); UNKNOWN -- only the immutable
@@ -1268,22 +1517,19 @@ static enum fault_result demand_page_one(struct Proc *p,
 // I-24: a fault left unresolved while the thread's death is pending answers
 // FAULT_USER_DYING, never a snare:* of its own -- the death that abandoned the
 // page-in's read is the cause, and a snare:bus here would print a false user
-// fault and race the group's claimed status. Pending is sampled before the
-// page-in as well as after: a terminate latch revoked while the read unwound (a
-// peer installed a handler) leaves only the first sample true, and the EL0 arm
-// then finds the latch stale and re-executes rather than reporting the unwound
-// read as an I/O error.
+// fault and race the group's claimed status. Pending is read once, after the
+// page-in: a read that gave up for a terminate latch committed the death where
+// it read it (ARCH 8.8.2), so a handler a peer installed since cannot make the
+// abandoned read look like an I/O error.
 enum fault_result userland_demand_page(struct Proc *p,
                                        const struct fault_info *fi) {
     struct Thread *t = current_thread();
     bool own = t && t->proc == p;
-    bool dying = own && thread_die_pending(t);
     bool intr = t && t->note_interruptible;
     if (t) t->note_interruptible = false;
     enum fault_result r = demand_page_one(p, fi);
     if (t) t->note_interruptible = intr;
-    if ((r == FAULT_UNHANDLED_USER || r == FAULT_USER_BUS) && own &&
-        (dying || thread_die_pending(t)))
+    if ((r == FAULT_UNHANDLED_USER || r == FAULT_USER_BUS) && own && thread_die_pending(t))
         r = FAULT_USER_DYING;
     return r;
 }
@@ -1304,16 +1550,19 @@ static enum fault_result demand_page_one(struct Proc *p,
     // Proc owes a snare:bus death (Linux: SIGBUS from do_alignment_fault /
     // do_sea). Decided on the fault's class alone, before any lookup, so no
     // arm can answer it (B-1a' audit F17). The kernel-mode uaccess entry
-    // (exception.c) already admits only the three classes.
+    // (exception.c) sends the three classes here and a bus error on the
+    // access straight to its fixup.
     if (!fi->is_translation && !fi->is_access_flag && !fi->is_permission)
         return FAULT_USER_BUS;
 
-    // Fast path under vma_lock: resolve + install (ANON/MMIO/DMA + a FILE
+    // Fast path under as->lock: resolve + install (ANON/MMIO/DMA + a FILE
     // resident-hit). On a BURROW_TYPE_FILE miss, demand_page_locked sets
     // freq.needed + pins the Burrow; the slow path then runs OUTSIDE the lock
     // (the blocking dev->read cannot run under a spinlock -- the I-36 condition-5
     // death-interruptible page-in).
     struct file_fault_req freq = {0};
+    struct Thread *ft = current_thread();
+    freq.no_page_in = ft && ft->preempt_count != 0u;   // before as->lock adds to it
     spin_lock(&p->as->lock);
     enum fault_result r = demand_page_locked(p, fi, &freq);
     spin_unlock(&p->as->lock);

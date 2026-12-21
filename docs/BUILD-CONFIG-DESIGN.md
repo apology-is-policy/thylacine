@@ -108,8 +108,6 @@ BUILD_TYPE=debug          # debug | release
 TESTS=n                   # in-kernel test suite      -> -DKERNEL_TESTS
 BOOT_PROBES=n             # joey boot-test ladder     -> -DTHYLA_BOOT_PROBES
 DEV_ACCOUNTS=y            # bake dev login accounts   -> -DTHYLA_DEV_ACCOUNTS  (see 4.5)
-HARDENING_FULL=y
-KASLR=y
 SANITIZE=none             # none | ubsan | asan
 TICKLESS=y
 CHUNK_GOROOT=y            # -> THYLACINE_BAKE_GOROOT
@@ -142,7 +140,10 @@ config-file comments are generated from, and any future full TUI would reuse —
 it once, in the schema.
 
 - **compile-shape** — `BUILD_TYPE`, `TESTS`, `BOOT_PROBES`, `DEV_ACCOUNTS`,
-  `HARDENING_FULL`, `KASLR`, `SANITIZE`, `TICKLESS`.
+  `SANITIZE`, `TICKLESS`, `PRIVATE_ASYNC_QUAL`, `READINESS_QUAL`, `TEST_LEVERS`. KASLR (I-16) and the hardening
+  flags are not symbols: every image has both. `HARDENING_FULL` and `KASLR` were
+  symbols nothing applied, retired 2026-10-27 by operator vote; a profile that
+  still names one loads with an unknown-symbol warning and the line is ignored.
 - **bake-content** — `CHUNK_GOROOT`, `CHUNK_CLADE` (+`CHUNK_STORM`), `CHUNK_CHASE_W2`,
   `CHUNK_ALPINE`, `CHUNK_QUAKE`, `CHUNK_AURORA_CFG`; since DX-8 (2026-09-05)
   `CHUNK_DOSBOX`, `CHUNK_DUKE3D`, `CHUNK_TOMBRAIDER` and the choice
@@ -162,6 +163,42 @@ it once, in the schema.
 
 One symbol per independent decision — the orthogonalization that dissolves the
 bundles.
+
+**`TEST_LEVERS` (added 2026-11-17, operator vote 136, #880)** decides whether
+the display stack's test levers are compiled in: the `test-mode` cargo feature
+of tapestryd (the determinism verbs and the `probe-screen` pixel oracle),
+halcyond (the `#wedge` verb rule) and lictor (the broker's test requests).
+`y` is the default and every preset but production keeps it, because the gate
+scenarios drive those levers. `n` -- `configs/production.config` -- makes
+build.sh leave those three crates out of the workspace build
+(`--workspace --exclude ...`) and build them in one more invocation,
+`--no-default-features` with only their non-test features. Leaving them out
+of the workspace build matters for the crates that stay: Cargo's resolver 2
+unifies a shared dependency's features across one invocation, so building
+lictor (or tapestryd, whose `test-mode` turns lictor's on) with its defaults
+would hand corvus and caps-probe, which link lictor's library, a test-mode
+lictor. build.sh therefore asks Cargo's own resolver (`cargo tree -e
+normal,build`, over each invocation's exact selection and features) which
+crates get `test-mode`: none in either invocation under `n`; under `y`, every
+lever crate, and lictor again with lictor left out of the selection -- the
+positive controls, the second showing the check sees a `test-mode` that
+reaches a crate only through another crate's features. `READINESS_QUAL=y`
+is refused with `TEST_LEVERS=n`: the readiness probe puts libthyla-rs's test
+hooks in every binary, the opposite of what `n` promises. Before this symbol
+the levers were documented as "stripped for production" while every build,
+production included, compiled them in. The strip is also proven BY CONTENT:
+each lever crate announces `test levers compiled in` at startup from code
+under the feature, so a stripped binary must not contain that string, and a
+default one must (the positive control). build.sh checks it twice -- on the
+binaries it just built, and in `build_ramfs` on the binaries it stages, so
+`build.sh ramfs` or a host that skipped the Rust build cannot stage an
+earlier build's levers into a `TEST_LEVERS=n` image -- and
+`tools/check-production.sh --all` requires the build's `STRIPPED` ledger
+line. `tools/test-test-levers.py` (a host checker) drives the Rust step,
+`build_userspace_rust`, against a stub cargo and runs the resolver check
+against the real one, and its `--mutants` pass shows each of these checks
+turning red when removed. The strip is the second layer: tapestryd also gates the determinism
+verbs at runtime in every image (TAPESTRY.md 18.6).
 
 **The display group carries two decisions worth stating, because both look
 like arbitrary choices and are not.**
@@ -206,12 +243,12 @@ Instrument arc's I-9.
 
 The hand-coded bundles become data:
 
-| Preset | TESTS | BOOT_PROBES | DEV_ACCOUNTS | chunks |
-|---|---|---|---|---|
-| `configs/production.config` | n | n | **y** | lean set |
-| `configs/dev.config` | n | n | **y** | dev set |
-| `configs/ci.config` | y | y | y (implied) | test set |
-| `configs/everything.config` | n | n | y | all chunks on |
+| Preset | TESTS | BOOT_PROBES | DEV_ACCOUNTS | TEST_LEVERS | chunks |
+|---|---|---|---|---|---|
+| `configs/production.config` | n | n | **y** | **n** | lean set |
+| `configs/dev.config` | n | n | **y** | y | dev set |
+| `configs/ci.config` | y | y | y (implied) | y | test set |
+| `configs/everything.config` | n | n | y | y | all chunks on |
 
 `build.sh --config <name>` loads a preset. **Backward-compat migration:**
 `--production` becomes sugar for `--config production`, `--dev` for `--config dev`,
@@ -226,14 +263,14 @@ delivered by orthogonalization.
 
 ### 4.4 Fragment composition + precedence
 
-Overlays live in `configs/fragments/*.config` (e.g. `kaslr.config`,
-`hardening-full.config`, `chunk-go.config`). `build.sh --config production --with
-kaslr --with chunk-go` composes them.
+Overlays live in `configs/fragments/*.config` (e.g. `ubsan.config`,
+`release.config`, `chunk-go.config`). `build.sh --config dev --with
+release --with chunk-go` composes them.
 
 **Precedence (last writer wins):**
 ```
 built-in defaults  <  preset (--config)  <  fragments (--with, in order)  <
-explicit CLI (--set KEY=VAL, and legacy sugar --kaslr/--hardening-full/...)
+explicit CLI (--set KEY=VAL, and legacy sugar --release/--no-tickless/...)
 ```
 
 ### 4.5 Account decoupling (folded in per the vote)
@@ -340,7 +377,7 @@ copies), incl. the isolation guard that the real `configs/` is never touched.
 - **Six sibling forks** (in no Thylacine checkout), by exact commit: `go-thylacine`
   4bb69d2, `llvm-thylacine` 251b5b5 (branch `thylacine`, 6-patch series over
   llvmorg-22.1.8), `ambush` 563bae9, `gopls` f65d347, `mesa-thylacine` b7f9ed2,
-  `stratum/v2` (`main`).
+  `stratum` (`main`).
 - **Two manual-drop cache inputs**: Alpine minirootfs (3.21.0-aarch64) +
   busybox-static (1.37.0-r14.apk) — URL + sha256 each. Since Boosty B-0 also
   `icu4c-78.3-sources.tgz`.
@@ -463,3 +500,24 @@ untouched by this arc. git-on-viv remains the active mission; this is the detour
   yet. Next: the configurator core (lane 2), account decoupling folded in (lane 3),
   the wizard (lane 4), the manifest + forage (lane 5). The account-gate move is
   audit-bearing at impl.
+
+## Native readiness qualification option (November 9)
+
+`READINESS_QUAL` is a compile-group bool, default `n` and in no preset; its
+environment shim is `THYLACINE_READINESS_QUALIFICATION=1`. The build maps it to
+`kaua-term-probe/readiness-qualification` and logs the choice. That feature turns
+on libthyla-rs's `poll-worker-test` hooks, and Cargo unifies features across the
+workspace build, so every binary in such an image carries them; it is a fixture
+image for `readiness-qualification.exp` and `service-readiness-failure.exp`, which
+skip unless the same variable is set when they run. Until this option the two
+scenarios named a probe build no recipe produced, so every fleet run skipped them.
+
+## Native interaction qualification option (October 3)
+
+`HALCYON_INTERACTION_QUALIFICATION` is a display-group bool, default `n`.
+`--set HALCYON_INTERACTION_QUALIFICATION=y` opts into the native HIN1 adapter;
+its legacy environment shim is `THYLACINE_INTERACTION_QUALIFICATION=1`.
+The build maps it to the nondefault `halcyond/interaction-qualification` Cargo
+feature and logs the choice. Normal builds retain media-only discovery and two
+media connections. This is a development qualification option while HI1-R24
+capacity and failure checks remain outstanding; it does not enable modal UI.

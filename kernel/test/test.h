@@ -27,6 +27,8 @@
 
 #include <thylacine/types.h>
 #include <thylacine/spinlock.h>   // ARCH 8.12: TEST_SYSCALL_DISPATCH's mask-only bracket
+#include "test_registry.h"         // every registered test, declared once
+#include "../../arch/arm64/timer.h" // timer_now_ns, for TEST_YIELD_UNTIL
 
 struct test_case {
     const char *name;       // human-readable identifier
@@ -72,6 +74,67 @@ void test_soft_warn(const char *msg);
 // in the boot summary so host throttling is visible without failing CI.
 unsigned test_soft_warns(void);
 
+// A skipped test is neither passed nor failed: it logs a [skip] line and the
+// boot summary counts it. There is deliberately no bare skip call -- a test
+// skips only through a helper that first proves the configuration permits the
+// absence (test_requires and its wrappers, test_image_lookup), and
+// tools/test.sh refuses a [skip] line of any other shape, and a skip of
+// anything its own configuration attaches. A test must never return early on
+// a configuration it does not have without one of these.
+
+// Count of tests skipped during the last test_run_all.
+unsigned test_skipped(void);
+
+// Look up a file in the boot ramfs that ships whenever `key` does. Returns 0
+// with the blob. A miss returns -1 after FAILING the test when the image
+// carries `key` -- a stale ramfs would otherwise pass by skipping -- and after
+// skipping it when the image carries neither.
+int test_image_lookup(const char *path, const char *key, const void **blob, size_t *size);
+
+// A probe binary: ships whenever the image carries userspace (bin/joey). A
+// userspace-less image fails the suite anyway
+// (test_devramfs_live_bin_holds_the_programs); the skip keeps that one cause
+// from reading as a failure per probe.
+int test_probe_lookup(const char *path, const void **blob, size_t *size);
+
+// A heap buffer the runner owns, at least 16-byte aligned, so a large test
+// buffer costs the kernel image nothing (every static counts against its 8 MiB
+// window, ARCH 6.2). Valid until the test returns; the runner frees it once no
+// child is left to read it, and otherwise holds it for good. Hand it to a forked
+// child only, never to a kernel thread that can outlive the test. NULL, with the
+// test failed, when the heap refuses or the test already holds
+// TEST_SCRATCH_MAX.
+#define TEST_SCRATCH_MAX 8u
+void *test_scratch(size_t n);
+
+// test_probe_lookup, then a copy into test scratch: a ramfs file's bytes are
+// only 4-byte aligned, and the ELF loader wants more. -1 as test_probe_lookup;
+// -2 when the binary is present but could not be staged (the test is failed).
+int test_probe_stage(const char *path, const void **blob, size_t *size);
+
+// What a test needs from the machine, named by the bootargs word the launcher
+// (tools/run-vm.sh) adds once per instance it attached: thylacine.virtio-<kind>
+// per virtio-mmio device, thylacine.virtio-pci-<kind> per virtio PCI function,
+// thylacine.smp for more than one CPU, thylacine.msi for an MSI controller it
+// knows the machine has. `nth` is the instance the test needs (0 = the first).
+// Returns true when that instance is present. Absent and declared: FAILS the
+// test. Absent and undeclared: a counted skip, since this configuration lacks
+// it. Present and undeclared: FAILS the test when `exact` (the launcher
+// declares every instance of that kind, so it attached what it did not
+// declare); a kind the launcher can leave undeclared passes exact = false.
+bool test_requires(bool present, const char *token, u32 nth, bool exact, const char *absent);
+
+// The virtio-mmio device a test drives (test_requires, exact). QEMU's virt
+// machine always has 32 slots and an empty one reads DeviceID 0, so only the
+// launcher knows what it attached. Returns the device, or NULL.
+struct virtio_mmio_dev;
+struct virtio_mmio_dev *test_virtio_device(u32 device_id, const char *token);
+
+// Has a strong source seeded the kernel CSPRNG? An unseeded pool FAILS the
+// test: the boot refuses userspace on one before the suite runs (vote 18), so
+// reaching here unseeded means a seeding bug or a refusal that moved.
+bool test_strong_entropy(void);
+
 // Convenience macros. TEST_ASSERT short-circuits the current test on
 // failure (returns from the test_case's fn). TEST_EXPECT_EQ is a
 // thin wrapper that stringifies operands for a more useful message.
@@ -111,12 +174,83 @@ unsigned test_soft_warns(void);
 //
 //   test_kthread_join_free: the joiner waits until *exited is published
 //   (ACQUIRE pairs with the park's RELEASE -> thread_free's not-RUNNING gate is
-//   guaranteed), then reclaims t (its on_cpu spin covers the switch-away).
+//   guaranteed), then reclaims t (its on_cpu spin covers the switch-away). It
+//   answers false, freeing nothing, when the wait expires: t may still be
+//   running, so its caller must free nothing t uses.
 //
 // Bodies in kernel/test/test.c.
 struct Thread;
 void test_kthread_park_terminal(volatile bool *exited);
-void test_kthread_join_free(struct Thread *t, volatile bool *exited);
+__attribute__((warn_unused_result))
+bool test_kthread_join_free(struct Thread *t, volatile bool *exited);
+// The join for a caller whose next steps free what t uses: on expiry the
+// caller returns, and the runner's sweep is left with t.
+#define TEST_KTHREAD_JOIN(t, exited)                                        \
+    do { if (!test_kthread_join_free((t), (exited))) return; } while (0)
+
+// A kernel thread for a test: a thread of kproc, which never dies, so nothing
+// can kill it. Each create enters it on the runner's list, which it leaves when
+// it is freed by any path (thread_release's test hook, test_kthread_forget in
+// thread.h). After every test the runner's sweep takes each one left that has
+// exited or never ran off the list, and off every run tree, reddening its
+// test; it frees none, since a fixture may still hold one and free it later.
+// It stops the suite at one still running or asleep. Every kproc thread under
+// kernel/test is made here (tools/check-test-dying-slots.py, at build time).
+struct Proc;
+struct Thread *test_kthread_create(void (*entry)(void));
+struct Thread *test_kthread_create_with_arg(void (*entry)(void *), void *arg);
+struct Thread *test_kthread_create_for(struct Proc *owner, void (*entry)(void *),
+                                       void *arg);
+u32 test_kthreads_listed(void);
+// The runner's check (test_run_all, after test_dying_sweep). Returns the test
+// that started a thread still running or asleep, with *why saying which, and
+// touches no thread then; NULL to go on. *swept names a test whose thread it
+// took off the list. Either out pointer may be NULL.
+const char *test_kthread_sweep(const char **why, const char **swept);
+// Before that sweep, when a kernel thread is still live: every listed thread
+// queued and never run comes off its run tree, then each suite's ender lets its
+// threads' waits go (test_registry.h). Returns how many it found never run.
+u32 test_kthreads_end(void);
+
+// The same pair for a thread of a user Proc (not kproc). The resume path of its
+// last switch-out frees it (ARCH 7.3.2), so the joiner never touches the
+// Thread: it waits for *exited, then for `tid` (read before the thread was
+// readied) to leave p's list. Each park extincts in the other's kind of Proc,
+// so a mismatched pair fails at once rather than freeing a thread twice.
+struct Proc;
+void test_thread_park_terminal(volatile bool *exited);
+void test_thread_join_reaped(struct Proc *p, int tid, volatile bool *exited);
+// The joined thread is p's last: wait for *exited, then for p to hold none.
+void test_thread_join_last(struct Proc *p, volatile bool *exited);
+// Under p->threads_lock: is `tid` still on p's list? And does p hold no thread
+// at all (every one freed), the precondition of a fixture's proc_free?
+bool test_proc_holds_tid(struct Proc *p, int tid);
+bool test_proc_threads_freed(struct Proc *p);
+// Free a fixture Proc only once it holds no thread. A join that timed out leaks
+// it, so the test reports its own FAIL instead of proc_free's extinction ending
+// the suite.
+void test_proc_free_drained(struct Proc *p);
+
+// A user-Proc fixture thread is freed at its last switch-out (ARCH 7.3.2), so
+// once readied it is read by tid under its Proc's threads_lock, never through
+// the pointer its create returned. present is false once it has been freed.
+struct Rendez;
+struct Thread;
+struct test_thread_view {
+    bool           present;
+    int            state;            // enum thread_state
+    struct Rendez *blocked_on;
+    bool           on_debug_rendez;  // blocked_on is its own debug_rendez
+    u64            nsched;           // dispatch count: moves at a switch-in only
+};
+struct test_thread_view test_thread_view(struct Proc *p, int tid);
+bool test_thread_sleeping(struct Proc *p, int tid);   // present and SLEEPING
+// The caller holds p->threads_lock: p's thread tid, or NULL once it is freed.
+struct Thread *test_thread_by_tid_locked(struct Proc *p, int tid);
+// Wake what tid sleeps on -- its rendez_blocked_on, read under its wait_lock
+// inside p->threads_lock (the death cascade's order) -- or, with `debug`, its
+// own debug_rendez. A freed thread has nothing to wake.
+void test_thread_wake(struct Proc *p, int tid, bool debug);
 
 // A thread of a fresh Proc -- not kproc, which never dies -- for tests of what
 // a dying thread does. test_dying_kill kills it the way the group-terminate
@@ -124,22 +258,37 @@ void test_kthread_join_free(struct Thread *t, volatile bool *exited);
 // on, read under its wait_lock), without the cascade's broadcast IPI, which
 // would wake the idle secondaries (test_rendez_death_interrupts_sleep). A
 // reap that times out frees nothing: the thread may still be running.
-// Bodies in kernel/test/test.c.
-struct Proc;
+// A slot has static storage (tools/check-test-dying-slots.py, at build time):
+// test_dying_start enters it on the runner's list for the rest of the boot, and
+// after every test the runner's sweep ends and reaps any thread still in it
+// (test_dying_sweep). Bodies in kernel/test/test.c.
 struct test_dying {
-    struct Proc   *proc;
-    struct Thread *t;
+    struct Proc   *proc;       // NULL until started, and again once reaped
+    const char    *owner;      // the test that started it, for the sweep's report
+    int            tid;        // the thread, read by tid (test_thread_view)
     void         (*fn)(void *arg);
     void          *arg;
     volatile bool  done;       // fn returned (RELEASE)
     volatile bool  exited;     // parked terminally (RELEASE)
+    u32            kstack;     // its kernel-stack depth when fn returned
 };
 bool test_dying_start(struct test_dying *d, void (*fn)(void *arg), void *arg,
                       bool dead_now);
 bool test_dying_parked(const struct test_dying *d);
+// The slot's thread, read under its Proc's threads lock: it is freed at its last
+// switch-out, so a test never keeps a pointer to it. test_dying_is compares t
+// with it (t is never read); both are false/empty once it is gone.
+bool test_dying_is(const struct test_dying *d, const struct Thread *t);
+struct test_thread_view test_dying_view(const struct test_dying *d);
 bool test_dying_done(const struct test_dying *d);
 void test_dying_kill(struct test_dying *d);
 void test_dying_reap(struct test_dying *d);
+// The runner's sweep (test_run_all calls it after every test): ends and reaps
+// every thread a test left unreaped, waiting softly. Returns the test that
+// started one it could not end and reap, or one no suite claims, with *why
+// saying which; NULL to go on. *swept names a test that left a claimed thread
+// the sweep did reap. Either out pointer may be NULL.
+const char *test_dying_sweep(const char **why, const char **swept);
 
 // A thread of a fresh Proc blocked in a kernel wait that a Linux call on
 // signal(7)'s list reaches, and a caught interrupt posted to its Proc (ARCH
@@ -207,8 +356,7 @@ u64 test_free_pages_settled(void);
 // is silently racy again with no signal that the guard never guarded.
 //
 // `sched()` is declared by the includer (every user already calls it directly);
-// timer_now_ns is forward-declared here to keep an arch header out of test.h.
-u64 timer_now_ns(void);
+// timer_now_ns comes from arch/arm64/timer.h, included above.
 
 #define TEST_YIELD_BUDGET_NS (2ull * 1000ull * 1000ull * 1000ull)
 
@@ -359,5 +507,10 @@ extern const char *volatile g_test_proc_wait_what;
         syscall_dispatch(ctxp);                                             \
         spin_unlock_irqrestore(NULL, _tsd);                                 \
     } while (0)
+
+// test_9p_client.c's canned 9P2000.L responder: the one source of the reply
+// byte layouts, which the SrvConn device-gone tests stage handshakes through.
+int canonical_responder(void *ctx, const u8 *req, size_t req_len,
+                                 u8 *resp, size_t resp_cap);
 
 #endif // THYLACINE_KERNEL_TEST_H

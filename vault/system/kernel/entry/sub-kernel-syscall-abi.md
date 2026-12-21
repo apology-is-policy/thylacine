@@ -5,20 +5,49 @@ parent: moc-kernel-entry
 title: "The syscall ABI — the number space, the argument records, and the three copies of both"
 code:
   - kernel/include/thylacine/syscall.h
+  - kernel/include/thylacine/errno.h
   - usr/lib/libt/include/thyla/syscall.h
   - usr/lib/libt/include/thyla/poll.h
+  - usr/lib/libt/include/thyla/loom_service.h
+  - usr/lib/libt/include/thyla/loom.h
   - usr/lib/libt/src/start.S
   - usr/lib/libthyla-rs/src/lib.rs
+  - usr/lib/libthyla-rs/src/pty_interaction.rs
+  - kernel/include/thylacine/account.h
+  - usr/lib/libt/include/thyla/account.h
+  - usr/lib/libthyla-rs/src/account.rs
 audit: hard
 guarded-by: [inv-i5, inv-i13, inv-i32]
 validated-by: [prose, gate-smp, gate-interactive]
 locks: []
-abis: [abi-t-stat, abi-handle-rights, abi-errno]
+abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory-account]
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-11-02
+updated: 2026-11-30
 ---
+## T_E_NFILE (FT-0/FT-2, 2026-11-30)
+
+`T_E_NFILE` = 23, POSIX `ENFILE`: a 9P session's fid table holds only bound fids, so a walk
+naming a new fid finds no slot, and no reply owed would free one (ARCH 21.12;
+`docs/ERRORS.md`). `_Static_assert(T_E_NFILE == 23)` pins it; the client's `P9_E_NFILE`
+equals it (an assert in dev9p), and libthyla-rs maps it to `TooManyFilesInSystem`
+([[abi-errno]]).
+
+## Session registry factory ABI
+
+Native syscall 134 is SRV_REGISTRY_NEW: boot O_PATH fd, route pointer, count,
+zero flags. It was 127 until vote 13 (2026-10-19): 127..133 belong to syscalls
+other branches assigned first (main's 127/128, b3's 129..133), so the number
+no longer depends on landing order. Since the join with main (2026-11-03) this
+tree carries every one of those numbers, and 134 sits between them. Each
+route is 40 bytes (u32 length, u32 reserved, 32 name bytes). Public spawn bit
+11 delegates the dedicated factory role. Kernel C, libt C and Rust wrappers
+agree under tools/test-srv-registry-abi.py; the native ceiling advances to
+134, and the Linux rows it newly covers (128..134) are argued per number in
+vivarium.c ([[sub-kernel-vivarium]]). No Linux-number translation row or
+Imperium capability is introduced. See [[sub-kernel-devsrv]].
+
 ## SYS_FILE_LOCK 137 (B-3h2, 2026-10-29)
 
 A range reaching 2^64 answers `-T_E_INVAL`. `SYS_WSTAT` on dev9p's loose cached open of a
@@ -188,11 +217,16 @@ the register convention, the argument records copied across, and the bounds
 every one of them is checked against.
 
 C/kernel, C/libt and Rust mirror this contract. A focused check
-(`tools/test-native-handle-query.py`) pins the numbers appended since B-3b in
-every mirror that carries them, the native ceiling and the phenotype's
-collision asserts; build.sh runs it before every target and
-`tools/test-host-boundaries.sh` runs its mutants. This is not a claim that
-every mirror has an automated check.
+(`tools/test-native-handle-query.py`) holds every syscall number libt,
+libthyla-rs and Pouch's patches name to the kernel enum, by name, with a floor
+per mirror and the 138..141 region required in each, so a search that read
+nothing fails. Every Pouch define of a syscall number must be read or be an
+ENOSYS stub (0xFFFF), so a form the read misses fails too. Its `mirror` mutant
+moves NOTE_WAIT in Rust and in Pouch's 0072. It also pins the native
+ceiling and the phenotype's collision asserts. build.sh runs it before every
+target and `tools/test-host-boundaries.sh` runs its mutants. The numbers are
+derived; other mirrored values (flag words, records) have their own checkers or
+none.
 
 ## Contract
 
@@ -222,11 +256,21 @@ the word (libt, libthyla-rs, the pouch patch) and declare the tail (libt
 `T_SPAWN_EXT_CWD` + `struct t_sys_spawn_ext_cwd`; libthyla-rs `TSpawnExtCwd` and
 `Command::current_dir`); the fork needs no change until it sends one. What the
 tail does is [[sub-kernel-syscall-dispatch]]'s (STALK-DESIGN 4.3).
-Bit 1 is `SPAWN_EXT_THREADS` (the thread budget) on the trees that carry the
-thread model; this tree has no such tail and refuses the bit (-1).
-`SPAWN_EXT_ENV` (bit 2, 2026-10-28, [[dec-2026-10-28-spawn-env]]) announces a
-`struct sys_spawn_ext_env` after the cwd tail when bit 0 is set too,
-else at +104: `env_va` (u64; may be 0 when the length is), `env_len` (u32,
+`SPAWN_EXT_THREADS` (bit 1, thread-model C6) announces a `struct
+sys_spawn_ext_threads` after the cwd tail when bit 0 is set too, else at +104:
+`thread_budget` (u32, 1..the hard maximum; 0 is EINVAL) and `threads_flags`
+(u32, must be 0), 8 bytes. Mirrors: libt `T_SPAWN_EXT_THREADS` + `struct
+t_sys_spawn_ext_threads`, libthyla-rs `T_SPAWN_EXT_THREADS` +
+`TSpawnExtThreads`; no library helper sends it yet (joey builds the record by
+hand). The authority to raise it, `SPAWN_PERM_MAY_RAISE_THREAD_BUDGET` (bit
+10), is in `SPAWN_PERM_ALL` and, like bit 4, mirrored in neither library: no
+native caller confers it. What the tail does is
+[[sub-kernel-syscall-dispatch]]'s (ARCH 7.3.5).
+`SPAWN_EXT_ENV` (bit 2, 2026-10-28, [[dec-2026-10-28-spawn-env]], restated in
+[[dec-2026-10-29-spawn-env-r2]]) announces a
+`struct sys_spawn_ext_env` after the cwd and thread tails whose bits are set,
+else at +104 (a static assert in `kernel/syscall.c` pins that offset to those
+two lower tails): `env_va` (u64; may be 0 when the length is), `env_len` (u32,
 0..`SYS_SPAWN_ENV_DATA_MAX`, 32768 bytes, past it `T_E_2BIG`) and `env_flags`
 (u32, must be 0), 16 bytes. The block is the argv packing, NUL-terminated
 `NAME=VALUE` records, and it is the child's whole environment: nothing of the
@@ -241,12 +285,19 @@ more would make a child exec could not start. Mirrors: libt `T_SPAWN_EXT_ENV`,
 libraries also mirror `SPAWN_EXT_FLAGS_ALL` (`T_SPAWN_EXT_FLAGS_ALL`), and the
 same check holds their `T_SPAWN_EXT_*` members to the kernel's names and bits
 and each mask to exactly those members, proving each rule on a mutation (a
-member dropped, a mask missing one, a kernel member no mirror has). Pouch's
-`posix_spawn` sends it on every call (patch 0064, [[sub-pouch-process]]). The
-Go fork does not send it yet: the fork is shared by every tree, and a kernel
-without bit 2 refuses the bit, so it waits until every tree carries the
-kernel half. What the tail does is [[sub-kernel-syscall-dispatch]]'s and
+member dropped, a mask missing one, a kernel member no mirror has). The Go
+fork and pouch do not send it yet: the fork is shared by every tree, and a
+kernel without bit 2 refuses the bit, so it waits until every tree carries
+the kernel half. What the tail does is [[sub-kernel-syscall-dispatch]]'s and
 [[sub-kernel-content]]'s (ARCH 9.7).
+
+`SPAWN_EXT_ACCOUNT` (bit 3, 2026-11-04, operator vote 58) announces a `struct
+sys_spawn_ext_account` after the cwd, thread and environment tails whose bits are set, else
+at +104: `account_h` (u32, a `KOBJ_ACCOUNT` handle in the caller's table) and `account_flags`
+(u32, must be 0), 8 bytes. Mirrors: libt `T_SPAWN_EXT_ACCOUNT` + `struct
+t_sys_spawn_ext_account`, libthyla-rs `T_SPAWN_EXT_ACCOUNT` + `TSpawnExtAccount`, sent by
+`Command::account`; joey builds the record by hand. What the tail does is
+[[sub-kernel-syscall-dispatch]]'s.
 
 **`T_CAP_TCB_DIAL` (U, 2026-09-23).** Bit 14 joins the `T_CAP_*` mirror set in
 both userspace copies -- `usr/lib/libthyla-rs/src/lib.rs` and
@@ -390,6 +441,82 @@ that counted reproduced M8's 131, 95 and 124 on the M8 tree, and caught a
 planted missing arm and a planted wrong Rust value.
 
 
+**Vote 13 (2026-10-19).** `SYS_SRV_REGISTRY_NEW` = 134 (the D7 append, first
+minted at 127); `SYS__NATIVE_TOP` is 135 and `VIV_NATIVE_CEILING` 134.
+Measured on this tree, not incremented: **125** live numbers, the span runs to
+134 with holes at 26, 30, 43 and 127..133, the native switch (now
+`syscall_native_switch`) has exactly 125 arms, and both set differences are
+empty. The 127..133 hole is deliberate and pinned
+(`syscall.native_holes_unassigned`, then named `native_gap_unassigned`,, which counts each of the seven into the
+native switch's unknown arm through `syscall_unknown_count()` rather than
+trusting the -1 many handlers also return): those numbers belong to other
+branches.
+
+**Private Loom register records (2026-11-03).** `sys_loom_register_private` copies a record
+of up to 64 bytes onto the stack, so REAP, ABORT, QUERY and RETURN are not refused for
+memory; only TARGET and POOL allocate.
+
+**The memory account call (2026-11-03, operator votes 47 and 48).**
+`SYS_ACCOUNT` = 140: handle or `ACCOUNT_SELF`, operation, record pointer, record size.
+Reserved at MM-0 as a number and a layout; MM-1b gave it an arm, which serves the query
+on the caller's own account ([[abi-memory-account]]). On corona's tree `SYS__NATIVE_TOP`
+was 141 and `VIV_NATIVE_CEILING` 140; the aux join made them 142 and 141 (the note waits,
+below). The live count below does not move. [[abi-memory-account]]
+holds the records.
+
+**Thread-directed notes (2026-11-02, operator vote 14).** `SYS_POSTNOTE_TID` = 138:
+tid, name pointer, name length. Tid 0 is the calling thread, and the call reaches the
+caller's own Proc only, so it grants nothing a post to self does not. A name a program
+may not post is EINVAL, judged before the tid; a thread that has gone is ESRCH. A
+`snare:*` name is the caller's own death, as in `SYS_POSTNOTE`'s self arm, and `kill`
+goes through that arm's cascade. A fourth argument to `SYS_POSTNOTE` was not an option:
+x3 is unzeroed for old callers. `SYS__NATIVE_TOP` is 139 and `VIV_NATIVE_CEILING` 138.
+Measured on this tree: **128** live numbers, the span runs to 138 with holes at 26, 30,
+43, 129..133 and 135..137, `syscall_native_switch` has exactly 128 arms, and both set
+differences are empty. `syscall.native_holes_unassigned`, then named `native_gap_unassigned`, counts the eight holes above 128.
+libt has `t_postnote_tid`, libthyla-rs the same name.
+
+**The note table (2026-11-03, operator votes 18 and 20).** `SYS_NOTE_DISPOSE` = 139:
+name pointer, name length, disposition (`NOTE_DISP_DEFAULT` 0, `_IGNORE` 1, `_CAUGHT` 2),
+flags (`NOTE_DISP_RESTART` 1, on a caught row only). A name with no row (`sak`, any
+snare) and `kill` are EINVAL, as is a caught row with no handler and no notes fd. The
+first call governs the Proc until its next exec ([[sub-kernel-notes]]). Linux's 139 is
+`rt_sigreturn`, which `viv_linux_dispatch` intercepts ahead of the table.
+`SYS__NATIVE_TOP` is 140 and `VIV_NATIVE_CEILING` 139. `SYS_WALK_OPEN_OINTR` (0x2000) is
+an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and is stripped
+before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
+file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
+
+**The note waits (2026-11-03, operator vote 24; 2026-11-04, vote 28).** `SYS_NOTE_WAIT` = 141:
+`how` (`NOTE_WAIT_SUSPEND` 0, `NOTE_WAIT_TAKE` 1, `NOTE_WAIT_POLL` 2, `NOTE_WAIT_PENDING` 3),
+`set`, `rec_va`, `timeout_ns`, and `x4` = `nfds`, read by the poll form alone. The poll form's
+`set` is a mask, `rec_va` a `pollfd *` and zero `nfds` sleeps. It answers the ready count. The
+pending form wants the other three zero and answers a take word. A suspend's set
+is a mask, with `rec_va` 0 and a negative timeout or EINVAL. A take's is a word: `1 <<
+NOTE_BIT_*` for a family, `NOTE_TAKE_TTY_WINCH`, `_SUSP`, `_CONT`, `_QUIT`, `_HUP` in bits
+16..20 for one row of the tty family; `kill` and the snares are EINVAL. `rec_va` is a
+`struct note_record *` or 0, and a timeout of 0 polls. The call answers 0, or `-EINTR`,
+`-EAGAIN`, `-EINVAL`, `-EFAULT` (the note stays queued). `SYS_NOTE_DISPOSE`'s flags word
+gained `NOTE_DISP_RESETHAND` 2, `NOTE_DISP_NODEFER` 4 and `NOTE_DISP_MASK(m)` in bits 16..31,
+without a fifth register, since the refusal of unknown bits already made the word
+extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` is 142 and
+`VIV_NATIVE_CEILING` 141. 140 is `SYS_ACCOUNT` since the aux join brought corona/async-memory
+(2026-11-05); 142 and 143 are the last below the ceiling assert on `setgid` (144). libt and
+libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`.
+
+**Merge of main (2026-10-21).** corona/async-memory merged main `cba52ec9f`, so
+the three appends above meet: `SYS_JIT_CREATE_SEALED` = 127,
+`SYS_ICACHE_SYNC_SPACE` = 128, `SYS_SRV_REGISTRY_NEW` = 134; `SYS__NATIVE_TOP`
+is 135 and `VIV_NATIVE_CEILING` 134. Measured on the merged tree, not added up:
+**127** live numbers, the span runs to 134 with holes at 26, 30, 43 and
+129..133, `syscall_native_switch` has exactly 127 arms, and both set
+differences are empty. The deliberate hole is now 129..133 (b3's numbers), and
+`syscall.native_holes_unassigned`, then named `native_gap_unassigned`, counts those five.
+
+
+**The join with main (2026-11-03).** Both lines' appends meet: 129-133 and 135-137 from main, 134 and 138 from this line. Measured on the merged tree, not added up: **136** live numbers, the span runs 0-138 with holes 26, 30 and 43; `SYS__NATIVE_TOP` is 139 and `VIV_NATIVE_CEILING` 138. `syscall.native_holes_unassigned` counts the three holes through the unknown arm, which answers ENOSYS (vote 2026-10-22) and still counts them.
+
+
 `x8` carries the syscall number, `x0..x5` the arguments, `x0` the result —
 deliberately Linux's AArch64 convention, so a ported libc's syscall stub needs
 renumbering and nothing else. Userspace issues `svc #0`; the immediate is
@@ -415,6 +542,10 @@ a negative errno. The errno registry deliberately keeps `T_E_PERM` at 1 so that
 returning syscall can never distinguish "permission denied" from "generic
 failure", and the header says so, steering POSIX-EPERM contours to
 `T_E_ACCES` instead.
+
+`T_E_NOEXEC` is 8, POSIX's `ENOEXEC`, since operator vote 26: a file that resolved and may run
+and is not something this kernel can load. It is never the answer for a read that failed
+([[sub-kernel-exec]]).
 
 ## Mechanism
 
@@ -502,6 +633,9 @@ Every other record on this surface is pinned by nothing but its comments. Since
 2026-10-06 the same check holds the record's tails (`EXT_TAILS`): each kernel
 tail struct's offsets asserted, its 8-byte fields named `*_va`, and its in-tree
 mirrors matched by name, offset and size, with the same mutations proving it.
+The `_va` mutation is generic since thread-model C6: a tail with an address
+field has it renamed, and one without (the threads tail) gains an asserted,
+sized 8-byte field with no suffix, which the u64 rule must report.
 
 ### And the hazard is not only drift; it is concurrent allocation
 
@@ -634,6 +768,8 @@ hand back a budget the caller did not ask for and hide the misconfiguration".
 
 The CSPRNG read clamps. See Caveats.
 
+**The accounts behind `SYS_ACCOUNT` (MM-1).** `kernel/account.c` now holds the account tree and its ledger, which [[sub-kernel-accounts]] owns in substance. The call is live for `ACCOUNT_QUERY` on `ACCOUNT_SELF`, and the wrappers are `t_account` in libt and `t_account` and `t_account_query` in libthyla-rs.
+
 ## Data structures
 
 Thirteen argument and result records cross the boundary, each pinned by size and
@@ -662,6 +798,10 @@ path maximum, a 256-byte binary name, 512 argv entries in 64 KiB of data, 16
 inheritable descriptors.
 
 ## Concurrency
+
+`SYS_THREAD_EXIT` (`thread_exit_self`): the `THREAD_EXITING` commit, under
+the Proc's thread lock, precedes the clear-child-tid store, and the store cannot
+sleep ([[lock-proc-threads]], [[seam-exiting-tails-never-sleep]]).
 
 None owned. These are declarations; the file defines no state and takes no
 locks. Concurrency lives in the handlers.
@@ -753,7 +893,46 @@ be one 4 KiB staging buffer per round trip.
   (`docs/ERRORS.md`, ER-2 and ER-3). Most of SYS_READDIR's and SYS_CHDIR's
   refusals and SYS_STAT's path checks still answer a bare -1 (OPEN-BUGS
   2026-10-20 08:24Z); SYS_WSTAT converted on 2026-10-22. Until a call
-  converts, a caller handling both must know which is which per call.
+  converts, a caller handling both must know which is which per call. One exception, 2026-10-13 (operator vote 6):
+  Loom's ENTER and REGISTER answer a descriptor that names no ring with
+  `-T_E_BADF`, and an unknown REGISTER op with `-T_E_INVAL`. Since vote 7 the
+  same day every Loom refusal is an errno (LOOM.md 8.2a), as the comments on
+  libthyla-rs's raw `t_loom_*` wrappers now say.
+- **A too-wide argument is refused, never truncated (operator vote 8,
+  2026-10-13; ERRORS.md principle 6).** Loom conformed first; a sweep the same
+  day brought every native handler in `kernel/syscall.c` under the rule, and
+  `tools/check-arg-width.py`, run by `build.sh` on every ramfs bake, fails the
+  build on a cast of a raw argument to a narrower type that no full-width
+  check precedes. A handler reads an argument in one of four ways. A
+  descriptor goes through `sys_hidx_arg`: a value wider than an index becomes
+  -1, so the handler gives its own answer for a descriptor that names nothing,
+  after any check that precedes its lookup. An unsigned 32-bit word (a count,
+  a whence, a protection, wstat's fields, a signal class, rfork's flags) with
+  a high bit set answers `-T_E_INVAL`. A signed one (a pid, poll's timeout) goes through
+  `sys_s32_arg`, which accepts exactly the sign-extension an `int` binding
+  produces, so -1 still means "any child" and "wait forever". Torpor's
+  expected value goes through `sys_word32_arg`, which accepts either
+  extension: pouch passes it as `int` (musl's lock words are negative) and
+  libt as `unsigned int`, and both name the same word. Two narrowings stay on
+  purpose, each marked `// width:` where it happens: exits and exit_group
+  keep the status's low byte, as Linux does, and pci_claim's high word is the
+  ordinal. The Linux phenotype keeps Linux's truncation in the phenotype: a
+  T1 row narrows the words Linux's prototype declares 32-bit before the
+  renumber, and a T2 shell narrows its own (see [[sub-kernel-vivarium]]).
+  `/bin/argwidth-probe` (kernel test `syscall.argwidth_probe`) makes each
+  covered call twice, one bit apart, from EL0.
+  Before the vote, Loom's handlers cast `loom_fd` to `hidx_t` and `op`, `nargs`
+  and ENTER's counts and flags to `u32`, so a high word was ignored: op
+  `0x1_0000_0002` routed as op 2, and descriptor `0x1_0000_0005` named the
+  caller's own descriptor 5. The other handlers differed. Some refused a high
+  word (the PCI IRQ handle bound in `sys_pci_irq_create_handler`, the PTY
+  interaction fds in `sys_pty_register_for_proc`, the srv registry's
+  `source_fd`, the console episode op, `pci_map_range`'s protection); 37
+  descriptor reads in 32 functions and nineteen other words cast it away. A
+  postnote to pid `2^32 + self` posted to the caller itself. No authority
+  crossed a Proc through a cast (each alias was in the caller's own table or the
+  caller itself), but a caller that built an argument wrongly got a different,
+  successful request instead of a refusal.
 - **The `svc` immediate is unused.** Reserved as a class selector; nothing reads
   it.
 - **Environment pass-through at spawn was reserved and never built.** The
@@ -763,6 +942,16 @@ be one 4 KiB staging buffer per round trip.
 - **The blocking mode of the CSPRNG read does not exist.** See Caveats.
 
 ## Caveats
+
+- **libthyla-rs's `host-test` feature (2026-11-04).** Every stub's instruction goes through
+  `svc!()` or `svc_noreturn!()`. With the feature, a call answers ENOSYS and a call that
+  cannot return stops the test; `_start`, the rfork trampoline and the panic handler are
+  compiled out. A build for the guest target with the feature is a compile error. Without
+  it the expansion is the old literal: hello-rs's and capacity-probe's guest `.text` are
+  byte-identical to the tree before.
+
+- **`stack_base()` (2026-11-04).** libthyla-rs's auxv walk also keeps `AT_STACK_BASE`, for
+  the shell's recursion check ([[sub-utopia-parser]]). 0 where no exec said so.
 
 - **The CSPRNG read is the one call that silently caps, and four documents say
   otherwise.** An oversize request is clamped to the 4 KiB scratch bound and
@@ -813,6 +1002,14 @@ be one 4 KiB staging buffer per round trip.
   correctly. The stale copies are in the kernel header's own prose, describing
   the calls the bound applies to.
 
+## Internal ownership prerequisite (AS-2a)
+
+Spawn's existing budget stamp now distinguishes process owners from kernel
+AddrSpace pins. This changes no syscall number, argument record, errno, grant
+or cap: the internal AddrSpace grows from72 to80 bytes with existing offsets
+preserved. The private Loom encodings remain reserved and setup remains refused;
+[[abi-loom-service]] is still the boundary contract for their later activation.
+
 ## Provenance
 
 [[chg-2026-08-03-syscall-abi-sweep]], [[chg-2026-09-05-syscall-abi-census]].
@@ -820,6 +1017,18 @@ be one 4 KiB staging buffer per round trip.
 2026-10-28 (vote 28): `SPAWN_EXT_ENV` (bit 2) + `sys_spawn_ext_env` +
 `SYS_SPAWN_ENV_DATA_MAX`, and `T_E_2BIG`'s emitter list in `errno.h` names the
 tail. No number changed; the record stays 104 bytes.
+
+2026-10-29 (thread-model C7): `SYS_THREAD_SPAWN` starts a thread with its
+creator's note mask (operator vote; a semantics change with no number or record
+change), and the `SYS_NOTE_MASK` comment says a new thread starts with its
+creator's mask and a native exec clears it. libthyla-rs's startup comment now
+says every thread inherits main's `pipe` mask. C7-0 added a compile-time check
+that `SPAWN_PERM_ALL` is the union of the named bits, none aliasing another.
+
+2026-10-27 (thread-model C6): `SPAWN_EXT_THREADS` + `sys_spawn_ext_threads`
+and `SPAWN_PERM_MAY_RAISE_THREAD_BUDGET` (bit 10); `SYS_THREAD_SPAWN` answers
+ENOMEM when the user pool refuses the thread's kernel memory. No number
+changed; the record stays 104 bytes.
 
 2026-09-16: `SYS_BURROW_DETACH`'s documented `-1` list (syscall.h and the
 libthyla-rs `t_burrow_detach` mirror) now states the window refusal it always
@@ -1011,6 +1220,38 @@ No number changed and no record grew; the operator voted the additive shape
   checks repeat the handlers', so the syscall's answers and precedence are
   unchanged ([[sub-kernel-syscall-dispatch]]).
 
+## Terminal interaction operations and errno
+
+SYS_PTY_REGISTER implements suboperations 16..21 without moving any syscall
+number or ceiling. [[abi-pty-interaction]] pins all three mirrors, the 80-byte
+state, 24-byte input, offsets, alignments and signed-ID ceiling. The independent
+200-byte compiled oracle checks layout; [[sub-kernel-pts]] owns the implemented
+role, epoch and watch contract. No live clipboard is supplied by the kernel ABI.
+
+`kernel/include/thylacine/errno.h` is also owned here: each value is pinned by a
+static assertion and uses its POSIX number. [[abi-errno]] owns the full registry
+and mirror obligations. ENOSPC=28 distinguishes bounded interaction-capacity
+exhaustion from allocator failure; libthyla-rs maps it to `Error::NoSpace`. EXDEV=18 (a rename between two
+devices), EFBIG=27, EROFS=30 and ENAMETOOLONG=36 joined with the operator's signoff (vote M15,
+`dec-2026-11-14-exdev-and-names`); the last three name values servers already sent by value, so they mint no new
+ABI value. libthyla-rs maps them to `CrossesDevices`, `FileTooLarge`, `ReadOnlyFilesystem` and `NameTooLong`.
+The explicit error range passes unchanged through pouch and libt.
+
+The boot suite's native-marshaller wrapper and counter-boundary injection are
+KERNEL_TESTS-only kernel symbols, not added operations or exported user ABI.
+The native operation range, record sizes and mirrors remain unchanged. Faulting
+STATE/ACK/CHECK pointers and malformed lengths are covered through the actual
+marshaller; positive EL0 record transfer remains a distinct qualification step.
+
+The native Rust `pty_observer` adapter consumes these existing records and subops
+without reserving new ABI. [[sub-libthyla-rs]] describes locator validation,
+explicit revocation and RAII watcher ownership. Runtime application integration
+is distinct from compiling that adapter.
+
+The native Rust library now supplies T_SYS_DUP=12 and t_dup, matching the existing
+kernel and C ABI. File::try_clone requests its existing rights; the kernel's
+subset check remains authoritative. This adds a client wrapper, not a new syscall.
+
 ## B-1d: SYS_BURROW_MAP_FILE 126 (2026-09-24)
 
 `SYS_BURROW_MAP_FILE(fd x0, offset x1, length x2, prot x3, flags x4, addr x5)
@@ -1140,8 +1381,9 @@ Existing numbers whose answers changed, no number or record moved:
 - `SYS_LOOM_REGISTER` (67) moved from the bare -1 set to the errno set
   ([[dec-2026-10-07-loom-register-errno]]): `-EBADF` for a `loom_fd` or listed
   fd that is not open, `-EFAULT` for an argument array the kernel cannot read,
-  a failed write-behind flush's own errno (`-ENOSPC`, the server's `-EIO`, a
-  caught note's `-EINTR`, after which the run is still staged), `-EINVAL` for
+  a failed write-behind flush's errno (`-ENOSPC` or `-EDQUOT` when the server
+  refused for space, `-EIO` for any other refusal, vote M28; a caught note's
+  `-EINTR`, after which the run is still staged), `-EINVAL` for
   the rest. A caller that tested `rc < 0` is unaffected; `libthyla_rs`'s
   `register_handles` / `register_buffers` now map the value through
   `Error::from_syscall_return` instead of answering `InvalidArgument` for
@@ -1161,6 +1403,75 @@ old kernel fails loud instead of reading a raw word as packed. Mirrors: libt
 `<thyla/syscall.h>` (`WAIT_PACKED`, `WAIT_IF_SIGNALED`, `WAIT_TERMSIG`),
 `libthyla_rs` (`T_WAIT_PACKED`, `t_wait_if_signaled`, `t_wait_termsig`), and
 Pouch's `POUCH_WAIT_PACKED` in 0026 ([[sub-pouch-process]]).
+## Native C private Loom records
+
+Owns the libt loom_service.h mirror, previously indexed only by the ABI pin.
+It declares the same30 constants/10 records as kernel C and Rust, including
+provided-buffer create/receipt/return/query layouts. Every field offset and size
+is asserted; new pool records also assert eight-byte alignment. No wrappers or
+syscall numbers are added, and no private mode is enabled. See [[abi-loom-service]]
+and [[sub-kernel-loom]]; tools/check-loom-service-abi.py checks independent bytes.
+
+## Native C Loom ring stubs and burrow stubs (NA-2a, 2026-10-12)
+
+`thyla/loom.h` adds the native C mirror of the ring records in
+[[abi-loom-ring]] (params 88, SQE 64, CQE 16, header 64, buffer registration
+16). It asserts every field offset, not just the two the kernel pins. It also
+adds the three Loom stubs, SETUP 66, REGISTER 67 and ENTER 68, with their
+return contracts:
+- On the legacy route, setup answers fd or -1.
+- On the private route, it answers fd or -errno.
+- A params block the kernel cannot read answers -1 before any route is chosen.
+
+libt's `syscall.h` gains stubs for burrow ATTACH 37, DETACH 38, RESERVE 124 and
+PROTECT 125. ATTACH answers a vaddr, -1 (a bad length, no free gap, a failed map)
+or -ENOMEM (the page cap or the pool); DETACH answers 0 or -errno; RESERVE answers
+a vaddr or -errno; PROTECT answers 0 or -errno. It also gains
+the prot bits that mirror `BURROW_PROT_*`. Before this, native C reached none of
+them. These declarations route nothing and enable nothing: the private routes
+stay behind the kernel's qualification lever ([[sub-kernel-loom-bridge]]).
+`loom-bridge-probe` is the first consumer, and the only check on these mirrors
+against the kernel's own writes. `thyla/loom.h` also mirrors the full opcode list
+(NOP 0 .. STATFS 18), which `tools/check-loom-service-abi.py` compares with the
+kernel's.
+
+**Width audit round 1 append (2026-10-14).** chroot, pivot_root, unlink and
+rename now refuse a descriptor wider than an index like every other
+descriptor argument (they had cast it down). A Linux guest's syscall number is
+read by its low 32 bits, and a renumbered call returns its registers as Linux
+does: only x0 changes.
+
+**Width audit round 2 append (2026-10-14).** The fcntl arm and `viv_sock_row`
+convert the descriptor through `(u32)` before `hidx_t`, so a high half above a
+bounded low half is dropped by a defined conversion.
+
+## Descriptor numbers in a failed call (2026-10-14, vote 10)
+
+No answer a native caller sees changed. A failed pipe never installs a
+descriptor, and SYS_PIPE answers -1 exactly as before. For the Linux
+phenotype, four answers follow Linux more closely:
+- dup3 onto a number another thread's call holds reserved answers EBUSY
+  (Linux's own dup2/dup3 errno for that race).
+- socket and accept take their number before anything else that can fail,
+  so a full table answers EMFILE: before the /net open, and before accept
+  blocks. accept used to fail that way only after a peer had connected, and
+  socket answered a bare -1.
+- fchmodat and mkdirat no longer take a descriptor, so a full table does not
+  refuse them.
+- close of a reserved number answers EBADF, as it does on Linux.
+- connect whose socket a peer thread closed during the handshake, putting
+  its own file at the number, answers EIO and leaves that file in place.
+  Before, the swap released the peer's file and connect answered 0. If the
+  number names nothing a write can reach when the dial is about to be
+  written, connect now answers EBADF (it was ECONNREFUSED, from the failed
+  write by number).
+- bind, listen, accept, connect, getsockopt, sendto, recvfrom and recvmsg on a
+  number another call holds reserved answer EBADF. socket() and accept() claim
+  their row before they install, so these used to find the row and answer as
+  if the socket were there.
+
+The rationale is in [[dec-2026-10-14-descriptor-slot-reservation]].
+
 
 ## SYS_MOUNT and SYS_UNMOUNT answer an errno per refusal (2026-10-19)
 
@@ -1173,7 +1484,9 @@ that does not resolve, `-EBADF` for a source that is not a live readable Spoor
 handle (an index of 2^32 or more no longer narrows onto a live handle),
 `-ENOTDIR` as before, `-ELOOP` for a cycle and `-ENOSPC` for a full table.
 `SYS_UNMOUNT`: the same path answers, and `-EINVAL` when nothing is mounted at
-the point. `T_E_NOSPC` (28) joins `errno.h`. A caller that tested `rc != 0` or
+the point. `T_E_NOSPC` (28) joins `errno.h`. (`T_E_DQUOT`, 122, joined it on
+2026-11-17, vote M28: a server's quota refusal of a write-behind run crosses
+as itself, as ENOSPC does; no new value, Linux's.) A caller that tested `rc != 0` or
 `rc < 0` is unaffected. Mirrors: libt's `t_mount` and `t_unmount` comments;
 `libthyla_rs` gains `Error::NoSpace`, and `territory::unmount` maps the value
 instead of answering `NotFound` for every failure; ut's `unmount` names the
@@ -1227,3 +1540,13 @@ carries the bits and a `t_wstat` without x6; the Rust mirror
 `t_wstat_times`, which sets x6 ([[sub-libthyla-rs]]). Pouch's front end is patch
 0063 and the vivarium's is Linux `utimensat` (88); go-thylacine follows in
 G12-d.
+
+## The shared anonymous cores are not ABI (2026-11-14, votes 117 + 119)
+
+`syscall.h` declares three more in-kernel cores, `sys_mmap_anon_core`,
+`sys_mmap_fixed_anon_core` and `sys_burrow_dontneed_core`, visible to the
+phenotype's shell and (through `VISIBLE_IF_KERNEL_TESTS`) to the kernel tests.
+None is a syscall: no number, native word or Linux row was added, and the
+native `SYS_BURROW_RESERVE` / `SYS_BURROW_DECOMMIT` keep their words and their
+-1 returns. Shared anonymous memory is reachable from the Linux phenotype only
+([[sub-kernel-syscall-dispatch]], [[sub-kernel-vivarium]]).

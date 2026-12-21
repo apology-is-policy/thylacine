@@ -25,36 +25,6 @@
 #include <thylacine/vivarium.h>  // VIV_PROT_* (the MAP_FIXED prot word)
 #include <thylacine/vma.h>
 
-void test_env_set_get(void);
-void test_env_create_idempotent(void);
-void test_env_overwrite_truncate(void);
-void test_env_unset_monotonic(void);
-void test_env_iter_order(void);
-void test_env_bounds(void);
-void test_env_table_grows(void);
-void test_env_grow_after_a_peer(void);
-void test_env_install_any_size(void);
-void test_env_render_environ(void);              // VIVARIUM V-4b-6
-void test_env_render_environ_eq_in_name(void);   // VIVARIUM V-4b-6
-void test_env_clone_deep_independent(void);
-void test_env_free_null_tolerant(void);
-void test_devenv_bestiary(void);
-void test_devenv_walk_reuse_nc(void);
-void test_devenv_walk_read(void);
-void test_devenv_readdir_type_byte(void);
-void test_devenv_stat_native_shapes(void);
-void test_devenv_open_binds_opener(void);
-void test_devenv_create_binds_creator(void);
-void test_devenv_unopened_id_needs_its_env(void);
-void test_devenv_unlink_answers_its_errno(void);
-void test_devenv_entry_backs_no_mapping(void);
-
-// Non-static in syscall.c but header-less.
-extern s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
-                                  bool exec, u64 offset);
-extern s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
-                                        u64 length_raw, u32 pr, u64 offset);
-
 // proc_alloc gives a fresh Proc with a NULL (empty) env; ZOMBIE + proc_free
 // releases it (env_free runs in proc_free). Mirrors test_allowance.c::amk/adrop.
 static struct Proc *emk(void) { return proc_alloc(); }
@@ -852,7 +822,7 @@ void test_devenv_unlink_answers_its_errno(void) {
     env_free(p);
 }
 
-// A variable backs no file mapping (Dev.no_file_mapping). The open entry passes
+// A variable backs no file mapping (Dev.may_back_mapping unset). The open entry passes
 // every earlier gate of both mapping cores -- it is readable and its size is
 // known -- so ENODEV is that gate's answer and no other's. Measure first, assert
 // last: a broken gate would leave a mapping to drain before any assert returns.

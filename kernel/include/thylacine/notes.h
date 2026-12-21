@@ -109,6 +109,13 @@ struct Thread;
 // infallible.
 #define NOTE_QUEUE_DEPTH  16u
 
+// Slots past the depth, which no post may fill. A direct note the post already
+// answered 0 for and that must move to the queue cannot be refused, and it takes
+// one of these unless a note of its name is queued (notes_move_to_queue_locked).
+// One per family suffices; notes.c asserts it.
+#define NOTE_RING_SPARE   10u
+#define NOTE_RING_SLOTS   (NOTE_QUEUE_DEPTH + NOTE_RING_SPARE)
+
 // Coalesce threshold: when count >= this, kernel-synthetic posters of an
 // already-queued same-name note merge (preserving the most recent arg,
 // post-order ordering unchanged for that name). Userspace SYS_POSTNOTE
@@ -163,12 +170,26 @@ struct Thread;
 // INTERRUPT's, so a Proc that ignores Ctrl-C still dies of an unhandled term.
 #define NOTE_BIT_TERM        7u
 
+// The user-defined notes (SIGUSR1, SIGUSR2; docs/ERRORS.md "The user-defined
+// notes"): catchable, default terminate, and meaning whatever the program says.
+// A bit each, so a program can catch or mask one alone.
+#define NOTE_BIT_USR1        8u
+#define NOTE_BIT_USR2        9u
+
 // F4 audit close: includes NOTE_BIT_SNARE (bit 4) for the snare:*
 // family even though no v1.0 consumer exists; reserves the bit
 // position for v1.x. PTY-1b adds NOTE_BIT_TTY (bit 5), live. IM-1 adds
-// NOTE_BIT_SAK (bit 6), live. The signal chunk adds NOTE_BIT_TERM (bit 7),
-// live -- the last family the per-Thread u8 claim and designation hold.
-#define NOTE_MASK_SUPPORTED  0xffu
+// NOTE_BIT_SAK (bit 6), live. The signal chunk adds NOTE_BIT_TERM (bit 7), live.
+// The user-defined pair takes bits 8 and 9. A family word is therefore wider than
+// a byte: Thread's note_target, note_claim and note_direct are u16, and
+// Proc.note_caught holds latch and claim in a u32. notes.c asserts each fits.
+#define NOTE_MASK_SUPPORTED  0x3ffu
+
+// Thread.note_wait_flags. MASK_HELD: this call runs under a mask of its own, and
+// note_saved_mask holds the thread's. NOHAND: the tail re-issues the call if it
+// unwound and no handler ran, whatever the row says, as Linux's ERESTARTNOHAND does.
+#define NOTE_WF_MASK_HELD  0x01u
+#define NOTE_WF_NOHAND     0x02u
 
 // #15: the DEFAULT ACTION of a note -- what happens when nobody catches it.
 // One value per row of `g_known_notes`, so a note's disposition is a property
@@ -185,6 +206,7 @@ enum note_default {
     NOTE_DFL_IGNORE    = 2,  // child_exit, tty:winch, tty:cont
 };
 
+#ifdef KERNEL_TESTS
 // The default action for a supported note name; NOTE_DFL_TERMINATE for an
 // unknown one. PURE -- a table lookup with no side effects, which is the point:
 // the policy is unit-testable without driving the noreturn terminate leg.
@@ -194,6 +216,7 @@ enum note_default {
 // majority disposition, and an unknown name cannot actually arrive: every
 // caller passes a name that came out of `g_known_notes` in the first place.
 enum note_default notes_default_action(const char *name);
+#endif // KERNEL_TESTS
 
 // In-kernel note record. The ring lives in `struct NoteQueue.ring` (inline
 // — the queue is heap-allocated once per Proc at proc_alloc).
@@ -241,12 +264,15 @@ struct NoteQueue {
     u32                      tail;        // index of next enqueue
     u32                      count;
     u32                      _pad;        // explicit 8-byte alignment
-    struct Note              ring[NOTE_QUEUE_DEPTH];
+    struct Note              ring[NOTE_RING_SLOTS];
     // F3 audit close (sub-chunk 13a): devnotes_read uses the poll_-
     // waiter_list mechanism — each reader has its own private Rendez +
     // stack-allocated poll_waiter; producers wake via poll_waiter_list_-
     // wake which is multi-waiter-safe. No per-queue single-waiter Rendez.
     struct poll_waiter_list  poll_list;   // register-then-observe hooks (devnotes_read AND SYS_POLL)
+    // The walk of `poll_list` a post under g_proc_table_lock owes
+    // (proc_wake_or_owe; specs/poll_owed.tla). Under g_proc_table_lock.
+    struct poll_owed         owed;
 };
 
 // `kill` recognition — the special-case non-catchable note. The constant is
@@ -273,6 +299,14 @@ struct NoteQueue {
 
 _Static_assert(sizeof(NOTE_NAME_TERM) <= NOTE_NAME_MAX,
                "NOTE_NAME_TERM does not fit NOTE_NAME_MAX");
+
+// The user-defined notes, SIGUSR1's and SIGUSR2's. Userspace-postable.
+#define NOTE_NAME_USR1 "usr1"
+#define NOTE_NAME_USR2 "usr2"
+
+_Static_assert(sizeof(NOTE_NAME_USR1) <= NOTE_NAME_MAX &&
+               sizeof(NOTE_NAME_USR2) <= NOTE_NAME_MAX,
+               "NOTE_NAME_USR1 and NOTE_NAME_USR2 do not fit NOTE_NAME_MAX");
 
 // `snare:*` family — kernel-synthetic notes posted on EL0 unhandled
 // fault. Per docs/ERRORS.md "Fault-note naming". Each name fits within
@@ -384,7 +418,8 @@ _Static_assert(sizeof(NOTE_NAME_SNARE_ABORT) <= NOTE_NAME_MAX,
 enum note_death_sig {
     NOTE_SIG_HUP  = 1,  NOTE_SIG_INT  = 2,  NOTE_SIG_QUIT = 3,  NOTE_SIG_ILL  = 4,
     NOTE_SIG_TRAP = 5,  NOTE_SIG_ABRT = 6,  NOTE_SIG_BUS  = 7,  NOTE_SIG_FPE  = 8,
-    NOTE_SIG_KILL = 9,  NOTE_SIG_SEGV = 11, NOTE_SIG_PIPE = 13, NOTE_SIG_TERM = 15,
+    NOTE_SIG_KILL = 9,  NOTE_SIG_USR1 = 10, NOTE_SIG_SEGV = 11, NOTE_SIG_USR2 = 12,
+    NOTE_SIG_PIPE = 13, NOTE_SIG_TERM = 15,
 };
 
 // The signal a death by the note `name` records: a snare:* name, or a
@@ -417,7 +452,8 @@ struct NoteQueue *notes_queue_alloc(void);
 
 // Release a NoteQueue. Caller must ensure no thread is currently
 // registered on `q->poll_list` (handled by proc_free's ordering: ZOMBIE
-// state is set, all threads EXITING, no devnotes_read can be in flight).
+// state is set, all threads EXITING, no devnotes_read can be in flight)
+// and no walk's bookmark is on it (proc_free waits them out).
 void notes_queue_free(struct NoteQueue *q);
 
 // Post a note to `p->notes`. `name` is bounded to NOTE_NAME_MAX-1 chars +
@@ -441,10 +477,13 @@ void notes_queue_free(struct NoteQueue *q);
 // poster would revisit (e.g. reserve the head slot for interrupt/kill).
 //
 // Wakes every registered hook on q->poll_list (devnotes_read parkers AND
-// SYS_POLL pollers; multi-waiter via the poll_waiter_list mechanism).
+// SYS_POLL pollers; multi-waiter via the poll_waiter_list mechanism), after
+// dropping q->lock; a poster holding g_proc_table_lock owes the walk to the
+// lock's release instead (proc_wake_or_owe).
 int notes_post(struct Proc *p, const char *name, u32 arg,
                struct Proc *sender, bool synthetic);
 
+#ifdef KERNEL_TESTS
 // Dequeue the next deliverable note for `t` — the DISPATCHER variant.
 // Two passes: (1) kill-first scan regardless of mask (N-4 non-catchable),
 // (2) first mask-permitted non-kill entry. Returns 1 if a note was popped
@@ -457,6 +496,7 @@ int notes_post(struct Proc *p, const char *name, u32 arg,
 // (R2-F1: a Proc reading /dev/notes would otherwise consume its own kill).
 int notes_dequeue_locked(struct Proc *p, struct Thread *t,
                          struct Note *out);
+#endif // KERNEL_TESTS
 
 // Peek the dispatcher's next deliverable note (kill-first; mask-permitted
 // otherwise). Returns 1 if an entry exists (copied to *out), 0 if empty.
@@ -500,13 +540,23 @@ int notes_name_is_kill(const char *name);
 // makes "no stale ignored note survives" hold. See kernel/notes.c.
 u32 notes_discard_name(struct Proc *p, const char *name);
 
+// Thread-directed notes (ARCH 7.6.4). notes_direct_bit: the family bit of a name a
+// program may aim at one thread, or -1 (`kill`, and every name no program may
+// post). notes_direct_is_fatal: this name's default would end `p` now.
+// notes_direct_ignored: `p` has chosen to ignore it, so a post drops it.
+int  notes_direct_bit(const char *name);
+bool notes_direct_is_fatal(struct Proc *p, const char *name);
+bool notes_direct_ignored(struct Proc *p, const char *name);
+
+#ifdef KERNEL_TESTS
 // F5 + F6 audit close (sub-chunk 13a): re-enqueue a previously-dequeued
 // note at the HEAD of the queue. Used by devnotes_read on uaccess failure
 // and by notes_deliver_at_el0_return on user-stack-push failure to
 // preserve the N-2 (consumed exactly once) invariant — the note is put
 // back so the next consume can pick it up. Caller MUST hold
-// p->notes->lock. Returns 0 on success. Cannot fail at v1.0 since the
-// caller just popped (so there is space).
+// p->notes->lock, and wakes the queue's hooks after dropping it
+// (proc_wake_or_owe(&q->owed)): this does not. Returns 0 on success. Cannot
+// fail at v1.0 since the caller just popped (so there is space).
 int notes_reenqueue_head_locked(struct NoteQueue *q, const struct Note *n);
 
 // LS-5 P2 (ARCH 8.8.2): would an uncaught `interrupt` default-terminate `p` at
@@ -518,10 +568,16 @@ int notes_reenqueue_head_locked(struct NoteQueue *q, const struct Note *n);
 // the full decision without the noreturn exits() path. Caller MUST hold
 // p->notes->lock.
 int notes_interrupt_should_terminate_locked(struct Proc *p, struct Thread *t);
+#endif // KERNEL_TESTS
+
+// ARCH 8.8.3: is `p`'s disposition per note, in its table? A Linux Proc's always
+// is, a native Proc's from its first SYS_NOTE_DISPOSE until its next exec. Pure; no
+// lock required.
+bool notes_table_governs(const struct Proc *p);
 
 // Would `name` take its DEFAULT action on `p`? False iff something intercepts
-// it: a native handler (handler_va), a phenotype sigtab handler, or a phenotype
-// SIG_IGN. Pure; no lock required (each read is a single atomic load).
+// it: a native handler with no table (handler_va), a table's caught row, or a
+// table's ignored row. Pure; no lock required (each read is a single atomic load).
 //
 // Exists because a decider that runs INSTEAD of notes_post cannot rely on the
 // SIG_IGN drop inside it. proc_tty_susp_would_stop_locked is the caller that
@@ -530,6 +586,7 @@ int notes_interrupt_should_terminate_locked(struct Proc *p, struct Thread *t);
 // rather than during the post.
 bool notes_proc_default_applies(struct Proc *p, const char *name);
 
+#ifdef KERNEL_TESTS
 // PTY-1b: the name-returning generalization of the above -- the canonical
 // (.rodata, program-lifetime) name of the first DELIVERABLE terminate-class
 // note (interrupt / tty:quit / tty:hup: queued AND its family bit unmasked
@@ -575,6 +632,7 @@ const char *notes_stop_note_name_locked(struct Proc *p, struct Thread *t);
 // selected its note by class. Caller MUST hold p->notes->lock.
 int notes_stop_dequeue_locked(struct Proc *p, struct Thread *t,
                               struct Note *out);
+#endif // KERNEL_TESTS
 
 // PTY-1b (PTY-DESIGN.md section 4): kernel-synthetic note fan-out to a
 // process group -- the pgrp generalization of proc_console_post_interrupt.
@@ -601,37 +659,35 @@ int notes_post_pgrp(u32 pgid, const char *name, u32 arg);
 int notes_post_pid(int pid, const char *name, u32 arg);
 
 // =============================================================================
-// LS-5c (P3-terminate, ARCH 8.8.2): the terminate-disposition interrupt latch.
+// LS-5c (ARCH 8.8.2): the terminate latches.
 // =============================================================================
 //
-// PROC_FLAG_INTR_TERMINATE_PENDING (proc.h) caches "an uncaught interrupt
-// will terminate this Proc at its next EL0-return tail" so the #811
-// sleep/tsleep register-then-observe can read it LOCK-FREE (the sleep path
-// must never take q->lock -- the devnotes F3-close ABBA). ALL latch writes
-// run under p->notes->lock: the set in notes_post's interrupt arm, and the
-// clears in the three disposition-change choke points below + the
-// drained-last-interrupt clear inside the dequeue helpers. The EL0-return
-// tail re-validates against the live queue, so a stale-positive latch costs
-// one spurious *_INTR unwind, never a wrong termination.
-//
-// Known caveat (RW-0 F4, accepted): the spurious-*_INTR window has a
-// multi-thread variant. Thread B registering a handler (SYS_NOTIFY) or
-// opening the notes fd (self-managing) AFTER an interrupt armed the latch
-// but BEFORE a latch-woken thread A reaches its EL0-return tail clears the
-// latch — but A has already unwound its blocked syscall *_INTR (e.g. a 9P
-// RPC surfaces -P9_E_IO). No wrong termination (the tail re-validates, and a
-// fault re-validates at the fault: notes_fault_dying_latch); the cost is one
-// EINTR-class return on A, the POSIX EINTR-with-handler shape. Reachable: a
-// phenotype guest that clones threads is multi-thread, and a phenotype
-// handler install is not one of the clearing choke points, so its latch stays
-// armed until the note is delivered or drained.
+// One PROC_FLAG_*_TERMINATE_PENDING bit per terminate-default note (proc.h)
+// caches "this note, queued and uncaught, ends the Proc at an EL0-return tail",
+// so the death predicate reads it LOCK-FREE (the sleep path must never take
+// q->lock -- the devnotes F3-close ABBA). Every arm and clear runs under
+// p->notes->lock through notes_latch_write_locked: the post's arm, the drain of
+// a class's last note, the disposition re-read, the self-managing mark, the
+// tail's yield. A read that finds a latch commits the death by a lock-free swap
+// (vote 35): PROC_FLAG_TERMINATE_COMMITTED, with the latch it acted on left
+// armed. Every latch write refuses once that is set, so a handler installed
+// after the read revokes nothing, and one installed before it clears the latch
+// and the read is false. The RW-0 F4 caveat that stood here -- a handler
+// installed after a latch-woken unwind left the thread living with an answer
+// given for its death -- was that window.
+
+// ARCH 8.8.3: a disposition just changed. Discards nothing: it sets the terminate
+// and caught latches to what the queue says under the new disposition, then wakes
+// and rouses as a post would. The caller stored the disposition first and holds no
+// lock (it takes q->lock, then p->threads_lock). `p` is the caller's own, or one
+// it pins.
+void notes_disposition_reread(struct Proc *p);
 
 // Register/clear the async note handler (the SYS_NOTIFY body). Stores
-// handler_va with RELEASE (pairs with the dispatcher's acquire, F9) and, when
-// registering (handler_va != 0), clears the terminate latch -- BOTH under
-// q->lock, so the store+clear cannot interleave with notes_post's
-// check-handler-then-arm and leave a stale armed latch behind a registered
-// handler (which would *_INTR every future sleep of a surviving Proc).
+// handler_va with RELEASE (pairs with the dispatcher's acquire, F9); clearing it
+// resets a native table's caught rows; then notes_disposition_reread, so no stale
+// latch is left behind a registered handler (which would *_INTR every future sleep
+// of a surviving Proc) and none is missing behind a cleared one.
 void notes_set_handler(struct Proc *p, u64 handler_va);
 
 // Mark `p` self-managing (the SYS_NOTE_OPEN tail; wraps
@@ -639,32 +695,68 @@ void notes_set_handler(struct Proc *p, u64 handler_va);
 // q->lock, same serialization rationale as notes_set_handler.
 void notes_mark_self_managing(struct Proc *p);
 
+// SYS_NOTE_WAIT's forms, and the phenotype's rt_sigsuspend, rt_sigtimedwait, ppoll,
+// pselect6 and rt_sigpending (ARCH 8.8.3). notes_wait_suspend always answers a negative
+// errno. notes_wait_take answers 0 with the note in *out and where it came from in
+// *direct, which notes_wait_untake takes back if the caller cannot hand the note over.
+// notes_take_for_sigset is a Linux sigset as a take word: a signal with no note
+// names nothing, and SIGKILL's note is nobody's to take. notes_sigset_for_take goes the
+// other way, for a word that names rows.
+//
+// notes_wait_mask_begin puts a mask in place for one call that can also end some other
+// way: 0 to go on, or -T_E_INTR when only the tail can act on what is queued. `forever`
+// says the call has no timeout, so that re-issuing it loses nothing. notes_wait_mask_end
+// takes the call's answer: anything but -T_E_INTR had no note to report, and puts the
+// mask back at once. Neither does anything in a handler. notes_wait_pending answers a
+// take word of what is queued for this thread and held.
+s64  notes_wait_suspend(struct Thread *t, u64 mask);
+s64  notes_wait_take(struct Thread *t, u64 take, s64 timeout_ns, struct Note *out,
+                     int *direct);
+void notes_wait_untake(struct Thread *t, int direct, const struct Note *n);
+s64  notes_wait_mask_begin(struct Thread *t, u64 mask, bool forever);
+void notes_wait_mask_end(struct Thread *t, s64 result);
+u64  notes_wait_pending(struct Thread *t);
+u64  notes_take_for_sigset(u64 set);
+u64  notes_sigset_for_take(u64 take);
+bool notes_take_word_valid(u64 take);
+
+// The SYS_NOTED bodies. notes_noted_restore puts back the user context saved
+// at delivery (NCONT): 0, or -1 when `t` is not in a handler. notes_noted_default
+// takes the note's default action (NDFLT); its STOP and IGNORE dispositions
+// return.
+struct exception_context;
+int notes_noted_restore(struct exception_context *ctx, struct Thread *t);
+int notes_noted_default(struct exception_context *ctx, struct Thread *t);
+
 // The WIDENED #811 death predicate (ARCH 8.8.1 + 8.8.2): true iff `t`, on
 // returning to its EL0-return tail now, will die there -- its Proc is
-// group-terminating (group_exit_msg set), OR a terminate-disposition
-// `interrupt` is pending (the latch) and `interrupt` is not masked for `t`
-// (a masked thread defers: it neither unwinds nor terminates until it
-// unmasks). LOCK-FREE (atomic loads + the owner-read note_mask): callable
-// from sleep/tsleep's register-then-observe under wait_lock/r->lock, from
-// torpor's post-register check under torpor_lock, and from the 9P client's
-// reader-unwind decision. Replaces every direct group_exit_msg load at
+// group-terminating (group_exit_msg set), OR a terminate latch is armed for a
+// family not masked for `t` (a masked thread defers: it neither unwinds nor
+// terminates until it unmasks), OR a fatal note aimed at `t`, OR the Proc's
+// death is committed. Reading true for a latch or an aimed note commits the
+// death (ARCH 8.8.2): a handler installed after the read revokes nothing.
+// LOCK-FREE (atomic loads, one compare-and-swap, the owner-read note_mask):
+// callable from sleep/tsleep's register-then-observe under wait_lock/r->lock,
+// from torpor's post-register check under its bucket's lock, and from the 9P
+// client's reader-unwind decision. Replaces every direct group_exit_msg load at
 // those sites.
 bool thread_die_pending(struct Thread *t);
+
+// ARCH 8.8.2 (vote 35): the note `p`'s committed death is by -- the one terminate
+// latch the commit left armed -- or NULL when no death is committed. Lock-free.
+const char *notes_death_committed(const struct Proc *p);
 
 // thread_die_pending's group-death leg alone, with the same holds (the exit
 // close until forced, the kthread join): never a terminate latch. The
 // predicate of sleep_death_only (DEBUG-FS-DESIGN §5g).
 bool thread_group_death_pending(struct Thread *t);
 
-// The EL0 fault arm's act on a terminate latch: a fault left unresolved while
-// thread_die_pending read true for a latch, not a group death. exits() with the
-// first queued terminate note `t` would die of -- the tail's own pick, made
-// here because the tail defers a note while a handler runs or the user SP is
-// unusable, and the faulting instruction would re-execute into the same fault
-// forever. When no queued note of an armed class would still default-terminate
-// (a phenotype handler installed for it since the arm, which clears no latch),
-// those latches are stale: cleared under q->lock, and the call returns. Owner
-// thread only.
+// The EL0 fault arm's act on a death a page-in gave up for: thread_die_pending
+// read true and the caller filtered group death, so a death is committed (ARCH
+// 8.8.2), and this exits() with the note it names. The tail would defer it while
+// a handler runs or the user SP is unusable, and the faulting instruction would
+// re-execute into the same fault forever. Returns only when nothing is committed,
+// which no true read leaves. Owner thread only.
 void notes_fault_dying_latch(struct Thread *t);
 
 // Can a death end this thread's sleeps? Not a kernel thread's (no death
@@ -672,6 +764,13 @@ void notes_fault_dying_latch(struct Thread *t);
 // loom_free's kthread join: a wait either one starts ends only when its event
 // comes.
 bool thread_death_reaches(struct Thread *t);
+
+#ifdef KERNEL_TESTS
+const char *notes_latch_note_name_for_test(u32 latch);
+
+// The latch thread_die_pending would commit for `t` in `flags`, without
+// committing: the per-family pairing, read apart from the commit.
+u32 notes_latch_for_test(u32 flags, const struct Thread *t);
 
 // item 11 (ARCH §8.8.3): the NON-death sibling of thread_die_pending. True iff a
 // CAUGHT, deliverable note (a handler is installed OR the Proc self-manages its
@@ -696,15 +795,21 @@ bool thread_caught_note_deliverable(struct Thread *t);
 // sites evaluate it LAST, only when every other unwind gate has passed.
 bool thread_caught_note_claim(struct Thread *t);
 
+// ARCH 8.8.3: the tail's last word on a call whose wait unwound with no handler run
+// here. Re-issues it if nothing is left to report; clears the mark.
+struct exception_context;
+void notes_call_settle(struct exception_context *ctx, struct Thread *t);
+#endif // KERNEL_TESTS
+
 // ARCH 8.8.3 (dec-2026-10-12-note-target): the posting walk's designation.
 // thread_caught_wait_kind is the enum caught_wait of the wait `t` is entering
 // (sleep_common/tsleep_common publish it under t->wait_lock). notes_handoff_
 // target ends the designations that wait cannot honour, keeping only `keep`,
 // and walks again for a family still queued; no lock held. notes_exit_drop_
 // locked ends `t`'s claim and designation at its THREAD_EXITING commit, under
-// g_proc_table_lock.
+// t->proc->threads_lock.
 u8   thread_caught_wait_kind(const struct Thread *t, bool caught_ok);
-void notes_handoff_target(struct Thread *t, u8 keep);
+void notes_handoff_target(struct Thread *t, u16 keep);
 void notes_exit_drop_locked(struct Thread *t);
 
 // bug-2 (VIVARIUM 6.23): does `t` hold a PHENO_LINUX note handler that ESCAPED
@@ -726,12 +831,10 @@ bool thread_note_handler_escaped(const struct Thread *t, u64 sp_el0);
 
 // 11b-9p (item 11): does `p`'s reader handle -T_E_INTR? A caught-note wait unwind
 // returns EINTR to userspace, and a reader that does not expect it breaks (the
-// native ut $(cmd) capture, 11b-core's build bug). PHENO_LINUX programs go through
-// musl, which is EINTR-aware by construction (POSIX); native (libthyla-rs) readers
-// are NOT until they retry -T_E_INTR (11c). So the caught-note sleep unwind is gated
-// on this in the sched caught branch: only an EINTR-ready Proc unwinds; a native
-// reader's opted-in sleep degrades to death-only (the note delivers late, the
-// pre-item-11 behavior -- no regression). Widens to native per-reader at 11c.
+// native ut $(cmd) capture, 11b-core's build bug). A Proc whose table governs has
+// said which notes it expects (ARCH 8.8.3): the latch reads the row, so only a
+// caught row's note unwinds. Every other Proc has said nothing, and its opted-in
+// sleep degrades to death-only (the note delivers late, as before item 11).
 bool proc_caught_note_eintr_ready(struct Proc *p);
 
 // ARCH 8.8.3: the caught-note unwind decision, all but the wait's own condition
@@ -768,9 +871,27 @@ void notes_post_pipe(struct Proc *writer);
 // Bring-up
 // =============================================================================
 
-// Initialize a NoteQueue in place. Used by notes_queue_alloc; exposed for
-// kernel-test harnesses that drive the queue directly without going through
-// the proc_alloc path.
-void notes_queue_init(struct NoteQueue *q);
+// The last leg of every EL0-return tail (vectors.S), after the die and stop
+// checks: delivers the deliverable notes before the thread re-enters EL0.
+void notes_deliver_at_el0_return(struct exception_context *ctx);
+
+#ifdef KERNEL_TESTS
+// The in-kernel tests' reach into notes.c (.claude/rules/kernel-code.md,
+// "Cross-file declarations"): hooks compiled only with the tests, and
+// functions that are static in a production build (VISIBLE_IF_KERNEL_TESTS).
+const char *notes_known_name_for_test(u32 i);
+u32 notes_name_terminate_latch_for_test(const char *name);
+void notes_release_claims_for_test(struct Thread *t);
+const char *notes_snare_death_name_for_test(u32 i);
+int notes_tail_candidate_for_test(struct Proc *p, struct Thread *t, struct Note *out,
+                                  int *direct);
+int notes_tail_consume_for_test(struct Proc *p, struct Thread *t, int direct,
+                                struct Note *out);
+void notes_tail_unconsume_for_test(struct Proc *p, struct Thread *t, int direct,
+                                   const struct Note *n);
+u64  notes_interrupted_mask_for_test(const struct Thread *t);
+void notes_handler_mask_enter_for_test(struct Thread *t, u64 handler_mask);
+void notes_handler_resets_for_test(struct Proc *p, u32 sn);   // an enum viv_signote
+#endif // KERNEL_TESTS
 
 #endif  // THYLACINE_NOTES_H

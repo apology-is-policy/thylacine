@@ -47,6 +47,11 @@ kernel lift + the RPi4/5 grounding); it composes I-1 + I-5 + I-2/I-25 + I-15 +
 I-29/I-30 + pci-1b, inventing only the one allowance mechanism.
 
 **Angle #12 — unified runtime authority (imperium + mandate + the trusted path).**
+The September 24 approved implementation specification, `docs/USER-AUTHORITY-DESIGN.md`,
+develops this synthesis with explicit use/admin/delegation separation and
+revocation provenance. Its related-work comparison is evidence for mechanisms,
+not proof of priority or novelty; implementation status remains explicit.
+
 One OS unifying **JIT self-elevation** (imperium — a fork-propagating legate scope
 for your own shell, SAK-gated, atomically de-escalated), **persistent attenuated
 delegation** (the mandate — a *censor* grants a citizen a bounded, standing,
@@ -54,16 +59,15 @@ revocable-by-key-rotation subset of its own authority, redeemed silently at
 login), and a **medium-independent trusted path** (the SAK episode below every
 renderer), all on a single `capability ∩ namespace ∩ time` substrate — and with
 **network authority expressed as namespace-shaped mandates** (a narrowed `/net`
-view + a netd per-principal policy) rather than packet-filter rules. Each peer
-holds only a fragment: cloud PIM (AWS STS / Azure PIM) has elevation but no
-namespace axis; macaroons/biscuit have attenuatable tokens but no kernel
-enforcement; seL4 has capability mint/revoke but no identity or persistence;
-Fuchsia routes capabilities but at build time, not runtime-delegatable; Plan 9 has
-namespace restriction but no scoped-cap delegation. The fusion — runtime,
-kernel-enforced, identity-bearing, namespace-AND-capability,
-self-elevation-AND-delegation, with the Roman public-law vocabulary
-(*imperium* / *legate* / *mandatum* / *censor* / *edictum*) naming the mechanism
-exactly — is new. Designed in `docs/IMPERIUM-DESIGN.md` (self-elevation, ACCEPTED)
+view + a netd per-principal policy) rather than packet-filter rules. The closest
+precedents supply different parts of this model: seL4
+provides object-capability delegation and revocation; Genode mediates scoped
+service sessions; Fuchsia routes component capabilities; Plan 9 composes
+namespaces and userspace authentication. The proposed contribution is their
+integration with persistent human policy and trusted, bounded self-elevation in
+Thylacine. This is a novelty candidate, not an established priority claim; the
+September 24 review does not show that each peer lacks all other pieces.
+Designed in `docs/IMPERIUM-DESIGN.md` (self-elevation, ACCEPTED)
 + `docs/MANDATE-DESIGN.md` (delegation, ACCEPTED) + `docs/TRUSTED-PATH.md` (the
 SAK); composes I-1/I-2/I-22/I-25/I-27/I-28 + the new I-35; v1.0 ships the
 namespace tier (imperium + mandate-namespace), the cap-resource-scope tier is v1.x.
@@ -454,7 +458,7 @@ Thylacine's totalization:
 **Risk — Low**:
 - Plan 9 / 9Front have proven the model works.
 - 9P2000.L is well-documented and stable.
-- Stratum v2's 9P2000.L server is the integration target; Stratum already speaks the dialect we need (and its OS-integration manual at `stratum/v2/docs/OS-INTEGRATION.md` is the canonical guide for the Thylacine binding).
+- Stratum v2's 9P2000.L server is the integration target; Stratum already speaks the dialect we need (and its OS-integration manual at `stratum/docs/OS-INTEGRATION.md` is the canonical guide for the Thylacine binding).
 - Risk is in totalization rigor — it's tempting to ad-hoc a small subsystem instead of writing a 9P interface for it. The audit policy (CLAUDE.md) catches this.
 
 **Alternative approaches considered**:
@@ -751,20 +755,20 @@ The Rust implementation matters: parsing bash-subset syntax, managing the scroll
 
 The model:
 
-- Stratum runs as a userspace daemon (`stratumd`, one process per pool, bound to a Unix socket). The kernel mounts it at `/` via Thylacine's `mount` syscall, which translates to a 9P `Tattach` over the socket — the v9fs-equivalent integration model recommended in `stratum/v2/docs/OS-INTEGRATION.md §3-4`.
+- Stratum runs as a userspace daemon (`stratumd`, one process per pool, bound to a Unix socket). The kernel mounts it at `/` via Thylacine's `mount` syscall, which translates to a 9P `Tattach` over the socket — the v9fs-equivalent integration model recommended in `stratum/docs/OS-INTEGRATION.md §3-4`.
 - The kernel's 9P client speaks **9P2000.L + Stratum extensions** to Stratum: `Tsync` (explicit sync barrier on a fid), `Treflink` (single-dataset reflink; cross-dataset gated on Stratum's rekeying primitive, deferred upstream), `Tbind` / `Tunbind` (per-connection subvolume composition), `Txattrwalk` family (POSIX xattrs end-to-end), plus the full 9P2000.L baseline (`Tlopen`, `Tlcreate`, `Tsymlink`, `Tmknod`, `Trename`, `Treaddir`, `Tstatfs`, `Tgetattr`, `Tsetattr`, `Treadlink`, `Tlock`, `Tgetlock`, `Tlink`, `Tmkdir`, `Trenameat`, `Tunlinkat`).
-- Each Thylacine process gets its own 9P connection to Stratum (one connection per Proc; at v1.0 — see VISION §11 for the rationale). Stratum's per-connection fid namespace per `stratum/v2/docs/reference/20-9p.md` handles the isolation.
+- Each Thylacine process gets its own 9P connection to Stratum (one connection per Proc; at v1.0 — see VISION §11 for the rationale). Stratum's per-connection fid namespace per `stratum/docs/reference/20-9p.md` handles the isolation.
 - Per-connection Stratum territory = per-process Thylacine territory inside Stratum's purview. Composition within Stratum (multiple subvolumes overlaid) uses Stratum's `Tbind` / `Tunbind`. Composition across servers (Stratum + a network FS) uses Thylacine's `bind` / `mount` (kernel-level).
 - Stratum's per-extent encryption (ML-KEM-768 + XChaCha20-Poly1305 hybrid), Merkle integrity, lock-free Bε-tree metadata, snapshots / hold / release / rollback, send/recv, dedup, tiered storage — all transparent to the kernel. The kernel sees: 9P operations succeed or fail; when they succeed, the data is integrity-verified.
 - Stratum's `janus` key agent runs as another userspace 9P server (`/srv/janus/`). Thylacine's boot path unwraps the `.key` sidecar via janus (passphrase / TPM / Argon2id / hardware token) before forking `stratumd`; programs needing key-mediated operations interact with janus over 9P just like any other server.
-- Stratum's admin synthetic 9P filesystem (`/ctl/`, served by `stratumd` on a second Unix socket) is consumed by Thylacine's userspace admin tools as a mounted 9P tree (typically at `/srv/stratum-ctl/`). Topology — pools / datasets / snapshots / scrub / events / Prometheus metrics — documented in `stratum/v2/docs/reference/22-ctl.md`.
+- Stratum's admin synthetic 9P filesystem (`/ctl/`, served by `stratumd` on a second Unix socket) is consumed by Thylacine's userspace admin tools as a mounted 9P tree (typically at `/srv/stratum-ctl/`). Topology — pools / datasets / snapshots / scrub / events / Prometheus metrics — documented in `stratum/docs/reference/22-ctl.md`.
 
 **Scope — in**:
 - Kernel 9P client speaking 9P2000.L + Stratum extensions (Phase 5, the integration phase).
 - `mount` syscall integration: `mount(fd, path, "subvol_name")` translates to `Tattach` with the subvolume name as `aname`.
 - Per-process 9P connection establishment at process creation (`rfork`).
 - Connection cleanup at process termination.
-- Initramfs → Stratum boot transition per `stratum/v2/docs/OS-INTEGRATION.md §4`: ramfs holds `stratum`, `janus`, `init` binaries; init unwraps the `.key` sidecar; init forks `stratumd --pool ... --key ... --fs-listen ... --ctl-listen ...`; init waits for FS socket bind (readiness signal); init mounts `/sysroot` over 9P; init pivots root.
+- Initramfs → Stratum boot transition per `stratum/docs/OS-INTEGRATION.md §4`: ramfs holds `stratum`, `janus`, `init` binaries; init unwraps the `.key` sidecar; init forks `stratumd --pool ... --key ... --fs-listen ... --ctl-listen ...`; init waits for FS socket bind (readiness signal); init mounts `/sysroot` over 9P; init pivots root.
 - Stratum's authentication via janus 9P session at mount time.
 
 **Scope — deferred** (post-v1.0):
@@ -782,7 +786,7 @@ The model:
 - 9P round-trip latency (Stratum loopback) p99 < 500µs.
 - Stress: 1000 concurrent file operations across 10 connections without leak or protocol error.
 - Encryption / snapshot / clone / send-recv operations tested via the `stratum` CLI inside Thylacine.
-- Atomic-snapshot upgrade test (per `stratum/v2/docs/OS-INTEGRATION.md §8`): snapshot root dataset → simulate broken upgrade → rollback via `/ctl/datasets/<id>/rollback-snapshot` → reboot succeeds.
+- Atomic-snapshot upgrade test (per `stratum/docs/OS-INTEGRATION.md §8`): snapshot root dataset → simulate broken upgrade → rollback via `/ctl/datasets/<id>/rollback-snapshot` → reboot succeeds.
 
 **Dependencies**:
 - Stratum at Phase 9 (9P server + extensions). External dependency, coordinated.

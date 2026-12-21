@@ -116,6 +116,10 @@ enum viv_intr {
 // `args`, and any number not listed (a new row included), is VIV_INTR_NEVER.
 enum viv_intr vivarium_intr_class(u64 linux_nr, const u64 *args);
 
+// ARCH 8.8.3 (signal(7)'s two lists): would SA_RESTART re-issue this call? PURE. A
+// NULL `args`, and any number not listed, is false.
+bool vivarium_call_restartable(u64 linux_nr, const u64 *args);
+
 // The Linux aarch64 numbers this table knows. Named so the tests assert against
 // symbols rather than magic numbers, and so a future row addition is a one-line
 // diff next to its number. (Linux's aarch64 table is stable ABI — these values
@@ -261,8 +265,8 @@ enum {
     //     never authority. A mis-declared Proc is comprehensively broken
     //     either way; I-43 is about what it can REACH, not whether it works.
     //
-    // A future row below 100 owes the same paragraph. Do not reach for the
-    // ceiling argument again without checking the number.
+    // A future row at or below VIV_NATIVE_CEILING owes the same paragraph. Do
+    // not reach for the ceiling argument again without checking the number.
     VIV_LINUX_PSELECT6    = 72,
     VIV_LINUX_PPOLL       = 73,
 
@@ -546,8 +550,8 @@ enum {
 };
 
 // The highest ASSIGNED native Thylacine syscall number. Every vivarium row
-// above this is free of collision by construction; the two rows below it
-// (pselect6 72, ppoll 73) carry their own per-number argument, above.
+// above this is free of collision by construction; every row below it carries
+// its own per-number argument (pselect6 72 and ppoll 73 were the first).
 //
 // THE OBLIGATION, and the reason this is a symbol: a new native syscall above
 // the ceiling makes the ceiling argument stop holding for every row at or below
@@ -629,7 +633,28 @@ enum {
 // at 137, rt_sigtimedwait's number: a VIV_ENOSYS row consumed before the native
 // switch, which now argues its number on its own (vivarium.c). The lowest row
 // still argued by the ceiling is rt_sigqueueinfo (138), a VIV_ENOSYS row.
-#define VIV_NATIVE_CEILING 137
+//
+// SYS_POSTNOTE_TID lands at 138 (operator vote 2026-11-02), rt_sigqueueinfo's
+// number: a VIV_ENOSYS row consumed before the native switch, which now argues
+// its number on its own (vivarium.c). The lowest row still argued by the
+// ceiling is rt_sigreturn (139).
+//
+// SYS_ACCOUNT reserves 140 (operator votes 47 and 48), and the ceiling rises over
+// rt_sigreturn and setpriority, each with its own per-number argument in vivarium.c.
+// The lowest row still argued by the ceiling is setgid (144).
+//
+// SYS_NOTE_DISPOSE takes 139 (operator vote 18, 2026-11-03), rt_sigreturn's number,
+// which viv_linux_dispatch intercepts before the table; the argument in vivarium.c
+// now names the native call.
+//
+// SYS_NOTE_WAIT lands at 141 (operator vote 24, 2026-11-03), over getpriority, which
+// has no row, as setpriority has none; its argument is in vivarium.c. The lowest row
+// still argued by the ceiling is setgid (144).
+//
+// Votes 24 and 28 make rt_sigsuspend (133), rt_sigpending (136) and rt_sigtimedwait
+// (137) VIV_TIER2 rows, which viv_linux_dispatch also consumes before the native
+// switch; vivarium.c argues UMASK's, LSTAT's and FILE_LOCK's collisions again for them.
+#define VIV_NATIVE_CEILING 141
 
 // -----------------------------------------------------------------------------
 // TIER 2 — translators (V-2b).
@@ -1015,24 +1040,33 @@ enum {
     VIV_MADV_POPULATE_WRITE = 23,
 };
 
-// What a translated madvise does: RELEASE = the decommit core (DONTNEED and
-// FREE -- a MADV_FREE page is one Linux may take at any moment, so taking it
-// now is inside the contract); HINT = answer 0 over a mapped range, ENOMEM
-// over a hole, and change nothing (Linux's own effect for these, minus the
-// readahead / THP / dump-filter policy Thylacine has no counterpart for).
+// What a translated madvise does: RELEASE = the decommit core (FREE -- a
+// MADV_FREE page is one Linux may take at any moment, so taking it now is
+// inside the contract; Linux refuses it, EINVAL, over anything but private
+// anonymous memory, and so does the core); DONTNEED = the same release over
+// private anonymous memory, which also admits a shared anonymous range and
+// only unmaps it, the contents kept (votes 117 + 119: Linux's zap over shmem);
+// HINT = answer 0 over a mapped range, ENOMEM over a hole, and change nothing
+// (Linux's own effect for these, minus the readahead / THP / dump-filter
+// policy Thylacine has no counterpart for).
 enum viv_madvise_kind {
-    VIV_MADVISE_RELEASE = 0,
-    VIV_MADVISE_HINT    = 1,
+    VIV_MADVISE_RELEASE  = 0,
+    VIV_MADVISE_HINT     = 1,
+    VIV_MADVISE_DONTNEED = 2,
 };
 
 // Linux `flags` bits (generic musl `include/sys/mman.h`).
 enum {
     VIV_MAP_SHARED          = 0x01,
     VIV_MAP_PRIVATE         = 0x02,
+    VIV_MAP_SHARED_VALIDATE = 0x03,
+    VIV_MAP_DROPPABLE       = 0x08,    // Linux 6.11: anonymous memory the kernel may drop
+    VIV_MAP_TYPE            = 0x0f,    // the map-type field: do_mmap switches on it
     VIV_MAP_FIXED           = 0x10,
     VIV_MAP_ANONYMOUS       = 0x20,
     VIV_MAP_NORESERVE       = 0x4000,
     VIV_MAP_STACK           = 0x20000,
+    VIV_MAP_HUGETLB         = 0x40000,   // through a descriptor: EINVAL (no file here is hugetlbfs)
     VIV_MAP_FIXED_NOREPLACE = 0x100000,
 };
 
@@ -1176,14 +1210,33 @@ enum viv_verdict vivarium_mmap_fixed_file_decide(u64 addr, u64 prot, u64 flags,
 enum viv_verdict vivarium_mmap_fixed_anon_decide(u64 addr, u64 prot, u64 flags,
                                                  u64 fd, u64 offset);
 
+// Votes 117 + 119 (VIVARIUM 6.21): shared anonymous memory, the private anon
+// arms (1) and (3) with MAP_SHARED for MAP_PRIVATE. The shell mints a
+// BURROW_TYPE_ANON_SHARED Burrow, which a fork shares rather than copies, at
+// the Linux prot under an RW ceiling. A shared /dev/zero map through a
+// descriptor open for writing reaches these as the anonymous call does.
+#define VIV_MMAP_SHARED_ANON_FLAGS_ADMITTED \
+    ((u32)(VIV_MAP_SHARED | VIV_MAP_ANONYMOUS))
+#define VIV_MMAP_FIXED_SHARED_ANON_FLAGS_ADMITTED \
+    ((u32)(VIV_MAP_SHARED | VIV_MAP_FIXED | VIV_MAP_ANONYMOUS))
+#define VIV_MMAP_SHARED_ANON_PROT_ADMITTED \
+    ((u32)(VIV_PROT_READ | VIV_PROT_WRITE))
+
+enum viv_verdict vivarium_mmap_shared_anon_decide(u64 addr, u64 prot, u64 flags,
+                                                  u64 fd, u64 offset);
+enum viv_verdict vivarium_mmap_fixed_shared_anon_decide(u64 addr, u64 prot, u64 flags,
+                                                        u64 fd, u64 offset);
+
+#ifdef KERNEL_TESTS
 // True iff no argument tuple is admitted by more than ONE mmap arm. Pure; exists
 // so the disjointness the arms' comments CLAIM is a checked fact rather than a
-// set of assertions that agree with each other. Covers all four arms pairwise --
+// set of assertions that agree with each other. Covers all six arms pairwise --
 // they separate on the flags word alone (each arm demands EXACT equality against
 // a distinct value), so this also fails loudly if a future edit relaxes any of
 // those equalities into a mask test.
 bool vivarium_mmap_arms_disjoint(u64 addr, u64 prot, u64 flags,
                                  u64 fd, u64 offset);
+#endif // KERNEL_TESTS
 
 // -----------------------------------------------------------------------------
 // TIER 2 — mprotect (B-1a; ARCH 6.5 "The permission ceiling"). A translated row
@@ -1243,7 +1296,8 @@ enum viv_verdict vivarium_madvise_decide(u64 advice, enum viv_madvise_kind *kind
 enum {
     VIV_SIGHUP  = 1,  VIV_SIGINT  = 2,  VIV_SIGQUIT = 3,  VIV_SIGILL  = 4,
     VIV_SIGABRT = 6,  VIV_SIGBUS  = 7,  VIV_SIGFPE  = 8,  VIV_SIGKILL = 9,
-    VIV_SIGSEGV = 11, VIV_SIGPIPE = 13, VIV_SIGTERM = 15, VIV_SIGCHLD = 17,
+    VIV_SIGUSR1 = 10, VIV_SIGSEGV = 11, VIV_SIGUSR2 = 12, VIV_SIGPIPE = 13,
+    VIV_SIGTERM = 15, VIV_SIGCHLD = 17,
     VIV_SIGCONT = 18, VIV_SIGSTOP = 19, VIV_SIGTSTP = 20, VIV_SIGWINCH = 28,
 };
 
@@ -1254,6 +1308,10 @@ enum {
 #define VIV_SIG_DFL 0UL
 #define VIV_SIG_IGN 1UL
 #define VIV_SIG_ERR ((u64)-1)
+// A native Proc's caught row (SYS_NOTE_DISPOSE, ARCH 8.8.3). A token, never an
+// address: native delivery enters handler_va, and exec resets a row holding it
+// whichever phenotype comes next, so it cannot reach a sigframe.
+#define VIV_NATIVE_CAUGHT 2UL
 
 // `sa_flags` bits (musl `arch/aarch64/bits/signal.h`).
 enum {
@@ -1322,8 +1380,7 @@ _Static_assert(_Alignof(struct viv_ksigaction) == 8 && sizeof(u64) == 8,
 //
 // VIV_SIGNOTE_NONE means "no note in the tree carries this signal" -- the row
 // declines rather than inventing a delivery. That is the honest answer for
-// SIGALRM (no timer note), SIGUSR1/2 (no general-purpose note), and the rest of
-// the realtime range.
+// SIGALRM (no timer note) and the realtime range.
 enum viv_signote {
     VIV_SIGNOTE_NONE = 0,
     VIV_SIGNOTE_INTERRUPT,       // SIGINT only -- see viv_signal_note for why
@@ -1342,13 +1399,16 @@ enum viv_signote {
     VIV_SIGNOTE_TTY_WINCH,       // SIGWINCH
     VIV_SIGNOTE_TTY_SUSP,        // SIGTSTP
     VIV_SIGNOTE_TTY_CONT,        // SIGCONT
+    VIV_SIGNOTE_USR1,            // SIGUSR1
+    VIV_SIGNOTE_USR2,            // SIGUSR2
 };
 
 enum viv_signote viv_signal_note(u64 signum);
 
 // One past the last real note kind -- the array bound for a per-note table.
-#define VIV_SIGNOTE_COUNT ((u32)VIV_SIGNOTE_TTY_CONT + 1u)
+#define VIV_SIGNOTE_COUNT ((u32)VIV_SIGNOTE_USR2 + 1u)
 
+#ifdef KERNEL_TESTS
 // Does `signum` EXCLUSIVELY own its note -- is it the ONLY Linux signal this
 // map routes there? PURE.
 //
@@ -1381,6 +1441,7 @@ bool viv_signal_owns_note_exclusively(u64 signum);
 // what already happens) but can NEVER be caught or ignored. A guest that installs a
 // SIGSEGV handler is told so, rather than discovering it at the first fault.
 bool viv_signote_is_deliverable(enum viv_signote note);
+#endif // KERNEL_TESTS
 
 // The kill family (kill 129, tkill 130, tgkill 131; VIVARIUM 6.22): what a
 // signal number asks of the shell. PURE.
@@ -1633,12 +1694,29 @@ _Static_assert(sizeof(struct viv_sock) == 32, "viv_sock pinned at 32 bytes "
 // The cache never outlives the fds it serves: exit resets the table with the
 // handle table (a zombie pins no netd fid), and exec's sweeps clear the rows
 // whose fds the exec closes.
+//
+// THE CTL IDENTITY. ctl[i] is the ctl Spoor s[i] was claimed with by socket(),
+// one reference the row owns. It is NULL for an accepted row (born CONNECTED:
+// its fd is data), from connect()'s CONNECTED commit on (the fd is data then,
+// and a held ctl would cost netd a second fid for the connection), and in a
+// FREE slot. The arms that write netd a ctl verb -- connect's dial, listen's
+// announce, the datagram sendto's re-dial -- find the row by number and then
+// the fd's Spoor by number, and a peer thread's dup3 can fall between the two
+// (it installs the new object before it drops the old row), leaving a row that
+// still names the socket over a slot that holds a file. So each such arm
+// proves the Spoor it pinned IS ctl[i] before writing (viv_socktab_ctl_is).
+// The row's reference makes that pointer comparison exact: the Spoor cannot be
+// freed, nor its address reused, while the row lives. It is identity, not a
+// cache, so UNLIKE ready[] a fork copy and an alias copy carry it, each with a
+// reference of its own -- the copied fd holds the same Spoor. Every slot clear
+// detaches it with ready[], under the lock, and clunks it after the unlock.
 struct Spoor;
 struct viv_socktab {
     spin_lock_t     lock;       // leaf; held only over array ops, never across I/O
     u64             next_epoch; // monotonic; stamps each claim's viv_sock.epoch
     struct viv_sock s[VIV_SOCK_MAX];
     struct Spoor   *ready[VIV_SOCK_MAX];
+    struct Spoor   *ctl[VIV_SOCK_MAX];
 };
 
 // Snapshot the entry for `fd` into `*out` (which may be NULL for an existence
@@ -1656,15 +1734,29 @@ bool viv_socktab_get(struct viv_socktab *tab, s32 fd, struct viv_sock *out);
 // is cleared in the same critical section rather than left ahead of the fresh
 // row, where find_locked would keep returning it. `born` is FRESH for
 // socket() and CONNECTED for accept() (an accepted fd IS data, born connected).
+// `ctl` is the row's ctl identity: socket() passes the ctl Spoor it will
+// install, and the row takes a reference of its own (the caller keeps its
+// one); accept() passes NULL.
 bool viv_socktab_claim(struct viv_socktab *tab, s32 fd,
-                       enum viv_net_proto proto, u32 n, enum viv_sock_state born);
+                       enum viv_net_proto proto, u32 n, enum viv_sock_state born,
+                       struct Spoor *ctl);
+
+// True iff `fd`'s row still names the socket the caller snapshotted (epoch ==
+// expect_epoch) AND `sp` is that row's ctl Spoor. A ctl-verb arm asks it of the
+// Spoor it pinned from the fd, before it writes anything. Takes the lock.
+bool viv_socktab_ctl_is(struct viv_socktab *tab, s32 fd, u64 expect_epoch,
+                        const struct Spoor *sp);
 
 // Release the entry for `fd`, if any. Idempotent -- an fd with no entry (a
 // plain file, or a socket already dropped) is a no-op, which is what lets the
 // close hook run unconditionally for a phenotyped Proc. Takes the lock; the
-// row's cached readiness Spoor, if any, is clunked after the unlock, so this
-// may block on that Spoor's Tclunk.
+// Spoors the row holds (its readiness cache and its ctl identity) are clunked
+// after the unlock, so this may block on a Tclunk.
 void viv_socktab_drop(struct viv_socktab *tab, s32 fd);
+// close()'s hook: viv_socktab_drop, except while `fd` is another call's
+// reservation (that call's own row).
+struct Proc;
+void viv_socktab_drop_closing(struct viv_socktab *tab, struct Proc *p, s32 fd);
 
 // The readiness cache (NP-5). ready_get snapshots `fd`'s row into `*out` (may
 // be NULL) and returns true iff the row exists; `*ready_out` gets the cached
@@ -1682,16 +1774,16 @@ bool viv_socktab_ready_get(struct viv_socktab *tab, s32 fd, struct viv_sock *out
 bool viv_socktab_ready_install(struct viv_socktab *tab, s32 fd, u64 expect_epoch,
                                struct Spoor *sp);
 
-// proc_free's release: clunk every cached readiness Spoor, then free the table.
-// The at-exit reset has normally emptied the cache already; this covers the
-// Procs freed without it (rollback, orphan). The Proc is past its last thread,
-// so nothing can reach the table. NULL-safe.
+// proc_free's release: clunk every Spoor the rows hold (readiness and ctl), then
+// free the table. The at-exit reset has normally emptied it already; this covers
+// the Procs freed without it (rollback, orphan). The Proc is past its last
+// thread, so nothing can reach the table. NULL-safe.
 void viv_socktab_free(struct viv_socktab *tab);
 
 // Reset the WHOLE table in place under its lock -- every slot cleared, the
 // object kept (#254: cross-Proc-reachable; proc_free is the only free), the
-// epoch counter untouched (monotonic for the table's life), every cached
-// readiness Spoor clunked after the unlock. execve's NATIVE arm calls it
+// epoch counter untouched (monotonic for the table's life), every Spoor the
+// rows held clunked after the unlock. execve's NATIVE arm calls it
 // (proc_exec_drop_image_state, Design D audit F2): a native image has no
 // sockets, and native close() never drops a row, so a Linux image's rows would
 // otherwise outlive their fds and greet the next Linux image's recycled fd
@@ -1706,9 +1798,10 @@ void viv_socktab_reset(struct viv_socktab *tab);
 //   prepare  -- allocate the child's table with no lock held; -1 on OOM and
 //               the caller fails the fork (the sigtab shape). A parent with no
 //               table leaves f->dst NULL and every later step a no-op.
-//   snapshot -- the handle_table_copy_into_hooked hook: every row + the epoch
-//               counter, copied field-wise under the PARENT's socktab lock,
-//               nested inside the parent's handle lock the copy is holding.
+//   snapshot -- the handle_table_copy_into_hooked hook: every row, its ctl
+//               identity (a reference of the child's own) and the epoch
+//               counter, copied under the PARENT's socktab lock, nested
+//               inside the parent's handle lock the copy is holding.
 //               That nesting is the whole point (the socktab holotype F1): a
 //               peer thread cannot close fd N and reopen it as a different
 //               socket between the handle snapshot and this one, because both
@@ -1734,7 +1827,8 @@ void viv_socktab_fork_snapshot(void *arg);      // arg: the struct viv_socktab_f
 void viv_socktab_fork_finish(struct Proc *child, struct viv_socktab_fork *f);
 
 // The alias rule for dup / dup3 / F_DUPFD of a socket (the same vote): the
-// new number carries its OWN copy of the source's row with a FRESH epoch. A
+// new number carries its OWN copy of the source's row with a FRESH epoch, and
+// the source's ctl identity with a reference of its own. A
 // state mutation through one alias -- connect/bind/listen, which also swaps
 // THAT handle ctl->data -- is not seen through another; Linux shares one
 // description and this does not (VIVARIUM 5.5.2 + the section-9 row record
@@ -1753,9 +1847,9 @@ bool viv_socktab_alias_fits(struct viv_socktab *tab, s32 oldfd, s32 newfd);
 // looks the table up by number, so a connect() on that file fd would find the
 // stale row and dial its dead connection. Still load-bearing. Reads cloexec
 // live from the handle table; runs in execve's sole-live-thread window
-// (proc_exec_alone), so it takes NO socktab lock -- there is no peer thread to
-// race, and taking the lock would nest it under the handle table's own lock
-// (handle_get_cloexec requires t->lock) for no benefit. NULL-safe.
+// (proc_exec_claim), so it takes NO socktab lock -- there is no peer thread to
+// race, and holding it would put the handle table's lock (handle_get_cloexec)
+// inside a socket-table hold, the nesting the leaf guard refuses. NULL-safe.
 struct Proc;
 void viv_socktab_drop_cloexec(struct Proc *p);
 
@@ -1775,11 +1869,9 @@ bool viv_socktab_has_room(struct viv_socktab *tab);
 // snapshotted (a monotonic per-claim stamp; see the struct comment for why NOT n).
 //   set_state    -- listen(): FRESH -> LISTENING.
 //   set_bound    -- bind(): record the requested local endpoint.
-//   record_remote-- connect()/sendto(): record the peer; also_connect
-//                   additionally transitions to CONNECTED in the same lock hold
-//                   (so a peer recvmsg never sees CONNECTED with an unset
-//                   remote), which connect() passes true and the connectionless
-//                   datagram sendto passes false.
+//   record_remote-- the connectionless datagram sendto: record the peer a
+//                   recvmsg reports. connect()'s CONNECTED transition is
+//                   viv_socktab_connected_locked, below.
 //   begin_connect-- connect()'s dial was accepted: FRESH -> CONNECTING with the
 //                   dialed peer recorded, in one hold (so no reader sees a stream
 //                   row that is FRESH with a remote). False unless the row is
@@ -1792,10 +1884,36 @@ bool viv_socktab_set_state(struct viv_socktab *tab, s32 fd, u64 expect_epoch,
 bool viv_socktab_set_bound(struct viv_socktab *tab, s32 fd, u64 expect_epoch,
                            u32 addr, u16 port);
 bool viv_socktab_record_remote(struct viv_socktab *tab, s32 fd, u64 expect_epoch,
-                               u32 addr, u16 port, bool also_connect);
+                               u32 addr, u16 port);
 bool viv_socktab_begin_connect(struct viv_socktab *tab, s32 fd, u64 expect_epoch,
                                u32 addr, u16 port);
 bool viv_socktab_abort_connect(struct viv_socktab *tab, s32 fd, u64 expect_epoch);
+
+// connect()'s commit: the hook handle_replace_hooked runs INSIDE the hold that
+// swaps the fd from ctl onto data (handle -> socktab, the fork snapshot's
+// order). Keyed like the writers above, it records the peer, transitions the
+// row CONNECTED and detaches its ctl identity -- so the swap and the transition
+// are ONE step to anything that reads both: an arm whose pinned Spoor is no
+// longer the row's ctl finds the row CONNECTED whenever the swap is why. The
+// remote is written before the state, so a reader that sees CONNECTED sees the
+// peer. It lands on the row the caller snapshotted (`expect_epoch`), or on one
+// re-made meanwhile that carries the same ctl identity (`ctl`, the Spoor the
+// swap took out): a dup of the socket dup3'd back onto the number is the same
+// socket, and the fd now holds its connection -- left CONNECTING over data, the
+// number would refuse every later use. `detached` comes back holding the row's
+// ctl reference, for the caller to clunk once it holds no lock; `ok` says
+// whether the commit landed.
+struct viv_socktab_connected {
+    struct viv_socktab *tab;
+    s32                 fd;
+    u64                 expect_epoch;
+    const struct Spoor *ctl;
+    u32                 addr;
+    u16                 port;
+    bool                ok;
+    struct Spoor       *detached;
+};
+void viv_socktab_connected_locked(void *arg);   // arg: struct viv_socktab_connected
 
 // Decide whether a `socket(domain, type, protocol)` is inside the translatable
 // domain, and if so which /net protocol directory it names. PURE.
@@ -2006,21 +2124,17 @@ bool vivarium_parse_conn_n(const char *buf, u32 len, u32 *out_n);
 // Returns false with *out_err = EINVAL for a malformed timespec (a negative
 // field, or tv_nsec >= 1e9), matching Linux's own validation.
 bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s32 *out_ms, s32 *out_err);
+// The same validation, for a wait counted in nanoseconds. Saturates.
+bool vivarium_timespec_to_ns(s64 sec, s64 nsec, s64 *out_ns, s32 *out_err);
 
 // Decide whether a ppoll() is inside the translatable domain. PURE.
 //
-// THE ARGUMENT DOMAIN, and note that both declines below are shapes rather than
-// bad values -- ENOSYS, not EINVAL, because the arguments are perfectly valid
-// Linux and it is this kernel that cannot serve them:
+// A mask beside a size other than sigset_t's is EINVAL, as Linux's set_user_sigmask,
+// which looks at the size only when there is a mask. The mask itself goes in at the
+// shell, with no window before the wait (ARCH 8.8.3, operator vote 28).
 //
-//   * sigmask != NULL -- ppoll's WHOLE REASON TO EXIST over poll() is that it
-//     swaps the signal mask ATOMICALLY with the wait. Thylacine has no way to
-//     do that, and doing it non-atomically re-opens exactly the race the caller
-//     chose ppoll to close. Honouring it approximately would be the silent
-//     mistranslation this tier exists to prevent. (musl's poll() passes NULL,
-//     so the common path is unaffected.)
-// nfds > POLL_MAX_NFDS is EINVAL rather than ENOSYS: that IS a bad value, and
-// the native cap is the real bound a caller must respect.
+// nfds > POLL_MAX_NFDS is EINVAL: that IS a bad value, and the native cap is the
+// real bound a caller must respect.
 //
 // nfds == 0 IS SERVED, and it did not used to be. Linux reads it as "sleep for
 // the timeout", and V-5c-1 declined it because native SYS_POLL rejects nfds == 0
@@ -2030,7 +2144,7 @@ bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s32 *out_ms, s32 *out_err);
 // what poll's own slow path parks on. V-5c-2 needed it anyway for
 // `select(0, NULL, NULL, NULL, &tv)`, the classic portable sleep, so both
 // zero-fd forms now route to `viv_timed_sleep` and neither declines.
-bool vivarium_ppoll_decide(u64 nfds, u64 sigmask_va, s32 *out_err);
+bool vivarium_ppoll_decide(u64 nfds, u64 sigmask_va, u64 sigsetsize, s32 *out_err);
 
 // -----------------------------------------------------------------------------
 // pselect6 (V-5c-2) -- the fd_set reshape.
@@ -2080,13 +2194,10 @@ bool vivarium_ppoll_decide(u64 nfds, u64 sigmask_va, s32 *out_err);
 // `nfds` arrives as a signed Linux `int` widened to 64 bits, so the negative
 // case is real and must be checked as signed.
 //
-//   * sigmask != NULL -- declines for EXACTLY ppoll's reason (the atomic mask
-//     swap has no counterpart), and note that pselect6 packs it indirectly: the
-//     6th argument is a POINTER to {const sigset_t *ss; size_t ss_len;} because
-//     aarch64 caps a syscall at 6 registers. So a NULL 6th argument and a
-//     non-NULL pointer to a NULL ss are different things; only the former is
-//     unambiguously "no mask", and the latter is declined rather than peeked at.
 //   * nfds < 0 -- EINVAL, Linux's own check.
+//
+// The mask is the shell's: the 6th argument is a POINTER to
+// {const sigset_t *ss; size_t ss_len;}, and reading it takes uaccess.
 //
 // CLAMPING IS LINUX'S BEHAVIOUR, NOT A SHORTCUT. `core_sys_select` does
 // `if (n > max_fds) n = max_fds;` -- bits above the fd table are simply not
@@ -2095,8 +2206,7 @@ bool vivarium_ppoll_decide(u64 nfds, u64 sigmask_va, s32 *out_err);
 // a process whose table happens to be that size. A bit set above the clamp names
 // an fd that cannot exist, so ignoring it loses nothing; a bit set BELOW it that
 // names no open handle still becomes POLLNVAL -> EBADF, which is also Linux.
-bool vivarium_pselect6_decide(u64 nfds_raw, u64 sigmask_va, u32 *out_nfds,
-                              s32 *out_err);
+bool vivarium_pselect6_decide(u64 nfds_raw, u32 *out_nfds, s32 *out_err);
 
 // How many bytes of an fd_set cover the low `nfds` bits, rounded up to the
 // 8-byte granule Linux uses (FDS_BYTES: FDS_LONGS(nr) * sizeof(long)). PURE.
@@ -2263,7 +2373,7 @@ enum viv_verdict vivarium_sigprocmask_decide(u64 how, u64 sigsetsize);
 // numbering is notes.h's and is passed in by the caller so this file stays free
 // of kernel headers.
 struct viv_notebit_map {
-    u8 interrupt, kill, pipe, child_exit, snare, tty, term;
+    u8 interrupt, kill, pipe, child_exit, snare, tty, term, usr1, usr2;
 };
 u64 viv_sigset_to_notemask(u64 sigset, const struct viv_notebit_map *m);
 
@@ -3018,7 +3128,8 @@ enum {
     VIV_LINUX_CREAD  = 0x00000080u,
 };
 
-// C2-k1b PURE translation helpers (non-static for the unit tests, the
+#ifdef KERNEL_TESTS
+// C2-k1b PURE translation helpers (split out for the unit tests, the
 // getdents64-transform precedent): the error-prone flag/grammar logic, isolated
 // from the fd + uaccess glue. viv_cons_to_linux_termios maps the cons 5-flag
 // word to a Linux termios (TCGETS content); viv_linux_termios_to_grammar builds
@@ -3028,13 +3139,14 @@ void viv_cons_to_linux_termios(u32 cons_flags, struct viv_linux_termios *out);
 int  viv_linux_termios_to_grammar(const struct viv_linux_termios *tio, char *g);
 
 // C2-k1b test shim: drive the ioctl shell without a phenotype dispatch. Mirrors
-// viv_readv_for_test -- the non-static shell entry the test suite calls.
+// viv_readv_for_test -- the shell entry the test suite calls.
 s64 viv_ioctl_for_test(struct Proc *p, u64 fd, u64 request, u64 argp);
 
 // C2-k2 test shim: drive a session/pgrp TIER2 shell (SETSID/SETPGID) through the
 // real viv_tier2 arm, so the ACCES->PERM errno remap is exercised on an explicit
 // Proc. linux_num is VIV_LINUX_SETSID or VIV_LINUX_SETPGID; a0/a1 are pid/pgid.
 s64 viv_session_for_test(struct Proc *p, u64 linux_num, u64 a0, u64 a1);
+#endif // KERNEL_TESTS
 
 // -----------------------------------------------------------------------------
 // uname (#150). A fabrication -- there is no underlying Thylacine call -- so the
@@ -3168,12 +3280,14 @@ s32 vivarium_clock_nanosleep_decide(u64 linux_clk_id, u64 flags,
 // length in ns, saturated at U64_MAX.
 bool vivarium_sleep_req_ns(s64 tv_sec, s64 tv_nsec, u64 *ns_out);
 
+#ifdef KERNEL_TESTS
 // What ended a sleep's wait means, in Linux's do_nanosleep order: `ts` is the
 // TSLEEP_* outcome; `deadline` and `now` are on one clock. 0 once now has
 // reached the deadline, whatever ended the wait -- the expiry wins over a
 // note; 0 for death; -T_E_INTR for a caught note before the deadline, with what
 // was left in *rem_ns when rem_ns is not NULL; 1 to sleep again.
 s64 vivarium_sleep_verdict(int ts, u64 deadline, u64 now, u64 *rem_ns);
+#endif // KERNEL_TESTS
 
 // The sleep under both rows (the shells in syscall.c do the uaccess). `wall`
 // picks CLOCK_REALTIME, which matters only to an absolute sleep: a relative one
@@ -3305,5 +3419,12 @@ enum viv_verdict vivarium_pipe2_decide(u64 flags, bool *cloexec_out);
 // the verdict cannot act on a stale true). The fd arguments are STATE, not
 // arguments in this sense, and are the shell's business.
 enum viv_verdict vivarium_dup3_decide(u64 flags, bool *cloexec_out);
+
+#ifdef KERNEL_TESTS
+// The in-kernel tests' reach into vivarium.c (.claude/rules/kernel-code.md,
+// "Cross-file declarations"): hooks compiled only with the tests, and
+// functions that are static in a production build (VISIBLE_IF_KERNEL_TESTS).
+u32 vivarium_t1_count_for_test(void);
+#endif // KERNEL_TESTS
 
 #endif // THYLACINE_VIVARIUM_H

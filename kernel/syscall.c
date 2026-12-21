@@ -32,6 +32,8 @@
 #include <thylacine/irqfwd.h>
 #include <thylacine/pci_irq.h>
 #include <thylacine/loom.h>
+#include <thylacine/loom_service_syscall.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/notes.h>
 #include <thylacine/page.h>
@@ -66,6 +68,39 @@
 #include "../mm/phys.h"             // B-2b: alloc_user_pages / free_pages for a sealed region
 #include "../arch/arm64/uart.h"
 #include "../mm/slub.h"
+#include <thylacine/visibility.h>
+
+// =============================================================================
+// Argument width (ERRORS.md principle 6): every argument arrives as a whole
+// register, and one that does not fit the type a handler reads is refused, never
+// cast down. tools/check-arg-width.py fails the build on a narrowing cast of a
+// raw argument that none of these, or a full-width compare, has checked first.
+// =============================================================================
+
+// A descriptor wider than an index names nothing, so the lookup refuses it after
+// any check that precedes the lookup. A negative descriptor is refused the same
+// way, however its binding extended it.
+static hidx_t sys_hidx_arg(u64 raw) {
+    return raw > 0x7fffffffull ? (hidx_t)-1 : (hidx_t)raw;
+}
+
+// A signed 32-bit argument (a pid, a timeout): its binding sign-extends it, so a
+// negative value arrives with its high bits set and fits only as that extension.
+static bool sys_s32_arg(u64 raw, s32 *out) {
+    if ((s64)raw < -0x80000000ll || (s64)raw > 0x7fffffffll) return false;
+    *out = (s32)(s64)raw;
+    return true;
+}
+
+// A 32-bit word compared bit for bit (torpor's expected value): a binding that
+// declares it int sign-extends it and one that declares it unsigned
+// zero-extends it, and both name the same word.
+static bool sys_word32_arg(u64 raw, u32 *out) {
+    u64 hi = raw >> 32;
+    if (hi != 0 && !(hi == 0xffffffffull && (raw & 0x80000000ull))) return false;
+    *out = (u32)raw;
+    return true;
+}
 
 // =============================================================================
 // SYS_EXITS — terminate calling process.
@@ -95,7 +130,7 @@ static void sys_exits_handler(u64 status) {
     // WEXITSTATUS == N, instead of the pre-#91 collapse to exit_status 0/1. The
     // display msg tracks the CODE, not the raw arg: a status whose low byte is 0
     // is a success even with high bits set, matching Linux (status & 0xff).
-    int code = (int)(status & 0xff);
+    int code = (int)(status & 0xff); // width: the low byte is the status
     exits_code(code, code ? "fail" : "ok");
     // Unreachable -- exits_code() is noreturn.
     extinction("sys_exits returned");
@@ -116,16 +151,22 @@ static void sys_exit_group_handler(u64 status) {
     // #91: the real low byte reaches the parent's wait as WEXITSTATUS == N (the
     // load-bearing path -- busybox / musl exit via exit_group). The display msg
     // tracks the code, not the raw arg (see sys_exits_handler).
-    int code = (int)(status & 0xff);
+    int code = (int)(status & 0xff); // width: the low byte is the status
     const char *msg = code ? "fail" : "ok";
     if (p && p->magic == PROC_MAGIC) {
-        // proc_group_terminate's universal death-wake walks p->threads, which
-        // requires g_proc_table_lock (#811, ARCH §8.8.1). Acquire it around the
-        // call and RELEASE before thread_exit_self -- thread_exit_self
-        // re-acquires it for the last-out ZOMBIE transition (spinlocks are not
-        // recursive).
+        // proc_group_terminate's contract is g_proc_table_lock, which
+        // serializes group terminations (its walk takes p->threads_lock
+        // itself, ARCH 7.3.1). Acquire it around the call and RELEASE before
+        // thread_exit_self -- thread_exit_self re-acquires it for the last-out
+        // ZOMBIE transition (spinlocks are not recursive).
+        //
+        // An exec by another thread holds the Proc (ARCH 7.3.3): this thread is
+        // doomed and leaves alone, as Linux's do_group_exit does. A claim made
+        // after this read is abandoned by the group death below, as a kill
+        // during a claim abandons it: the order of an exit_group that came first.
         irq_state_t s = proc_table_lock_acquire();
-        proc_group_terminate_code(p, code, msg);
+        if (!proc_exec_dooms(p, t))
+            proc_group_terminate_code(p, code, msg);
         proc_table_lock_release(s);
     }
     // Exit the caller (a Thread of p). thread_exit_self validates current /
@@ -134,6 +175,13 @@ static void sys_exit_group_handler(u64 status) {
     // Unreachable -- thread_exit_self is noreturn.
     extinction("sys_exit_group returned");
 }
+
+#ifdef KERNEL_TESTS
+// Test hook: exit_group from a kernel-entry thread of the Proc under test.
+void sys_exit_group_for_test(u64 status) {
+    sys_exit_group_handler(status);
+}
+#endif
 
 // =============================================================================
 // SYS_PUTS — write `len` bytes to UART.
@@ -305,7 +353,7 @@ static s64 sys_mmio_create_handler(u64 pa, u64 size, u64 rights) {
         // it so the caller's retry (or another driver's create) can
         // succeed.
         kobj_mmio_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -359,7 +407,7 @@ static s64 sys_irq_create_handler(u64 intid, u64 rights) {
     hidx_t h = allowance_handle_alloc(p, KOBJ_IRQ, (rights_t)rights, k);
     if (h < 0) {
         kobj_irq_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -384,17 +432,16 @@ static s64 sys_irq_wait_handler(u64 hraw, u64 timeout_ns) {
     // R9 F144 (P1) close: removed the redundant `hraw > PROC_HANDLE_MAX`
     // pre-check (which was an off-by-one — should have been `>=`).
     // handle_get is the canonical bound-checker: `h < 0 ||
-    // h >= PROC_HANDLE_MAX → NULL`. Casting u64 → hidx_t (int) safely
-    // saturates large u64 values to negative ints, which handle_get
-    // rejects via `h < 0`.
+    // h >= PROC_HANDLE_MAX → NULL`. A cast to hidx_t never saturated: it
+    // dropped the high word, so 2^32 + h named handle h. sys_hidx_arg turns
+    // a value wider than an index into -1, which handle_get refuses.
     // #844: handle_get takes a snapshot + HOLDS a ref on the obj (k) under the
     // handle-table lock, so the ref is live across the blocking kobj_irq_wait
     // even if a sibling thread closes this slot concurrently. This subsumes
     // the old explicit kobj_irq_ref/unref borrow (R9 F143): the snapshot's ref
-    // IS the borrow now. handle_put on every exit drops it. The (hidx_t)hraw
-    // cast saturates large u64 to negative, which handle_get rejects (h < 0).
+    // IS the borrow now. handle_put on every exit drops it.
     struct Handle hh;
-    if (handle_get(p, (hidx_t)hraw, &hh) < 0)        return -1;
+    if (handle_get(p, sys_hidx_arg(hraw), &hh) < 0)  return -1;
     if (hh.kind != KOBJ_IRQ)               { handle_put(&hh); return -1; }
 
     // RIGHT_SIGNAL gates waits on KObj_IRQ — a holder without SIGNAL can pass
@@ -456,13 +503,14 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     // ref). The ref is held until handle_put below so km->size stays valid
     // across burrow_map. handle_put on EVERY exit path.
     struct Handle hh;
-    if (handle_get(p, (hidx_t)hraw, &hh) < 0)        return -1;
+    if (handle_get(p, sys_hidx_arg(hraw), &hh) < 0)  return -1;
     if (hh.kind != KOBJ_MMIO)              { handle_put(&hh); return -1; }
     if ((hh.rights & RIGHT_MAP) == 0)      { handle_put(&hh); return -1; }
 
     // Bound requested prot by the handle's rights. R+W → handle must have
     // RIGHT_WRITE; R → handle must have RIGHT_READ. EXEC is rejected entirely
     // for MMIO mappings (device-memory PTEs aren't usefully executable).
+    if (prot_raw > 0xffffffffull)                    { handle_put(&hh); return -T_E_INVAL; }
     u32 prot = (u32)prot_raw;
     if (prot == 0)                                   { handle_put(&hh); return -1; }
     if (prot & ~(u32)(VMA_PROT_READ | VMA_PROT_WRITE)) { handle_put(&hh); return -1; }
@@ -492,10 +540,10 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     // 0) triggers burrow_free_internal and releases the kobj_mmio ref.
     //
     // P6 #713 vma_lock audit F1: burrow_map walks + splices p->as->vmas
-    // (vma_insert), so it MUST hold p->vma_lock -- same discipline as
+    // (vma_insert), so it MUST hold p->as->lock -- same discipline as
     // SYS_BURROW_ATTACH. Without it a sibling thread's fault-path
     // vma_lookup (or another mapper) races this vma_insert. Lock order
-    // vma_lock -> buddy zone->lock holds (burrow_unref-on-failure ->
+    // as->lock -> buddy zone->lock holds (burrow_unref-on-failure ->
     // free_pages). burrow_create_mmio stays outside (no VMA touch).
     spin_lock(&p->as->lock);
     int rc = burrow_map(p, b, vaddr, km->size, prot);
@@ -570,7 +618,7 @@ static s64 sys_dma_create_handler(u64 size, u64 rights) {
         // received a handle, so the construction reference must be
         // dropped here.
         kobj_dma_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -610,7 +658,7 @@ static s64 sys_dma_create_weave_handler(u64 size, u64 rights) {
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
     if (h < 0) {
         kobj_dma_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -646,7 +694,7 @@ static s64 sys_dma_create_gpu_bo_handler(u64 size, u64 rights) {
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
     if (h < 0) {
         kobj_dma_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -658,8 +706,7 @@ static s64 sys_dma_create_gpu_bo_handler(u64 size, u64 rights) {
 // an OOB subrange. Non-wrapping bounds: offset <= shm.length and length <=
 // shm.length - offset, and discovery pins shm.offset + shm.length <= bar.size,
 // so base_pa + length never escapes the BAR (I-45).
-int hostmem_resolve_subrange(const struct KObj_PCI *k, u64 shmid, u64 offset,
-                             u64 length, u64 *base_pa_out);
+VISIBLE_IF_KERNEL_TESTS
 int hostmem_resolve_subrange(const struct KObj_PCI *k, u64 shmid, u64 offset,
                              u64 length, u64 *base_pa_out) {
     if (!k || !base_pa_out)                          return -1;
@@ -713,7 +760,7 @@ static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
     // block). The held handle keeps k alive across burrow_create_hostmem (which
     // takes its OWN kobj_pci ref); handle_put balances every exit.
     struct Handle hh;
-    if (handle_get(p, (hidx_t)pci_hraw, &hh) < 0)    return -1;
+    if (handle_get(p, sys_hidx_arg(pci_hraw), &hh) < 0) return -1;
     if (hh.kind != KOBJ_PCI)            { handle_put(&hh); return -1; }
     if ((hh.rights & RIGHT_MAP) == 0)   { handle_put(&hh); return -1; }
     struct KObj_PCI *k = (struct KObj_PCI *)hh.obj;
@@ -800,7 +847,8 @@ static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
 //
 // The core is separated from the current_thread() wrapper so the resolve +
 // type-gate + range logic is unit-testable with a synthetic Proc (the
-// hostmem_resolve_subrange precedent). NOT static: the test declares it.
+// hostmem_resolve_subrange precedent).
+VISIBLE_IF_KERNEL_TESTS
 s64 hostmem_refcount_query(struct Proc *p, u64 va, u64 len) {
     if (!p || !p->as)       return -T_E_INVAL;
     if (len == 0)           return -T_E_INVAL;
@@ -891,13 +939,14 @@ static s64 sys_dma_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     // (which takes its own kobj_dma ref) and keeps kd->size / kd->pa valid
     // across burrow_map. handle_put on EVERY exit path.
     struct Handle hh;
-    if (handle_get(p, (hidx_t)hraw, &hh) < 0)        return -1;
+    if (handle_get(p, sys_hidx_arg(hraw), &hh) < 0)  return -1;
     if (hh.kind != KOBJ_DMA)               { handle_put(&hh); return -1; }
     if ((hh.rights & RIGHT_MAP) == 0)      { handle_put(&hh); return -1; }
 
     // Bound requested prot by the handle's rights. EXEC is rejected
     // unconditionally — DMA buffers carry data, never code (W^X invariant
     // I-12 + structural defense against ELF-loaded code executing from DMA).
+    if (prot_raw > 0xffffffffull)                    { handle_put(&hh); return -T_E_INVAL; }
     u32 prot = (u32)prot_raw;
     if (prot == 0)                                   { handle_put(&hh); return -1; }
     if (prot & ~(u32)(VMA_PROT_READ | VMA_PROT_WRITE)) { handle_put(&hh); return -1; }
@@ -924,7 +973,7 @@ static s64 sys_dma_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     // the held kobj_dma ref → if it was the last ref, free_pages.
     //
     // P6 #713 vma_lock audit F1: burrow_map mutates p->as->vmas (vma_insert),
-    // so it MUST hold p->vma_lock -- same discipline as SYS_BURROW_ATTACH /
+    // so it MUST hold p->as->lock -- same discipline as SYS_BURROW_ATTACH /
     // SYS_MMIO_MAP. stratumd (multi-thread, CAP_HW_CREATE) maps its
     // virtio-blk DMA buffer here concurrently with sibling-thread faults.
     spin_lock(&p->as->lock);
@@ -1003,12 +1052,13 @@ static bool sys_validate_user_buf(u64 buf_va, u64 len);
 // Failure cases: no/corrupt Proc; missing CAP_HW_CREATE; bad handle (range,
 // kind, missing RIGHT_MAP); corrupted object; count > max_entries; the user
 // buffer failing the range check or the copy-out faulting.
-// Non-static so the kernel test suite can drive the REFUSAL legs directly.
+// Visible to the tests so they can drive the REFUSAL legs directly.
 // The guest exercises only the success path (tapestryd reads a weave's list
 // on every mint), so refuse-vs-truncate, the rights gate and the buffer
 // bound would otherwise be reachable from no test at all -- and
 // refuse-vs-truncate is the leg whose failure is SILENT (a partial backing
 // attached as a whole one).
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
@@ -1022,7 +1072,7 @@ s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
     // blk[] snapshot cannot be freed under us by a sibling thread's close.
     // handle_put on EVERY exit path.
     struct Handle hh;
-    if (handle_get(p, (hidx_t)hraw, &hh) < 0)        return -1;
+    if (handle_get(p, sys_hidx_arg(hraw), &hh) < 0)  return -1;
     if (hh.kind != KOBJ_DMA)               { handle_put(&hh); return -1; }
     if ((hh.rights & RIGHT_MAP) == 0)      { handle_put(&hh); return -1; }
 
@@ -1077,6 +1127,7 @@ s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
 // future 9P transfer path could narrow them.) Returns hidx_t (>= 0) on
 // success, -1 on EPERM / device-not-found / already-claimed / BAR-assign
 // failure / malformed-cap-list / OOM / table-full.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
     (void)a1;
     struct Thread *t = current_thread();
@@ -1095,8 +1146,8 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
     // Every pre-G-7c caller passes a bare id (typed u64 wrappers zero the
     // high word by construction) -> nth 0 -> the historical first-match
     // behavior, byte-identical. An over-large nth resolves no device (-1).
-    u32 id  = (u32)(virtio_device_id & 0xFFFFFFFFu);
-    u32 nth = (u32)(virtio_device_id >> 32);
+    u32 id  = (u32)(virtio_device_id & 0xFFFFFFFFu); // width: the low word is the id
+    u32 nth = (u32)(virtio_device_id >> 32); // width: the high word is the ordinal
     if (id > 0xFFFFu)                                return -1;
 
     // I-34 CreateBegin (specs/allowance.tla; build-arc step 6): SYS_PCI_CLAIM is
@@ -1133,7 +1184,7 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
         // Roll back the claim so the (bus,dev,fn) slot + BAR PA claims free for
         // a retry / another driver (mirrors the SYS_MMIO_CREATE rollback).
         kobj_pci_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -1148,7 +1199,7 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
 // prot by the handle rights (R+W needs RIGHT_WRITE; EXEC rejected; W-without-R
 // rejected -- AArch64 has no W-only AP), resolves bar_index -> the BAR's
 // KObj_MMIO, wraps it in a BURROW_TYPE_MMIO Burrow, installs the VMA under
-// p->vma_lock, and drops the construction ref. Returns 0 / -1.
+// p->as->lock, and drops the construction ref. Returns 0 / -1.
 static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
                          u64 offset, u64 length, bool whole_bar) {
     if (hraw >= PROC_HANDLE_MAX) return -1;
@@ -1200,8 +1251,8 @@ static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
     struct Burrow *b = burrow_create_pci_mmio(k, (u32)bar_index, offset, length);
     if (!b)                               { handle_put(&hh); return -1; }
 
-    // burrow_map walks + splices p->as->vmas, so it holds p->vma_lock (the #713
-    // discipline). Lock order vma_lock -> buddy zone->lock holds. km->size is the
+    // burrow_map walks + splices p->as->vmas, so it holds p->as->lock (the #713
+    // discipline). Lock order as->lock -> buddy zone->lock holds. km->size is the
     // full decoded BAR size; the user maps the whole BAR and indexes the
     // VIRTIO_PCI_CAP regions within it.
     spin_lock(&p->as->lock);
@@ -1220,6 +1271,7 @@ static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
 
 // The original four-argument syscall retains its ABI; a protected BAR now
 // fails closed. Do not read unused argument registers from old callers.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_pci_map_bar_handler(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw) {
     return pci_map_range(hraw, vaddr, bar_index, prot_raw, 0, 0, true);
 }
@@ -1262,6 +1314,7 @@ static s64 sys_pci_windows_handler(u64 hraw, u64 out_va, u64 capacity) {
 // struct t_pci_info (no uninitialized padding leaked -- the RW-8 R2-F1 class),
 // and copies it out byte-by-byte (the fd2path / getcwd idiom; uaccess has no
 // bulk copy + no alignment requirement on uaccess_store_u8). Returns 0 / -1.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_pci_info_handler(u64 hraw, u64 info_va) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
@@ -1271,7 +1324,7 @@ s64 sys_pci_info_handler(u64 hraw, u64 info_va) {
     if (!sys_validate_user_buf(info_va, sizeof(struct t_pci_info))) return -1;
 
     struct Handle hh;
-    if (handle_get(p, (hidx_t)hraw, &hh) < 0)        return -1;
+    if (handle_get(p, sys_hidx_arg(hraw), &hh) < 0)  return -1;
     if (hh.kind != KOBJ_PCI)              { handle_put(&hh); return -1; }
     if ((hh.rights & RIGHT_READ) == 0)    { handle_put(&hh); return -1; }
 
@@ -1315,6 +1368,27 @@ s64 sys_pci_info_handler(u64 hraw, u64 info_va) {
     return 0;
 }
 
+#ifdef KERNEL_TESTS
+// A test's count of PCI interrupt creates whose allowance is revoked between the
+// gate and the handle's commit: the race a device removal wins, out of a test's
+// reach otherwise.
+static u32 g_pci_irq_revokes_at_commit;
+
+u32 pci_irq_revokes_at_commit_for_test(u32 n) {
+    return __atomic_exchange_n(&g_pci_irq_revokes_at_commit, n, __ATOMIC_RELAXED);
+}
+
+static bool pci_irq_revoke_at_commit_now(void) {
+    u32 n = __atomic_load_n(&g_pci_irq_revokes_at_commit, __ATOMIC_RELAXED);
+    while (n) {
+        if (__atomic_compare_exchange_n(&g_pci_irq_revokes_at_commit, &n, n - 1, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return true;
+    }
+    return false;
+}
+#endif
+
 // PCI IRQ authority comes from an owned writable PCI handle, never a raw
 // INTID allowance. Pin the parent across construction and recheck revocation
 // at handle publication through the existing allowance commit primitive.
@@ -1323,7 +1397,7 @@ static s64 sys_pci_irq_create_handler(u64 hraw, u64 mode, u64 ordinal) {
     if (!t || !t->proc || hraw >= PROC_HANDLE_MAX || mode > 0xffffffffull || ordinal > 0xffffffffull)
         return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!(__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE)) return -T_E_PERM;
+    if (!(__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE)) return -T_E_ACCES;
     struct Handle hh;
     if (handle_get(p, (hidx_t)hraw, &hh) < 0) return -T_E_BADF;
     if (hh.kind != KOBJ_PCI || !(hh.rights & RIGHT_WRITE)) {
@@ -1331,14 +1405,19 @@ static s64 sys_pci_irq_create_handler(u64 hraw, u64 mode, u64 ordinal) {
     }
     struct KObj_PCI *pci = hh.obj;
     if (!allowance_permits(p, HW_RES_PCI, PCI_BDF_PACK(pci->bus, pci->dev, pci->fn), 0)) {
-        handle_put(&hh); return -T_E_PERM;
+        handle_put(&hh); return -T_E_ACCES;
     }
     int error;
     struct KObj_IRQ *irq = pci_irq_create(pci, (u32)mode, (u32)ordinal, &error);
     handle_put(&hh);
     if (!irq) return error;
+#ifdef KERNEL_TESTS
+    if (pci_irq_revoke_at_commit_now()) proc_revoke_allowance(p);
+#endif
     hidx_t h = allowance_handle_alloc(p, KOBJ_IRQ, RIGHT_READ | RIGHT_WRITE | RIGHT_SIGNAL, irq);
-    if (h < 0) { kobj_irq_unref(irq); return -T_E_NOMEM; }
+    // A revoke that won the race answers EACCES, as the gate above does for the
+    // same revoked allowance; a full table answers EMFILE.
+    if (h < 0) { kobj_irq_unref(irq); return h == -T_E_MFILE ? -T_E_MFILE : -T_E_ACCES; }
     return h;
 }
 
@@ -1403,9 +1482,10 @@ static s64 sys_pci_irq_op(u64 op, u64 hraw, u64 a1, u64 a2) {
 //      the handle holds the ref; on Proc-exit / handle_close, the
 //      handle-release path runs spoor_clunk (P5-fd-pipe wired
 //      KOBJ_SPOOR into handle_release_obj).
-//   3. On partial failure (second handle_alloc fails), the first
-//      handle is closed (release-path spoor_clunks the first Spoor)
-//      and the second Spoor is spoor_clunk'd directly.
+//   3. Both numbers are RESERVED before either end is installed, so a
+//      full table refuses before anything is published, and pipe2 can
+//      copy the numbers out before the install (a fault returns the
+//      reservations, which no other thread can have touched).
 //
 // Rights: RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER. v1.0 grants
 // the union so the caller can read, write, and pass the fds across
@@ -1414,16 +1494,27 @@ static s64 sys_pci_irq_op(u64 op, u64 hraw, u64 a1, u64 a2) {
 // read end; write-only for the write end) — at v1.0 the dev9p_read /
 // dev9p_write checks (which look at is_read_end) provide the actual
 // gating; handle rights are an additional gate, not the primary one.
-//
-// Exposed (non-static) for kernel-internal tests in test_sys_pipe.c.
-// Returns 0 on success with *out_rd / *out_wr populated; -1 on
-// failure with both Spoors clunked.
-int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr) {
-    if (!p || !out_rd || !out_wr)                    return -1;
+
+// Reserve two numbers (lowest first) and create the pipe; nothing is
+// installed. On failure nothing is held: -T_E_MFILE for a full table, -1 when
+// the pipe cannot be made.
+static int sys_pipe_reserve(struct Proc *p, hidx_t *rd_h, hidx_t *wr_h,
+                            struct Spoor **rd_out, struct Spoor **wr_out) {
+    hidx_t a = handle_reserve(p, 0);
+    if (a < 0)                                       return a;
+    hidx_t b = handle_reserve(p, 0);
+    if (b < 0) {
+        handle_unreserve(p, a);
+        return b;
+    }
 
     struct Spoor *rd = NULL;
     struct Spoor *wr = NULL;
-    if (pipe_create(&rd, &wr) < 0)                   return -1;
+    if (pipe_create(&rd, &wr) < 0) {
+        handle_unreserve(p, b);
+        handle_unreserve(p, a);
+        return -1;
+    }
 
     // Pipe endpoints never traverse open(), so `mode` (the F_GETFL access mode)
     // stays 0 unless set here. Stamp each end's access mode (Plan 9 OREAD=0 /
@@ -1432,24 +1523,39 @@ int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr) {
     rd->mode = 0;   // OREAD
     wr->mode = 1;   // OWRITE
 
+    *rd_h = a;
+    *wr_h = b;
+    *rd_out = rd;
+    *wr_out = wr;
+    return 0;
+}
+
+static void sys_pipe_install(struct Proc *p, hidx_t rd_h, hidx_t wr_h,
+                             struct Spoor *rd, struct Spoor *wr, bool cloexec) {
     rights_t r = RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER;
+    handle_install_reserved(p, rd_h, KOBJ_SPOOR, r, rd, cloexec);
+    handle_install_reserved(p, wr_h, KOBJ_SPOOR, r, wr, cloexec);
+}
 
-    hidx_t fd_rd = handle_alloc(p, KOBJ_SPOOR, r, rd);
-    if (fd_rd < 0) {
-        spoor_clunk(rd);
-        spoor_clunk(wr);
-        return -1;
-    }
-    hidx_t fd_wr = handle_alloc(p, KOBJ_SPOOR, r, wr);
-    if (fd_wr < 0) {
-        // The first handle owns `rd` via handle_release_obj's
-        // spoor_clunk. Closing it returns the Spoor to ref=0.
-        handle_close(p, fd_rd);
-        // The second Spoor was never installed — clunk directly.
-        spoor_clunk(wr);
-        return -1;
-    }
+static void sys_pipe_abandon(struct Proc *p, hidx_t rd_h, hidx_t wr_h,
+                             struct Spoor *rd, struct Spoor *wr) {
+    handle_unreserve(p, wr_h);
+    handle_unreserve(p, rd_h);
+    spoor_clunk(rd);
+    spoor_clunk(wr);
+}
 
+// The kernel-side body. Returns 0 on success with *out_rd / *out_wr populated;
+// on failure sys_pipe_reserve's answer, with nothing held.
+VISIBLE_IF_KERNEL_TESTS
+int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr) {
+    if (!p || !out_rd || !out_wr)                    return -1;
+
+    struct Spoor *rd, *wr;
+    hidx_t        fd_rd, fd_wr;
+    int rc = sys_pipe_reserve(p, &fd_rd, &fd_wr, &rd, &wr);
+    if (rc < 0)                                      return rc;
+    sys_pipe_install(p, fd_rd, fd_wr, rd, wr, /*cloexec=*/false);
     *out_rd = fd_rd;
     *out_wr = fd_wr;
     return 0;
@@ -1462,7 +1568,8 @@ static s64 sys_pipe_handler(u64 *out_rd, u64 *out_wr) {
     if (!p)                                          return -1;
 
     hidx_t rd, wr;
-    if (sys_pipe_for_proc(p, &rd, &wr) < 0)          return -1;
+    int rc = sys_pipe_for_proc(p, &rd, &wr);
+    if (rc < 0)                                      return rc;
     *out_rd = (u64)rd;
     *out_wr = (u64)wr;
     return 0;
@@ -1530,6 +1637,18 @@ static struct Spoor *sys_lookup_spoor(struct Proc *p, hidx_t h, rights_t require
     if (handle_get(p, h, &hh) < 0)                   return NULL;
     if (hh.kind != KOBJ_SPOOR ||
         (hh.rights & required) != required) {
+        handle_put(&hh);                             // drop the ref handle_get took
+        return NULL;
+    }
+    return (struct Spoor *)hh.obj;                   // ref TRANSFERRED to caller
+}
+
+// sys_lookup_spoor where any one of the rights in `any` suffices. Same
+// ref-transfer contract.
+static struct Spoor *sys_lookup_spoor_any(struct Proc *p, hidx_t h, rights_t any) {
+    struct Handle hh;
+    if (handle_get(p, h, &hh) < 0)                   return NULL;
+    if (hh.kind != KOBJ_SPOOR || (hh.rights & any) == 0) {
         handle_put(&hh);                             // drop the ref handle_get took
         return NULL;
     }
@@ -1643,12 +1762,14 @@ static s64 spoor_write_common(struct Proc *p, hidx_t h, const u8 *kbuf,
 
 // Inner — testable with kernel-side buf. Returns bytes written (>=0)
 // or -1 on bad handle / wrong kind / missing rights / dev error.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_write_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len) {
     return spoor_write_common(p, h, kbuf, len, /*positioned=*/false, 0);
 }
 
 // SYS_PWRITE inner (#37) — testable with kernel-side buf. The cursor is
 // untouched on every path.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_pwrite_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len,
                         s64 off) {
     return spoor_write_common(p, h, kbuf, len, /*positioned=*/true, off);
@@ -1666,20 +1787,25 @@ static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
     if (len == 0)                                    return 0;
     if (!c->dev || !c->dev->read)                    return -T_E_INVAL;
     if (positioned && len > (u64)INT64_MAX - (u64)off) return -T_E_INVAL;
-    long n = c->dev->read(c, kbuf, (long)len, positioned ? off : c->offset);
+    // The cursor is read with acquire and advanced with release, so what a Dev
+    // published beside it before returning (devctl's /ctl/procs snapshot in
+    // Spoor.aux) is seen by the next read at the advanced cursor on any CPU.
+    long n = c->dev->read(c, kbuf, (long)len,
+                          positioned ? off : __atomic_load_n(&c->offset, __ATOMIC_ACQUIRE));
     // #3 (Area F errno-rollout): propagate a Dev's real -errno (dev9p now
     // returns -T_E_*) instead of collapsing to -1; clamp an out-of-window
     // negative to keep pouch's [-4095,-1] error window safe (see the write twin).
     if (n < 0) return (n < -4095) ? (s64)(-T_E_IO) : (s64)n;
-    if (!positioned) c->offset += n;
+    if (!positioned) __atomic_add_fetch(&c->offset, (s64)n, __ATOMIC_RELEASE);
     return (s64)n;
 }
 
 // Shared body behind SYS_READ (cursor) and SYS_PREAD (positioned) -- #37.
 // The read twin of spoor_write_common; see its comment for the positioned
 // gates (off >= 0, off + len overflow, dev->seekable) and the cursor
-// contract. positioned=false is byte-identical to the pre-#37
-// sys_read_for_proc.
+// contract. positioned=false is the pre-#37 sys_read_for_proc, with the cursor
+// read by an acquire load and advanced by a release add (the ordering a Dev
+// publishing beside the cursor relies on; see the dossier).
 //
 // Only KOBJ_SPOOR is readable (sys_lookup_rw_handle filters): the read
 // routes through the Dev `.read` vtable. A byte-mode /srv connection
@@ -1705,12 +1831,14 @@ static s64 spoor_read_common(struct Proc *p, hidx_t h, u8 *kbuf, u64 len,
 // Inner — testable with kernel-side buf. Returns bytes read (>=0; 0
 // on EOF), -1 on bad handle / wrong kind / missing rights, or the Dev's
 // negative -errno on a dev error (#3 -- dev9p now surfaces -T_E_IO etc.).
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_read_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len) {
     return spoor_read_common(p, h, kbuf, len, /*positioned=*/false, 0);
 }
 
 // SYS_PREAD inner (#37) — testable with kernel-side buf. The cursor is
 // untouched on every path.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_pread_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len, s64 off) {
     return spoor_read_common(p, h, kbuf, len, /*positioned=*/true, off);
 }
@@ -1794,7 +1922,7 @@ static s64 sys_write_handler(u64 hraw, u64 buf_va, u64 len) {
     // unaffected (they fall straight through to the byte-copy path).
     if (len >= WEFT_HYBRID_THRESHOLD) {
         bool weft_handled = false;
-        s64 wr = sys_write_weft_fastpath(p, (hidx_t)hraw, buf_va, len, &weft_handled);
+        s64 wr = sys_write_weft_fastpath(p, sys_hidx_arg(hraw), buf_va, len, &weft_handled);
         if (weft_handled) return wr;
     }
 
@@ -1807,7 +1935,7 @@ static s64 sys_write_handler(u64 hraw, u64 buf_va, u64 len) {
         // code below returned the flat -1 that reads as EPERM to a Linux guest.
         // #844: the lookup transfers a Spoor ref; release it immediately
         // (validation only -- no I/O on a zero-length write).
-        struct Spoor *c0 = sys_lookup_rw_handle(p, (hidx_t)hraw, RIGHT_WRITE);
+        struct Spoor *c0 = sys_lookup_rw_handle(p, sys_hidx_arg(hraw), RIGHT_WRITE);
         if (!c0)                                     return -T_E_BADF;
         // #81 F1: the gate must cover the len==0 fast-path too (it short-circuits
         // before sys_write_for_proc) -- an O_PATH handle does NO byte I/O, incl. 0.
@@ -1816,7 +1944,7 @@ static s64 sys_write_handler(u64 hraw, u64 buf_va, u64 len) {
         return 0;
     }
 
-    return sys_write_staged(p, (hidx_t)hraw, NULL, buf_va, len);
+    return sys_write_staged(p, sys_hidx_arg(hraw), NULL, buf_va, len);
 }
 
 // Weft-6b-3 data drive (RX): the zero-copy read fast-path. A large read whose
@@ -1862,14 +1990,14 @@ static s64 sys_read_handler(u64 hraw, u64 buf_va, u64 len) {
     // unaffected (they fall straight through to the byte-copy path).
     if (len >= WEFT_HYBRID_THRESHOLD) {
         bool weft_handled = false;
-        s64 rd = sys_read_weft_fastpath(p, (hidx_t)hraw, buf_va, len, &weft_handled);
+        s64 rd = sys_read_weft_fastpath(p, sys_hidx_arg(hraw), buf_va, len, &weft_handled);
         if (weft_handled) return rd;
     }
 
     if (len > SYS_RW_MAX) len = SYS_RW_MAX;
 
     if (len == 0) {
-        struct Spoor *c0 = sys_lookup_rw_handle(p, (hidx_t)hraw, RIGHT_READ);
+        struct Spoor *c0 = sys_lookup_rw_handle(p, sys_hidx_arg(hraw), RIGHT_READ);
         if (!c0)                              return -T_E_BADF;   // #844: validate + release
         // #81 F1: the gate must cover the len==0 fast-path too (it short-circuits
         // before sys_read_for_proc) -- an O_PATH handle does NO byte I/O, incl. 0.
@@ -1893,7 +2021,7 @@ static s64 sys_read_handler(u64 hraw, u64 buf_va, u64 len) {
         }
         if (!heap_scratch) len = SYS_RW_STACK;
     }
-    s64 got = sys_read_for_proc(p, (hidx_t)hraw, scratch, len);
+    s64 got = sys_read_for_proc(p, sys_hidx_arg(hraw), scratch, len);
     // Bulk copy-out; on fault, return -1 — partial bytes already in
     // user-VA are not "uncopied" but bytes consumed beyond the fault are
     // LOST. Documented caveat (unchanged from the per-byte era).
@@ -1937,7 +2065,7 @@ static s64 sys_pread_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
         }
         if (!heap_scratch) len = SYS_RW_STACK;
     }
-    s64 got = sys_pread_for_proc(p, (hidx_t)hraw, scratch, len, (s64)off_raw);
+    s64 got = sys_pread_for_proc(p, sys_hidx_arg(hraw), scratch, len, (s64)off_raw);
     // Bulk copy-out; the SYS_READ partial-copy caveat applies -- but unlike
     // SYS_READ nothing is LOST on a fault: the cursor never moved, so the
     // caller can simply repeat the pread.
@@ -1974,7 +2102,7 @@ static s64 sys_pwrite_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
         if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
         return -T_E_FAULT;
     }
-    s64 wr = sys_pwrite_for_proc(p, (hidx_t)hraw, scratch, len, (s64)off_raw);
+    s64 wr = sys_pwrite_for_proc(p, sys_hidx_arg(hraw), scratch, len, (s64)off_raw);
     if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
     return wr;
 }
@@ -1996,22 +2124,23 @@ static s64 sys_pwrite_handler(u64 hraw, u64 buf_va, u64 len, u64 off_raw) {
 }
 
 #ifdef KERNEL_TESTS
-s64 sys_pread_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off);
 s64 sys_pread_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off) {
     return sys_pread_in(p, h, buf_va, len, off);
 }
-s64 sys_pwrite_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off);
+#endif // KERNEL_TESTS
+#ifdef KERNEL_TESTS
 s64 sys_pwrite_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off) {
     return sys_pwrite_in(p, h, buf_va, len, off);
 }
-#endif
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // SYS_CLOSE / SYS_DUP — handle table operations (P5-fd-syscalls).
 // =============================================================================
 //
 // SYS_CLOSE(fd) → 0; -T_E_BADF on an invalid fd; -T_E_IO when the last
-//                 close's Dev hook failed (the fd is closed either way).
+//                 close's Dev hook failed, or -T_E_NOSPC / -T_E_DQUOT when
+//                 its server refused for space (the fd is closed either way).
 //                 For KOBJ_SPOOR handles the release routes to
 //                 spoor_clunk_rc.
 //
@@ -2028,13 +2157,15 @@ s64 sys_pwrite_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off) {
 // -- EBADF. Mapped HERE rather than inside handle_close so the internal
 // contract (and its ~20 kernel callers, which test == 0 or ignore the result)
 // stays byte-unchanged. ARCH 21.11: a last close whose Dev hook failed (dev9p's
-// write-behind flush, now or latched earlier) is EIO, and the fd is closed all
-// the same -- POSIX leaves the descriptor's state unspecified after an EIO
-// close, and Linux, like us, never leaves it open.
+// write-behind flush, now or latched earlier) is EIO, or the space errno a
+// server refused for (vote M28: ENOSPC, EDQUOT), and the fd is closed all the
+// same -- POSIX leaves the descriptor's state unspecified after an EIO close,
+// and Linux, like us, never leaves it open.
 static s64 sys_close_in(struct Proc *p, u64 hraw) {
     int crc;
-    if (handle_close_report(p, (hidx_t)hraw, &crc) != 0)
+    if (handle_close_report(p, sys_hidx_arg(hraw), &crc) != 0)
         return (s64)(-T_E_BADF);
+    if (crc == -T_E_NOSPC || crc == -T_E_DQUOT) return (s64)crc;
     return crc < 0 ? (s64)(-T_E_IO) : 0;
 }
 
@@ -2047,7 +2178,6 @@ static s64 sys_close_handler(u64 hraw) {
 }
 
 #ifdef KERNEL_TESTS
-s64 sys_close_for_test(struct Proc *p, u64 h);
 s64 sys_close_for_test(struct Proc *p, u64 h) { return sys_close_in(p, h); }
 #endif
 
@@ -2099,11 +2229,16 @@ int spoor_stat_native(struct Spoor *c, struct t_stat *out) {
 // BURROW_FILE_LIMIT_UNKNOWN when the Dev cannot answer -- the CALLER owns the
 // failure policy (exec admits unknown for the immutable baked ramfs; the
 // guest-facing phenotype mmap arm refuses it).
-u64 spoor_file_size(struct Spoor *c) {
+u64 spoor_file_size_vers(struct Spoor *c, u32 *vers_out) {
     struct t_stat st;
     if (spoor_stat_native(c, &st) != 0)
         return BURROW_FILE_LIMIT_UNKNOWN;
+    if (vers_out) *vers_out = st.qid_vers;
     return st.size;
+}
+
+u64 spoor_file_size(struct Spoor *c) {
+    return spoor_file_size_vers(c, NULL);
 }
 
 // Inner — kernel-side core (the #37 *_for_proc testable shape): resolve `hraw`
@@ -2122,7 +2257,7 @@ u64 spoor_file_size(struct Spoor *c) {
 // -T_E_IO, and EBADF from fstat always means the number names nothing. (A 9P
 // server's EBADF already arrives as -T_E_IO: the client folds it at map_error.)
 // The phenotype returns this verbatim, so a Linux guest sees the same errno.
-s64 sys_fstat_for_proc(struct Proc *p, u64 hraw, struct t_stat *out_k);
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_fstat_for_proc(struct Proc *p, u64 hraw, struct t_stat *out_k) {
     if (!p || !out_k)                                return -1;
 
@@ -2146,7 +2281,7 @@ s64 sys_fstat_for_proc(struct Proc *p, u64 hraw, struct t_stat *out_k) {
     // SYS_LSEEK rights-0 precedent. #844: c is REF-HELD; spoor_clunk on
     // every exit -- the ref keeps c alive across the (possibly blocking)
     // dev->stat_native.
-    struct Spoor *c = sys_lookup_rw_handle(p, (hidx_t)hraw, 0);
+    struct Spoor *c = sys_lookup_rw_handle(p, sys_hidx_arg(hraw), 0);
     if (!c)                                           return -(s64)T_E_BADF;
 
     int sr = spoor_stat_native(c, out_k);
@@ -2192,25 +2327,13 @@ static s64 sys_lseek_handler(u64 hraw, u64 offset_raw, u64 whence_raw) {
     // structurally invalid calls. #100 (ER-3): EINVAL, POSIX's answer for an
     // unrecognized whence.
     //
-    // #102 F6: whence is a 32-bit selector, so only the low half of x2 is
-    // significant. POSIX declares it `int` — which this comment already appeals
-    // to — and fd, the far more dangerous argument, is ALREADY narrowed the same
-    // way three lines down (`(hidx_t)hraw`, and hidx_t is int). The full-width
-    // compare was an artifact of the raw argument arriving as u64, not a
-    // designed strictness: nothing rests on the high bits of an enum, and
-    // libthyla-rs already declares the parameter u32.
-    //
-    // It matters because of who else reaches here. VIVARIUM's T1 table renumbers
-    // Linux lseek onto this handler and copies the argument words VERBATIM
-    // (vivarium.c, viv_linux_dispatch), and Linux's own SYSCALL_DEFINE narrows
-    // `unsigned int whence` by construction — so a guest that leaves junk in
-    // x2[63:32] gets EINVAL here for a seek Linux would have performed. Every
-    // pure translator in vivarium.c narrows its int arguments for this reason;
-    // this is the one place the T1 row's "identical in width" claim was
-    // enforced by caller convention rather than by code.
-    //
-    // Narrowing costs nothing: a bad low half (3, or -1 == 0xFFFFFFFF) still
-    // fails the range check below, exactly as Linux's does.
+    // A whence that does not fit 32 bits is refused like one that names no
+    // seek (ERRORS.md principle 6; this narrowed it from #102 F6 until the
+    // operator's 2026-10-13 vote). A Linux guest may leave junk in x2[63:32],
+    // because Linux's SYSCALL_DEFINE narrows `unsigned int whence`; the
+    // vivarium's lseek row narrows that word before this handler runs, so the
+    // truncation stays Linux's and never becomes the native ABI.
+    if (whence_raw > 0xffffffffull)                  return -T_E_INVAL;
     u32 whence = (u32)whence_raw;
     if (whence != T_SEEK_SET &&
         whence != T_SEEK_CUR &&
@@ -2220,7 +2343,7 @@ static s64 sys_lseek_handler(u64 hraw, u64 offset_raw, u64 whence_raw) {
     // #844: c is REF-HELD (sys_lookup_rw_handle kind-gates to KOBJ_SPOOR +
     // RIGHT 0); the ref keeps c alive across the SEEK_END dev->stat_native
     // (which may block). spoor_clunk on EVERY exit below.
-    struct Spoor *c = sys_lookup_rw_handle(p, (hidx_t)hraw, 0);
+    struct Spoor *c = sys_lookup_rw_handle(p, sys_hidx_arg(hraw), 0);
     if (!c)                                           return -T_E_BADF;   // #100
 
     // Reject lseek on a non-seekable Dev (POSIX lseek(2) on a pipe -> ESPIPE).
@@ -2309,6 +2432,7 @@ static s64 sys_lseek_handler(u64 hraw, u64 offset_raw, u64 whence_raw) {
 // STALK_NOFOLLOW (the lstat shape -- the final link's OWN record); the
 // vivarium newfstatat shell passes it for AT_SYMLINK_NOFOLLOW. Native SYS_STAT
 // passes 0 and native SYS_LSTAT STALK_NOFOLLOW (operator vote 2026-10-20).
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_stat_for_proc(struct Proc *p, const char *path, u64 path_len,
                       u32 stalk_flags, struct t_stat *out_k) {
     if (!p || !path || !out_k)                       return -1;
@@ -2349,8 +2473,7 @@ s64 sys_stat_for_proc(struct Proc *p, const char *path, u64 path_len,
 // SYS_OPEN_PATH_MAX bytes; no NUL is written). The #37 *_for_proc shape, as
 // sys_stat_for_proc: `path` is kernel memory, already NUL-free. Returns the
 // target's length (1..SYS_OPEN_PATH_MAX), -1 (structural), or -errno.
-s64 sys_readlink_target_for_proc(struct Proc *p, const char *path, u64 path_len,
-                                 char *tgt);
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_readlink_target_for_proc(struct Proc *p, const char *path, u64 path_len,
                                  char *tgt) {
     if (!p || !path || !tgt)                         return -1;
@@ -2471,7 +2594,7 @@ static s64 sys_stat_handler(u64 path_va, u64 path_len_raw, u64 stat_va) {
 // SYS_STAT does, but answers SYS_OPEN_CREATE's errnos where SYS_STAT answers a
 // bare -1: -T_E_INVAL for an empty or over-long path or an embedded NUL,
 // -T_E_FAULT for one the kernel cannot read.
-s64 sys_lstat_handler(u64 path_va, u64 path_len_raw, u64 stat_va);
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_lstat_handler(u64 path_va, u64 path_len_raw, u64 stat_va) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
@@ -2504,7 +2627,7 @@ s64 sys_lstat_handler(u64 path_va, u64 path_len_raw, u64 stat_va) {
     return 0;
 }
 
-s64 sys_readlink_handler(u64 path_va, u64 path_len_raw, u64 buf_va, u64 bufsiz);
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_readlink_handler(u64 path_va, u64 path_len_raw, u64 buf_va, u64 bufsiz) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
@@ -2574,8 +2697,9 @@ static inline s64 attach_err_to_ret(int aerr) {
 // NON-BLOCKING tx (CNBFRAME is honored by devpipe alone; a /srv byte-conn or a
 // dev9p file BLOCKS under the 9P client's held c->lock -> the #360 extinction).
 // EL0's only sound tx is a real pipe, so the handler admits pipe pairs ONLY.
-// Non-static + declared in syscall.h so the regression exercises the ACTUAL
-// predicate the handler gates on, not a re-derivation.
+// Visible to the tests, so the regression exercises the ACTUAL predicate the
+// handler gates on, not a re-derivation.
+VISIBLE_IF_KERNEL_TESTS
 bool sys_attach_9p_ends_are_pipes(const struct Spoor *tx, const struct Spoor *rx) {
     return tx && rx && tx->dev == &devpipe && rx->dev == &devpipe;
 }
@@ -2591,6 +2715,7 @@ bool sys_attach_9p_flags_ok(u64 flags, bool srv) {
     return (flags & ~ok) == 0;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
                            const u8 *aname, u64 aname_len, u64 n_uname,
                            u64 flags);
@@ -2623,6 +2748,7 @@ static s64 sys_attach_9p_handler(u64 tx_fd_raw, u64 rx_fd_raw,
 // Inner -- testable without a live EL0 thread (a kernel aname, no user buffer),
 // like SYS_ATTACH_9P_SRV's. Every refusal before the attach is the bare -1, so
 // moving the copy ahead of them changes no answer.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
                            const u8 *aname, u64 aname_len, u64 n_uname,
                            u64 flags) {
@@ -2645,9 +2771,9 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
     // userspace closing the original fds doesn't free Spoors out from
     // under the attach. The original fds keep their own ref via the
     // handle table; we add ours on top.
-    struct Spoor *tx = sys_lookup_spoor(p, (hidx_t)tx_fd_raw, RIGHT_WRITE);
+    struct Spoor *tx = sys_lookup_spoor(p, sys_hidx_arg(tx_fd_raw), RIGHT_WRITE);
     if (!tx)                                         return -1;
-    struct Spoor *rx = sys_lookup_spoor(p, (hidx_t)rx_fd_raw, RIGHT_READ);
+    struct Spoor *rx = sys_lookup_spoor(p, sys_hidx_arg(rx_fd_raw), RIGHT_READ);
     if (!rx)                                       { spoor_clunk(tx); return -1; }
     // The follow-up round's F1 (the round-B CNBFRAME fix left a hole). The spoor
     // transport is sound only over a NON-BLOCKING tx -- CNBFRAME is honored by
@@ -2793,7 +2919,7 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
         // tears down the session (adapter + transports + client).
         spoor_clunk(root);
         p9_attached_unref(att);
-        return -1;
+        return fd;
     }
     // Drop the construction ref — root's hold + walked privs' future
     // holds are what keep the attached alive going forward.
@@ -2832,9 +2958,42 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
 // (max SYS_ATTACH_ANAME_MAX = 256). Copied into kernel scratch via
 // per-byte uaccess_load_u8. NULL with len=0 is allowed (empty aname).
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
                                const u8 *aname, u64 aname_len,
                                u64 n_uname, u64 flags);
+
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_srv_registry_new_for_proc(struct Proc *p, u64 source_fd,
+    const struct srv_route *routes, u64 count, u64 flags) {
+    if (!proc_may_create_srv_registry(p)) return -T_E_ACCES;
+    if (flags || count > SRV_MAX_ROUTES) return -T_E_INVAL;
+    if (source_fd > 0x7fffffffUL) return -T_E_BADF;
+    struct Handle hh;
+    if (handle_get(p, (hidx_t)source_fd, &hh) < 0) return -T_E_BADF;
+    if (hh.kind != KOBJ_SPOOR || !hh.obj) { handle_put(&hh); return -T_E_INVAL; }
+    if (!(hh.rights & RIGHT_READ)) { handle_put(&hh); return -T_E_ACCES; }
+    int err;
+    struct Spoor *root = devsrv_session_root(p, hh.obj, routes, (u32)count, &err);
+    handle_put(&hh);
+    if (!root) return err;
+    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, root);
+    if (fd < 0) { spoor_clunk(root); return -T_E_MFILE; }
+    return fd;
+}
+
+static s64 sys_srv_registry_new_handler(u64 fd, u64 va, u64 count, u64 flags) {
+    struct Thread *t = current_thread();
+    struct Proc *p = t ? t->proc : NULL;
+    if (!proc_may_create_srv_registry(p)) return -T_E_ACCES;
+    if (flags || count > SRV_MAX_ROUTES) return -T_E_INVAL;
+    u64 len = count * sizeof(struct srv_route);
+    if (len && !sys_validate_user_buf(va, len)) return -T_E_FAULT;
+    struct srv_route scratch[SRV_MAX_ROUTES];
+    for (u64 i = 0; i < len; i++)
+        if (uaccess_load_u8(va + i, ((u8 *)scratch) + i)) return -T_E_FAULT;
+    return sys_srv_registry_new_for_proc(p, fd, scratch, count, flags);
+}
 
 static s64 sys_attach_9p_srv_handler(u64 srv_fd_raw, u64 aname_va,
                                        u64 aname_len, u64 n_uname,
@@ -2863,6 +3022,7 @@ static s64 sys_attach_9p_srv_handler(u64 srv_fd_raw, u64 aname_va,
 // Inner -- testable without a live EL0 thread (a kernel aname, no user buffer);
 // the handler thins to the aname copy + this. Every refusal before the attach
 // is the bare -1, so moving the copy ahead of them changes no answer.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
                                const u8 *aname, u64 aname_len,
                                u64 n_uname, u64 flags) {
@@ -2895,7 +3055,7 @@ s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
     // which takes its OWN srvconn_ref on the embedded SrvConn. handle_put on
     // EVERY exit below.
     struct Handle hh;
-    if (handle_get(p, (hidx_t)srv_fd_raw, &hh) < 0)  return -1;
+    if (handle_get(p, sys_hidx_arg(srv_fd_raw), &hh) < 0) return -1;
     if (hh.kind != KOBJ_SPOOR)             { handle_put(&hh); return -1; }
     if (!hh.obj)                           { handle_put(&hh); return -1; }
     if ((hh.rights & (RIGHT_READ | RIGHT_WRITE))
@@ -2925,8 +3085,10 @@ s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
     // service marked remote, whatever `flags` says: the helper reads both marks
     // off the conn itself.
     int aerr = 0;
+    // width: flags_ok refused every bit outside a u32 set
+    u32 attach_flags = (u32)flags;
     struct Spoor *root = srvconn_attach_dev9p_root(
-        cn, aname_len > 0 ? aname : NULL, aname_len, p, (u32)flags, &aerr);
+        cn, aname_len > 0 ? aname : NULL, aname_len, p, attach_flags, &aerr);
     if (!root) {
         // A-3c/M6: surface the Tattach Rlerror ecode (e.g. -T_E_ACCES on a
         // per-user stratumd dataset-scope refusal) rather than a bare -1.
@@ -2947,7 +3109,7 @@ s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
     if (fd < 0) {
         spoor_clunk(root);
         handle_put(&hh);
-        return -1;
+        return fd;
     }
     // #844: borrow done -- the attach session now owns conn_spoor's SrvConn
     // (its own srvconn_ref); drop the syscall's borrow on conn_spoor.
@@ -2979,7 +3141,7 @@ s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
 // closure from a pipe or /dev/null reaches almost nothing), so pivoting back to
 // a held directory fd no longer restores the namespace.
 static struct Spoor *sys_lookup_root_source(struct Proc *p, u64 fd_raw) {
-    struct Spoor *source = sys_lookup_spoor(p, (hidx_t)fd_raw, RIGHT_READ);
+    struct Spoor *source = sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_READ);
     if (!source)                                     return NULL;
     if (!(source->qid.type & QTDIR))                 { spoor_clunk(source); return NULL; }
     return source;
@@ -3102,7 +3264,7 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
         // #80: covers both "no such handle" and "the handle lacks RIGHT_READ" --
         // EBADF either way, which is what POSIX says about an fd that cannot
         // serve the requested operation.
-        src = sys_lookup_spoor(p, (hidx_t)spoor_fd_raw, RIGHT_READ);   // ref-held
+        src = sys_lookup_spoor(p, sys_hidx_arg(spoor_fd_raw), RIGHT_READ);   // ref-held
         if (!src)                                     return -T_E_BADF;
     }
 
@@ -3118,7 +3280,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     // src's identity (dc/devno/qid), not src->dev, so it precedes the dev-check.
     {
         struct Spoor *crossed = NULL;
-        if (stalk_cross_mounts(p, src, &crossed, NULL) < 0)    { spoor_clunk(src); return -T_E_IO; }
+        int cw = T_E_IO;
+        if (stalk_cross_mounts(p, src, &crossed, NULL, &cw) < 0) { spoor_clunk(src); return -cw; }
         if (crossed) { spoor_clunk(src); src = crossed; }
     }
     // #80: split what was one flat reject, so a caller learns which end was at
@@ -3207,7 +3370,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     // with new_priv (fid_owned=true); on failure it clunks the fid + frees
     // the Walkqid carrier itself.
     const char *names[1] = { name_scratch };
-    struct Walkqid *w = src->dev->walk(src, nc, names, 1);
+    int why = 0;
+    struct Walkqid *w = dev_walk(src, nc, names, 1, &why);
     // #844: src's last use is the walk above; release the borrow now. nc
     // carries the walk result (its own ref) through the rest of the handler,
     // so the post-walk exits clunk nc (unchanged), not src.
@@ -3221,7 +3385,7 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
         // the Walkqid before returning NULL).
         nc->aux = NULL;
         spoor_unref(nc);
-        return -T_E_NOENT;   // errno-rollout (ER-1): walk-miss -> NotFound
+        return -(s64)(why ? why : T_E_NOENT);   // ER-1, ER-2: only a miss reads NotFound
     }
     // F4 close (P5-stratumd-stub-bringup audit): the Dev `walk` vtable
     // is documented as permissive ("Either reuses nc OR ignores it and
@@ -3285,7 +3449,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     // installed handle's rights are derived from it.
     {
         struct Spoor *crossed = NULL;
-        if (stalk_cross_mounts(p, nc, &crossed, NULL) < 0)  { spoor_clunk(nc); return -T_E_IO; }
+        int cw = T_E_IO;
+        if (stalk_cross_mounts(p, nc, &crossed, NULL, &cw) < 0) { spoor_clunk(nc); return -cw; }
         if (crossed) { spoor_clunk(nc); nc = crossed; }
     }
 
@@ -3406,10 +3571,7 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     hidx_t fd = handle_alloc(p, KOBJ_SPOOR, r, nc);
     if (fd < 0) {
         spoor_clunk(nc);
-        // #80 seam: POSIX names a full per-process fd table EMFILE (24). It
-        // was not registered when this was written and is now (errno.h); the
-        // switch from ENOMEM is an errno change for a vote, not made here.
-        return -T_E_NOMEM;
+        return fd;
     }
     return (s64)fd;
 }
@@ -3427,7 +3589,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
 // root) to `name` and returns 0, or a negative errno: T_E_NOENT, T_E_NOTDIR,
 // T_E_ACCES, T_E_INVAL (a malformed or over-long path, or a name the walk cannot
 // name back), or a failing stat's or re-walk's own errno (T_E_IO when it carries
-// none). `joined` is scratch; `name` may alias `path`, which only the join reads. Exported for the kernel tests (stalk.dir_landed_name).
+// none). `joined` is scratch; `name` may alias `path`, which only the join
+// reads. Visible to the tests (stalk.dir_landed_name).
 //
 // #83: the two cwd jobs, in this order. (1) JOIN verbatim, for the physical
 // check: "."/".."/a trailing separator survive so stalk gates them -- so
@@ -3444,6 +3607,7 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
 // root (never refs/clunks it); RW-4 SA-F1: territory_root_ref takes the ref
 // ATOMICALLY under ns_lock (a plain read-then-ref raced a concurrent
 // pivot_root's swap+clunk-to-zero).
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_dir_landed_name(struct Proc *p, const char *path, u64 len,
                         char *joined, u32 joined_cap,
                         char *name, u32 name_cap) {
@@ -3566,7 +3730,7 @@ static s64 sys_fd2path_handler(u64 fd_raw, u64 buf_va, u64 buf_len_raw, u64 a3) 
 
     // #844: sys_lookup_spoor TRANSFERS the ref -- spoor_clunk on every exit.
     // rights == 0 -> any KOBJ_SPOOR handle (no access right required).
-    struct Spoor *c = sys_lookup_spoor(p, (hidx_t)fd_raw, 0);
+    struct Spoor *c = sys_lookup_spoor(p, sys_hidx_arg(fd_raw), 0);
     if (!c)                                          return -1;
 
     // c is ref-held, so c->path (if non-NULL) is alive + immutable (I-33). Read
@@ -3600,6 +3764,7 @@ static s64 sys_fd2path_handler(u64 fd_raw, u64 buf_va, u64 buf_len_raw, u64 a3) 
 // (conn, qid) binding, kernel/pts.c -- the same resolve the tty seam uses),
 // so a 9P server cannot dress a file as a terminal either. is-a-terminal is
 // (dc == 'c' || dc == 't'); the Beacon gate (BEACON.md 12.4) reads both.
+VISIBLE_IF_KERNEL_TESTS
 int spoor_devclass(struct Spoor *c) {
     if (!c) return '-';
     if (c->dc == devdev.dc) return devdev_fd_devclass(c);
@@ -3615,7 +3780,7 @@ static s64 sys_fd_devclass_handler(u64 fd_raw) {
     struct Proc *p = t->proc;                        if (!p) return -T_E_BADF;
 
     // #844: sys_lookup_spoor TRANSFERS the ref -- spoor_clunk on every exit.
-    struct Spoor *c = sys_lookup_spoor(p, (hidx_t)fd_raw, 0);
+    struct Spoor *c = sys_lookup_spoor(p, sys_hidx_arg(fd_raw), 0);
     if (!c)                                          return -T_E_BADF;
 
     int dc = spoor_devclass(c);
@@ -3628,11 +3793,12 @@ static s64 sys_fd_devclass_handler(u64 fd_raw) {
 // return the calling Proc's durable fields (no args, no memory write, no
 // capability); the field values are < 2^32 so the s64 return is never negative
 // (no error-aliasing). SYS_CLOCK_GETTIME fills a t_timespec for MONOTONIC
-// (CNTVCT) or the boot-anchored REALTIME wall clock. All four are NON-static so
-// the kernel tests call them directly. current_thread() is always valid in a
+// (CNTVCT) or the boot-anchored REALTIME wall clock. All four are visible to
+// the tests, which call them directly. current_thread() is always valid in a
 // syscall frame -- the !t / !p guards are defense-in-depth.
 // =============================================================================
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_getpid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     (void)a0; (void)a1; (void)a2; (void)a3;
     struct Thread *t = current_thread();             if (!t) return -1;
@@ -3640,6 +3806,7 @@ s64 sys_getpid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     return (s64)p->pid;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_getuid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     (void)a0; (void)a1; (void)a2; (void)a3;
     struct Thread *t = current_thread();             if (!t) return -1;
@@ -3647,6 +3814,7 @@ s64 sys_getuid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     return (s64)(u64)p->principal_id;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_getgid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     (void)a0; (void)a1; (void)a2; (void)a3;
     struct Thread *t = current_thread();             if (!t) return -1;
@@ -3660,6 +3828,7 @@ static s64 getppid_of(struct Proc *p) {
     return (s64)proc_parent_pid(p);
 }
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_getppid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     (void)a0; (void)a1; (void)a2; (void)a3;
     struct Thread *t = current_thread();             if (!t) return -1;
@@ -3674,7 +3843,7 @@ static s64 umask_of(struct Proc *p, u64 mask) {
     return (s64)proc_umask_exchange(p, (u32)mask);
 }
 
-s64 sys_umask_handler(u64 a0, u64 a1, u64 a2, u64 a3);
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_umask_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     (void)a1; (void)a2; (void)a3;
     struct Thread *t = current_thread();             if (!t) return -1;
@@ -3682,54 +3851,61 @@ s64 sys_umask_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     return umask_of(p, a0);
 }
 
-s64 sys_umask_for_test(struct Proc *p, u64 mask);
+#ifdef KERNEL_TESTS
 s64 sys_umask_for_test(struct Proc *p, u64 mask) {
     return umask_of(p, mask);
 }
+#endif // KERNEL_TESTS
 
 // Test support, as sys_postnote_cross_for_test: the handler's own arm for a
 // Proc the test names. The test thread runs as kproc, whose pid and parent pid
 // are both 0, so only a named child can tell the parent from the Proc itself.
-s64 sys_getppid_for_test(struct Proc *p);
+#ifdef KERNEL_TESTS
 s64 sys_getppid_for_test(struct Proc *p) {
     return getppid_of(p);
 }
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // PTY-1a (PTY-DESIGN.md section 4): POSIX sessions + process groups. Thin
 // fronts over the proc.c cores (which hold g_proc_table_lock across find +
-// validate + mutate). NON-static so the kernel tests call them directly (the
-// LS-K identity-handler precedent). pid args arrive as u64 registers; the
+// validate + mutate). pid args arrive as u64 registers; the
 // (int)(s64) cast preserves a negative pid, which the cores answer -T_E_SRCH
 // (self-or-child lookup misses) rather than mis-treating as huge-positive.
 // =============================================================================
 
-s64 sys_setsid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
+static s64 sys_setsid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     (void)a0; (void)a1; (void)a2; (void)a3;
     struct Thread *t = current_thread();             if (!t) return -1;
     struct Proc *p = t->proc;                        if (!p) return -1;
     return (s64)proc_setsid(p);
 }
 
-s64 sys_setpgid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
+static s64 sys_setpgid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     (void)a2; (void)a3;
     struct Thread *t = current_thread();             if (!t) return -1;
     struct Proc *p = t->proc;                        if (!p) return -1;
-    return (s64)proc_setpgid(p, (int)(s64)a0, (int)(s64)a1);
+    s32 pid = 0, pgid = 0;
+    if (!sys_s32_arg(a0, &pid) || !sys_s32_arg(a1, &pgid)) return -T_E_INVAL;
+    return (s64)proc_setpgid(p, pid, pgid);
 }
 
-s64 sys_getpgid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
+static s64 sys_getpgid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     (void)a1; (void)a2; (void)a3;
     struct Thread *t = current_thread();             if (!t) return -1;
     struct Proc *p = t->proc;                        if (!p) return -1;
-    return (s64)proc_getpgid(p, (int)(s64)a0);
+    s32 pid = 0;
+    if (!sys_s32_arg(a0, &pid)) return -T_E_INVAL;
+    return (s64)proc_getpgid(p, pid);
 }
 
-s64 sys_getsid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
+static s64 sys_getsid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     (void)a1; (void)a2; (void)a3;
     struct Thread *t = current_thread();             if (!t) return -1;
     struct Proc *p = t->proc;                        if (!p) return -1;
-    return (s64)proc_getsid(p, (int)(s64)a0);
+    s32 pid = 0;
+    if (!sys_s32_arg(a0, &pid)) return -T_E_INVAL;
+    return (s64)proc_getsid(p, pid);
 }
 
 // =============================================================================
@@ -3743,13 +3919,53 @@ s64 sys_getsid_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
 // (conn, qid) bindings the server never made. MINT additionally requires
 // PROC_FLAG_MAY_POST_SERVICE (the service tier -- the Weft-7 F1 registry-
 // squat lesson; only a flag holder can post a service and so be a server at
-// all, making this defense-in-depth). NON-static for the kernel tests.
+// all, making this defense-in-depth).
 // =============================================================================
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_pty_register_for_proc(struct Proc *p, u64 op, u64 a1, u64 a2, u64 a3) {
     if (!p) return -T_E_INVAL;
 
     switch (op) {
+    case PTY_INTERACTION_BIND: {
+        if (a3 || a1 > 0x7fffffffu || a2 > 0x7fffffffu) return -T_E_INVAL;
+        struct Spoor *master = sys_lookup_spoor(p, (hidx_t)a1, RIGHT_READ);
+        if (!master) return -T_E_BADF;
+        struct Spoor *peer = sys_lookup_spoor(p, (hidx_t)a2, RIGHT_READ);
+        if (!peer) { spoor_clunk(master); return -T_E_BADF; }
+        bool is_master = false;
+        s64 id = pts_resolve_spoor(master, &is_master);
+        struct SrvConn *cn = devsrv_conn_of(peer);
+        if (cn && !(peer->flag & CSRVCLIENT)) cn = NULL;
+        if (!cn && peer->qid.path == 0) {
+            u64 ignored;
+            (void)pts_spoor_conn_qid(peer, &cn, &ignored);
+        }
+        s64 ret = id < 0 ? id : !is_master ? -T_E_ACCES : !cn ? -T_E_INVAL : 0;
+        if (ret == 0) {
+            struct pts_interaction_call c = {
+                .pts_id = (u64)id, .observer_stripes = srvconn_server_stripes(cn),
+            };
+            ret = proc_pts_interaction(p, op, &c);
+        }
+        spoor_clunk(peer);
+        spoor_clunk(master);
+        return ret;
+    }
+    case PTY_INTERACTION_UNBIND:
+    case PTY_INTERACTION_WATCH: {
+        if (a2 || a3 || !a1 || a1 > PTY_INTERACTION_ID_MAX) return -T_E_INVAL;
+        if (op == PTY_INTERACTION_UNBIND) {
+            struct pts_interaction_call c = { .binding_id = a1 };
+            return proc_pts_interaction(p, op, &c);
+        }
+        s64 err;
+        struct Spoor *sp = pts_interaction_watch(p, a1, &err);
+        if (!sp) return err;
+        hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, sp);
+        if (fd < 0) { spoor_clunk(sp); return fd; }
+        return fd;
+    }
     case PTY_REG_MINT:
     case PTY_REG_SLAVE: {
         if (op == PTY_REG_MINT && a3 != 0)        return -T_E_INVAL;
@@ -3785,8 +4001,30 @@ s64 sys_pty_register_for_proc(struct Proc *p, u64 op, u64 a1, u64 a2, u64 a3) {
 static s64 sys_pty_register_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     struct Thread *t = current_thread();             if (!t) return -1;
     struct Proc *p = t->proc;                        if (!p) return -1;
+    if (a0 == PTY_INTERACTION_STATE || a0 == PTY_INTERACTION_ACK ||
+        a0 == PTY_INTERACTION_CHECK) {
+        if (!a1 || a1 > PTY_INTERACTION_ID_MAX) return -T_E_INVAL;
+        struct pts_interaction_call c = { .binding_id = a1 };
+        u64 size = a0 == PTY_INTERACTION_STATE ? sizeof(c.state) : sizeof(c.request);
+        if (a3 != size) return -T_E_INVAL;
+        if (!sys_validate_user_buf(a2, size)) return -T_E_FAULT;
+        if (a0 != PTY_INTERACTION_STATE && uaccess_copy_in(&c.request, a2, size) != 0)
+            return -T_E_FAULT;
+        s64 ret = proc_pts_interaction(p, a0, &c);
+        if (ret == 0 && a0 == PTY_INTERACTION_STATE &&
+            uaccess_copy_out(a2, &c.state, size) != 0) return -T_E_FAULT;
+        return ret;
+    }
     return sys_pty_register_for_proc(p, a0, a1, a2, a3);
 }
+
+#ifdef KERNEL_TESTS
+// Reach the actual marshalling front with the test thread's current Proc and
+// TTBR0. No production symbol or user-facing diagnostic operation is added.
+s64 sys_pty_register_test_native(u64 op, u64 a1, u64 a2, u64 a3) {
+    return sys_pty_register_handler(op, a1, a2, a3);
+}
+#endif
 
 // =============================================================================
 // PTY-1d: the tty seam + controlling-terminal fronts. SYS_TTY_SIGNAL takes a
@@ -3797,17 +4035,20 @@ static s64 sys_pty_register_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
 // controlling terminal (POSIX), and no I/O runs here; the registry axes are
 // the authority. The Spoor ref is held across the core (the extracted cn is
 // only pointer-compared, but the hold keeps the chain trivially sound) and
-// clunked on every path (#844). NON-static _for_proc bodies for the tests.
+// clunked on every path (#844).
 // =============================================================================
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_tty_signal_for_proc(struct Proc *p, u64 pts_id, u64 sig_class) {
     if (!p) return -T_E_INVAL;
+    if (sig_class > 0xffffffffull) return -T_E_INVAL;
     return pts_tty_signal(p, pts_id, (u32)sig_class);
 }
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg) {
     if (!p) return -T_E_INVAL;
-    struct Spoor *sp = sys_lookup_spoor(p, (hidx_t)fd_raw, RIGHT_READ);
+    struct Spoor *sp = sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_READ);
     if (!sp) return -T_E_INVAL;
     struct SrvConn *cn = NULL;
     u64 qid = 0;
@@ -3815,8 +4056,14 @@ s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg) {
     if (r == 0) {
         switch (op_num) {
         case SYS_TTY_ACQUIRE: r = pts_tty_acquire(p, cn, qid);            break;
-        case SYS_TTY_SET_FG:  r = pts_tty_set_fg(p, cn, qid, (u32)arg);   break;
-        case SYS_TTY_CONT:    r = pts_tty_cont(p, cn, qid, (u32)arg);     break;
+        case SYS_TTY_SET_FG:
+        case SYS_TTY_CONT: {
+            s32 pgid = 0;
+            if (!sys_s32_arg(arg, &pgid))      r = -T_E_INVAL;
+            else if (op_num == SYS_TTY_SET_FG) r = pts_tty_set_fg(p, cn, qid, (u32)pgid);
+            else                               r = pts_tty_cont(p, cn, qid, (u32)pgid);
+            break;
+        }
         default:              r = pts_tty_get_fg(p, cn, qid);             break;
         }
     }
@@ -3870,6 +4117,7 @@ static s64 sys_yield_handler(u64 a0, u64 a1, u64 a2, u64 a3) {
     return 0;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_clock_gettime_handler(u64 clk_id, u64 ts_va, u64 a2, u64 a3) {
     (void)a2; (void)a3;
     // Validate the clock id FIRST -- a bad id never touches the buffer.
@@ -3909,6 +4157,7 @@ s64 sys_clock_gettime_handler(u64 clk_id, u64 ts_va, u64 a2, u64 a3) {
 // MONOTONIC is untouched. CAP_HOSTOWNER-gated (a clock step is system-global, so
 // it is the host owner's authority, never an identity's -- I-22). The clk_id +
 // the cap are validated BEFORE any buffer read.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_clock_settime_handler(u64 clk_id, u64 ts_va, u64 a2, u64 a3) {
     (void)a2; (void)a3;
     // Only CLOCK_REALTIME is settable. MONOTONIC is the boot-counter timebase and
@@ -4024,7 +4273,7 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
         start = territory_root_ref(p->territory);
         if (!start)                                  return -1;
     } else {
-        start = sys_lookup_spoor(p, (hidx_t)start_fd_raw, RIGHT_READ);   // ref-held
+        start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);   // ref-held
         if (!start)                                  return -1;
     }
 
@@ -4081,33 +4330,58 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
     return 0;
 }
 
-static s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
-                                   const char *kpath, u64 klen, u64 omode_raw) {
+// How an open or create core finishes. By default it installs the Spoor as a
+// descriptor; `cloexec` sets close-on-exec in the same hold, `dir_required`
+// refuses a non-directory before anything is installed (O_DIRECTORY), and
+// `keep` hands the Spoor to the caller instead, so a call that needs no
+// descriptor (mkdirat, fchmodat) never publishes one for a sibling to reuse.
+struct sys_open_finish {
+    bool           cloexec;
+    bool           dir_required;
+    struct Spoor **keep;
+};
+
+// Consumes `sp`. Returns the descriptor, 0 when kept, else the refusal.
+static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
+                           const struct sys_open_finish *how) {
+    if (how && how->dir_required && !(sp->qid.type & QTDIR)) {
+        spoor_clunk(sp);
+        return -(s64)T_E_NOTDIR;
+    }
+    if (how && how->keep) {
+        *how->keep = sp;
+        return 0;
+    }
+    hidx_t fd = handle_alloc_cloexec(p, KOBJ_SPOOR, r, sp, how && how->cloexec);
+    if (fd < 0) {
+        spoor_clunk(sp);
+        return fd;
+    }
+    return (s64)fd;
+}
+
+static s64 sys_open_kpath_how(struct Proc *p, u64 start_fd_raw,
+                              const char *kpath, u64 klen, u64 omode_raw,
+                              const struct sys_open_finish *how) {
     struct Spoor *quarry;
     rights_t r;
     s64 rc = sys_resolve_kpath_for_proc(p, start_fd_raw, kpath, klen, omode_raw,
                                         &quarry, &r);
     if (rc < 0) return rc;
-    // The quarry owns its ref (from stalk); handle_alloc takes it; on a full
-    // table we clunk it.
-    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, r, quarry);
-    if (fd < 0) {
-        spoor_clunk(quarry);
-        return -1;
-    }
-    return (s64)fd;
+    return sys_open_finish(p, quarry, r, how);
+}
+
+static s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
+                                   const char *kpath, u64 klen, u64 omode_raw) {
+    return sys_open_kpath_how(p, start_fd_raw, kpath, klen, omode_raw, NULL);
 }
 
 // SYS_OPEN: the user-buffer front half of sys_open_kpath_for_proc. Everything
 // below the copy -- base resolution, the cwd join, stalk, rights, install --
 // lives in the core so the phenotype's kernel-path callers share it exactly.
-static s64 sys_open_handler(u64 start_fd_raw, u64 path_va,
-                            u64 path_len_raw, u64 omode_raw) {
-    struct Thread *t = current_thread();
-    if (!t)                                          return -1;
-    struct Proc *p = t->proc;
-    if (!p)                                          return -1;
-
+// SYS_OPEN's path copy into `scratch` (SYS_OPEN_PATH_MAX + 1 bytes): -1 for an
+// empty, overlong, unreadable or NUL-bearing path, else 0.
+static s64 sys_copy_open_path(u64 path_va, u64 path_len_raw, char *scratch) {
     if (path_len_raw == 0)                           return -1;
     if (path_len_raw > SYS_OPEN_PATH_MAX)            return -1;
     if (!sys_validate_user_buf(path_va, path_len_raw)) return -1;
@@ -4116,17 +4390,29 @@ static s64 sys_open_handler(u64 start_fd_raw, u64 path_va,
     // wire-leak vector). '/' is ALLOWED here (multi-component) — stalk
     // tokenizes it. The scratch is one byte over so the NUL terminator below
     // is always writable even at the max length.
-    char path_scratch[SYS_OPEN_PATH_MAX + 1];
     for (u64 i = 0; i < path_len_raw; i++) {
         u8 b;
         if (uaccess_load_u8(path_va + i, &b) != 0)   return -1;
         if (b == '\0')                               return -1;
-        path_scratch[i] = (char)b;
+        scratch[i] = (char)b;
     }
-    path_scratch[path_len_raw] = '\0';
+    scratch[path_len_raw] = '\0';
+    return 0;
+}
 
-    return sys_open_kpath_for_proc(p, start_fd_raw, path_scratch,
-                                   path_len_raw, omode_raw);
+static s64 sys_open_handler(u64 start_fd_raw, u64 path_va,
+                            u64 path_len_raw, u64 omode_raw) {
+    struct Thread *t = current_thread();
+    if (!t)                                          return -1;
+    struct Proc *p = t->proc;
+    if (!p)                                          return -1;
+
+    char path_scratch[SYS_OPEN_PATH_MAX + 1];
+    if (sys_copy_open_path(path_va, path_len_raw, path_scratch) != 0) return -1;
+    // SYS_WALK_OPEN_OINTR did its work in native_note_class: no server, no Dev and
+    // no other open sees the bit.
+    return sys_open_kpath_for_proc(p, start_fd_raw, path_scratch, path_len_raw,
+                                   omode_raw & ~(u64)SYS_WALK_OPEN_OINTR);
 }
 
 // =============================================================================
@@ -4166,7 +4452,9 @@ static s64 sys_open_handler(u64 start_fd_raw, u64 path_va,
 // -T_E_OPNOTSUPP there -- a service post remains the fd-based shape.
 static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
                                 const char *name_scratch, u64 name_len_raw,
-                                u64 omode_raw, u32 perm, bool srv_post_ok);
+                                u64 omode_raw, u32 perm, bool srv_post_ok,
+                                const struct sys_open_finish *how);
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
                                    const char *kname, u64 klen,
                                    u64 omode_raw, u64 perm_raw);
@@ -4221,6 +4509,7 @@ static s64 sys_walk_create_handler(u64 parent_fd_raw, u64 name_va,
 // `kname` is NUL-terminated at klen (dev9p's create scans for the NUL). The
 // handler's checks repeat here so a kernel caller meets the same refusals; for
 // a syscall they already passed, so the handler's precedence is unchanged.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
                                    const char *kname, u64 klen,
                                    u64 omode_raw, u64 perm_raw) {
@@ -4248,7 +4537,7 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
         src = territory_root_ref(p->territory);
         if (!src)                                     return -T_E_INVAL;
     } else {
-        src = sys_lookup_spoor(p, (hidx_t)parent_fd_raw, RIGHT_WRITE);   // ref-held
+        src = sys_lookup_spoor(p, sys_hidx_arg(parent_fd_raw), RIGHT_WRITE);   // ref-held
         if (!src)                                     return -T_E_BADF;
     }
 
@@ -4270,13 +4559,14 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
     }
 
     return spoor_create_install(p, src, kname, klen,
-                                omode_raw, perm, /*srv_post_ok=*/true);
+                                omode_raw, perm, /*srv_post_ok=*/true, NULL);
 }
 
 // DMSRVCAPE only beside DMSRVBYTE: a byte-mode attacher holds the raw
 // transport, which is why the cape grants it nothing (IDENTITY-DESIGN 3.2); a
 // 9P-mode opener never does. DMSRVREMOTE is a label and grants nothing, so
 // either mode admits it (HAUL-DESIGN 4.8).
+VISIBLE_IF_KERNEL_TESTS
 bool sys_srv_post_perm_ok(u32 perm) {
     if (perm & ~(u32)SYS_WALK_CREATE_DMSRV_BITS) return false;
     return !(perm & SYS_WALK_CREATE_DMSRVCAPE) || (perm & SYS_WALK_CREATE_DMSRVBYTE);
@@ -4284,7 +4574,8 @@ bool sys_srv_post_perm_ok(u32 perm) {
 
 static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
                                 const char *name_scratch, u64 name_len_raw,
-                                u64 omode_raw, u32 perm, bool srv_post_ok) {
+                                u64 omode_raw, u32 perm, bool srv_post_ok,
+                                const struct sys_open_finish *how) {
     // #80: split the flat reject, as on the open side. The .walk arm is
     // DEFENSIVE (all 18 Devs fill the slot); the .create arm is LIVE -- a Dev
     // with no create slot genuinely cannot create, and OPNOTSUPP says so.
@@ -4335,9 +4626,12 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
         if (src->dev->perm_enforced) bound_by = &parent_st;
         if (!admitted || perm_check(p, &parent_st, PERM_W | PERM_X) != 0) {
             s64 deny = -T_E_ACCES;
-            if (perm_check(p, &parent_st, PERM_X) == 0 &&
-                stalk_union_has_child(p, src, name_scratch, (u32)name_len_raw))
-                deny = -T_E_EXIST;
+            if (perm_check(p, &parent_st, PERM_X) == 0) {
+                // width: both callers refused a name past SYS_WALK_OPEN_NAME_MAX
+                int hc = stalk_union_has_child(p, src, name_scratch, (u32)name_len_raw);
+                if (hc > 0)      deny = -T_E_EXIST;
+                else if (hc < 0) deny = hc;     // a caught note ended the probe
+            }
             spoor_clunk(src);
             return deny;
         }
@@ -4415,19 +4709,20 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
     // reject bucket):
     //   (a) leaf Devs (cons/null/zero/full/random/pipe/notes/none) return NULL
     //       -> the walk-fail path below.
-    //   (b) Devs that REUSE nc on a clone (devcap/devsrv/devramfs return
-    //       w->spoor == nc, nqid==0) -> the create call proceeds but their
-    //       create stub returns NULL, and their clone carries aux==NULL (or a
-    //       no-op close), so the eventual spoor_clunk(nc) is harmless.
-    //   (c) self-cloning dir Devs (devproc/devctl IGNORE nc and clone
-    //       internally) return w->spoor != nc -> the reject path below (which
-    //       now clunks the leaked clone, F2).
+    //   (b) Devs that REUSE nc on a clone (devcap/devsrv/devramfs/devproc/
+    //       devctl return w->spoor == nc, nqid==0) -> the create call proceeds
+    //       but their create stub returns NULL, and their clone carries
+    //       aux==NULL (or a no-op close), so the eventual spoor_clunk(nc) is
+    //       harmless.
+    //   (c) a Dev that ignores nc and clones internally returns w->spoor != nc
+    //       -> the reject path below (which clunks the leaked clone, F2).
     // Only dev9p replaces nc->aux with a real fresh fid -- the only Dev whose
     // create actually creates at v1.0.
     struct Spoor *nc = spoor_clone(src);
     if (!nc)                                          { spoor_clunk(src); return -T_E_NOMEM; }
 
-    struct Walkqid *w = src->dev->walk(src, nc, NULL, 0);
+    int why = 0;
+    struct Walkqid *w = dev_walk(src, nc, NULL, 0, &why);
     // #844: src's last use is the clone-walk above; release the borrow now.
     // nc carries its own ref through create + the rest of the handler.
     spoor_clunk(src);
@@ -4444,17 +4739,17 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
         // the not-a-directory half precise wants a qid.type gate on the parent
         // -- the single-hop twin of the #79 stalk gate -- which is a resolution
         // change, not an errno one, and is tracked with #81 rather than
-        // smuggled into this rollout.
-        return -T_E_IO;
+        // smuggled into this rollout. A Dev that knows why says so (ER-2).
+        return -(s64)(why ? why : T_E_IO);
     }
     // Defense-in-depth: the reuse-nc contract (same rationale as
     // SYS_WALK_OPEN's F4 close). A clone-walk returns nqid==0, so we do NOT
     // apply the nqid==1 partial-walk check here.
     if (w->spoor != nc) {
-        // F2 audit: a self-cloning Dev (devproc/devctl) returned its OWN fresh
-        // Spoor (ref=1) instead of reusing nc -- clunk it so it doesn't leak.
-        // (Unreachable at v1.0: no writable self-cloning Dev is user-exposed;
-        // correct for when one is.)
+        // F2 audit: a Dev that returned its OWN fresh Spoor (ref=1) instead of
+        // reusing nc -- clunk it so it doesn't leak. (Unreachable today: every
+        // Dev reuses nc, devproc and devctl included; correct for one that
+        // does not.)
         if (w->spoor) spoor_clunk(w->spoor);
         walkqid_free(w);
         nc->aux = NULL;
@@ -4468,6 +4763,7 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
     // spoor_clunk runs dev->close -> clunks it.
     // D-1: strip the resolution flag (vacuous for create -- a created child is
     // never a symlink -- but it must not reach a Dev or be stored in Spoor.mode).
+    // width: both callers refused omode bits outside the valid set
     u32 omode_dev = (u32)(omode_raw & ~(u64)SYS_WALK_OPEN_NOFOLLOW);
     struct Spoor *opened = nc->dev->create(nc, name_scratch, (int)omode_dev,
                                             perm, parent_st.gid);
@@ -4512,13 +4808,9 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
     // path (mkdir_or_open) creates with OREAD then CLOSES the handle and walks
     // T_OPATH for the navigation base, so the OREAD->RIGHT_READ create handle
     // is never used as a create base. Normally-opened -> RIGHT_TRANSFER.
+    // width: both callers refused omode bits outside the valid set
     rights_t r = rights_for_omode((u32)omode_raw) | RIGHT_TRANSFER;
-    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, r, nc);
-    if (fd < 0) {
-        spoor_clunk(nc);
-        return -T_E_NOMEM;   // #80: full fd table (EMFILE: see the seam above)
-    }
-    return (s64)fd;
+    return sys_open_finish(p, nc, r, how);
 }
 
 // =============================================================================
@@ -4606,21 +4898,36 @@ static struct Spoor *sys_stalk_parent(struct Proc *p, struct Spoor *start,
 static s64 open_create_try_create(struct Proc *p, struct Spoor *start,
                                   const char *rpath, u64 prefix_len,
                                   const char *leaf, u64 leaf_len,
-                                  u64 omode_raw, u32 perm) {
+                                  u64 omode_raw, u32 perm,
+                                  const struct sys_open_finish *how) {
     int serr = 0;
     struct Spoor *parent = sys_stalk_parent(p, start, rpath, prefix_len,
                                             STALK_CREATE, &serr);
     if (!parent) return -(s64)serr;
 
     return spoor_create_install(p, parent, leaf, leaf_len, omode_raw, perm,
-                                /*srv_post_ok=*/false);
+                                /*srv_post_ok=*/false, how);
 }
 
 // Inner — testable without a live EL0 thread (kernel path, no user buffer);
 // the handler thins to the path copy + this (the sys_wstat_for_proc pattern).
+static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
+                                     const char *kpath, u64 klen,
+                                     u64 omode_raw, u64 perm_raw,
+                                     const struct sys_open_finish *how);
+
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_open_create_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                    const char *kpath, u64 klen,
                                    u64 omode_raw, u64 perm_raw) {
+    return sys_open_create_kpath_how(p, start_fd_raw, kpath, klen, omode_raw,
+                                     perm_raw, NULL);
+}
+
+static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
+                                     const char *kpath, u64 klen,
+                                     u64 omode_raw, u64 perm_raw,
+                                     const struct sys_open_finish *how) {
     if (!p || !kpath)                                   return -T_E_INVAL;
     if (klen == 0 || klen > SYS_OPEN_PATH_MAX)          return -T_E_INVAL;
     if (omode_raw & ~(u64)SYS_OPEN_CREATE_OMODE_VALID)  return -T_E_INVAL;
@@ -4676,7 +4983,7 @@ s64 sys_open_create_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
         start = territory_root_ref(p->territory);
         if (!start)                                 return -T_E_INVAL;
     } else {
-        start = sys_lookup_spoor(p, (hidx_t)start_fd_raw, RIGHT_READ);
+        start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);
         if (!start)                                 return -T_E_BADF;
     }
 
@@ -4690,7 +4997,7 @@ s64 sys_open_create_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                     leaf_scratch, leaf_len,
                                     omode_raw & ~(u64)(SYS_WALK_OPEN_OEXCL |
                                                        SYS_WALK_OPEN_OTRUNC),
-                                    perm);
+                                    perm, how);
         spoor_clunk(start);
         return rc;
     }
@@ -4700,15 +5007,15 @@ s64 sys_open_create_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
     // create loses an exists-race. Bounded at 2 rounds, then the last real
     // error — the Plan 9 namec(Acreate) / Linux v9fs idiom.
     for (int attempt = 0; ; attempt++) {
-        rc = sys_open_kpath_for_proc(p, start_fd_raw, rpath, rlen,
-                                     omode_raw & ~(u64)SYS_WALK_OPEN_OEXCL);
+        rc = sys_open_kpath_how(p, start_fd_raw, rpath, rlen,
+                                omode_raw & ~(u64)SYS_WALK_OPEN_OEXCL, how);
         if (rc >= 0 || rc != -(s64)T_E_NOENT) break;
 
         rc = open_create_try_create(p, start, rpath, leaf_start,
                                     leaf_scratch, leaf_len,
                                     omode_raw & ~(u64)(SYS_WALK_OPEN_OEXCL |
                                                        SYS_WALK_OPEN_OTRUNC),
-                                    perm);
+                                    perm, how);
         if (rc >= 0 || rc != -(s64)T_E_EXIST) break;
         // Twice "not there" from the open and "exists" from the create: the
         // name is a link to nothing (a create never follows one). A plain
@@ -4748,22 +5055,23 @@ static s64 sys_open_create_handler(u64 start_fd_raw, u64 path_va,
 
 // =============================================================================
 // SYS_FSYNC — durability barrier (FS-mutation foundation; IDENTITY-DESIGN.md
-// §9.2). RIGHT_WRITE (fsync is the write-side flush), else -T_E_BADF; a Dev
-// with a NULL .fsync slot -> -T_E_OPNOTSUPP.
+// §9.2). Either right, as POSIX fsync works on a descriptor opened only for
+// reading -- a directory's included, which is how a rename becomes durable
+// (vote M22); neither -> -T_E_BADF. A navigation (T_OPATH) handle syncs too,
+// where Linux's O_PATH answers EBADF (vote M22a): corvus's rename-swap barrier
+// syncs its directories through one, and a sync moves no bytes across the
+// handle, the only thing #81's CWALKONLY gate refuses it. A Dev with a NULL
+// .fsync slot -> -T_E_OPNOTSUPP.
 // =============================================================================
 
-static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
-    struct Thread *t = current_thread();
-    if (!t)                                          return -1;
-    struct Proc *p = t->proc;
-    if (!p)                                          return -1;
-
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_fsync_for_proc(struct Proc *p, hidx_t h, u64 datasync_raw) {
     // #844: c is REF-HELD (borrow); spoor_clunk on every exit (fsync may block).
     // Errno rollout (the getdents64/fsync chunk): the two rejects flattened to
     // -1 until the phenotype rows arrived, and a bare -1 crossing the viv
     // boundary reads as Linux EPERM -- the wrong claim twice over. BADF for a
     // missing/underqualified handle; OPNOTSUPP for a Dev with no .fsync slot.
-    struct Spoor *c = sys_lookup_spoor(p, (hidx_t)fd_raw, RIGHT_WRITE);
+    struct Spoor *c = sys_lookup_spoor_any(p, h, RIGHT_READ | RIGHT_WRITE);
     if (!c)                                          return -T_E_BADF;
     if (!c->dev || !c->dev->fsync)                 { spoor_clunk(c); return -T_E_OPNOTSUPP; }
 
@@ -4774,6 +5082,14 @@ static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
     // Area-F errno rollout: propagate the Dev's real -errno (dev9p returns
     // -(T_E_*)); a legacy Dev's bare -1 stays the generic sentinel.
     return (s64)rc;
+}
+
+static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
+    struct Thread *t = current_thread();
+    if (!t)                                          return -1;
+    struct Proc *p = t->proc;
+    if (!p)                                          return -1;
+    return sys_fsync_for_proc(p, sys_hidx_arg(fd_raw), datasync_raw);
 }
 
 // =============================================================================
@@ -4815,9 +5131,10 @@ static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
 enum { UNION_RD_TMP = 2048 };   // per-member read batch (kmalloc, off-stack)
 
 // `p` is the resolving Proc (its Territory holds the union's mount table);
-// spoor_readdir_run passes current_thread()->proc. Non-static so the merge /
+// spoor_readdir_run passes current_thread()->proc. Visible to the tests so the merge /
 // dedup / ordinal-pagination logic is unit-testable with a Proc + a mounted
 // union of readdir-capable Devs (kernel/test/test_stalk.c).
+VISIBLE_IF_KERNEL_TESTS
 s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                       u64 in_ordinal) {
     if (!p || !c->union_snap)                        return -T_E_IO;
@@ -4837,8 +5154,12 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     u64  idx    = 0;      // 0-based index into the merged-dedup sequence
     long outlen = 0;      // bytes written to `out`
     bool full   = false;
+    // A caught note or a death ended a member's read or a dedup probe: no later
+    // member is read (ARCH 8.8.3), and what was emitted is the merged sequence's
+    // own prefix.
+    bool ended  = false;
 
-    for (int k = 0; k < nmembers && !full; k++) {
+    for (int k = 0; k < nmembers && !full && !ended; k++) {
         struct Spoor *m = members[k].opened;   // the OREAD fid -- readdir
         if (!m)                               continue;   // (snapshot stores no NULLs; defensive)
         if (!(m->qid.type & QTDIR))           continue;   // non-directory member
@@ -4847,7 +5168,10 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
         s64 moff = 0;
         for (;;) {
             long got = m->dev->readdir(m, tmp, UNION_RD_TMP, moff);
-            if (got <= 0)                     break;       // member EOD / error
+            if (got <= 0) {                                // member EOD / error
+                ended = got < 0 && stalk_call_ended();
+                break;
+            }
             long pos = 0;
             bool advanced = false;
             while (pos + 24 <= got && !full) {
@@ -4862,14 +5186,15 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                 // DEDUP first-member-wins: drop a member[k>0] entry whose name an
                 // earlier member already provides. Relookup (no seen-set state):
                 // deterministic, so re-drive resumes at the same idx.
-                bool dup = false;
-                for (int j = 0; j < k && !dup; j++) {
+                int dup = 0;
+                for (int j = 0; j < k && dup == 0; j++) {
                     // R2-F1: dedup Twalks the UNOPENED clone -- a 9P server
                     // rejects a Twalk from the opened readdir fid.
                     struct Spoor *mj = members[j].walkable;
                     if (mj && (mj->qid.type & QTDIR))
                         dup = stalk_union_has_child(p, mj, nm, nlen);
                 }
+                if (dup < 0) { ended = true; break; }
 
                 if (!dup) {
                     if (idx >= in_ordinal) {
@@ -4890,7 +5215,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                 advanced = true;
                 pos += entry;
             }
-            if (full || !advanced)            break;
+            if (full || ended || !advanced)   break;
         }
     }
 
@@ -4902,6 +5227,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     // silently truncate the listing. Unreachable at want >= 2048 (a dirent is
     // <= 24 + 255); the guard bounds a pathological tiny buffer.
     if (full && outlen == 0)                         return -T_E_INVAL;
+    if (ended && outlen == 0)                        return -T_E_INTR;
     return (s64)outlen;   // 0 => nothing at/after in_ordinal => end-of-directory
 }
 
@@ -4919,8 +5245,9 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
 // getdents answer for an fd that is not a data channel], OPNOTSUPP for a Dev
 // with no .readdir slot, IO for a malformed stream, and the Dev's own
 // negative propagated verbatim).
-static s64 spoor_readdir_run(struct Spoor *c, u8 *scratch, long want,
-                             u64 *last_cookie_out) {
+VISIBLE_IF_KERNEL_TESTS
+s64 spoor_readdir_run(struct Spoor *c, u8 *scratch, long want,
+                      u64 *last_cookie_out) {
     // #81: a T_OPATH navigation handle is NOT a byte-I/O channel -- reject
     // readdir too (listing a dir's entries is content the perm_check-exempt
     // O_PATH open would otherwise leak for a non-readable dir). An O_PATH open
@@ -4947,26 +5274,16 @@ static s64 spoor_readdir_run(struct Spoor *c, u8 *scratch, long want,
     if (got < 0)                                    return (s64)got;
     if (got == 0)                                   return 0;      // EOD
 
-    // Walk the returned dirents (bounded by `got`) to find the last complete
-    // entry's offset cookie. The minimum entry is 24 bytes (qid+offset+type+
-    // name_len) + a 0-length name. A run with no complete entry is a malformed
-    // stream (also prevents a userspace re-read spin on a non-advancing
-    // offset).
-    long pos = 0;
+    // The returned dirents (bounded by `got`): every complete entry's name one
+    // path component, or the run is malformed -- a server that sent another
+    // would steer a walker joining it to the path it lists (rm -r, cp -r, mv
+    // across devices) out of that tree (I-28, I-14) -- and the last one's offset
+    // cookie. A run with no complete entry is malformed too (it also prevents a
+    // userspace re-read spin on a non-advancing offset).
     u64 last_cookie = 0;
-    bool advanced = false;
-    while (pos + 24 <= got) {
-        u64 cookie = 0;
-        for (int i = 0; i < 8; i++)
-            cookie |= (u64)scratch[pos + 13 + i] << (8 * i);
-        u32 nlen = (u32)scratch[pos + 22] | ((u32)scratch[pos + 23] << 8);
-        long entry = 24 + (long)nlen;
-        if (pos + entry > got)                       break;       // truncated trailing entry
-        last_cookie = cookie;
-        advanced = true;
-        pos += entry;
-    }
-    if (!advanced)                                  return -T_E_IO;   // malformed run
+    long whole = p9_dirent_run_check(scratch, got, &last_cookie);
+    if (whole < 0)                                  return (s64)whole;
+    if (whole == 0)                                 return -T_E_IO;   // malformed run
 
     // Defense-in-depth (#955): a non-empty run whose last cookie == the cookie
     // we resumed from means the cursor did not advance -- a paginating reader
@@ -5002,7 +5319,7 @@ static s64 sys_readdir_handler(u64 fd_raw, u64 buf_va, u64 buf_len_raw) {
     if (!sys_validate_user_buf(buf_va, buf_len_raw))  return -1;
 
     // #844: c is REF-HELD (borrow); spoor_clunk on every exit (readdir blocks).
-    struct Spoor *c = sys_lookup_spoor(p, (hidx_t)fd_raw, RIGHT_READ);
+    struct Spoor *c = sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_READ);
     if (!c)                                          return -1;
 
     u8 scratch[SYS_RW_STACK];
@@ -5044,7 +5361,7 @@ static struct Spoor *sys_resolve_dir_wr(struct Proc *p, u64 fd_raw) {
         // NULL Territory) -- the prior read-then-ref raced a concurrent pivot_root.
         return territory_root_ref(p->territory);
     }
-    return sys_lookup_spoor(p, (hidx_t)fd_raw, RIGHT_WRITE);
+    return sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_WRITE);
 }
 
 // Copy + validate a single-component name from user-VA into `scratch` (NUL-
@@ -5072,23 +5389,24 @@ static int sys_copy_component(u64 name_va, u64 name_len, char *scratch) {
 // phenotype renameat shell run the SAME dev-slot check, the SAME same-Dev
 // invariant, and the SAME A-2d W|X gates. `od`/`nd` are BORROWED (the caller
 // clunks); the names are validated kernel-space components.
-static s64 spoor_rename_in_dirs(struct Proc *p, struct Spoor *od,
-                                struct Spoor *nd, const char *old_name,
-                                const char *new_name) {
+VISIBLE_IF_KERNEL_TESTS
+s64 spoor_rename_in_dirs(struct Proc *p, struct Spoor *od, struct Spoor *nd,
+                         const char *old_name, const char *new_name) {
+    // Two-cursor + cross-device invariant: a 9P renameat is within ONE server,
+    // so both directories MUST be on one device -- the same Dev, and the same
+    // instance of it (devno, the st_dev a stat reports; dev9p mints one per
+    // attach session, so two sessions are two servers). Rejected here before
+    // any Dev op, and before the slot and permission checks below: two devices
+    // answer EXDEV whatever either can do or the caller may, as Linux refuses a
+    // cross-mount rename before it asks the file system, and a caller like `mv`
+    // reads it as "copy, then remove" (vote M15). dev9p_rename keeps its own
+    // same-session guard for any other caller of its slot.
+    if (od->dev != nd->dev || od->devno != nd->devno) return -T_E_XDEV;
     // #80: a Dev with no .rename slot cannot perform the operation at all --
     // OPNOTSUPP, distinguishable from every verdict the slot itself can return
     // (devramfs leaves it NULL, so `mv` inside the boot ramfs says so plainly
     // instead of reporting a generic I/O error).
     if (!od->dev || !od->dev->rename)                 return -T_E_OPNOTSUPP;
-    // Two-cursor + cross-Dev invariant: a 9P renameat is within ONE server, so
-    // both directories MUST be on the same Dev (dev9p_rename adds the same-
-    // session guard). Rejected here before any Dev op.
-    //
-    // #80 seam: POSIX names this case EXDEV (18), which a caller like `mv` reads
-    // as "fall back to copy+unlink". EXDEV is not in the errno registry, and
-    // adding it is an ERRORS.md append needing signoff -- so this stays EINVAL
-    // for now and the cross-Dev copy fallback remains the caller's own policy.
-    if (od->dev != nd->dev)                           return -T_E_INVAL;
 
     // A-3b (closes A-2d audit F2): rwx enforcement on dir mutation. POSIX
     // rename needs write + search (W|X) on BOTH parent dirs. Gated on the
@@ -5166,11 +5484,11 @@ static s64 sys_rename_handler(u64 olddir_fd_raw, u64 oldname_va, u64 oldname_len
     // HOLDS the source (od) and lands the destination in the SAME member when
     // both fds name one LIVE union (Plan 9 within-member rename), else the
     // MCREATE member (nd). Non-union dirfds act on od/nd directly; a
-    // cross-member move then falls to spoor_rename_in_dirs's same-Dev guard
-    // (EXDEV -> EINVAL). Once the union has DISSOLVED each handle means its own
-    // member[0] -- two handles on one point may hold different ones (shed r4
-    // F2: taken while dissolved, the shortcut renamed into od's member[0] a
-    // directory the caller never named for the destination).
+    // cross-member move then falls to spoor_rename_in_dirs's one-device guard
+    // (EXDEV). Once the union has DISSOLVED each handle means its own member[0]
+    // -- two handles on one point may hold different ones (shed r4 F2: taken
+    // while dissolved, the shortcut renamed into od's member[0] a directory the
+    // caller never named for the destination).
     bool same_union = od->union_snap && od->union_snap->point &&
                       nd->union_snap && nd->union_snap->point &&
                       spoor_same_mount_identity(od->union_snap->point,
@@ -5407,6 +5725,7 @@ static s64 wstat_apply(struct Proc *p, struct Spoor *c, u32 valid, u32 mode,
 // Inner — testable without a live EL0 thread. `times` is a KERNEL copy of
 // {atime, mtime}, read only for a _SET bit (NULL when none is set). The
 // handler thins to current_thread() + the x6 copy-in + this.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
                        u32 uid, u32 gid, u64 size,
                        const struct t_timespec *times) {
@@ -5449,6 +5768,7 @@ s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
 // for the call would be visible to the caller's peer threads, which could close
 // it and reuse its index). `c` stays the caller's reference. SIZE is refused:
 // it is byte I/O, and a resolved Spoor carries no write envelope to gate it.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_wstat_spoor_for_proc(struct Proc *p, struct Spoor *c,
                              u32 valid, u32 mode, u32 uid, u32 gid,
                              const struct t_timespec *times) {
@@ -5469,6 +5789,7 @@ static s64 sys_wstat_handler(u64 hraw, u64 valid_raw, u64 mode_raw,
     if (!t)                                          return -1;
     struct Proc *p = t->proc;
     if (!p)                                          return -1;
+    if ((valid_raw | mode_raw | uid_raw | gid_raw) > 0xffffffffull) return -T_E_INVAL;
     // x6 is read only when a well-formed mask has a _SET bit: a caller setting
     // mode, or "now", leaves x6 as register residue, and that is never
     // touched. A malformed mask is refused first, so its EINVAL cannot turn
@@ -5484,7 +5805,7 @@ static s64 sys_wstat_handler(u64 hraw, u64 valid_raw, u64 mode_raw,
             return -(s64)T_E_FAULT;
         tvp = tv;
     }
-    return sys_wstat_for_proc(p, (hidx_t)hraw, valid, (u32)mode_raw,
+    return sys_wstat_for_proc(p, sys_hidx_arg(hraw), valid, (u32)mode_raw,
                               (u32)uid_raw, (u32)gid_raw, size_raw, tvp);
 }
 
@@ -5553,13 +5874,10 @@ static s64 sys_chroot_handler(u64 spoor_fd_raw) {
 // invalid tidptr causes the syscall to return -1 (caller likely buggy)
 // rather than silently accepting it and faulting at exit time.
 //
-// At v1.0 a Thread's tid equals its kernel struct Thread.tid (per
-// thread_create's monotonic g_next_tid). For the MAIN thread of a Proc
-// this is NOT the pid in general — the main thread's tid is whatever
-// g_next_tid was at proc_alloc-time-spawn (tid 1 for joey, etc.). The
-// older returned-pid pattern (single-threaded Procs) was an aliasing
-// approximation; sub-chunk 9 swaps to the real per-Thread tid, which is
-// the value pthread_self / pthread_join expects to compare against.
+// Returns the calling Thread's tid, the value pthread_self / pthread_join
+// compare against. Procs and threads share one id space and a Proc's first
+// thread takes the pid, so the MAIN thread's tid is the pid, as Linux programs
+// assume; an exec from another thread moves the pid to it (ARCH 7.3.4).
 static s64 sys_set_tid_address_handler(u64 tidptr_raw) {
     struct Thread *t = current_thread();
     if (!t)         return -1;
@@ -5645,25 +5963,38 @@ static s64 sys_thread_spawn_handler(u64 entry_va, u64 sp_va,
         if (ptid_va >= UACCESS_USER_VA_TOP)          return -T_E_INVAL;
     }
 
-    // A dying Proc admits no new thread: one made now would only die at its
-    // first entry's die-check, after a kstack allocation, and the spawner
-    // itself dies at this call's own return. A create racing the claim is
-    // still caught by the new thread's first die-check.
+    // A dying Proc, or one an exec holds, admits no new thread: one made now
+    // would only die at its first entry's die-check, after a kstack
+    // allocation, and the spawner itself dies at this call's own return. These
+    // reads and the cap pre-check below are lockless early refusals, so a
+    // refused spawn usually allocates nothing; proc_thread_admit decides each
+    // exactly.
     if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE)) return -T_E_AGAIN;
+    if (__atomic_load_n(&p->exec_task, __ATOMIC_ACQUIRE))      return -T_E_AGAIN;
 
-    // #65 (I-32): the per-Proc thread cap. A non-TCB Proc at PROC_THREAD_MAX is
-    // refused -EAGAIN (the POSIX RLIMIT_NPROC convention) before the kstack
-    // alloc -- bounding a thread bomb (each thread pins unswappable kernel
-    // kstack). kproc is already rejected above; the SYSTEM boot/service chain is
-    // exempt. A bounded TOCTOU overshoot (<= ncpus-1) is acceptable for a floor.
-    // The exited peers are freed first: the cap counts every Thread still on the
-    // list, so a program that starts and joins workers would otherwise reach it
-    // with a handful of live threads.
-    proc_reap_exited_threads();
+    // #65 (I-32): the per-Proc thread cap. A non-TCB Proc at its thread budget is
+    // refused -EAGAIN (the POSIX RLIMIT_NPROC convention) -- bounding a thread
+    // bomb (each thread pins unswappable kernel kstack). kproc is already
+    // rejected above; the SYSTEM boot/service chain is exempt. The cap counts
+    // live threads: one that has committed its exit no longer counts, though
+    // the resume path of its last switch-out has yet to free it (ARCH 7.3.2).
     if (!proc_thread_cap_ok(p))                      return -T_E_AGAIN;
 
-    struct Thread *nt = thread_create_user(p, entry_va, sp_va, arg_va, tls_va);
-    if (!nt) return thread_tid_space_spent() ? -T_E_AGAIN : -T_E_NOMEM;
+    struct Thread *nt = thread_alloc_user(p, entry_va, sp_va, arg_va, tls_va);
+    if (!nt) return proc_id_space_spent(proc_resource_exempt(p)) ? -T_E_AGAIN : -T_E_NOMEM;
+    // A new thread starts with its creator's note mask (POSIX pthread_create;
+    // ARCH 7.6.2), as a clone does. A note every thread masks stays queued, and
+    // the first entry's tail delivers notes before the entry's first
+    // instruction, so a thread born unmasked would take it before it could mask
+    // itself. Written before the admit links the thread; owner-written after.
+    nt->note_mask = t->note_mask;
+    // The gate (ARCH 7.3.1): the claim and the cap again, and the link, in one
+    // threads_lock hold -- so the cap is exact and no thread joins a group
+    // whose claim is set (specs/thread_reap.tla Admit).
+    if (!proc_thread_admit(p, nt)) {
+        thread_free_unlinked(nt);
+        return -T_E_AGAIN;
+    }
 
     // CLONE_PARENT_SETTID (#112): publish the new tid into the parent-
     // supplied user word BEFORE the child is made runnable. Parent and
@@ -5697,14 +6028,16 @@ static s64 sys_thread_spawn_handler(u64 entry_va, u64 sp_va,
 
     // ready() inserts the new RUNNABLE Thread into the run-tree. From
     // here it can be picked by any CPU on the next sched() tick.
+    // The tid is read before ready(): once runnable, the thread can exit and be
+    // freed by a sibling's reap before this thread loads from it.
+    int tid = nt->tid;
     ready(nt);
-    return (s64)nt->tid;
+    return (s64)tid;
 }
 
 #ifdef KERNEL_TESTS
-// Test hook (the *_for_test convention; absent from the header): the native
+// Test hook: the native
 // spawn arm, called from a kernel-entry thread of the Proc under test.
-s64 sys_thread_spawn_for_test(u64 entry_va, u64 sp_va, u64 arg_va, u64 tls_va, u64 ptid_va);
 s64 sys_thread_spawn_for_test(u64 entry_va, u64 sp_va, u64 arg_va, u64 tls_va, u64 ptid_va) {
     return sys_thread_spawn_handler(entry_va, sp_va, arg_va, tls_va, ptid_va);
 }
@@ -5783,25 +6116,39 @@ static s64 viv_clone_thread(struct exception_context *ctx, const u64 *args) {
         if (ctid_va >= UACCESS_USER_VA_TOP)          return -(s64)T_E_INVAL;
     }
 
-    // A dying Proc admits no new thread: one made now would only die at its
-    // first entry's die-check, after a kstack allocation, and the spawner
-    // itself dies at this call's own return. A create racing the claim is
-    // still caught by the new thread's first die-check.
+    // A dying Proc, or one an exec holds, admits no new thread: one made now
+    // would only die at its first entry's die-check, after a kstack
+    // allocation, and the spawner itself dies at this call's own return.
+    // Lockless early refusals, as in sys_thread_spawn_handler;
+    // proc_thread_admit decides exactly.
     if (__atomic_load_n(&p->group_exit_msg, __ATOMIC_ACQUIRE)) return -(s64)T_E_AGAIN;
+    if (__atomic_load_n(&p->exec_task, __ATOMIC_ACQUIRE))      return -(s64)T_E_AGAIN;
 
     // I-32: the per-Proc thread cap, BEFORE the kstack alloc (mirrors
-    // sys_thread_spawn_handler, exited peers freed first). A pthread_create
-    // storm fails clean -EAGAIN.
-    proc_reap_exited_threads();
+    // sys_thread_spawn_handler). A pthread_create storm fails clean -EAGAIN.
     if (!proc_thread_cap_ok(p))                      return -(s64)T_E_AGAIN;
 
-    // The crux. thread_create_forked copies `ctx` (the parent's trap frame) with
+    // The crux. thread_alloc_forked copies `ctx` (the parent's trap frame) with
     // x0=0 + sp=child_sp, sets tpidr_el0=child_tls, copies the parent's LIVE FP,
-    // and links the Thread into `p` -- the CALLER's Proc. Passing cur->proc (not
-    // a fresh Proc) is the single line that makes this a CLONE_THREAD rather than
-    // a fork: shared address space, one pid, one ASID (I-31).
-    struct Thread *nt = thread_create_forked(p, ctx, child_sp, child_tls);
-    if (!nt) return thread_tid_space_spent() ? -(s64)T_E_AGAIN : -(s64)T_E_NOMEM;
+    // and the admit links the Thread into `p` -- the CALLER's Proc. Passing
+    // cur->proc (not a fresh Proc) is the single line that makes this a
+    // CLONE_THREAD rather than a fork: shared address space, one pid, one ASID
+    // (I-31).
+    struct Thread *nt = thread_alloc_forked(p, ctx, child_sp, child_tls);
+    if (!nt) return proc_id_space_spent(proc_resource_exempt(p)) ? -(s64)T_E_AGAIN : -(s64)T_E_NOMEM;
+    // POSIX: a new thread starts with its creator's signal mask. musl blocks
+    // every signal across the clone and the child restores its own mask as its
+    // first act; a mask that did not cross here would let a note every thread
+    // blocks reach the child at its first entry, whose tail delivers notes
+    // before that restore runs. Only the mask crosses: the child runs on a stack
+    // of its own, not inside a handler, so the handler snapshot a fork copies
+    // stays behind. Written before the admit links the thread, so no reader
+    // races the plain store; owner-written thereafter.
+    nt->note_mask = cur->note_mask;
+    if (!proc_thread_admit(p, nt)) {
+        thread_free_unlinked(nt);
+        return -(s64)T_E_AGAIN;
+    }
 
     // CLONE_PARENT_SETTID: publish the tid into the parent word BEFORE ready(),
     // so the child can never observe a 0 tid, and read nt->tid HERE (pre-ready)
@@ -5822,15 +6169,22 @@ static s64 viv_clone_thread(struct exception_context *ctx, const u64 *args) {
         nt->clear_child_tid = ctid_va;
 
     // ready() inserts the RUNNABLE Thread into the run tree. The link
-    // (thread_create_forked -> thread_link_into_proc, under g_proc_table_lock)
-    // already happened, so a proc_group_terminate racing this either saw the
+    // (proc_thread_admit, under p->threads_lock) already happened, so a
+    // proc_group_terminate racing this either saw the
     // linked Thread (and marked it -- its EL0-return die-check fires before it
     // reaches EL0) or has not run yet (and marks it when it does): the I-24
     // shootdown covers every Thread linked into p, exactly as for a
     // sys_thread_spawn_handler thread created the same way.
+    int tid = nt->tid;   // before ready(), as in sys_thread_spawn_handler
     ready(nt);
-    return (s64)nt->tid;
+    return (s64)tid;
 }
+
+#ifdef KERNEL_TESTS
+s64 viv_clone_thread_for_test(struct exception_context *ctx, const u64 *args) {
+    return viv_clone_thread(ctx, args);
+}
+#endif
 
 // N-3: the futex shell -- FUTEX_WAIT/WAKE/REQUEUE onto torpor. `p` is the
 // caller's Proc (== current_thread()->proc, which torpor's user-VA load
@@ -5921,12 +6275,6 @@ static s64 viv_futex(struct Proc *p, u64 uaddr, u64 op_raw, u64 val,
 // Five thin handlers over kernel/notes.c + kernel/devnotes.c. Design in
 // ARCH §7.6.1-§7.6.8.
 
-extern int  notes_noted_restore(struct exception_context *ctx,
-                                struct Thread *t);
-// #15: no longer noreturn -- the STOP and IGNORE dispositions return.
-extern int  notes_noted_default(struct exception_context *ctx,
-                                struct Thread *t);
-
 // SYS_NOTE_OPEN — mint a fd to the calling Proc's note queue.
 //   (no args)
 //
@@ -5953,7 +6301,7 @@ static s64 sys_note_open_handler(void) {
         // handle_alloc failed; release the Spoor we just opened. The
         // close runs the dev->close path (devnotes_close → dev_simple_close).
         spoor_clunk(opened);
-        return -1;
+        return fd;
     }
     // LS-5 (P2 default disposition, ARCH 8.8.2): this Proc has declared it
     // consumes its own notes via the fd-read path -- mark it self-managing so
@@ -6060,12 +6408,15 @@ struct postnote_walk_ctx {
                                   // notes_post's own EINVAL or EAGAIN)
 };
 
-// Does `p` hold the thread `tid`? Caller holds g_proc_table_lock, which every
-// thread-list walk holds (#811).
-static bool proc_holds_tid_locked(const struct Proc *p, int tid) {
+// Does `p` hold the thread `tid`? Walked under p->threads_lock (ARCH 7.3.1);
+// the caller pins p and holds no threads_lock.
+static bool proc_holds_tid(struct Proc *p, int tid) {
+    bool held = false;
+    irq_state_t s = proc_threads_lock(p);
     for (const struct Thread *x = p->threads; x; x = x->next_in_proc)
-        if (x->tid == tid) return true;
-    return false;
+        if (x->tid == tid) { held = true; break; }
+    proc_threads_unlock(p, s);
+    return held;
 }
 
 // N-4 in ONE place: `kill` terminates its target, whatever the target's thread
@@ -6081,9 +6432,10 @@ static bool proc_holds_tid_locked(const struct Proc *p, int tid) {
 // either one. A third spelling already exists in devproc.c's `/proc/<pid>/ctl`
 // kill verb -- fold it in here if that file is ever touched for this reason.
 //
-// CALLER MUST HOLD g_proc_table_lock: proc_group_terminate's universal
-// death-wake walks p->threads (#811, ARCH section 8.8.1). The cross arm holds
-// it via proc_for_each; the self arm takes it around this call.
+// CALLER MUST HOLD g_proc_table_lock, proc_group_terminate's contract (it
+// serializes group terminations; the death-wake walk takes p->threads_lock
+// itself, ARCH 7.3.1). The cross arm holds it via proc_for_each; the self arm
+// takes it around this call.
 static bool postnote_kill_cascade_locked(struct Proc *target, const char *name) {
     if (!notes_name_is_kill(name)) return false;
     proc_group_kill(target);
@@ -6093,7 +6445,7 @@ static bool postnote_kill_cascade_locked(struct Proc *target, const char *name) 
 static int postnote_walk_cb(struct Proc *target, void *arg) {
     struct postnote_walk_ctx *w = (struct postnote_walk_ctx *)arg;
     if (w->target_tid > 0) {
-        if (!proc_holds_tid_locked(target, w->target_tid)) return 0;
+        if (!proc_holds_tid(target, w->target_tid)) return 0;
         // A tid names one thread, so the Proc holding it is the only candidate:
         // a tgkill whose tgid is some other Proc names no thread at all.
         if (w->target_pid > 0 && target->pid != w->target_pid) {
@@ -6175,6 +6527,15 @@ static int postnote_walk_cb(struct Proc *target, void *arg) {
         return 1;
     }
 
+    // A tid names one thread, so the note goes on its word. Its threads_lock
+    // nests under the proc_table_lock this walk holds.
+    if (w->target_tid > 0) {
+        int trc = proc_note_thread(target, w->target_tid, w->name, w->caller);
+        w->result = (trc == 0) ? 1 : -1;
+        if (trc != 0) w->err = (s64)trc;
+        return 1;
+    }
+
     // Post. notes_post is safe under proc_table_lock -- see the lock-order
     // discussion in sys_postnote_handler.
     int rc = notes_post(target, w->name, 0u, w->caller, false);
@@ -6182,8 +6543,8 @@ static int postnote_walk_cb(struct Proc *target, void *arg) {
     // `interrupt` to a handler-less non-self-managing target -- the shell's
     // Ctrl-C forward to a blocked foreground child is the canonical case),
     // wake the target's blocked threads so the LS-5b terminate fires at
-    // their EL0-return tails. Internally gated on the latch; the walk's
-    // g_proc_table_lock contract is satisfied (proc_for_each holds it).
+    // their EL0-return tails. Internally gated on the latch; the walk takes
+    // the target's threads_lock, and proc_for_each's lock pins the target.
     if (rc == 0) {
         proc_interrupt_terminate_wake(target);
         proc_caught_note_wake(target);   // item 11: caught-note twin
@@ -6224,33 +6585,33 @@ static s64 postnote_cross(struct Proc *caller, int target_pid, const char *name)
     return wctx.err ? wctx.err : -(s64)T_E_INVAL;
 }
 
-// Test support (the mmap_eager_copy_for_test convention). Deliberately absent
-// from any header -- the harness extern-declares it, and there is no
-// production caller. It drives the REAL cross arm, the function the syscall
+#ifdef KERNEL_TESTS
+// Test support: drives the REAL cross arm, the function the syscall
 // calls, rather than a reimplementation the test could quietly drift from.
 // Returns the syscall's own answer: 0, or a negative errno.
-s64 sys_postnote_cross_for_test(struct Proc *caller, int target_pid,
-                                const char *name);
 s64 sys_postnote_cross_for_test(struct Proc *caller, int target_pid,
                                 const char *name) {
     return postnote_cross(caller, target_pid, name);
 }
+#endif
 
 // The probe: kill(pid, 0), an empty name (operator vote 2026-10-14 #6). Self
 // needs no gate; another pid gets the cross arm's walk with no name, which
 // answers the gate's verdict and posts nothing. It discloses no more than a
 // post does: a post names ESRCH and EACCES the same way.
 static s64 postnote_probe(struct Proc *p, u64 pid_raw) {
-    int target_pid = (int)pid_raw;
-    if (target_pid == p->pid || pid_raw == 0) return 0;
+    s32 target_pid = 0;
+    if (!sys_s32_arg(pid_raw, &target_pid))          return -(s64)T_E_INVAL;
+    if (target_pid == p->pid || target_pid == 0)     return 0;
     return postnote_cross(p, target_pid, NULL);
 }
 
 // Test support, as sys_postnote_cross_for_test.
-s64 sys_postnote_probe_for_test(struct Proc *caller, u64 pid_raw);
+#ifdef KERNEL_TESTS
 s64 sys_postnote_probe_for_test(struct Proc *caller, u64 pid_raw) {
     return postnote_probe(caller, pid_raw);
 }
+#endif // KERNEL_TESTS
 
 // The SELF arm, extracted from sys_postnote_handler so it has a name a test can
 // call (aux#253). The handler resolves `p` from current_thread(); everything
@@ -6273,41 +6634,33 @@ static s64 postnote_self(struct Proc *p, const char *name) {
     // may arm the terminate latch while a PEER thread is blocked in a rendez
     // sleep -- wake the peers so they unwind to their tails (the posting thread
     // itself is running and reaches its own tail at this syscall's return). The
-    // wake walks p->threads, so it needs g_proc_table_lock (the #811 contract);
-    // take it only when the latch armed (the read is a benign pre-check -- the
-    // wake re-validates under its own internal gate, and `p` is self, immune to
-    // reap here).
+    // wakes walk p->threads under p->threads_lock, which they take themselves;
+    // `p` is self, so nothing reaps it here. Only when a latch armed (a benign
+    // pre-check -- each wake re-validates under its own internal gate).
     if (rc == 0 && (proc_intr_terminate_pending(p) || proc_caught_note_pending(p))) {
-        irq_state_t ws = proc_table_lock_acquire();
         proc_interrupt_terminate_wake(p);
         proc_caught_note_wake(p);   // item 11: caught-note twin
-        proc_table_lock_release(ws);
     }
     return (s64)rc;
 }
 
+#ifdef KERNEL_TESTS
 // Test support, the sys_postnote_cross_for_test twin: drives the REAL self arm
 // with an explicit caller, because the production entry takes its target from
 // current_thread() and a kernel unit test's current thread is the harness's.
-// Deliberately absent from any header; no production caller.
-s64 sys_postnote_self_for_test(struct Proc *caller, const char *name);
 s64 sys_postnote_self_for_test(struct Proc *caller, const char *name) {
     return postnote_self(caller, name);
 }
+#endif
 
-static s64 sys_postnote_handler(struct exception_context *ctx, u64 pid_raw,
-                                 u64 name_va, u64 name_len_raw) {
-    struct Thread *t = current_thread();
-    if (!t || !t->proc) return -(s64)T_E_INVAL;
-    struct Proc *p = t->proc;
-
-    if (name_len_raw == 0) return postnote_probe(p, pid_raw);
+// A post's name, from the caller's memory into buf: 0, or the syscall's errno.
+static s64 postnote_copy_name(u64 name_va, u64 name_len_raw, char buf[NOTE_NAME_MAX]) {
+    if (name_len_raw == 0) return -(s64)T_E_INVAL;
     if (name_len_raw > NOTES_POSTNOTE_NAME_MAX) return -(s64)T_E_INVAL;
     if (name_va == 0) return -(s64)T_E_FAULT;
     if (name_va >= UACCESS_USER_VA_TOP) return -(s64)T_E_FAULT;
     if (name_va + name_len_raw > UACCESS_USER_VA_TOP) return -(s64)T_E_FAULT;
 
-    char buf[NOTE_NAME_MAX];
     for (u32 i = 0; i < NOTE_NAME_MAX; i++) buf[i] = 0;
     for (u32 i = 0; i < (u32)name_len_raw; i++) {
         u8 b;
@@ -6320,8 +6673,23 @@ static s64 sys_postnote_handler(struct exception_context *ctx, u64 pid_raw,
         buf[i] = (char)b;
     }
     buf[(u32)name_len_raw] = 0;
+    return 0;
+}
 
-    int target_pid = (int)pid_raw;
+static s64 sys_postnote_handler(struct exception_context *ctx, u64 pid_raw,
+                                 u64 name_va, u64 name_len_raw) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc) return -(s64)T_E_INVAL;
+    struct Proc *p = t->proc;
+
+    if (name_len_raw == 0) return postnote_probe(p, pid_raw);
+
+    char buf[NOTE_NAME_MAX];
+    s64 name_err = postnote_copy_name(name_va, name_len_raw, buf);
+    if (name_err) return name_err;
+
+    s32 target_pid = 0;
+    if (!sys_s32_arg(pid_raw, &target_pid))          return -T_E_INVAL;
 
     // Fast-path self-post: we ARE the target. No lookup needed; the Proc
     // can't be freed while we're running it. pid_raw == 0 is the
@@ -6354,6 +6722,44 @@ static s64 sys_postnote_handler(struct exception_context *ctx, u64 pid_raw,
     }
 
     return postnote_cross(p, target_pid, buf);
+}
+
+// SYS_POSTNOTE_TID past its copy. The name is judged before the tid is looked
+// for, and the tid before any death, so a pthread_kill naming a thread that has
+// gone is ESRCH even for a signal that would end the group. A NULL ctx is the
+// test entry, whose current thread is the harness's: a snare death answers 1.
+static s64 postnote_tid(struct exception_context *ctx, struct Proc *p, int tid,
+                        const char *name) {
+    const char *snare = notes_self_death_snare(name);
+    bool        kill  = notes_name_is_kill(name);
+    if (!snare && !kill && notes_direct_bit(name) < 0) return -(s64)T_E_INVAL;
+    if (!proc_holds_tid(p, tid)) return -(s64)T_E_SRCH;
+    if (snare) {
+        if (!ctx) return 1;
+        proc_fault_terminate(snare, ctx->elr);
+    }
+    if (kill) return postnote_self(p, name);
+    return (s64)proc_note_thread(p, tid, name, p);
+}
+
+#ifdef KERNEL_TESTS
+s64 sys_postnote_tid_for_test(struct Proc *caller, int tid, const char *name) {
+    return postnote_tid(NULL, caller, tid, name);
+}
+#endif
+
+static s64 sys_postnote_tid_handler(struct exception_context *ctx, u64 tid_raw,
+                                    u64 name_va, u64 name_len_raw) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc) return -(s64)T_E_INVAL;
+
+    char buf[NOTE_NAME_MAX];
+    s64 name_err = postnote_copy_name(name_va, name_len_raw, buf);
+    if (name_err) return name_err;
+
+    s32 tid = 0;
+    if (!sys_s32_arg(tid_raw, &tid)) return -(s64)T_E_INVAL;
+    return postnote_tid(ctx, t->proc, tid ? tid : t->tid, buf);
 }
 
 // SYS_NOTE_MASK(new_mask, old_mask_out_va) — swap-and-return mask.
@@ -6404,15 +6810,15 @@ static s64 sys_note_mask_handler(u64 new_mask, u64 old_mask_out_va) {
 // and installs an anonymous RW Burrow; SYS_BURROW_DETACH tears one down.
 // =============================================================================
 //
-// Both run their VMA-list work under p->vma_lock. At v1.0 Procs are single-
+// Both run their VMA-list work under p->as->lock. At v1.0 Procs are single-
 // threaded so the lock is uncontended by construction; it is held so the
-// find-gap + vma_insert sequence (attach) and the lookup + vma_remove
+// find-gap + vma_insert sequence (attach) and the lookup + vma_remove_in
 // sequence (detach) are atomic once the pouch-threads sub-chunk makes Procs
 // multi-threaded. Plain spin_lock (not irqsave): no IRQ handler touches a
 // Proc's VMA list, and the critical section never sleeps — burrow_create_anon
 // / vma_alloc are non-blocking allocations (NULL on OOM, never wait).
 //
-// F2 (P6-pouch-mem-a audit, P3, deferred): attach holds vma_lock across
+// F2 (P6-pouch-mem-a audit, P3, deferred): attach holds as->lock across
 // burrow_create_anon's eager (up to BURROW_ATTACH_MAX) page allocation.
 // At v1.0 the lock is uncontended so this is free; the pouch-threads
 // sub-chunk — which introduces real contention — narrows the hold (the
@@ -6424,6 +6830,7 @@ static s64 sys_note_mask_handler(u64 new_mask, u64 old_mask_out_va) {
 // SVC handlers are the thin current_thread() wrappers (the
 // sys_pipe_for_proc pattern).
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     if (!p)                                          return -1;
 
@@ -6450,7 +6857,7 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     }
 
     // #65 (I-32): charge this Proc's anon-page floor BEFORE committing the
-    // eager allocation. Under vma_lock, so the check+charge is atomic against a
+    // eager allocation. Under as->lock, so the check+charge is atomic against a
     // sibling attach (the cap is exact). A non-TCB Proc over its budget is
     // refused with -ENOMEM here -- it never reaches the allocator. Uncharged on
     // every failure path below + on SYS_BURROW_DETACH.
@@ -6590,6 +6997,7 @@ static bool detach_is_hw_map_locked(struct Proc *p, u64 vaddr, u64 length) {
 // once, for every caller. The admission is unchanged: a span inside the burrow
 // window, or the exact geometry of a DMA / MMIO map wherever it sits (the
 // identity rule). The ABI stays 0 / -1; the phenotype row carries the errno.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     u64 length;
     if (detach_shape_check(p, vaddr_raw, length_raw, &length) != 0)
@@ -6614,6 +7022,7 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
 // split). Outside the window the row is not served: every ELF, stack, guard and
 // vDSO mapping lives below it, and a munmap there is declined (NOSYS) rather
 // than faked, exactly as before.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     u64 length;
     if (detach_shape_check(p, vaddr_raw, length_raw, &length) != 0)
@@ -6651,10 +7060,15 @@ static s64 sys_burrow_detach_handler(u64 vaddr_raw, u64 length_raw) {
 // a fresh Burrow and VMA. The placement is the same either way; only the
 // representation differs. No page charge here -- a reservation commits and
 // charges per page at fault, so page_count tracks true RSS -- and the mapping's
-// ceiling is RW whatever `prot` it starts at (ARCH 6.5: the reserve-then-commit
-// idiom; an extended neighbour has that ceiling already, as part of what
-// qualified it). Returns the address, or -T_E_NOMEM.
-static s64 lazy_reserve_core(struct Proc *p, u64 length, u64 align, u32 prot) {
+// ceiling is `ceiling` whatever `prot` it starts at: RW for every reservation
+// (ARCH 6.5: the reserve-then-commit idiom; an extended neighbour has that
+// ceiling already, as part of what qualified it), READ for a shared /dev/zero
+// map through a descriptor not open for writing (VIVARIUM 6.21). `shared` mints
+// the anonymous memory a fork shares (votes 117 + 119), paid by this space; it
+// never extends a neighbour, and neither does a ceiling below RW (an extension
+// would take the neighbour's). Returns the address, or -T_E_NOMEM.
+static s64 lazy_reserve_core(struct Proc *p, u64 length, u64 align, u32 prot,
+                             u32 ceiling, bool shared) {
     spin_lock(&p->as->lock);
     u64 vaddr;
     if (vma_find_gap_aligned(p, length, align, EXEC_USER_BURROW_BASE,
@@ -6664,14 +7078,18 @@ static s64 lazy_reserve_core(struct Proc *p, u64 length, u64 align, u32 prot) {
     }
     // An extension adds no VMA; it may grow the neighbour's pagemap, whose
     // nodes are charged like a fault's.
-    if (vma_extend_anon_in(p->as, proc_resource_exempt(p), vaddr, length, prot,
+    if (!shared && ceiling == VMA_PROT_RW &&
+        vma_extend_anon_in(p->as, proc_resource_exempt(p), vaddr, length, prot,
                            EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP) == 0) {
         spin_unlock(&p->as->lock);
         return (s64)vaddr;
     }
     // A fresh mapping: the VMA-count cap inside burrow_map bounds the free
-    // reservation.
-    struct Burrow *b = burrow_create_anon_lazy(length);
+    // reservation. A shared one carries its payer record from birth, so the
+    // map below marks this space's mapping the payer's.
+    struct Burrow *b = shared
+        ? burrow_create_anon_shared(length, p->as, proc_resource_exempt(p))
+        : burrow_create_anon_lazy(length);
     if (!b) {
         spin_unlock(&p->as->lock);
         return -(s64)T_E_NOMEM;
@@ -6679,17 +7097,18 @@ static s64 lazy_reserve_core(struct Proc *p, u64 length, u64 align, u32 prot) {
     // burrow_map installs the VMA (mapping_count -> 1, the VMA charged); the
     // construction handle is dropped after. On a refusal (overlap / VMA cap /
     // OOM) that handle is the only ref, and freeing an EMPTY lazy Burrow never
-    // sleeps (no Spoor, no pages), so that drop may stay under the lock.
+    // sleeps (no Spoor, no pages; a shared one's empty record refunds nothing
+    // under a spinlock), so that drop may stay under the lock.
     if (burrow_map(p, b, vaddr, length, prot) != 0) {
         burrow_unref(b);
         spin_unlock(&p->as->lock);
         return -(s64)T_E_NOMEM;
     }
     // vma_alloc set the ceiling to the mint prot (the safe default for every
-    // OTHER mint); raise it under the same lock hold, before anything can
+    // OTHER mint); set it under the same lock hold, before anything can
     // observe the mapping.
     struct Vma *nv = vma_lookup(p, vaddr);
-    if (nv) vma_set_prot_max(nv, VMA_PROT_RW);
+    if (nv) vma_set_prot_max(nv, ceiling);
     // The construction handle goes in the same hold, so a reservation a sibling
     // thread places beside this one never finds the Burrow named by a handle and
     // mints where it would extend (ARCH 6.5): the mapping shape does not depend
@@ -6702,6 +7121,7 @@ static s64 lazy_reserve_core(struct Proc *p, u64 length, u64 align, u32 prot) {
 // SYS_BURROW_ATTACH_LAZY: the demand-zero twin of sys_burrow_attach_for_proc --
 // the lazy reservation at RW, every refusal answered -1 as this call always
 // has.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_attach_lazy_for_proc(struct Proc *p, u64 length_raw) {
     if (!p)                                          return -1;
     if (length_raw == 0)                             return -1;
@@ -6713,7 +7133,7 @@ s64 sys_burrow_attach_lazy_for_proc(struct Proc *p, u64 length_raw) {
     if (length_raw > BURROW_RESERVE_MAX)             return -1;
 
     u64 length = (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
-    s64 r = lazy_reserve_core(p, length, 0, VMA_PROT_RW);
+    s64 r = lazy_reserve_core(p, length, 0, VMA_PROT_RW, VMA_PROT_RW, false);
     return r < 0 ? -1 : r;
 }
 
@@ -6733,14 +7153,18 @@ s64 sys_burrow_attach_lazy_for_proc(struct Proc *p, u64 length_raw) {
 // (3) fail-close on I/O error is file_demand_page_single's FAULT_USER_BUS;
 // (4) W^X holds because PROT_WRITE cannot reach here (vivarium_mmap_file_decide
 // refuses it) and vma_alloc rejects W+X independently; (5) I-cache sync is the
-// fault arm's, keyed on the VMA's own X bit; (6) Image-cache eviction safety is
+// fault arm's, keyed on the Burrow's exec class (the Image key's `exec`), which
+// vma_args_ok requires of any executable mapping; (6) Image-cache eviction safety is
 // unchanged; (7) pin-at-map replaces pin-at-exec -- the Burrow adopts a Spoor ref
 // for its whole life, so the guest closing the fd cannot pull the backing file
 // out from under a resident mapping.
 //
-// I-32: the demand-paged FILE pages keep the R-5 uncharged-at-v1.0 posture (they
-// are shared, so charging them per-mapper would count one physical page N times);
-// the VMA-count axis IS charged inside vma_insert. The per-page slot table is
+// I-32: the demand-paged FILE pages keep the R-5 uncharged-at-v1.0 posture (a
+// cached image's are shared, so charging them per-mapper would count one physical
+// page N times; a private image's (vote 114) are shared with nobody, and ride the
+// same posture bounded by the mapping that holds them -- whether to charge those
+// per page is enqueued); each leaf a fault installs IS charged, and the VMA-count
+// axis is charged inside vma_insert. The per-page slot table is
 // the pagemap (B-1a'): a FILE Burrow's nodes are uncharged like its pages, but
 // they exist only as slots fill -- at most one per 512 resident pages plus a
 // root -- so the kernel memory a mapping costs follows what was paged in, never
@@ -6775,10 +7199,49 @@ static bool exec_map_vouched(struct Proc *p, const struct Spoor *sp) {
     return !mount_noexec_covers(p->territory, sp->dc, sp->devno);
 }
 
-// Returns the mapped VA, or a negated T_E_* the caller passes straight out.
-s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
-                           bool exec, u64 offset) {
-    if (!p)                                          return -(s64)T_E_INVAL;
+// A file mapping's descriptor, Linux's fget half: one naming nothing, or opened
+// O_PATH (#81: a navigation handle carries no byte-I/O authority, and a mapping
+// is byte I/O by another name), is NULL -- the caller's EBADF. Whether it is
+// open for reading, and for writing, is reported, not judged: Linux asks that
+// later (do_mmap's FMODE_READ and, for a shared map, FMODE_WRITE, after the
+// length and window checks), so the phenotype judges it where Linux does.
+// Returns a REF-HELD Spoor the caller spoor_clunks.
+static struct Spoor *sys_get_mapping_spoor(struct Proc *p, u64 fd_raw, bool *readable,
+                                           bool *writable) {
+    struct Handle hh;
+    if (handle_get(p, sys_hidx_arg(fd_raw), &hh) < 0)  return NULL;
+    struct Spoor *sp = (struct Spoor *)hh.obj;
+    if (hh.kind != KOBJ_SPOOR || (sp->flag & CWALKONLY)) {
+        handle_put(&hh);
+        return NULL;
+    }
+    *readable = (hh.rights & RIGHT_READ) != 0;
+    *writable = (hh.rights & RIGHT_WRITE) != 0;
+    return sp;                                       // ref TRANSFERRED to the caller
+}
+
+// Both halves at once, for the native door: EBADF as above; one not open for
+// reading is EACCES (ERRORS.md: a missing right is ACCES; vote 116). Returns a
+// REF-HELD Spoor the caller spoor_clunks, or NULL with *err set.
+static struct Spoor *sys_lookup_mapping_spoor(struct Proc *p, u64 fd_raw, s64 *err) {
+    bool readable = false, writable = false;
+    struct Spoor *sp = sys_get_mapping_spoor(p, fd_raw, &readable, &writable);
+    if (!sp) {
+        *err = -(s64)T_E_BADF;
+        return NULL;
+    }
+    if (!readable) {
+        spoor_clunk(sp);
+        *err = -(s64)T_E_ACCES;
+        return NULL;
+    }
+    return sp;
+}
+
+// The non-fixed file window: the length and the file range it names. Shared by
+// the native door (which asks it before the descriptor) and the phenotype
+// (which asks it after, in Linux's order). `*length_out` is written on success.
+static s64 mmap_file_window(u64 length_raw, u64 offset, u64 *length_out) {
     if (length_raw == 0)                             return -(s64)T_E_INVAL;
     if (length_raw > BURROW_ATTACH_MAX)              return -(s64)T_E_NOMEM;
     if (offset & (u64)(PAGE_SIZE - 1))               return -(s64)T_E_INVAL;
@@ -6787,6 +7250,21 @@ s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
     // A mapping whose file window would wrap past the end of the address space
     // cannot be described; refuse before it reaches the Burrow's own guards.
     if (offset + length < offset)                    return -(s64)T_E_INVAL;
+    *length_out = length;
+    return 0;
+}
+
+static s64 mmap_file_body(struct Proc *p, struct Spoor *sp, u64 length,
+                          bool exec, u64 offset);
+
+// Returns the mapped VA, or a negated T_E_* the caller passes straight out.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
+                           bool exec, u64 offset) {
+    if (!p)                                          return -(s64)T_E_INVAL;
+    u64 length = 0;
+    s64 werr = mmap_file_window(length_raw, offset, &length);
+    if (werr != 0)                                   return werr;
 
     // T_RIGHT_READ, not T_RIGHT_EXEC, and deliberately: there is no per-handle
     // execute right on a Spoor to demand, so requiring one would fail every
@@ -6802,10 +7280,19 @@ s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
     // MNOEXEC vouching below (#217, ARCH 6.5); the wording is corrected here
     // rather than left standing as the in-code twin of a premise the D-close
     // arc round already falsified in scripture.
-    // #844: the ref is TRANSFERRED to us -- spoor_clunk on every path below.
-    struct Spoor *sp = sys_lookup_spoor(p, (hidx_t)fd_raw, RIGHT_READ);
-    if (!sp)                                         return -(s64)T_E_BADF;
+    // #844: the ref is TRANSFERRED to us, and the body consumes it.
+    // An O_PATH handle (#81) is refused here too, as EBADF.
+    s64 derr;
+    struct Spoor *sp = sys_lookup_mapping_spoor(p, fd_raw, &derr);
+    if (!sp)                                         return derr;
+    return mmap_file_body(p, sp, length, exec, offset);
+}
 
+// The non-fixed arm past its descriptor and window: CONSUMES `sp` (spoor_clunk
+// on every path). Its callers have judged the window and the descriptor, each
+// in its own order.
+static s64 mmap_file_body(struct Proc *p, struct Spoor *sp, u64 length,
+                          bool exec, u64 offset) {
     // A PLAIN FILE only. A directory has no byte stream to page from; a symlink
     // must be followed, not mapped (the #184 discipline, where the twin's
     // "a symlink fid is not byte-I/O-able" safety argument turned out FALSE
@@ -6813,13 +7300,6 @@ s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
     // an append-only file's byte positions are not stable under a concurrent
     // writer, which is precisely what a demand-paged mapping assumes.
     if (sp->qid.type & (QTDIR | QTSYMLINK | QTAPPEND)) {
-        spoor_clunk(sp);
-        return -(s64)T_E_INVAL;
-    }
-    // #81: an O_PATH handle is a NAVIGATION capability that deliberately carries
-    // no byte-I/O authority. Mapping through one would be byte I/O by another
-    // name -- the exact bypass CWALKONLY exists to prevent.
-    if (sp->flag & CWALKONLY) {
         spoor_clunk(sp);
         return -(s64)T_E_INVAL;
     }
@@ -6840,7 +7320,7 @@ s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
         return -(s64)T_E_INVAL;
     }
     // After the exec floor, as Linux checks noexec before a missing mmap.
-    if (sp->dev->no_file_mapping) {                  // Dev.no_file_mapping
+    if (!sp->dev->may_back_mapping) {                // Dev.may_back_mapping
         spoor_clunk(sp);
         return -(s64)T_E_NODEV;
     }
@@ -6852,7 +7332,10 @@ s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
     // hostile near-2^64 size, which the predicate also excludes -- is refused
     // outright; only exec (kernel-driven, over the immutable baked ramfs) may
     // admit an unknown size, and that policy lives at ITS call site.
-    u64 file_limit = spoor_file_size(sp);
+    // The probe's version keys the Image (LARDER-DESIGN 12.6): the descriptor's
+    // own is from its open, older than a write on this client since.
+    u32 vers = sp->qid.vers;
+    u64 file_limit = spoor_file_size_vers(sp, &vers);
     if (!burrow_file_limit_known(file_limit)) {
         spoor_clunk(sp);
         return -(s64)T_E_IO;
@@ -6863,8 +7346,9 @@ s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
     // consumes NOTHING on a NULL return. Hand it a FRESH ref so our own stays
     // ours to drop, exactly as map_file_backed does.
     spoor_ref(sp);
-    struct Burrow *b = image_lookup_or_create(sp, offset, (size_t)length, exec,
-                                              file_limit);
+    struct Burrow *b = image_lookup_or_create_at(sp, offset, (size_t)length, exec,
+                                                 file_limit, p->as,
+                                                 proc_resource_exempt(p), vers);
     if (!b) {
         spoor_clunk(sp);                 // the fresh ref it did not consume
         spoor_clunk(sp);                 // ours
@@ -6882,7 +7366,9 @@ s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
     if (vma_find_gap(p, length, EXEC_USER_BURROW_BASE,
                      EXEC_USER_BURROW_TOP, &vaddr) != 0) {
         spin_unlock(&p->as->lock);
-        burrow_unref(b);                 // the cache's ref keeps it cached
+        // After the unlock: a private or bypass image's last ref frees it, and
+        // that may sleep in spoor_clunk (a cached one stays cached, idle).
+        burrow_unref(b);
         return -(s64)T_E_NOMEM;
     }
     if (burrow_map(p, b, vaddr, length, prot) != 0) {
@@ -6891,12 +7377,13 @@ s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
         return -(s64)T_E_NOMEM;
     }
     spin_unlock(&p->as->lock);
-    // Drop the construction handle OUTSIDE as->lock (#193): mapping_count + the
-    // cache's own ref keep the image alive (I-7 dual count), so this is never
-    // the last ref today -- but if it ever were, burrow_free_internal ->
-    // spoor_clunk may sleep, the same leaf-lock rule file_demand_page_slow
-    // states. Dropping after the unlock removes the need for that non-local
-    // argument entirely; the failure paths above already did.
+    // Drop the construction handle OUTSIDE as->lock (#193): the new mapping
+    // keeps the image alive (I-7 dual count), with the cache's own ref for a
+    // cached image. For a private or bypass image this unref leaves the
+    // mapping as the only holder, and on any path where it is the last ref
+    // burrow_free_internal -> spoor_clunk may sleep, the same leaf-lock rule
+    // file_demand_page_slow states; dropping after the unlock keeps that safe
+    // without a non-local argument, as the failure paths above do.
     burrow_unref(b);
 
     // A user VA is below 2^47, so this can never be mistaken for the [-4095,-1]
@@ -6982,14 +7469,6 @@ static void mmap_eager_unwind(struct AddrSpace *as, struct Burrow *b,
 //
 // Returns the Burrow with ONE handle ref for the caller, or NULL. Does not
 // consume `sp`. On NULL, the charge has been fully returned.
-#ifdef KERNEL_TESTS
-// #197's regression drives this directly: the leak lives entirely inside it,
-// and reaching it through the syscall shell would need a handle-table fixture
-// that tests the lookup rather than the charge pairing.
-struct Burrow *mmap_eager_copy_for_test(struct AddrSpace *as, bool exempt,
-                                        struct Spoor *sp, u64 offset, u64 length);
-#endif
-
 static struct Burrow *mmap_eager_copy(struct AddrSpace *as, bool exempt,
                                       struct Spoor *sp, u64 offset, u64 length) {
     struct Burrow *b = burrow_create_anon_lazy((size_t)length);
@@ -7023,6 +7502,9 @@ eof:
 }
 
 #ifdef KERNEL_TESTS
+// #197's regression drives this directly: the leak lives entirely inside it,
+// and reaching it through the syscall shell would need a handle-table fixture
+// that tests the lookup rather than the charge pairing.
 struct Burrow *mmap_eager_copy_for_test(struct AddrSpace *as, bool exempt,
                                         struct Spoor *sp, u64 offset, u64 length) {
     return mmap_eager_copy(as, exempt, sp, offset, length);
@@ -7033,25 +7515,48 @@ struct Burrow *mmap_eager_copy_for_test(struct AddrSpace *as, bool exempt,
 // windows ride the shared Image cache exactly as D-3a does; a writable one gets
 // the eager private copy above. Returns `addr` on success (MAP_FIXED's contract:
 // the requested address or nothing).
-s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
-                                 u64 length_raw, u32 pr, u64 offset) {
-    if (!p)                                          return -(s64)T_E_INVAL;
+// The fixed arm's window and file range, shared like mmap_file_window. Both
+// outputs are written only on success.
+static s64 mmap_fixed_file_window(u64 addr, u64 length_raw, u32 pr, u64 offset,
+                                  u64 *length_out, u32 *prot_out) {
     if (offset & (u64)(PAGE_SIZE - 1))               return -(s64)T_E_INVAL;
-
     u64 length; u32 prot;
     s64 werr = mmap_fixed_window(addr, length_raw, pr, &length, &prot);
     if (werr != 0)                                   return werr;
     if (offset + length < offset)                    return -(s64)T_E_INVAL;
+    *length_out = length;
+    *prot_out   = prot;
+    return 0;
+}
+
+static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
+                                u64 length, u32 prot, u64 offset);
+
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
+                                 u64 length_raw, u32 pr, u64 offset) {
+    if (!p)                                          return -(s64)T_E_INVAL;
+    u64 length = 0; u32 prot = 0;
+    s64 werr = mmap_fixed_file_window(addr, length_raw, pr, offset, &length, &prot);
+    if (werr != 0)                                   return werr;
 
     // The same gates as the D-3a arm, and for the same reasons: READ is the
     // authority a mapping consumes; a directory has no byte stream; a symlink
     // must be followed (#184); an append-only file has no stable byte positions;
-    // an O_PATH handle carries no byte-I/O authority (#81); a Dev with no read
-    // slot cannot serve a page-in.
-    struct Spoor *sp = sys_lookup_spoor(p, (hidx_t)fd_raw, RIGHT_READ);
-    if (!sp)                                         return -(s64)T_E_BADF;
+    // an O_PATH handle carries no byte-I/O authority (#81, EBADF in the lookup);
+    // a Dev with no read slot cannot serve a page-in.
+    s64 derr;
+    struct Spoor *sp = sys_lookup_mapping_spoor(p, fd_raw, &derr);
+    if (!sp)                                         return derr;
+    return mmap_fixed_file_body(p, sp, addr, length, prot, offset);
+}
+
+// The fixed arm past its descriptor and window: CONSUMES `sp`, as
+// mmap_file_body does.
+static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
+                                u64 length, u32 prot, u64 offset) {
     if ((sp->qid.type & (QTDIR | QTSYMLINK | QTAPPEND)) ||
-        (sp->flag & CWALKONLY) || !sp->dev || !sp->dev->read) {
+        !sp->dev || !sp->dev->read) {
         spoor_clunk(sp);
         return -(s64)T_E_INVAL;
     }
@@ -7066,7 +7571,7 @@ s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
         return -(s64)T_E_PERM;
     }
     // After the exec floor, as in the non-fixed arm.
-    if (sp->dev->no_file_mapping) {                  // Dev.no_file_mapping
+    if (!sp->dev->may_back_mapping) {                // Dev.may_back_mapping
         spoor_clunk(sp);
         return -(s64)T_E_NODEV;
     }
@@ -7085,7 +7590,8 @@ s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
         // read legitimately zero-fills.) NOTE this branch has no producer on
         // the measured rootfs (#195: every arm-2 request is RW), so only unit
         // tests and a future -z separate-code toolchain reach it.
-        u64 fx_limit = spoor_file_size(sp);
+        u32 fx_vers = sp->qid.vers;  // the probe's, as the arm above keys it
+        u64 fx_limit = spoor_file_size_vers(sp, &fx_vers);
         if (!burrow_file_limit_known(fx_limit)) {
             spoor_clunk(sp);
             return -(s64)T_E_IO;
@@ -7093,8 +7599,9 @@ s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
         // image_lookup_or_create CONSUMES a Spoor ref on success and none on
         // NULL, so hand it a fresh one and keep ours to drop.
         spoor_ref(sp);
-        b = image_lookup_or_create(sp, offset, (size_t)length,
-                                   (prot & (u32)VMA_PROT_EXEC) != 0, fx_limit);
+        b = image_lookup_or_create_at(sp, offset, (size_t)length,
+                                      (prot & (u32)VMA_PROT_EXEC) != 0, fx_limit,
+                                      p->as, proc_resource_exempt(p), fx_vers);
         if (!b) {
             spoor_clunk(sp);             // the fresh ref it did not consume
             spoor_clunk(sp);             // ours
@@ -7104,7 +7611,8 @@ s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
     }
 
     // D-3c re-audit F5 [P1]: a MAP_FIXED exact-cover REPLACES an existing VMA,
-    // whose Burrow may be a 9P-backed FILE image (a bypassed mmap at {h:0,m:1})
+    // whose Burrow may be a FILE image held only by that mapping, {h:0,m:1} (a
+    // private image, vote 114 -- every unlatched 9P file -- or a cache bypass)
     // whose free reaches a possibly-sleeping spoor_clunk. burrow_map_fixed hands
     // that dead Burrow back via `fx_free` instead of freeing it under as->lock;
     // we free it here, past the unlock (the F1 deferred-free pattern).
@@ -7132,16 +7640,22 @@ s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
 
 // DISTRO D-3b arm 3 (dynlink.c:851): the anonymous MAP_FIXED bss tail. Demand-
 // zero, so it charges per page at fault time exactly like every other lazy anon
-// mapping.
-s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
-                                 u32 pr) {
+// mapping. The phenotype also mints shared anonymous memory here (votes 117 +
+// 119) and a read-ceilinged private map for a shared /dev/zero descriptor not
+// open for writing (VIVARIUM 6.21); the native door mints private RW only.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_mmap_fixed_anon_core(struct Proc *p, u64 addr, u64 length_raw, u32 pr,
+                             u32 ceiling, bool shared) {
     if (!p)                                          return -(s64)T_E_INVAL;
 
     u64 length; u32 prot;
     s64 werr = mmap_fixed_window(addr, length_raw, pr, &length, &prot);
     if (werr != 0)                                   return werr;
+    if (prot & ~ceiling)                             return -(s64)T_E_ACCES;
 
-    struct Burrow *b = burrow_create_anon_lazy((size_t)length);
+    struct Burrow *b = shared
+        ? burrow_create_anon_shared((size_t)length, p->as, proc_resource_exempt(p))
+        : burrow_create_anon_lazy((size_t)length);
     if (!b)                                          return -(s64)T_E_NOMEM;
 
     // D-3c re-audit F5: even the anon arm can replace an existing FILE mapping
@@ -7153,9 +7667,10 @@ s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
     if (rc == 0) {
         // B-1a: an anonymous mint's ceiling is RW whatever prot it starts at --
         // a FIXED PROT_NONE window (a guard, or a reservation ldso will raise)
-        // is admitted now that the raise exists, and it must be raisable.
+        // is admitted now that the raise exists, and it must be raisable --
+        // unless the caller lowered it (the read-only /dev/zero rule).
         struct Vma *nv = vma_lookup(p, addr);
-        if (nv) vma_set_prot_max(nv, VMA_PROT_RW);
+        if (nv) vma_set_prot_max(nv, ceiling);
         // In the same hold, as lazy_reserve_core drops its own: the mapping
         // holds the Burrow, so this drop cannot free it.
         burrow_unref(b);
@@ -7168,6 +7683,12 @@ s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
     return (s64)addr;
 }
 
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
+                                 u32 pr) {
+    return sys_mmap_fixed_anon_core(p, addr, length_raw, pr, VMA_PROT_RW, false);
+}
+
 // CL-4: pick the length out of SYS_BURROW_ATTACH_LAZY's two accepted calling
 // conventions. Pure + exported so the shape gate is unit-testable without a
 // live Proc; the full rationale lives at the dispatch site. Returns 0 -- which
@@ -7175,6 +7696,7 @@ s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
 // native 1-arg form nor an anonymous-private Linux mmap, so a file-backed or
 // MAP_FIXED request keeps the pre-CL-4 fail-closed -1 instead of silently
 // receiving anonymous zero pages (ARCH 6.5: there is no file-backed mmap).
+VISIBLE_IF_KERNEL_TESTS
 u64 burrow_lazy_len_from_args(u64 x0, u64 x1, u64 flags, u64 fd_raw) {
     if (x0 != 0) return x0;                  // native: length in x0
     // Linux/aarch64 mmap flag encoding -- inherent to a shim whose whole job is
@@ -7196,15 +7718,18 @@ static s64 sys_burrow_attach_lazy_handler(u64 length_raw) {
 // mappings WITHOUT removing them (the madvise(MADV_DONTNEED) analog). Confined
 // to the burrow-attach window (the SYS_BURROW_DETACH discipline -- a decommit
 // only makes sense on a lazy region, all of which live in the window). B-1a':
-// the range may span the pieces a protect cut (burrow_decommit_in walks it as a
+// the range may span the pieces a protect cut (burrow_decommit walks it as a
 // range); it still refuses, changing nothing, any mapping in it that is not a
 // plain ANON_LAZY one, and any hole.
 // B-1b: the decommit core with its errno, the sys_munmap_range_for_proc shape,
 // for the phenotype madvise row: INVAL for the shape, NOSYS below the window
 // (every ELF, stack, guard and vDSO mapping lives there -- not the phenotype's
-// to release), else burrow_decommit_in's own answer (NOMEM for a hole, INVAL
+// to release), else burrow_decommit's own answer (NOMEM for a hole, INVAL
 // for a mapping that is not plain lazy anonymous memory of this Proc).
-s64 sys_burrow_decommit_core(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
+// `shared_ok` is MADV_DONTNEED's (burrow_dontneed): a shared anonymous range
+// is admitted too and only unmapped (votes 117 + 119; VIVARIUM 6.21).
+static s64 advise_release_core(struct Proc *p, u64 vaddr_raw, u64 length_raw,
+                               bool shared_ok) {
     if (!p)                                          return -(s64)T_E_INVAL;
     if (length_raw == 0)                             return -(s64)T_E_INVAL;
     // BURROW_RESERVE_MAX is the window (B-1a'): a decommit range may span any
@@ -7220,14 +7745,26 @@ s64 sys_burrow_decommit_core(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     if (vaddr_raw > EXEC_USER_BURROW_TOP - length)   return -(s64)T_E_NOSYS;
 
     spin_lock(&p->as->lock);
-    // burrow_decommit_in does the range's PTE clear (+ TLBI before any free),
+    // The release does the range's PTE clear (+ TLBI before any free),
     // the per-slot page + node free and the page_count uncharge for both.
-    int rc = burrow_decommit(p, vaddr_raw, length);
+    int rc = shared_ok ? burrow_dontneed(p, vaddr_raw, length)
+                       : burrow_decommit(p, vaddr_raw, length);
     spin_unlock(&p->as->lock);
     return (s64)rc;
 }
 
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_burrow_decommit_core(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
+    return advise_release_core(p, vaddr_raw, length_raw, false);
+}
+
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_burrow_dontneed_core(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
+    return advise_release_core(p, vaddr_raw, length_raw, true);
+}
+
 // The native SYS_BURROW_DECOMMIT (84) keeps its 0 / -1 ABI over the core.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_decommit_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     return sys_burrow_decommit_core(p, vaddr_raw, length_raw) == 0 ? 0 : -1;
 }
@@ -7264,6 +7801,7 @@ static s64 burrow_prot_word_check(u64 prot_raw) {
     return 0;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_reserve_for_proc(struct Proc *p, u64 length_raw, u64 prot_raw,
                                 u64 align_log2) {
     if (!p)                                          return -(s64)T_E_INVAL;
@@ -7278,9 +7816,25 @@ s64 sys_burrow_reserve_for_proc(struct Proc *p, u64 length_raw, u64 prot_raw,
     u64 length = (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
     u64 align  = align_log2 ? (1ull << align_log2) : 0;
     // The commit is a later SYS_BURROW_PROTECT (the reserve-then-commit idiom).
-    return lazy_reserve_core(p, length, align, (u32)prot_raw);
+    // width: burrow_prot_word_check refused every high bit
+    return lazy_reserve_core(p, length, align, (u32)prot_raw, VMA_PROT_RW, false);
 }
 
+// The phenotype's anonymous mmap without MAP_FIXED: the reservation at the
+// Linux prot under `ceiling`, shared or private (VIVARIUM 6.21). The length
+// rules are the reserve's: 0 is EINVAL, past the window ENOMEM.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_mmap_anon_core(struct Proc *p, u64 length_raw, u32 prot, u32 ceiling,
+                       bool shared) {
+    if (!p)                                          return -(s64)T_E_INVAL;
+    if (prot & ~ceiling)                             return -(s64)T_E_ACCES;
+    if (length_raw == 0)                             return -(s64)T_E_INVAL;
+    if (length_raw > BURROW_RESERVE_MAX)             return -(s64)T_E_NOMEM;
+    u64 length = (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
+    return lazy_reserve_core(p, length, 0, prot, ceiling, shared);
+}
+
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_protect_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw,
                                 u64 prot_raw, u64 flags_raw) {
     if (!p)                                          return -(s64)T_E_INVAL;
@@ -7302,6 +7856,7 @@ s64 sys_burrow_protect_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw,
     // it. What may be protected is decided by the mapping (its type, flags and
     // ceiling), not by its address -- burrow_protect's precheck.
     spin_lock(&p->as->lock);
+    // width: burrow_prot_word_check refused every high bit
     int rc = burrow_protect(p, vaddr_raw, (size_t)length, (u32)prot_raw,
                             (flags_raw & BURROW_PROTECT_SEAL) != 0);
     spin_unlock(&p->as->lock);
@@ -7319,6 +7874,7 @@ _Static_assert(BURROW_PROT_READ  == (u64)VIV_PROT_READ &&
                "SYS_BURROW_MAP_FILE hands its prot word to the phenotype's "
                "fixed-window cores unconverted");
 
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_map_file_for_proc(struct Proc *p, u64 fd_raw, u64 offset,
                                  u64 length_raw, u64 prot_raw, u64 flags_raw,
                                  u64 addr_raw) {
@@ -7411,9 +7967,10 @@ static s64 sys_burrow_map_file_handler(u64 fd_raw, u64 offset, u64 length_raw,
 // with exactly two mappings and is never cross-Proc shareable
 // (burrow_share_into admits ANON only), so at most one peer can exist.
 //
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va);
 
-// PRECONDITION: caller holds p->vma_lock (walks p->as->vmas).
+// PRECONDITION: caller holds p->as->lock (walks p->as->vmas).
 static struct Vma *jit_find_peer_locked(struct Proc *p, const struct Vma *writer) {
     for (struct Vma *v = p->as->vmas; v; v = v->next) {
         if (v != writer && v->burrow == writer->burrow)
@@ -7483,6 +8040,7 @@ static int jit_draw(u64 *rnd, long n) {
 // mechanism test would fail on the ABI plumbing and prove nothing about the
 // mechanism. (The copy-out arm itself is exercised by the in-guest prover,
 // which is a real EL0 Proc with a real user buffer.)
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_jit_create_region(struct Proc *p, u64 length_raw,
                           u64 *out_writer, u64 *out_exec) {
     if (!p || !out_writer || !out_exec)              return -T_E_INVAL;
@@ -7567,6 +8125,7 @@ fail_unref:
 }
 
 // SYS_JIT_CREATE: the mechanism above, plus the copy-out of the alias pair.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_jit_create_for_proc(struct Proc *p, u64 length_raw, u64 out_va) {
     if (!p)                                          return -T_E_INVAL;
 
@@ -7583,7 +8142,7 @@ s64 sys_jit_create_for_proc(struct Proc *p, u64 length_raw, u64 out_va) {
     if (rc != 0) return rc;
 
     // Copy out with NO lock held. uaccess can fault -> demand-page -> which
-    // takes vma_lock, so doing this under the lock would self-deadlock. This is
+    // takes as->lock, so doing this under the lock would self-deadlock. This is
     // the REVENANT R-5-F1 rule (no faulting uaccess under a lock the fault path
     // needs) obeyed at the point where it costs nothing.
     // uaccess_copy_out returns 0 on success / -1 on fault -- NOT a byte count
@@ -7621,6 +8180,7 @@ static s64 sys_jit_create_handler(u64 length_raw, u64 out_va) {
 // a writer, or a readable view of its bytes in EL0. Its pages are already
 // resident, so the first fetch maps a leaf and needs no sync (the CODE fault
 // arm's resident hit).
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_jit_create_sealed_region(struct Proc *p, const u8 *ksrc, u64 usrc,
                                  u64 length_raw, u64 *out_exec) {
     if (!p || !out_exec)                             return -T_E_INVAL;
@@ -7704,8 +8264,8 @@ fail:
 }
 
 // SYS_JIT_CREATE_SEALED: the mechanism above, plus the copy-out of the VA.
-s64 sys_jit_create_sealed_for_proc(struct Proc *p, u64 src_va, u64 length_raw,
-                                   u64 out_va) {
+static s64 sys_jit_create_sealed_for_proc(struct Proc *p, u64 src_va, u64 length_raw,
+                                          u64 out_va) {
     if (!p)                                          return -T_E_INVAL;
     // The cap before either buffer check, as SYS_JIT_CREATE does.
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_JIT) == 0)
@@ -7742,6 +8302,7 @@ static s64 sys_jit_create_sealed_handler(u64 src_va, u64 length_raw, u64 out_va)
 // belonging to different regions. Not CAP_JIT-gated -- see the syscall.h note;
 // releasing memory you already own is not an exercise of the emit authority,
 // and gating it would turn a capability expiry into a leak.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va) {
     if (!p)                                          return -T_E_INVAL;
     if (writer_va & (PAGE_SIZE - 1))                 return -T_E_INVAL;
@@ -7855,6 +8416,7 @@ static s64 sys_jit_destroy_handler(u64 writer_va) {
 // invalidate by the direct-map VA reaches the exec alias's lines only on a PIPT
 // I-cache, so on any other arch_icache_sync_range invalidates the whole I-cache
 // (Linux's sync_icache_aliases, which publishes user text the same way).
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_icache_sync_for_proc(struct Proc *p, u64 vaddr, u64 length) {
     if (!p)                                          return -T_E_INVAL;
     if (length == 0)                                 return -T_E_INVAL;
@@ -7918,7 +8480,7 @@ s64 sys_icache_sync_for_proc(struct Proc *p, u64 vaddr, u64 length) {
         done += chunk;
     }
 
-    // Dropped outside vma_lock. If a sibling destroyed the region while we
+    // Dropped outside as->lock. If a sibling destroyed the region while we
     // synced, this is the last reference and frees it here -- correct, and the
     // reason the ref was taken at all.
     burrow_unref(b);
@@ -7952,6 +8514,7 @@ static s64 sys_icache_sync_space_handler(void) {
 
 // SYS_WEFT_SHARE: register the caller's ANON ring Burrow (mapped whole at
 // ring_va, RW / no-exec) as a per-flow ring + mint a share_id. The netd side.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     if (!p)                                          return -1;
     // Weft-7 F1: gate the share to the NIC-owning driver tier (CAP_HW_CREATE).
@@ -7978,12 +8541,19 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     u64 ring_size = (ring_size_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
 
     // Resolve ring_va -> the caller's ANON ring Burrow, validate, and take a
-    // TEMPORARY ref so v survives the gap between dropping vma_lock and
+    // TEMPORARY ref so v survives the gap between dropping as->lock and
     // weft_share_register taking its own (registration) ref -- a multi-thread
     // netd could SYS_BURROW_DETACH the ring concurrently in that window.
     spin_lock(&p->as->lock);
     struct Vma *vma = vma_lookup(p, ring_va);
     if (!vma || vma->burrow == NULL || vma->vaddr_start != ring_va) {
+        spin_unlock(&p->as->lock);
+        return -1;
+    }
+    // A private Loom ring's pages submit operations as its creator, so no other
+    // Proc may ever map them -- the reason fork omits them, too. Its Burrow is
+    // plain ANON, so the type gate below would admit it.
+    if (vma->flags & VMA_FLAG_PRIVATE_RING) {
         spin_unlock(&p->as->lock);
         return -1;
     }
@@ -8141,7 +8711,7 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
 
 // SYS_WEFT_MAP: lazily map a /net data fd's per-flow ring into the caller. The
 // guest side.
-s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
+static s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
     if (!p) return -1;
 
     struct Handle dh;
@@ -8179,7 +8749,7 @@ s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
 
 // SYS_WEFT_UNSHARE: disarm one of the caller's own un-claimed shares (G-2 --
 // the retire/reweave NoStaleMap disarm + the #289 minted-but-unclaimed GC).
-s64 sys_weft_unshare_for_proc(struct Proc *p, u64 share_id) {
+static s64 sys_weft_unshare_for_proc(struct Proc *p, u64 share_id) {
     if (!p) return -1;
     // The same driver-tier gate as SYS_WEFT_SHARE (Weft-7 F1); the owner check
     // inside weft_share_unregister is the real authority -- only the
@@ -8204,7 +8774,7 @@ static s64 sys_weft_unshare_handler(u64 share_id) {
 static s64 sys_weft_map_handler(u64 data_fd_raw, u64 hint_va) {
     struct Thread *t = current_thread();
     if (!t || !t->proc)                              return -1;
-    return sys_weft_map_for_proc(t->proc, (hidx_t)data_fd_raw, hint_va);
+    return sys_weft_map_for_proc(t->proc, sys_hidx_arg(data_fd_raw), hint_va);
 }
 
 // =============================================================================
@@ -8214,14 +8784,16 @@ static s64 sys_weft_map_handler(u64 data_fd_raw, u64 hint_va) {
 // SQE dispatch + the submit-time pin + the CQE post (SYS_LOOM_ENTER) are Loom-3.
 // =============================================================================
 
-int sys_loom_setup_for_proc(struct Proc *p, u32 entries, u32 flags,
-                            struct loom_params *out, hidx_t *out_fd) {
-    if (!p || !out || !out_fd)                       return -1;
+VISIBLE_IF_KERNEL_TESTS
+int sys_loom_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
+                                 struct loom_params *out, hidx_t *out_fd,
+                                 struct Loom **out_l) {
+    if (!p || !out || !out_fd || !out_l)             return -T_E_INVAL;
     // Loom-4c accepts LOOM_SETUP_SQPOLL; LOOM_SETUP_CQSIZE (caller-chosen cq)
     // is still reserved until its sub-chunk lands, so reject it + any unknown bit.
-    if (flags & ~LOOM_SETUP_SQPOLL)                  return -1;
-    if (entries == 0 || entries > LOOM_MAX_ENTRIES)  return -1;
-    if ((entries & (entries - 1u)) != 0)             return -1;  // power of two
+    if (flags & ~LOOM_SETUP_SQPOLL)                  return -T_E_INVAL;
+    if (entries == 0 || entries > LOOM_MAX_ENTRIES)  return -T_E_INVAL;
+    if ((entries & (entries - 1u)) != 0)             return -T_E_INVAL;  // power of two
 
     // io_uring default: CQ twice the SQ. `entries` is a power of two <=
     // LOOM_MAX_ENTRIES, so cq_entries is a power of two <= 2*LOOM_MAX_ENTRIES.
@@ -8240,23 +8812,24 @@ int sys_loom_setup_for_proc(struct Proc *p, u32 entries, u32 flags,
     // slot while mapping_count keeps the ring VMA alive), so WITHOUT this charge
     // a non-TCB Proc accumulates uncharged anon up to the physical cliff,
     // defeating the per-Proc page cap. Charge ring_size's pages here (under the
-    // same vma_lock as the map -> exact); relief comes from SYS_BURROW_DETACH on
+    // same as->lock as the map -> exact); relief comes from SYS_BURROW_DETACH on
     // the ring VA (the ring is a normal VMA in the burrow window, so the existing
     // detach uncharge fires) or vma_drain at exit. The close-without-detach
     // accumulation therefore hits the budget (or the pool) instead of RAM.
     // #106: the buddy-rounded occupancy. loom_create's ring Burrow is an
     // ordinary burrow_create_anon, and ring_size is page-rounded but NOT
     // power-of-two rounded (it is the sum of four 64-aligned regions), so a
-    // 3-page ring occupies 4. The ring is detached through the ordinary
-    // SYS_BURROW_DETACH path, whose ANON arm recomputes burrow_backing_pages
-    // from the exact-matched VMA length -- the same ring_size -- so charge and
-    // refund agree.
+    // 3-page ring occupies 4. That occupancy is what the ring's charge record
+    // carries, and the record -- never a size recomputed at a detach -- is what
+    // the drop that frees the ring claims back: loom_free's, or the detach of a
+    // mapping that outlived the Loom.
     u32 ring_pages = (u32)burrow_backing_pages((size_t)l->ring_size);
+    u32 ring_size  = l->ring_size;
 
     // Map the ring RW into the burrow-attach window. burrow_map takes its OWN
     // mapping_count ref (vma_alloc -> burrow_acquire_mapping); the Loom keeps
     // its handle_count ref, so the ring stays alive while EITHER side holds it
-    // (the #847 dual-refcount). vma_find_gap + burrow_map under one vma_lock so
+    // (the #847 dual-refcount). vma_find_gap + burrow_map under one as->lock so
     // a sibling thread cannot claim the same gap.
     spin_lock(&p->as->lock);
     u64 vaddr;
@@ -8264,20 +8837,36 @@ int sys_loom_setup_for_proc(struct Proc *p, u32 entries, u32 flags,
                      EXEC_USER_BURROW_TOP, &vaddr) != 0) {
         spin_unlock(&p->as->lock);
         loom_unref(l);
-        return -1;
+        return -T_E_NOMEM;
     }
     if (!proc_page_charge(p, ring_pages)) {
         spin_unlock(&p->as->lock);
         loom_unref(l);
-        return -1;                                   // over the per-Proc page cap
+        return -T_E_NOMEM;                           // over the per-Proc page cap
     }
     if (burrow_map(p, l->ring, vaddr, (size_t)l->ring_size, VMA_PROT_RW) != 0) {
         proc_page_uncharge(p, ring_pages);
         spin_unlock(&p->as->lock);
         loom_unref(l);
-        return -1;
+        return -T_E_NOMEM;
     }
+    // #130/#131: bind the I-32 charge ledger in the SAME hold as the charge and
+    // the map, so the charge follows the ring Burrow from the instant a sibling
+    // thread can reach the mapping (the lock drops just below). Every later
+    // failure path then settles by CLAIM: whichever drop frees the ring --
+    // loom_free's, or a detach of a mapping that outlived the Loom -- refunds
+    // it, exactly once. Refunding explicitly there instead was wrong whenever
+    // the mapping survived the rollback (a sibling that trims or splits it
+    // defeats an exact-geometry unmap): the pages stayed resident, refunded,
+    // with no record left for their final drop to settle.
+    l->owner      = p;
+    l->owner_pid  = p->pid;
+    l->ring_pages = ring_pages;
+    burrow_charge_record(l->ring, p, ring_pages);
     spin_unlock(&p->as->lock);
+#ifdef KERNEL_TESTS
+    loom_setup_mapped_for_test(p, vaddr);
+#endif
 
     // Loom-4c: spawn the SQPOLL poll-thread BEFORE installing the handle, so
     // every failure path below reclaims it through loom_unref -> loom_free's
@@ -8286,72 +8875,45 @@ int sys_loom_setup_for_proc(struct Proc *p, u32 entries, u32 flags,
     // skipped the join there. The kthread immediately parks (no SQEs yet).
     if (flags & LOOM_SETUP_SQPOLL) {
         // The F1 thread-budget charge FIRST: the kthread counts against
-        // this Proc's PROC_THREAD_MAX (its worker, whoever runs it). A
+        // this Proc's thread budget (its worker, whoever runs it). A
         // refusal here is the I-32 floor working, same as the page charge
         // above. loom_unref -> loom_free settles the charge via
         // sqpoll_charged on every later path, including a start failure.
-        // thread_count counts the Proc's exited peers until they are freed,
-        // so free them first, as both thread-create arms do. Only a thread of
-        // p may (a test passes a fixture Proc that runs no thread).
-        if (p == current_thread()->proc) proc_reap_exited_threads();
         if (!proc_sqpoll_charge(p)) {
-            spin_lock(&p->as->lock);
-            unmap_if_still_ours(p, l->ring, vaddr, (size_t)l->ring_size);
-            proc_page_uncharge(p, ring_pages);
-            spin_unlock(&p->as->lock);
+            (void)sys_loom_ring_detach(p, l, vaddr, ring_size);
             loom_unref(l);
-            return -1;
+            return -T_E_AGAIN;                       // as a thread create over the cap
         }
-        l->sqpoll_owner = p;
         l->sqpoll_charged = true;
-        if (loom_start_sqpoll(l) != 0) {
-            spin_lock(&p->as->lock);
-            unmap_if_still_ours(p, l->ring, vaddr, (size_t)l->ring_size);
-            proc_page_uncharge(p, ring_pages);       // #65: the ring VMA freed
-            spin_unlock(&p->as->lock);
+        int src = loom_start_sqpoll(l, p);
+        if (src != 0) {
+            (void)sys_loom_ring_detach(p, l, vaddr, ring_size);
             loom_unref(l);
-            return -1;
+            return src;
         }
     }
 
     // Install the handle. It ADOPTS the Loom's creation refcount (=1): a later
     // handle_close -> handle_release_obj(KOBJ_LOOM) -> loom_unref drops it. On
-    // alloc failure, unmap + loom_unref fully reclaims (handle_count to 0 via
-    // loom_free's burrow_unref -- which first JOINS any spawned SQPOLL kthread --
-    // mapping_count to 0 via burrow_unmap).
+    // alloc failure, the ring detach + loom_unref fully reclaim (handle_count to
+    // 0 via loom_free's settled drop -- which first JOINS any spawned SQPOLL
+    // kthread -- mapping_count to 0 via the detach).
     //
     // The instant the handle is installed a sibling thread can close it, and that
-    // close drops the only reference and frees the Loom synchronously. Everything
-    // below still touches l, so hold a reference of our own until the end.
+    // close drops the only reference and frees the Loom synchronously. So the
+    // caller gets a reference of its own, taken before the install: everything
+    // below, and the caller's rollback, still touch l.
     loom_ref(l);
     hidx_t fd = handle_alloc(p, KOBJ_LOOM, RIGHT_READ | RIGHT_WRITE, l);
     if (fd < 0) {
-        spin_lock(&p->as->lock);
-        unmap_if_still_ours(p, l->ring, vaddr, (size_t)l->ring_size);
-        proc_page_uncharge(p, ring_pages);           // #65: the ring VMA freed
-        spin_unlock(&p->as->lock);
+        (void)sys_loom_ring_detach(p, l, vaddr, ring_size);
         loom_unref(l);
         loom_unref(l);
-        return -1;
+        return -T_E_MFILE;
     }
 #ifdef KERNEL_TESTS
     loom_setup_installed_for_test(p, fd);
 #endif
-
-    // #130: bind the I-32 charge ledger. Deliberately LAST -- after the final
-    // failure path -- so it marks a fully-constructed Loom. Every rollback
-    // above uncharges explicitly and then loom_unref's a Loom whose owner is
-    // still NULL, so loom_free's uncharge cannot double-refund them. From here
-    // on the Loom owns the settlement: whichever of {the ring VA's detach,
-    // loom_free} frees the pages does the single uncharge.
-    l->owner      = p;
-    l->owner_pid  = p->pid;
-    l->ring_pages = ring_pages;
-    // #131/#132: and stamp the payer on the ring itself, so loom_free settles
-    // by CLAIM rather than by trusting ring_pages. That makes the ring's refund
-    // exactly-once against the ring VA's detach (which claims the same record)
-    // instead of resting on the argument that the two can never both free it.
-    burrow_charge_record(l->ring, p, ring_pages);
 
     out->flags         = flags;   // echo the granted setup flags (LOOM_SETUP_SQPOLL)
     out->sq_entries    = l->sq_entries;
@@ -8368,21 +8930,36 @@ int sys_loom_setup_for_proc(struct Proc *p, u32 entries, u32 flags,
     out->_resv0        = 0;
     out->_resv1[0] = out->_resv1[1] = out->_resv1[2] = out->_resv1[3] = 0;
     *out_fd = fd;
-    loom_unref(l);   // may free it, if the fd is already closed; l is not touched again
+    *out_l  = l;
     return 0;
 }
 
+#ifdef KERNEL_TESTS
+int sys_loom_setup_for_proc(struct Proc *p, u32 entries, u32 flags,
+                            struct loom_params *out, hidx_t *out_fd) {
+    struct Loom *l = NULL;
+    int rc = sys_loom_setup_held_for_proc(p, entries, flags, out, out_fd, &l);
+    if (rc == 0) loom_unref(l);   // may free it, if the fd is already closed
+    return rc;
+}
+#endif // KERNEL_TESTS
+
+VISIBLE_IF_KERNEL_TESTS
 int sys_loom_register_for_proc(struct Proc *p, hidx_t loom_fd, u32 op,
                                const hidx_t *fds, u32 n) {
     if (!p)                            return -T_E_INVAL;
-    if (op != LOOM_REGISTER_HANDLES)   return -T_E_INVAL;   // BUFFERS: its own entry
+    if (op != LOOM_REGISTER_HANDLES)   return -T_E_INVAL;   // BUFFERS has its own entry
     if (n > LOOM_MAX_REG_HANDLES)      return -T_E_INVAL;
     if (n > 0 && !fds)                 return -T_E_INVAL;
 
+    // A dead or foreign descriptor is -EBADF, as on the private route: a client
+    // tells a ring closed under it from its own error by this answer.
     struct Handle lh;
     if (handle_get(p, loom_fd, &lh) != 0)  return -T_E_BADF;
-    if (lh.kind != KOBJ_LOOM)              { handle_put(&lh); return -T_E_INVAL; }
+    if (lh.kind != KOBJ_LOOM)              { handle_put(&lh); return -T_E_BADF; }
     struct Loom *l = (struct Loom *)lh.obj;
+    // A private ring names its services through registered targets instead.
+    if (loom_is_private(l))                { handle_put(&lh); return -T_E_OPNOTSUPP; }
 
     // Resolve each fd -> KOBJ_SPOOR, taking the table's OWN ref + snapshotting
     // rights. handle_get holds a ref under the table lock; we spoor_ref a
@@ -8392,15 +8969,11 @@ int sys_loom_register_for_proc(struct Proc *p, hidx_t loom_fd, u32 op,
     struct Spoor *spoors[LOOM_MAX_REG_HANDLES];
     rights_t      rights[LOOM_MAX_REG_HANDLES];
     u32 got = 0;
-    int rc  = -T_E_BADF;
+    int rc = -T_E_BADF;   // a listed descriptor names nothing, or not a Spoor
     for (u32 i = 0; i < n; i++) {
         struct Handle sh;
         if (handle_get(p, fds[i], &sh) != 0)   goto rollback;
-        if (sh.kind != KOBJ_SPOOR) {
-            handle_put(&sh);
-            rc = -T_E_INVAL;
-            goto rollback;
-        }
+        if (sh.kind != KOBJ_SPOOR)             { handle_put(&sh); goto rollback; }
         spoor_ref((struct Spoor *)sh.obj);
         spoors[got] = (struct Spoor *)sh.obj;
         rights[got] = sh.rights;
@@ -8423,6 +8996,7 @@ rollback:
     return rc;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
                                        const struct loom_buf_reg *bufs, u32 n) {
     if (!p)                            return -T_E_INVAL;
@@ -8431,51 +9005,121 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
 
     struct Handle lh;
     if (handle_get(p, loom_fd, &lh) != 0)  return -T_E_BADF;
-    if (lh.kind != KOBJ_LOOM)              { handle_put(&lh); return -T_E_INVAL; }
+    if (lh.kind != KOBJ_LOOM)              { handle_put(&lh); return -T_E_BADF; }
     struct Loom *l = (struct Loom *)lh.obj;
 
     // handle_get holds a ref on the Loom across the call (the #844 by-value
     // snapshot with the obj ref held, table lock released), so loom_free cannot
-    // run while loom_register_buffers walks p->vma_lock -- no lock nesting between
-    // the handle-table lock and p->vma_lock.
-    int rc = loom_register_buffers(l, p, bufs, n);
+    // run while loom_register_buffers walks p->as->lock -- no lock nesting between
+    // the handle-table lock and p->as->lock.
+    int rc = loom_is_private(l) ? loom_private_register_buffers_routed(l, p, bufs, n)
+                                : loom_register_buffers(l, p, bufs, n);
     handle_put(&lh);
     return rc;
 }
 
-void sys_loom_setup_rollback(struct Proc *p, hidx_t fd, u64 ring_va, u32 ring_size) {
-    (void)handle_close(p, fd);
-    // Not burrow_unmap: that drops the mapping with no payer, so when it is the
-    // final drop the ring's charge record dies unrefunded.
-    (void)sys_burrow_detach_for_proc(p, ring_va, ring_size);
+bool sys_loom_ring_detach(struct Proc *p, struct Loom *l, u64 ring_va, u32 ring_size) {
+    struct Burrow *dead = NULL;
+    bool detached = false;
+    spin_lock(&p->as->lock);
+    // The exact mapping setup made, decided in the hold that removes it: a range
+    // detach would remove whatever a sibling thread mapped there since. Not
+    // burrow_unmap either: that drops the mapping with no payer, so when it is
+    // the final drop the ring's charge record dies unrefunded.
+    struct Vma *v = vma_lookup_in(p->as, ring_va);
+    if (v && v->burrow == l->ring && v->vaddr_start == ring_va &&
+        v->vaddr_end == ring_va + (u64)ring_size)
+        detached = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
+                                       ring_va, ring_size, 0, &dead) == 0;
+    spin_unlock(&p->as->lock);
+    burrow_free_deferred(dead);
+    return detached;
+}
+
+VISIBLE_IF_KERNEL_TESTS
+void sys_loom_setup_rollback(struct Proc *p, hidx_t fd, struct Loom *l,
+                             u64 ring_va, u32 ring_size) {
+    (void)handle_close_obj(p, fd, KOBJ_LOOM, l);
+    (void)sys_loom_ring_detach(p, l, ring_va, ring_size);
+    loom_unref(l);
 }
 
 static s64 sys_loom_setup_handler(u64 entries_raw, u64 params_va) {
     struct Thread *t = current_thread();
-    if (!t || !t->proc)                              return -1;
+    if (!t || !t->proc)                              return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!sys_validate_user_buf(params_va, sizeof(struct loom_params))) return -1;
+    if (entries_raw > 0xffffffffull)                 return -T_E_INVAL;
+    if (!sys_validate_user_buf(params_va, sizeof(struct loom_params))) return -T_E_FAULT;
 
     // Read the one IN field (params.flags, u32 at offset 0); the rest is OUT.
     u8 fb[4];
     for (int i = 0; i < 4; i++)
-        if (uaccess_load_u8(params_va + (u64)i, &fb[i]) != 0) return -1;
+        if (uaccess_load_u8(params_va + (u64)i, &fb[i]) != 0) return -T_E_FAULT;
     u32 flags = (u32)fb[0] | ((u32)fb[1] << 8) | ((u32)fb[2] << 16) | ((u32)fb[3] << 24);
 
     struct loom_params kp;
     hidx_t fd;
-    if (sys_loom_setup_for_proc(p, (u32)entries_raw, flags, &kp, &fd) != 0) return -1;
+    struct Loom *l = NULL;
+    // The private service bits route to their own inner, which reports an errno
+    // (-EOPNOTSUPP in every image built without the qualification lever).
+    bool private_ring = (flags & (LOOM_SETUP_PRIVATE_SERVICE | LOOM_SETUP_SERVICE_BUFFERS)) != 0;
+    int rc = private_ring
+        ? loom_private_setup_held_for_proc(p, (u32)entries_raw, flags, &kp, &fd, &l)
+        : sys_loom_setup_held_for_proc(p, (u32)entries_raw, flags, &kp, &fd, &l);
+    if (rc != 0) return rc;
 
     // Copy the geometry back. A fault mid-writeback fully rolls back the setup,
     // so a faulting caller never leaks a ring -- or its charge -- it cannot see.
+    // The descriptor is already published, so a sibling thread may have closed
+    // and reused its number, or remapped the ring's VA: the reference held here
+    // is what lets the rollback undo only what is still this ring.
     const u8 *src = (const u8 *)&kp;
     for (u64 i = 0; i < sizeof(struct loom_params); i++) {
         if (uaccess_store_u8(params_va + i, src[i]) != 0) {
-            sys_loom_setup_rollback(p, fd, kp.ring_va, kp.ring_size);
-            return -1;
+            sys_loom_setup_rollback(p, fd, l, kp.ring_va, kp.ring_size);
+            return -T_E_FAULT;
         }
     }
+    loom_unref(l);
     return (s64)fd;
+}
+
+// The caller's record, for a private register op's result copyout.
+struct loom_record_user { u64 va; };
+static int loom_record_copyout_user(void *ctx, u32 offset, const void *src, u32 len) {
+    u64 base = ((const struct loom_record_user *)ctx)->va;
+    const u8 *b = (const u8 *)src;
+    for (u32 i = 0; i < len; i++)
+        if (uaccess_store_u8(base + offset + i, b[i]) != 0) return -T_E_FAULT;
+    return 0;
+}
+
+// Register ops 2..9: one versioned record, copied into kernel memory exactly
+// once at the size its op fixes, then never read from the user again.
+static s64 sys_loom_register_private(struct Proc *p, hidx_t loom_fd, u32 op,
+                                     u64 arg_va, u64 nargs_raw) {
+    if (!loom_private_routed())                      return -T_E_OPNOTSUPP;
+    u32 size = loom_private_record_size(op);
+    if (nargs_raw != 1 || !arg_va || !size)          return -T_E_INVAL;
+    if (!sys_validate_user_buf(arg_va, size))        return -T_E_FAULT;
+    struct Handle lh;
+    if (handle_get(p, loom_fd, &lh) != 0)            return -T_E_BADF;
+    if (lh.kind != KOBJ_LOOM)                        { handle_put(&lh); return -T_E_BADF; }
+    // REAP, ABORT, QUERY and RETURN fit here, so memory cannot refuse what lets go of it.
+    u64 small[8];
+    u8 *record = size <= sizeof(small) ? (u8 *)small : kmalloc(size, KP_ZERO);
+    if (!record)                                     { handle_put(&lh); return -T_E_NOMEM; }
+    int rc = 0;
+    for (u32 i = 0; i < size && !rc; i++)
+        if (uaccess_load_u8(arg_va + i, &record[i]) != 0) rc = -T_E_FAULT;
+    if (!rc) {
+        struct loom_record_user ctx = { .va = arg_va };
+        rc = loom_private_register_record((struct Loom *)lh.obj, p, op, record,
+                                          loom_record_copyout_user, &ctx);
+    }
+    if (record != (u8 *)small) kfree(record);
+    handle_put(&lh);
+    return rc;
 }
 
 // Every refusal is a negative errno (LOOM.md 8.1): -EBADF for a loom_fd or
@@ -8486,11 +9130,18 @@ static s64 sys_loom_register_handler(u64 loom_fd_raw, u64 op_raw,
     struct Thread *t = current_thread();
     if (!t || !t->proc)                              return -T_E_INVAL;
     struct Proc *p = t->proc;
+    if (op_raw > 0xffffffffull)                      return -T_E_INVAL;
     u32 op = (u32)op_raw;
-    u32 n  = (u32)nargs_raw;
+    hidx_t loom_fd = sys_hidx_arg(loom_fd_raw);
+
+    // nargs is checked at full width on both routes: != 1 here, against the cap
+    // below.
+    if (loom_private_register_op(op))
+        return sys_loom_register_private(p, loom_fd, op, arg_va, nargs_raw);
 
     if (op == LOOM_REGISTER_HANDLES) {
-        if (n > LOOM_MAX_REG_HANDLES)                return -T_E_INVAL;
+        if (nargs_raw > LOOM_MAX_REG_HANDLES)        return -T_E_INVAL;
+        u32 n = (u32)nargs_raw;
         hidx_t fds[LOOM_MAX_REG_HANDLES];
         if (n > 0) {
             if (!sys_validate_user_buf(arg_va, (u64)n * sizeof(u32))) return -T_E_FAULT;
@@ -8503,12 +9154,12 @@ static s64 sys_loom_register_handler(u64 loom_fd_raw, u64 op_raw,
                 fds[i] = (hidx_t)v;
             }
         }
-        return (s64)sys_loom_register_for_proc(p, (hidx_t)loom_fd_raw, op,
-                                               n > 0 ? fds : NULL, n);
+        return (s64)sys_loom_register_for_proc(p, loom_fd, op, n > 0 ? fds : NULL, n);
     }
 
     if (op == LOOM_REGISTER_BUFFERS) {
-        if (n > LOOM_MAX_REG_BUFFERS)                return -T_E_INVAL;
+        if (nargs_raw > LOOM_MAX_REG_BUFFERS)        return -T_E_INVAL;
+        u32 n = (u32)nargs_raw;
         struct loom_buf_reg bufs[LOOM_MAX_REG_BUFFERS];
         if (n > 0) {
             if (!sys_validate_user_buf(arg_va, (u64)n * sizeof(struct loom_buf_reg)))
@@ -8529,24 +9180,26 @@ static s64 sys_loom_register_handler(u64 loom_fd_raw, u64 op_raw,
                 bufs[i].len = len;
             }
         }
-        return (s64)sys_loom_register_buffers_for_proc(p, (hidx_t)loom_fd_raw,
-                                                       n > 0 ? bufs : NULL, n);
+        return (s64)sys_loom_register_buffers_for_proc(p, loom_fd, n > 0 ? bufs : NULL, n);
     }
 
     return -T_E_INVAL;   // unknown register op
 }
 
+VISIBLE_IF_KERNEL_TESTS
 int sys_loom_enter_for_proc(struct Proc *p, hidx_t loom_fd, u32 to_submit,
                             u32 min_complete, u32 flags) {
-    if (!p) return -1;
+    if (!p) return -T_E_INVAL;
     // handle_get holds a loom ref (loom_ref via handle_acquire_obj) for the whole
     // call, so loom_free cannot run concurrently with loom_enter -- the reap +
     // any submit run against a live ring; the abandon-before-free quiesce only
     // happens once this ref (and the table's) drop. handle_put drops it after.
     struct Handle lh;
-    if (handle_get(p, loom_fd, &lh) != 0)  return -1;
-    if (lh.kind != KOBJ_LOOM)              { handle_put(&lh); return -1; }
-    int rc = loom_enter((struct Loom *)lh.obj, to_submit, min_complete, flags);
+    if (handle_get(p, loom_fd, &lh) != 0)  return -T_E_BADF;
+    if (lh.kind != KOBJ_LOOM)              { handle_put(&lh); return -T_E_BADF; }
+    struct Loom *l = (struct Loom *)lh.obj;
+    int rc = loom_is_private(l) ? loom_private_enter(l, p, to_submit, min_complete, flags)
+                                : loom_enter(l, to_submit, min_complete, flags);
     handle_put(&lh);
     return rc;
 }
@@ -8554,8 +9207,10 @@ int sys_loom_enter_for_proc(struct Proc *p, hidx_t loom_fd, u32 to_submit,
 static s64 sys_loom_enter_handler(u64 loom_fd_raw, u64 to_submit_raw,
                                   u64 min_complete_raw, u64 flags_raw) {
     struct Thread *t = current_thread();
-    if (!t || !t->proc)                              return -1;
-    return (s64)sys_loom_enter_for_proc(t->proc, (hidx_t)loom_fd_raw,
+    if (!t || !t->proc)                              return -T_E_INVAL;
+    if ((to_submit_raw | min_complete_raw | flags_raw) > 0xffffffffull)
+        return -T_E_INVAL;
+    return (s64)sys_loom_enter_for_proc(t->proc, sys_hidx_arg(loom_fd_raw),
                                         (u32)to_submit_raw, (u32)min_complete_raw,
                                         (u32)flags_raw);
 }
@@ -8569,14 +9224,16 @@ static s64 sys_torpor_wait_handler(u64 addr_va, u64 expected_raw,
                                    u64 timeout_us_raw) {
     struct Thread *t = current_thread();
     if (!t)                                          return TORPOR_ERR_EINVAL;
-    return sys_torpor_wait_for_proc(t->proc, addr_va,
-                                    (u32)expected_raw,
+    u32 expected = 0;
+    if (!sys_word32_arg(expected_raw, &expected))    return TORPOR_ERR_EINVAL;
+    return sys_torpor_wait_for_proc(t->proc, addr_va, expected,
                                     (s64)timeout_us_raw);
 }
 
 static s64 sys_torpor_wake_handler(u64 addr_va, u64 count_raw) {
     struct Thread *t = current_thread();
     if (!t)                                          return TORPOR_ERR_EINVAL;
+    if (count_raw > 0xffffffffull)                   return TORPOR_ERR_EINVAL;
     return sys_torpor_wake_for_proc(t->proc, addr_va, (u32)count_raw);
 }
 
@@ -8615,8 +9272,8 @@ static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) 
     bool cloexec = (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0;
     if (old >= (u64)PROC_HANDLE_MAX) return -(s64)T_E_BADF;
     if (flags & SYS_HANDLE_DUP_LOWEST) {
-        hidx_t floor = target >= (u64)PROC_HANDLE_MAX ? PROC_HANDLE_MAX
-                                                      : (hidx_t)target;
+        // width: the arm that narrows runs only below PROC_HANDLE_MAX
+        hidx_t floor = target >= (u64)PROC_HANDLE_MAX ? PROC_HANDLE_MAX : (hidx_t)target;
         return handle_dup_posix_checked(p, (hidx_t)old, floor, cloexec);
     }
     if (target >= (u64)PROC_HANDLE_MAX) return -(s64)T_E_BADF;
@@ -8643,19 +9300,20 @@ static s64 sys_handle_dup_to_handler(u64 old, u64 target, u64 flags) {
 }
 
 #ifdef KERNEL_TESTS
-s64 sys_handle_flags_get_for_test(struct Proc *p, u64 h);
 s64 sys_handle_flags_get_for_test(struct Proc *p, u64 h) {
     return sys_handle_flags_get_in(p, h);
 }
-s64 sys_handle_flags_set_for_test(struct Proc *p, u64 h, u64 flags);
+#endif // KERNEL_TESTS
+#ifdef KERNEL_TESTS
 s64 sys_handle_flags_set_for_test(struct Proc *p, u64 h, u64 flags) {
     return sys_handle_flags_set_in(p, h, flags);
 }
-s64 sys_handle_dup_to_for_test(struct Proc *p, u64 old, u64 target, u64 flags);
+#endif // KERNEL_TESTS
+#ifdef KERNEL_TESTS
 s64 sys_handle_dup_to_for_test(struct Proc *p, u64 old, u64 target, u64 flags) {
     return sys_handle_dup_to_in(p, old, target, flags);
 }
-#endif
+#endif // KERNEL_TESTS
 
 static s64 sys_dup_handler(u64 hraw, u64 new_rights_raw) {
     struct Thread *t = current_thread();
@@ -8665,7 +9323,7 @@ static s64 sys_dup_handler(u64 hraw, u64 new_rights_raw) {
     // handle_dup validates rights subset internally; the static_assert
     // on RIGHT_ALL bounds the legal bit-set range.
     if (new_rights_raw & ~(u64)RIGHT_ALL)             return -1;
-    hidx_t nh = handle_dup(p, (hidx_t)hraw, (rights_t)new_rights_raw);
+    hidx_t nh = handle_dup(p, sys_hidx_arg(hraw), (rights_t)new_rights_raw);
     return (s64)nh;
 }
 
@@ -8716,6 +9374,7 @@ static s64 sys_dup_handler(u64 hraw, u64 new_rights_raw) {
 // table keys on the mount point's (dc, devno, qid.path) identity, extracted
 // inside territory.c::mount, which retains the mountpoint Spoor (its own ref)
 // only as the covered member of a union the mount starts.
+VISIBLE_IF_KERNEL_TESTS
 int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
                        struct Spoor *mountpoint, u32 flags) {
     if (!p)                                          return -1;
@@ -8770,6 +9429,7 @@ int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
 // Inner — testable kernel-internally. Returns 0 on success, -T_E_INVAL if no
 // entry matches the mount point's identity (nothing is mounted there; Linux's
 // umount2 answer).
+VISIBLE_IF_KERNEL_TESTS
 int sys_unmount_for_proc(struct Proc *p, struct Spoor *mountpoint) {
     if (!p)                                          return -1;
     if (!p->territory)                               return -1;
@@ -8851,7 +9511,7 @@ static s64 sys_mount_handler(u64 path_va, u64 path_len_raw,
     struct Spoor *mp = sys_resolve_mountpoint(p, path_va, path_len_raw, &rc);
     if (!mp)                                          return rc;
 
-    rc = (s64)sys_mount_for_proc(p, (hidx_t)source_fd_raw, mp, (u32)flags_raw);
+    rc = (s64)sys_mount_for_proc(p, sys_hidx_arg(source_fd_raw), mp, (u32)flags_raw);
     // territory.c::mount copied mp's identity (and took its own ref where it
     // keeps mp as a union's covered member) -- release ours.
     spoor_clunk(mp);
@@ -8885,6 +9545,7 @@ static s64 sys_unmount_handler(u64 path_va, u64 path_len_raw) {
 
 // SYS_MLOCKALL — pin pages. CAP_LOCK_PAGES required. Sets PROC_FLAG_MLOCKED.
 // v1.0 has no swap; the flag is forward-compat scaffolding.
+VISIBLE_IF_KERNEL_TESTS
 int sys_mlockall_for_proc(struct Proc *p, u32 flags) {
     if (!p)                                          return -1;
     (void)flags;       // unused at v1.0; reserved for MCL_CURRENT/MCL_FUTURE
@@ -8909,6 +9570,7 @@ static s64 sys_mlockall_handler(u64 flags_raw) {
 
 // SYS_SET_DUMPABLE — the EXTRACTION seal (PROC_FLAG_NODUMP; DEBUG-FS-DESIGN 3.2).
 // One-way to 0. Setting to 1 from a Proc that already has PROC_FLAG_NODUMP is REFUSED.
+VISIBLE_IF_KERNEL_TESTS
 int sys_set_dumpable_for_proc(struct Proc *p, u32 dumpable) {
     if (!p)                                          return -1;
     if (dumpable == 0) {
@@ -8935,6 +9597,7 @@ static s64 sys_set_dumpable_handler(u64 dumpable_raw) {
 
 // SYS_SET_TRACEABLE — the CONTROL seal (PROC_FLAG_NOTRACE; DEBUG-FS-DESIGN 3.2).
 // One-way to 0.
+VISIBLE_IF_KERNEL_TESTS
 int sys_set_traceable_for_proc(struct Proc *p, u32 traceable) {
     if (!p)                                          return -1;
     if (traceable == 0) {
@@ -8992,9 +9655,8 @@ static s64 sys_explicit_bzero_handler(u64 buf_va, u64 len) {
 // the per-byte loop, and 4 KiB of entropy per call needs no bulk path).
 //
 // CSPRNG-seeded check (C-15): if kern_random_seeded() is false, returns
-// -1 immediately. The GRND_NONBLOCK flag is effectively v1.0's only
-// mode — v1.x adds a real blocking primitive if/when software-CSPRNG
-// mixing introduces an unseeded state.
+// -1 immediately. No caller can see it: the boot refuses userspace on an
+// unseeded pool (PORTABILITY.md section 6), so no blocking primitive is owed.
 static s64 sys_getrandom_handler(u64 buf_va, u64 len, u64 flags_raw) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
@@ -9116,8 +9778,8 @@ static void sys_spawn_thunk(void *arg) {
 // spoor_unref: a sibling thread may close the fd while the spawn is in flight,
 // making this drop the LAST ref, and the Dev's close hook (the console drain's
 // disarm, a pipe's EOF, a SrvConn teardown, a 9P fid clunk) must run then
-// (shed audit r4 F1; aux's H6). Non-static for devdev.spawn_unbump_runs_close.
-void sys_spawn_unbump_fds(struct Proc *p, struct Spoor *const *bumped, u32 n);
+// (shed audit r4 F1; aux's H6).
+VISIBLE_IF_KERNEL_TESTS
 void sys_spawn_unbump_fds(struct Proc *p, struct Spoor *const *bumped, u32 n) {
     for (u32 j = 0; j < n; j++) handle_endow_drop(p, bumped[j]);
 }
@@ -9158,15 +9820,22 @@ static int sys_bump_inherit_fds(struct Proc *p, const u32 *fds, u32 fd_count,
 // old SYS_SPAWN_BLOB_MAX 1-MiB cap is gone; only EXEC_FILE_MAX sanity-bounds the
 // stat'd size). Runs in the parent's context (its Territory), like Unix exec.
 // Returns the pinned Spoor (caller spoor_clunks) + *size_out, or NULL on any
-// failure. Exported for the kernel-internal #58 tests.
+// failure.
+// *errp (OPTIONAL) is why, as a T_E_* code: the walk's own reason (ENOENT only for a
+// miss, ERRORS.md ER-2), EACCES for a file the mount or the Dev will not execute, a
+// failing stat's errno, and ENOEXEC for an empty or oversized image. It means nothing on
+// a success, where it holds whatever was last written.
 // _ex variant (VIVARIUM section 13): reports, via *pheno_out (OPTIONAL), whether
 // the binary's resolution crossed an MPHENO_LINUX mount -- the /viv/bin subtree
 // phenotype channel. The plain exec_resolve_from_namespace wrapper below passes
 // NULL, so its six non-declaring callers are untouched; only the
 // SYS_SPAWN_FULL_ARGV path (the sole fresh-phenotype declarer, ARCH I-43) reads it.
-struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *name,
-                                             size_t name_len, size_t *size_out,
-                                             bool *pheno_out) {
+static struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *name,
+                                                    size_t name_len, size_t *size_out,
+                                                    bool *pheno_out, int *errp) {
+    int unasked;
+    if (!errp) errp = &unasked;
+    *errp = T_E_INVAL;
     if (pheno_out) *pheno_out = false;
     if (!p || !name || !size_out)                  return NULL;
     *size_out = 0;
@@ -9176,7 +9845,7 @@ struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *name,
     // absolute name resolves from it directly; a relative name is cwd-joined
     // (territory_join_cwd) into an absolute path first -- exactly SYS_OPEN.
     struct Spoor *start = territory_root_ref(p->territory);
-    if (!start)                                    return NULL;
+    if (!start)                                    { *errp = T_E_NOENT; return NULL; }
 
     char joined[SYS_OPEN_PATH_MAX + 1];
     const char *rpath = name;
@@ -9193,10 +9862,12 @@ struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *name,
     // MPHENO_LINUX mount (the /viv/bin subtree). Written to *pheno_out only on the
     // successful return below, so a failed walk leaves the caller's init (native).
     bool crossed_pheno = false;
+    *errp = T_E_NOENT;
     struct Spoor *quarry = stalk_exec(p, start, rpath, rlen, STALK_OPEN,
-                                      3u /* OEXEC */, NULL, &crossed_pheno);
+                                      3u /* OEXEC */, errp, &crossed_pheno);
     spoor_clunk(start);   // borrowed by stalk; release the ref we took
     if (!quarry)                                   return NULL;
+    *errp = T_E_ACCES;
     if (!quarry->dev || !quarry->dev->read)        { spoor_clunk(quarry); return NULL; }
 
     // #217: MNOEXEC refuses exec as well as the R+X map, because a mount that
@@ -9212,8 +9883,13 @@ struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *name,
     // anymore; only its identity is pinned). A truncated file surfaces later as
     // a short read in exec_setup_from_spoor -> clean exec failure, no partial map.
     struct t_stat st;
-    if (spoor_stat_native(quarry, &st) != 0)       { spoor_clunk(quarry); return NULL; }
-    if (st.size == 0 || (u64)st.size > EXEC_FILE_MAX) { spoor_clunk(quarry); return NULL; }
+    int sr = spoor_stat_native(quarry, &st);
+    if (sr != 0) { *errp = stalk_err_code(sr); spoor_clunk(quarry); return NULL; }
+    if (st.size == 0 || (u64)st.size > EXEC_FILE_MAX) {
+        *errp = T_E_NOEXEC;
+        spoor_clunk(quarry);
+        return NULL;
+    }
 
     *size_out = (size_t)st.size;
     if (pheno_out) *pheno_out = crossed_pheno;   // section 13: reported on success only
@@ -9224,13 +9900,18 @@ struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *name,
 // not declare a fresh phenotype (they inherit it via rfork) call this.
 struct Spoor *exec_resolve_from_namespace(struct Proc *p, const char *name,
                                           size_t name_len, size_t *size_out) {
-    return exec_resolve_from_namespace_ex(p, name, name_len, size_out, NULL);
+    return exec_resolve_from_namespace_ex(p, name, name_len, size_out, NULL, NULL);
+}
+
+struct Spoor *exec_resolve_interp(struct Proc *p, const char *name, size_t name_len,
+                                  size_t *size_out, int *errp) {
+    return exec_resolve_from_namespace_ex(p, name, name_len, size_out, NULL, errp);
 }
 
 // Kernel-side body: takes a kernel-resident NUL-terminated name and the
 // caller's Proc (used for context; the rfork creates a fresh child Proc
-// regardless of the caller). Exported (non-static) for kernel-internal
-// tests in kernel/test/test_sys_spawn.c.
+// regardless of the caller).
+VISIBLE_IF_KERNEL_TESTS
 int sys_spawn_for_proc(struct Proc *p, const char *name, size_t name_len) {
     if (!p)                                            return -1;
     if (!name)                                         return -1;
@@ -9253,7 +9934,7 @@ int sys_spawn_for_proc(struct Proc *p, const char *name, size_t name_len) {
     // inside a declared Territory is Linux by the clone it inherits.
     bool exe_pheno_linux = false;
     struct Spoor *exe = exec_resolve_from_namespace_ex(p, name, name_len, &exe_size,
-                                                       &exe_pheno_linux);
+                                                       &exe_pheno_linux, NULL);
     if (!exe)                                          return -1;
 
     struct spawn_args *sa = kmalloc(sizeof(*sa), KP_ZERO);
@@ -9334,6 +10015,7 @@ struct spawn_with_fds_args {
 
 // Both spawn thunks call apply_spawn_perms (defined below, next to the grant
 // gate); forward-declared here for the first caller.
+VISIBLE_IF_KERNEL_TESTS
 void apply_spawn_perms(struct Proc *p, u32 perm_flags);
 
 __attribute__((noreturn))
@@ -9414,9 +10096,10 @@ static void sys_spawn_with_fds_thunk(void *arg) {
     userland_enter(entry, sp);
 }
 
-// Kernel-side body. Exported (non-static) for kernel-internal tests.
+// Kernel-side body.
 // fds is a kernel-resident array of fd_count entries; each must refer
 // to an open KOBJ_SPOOR handle in `p`.
+VISIBLE_IF_KERNEL_TESTS
 int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_len,
                                 const u32 *fds, u32 fd_count) {
     if (!p)                                            return -1;
@@ -9445,7 +10128,7 @@ int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_le
     // inside a declared Territory is Linux by the clone it inherits.
     bool exe_pheno_linux = false;
     struct Spoor *exe = exec_resolve_from_namespace_ex(p, name, name_len, &exe_size,
-                                                       &exe_pheno_linux);
+                                                       &exe_pheno_linux, NULL);
     if (!exe) {
         sys_spawn_unbump_fds(p, bumped, fd_count);
         return -1;
@@ -9487,6 +10170,7 @@ int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_le
 // Reuses the existing sys_spawn_thunk + spawn_args from SYS_SPAWN —
 // the only difference is whether rfork or rfork_with_caps is used.
 
+VISIBLE_IF_KERNEL_TESTS
 int sys_spawn_with_caps_for_proc(struct Proc *p, const char *name, size_t name_len,
                                  caps_t cap_mask) {
     if (!p)                                            return -1;
@@ -9506,7 +10190,7 @@ int sys_spawn_with_caps_for_proc(struct Proc *p, const char *name, size_t name_l
     // inside a declared Territory is Linux by the clone it inherits.
     bool exe_pheno_linux = false;
     struct Spoor *exe = exec_resolve_from_namespace_ex(p, name, name_len, &exe_size,
-                                                       &exe_pheno_linux);
+                                                       &exe_pheno_linux, NULL);
     if (!exe)                                          return -1;
 
     struct spawn_args *sa = kmalloc(sizeof(*sa), KP_ZERO);
@@ -9605,7 +10289,7 @@ static int sys_spawn_full_with_perms_for_proc(struct Proc *p,
     // inside a declared Territory is Linux by the clone it inherits.
     bool exe_pheno_linux = false;
     struct Spoor *exe = exec_resolve_from_namespace_ex(p, name, name_len, &exe_size,
-                                                       &exe_pheno_linux);
+                                                       &exe_pheno_linux, NULL);
     if (!exe) {
         sys_spawn_unbump_fds(p, bumped, fd_count);
         return -1;
@@ -9637,6 +10321,7 @@ static int sys_spawn_full_with_perms_for_proc(struct Proc *p,
     return pid;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 int sys_spawn_full_for_proc(struct Proc *p, const char *name, size_t name_len,
                             const u32 *fds, u32 fd_count, caps_t cap_mask) {
     return sys_spawn_full_with_perms_for_proc(p, name, name_len, fds, fd_count,
@@ -9651,18 +10336,26 @@ int sys_spawn_full_for_proc(struct Proc *p, const char *name, size_t name_len,
 // one-hop delegation (joey, console-attached, spawns /sbin/login WITH the bit;
 // login confers it on a per-user --role client proxy that posts /srv/home-<user>
 // in the session's private per-territory /srv). SPAWN_PERM_CONSOLE_OWNER (LS-5)
-// is gated the SAME way as MAY_POST_SERVICE (console-attached OR a MAY_POST_SERVICE
-// holder) so trusted /sbin/login confers console ownership on the session shell;
+// takes a console-attached granter OR the session factory
+// (PROC_FLAG_SESSION_REGISTRY), so trusted /sbin/login confers console ownership on
+// the session shell and no other service poster can;
 // it is strictly distinct from CONSOLE_TRUSTED (the owner bit never confers attach,
 // so I-27 is untouched -- see the SPAWN_PERM_CONSOLE_OWNER comment in syscall.h).
 // Every bit is rfork-non-propagating: a perm_flags spawn-time decision, not a
 // cap_mask bit, so I-2 (the fork-grantable cap set only reduces) is unaffected.
 // Returns 0 iff every requested bit may be granted by p; -1 otherwise. Both spawn
 // entry points (SYS_SPAWN_WITH_PERMS and SYS_SPAWN_FULL_ARGV) route through here so
-// the grant authority lives in exactly one place. Non-static so the kernel test
-// suite can drive the per-bit decision directly on synthetic Procs.
+// the grant authority lives in exactly one place. Visible to the tests so they
+// can drive the per-bit decision directly on synthetic Procs.
+VISIBLE_IF_KERNEL_TESTS
 int spawn_perm_grant_check(struct Proc *p, u32 perm_flags) {
     if (perm_flags & ~SPAWN_PERM_ALL)                              return -1;
+    // The designated compositor is untrusted and confers nothing, whatever it holds.
+    if (perm_flags &&
+        (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_SEAT_CLIENT))
+        return -1;
+    if ((perm_flags & SPAWN_PERM_SESSION_REGISTRY) &&
+        !proc_may_create_srv_registry(p)) return -1;
     if ((perm_flags & SPAWN_PERM_SEAT_MANAGER) && !proc_is_console_attached(p)) return -1;
     if ((perm_flags & (SPAWN_PERM_SEAT_SERVICE | SPAWN_PERM_SEAT_CLIENT))
             && !proc_is_console_attached(p) && !proc_is_seat_manager(p)) return -1;
@@ -9671,9 +10364,11 @@ int spawn_perm_grant_check(struct Proc *p, u32 perm_flags) {
     if ((perm_flags & SPAWN_PERM_MAY_POST_SERVICE)
             && !proc_is_console_attached(p)
             && !proc_may_post_service(p))                          return -1;
+    // A console owner's every thread reads /dev/cons into INTERACTIVE with no ration, and
+    // MAY_POST_SERVICE is held by OS servers and a session's own compositor.
     if ((perm_flags & SPAWN_PERM_CONSOLE_OWNER)
             && !proc_is_console_attached(p)
-            && !proc_may_post_service(p))                          return -1;
+            && !proc_may_create_srv_registry(p))                   return -1;
     // G-4: CONSOLE_RENDERER is gated NARROW (console-attach-only, the
     // CONSOLE_TRUSTED shape -- the pair reads all console output + injects
     // input, so only the boot trust anchor designates it) AND single-holder
@@ -9682,7 +10377,7 @@ int spawn_perm_grant_check(struct Proc *p, u32 perm_flags) {
     // claim-under-lock in the child thunk).
     if (perm_flags & SPAWN_PERM_CONSOLE_RENDERER) {
         if (!proc_is_console_attached(p))                          return -1;
-        if (proc_test_console_renderer() != NULL)                  return -1;
+        if (proc_console_renderer_held())                          return -1;
     }
     // CL-5: MAY_RAISE_PAGE_BUDGET takes the MAY_POST_SERVICE one-hop shape
     // (console-attached OR an existing holder), so joey -> login -> shell ->
@@ -9692,9 +10387,13 @@ int spawn_perm_grant_check(struct Proc *p, u32 perm_flags) {
     if ((perm_flags & SPAWN_PERM_MAY_RAISE_PAGE_BUDGET)
             && !proc_is_console_attached(p)
             && !proc_may_raise_page_budget(p))                     return -1;
+    // Thread-model C6: the thread budget's raise authority, the same shape.
+    if ((perm_flags & SPAWN_PERM_MAY_RAISE_THREAD_BUDGET)
+            && !proc_is_console_attached(p)
+            && !proc_may_raise_thread_budget(p))                   return -1;
     // arm-6: SESSION_HANGUP takes the MAY_POST_SERVICE one-hop shape (a
     // console-attached granter OR a holder of the post-service bit) -- login's
-    // session-management authority, the same gate CONSOLE_OWNER uses. The
+    // session-management authority. The
     // hangup terminates only same-session members (a Proc's own descendants),
     // so it confers no cross-authority reach; the gate just scopes WHO may set
     // up a self-reclaiming session to the login-shaped callers that need it.
@@ -9712,13 +10411,23 @@ int spawn_perm_grant_check(struct Proc *p, u32 perm_flags) {
 // already gate-checked every bit (spawn_perm_grant_check); a bit outside
 // SPAWN_PERM_ALL surviving to here is a kernel invariant violation. proc_set_*
 // take g_proc_table_lock -- safe in the thunk (no lock held at this point).
-// Non-static so the kernel test suite can drive the bit->action mapping directly
+// Visible to the tests so they can drive the bit->action mapping directly
 // (a real spawn races the child's exit clearing g_console_owner, so the owner-set
 // wiring is unobservable through a full spawn).
+VISIBLE_IF_KERNEL_TESTS
 void apply_spawn_perms(struct Proc *p, u32 perm_flags) {
+    if (perm_flags & SPAWN_PERM_SESSION_REGISTRY) proc_mark_session_registry(p);
     if (perm_flags & SPAWN_PERM_SEAT_MANAGER) proc_mark_seat_manager(p);
+    // A refused seat designation (the role is taken, or the seat cannot take
+    // it now) leaves the child roleless, as a lost renderer race does below:
+    // every seat op refuses a Proc holding no role, lictor's probe begins
+    // with SEAT_STATUS, and lictor admits a compositor only by the designated
+    // pid and stripes, so a roleless child serves nothing.
     if (perm_flags & SPAWN_PERM_SEAT_SERVICE) (void)proc_set_seat_service(p);
-    if (perm_flags & SPAWN_PERM_SEAT_CLIENT) (void)proc_set_seat_client(p);
+    // The thunks run this on the child's first thread, which existed before the role
+    // did. thread_link_into_proc_locked rations the band among the later ones.
+    if ((perm_flags & SPAWN_PERM_SEAT_CLIENT) && proc_set_seat_client(p) == 0)
+        sched_mark_interactive(current_thread());
 
     if (perm_flags & SPAWN_PERM_MAY_POST_SERVICE) {
         proc_mark_may_post_service(p);
@@ -9739,6 +10448,9 @@ void apply_spawn_perms(struct Proc *p, u32 perm_flags) {
     }
     if (perm_flags & SPAWN_PERM_MAY_RAISE_PAGE_BUDGET) {
         proc_mark_may_raise_page_budget(p);   // CL-5: the raise authority
+    }
+    if (perm_flags & SPAWN_PERM_MAY_RAISE_THREAD_BUDGET) {
+        proc_mark_may_raise_thread_budget(p); // C6: the thread budget's
     }
     if (perm_flags & SPAWN_PERM_SESSION_HANGUP) {
         // arm-6 (IDENTITY-DESIGN §9.9.1): become a NEW session leader, then arm
@@ -9767,6 +10479,7 @@ void apply_spawn_perms(struct Proc *p, u32 perm_flags) {
 // (spawn_perm_grant_check) is per-bit. Setting perm_flags=0 is identical to
 // SYS_SPAWN_FULL — kept as a single entry point so callers that grant no
 // permissions do not need a separate code path.
+VISIBLE_IF_KERNEL_TESTS
 int sys_spawn_with_perms_for_proc(struct Proc *p,
                                   const char *name, size_t name_len,
                                   const u32 *fds, u32 fd_count,
@@ -9904,7 +10617,9 @@ static s64 sys_spawn_with_perms_handler(u64 name_va, u64 name_len_raw,
 //     directory the spawner can search (cwd_flags 0, cwd_len in
 //     [1, SYS_OPEN_PATH_MAX]). SPAWN_EXT_ENV's tail names the child's whole
 //     environment (env_flags 0, env_len <= SYS_SPAWN_ENV_DATA_MAX, every record
-//     NAME=VALUE with a name /env accepts).
+//     NAME=VALUE with a name /env accepts). SPAWN_EXT_ACCOUNT's names the child's
+//     account by a KOBJ_ACCOUNT handle of the caller's and that account's incarnation
+//     (account_flags 0).
 
 // A-1a: identity bundle threaded from the spawn handler/entry into the
 // child via spawn_full_argv_args. `set` mirrors SPAWN_IDENTITY_SET; when
@@ -10024,6 +10739,9 @@ struct spawn_full_argv_args {
     // returns the inherited budget when the caller asked for none, and a 0 from
     // it means REFUSE, which fails the spawn before we ever get here.
     u32            page_budget;
+    // The RESOLVED thread budget (ARCH 7.3.5), as page_budget: the parent
+    // decided it, the thunk stamps it. Never 0.
+    u32            thread_budget;
     // VIVARIUM V-1b + Design D (section 13.10.3): the manifest declaration
     // (SPAWN_PHENO_LINUX) -- the thunk sets it on the CHILD's Territory
     // (territory_declare_linux) before EL0, and the child's image is then
@@ -10063,10 +10781,16 @@ struct spawn_full_argv_args {
 // The tail admits only environments exec can project onto a new image's stack.
 _Static_assert(SYS_SPAWN_ENV_DATA_MAX == EXEC_ENV_DATA_MAX,
                "SYS_SPAWN_ENV_DATA_MAX must equal exec's EXEC_ENV_DATA_MAX");
-// The handler finds the env tail past the cwd tail alone; a tail on a lower bit
-// moves it, and a merge that brings one must add its size there.
-_Static_assert((SPAWN_EXT_FLAGS_ALL & (SPAWN_EXT_ENV - 1u)) == SPAWN_EXT_CWD,
+// The handler finds the env tail past the cwd and thread tails; a tail on
+// another lower bit moves it, and a merge that brings one must add its size
+// there.
+_Static_assert((SPAWN_EXT_FLAGS_ALL & (SPAWN_EXT_ENV - 1u)) ==
+                   (SPAWN_EXT_CWD | SPAWN_EXT_THREADS),
                "a tail below SPAWN_EXT_ENV: add its size to the env tail's offset "
+               "in sys_spawn_full_argv_handler");
+_Static_assert((SPAWN_EXT_FLAGS_ALL & (SPAWN_EXT_ACCOUNT - 1u)) ==
+                   (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV),
+               "a tail below SPAWN_EXT_ACCOUNT: add its size to the account tail's offset "
                "in sys_spawn_full_argv_handler");
 
 __attribute__((noreturn))
@@ -10081,6 +10805,7 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     u32     argc          = sa->argc;
     struct spawn_identity identity = sa->identity;   // A-1a: copy before kfree
     u32     page_budget   = sa->page_budget;         // CL-5: copy before kfree
+    u32     thread_budget = sa->thread_budget;       // C6: copy before kfree
     struct spawn_allowance allowance;                // step 5: copy before kfree
     spawn_allowance_copy(&allowance, &sa->allowance);
     bool    pheno_manifest  = sa->pheno_manifest;    // V-1b/D: copy before kfree
@@ -10167,8 +10892,11 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     // Safe here for the same reason the store above is: pre-EL0, no peer thread
     // yet, and ahead of all four chargers enumerated above -- so no charge has
     // been decided against the value being replaced.
-    if (p->as && __atomic_load_n(&p->as->ref, __ATOMIC_ACQUIRE) == 1)
+    if (p->as && addrspace_owner_count(p->as) == 1)
         __atomic_store_n(&p->as->page_budget, page_budget, __ATOMIC_RELEASE);
+    // The thread budget (ARCH 7.3.5): this thunk is the Proc's only thread
+    // until it reaches EL0, so no admission has yet read the value replaced.
+    __atomic_store_n(&p->thread_budget, thread_budget, __ATOMIC_RELEASE);
     // VIVARIUM V-1b + Design D (section 13.10.3): the declaration, then the
     // decision -- BEFORE exec_setup and before EL0, where a plain store is
     // race-free (no peer thread yet; the identity/allowance set-once-before-
@@ -10270,10 +10998,11 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         const char *argv_data, u32 argv_data_len, u32 argc,
         caps_t cap_mask, u32 perm_flags,
         const u32 *fds, u32 fd_count,
-        u32 eff_budget,
+        u32 eff_budget, u32 eff_threads,
         const struct spawn_identity *id,
         const struct spawn_allowance *want_allowance,
-        u32 pheno_flags, u32 debug_flags, const char *cwd, struct Env *env) {
+        u32 pheno_flags, u32 debug_flags, const char *cwd, struct Env *env,
+        struct MemoryAccount *account) {
     if (!p)                                            return -1;
     if (!name)                                         return -1;
     if (name_len == 0 || name_len > SYS_SPAWN_NAME_MAX) return -1;
@@ -10324,20 +11053,32 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     size_t exe_size = 0;
     bool exe_pheno_linux = false;
     struct Spoor *exe = NULL;
+    int exe_err = 0;
     if (cwd && name[0] != '/') {
         char *jbuf = kmalloc(SYS_OPEN_PATH_MAX + 1u, 0);
         int jl = jbuf ? cwd_join(cwd, name, (u64)name_len, jbuf, SYS_OPEN_PATH_MAX + 1u) : -1;
         if (jl > 0)
             exe = exec_resolve_from_namespace_ex(p, jbuf, (size_t)jl,
-                                                 &exe_size, &exe_pheno_linux);
+                                                 &exe_size, &exe_pheno_linux, &exe_err);
+        else
+            exe_err = jbuf ? T_E_INVAL : T_E_NOMEM;
         if (jbuf) kfree(jbuf);
     } else {
         exe = exec_resolve_from_namespace_ex(p, name, name_len,
-                                             &exe_size, &exe_pheno_linux);
+                                             &exe_size, &exe_pheno_linux, &exe_err);
     }
     if (!exe) {
         sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
+        return -exe_err;
+    }
+
+    // Past the rfork a load's failure is a pid and an exit status, and this call has no
+    // way left to say what the file is.
+    int image_rc = exec_image_check(exe, exe_size);
+    if (image_rc != 0) {
+        spoor_clunk(exe);
+        sys_spawn_unbump_fds(p, bumped, fd_count);
+        return image_rc;
     }
 
     // Kernel-side argv copy. Lifetime: owned by the spawn_args struct
@@ -10376,6 +11117,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     // KP_ZERO left allowance.set false -> the child inherits via rfork).
     if (want_allowance) spawn_allowance_copy(&sa->allowance, want_allowance);
     sa->page_budget   = eff_budget;   // CL-5: parent-resolved; the thunk stamps it
+    sa->thread_budget = eff_threads;  // C6: likewise
     // V-1b + Design D: carry the two channels SEPARATELY (13.10.3). The manifest
     // bit becomes the child Territory's declaration in the thunk; the mount
     // channel's verdict (exe_pheno_linux, seeded by THIS parent's Territory
@@ -10407,9 +11149,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     // A named environment: the child is born with none (RFCENVG), never with a
     // copy of the spawner's, and the thunk adopts `env` as its group.
     unsigned rf = RFPROC | (env ? (unsigned)RFCENVG : 0u);
-    int pid = held
-        ? rfork_spawn_held(rf, sys_spawn_full_argv_thunk, sa, cap_mask)
-        : rfork_with_caps(rf, sys_spawn_full_argv_thunk, sa, cap_mask);
+    int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, held, account);
     if (pid < 0) {
         kfree(sa);
         if (argv_data_copy) kfree(argv_data_copy);
@@ -10430,8 +11170,8 @@ static int sys_spawn_full_argv_with_perms_for_proc(
 
 // A-1a: identity-aware entry — the real gate site. Does the per-bit SPAWN_PERM
 // grant gate (spawn_perm_grant_check) AND the CAP_SET_IDENTITY gate (FAIL-CLOSED)
-// + reserved-value reject, then delegates to the body. Exported (non-static) for
-// kernel tests; the identity is passed as scalars (not the internal struct
+// + reserved-value reject, then delegates to the body. The identity is passed
+// as scalars (not the internal struct
 // spawn_identity) so the test file needs no kernel-internal type. set_identity ==
 // false (the back-compat path) means the child inherits the parent's identity.
 //
@@ -10443,8 +11183,10 @@ static int sys_spawn_full_argv_with_perms_for_proc(
 // `env_block` (kernel memory, `env_len` bytes) is the SPAWN_EXT_ENV tail's
 // records when `env_set`; the child's environment is built from it here, after
 // the cwd, and a malformed or oversized block answers env_from_block's errno and
-// leaves nothing to reap. `env_set` false: the child keeps rfork's copy. Every
-// other refusal is -1.
+// leaves nothing to reap. `env_set` false: the child keeps rfork's copy. `account`
+// is what the SPAWN_EXT_ACCOUNT tail named, held by the caller across this call;
+// NULL: the spawner's. Every other refusal is -1.
+VISIBLE_IF_KERNEL_TESTS
 int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         const char *name, size_t name_len,
         const char *argv_data, u32 argv_data_len, u32 argc,
@@ -10454,8 +11196,9 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         const u32 *supp_gids, u32 supp_gid_count,
         const struct spawn_allowance *want_allowance,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
-        const char *cwd, u32 cwd_len,
-        bool env_set, const char *env_block, u32 env_len) {
+        const char *cwd, u32 cwd_len, u32 req_threads,
+        bool env_set, const char *env_block, u32 env_len,
+        struct MemoryAccount *account) {
     if (!p)                                             return -1;
     if (spawn_perm_grant_check(p, perm_flags) != 0)     return -1;
     // V-1b: unknown pheno bits reject (forward-compat); the known bit needs
@@ -10471,6 +11214,9 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
     // only the parent's budget + flags decide it.
     u32 eff_budget = proc_spawn_budget_resolve(p, req_budget);
     if (eff_budget == 0)                                return -1;
+    // Thread-model C6: the thread budget, the same decision (0 == inherit).
+    u32 eff_threads = proc_spawn_thread_budget_resolve(p, req_threads);
+    if (eff_threads == 0)                               return -1;
 
     // Menagerie step 5: gate a conferred allowance as a NARROWING vs the
     // caller's OWN allowance (I-2's hardware-axis analog; allowance.tla). A
@@ -10544,16 +11290,20 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
                                                       argv_data, argv_data_len,
                                                       argc, cap_mask, perm_flags,
                                                       fds, fd_count, eff_budget,
+                                                      eff_threads,
                                                       eff_id, want_allowance,
                                                       pheno_flags, debug_flags,
-                                                      landed, env);
+                                                      landed, env, account);
     if (pid < 0) env_discard(env);  // a refused spawn never reached the child
     if (cwd_buf) kfree(cwd_buf);
     return pid;
 }
 
-// Back-compat entry: no environment tail (the child keeps rfork's copy of the
-// spawner's). Keeps the pre-SPAWN_EXT_ENV signature for the kernel test suite.
+// The kernel test suite's spawn entries; nothing in production calls them.
+// Each fixes the arguments a newer core added at their inherit values, so a
+// test names only what it varies.
+#ifdef KERNEL_TESTS
+// No environment tail (the child keeps rfork's copy of the spawner's).
 int sys_spawn_full_argv_cwd_for_proc(struct Proc *p,
         const char *name, size_t name_len,
         const char *argv_data, u32 argv_data_len, u32 argc,
@@ -10563,18 +11313,18 @@ int sys_spawn_full_argv_cwd_for_proc(struct Proc *p,
         const u32 *supp_gids, u32 supp_gid_count,
         const struct spawn_allowance *want_allowance,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
-        const char *cwd, u32 cwd_len) {
+        const char *cwd, u32 cwd_len, u32 req_threads) {
     return sys_spawn_full_argv_env_for_proc(p, name, name_len, argv_data,
                                             argv_data_len, argc, fds, fd_count,
                                             cap_mask, perm_flags, set_identity,
                                             principal_id, primary_gid, supp_gids,
                                             supp_gid_count, want_allowance,
                                             req_budget, pheno_flags, debug_flags,
-                                            cwd, cwd_len,
-                                            /*env_set=*/false, NULL, 0u);
+                                            cwd, cwd_len, req_threads,
+                                            /*env_set=*/false, NULL, 0u, NULL);
 }
 
-// Back-compat entry: no cwd tail (the child inherits the spawner's cwd).
+// No cwd tail (the child inherits the spawner's cwd).
 int sys_spawn_full_argv_debug_for_proc(struct Proc *p,
         const char *name, size_t name_len,
         const char *argv_data, u32 argv_data_len, u32 argc,
@@ -10590,12 +11340,11 @@ int sys_spawn_full_argv_debug_for_proc(struct Proc *p,
                                             principal_id, primary_gid, supp_gids,
                                             supp_gid_count, want_allowance,
                                             req_budget, pheno_flags, debug_flags,
-                                            /*cwd=*/NULL, 0u);
+                                            /*cwd=*/NULL, 0u, /*req_threads=*/0u);
 }
 
-// Back-compat entry: not held (debug_flags 0). Keeps the CL-5 / V-1b signature
-// for the kernel test suite.
-int sys_spawn_full_argv_budget_for_proc(struct Proc *p,
+// Not held (debug_flags 0): the CL-5 / V-1b signature.
+static int sys_spawn_full_argv_budget_for_proc(struct Proc *p,
         const char *name, size_t name_len,
         const char *argv_data, u32 argv_data_len, u32 argc,
         const u32 *fds, u32 fd_count,
@@ -10614,9 +11363,8 @@ int sys_spawn_full_argv_budget_for_proc(struct Proc *p,
                                               /*debug_flags=*/0u);
 }
 
-// Back-compat entry: no budget request and no phenotype declaration (0 == 
-// inherit, for both). Keeps the pre-CL-5 / pre-V-1b signature for the
-// existing callers + the kernel test suite.
+// No budget request and no phenotype declaration (0 == inherit, for both):
+// the pre-CL-5 / pre-V-1b signature.
 int sys_spawn_full_argv_identity_for_proc(struct Proc *p,
         const char *name, size_t name_len,
         const char *argv_data, u32 argv_data_len, u32 argc,
@@ -10635,9 +11383,8 @@ int sys_spawn_full_argv_identity_for_proc(struct Proc *p,
                                                /*pheno_flags=*/0u);
 }
 
-// Back-compat entry: inherit identity (no SET). Unchanged signature for
-// existing callers + the SYS_SPAWN_WITH_PERMS-shaped tests. perm_flags
-// console-attachment gate is enforced by the identity entry above.
+// SYS_SPAWN_WITH_PERMS-shaped: inherit identity (no SET). The perm_flags
+// console-attachment gate is enforced by the cores the entries above reach.
 int sys_spawn_full_argv_for_proc(struct Proc *p,
                                  const char *name, size_t name_len,
                                  const char *argv_data, u32 argv_data_len,
@@ -10653,6 +11400,7 @@ int sys_spawn_full_argv_for_proc(struct Proc *p,
                                                  NULL, 0u,
                                                  /*want_allowance=*/NULL);
 }
+#endif
 
 // uaccess-loader helper: copy the struct sys_spawn_args from user memory
 // in a single pass. The struct is 80 bytes (pinned by _Static_assert in
@@ -10680,6 +11428,7 @@ static int sys_load_spawn_args(u64 req_va, struct sys_spawn_args *out) {
 // from a field-bounds violation. The argc/argv_data_len symmetry check
 // (argc == 0 ⟺ argv_data_len == 0) is also enforced here; the body
 // re-checks defense-in-depth on the same invariant.
+VISIBLE_IF_KERNEL_TESTS
 int sys_spawn_full_argv_validate_req(const struct sys_spawn_args *req) {
     if (!req)                                          return -1;
     if (req->name_len == 0 || req->name_len > SYS_SPAWN_NAME_MAX) return -1;
@@ -10860,14 +11609,35 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
             allow_kbuf.pci[i] = desc.pci[i];
     }
 
-    // SPAWN_EXT_ENV: after the tails of the lower bits that are set. Its
+    // SPAWN_EXT_THREADS: after the cwd tail when that bit is set too, else
+    // directly after the record. Read first, as it allocates nothing.
+    u32 req_threads = 0;                  // 0 == inherit
+    if (req.ext_flags & SPAWN_EXT_THREADS) {
+        u64 tail_va = req_va + sizeof(struct sys_spawn_args) +
+            ((req.ext_flags & SPAWN_EXT_CWD) ? sizeof(struct sys_spawn_ext_cwd) : 0u);
+        if (!sys_validate_user_buf(tail_va, sizeof(struct sys_spawn_ext_threads)))
+            return -(s64)T_E_FAULT;
+        struct sys_spawn_ext_threads ext;
+        u8 *edst = (u8 *)&ext;
+        for (u64 i = 0; i < sizeof(ext); i++) {
+            u8 b = 0;
+            if (uaccess_load_u8(tail_va + i, &b) != 0) return -(s64)T_E_FAULT;
+            edst[i] = b;
+        }
+        if (ext.threads_flags != 0)                    return -1;   // the unknown-bits rule
+        if (ext.thread_budget == 0)                    return -(s64)T_E_INVAL;
+        req_threads = ext.thread_budget;
+    }
+
+    // SPAWN_EXT_ENV: after the cwd and thread tails whose bits are set. Its
     // fields are checked here, before anything is allocated; its records are
     // copied below, once, and the entry parses only that copy.
     struct sys_spawn_ext_env env_ext = { 0 };
     bool env_set = (req.ext_flags & SPAWN_EXT_ENV) != 0;
     if (env_set) {
         u64 tail_va = req_va + sizeof(struct sys_spawn_args) +
-            ((req.ext_flags & SPAWN_EXT_CWD) ? sizeof(struct sys_spawn_ext_cwd) : 0u);
+            ((req.ext_flags & SPAWN_EXT_CWD) ? sizeof(struct sys_spawn_ext_cwd) : 0u) +
+            ((req.ext_flags & SPAWN_EXT_THREADS) ? sizeof(struct sys_spawn_ext_threads) : 0u);
         if (!sys_validate_user_buf(tail_va, sizeof(struct sys_spawn_ext_env)))
             return -(s64)T_E_FAULT;
         u8 *edst = (u8 *)&env_ext;
@@ -10881,6 +11651,22 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         if (env_ext.env_len > 0 &&
             !sys_validate_user_buf(env_ext.env_va, env_ext.env_len))
             return -(s64)T_E_FAULT;
+    }
+
+    // SPAWN_EXT_ACCOUNT: after every lower tail whose bit is set. The handle is
+    // resolved last, just before the entry, so no path above has to drop it.
+    struct sys_spawn_ext_account acct_ext = { 0 };
+    const bool acct_set = (req.ext_flags & SPAWN_EXT_ACCOUNT) != 0;
+    if (acct_set) {
+        u64 tail_va = req_va + sizeof(struct sys_spawn_args) +
+            ((req.ext_flags & SPAWN_EXT_CWD) ? sizeof(struct sys_spawn_ext_cwd) : 0u) +
+            ((req.ext_flags & SPAWN_EXT_THREADS) ? sizeof(struct sys_spawn_ext_threads) : 0u) +
+            ((req.ext_flags & SPAWN_EXT_ENV) ? sizeof(struct sys_spawn_ext_env) : 0u);
+        if (!sys_validate_user_buf(tail_va, sizeof(acct_ext)))
+            return -(s64)T_E_FAULT;
+        if (uaccess_copy_in(&acct_ext, tail_va, sizeof(acct_ext)) != 0)
+            return -(s64)T_E_FAULT;
+        if (acct_ext.account_flags != 0)               return -1;   // the unknown-bits rule
     }
 
     // SPAWN_EXT_CWD: the tail directly after the record, read only when the
@@ -10961,6 +11747,34 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
             argv_kbuf[i] = (char)b;
         }
     }
+    struct Handle acct_hh;
+    struct MemoryAccount *account = NULL;
+    if (acct_set) {
+        s64 acct_err = 0;
+        if (handle_get(p, sys_hidx_arg(acct_ext.account_h), &acct_hh) != 0) {
+            acct_err = -(s64)T_E_BADF;
+        } else if (acct_hh.kind != KOBJ_ACCOUNT) {
+            handle_put(&acct_hh);
+            acct_err = -(s64)T_E_BADF;
+        } else if (acct_ext.incarnation == 0u) {
+            // 0 is the self selector's word, and a tail names a handle.
+            handle_put(&acct_hh);
+            acct_err = -(s64)T_E_INVAL;
+        } else if (((struct MemoryAccount *)acct_hh.obj)->incarnation != acct_ext.incarnation) {
+            // Section 4's rule as sys_account_op applies it: a number closed and reused
+            // cannot steer a child at an account the caller did not mean (vote 76: ESTALE).
+            handle_put(&acct_hh);
+            acct_err = -(s64)T_E_STALE;
+        } else {
+            account = (struct MemoryAccount *)acct_hh.obj;
+        }
+        if (acct_err != 0) {
+            if (argv_kbuf) kfree(argv_kbuf);
+            if (env_kbuf) kfree(env_kbuf);
+            if (cwd_kbuf) kfree(cwd_kbuf);
+            return acct_err;
+        }
+    }
     s64 rc = (s64)sys_spawn_full_argv_env_for_proc(
         p, name, (size_t)req.name_len,
         argv_kbuf, req.argv_data_len, req.argc,
@@ -10973,7 +11787,10 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         req.pheno_flags,                  // V-1b: 0 == inherit
         req.debug_flags,                  // 5f: 0 == not held
         cwd_kbuf, cwd_len,                // SPAWN_EXT_CWD: NULL == inherit
-        env_set, env_kbuf, env_ext.env_len); // SPAWN_EXT_ENV: false == inherit
+        req_threads,                      // SPAWN_EXT_THREADS: 0 == inherit
+        env_set, env_kbuf, env_ext.env_len, // SPAWN_EXT_ENV: false == inherit
+        account);                         // SPAWN_EXT_ACCOUNT: NULL == the spawner's
+    if (acct_set) handle_put(&acct_hh);
     if (argv_kbuf) kfree(argv_kbuf);
     if (env_kbuf) kfree(env_kbuf);
     if (cwd_kbuf) kfree(cwd_kbuf);
@@ -11069,6 +11886,24 @@ static s64 sys_spawn_with_fds_handler(u64 name_va, u64 name_len_raw,
 // it once, below both builders, means a bug in either is a clean error rather
 // than a dead kernel.
 
+// Exec's claim, or the drop of the new image it built (`nas` and the opened
+// `exe`, both the caller's own references) when the claim is refused or
+// abandoned. 0 holds the claim; -EAGAIN has dropped both.
+static s64 exec_claim_or_drop(struct Proc *p, struct AddrSpace *nas, struct Spoor *exe) {
+    if (proc_exec_claim(p) == 0) return 0;
+    addrspace_unref(nas);
+    spoor_clunk(exe);
+    return -(s64)T_E_AGAIN;
+}
+
+#ifdef KERNEL_TESTS
+// Test hook: the claim and its drop, called from a kernel-entry thread of the
+// Proc under test.
+s64 exec_claim_or_drop_for_test(struct Proc *p, struct AddrSpace *nas, struct Spoor *exe) {
+    return exec_claim_or_drop(p, nas, exe);
+}
+#endif
+
 static s64 sys_execve_core(struct exception_context *ctx,
                            const char *path, u64 path_len,
                            const char *argv_kbuf, u64 argv_data_len, u64 argc,
@@ -11118,12 +11953,6 @@ static s64 sys_execve_core(struct exception_context *ctx,
         if (nuls != envc)                              return -(s64)T_E_INVAL;
     }
 
-    // The multi-thread gate, before any allocation or FS work THIS function
-    // does. A front end may have already copied its arguments in by now -- a
-    // wasted copy on a path that is refusing, and nothing more. The gate lives
-    // here rather than in each front end so it cannot be forgotten by one.
-    if (!proc_exec_alone(p))                           return -(s64)T_E_AGAIN;
-
     // 2. Resolve in the CALLER's namespace (I-28: contained at root_spoor,
     //    per-component X-search, OEXEC on the leaf) -- the same helper every
     //    SYS_SPAWN_* uses, so exec and spawn cannot diverge on what is
@@ -11137,8 +11966,9 @@ static s64 sys_execve_core(struct exception_context *ctx,
     // ABI intact (review F1 Leg B). The loader and the signal reset both take
     // the decided value as a parameter (Legs C and A).
     bool crossed_pheno = false;
+    int exe_err = 0;
     struct Spoor *exe = exec_resolve_from_namespace_ex(p, path, (size_t)path_len,
-                                                       &exe_size, &crossed_pheno);
+                                                       &exe_size, &crossed_pheno, &exe_err);
     if (!exe) {
         // NOTE: argv_kbuf and env_kbuf are the CALLER's -- every front end frees
         // its own blobs on every path. The pre-L-6a body freed it here, when the
@@ -11146,9 +11976,7 @@ static s64 sys_execve_core(struct exception_context *ctx,
         // across the split made it a double free, which is not a leak but a heap
         // corruption that surfaces in an unrelated allocation later. Do not
         // re-add them.
-        // stalk's failure reason is not plumbed out yet (ER-x); ENOENT is the
-        // honest majority answer and matches what SYS_OPEN reports today.
-        return -(s64)T_E_NOENT;
+        return -(s64)exe_err;
     }
 
     // 3. Build the new image in a DETACHED address space. Nothing below this
@@ -11179,16 +12007,20 @@ static s64 sys_execve_core(struct exception_context *ctx,
         // detached.
         addrspace_unref(nas);
         spoor_clunk(exe);
-        // DEGRADED, deliberately: POSIX says ENOEXEC here, and the errno
-        // registry has no T_E_NOEXEC. docs/ERRORS.md is ABI-bearing and its
-        // additions need signoff, so this reports EINVAL and the gap is tracked
-        // rather than closed by fiat -- the same disposition T_E_SPIPE (#106)
-        // carries. It matters at L-6: a shell reads ENOEXEC as "run it as a
-        // script", so until the code exists a shell cannot make that
-        // distinction. A refused allocation is NOT that case: it travels up
-        // as -T_E_NOMEM and is reported as such (B-1a' audit F15).
-        return rc == -T_E_NOMEM ? -(s64)T_E_NOMEM : -(s64)T_E_INVAL;
+        // The loader says why. A shell reads ENOEXEC as "run it as a script", so
+        // the loader answers it for the file alone, and a refused allocation or a
+        // failed read travels as itself. -1 is an argument the checks above should
+        // have refused, or a frame that would not build.
+        return rc == -1 ? -(s64)T_E_INVAL : (s64)rc;
     }
+
+    // 3b. Take the Proc (ARCH 7.3.3, LINEAGE L-2b): every other thread dies, and
+    //    this returns once the caller is the only live one. Only now -- after
+    //    the last thing that can fail -- because a refused or abandoned claim
+    //    means this thread is dying too: the error never reaches EL0, and
+    //    nothing of the old image has been touched.
+    s64 cr = exec_claim_or_drop(p, nas, exe);
+    if (cr != 0) return cr;
 
     // 4. COMMIT. Infallible from here -- there is no path back to the caller's
     //    old image, and none is needed.
@@ -11210,7 +12042,7 @@ static s64 sys_execve_core(struct exception_context *ctx,
     // handed that number and then misroutes through the stale connection
     // (connect dials the right ctl but opens a dead /net/<proto>/<n>/data; poll
     // opens a stale ready file). Runs in execve's sole-live-thread window
-    // (proc_exec_alone, re-checked in proc_exec_replace), so it needs no lock,
+    // (proc_exec_claim, re-checked in proc_exec_replace), so it needs no lock,
     // exactly like the handle_close_on_exec below. NULL-safe (native = no tab).
     viv_socktab_drop_cloexec(p);
 
@@ -11438,19 +12270,21 @@ static s64 sys_rfork_core(struct exception_context *ctx, unsigned flags,
 
     // Only the PARENT reaches here. The child never returns from this call at
     // all: it is a separate Thread whose first switch-in lands in
-    // thread_fork_trampoline and erets onto its own copy of `ctx` with
+    // thread_user_trampoline and erets onto its own copy of `ctx` with
     // regs[0] == 0.
     return (s64)pid;
 }
 
 // The NATIVE reader: the SYS_RFORK ABI's register layout, and nothing else.
 //
-// Non-static so the argument gate is reachable from a kernel test with a
-// synthetic frame (the sys_pci_claim_handler pattern -- the test carries its
-// own extern decl). Every rejection in the core lands ahead of rfork_forked,
+// Visible to the tests so the argument gate is reachable with a synthetic
+// frame. Every rejection in the core lands ahead of rfork_forked,
 // which is what makes that coverage possible from kproc.
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_rfork_handler(struct exception_context *ctx) {
     if (!ctx) return -(s64)T_E_INVAL;
+    // A flags word that does not fit is refused like an unknown flag.
+    if (ctx->regs[0] > 0xffffffffull) return -(s64)T_E_INVAL;
     return sys_rfork_core(ctx, (unsigned)ctx->regs[0], ctx->regs[1],
                           ctx->regs[2]);
 }
@@ -11498,7 +12332,8 @@ static s64 sys_wait_pid_handler(u64 want_pid_u, u64 flags_u, u64 status_out_va) 
     struct Proc *p = t->proc;
     if (!p)                                            return -1;
 
-    int want_pid = (int)(s64)want_pid_u;   // -1 (any), a pid, 0/-N (pgrp)
+    s32 want_pid = 0;                       // -1 (any), a pid, 0/-N (pgrp)
+    if (!sys_s32_arg(want_pid_u, &want_pid))           return -T_E_INVAL;
     // Reject unknown/garbage flag bits (the full x1, before narrowing) so the
     // flag space stays clean for future additions and a fat-fingered flags
     // value fails loudly rather than silently behaving as blocking. Matches
@@ -11522,6 +12357,7 @@ static s64 sys_wait_pid_handler(u64 want_pid_u, u64 flags_u, u64 status_out_va) 
 
     int status = 0;
     int reaped = wait_pid_for(want_pid, flags, &status);
+    if (reaped == WAIT_PID_NOTEINTR)                   return -(s64)T_E_INTR;
     if (reaped < 0)                                    return -1;
     if (reaped == 0)                                   return 0;  // WAIT_WNOHANG: no zombie ready
 
@@ -11546,6 +12382,7 @@ static s64 sys_wait_pid_handler(u64 want_pid_u, u64 flags_u, u64 status_out_va) 
 // kernel-owned throughout (invariant C-23).
 //
 // Returns the connection handle (hidx ≥ 0) on success, -1 on failure.
+VISIBLE_IF_KERNEL_TESTS
 int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h) {
     if (!p) return -1;
 
@@ -11578,8 +12415,11 @@ int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h) {
 
     // Block until a connection is on the backlog. NULL means the service
     // stopped being LIVE while we blocked (the poster exited / a test
-    // reset the registry) — fail closed.
-    struct SrvConn *cn = srv_accept_blocking(svc, caller);
+    // reset the registry) — fail closed. Or a caught note ended the wait with
+    // nothing taken (ARCH 8.8.3).
+    bool noted = false;
+    struct SrvConn *cn = srv_accept_interruptible(svc, caller, &noted);
+    if (noted) return -(int)T_E_INTR;
     if (!cn) return -1;
 
     // Wrap the accepted SrvConn in a devsrv connection Spoor — corvus's
@@ -11603,7 +12443,7 @@ int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h) {
                              conn_spoor);
     if (ch < 0) {
         spoor_clunk(conn_spoor);   // → devsrv_close → srvconn_unref
-        return -1;
+        return (int)ch;
     }
     return (int)ch;
 }
@@ -11613,7 +12453,7 @@ static s64 sys_srv_accept_handler(u64 service_h_raw) {
     if (!t)                                            return -1;
     struct Proc *p = t->proc;
     if (!p)                                            return -1;
-    return (s64)sys_srv_accept_for_proc(p, (hidx_t)service_h_raw);
+    return (s64)sys_srv_accept_for_proc(p, sys_hidx_arg(service_h_raw));
 }
 
 // =============================================================================
@@ -11628,6 +12468,7 @@ static s64 sys_srv_accept_handler(u64 service_h_raw) {
 // peer fail-closes.
 //
 // Returns 0 on success (*out filled), -1 on failure.
+VISIBLE_IF_KERNEL_TESTS
 int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
                           struct srv_peer_info *out) {
     if (!p || !out) return -1;
@@ -11719,10 +12560,10 @@ static s64 sys_set_nonblock_handler(u64 fd, u64 on) {
     return handle_set_nonblock(t->proc, (hidx_t)fd, on != 0) == 0 ? 0 : -T_E_BADF;
 }
 
-// Non-static so the kernel tests drive every gate with a synthetic Proc (the
+// Visible to the tests so they drive every gate with a synthetic Proc (the
 // sys_weft_share_for_proc shape). Both identity gates run BEFORE the claim:
 // the claim consumes the share, so a stranger must never reach it.
-s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id);
+VISIBLE_IF_KERNEL_TESTS
 s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id) {
     if (!p || conn >= PROC_HANDLE_MAX || !proc_is_seat_service(p)) return -1;
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0) return -1;
@@ -11763,7 +12604,7 @@ static s64 sys_srv_peer_handler(u64 conn_h_raw, u64 out_va) {
         return -1;
 
     struct srv_peer_info info = {0};
-    if (sys_srv_peer_for_proc(p, (hidx_t)conn_h_raw, &info) != 0)
+    if (sys_srv_peer_for_proc(p, sys_hidx_arg(conn_h_raw), &info) != 0)
         return -1;
 
     // Store the struct per-byte with fault fixup (the sys_wait_pid_handler
@@ -11778,6 +12619,95 @@ static s64 sys_srv_peer_handler(u64 conn_h_raw, u64 out_va) {
         }
     }
     return 0;
+}
+
+// One operation on the account `a`, which the caller keeps alive. The header is read once
+// and the record then replaced, so a peer thread rewriting it during the call can change
+// only what its own thread reads back. Section 4's expected incarnation: 0 means "whatever
+// I am" and only the self selector may say that, so a handle number that was closed and
+// reused cannot steer a request at an account the caller did not mean. Any other
+// incarnation that is not the account's is stale (vote 76).
+static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, bool self, u64 op,
+                          u64 rec_va, u64 rec_size) {
+    if (!sys_validate_user_buf(rec_va, rec_size))      return -(s64)T_E_FAULT;
+
+    struct account_rec_hdr h;
+    if (uaccess_copy_in(&h, rec_va, sizeof(h)) != 0)   return -(s64)T_E_FAULT;
+    if (h.version != ACCOUNT_VERSION || h.size != rec_size || h.flags != 0u || h.pad != 0u)
+        return -(s64)T_E_INVAL;
+    if (h.incarnation == 0u && !self)                  return -(s64)T_E_INVAL;
+    if (h.incarnation != 0u && h.incarnation != a->incarnation)
+        return -(s64)T_E_STALE;
+
+    if (op == ACCOUNT_QUERY) {
+        struct account_query q;
+        account_query_fill(a, &q);
+        if (uaccess_copy_out(rec_va, &q, sizeof(q)) != 0) return -(s64)T_E_FAULT;
+        return 0;
+    }
+
+    if (op == ACCOUNT_SET_LIMITS) {
+        u64 limit[ACCOUNT_CLASSES];
+        if (uaccess_copy_in(limit, rec_va + __builtin_offsetof(struct account_limits_rec, limit),
+                            sizeof(limit)) != 0)
+            return -(s64)T_E_FAULT;
+        return account_set_limits(a, limit) == 0 ? 0 : -(s64)T_E_ACCES;
+    }
+
+    // ACCOUNT_CHILD. Its incarnation is read before the handle exists: from then on a peer
+    // thread can close it, and the account with it.
+    struct MemoryAccount *c = account_child(a);
+    if (!c) {
+        return a->depth + 1u >= ACCOUNT_MAX_DEPTH ? -(s64)T_E_NOSPC : -(s64)T_E_NOMEM;
+    }
+    struct account_child_rec out;
+    out.h.version = ACCOUNT_VERSION;
+    out.h.size = (u32)sizeof(out);
+    out.h.flags = 0u;
+    out.h.pad = 0u;
+    out.h.incarnation = a->incarnation;
+    out.created = c->incarnation;
+    // Fixed rights, as KOBJ_PCI's: the kind has no dup, so they never narrow. Close-on-exec,
+    // because control of a budget should not pass to an image that does not know it has it.
+    hidx_t nh = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, c, true);
+    if (nh < 0) {
+        account_unref(c);
+        return -(s64)T_E_MFILE;
+    }
+    if (uaccess_copy_out(rec_va, &out, sizeof(out)) != 0) {
+        (void)handle_close_obj(p, nh, KOBJ_ACCOUNT, c);
+        return -(s64)T_E_FAULT;
+    }
+    return (s64)nh;
+}
+
+static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                                return -(s64)T_E_INVAL;
+    struct Proc *p = t->proc;
+    if (op < ACCOUNT_QUERY || op > ALLOCATE_FUNDED)    return -(s64)T_E_INVAL;
+    if (op > ACCOUNT_SET_LIMITS)                       return -(s64)T_E_OPNOTSUPP;
+    const u64 want = op == ACCOUNT_QUERY ? sizeof(struct account_query)
+                   : op == ACCOUNT_CHILD ? sizeof(struct account_child_rec)
+                                         : sizeof(struct account_limits_rec);
+    if (rec_size != want)                              return -(s64)T_E_INVAL;
+
+    // A Proc's own account never changes while it runs, so its reference is held for this
+    // call. The handle is the authority on any other, and no Proc holds its own: nobody
+    // adjusts their own account (section 13).
+    if ((s64)handle_raw == ACCOUNT_SELF) {
+        if (op == ACCOUNT_SET_LIMITS)                  return -(s64)T_E_ACCES;
+        return sys_account_op(p, p->account, true, op, rec_va, rec_size);
+    }
+    struct Handle hh;
+    if (handle_get(p, sys_hidx_arg(handle_raw), &hh) != 0) return -(s64)T_E_BADF;
+    if (hh.kind != KOBJ_ACCOUNT) {
+        handle_put(&hh);
+        return -(s64)T_E_BADF;
+    }
+    s64 rc = sys_account_op(p, (struct MemoryAccount *)hh.obj, false, op, rec_va, rec_size);
+    handle_put(&hh);
+    return rc;
 }
 
 // =============================================================================
@@ -11894,11 +12824,19 @@ static s64 sys_poll_handler(u64 fds_va, u64 nfds_raw, u64 timeout_ms_raw) {
     struct Proc *p = t->proc;
     if (!p)                                                  return -1;
 
+    // No fds is a sleep, as the phenotype's ppoll has it: Pouch's pause() and the
+    // poll(NULL, 0, ms) idiom reach it, and a caught note ends it.
+    if (nfds_raw == 0) {
+        s32 sleep_ms = 0;
+        if (!sys_s32_arg(timeout_ms_raw, &sleep_ms))         return -T_E_INVAL;
+        return sys_poll_sleep_for(sleep_ms);
+    }
+
     // nfds bound — same as the testable core's check, but also the
     // stack-array bound on `kfds[]` below. Reject before touching
     // user-VA. POLL_MAX_NFDS (decoupled from PROC_HANDLE_MAX) keeps the
     // kfds[] frame bounded regardless of the open-fd table size.
-    if (nfds_raw == 0 || nfds_raw > POLL_MAX_NFDS)          return -1;
+    if (nfds_raw > POLL_MAX_NFDS)                            return -1;
     u64 nfds = nfds_raw;
 
     // User-VA range check on the entire pollfd[] array.
@@ -11915,10 +12853,11 @@ static s64 sys_poll_handler(u64 fds_va, u64 nfds_raw, u64 timeout_ms_raw) {
         if (uaccess_load_u8(fds_va + i, &kbytes[i]) != 0)    return -1;
     }
 
-    // s32 cast for timeout — Linux semantics: negative = block forever,
-    // 0 = non-blocking, positive = ms. The raw u64 we get from x2
-    // truncates to s32 here.
-    s32 timeout_ms = (s32)(s64)timeout_ms_raw;
+    // timeout is an int, Linux semantics: negative = block forever,
+    // 0 = non-blocking, positive = ms. Its binding sign-extends it, so a
+    // negative timeout fits; anything wider than an int is refused.
+    s32 timeout_ms = 0;
+    if (!sys_s32_arg(timeout_ms_raw, &timeout_ms))       return -T_E_INVAL;
 
     s64 result = sys_poll_for_proc(p, kfds, nfds, timeout_ms);
     if (result < 0) return result;
@@ -11970,7 +12909,7 @@ static s64 sys_console_relinquish_handler(void) {
 // open episode).
 static s64 sys_trusted_seat_handler(u64 op, u64 va) {
     struct Thread *t = current_thread();
-    if (!t || !t->proc || op > SEAT_CLIENT || !va ||
+    if (!t || !t->proc || op > SEAT_RENEW || !va ||
             va >= UACCESS_USER_VA_TOP || sizeof(struct seat_message) > UACCESS_USER_VA_TOP - va)
         return -1;
     struct seat_message message;
@@ -12003,9 +12942,10 @@ static s64 sys_console_episode_handler(u64 op) {
 // SYS_CONSOLE_OPEN core -- attach /dev/cons + install a KOBJ_SPOOR R|W handle.
 // The getty (joey) hands this to /sbin/login as its tty (fd 0/1/2; the Unix
 // login-reads-the-tty model). devcons_read ignores the Spoor and drains the
-// global RX ring, so any opened handle is a valid console reader. Exposed
-// (non-static) for kernel-internal tests (test_cons.c). Returns the fd or -1;
-// on handle-table failure the Spoor ref taken by attach is released.
+// global RX ring, so any opened handle is a valid console reader. Returns the
+// fd, -T_E_MFILE for a full handle table (the attach's Spoor ref released),
+// or -1.
+VISIBLE_IF_KERNEL_TESTS
 hidx_t sys_console_open_for_proc(struct Proc *p) {
     if (!p)                            return -1;
     struct Spoor *cs = devcons.attach(NULL);   // dev_simple_attach -> ref=1
@@ -12019,7 +12959,7 @@ hidx_t sys_console_open_for_proc(struct Proc *p) {
     hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs);
     if (fd < 0) {
         spoor_clunk(cs);
-        return -1;
+        return fd;
     }
     return fd;
 }
@@ -12389,17 +13329,6 @@ static s64 viv_sock_verb_errno(s64 rc) {
     return (rc == -(s64)T_E_NOMEM) ? rc : -(s64)T_E_IO;
 }
 
-// Sync the mode of the socket on guest fd `fd` (connection N): the Spoor is the
-// fd's, taken once, so the bit read back is that socket's own.
-static s64 viv_sock_sync_nonblock_fd(struct Proc *p, hidx_t fd,
-                                     enum viv_net_proto proto, u32 n) {
-    struct Spoor *s = sys_lookup_rw_handle(p, fd, 0);
-    if (!s) return -(s64)T_E_BADF;
-    s64 rc = viv_sock_sync_nonblock(p, s, proto, n);
-    spoor_clunk(s);
-    return rc;
-}
-
 // F_SETFL's O_NONBLOCK on a /net socket (NP-5c): the Spoor's bit, then netd's
 // copy. A verb that fails puts the bit back, so F_GETFL never reports a mode
 // the reads do not have.
@@ -12431,10 +13360,6 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
     if (!vivarium_socket_decide(domain, type, protocol, &proto, &derr))
         return -(s64)derr;
 
-    // The table is claimed BEFORE the open would otherwise succeed, so a full
-    // table costs nothing on /net. (A claim needs the fd, so the order is:
-    // check room, open, claim -- see the rollback below if the claim still
-    // fails, which it cannot today but would if VIV_SOCK_MAX were raced.)
     struct viv_socktab *tab = viv_socktab_of(p);
     if (!tab) return -(s64)T_E_NOMEM;
 
@@ -12442,28 +13367,45 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
     u32  plen = viv_net_path(path, sizeof(path), proto, false, 0, "clone");
     if (plen == 0) return -(s64)T_E_INVAL;
 
-    s64 fd = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, path, plen,
-                                     2u /* ORDWR */);
-    if (fd < 0) {
+    // The number is RESERVED first, as Linux's socket() takes it before it
+    // installs: the open, reading N, the row and the mode all run before the
+    // descriptor is published, so a failure installs nothing and its unwind
+    // touches only a number no other thread could see or close.
+    hidx_t fd = handle_reserve(p, 0);
+    if (fd < 0) return -(s64)T_E_MFILE;
+
+    struct Spoor *ctl;
+    rights_t      cr;
+    s64 orc = sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, path, plen,
+                                         2u /* ORDWR */, &ctl, &cr);
+    if (orc < 0) {
         // No /net in this territory, or netd refused the mint. ENETDOWN would
         // be a guess about which; the walk's own errno is the honest answer,
         // and a Linux caller handles ENOENT/EACCES from socket() poorly enough
         // that translating to ENETDOWN would hide a namespace mistake.
-        return fd;
+        handle_unreserve(p, fd);
+        return orc;
     }
 
     // Read N off the ctl fid -- the documented Plan 9 idiom, and netd serves it
-    // (file_content: FK_CTL => push_dec(n)).
+    // (file_content: FK_CTL => push_dec(n)). The ctl Spoor holds the
+    // connection's only reference, so every failure below clunks it and netd
+    // frees the connection.
     u8  nbuf[16];
-    s64 got = spoor_read_common(p, (hidx_t)fd, nbuf, sizeof(nbuf), false, 0);
+    s64 got = spoor_read_on(ctl, nbuf, sizeof(nbuf), false, 0);
     u32 n   = 0;
     if (got <= 0 || !vivarium_parse_conn_n((const char *)nbuf, (u32)got, &n)) {
-        handle_close(p, (hidx_t)fd);
+        handle_unreserve(p, fd);
+        spoor_clunk(ctl);
         return -(s64)T_E_IO;       // a /net that does not speak the idiom
     }
 
-    if (!viv_socktab_claim(tab, (s32)fd, proto, n, VIV_SOCK_FRESH)) {
-        handle_close(p, (hidx_t)fd);   // drops the ctl ref -> netd frees the conn
+    // The row takes its own reference on ctl, the identity the verb-writing arms
+    // check the fd against; this call's reference is the one the install hands
+    // the fd.
+    if (!viv_socktab_claim(tab, (s32)fd, proto, n, VIV_SOCK_FRESH, ctl)) {
+        handle_unreserve(p, fd);
+        spoor_clunk(ctl);
         return -(s64)T_E_MFILE;
     }
 
@@ -12471,25 +13413,25 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
     // becomes the ctl open-file's CNONBLOCK -- the guest-visible O_NONBLOCK state
     // that fcntl(F_GETFL/F_SETFL) reads/writes -- and, since NP-5c, netd's
     // nonblocking mode for connection N, which is what makes an empty read
-    // answer EAGAIN (viv_sock_sync_nonblock). CLOEXEC becomes the fd's cloexec
-    // bit, honoured by handle_close_on_exec + the socktab's own execve sweep. The
-    // flag sets cannot fail on the fd the open just returned; the verb can (a
-    // shortage at netd). Either way unwind rather than hand back a socket whose
-    // mode silently disagrees with what the guest asked for.
+    // answer EAGAIN (viv_sock_sync_nonblock). CLOEXEC is the descriptor's bit,
+    // set in the install's own hold and honoured by handle_close_on_exec + the
+    // socktab's own execve sweep. The verb can fail (a shortage at netd); then
+    // the call unwinds rather than hand back a socket whose mode silently
+    // disagrees with what the guest asked for.
     bool nonblock = (type & (u64)VIV_SOCK_NONBLOCK) != 0;
     bool cloexec  = (type & (u64)VIV_SOCK_CLOEXEC)  != 0;
-    s64  frc      = 0;
-    if ((nonblock && handle_set_nonblock(p, (hidx_t)fd, true) < 0) ||
-        (cloexec  && handle_set_cloexec(p, (hidx_t)fd, true) < 0))
-        frc = -(s64)T_E_IO;
-    else if (nonblock)
-        frc = viv_sock_sync_nonblock_fd(p, (hidx_t)fd, proto, n);
-    if (frc < 0) {
-        viv_socktab_drop(tab, (s32)fd);
-        handle_close(p, (hidx_t)fd);
-        return viv_sock_verb_errno(frc);
+    if (nonblock) {
+        spoor_flag_set(ctl, CNONBLOCK);
+        s64 frc = viv_sock_sync_nonblock(p, ctl, proto, n);
+        if (frc < 0) {
+            viv_socktab_drop(tab, (s32)fd);   // the reserved number's own row
+            handle_unreserve(p, fd);
+            spoor_clunk(ctl);
+            return viv_sock_verb_errno(frc);
+        }
     }
-    return fd;
+    handle_install_reserved(p, fd, KOBJ_SPOOR, cr, ctl, cloexec);
+    return (s64)fd;
 }
 
 // connect(fd, addr, addrlen).
@@ -12508,12 +13450,15 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
 // lookup fails before any socket check), a live fd with no row is ENOTSOCK.
 // Every row-less fd used to answer ENOTSOCK, which is what the probe's L198
 // pinned as the meaning of "closed" until the socktab holotype (F5) caught it.
+// The slot is asked first: socket() and accept() claim their row while the
+// number is still RESERVED, and until they install it the number is no socket
+// to anyone else (Linux's fd lookup fails before it reaches the socket).
 // 0 with *out filled, or the negative errno.
 static s64 viv_sock_row(struct Proc *p, struct viv_socktab *tab, u64 fd_raw,
                         struct viv_sock *out) {
-    if (viv_socktab_get(tab, (s32)(s64)fd_raw, out)) return 0;
-    if (fd_raw >= (u64)PROC_HANDLE_MAX || handle_get_cloexec(p, (hidx_t)fd_raw) < 0)
+    if ((u32)fd_raw >= (u32)PROC_HANDLE_MAX || handle_get_cloexec(p, (hidx_t)(u32)fd_raw) < 0)
         return -(s64)T_E_BADF;
+    if (viv_socktab_get(tab, (s32)(s64)fd_raw, out)) return 0;
     return -(s64)T_E_NOTSOCK;
 }
 
@@ -12537,12 +13482,57 @@ static s64 viv_sock_connect_row(struct Proc *p, struct viv_socktab *tab,
     return 0;
 }
 
+#ifdef KERNEL_TESTS
+// Runs where a peer thread's dup3 or connect lands in the race: after the arm
+// read the row, before it pins the fd.
+static void (*viv_sock_pin_hook)(struct Proc *, u64);
+void viv_sock_pin_hook_for_test(void (*hook)(struct Proc *, u64)) {
+    __atomic_store_n(&viv_sock_pin_hook, hook, __ATOMIC_RELEASE);
+}
+#endif
+
+// The ctl Spoor a verb-writing arm writes to: pinned from the fd, then proved
+// to be the ctl the row `e` snapshotted was claimed with, before anything is
+// written. The row was found by number and the slot is read by number here,
+// and a peer thread's dup3 can fall between the two -- it installs before it
+// drops the old row -- leaving the socket's row over a slot that holds a file.
+// On a refusal *err is what the number earns now: EBADF closed, ENOTSOCK
+// anything but this socket's ctl -- unless the row is still this socket and
+// went CONNECTED meanwhile (a peer thread's connect swapped the fd onto data),
+// which sets *connected for the caller to answer as the socket now is. `want`
+// stays the right the write needs: spoor_write_on sits below the handle layer,
+// so a weaker pin would write through an fd that may not.
+static struct Spoor *viv_sock_pin_ctl(struct Proc *p, struct viv_socktab *tab,
+                                      u64 fd_raw, const struct viv_sock *e,
+                                      rights_t want, bool *connected, s64 *err) {
+    *connected = false;
+    *err       = 0;
+#ifdef KERNEL_TESTS
+    void (*hook)(struct Proc *, u64) = __atomic_load_n(&viv_sock_pin_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook(p, fd_raw);
+#endif
+    struct Spoor *s = sys_lookup_rw_handle(p, (hidx_t)fd_raw, want);
+    if (s && viv_socktab_ctl_is(tab, (s32)(s64)fd_raw, e->epoch, s)) return s;
+    if (s) spoor_clunk(s);
+    struct viv_sock now;
+    if (viv_socktab_get(tab, (s32)(s64)fd_raw, &now) && now.epoch == e->epoch &&
+        now.state == VIV_SOCK_CONNECTED) {
+        *connected = true;
+        return NULL;
+    }
+    *err = (handle_get_cloexec(p, (hidx_t)(u32)fd_raw) < 0) ? -(s64)T_E_BADF
+                                                            : -(s64)T_E_NOTSOCK;
+    return NULL;
+}
+
 // connect()'s dial and its wait, given the peer as a kernel address. A
 // CONNECTING row ignores `ip4`/`port` and resumes the wait on the peer it
-// dialed, as Linux ignores a retry's address in SS_CONNECTING.
-static s64 viv_sock_connect_dial(struct Proc *p, struct viv_socktab *tab,
-                                 u64 fd_raw, const struct viv_sock *e,
-                                 const u8 ip4[4], u16 port) {
+// dialed, as Linux ignores a retry's address in SS_CONNECTING. `ctl` is the
+// socket's own ctl Spoor, ref-held by the caller for the whole call.
+static s64 viv_sock_connect_dial_on(struct Proc *p, struct viv_socktab *tab,
+                                    u64 fd_raw, struct Spoor *ctl,
+                                    const struct viv_sock *e,
+                                    const u8 ip4[4], u16 port) {
     char path[64];
     u32  plen = viv_net_path(path, sizeof(path),
                              (enum viv_net_proto)e->proto, true, e->n, "data");
@@ -12566,7 +13556,7 @@ static s64 viv_sock_connect_dial(struct Proc *p, struct viv_socktab *tab,
         // slow one. Unreachable today (clen <= 48, far under any negotiated
         // msize) and checked anyway, because "wrote some of a command" must
         // never read as success.
-        s64 w = spoor_write_common(p, (hidx_t)fd_raw, (const u8 *)cmd, clen, false, 0);
+        s64 w = spoor_write_on(ctl, (const u8 *)cmd, clen, false, 0);
         if (w != (s64)clen)       return -(s64)T_E_CONNREFUSED;
         raddr = ((u32)ip4[0] << 24) | ((u32)ip4[1] << 16)
               | ((u32)ip4[2] << 8)  |  (u32)ip4[3];
@@ -12601,38 +13591,68 @@ static s64 viv_sock_connect_dial(struct Proc *p, struct viv_socktab *tab,
         return (rc == -(s64)T_E_TIMEDOUT) ? rc : -(s64)T_E_CONNREFUSED;
     }
 
-    // Read the socket's nonblocking state off ctl BEFORE the swap. Since N-1a
-    // admits SOCK_NONBLOCK, a socket(NONBLOCK)+connect() must stay nonblocking --
-    // but CNONBLOCK is a per-Spoor flag, and handle_replace installs a fresh data
-    // Spoor that does not carry it. Capture it here, re-apply after the swap.
-    // (netd's copy of the mode is per connection, so the swap keeps it.)
-    int  ctl_omode = 0;
-    bool ctl_nonblock = false;
-    (void)handle_get_status_flags(p, (hidx_t)fd_raw, &ctl_omode, &ctl_nonblock);
+    // Since N-1a admits SOCK_NONBLOCK, a socket(NONBLOCK)+connect() must stay
+    // nonblocking -- but CNONBLOCK is a per-Spoor flag and the data Spoor is
+    // fresh, so ctl's bit is copied onto data while data is still private (set
+    // after the swap, by number, it could flag whatever a peer thread had put
+    // at that number by then). netd's copy of the mode is per connection, so
+    // the swap keeps it.
+    if (spoor_flag_get(ctl) & CNONBLOCK) spoor_flag_set(dsp, CNONBLOCK);
 
-    if (handle_replace(p, (hidx_t)fd_raw, KOBJ_SPOOR, dr, dsp) < 0) {
+    // Keyed on ctl: a peer thread that closed this number while the call slept
+    // and put its own file there is refused, not swapped out and released.
+    //
+    // The commit rides INSIDE the swap's hold: the peer is recorded (a recvmsg
+    // on the connected socket synthesizes msg_name from it, as from the datagram
+    // sendto's), the row goes CONNECTED and gives up its ctl identity -- so no
+    // arm can see the fd on data while the row still reads CONNECTING. It is
+    // keyed on the socket we snapshotted (e->epoch) or, for a row a peer re-made
+    // meanwhile (a dup of this socket dup3'd back onto the number), on the ctl
+    // identity the swap took out: that row is the same socket, and the number
+    // now holds its connection.
+    struct viv_socktab_connected commit = {
+        .tab = tab, .fd = (s32)(s64)fd_raw, .expect_epoch = e->epoch, .ctl = ctl,
+        .addr = raddr, .port = rport, .ok = false, .detached = NULL,
+    };
+    if (handle_replace_hooked(p, (hidx_t)fd_raw, ctl, KOBJ_SPOOR, dr, dsp,
+                              viv_socktab_connected_locked, &commit) < 0) {
         spoor_clunk(dsp);
+        // A peer thread finishing this same connect (a read on the CONNECTING
+        // fd, say) swapped first: the connection is made and the number names
+        // it, so the surplus data fid goes and the call succeeds.
+        struct viv_sock now;
+        if (viv_socktab_get(tab, (s32)(s64)fd_raw, &now) && now.epoch == e->epoch &&
+            now.state == VIV_SOCK_CONNECTED)
+            return 0;
         return -(s64)T_E_IO;
     }
-    // Re-apply to the fd, which now names data. A failure is unreachable (the fd
-    // was just installed by handle_replace) and DELIBERATELY tolerated rather than
-    // unwound: connect() has already committed the connection, and a socket that
-    // is connected-but-blocking is a lesser evil than tearing down an established
-    // connection because a flag re-apply we cannot actually reach failed (F5c).
-    if (ctl_nonblock)
-        (void)handle_set_nonblock(p, (hidx_t)fd_raw, true);
-
-    // Record the peer so a recvmsg on this connected socket can synthesize
-    // msg_name (the same field the datagram sendto path records), and transition
-    // CONNECTED -- both under one lock hold, KEYED on the socket we snapshotted
-    // (e->n). If a peer thread closed and recycled this fd while we blocked in the
-    // data open, the write lands nowhere rather than marking a stranger's fresh
-    // socket connected-to-our-peer. connect() still returns success: the
-    // connection was made; a guest that closes an fd it is connecting on another
-    // thread has raced its own descriptor.
-    (void)viv_socktab_record_remote(tab, (s32)(s64)fd_raw, e->epoch, raddr, rport,
-                                    /*also_connect=*/true);
+    // The row's ctl reference; the fd's went with the swap, and the caller's
+    // own keeps ctl open until data is in place -- which it already is.
+    spoor_clunk(commit.detached);
     return 0;
+}
+
+// The socket's ctl Spoor is taken once and proved to be the row's own
+// (viv_sock_pin_ctl), so the dial is written to it, its mode is read off it and
+// the swap is keyed on it: a peer thread that reuses the number -- before the
+// pin or while the call sleeps -- gets none of the three.
+static s64 viv_sock_connect_dial(struct Proc *p, struct viv_socktab *tab,
+                                 u64 fd_raw, const struct viv_sock *e,
+                                 const u8 ip4[4], u16 port) {
+    rights_t want = (e->state == VIV_SOCK_CONNECTING) ? 0 : RIGHT_WRITE;
+    bool connected;
+    s64  err;
+    struct Spoor *ctl = viv_sock_pin_ctl(p, tab, fd_raw, e, want, &connected, &err);
+    if (!ctl) {
+        // Connected meanwhile by a peer thread: a CONNECTING row's wait is over
+        // (Linux's blocking retry returns once the handshake completes), and a
+        // FRESH one's connect() meets a connected socket.
+        if (connected) return (e->state == VIV_SOCK_CONNECTING) ? 0 : -(s64)T_E_ISCONN;
+        return err;
+    }
+    s64 rc = viv_sock_connect_dial_on(p, tab, fd_raw, ctl, e, ip4, port);
+    spoor_clunk(ctl);
+    return rc;
 }
 
 // A CONNECTING row is a connect() a caught signal interrupted, and POSIX has
@@ -12847,6 +13867,63 @@ static s64 viv_sock_getsockopt(struct Proc *p, u64 fd_raw, u64 level,
     return 0;
 }
 
+// The datagram send past the destination's parse, given it as a kernel address.
+// Re-dial: `connect ip!port` to the socket's own ctl (the guest fd, still ctl
+// for a FRESH socket), proved to be the one this row was claimed with.
+// All-or-nothing, like connect's own verb write. The pin is held through the
+// send: it is a fid on connection N, so netd cannot hand N to another socket
+// while the data file is opened by path below.
+static s64 viv_sock_dgram_send(struct Proc *p, struct viv_socktab *tab,
+                               const struct viv_sock *e, u64 fd_raw,
+                               u64 buf_va, u64 len, const u8 ip4[4], u16 port) {
+    char cmd[48];
+    u32  clen = vivarium_net_cmd_ipport(cmd, sizeof(cmd), "connect", ip4, port);
+    if (clen == 0) return -(s64)T_E_INVAL;
+    bool connected;
+    s64  rc;
+    struct Spoor *ctl = viv_sock_pin_ctl(p, tab, fd_raw, e, RIGHT_WRITE, &connected, &rc);
+    if (!ctl) {
+        // A peer thread's connect() won the socket meanwhile: EISCONN, what
+        // vivarium_sendto_decide answers a destination on a socket past FRESH.
+        return connected ? -(s64)T_E_ISCONN : rc;
+    }
+    s64 w = spoor_write_on(ctl, (const u8 *)cmd, clen, false, 0);
+    if (w != (s64)clen) {
+        spoor_clunk(ctl);
+        if (w == -(s64)T_E_INTR) return w;   // a caught signal, not a refusal
+        return -(s64)T_E_CONNREFUSED;
+    }
+
+    // Move the payload on a data Spoor opened for exactly this datagram; a UDP
+    // write is one datagram. The staging is the native write's own
+    // (sys_write_staged), with the gates SYS_WRITE applies ahead of it: the range
+    // check, a zero length writing nothing, and the SYS_RW_MAX cap. (No weft
+    // fast path: a freshly opened data fid is never weft-bound.)
+    struct Spoor *dsp;
+    s64 drc = viv_sock_resolve(p, (enum viv_net_proto)e->proto, e->n, "data", &dsp);
+    if (drc < 0) {
+        spoor_clunk(ctl);
+        return drc;
+    }
+    s64 sent;
+    if (!sys_validate_user_buf(buf_va, len)) sent = -(s64)T_E_FAULT;
+    else if (len == 0)                       sent = 0;
+    else sent = sys_write_staged(p, (hidx_t)-1, dsp, buf_va,
+                                 (len > SYS_RW_MAX) ? (u64)SYS_RW_MAX : len);
+    spoor_clunk(dsp);
+    spoor_clunk(ctl);
+    if (sent < 0) return sent;
+
+    // Record the destination AFTER the send succeeds -- a failed dial must not
+    // overwrite a working remote (recvmsg would then report the wrong peer, which
+    // musl's res_msend rejects via memcmp). Keyed on the snapshot (e->epoch): a
+    // datagram that raced a peer close+reuse of this fd records nowhere.
+    u32 raddr = ((u32)ip4[0] << 24) | ((u32)ip4[1] << 16)
+              | ((u32)ip4[2] << 8)  |  (u32)ip4[3];
+    (void)viv_socktab_record_remote(tab, (s32)(s64)fd_raw, e->epoch, raddr, port);
+    return sent;
+}
+
 // The connectionless UDP datagram send (N-2a): dial `addr` on the ctl fd (netd
 // re-points conn N per call, server.rs), then move the payload on a transient
 // data fid. The guest fd stays `ctl`, so a subsequent sendto to a DIFFERENT peer
@@ -12875,41 +13952,7 @@ static s64 viv_sock_dgram_sendto(struct Proc *p, struct viv_socktab *tab,
         u16 fam = (u16)((u16)sa[0] | ((u16)sa[1] << 8));
         return (fam != 2) ? -(s64)T_E_AFNOSUPPORT : -(s64)T_E_INVAL;
     }
-
-    // Re-dial: `connect ip!port` to ctl (the guest fd, still ctl for a FRESH
-    // socket). All-or-nothing, like connect's own verb write.
-    char cmd[48];
-    u32  clen = vivarium_net_cmd_ipport(cmd, sizeof(cmd), "connect", ip4, port);
-    if (clen == 0) return -(s64)T_E_INVAL;
-    s64 w = spoor_write_common(p, (hidx_t)fd_raw, (const u8 *)cmd, clen, false, 0);
-    if (w == -(s64)T_E_INTR) return w;   // a caught signal, not a refusal
-    if (w != (s64)clen) return -(s64)T_E_CONNREFUSED;
-
-    // Move the payload on a data Spoor opened for exactly this datagram; a UDP
-    // write is one datagram. The staging is the native write's own
-    // (sys_write_staged), with the gates SYS_WRITE applies ahead of it: the range
-    // check, a zero length writing nothing, and the SYS_RW_MAX cap. (No weft
-    // fast path: a freshly opened data fid is never weft-bound.)
-    struct Spoor *dsp;
-    s64 drc = viv_sock_resolve(p, (enum viv_net_proto)e->proto, e->n, "data", &dsp);
-    if (drc < 0) return drc;
-    s64 sent;
-    if (!sys_validate_user_buf(buf_va, len)) sent = -(s64)T_E_FAULT;
-    else if (len == 0)                       sent = 0;
-    else sent = sys_write_staged(p, (hidx_t)-1, dsp, buf_va,
-                                 (len > SYS_RW_MAX) ? (u64)SYS_RW_MAX : len);
-    spoor_clunk(dsp);
-    if (sent < 0) return sent;
-
-    // Record the destination AFTER the send succeeds -- a failed dial must not
-    // overwrite a working remote (recvmsg would then report the wrong peer, which
-    // musl's res_msend rejects via memcmp). Keyed on the snapshot (e->n): a
-    // datagram that raced a peer close+reuse of this fd records nowhere.
-    u32 raddr = ((u32)ip4[0] << 24) | ((u32)ip4[1] << 16)
-              | ((u32)ip4[2] << 8)  |  (u32)ip4[3];
-    (void)viv_socktab_record_remote(tab, (s32)(s64)fd_raw, e->epoch, raddr, port,
-                                    /*also_connect=*/false);
-    return sent;
+    return viv_sock_dgram_send(p, tab, e, fd_raw, buf_va, len, ip4, port);
 }
 
 // sendto(fd, buf, len, flags, addr, addrlen) / recvfrom(fd, buf, len, flags,
@@ -13126,8 +14169,19 @@ static s64 viv_sock_listen(struct Proc *p, u64 fd_raw, u64 backlog) {
     u32  clen = vivarium_net_cmd_announce(cmd, sizeof(cmd), ip4, e.bound_port);
     if (clen == 0) return -(s64)T_E_INVAL;
 
+    // The announce goes to the socket's own ctl, proved to be the one this row
+    // was claimed with (viv_sock_pin_ctl), as connect's dial does.
+    bool connected;
+    s64  perr;
+    struct Spoor *ctl = viv_sock_pin_ctl(p, tab, fd_raw, &e, RIGHT_WRITE, &connected, &perr);
+    if (!ctl) {
+        // A peer thread's connect() won the socket meanwhile: EINVAL, what
+        // vivarium_listen_decide answers a CONNECTED socket.
+        return connected ? -(s64)T_E_INVAL : perr;
+    }
     // All-or-nothing, exactly as connect's dial verb -- see the note there.
-    s64 w = spoor_write_common(p, (hidx_t)fd_raw, (const u8 *)cmd, clen, false, 0);
+    s64 w = spoor_write_on(ctl, (const u8 *)cmd, clen, false, 0);
+    spoor_clunk(ctl);
     if (w != (s64)clen) {
         // netd refuses an announce for a port already listening, a socket
         // already open, or a port it will not take. EADDRINUSE is the one a
@@ -13135,8 +14189,8 @@ static s64 viv_sock_listen(struct Proc *p, u64 fd_raw, u64 backlog) {
         return -(s64)T_E_ADDRINUSE;
     }
 
-    // Keyed on the snapshot (e.n): a listen that raced a peer close+reuse of this
-    // fd transitions nowhere -- the socket the guest announced is gone.
+    // Keyed on the snapshot (e.epoch): a listen that raced a peer close+reuse of
+    // this fd transitions nowhere -- the socket the guest announced is gone.
     if (!viv_socktab_set_state(tab, (s32)(s64)fd_raw, e.epoch, VIV_SOCK_LISTENING))
         return -(s64)T_E_NOTSOCK;
     return 0;
@@ -13181,6 +14235,14 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     u32  plen = viv_net_path(path, sizeof(path), proto, true, e.n, "listen");
     if (plen == 0) return -(s64)T_E_INVAL;
 
+    // The descriptor's number is RESERVED before the block too, as Linux's
+    // accept4 takes it: a full fd table answers EMFILE before a peer is
+    // connected, and every step that can fail after the block -- the reads, the
+    // row, the address copy-out -- runs before the install, so a failure
+    // publishes nothing and its unwind touches only this call's own number.
+    hidx_t dh = handle_reserve(p, 0);
+    if (dh < 0)                            return -(s64)T_E_MFILE;
+
     // Every file below stays a PRIVATE Spoor until the last step (NP-5): the new
     // connection's ctl, its remote file and its data file are resolved outside
     // the guest's fd table, so while the RPCs below sleep no number of the
@@ -13195,7 +14257,10 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     rights_t      lr;
     s64 lrc = sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, path, plen,
                                          2u /* ORDWR */, &lsp, &lr);
-    if (lrc < 0) return lrc;
+    if (lrc < 0) {
+        handle_unreserve(p, dh);
+        return lrc;
+    }
     // netd held that open until a call arrived: the connection is ours now, and
     // an EINTR from the reads and the data open below would hang it up.
     viv_wait_is_over();
@@ -13205,6 +14270,7 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     s64 got = spoor_read_on(lsp, nbuf, sizeof(nbuf), false, 0);
     u32 m   = 0;
     if (got <= 0 || !vivarium_parse_conn_n((const char *)nbuf, (u32)got, &m)) {
+        handle_unreserve(p, dh);
         spoor_clunk(lsp);
         return -(s64)T_E_IO;
     }
@@ -13236,6 +14302,7 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     char dpath[64];
     u32  dlen = viv_net_path(dpath, sizeof(dpath), proto, true, m, "data");
     if (dlen == 0) {
+        handle_unreserve(p, dh);
         spoor_clunk(lsp);
         return -(s64)T_E_INVAL;
     }
@@ -13243,6 +14310,7 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     rights_t      dr;
     if (sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, dpath, dlen,
                                    2u /* ORDWR */, &dsp, &dr) < 0) {
+        handle_unreserve(p, dh);
         spoor_clunk(lsp);
         return -(s64)T_E_CONNABORTED;
     }
@@ -13252,20 +14320,16 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     // Plan 9 connection is two files.
     spoor_clunk(lsp);
 
-    // The connection's first guest number: the fd accept() returns. A full table
-    // is EMFILE, as Linux's accept answers it; the data Spoor's release frees M.
-    hidx_t dh = handle_alloc(p, KOBJ_SPOOR, dr, dsp);
-    if (dh < 0) {
-        spoor_clunk(dsp);
-        return -(s64)T_E_MFILE;
-    }
+    // The connection's guest number is the reservation; until the install at
+    // the end, dsp alone holds M, so clunking it on a failure frees M.
     s64 dfd = (s64)dh;
 
-    // Born CONNECTED in one lock hold -- the accepted fd IS `data`. Doing it in
-    // claim (rather than claim-then-set_state) closes the window in which a peer
-    // thread could observe the freshly-installed fd as FRESH.
-    if (!viv_socktab_claim(tab, (s32)dfd, proto, m, VIV_SOCK_CONNECTED)) {
-        handle_close(p, (hidx_t)dfd);      // frees M
+    // Born CONNECTED in one lock hold -- the accepted fd IS `data`, so the row
+    // has no ctl identity. Doing it in claim (rather than claim-then-set_state)
+    // leaves no moment at which the row reads FRESH.
+    if (!viv_socktab_claim(tab, (s32)dfd, proto, m, VIV_SOCK_CONNECTED, NULL)) {
+        handle_unreserve(p, dh);
+        spoor_clunk(dsp);                  // frees M
         return -(s64)T_E_MFILE;
     }
 
@@ -13275,24 +14339,20 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     // struct unconditionally -- so a failure here is reported, not ignored.
     // V-5d F2: EVERY exit from here unwinds the accept.
     //
-    // By this point the accept has fully committed -- `dfd` is an open handle,
-    // the socktab entry is claimed, and netd's connection M is live and held by
-    // `dfd` alone. A bare `return -EFAULT` would leave the guest owning all
-    // three and TELL IT NOTHING, since the fd number is the return value it
-    // just lost: one handle (of PROC_HANDLE_MAX), one socktab entry (of
-    // VIV_SOCK_MAX) and one netd slot (of netd's MAX_SLOTS, which is shared
-    // across every /net client on the box) burned per call, reclaimable only by
-    // Proc death. Linux unwinds here too -- __sys_accept4's move_addr_to_user
-    // failure goes to out_fd: fput(newfile); put_unused_fd(newfd).
-    //
-    // The drop must precede the close: viv_socktab_drop is keyed on the fd, so
-    // closing first would leave an entry pointing at a number the next
-    // fd-creating call can be handed -- the stale-entry bug the close hook
-    // exists to prevent, reintroduced from the other end.
+    // The copy-out runs between the reservation and the install, as Linux's
+    // accept4 orders it (move_addr_to_user, then fd_install; a failure goes to
+    // fput + put_unused_fd). Returning EFAULT after an install would leave the
+    // guest a descriptor it was never told the number of, holding one handle,
+    // one socktab entry and one netd slot (of MAX_SLOTS, shared by every /net
+    // client on the box); closing an installed descriptor by number to undo it
+    // would close whatever a peer thread had put there by then. Here the
+    // unwind drops the row keyed on this call's own reserved number, returns
+    // the number, and clunks the data Spoor, which frees M.
     if (addr_va != 0 && addrlen_va != 0) {
         u32 cap = 0;
+        // Byte-wise: the guest's addrlen pointer need not be aligned.
         if (!sys_validate_user_buf(addrlen_va, 4) ||
-            uaccess_load_u32(addrlen_va, &cap) != 0)
+            viv_load_u32(addrlen_va, &cap) != 0)
             goto fault_unwind;
 
         // If `remote` could not be read we still return the fd -- the peer is
@@ -13311,14 +14371,16 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
                 if (uaccess_store_u8(addr_va + i, sa[i]) != 0)
                     goto fault_unwind;
         }
-        if (uaccess_store_u32(addrlen_va, salen) != 0) goto fault_unwind;
+        if (viv_store_u32(addrlen_va, salen) != 0) goto fault_unwind;
     }
 
+    handle_install_reserved(p, dh, KOBJ_SPOOR, dr, dsp, /*cloexec=*/false);
     return dfd;
 
 fault_unwind:
     viv_socktab_drop(tab, (s32)dfd);
-    handle_close(p, (hidx_t)dfd);     // drops M's last ref -> netd frees it
+    handle_unreserve(p, dh);
+    spoor_clunk(dsp);                 // M's last ref -> netd frees it
     return -(s64)T_E_FAULT;
 }
 
@@ -13388,9 +14450,12 @@ static s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds,
                              : sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT,
                                                           path, plen, 0u /* OREAD */,
                                                           &sp, &r);
-                if (rc == -(s64)T_E_NOMEM) {
+                if (rc == -(s64)T_E_NOMEM || rc == -(s64)T_E_INTR) {
                     // V-5d F6: a SHORTAGE fails the whole call, as Linux's poll
                     // and select do (ENOMEM), rather than posing as a broken fd.
+                    // So does a caught note that ended the open's wait: nothing is
+                    // wrong with the socket, and the caller is owed its EINTR. A
+                    // POLLNVAL here tells an event loop to close a live connection.
                     result = rc;
                     goto out;
                 }
@@ -13400,9 +14465,7 @@ static s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds,
                     // is the POSIX answer for an fd that cannot be polled, and it
                     // is per-pollfd: one broken socket must not fail the call for
                     // the fds beside it (pselect6 then turns it into a whole-call
-                    // EBADF, select's own contract). A dev walk that failed for want
-                    // of memory lands here too: stalk reports every dev walk miss
-                    // as T_E_NOENT.
+                    // EBADF, select's own contract).
                     kfds[i].fd = -1;
                     continue;
                 }
@@ -13502,10 +14565,22 @@ static bool viv_timeout_from_timespec(u64 tmo_va, s32 *out_ms, s32 *out_err) {
     return vivarium_timespec_to_ms(ts.tv_sec, ts.tv_nsec, out_ms, out_err);
 }
 
+// A wait's own mask, read and put in place right before the wait, with everything that
+// could still refuse the call behind it (ARCH 8.8.3). 0 to go on. notes_wait_mask_end
+// follows the wait, and does nothing if no mask went in.
+static s64 viv_wait_mask_begin(u64 set_va, s32 timeout_ms) {
+    if (set_va == 0) return 0;
+    u64 want = 0;
+    if (!sys_validate_user_buf(set_va, sizeof(u64)) || viv_load_u64(set_va, &want) != 0)
+        return -(s64)T_E_FAULT;
+    return notes_wait_mask_begin(current_thread(), viv_sigset_to_notemask(want, &g_viv_notebits),
+                                 timeout_ms < 0);
+}
+
 static s64 viv_ppoll(struct Proc *p, u64 fds_va, u64 nfds, u64 tmo_va,
-                     u64 sigmask_va) {
+                     u64 sigmask_va, u64 sigsetsize) {
     s32 err = 0;
-    if (!vivarium_ppoll_decide(nfds, sigmask_va, &err)) return -(s64)err;
+    if (!vivarium_ppoll_decide(nfds, sigmask_va, sigsetsize, &err)) return -(s64)err;
 
     s32 timeout_ms = -1;
     if (!viv_timeout_from_timespec(tmo_va, &timeout_ms, &err)) return -(s64)err;
@@ -13513,7 +14588,13 @@ static s64 viv_ppoll(struct Proc *p, u64 fds_va, u64 nfds, u64 tmo_va,
     // nfds == 0 is Linux's "sleep for the timeout". The native poll rejects it
     // (deliberately -- see sys_poll_sleep_for), so it routes to the sleep rather
     // than declining as it did before V-5c-2.
-    if (nfds == 0) return sys_poll_sleep_for(timeout_ms);
+    if (nfds == 0) {
+        s64 slept = viv_wait_mask_begin(sigmask_va, timeout_ms);
+        if (slept != 0) return slept;
+        slept = sys_poll_sleep_for(timeout_ms);
+        notes_wait_mask_end(current_thread(), slept);
+        return slept;
+    }
 
     u64 buf_bytes = nfds * sizeof(struct pollfd);
     if (!sys_validate_user_buf(fds_va, buf_bytes))      return -(s64)T_E_FAULT;
@@ -13524,7 +14605,10 @@ static s64 viv_ppoll(struct Proc *p, u64 fds_va, u64 nfds, u64 tmo_va,
         if (uaccess_load_u8(fds_va + i, &kbytes[i]) != 0) return -(s64)T_E_FAULT;
     }
 
-    s64 result = viv_poll_translated(p, kfds, nfds, timeout_ms);
+    s64 result = viv_wait_mask_begin(sigmask_va, timeout_ms);
+    if (result != 0) return result;
+    result = viv_poll_translated(p, kfds, nfds, timeout_ms);
+    notes_wait_mask_end(current_thread(), result);
 
     if (result < 0) return result;
     if (poll_writeback_revents(fds_va, kfds, nfds) != 0) return -(s64)T_E_FAULT;
@@ -13543,15 +14627,24 @@ static s64 viv_ppoll(struct Proc *p, u64 fds_va, u64 nfds, u64 tmo_va,
 // THE SIXTH ARGUMENT IS A POINTER TO A PAIR, not a mask. aarch64 caps a syscall
 // at six registers and pselect6 needs seven things, so Linux packs the last two
 // into `struct { const sigset_t *ss; size_t ss_len; }` and passes its address.
-// A NULL sixth argument is unambiguously "no signal mask"; anything non-NULL is
-// declined without being dereferenced, since a non-NULL pair holding a NULL ss
-// is a distinction we do not need to make in order to say no.
+// A NULL sixth argument and a pair holding a NULL ss both mean no mask, and only a
+// mask has its size looked at (Linux's set_user_sigmask).
 static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
                         u64 ex_va, u64 tmo_va, u64 sigmask_va) {
     s32 err   = 0;
     u32 nfds  = 0;
-    if (!vivarium_pselect6_decide(nfds_arg, sigmask_va, &nfds, &err))
+    if (!vivarium_pselect6_decide(nfds_arg, &nfds, &err))
         return -(s64)err;
+
+    u64 set_va = 0;
+    if (sigmask_va != 0) {
+        u64 ss_len = 0;
+        if (!sys_validate_user_buf(sigmask_va, 2u * sizeof(u64)) ||
+            viv_load_u64(sigmask_va, &set_va) != 0 ||
+            viv_load_u64(sigmask_va + sizeof(u64), &ss_len) != 0)
+            return -(s64)T_E_FAULT;
+        if (set_va != 0 && ss_len != sizeof(u64)) return -(s64)T_E_INVAL;
+    }
 
     s32 timeout_ms = -1;
     if (!viv_timeout_from_timespec(tmo_va, &timeout_ms, &err)) return -(s64)err;
@@ -13582,12 +14675,16 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
                                    POLL_MAX_NFDS, &count, &err))
         return -(s64)err;
 
+    s64 begun = viv_wait_mask_begin(set_va, timeout_ms);
+    if (begun != 0) return begun;
+
     u32 bits = 0;
     if (count == 0) {
         // No fd contributes: `select(0, NULL, NULL, NULL, &tv)`, the classic
         // portable sleep, and equally `select(n, ...)` with every set empty.
         // Nothing to poll -- but there is still something to write back.
         s64 slept = sys_poll_sleep_for(timeout_ms);
+        notes_wait_mask_end(current_thread(), slept);
         if (slept < 0) return slept;
 
         // Linux writes the sets back on this path too: it copies FDS_BYTES(n)
@@ -13602,6 +14699,7 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
         }
     } else {
         s64 result = viv_poll_translated(p, kfds, count, timeout_ms);
+        notes_wait_mask_end(current_thread(), result);
         if (result < 0) return result;
 
         if (!vivarium_pollfds_to_fdset(kfds, count, rd_va ? rd : NULL,
@@ -14028,6 +15126,7 @@ static int viv_ioctl_emit_flag(char *out, const char *name, bool set) {
 // tcgetattr/modify/tcsetattr for the flags we implement. c_cc carries the Linux
 // INIT_C_CC baseline (asm-generic termbits indices) so a guest sees real
 // control chars; the rest stay 0.
+VISIBLE_IF_KERNEL_TESTS
 void viv_cons_to_linux_termios(u32 cons_flags, struct viv_linux_termios *out) {
     if (!out) return;
     for (u64 i = 0; i < sizeof(*out); i++) ((u8 *)out)[i] = 0;   // defined zeros
@@ -14059,6 +15158,7 @@ void viv_cons_to_linux_termios(u32 cons_flags, struct viv_linux_termios *out) {
 // result FULLY determines the mode regardless of the current one. Returns the
 // byte count; g must hold >= 64 bytes (max 5*8=40). onlcr requires OPOST --
 // Linux translates NL only under OPOST, so native ONLCR is on iff both.
+VISIBLE_IF_KERNEL_TESTS
 int viv_linux_termios_to_grammar(const struct viv_linux_termios *tio, char *g) {
     int n = 0;
     n += viv_ioctl_emit_flag(g + n, "icanon", (tio->c_lflag & VIV_LINUX_ICANON) != 0u);
@@ -14285,8 +15385,9 @@ static s64 viv_clock_nanosleep(u64 clk, u64 flags, u64 req_va, u64 rem_va) {
 // next getdents64 resumes at the first unconsumed entry with no shell-side
 // state (the cookie is the 9P resume token). Returns bytes emitted (0 when
 // the first record does not fit -- the caller's EINVAL row).
-// Non-static: the format row is pinned by unit tests (the
+// Visible to the tests: the format row is pinned by unit tests (the
 // sys_open_create_kpath_for_proc pattern -- testable without an EL0 thread).
+VISIBLE_IF_KERNEL_TESTS
 u64 viv_dirent64_encode_run(const u8 *src, u64 src_len,
                             u8 *dst, u64 dst_cap,
                             u64 *last_cookie_out) {
@@ -14514,9 +15615,7 @@ static s64 viv_kill(struct exception_context *ctx, struct Proc *p, int pid, int 
     if (tid > 0) {
         // The caller's own thread list can change under it (a peer exits), so
         // it is read under the lock every thread-list walk holds.
-        irq_state_t s = proc_table_lock_acquire();
-        self = proc_holds_tid_locked(p, tid);
-        proc_table_lock_release(s);
+        self = proc_holds_tid(p, tid);
         if (self && pid > 0 && pid != p->pid) return -(s64)T_E_SRCH;
     } else {
         // A negative pid is a process group, or every process: the gate admits
@@ -14536,6 +15635,10 @@ static s64 viv_kill(struct exception_context *ctx, struct Proc *p, int pid, int 
             if (!ctx) return 1;
             proc_fault_terminate(name, ctx->elr);
         }
+        // tkill and tgkill name a thread; `kill` ends the group wherever it is
+        // aimed, through the self arm's one cascade.
+        if (tid > 0 && !notes_name_is_kill(name))
+            return (s64)proc_note_thread(p, tid, name, p);
         return postnote_self(p, name);
     }
     // A snare:* death is the caller's own to choose, never another Proc's.
@@ -14558,12 +15661,46 @@ static s64 viv_kill(struct exception_context *ctx, struct Proc *p, int pid, int 
     return w.err ? w.err : -(s64)T_E_PERM;
 }
 
-// Test support (the sys_postnote_*_for_test convention): drives the REAL shell
-// with an explicit caller. Deliberately absent from any header.
-s64 viv_kill_for_test(struct Proc *caller, int pid, int tid, u64 sig);
+#ifdef KERNEL_TESTS
+// Test support: drives the REAL shell with an explicit caller.
 s64 viv_kill_for_test(struct Proc *caller, int pid, int tid, u64 sig) {
     return viv_kill(NULL, caller, pid, tid, sig);
 }
+#endif
+
+// What a disposition just stored in the table means for what is already pending.
+//
+// POSIX 2.4.3 / Linux do_sigaction: a disposition that IGNORES -- SIG_IGN, or
+// SIG_DFL for a signal whose default is ignore -- discards every instance already
+// pending, blocked or not. AFTER the store, so notes_post's under-lock disposition
+// read and this discard are one step (see notes_discard_name): a poster that saw
+// SIG_DFL enqueued in a lock hold this one follows, and is removed here; one that
+// takes the lock after this sees the new value and drops. Without it the pending
+// note waited for the EL0 tail's discard arm, and a guest that re-installed a
+// HANDLER before unblocking had it delivered -- a signal POSIX says died at the
+// SIG_IGN. Nothing to discard is the common case and costs one locked scan of an
+// empty ring.
+//
+// Whatever the disposition, what stays pending is judged by it (ARCH 8.8.3): a row
+// that TERMINATES ends a wait that rode the note out, one that CATCHES interrupts
+// it, and a handler installed over an armed terminate latch disarms it.
+static void viv_sigaction_settled(struct Proc *p, enum viv_signote note,
+                                  const struct viv_ksigaction *act) {
+    if (act->handler == VIV_SIG_IGN ||
+        (act->handler == VIV_SIG_DFL && viv_signote_default_is_ignore(note) &&
+         !proc_is_self_managing_notes(p))) {
+        const char *nm = viv_signote_note_name(note);
+        if (nm) (void)notes_discard_name(p, nm);
+    }
+    notes_disposition_reread(p);
+}
+
+#ifdef KERNEL_TESTS
+void viv_sigaction_settled_for_test(struct Proc *p, enum viv_signote note,
+                                    const struct viv_ksigaction *act) {
+    viv_sigaction_settled(p, note, act);
+}
+#endif
 
 // umask(mask). Linux keeps mask & 0777 and never fails; the native SYS_UMASK
 // refuses stray bits, so the shell masks first. It exchanges through the native
@@ -14572,9 +15709,340 @@ static s64 viv_umask(struct Proc *p, u64 mask) {
     return (s64)proc_umask_exchange(p, (u32)mask & 0777u);
 }
 
-s64 viv_umask_for_test(struct Proc *p, u64 mask);
+#ifdef KERNEL_TESTS
 s64 viv_umask_for_test(struct Proc *p, u64 mask) {
     return viv_umask(p, mask);
+}
+#endif // KERNEL_TESTS
+
+// The queue's lock, because a one-shot's reset holds it across the read and the store:
+// without it the reset can land on a row a peer has written since, and that peer's
+// sigaction has returned.
+static void viv_sigtab_store(struct Proc *p, struct viv_sigtab *tab, enum viv_signote note,
+                             const struct viv_ksigaction *act) {
+    spin_lock(&p->notes->lock);
+    (void)viv_sigtab_set(tab, note, act);
+    spin_unlock(&p->notes->lock);
+}
+
+// SYS_NOTE_DISPOSE past its copy (ARCH 8.8.3). Row first, flag second, each with
+// RELEASE, so a reader that sees the table govern reads the row. Default needs a
+// table only when there is one to clear, as rt_sigaction's SIG_DFL does.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_note_dispose_for_proc(struct Proc *p, const char *name, u64 disposition,
+                              u64 flags) {
+    _Static_assert(NOTE_DISP_FLAGS < (1u << NOTE_DISP_MASK_SHIFT) &&
+                   NOTE_MASK_SUPPORTED < (1u << NOTE_DISP_MASK_SHIFT),
+                   "the flags word holds the flags below the mask, and every family");
+    u64 row_mask = flags >> NOTE_DISP_MASK_SHIFT;
+    if (disposition > NOTE_DISP_CAUGHT) return -(s64)T_E_INVAL;
+    if ((flags & (NOTE_DISP_MASK(1u) - 1u)) & ~(u64)NOTE_DISP_FLAGS) return -(s64)T_E_INVAL;
+    if (row_mask & ~(u64)NOTE_MASK_SUPPORTED) return -(s64)T_E_INVAL;
+    if (flags && disposition != NOTE_DISP_CAUGHT) return -(s64)T_E_INVAL;
+    enum viv_signote note = viv_signote_from_note_name(name);
+    if (note == VIV_SIGNOTE_NONE || note == VIV_SIGNOTE_KILL) return -(s64)T_E_INVAL;
+    // With nothing to enter and no fd to read it, a caught row would hold the note
+    // forever.
+    if (disposition == NOTE_DISP_CAUGHT &&
+        __atomic_load_n(&p->handler_va, __ATOMIC_ACQUIRE) == 0 &&
+        !proc_is_self_managing_notes(p))
+        return -(s64)T_E_INVAL;
+
+    struct viv_ksigaction act = { .handler = VIV_SIG_DFL, .flags = 0,
+                                  .restorer = 0, .mask = 0 };
+    if (disposition == NOTE_DISP_IGNORE) act.handler = VIV_SIG_IGN;
+    if (disposition == NOTE_DISP_CAUGHT) {
+        act.handler = VIV_NATIVE_CAUGHT;
+        if (flags & NOTE_DISP_RESTART)   act.flags |= VIV_SA_RESTART;
+        if (flags & NOTE_DISP_RESETHAND) act.flags |= VIV_SA_RESETHAND;
+        if (flags & NOTE_DISP_NODEFER)   act.flags |= VIV_SA_NODEFER;
+        // In note bits, where a guest's row holds its sigset: no reader asks one of
+        // the other's, since the delivery arm goes by the Proc's phenotype.
+        act.mask = row_mask;
+    }
+    struct viv_sigtab *tab = __atomic_load_n(&p->sigtab, __ATOMIC_ACQUIRE);
+    if (disposition != NOTE_DISP_DEFAULT && !tab) {
+        tab = viv_sigtab_of(p);
+        if (!tab) return -(s64)T_E_NOMEM;
+    }
+    if (tab) viv_sigtab_store(p, tab, note, &act);
+    __atomic_or_fetch(&p->proc_flags, PROC_FLAG_NOTE_TABLE, __ATOMIC_RELEASE);
+    viv_sigaction_settled(p, note, &act);
+    return 0;
+}
+
+static s64 sys_note_dispose_handler(u64 name_va, u64 name_len_raw, u64 disposition,
+                                    u64 flags) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc) return -(s64)T_E_INVAL;
+    char buf[NOTE_NAME_MAX];
+    s64 name_err = postnote_copy_name(name_va, name_len_raw, buf);
+    if (name_err) return name_err;
+    return sys_note_dispose_for_proc(t->proc, buf, disposition, flags);
+}
+
+// poll's copies, around the mask's window. The array is read before the mask goes in, so
+// a call that was going to fault has changed nothing.
+static s64 sys_note_wait_poll(struct Thread *t, u64 mask, u64 fds_va, s64 timeout_ns,
+                              u64 nfds) {
+    if (nfds > POLL_MAX_NFDS) return -(s64)T_E_INVAL;
+    u64 buf_bytes = nfds * sizeof(struct pollfd);
+    struct pollfd kfds[POLL_MAX_NFDS];
+    if (nfds != 0) {
+        if (!sys_validate_user_buf(fds_va, buf_bytes)) return -(s64)T_E_FAULT;
+        u8 *kbytes = (u8 *)kfds;
+        for (u64 i = 0; i < buf_bytes; i++) {
+            if (uaccess_load_u8(fds_va + i, &kbytes[i]) != 0) return -(s64)T_E_FAULT;
+        }
+    }
+
+    s32 timeout_ms = -1;
+    if (timeout_ns >= 0) {
+        u64 ms = (u64)timeout_ns / 1000000u + ((u64)timeout_ns % 1000000u != 0u);
+        timeout_ms = ms > 0x7fffffffu ? 0x7fffffff : (s32)ms;
+    }
+
+    t->note_interruptible = true;       // as native_note_class has SYS_POLL
+    s64 begun = notes_wait_mask_begin(t, mask, timeout_ns < 0);
+    if (begun != 0) return begun;
+    s64 result = nfds != 0 ? sys_poll_for_proc(t->proc, kfds, nfds, timeout_ms)
+                           : sys_poll_sleep_for(timeout_ms);
+    notes_wait_mask_end(t, result);
+    if (result < 0 || nfds == 0) return result;
+    if (poll_writeback_revents(fds_va, kfds, nfds) != 0) return -(s64)T_E_FAULT;
+    return result;
+}
+
+// ARCH 8.8.3; the form's rules are on the number (syscall.h).
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_note_wait_handler(u64 how, u64 set, u64 rec_va, u64 timeout_raw, u64 nfds_raw) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc) return -(s64)T_E_INVAL;
+    s64 timeout_ns = (s64)timeout_raw;
+
+    if (how == NOTE_WAIT_POLL) return sys_note_wait_poll(t, set, rec_va, timeout_ns, nfds_raw);
+    if (how == NOTE_WAIT_PENDING) {
+        if (set != 0 || rec_va != 0 || timeout_raw != 0) return -(s64)T_E_INVAL;
+        return (s64)notes_wait_pending(t);
+    }
+    if (how == NOTE_WAIT_SUSPEND) {
+        if (rec_va != 0 || timeout_ns >= 0) return -(s64)T_E_INVAL;
+        return notes_wait_suspend(t, set);
+    }
+    if (how != NOTE_WAIT_TAKE || !notes_take_word_valid(set)) return -(s64)T_E_INVAL;
+    if (rec_va != 0 && !sys_validate_user_buf(rec_va, sizeof(struct note_record)))
+        return -(s64)T_E_FAULT;
+
+    struct Note note;
+    int direct;
+    s64 r = notes_wait_take(t, set, timeout_ns, &note, &direct);
+    if (r != 0) return r;
+    if (rec_va != 0 && uaccess_copy_out(rec_va, &note, sizeof(note)) != 0) {
+        notes_wait_untake(t, direct, &note);
+        return -(s64)T_E_FAULT;
+    }
+    return 0;
+}
+
+// rt_sigtimedwait past its sigset. The frame's reason for SI_KERNEL holds here too: the
+// union has no source a guest should trust, so it stays zero (vivarium.h).
+static s64 viv_rt_sigtimedwait(struct Thread *t, u64 set, u64 info_va, u64 ts_va) {
+    s64 timeout_ns = -1;
+    if (ts_va != 0) {
+        struct t_timespec ts;
+        if (!sys_validate_user_buf(ts_va, sizeof(ts)) ||
+            uaccess_copy_in(&ts, ts_va, sizeof(ts)) != 0)
+            return -(s64)T_E_FAULT;
+        s32 err = 0;
+        if (!vivarium_timespec_to_ns(ts.tv_sec, ts.tv_nsec, &timeout_ns, &err))
+            return -(s64)err;
+    }
+    if (info_va != 0 && !sys_validate_user_buf(info_va, sizeof(struct viv_linux_siginfo)))
+        return -(s64)T_E_FAULT;
+
+    struct Note note;
+    int direct;
+    s64 r = notes_wait_take(t, notes_take_for_sigset(set), timeout_ns, &note, &direct);
+    if (r != 0) return r;
+
+    u64 signum = viv_signote_to_signal(viv_signote_from_note_name(note.name));
+    if (info_va != 0) {
+        struct viv_linux_siginfo si;
+        u8 *raw = (u8 *)&si;
+        for (u32 i = 0; i < (u32)sizeof(si); i++) raw[i] = 0;
+        si.si_signo = (s32)signum;
+        si.si_code  = VIV_SI_KERNEL;
+        if (uaccess_copy_out(info_va, &si, sizeof(si)) != 0) {
+            notes_wait_untake(t, direct, &note);
+            return -(s64)T_E_FAULT;
+        }
+    }
+    return (s64)signum;
+}
+
+// mmap(addr, len, prot, flags, fd, offset), x0..x5, judged in Linux's order
+// (arm64 sys_mmap, ksys_mmap_pgoff, do_mmap): an unaligned offset is EINVAL
+// before anything else; an anonymous call reads neither fd nor offset; any
+// other call looks its descriptor up ONCE (fget: EBADF for nothing or O_PATH)
+// and holds that Spoor through every arm, so whatever is decided about the file
+// is decided about the file that gets mapped -- no peer's dup2 can swap it
+// between a look and the map. A zero length is EINVAL next, then each arm's
+// window, and only then the access mode (EACCES), where do_mmap asks FMODE_READ.
+// Vote 115: a readable /dev/zero is anonymous memory -- the anonymous call,
+// served and declined exactly where MAP_ANONYMOUS is (PROT_EXEC). Votes 117 +
+// 119 (VIVARIUM 6.21): MAP_SHARED|MAP_ANONYMOUS, and a shared /dev/zero map
+// through a descriptor open for writing, mint shared anonymous memory; a
+// shared /dev/zero map through one that is not is a private map whose ceiling
+// is READ (Linux clears VM_MAYWRITE and VM_SHARED), or EACCES if it asks for
+// PROT_WRITE (do_mmap's FMODE_WRITE test, ahead of FMODE_READ).
+static s64 viv_mmap(struct Proc *p, const u64 *args) {
+    u64 a[6] = { args[0], args[1], args[2], args[3], args[4], args[5] };
+    if (a[5] & (u64)(PAGE_SIZE - 1))                 return -(s64)T_E_INVAL;
+
+    struct Spoor *sp = NULL;
+    bool readable = false, writable = false;
+    if ((u32)a[3] & (u32)VIV_MAP_ANONYMOUS) {
+        a[4] = (u64)(u32)-1;
+        a[5] = 0;
+    } else {
+        // Linux reads the fd through fget(unsigned int).
+        sp = sys_get_mapping_spoor(p, (u64)(u32)a[4], &readable, &writable);
+        if (!sp)                                     return -(s64)T_E_BADF;
+        // ksys_mmap_pgoff, right after fget and before do_mmap asks anything:
+        // MAP_HUGETLB through a file that is not hugetlbfs is EINVAL, and no
+        // file here is (/dev/zero included).
+        if ((u32)a[3] & (u32)VIV_MAP_HUGETLB) {
+            spoor_clunk(sp);
+            return -(s64)T_E_INVAL;
+        }
+    }
+    if (a[1] == 0) {
+        if (sp) spoor_clunk(sp);
+        return -(s64)T_E_INVAL;
+    }
+    // The ceiling an anonymous mint gets: RW, unless the /dev/zero rule lowers it.
+    u32 ceiling = VMA_PROT_RW;
+    if (sp && sp->dev == &devzero) {
+        spoor_clunk(sp);                             // an anonymous mapping holds no file
+        sp = NULL;
+        // get_unmapped_area's ENOMEM comes before do_mmap's file switch, as
+        // on the anonymous side below. Then the switch: the type first (round
+        // 34 F5's order), the shared types' FMODE_WRITE test, then FMODE_READ
+        // for every type.
+        if (a[1] > BURROW_RESERVE_MAX)               return -(s64)T_E_NOMEM;
+        u32 mtype  = (u32)a[3] & (u32)VIV_MAP_TYPE;
+        bool share = mtype == (u32)VIV_MAP_SHARED ||
+                     mtype == (u32)VIV_MAP_SHARED_VALIDATE;
+        if (!share && mtype != (u32)VIV_MAP_PRIVATE) return -(s64)T_E_INVAL;
+        if (share && ((u32)a[2] & VIV_PROT_WRITE) && !writable)
+            return -(s64)T_E_ACCES;
+        if (!readable)                               return -(s64)T_E_ACCES;
+        // A shared-validate call that got here carries only the flags the
+        // anonymous arms then judge exactly, so it is the shared call.
+        u32 fl = ((u32)a[3] & ~(u32)VIV_MAP_TYPE) | (u32)VIV_MAP_ANONYMOUS;
+        if (share && !writable) {
+            fl |= (u32)VIV_MAP_PRIVATE;
+            ceiling = VMA_PROT_READ;
+        } else {
+            fl |= share ? (u32)VIV_MAP_SHARED : (u32)VIV_MAP_PRIVATE;
+        }
+        a[3] = (u64)fl;
+        a[4] = (u64)(u32)-1;
+        a[5] = 0;
+    }
+
+    if (sp) {
+        // DISTRO D-3 and D-3b arm 2. The order of the two is free rather than
+        // load-bearing: vivarium_mmap_arms_disjoint pins that no tuple is
+        // admitted by both, so neither can shadow the other.
+        u64 length = 0;
+        u32 prot   = 0;
+        s64 err;
+        if (vivarium_mmap_file_decide(a[2], a[3], a[4], a[5]) == VIV_TRANSLATED) {
+            err = mmap_file_window(a[1], a[5], &length);
+            if (err == 0 && !readable) err = -(s64)T_E_ACCES;
+            if (err != 0) {
+                spoor_clunk(sp);
+                return err;
+            }
+            return mmap_file_body(p, sp, length, ((u32)a[2] & VIV_PROT_EXEC) != 0, a[5]);
+        }
+        if (vivarium_mmap_fixed_file_decide(a[0], a[2], a[3],
+                                            a[4], a[5]) == VIV_TRANSLATED) {
+            err = mmap_fixed_file_window(a[0], a[1], (u32)a[2], a[5], &length, &prot);
+            if (err == 0 && !readable) err = -(s64)T_E_ACCES;
+            if (err != 0) {
+                spoor_clunk(sp);
+                return err;
+            }
+            return mmap_fixed_file_body(p, sp, a[0], length, prot, a[5]);
+        }
+        // A shape no arm serves (read-write private without MAP_FIXED, shared).
+        // do_mmap finds the window (__get_unmapped_area: ENOMEM for a length no
+        // window holds) before its file branch, as the anonymous side below
+        // does. The file branch switches on the map type before it asks
+        // FMODE_READ, and a type that is not shared, shared-validate or
+        // private is EINVAL whatever the descriptor (round 34 F5). Past that,
+        // an unreadable descriptor is EACCES in every served type, as Linux;
+        // a readable one is declined.
+        spoor_clunk(sp);
+        if (a[1] > BURROW_RESERVE_MAX) return -(s64)T_E_NOMEM;
+        u32 mtype = (u32)a[3] & (u32)VIV_MAP_TYPE;
+        if (mtype != (u32)VIV_MAP_SHARED && mtype != (u32)VIV_MAP_PRIVATE &&
+            mtype != (u32)VIV_MAP_SHARED_VALIDATE)
+            return -(s64)T_E_INVAL;
+        return readable ? -(s64)T_E_NOSYS : -(s64)T_E_ACCES;
+    }
+
+    // Linux's anonymous switch knows MAP_SHARED, MAP_DROPPABLE and MAP_PRIVATE
+    // and answers EINVAL for every other type, MAP_SHARED_VALIDATE among them --
+    // after the length (round 34 F5's order, on the anonymous side). The
+    // window's ENOMEM comes first, as get_unmapped_area's does. MAP_DROPPABLE is
+    // a type Linux serves and the phenotype does not: it falls to the arms
+    // below, which decline it (round 35 F4).
+    u32 atype = (u32)a[3] & (u32)VIV_MAP_TYPE;
+    if (atype != (u32)VIV_MAP_SHARED && atype != (u32)VIV_MAP_PRIVATE &&
+        atype != (u32)VIV_MAP_DROPPABLE)
+        return a[1] > BURROW_RESERVE_MAX ? -(s64)T_E_NOMEM : -(s64)T_E_INVAL;
+
+    // DISTRO D-3b arm 3: the anonymous MAP_FIXED overlay, private or shared.
+    if (vivarium_mmap_fixed_anon_decide(a[0], a[2], a[3],
+                                        a[4], a[5]) == VIV_TRANSLATED)
+        return sys_mmap_fixed_anon_core(p, a[0], a[1], (u32)a[2], ceiling, false);
+    if (vivarium_mmap_fixed_shared_anon_decide(a[0], a[2], a[3],
+                                               a[4], a[5]) == VIV_TRANSLATED)
+        return sys_mmap_fixed_anon_core(p, a[0], a[1], (u32)a[2], ceiling, true);
+
+    bool shared;
+    if (vivarium_mmap_decide(a[0], a[2], a[3], a[4], a[5]) == VIV_TRANSLATED)
+        shared = false;
+    else if (vivarium_mmap_shared_anon_decide(a[0], a[2], a[3],
+                                              a[4], a[5]) == VIV_TRANSLATED)
+        shared = true;
+    else
+        return -(s64)T_E_NOSYS;                      // out of domain
+
+    // A length the reserve cannot satisfy is ENOMEM, precisely the set
+    // sys_burrow_reserve_for_proc refuses (over the lazy cap / no free gap /
+    // OOM). Translating its -1 rather than passing it through matters:
+    // Thylacine signals failure with a bare -1, and a Linux libc reads -1 as
+    // -EPERM.
+    // B-1a: the mint carries the Linux prot EXACTLY -- PROT_NONE, PROT_READ
+    // or PROT_READ|PROT_WRITE -- under an RW ceiling, through the same
+    // reservation SYS_BURROW_RESERVE mints. VIVARIUM 6.21's degradation
+    // ("PROT_NONE yields a writable mapping") ended with the ceiling: a guard
+    // page is protective and a read-only anonymous mapping is read-only.
+    // PROT_WRITE alone maps RW, as Linux/AArch64 does (no write-only AP).
+    u32 lpr   = (u32)a[2];
+    u32 nprot = 0;
+    if (lpr & VIV_PROT_READ)  nprot |= BURROW_PROT_READ;
+    if (lpr & VIV_PROT_WRITE) nprot |= BURROW_PROT_READ | BURROW_PROT_WRITE;
+    s64 rc = sys_mmap_anon_core(p, a[1], nprot, ceiling, shared);
+    if (rc < 0) return -(s64)T_E_NOMEM;
+
+    // A user VA is below 2^47, so a successful return is never mistaken for
+    // an errno -- the [-4095,-1] band a Linux caller checks is unreachable.
+    return rc;
 }
 
 static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
@@ -14629,12 +16097,13 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
                 kpath[i] = (char)b;
             }
             kpath[path_len] = '\0';
-            s64 fd = sys_open_create_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT,
-                                                    kpath, path_len,
-                                                    (u64)omode, (u64)perm);
-            if (fd >= 0 && cloexec)
-                (void)handle_set_cloexec(p, (hidx_t)fd, true);
-            return fd;
+            // O_CLOEXEC lands with the descriptor, in the install's own
+            // hold: set afterwards by number, it could flag whatever a peer
+            // thread had put at that number by then.
+            const struct sys_open_finish how = { .cloexec = cloexec };
+            return sys_open_create_kpath_how(p, SYS_WALK_OPEN_FROM_ROOT,
+                                             kpath, path_len,
+                                             (u64)omode, (u64)perm, &how);
         }
 
         u64  start_fd = 0;
@@ -14653,30 +16122,18 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         if (m != 0)                                  return m;
         struct viv_call c;
         vivarium_openat_build(start_fd, args[1], path_len, omode, &c);
-        s64 fd = sys_open_handler(c.args[0], c.args[1], c.args[2], c.args[3]);
-        // O_DIRECTORY (the getdents64 chunk): the decide reported the
-        // requirement; enforce it HERE, on the minted handle's own qid -- no
-        // extra RPC, no TOCTOU (the qid is the identity of the object this
-        // very open resolved). A non-directory closes the fd and answers
-        // ENOTDIR, the Linux row musl's opendir depends on.
-        if (fd >= 0 && dir_required) {
-            struct Spoor *sp = sys_lookup_spoor(p, (hidx_t)fd, 0);
-            bool isdir = sp && (sp->qid.type & QTDIR);
-            if (sp) spoor_clunk(sp);
-            if (!isdir) {
-                (void)handle_close(p, (hidx_t)fd);
-                return -(s64)T_E_NOTDIR;
-            }
-        }
-        // #151: O_CLOEXEC is a property of the DESCRIPTOR, so it is applied
-        // after the open rather than carried in the omode. Only on success --
-        // there is no descriptor to flag otherwise. The set cannot fail here
-        // (the fd was just created by this thread and no peer can reach it), so
-        // its return is not checked; if it somehow did, the honest report is
-        // still the fd, since the file IS open.
-        if (fd >= 0 && cloexec)
-            (void)handle_set_cloexec(p, (hidx_t)fd, true);
-        return fd;
+        char kpath[SYS_OPEN_PATH_MAX + 1];
+        if (sys_copy_open_path(c.args[1], c.args[2], kpath) != 0) return -1;
+        // O_DIRECTORY (the getdents64 chunk) is checked on the resolved
+        // Spoor's own qid -- no extra RPC, no TOCTOU -- BEFORE anything is
+        // installed, so a non-directory answers ENOTDIR (the row musl's
+        // opendir depends on) without a descriptor ever existing. #151:
+        // O_CLOEXEC is a property of the DESCRIPTOR, so it is set in the
+        // install's own hold; set afterwards by number, it could flag whatever
+        // a peer thread had put at that number by then.
+        const struct sys_open_finish how = { .cloexec = cloexec,
+                                             .dir_required = dir_required };
+        return sys_open_kpath_how(p, c.args[0], kpath, c.args[2], c.args[3], &how);
     }
 
     case VIV_LINUX_MKDIRAT: {
@@ -14697,17 +16154,17 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
             kpath[i] = (char)b;
         }
         kpath[path_len] = '\0';
-        s64 fd = sys_open_create_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT,
-                                                kpath, path_len,
-                                                0 /*OREAD*/, (u64)perm);
-        if (fd < 0) return fd;
-        // Linux mkdirat returns 0, not a descriptor. Closing here is
-        // socktab-safe: this fd is a KOBJ_SPOOR the create core just minted,
-        // never a socket, so no socktab entry exists to strand -- the "close
-        // is the only freeing row" invariant (the dup3 block in vivarium.c)
-        // is about indices freed WITH an entry attached, and this one never
-        // had one.
-        (void)handle_close(p, (hidx_t)fd);
+        // Linux mkdirat returns 0, not a descriptor, so the create keeps its
+        // Spoor rather than installing one: a number published and closed
+        // again is a window in which a peer thread could reuse it and have
+        // its own file closed.
+        struct Spoor *made = NULL;
+        const struct sys_open_finish how = { .keep = &made };
+        s64 rc = sys_open_create_kpath_how(p, SYS_WALK_OPEN_FROM_ROOT,
+                                           kpath, path_len,
+                                           0 /*OREAD*/, (u64)perm, &how);
+        if (rc < 0) return rc;
+        spoor_clunk(made);
         return 0;
     }
 
@@ -14763,8 +16220,8 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // the destination lands in the member holding the source, not the
         // union's MCREATE member. Otherwise the source parent selects the member
         // holding oldleaf and a different-union / non-union dest selects its
-        // create target; spoor_rename_in_dirs's same-Dev guard then answers a
-        // genuine cross-member move as cross-server (EXDEV -> EINVAL).
+        // create target; spoor_rename_in_dirs's one-device guard then answers a
+        // genuine cross-member move EXDEV.
         bool same_union = od_union && nd_union &&
                           spoor_same_mount_identity(od_res, nd_res);
         struct Spoor *od = viv_union_member(p, od_res, od_union, oldleaf,
@@ -14796,13 +16253,13 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // for one load-bearing reason: Linux passes ONE argument, so x1 is
         // whatever the caller left there -- and SYS_FSYNC reads x1 as
         // datasync, so a T1 verbatim copy would let register garbage flip a
-        // full fsync into data-only, a silent wrong answer. DEGRADATION
-        // (documented, loud): the native core gates RIGHT_WRITE, so fsync
-        // on an O_RDONLY fd answers EBADF where Linux permits it (git
-        // fsyncs directory fds when core.fsync is enabled; milestone A runs
-        // core.fsync=none). Relaxing the native gate is an ABI change --
-        // signoff-gated, not this chunk's call to make silently.
-        return sys_fsync_handler(args[0],
+        // full fsync into data-only, a silent wrong answer. The native core
+        // takes either right (vote M22), so fsync on an O_RDONLY fd -- git
+        // fsyncs directory fds when core.fsync is enabled -- works as on
+        // Linux. An O_PATH fd syncs too, where Linux answers EBADF (vote
+        // M22a: corvus syncs its directories through navigation handles).
+        // fsync/fdatasync(unsigned int fd).
+        return sys_fsync_handler((u64)(u32)args[0],
                                  (linux_nr == VIV_LINUX_FDATASYNC) ? 1 : 0);
     }
 
@@ -14848,6 +16305,11 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
                 __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
             if (!viv_socktab_alias_fits(dstab, (s32)fd, -1))
                 return -(s64)T_E_MFILE;
+            // The number is RESERVED, the row is copied onto it, and only then
+            // is the dup installed there: a refusal at any step returns a
+            // number no other thread could see, where closing an installed
+            // one would close whatever a peer had put at it by then.
+            hidx_t nfd = handle_reserve(p, floor);
             // The two errnos are LOAD-BEARING to a shell and not
             // interchangeable: busybox ash's redirect() probes the TARGET fd of
             // every `N>&M` with fcntl(N, F_DUPFD, 10) precisely to learn whether
@@ -14855,19 +16317,25 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
             // other errno is "strange" and aborts the command
             // (`fcntl(3,F_DUPFD,10): No file descriptors available`, once per
             // `3>&1` in the L-6c gate). POSIX: closed fd -> EBADF; table full
-            // -> EMFILE. The checked core decides which under the table lock
-            // that decided the dup (B-3b; this arm used to re-query the fd
-            // afterwards, which a peer's close could fool); a non-dup-able
+            // -> EMFILE. A reservation that fails names neither, so the source
+            // is looked up first, then the minimum. The dup's own refusal is
+            // decided under the table lock that decided it (B-3b); a non-dup-able
             // kind stays EMFILE, as Linux has no "exists but cannot be
             // duplicated" answer.
-            int dr = handle_dup_posix_checked(p, fd, floor, cloexec);
-            if (dr < 0)
-                return dr == -T_E_BADF || dr == -T_E_INVAL ? (s64)dr
-                                                           : -(s64)T_E_MFILE;
-            hidx_t nfd = (hidx_t)dr;
+            if (nfd < 0) {
+                if (handle_get_cloexec(p, fd) < 0)  return -(s64)T_E_BADF;
+                return floor >= PROC_HANDLE_MAX ? -(s64)T_E_INVAL
+                                                : -(s64)T_E_MFILE;
+            }
             if (viv_socktab_alias(dstab, (s32)fd, (s32)nfd) < 0) {
-                handle_close(p, nfd);            // fresh number: exact unwind
+                handle_unreserve(p, nfd);
                 return -(s64)T_E_MFILE;
+            }
+            int dr = handle_dup_into_reserved(p, fd, nfd, cloexec);
+            if (dr < 0) {
+                viv_socktab_drop(dstab, (s32)nfd);   // the reserved number's own row
+                handle_unreserve(p, nfd);
+                return dr == -T_E_BADF ? -(s64)T_E_BADF : -(s64)T_E_MFILE;
             }
             return (s64)nfd;
         }
@@ -14926,8 +16394,8 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // need it -- FORWARD answered ENOSYS ("can't dup helper output fd:
         // Function not implemented"), which stops every https clone. Semantics:
         // lowest free fd, rights preserved VERBATIM (I-6-safe -- no widen),
-        // cloexec clear -- exactly handle_dup_posix(p, fd, 0, false), the F_DUPFD
-        // primitive with min 0. No flags word, so no decide function.
+        // cloexec clear -- exactly F_DUPFD with min 0 (reserve, alias, then
+        // handle_dup_into_reserved). No flags word, so no decide function.
         u32 oldfd = (u32)args[0];
         if (oldfd >= (u32)PROC_HANDLE_MAX)  return -(s64)T_E_BADF;
 
@@ -14946,20 +16414,29 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         if (!viv_socktab_alias_fits(stab, (s32)oldfd, -1))
             return -(s64)T_E_MFILE;
 
+        // Reserve, alias, then install, exactly as the F_DUPFD arm.
+        hidx_t nfd = handle_reserve(p, 0);
         // Split EBADF (closed source) from EMFILE (table full / a non-dup-able
         // kind), exactly as the F_DUPFD arm: the two errnos are load-bearing and
-        // not interchangeable, and the checked core decides which under the
-        // table lock that decided the dup.
-        int dr = handle_dup_posix_checked(p, (hidx_t)oldfd, 0, false);
-        if (dr < 0)
-            return dr == -T_E_BADF ? -(s64)T_E_BADF : -(s64)T_E_MFILE;
-        hidx_t nfd = (hidx_t)dr;
-        if (viv_socktab_alias(stab, (s32)oldfd, (s32)nfd) < 0) {
-            // Lost the room to a peer. The number was fresh, so closing it
-            // restores the pre-call state exactly -- better than handing back a
-            // socket fd the socket arms would not recognize.
-            handle_close(p, nfd);
+        // not interchangeable. A failed reservation names neither, so the liveness
+        // check (the same lookup GETFD uses) tells them apart; the dup's own refusal
+        // is decided under the table lock that decided it.
+        if (nfd < 0) {
+            if (handle_get_cloexec(p, (hidx_t)oldfd) < 0)  return -(s64)T_E_BADF;
             return -(s64)T_E_MFILE;
+        }
+        if (viv_socktab_alias(stab, (s32)oldfd, (s32)nfd) < 0) {
+            // Lost the room to a peer. Returning the reservation restores the
+            // pre-call state exactly -- better than handing back a socket fd
+            // the socket arms would not recognize.
+            handle_unreserve(p, nfd);
+            return -(s64)T_E_MFILE;
+        }
+        int dr = handle_dup_into_reserved(p, (hidx_t)oldfd, nfd, false);
+        if (dr < 0) {
+            viv_socktab_drop(stab, (s32)nfd);       // the reserved number's own row
+            handle_unreserve(p, nfd);
+            return dr == -T_E_BADF ? -(s64)T_E_BADF : -(s64)T_E_MFILE;
         }
         return (s64)nfd;
     }
@@ -15012,17 +16489,18 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // phenotyped Proc anyway -- it cannot create such a handle (the create
         // syscalls are native numbers it does not decode) and rfork's copy
         // refuses to inherit one, leaving a hole.
-        if (handle_dup_to(p, (hidx_t)oldfd, (hidx_t)newfd, cloexec) < 0)
-            return -(s64)T_E_BADF;
+        hidx_t dr = handle_dup_to(p, (hidx_t)oldfd, (hidx_t)newfd, cloexec);
+        // `new` is another call's reserved number (an open, socket, accept or
+        // dup in flight on a peer thread): Linux's own dup2/dup3 answer.
+        if (dr == HANDLE_DUP_TO_BUSY)       return -(s64)T_E_BUSY;
+        if (dr < 0)                         return -(s64)T_E_BADF;
 
         // THE fd-FREEING OBLIGATION, paid for `new`. dup3 closed whatever was
         // there, so a (proto, N) entry keyed on that number must not outlive it.
         //
-        // AFTER the install, deliberately, and this is the OPPOSITE of the order
-        // viv_sock_accept's unwind uses. That path drops first because it then
-        // CLOSES the fd, leaving the number free for the next fd-creating call
-        // to be handed while a stale entry still points at it. Here the number
-        // is never free -- handle_dup_to overwrites the slot in one lock hold --
+        // AFTER the install, deliberately. Dropping first would leave a window
+        // with the number's old row gone while its old descriptor still lives;
+        // here the number -- handle_dup_to overwrites the slot in one lock hold --
         // so no such window exists, and dropping first would instead mean a
         // REFUSED dup3 (the -1 above) had already destroyed the guest's live
         // socket state at `new`. Between the install and this point a peer
@@ -15057,40 +16535,36 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         if (!sys_validate_user_buf(args[0], sizeof(s32) * 2))
             return -(s64)T_E_FAULT;
 
-        hidx_t rd = -1, wr = -1;
-        if (sys_pipe_for_proc(p, &rd, &wr) < 0)      return -(s64)T_E_MFILE;
+        hidx_t        rd = -1, wr = -1;
+        struct Spoor *rsp, *wsp;
+        // A full table is EMFILE; a pipe that cannot be made is ENFILE, Linux's
+        // own answer when it cannot allocate one (create_pipe_files).
+        int rrc = sys_pipe_reserve(p, &rd, &wr, &rsp, &wsp);
+        if (rrc < 0) return rrc == -T_E_MFILE ? -(s64)T_E_MFILE : -(s64)T_E_NFILE;
 
         // THE COPY-OUT IS STILL FALLIBLE despite the range check above, which
         // only proves the VA band -- the page can be absent, read-only, or
-        // unmapped by a peer thread between the two. Linux has the identical
-        // window (do_pipe2 creates, copies, and closes both on failure), and the
-        // cleanup is what makes an EFAULT cost the guest nothing: a returned
-        // error with two live descriptors it was never told the numbers of would
-        // be an unreachable leak for the life of the Proc.
+        // unmapped by a peer thread between the two. So it runs between the
+        // reservation and the install, as Linux's do_pipe2 orders it: a fault
+        // returns two numbers no other thread could see and costs the guest
+        // nothing, where closing installed descriptors by number would close
+        // whatever a peer thread had put there by then.
         s32 pair[2] = { (s32)rd, (s32)wr };
         if (uaccess_copy_out(args[0], pair, sizeof(pair)) != 0) {
-            handle_close(p, rd);
-            handle_close(p, wr);
+            sys_pipe_abandon(p, rd, wr, rsp, wsp);
             return -(s64)T_E_FAULT;
         }
 
-        // #151, exactly as openat's row does it: close-on-exec is a property of
-        // the DESCRIPTOR, so it is applied after creation rather than carried in
-        // any flag the pipe itself understands. Both ends, because pipe2's flag
-        // is not per-end. The sets cannot fail here (the fds were just made by
-        // this thread and no peer can name them yet), and if one somehow did the
-        // honest answer is still success -- the pipe IS open.
-        if (cloexec) {
-            (void)handle_set_cloexec(p, rd, true);
-            (void)handle_set_cloexec(p, wr, true);
-        }
+        // #151: close-on-exec is a property of the DESCRIPTOR; pipe2's flag is
+        // not per-end, and it lands in each install's own hold.
+        sys_pipe_install(p, rd, wr, rsp, wsp, cloexec);
         return 0;
     }
 
     case VIV_LINUX_FSTAT: {
-        // fstat(fd, statbuf): x0 fd, x1 statbuf.
+        // fstat(unsigned int fd, statbuf): x0 fd, x1 statbuf.
         struct t_stat ks;
-        s64 rc = sys_fstat_for_proc(p, args[0], &ks);
+        s64 rc = sys_fstat_for_proc(p, (u64)(u32)args[0], &ks);
         if (rc != 0)                                 return rc;
         return viv_stat_copy_out(args[1], &ks);
     }
@@ -15131,68 +16605,8 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         return viv_stat_copy_out(args[2], &ks);
     }
 
-    case VIV_LINUX_MMAP: {
-        // mmap(addr, len, prot, flags, fd, offset): x0..x5.
-        //
-        // DISTRO D-3: the FILE arm is tried FIRST, and the order is free rather
-        // than load-bearing -- vivarium_mmap_arms_disjoint pins that no tuple is
-        // admitted by both, so neither order can shadow the other. Tried first
-        // only because it is the narrower domain, which reads better.
-        if (vivarium_mmap_file_decide(args[2], args[3], args[4], args[5])
-                == VIV_TRANSLATED) {
-            // `len` is judged in the shell, not the decide, for the same reason
-            // the anon arm judges it here: Linux answers EINVAL for 0 and ENOMEM
-            // for too-large, and sys_mmap_file_for_proc reproduces both.
-            return sys_mmap_file_for_proc(p, args[4], args[1],
-                                          ((u32)args[2] & VIV_PROT_EXEC) != 0,
-                                          args[5]);
-        }
-
-        // DISTRO D-3b: the two MAP_FIXED overlays. Same disjointness argument --
-        // all four arms demand EXACT equality against distinct flags words, so
-        // the ordering here cannot shadow anything.
-        if (vivarium_mmap_fixed_file_decide(args[0], args[2], args[3],
-                                            args[4], args[5]) == VIV_TRANSLATED) {
-            return sys_mmap_fixed_file_for_proc(p, args[0], args[4], args[1],
-                                                (u32)args[2], args[5]);
-        }
-        if (vivarium_mmap_fixed_anon_decide(args[0], args[2], args[3],
-                                            args[4], args[5]) == VIV_TRANSLATED) {
-            return sys_mmap_fixed_anon_for_proc(p, args[0], args[1],
-                                                (u32)args[2]);
-        }
-
-        if (vivarium_mmap_decide(args[0], args[2], args[3], args[4], args[5])
-                != VIV_TRANSLATED)
-            return -(s64)T_E_NOSYS;             // out of domain
-
-        // `len` is judged HERE, not in the pure decide, so each side's error
-        // semantics are reproduced exactly rather than collapsed to ENOSYS:
-        // Linux answers EINVAL for 0 ...
-        if (args[1] == 0) return -(s64)T_E_INVAL;
-
-        // ... and ENOMEM for a length it cannot satisfy, which is precisely the
-        // set sys_burrow_attach_lazy_for_proc refuses (0 / over the lazy cap /
-        // no free gap / OOM). Translating its -1 rather than passing it through
-        // matters: Thylacine signals failure with a bare -1, and a Linux libc
-        // reads -1 as -EPERM.
-        // B-1a: the mint carries the Linux prot EXACTLY -- PROT_NONE, PROT_READ
-        // or PROT_READ|PROT_WRITE -- under an RW ceiling, through the same
-        // reservation SYS_BURROW_RESERVE mints. VIVARIUM 6.21's degradation
-        // ("PROT_NONE yields a writable mapping") ended with the ceiling: a guard
-        // page is protective and a read-only anonymous mapping is read-only.
-        // PROT_WRITE alone maps RW, as Linux/AArch64 does (no write-only AP).
-        u32 lpr   = (u32)args[2];
-        u64 nprot = 0;
-        if (lpr & VIV_PROT_READ)  nprot |= BURROW_PROT_READ;
-        if (lpr & VIV_PROT_WRITE) nprot |= BURROW_PROT_READ | BURROW_PROT_WRITE;
-        s64 rc = sys_burrow_reserve_for_proc(p, args[1], nprot, 0);
-        if (rc < 0) return -(s64)T_E_NOMEM;
-
-        // A user VA is below 2^47, so a successful return is never mistaken for
-        // an errno -- the [-4095,-1] band a Linux caller checks is unreachable.
-        return rc;
-    }
+    case VIV_LINUX_MMAP:
+        return viv_mmap(p, args);
 
     case VIV_LINUX_MUNMAP: {
         // munmap(addr, len): x0 addr, x1 len.
@@ -15272,8 +16686,10 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         if (args[1] == 0) return 0;
         u64 hlen = (args[1] + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
         if (hlen < args[1] || args[0] + hlen < args[0]) return -(s64)T_E_INVAL;
-        if (kind == VIV_MADVISE_RELEASE) {
-            s64 rc = sys_burrow_decommit_core(p, args[0], args[1]);
+        if (kind == VIV_MADVISE_RELEASE || kind == VIV_MADVISE_DONTNEED) {
+            s64 rc = kind == VIV_MADVISE_DONTNEED
+                   ? sys_burrow_dontneed_core(p, args[0], args[1])
+                   : sys_burrow_decommit_core(p, args[0], args[1]);
             if (rc != -(s64)T_E_NOSYS) return rc;
             spin_lock(&p->as->lock);
             bool held = vma_range_is_mapped_in(p->as, args[0], args[0] + hlen);
@@ -15357,25 +16773,10 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
                 tab = viv_sigtab_of(p);
                 if (!tab) return -(s64)T_E_NOMEM;
             }
-            (void)viv_sigtab_set(tab, note, &act);
+            viv_sigtab_store(p, tab, note, &act);
         }
 
-        // POSIX 2.4.3 / Linux do_sigaction: a disposition that IGNORES --
-        // SIG_IGN, or SIG_DFL for a signal whose default is ignore -- discards
-        // every instance already pending, blocked or not. AFTER the store, so
-        // notes_post's under-lock disposition read and this discard are one
-        // step (see notes_discard_name): a poster that saw SIG_DFL enqueued in
-        // a lock hold this one follows, and is removed here; one that takes
-        // the lock after this sees the new value and drops. Without it the
-        // pending note waited for the EL0 tail's discard arm, and a guest that
-        // re-installed a HANDLER before unblocking had it delivered -- a
-        // signal POSIX says died at the SIG_IGN. Nothing to discard is the
-        // common case and costs one locked scan of an empty ring.
-        if (act.handler == VIV_SIG_IGN ||
-            (act.handler == VIV_SIG_DFL && viv_signote_default_is_ignore(note))) {
-            const char *nm = viv_signote_note_name(note);
-            if (nm) (void)notes_discard_name(p, nm);
-        }
+        viv_sigaction_settled(p, note, &act);
         return 0;
     }
 
@@ -15429,6 +16830,36 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         return 0;
     }
 
+    case VIV_LINUX_RT_SIGSUSPEND: {
+        // rt_sigsuspend(set, sigsetsize): x0 set, x1 sigsetsize. Through the mask row's
+        // translation, so SIGKILL drops and a tty signal lets in or holds its family.
+        if (args[1] != sizeof(u64)) return -(s64)T_E_INVAL;
+        u64 want = 0;
+        if (!sys_validate_user_buf(args[0], sizeof(u64)) || viv_load_u64(args[0], &want) != 0)
+            return -(s64)T_E_FAULT;
+        return notes_wait_suspend(current_thread(),
+                                  viv_sigset_to_notemask(want, &g_viv_notebits));
+    }
+
+    case VIV_LINUX_RT_SIGPENDING: {
+        // rt_sigpending(set, sigsetsize): x0, x1. Linux takes a smaller size and copies
+        // that much. This row wants the whole word, as its neighbours do, and no libc
+        // passes less.
+        if (args[1] != sizeof(u64)) return -(s64)T_E_INVAL;
+        if (!sys_validate_user_buf(args[0], sizeof(u64))) return -(s64)T_E_FAULT;
+        u64 pending = notes_sigset_for_take(notes_wait_pending(current_thread()));
+        return viv_store_u64(args[0], pending) != 0 ? -(s64)T_E_FAULT : 0;
+    }
+
+    case VIV_LINUX_RT_SIGTIMEDWAIT: {
+        // rt_sigtimedwait(set, info, timeout, sigsetsize): x0..x3.
+        if (args[3] != sizeof(u64)) return -(s64)T_E_INVAL;
+        u64 want = 0;
+        if (!sys_validate_user_buf(args[0], sizeof(u64)) || viv_load_u64(args[0], &want) != 0)
+            return -(s64)T_E_FAULT;
+        return viv_rt_sigtimedwait(current_thread(), want, args[1], args[2]);
+    }
+
     case VIV_LINUX_SOCKET:
         // socket(domain, type, protocol): x0, x1, x2.
         return viv_sock_socket(p, args[0], args[1], args[2]);
@@ -15462,7 +16893,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
 
     case VIV_LINUX_SENDTO:
         // sendto(fd, buf, len, flags, addr, addrlen): x0..x5.
-        return viv_sock_sendto(p, args[0], args[1], args[2], args[3],
+        return viv_sock_sendto(p, (u64)(u32)args[0], args[1], args[2], args[3],   // int fd
                                args[4], args[5]);
 
     case VIV_LINUX_RECVFROM:
@@ -15471,7 +16902,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // non-NULL addr (x4), and with no address written back there is no
         // length to report -- reading x5 would consult a register the served
         // shape leaves as garbage (the clone garbage-register rule).
-        return viv_sock_recvfrom(p, args[0], args[1], args[2], args[3],
+        return viv_sock_recvfrom(p, (u64)(u32)args[0], args[1], args[2], args[3], // int fd
                                  args[4]);
 
     case VIV_LINUX_RECVMSG:
@@ -15481,10 +16912,9 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         return viv_sock_recvmsg(p, args[0], args[1], args[2]);
 
     case VIV_LINUX_PPOLL:
-        // ppoll(fds, nfds, tmo_p, sigmask, sigsetsize): x0..x4. sigsetsize is
-        // read only via the sigmask decline, which needs no size -- Linux itself
-        // skips that check when the mask is NULL.
-        return viv_ppoll(p, args[0], args[1], args[2], args[3]);
+        // ppoll(fds, nfds, tmo_p, sigmask, sigsetsize): x0..x4. Linux skips the size
+        // check when the mask is NULL, and so does the decide.
+        return viv_ppoll(p, args[0], args[1], args[2], args[3], args[4]);
 
     case VIV_LINUX_PSELECT6:
         // pselect6(nfds, rd, wr, ex, tmo, sigmask_and_size): x0..x5 -- the one
@@ -15553,11 +16983,11 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
 
     case VIV_LINUX_READV:
         // readv(fd, iov, iovcnt): x0..x2. N-5: writev's read twin.
-        return viv_readv(args[0], args[1], args[2]);
+        return viv_readv((u64)(u32)args[0], args[1], args[2]);   // fdget_pos(unsigned int)
 
     case VIV_LINUX_WRITEV:
         // writev(fd, iov, iovcnt): x0..x2.
-        return viv_writev(args[0], args[1], args[2]);
+        return viv_writev((u64)(u32)args[0], args[1], args[2]);  // fdget_pos(unsigned int)
 
     case VIV_LINUX_IOCTL:
         // ioctl(fd, request, argp): x0..x2. C2-k1b: terminal control on a cons
@@ -15611,8 +17041,8 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
 
     case VIV_LINUX_GETTID: {
         // gettid(void) -> the per-Thread tid. getpid stays per-Proc (Proc.pid,
-        // shared by all CLONE_THREAD peers); gettid is the separate per-Thread
-        // counter (alloc_next_tid). No native twin exists and adding one would be
+        // shared by all CLONE_THREAD peers); the main thread's tid is the pid and
+        // each peer's its own id (ARCH 7.3.4). No native twin exists and adding one would be
         // a syscall-interface change for a Linux-only need, so it reads the field
         // directly. current_thread() is never NULL on a phenotype dispatch (a
         // syscall is executing on this Thread), but guard it -- a defensive NULL
@@ -15720,15 +17150,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         u32 path_len = 0;
         s64 m = viv_measure_user_path(args[0], &path_len);
         if (m != 0)                                  return m;
-        s64 rc = sys_chdir_handler(args[0], (u64)path_len, 0, 0);
-        // sys_chdir_handler collapses every failure (target missing, not a
-        // directory, no search permission) to a bare -1. Passing that through
-        // would read as EPERM at the libc -- a code chdir never returns on
-        // Linux -- so map it to ENOENT, the dominant and least-wrong cause.
-        // The collapse of ENOTDIR/EACCES into ENOENT is a fidelity gap tracked
-        // for when a richer native chdir errno path exists; the SUCCESS path
-        // (the only one milestone A exercises) is exact.
-        return (rc == 0) ? 0 : -(s64)T_E_NOENT;
+        return sys_chdir_handler(args[0], (u64)path_len, 0, 0);
     }
 
     case VIV_LINUX_FCHMODAT: {
@@ -15800,6 +17222,10 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // validated inside sys_readlink_for_proc, against the exact span.
         if (vivarium_faccessat_decide(args[0]) != VIV_TRANSLATED)
             return -(s64)T_E_NOSYS;
+        // bufsiz is an int: Linux refuses one that is not positive before it
+        // reads the path, and never copies more than the low half asks for.
+        s32 bufsiz = (s32)(u32)args[3];
+        if (bufsiz <= 0)                               return -(s64)T_E_INVAL;
         u32 path_len = 0;
         s64 mrc = viv_measure_user_path(args[1], &path_len);
         if (mrc != 0)                                return mrc;
@@ -15812,7 +17238,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         }
         path_scratch[path_len] = '\0';
         return sys_readlink_for_proc(p, path_scratch, path_len,
-                                     args[2], args[3]);
+                                     args[2], (u64)bufsiz);
     }
 
     case VIV_LINUX_UTIMENSAT: {
@@ -15902,7 +17328,8 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // native SYS_GETRANDOM is shape-identical and does its own buffer
         // validation + copy-out (the F237 partial-fault scrub included), and
         // gates on CAP_CSPRNG_READ -- kept under I-43 (shape, not authority).
-        s64 rc = sys_getrandom_handler(args[0], args[1], args[2]);
+        // flags is an unsigned int, so Linux drops the high half.
+        s64 rc = sys_getrandom_handler(args[0], args[1], (u64)(u32)args[2]);
         // The native handler signals every failure (no cap / not seeded /
         // fault) with a bare -1. -1 would read as EPERM at the libc; map it to
         // EAGAIN, Linux getrandom's "entropy not available yet" errno and the
@@ -16144,13 +17571,12 @@ static void viv_trace_call(u64 nr, struct Proc *p) {
 }
 #endif
 
-// Test support (the burrow_*_for_test convention): drive the T2 fcntl arm on a
-// caller-supplied Proc with no exception frame. Deliberately absent from the
-// header; the harness extern-declares it. Safe ONLY because the FCNTL case
+#ifdef KERNEL_TESTS
+// Test support: drive the T2 fcntl arm on a caller-supplied Proc with no
+// exception frame. Safe ONLY because the FCNTL case
 // reads `p` and `args` and never touches ctx -- a hook that handed a NULL frame
 // to the arms that measure user memory (openat, the stat family) would fault,
 // so this is not a general T2 driver and must not grow into one.
-s64 viv_fcntl_for_test(struct Proc *p, u64 fd, u64 cmd, u64 arg);
 s64 viv_fcntl_for_test(struct Proc *p, u64 fd, u64 cmd, u64 arg) {
     u64 args[VIV_NARGS] = { fd, cmd, arg, 0, 0, 0 };
     return viv_tier2(NULL, p, VIV_LINUX_FCNTL, args);
@@ -16158,7 +17584,6 @@ s64 viv_fcntl_for_test(struct Proc *p, u64 fd, u64 cmd, u64 arg) {
 
 // Drives connect()'s dial and wait with a KERNEL address -- everything past the
 // sockaddr copy, which a test has no user pointer for.
-s64 viv_sock_connect_for_test(struct Proc *p, u64 fd, const u8 ip4[4], u16 port);
 s64 viv_sock_connect_for_test(struct Proc *p, u64 fd, const u8 ip4[4], u16 port) {
     struct viv_socktab *tab = __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
     struct viv_sock     e;
@@ -16166,9 +17591,24 @@ s64 viv_sock_connect_for_test(struct Proc *p, u64 fd, const u8 ip4[4], u16 port)
     return viv_sock_connect_dial(p, tab, fd, &e, ip4, port);
 }
 
+// Drives the REAL listen arm through the T2 dispatcher (the LISTEN case reads
+// no frame).
+s64 viv_listen_for_test(struct Proc *p, u64 fd) {
+    u64 args[VIV_NARGS] = { fd, 0, 0, 0, 0, 0 };
+    return viv_tier2(NULL, p, VIV_LINUX_LISTEN, args);
+}
+
+// Drives the datagram sendto past its destination's copy and parse, with a
+// KERNEL address and an empty payload, so no user memory is read.
+s64 viv_sock_dgram_send_for_test(struct Proc *p, u64 fd, const u8 ip4[4], u16 port) {
+    struct viv_socktab *tab = __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
+    struct viv_sock     e;
+    { s64 lr = viv_sock_row(p, tab, fd, &e); if (lr < 0) return lr; }
+    return viv_sock_dgram_send(p, tab, &e, fd, 0, 0, ip4, port);
+}
+
 // Drives the REAL accept arm through the T2 dispatcher with no address out-
 // pointer (the ACCEPT case never reads the frame, and addr 0 skips uaccess).
-s64 viv_accept_for_test(struct Proc *p, u64 fd);
 s64 viv_accept_for_test(struct Proc *p, u64 fd) {
     u64 args[VIV_NARGS] = { fd, 0, 0, 0, 0, 0 };
     return viv_tier2(NULL, p, VIV_LINUX_ACCEPT, args);
@@ -16178,32 +17618,27 @@ s64 viv_accept_for_test(struct Proc *p, u64 fd) {
 // buffer, so what runs is the shell's own step before any transfer. The native
 // write or read it ends in resolves the fd on the CALLING thread's Proc, which
 // a kernel test does not share, so that half's result is not the test's.
-s64 viv_sendto_empty_for_test(struct Proc *p, u64 fd);
 s64 viv_sendto_empty_for_test(struct Proc *p, u64 fd) {
     u64 args[VIV_NARGS] = { fd, 0, 0, 0, 0, 0 };
     return viv_tier2(NULL, p, VIV_LINUX_SENDTO, args);
 }
-s64 viv_recvfrom_empty_for_test(struct Proc *p, u64 fd);
 s64 viv_recvfrom_empty_for_test(struct Proc *p, u64 fd) {
     u64 args[VIV_NARGS] = { fd, 0, 0, 0, 0, 0 };
     return viv_tier2(NULL, p, VIV_LINUX_RECVFROM, args);
 }
-s64 viv_recvmsg_for_test(struct Proc *p, u64 fd, u64 msg_va);
 s64 viv_recvmsg_for_test(struct Proc *p, u64 fd, u64 msg_va) {
     u64 args[VIV_NARGS] = { fd, msg_va, 0, 0, 0, 0 };
     return viv_tier2(NULL, p, VIV_LINUX_RECVMSG, args);
 }
 
 // SO_ERROR's value, which getsockopt stores through a user pointer.
-s32 viv_sock_pending_error_for_test(struct Proc *p, u64 fd);
 s32 viv_sock_pending_error_for_test(struct Proc *p, u64 fd) {
     return viv_sock_pending_error(p, __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE), fd);
 }
 
 // Drives the REAL dup arm through the T2 dispatcher (the DUP case never reads
 // the exception frame, so NULL ctx is safe), so a test proves the arm is wired
-// to handle_dup_posix -- not merely that the verdict is TIER2.
-s64 viv_dup_for_test(struct Proc *p, u64 fd);
+// to the reserve-then-dup primitive -- not merely that the verdict is TIER2.
 s64 viv_dup_for_test(struct Proc *p, u64 fd) {
     u64 args[VIV_NARGS] = { fd, 0, 0, 0, 0, 0 };
     return viv_tier2(NULL, p, VIV_LINUX_DUP, args);
@@ -16213,17 +17648,37 @@ s64 viv_dup_for_test(struct Proc *p, u64 fd) {
 // frame), so a test proves the alias rule AT THE ARM: a socket source's row is
 // copied onto the target number, and a non-socket source onto a socket number
 // drops that number's row.
-s64 viv_dup3_for_test(struct Proc *p, u64 oldfd, u64 newfd, u64 flags);
 s64 viv_dup3_for_test(struct Proc *p, u64 oldfd, u64 newfd, u64 flags) {
     u64 args[VIV_NARGS] = { oldfd, newfd, flags, 0, 0, 0 };
     return viv_tier2(NULL, p, VIV_LINUX_DUP3, args);
 }
 
+// The open and create cores under a finish policy (sys_open_finish).
+s64 sys_open_finish_for_test(struct Proc *p, const char *kpath, u64 klen,
+                             u64 omode, bool create, u64 perm, bool cloexec,
+                             bool dir_required, struct Spoor **keep) {
+    const struct sys_open_finish how = { .cloexec = cloexec,
+                                         .dir_required = dir_required,
+                                         .keep = keep };
+    if (create)
+        return sys_open_create_kpath_how(p, SYS_WALK_OPEN_FROM_ROOT, kpath, klen,
+                                         omode, perm, &how);
+    return sys_open_kpath_how(p, SYS_WALK_OPEN_FROM_ROOT, kpath, klen, omode, &how);
+}
+
+s64 viv_socket_for_test(struct Proc *p, u64 domain, u64 type, u64 protocol) {
+    u64 args[VIV_NARGS] = { domain, type, protocol, 0, 0, 0 };
+    return viv_tier2(NULL, p, VIV_LINUX_SOCKET, args);
+}
+
+s64 viv_pipe2_for_test(struct Proc *p, u64 fds_va, u64 flags) {
+    u64 args[VIV_NARGS] = { fds_va, flags, 0, 0, 0, 0 };
+    return viv_tier2(NULL, p, VIV_LINUX_PIPE2, args);
+}
+
 // Drives the REAL getsockopt shell through the T2 dispatcher, so a test can
 // prove the F1 uaccess guard (the shell validates BOTH spans before any
 // memory access, so a kernel-range VA is rejected -T_E_FAULT with no access).
-s64 viv_getsockopt_for_test(struct Proc *p, u64 fd, u64 level, u64 optname,
-                            u64 optval_va, u64 optlen_va);
 s64 viv_getsockopt_for_test(struct Proc *p, u64 fd, u64 level, u64 optname,
                             u64 optval_va, u64 optlen_va) {
     u64 args[VIV_NARGS] = { fd, level, optname, optval_va, optlen_va, 0 };
@@ -16236,7 +17691,6 @@ s64 viv_getsockopt_for_test(struct Proc *p, u64 fd, u64 level, u64 optname,
 // extinction (the getdents64 copy-out writes via uaccess_store_u8, whose fault
 // fixup does not engage for a kernel-half VA). Same NULL-ctx safety as the
 // fcntl/getsockopt hooks: getdents64 reads `p` + `args` and never touches ctx.
-s64 viv_getdents64_for_test(struct Proc *p, u64 fd, u64 dirp, u64 count);
 s64 viv_getdents64_for_test(struct Proc *p, u64 fd, u64 dirp, u64 count) {
     u64 args[VIV_NARGS] = { fd, dirp, count, 0, 0, 0 };
     return viv_tier2(NULL, p, VIV_LINUX_GETDENTS64, args);
@@ -16248,13 +17702,11 @@ s64 viv_getdents64_for_test(struct Proc *p, u64 fd, u64 dirp, u64 count) {
 // with no copy_in and no extinction (uaccess_copy_in's fixup does not engage for
 // a kernel-half VA -- the getdents64 P0 class, on the array read). Same NULL-ctx
 // safety as the getdents64 hook: readv/writev read `p` + `args`, never ctx.
-s64 viv_readv_for_test(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt);
 s64 viv_readv_for_test(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt) {
     u64 args[VIV_NARGS] = { fd, iov_va, iovcnt, 0, 0, 0 };
     return viv_tier2(NULL, p, VIV_LINUX_READV, args);
 }
 
-s64 viv_writev_for_test(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt);
 s64 viv_writev_for_test(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt) {
     u64 args[VIV_NARGS] = { fd, iov_va, iovcnt, 0, 0, 0 };
     return viv_tier2(NULL, p, VIV_LINUX_WRITEV, args);
@@ -16272,6 +17724,7 @@ s64 viv_session_for_test(struct Proc *p, u64 linux_num, u64 a0, u64 a1) {
     u64 args[VIV_NARGS] = { a0, a1, 0, 0, 0, 0 };
     return viv_tier2(NULL, p, linux_num, args);
 }
+#endif
 
 // ARCH 8.8.3: is `fd` a signal(7)-"slow" file -- a socket, a pipe or FIFO, a
 // character device? A socket is its socktab row (whatever Dev backs it); any
@@ -16282,20 +17735,20 @@ s64 viv_session_for_test(struct Proc *p, u64 linux_num, u64 a0, u64 a1) {
 // uninterruptible. A peer thread may close and reuse the fd between this and
 // the call. That misclassifies only that one call, for a guest racing its own
 // close: a handler that runs late, or an EINTR from the file it replaced.
-static bool viv_fd_is_slow(struct Proc *p, u64 fd) {
+static bool file_is_slow(struct Proc *p, hidx_t fd) {
     struct viv_socktab *tab = __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
     struct viv_sock row;
-    if (tab && viv_socktab_get(tab, (s32)(s64)fd, &row)) return true;
+    if (tab && viv_socktab_get(tab, fd, &row)) return true;
 
-    struct Spoor *c = sys_lookup_rw_handle(p, (hidx_t)fd, 0);
+    struct Spoor *c = sys_lookup_rw_handle(p, fd, 0);
     if (!c) return false;
     u32 f = spoor_flag_get(c);
     if (!(f & CSLOWKNOWN)) {
         struct t_stat ks;
         if (spoor_stat_native(c, &ks) != 0) { spoor_clunk(c); return false; }
         u32 type = ks.mode & T_S_IFMT;
-        f = (type == T_S_IFIFO || type == T_S_IFCHR) ? (CSLOWKNOWN | CSLOW)
-                                                     : CSLOWKNOWN;
+        f = (type == T_S_IFIFO || type == T_S_IFCHR || type == T_S_IFSOCK)
+                ? (CSLOWKNOWN | CSLOW) : CSLOWKNOWN;
         spoor_flag_set(c, f);
     }
     spoor_clunk(c);
@@ -16306,20 +17759,26 @@ static bool viv_fd_is_slow(struct Proc *p, u64 fd) {
 static bool viv_call_interruptible(struct Proc *p, u64 linux_nr, const u64 *args) {
     switch (vivarium_intr_class(linux_nr, args)) {
     case VIV_INTR_ALWAYS:  return true;
-    case VIV_INTR_IF_SLOW: return viv_fd_is_slow(p, args[0]);
+    case VIV_INTR_IF_SLOW: return file_is_slow(p, (hidx_t)args[0]);
     case VIV_INTR_NEVER:   break;
     }
     return false;
 }
 
-// Drives viv_fd_is_slow so a test can prove the classification and its
+#ifdef KERNEL_TESTS
+// Drives file_is_slow so a test can prove the classification and its
 // per-Spoor cache (ARCH 8.8.3).
-bool viv_fd_is_slow_for_test(struct Proc *p, u64 fd);
-bool viv_fd_is_slow_for_test(struct Proc *p, u64 fd) { return viv_fd_is_slow(p, fd); }
+bool file_is_slow_for_test(struct Proc *p, u64 fd) {
+    return file_is_slow(p, sys_hidx_arg(fd));
+}
+#endif
 
 static bool viv_linux_dispatch(struct exception_context *ctx, struct Proc *p) {
+    // Linux reads x8 as `int scno` (el0_svc_common), so a number with bits
+    // above 31 runs the call its low half names; x8 itself stays as written.
+    u64 nr = ctx->regs[8] & 0xffffffffull;
 #if VIV_TRACE
-    viv_trace_call(ctx->regs[8], p);
+    viv_trace_call(nr, p);
 #endif
     // rt_sigreturn is the phenotyped spelling of SYS_NOTED(NCONT) (§6.22), and
     // it is handled HERE rather than by a table row or a viv_tier2 case because
@@ -16338,7 +17797,7 @@ static bool viv_linux_dispatch(struct exception_context *ctx, struct Proc *p) {
     // failure viv_tier2's default arm fails closed on. The interception IS the
     // implementation, and the in-guest handler round-trip is its regression --
     // delete this branch and every guest handler runs once and then dies.
-    if (ctx->regs[8] == VIV_LINUX_RT_SIGRETURN) {
+    if (nr == VIV_LINUX_RT_SIGRETURN) {
         sys_noted_handler(ctx, 0);      // NCONT: restore from the Thread snapshot
         return false;                   // ctx is already final; write no result
     }
@@ -16377,16 +17836,20 @@ static bool viv_linux_dispatch(struct exception_context *ctx, struct Proc *p) {
     // viv_socktab_drop is a no-op for an fd with no entry (every ordinary
     // file), and the table pointer is read without allocating, so a guest that
     // never made a socket pays one NULL test per close.
-    if (ctx->regs[8] == VIV_LINUX_CLOSE) {
+    if (nr == VIV_LINUX_CLOSE) {
         struct viv_socktab *st = __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
-        if (st) viv_socktab_drop(st, (s32)(s64)ctx->regs[0]);
+        if (st) viv_socktab_drop_closing(st, p, (s32)(s64)ctx->regs[0]);
     }
 
     // ARCH 8.8.3: whether a caught note may interrupt this call is Linux's
     // answer, taken once from the Linux number before it is renumbered.
     // syscall_dispatch clears it on the way out.
-    current_thread()->note_interruptible =
-        viv_call_interruptible(p, ctx->regs[8], args);
+    {
+        struct Thread *ct = current_thread();
+        ct->note_interruptible = viv_call_interruptible(p, nr, args);
+        ct->note_restartable   = ct->note_interruptible &&
+                                 vivarium_call_restartable(nr, args);
+    }
 
     // A CONNECTING socket's fd still names ctl, so read and write finish its
     // interrupted connect before they reach the file. A hook, as close's is,
@@ -16394,9 +17857,9 @@ static bool viv_linux_dispatch(struct exception_context *ctx, struct Proc *p) {
     // positioned pair is Linux's ESPIPE on any socket, which the errno registry
     // cannot say yet (ERRORS.md ER-3's residual); until it can, they reach the
     // file a connected socket's would.
-    if (ctx->regs[8] == VIV_LINUX_READ    || ctx->regs[8] == VIV_LINUX_WRITE   ||
-        ctx->regs[8] == VIV_LINUX_READV   || ctx->regs[8] == VIV_LINUX_WRITEV  ||
-        ctx->regs[8] == VIV_LINUX_PREAD64 || ctx->regs[8] == VIV_LINUX_PWRITE64) {
+    if (nr == VIV_LINUX_READ    || nr == VIV_LINUX_WRITE   ||
+        nr == VIV_LINUX_READV   || nr == VIV_LINUX_WRITEV  ||
+        nr == VIV_LINUX_PREAD64 || nr == VIV_LINUX_PWRITE64) {
         s64 fr = viv_sock_finish_before_io(p, args[0]);
         if (fr < 0) {
             ctx->regs[0] = (u64)fr;
@@ -16405,21 +17868,21 @@ static bool viv_linux_dispatch(struct exception_context *ctx, struct Proc *p) {
     }
 
     struct viv_call call;
-    switch (vivarium_translate(ctx->regs[8], args, &call)) {
+    switch (vivarium_translate(nr, args, &call)) {
     case VIV_TRANSLATED:
         ctx->regs[8] = call.nr;
         for (u32 i = 0; i < VIV_NARGS; i++) ctx->regs[i] = call.args[i];
         return true;                            // the NATIVE handler runs
 
     case VIV_TIER2: {
-        s64 t2 = viv_tier2(ctx, p, ctx->regs[8], args);
+        s64 t2 = viv_tier2(ctx, p, nr, args);
         // A T2 row that declines is a DIFFERENT fact from a missing row: the
         // translator exists and this ARGUMENT combination fell outside its
         // domain (VIVARIUM.md section 4). Naming them apart is what turns a
         // failing guest into a work list -- "widen this domain" and "write
         // this translator" are different jobs.
         if (t2 == -(s64)T_E_NOSYS)
-            viv_report_unserved(ctx->regs[8], "T2 row declined these arguments");
+            viv_report_unserved(nr, "T2 row declined these arguments");
         ctx->regs[0] = (u64)t2;
         return false;
     }
@@ -16428,7 +17891,7 @@ static bool viv_linux_dispatch(struct exception_context *ctx, struct Proc *p) {
         // V-3 hands this to the userspace supervisor. Until then the honest
         // answer is the same one ENOSYS gives; this arm exists so that change
         // is one line.
-        viv_report_unserved(ctx->regs[8], "no translator (FORWARD)");
+        viv_report_unserved(nr, "no translator (FORWARD)");
         ctx->regs[0] = (u64)(s64)(-(s64)T_E_NOSYS);
         return false;
 
@@ -16438,26 +17901,28 @@ static bool viv_linux_dispatch(struct exception_context *ctx, struct Proc *p) {
         // Still reported, because "we decided against it" is the answer a
         // guest-side failure most needs to hear, and hiding it would make the
         // considered case indistinguishable from the never-considered one.
-        viv_report_unserved(ctx->regs[8], "declined by policy");
+        viv_report_unserved(nr, "declined by policy");
         ctx->regs[0] = (u64)(s64)(-(s64)T_E_NOSYS);
         return false;
 
     default:
-        viv_report_unserved(ctx->regs[8], "not in the table at all");
+        viv_report_unserved(nr, "not in the table at all");
         ctx->regs[0] = (u64)(s64)(-(s64)T_E_NOSYS);
         return false;
     }
 }
 
+#ifdef KERNEL_TESTS
 // The dispatcher itself, for its entry hooks. `p` is the phenotyped Proc and
 // `ctx` a frame holding a Linux number and its arguments; a true return means
 // the native handler would run on ctx's renumbered frame.
-bool viv_linux_dispatch_for_test(struct exception_context *ctx, struct Proc *p);
 bool viv_linux_dispatch_for_test(struct exception_context *ctx, struct Proc *p) {
     return viv_linux_dispatch(ctx, p);
 }
+#endif
 
 static void syscall_dispatch_body(struct exception_context *ctx);
+static void syscall_native_switch(struct exception_context *ctx);
 
 // ARCH 8.12. THE SYSCALL BODY RUNS WITH INTERRUPTS ON, AND IS STILL
 // NON-PREEMPTIBLE. This wrapper is the whole mechanism; the body below is
@@ -16525,6 +17990,58 @@ void syscall_dispatch(struct exception_context *ctx) {
                        "which inherits its mask (#713)");
 }
 
+// ARCH 8.8.3: signal(7)'s list for the native numbers, for a Proc whose table says
+// which notes it expects. Taken before the call runs, as the Linux dispatcher's is.
+// Unlisted calls ride a caught note out, so the failure of a call left off is a
+// handler that runs late, never a spurious EINTR.
+static void native_note_class(struct Thread *t, struct Proc *p,
+                              const struct exception_context *ctx) {
+    bool intr = false, restart = false;
+    switch (ctx->regs[8]) {
+    case SYS_READ:
+    case SYS_WRITE:
+    case SYS_PREAD:
+    case SYS_PWRITE:
+        intr = restart = file_is_slow(p, sys_hidx_arg(ctx->regs[0]));
+        break;
+    case SYS_WAIT_PID:
+    case SYS_SRV_ACCEPT:
+        intr = restart = true;
+        break;
+    case SYS_TORPOR_WAIT:
+        // < 0 waits forever and re-issues as it stands. A timed wait would owe a
+        // restart block with its remaining time, as a timed futex would.
+        intr    = true;
+        restart = (s64)ctx->regs[2] < 0;
+        break;
+    case SYS_POLL:
+        intr = true;
+        break;
+    case SYS_OPEN:
+        intr = restart = (ctx->regs[3] & SYS_WALK_OPEN_OINTR) != 0;
+        break;
+    case SYS_FILE_LOCK:
+        // F_SETLKW: a take that waits for the holder (filelock.c). An unlock and a
+        // test never wait. Each attempt is refused or never applied before it can
+        // unwind, so a restart asks again from the start, as Linux's does.
+        intr = restart = (ctx->regs[1] & SYS_FILE_LOCK_WAIT) != 0 &&
+                         (ctx->regs[1] & SYS_FILE_LOCK_TEST) == 0 &&
+                         (ctx->regs[1] & SYS_FILE_LOCK_TYPE_MASK) != SYS_FILE_LOCK_UN;
+        break;
+    default:
+        break;
+    }
+    t->note_interruptible = intr;
+    t->note_restartable   = restart;
+}
+
+#ifdef KERNEL_TESTS
+void native_note_class_for_test(struct Thread *t, struct Proc *p,
+                                const struct exception_context *ctx) {
+    native_note_class(t, p, ctx);
+}
+#endif
+
 static void syscall_dispatch_body(struct exception_context *ctx) {
     // ARCH 8.12's property, witnessed on EVERY syscall of every boot rather
     // than in one test. This is what replaced poll's preemption point: the
@@ -16541,11 +18058,48 @@ static void syscall_dispatch_body(struct exception_context *ctx) {
     {
         struct Thread *vt = current_thread();
         struct Proc   *vp = vt ? vt->proc : NULL;
-        if (vp && vp->phenotype == PHENO_LINUX) {
-            if (!viv_linux_dispatch(ctx, vp)) return;
+        if (vt) {
+            vt->note_call_x0      = ctx->regs[0];
+            vt->note_call_unwound = false;
+            vt->note_restartable  = false;
         }
+        if (vp && vp->phenotype == PHENO_LINUX) {
+            // Linux hands back every register but x0 as the guest left it, and a
+            // compiler may keep x1-x5 or x8 live across the svc (musl declares
+            // them asm inputs). A renumber rewrites them for the native switch,
+            // so the guest's own words go back after it.
+            u64 kept[VIV_NARGS];
+            for (u32 i = 1; i < VIV_NARGS; i++) kept[i] = ctx->regs[i];
+            u64 kept_x8 = ctx->regs[8];
+            if (!viv_linux_dispatch(ctx, vp)) return;
+            syscall_native_switch(ctx);
+            for (u32 i = 1; i < VIV_NARGS; i++) ctx->regs[i] = kept[i];
+            ctx->regs[8] = kept_x8;
+            return;
+        }
+        // SYS_NOTE_DISPOSE refuses a caught row with no handler and no notes fd, and
+        // SYS_NOTIFY(0) takes them back, so without one no note can unwind a wait,
+        // and a program that only ignores SIGPIPE pays no stat per open file. A
+        // handler a peer is installing right now makes this call's note late.
+        if (vp && notes_table_governs(vp) &&
+            (__atomic_load_n(&vp->handler_va, __ATOMIC_ACQUIRE) != 0 ||
+             proc_is_self_managing_notes(vp)))
+            native_note_class(vt, vp, ctx);
     }
+    syscall_native_switch(ctx);
+}
 
+// Every call the native switch had no case for. Its -1 cannot say that alone:
+// many native handlers refuse with the same value.
+static u64 g_syscall_unknown;
+
+#ifdef KERNEL_TESTS
+u64 syscall_unknown_count(void) {
+    return __atomic_load_n(&g_syscall_unknown, __ATOMIC_RELAXED);
+}
+#endif // KERNEL_TESTS
+
+static void syscall_native_switch(struct exception_context *ctx) {
     u64 nr = ctx->regs[8];
 
     switch (nr) {
@@ -17231,6 +18785,11 @@ static void syscall_dispatch_body(struct exception_context *ctx) {
                                                        ctx->regs[2], ctx->regs[3]);
         return;
 
+    case SYS_SRV_REGISTRY_NEW:
+        ctx->regs[0] = (u64)sys_srv_registry_new_handler(ctx->regs[0], ctx->regs[1],
+                                                       ctx->regs[2], ctx->regs[3]);
+        return;
+
     case SYS_BURROW_MAP_FILE:
         ctx->regs[0] = (u64)sys_burrow_map_file_handler(ctx->regs[0], ctx->regs[1],
                                                         ctx->regs[2], ctx->regs[3],
@@ -17274,7 +18833,7 @@ static void syscall_dispatch_body(struct exception_context *ctx) {
         // Never returns. Kernel thread_exit_self() runs the
         // clear_child_tid handoff, marks self EXITING, and yields. The
         // exception_context stays on the EXITING thread's kstack until
-        // the parent's wait_pid → thread_free.
+        // the resume path of its last switch-out frees it.
         sys_thread_exit_handler();
 
     // P6-pouch-signals-impl (sub-chunk 13a): the 5 note syscalls.
@@ -17301,14 +18860,37 @@ static void syscall_dispatch_body(struct exception_context *ctx) {
                                                   ctx->regs[2]);
         return;
 
+    case SYS_POSTNOTE_TID:
+        ctx->regs[0] = (u64)sys_postnote_tid_handler(ctx, ctx->regs[0],
+                                                      ctx->regs[1],
+                                                      ctx->regs[2]);
+        return;
+
+    case SYS_NOTE_DISPOSE:
+        ctx->regs[0] = (u64)sys_note_dispose_handler(ctx->regs[0], ctx->regs[1],
+                                                     ctx->regs[2], ctx->regs[3]);
+        return;
+
+    case SYS_NOTE_WAIT:
+        ctx->regs[0] = (u64)sys_note_wait_handler(ctx->regs[0], ctx->regs[1],
+                                                  ctx->regs[2], ctx->regs[3],
+                                                  ctx->regs[4]);
+        return;
+
     case SYS_NOTE_MASK:
         ctx->regs[0] = (u64)sys_note_mask_handler(ctx->regs[0],
                                                     ctx->regs[1]);
         return;
 
+    case SYS_ACCOUNT:
+        ctx->regs[0] = (u64)sys_account_handler(ctx->regs[0], ctx->regs[1],
+                                                ctx->regs[2], ctx->regs[3]);
+        return;
+
     default:
         // An unknown syscall answers ENOSYS, as on Linux (operator vote
         // 2026-10-22). A bare -1 is -T_E_PERM, which reads as EPERM.
+        __atomic_fetch_add(&g_syscall_unknown, 1u, __ATOMIC_RELAXED);
         ctx->regs[0] = (u64)-(s64)T_E_NOSYS;
         return;
     }

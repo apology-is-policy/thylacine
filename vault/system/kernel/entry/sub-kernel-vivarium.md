@@ -10,8 +10,51 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
-updated: 2026-10-29
+updated: 2026-12-14
 ---
+## Native ceiling 141
+
+The native ceiling is SYS_NOTE_WAIT, at 141 since vote 24 (2026-11-03); Linux's 141 is
+getpriority, which has no row. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
+rt_sigreturn's number, which viv_linux_dispatch intercepts before the table.
+
+SYS_ACCOUNT holds 140 under votes 47 and 48 (2026-11-03). It raised the ceiling over
+rt_sigreturn and setpriority, each argued per number in vivarium.c. setpriority has no row,
+so a Linux Proc takes ENOSYS before the native switch, reaches no account operation and is
+charged without one, and a native program mis-declared as Linux loses the call, which
+confers nothing. The ceiling argument now starts at setgid (144).
+
+POSTNOTE_TID held it at 138 from vote 14 (2026-11-02). The rows that
+raise newly covers are argued per number in vivarium.c: rt_sigprocmask and rt_sigpending
+meet READLINK and LSTAT (135, 136), rt_sigtimedwait meets FILE_LOCK (137), each consumed by
+its own row before the native switch (rt_sigpending and rt_sigtimedwait are TIER2 rows since
+votes 24 and 28, as is rt_sigsuspend, which meets UMASK at 133), and rt_sigqueueinfo
+(138) collides with POSTNOTE_TID but is an ENOSYS row, so a Linux Proc never reaches
+the post, and a native program mis-declared as Linux reads ENOSYS and is exposed to
+nothing. SRV_REGISTRY_NEW held
+the ceiling at 134 from vote 13 (2026-10-19), which moved it from 127 and left 127..133
+to other branches' syscalls. Raising the
+ceiling from 127 to 134 put seven signal-family rows below it, and the
+ceiling assert stopped the build until each was argued on its own in
+vivarium.c. rt_sigaction (134) collides with SRV_REGISTRY_NEW: its row is
+TIER2, sound by the arm's reach -- it reads and writes only memory the
+caller's own registers name and installs into the caller's own sigtab, the
+pselect6 envelope -- so a native caller mis-declared as Linux can break itself
+and reach nothing. A well-formed registry call never gets that far: its zero
+flags word arrives as sigsetsize, which `vivarium_sigaction_decide` refuses
+before anything is written. restart_syscall (128) meets
+SYS_ICACHE_SYNC_SPACE, an ENOSYS row with its own collision assert. kill,
+tkill, tgkill, sigaltstack and rt_sigsuspend (129..133) meet main's handle,
+GETPPID and UMASK calls since the join (2026-11-03), each with its collision
+assert, and each is consumed
+before the native switch (the kill family is TIER2 through
+`vivarium_kill_decide`, rt_sigsuspend is TIER2 on SYS_NOTE_WAIT's core, and sigaltstack
+is an ENOSYS row), pinned by name in
+`vivarium.rejects_are_deliberate`. There is no Linux phenotype factory operation; the
+entry is native only and keeps the kernel role gate. See
+[[sub-kernel-syscall-abi]].
+
+
 ## Native ceiling 137 (B-3h2, 2026-10-29)
 
 `SYS_FILE_LOCK` lands at 137 (votes 34-35), which is Linux rt_sigtimedwait's
@@ -179,9 +222,10 @@ touches EL0.
 | `vivarium_{sigaction,sigprocmask}_decide`, the note maps | verdict / mask | V-6 |
 | `vivarium_{openat_create,mkdirat,unlinkat,renameat}_decide` | verdict + params | #50 path-mutation family (the create/remove decisions) |
 | `vivarium_{mmap_file,mmap_fixed_file,mmap_fixed_anon}_decide` | verdict | DISTRO D-3 file-backed mmap; PROT_WRITE **refused** to keep I-36; the fixed-anon arm admits PROT_NONE since B-1a; both fixed arms are confined to the burrow window since B-1a' (`fixed_addr_ok`) |
+| `vivarium_mmap_shared_anon_decide`, `vivarium_mmap_fixed_shared_anon_decide` | verdict | votes 117 + 119 (2026-11-14): exactly `MAP_SHARED\|MAP_ANONYMOUS` (and that with `MAP_FIXED`, window-confined by `fixed_addr_ok`), prot within READ\|WRITE, fd -1, offset 0; both are in `vivarium_mmap_arms_disjoint` |
 | `vivarium_mprotect_decide` | verdict | B-1a: the prot word alone; `addr` / `len` are the shell's (a zero length succeeds, an unaligned address is EINVAL) |
-| `vivarium_madvise_decide` | verdict + kind | B-1b: the advice word alone -- RELEASE (`DONTNEED` / `FREE`) over the decommit core, HINT (twelve) answers 0 / ENOMEM and changes nothing, everything else declines; `addr` / `len` are the shell's |
-| `vivarium_{ppoll,pselect6}_decide` | verdict + params | the poll family; `exceptfds`/POLLPRI is the load-bearing decline (Error paths) |
+| `vivarium_madvise_decide` | verdict + kind | B-1b: the advice word alone -- DONTNEED over the DONTNEED core (its own kind since 2026-11-14: it admits a shared range and only uninstalls there), FREE as RELEASE over the decommit core, HINT (twelve) answers 0 / ENOMEM and changes nothing, everything else declines; `addr` / `len` are the shell's |
+| `vivarium_{ppoll,pselect6}_decide` | verdict + params | the poll family; `exceptfds`/POLLPRI is the load-bearing decline (Error paths). A mask is served since vote 28: `ppoll`'s size is judged here beside a mask, `pselect6`'s pair in `viv_pselect6`, and the mask goes in right before the wait, with everything that could still refuse the call behind it. A note that interrupts a socket's readiness open fails the whole call with EINTR, as a shortage does, and does not pose as a broken fd ([[fnd-note-wait-r2-f2]]) |
 | `vivarium_clock_nanosleep_decide` | errno + clock + abstime | 6.29: EINVAL exactly where the gettime map refuses (derived), EOPNOTSUPP for MONOTONIC_RAW and both COARSE clocks; only `TIMER_ABSTIME` is read |
 | `vivarium_sleep_req_ns`, `vivarium_sleep_verdict` | bool / verdict | 6.29: the request's validity and saturation; at the deadline the clock beats every wait outcome |
 | `vivarium_clock_sleep` | 0 / `-EINTR` | 6.29: the one entry here that sleeps; a relative sleep counts on the monotonic clock, an absolute `CLOCK_REALTIME` one hooks the step list |
@@ -320,6 +364,84 @@ writable file mapping exists" true by construction, and it is an allow-list
 (`PROT_BTI`/`PROT_MTE`/`PROT_GROWSDOWN` fall outside it unenumerated) for the
 same reason the anon arm is; `len` is still deliberately unjudged.
 
+**One descriptor lookup, in Linux's order; `/dev/zero` is anonymous memory
+(operator vote 115).** `viv_mmap` judges an unaligned offset (`EINVAL`) first;
+`MAP_ANONYMOUS` drops the descriptor and the offset; any other call takes ONE
+`sys_get_mapping_spoor` (`EBADF` for nothing or `O_PATH`; readability and,
+since 2026-11-14, writability reported, not judged) and holds that Spoor through every arm, so the devzero decision and
+the map are made on the same file. `MAP_HUGETLB` through any descriptor is `EINVAL`
+right after it, as `ksys_mmap_pgoff` answers for a file that is not hugetlbfs before
+`do_mmap` asks anything, and no file here is (`/dev/zero` included; audit round 39
+F6, read from v6.12's mm/mmap.c). A zero length is `EINVAL` next. A readable
+devzero becomes the anonymous call (flags gain `MAP_ANONYMOUS`, `fd` -1, offset
+0, the Spoor released) and is served exactly where `MAP_ANONYMOUS` is, as
+Linux's `mmap_zero` does; a write-only one is `EACCES`. The file arms run their
+window (`mmap_file_window` / `mmap_fixed_file_window`, shared with the native
+door), then `EACCES` for an unreadable descriptor, then the shared bodies
+(`mmap_file_body` / `mmap_fixed_file_body`, which consume the Spoor). A shape no
+arm serves is judged on the window first: a length past `BURROW_RESERVE_MAX` is
+`ENOMEM`, because `do_mmap` finds the window (`__get_unmapped_area`) before its
+file branch, as the anonymous side's order already had it (until 2026-11-14 the
+unserved tail answered its type or access errno first, OPEN-BUGS
+2026-11-14T14:50Z). Then its map type: one that is not shared,
+shared-validate or private (`VIV_MAP_TYPE`) is `EINVAL` whatever the descriptor,
+as `do_mmap`'s switch is (round 34 F5). Past that it answers `EACCES` for an
+unreadable descriptor and `ENOSYS` for a readable one, before any device is
+asked (round 32 F4: the scripture had said every such device answers
+`ENODEV`). A `MAP_SHARED_VALIDATE` call with a flag Linux does not know is
+declined that way where Linux says `EOPNOTSUPP`, a divergence VIVARIUM 6.21
+records. `vivarium.mmap_dev_zero_is_anonymous`
+drives the devzero cases through the dispatcher (read-write and read-only map a
+lazy anonymous Burrow at the asked prot; `/dev/null` is the control, `ENOSYS`
+and `ENODEV`; write-only `EACCES`, `O_PATH` `EBADF`), and
+`vivarium.mmap_order_is_linux` pins the order, each refusal beside a call one
+step later that answers the next step's errno, with the native door's
+length-first order as a control; a call with no map type (`EINVAL`) sits beside
+the same descriptor in a served type (`EACCES`), and three unserved calls past the
+window (write-only, readable, typeless: `ENOMEM`) beside their in-window twins
+(`EACCES`, `ENOSYS`, `EINVAL`), with the bound pinned from both sides (past the file
+arm's own `BURROW_ATTACH_MAX`, and exactly `BURROW_RESERVE_MAX`: both `EACCES`; audit
+round 39 F3), and `MAP_HUGETLB` (`EINVAL` before the access mode and the window,
+after the descriptor's `EBADF`); `vivarium.mmap_dev_zero_is_anonymous` has its
+`/dev/zero` row.
+
+**Shared anonymous memory (operator votes 117 + 119, 2026-11-14; VIVARIUM
+6.21).** `MAP_SHARED|MAP_ANONYMOUS` (and its `MAP_FIXED` form) mints a
+`BURROW_TYPE_ANON_SHARED` Burrow, the memory a fork shares, paid by its
+creator's payer record ([[sub-kernel-burrow]]); the two shared arms are judged
+after the private ones and are disjoint from them, so neither shadows the
+other. The anonymous call is judged on its map type before any arm, after the
+length: Linux's anonymous switch knows `MAP_SHARED`, `MAP_DROPPABLE` and
+`MAP_PRIVATE`, so every other type -- `MAP_SHARED_VALIDATE|MAP_ANONYMOUS` among
+them -- is `EINVAL` (`ENOMEM` first for a length past the window, as
+`get_unmapped_area` answers first); a typeless anonymous call used to decline
+as `ENOSYS`. `MAP_DROPPABLE`, which Linux serves, falls through to the arms and
+is declined (`ENOSYS`; round 35 F4).
+`/dev/zero` follows `do_mmap`'s order: a length past the window is `ENOMEM`
+first (`get_unmapped_area` answers ahead of the file switch), then the switch,
+the type (not shared, shared-validate or private is `EINVAL`), then for a
+shared type the descriptor's write mode (`PROT_WRITE` through a descriptor not
+open for writing is `EACCES`), then readability for every type (`EACCES`).
+`sys_get_mapping_spoor` reports writability beside readability for this. A
+shared map through a writable descriptor is the shared anonymous call
+(`MAP_SHARED_VALIDATE` rewritten to `MAP_SHARED`: what reaches here carries
+only flags the anonymous arms judge exactly); one through a descriptor that
+is not writable is a PRIVATE map whose ceiling is READ, as Linux clears
+`VM_MAYWRITE` and `VM_SHARED`, so a later `mprotect` to RW is `EACCES`.
+Witnesses: `vivarium.mmap_shared_domain` (the arms' domains and the
+disjointness sweep, which gained the shared flag words),
+`vivarium.mmap_shared_anon` (the dispatcher's mint and its type; a shared call
+placed beside a private mapping mints its own Burrow, where a private call
+beside the same mapping is served from it -- `lazy_reserve_core` never extends
+for a shared call),
+`vivarium.mmap_shared_dev_zero` (read-write shared mints shared memory;
+read-only with `PROT_WRITE` is `EACCES`; read-only `PROT_READ` is a private map
+with a READ ceiling, which never extends a private neighbour; past the window,
+`ENOMEM` ahead of both), and pheno-probe legs L23u-L23zd on the device (a fork's
+child writes, the parent reads it in the shared map and not in the private
+control beside it; DONTNEED keeps the contents; FREE and
+`MAP_SHARED_VALIDATE|MAP_ANONYMOUS` are `EINVAL`).
+
 **The two anonymous arms changed at B-1a.** `vivarium_mmap_decide`'s allow-list
 (`VIV_MMAP_PROT_ADMITTED` = R|W) is unchanged, but `PROT_NONE` inside it is now
 minted EXACTLY rather than degraded: the shell mints the Linux prot through
@@ -381,7 +503,9 @@ row's cached readiness Spoor, beside the rows rather than inside `viv_sock` so
 that no snapshot or copy of a row can carry a borrowed pointer; each row owns
 one reference, a FREE row's is NULL, rows naming one connection (a socket and
 its dups) share one Spoor, and the cache (not the table) is released at exit
-(below). That sentence was incomplete when written — the table was also
+(below). Since 17:09Z it also holds `ctl[VIV_SOCK_MAX]`, each socket()-born
+row's ctl Spoor as an exact identity, one reference per row (the section of
+that date). That sentence was incomplete when written — the table was also
 freed at exec, unmentioned — and it became true by the other free site being
 *deleted* rather than by the prose being edited (see Concurrency). `viv_sigtab`
 is indexed by *note kind*, not by signal number, which is legitimate only
@@ -432,8 +556,9 @@ Enumerating the readers by *enclosing function* rather than by grep hit
 finds **four** lock-free loads in the notes layer, not two: the two
 cross-process ones above, plus the Linux delivery path's reset-handler arm
 and the return-to-user-mode delivery entry. Both of those are genuinely
-same-process, so the exec-alone gate really does cover them and the
-cross-process count stands at two.
+same-process, so exec's aloneness (its claim's wait and the swap's re-check,
+[[sub-kernel-proc]]) really does cover them and the cross-process count stands
+at two.
 
 Stating the total matters more than it looks. A reader who greps finds four
 and, handed an enumeration of two or three, cannot tell which of the
@@ -491,8 +616,8 @@ it locally turned up two writer call sites, and on their strength the severity
 was raised to "use-after-free *writes* — heap corruption".
 
 **That escalation was wrong and was withdrawn.** Both writers run on a thread of
-the target process, exactly like the two same-process readers, so the
-exec-alone gate really does exclude them. The reporter's narrower original read
+the target process, exactly like the two same-process readers, so exec's
+aloneness really does exclude them. The reporter's narrower original read
 was the correct one, and the ceiling is **a wrong disposition, not corruption**.
 
 Two things generalize. **Finding more call sites is not the same as finding more
@@ -663,11 +788,6 @@ its reasoning fails a test rather than passing quietly.
 
 ## Seams
 
-- **`tkill` and `tgkill` reach a Proc, not a thread.** Notes are per-Proc,
-  so a thread-directed signal goes to whichever thread of the named thread's
-  Proc takes the note (the caught-note walk's pick), not necessarily the
-  thread named -- a stated imprecision (VIVARIUM 6.22). A program that sends
-  one thread a signal to wake it alone gets a Proc-wide note.
 - **`dup3` on a socket aliases, it does not share.** The alias rule
   (operator-voted, VIVARIUM 5.5.2) replaced the decline this seam used to
   name: `dup2(sockfd, 0)`, the inetd idiom, works, and the target number gets
@@ -824,6 +944,17 @@ released and re-read zero; a hole ENOMEM for both kinds; DONTFORK ENOSYS; an
 unaligned start EINVAL; a zero length 0; the probe's own data page declined
 and intact). The sabotage `nodecommit` (the arm answers 0 without the core)
 reddens L23l.
+
+**DONTNEED split from FREE (2026-11-14, votes 117 + 119).** Linux's
+`MADV_DONTNEED` over `MAP_SHARED` memory drops the caller's view and keeps the
+contents; `MADV_FREE` refuses it. So `vivarium_madvise_decide` now answers
+`VIV_MADVISE_DONTNEED` for advice 4 and keeps RELEASE for 8, and the shell
+hands DONTNEED to `sys_burrow_dontneed_core` (the decommit core's shape checks,
+with shared ranges admitted: over a shared mapping it only uninstalls this
+space's leaves, releasing no page; [[sub-kernel-burrow]]) and FREE to the
+decommit core as before, which refuses a shared range (`EINVAL`).
+`vivarium.madvise_domain` expects the two kinds; `shared_anon.dontneed_keeps_contents`
+drives both cores and the native call over one shared range.
 
 ## Native ceiling 126 (2026-09-24, B-1d)
 
@@ -1058,9 +1189,9 @@ Each of those waits now opts in ([[sub-kernel-notes]] lists them) and returns
 `-EINTR` with nothing consumed; a pipe or console write that moved bytes returns
 its count. `viv_wait4` maps `WAIT_PID_NOTEINTR` before its `ECHILD` line
 ([[sub-kernel-syscall-dispatch]]); the futex's `TORPOR_ERR_EINTR` is already
-`-EINTR` numerically. The kernel restarts none of them: a guest that installed
-its handler with `SA_RESTART` sees `EINTR` where Linux would restart `wait4`, a
-pipe or a futex -- the DEGRADED row of 6.22.
+`-EINTR` numerically. Since item 11c (vote 19) the kernel restarts what signal(7)
+restarts under `SA_RESTART`: `vivarium_call_restartable` is the positive list, and the
+machinery is [[sub-kernel-notes]]'s. That closed the DEGRADED row of 6.22.
 
 Witnesses: viv-pheno-probe L311-L318, which run under the counting `SIGCHLD`
 handler L301-L310 installed (no `SA_RESTART`), block in each listed call -- a
@@ -1120,8 +1251,8 @@ derived monotonic deadline or a step (the condition is the hook's `ready`),
 unhooks, and asks the verdict on the wall clock; a step wakes it to derive
 again, so a step past the instant ends the sleep and a step back lengthens it.
 Both rows join `vivarium_intr_class`'s ALWAYS arm. signal(7) lists the sleep
-interfaces among the calls never restarted, so the missing kernel-side
-`SA_RESTART` (the DEGRADED row of 6.22) costs them nothing.
+interfaces among the calls never restarted, so `vivarium_call_restartable` leaves
+them out.
 
 Witnesses: `vivarium.nanosleep_domain` (the clock verdicts against the gettime
 map over 21 ids, the narrowing on both maps, the flag, the request's validity
@@ -1149,6 +1280,15 @@ peer branch numbers calls 127-131 and renumbers on its next merge (handoff 048;
 operator vote 6 makes Linux kill/tkill/tgkill Tier-2 rows later, so an assert
 pinning those rows' kind to ENOSYS would go stale).
 
+## SIGUSR1 and SIGUSR2 get notes (2026-11-02)
+
+`SIGUSR1` maps to `usr1` and `SIGUSR2` to `usr2` (`VIV_SIGNOTE_USR1`, `VIV_SIGNOTE_USR2`,
+bits 8 and 9 in the guest's sigset conversions), each its own disposition and its own
+default terminate, and both are in `vivarium_kill_decide`'s POST set. The enum values are
+appended, so every earlier row keeps its number and `VIV_SIGNOTE_USR2` is the table's last
+entry. SIGALRM is the example of a signal with no note: the deliberate refusal of SIGUSR1
+and SIGUSR2 this page used to name is gone.
+
 ## SIGTERM and SIGABRT get notes; the kill family (2026-10-13, S-2)
 
 `SIGTERM` maps to `term` (`VIV_SIGNOTE_TERM`, bit 7 in the guest's sigset
@@ -1158,14 +1298,14 @@ and with its own note `sigaction(SIGTERM, ...)` is translated like any other
 and `sigaction(SIGINT, SIG_IGN)` leaves it alone. `SIGABRT` maps to
 `snare:abort` (`VIV_SIGNOTE_SNARE_ABORT`), translated at `SIG_DFL` only: a
 `snare:*` death is never queued, so an ignore or a handler is forwarded and
-refused. Both enum values were inserted mid-list; `TTY_CONT` stays last, so
-the count assertions hold.
+refused. Both enum values were inserted mid-list; `TTY_CONT` stayed last, so
+the count assertions held.
 
 `kill` (129), `tkill` (130) and `tgkill` (131) are Tier-2 rows with one shell,
 `viv_kill` ([[sub-kernel-syscall-dispatch]]), over a pure decision here:
 `vivarium_kill_decide(sig, &name)` answers PROBE (signal 0), POST (a signal
-whose note any program may post: `interrupt`, `term`, `kill`, `pipe`,
-`child_exit`), SELF_DEATH (a signal a `snare:*` death carries: SIGABRT,
+whose note any program may post: `interrupt`, `term`, `usr1`, `usr2`, `kill`,
+`pipe`, `child_exit`), SELF_DEATH (a signal a `snare:*` death carries: SIGABRT,
 SIGSEGV, SIGBUS, SIGILL, SIGFPE, through `viv_signote_snare_death`) or REFUSE
 (past `_NSIG`, a signal no note carries, a `tty:*` signal, which the line
 discipline alone posts). The shell answers REFUSE with `EINVAL` before
@@ -1194,6 +1334,195 @@ group, a dead child, the tid forms, the refusals), and `viv-pheno-probe` L334-L3
 (a child's `tkill(gettid(), SIGABRT)` reads `SIGABRT`; a child killed with
 `SIGTERM` reads `SIGTERM`; the probe's parent is `EPERM`; the refusals by
 shape; a `SIGTERM` handler runs once per call while `SIGINT` is ignored).
+## Linux's narrow words stay in the phenotype (2026-10-13, vote 8)
+
+A Linux guest may leave junk in the high half of a word its prototype declares
+`int` or `unsigned int`: AAPCS64 leaves those bits unspecified and Linux's
+`SYSCALL_DEFINE` narrows them by construction. Since operator vote 8 the native
+handlers refuse a word that does not fit (ERRORS.md principle 6,
+[[sub-kernel-syscall-abi]]), so the phenotype narrows first and the truncation
+stays Linux's. `struct viv_row` gains two masks, `u32_words` and `s32_words`
+(bit n = word n), zero when a row omits them; `vivarium_translate` cuts a
+`u32` word to its low half and sign-extends an `s32` word from it, and copies
+every other word whole. The filled rows are read, write, close, pread64 and
+pwrite64 (`unsigned int fd`), lseek (fd and `unsigned int whence`), and
+getpgid and getsid (`pid_t`). exit_group stays whole: the native handler keeps
+only the status byte. The T2 shells narrow their own words by their own
+prototype: fsync and fdatasync, fstat and both mmap file arms pass the fd as
+`unsigned int` (mmap reads it through `fget(unsigned int)`), getrandom drops
+the high half of `unsigned int flags`, and readlinkat reads `int bufsiz`,
+refusing a value that is not positive before the path, as Linux does. Until
+then readlinkat passed bufsiz whole, so a negative bufsiz, or junk over a
+positive one, copied the whole link target into a buffer the guest had sized
+by the low half: an overrun inside the guest (the copy-out is still validated,
+so no kernel memory was reached). getrandom's shell answered EAGAIN for a high
+half Linux drops. Tests: `vivarium.t1_narrows_linux_widths` (every row's
+words against Linux's prototypes; a `_Static_assert` on the table's row count
+beside `VIV_T1_COUNT` makes a new row join the test's list) and
+`vivarium.t2_shells_narrow_linux_widths` (readlinkat's bufsiz, getrandom's
+flags).
+
+**Width audit round 1 append (2026-10-14).** The narrowing is now pinned to
+the table's derived count (`vivarium_t1_count_for_test`; the literal
+`_Static_assert` is gone), and exit_group's row narrows its `int` status
+(`s32_words` 0x1). Four more T2 shells hand Linux's fd to a native handler and
+now narrow it first: readv and writev (`fdget_pos(unsigned int)`), sendto and
+recvfrom (`int fd`). `viv_sock_row` and fcntl compare a Linux fd by its low
+half. The dispatch reads x8 by its low 32 bits, as Linux's `int scno` does,
+and a renumbered (T1) call returns the guest's x1-x5 and x8 untouched: the
+renumber writes the native number and the narrowed words into the frame for
+the native switch (`syscall_native_switch`, split out of
+`syscall_dispatch_body`), and Linux hands back every register but x0, which
+musl's asm relies on. Before, a guest that reused x8 after getpid issued 72,
+Linux's pselect6. Tests: `vivarium.t1_keeps_guest_registers` (a child Proc
+turned Linux guest, through the real dispatch) and writev/readv legs in
+`vivarium.t2_shells_narrow_linux_widths`. sendto/recvfrom have no runtime leg:
+no socket test drives either call.
+
+**Width audit round 2 append (2026-10-14).** The guest's x1-x5 and x8 go back
+when the native handler returns, not before: a debugger reading a Linux
+guest's registers while that thread is stopped inside a T1 call (blocked in
+read, say) sees the native number in x8 and the narrowed words in x1-x5. Every
+return to EL0 sees the guest's own.
+
+## Every phenotype unwind returns a reservation (2026-10-14, vote 10)
+
+The T2 shells that could fail after their descriptor existed now reserve the
+number first ([[sub-kernel-handle]]).
+- **socket**: reserve, the private /net open, N read off the Spoor
+  (`spoor_read_on`), the FRESH row on the reserved number, the nonblock bit
+  and the netd verb on the Spoor, then install with SOCK_CLOEXEC in the same
+  hold. `viv_sock_sync_nonblock_fd` is gone.
+- **accept**: reserves before it blocks (Linux's order), so a full table
+  never hangs up on a connected peer. It claims the CONNECTED row and copies
+  out the peer address before the install. A fault drops the row keyed on its
+  own number, returns the number, and clunks the data Spoor, which frees M.
+- **dup and F_DUPFD**: reserve, copy the alias row onto the number, then
+  `handle_dup_into_reserved`. A refused dup drops that row and returns the
+  number.
+- **pipe2**: copies the two numbers out between the reservation and the
+  install. A full table answers EMFILE, a pipe that cannot be made ENFILE,
+  Linux's own answer (`vivarium.pipe2_full_table_and_failed_pipe_answer_apart`).
+- **openat** (both arms): installs close-on-exec in the install's hold, and
+  checks O_DIRECTORY before any install.
+- **mkdirat and fchmodat**: never take a descriptor. fchmodat's old shape
+  looked its number up a second time for the wstat, so a peer that closed and
+  reused the number in between would have had its own file's mode changed.
+- **dup3** answers EBUSY onto a reserved number.
+- **connect** takes the socket's ctl Spoor once, before it sleeps. The dial is
+  written to it and its O_NONBLOCK bit is copied onto the private data Spoor,
+  and `handle_replace_hooked` swaps only while the number still names that ctl. Before,
+  the dial was written by number, the swap took whatever Spoor the number named
+  once the TCP handshake ended, and the bit was set by number afterwards. A
+  peer that closed the socket during the handshake and opened its own file at
+  the number lost that file to the connection. Now connect answers EIO and the
+  file stays. The witness is `vivsock.connect_keeps_a_reused_number`, whose /net
+  stub stages the peer's close and reuse inside the data open.
+- **close()**: its hook now calls `viv_socktab_drop_closing`, which keeps the
+  row while the number is reserved: that row is the reserving call's own, and
+  the close answers EBADF. The drop runs inside the handle-table hold that
+  answers the question (`handle_locked_unless_reserved`), so no call can
+  reserve the number between the answer and the drop. The socket-table lock
+  nests inside that hold, as the fork snapshot nests it; the first version
+  nested them the other way, a deadlock against a concurrent fork (audit r1
+  F1). The socket-table lock is now a marked leaf (`socktab_lock`), and a
+  handle-table acquire under it extincts. The witness is
+  `vivarium.close_keeps_a_reserved_row`, through the real dispatcher.
+  `vivarium.unwinds_publish_nothing` drives each failure past a reservation.
+- **The socket arms** (`viv_sock_row`: bind, listen, accept, connect,
+  getsockopt, sendto, recvfrom, recvmsg) ask the slot before the row. socket()
+  and accept() claim their row while the number is still reserved, so a peer's
+  bind on that number found a FRESH row and succeeded where Linux answers
+  EBADF. The witness is the bind leg of `vivarium.close_keeps_a_reserved_row`,
+  whose control is a live slot carrying the same row: it reaches bind's address
+  copy (EFAULT for a NULL address), the one gate past the row and its state.
+
+## The verb arms write only to the socket's own ctl (2026-10-19, 17:09Z)
+
+**The window.** connect's dial, listen's announce and the connectionless
+datagram sendto's re-dial each write netd a ctl verb. Each found the socket's
+row by fd number and then reached the fd's Spoor by number in a second lookup.
+`dup3` installs the new object before it drops the old row (the alias rule's
+order, operator-voted), so a peer thread's `dup3(file, sockfd)` between the two
+lookups left the socket's row over a slot that held the guest's file: the verb
+was written into the file, and connect's ctl-keyed `handle_replace` could swap
+the file out for a connection. The vote-10 pin-once defended only connect's
+later sleep, not this first window.
+
+**The identity.** `struct viv_socktab` gains `ctl[VIV_SOCK_MAX]`, parallel to
+`ready[]` and kept out of `viv_sock` for the same reason: a row is snapshotted
+and copied by value, and a copy must not carry a borrowed pointer. `ctl[i]` is
+the ctl Spoor a socket()-born row was claimed with (`viv_socktab_claim`'s
+`ctl` argument; accept passes NULL), one reference the row owns. It is NULL for
+an accepted row (born CONNECTED: its fd is data), from connect's CONNECTED
+commit on, and in a FREE slot. The reference is what makes the check exact:
+while the row lives the Spoor cannot be freed, so no other object can appear at
+its address. Rejected, each measured: a qid in the row (row 126 forbids
+decoding netd's qid layout, and netd's ctl qid carries no generation), a bare
+pointer (an ABA inside a dup3 window), a handle-slot generation (`struct
+Handle` has none), `Spoor->path` (I-33), and reordering dup3's drop
+(operator-voted).
+
+**The check.** `viv_sock_pin_ctl` ([[sub-kernel-syscall-dispatch]]) pins the
+fd with the right the write needs and asks `viv_socktab_ctl_is` -- under the
+lock: the row is present, its epoch is the arm's snapshot, and `ctl[i]` is the
+pinned Spoor -- before anything is written. A refusal answers what the number
+earns now: EBADF if it is closed, ENOTSOCK if it is anything else. The one
+exception is a row that is still the same socket and went CONNECTED meanwhile
+(a peer thread's connect swapped the fd onto data): the arm answers as the
+connected socket does -- connect EISCONN (0 for a CONNECTING snapshot, whose
+wait is over), listen EINVAL, the datagram sendto EISCONN, the errnos
+`vivarium_listen_decide` and `vivarium_sendto_decide` give a CONNECTED row.
+
+**Lifecycle.** NP-5's release rule applies verbatim: every clear detaches
+ready AND ctl under the lock and clunks both after the unlock
+(`socktab_clear_slot` returns a `struct socktab_detached`, `socktab_release`
+clunks it) -- replace-on-claim, drop, drop_closing, reset, the fork filter, an
+alias onto an occupied number, and drop_cloexec; `viv_socktab_free` clunks both
+directly. Unlike ready[], which is a cache and starts empty in a fork child or
+an alias, ctl[] is identity: the fork snapshot (inside the hooked copy's hold)
+and the alias COPY it with a reference of their own. The copied fd holds the
+same Spoor, so the copied row and its fd agree as the source's did.
+
+**The connected commit.** The check needs connect's swap and its CONNECTED
+transition to be one step to a reader of both. As two holds, a peer pinning
+just after the swap would see the fd on data while the row still read
+CONNECTING, and refuse its legitimate verb ENOTSOCK.
+`viv_socktab_connected_locked` records the peer, marks the row CONNECTED and
+detaches its ctl (handed back for the caller to release), and connect runs it
+inside the swap's own handle-table hold (`handle_replace_hooked`,
+[[sub-kernel-handle]]): handle -> socktab, the order the fork snapshot and the
+close hook take. The detach keeps netd at one fid per connection once the fd is
+data. The commit lands on the row connect snapshotted (its epoch) or on a row a
+peer re-made meanwhile with the same ctl identity: a dup of the socket dup3'd
+back onto the number leaves the number's slot on ctl, so connect's swap goes
+through, and the re-made row (a fresh epoch) is the same socket. Keyed on the
+epoch alone, as first written, that row stayed CONNECTING over a data fd and
+the number answered ENOTSOCK to every later use (audit r1 F1;
+`vivsock.connect_commits_a_realiased_row`). `record_remote` lost its
+`also_connect` flag; the datagram sendto is its only caller. A refused swap whose same-epoch row is now CONNECTED returns 0:
+two threads can finish one interrupted connect (a read on the CONNECTING fd
+while connect() is retried), and the loser's refusal used to answer EIO.
+
+**Witnesses.** `vivsock.ctl_verbs_need_their_ctl` holds each arm's number at
+dup3's window (the slot swapped to a writable /net file, the row untouched) and
+requires ENOTSOCK with no byte written to the file, no verb to any ctl, no data
+file opened and the file left at the number -- beside the control one variable
+away: the same arms on unraced sockets write their verbs to ctl, a
+socket()-made row holds ctl with a reference of its own, and a connect gives it
+up and releases the ctl fid. `vivsock.ctl_verbs_meet_a_racing_peer` runs a peer
+thread's connect or close between the row read and the pin (a KERNEL_TESTS hook
+at the top of `viv_sock_pin_ctl`) and derives the expected errnos from the
+decides. `vivsock.ctl_identity_travels_with_the_fd` drives dup and fork with
+exact reference counts, `vivsock.connect_finished_by_a_peer` stages the double
+finish, and `vivsock.connect_commits_a_realiased_row` the re-made row. Each went
+RED under its sabotage (work/oct19-1709z/mutate.py M1-M11). One property has no unit form: that the commit stays inside the swap's
+hold needs an SMP interleaving, so it rests on the audit's reading.
+
+The arms that open a /net file by path from the row's N (accept's listen walk,
+recvmsg's data open) still trust the row; for them the socktab holotype's F2
+gap stands (VIVARIUM.md 5.5.2), closed only by the socket object.
+
 
 ## fchmodat answers the wstat's errno; pipe2's collision proof re-read (2026-10-22, G12)
 

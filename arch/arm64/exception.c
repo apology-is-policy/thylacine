@@ -23,20 +23,20 @@
 #include "gic.h"
 #include "halls.h"                    // HX-1: per-CPU live-frame tracking for the crash dump
 #include "hwdebug.h"                  // 8a-2a: the EL0 hardware-breakpoint verify (EC 0x30 swallow)
+#include "kaslr.h"                    // what the image's addresses can be, for the SP test's pins
+#include "mmu.h"                      // the ranges the SP test tells apart
 #include "uaccess.h"                  // R12-uaccess: kernel-mode user-VA fault-fixup
 #include "uart.h"                     // #214: raw banner in the recursion-guard runaway path
 
 #include <thylacine/cons.h>           // #214: cons_tx_claim_for_dump in the runaway path
 #include <thylacine/extinction.h>
 #include <thylacine/notes.h>          // P6 #3a: NOTE_NAME_SNARE_* constants for proc_fault_terminate
+#include <thylacine/page.h>           // KERNEL_DIRECT_MAP_BASE, for the SP test's pins
 #include <thylacine/proc.h>           // R12-uaccess: struct Proc for demand-page synth; P6 #3a: proc_fault_terminate
 #include <thylacine/smp.h>            // #214: smp_cpu_idx_self for the recursion guard
 #include <thylacine/syscall.h>        // P3-Ec: syscall_dispatch
 #include <thylacine/thread.h>         // R12-uaccess: current_thread()
 #include <thylacine/types.h>
-
-// Vector table from vectors.S.
-extern char _exception_vectors[];
 
 // ---------------------------------------------------------------------------
 // Sanity-check the exception_context layout. vectors.S writes by
@@ -167,8 +167,6 @@ static void exception_unexpected_impl(struct exception_context *ctx, u64 vector_
 #define EL1_SYNC_DEPTH_MAX 3u
 static volatile u8 g_el1_sync_depth[DTB_MAX_CPUS];
 
-extern void _torpor(void) __attribute__((noreturn));
-
 void exception_sync_depth_reset_this_cpu(void) {
     unsigned cpu = smp_cpu_idx_self();
     if (cpu < DTB_MAX_CPUS) g_el1_sync_depth[cpu] = 0;
@@ -212,6 +210,40 @@ void exception_sync_curr_el(struct exception_context *ctx) {
     g_el1_sync_depth[cpu] = 0;
 }
 
+// The two bits vectors.S reads SP with, against the ranges they tell apart. A
+// tag bit set anywhere else would send a healthy stack's fault to the overflow
+// stack and kill the machine; one clear in the range would miss every overflow.
+_Static_assert((KSTACK_RANGE_BASE >> KSTACK_RANGE_TAG_BIT) & 1u,
+               "the tag bit is set at the bottom of the stack range");
+_Static_assert(((KSTACK_RANGE_BASE + KSTACK_RANGE_SIZE - 1u) >> KSTACK_RANGE_TAG_BIT) & 1u,
+               "and at the top of it");
+_Static_assert(!((KERNEL_DIRECT_MAP_BASE >> KSTACK_RANGE_TAG_BIT) & 1u),
+               "the tag bit is clear in the direct map");
+_Static_assert(!((VMALLOC_BASE >> KSTACK_RANGE_TAG_BIT) & 1u),
+               "and in the MMIO range");
+_Static_assert(!(((KASLR_LINK_VA + KASLR_OFFSET_MASK + (1ull << KASLR_ALIGN_BITS)) >>
+                  KSTACK_RANGE_TAG_BIT) & 1u),
+               "and everywhere KASLR can put the image, whose stacks the boot and idle threads run on");
+_Static_assert((1u << KSTACK_USABLE_BIT) == THREAD_KSTACK_SIZE &&
+               THREAD_KSTACK_GUARD_SIZE == THREAD_KSTACK_SIZE,
+               "a stack's span is two equal halves, so one bit tells the guard from the usable half");
+
+// Its x0 was spent getting here, so the value comes in by hand. Nothing here may
+// try to handle the fault that raised this: it could be any fault, taken with
+// too little stack left for its frame.
+void exception_kstack_overflow(struct exception_context *ctx, u64 overflowed_frame,
+                               u64 x0_at_entry) {
+    ctx->regs[0] = x0_at_entry;
+    // The SP the fault was taken with, or the stack's bottom if that SP had already
+    // left it: the frames that overflowed are what the dump should read.
+    u64 sp = overflowed_frame + EXCEPTION_CTX_SIZE;
+    u64 usable = (sp & ~((u64)THREAD_KSTACK_TOTAL_SIZE - 1u)) + THREAD_KSTACK_GUARD_SIZE;
+    halls_anchor_stack(sp > usable ? sp : usable);
+    halls_enter_frame(ctx);
+    extinction_with_addr("kernel stack overflow (thread stack, caught at the vector)",
+                         (uintptr_t)overflowed_frame);
+}
+
 void exception_irq_curr_el(struct exception_context *ctx) {
     const struct exception_context *prev = halls_enter_frame(ctx);
     exception_irq_curr_el_impl(ctx);
@@ -237,13 +269,17 @@ void exception_unexpected(struct exception_context *ctx, u64 vector_idx) {
 }
 
 // ---------------------------------------------------------------------------
-// exception_init.
+// exception_vectors_verify. Without start.S's install a fault before this point
+// vectors through a reset-UNKNOWN VBAR_EL1 and wedges with no line, and a
+// re-set here would hide that it was missing.
 // ---------------------------------------------------------------------------
 
-void exception_init(void) {
-    u64 vbar = (u64)(uintptr_t)_exception_vectors;
-    __asm__ __volatile__("msr vbar_el1, %0\n" "isb\n"
-                         :: "r" (vbar) : "memory");
+void exception_vectors_verify(void) {
+    u64 vbar;
+    __asm__ __volatile__("mrs %0, vbar_el1" : "=r"(vbar));
+    if (vbar != (u64)(uintptr_t)_exception_vectors)
+        extinction_with_addr("VBAR_EL1 is not the high-VA vector table start.S installs",
+                             (uintptr_t)vbar);
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +355,30 @@ static void exception_sync_curr_el_impl(struct exception_context *ctx) {
                 // perm denied / OOM). Hand off to the primitive's
                 // fixup label so the syscall surface returns -1
                 // instead of extincting.
+                ctx->elr = fixup_pc;
+                return;
+            }
+        }
+
+        // A bus error taken BY a uaccess instruction is the user's address
+        // answering badly -- a device window whose device refused the access
+        // -- and not a kernel fault: the same abort, reported synchronously
+        // from EL0, costs that Proc a snare:bus, so here it costs the syscall
+        // its copy. No page install resolves it, so straight to the fixup.
+        //
+        // The address is checked where the abort reports one. Where it does
+        // not, the PC alone decides, and that is sound because a crossing
+        // cannot reach the bus through a kernel address: every instruction in
+        // the fixup table is an unprivileged load or store (LDTR/STTR), UAO
+        // is never set, and no kernel-half leaf grants EL0 access, so a
+        // kernel-half operand takes a permission fault first, which is still
+        // fatal. uaccess.fixup_ops_are_unprivileged holds the first of those.
+        //
+        // An alignment fault stays fatal: a crossing that takes one was handed
+        // an address its caller should have refused.
+        if (!fi.from_user && fault_is_user_access_bus(&fi)) {
+            u64 fixup_pc = uaccess_fixup_lookup(fi.elr);
+            if (fixup_pc != 0) {
                 ctx->elr = fixup_pc;
                 return;
             }
@@ -442,21 +502,6 @@ static void exception_irq_curr_el_impl(struct exception_context *ctx) {
 // EC_PC_ALIGN / EC_SP_ALIGN / EC_BTI / EC_BRK from EL0 also terminate
 // via proc_fault_terminate (snare:align / snare:bti / snare:brk
 // respectively).
-// P6-pouch-signals-impl (sub-chunk 13a): the EL0-return-tail note-delivery hook
-// (defined in kernel/notes.c). As of #107 it is invoked from the vector tail
-// (vectors.S .Lel0_return, which sync-from-EL0 and, since #964, IRQ-from-EL0
-// both take), not from the C handlers here; the decl is retained for
-// documentation.
-void notes_deliver_at_el0_return(struct exception_context *ctx);
-
-// SYS_EXIT_GROUP / kill cross-thread shootdown (ARCH §7.9.1, I-24): the
-// EL0-return-tail die-check (defined in kernel/proc.c). If the calling
-// Thread's Proc is group-terminating, the Thread self-exits here (noreturn);
-// otherwise returns. As of #107 invoked from the vector tails (vectors.S
-// .Lel0_return), AFTER preempt_check_irq -- so a group-terminate
-// landing during the preempt is caught before any EL0 instruction runs.
-void el0_return_die_check(void);
-
 static void exception_sync_lower_el_impl(struct exception_context *ctx) {
     // 8c-2 (#88): publish THIS EL0-entry frame as the current thread's debug
     // trapframe, so a thread that DETOUR-parks (proc_stop_sleeper_park --
@@ -526,12 +571,10 @@ static void exception_sync_lower_el_impl(struct exception_context *ctx) {
             // The thread's death was pending when the fault went unresolved
             // (I-24): no user-fault line and no snare:* status of its own. A
             // group death is acted on by the vector tail's el0_return_die_check
-            // before any EL0 instruction. A terminate latch is acted on HERE:
-            // the tail defers a note while a handler runs or while the user SP
-            // is unusable, and the faulting instruction would re-execute into
-            // this same fault forever. A latch no queued note still backs is
-            // cleared instead, and the instruction re-executes into a fault the
-            // latch no longer shapes.
+            // before any EL0 instruction. A committed death (ARCH 8.8.2) is
+            // acted on HERE: the tail defers a note while a handler runs or while
+            // the user SP is unusable, and the faulting instruction would
+            // re-execute into this same fault forever.
             if (!thread_group_death_pending(cur)) notes_fault_dying_latch(cur);
             return;
         case FAULT_FATAL:

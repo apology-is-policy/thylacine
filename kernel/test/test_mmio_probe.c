@@ -43,9 +43,8 @@
 //     stale RAM contents instead of the live "virt" magic, and the
 //     probe would exit 1.
 //
-// If /mmio-probe wasn't built (fresh checkout where `tools/build.sh
-// userspace` hasn't run yet), the test prints a skip notice and
-// returns PASS. Production / CI always builds the full ramfs.
+// A missing /mmio-probe FAILS the test when the image carries userspace
+// (bin/joey); a userspace-less image makes it a counted skip.
 
 #include "test.h"
 
@@ -58,15 +57,6 @@
 #include <thylacine/types.h>
 
 #include "../../arch/arm64/uart.h"
-
-void test_mmio_probe_rfork_with_caps(void);
-
-// 8-aligned static buffer for the loaded ELF blob (R5-G F61 alignment
-// requirement on the Ehdr cast in exec_setup). Sized to match the P4-K
-// convention (16 KiB) after every userspace binary dropped under 16 KiB
-// with -z max-page-size=4096 applied to both Rust and C toolchains.
-#define MMIO_PROBE_BLOB_MAX 16384
-static _Alignas(16) u8 g_mmio_probe_blob[MMIO_PROBE_BLOB_MAX];
 
 struct mmio_probe_exec_args {
     const void *blob;
@@ -111,27 +101,20 @@ static void mmio_probe_exec_thunk(void *arg) {
 }
 
 void test_mmio_probe_rfork_with_caps(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = devramfs_lookup("bin/mmio-probe", &cpio_blob, &size);
-    if (rc != 0) {
-        uart_puts("    [skip] /bin/mmio-probe not in ramfs (build with: tools/build.sh all)\n");
-        return;
-    }
-
-    TEST_ASSERT(size <= MMIO_PROBE_BLOB_MAX,
-                "mmio-probe binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_mmio_probe_blob[i] = src[i];
+    int rc = test_probe_stage("bin/mmio-probe", &staged, &size);
+    if (rc != 0) return;
+    struct mmio_probe_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /mmio-probe size=");
     uart_putdec((u64)size);
     uart_puts(" bytes → rfork_with_caps(CAP_HW_CREATE)\n");
 
-    struct mmio_probe_exec_args args = {
-        .blob = g_mmio_probe_blob, .size = size
+    *args = (struct mmio_probe_exec_args){
+        .blob = staged, .size = size
     };
 
     // Grant the child exactly CAP_HW_CREATE (kproc has CAP_ALL = at
@@ -139,7 +122,7 @@ void test_mmio_probe_rfork_with_caps(void) {
     // AND in rfork_internal yields CAP_HW_CREATE on the child). The
     // child then has the cap it needs for SYS_MMIO_CREATE +
     // SYS_MMIO_MAP.
-    int pid = rfork_with_caps(RFPROC, mmio_probe_exec_thunk, &args,
+    int pid = rfork_with_caps(RFPROC, mmio_probe_exec_thunk, args,
                               CAP_HW_CREATE);
     TEST_ASSERT(pid > 0, "rfork_with_caps failed for /mmio-probe");
 

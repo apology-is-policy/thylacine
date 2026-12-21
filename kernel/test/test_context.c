@@ -40,7 +40,7 @@ void test_context_create_destroy(void) {
     u64 destroyed_before = thread_total_destroyed();
     int tcount_before    = kproc()->thread_count;
 
-    struct Thread *t = thread_create(kproc(), test_thread_entry);
+    struct Thread *t = test_kthread_create(test_thread_entry);
     TEST_ASSERT(t != NULL,
         "thread_create returned NULL");
     TEST_EXPECT_EQ(t->state, THREAD_RUNNABLE,
@@ -75,7 +75,7 @@ void test_context_round_trip(void) {
 
     g_test_state = 0;
 
-    struct Thread *t = thread_create(kproc(), test_thread_entry);
+    struct Thread *t = test_kthread_create(test_thread_entry);
     TEST_ASSERT(t != NULL,
         "thread_create returned NULL");
 
@@ -83,19 +83,24 @@ void test_context_round_trip(void) {
     // we are back in g_test_main and t has run its entry once.
     thread_switch(t);
 
-    TEST_EXPECT_EQ(g_test_state, 1u,
-        "second thread did not increment shared counter");
-    TEST_EXPECT_EQ(current_thread(), g_test_main,
-        "current_thread not restored after switch-back");
-    TEST_EXPECT_EQ(g_test_main->state, THREAD_RUNNING,
-        "main thread state must be RUNNING after resume");
-    TEST_EXPECT_EQ(t->state, THREAD_RUNNABLE,
-        "second thread must be RUNNABLE after switching back");
+    u32  ran        = g_test_state;
+    bool restored   = current_thread() == g_test_main;
+    bool main_runs  = g_test_main->state == THREAD_RUNNING;
+    bool t_waits    = t->state == THREAD_RUNNABLE;
+    u64  dispatched = __atomic_load_n(&t->nsched, __ATOMIC_RELAXED);
 
     // The second thread is suspended inside its thread_switch call.
     // We don't resume it; freeing its descriptor + stack reclaims the
-    // resources cleanly.
+    // resources cleanly -- before any assertion, so a red one leaves no
+    // suspended thread for the runner's sweep.
     thread_free(t);
+
+    TEST_EXPECT_EQ(ran, 1u, "second thread did not increment shared counter");
+    TEST_ASSERT(restored, "current_thread not restored after switch-back");
+    TEST_ASSERT(main_runs, "main thread state must be RUNNING after resume");
+    TEST_ASSERT(t_waits, "second thread must be RUNNABLE after switching back");
+    TEST_EXPECT_EQ(dispatched, (u64)1,
+        "a direct switch counts as the thread's dispatch (nsched)");
 }
 
 // context.switch_irq_safe (#101 regression). thread_switch must mask IRQs
@@ -120,7 +125,7 @@ void test_context_switch_irq_safe(void) {
 
     g_test_state = 0;
 
-    struct Thread *t = thread_create(kproc(), test_thread_entry);
+    struct Thread *t = test_kthread_create(test_thread_entry);
     TEST_ASSERT(t != NULL,
         "thread_create returned NULL");
 
@@ -135,14 +140,19 @@ void test_context_switch_irq_safe(void) {
     // Disarm before asserting / freeing so the reclaim path doesn't spin.
     __atomic_store_n(&g_thread_switch_test_window_ns, 0ull, __ATOMIC_RELAXED);
 
-    TEST_EXPECT_EQ(g_test_state, 1u,
-        "second thread did not increment shared counter (switch corrupted?)");
-    TEST_EXPECT_EQ(current_thread(), g_test_main,
-        "current_thread not restored after switch-back (switch corrupted?)");
-    TEST_EXPECT_EQ(g_test_main->state, THREAD_RUNNING,
-        "main thread state must be RUNNING after resume");
-    TEST_EXPECT_EQ(t->state, THREAD_RUNNABLE,
-        "second thread must be RUNNABLE after switching back");
-
+    // Read, free, then judge: a red leaves no thread suspended in its switch.
+    u32  ran       = g_test_state;
+    bool restored  = current_thread() == g_test_main;
+    bool main_runs = g_test_main->state == THREAD_RUNNING;
+    bool t_waits   = t->state == THREAD_RUNNABLE;
     thread_free(t);
+
+    TEST_EXPECT_EQ(ran, 1u,
+        "second thread did not increment shared counter (switch corrupted?)");
+    TEST_ASSERT(restored,
+        "current_thread not restored after switch-back (switch corrupted?)");
+    TEST_ASSERT(main_runs,
+        "main thread state must be RUNNING after resume");
+    TEST_ASSERT(t_waits,
+        "second thread must be RUNNABLE after switching back");
 }

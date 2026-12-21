@@ -1,7 +1,7 @@
 // P6-pouch-mem: SYS_BURROW_ATTACH / SYS_BURROW_DETACH tests.
 //
-// Drives the _for_proc inners (the non-static cores of the SVC handlers,
-// defined in kernel/syscall.c) on a fresh proc_alloc'd Proc:
+// Drives the _for_proc cores of the SVC handlers (kernel/syscall.c) on a fresh
+// proc_alloc'd Proc:
 //
 //   sys_burrow.attach_returns_window_va
 //     attach installs an anonymous RW VMA in the burrow-attach window;
@@ -44,27 +44,6 @@
 #include <thylacine/thread.h>       // D-3c F1: current_thread()->preempt_count
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
-
-void test_sys_burrow_attach_returns_window_va(void);
-void test_sys_burrow_attach_detach_round_trip(void);
-void test_sys_burrow_attach_distinct(void);
-void test_sys_burrow_attach_rounds_up(void);
-void test_sys_burrow_attach_rejects_bad_length(void);
-void test_sys_burrow_detach_rejects(void);
-void test_sys_burrow_detach_window_confined(void);
-void test_sys_burrow_detach_dma_map_by_identity(void);
-void test_sys_burrow_detach_mmio_map_by_identity(void);
-void test_sys_burrow_attach_lazy_window_va(void);
-void test_sys_burrow_lazy_len_from_args(void);
-
-// The non-static inners of the SVC handlers (defined in kernel/syscall.c).
-extern s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw);
-extern s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw,
-                                      u64 length_raw);
-// Overcommit / I-32 (ARCH section 6.5): the demand-zero lazy attach.
-extern s64 sys_burrow_attach_lazy_for_proc(struct Proc *p, u64 length_raw);
-// CL-4: the pure dual-ABI length selector behind the dispatch case.
-extern u64 burrow_lazy_len_from_args(u64 x0, u64 x1, u64 flags, u64 fd_raw);
 
 static void drop_proc(struct Proc *p) {
     if (!p) return;
@@ -349,7 +328,7 @@ void test_sys_burrow_detach_mmio_map_by_identity(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc failed");
 
-    const u64 pa   = 0x2000000000ull;               // 128 GiB: no RAM, no device
+    const u64 pa   = 0xE00000000ull;                // 56 GiB: no RAM, no device, inside a 36-bit PA size
     const u64 size = 512ull * 1024 * 1024;          // > BURROW_ATTACH_MAX
     TEST_ASSERT(size > BURROW_ATTACH_MAX, "the span must exceed BURROW_ATTACH_MAX");
     struct KObj_MMIO *km = kobj_mmio_create(pa, size);
@@ -858,9 +837,6 @@ void test_burrow_map_fixed_into_free_space(void) {
 // range succeeds (Linux no-op).
 // =============================================================================
 
-extern s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw,
-                                     u64 length_raw);
-
 // The musl unmap_library shape: a lazy reservation cut into three VMAs by a
 // MAP_FIXED overlay, then ONE whole-span munmap. All three go; the space is
 // reusable; the I-32 counters return to their pre-attach values.
@@ -1004,7 +980,7 @@ static u64 f1_map_file(struct Proc *p, u64 va) {
     struct Spoor *s = spoor_alloc(&g_f1_dev);
     if (!s) return 0;
     s->qid.type = QTFILE;
-    struct Burrow *v = burrow_create_file(s, 0, PAGE_SIZE);   // adopts s
+    struct Burrow *v = burrow_create_file(s, 0, PAGE_SIZE, false);   // adopts s
     if (!v) { spoor_clunk(s); return 0; }
     spin_lock(&p->as->lock);
     int rc = burrow_map(p, v, va, PAGE_SIZE, VMA_PROT_READ);

@@ -65,9 +65,13 @@ struct Path;               // the session root's origin name (path.h)
 // characters (-, c, 0, z, r, p, C, m).
 #define DEV9P_DC  '9'
 
+#ifdef KERNEL_TESTS
 // The dev9p Dev struct (vtable). Registered in the bestiary by
 // dev9p_init (called from dev_init's startup sequence).
 extern struct Dev dev9p;
+// The wire qid type byte (P9_QT*) as the kernel's QT* bits.
+u8 qid_type_p9_to_kernel(u8 p9);
+#endif // KERNEL_TESTS
 
 // Per-Spoor private state. Allocated by dev9p_attach_client and by
 // dev9p_walk; freed by dev9p_close.
@@ -91,6 +95,41 @@ enum dev9p_lock_ident_state {
     DEV9P_IDENT_UNKNOWN = 0,   // not asked yet
     DEV9P_IDENT_GEN     = 1,   // lock_gen is the file's generation
     DEV9P_IDENT_NONE    = 2,   // the server reports none: identity by qid.path
+};
+
+// What dev9p_priv.wb_name holds (LARDER-DESIGN 12.6, votes M31, M33).
+enum dev9p_wb_name {
+    DEV9P_WB_UNASKED = 0,   // a session that does not stage, or not a plain file
+    DEV9P_WB_GEN     = 1,   // wb_gen is the file's generation
+    DEV9P_WB_NONE    = 2,   // the server reports none: the number names the file
+    DEV9P_WB_FAILED  = 3,   // the Tgetattr that would have named it failed
+};
+
+// LARDER-DESIGN 12.6 (vote M31): a file by its number and, where the server
+// reports one, its generation. A name with no generation matches every
+// generation of its number. `unnamed`: the open has no name at all (vote M35),
+// as against one whose server reports no generation.
+struct dev9p_fkey {
+    u64  path;
+    u64  gen;
+    bool has_gen;
+    bool unnamed;
+};
+
+// LARDER-DESIGN 12.6 (vote M23): an entry in the holder registry -- the file's
+// one holder on its client, or the closer job that open's last reference handed
+// its run to (holder NULL). Keyed by client and file (number and generation,
+// vote M31), which a job keeps only as a key; next and linked are stored under
+// the bucket lock.
+struct dev9p_wb_reg {
+    struct dev9p_wb_reg *next;
+    struct p9_client    *cl;
+    struct dev9p_priv   *holder;
+    u64                  path;
+    u64                  gen;
+    u64                  seq;      // registration order in its bucket, newest at the head
+    bool                 has_gen;
+    bool                 linked;
 };
 
 struct dev9p_priv {
@@ -132,6 +171,12 @@ struct dev9p_priv {
     // dev9p_lock_ident_state, published with release after lock_gen.
     u64                lock_gen;
     u8                 lock_ident;
+    // The name write-behind knows the fid's file by (votes M31, M33): set where
+    // the fid is made, before the priv is published, and never changed after --
+    // a generation the file locks learn later stays theirs, so an open's sample
+    // and its report read the same records. wb_name is a dev9p_wb_name.
+    u64                wb_gen;
+    u8                 wb_name;
     // #99 (#102 errno-loss): the last dev9p_create failure's real errno, in the
     // syscall passthrough range (e.g. -T_E_EXIST on a racing/duplicate create).
     // Transient create-path state: born 0 (kzalloc), set by dev9p_create on a
@@ -202,7 +247,9 @@ struct dev9p_priv {
     u32                       co_kfid;
     // F1 write-behind (LARDER-DESIGN section 12): the per-open-file append-run
     // staging state. wb_lock is a PURE LEAF (only byte copies + state reads
-    // under it -- wire I/O never; nothing else is ever acquired under it).
+    // under it -- wire I/O never; nothing else is ever acquired under it). The
+    // one lock held while it is taken is the holder registry's bucket lock
+    // (section 12.6).
     // The run is the single contiguous byte range [wb_off, wb_off + wb_len)
     // held in wb_buf; wb_base is the append ANCHOR (the file's known current
     // end -- valid iff wb_known, born 0 at create/OTRUNC, advanced by
@@ -223,6 +270,13 @@ struct dev9p_priv {
     u32                       wb_len;       // staged byte count
     u64                       wb_off;       // run start offset
     u64                       wb_base;      // append anchor (valid iff wb_known)
+    // LARDER-DESIGN 12.6 (vote M23): the open's entry while it is the file's
+    // one holder on this client, and its own Spoor for a leg's reference.
+    struct dev9p_wb_reg       wb_reg;
+    struct Spoor             *wb_spoor;
+    // Votes M27, M30a: the sequence of the last lost run of this file the open
+    // has been told of, sampled at open; under the client's wb_loss lock after.
+    u64                       wb_errseq;
 };
 
 // Cached-open bounds (FID-LIFECYCLE section 3.3; the CF-3 bounce-budget class --
@@ -235,9 +289,11 @@ struct dev9p_priv {
 #define DEV9P_CO_MAX_SIZE  (128u * 1024u)
 #define DEV9P_CO_BUDGET    (8u * 1024u * 1024u)
 
+#ifdef KERNEL_TESTS
 // Diagnostics: bytes currently held by live cached-open snapshots (the global
 // budget's occupancy). Tests assert the charge/uncharge balance.
 u64 dev9p_co_budget_used(void);
+#endif // KERNEL_TESTS
 
 // Write-behind bounds (F1, LARDER-DESIGN section 12; the DEV9P_CO_* class).
 // Per-run buffer cap: two msize payloads -- steady-state staging turns the
@@ -253,6 +309,7 @@ u64 dev9p_co_budget_used(void);
 #define DEV9P_WB_STAGE_MAX  (32u * 1024u)
 #define DEV9P_WB_BUDGET     (8u * 1024u * 1024u)
 
+#ifdef KERNEL_TESTS
 // Diagnostics: bytes currently held by live staged-run buffers (the global
 // wb budget's occupancy). Tests assert the charge/uncharge balance.
 u64 dev9p_wb_budget_used(void);
@@ -260,10 +317,52 @@ u64 dev9p_wb_budget_used(void);
 // Diagnostics: sleeps a thread no death reaches took waiting out a peer's flush.
 u64 dev9p_wb_flush_sleeps(void);
 
+// Diagnostics: runs another open's operation landed for a file's holder
+// (LARDER-DESIGN 12.6); registry entries now (holders, and closer jobs that
+// took a holder's place); waits a leg took for a run on its way to a closer.
+u64 dev9p_wb_holder_flushes(void);
+u32 dev9p_wb_holders(void);
+u64 dev9p_wb_leg_waits(void);
+// Sleeps those waits took (every leg wait sleeps, a user thread's included).
+u64 dev9p_wb_leg_sleeps(void);
+
+// The holder registry's test hooks (votes M24, M24a): the pins standing on
+// (cl, path) now; a static pin linked or unlinked by hand; a static entry with
+// no holder, as a closer job carrying a run is; and the release a failed test
+// needs, which unlinks every entry and pin of cl and returns how many.
+u32  dev9p_wb_pins(struct p9_client *cl, u64 path);
+void dev9p_wb_test_pin(struct p9_client *cl, u64 path, bool on);
+void dev9p_wb_test_job(struct p9_client *cl, u64 path, bool on);
+// The same entry for a file named by a generation: a holder of another generation
+// registers beside it, so it can stand between two holders.
+void dev9p_wb_test_job_gen(struct p9_client *cl, u64 path, u64 gen, bool on);
+u32  dev9p_wb_test_purge(struct p9_client *cl);
+// A hook run once, on the next leg that found a run held, between its look and
+// its flush, with no lock held; one run once on the next fsync of a plain file,
+// between its leg and its loss report; and a lost run recorded by hand (vote M27).
+void dev9p_wb_test_leg_window(void (*fn)(void *), void *arg);
+void dev9p_wb_test_report_window(void (*fn)(void *), void *arg);
+void dev9p_wb_test_loss(struct p9_client *cl, u64 path, int err);
+void dev9p_wb_test_loss_gen(struct p9_client *cl, u64 path, u64 gen, int err);
+// Close-job allocations to fail from now on (the hand-off's no-job arm); returns
+// the count it replaces.
+u32  dev9p_wb_fail_close_jobs_for_test(u32 n);
+// The runner's release, after every test: the close-job failures, the leg and
+// report windows and the budget bias a failed test left set, cleared; which
+// were, as bits.
+enum {
+    DEV9P_TEST_KNOB_CLOSE_JOB     = 1u << 0,
+    DEV9P_TEST_KNOB_LEG_WINDOW    = 1u << 1,
+    DEV9P_TEST_KNOB_REPORT_WINDOW = 1u << 2,
+    DEV9P_TEST_KNOB_BUDGET        = 1u << 3,
+};
+u32  dev9p_wb_test_release_knobs(void);
+
 // Test-only: bias the wb budget occupancy by +/-n (a signed add). Lets the
 // budget-denial fallback be exercised without minting DEV9P_WB_BUDGET worth
 // of live runs. Balanced add/subtract pairs only; never in production paths.
 void dev9p_wb_budget_bias_for_test(s64 n);
+#endif // KERNEL_TESTS
 
 #define DEV9P_PRIV_MAGIC 0x44395050u   // "D9PP" little-endian
 
@@ -412,6 +511,7 @@ void dev9p_poll_pump_main(void);
 // readiness Tread -- and drops the priv's poll-state ref.
 void dev9p_poll_priv_release(struct dev9p_priv *p);
 
+#ifdef KERNEL_TESTS
 // Test accessors (test_dev9p): the arm registry's length, and the snapshots still
 // linked. Let a test assert a teardown (a count back to its baseline) without
 // exposing the static registries.
@@ -421,6 +521,7 @@ u32 dev9p_poll_snap_count_for_test(void);
 // Test accessor: the poll-pump kthread is asleep on its park (so it is pumping no
 // client). A test waits for it before destroying a client the kthread served.
 bool dev9p_poll_parked_for_test(void);
+#endif // KERNEL_TESTS
 
 // Test hook: the poll collector's mode. dev9p_poll_test_gc_release is the
 // runner's release after every test (back to RUN; whether it was left set).
@@ -429,8 +530,17 @@ enum dev9p_poll_test_gc_mode {
     DEV9P_POLL_GC_SKIP = 1,   // leave them for a close to cancel
     DEV9P_POLL_GC_HOLD = 2,   // stop between the collect and the frees
 };
+#ifdef KERNEL_TESTS
 void dev9p_poll_test_gc(enum dev9p_poll_test_gc_mode mode);
 bool dev9p_poll_gc_held_for_test(void);
 bool dev9p_poll_test_gc_release(void);
+#endif // KERNEL_TESTS
+
+#ifdef KERNEL_TESTS
+// Tests only: run fn(arg) holding the poll lock through its own wrappers, so a
+// walk owed inside drains at their release; and whether that lock is held now.
+void dev9p_poll_test_under_lock(void (*fn)(void *), void *arg);
+bool dev9p_poll_test_lock_held(void);
+#endif
 
 #endif  // THYLACINE_DEV9P_H

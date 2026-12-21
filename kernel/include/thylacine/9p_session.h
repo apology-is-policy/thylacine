@@ -75,7 +75,7 @@
 // spin_lock_t held across every send/dispatch sequence (R15-c F230
 // close). Direct callers of p9_session_* below the client layer
 // (typically test code) are responsible for their own serialization.
-// This matches `stratum/v2/docs/reference/23-9p_client.md`
+// This matches `stratum/docs/reference/23-9p_client.md`
 // §"Concurrency model" — "One client = one connection = one fid namespace."
 
 #ifndef THYLACINE_9P_SESSION_H
@@ -99,8 +99,11 @@
 // The shares. An op (any T-message but Tflush) takes a tag only while fewer
 // than P9_OPS_MAX ops hold one; a Tflush takes any free tag. Flushes never
 // outnumber ops, so with 2 * P9_OPS_MAX <= P9_TAG_LIMIT a Tflush always finds
-// a tag. Async ops, which no thread waits on, hold at most P9_ASYNC_MAX of
-// the op share, so the rest stays open to the ops a thread waits on.
+// a tag in an unreserved table, short of a failed chunk allocation (a
+// reservation can cap tag_limit lower; the private engine that reserves one
+// sends no Tflush). Async ops, which no thread waits on, hold at most
+// P9_ASYNC_MAX of the op share, so the rest stays open to the ops a thread
+// waits on.
 #define P9_OPS_MAX                  32767u
 #define P9_ASYNC_MAX                16384u
 
@@ -174,6 +177,11 @@ struct p9_outstanding {
     // op (the Rattach arm also binds, but an abandoned attach exists only on
     // a private pre-publish client with no survivor to dispatch it).
     bool abandoned;
+    // The request's frame reached the wire: p9_session_mark_sent at every push,
+    // a blocking one in its own lock hold, the private engine's and handshake's
+    // at the frame's last byte. Until then no reply can answer the tag: the
+    // client's demux fails closed on one, whoever sent the frame.
+    bool sent;
     // FID-LIFECYCLE section 9: this op holds a fid-table slot -- a Tclunk
     // the slot of the fid its build unbound (until its reply or a take-back),
     // a walk naming a new fid the slot that fid will bind. Counted in
@@ -195,6 +203,11 @@ struct p9_outstanding {
     u16  flush_tag;
     // An async op (p9_session_mark_async): counted against the async share.
     bool async;
+    // A held slot whose frame is not yet on the wire (ARCH 21.12): set by the
+    // build's reservation, cleared when the frame is on the wire
+    // (p9_session_mark_sent) or the slot is released. Counted in
+    // p9_session.n_unsent_slots.
+    bool slot_unsent;
     // The client's registration for the op's reply (its struct p9_rpc), or
     // NULL. Set only on an active entry; cleared with the entry.
     void *owner;
@@ -230,6 +243,10 @@ struct p9_session {
     // reservation needs n_bound_fids + n_reserved_slots below
     // P9_SESSION_MAX_FIDS, so a take-back or a walk's bind always finds room.
     size_t                n_reserved_slots;
+    // The reserved slots whose frames are not on the wire yet: a sender
+    // stopped, or back-pressured, between its build and its push. No reply is
+    // owed for them until the push, and a take-back frees them with no frame.
+    size_t                n_unsent_slots;
 
     // The tag table, indexed by tag. An entry is active iff a Tmsg was
     // built under that tag and its Rmsg hasn't been dispatched yet.
@@ -242,9 +259,10 @@ struct p9_session {
     u32                   n_flush;          // active Tflush entries
     u32                   n_async;          // active async ops
     // The op share, the async share, and how many tags the table may grow
-    // to: P9_OPS_MAX, P9_ASYNC_MAX and P9_TAG_LIMIT from init. Tests lower
-    // them; a tag_limit below 2 * ops_max stands in for a chunk allocation
-    // that fails.
+    // to: P9_OPS_MAX, P9_ASYNC_MAX and P9_TAG_LIMIT from init; a tag
+    // reservation caps tag_limit at the end of the chunks the table then
+    // holds, never past P9_TAG_LIMIT. Tests set them; a tag_limit below
+    // 2 * ops_max stands in for a chunk allocation that fails.
     u32                   ops_max;
     u32                   async_max;
     u32                   tag_limit;
@@ -696,6 +714,17 @@ size_t p9_session_inflight(const struct p9_session *s);  // outstanding count
 // growing the table if every entry is held. A grown chunk stays, so this
 // may allocate; a failed allocation reads as no free tag.
 bool   p9_session_has_free_tag(struct p9_session *s);
+// Whether a walk naming a new fid would get a slot now (ARCH 21.12): FREE; OWED,
+// none free but some slot reserved for a request on the wire, whose reply frees
+// or binds it; STAGED, none free and every reserved slot's frame still off the
+// wire, so no reply is owed until a push (or a take-back frees one with no
+// frame); FULL, every slot bound.
+enum p9_slot_room { P9_SLOT_FREE, P9_SLOT_OWED, P9_SLOT_STAGED, P9_SLOT_FULL };
+enum p9_slot_room p9_session_slot_room(const struct p9_session *s);
+// Allocate the chunks `tags` tags need now and cap the table there, for an owner that
+// pays for its memory up front and may not allocate later. Before the session is in
+// use, no lock held. 0, or -1 if an allocation failed; destroy frees what it got.
+int    p9_session_reserve_tags(struct p9_session *s, u32 tags);
 // A Tflush would get a tag now (any free entry, growing as above).
 bool   p9_session_has_flush_tag(struct p9_session *s);
 // The async share has room (P9_ASYNC_MAX less the async ops in flight).
@@ -721,6 +750,12 @@ struct p9_outstanding *p9_session_next_sync_owned(struct p9_session *s, u32 *tag
 // The owner registered on an active tag, or NULL.
 void *p9_session_owner(struct p9_session *s, u32 tag);
 
+// The frame on an active `tag` reached the wire: from here a reply may answer
+// it, and a fid slot it holds is owed that reply. True iff the slot turned owed
+// (a slot waiter may now read). A no-op for an inactive or out-of-table tag
+// (NOTAG among them). Under the client's lock.
+bool p9_session_mark_sent(struct p9_session *s, u16 tag);
+
 // Register `owner` on an active tag; NULL drops it. Returns false and changes
 // nothing for an inactive or out-of-table tag, so an owner never outlives its
 // tag.
@@ -729,7 +764,10 @@ bool  p9_session_set_owner(struct p9_session *s, u32 tag, void *owner);
 // Count the active op under `tag` against the async share. Fail-soft on an
 // inactive, already-async or Tflush entry.
 void  p9_session_mark_async(struct p9_session *s, u16 tag);
+#ifdef KERNEL_TESTS
 size_t p9_session_n_bound_fids(const struct p9_session *s);
 size_t p9_session_n_reserved_slots(const struct p9_session *s);
+size_t p9_session_n_unsent_slots(const struct p9_session *s);
+#endif // KERNEL_TESTS
 
 #endif  // THYLACINE_9P_SESSION_H

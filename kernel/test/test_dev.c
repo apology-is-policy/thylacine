@@ -29,24 +29,13 @@
 #include "test.h"
 
 #include <thylacine/dev.h>
+#include <thylacine/dev9p.h>       // dev9p: one of the two Devs that back mappings
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/proc.h>
 #include <thylacine/spoor.h>
 #include <thylacine/types.h>
-
-void test_dev_boot_registration_smoke(void);
-void test_dev_lookup_unknown(void);
-void test_dev_devnone_ops_smoke(void);
-void test_dev_vtable_slot_coverage(void);
-void test_spoor_alloc_unref_round_trip(void);
-void test_spoor_ref_lifecycle(void);
-void test_spoor_clone_lifecycle(void);
-void test_spoor_clone_copies_state(void);
-void test_spoor_clunk_dispatches_close(void);
-void test_spoor_close_error_reaches_close_syscall(void);
-s64 sys_close_for_test(struct Proc *p, u64 h);
-void test_spoor_alloc_10k_no_leak(void);
+#include <thylacine/syscall.h>
 
 // =============================================================================
 // Counter snapshots — tests assert deltas rather than absolute counts so
@@ -372,8 +361,9 @@ void test_spoor_clunk_dispatches_close(void) {
 
 // A Dev close hook's error is close(2)'s EIO, at the LAST close only: while a
 // dup holds the Spoor a close returns 0 and runs no hook; the last close runs
-// it, returns -T_E_IO, and the fd is gone all the same. The control, one
-// variable away: a hook returning 0 makes the last close 0.
+// it, returns -T_E_IO (a space refusal as it is, vote M28), and the fd is gone
+// all the same. The control, one variable away: a hook returning 0 makes the
+// last close 0.
 static void close_leg(struct Proc *pr, int hook_rc, s64 want) {
     struct Spoor *c = spoor_alloc(&g_test_only_dev);
     TEST_ASSERT(c != NULL, "alloc on test-only dev succeeds");
@@ -398,8 +388,10 @@ void test_spoor_close_error_reaches_close_syscall(void) {
     register_test_only_dev_once();
     struct Proc *pr = proc_alloc();
     TEST_ASSERT(pr != NULL, "proc");
-    close_leg(pr, 0, 0);                    // control: a clean hook
-    close_leg(pr, -28, (s64)-T_E_IO);       // a failing hook (ENOSPC) -> EIO
+    close_leg(pr, 0, 0);                                // control: a clean hook
+    close_leg(pr, -T_E_ACCES, (s64)-T_E_IO);            // a failing hook -> EIO
+    close_leg(pr, -T_E_NOSPC, (s64)-T_E_NOSPC);         // space, as it is (M28)
+    close_leg(pr, -T_E_DQUOT, (s64)-T_E_DQUOT);
     pr->state = PROC_STATE_ZOMBIE;
     proc_free(pr);
 }
@@ -433,4 +425,35 @@ void test_spoor_alloc_10k_no_leak(void) {
     TEST_EXPECT_EQ(alloc_delta, (u64)ITERS, "iters allocs observed");
     TEST_EXPECT_EQ(free_delta,  (u64)ITERS,
                    "iters frees observed (no leak)");
+}
+
+// File mapping is opt-in (Dev.may_back_mapping, vote 113): only dev9p and
+// devramfs serve sized content. A Dev added to that set is argued for here, in
+// the same change. Every Dev that backs exec backs mappings (dev_register
+// refuses the other shape at boot). Sharing an Image is asked per file
+// (content_versioned, vote 114), so only the mapping Devs may answer it.
+void test_dev_mapping_is_opt_in(void) {
+    int opted = 0, stray = 0, exec_only = 0, unmapped_versioned = 0;
+    for (int i = 0; i < BESTIARY_MAX + 1; i++) {
+        struct Dev *d = bestiary[i];
+        if (!d) break;
+        if (d->may_back_exec && !d->may_back_mapping) exec_only++;
+        if (d->content_versioned && !d->may_back_mapping) unmapped_versioned++;
+        if (!d->may_back_mapping) continue;
+        opted++;
+        if (d != &dev9p && d != &devramfs) stray++;
+    }
+    TEST_ASSERT(devramfs.may_back_mapping, "devramfs backs file mappings");
+    TEST_ASSERT(dev9p.may_back_mapping, "dev9p backs file mappings");
+    TEST_ASSERT(opted >= 1, "premise: the registered set holds devramfs");
+    TEST_EXPECT_EQ(stray, 0, "no registered Dev but dev9p and devramfs backs file mappings");
+    TEST_EXPECT_EQ(exec_only, 0, "every Dev that backs exec backs file mappings");
+    TEST_EXPECT_EQ(unmapped_versioned, 0,
+                   "only a Dev that backs mappings answers content_versioned");
+    // The baked archive's images stay shared (exec text, vote 114).
+    struct Spoor *r = devramfs.attach("");
+    TEST_ASSERT(r != NULL, "devramfs root");
+    TEST_ASSERT(devramfs.content_versioned && devramfs.content_versioned(r),
+                "devramfs files are versioned content");
+    spoor_clunk(r);
 }

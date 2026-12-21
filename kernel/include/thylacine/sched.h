@@ -21,6 +21,7 @@
 #ifndef THYLACINE_SCHED_H
 #define THYLACINE_SCHED_H
 
+#include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
 struct Thread;
@@ -95,6 +96,7 @@ void sched_activate_addrspace(struct Thread *t);
 // wait yields. Returns the mask of CPUs interrupted. Thread context, IRQs on.
 struct AddrSpace;
 u64 sched_sync_space(const struct AddrSpace *as);
+#ifdef KERNEL_TESTS
 // The address space `cpu` last installed at a switch (NULL: a kernel thread,
 // or the CPU never switched). A snapshot, for tests and diagnostics.
 const struct AddrSpace *sched_cpu_space(unsigned cpu);
@@ -104,6 +106,7 @@ const struct AddrSpace *sched_cpu_space(unsigned cpu);
 // idle). NULL if sched_init has not yet been called for cpu_idx, or
 // cpu_idx is out of range.
 struct Thread *sched_idle_thread(unsigned cpu_idx);
+#endif // KERNEL_TESTS
 
 // SMP redesign (ARCH §8.4.2): the boot CPU's idle-loop entry. cpu0's idle
 // thread (thread_create_bootcpu_idle) runs this loop, dispatched by the
@@ -121,32 +124,24 @@ void bootcpu_idle_main(void);
 // sched_set_bootcpu_idle (which stored an off-tree deadlock-path pointer).
 void sched_install_bootcpu_idle(struct Thread *t);
 
-// P3-G: WFI signaling for ready/wakeup wake-idle-peer (closes R5-H F78).
-//
-// `sched_set_idle_in_wfi(true)` is called by THIS CPU immediately before
-// entering `wfi` in per_cpu_main's idle loop; `false` is called immediately
-// after WFI exits. Peer CPUs read these flags via `sched_idle_in_wfi(idx)`
-// to identify wake targets; ready() / wakeup() send IPI_RESCHED to one
-// such target so it wakes from WFI and runs sched (which try_steals the
-// new work). Without this signaling, secondaries (no per-CPU timer at
-// v1.0) starve runnable threads while sitting in WFI.
-//
-// The boot CPU participates too: post-SMP-redesign cpu0 runs a per-CPU pinned
-// in-tree idle (`bootcpu_idle_main`, ARCH §8.4.2) that toggles this flag around
-// its own WFI exactly like a secondary's idle -- the old "boot CPU stays FALSE
-// forever / `_torpor` asm loop with no C hook" special case is retired with the
-// `g_bootcpu_idle` off-tree state. See ARCH §8.4.5 + scheduler.tla `EnterWFI`.
-void sched_set_idle_in_wfi(bool in_wfi);
+#ifdef KERNEL_TESTS
 bool sched_idle_in_wfi(unsigned cpu_idx);
 
 // Tickless idle (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-1, #299). The earliest
-// pending deadline (absolute CNTVCT counter value) across all deadlined tsleep
-// sleepers, or 0 if none. The idle loop (TI-2) arms its one-shot to
+// pending deadline (absolute CNTVCT counter value) on this CPU's timer base, or 0
+// if none. The idle loop (TI-2) arms its one-shot to
 // min(this, now + TICKLESS_IDLE_BACKSTOP) before WFI so a genuinely-idle CPU
-// takes no 1 kHz ticks yet still wakes for the next real deadline. O(n)
-// min-scan under g_timerwait.lock (irqsave; a leaf acquisition). At TI-1 no
-// production path calls this -- it lands with its consumer at TI-2.
+// takes no 1 kHz ticks yet still wakes for the next real deadline. One load.
 u64 timerwait_earliest_deadline(void);
+
+// The base a sleeper on this CPU would link on: head to tail into out (at most cap),
+// its stored tail and earliest. The count, or ~0u on a broken back link.
+unsigned timer_base_walk_for_test(struct Thread **out, unsigned cap,
+                                  struct Thread **tail, u64 *earliest);
+// That base's lock, IRQs masked, for a test that must show a path does not take it.
+irq_state_t timer_base_lock_for_test(void);
+void timer_base_unlock_for_test(irq_state_t s);
+#endif // KERNEL_TESTS
 
 // Tickless idle re-poll backstop (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-4e, #299).
 // An idle CPU arms its one-shot to min(nearest deadline, now + this), so it
@@ -167,12 +162,14 @@ u64 timerwait_earliest_deadline(void);
 // the recorded path to reclaim 0.3% HVF idle without the dev-boot cost.
 #define TICKLESS_IDLE_BACKSTOP_NS  4000000ull
 
+#ifdef KERNEL_TESTS
 // Tickless idle (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-2). Pure: the absolute
 // CNTVCT value an idle CPU arms its one-shot to, given the current counter, the
 // nearest pending deadline (0 = none), and the backstop delta in counter ticks.
 // min(deadline, now + backstop), or just the backstop when no deadline. Split
 // out so the arm-decision is unit-testable without the live timer/list.
 u64 tickless_target_cnt(u64 now_cnt, u64 earliest_deadline, u64 backstop_cnt);
+#endif // KERNEL_TESTS
 
 // Tickless idle (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-2, #299). The shared idle
 // body for bootcpu_idle_main + per_cpu_main: under one IRQ-masked region, set
@@ -183,6 +180,13 @@ u64 tickless_target_cnt(u64 now_cnt, u64 earliest_deadline, u64 backstop_cnt);
 // just WFIs on IPI -- the byte-identical pre-preempt behavior). The I-9 arm-race
 // holds because idle_in_wfi is set BEFORE the arm + WFI (register-then-observe;
 // specs/sched_tickless.tla). See ARCH 8.6.
+// This secondary's tick is armed: its timed waits can use its own timer base.
+void sched_mark_tick_armed(void);
+#ifdef KERNEL_TESTS
+// Undo it on this secondary (its timer base must be empty); read it for any CPU.
+void sched_test_clear_tick_armed(void);
+bool sched_test_tick_armed(unsigned cpu);
+#endif // KERNEL_TESTS
 void sched_idle_park(bool tickless);
 
 // P3-G: notify-idle-peer toggle. Off (default) during in-kernel tests so
@@ -256,15 +260,17 @@ void ready_on(unsigned target_cpu, struct Thread *t);
 // the in-kernel test runner NORMAL) and idempotent (never touches IDLE idles).
 void sched_mark_interactive(struct Thread *t);
 
+#ifdef KERNEL_TESTS
 // HMP foundation (ARCH §8.4.3): the placement POLICY. Choose the CPU whose
 // run tree `t` should be enqueued on, given the CPU it last ran on / the
-// CPU waking it (prev_cpu). v1.0 homogeneous body returns prev_cpu (CPU-
-// pinned threads ALWAYS return prev_cpu — idles/kthread never migrate). On a
+// CPU waking it (prev_cpu). v1.0 homogeneous body returns prev_cpu; a CPU-
+// pinned thread returns last_cpu, its home, as idles/kthread never migrate. On a
 // DECLARED-heterogeneous topology it biases a high-util ("misfit") task to a
 // higher-capacity CPU. Pure-ish (reads only per-CPU capacity + topology
 // flag + t->util/cpu_pinned); the core decision is the testable pure
 // function sched_place_by_capacity().
 unsigned select_target_cpu(struct Thread *t, unsigned prev_cpu);
+#endif // KERNEL_TESTS
 
 // HMP foundation (ARCH §8.4.4): parse + normalize per-CPU capacity from the
 // DTB (capacity-dmips-mhz). Called ONCE on the boot CPU during late bring-up
@@ -280,6 +286,7 @@ u32  sched_cpu_capacity(unsigned cpu);
 // False on QEMU virt / RPi (uniform) — the placement policy is then inert.
 bool sched_topology_hetero(void);
 
+#ifdef KERNEL_TESTS
 // HMP foundation (ARCH §8.4.4) — the two PURE functions that hold the
 // load-bearing logic, factored out so a kernel unit test can drive them
 // deterministically against a SYNTHETIC asymmetric DTB (no real perf
@@ -313,6 +320,10 @@ bool sched_wake_preempts(u32 woken_band, u32 cur_band, bool cur_is_idle);
 // tree. Takes that CPU's lock for a consistent read. Used by the cross-CPU
 // ready_on enqueue test to prove placement landed on the intended CPU.
 bool sched_in_cpu_tree(unsigned cpu, struct Thread *t);
+// Tests only: take t off `cpu`'s run tree if that tree holds it, asking no
+// other CPU's. True if it did.
+bool sched_remove_from_cpu_for_test(unsigned cpu, struct Thread *t);
+#endif // KERNEL_TESTS
 
 // Test-support accessors (gated by KERNEL_TESTS, #61): both are exercised only
 // by the in-kernel suite, so they share the build-shape gate with their .c
@@ -347,8 +358,11 @@ void sched_report_el0_leak(void) __attribute__((noreturn));
 
 // Diagnostic accessors.
 unsigned sched_runnable_count(void);
+#ifdef KERNEL_TESTS
 unsigned sched_runnable_count_band(unsigned band);
 void sched_dump_runnable(const char *tag);   // DEBUG (#857): all-CPU runnable set + RX-IRQ counters
+bool sched_run_counts_match_trees_for_test(void);
+#endif // KERNEL_TESTS
 
 // TI-4d work-conservation telemetry. A core that parks in WFI while a runqueue
 // holds queued-but-not-running work is the classic "wasted core" -- the
@@ -395,13 +409,6 @@ u64 sched_cpu_idle_ns(unsigned cpu);
 // an out-of-range or never-brought-up CPU.
 u64 sched_cpu_ctxt(unsigned cpu);
 
-// True iff any non-idle band on any CPU's run tree is non-empty (queued
-// runnable work exists somewhere). Reads ONLY the per-band head pointers
-// (never dereferences a Thread), so it is safe to call lock-free from the hot
-// idle-park path without risking a dangling runnable_next walk -- unlike
-// sched_runnable_count(), which follows the chains and is for the cold callers.
-bool sched_has_runnable_work(void);
-
 // SYS_YIELD (#33): voluntary yield. If another non-idle thread is queued
 // runnable on the calling CPU, requeue the caller (sched() with prev RUNNING
 // -- the modeled StartSwitch kind="yield") and dispatch it; if the only local
@@ -416,6 +423,10 @@ bool sched_yield_hint(void);
 // run tree doesn't carry a dangling pointer. Idempotent: safe to call
 // on an already-not-in-tree thread.
 void sched_remove_if_runnable(struct Thread *t);
+
+// A thread switching in on `cpu`: its dispatch count, migrations and last
+// CPU. sched() and thread_switch call it, with IRQs masked.
+void sched_note_switch_in(struct Thread *next, u16 cpu);
 
 // P2-Bc: scheduler tick. Called from the timer IRQ handler on every
 // fire (1000 Hz at v1.0). Decrements current_thread's slice_remaining;
@@ -434,5 +445,9 @@ void sched_tick(void);
 // stack to vectors.S which then runs KERNEL_EXIT and erets the
 // (formerly preempted) thread back to its IRQed instruction.
 void preempt_check_irq(void);
+
+// preempt_check_irq from thread context with IRQs on: masks, runs the same
+// check, restores. For a preempt hold that drops outside any IRQ.
+void sched_take_deferred_preempt(void);
 
 #endif // THYLACINE_SCHED_H

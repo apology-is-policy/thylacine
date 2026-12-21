@@ -151,26 +151,14 @@ _Static_assert(DTB_MAX_CPUS == 8u,
 
 extern struct secondary_stack g_secondary_boot_stacks[DTB_MAX_CPUS - 1];
 
-// Per-CPU stack buffer — RESERVED (P5-el1h-kernel).
-//
-// The kernel runs uniformly at EL1h (ARCHITECTURE.md §12.1, invariant
-// I-21): SPSel=1 always, sp = SP_EL1 = the running thread's own kernel
-// stack, and an exception builds its register frame on that same
-// per-thread stack. There is NO separate live per-CPU exception stack.
-//
-// This buffer is retained — but currently unused at runtime — as the
-// pre-allocated per-CPU landing pad for a FUTURE dedicated
-// stack-overflow / SError handler stack. Under the uniform-EL1h model
-// a kernel-stack overflow into the guard page faults recursively
-// (KERNEL_ENTRY builds the frame on the same overflowing stack); a
-// vector-side check (the 0x200 slot inspecting SP against the guard)
-// could switch to this buffer to recover cleanly. That hardening item
-// is deferred; the buffer is kept so it lands without a layout change.
-//
-// 4 KiB per CPU × DTB_MAX_CPUS (8) = 32 KiB BSS. Indexed by cpu_idx
-// (0 = boot, 1..N-1 = secondaries). The layout is asserted by test_smp.
-#define EXCEPTION_STACK_SIZE  4096u
-extern char g_exception_stacks[DTB_MAX_CPUS][EXCEPTION_STACK_SIZE];
+// What the frame of a thread stack's overflow is built on, and what the dying
+// CPU runs on from there (vectors.S el1h_sync). One per CPU, so two CPUs can die
+// at once, each in the shape of a boot stack: a guard page build_page_tables
+// leaves unmapped, under as much stack as the dump has always had. vectors.S
+// finds a CPU's slot with the literals below.
+_Static_assert(SECONDARY_STACK_SLOT_SIZE == 5u * 4096u,
+               "vectors.S el1h_sync_overflow multiplies by 5 and shifts by 12");
+extern struct secondary_stack g_overflow_stacks[DTB_MAX_CPUS];
 
 // SMP redesign (ARCH §8.4.2): cpu0's dedicated idle stack -- a `struct
 // secondary_stack` (leading guard page + usable), symmetric with each secondary's
@@ -185,7 +173,7 @@ void *smp_bootcpu_idle_stack_top(void);
 
 // P2-Cb: per-CPU main. Called from secondary_entry asm trampoline at
 // the kernel's high VA after PAC + MMU + per-CPU stack are live.
-// Sets VBAR_EL1 to the kernel vector table, TPIDR_EL1 to NULL (no
+// Verifies VBAR_EL1 holds the kernel vector table, sets TPIDR_EL1 to NULL (no
 // per-CPU current thread at P2-Cb), flips g_cpu_alive[idx], and
 // enters an idle WFI loop indefinitely. Noreturn.
 //
@@ -237,23 +225,20 @@ unsigned smp_cpu_idx_self(void);
 // #define IPI_HALT       2u    // SGI 2 — P2-Cd2+ shutdown
 // #define IPI_GENERIC    3u    // SGI 3 — generic callback delivery
 
+#ifdef KERNEL_TESTS
 // P2-Cdc: IPI_RESCHED hit count per CPU. Set by the IPI handler each
 // time a CPU receives an IPI_RESCHED. Tests use this to verify cross-
 // CPU IPI delivery (boot sends to secondary; secondary's slot
 // increments). Read by anyone; only the receiving CPU writes its slot.
 extern volatile u64 g_ipi_resched_count[DTB_MAX_CPUS];
 
-// P2-Cdc: secondary IPI bring-up. Called from per_cpu_main on each
-// secondary AFTER sched_init + g_cpu_alive flag is set. Performs the
-// per-CPU GIC redistributor + CPU interface init via gic_init_secondary,
-// attaches the IPI_RESCHED handler, enables SGI 0 at the source, and
-// unmasks DAIF.I so IRQs can be delivered. From this point on, the
-// secondary can receive IPIs.
-//
-// Must run BEFORE the secondary's idle loop enters its first WFI; the
-// loop body's `for(;;){sched();wfi;}` pattern relies on IRQs being
-// enabled to wake from WFI when an IPI arrives.
-void smp_cpu_ipi_init(unsigned cpu_idx);
+// The production preemption flag without smp_enable_secondary_preemption's wake
+// broadcast, and back down; which secondaries are armed; and, from cpu0 with
+// the flag down, every secondary undoing its arm.
+void smp_test_set_secondary_preempt(bool on);
+u32 smp_test_armed_mask(void);
+bool smp_test_disarm_secondaries(void);
+#endif // KERNEL_TESTS
 
 // #868: attach + enable IPI_RESCHED on the BOOT CPU (cpu0), making it a full
 // SMP scheduling peer -- a peer's sched_notify_idle_peer can wake cpu0's idle
@@ -272,11 +257,18 @@ void smp_resched_others(void);
 
 // Enable preemptive scheduling on secondary CPUs (each arms its own per-CPU
 // generic timer). Called once from boot_main at the production transition,
-// after the UP-like in-kernel test suite. Before this, secondaries have no
+// after the UP-like in-kernel test suite and BEFORE sched_set_notify_enabled
+// (true); each secondary arms at its first IPI after this or at its idle
+// loop's top, whichever comes first, so nothing placed on it runs tickless.
+// Before this, secondaries have no
 // timer and stay quiescent (test-phase determinism); after, every CPU gets the
 // preemptive tick so a CPU-bound thread on a secondary cannot monopolize it
 // (#810 / invariants I-8, I-17). This is what makes smp_resched_others's
 // "periodic preemption timer is the floor" true on secondaries.
 void smp_enable_secondary_preemption(void);
+
+// start.S: the secondary CPUs' entry trampoline, the address PSCI CPU_ON is
+// given (a PA, so smp.c computes it against _kernel_start).
+void secondary_entry(void);
 
 #endif // THYLACINE_SMP_H

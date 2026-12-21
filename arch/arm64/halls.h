@@ -52,6 +52,12 @@ void halls_dump(const struct exception_context *ctx);
 const struct exception_context *halls_enter_frame(const struct exception_context *ctx);
 void halls_leave_frame(const struct exception_context *prev);
 
+// The SP the dump names and reads up from, when the frame in the slot is not on the
+// stack worth reading: an overflow's frame sits on the overflow stack, and what
+// overflowed is the thread's. Only for a CPU about to extinct: nothing clears it.
+void halls_anchor_stack(u64 sp);
+
+#ifdef KERNEL_TESTS
 // The current per-CPU live exception frame (NULL if none). For tests.
 const struct exception_context *halls_current_frame(void);
 
@@ -60,7 +66,7 @@ const struct exception_context *halls_current_frame(void);
 // `prev_fp` (the kernel stack grows down, so caller frames sit at higher
 // addresses -- the chain is strictly increasing), and within [lo, hi). The
 // strict-increase kills cycles; [lo, hi) + a caller-side depth cap bound the
-// walk; reading a sane-but-unmapped fp still faults but trips HX-I1.
+// walk; the walk also asks whether a sane fp translates before reading it.
 bool halls_fp_is_sane(u64 fp, u64 prev_fp, u64 lo, u64 hi);
 
 // HX-I4 (pure; exposed for tests): true iff the per-CPU slot `frame` is a
@@ -71,11 +77,23 @@ bool halls_fp_is_sane(u64 fp, u64 prev_fp, u64 lo, u64 hi);
 // stale slot never produces a fabricated dump nor suppresses capture-current.
 bool halls_frame_is_live(u64 frame, u64 cur_sp);
 
+// How many of the hexdump's bytes from `ksp` translate, in whole dump lines: the dump
+// stops at the first line with nothing behind it.
+u32 halls_stack_dump_extent(u64 ksp);
+#endif // KERNEL_TESTS
+
 // Translate a runtime code address to its link-time address by removing the
 // KASLR slide (so `addr2line -e thylacine.elf <link-addr>` resolves it).
 // Underflow-guarded: if addr < offset (addr is not a slid kernel code
 // address -- a stack/heap/zero value), returns addr unchanged.
 u64 halls_link_addr(u64 addr, u64 kaslr_offset);
+
+#ifdef KERNEL_TESTS
+// The dump's translation of a return address: one inside the kernel image's PA
+// range [pa_start, pa_end) -- code that ran before the MMU -- is rebased onto
+// KASLR_LINK_VA; any other address goes through halls_link_addr.
+u64 halls_code_link_addr(u64 addr, u64 kaslr_offset, u64 pa_start, u64 pa_end);
+#endif // KERNEL_TESTS
 
 // 8a-1b-gamma-3 (I-39; DEBUG-FS-DESIGN.md section 4.6): walk a LIVE stopped
 // thread's kernel frame-pointer chain into `out` -- canonical (PAC-stripped)
@@ -85,8 +103,10 @@ u64 halls_link_addr(u64 addr, u64 kaslr_offset);
 // unlike the dying-machine halls_dump path -- this is fault-safe on the live
 // debug path (there is no HX-I1 guard to catch a bad read there). A SEPARATE
 // function from halls_backtrace so the audited dump path stays byte-unchanged.
-// Returns the frame count (>= 1 when max >= 1). Symbolize each result via
-// halls_link_addr (KASLR) + halls_symbolize (halls_symtab.h).
+// Returns the frame count (>= 1 when max >= 1). Translate each result via
+// halls_link_addr (KASLR), then name out[0] with halls_symbolize and out[1..]
+// with halls_symbolize_return (halls_symtab.h). out[0] is not named at a call:
+// a thread that has never run resumes at its trampoline's first instruction.
 unsigned halls_walk_kernel_frames(u64 pc, u64 start_fp, u64 lo, u64 hi,
                                   u64 *out, unsigned max);
 

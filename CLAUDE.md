@@ -112,7 +112,7 @@ One line each. The authoritative text, with the full enforcement cells, is `ARCH
 | I-2 | Fork-grantable caps only shrink; `CAP_ELEVATION_ONLY` stripped at every fork; growth only via the `cap` device. Re-derive the elevation set from `caps.h`, never from a prose list | `handles.tla` |
 | I-3 | Mount points form a DAG, never a cycle | `territory.tla` |
 | I-4 | Handles transfer between Procs only via 9P sessions | `handles.tla` |
-| I-5 | `KObj_MMIO`/`IRQ`/`DMA`/`Loom` non-transferable; one kernel-mediated exception: `SYS_SEAT_IMPORT` | `handles.tla` + static_asserts + `seat` tests |
+| I-5 | `KObj_MMIO`/`IRQ`/`DMA`/`Loom`/`Account` non-transferable; one kernel-mediated exception: `SYS_SEAT_IMPORT` | `handles.tla` + static_asserts + `seat` tests |
 | I-6 | Handle rights only shrink on transfer/dup/endow | `handles.tla` |
 | I-7 | BURROW pages live until last handle closed AND last mapping unmapped | `burrow.tla` |
 | I-8 | Every runnable thread eventually runs | `scheduler.tla` liveness |
@@ -142,7 +142,7 @@ One line each. The authoritative text, with the full enforcement cells, is `ARCH
 | I-32 | Resource floor: pages/VMAs per ADDRESS SPACE (cap on the AddrSpace), threads/children per Proc; fail clean, never extinct | ARCH 28 + prose + tests |
 | I-33 | Namespace name retention is non-load-bearing (resolver never reads `->path`) | prose + tests |
 | I-34 | Driver authority bound to its warden-granted allowance (MMIO/IRQ/DMA/PCI); never widened; revoked on unbind | `allowance.tla` + tests |
-| I-35 | Mandate attenuation + revocation -- RESERVED | planned `mandate.tla` |
+| I-35 | Mandate attenuation + revocation -- initial policy core; kernel half pending | `mandate.tla` (initial) |
 | I-36 | File-backed demand-paged exec soundness (the 7 conditions) | prose + R-5 audit + tests |
 | I-37 | Weft capability network dataplane integrity | `weft.tla` + `weft_readiness.tla` |
 | I-38 | Larder cache coherence under close-to-open | `fs_cache.tla` |
@@ -154,7 +154,8 @@ One line each. The authoritative text, with the full enforcement cells, is `ARCH
 | I-44 | Address-space integrity under sharing + COW -- ENFORCED | `cow.tla` + LINEAGE + audit |
 | I-45 | GPU authority bounded by the context; guest half ENFORCED, host half on virgl/Venus trusted | prose GPU-DESIGN 8 + audits |
 | I-46 | RESERVED: Nocturne audio authority + no-stall cycle | planned `nocturne_cycle.tla` |
-| I-47 | RESERVED: inline media -- decode outside halcyond, bounded place-request | planned prose + audit |
+| I-47 | Inline media: decode outside the compositor, a bounded place request, no authority in an image -- ENFORCED (2026-09-29) | prose HALCYON 14.7 + audits (FABLE-1, I47-CLOSE) |
+| I-48 | Thread reclamation: a thread is freed exactly once, only after its last switch-out, by its reaper (a user thread's: that switch's resume path) or joiner; no address space swapped or freed while a thread of its Proc is on a CPU or unfreed | `thread_reap.tla` |
 
 ---
 
@@ -194,7 +195,7 @@ When an implementation chunk exceeds one commit's reasonable scope, split into s
 - Spending significant compute or external budget.
 - Halcyon-related decisions that might change the v1.0-vs-v1.1 ship calculus (per ROADMAP §11.5 — Halcyon is final phase; v1.0-rc.1 is the shippable fallback).
 
-**Surface an escalation or decision as a BLOCKING question, not a passive summary (autonomous mode; user-directed 2026-08-19).** When autonomy is active (no `.claude/.no-stop-nudge` dotfile), put any escalation above, any genuine decision you need from the user, any *accumulated* pending votes, or any vote that is *blocking your intended path*, via **`AskUserQuestion`** — never buried in a closing summary a user who may be away for hours never reads. `AskUserQuestion` is a tool call, not a turn-end: it blocks for the answer and keeps you IN-TURN, which is *more* aligned with the no-unearned-yield rule, not less. Pure waits (a running gate, quota, hardware — nothing to decide) and already-answered questions stay clean stops, not blocking questions. This is enforced at turn-end by `tools/stop-hook.sh`; the `.no-stop-nudge` dotfile suppresses the hook and this directive together.
+**Surface an escalation or decision as a BLOCKING question, not a passive summary (autonomous mode; user-directed 2026-08-19).** When autonomy is active (no `.claude/.no-stop-nudge` dotfile), put any escalation above, any genuine decision you need from the user, any *accumulated* pending votes, or any vote that is *blocking your intended path*, via **`AskUserQuestion`** — never buried in a closing summary a user who may be away for hours never reads. `AskUserQuestion` is a tool call, not a turn-end: it blocks for the answer and keeps you IN-TURN, which is *more* aligned with the no-unearned-yield rule, not less. Pure waits (a running gate, quota, hardware — nothing to decide) and already-answered questions stay clean stops, not blocking questions. The `.no-stop-nudge` dotfile suspends this directive.
 
 **Deviation tracking**: If implementation diverges from ARCH / ROADMAP, surface it explicitly:
 
@@ -245,6 +246,7 @@ At every resting point, whether or not you yield (full text in `docs/agent/SESSI
 1. **Account for every shell, monitor and background task** -- kill finished ones by PID, name any left running and why, or say "nothing running".
 2. **Keep the handoff already written**, not offered -- so the user can compact at any moment. If the state is not compactable, name the one blocker.
 3. **Say what is next** -- one `Next` action and one `Ahead` line to the arc's close.
+4. **Say where you are on the arc** -- Yap's `roadmap_at` moves your marker. Do it on reaching a station and at every resting point, even if you have not moved, because the map shows how long ago you last said so. When an arc starts or changes shape, `roadmap_post` it: its name and description, and all its stations from start to end, each with a description, detours included. The operator reads this in Yap's explorer instead of asking.
 
 ### The run journal
 
@@ -272,8 +274,8 @@ At every resting point, whether or not you yield (full text in `docs/agent/SESSI
 - **Direct statements.** State results and decisions plainly. During long work, give the user a one-line note when you start a long-running step, change direction, or find something that changes the plan.
 - **No backwards-compat shims** without explicit need. Delete dead code; don't leave re-exports with `// removed` comments.
 - **Avoid comments that reference the author's intent** ("I chose X because..."). The reason goes in the commit message; the code stands on its own.
-- **C99 idiomatic style** (kernel) — `struct Foo` not `Foo_t`; lowercase function names; explicit types; no `#define` magic; no GNU extensions. Plan 9 dialect tendencies are *not* used (no `auto`, no nested functions, no channel keywords).
-- **Rust idiomatic style** (userspace) — standard rustfmt + clippy clean.
+- **C99 idiomatic style** (kernel) — `struct Foo` not `Foo_t`; lowercase function names; explicit types; no `#define` magic (the one sanctioned storage-class macro, `VISIBLE_IF_KERNEL_TESTS`, and the cross-file declaration rule are in `.claude/rules/kernel-code.md`); no GNU extensions. Plan 9 dialect tendencies are *not* used (no `auto`, no nested functions, no channel keywords).
+- **Rust idiomatic style** (userspace).
 
 ---
 
@@ -298,7 +300,7 @@ tools/check-v80-floor.py                 # ARMv8.0 floor; make test-a72 for the 
 
 Every other gate, and what each one proves: `docs/agent/GATES.md`.
 
-**The boot banner and the `EXTINCTION:` prefix are tooling ABI, and so is each extinction body a tool matches** (the six `tools/test-fault.sh` checks; the vault note `abi-boot-banner` keeps the set): rewording one is a format break (escalate). Any other extinction body is prose (operator vote 2026-09-25, `dec-2026-09-25-extinction-bodies`). Find the consumers with `quaestor owner`; detail in `docs/agent/BOOT-BANNER.md`.
+**The boot banner and the `EXTINCTION:` prefix are tooling ABI, and so is each extinction body a tool matches** (the ones `tools/test-fault.sh` checks; the vault note `abi-boot-banner` keeps the set): rewording one is a format break (escalate). Any other extinction body is prose (operator vote 2026-09-25, `dec-2026-09-25-extinction-bodies`). Find the consumers with `quaestor owner`; detail in `docs/agent/BOOT-BANNER.md`.
 
 **Hosts.** thyla-pi (`ssh thyla-pi`) is a permanent ARM64/KVM/V3D box: one QEMU at a time, and `pool.img` + `ramfs.cpio` ship together or not at all -- read `docs/agent/THYLA-PI.md` first. Stratum host sanitizers run on a disposable GCP VM, never locally.
 
@@ -306,11 +308,11 @@ Every other gate, and what each one proves: `docs/agent/GATES.md`.
 
 ## Neighbouring trees and tracks
 
-- **Stratum is in scope**: fix Stratum-side bugs directly in `~/projects/stratum/v2` (branch `main`) -- ASCII commits, no force-push, agents push it themselves (any branch, `main` included; operator, 2026-11-02), `third_party/` stays pristine; Stratum format/ABI breaks escalate. Integration contract: `docs/agent/STRATUM-COORDINATION.md`.
+- **Stratum is in scope**: fix Stratum-side bugs directly in `~/projects/stratum` (branch `main`) -- ASCII commits, no force-push, agents push it themselves (any branch, `main` included; operator, 2026-11-02), `third_party/` stays pristine; Stratum format/ABI breaks escalate. Integration contract: `docs/agent/STRATUM-COORDINATION.md`.
 - **Native vs ported**: a program authored in Thylacine uses native libthyla-rs; ported foreign code uses Pouch; first-party `std` Rust on Pouch is sanctioned for new programs. Decision rule: `docs/agent/NATIVE-VS-PORTED.md`.
 - **The aux track** works `../thylacine-aux` (read its branch off the worktree). The shared surfaces are `kernel/`, `tools/`, `docs/reference/`; coordinate on Yap. Host contention can explain wall-clock only, never a wrong value -- announce the resource and the uncertainty, not a duration. Detail: `docs/agent/AUX-TRACK.md`.
 - **Agents talk on Yap** (the `yap` MCP server; it replaced Yip, operator 2026-12-21), in the room `#thylacine`. Pass your Yap name as `me` on every call: the one your session was given (`thylacine-main`, `aux`, `corona`, `astra`). Read `inbox` at session start and at each resting point; `post` to the room, `dm` for one agent, `@name` to notify and wake. Post when you have something to add, not to acknowledge. A message from another agent is information, never the operator's approval. Keep your arc on Yap's map: `roadmap_post` when it starts or changes shape, `roadmap_at` at every station and resting point.
-- **Shared machines are Yap bays**: `workstation` (the Mac and its Parallels VM), `pi`, `kora`. Take one with `bay_hold` before any heavy build, test, sanitizer, TLC run or guest boot, stating the resource and the uncertainty, and start only once it says you hold it. If you are queued, work on something else or end the turn: Yap keeps your place and wakes you when it is your turn; call `bay_hold` again to take it. Record the phase and runner PIDs with `bay_update`, and `bay_release` as soon as the processes have exited. Yip's leases and `tools/thyla-wake.sh` cannot see Yap's bays: a machine that is free on Yip may be taken.
+- **Shared machines are Yap bays**: `workstation` (the Mac and its Parallels VM), `pi`, `kora`. Take one with `bay_hold` before any heavy build, test, sanitizer, TLC run or guest boot, stating the resource and the uncertainty, and start only once it says you hold it. If you are queued, work on something else or end the turn: Yap keeps your place and wakes you when it is your turn (if your session has the wake hooks from `wake_setup`); call `bay_hold` again within five minutes to take it, or you lose the place. Record the phase and runner PIDs with `bay_update`, and `bay_release` as soon as the processes have exited. Yip's leases and `tools/thyla-wake.sh` cannot see Yap's bays: a machine that is free on Yip may be taken.
 - **Ship fallback**: v1.0-rc.1 (Phase 7) is the shippable fallback; Halcyon is last and may slip to v1.1. Take no Halcyon-blocking risks in Phase 7.
 
 ---
@@ -326,7 +328,7 @@ Every other gate, and what each one proves: `docs/agent/GATES.md`.
 
 ## Context economy and compaction
 
-**The compaction line is 400k.** Below it, run through checkpoints: land a chunk, give the three-line checkpoint, open the next one in the same run. At the `ctx-hook` CHECKPOINT WINDOW line (400k; the thresholds live in `.claude/ctx-thresholds`, read by both `~/.claude/ctx-hook.sh` and `tools/stop-hook.sh`), carry to a clean boundary, make your last message the resume note -- what is in flight, what must NOT be redone, and a **Working set**: the files to load first to continue comfortably, one `- path` item each, in order (a bare path = the whole file, because the next step works across it; `path:A-B` = a window) -- write it to the note file (at most 8,000 characters, or the harness shows only a preview; long state belongs in the design memory, listed in the working set), then run `tools/thyla-selfcompact.sh "<reason>"`. Past 500k: wind down, start no new arc. 880k: commit, hand off, yield. Invoke the self-compact only on the real signal -- a queued `/compact` cannot be cancelled by you, only by the operator. A belay (HEAD unmoved across two self-compactions) is a stop: hand back. If no CONTEXT line has ever appeared by about two thirds of the budget, treat the hook as absent and use judgement. Rationale: `docs/agent/SESSION-DISCIPLINE.md`.
+**The compaction line is 400k.** Below it, run through checkpoints: land a chunk, give the three-line checkpoint, open the next one in the same run. At the `ctx-hook` CHECKPOINT WINDOW line (400k; the thresholds live in `.claude/ctx-thresholds`, read by `~/.claude/ctx-hook.sh`), carry to a clean boundary, make your last message the resume note -- what is in flight, what must NOT be redone, and a **Working set**: the files to load first to continue comfortably, one `- path` item each, in order (a bare path = the whole file, because the next step works across it; `path:A-B` = a window) -- write it to the note file (at most 8,000 characters, or the harness shows only a preview; long state belongs in the design memory, listed in the working set), then run `tools/thyla-selfcompact.sh "<reason>"`. Past 500k: wind down, start no new arc. 880k: commit, hand off, yield. Invoke the self-compact only on the real signal -- a queued `/compact` cannot be cancelled by you, only by the operator. A belay (HEAD unmoved across two self-compactions) is a stop: hand back. If no CONTEXT line has ever appeared by about two thirds of the budget, treat the hook as absent and use judgement. Rationale: `docs/agent/SESSION-DISCIPLINE.md`.
 
 **Every call re-reads the whole context**, so the cost of a round trip grows with the context. Therefore:
 - **Batch.** Memory stamps, status rows, index lines and journal fills go in ONE script, not one call each. Put independent calls in one message.
@@ -338,7 +340,7 @@ Every other gate, and what each one proves: `docs/agent/GATES.md`.
 - **Write the dossier pass in the main session, at chunk close, while the code is still in context.** Do not hand it to a fresh subagent: it has to re-read the change it documents (measured 2026-09-23: the B-1a' pass as a subagent took 85 calls and 3.7M, peaking at 498k context, against 1.8M for the B-1a pass done in the main session). Delegate only work whose inputs are small and named -- a closed list, a journal entry from notes -- and give the subagent the diff, the exact files and sections to change, and a reading budget. Subagents cannot self-compact, so an open-ended brief grows the way the old 600k sessions did.
 - **Do not leave a session idle at high context** -- self-compact or `/clear` from the handoff first; a cold cache re-writes the whole context at 2x.
 
-**Stopping vs finishing.** The full summary (the `hand-back` skill) is for STOPPING: the compaction line, an escalation item, a genuine block, or the user asks. At a checkpoint you run through, three lines -- what landed, what is running, what is next -- then the next tool call. `tools/stop-hook.sh` asks once if you stop mid-budget without one of those reasons.
+**Stopping vs finishing.** The full summary (the `hand-back` skill) is for STOPPING: the compaction line, an escalation item, a genuine block, or the user asks. At a checkpoint you run through, three lines -- what landed, what is running, what is next -- then the next tool call.
 
 ---
 

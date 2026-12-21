@@ -50,7 +50,6 @@ set(KERNEL_SRCS
     ../arch/arm64/hwdebug.c
     ../arch/arm64/alternatives.c
     ../arch/arm64/context.S
-    ../arch/arm64/userland.S
     ../arch/arm64/psci.c
     ../arch/arm64/asid.c
     ../lib/dtb.c
@@ -61,10 +60,36 @@ set(KERNEL_SRCS
     territory.c
     filelock.c
     handle.c
+    account.c
     burrow.c
     pagemap.c
     image.c
     loom.c
+    loom_service_pool.c
+    loom_service_pool_table.c
+    loom_service_slots.c
+    loom_service_fids.c
+    loom_service_nodes.c
+    loom_service_requests.c
+    loom_service_operation.c
+    loom_service_wire.c
+    loom_service_program.c
+    loom_service_rpc.c
+    loom_service_admission.c
+    loom_service_io.c
+    loom_service_provided.c
+    loom_service_retirement.c
+    loom_service_ready.c
+    loom_service_action.c
+    loom_service_frontend.c
+    loom_service_syscall.c
+    loom_service_reply.c
+    loom_service_decode.c
+    loom_service_protocol.c
+    loom_service_control.c
+    loom_service_close_queue.c
+    loom_service_engine.c
+    loom_service_connect.c
     weft.c
     vma.c
     elf.c
@@ -127,9 +152,11 @@ set(KERNEL_SRCS
 set(KERNEL_TEST_SRCS
     test/test.c
     test/test_kaslr.c
+    test/test_mmu.c
     test/test_dtb.c
     test/test_phys.c
     test/test_slub.c
+    test/test_slab_refusal.c
     test/test_gic.c
     test/test_timer.c
     test/test_clock.c
@@ -138,8 +165,10 @@ set(KERNEL_TEST_SRCS
     test/test_hwdebug.c
     test/test_alternatives.c
     test/test_context.c
+    test/test_switch_cost.c
     test/test_fp.c
     test/test_sched.c
+    test/test_note_wait.c
     test/test_rendez.c
     test/test_tsleep.c
     test/test_smp.c
@@ -169,6 +198,7 @@ set(KERNEL_TEST_SRCS
     test/test_cow.c
     test/test_burrow_map_proc.c
     test/test_demand_page.c
+    test/test_shared_anon.c
     test/test_vdso.c
     test/test_exec.c
     test/test_fork.c
@@ -176,6 +206,7 @@ set(KERNEL_TEST_SRCS
     test/test_dev.c
     test/test_trivial_devs.c
     test/test_devproc.c
+    test/test_devproc_thread.c
     test/test_birth_hold.c
     test/test_spawn_cwd.c
     test/test_spawn_env.c
@@ -251,6 +282,8 @@ set(KERNEL_TEST_SRCS
     test/test_protect.c
     test/test_capacity.c
     test/test_anon_merge.c
+    test/test_mm0_holders.c
+    test/test_account.c
     test/test_torpor.c
     test/test_loom.c
     test/test_weft_ring.c
@@ -259,6 +292,9 @@ set(KERNEL_TEST_SRCS
     test/test_thread_spawn.c
     test/test_kstack.c
     test/test_pipe_probe.c
+    test/test_loom_bridge_probe.c
+    test/test_loom_native_probe.c
+    test/test_argwidth_probe.c
     test/test_attach_probe.c
     test/test_stratumd_stub.c
     test/test_stub_driver.c
@@ -311,6 +347,15 @@ endif()
 if(THYLACINE_NO_TICKLESS)
     target_compile_definitions(thylacine.elf PRIVATE THYLACINE_NO_TICKLESS)
     message(STATUS "Kernel: TICKFUL-BASELINE build -- tickless idle DISABLED (THYLACINE_NO_TICKLESS=ON)")
+endif()
+
+# The private-async qualification lever (docs/ASYNC-SERVICE-ABI.md, Qualification
+# bridge; operator vote 2026-10-12): routes the reserved private Loom ABI to the
+# kernel's private stack so native clients can be qualified. Never a release
+# default; OFF, every private route returns EOPNOTSUPP.
+if(THYLACINE_PRIVATE_ASYNC_QUALIFICATION)
+    target_compile_definitions(thylacine.elf PRIVATE LOOM_PRIVATE_QUALIFICATION)
+    message(STATUS "Kernel: PRIVATE-ASYNC QUALIFICATION build -- private Loom syscalls ROUTED (not a release default)")
 endif()
 
 target_include_directories(thylacine.elf

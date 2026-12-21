@@ -536,6 +536,20 @@ the table full. This also retires the walk's old capacity race: a peer could
 bind the last slot while a walk waited for its Rwalk, and the walk then failed
 with `EIO` although the server had bound its fid.
 
+**A walk that finds the table full waits while a reply is owed** (2026-11-25,
+ARCH 21.12, `dec-2026-11-25-fid-table`). Reserved slots are freed only when
+their replies are read, and only a thread waiting for its own reply reads, so a
+walk refused for want of a slot used to fail `EIO` while the Rclunks that would
+have freed one sat unread; once the process that had filled the table exited,
+nothing read them, and the session refused every walk until reboot. A sync walk
+now waits as a sync op waits for a tag (ARCH 21.11 part 3), reading replies,
+while any slot is reserved; with every slot bound it fails `ENFILE` at once, and
+an async walk returns the retryable `EAGAIN`. A reservation is staged from its
+build until its frame is pushed whole, and a sync walk reads only while some
+reservation is on the wire: with every one staged no reply is owed, so it parks
+until a push or the take-back of a killed sender wakes it (2026-11-30, the FT-2
+audit's round 1). A send pushes before a pending stop parks its sender.
+
 **The closer** is a pool of kernel threads, Plan 9's shape, serialized per
 session (operator vote 2026-09-29).
 - The hand-off queues the fid with a session reference (`p9_attached_ref`),

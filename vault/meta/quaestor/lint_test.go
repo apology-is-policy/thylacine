@@ -186,6 +186,14 @@ func TestUnterminatedFlowListFails(t *testing.T) {
 	wantFailContaining(t, fails, "unterminated flow list")
 }
 
+func TestRepeatedFrontKeyFails(t *testing.T) {
+	root := fixture(t)
+	mutate(t, root, "vault/system/t/sub-t-x.md",
+		"audit: light\n", "audit: light\nvalidated-by: [gate-t]\n")
+	fails, _ := runLint(root, false)
+	wantFailContaining(t, fails, "frontmatter key 'validated-by' repeated")
+}
+
 func TestUpdatedForbiddenOnRecord(t *testing.T) {
 	root := fixture(t)
 	mutate(t, root, "vault/record/changes/chg-2026-01-01-t.md",
@@ -436,6 +444,51 @@ func TestRecordBodyEditFailsStaged(t *testing.T) {
 	root := fixtureGit(t)
 	mutate(t, root, "vault/record/findings/fnd-t-r1-f1.md",
 		"Chain.", "Chain. RETROACTIVE EDIT.")
+	gitT(t, root, "add", "-A")
+	fails, _ := runLint(root, true)
+	wantFailContaining(t, fails, "Record-plane body changed (R3: append-only")
+}
+
+// A note two branches each added, in a merge: either side's bytes stand, a
+// third text does not, and neither does the same edit outside the merge.
+func TestRecordTakenFromAMergedParent(t *testing.T) {
+	const note = "vault/record/findings/fnd-t-r1-f9.md"
+	body := func(s string) string {
+		return "---\nid: fnd-t-r1-f9\ntype: fnd\ntitle: \"Two sides\"\n" +
+			"round: adt-t-r1\nseverity: P3\nstatus: documented\n" +
+			"surface: [sub-t-x]\nthreatens: []\n---\n## Prosecution\n" + s + "\n"
+	}
+	merging := func(staged string) []string {
+		root := fixtureGit(t)
+		gitT(t, root, "checkout", "-qb", "theirs")
+		writeNote(t, root, note, body("Theirs."))
+		gitT(t, root, "add", "-A")
+		gitT(t, root, "commit", "-qm", "theirs")
+		gitT(t, root, "checkout", "-qb", "ours", "HEAD~1")
+		writeNote(t, root, note, body("Ours."))
+		gitT(t, root, "add", "-A")
+		gitT(t, root, "commit", "-qm", "ours")
+		cmd := exec.Command("git", "merge", "--no-commit", "theirs")
+		cmd.Dir = root
+		if cmd.Run() == nil {
+			t.Fatal("the two notes merged without a conflict")
+		}
+		writeNote(t, root, note, body(staged))
+		gitT(t, root, "add", "-A")
+		fails, _ := runLint(root, true)
+		return fails
+	}
+	for _, f := range merging("Theirs.") {
+		if strings.Contains(f, "Record-plane body changed") {
+			t.Fatalf("the merged parent's own note is refused: %s", f)
+		}
+	}
+	wantFailContaining(t, merging("A third text."), "Record-plane body changed (R3: append-only")
+	root := fixtureGit(t)
+	writeNote(t, root, note, body("Ours."))
+	gitT(t, root, "add", "-A")
+	gitT(t, root, "commit", "-qm", "ours")
+	writeNote(t, root, note, body("Theirs."))
 	gitT(t, root, "add", "-A")
 	fails, _ := runLint(root, true)
 	wantFailContaining(t, fails, "Record-plane body changed (R3: append-only")

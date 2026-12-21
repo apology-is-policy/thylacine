@@ -5,11 +5,11 @@ parent: moc-kernel-scheduling
 title: "Dispatch — per-CPU run trees, the bands, and preemption"
 code: ["kernel/sched.c", "kernel/include/thylacine/sched.h"]
 audit: hard
-guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44]
-validated-by: [spec-scheduler, spec-sched-alpha, gate-smp]
+guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
+validated-by: [spec-scheduler, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-10-13
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -68,14 +68,29 @@ bands, so a CPU-bound INTERACTIVE thread starves NORMAL — bounded in
 practice because the realized INTERACTIVE set is narrow and mostly
 blocked (see Caveats).
 
-`sched_mark_interactive` is the only promoter: sticky, one-way
+`sched_mark_interactive` is the only promoter of a thread that already exists: sticky, one-way
 `NORMAL -> INTERACTIVE`, USER threads only (`proc->as != NULL` since the
 L-1 address-space extraction — the test was `pgtable_root != 0`, and the
 root now lives one indirection further out, so **the in-kernel test runner
 stays NORMAL because it has no AddrSpace**, not because its root is zero),
-and it never touches an IDLE thread. Its two callers each apply their own trust gate — `kobj_irq_wait`
-is implicitly `CAP_HW_CREATE`-gated by needing an IRQ kobj, and
-`devcons_read` gates on the trusted console session.
+and it never touches an IDLE thread. Its callers each apply their own trust gate — the IRQ waits
+(`kobj_irq_wait_timed`, `pci_irq_wait`) are implicitly `CAP_HW_CREATE`-gated by
+needing an IRQ kobj, and the console reads (`cons_input_read`,
+`cons_drain_read`) gate on the trusted console session.
+
+The compositor warden designates is the third leg, and the only one that is not
+trusted. `apply_spawn_perms` marks the child's first thread when
+`proc_set_seat_client` took, and the role leaves `PROC_FLAG_SEAT_CLIENT` on the Proc,
+which `thread_link_into_proc_locked` reads so the seat coordinator's thread joins
+INTERACTIVE. The role is untrusted and free to make threads, so the kernel holds the
+bound the vote accepted: a thread takes the band only when it joins with fewer than
+`SEAT_CLIENT_BAND_THREADS` (2) live, under the lock it joins under, so two joining at
+once cannot both read room for one. A never-placed thread has no run tree to disagree
+with, which is why the link may write the band directly. An rfork child's flags start
+at 0, so a fork is NORMAL.
+Without this a compositor round trip spent nearly all its time queued behind NORMAL
+hogs while Lictor, its server, was already INTERACTIVE through `pci_irq_wait`
+(`dec-2026-11-04-compositor-band`).
 
 **The sort.** Each band is a doubly-linked list kept ascending by `vd_t`,
 so the head is the minimum. Ties insert *after* equal keys — FIFO within
@@ -130,14 +145,27 @@ the once-set cross-CPU placement kick, so consuming it would lose the
 placement; the deferred preempt fires at the first IRQ-return after the
 hold drops, within a tick.
 
+**The leaf depth** is the count's companion for lock ORDER
+(`spin_leaf_enter`/`spin_leaf_exit`/`spin_leaf_refuse`, declared in
+`spinlock.h`, bodies beside the count's). A lock declared a leaf marks each
+hold; a lock that must stay outside every leaf calls `spin_leaf_refuse` before
+it acquires, and extincts with its own message inside a leaf hold, so an
+inverted nesting fails the first time it runs rather than the one time two
+CPUs interleave it. The depth is per-CPU (`g_spin_leaf_depth`), which is sound
+because a leaf holder is non-preemptible and its depth stays on its CPU.
+`spin_leaf_refuse` reads nothing when its own thread holds no counted lock:
+such a thread can migrate between reading its CPU index and the depth, and
+would read a stranger's. Today the vivarium socket table's lock is the one leaf
+and the handle table's the one refuser ([[sub-kernel-handle]]).
 **A thread that is not RUNNING is never switched out at an IRQ return**
 (2026-10-20). One that has committed to exit or to sleep is a few instructions
 from its own `sched()`; switched out there instead, an EXITING thread never runs
 again (`sched()` does not requeue it), so the rest of its exit tail is lost, and
 a last thread out skips the srv, cap and weft notifies. Only a tail with neither
 the preempt count nor the in-syscall marker (below) set is exposed: a
-kthread-shaped entry running its exit with interrupts on (`userland_enter`'s
-die-check, an exec failure's exit). The check returns without consuming
+kthread-shaped entry running its exit with interrupts on (an exec failure's
+exit; `userland_enter`'s die-check was one until thread-model C7, and now runs on
+the EL0-return tail with interrupts masked). The check returns without consuming
 `need_resched`, like the other two; the thread's own `sched()` takes the switch.
 Every dispatch sets the incoming thread RUNNING, the per-CPU idles included, so
 nothing that is actually running is skipped.
@@ -276,6 +304,7 @@ by `smp_cpu_idx_self()` (MPIDR.Aff0).
 |---|---|
 | `lock` | this CPU's run-tree lock — [[lock-runq]] |
 | `run_tree[3]` | per-band head pointer, min-`vd_t` first |
+| `nr_queued[3]` | per-band queued count, written under `lock` by `insert_sorted` and `unlink`; read RELAXED and lock-free by the run counts |
 | `vd_counter` | this CPU's independent virtual clock; starts at 1 |
 | `initialized` | one-shot; a second `sched_init` for the same CPU extincts |
 | `idle` | this CPU's idle Thread (cpu0's is overridden post-`sched_init`) |
@@ -296,9 +325,17 @@ address of a thread's *outermost* spinlock acquire, read only by the two
 
 The Thread fields this layer owns: `vd_t`, `band`, `weight`,
 `slice_remaining`, `runnable_next`/`runnable_prev`, `util`,
-`preempt_count`, `cpu_pinned`. `in_run_tree` tests membership three ways
-(`next || prev || head == t`) because a sole list element has both links
-NULL.
+`preempt_count`, `cpu_pinned`, `run_tree_owner`. `in_run_tree(cs, t)` asks
+`run_tree_owner == cs`: the owner is the CpuSched whose tree links the thread,
+set by `insert_sorted` and cleared by `unlink`, both under that CPU's lock, so
+the match is exact under it. The links cannot answer it: a thread with a
+neighbour has a link whichever CPU's tree holds it, and the three-way test that
+stood here until 2026-12-14 (`next || prev || head == t`) answered true for
+every CPU, so `sched_remove_if_runnable`'s walk could unlink a peer's thread
+under CPU 0's lock (R29 F1; `scheduler.run_tree_match_is_exact`). `ready_on`'s
+double-insert guard asks the owner for any CPU, not only the target's.
+`sched_note_switch_in` counts every switch-in (`nsched`, `nmigrations`,
+`last_cpu`), `sched()`'s and `thread_switch`'s alike.
 
 ## Concurrency
 
@@ -322,17 +359,32 @@ the one cross-thread lock handoff in the kernel: `prev` acquires it, and
 the *resuming* thread (or a fresh thread's trampoline) releases it via
 `pending_release_lock`. A per-thread count cannot balance that. It is
 sound only because the hold is IRQ-masked end to end, so it is
-non-preemptible by masking rather than by counting. Three raw releases
-pair the one raw acquire; the first cut released one of them counted, and
-the underflow probe caught it.
+non-preemptible by masking rather than by counting. Two raw release sites
+pair the one raw acquire: the resume tail and the no-switch return. The
+first cut released one counted, and the underflow probe caught it.
 
 **Lock order.** [[lock-runq]] is the innermost of the wait chain
-([[lock-wait]] → [[lock-timerwait]] → [[lock-rendez]] → [[lock-runq]]).
+([[lock-wait]] → [[lock-timerwait]] → [[lock-rendez]] → [[lock-runq]]); the
+tick enters at [[lock-timerwait]], a wake at [[lock-rendez]].
 `ready_on` holds exactly one `CpuSched` lock and never nests, so it
 cannot cycle with `try_steal` (which trylocks peers while holding its
 own) or with `sched_remove_if_runnable` (which takes one at a time).
 `g_cpu_sched` and its lock are file-private to `kernel/sched.c`, so no
 external caller can arrive already holding one.
+
+**The resume tail frees an exited user thread** ([[inv-i48]], ARCH 7.3.2).
+`sched_resume_tail` is the one resume half: `sched()` calls it after
+`cpu_switch_context` and `sched_finish_task_switch` calls it for the
+trampolines and `thread_switch`. It reads whether `prev` is `THREAD_EXITING`
+in a user Proc while `on_cpu` still pins it, RELEASE-clears `on_cpu`, releases
+the handed-off run-queue lock, and only then calls `thread_reap_dead`
+([[sub-kernel-thread]]), with interrupts still masked. The order is the
+proof. Read after the clear, a sleeping `prev` could be woken, run, exit and
+be freed on another CPU first. Freed before the lock is released, the
+reaper's [[lock-proc-threads]] would nest inside [[lock-runq]]. With
+interrupts unmasked, the incoming thread could be preempted before `prev` is
+freed, and the exited thread would wait for a later run. Kernel threads are
+not freed here; their joiners free them.
 
 ## Invariants enforced
 
@@ -367,6 +419,8 @@ that must never happen:
 | `pick_next`, `try_steal` | victim not `RUNNABLE && !on_cpu` |
 | `sched_install_bootcpu_idle` | not IDLE band; not pinned; not on cpu0; before `sched_init(0)` |
 | `spin_preempt_dec` | release at count 0 — an unbalanced release |
+| `spin_leaf_exit` | a leaf release at depth 0 — an unbalanced mark |
+| `spin_leaf_refuse` | a refusing lock acquired inside a leaf hold (the caller's message) |
 | `sched_report_el0_leak` | a counted lock still held at an EL0 return (#361) |
 
 The "deadlock" extinction in `sched()` deserves its own note: after the
@@ -389,8 +443,12 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
 - `sched_runnable_count` deliberately **excludes** `BAND_IDLE`. Counting
   the in-tree idles reported a phantom backlog on an idle multi-CPU
   system and made the `runnable_count == 0` quiescence assertions race a
-  benign idle thread. That was #857 — presented as an "smp8 cons.* flake",
-  actually a measurement bug, and never a kernel fault at all.
+  benign idle thread. That was #857 — presented as an "smp8 cons.*"
+  failure, actually a measurement bug, and never a kernel fault at all.
+- The run counts (`sched_runnable_count`, `sched_runnable_count_band`) sum
+  `nr_queued[]` and walk nothing. They walked the trees without the lock
+  until 2026-10-22, following a `runnable_next` a peer could be unlinking,
+  and, once user threads were freed at the switch, freeing.
 
 ## Prosecution
 
@@ -423,7 +481,8 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   back). Swapping either direction is a starvation bug.
 - **Band promotion stays narrow.** `sched_mark_interactive` has no
   demotion path, so every new caller permanently widens the set that can
-  starve NORMAL. Each caller owes its own trust gate.
+  starve NORMAL. Each caller owes its own trust gate. The seat client's is
+  who designates it: warden, through a parent-gated spawn bit.
 - **`sched_activate_addrspace` has exactly one correct caller.** It is not
   a general "make this address space current" primitive: it is sound only
   where the thread is about to `eret` without a switch. A second caller
@@ -444,7 +503,14 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   reset's whole value is that a genuine runaway cannot reach the site.
 - Deliberately **not** prosecuted here: the telemetry counters
   (`run_ns`, `nsched`, `nmigrations`, `last_cpu`, `idle_ns`, `nctxt`).
-  They are stamped at the single switch chokepoint, single-writer by the
+  `run_ns` is also folded by `sched_tick` for the thread running on that
+  CPU -- a second write site, in IRQ context, on the thread's own CPU with
+  IRQs masked -- so a thread that is never switched out (a loop inside a
+  syscall body or under a plain lock, which `preempt_check_irq` will not
+  preempt) is charged within a tick; the stamp moves with every fold
+  (`proc.cpu_ns_running_thread` holds that what was charged is exactly how
+  far the stamp moved). The rest are
+  stamped at the single switch chokepoint, single-writer by the
   `on_cpu`/`I-21` discipline, and **no scheduling decision reads any of
   them** — a property that has been grep-verified twice (prowl-1,
   prowl-5) and must stay true.
@@ -473,9 +539,11 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   and the whole capacity path short-circuits before reading a capacity.
   Its findings were therefore reachable only by reasoning, never by the
   runtime matrix.
-- **`sched_dump_runnable` walks lock-free on purpose.** It is called from
-  the test-fail path, where seeing the thread matters more than a
-  consistent count. It is the instrument that cracked #857.
+- **`sched_dump_runnable` prints at most 16 threads per CPU.** It copies
+  each CPU's trees under that CPU's lock and prints after the unlock (the
+  UART never runs under a run-queue lock), so a longer queue ends in a
+  `+N more` line. It is the instrument that cracked #857; it walked
+  lock-free until 2026-10-22.
 
 ## Provenance
 
@@ -494,4 +562,13 @@ are [[chg-2026-07-05-33-sys-yield]].
 Absorbed `docs/reference/15-scheduler.md` at
 [[chg-2026-08-01-sched-sweep]]. The LINEAGE address-space extraction and
 the execve immediate-install, plus the #214 F1 depth reset, are
-[[chg-2026-08-16-sched-addrspace-install]].
+[[chg-2026-08-16-sched-addrspace-install]]. The resume tail's free of an
+exited user thread, and the per-band counts, are
+[[chg-2026-10-22-thread-model-c1]].
+
+**`sched_take_deferred_preempt` (2026-10-14).** (Not ARCH 8.12's deleted `sched_preempt_point`, which unmasked a window inside a masked syscall body; this one masks.) `preempt_check_irq` from thread
+context: it masks IRQs, runs the same check (scheduler up, a resched pending,
+a valid thread, preempt count 0, not in a syscall body) and restores. It is
+for a preempt hold that drops with IRQs on: the console gate's per-byte hold
+(sub-kernel-halls). An IRQ landing on the next instruction would run the same
+check, so it adds no switch point a caller could not already meet.

@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/VIVARIUM.md", "docs/IMPERIUM-DESIGN.md section 11.3 item 10"]
 created: 2026-08-04
-updated: 2026-10-07
+updated: 2026-11-13
 ---
 ## Purpose
 
@@ -412,34 +412,45 @@ Linux virtualizes this with a pid namespace.
   — saw nothing. The lesson is specific: a resolution test and an
   enumeration test are different tests.
 
-- **The `/ctl/procs` read buffer is half the kernel's, and the comment
-  asserting they match is why nobody noticed.** The buffer is 2048 with
-  the comment *"matches the kernel's DEVCTL_READ_BUF"*; the kernel's is
-  **4096**. It was true when written — the constant went 512 → 2048 at
-  prowl-1, the diorama landed against 2048, and #210 lifted it to 4096 for
-  an unrelated instrument, a change with no reason to open this file.
+- **Membership and the pid list are read per Proc, not from `/ctl/procs`.**
+  The `/ctl/procs` table holds only the rows that fit one 4096-byte
+  page, and its iteration is a pre-order DFS from kproc, so on
+  a busy box the container's subtree could fall past the cut and the
+  member set came out empty (Task #182, behind a 64-entry table). The
+  root's enumeration now lists native `/proc` (`procs::pids`, whole at any
+  size, resumed by pid), and membership is decided from the parent links
+  in each `/proc/<pid>/status`. Resolving one pid walks its links up
+  (`viv_tree_member`): every step must lower the pid, so the walk needs no
+  depth bound, and a link the kernel would not make admits nothing; an
+  ancestor whose status cannot be read admits nothing below it. A pid at
+  or below the runner's is refused on its number, with no read. Listing
+  decides every pid in one ascending pass (`viv_tree_members`): a parent
+  is older than its child, so each pid is decided from its parent's
+  answer, at one status read a pid above the runner however deep the
+  container has made its tree. A walk per listed pid cost pids times
+  depth on every Treaddir. The selftest holds the two forms to one set
+  and counts the reads of each. What is left: resolving a pid above the
+  runner's costs one failed open when no Proc has it and a short walk
+  when a host Proc does, so a container can time which of those pids are
+  alive -- liveness seen, no authority taken. Closing it takes the whole
+  pass for every lookup, or a kernel answer to "is P under R".
 
-  Both consumers ride that window, and the second is the one that matters:
-  the membership reader feeds the container's enumeration *and* per-pid
-  existence. The arithmetic is exact rather than estimated — 29 bytes of
-  fixed separators plus eight fields makes the shortest possible row 43
-  bytes against 1977 usable, an absolute ceiling of 45 rows — so
-  `VIV_PROCS_MAX = 64`, the declared capacity of both the pair table and
-  the member set, is **unreachable by arithmetic**, and would be reachable
-  at the kernel's actual size. The stale mirror is what keeps the declared
-  capacity fictional.
+  **A cut text is no value.** A status is taken with one read into a
+  buffer sized to the kernel's `DEVPROC_READ_BUF` (2048), and nothing ties
+  the two constants. The table readers this replaced showed what a
+  mismatch costs. Until 2026-11-11 their window was 2048 under the comment
+  *"matches the kernel's DEVCTL_READ_BUF"*: true when written, stale since
+  #210 lifted the kernel's to 4096. A table over 2048 bytes ended mid-row,
+  and `57    41    sh ...` cut to `57    4` parsed as pid 57 with parent
+  4, so a host pid joined the member set and resolved in the container's
+  `/proc` (a visibility breach, not an authority one: the kernel still
+  gates every native read; audit round 17 F2). So `parse_kv_dec` reads
+  only lines whose newline arrived, and `deputy_check` refuses an imperium
+  line without its newline: a status cut at `ppid:    4` names no parent,
+  and a caps value cut short cannot read as zero. The selftest carries the
+  cut-status vector (`a cut line parsed as a parent`).
 
-  **The security claim survives**: the kernel callback stops at first
-  overflow and membership only ever adds pids present in the snapshot, so
-  a lost row can only *narrow* the set. "Never the reverse" is correct.
-  The correctness consequence is the worse one, because the kernel's
-  iteration is a **pre-order DFS from kproc**, not a pid scan: the
-  container's rows sit wherever the runner sits in the tree, so a cut
-  landing before that subtree empties the member set entirely — the
-  container's `/proc` shows nothing, including its own siblings, while
-  `/proc/self` keeps working. Task #182.
-
-  **It came with its own control**, 758 lines away in the same file and in
+  **The stale comment came with its own control**, in the same file and in
   the identical idiom: `// matches the kernel's DEVPROC_READ_BUF`, which is
   **correct** — that constant has never moved. Nothing about the writing
   distinguishes the two. The difference is entirely external, which is the

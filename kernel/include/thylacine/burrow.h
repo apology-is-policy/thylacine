@@ -115,7 +115,7 @@ enum burrow_type {
     // BURROW_TYPE_ANON_LAZY — backing is a `length`-byte ANONYMOUS region whose
     // pages are demand-ZEROED one at a time on first touch. The structural twin of
     // BURROW_TYPE_FILE but SIMPLER: there is no backing file, so the fault arm
-    // allocates + zero-fills + installs RW/XN ENTIRELY under vma_lock (no blocking
+    // allocates + zero-fills + installs RW/XN ENTIRELY under as->lock (no blocking
     // read -> no slow path / no pin / no death-interruptible read). `pages` is NULL
     // (no contiguous alloc_pages chunk); the per-page physical pages live in the
     // pagemap `pm` (the SAME field FILE uses), each slot absent until faulted
@@ -166,6 +166,20 @@ enum burrow_type {
     // a shared-memory window is device-passive DATA, not a command/register
     // surface the device interprets.
     BURROW_TYPE_HOSTMEM = 7,
+    // Operator votes 117 + 119 (ARCH 28 I-44 + I-32; VIVARIUM 6.21): the
+    // anonymous memory a fork SHARES -- Linux's MAP_SHARED|MAP_ANONYMOUS and a
+    // shared map of /dev/zero. Backing is ANON_LAZY's (the sparse pagemap, each
+    // page demand-zeroed on first touch); the type differs in what happens at
+    // fork, where the child maps this same Burrow instead of a COW clone, so a
+    // write by either side is the other's. A separate TYPE rather than a flag
+    // because every private-lazy mechanism tests `type == BURROW_TYPE_ANON_LAZY`
+    // (the COW routing, the clone, the swap, the release, the extension, the
+    // populate), so each one refuses this Burrow without having to remember
+    // to. Its pages are never COW-shared (a plain free), never released while
+    // the Burrow lives (I-7: another space may map them), and paid by a payer
+    // record (vote 119: the creating space pays every mint, whoever faults).
+    // Never executable: no path mints it with an X ceiling.
+    BURROW_TYPE_ANON_SHARED = 8,
 };
 
 struct page;
@@ -188,7 +202,7 @@ struct Burrow {
     // #847: serializes the two counts below + the dual-counter free decision
     // against concurrent ref/unref/{acquire,release}_mapping from sibling
     // threads of a multi-threaded Proc. Plain spin_lock (process-context only,
-    // never from IRQ -- matches p->vma_lock). KP_ZERO at create inits it
+    // never from IRQ -- matches p->as->lock). KP_ZERO at create inits it
     // unlocked (SPIN_LOCK_INIT == {0}). A leaf lock: burrow_free_internal runs
     // OUTSIDE it. Lock order (with #844): handle-table lock -> v->lock (a
     // handle_get/dup acquire is under the table lock); never the reverse.
@@ -222,10 +236,10 @@ struct Burrow {
     // the backing Chan is pinned at exec, never re-resolved at fault) and
     // spoor_clunks it in burrow_free_internal on the last unref. `file_offset`
     // is the segment's base byte offset in the backing file; the segment length
-    // is v->size. The cache-key scalars are the executable's file identity
-    // sampled at create — the R-3 Image-cache key AND the coherence token (a
-    // binary atomically replaced bumps qid.vers -> a fresh key; the running
-    // Proc stays pinned to the version it exec'd). `pm` is the sparse per-page
+    // is v->size. `file_devno` and `file_qid_path` name the backing file for
+    // the maps listing; the Image cache keys its own slots (image.c), so a
+    // binary replaced since keys afresh while the running Proc keeps the
+    // Burrow it exec'd. `pm` is the sparse per-page
     // pagemap (B-1a': page_count slots behind a charged, on-touch radix -- an
     // untouched map holds no node; each slot absent until the R-2 fault arm
     // dev->reads that page in); the slots are protected by v->lock
@@ -244,11 +258,35 @@ struct Burrow {
     // disables the bound (a backing Dev with no stat_native: the baked,
     // immutable ramfs -- argued at the image.c stamp site).
     u64               file_limit;   // FILE: backing file size in bytes at create
-    int               file_dc;      // FILE: cache key — backing dc       (sampled at create)
-    u64               file_devno;   // FILE: cache key — backing devno    (sampled at create)
-    u64               file_qid_path;// FILE: cache key — backing qid.path (sampled at create)
-    u32               file_qid_vers;// FILE: cache key — backing qid.vers (coherence token)
-    struct pagemap    pm;           // FILE / ANON_LAZY / CODE: the sparse slot table; not live for other types
+    // FILE: the exec class, fixed at create (the Image key's `exec`). The fault
+    // arm syncs the I-cache for every page filled into an exec-class Burrow,
+    // whichever mapping's fault filled it: a protect can cut an RX mapping
+    // down to R, so the faulting mapping's prot does not say whether some
+    // other mapping of the Burrow executes the page. vma_args_ok refuses an
+    // executable mapping of a Burrow that is not exec-class.
+    bool              file_exec;
+    u64               file_devno;   // FILE: backing devno    (sampled at create)
+    u64               file_qid_path;// FILE: backing qid.path (sampled at create)
+    // Votes 118 + 119 (I-32): the pages of a PRIVATE image (FILE) or of a
+    // shared anonymous Burrow (ANON_SHARED) are their payer's. payer_record
+    // is fixed before the Burrow is published (image_lookup_or_create's
+    // private arm or the cache's bypass; burrow_create_anon_shared) and read
+    // without a lock. The rest
+    // is the payer record, read and written only under g_payer_lock
+    // (burrow.c): payer is the address space charged for every resident
+    // page -- NULL once it has died (lapsed) -- and payer_charge_pages is the
+    // resident count (plus an ANON_SHARED map's nodes, vote 121, plus what a
+    // fill has charged and is installing under its as->lock), which a live
+    // payer has paid exactly. The payer's list of the Burrows it pays
+    // for (AddrSpace.paid_burrows) is what lets its teardown lapse them, so the
+    // pointer never outlives the descriptor it names.
+    bool              payer_record;
+    bool              payer_exempt;
+    u32               payer_charge_pages;
+    struct AddrSpace *payer;
+    struct Burrow    *paid_next;
+    struct Burrow    *paid_prev;
+    struct pagemap    pm;           // FILE / ANON_LAZY / CODE / ANON_SHARED: the sparse slot table; not live for other types
 
     // #131/#132: WHO PAID the I-32 page_count for this region, and how much.
     // A Burrow's `type` tells you the region's SHAPE; it has never told you who
@@ -378,9 +416,6 @@ struct Burrow *burrow_create_anon(size_t size, bool exempt);
 // arch/arm64/fault.c (handling the MMIO PA + device-memory PTE attrs)
 // lands at P4-Ic2.
 struct Burrow *burrow_create_mmio(struct KObj_MMIO *kobj_mmio);
-// Subrange retains the entire parent MMIO claim (including protected holes).
-struct Burrow *burrow_create_mmio_range(struct KObj_MMIO *kobj_mmio,
-                                       u64 offset, size_t length);
 struct Burrow *burrow_create_pci_mmio(struct KObj_PCI *pci, u32 bar,
                                      u64 offset, size_t length);
 // V-2: wrap a subrange of a PCI hostmem BAR in a share-admissible Burrow.
@@ -427,8 +462,10 @@ struct Burrow *burrow_create_dma(struct KObj_DMA *kobj_dma);
 //     — burrow_create_file takes NO ref on any error path.
 // `spoor` should be opened OEXEC (the R-2 fault arm dev->reads it) and is
 // pinned for the Burrow's life (the I-30 "pin at exec, never re-resolve at
-// fault" discipline). The cache-key scalars (dc/devno/qid.{path,vers}) are
-// sampled from `spoor` here — the R-3 Image-cache key + coherence token.
+// fault" discipline). The backing file's devno and qid.path are sampled from
+// `spoor` here, for the maps listing.
+// `exec` is the Burrow's exec class (file_exec): only an exec-class Burrow may
+// be mapped executable, and every page filled into one is I-cache synced.
 //
 // The backing pages are NOT allocated here — they are demand-paged one at a
 // time by the R-2 fault arm into the sparse pagemap (initialized here for
@@ -440,7 +477,8 @@ struct Burrow *burrow_create_dma(struct KObj_DMA *kobj_dma);
 // Returns NULL (taking NO spoor ref) on:
 //   - NULL spoor / corrupted spoor magic, burrow_init not run, length == 0,
 //     length overflow, SLUB OOM, or pagemap OOM.
-struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t length);
+struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t length,
+                                  bool exec);
 
 // #194: `file_limit` sentinel + validity predicate. A limit in the top page's
 // worth of u64 values would wrap the fault arm's round-up, so the predicate
@@ -464,6 +502,14 @@ static inline bool burrow_file_limit_known(u64 lim) {
 // Returns NULL on: burrow_init not run (extincts), size == 0, size overflow, SLUB
 // OOM, or pagemap OOM.
 struct Burrow *burrow_create_anon_lazy(size_t size);
+
+// Votes 117 + 119: burrow_create_anon_shared -- the anonymous Burrow a fork
+// shares (BURROW_TYPE_ANON_SHARED). Allocation is burrow_create_anon_lazy's;
+// the record is set before return, `payer` the creating space (exempt: its
+// I-32 verdict), so the first mapping into that space is a payer mapping.
+// NULL as burrow_create_anon_lazy.
+struct Burrow *burrow_create_anon_shared(size_t size, struct AddrSpace *payer,
+                                         bool exempt);
 
 // I-42 / CL-7k: burrow_create_code — the dual-mappable CODE Burrow, the only
 // backing object from which userspace may hold an executable mapping
@@ -635,6 +681,7 @@ void burrow_unref(struct Burrow *v);
 // burrow_map(Proc*, ...) entry point arrived.
 void burrow_acquire_mapping(struct Burrow *v);
 
+#ifdef KERNEL_TESTS
 // Decrement mapping_count (refcount-only — does NOT remove any VMA).
 // If both counts reach 0, free pages and the struct. Maps to spec's
 // UnmapVmo action. Internal helper used by the VMA layer (vma_free).
@@ -646,6 +693,7 @@ void burrow_acquire_mapping(struct Burrow *v);
 //
 // Was named `burrow_unmap` pre-P3-Db.
 void burrow_release_mapping(struct Burrow *v);
+#endif // KERNEL_TESTS
 
 // #130: the ref-drop primitives, reporting whether THIS drop freed the pages.
 //
@@ -660,7 +708,9 @@ void burrow_release_mapping(struct Burrow *v);
 //
 // The void-returning names above stay as wrappers for the many callers that
 // have no charge to settle.
+#ifdef KERNEL_TESTS
 bool burrow_unref_freed(struct Burrow *v);
+#endif // KERNEL_TESTS
 bool burrow_release_mapping_freed(struct Burrow *v);
 
 // D-3c F1: the DEFERRED free. A teardown under as->lock drops its mapping ref
@@ -730,6 +780,52 @@ struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
                                                        const struct AddrSpace *payer,
                                                        u32 *out_refund);
 
+// Votes 118 + 119: the payer record of a PRIVATE FILE Burrow (ARCH 25.4
+// REVENANT row, the private-page charge addendum) or of an ANON_SHARED one
+// (the LINEAGE row's shared anonymous memory addendum). Every function takes
+// g_payer_lock, a leaf: callable under as->lock or v->lock, never
+// across a sleep.
+//
+// burrow_payer_set: give `v` (FILE or ANON_SHARED) its record and, for a non-NULL `as`, make it
+// the payer (an empty record). Called once, before `v` is published; `as`
+// must have a live owner. A NULL `as` leaves the record lapsed, so the first
+// mint makes its faulter the payer.
+void burrow_payer_set(struct Burrow *v, struct AddrSpace *as, bool exempt);
+// burrow_mint_charge: charge up to `want` pages about to be minted into
+// `v` to its payer, clamped to the payer's headroom. A lapsed record is first
+// handed over to `faulter` (exempt: its I-32 verdict), which is charged the
+// whole residency as well. The cap binds unless both the payer and the
+// faulter are exempt. Returns the pages charged and added to the record, 0
+// when even one is refused (nothing changes then). A caller charges a page
+// right before it installs it, never across a sleep: a charge held across a
+// read would refuse the payer's own concurrent allocations (round 34 F1).
+u32  burrow_mint_charge(struct Burrow *v, struct AddrSpace *faulter, bool exempt,
+                             u32 want);
+// burrow_mint_headroom: how many of `want` such a charge could take now,
+// charging nothing -- what sizes a read-ahead window before its read.
+u32  burrow_mint_headroom(struct Burrow *v, struct AddrSpace *faulter, bool exempt,
+                               u32 want);
+// burrow_mint_refund: take back `pages` charged mints that did not end
+// resident -- from the record and from whoever is the payer NOW (it paid the
+// whole record); a lapsed record refunds nobody.
+void burrow_mint_refund(struct Burrow *v, u32 pages);
+// burrow_record_install: pagemap_install into `v`'s map with the nodes the
+// path needs charged through the record, all of them or none (vote 121), on
+// the same terms as a mint -- so the charge may hand a lapsed record over to
+// `faulter` as a mint's can. Results as pagemap_install's. Every Burrow with a
+// record: ANON_SHARED (vote 121) and a private FILE image (vote 124).
+int  burrow_record_install(struct Burrow *v, struct AddrSpace *faulter, size_t slot,
+                           struct page *pg, bool exempt, struct page **out_winner);
+// burrow_payer_is: is `as` the payer of `v` right now?
+bool burrow_payer_is(struct Burrow *v, const struct AddrSpace *as);
+// burrow_payers_lapse: `as` is dying (its last owner drained it):
+// unlink every record that names it. After this nothing points at `as`.
+void burrow_payers_lapse(struct AddrSpace *as);
+#ifdef KERNEL_TESTS
+u32               burrow_payer_charge_pages_for_test(struct Burrow *v);
+struct AddrSpace *burrow_payer_for_test(struct Burrow *v);
+#endif
+
 // =============================================================================
 // P3-Db: high-level map / unmap into a Proc's address space.
 // =============================================================================
@@ -759,10 +855,10 @@ struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
 // At v1.0 P3-Db, burrow_offset is implicitly 0 (the VMA covers the head of
 // the BURROW). Phase 5+ extends with an explicit offset for shared VMOs.
 //
-// PRECONDITION (#713 / RW-1 C-F2): the caller MUST hold `p->vma_lock` -- this
+// PRECONDITION (#713 / RW-1 C-F2): the caller MUST hold `p->as->lock` -- this
 // is a `p->vmas` mutator (via vma_insert), and every vmas mutator + the
-// demand-page reader serialize on vma_lock for multi-thread-Proc SMP safety.
-// Lock order: vma_lock -> buddy zone->lock. (exec_setup is exempt -- single-
+// demand-page reader serialize on as->lock for multi-thread-Proc SMP safety.
+// Lock order: as->lock -> buddy zone->lock. (exec_setup is exempt -- single-
 // threaded by construction.)
 int burrow_map(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length, u32 prot);
 
@@ -794,9 +890,6 @@ int burrow_map_in(struct AddrSpace *as, bool exempt, struct Burrow *v,
 // every return path. Caller holds as->lock, exactly as for burrow_map.
 int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
                      u32 prot, u64 burrow_offset, struct Burrow **out_free);
-int burrow_map_fixed_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
-                        struct Burrow *v, u64 vaddr, size_t length, u32 prot,
-                        u64 burrow_offset, struct Burrow **out_free);
 
 // B-1a: burrow_protect -- the permission ceiling's one mutation (ARCH 6.5;
 // SYS_BURROW_PROTECT). Move [vaddr, vaddr+length) to `prot` in {none, R, RW}
@@ -819,11 +912,13 @@ int burrow_map_fixed_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
 // burrow_map. Any user mapping the precheck admits, in any region: RELRO lives
 // in the image, thread stacks in the burrow window.
 int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal);
+#ifdef KERNEL_TESTS
 int burrow_protect_in(struct AddrSpace *as, bool exempt,
                       u64 vaddr, size_t length, u32 prot, bool seal);
+#endif // KERNEL_TESTS
 
 // burrow_unmap: remove the VMA at user-VA range [vaddr, vaddr + length)
-// from Proc `p`. Calls vma_remove + vma_free (which calls
+// from Proc `p`. Calls vma_remove_in + vma_free (which calls
 // burrow_release_mapping; mapping_count--).
 //
 // At v1.0 P3-Db, the (vaddr, length) range must match an existing VMA
@@ -842,36 +937,27 @@ int burrow_protect_in(struct AddrSpace *as, bool exempt,
 // suspected AEGIS-256/mallocng corruption class). Idempotent on never-faulted-
 // in pages.
 //
-// PRECONDITION (#713 / RW-1 C-F2): the caller MUST hold `p->vma_lock` (a
+// PRECONDITION (#713 / RW-1 C-F2): the caller MUST hold `p->as->lock` (a
 // `p->vmas` mutator; same discipline as burrow_map).
 int burrow_unmap(struct Proc *p, u64 vaddr, size_t length);
+#ifdef KERNEL_TESTS
+// SYS_BURROW_DETACH's inner (kernel/syscall.c): the CHARGE-SETTLING unmap of an
+// exact burrow-window range -- refunds the recorded payer iff this drop frees the
+// pages. burrow_unmap above settles nothing. 0, or -1 when nothing matched.
+s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
+#endif // KERNEL_TESTS
 
-// burrow_unmap, additionally reporting whether removing this mapping was the
-// drop that freed the Burrow's pages (see burrow_unref_freed above). *out_freed
-// is written on every path, including the -1 ones (false).
-// D-3c F1: `out_free`, when non-NULL, DEFERS the Burrow free: the function
-// removes the VMA + drops the mapping ref under the caller's as->lock but
-// returns the dead Burrow (or NULL) via *out_free instead of freeing it inline;
-// the caller frees it with burrow_free_deferred after the unlock (the FILE arm's
-// spoor_clunk may sleep). NULL keeps the inline free (non-sleeping ANON/CODE/DMA
-// callers via burrow_unmap). *out_free is written whenever it is non-NULL,
-// including the -1 paths (NULL).
-int burrow_unmap_reporting(struct Proc *p, u64 vaddr, size_t length,
-                           bool *out_freed, struct Burrow **out_free);
-
-// The same, against an address space the caller names rather than a Proc's
+// burrow_unmap against an address space the caller names rather than a Proc's
 // current one: a caller that resolved the space under g_proc_table_lock and
 // holds its lock keeps working on THAT space after an exec swaps the Proc's
 // pointer. Caller holds as->lock.
-int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t length,
-                              bool *out_freed, struct Burrow **out_free);
 int burrow_unmap_in(struct AddrSpace *as, u64 vaddr, size_t length);
 
 // =============================================================================
 // Overcommit / I-32: lazy-anon decommit + resident-page accounting (ARCH §6.5).
 // =============================================================================
 
-// burrow_decommit_in: release the resident pages backing [vaddr, vaddr+length)
+// burrow_decommit: release the resident pages backing [vaddr, vaddr+length)
 // WITHOUT removing any mapping — the madvise(MADV_DONTNEED) analog
 // (SYS_BURROW_DECOMMIT). B-1a': the range may span SEVERAL mappings (a protect
 // cuts a reservation into pieces, and Linux's madvise spans VMAs), and every
@@ -897,8 +983,15 @@ int burrow_unmap_in(struct AddrSpace *as, u64 vaddr, size_t length);
 // ANON_LAZY Burrow), so the take is race-free; free_pages runs under as->lock
 // (the established attach/unmap order), never under v->lock. Lock order
 // as->lock -> v->lock for the per-slot take.
-int burrow_decommit_in(struct AddrSpace *as, u64 vaddr, size_t length);
 int burrow_decommit(struct Proc *p, u64 vaddr, size_t length);
+
+// burrow_dontneed: the phenotype's madvise(MADV_DONTNEED) (votes 117 + 119;
+// VIVARIUM 6.21). burrow_decommit, except that a shared anonymous mapping in
+// the range is admitted too, and only unmapped: its pages stay in the Burrow
+// (another space may map them, I-7), its leaves are refunded if this space is
+// not the payer, and the next touch reads what is there -- Linux's zap. Same
+// errnos, same precondition.
+int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 
 // The per-mapping half of the above, for vma.c's range detach: release the
 // resident slots of ONE plain ANON_LAZY mapping `v` over [lo, hi) (within it;
@@ -908,11 +1001,13 @@ struct Vma;
 u32 burrow_release_lazy_range_in(struct AddrSpace *as, const struct Vma *v,
                                  u64 lo, u64 hi);
 
+#ifdef KERNEL_TESTS
 // burrow_lazy_resident_count: the number of resident (faulted-in, not-decommitted)
-// pages in a BURROW_TYPE_ANON_LAZY Burrow — O(1) since B-1a' (the pagemap keeps
+// pages in a lazy Burrow (ANON_LAZY, CODE or ANON_SHARED) — O(1) since B-1a' (the pagemap keeps
 // the count). Read under v->lock (lock order as->lock -> v->lock; the caller
-// holds as->lock). Returns 0 for a NULL / corrupted / non-ANON_LAZY Burrow.
+// holds as->lock). Returns 0 for a NULL / corrupted / other-type Burrow.
 u32 burrow_lazy_resident_count(struct Burrow *v);
+#endif // KERNEL_TESTS
 // burrow_lazy_footprint: resident pages PLUS the pagemap's node pages -- what a
 // clone charges its address space for (the nodes are real pages the address
 // space holds; they are uncharged again by the takes that empty them).
@@ -968,7 +1063,7 @@ size_t burrow_backing_pages(size_t size);
 // refcount is unchanged.
 //
 // PRECONDITIONS (see kernel/burrow.c for the cross-Proc #847 proof + lock
-// order): the caller MUST hold `dst->vma_lock` (a dst->vmas mutator, the same
+// order): the caller MUST hold `dst->as->lock` (a dst->vmas mutator, the same
 // #713 / RW-1 C-F2 discipline as burrow_map) AND MUST guarantee `v` stays live
 // across the call (a held ref, or a higher-level lock excluding a concurrent
 // teardown to {h:0,m:0} -- the Weft-6 caller serializes the data-fid open
@@ -995,6 +1090,7 @@ int    burrow_mapping_count(const struct Burrow *v);
 // snapshot, not two separately-ACQUIRE'd loads). Non-const: it locks.
 int    burrow_total_refs(struct Burrow *v);
 
+#ifdef KERNEL_TESTS
 // Cumulative diagnostic counters. Tests use these to verify lifecycle
 // transitions:
 //   - burrow_total_created increments on every successful burrow_create_anon.
@@ -1003,7 +1099,6 @@ int    burrow_total_refs(struct Burrow *v);
 u64 burrow_total_created(void);
 u64 burrow_total_destroyed(void);
 
-#ifdef KERNEL_TESTS
 // REVENANT R-1 test hooks — exercise the FILE-Burrow lifecycle (the
 // resident-page free) in isolation, before the R-2 fault arm exists to
 // populate slots. Returns the FILE Burrow's page_count; extincts on a
@@ -1018,7 +1113,8 @@ void   burrow_file_install_page_for_test(struct Burrow *v, size_t idx);
 struct page *burrow_file_slot_for_test(const struct Burrow *v, size_t idx);
 // Overcommit: the page resident in an ANON_LAZY Burrow's pagemap at idx (NULL if
 // not faulted in / decommitted / out of range) -- lets the lazy-fault tests verify
-// the demand-zero install + the decommit release. Extincts on a non-ANON_LAZY Burrow.
+// the demand-zero install + the decommit release. Extincts on a Burrow that is
+// not ANON_LAZY, CODE or ANON_SHARED.
 struct page *burrow_lazy_slot_for_test(const struct Burrow *v, size_t idx);
 #endif
 

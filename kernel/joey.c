@@ -149,6 +149,7 @@ static void joey_thunk(void *arg) {
     // decides per perm_flags) -- I-2 untouched; CONSOLE_TRUSTED stays
     // console-attach-only so I-27 is untouched.
     proc_mark_may_post_service(p);
+    proc_mark_session_registry(p);
 
     // 2B-F3: publish this Proc as init -- the orphan-adopter (ARCH section
     // 7.9 step 6: orphans reparent to init; kproc is only the pre-init
@@ -180,7 +181,8 @@ static void joey_thunk(void *arg) {
 
     if (rc != 0) {
         uart_puts("  joey: exec_setup failed rc=");
-        uart_putdec((u64)rc);
+        if (rc < 0) uart_puts("-");
+        uart_putdec(rc < 0 ? (u64)-(s64)rc : (u64)rc);
         uart_puts("; exits(fail-exec)\n");
         exits("fail-exec");
     }
@@ -429,14 +431,15 @@ void joey_run(void) {
     // CAP_LOCK_PAGES + CAP_CSPRNG_READ to /sbin/corvus (and similarly
     // delegated caps to future child Procs). Plain rfork() would give
     // joey CAP_NONE; spawn-with-caps's AND would then return 0 for
-    // every cap bit. rfork_with_caps(CAP_ALL) gives joey the full v1.0
-    // capability ceiling so it can grant any subset to children. This
-    // matches the production-init pattern: joey is the trusted
-    // delegate that distributes caps per child's role.
-    int pid = rfork_with_caps(RFPROC, joey_thunk, &args, CAP_ALL);
+    // every cap bit. CAP_ALL gives joey the full v1.0 capability ceiling
+    // so it can grant any subset to children. This matches the
+    // production-init pattern: joey is the trusted delegate that
+    // distributes caps per child's role. rfork_init also makes joey pid 1.
+    int pid = rfork_init(joey_thunk, &args, CAP_ALL);
     if (pid < 0) {
-        extinction("joey: rfork_with_caps(RFPROC, joey_thunk) failed");
+        extinction("joey: rfork_init(joey_thunk) failed");
     }
+    if (pid != PROC_ID_INIT) extinction("joey: init is not pid 1");
 
     // #94: wait for joey BY PID. When joey exits early its daemon children
     // (stratumd / corvus / ptyfs / diorama / aurora) re-parent to kproc --

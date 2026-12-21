@@ -3,14 +3,24 @@ id: sub-kernel-mm-phys
 type: sub
 parent: moc-kernel-memory
 title: "The page allocator — phys bootstrap, buddy, per-CPU magazines"
-code: ["mm/phys.c", "mm/phys.h", "mm/buddy.c", "mm/buddy.h", "mm/magazines.c", "mm/magazines.h", "kernel/include/thylacine/page.h"]
+code: ["mm/phys.c", "mm/phys.h", "mm/buddy.c", "mm/buddy.h", "mm/magazines.c", "mm/magazines.h", "kernel/include/thylacine/page.h", "kernel/test/test_phys.c"]
 audit: hard
 guarded-by: [inv-i32]
-validated-by: [gate-smp, spec-capacity]
-locks: [lock-buddy-zone]
+validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
+locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-10-07
+updated: 2026-11-12
 ---
+
+## Shared-memory accounting review
+
+The user-pool charge applies to alloc_user_pages/PG_USER backing. The current
+DMA weave/GPU BO constructor dma_create_body uses raw alloc_pages, so those
+buffers are not included by that tag path. The proposed durable-account and
+reserve-classification replacement is in docs/SHARED-MEMORY-ACCOUNTING.md;
+it is an approved design, not installed enforcement. Existing pool semantics and
+the separate shared-map floor remain in force.
+
 ## Purpose
 
 Every physical 4 KiB frame that is not the kernel image, the
@@ -46,19 +56,39 @@ table lists it as a trigger surface in its own right.
   parking test otherwise left the pool full for the rest of the boot. `capacity_set_reclaim(fn)`
   registers the reclaim step the allocator tries before refusing (the Image
   cache's `image_cache_reclaim`; the round-2 close, below).
+- `capacity_charge(npages, exempt)` / `capacity_uncharge(npages)` -- the
+  pool's charge alone, for user-owned kernel memory that is not a user page
+  (thread-model C6: a non-kproc thread's stack block and slot,
+  `THREAD_POOL_PAGES`, [[sub-kernel-thread]]). The same bound, the same
+  exempt rule and the same reclaim-then-refuse as `alloc_user_pages`, which
+  now calls it; false with nothing charged on a refusal. The owner keeps the
+  count and returns it exactly once. Same calling context as
+  `alloc_user_pages`.
 - `kpage_alloc`/`kpage_free` — single-page convenience returning a
   **direct-map KVA** (P3-Bb; `pa_to_kva`/`kva_to_pa` round-trip).
 - `phys_init()` — discover RAM, compute the FIVE reservations
   (low-firmware, kernel image, struct-page array, DTB, initrd),
   sort + verify disjoint (F29/F34 — a Pi-5-shaped DTB landing inside
   the ~96 MiB struct-page claim would otherwise be silently zeroed),
-  free the gaps, init magazines, then **#808**: page-map the buddy
-  direct map to L3 granularity while still single-CPU and IRQ-masked
-  — after which runtime kstack-guard flips only toggle present L3
-  leaves, never a break-before-make, eliminating the #806 IRQ-during-
-  BBM race for the buddy zone by construction.
-- Diagnostics: total/free/reserved pages, the #808 table-page cost,
-  `phys_zone_bounds`.
+  free the gaps, init magazines. It does not touch the direct map: the
+  zone keeps the blocks `build_page_tables` gave it, and nothing writes a
+  direct-map leaf at runtime (since 2026-11-03; [[sub-kernel-mmu]] has the
+  history of the boot-time page map this replaced).
+- Diagnostics: total/free/reserved pages, and the tests' `phys_zone_bounds`.
+- `phys_pa_is_ram(pa)`: whether an address lies in the zone, the RAM the
+  allocator manages, reservations included. Every page the allocator hands out
+  is in the zone and has a writable direct-map alias (the blocks are never
+  demoted or re-permissioned); the reservations are in the zone too, and of
+  those the kernel image's text and read-only data are mapped read-only and its
+  guard pages not at all. The cross-Proc copy asks it before making a kernel
+  pointer from a user leaf's address, because a device's registers are outside
+  the zone and have no alias ([[sub-kernel-mmu]]).
+- `phys_range_touches_ram(pa, size)`: whether a range shares a byte with the
+  memory bank the DTB names, which is the zone plus whatever the direct map's
+  8 GiB cap left out above it. `kobj_mmio_create` asks it, so that no device
+  window lies over that bank ([[sub-kernel-hwcap]]). The DTB parser reads one
+  bank; a machine with a second one is not covered, here or anywhere else in
+  the allocator.
 
 ## Mechanism
 
@@ -82,26 +112,31 @@ a corrupted `page->order` would walk past the free-list array).
 
 **Magazines** (#807, [[chg-2026-05-31-807-magazines]]): 16-entry
 per-CPU stacks at orders 0 and 4 KiB/2 MiB, half-fill hysteresis
-(refill/drain to 8). The fast path is IRQ-masked
-(`spin_lock_irqsave(NULL)` — bare mask, no lock): the mask pins the
-CPU identity across `my_cpu()` → pop/push and makes the set
+(refill/drain to 8). The fast path is IRQ-masked, then takes the
+set's own lock ([[lock-magazine-set]], since 2026-10-21): the mask
+pins the CPU identity across `my_cpu()` → pop/push and makes the set
 non-reentrant (IRQ-context allocs can't re-enter; preemption is
-IRQ-driven so no mid-op migration). Pre-#807 `NCPUS` was 1 — every
+IRQ-driven so no mid-op migration); the lock excludes a peer CPU
+draining the set, which the mask cannot. Pre-#807 `NCPUS` was 1 — every
 CPU shared one set and raced the non-atomic `count` RMW, the SMP
 double-alloc. The count-corruption `ASSERT_OR_DIE` is the loud
 regression guard. `my_cpu()` is `MPIDR_EL1.Aff0` clamped to range —
 the kernel-wide dense-Aff0 assumption ([[fnd-807-f1]],
-[[seam-sparse-mpidr]]: a clustered SoC folds two CPUs onto one slot
-and reopens the shared-set race; the Lazarus canonical map is the
-fix, uniformly with sched/gic/fault/halls).
+[[seam-sparse-mpidr]]: a clustered SoC folds two CPUs onto one slot;
+the set's lock keeps that correct but contended, and sched/gic/fault/
+halls have no such lock, so the Lazarus canonical map is still the
+fix, uniformly).
 
 Refill and drain call `buddy_alloc`/`buddy_free` **once per page** —
 the buddy lock is taken 8 times per boundary crossing, not once per
 batch. The bulk-op under one hold is the named lift
 ([[seam-buddy-bulk-op]]).
 
-`magazines_drain_all` is **quiescent-only** — it walks peer CPUs'
-sets with no coordination; test-harness and shutdown use only.
+`magazines_drain_all` (tests build only) drains every CPU's set, each under its own lock,
+so it is safe while peers allocate. It does not give a stable global
+count: a peer may refill its set the moment the drain lets go.
+
+**The account ledger (MM-1).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
 
 ## Data structures
 
@@ -164,10 +199,10 @@ Magazine pages in the stack carry `flags = 0` — deliberately NOT
 `zone->lock` ([[lock-buddy-zone]]) is irqsave and a deep leaf — held
 across split/merge only, never across anything that allocates or
 sleeps. Order: bare-IRQ-mask → zone (magazines), kmem-cache →
-zone (SLUB slab ops), `vma_lock` → zone (demand paging), larder leaf
-→ buddy (page-buffer frees). The #808 boot page-map runs before
-`smp_init` under a full mask, so its block→table demotes race
-nothing.
+zone (SLUB slab ops), `as->lock` → zone (demand paging), larder leaf
+→ buddy (page-buffer frees). `phys_init` runs before `smp_init` under a
+full mask and writes the zone bounds once, so `phys_pa_is_ram` reads them
+without a lock.
 
 The user pool's counter (`g_user_pool_charged`, B-1a') is under no lock
 at all: `pool_charge` is a CAS that re-decides on failure (a non-exempt
@@ -185,8 +220,9 @@ None numbered — deliberately recorded as such (the honest analog of
 [[inv-i17]]'s prose strength). The nearest obligations: the F5
 `dsb ish` underwrites the cross-CPU zero-visibility that the I-13
 kernel/user info-leak arguments assume (no inv-i13 note exists yet —
-that surface is unswept), and the #808 page-map is what makes the
-kstack-guard path BBM-free. Validated by the boot smoke
+that surface is unswept). The direct map is no longer this subsystem's
+to change: kernel stacks live in a range of their own and their guards are
+never direct-map leaves ([[sub-kernel-mmu]]). Validated by the boot smoke
 (alloc/free/drain round-trip to an exact free count), the suite under
 UBSan, and the multi-boot SMP gate.
 
@@ -227,8 +263,11 @@ total - reserve`, both u32 pages (clamped at 16 TiB); a second call, or a
 machine that leaves no pool, extincts; until it runs the pool reads 0 and
 refuses every non-exempt charge -- the fail-closed reading of "not sized
 yet". 256 MiB is the TCB's measured ceiling with headroom: the Larder
-caches at most 128 MiB, the DMA envelope 64 MiB, then the slabs, the kernel
-stacks and the direct map's tables; the Image cache is NOT in it -- its
+caches at most 128 MiB, the DMA envelope 64 MiB, then the slabs, kproc's
+kernel stacks and the stack cache (512 KiB), and the kernel stack range's L3
+tables, which a burst of threads leaves behind at one per 64 stacks, so at most
+1/320 of the pool, until reboot; the direct map's tables are in the image and
+ask the reserve for nothing; the Image cache is NOT in it -- its
 pages are pool memory, reclaimed under pressure (below). The 2 GiB CI guest
 reads 65536 / 458752
 (`capacity.default_is_ram_minus_reserve` pins it and asserts the facts a
@@ -268,11 +307,15 @@ fault (`FAULT_UNHANDLED_USER` -> `snare:segv`) of the Proc that asked,
 never a bystander. `/ctl/memory` publishes `reserve` / `pool` / `charged`
 ([[sub-kernel-devctl]]).
 
-**What the pool does not count**: kernel stacks (with at most 32 cached
-between threads, 1 MiB, [[sub-kernel-thread]]), slabs, the direct-map
+**What the pool does not count**: kproc's kernel stacks and the stacks cached
+between threads (at most 32, 1 MiB, [[sub-kernel-thread]]), slabs, the direct-map
 tables, DMA buffers ([[inv-i34]]'s allowance), the per-space L0 root
-(bounded by the Proc axes like a kernel stack) -- the kernel memory the
-reserve exists for. The Image cache's FILE pages ARE counted (they are user
+(bounded by the Proc axes) -- the kernel memory the reserve exists for. A user
+Proc's thread is NOT reserve memory since thread-model C6: its stack block and
+slot are charged through `capacity_charge` at create and returned at its
+reaper or its free (ARCH 7.3.5), so a thread bomb meets the pool's bound, not
+the reserve's; an exempt Proc's threads are counted and never refused, as
+its pages are. The Image cache's FILE pages ARE counted (they are user
 memory), and since the round-2 close they are also CHARGED -- to each
 address space that maps them, per leaf installed (`addrspace_charge_file`,
 [[sub-kernel-fault]]; refunded per leaf cleared, [[sub-kernel-vma]]), so a
@@ -295,7 +338,8 @@ used IDLE entries -- one handle (the cache's), no mapping, resident pages --
 of their pages (`burrow_image_strip`, [[sub-kernel-burrow]]) and leaves
 them cached and empty for the next mapper to page in again: Plan 9's
 `imagereclaim` when the page pool runs low, Linux's page cache giving way
-to anonymous demand. It runs in the allocating context, under whatever that
+to anonymous demand. A thread create reaches it too, through
+`capacity_charge`, holding no lock. It runs in the allocating context, under whatever that
 holds (`as->lock` for a fault or an attach), takes `g_image_lock` -> the
 victim's `v->lock` -> the buddy, and allocates nothing; no allocator caller
 holds any of those (the pagemap allocates its nodes outside `v->lock`; the
@@ -325,9 +369,11 @@ skipped).
   by the F3 cap's reach argument; raising the cap requires extending
   `l1_directmap` FIRST, and at any `mem_base != 1 GiB` bringup the
   cap must become absolute ([[seam-mm-directmap-cap-absolute]]).
-- The magazine fast path's soundness is the MASK, not a lock — any
-  path that touches `g_percpu` without it (or from a peer CPU, as
-  `magazines_drain_all` does) must prove quiescence.
+- The magazine fast path's soundness is the mask PLUS the set's lock:
+  the mask pins the CPU and excludes same-CPU IRQ re-entry, the lock
+  excludes a peer. Any path that touches `g_percpu` holds that set's
+  lock; a peer-CPU touch under the mask alone is the October 21 defect
+  (below).
 - `mag_alloc`/`mag_free` init page fields OUTSIDE the critical
   section — correct only while the page is private to the caller;
   a future shared-magazine design loses that.
@@ -360,8 +406,18 @@ teardown test hit it, and the only reason a working mechanism did not get
 theory.
 
 `magazines_drain_all()` before each sample makes the figure a true total
-again. Measured with the drain in place: the private teardown returns one
+again, provided no peer refills a set between the drain and the sample (the
+drain is safe at any time, but it is not a measurement; see October 21). Measured with the drain in place: the private teardown returns one
 page, the shared teardown returns zero.
+
+**It reads short too.** A refill moves 8 pages out of the buddy, so an exact round
+trip with no drain reads 8 short on a kernel with no leak when the test's CPU starts
+with an empty magazine: forcing that gave `free_before=487439 free_after=487431`, with
+the leak test's message. One boot's suite likely died this way (2026-11-02; that boot
+printed no numbers). The kernel tests' exact round trips use `test_free_pages_settled`,
+which drains and reads until two reads agree, so a peer's refill during a walk does not
+count and a real leak still reads short. A peer holding a page across a test still does;
+only stopping the peers would remove that. `test_burrow` keeps its raw read and a stated slop.
 
 **The earlier draft of the same test was worse — it passed.** It asserted
 on `PG_FREE`, which is unusable here because the buddy's coalesce anchors
@@ -418,4 +474,71 @@ P3-Bb direct map / P3-Bda / P4-E initrd →
 [[chg-2026-08-16-page-cow-share]] (the pad spent, and the
 order-0 instrument trap) →
 [[chg-2026-09-23-b1a-prime-capacity]] (the user pool, physical:
-`alloc_user_pages`, `PG_USER`, the return at `free_pages`).
+`alloc_user_pages`, `PG_USER`, the return at `free_pages`) →
+thread-model C6, 2026-10-27 (`capacity_charge` / `capacity_uncharge`: user
+threads' kernel memory joins the pool).
+
+## October 21: each CPU's magazine set gets its own lock (Corona)
+
+Until now the fast path's only exclusion was the IRQ mask, and
+`magazines_drain_all` was documented quiescent-only. The in-kernel suite
+did not honour that: 21 test call sites drain after `smp_init`, with
+kthreads runnable on peer CPUs. A host model of the real bodies under
+ThreadSanitizer (2026-10-07, `work/oct5-as-r9/mag-double`) produced 7575
+silent double allocations with the #807 count guard never firing, because
+the count stays in range while a drain and a push or pop interleave.
+
+The operator chose a per-CPU lock (vote, 2026-10-21) over an IPI-per-CPU
+drain and over a test-only stop-the-world. `struct percpu_data` carries a
+spinlock. `mag_alloc` and `mag_free` mask IRQs, pick the local set with
+`my_cpu()`, then take its lock. `magazines_drain_all` takes each set's
+lock in turn, irqsave. Lock order: magazine lock, then zone lock; no
+path holds two magazine locks ([[lock-magazine-set]]). This is the
+heritage design: illumos kmem's per-CPU cache takes `cc_lock` on every
+alloc and free, and Linux's per-CPU page lists gained a per-CPU spinlock
+in 2022 for remote draining. ARCH 6.3 now says the hot path takes no
+SHARED lock, instead of "lock-freedom".
+
+The witness is `tools/test-magazines.py`: the actual bodies and structs,
+extracted, under TSan, with three CPUs churning their own sets and a
+fourth draining. Clean: no race report, no page handed to two owners,
+every page back in the zone exactly once. Three mutants each drop one
+side's lock (the drain's, the alloc's, the free's) and must draw a race
+report, and the same model on the pre-lock `magazines.c` (pinned at
+b057de8eb) must fail; `--mutants` runs all five legs ([[gate-magazines-tsan]]).
+Its guest twin, `phys.drain_meets_live_owners`, drains while three kthreads
+churn their own sets, each stamping every page it holds and checking the
+stamps before freeing them; a drain that freed a page its owner was popping
+would let a second owner overwrite the stamp. Each owner is placed on one
+of the drainer's peers with `ready_on` and woken by IPI: in-kernel tests
+send no idle-peer IPIs, and `sched()` steals only onto an empty tree, so a
+`ready()`d owner runs on the drainer's own CPU. Its first run did exactly
+that and never met its premise, a drain while an owner reports another
+CPU, which the test asserts before the stamps. The owners churn until the
+drainer releases them, which it does once 64 of its drains have each begun
+while at least one owner last reported a CPU other than the drainer's. A fixed iteration count is not enough,
+because nothing orders one kthread's first instruction before another's
+last: the owners can finish before the first drain. An owner's floor is
+4000 iterations; one never released ends five seconds after its first run,
+by the clock and not by a count, so a drainer that never comes fails the
+test (`the drainer never drained`) inside the boot's timeout on any
+emulator instead of hanging it. A failure prints how long after the owners
+were placed the first drain came (with no drain, how long the drainer
+waited) and how many context switches the placing CPU made meanwhile; both
+origins are read before the first owner can run. With one CPU there is nothing to hold: an
+owner runs only when the drainer yields, after its first drain.
+
+The evidence of 2026-10-22, at 7062e8926, is for the test as it stood before
+its release gate and its owners' clock. On each of the three sabotaged trees
+(the pre-lock bodies, the drain unlocked, the alloc unlocked) the twin died
+before any stamp was checked: a page freed into the buddy twice is still
+linked after its first pop clears its links, so a later refill's pop in
+`buddy_alloc`, under an owner's `mag_alloc`, writes through NULL. On the
+locked tree it passed in every gate leg (CONTROL, CONTROL-Q and UBSan
+1901/1901; SMP five configurations of ten boots each). The kill is evidence
+only beside that pass, since the criterion admitting a fault was widened
+after the first run that showed one.
+
+The drain is now safe, not a measurement: the Loom private fixture's
+unpinned-reap release witness stays removed, because it needs a stable
+global count, which a production counter would give and a drain cannot.

@@ -10,8 +10,18 @@ validated-by: [spec-death-wake, gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-10-19
+updated: 2026-11-14
 ---
+## Session registry retirement
+
+`srv_proc_exit_notify` marks the Proc posting latch closed and detaches its
+registry memberships under the posting lock. It then tombstones matching
+services and drops covering refs outside that lock. Concurrent posting must
+finish its reserve/install/commit before this detach, or observe the closed
+latch and fail. Repeated notification is empty; proc_free covers paths that
+skip ordinary exits. Neither the mutable namespace nor boot-only scanning
+decides which registries are drained.
+
 ## Purpose
 
 Terminating a Proc is a **cascade, not a call**. No Thread is ever torn down
@@ -33,12 +43,12 @@ consequence of getting it wrong is a hang rather than a crash.
 
 | Entry | Caller state | Effect |
 |---|---|---|
-| `exits(msg)` | the Proc's own thread | terminate the *program*; with live peers, routes through the group cascade then self-exits |
+| `exits(msg)` | the Proc's own thread | terminate the *program*; with live peers, routes through the group cascade then self-exits; a thread another thread's exec has doomed leaves alone |
 | `thread_exit_self()` | any thread | terminate *this Thread*; the last live one out zombies the Proc |
 | `exits_signalled(sig, msg)` / `exits_note(name)` | the Proc's own thread | as `exits`, but a death by note: status 1 and the note's POSIX signal recorded (gcpark-b); `exits_note` on a name with no signal is an extinction |
 | `proc_group_terminate(p, sig, msg)` | **holds [[lock-proc-table]]** | flag + wake + kick; does **not** wait; `sig` is the death signal the claim records (0 for an exit) |
-| `el0_return_die_check()` | at every return-to-EL0 | if flagged, `thread_exit_self()` (noreturn) |
-| `proc_fault_terminate(name, addr)` | EL0 unhandled fault; a snare death a Proc chooses for itself (`SYS_POSTNOTE`'s self arm, the phenotype's `kill`; `addr` is then the SVC's ELR) | diagnose (`user fault:`, the line the gates watch) + `exits_note(snare:*)`; noreturn |
+| `el0_return_die_check()` | at every return-to-EL0 | if flagged, or another thread's exec holds the Proc, `thread_exit_self()` (noreturn); if the Proc's death is committed (ARCH 8.8.2), `exits_note()` of the note it names |
+| `proc_fault_terminate(name, addr)` | EL0 unhandled fault; a snare death a Proc chooses for itself (`SYS_POSTNOTE`'s self arm, the phenotype's `kill`; `addr` is then the SVC's ELR) | diagnose (`user fault:`, the line the gates watch; it ends `-- terminating thread (an exec holds the Proc)` for a doomed thread) + `exits_note(snare:*)`; noreturn |
 
 `proc_group_terminate`'s lock precondition is not stylistic: the cascade
 walks `p->threads`, and that list is mutated only under the table lock, so a
@@ -65,9 +75,9 @@ that michael can abdicate/log out and cora can log in afterward.
    "killgrp the driver" revoke-then-terminate atomically, so an in-flight
    `SYS_*_CREATE` observes `revoked` at its commit re-check.
 2. CAS `group_exit_msg` (RELEASE, first msg wins).
-3. Wake, in two passes: `torpor_wake_all_for_proc` for futex sleepers, then
-   the **#811 universal death-wake** — walk `p->threads`, take each peer's
-   `wait_lock`, read `rendez_blocked_on`, `wakeup()` it.
+3. Wake: the **#811 universal death-wake** — walk `p->threads`, take each peer's
+   `wait_lock`, read `rendez_blocked_on`, `wakeup()` it. A futex sleeper is reached
+   this way too, on its private rendez.
 4. `smp_resched_others()` so a peer running at EL0 on another CPU traps to
    its IRQ-from-EL0 die-check without waiting for a tick. The periodic
    timer is the floor if the IPI is missed.
@@ -113,20 +123,25 @@ exit and a kill alike:
   its mount ref at its own exit). It is kernel-driven session-*lifecycle*
   termination, not a userspace cross-Proc kill — login lacks CAP_KILL by design,
   so I-26 is untouched. Its isolation (only genuine session members match) rests
-  on pids never recycling (`g_next_pid` is monotonic + extincts at INT_MAX); the
+  on pids never recycling (`proc_id_alloc`'s one id space is monotonic and
+  refuses past `PROC_ID_LAST`; an exec moves a pid between threads of one Proc,
+  never to another, [[sub-kernel-proc]]); the
   legate it mirrors keys on a dedicated non-reusable `legate_scope_id` instead —
   an implicit-vs-local dependency recorded at `session_hangup_cb` (arm-6 audit F1);
 - clearing `g_console_owner`, `g_console_trusted_proc`, `g_console_renderer`
   and `g_init_proc` if this Proc held them, so none ever dangles;
 - the graphical seat's three arms, before the trusted-proc clear: the seat
-  SERVICE's death fails the seat; the compositor CLIENT's death fails it only
+  SERVICE's death fails the seat and then returns it to NORMAL at a new generation, since nothing
+  replaces the service ([[dec-2026-10-29-seat-service-death]],
+  [[dec-2026-11-02-seat-failure-retires-generation]]); the compositor CLIENT's death fails it only
   mid-episode and otherwise just clears the slot; corvus's death fails it when
   an episode is in progress. A seat failure closes a console episode only when
   the seat opened it ([[sub-kernel-proc]]). The client and service arms are
   driven through this chokepoint by REAL deaths (an `rfork` child takes the
   role, an episode opens over it, it exits and is reaped):
-  `cons.graphical_seat_deadline_and_death` and
-  `cons.graphical_seat_service_death`;
+  `cons.graphical_seat_deadline_and_death`,
+  `cons.graphical_seat_service_death` and
+  `cons.graphical_seat_service_death_grant`;
 - the POSIX 2.4.3 orphan rule, **before** the reparent (the children list is
   consumed there) — [[sub-kernel-jobctl]] owns it, and the ordering is the
   whole trick: it asks "orphaned once I am gone" while the answer is still
@@ -156,7 +171,7 @@ exit and a kill alike:
 
 The wake-under-lock is the R5-H F75 close: between releasing the lock and
 waking, the parent could be reaped and freed by the *grandparent*'s
-`wait_pid`, and the wake would touch freed memory.
+`wait_pid_for`, and the wake would touch freed memory.
 
 **A peer Thread's own exit carries the pthread-join wakeup.** `thread_exit_self`
 runs `thread_clear_child_tid_handoff` before it departs: if the Thread registered
@@ -168,8 +183,8 @@ the last one out (that one additionally zombies the Proc through the chokepoint
 above). An unmapped or unwritable tidptr **silently skips** both the store and the
 wake — via the `uaccess_store_u32` fixup ([[sub-kernel-uaccess]]) — rather than
 extincting: a departing Thread must not be able to crash the box with a bad address
-it registered earlier. The departed Thread itself is freed later, by its Proc's next
-thread create or by `wait_pid` ([[sub-kernel-thread]], a thread's end of life).
+it registered earlier. The departed Thread itself is freed by the resume path of its
+last switch-out ([[sub-kernel-thread]], a thread's end of life; [[inv-i48]]).
 
 **The exit byte is the real one now (#91).** The ZOMBIE chokepoint captures
 `exit_status` **verbatim** — the byte a userspace `t_exits(42)` or a phenotype
@@ -209,8 +224,8 @@ Witnesses: `proc.wait_packed_signalled`, `proc.group_claim_decides_signal`,
 **A late `exits()` leaves as a peer (I-24).** The group's status is decided
 once, by the first claim. A thread that reaches `exits_code` after
 `group_exit_msg` is set -- an `exit_group` or kill it had not yet seen, or a
-fault it took while the group was dying -- finds the claim under
-`g_proc_table_lock` and leaves through `thread_exit_self`, as a peer does, so
+fault it took while the group was dying -- finds the claim under the Proc's
+thread lock and leaves through `thread_exit_self`, as a peer does, so
 the last thread out reaps with the claimed `exit_status`. `exits_code`'s own
 last-thread path used to record its code and msg over the claim. B-2c's
 `ls-jsc` showed the trigger (a JIT thread's page-in abandoned by jsc's own clean
@@ -222,7 +237,7 @@ same hold as the `PROC_FLAG_EXIT_CLOSING` mark, so a kill lands either before it
 (it forces the close, and the exit keeps its own status, Linux's `PF_EXITING`
 shape). `thread_exit_self`'s last-out follows the same rule
 ([[dec-2026-10-13-exit-wins-final-close]]): it reads the claim when it decides
-it is the last thread, under `g_proc_table_lock`, and publishes
+it is the last thread, under the Proc's thread lock, and publishes
 `PROC_FLAG_EXIT_CLOSING` in the same hold before it unlocks for the close; with
 no claim, the `SYS_THREAD_EXIT` convention (status 0, "ok") stands, and a later
 kill only forces the close. It used to read the claim after the close, so a kill
@@ -240,19 +255,51 @@ Witnesses of the claim itself: `proc.exits_in_dying_group_keeps_group_status`,
 `proc.fault_in_dying_group_keeps_group_status`. The fault side, which stopped
 the false `snare:bus` itself, is [[sub-kernel-fault]]'s `FAULT_USER_DYING`.
 
+**A doomed thread leaves alone (thread-model C5, operator vote 2026-10-26).**
+While another thread's exec holds the Proc (`Proc.exec_task`, ARCH 7.3.3,
+[[sub-kernel-proc]]), every thread but the execer is doomed:
+`proc_exec_dooms(p, t)` -- a pointer compare, never a dereference -- sits beside
+`group_exit_msg` in `thread_die_pending`, `thread_group_death_pending`, the
+EL0-return die-check and the stop park's two death checks. A doomed thread that
+ends itself leaves as a peer does, as Linux's `do_group_exit` does while
+`group_exec_task` is set: `exits_term` reads the claim, in the same thread-lock
+hold as the group claim, like a claim already made; `sys_exit_group_handler`
+reads it and makes no group claim (a claim taken just after that read is then
+abandoned by the exit_group's group death, as a kill during a claim abandons
+it -- the order of an exit_group that came first); and `proc_fault_terminate`'s line names the thread
+(operator vote 2026-10-27, docs/ERRORS.md). Such a thread is never the last live
+one -- the execer stays live until it swaps, and only a group death, read first,
+ends a claim early -- so it never publishes the ZOMBIE without a group claim.
+
+**What the last thread owes.** `proc_exit_last_out(p, close)` runs on both exit
+paths, in the window below, by the last live thread only: the Proc's /srv
+services are tombstoned and their backlogs drained to EOF
+([[sub-kernel-devsrv]]), its pending /cap grants dropped ([[sub-kernel-caps]]),
+then its handles close, then the weft shares the kernel never claimed are
+released with their pins ([[sub-kernel-weft]]) -- after the close, whose first
+step quiesces the Proc's devices, because a pin can be a DMA Burrow's last
+reference. Before C5 `exits()` ran the three departures at its very top, before
+deciding anything, and `thread_exit_self` after the ZOMBIE publish; under "leave
+alone" the first would have tombstoned the services of a Proc that lives on.
+Witnesses: `proc.exec_claim_survives_a_doomed_exit` (an exit, a fault and an
+exit_group by doomed threads; the claim returns, the service stays posted, the
+fault line is captured) and `proc.exec_claim_abandoned_on_group_death` (the
+killed Proc's last thread out tombstones its service).
+
 **The close-at-exit window** (#926, completed by #68). A Proc's fds must
 close when the *process* terminates, not when its parent later reaps it —
 otherwise a shell draining `$(cmd)`'s stdout to EOF hangs forever, because
 EOF needs the reap, the reap needs the parent's wait, and the wait is
 waiting on EOF. So the last live Thread out deliberately opens a window
-**before** the ZOMBIE flip: drop the lock, `proc_close_handles_at_exit`,
-re-take, assert the determination held. Three properties make it sound:
+**before** the ZOMBIE flip: drop the lock, `proc_exit_last_out` (the
+departures, `proc_close_handles_at_exit`, the weft release), re-take, assert the determination held. Three properties make it sound:
 
 - `t` is still RUNNING, so a **sleep-capable** close hook (a 9P clunk's
   Tclunk/Rclunk wait) is legal — sleeping while EXITING trips `sched()`'s
   assert;
-- `p` is still ALIVE, so `wait_pid` cannot reap and `thread_free` the closer
-  mid-close;
+- `t` has not committed, so nothing frees the closer mid-close (only the
+  resume path of its last switch-out frees it), and `p` is still ALIVE, so
+  `wait_pid_for` cannot free the Proc;
 - `live_peers == 0` means every peer has committed EXITING (whose residual
   execution never touches the handle table) and no new peer can spawn
   without a RUNNING thread.
@@ -271,7 +318,7 @@ keep the string wrapper -- runs the same core as every termination, and when
 its CAS on `group_exit_msg` loses (the group is already terminating), or the
 Proc carries `PROC_FLAG_EXIT_CLOSING` (set by `proc_close_handles_at_exit`, so
 an `exits()` close, which sets no group exit message, counts as terminating;
-`exits()` publishes it first, under `g_proc_table_lock` before it drops the
+`exits()` publishes it first, under the thread lock (inside `g_proc_table_lock`) before it drops the
 lock for the close, so no kill falls between the exit's commitment and the
 mark -- witness `p9_closer.first_kill_forces_exits_close`),
 it ORs `PROC_FLAG_EXIT_CLOSE_FORCED` into `proc_flags` (RELEASE) before the
@@ -397,7 +444,8 @@ or a held child still loading.
 `debug_stop_req` (I-39) and `job_stop_req` (I-20) — and they share one park
 (`el0_return_stop_check`, the `sleep`/`tsleep` detour, and each Thread's own
 `debug_rendez`). Each resume clears **only its own owner**; the park
-predicate is the disjunction, false in a dying group. Death overrides both:
+predicate is the disjunction, false in a dying group and in a Proc whose death is
+committed ([[sub-kernel-notes]], "A latch's unwind commits the death"). Death overrides both:
 the stop-check runs *after* the die-check at the tail (and before the notes
 leg, so a stop in turn wins over a note), and reads the owners'
 flags (`proc_stop_owned`), not the predicate, so a thread killed between the
@@ -435,9 +483,10 @@ every die-check. Since #91 the numeric status is a **separate** field,
 the Proc dies and carries the msg; `exit_status` decides *what status* the
 parent's wait reads. `Proc.term_sig` (u8, gcpark-b) is the death signal beside
 it, 0 for an exit; `group_term_sig` is its set-once claim twin beside
-`group_exit_code`. Both took the old `_reserved0` slot, so `struct Proc` keeps
-its size; S-2 gave the slot's remaining u16 to `note_caught`. A death by the
-`term` note (2026-10-13) records SIGTERM, 15.
+`group_exit_code`. Both sit in the pad after `supp_gid_count`, moved there on
+2026-11-02 when `note_caught` outgrew its u16 and took their old slot whole, so
+`struct Proc` keeps its size. A death by the `term` note (2026-10-13) records
+SIGTERM, 15; by `usr1` or `usr2` (2026-11-02), 10 or 12.
 
 `Proc.debug_stop_req` / `job_stop_req` — the two stop owners, deliberately
 in the same cache line so the tail's fast path reads both in two ACQUIRE
@@ -450,9 +499,18 @@ each thread on its own single-waiter rendez.
 ## Concurrency
 
 Lock order, exhaustively:
-`g_proc_table_lock → wait_lock → g_timerwait.lock → r->lock → cs->lock`,
-plus the torpor leg `g_proc_table_lock → torpor_lock → g_timerwait → r->lock`.
-`torpor_lock` and `wait_lock` never nest (torpor drops its lock before
+`g_proc_table_lock → p->threads_lock → wait_lock → a timer base's lock → r->lock → cs->lock`,
+plus the torpor leg `p->threads_lock → a bucket's lock → r->lock`
+([[lock-proc-threads]], thread-model C3). The exit decision is one hold of the
+thread lock: a non-last thread commits there and takes nothing else; the last
+thread reads the claim, marks the close, drops every lock for the handle close,
+then commits under the thread lock nested in `g_proc_table_lock` and publishes
+ZOMBIE in that same global hold, so `wait_pid_for` never sees a ZOMBIE with a
+thread still live (`thread_reap.tla` `ZombieImpliesAllExiting`). The
+clear-child-tid store follows the commit and cannot sleep: the FILE page-in
+refuses a thread that is not RUNNING ([[sub-kernel-fault]],
+[[seam-exiting-tails-never-sleep]]).
+A bucket's lock and `wait_lock` never nest (torpor drops its lock before
 `tsleep`). `smp_resched_others` and the IPI handler take no locks. No ABBA.
 
 Acyclicity rests on one asymmetry: only the **owner** writes
@@ -460,8 +518,8 @@ Acyclicity rests on one asymmetry: only the **owner** writes
 therefore read-only, and no path takes a rendez lock and then reaches for
 the table lock.
 
-Double-wake is idempotent — `torpor_wake_all` and the rendez walk can both
-target the same waiter, and the second `wakeup()` no-ops on `waiter == NULL`.
+Double-wake is idempotent — a futex WAKE and the rendez walk can both target
+the same waiter, and the second `wakeup()` no-ops on `waiter == NULL`.
 
 ## Invariants enforced
 
@@ -472,7 +530,10 @@ target the same waiter, and the second `wakeup()` no-ops on `waiter == NULL`.
   sleeper's cond-check and its sleep, for **every** rendez sleep. Extended
   by LS-5 to the terminate-disposition `interrupt` latch, which is read
   lock-free by the sleep predicate precisely because the sleep path can
-  never take the notes-queue lock. The five death-only waits read group death
+  never take the notes-queue lock. For the same reason a read that finds a
+  latch commits the death by a lock-free swap, not under that lock (vote 35):
+  the commit then acts as group death does at the die-check, at the stop
+  predicate, at exec's claim and at rfork's parent re-check. The five death-only waits read group death
   alone and register for the death wake exactly as every other sleep does.
 - I-39/I-20 compatibility (`StopCompatI39`): neither resume may clear the
   other's owner.
@@ -573,9 +634,7 @@ What a change **must** re-establish:
   kill, an `exit_group`, a hangup or `EXITKILL` never force. A forced exit's
   parent can read the file before the closer's write lands: the I-38 window
   the second kill buys.
-- The interrupt-terminate wake deliberately omits both
-  `torpor_wake_all_for_proc` and `smp_resched_others` — the former because
-  torpor waiters are reachable via `rendez_blocked_on` anyway, the latter
+- The interrupt-terminate wake deliberately omits `smp_resched_others`,
   because the IRQ-from-EL0 tail evaluates only `group_exit_msg`, so an IPI
   cannot accelerate an interrupt-death. The no-IPI shape is also what lets
   the unit test drive the real waker on the single-CPU harness.
@@ -588,8 +647,8 @@ What a change **must** re-establish:
 
 - **A single-thread guarantee bounds threads, and says nothing about other
   processes.** exec resets the signal dispositions, and for one release it did so
-  by *freeing* the table — reasoning from the exec-alone gate that there could be
-  only one reader. That gate bounds the *threads of this process*. It says
+  by *freeing* the table — reasoning from exec running alone that there could be
+  only one reader. That guarantee bounds the *threads of this process*. It says
   nothing whatever about other processes, and the note-post path reaches this
   process's table with somebody else as the poster on essentially every call: the
   child-exit note to a parent, an explicit post, the process-group fan, the
@@ -608,7 +667,7 @@ What a change **must** re-establish:
   that really does hold. The same exec path clears the hardware breakpoint and
   watchpoint slots under the same guarantee — and there the reasoning is sound,
   because a debugger can only have armed them while the target was fully stopped
-  and this is the only live thread. Same gate, one valid use and one invalid one,
+  and this is the only live thread. Same guarantee, one valid use and one invalid one,
   forty lines apart. A third use is valid for the same reason: exec clears the
   caught-note claim (2026-09-30; a sub-field of `proc_flags` until S-2 moved it
   to the high byte of `Proc.note_caught`), and a claim is taken
@@ -621,6 +680,16 @@ What a change **must** re-establish:
   exits drops its claim and its designation at the `THREAD_EXITING` commit
   (`notes_exit_drop_locked`, under the process-table lock), and the walk runs
   again if a family's note is still queued.
+
+## Descriptor retention after last process (AS-2a)
+
+Last-driver VMA quiescence counts AddrSpace process owners, excluding kernel
+cleanup pins. A pin cannot suppress MMIO reset before the driver's mappings
+are drained. The last owner retains a total reference while VMA teardown may
+sleep; subsequent private-service cleanup can retain the exact descriptor and
+independent anonymous buffers without retaining the process or its file VMAs.
+ZOMBIE/death-wake ordering is unchanged. [[sub-kernel-addrspace]] owns the split;
+ASYNC-SERVICE-SELF-REVIEW.md records native device and post-death refund tests.
 
 ## Provenance
 
@@ -659,6 +728,8 @@ isolation's dependency on non-recycling pids documented at `session_hangup_cb`),
 F2 tracked (the `setsid`-daemon residual, Mechanism + Caveats above). SMP gate
 40 boots, 0 corruption; ls-imperium arms 0-6 PASS.
 
+2026-10-29 (thread-model C7): `el0_return_die_check` now runs on every first entry as well -- a spawned, forked or exec'd thread's first entry takes the EL0-return tail -- so "at every return-to-EL0" above has no exception left ([[sub-kernel-exception]]).
+
 ## PCI claims retained by register mappings (2026-09-17)
 
 The device-quiesce VMA sweep now recognizes the PCI owner retained by ordinary
@@ -674,6 +745,14 @@ The handle sweep also resolves a PCI endpoint's retained function. It therefore
 quiesces DMA and revokes delivery even if both parent handle and register mappings
 were closed while an IRQ endpoint survived. Owner quiescence's terminal flag
 prevents concurrent ARM/COMPLETE from restoring delivery during teardown.
+
+## Terminal observers at death
+
+`proc_become_zombie_locked` retires terminal interaction bindings where the dying
+process is binder or observer and invalidates its controller nomination before
+publishing death. Wake references protect retired poll lists through the later
+wake; no Proc pointer is retained. The existing death, reparenting and wait
+semantics remain unchanged. See [[sub-kernel-pts]].
 
 ## The exit close releases the phenotype's socket cache (2026-09-29, NP-5)
 
@@ -708,6 +787,26 @@ about to step through. The reaper also holds the space by its lock rather than
 a reference, because this sweep reads a reference count of 1 as "no other
 holder": a transient reaper reference would have skipped a dying driver's
 device reset (vmaguard audit r2 F1).
+Both halves of the reaper's side changed on 2026-11-14 (next section).
+
+## The reaper's skip is read from the space (2026-11-14, corona)
+
+The quiesce's barrier now SETS `as->quiesced` under the space's lock instead of
+only taking and dropping it, and the reaper reads that flag under the same lock:
+it unmaps only while the flag is clear. The skip used to be read from the Proc,
+`PROC_FLAG_EXIT_CLOSING` and a lifetime `ref` of 1, while this sweep decides to
+walk on one OWNER (`addrspace_owner_count`); a kernel pin raises `ref` and not
+`owners` -- a loom private ring holds one through the close, since the quiesce
+runs before the handles close -- so a sole owner with a private ring walked
+unlocked while the reaper read 2 and unmapped under the walk (OPEN-BUGS
+2026-11-14T19:39:35Z, pre-existing since the reaper's check, 2026-10-08). The
+reaper now holds the space by a pin, taken under the table lock and used after
+it ([[sub-kernel-weft]]); the pin counts in `ref` only, so this sweep's owner
+read never sees it. Every caller of the walk sets the flag: the exit close and
+the reap (one owner) and the last owner's drain (none), so the flag means "a death
+path owns the list" and is never cleared. `weft.reap_skips_a_pinned_sole_owner`
+is the witness.
+
 
 ## Exec resets the image's devices; the last reference resets what is mapped (2026-10-08, execquiesce)
 
@@ -763,3 +862,51 @@ and the device only its mapping claims, by the drain's)
 and `virtio.last_unref_quiesces_mapped_device` (a holder that saw a second
 reference skipped, then a bare last drop: the drain resets).
 
+(`vivarium.socktab_ready_release_paths`). Since 17:09Z (2026-10-19) each
+socket()-born row also holds a reference to its ctl Spoor, the identity its
+verb arms check ([[sub-kernel-vivarium]]); that is the fid the fd holds, and
+the same reset releases the row's reference, so the ctl fid closes with the fds
+rather than at reap.
+
+## AS-2b admission (October 4)
+
+Asynchronous admission snapshots never retain a Proc pointer. The table-locked
+ALIVE+stripes+exact-AddrSpace check refuses zombie/reaped creators and the old
+image after exec; only values escape. This prerequisite adds no death hook or
+retirement worker yet. The eventual scope latch must close admission before
+owner cleanup, and descriptor/buffer pins must outlive pending local borrows.
+
+## Private ring sharing and fork exclusion
+
+A private-ring guard is a descriptor pin, not a process owner. Last-owner death
+still drains VMAs; the guard's eventual local-retirement release can destroy the
+remaining descriptor without a second drain or a dead Proc pointer. Guard hooks
+for the private Loom consumer are pending; no new death sweep is active.
+
+## Private worker refund after reap
+
+The pending private owner uses ProcSqpollTicket, not a saved Proc pointer.
+Release consumes the ticket under lifecycle lock even after the creator has
+been reaped; only a still-present matching stripes identity has its count
+decremented. ZOMBIE retains a counter, exec retains that same process counter,
+and replacement descriptors are untouched. Actual worker retirement must precede
+release. This adds no active death/close hook yet; see [[sub-kernel-proc]].
+
+## 2026-10-07: flagged by co-tenancy, nothing owed (AS-R9)
+
+`kernel/proc.c` moved +6 lines since this dossier's date and `quaestor stale`
+flagged it, as it flags every owner of that file -- churn is measured per FILE,
+not per surface ([[chg-2026-08-15-stale-by-cotenancy]], which recorded the same
+disposition for this surface once before).
+
+The entire delta is ONE hunk: `handle_private_exec_latch(p)` plus its five-line
+comment inside `proc_exec_replace`. Checked by bounded token count against this
+dossier's own material rather than by eye (word-bounded: the first pass of the 08-15 sweep reported churn that did not exist because `sid` matched inside `ASID`):
+
+    proc_exec_replace        0 mentions in this dossier
+    handle_private_exec_latch / private_exec   0
+    close_on_exec                              0
+
+This dossier never names the exec-replace path at all, and the hunk touches no part of the death path -- not the ZOMBIE chokepoint, not the universal death-wake, not reaping. Nothing of its material moved. The fact is owed by [[sub-kernel-proc]], which owns
+`proc_exec_replace`, and it is recorded there. Dated current rather than left
+flagged, so the next session does not redo this check.

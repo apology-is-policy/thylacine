@@ -13,7 +13,7 @@ locks: []
 abis: []
 design: ["docs/MENAGERIE.md section 4", "specs/allowance.tla"]
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-10
 ---
 ## Purpose
 
@@ -140,7 +140,12 @@ node ∩ manifest is the warden's policy.
 
 ## Error paths
 
-Every rejection is a boolean false or `-1`; nothing extincts. A NULL Proc is
+Every rejection is a boolean false or `-1`, except a full handle table at
+commit: `allowance_handle_alloc` answers -1 for a revoke that won the race and
+`handle_alloc`'s -T_E_MFILE for a full table, so a hardware create answers
+EMFILE for a full table and its gate's -1 for a revoke (operator vote M75,
+2026-12-10; the PCI IRQ create keeps its ENOMEM for a revoke). Nothing
+extincts. A NULL Proc is
 false (fail-closed). Confer rolls back cleanly: `allowance_clone_into`
 leaves the child NULL on its own allocation failure, so `proc_free`'s
 `allowance_free` is a no-op there, and a *later* spawn failure frees the

@@ -32,6 +32,9 @@ if {![info exists ::env(LS_CI_BOOT_TIMEOUT)] || $::env(LS_CI_BOOT_TIMEOUT) < 900
     set ::env(LS_CI_BOOT_TIMEOUT) 900
 }
 
+source $repo/tools/interactive/lib.exp
+lc_require_image {shell}
+
 file mkdir $work
 # Per-attempt fixture isolation (#78/#85): the synced images are never booted
 # directly.
@@ -40,8 +43,6 @@ exec cp --sparse=always $repo/build/fixtures/pool.img $work/pool-reject.img
 exec cp $repo/build/disk.img $work/disk-reject.img
 set ::env(THYLACINE_POOL_IMG) $work/pool-reject.img
 set ::env(THYLACINE_DISK_IMG) $work/disk-reject.img
-
-source $repo/tools/interactive/lib.exp
 
 lc_boot
 lc_login michael correct-horse-battery-staple-v1
@@ -57,6 +58,6 @@ if {$lc_cmd_timeout < 180} { set lc_cmd_timeout 180 }
 # host-side verdict then greps ANSWER= and the three PASS terms as well -- which
 # this timeout message cannot contain, so the #186 direction still holds (a
 # timeout can never read as a pass).
-lc_run_expect_hardfail_re "warp-prove reject" "C0-REJECT DONE" {warp-prove: (FAIL --|C0-REJECT INCOMPLETE)}
+lc_run_expect_hardfail_re "warp-prove reject" "C0-REJECT DONE" {warp-prove: (FAIL --|C0-REJECT INCOMPLETE)[^\r\n]*[\r\n]}
 
 lc_pass "warp-prove reject: the #240 observation leg ran to completion"

@@ -33,99 +33,12 @@
 #include <thylacine/loom.h>
 #include <thylacine/path.h>
 #include <thylacine/territory.h>
+#include <thylacine/9p_attach.h>
+#include <thylacine/image.h>
+#include <thylacine/vma.h>
 
 #include "../../mm/slub.h"             // kmalloc (the wb heap scratch)
 #include "../../arch/arm64/uart.h"
-
-void test_dev9p_registered(void);
-void test_dev9p_attach_client_root_spoor(void);
-void test_dev9p_walk_one_component(void);
-void test_dev9p_walk_clone(void);
-void test_dev9p_open_lopens_fid(void);
-void test_dev9p_read_routes_through_client(void);
-void test_dev9p_write_routes_through_client(void);
-void test_dev9p_write_failure_drops_larder(void);
-void test_dev9p_close_clunks_owned_fid(void);
-void test_dev9p_close_does_not_clunk_root_fid(void);
-void test_dev9p_create_file(void);
-void test_dev9p_create_errno_propagates_eexist(void);   // #99
-void test_dev9p_create_dir(void);
-void test_dev9p_fsync(void);
-void test_dev9p_readdir(void);
-void test_dev9p_poll_regular_file_always_ready(void);
-bool test_dev9p_np_release(void);
-void test_dev9p_poll_snapshot_answers_at_zero_timeout(void);
-void test_dev9p_poll_local_and_remote_both_reported(void);
-void test_dev9p_poll_snapshot_shortage_is_resent(void);
-void test_dev9p_poll_unanswered_snapshot_fails_safe(void);
-void test_dev9p_poll_arm_wakes_the_parked_poller(void);
-void test_dev9p_poll_retry_timer_is_a_wake(void);
-void test_dev9p_poll_widen_keeps_the_old_arm_until_replaced(void);
-void test_dev9p_poll_cancel_at_close(void);
-void test_dev9p_poll_gc_flushes_with_the_unlink(void);
-void test_dev9p_poll_reads_every_client(void);
-void test_dev9p_prw_wire_offset_and_cursor(void);
-void test_dev9p_wstat_readonly_fd(void);
-void test_dev9p_wstat_size(void);
-void test_dev9p_wstat_times_wire(void);
-void test_dev9p_wstat_times_einval(void);
-void test_dev9p_wstat_times_permission(void);
-void test_dev9p_wstat_spoor_private(void);
-void test_dev9p_wstat_errnos(void);
-void test_dev9p_walk_attrs(void);
-void test_dev9p_wga_unsupported_latches_by_errno(void);
-void test_dev9p_page_cache_serve_and_gate(void);
-void test_dev9p_cached_open(void);
-void test_dev9p_cached_open_fallbacks(void);
-void test_dev9p_cached_open_loose(void);
-void test_dev9p_wb_coalesce_one_twrite(void);
-void test_dev9p_wb_overlay_read(void);
-void test_dev9p_wb_flush_at_close(void);
-void test_dev9p_wb_fsync_flush_and_error(void);
-void test_dev9p_wb_server_ebadf_reads_eio(void);
-void test_dev9p_wb_close_returns_flush_error(void);
-void test_dev9p_wb_dying_flush_keeps_run(void);
-void test_dev9p_wb_dying_wstat_keeps_staging(void);
-void test_dev9p_wb_wstat_keeps_the_latch(void);
-void test_dev9p_wb_dying_loom_register_keeps_staging(void);
-void test_dev9p_wb_loom_register_keeps_the_latch(void);
-void test_dev9p_wb_interrupted_flush_keeps_run(void);
-void test_dev9p_wb_server_eintr_latches(void);
-void test_dev9p_wb_nonappend_writethrough(void);
-void test_dev9p_wb_fstat_staged_size(void);
-void test_dev9p_wb_cap_flush(void);
-void test_dev9p_wb_budget_fallback(void);
-void test_dev9p_wb_populate_readback(void);
-void test_dev9p_wb_populate_append_chain(void);
-void test_dev9p_wb_populate_failed_flush(void);
-void test_dev9p_wb_writethrough_range_invalidate(void);
-void test_dev9p_cape(void);
-void test_dev9p_path_create_refuses_dmsrvcape(void);
-void test_dev9p_walk_create_refuses_dmsrv_bits(void);
-void test_dev9p_remote_format_ns(void);
-void test_dev9p_origin_format_ns(void);
-void test_dev9p_lock_wire_and_status(void);
-void test_dev9p_lock_one_name_on_a_fid(void);
-void test_dev9p_lock_caped_names_nothing(void);
-void test_dev9p_lock_grant_drops_larder(void);
-void test_dev9p_lock_unlock_flushes_first(void);
-void test_dev9p_lock_test_answers(void);
-void test_dev9p_lock_owner_clone(void);
-void test_dev9p_lock_owner_never_parks(void);
-void test_dev9p_lock_close_releases(void);
-void test_dev9p_lock_close_order(void);
-void test_dev9p_wga_failure_at_an_unknown_name(void);
-void test_dev9p_wb_last_close_with_holder(void);
-void test_dev9p_wb_dying_waiter_leaves_flush_wait(void);
-void test_dev9p_cached_open_loose_lock(void);
-void test_dev9p_cached_open_loose_stale(void);
-void test_dev9p_cached_open_loose_wstat(void);
-void test_dev9p_lock_ident_generation(void);
-void test_dev9p_cached_open_lock(void);
-void test_dev9p_cached_open_loom(void);
-void test_dev9p_cached_open_install_race(void);
-
-extern struct Dev devnone;
 
 // File-scope buffers — client is ~80 KiB (the embedded Larder attr+dentry+page
 // metadata), won't fit on the 16 KiB test thread stack alongside a few locals.
@@ -136,6 +49,11 @@ static struct p9_loopback g_loopback;
 // first reply that actually needs it -- the "hello"-era 4096 was under-msize).
 static u8 g_recv_buf[8192];
 static u8 g_loopback_resp[8192];
+// The FIFO for a server whose answers wait unread: a death abandons an op with its
+// reply unread and flushes it, and the single-slot loopback refuses that Tflush
+// (no real transport does) and so latches the session dead.
+static struct p9_mq_loopback g_mq;
+static bool                  g_on_mq;
 
 // A-2a: capture the Tsetattr fields dev9p_wstat_native put on the wire so a
 // test can assert the T_WSTAT_* -> P9_SETATTR_* mask + values reached it.
@@ -156,6 +74,10 @@ static u64 le64_at(const u8 *p) {
 // test can assert dev9p_readdir forwards a high-bit (>INT64_MAX) cookie verbatim
 // rather than sign-clamping it to 0.
 static u64 g_readdir_req_offset;
+// The name the responder's one dirent carries: "foo" unless a test names another.
+static const u8  g_rd_foo[] = {'f','o','o'};
+static const u8 *g_rd_name = g_rd_foo;
+static u32       g_rd_name_len = sizeof(g_rd_foo);
 
 // #37: capture the Tread/Twrite request offsets so the positioned-I/O tests
 // can assert the CALLER's offset (SYS_PREAD/SYS_PWRITE) vs the Spoor cursor
@@ -191,18 +113,29 @@ static u32  g_twalk_enoent_n;
 static u32  g_wire_seq;
 static u32  g_twrite_seen;
 static u32  g_twrite_last_seq, g_clunk_last_seq, g_tfsync_last_seq;
+// LARDER-DESIGN 12.6 (M23): when a peer's own op reached the wire, and path
+// overrides that make a walk and a Tlopen name the created file (Rlcreate's
+// 0x77) instead of their canonical 0x10+i and 0x42.
+static u32  g_tlopen_last_seq, g_tread_last_seq, g_wga_last_seq, g_tsetattr_last_seq;
+static u64  g_twalk_path_ov, g_tlopen_path_ov;   // 0: the canonical paths
 static u32  g_twrite_fail_ecode;     // != 0: the NEXT Twrite answers Rlerror(ecode), then clears
 static u32  g_tlopen_fail_ecode; // one-shot Tlopen errno control
 static u32  g_tlcreate_fail_ecode;   // #99: != 0: the NEXT Tlcreate answers Rlerror(ecode), then clears
 static u64  g_ga_valid = 0x7ffu;     // the Rgetattr valid mask (default BASIC)
 static u32  g_create_gid;            // the gid the last Tlcreate / Tmkdir carried
 static u32  g_create_mode;           // M8: the mode the last Tlcreate / Tmkdir carried
+static u32  g_create_flags;          // the open flags the last Tlcreate carried
 static u32  g_ga_mode = 0100644u;    // M8: the mode every attribute reply reports
 static u32  g_ga_gid = 0x5678u;      // F-5: the gid every Rgetattr reports
 static u32  g_ga_fail_ecode;         // != 0: every Tgetattr answers Rlerror(ecode)
+static struct Proc *g_ga_kill_proc;  // marked dying as the next Tgetattr is answered
 static u64  g_ga_gen;                // B-3h: the generation every Rgetattr reports
 static u32  g_tgetattr_seen;         // B-3h: Tgetattrs since the last lock_wire_reset
 static u64  g_tgetattr_mask;         // B-3h: the last Tgetattr's request mask
+static u32  g_tgetattr_fid;          // the last Tgetattr's fid
+static u64  g_ga_path = 0x33u;       // the qid.path every Rgetattr reports
+static u32  g_twalk_newfid;          // the last named Twalk's newfid
+static u8   g_twalk_type_ov;         // 0: every walked component is P9_QTFILE
 static u32  g_create_ga_fail;        // F-5: m8_wire_mode's create alone runs under it
 static u8  *g_twrite_cap_buf;        // payload capture of the LAST Twrite (heap, 8 KiB)
 #define WB_CAP_BUF_SZ 8192u
@@ -230,6 +163,7 @@ static void wb_wire_reset(void) {
     g_wire_seq = 0;
     g_twrite_seen = 0;
     g_twrite_last_seq = g_clunk_last_seq = g_tfsync_last_seq = 0;
+    g_tlopen_last_seq = g_tread_last_seq = g_wga_last_seq = g_tsetattr_last_seq = 0;
     g_twrite_fail_ecode = 0;
     g_twrite_cap_len = 0;
     g_twrite_cap_off = 0;
@@ -246,8 +180,26 @@ static void wb_wire_reset(void) {
 // qid.version / qid.type (the canonical body is size 0x200+e / vers 0 / FILE).
 static u32  g_wga_seen, g_lopen_seen, g_clunk_seen;
 static u32  g_wga_newfid, g_tlopen_fid, g_tread_fid, g_setattr_fid;   // which fid each op named
+static u32  g_tfsync_seen, g_tfsync_fid;   // Tfsyncs since a test zeroed it; the last one's fid
+static u32  g_tfsync_fail_ecode;          // != 0: the NEXT Tfsync answers Rlerror(ecode), then clears
 static u64  g_wga_mask;                 // the last Twalkgetattr's request mask
 static u32  g_clunk_fids[4], g_clunk_fid_n;   // the first Tclunks' fids since a reset
+static u32  g_wga_newfids[4], g_wga_newfid_n; // the first Twalkgetattrs' newfids since a test zeroed it
+// Votes M24, M24a: on a Twrite, Tlopen or Tsetattr, the pins standing on
+// g_m24_path as it reached the server; and an event naming g_m24_event_path,
+// raised once while the next Twrite is on the wire.
+static bool g_m24_probe;
+static u64  g_m24_path;
+static u8   g_m24_type[8];
+static u32  g_m24_pins[8];
+static u32  g_m24_log_n;
+static u64  g_m24_event_path;
+// Round 10 F4: an event naming this path, raised once while the next Tgetattr is on
+// the wire (a change landing during a plain walk's ask).
+static u64  g_ga_event_path;
+// The qid.version an Rgetattr and an Rlopen report (0: the canonical 0).
+static u32  g_ga_vers;
+static u32  g_tlopen_vers;
 static u64  g_wga_path_base = 0x20;  // Rwalkgetattr qid.path = base + component
 static u32  g_unlinkat_fail_ecode;   // != 0: the NEXT Tunlinkat answers Rlerror, then clears
 static u32  g_renameat_fail_ecode;   // #80: != 0: the NEXT Trenameat answers Rlerror, then clears
@@ -303,6 +255,10 @@ static void lock_wire_reset(void) {
     g_wga_no_gen = false;
     g_tgetattr_seen = 0;
     g_tgetattr_mask = 0;
+    g_tgetattr_fid  = 0;
+    g_ga_path       = 0x33u;
+    g_twalk_newfid  = 0;
+    g_twalk_type_ov = 0;
 }
 
 static int lock_rlerror(u8 *resp, size_t resp_cap, u16 tag, u32 ec) {
@@ -313,6 +269,7 @@ static int lock_rlerror(u8 *resp, size_t resp_cap, u16 tag, u32 ec) {
     for (int i = 0; i < 4; i++) resp[7 + i] = (u8)(ec >> (8 * i));
     return 11;
 }
+static u32  g_walk_lerror_ecode; // != 0: the NEXT Twalk answers Rlerror, then clears
 
 // Canonical responder — synthesizes valid Rmsgs for every op type
 // dev9p might issue. Mirrors the responder used in test_9p_client.c
@@ -324,6 +281,17 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
     u32 size; u8 type; u16 tag;
     if (p9_peek_header(req, req_len, &size, &type, &tag) < 0) return -1;
     g_wire_seq++;   // F1 wb ordering witness (every request bumps)
+    if (g_m24_probe && g_m24_log_n < 8 &&
+        (type == P9_TWRITE || type == P9_TLOPEN || type == P9_TSETATTR)) {
+        g_m24_type[g_m24_log_n] = type;
+        g_m24_pins[g_m24_log_n] = dev9p_wb_pins(&g_client, g_m24_path);
+        g_m24_log_n++;
+    }
+    if (g_m24_event_path && type == P9_TWRITE) {
+        u64 ep = g_m24_event_path;
+        g_m24_event_path = 0;
+        larder_attr_invalidate(&g_client.larder, ep);
+    }
 
     if (type == P9_TVERSION) {
         size_t total = P9_HDR_LEN + 4 + 2 + 8;
@@ -350,11 +318,24 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         return (int)total;
     }
     if (type == P9_TWALK) {
+        if (g_walk_lerror_ecode) {
+            u32 ec = g_walk_lerror_ecode;
+            g_walk_lerror_ecode = 0;
+            size_t etotal = P9_HDR_LEN + 4;
+            if (resp_cap < etotal) return -1;
+            resp[0] = 11; resp[1] = 0; resp[2] = 0; resp[3] = 0;
+            resp[4] = P9_RLERROR;
+            resp[5] = (u8)(tag & 0xff); resp[6] = (u8)((tag >> 8) & 0xff);
+            resp[7] = (u8)(ec & 0xff);         resp[8] = (u8)((ec >> 8) & 0xff);
+            resp[9] = (u8)((ec >> 16) & 0xff); resp[10] = (u8)((ec >> 24) & 0xff);
+            return (int)etotal;
+        }
         // Inspect Twalk body to learn nwname; respond with that many
         // qids so partial-walk checks pass. Body offset: hdr(7) +
         // fid(4) + newfid(4) = 15; nwname at 15..17.
         if (req_len < P9_HDR_LEN + 4 + 4 + 2) return -1;
         u16 nwname = (u16)req[15] | ((u16)req[16] << 8);
+        if (nwname > 0) g_twalk_newfid = le32_at(req + 11);
         if (nwname == 0) {
             g_twalk_clone_seen++;
             g_twalk_clone_fid    = le32_at(req + 7);
@@ -385,10 +366,10 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         resp[7] = (u8)(nwname & 0xff); resp[8] = (u8)((nwname >> 8) & 0xff);
         for (u16 i = 0; i < nwname; i++) {
             size_t off = P9_HDR_LEN + 2 + (size_t)i * P9_QID_LEN;
-            resp[off] = P9_QTFILE;
+            resp[off] = g_twalk_type_ov ? g_twalk_type_ov : P9_QTFILE;
             for (int j = 0; j < 4; j++) resp[off + 1 + j] = 0;
-            resp[off + 5] = (u8)(0x10 + i);     // distinguishable path
-            for (int j = 1; j < 8; j++) resp[off + 5 + j] = 0;
+            u64 qp = g_twalk_path_ov ? g_twalk_path_ov : (u64)(0x10 + i);  // distinguishable
+            for (int j = 0; j < 8; j++) resp[off + 5 + j] = (u8)(qp >> (8 * j));
         }
         return (int)total;
     }
@@ -406,6 +387,7 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
     }
     if (type == P9_TLOPEN) {
         g_lopen_seen++;
+        g_tlopen_last_seq = g_wire_seq;
         if (req_len >= P9_HDR_LEN + 4) g_tlopen_fid = le32_at(req + 7);
         if (g_race_rfid_priv) {
             __atomic_store_n(&g_race_rfid_priv->co_rfid, g_race_fid, __ATOMIC_RELEASE);
@@ -427,8 +409,9 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         resp[4] = P9_RLOPEN;
         resp[5] = (u8)(tag & 0xff); resp[6] = (u8)((tag >> 8) & 0xff);
         resp[7] = P9_QTFILE;
-        for (int i = 0; i < 4; i++) resp[8 + i] = 0;
-        resp[12] = 0x42; for (int i = 1; i < 8; i++) resp[12 + i] = 0;
+        for (int i = 0; i < 4; i++) resp[8 + i] = (u8)(g_tlopen_vers >> (8 * i));
+        { u64 qp = g_tlopen_path_ov ? g_tlopen_path_ov : 0x42u;
+          for (int i = 0; i < 8; i++) resp[12 + i] = (u8)(qp >> (8 * i)); }
         resp[20] = 0; resp[21] = 0x10; resp[22] = 0; resp[23] = 0;     // iounit=4096
         return (int)total;
     }
@@ -437,6 +420,7 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         if (req_len >= P9_HDR_LEN + 4 + 8 + 4)
             g_tread_req_offset = le64_at(req + 11);
         g_tread_seen++;
+        g_tread_last_seq = g_wire_seq;
         if (req_len >= P9_HDR_LEN + 4) g_tread_fid = le32_at(req + 7);
         // Big-file mode (task-#44 aligned-read tests): a pattern file of
         // g_tread_file_size bytes, honoring offset + count (the client already
@@ -532,6 +516,7 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
             size_t go = (size_t)P9_HDR_LEN + 6 + ((u32)req[11] | ((u32)req[12] << 8)) + 8;
             if (req_len >= go + 4) g_create_gid = le32_at(req + go);
             if (req_len >= go)     g_create_mode = le32_at(req + go - 4);
+            if (req_len >= go)     g_create_flags = le32_at(req + go - 8);
         }
         if (g_tlcreate_fail_ecode) {              // #99: inject an Rlerror (e.g. EEXIST)
             u32 ec = g_tlcreate_fail_ecode;
@@ -578,6 +563,13 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
     }
     if (type == P9_TFSYNC) {
         g_tfsync_last_seq = g_wire_seq;   // F1 wb ordering witness
+        g_tfsync_seen++;
+        if (req_len >= (size_t)P9_HDR_LEN + 4) g_tfsync_fid = le32_at(req + 7);
+        if (g_tfsync_fail_ecode) {
+            u32 ec = g_tfsync_fail_ecode;
+            g_tfsync_fail_ecode = 0;
+            return lock_rlerror(resp, resp_cap, tag, ec);
+        }
         // Rfsync = header only (empty body).
         if (resp_cap < P9_HDR_LEN) return -1;
         resp[0] = 7; resp[1] = 0; resp[2] = 0; resp[3] = 0;
@@ -589,11 +581,12 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         // Capture the request offset (Treaddir body: fid@7, offset@11, count@19).
         if (req_len >= P9_HDR_LEN + 4 + 8 + 4)
             g_readdir_req_offset = le64_at(req + 11);
-        // Rreaddir = count(4 LE) + data. One dirent "foo":
-        //   qid(13) + offset(8 LE, cookie=1) + dtype(1) + name_len(2 LE=3) + "foo"
-        // = 27 bytes.
-        const u8 nm[] = {'f','o','o'};
-        u32 dcount = (u32)(P9_QID_LEN + 8 + 1 + 2 + sizeof(nm));   // 27
+        // Rreaddir = count(4 LE) + data. One dirent, "foo" unless a test names
+        // another: qid(13) + offset(8 LE, cookie=1) + dtype(1) + name_len(2 LE)
+        // + the name = 27 bytes for "foo".
+        const u8 *nm = g_rd_name;
+        u32 nmlen = g_rd_name_len;
+        u32 dcount = (u32)(P9_QID_LEN + 8 + 1 + 2 + nmlen);
         size_t total = P9_HDR_LEN + 4 + dcount;
         if (resp_cap < total) return -1;
         resp[0] = (u8)(total & 0xff); resp[1] = (u8)((total >> 8) & 0xff);
@@ -611,9 +604,9 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         resp[o++] = 1; for (int i = 1; i < 8; i++) resp[o++] = 0;
         // dirent type (1)
         resp[o++] = 8;
-        // name_len (2 LE) = 3
-        resp[o++] = (u8)sizeof(nm); resp[o++] = 0;
-        for (size_t i = 0; i < sizeof(nm); i++) resp[o++] = nm[i];
+        // name_len (2 LE), then the name
+        resp[o++] = (u8)(nmlen & 0xff); resp[o++] = (u8)(nmlen >> 8);
+        for (u32 i = 0; i < nmlen; i++) resp[o++] = nm[i];
         return (int)total;
     }
     if (type == P9_TRENAMEAT) {
@@ -658,6 +651,16 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
     }
     if (type == P9_TGETATTR) {
         g_tgetattr_seen++;
+        if (g_ga_kill_proc) {        // a death that arrives while the request is on the wire
+            __atomic_store_n(&g_ga_kill_proc->group_exit_msg, "killed", __ATOMIC_RELEASE);
+            g_ga_kill_proc = NULL;
+        }
+        if (g_ga_event_path) {
+            u64 ep = g_ga_event_path;
+            g_ga_event_path = 0;
+            larder_attr_invalidate(&g_client.larder, ep);
+        }
+        if (req_len >= P9_HDR_LEN + 4) g_tgetattr_fid = le32_at(req + 7);
         if (req_len >= P9_HDR_LEN + 4 + 8) g_tgetattr_mask = le64_at(req + 11);
         if (g_ga_fail_ecode) {
             u32 ec = g_ga_fail_ecode;
@@ -682,7 +685,11 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         size_t o = P9_HDR_LEN;
         for (int b = 0; b < 8; b++) resp[o + b] = (u8)(g_ga_valid >> (8 * b));
         o += 8;                                              // valid (BASIC unless a test narrows it)
-        resp[o] = P9_QTFILE; o += 1 + 4; resp[o] = 0x33; o += 8;   // qid (path 0x33)
+        resp[o] = P9_QTFILE;                                 // qid (path 0x33 unless a test sets it)
+        for (int b = 0; b < 4; b++) resp[o + 1 + b] = (u8)(g_ga_vers >> (8 * b));
+        o += 1 + 4;
+        for (int b = 0; b < 8; b++) resp[o + b] = (u8)(g_ga_path >> (8 * b));
+        o += 8;
         { u32 m = g_ga_mode;                                 // mode (S_IFREG|0644 unless a test sets it)
           resp[o] = (u8)m; resp[o + 1] = (u8)(m >> 8);
           resp[o + 2] = (u8)(m >> 16); resp[o + 3] = (u8)(m >> 24); o += 4; }
@@ -703,8 +710,10 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
     }
     if (type == P9_TWALKGETATTR) {
         g_wga_seen++;
+        g_wga_last_seq = g_wire_seq;
         if (req_len >= P9_HDR_LEN + 4 + 4 + 8) {
             g_wga_newfid = le32_at(req + 11);
+            if (g_wga_newfid_n < 4) g_wga_newfids[g_wga_newfid_n++] = g_wga_newfid;
             g_wga_mask   = le64_at(req + 15);
         }
         // Inject an Rlerror for the fused walk, so a test can drive the
@@ -779,6 +788,7 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         return (int)total;
     }
     if (type == P9_TSETATTR) {
+        g_tsetattr_last_seq = g_wire_seq;
         // Capture the request's valid/mode/uid/gid (Tsetattr body: fid@7,
         // valid@11, mode@15, uid@19, gid@23) so the test asserts the
         // T_WSTAT_* mask + values reached the wire.
@@ -868,20 +878,51 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
     return -1;
 }
 
+// A FIFO server answers a Tflush, after any reply it already sent.
+static int dev9p_fifo_responder(void *ctx, const u8 *req, size_t req_len,
+                                u8 *resp, size_t resp_cap) {
+    if (req_len >= P9_HDR_LEN && req[4] == P9_TFLUSH) {
+        if (resp_cap < P9_HDR_LEN) return -1;
+        resp[0] = (u8)P9_HDR_LEN; resp[1] = 0; resp[2] = 0; resp[3] = 0;
+        resp[4] = (u8)P9_RFLUSH;
+        resp[5] = req[5]; resp[6] = req[6];
+        return (int)P9_HDR_LEN;
+    }
+    return dev9p_responder(ctx, req, req_len, resp, resp_cap);
+}
+
 // Helper: drive a client through handshake against the canonical
-// responder, returning a Spoor at the bound root.
-static struct Spoor *make_open_client_and_root(void) {
+// responder, returning a Spoor at the bound root; over the FIFO if `fifo`.
+static struct Spoor *open_client_and_root(bool fifo) {
     g_tlopen_fail_ecode = 0;
+    g_twalk_path_ov = 0;
+    g_tlopen_path_ov = 0;
     g_setattr_fail_ecode = 0;
+    g_tfsync_fail_ecode = 0;
     // The attribute replies' fixtures: an assert returns from its test, so a
     // test that failed between setting one and restoring it left it set.
     g_ga_mode = 0100644u;
     g_ga_fail_ecode = 0;
+    g_ga_event_path = 0;
+    g_ga_kill_proc = NULL;
+    g_unlinkat_fail_ecode = 0;
+    g_renameat_fail_ecode = 0;
+    g_tread_file_size = 0;
+    g_tread_clamp_once = 0;
+    g_rd_name = g_rd_foo;
+    g_rd_name_len = sizeof(g_rd_foo);
     lock_wire_reset();
-    if (p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
-                            dev9p_responder, NULL) != 0) return NULL;
-    if (p9_client_init(&g_client, /*root_fid=*/0, 8192,
-                          p9_loopback_ops_for(&g_loopback),
+    g_on_mq = fifo;
+    struct p9_transport_ops ops;
+    if (fifo) {
+        if (p9_mq_loopback_init(&g_mq, dev9p_fifo_responder, NULL) != 0) return NULL;
+        ops = p9_mq_loopback_ops_for(&g_mq);
+    } else {
+        if (p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+                                dev9p_responder, NULL) != 0) return NULL;
+        ops = p9_loopback_ops_for(&g_loopback);
+    }
+    if (p9_client_init(&g_client, /*root_fid=*/0, 8192, ops,
                           g_recv_buf, sizeof(g_recv_buf)) != 0) return NULL;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
@@ -890,11 +931,17 @@ static struct Spoor *make_open_client_and_root(void) {
     return dev9p_attach_client(&g_client, /*root_fid=*/0);
 }
 
+static struct Spoor *make_open_client_and_root(void) {
+    return open_client_and_root(false);
+}
+
 // Tear down helper: release the root Spoor + destroy the client.
 static void teardown(struct Spoor *root) {
     spoor_clunk(root);
     p9_client_destroy(&g_client);
-    p9_loopback_destroy(&g_loopback);
+    if (g_on_mq) p9_mq_loopback_destroy(&g_mq);
+    else         p9_loopback_destroy(&g_loopback);
+    g_on_mq = false;
 }
 
 // =============================================================================
@@ -908,6 +955,32 @@ void test_dev9p_registered(void) {
     TEST_ASSERT(d->walk != NULL && d->open != NULL && d->read != NULL &&
                  d->write != NULL && d->close != NULL,
                  "dev9p vtable slots are populated");
+}
+
+void test_dev9p_qid_type_from_wire(void) {
+    TEST_ASSERT(qid_type_p9_to_kernel(P9_QTAPPEND) == QTAPPEND,
+                 "an append-only qid reaches the Spoor as QTAPPEND");
+    TEST_ASSERT(qid_type_p9_to_kernel(P9_QTDIR | P9_QTSYMLINK | P9_QTPOLL) ==
+                 (QTDIR | QTSYMLINK | QTPOLL),
+                 "the other carried bits still map one to one");
+    TEST_ASSERT(qid_type_p9_to_kernel(0x20u) == 0,
+                 "EXCL is not carried");
+}
+
+// Vote 114: a dev9p file is versioned content only once its session has proven
+// it (the Larder's L1e latch); until then, and for a server that never does,
+// every mapping of it is private.
+void test_dev9p_content_versioned_follows_latch(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    TEST_ASSERT(dev9p.content_versioned != NULL, "dev9p answers per session");
+    bool was = __atomic_load_n(&g_client.cacheable, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    TEST_ASSERT(!dev9p.content_versioned(root), "an unproven session is not versioned content");
+    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    TEST_ASSERT(dev9p.content_versioned(root), "a latched session is");
+    __atomic_store_n(&g_client.cacheable, was, __ATOMIC_RELAXED);
+    teardown(root);
 }
 
 void test_dev9p_attach_client_root_spoor(void) {
@@ -1208,20 +1281,30 @@ void test_dev9p_create_file(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
     struct Spoor *nc = spoor_clone(root);
-    TEST_ASSERT(nc != NULL, "clone target");
+    struct Walkqid *w = nc ? dev9p.walk(root, nc, NULL, 0) : NULL;   // clone-walk
+    bool walked = w != NULL;
+    if (w) walkqid_free(w);
 
-    struct Walkqid *w = dev9p.walk(root, nc, NULL, 0);   // clone-walk
-    TEST_ASSERT(w != NULL, "clone-walk gave nc its own fid");
-    walkqid_free(w);
+    g_create_flags = 0xDEADBEEFu;
+    struct Spoor *opened = walked ? dev9p.create(nc, "newfile", 1 /*OWRITE*/, 0644u, 1000u)
+                                  : NULL;
+    u32 flags = g_create_flags;
+    bool copen = nc && (nc->flag & COPEN) != 0;
+    u64 qpath = nc ? nc->qid.path : 0;
 
-    struct Spoor *opened = dev9p.create(nc, "newfile", 1 /*OWRITE*/, 0644u, 1000u);
-    TEST_ASSERT(opened == nc,                  "create(file) returns the Spoor");
-    TEST_ASSERT((nc->flag & COPEN) != 0,       "COPEN set after Tlcreate");
-    TEST_EXPECT_EQ((u64)nc->qid.path, (u64)0x77,
-                    "qid taken from the Rlcreate response");
-
-    spoor_clunk(nc);
+    // The fixtures go back before any assert: a red one leaves none behind. A
+    // clone whose walk failed shares root's priv, so it is detached, not clunked.
+    if (nc && walked) spoor_clunk(nc);
+    else if (nc) { nc->aux = NULL; spoor_unref(nc); }
     teardown(root);
+
+    TEST_ASSERT(nc != NULL, "clone target");
+    TEST_ASSERT(walked, "clone-walk gave nc its own fid");
+    TEST_ASSERT(opened == nc,                  "create(file) returns the Spoor");
+    TEST_ASSERT(copen,                         "COPEN set after Tlcreate");
+    TEST_EXPECT_EQ(qpath, (u64)0x77,           "qid taken from the Rlcreate response");
+    // Round 3 F11: every create the kernel asks is exclusive.
+    TEST_EXPECT_EQ((u64)flags, (u64)(01u | 0200u), "the Tlcreate asks O_WRONLY | O_EXCL");
 }
 
 // #99 (#102 errno-loss) regression: a Tlcreate the server rejects with
@@ -1784,6 +1867,39 @@ void test_dev9p_readdir_cookie_high_bit(void) {
     teardown(root);
 }
 
+// A dirent name is one path component. A server that sends an empty one, or
+// one holding a '/' or a NUL, would steer a walker that joins it to the path it
+// lists (rm -r, cp -r, mv across devices) out of that tree, so the syscall's
+// readdir run refuses it as malformed (EIO), as Linux's verify_dirent_name
+// does. The controls are the same reply naming "foo" and "..".
+void test_dev9p_readdir_refuses_bad_names(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    static const u8 slash[] = {'x','/','.','.'};
+    static const u8 nul[]   = {'a','\0','b'};
+    static const u8 dots[]  = {'.','.'};
+    u8 buf[128];
+    u64 cookie = 0;
+    s64 foo = spoor_readdir_run(root, buf, (long)sizeof(buf), &cookie);
+    g_rd_name = dots;  g_rd_name_len = sizeof(dots);
+    s64 dd = spoor_readdir_run(root, buf, (long)sizeof(buf), &cookie);
+    g_rd_name = slash; g_rd_name_len = sizeof(slash);
+    s64 sl = spoor_readdir_run(root, buf, (long)sizeof(buf), &cookie);
+    g_rd_name = nul;   g_rd_name_len = sizeof(nul);
+    s64 nu = spoor_readdir_run(root, buf, (long)sizeof(buf), &cookie);
+    g_rd_name = slash; g_rd_name_len = 0;
+    s64 em = spoor_readdir_run(root, buf, (long)sizeof(buf), &cookie);
+    g_rd_name = g_rd_foo;            // fixture hygiene, before any assert
+    g_rd_name_len = sizeof(g_rd_foo);
+    teardown(root);
+
+    TEST_EXPECT_EQ((u64)foo, (u64)27, "the control \"foo\": the run is delivered");
+    TEST_EXPECT_EQ((u64)dd, (u64)26, "the control \"..\": the run is delivered");
+    TEST_EXPECT_EQ((u64)sl, (u64)(s64)(-T_E_IO), "a name holding '/' -> EIO");
+    TEST_EXPECT_EQ((u64)nu, (u64)(s64)(-T_E_IO), "a name holding a NUL -> EIO");
+    TEST_EXPECT_EQ((u64)em, (u64)(s64)(-T_E_IO), "an empty name -> EIO");
+}
+
 // dev9p.rename routes through p9_client_renameat -> Trenameat; the responder
 // Rrenameat makes it return 0. olddir == newdir == root exercises the same-Dev
 // same-session path (the common case -- corvus's identity.db tmp->real swap).
@@ -1794,6 +1910,109 @@ void test_dev9p_rename(void) {
     TEST_EXPECT_EQ((u64)dev9p.rename(root, "old", root, "new"), (u64)0,
                     "rename(old -> new) within one dir -> 0");
     teardown(root);
+}
+
+// A second dev9p session over the same responder: two p9_clients, two servers.
+static struct p9_client   g_client_b;
+static struct p9_loopback g_loopback_b;
+static u8 g_recv_buf_b[8192];
+static u8 g_loopback_resp_b[8192];
+
+static struct Spoor *open_session_b(void) {
+    // A red test returned before its close: its session is still up.
+    if (g_client_b.magic == P9_CLIENT_MAGIC) p9_client_destroy(&g_client_b);
+    if (g_loopback_b.magic == P9_LOOPBACK_MAGIC) p9_loopback_destroy(&g_loopback_b);
+    if (p9_loopback_init(&g_loopback_b, g_loopback_resp_b, sizeof(g_loopback_resp_b),
+                         dev9p_responder, NULL) != 0) return NULL;
+    if (p9_client_init(&g_client_b, /*root_fid=*/0, 8192, p9_loopback_ops_for(&g_loopback_b),
+                       g_recv_buf_b, sizeof(g_recv_buf_b)) != 0) return NULL;
+    const u8 uname[] = {'r','o','o','t'};
+    const u8 aname[] = {'/'};
+    if (p9_client_handshake(&g_client_b, uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
+        return NULL;
+    return dev9p_attach_client(&g_client_b, /*root_fid=*/0);
+}
+
+static void close_session_b(struct Spoor *other) {
+    spoor_clunk(other);
+    p9_client_destroy(&g_client_b);
+    p9_loopback_destroy(&g_loopback_b);
+}
+
+// Two dev9p mounts are two p9_clients, two servers, and a 9P renameat names two
+// fids of ONE session: the slot answers a rename between them EXDEV (vote M15)
+// before the wire. The Rlerror armed for the next Trenameat is the witness --
+// either server would answer a rename that reached it with that -- and the
+// control, a rename within the first session, does reach it.
+void test_dev9p_rename_two_sessions(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "the first session's root");
+    struct Spoor *other = open_session_b();
+    TEST_ASSERT(other != NULL, "the second session's root");
+    TEST_ASSERT(other->dev == root->dev && other->devno != root->devno,
+                "one Dev, two instances");
+
+    g_renameat_fail_ecode = 39;
+    s64 a_to_b = dev9p.rename(root, "old", other, "new");
+    s64 b_to_a = dev9p.rename(other, "old", root, "new");
+    u32 armed = g_renameat_fail_ecode;
+    s64 a_to_a = dev9p.rename(root, "old", root, "new");
+    g_renameat_fail_ecode = 0;       // fixture hygiene, before any assert
+    close_session_b(other);
+    teardown(root);
+
+    TEST_EXPECT_EQ((u64)a_to_b, (u64)(s64)(-T_E_XDEV),
+                   "a rename from one session's directory into another's -> EXDEV");
+    TEST_EXPECT_EQ((u64)b_to_a, (u64)(s64)(-T_E_XDEV), "and the other way -> EXDEV");
+    TEST_EXPECT_EQ((u64)armed, (u64)39, "no Trenameat reached either server");
+    TEST_EXPECT_EQ((u64)a_to_a, (u64)(s64)(-39),
+                   "the control: a rename within one session reaches its server");
+}
+
+// The syscall's rename mechanics (SYS_RENAME and the phenotype renameat share
+// them) answer two devices EXDEV -- two Devs, or two sessions of dev9p -- before
+// they ask either Dev anything: before ramfs's missing rename slot (OPNOTSUPP),
+// before the permission check's stats, and before any wire op. The armed
+// getattr failure is the stats' witness: a stat that ran would read EIO, as the
+// control within one session shows.
+void test_dev9p_rename_in_dirs_two_devs(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "a dev9p root");
+    struct Spoor *other = open_session_b();
+    TEST_ASSERT(other != NULL, "a second dev9p session's root");
+    struct Spoor *rd = devramfs.attach("");
+    TEST_ASSERT(rd != NULL, "the ramfs root");
+    TEST_ASSERT(devramfs.rename == NULL, "devramfs has no rename slot");
+    struct Proc *p = current_thread()->proc;
+
+    larder_attr_invalidate(&g_client.larder, root->qid.path);
+    larder_attr_invalidate(&g_client_b.larder, other->qid.path);
+    g_ga_fail_ecode = 2;
+    g_renameat_fail_ecode = 39;
+    s64 rd_to_9p = spoor_rename_in_dirs(p, rd, root, "a", "b");
+    s64 p9_to_rd = spoor_rename_in_dirs(p, root, rd, "a", "b");
+    s64 a_to_b   = spoor_rename_in_dirs(p, root, other, "a", "b");
+    s64 b_to_a   = spoor_rename_in_dirs(p, other, root, "a", "b");
+    u32 armed    = g_renameat_fail_ecode;
+    s64 rd_to_rd = spoor_rename_in_dirs(p, rd, rd, "a", "b");
+    s64 a_to_a   = spoor_rename_in_dirs(p, root, root, "a", "b");
+    g_ga_fail_ecode = 0;             // fixture hygiene, before any assert
+    g_renameat_fail_ecode = 0;
+    spoor_clunk(rd);
+    close_session_b(other);
+    teardown(root);
+
+    TEST_EXPECT_EQ((u64)rd_to_9p, (u64)(s64)(-T_E_XDEV),
+                   "ramfs -> dev9p: EXDEV, before ramfs's missing slot");
+    TEST_EXPECT_EQ((u64)p9_to_rd, (u64)(s64)(-T_E_XDEV), "dev9p -> ramfs: EXDEV, before any Dev op");
+    TEST_EXPECT_EQ((u64)a_to_b, (u64)(s64)(-T_E_XDEV),
+                   "one dev9p session -> another: EXDEV, before the permission stats");
+    TEST_EXPECT_EQ((u64)b_to_a, (u64)(s64)(-T_E_XDEV), "and the other way");
+    TEST_EXPECT_EQ((u64)armed, (u64)39, "no Trenameat reached a server");
+    TEST_EXPECT_EQ((u64)rd_to_rd, (u64)(s64)(-T_E_OPNOTSUPP),
+                   "the control within ramfs: the missing slot -> OPNOTSUPP");
+    TEST_EXPECT_EQ((u64)a_to_a, (u64)(s64)(-T_E_IO),
+                   "the control within one session: the permission stat ran, and its armed failure reads EIO");
 }
 
 // dev9p.unlink routes through p9_client_unlinkat -> Tunlinkat; the responder
@@ -2194,8 +2413,7 @@ static void np_teardown(struct np_fixture *f) {
     p9_mq_loopback_set_eagain_budget(&g_np_mq, 0);
     for (int i = 0; i < NP_HOOKS; i++) poll_waiter_list_unregister(&f->pw[i]);
     if (f->poller) {
-        test_kthread_join_free(f->poller, &g_np_poll_exited);
-        if (!__atomic_load_n(&g_np_poll_exited, __ATOMIC_ACQUIRE)) return;
+        if (!test_kthread_join_free(f->poller, &g_np_poll_exited)) return;
         f->poller = NULL;
     }
     if (f->proc) {
@@ -2335,6 +2553,13 @@ static void npf_teardown(void) {
         g_npf[i] = NULL;
     }
     g_npf_live = false;
+}
+
+// The runner's release, after every test (test.c): a failed test that left a
+// holder registered on the shared client leaves its entry naming a client the
+// next fixture reinitialises at the same address. Returns whether it did.
+bool test_dev9p_wb_release(void) {
+    return dev9p_wb_test_purge(&g_client) != 0;
 }
 
 // The runner's release, after every test (test.c): a fixture a failed test left
@@ -2514,7 +2739,7 @@ void test_dev9p_poll_arm_wakes_the_parked_poller(void) {
     g_np_poll_proc = f->proc; g_np_poll_fd = f->fd;
     g_np_poll_result = -999; g_np_poll_revents = 0; g_np_poll_took = 0;
     g_np_poll_exited = false;
-    f->poller = thread_create(kproc(), np_poll_entry);
+    f->poller = test_kthread_create(np_poll_entry);
     TEST_ASSERT(f->poller != NULL, "thread_create");
     ready(f->poller);
 
@@ -2713,17 +2938,6 @@ void test_dev9p_poll_reads_every_client(void) {
 // SYS_PREAD / SYS_PWRITE (#37) + SYS_WSTAT kind-gate (#47) — syscall-layer
 // tests against the loopback client (the wire-visible halves).
 // =============================================================================
-
-// The positioned inners + the wstat inner (defined in kernel/syscall.c).
-extern s64 sys_pread_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len,
-                              s64 off);
-extern s64 sys_pwrite_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf,
-                               u64 len, s64 off);
-extern s64 sys_write_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf,
-                              u64 len);
-extern s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
-                              u32 uid, u32 gid, u64 size,
-                              const struct t_timespec *times);
 
 // #37: SYS_PREAD/SYS_PWRITE put the CALLER's offset in the Tread/Twrite and
 // never move the Spoor cursor; SYS_READ/SYS_WRITE keep putting the CURSOR
@@ -3104,9 +3318,6 @@ void test_dev9p_wstat_times_permission(void) {
 // The phenotype's path forms apply SYS_WSTAT to a Spoor the kernel resolved for
 // itself, with no descriptor behind it: the handle path's checks and policy,
 // SIZE refused (no write envelope), and the caller's reference left untouched.
-extern s64 sys_wstat_spoor_for_proc(struct Proc *p, struct Spoor *c,
-                                    u32 valid, u32 mode, u32 uid, u32 gid,
-                                    const struct t_timespec *times);
 void test_dev9p_wstat_spoor_private(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "client+root");
@@ -3429,27 +3640,27 @@ void test_dev9p_page_cache_serve_and_gate(void) {
 // containing page's ALIGNED start (a legal short read): each chunk fully
 // rewrites its predecessor's partial tail, so pass 2 serves from pages.
 void test_dev9p_read_align_heals_partial(void) {
+    enum { FSZ = 20000 };
+    struct { u8 buf[16384]; u8 pass1[FSZ]; u8 pass2[FSZ]; } *rb = test_scratch(sizeof *rb);
+    if (!rb) return;
     struct Spoor *root = make_open_client_and_root();
     struct Spoor *nc = spoor_clone(root);
     const char *name = "file";
     struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
     walkqid_free(w);
     dev9p.open(nc, 0);
-    enum { FSZ = 20000 };
     g_tread_file_size = FSZ;
     __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
 
-    static u8 buf[16384];
-    static u8 pass1[FSZ], pass2[FSZ];
 
     // Pass 1 (first touch): stream to EOF. Chunk 1 wires at 0 and ends at 8169
     // (page 1 partial, valid_len 4073); chunk 2 MUST wire at the ALIGNED 4096
     // (healing page 1), not the caller's 8169.
     u64 off = 0; long n;
     u64 chunk2_wire = 0; int chunk_i = 0;
-    while ((n = dev9p.read(nc, buf, (long)sizeof buf, (s64)off)) > 0) {
+    while ((n = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, (s64)off)) > 0) {
         TEST_ASSERT(off + (u64)n <= (u64)FSZ, "pass-1 bounds");
-        for (long i = 0; i < n; i++) pass1[off + (u64)i] = buf[i];
+        for (long i = 0; i < n; i++) rb->pass1[off + (u64)i] = rb->buf[i];
         off += (u64)n;
         chunk_i++;
         if (chunk_i == 1) g_tread_req_offset = 0xEEEE;   // sentinel for chunk 2
@@ -3460,7 +3671,7 @@ void test_dev9p_read_align_heals_partial(void) {
                    "chunk 2 wired at the ALIGNED offset (4096, not 8169)");
     bool ok = true;
     for (u64 o = 0; o < (u64)FSZ; o++)
-        if (pass1[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
+        if (rb->pass1[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
     TEST_ASSERT(ok, "pass-1 bytes match the pattern (the shift is byte-exact)");
 
     // Pass 2 (re-stream): every page serves from the cache; the ONLY wire ops
@@ -3473,8 +3684,9 @@ void test_dev9p_read_align_heals_partial(void) {
     // tail re-wired every pass (>= 3 ops).
     u64 wires0 = g_tread_seen;
     off = 0;
-    while ((n = dev9p.read(nc, buf, (long)sizeof buf, (s64)off)) > 0) {
-        for (long i = 0; i < n; i++) pass2[off + (u64)i] = buf[i];
+    while ((n = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, (s64)off)) > 0) {
+        TEST_ASSERT(off + (u64)n <= (u64)FSZ, "pass-2 bounds");
+        for (long i = 0; i < n; i++) rb->pass2[off + (u64)i] = rb->buf[i];
         off += (u64)n;
     }
     TEST_EXPECT_EQ(off, (u64)FSZ, "pass 2 read the whole file");
@@ -3482,7 +3694,7 @@ void test_dev9p_read_align_heals_partial(void) {
                    "pass 2 wired ONLY the EOF probe + its retry (holes healed)");
     ok = true;
     for (u64 o = 0; o < (u64)FSZ; o++)
-        if (pass2[o] != pass1[o]) { ok = false; break; }
+        if (rb->pass2[o] != rb->pass1[o]) { ok = false; break; }
     TEST_ASSERT(ok, "pass-2 bytes identical to pass 1");
 
     larder_destroy(&g_client.larder);
@@ -3499,44 +3711,44 @@ void test_dev9p_read_align_heals_partial(void) {
 // (the REVENANT cluster fill, exec's eager segment read, userspace streams)
 // treat as end-of-file. The fix retries UNSHIFTED at the caller's offset.
 void test_dev9p_read_align_short_not_eof(void) {
+    enum { FSZ = 20000 };
+    struct { u8 buf[16384]; u8 all[FSZ]; } *rb = test_scratch(sizeof *rb);
+    if (!rb) return;
     struct Spoor *root = make_open_client_and_root();
     struct Spoor *nc = spoor_clone(root);
     const char *name = "file";
     struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
     walkqid_free(w);
     dev9p.open(nc, 0);
-    enum { FSZ = 20000 };
     g_tread_file_size = FSZ;
     __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
 
-    static u8 buf[16384];
-    static u8 all[FSZ];
 
     // Read 1: the server short-returns 1500 mid-file (a legal partial Rread).
     g_tread_clamp_once = 1500;
-    long n1 = dev9p.read(nc, buf, (long)sizeof buf, 0);
+    long n1 = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, 0);
     TEST_EXPECT_EQ((u64)n1, 1500ull, "read 1 accepts the mid-file short");
-    for (long i = 0; i < n1; i++) all[i] = buf[i];
+    for (long i = 0; i < n1; i++) rb->all[i] = rb->buf[i];
 
     // Read 2 at 1500 (lead=1500, wire_off=0): the shifted fetch is ALSO
     // shorted, to 1200 <= lead. Pre-fix: return 0 = a FALSE mid-file EOF.
     // Post-fix: the unshifted retry at 1500 returns real bytes.
     g_tread_clamp_once = 1200;
-    long n2 = dev9p.read(nc, buf, (long)sizeof buf, 1500);
+    long n2 = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, 1500);
     TEST_ASSERT(n2 > 0, "a short-below-lead fetch is NOT an EOF (the retry serves)");
-    for (long i = 0; i < n2; i++) all[1500 + i] = buf[i];
+    for (long i = 0; i < n2; i++) rb->all[1500 + i] = rb->buf[i];
 
     // Finish the stream; the caller must receive the WHOLE file, byte-exact.
     u64 off = 1500 + (u64)n2; long n;
-    while ((n = dev9p.read(nc, buf, (long)sizeof buf, (s64)off)) > 0) {
+    while ((n = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, (s64)off)) > 0) {
         TEST_ASSERT(off + (u64)n <= (u64)FSZ, "stream bounds");
-        for (long i = 0; i < n; i++) all[off + (u64)i] = buf[i];
+        for (long i = 0; i < n; i++) rb->all[off + (u64)i] = rb->buf[i];
         off += (u64)n;
     }
     TEST_EXPECT_EQ(off, (u64)FSZ, "the stream reaches the true EOF");
     bool ok = true;
     for (u64 o = 0; o < (u64)FSZ; o++)
-        if (all[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
+        if (rb->all[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
     TEST_ASSERT(ok, "the assembled bytes match the pattern (no zero holes)");
 
     larder_destroy(&g_client.larder);
@@ -3591,47 +3803,71 @@ void test_dev9p_open_trunc_invalidates(void) {
 // qid.vers -- the page-serve freshness rule) answers the sequential reader's
 // final read-returns-0 probe RPC-free; absent/stale attrs stay conservative
 // (the probe wires). Own-write invalidation restores the wire probe.
+//
+// The handle must be its file's (vote M34): one named by number (a session that
+// stages names the file its plain walk reaches; this server reports no
+// generation) is served. The second pass, one variable away, is a strict
+// session's plain walk, which names nothing: an unnamed plain file is served no
+// attribute, and the probe wires even with the fresh attr in place.
 void test_dev9p_read_eof_attr_served(void) {
-    struct Spoor *root = make_open_client_and_root();
-    struct Spoor *nc = spoor_clone(root);
-    const char *name = "file";
-    struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
-    walkqid_free(w);
-    dev9p.open(nc, 0);
-    g_tread_file_size = 20000;
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
-    struct larder *l = &g_client.larder;
-    u8 buf[64];
+    for (u32 i = 0; i < 2; i++) {
+        bool unnamed = i == 1;
+        struct Spoor *root = make_open_client_and_root();
+        if (!unnamed) {
+            g_client.loose = true;
+            __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+        }
+        struct Spoor *nc = spoor_clone(root);
+        const char *name = "file";
+        struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
+        walkqid_free(w);
+        dev9p.open(nc, 0);
+        g_tread_file_size = 20000;
+        __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+        struct larder *l = &g_client.larder;
+        struct dev9p_priv *np = dev9p_priv_of(nc);
+        u8 wb = np ? np->wb_name : 0xff;
+        u8 buf[64];
 
-    // No attr cached: the EOF probe pays a wire RPC (conservative).
-    u64 w0 = g_tread_seen;
-    long r = dev9p.read(nc, buf, 64, 20000);
-    TEST_EXPECT_EQ((u64)r, 0ull, "EOF read returns 0");
-    TEST_EXPECT_EQ(g_tread_seen - w0, 1ull, "no fresh attr -> the probe wires");
+        TEST_EXPECT_EQ((u64)wb, unnamed ? (u64)DEV9P_WB_UNASKED : (u64)DEV9P_WB_NONE,
+                       "premise: the handle is named by number, or (the second pass) unnamed");
 
-    // FRESH attr: EOF serves RPC-free; in-range reads still return bytes.
-    struct t_stat st = {0};
-    st.size = 20000; st.qid_path = nc->qid.path; st.qid_vers = nc->qid.vers;
-    larder_attr_install(l, larder_gen_snapshot(l), nc->qid.path, nc->qid.vers, &st, NULL);
-    w0 = g_tread_seen;
-    r = dev9p.read(nc, buf, 64, 20000);
-    TEST_EXPECT_EQ((u64)r, 0ull, "EOF read returns 0 (attr-served)");
-    TEST_EXPECT_EQ(g_tread_seen - w0, 0ull, "fresh attr -> ZERO wire ops");
-    r = dev9p.read(nc, buf, 64, 19990);
-    TEST_EXPECT_EQ((u64)r, 10ull, "in-range read still returns bytes");
+        // No attr cached: the EOF probe pays a wire RPC (conservative).
+        u64 w0 = g_tread_seen;
+        long r = dev9p.read(nc, buf, 64, 20000);
+        TEST_EXPECT_EQ((u64)r, 0ull, "EOF read returns 0");
+        TEST_EXPECT_EQ(g_tread_seen - w0, 1ull, "no fresh attr -> the probe wires");
 
-    // An own-write invalidates the attr: the next EOF probe wires again.
-    dev9p.write(nc, (const u8 *)"x", 1, 0);
-    w0 = g_tread_seen;
-    r = dev9p.read(nc, buf, 64, 20000);
-    TEST_EXPECT_EQ((u64)r, 0ull, "post-write EOF read returns 0");
-    TEST_EXPECT_EQ(g_tread_seen - w0, 1ull, "post-write EOF probe wires");
+        // FRESH attr: EOF serves RPC-free; in-range reads still return bytes.
+        struct t_stat st = {0};
+        st.size = 20000; st.qid_path = nc->qid.path; st.qid_vers = nc->qid.vers;
+        larder_attr_install(l, larder_gen_snapshot(l), nc->qid.path, nc->qid.vers, &st, NULL);
+        w0 = g_tread_seen;
+        r = dev9p.read(nc, buf, 64, 20000);
+        TEST_EXPECT_EQ((u64)r, 0ull, "EOF read returns 0 (attr-served)");
+        if (unnamed) {
+            TEST_EXPECT_EQ(g_tread_seen - w0, 1ull,
+                           "SECOND PASS: an unnamed plain file is served no attribute: the probe wires");
+        } else {
+            TEST_EXPECT_EQ(g_tread_seen - w0, 0ull, "fresh attr -> ZERO wire ops");
+            r = dev9p.read(nc, buf, 64, 19990);
+            TEST_EXPECT_EQ((u64)r, 10ull, "in-range read still returns bytes");
 
-    larder_destroy(&g_client.larder);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
-    g_tread_file_size = 0;
-    spoor_clunk(nc);
-    teardown(root);
+            // An own-write invalidates the attr: the next EOF probe wires again.
+            dev9p.write(nc, (const u8 *)"x", 1, 0);
+            w0 = g_tread_seen;
+            r = dev9p.read(nc, buf, 64, 20000);
+            TEST_EXPECT_EQ((u64)r, 0ull, "post-write EOF read returns 0");
+            TEST_EXPECT_EQ(g_tread_seen - w0, 1ull, "post-write EOF probe wires");
+        }
+
+        larder_destroy(&g_client.larder);
+        g_client.loose = false;
+        __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+        g_tread_file_size = 0;
+        spoor_clunk(nc);
+        teardown(root);
+    }
 }
 
 // =============================================================================
@@ -3671,10 +3907,9 @@ void test_dev9p_cached_open(void) {
 
     // Pages absent -> the RPC-free hint misses; NO wire op is spent.
     g_wga_seen = 0; g_lopen_seen = 0; g_clunk_seen = 0;
-    struct Spoor *co = dev9p.open_cached(root, (const char *const *)names,
-                                         lens, 1, sts);
-    TEST_ASSERT(co == NULL, "no pages cached -> hint miss -> NULL");
-    TEST_EXPECT_EQ((u64)g_wga_seen, 0ull, "a hint miss costs no wire op");
+    struct Spoor *miss = dev9p.open_cached(root, (const char *const *)names,
+                                           lens, 1, sts);
+    u32 miss_wga = g_wga_seen;
 
     // Install the covering page: content [0, 0x200) at cvers 0 (the canonical
     // responder's fresh version).
@@ -3689,73 +3924,127 @@ void test_dev9p_cached_open(void) {
     // the fid the open keeps unopened: operator vote 20), no Tlopen, the fresh
     // records in sts, the budget charged.
     g_wga_seen = 0; g_wga_newfid = P9_NOFID;
-    co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
-    TEST_ASSERT(co != NULL, "cached-open mints the Spoor");
-    TEST_EXPECT_EQ((u64)g_wga_seen, 1ull, "exactly one wire op (the fresh query)");
-    TEST_EXPECT_EQ((u64)g_lopen_seen, 0ull, "no Tlopen");
-    TEST_ASSERT((co->flag & COPEN) != 0, "the Spoor is opened");
-    TEST_EXPECT_EQ(co->qid.path, 0x20ull, "the leaf qid");
-    struct dev9p_priv *cp = dev9p_priv_of(co);
-    TEST_ASSERT(cp != NULL && cp->cached_open, "cached_open priv");
-    TEST_ASSERT(cp->fid != P9_NOFID && cp->fid == g_wga_newfid && cp->fid_owned,
-                "it keeps the fid its walk bound");
-    TEST_EXPECT_EQ((u64)cp->co_rfid, (u64)P9_NOFID, "and no read fid until a lock asks");
-    TEST_EXPECT_EQ(sts[0].qid_path, 0x20ull, "fresh sts filled for the post-scan");
-    TEST_EXPECT_EQ(sts[0].size, 0x200ull, "fresh leaf size");
-    TEST_EXPECT_EQ(dev9p_co_budget_used() - budget0, 0x200ull, "budget charged");
+    struct Spoor *co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
+    u32 co_wga = g_wga_seen, co_lopen = g_lopen_seen;
+    struct dev9p_priv *cp = co ? dev9p_priv_of(co) : NULL;
+    bool co_opened = co && (co->flag & COPEN) != 0;
+    u64 co_qpath = co ? co->qid.path : 0;
+    bool co_priv = cp != NULL && cp->cached_open;
+    bool co_fid_kept = cp && cp->fid != P9_NOFID && cp->fid == g_wga_newfid && cp->fid_owned;
+    u32 co_rfid = cp ? cp->co_rfid : 0;
+    u64 sts_qpath = sts[0].qid_path, sts_size = sts[0].size;
+    u64 charged = dev9p_co_budget_used() - budget0;
 
-    // Reads serve the snapshot: full, sliced, EOF at + past size.
+    // Every leg below needs the Spoor; each is captured and asserted after the
+    // fixtures are back, in this order, so a red one leaves none behind.
     u8 buf[0x260];
-    long r = dev9p.read(co, buf, (long)sizeof(buf), 0);
-    TEST_EXPECT_EQ((u64)r, 0x200ull, "read serves the full snapshot");
-    bool bytes_ok = true;
-    for (u32 i = 0; i < 0x200; i++)
-        if (buf[i] != data[i]) { bytes_ok = false; break; }
-    TEST_ASSERT(bytes_ok, "snapshot bytes verbatim");
-    r = dev9p.read(co, buf, 50, 100);
-    TEST_EXPECT_EQ((u64)r, 50ull, "sliced read");
-    TEST_ASSERT(buf[0] == data[100] && buf[49] == data[149], "slice bytes");
-    r = dev9p.read(co, buf, 64, 0x200);
-    TEST_EXPECT_EQ((u64)r, 0ull, "read at size -> EOF");
-    r = dev9p.read(co, buf, 64, 5000);
-    TEST_EXPECT_EQ((u64)r, 0ull, "read past size -> EOF");
+    long r_full = -1, r_slice = -1, r_at = -1, r_past = -1;
+    bool bytes_ok = false, slice_ok = false;
+    u64 st1 = 1, st1_size = 0, st1_qid = 0, st2 = 1, st2_size = 0;
+    s64 wsr = -1;
+    u32 kept = P9_NOFID, ws_kept = P9_NOFID, fs_kept = P9_NOFID, setattr_fid = 0, ga_asked = 0;
+    s64 fsr = -1;
+    u32 fs_seen = 0, fs_fid = 0;
+    bool w_rej = false, rd_rej = false, walk_rej = false, wa_rej = false;
+    bool dw_rej = false, dwa_rej = false;
+    int why_walk = 0, why_wa = 0;
+    u32 clunk_seen = 0, clunk_fid = 0;
+    u64 budget_after = 0;
+    if (cp) {
+        // Reads serve the snapshot: full, sliced, EOF at + past size.
+        r_full = dev9p.read(co, buf, (long)sizeof(buf), 0);
+        bytes_ok = true;
+        for (u32 i = 0; i < 0x200; i++)
+            if (buf[i] != data[i]) { bytes_ok = false; break; }
+        r_slice = dev9p.read(co, buf, 50, 100);
+        slice_ok = buf[0] == data[100] && buf[49] == data[149];
+        r_at = dev9p.read(co, buf, 64, 0x200);
+        r_past = dev9p.read(co, buf, 64, 5000);
 
-    // fstat and a wstat address the kept fid, as any open's do (vote 20). The
-    // walk installed the leaf's attrs, so fstat answers from the Larder.
-    struct t_stat st;
-    TEST_EXPECT_EQ((u64)dev9p.stat_native(co, &st), 0ull, "fstat answers");
-    TEST_EXPECT_EQ(st.size, 0x200ull, "fstat size");
-    TEST_EXPECT_EQ(st.qid_path, 0x20ull, "fstat qid");
-    g_setattr_fid = P9_NOFID;
-    TEST_EXPECT_EQ((s64)dev9p.wstat_native(co, T_WSTAT_MODE, 0644, 0, 0, 0, NULL), 0ll,
-                   "a wstat on a cached-open fd succeeds");
-    TEST_EXPECT_EQ((u64)g_setattr_fid, (u64)cp->fid, "on the kept fid");
-    // The wstat dropped the leaf's attrs: fstat asks the server through the
-    // kept fid, and reports the snapshot's size, which the reads serve.
-    u32 ga0 = g_tgetattr_seen;
-    TEST_EXPECT_EQ((u64)dev9p.stat_native(co, &st), 0ull, "fstat after the wstat");
-    TEST_EXPECT_EQ(g_tgetattr_seen, ga0 + 1u, "asks the server");
-    TEST_EXPECT_EQ(st.size, 0x200ull, "with the snapshot's size, not the server's 0x100");
-    TEST_EXPECT_EQ((u64)dev9p.fsync(co, 0), 0ull, "fsync no-ops 0 (read-only fd)");
-    TEST_ASSERT(dev9p.write(co, "x", 1, 0) < 0, "write rejected");
-    TEST_ASSERT(dev9p.readdir(co, buf, 64, 0) < 0, "readdir rejected");
-    TEST_ASSERT(dev9p.walk(co, NULL, names, 1) == NULL,
-                "walk FROM a cached open rejected");
-    TEST_ASSERT(dev9p.walk_attrs(co, NULL, names, lens, 1, sts) == NULL,
-                "walk_attrs FROM a cached open rejected");
+        // fstat and a wstat address the kept fid, as any open's do (vote 20).
+        // The walk installed the leaf's attrs, so fstat answers from the Larder.
+        struct t_stat st;
+        st1 = (u64)dev9p.stat_native(co, &st);
+        st1_size = st.size; st1_qid = st.qid_path;
+        g_setattr_fid = P9_NOFID;
+        wsr = (s64)dev9p.wstat_native(co, T_WSTAT_MODE, 0644, 0, 0, 0, NULL);
+        setattr_fid = g_setattr_fid;
+        ws_kept = cp->fid;
+        // The wstat dropped the leaf's attrs: fstat asks the server through the
+        // kept fid, and reports the snapshot's size, which the reads serve.
+        u32 ga0 = g_tgetattr_seen;
+        st2 = (u64)dev9p.stat_native(co, &st);
+        ga_asked = g_tgetattr_seen - ga0;
+        st2_size = st.size;
+        // A read-only fsync reaches the server (vote M22): what the open read may
+        // sit uncommitted there.
+        g_tfsync_seen = 0; g_tfsync_fid = P9_NOFID;
+        fsr = (s64)dev9p.fsync(co, 0);
+        fs_seen = g_tfsync_seen; fs_fid = g_tfsync_fid; fs_kept = cp->fid;
+        w_rej = dev9p.write(co, "x", 1, 0) < 0;
+        rd_rej = dev9p.readdir(co, buf, 64, 0) < 0;
+        walk_rej = dev9p.walk(co, NULL, names, 1) == NULL;
+        wa_rej = dev9p.walk_attrs(co, NULL, names, lens, 1, sts) == NULL;
+        dw_rej = dev_walk(co, NULL, names, 1, &why_walk) == NULL;
+        dwa_rej = dev_walk_attrs(co, NULL, names, lens, 1, sts, &why_wa) == NULL;
 
-    // Close: one Tclunk, of the kept fid, and the budget released.
-    u32 kept = cp->fid;
-    g_clunk_seen = 0; g_clunk_fid_n = 0;
-    spoor_clunk(co);
-    TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "close sends one Tclunk");
-    TEST_EXPECT_EQ((u64)g_clunk_fids[0], (u64)kept, "of the kept fid");
-    (void)p9_client_reader_pump_ready(&g_client);
-    TEST_EXPECT_EQ(dev9p_co_budget_used(), budget0, "budget uncharged at close");
+        // Close: one Tclunk, of the kept fid, and the budget released.
+        kept = cp->fid;
+        g_clunk_seen = 0; g_clunk_fid_n = 0;
+        spoor_clunk(co);
+        clunk_seen = g_clunk_seen; clunk_fid = g_clunk_fids[0];
+        (void)p9_client_reader_pump_ready(&g_client);
+        budget_after = dev9p_co_budget_used();
+    } else if (co) {
+        spoor_clunk(co);
+    }
+    if (miss) spoor_clunk(miss);
 
     larder_destroy(l);
     __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
+
+    TEST_ASSERT(miss == NULL, "no pages cached -> hint miss -> NULL");
+    TEST_EXPECT_EQ((u64)miss_wga, 0ull, "a hint miss costs no wire op");
+    TEST_ASSERT(co != NULL, "cached-open mints the Spoor");
+    TEST_EXPECT_EQ((u64)co_wga, 1ull, "exactly one wire op (the fresh query)");
+    TEST_EXPECT_EQ((u64)co_lopen, 0ull, "no Tlopen");
+    TEST_ASSERT(co_opened, "the Spoor is opened");
+    TEST_EXPECT_EQ(co_qpath, 0x20ull, "the leaf qid");
+    TEST_ASSERT(co_priv, "cached_open priv");
+    TEST_ASSERT(co_fid_kept, "it keeps the fid its walk bound");
+    TEST_EXPECT_EQ((u64)co_rfid, (u64)P9_NOFID, "and no read fid until a lock asks");
+    TEST_EXPECT_EQ(sts_qpath, 0x20ull, "fresh sts filled for the post-scan");
+    TEST_EXPECT_EQ(sts_size, 0x200ull, "fresh leaf size");
+    TEST_EXPECT_EQ(charged, 0x200ull, "budget charged");
+    TEST_EXPECT_EQ((u64)r_full, 0x200ull, "read serves the full snapshot");
+    TEST_ASSERT(bytes_ok, "snapshot bytes verbatim");
+    TEST_EXPECT_EQ((u64)r_slice, 50ull, "sliced read");
+    TEST_ASSERT(slice_ok, "slice bytes");
+    TEST_EXPECT_EQ((u64)r_at, 0ull, "read at size -> EOF");
+    TEST_EXPECT_EQ((u64)r_past, 0ull, "read past size -> EOF");
+    TEST_EXPECT_EQ(st1, 0ull, "fstat answers");
+    TEST_EXPECT_EQ(st1_size, 0x200ull, "fstat size");
+    TEST_EXPECT_EQ(st1_qid, 0x20ull, "fstat qid");
+    TEST_EXPECT_EQ(wsr, 0ll, "a wstat on a cached-open fd succeeds");
+    TEST_EXPECT_EQ((u64)setattr_fid, (u64)ws_kept, "on the kept fid");
+    TEST_EXPECT_EQ(st2, 0ull, "fstat after the wstat");
+    TEST_EXPECT_EQ(ga_asked, 1u, "asks the server");
+    TEST_EXPECT_EQ(st2_size, 0x200ull, "with the snapshot's size, not the server's 0x100");
+    TEST_ASSERT(w_rej, "write rejected");
+    TEST_ASSERT(rd_rej, "readdir rejected");
+    TEST_ASSERT(walk_rej, "walk FROM a cached open rejected");
+    TEST_ASSERT(wa_rej, "walk_attrs FROM a cached open rejected");
+    TEST_ASSERT(dw_rej, "and through the wrapper");
+    TEST_EXPECT_EQ(why_walk, T_E_INVAL, "a walk from a cached open is no miss");
+    TEST_ASSERT(dwa_rej, "and the fused one");
+    TEST_EXPECT_EQ(why_wa, T_E_INVAL, "and neither is that");
+    TEST_EXPECT_EQ((u64)clunk_seen, 1ull, "close sends one Tclunk");
+    TEST_EXPECT_EQ((u64)clunk_fid, (u64)kept, "of the kept fid");
+    TEST_EXPECT_EQ(budget_after, budget0, "budget uncharged at close");
+    TEST_EXPECT_EQ((u64)fsr, 0ull, "fsync on a read-only cached open");
+    TEST_EXPECT_EQ((u64)fs_seen, 1ull, "sends one Tfsync");
+    TEST_EXPECT_EQ((u64)fs_fid, (u64)fs_kept, "on the kept fid");
 }
 
 // B1 per-attach loose mode (I-38 opt-in; docs/chase/B1-VOTE.md): a LOOSE
@@ -3953,7 +4242,7 @@ static struct Spoor *wb_make_created(struct Spoor **out_root) {
     struct Spoor *nc = spoor_clone(root);
     if (!nc) { teardown(root); return NULL; }
     struct Walkqid *w = dev9p.walk(root, nc, NULL, 0);
-    if (!w) { spoor_clunk(nc); teardown(root); return NULL; }
+    if (!w) { nc->aux = NULL; spoor_unref(nc); teardown(root); return NULL; }
     walkqid_free(w);
     struct Spoor *opened = dev9p.create(nc, "wbfile", 1 /*OWRITE*/, 0644u, 1000u);
     if (!opened) { spoor_clunk(nc); teardown(root); return NULL; }
@@ -4439,12 +4728,13 @@ void test_dev9p_wb_loom_register_keeps_the_latch(void) {
 
 // A caught note that interrupts a flush has its Twrite cancelled (flush(5)):
 // EINTR, never applied. The run stays staged and nothing latches, so the next
-// fsync sends it whole. The dev9p half is driven here: the thread holds a note
-// claim, as every caught-note unwind leaves it (thread_caught_note_unwinds),
-// and the flush meets -P9_E_INTR -- injected as a server Rlerror(EINTR), which
-// the client returns as the same value. The client half (a Tflush answered
-// first returns -P9_E_INTR) is 9p_client.note_flush_rflush_first_cancels.
-// The control, one variable away, is wb_server_eintr_latches: no claim.
+// fsync sends it whole. The dev9p half is driven here: the call carries the mark,
+// as every caught-note unwind leaves it (thread_caught_note_unwinds), and the
+// flush meets -P9_E_INTR -- injected as a server Rlerror(EINTR), which the client
+// returns as the same value. The client half (a Tflush answered first returns
+// -P9_E_INTR with the mark kept) is 9p_client.note_flush_rflush_first_cancels and
+// note_flush_direct_note_marks. The control, one variable away, is
+// wb_server_eintr_latches: no mark.
 void test_dev9p_wb_interrupted_flush_keeps_run(void) {
     struct Spoor *root = NULL;
     struct Spoor *f = wb_make_created(&root);
@@ -4453,14 +4743,14 @@ void test_dev9p_wb_interrupted_flush_keeps_run(void) {
     TEST_ASSERT(chunk != NULL, "scratch");
     for (u32 i = 0; i < 512; i++) chunk[i] = wb_pat(i);
     struct Thread *t = current_thread();
-    TEST_ASSERT(t != NULL && t->note_claim == 0, "a test thread holds no claim");
+    TEST_ASSERT(t != NULL && !t->note_call_unwound, "a test thread's call has no mark");
     wb_wire_reset();
     g_twrite_pat_on = true;
     TEST_EXPECT_EQ((u64)dev9p.write(f, chunk, 256, 0), 256ull, "stage");
     g_twrite_fail_ecode = P9_E_INTR;
-    t->note_claim = 1;                  // the claim an unwind would hold
+    t->note_call_unwound = true;        // what an unwind leaves, claim or no claim
     long fe0    = dev9p.fsync(f, 0);
-    t->note_claim = 0;                  // what the EL0-return tail releases
+    t->note_call_unwound = false;       // what the EL0-return tail clears
     u32  seen0  = g_twrite_seen;
     long fe1    = dev9p.fsync(f, 0);
     u32  seen1  = g_twrite_seen;
@@ -4485,10 +4775,13 @@ void test_dev9p_wb_interrupted_flush_keeps_run(void) {
 }
 
 // A server that answers a flush's Twrite with Rlerror(EINTR) has failed the
-// write: with no note claim the EINTR is the server's, not a cancellation, so
-// it latches and drops the run like ENOSPC, and the last close reports it
-// rather than handing the run to a closer and returning 0.
-void test_dev9p_wb_server_eintr_latches(void) {
+// write: with no mark the EINTR is the server's, not a cancellation, so it
+// latches and drops the run like ENOSPC, and the last close reports it rather
+// than handing the run to a closer and returning 0. It is reported as EIO (vote
+// M28): an EINTR would invite a retry, which would find nothing held. A claim
+// changes nothing: it is what a thread holds when that answer beats its flush,
+// and client_run has taken the mark back by then.
+static void wb_server_eintr_leg(u32 claim) {
     struct Spoor *root = NULL;
     struct Spoor *f = wb_make_created(&root);
     TEST_ASSERT(f != NULL, "create");
@@ -4496,22 +4789,3120 @@ void test_dev9p_wb_server_eintr_latches(void) {
     TEST_ASSERT(chunk != NULL, "scratch");
     for (u32 i = 0; i < 256; i++) chunk[i] = wb_pat(i);
     struct Thread *t = current_thread();
-    TEST_ASSERT(t != NULL && t->note_claim == 0, "no note claim");
+    TEST_ASSERT(t != NULL && !t->note_call_unwound, "no mark");
     wb_wire_reset();
     TEST_EXPECT_EQ((u64)dev9p.write(f, chunk, 256, 0), 256ull, "stage");
     g_twrite_fail_ecode = P9_E_INTR;
+    t->note_claim = (u16)claim;
     long fe0  = dev9p.fsync(f, 0);
+    t->note_claim = 0;
     long fe1  = dev9p.fsync(f, 0);
     u32  seen = g_twrite_seen;
     int  crc  = d9_close(f);
     u32  seen_close = g_twrite_seen;
     wb_test_end(root);
 
-    TEST_EXPECT_EQ((u64)(-fe0), (u64)P9_E_INTR, "the fsync returns the server's EINTR");
-    TEST_EXPECT_EQ((u64)(-fe1), (u64)P9_E_INTR, "and it latched: the next fsync returns it");
+    TEST_EXPECT_EQ((u64)(-fe0), (u64)T_E_IO, "the fsync reports the server's EINTR as EIO");
+    TEST_EXPECT_EQ((u64)(-fe1), (u64)T_E_IO, "and it latched: the next fsync returns it");
     TEST_EXPECT_EQ((u64)seen, 1ull, "nothing was resent");
     TEST_EXPECT_EQ((u64)seen_close, 1ull, "the close sends nothing: the run was dropped");
-    TEST_EXPECT_EQ((u64)(s64)crc, (u64)(s64)-P9_E_INTR, "and the last close reports it");
+    TEST_EXPECT_EQ((u64)(s64)crc, (u64)(s64)-T_E_IO, "and the last close reports it");
+}
+
+void test_dev9p_wb_server_eintr_latches(void) {
+    wb_server_eintr_leg(0u);
+    wb_server_eintr_leg(1u);
+}
+
+// =============================================================================
+// LARDER-DESIGN 12.6 (vote M23): on one client a file's held bytes are the
+// client's. The holder is wbfile's create-born open (Rlcreate's qid.path 0x77);
+// a peer is another open of the same file, which the path overrides make the
+// walk and the Tlopen report as 0x77 too. Each test captures, tears down, then
+// asserts.
+// =============================================================================
+
+#define M23_PATH 0x77u
+
+// The wb scratch holding wb_pat over [0, 2048): a write of chunk + o at offset o
+// puts the pattern's own bytes there, which g_twrite_pat_on checks.
+static u8 *m23_chunk(void) {
+    u8 *c = wb_scratch();
+    if (c) for (u32 i = 0; i < 2048; i++) c[i] = wb_pat(i);
+    return c;
+}
+
+static struct Spoor *m23_peer(struct Spoor *root, int omode) {
+    struct Spoor *nc = spoor_clone(root);
+    if (!nc) return NULL;
+    const char *names[1] = { "wbfile" };
+    g_twalk_path_ov  = M23_PATH;
+    g_tlopen_path_ov = M23_PATH;
+    struct Walkqid *w = dev9p.walk(root, nc, names, 1);
+    if (!w || w->nqid != 1) {
+        // Unbound, the clone shares root's priv: detach it, never clunk it.
+        if (w) walkqid_free(w);
+        nc->aux = NULL;
+        spoor_unref(nc);
+        return NULL;
+    }
+    walkqid_free(w);
+    struct Spoor *o = dev9p.open(nc, omode);
+    if (!o) spoor_clunk(nc);
+    return o;
+}
+
+// Another create of wbfile: Rlcreate answers the same qid.path.
+static struct Spoor *m23_create(struct Spoor *root) {
+    struct Spoor *nc = spoor_clone(root);
+    if (!nc) return NULL;
+    struct Walkqid *w = dev9p.walk(root, nc, NULL, 0);
+    if (!w) { nc->aux = NULL; spoor_unref(nc); return NULL; }
+    walkqid_free(w);
+    struct Spoor *f = dev9p.create(nc, "wbfile", 1 /*OWRITE*/, 0644u, 1000u);
+    if (!f) spoor_clunk(nc);
+    return f;
+}
+
+static bool m23_known(struct Spoor *f) {
+    struct dev9p_priv *p = f ? dev9p_priv_of(f) : NULL;
+    return p && p->wb_known;
+}
+
+static void m23_end(struct Spoor *root) {
+    g_twalk_path_ov  = 0;
+    g_tlopen_path_ov = 0;
+    g_wga_path_base  = 0x20;
+    wb_test_end(root);
+}
+
+// A peer's open lands the holder's run before its Tlopen, and the holder goes
+// on staging: an open only observes.
+void test_dev9p_m23_peer_open_lands_the_run(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    u32 hb = dev9p_wb_holders();
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    u32 holders1 = dev9p_wb_holders();
+    wb_wire_reset();
+    g_twrite_pat_on = true;
+    u64 hf0   = dev9p_wb_holder_flushes();
+    long w0   = dev9p.write(f, chunk, 300, 0);
+    u32 seen0 = g_twrite_seen;
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    u32 seen1 = g_twrite_seen;
+    u32 len1  = g_twrite_cap_len;
+    u64 off1  = g_twrite_cap_off;
+    u32 wseq1 = g_twrite_last_seq;
+    u32 lseq1 = g_tlopen_last_seq;
+    u64 hf1   = dev9p_wb_holder_flushes();
+    long w1   = dev9p.write(f, chunk + 300, 100, 300);
+    u32 seen2 = g_twrite_seen;
+    bool known = m23_known(f);
+    int occ   = o ? d9_close(o) : -1;
+    int fcc   = d9_close(f);
+    u32 seen3 = g_twrite_seen;
+    u32 len3  = g_twrite_cap_len;
+    u64 off3  = g_twrite_cap_off;
+    bool pat  = g_twrite_pat_ok;
+    u32 holders3 = dev9p_wb_holders();
+    m23_end(root);
+
+    TEST_EXPECT_EQ((u64)holders1, (u64)hb + 1ull, "the create-born open is the file's holder");
+    TEST_EXPECT_EQ((u64)w0, 300ull, "the holder's write is taken");
+    TEST_EXPECT_EQ((u64)seen0, 0ull, "and held");
+    TEST_ASSERT(o != NULL, "a peer opens the file");
+    TEST_EXPECT_EQ((u64)seen1, 1ull, "the peer's open landed the held run");
+    TEST_EXPECT_EQ((u64)len1, 300ull, "all of it");
+    TEST_EXPECT_EQ(off1, 0ull, "at its offset");
+    TEST_ASSERT(wseq1 != 0 && wseq1 < lseq1, "before the peer's Tlopen");
+    TEST_EXPECT_EQ(hf1, hf0 + 1, "one holder flush");
+    TEST_EXPECT_EQ((u64)w1, 100ull, "the holder writes on");
+    TEST_EXPECT_EQ((u64)seen2, 1ull, "and stages: an open only observes");
+    TEST_ASSERT(known, "the holder's anchor stands");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes");
+    TEST_EXPECT_EQ((u64)seen3, 2ull, "its close flushes the second run");
+    TEST_EXPECT_EQ((u64)len3, 100ull, "the 100 bytes");
+    TEST_EXPECT_EQ(off3, 300ull, "after the first run");
+    TEST_ASSERT(pat, "every byte on the wire is the byte written");
+    TEST_EXPECT_EQ((u64)holders3, (u64)hb, "the holder left the registry at its close");
+}
+
+// A read, an fstat and an fsync through a peer each land the holder's run
+// first; the holder stages again between them.
+void test_dev9p_m23_peer_read_fstat_fsync_land_the_run(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    g_twrite_pat_on = true;
+    u8 rb[64];
+    long w0   = dev9p.write(f, chunk, 256, 0);
+    u32 seen0 = g_twrite_seen;
+    long r    = o ? dev9p.read(o, rb, sizeof(rb), 0) : -1;
+    u32 seen1 = g_twrite_seen;
+    u32 len1  = g_twrite_cap_len;
+    u32 wseq1 = g_twrite_last_seq;
+    u32 rseq1 = g_tread_last_seq;
+    long w1   = dev9p.write(f, chunk + 256, 256, 256);
+    u32 seen2 = g_twrite_seen;
+    struct t_stat st;
+    int sr    = o ? dev9p.stat_native(o, &st) : -1;
+    u32 seen3 = g_twrite_seen;
+    u64 off3  = g_twrite_cap_off;
+    long w2   = dev9p.write(f, chunk + 512, 256, 512);
+    u32 seen4 = g_twrite_seen;
+    int fr    = o ? dev9p.fsync(o, 0) : -1;
+    u32 seen5 = g_twrite_seen;
+    u64 off5  = g_twrite_cap_off;
+    u32 wseq5 = g_twrite_last_seq;
+    u32 fseq5 = g_tfsync_last_seq;
+    bool known = m23_known(f);
+    int occ   = o ? d9_close(o) : -1;
+    int fcc   = d9_close(f);
+    bool pat  = g_twrite_pat_ok;
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL, "a peer opened before the holder wrote");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is taken");
+    TEST_EXPECT_EQ((u64)seen0, 0ull, "and held");
+    TEST_ASSERT(r > 0, "the peer's read returns bytes");
+    TEST_EXPECT_EQ((u64)seen1, 1ull, "the peer's read landed the run");
+    TEST_EXPECT_EQ((u64)len1, 256ull, "all of it");
+    TEST_ASSERT(rseq1 == 0 || wseq1 < rseq1, "before any Tread of its own");
+    TEST_EXPECT_EQ((u64)w1, 256ull, "the holder writes on");
+    TEST_EXPECT_EQ((u64)seen2, 1ull, "and stages: a read only observes");
+    TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "the peer's fstat succeeds");
+    TEST_EXPECT_EQ((u64)seen3, 2ull, "after landing the second run");
+    TEST_EXPECT_EQ(off3, 256ull, "the run at 256");
+    TEST_EXPECT_EQ((u64)w2, 256ull, "the holder writes on");
+    TEST_EXPECT_EQ((u64)seen4, 2ull, "and stages: an fstat only observes");
+    TEST_EXPECT_EQ((u64)(s64)fr, 0ull, "the peer's fsync succeeds");
+    TEST_EXPECT_EQ((u64)seen5, 3ull, "after landing the third run");
+    TEST_EXPECT_EQ(off5, 512ull, "the run at 512");
+    TEST_ASSERT(wseq5 < fseq5, "before the peer's Tfsync");
+    TEST_ASSERT(known, "the holder's anchor stands");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes, nothing lost");
+    TEST_ASSERT(pat, "every byte on the wire is the byte written");
+}
+
+// A stat by name of a held file lands the run, then asks the server again:
+// from the wire (the leaf came back held), from the Larder (a cached leaf is
+// older than the run), and in the bind form (the bound fid is given back).
+void test_dev9p_m23_stat_by_name_lands_and_asks_again(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    g_wga_path_base = M23_PATH;
+    const char  *names[1] = { "wbfile" };
+    const size_t lens[1]  = { 6 };
+    struct t_stat sts[DEV_WALK_ATTRS_MAX];
+    wb_wire_reset();
+    g_wga_seen = 0;
+
+    // The wire arm: create dropped wbfile's dentry, so the walk asks.
+    long w0   = dev9p.write(f, chunk, 256, 0);
+    struct Walkqid *q1 = dev9p.walk_attrs(root, NULL, names, lens, 1, sts);
+    bool q1ok = q1 && q1->nqid == 1 && sts[0].qid_path == M23_PATH;
+    if (q1) walkqid_free(q1);
+    u32 wga1  = g_wga_seen;
+    u32 seen1 = g_twrite_seen;
+    u32 wseq1 = g_twrite_last_seq;
+    u32 gseq1 = g_wga_last_seq;
+
+    // The Larder arm: the second ask installed the leaf; a new run is older.
+    long w1   = dev9p.write(f, chunk + 256, 256, 256);
+    u32 seen2 = g_twrite_seen;
+    for (u32 i = 0; i < DEV_WALK_ATTRS_MAX; i++) sts[i] = (struct t_stat){0};
+    struct Walkqid *q2 = dev9p.walk_attrs(root, NULL, names, lens, 1, sts);
+    bool q2ok = q2 && q2->nqid == 1 && sts[0].qid_path == M23_PATH;
+    if (q2) walkqid_free(q2);
+    u32 wga2  = g_wga_seen;
+    u32 seen3 = g_twrite_seen;
+    u32 wseq3 = g_twrite_last_seq;
+    u32 gseq3 = g_wga_last_seq;
+
+    // The bind form.
+    long w2   = dev9p.write(f, chunk + 512, 256, 512);
+    struct Spoor *nc = spoor_clone(root);
+    g_clunk_seen   = 0;
+    g_clunk_fid_n  = 0;
+    g_wga_newfid_n = 0;
+    struct Walkqid *q3 = nc ? dev9p.walk_attrs(root, nc, names, lens, 1, sts) : NULL;
+    u32 clk    = g_clunk_seen;
+    u32 clkseq = g_clunk_last_seq;
+    u32 clkfid = g_clunk_fid_n ? g_clunk_fids[0] : 0xffffffffu;
+    u32 bound1 = g_wga_newfid_n ? g_wga_newfids[0] : 0xfffffffeu;
+    bool q3ok  = q3 && q3->nqid == 1 && q3->spoor == nc && nc->qid.path == M23_PATH;
+    bool bound = q3 && q3->spoor == nc;
+    if (q3) walkqid_free(q3);
+    if (nc && bound) spoor_clunk(nc);
+    else if (nc) { nc->aux = NULL; spoor_unref(nc); }   // unbound: it shares root's priv
+    u32 wga3  = g_wga_seen;
+    u32 seen4 = g_twrite_seen;
+    u32 wseq4 = g_twrite_last_seq;
+    u32 gseq4 = g_wga_last_seq;
+    bool known = m23_known(f);
+    int fcc   = d9_close(f);
+    m23_end(root);
+
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_ASSERT(q1ok, "the stat by name reaches the file");
+    TEST_EXPECT_EQ((u64)seen1, 1ull, "and landed the run");
+    TEST_EXPECT_EQ((u64)wga1, 2ull, "then asked again");
+    TEST_ASSERT(wseq1 < gseq1, "after the run landed");
+    TEST_EXPECT_EQ((u64)w1, 256ull, "the holder writes on");
+    TEST_EXPECT_EQ((u64)seen2, 1ull, "and stages: a stat only observes");
+    TEST_ASSERT(q2ok, "a stat with the leaf cached reaches the file");
+    TEST_EXPECT_EQ((u64)seen3, 2ull, "and landed the second run");
+    TEST_EXPECT_EQ((u64)wga2, 3ull, "then asked the server, not the Larder");
+    TEST_ASSERT(wseq3 < gseq3, "after the run landed");
+    TEST_EXPECT_EQ((u64)w2, 256ull, "the holder writes on");
+    TEST_ASSERT(q3ok, "the bind form binds the file");
+    TEST_EXPECT_EQ((u64)seen4, 3ull, "and landed the third run");
+    TEST_EXPECT_EQ((u64)wga3, 5ull, "then gave back the fid it bound and walked again");
+    TEST_EXPECT_EQ((u64)clk, 1ull, "the bind form gave back the fid it bound first");
+    TEST_EXPECT_EQ((u64)clkfid, (u64)bound1, "that fid, not another");
+    TEST_ASSERT(clkseq < gseq4, "before it walked again");
+    TEST_ASSERT(wseq4 < gseq4, "after the run landed");
+    TEST_ASSERT(known, "the holder's anchor stands");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes, nothing lost");
+}
+
+// A write through a peer lands the holder's older run first, then goes through;
+// the holder stops staging, so its next write goes through too.
+void test_dev9p_m23_peer_write_lands_the_run_first(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 1 /*OWRITE*/);
+    struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+    bool peer_elig = op && op->wb_eligible;
+    wb_wire_reset();
+    g_twrite_pat_on = true;
+    long w0   = dev9p.write(f, chunk, 256, 0);
+    u32 seen0 = g_twrite_seen;
+    long pw   = o ? dev9p.write(o, chunk + 1000, 16, 1000) : -1;
+    u32 seen1 = g_twrite_seen;
+    u64 log0  = g_twrite_off_log[0];
+    u64 log1  = g_twrite_off_log[1];
+    bool known = m23_known(f);
+    long w1   = dev9p.write(f, chunk + 256, 64, 256);
+    u32 seen2 = g_twrite_seen;
+    u64 log2  = g_twrite_off_log[2];
+    int occ   = o ? d9_close(o) : -1;
+    int fcc   = d9_close(f);
+    u32 seen3 = g_twrite_seen;
+    bool pat  = g_twrite_pat_ok;
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL, "a peer opened for writing");
+    TEST_ASSERT(!peer_elig, "it does not stage: not create- or OTRUNC-born");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)seen0, 0ull, "nothing on the wire");
+    TEST_EXPECT_EQ((u64)pw, 16ull, "the peer's write is taken");
+    TEST_EXPECT_EQ((u64)seen1, 2ull, "two Twrites");
+    TEST_EXPECT_EQ(log0, 0ull, "the holder's older run first");
+    TEST_EXPECT_EQ(log1, 1000ull, "then the peer's");
+    TEST_ASSERT(!known, "the holder's anchor dropped");
+    TEST_EXPECT_EQ((u64)w1, 64ull, "the holder's next write is taken");
+    TEST_EXPECT_EQ((u64)seen2, 3ull, "and goes through");
+    TEST_EXPECT_EQ(log2, 256ull, "at its offset");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes");
+    TEST_EXPECT_EQ((u64)seen3, 3ull, "with nothing left to flush");
+    TEST_ASSERT(pat, "every byte on the wire is the byte written");
+}
+
+// A peer's write to a file whose holder holds nothing sends nothing for the
+// holder, and still stops it staging: the holder's anchor is no longer the
+// file's end.
+void test_dev9p_m23_peer_write_stops_an_idle_holder(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 1 /*OWRITE*/);
+    wb_wire_reset();
+    g_twrite_pat_on = true;
+    long w0   = dev9p.write(f, chunk, 256, 0);
+    int  fr   = dev9p.fsync(f, 0);
+    bool known0 = m23_known(f);
+    u32 seen0 = g_twrite_seen;
+    long pw   = o ? dev9p.write(o, chunk + 256, 16, 256) : -1;
+    u32 seen1 = g_twrite_seen;
+    bool known1 = m23_known(f);
+    long w1   = dev9p.write(f, chunk + 256, 64, 256);   // an append at its stale anchor
+    u32 seen2 = g_twrite_seen;
+    u64 log2  = g_twrite_off_log[2];
+    int occ   = o ? d9_close(o) : -1;
+    int fcc   = d9_close(f);
+    bool pat  = g_twrite_pat_ok;
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL, "a peer opened for writing");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is taken");
+    TEST_EXPECT_EQ((u64)(s64)fr, 0ull, "and its fsync lands it");
+    TEST_ASSERT(known0, "the holder's anchor stands, nothing held");
+    TEST_EXPECT_EQ((u64)seen0, 1ull, "one Twrite so far");
+    TEST_EXPECT_EQ((u64)pw, 16ull, "the peer's write is taken");
+    TEST_EXPECT_EQ((u64)seen1, 2ull, "and goes through alone");
+    TEST_ASSERT(!known1, "the idle holder's anchor dropped");
+    TEST_EXPECT_EQ((u64)w1, 64ull, "the holder's next write is taken");
+    TEST_EXPECT_EQ((u64)seen2, 3ull, "and goes through, not staged at the old end");
+    TEST_EXPECT_EQ(log2, 256ull, "at its offset");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes");
+    TEST_ASSERT(pat, "every byte on the wire is the byte written");
+}
+
+// A truncating open, a wstat and a Loom registration through a peer each land
+// the holder's run and stop it staging. The truncating open does not become a
+// second holder. A registered ring writes, so its peer is opened for writing.
+static void m23_changing_leg(int leg) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    u32 hb = dev9p_wb_holders();
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = leg == 0 ? NULL : m23_peer(root, leg == 2 ? 2 /*ORDWR*/ : 0 /*OREAD*/);
+    wb_wire_reset();
+    g_twrite_pat_on = true;
+    long w0   = dev9p.write(f, chunk, 256, 0);
+    u32 seen0 = g_twrite_seen;
+    int lr    = -1;
+    u32 opseq = 0;
+    if (leg == 0) {
+        o  = m23_peer(root, 1 | 0x10 /*OWRITE|OTRUNC*/);
+        lr = o ? 0 : -1;
+        opseq = g_tlopen_last_seq;
+    } else if (leg == 1 && o) {
+        lr = dev9p.wstat_native(o, T_WSTAT_MODE, 0600u, 0, 0, 0, NULL);
+        opseq = g_tsetattr_last_seq;
+    } else if (leg == 2 && o) {
+        lr = dev9p_loom_register(o);
+        opseq = 0xffffffffu;
+    }
+    u32 seen1 = g_twrite_seen;
+    u32 len1  = g_twrite_cap_len;
+    u32 wseq1 = g_twrite_last_seq;
+    bool known = m23_known(f);
+    struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+    bool peer_elig = op && op->wb_eligible;
+    u32 holders1 = dev9p_wb_holders();
+    u8  probe[16];
+    u64 ps0 = 0;
+    u32 pg  = larder_page_serve(&g_client.larder, M23_PATH, 0, 0, sizeof(probe), 0,
+                                probe, &ps0);
+    long w1   = dev9p.write(f, chunk + 256, 64, 256);
+    u32 seen2 = g_twrite_seen;
+    int occ   = o ? d9_close(o) : -1;
+    int fcc   = d9_close(f);
+    u32 holders2 = dev9p_wb_holders();
+    bool pat  = g_twrite_pat_ok;
+    m23_end(root);
+
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)seen0, 0ull, "nothing on the wire");
+    TEST_EXPECT_EQ((u64)(s64)lr, 0ull, "the peer's change succeeds");
+    TEST_EXPECT_EQ((u64)seen1, 1ull, "after landing the held run");
+    TEST_EXPECT_EQ((u64)len1, 256ull, "all of it");
+    TEST_ASSERT(opseq == 0xffffffffu || wseq1 < opseq, "before the peer's own op");
+    TEST_ASSERT(!known, "the holder's anchor dropped");
+    TEST_ASSERT(!peer_elig, "the peer does not stage");
+    if (leg == 1) {
+        TEST_ASSERT(pg > 0, "a mode change keeps the pages the leg's flush installed (control)");
+    }
+    if (leg == 2) {
+        TEST_EXPECT_EQ((u64)pg, 0ull, "a registration drops the holder's own pages");
+    }
+    TEST_EXPECT_EQ((u64)holders1, (u64)hb + 1ull, "one holder still");
+    TEST_EXPECT_EQ((u64)w1, 64ull, "the holder's next write is taken");
+    TEST_EXPECT_EQ((u64)seen2, 2ull, "and goes through");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes");
+    TEST_EXPECT_EQ((u64)holders2, (u64)hb, "and leaves the registry");
+    TEST_ASSERT(pat, "every byte on the wire is the byte written");
+}
+
+void test_dev9p_m23_truncating_open_changes_the_file(void)   { m23_changing_leg(0); }
+void test_dev9p_m23_wstat_changes_the_file(void)             { m23_changing_leg(1); }
+void test_dev9p_m23_loom_registration_changes_the_file(void) { m23_changing_leg(2); }
+
+// One holder per client and file: a second create-born open of the same qid
+// writes through, and once the holder has closed, a new one holds.
+void test_dev9p_m23_one_holder_per_file(void) {
+    u32 hb = dev9p_wb_holders();
+    struct Spoor *root = NULL;
+    struct Spoor *f1 = wb_make_created(&root);
+    TEST_ASSERT(f1 != NULL, "create");
+    struct dev9p_priv *p1 = dev9p_priv_of(f1);
+    bool e1 = p1 && p1->wb_eligible;
+    struct Spoor *f2 = m23_create(root);
+    struct dev9p_priv *p2 = f2 ? dev9p_priv_of(f2) : NULL;
+    bool e2 = p2 && p2->wb_eligible;
+    u32 holders12 = dev9p_wb_holders();
+    int c2 = f2 ? d9_close(f2) : -1;
+    int c1 = d9_close(f1);
+    u32 holders0 = dev9p_wb_holders();
+    struct Spoor *f3 = m23_create(root);
+    struct dev9p_priv *p3 = f3 ? dev9p_priv_of(f3) : NULL;
+    bool e3 = p3 && p3->wb_eligible;
+    u32 holders3 = dev9p_wb_holders();
+    int c3 = f3 ? d9_close(f3) : -1;
+    u32 holders_end = dev9p_wb_holders();
+    m23_end(root);
+
+    TEST_ASSERT(e1, "the first create-born open holds");
+    TEST_ASSERT(f2 != NULL, "a second create of the file");
+    TEST_ASSERT(!e2, "does not stage: the file has a holder");
+    TEST_EXPECT_EQ((u64)holders12, (u64)hb + 1ull, "one holder");
+    TEST_EXPECT_EQ((u64)(s64)c2, 0ull, "the second closes");
+    TEST_EXPECT_EQ((u64)(s64)c1, 0ull, "the holder closes");
+    TEST_EXPECT_EQ((u64)holders0, (u64)hb, "and leaves the registry");
+    TEST_ASSERT(f3 != NULL, "a third create");
+    TEST_ASSERT(e3, "holds: the file had none");
+    TEST_EXPECT_EQ((u64)holders3, (u64)hb + 1ull, "one holder");
+    TEST_EXPECT_EQ((u64)(s64)c3, 0ull, "it closes");
+    TEST_EXPECT_EQ((u64)holders_end, (u64)hb, "and leaves");
+}
+
+// A flush a peer's leg runs that the server refuses latches on the holder, as
+// every refused flush does: the peer's fstat goes on, and the holder's next
+// write, fsync and last close report the loss.
+void test_dev9p_m23_leg_flush_failure_latches_on_the_holder(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    long w0  = dev9p.write(f, chunk, 256, 0);
+    g_twrite_fail_ecode = 28;   // ENOSPC
+    struct t_stat st;
+    int sr   = o ? dev9p.stat_native(o, &st) : -1;
+    u32 seen = g_twrite_seen;
+    long we  = dev9p.write(f, chunk + 256, 256, 256);
+    int fe   = dev9p.fsync(f, 0);
+    int occ  = o ? d9_close(o) : -1;
+    int fcc  = d9_close(f);
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL, "a peer");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "the peer's fstat goes on");
+    TEST_EXPECT_EQ((u64)seen, 1ull, "after the refused flush");
+    TEST_EXPECT_EQ((u64)(-we), 28ull, "the holder's next write reports the loss");
+    TEST_EXPECT_EQ((u64)(s64)(-fe), 28ull, "and its fsync");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer's close has nothing to report");
+    TEST_EXPECT_EQ((u64)(s64)fcc, (u64)(s64)-28, "the holder's last close reports it");
+}
+
+// A leg whose flush a caught note cancels returns EINTR and keeps the run, and
+// so does one a death ends (EIO): the operation did not happen. The next peer
+// read lands the run whole.
+static struct test_dying g_m23_thread;
+static struct Spoor     *g_m23_spoor;
+static long              g_m23_rc;
+
+static void m23_dying_read(void *arg) {
+    (void)arg;
+    u8 rb[16];
+    g_m23_rc = dev9p.read(g_m23_spoor, rb, sizeof(rb), 0);
+}
+
+void test_dev9p_m23_interrupted_leg_keeps_the_run(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t != NULL && !t->note_call_unwound, "a test thread's call has no mark");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    g_twrite_pat_on = true;
+    u8 rb[16];
+    long w0  = dev9p.write(f, chunk, 256, 0);
+    g_twrite_fail_ecode = P9_E_INTR;
+    t->note_call_unwound = true;        // what an unwind leaves
+    long r0  = o ? dev9p.read(o, rb, sizeof(rb), 0) : 0;
+    t->note_call_unwound = false;       // what the EL0-return tail clears
+    u32 seen0 = g_twrite_seen;
+    struct dev9p_priv *fp = dev9p_priv_of(f);
+    u32 kept0 = fp ? fp->wb_len : 0;
+    g_m23_spoor = o;
+    g_m23_rc    = 0;
+    bool started = o && test_dying_start(&g_m23_thread, m23_dying_read, NULL,
+                                         /*dead_now=*/true);
+    if (started) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_m23_thread));
+        if (test_dying_done(&g_m23_thread)) test_dying_reap(&g_m23_thread);
+    }
+    bool settled = !g_m23_thread.proc;          // a reader still running keeps o, f and the client
+    u32 seen1 = g_twrite_seen;
+    u32 kept1 = fp ? fp->wb_len : 0;
+    long r2   = o && settled ? dev9p.read(o, rb, sizeof(rb), 0) : -1;
+    u32 seen2 = g_twrite_seen;
+    u32 len2  = g_twrite_cap_len;
+    int occ   = o && settled ? d9_close(o) : -1;
+    int fcc   = settled ? d9_close(f) : -1;
+    bool pat  = g_twrite_pat_ok;
+    if (settled) m23_end(root);
+
+    TEST_ASSERT(o != NULL, "a peer");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)(-r0), (u64)T_E_INTR, "the interrupted read returns EINTR");
+    TEST_EXPECT_EQ((u64)seen0, 1ull, "its flush's Twrite went out and was cancelled");
+    TEST_EXPECT_EQ((u64)kept0, 256ull, "the run stays held");
+    TEST_ASSERT(started, "a dying peer thread");
+    TEST_EXPECT_EQ((u64)(-g_m23_rc), (u64)T_E_IO, "its read returns EIO");
+    TEST_EXPECT_EQ((u64)seen1, 1ull, "a death sends nothing");
+    TEST_EXPECT_EQ((u64)kept1, 256ull, "and the run stays held");
+    TEST_ASSERT(r2 > 0, "the next read returns bytes");
+    TEST_EXPECT_EQ((u64)seen2, 2ull, "after landing the run");
+    TEST_EXPECT_EQ((u64)len2, 256ull, "whole");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes, nothing lost");
+    TEST_ASSERT(pat, "every byte on the wire is the byte written");
+}
+
+// Prime the hint (the leaf's dentry and attr) and its pages, as
+// test_dev9p_cached_open_loose does, with nothing held yet.
+static bool m23_prime(struct Spoor *root, const char **names, const size_t *lens,
+                      struct t_stat *sts) {
+    struct larder *l = &g_client.larder;
+    struct Spoor *pn = spoor_clone(root);
+    struct Walkqid *pw = pn ? dev9p.walk_attrs(root, pn, names, lens, 1, sts) : NULL;
+    bool primed = pw && pw->spoor == pn;
+    if (pw) walkqid_free(pw);
+    if (pn && primed) spoor_clunk(pn);
+    else if (pn) { pn->aux = NULL; spoor_unref(pn); }   // unbound: it shares root's priv
+    (void)p9_client_reader_pump_ready(&g_client);
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 3 + 1);
+    larder_page_install(l, larder_gen_snapshot(l), M23_PATH, 0, 0, data,
+                        (u32)sizeof(data));
+    return primed;
+}
+
+// A held leaf is not opened from the cached hint: the open lands the run and
+// takes the normal path.
+void test_dev9p_m23_cached_open_of_a_held_file_falls_back(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct larder *l = &g_client.larder;
+    g_wga_path_base = M23_PATH;
+    const char *names[1] = { "wbfile" };
+    size_t lens[1] = { 6 };
+    struct t_stat sts[DEV_WALK_ATTRS_MAX];
+    bool primed = m23_prime(root, names, lens, sts);
+    // Control: with nothing held the hint serves.
+    struct Spoor *co0 = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
+    bool served0 = co0 != NULL;
+    if (co0) spoor_clunk(co0);
+    wb_wire_reset();
+    long w0   = dev9p.write(f, chunk, 256, 0);
+    u32 seen0 = g_twrite_seen;
+    struct Spoor *co1 = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
+    bool served1 = co1 != NULL;
+    if (co1) spoor_clunk(co1);
+    u32 seen1 = g_twrite_seen;
+    u32 len1  = g_twrite_cap_len;
+    int fcc   = d9_close(f);
+    larder_destroy(l);
+    m23_end(root);
+
+    TEST_ASSERT(primed, "the hint is primed");
+    TEST_ASSERT(served0, "with nothing held the cached open serves (control)");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)seen0, 0ull, "nothing on the wire");
+    TEST_ASSERT(!served1, "a held file takes the normal path");
+    TEST_EXPECT_EQ((u64)seen1, 1ull, "after landing the run");
+    TEST_EXPECT_EQ((u64)len1, 256ull, "all of it");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes, nothing lost");
+}
+
+// A caught note that cancels a cached open's leg flush fails the open with
+// EINTR (dev_walk_failed), as the leg of every other open does: the resolver
+// must not take the normal path and open the file with its run still held. The
+// control, one variable away, is the test above: no mark, and the open falls
+// back after the flush lands.
+void test_dev9p_m23_cached_open_interrupted_fails(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t != NULL && !t->note_call_unwound, "a test thread's call has no mark");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct larder *l = &g_client.larder;
+    g_wga_path_base = M23_PATH;
+    const char *names[1] = { "wbfile" };
+    size_t lens[1] = { 6 };
+    struct t_stat sts[DEV_WALK_ATTRS_MAX];
+    bool primed = m23_prime(root, names, lens, sts);
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    t->walk_errno = 0;
+    g_twrite_fail_ecode = P9_E_INTR;
+    t->note_call_unwound = true;        // what an unwind leaves
+    struct Spoor *co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
+    t->note_call_unwound = false;       // what the EL0-return tail clears
+    u16 werr = t->walk_errno;
+    t->walk_errno = 0;
+    bool served = co != NULL;
+    if (co) spoor_clunk(co);
+    u32 seen0 = g_twrite_seen;
+    struct dev9p_priv *fp = dev9p_priv_of(f);
+    u32 kept = fp ? fp->wb_len : 0;
+    int fcc   = d9_close(f);
+    u32 seen1 = g_twrite_seen;
+    u32 len1  = g_twrite_cap_len;
+    larder_destroy(l);
+    m23_end(root);
+
+    TEST_ASSERT(primed, "the hint is primed");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_ASSERT(!served, "an interrupted cached open opens nothing");
+    TEST_EXPECT_EQ((u64)werr, (u64)T_E_INTR, "and fails the open EINTR, not by the normal path");
+    TEST_EXPECT_EQ((u64)seen0, 1ull, "its flush's Twrite went out and was cancelled");
+    TEST_EXPECT_EQ((u64)kept, 256ull, "the run stays held");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder's close lands it");
+    TEST_EXPECT_EQ((u64)seen1, 2ull, "with one more Twrite");
+    TEST_EXPECT_EQ((u64)len1, 256ull, "all of it");
+}
+
+// A server that answers a leg's flush Rlerror(EINTR) has refused the run: with
+// no mark the EINTR is the server's, not a cancellation. The leg returns as for
+// any refusal, so the peer's fstat goes on, and the holder's latch holds EIO
+// (vote M28) for its next write and its last close. The control, one variable
+// away, is m23_interrupted_leg_keeps_the_run: the mark.
+void test_dev9p_m23_server_eintr_is_a_refusal(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t != NULL && !t->note_call_unwound, "a test thread's call has no mark");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    g_twrite_fail_ecode = P9_E_INTR;
+    struct t_stat st;
+    int sr   = o ? dev9p.stat_native(o, &st) : -1;
+    u32 seen = g_twrite_seen;
+    struct dev9p_priv *fp = dev9p_priv_of(f);
+    u32 kept = fp ? fp->wb_len : 1;
+    u32 err  = fp ? (u32)fp->wb_err : 0;
+    long we  = dev9p.write(f, chunk + 256, 256, 256);
+    int occ  = o ? d9_close(o) : -1;
+    int fcc  = d9_close(f);
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL, "a peer");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "the peer's fstat goes on");
+    TEST_EXPECT_EQ((u64)seen, 1ull, "after the refused flush");
+    TEST_EXPECT_EQ((u64)kept, 0ull, "which dropped the run");
+    TEST_EXPECT_EQ((u64)err, (u64)T_E_IO, "and latched the server's EINTR on the holder as EIO");
+    TEST_EXPECT_EQ((u64)(-we), (u64)T_E_IO, "the holder's next write reports it");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer's close has nothing to report");
+    TEST_EXPECT_EQ((u64)(s64)fcc, (u64)(s64)-T_E_IO, "the holder's last close reports it");
+}
+
+// A leg waiting out a run on its way to a closer sleeps between looks on every
+// thread, a death-reachable one included, which a yield would spin for as long
+// as the closer holds the run. A test entry with no holder stands for the
+// closer job's.
+static int m23_never(void *arg) { (void)arg; return 0; }
+
+void test_dev9p_m23_leg_wait_sleeps(void) {
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    int fc = d9_close(f);               // the file has no holder now
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    u64 w0 = dev9p_wb_leg_waits();
+    u64 s0 = dev9p_wb_leg_sleeps();
+    dev9p_wb_test_job(&g_client, M23_PATH, true);
+    g_m23_spoor = o;
+    g_m23_rc    = 0;
+    bool started = o && test_dying_start(&g_m23_thread, m23_dying_read, NULL,
+                                         /*dead_now=*/false);
+    struct Rendez r;
+    rendez_init(&r);
+    if (started) (void)tsleep(&r, m23_never, NULL, timer_now_ns() + 50000000ull);
+    u64 w1 = dev9p_wb_leg_waits();
+    bool done_early = started && test_dying_done(&g_m23_thread);
+    dev9p_wb_test_job(&g_client, M23_PATH, false);
+    bool done = false;
+    if (started) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_m23_thread));
+        done = test_dying_done(&g_m23_thread);
+        // Never tear the fixture down under a live reader: a kill ends its wait.
+        if (!done) test_dying_kill(&g_m23_thread);
+        TEST_YIELD_UNTIL(test_dying_done(&g_m23_thread));
+        test_dying_reap(&g_m23_thread);
+    }
+    u64 w2 = dev9p_wb_leg_waits();
+    u64 s2 = dev9p_wb_leg_sleeps();
+    int occ = o ? d9_close(o) : -1;
+    m23_end(root);
+
+    TEST_EXPECT_EQ((u64)(s64)fc, 0ull, "the holder closes and leaves the registry");
+    TEST_ASSERT(o != NULL, "a peer");
+    TEST_ASSERT(started, "a death-reachable peer thread");
+    TEST_ASSERT(w1 - w0 >= 1, "its read waits for the run");
+    TEST_ASSERT(w1 - w0 <= 12, "sleeping between looks: a yield looks thousands of times in 50 ms");
+    TEST_ASSERT(!done_early, "and does not read meanwhile");
+    TEST_ASSERT(done, "it reads once the run is gone");
+    TEST_EXPECT_EQ(s2 - s0, w2 - w0, "every look slept");
+    TEST_ASSERT(g_m23_rc > 0, "and the read returns bytes");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+}
+
+// =============================================================================
+// Votes M24, M24a, M25 (LARDER-DESIGN 12.6, 13): a change pins the file from its
+// leg until its wire operation and its drops are done, found holder or not, the
+// holder's own included (M26); a registration while a pin stands
+// is refused; the flush's own install is skipped, and the file's pages dropped,
+// when an event named the file after the flush froze its run; and an fsync whose
+// leg flush the server refused returns the refusal.
+// =============================================================================
+
+static void m24_probe_on(void) {
+    g_m24_log_n = 0;
+    g_m24_path  = M23_PATH;
+    g_m24_probe = true;
+}
+
+void test_dev9p_m24_change_pins_the_file(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    u32 hb = dev9p_wb_holders();
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 2 /*ORDWR*/);
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    m24_probe_on();
+    long wo = o ? dev9p.write(o, chunk + 512, 64, 512) : -1;
+    u32 n1  = g_m24_log_n;
+    u32 p1  = dev9p_wb_pins(&g_client, M23_PATH);
+    long wh = dev9p.write(f, chunk + 256, 64, 256);
+    u32 n2  = g_m24_log_n;
+    int sr  = o ? dev9p.wstat_native(o, T_WSTAT_MODE, 0600u, 0, 0, 0, NULL) : -1;
+    u32 n3  = g_m24_log_n;
+    u32 p3  = dev9p_wb_pins(&g_client, M23_PATH);
+    struct Spoor *t = m23_peer(root, 1 | 0x10 /*OWRITE|OTRUNC*/);
+    u32 n4  = g_m24_log_n;
+    u32 p4  = dev9p_wb_pins(&g_client, M23_PATH);
+    g_m24_probe = false;
+    struct dev9p_priv *tp = t ? dev9p_priv_of(t) : NULL;
+    bool t_elig = tp && tp->wb_eligible;
+    u8  ty[8];
+    u32 pn[8];
+    for (u32 i = 0; i < 8; i++) { ty[i] = g_m24_type[i]; pn[i] = g_m24_pins[i]; }
+    u32 holders1 = dev9p_wb_holders();
+    int tcc = t ? d9_close(t) : -1;
+    int occ = o ? d9_close(o) : -1;
+    int fcc = d9_close(f);
+    u32 holders2 = dev9p_wb_holders();
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL, "a peer open for writing");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)wo, 64ull, "the peer's write is taken");
+    TEST_EXPECT_EQ((u64)n1, 2ull, "two Twrites: the holder's run, then the peer's");
+    TEST_ASSERT(ty[0] == P9_TWRITE && pn[0] == 1, "the pin stood over the leg's flush");
+    TEST_ASSERT(ty[1] == P9_TWRITE && pn[1] == 1, "and over the peer's own Twrite");
+    TEST_EXPECT_EQ((u64)p1, 0ull, "and was released once the write was done");
+    TEST_EXPECT_EQ((u64)wh, 64ull, "the holder's next write is taken");
+    TEST_EXPECT_EQ((u64)n2, 3ull, "and goes through: its anchor dropped");
+    TEST_ASSERT(ty[2] == P9_TWRITE && pn[2] == 1, "the holder's own write-through pins too (M26)");
+    TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "the peer's mode change succeeds");
+    TEST_EXPECT_EQ((u64)n3, 4ull, "with one Tsetattr");
+    TEST_ASSERT(ty[3] == P9_TSETATTR && pn[3] == 1,
+                "pinned though nothing was held: every change pins (M24a)");
+    TEST_EXPECT_EQ((u64)p3, 0ull, "and released after it");
+    TEST_ASSERT(t != NULL, "a truncating open");
+    TEST_EXPECT_EQ((u64)n4, 5ull, "with one Tlopen");
+    TEST_ASSERT(ty[4] == P9_TLOPEN && pn[4] == 1, "pinned over its Tlopen");
+    TEST_EXPECT_EQ((u64)p4, 0ull, "and released by its refused registration");
+    TEST_ASSERT(!t_elig, "which leaves it writing through: the file has a holder");
+    TEST_EXPECT_EQ((u64)holders1, (u64)hb + 1ull, "one holder");
+    TEST_EXPECT_EQ((u64)(s64)tcc, 0ull, "the truncating open closes");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes");
+    TEST_EXPECT_EQ((u64)holders2, (u64)hb, "and leaves the registry");
+}
+
+// While a pin stands no open becomes the file's holder: a create-born open and
+// a truncating one both write through for their lives. Once it goes, the next
+// create-born open holds (the control).
+void test_dev9p_m24_pin_refuses_a_holder(void) {
+    u32 hb = dev9p_wb_holders();
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    g_client.loose = true;
+    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    dev9p_wb_test_pin(&g_client, M23_PATH, true);
+    u32 pins0 = dev9p_wb_pins(&g_client, M23_PATH);
+    struct Spoor *f1 = m23_create(root);
+    struct dev9p_priv *p1 = f1 ? dev9p_priv_of(f1) : NULL;
+    bool e1 = p1 && p1->wb_eligible;
+    u32 holders1 = dev9p_wb_holders();
+    m24_probe_on();
+    struct Spoor *t = m23_peer(root, 1 | 0x10 /*OWRITE|OTRUNC*/);
+    g_m24_probe = false;
+    u32 tn    = g_m24_log_n;
+    u8  tty   = g_m24_type[0];
+    u32 tpins = g_m24_pins[0];
+    struct dev9p_priv *tp = t ? dev9p_priv_of(t) : NULL;
+    bool et = tp && tp->wb_eligible;
+    u32 pins1    = dev9p_wb_pins(&g_client, M23_PATH);
+    u32 holders2 = dev9p_wb_holders();
+    dev9p_wb_test_pin(&g_client, M23_PATH, false);
+    struct Spoor *f2 = m23_create(root);
+    struct dev9p_priv *p2 = f2 ? dev9p_priv_of(f2) : NULL;
+    bool e2 = p2 && p2->wb_eligible;
+    u32 holders3 = dev9p_wb_holders();
+    int c2 = f2 ? d9_close(f2) : -1;
+    int ct = t ? d9_close(t) : -1;
+    int c1 = f1 ? d9_close(f1) : -1;
+    u32 holders4 = dev9p_wb_holders();
+    m23_end(root);
+
+    TEST_EXPECT_EQ((u64)pins0, 1ull, "the test's pin stands");
+    TEST_ASSERT(f1 != NULL, "a create-born open");
+    TEST_ASSERT(!e1, "does not hold while a pin stands");
+    TEST_EXPECT_EQ((u64)holders1, (u64)hb, "nothing registered");
+    TEST_ASSERT(t != NULL, "a truncating open");
+    TEST_EXPECT_EQ((u64)tn, 1ull, "one Tlopen, with the test's pin standing");
+    TEST_ASSERT(tty == P9_TLOPEN && tpins == 2,
+                "a truncating open with no holder pins over its Tlopen too (M24a)");
+    TEST_ASSERT(!et, "does not hold either");
+    TEST_EXPECT_EQ((u64)pins1, 1ull, "and released its own pin: the test's alone stands");
+    TEST_EXPECT_EQ((u64)holders2, (u64)hb, "nothing registered");
+    TEST_ASSERT(f2 != NULL, "with the pin gone, a create-born open");
+    TEST_ASSERT(e2, "holds (control)");
+    TEST_EXPECT_EQ((u64)holders3, (u64)hb + 1ull, "one holder");
+    TEST_EXPECT_EQ((u64)(s64)c2, 0ull, "the holder closes");
+    TEST_EXPECT_EQ((u64)(s64)ct, 0ull, "the truncating open closes");
+    TEST_EXPECT_EQ((u64)(s64)c1, 0ull, "the first create-born open closes");
+    TEST_EXPECT_EQ((u64)holders4, (u64)hb, "and the registry is as it was");
+}
+
+// The flush's own install asks whether an event named the file after the run
+// froze: one did (the responder raises it while the run is on the wire), so the
+// install is skipped and the file's pages drop. The control, one variable away:
+// an event naming another file installs as before.
+void test_dev9p_m24_guard_skips_the_own_install(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct larder *l = &g_client.larder;
+    u8  probe[16];
+    u64 ps0 = 0;
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    u64 in0 = l->page_own_installs;
+    u64 sk0 = l->page_own_skips;
+    g_m24_event_path = 0x99u;
+    int fe0  = dev9p.fsync(f, 0);
+    u64 in1  = l->page_own_installs;
+    u64 sk1  = l->page_own_skips;
+    u32 pg1  = larder_page_serve(l, M23_PATH, 0, 0, sizeof(probe), 0, probe, &ps0);
+    long w1  = dev9p.write(f, chunk + 256, 256, 256);
+    g_m24_event_path = M23_PATH;
+    int fe1  = dev9p.fsync(f, 0);
+    u64 in2  = l->page_own_installs;
+    u64 sk2  = l->page_own_skips;
+    u32 pg2  = larder_page_serve(l, M23_PATH, 0, 0, sizeof(probe), 0, probe, &ps0);
+    u32 seen = g_twrite_seen;
+    u64 left = g_m24_event_path;
+    g_m24_event_path = 0;
+    int fcc  = d9_close(f);
+    m23_end(root);
+
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)(s64)fe0, 0ull, "its fsync lands the run");
+    TEST_EXPECT_EQ(in1 - in0, 1ull, "and installs its page as own");
+    TEST_EXPECT_EQ(sk1, sk0, "an event naming another file skips nothing (control)");
+    TEST_EXPECT_EQ((u64)pg1, (u64)sizeof(probe), "the own page serves");
+    TEST_EXPECT_EQ((u64)w1, 256ull, "the next write is held");
+    TEST_EXPECT_EQ((u64)(s64)fe1, 0ull, "the next fsync lands it");
+    TEST_EXPECT_EQ((u64)seen, 2ull, "one Twrite each");
+    TEST_EXPECT_EQ(left, 0ull, "the event was raised while the run was on the wire");
+    TEST_EXPECT_EQ(in2, in1, "an event naming the file since the freeze skips the install");
+    TEST_EXPECT_EQ(sk2 - sk1, 1ull, "and is counted");
+    TEST_EXPECT_EQ((u64)pg2, 0ull, "and the file's pages drop");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes, nothing lost");
+}
+
+// An fsync through another open writes back what the holder holds, and when the
+// server refuses that run the fsync returns the refusal, as Linux reports a
+// failed writeback to every descriptor's next fsync; the holder keeps its latch
+// for its own report. A third open's fsync, which flushes nothing, is told of it
+// by the record made at the refusal (vote M30a).
+void test_dev9p_m25_peer_fsync_reports_a_refused_run(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o  = m23_peer(root, 0 /*OREAD*/);
+    struct Spoor *o2 = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    g_twrite_fail_ecode = 28;   // ENOSPC
+    int fo    = o ? dev9p.fsync(o, 0) : 1;
+    u32 seen1 = g_twrite_seen;
+    int fo2   = o2 ? dev9p.fsync(o2, 0) : 1;
+    u32 seen2 = g_twrite_seen;
+    long we   = dev9p.write(f, chunk + 256, 256, 256);
+    int oc    = o ? d9_close(o) : -1;
+    int oc2   = o2 ? d9_close(o2) : -1;
+    int fcc   = d9_close(f);
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL && o2 != NULL, "two peers");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)(s64)(-fo), 28ull, "the peer's fsync returns the refusal of the run it flushed");
+    TEST_EXPECT_EQ((u64)seen1, 1ull, "one Twrite: the refused run");
+    TEST_EXPECT_EQ((u64)(s64)(-fo2), 28ull, "a third open's fsync flushes nothing and is told of the refusal (M30a)");
+    TEST_EXPECT_EQ((u64)seen2, 1ull, "and sends no Twrite");
+    TEST_EXPECT_EQ((u64)(-we), 28ull, "the holder's next write reports the loss too");
+    TEST_EXPECT_EQ((u64)(s64)oc, 0ull, "the peer closes");
+    TEST_EXPECT_EQ((u64)(s64)oc2, 0ull, "the third open closes");
+    TEST_EXPECT_EQ((u64)(s64)fcc, (u64)(s64)-28, "the holder's last close reports it");
+}
+
+static struct Proc *oc9_proc(struct Spoor *root, hidx_t *fd_out);
+
+// Vote M26: the holder's own changes pin the file too -- its wstat over the flush
+// of its own run and its Tsetattr, and its write-through after -- since its wire
+// operation runs outside its wb_lock, and its entry can leave meanwhile.
+void test_dev9p_m26_holder_changes_pin(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    m24_probe_on();
+    int  sr = dev9p.wstat_native(f, T_WSTAT_SIZE, 0, 0, 0, 128, NULL);
+    u32  p1 = dev9p_wb_pins(&g_client, M23_PATH);
+    long wt = dev9p.write(f, chunk + 128, 64, 128);
+    u32  p2 = dev9p_wb_pins(&g_client, M23_PATH);
+    g_m24_probe = false;
+    u32 n = g_m24_log_n;
+    u8  ty[3];
+    u32 pn[3];
+    for (u32 i = 0; i < 3; i++) { ty[i] = g_m24_type[i]; pn[i] = g_m24_pins[i]; }
+    int fcc = d9_close(f);
+    m23_end(root);
+
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "its truncate succeeds");
+    TEST_EXPECT_EQ((u64)n, 3ull, "a Twrite, a Tsetattr and a Twrite");
+    TEST_ASSERT(ty[0] == P9_TWRITE && pn[0] == 1, "the holder's wstat lands its own run under its pin");
+    TEST_ASSERT(ty[1] == P9_TSETATTR && pn[1] == 1, "and pins over its own Tsetattr (M26)");
+    TEST_EXPECT_EQ((u64)p1, 0ull, "released once its drops are done");
+    TEST_EXPECT_EQ((u64)wt, 64ull, "its next write is taken");
+    TEST_ASSERT(ty[2] == P9_TWRITE && pn[2] == 1, "and goes through under its pin (M26)");
+    TEST_EXPECT_EQ((u64)p2, 0ull, "released after it");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes");
+}
+
+// Vote M27: a run a closer lost is recorded against the file on its client. An
+// open made before the loss, or after it while nobody had been told, hears it at
+// its next fsync, once, as EIO (the space errnos as they are, vote M28); an open
+// made after one was told hears nothing. A full table evicts its oldest record,
+// and that loss is told to nobody: one record fewer, and it is told (the control).
+void test_dev9p_m27_lost_run_reaches_the_next_fsync(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    // A session that stages names its opens (vote M33), and told-once is a named
+    // open's: an unnamed report marks nothing (m35_unnamed_report_marks_no_record_told).
+    g_client.loose = true;
+    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    dev9p_wb_test_loss(&g_client, 0x2000u, -T_E_IO);        // the oldest record
+    struct Spoor *a = m23_peer(root, 0 /*OREAD*/);           // before the loss
+    dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_INTR);
+    struct Spoor *b = m23_peer(root, 0 /*OREAD*/);           // after it, nobody told
+    int fa1 = a ? dev9p.fsync(a, 0) : 1;
+    int fa2 = a ? dev9p.fsync(a, 0) : 1;
+    int fb1 = b ? dev9p.fsync(b, 0) : 1;
+    struct Spoor *c = m23_peer(root, 0 /*OREAD*/);           // after one was told
+    int fc1 = c ? dev9p.fsync(c, 0) : 1;
+    dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_NOSPC);
+    int fc2 = c ? dev9p.fsync(c, 0) : 1;
+    int fb2 = b ? dev9p.fsync(b, 0) : 1;
+    struct Spoor *d = m23_peer(root, 0 /*OREAD*/);
+    struct Spoor *e = m23_peer(root, 0 /*OREAD*/);
+    dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_IO);
+    for (u32 i = 0; i + 1u < P9_WB_LOSS_MAX; i++)
+        dev9p_wb_test_loss(&g_client, 0x1000u + i, -T_E_IO);
+    int fe1 = e ? dev9p.fsync(e, 0) : 1;
+    dev9p_wb_test_loss(&g_client, 0x1000u + P9_WB_LOSS_MAX, -T_E_IO);
+    int fd1 = d ? dev9p.fsync(d, 0) : 1;
+    int ca = a ? d9_close(a) : -1, cb = b ? d9_close(b) : -1, cc = c ? d9_close(c) : -1;
+    int cd = d ? d9_close(d) : -1, ce = e ? d9_close(e) : -1;
+    m23_end(root);
+
+    TEST_ASSERT(a && b && c && d && e, "five opens of the file");
+    TEST_EXPECT_EQ((u64)(s64)fa1, (u64)(s64)-T_E_IO, "an open made before the loss hears it at its next fsync, as EIO");
+    TEST_EXPECT_EQ((u64)(s64)fa2, 0ull, "once");
+    TEST_EXPECT_EQ((u64)(s64)fb1, (u64)(s64)-T_E_IO, "an open made after it while nobody had been told hears it too");
+    TEST_EXPECT_EQ((u64)(s64)fc1, 0ull, "an open made after one was told hears nothing");
+    TEST_EXPECT_EQ((u64)(s64)fc2, (u64)(s64)-T_E_NOSPC, "a later loss reaches it, ENOSPC as it is");
+    TEST_EXPECT_EQ((u64)(s64)fb2, (u64)(s64)-T_E_NOSPC, "and every open behind it");
+    TEST_EXPECT_EQ((u64)(s64)fe1, (u64)(s64)-T_E_IO, "with one slot to spare the record survives (control)");
+    TEST_EXPECT_EQ((u64)(s64)fd1, 0ull, "evicted as the oldest, its loss is told to nobody");
+    TEST_ASSERT(ca == 0 && cb == 0 && cc == 0 && cd == 0 && ce == 0, "every open closes");
+}
+
+// A holder whose last reference goes with a run staged hands the run to a closer
+// with its clunk. A test's bare client has none, so the run is lost, and recorded
+// (vote M27): a peer opened before hears it at its next fsync, once.
+void test_dev9p_m27_unhanded_run_is_recorded(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    p9_close_flush_quiet_for_test(true);
+    spoor_clunk(f);                  // its last reference, with no descriptor's close
+    p9_close_flush_quiet_for_test(false);
+    u32 seen = g_twrite_seen;
+    int f1  = o ? dev9p.fsync(o, 0) : 1;
+    int f2  = o ? dev9p.fsync(o, 0) : 1;
+    int occ = o ? d9_close(o) : -1;
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL, "a peer");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)seen, 0ull, "the run never reached the server");
+    TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO, "the peer's next fsync hears the loss");
+    TEST_EXPECT_EQ((u64)(s64)f2, 0ull, "once");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+}
+
+// Votes M30, M30a: a refused run is recorded at its refusal, so a last close
+// whose flush the server refuses tells the file's other opens at their next
+// fsync, once, whether or not its own answer reaches a program (an exit's close
+// reaches none). The control, one variable away: the server takes the run, and
+// the peer hears nothing.
+void test_dev9p_m30_closing_refusal_reaches_a_peer(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 3; i++) {
+        bool refuse = i != 0, heard = i == 1;
+        struct Spoor *root = NULL;
+        struct Spoor *f = wb_make_created(&root);
+        TEST_ASSERT(f != NULL, "create");
+        struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+        wb_wire_reset();
+        long w0 = dev9p.write(f, chunk, 256, 0);
+        g_twrite_fail_ecode = refuse ? 28u : 0u;   // ENOSPC
+        p9_close_flush_quiet_for_test(true);
+        int frc = dev9p.fd_close(f, heard);
+        p9_close_flush_quiet_for_test(false);
+        int crc  = spoor_clunk_rc(f);
+        u32 seen = g_twrite_seen;
+        int f1   = o ? dev9p.fsync(o, 0) : 1;
+        int f2   = o ? dev9p.fsync(o, 0) : 1;
+        int occ  = o ? d9_close(o) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(o != NULL, "a peer opened before the close");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+        TEST_EXPECT_EQ((u64)seen, 1ull, "its last close sends the run");
+        TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "and the slot's reference goes");
+        if (!refuse) {
+            TEST_EXPECT_EQ((u64)(s64)frc, 0ull, "the server takes the run (control)");
+            TEST_EXPECT_EQ((u64)(s64)f1, 0ull, "and the peer hears nothing");
+        } else {
+            TEST_EXPECT_EQ((u64)(s64)(-frc), 28ull,
+                           heard ? "the heard close reports the refusal to its program"
+                                 : "the unheard close reports it to nobody");
+            TEST_EXPECT_EQ((u64)(s64)(-f1), 28ull,
+                           heard ? "the peer's next fsync hears it too, ENOSPC as it is"
+                                 : "the peer's next fsync hears it, ENOSPC as it is");
+            TEST_EXPECT_EQ((u64)(s64)f2, 0ull, "once");
+        }
+        TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+    }
+}
+
+// Vote M30a: a refused run is recorded once, at its refusal, under the holder's
+// lock. A peer whose fsync's leg met the refusal returns it and is caught up, so
+// it is not told again -- not by its next fsync, nor after the holder's unheard
+// last close reports the latch again. A third open made before is told by the
+// record, once; an open made after one was told hears nothing.
+void test_dev9p_m30a_a_loss_is_told_once(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    struct Spoor *q = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    g_twrite_fail_ecode = T_E_ACCES;   // crosses the client as itself: EIO is M28's
+    int fo1 = o ? dev9p.fsync(o, 0) : 1;      // its leg meets the refusal
+    int fo2 = o ? dev9p.fsync(o, 0) : 1;
+    int fq1 = q ? dev9p.fsync(q, 0) : 1;
+    int fq2 = q ? dev9p.fsync(q, 0) : 1;
+    p9_close_flush_quiet_for_test(true);
+    int frc = dev9p.fd_close(f, false);       // an exit's close: the latch again
+    p9_close_flush_quiet_for_test(false);
+    int crc = spoor_clunk_rc(f);
+    int fo3 = o ? dev9p.fsync(o, 0) : 1;
+    int fq3 = q ? dev9p.fsync(q, 0) : 1;
+    struct Spoor *r = m23_peer(root, 0 /*OREAD*/);
+    int fr1  = r ? dev9p.fsync(r, 0) : 1;
+    u32 seen = g_twrite_seen;
+    int oc = o ? d9_close(o) : -1, qc = q ? d9_close(q) : -1, rcl = r ? d9_close(r) : -1;
+    m23_end(root);
+
+    TEST_ASSERT(o && q && r, "three peers");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)(s64)fo1, (u64)(s64)-T_E_IO, "the peer whose leg met the refusal returns it, as EIO");
+    TEST_EXPECT_EQ((u64)(s64)fo2, 0ull, "and is not told it again");
+    TEST_EXPECT_EQ((u64)(s64)fq1, (u64)(s64)-T_E_IO, "a third open made before is told by the record");
+    TEST_EXPECT_EQ((u64)(s64)fq2, 0ull, "once");
+    TEST_EXPECT_EQ((u64)(s64)frc, (u64)(s64)-T_E_IO, "the holder's unheard last close reports its latch");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "and its slot's reference goes");
+    TEST_EXPECT_EQ((u64)(s64)fo3, 0ull, "which tells the peer nothing new");
+    TEST_EXPECT_EQ((u64)(s64)fq3, 0ull, "nor the third open");
+    TEST_EXPECT_EQ((u64)(s64)fr1, 0ull, "an open made after one was told hears nothing");
+    TEST_EXPECT_EQ((u64)seen, 1ull, "one Twrite: the refused run");
+    TEST_ASSERT(oc == 0 && qc == 0 && rcl == 0, "every peer closes");
+}
+
+// Vote M30a: every fsync that reports a loss brings its open up to date, the
+// holder's own included, so its refused fsync marks the record told: an open made
+// after it hears nothing, as on Linux. The control, one variable away (when the
+// open was made): an open made before is told by the record, once.
+void test_dev9p_m30a_holders_fsync_marks_the_loss_told(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    g_twrite_fail_ecode = T_E_ACCES;   // crosses the client as itself: EIO is M28's
+    int fh1 = dev9p.fsync(f, 0);
+    g_twrite_fail_ecode = 0;
+    struct Spoor *a = m23_peer(root, 0 /*OREAD*/);
+    int fa1 = a ? dev9p.fsync(a, 0) : 1;
+    int fo1 = o ? dev9p.fsync(o, 0) : 1;
+    int fo2 = o ? dev9p.fsync(o, 0) : 1;
+    int fh2 = dev9p.fsync(f, 0);
+    u32 seen = g_twrite_seen;
+    int oc = o ? d9_close(o) : -1, ac = a ? d9_close(a) : -1;
+    int hc = d9_close(f);
+    m23_end(root);
+
+    TEST_ASSERT(o && a, "a peer opened before the holder's fsync and one after");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)(s64)fh1, (u64)(s64)-T_E_IO, "the holder's fsync is refused, as EIO");
+    TEST_EXPECT_EQ((u64)(s64)fa1, 0ull, "an open made after the holder was told hears nothing");
+    TEST_EXPECT_EQ((u64)(s64)fo1, (u64)(s64)-T_E_IO, "CONTROL: an open made before is told by the record");
+    TEST_EXPECT_EQ((u64)(s64)fo2, 0ull, "CONTROL: once");
+    TEST_EXPECT_EQ((u64)(s64)fh2, (u64)(s64)-T_E_IO, "the holder's latch answers again");
+    TEST_EXPECT_EQ((u64)seen, 1ull, "one Twrite: the refused run");
+    TEST_EXPECT_EQ((u64)(s64)hc, (u64)(s64)-T_E_IO, "the holder's last close reports its latch");
+    TEST_ASSERT(oc == 0 && ac == 0, "both peers close");
+}
+
+// Vote M31's fixtures: a loose cacheable session; a create of wbfile whose new
+// file the server names by generation `gen`, or by none; an open of wbfile through
+// a walk that asks the generation, which the server answers `gen`.
+static void lk_drop(struct Spoor *c);
+
+static struct Spoor *m31_root_on(bool fifo) {
+    struct Spoor *root = open_client_and_root(fifo);
+    if (!root) return NULL;
+    g_client.loose = true;
+    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    return root;
+}
+
+static struct Spoor *m31_root(void) {
+    return m31_root_on(false);
+}
+
+static struct Spoor *m31_create(struct Spoor *root, bool named, u64 gen) {
+    g_ga_valid = named ? (P9_GETATTR_BASIC | P9_GETATTR_GEN) : P9_GETATTR_BASIC;
+    g_ga_gen   = gen;
+    struct Spoor *f = m23_create(root);
+    g_ga_valid = 0x7ffu;
+    return f;
+}
+
+static struct Spoor *m31_peer(struct Spoor *root, u64 gen) {
+    struct Spoor *nc = spoor_clone(root);
+    if (!nc) return NULL;
+    const char *names[1] = { "wbfile" };
+    size_t lens[1] = { 6 };
+    struct t_stat sts[DEV_WALK_ATTRS_MAX];
+    g_wga_path_base  = M23_PATH;
+    g_tlopen_path_ov = M23_PATH;
+    g_ga_gen         = gen;
+    struct Walkqid *w = dev9p.walk_attrs(root, nc, names, lens, 1, sts);
+    if (w == DEV_WALK_ATTRS_UNSUPPORTED) w = NULL;
+    bool bound = w && w->nqid == 1 && w->spoor == nc;
+    if (w) walkqid_free(w);
+    if (!bound) {
+        nc->aux = NULL;                 // unbound, the clone shares root's priv
+        spoor_unref(nc);
+        return NULL;
+    }
+    struct Spoor *o = dev9p.open(nc, 0 /*OREAD*/);
+    if (!o) spoor_clunk(nc);
+    return o;
+}
+
+// Vote M31: a deleted file's unheard loss is its own. A new file at its inode
+// number, which the server names by another generation, is not told it. The
+// controls, one variable away: the same generation is the same file, and a server
+// that names none leaves the number alone to name it, so each is told, once.
+void test_dev9p_m31_a_dead_files_loss_is_not_the_new_files(void) {
+    for (u32 i = 0; i < 3; i++) {
+        bool other = i == 1, named = i != 2;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        dev9p_wb_test_loss_gen(&g_client, M23_PATH, 0x51u, -T_E_IO);   // the dead file's
+        struct Spoor *f = m31_create(root, named, other ? 0x52u : 0x51u);
+        struct dev9p_priv *fp = f ? dev9p_priv_of(f) : NULL;
+        bool e = fp && fp->wb_eligible;
+        int f1 = f ? dev9p.fsync(f, 0) : 1;
+        int f2 = f ? dev9p.fsync(f, 0) : 1;
+        int fc = f ? d9_close(f) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(f != NULL, "a create at the dead file's number");
+        TEST_ASSERT(e, "it holds");
+        if (other) {
+            TEST_EXPECT_EQ((u64)(s64)f1, 0ull,
+                           "another generation: the dead file's loss is not the new file's");
+        } else {
+            TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO,
+                           named ? "CONTROL: the same generation is told"
+                                 : "CONTROL: a server that names no generation: told by number");
+            TEST_EXPECT_EQ((u64)(s64)f2, 0ull, "CONTROL: once");
+        }
+        TEST_EXPECT_EQ((u64)(s64)fc, 0ull, "it closes");
+    }
+}
+
+// Vote M31: Stratum gives a deleted file's inode number to the next file created,
+// while the dead file's holder keeps its entry until its last close. A new file at
+// that number, of another generation, holds; its fsync neither lands the dead
+// holder's run nor hears that run refused; the dead holder's last close tells its
+// own file's other open, once. The control, one variable away (the server names
+// the same generation): the second create is the same file, which has a holder, so
+// it writes through, and its fsync lands the holder's run and hears it refused.
+void test_dev9p_m31_a_new_file_at_a_dead_files_number(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool reborn = i == 1;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *f1 = m31_create(root, true, 0x51u);
+        struct Spoor *o  = f1 ? m31_peer(root, 0x51u) : NULL;
+        wb_wire_reset();
+        long w0 = f1 ? dev9p.write(f1, chunk, 256, 0) : -1;
+        g_twrite_fail_ecode = T_E_STALE;         // the next Twrite: the dead file's fid
+        struct Spoor *f2 = f1 ? m31_create(root, true, reborn ? 0x52u : 0x51u) : NULL;
+        struct dev9p_priv *p2 = f2 ? dev9p_priv_of(f2) : NULL;
+        bool e2   = p2 && p2->wb_eligible;
+        int  s1   = f2 ? dev9p.fsync(f2, 0) : 1;
+        u32  seen1 = g_twrite_seen;
+        int  c1   = f1 ? d9_close(f1) : 1;
+        u32  seen2 = g_twrite_seen;
+        g_twrite_fail_ecode = 0;
+        int  fo1 = o ? dev9p.fsync(o, 0) : 1;
+        int  fo2 = o ? dev9p.fsync(o, 0) : 1;
+        int  s2  = f2 ? dev9p.fsync(f2, 0) : 1;
+        int  oc  = o ? d9_close(o) : -1, c2 = f2 ? d9_close(f2) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(f1 && o && f2, "a holder, its file's other open, and a second create");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+        if (reborn) {
+            TEST_ASSERT(e2, "a new file at the dead file's number holds");
+            TEST_EXPECT_EQ((u64)(s64)s1, 0ull, "its fsync succeeds");
+            TEST_EXPECT_EQ((u64)seen1, 0ull, "and lands nothing of the dead holder's");
+            TEST_EXPECT_EQ((u64)(s64)c1, (u64)(s64)-T_E_IO,
+                           "the dead holder's last close meets the refusal, as EIO");
+            TEST_EXPECT_EQ((u64)seen2, 1ull, "sending its run");
+            TEST_EXPECT_EQ((u64)(s64)s2, 0ull, "the new file's open is not told it");
+        } else {
+            TEST_ASSERT(!e2, "CONTROL: the same file has a holder: the second create writes through");
+            TEST_EXPECT_EQ((u64)(s64)s1, (u64)(s64)-T_E_IO,
+                           "CONTROL: its fsync lands the holder's run and hears it refused");
+            TEST_EXPECT_EQ((u64)seen1, 1ull, "CONTROL: one Twrite");
+            TEST_EXPECT_EQ((u64)(s64)c1, (u64)(s64)-T_E_IO,
+                           "CONTROL: the holder's last close reports its latch");
+            TEST_EXPECT_EQ((u64)seen2, 1ull, "CONTROL: and sends nothing more");
+            TEST_EXPECT_EQ((u64)(s64)s2, 0ull, "CONTROL: told once");
+        }
+        TEST_EXPECT_EQ((u64)(s64)fo1, (u64)(s64)-T_E_IO, "the dead file's other open is told of the loss");
+        TEST_EXPECT_EQ((u64)(s64)fo2, 0ull, "once");
+        TEST_ASSERT(oc == 0 && c2 == 0, "both close");
+    }
+}
+
+// Vote M31: every leg of a file at a dead holder's number skips the dead holder's
+// run: the walk that names the file and the open after it, a stat by name the
+// Larder serves (named by the generation the Larder keeps), and a cached open (the
+// same). The dead holder's run goes at its own last close. The control, one
+// variable away (the server names the holder's generation): the walk's leg lands
+// the holder's run.
+void test_dev9p_m31_legs_skip_a_dead_holder(void) {
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 9 + 1);
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    const char *names[1] = { "wbfile" };
+    size_t lens[1] = { 6 };
+    struct t_stat sts[DEV_WALK_ATTRS_MAX];
+    for (u32 i = 0; i < 2; i++) {
+        bool reborn = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *f1 = m31_create(root, true, 0x51u);
+        wb_wire_reset();
+        long w0 = f1 ? dev9p.write(f1, chunk, 256, 0) : -1;
+        struct Spoor *n = f1 ? m31_peer(root, reborn ? 0x52u : 0x51u) : NULL;
+        u32 seen_n = g_twrite_seen;
+        // The control's holder stages again, for the stat by name to land.
+        long w1 = (!reborn && n) ? dev9p.write(f1, chunk + 256, 256, 256) : 0;
+        u32 seen_w1 = g_twrite_seen;
+        u32 wga0 = g_wga_seen;
+        struct Walkqid *q = n ? dev9p.walk_attrs(root, NULL, names, lens, 1, sts) : NULL;
+        if (q == DEV_WALK_ATTRS_UNSUPPORTED) q = NULL;
+        bool served = q && q->nqid == 1 && q->spoor == NULL && g_wga_seen == wga0;
+        if (q) walkqid_free(q);
+        u32 seen_q = g_twrite_seen;
+        // And again, for the cached open's leg.
+        long w2 = (!reborn && n) ? dev9p.write(f1, chunk + 512, 256, 512) : 0;
+        u32 seen_w2 = g_twrite_seen;
+        struct Spoor *co = NULL;
+        if (n) {
+            struct larder *l = &g_client.larder;
+            larder_page_install(l, larder_gen_snapshot(l), M23_PATH, 0, 0, data, (u32)sizeof(data));
+            co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
+        }
+        struct dev9p_priv *cp = co ? dev9p_priv_of(co) : NULL;
+        bool cached = cp && cp->cached_open;
+        u32 seen_co = g_twrite_seen;
+        if (co) { spoor_clunk(co); (void)p9_client_reader_pump_ready(&g_client); }
+        int ncl = n ? d9_close(n) : -1;
+        int c1 = f1 ? d9_close(f1) : -1;
+        u32 seen_end = g_twrite_seen;
+        m23_end(root);
+
+        TEST_ASSERT(f1 && n, "a holder and an open through a walk that asks the generation");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+        if (reborn) {
+            TEST_EXPECT_EQ((u64)seen_n, 0ull,
+                           "the walk naming another generation, and its open, land nothing of the dead holder's");
+            TEST_ASSERT(served, "the Larder serves a stat by name of the file");
+            TEST_EXPECT_EQ((u64)seen_q, 0ull, "and its leg, named by the Larder's generation, lands nothing");
+            TEST_ASSERT(cached, "a cached open of the file is minted");
+            TEST_EXPECT_EQ((u64)seen_co, 0ull, "and its leg lands nothing");
+            TEST_EXPECT_EQ((u64)seen_end, 1ull, "the dead holder's run goes at its own last close");
+        } else {
+            TEST_EXPECT_EQ((u64)seen_n, 1ull, "CONTROL: the holder's generation: the walk's leg lands its run");
+            TEST_EXPECT_EQ((u64)w1, 256ull, "CONTROL: the holder stages a second run");
+            TEST_EXPECT_EQ((u64)seen_w1, 1ull, "CONTROL: held");
+            TEST_EXPECT_EQ((u64)seen_q, 2ull,
+                           "CONTROL: a stat by name, its leg named by the Larder's generation, the holder's, lands the run");
+            TEST_ASSERT(!served, "CONTROL: and then asks the server, the attr the flush dropped (12.6)");
+            TEST_EXPECT_EQ((u64)w2, 256ull, "CONTROL: the holder stages a third run");
+            TEST_EXPECT_EQ((u64)seen_w2, 2ull, "CONTROL: held");
+            TEST_ASSERT(!cached, "CONTROL: a cached open of the held file falls back");
+            TEST_EXPECT_EQ((u64)seen_co, 3ull, "CONTROL: after its leg lands the run");
+            TEST_EXPECT_EQ((u64)seen_end, 3ull, "CONTROL: and nothing is left for the close");
+        }
+        TEST_ASSERT(ncl == 0 && c1 == 0, "both close");
+    }
+}
+
+// Vote M31: a create asks its new file's generation with one Tgetattr, on a loose
+// cacheable session only, and one that cannot learn it writes through: its name
+// could not tell its file from a dead one's. The control, one variable away (the
+// Tgetattr is answered): the create holds, named by the generation, and stages.
+void test_dev9p_m31_create_that_cannot_learn_writes_through(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 3; i++) {
+        bool answered = i == 0, strict = i == 2;
+        struct Spoor *root = strict ? make_open_client_and_root() : m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        u32 ga0 = g_tgetattr_seen;
+        g_tgetattr_mask = 0;
+        g_ga_fail_ecode = (answered || strict) ? 0u : (u32)T_E_IO;
+        struct Spoor *f = m31_create(root, true, 0x61u);
+        g_ga_fail_ecode = 0;
+        u32 asked = g_tgetattr_seen - ga0;
+        u64 mask  = g_tgetattr_mask;
+        struct dev9p_priv *fp = f ? dev9p_priv_of(f) : NULL;
+        bool e   = fp && fp->wb_eligible;
+        u8 ident = fp ? __atomic_load_n(&fp->lock_ident, __ATOMIC_ACQUIRE) : 0xff;
+        u64 gen  = fp ? __atomic_load_n(&fp->lock_gen, __ATOMIC_RELAXED) : 0;
+        wb_wire_reset();
+        long w0  = f ? dev9p.write(f, chunk, 256, 0) : -1;
+        u32 seen = g_twrite_seen;
+        int fc   = f ? d9_close(f) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(f != NULL, "a create");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "its write is taken");
+        if (strict) {
+            TEST_EXPECT_EQ((u64)asked, 0ull, "a strict session's create asks nothing");
+            TEST_ASSERT(!e, "and writes through");
+            TEST_EXPECT_EQ((u64)seen, 1ull, "its write on the wire");
+        } else {
+            TEST_EXPECT_EQ((u64)asked, 1ull, "a loose cacheable create asks once");
+            TEST_ASSERT((mask & P9_GETATTR_GEN) != 0, "for the generation");
+            if (answered) {
+                TEST_ASSERT(e, "CONTROL: answered, it holds");
+                TEST_EXPECT_EQ((u64)ident, (u64)DEV9P_IDENT_GEN, "CONTROL: named by the generation");
+                TEST_EXPECT_EQ(gen, 0x61ull, "CONTROL: the new file's");
+                TEST_EXPECT_EQ((u64)seen, 0ull, "CONTROL: and stages");
+            } else {
+                TEST_ASSERT(!e, "a create that cannot learn its generation does not hold");
+                TEST_EXPECT_EQ((u64)ident, (u64)DEV9P_IDENT_UNKNOWN, "and knows no identity");
+                TEST_EXPECT_EQ((u64)seen, 1ull, "its write goes through");
+            }
+        }
+        TEST_EXPECT_EQ((u64)(s64)fc, 0ull, "it closes");
+    }
+}
+
+// Votes M27, M31: a create samples the file's lost runs, so a loss told before it
+// is not told to it. The control, one variable away (nobody told the loss): its
+// first fsync is told, once.
+void test_dev9p_m27_create_samples_the_record(void) {
+    for (u32 i = 0; i < 2; i++) {
+        bool told = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_IO);
+        struct Spoor *a = told ? m23_peer(root, 0 /*OREAD*/) : NULL;
+        int fa = a ? dev9p.fsync(a, 0) : 1;
+        struct Spoor *f = m23_create(root);
+        int f1 = f ? dev9p.fsync(f, 0) : 1;
+        int f2 = f ? dev9p.fsync(f, 0) : 1;
+        int ac = a ? d9_close(a) : 0, fc = f ? d9_close(f) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(f != NULL, "a create of the file");
+        if (told) {
+            TEST_ASSERT(a != NULL, "a peer");
+            TEST_EXPECT_EQ((u64)(s64)fa, (u64)(s64)-T_E_IO, "premise: the peer's fsync tells the loss");
+            TEST_EXPECT_EQ((u64)(s64)f1, 0ull, "a create after the loss was told hears nothing");
+        } else {
+            TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO, "CONTROL: nobody told it: the create's fsync is told");
+            TEST_EXPECT_EQ((u64)(s64)f2, 0ull, "CONTROL: once");
+        }
+        TEST_ASSERT(ac == 0 && fc == 0, "both close");
+    }
+}
+
+// Votes M22a, M27: a navigation handle, which fsync accepts, samples the file's
+// lost runs at its walk, either walk: a loss told before the walk is not told to
+// it. The control, one variable away (nobody told the loss): its first fsync is
+// told, once.
+static struct Spoor *m27_nav(struct Spoor *root, bool attrs) {
+    struct Spoor *nc = spoor_clone(root);
+    if (!nc) return NULL;
+    const char *names[1] = { "wbfile" };
+    size_t lens[1] = { 6 };
+    struct t_stat sts[DEV_WALK_ATTRS_MAX];
+    g_twalk_path_ov = M23_PATH;
+    g_wga_path_base = M23_PATH;
+    struct Walkqid *w = attrs ? dev9p.walk_attrs(root, nc, names, lens, 1, sts)
+                              : dev9p.walk(root, nc, names, 1);
+    if (w == DEV_WALK_ATTRS_UNSUPPORTED) w = NULL;
+    bool bound = w && w->nqid == 1 && dev9p_priv_of(nc) != dev9p_priv_of(root);
+    if (w) walkqid_free(w);
+    if (!bound) {
+        nc->aux = NULL;
+        spoor_unref(nc);
+        return NULL;
+    }
+    return nc;
+}
+
+void test_dev9p_m27_navigation_handle_samples_at_its_walk(void) {
+    for (u32 i = 0; i < 4; i++) {
+        bool attrs = i >= 2, told = (i & 1u) == 0;
+        struct Spoor *root = make_open_client_and_root();
+        TEST_ASSERT(root != NULL, "root");
+        g_client.loose = true;     // the peer is named, so its report marks the record told
+        __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+        dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_IO);
+        struct Spoor *a = told ? m23_peer(root, 0 /*OREAD*/) : NULL;
+        int fa = a ? dev9p.fsync(a, 0) : 1;
+        struct Spoor *nav = m27_nav(root, attrs);
+        bool plain = nav && nav->qid.path == M23_PATH && nav->qid.type == 0;
+        int fn1 = nav ? dev9p.fsync(nav, 0) : 1;
+        int fn2 = nav ? dev9p.fsync(nav, 0) : 1;
+        int ac = a ? d9_close(a) : 0;
+        if (nav) lk_drop(nav);
+        m23_end(root);
+
+        TEST_ASSERT(plain, attrs ? "a navigation handle on the file, through the walk that asks attributes"
+                                 : "a navigation handle on the file, through the plain walk");
+        if (told) {
+            TEST_ASSERT(a != NULL, "a peer");
+            TEST_EXPECT_EQ((u64)(s64)fa, (u64)(s64)-T_E_IO, "premise: the peer's fsync tells the loss");
+            TEST_EXPECT_EQ((u64)(s64)fn1, 0ull,
+                           "a navigation handle walked after the loss was told hears nothing");
+        } else {
+            TEST_EXPECT_EQ((u64)(s64)fn1, (u64)(s64)-T_E_IO,
+                           "CONTROL: nobody told it: the handle's first fsync is told");
+            TEST_EXPECT_EQ((u64)(s64)fn2, 0ull, "CONTROL: once");
+        }
+        TEST_EXPECT_EQ((u64)(s64)ac, 0ull, "the peer closes");
+    }
+}
+
+// Round 7 F5 (LARDER-DESIGN 12.6): an fsync told of a loss still writes back its
+// own open's run first, as Linux's writes back before it reports, and skips only
+// the Tfsync. The control, one variable away (no loss recorded): the same fsync
+// writes the run back and syncs.
+void test_dev9p_m27_told_fsync_writes_back_first(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool lost = i == 0;
+        struct Spoor *root = NULL;
+        struct Spoor *f = wb_make_created(&root);
+        TEST_ASSERT(f != NULL, "create");
+        if (lost) dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_IO);   // older than the run
+        wb_wire_reset();
+        g_tfsync_seen = 0;
+        long w0  = dev9p.write(f, chunk, 256, 0);
+        int  f1  = dev9p.fsync(f, 0);
+        u32  seen = g_twrite_seen, len = g_twrite_cap_len, fs1 = g_tfsync_seen;
+        int  f2  = dev9p.fsync(f, 0);
+        u32  fs2 = g_tfsync_seen;
+        int  fc  = d9_close(f);
+        m23_end(root);
+
+        TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+        TEST_EXPECT_EQ((u64)seen, 1ull, "its fsync writes its run back");
+        TEST_EXPECT_EQ((u64)len, 256ull, "all of it");
+        if (lost) {
+            TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO, "and is told the older loss");
+            TEST_EXPECT_EQ((u64)fs1, 0ull, "skipping only the Tfsync");
+            TEST_EXPECT_EQ((u64)(s64)f2, 0ull, "once");
+            TEST_EXPECT_EQ((u64)fs2, 1ull, "the next fsync syncs");
+        } else {
+            TEST_EXPECT_EQ((u64)(s64)f1, 0ull, "CONTROL: with no loss it succeeds");
+            TEST_EXPECT_EQ((u64)fs1, 1ull, "CONTROL: and syncs");
+        }
+        TEST_EXPECT_EQ((u64)(s64)fc, 0ull, "the holder closes");
+    }
+}
+
+// One ring FSYNC of registered handle `h`, waited for: its CQE's result, or 1 when
+// no CQE of its own came.
+static s64 d9_ring_fsync(struct Loom *l, u32 h) {
+    struct loom_ring_hdr *hdr = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_sqe *sqes = (struct loom_sqe *)(l->ring_kva + l->sqe_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+    u32 *sqa  = (u32 *)(l->ring_kva + l->sq_array_off);
+    u32 t     = hdr->sq_tail;
+    u32 slot  = t & (l->sq_entries - 1u);
+    struct loom_sqe *s = &sqes[slot];
+    for (u32 i = 0; i < sizeof(*s); i++) ((u8 *)s)[i] = 0;
+    s->opcode     = LOOM_OP_FSYNC;
+    s->handle_idx = h;
+    s->user_data  = 0xF5000000u + t;
+    sqa[slot] = slot;
+    u32 c0 = l->cq_tail;
+    __atomic_store_n(&hdr->sq_tail, t + 1u, __ATOMIC_RELEASE);
+    if (loom_enter(l, 1, 1, 0) != 1 || l->cq_tail != c0 + 1u) return 1;
+    struct loom_cqe *q = &cqes[c0 & (l->cq_entries - 1u)];
+    __atomic_store_n(&hdr->cq_head, c0 + 1u, __ATOMIC_RELEASE);   // reaped
+    return q->user_data == 0xF5000000u + t ? (s64)q->result : 1;
+}
+
+// Vote M32: a ring FSYNC whose Tfsync succeeds is told the file's lost runs as an
+// fsync is, once, ENOSPC as it is, and its open is caught up. Each control is one
+// variable away: before the loss the same FSYNC hears nothing; a FSYNC whose
+// Tfsync fails returns that failure and tells nothing, so the next one is told.
+// The ring lands nothing first: every FSYNC reaches the server.
+void test_dev9p_m32_ring_fsync_is_told(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    struct Loom *l = o ? loom_create(8, 16, false) : NULL;
+    int reg = -1;
+    if (l) {
+        rights_t rt = RIGHT_READ;
+        spoor_ref(o);                             // the table adopts this one
+        reg = loom_register_handles(l, &o, &rt, 1);
+        if (reg != 0) spoor_clunk(o);
+    }
+    s64 r0 = 1, r1 = 1, r2 = 1, r3 = 1, r4 = 1, r5 = 1;
+    int fo = 1;
+    u32 fs = 0;
+    if (reg == 0) {
+        g_tfsync_seen = 0;
+        r0 = d9_ring_fsync(l, 0);
+        dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_NOSPC);
+        r1 = d9_ring_fsync(l, 0);
+        r2 = d9_ring_fsync(l, 0);
+        fo = dev9p.fsync(o, 0);
+        dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_IO);
+        g_tfsync_fail_ecode = T_E_ROFS;
+        r3 = d9_ring_fsync(l, 0);
+        g_tfsync_fail_ecode = 0;
+        r4 = d9_ring_fsync(l, 0);
+        r5 = d9_ring_fsync(l, 0);
+        fs = g_tfsync_seen;
+    }
+    if (l) loom_unref(l);
+    int oc = o ? d9_close(o) : -1;
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL, "an open of the file");
+    TEST_ASSERT(l != NULL, "loom_create");
+    TEST_EXPECT_EQ((u64)(s64)reg, 0ull, "registered with the ring");
+    TEST_EXPECT_EQ((u64)r0, 0ull, "CONTROL: before any loss a ring FSYNC hears nothing");
+    TEST_EXPECT_EQ((u64)r1, (u64)(s64)-T_E_NOSPC, "after a loss it is told, ENOSPC as it is");
+    TEST_EXPECT_EQ((u64)r2, 0ull, "once");
+    TEST_EXPECT_EQ((u64)(s64)fo, 0ull, "and the open was caught up: its fsync hears nothing");
+    TEST_EXPECT_EQ((u64)r3, (u64)(s64)-T_E_ROFS, "CONTROL: a FSYNC whose Tfsync fails returns that failure");
+    TEST_EXPECT_EQ((u64)r4, (u64)(s64)-T_E_IO, "and told nothing: the next FSYNC is told");
+    TEST_EXPECT_EQ((u64)r5, 0ull, "once");
+    TEST_EXPECT_EQ((u64)fs, 7ull, "every FSYNC and the fsync reached the server");
+    TEST_EXPECT_EQ((u64)(s64)oc, 0ull, "the open closes");
+}
+
+// Vote M33 (round 8 F1): on a session that stages, a plain walk that lands on a
+// plain file asks its generation with one Tgetattr on the new fid; the fid's
+// write-behind name and the file locks' are that answer, so the file locks ask
+// nothing more, and a server that reports none names the file by its number. The
+// control, one variable away (a strict session, which stages nothing): the walk
+// asks nothing and names nothing, and the file locks ask, once.
+void test_dev9p_m33_plain_walk_names_the_file(void) {
+    for (u32 i = 0; i < 3; i++) {
+        bool none = i == 1, strict = i == 2;
+        struct Spoor *root = strict ? make_open_client_and_root() : m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        g_ga_valid = none ? P9_GETATTR_BASIC : (P9_GETATTR_BASIC | P9_GETATTR_GEN);
+        g_ga_gen   = 0x5au;
+        g_tgetattr_mask = 0;
+        g_tgetattr_fid  = 0;
+        u32 ga0 = g_tgetattr_seen;
+        struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+        u32 asked = g_tgetattr_seen - ga0;
+        u64 mask  = g_tgetattr_mask;
+        u32 gfid  = g_tgetattr_fid;
+        u32 wfid  = g_twalk_newfid;
+        struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+        u32 ofid  = op ? op->fid : 0;
+        u8  wb    = op ? op->wb_name : 0xff;
+        u64 wgen  = op ? op->wb_gen : 0;
+        u8  ident = op ? __atomic_load_n(&op->lock_ident, __ATOMIC_ACQUIRE) : 0xff;
+        u64 lgen  = op ? __atomic_load_n(&op->lock_gen, __ATOMIC_RELAXED) : 0;
+        u32 ga1 = g_tgetattr_seen;
+        int li  = o ? dev9p.lock_ident(o) : 1;
+        u32 lasked = g_tgetattr_seen - ga1;
+        g_ga_valid = 0x7ffu;
+        int oc = o ? d9_close(o) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(o != NULL, "an open through the plain walk");
+        TEST_EXPECT_EQ((u64)(s64)li, 0ull, "the file locks' identity");
+        if (strict) {
+            TEST_EXPECT_EQ((u64)asked, 0ull, "CONTROL: a strict session's walk asks nothing");
+            TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_UNASKED, "CONTROL: and names nothing");
+            TEST_EXPECT_EQ((u64)lasked, 1ull, "CONTROL: so the file locks ask, once");
+        } else {
+            TEST_EXPECT_EQ((u64)asked, 1ull, "a walk on a session that stages asks once");
+            TEST_ASSERT((mask & P9_GETATTR_GEN) != 0, "for the generation");
+            TEST_ASSERT(wfid != 0 && ofid == wfid, "premise: the open keeps the fid its walk bound");
+            TEST_EXPECT_EQ((u64)gfid, (u64)wfid, "the Tgetattr asks of that fid, the walk's new one");
+            if (none) {
+                TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_NONE,
+                               "a server that reports none: the number names the file");
+                TEST_EXPECT_EQ((u64)ident, (u64)DEV9P_IDENT_NONE, "for the file locks too");
+            } else {
+                TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_GEN, "the fid is named by the generation");
+                TEST_EXPECT_EQ(wgen, 0x5aull, "the file's");
+                TEST_EXPECT_EQ((u64)ident, (u64)DEV9P_IDENT_GEN, "the file locks' name is the same");
+                TEST_EXPECT_EQ(lgen, 0x5aull, "the same generation");
+            }
+            TEST_EXPECT_EQ((u64)lasked, 0ull, "and the file locks ask nothing more");
+        }
+        TEST_EXPECT_EQ((u64)(s64)oc, 0ull, "it closes");
+    }
+}
+
+// Vote M33 (round 8 F1, the holder): a truncating open through the plain walk
+// holds under the generation its walk asked, so a new file at its number, which
+// the server names by another generation, holds too. The control, one variable
+// away (the server names the same generation): the second create is the same
+// file, whose holder refuses it, and it writes through.
+void test_dev9p_m33_plain_walked_holder_is_named(void) {
+    for (u32 i = 0; i < 2; i++) {
+        bool reborn = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+        g_ga_gen   = 0x51u;
+        u32 ga0 = g_tgetattr_seen;
+        struct Spoor *o = m23_peer(root, 1 | 0x10 /*OWRITE|OTRUNC*/);
+        u32 asked = g_tgetattr_seen - ga0;
+        g_ga_valid = 0x7ffu;
+        struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+        bool e1 = op && op->wb_eligible;
+        struct Spoor *f2 = o ? m31_create(root, true, reborn ? 0x52u : 0x51u) : NULL;
+        struct dev9p_priv *p2 = f2 ? dev9p_priv_of(f2) : NULL;
+        bool e2 = p2 && p2->wb_eligible;
+        int c2 = f2 ? d9_close(f2) : -1;
+        int oc = o ? d9_close(o) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(o != NULL, "a truncating open through the plain walk");
+        TEST_EXPECT_EQ((u64)asked, 1ull, "its walk asks the file's generation, once");
+        TEST_ASSERT(e1, "it holds");
+        TEST_ASSERT(f2 != NULL, "a create at its number");
+        if (reborn)
+            TEST_ASSERT(e2, "a new file of another generation holds too");
+        else
+            TEST_ASSERT(!e2, "CONTROL: the same generation is the same file: the create writes through");
+        TEST_ASSERT(c2 == 0 && oc == 0, "both close");
+    }
+}
+
+// Vote M33 (round 8 F1, the legs and the report): an open through the plain walk
+// of a new file at a dead holder's number lands nothing of the dead holder's run,
+// and is not told the dead file's loss. The dead holder's run goes at its own last
+// close. The control, one variable away (the server names the holder's
+// generation): the open lands the holder's run, and its fsync is told the loss,
+// once.
+void test_dev9p_m33_plain_walked_open_skips_a_dead_holder(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool reborn = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *f1 = m31_create(root, true, 0x51u);
+        wb_wire_reset();
+        long w0 = f1 ? dev9p.write(f1, chunk, 256, 0) : -1;
+        dev9p_wb_test_loss_gen(&g_client, M23_PATH, 0x51u, -T_E_IO);   // the holder's file's
+        g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+        g_ga_gen   = reborn ? 0x52u : 0x51u;
+        struct Spoor *o = f1 ? m23_peer(root, 0 /*OREAD*/) : NULL;
+        g_ga_valid = 0x7ffu;
+        u32 seen_o = g_twrite_seen;
+        int fo1 = o ? dev9p.fsync(o, 0) : 1;
+        u32 seen_f = g_twrite_seen;
+        int fo2 = o ? dev9p.fsync(o, 0) : 1;
+        int oc = o ? d9_close(o) : -1;
+        int c1 = f1 ? d9_close(f1) : -1;
+        u32 seen_end = g_twrite_seen;
+        m23_end(root);
+
+        TEST_ASSERT(f1 && o, "a holder and an open through the plain walk");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+        if (reborn) {
+            TEST_EXPECT_EQ((u64)seen_o, 0ull,
+                           "the open of a new file at the number lands nothing of the dead holder's");
+            TEST_EXPECT_EQ((u64)(s64)fo1, 0ull, "its fsync is not told the dead file's loss");
+            TEST_EXPECT_EQ((u64)seen_f, 0ull, "and lands nothing");
+            TEST_EXPECT_EQ((u64)seen_end, 1ull, "the dead holder's run goes at its own last close");
+        } else {
+            TEST_EXPECT_EQ((u64)seen_o, 1ull, "CONTROL: the holder's generation: the open lands its run");
+            TEST_EXPECT_EQ((u64)(s64)fo1, (u64)(s64)-T_E_IO, "CONTROL: and its fsync is told the file's loss");
+            TEST_EXPECT_EQ((u64)(s64)fo2, 0ull, "CONTROL: once");
+            TEST_EXPECT_EQ((u64)seen_end, 1ull, "CONTROL: and nothing is left for the close");
+        }
+        TEST_ASSERT(oc == 0 && c1 == 0, "both close");
+    }
+}
+
+// =============================================================================
+// M15 audit round 9: votes M34, M34a, M35, M35a, M36 and findings F3, F5, S-15.
+// =============================================================================
+
+// Vote M34 (round 9 F1): an open of a deleted file, named by its generation, is
+// not served the own pages of the next file at its number: a create there, named
+// by another generation, lands its write as an own page, and the first open's
+// read goes to the server. The control, one variable away (the first open named
+// by the create's generation): it is served the own page, with no Tread.
+void test_dev9p_m34_dead_open_no_other_files_own_page(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool dead = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+        g_ga_gen   = dead ? 0x51u : 0x52u;
+        struct Spoor *a = m23_peer(root, 0 /*OREAD*/);
+        g_ga_valid = 0x7ffu;
+        struct dev9p_priv *ap = a ? dev9p_priv_of(a) : NULL;
+        u8  awb  = ap ? ap->wb_name : 0xff;
+        u64 agen = ap ? ap->wb_gen : 0;
+        struct Spoor *f2 = a ? m31_create(root, true, 0x52u) : NULL;
+        struct larder *l = &g_client.larder;
+        wb_wire_reset();
+        long w0  = f2 ? dev9p.write(f2, chunk, 256, 0) : -1;
+        u64 own0 = l->page_own_installs;
+        int fe   = f2 ? dev9p.fsync(f2, 0) : 1;
+        u64 own1 = l->page_own_installs;
+        u8 rb[64];
+        for (u32 k = 0; k < sizeof(rb); k++) rb[k] = 0;
+        u64 tr0 = g_tread_seen;
+        long r  = a ? dev9p.read(a, rb, sizeof(rb), 0) : -1;
+        u64 tr  = g_tread_seen - tr0;
+        bool same = r == (long)sizeof(rb);
+        for (u32 k = 0; same && k < sizeof(rb); k++)
+            if (rb[k] != chunk[k]) same = false;
+        int c2 = f2 ? d9_close(f2) : -1;
+        int ca = a ? d9_close(a) : -1;
+        larder_destroy(l);
+        m23_end(root);
+
+        TEST_ASSERT(a != NULL && f2 != NULL, "an open through the plain walk, and a create at its number");
+        TEST_EXPECT_EQ((u64)awb, (u64)DEV9P_WB_GEN, "premise: the first open is named by a generation");
+        TEST_EXPECT_EQ(agen, dead ? 0x51ull : 0x52ull, "premise: its file's");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "the create's write is held");
+        TEST_EXPECT_EQ((u64)(s64)fe, 0ull, "its fsync lands it");
+        TEST_EXPECT_EQ(own1 - own0, 1ull, "as an own page");
+        if (dead) {
+            TEST_EXPECT_EQ((u64)tr, 1ull, "the deleted file's open reads from the server");
+            TEST_ASSERT(!same, "and never gets the new file's bytes");
+        } else {
+            TEST_EXPECT_EQ((u64)tr, 0ull, "CONTROL: the new file's open is served the own page");
+            TEST_ASSERT(same, "CONTROL: its bytes");
+        }
+        TEST_ASSERT(c2 == 0 && ca == 0, "both close");
+    }
+}
+
+// Vote M34 (round 9 F1, the attributes): an fstat through an open named by one
+// generation is not served the Larder's attributes of another at its number: it
+// asks the server (which answers a deleted file's fid ESTALE). The control, one
+// variable away (the attributes carry the open's generation): it is served.
+void test_dev9p_m34_dead_open_no_other_files_attr(void) {
+    for (u32 i = 0; i < 2; i++) {
+        bool dead = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+        g_ga_gen   = 0x51u;
+        struct Spoor *a = m23_peer(root, 0 /*OREAD*/);
+        g_ga_valid = 0x7ffu;
+        struct larder *l = &g_client.larder;
+        struct t_stat st = {0};
+        st.size     = 0x4242u;
+        st.qid_path = M23_PATH;
+        u64 gen = dead ? 0x52u : 0x51u;
+        larder_attr_install(l, larder_gen_snapshot(l), M23_PATH, 0, &st, &gen);
+        u32 ga0 = g_tgetattr_seen;
+        struct t_stat out = {0};
+        int sr = a ? dev9p.stat_native(a, &out) : -1;
+        u32 asked = g_tgetattr_seen - ga0;
+        int ca = a ? d9_close(a) : -1;
+        larder_destroy(l);
+        m23_end(root);
+
+        TEST_ASSERT(a != NULL, "an open through the plain walk, named 0x51");
+        TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "its fstat answers");
+        if (dead) {
+            TEST_EXPECT_EQ((u64)asked, 1ull, "attributes of another generation: it asks the server");
+            TEST_ASSERT(out.size != 0x4242u, "and reports the server's answer, not the other file's");
+        } else {
+            TEST_EXPECT_EQ((u64)asked, 0ull, "CONTROL: its own generation's attributes are served");
+            TEST_EXPECT_EQ(out.size, 0x4242ull, "CONTROL: those");
+        }
+        TEST_EXPECT_EQ((u64)(s64)ca, 0ull, "it closes");
+    }
+}
+
+// Votes M34 and M34a: a handle with no name (a strict session's plain walk names
+// nothing) is served the Larder's attributes by number only when it is a
+// directory, so the resolver's per-directory search check stays a cache hit; a
+// plain file's asks the server. One variable: the type the walk reports.
+void test_dev9p_m34_unnamed_file_misses_m34a_unnamed_dir_by_number(void) {
+    for (u32 i = 0; i < 2; i++) {
+        bool dir = i == 1;
+        struct Spoor *root = make_open_client_and_root();
+        TEST_ASSERT(root != NULL, "root");
+        __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+        struct Spoor *nc = spoor_clone(root);
+        const char *names[1] = { "x" };
+        g_twalk_path_ov = M23_PATH;
+        g_twalk_type_ov = dir ? P9_QTDIR : 0;
+        struct Walkqid *w = nc ? dev9p.walk(root, nc, names, 1) : NULL;
+        g_twalk_type_ov = 0;
+        bool bound = w && w->nqid == 1;
+        if (w) walkqid_free(w);
+        if (!bound && nc) { nc->aux = NULL; spoor_unref(nc); nc = NULL; }
+        struct dev9p_priv *np = nc ? dev9p_priv_of(nc) : NULL;
+        u8 wb = np ? np->wb_name : 0xff;
+        u8 qt = nc ? nc->qid.type : 0xff;
+        struct larder *l = &g_client.larder;
+        struct t_stat st = {0};
+        st.size     = 0x4242u;
+        st.qid_path = M23_PATH;
+        u64 gen = 0x52u;
+        larder_attr_install(l, larder_gen_snapshot(l), M23_PATH, 0, &st, &gen);
+        u32 ga0 = g_tgetattr_seen;
+        struct t_stat out = {0};
+        int sr = nc ? dev9p.stat_native(nc, &out) : -1;
+        u32 asked = g_tgetattr_seen - ga0;
+        u32 cl0 = g_clunk_seen;
+        if (nc) spoor_clunk(nc);
+        if (g_clunk_seen != cl0) (void)p9_client_reader_pump_ready(&g_client);
+        larder_destroy(l);
+        m23_end(root);
+
+        TEST_ASSERT(nc != NULL, "a plain walk");
+        TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_UNASKED, "premise: a strict session names nothing");
+        TEST_EXPECT_EQ((u64)qt, dir ? (u64)QTDIR : 0ull, "premise: the type the walk reported");
+        TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "the fstat answers");
+        if (dir) {
+            TEST_EXPECT_EQ((u64)asked, 0ull, "M34a: an unnamed directory is served by number");
+            TEST_EXPECT_EQ(out.size, 0x4242ull, "M34a: the Larder's attributes");
+        } else {
+            TEST_EXPECT_EQ((u64)asked, 1ull, "M34: an unnamed plain file asks the server");
+        }
+    }
+}
+
+// Vote M35 (round 9 F2): an open with no name lands a holder's run through its
+// fsync's leg, but takes no refusal from a holder named by a generation, which
+// may be a deleted file's: with the file's record evicted between the leg and the
+// report, its fsync returns 0. The control, one variable away (the holder named
+// by number, its server reporting no generation): the leg's refusal is the
+// fsync's answer.
+static void wb_evict_the_file(void);
+
+static void m35_evict(void *arg) {
+    (void)arg;
+    wb_evict_the_file();
+}
+
+void test_dev9p_m35_unnamed_leg_takes_no_named_refusal(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool named = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *f1 = m31_create(root, named, 0x51u);
+        struct dev9p_priv *fp = f1 ? dev9p_priv_of(f1) : NULL;
+        bool held = fp && fp->wb_eligible;
+        bool hgen = fp && fp->wb_reg.has_gen;
+        g_ga_fail_ecode = T_E_IO;
+        struct Spoor *o = f1 ? m23_peer(root, 0 /*OREAD*/) : NULL;
+        g_ga_fail_ecode = 0;
+        struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+        u8 wb = op ? op->wb_name : 0xff;
+        wb_wire_reset();
+        long w0 = f1 ? dev9p.write(f1, chunk, 256, 0) : -1;
+        g_twrite_fail_ecode = T_E_IO;
+        dev9p_wb_test_report_window(m35_evict, NULL);
+        int fo = o ? dev9p.fsync(o, 0) : 1;
+        dev9p_wb_test_report_window(NULL, NULL);
+        g_twrite_fail_ecode = 0;
+        u32 seen = g_twrite_seen;
+        int oc = o ? d9_close(o) : -1;
+        int c1 = f1 ? d9_close(f1) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(f1 != NULL && o != NULL, "a holder and an open through the plain walk");
+        TEST_ASSERT(held, "premise: the create holds");
+        TEST_ASSERT(hgen == named, "premise: named by a generation, or (control) by number");
+        TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_FAILED, "premise: the open's Tgetattr failed: it has no name");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+        TEST_EXPECT_EQ((u64)seen, 1ull, "the unnamed open's fsync's leg flushed the holder's run");
+        if (named)
+            TEST_EXPECT_EQ((u64)(s64)fo, 0ull,
+                           "it takes no refusal from a holder named by a generation");
+        else
+            TEST_EXPECT_EQ((u64)(s64)fo, (u64)(s64)-T_E_IO,
+                           "CONTROL: a holder named by number: the leg's refusal is the fsync's answer");
+        TEST_EXPECT_EQ((u64)(s64)oc, 0ull, "the open closes");
+        TEST_EXPECT_EQ((u64)(s64)c1, (u64)(s64)-T_E_IO, "the holder keeps its latch for its own close");
+    }
+}
+
+// Vote M35a: a change through an open with no name stops every holder at its
+// number staging, since any may be its own file's: a FAILED open's wstat lands a
+// holder's run, named by a generation, and drops its anchor. The control, one
+// variable away (the changing open named by another generation): the holder is
+// another file's, and nothing lands or stops.
+void test_dev9p_m35a_unnamed_change_stops_the_holder(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool unnamed = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *f1 = m31_create(root, true, 0x51u);
+        struct Spoor *o = NULL;
+        if (f1 && unnamed) {
+            g_ga_fail_ecode = T_E_IO;
+            o = m23_peer(root, 1 /*OWRITE*/);
+            g_ga_fail_ecode = 0;
+        } else if (f1) {
+            g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+            g_ga_gen   = 0x52u;
+            o = m23_peer(root, 1 /*OWRITE*/);
+            g_ga_valid = 0x7ffu;
+        }
+        struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+        u8 wb = op ? op->wb_name : 0xff;
+        wb_wire_reset();
+        long w0 = f1 ? dev9p.write(f1, chunk, 256, 0) : -1;
+        int  sr = o ? dev9p.wstat_native(o, T_WSTAT_MODE, 0600u, 0, 0, 0, NULL) : -1;
+        u32 seen = g_twrite_seen;
+        bool known = m23_known(f1);
+        int oc = o ? d9_close(o) : -1;
+        int c1 = f1 ? d9_close(f1) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(f1 != NULL && o != NULL, "a holder and a second open");
+        TEST_EXPECT_EQ((u64)wb, unnamed ? (u64)DEV9P_WB_FAILED : (u64)DEV9P_WB_GEN,
+                       "premise: the second open is unnamed, or (control) named 0x52");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+        TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "the wstat answers");
+        if (unnamed) {
+            TEST_EXPECT_EQ((u64)seen, 1ull, "the unnamed open's change lands the holder's run");
+            TEST_ASSERT(!known, "and stops the holder staging, though a generation names it");
+        } else {
+            TEST_EXPECT_EQ((u64)seen, 0ull, "CONTROL: another generation's change lands nothing");
+            TEST_ASSERT(known, "CONTROL: and the holder goes on staging");
+        }
+        TEST_ASSERT(oc == 0 && c1 == 0, "both close");
+    }
+}
+
+// Round 9 S-15: a leg by number visits every holder at the number, not only the
+// first it finds: a dead file's holder registered after the live one's stands
+// ahead of it, and an open with no name lands both runs before its read. The
+// control, one variable away (the reading open named by the live file's
+// generation): its leg reaches the live holder alone. Round 10 F3: the shape S-15
+// was -- the entry ahead holds nothing, and the leg still lands the live run.
+void test_dev9p_s15_unnamed_leg_visits_every_holder(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 3; i++) {
+        bool unnamed = i != 1;
+        bool idle    = i == 2;      // the dead holder ahead stages nothing
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *live = m31_create(root, true, 0x52u);
+        struct Spoor *dead = live ? m31_create(root, true, 0x51u) : NULL;
+        struct dev9p_priv *lp = live ? dev9p_priv_of(live) : NULL;
+        struct dev9p_priv *dp = dead ? dev9p_priv_of(dead) : NULL;
+        bool both = lp && dp && lp->wb_eligible && dp->wb_eligible;
+        struct Spoor *o = NULL;
+        if (both && unnamed) {
+            g_ga_fail_ecode = T_E_IO;
+            o = m23_peer(root, 0 /*OREAD*/);
+            g_ga_fail_ecode = 0;
+        } else if (both) {
+            g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+            g_ga_gen   = 0x52u;
+            o = m23_peer(root, 0 /*OREAD*/);
+            g_ga_valid = 0x7ffu;
+        }
+        wb_wire_reset();
+        long wl = live ? dev9p.write(live, chunk, 256, 0) : -1;
+        long wd = 0;
+        if (!idle) wd = dead ? dev9p.write(dead, chunk + 256, 256, 0) : -1;
+        u8 rb[16];
+        long r = o ? dev9p.read(o, rb, sizeof(rb), 0) : -1;
+        u32 seen = g_twrite_seen;
+        u32 lleft = lp ? lp->wb_len : 0xffffffffu;
+        int oc = o ? d9_close(o) : -1;
+        int cd = dead ? d9_close(dead) : -1;
+        int cl = live ? d9_close(live) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(both, "premise: two holders at one number, of two generations");
+        TEST_ASSERT(o != NULL, "a reading open");
+        TEST_ASSERT(wl == 256 && wd == (idle ? 0 : 256), "the writes are held");
+        TEST_ASSERT(r >= 0, "the read answers");
+        TEST_EXPECT_EQ((u64)lleft, 0ull, "the live holder's run landed before the read");
+        if (idle)
+            TEST_EXPECT_EQ((u64)seen, 1ull, "an idle entry ahead does not end the leg: the live run lands");
+        else if (unnamed)
+            TEST_EXPECT_EQ((u64)seen, 2ull, "an unnamed open's leg lands both holders' runs");
+        else
+            TEST_EXPECT_EQ((u64)seen, 1ull, "CONTROL: an open named by the live file's generation lands its run alone");
+        TEST_ASSERT(oc == 0 && cd == 0 && cl == 0, "all close");
+    }
+}
+
+// Round 9 F3 (ARCH 8.8.3): a caught note during the plain walk's Tgetattr fails
+// the walk with EINTR and clunks the fid it bound, as every wait in a call ends
+// on a note. The control, one variable away (no mark: the server's own EINTR is a
+// refusal): the walk succeeds, and the open has no name.
+void test_dev9p_f3_plain_walk_note_fails_the_walk(void) {
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t != NULL && !t->note_call_unwound, "a test thread's call has no mark");
+    for (u32 i = 0; i < 2; i++) {
+        bool noted = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *nc = spoor_clone(root);
+        TEST_ASSERT(nc != NULL, "a clone to walk into");
+        const char *names[1] = { "wbfile" };
+        g_twalk_path_ov = M23_PATH;
+        g_ga_fail_ecode = P9_E_INTR;
+        u32 cl0 = g_clunk_seen;
+        u32 ga0 = g_tgetattr_seen;
+        t->walk_errno = 0;
+        if (noted) t->note_call_unwound = true;        // what an unwind leaves
+        struct Walkqid *w = dev9p.walk(root, nc, names, 1);
+        t->note_call_unwound = false;                  // what the EL0-return tail clears
+        g_ga_fail_ecode = 0;
+        u16 werr = t->walk_errno;
+        t->walk_errno = 0;
+        u32 asked   = g_tgetattr_seen - ga0;
+        u32 clunked = g_clunk_seen - cl0;
+        bool bound = w && w->nqid == 1;
+        if (w) walkqid_free(w);
+        struct dev9p_priv *np = bound ? dev9p_priv_of(nc) : NULL;
+        u8 wb = np ? np->wb_name : 0xff;
+        if (clunked) (void)p9_client_reader_pump_ready(&g_client);
+        u32 cl1 = g_clunk_seen;
+        if (bound) spoor_clunk(nc);
+        else { nc->aux = NULL; spoor_unref(nc); }
+        if (g_clunk_seen != cl1) (void)p9_client_reader_pump_ready(&g_client);
+        m23_end(root);
+
+        TEST_EXPECT_EQ((u64)asked, 1ull, "the plain walk asked its Tgetattr");
+        if (noted) {
+            TEST_ASSERT(!bound, "a caught note during it fails the walk");
+            TEST_EXPECT_EQ((u64)werr, (u64)T_E_INTR, "with EINTR");
+            TEST_EXPECT_EQ((u64)clunked, 1ull, "and the fid it bound is clunked");
+        } else {
+            TEST_ASSERT(bound, "CONTROL: the server's EINTR is a refusal: the walk succeeds");
+            TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_FAILED, "CONTROL: and the open has no name");
+            TEST_EXPECT_EQ((u64)werr, 0ull, "CONTROL: no reason recorded");
+        }
+    }
+}
+
+// Vote M36: the plain walk's one Tgetattr asks the basic attributes with the
+// generation, and its reply fills the Larder, so an fstat through the walked open
+// is served with no second Tgetattr. Two arms one variable from it fill nothing,
+// and the fstat asks: the reply leaves the basic attributes out of `valid`, or it
+// names another file than the one the walk bound (the install's guard). Round 10
+// F4: a change to the file while the Tgetattr is on the wire -- the reply predates
+// it, and the sequence taken before the ask skips its install.
+void test_dev9p_m36_plain_walk_fills_the_larder(void) {
+    for (u32 i = 0; i < 4; i++) {
+        bool filled = i == 0, other = i == 2, raced = i == 3;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        g_ga_valid = (filled || other || raced) ? (P9_GETATTR_BASIC | P9_GETATTR_GEN)
+                                                : P9_GETATTR_GEN;
+        g_ga_gen   = 0x5au;
+        g_ga_path  = other ? 0x33u : M23_PATH;
+        g_tgetattr_mask = 0;
+        g_ga_event_path = raced ? M23_PATH : 0;
+        u32 ga0 = g_tgetattr_seen;
+        struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+        u64 ev_left = g_ga_event_path;
+        g_ga_event_path = 0;
+        u64 mask   = g_tgetattr_mask;
+        u32 walked = g_tgetattr_seen - ga0;
+        struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+        u8 wb = op ? op->wb_name : 0xff;
+        g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;   // the fstat's own ask, if any, in full
+        struct t_stat st = {0};
+        int sr = o ? dev9p.stat_native(o, &st) : -1;
+        u32 all = g_tgetattr_seen - ga0;
+        g_ga_valid = 0x7ffu;
+        g_ga_path  = 0x33u;
+        int oc = o ? d9_close(o) : -1;
+        larder_destroy(&g_client.larder);
+        m23_end(root);
+
+        TEST_ASSERT(o != NULL, "an open through the plain walk");
+        TEST_EXPECT_EQ(ev_left, 0ull, "premise: an armed change landed during the walk's Tgetattr");
+        TEST_EXPECT_EQ((u64)walked, 1ull, "the walk asks once");
+        TEST_EXPECT_EQ(mask, (u64)(P9_GETATTR_BASIC | P9_GETATTR_GEN),
+                       "for the basic attributes and the generation together");
+        TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_GEN, "the answer names the open");
+        TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "its fstat answers");
+        TEST_EXPECT_EQ(st.size, 0x100ull, "the server's size");
+        if (filled)
+            TEST_EXPECT_EQ((u64)all, 1ull, "and is served: one Tgetattr in all");
+        else if (other)
+            TEST_EXPECT_EQ((u64)all, 2ull, "a reply naming another file fills nothing: the fstat asks");
+        else if (raced)
+            TEST_EXPECT_EQ((u64)all, 2ull,
+                           "a change during the walk's Tgetattr: its reply fills nothing, the fstat asks");
+        else
+            TEST_EXPECT_EQ((u64)all, 2ull, "CONTROL: a reply without the basic attributes fills nothing: the fstat asks");
+        TEST_EXPECT_EQ((u64)(s64)oc, 0ull, "it closes");
+    }
+}
+
+// Vote M33 (round 9 F5): a plain walk names plain files only; one that lands on a
+// directory asks nothing. The control, one variable away (the walk reports a
+// plain file): it asks once.
+void test_dev9p_m33_plain_walk_to_a_dir_asks_nothing(void) {
+    for (u32 i = 0; i < 2; i++) {
+        bool dir = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *nc = spoor_clone(root);
+        TEST_ASSERT(nc != NULL, "a clone to walk into");
+        const char *names[1] = { "wbfile" };
+        g_twalk_path_ov = M23_PATH;
+        g_twalk_type_ov = dir ? P9_QTDIR : 0;
+        u32 ga0 = g_tgetattr_seen;
+        struct Walkqid *w = dev9p.walk(root, nc, names, 1);
+        u32 asked = g_tgetattr_seen - ga0;
+        g_twalk_type_ov = 0;
+        bool bound = w && w->nqid == 1;
+        if (w) walkqid_free(w);
+        struct dev9p_priv *np = bound ? dev9p_priv_of(nc) : NULL;
+        u8 wb = np ? np->wb_name : 0xff;
+        u32 cl0 = g_clunk_seen;
+        if (bound) spoor_clunk(nc);
+        else { nc->aux = NULL; spoor_unref(nc); }
+        if (g_clunk_seen != cl0) (void)p9_client_reader_pump_ready(&g_client);
+        m23_end(root);
+
+        TEST_ASSERT(bound, "the walk binds");
+        if (dir) {
+            TEST_EXPECT_EQ((u64)asked, 0ull, "a walk that lands on a directory asks nothing");
+            TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_UNASKED, "and names nothing");
+        } else {
+            TEST_EXPECT_EQ((u64)asked, 1ull, "CONTROL: a plain file's walk asks once");
+            TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_NONE, "CONTROL: and names it (by number, this server)");
+        }
+    }
+}
+
+// Vote M33 (round 8 S-8): a clone that walks no name names its source's file, so
+// an open through it, of a new file at a dead holder's number, lands nothing of
+// the dead holder's run. The control, one variable away (the source is named by
+// the holder's generation): the clone's open lands the run.
+void test_dev9p_m33_clone_keeps_the_name(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool reborn = i == 0;
+        u64 gen = reborn ? 0x52u : 0x51u;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *f1 = m31_create(root, true, 0x51u);
+        g_ga_gen = gen;
+        struct Spoor *nav = f1 ? m27_nav(root, true) : NULL;   // named by the walk's answer
+        wb_wire_reset();
+        long w0 = f1 ? dev9p.write(f1, chunk, 256, 0) : -1;
+        struct Spoor *cl = nav ? spoor_clone(nav) : NULL;
+        struct Walkqid *w = cl ? dev9p.walk(nav, cl, NULL, 0) : NULL;
+        bool bound = w && w->nqid == 0 && dev9p_priv_of(cl) != dev9p_priv_of(nav);
+        if (w) walkqid_free(w);
+        if (cl && !bound) {
+            cl->aux = NULL;                 // unbound, the clone shares nav's priv
+            spoor_unref(cl);
+            cl = NULL;
+        }
+        struct dev9p_priv *cp = cl ? dev9p_priv_of(cl) : NULL;
+        bool kept = cp && cp->wb_name == DEV9P_WB_GEN && cp->wb_gen == gen;
+        g_tlopen_path_ov = M23_PATH;
+        struct Spoor *o = cl ? dev9p.open(cl, 0 /*OREAD*/) : NULL;
+        if (cl && !o) spoor_clunk(cl);
+        u32 seen_o = g_twrite_seen;
+        int oc = o ? d9_close(o) : -1;
+        if (nav) lk_drop(nav);
+        int c1 = f1 ? d9_close(f1) : -1;
+        u32 seen_end = g_twrite_seen;
+        m23_end(root);
+
+        TEST_ASSERT(f1 && nav, "a holder and a navigation handle on its number");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+        TEST_ASSERT(o != NULL, "an open through a clone of the handle");
+        if (reborn) {
+            TEST_EXPECT_EQ((u64)seen_o, 0ull, "the clone's open lands nothing of the dead holder's");
+            TEST_ASSERT(kept, "the clone names its source's file");
+            TEST_EXPECT_EQ((u64)seen_end, 1ull, "the dead holder's run goes at its own last close");
+        } else {
+            TEST_EXPECT_EQ((u64)seen_o, 1ull, "CONTROL: the holder's generation: the clone's open lands its run");
+            TEST_ASSERT(kept, "CONTROL: the clone names its source's file");
+            TEST_EXPECT_EQ((u64)seen_end, 1ull, "CONTROL: and nothing is left for the close");
+        }
+        TEST_ASSERT(oc == 0 && c1 == 0, "both close");
+    }
+}
+
+// Vote M33: an open whose walk could not learn its file's generation has no name:
+// a truncating one does not hold, and writes through, and it is told only what is
+// lost after it was made, by its number. The control, one variable away (the
+// Tgetattr is answered): the open holds and stages, and is told the file's loss
+// from before it, which nobody heard, then the one after.
+void test_dev9p_m33_unnamed_open_writes_through(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool failed = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        dev9p_wb_test_loss_gen(&g_client, M23_PATH, 0x51u, -T_E_IO);   // before the open, unheard
+        g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+        g_ga_gen   = 0x51u;
+        g_ga_fail_ecode = failed ? (u32)T_E_IO : 0u;
+        u32 ga0 = g_tgetattr_seen;
+        struct Spoor *o = m23_peer(root, 1 | 0x10 /*OWRITE|OTRUNC*/);
+        g_ga_fail_ecode = 0;
+        g_ga_valid = 0x7ffu;
+        u32 asked = g_tgetattr_seen - ga0;
+        struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+        bool e = op && op->wb_eligible;
+        u8  wb = op ? op->wb_name : 0xff;
+        wb_wire_reset();
+        long w0 = o ? dev9p.write(o, chunk, 256, 0) : -1;
+        u32 seen = g_twrite_seen;
+        int f1 = o ? dev9p.fsync(o, 0) : 1;
+        dev9p_wb_test_loss_gen(&g_client, M23_PATH, 0x51u, -T_E_NOSPC);   // after it
+        int f2 = o ? dev9p.fsync(o, 0) : 1;
+        int f3 = o ? dev9p.fsync(o, 0) : 1;
+        int oc = o ? d9_close(o) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(o != NULL, "a truncating open through the plain walk");
+        TEST_EXPECT_EQ((u64)asked, 1ull, "its walk asked the generation");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "its write is taken");
+        if (failed) {
+            TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_FAILED, "the Tgetattr failed: it has no name");
+            TEST_ASSERT(!e, "it does not hold");
+            TEST_EXPECT_EQ((u64)seen, 1ull, "its write goes through");
+            TEST_EXPECT_EQ((u64)(s64)f1, 0ull, "a loss from before it is not told to it");
+            TEST_EXPECT_EQ((u64)(s64)f2, (u64)(s64)-T_E_NOSPC, "one after it is, ENOSPC as it is");
+            TEST_EXPECT_EQ((u64)(s64)f3, 0ull, "once");
+        } else {
+            TEST_ASSERT(e, "CONTROL: answered, it holds");
+            TEST_EXPECT_EQ((u64)seen, 0ull, "CONTROL: and stages");
+            TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO,
+                           "CONTROL: it is told the loss from before it, which nobody heard");
+            TEST_EXPECT_EQ((u64)(s64)f2, (u64)(s64)-T_E_NOSPC, "CONTROL: then the one after");
+            TEST_EXPECT_EQ((u64)(s64)f3, 0ull, "CONTROL: once");
+        }
+        TEST_EXPECT_EQ((u64)(s64)oc, 0ull, "it closes");
+    }
+}
+
+// Round 8 F2 (vote M33): an open's name is fixed where it is made. One whose walk
+// could not learn its file's generation goes by its number, and the generation the
+// file locks learn later does not change that: a loss of another generation,
+// recorded after the open, is still told to it. The control, one variable away (no
+// lock call): the same loss is told.
+void test_dev9p_m33_the_name_does_not_move(void) {
+    for (u32 i = 0; i < 2; i++) {
+        bool locked = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+        g_ga_gen   = 0x51u;
+        g_ga_fail_ecode = T_E_IO;
+        struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+        g_ga_fail_ecode = 0;
+        struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+        bool unnamed = op && op->wb_name == DEV9P_WB_FAILED;
+        int li = (o && locked) ? dev9p.lock_ident(o) : 0;
+        u8 ident = op ? __atomic_load_n(&op->lock_ident, __ATOMIC_ACQUIRE) : 0xff;
+        g_ga_valid = 0x7ffu;
+        dev9p_wb_test_loss_gen(&g_client, M23_PATH, 0x50u, -T_E_IO);   // after the open
+        int f1 = o ? dev9p.fsync(o, 0) : 1;
+        int f2 = o ? dev9p.fsync(o, 0) : 1;
+        int oc = o ? d9_close(o) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(o != NULL, "an open through the plain walk");
+        TEST_ASSERT(unnamed, "whose Tgetattr failed: it has no name");
+        if (locked) {
+            TEST_EXPECT_EQ((u64)(s64)li, 0ull, "the file locks learn the generation later");
+            TEST_EXPECT_EQ((u64)ident, (u64)DEV9P_IDENT_GEN, "premise: the file locks know it");
+            TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO,
+                           "its report still goes by its number: it is told the loss after it");
+        } else {
+            TEST_EXPECT_EQ((u64)ident, (u64)DEV9P_IDENT_UNKNOWN, "CONTROL: no lock call: the file locks know nothing");
+            TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO, "CONTROL: it is told the loss after it, by its number");
+        }
+        TEST_EXPECT_EQ((u64)(s64)f2, 0ull, "once");
+        TEST_EXPECT_EQ((u64)(s64)oc, 0ull, "it closes");
+    }
+}
+
+// Vote M31 (round 8 F4): a name without a generation is the file whatever its
+// generation: a holder the server named by none has its run landed by the leg of
+// an open named by a generation that is not zero. The control, one variable away
+// (the holder is named by another generation): the leg lands nothing.
+void test_dev9p_m31_a_generation_leg_lands_a_numbered_holder(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool numbered = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *f1 = m31_create(root, !numbered, 0x51u);
+        struct dev9p_priv *p1 = f1 ? dev9p_priv_of(f1) : NULL;
+        bool e1 = p1 && p1->wb_eligible;
+        wb_wire_reset();
+        long w0 = f1 ? dev9p.write(f1, chunk, 256, 0) : -1;
+        struct Spoor *n = f1 ? m31_peer(root, 0x5au) : NULL;
+        u32 seen_n = g_twrite_seen;
+        int ncl = n ? d9_close(n) : -1;
+        int c1 = f1 ? d9_close(f1) : -1;
+        u32 seen_end = g_twrite_seen;
+        m23_end(root);
+
+        TEST_ASSERT(f1 && n, "a holder and an open named by generation 0x5a");
+        TEST_ASSERT(e1, "the holder holds");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "its write is held");
+        if (numbered)
+            TEST_EXPECT_EQ((u64)seen_n, 1ull,
+                           "a holder named by its number alone: the open's leg lands its run");
+        else
+            TEST_EXPECT_EQ((u64)seen_n, 0ull, "CONTROL: a holder of another generation: the leg lands nothing");
+        TEST_EXPECT_EQ((u64)seen_end, 1ull, "one Twrite in all");
+        TEST_ASSERT(ncl == 0 && c1 == 0, "both close");
+    }
+}
+
+// Votes M32, M31 (round 8 F4): a ring FSYNC is told its own file's losses by the
+// name its open was made with: a deleted file's at the same number, of another
+// generation, is not told. The control, one variable away (the loss is of the
+// open's generation): the same FSYNC is told, once.
+void test_dev9p_m32_ring_fsync_names_the_file(void) {
+    for (u32 i = 0; i < 2; i++) {
+        bool other = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *o = m31_peer(root, 0x51u);
+        struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+        bool named = op && op->wb_name == DEV9P_WB_GEN && op->wb_gen == 0x51u;
+        struct Loom *l = o ? loom_create(8, 16, false) : NULL;
+        int reg = -1;
+        if (l) {
+            rights_t rt = RIGHT_READ;
+            spoor_ref(o);                         // the table adopts this one
+            reg = loom_register_handles(l, &o, &rt, 1);
+            if (reg != 0) spoor_clunk(o);
+        }
+        s64 r1 = 1, r2 = 1;
+        if (reg == 0) {
+            dev9p_wb_test_loss_gen(&g_client, M23_PATH, other ? 0x52u : 0x51u, -T_E_IO);
+            r1 = d9_ring_fsync(l, 0);
+            r2 = d9_ring_fsync(l, 0);
+        }
+        if (l) loom_unref(l);
+        int oc = o ? d9_close(o) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(o != NULL, "an open of the file through the walk that asks its generation");
+        TEST_ASSERT(named, "named by the walk's generation");
+        TEST_ASSERT(l != NULL, "loom_create");
+        TEST_EXPECT_EQ((u64)(s64)reg, 0ull, "registered with the ring");
+        if (other) {
+            TEST_EXPECT_EQ((u64)r1, 0ull, "a deleted file's loss at its number is not told to its ring FSYNC");
+        } else {
+            TEST_EXPECT_EQ((u64)r1, (u64)(s64)-T_E_IO, "CONTROL: its own file's loss is told");
+            TEST_EXPECT_EQ((u64)r2, 0ull, "CONTROL: once");
+        }
+        TEST_EXPECT_EQ((u64)(s64)oc, 0ull, "the open closes");
+    }
+}
+
+// Vote M28 through the syscall: a last close whose run the server refuses for space
+// returns ENOSPC or EDQUOT as it is, and the fd is closed either way. The control,
+// one variable away (the refusal's errno): any other refusal is EIO.
+void test_dev9p_m28_sys_close_passes_space_errnos(void) {
+    static const u32 ec[3]   = { T_E_NOSPC, T_E_DQUOT, T_E_ACCES };
+    static const s64 want[3] = { -T_E_NOSPC, -T_E_DQUOT, -T_E_IO };
+    static const char *const what[3] = {
+        "ENOSPC as it is", "EDQUOT as it is", "CONTROL: another refusal is EIO",
+    };
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 3; i++) {
+        struct Spoor *root = NULL;
+        struct Spoor *f = wb_make_created(&root);
+        TEST_ASSERT(f != NULL, "create");
+        struct Proc *p = proc_alloc();
+        hidx_t fd = p ? handle_alloc(p, KOBJ_SPOOR, RIGHT_WRITE, f) : -1;
+        if (fd < 0) spoor_clunk(f);              // the slot did not take the reference
+        wb_wire_reset();
+        long w0 = fd >= 0 ? dev9p.write(f, chunk, 256, 0) : -1;
+        g_twrite_fail_ecode = ec[i];
+        s64 rc  = fd >= 0 ? sys_close_for_test(p, (u64)fd) : 1;
+        u32 seen = g_twrite_seen;
+        g_twrite_fail_ecode = 0;
+        s64 rc2 = fd >= 0 ? sys_close_for_test(p, (u64)fd) : 1;
+        if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+        m23_end(root);
+
+        TEST_ASSERT(p != NULL && fd >= 0, "a Proc holding the created file");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "its write is held");
+        TEST_EXPECT_EQ((u64)rc, (u64)want[i], what[i]);
+        TEST_EXPECT_EQ((u64)seen, 1ull, "the close sent the run");
+        TEST_EXPECT_EQ((u64)rc2, (u64)(s64)-T_E_BADF, "and the fd is closed");
+    }
+}
+
+// Vote M28: EDQUOT, the other space errno, passes as it is wherever ENOSPC does:
+// through a peer's leg, a third open told by the record, the holder's latch on its
+// write and fsync, and its last close.
+void test_dev9p_m28_edquot_through_the_leg_and_the_latch(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    struct Spoor *q = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    g_twrite_fail_ecode = T_E_DQUOT;
+    int  fo = o ? dev9p.fsync(o, 0) : 1;
+    int  fq = q ? dev9p.fsync(q, 0) : 1;
+    long we = dev9p.write(f, chunk + 256, 256, 256);
+    int  fh = dev9p.fsync(f, 0);
+    u32  seen = g_twrite_seen;
+    int  oc = o ? d9_close(o) : -1, qc = q ? d9_close(q) : -1;
+    int  hc = d9_close(f);
+    m23_end(root);
+
+    TEST_ASSERT(o && q, "two peers");
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)(s64)fo, (u64)(s64)-T_E_DQUOT, "the peer's leg meets the refusal: EDQUOT as it is");
+    TEST_EXPECT_EQ((u64)seen, 1ull, "one Twrite: the refused run");
+    TEST_EXPECT_EQ((u64)(s64)fq, (u64)(s64)-T_E_DQUOT, "a third open is told by the record, EDQUOT");
+    TEST_EXPECT_EQ((u64)(s64)we, (u64)(s64)-T_E_DQUOT, "the holder's write reports its latch, EDQUOT");
+    TEST_EXPECT_EQ((u64)(s64)fh, (u64)(s64)-T_E_DQUOT, "and so does its fsync");
+    TEST_EXPECT_EQ((u64)(s64)hc, (u64)(s64)-T_E_DQUOT, "and its last close");
+    TEST_ASSERT(oc == 0 && qc == 0, "both peers close");
+}
+
+// Vote M26: every Loom registration pins the file until its drops are done, the
+// holder's own included: its own run lands under the pin, released after.
+void test_dev9p_m26_holder_loom_registration_pins(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Loom *l = loom_create(8, 16, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    wb_wire_reset();
+    long w0 = dev9p.write(f, chunk, 256, 0);
+    m24_probe_on();
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    spoor_ref(f);                                 // the table adopts this one
+    int reg = loom_register_handles(l, &f, &rt, 1);
+    if (reg != 0) spoor_clunk(f);
+    u32 p1 = dev9p_wb_pins(&g_client, M23_PATH);
+    g_m24_probe = false;
+    u32 n   = g_m24_log_n;
+    u8  ty0 = g_m24_type[0];
+    u32 pn0 = g_m24_pins[0];
+    loom_unref(l);
+    int fcc = d9_close(f);
+    m23_end(root);
+
+    TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+    TEST_EXPECT_EQ((u64)(s64)reg, 0ull, "its registration succeeds");
+    TEST_EXPECT_EQ((u64)n, 1ull, "one wire operation: its run's Twrite");
+    TEST_ASSERT(ty0 == P9_TWRITE && pn0 == 1, "the holder's own run lands under its registration's pin");
+    TEST_EXPECT_EQ((u64)p1, 0ull, "released once its drops are done");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes");
+}
+
+// Vote M29: a mapping made through an open that can stage is its own private
+// Image, never shared: its pages would fill through that open's read, which
+// serves bytes the server may yet refuse. A peer's mapping misses it and is
+// shared as before (the control, one variable away: the same file through an
+// open that cannot stage).
+static struct Proc *m29_proc(void) {
+    struct Proc *p = proc_alloc();
+    if (p) p->territory = territory_alloc();
+    return p;
+}
+
+static s64 m29_map(struct Proc *p, struct Spoor *s) {
+    if (!p || !p->territory || !s) return 0;
+    spoor_ref(s);
+    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, s);
+    if (fd < 0) { spoor_clunk(s); return 0; }
+    return sys_mmap_file_for_proc(p, (u64)fd, PAGE_SIZE, false, 0);
+}
+
+static void m29_proc_end(struct Proc *p) {
+    if (!p) return;
+    vma_drain(p);
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+}
+
+void test_dev9p_m29_holder_maps_privately(void) {
+    (void)image_cache_evict_idle_for_test();
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    bool vf = dev9p.content_versioned(f);
+    bool vo = o && dev9p.content_versioned(o);
+    struct Proc *p = m29_proc();
+    u64 pr0 = image_cache_private_for_test();
+    u64 cr0 = image_cache_creates_for_test();
+    s64 mf  = m29_map(p, f);
+    u64 pr1 = image_cache_private_for_test();
+    u64 cr1 = image_cache_creates_for_test();
+    u64 h1  = image_cache_hits_for_test();
+    s64 mo1 = m29_map(p, o);
+    u64 cr2 = image_cache_creates_for_test();
+    u64 h2  = image_cache_hits_for_test();
+    s64 mo2 = m29_map(p, o);
+    u64 h3  = image_cache_hits_for_test();
+    u64 pr3 = image_cache_private_for_test();
+    m29_proc_end(p);
+    int ev  = image_cache_evict_idle_for_test();
+    int occ = o ? d9_close(o) : -1;
+    int fcc = d9_close(f);
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL && p != NULL, "a peer, and a Proc to map in");
+    TEST_ASSERT(!vf, "the holder's open is not versioned content");
+    TEST_ASSERT(vo, "a peer's open of the same file is (control)");
+    TEST_ASSERT(mf > 0, "the holder maps the file");
+    TEST_EXPECT_EQ(pr1 - pr0, 1ull, "privately");
+    TEST_EXPECT_EQ(cr1, cr0, "registering nothing in the cache");
+    TEST_ASSERT(mo1 > 0, "a peer maps it");
+    TEST_EXPECT_EQ(h2, h1, "missing the holder's Image");
+    TEST_EXPECT_EQ(cr2 - cr1, 1ull, "and shares a new one (control)");
+    TEST_ASSERT(mo2 > 0, "the peer maps it again");
+    TEST_EXPECT_EQ(h3 - h2, 1ull, "and finds that one (control)");
+    TEST_EXPECT_EQ(pr3, pr1, "the peer's mappings are not private");
+    TEST_EXPECT_EQ((u64)ev, 1ull, "one shared Image to evict");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the peer closes");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes");
+}
+
+// A mapping keys its Image on the version its probe fetched, not on its
+// descriptor's open-time one, through the mapping call itself: a descriptor
+// opened at version 0 maps the file its probe says is at 5, and a descriptor
+// opened at 5 finds that Image. Keyed on each descriptor's own version, the
+// second would miss.
+void test_dev9p_mapping_keys_on_the_probe_version(void) {
+    (void)image_cache_evict_idle_for_test();
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    struct Spoor *o1 = m23_peer(root, 0 /*OREAD*/);
+    g_ga_vers = 5;
+    struct t_stat st;
+    int sr = o1 ? dev9p.stat_native(o1, &st) : -1;
+    g_tlopen_vers = 5;
+    struct Spoor *o2 = m23_peer(root, 0 /*OREAD*/);
+    u32 v1 = o1 ? o1->qid.vers : 0xffffffffu;
+    u32 v2 = o2 ? o2->qid.vers : 0xffffffffu;
+    struct Proc *p = m29_proc();
+    u64 h0 = image_cache_hits_for_test();
+    s64 m1 = m29_map(p, o1);
+    u64 h1 = image_cache_hits_for_test();
+    s64 m2 = m29_map(p, o2);
+    u64 h2 = image_cache_hits_for_test();
+    m29_proc_end(p);
+    (void)image_cache_evict_idle_for_test();
+    g_ga_vers     = 0;
+    g_tlopen_vers = 0;
+    int c1 = o1 ? d9_close(o1) : -1;
+    int c2 = o2 ? d9_close(o2) : -1;
+    larder_destroy(&g_client.larder);
+    m23_end(root);
+
+    TEST_ASSERT(o1 != NULL && o2 != NULL && p != NULL, "two opens, and a Proc to map in");
+    TEST_EXPECT_EQ((u64)v1, 0ull, "premise: the first was opened at version 0");
+    TEST_ASSERT(sr == 0 && st.qid_vers == 5u, "premise: the probe says 5");
+    TEST_EXPECT_EQ((u64)v2, 5ull, "premise: the second was opened at 5");
+    TEST_ASSERT(m1 > 0 && m2 > 0, "both map");
+    TEST_EXPECT_EQ(h1, h0, "the first misses the empty cache");
+    TEST_EXPECT_EQ(h2 - h1, 1ull, "the second finds the Image the first keyed on its probe's version");
+    TEST_ASSERT(c1 == 0 && c2 == 0, "both close");
+}
+
+// A loss of each of P9_WB_LOSS_MAX other files: the table's oldest record, the
+// file's own when it is the only one, is evicted.
+static void wb_evict_the_file(void) {
+    for (u32 i = 0; i < P9_WB_LOSS_MAX; i++)
+        dev9p_wb_test_loss(&g_client, 0x1000u + i, -T_E_IO);
+}
+
+// A refusal that retires between a leg's look, which found the run held, and its
+// flush, which finds nothing left, is the fsync's answer, as the leg's own
+// refusal is (vote M25). The holder's own fsync runs inside that window here. Its
+// refusal is recorded too (vote M30a), so a third open is told by the record; with
+// the record evicted inside the window, the third open hears nothing and the
+// peer's answer is the leg's alone. In the control, one variable away, the
+// holder's fsync lands the run, and both fsyncs are 0.
+static struct Spoor *g_win_holder;
+static int           g_win_rc;
+static bool          g_win_evict;
+
+static void win_holder_fsync(void *arg) {
+    (void)arg;
+    g_win_rc = dev9p.fsync(g_win_holder, 0);
+    if (g_win_evict) wb_evict_the_file();
+}
+
+static void win_leg(u32 ecode, bool evict, int *fo, int *fq, int *fh, u32 *seen) {
+    *fo = 1; *fq = 1; *fh = 1; *seen = 0xffffffffu;
+    u8 *chunk = m23_chunk();
+    struct Spoor *root = NULL;
+    struct Spoor *f = chunk ? wb_make_created(&root) : NULL;
+    if (!f) return;
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    struct Spoor *q = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    (void)dev9p.write(f, chunk, 256, 0);
+    g_twrite_fail_ecode = ecode;
+    g_win_holder = f;
+    g_win_rc     = 1;
+    g_win_evict  = evict;
+    dev9p_wb_test_leg_window(win_holder_fsync, NULL);
+    if (o) *fo = dev9p.fsync(o, 0);
+    dev9p_wb_test_leg_window(NULL, NULL);
+    g_win_evict = false;
+    g_twrite_fail_ecode = 0;
+    if (q) *fq = dev9p.fsync(q, 0);
+    *fh   = g_win_rc;
+    *seen = g_twrite_seen;
+    if (o) (void)d9_close(o);
+    if (q) (void)d9_close(q);
+    (void)d9_close(f);
+    m23_end(root);
+}
+
+void test_dev9p_m25_refusal_inside_the_leg_window(void) {
+    int fo0, fq0, fh0, fo1, fq1, fh1, fo2, fq2, fh2;
+    u32 s0, s1, s2;
+    win_leg(28 /*ENOSPC*/, false, &fo0, &fq0, &fh0, &s0);
+    win_leg(28 /*ENOSPC*/, true, &fo1, &fq1, &fh1, &s1);
+    win_leg(0, false, &fo2, &fq2, &fh2, &s2);
+    TEST_EXPECT_EQ((u64)(s64)fh0, (u64)(s64)-28, "the holder's fsync inside the window is refused");
+    TEST_EXPECT_EQ((u64)s0, 1ull, "one Twrite: the holder's");
+    TEST_EXPECT_EQ((u64)(s64)fo0, (u64)(s64)-28,
+                   "the peer's fsync, whose look found the run held, returns that refusal");
+    TEST_EXPECT_EQ((u64)(s64)fq0, (u64)(s64)-28, "a third open is told by the refusal's record (M30a)");
+    TEST_EXPECT_EQ((u64)(s64)fh1, (u64)(s64)-28, "EVICTED: the holder's fsync inside the window is refused");
+    TEST_EXPECT_EQ((u64)s1, 1ull, "EVICTED: one Twrite: the holder's");
+    TEST_EXPECT_EQ((u64)(s64)fq1, 0ull, "EVICTED: the record is gone, so a third open hears nothing");
+    TEST_EXPECT_EQ((u64)(s64)fo1, (u64)(s64)-28,
+                   "EVICTED: the peer's fsync returns the refusal its look waited out, record or none");
+    TEST_EXPECT_EQ((u64)(s64)fh2, 0ull, "CONTROL: the holder's fsync lands the run");
+    TEST_EXPECT_EQ((u64)s2, 1ull, "CONTROL: one Twrite");
+    TEST_EXPECT_EQ((u64)(s64)fo2, 0ull, "CONTROL: and the peer's fsync returns 0");
+    TEST_EXPECT_EQ((u64)(s64)fq2, 0ull, "CONTROL: as does the third open's");
+}
+
+// Vote M25 with M30a: the refusal a peer's fsync's leg met is its answer even
+// when the file's record is gone before the fsync reads it -- here a loss of each
+// of P9_WB_LOSS_MAX other files evicts it between the leg and the report. A third
+// open, made before, hears nothing: the record was evicted. In the control, one
+// variable away, nothing evicts it, and the third open is told.
+static void outlive_evict(void *arg) {
+    (void)arg;
+    wb_evict_the_file();
+}
+
+static void outlive_leg(bool evict, int *fo, int *fq) {
+    *fo = 1; *fq = 1;
+    u8 *chunk = m23_chunk();
+    struct Spoor *root = NULL;
+    struct Spoor *f = chunk ? wb_make_created(&root) : NULL;
+    if (!f) return;
+    struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+    struct Spoor *q = m23_peer(root, 0 /*OREAD*/);
+    wb_wire_reset();
+    (void)dev9p.write(f, chunk, 256, 0);
+    g_twrite_fail_ecode = 28;   // ENOSPC
+    if (evict) dev9p_wb_test_report_window(outlive_evict, NULL);
+    if (o) *fo = dev9p.fsync(o, 0);
+    dev9p_wb_test_report_window(NULL, NULL);
+    g_twrite_fail_ecode = 0;
+    if (q) *fq = dev9p.fsync(q, 0);
+    if (o) (void)d9_close(o);
+    if (q) (void)d9_close(q);
+    (void)d9_close(f);
+    m23_end(root);
+}
+
+void test_dev9p_m25_refusal_outlives_its_record(void) {
+    int fo0, fq0, fo1, fq1;
+    outlive_leg(true, &fo0, &fq0);
+    outlive_leg(false, &fo1, &fq1);
+    TEST_EXPECT_EQ((u64)(s64)fq0, 0ull, "the file's record was evicted between the peer's leg and its report");
+    TEST_EXPECT_EQ((u64)(s64)(-fo0), 28ull, "the peer's fsync returns the refusal its leg met all the same");
+    TEST_EXPECT_EQ((u64)(s64)(-fo1), 28ull, "CONTROL: nothing evicts the record: the peer's fsync returns the refusal");
+    TEST_EXPECT_EQ((u64)(s64)(-fq1), 28ull, "CONTROL: and the third open is told by the record");
+}
+
+// A caught note that cancels the leg of a two-name walk ends the open with
+// EINTR: the note names no component, so the resolver does not take the run one
+// name at a time and walk again with the note claimed. The control, one variable
+// away, has no mark: the server's EINTR is a refusal, the leg goes on, the walk
+// asks again, and the open opens the file.
+static void eintr_walk_leg(bool mark, int *err, u32 *wga, bool *opened) {
+    *err = 0; *wga = 0xffffffffu; *opened = false;
+    u8 *chunk = m23_chunk();
+    struct Spoor *root = NULL;
+    struct Spoor *f = chunk ? wb_make_created(&root) : NULL;
+    if (!f) return;
+    hidx_t base = -1;
+    struct Proc *p = oc9_proc(root, &base);
+    struct Handle h;
+    bool hb = p && handle_get(p, base, &h) == 0;
+    wb_wire_reset();
+    (void)dev9p.write(f, chunk, 256, 0);
+    g_wga_path_base = M23_PATH - 1u;     // "d", then "wbfile" at the holder's path
+    g_wga_seen = 0;
+    g_twrite_fail_ecode = P9_E_INTR;
+    struct Thread *t = current_thread();
+    t->note_call_unwound = mark;         // what an unwind leaves
+    struct Spoor *s = hb ? stalk_err(p, (struct Spoor *)h.obj, "d/wbfile", 8, STALK_OPEN,
+                                     0, err) : NULL;
+    t->note_call_unwound = false;        // what the EL0-return tail clears
+    g_twrite_fail_ecode = 0;
+    *wga    = g_wga_seen;
+    *opened = s != NULL;
+    if (s) spoor_clunk(s);
+    if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+    (void)d9_close(f);
+    m23_end(root);
+}
+
+void test_dev9p_m23_stalk_eintr_names_no_component(void) {
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t != NULL && !t->note_call_unwound, "a test thread's call has no mark");
+    int  e0, e1;
+    u32  w0, w1;
+    bool o0, o1;
+    eintr_walk_leg(true, &e0, &w0, &o0);
+    eintr_walk_leg(false, &e1, &w1, &o1);
+    TEST_ASSERT(!o0, "a two-name open whose leg a note cancelled opens nothing");
+    TEST_EXPECT_EQ((u64)e0, (u64)T_E_INTR, "and fails EINTR");
+    TEST_EXPECT_EQ((u64)w0, 1ull, "after one Twalkgetattr: no step walks the run again");
+    TEST_ASSERT(w1 >= 2u, "CONTROL: with no mark the leg goes on and the walk asks again");
+    TEST_ASSERT(o1, "CONTROL: and the open opens the file");
+}
+
+// The stalk-level twin of m23_cached_open_interrupted_fails: the resolver ends
+// the open with its cached leg's EINTR and never takes the normal path. The
+// control, one variable away, has no mark: the run lands, and the open falls back
+// to the normal path, which opens the file.
+static void co_eintr_leg(bool mark, int *err, bool *opened, u32 *lopens) {
+    *err = 0; *opened = false; *lopens = 0xffffffffu;
+    u8 *chunk = m23_chunk();
+    struct Spoor *root = NULL;
+    struct Spoor *f = chunk ? wb_make_created(&root) : NULL;
+    if (!f) return;
+    g_wga_path_base = M23_PATH;
+    const char *names[1] = { "wbfile" };
+    size_t lens[1] = { 6 };
+    struct t_stat sts[DEV_WALK_ATTRS_MAX];
+    bool primed = m23_prime(root, names, lens, sts);
+    hidx_t base = -1;
+    struct Proc *p = primed ? oc9_proc(root, &base) : NULL;
+    struct Handle h;
+    bool hb = p && handle_get(p, base, &h) == 0;
+    wb_wire_reset();
+    (void)dev9p.write(f, chunk, 256, 0);
+    g_lopen_seen = 0;
+    if (mark) g_twrite_fail_ecode = P9_E_INTR;
+    struct Thread *t = current_thread();
+    t->note_call_unwound = mark;
+    struct Spoor *s = hb ? stalk_err(p, (struct Spoor *)h.obj, "wbfile", 6, STALK_OPEN, 0,
+                                     err) : NULL;
+    t->note_call_unwound = false;
+    g_twrite_fail_ecode = 0;
+    *opened = s != NULL;
+    *lopens = g_lopen_seen;
+    if (s) spoor_clunk(s);
+    if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+    (void)d9_close(f);
+    larder_destroy(&g_client.larder);
+    m23_end(root);
+}
+
+void test_dev9p_m23_stalk_cached_open_interrupted_fails(void) {
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t != NULL && !t->note_call_unwound, "a test thread's call has no mark");
+    int  e0, e1;
+    bool o0, o1;
+    u32  l0, l1;
+    co_eintr_leg(true, &e0, &o0, &l0);
+    co_eintr_leg(false, &e1, &o1, &l1);
+    TEST_ASSERT(!o0, "an open whose cached leg a note cancelled opens nothing");
+    TEST_EXPECT_EQ((u64)e0, (u64)T_E_INTR, "and fails EINTR");
+    TEST_EXPECT_EQ((u64)l0, 0ull, "never taking the normal path");
+    TEST_ASSERT(o1, "CONTROL: with no mark the open falls back and opens the file");
+    TEST_EXPECT_EQ((u64)l1, 1ull, "CONTROL: with one Tlopen");
+}
+
+// A Tsetattr the server failed may still have applied (a reply this thread never
+// read), as a failed write may have landed: its attr goes, and its pages when it
+// asked a size. A failed truncating Tlopen drops both too. The controls, one
+// variable away: a failed mode change keeps the pages, and a failed plain open
+// drops nothing.
+static void drop_prime(struct larder *l) {
+    struct t_stat st;
+    for (size_t i = 0; i < sizeof(st); i++) ((u8 *)&st)[i] = 0;
+    st.qid_path = M23_PATH;
+    st.size     = 0x200;
+    st.mode     = 0100644u;
+    larder_attr_install(l, larder_gen_snapshot(l), M23_PATH, 0, &st, NULL);
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 5 + 2);
+    larder_page_install(l, larder_gen_snapshot(l), M23_PATH, 0, 0, data, (u32)sizeof(data));
+}
+
+static void drop_look(struct larder *l, bool *attr, u32 *page) {
+    struct t_stat st;
+    u64 sq = 0, ps = 0;
+    u8 probe[16];
+    *attr = larder_attr_serve(l, M23_PATH, &st, &sq);
+    *page = larder_page_serve(l, M23_PATH, 0, 0, sizeof(probe), 0, probe, &ps);
+}
+
+void test_dev9p_m24_failed_change_drops_what_it_staled(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    struct larder *l = &g_client.larder;
+    struct Spoor *o = m23_peer(root, 2 /*ORDWR*/);
+    bool a0, a1, a2, a3, ap;
+    u32  p0, p1, p2, p3, pp;
+    drop_prime(l);
+    drop_look(l, &ap, &pp);
+    g_setattr_fail_ecode = 5;
+    int r0 = o ? dev9p.wstat_native(o, T_WSTAT_MODE, 0600u, 0, 0, 0, NULL) : 0;
+    g_setattr_fail_ecode = 0;
+    drop_look(l, &a0, &p0);
+    drop_prime(l);
+    g_setattr_fail_ecode = 5;
+    int r1 = o ? dev9p.wstat_native(o, T_WSTAT_SIZE, 0, 0, 0, 0, NULL) : 0;
+    g_setattr_fail_ecode = 0;
+    drop_look(l, &a1, &p1);
+    drop_prime(l);
+    g_tlopen_fail_ecode = 5;
+    struct Spoor *t0 = m23_peer(root, 0 /*OREAD*/);
+    g_tlopen_fail_ecode = 0;
+    drop_look(l, &a2, &p2);
+    drop_prime(l);
+    g_tlopen_fail_ecode = 5;
+    struct Spoor *t1 = m23_peer(root, 1 | 0x10 /*OWRITE|OTRUNC*/);
+    g_tlopen_fail_ecode = 0;
+    drop_look(l, &a3, &p3);
+    if (t0) (void)d9_close(t0);
+    if (t1) (void)d9_close(t1);
+    int occ = o ? d9_close(o) : -1;
+    larder_destroy(l);
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL, "an open of the file");
+    TEST_ASSERT(ap && pp > 0, "premise: its attr and a page are cached");
+    TEST_ASSERT(r0 != 0, "a mode change the server fails");
+    TEST_ASSERT(!a0, "drops the attr: it may have applied");
+    TEST_ASSERT(p0 > 0, "and keeps the pages: a mode staled none (control)");
+    TEST_ASSERT(r1 != 0, "a truncate the server fails");
+    TEST_ASSERT(!a1, "drops the attr");
+    TEST_EXPECT_EQ((u64)p1, 0ull, "and the pages");
+    TEST_ASSERT(t0 == NULL, "a plain open the server fails");
+    TEST_ASSERT(a2 && p2 > 0, "drops nothing (control)");
+    TEST_ASSERT(t1 == NULL, "a truncating open the server fails");
+    TEST_ASSERT(!a3, "drops the attr: it may have truncated");
+    TEST_EXPECT_EQ((u64)p3, 0ull, "and the pages");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the open closes");
+}
+
+// A strict client never stages, so its changes run no leg and pin nothing. The
+// control, one variable away: the same write on a loose client pins.
+void test_dev9p_m24_strict_client_runs_no_leg(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    struct Spoor *o = m23_peer(root, 1 /*OWRITE*/);
+    wb_wire_reset();
+    m24_probe_on();
+    long w0 = o ? dev9p.write(o, chunk, 64, 0) : -1;
+    g_client.loose = true;
+    long w1 = o ? dev9p.write(o, chunk + 64, 64, 64) : -1;
+    g_m24_probe = false;
+    g_client.loose = false;
+    u32 n = g_m24_log_n;
+    u8  ty0 = g_m24_type[0], ty1 = g_m24_type[1];
+    u32 pn0 = g_m24_pins[0], pn1 = g_m24_pins[1];
+    int occ = o ? d9_close(o) : -1;
+    m23_end(root);
+
+    TEST_ASSERT(o != NULL, "an open for writing");
+    TEST_EXPECT_EQ((u64)w0, 64ull, "a strict client's write is taken");
+    TEST_EXPECT_EQ((u64)w1, 64ull, "and a loose one's");
+    TEST_EXPECT_EQ((u64)n, 2ull, "two Twrites");
+    TEST_ASSERT(ty0 == P9_TWRITE && pn0 == 0, "the strict client's pins nothing: it runs no leg");
+    TEST_ASSERT(ty1 == P9_TWRITE && pn1 == 1, "the loose client's pins (control)");
+    TEST_EXPECT_EQ((u64)(s64)occ, 0ull, "the open closes");
 }
 
 // A non-append write (the Go buildid interior pwrite) flushes the staged run
@@ -4791,10 +8182,6 @@ void test_dev9p_wb_writethrough_range_invalidate(void) {
 // refuse the NEXT send -- killing the client (client_mark_dead_locked) for a
 // pattern every real transport absorbs (the demux's #210 orphan-clunk arm).
 // =============================================================================
-
-extern s64 sys_open_create_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
-                                          const char *kpath, u64 klen,
-                                          u64 omode_raw, u64 perm_raw);
 
 // A Proc holding an UNOPENED fd at the loopback root (clone + clone-walk for
 // its own fid -- the walkable start base). CAP_DAC_OVERRIDE: the canonical
@@ -5083,10 +8470,6 @@ void test_dev9p_path_create_refuses_dmsrvcape(void) {
     teardown(root);
 }
 
-extern s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
-                                          const char *kname, u64 klen,
-                                          u64 omode_raw, u64 perm_raw);
-
 // One fd-based create on a fresh session; *seen = the Tlcreates it sent.
 static s64 wc_dmsrv_create(u32 perm, u32 *seen) {
     *seen = 0xBADu;
@@ -5179,6 +8562,49 @@ void test_dev9p_create_admits_session_ends(void) {
     TEST_EXPECT_EQ((u64)m7_create(PRINCIPAL_INVALID, PRINCIPAL_INVALID, M7_CREATOR, true, NULL,
                                   &seen),
                    (u64)(s64)-T_E_ACCES, "a session whose ends were never recorded admits none");
+    TEST_EXPECT_EQ((u64)seen, 0ull, "nothing reached the wire");
+}
+
+// #81: a create whose parent descriptor names a file answers ENOTDIR before any
+// RPC, whatever the file's mode (spoor_create_install's type gate runs before
+// the W|X check and the clone-walk). The base is the session root with QTDIR
+// cleared, the type a descriptor naming a file carries.
+static s64 notdir_create(bool file_base, u32 *seen) {
+    *seen = 0xBADu;
+    struct Spoor *root = make_open_client_and_root();
+    if (!root) return 0x7BAD;
+    hidx_t base = -1;
+    struct Proc *p = oc9_proc(root, &base);
+    if (!p) { teardown(root); return 0x7BAE; }
+    p9_client_set_ends(&g_client, M7_CREATOR, PRINCIPAL_INVALID);
+    struct Spoor *bs = NULL;
+    u8 was = 0;
+    struct Handle h;
+    if (handle_get(p, base, &h) == 0) {
+        bs = (struct Spoor *)h.obj;
+        was = bs->qid.type;
+        if (file_base) bs->qid.type = (u8)(was & ~QTDIR);
+        handle_put(&h);
+    }
+    g_tlcreate_seen  = 0;
+    g_twalk_enoent_n = 1;
+    s64 r = bs ? sys_walk_create_kname_for_proc(p, (u64)base, "nd81file", 8, 1 /*OWRITE*/, 0644)
+               : 0x7BAF;
+    g_twalk_enoent_n = 0;
+    *seen = g_tlcreate_seen;
+    if (bs) bs->qid.type = was;     // still held by p's table
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    teardown(root);
+    return r;
+}
+
+void test_dev9p_create_into_a_file_is_enotdir(void) {
+    u32 seen = 0;
+    TEST_ASSERT(notdir_create(false, &seen) >= 0, "control: the directory base creates");
+    TEST_EXPECT_EQ((u64)seen, 1ull, "control: its create reached the wire");
+    TEST_EXPECT_EQ((u64)notdir_create(true, &seen), (u64)(s64)-T_E_NOTDIR,
+                   "a create whose parent descriptor names a file: ENOTDIR");
     TEST_EXPECT_EQ((u64)seen, 0ull, "nothing reached the wire");
 }
 
@@ -5681,6 +9107,25 @@ void test_dev9p_origin_format_ns(void) {
     territory_unref(t);
     teardown(root);
 
+    // A transport whose name holds a space and a backslash: the origin writes
+    // them as \040 and \134 (operator vote 97), as the other names do.
+    struct Spoor *odd = spoor_alloc(&devnone);
+    TEST_ASSERT(odd != NULL, "a transport for a name to escape");
+    odd->path = d9_name2("srv", "a b\\c");
+    root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL && odd->path != NULL, "client + root (a name to escape)");
+    dev9p_stamp_origin(root, odd);
+    TEST_ASSERT(dev9p_spoor_origin(root, &on, &od) && on == odd->path, "premise: the root takes that name");
+    t = territory_alloc();
+    TEST_ASSERT(t != NULL, "territory 6");
+    TEST_EXPECT_EQ(mount(t, root, mp, 0), 0, "mount it at /m");
+    d9_ns(t, buf, sizeof(buf) - 1);
+    TEST_ASSERT(d9_ns_is(buf, "mount /m /srv/a\\040b\\134c\nbinds: 0\n"),
+                "the origin's space and backslash are written as their escapes");
+    territory_unref(t);
+    teardown(root);
+    spoor_unref(odd);
+
     // A cached-open priv owns no fid, like the root, but is not one: it refuses
     // the stamp. The same priv shaped as a root takes it (the control).
     d9_forged_zero();
@@ -5807,6 +9252,65 @@ void test_dev9p_lock_wire_and_status(void) {
         test_fail("open fileA");
     }
     teardown(root);
+}
+
+// A set-lock lands the staged run first. A caught note that cancelled that flush
+// cancelled the call: EINTR, no Tlock, and the run still staged with nothing
+// latched, so an fsync resends it. One variable away each: the same EINTR with no
+// mark is the server failing the write, which latches and drops the run, and the
+// lock goes ahead; the mark with nothing staged sends no Twrite, and the lock goes
+// ahead.
+static void lk_cancelled_flush_leg(bool mark, bool staged, long *rc, u32 *twrites,
+                                   u32 *tlocks, long *retry_rc, u32 *retry_twrites) {
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    *rc = 1; *twrites = 0xffffffffu; *tlocks = 0xffffffffu;
+    *retry_rc = 1; *retry_twrites = 0xffffffffu;
+    u8 *chunk = wb_scratch();
+    if (!f || !chunk) { if (f) (void)d9_close(f); if (root) wb_test_end(root); return; }
+    for (u32 i = 0; i < 256; i++) chunk[i] = wb_pat(i);
+    struct Thread *t = current_thread();
+    wb_wire_reset();
+    lock_wire_reset();
+    if (staged) (void)dev9p.write(f, chunk, 256, 0);
+    g_twrite_fail_ecode = P9_E_INTR;
+    t->note_call_unwound = mark;
+    *rc = (long)dev9p.lock(f, SYS_FILE_LOCK_WR, 0, 0, NULL);
+    t->note_call_unwound = false;
+    g_twrite_fail_ecode = 0;
+    *twrites = g_twrite_seen;
+    *tlocks  = g_tlock_seen;
+    *retry_rc = (long)dev9p.fsync(f, 0);
+    *retry_twrites = g_twrite_seen - *twrites;
+    if (*rc == 0) (void)dev9p.lock(f, SYS_FILE_LOCK_UN, 0, 0, NULL);
+    lock_wire_reset();
+    (void)d9_close(f);
+    wb_test_end(root);
+}
+
+void test_dev9p_lock_cancelled_flush_says_eintr(void) {
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t != NULL && !t->note_call_unwound, "a test thread's call has no mark");
+    long rc0, rc1, rc2, f0, f1, f2;
+    u32 w0, l0, w1, l1, w2, l2, fw0, fw1, fw2;
+    lk_cancelled_flush_leg(true, true, &rc0, &w0, &l0, &f0, &fw0);
+    lk_cancelled_flush_leg(false, true, &rc1, &w1, &l1, &f1, &fw1);
+    lk_cancelled_flush_leg(true, false, &rc2, &w2, &l2, &f2, &fw2);
+    TEST_EXPECT_EQ((s64)rc0, -(s64)T_E_INTR, "a set-lock whose flush a note cancelled is EINTR");
+    TEST_EXPECT_EQ(w0, 1u, "its Twrite went out and was cancelled");
+    TEST_EXPECT_EQ(l0, 0u, "and no Tlock followed");
+    TEST_EXPECT_EQ((s64)f0, 0ll, "the run stayed staged and nothing latched: an fsync succeeds");
+    TEST_EXPECT_EQ(fw0, 1u, "and resends it");
+    TEST_EXPECT_EQ((s64)rc1, 0ll, "CONTROL: the server's own EINTR is no cancellation");
+    TEST_EXPECT_EQ(w1, 1u, "CONTROL: the Twrite went out");
+    TEST_EXPECT_EQ(l1, 1u, "CONTROL: and the lock went ahead");
+    TEST_EXPECT_EQ((s64)f1, -(s64)T_E_IO, "CONTROL: the server's EINTR latched as EIO: the fsync reports it");
+    TEST_EXPECT_EQ(fw1, 0u, "CONTROL: and the run was dropped: nothing resent");
+    TEST_EXPECT_EQ((s64)rc2, 0ll, "CONTROL: with nothing staged the mark alone refuses nothing");
+    TEST_EXPECT_EQ(w2, 0u, "CONTROL: no Twrite");
+    TEST_EXPECT_EQ(l2, 1u, "CONTROL: one Tlock");
+    TEST_EXPECT_EQ((s64)f2, 0ll, "CONTROL: nothing staged: the fsync has nothing to report");
+    TEST_EXPECT_EQ(fw2, 0u, "CONTROL: nor to send");
 }
 
 // A server keying owners by proc_id and client_id sees one owner on a fid: every
@@ -6437,6 +9941,47 @@ void test_dev9p_cached_open_loose_stale(void) {
     teardown(root);
 }
 
+// Votes M27, M31: a loose cached open samples the file's lost runs at its mint,
+// under the generation the Larder keeps, so a loss told before it is not told to
+// it, and neither is a loss of another generation. The control, one variable away
+// (nobody told the loss): its first fsync is told.
+void test_dev9p_m31_cached_mint_samples_by_generation(void) {
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 7 + 3);
+    for (u32 i = 0; i < 3; i++) {
+        bool told = i == 0, other = i == 2;
+        struct Spoor *root = make_open_client_and_root();
+        TEST_ASSERT(root != NULL, "root");
+        dev9p_wb_test_loss_gen(&g_client, 0x20u, other ? 0x78u : 0x77u, -T_E_IO);
+        struct Spoor *a = told ? co_loose_mint(root, data, (u32)sizeof(data), 0x77) : NULL;
+        int fa = a ? dev9p.fsync(a, 0) : 1;
+        if (a) { spoor_clunk(a); (void)p9_client_reader_pump_ready(&g_client); }
+        struct Spoor *co = co_loose_mint(root, data, (u32)sizeof(data), 0x77);
+        struct dev9p_priv *cp = co ? dev9p_priv_of(co) : NULL;
+        bool named = cp && cp->cached_open &&
+                     __atomic_load_n(&cp->lock_ident, __ATOMIC_ACQUIRE) == DEV9P_IDENT_GEN;
+        int f1 = co ? dev9p.fsync(co, 0) : 1;
+        int f2 = co ? dev9p.fsync(co, 0) : 1;
+        if (co) { spoor_clunk(co); (void)p9_client_reader_pump_ready(&g_client); }
+        g_wga_no_gen = false;
+        lock_wire_reset();
+        larder_destroy(&g_client.larder);
+        __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+        teardown(root);
+
+        TEST_ASSERT(named, "a loose cached open, named by the Larder's generation");
+        if (told) {
+            TEST_EXPECT_EQ((u64)(s64)fa, (u64)(s64)-T_E_IO, "premise: an earlier cached open is told the loss");
+            TEST_EXPECT_EQ((u64)(s64)f1, 0ull, "one minted after the loss was told hears nothing");
+        } else if (other) {
+            TEST_EXPECT_EQ((u64)(s64)f1, 0ull, "a loss of another generation is not told to it");
+        } else {
+            TEST_EXPECT_EQ((u64)(s64)f1, (u64)(s64)-T_E_IO, "CONTROL: nobody told it: its fsync is told");
+            TEST_EXPECT_EQ((u64)(s64)f2, 0ull, "CONTROL: once");
+        }
+    }
+}
+
 // fchmod and futimens through a read-only descriptor of a loose cached open:
 // the wstat binds, and the fstat after it asks the server through that fid with
 // the snapshot's size. Before the bind, fstat costs no wire. If the file moved,
@@ -6813,6 +10358,92 @@ void test_dev9p_cached_open_loose_wstat(void) {
     teardown(root);
 }
 
+// A loose cached open owns no fid until it needs one: its fsync binds the one
+// its fstat and wstat would (vote M22). A name that no longer reaches the file
+// leaves the file to sync all the same, as POSIX fsync does: the Tfsync goes on
+// the start the open kept (Stratum's Tfsync commits the whole pool).
+void test_dev9p_cached_open_loose_fsync(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 9 + 2);
+    struct Spoor *co = co_loose_mint(root, data, (u32)sizeof(data), 0x77);
+    TEST_ASSERT(co != NULL, "a loose cached open");
+    struct dev9p_priv *cp = dev9p_priv_of(co);
+    TEST_ASSERT(cp != NULL && cp->co_kfid == P9_NOFID, "with no fid bound");
+    lock_wire_reset();
+    g_ga_gen = 0x77;
+    g_tfsync_seen = 0; g_tfsync_fid = P9_NOFID;
+    g_wga_lerror_ecode = T_E_NOENT;
+    s64 gone = (s64)dev9p.fsync(co, 0);
+    u32 gone_seen = g_tfsync_seen, gone_fid = g_tfsync_fid, unasked = g_wga_lerror_ecode;
+    g_wga_lerror_ecode = 0;
+    s64 back = (s64)dev9p.fsync(co, 0);
+    u32 kfid = cp->co_kfid, back_seen = g_tfsync_seen, back_fid = g_tfsync_fid;
+    spoor_clunk(co);                 // fixture hygiene, before any assert
+    (void)p9_client_reader_pump_ready(&g_client);
+    lock_wire_reset();
+    larder_destroy(&g_client.larder);
+    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    teardown(root);
+
+    TEST_EXPECT_EQ(gone, 0ll, "fsync when the name is gone");
+    TEST_EXPECT_EQ((u64)unasked, 0ull, "the walk that found it gone was asked");
+    TEST_EXPECT_EQ((u64)gone_seen, 1ull, "and one Tfsync");
+    TEST_EXPECT_EQ((u64)gone_fid, 0ull, "on the start the open kept");
+    TEST_EXPECT_EQ(back, 0ll, "fsync when it resolves");
+    TEST_ASSERT(kfid != P9_NOFID, "binds");
+    TEST_EXPECT_EQ((u64)back_seen, 2ull, "and sends a second Tfsync");
+    TEST_EXPECT_EQ((u64)back_fid, (u64)kfid, "on that fid");
+}
+
+// SYS_FSYNC's gate (vote M22): either right reaches the Dev, as POSIX fsync
+// works on a descriptor opened only for reading; a handle with neither answers
+// EBADF with nothing sent, one variable from a leg that reaches the server. A
+// navigation (CWALKONLY) handle syncs (vote M22a): corvus's rename-swap barrier
+// syncs its directories through one.
+void test_dev9p_fsync_rights(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    static const rights_t rts[4] = {
+        RIGHT_READ, RIGHT_WRITE, RIGHT_TRANSFER, RIGHT_READ | RIGHT_WRITE,
+    };
+    hidx_t fd[4];
+    for (int i = 0; i < 4; i++) {
+        spoor_ref(root);                        // each slot consumes a reference
+        fd[i] = handle_alloc(p, KOBJ_SPOOR, rts[i], root);
+        TEST_ASSERT(fd[i] >= 0, "handle_alloc");
+    }
+    g_tfsync_seen = 0; g_tfsync_fid = P9_NOFID;
+    s64 ro = sys_fsync_for_proc(p, fd[0], 0);
+    u32 ro_seen = g_tfsync_seen, ro_fid = g_tfsync_fid;
+    s64 wo = sys_fsync_for_proc(p, fd[1], 1);
+    u32 wo_seen = g_tfsync_seen;
+    s64 none = sys_fsync_for_proc(p, fd[2], 0);
+    u32 none_seen = g_tfsync_seen;
+    root->flag |= CWALKONLY;
+    s64 nav = sys_fsync_for_proc(p, fd[3], 0);
+    u32 nav_seen = g_tfsync_seen, nav_fid = g_tfsync_fid;
+    root->flag &= ~CWALKONLY;
+    // The fixtures go back before any assert: a red leg leaves none behind.
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    teardown(root);
+
+    TEST_EXPECT_EQ(ro, 0ll, "a read-only handle syncs");
+    TEST_EXPECT_EQ((u64)ro_seen, 1ull, "with one Tfsync");
+    TEST_EXPECT_EQ((u64)ro_fid, 0ull, "on the root's fid");
+    TEST_EXPECT_EQ(wo, 0ll, "a write-only handle syncs");
+    TEST_EXPECT_EQ((u64)wo_seen, 2ull, "with a second");
+    TEST_EXPECT_EQ(none, -(s64)T_E_BADF, "a handle with neither right: EBADF");
+    TEST_EXPECT_EQ((u64)none_seen, 2ull, "and nothing sent");
+    TEST_EXPECT_EQ(nav, 0ll, "a navigation handle, born R|W, syncs");
+    TEST_EXPECT_EQ((u64)nav_seen, 3ull, "with a third Tfsync");
+    TEST_EXPECT_EQ((u64)nav_fid, 0ull, "on its walked fid");
+}
+
 // A dead file's fid shares its inode number with the next file created, so a
 // lock fid and a descriptor are the same file only if their generations agree
 // once both have learned them. dev9p asks the server once per Spoor.
@@ -6886,6 +10517,53 @@ void test_dev9p_lock_ident_generation(void) {
     if (g) lk_close(g);
     if (f) lk_close(f);
     teardown(root);
+}
+
+// Vote M31: a walk that asks the leaf's generation names the fid's file by it, so
+// the file locks ask nothing more. The control, one variable away (the answer
+// carries no generation): the name stays unknown, and the file locks ask, once.
+void test_dev9p_m31_walk_names_the_file(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    const char *names[1] = { "fileA" };
+    size_t lens[1] = { 5 };
+    struct t_stat sts[DEV_WALK_ATTRS_MAX];
+    u8  ident[2] = { 0xff, 0xff };
+    u64 gen[2]   = { 0, 0 };
+    u32 asked[2] = { 9, 9 };
+    bool bound[2] = { false, false };
+    for (u32 i = 0; i < 2; i++) {
+        lock_wire_reset();
+        g_wga_no_gen = i == 1;
+        g_ga_gen     = 0x4242u;
+        g_ga_valid   = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+        struct Spoor *nc = spoor_clone(root);
+        struct Walkqid *w = nc ? dev9p.walk_attrs(root, nc, names, lens, 1, sts) : NULL;
+        if (w == DEV_WALK_ATTRS_UNSUPPORTED) w = NULL;
+        bound[i] = w && w->nqid == 1 && w->spoor == nc;
+        if (w) walkqid_free(w);
+        if (!bound[i]) {
+            if (nc) { nc->aux = NULL; spoor_unref(nc); }
+            continue;
+        }
+        struct dev9p_priv *np = dev9p_priv_of(nc);
+        ident[i] = __atomic_load_n(&np->lock_ident, __ATOMIC_ACQUIRE);
+        gen[i]   = __atomic_load_n(&np->lock_gen, __ATOMIC_RELAXED);
+        u32 g0 = g_tgetattr_seen;
+        (void)dev9p.lock_ident(nc);
+        asked[i] = g_tgetattr_seen - g0;
+        lk_drop(nc);
+    }
+    g_ga_valid = 0x7ffu;
+    lock_wire_reset();
+    teardown(root);
+
+    TEST_ASSERT(bound[0] && bound[1], "two walks bind the leaf");
+    TEST_EXPECT_EQ((u64)ident[0], (u64)DEV9P_IDENT_GEN, "a walk answered with the generation names the file by it");
+    TEST_EXPECT_EQ(gen[0], 0x4242ull, "the leaf's");
+    TEST_EXPECT_EQ((u64)asked[0], 0ull, "and the file locks ask nothing more");
+    TEST_EXPECT_EQ((u64)ident[1], (u64)DEV9P_IDENT_UNKNOWN, "CONTROL: no generation in the answer: unknown");
+    TEST_EXPECT_EQ((u64)asked[1], 1ull, "CONTROL: so the file locks ask, once");
 }
 
 // A strict cached open keeps its walk's fid (operator vote 20), so it locks
@@ -7113,4 +10791,429 @@ void test_dev9p_cached_open_loom(void) {
     larder_destroy(l);
     __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
+}
+
+// ER-2: what the server said about a walk reaches the caller, by value. Both wire ops.
+void test_dev9p_walk_reports_the_reason(void) {
+    static const struct { u32 ecode; int want; const char *what; } cases[] = {
+        { 5,    T_E_IO,    "Rlerror(EIO) reads EIO" },
+        { 2,    T_E_NOENT, "Rlerror(ENOENT) is a miss" },
+        { 116,  116,       "Rlerror(ESTALE) crosses, by value" },
+        { 13,   T_E_ACCES, "Rlerror(EACCES) crosses" },
+        { 1,    T_E_IO,    "Rlerror(EPERM) is -1 here, which never reads as errno 1" },
+        { 5000, T_E_IO,    "an ecode out of range reads EIO" },
+    };
+    const char  *name = "etc";
+    const char  *names[1] = { "etc" };
+    const size_t lens[1]  = { 3 };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        struct Spoor *root = make_open_client_and_root();
+        TEST_ASSERT(root != NULL, "client + root");
+
+        struct Spoor *nc = spoor_clone(root);
+        TEST_ASSERT(nc != NULL, "clone");
+        g_walk_lerror_ecode = cases[i].ecode;
+        int why = -1;
+        struct Walkqid *w = dev_walk(root, nc, &name, 1, &why);
+        bool walk_failed = w == NULL;
+        if (w) { walkqid_free(w); spoor_clunk(nc); } else { nc->aux = NULL; spoor_unref(nc); }
+
+        struct Spoor *nf = spoor_clone(root);
+        TEST_ASSERT(nf != NULL, "clone");
+        struct t_stat sts[1];
+        g_wga_lerror_ecode = cases[i].ecode;
+        int fwhy = -1;
+        struct Walkqid *fw = dev_walk_attrs(root, nf, names, lens, 1, sts, &fwhy);
+        bool fused_failed = fw == NULL;
+        if (fw) { walkqid_free(fw); spoor_clunk(nf); } else { nf->aux = NULL; spoor_unref(nf); }
+
+        struct Spoor *ok = spoor_clone(root);
+        TEST_ASSERT(ok != NULL, "clone");
+        int owhy = -1;
+        struct Walkqid *owalk = dev_walk(root, ok, &name, 1, &owhy);
+        bool control = owalk != NULL;
+        if (owalk) { walkqid_free(owalk); spoor_clunk(ok); }
+        else       { ok->aux = NULL; spoor_unref(ok); }
+        teardown(root);
+
+        TEST_ASSERT(walk_failed, cases[i].what);
+        TEST_EXPECT_EQ(why, cases[i].want, cases[i].what);
+        TEST_ASSERT(fused_failed, cases[i].what);
+        TEST_EXPECT_EQ(fwhy, cases[i].want, cases[i].what);
+        TEST_ASSERT(control, "control: the next walk goes through");
+        TEST_EXPECT_EQ(owhy, 0, "control: and has no reason");
+    }
+}
+
+// A server's ENOSYS to the base op is no missing translator. The fused op's ENOSYS is
+// its latch, so only the plain walk meets this.
+void test_dev9p_walk_enosys_reads_eio(void) {
+    static const u32 ecodes[] = { 38, 95 };
+    const char *name = "etc";
+    for (unsigned i = 0; i < sizeof ecodes / sizeof ecodes[0]; i++) {
+        struct Spoor *root = make_open_client_and_root();
+        TEST_ASSERT(root != NULL, "client + root");
+        struct Spoor *nc = spoor_clone(root);
+        TEST_ASSERT(nc != NULL, "clone");
+        g_walk_lerror_ecode = ecodes[i];
+        int why = -1;
+        struct Walkqid *w = dev_walk(root, nc, &name, 1, &why);
+        bool failed = w == NULL;
+        if (w) { walkqid_free(w); spoor_clunk(nc); } else { nc->aux = NULL; spoor_unref(nc); }
+        // The clone walk, nname 0, has its own arm.
+        struct Spoor *nc0 = spoor_clone(root);
+        if (!nc0) { teardown(root); TEST_ASSERT(false, "clone"); }
+        g_walk_lerror_ecode = ecodes[i];
+        int why0 = -1;
+        struct Walkqid *w0 = dev_walk(root, nc0, NULL, 0, &why0);
+        bool failed0 = w0 == NULL;
+        if (w0) { walkqid_free(w0); spoor_clunk(nc0); } else { nc0->aux = NULL; spoor_unref(nc0); }
+        teardown(root);
+        TEST_ASSERT(failed, "the walk failed");
+        TEST_EXPECT_EQ(why, T_E_IO, "the server is broken: EIO");
+        TEST_ASSERT(failed0, "the clone walk failed");
+        TEST_EXPECT_EQ(why0, T_E_IO, "and it says EIO too");
+    }
+}
+
+// SYS_WALK_CREATE's clone walk: a leaf Dev's NULL stays EIO, a server's reason crosses.
+void test_dev9p_walk_create_clone_keeps_the_reason(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "client + root");
+    hidx_t base = 0;
+    struct Proc *p = oc9_proc(root, &base);
+    if (!p) { teardown(root); TEST_ASSERT(false, "the fixture's Proc"); }
+    g_walk_lerror_ecode = 28;
+    s64 r = sys_walk_create_kname_for_proc(p, (u64)base, "capefile", 8, 1 /*OWRITE*/, 0644);
+    g_walk_lerror_ecode = 0;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    teardown(root);
+    TEST_EXPECT_EQ(r, (s64)-28, "the clone walk's ENOSPC is what create reports");
+}
+
+// Round 10 F2: an open with no name told a lost run through the record marks it
+// told for nobody, since it may be a deleted file's (vote M35): a later open of the
+// file, named by its generation, is told it still (votes M27, M30a). The control,
+// one variable away (the reporting open named by the file's generation, which
+// hears it as its own file's): the later open is told nothing.
+void test_dev9p_m35_unnamed_report_marks_no_record_told(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool unnamed = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *f1 = m31_create(root, true, 0x51u);
+        struct Spoor *o = NULL;
+        if (f1 && unnamed) {
+            g_ga_fail_ecode = T_E_IO;
+            o = m23_peer(root, 0 /*OREAD*/);
+            g_ga_fail_ecode = 0;
+        } else if (f1) {
+            g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+            g_ga_gen   = 0x51u;
+            o = m23_peer(root, 0 /*OREAD*/);
+            g_ga_valid = 0x7ffu;
+        }
+        struct dev9p_priv *op = o ? dev9p_priv_of(o) : NULL;
+        u8 wb = op ? op->wb_name : 0xff;
+        wb_wire_reset();
+        long w0 = f1 ? dev9p.write(f1, chunk, 256, 0) : -1;
+        g_twrite_fail_ecode = T_E_IO;
+        int fo = o ? dev9p.fsync(o, 0) : 1;
+        g_twrite_fail_ecode = 0;
+        g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+        g_ga_gen   = 0x51u;
+        struct Spoor *later = o ? m23_peer(root, 0 /*OREAD*/) : NULL;
+        g_ga_valid = 0x7ffu;
+        struct dev9p_priv *lp = later ? dev9p_priv_of(later) : NULL;
+        u8 lwb = lp ? lp->wb_name : 0xff;
+        int fl = later ? dev9p.fsync(later, 0) : 1;
+        int lc = later ? d9_close(later) : -1;
+        int oc = o ? d9_close(o) : -1;
+        int c1 = f1 ? d9_close(f1) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(f1 != NULL && o != NULL && later != NULL, "a holder, a reporting open, a later open");
+        TEST_EXPECT_EQ((u64)wb, unnamed ? (u64)DEV9P_WB_FAILED : (u64)DEV9P_WB_GEN,
+                       "premise: the reporting open has no name, or (control) the file's");
+        TEST_EXPECT_EQ((u64)lwb, (u64)DEV9P_WB_GEN, "premise: the later open is named by the generation");
+        TEST_EXPECT_EQ((u64)w0, 256ull, "the holder's write is held");
+        TEST_EXPECT_EQ((u64)(s64)fo, (u64)(s64)-T_E_IO, "the reporting open is told the refused run");
+        if (unnamed)
+            TEST_EXPECT_EQ((u64)(s64)fl, (u64)(s64)-T_E_IO,
+                           "an unnamed report marks nothing: the later open is told it");
+        else
+            TEST_EXPECT_EQ((u64)(s64)fl, 0ull,
+                           "CONTROL: the file's own open heard it: the later open is told nothing");
+        TEST_ASSERT(lc == 0 && oc == 0, "the opens close");
+        TEST_EXPECT_EQ((u64)(s64)c1, (u64)(s64)-T_E_IO, "the holder keeps its latch for its own close");
+    }
+}
+
+// Round 10 F3: a leg by number takes at most WB_LEG_VISIT_MAX holders a look, then
+// looks again from the first it has not passed: nine holders at one number, of nine
+// generations, all land before an unnamed open's read. The control, one variable
+// away (the reading open named by one of them): its leg lands that holder alone.
+void test_dev9p_s15_leg_visits_past_its_batch(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool unnamed = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        struct Spoor *h[9] = {0};
+        bool all = true;
+        for (u32 k = 0; k < 9; k++) {
+            h[k] = m31_create(root, true, 0x41u + k);
+            struct dev9p_priv *hp = h[k] ? dev9p_priv_of(h[k]) : NULL;
+            all = all && hp && hp->wb_eligible;
+        }
+        struct Spoor *o = NULL;
+        if (all && unnamed) {
+            g_ga_fail_ecode = T_E_IO;
+            o = m23_peer(root, 0 /*OREAD*/);
+            g_ga_fail_ecode = 0;
+        } else if (all) {
+            g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
+            g_ga_gen   = 0x45u;
+            o = m23_peer(root, 0 /*OREAD*/);
+            g_ga_valid = 0x7ffu;
+        }
+        wb_wire_reset();
+        u32 held = 0;
+        for (u32 k = 0; k < 9; k++)
+            if (h[k] && dev9p.write(h[k], chunk, 256, 0) == 256) held++;
+        u8 rb[16];
+        long r = o ? dev9p.read(o, rb, sizeof(rb), 0) : -1;
+        u32 seen = g_twrite_seen;
+        u32 left = 0;
+        for (u32 k = 0; k < 9; k++) {
+            struct dev9p_priv *hp = h[k] ? dev9p_priv_of(h[k]) : NULL;
+            left += hp ? hp->wb_len : 0;
+        }
+        int oc = o ? d9_close(o) : 0;
+        int cc = 0;
+        for (u32 k = 0; k < 9; k++)
+            if (h[k] && d9_close(h[k]) != 0) cc++;
+        m23_end(root);
+
+        TEST_ASSERT(all, "premise: nine holders at one number, of nine generations");
+        TEST_ASSERT(o != NULL, "a reading open");
+        TEST_EXPECT_EQ((u64)held, 9ull, "every write is held");
+        TEST_ASSERT(r >= 0, "the read answers");
+        if (unnamed) {
+            TEST_EXPECT_EQ((u64)seen, 9ull, "an unnamed open's leg lands all nine, past one look's eight");
+            TEST_EXPECT_EQ((u64)left, 0ull, "nothing is left staged");
+        } else {
+            TEST_EXPECT_EQ((u64)seen, 1ull, "CONTROL: a named open's leg lands its own file's holder alone");
+            TEST_EXPECT_EQ((u64)left, 8ull * 256ull, "CONTROL: the other eight stay staged");
+        }
+        TEST_ASSERT(oc == 0 && cc == 0, "all close");
+    }
+}
+
+static struct test_dying g_s15_writer;
+static struct Spoor     *g_s15_older;
+static struct Spoor     *g_s15_newer;
+static long              g_s15_wo;
+static long              g_s15_wn;
+
+static void s15_writes(void *arg) {
+    u8 *chunk = (u8 *)arg;
+    g_s15_wo = g_s15_older ? dev9p.write(g_s15_older, chunk, 256, 0) : -1;
+    g_s15_wn = g_s15_newer ? dev9p.write(g_s15_newer, chunk + 256, 256, 0) : -1;
+}
+
+// Round 10 F3: a leg that meets a run on its way to a closer lands the holders it
+// collected, waits, and looks again past the closer's entry: the holder registered
+// after the closer's entry lands before the wait, the one registered before it once
+// the closer is done. The control, one variable away (no closer entry): both land
+// with no wait. A test entry with no holder stands for the closer job's.
+void test_dev9p_s15_leg_resumes_after_a_closer(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 2; i++) {
+        bool closer = i == 0;
+        struct Spoor *root = m31_root();
+        TEST_ASSERT(root != NULL, "root");
+        // The reader opens before the closer's entry stands: the open's own leg
+        // would wait it out, on this thread, with nothing to end the wait.
+        g_ga_fail_ecode = T_E_IO;
+        struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+        g_ga_fail_ecode = 0;
+        struct Spoor *older = m31_create(root, true, 0x52u);
+        if (closer) dev9p_wb_test_job_gen(&g_client, M23_PATH, 0x53u, true);
+        struct Spoor *newer = older ? m31_create(root, true, 0x51u) : NULL;
+        struct dev9p_priv *op = older ? dev9p_priv_of(older) : NULL;
+        struct dev9p_priv *np = newer ? dev9p_priv_of(newer) : NULL;
+        bool both = op && np && op->wb_eligible && np->wb_eligible;
+        wb_wire_reset();
+        // Every write's leg, the holder's own included, waits out a closer's
+        // entry it matches, and only this thread ends the entry: the writes
+        // run on a thread of their own, killed if they wait.
+        g_s15_older = older;
+        g_s15_newer = newer;
+        g_s15_wo    = -1;
+        g_s15_wn    = -1;
+        bool wstarted = test_dying_start(&g_s15_writer, s15_writes, chunk, /*dead_now=*/false);
+        bool wdone    = false;
+        if (wstarted) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_s15_writer));
+            wdone = test_dying_done(&g_s15_writer);
+            if (!wdone) test_dying_kill(&g_s15_writer);
+            TEST_YIELD_UNTIL(test_dying_done(&g_s15_writer));
+            test_dying_reap(&g_s15_writer);
+        }
+        long wo = g_s15_wo;
+        long wn = g_s15_wn;
+        g_m23_spoor = o;
+        g_m23_rc    = -1;
+        bool started = both && o && test_dying_start(&g_m23_thread, m23_dying_read, NULL,
+                                                     /*dead_now=*/false);
+        bool early = false;
+        u32 nleft_mid = 0xffffffffu, oleft_mid = 0xffffffffu;
+        if (started && closer) {
+            struct Rendez rz;
+            rendez_init(&rz);
+            (void)tsleep(&rz, m23_never, NULL, timer_now_ns() + 50000000ull);
+            early     = test_dying_done(&g_m23_thread);
+            nleft_mid = np->wb_len;
+            oleft_mid = op->wb_len;
+        }
+        if (closer) dev9p_wb_test_job_gen(&g_client, M23_PATH, 0x53u, false);
+        bool done = false;
+        if (started) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_m23_thread));
+            done = test_dying_done(&g_m23_thread);
+            if (!done) test_dying_kill(&g_m23_thread);
+            TEST_YIELD_UNTIL(test_dying_done(&g_m23_thread));
+            test_dying_reap(&g_m23_thread);
+        }
+        u32 seen  = g_twrite_seen;
+        u32 oleft = op ? op->wb_len : 0xffffffffu;
+        u32 nleft = np ? np->wb_len : 0xffffffffu;
+        int oc = o ? d9_close(o) : -1;
+        int cn = newer ? d9_close(newer) : -1;
+        int co = older ? d9_close(older) : -1;
+        m23_end(root);
+
+        TEST_ASSERT(both, "premise: two holders at one number, of two generations");
+        TEST_ASSERT(o != NULL && started, "an unnamed open reading on its own thread");
+        TEST_ASSERT(wstarted && wdone, "the writes end: neither leg waits on the closer's entry");
+        TEST_ASSERT(wo == 256 && wn == 256, "both writes are held");
+        if (closer) {
+            TEST_ASSERT(!early, "the read waits while the closer's entry stands");
+            TEST_EXPECT_EQ((u64)nleft_mid, 0ull, "the newer holder landed before the wait");
+            TEST_EXPECT_EQ((u64)oleft_mid, 256ull, "the older holder waits behind the closer's entry");
+        }
+        TEST_ASSERT(done, "the read ends");
+        TEST_ASSERT(g_m23_rc >= 0, "and answers");
+        TEST_EXPECT_EQ((u64)seen, 2ull, "both runs landed");
+        TEST_EXPECT_EQ((u64)(oleft + nleft), 0ull, "nothing is left staged");
+        TEST_ASSERT(oc == 0 && cn == 0 && co == 0, "all close");
+    }
+}
+
+// Round 10 F4 (ARCH 8.8.3): a death during the plain walk's Tgetattr fails the walk,
+// as a caught note does. The death abandons the Tgetattr with its reply unread and
+// flushes it, so both arms run over the FIFO, where the Tflush goes out and the
+// session lives. A dying thread sends no Tclunk: the fid it bound is handed on (the
+// closer's in production; this bare client, with no attachment, counts a refusal,
+// its line kept out of the log, where tools/test.sh reads it as a failed hand-off).
+// The control, one variable away (the same refusal on a thread no death has
+// reached): the walk succeeds unnamed.
+static struct Spoor   *g_f3_root;
+static struct Spoor   *g_f3_nc;
+static struct Walkqid *g_f3_w;
+static u16             g_f3_werr;
+static struct test_dying g_f3_thread;
+static bool              g_f3_die_on_ga;
+
+static void f3_walk(void *arg) {
+    (void)arg;
+    struct Thread *t = current_thread();
+    if (g_f3_die_on_ga) g_ga_kill_proc = t->proc;    // armed here: no race with the start
+    t->walk_errno = 0;
+    const char *names[1] = { "wbfile" };
+    g_f3_w    = dev9p.walk(g_f3_root, g_f3_nc, names, 1);
+    g_f3_werr = t->walk_errno;
+    t->walk_errno = 0;
+}
+
+void test_dev9p_f3_plain_walk_death_fails_the_walk(void) {
+    for (u32 i = 0; i < 2; i++) {
+        bool dying = i == 0;
+        struct Spoor *root = m31_root_on(true);
+        TEST_ASSERT(root != NULL, "root");
+        g_f3_root = root;
+        g_f3_nc   = spoor_clone(root);
+        g_f3_w    = NULL;
+        g_f3_werr = 0;
+        TEST_ASSERT(g_f3_nc != NULL, "a clone to walk into");
+        g_twalk_path_ov = M23_PATH;
+        g_ga_fail_ecode = T_E_IO;
+        u32 cl0 = g_clunk_seen;
+        u32 ga0 = g_tgetattr_seen;
+        struct p9_closer_stats st0, st1;
+        p9_closer_stats(&st0);
+        bool started = true;
+        if (dying) {
+            // Killed as its Tgetattr is answered: a death pending before the walk
+            // refuses the Twalk itself, and no Tgetattr is asked.
+            g_f3_die_on_ga = true;
+            p9_clunk_refused_quiet_for_test(true);
+            started = test_dying_start(&g_f3_thread, f3_walk, NULL, /*dead_now=*/false);
+            if (started) {
+                TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_f3_thread));
+                if (test_dying_done(&g_f3_thread)) test_dying_reap(&g_f3_thread);
+            }
+            p9_clunk_refused_quiet_for_test(false);
+            g_f3_die_on_ga = false;
+        } else {
+            f3_walk(NULL);
+        }
+        p9_closer_stats(&st1);
+        g_ga_kill_proc  = NULL;
+        g_ga_fail_ecode = 0;
+        g_twalk_path_ov = 0;
+        u32 asked   = g_tgetattr_seen - ga0;
+        u32 clunked = g_clunk_seen - cl0;
+        u64 handed  = st1.live_refusals - st0.live_refusals;
+        bool settled = !g_f3_thread.proc;        // a walker still running keeps its walk, fid and client
+        bool bound = settled && g_f3_w && g_f3_w->nqid == 1;
+        if (settled && g_f3_w) walkqid_free(g_f3_w);
+        struct dev9p_priv *np = bound ? dev9p_priv_of(g_f3_nc) : NULL;
+        u8 wb = np ? np->wb_name : 0xff;
+        // What the server answered and nobody read, one frame a pump: the abandoned
+        // Tgetattr's reply and the Rflush behind it.
+        u32 drained = 0;
+        for (u32 k = 0; settled && k < 8u; k++) {
+            if (p9_client_reader_pump_ready(&g_client) != P9_PUMP_PROGRESS) break;
+            drained++;
+        }
+        bool alive = !g_client.dead;
+        u32 cl1 = g_clunk_seen;
+        if (settled) {
+            if (bound) spoor_clunk(g_f3_nc);
+            else { g_f3_nc->aux = NULL; spoor_unref(g_f3_nc); }
+            if (g_clunk_seen != cl1) (void)p9_client_reader_pump_ready(&g_client);
+            m23_end(root);
+        }
+
+        TEST_ASSERT(started, "the walking thread starts");
+        TEST_EXPECT_EQ((u64)asked, 1ull, "premise: the plain walk asked its Tgetattr");
+        if (dying) {
+            TEST_ASSERT(!bound, "a death during it fails the walk");
+            TEST_ASSERT(g_f3_werr != 0, "with a reason");
+            TEST_EXPECT_EQ((u64)clunked, 0ull, "the dying thread sends no Tclunk");
+            TEST_EXPECT_EQ(handed, 1ull, "it hands the fid on: a refusal on this bare client");
+            TEST_EXPECT_EQ((u64)drained, 2ull, "the abandoned reply and the Rflush drain");
+            TEST_ASSERT(alive, "and the session lives on");
+        } else {
+            TEST_ASSERT(bound, "CONTROL: no death: the refusal leaves the walk standing");
+            TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_FAILED, "CONTROL: and the open has no name");
+        }
+    }
 }

@@ -24,6 +24,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/loom.h>
+#include <thylacine/loom_service_wire.h>   // ARCH 21.12: the async walk's slot shortage
 #include <thylacine/page.h>       // pa_to_kva / page_to_pa (the buffer direct map)
 #include <thylacine/proc.h>       // 8c-3 (#89): struct Proc + debug_stop_req (handoff skip)
 #include <thylacine/rendez.h>
@@ -31,6 +32,7 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>    // T_S_IFDIR (the 8.5.1 directory Rgetattr)
+#include <thylacine/notes.h>      // flush(5) legs: a direct note
 #include <thylacine/thread.h>     // flush(5) legs: current_thread()->note_interruptible
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>  // flush(5) legs: a Linux sigtab row catches child_exit
@@ -40,84 +42,14 @@
 // as the op share (ops_max), or as the table's ceiling (tag_limit) when a
 // Tflush must find no tag either -- what a failed chunk allocation leaves.
 #define TP_POOL 64u
-
-void test_9p_client_init_destroy(void);
-void test_9p_client_handshake(void);
-void test_9p_client_walk_and_clunk(void);
-void test_9p_client_walk_overcount_fails_closed(void);
-void test_9p_client_walkgetattr_overcount_fails_closed(void);
-void test_9p_client_abandoned_walk_overcount_fails_closed(void);
-void test_9p_client_lopen_read(void);
-void test_9p_client_write(void);
-void test_9p_client_write_overcount_refused(void);
-void test_9p_client_getattr(void);
-void test_9p_client_readdir(void);
-void test_9p_client_statfs(void);
-void test_9p_client_weft(void);
-void test_9p_client_weftio(void);
-void test_9p_client_mkdir(void);
-void test_9p_client_unlinkat(void);
-void test_9p_client_readlink(void);
-void test_9p_client_rlerror_propagates_to_negative_errno(void);
-void test_9p_client_rlerror_hostile_ecode_bounded(void);
-void test_9p_client_rlerror_ebadf_reads_eio(void);
-void test_9p_client_op_before_handshake_returns_ebusy(void);
-void test_9p_client_lock_released_between_ops(void);
-void test_9p_client_async_op_posts_cqe(void);
-void test_9p_client_async_session_death_posts_error_cqe(void);
-void test_9p_client_async_peer_gone_posts_nodev_cqe(void);
-void test_9p_client_async_mark_devgone_posts_nodev_cqe(void);
-void test_9p_client_async_handoff_skips_async(void);
-void test_9p_client_death_hangs_up_once(void);
-void test_9p_client_handoff_skips_stop_parked(void);
-void test_9p_client_reader_hook_contract(void);
-void test_9p_client_pump_ready_idle(void);
-void test_9p_client_pump_ready_data_progresses(void);
-void test_9p_client_pump_ready_chunked_frame_completes(void);
-void test_9p_client_pump_ready_busy_when_reader_active(void);
-void test_9p_client_pump_ready_eof_is_dead(void);
-void test_9p_client_loom_fsync_e2e(void);
-void test_9p_client_loom_rights_deny(void);
-void test_9p_client_loom_quiesce_abandons_inflight(void);
-void test_9p_client_loom_multishot_stream(void);
-void test_9p_client_loom_multishot_backpressure(void);
-void test_9p_client_loom_read_e2e(void);
-void test_9p_client_loom_write_e2e(void);
-void test_9p_client_loom_rw_rejects(void);
-void test_9p_client_loom_readdir_e2e(void);
-void test_9p_client_loom_readlink_e2e(void);
-void test_9p_client_loom_getattr_e2e(void);
-void test_9p_client_loom_statfs_e2e(void);
-void test_9p_client_loom_metaread_rejects(void);
-void test_9p_client_loom_mkdir_e2e(void);
-void test_9p_client_loom_setattr_e2e(void);
-void test_9p_client_loom_renameat_e2e(void);
-void test_9p_client_loom_mutation_rejects(void);
-void test_9p_client_loom_dirmut_dac(void);
-void test_9p_client_loom_dirmut_sqpoll(void);
-void test_9p_client_loom_create_gid(void);
-void test_9p_client_loom_cape(void);
-void test_9p_client_loom_dirmut_names(void);
-void test_9p_client_loom_create_session_ends(void);
-void test_9p_client_loom_create_mode(void);
-void test_9p_client_loom_enter_reads_every_client(void);
-void test_9p_client_loom_enter_partial_set_rescans(void);
-void test_9p_client_loom_sqpoll_parks_on_a_held_role(void);
-void test_9p_client_loom_enter_sees_a_sibling_submit(void);
-void test_9p_client_pump_ready_never_waits_inside_a_frame(void);
-void test_9p_client_loom_quiesce_drains_the_late_reply(void);
+#define FULL_POOL_N 70u   // the full-pool witness's walks: more than TP_POOL
+_Static_assert(FULL_POOL_N > TP_POOL, "the burst outnumbers the op share");
 
 // File-scope buffers (kernel test stack is 16 KiB — client struct is
 // ~4 KiB; multiple in one frame is fine but file-scope is cleaner).
 static u8 g_recv_buf[4096];
 static u8 g_loopback_resp[4096];
 
-// Reusable responder that handles every Tmsg type with a sensible
-// canned response. Tests choose which fid path / qid the server
-// returns by reading the request opcode + tag. Non-static: the
-// SrvConn-vehicle device-gone tests (test_9p_srvconn_transport.c)
-// pre-stage handshake replies through it -- the single source of
-// truth for the canonical 9P2000.L reply byte layouts.
 // Staged by the walkgetattr test: the responder answers one element
 // FEWER than requested (a partial walk).
 static bool g_wga_partial = false;
@@ -128,6 +60,12 @@ static u32 g_walk_overcounts_sent;
 static u32 g_write_overcount;
 static u32 g_weft_overcount;
 
+// Reusable responder that handles every Tmsg type with a sensible
+// canned response. Tests choose which fid path / qid the server
+// returns by reading the request opcode + tag. The SrvConn-vehicle
+// device-gone tests (test_9p_srvconn_transport.c) pre-stage handshake
+// replies through it -- the single source of truth for the canonical
+// 9P2000.L reply byte layouts.
 int canonical_responder(void *ctx, const u8 *req, size_t req_len,
                                  u8 *resp, size_t resp_cap) {
     (void)ctx;
@@ -694,18 +632,19 @@ void test_9p_client_write(void) {
 // build ran cold. msize here is the negotiated 8192, so the payload max
 // is 8192 - 23 (hdr 7 + fid 4 + offset 8 + count 4) = 8169.
 void test_9p_client_bulk_write_clamps_short(void) {
+    struct { u8 big[16000]; u8 rbuf[16000]; } *bufs = test_scratch(sizeof *bufs);
+    if (!bufs) return;
     drive_client_open(&g_client, &g_loopback);
     p9_client_walk_one(&g_client, 0, 14, (const u8 *)"f", 1, NULL);
 
-    static u8 big[16000];
-    for (u32 i = 0; i < sizeof(big); i++) big[i] = (u8)(i & 0xFF);
+    for (u32 i = 0; i < sizeof(bufs->big); i++) bufs->big[i] = (u8)(i & 0xFF);
     u32 nmsize = g_client.session.negotiated_msize;
     TEST_ASSERT(nmsize > 0 && nmsize <= 8192, "loopback msize sanity");
     u64 wmax = (u64)nmsize - 23u;
 
     u32 accepted = 0;
     int rc = p9_client_write(&g_client, 14, 0,
-                               (u32)sizeof(big), big, &accepted);
+                               (u32)sizeof(bufs->big), bufs->big, &accepted);
     TEST_EXPECT_EQ(rc, 0,               "over-payload write must not EIO");
     TEST_EXPECT_EQ((u64)accepted, wmax, "accepted = the msize payload max");
 
@@ -714,9 +653,8 @@ void test_9p_client_bulk_write_clamps_short(void) {
     // 5 bytes; the pre-clamp count would have been legal on the wire anyway
     // since Tread carries no payload, but the clamp keeps the REPLY bound
     // inside the negotiated msize by construction).
-    static u8 rbuf[16000];
     u32 n = 0;
-    rc = p9_client_read(&g_client, 14, 0, (u32)sizeof(rbuf), rbuf, &n);
+    rc = p9_client_read(&g_client, 14, 0, (u32)sizeof(bufs->rbuf), bufs->rbuf, &n);
     TEST_EXPECT_EQ(rc, 0, "over-payload read count must not error");
 
     p9_client_destroy(&g_client);
@@ -1090,7 +1028,11 @@ static int test_build_getattr(struct p9_session *s, u8 *out, size_t cap, void *c
 
 // A demuxed reply drives on_complete, which posts a CQE carrying the op's
 // user_data + the mapped (success = 0) result.
+#include "private_client_fixture.h"
+
 void test_9p_client_async_op_posts_cqe(void) {
+    const char *private_error = private_client_fixture_run();
+    TEST_ASSERT(private_error == NULL, private_error);
     struct Loom *l = loom_create(8, 16, false);
     TEST_ASSERT(l != NULL, "loom_create(8,16)");
     struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
@@ -1614,7 +1556,9 @@ void test_9p_client_pump_ready_eof_is_dead(void) {
 // Loom-3 engine-driven tests: the full SYS_LOOM_ENTER path against the loopback
 // 9P client -- register a dev9p Spoor in a Loom, stage an FSYNC SQE, loom_enter
 // submits (Tfsync via the submit-time pin) + pumps the reply (Rfsync) + posts a
-// CQE. Plus the I-30 rights gate (a read-only handle denies fsync) and the #898
+// CQE. Plus the I-30 rights gate (a handle with neither right denies fsync; a
+// read-only one syncs, vote M22, and so does a navigation one, vote M22a) and
+// the #898
 // quiesce (a loom torn down with an op in flight abandons it cleanly).
 // =============================================================================
 
@@ -1670,9 +1614,9 @@ void test_9p_client_loom_fsync_e2e(void) {
 }
 
 // I-30 submit-time rights pin: an FSYNC against a registered handle whose rights
-// snapshot lacks RIGHT_WRITE is denied at submit (-EACCES CQE) and NEVER
-// dispatched -- the op does not go in flight, so the gate cannot be bypassed by
-// a later re-resolve at completion.
+// snapshot holds neither RIGHT_READ nor RIGHT_WRITE is denied at submit (-EACCES
+// CQE) and NEVER dispatched -- the op does not go in flight, so the gate cannot
+// be bypassed by a later re-resolve at completion.
 void test_9p_client_loom_rights_deny(void) {
     drive_client_open(&g_client, &g_loopback);
 
@@ -1681,8 +1625,8 @@ void test_9p_client_loom_rights_deny(void) {
 
     struct Loom *l = loom_create(8, 16, false);
     TEST_ASSERT(l != NULL, "loom_create(8,16)");
-    rights_t rt = RIGHT_READ;       // NO RIGHT_WRITE -> fsync denied
-    TEST_ASSERT(loom_register_handles(l, &sp, &rt, 1) == 0, "register read-only handle");
+    rights_t rt = RIGHT_TRANSFER;   // neither RIGHT_READ nor RIGHT_WRITE -> fsync denied
+    TEST_ASSERT(loom_register_handles(l, &sp, &rt, 1) == 0, "register a handle with neither right");
 
     struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
     struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
@@ -1694,12 +1638,61 @@ void test_9p_client_loom_rights_deny(void) {
     TEST_EXPECT_EQ(n, 1, "SQE consumed");
     TEST_EXPECT_EQ((u64)l->cq_tail, (u64)1, "one (error) CQE");
     TEST_EXPECT_EQ((u64)(s64)cqes[0].result, (u64)(s64)(-(s32)T_E_ACCES),
-                   "read-only handle -> fsync -EACCES (I-30 rights pin)");
+                   "neither right -> fsync -EACCES (I-30 rights pin)");
     TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "denied at submit -> never dispatched");
 
     loom_unref(l);
     p9_client_destroy(&g_client);
     p9_loopback_destroy(&g_loopback);
+}
+
+// Vote M22: a read-only registered handle's FSYNC dispatches, as SYS_FSYNC's
+// does; so does the same handle as a navigation (CWALKONLY) one (vote M22a:
+// corvus's rename-swap barrier syncs its directories through one).
+void test_9p_client_loom_fsync_read_only(void) {
+    drive_client_open(&g_client, &g_loopback);
+
+    struct Spoor *sp = dev9p_attach_client(&g_client, 0);
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+
+    struct Loom *l = loom_create(8, 16, false);
+    TEST_ASSERT(l != NULL, "loom_create(8,16)");
+    rights_t rt = RIGHT_READ;
+    TEST_ASSERT(loom_register_handles(l, &sp, &rt, 1) == 0, "register a read-only handle");
+
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+
+    cl_stage_sqe(l, 0, LOOM_OP_FSYNC, 0, 0, 0xAAAA0001u);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    int n1 = loom_enter(l, 1, 1, 0);
+    u64 tail1 = l->cq_tail, flight1 = l->async_inflight;
+    s64 res1 = (s64)cqes[0].result;
+    // Reaped, as a ring's user does: else the next enter's min_complete is met
+    // by this CQE and it returns before its own op completes.
+    __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
+
+    sp->flag |= CWALKONLY;
+    cl_stage_sqe(l, 1, LOOM_OP_FSYNC, 0, 0, 0xAAAA0002u);
+    __atomic_store_n(&h->sq_tail, 2u, __ATOMIC_RELEASE);
+    int n2 = loom_enter(l, 1, 1, 0);
+    sp->flag &= ~CWALKONLY;
+    u64 tail2 = l->cq_tail, flight2 = l->async_inflight;
+    s64 res2 = (s64)cqes[1].result;
+
+    // The fixtures go back before any assert: a red leg leaves none behind.
+    loom_unref(l);
+    p9_client_destroy(&g_client);
+    p9_loopback_destroy(&g_loopback);
+
+    TEST_EXPECT_EQ(n1, 1, "SQE consumed");
+    TEST_EXPECT_EQ(tail1, (u64)1, "one CQE");
+    TEST_EXPECT_EQ((u64)res1, (u64)0, "a read-only handle's fsync succeeds");
+    TEST_EXPECT_EQ(flight1, (u64)0, "dispatched, completed, reaped");
+    TEST_EXPECT_EQ(n2, 1, "second SQE consumed");
+    TEST_EXPECT_EQ(tail2, (u64)2, "a second CQE");
+    TEST_EXPECT_EQ((u64)res2, (u64)0, "a navigation handle's fsync succeeds");
+    TEST_EXPECT_EQ(flight2, (u64)0, "dispatched, completed, reaped");
 }
 
 // #898 quiesce: a Loom torn down with an async op in flight must abandon it --
@@ -1873,9 +1866,10 @@ void test_9p_client_loom_multishot_backpressure(void) {
 // op consumed while the chain is non-empty) is HELD until its ordering gates open.
 // These tests drive the full loom_enter path against the loopback 9P client:
 // FSYNC against a write handle is async (a Rfsync drives completion); FSYNC
-// against a read-only handle fails inline (-EACCES) -- the deterministic head-
-// failure for the cancel-cascade; NOP completes inline. CQ order (cq index +
-// user_data) witnesses the admission order.
+// against a handle with neither right fails inline (-EACCES; a read-only one
+// dispatches, vote M22) -- the deterministic head-failure for the cancel-cascade;
+// NOP completes inline. CQ order (cq index + user_data) witnesses the admission
+// order.
 // =============================================================================
 
 // Stage one SQE with explicit flags (LINK / DRAIN). Identity SQ-index indirection.
@@ -1893,7 +1887,7 @@ static void cl_stage_sqe_flags(struct Loom *l, u32 slot, u8 opcode, u8 flags,
 }
 
 // LINK cancel-cascade (LinkOrdered + EveryDoneOpPosted + NoOrphanCancel): a chain
-// [FSYNC(read-only, LINK)][NOP] -- the head fails inline (-EACCES), so the linked
+// [FSYNC(neither right, LINK)][NOP] -- the head fails inline (-EACCES), so the linked
 // NOP successor is CANCELLED with exactly ONE -ECANCELED CQE and is NEVER
 // dispatched. The cancel is not silently dropped (EveryDoneOpPosted).
 void test_9p_client_loom_link_cancel_cascade(void) {
@@ -1903,8 +1897,8 @@ void test_9p_client_loom_link_cancel_cascade(void) {
 
     struct Loom *l = loom_create(8, 16, false);
     TEST_ASSERT(l != NULL, "loom_create(8,16)");
-    rights_t rt = RIGHT_READ;            // NO RIGHT_WRITE -> the head FSYNC fails inline
-    TEST_ASSERT(loom_register_handles(l, &sp, &rt, 1) == 0, "register read-only handle");
+    rights_t rt = RIGHT_TRANSFER;        // neither right -> the head FSYNC fails inline
+    TEST_ASSERT(loom_register_handles(l, &sp, &rt, 1) == 0, "register a handle with neither right");
 
     struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
     struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
@@ -2609,24 +2603,226 @@ void test_9p_client_loom_rw_rejects(void) {
 // GETATTR / STATFS copy a fixed parsed record. All single-fid, RIGHT_READ.
 // =============================================================================
 
-// Responder that returns a known 8-byte Rreaddir dirent stream (the canonical
-// responder returns count=0, which wouldn't exercise the completion copy).
-// Every other reply delegates to canonical_responder.
+// Responder that returns one well-formed Rreaddir dirent, named "dd" (the
+// canonical responder returns count=0, which wouldn't exercise the completion
+// copy). Every other reply delegates to canonical_responder.
 static int loom_readdir_responder(void *ctx, const u8 *req, size_t req_len,
                                   u8 *resp, size_t cap) {
     u32 size; u8 type; u16 tag;
     if (p9_peek_header(req, req_len, &size, &type, &tag) >= 0 && type == P9_TREADDIR) {
-        const u8 blob[] = {0xD1,0xD2,0xD3,0xD4,0xD5,0xD6,0xD7,0xD8};
-        size_t total = P9_HDR_LEN + 4 + sizeof(blob);
+        const u8 ent[26] = {
+            [5]  = 0xD1,                          // qid.path
+            [13] = 1,                             // the entry's cookie
+            [22] = 2, [24] = 'd', [25] = 'd',     // the name "dd"
+        };
+        size_t total = P9_HDR_LEN + 4 + sizeof(ent);
         if (cap < total) return -1;
         resp[0] = (u8)(total & 0xff); resp[1] = 0; resp[2] = 0; resp[3] = 0;
         resp[4] = P9_RREADDIR;
         resp[5] = (u8)(tag & 0xff); resp[6] = (u8)((tag >> 8) & 0xff);
-        resp[7] = (u8)sizeof(blob); resp[8] = 0; resp[9] = 0; resp[10] = 0;  // count = 8
-        for (size_t i = 0; i < sizeof(blob); i++) resp[11 + i] = blob[i];
+        resp[7] = (u8)sizeof(ent); resp[8] = 0; resp[9] = 0; resp[10] = 0;  // count = 26
+        for (size_t i = 0; i < sizeof(ent); i++) resp[11 + i] = ent[i];
         return (int)total;
     }
     return canonical_responder(ctx, req, req_len, resp, cap);
+}
+
+// One Rreaddir dirent named g_lrd_name (cookie 1); every other reply delegates
+// to canonical_responder. The count can stop g_lrd_short bytes before the
+// record ends, and g_lrd_extra bytes of a record that never completes can
+// follow it.
+static const u8 *g_lrd_name;
+static size_t g_lrd_name_len;
+static size_t g_lrd_short;
+static size_t g_lrd_extra;
+static int loom_readdir_name_responder(void *ctx, const u8 *req, size_t req_len,
+                                       u8 *resp, size_t cap) {
+    u32 size; u8 type; u16 tag;
+    if (p9_peek_header(req, req_len, &size, &type, &tag) >= 0 && type == P9_TREADDIR) {
+        size_t ent = 24 + g_lrd_name_len;
+        size_t count = ent - g_lrd_short + g_lrd_extra;
+        size_t total = P9_HDR_LEN + 4 + count;
+        if (cap < total) return -1;
+        for (size_t i = 0; i < total; i++) resp[i] = 0;
+        resp[0] = (u8)(total & 0xff); resp[1] = (u8)((total >> 8) & 0xff);
+        resp[4] = P9_RREADDIR;
+        resp[5] = (u8)(tag & 0xff); resp[6] = (u8)((tag >> 8) & 0xff);
+        resp[7] = (u8)count;                     // count
+        u8 *d = resp + 11;
+        d[5]  = 0x42;                            // qid.path
+        d[13] = 1;                               // the entry's cookie
+        d[22] = (u8)g_lrd_name_len;
+        for (size_t i = 0; i < g_lrd_name_len && 24 + i < count; i++) d[24 + i] = g_lrd_name[i];
+        return (int)total;
+    }
+    return canonical_responder(ctx, req, req_len, resp, cap);
+}
+
+// F7 (M15 round 2): Loom's READDIR asks each complete dirent's name what
+// SYS_READDIR asks (p9_dirent_run_check): one path component. "ab" is copied
+// into the buffer; "a/b" fails the op with EIO and nothing reaches the buffer.
+// A run with no complete record fails it too, and of a record followed by part
+// of another only the record reaches the buffer and the count.
+void test_9p_client_loom_readdir_names(void) {
+    int rc = p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+                              loom_readdir_name_responder, NULL);
+    TEST_EXPECT_EQ(rc, 0, "loopback init (named-dirent responder)");
+    rc = p9_client_init(&g_client, /*root_fid=*/0, /*msize=*/8192,
+                        p9_loopback_ops_for(&g_loopback), g_recv_buf, sizeof(g_recv_buf));
+    TEST_EXPECT_EQ(rc, 0, "client init");
+    const u8 uname[] = {'r','o','o','t'}; const u8 aname[] = {'/'};
+    TEST_EXPECT_EQ(p9_client_handshake(&g_client, uname, sizeof(uname), aname, sizeof(aname), 0),
+                   0, "handshake");
+
+    struct Spoor *sp = dev9p_attach_client(&g_client, 0);
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    struct Loom *l = loom_create(8, 16, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    rights_t rt = RIGHT_READ;
+    TEST_ASSERT(loom_register_handles(l, &sp, &rt, 1) == 0, "register dev9p handle");
+
+    struct Burrow *b; u8 *bkva;
+    loom_install_test_buf(l, 0, PAGE_SIZE, &b, &bkva);
+    for (int i = 0; i < 384; i++) bkva[i] = 0;
+    for (int i = 384; i < 512; i++) bkva[i] = 0xEE;
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+
+    static const u8 good[] = {'a','b'};
+    g_lrd_name = good; g_lrd_name_len = sizeof(good);
+    cl_stage_rw(l, 0, LOOM_OP_READDIR, /*handle=*/0, /*offset=*/0, /*count=*/64,
+                /*bidx=*/0, /*buf_off=*/0, 0xD11D000000000001ULL);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    int n1 = loom_enter(l, 1, 1, 0);
+    s64 r1 = (s64)cqes[0].result;
+    bool copied1 = bkva[22] == 2 && bkva[24] == 'a' && bkva[25] == 'b';
+    // Each CQE reaped once read: an unreaped one meets the next enter's
+    // min_complete, and it returns before its own op completes.
+    __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
+
+    static const u8 bad[] = {'a','/','b'};
+    g_lrd_name = bad; g_lrd_name_len = sizeof(bad);
+    cl_stage_rw(l, 1, LOOM_OP_READDIR, 0, 0, 64, 0, /*buf_off=*/128, 0xD11D000000000002ULL);
+    __atomic_store_n(&h->sq_tail, 2u, __ATOMIC_RELEASE);
+    int n2 = loom_enter(l, 1, 1, 0);
+    s64 r2 = (s64)cqes[1].result;
+    bool untouched2 = true;
+    for (int i = 128; i < 128 + 27; i++)
+        if (bkva[i] != 0) { untouched2 = false; break; }
+    __atomic_store_n(&h->cq_head, 2u, __ATOMIC_RELEASE);
+
+    g_lrd_name = good; g_lrd_name_len = sizeof(good);
+    g_lrd_short = 1;
+    cl_stage_rw(l, 2, LOOM_OP_READDIR, 0, 0, 64, 0, /*buf_off=*/256, 0xD11D000000000003ULL);
+    __atomic_store_n(&h->sq_tail, 3u, __ATOMIC_RELEASE);
+    int n3 = loom_enter(l, 1, 1, 0);
+    g_lrd_short = 0;
+    s64 r3 = (s64)cqes[2].result;
+    bool untouched3 = true;
+    for (int i = 256; i < 256 + 26; i++)
+        if (bkva[i] != 0) { untouched3 = false; break; }
+    __atomic_store_n(&h->cq_head, 3u, __ATOMIC_RELEASE);
+
+    g_lrd_extra = 5;
+    cl_stage_rw(l, 3, LOOM_OP_READDIR, 0, 0, 64, 0, /*buf_off=*/384, 0xD11D000000000004ULL);
+    __atomic_store_n(&h->sq_tail, 4u, __ATOMIC_RELEASE);
+    int n4 = loom_enter(l, 1, 1, 0);
+    g_lrd_extra = 0;
+    s64 r4 = (s64)cqes[3].result;
+    bool copied4 = bkva[384 + 22] == 2 && bkva[384 + 24] == 'a' && bkva[384 + 25] == 'b';
+    bool past4 = true;
+    for (int i = 384 + 26; i < 384 + 31; i++)
+        if (bkva[i] != 0xEE) { past4 = false; break; }
+    u64 flight = l->async_inflight;
+
+    // The fixtures go back before any assert: a red leg leaves none behind.
+    burrow_unref(b);
+    loom_unref(l);
+    p9_client_destroy(&g_client);
+    p9_loopback_destroy(&g_loopback);
+
+    TEST_EXPECT_EQ(n1, 1, "one SQE consumed");
+    TEST_EXPECT_EQ((u64)r1, (u64)26, "a one-component name: its 26 bytes");
+    TEST_ASSERT(copied1, "copied into the buffer");
+    TEST_EXPECT_EQ(n2, 1, "second SQE consumed");
+    TEST_EXPECT_EQ((u64)r2, (u64)(s64)(-(s32)T_E_IO), "a name holding '/' -> -EIO");
+    TEST_ASSERT(untouched2, "and nothing reaches the buffer");
+    TEST_EXPECT_EQ(n3, 1, "third SQE consumed");
+    TEST_EXPECT_EQ((u64)r3, (u64)(s64)(-(s32)T_E_IO), "a run with no complete record -> -EIO");
+    TEST_ASSERT(untouched3, "and nothing of it reaches the buffer");
+    TEST_EXPECT_EQ(n4, 1, "fourth SQE consumed");
+    TEST_EXPECT_EQ((u64)r4, (u64)26, "a record and part of another: the record's 26 bytes");
+    TEST_ASSERT(copied4, "the record copied");
+    TEST_ASSERT(past4, "and nothing past it");
+    TEST_EXPECT_EQ(flight, (u64)0, "every op reaped");
+}
+
+// Round 3 F2: a READDIR its completion refuses (a name holding '/') fails its
+// chain as an error reply does, so the NOP linked after it is cancelled with
+// one -ECANCELED CQE, not run.
+void test_9p_client_loom_readdir_refusal_cancels_chain(void) {
+    int rc_lb = p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+                                 loom_readdir_name_responder, NULL);
+    int rc_cl = rc_lb == 0
+        ? p9_client_init(&g_client, /*root_fid=*/0, /*msize=*/8192,
+                         p9_loopback_ops_for(&g_loopback), g_recv_buf, sizeof(g_recv_buf))
+        : -1;
+    const u8 uname[] = {'r','o','o','t'}; const u8 aname[] = {'/'};
+    int rc_hs = rc_cl == 0
+        ? p9_client_handshake(&g_client, uname, sizeof(uname), aname, sizeof(aname), 0)
+        : -1;
+    struct Spoor *sp = rc_hs == 0 ? dev9p_attach_client(&g_client, 0) : NULL;
+    struct Loom *l = sp ? loom_create(8, 16, false) : NULL;
+    rights_t rt = RIGHT_READ;
+    // On success the ring adopts sp's reference; a refusal leaves it here.
+    int reg = l ? loom_register_handles(l, &sp, &rt, 1) : -1;
+
+    struct Burrow *b = NULL;
+    int n = -1;
+    u64 tail = 0, flight = 0, ud0 = 0, ud1 = 0;
+    s64 r0 = 0, r1 = 0;
+    if (reg == 0) {
+        u8 *bkva;
+        loom_install_test_buf(l, 0, PAGE_SIZE, &b, &bkva);
+        struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+        struct loom_sqe *sqes = (struct loom_sqe *)(l->ring_kva + l->sqe_off);
+        struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+
+        static const u8 bad[] = {'a','/','b'};
+        g_lrd_name = bad; g_lrd_name_len = sizeof(bad);
+        cl_stage_rw(l, 0, LOOM_OP_READDIR, /*handle=*/0, /*offset=*/0, /*count=*/64,
+                    /*bidx=*/0, /*buf_off=*/0, 0xF2C0000000000001ULL);
+        sqes[0].flags = LOOM_SQE_LINK;
+        cl_stage_sqe_flags(l, 1, LOOM_OP_NOP, 0, 0, 0xF2C0000000000002ULL);
+        __atomic_store_n(&h->sq_tail, 2u, __ATOMIC_RELEASE);
+        n = loom_enter(l, 2, /*min_complete=*/2, 0);
+        tail = l->cq_tail; flight = l->async_inflight;
+        ud0 = cqes[0].user_data; ud1 = cqes[1].user_data;
+        r0 = (s64)cqes[0].result; r1 = (s64)cqes[1].result;
+    }
+
+    // The fixtures go back before any assert, the setup's included: a red leg
+    // leaves none behind.
+    if (b) burrow_unref(b);
+    if (reg != 0 && sp) spoor_clunk(sp);
+    if (l) loom_unref(l);
+    if (rc_cl == 0) p9_client_destroy(&g_client);
+    if (rc_lb == 0) p9_loopback_destroy(&g_loopback);
+
+    TEST_EXPECT_EQ(rc_lb, 0, "loopback init (named-dirent responder)");
+    TEST_EXPECT_EQ(rc_cl, 0, "client init");
+    TEST_EXPECT_EQ(rc_hs, 0, "handshake");
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    TEST_ASSERT(l != NULL, "loom_create");
+    TEST_EXPECT_EQ(reg, 0, "register dev9p handle");
+    TEST_EXPECT_EQ(n, 2, "two SQEs consumed");
+    TEST_EXPECT_EQ(tail, (u64)2, "two CQEs");
+    TEST_EXPECT_EQ(ud0, 0xF2C0000000000001ULL, "CQE0 = the READDIR");
+    TEST_EXPECT_EQ((u64)r0, (u64)(s64)(-(s32)T_E_IO), "a name holding '/' -> -EIO");
+    TEST_EXPECT_EQ(ud1, 0xF2C0000000000002ULL, "CQE1 = the NOP linked after it");
+    TEST_EXPECT_EQ((u64)r1, (u64)(s64)(-(s32)T_E_CANCELED),
+                   "the refused READDIR cancels its chain (-ECANCELED)");
+    TEST_EXPECT_EQ(flight, (u64)0, "nothing in flight");
 }
 
 // READDIR end-to-end: an Rreaddir dirent stream is copied INTO the registered
@@ -2653,7 +2849,7 @@ void test_9p_client_loom_readdir_e2e(void) {
     struct Burrow *b; u8 *bkva;
     loom_install_test_buf(l, 0, PAGE_SIZE, &b, &bkva);
     int hc0 = burrow_handle_count(b);
-    for (int i = 0; i < 8; i++) bkva[i] = 0;
+    for (int i = 0; i < 32; i++) bkva[i] = 0;
 
     struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
     struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
@@ -2664,8 +2860,8 @@ void test_9p_client_loom_readdir_e2e(void) {
 
     int n = loom_enter(l, 1, 1, 0);
     TEST_EXPECT_EQ(n, 1, "one SQE consumed");
-    TEST_EXPECT_EQ((u64)(s64)cqes[0].result, (u64)8, "READDIR result = 8 dirent bytes");
-    TEST_ASSERT(bkva[0]==0xD1 && bkva[3]==0xD4 && bkva[7]==0xD8,
+    TEST_EXPECT_EQ((u64)(s64)cqes[0].result, (u64)26, "READDIR result = the dirent's 26 bytes");
+    TEST_ASSERT(bkva[5]==0xD1 && bkva[22]==2 && bkva[24]=='d' && bkva[25]=='d',
                 "Rreaddir stream copied into the registered buffer");
     TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "op reaped");
     TEST_EXPECT_EQ(burrow_handle_count(b), hc0, "op buffer pin balanced");
@@ -2937,8 +3133,7 @@ static struct Proc *loom_test_ident(struct Loom *l, u32 principal, u32 gid,
 }
 static void loom_test_ident_drop(struct Proc *p) {
     if (!p) return;
-    p->state = PROC_STATE_ZOMBIE;
-    proc_free(p);
+    test_proc_free_drained(p);
 }
 // M7: the session's ends admit a create, not the DAC. Stamp `principal` as the
 // client end with no server end, as SYS_ATTACH_9P stamps an attacher; a DAC table
@@ -3302,7 +3497,13 @@ static struct Spoor *loom_walk_sub(struct Spoor *root, u32 *out_fid) {
     struct Spoor *nc = spoor_clone(root);
     if (!nc) return NULL;
     struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
-    if (!w) { spoor_clunk(nc); return NULL; }
+    if (!w || w->nqid != 1) {
+        // Unbound, the clone shares root's priv: detach it, never clunk it.
+        if (w) walkqid_free(w);
+        nc->aux = NULL;
+        spoor_unref(nc);
+        return NULL;
+    }
     walkqid_free(w);
     struct p9_client *cl; u32 fid;
     if (dev9p_client_fid(nc, &cl, &fid) != 0) { spoor_clunk(nc); return NULL; }
@@ -3498,8 +3699,7 @@ void test_9p_client_loom_dirmut_sqpoll(void) {
 
     handle_put(&hh);
     burrow_unref(b);
-    p->state = PROC_STATE_ZOMBIE;
-    proc_free(p);                                    // last handle -> loom_free joins
+    test_proc_free_drained(p);                                    // last handle -> loom_free joins
     spoor_clunk(root);
     loom_ga_reset();
     p9_client_destroy(&g_client);
@@ -4070,6 +4270,50 @@ void test_9p_client_loom_multi_inflight_e2e(void) {
     p9_mq_loopback_destroy(&g_mq);
 }
 
+// Vote 13 (specs/poll_defer.tla): a transport walk a client op reaches under
+// c->lock runs after the release. The mq transport's send stages its reply and
+// walks the ready list; with more hooks listed than one batch holds, the batch
+// hook runs between two batches and sees whether c->lock is held.
+#define CL_DEFER_HOOKS (POLL_WAKE_BATCH + 4u)
+static struct Rendez      g_cl_defer_r[CL_DEFER_HOOKS];
+static struct poll_waiter g_cl_defer_pw[CL_DEFER_HOOKS];
+static u32  g_cl_defer_batches;
+static bool g_cl_defer_locked;
+
+static void cl_defer_batch(struct poll_waiter_list *l) {
+    if (l != &g_mq.ready_list) return;
+    g_cl_defer_batches++;
+    if (__atomic_load_n(&g_client.lock.value, __ATOMIC_RELAXED)) g_cl_defer_locked = true;
+}
+
+void test_9p_client_transport_walk_runs_after_the_client_lock(void) {
+    TEST_EXPECT_EQ(p9_mq_loopback_init(&g_mq, canonical_responder, NULL), 0, "mq loopback init");
+    TEST_EXPECT_EQ(p9_client_init(&g_client, /*root_fid=*/0, /*msize=*/8192,
+                                  p9_mq_loopback_ops_for(&g_mq), g_recv_buf, sizeof(g_recv_buf)),
+                   0, "client init over mq transport");
+    for (u32 i = 0; i < CL_DEFER_HOOKS; i++) {
+        rendez_init(&g_cl_defer_r[i]);
+        poll_waiter_init(&g_cl_defer_pw[i], &g_cl_defer_r[i]);
+        poll_waiter_list_register(&g_mq.ready_list, &g_cl_defer_pw[i]);
+    }
+    g_cl_defer_batches = 0;
+    g_cl_defer_locked  = false;
+    g_poll_wake_batch_hook = cl_defer_batch;
+    const u8 uname[] = {'r','o','o','t'};
+    const u8 aname[] = {'/'};
+    int rc = p9_client_handshake(&g_client, uname, sizeof(uname), aname, sizeof(aname), 0);
+    g_poll_wake_batch_hook = NULL;
+    TEST_EXPECT_EQ(rc, 0, "handshake over mq transport");
+    TEST_ASSERT(g_cl_defer_batches > 0, "the sends' walks ran in batches (the probe saw them)");
+    TEST_ASSERT(!g_cl_defer_locked, "and every batch ran with c->lock released");
+    u32 reached = 0;
+    for (u32 i = 0; i < CL_DEFER_HOOKS; i++) reached += g_cl_defer_pw[i].ready ? 1u : 0u;
+    TEST_EXPECT_EQ(reached, CL_DEFER_HOOKS, "every listed hook was reached");
+    for (u32 i = 0; i < CL_DEFER_HOOKS; i++) poll_waiter_list_unregister(&g_cl_defer_pw[i]);
+    p9_client_destroy(&g_client);
+    p9_mq_loopback_destroy(&g_mq);
+}
+
 // N READ ops in flight at once, each into a distinct slice of ONE registered
 // buffer. The queueing transport replies Rread("hello") to each; the elected
 // reader copies each payload into its op's pinned slice at completion. Drives the
@@ -4189,6 +4433,61 @@ void test_9p_client_async_clunk_burst_no_fid_leak(void) {
     p9_mq_loopback_destroy(&g_mq);
 }
 
+// A wait that parks where it should read would park the suite's only thread with
+// no verdict, so the full-pool and full-table walks below run on a thread of
+// their own, bounded by the soft budget; one still waiting then is killed. A
+// thread not done after the kill leaves the client up for the runner's sweep,
+// which ends it (test_9p_client_end_waits) or stops the suite.
+static struct test_dying g_fw;
+static int               g_fw_rc;
+static u16               g_fw_nwqid;
+static void full_fid_walker(void *arg) {
+    (void)arg;
+    const u8 nm[] = {'f'};
+    struct p9_qid q;
+    g_fw_rc = p9_client_walk_one(&g_client, 0, P9_SESSION_MAX_FIDS, nm, sizeof(nm), &q);
+}
+
+static void full_pool_walker(void *arg) {
+    (void)arg;
+    const u8 nm[] = {'f'};
+    struct p9_qid q;
+    g_fw_rc = p9_client_walk_one(&g_client, 0, FULL_POOL_N + 1u, nm, sizeof(nm), &q);
+}
+
+static void full_fid_walkgetattr_walker(void *arg) {
+    (void)arg;
+    const u8 nm[] = {'g'};
+    const u8 *names[1] = { nm };
+    const size_t lens[1] = { sizeof(nm) };
+    struct p9_qid qids[1];
+    struct p9_attr attrs[1];
+    g_fw_nwqid = 0;
+    g_fw_rc = p9_client_walkgetattr(&g_client, 0, P9_SESSION_MAX_FIDS, P9_GETATTR_BASIC,
+                                    1, names, lens, &g_fw_nwqid, qids, attrs);
+}
+
+// True when fn returned within the budget. *started: the thread ran; *quiet: no
+// thread of ours is left inside the client (never started, or done). A walker
+// still up here is a premise red, never quiet; the runner's sweep ends every
+// one between tests or stops the suite, so none should reach this.
+static bool fw_bounded(void (*fn)(void *arg), bool *started, bool *quiet) {
+    g_fw_rc = 0x7fffffff;
+    *started = false;
+    *quiet = false;
+    if (g_fw.proc) return false;
+    *started = test_dying_start(&g_fw, fn, NULL, /*dead_now=*/false);
+    *quiet = !*started;
+    if (!*started) return false;
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool returned = test_dying_done(&g_fw);
+    if (!returned) test_dying_kill(&g_fw);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    *quiet = test_dying_done(&g_fw);
+    if (*quiet) test_dying_reap(&g_fw);
+    return returned;
+}
+
 // The tag-pool shortage (ARCH 21.11 part 3): with the op share full of ownerless
 // Rclunks -- a close burst past the share drains one and sends one per close --
 // and a mount no pump serves, nothing reads them. A sync op that then needs a
@@ -4208,7 +4507,7 @@ void test_9p_client_full_pool_sync_op_gets_a_tag(void) {
     int hs = p9_client_handshake(&g_client, uname, sizeof(uname), aname, sizeof(aname), 0);
     g_client.session.ops_max = TP_POOL;
 
-    const u32 N = 70;   // > TP_POOL
+    const u32 N = FULL_POOL_N;
     const u8 nm[] = {'f'};
     struct p9_qid q;
     u32 walked = 0, clunked = 0;
@@ -4217,18 +4516,281 @@ void test_9p_client_full_pool_sync_op_gets_a_tag(void) {
     for (u32 i = 0; walked == N && i < N; i++)
         if (p9_client_clunk_async(&g_client, i + 1) == 0) clunked++;
     u64 held = (u64)p9_session_inflight(&g_client.session);
-    int wrc  = (walked == N && clunked == N)
-                 ? p9_client_walk_one(&g_client, 0, N + 1, nm, sizeof(nm), &q) : 0x7fffffff;
+    // Only on the control's premise, and on a thread of its own (see fw_bounded).
+    bool started = false, quiet = true;
+    bool returned = walked == N && clunked == N && held == TP_POOL &&
+                    fw_bounded(full_pool_walker, &started, &quiet);
+    int  wrc  = returned ? g_fw_rc : 0x7fffffff;
     bool live = !g_client.dead;
-    p9_client_destroy(&g_client);
-    p9_mq_loopback_destroy(&g_mq);
+    if (quiet) {
+        p9_client_destroy(&g_client);
+        p9_mq_loopback_destroy(&g_mq);
+    }
 
     TEST_EXPECT_EQ(hs, 0, "handshake");
     TEST_EXPECT_EQ((u64)walked, (u64)N, "N fids bound");
     TEST_EXPECT_EQ((u64)clunked, (u64)N, "the burst's clunks all sent");
     TEST_EXPECT_EQ(held, (u64)TP_POOL, "control: the burst left the share full of ownerless Rclunks");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(returned, "the sync walk returns: it reads the waiting replies rather than parking");
     TEST_EXPECT_EQ((u64)(s64)wrc, 0ull,
         "a sync walk on a full share gets a tag from the waiting replies -- not -EIO");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// =============================================================================
+// ARCH 21.12: the fid table. The root plus P9_SESSION_MAX_FIDS - 1 walks fill
+// it with bound fids. The mq transport stages every Rclunk unread, as a server's
+// replies wait in s2c while no thread waits on the session.
+// =============================================================================
+
+static u32 full_fid_fill(void) {
+    const u8 nm[] = {'f'};
+    struct p9_qid q;
+    u32 walked = 0;
+    for (u32 i = 1; i < P9_SESSION_MAX_FIDS; i++)
+        if (p9_client_walk_one(&g_client, 0, i, nm, sizeof(nm), &q) == 0) walked++;
+    return walked;
+}
+
+static int full_fid_up(void) {
+    if (p9_mq_loopback_init(&g_mq, canonical_responder, NULL) != 0) return -1;
+    if (p9_client_init(&g_client, /*root_fid=*/0, /*msize=*/8192,
+                       p9_mq_loopback_ops_for(&g_mq), g_recv_buf, sizeof(g_recv_buf)) != 0) {
+        p9_mq_loopback_destroy(&g_mq);
+        return -1;
+    }
+    const u8 uname[] = {'r','o','o','t'};
+    const u8 aname[] = {'/'};
+    return p9_client_handshake(&g_client, uname, sizeof(uname), aname, sizeof(aname), 0) == 0 ? 0 : 1;
+}
+
+static bool p9_ops_live(void);   // with the op-thread slots, below
+
+static void full_fid_down(int up) {
+    if (up < 0 || p9_ops_live()) return;        // an op thread unreaped keeps it
+    p9_client_destroy(&g_client);
+    p9_mq_loopback_destroy(&g_mq);
+}
+
+// The measured wedge: a process's closes leave their slots reserved with the
+// Rclunks unread, and nothing waits on the session. A walk that then finds the
+// table full must read them and get a slot. As built it failed -EIO at once,
+// reading nothing, and so did every walk after it.
+void test_9p_client_full_fid_walk_reads_owed_clunks(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    const u32 K = 8;
+    u32 clunked = 0;
+    for (u32 i = 1; walked == P9_SESSION_MAX_FIDS - 1 && i <= K; i++)
+        if (p9_client_clunk_async(&g_client, i) == 0) clunked++;
+    enum p9_slot_room before = up == 0 ? p9_session_slot_room(&g_client.session) : P9_SLOT_FREE;
+    u64 reserved = up == 0 ? (u64)p9_session_n_reserved_slots(&g_client.session) : 0;
+    // Only on the control's premise: with the slots staged rather than owed the walk
+    // would park for a push that no thread here makes. On a thread of its own (see
+    // fw_bounded), so a walk that parks on owed slots fails here.
+    bool started = false, quiet = true;
+    bool returned = clunked == K && before == P9_SLOT_OWED &&
+                    fw_bounded(full_fid_walker, &started, &quiet);
+    int wrc = returned ? g_fw_rc : 0x7fffffff;
+    u64 after = wrc == 0 ? (u64)p9_session_n_reserved_slots(&g_client.session) : 1;
+    bool live = up == 0 && !g_client.dead;
+    if (quiet) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)walked, (u64)(P9_SESSION_MAX_FIDS - 1), "the table filled with bound fids");
+    TEST_EXPECT_EQ((u64)clunked, (u64)K, "the async clunks all sent");
+    TEST_EXPECT_EQ((u64)before, (u64)P9_SLOT_OWED,
+        "control: the table is full and the clunks' slots are reserved");
+    TEST_EXPECT_EQ(reserved, (u64)K, "control: K Rclunks owed, none read");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(returned, "the walk returns: it reads the owed Rclunks rather than parking");
+    TEST_EXPECT_EQ((u64)(s64)wrc, 0ull,
+        "a walk on a full table reads the owed Rclunks and gets a slot -- not -EIO");
+    TEST_EXPECT_EQ(after, 0ull, "every owed Rclunk was read (the rest ahead of the Rwalk)");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// The walk-getattr call site (a new fid): on a full table it reads the owed
+// Rclunk and gets a slot, as p9_client_walk does. As built it failed -EIO.
+void test_9p_client_full_fid_walkgetattr_reads_owed_clunk(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    int crc = walked == P9_SESSION_MAX_FIDS - 1 ? p9_client_clunk_async(&g_client, 1) : 0x7fffffff;
+    enum p9_slot_room before = crc == 0 ? p9_session_slot_room(&g_client.session) : P9_SLOT_FREE;
+    bool started = false, quiet = true;
+    bool returned = before == P9_SLOT_OWED &&
+                    fw_bounded(full_fid_walkgetattr_walker, &started, &quiet);
+    int wrc = returned ? g_fw_rc : 0x7fffffff;
+    bool bound = wrc == 0 && p9_session_fid_bound(&g_client.session, P9_SESSION_MAX_FIDS);
+    bool live = up == 0 && !g_client.dead;
+    if (quiet) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)walked, (u64)(P9_SESSION_MAX_FIDS - 1), "the table filled with bound fids");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "an async close: its Rclunk staged unread");
+    TEST_EXPECT_EQ((u64)before, (u64)P9_SLOT_OWED, "control: the table is full, one reply owed");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(returned, "the walk-getattr returns: it reads the owed Rclunk rather than parking");
+    TEST_EXPECT_EQ((u64)(s64)wrc, 0ull, "a walk-getattr naming a new fid reads it and gets a slot -- not -EIO");
+    TEST_EXPECT_EQ((u64)g_fw_nwqid, 1ull, "the full walk");
+    TEST_ASSERT(bound, "the new fid is bound");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// The runner's sweep must kill and reap the walker before this suite's release
+// destroys the client: one a failing test leaves up would otherwise have the
+// client destroyed under it. Driven in the runner's order, with a walker that
+// waits only for its kill.
+static volatile bool g_fw_saw_client;
+static void fw_sweep_sleeper(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&current_thread()->proc->group_exit_msg, __ATOMIC_ACQUIRE)) sched();
+    g_fw_saw_client = g_client.magic == P9_CLIENT_MAGIC;
+}
+
+void test_9p_client_release_sweeps_the_walker(void) {
+    int up = full_fid_up();
+    g_fw_saw_client = false;
+    bool started = up == 0 && !g_fw.proc &&
+                   test_dying_start(&g_fw, fw_sweep_sleeper, NULL, /*dead_now=*/false);
+    const char *stranded = started ? test_dying_sweep(NULL, NULL) : NULL;
+    bool swept = started && !g_fw.proc;
+    bool left  = started && !g_fw.proc && test_9p_client_release();
+    bool gone  = g_client.magic != P9_CLIENT_MAGIC;
+    if (started && g_fw.proc) {                      // not swept: taken down here
+        test_dying_kill(&g_fw);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+        if (test_dying_done(&g_fw)) test_dying_reap(&g_fw);
+    }
+    if (!left && !g_fw.proc) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(swept, "the runner's sweep killed and reaped the walker");
+    TEST_ASSERT(stranded == NULL, "and left nothing stranded");
+    TEST_ASSERT(left, "the release found the fixture up");
+    TEST_ASSERT(g_fw_saw_client, "the walker finished before the client went");
+    TEST_ASSERT(gone, "then the release destroyed the client");
+}
+
+// A walker its kill does not end (a lost death check) gets the sweep's second
+// ender, this suite's: the client marked device-gone, which ends every wait on
+// the dead latch. Driven in the runner's order, with a walker that ignores its
+// kill and waits only for the latch: it must finish, and be reaped, before the
+// client goes.
+static void fw_deaf_sleeper(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_client.dead, __ATOMIC_ACQUIRE)) sched();
+    g_fw_saw_client = g_client.magic == P9_CLIENT_MAGIC;
+}
+
+void test_9p_client_release_ends_a_kill_deaf_walker(void) {
+    int up = full_fid_up();
+    g_fw_saw_client = false;
+    bool started = up == 0 && !g_fw.proc &&
+                   test_dying_start(&g_fw, fw_deaf_sleeper, NULL, /*dead_now=*/false);
+    const char *stranded = started ? test_dying_sweep(NULL, NULL) : NULL;
+    bool swept = started && !g_fw.proc;
+    if (started && g_fw.proc) {                      // not swept: ended and taken down here
+        p9_client_mark_devgone(&g_client);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+        if (test_dying_done(&g_fw)) test_dying_reap(&g_fw);
+    }
+    bool left  = started && !g_fw.proc && test_9p_client_release();
+    bool gone  = g_client.magic != P9_CLIENT_MAGIC;
+    if (!left && !g_fw.proc) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(started, "premise: the walker thread started");
+    TEST_ASSERT(swept, "the sweep ended the kill-deaf walker and reaped it");
+    TEST_ASSERT(stranded == NULL, "and left nothing stranded");
+    TEST_ASSERT(left, "the release found the fixture up");
+    TEST_ASSERT(g_fw_saw_client, "the walker finished before the client went");
+    TEST_ASSERT(gone, "then the release destroyed the client");
+}
+
+// Every slot bound: no reply would free one, so the walk fails -ENFILE at once
+// and sends nothing. One sync close later the same walk gets its slot.
+void test_9p_client_full_fid_table_is_enfile(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    bool full = walked == P9_SESSION_MAX_FIDS - 1;
+    enum p9_slot_room before = full ? p9_session_slot_room(&g_client.session) : P9_SLOT_FREE;
+    const u8 nm[] = {'f'};
+    struct p9_qid q;
+    int erc = full ? p9_client_walk_one(&g_client, 0, P9_SESSION_MAX_FIDS, nm, sizeof(nm), &q)
+                   : 0x7fffffff;
+    u64 inflight = full ? (u64)p9_session_inflight(&g_client.session) : 1;
+    int crc = full ? p9_client_clunk(&g_client, 1) : 0x7fffffff;
+    int wrc = crc == 0 ? p9_client_walk_one(&g_client, 0, P9_SESSION_MAX_FIDS, nm, sizeof(nm), &q)
+                       : 0x7fffffff;
+    bool live = up == 0 && !g_client.dead;
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)walked, (u64)(P9_SESSION_MAX_FIDS - 1), "the table filled with bound fids");
+    TEST_EXPECT_EQ((u64)before, (u64)P9_SLOT_FULL, "control: every slot bound, none reserved");
+    TEST_EXPECT_EQ((u64)(s64)erc, (u64)(s64)-P9_E_NFILE, "a walk on a table of bound fids is -ENFILE");
+    TEST_EXPECT_EQ(inflight, 0ull, "the refused walk sent nothing");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "a sync close");
+    TEST_EXPECT_EQ((u64)(s64)wrc, 0ull, "after the close the same walk gets a slot");
+    TEST_ASSERT(live, "the session lives");
+}
+
+static int g_full_fid_async_status;
+static void full_fid_async_done(struct p9_rpc *rpc, int status, struct p9_dispatch_result *dr) {
+    (void)rpc;
+    (void)dr;
+    g_full_fid_async_status = status;
+}
+
+// A Loom walk cannot wait for a slot in the build: -ENFILE with every slot
+// bound, the retryable -EAGAIN while a reply owed would free one (the wire marks
+// it a local refusal). Nothing is built either way. READY holds a queued walk
+// back while a slot is owed, so IO reads the reply first; Loom walks run only on
+// a private session, whose fids its 64 nodes bound, so this shared client is the
+// one place the arm can be met.
+void test_9p_client_full_fid_async_walk_refusals(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    bool full = walked == P9_SESSION_MAX_FIDS - 1;
+    struct loom_service_wire w;
+    for (size_t i = 0; i < sizeof(w); i++) ((u8 *)&w)[i] = 0;
+    w.kind = P9_TWALK;
+    w.fid = 0;
+    w.new_fid = P9_SESSION_MAX_FIDS;
+    w.component_len = 1;
+    w.component[0] = 'f';
+    struct p9_rpc rpc;
+    for (size_t i = 0; i < sizeof(rpc); i++) ((u8 *)&rpc)[i] = 0;
+    rpc.on_complete = full_fid_async_done;
+
+    g_full_fid_async_status = 0x7fffffff;
+    int nrc = full ? loom_private_wire_submit(&g_client, &rpc, &w) : 0x7fffffff;
+    int nst = g_full_fid_async_status;
+    bool nbuilt = w.built;
+    int crc = full ? p9_client_clunk_async(&g_client, 1) : 0x7fffffff;
+    enum p9_slot_room owed = crc == 0 ? p9_session_slot_room(&g_client.session) : P9_SLOT_FREE;
+    g_full_fid_async_status = 0x7fffffff;
+    int arc = crc == 0 ? loom_private_wire_submit(&g_client, &rpc, &w) : 0x7fffffff;
+    int ast = g_full_fid_async_status;
+    bool again = w.local_again;
+    u64 inflight = crc == 0 ? (u64)p9_session_inflight(&g_client.session) : 0;
+    bool live = up == 0 && !g_client.dead;
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)walked, (u64)(P9_SESSION_MAX_FIDS - 1), "the table filled with bound fids");
+    TEST_EXPECT_EQ((u64)(s64)nrc, (u64)(s64)-P9_E_NFILE, "an async walk on a table of bound fids: -ENFILE");
+    TEST_EXPECT_EQ((u64)(s64)nst, (u64)(s64)-P9_E_NFILE, "its completion carries -ENFILE");
+    TEST_ASSERT(!nbuilt, "nothing was built");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "an async close: its Rclunk staged unread");
+    TEST_EXPECT_EQ((u64)owed, (u64)P9_SLOT_OWED, "control: a slot reserved for an owed reply");
+    TEST_EXPECT_EQ((u64)(s64)arc, (u64)(s64)-P9_E_AGAIN, "an async walk while a reply is owed: -EAGAIN");
+    TEST_EXPECT_EQ((u64)(s64)ast, (u64)(s64)-P9_E_AGAIN, "its completion carries -EAGAIN");
+    TEST_ASSERT(again, "the wire marks it a local refusal (retryable)");
+    TEST_EXPECT_EQ(inflight, 1ull, "only the clunk is in flight");
     TEST_ASSERT(live, "the session lives");
 }
 
@@ -4665,40 +5227,6 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
 // reader role itself (reader_active), as a peer blocked in recv would.
 // =============================================================================
 
-void test_9p_client_clunk_dying_keeps_fid_bound(void);
-void test_9p_client_clunk_killed_while_parked(void);
-void test_9p_client_clunk_killed_in_tag_drain(void);
-void test_9p_client_nowait_clunk_full_share_defers(void);
-void test_9p_client_nowait_clunk_full_ring_takes_back(void);
-void test_9p_client_clunk_dying_waiter_sends_no_flush(void);
-void test_9p_client_flushed_walk_late_reply_to_sink(void);
-void test_9p_client_dying_mutator_forgets_larder(void);
-void test_9p_client_abandoned_walk_late_reply_kept(void);
-void test_9p_client_abandoned_async_clunk_not_flushed(void);
-void test_9p_client_clunk_rlerror_drains_as_clunk(void);
-void test_9p_client_clunk_malformed_reply_fails_closed(void);
-void test_9p_client_abandoned_walk_malformed_late_reply_fails_closed(void);
-void test_9p_client_flush_malformed_reply_fails_closed(void);
-void test_9p_client_note_flush_honours_late_read(void);
-void test_9p_client_note_flush_rflush_first_cancels(void);
-void test_9p_client_note_flush_death_abandons(void);
-void test_9p_client_note_flush_live_mutator_keeps_larder(void);
-void test_9p_client_note_flush_death_forgets_larder(void);
-void test_9p_client_note_flush_reader_honours_walk(void);
-void test_9p_client_note_flush_full_pool_own_reply(void);
-void test_9p_client_note_flush_pump_wakes_parked_flush(void);
-void test_9p_client_note_flush_reader_rflush_first(void);
-void test_9p_client_note_flush_reply_beats_unsent_flush(void);
-void test_9p_client_note_flush_handoff_skips_staging(void);
-void test_9p_client_handoff_skips_send_parked(void);
-void test_9p_client_note_flush_staging_takes_pumped_tag(void);
-void test_9p_client_async_clunk_drain_takes_pumped_tag(void);
-void test_9p_client_stopped_waiter_elects_on_resume(void);
-void test_9p_client_stopped_owner_reply_frees_tag(void);
-void test_9p_client_note_flush_stopped_staging_reply_frees_tag(void);
-void test_9p_client_handoff_skips_restopped_owner(void);
-void test_9p_client_loom_enter_wakes_when_role_frees(void);
-
 #define DY_CLUNK_ASYNC  1
 #define DY_CLUNK_SYNC   2
 #define DY_WALK         3
@@ -4713,6 +5241,8 @@ static struct {
     int  rc;
     bool noted;       // the op runs as a call on signal(7)'s list, SIGCHLD caught
     bool setup_ok;
+    bool marked;      // the call's mark as the op returned: the kernel may re-issue it
+    u32  claim;       // the claim it held then
     u8   data[16];
 } g_dyop;
 
@@ -4753,6 +5283,8 @@ static void dy_run(void *arg) {
                             g_dyop.data, &got);
         if (rc == 0) rc = (int)got;
     }
+    g_dyop.marked = current_thread()->note_call_unwound;
+    g_dyop.claim  = current_thread()->note_claim;
     g_dyop.rc = rc;
 }
 
@@ -4762,6 +5294,8 @@ static bool dy_launch(int op, u32 fid, bool dying, bool noted) {
     g_dyop.rc       = 0x7fffffff;
     g_dyop.noted    = noted;
     g_dyop.setup_ok = false;
+    g_dyop.marked   = false;
+    g_dyop.claim    = 0xffffffffu;
     for (u32 i = 0; i < sizeof(g_dyop.data); i++) g_dyop.data[i] = 0;
     return test_dying_start(&g_dy, dy_run, NULL, dying);
 }
@@ -4786,6 +5320,7 @@ static u8   g_rec_type[DY_REC_MAX];
 static bool g_rec_clunk_err;
 static u8   g_rec_bad_reply_to;
 static u8   g_rec_hold;         // a T-type the server holds unanswered (until flushed)
+static bool g_rec_read_err;     // answer a Tread with an Rlerror (g_rlerror_ecode)
 static u16  g_rec_last_tag;     // the tag of the last request it received
 
 static int recording_responder(void *ctx, const u8 *req, size_t req_len,
@@ -4805,7 +5340,7 @@ static int recording_responder(void *ctx, const u8 *req, size_t req_len,
         for (u32 i = 0; i < 9; i++) resp[i] = bad[i];
         return 9;
     }
-    if (type == P9_TCLUNK && g_rec_clunk_err)
+    if ((type == P9_TCLUNK && g_rec_clunk_err) || (type == P9_TREAD && g_rec_read_err))
         return rlerror_responder(ctx, req, req_len, resp, resp_cap);
     return canonical_responder(ctx, req, req_len, resp, resp_cap);
 }
@@ -4820,6 +5355,7 @@ static u32 rec_count(u8 type) {
 static int dy_client_open(void) {
     g_rec_n            = 0;
     g_rec_clunk_err    = false;
+    g_rec_read_err     = false;
     g_rec_bad_reply_to = 0;
     g_rec_hold         = 0;
     if (p9_mq_loopback_init(&g_mq, recording_responder, NULL) != 0) return -1;
@@ -4833,6 +5369,7 @@ static int dy_client_open(void) {
 }
 
 static void dy_client_close(void) {
+    if (p9_ops_live()) return;                  // an op thread unreaped keeps it
     p9_client_destroy(&g_client);
     p9_mq_loopback_destroy(&g_mq);
 }
@@ -4933,6 +5470,57 @@ void test_9p_client_clunk_killed_while_parked(void) {
     TEST_EXPECT_EQ(p9_client_clunk(&g_client, 41), 0, "live sync clunk");
     TEST_EXPECT_EQ((u64)rec_count(P9_TCLUNK), (u64)2, "the server saw both Tclunks");
     dy_client_close();
+}
+
+// ARCH 21.12: a reserved slot whose frame is not on the wire -- its sender
+// back-pressured (or stopped) between the build and the push -- is owed no
+// reply. A walk on the full table parks instead of reading, and the take-back
+// that frees the slot with no frame (the sender killed) wakes it: every slot is
+// bound again, -ENFILE. A walk that read there would wait in the transport past
+// the take-back, which sends no frame; on the mq loopback the empty queue's EOF
+// kills the session instead.
+void test_9p_client_full_fid_staged_slot_parks(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == P9_SESSION_MAX_FIDS - 1, "the table filled with bound fids");
+    u64 sends = g_mq.sends;
+
+    dy_hold_reader(true);                            // the closer parks rather than pumps
+    p9_mq_loopback_set_eagain_budget(&g_mq, 1);      // its Tclunk meets a full c2s ring
+    TEST_ASSERT(dy_start(DY_CLUNK_ASYNC, 1, /*dying=*/false), "closer");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && g_client.send_waiters == 1);
+    enum p9_slot_room staged = p9_session_slot_room(&g_client.session);
+    u64 unsent = (u64)p9_session_n_unsent_slots(&g_client.session);
+    dy_hold_reader(false);                           // no reader: a walk that reads elects itself
+    g_fw_rc = 0x7fffffff;
+    TEST_ASSERT(test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false), "walker");
+    TEST_YIELD_UNTIL((test_dying_parked(&g_fw) && g_client.send_waiters == 2) ||
+                     test_dying_done(&g_fw));
+    bool parked = !test_dying_done(&g_fw);
+    test_dying_kill(&g_dy);                          // the closer's Tclunk is taken back
+    TEST_YIELD_UNTIL(test_dying_done(&g_dy) && test_dying_done(&g_fw));
+    test_dying_reap(&g_dy);
+    test_dying_reap(&g_fw);
+    u64 reserved = (u64)p9_session_n_reserved_slots(&g_client.session);
+    u64 unsent_after = (u64)p9_session_n_unsent_slots(&g_client.session);
+    bool rebound = p9_session_fid_bound(&g_client.session, 1);
+    bool live = !g_client.dead;
+    u64 sent = g_mq.sends - sends;
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)staged, (u64)P9_SLOT_STAGED,
+        "control: the table is full and its one reserved slot's Tclunk is off the wire");
+    TEST_EXPECT_EQ(unsent, 1ull, "control: one unsent reservation");
+    TEST_ASSERT(parked, "the walk parks while no reply is owed -- it does not read");
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, (u64)(s64)-P9_E_AGAIN, "the closer's Tclunk is taken back");
+    TEST_EXPECT_EQ((u64)(s64)g_fw_rc, (u64)(s64)-P9_E_NFILE,
+        "the take-back wakes the walk: every slot bound, -ENFILE");
+    TEST_ASSERT(rebound, "fid 1 is bound again");
+    TEST_EXPECT_EQ(reserved, 0ull, "no slot reserved");
+    TEST_EXPECT_EQ(unsent_after, 0ull, "no unsent reservation");
+    TEST_EXPECT_EQ(sent, 0ull, "nothing reached the wire");
+    TEST_ASSERT(live, "the session lives");
 }
 
 // A clunk that finds the tag pool full drains replies until a tag frees. One
@@ -5453,8 +6041,7 @@ static void dy_post_child_exit(struct Proc *par) {
     proc_exit_notify_parent_locked(kid);
     proc_table_lock_release(s);
     kid->parent = NULL;
-    kid->state  = PROC_STATE_ZOMBIE;
-    proc_free(kid);
+    test_proc_free_drained(kid);
 }
 
 // Park the noted op behind the held reader, post the caught note, and report
@@ -5478,7 +6065,7 @@ static void dy_finish_of(struct test_dying *d, bool *killed) {
         test_dying_kill(d);
         TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
     }
-    test_dying_reap(d);
+    if (test_dying_done(d)) test_dying_reap(d); // else the runner's sweep ends it
 }
 
 static void dy_finish(bool *killed) { dy_finish_of(&g_dy, killed); }
@@ -5516,6 +6103,7 @@ void test_9p_client_note_flush_honours_late_read(void) {
     TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, (u64)5,
                    "flush(5): a reply that beats the Rflush is honoured -- the bytes, not EINTR");
     TEST_ASSERT(g_dyop.data[0] == 'h' && g_dyop.data[4] == 'o', "the bytes the server sent");
+    TEST_ASSERT(!g_dyop.marked, "the reply answered the call: nothing to re-issue");
     TEST_EXPECT_EQ(honoured, (u64)1, "counted as honoured");
     TEST_EXPECT_EQ(late, (u64)0, "not absorbed as an ownerless late reply");
     TEST_EXPECT_EQ(mid, (u64)2, "its tag stays reserved until the Rflush (I-10)");
@@ -5636,6 +6224,7 @@ void test_9p_client_note_flush_rflush_first_cancels(void) {
     TEST_ASSERT(!killed, "the Rflush ended the wait");
     TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, (u64)(s64)-P9_E_INTR,
                    "an Rflush that comes first cancels the read: -EINTR");
+    TEST_ASSERT(g_dyop.marked, "the unwind cancelled it: a call the kernel may re-issue");
     TEST_EXPECT_EQ(cancel, (u64)1, "counted as cancelled");
     TEST_EXPECT_EQ(honoured, (u64)0, "nothing honoured");
     TEST_EXPECT_EQ(end, (u64)0, "the Rflush freed both tags");
@@ -5644,6 +6233,76 @@ void test_9p_client_note_flush_rflush_first_cancels(void) {
     TEST_EXPECT_EQ(after, (u64)0, "the Rclunk freed its tag");
     TEST_EXPECT_EQ(orphan, (u64)0, "no unexplained frame");
     TEST_ASSERT(!dead, "the session stays live");
+}
+
+// A thread-directed note unwinds with no claim (notes_direct_caught). The Rflush still
+// cancels the op, and the mark is what says so: dev9p's write-back asks it.
+void test_9p_client_note_flush_direct_note_marks(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    TEST_EXPECT_EQ(dy_bind(131), 1u, "walk binds 131");
+    g_rec_hold = P9_TREAD;
+
+    dy_hold_reader(true);
+    TEST_ASSERT(dy_start_noted(DY_READ, 131), "reader");
+    TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_dy) && rec_count(P9_TREAD) == 1);
+    bool parked = test_dying_parked(&g_dy) && !test_dying_done(&g_dy);
+    int  pn = parked ? proc_note_thread(g_dy.proc, g_dy.tid, NOTE_NAME_CHILD_EXIT, NULL) : -1;
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_dy) ||
+                          (rec_count(P9_TFLUSH) == 1 && test_dying_parked(&g_dy)));
+    bool waited = rec_count(P9_TFLUSH) == 1 && !test_dying_done(&g_dy);
+    dy_hold_reader(false);
+    int  pf = p9_client_reader_pump_ready(&g_client);          // the Rflush
+    bool killed;
+    dy_finish(&killed);
+    u64  cancel = g_client.flush_cancelled;
+    dy_client_close();
+
+    TEST_ASSERT(g_dyop.setup_ok, "a Linux phenotype whose SIGCHLD is caught");
+    TEST_ASSERT(parked, "the read parked behind the held reader");
+    TEST_EXPECT_EQ(pn, 0, "the note went to that thread");
+    TEST_ASSERT(waited, "the interrupted read waits for its Tflush's answer");
+    TEST_EXPECT_EQ(pf, 1, "the Rflush");
+    TEST_ASSERT(!killed, "the Rflush ended the wait");
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, (u64)(s64)-P9_E_INTR, "cancelled: -EINTR");
+    TEST_EXPECT_EQ(cancel, (u64)1, "counted as cancelled");
+    TEST_EXPECT_EQ(g_dyop.claim, 0u, "the note took no claim");
+    TEST_ASSERT(g_dyop.marked, "and the mark says the unwind cancelled the op");
+}
+
+// The server's own Rlerror(EINTR) beats the flush. The value is what a cancel answers,
+// and it is the server's error: an SA_RESTART row must not re-issue the call for it.
+void test_9p_client_note_flush_server_eintr_stands(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    TEST_EXPECT_EQ(dy_bind(130), 1u, "walk binds 130");
+    g_rec_read_err  = true;
+    g_rlerror_ecode = P9_E_INTR;
+
+    dy_hold_reader(true);
+    TEST_ASSERT(dy_start_noted(DY_READ, 130), "reader");
+    bool parked;
+    bool waited = dy_note_and_flush(P9_TREAD, &parked);
+    dy_hold_reader(false);
+    int  pr = p9_client_reader_pump_ready(&g_client);          // the Rlerror
+    bool killed;
+    dy_finish(&killed);
+    int  pf = p9_client_reader_pump_ready(&g_client);          // the Rflush
+    u64  honoured = g_client.flush_honoured;
+    u64  cancel   = g_client.flush_cancelled;
+    u64  orphan   = g_client.demux_orphan;
+    dy_client_close();
+    g_rlerror_ecode = 2;
+
+    TEST_ASSERT(g_dyop.setup_ok, "a Linux phenotype whose SIGCHLD is caught");
+    TEST_ASSERT(parked, "the read parked behind the held reader");
+    TEST_ASSERT(waited, "the interrupted read waits for its Tflush's answer");
+    TEST_EXPECT_EQ(pr, 1, "the Rlerror, before the Rflush");
+    TEST_ASSERT(!killed, "the read returned on its own");
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, (u64)(s64)-P9_E_INTR, "the server's answer stands");
+    TEST_ASSERT(!g_dyop.marked, "and it is no call for the kernel to re-issue");
+    TEST_EXPECT_EQ(pf, 1, "the Rflush");
+    TEST_EXPECT_EQ(honoured, (u64)1, "counted as honoured");
+    TEST_EXPECT_EQ(cancel, (u64)0, "nothing cancelled");
+    TEST_EXPECT_EQ(orphan, (u64)0, "no unexplained frame");
 }
 
 // A death in the flush wait abandons the op as #845 does: the Tflush is already
@@ -6213,8 +6872,8 @@ static void dy_resume(struct test_dying *d, bool job) {
 
 // Parked for a stop: asleep on its own debug_rendez.
 static bool dy_stop_parked(const struct test_dying *d) {
-    return test_dying_parked(d) &&
-           __atomic_load_n(&d->t->rendez_blocked_on, __ATOMIC_ACQUIRE) == &d->t->debug_rendez;
+    struct test_thread_view v = test_thread_view(d->proc, d->tid);
+    return v.present && v.state == THREAD_SLEEPING && v.on_debug_rendez;
 }
 
 // A stop that clears and comes back before its thread runs leaves only the
@@ -6222,6 +6881,291 @@ static bool dy_stop_parked(const struct test_dying *d) {
 static void dy_stop_flag(struct test_dying *d, bool job, u32 v) {
     __atomic_store_n(job ? &d->proc->job_stop_req : &d->proc->debug_stop_req, v,
                      __ATOMIC_RELEASE);
+}
+
+// ARCH 21.12: a staged wait ends on the push. The closer is stopped with its
+// Tclunk spilled and off the wire, and a walk on the full table parks without
+// reading. The resume pushes the Tclunk, and nothing else moves on the session:
+// the push's own signal must wake the walk to read the Rclunk. A push that
+// marked its slot without signalling left the walk asleep with a reply owed.
+void test_9p_client_full_fid_push_wakes_staged_walk(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == P9_SESSION_MAX_FIDS - 1, "the table filled with bound fids");
+    u64 sends = g_mq.sends;
+
+    dy_hold_reader(true);                            // the closer parks rather than pumps
+    p9_mq_loopback_set_eagain_budget(&g_mq, 2);      // its Tclunk meets a full ring, twice
+    TEST_ASSERT(dy_start(DY_CLUNK_ASYNC, 1, /*dying=*/false), "closer");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && g_client.send_waiters == 1);
+    dy_stop(&g_dy, /*job=*/false);                   // the stop unwinds its park; the retry
+    TEST_YIELD_UNTIL(dy_stop_parked(&g_dy));         // meets the ring again, and it parks stopped
+    enum p9_slot_room staged = p9_session_slot_room(&g_client.session);
+    u64 unsent = (u64)p9_session_n_unsent_slots(&g_client.session);
+    dy_hold_reader(false);                           // no reader: a walk that reads elects itself
+    g_fw_rc = 0x7fffffff;
+    TEST_ASSERT(test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false), "walker");
+    TEST_YIELD_UNTIL((test_dying_parked(&g_fw) && g_client.send_waiters == 1) ||
+                     test_dying_done(&g_fw));
+    bool parked = !test_dying_done(&g_fw);
+    p9_mq_loopback_set_eagain_budget(&g_mq, 0);      // the ring has room
+    dy_resume(&g_dy, /*job=*/false);                 // its push is the walk's only wake
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool woke = test_dying_done(&g_fw);
+    if (!woke) test_dying_kill(&g_fw);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw) && test_dying_done(&g_dy));
+    bool reaped = test_dying_done(&g_fw) && test_dying_done(&g_dy);
+    if (reaped) { test_dying_reap(&g_dy); test_dying_reap(&g_fw); }
+    u64 reserved = (u64)p9_session_n_reserved_slots(&g_client.session);
+    u64 unsent_after = (u64)p9_session_n_unsent_slots(&g_client.session);
+    bool bound = p9_session_fid_bound(&g_client.session, P9_SESSION_MAX_FIDS);
+    bool clunked = !p9_session_fid_bound(&g_client.session, 1);
+    bool live = !g_client.dead;
+    u64 sent = g_mq.sends - sends;
+    if (reaped) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)staged, (u64)P9_SLOT_STAGED,
+        "control: the stopped closer's Tclunk is the one reservation, off the wire");
+    TEST_EXPECT_EQ(unsent, 1ull, "control: one unsent reservation");
+    TEST_ASSERT(parked, "control: the walk parks while no reply is owed");
+    TEST_ASSERT(woke, "the closer's push wakes the walk");
+    TEST_EXPECT_EQ((u64)(s64)g_fw_rc, 0ull, "the walk reads the Rclunk and binds its fid");
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, 0ull, "the closer's Tclunk went out");
+    TEST_ASSERT(reaped, "both threads finished");
+    TEST_ASSERT(bound, "the walk's fid is bound");
+    TEST_ASSERT(clunked, "fid 1 is clunked");
+    TEST_EXPECT_EQ(reserved, 0ull, "no slot reserved");
+    TEST_EXPECT_EQ(unsent_after, 0ull, "no unsent reservation");
+    TEST_EXPECT_EQ(sent, 2ull, "one Tclunk and one Twalk reached the wire");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// ARCH 21.12: a send pushes before a pending stop parks its sender. The closer
+// is back-pressured with its Tclunk spilled, and a walk on the full table parks
+// without reading. The ring then has room and the closer is stopped: the stop
+// wakes it, and it must push before it parks for the stop. Parked with its
+// frame off the wire, the closer would hold the slot with no reply owed for as
+// long as the stop lasts. The push is observed directly (no reservation left
+// unsent once the closer has parked or finished), apart from its consequence,
+// the walk reading the Rclunk while the closer is stopped, which also needs
+// the push's wake.
+void test_9p_client_full_fid_push_precedes_stop(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == P9_SESSION_MAX_FIDS - 1, "the table filled with bound fids");
+    u64 sends = g_mq.sends;
+
+    dy_hold_reader(true);                            // the closer parks rather than pumps
+    p9_mq_loopback_set_eagain_budget(&g_mq, 1);      // its Tclunk meets a full ring, once
+    TEST_ASSERT(dy_start(DY_CLUNK_ASYNC, 1, /*dying=*/false), "closer");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && g_client.send_waiters == 1);
+    enum p9_slot_room staged = p9_session_slot_room(&g_client.session);
+    dy_hold_reader(false);                           // no reader: a walk that reads elects itself
+    g_fw_rc = 0x7fffffff;
+    TEST_ASSERT(test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false), "walker");
+    TEST_YIELD_UNTIL((test_dying_parked(&g_fw) && g_client.send_waiters == 2) ||
+                     test_dying_done(&g_fw));
+    bool parked = !test_dying_done(&g_fw);
+    dy_stop(&g_dy, /*job=*/false);                   // the ring has room now
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_dy) || dy_stop_parked(&g_dy));
+    spin_lock(&g_client.lock);                       // no walk mid-build: its own slot
+    u64 unsent_stopped = (u64)p9_session_n_unsent_slots(&g_client.session);
+    spin_unlock(&g_client.lock);                     // goes out under the same hold
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool walked_stopped = test_dying_done(&g_fw);
+    int  rc_stopped = g_fw_rc;
+    dy_resume(&g_dy, /*job=*/false);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    if (!test_dying_done(&g_fw)) test_dying_kill(&g_fw);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw) && test_dying_done(&g_dy));
+    bool reaped = test_dying_done(&g_fw) && test_dying_done(&g_dy);
+    if (reaped) { test_dying_reap(&g_dy); test_dying_reap(&g_fw); }
+    u64 reserved = (u64)p9_session_n_reserved_slots(&g_client.session);
+    u64 unsent_after = (u64)p9_session_n_unsent_slots(&g_client.session);
+    bool live = !g_client.dead;
+    u64 sent = g_mq.sends - sends;
+    if (reaped) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)staged, (u64)P9_SLOT_STAGED,
+        "control: the back-pressured closer's Tclunk is the one reservation, off the wire");
+    TEST_ASSERT(parked, "control: the walk parks while no reply is owed");
+    TEST_EXPECT_EQ(unsent_stopped, 0ull,
+        "the stopped closer pushed its Tclunk before it parked: no reservation off the wire");
+    TEST_ASSERT(walked_stopped,
+        "the push woke the walk, which finished while the closer was stopped");
+    TEST_EXPECT_EQ((u64)(s64)rc_stopped, 0ull, "the walk read the Rclunk and bound its fid");
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, 0ull, "the closer's Tclunk went out");
+    TEST_ASSERT(reaped, "both threads finished");
+    TEST_EXPECT_EQ(reserved, 0ull, "no slot reserved");
+    TEST_EXPECT_EQ(unsent_after, 0ull, "no unsent reservation");
+    TEST_EXPECT_EQ(sent, 2ull, "one Tclunk and one Twalk reached the wire");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// ARCH 21.12: a slot wait that meets a stop parks for it holding nothing, and
+// looks at the room again on the resume. The walk waits on a full table whose
+// one reservation is a back-pressured closer's, and is stopped (^Z): it leaves
+// the send list and sleeps on its debug_rendez. While it is stopped a clunk's
+// push wakes the closer, which pushes too, and the stopped walk sends nothing.
+// Resumed, it finds two replies owed, reads one and binds its fid. A wait that
+// ignored the stop unwound its park at once, every time, and ran on stopped.
+void test_9p_client_full_fid_slot_wait_stop_parks(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == P9_SESSION_MAX_FIDS - 1, "the table filled with bound fids");
+    u64 sends = g_mq.sends;
+
+    dy_hold_reader(true);                            // the closer parks rather than pumps
+    p9_mq_loopback_set_eagain_budget(&g_mq, 1);      // its Tclunk meets a full ring, once
+    TEST_ASSERT(dy_start(DY_CLUNK_ASYNC, 1, /*dying=*/false), "closer");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && g_client.send_waiters == 1);
+    enum p9_slot_room staged = p9_session_slot_room(&g_client.session);
+    dy_hold_reader(false);
+    g_fw_rc = 0x7fffffff;
+    TEST_ASSERT(test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false), "walker");
+    TEST_YIELD_UNTIL((test_dying_parked(&g_fw) && g_client.send_waiters == 2) ||
+                     test_dying_done(&g_fw));
+    bool parked = !test_dying_done(&g_fw);
+    dy_stop(&g_fw, /*job=*/true);                    // ^Z: the stop unwinds its park
+    TEST_YIELD_UNTIL_SOFT(dy_stop_parked(&g_fw));
+    bool stopped = dy_stop_parked(&g_fw);
+    u64 waiters_stopped = (u64)g_client.send_waiters;
+    int crc = p9_client_clunk_async(&g_client, 2);   // its push wakes the closer
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_dy) && dy_stop_parked(&g_fw));
+    bool closer_done = test_dying_done(&g_dy);
+    bool still_stopped = dy_stop_parked(&g_fw) && !test_dying_done(&g_fw);
+    enum p9_slot_room owed = p9_session_slot_room(&g_client.session);
+    u64 sent_stopped = g_mq.sends - sends;
+    dy_resume(&g_fw, /*job=*/true);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool woke = test_dying_done(&g_fw);
+    if (!woke) test_dying_kill(&g_fw);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw) && test_dying_done(&g_dy));
+    bool reaped = test_dying_done(&g_fw) && test_dying_done(&g_dy);
+    if (reaped) { test_dying_reap(&g_dy); test_dying_reap(&g_fw); }
+    u64 reserved = (u64)p9_session_n_reserved_slots(&g_client.session);
+    u64 unsent_after = (u64)p9_session_n_unsent_slots(&g_client.session);
+    bool bound = p9_session_fid_bound(&g_client.session, P9_SESSION_MAX_FIDS);
+    bool clunked = !p9_session_fid_bound(&g_client.session, 1) &&
+                   !p9_session_fid_bound(&g_client.session, 2);
+    bool live = !g_client.dead;
+    u64 sent = g_mq.sends - sends;
+    if (reaped) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)staged, (u64)P9_SLOT_STAGED,
+        "control: the back-pressured closer's Tclunk is the one reservation, off the wire");
+    TEST_ASSERT(parked, "control: the walk parks while no reply is owed");
+    TEST_ASSERT(stopped, "the stopped walk parks for the stop, on its debug_rendez");
+    TEST_EXPECT_EQ(waiters_stopped, 1ull, "it left the send list: the closer alone waits there");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "control: fid 2's Tclunk went out");
+    TEST_ASSERT(closer_done, "control: that push woke the closer, which pushed");
+    TEST_EXPECT_EQ((u64)owed, (u64)P9_SLOT_OWED, "control: both Rclunks owed, unread");
+    TEST_ASSERT(still_stopped, "the walk stays stopped with replies owed");
+    TEST_EXPECT_EQ(sent_stopped, 2ull, "the stopped walk sent nothing: two Tclunks on the wire");
+    TEST_ASSERT(woke, "the resume ends the wait");
+    TEST_EXPECT_EQ((u64)(s64)g_fw_rc, 0ull, "the resumed walk reads an owed Rclunk and binds its fid");
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, 0ull, "the closer's Tclunk went out");
+    TEST_ASSERT(reaped, "both threads finished");
+    TEST_ASSERT(bound, "the walk's fid is bound");
+    TEST_ASSERT(clunked, "fids 1 and 2 are clunked");
+    TEST_EXPECT_EQ(reserved, 0ull, "no slot reserved");
+    TEST_EXPECT_EQ(unsent_after, 0ull, "no unsent reservation");
+    TEST_EXPECT_EQ(sent, 3ull, "two Tclunks and one Twalk reached the wire");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// ARCH 21.12: the session's death ends a slot wait. The walk waits on a full
+// table behind the reader (held here) for an owed Rclunk, and the session dies:
+// the walk answers -EIO at once, having built and sent nothing. A wait that did
+// not look for the death unwound its park at once, every time, and went on
+// waiting for a reader a dead session never has.
+void test_9p_client_full_fid_slot_wait_session_death(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == P9_SESSION_MAX_FIDS - 1, "the table filled with bound fids");
+    u64 sends = g_mq.sends;
+
+    int crc = p9_client_clunk_async(&g_client, 1);   // its Rclunk is owed, unread
+    enum p9_slot_room owed = p9_session_slot_room(&g_client.session);
+    dy_hold_reader(true);                            // the walk parks behind the reader
+    g_fw_rc = 0x7fffffff;
+    TEST_ASSERT(test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false), "walker");
+    TEST_YIELD_UNTIL((test_dying_parked(&g_fw) && g_client.send_waiters == 1) ||
+                     test_dying_done(&g_fw));
+    bool parked = !test_dying_done(&g_fw);
+    p9_client_mark_devgone(&g_client);              // the session dies
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool ended = test_dying_done(&g_fw);
+    int  rc = g_fw_rc;
+    if (!ended) test_dying_kill(&g_fw);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool reaped = test_dying_done(&g_fw);
+    if (reaped) test_dying_reap(&g_fw);
+    dy_hold_reader(false);
+    bool dead = g_client.dead;
+    u64 sent = g_mq.sends - sends;
+    if (reaped) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "control: fid 1's Tclunk went out");
+    TEST_EXPECT_EQ((u64)owed, (u64)P9_SLOT_OWED, "control: the table is full, its Rclunk owed");
+    TEST_ASSERT(parked, "control: the walk parks behind the reader");
+    TEST_ASSERT(dead, "control: the session is dead");
+    TEST_ASSERT(ended, "the session's death ends the wait");
+    TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-P9_E_IO, "the walk answers -EIO");
+    TEST_ASSERT(reaped, "the walk finished");
+    TEST_EXPECT_EQ(sent, 1ull, "the walk sent nothing: only the Tclunk reached the wire");
+}
+
+// ARCH 21.12: a slot wait is killable. The walk waits on a full table behind
+// the reader (held here) for an owed Rclunk, and its Proc is killed: it answers
+// -EIO having built and sent nothing, it leaves the send list, and the table is
+// as it was. A wait that did not look for its own death parked again and again
+// for a reply it will never use.
+void test_9p_client_full_fid_slot_wait_caller_death(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill() : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == P9_SESSION_MAX_FIDS - 1, "the table filled with bound fids");
+    u64 sends = g_mq.sends;
+
+    int crc = p9_client_clunk_async(&g_client, 1);   // its Rclunk is owed, unread
+    enum p9_slot_room owed = p9_session_slot_room(&g_client.session);
+    dy_hold_reader(true);                            // the walk parks behind the reader
+    g_fw_rc = 0x7fffffff;
+    TEST_ASSERT(test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false), "walker");
+    TEST_YIELD_UNTIL((test_dying_parked(&g_fw) && g_client.send_waiters == 1) ||
+                     test_dying_done(&g_fw));
+    bool parked = !test_dying_done(&g_fw);
+    test_dying_kill(&g_fw);                          // its Proc dies
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool ended = test_dying_done(&g_fw);
+    int  rc = g_fw_rc;
+    u64  waiters = (u64)g_client.send_waiters;
+    enum p9_slot_room after = p9_session_slot_room(&g_client.session);
+    u64  sent_dead = g_mq.sends - sends;
+    dy_hold_reader(false);                           // a wait still running may read now
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    if (!test_dying_done(&g_fw)) p9_client_mark_devgone(&g_client);
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    bool reaped = test_dying_done(&g_fw);
+    if (reaped) test_dying_reap(&g_fw);
+    bool live = !g_client.dead;
+    if (reaped) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "control: fid 1's Tclunk went out");
+    TEST_EXPECT_EQ((u64)owed, (u64)P9_SLOT_OWED, "control: the table is full, its Rclunk owed");
+    TEST_ASSERT(parked, "control: the walk parks behind the reader");
+    TEST_ASSERT(ended, "the death ends the wait");
+    TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-P9_E_IO, "the dead walk answers -EIO");
+    TEST_EXPECT_EQ(waiters, 0ull, "it left the send list");
+    TEST_EXPECT_EQ((u64)after, (u64)P9_SLOT_OWED, "the table is as it was: the Rclunk still owed");
+    TEST_EXPECT_EQ(sent_dead, 1ull, "the dead walk sent nothing");
+    TEST_ASSERT(reaped, "the walk finished");
+    TEST_ASSERT(live, "the session lives");
 }
 
 // The read X waits behind the held reader with its Rread queued and is stopped
@@ -6451,6 +7395,21 @@ void test_9p_client_handoff_skips_restopped_owner(void) {
     TEST_EXPECT_EQ(end, (u64)0, "every tag freed");
 }
 
+// A Loom ring, with the buffer Burrow a test installed in it (may be NULL),
+// that a test leaves up because an op thread it left unreaped sleeps on it.
+// This suite's release frees them, after the runner's sweep. A test leaves at
+// most one and the release runs after every test; past the bound one leaks,
+// never freed under its thread.
+static struct { struct Loom *l; struct Burrow *b; } g_kept_rings[4];
+static u32 g_kept_nrings;
+
+static void p9_keep_ring(struct Loom *l, struct Burrow *b) {
+    if (g_kept_nrings == sizeof(g_kept_rings) / sizeof(g_kept_rings[0])) return;
+    g_kept_rings[g_kept_nrings].l = l;
+    g_kept_rings[g_kept_nrings].b = b;
+    g_kept_nrings++;
+}
+
 // A Loom ENTER whose pump finds the reader role held sleeps for a CQE. On a
 // shared client that reader may be another Proc's sync op, which reads only
 // until its own reply and hands the role only to sync ops. The test holds the
@@ -6498,8 +7457,11 @@ void test_9p_client_loom_enter_wakes_when_role_frees(void) {
     s64  res  = (s64)cqes[0].result;
     bool read = bkva[0] == 'h' && bkva[4] == 'o';
     bool dead = g_client.dead;
-    burrow_unref(b);
-    loom_unref(l);
+    if (g_dle.proc) p9_keep_ring(l, b);         // a thread unreaped sleeps on them
+    else {
+        burrow_unref(b);
+        loom_unref(l);
+    }
     dy_client_close();
 
     TEST_ASSERT(asleep, "the ENTER sleeps behind the held reader");
@@ -6542,6 +7504,7 @@ static int cl2_open(void) {
 }
 
 static void cl2_close(void) {
+    if (p9_ops_live()) return;                  // an op thread unreaped keeps it
     p9_client_destroy(&g_client2);
     p9_mq_loopback_destroy(&g_mq2);
 }
@@ -6595,7 +7558,7 @@ static void two_client_leg(u32 cap, struct two_client_out *o) {
     o->started = test_dying_start(&g_dle2, dle2_run, NULL, /*dead_now=*/false);
     TEST_YIELD_UNTIL_SOFT(!o->started || test_dying_done(&g_dle2));
     o->returned  = o->started && test_dying_done(&g_dle2);
-    o->kstack    = o->returned ? thread_kstack_used(g_dle2.t, NULL) : 0u;
+    o->kstack    = o->returned ? g_dle2.kstack : 0u;
     o->cq_first  = l->cq_tail;
     o->ud_first  = cqes[0].user_data;
     o->res_first = (s64)cqes[0].result;
@@ -6609,7 +7572,8 @@ static void two_client_leg(u32 cap, struct two_client_out *o) {
     o->cq_end = l->cq_tail;
     o->dead1  = g_client.dead;
     o->dead2  = g_client2.dead;
-    loom_unref(l);
+    if (g_dle2.proc) p9_keep_ring(l, NULL);     // a thread unreaped sleeps on it
+    else loom_unref(l);
 }
 
 void test_9p_client_loom_enter_reads_every_client(void) {
@@ -6713,8 +7677,9 @@ void test_9p_client_loom_enter_sees_a_sibling_submit(void) {
         cq_end = l->cq_tail;
     }
     __atomic_store_n(&g_loom_fanin_test_stall, 0u, __ATOMIC_RELEASE);
-    if (l) loom_unref(l);
-    else {
+    if (l && g_dle2.proc) p9_keep_ring(l, NULL); // a thread unreaped sleeps on it
+    else if (l) loom_unref(l);
+    else {                                      // no ring: no thread was started
         if (sp1) spoor_clunk(sp1);
         if (sp2) spoor_clunk(sp2);
     }
@@ -6779,6 +7744,112 @@ void test_9p_client_pump_ready_never_waits_inside_a_frame(void) {
                 "the op completes with the server's error");
     TEST_EXPECT_EQ((u64)kept_after, 0ULL, "nothing of the frame is left behind");
     TEST_ASSERT(!dead, "the session lives");
+}
+
+// A reply on the tag of an async clunk whose frame waits for room answers a
+// request the server never received: the demux latches the session dead and
+// the Tclunk never goes out. Applied, it would free the tag and the fid's
+// slot with the frame still to send (I-10). An async clunk registers no
+// owner, so only the tag's own record can tell. The server guesses the tag:
+// the one Tclunk in flight.
+void test_9p_client_guessed_reply_to_an_unsent_clunk_kills(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    TEST_EXPECT_EQ(dy_bind(43), 1u, "walk binds 43");
+    u64 sends = g_mq.sends;
+    dy_hold_reader(true);
+    p9_mq_loopback_set_eagain_budget(&g_mq, 1);  // the Tclunk meets a full c2s ring
+    bool started = dy_start(DY_CLUNK_ASYNC, 43, /*dying=*/false);
+    TEST_YIELD_UNTIL_SOFT(!started || test_dying_done(&g_dy) ||
+                          (test_dying_parked(&g_dy) && g_client.send_waiters == 1));
+    bool parked = started && !test_dying_done(&g_dy) && test_dying_parked(&g_dy) &&
+                  g_client.send_waiters == 1;
+    u32 unfired = p9_mq_loopback_eagain_budget(&g_mq);
+    int tag = -1;
+    struct p9_outstanding *e;
+    for (u32 t = 0; parked && (e = p9_session_next_active(&g_client.session, &t)) != NULL; t++)
+        if (e->kind == P9_TCLUNK) tag = (int)t;
+    if (tag >= 0) {
+        const u8 rclunk[7] = { 7, 0, 0, 0, (u8)P9_RCLUNK, (u8)tag, (u8)(tag >> 8) };
+        dy_inject(rclunk, (u32)sizeof(rclunk));
+    }
+    dy_hold_reader(false);
+    // Sampled at the pump that read the reply: later, a reader over this FIFO
+    // reads an empty ring as EOF, which kills the session too.
+    bool dead = false;
+    if (tag >= 0) {
+        (void)p9_client_reader_pump_ready(&g_client);
+        dead = g_client.dead;
+    }
+    bool killed = false;
+    if (started) dy_finish(&killed);
+    p9_mq_loopback_set_eagain_budget(&g_mq, 0);
+    u64  sent    = g_mq.sends - sends;
+    u32  tclunks = rec_count(P9_TCLUNK);
+    dy_client_close();
+    TEST_ASSERT(started, "premise: the clunking thread");
+    TEST_ASSERT(parked, "premise: its Tclunk parked on the full ring");
+    TEST_EXPECT_EQ((u64)unfired, 0ull, "premise: the armed EAGAIN fired");
+    TEST_ASSERT(tag >= 0, "premise: its tag, the one Tclunk's in flight");
+    TEST_ASSERT(dead, "the pump that read the reply on its tag latched the session dead");
+    TEST_ASSERT(!killed, "and ended the clunk's wait");
+    TEST_ASSERT(g_dyop.rc < 0, "the clunk failed");
+    TEST_EXPECT_EQ(sent, 0ull, "its frame never reached the wire");
+    TEST_EXPECT_EQ((u64)tclunks, 0ull, "the server saw no Tclunk");
+}
+
+// A reply on the tag of a flush(5) Tflush that waits for room answers a
+// request the server never received: the demux latches the session dead and
+// the interrupted read fails. Applied, an Rlerror would free the flush's tag
+// with the Tflush still to send (I-10), and the read's own reply would then
+// be absorbed under a flush nobody can answer. The server guesses the tag: the
+// Tflush's, recorded on the read's entry.
+void test_9p_client_note_guessed_reply_to_an_unsent_flush_kills(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    TEST_EXPECT_EQ(dy_bind(138), 1u, "walk binds 138");
+    g_rec_hold = P9_TREAD;                       // the read's own reply never comes
+    dy_hold_reader(true);
+    bool started = dy_start_noted(DY_READ, 138);
+    TEST_YIELD_UNTIL_SOFT(!started ||
+                          (test_dying_parked(&g_dy) && rec_count(P9_TREAD) == 1));
+    bool parked = started && test_dying_parked(&g_dy) && !test_dying_done(&g_dy);
+    u16 rtag = g_rec_last_tag;
+    p9_mq_loopback_set_eagain_budget(&g_mq, 1);  // the Tflush's first send meets a full ring
+    if (parked) dy_post_child_exit(g_dy.proc);
+    TEST_YIELD_UNTIL_SOFT(!parked || test_dying_done(&g_dy) ||
+                          (g_client.send_waiters == 1 && test_dying_parked(&g_dy)));
+    bool on_list = parked && g_client.send_waiters == 1 && !test_dying_done(&g_dy);
+    u32 unfired = p9_mq_loopback_eagain_budget(&g_mq);
+    struct p9_outstanding *re = on_list ? p9_session_entry(&g_client.session, rtag) : NULL;
+    int ftag = (re && re->active && re->awaiting_flush) ? (int)re->flush_tag : -1;
+    if (ftag >= 0) {
+        const u8 rlerror[11] = { 11, 0, 0, 0, (u8)P9_RLERROR,
+                                 (u8)ftag, (u8)(ftag >> 8), 5, 0, 0, 0 };
+        dy_inject(rlerror, (u32)sizeof(rlerror));
+    }
+    dy_hold_reader(false);
+    // Sampled at the pump that read the reply: later, the read becomes the
+    // reader, and over this FIFO an empty ring reads as EOF, which kills the
+    // session too.
+    bool dead = false;
+    if (ftag >= 0) {
+        (void)p9_client_reader_pump_ready(&g_client);
+        dead = g_client.dead;
+    }
+    bool killed = false;
+    if (started) dy_finish(&killed);
+    p9_mq_loopback_set_eagain_budget(&g_mq, 0);
+    g_rec_hold = 0;
+    u32  flushes = rec_count(P9_TFLUSH);
+    dy_client_close();
+    TEST_ASSERT(g_dyop.setup_ok, "premise: a Linux phenotype whose SIGCHLD is caught");
+    TEST_ASSERT(parked, "premise: the read parked behind the held reader");
+    TEST_ASSERT(on_list, "premise: interrupted, its Tflush parks on the full ring");
+    TEST_EXPECT_EQ((u64)unfired, 0ull, "premise: the armed EAGAIN fired");
+    TEST_ASSERT(ftag >= 0, "premise: the Tflush's tag, staged on the read's entry");
+    TEST_ASSERT(dead, "the pump that read the reply on the flush's tag latched the session dead");
+    TEST_ASSERT(!killed, "and ended the read's wait");
+    TEST_ASSERT(g_dyop.rc < 0, "the read failed");
+    TEST_EXPECT_EQ((u64)flushes, 0ull, "its Tflush never reached the server");
 }
 
 // #898 over a FIFO: a reply that arrived before the teardown but was never read
@@ -6884,8 +7955,7 @@ void test_9p_client_loom_sqpoll_parks_on_a_held_role(void) {
     }
     if (got) handle_put(&hh);
     if (p) {
-        p->state = PROC_STATE_ZOMBIE;
-        proc_free(p);                     // the last handle: loom_free joins the kthread
+        test_proc_free_drained(p);                     // the last handle: loom_free joins the kthread
     }
     if (sp) spoor_clunk(sp);
     dy_client_close();
@@ -6900,28 +7970,55 @@ void test_9p_client_loom_sqpoll_parks_on_a_held_role(void) {
                 "the kthread's stack fits with an IRQ on top");
 }
 
-// The runner's release, after every test (test.c). A test that fails before its
-// last lines leaves its op threads asleep in g_client, and the client and its
-// transports open. The next test's open re-inits the transport under such a
-// thread, which can then wake into the new test's client as a stale reader or
-// waiter. So every op thread still up is killed and reaped BEFORE the client
-// goes: a destroy under a sleeper frees what it sleeps on. A Loom ring a test
-// leaves alive is not seen here; the ring tests release theirs before their
-// verdicts. Returns whether anything was left up.
-bool test_9p_client_release(void);
+// The op threads the runner's sweep may find still running after their test:
+// each sleeps in g_client or g_client2, or in a Loom ENTER over them, all of
+// which this suite's release frees after the sweep has reaped it
+// (test_dying_sweep).
+bool test_9p_client_owns_thread(const struct test_dying *d) {
+    return d == &g_dy || d == &g_dyx || d == &g_dle || d == &g_dle2 || d == &g_fw;
+}
+
+// Whether an op thread is still unreaped: what it sleeps in -- a client, its
+// transport, a Loom ring -- stays up until the runner's sweep has reaped it,
+// and this suite's release frees them then.
+static bool p9_ops_live(void) {
+    return g_dy.proc || g_dyx.proc || g_dle.proc || g_dle2.proc || g_fw.proc;
+}
+
+// The sweep's second ender for those threads, whichever one: both clients
+// marked device-gone, which ends every wait on the dead latch.
+void test_9p_client_end_waits(const struct test_dying *d) {
+    (void)d;
+    p9_client_mark_devgone(&g_client);
+    p9_client_mark_devgone(&g_client2);
+}
+
+// The Loom fan-in knobs, which the runner clears with its other knobs, before
+// its sweep: a thread held at the stall is deaf to its kill and to the dead
+// latch. Returns whether either was left set.
+bool test_9p_client_release_knobs(void) {
+    bool cap   = __atomic_exchange_n(&g_loom_fanin_test_cap, 0u, __ATOMIC_ACQ_REL) != 0u;
+    bool stall = __atomic_exchange_n(&g_loom_fanin_test_stall, 0u, __ATOMIC_ACQ_REL) != 0u;
+    return cap || stall;
+}
+
+// The runner's release, after every test (test.c) and after the runner's sweep,
+// which has ended and reaped every op thread a failing test left, or stopped the
+// suite: nothing still sleeps in what this frees. A test that fails before its
+// last lines leaves the client and its transports open, and the next test's open
+// would re-init them. The rings kept for an unreaped op thread go first: freeing
+// a ring quiesces its ops in flight on a client, which a client's destroy
+// requires. Returns whether anything was left up.
 bool test_9p_client_release(void) {
-    __atomic_store_n(&g_loom_fanin_test_cap, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_loom_fanin_test_stall, 0u, __ATOMIC_RELEASE);
-    struct test_dying *ops[] = { &g_dy, &g_dyx, &g_dle, &g_dle2 };
     bool left = false;
-    for (u32 i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
-        struct test_dying *d = ops[i];
-        if (!d->t) continue;
+    for (u32 i = 0; i < g_kept_nrings; i++) {
         left = true;
-        if (!test_dying_done(d)) test_dying_kill(d);
-        test_dying_reap(d);
-        if (d->t) return true;          // it never exited: leave what it sleeps in
+        if (g_kept_rings[i].b) burrow_unref(g_kept_rings[i].b);
+        loom_unref(g_kept_rings[i].l);
+        g_kept_rings[i].l = NULL;
+        g_kept_rings[i].b = NULL;
     }
+    g_kept_nrings = 0;
     if (g_client.magic == P9_CLIENT_MAGIC) {
         left = true;
         p9_client_destroy(&g_client);
@@ -7089,4 +8186,81 @@ void test_9p_client_async_share_leaves_sync_tags(void) {
     TEST_EXPECT_EQ(end, 0ull, "free every tag");
     TEST_EXPECT_EQ((u64)async, 0ull, "and the async share");
     TEST_ASSERT(!dead, "the session stays live");
+}
+
+// A 9P renameat or link names two fids of ONE session, so Loom's RENAMEAT and
+// LINK with their second handle on another session, or on another Dev, are two
+// devices: EXDEV, as the sync rename answers (vote M15), inline, with nothing on
+// the wire -- and so are the same ops with the FIRST handle on another Dev
+// (F8). The controls are the same ops with both handles on one session, and the
+// other Dev's directory paired with itself (one device, not dev9p: EINVAL).
+void test_9p_client_loom_two_sessions_exdev(void) {
+    loom_ga_reset();
+    loom_ga_dir(0755u, 0x1234u, 0x5678u);
+    struct Spoor *root = loom_mut_open();
+    TEST_ASSERT(root != NULL, "capture client + root");
+    u32 sub_fid = P9_NOFID;
+    struct Spoor *sub = loom_walk_sub(root, &sub_fid);
+    TEST_ASSERT(sub != NULL, "a second directory of the same session");
+    TEST_ASSERT(cl2_open() == 0, "a second session");
+    struct Spoor *other = dev9p_attach_client(&g_client2, 0);
+    TEST_ASSERT(other != NULL, "the second session's root");
+    struct Spoor *rd = devramfs.attach("");
+    TEST_ASSERT(rd != NULL, "a directory of another Dev (the ramfs root)");
+    struct Loom *l = loom_create(8, 16, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    loom_install_test_handle(l, 0, root,  RIGHT_READ | RIGHT_WRITE);
+    loom_install_test_handle(l, 1, sub,   RIGHT_READ | RIGHT_WRITE);
+    loom_install_test_handle(l, 2, other, RIGHT_READ | RIGHT_WRITE);
+    loom_install_test_handle(l, 3, rd,    RIGHT_READ | RIGHT_WRITE);
+    struct Burrow *b; u8 *bkva;
+    loom_install_test_buf(l, 0, PAGE_SIZE, &b, &bkva);
+    const char *nm = "abcdef";
+    for (u32 i = 0; i < 6; i++) bkva[i] = (u8)nm[i];
+    struct Proc *who = loom_test_ident(l, 0x1234u, 0x5678u, 0);
+    if (!who) {                      // the runner releases the clients, not the ring
+        burrow_unref(b);
+        loom_unref(l);
+    }
+    TEST_ASSERT(who != NULL, "bind the owner");
+
+    DM_RENAMEAT(l, 0, "RENAMEAT, both directories in one session -> reaches the wire");
+    DM_LINK(l,     0, "LINK, both handles in one session -> reaches the wire");
+    loom_dm_leg(l, LOOM_OP_RENAMEAT, 6, 0, 3, 0, /*second handle=*/2, -(s32)T_E_XDEV,
+                "RENAMEAT into another session's directory -> -EXDEV, nothing on the wire");
+    loom_dm_leg(l, LOOM_OP_LINK, 3, 0, 0, 0, /*second handle=*/2, -(s32)T_E_XDEV,
+                "LINK naming another session's file -> -EXDEV, nothing on the wire");
+    loom_dm_leg(l, LOOM_OP_RENAMEAT, 6, 0, 3, 0, /*second handle=*/3, -(s32)T_E_XDEV,
+                "RENAMEAT into a directory of another Dev -> -EXDEV, nothing on the wire");
+
+    struct Loom *l2 = loom_create(8, 16, false);
+    TEST_ASSERT(l2 != NULL, "a ring whose first handle is the other Dev's");
+    loom_install_test_handle(l2, 0, rd,   RIGHT_READ | RIGHT_WRITE);
+    loom_install_test_handle(l2, 1, root, RIGHT_READ | RIGHT_WRITE);
+    loom_install_test_handle(l2, 2, rd,   RIGHT_READ | RIGHT_WRITE);
+    struct Burrow *b2; u8 *bkva2;
+    loom_install_test_buf(l2, 0, PAGE_SIZE, &b2, &bkva2);
+    for (u32 i = 0; i < 6; i++) bkva2[i] = (u8)nm[i];
+    loom_dm_leg(l2, LOOM_OP_RENAMEAT, 6, 0, 3, 0, /*second handle=*/1, -(s32)T_E_XDEV,
+                "RENAMEAT from another Dev's directory into this session's -> -EXDEV");
+    loom_dm_leg(l2, LOOM_OP_LINK, 3, 0, 0, 0, /*second handle=*/1, -(s32)T_E_XDEV,
+                "LINK in another Dev's directory naming this session's file -> -EXDEV");
+    loom_dm_leg(l2, LOOM_OP_RENAMEAT, 6, 0, 3, 0, /*second handle=*/2, -(s32)T_E_INVAL,
+                "RENAMEAT within the other Dev's directory -> -EINVAL (Loom drives dev9p)");
+    TEST_EXPECT_EQ((u64)l2->async_inflight, (u64)0, "nothing in flight on that ring");
+    burrow_unref(b2);
+    loom_unref(l2);
+
+    TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "every op reaped");
+    burrow_unref(b);
+    loom_unref(l);
+    spoor_clunk(rd);
+    spoor_clunk(other);
+    spoor_clunk(sub);
+    spoor_clunk(root);
+    loom_test_ident_drop(who);
+    loom_ga_reset();
+    cl2_close();
+    p9_client_destroy(&g_client);
+    p9_loopback_destroy(&g_loopback);
 }

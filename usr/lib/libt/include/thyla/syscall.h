@@ -152,6 +152,67 @@ enum {
 #define T_PTY_REG_SLAVE  1
 #define T_PTY_REG_FREE   2
 
+// HI-1 terminal ownership ABI; kernel observation and admission operations.
+// SYS_PTY_REGISTER subops 16..21: docs/HALCYON-INTERACTION-PTY-ABI.md.
+// Existing server-only subops 0..2 keep their contract. Records are little-endian
+// on the native AArch64 ABI. No padding, pointer fields or userspace bearer grant.
+#define T_PTY_INTERACTION_BIND 16u
+#define T_PTY_INTERACTION_UNBIND 17u
+#define T_PTY_INTERACTION_WATCH 18u
+#define T_PTY_INTERACTION_STATE 19u
+#define T_PTY_INTERACTION_ACK 20u
+#define T_PTY_INTERACTION_CHECK 21u
+#define T_PTY_INTERACTION_VERSION 1u
+#define T_PTY_INTERACTION_STATE_BYTES 80u
+#define T_PTY_INTERACTION_CHECK_BYTES 24u
+#define T_PTY_INTERACTION_LIVE 1u
+#define T_PTY_INTERACTION_ACKNOWLEDGED 2u
+#define T_PTY_INTERACTION_ID_MAX 0x7fffffffffffffffULL
+
+struct t_pty_interaction_state {
+    unsigned int version;
+    unsigned int flags;
+    unsigned long long binding_id;
+    unsigned long long pts_id;
+    unsigned long long foreground_epoch;
+    unsigned long long acknowledged_epoch;
+    unsigned long long revision;
+    unsigned int controlling_sid;
+    unsigned int foreground_pgid;
+    unsigned long long subject_stripes;
+    unsigned long long binder_stripes;
+    unsigned int binder_pid;
+    unsigned int reserved;
+};
+_Static_assert(sizeof(struct t_pty_interaction_state) == 80, "t_pty_interaction_state: size");
+_Static_assert(_Alignof(struct t_pty_interaction_state) == 8, "t_pty_interaction_state: alignment");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, version) == 0, "t_pty_interaction_state: version");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, flags) == 4, "t_pty_interaction_state: flags");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, binding_id) == 8, "t_pty_interaction_state: binding_id");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, pts_id) == 16, "t_pty_interaction_state: pts_id");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, foreground_epoch) == 24, "t_pty_interaction_state: foreground_epoch");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, acknowledged_epoch) == 32, "t_pty_interaction_state: acknowledged_epoch");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, revision) == 40, "t_pty_interaction_state: revision");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, controlling_sid) == 48, "t_pty_interaction_state: controlling_sid");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, foreground_pgid) == 52, "t_pty_interaction_state: foreground_pgid");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, subject_stripes) == 56, "t_pty_interaction_state: subject_stripes");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, binder_stripes) == 64, "t_pty_interaction_state: binder_stripes");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, binder_pid) == 72, "t_pty_interaction_state: binder_pid");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_state, reserved) == 76, "t_pty_interaction_state: reserved");
+
+struct t_pty_interaction_check {
+    unsigned int version;
+    unsigned int size;
+    unsigned long long expected_epoch;
+    unsigned long long subject_stripes;
+};
+_Static_assert(sizeof(struct t_pty_interaction_check) == 24, "t_pty_interaction_check: size");
+_Static_assert(_Alignof(struct t_pty_interaction_check) == 8, "t_pty_interaction_check: alignment");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_check, version) == 0, "t_pty_interaction_check: version");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_check, size) == 4, "t_pty_interaction_check: size");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_check, expected_epoch) == 8, "t_pty_interaction_check: expected_epoch");
+_Static_assert(__builtin_offsetof(struct t_pty_interaction_check, subject_stripes) == 16, "t_pty_interaction_check: subject_stripes");
+
 // SYS_TTY_SIGNAL classes (PTY-1d). TSTP (live since PTY-1f) is the
 // job-control suspend: a caught susp delivers the tty:susp note only; an
 // uncaught one on a non-orphaned foreground group takes the default STOP
@@ -276,6 +337,9 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 // children + a valid SYS_CHROOT target (a normally-opened handle is not: 9P
 // forbids Twalk from an opened fid). Access bits are ignored when set.
 #define T_OPATH    0x80u
+// A caught note may interrupt this open's wait for a peer (SYS_OPEN only; every
+// other open refuses it). Mirrors SYS_WALK_OPEN_OINTR.
+#define T_OINTR    0x2000u
 
 // Maximum single-component name length for t_walk_open (matches the
 // kernel cap; passing longer returns -1 from the syscall). 255 since the
@@ -294,8 +358,8 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 #define T_SPAWN_PERM_CONSOLE_TRUSTED   (1u << 1)
 // T_SPAWN_PERM_CONSOLE_OWNER (LS-5) records the spawned child as the console
 // OWNER -- the Proc that receives the `interrupt` note on Ctrl-C. Distinct from
-// CONSOLE_TRUSTED (it never confers console-attach, I-27); gated like
-// MAY_POST_SERVICE so trusted /sbin/login confers it on the session shell.
+// CONSOLE_TRUSTED (it never confers console-attach, I-27); gated to the session
+// factory, so trusted /sbin/login confers it on the session shell.
 #define T_SPAWN_PERM_CONSOLE_OWNER     (1u << 2)
 // T_SPAWN_PERM_CONSOLE_RENDERER (G-4) records the spawned child as the bound
 // console RENDERER (Aurora) -- the single Proc allowed to open the
@@ -307,8 +371,8 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 // T_SPAWN_PERM_SESSION_HANGUP (arm-6, IDENTITY-DESIGN §9.9.1): make the child a
 // NEW session leader + arm the kernel session hangup (on the leader's exit the
 // kernel terminates the rest of its session). Gated like MAY_POST_SERVICE. Bit
-// 5 matches SPAWN_PERM_SESSION_HANGUP; bit 4 (MAY_RAISE_PAGE_BUDGET) has no C
-// consumer and is not mirrored here. No native C caller uses this today (login
+// 5 matches SPAWN_PERM_SESSION_HANGUP; bits 4 and 10 (MAY_RAISE_PAGE_BUDGET,
+// MAY_RAISE_THREAD_BUDGET) have no C consumer and are not mirrored here. No native C caller uses this today (login
 // is Rust); mirrored for ABI lockstep.
 #define T_SPAWN_PERM_SESSION_HANGUP    (1u << 5)
 #define T_SPAWN_PERM_SEAT_MANAGER      (1u << 6)
@@ -327,6 +391,7 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 // 3.2). Ungated: SYS_SET_TRACEABLE(0) and SYS_SET_DUMPABLE(0) are already
 // self-reachable, so this only moves the seal earlier than the child could.
 #define T_SPAWN_PERM_SEAL              (1u << 9)
+#define T_SPAWN_PERM_SESSION_REGISTRY  (1u << 11)
 
 // VIVARIUM V-1b / Design D (13.10): t_sys_spawn_args.pheno_flags bits (mirror
 // SPAWN_PHENO_* in the kernel header). The phenotype itself is DECIDED FROM
@@ -352,14 +417,21 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 // tail is a struct t_sys_spawn_ext_cwd naming the cwd the child is born with,
 // resolved by the spawner as chdir resolves one (STALK-DESIGN 4.3).
 #define T_SPAWN_EXT_CWD                (1u << 0)
+// T_SPAWN_EXT_THREADS: a struct t_sys_spawn_ext_threads sets the child's thread
+// budget (ARCH 7.3.5), after the cwd tail when both are set.
+#define T_SPAWN_EXT_THREADS            (1u << 1)
 // T_SPAWN_EXT_ENV: a struct t_sys_spawn_ext_env names the child's whole
-// environment as NUL-terminated "NAME=VALUE" records (ARCH 9.7), after the
-// tails of the lower bits that are set.
+// environment as NUL-terminated "NAME=VALUE" records (ARCH 9.7), after the cwd
+// and thread tails whose bits are set.
 #define T_SPAWN_EXT_ENV                (1u << 2)
+// T_SPAWN_EXT_ACCOUNT: a struct t_sys_spawn_ext_account names the memory account the
+// child is born under, by a control handle of the spawner's, after every lower tail
+// whose bit is set.
+#define T_SPAWN_EXT_ACCOUNT            (1u << 3)
 // Every bit the kernel knows (mirror SPAWN_EXT_FLAGS_ALL); a bit outside it is
 // refused with -1. tools/check-spawn-args-mirrors.py holds the members and this
 // mask to the kernel's.
-#define T_SPAWN_EXT_FLAGS_ALL          (T_SPAWN_EXT_CWD | T_SPAWN_EXT_ENV)
+#define T_SPAWN_EXT_FLAGS_ALL          (T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT)
 
 // SYS_SPAWN_FULL_ARGV bounds — must mirror SYS_SPAWN_ARGV_MAX +
 // SYS_SPAWN_ARGV_DATA_MAX in kernel/include/thylacine/syscall.h.
@@ -477,6 +549,19 @@ _Static_assert(__builtin_offsetof(struct t_sys_spawn_ext_cwd, cwd_len) == 8,
 _Static_assert(__builtin_offsetof(struct t_sys_spawn_ext_cwd, cwd_flags) == 12,
                "t_sys_spawn_ext_cwd.cwd_flags at ABI offset 12");
 
+// The T_SPAWN_EXT_THREADS tail (mirror struct sys_spawn_ext_threads;
+// tools/check-spawn-args-mirrors.py compares the two).
+struct t_sys_spawn_ext_threads {
+    unsigned int   thread_budget;    // 0  — 1..the hard max; 0 is EINVAL
+    unsigned int   threads_flags;    // 4  — must be 0
+};
+_Static_assert(sizeof(struct t_sys_spawn_ext_threads) == 8,
+               "t_sys_spawn_ext_threads must be 8 bytes (the kernel's tail)");
+_Static_assert(__builtin_offsetof(struct t_sys_spawn_ext_threads, thread_budget) == 0,
+               "t_sys_spawn_ext_threads.thread_budget at ABI offset 0");
+_Static_assert(__builtin_offsetof(struct t_sys_spawn_ext_threads, threads_flags) == 4,
+               "t_sys_spawn_ext_threads.threads_flags at ABI offset 4");
+
 // The T_SPAWN_EXT_ENV tail (mirror struct sys_spawn_ext_env;
 // tools/check-spawn-args-mirrors.py compares the two).
 struct t_sys_spawn_ext_env {
@@ -492,6 +577,16 @@ _Static_assert(__builtin_offsetof(struct t_sys_spawn_ext_env, env_len) == 8,
                "t_sys_spawn_ext_env.env_len at ABI offset 8");
 _Static_assert(__builtin_offsetof(struct t_sys_spawn_ext_env, env_flags) == 12,
                "t_sys_spawn_ext_env.env_flags at ABI offset 12");
+
+// The T_SPAWN_EXT_ACCOUNT tail (mirror struct sys_spawn_ext_account;
+// tools/check-spawn-args-mirrors.py compares them).
+struct t_sys_spawn_ext_account {
+    unsigned int account_h;      // 0 -- the spawner's control handle
+    unsigned int account_flags;  // 4 -- must be 0
+    unsigned long incarnation;   // 8 -- the account's
+};
+_Static_assert(sizeof(struct t_sys_spawn_ext_account) == 16,
+               "t_sys_spawn_ext_account ABI: 16 bytes");
 
 // Menagerie step 5: T_SPAWN_ALLOWANCE_SET (mirror SPAWN_ALLOWANCE_SET) + the
 // hardware-allowance descriptor (mirror struct t_allowance_desc). A C caller
@@ -2005,7 +2100,8 @@ static inline long t_walk_create(long parent_fd, const char *name,
     return x0;
 }
 
-// t_fsync — durability barrier on `fd` (KOBJ_SPOOR, RIGHT_WRITE). datasync 0 =
+// t_fsync — durability barrier on `fd` (KOBJ_SPOOR, RIGHT_READ or RIGHT_WRITE;
+// a navigation handle syncs too). datasync 0 =
 // full (data + metadata), non-zero = data only. Returns 0 / -1. FS-mutation
 // foundation (IDENTITY-DESIGN.md section 9.2).
 __attribute__((always_inline))
@@ -2510,6 +2606,139 @@ static inline long t_pivot_root(long new_root_fd) {
         : "r"(x8)
         : "memory", "cc"
     );
+    return x0;
+}
+
+// The memory account call, with thyla/account.h's records; rec carries the record both
+// ways. A long handle, so T_ACCOUNT_SELF arrives sign-extended. 0 or a negated errno.
+#define T_SYS_ACCOUNT 140
+static inline long t_account(long handle, unsigned long op, void *rec, unsigned long rec_size) {
+    register long x0 __asm__("x0") = handle;
+    register long x1 __asm__("x1") = (long)op;
+    register long x2 __asm__("x2") = (long)rec;
+    register long x3 __asm__("x3") = (long)rec_size;
+    register long x8 __asm__("x8") = T_SYS_ACCOUNT;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+// Post a note at one thread of the caller's own Proc; tid 0 is the caller.
+#define T_SYS_POSTNOTE_TID 138
+static inline long t_postnote_tid(long tid, const char *name, unsigned long name_len) {
+    register long x0 __asm__("x0") = tid;
+    register long x1 __asm__("x1") = (long)name;
+    register long x2 __asm__("x2") = (long)name_len;
+    register long x8 __asm__("x8") = T_SYS_POSTNOTE_TID;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+// Write the calling Proc's row for one note. The first call makes the table
+// govern the Proc until its next exec.
+#define T_SYS_NOTE_DISPOSE 139
+#define T_NOTE_DISP_DEFAULT 0ul
+#define T_NOTE_DISP_IGNORE  1ul
+#define T_NOTE_DISP_CAUGHT  2ul
+#define T_NOTE_DISP_RESTART 1ul
+#define T_NOTE_DISP_RESETHAND 2ul
+#define T_NOTE_DISP_NODEFER 4ul
+#define T_NOTE_DISP_MASK(m) ((unsigned long)(m) << 16)
+static inline long t_note_dispose(const char *name, unsigned long name_len,
+                                  unsigned long disposition, unsigned long flags) {
+    register long x0 __asm__("x0") = (long)name;
+    register long x1 __asm__("x1") = (long)name_len;
+    register long x2 __asm__("x2") = (long)disposition;
+    register long x3 __asm__("x3") = (long)flags;
+    register long x8 __asm__("x8") = T_SYS_NOTE_DISPOSE;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+// Wait for a note under a mask of the call's own, or take one with no handler
+// (kernel syscall.h). A take word is 1 << T_NOTE_BIT_* for a family, and the
+// T_NOTE_TAKE_TTY_* rows for one note of the tty family.
+#define T_SYS_NOTE_WAIT 141
+#define T_NOTE_WAIT_SUSPEND 0ul
+#define T_NOTE_WAIT_TAKE 1ul
+#define T_NOTE_WAIT_POLL 2ul
+#define T_NOTE_WAIT_PENDING 3ul
+#define T_NOTE_TAKE_TTY_WINCH (1ul << 16)
+#define T_NOTE_TAKE_TTY_SUSP  (1ul << 17)
+#define T_NOTE_TAKE_TTY_CONT  (1ul << 18)
+#define T_NOTE_TAKE_TTY_QUIT  (1ul << 19)
+#define T_NOTE_TAKE_TTY_HUP   (1ul << 20)
+static inline long t_note_wait(unsigned long how, unsigned long set, void *record, long timeout_ns) {
+    register long x0 __asm__("x0") = (long)how;
+    register long x1 __asm__("x1") = (long)set;
+    register long x2 __asm__("x2") = (long)record;
+    register long x3 __asm__("x3") = timeout_ns;
+    register long x8 __asm__("x8") = T_SYS_NOTE_WAIT;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+#define T_SYS_SRV_REGISTRY_NEW 134
+struct t_srv_route { unsigned int name_len, reserved; unsigned char name[32]; };
+_Static_assert(sizeof(struct t_srv_route) == 40, "D7 route ABI");
+static inline long t_srv_registry_new(long source, const struct t_srv_route *routes,
+                                      unsigned long count, unsigned long flags) {
+    register long x0 __asm__("x0") = source;
+    register long x1 __asm__("x1") = (long)routes;
+    register long x2 __asm__("x2") = (long)count;
+    register long x3 __asm__("x3") = (long)flags;
+    register long x8 __asm__("x8") = T_SYS_SRV_REGISTRY_NEW;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+// Anonymous memory in the burrow window. ATTACH (eager RW) answers vaddr, -1 (a
+// bad length, no free gap, a failed map) or -ENOMEM (the page cap, the pool);
+// DETACH answers 0 or -errno; RESERVE (lazy, minted at prot) answers vaddr or
+// -errno; PROTECT answers 0 or -errno.
+// Prot bits mirror the kernel's BURROW_PROT_*; X is never a target.
+#define T_SYS_BURROW_ATTACH  37
+#define T_SYS_BURROW_DETACH  38
+#define T_SYS_BURROW_RESERVE 124
+#define T_SYS_BURROW_PROTECT 125
+#define T_BURROW_PROT_NONE   0u
+#define T_BURROW_PROT_READ   1u
+#define T_BURROW_PROT_WRITE  2u
+#define T_BURROW_PROTECT_SEAL 1u
+
+static inline long t_burrow_attach(unsigned long length) {
+    register long x0 __asm__("x0") = (long)length;
+    register long x8 __asm__("x8") = T_SYS_BURROW_ATTACH;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+static inline long t_burrow_detach(unsigned long va, unsigned long length) {
+    register long x0 __asm__("x0") = (long)va;
+    register long x1 __asm__("x1") = (long)length;
+    register long x8 __asm__("x8") = T_SYS_BURROW_DETACH;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+static inline long t_burrow_reserve(unsigned long length, unsigned long prot,
+                                    unsigned long align_log2) {
+    register long x0 __asm__("x0") = (long)length;
+    register long x1 __asm__("x1") = (long)prot;
+    register long x2 __asm__("x2") = (long)align_log2;
+    register long x8 __asm__("x8") = T_SYS_BURROW_RESERVE;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+static inline long t_burrow_protect(unsigned long va, unsigned long length,
+                                    unsigned long prot, unsigned long flags) {
+    register long x0 __asm__("x0") = (long)va;
+    register long x1 __asm__("x1") = (long)length;
+    register long x2 __asm__("x2") = (long)prot;
+    register long x3 __asm__("x3") = (long)flags;
+    register long x8 __asm__("x8") = T_SYS_BURROW_PROTECT;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
+                      : "memory", "cc");
     return x0;
 }
 

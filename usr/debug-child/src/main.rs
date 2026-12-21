@@ -34,9 +34,36 @@
 //     no syscall, so only an IRQ return can deliver a note to them. spin-tty
 //     takes `^C`'s default and dies; spin-note registers a handler that ends
 //     the loop, then writes HANDLED and exits 0.
+//   * `debug-child tick` (jc-probe's stoppable job) writes TICK to fd 1 every
+//     100 ms and reads nothing, so it holds no terminal read while it is
+//     stopped. A TICK is the job running: a driver that reads one after a
+//     point where the job was stopped knows it has resumed. `^C` ends it; so
+//     does a write that takes nothing or fails and, far past any driver's own
+//     bound, its tick limit. A terminal whose master is gone still takes
+//     writes until its ring is full, so the limit is what ends an orphan.
+//   * `debug-child fgtick` (the interactive scenarios' stoppable job) is tick
+//     mode for a driver that cannot ask the terminal who holds it. It writes
+//     FGTICK only while it leads a process group of its own and that group is
+//     the foreground group of its terminal, so a driver that reads one
+//     knows that a stop or an interrupt key typed now reaches this job. Run it
+//     alone, never in a pipeline: the shell mints a job's group from its first
+//     member's pid. In the background it writes at most the one FGTICK it had
+//     already decided on when it was stopped. It asks the terminal through
+//     the first of fd 0, 1 and 2 that reaches it: a job the shell starts in
+//     the background has a pipe on fd 0. It ends as tick mode does, and with
+//     FGNOTTY and status 2 when none of the three is a terminal of its session.
 //   * `debug-child dirty` (5g, death wins in the exit close; jc-probe drives
 //     it) leaves a small write staged on a 9P file, writes one byte to stdout
 //     (its driver's pipe) once it has, and then spins as spin mode does.
+//   * `debug-child threads` (DEBUG-FS-DESIGN 5h) spawns THREADS_SPIN threads
+//     that spin beside main, then one more, the newest, which exits at once.
+//     Main joins the newest through its clear-tid word, so the kernel has
+//     committed its exit, then sets region[0] = 1 (2 if a spawn or the join
+//     failed) and spins too. Every spinner holds SENTINEL_THREADS in x20, the
+//     region in x21 and its index in x22 (main 0, then 1..); x23 counts its
+//     loop and changes only in the loop's first instruction. region[1] is the
+//     debugger's exit flag, and region[2..] the spawned threads' tids, the
+//     newest last.
 //
 // debug-probe guarantees termination (it writes the flags + `start`, or `killgrp`
 // on any failure path), so both loops are deliberately unbounded -- the parent
@@ -50,9 +77,12 @@ extern crate alloc;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
+use core::sync::atomic::{AtomicU32, Ordering};
+use core::time::Duration;
 use libthyla_rs::fs::File;
 use libthyla_rs::io::Write;
-use libthyla_rs::{t_exits, t_write};
+use libthyla_rs::thread;
+use libthyla_rs::{t_exits, t_getpgid, t_getpid, t_tty_get_fg, t_write};
 
 // MUST match debug-probe.
 const SENTINEL_REG: u64 = 0xDEB0_DEB0;
@@ -65,6 +95,9 @@ const WATCH_VALUE: u64 = 0xDEB0_0002_CAFE_0002;
 const SENTINEL_SPIN: u64 = 0xDEB0_0003_CAFE_0003;
 // Caught mode's.
 const SENTINEL_CAUGHT: u64 = 0xDEB0_0004_CAFE_0004;
+// Threads mode's, and its spinners besides main.
+const SENTINEL_THREADS: u64 = 0xDEB0_0005_CAFE_0005;
+const THREADS_SPIN: usize = 2;
 
 // The 8a-2b breakpoint landmark: debug-probe arms a HW breakpoint at this
 // function's entry (its VA is pinned in x22 during the park loop, so the debugger
@@ -164,6 +197,76 @@ fn spin_caught(ptr: *mut u64) -> ! {
 // The pty modes (ARCH 8.8.3, #964). MUST match jc-probe.
 const SPIN_READY: &[u8] = b"SPINNING\n";
 const SPIN_HANDLED: &[u8] = b"HANDLED\n";
+const TICK_MARK: &[u8] = b"TICK\n";
+const TICK_EVERY: Duration = Duration::from_millis(100);
+/// 60 s of ticks: past jc-probe's watchdog, so the limit never ends the job
+/// inside the ladder, and short enough that an abandoned one does not linger.
+const TICK_LIMIT: u32 = 600;
+
+fn tick() -> ! {
+    for _ in 0..TICK_LIMIT {
+        // SAFETY: SVC wrapper; TICK_MARK is a valid static buffer.
+        if unsafe { t_write(1, TICK_MARK.as_ptr(), TICK_MARK.len()) } <= 0 {
+            break;
+        }
+        let _ = libthyla_rs::time::sleep(TICK_EVERY);
+    }
+    // SAFETY: `!`-returning SVC.
+    unsafe { t_exits(0) }
+}
+
+// The scenarios' token and refusal. MUST match tools/interactive/lib.exp.
+const FGTICK_MARK: &[u8] = b"FGTICK\n";
+const FGTICK_NOTTY: &[u8] = b"FGNOTTY\n";
+
+// The terminal's foreground group, or a negative errno when no standard fd
+// reaches a terminal of this session. A slave answers only members of its
+// session, so a slave that answers is the controlling terminal; a master would
+// answer anyone, and a job has none on fd 0-2. The kernel wants read rights on
+// the fd it is asked through, which the terminal fds a job inherits carry.
+fn terminal_fg() -> i64 {
+    let mut fg = -1;
+    for fd in 0..3 {
+        // SAFETY: SVC wrapper.
+        fg = unsafe { t_tty_get_fg(fd) };
+        if fg >= 0 {
+            break;
+        }
+    }
+    fg
+}
+
+fn fgtick() -> ! {
+    // SAFETY: SVC wrapper.
+    let me = unsafe { t_getpid() };
+    for _ in 0..TICK_LIMIT {
+        // The shell puts a job in its group only after the spawn has returned,
+        // so this process starts in the shell's group, which holds the
+        // terminal: "my group is the foreground group" is true before the
+        // handoff, false in the middle of it, and true again after. The group
+        // is read every time and must be this process's own, which it is only
+        // from the middle on.
+        // SAFETY: SVC wrapper; 0 names the caller.
+        let (own, fg) = (unsafe { t_getpgid(0) }, terminal_fg());
+        if own <= 0 || fg < 0 {
+            // SAFETY: SVC wrappers; FGTICK_NOTTY is a valid static buffer.
+            unsafe {
+                let _ = t_write(1, FGTICK_NOTTY.as_ptr(), FGTICK_NOTTY.len());
+                t_exits(2)
+            }
+        }
+        // SAFETY: SVC wrapper; FGTICK_MARK is a valid static buffer.
+        if own == me
+            && fg == own
+            && unsafe { t_write(1, FGTICK_MARK.as_ptr(), FGTICK_MARK.len()) } <= 0
+        {
+            break;
+        }
+        let _ = libthyla_rs::time::sleep(TICK_EVERY);
+    }
+    // SAFETY: `!`-returning SVC.
+    unsafe { t_exits(0) }
+}
 
 // spin-tty: the loop never traps and nothing ends it, so the only way out is a
 // note taken at an IRQ return.
@@ -210,6 +313,68 @@ fn spin_note(ptr: *mut u64) -> ! {
     }
     // SAFETY: SVC wrapper; SPIN_HANDLED is a valid static buffer.
     let _ = unsafe { t_write(1, SPIN_HANDLED.as_ptr(), SPIN_HANDLED.len()) };
+    unsafe { t_exits(0) }
+}
+
+// Threads mode (DEBUG-FS-DESIGN 5h). Each thread's frame names it in x22, so a
+// debugger reading one thread's registers can tell which thread it got; the
+// newest thread's exit leaves a tid that must have no files.
+const THREAD_STACK: usize = 16384;
+
+#[repr(C, align(16))]
+struct ThreadStacks([[u8; THREAD_STACK]; THREADS_SPIN + 1]);
+
+static mut THREAD_STACKS: ThreadStacks = ThreadStacks([[0; THREAD_STACK]; THREADS_SPIN + 1]);
+static mut THREADS_REGION: [u64; 3 + THREADS_SPIN] = [0; 3 + THREADS_SPIN];
+// The kernel clears it when the newest thread's exit commits.
+static NEWEST_TID_WORD: AtomicU32 = AtomicU32::new(0);
+
+fn threads_spin(region: *mut u64, index: u64) {
+    unsafe {
+        core::arch::asm!(
+            "mov x23, #0",
+            "2:",
+            "add x23, x23, #1",
+            "ldr x10, [x21, #8]",  // region[1]: the debugger's exit flag
+            "cbz x10, 2b",
+            in("x20") SENTINEL_THREADS,
+            in("x21") region,
+            in("x22") index,
+            out("x10") _,
+            out("x23") _,
+        );
+    }
+}
+
+extern "C" fn threads_entry(index: u64) -> ! {
+    if index as usize > THREADS_SPIN {
+        thread::set_tid_address(&NEWEST_TID_WORD);
+        thread::exit_self();
+    }
+    threads_spin(core::ptr::addr_of_mut!(THREADS_REGION) as *mut u64, index);
+    thread::exit_self();
+}
+
+fn threads() -> ! {
+    let region = core::ptr::addr_of_mut!(THREADS_REGION) as *mut u64;
+    let stacks = core::ptr::addr_of_mut!(THREAD_STACKS) as *mut u8;
+    NEWEST_TID_WORD.store(u32::MAX, Ordering::Release);
+    let mut ok = true;
+    for index in 1..=THREADS_SPIN + 1 {
+        // SAFETY: each thread gets its own stack, whose top is 16-aligned; the
+        // entry takes one u64 and never returns.
+        let top = unsafe { stacks.add(index * THREAD_STACK) } as u64;
+        match unsafe { thread::spawn_raw((threads_entry as extern "C" fn(u64) -> !) as usize as u64, top, index as u64, 0) } {
+            Ok(tid) => unsafe { core::ptr::write_volatile(region.add(1 + index), tid as u64) },
+            Err(_) => ok = false,
+        }
+    }
+    if ok && thread::join_tid(&NEWEST_TID_WORD, u32::MAX, Some(Duration::from_secs(10))).is_err() {
+        ok = false;
+    }
+    unsafe { core::ptr::write_volatile(region, if ok { 1 } else { 2 }) };
+    threads_spin(region, 0);
+    yield_now();
     unsafe { t_exits(0) }
 }
 
@@ -269,11 +434,20 @@ pub extern "C" fn rs_main() -> i64 {
     if libthyla_rs::env::args().operands().next() == Some(&b"dirty"[..]) {
         dirty(ptr);
     }
+    if libthyla_rs::env::args().operands().next() == Some(&b"tick"[..]) {
+        tick();
+    }
+    if libthyla_rs::env::args().operands().next() == Some(&b"fgtick"[..]) {
+        fgtick();
+    }
     if libthyla_rs::env::args().operands().next() == Some(&b"spin-tty"[..]) {
         spin_tty(ptr);
     }
     if libthyla_rs::env::args().operands().next() == Some(&b"spin-note"[..]) {
         spin_note(ptr);
+    }
+    if libthyla_rs::env::args().operands().next() == Some(&b"threads"[..]) {
+        threads();
     }
     let bp = (bp_landmark as extern "C" fn()) as usize as u64;
 

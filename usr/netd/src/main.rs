@@ -44,7 +44,7 @@ use libdriver::resource::BoundResources;
 use libdriver::{DeviceId, Error};
 use libthyla_rs::io::Write;
 use libthyla_rs::time::{sleep, Duration, Instant};
-use libthyla_rs::{t_close, t_poll, t_srv_accept, TPollFd, T_POLLHUP, T_POLLIN};
+use libthyla_rs::{t_close, t_poll, t_srv_accept, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL};
 use netdev::{VirtioNetPci, MAX_FRAME};
 
 mod ndb;
@@ -579,8 +579,8 @@ impl Driver for NetD {
 
             // Deliver any deferred accepts whose inbound call has landed: rebind
             // the blocked listen fid onto the accepted connection's ctl and send
-            // the held Rlopen (NET-DESIGN 3.4 server side). A write failure means
-            // the issuing session died -> tear that connection down.
+            // the held Rlopen (NET-DESIGN 3.4 server side). A reply that cannot be
+            // built tears that connection down.
             for d in net.poll_accepts() {
                 match conns.iter().position(|c| c.handle() == d.conn_id()) {
                     Some(idx) => {
@@ -598,8 +598,8 @@ impl Driver for NetD {
 
             // Deliver any deferred cs/dns reads whose DNS query resolved (net-4b)
             // + any blocking `data` reads whose bytes arrived (net-6a): send the
-            // held Rread. A write failure means the issuing session died -> tear
-            // it down. Iterate backward so a remove() does not shift an unvisited
+            // held Rread. A reply that cannot be built tears that connection
+            // down. Iterate backward so a remove() does not shift an unvisited
             // lower index. The `||` short-circuits, so poll_data never runs on a
             // conn poll_dns already condemned.
             {
@@ -653,9 +653,13 @@ impl Driver for NetD {
                     .clamp(IDLE_POLL_MIN_MS, IDLE_POLL_MAX_MS)
             };
 
+            // The listener is asked about only while there is room to accept:
+            // at a full pool a waiting connect would keep it readable with the
+            // accept skipped, and every poll would return at once.
+            let room = conns.len() < server::MAX_CONNS;
             pollfds[0] = TPollFd {
                 fd: listener as i32,
-                events: T_POLLIN,
+                events: if room { T_POLLIN } else { 0 },
                 revents: 0,
             };
             let nc = conns.len().min(server::MAX_CONNS);
@@ -680,7 +684,7 @@ impl Driver for NetD {
 
             // Accept a new connection (one per tick is enough; the listener
             // re-fires next iteration if more are pending).
-            if pollfds[0].revents & T_POLLIN != 0 && conns.len() < server::MAX_CONNS {
+            if room && pollfds[0].revents & T_POLLIN != 0 {
                 let h = unsafe { t_srv_accept(listener) };
                 if h >= 0 {
                     conns.push(server::Conn::new(h));
@@ -694,13 +698,15 @@ impl Driver for NetD {
             while i > 0 {
                 i -= 1;
                 let pf = pollfds[1 + i];
-                let mut close = false;
-                if pf.revents & T_POLLIN != 0 && !conns[i].service(&mut net) {
-                    close = true;
+                // A peer that hung up still has every request it sent run, read to its end
+                // (the read finds 0 after its bytes), but no listen open of its waits for a
+                // call; only a bad handle goes at once.
+                if pf.revents & (T_POLLHUP | T_POLLERR) != 0 {
+                    conns[i].hung_up(&mut net);
                 }
-                if pf.revents & T_POLLHUP != 0 {
-                    close = true;
-                }
+                let close = pf.revents & T_POLLNVAL != 0
+                    || (pf.revents & (T_POLLIN | T_POLLHUP | T_POLLERR) != 0
+                        && !conns[i].service(&mut net));
                 if close {
                     // Drop this session's connection refs before the Conn dies,
                     // so any /net/tcp/N/ it alone held open is freed (the only

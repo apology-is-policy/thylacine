@@ -16,6 +16,13 @@
 // blocker re-samples the ring and sleeps again if another waiter got there
 // first (specs/pipe.tla NoStuckReader / NoStuckWriter, multi-waiter form).
 //
+// One more list, `room_list`, holds only the 9P transport's room hooks
+// (pipe_frame_fits, vote M66): a mount's back-pressured frame waits there,
+// and only what frees room or fails the next write walks it -- a read that
+// drains bytes, a close, the hang-up -- never a write, so a frame waiting for
+// room sleeps through the stream it is queued behind (Plan 9's Queue keeps
+// its writers on q->wr apart from its readers on q->rr the same way).
+//
 // Why not a Rendez per direction on the ring: `sleep()` is single-waiter and
 // EXTINCTS on a second sleeper (sched.c). The ring's two Rendez were sound
 // while a pipe had one reader and one writer -- the in-kernel uses of
@@ -55,6 +62,9 @@ struct pipe_ring {
     bool                      write_eof;      // write end closed or hung up → reads return 0 (EOF) after drain
     spin_lock_t               lock;           // protects count/head/tail/{read,write}_eof
     struct poll_waiter_list   poll_list;      // every waiter: pollers AND blocked readers/writers
+    struct poll_deferred      poll_owed;      // poll_list's walk, owed past a 9P client's lock
+    struct poll_waiter_list   room_list;      // the 9P transport's room hooks: walked by drains + EOFs
+    struct poll_deferred      room_owed;      // room_list's walk, owed like poll_owed
     u8                        buf[PIPE_BUF_SIZE];
 };
 
@@ -64,8 +74,10 @@ struct pipe_endpoint {
     bool               is_read_end;
 };
 
-// 56 bytes header — derived layout (was 88 while the ring carried a Rendez
-// per direction; the two 16-byte Rendez left with the multi-waiter rewrite):
+// 152 bytes header — derived layout (was 88 while the ring carried a Rendez
+// per direction; the two 16-byte Rendez left with the multi-waiter rewrite,
+// the deferred-walk record came in after the hook list, and the room list and
+// its record after that):
 //   offset  0:  u32  magic           (4)
 //   offset  4:  int  ref             (4)
 //   offset  8:  size_t count         (8)
@@ -76,9 +88,12 @@ struct pipe_endpoint {
 //   offset 34-35: pad
 //   offset 36:  spin_lock_t lock     (4; u32)
 //   offset 40:  struct poll_waiter_list poll_list  (16: spin_lock+pad+ptr)
-//   offset 56:  u8 buf[PIPE_BUF_SIZE]
-_Static_assert(sizeof(struct pipe_ring) == 56 + PIPE_BUF_SIZE,
-               "pipe_ring size pinned (56-byte header + 4 KiB buf)");
+//   offset 56:  struct poll_deferred poll_owed     (40: 5 pointers)
+//   offset 96:  struct poll_waiter_list room_list  (16)
+//   offset 112: struct poll_deferred room_owed     (40)
+//   offset 152: u8 buf[PIPE_BUF_SIZE]
+_Static_assert(sizeof(struct pipe_ring) == 152 + PIPE_BUF_SIZE,
+               "pipe_ring size pinned (152-byte header + 4 KiB buf)");
 
 // The ring is ~4 KiB — above the SLUB max-object threshold, so kmalloc
 // routes it through alloc_pages (same path the p9_client uses). The
@@ -158,6 +173,32 @@ static struct pipe_endpoint *priv_of(struct Spoor *c) {
     }
     return p;
 }
+
+#ifdef KERNEL_TESTS
+u32 pipe_poll_hooks_for_test(struct Spoor *end) {
+    struct pipe_endpoint *p = priv_of(end);
+    return p ? poll_waiter_list_count_for_test(&p->ring->poll_list) : 0u;
+}
+
+u32 pipe_room_hooks_for_test(struct Spoor *end) {
+    struct pipe_endpoint *p = priv_of(end);
+    return p ? poll_waiter_list_count_for_test(&p->ring->room_list) : 0u;
+}
+
+int pipe_ring_refs_for_test(struct Spoor *end) {
+    struct pipe_endpoint *p = priv_of(end);
+    return p ? __atomic_load_n(&p->ring->ref, __ATOMIC_RELAXED) : -1;
+}
+
+u32 pipe_bytes_for_test(struct Spoor *end) {
+    struct pipe_endpoint *p = priv_of(end);
+    if (!p) return 0u;
+    spin_lock(&p->ring->lock);
+    u32 n = (u32)p->ring->count;
+    spin_unlock(&p->ring->lock);
+    return n;
+}
+#endif
 
 static void devpipe_reset(void)    { /* no-op */ }
 static void devpipe_shutdown(void) { /* no-op */ }
@@ -288,6 +329,47 @@ static int pipe_block_locked(struct pipe_ring *r) {
     return rc;
 }
 
+// R15 F234 close: atomic decrement under ACQ_REL ordering. Without atomics,
+// concurrent close of two endpoints on two CPUs would race on r->ref →
+// lost-update or both-see-zero hazards. fetch_sub returns PRE; pre == 1 means
+// this was the last reference (post == 0) and owns the free. pre <= 0 is the
+// underflow diagnostic case.
+static void pipe_ring_unref(struct pipe_ring *r) {
+    int pre = __atomic_fetch_sub(&r->ref, 1, __ATOMIC_ACQ_REL);
+    if (pre <= 0) {
+        extinction("pipe: ring refcount underflow");
+    }
+    if (pre == 1) {
+        r->magic = 0;       // UAF defense — readers see magic clobber
+        kfree(r);
+        __atomic_fetch_add(&g_pipe_freed, 1u, __ATOMIC_RELAXED);
+    }
+}
+
+// The ring's write end is a 9P transport's tx, written and hung up under the
+// client's c->lock, so a ring walk can be owed past it (poll.h); the owed walk
+// holds a ring reference until it ends. A ring at zero is being freed by its
+// last close: no end is open, so nothing polls it.
+static bool pipe_defer_tryget(void *owner) {
+    struct pipe_ring *r = owner;
+    int ref = __atomic_load_n(&r->ref, __ATOMIC_RELAXED);
+    while (ref > 0) {
+        if (__atomic_compare_exchange_n(&r->ref, &ref, ref + 1, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return true;
+    }
+    return false;
+}
+
+static void pipe_defer_put(void *owner) {
+    pipe_ring_unref(owner);
+}
+
+static const struct poll_defer_ops g_pipe_defer_ops = {
+    .tryget = pipe_defer_tryget,
+    .put    = pipe_defer_put,
+};
+
 static int devpipe_close(struct Spoor *c) {
     struct pipe_endpoint *p = priv_of(c);
     if (!p) return 0;
@@ -308,25 +390,12 @@ static int devpipe_close(struct Spoor *c) {
     if (p->is_read_end) r->read_eof  = true;
     else                r->write_eof = true;
     spin_unlock(&r->lock);
-    poll_waiter_list_wake(&r->poll_list);
+    poll_wake_deferred(&r->poll_owed);
+    poll_wake_deferred(&r->room_owed);   // the next write fails at once
 
     // Drop this endpoint's ring ref. When both endpoints have been
-    // closed, the ring is freed.
-    //
-    // R15 F234 close: atomic decrement under ACQ_REL ordering. Without
-    // atomics, concurrent close of two endpoints on two CPUs would
-    // race on r->ref → lost-update or both-see-zero hazards. fetch_sub
-    // returns PRE; pre == 1 means we were the last endpoint (post == 0)
-    // and own the free. pre <= 0 is the underflow diagnostic case.
-    int pre = __atomic_fetch_sub(&r->ref, 1, __ATOMIC_ACQ_REL);
-    if (pre <= 0) {
-        extinction("pipe: ring refcount underflow");
-    }
-    if (pre == 1) {
-        r->magic = 0;       // UAF defense — readers see magic clobber
-        kfree(r);
-        __atomic_fetch_add(&g_pipe_freed, 1u, __ATOMIC_RELAXED);
-    }
+    // closed, and no owed walk holds it, the ring is freed.
+    pipe_ring_unref(r);
     // Free the endpoint priv. The Spoor's aux is now dangling — caller
     // must not dereference c after spoor_clunk returns, which spoor.c
     // documents as the contract.
@@ -346,7 +415,8 @@ bool pipe_hangup_write(struct Spoor *c) {
     spin_lock(&r->lock);
     r->write_eof = true;
     spin_unlock(&r->lock);
-    poll_waiter_list_wake(&r->poll_list);
+    poll_wake_deferred(&r->poll_owed);
+    poll_wake_deferred(&r->room_owed);   // the next write fails at once
     return true;
 }
 
@@ -382,8 +452,10 @@ static long pipe_read_common(struct Spoor *c, void *buf, long n, bool now) {
             if (got > 0) {
                 // A drained ring may have just become writable: wake every
                 // hook -- a writer blocked on full, a poller on the write
-                // end; each re-samples and filters.
-                poll_waiter_list_wake(&r->poll_list);
+                // end; each re-samples and filters -- and every frame
+                // waiting for room.
+                poll_wake_deferred(&r->poll_owed);
+                poll_wake_deferred(&r->room_owed);
             }
             return got;
         }
@@ -467,7 +539,7 @@ static long devpipe_write(struct Spoor *c, const void *buf, long n, s64 off) {
         if ((long)(PIPE_BUF_SIZE - r->count) >= n) {
             long put = ring_write(r, (const u8 *)buf, n);   // == n (it fits)
             spin_unlock(&r->lock);
-            if (put > 0) poll_waiter_list_wake(&r->poll_list);
+            if (put > 0) poll_wake_deferred(&r->poll_owed);
             return put;
         }
         spin_unlock(&r->lock);
@@ -533,7 +605,7 @@ static long devpipe_write(struct Spoor *c, const void *buf, long n, s64 off) {
             if (put > 0) {
                 // A non-empty ring has just become readable: wake every hook
                 // -- a reader blocked on empty, a poller on the read end.
-                poll_waiter_list_wake(&r->poll_list);
+                poll_wake_deferred(&r->poll_owed);
             }
             return put;
         }
@@ -592,6 +664,20 @@ static short devpipe_revents_under_lock(struct pipe_ring *r,
     // POSIX: POLLIN/POLLOUT only set when requested; POLLERR/POLLHUP/
     // POLLNVAL always returned regardless of `events`.
     return (short)((revents & (events | POLL_OUTPUT_ONLY)));
+}
+
+bool pipe_frame_fits(struct Spoor *write_end, long need, struct poll_waiter *pw) {
+    if (!write_end || write_end->dev != &devpipe) return true;
+    struct pipe_endpoint *p = priv_of(write_end);
+    if (!p || p->is_read_end || !p->ring) return true;
+    if (need > (long)PIPE_BUF_SIZE) return false;
+    struct pipe_ring *r = p->ring;
+    spin_lock(&r->lock);
+    bool fits = r->read_eof || r->write_eof ||
+                (long)(PIPE_BUF_SIZE - r->count) >= need;
+    if (pw) poll_waiter_list_register(&r->room_list, pw);
+    spin_unlock(&r->lock);
+    return fits;
 }
 
 // .poll — register-then-observe per specs/poll.tla. Takes r->lock,
@@ -662,6 +748,26 @@ void pipe_init(void) {
     g_pipe_initialized = true;
 }
 
+#ifdef KERNEL_TESTS
+// A test's count of pipe_create calls to refuse as a failed allocation would:
+// that answer is otherwise out of reach on a boot with memory to spare.
+static u32 g_pipe_fail_creates;
+
+u32 pipe_fail_creates_for_test(u32 n) {
+    return __atomic_exchange_n(&g_pipe_fail_creates, n, __ATOMIC_RELAXED);
+}
+
+static bool pipe_fail_create_now(void) {
+    u32 n = __atomic_load_n(&g_pipe_fail_creates, __ATOMIC_RELAXED);
+    while (n) {
+        if (__atomic_compare_exchange_n(&g_pipe_fail_creates, &n, n - 1, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return true;
+    }
+    return false;
+}
+#endif
+
 // =============================================================================
 // pipe_create — the one constructor.
 // =============================================================================
@@ -671,6 +777,9 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
     if (!out_read_end || !out_write_end) return -1;
     *out_read_end  = NULL;
     *out_write_end = NULL;
+#ifdef KERNEL_TESTS
+    if (pipe_fail_create_now()) return -1;
+#endif
 
     struct pipe_ring *r = kmalloc(sizeof(*r), KP_ZERO);
     if (!r) return -1;
@@ -685,6 +794,9 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
     r->write_eof = false;
     spin_lock_init(&r->lock);
     poll_waiter_list_init(&r->poll_list);
+    poll_deferred_init(&r->poll_owed, &r->poll_list, &g_pipe_defer_ops, r);
+    poll_waiter_list_init(&r->room_list);
+    poll_deferred_init(&r->room_owed, &r->room_list, &g_pipe_defer_ops, r);
     // buf[] already zero from KP_ZERO.
 
     struct pipe_endpoint *rd_priv = kmem_cache_alloc(g_endpoint_cache, KP_ZERO);
@@ -759,6 +871,7 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
     return 0;
 }
 
+#ifdef KERNEL_TESTS
 u64 pipe_total_allocated(void) {
     return __atomic_load_n(&g_pipe_allocated, __ATOMIC_RELAXED);
 }
@@ -766,3 +879,4 @@ u64 pipe_total_allocated(void) {
 u64 pipe_total_freed(void) {
     return __atomic_load_n(&g_pipe_freed, __ATOMIC_RELAXED);
 }
+#endif // KERNEL_TESTS

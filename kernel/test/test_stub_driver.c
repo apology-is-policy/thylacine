@@ -39,11 +39,6 @@
 
 #include "../../arch/arm64/uart.h"
 
-void test_stub_driver_round_trip(void);
-
-#define STUB_DRIVER_BLOB_MAX 32768
-static _Alignas(16) u8 g_stub_driver_blob[STUB_DRIVER_BLOB_MAX];
-
 struct stub_driver_args {
     const void *blob;
     size_t      size;
@@ -78,27 +73,20 @@ static void stub_driver_thunk(void *arg) {
 }
 
 void test_stub_driver_round_trip(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = devramfs_lookup("bin/stub-driver", &cpio_blob, &size);
-    if (rc != 0) {
-        uart_puts("    [skip] /bin/stub-driver not in ramfs "
-                  "(build with: tools/build.sh all)\n");
-        return;
-    }
-    TEST_ASSERT(size <= STUB_DRIVER_BLOB_MAX,
-                "stub-driver binary too large for static buffer");
-
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_stub_driver_blob[i] = src[i];
+    int rc = test_probe_stage("bin/stub-driver", &staged, &size);
+    if (rc != 0) return;
+    struct stub_driver_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     uart_puts("    /stub-driver size=");
     uart_putdec((u64)size);
     uart_puts(" → exec; driver orchestrates stratumd-stub itself\n");
 
-    struct stub_driver_args args = { .blob = g_stub_driver_blob, .size = size };
-    int pid = rfork(RFPROC, stub_driver_thunk, &args);
+    *args = (struct stub_driver_args){ .blob = staged, .size = size };
+    int pid = rfork(RFPROC, stub_driver_thunk, args);
     TEST_ASSERT(pid > 0, "rfork for /stub-driver failed");
 
     int status = -42;

@@ -12,7 +12,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md"]
 created: 2026-08-01
-updated: 2026-11-18
+updated: 2026-12-10
 ---
 ## Purpose
 
@@ -30,8 +30,17 @@ inconsistencies" (TOOLING.md §3).
   two NICs (mmio + PCI), keyboard/tablet/mouse, two GPUs, two RNGs, the 9P
   host share, and a QMP control socket.
 - Prints `==> qemu: accel=<a> cpu=<c> gic=v<n> smp=<n>` — the line
-  downstream harnesses read back rather than re-deriving.
-- Every device group is disable-able by env (`THYLACINE_NO_{NET,INPUT,GPU,QMP,SHARE}`).
+  downstream harnesses read back rather than re-deriving. Under QEMU 11.1 or
+  later with HVF and GICv2 a second line follows,
+  `==> qemu: HVF irqchip in userspace for GICv2 (QEMU <M>.<m>)`.
+- Every device group is disable-able by env (`THYLACINE_NO_{NET,INPUT,GPU,RNG,QMP,SHARE}`).
+  `THYLACINE_NO_RNG=1` (2026-10-26) drops both RNGs: on a CPU without RNDR
+  the kernel then has no strong entropy and refuses userspace (vote 18),
+  which is the boot `tools/test-fault.sh no_entropy` makes. Like
+  `THYLACINE_NO_GPU`, it moves every PCI function after `rng_pci0` up a slot,
+  which puts the IRQ-claiming sound function on the NIC's INTx line (slot 5);
+  that matters only where INTx is used (`THYLACINE_ITS=off`), and
+  `THYLACINE_NO_AUDIO=1` avoids it there.
 - `THYLACINE_POOL_BLKDEBUG=<config>` puts QEMU's blkdebug filter under the
   pool drive, so the config's I/O errors (one bad sector, say) reach
   stratumd's virtio-blk driver; run-vm says so when it boots. Pair it with
@@ -88,9 +97,24 @@ Hence the deliberate `gpu0`/`gpu-mmio0` and `kbd-pci0`/`kbd0` pairs.
 
 | | accel | `-cpu` | GIC | Why |
 |---|---|---|---|---|
-| default on Apple Silicon | `hvf` | `host` | v2 | HVF's emulated GICv3 distributor MMIO trips an `isv` data-abort assert; the GICv2 MMIO CPU interface is the HVF enabler (Lazarus W2) |
+| default on Apple Silicon | `hvf` | `host` | v2 | the configuration the HVF scenario fleet was measured on (Lazarus W2). `THYLACINE_GIC=3` works under HVF too since 2026-11-10: the `isv` assert once blamed on QEMU's emulated GICv3 was a post-indexed store in the kernel's own GIC bring-up ([[sub-kernel-gic]]). QEMU 11.1+ offers v2 only with its userspace irqchip, which the launcher asks for (`-accel hvf,kernel-irqchip=off`) -- see below |
 | Linux on ARM silicon | `kvm` | `host` | `host` | the guest GIC is the in-kernel one matching the actual silicon |
 | fallback / compat | `tcg` | `max` | v3 | full ISA incl. RNDR; v3 is QEMU-virt's modern default |
+
+**QEMU 11.1 changed HVF's irqchip default.** It puts the GIC in the host
+kernel (Apple's vGIC, GICv3 only) and refuses a GICv2 machine there ("HVF does
+not support GICv2 emulation"). The userspace irqchip still offers v2, and only
+the `-accel` spelling can ask for it, which cannot be combined with the
+machine's `accel=`. So under HVF with GICv2 the launcher asks `qemu-system-aarch64
+--version` just before the exec -- after every refusal, so a refused launch never
+runs QEMU -- and on 11.1 or later passes `-accel hvf,kernel-irqchip=off` and drops
+`accel=` from `-machine`; older QEMU keeps the old line byte for byte (operator
+vote 155, 2026-11-19). The GICv3 in-kernel arm was tried on 11.1.3 with main's
+kernel, which does not carry the GIC bring-up fix of 2026-11-10 (the `isv`
+assert on QEMU's own GICv3 was the kernel's post-indexed store,
+[[sub-kernel-gic]]): that boot asserted `isv` in QEMU's `hvf_handle_exception`.
+A kernel with the fix boots there: on 2026-11-10 (m3) a GICv3 machine on
+11.1.3's in-kernel GIC ran the MSI tests green over its v2m frame.
 
 **The third row's GIC entry is a different *kind* of choice from the other
 two.** Both emulated arms name a version; the hardware arm names *the host's*,
@@ -110,7 +134,8 @@ the launcher still works on a non-Apple box. The kernel autodetects v2-vs-v3
 from the DTB, so neither choice is baked into the guest. Under HVF the guest
 sees Apple cores, which have LSE+PAC+BTI but **not** FEAT_RNG/RNDR — which
 is precisely why the kernel CSPRNG seeds from virtio-rng (Lazarus W3): one
-software path on every target.
+software path on every target. An HVF boot without it refuses userspace
+(vote 18, [[sub-kernel-boot-sequence]]).
 
 **The `nowatchpoint` token, and why its ABSENCE is the safe default.** QEMU
 TCG programs `DBGWVR`/`DBGWCR` but never raises EC 0x34; a guest thread that
@@ -171,6 +196,60 @@ so the documented way to turn the feature off would have been inert on arrival.
 it — the VNC client must land on `gpu0`'s head. `cocoa` keeps the canonical
 device set because its View menu switches consoles interactively.
 
+**The launcher declares what it attached, one word per instance (vote 17,
+2026-10-22).** QEMU's virt machine always has thirty-two virtio-mmio slots and
+an empty one reads DeviceID 0, and a PCI scan or a DTB read can miss a device
+the same way, so the guest cannot tell a device that was never attached from
+one it failed to see -- only the launcher knows. Just before `exec`, the script
+walks every `-device` and `-virtfs` argument it is about to pass (the extra
+arguments, the two rng devices and the host share included; the long `--`
+forms and a leading `driver=` too) and appends one bootargs word per device.
+It refuses, before QEMU starts, extra arguments that would attach a device any
+other way -- `-drive` without `if=none` or `if=pflash`, `-hd[a-d]`, `-cdrom`,
+`-nic` and `-net` other than `none`, a JSON `-device`, or one whose driver
+follows another key -- since it could not declare what they attach. The
+words: `thylacine.virtio-<kind>` for a virtio-mmio device and
+`thylacine.virtio-pci-<kind>` for a virtio PCI function, the kind naming the
+virtio DeviceID rather than the model (keyboard, mouse, tablet, multitouch and
+input-host are `input`; gpu-gl and gpu-rutabaga are `gpu`; a `-transitional`
+suffix is dropped), and `thylacine.virtio-pci-9p` for the `-virtfs` share.
+Then `thylacine.smp` for more than one CPU, and `thylacine.msi` when the
+launcher knows the machine has an MSI controller: GICv2 always carries a v2m
+frame, and GICv3 under TCG an ITS unless `its=off`. Under hvf with `its=auto`
+a GICv3 machine has one either way (since 2026-11-10): QEMU's own GICv3 brings
+the ITS, and Apple's in-kernel one, which QEMU 11.1 uses and which has no ITS,
+makes the machine add the v2m frame. Under KVM, and under hvf with `its=on`,
+the ITS depends on the host, which the launcher cannot see, so nothing is
+declared. `--no-share` now drops the share: it used to empty an
+array the default then refilled, so every boot that passed it, `tools/test.sh`'s
+included, carried the 9P function anyway. The words are derived from the arguments, not
+written beside them, so dropping a device -- `THYLACINE_NO_NET=1`, a missing
+`disk.img`, the vnc display's dropped MMIO GPU -- drops its word with it. The
+kernel tests FAIL on what is declared and absent, and on what is present and
+undeclared, and count a skip on what is undeclared and absent
+([[sub-substrate-kernel-suite]]); `tools/test.sh` mirrors the same rules from
+its own environment ([[sub-substrate-gates]]). Every other token is appended
+before the walk, so a userspace reader with a short buffer (aurora and
+debug-probe read 256 bytes) still finds its own word where it was. Six of
+those are test levers. `THYLACINE_TEST_LATCH_DEAD=1` appends
+`thylacine.test-latch-dead`, which a test-mode tapestryd reads to arm the GPU
+broker's dead-engine latch ([[sub-lictor]]; the gate is
+`tools/interactive/ls-gpu-dead.exp`). `THYLACINE_TEST_LATCH_CHAINED=1` appends
+`thylacine.test-latch-chained`, which has the broker make the next two trusted
+takeovers wait twice in series (`tools/interactive/ls-graphical-sak-chained.exp`).
+`THYLACINE_TEST_LATCH_RESTORE=1` appends `thylacine.test-latch-restore`, which has the
+broker refuse the next trusted episode's rebind of the compositor's frame
+(`tools/interactive/ls-graphical-sak-blank.exp`). `THYLACINE_TEST_GPU_SEVER=1` appends
+`thylacine.test-gpu-sever`, which has a test-mode tapestryd lose its own transport to
+the broker at the create of a 61x53 surface, so its GPU client latches failed
+(`tools/interactive/ls-gpu-sever.exp`).
+`THYLACINE_TEST_SEAT_START=1` appends
+`thylacine.test-seat-start`, which holds a test-mode halcyond at each window of
+session start a chord can land in and has tapestryd refuse the first Reserve
+(`tools/interactive/ls-graphical-sak-start.exp`). `THYLACINE_TEST_SEAT_UNREAD=1` appends
+`thylacine.test-seat-unread`, which fails the same owner with its first Join unread
+(`tools/interactive/ls-graphical-sak-unread.exp`).
+
 ## Data structures
 
 None. The script's state is bash arrays expanded with the
@@ -204,6 +283,18 @@ HVF boots far faster than TCG; the 90 s default timeout in `test.sh` is
 sized for the slower TCG compat run. Idle cost under HVF was the subject of
 #299/#890 (the tickless work) — a never-stopped tick showed 332% idle.
 
+**QEMU 10.x's HVF will not sleep a short WFI** (measured 2026-11-18/19,
+work/nov03-mm1/ih5 and qab). `hvf_wfi` in 10.0.2 (QEMU's ARM HVF backend)
+returns at once when the guest's virtual timer is due in under 2 ms, so the
+guest idle loop re-parks and re-traps until each deadline it is awake near:
+on the ci image ~19-30k early WFI exits a second, 98% of them near a deadline,
+1.5% real IRQs. That was most of the ci image's 8-13% idle floor; the 4 ms
+tickless backstop, Lictor's 100 Hz loop and the 4 ms input poll set how often
+a CPU is awake near a deadline (switching all three off: 9.4% -> 1.8%). QEMU
+11.1 halts the vCPU and wakes it with a host timer at the deadline: the same
+image idles at 4.9% against 13.4% on 10.0.2, alternated in one lease, with
+early exits down from ~307k to ~1.8k per 10 s.
+
 ## Prosecution
 
 - The two-scan-direction pool/disk split depends on QEMU's reverse-order
@@ -235,6 +326,45 @@ sized for the slower TCG compat run. Idle cost under HVF was the subject of
 
 ## Caveats
 
+- **The Mac app's display is two modes on one backend** (2026-11-11).
+  `THYLACINE_DISPLAY=dbus` and `=app` both run `-display dbus,p2p=on` (no GL)
+  and drop `gpu-mmio0`, so gpu0 is console 0: the console a D-Bus client
+  registers its listener on. `dbus` is testing-hybrid (serial live, no token);
+  `app` emits `thylacine.display=gpu`. QEMU opens no window in either. A
+  client attaches by handing one end of a socket pair over QMP (`getfd`, then
+  `add_client` with protocol `@dbus-display`); the scanout stays the guest's
+  2D resource, so QMP `screendump` reads the picture the client is given.
+  `gpu-headless` with a `-display` in `THYLACINE_QEMU_EXTRA` is not a
+  substitute: it keeps `gpu-mmio0`, which takes console 0. The modes need a
+  QEMU built with the D-Bus display (`--enable-dbus-display`). The Mac app
+  keeps the monitor it attaches through for as long as it runs, and a monitor
+  serves one client at a time: it is attached to `build/qmp-gate.sock`, and
+  the tools' default, `build/qmp.sock`, stays theirs ([[sub-macrunner-app]]).
+- **`app` alone binds the tablet to the display** (2026-11-12):
+  `virtio-tablet-pci,...,display=gpu0,head=0`, declared after gpu0 because a
+  bind to a display that does not exist yet fails without a word. In that
+  posture gpu0 is one PCI slot lower than in the others and the tablet one
+  higher (NIC 1, keyboard 2, gpu0 3, tablet 4); the NIC, the sound card and
+  the GPU stay on three INTx lines. The Mac app addresses its pointer events
+  to gpu0, and a console's own device takes all of an event, the place and
+  the button as one report ([[sub-macrunner-app]]). No other posture may
+  bind it: an unaddressed QMP `abs` finds no handler on a machine whose
+  tablet is bound to a display, and the gates inject unaddressed. With the
+  tablet bound to nothing, as everywhere else, an unaddressed `abs` goes to
+  the tablet and a `btn` to the pointer device whose driver came up last,
+  the mouse: a gate's injected click arrives as a place on one device and a
+  button on the other, and a console's pointer mode
+  (`qemu_input_is_absolute`, which the cocoa, VNC and D-Bus displays go by)
+  is the mouse's, relative. Measured with no guest on QEMU 10.0.2 and
+  11.1.3; cocoa itself has not been measured. Read that way the cocoa window
+  of the `gpu` posture turns relative once the guest's mouse is up
+  (`ui/cocoa.m` asks `qemu_input_is_absolute` of its console), and holds the
+  Mac's pointer from that moment if the pointer is in the window already
+  (`notifyMouseModeChange`, for the grab it took at `mouseEntered`), or
+  else from the next click in the window (`mouseUp`); nobody has looked at
+  one for it (OPEN-BUGS 2026-11-12T10:47Z).
+  `dbus`'s tablet is bound to nothing too: a run that tries the Mac app's
+  pointer uses `app`.
 - **Under cocoa, the guest's Super is the Mac's Cmd, and macOS takes some Cmd
   combos first** (2026-09-16, operator-found): Cmd+Tab (the app switcher),
   Cmd+H (Hide -- Halcyon's split), Cmd+Shift+Q (Log Out -- Halcyon's close).
@@ -242,12 +372,20 @@ sized for the slower TCG compat run. Idle cost under HVF was the subject of
   handing every key to the guest while its window has focus; macOS asks once
   for Accessibility permission for QEMU, and `THYLACINE_FULL_GRAB=0` opts out.
   Chosen by the operator over moving the chord plane off Super. Verified
-  present in QEMU 10.0.2.
-- **`show-cursor=on` is a STOPGAP** (same date, `THYLACINE_SHOW_CURSOR=0` opts
-  out): it draws the HOST pointer over the window because the guest draws
-  none -- tapestryd sets up the virtio-gpu cursor queue and never issues
-  `UPDATE_CURSOR`. On VNC or any non-cocoa display there is still no pointer.
-  Remove it when the guest draws its own.
+  present in QEMU 10.0.2; not yet re-verified on 11.1.
+- **QEMU 11.1.3 is verified headless only** (2026-11-19, a private copy, vote
+  150): idle, ls-gfx-throttle/quake/dosbox-input, ls-gpu-dead, ls-gfx,
+  ls-graphical-sak/-recover/-keys-overrun and tools/test.sh 2520/2520 pass.
+  The cocoa display, ls-gfx-chords and the virgl lanes have not run on it.
+- Halcyon supplies its native pointer through Lictor. Cocoa's forced host
+  pointer is off by default; `THYLACINE_SHOW_CURSOR=1` remains an explicit
+  diagnostic override for older images. `THYLACINE_DISPLAY=vnc-unix` with
+  `THYLACINE_VNC_SOCKET` provides a private capture socket, selecting gpu0 as
+  the displayed device. `vnc_capture.py --cursor-at X Y` captures the actual
+  AlphaCursor plane and records its hotspot/visible pixels beside the image.
+  Its position must come from the guest's `cursor` ctl line: QEMU VNC supplies
+  pixels but does not publish cursor position. Raw screendumps alone do not
+  prove a cursor plane was displayed.
 
 - `--snapshot` is parsed but unimplemented: it prints "not yet implemented"
   and continues. TOOLING.md §6 describes the snapshot workflow as a
@@ -278,3 +416,13 @@ INTx fallback. The boot command reports the actual ITS selection.
 network/GPU/sound functions at slots 9/13/17 or 17/9/13. All three share INTA's
 wire while the two permutations exercise BDF-derived authority independent of
 device ordering. Production defaults are unchanged.
+
+## Explicit modern MMIO transport
+
+run-vm.sh pins `-global virtio-mmio.force-legacy=false` on every host. The guest
+MMIO drivers require transport version 2; QEMU's distributor defaults need not
+match that requirement. On Linux/KVM an unchanged production image with a real
+pool failed backend initialization at version 1 (STM_EBACKEND); the modern
+property made the same image boot. The native readiness scenario then passed.
+This selects the supported emulated device contract and changes no guest driver
+or bare-metal hardware discovery. HI1-R2 in the interaction status owns evidence.

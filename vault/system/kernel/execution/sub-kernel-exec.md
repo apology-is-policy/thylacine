@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md", "docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-03
-updated: 2026-10-29
+updated: 2026-11-04
 ---
 ## Purpose
 
@@ -23,10 +23,11 @@ stack pointer. It never transitions to userspace itself — the caller does that
 
 The caller's transition is `userland_enter` for every spawn but one kind. A
 child spawned with `SPAWN_DEBUG_HELD` has its thunk call `userland_enter_held`,
-declared beside it in `exec.h` (2026-09-29, [[sub-kernel-birth-hold]]). It
-builds an EL0 frame from the entry PC and stack pointer that exec handed back,
-and parks the child in front of the first instruction until the debugger that
-launched it takes it over ([[sub-kernel-exception]] has the frame). Exec's
+declared beside it in `exec.h` (2026-09-29, [[sub-kernel-birth-hold]]). Both
+build the same EL0 frame from the entry PC and stack pointer that exec handed
+back and take the EL0-return tail over it (thread-model C7; [[sub-kernel-exception]]
+has the frame); the held one parks the child in front of the first instruction
+until the debugger that launched it takes it over. Exec's
 output is the same either way. The load is finished before the hold matters,
 which is why a held spawn can return with the image loaded and none of it
 executed, and why an exec failure still reaches the spawner as the child's exit
@@ -72,7 +73,13 @@ resolve, before the load) — and threads it to `exec_load_body`. The spawn
 wrapper `exec_setup_from_spoor` passes `p->phenotype` (the spawn thunk stamped
 it before EL0); `execve` passes a value decided into a local and never reads
 `nsp->phenotype` (see Mechanism). The resolver has a phenotype-reporting twin:
-`exec_resolve_from_namespace_ex` reports, via an optional `*pheno_out`, whether
+`exec_resolve_from_namespace_ex` reports why it failed through an optional `*errp`: the
+walk's reason (`ENOENT` only for a miss, ERRORS.md ER-2), `EACCES` for a file the mount or
+the Dev will not execute, a failing stat's errno, and `ENOEXEC` for an empty or oversized
+image. `execve` and `SYS_SPAWN_FULL_ARGV` return it; the four older spawn calls pass NULL
+and keep their flat `-1`. The PT_INTERP resolve goes through `exec_resolve_interp`, so a
+missing interpreter reads the walk's reason, as execve(2) has it. It reports,
+via an optional `*pheno_out`, whether
 the resolution walk crossed an `MPHENO_LINUX` mount (`/viv/bin`) — the
 by-location half of the decision. Only `SYS_SPAWN_FULL_ARGV` passes non-NULL;
 the plain `exec_resolve_from_namespace` passes NULL.
@@ -97,9 +104,39 @@ succeeded.
 F15). Both segment mappers return it from their allocation arms -- a creator
 that returned NULL, a refused `burrow_lazy_populate`, a refused VMA -- and
 `exec_setup_argv_body`'s segment loop and `exec_load_body`'s PT_LOAD arm pass
-it up unchanged; every other failure is still `-1`, which `sys_execve_core`
-reports as EINVAL (the tracked ENOEXEC gap). Before this a Proc that ran out
-of pool during exec was told its binary was malformed.
+it up unchanged. Before this a Proc that ran out of pool during exec was told its
+binary was malformed.
+
+**What the load says (operator vote 26, [[dec-2026-11-04-noexec]]).** `-T_E_NOEXEC` is the
+file's fault: empty or over `EXEC_FILE_MAX`, a header `elf_load` refuses, a degenerate
+segment or two sharing a page, a segment over another or over the stack, a file shorter
+than its headers say. A read that FAILED travels as `stalk_err_code` has it, because a
+shell reads `ENOEXEC` as "run this as a script" and a binary must not become a script on
+an `EIO`. `-1` is left for the caller's own bad block and a frame that would not build,
+which `sys_execve_core` reads as `EINVAL`. `exec_setup_from_spoor` stays flat for the
+spawn thunks, which have already handed back a pid.
+
+So `SYS_SPAWN_FULL_ARGV` takes its look before the rfork: `exec_image_check` reads the
+header and asks `elf_load`, at the cost of one header read per spawn. That is all it
+covers. An image with PT_INTERP passes, since its interpreter is the child's load to
+resolve, and so does one whose segments the mapper would refuse: those read a pid and exit
+1. The child's load still decides: a file can change after the look.
+
+A refused Vma is not the file's doing: `burrow_map_in` asks `vma_args_ok` first, so a NULL
+past it is the slab's and travels as `-T_E_NOMEM`. A good program whose interpreter is
+itself no image reads `T_E_LIBBAD`, Linux's `ELIBBAD`: `execve.interpreter_says_why`. A
+malformed `PT_INTERP` is the program's own fault and stays `ENOEXEC`. An image with a W+X
+segment or an executable stack reads `T_E_ACCES`, whoever's image it is: it may not run,
+which is not the same as being no image (`dec-2026-11-05-policy-refusal`). A dynamic program
+whose own segments break those rules passes here, because `elf_load` stops at its `PT_INTERP`:
+its interpreter maps it.
+
+A slab shortfall on a segment's, the stack's or its guard's Vma reads `-T_E_NOMEM` on
+both arms: `exec.vma_refused_says_enomem` walks each on the boot blob's arm and
+`exec.load_vma_refused_says_enomem` on the file's, the one `sys_execve` takes, with the
+slab's own lever, and `exec.setup_says_nomem_on_a_refused_vma` refuses at `vma_alloc`. A
+refused header buffer says ENOMEM too; it sits above the slab, so no lever drives it. The
+vDSO stays best-effort.
 `execve.load_refuses_nomem_at_the_pool_edge` parks the pool full and loads.
 
 That is worth stating as a shape rather than a fact, because it is the better
@@ -116,7 +153,9 @@ has threads — the clean-address-space test excludes the multi-thread case only
 *as a side effect* — and warned that this is "a real guarantee arrived at
 sideways ... exactly the guarantee replace-in-place removes." It did remove it,
 and two explicit checks replaced it: the exec-alone gate in the syscall's shared
-core, and a re-check of the live-peer count *inside the same critical section as
+core (since thread-model C5 not a refusal but a claim that dooms the peers and
+waits until the caller is the only live thread, [[sub-kernel-proc]]), and a
+re-check of the live-peer count *inside the same critical section as
 the swap*, which extincts if a peer appeared. The second exists because proving
 the property at the moment it matters is cheaper than asking a future reader to
 reconstruct why no peer could have appeared.
@@ -313,7 +352,7 @@ allocation.
 **Exec runs in the execing Proc's own context, before it has a second thread**,
 and the file leans on that in three places — the name stamp, the exe-path stamp,
 and the whole VMA installation, which is why `exec_setup` is the documented
-exemption from the `vma_lock` discipline ([[lock-vma]]).
+exemption from the `as->lock` discipline ([[lock-vma]]).
 
 The claim is sound but it is a *precondition*, not a check: nothing rejects an
 `exec_setup` on a Proc that already has threads. What stands in for the check is
@@ -399,7 +438,9 @@ literal now.
 On any change: that the Spoor ref ledger balances on every path — the Image
 lookup consumes a ref, the thunk keeps the borrow, and a NULL return consumed
 nothing; that the dispatch gate keeps all three conjuncts, and in particular
-that `PF_W` never becomes shareable; that the I-cache sync stays over the
+that `PF_W` never becomes shareable; that a file-backed segment's Image
+lookup passes `PF_X` as the exec class its mapping prot implies (`vma_args_ok`
+refuses an executable map of any other FILE Burrow); that the I-cache sync stays over the
 **page-rounded** span and stays ungated on `filesz > 0`, because a pure-bss
 executable segment is exactly the case that has no copied bytes; that
 `exec_read_header`'s phdr bound stays ahead of `elf_load`'s deref; that the
@@ -471,6 +512,34 @@ writes. A ninth entry added without bumping the macro would overrun the
 `AT_RANDOM` block in every process, and the assert would still pass. Correct
 today; the coupling is a comment.
 
+## AT_RANDOM is drawn before the frame, and a refused draw fails the exec (2026-10-26, vote 18)
+
+The frame's sixteen `AT_RANDOM` bytes are musl's stack-protector canary and
+mallocng's secret. `exec_build_init_stack` draws them from the kernel CSPRNG
+before it allocates the frame scratch, so a refusal has nothing to give back,
+and a refused draw fails the exec: the builder returns 0 with `*err_out` left
+at -1 and a diagnostic line (`exec: the CSPRNG refused the AT_RANDOM draw,
+bytes wanted 0x10`). execve reports that as EINVAL, its catch-all for every
+load failure but a refused allocation; a spawned child exits `fail-exec`.
+Until 2026-10-26 the draw discarded the refusal into a zeroed array, so a
+process started on an unseeded pool ran with a zero canary.
+
+The refusal is unreachable in a booted system: the boot refuses userspace on
+an unseeded pool ([[sub-kernel-boot-sequence]]) and the pool never returns to
+unseeded ([[sub-kernel-content]]). The check keeps the contract local to the
+one place that hands entropy to a new image. A test build forces it with
+`exec_random_refuse_for_test` (KERNEL_TESTS only; the production object
+carries no such symbol): `exec.at_random_refusal_fails_exec` arms it,
+releases it before any assert, and checks that the exec failed, that no frame
+page was populated, and that the same exec succeeds once released.
+
+Once copied into the frame, the bytes are scrubbed from the builder's stack
+array, and the frame's copy is scrubbed before the scratch is freed, on the
+populate-failure path too; a refused scratch allocation scrubs the stack
+array before it returns. The slab does not zero an object on free, so an
+unscrubbed copy would sit in freed memory until the object's next owner
+overwrote it.
+
 ## The segments and the stack are user-pool allocations (2026-09-23; B-1a' round-1 close)
 
 Exec's eager writable segments and its stack reservation pass exec's own
@@ -493,6 +562,14 @@ refusal is `-T_E_NOMEM` ([[sub-kernel-vma]]), `burrow_map_in` propagates it
 `-T_E_NOMEM` when the frame's populate or its `kzalloc` is refused, -1
 otherwise; 0 stays the unambiguous failed sp) carry it to `exec_load_into`
 and the blob entry.
+
+**A private image's payer is the space being built (operator vote 118,
+2026-11-13).** `map_file_backed` passes `image_lookup_or_create` the detached
+address space and its I-32 verdict, so a segment read from a file whose Dev
+does not version its content ([[sub-kernel-image]]) charges every page a fault
+mints into it to the image the exec builds, not to the caller's outgoing one.
+A load that fails destroys that space, whose drain frees the image and whose
+teardown lapses any record left ([[sub-kernel-burrow]]).
 
 ## B-1b: the 8 MiB stack and its extent in the auxv (2026-09-23)
 

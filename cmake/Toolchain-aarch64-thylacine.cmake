@@ -130,9 +130,11 @@ set(THYLACINE_TARGET_TRIPLE "aarch64-none-elf"
 #                                    no +bti needed). NOPs on ARMv8.0; active
 #                                    where start.S sets SCTLR_EL1.BT0
 #                                    (runtime-gated on FEAT_BTI).
-#   -Wno-error=missing-prototypes  — the one class still only a warning: the
-#                                    declarations it asks for are a series of
-#                                    their own, not yet on this line.
+#   -Wframe-larger-than=8192       — half a thread stack. The stack's guard is
+#                                    16 KiB of unmapped address space, so a frame
+#                                    that large could step over it if a probe were
+#                                    ever missing, and one that fits still leaves a
+#                                    thread little for the calls under it.
 #   -Werror=shorten-64-to-32       — an implicit u64 -> u32 narrowing fails the
 #                                    build (an explicit cast still compiles).
 #                                    The device number is u64 end to end and
@@ -140,8 +142,9 @@ set(THYLACINE_TARGET_TRIPLE "aarch64-none-elf"
 #                                    u64); a u32 local or parameter would
 #                                    truncate it with no other symptom.
 #   -Werror                        — every warning fails the build, with the
-#                                    tests and without (operator vote 20).
-#                                    A warning a merge or a
+#                                    tests and without (operator vote 20,
+#                                    .claude/rules/kernel-code.md "Cross-file
+#                                    declarations"). A warning a merge or a
 #                                    toolchain upgrade brings in is fixed
 #                                    where it appears, never silenced for the
 #                                    file. It reaches the fault-test and
@@ -173,6 +176,7 @@ set(THYLACINE_KERNEL_C_FLAGS
     "-fno-omit-frame-pointer"
     "-fstack-protector-strong"
     "SHELL:-Xclang -fstack-clash-protection"
+    "-Wframe-larger-than=8192"
     "-mbranch-protection=pac-ret+bti"
     "-Wall"
     "-Wextra"
@@ -180,7 +184,6 @@ set(THYLACINE_KERNEL_C_FLAGS
     "-Werror=return-type"
     "-Wstrict-prototypes"
     "-Wmissing-prototypes"
-    "-Wno-error=missing-prototypes"
     "-Wno-unused-parameter"
     "-Werror=shorten-64-to-32"
     "-std=c99"

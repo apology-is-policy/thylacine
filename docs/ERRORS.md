@@ -62,6 +62,37 @@ v1.0 forward.
    Stratum's `libstratum-9p` C ABI (where `stm_status_t` stays as-is).
    The two systems coexist at the boundary; neither subsumes the other.
 
+6. **An argument that does not fit its declared width is refused, never
+   truncated** (operator vote, 2026-10-13). Every syscall argument
+   arrives in a 64-bit register. libt's Loom wrappers declare `long` and
+   `unsigned long` and libthyla-rs's declare `u64`, so the caller's
+   whole value reaches the kernel. A handler that reads a 32-bit
+   descriptor, count, op or flags word refuses a value whose high bits
+   are set; it does not cast them away. A cast turns a caller's bug into
+   a different, successful request: an entries count of 2^32+8 would
+   make an 8-entry ring, and a descriptor of 2^32+5 would name the
+   caller's descriptor 5. A descriptor that does not fit answers
+   `-T_E_BADF`, as a descriptor that names nothing does (a handler that
+   still answers a dead descriptor with ER-3's flat -1 answers a
+   too-wide one the same way); every other argument answers
+   `-T_E_INVAL`. A handler that checks something before its descriptor
+   lookup keeps that order: the too-wide descriptor is turned into an
+   index that names nothing, and the lookup refuses it. Linux, 9front
+   and Zircon truncate instead; the C declaration there is the narrow
+   type, which libt's is not. A wrapper that declares a narrower signed
+   type sign-extends it, so a 32-bit word with bit 31 set arrives with
+   its high bits set too. A signed argument (a pid, a timeout) is
+   therefore accepted as exactly that sign-extension, and a 32-bit word
+   compared bit for bit (torpor's expected value, which pouch passes as
+   `int` and libt as `unsigned int`) in either extension. A negative
+   descriptor sentinel a handler accepts (the walk-from-root -1) is
+   compared at full width before the lookup. The sweep of 2026-10-13
+   brought every native handler under the rule, and
+   `tools/check-arg-width.py` fails the build on a narrowing cast of a
+   raw argument that no full-width check precedes. The Linux phenotype
+   keeps Linux's truncation: the vivarium narrows the words Linux
+   declares 32-bit before a native handler sees them (VIVARIUM.md).
+
 ## Errno registry
 
 The canonical source is `kernel/include/thylacine/errno.h`. The values
@@ -73,27 +104,34 @@ below are the v1.0 set; additions append (no renumbering).
 | `T_E_PERM`      | 1     | `EPERM`      | Operation not permitted (capability check failed). **DO NOT RETURN FROM A SYSCALL HANDLER** — `-1` collides with pouch's flat-error sentinel; use `T_E_ACCES` instead. The name remains for translation-from-userspace code. See errno.h for the full rationale. |
 | `T_E_NOENT`     | 2     | `ENOENT`     | No such file or namespace entry |
 | `T_E_SRCH`      | 3     | `ESRCH`      | No such process (a pid-addressed op names no live Proc; the PTY-1 `setpgid`/`getsid` contour; `SYS_POSTNOTE` to a pid nobody holds) |
-| `T_E_INTR`      | 4     | `EINTR`      | A blocking wait was interrupted by a deliverable **caught** note before its condition became true (item 11 / note-interruptible waits). Distinct from the terminate latch: `thread_die_pending` unwinds a wait to KILL the Thread, `T_E_INTR` unwinds it so a caught note (a Linux-phenotype `sigaction` handler, or a native self-managing notes-fd reader) is delivered at the EL0-return tail while the Thread lives. A native caller re-issues the wait after servicing the note; a Linux-phenotype caller restarts the syscall iff the handler carried `SA_RESTART`, else observes `EINTR` (ARCH 8.8.2, VIVARIUM 6.22). Slot 4 was the last free low errno; operator-ratified 2026-08-18 (Q3=A) |
+| `T_E_INTR`      | 4     | `EINTR`      | A blocking wait was interrupted by a deliverable **caught** note before its condition became true (item 11 / note-interruptible waits). Distinct from the terminate latch: `thread_die_pending` unwinds a wait to KILL the Thread, `T_E_INTR` unwinds it so a caught note (a Linux-phenotype `sigaction` handler, a Pouch handler, or a native self-managing notes-fd reader that declared the note) is delivered at the EL0-return tail while the Thread lives. The kernel re-issues a restartable call when the delivered note's row carries restart (`SA_RESTART`, or `NOTE_DISP_RESTART`), so that caller never sees it (operator vote 19, 2026-11-03). Otherwise the caller gets `EINTR`, and a self-managing reader always does, draining its fd and re-issuing the wait itself (ARCH 8.8.3, VIVARIUM 6.22). Slot 4 was the last free low errno; operator-ratified 2026-08-18 (Q3=A) |
 | `T_E_IO`        | 5     | `EIO`        | I/O error (storage, device, network) |
 | `T_E_2BIG`      | 7     | `E2BIG`      | Argument list too long — the argv/envp asked for does not fit the new image's frame budget. Distinct from `EINVAL` in the way a caller acts on: `EINVAL` says the request was malformed and retrying it verbatim is pointless, `E2BIG` says it was well-formed and too large, so splitting it will work (which is what `xargs` exists to do). Appended for the LINEAGE L-6c envp projection (#140), the commit wiring its first consumer, under the 2026-08-03 signoff (#142). Emitted by the ENVIRONMENT bounds only (`EXEC_ENV_MAX` / `EXEC_ENV_DATA_MAX`, in both the `/env` projection and the vivarium `envp` walk, and the `SPAWN_EXT_ENV` spawn tail's: its block past `EXEC_ENV_DATA_MAX`, a value past `ENV_VALUE_MAX`, more than `ENV_MAX_ENTRIES` names); the neighbouring **argv** bounds still answer `T_E_INVAL`, because that is a landed native ABI (`SYS_EXECVE`, L-2a) whose error code is its own deliberate decision, reserved to the #142 rollout rather than changed as a side effect of adding envp |
-| `T_E_BADF`      | 9     | `EBADF`      | Bad handle / fd |
+| `T_E_NOEXEC`    | 8     | `ENOEXEC`    | Not a runnable image: the file resolved and may be executed, and it is not something this kernel can load (empty, over `EXEC_FILE_MAX`, not an ELF, another machine's, malformed, or shorter than its headers say). `execve` and `SYS_SPAWN_FULL_ARGV`. A shell reads it as "run this as a script", so it is **never** the answer for a read that failed, which travels as itself, nor for a refused allocation, nor for a well-formed image the kernel refuses by policy, which reads `T_E_ACCES` (operator vote 33, 2026-11-05). A well-formed image the loader cannot take for other reasons stays here: too many segments, a segment of zero size, a segment that is write-only. It is `T_E_LIBBAD` when the interpreter is at fault (operator vote 26, 2026-11-04) |
+| `T_E_LIBBAD`    | 80    | `ELIBBAD`    | A good program whose interpreter is not a runnable image: empty, text, another machine's, or itself dynamic. `execve` answers it, and a shell reports it rather than run a binary as a script. A malformed `PT_INTERP` is the program's own fault and stays `T_E_NOEXEC`. Linux's value and name: POSIX has neither (operator vote 32, 2026-11-04) |
+| `T_E_BADF`      | 9     | `EBADF`      | Bad handle / fd. Also the private Loom service's WALK whose source fid an LOPEN has opened: refused at submit, before any Tgetattr or Twalk reaches the server, because 9P walks only from a fid not opened for I/O (walk(5); operator vote 2026-10-15) |
 | `T_E_CHILD`     | 10    | `ECHILD`     | No child processes — a wait names no matching child. The termination condition of every reap loop, which is why the near-miss answers will not do: a bare `-1` reads to a Linux guest as `EPERM`, the #100 class of wrong answer. Appended for the LINEAGE L-6b `wait4` row. `wait_pid_for`'s two `-1` conditions (no matching child; a #811 death-interrupted sleep) both map here — sound because the death path returns through the sync-from-EL0 tail, where `el0_return_die_check` is noreturn on the die branch, so no observer can tell them apart |
 | `T_E_AGAIN`     | 11    | `EAGAIN`     | Resource temporarily unavailable (queue full, e.g. `SYS_POSTNOTE` to a full note queue; would block) |
 | `T_E_NOMEM`     | 12    | `ENOMEM`     | Out of memory |
-| `T_E_ACCES`     | 13    | `EACCES`     | Permission denied (rights check failed; W^X violation; `SYS_POSTNOTE` to a Proc that is not the caller's child, which Pouch's `kill` and the phenotype's report as `EPERM`) |
+| `T_E_ACCES`     | 13    | `EACCES`     | Permission denied (rights check failed; W^X violation; an image with a W+X segment or an executable stack, from `execve` and `SYS_SPAWN_FULL_ARGV`, operator vote 33; `SYS_POSTNOTE` to a Proc that is not the caller's child, which Pouch's `kill` and the phenotype's report as `EPERM`; a file mapping of a descriptor not open for reading, as Linux's `mmap`, where one naming nothing or opened `O_PATH` is `EBADF`, natively and in the phenotype -- audit round 32, operator vote 116) |
 | `T_E_FAULT`     | 14    | `EFAULT`     | Bad address (uaccess fault on user VA) |
-| `T_E_BUSY`      | 16    | `EBUSY`      | Resource busy (lock contention; mount-busy) |
+| `T_E_BUSY`      | 16    | `EBUSY`      | Resource busy (lock contention, e.g. `/proc/<pid>/mem` after its eight busy tries; mount-busy) |
 | `T_E_EXIST`     | 17    | `EEXIST`     | Already exists (mount over existing point; create-excl) |
-| `T_E_NODEV`     | 19    | `ENODEV`     | The backing endpoint disappeared (the Loom device-gone terminal CQE; MENAGERIE §10) |
+| `T_E_XDEV`      | 18    | `EXDEV`      | Cross-device link: a rename whose two directories are on different devices -- two Devs, or two dev9p sessions. `SYS_RENAME` answers it before the rename's own Dev op, before a Dev's missing rename slot (`EOPNOTSUPP`) and before its permission checks, as Linux refuses a cross-mount rename before it asks the file system; `mv` reads it as "copy, then remove". Loom's `RENAMEAT` and `LINK` answer it for two handles on two devices -- another session or Dev, whichever handle it is -- before anything reaches the wire. A server answers it too, by value (the Mac app, for a rename between two shared folders). Kernels before it answered `EINVAL`, or `EOPNOTSUPP` when the source directory's Dev had no rename slot (#80's seam). Operator vote M15, 2026-11-14 (`dec-2026-11-14-exdev-and-names`) |
+| `T_E_NODEV`     | 19    | `ENODEV`     | The backing endpoint disappeared (the Loom device-gone terminal CQE; MENAGERIE §10); also a file mapping of a file whose Dev backs none (`Dev.may_back_mapping` unset: Linux's answer for a driver with no mmap; operator vote 113), except that the Linux phenotype maps `/dev/zero` as anonymous memory, as Linux does (vote 115) |
 | `T_E_NOTDIR`    | 20    | `ENOTDIR`    | A path prefix component is not a directory, so resolution cannot continue through it (`/bin/ls/foo`). Computed from the `QTDIR` bit BEFORE the X-search, so the answer does not turn on the meaningless x bit of a non-directory. Eight producers. Four share that rule: `stalk`'s real-component gate (#79); `stalk`'s `.`/`..` gate, since both are path components and the position they resolve in must be a directory too (#81); `stalk`'s trailing-slash gate, where the separator asserts the whole path names a directory (#82, POSIX 4.13 — three sites, since two success exits skip the quarry); and the single-hop `SYS_WALK_OPEN` / `SYS_WALK_CREATE` handlers, on both the source's type and a source Dev with no `.walk` slot (#80, #81). The `.`/`..` gate reads the tip UNCROSSED and the trailing-slash gate the quarry CROSSED — they ask different questions (where resolution stands vs what the path names), see `docs/reference/104-stalk.md`. The fifth is `SYS_MOUNT`'s Plan 9 `Emount` (ARCH §9.6.1, operator votes 2026-09-25, as Linux answers a bind of a file over a directory): the source's directory-ness differs from the mount point's, or a mount without `MREPL` names a point that is not a directory. `SYS_MOUNT`'s other refusals are still `-1`, and that includes a trailing `/` on a point that is not a directory: `stalk`'s trailing-slash gate refuses the path before the type check runs, and a resolution failure is `-1` in this call. The last three are the Linux phenotype's (VIVARIUM): a trailing `/` on an `unlinkat` without `AT_REMOVEDIR` or on either `renameat` path, `getdents64` on a descriptor that is not a directory, and `openat` with `O_DIRECTORY` on a file |
 | `T_E_ISDIR`     | 21    | `EISDIR`     | Is a directory — the operation names a directory where a non-directory is required. Named with user signoff at #50 (2026-08-25); mints NO new ABI value: a server-side `EISDIR` (Stratum, on write-opening a directory) already reached EL0 through the `[-4095,-2]` Rlerror passthrough. Kernel producer: `SYS_OPEN_CREATE`'s lexical leaf rows — a create against a trailing-slash / `.` / `..` / root leaf (the Linux `open_last_lookups` rows), answered before any RPC |
 | `T_E_INVAL`     | 22    | `EINVAL`     | Invalid argument |
-| `T_E_MFILE`     | 24    | `EMFILE`     | Too many open files: the phenotype's per-Proc socket table (`VIV_SOCK_MAX`) is full, or no handle slot at or above a `SYS_HANDLE_DUP_LOWEST` floor is free (B-3b; dup, `F_DUPFD`). The kernel's other full-handle-table answer is still `T_E_NOMEM` (#80 seam) |
+| `T_E_NFILE`     | 23    | `ENFILE`     | Too many files open in system: a 9P session's fid table holds only bound fids, so a walk naming a new fid cannot take a slot and no reply owed would free one (ARCH 21.12; vote M52, `dec-2026-11-25-fid-table`, 2026-11-25). The table is shared by every Proc on the session; until FT-3 its bound fids include those the kernel itself holds (directory fids the 9P Dev parks, fids queued to the closer, and the Spoor of each of the up to 128 file images the image cache keeps, idle entries included). It was `EIO` before, which programs read as a device fault. A server's own `ENFILE` crosses by value: Stratum answers an attach with it when that would give one connection more than 16,384 datasets numbered 0x8000 or above (their files' `qid.path` takes its prefix from a table of the connection). It is also the Linux phenotype's `pipe2` answer when the pipe itself cannot be made, as Linux answers (vote M81, 2026-12-14); a full handle table there stays `EMFILE`. |
+| `T_E_MFILE`     | 24    | `EMFILE`     | Too many open files: the phenotype's per-Proc socket table (`VIV_SOCK_MAX`) is full, or no handle slot at or above a `SYS_HANDLE_DUP_LOWEST` floor is free (B-3b; dup, `F_DUPFD`), or `SYS_ACCOUNT`'s CHILD has no slot for its new handle. Every call that installs a handle answers it when the Proc's handle table has no free slot (operator vote M75, 2026-12-10): the opens, walks and creates, pipes, dups, the attaches and accepts, the hardware creates. A hardware create whose allowance was revoked keeps its own refusal |
 | `T_E_NOTTY`     | 25    | `ENOTTY`     | Not a terminal: the phenotype ioctl shell (C2-k1b) answers it for a `TC*`/`TIOC*` request on a non-tty fd and for any request the terminal surface does not serve; `isatty()` reads it as "not a tty" |
-| `T_E_NOSPC`     | 28    | `ENOSPC`     | No space left. Kernel-originated for one cause: a mount into a Territory whose mount table is at its cap (`SYS_MOUNT`, ARCH 9.1). A server's ENOSPC (a full pool) crosses by value, as it always has. Named by the operator's vote of 2026-10-19 (`dec-2026-10-19-mount-errnos`) |
+| `T_E_FBIG`      | 27    | `EFBIG`      | File too large. A server's `EFBIG` (the Mac app's `snarf` past 16 MiB) crossed by value before this name; named with signoff (vote M15, 2026-11-14), minting no new ABI value, as `T_E_ISDIR` |
+| `T_E_NOSPC`     | 28    | `ENOSPC`     | No space left. Kernel-originated for these causes: a bounded resource capacity exhausted (HI-1 terminal interaction bindings, exhausted IDs, a private Loom ring's request book); a mount into a Territory whose mount table is at its cap (`SYS_MOUNT`, ARCH 9.1); a memory account's child past the tree's depth (`ACCOUNT_CHILD`, SHARED-MEMORY-ACCOUNTING 14). A server's ENOSPC (a full pool) crosses by value, as it always has. Named by the operator's vote of 2026-10-19 (`dec-2026-10-19-mount-errnos`) |
+| `T_E_ROFS`      | 30    | `EROFS`      | Read-only file system. A server's `EROFS` (the Mac app's read-only shared folder, for the changes the kernel's own mode check passes on) crossed by value before this name; named with signoff (vote M15, 2026-11-14), minting no new ABI value |
 | `T_E_NOSYS`     | 38    | `ENOSYS`     | Function not implemented (placeholder syscall slot or unimpl path), and the answer to a syscall number the kernel does not know (operator vote 2026-10-22, `dec-2026-10-22-unknown-syscall-enosys`; kernels before it answered a bare -1, see "Unknown syscall numbers") |
 | `T_E_PIPE`      | 32    | `EPIPE`      | Broken pipe (write to closed pipe/socket) |
 | `T_E_RANGE`     | 34    | `ERANGE`     | Numerical result out of range |
+| `T_E_NAMETOOLONG` | 36  | `ENAMETOOLONG` | File name too long. A server's `ENAMETOOLONG` crossed by value before this name; named with signoff (vote M15, 2026-11-14), minting no new ABI value. `SYS_CHDIR`'s over-long path wants it and does not answer it yet (OPEN-BUGS 2026-10-20 08:24Z) |
 | `T_E_NOLCK`     | 37    | `ENOLCK`     | No lock available for a reason other than another owner's lock: `SYS_FILE_LOCK` on a file whose Dev serves no locks, a Proc whose lock table is full (I-32), or a server that answered ERROR/GRACE or hit its own bound (B-3h, ARCH 9.6.11; operator votes 34-35, 2026-10-29) |
 | `T_E_LOOP`      | 40    | `ELOOP`      | Symlink resolution did not terminate, or terminated on a link the caller refused to follow. THREE emitters share the code. Two are the resolver's, as on Linux (DISTRO D-1, user-signed-off 2026-08-05): (1) the resolver exceeded `STALK_MAX_FOLLOWS` (40) -- a cycle, or a chain deeper than the bound; (2) the final component is a symlink and the open passed `SYS_WALK_OPEN_NOFOLLOW` **without** `T_OPATH`, i.e. Linux `O_NOFOLLOW` semantics: the caller asked for not-a-symlink and got one, and a symlink cannot be opened for byte I/O. With `T_OPATH` the same flag instead RETURNS the link (the v1.0 `lstat` spelling) and no error is raised. A trailing `/` overrides the flag entirely (POSIX 4.13), so `link/` follows and can answer `T_E_NOTDIR` instead. (3) SYS_MOUNT refuses a mount that would close a cycle in the mount graph, I-3 (operator vote 2026-10-19; "Mount and unmount" below) |
 | `T_E_NOTSOCK`   | 88    | `ENOTSOCK`   | Not a socket: a socket call names an fd with no socktab entry (a plain file, or a socket whose entry was dropped) |
@@ -105,8 +143,9 @@ below are the v1.0 set; additions append (no renumbering).
 | `T_E_ISCONN`    | 106   | `EISCONN`    | Already connected: a second `connect()` on a connected socket |
 | `T_E_NOTCONN`   | 107   | `ENOTCONN`   | Not connected: `getpeername()` / `shutdown()` on a socket that never connected |
 | `T_E_TIMEDOUT`  | 110   | `ETIMEDOUT`  | Operation timed out |
-| `T_E_STALE`     | 116   | `ESTALE`     | Stale file handle: the file a fid named has died (Stratum answers it for an unlinked file's fid), or a fidless cached open's re-walk no longer reaches the same `qid.path` and generation, so `SYS_FILE_LOCK` or `SYS_WSTAT` cannot name its file (B-3h). Signed off with PX-22 (operator vote 2026-10-18 (28)); a server's ESTALE crosses by value |
+| `T_E_STALE`     | 116   | `ESTALE`     | Stale file handle: the file a fid named has died (Stratum answers it for an unlinked file's fid), or a fidless cached open's re-walk no longer reaches the same `qid.path` and generation, so `SYS_FILE_LOCK` or `SYS_WSTAT` cannot name its file (B-3h). Also what a server answers for its own dead handle when its client must tell that from a lost link: `tapestryd`'s present on a dormant pixel generation and HIN1's `BadHandle` (operator vote 2026-11-04 (66)). And a memory account named by an incarnation that is not its own, on `SYS_ACCOUNT` or the spawn account tail (operator vote 2026-11-05 (76)), where 0 on a handle stays `EINVAL`. Signed off with PX-22 (operator vote 2026-10-18 (28)); a server's ESTALE crosses by value |
 | `T_E_CONNREFUSED` | 111 | `ECONNREFUSED` | Connection refused: netd rejected the dial, or the data open failed after the connect verb was accepted |
+| `T_E_DQUOT`     | 122   | `EDQUOT`     | Disk quota exceeded. A server's `EDQUOT` crossed by value before this name; named with signoff (vote M28, 2026-11-17), minting no new ABI value, because a refused write-behind run reports it unchanged, as `ENOSPC` |
 | `T_E_CANCELED`  | 125   | `ECANCELED`  | Operation canceled (Loom LINK-chain cancel: a CQE for a linked SQE dropped when an earlier link failed) |
 
 The values follow Linux's errno numbering (which musl + glibc agree on
@@ -228,6 +267,21 @@ NAME is ABI, hence the entry.
 reserved to the kernel: any poster that passes `SYS_POSTNOTE`'s gate may send
 it.
 
+## The user-defined notes — `usr1` and `usr2`
+
+**Registered 2026-11-02 (operator vote).** A note NAME is ABI, hence the entry.
+
+| Name | Length | POSIX-equiv signal | Cause |
+|---|---|---|---|
+| `usr1` | 4+1 | `SIGUSR1` (10) | Posted by a program: Pouch's `kill` and `pthread_kill`, the Linux phenotype's `kill`/`tkill`/`tgkill`, or a native `SYS_POSTNOTE` or `SYS_POSTNOTE_TID`. Its meaning is the program's own. |
+| `usr2` | 4+1 | `SIGUSR2` (12) | The same. |
+
+**Default action**: TERMINATE (`NOTE_DFL_TERMINATE`). An uncaught, unmasked one on a
+Proc that is not self-managing ends it, and the death records its signal. **Bit
+position**: `NOTE_BIT_USR1 = 8`, `NOTE_BIT_USR2 = 9` (`NOTE_MASK_SUPPORTED` 0xff ->
+0x3ff). Neither is reserved to the kernel: any poster that passes `SYS_POSTNOTE`'s
+gate may send either.
+
 ## Exit-status semantics
 
 *Rewritten 2026-10-12 (gcpark-b, operator votes "snare:abort" and "every note
@@ -265,6 +319,8 @@ holds whether the last thread left by `exits` or by `SYS_THREAD_EXIT`
 | `snare:abort` | `SIGABRT` (6) |
 | an uncaught `interrupt` | `SIGINT` (2) |
 | an uncaught `term` | `SIGTERM` (15) |
+| an uncaught `usr1` | `SIGUSR1` (10) |
+| an uncaught `usr2` | `SIGUSR2` (12) |
 | an uncaught `pipe` | `SIGPIPE` (13) |
 | an uncaught `tty:quit` | `SIGQUIT` (3) |
 | an uncaught `tty:hup`; the end of a session whose leader died | `SIGHUP` (1) |
@@ -281,6 +337,10 @@ A fault still announces itself on the console before the Proc dies:
 ```
 user fault: pid=42 reason="snare:segv" addr=0x000000000123abcd pc=0x... lr=0x... -- terminating Proc
 ```
+A thread that faults while another thread's exec holds the Proc dies alone,
+and the Proc goes on into the new image (ARCHITECTURE.md 7.3.3), so its line
+ends `-- terminating thread (an exec holds the Proc)` instead (operator
+sign-off 2026-10-27).
 
 ## The wait status
 
@@ -288,7 +348,10 @@ user fault: pid=42 reason="snare:segv" addr=0x000000000123abcd pc=0x... lr=0x...
 
 **The raw word**, when the caller passes no flag but `WAIT_WNOHANG`: the exit
 status alone, so a death by note reads 1. The native callers that predate the
-packed word keep it: joey, libthyla-rs's `Child::wait`, Go's `os/exec`.
+packed word keep it: joey's waits for the children it spawns and libthyla-rs's
+`Child::wait`. joey's sweep of the orphans it adopts asks for
+the packed word, so its line reads `signal=9` for a killed orphan and
+`status=1` only for one that exited 1 (operator vote 2026-10-28).
 
 **The packed word**, when the caller passes `WAIT_UNTRACED`, `WAIT_CONTINUED`
 or `WAIT_PACKED`: the Linux `wait(2)` layout, so Pouch's `W*` macros decode it
@@ -306,7 +369,8 @@ The core-dump bit (0x80) is never set: Thylacine writes no core files.
 `WAIT_PACKED` (8) asks for the packed word without asking for stop or continue
 reports. Pouch's `waitpid` and the phenotype `wait4` always pass it, so a Pouch
 or Linux parent sees `WIFSIGNALED` and `WTERMSIG` for a child that died of a
-note. ut packs every wait: its job-control wait passes `WAIT_UNTRACED`, and
+note. Go's `os/exec` passes it too (`syscall.WaitProcess`), so the `Waitmsg` a Go
+parent gets from `ProcessState.Sys()` carries the signal. ut packs every wait: its job-control wait passes `WAIT_UNTRACED`, and
 every other wait (a command substitution, a pipeline's members, a script or
 `ut -c` without job control, `wait`, the background reaper) passes
 `WAIT_PACKED`. So `$status` is the code for an exit and 128 plus the signal for
@@ -427,7 +491,11 @@ errno almost always already exists at the failure source — it is only
   server errno still crosses as itself. Plan 9 and Linux's v9fs pass a
   server's error through unchanged; this rule is Thylacine's own. No kernel
   or library code reads a server's `EBADF`; the closer's bounded retry of a
-  close job's `EIO` now covers it as well.
+  close job's `EIO` now covers it as well. A server whose client must tell a
+  dead handle from a lost link answers `ESTALE`, which crosses by value:
+  `tapestryd`'s present on a dormant pixel generation and HIN1's `BadHandle`
+  (operator vote 2026-11-04 (66)). `tapestryd`'s other `EBADF` answers stay
+  and read `EIO`.
 - **Backward-compatible**: native `libthyla-rs`/`libt` callers test `r < 0`
   — a `-2`/`-17` is still `< 0`, so no native consumer regresses; pouch
   and Go observe the *correct* POSIX errno instead of `EIO`/`EPERM`.
@@ -437,16 +505,18 @@ errno almost always already exists at the failure source — it is only
 | Operation | Failure | Returns |
 |---|---|---|
 | `SYS_OPEN` / `SYS_WALK_OPEN` | component not found | `-T_E_NOENT` (2) |
+| `SYS_OPEN` / `SYS_WALK_OPEN` / `SYS_WALK_CREATE` / `SYS_SPAWN_FULL_ARGV` / `execve` | a walk failed for any other reason: the server's errno, a dead session or a malformed reply (`EIO`), an OOM (`ENOMEM`), the session's fid table full of bound fids (`ENFILE`, ARCH 21.12), the client's fid numbers running out (`EMFILE`), a walk from an open fid or with bad arguments (`EINVAL`) | that errno by value; `-1` or one out of range reads `-T_E_IO` (5), as does a server's `ENOSYS` or `EOPNOTSUPP` to the base walk |
 | `SYS_OPEN` / X-search | `perm_check` denial | `-T_E_ACCES` (13) |
 | `SYS_WALK_CREATE` | target already exists | `-T_E_EXIST` (17) |
 | `SYS_WALK_CREATE` | missing parent component | `-T_E_NOENT` (2) |
 | `SYS_WALK_CREATE` | not a directory | `-T_E_NOTDIR` (20) |
-| `SYS_UNLINK` (rmdir) | directory not empty | `-T_E_NOTEMPTY` (39) |
+| `SYS_UNLINK` (rmdir) | directory not empty | the server's `ENOTEMPTY` (39), by value: no `T_E_*` names it (#80, below) |
 | `SYS_FSTAT` / `SYS_*` | bad / wrong-kind handle | `-T_E_BADF` (9) |
 | `SYS_WSTAT` | not the owner (chmod, chown, a time), or no write permission (the touch: both times to "now") | `-T_E_ACCES` (13); the POSIX front ends answer `EPERM` for the owner-only kinds |
 | `SYS_WSTAT` | the Dev has no metadata slot | `-T_E_OPNOTSUPP` (95) |
 | `SYS_WSTAT` | the fd is dev9p's loose cached open of a file renamed, unlinked or replaced since its open | `-T_E_STALE` (116) |
-| `SYS_CLOSE` | the close's write-behind flush failed, now or earlier on that open file (dev9p's sticky latch) | `-T_E_IO` (5), the handle closed regardless (POSIX; ARCH 21.11, operator vote 2026-10-07) |
+| `SYS_CLOSE` | the close's write-behind flush failed, now or earlier on that open file (dev9p's sticky latch) | `-T_E_IO` (5), or `-T_E_NOSPC` (28) / `-T_E_DQUOT` (122) when the server refused for space (vote M28), the handle closed regardless (POSIX; ARCH 21.11, operator vote 2026-10-07) |
+| `SYS_WRITE` / `SYS_FSYNC` | a write-behind run of the file was refused by the server: the open's own latch; for fsync also a run its leg flushed (vote M25), or a run of the file refused, or given up by a closer, since the open was last told, once per open (votes M27, M30a), and so is a Loom FSYNC whose Tfsync succeeded (vote M32) | `-T_E_IO` (5), or `-T_E_NOSPC` (28) / `-T_E_DQUOT` (122) when the server refused for space (vote M28: Linux's `mapping_set_error` rule; a server's `EINTR` or `EAGAIN` would invite a retry that returns 0) |
 | any handler | structurally bad argument | `-T_E_INVAL` (22) |
 | any handler | uaccess fault on a user VA | `-T_E_FAULT` (14) |
 
@@ -495,7 +565,19 @@ trigger surfaces; self + Fable audit before the arc closes):
   "now"). `SYS_READDIR` and
   `SYS_CHDIR` still answer a bare `-1` at most refusals (OPEN-BUGS
   2026-10-20 08:24Z): `SYS_CHDIR`'s over-long path wants `ENAMETOOLONG`,
-  which this registry does not name.
+  which this registry names since vote M15 (`T_E_NAMETOOLONG`).
+  **The walk half (operator vote, 2026-11-03):** only a miss reads `ENOENT`. A
+  failed `Dev.walk` or `Dev.walk_attrs` used to read `ENOENT` for any cause, so a
+  Stratum integrity `EIO` said the file was absent, and a program could recreate
+  it. dev9p records the cause with `dev_walk_failed`, and `dev_walk` and
+  `dev_walk_attrs` hand it to `stalk`, `SYS_WALK_OPEN` and `SYS_WALK_CREATE`, and
+  from `stalk` it reaches `SYS_SPAWN_FULL_ARGV` and a Linux `execve` and `chdir`,
+  which also answer `EACCES` for a file the mount or the Dev will not execute or an
+  image I-12 or the NX rule refuses, `ENOEXEC` for a file that is not a runnable image,
+  and, from `execve` alone, `ELIBBAD` for an interpreter that is none; the older spawn calls keep their flat
+  `-1`. A
+  union keeps Plan 9's skip: a member that cannot answer does not hide a name a
+  later member holds, and its cause is reported only when no member holds the name.
 - **ER-3** — the rest of the surface: the local-validation `-1` sites
   (`EBADF`/`EINVAL`/`ACCES`/`FAULT`/...) across the syscall families.
   **The four FS name-op handlers LANDED at #80** (`SYS_WALK_OPEN`,
@@ -532,7 +614,7 @@ trigger surfaces; self + Fable audit before the arc closes):
 
 ## Cross-project coordination
 
-Stratum's `STM_E*` enum (`stratum/v2/src/include/stratum/error.h`)
+Stratum's `STM_E*` enum (`stratum/include/stratum/types.h`)
 predates this design and is NOT subsumed. Thylacine consumes Stratum
 errors via two surfaces:
 - 9P wire (Stratum's server translates `stm_status_t` -> 9P `Tlerror`
@@ -575,6 +657,7 @@ See CLAUDE.md §"Audit-triggering changes" for the row.
 | Deaths by note record a signal (`term_sig`, the packed signalled word, `WAIT_PACKED`, Pouch `waitpid`/`abort()`) | LANDED | gcpark-b |
 | Pouch handlers for `snare:*` signals (`SIGSEGV`/`SIGBUS`/... catchable) | DEFERRED | v1.x |
 | Retroactive `-T_E_*` rollout to old syscalls | DEFERRED | per-touch |
+| Argument-width rule (principle 6)          | Loom: votes-7/8 chunk; other handlers: one sweep | 2026-10-13 vote |
 
 ### Imperium integration (2026-09-17)
 
@@ -828,3 +911,18 @@ caught note ends answers -T_E_INTR (Linux phenotype only until ARCH 8.8.3's
 item 11c). A server's errno crosses by value inside [-4095,-2], -T_E_STALE
 for an unlinked file's fid among them, except its `EBADF`, which reads
 -T_E_IO.
+
+### The debug memory file (operator vote 134, 2026-11-16)
+
+Operator vote 134 (audit round 40 F5; DEBUG-FS-DESIGN 3.2). A read or write of
+`/proc/<pid>/mem` answers the bytes moved (0 for a hole, for a write to a
+read-only page and for a read of an execute-only page), -T_E_ACCES for every
+authority refusal (the 2026-10-06 rule, DEBUG-FS-DESIGN 3), -T_E_BUSY when the
+target address space's lock was busy on all eight tries of the copy (vote 132's
+trylock and wait), and the bare -1 for a target that is gone, not ALIVE or not
+stopped. It asks no debug-owner question: any caller with the authority may read
+or write a target somebody else holds stopped, which is why a write stamps the
+debug taint itself. EBUSY says only that the copy did not get the lock: the target
+was found stopped on every try, and a retry may succeed. Linux sleeps on the mm
+lock and answers -EIO only when a fatal signal ends the wait; 9front sleeps on the
+segment lock. Neither gives this answer.

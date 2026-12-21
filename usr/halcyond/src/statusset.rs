@@ -62,6 +62,7 @@ fn legacy_same(a: &StatusModel, b: &StatusModel) -> bool {
         let StatusModel {
             workspaces,
             active,
+            mode,
             name,
             cwd,
             cmd,
@@ -83,6 +84,7 @@ fn legacy_same(a: &StatusModel, b: &StatusModel) -> bool {
             // workspaces from the legacy bar's sameness key.
             workspaces.clone(),
             *active,
+            *mode,
             name.clone(),
             cwd.clone(),
             cmd.clone(),
@@ -131,6 +133,7 @@ pub struct StatusBar {
         bool,
         u32,
         (Vec<u8>, u8),
+        halcyond::modeview::DisplayMode,
     )>,
     failed_said: bool,
     /// Whether a mint should be attempted: true at start and after a CLOSE
@@ -143,6 +146,10 @@ pub struct StatusBar {
     /// is-a-refusal, its deadline on the monotonic clock in ns). The last
     /// message resets the timer; `notice` clears it once expired.
     notice: Option<(String, bool, u64)>,
+    /// Bumped per `notify`; `refreshed_seq` is its value when `refresh`
+    /// last ran. They differ while a notice waits for the pass that shows it.
+    notice_seq: u64,
+    refreshed_seq: u64,
 }
 
 /// How long a transient status message shows (8.2: 1800 ms).
@@ -158,7 +165,15 @@ impl StatusBar {
             failed_said: false,
             want_mint: true,
             notice: None,
+            notice_seq: 0,
+            refreshed_seq: 0,
         }
+    }
+
+    /// A notice was raised after the last `refresh` looked: the pass that
+    /// shows it is owed. FRAME is opt-in (TAPESTRY 18.4), so no tick runs it.
+    pub fn notice_owed(&self) -> bool {
+        self.notice_seq != self.refreshed_seq
     }
 
     /// Show a transient message in the condition slot (8.2): `refusal`
@@ -168,6 +183,7 @@ impl StatusBar {
     pub fn notify(&mut self, text: &str, refusal: bool) {
         let deadline = libthyla_rs::time::monotonic_ns().saturating_add(NOTICE_MS * 1_000_000);
         self.notice = Some((String::from(text), refusal, deadline));
+        self.notice_seq = self.notice_seq.wrapping_add(1);
         #[cfg(feature = "test-mode")]
         say(&format!(
             "halcyond: status notice \"{}\" ({})",
@@ -306,6 +322,7 @@ impl StatusBar {
 
     /// Paint `model` if it differs from what is showing.
     pub fn refresh(&mut self, model: &StatusModel, sheet: &Sheet, gs: &mut GlyphSource) {
+        self.refreshed_seq = self.notice_seq;
         let inst = sheet.profile == libhalcyon::instrument::Profile::Instrument;
         let same = match self.painted.as_ref() {
             Some(p) if inst => p == model,
@@ -361,6 +378,7 @@ impl StatusBar {
                     } else {
                         (Vec::new(), 0)
                     },
+                    model.mode,
                 );
                 #[cfg(feature = "test-mode")]
                 if self.said_slots.as_ref() != Some(&key) {
@@ -376,7 +394,7 @@ impl StatusBar {
                         let _ = core::fmt::write(&mut ws_list, format_args!("{}", n));
                     }
                     say(&format!(
-                    "halcyond: status bar {} painted ws [{} {}] ctx [{} {}] cond [{} {}] clock [{} {}] context \"{}\" condition {:?} clock {:02}:{:02} ctxink [{} {}] exit {} notice \"{}\" running {} panes {} workspaces {} active0 {}",
+                    "halcyond: status bar {} painted ws [{} {}] ctx [{} {}] cond [{} {}] clock [{} {}] context \"{}\" condition {:?} clock {:02}:{:02} ctxink [{} {}] exit {} notice \"{}\" running {} panes {} workspaces {} active0 {} mode {} modebox [{} {}]",
                     surf.id,
                     slots.ws.0, slots.ws.1, slots.ctx.0, slots.ctx.1, slots.cond.0, slots.cond.1,
                     slots.clock.0, slots.clock.1,
@@ -399,7 +417,7 @@ impl StatusBar {
                     //
                     // Note `ws [..]` above is the workspaces SLOT's geometry,
                     // a different thing entirely.
-                    ws_list, model.active
+                    ws_list, model.active, model.mode.label(), slots.mode.0, slots.mode.1
                     ));
                 }
                 let _ = slots;

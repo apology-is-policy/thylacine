@@ -7,8 +7,10 @@
 //   HX-I1  a fault DURING the dump trips the per-CPU guard and bails to
 //          _torpor (the recursive extinction sees the guard set and returns).
 //   HX-I2  the fp-chain walk is depth-capped + sanity-gated; a wild x29
-//          cannot spin or read unboundedly (a single bad read still faults,
-//          but that is caught by HX-I1).
+//          cannot spin or read unboundedly. The walk and the hexdump also ask
+//          whether an address translates before they read it: a thread's stack
+//          ends at the next slot's unmapped guard, and a fault here would cost
+//          the reports extinction prints after the dump (HX-I1 still catches it).
 //   HX-I4  the per-CPU live-frame slot is trusted only when it is a PLAUSIBLE
 //          live frame on the current stack (see halls_dump) -- a frame
 //          stranded by a since-exited Proc (whose kstack has been freed +
@@ -24,10 +26,12 @@
 #include "exception.h"
 #include "halls_symtab.h"
 #include "kaslr.h"
+#include "mmio.h"
 #include "uart.h"
 
 #include <thylacine/smp.h>
 #include <thylacine/types.h>
+#include <thylacine/visibility.h>
 
 // Per-CPU live-exception-frame slot + re-entrancy guard. No atomics are needed:
 // each CPU's slot is written ONLY by that CPU's own exception wrappers
@@ -50,6 +54,7 @@
 //     HX-I4 catches.
 static const struct exception_context *g_halls_frame[DTB_MAX_CPUS];
 static u8 g_halls_in_dump[DTB_MAX_CPUS];
+static u64 g_halls_anchor[DTB_MAX_CPUS];   // halls_anchor_stack: 0 reads the frame's own stack
 
 // A live exception frame sits just above the current SP (KERNEL_ENTRY built it
 // at a higher address; the dump descended a few call frames below it). The
@@ -83,10 +88,17 @@ void halls_leave_frame(const struct exception_context *prev) {
     g_halls_frame[halls_cpu()] = prev;
 }
 
+void halls_anchor_stack(u64 sp) {
+    g_halls_anchor[halls_cpu()] = sp;
+}
+
+#ifdef KERNEL_TESTS
 const struct exception_context *halls_current_frame(void) {
     return g_halls_frame[halls_cpu()];
 }
+#endif // KERNEL_TESTS
 
+VISIBLE_IF_KERNEL_TESTS
 bool halls_fp_is_sane(u64 fp, u64 prev_fp, u64 lo, u64 hi) {
     if (fp & 0xfu)        return false;   // AAPCS64: frames are 16-aligned
     if (fp <= prev_fp)    return false;   // strictly increasing -> no cycles
@@ -95,6 +107,7 @@ bool halls_fp_is_sane(u64 fp, u64 prev_fp, u64 lo, u64 hi) {
     return true;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 bool halls_frame_is_live(u64 frame, u64 cur_sp) {
     return frame >= cur_sp && (frame - cur_sp) <= HALLS_LIVE_FRAME_SLACK;
 }
@@ -106,6 +119,15 @@ u64 halls_link_addr(u64 addr, u64 kaslr_offset) {
     // constant) -- leave it untouched so the operator is not misled.
     if (addr < kaslr_offset) return addr;
     return addr - kaslr_offset;
+}
+
+// Code that ran before the MMU -- and start.S's frame beneath boot_main -- ran
+// at the image's load PA, which no slide maps: an address inside the image's
+// PA range is rebased onto the link VA. Every other address takes the slide.
+VISIBLE_IF_KERNEL_TESTS
+u64 halls_code_link_addr(u64 addr, u64 kaslr_offset, u64 pa_start, u64 pa_end) {
+    if (addr >= pa_start && addr < pa_end) return addr - pa_start + KASLR_LINK_VA;
+    return halls_link_addr(addr, kaslr_offset);
 }
 
 // Return addresses spilled to the kernel stack are PAC-signed on a FEAT_PAuth
@@ -131,7 +153,8 @@ static u64 halls_strip_pac(u64 addr) {
 }
 
 // Bounded reads of (possibly bad) kernel memory. A fault here is caught by
-// HX-I1. volatile so the access is not elided or reordered by the optimizer.
+// HX-I1. The fixed-form load is never elided or reordered, and stays
+// decodable by a hypervisor if a corrupt frame pointer aims it at a device.
 //
 // F3 (Lazarus-gated): on real hardware a read to a Device-nGnRnE MMIO VA can
 // stall the interconnect (never reaching _torpor) rather than fault. This is
@@ -142,7 +165,16 @@ static u64 halls_strip_pac(u64 addr) {
 // when the bare-metal (Lazarus) arc lands; a normal-RAM-VA predicate on the
 // peek targets is the fix there.
 static u64 halls_peek(u64 addr) {
-    return *(volatile u64 *)(uintptr_t)addr;
+    return io_read64((const volatile void *)(uintptr_t)addr);
+}
+
+// AT never faults, and the dying CPU has IRQs masked, so nothing can take PAR_EL1
+// between the two.
+static bool halls_translates(u64 addr) {
+    u64 par;
+    __asm__ __volatile__("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1"
+                         : "=r"(par) : "r"(addr) : "memory");
+    return (par & 1ull) == 0;
 }
 
 // HX-2: minimal-width hex (no leading zeros) for the symbol offset --
@@ -165,6 +197,7 @@ static void halls_puthex(u64 v) {
 // one). Returns the greatest entry with `off <= (link_va - base)`. Reads only
 // the .rodata table (no faulting stack reads) and is bounded by log2(count),
 // so it is safe to call from the dying-machine dump path.
+VISIBLE_IF_KERNEL_TESTS
 const char *halls_symbolize_table(const struct halls_sym *tab, u32 count,
                                   const char *names, u64 base,
                                   u64 link_va, u64 *out_off) {
@@ -190,23 +223,65 @@ const char *halls_symbolize(u64 link_va, u64 *out_off) {
                                  link_va, out_off);
 }
 
+#define HALLS_A64_INSN_BYTES  4u
+
+// The name is looked up at the call, the instruction before the return
+// address: a call that ends its function (a noreturn callee: extinction,
+// _torpor) returns to the next function's first byte. The offset stays the
+// return address's own, so name+off still equals the printed link address,
+// as gdb's frame names and Linux's %pB do.
+VISIBLE_IF_KERNEL_TESTS
+const char *halls_symbolize_return_table(const struct halls_sym *tab, u32 count,
+                                         const char *names, u64 base,
+                                         u64 link_ra, u64 *out_off) {
+    if (link_ra < HALLS_A64_INSN_BYTES) return (const char *)0;
+    u64 off = 0;
+    const char *name = halls_symbolize_table(tab, count, names, base,
+                                             link_ra - HALLS_A64_INSN_BYTES, &off);
+    if (name && out_off) *out_off = off + HALLS_A64_INSN_BYTES;
+    return name;
+}
+
+const char *halls_symbolize_return(u64 link_ra, u64 *out_off) {
+    return halls_symbolize_return_table(halls_symtab, halls_symtab_count,
+                                        halls_symtab_names, halls_symtab_link_base,
+                                        link_ra, out_off);
+}
+
+// What a printed code address is, which decides how it is rebased and named.
+enum halls_code_kind {
+    HALLS_CODE_STALE,   // an ELR no live frame owns: whatever the last exception left
+    HALLS_CODE_PC,      // a live exception frame's ELR: the instruction it took
+    HALLS_CODE_RET,     // a return address: the instruction after a call
+};
+
 // One "raw  (link 0x...)" code-address line: strip the PAC, print the
 // canonical address, then -- unless it is a userspace VA (skip_link; F5) --
 // its KASLR link-time form for addr2line, and (HX-2) its live `name+0xN`
 // symbolization. A user VA minus the kernel KASLR offset is nonsense, so both
-// the link and the symbol are suppressed for EL0-source frames.
-static void halls_emit_code_addr(const char *label, u64 addr, u64 koff, bool skip_link) {
+// the link and the symbol are suppressed for EL0-source frames. A PC this CPU
+// took (a return address, or the ELR of a live exception frame) inside the
+// image's PA range is rebased: code runs at its PA before the MMU and through
+// the TTBR0 identity until the long branch, and a PA branch target that
+// faulted names the function it pointed at. A stale ELR is whatever the last
+// exception left and never is. Only a return address is named at its call.
+static void halls_emit_code_addr(const char *label, u64 addr, u64 koff, bool skip_link,
+                                 enum halls_code_kind kind) {
     u64 a = halls_strip_pac(addr);
     uart_puts(label);
     uart_puthex64(a);
     if (!skip_link) {
-        u64 link = halls_link_addr(a, koff);
+        u64 link = kind != HALLS_CODE_STALE
+                       ? halls_code_link_addr(a, koff, kaslr_kernel_pa_start(),
+                                              kaslr_kernel_pa_end())
+                       : halls_link_addr(a, koff);
         uart_puts("  link ");
         uart_puthex64(link);
         // HX-2: live symbolization. NULL (a stub/count-0 table, or an address
         // outside .text) falls back to the raw+link form -- the HX-1 behaviour.
         u64 off = 0;
-        const char *name = halls_symbolize(link, &off);
+        const char *name = kind == HALLS_CODE_RET ? halls_symbolize_return(link, &off)
+                                                  : halls_symbolize(link, &off);
         if (name) {
             uart_puts("  ");
             uart_puts(name);
@@ -227,9 +302,11 @@ static void halls_emit_code_addr(const char *label, u64 addr, u64 koff, bool ski
 // user memory from EL1 (via TTBR0) and let a faulting Proc plant fake
 // "kernel" backtrace entries, so the walk is skipped and the link addrs
 // suppressed (the register block + ESR/FAR remain, which carry the signal).
-static void halls_backtrace(const struct exception_context *ctx, u64 koff, bool el0_source) {
+static void halls_backtrace(const struct exception_context *ctx, u64 koff, bool el0_source,
+                            bool from_exception) {
     uart_puts("HALLS: backtrace (fp-chain; link addrs for addr2line):\n");
-    halls_emit_code_addr("HALLS:   #0  ", ctx->elr, koff, el0_source);
+    halls_emit_code_addr("HALLS:   #0  ", ctx->elr, koff, el0_source,
+                         from_exception ? HALLS_CODE_PC : HALLS_CODE_STALE);
     if (el0_source) {
         uart_puts("HALLS:   (EL0 source -- userspace fp not walked from EL1)\n");
         return;
@@ -241,11 +318,12 @@ static void halls_backtrace(const struct exception_context *ctx, u64 koff, bool 
     u64 prev = 0;
     for (unsigned i = 0; i < HALLS_BT_MAX; i++) {
         if (!halls_fp_is_sane(fp, prev, lo, hi)) break;
+        if (!halls_translates(fp) || !halls_translates(fp + 8)) break;
         u64 ra = halls_peek(fp + 8);
         uart_puts("HALLS:   #");
         uart_putdec((u64)(i + 1));
         uart_puts(i + 1 < 10 ? "  " : " ");
-        halls_emit_code_addr("", ra, koff, false);
+        halls_emit_code_addr("", ra, koff, false, HALLS_CODE_RET);
         prev = fp;
         fp = halls_peek(fp);   // next frame
     }
@@ -256,8 +334,9 @@ static void halls_backtrace(const struct exception_context *ctx, u64 koff, bool 
 // with the canonical (PAC-stripped) addresses of a STOPPED thread's kernel
 // frame-pointer chain: out[0] = strip(pc) (the frame-0 resume/interrupt PC),
 // out[1..] = strip(saved LR) walking the x29 chain from start_fp. Returns the
-// frame count (>= 1 when max >= 1). Symbolize each via halls_link_addr +
-// halls_symbolize.
+// frame count (>= 1 when max >= 1). Translate each via halls_link_addr, then
+// name out[0] with halls_symbolize and the return addresses with
+// halls_symbolize_return.
 //
 // TWO changes from halls_backtrace make this fault-safe on the LIVE path, where
 // a bad read is NOT caught by HX-I1 (there is no dump guard -- a fault would
@@ -295,13 +374,25 @@ unsigned halls_walk_kernel_frames(u64 pc, u64 start_fp, u64 lo, u64 hi,
     return n;
 }
 
+// How much of the dump from `ksp` can be read. The outermost frame of a thread sits
+// at the top of its stack, so for any extinction taken from a syscall the dump starts
+// within a line or two of the next slot's guard.
+VISIBLE_IF_KERNEL_TESTS
+u32 halls_stack_dump_extent(u64 ksp) {
+    u32 n = 0;
+    while (n < HALLS_STACK_DUMP_BYTES && halls_translates(ksp + n) && halls_translates(ksp + n + 8))
+        n += 16;
+    return n;
+}
+
 static void halls_stack_hexdump(u64 ksp) {
+    u32 extent = halls_stack_dump_extent(ksp);
     uart_puts("HALLS: stack @");
     uart_puthex64(ksp);
     uart_puts(" (");
-    uart_putdec((u64)HALLS_STACK_DUMP_BYTES);
+    uart_putdec((u64)extent);
     uart_puts(" bytes, ascending):\n");
-    for (u64 a = ksp; a < ksp + HALLS_STACK_DUMP_BYTES; a += 16) {
+    for (u64 a = ksp; a < ksp + extent; a += 16) {
         uart_puts("HALLS:   ");
         uart_puthex64(a);
         uart_puts(": ");
@@ -329,7 +420,8 @@ static void halls_emit(const struct exception_context *ctx, u64 ksp,
                              : "  source: bare extinction (no exception frame)\n");
 
     halls_emit_code_addr(from_exception ? "HALLS: ELR  " : "HALLS: ELR  (stale) ",
-                         ctx->elr, koff, el0_source);
+                         ctx->elr, koff, el0_source,
+                         from_exception ? HALLS_CODE_PC : HALLS_CODE_STALE);
 
     uart_puts("HALLS: ESR  ");
     uart_puthex64(ctx->esr);
@@ -342,7 +434,9 @@ static void halls_emit(const struct exception_context *ctx, u64 ksp,
     uart_puts("HALLS: SP   ");
     uart_puthex64(ksp);
     uart_puts("\n");
-    halls_emit_code_addr("HALLS: LR   ", ctx->regs[30], koff, el0_source);
+    // x30 is a return address except just after cpu_switch_context's ret has
+    // entered a never-run thread's trampoline, where it is the entry itself.
+    halls_emit_code_addr("HALLS: LR   ", ctx->regs[30], koff, el0_source, HALLS_CODE_RET);
     uart_puts("HALLS: FP   ");
     uart_puthex64(ctx->regs[29]);
     uart_puts("\n");
@@ -369,7 +463,7 @@ static void halls_emit(const struct exception_context *ctx, u64 ksp,
     uart_puthex64(kaslr_kernel_high_base());
     uart_puts("\n");
 
-    halls_backtrace(ctx, koff, el0_source);
+    halls_backtrace(ctx, koff, el0_source, from_exception);
     halls_stack_hexdump(ksp);
     uart_puts("HALLS: --- end ---\n");
 }
@@ -411,7 +505,9 @@ void halls_dump(const struct exception_context *ctx) {
         // #EXCEPTION_CTX_SIZE` then `mov x0, sp`, so the interrupted kernel SP
         // is ctx + the frame size. (For an EL0 source, ctx->sp holds SP_EL0;
         // the kernel SP at entry is still ctx + size -- the thread's kstack.)
-        u64 ksp = (u64)(uintptr_t)ctx + (u64)EXCEPTION_CTX_SIZE;
+        // A frame the vector took to the overflow stack names the stack it left.
+        u64 ksp = g_halls_anchor[c] ? g_halls_anchor[c]
+                                    : (u64)(uintptr_t)ctx + (u64)EXCEPTION_CTX_SIZE;
         halls_emit(ctx, ksp, /*have_gp_regs=*/true, /*from_exception=*/true);
     } else {
         // Bare extinction (or a rejected stale slot): no live exception frame.

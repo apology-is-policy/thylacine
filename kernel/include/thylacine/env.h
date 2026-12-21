@@ -169,8 +169,10 @@ struct Env *env_from_block(const char *block, u32 len, int *err);
 void env_install(struct Proc *p, struct Env *fresh);
 void env_discard(struct Env *e);
 
+#ifdef KERNEL_TESTS
 // Envs allocated and not yet freed, every kind counted (a Proc's group, an
 // open handle's, a detached one).
 u64 env_live_count(void);
+#endif // KERNEL_TESTS
 
 #endif /* THYLACINE_ENV_H */

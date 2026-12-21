@@ -137,7 +137,7 @@ Pre-commit: full test suite on default build. Pre-merge for invariant-bearing ch
 
 ### 3.4 Stratum is the reference deployment environment from Phase 5 onward
 
-Once Phase 5 (= §7 by header label) lands, all development work happens inside a Thylacine QEMU VM with Stratum as the root filesystem. **Eating the dog food** from Phase 5 onward. Stratum v2 is shipping today (2026 Q2) — the integration binds to its stable 9P2000.L wire surface + Unix-socket-bound `stratumd` daemon, exactly as documented in `stratum/v2/docs/OS-INTEGRATION.md`.
+Once Phase 5 (= §7 by header label) lands, all development work happens inside a Thylacine QEMU VM with Stratum as the root filesystem. **Eating the dog food** from Phase 5 onward. Stratum v2 is shipping today (2026 Q2) — the integration binds to its stable 9P2000.L wire surface + Unix-socket-bound `stratumd` daemon, exactly as documented in `stratum/docs/OS-INTEGRATION.md`.
 
 ### 3.5 No in-kernel drivers (with bounded exceptions)
 
@@ -268,7 +268,7 @@ None. This is the foundation phase.
 
 **Process and thread**:
 - `kernel/proc.c`: `Proc` struct. `rfork(flags)` creates new processes/threads per `ARCHITECTURE.md §7.4`. `exits()` terminates. `wait()` reaps children.
-- `kernel/thread.c`: `Thread` struct, per-thread kernel stack, `errstr` buffer, `TPIDR_EL0` save/restore.
+- `kernel/thread.c`: `Thread` struct, per-thread kernel stack, `TPIDR_EL0` save/restore.
 - `arch/arm64/context.c`: `savectx()`, `restorectx()`, `swtch()`. Full ARM64 GPR + PC + SP + PSTATE + TPIDR_EL0 save/restore.
 - `arch/arm64/elf.c`: ELF loader. Validates ARM64 + EL0 + PT_LOAD; rejects RWX segments per W^X invariant.
 
@@ -466,7 +466,7 @@ None. This is the foundation phase.
 
 **Goal**: Thylacine's kernel speaks 9P2000.L + Stratum extensions; mounts Stratum at `/`; `stratumd` runs as a userspace driver-as-9P-server within Thylacine's process model; the `.key` sidecar is unwrapped via janus during boot; Stratum's `/ctl/` admin synthetic FS is consumed by Thylacine userspace; the system boots from a real Stratum pool. Pipelined 9P client achieves the latency + throughput budgets per VISION §4.5.
 
-**Stratum v2 status**: feature-complete and shipping (2026 Q2). The 9P2000.L wire surface + Stratum extensions + libstratum-9p ABIs are stable per `stratum/v2/docs/OS-INTEGRATION.md`. **No external delivery dependency** — Phase 5 entry consumes a known-stable integration target.
+**Stratum v2 status**: feature-complete and shipping (2026 Q2). The 9P2000.L wire surface + Stratum extensions + libstratum-9p ABIs are stable per `stratum/docs/OS-INTEGRATION.md`. **No external delivery dependency** — Phase 5 entry consumes a known-stable integration target.
 
 ### 7.1 The integration model
 
@@ -474,7 +474,7 @@ Thylacine binds to Stratum the same way Linux v9fs does, with adjustments for Th
 
 - **`stratumd` is a userspace daemon under Thylacine's process model**. One process per Stratum pool. Bound to a Unix socket (Thylacine's equivalent: a 9P endpoint reachable inside the territory). Started early in the boot sequence as one of the first non-kernel procs; survives root pivot.
 - **Two sockets per stratumd**: the FS socket (Thylacine's kernel 9P client mounts this at `/`) and the `/ctl/` socket (admin / observability synthetic FS; mounted at `/srv/stratum-ctl/` by userspace tools).
-- **`.key` sidecar is a separate-factor security boundary**. Stored separately from the pool block device — initramfs unwraps it before `stratumd` consumes it. Key-delivery options per `stratum/v2/docs/OS-INTEGRATION.md §5`: passphrase + Argon2id, TPM-sealed, hardware token, network keyserver, Shamir split. Thylacine v1.0 ships passphrase + Argon2id as the default; janus handles the unwrap.
+- **`.key` sidecar is a separate-factor security boundary**. Stored separately from the pool block device — initramfs unwraps it before `stratumd` consumes it. Key-delivery options per `stratum/docs/OS-INTEGRATION.md §5`: passphrase + Argon2id, TPM-sealed, hardware token, network keyserver, Shamir split. Thylacine v1.0 ships passphrase + Argon2id as the default; janus handles the unwrap.
 - **`stratum` unified CLI** lives in `/sbin/stratum` (carried in the ramfs initially, lives on Stratum-mounted `/sbin/` post-pivot).
 
 ### 7.2 Deliverables
@@ -484,7 +484,7 @@ Thylacine binds to Stratum the same way Linux v9fs does, with adjustments for Th
 The Phase 5 9P stack lands as a sequence of bounded sub-chunks, each tightly scoped + testable + revertable. The decomposition mirrors the architectural layering described in ARCH §9.6 and §10.
 
 Codec + session + transport + client (the byte-pipe layer):
-- `kernel/9p_wire.c` (**P5-wire / -io / -meta / -mutation**): 9P2000.L wire codec — message framing, marshalling, demarshalling per `stratum/v2/docs/reference/20-9p.md`. Covers the 9P2000.L standard surface (handshake + walk + clunk + IO + metadata + mutation). Stratum extensions (`Tsync`, `Treflink`, `Tbind`, `Tunbind`, `Txattrwalk`, `Txattrcreate`, `Tgetxattr`, `Tsetxattr`, `Tlistxattr`, `Tremovexattr`) land in `-stratum-ext` and `-xattr` sub-chunks; lock family in `-lock`. **All landed except `-lock` / `-xattr` / `-stratum-ext`** (deferred low-priority).
+- `kernel/9p_wire.c` (**P5-wire / -io / -meta / -mutation**): 9P2000.L wire codec — message framing, marshalling, demarshalling per `stratum/docs/reference/20-9p.md`. Covers the 9P2000.L standard surface (handshake + walk + clunk + IO + metadata + mutation). Stratum extensions (`Tsync`, `Treflink`, `Tbind`, `Tunbind`, `Txattrwalk`, `Txattrcreate`, `Tgetxattr`, `Tsetxattr`, `Tlistxattr`, `Tremovexattr`) land in `-stratum-ext` and `-xattr` sub-chunks; lock family in `-lock`. **All landed except `-lock` / `-xattr` / `-stratum-ext`** (deferred low-priority).
 - `kernel/9p_session.c` (**P5-session**): per-session state — tag pool (`I-10` per-session tag uniqueness), fid table (`I-11` per-session fid identity stable across open lifetime), outstanding-request table, send/receive dispatch. Pipelined per ARCH §10 (out-of-order completion + flow control). **Landed.**
 - `kernel/9p_transport.c` + `kernel/9p_transport_loopback.c` (**P5-transport**): frame-aware byte pipe + vtable-based backend abstraction (initially loopback for testing; future Spoor-over-Unix-socket implements the same vtable). State machine INIT → OPEN → CLOSED + ERROR sink. Partial-read aggregation. Session composition helper (`p9_transport_exchange`). **Landed.**
 - `kernel/9p_client.c` (**P5-client**): high-level wrapper consolidating codec + session + transport into 25 op functions (lifecycle / handshake / walk / clunk / IO / metadata / mutation). Signed-errno return convention (0 / -EINVAL / -EBUSY / -EIO / -ecode). **Landed.**
@@ -598,8 +598,8 @@ POSIX coverage on Stratum:
 
 ### 7.6 Risks
 
-- **9P client correctness**: fid management, walk chains, clunk on close — these are subtle. Stratum's server is strict (it's been audit-loop-hardened through Stratum's R0..R136+ series). Mitigation: spec first; integrate-with-Stratum testing from day one — `tools/test.sh` boots Thylacine against a real Stratum pool produced by `stratum/v2/tools/stratum/`.
-- **Stratum extensions semantics**: `Tsync` / `Treflink` / `Tbind` / `Txattrwalk` are Stratum-specific; their semantics must be exactly aligned with `stratum/v2/docs/reference/20-9p.md`. Mitigation: exhaustive bidirectional integration tests; spec the extensions in `9p_client.tla`.
+- **9P client correctness**: fid management, walk chains, clunk on close — these are subtle. Stratum's server is strict (it's been audit-loop-hardened through Stratum's R0..R136+ series). Mitigation: spec first; integrate-with-Stratum testing from day one — `tools/test.sh` boots Thylacine against a real Stratum pool produced by `stratum/tools/stratum/`.
+- **Stratum extensions semantics**: `Tsync` / `Treflink` / `Tbind` / `Txattrwalk` are Stratum-specific; their semantics must be exactly aligned with `stratum/docs/reference/20-9p.md`. Mitigation: exhaustive bidirectional integration tests; spec the extensions in `9p_client.tla`.
 - **Boot sequencing**: ramfs → Stratum transition is a one-shot operation that must be correct. Mitigation: documented sequence (this section + OS-INTEGRATION.md §4); failure path drops to UART recovery shell with `stratum fs verify` available; the recovery shell is also where `STM_ECORRUPT` / `STM_EBADTAG` / `STM_EBADKEY` / `STM_EWEDGED` get surfaced and resolved.
 - **Key lifetime**: the unwrapped key sits in RAM between janus-unwrap and stratumd-consume. Mitigation: `mlock` + `MADV_DONTDUMP` per OS-INTEGRATION.md §5; `explicit_bzero` the ramfs copy after `stratumd` acknowledges consumption.
 - **Pipelining bug surface**: out-of-order completion is the load-bearing throughput claim; bugs here are subtle (e.g., a fid clunked on session A is reused on session B before the server confirms; a stale Rread arrives after the fid is recycled). Mitigation: `9p_client.tla` covers it; integration tests stress it.
@@ -863,7 +863,7 @@ Every module is idiomatic Rust (RAII, typed errors, builders, lifetimes). Every 
 
 **The Pale Fire visual identity**:
 - Binding scripture in `docs/UTOPIA-VISUAL.md`.
-- Implemented in `libutopia::palette` + the `palette` shell builtin.
+- Implemented in `libutopia::palette`; the `palette` shell builtin was struck by operator vote 78 (2026-11-06).
 - Discipline applies to Utopia's own programs; third-party tools colour freely.
 - Terminal-config files shipped at `share/terminal-configs/` (Ghostty / Kitty / Alacritty / etc.).
 
@@ -984,6 +984,12 @@ No new formal specs. Per the 2026-05-23 spec-to-code suspension (`CLAUDE.md`), t
 - **Network I/O rides Loom** (added 2026-06-08; `docs/LOOM.md` + `NOVEL.md` Angle #1 + `ARCHITECTURE.md` §10.1). Because `/net` is 9P, a `LOOM_OP_READ`/`LOOM_OP_WRITE` on a connection's data fid *is* recv/send and a multishot read on the listen file *is* an async accept loop -- so **no socket opcodes are added to Loom** (the vocabulary stays pure 9P). The userspace `net/` server is exactly `netd` (the stratumd-as-driver precedent), and Loom is what makes a userspace network stack fast enough -- it amortizes the app<->netd hops the way it does for stratumd. The native remote-access story is `import`/`exportfs` over authenticated 9P (corvus auth, the Plan 9 `cpu(1)` model); sshd stays a portable Pouch option for ecosystem compatibility.
 
 **Imperium/Authority arc** (binding design: `docs/MANDATE-DESIGN.md` + `docs/IMPERIUM-DESIGN.md` + `docs/TRUSTED-PATH.md`; invariant I-35; sequenced AFTER the net stack, BEFORE the container runner):
+
+September 24 approved implementation specification:
+`docs/USER-AUTHORITY-DESIGN.md` stages UA-P0/P1 and UA-0..UA-7, tracked by
+`vault/record/arcs/arc-user-authority.md`. It makes precursor integrity, scoped
+administrative eligibility, live revocation and the Imperium userspace driver
+explicit prerequisites/deliverables; it does not claim the MA tier is built.
 - **IM — imperium (self-elevation)** — **OPENED 2026-09-07 on the aux track** (the as-built design + plan = `IMPERIUM-DESIGN.md` §11; four forks ratified): IM-0 scripture -> IM-1 the kernel trusted EPISODE (SAK -> freeze + forced raw + the `sak` note + `SYS_CONSOLE_EPISODE_END`; I-27 enforced on serial) -> IM-2 the fork-propagating legate scope (`specs/imperium.tla` first; I-25 strengthened) -> IM-3 corvus's *lex curiata* (the `imperium` DISTINCT_SECRET level + the per-user key wrap + `IMPERIUM_REQUEST` with a deferred reply + the episode consumer) -> IM-4 `usr/imperium` + ut `abdicate` + the fasces -> IM-5 `ls-imperium.exp` + the batched audits + the SMP gate -> [IM-6 pomerium + dictator]. Serial-only trusted path on QEMU; corvus rasterizes its cell grid in userspace (the kernel cell sink lands with the framebuffer backend, v1.x).
 - **MA — mandate (delegation)**: the corvus *album* + per-domain key-generations + issue/redeem/revoke + `specs/mandate.tla` (spec-first) -> the `censor` tool + login-time silent redemption -> the **netd per-principal `/net` enforcement** (the §8 `/net/filter` seam) -> the focused audit. Realizes "a censor grants a citizen standing, revocable-by-key-rotation TCP:80" without per-act elevation; the floor is itself a mandate, set per-install at the founding.
 - v1.x: the kernel scoped-cap table (cap-resource-scope mandates, e.g. kill-own-group), the graphical SAK, the stateful packet filter.
@@ -1160,6 +1166,14 @@ Other v1.1+ candidates:
 - HW video decode.
 - Bare-metal Pi 5.
 - Apple Silicon bare metal.
+
+### 10.8 The Mac runner arc (scheduled 2026-11-10; `docs/MAC-RUNNER.md` authoritative)
+
+The operator scheduled a host-side product arc on the aux track, ahead of that track's next kernel chunk: **Thylacine as a Mac app.** Download a DMG, click the Dock icon, and Thylacine runs in its own window or fullscreen under HVF. A Rust app owns the window; a patched QEMU runs hidden beneath it as a helper; the guest mounts the Mac's interop service at `/mnt/mac` (clipboard, display, shared folders, power); hardware 3D follows. The design, the operator's votes, the measurement plan and the phasing are in `docs/MAC-RUNNER.md`.
+
+**Bounds.** The app and the QEMU fork are host-side and outside the kernel. The guest pieces are few: one userspace driver (virtio-serial), a session service that mounts `/mnt/mac`, a Lictor change (act on the display-change event), and fixes for the HVF-only bugs the app makes user-facing. Each is a chunk under the standing rules: scripture first, an audit round on a trigger surface, its gates. **The arc takes no Phase 7 ship risk and no Halcyon-blocking risk:** v1.0-rc.1 does not wait for it, and nothing it lands changes a gate's image or a default of the dev loop without its own decision.
+
+**Exit, alpha:** someone who has never seen the project installs the app from the DMG and works in Halcyon for an hour: sharp on a Retina display, resizing live, copying and pasting both ways, one shared folder.
 
 ---
 
@@ -1627,3 +1641,4 @@ The thylacine runs again.
 |---|---|---|
 | 2026-05-04 | Initial draft (Phase 0). | Ground-up rewrite from `tlcprimer/ROADMAP.md`. Userspace drivers from Phase 3 (no in-kernel virtio-blk shortcut). Utopia milestone at Phase 5 exit. uutils-coreutils as default coreutils; Plan 9 userland Tier 1; BusyBox in initramfs. Stratum coordination story aligned with Stratum's actual state (feature-complete; Phase 9 9P server is the integration target). 9 TLA+ specs gate-tied to phases (`scheduler` / `territory` / `handles` at Phase 2; `burrow` at Phase 3; `9p_client` at Phase 4; `poll` / `futex` / `notes` / `pty` at Phase 5). 8-CPU stress at Phase 8. SOTA hardening from Phase 1. Performance budgets per phase. Per-phase deliverable mapping cross-reference. Risk register expanded. v2.0 contracts (factotum / multikernel / in-kernel Stratum) tracked under post-v1.0. |
 | 2026-05-04 | Halcyon-as-last-phase reorder. | User direction: "place Halcyon as the last phase — practical working OS with compat, binary shims, and polished Utopia will suffice." Phase 6 → Linux compat + network (was Phase 7). Phase 7 → Hardening + audit + 8-CPU stress + **v1.0-rc.1 tag** (was Phase 8 hardening). Phase 8 → Halcyon + Halcyon-surface audit + **v1.0 final** (was Phase 6). Risk register restructured: Halcyon's medium-high risk now isolated to the last phase; Phase 7 produces a shippable v1.0-rc as deliberate insurance. If Halcyon hits a wall, v1.0-rc ships as v1.0 and Halcyon becomes v1.1. |
+| 2026-11-10 | Section 10.8: the Mac runner arc scheduled. | Operator direction: "I want Thylacine to be useful running on MacOS under HVF -- Imagine Parallels running Windows on a Mac." Design and votes in `docs/MAC-RUNNER.md`. |

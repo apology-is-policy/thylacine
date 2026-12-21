@@ -12,50 +12,6 @@
 #include <thylacine/larder.h>
 #include <thylacine/types.h>
 
-void test_larder_install_serve(void);
-void test_larder_attr_gen(void);
-void test_larder_serve_miss(void);
-void test_larder_invalidate(void);
-void test_larder_gen_guard_skips_raced_install(void);
-void test_larder_root_qid_zero(void);
-void test_larder_overwrite_wins(void);
-void test_larder_eviction_bounded(void);
-void test_larder_forget_all(void);
-void test_larder_forget_one_slot_per_key(void);
-void test_larder_forget_full_page_table(void);
-// L1d dentry sub-cache. Maps to fs_cache.tla's Read + OwnWrite subset (NO Open
-// gate -- a name-binding has no content-version to revalidate; the parent's
-// si_cvers does not track a dirent change, so own-write invalidation is the sole
-// coherence mechanism).
-void test_larder_dentry_serve(void);
-void test_larder_dentry_serve_miss(void);
-void test_larder_dentry_negative(void);
-void test_larder_dentry_multi_hop(void);
-void test_larder_dentry_partial_chain_bails(void);
-void test_larder_dentry_attr_miss_bails(void);
-void test_larder_dentry_invalidate_name(void);
-void test_larder_dentry_gen_guard(void);
-void test_larder_dentry_name_too_long(void);
-void test_larder_dentry_bounded(void);
-// L1e page sub-cache. Maps to fs_cache.tla's Read + Open + OwnWrite on content
-// tokens keyed (qid.path, page_index): serve = Read (cvers-gated), install =
-// Open/Refetch (gen-guarded), invalidate = OwnWrite (drop + bump gen). Each test
-// that installs pages calls larder_destroy at the end to free the lazily-allocated
-// buffers (larder_init on the next test zeroes the slot pointers, so a prior
-// buffer must be freed first -- production never re-inits a used larder).
-void test_larder_page_serve(void);
-void test_larder_page_serve_miss(void);
-void test_larder_page_offset(void);
-void test_larder_page_cvers_mismatch(void);
-void test_larder_page_partial(void);
-void test_larder_page_invalidate(void);
-void test_larder_page_invalidate_multifile(void);
-void test_larder_page_gen_guard(void);
-void test_larder_pages_snapshot_gen_witness(void);
-void test_larder_page_overwrite(void);
-void test_larder_page_bounded(void);
-void test_larder_page_destroy_frees(void);
-
 // struct larder is now small (pointers + counters): all three sub-cache arrays are
 // HEAP + lazy (attr 4096 / dentry 4096 / page 32768 entries; the page BUFFERS too),
 // allocated on first install -- file scope, not stack.
@@ -264,6 +220,10 @@ void test_larder_eviction_bounded(void) {
 }
 
 // -- L1d dentry sub-cache ------------------------------------------------------
+//
+// Maps to fs_cache.tla's Read + OwnWrite subset (NO Open gate -- a name-binding
+// has no content-version to revalidate; the parent's si_cvers does not track a
+// dirent change, so own-write invalidation is the sole coherence mechanism).
 
 // Serve (Read): a cached positive dentry + the child's attr resolve a one-hop
 // walk RPC-free.
@@ -442,6 +402,13 @@ void test_larder_dentry_bounded(void) {
 }
 
 // -- L1e page sub-cache ---------------------------------------------------------
+//
+// Maps to fs_cache.tla's Read + Open + OwnWrite on content tokens keyed
+// (qid.path, page_index): serve = Read (cvers-gated), install = Open/Refetch
+// (gen-guarded), invalidate = OwnWrite (drop + bump gen). Each test that
+// installs pages calls larder_destroy at the end to free the lazily-allocated
+// buffers (larder_init on the next test zeroes the slot pointers, so a prior
+// buffer must be freed first -- production never re-inits a used larder).
 
 // Install a full page, serve it whole -- the bytes round-trip (fs_cache.tla Read).
 void test_larder_page_serve(void) {
@@ -951,4 +918,59 @@ void test_larder_gen_scope_qid(void) {
     TEST_ASSERT(!larder_attr_serve(&g_larder, 11, &out, &s0),
                 "an over-wide window fail-safes to skip");
     larder_destroy(&g_larder);
+}
+
+// A skipped attr fill drops the entry already there: the open whose fetch was
+// skipped must not be answered with the file as it was before it. Both causes
+// of a skip: the evidence lost (a window wider than the ring), and an event
+// naming the key, the entry there by then installed after that event.
+void test_larder_skipped_fill_drops_the_entry(void) {
+    larder_reset();
+    struct t_stat older = mk_stat(0644);
+    struct t_stat newer = mk_stat(0600);
+    struct t_stat out = mk_stat(0);
+    u64 s0 = 0;
+
+    // (a) the evidence lost.
+    larder_attr_install(&g_larder, larder_gen_snapshot(&g_larder), 21, 1, &older, NULL);
+    bool had_a = larder_attr_serve(&g_larder, 21, &out, &s0);
+    u32 mode_a = out.mode;
+    u64 seq0 = larder_gen_snapshot(&g_larder);
+    for (u64 i = 0; i < (u64)LARDER_INVAL_RING + 1u; i++)
+        larder_attr_invalidate(&g_larder, 30000 + i);    // all unrelated
+    u64 skips0 = g_larder.attr_install_skips;
+    larder_attr_install(&g_larder, seq0, 21, 2, &newer, NULL);
+    u64 skips_a = g_larder.attr_install_skips - skips0;
+    out = mk_stat(0);
+    bool served_a = larder_attr_serve(&g_larder, 21, &out, &s0);
+    u32 served_mode_a = out.mode;
+
+    // (b) an event naming the key, then a fill from after it, then the skip.
+    seq0 = larder_gen_snapshot(&g_larder);
+    larder_attr_invalidate(&g_larder, 22);
+    larder_attr_install(&g_larder, larder_gen_snapshot(&g_larder), 22, 1, &older, NULL);
+    out = mk_stat(0);
+    bool had_b = larder_attr_serve(&g_larder, 22, &out, &s0);
+    larder_attr_install(&g_larder, seq0, 22, 2, &newer, NULL);
+    out = mk_stat(0);
+    bool served_b = larder_attr_serve(&g_larder, 22, &out, &s0);
+    u32 served_mode_b = out.mode;
+
+    // (c) the control: a fill that is not skipped replaces the entry.
+    larder_attr_install(&g_larder, larder_gen_snapshot(&g_larder), 23, 1, &older, NULL);
+    larder_attr_install(&g_larder, larder_gen_snapshot(&g_larder), 23, 2, &newer, NULL);
+    out = mk_stat(0);
+    bool served_c = larder_attr_serve(&g_larder, 23, &out, &s0);
+    u32 served_mode_c = out.mode;
+    larder_destroy(&g_larder);
+
+    TEST_ASSERT(had_a && mode_a == 0644, "the entry from before the open is served");
+    TEST_EXPECT_EQ(skips_a, 1ull, "the over-wide window skips the fill");
+    TEST_ASSERT(!served_a, "the skipped fill dropped the entry from before it");
+    TEST_EXPECT_EQ((u64)served_mode_a, 0ull, "nothing served for the lost-evidence skip");
+    TEST_ASSERT(had_b, "a fill after the key's event is served");
+    TEST_ASSERT(!served_b, "a skip for the key's event drops the entry too");
+    TEST_EXPECT_EQ((u64)served_mode_b, 0ull, "nothing served for the key's-event skip");
+    TEST_ASSERT(served_c, "an unskipped fill is served");
+    TEST_EXPECT_EQ((u64)served_mode_c, 0600ull, "the unskipped fill replaced the entry");
 }

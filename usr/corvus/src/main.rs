@@ -66,13 +66,9 @@
 // ownership records do not survive a corvus restart; FS persistence
 // (loading /var/lib/corvus/) lands once that tree is mounted.
 //
-// Multi-session at v1.0: corvus accepts multiple connections in
-// parallel BUT keeps a single global SESSION. v1.0's kernel cap
-// SRV_CONN_PER_PROC_MAX=1 plus joey being the single console-attached
-// Proc means there's exactly one active connection at any time, so
-// per-conn-session is equivalent to global session here. Multi-session
-// support (a Session per Conn keyed by peer stripes) lifts when the
-// multi-peer surface lands.
+// D7 multi-session: at most one AUTH record per kernel-stamped owner,
+// bounded by the eight transport connections. Token borrowing selects the
+// authenticated record; only its original connection can retire it.
 //
 // Spec correspondence (specs/corvus.tla; P5-corvus-spec at c00de63):
 //
@@ -83,8 +79,8 @@
 //                           UnwrapOwnerOnly; the cross-user refusal is
 //                           the BuggyUnwrapCrossUser negative.
 //   SessionUserImmutable  — Session::{user,keypair} set once at
-//                           session_install(); cleared whole-record at
-//                           session_clear(); no in-place setter.
+//                           Sessions::install(); cleared whole-record at
+//                           Sessions::clear_connection(); no in-place setter.
 //   ConnAccept(p)         — accept_one() — new Conn record born at
 //                           t_srv_accept return.
 //   ConnTeardown(p)       — close_conn() — Conn record cleared on
@@ -101,6 +97,7 @@ extern crate alloc;
 // + the DEK envelope + the BIP-39 codec + the recovery/passphrase wraps) lives
 // in the shared corvus-crypto lib (A-5c-b) so the host corvus-mint and corvus
 // produce byte-identical wraps. corvus supplies the RNG (ThylaRng) + the heap.
+use corvus::{sessions, MAX_CONNS, MAX_USER_LEN, TOKEN_LEN};
 use corvus_crypto::*;
 
 // 9P2000.L server-side codec. Lifted from corvus's private `p9` module
@@ -1896,10 +1893,8 @@ const STATUS_INTERNAL_ERROR: u8 = 6;
 const STATUS_TIMEOUT: u8 = 7;
 const STATUS_BUSY: u8 = 8;
 
-const TOKEN_LEN: usize = 33;
 const TOKEN_ENTROPY_BYTES: usize = 16;
 
-const MAX_USER_LEN: usize = 32;
 const MAX_PASS_LEN: usize = 256;
 
 const MAX_DATASET_LEN: usize = 64;
@@ -1939,142 +1934,18 @@ const RESP_HDR_LEN: usize = 3;
 // the DEK envelope which is the largest response payload.
 const MAX_RESPONSE_FRAME: usize = RESP_HDR_LEN + ENVELOPE_LEN;
 
-// =============================================================================
-// Session table — single global slot at v1.0.
-// =============================================================================
-//
-// Spec (specs/corvus.tla) models Sessions as SUBSET SessionRecord with at
-// most one record per owner_proc. At v1.0 corvus has a single global
-// SESSION slot — adequate because joey is the only console-attached
-// Proc and the kernel cap SRV_CONN_PER_PROC_MAX=1 means at most one live
-// connection per peer. Multi-session (per-Conn Session keyed by peer
-// stripes) lifts when the multi-peer surface lands.
-//
-// The session carries the AEGIS-unwrapped hybrid keypair (P5-corvus-
-// bringup-d): AUTH installs it, WRAP / UNWRAP read it, session_clear
-// wipes it. The keypair slab is the load-bearing secret in corvus's
-// mlock'd RAM.
+// D7: separate immutable AUTH records, bounded by the existing connection
+// limit. The server loop is single-threaded; no selected-session global exists.
+static mut SESSIONS: sessions::Sessions = sessions::Sessions::new();
 
-#[repr(C)]
-struct Session {
-    active: bool,
-    user_len: u8,
-    user: [u8; MAX_USER_LEN],
-    token: [u8; TOKEN_LEN],
-    keypair: [u8; KEYPAIR_LEN],
-    // A-5b: conn_id of the connection that ran the successful AUTH. The
-    // global AUTH session is cleared on THIS connection's close (close_conn)
-    // or an explicit SESSION_CLOSE -- never on a non-owning bearer-token
-    // connection's close, so a 2nd Proc presenting the token for an UNWRAP
-    // (the section 6.3 forward; e.g. the A-5b storage coordinator pulling a
-    // home DEK) cannot wipe a live login session by disconnecting. 0 = none.
-    owner_conn_id: u64,
+unsafe fn session_token_matches(token: &[u8]) -> bool {
+    (&*core::ptr::addr_of!(SESSIONS)).find(token).is_some()
 }
-
-static mut SESSION: Session = Session {
-    active: false,
-    user_len: 0,
-    user: [0; MAX_USER_LEN],
-    token: [0; TOKEN_LEN],
-    keypair: [0; KEYPAIR_LEN],
-    owner_conn_id: 0,
-};
-
-unsafe fn session_active() -> bool {
-    core::ptr::read(core::ptr::addr_of!(SESSION.active))
+unsafe fn session_user_copy(token: &[u8]) -> Option<Vec<u8>> {
+    (&*core::ptr::addr_of!(SESSIONS)).find(token).map(|s| s.user().to_vec())
 }
-
-unsafe fn session_install(user: &[u8], token: &[u8; TOKEN_LEN], keypair: &[u8; KEYPAIR_LEN],
-                          owner_conn_id: u64) {
-    let s = core::ptr::addr_of_mut!(SESSION);
-    let user_ptr = core::ptr::addr_of_mut!((*s).user) as *mut u8;
-    let token_ptr = core::ptr::addr_of_mut!((*s).token) as *mut u8;
-    let kp_ptr = core::ptr::addr_of_mut!((*s).keypair) as *mut u8;
-    for i in 0..MAX_USER_LEN {
-        core::ptr::write(user_ptr.add(i), 0);
-    }
-    for i in 0..user.len() {
-        core::ptr::write(user_ptr.add(i), user[i]);
-    }
-    for i in 0..TOKEN_LEN {
-        core::ptr::write(token_ptr.add(i), token[i]);
-    }
-    core::ptr::copy_nonoverlapping(keypair.as_ptr(), kp_ptr, KEYPAIR_LEN);
-    core::ptr::write(core::ptr::addr_of_mut!((*s).user_len), user.len() as u8);
-    core::ptr::write(core::ptr::addr_of_mut!((*s).owner_conn_id), owner_conn_id);
-    core::ptr::write(core::ptr::addr_of_mut!((*s).active), true);
-}
-
-unsafe fn session_token_matches(candidate: &[u8]) -> bool {
-    if candidate.len() != TOKEN_LEN {
-        return false;
-    }
-    if !session_active() {
-        return false;
-    }
-    let token_ptr = core::ptr::addr_of!(SESSION.token) as *const u8;
-    let mut diff: u8 = 0;
-    for i in 0..TOKEN_LEN {
-        let tok_byte = core::ptr::read(token_ptr.add(i));
-        diff |= tok_byte ^ candidate[i];
-    }
-    diff == 0
-}
-
-unsafe fn session_user_copy() -> Option<Vec<u8>> {
-    if !session_active() {
-        return None;
-    }
-    let s = core::ptr::addr_of!(SESSION);
-    let len = core::ptr::read(core::ptr::addr_of!((*s).user_len)) as usize;
-    if len == 0 || len > MAX_USER_LEN {
-        return None;
-    }
-    let user_ptr = core::ptr::addr_of!((*s).user) as *const u8;
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        out.push(core::ptr::read(user_ptr.add(i)));
-    }
-    Some(out)
-}
-
-unsafe fn session_keypair_copy() -> Option<[u8; KEYPAIR_LEN]> {
-    if !session_active() {
-        return None;
-    }
-    let s = core::ptr::addr_of!(SESSION);
-    let kp_ptr = core::ptr::addr_of!((*s).keypair) as *const u8;
-    let mut out = [0u8; KEYPAIR_LEN];
-    core::ptr::copy_nonoverlapping(kp_ptr, out.as_mut_ptr(), KEYPAIR_LEN);
-    Some(out)
-}
-
-unsafe fn session_clear() {
-    let s = core::ptr::addr_of_mut!(SESSION);
-    // Clear active FIRST so a concurrent reader can't observe a stale
-    // token bound to a cleared session.
-    core::ptr::write(core::ptr::addr_of_mut!((*s).active), false);
-    let user_ptr = core::ptr::addr_of_mut!((*s).user) as *mut u8;
-    let token_ptr = core::ptr::addr_of_mut!((*s).token) as *mut u8;
-    let kp_ptr = core::ptr::addr_of_mut!((*s).keypair) as *mut u8;
-    for i in 0..MAX_USER_LEN {
-        core::ptr::write(user_ptr.add(i), 0);
-    }
-    for i in 0..TOKEN_LEN {
-        core::ptr::write(token_ptr.add(i), 0);
-    }
-    // The keypair is the load-bearing secret — volatile-wipe it.
-    for i in 0..KEYPAIR_LEN {
-        core::ptr::write_volatile(kp_ptr.add(i), 0);
-    }
-    core::ptr::write(core::ptr::addr_of_mut!((*s).user_len), 0);
-    core::ptr::write(core::ptr::addr_of_mut!((*s).owner_conn_id), 0);
-}
-
-// A-5b: the conn_id that owns the live AUTH session (0 = none). The owner is
-// the connection that ran AUTH; only its close clears the session.
-unsafe fn session_owner_conn_id() -> u64 {
-    core::ptr::read(core::ptr::addr_of!(SESSION.owner_conn_id))
+unsafe fn session_keypair_copy(token: &[u8]) -> Option<[u8; KEYPAIR_LEN]> {
+    (&*core::ptr::addr_of!(SESSIONS)).find(token).map(|s| *s.keypair())
 }
 
 // =============================================================================
@@ -2142,7 +2013,7 @@ fn stage_response(response: &mut Vec<u8>, status: u8, payload: &[u8]) {
 //   [1..1+ul]      user
 //   [1+ul..3+ul]   pass_len u16 LE (1..=MAX_PASS_LEN)
 //   [3+ul..]       passphrase
-unsafe fn handle_auth(owner_conn_id: u64, payload: &[u8], response: &mut Vec<u8>) {
+unsafe fn handle_auth(handle: i64, owner_conn_id: u64, payload: &[u8], response: &mut Vec<u8>) {
     if payload.len() < 3 {
         return stage_response(response, STATUS_BAD_FORMAT, &[]);
     }
@@ -2163,31 +2034,13 @@ unsafe fn handle_auth(owner_conn_id: u64, payload: &[u8], response: &mut Vec<u8>
     }
     let passphrase = &payload[1 + user_len + 2..1 + user_len + 2 + pass_len];
 
-    // Refuse AUTH while a session is bound.
-    //
-    // Read this as an IMPLEMENTATION narrowing, not a spec requirement -- the
-    // distinction was lost here and #139 was the bill. corvus.tla AuthSuccess
-    // says `~(\E s \in sessions : s.owner_proc = p)`: no session owned by THIS
-    // Proc. The model permits concurrent sessions from different Procs. What
-    // runs below is the single global SESSION slot (see the struct's note), so
-    // it refuses AUTH from ANY Proc while ANY session exists -- strictly
-    // stricter than the model, and the elided `s.owner_proc = p` is exactly
-    // where the strictness hides.
-    //
-    // The narrowing was sound for the world it was written in (joey the only
-    // console-attached Proc, one connection per peer). Login and user programs
-    // arrived later and the bound stayed; a correct bound whose reason had
-    // expired. The consequence was not a refused login but a structural one: no
-    // post-login program could ever obtain a session token, so the token-gated
-    // CLEARANCE_ACTIVATE (verb 15) became unreachable for every user-launched
-    // program -- CAP_JIT included, i.e. all of GL.
-    //
-    // Verb 18 (CLEARANCE_ACTIVATE_SELF) routes around it without touching this
-    // gate, because widening it is the larger change: per-connection sessions
-    // re-open the A-5b cross-session-wipe question that owner_conn_id closed.
-    // That lift stays available (it is what the model already describes) and is
-    // the right move if a second verb ever needs the same escape.
-    if session_active() {
+    // The model's one-session-per-owner-Proc rule. Live kernel stripes cannot
+    // be confused with a reused pid; a second connection cannot rebind an owner.
+    let peer = match peer_live_info(handle) {
+        Some(p) => p,
+        None => return stage_response(response, STATUS_PERMISSION_DENIED, &[]),
+    };
+    if !(&*core::ptr::addr_of!(SESSIONS)).can_auth(peer.stripes) {
         return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
     }
 
@@ -2238,8 +2091,13 @@ unsafe fn handle_auth(owner_conn_id: u64, payload: &[u8], response: &mut Vec<u8>
     }
     let _ = t_explicit_bzero(entropy.as_mut_ptr(), TOKEN_ENTROPY_BYTES);
 
-    session_install(user, &token, &keypair, owner_conn_id);
+    let installed = (&mut *core::ptr::addr_of_mut!(SESSIONS)).install(
+        peer.stripes, owner_conn_id, state.principal_id, user, &token, &keypair);
     wipe(&mut keypair);
+    if !installed {
+        wipe(&mut token);
+        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
+    }
 
     stage_response(response, STATUS_OK, &token);
     wipe(&mut token);
@@ -3057,7 +2915,7 @@ unsafe fn handle_clearance_list(payload: &[u8], response: &mut Vec<u8>) {
     if !session_token_matches(payload) {
         return stage_response(response, STATUS_BAD_AUTH, &[]);
     }
-    let user = match session_user_copy() {
+    let user = match session_user_copy(payload) {
         Some(u) => u,
         None => return stage_response(response, STATUS_BAD_AUTH, &[]),
     };
@@ -3253,7 +3111,7 @@ unsafe fn handle_clearance_activate(handle: i64, payload: &[u8], response: &mut 
     if !session_token_matches(token) {
         return stage_response(response, STATUS_BAD_AUTH, &[]);
     }
-    let user = match session_user_copy() {
+    let user = match session_user_copy(token) {
         Some(u) => u,
         None => return stage_response(response, STATUS_BAD_AUTH, &[]),
     };
@@ -3324,15 +3182,7 @@ unsafe fn handle_clearance_activate_self(handle: i64, payload: &[u8], response: 
     // Compared by id, not by name -- ids come from the monotonic allocator with
     // burned entries, so they cannot be recycled onto a different human the way
     // a re-created name could.
-    let sess_user = match session_user_copy() {
-        Some(u) => u,
-        None => return stage_response(response, STATUS_BAD_AUTH, &[]),
-    };
-    let sess_principal = match user_states_find(&sess_user) {
-        Some(s) => s.principal_id,
-        None => return stage_response(response, STATUS_BAD_AUTH, &[]),
-    };
-    if sess_principal != peer.principal_id {
+    if !(&*core::ptr::addr_of!(SESSIONS)).has_principal(peer.principal_id) {
         return stage_response(response, STATUS_BAD_AUTH, &[]);
     }
 
@@ -3569,10 +3419,10 @@ unsafe fn handle_clearance_revoke(handle: i64, payload: &[u8], response: &mut Ve
 // grant (SYS_CAP_GRANT_IMPERIUM, PROPAGATING when the level says so); then it
 // stages the reply, answers the parked read, ENDs the episode, closes the
 // console handle and wipes every buffer. A SAK with nothing pending shows a
-// "nothing pending" panel and ENDs on any key.
+// "nothing pending" panel and ENDs on Enter or Esc.
 //
 // Bounds: one slot; 60 s from the request to a SAK else TIMEOUT; 60 s for the
-// key prompt else TIMEOUT; wrong keys counted per (user, level) (the RECOVER
+// key prompt, timed from the SAK so the requester cannot aim it, else TIMEOUT; wrong keys counted per (user, level) (the RECOVER
 // discipline) -- past IMPERIUM_FAIL_MAX the key is not even asked for. The
 // episode blocks corvus's other clients for its duration (their 9P messages
 // wait in the kernel rings): a documented residue, simpler to audit than a
@@ -3596,6 +3446,7 @@ static mut IMPERIUM_PENDING: Option<ImperiumPending> = None;
 
 const IMPERIUM_REQUEST_TIMEOUT_NS: u64 = 60 * 1_000_000_000;
 const IMPERIUM_PROMPT_TIMEOUT_MS: u64 = 60_000;
+const PANEL_SWALLOW_MAX: usize = 4096;
 const IMPERIUM_PROMPT_SLICE_MS: u64 = 1000;
 // Wrong keys per (user, level) before the level locks until restart. A decline
 // (empty key / Ctrl-C) or a prompt timeout is not a wrong key and is not
@@ -3701,8 +3552,12 @@ unsafe fn imperium_pending_remaining_ms() -> Option<i32> {
     Some(core::cmp::min(ms, (i32::MAX as u64) - 1) as i32 + 1)
 }
 
+fn bytes_text(b: &[u8]) -> &str {
+    core::str::from_utf8(b).unwrap_or("?")
+}
+
 fn putbytes(b: &[u8]) {
-    t_putstr(core::str::from_utf8(b).unwrap_or("?"));
+    t_putstr(bytes_text(b));
 }
 
 fn put_hex64(v: u64) {
@@ -3845,17 +3700,29 @@ struct EpisodeIo {
     generation: u64,
     model: lictor::model::Model,
 }
+// What opening the episode's channel found. `Gone` owes no END: the kernel closed
+// that episode itself, and an END here could close a newer one.
+enum EpisodeOpen {
+    Ready(EpisodeIo),
+    Gone,
+    Failed,
+}
 impl EpisodeIo {
-    unsafe fn open() -> Option<Self> {
+    unsafe fn open() -> EpisodeOpen {
         use lictor::endpoint as ep;
         let mut m = ep::Message::default();
-        ep::call(ep::QUERY, &mut m).ok()?;
-        let (serial, generation) = match m.phase {
-            0 => { let fd = t_console_open(); if fd < 0 { return None; } (fd, 0) },
-            2 if m.generation != 0 => (-1, m.generation),
-            _ => return None,
+        if ep::call(ep::QUERY, &mut m).is_err() { return EpisodeOpen::Failed; }
+        let (serial, generation) = match m.episode_medium() {
+            Some(ep::EpisodeMedium::Gone) => return EpisodeOpen::Gone,
+            Some(ep::EpisodeMedium::Serial) => {
+                let fd = t_console_open();
+                if fd < 0 { return EpisodeOpen::Failed; }
+                (fd, 0)
+            }
+            Some(ep::EpisodeMedium::Graphical { generation }) => (-1, generation),
+            None => return EpisodeOpen::Failed,
         };
-        Some(Self { serial, generation, model: lictor::model::Model::default() })
+        EpisodeOpen::Ready(Self { serial, generation, model: lictor::model::Model::default() })
     }
     fn request(&mut self, p: &ImperiumPending) {
         self.model = lictor::model::Model {
@@ -3875,9 +3742,18 @@ impl EpisodeIo {
     // grant. Merely withholding the reply is not the security boundary: the
     // kernel independently refuses early /use attempts by a polling requester.
     unsafe fn finish(&self) -> bool {
+        use lictor::endpoint as ep;
+        if self.generation != 0 {
+            // A failed seat already closed this episode, and the console may be
+            // running a newer one from the operator's BREAK. END names no episode,
+            // and ending that one would eat its prompt and unfreeze the console.
+            let mut m = ep::Message::default();
+            if ep::call(ep::QUERY, &mut m).is_err() || !m.owns_graphical_episode(self.generation) {
+                return false;
+            }
+        }
         if t_console_episode(T_CONSOLE_EPISODE_END) != 0 { return false; }
         if self.generation == 0 { return true; }
-        use lictor::endpoint as ep;
         for _ in 0..600 {
             let mut m = ep::Message::default();
             if ep::call(ep::QUERY, &mut m).is_err() || m.generation != self.generation { return false; }
@@ -4036,11 +3912,19 @@ unsafe fn console_read_key(fd: &mut EpisodeIo, timeout_ms: u64) -> KeyRead {
     }
 }
 
-// Dismiss an informational panel: any byte, or the bound.
-unsafe fn console_wait_any_key(fd: &mut EpisodeIo, timeout_ms: u64) {
+// Dismiss an informational panel: Enter, Esc, or the bound. Every other byte is
+// swallowed, so the rest of a key still being typed when a panel comes up never
+// reaches the surface the episode returns to. The swallow cap bounds the loop
+// when a broken clock leaves only the idle fallback, which a flood never feeds.
+unsafe fn console_wait_dismiss(fd: &mut EpisodeIo, timeout_ms: u64) {
     let start = monotonic_ns();
     let mut idle: u64 = 0;
-    let _ = console_next_byte(fd, start, timeout_ms, &mut idle);
+    for _ in 0..PANEL_SWALLOW_MAX {
+        match console_next_byte(fd, start, timeout_ms, &mut idle) {
+            NextByte::Byte(0x0d | 0x0a | 0x1b) | NextByte::Timeout | NextByte::Error => return,
+            NextByte::Byte(_) => {}
+        }
+    }
 }
 
 fn caps_names(caps: u64, out: &mut Vec<&'static [u8]>) {
@@ -4120,18 +4004,29 @@ unsafe fn verdict(fd: &mut EpisodeIo, out: &mut Vec<u8>, line: &[u8], state: lic
     fd.model.state = state;
     fd.model.notice = line.to_vec();
     out.clear();
-    provincia::compose_verdict(line, out);
-    if console_write_all(fd, out) && fd.generation != 0 { console_wait_any_key(fd, 10_000); }
+    provincia::compose_verdict_panel(line, out);
+    // A verdict closes on Enter or Esc on both media (vote 70). It waits even when the
+    // frame was not confirmed: whatever is typed meanwhile is swallowed, and a medium
+    // that failed ends the wait at once.
+    let _ = console_write_all(fd, out);
+    console_wait_dismiss(fd, 10_000);
 }
 
-// The `sak` note arrived: the kernel opened the episode (the console is ours
-// alone until END). Everything trusted happens here, then END + close + wipe
-// on every path.
+// The `sak` note arrived: the kernel opened an episode, which may already be over.
+// While it runs the console is ours alone until END. Everything trusted happens
+// here, then END + close + wipe on every path that found an episode.
 unsafe fn episode_consume(conns: &mut Vec<Conn>) {
-    let Some(mut channel) = EpisodeIo::open() else {
-        t_putstr("corvus: imperium: episode: console open FAILED -- ending\n");
-        episode_end();
-        return;
+    let mut channel = match EpisodeIo::open() {
+        EpisodeOpen::Ready(channel) => channel,
+        EpisodeOpen::Gone => {
+            t_putstr("corvus: imperium: episode: over before its query -- no prompt\n");
+            return;
+        }
+        EpisodeOpen::Failed => {
+            t_putstr("corvus: imperium: episode: console open FAILED -- ending\n");
+            episode_end();
+            return;
+        }
     };
     let fd = &mut channel;
     let mut out: Vec<u8> = Vec::new();
@@ -4140,7 +4035,7 @@ unsafe fn episode_consume(conns: &mut Vec<Conn>) {
         None => {
             provincia::compose_nothing_pending(&mut out);
             let _ = console_write_all(fd, &out);
-            console_wait_any_key(fd, IMPERIUM_PROMPT_TIMEOUT_MS);
+            console_wait_dismiss(fd, IMPERIUM_PROMPT_TIMEOUT_MS);
             out.clear();
             provincia::compose_verdict(b"trusted path: done", &mut out);
             let _ = console_write_all(fd, &out);
@@ -4184,6 +4079,13 @@ unsafe fn episode_confer(
     conns: &mut Vec<Conn>,
     out: &mut Vec<u8>,
 ) -> ImperiumOutcome {
+    // 0. The request's window runs from the request to the SAK; past it the
+    //    request is answered TIMEOUT and nothing is asked.
+    if monotonic_ns() >= p.deadline_ns {
+        verdict(fd, out, b"imperium TIMEOUT: request expired", lictor::model::State::Expired);
+        t_putstr("corvus: imperium: SAK after the request's window\n");
+        return ImperiumOutcome::Timeout;
+    }
     // 1. The rate limit, BEFORE the provincia and any KDF: a locked subject is
     //    told so and asked nothing.
     if imperium_fail_count(&p.user, p.level) >= IMPERIUM_FAIL_MAX {
@@ -4191,10 +4093,10 @@ unsafe fn episode_confer(
         out.clear();
         provincia::compose_locked(&p.user, p.level, out);
         let _ = console_write_all(fd, out);
-        console_wait_any_key(fd, IMPERIUM_PROMPT_TIMEOUT_MS);
-        t_putstr("corvus: imperium: RATE-LIMITED ");
-        putbytes(&p.user);
-        t_putstr("\n");
+        console_wait_dismiss(fd, IMPERIUM_PROMPT_TIMEOUT_MS);
+        // One console write: another process's line can land between two, and
+        // the seat scenarios read these three verdict lines whole.
+        t_putstr(&alloc::format!("corvus: imperium: RATE-LIMITED {}\n", bytes_text(&p.user)));
         return ImperiumOutcome::RateLimited;
     }
     // 2. The provincia: the whole grant, on the unforgeable channel, first.
@@ -4218,9 +4120,10 @@ unsafe fn episode_confer(
         t_putstr("corvus: imperium: console write FAILED\n");
         return ImperiumOutcome::Internal;
     }
-    // 3. The key.
-    let remaining = p.deadline_ns.saturating_sub(monotonic_ns()) / 1_000_000;
-    let mut key = match console_read_key(fd, remaining.min(IMPERIUM_PROMPT_TIMEOUT_MS)) {
+    // 3. The key, on its own clock from the SAK: the request's window ended when
+    //    the person answered it, and a prompt cut to the window's remainder would
+    //    let the requester time a verdict into the middle of the typing.
+    let mut key = match console_read_key(fd, IMPERIUM_PROMPT_TIMEOUT_MS) {
         KeyRead::Key(k) => k,
         KeyRead::Declined => {
             verdict(fd, out, b"imperium DECLINED", lictor::model::State::Cancelled);
@@ -4266,9 +4169,7 @@ unsafe fn episode_confer(
     if !good {
         imperium_fail_inc(&p.user, p.level);
         verdict(fd, out, b"imperium DENIED: wrong key", lictor::model::State::Denied);
-        t_putstr("corvus: imperium: DENIED (wrong key) for ");
-        putbytes(&p.user);
-        t_putstr("\n");
+        t_putstr(&alloc::format!("corvus: imperium: DENIED (wrong key) for {}\n", bytes_text(&p.user)));
         return ImperiumOutcome::Denied;
     }
     imperium_fail_reset(&p.user, p.level);
@@ -4297,10 +4198,6 @@ unsafe fn episode_confer(
         verdict(fd, out, b"imperium DENIED: eligibility revoked", lictor::model::State::Denied);
         return ImperiumOutcome::Denied;
     }
-    if monotonic_ns() >= p.deadline_ns {
-        verdict(fd, out, b"imperium TIMEOUT: request expired", lictor::model::State::Expired);
-        return ImperiumOutcome::Timeout;
-    }
     // 6. The grant. The kernel bounds a PROPAGATING mask to
     //    CAP_GRANTABLE_IMPERIUM and refuses its redeem into an existing scope
     //    (propagating never nests -- abdicate first).
@@ -4314,14 +4211,10 @@ unsafe fn episode_confer(
         return ImperiumOutcome::Internal;
     }
     verdict(fd, out, b"Authority conferred to the requesting process.", lictor::model::State::Success);
-    let mut nbuf = [0u8; 12];
-    t_putstr("corvus: imperium: CONFERRED to ");
-    putbytes(&p.user);
-    t_putstr(" session ");
-    t_putstr(usize_dec(session as usize, &mut nbuf));
-    t_putstr(" caps 0x");
-    put_hex64(p.caps);
-    t_putstr("\n");
+    t_putstr(&alloc::format!(
+        "corvus: imperium: CONFERRED to {} session {} caps 0x{:016x}\n",
+        bytes_text(&p.user), session, p.caps
+    ));
     ImperiumOutcome::Conferred { session }
 }
 
@@ -4453,7 +4346,7 @@ unsafe fn handle_wrap(payload: &[u8], response: &mut Vec<u8>) {
     if !session_token_matches(token) {
         return stage_response(response, STATUS_BAD_AUTH, &[]);
     }
-    let session_user = match session_user_copy() {
+    let session_user = match session_user_copy(token) {
         Some(u) => u,
         None => return stage_response(response, STATUS_BAD_AUTH, &[]),
     };
@@ -4465,7 +4358,7 @@ unsafe fn handle_wrap(payload: &[u8], response: &mut Vec<u8>) {
         return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
     }
 
-    let mut keypair = match session_keypair_copy() {
+    let mut keypair = match session_keypair_copy(token) {
         Some(kp) => kp,
         None => return stage_response(response, STATUS_INTERNAL_ERROR, &[]),
     };
@@ -4534,7 +4427,7 @@ unsafe fn handle_unwrap(payload: &[u8], response: &mut Vec<u8>) {
     if !session_token_matches(token) {
         return stage_response(response, STATUS_BAD_AUTH, &[]);
     }
-    let session_user = match session_user_copy() {
+    let session_user = match session_user_copy(token) {
         Some(u) => u,
         None => return stage_response(response, STATUS_BAD_AUTH, &[]),
     };
@@ -4546,7 +4439,7 @@ unsafe fn handle_unwrap(payload: &[u8], response: &mut Vec<u8>) {
         return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
     }
 
-    let mut keypair = match session_keypair_copy() {
+    let mut keypair = match session_keypair_copy(token) {
         Some(kp) => kp,
         None => return stage_response(response, STATUS_INTERNAL_ERROR, &[]),
     };
@@ -4577,19 +4470,12 @@ unsafe fn handle_session_close(conn_id: u64, payload: &[u8], response: &mut Vec<
     if !session_token_matches(payload) {
         return stage_response(response, STATUS_NOT_FOUND, &[]);
     }
-    // Only the session-OWNING connection may close it via the verb. A
-    // non-owning bearer-token connection -- the storage coordinator pulling a
-    // per-user DEK over the S6.3 token-forward -- holds a valid token but must
-    // not wipe a live login session (that would break A-4 legate elevation,
-    // which re-presents the same token). The connection-close path
-    // (close_conn) already gates on ownership; this gates the explicit verb,
-    // completing the lift. session_owner_conn_id() is 0 only when no session
-    // is active and conn_id is always >= 1 (the allocator skips the 0
-    // sentinel), so a non-owner can never alias the no-owner state.
-    if conn_id != session_owner_conn_id() {
+    // A forwarded token may use a record, never retire its owner.
+    let owner = (&*core::ptr::addr_of!(SESSIONS)).find(payload).map(|s| s.connection());
+    if owner != Some(conn_id) {
         return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
     }
-    session_clear();
+    (&mut *core::ptr::addr_of_mut!(SESSIONS)).clear_connection(conn_id);
     stage_response(response, STATUS_OK, &[]);
 }
 
@@ -4807,7 +4693,7 @@ fn drain_response(conn: &mut Conn, out: &mut [u8], cap: usize) -> usize {
 // never collides in practice, and a confused client gets the latest
 // response).
 unsafe fn try_dispatch_verb(conn: &mut Conn) {
-    while conn.pending_request.len() >= REQ_HDR_LEN {
+    if conn.pending_request.len() >= REQ_HDR_LEN {
         let verb_id = conn.pending_request[0];
         let protocol_version = conn.pending_request[1];
         let payload_len = (conn.pending_request[2] as usize)
@@ -4846,8 +4732,8 @@ unsafe fn try_dispatch_verb(conn: &mut Conn) {
 
         // Have a full frame. Dispatch.
         // SAFETY: copy the payload out before touching pending_request
-        // again (handlers don't mutate pending_request but we re-enter
-        // the loop after, so be defensive).
+        // again (handlers don't mutate pending_request, but the frame is
+        // drained below, so be defensive).
         let payload = &conn.pending_request[REQ_HDR_LEN..REQ_HDR_LEN + payload_len];
         let mut payload_owned = Vec::with_capacity(payload.len());
         payload_owned.extend_from_slice(payload);
@@ -4867,7 +4753,7 @@ unsafe fn try_dispatch_verb(conn: &mut Conn) {
         let conn_id = conn.conn_id;
 
         match verb_id {
-            VERB_AUTH => handle_auth(conn_id, &payload_owned, &mut conn.pending_response),
+            VERB_AUTH => handle_auth(conn_handle, conn_id, &payload_owned, &mut conn.pending_response),
             VERB_SESSION_CLOSE => handle_session_close(conn_id, &payload_owned,
                                                        &mut conn.pending_response),
             VERB_UNWRAP => handle_unwrap(&payload_owned, &mut conn.pending_response),
@@ -4913,7 +4799,7 @@ unsafe fn try_dispatch_verb(conn: &mut Conn) {
 
         // Process at most one frame per Twrite at v1.0 (strict request-
         // response; a queued second request before the first response
-        // drains is a client protocol error — let the loop handle it).
+        // drains is a client protocol error, left for the next Twrite).
         return;
     }
 }
@@ -5342,8 +5228,6 @@ unsafe fn service_conn(conn: &mut Conn) -> Result<bool, ()> {
 // Server loop.
 // =============================================================================
 
-const MAX_CONNS: usize = 8;
-
 // The poll set is [listener, the notes fd] + per-conn.
 const POLL_FIXED: usize = 2;
 
@@ -5358,8 +5242,17 @@ unsafe fn srv_server_loop(listener: i64, notes: &Notes) -> i64 {
     let notes_fd = notes.as_raw_fd();
 
     loop {
-        // Build pollfd list.
-        pollfds[0] = TPollFd { fd: listener as i32, events: T_POLLIN, revents: 0 };
+        // Build pollfd list. The listener is asked about only while there is
+        // room to accept: at a full pool a waiting connect would keep it
+        // readable, the accept would be skipped, and every poll would return
+        // at once. Unasked, it parks the loop; its hang-up is reported either
+        // way, and a conn that closes re-arms it on the next pass.
+        let room = conns.len() < MAX_CONNS;
+        pollfds[0] = TPollFd {
+            fd: listener as i32,
+            events: if room { T_POLLIN } else { 0 },
+            revents: 0,
+        };
         pollfds[1] = TPollFd { fd: notes_fd, events: T_POLLIN, revents: 0 };
         let nfds = POLL_FIXED + conns.len();
         for (i, c) in conns.iter().enumerate() {
@@ -5380,49 +5273,42 @@ unsafe fn srv_server_loop(listener: i64, notes: &Notes) -> i64 {
         // show "nothing pending" and strand the request until its timeout.
         let sak_ready = pollfds[1].revents & T_POLLIN != 0;
 
-        // Accept new connections.
-        if pollfds[0].revents & T_POLLIN != 0 {
-            if conns.len() < MAX_CONNS {
-                let h = t_srv_accept(listener);
-                if h >= 0 {
-                    let mut peer = TSrvPeerInfo::default();
-                    // F4 close (P5-corvus-srv-impl audit): fail-closed
-                    // on a non-zero `t_srv_peer` rc. The pre-audit code
-                    // discarded the return and left `peer` at zeros —
-                    // future admin verbs (P5-hostowner-b) that read
-                    // `caps`/`stripes` for gating would have aliased a
-                    // failed-read with a fail-closed value rather than
-                    // explicitly catching it. Better to refuse the
-                    // accept now than to admit an unknown-identity
-                    // conn into the loop. The handle is closed so the
-                    // kernel-side SrvConn tears down promptly.
-                    if t_srv_peer(h, &mut peer) != 0 {
-                        let _ = t_close(h);
-                        // Continue — the kernel's tear-down on
-                        // `t_close` will surface to a subsequent
-                        // listener-side state; corvus's loop will
-                        // re-poll.
-                    } else {
-                        conns.push(Conn::new(h, peer, next_conn_id));
-                        // Skip the 0 sentinel on the 2^64 wrap so a recycled
-                        // id can never alias the "no owner" value and falsely
-                        // pass the SESSION_CLOSE / close_conn ownership gate.
-                        next_conn_id = next_conn_id.wrapping_add(1);
-                        if next_conn_id == 0 {
-                            next_conn_id = 1;
-                        }
+        // Accept new connections. Reached only with room: a full pool leaves
+        // the listener unasked, and the kernel's accept backlog holds the
+        // connects that wait (SRV_ACCEPT_BACKLOG, kernel/devsrv.c).
+        if room && pollfds[0].revents & T_POLLIN != 0 {
+            let h = t_srv_accept(listener);
+            if h >= 0 {
+                let mut peer = TSrvPeerInfo::default();
+                // F4 close (P5-corvus-srv-impl audit): fail-closed
+                // on a non-zero `t_srv_peer` rc. The pre-audit code
+                // discarded the return and left `peer` at zeros —
+                // future admin verbs (P5-hostowner-b) that read
+                // `caps`/`stripes` for gating would have aliased a
+                // failed-read with a fail-closed value rather than
+                // explicitly catching it. Better to refuse the
+                // accept now than to admit an unknown-identity
+                // conn into the loop. The handle is closed so the
+                // kernel-side SrvConn tears down promptly.
+                if t_srv_peer(h, &mut peer) != 0 {
+                    let _ = t_close(h);
+                    // Continue — the kernel's tear-down on
+                    // `t_close` will surface to a subsequent
+                    // listener-side state; corvus's loop will
+                    // re-poll.
+                } else {
+                    conns.push(Conn::new(h, peer, next_conn_id));
+                    // Skip the 0 sentinel on the 2^64 wrap so a recycled
+                    // id can never alias the "no owner" value and falsely
+                    // pass the SESSION_CLOSE / close_conn ownership gate.
+                    next_conn_id = next_conn_id.wrapping_add(1);
+                    if next_conn_id == 0 {
+                        next_conn_id = 1;
                     }
                 }
-                // else: listener torn down; loop will pick it up via
-                // POLLHUP on the listener (T_POLLHUP isn't requested
-                // here — at v1.0 corvus only ever sees POLLIN on the
-                // listener).
-            } else {
-                // Backlog full; defer accept (the listener's accept
-                // backlog absorbs up to SRV_ACCEPT_BACKLOG = 16 per
-                // kernel/devsrv.c). Continue serving extant conns; the
-                // backlog will drain as conns close.
             }
+            // else: the listener was torn down; its POLLHUP, reported
+            // whether asked for or not, ends the loop below.
         }
         if pollfds[0].revents & T_POLLHUP != 0 {
             // Listener torn down (admin/proc exit / unposted). Drain
@@ -5496,17 +5382,9 @@ unsafe fn close_conn(conns: &mut Vec<Conn>, idx: usize) {
     wipe(&mut conn.out_buf);
     wipe(&mut conn.pending_request);
     wipe(&mut conn.pending_response);
-    // A-5b: clear the global AUTH session only when its OWNING connection
-    // (the one that ran AUTH) closes. A non-owning bearer-token connection
-    // -- e.g. the A-5b storage coordinator that presented login's token for
-    // an UNWRAP -- disconnecting must NOT wipe a live login session (that
-    // would break mid-session A-4 legate elevation, which re-presents the
-    // same token). The SESSION_CLOSE verb is likewise owner-gated
-    // (handle_session_close); only process shutdown clears unconditionally.
-    let owner = session_owner_conn_id();
-    if owner != 0 && conn.conn_id == owner {
-        session_clear();
-    }
+    // Retire exactly this connection's AUTH record. A borrowed token and
+    // another user's connection are independent of this lifetime.
+    (&mut *core::ptr::addr_of_mut!(SESSIONS)).clear_connection(conn.conn_id);
     // IM-3: a requester that left takes its pending request with it (a later
     // SAK must find nothing pending); its parked read dies with the conn.
     imperium_pending_cancel_if_conn(conn.conn_id);
@@ -5726,13 +5604,13 @@ pub extern "C" fn rs_main() -> i64 {
     }
 
     let rc = unsafe { srv_server_loop(listener, &notes) };
+    unsafe { (&mut *core::ptr::addr_of_mut!(SESSIONS)).clear_all() };
+    let _ = unsafe { t_close(listener) };
     if rc < 0 {
         t_putstr("corvus: srv_server_loop FAILED\n");
         return 1;
     }
 
-    unsafe { session_clear() };
-    let _ = unsafe { t_close(listener) };
     t_putstr("corvus: srv_server_loop returned cleanly; shutting down\n");
     0
 }

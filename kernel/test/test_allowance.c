@@ -14,33 +14,19 @@
 
 #include "test.h"
 
+#include "../../arch/arm64/exception.h"
+
 #include <thylacine/allowance.h>
+#include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/pci_handle.h>   // kobj_pci_resolve_bdf (the PCI gate leg)
+#include <thylacine/pci_irq.h>      // PCI_IRQ_INTX (the commit-race leg)
 #include <thylacine/notes.h>
 #include <thylacine/proc.h>
 #include <thylacine/types.h>
 #include <thylacine/virtio.h>       // VIRTIO_DEVICE_ID_RNG
-
-void test_allowance_null_is_broad(void);
-void test_allowance_mmio_containment(void);
-void test_allowance_irq_membership(void);
-void test_allowance_dma_cap(void);
-void test_allowance_revoked_permits_nothing(void);
-void test_allowance_confer_rejects_overcap(void);
-void test_allowance_handle_alloc_broad(void);
-void test_allowance_handle_alloc_revoked_aborts(void);
-void test_allowance_clone_inherit(void);
-void test_allowance_free_null_tolerant(void);
-void test_allowance_pci_membership(void);
-void test_allowance_pci_claim_handler_gate(void);
-void test_allowance_confer_within_parent(void);
-
-// The SYS_PCI_CLAIM handler is not header-declared (a syscall handler); the
-// F2 regression drives it directly (the established test-TU extern pattern).
-extern s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1);
-void test_allowance_revoke_on_group_terminate(void);
-void test_allowance_narrowed_proc_cannot_spawn(void);
+#include <thylacine/syscall.h>
+#include <thylacine/thread.h>
 
 // Mirror the test_handle.c proc make/drop: proc_alloc gives a fresh Proc with
 // an empty handle table + a NULL (broad) allowance; test_proc_drop ZOMBIEs +
@@ -171,8 +157,28 @@ void test_allowance_handle_alloc_revoked_aborts(void) {
     // re-check) would install here and violate HandlesWithinAllowance.
     proc_revoke_allowance(p);
     hidx_t h2 = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
-    TEST_ASSERT(h2 < 0, "revoked commit aborts (-1) -- the race regression");
+    TEST_EXPECT_EQ(h2, -1, "revoked commit aborts (-1) -- the race regression");
     adrop(p);
+}
+
+// A narrowed allowance's commit on a full table answers the table's EMFILE,
+// never the revoke's -1, and a revoked one on the same full table answers -1
+// (operator vote M75): the two failures stay apart.
+void test_allowance_handle_alloc_full_is_not_revoked(void) {
+    struct Proc *p = amk();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u32 irq[1] = { 40 };
+    TEST_ASSERT(proc_confer_allowance(p, NULL, 0, irq, 1, 0, NULL, 0) == 0, "confer");
+    int filled = 0;
+    while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) filled++;
+    hidx_t full = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    proc_revoke_allowance(p);
+    hidx_t revoked = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    adrop(p);
+    TEST_EXPECT_EQ(filled, PROC_HANDLE_MAX, "the fill took every slot");
+    TEST_EXPECT_EQ(full, -T_E_MFILE, "a full table under a live allowance answers EMFILE");
+    TEST_EXPECT_EQ(revoked, -1, "a revoked allowance answers -1, full table or not");
 }
 
 void test_allowance_clone_inherit(void) {
@@ -256,32 +262,34 @@ void test_allowance_pci_membership(void) {
     TEST_ASSERT(PCI_BDF_PACK(0xFF, 0x1F, 0x07) == ((0xFFu << 16) | (0x1Fu << 8) | 0x07u),
         "full-range pack matches the bit layout");
 
-    // The resolve leg, IF the live rng-pci is present (some configs have no
-    // PCIe root). Confer the rng's OWN bdf -> permits; confer a fabricated bdf
-    // -> denies the rng's. The SYS_PCI_CLAIM handler resolves the same bdf
-    // (kobj_pci_resolve_bdf == the first match kobj_pci_claim picks).
+    // The resolve leg, on the live rng-pci (test_requires). Confer the rng's
+    // OWN bdf -> permits; confer a fabricated bdf -> denies the rng's. The
+    // SYS_PCI_CLAIM handler resolves the same bdf (kobj_pci_resolve_bdf == the
+    // first match kobj_pci_claim picks).
     u8 rb, rd, rf;
-    if (kobj_pci_resolve_bdf(VIRTIO_DEVICE_ID_RNG, 0, &rb, &rd, &rf) == 0) {
-        u32 rng_bdf = PCI_BDF_PACK(rb, rd, rf);
-        struct Proc *q = amk();
-        TEST_ASSERT(q != NULL, "proc_alloc q");
-        u32 qpci[1] = { rng_bdf };
-        TEST_ASSERT(proc_confer_allowance(q, NULL, 0, NULL, 0, 0, qpci, 1) == 0, "confer rng bdf");
-        TEST_ASSERT(allowance_permits(q, HW_RES_PCI, rng_bdf, 0),
-            "narrowed-to-rng permits the rng claim (SYS_PCI_CLAIM would pass)");
-        adrop(q);
+    if (!test_requires(kobj_pci_resolve_bdf(VIRTIO_DEVICE_ID_RNG, 0, &rb, &rd, &rf) == 0,
+                       "thylacine.virtio-pci-rng", 0, true,
+                       "no PCI function carries its DeviceID"))
+        return;
+    u32 rng_bdf = PCI_BDF_PACK(rb, rd, rf);
+    struct Proc *q = amk();
+    TEST_ASSERT(q != NULL, "proc_alloc q");
+    u32 qpci[1] = { rng_bdf };
+    TEST_ASSERT(proc_confer_allowance(q, NULL, 0, NULL, 0, 0, qpci, 1) == 0, "confer rng bdf");
+    TEST_ASSERT(allowance_permits(q, HW_RES_PCI, rng_bdf, 0),
+        "narrowed-to-rng permits the rng claim (SYS_PCI_CLAIM would pass)");
+    adrop(q);
 
-        // A driver narrowed to a DIFFERENT function is denied the rng claim --
-        // the bypass the v1.0 fail-closed reject crudely covered, now precise.
-        struct Proc *r = amk();
-        TEST_ASSERT(r != NULL, "proc_alloc r");
-        u32 other = PCI_BDF_PACK((u8)(rb + 1), rd, rf);   // a neighbouring bus
-        u32 rpci[1] = { other };
-        TEST_ASSERT(proc_confer_allowance(r, NULL, 0, NULL, 0, 0, rpci, 1) == 0, "confer other bdf");
-        TEST_ASSERT(!allowance_permits(r, HW_RES_PCI, rng_bdf, 0),
-            "narrowed-to-other denied the rng claim (SYS_PCI_CLAIM would reject)");
-        adrop(r);
-    }
+    // A driver narrowed to a DIFFERENT function is denied the rng claim --
+    // the bypass the v1.0 fail-closed reject crudely covered, now precise.
+    struct Proc *r = amk();
+    TEST_ASSERT(r != NULL, "proc_alloc r");
+    u32 other = PCI_BDF_PACK((u8)(rb + 1), rd, rf);   // a neighbouring bus
+    u32 rpci[1] = { other };
+    TEST_ASSERT(proc_confer_allowance(r, NULL, 0, NULL, 0, 0, rpci, 1) == 0, "confer other bdf");
+    TEST_ASSERT(!allowance_permits(r, HW_RES_PCI, rng_bdf, 0),
+        "narrowed-to-other denied the rng claim (SYS_PCI_CLAIM would reject)");
+    adrop(r);
 }
 
 void test_allowance_pci_claim_handler_gate(void) {
@@ -289,12 +297,15 @@ void test_allowance_pci_claim_handler_gate(void) {
     // Proc -- the wiring (resolve -> allowance_permits(HW_RES_PCI) -> claim/deny)
     // the pci_membership unit test (predicate + resolve in isolation) leaves
     // uncovered. A refactor that dropped the gate call at syscall.c would pass
-    // the predicate test but FAIL here. Guarded on the live rng-pci (no PCIe root
-    // -> SKIP). Drives it on kproc (CAP_ALL, so the CAP_HW_CREATE gate passes),
+    // the predicate test but FAIL here. Needs the live rng-pci (test_requires).
+    // Drives it on kproc (CAP_ALL, so the CAP_HW_CREATE gate passes),
     // temporarily narrowed + restored to broad before return (the
     // narrowed_proc_cannot_spawn discipline; single-threaded test window).
     u8 rb, rd, rf;
-    if (kobj_pci_resolve_bdf(VIRTIO_DEVICE_ID_RNG, 0, &rb, &rd, &rf) != 0) return;  // SKIP
+    if (!test_requires(kobj_pci_resolve_bdf(VIRTIO_DEVICE_ID_RNG, 0, &rb, &rd, &rf) == 0,
+                       "thylacine.virtio-pci-rng", 0, true,
+                       "no PCI function carries its DeviceID"))
+        return;
 
     struct Proc *me = kproc();
     TEST_ASSERT(me != NULL && me->allowance == NULL, "kproc broad");
@@ -325,6 +336,104 @@ void test_allowance_pci_claim_handler_gate(void) {
     proc_revoke_allowance(me);
     allowance_free(me);
     TEST_ASSERT(me->allowance == NULL, "kproc restored broad");
+}
+
+static s64 pci_irq_create_call(u64 handle, u64 mode) {
+    struct exception_context ctx;
+    for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
+    ctx.regs[0] = handle;
+    ctx.regs[1] = mode;
+    ctx.regs[8] = SYS_PCI_IRQ_CREATE;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    return (s64)ctx.regs[0];
+}
+
+static s64 g_pci_irq_no_cap_rc;
+
+static void pci_irq_no_cap_thunk(void *arg) {
+    (void)arg;
+    g_pci_irq_no_cap_rc = pci_irq_create_call(PROC_HANDLE_MAX - 1u, 0);
+    exits("ok");
+}
+
+// -T_E_PERM is -1, which reads as the flat sentinel: EIO through Pouch and Error::Io in
+// libthyla-rs. Mode 0 is refused past both gates, so each refusal here is one variable away
+// from reaching it.
+void test_allowance_pci_irq_create_refuses_by_name(void) {
+    u8 rb, rd, rf;
+    if (!test_requires(kobj_pci_resolve_bdf(VIRTIO_DEVICE_ID_RNG, 0, &rb, &rd, &rf) == 0,
+                       "thylacine.virtio-pci-rng", 0, true,
+                       "no PCI function carries its DeviceID"))
+        return;
+
+    struct Proc *me = kproc();
+    TEST_ASSERT(me != NULL && me->allowance == NULL, "kproc broad");
+    s64 h = sys_pci_claim_handler(VIRTIO_DEVICE_ID_RNG, 0);
+    TEST_ASSERT(h >= 0, "the rng's function");
+
+    s64 past_gates = pci_irq_create_call((u64)h, 0);
+    s64 no_handle = pci_irq_create_call(PROC_HANDLE_MAX - 1u, 0);
+
+    u32 other[1] = { PCI_BDF_PACK(rb, rd, (u8)(rf ^ 1)) };
+    TEST_ASSERT(proc_confer_allowance(me, NULL, 0, NULL, 0, 0, other, 1) == 0, "narrow to other fn");
+    s64 narrowed = pci_irq_create_call((u64)h, 0);
+    handle_close(me, (hidx_t)h);
+    proc_revoke_allowance(me);
+    allowance_free(me);
+    TEST_ASSERT(me->allowance == NULL, "kproc restored broad");
+
+    g_pci_irq_no_cap_rc = 0;
+    int pid = rfork(RFPROC, pci_irq_no_cap_thunk, NULL);
+    TEST_ASSERT(pid > 0, "a child with no capabilities");
+    int status = -42;
+    TEST_EXPECT_EQ(wait_pid(&status), pid, "reaped");
+
+    TEST_EXPECT_EQ(past_gates, -(s64)T_E_INVAL, "both gates passed, mode 0 is what refuses");
+    TEST_EXPECT_EQ(no_handle, -(s64)T_E_BADF, "the capability passed, the handle is what refuses");
+    TEST_EXPECT_EQ(narrowed, -(s64)T_E_ACCES, "outside the allowance: EACCES");
+    TEST_EXPECT_EQ(g_pci_irq_no_cap_rc, -(s64)T_E_ACCES, "no capability: EACCES");
+}
+
+// A revoke that wins the race between the gate and the handle's commit answers as
+// the gate does for the same revoked allowance, EACCES. One variable away, the
+// same create with the allowance whole commits.
+void test_allowance_pci_irq_create_revoke_at_commit_is_eacces(void) {
+    u8 rb, rd, rf;
+    if (!test_requires(kobj_pci_resolve_bdf(VIRTIO_DEVICE_ID_RNG, 0, &rb, &rd, &rf) == 0,
+                       "thylacine.virtio-pci-rng", 0, true,
+                       "no PCI function carries its DeviceID"))
+        return;
+
+    struct Proc *me = kproc();
+    TEST_ASSERT(me != NULL && me->allowance == NULL, "kproc broad");
+    s64 h = sys_pci_claim_handler(VIRTIO_DEVICE_ID_RNG, 0);
+    TEST_ASSERT(h >= 0, "the rng's function");
+
+    u32 own[1] = { PCI_BDF_PACK(rb, rd, rf) };
+    int narrowed = proc_confer_allowance(me, NULL, 0, NULL, 0, 0, own, 1);
+    u32 was = pci_irq_revokes_at_commit_for_test(1);
+    s64 raced = -1;
+    if (narrowed == 0) raced = pci_irq_create_call((u64)h, PCI_IRQ_INTX);
+    u32 left = pci_irq_revokes_at_commit_for_test(was);
+    if (raced >= 0) handle_close(me, (hidx_t)raced);
+    proc_revoke_allowance(me);
+    allowance_free(me);
+
+    int renarrowed = proc_confer_allowance(me, NULL, 0, NULL, 0, 0, own, 1);
+    s64 kept = -1;
+    if (renarrowed == 0) kept = pci_irq_create_call((u64)h, PCI_IRQ_INTX);
+    if (kept >= 0) handle_close(me, (hidx_t)kept);
+    handle_close(me, (hidx_t)h);
+    proc_revoke_allowance(me);
+    allowance_free(me);
+
+    TEST_ASSERT(me->allowance == NULL, "kproc restored broad");
+    TEST_EXPECT_EQ(narrowed, 0, "premise: narrowed to the rng's own function");
+    TEST_EXPECT_EQ(was, 0u, "premise: no revoke was armed before");
+    TEST_EXPECT_EQ(left, 0u, "the armed revoke met the commit");
+    TEST_EXPECT_EQ(raced, -(s64)T_E_ACCES, "a revoke that won the race answers EACCES");
+    TEST_EXPECT_EQ(renarrowed, 0, "control: narrowed again");
+    TEST_ASSERT(kept >= 0, "control: the same create commits with the allowance whole");
 }
 
 void test_allowance_confer_within_parent(void) {

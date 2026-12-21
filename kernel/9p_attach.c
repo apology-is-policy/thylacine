@@ -21,6 +21,7 @@
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
+#include <thylacine/visibility.h>
 
 #include "../arch/arm64/timer.h"
 #include "../mm/slub.h"
@@ -66,12 +67,15 @@ static struct p9_attached *g_p9_ctl_head;
 
 static void attached_ctl_link(struct p9_attached *a,
                               const u8 *aname, size_t aname_len) {
-    // Default label: the attach aname (printable-ASCII-sanitized,
-    // truncated). srvconn_attach_dev9p_root relabels /srv sessions.
+    // Default label: the attach aname, truncated, in the Proc name's
+    // alphabet -- ASCII graphics, `?` for anything else. The label is one
+    // column of its /ctl/9p-sessions row and the aname is the attacher's own
+    // bytes: a space kept would let it write that row's other columns.
+    // srvconn_attach_dev9p_root relabels /srv sessions.
     size_t n = 0;
     for (; n < sizeof(a->ctl_label) - 1 && n < aname_len; n++) {
         u8 ch = aname[n];
-        a->ctl_label[n] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+        a->ctl_label[n] = (ch > 0x20 && ch < 0x7f) ? (char)ch : '?';
     }
     a->ctl_label[n] = 0;
     if (n == 0) { a->ctl_label[0] = '-'; a->ctl_label[1] = 0; }
@@ -93,6 +97,7 @@ static void attached_ctl_unlink(struct p9_attached *a) {
     a->ctl_next = NULL;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 void p9_attached_set_ctl_ident(struct p9_attached *a, const char *label,
                                int id) {
     if (!a || a->magic != P9_ATTACHED_MAGIC) return;
@@ -321,11 +326,13 @@ void p9_attached_unref(struct p9_attached *a) {
     }
 }
 
+#ifdef KERNEL_TESTS
 // Legacy public name — unref-equivalent semantics for callers that hold
 // the single construction ref and never spawned walked privs.
 void p9_attached_destroy(struct p9_attached *a) {
     p9_attached_unref(a);
 }
+#endif // KERNEL_TESTS
 
 bool p9_attached_is_open(const struct p9_attached *a) {
     if (!a) return false;
@@ -362,8 +369,10 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     bool cape = srvconn_cape(cn) && __atomic_load_n(&cn->byte_mode, __ATOMIC_ACQUIRE);
 
     // The adapter wraps cn's c2s/s2c byte rings; its init takes ONE srvconn_ref.
-    // Pre-init failures leave cn untouched (the caller decides on teardown);
-    // post-init failures go through the adapter's close, which tears cn down.
+    // Pre-init failures leave cn untouched (the caller decides on teardown), as
+    // does the refusal of a conn taken already (below: *out_err 0, and the
+    // caller must not tear it down); every other post-init failure goes through
+    // the adapter's close, which tears cn down.
     struct p9_srvconn_transport *adapter = kmalloc(sizeof(*adapter), KP_ZERO);
     if (!adapter) { if (out_err) *out_err = -T_E_NOMEM; return NULL; }
     if (p9_srvconn_transport_init(adapter, cn) != 0) {
@@ -375,9 +384,22 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     // R1 F4 (SYS_ATTACH_9P_SRV) discipline: set kernel_attached as early as the
     // adapter commits, so a userspace close of the conn-endpoint handle skips
     // srvconn_teardown (the rings are load-bearing for this kernel 9P client).
-    srvconn_set_kernel_attached(cn);
+    // The take also ends EL0 I/O in flight on the client end before the
+    // Tversion goes out (vote M67): no EL0 byte follows it into c2s.
+    // A conn taken already carries a kernel 9P client: a second would share its
+    // tag space and its server's fid table (vote M68). Refused before a byte or
+    // the deadline is written. The first mount keeps the conn, so the adapter's
+    // reference goes without the close's teardown, and the answer is the bare -1.
+    if (!srvconn_set_kernel_attached(cn)) {
+        srvconn_unref(cn);
+        p9_srvconn_transport_destroy(adapter);
+        kfree(adapter);
+        return NULL;
+    }
     // R1 F1 discipline: bound the Tversion + Tattach handshake on the wall clock
     // (a hung server times out rather than wedging the caller indefinitely).
+    // Its recv reads this deadline, and so does a back-pressured Tattach's wait
+    // for room in c2s (vote M70).
     srvconn_set_client_deadline(cn,
         timer_now_ns() + SRVCONN_HANDSHAKE_DEADLINE_NS);
 
@@ -651,10 +673,17 @@ static int attached_orphan_sink(void *arg, u32 fid) {
     return 0;
 }
 
+static bool g_clunk_refused_quiet;
+
+void p9_clunk_refused_quiet_for_test(bool quiet) {
+    __atomic_store_n(&g_clunk_refused_quiet, quiet, __ATOMIC_RELAXED);
+}
+
 void p9_clunk_refused(u32 fid, int rc) {
     spin_lock(&g_closer_lock);
     g_closer_st.live_refusals++;
     spin_unlock(&g_closer_lock);
+    if (__atomic_load_n(&g_clunk_refused_quiet, __ATOMIC_RELAXED)) return;
     struct cons_diag_line dl;
     cons_diag_line_init(&dl);
     cons_diag_line_puts(&dl, "9p: close: clunk of fid ");
@@ -676,6 +705,21 @@ void p9_close_flush_failed(u32 fid, int rc) {
     struct cons_diag_line dl;
     cons_diag_line_init(&dl);
     cons_diag_line_puts(&dl, "9p: close: flush of fid ");
+    cons_diag_line_putdec(&dl, (u64)fid);
+    cons_diag_line_puts(&dl, " failed rc ");
+    cons_diag_line_putdec(&dl, (u64)(rc < 0 ? -rc : rc));
+    cons_diag_line_puts(&dl, "\n");
+    cons_diag_line_emit(&dl);
+}
+
+void p9_close_unlock_lost(u32 fid, int rc) {
+    spin_lock(&g_closer_lock);
+    g_closer_st.unlocks_lost++;
+    spin_unlock(&g_closer_lock);
+    if (__atomic_load_n(&g_close_flush_quiet, __ATOMIC_RELAXED)) return;
+    struct cons_diag_line dl;
+    cons_diag_line_init(&dl);
+    cons_diag_line_puts(&dl, "9p: close: unlock of fid ");
     cons_diag_line_putdec(&dl, (u64)fid);
     cons_diag_line_puts(&dl, " failed rc ");
     cons_diag_line_putdec(&dl, (u64)(rc < 0 ? -rc : rc));
@@ -810,7 +854,7 @@ static void closer_retire(struct p9_closer *self) {
     // RELEASE so no preempt lands between them, then a switch that never
     // returns (EXITING is never re-enqueued).
     (void)spin_lock_irqsave(NULL);
-    current_thread()->state = THREAD_EXITING;
+    thread_kthread_retire();   // the EXITING commit, under its Proc's threads_lock
     __atomic_store_n(&self->exited, true, __ATOMIC_RELEASE);
     sched();
     extinction("p9 closer: returned from its terminal sched");
@@ -877,6 +921,7 @@ void p9_close_job_lost(u32 fid, int rc) {
     spin_unlock(&g_closer_lock);
 }
 
+#ifdef KERNEL_TESTS
 u32 p9_closer_fail_spawns_for_test(u32 n) {
     return __atomic_exchange_n(&g_closer_fail_spawns, n, __ATOMIC_RELAXED);
 }
@@ -892,6 +937,22 @@ void p9_closer_hold_spawn_for_test(bool hold) {
 bool p9_closer_spawn_held_for_test(void) {
     return __atomic_load_n(&g_closer_hold, __ATOMIC_ACQUIRE) == 2u;
 }
+
+u32 p9_closer_test_release_knobs(void) {
+    u32 left = 0;
+    if (__atomic_exchange_n(&g_closer_fail_spawns, 0u, __ATOMIC_RELAXED) != 0)
+        left |= P9_CLOSER_TEST_KNOB_SPAWN;
+    if (__atomic_exchange_n(&g_closer_fail_nodes, 0u, __ATOMIC_RELAXED) != 0)
+        left |= P9_CLOSER_TEST_KNOB_NODE;
+    if (__atomic_exchange_n(&g_closer_hold, 0u, __ATOMIC_ACQ_REL) != 0)
+        left |= P9_CLOSER_TEST_KNOB_HOLD;
+    if (__atomic_exchange_n(&g_close_flush_quiet, false, __ATOMIC_RELAXED))
+        left |= P9_CLOSER_TEST_KNOB_QUIET;
+    if (__atomic_exchange_n(&g_clunk_refused_quiet, false, __ATOMIC_RELAXED))
+        left |= P9_CLOSER_TEST_KNOB_CLUNK_QUIET;
+    return left;
+}
+#endif
 
 static void closer_spawn_hold_for_test(void) {
     u32 armed = 1u;
@@ -946,6 +1007,7 @@ int p9_closer_start(void) {
     return closer_spawn() ? 0 : -1;
 }
 
+#ifdef KERNEL_TESTS
 void p9_closer_stats(struct p9_closer_stats *out) {
     if (!out) return;
     spin_lock(&g_closer_lock);
@@ -959,3 +1021,4 @@ void p9_closer_stats(struct p9_closer_stats *out) {
         out->runq++;
     spin_unlock(&g_closer_lock);
 }
+#endif // KERNEL_TESTS

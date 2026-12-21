@@ -2381,3 +2381,1359 @@ tools/test.sh
 
 - Phase 6 (Pouch; ROADMAP `§7A`) — `docs/phase6-status.md` — CLOSED at `218feb0`. Delivered the cross-compilation environment + the boundary-line for ported code.
 - Phase 5 (9P + Stratum integration + corvus; ROADMAP `§7`) — `docs/phase5-status.md` — CLOSED. Delivered the 9P client + Spoor + Territory + the corvus precedent for native Rust on libthyla-rs.
+
+## Thread-model C3: each Proc's threads under their own lock — 2026-10-22
+
+A chunk of the thread-model overhaul (`docs/thread-model-review.html`; Fable's E-6). Spec-first by operator vote
+(2026-10-21, decision 1, which named this lock as covered): C3a (`specs/thread_reap.tla` + ARCH 7.3.1) before C3b
+(the code). C3a landed as 58eca366a; C3b squashed from aux-3-c3 as 73ba2d90a.
+
+- **The lock.** `p->threads_lock` (IRQ-off, under `g_proc_table_lock`) guards the thread list, `thread_count`, a new
+  `live_threads`, `loom_sqpoll_count`, every `THREAD_EXITING` commit (`thread_commit_exiting_locked`, the only writer),
+  the debugger's focus and the per-Proc walks. A spawn and a non-last exit take no global lock. One per CPU; under
+  KERNEL_TESTS a per-CPU slot extincts on a second acquire, a non-holder release, or a `_locked` walker without it.
+- **Admission.** Spawn builds the thread unlinked and admits it in one hold: the claim, the cap, the link. The cap is
+  exact and no thread joins a group whose claim is set; the lockless pre-checks stay, so a doomed spawn rarely allocates.
+- **Exit.** The last thread out decides under the thread lock, drops it for the handle close, then commits nested in the
+  `g_proc_table_lock` hold that publishes ZOMBIE. The clear-child-tid store stays after the commit (exec's sole-thread
+  check relies on it; the plan to move it earlier was dropped before coding) and the FILE page-in refuses a thread that
+  is not RUNNING, so nothing past the commit sleeps.
+- **Found on the way.** Both spawn arms read the new tid after `ready()` (fixed; OPEN-BUGS 10-21 21:30Z). #237 F1, an
+  open P2 that lived only in its audit file, was enqueued (OPEN-BUGS 10-21 21:32Z) and folded into C4.
+- **Tests.** `resource.thread_admit_exact` (cap and claim, each a replayed race), `proc.threads_lock_slot`,
+  `demand_page.file_miss_refuses_exiting_thread`, `proc.spawn_arms_decide_at_the_admit` (both arms). Sabotage, each run
+  reading exactly its expected reds: A four reds (the cap leg, the slot, the fault guard, and the existing
+  `p9_closer.kill_at_final_close_start_forces_it` with the last-out mark moved past its window); B the claim leg plus
+  `EXTINCTION: threads_lock: a second Proc's thread lock on one CPU`; C `EXTINCTION: threads_lock: a _locked
+  thread-list walker without its Proc's lock`; D and D2 the new arm test, each arm alone.
+- **Audit.** Fable 5.1 r1 (cross-family, start == end): 0 P0 / 0 P1 / 1 P2 / 4 P3, all addressed (memory
+  `audit_thread_c3_closed_list.md`): F1 the section-28 I-24 / I-32 / I-39 cells re-pointed; F2 comments; F3 a test
+  terminal masks IRQs; F4 the lost-wake hazard recorded in the seam; F5 the arm-wiring test.
+- **Posture.** ci suite 2027/2027 (cb69dcfb6) and 2028/2028 (b86a0dafa), regreened after every sabotage set;
+  SMP matrix 50/50 PASS, 0 corruption (default smp1/4/8 + UBSan smp4/8, N=10, on b86a0dafa, ended 07:43Z 2026-10-22); thread_reap (clean 158 + 5 buggy), death_wake, caught_target, debug_stop and debug_step every cfg as claimed.
+  `cpubench storm 16 1000` (16,000 spawn+joins a run; hvf, -smp 4, one boot per image, measured after landing; vault
+  `msr-thread-storm`): one storm alone, median of 3, 61,309 threads/s on the pre-C3 tip a0128885b and 63,334 on C3
+  (inside the spread); four at once in four Procs, median per storm of 12, 96,613 and 146,176 threads/s (1.51x; the
+  ranges do not overlap). A spawn and a non-last exit no longer take the global lock, so separate Procs stop
+  serializing on it; one Proc's threads still share its own thread lock.
+- **Votes.** Operator votes 5 (thread-directed notes, C4) and 6 (`/proc/<pid>/thread/<tid>/`, C7) answered during this
+  chunk, both as recommended.
+
+## Thread-model C1: an exited thread is freed at its last switch-out — 2026-10-22
+
+A chunk of the thread-model overhaul (`docs/thread-model-review.html`, C1). Spec-first by operator vote (2026-10-21,
+decision 1): C1a (`specs/thread_reap.tla`'s C1 actions, ARCH 7.3.2, I-48) as 1f7b2c03d before C1b (the code, on
+aux-3-c1). Replaces the 2026-10-20 interim fix above, in which an exited thread waited for its Proc's next create.
+
+- **The reaper.** `sched_resume_tail` is the one resume half (`sched()`'s tail, and `sched_finish_task_switch` for the
+  trampolines and `thread_switch`). It reads whether `prev` is an exited user thread while `on_cpu` still pins it,
+  clears `on_cpu`, releases the handed-off run-queue lock, then calls `thread_reap_dead` with IRQs still masked. One
+  `threads_lock` hold folds the run time and stack watermark, clears a debug focus naming the thread and unlinks it;
+  the unlock is the last touch of the Proc; then the stack and the slot are freed. Kernel threads keep their joiners.
+- **Nothing else frees a user thread.** `proc_reap_exited_threads` and its four callers (both spawn arms, the SQPOLL
+  charge, exec) are deleted, with exec's off-CPU wait. Exec waits until it is the only thread on the list and re-checks
+  that, with the live count, at the swap. `wait_pid` waits for the zombie's `thread_count` to read 0 under its lock and
+  frees only the Proc. `thread_free` extincts on an exited user thread. At most one exited thread per CPU is counted;
+  KERNEL_TESTS checks it at every commit.
+- **Pulled in.** The run counts behind `/ctl` and the quiescence asserts walked each CPU's run tree without its lock
+  (OPEN-BUGS 10-22 08:15Z, P2). Per-band `nr_queued[]` counts kept under the lock replace the walk; the runnable dump
+  copies at most 16 rows per CPU under the lock and prints after.
+- **Fixtures.** User-Proc test threads are now freed at their switch-out, so their joins wait on the tid or the last
+  thread (`test_thread_join_reaped` / `_last`) and park with `test_thread_park_terminal`; the kernel-thread park
+  extincts outside kproc, so a miss fails loudly. Two unlocked `p->threads` walks in test_thread_spawn are locked.
+- **Self-found before audit.** `/pouch-hello-threads` asserted the interim timing (four joined workers still counted).
+  Its legs are now held-counted (four held workers read 5, the positive control), exited-freed (joined, nothing created,
+  the count reads 1 within 5 s) and join-churn (1..ncpu after 300 create+join).
+- **Tests.** `proc.exited_threads_freed_at_switch`, `proc.exited_threads_bounded_by_cpus`,
+  `proc.sqpoll_charge_after_finished_workers` (was `reap_before_sqpoll_charge`), `scheduler.run_counts_match_trees`;
+  `proc.reap_keeps_thread_cap_open` and both exec-wait tests kept. The old `proc.reap_exited_threads_frees_peers` is
+  gone with its function.
+- **The cap counts live threads** (operator vote 7, raised by corona on yip 0245). Both exit paths wake a joiner
+  right after the EXITING commit, before the resume path frees the thread, so a cap on `thread_count` refused a
+  process at 256 that had just joined a thread. `proc_thread_room_locked` (admission and the SQPOLL charge; the
+  private executor's charge on corona's branch uses it too) now reads `live_threads + loom_sqpoll_count`; spec first: `thread_reap.tla`'s
+  `ExitedNotCharged` and `ListBound`, and `thread_reap_buggy_cap_counts_exited` red on the old count. Witness
+  `proc.cap_counts_live_threads`: a fabricated peer committed EXITING with `on_cpu` raised, at the cap, then the
+  pre-check, the charge and a real admit all succeed (the control: every slot live, refused). The I-32 dossier
+  row, missed by the C1 dossier pass, now says so.
+- **Audit.** Round 1, holotype-reviewer on Fable 5.1 reviewing Opus 5.5 (MODEL start == end): 0 P0, 0 P1, 1 P2,
+  2 P3, no production defect. F1 [P2]: test fixtures read user-Proc Threads after the reaper freed them -> every
+  readied fixture thread is read by tid under its Proc's threads_lock (`test_thread_view`, `test_thread_sleeping`,
+  `test_thread_wake`), and what a thread sees after its own sleep is snapshotted by its entry. F2 [P3]: two
+  AUDIT-TRIGGERS rows named the deleted functions -> fixed, and the C1 row added. F3 [P3]: the fold test checked
+  only > 0 -> each worker records its run time and stack depth before it exits, and the test asserts the fold
+  covers them. Self-found, same rigor: the joey thread prover asserted the interim timing; three more fixture
+  reads of a freed thread (exit-close's debug_rendez wake, the dying-group workers' poll of main, the closer's
+  exit-close probe); a release check and a kstack read off a freed thread. The round missed the userspace
+  prover and the test release paths; the sweep's missed pattern was a thread publishing its own pointer.
+- **Posture.** Three Mac leases (10-22 14:00-14:16Z, 14:31-15:42Z, 16:23-16:36Z). TLC: `thread_reap` clean at 4512
+  states (re-pinned after vote 7), all 11 buggy cfgs red as named. Suite 2031/2031 on the ci image at 674704e27 and at
+  a22cbfda7 (the kernel code is final there; later commits touch only `kernel/test`), and on the default-flag kernel at
+  d61aed343; every regreen rebuilt bit-identical. Boot kstack peak 10160 bytes, unchanged from aux-3, so the reap on
+  the resume path adds no depth. SMP gate 50/50, 0 corruption (default at 1, 4 and 8 CPUs, UBSan at 4 and 8, N=10).
+  100,000 create+join twice in one process (`cpubench storm 16 6250`, ci image, -smp 4): 55,259 and 65,939 threads/s;
+  free pages 424,637 -> 424,397 -> 424,389, so the second run moved 8 pages (kstacks flat). Sabotage, each new
+  witness red: the cap on `thread_count` (exactly the two cap tests), queue counts on the wrong band (55 reds,
+  `run_counts_match_trees` among them), exec on the live count (both exec tests; the swap re-check alone: its
+  extinction), and no reap at the switch (the four reclamation tests red, then a hang in exec's wait). The sabotage
+  runs exposed three harness faults, fixed (a counter read before the reaper counts its free; fixture Procs freed
+  after a timed-out join, 14 + 25 sites). Not yet run: joey's exited-freed leg red under the no-reap sabotage (the
+  kernel suite hangs first), the storm row (the run booted a Halcyon ramfs the SMP gate had re-baked), libxml2's
+  thread test (main's b3) and OpenRCT2 for 8 hours (the demo deck).
+
+## Thread-model C5: exec with threads dooms its peers and waits to be alone — 2026-10-27
+
+A chunk of the thread-model overhaul (`docs/thread-model-review.html`, C5; LINEAGE L-2b). Spec-first by operator vote
+(2026-10-21, decision 1): c5a cacb03e31 (`specs/thread_reap.tla`'s exec actions, ARCH 7.3.3) before the code, on
+aux-3-c5. Replaces L-2a's refusal, in which an execve from a process with live peers failed with EAGAIN.
+
+- **The claim.** A per-Proc `exec_task` (Linux's `group_exec_task`), taken in one `threads_lock` hold after the new
+  image is loaded and before the swap; refused while a group claim or another exec holds the process
+  (`exec_claim_or_drop` then drops the new space and the program file and returns EAGAIN, and the caller dies with the
+  group). Not LINEAGE's per-thread flag: `group_exit_msg` is set once, and two execers could doom each other
+  (`thread_reap_buggy_exec_perthread`, DoomedNeverLast).
+- **The doom.** `proc_exec_dooms(p, t)` -- a pointer compare -- sits beside `group_exit_msg` in every death predicate:
+  `thread_die_pending`, `thread_group_death_pending`, the EL0-return die-check, the stop park's death checks,
+  `caught_candidate`. Admission and both spawn arms refuse while a claim is held. A doomed thread leaves alone, at its
+  die-check or at its own exit: `exits_term` reads the claim like a group claim already made, and exit_group makes no
+  claim for a doomed caller (operator vote 8, 2026-10-26; Linux `do_group_exit`). What a death owes the registries
+  (`proc_exit_last_out`: /srv tombstones and /cap grants, the handle close, then the weft release) is the last live
+  thread's, on both exit paths. A doomed thread's fault line says "terminating thread (an exec holds the Proc)"
+  (operator vote 9, 2026-10-27; docs/ERRORS.md).
+- **The wait.** The claim wakes the doomed peers (`proc_death_wake_locked`, shared with group termination), kicks the
+  other CPUs, and sleeps death-only on `exec_rendez` until `live_threads == 1`; every decrement wakes it, the unlink
+  of a never-run thread included. Only group death abandons the exec; a terminate latch carries into the new image.
+  C1's swap re-check stands.
+- **No stop parks an exec** (SF-1, self-found): `proc_stop_requested` reads false while a claim is held, and devproc's
+  fully-stopped check refuses, so a debugger never reads a target whose doomed peers are still exiting.
+- **Tests.** `proc.exec_claim_dooms_every_other_thread`, `_kills_sleeping_and_running_peers`,
+  `_abandoned_on_group_death`, `_woken_by_an_abandoned_create`, `_does_not_hold_for_a_stop`, `_survives_a_doomed_exit`
+  (an exits(), a fault and an exit_group, the service left posted, the fault line captured), `_holds_through_a_terminate_latch`,
+  `_refused_drops_the_new_image`, `_kills_a_thread_readied_after_it`, `_wakes_a_vfork_parent`; devproc.debug_regs's
+  exec leg. exec-probe legs C/D (a multi-thread exec from userspace) run every boot.
+- **Audit.** Round 1, holotype-reviewer on Fable 5.1 reviewing Opus 5.5 (MODEL start == end): 0/0/0/3 + one
+  pre-existing observation. F1 (a doomed thread's own exit vetoed the exec) -> vote 8 and the departures move; F2
+  (missing witnesses) -> five tests and a devproc leg; F3 (a spec guard, two SPEC-TO-CODE errors) -> fixed. The
+  observation (a stop after the swap, before the trapframe rewrite) predates C5: OPEN-BUGS 10-26 08:10Z. Round 2
+  (delta, Fable 5.1, start == end): 0/0/2/5. P2-1 and P3-2 were found first by lease B1 and fixed (6a12aa45e,
+  95ea1c8d6); P3-1 withdrawn with the lease's evidence; P2-2 (a lapsed setup hung the suite: the never-run thread is
+  now taken by atomic exchange and readied after a kill -- not freed, which could take the live count to zero with
+  nobody to publish ZOMBIE), P3-3 (exit_group), P3-4 (weft after the close's quiesce, no witness), P3-5 (stale
+  comments, the fault line by vote 9) fixed in 1cab1a35d and e8f1a5ef4. Not dirty; no round 3. Self-found after the round: the exit_group
+  comment said the exec claim is written under the table lock; it is the thread lock (the code is sound: a claim
+  taken after the read is abandoned by the group death), fixed at the same line count in 48aa0d270.
+- **Posture.** Lease B2 (10-27 08:48-10:56Z) on e8f1a5ef4, the final code: suite 2041/2041 with exec-probe leg C and L-2's
+  E2E; regreen bit-identical (ELF ffed9775d4d99d67). Sixteen sabotage builds, each red exactly where predicted (S14b, the
+  fixture fix removed, hangs at the 300 s timeout as predicted). TLC: thread_reap clean 5894, 13 buggy as named;
+  pty_stop 2 clean + 2 buggy as named; corvus clean at 121,784,148 distinct (re-pinned: the table predated a 2026-05-20
+  model change), 8 buggy red; death_wake clean at 1422 + buggy NoLostDeathWake as claimed. SMP gate 50/50, 0 corruption (default at 1, 4 and 8
+  CPUs, UBSan at 4 and 8). `--config ci` re-bake clean. The docs and the comment fix after e8f1a5ef4 leave syscall.o
+  byte-identical. Not run: the userspace pthreads stress beyond exec-probe's legs.
+
+## Thread-model C6: one id space, a thread's kernel memory in the pool, a per-Proc thread budget — 2026-10-27
+
+A chunk of the thread-model overhaul (`docs/thread-model-review.html`, C6; operator votes 2-4 and 7 of 2026-10-21,
+10 and 11 of 2026-10-27). Identity went spec-first: c6a 3362606b0 (`specs/thread_reap.tla` PidNamesOne, ARCH 7.3.4)
+before the code, on aux-3-c6.
+
+- **One id space.** Procs and threads draw from one 64-bit counter (`proc_id_alloc`); ids end at `PROC_ID_LAST`
+  (2^31 - 1), are never reused, and a draw past the end is refused, never an extinction. Draws start at 2; init takes
+  pid 1 by name (`rfork_init`, once). A Proc's first thread takes the pid (`PROC_FLAG_MAIN_TID`), so a main thread's
+  tid is its pid; an exec from a peer moves the pid to the execer at the swap. The last 2^20 ids are the TCB's (vote
+  10, audit F1): a user's draw stops at `PROC_ID_USER_LAST` and a refused draw leaves the counter where it was, so no
+  user's churn can spend the ids init and login spawn with.
+- **A thread's kernel memory is pool memory.** `thread_new` charges a user thread's stack block and slot
+  (`THREAD_POOL_PAGES` = 9) to the user pool at create, payer-attributed: the Proc, or the owner of an SQPOLL poller
+  that lives in kproc (`thread_create_kthread_for`). kproc pays nothing; an exempt payer is counted, never refused. The
+  reaper returns the charge before the unlink, so a waiter never reads the pool still holding it.
+- **A per-Proc thread budget.** `PROC_THREAD_MAX` (256) is gone: `Proc.thread_budget`, default min(4096, hard max),
+  hard max = pool pages / 9; inherited by rfork; set at spawn by a `SPAWN_EXT_THREADS` tail (after the cwd tail);
+  lowering is free, raising needs `SPAWN_PERM_MAY_RAISE_THREAD_BUDGET` (one-hop, like the page budget's), past the
+  hard max is refused, never clamped. `/proc/<pid>/status` reports it as `threadcap:`.
+- **Tests.** proc.ids_are_one_space, proc.exec_from_a_peer_takes_the_pid (with a reading inside the claim window, F3),
+  thread.kernel_memory_charged_to_the_pool (with the reap-order watch), thread.pool_refuses_users_keeps_tcb,
+  spawn_cwd.thread_budget_resolves (with an rfork-inheritance leg), thread.id_space_keeps_a_tcb_tail; resource/loom
+  cap tests read the budget; joey's probe_thread_budget drives both tail offsets through the real ABI; usr/go-threads
+  (300 locked Ms as a user) passes under the default and dies naming the refused create under a budget of 256.
+- **Verification.** Lease 1 (60d81ba5c): ci bake; suite 2047/2047 with both joey markers; nine sabotage builds, eight
+  red exactly where predicted and T4's reds a subset explained by two room-only tests; regreen bit-identical;
+  thread_reap TLC clean 9494 with all 14 buggy cfgs as named; check-production PASS; SMP gate 50/50 (default smp1/4/8, UBSan smp4/8), 0 corruption. Lease 2
+  (79f886762, the round-1 fixes): suite 2048/2048 with both joey markers; six sabotage builds (T8b, T10-T14; T10 is the runtime
+  twin of BUGGY_PID_AT_CLAIM) each red exactly where predicted; regreen bit-identical; check-production PASS. Lease 2b
+  (20:00-20:53Z, the landed tip 1c1f85336, whose code is 79f886762's): SMP gate 50/50 (default smp1/4/8, UBSan smp4/8),
+  0 corruption; ci re-bake rc 0.
+- **Audit.** Round 1 Fable 5.1 (start == end): 0 P0 / 0 P1 / 1 P2 / 2 P3 + 1 pre-existing observation, all fixed
+  (cfbf765fd) or withdrawn: the observation (exec does not reset clear_child_tid) was false -- proc_exec_drop_image_state
+  has zeroed it since 4b78a21ca (main#243 F8), asserted at kernel/test/test_proc.c:2156. Not dirty.
+- **Still open, owned.** The poll_waiter_list hook bound (OPEN-BUGS P2; C6 raised its per-Proc factor 16x): aux's
+  next chunk by vote 11. A refused first create burns the main tid only in a hand-built test Proc (rfork frees the
+  Proc on failure).
+
+## The poll chunk: hook walks bounded, and none under its owner's lock — 2026-10-28
+
+Operator votes 12 (bound the span, not the count) and 13 (every locked walk moves out) of 2026-10-27; vote 11 sequenced
+it after C6. It closes OPEN-BUGS 10-27 15:42Z (nothing capped the hooks on one `poll_waiter_list`) and
+`seam-poll-hooks-per-list`. Spec-first at every step, on aux-3-poll in the reap tree.
+
+- **The walk in batches** (P-a 49c3e034b spec, P-b 73fc51435). A wake reaches at most `POLL_WAKE_BATCH` (32) hooks per
+  hold of the list lock and parks a stack bookmark between holds; register pushes at the head, so a walk never meets a
+  newer hook and ends; unregister is O(1); a poll call keeps one hook per list. Nothing new is refused.
+  `specs/poll_walk.tla` + poll.tla's Walk/Reach split.
+- **Walks owed under the process table lock** (P-c ea54736c8 spec, dfa2fe372 + e9aeccb4f). `proc_table_lock_acquire` /
+  `_release` are the only path to the lock; an event owes a per-list record on the holder's chain; every release begins
+  each owed walk under the lock (a bookmark at the head) and finishes it after the drop; the reap cancels; `proc_free`
+  waits out the bookmarks. `specs/poll_owed.tla`. P-d 8d18a87cd: the console episode's four walks the same way.
+- **Walks deferred past the 9P client's lock** (P-e 543dacebf spec, 96f259231 + 64b13b19a + d1a0bf094). `c->lock`
+  (`client_lock`) and `g_dev9p_poll_lock` (`dpl_lock`) are deferring locks; the outermost release drains. srvconn and
+  pipe ring take a reference per owe; the Loom, the client and the test transports' frees wait. `specs/poll_defer.tla`.
+  96f259231 and 64b13b19a do not compile alone (a duplicate `srvconn_total_freed`); d1a0bf094 fixes it.
+- **Found by the gates, fixed.** Lease A's first boot: the WAIT owners' wait borrowed the table lock's hook check and
+  extincted (71402f7f6). The first TLC run: a clean liveness cfg failed on a fairness gap in the model (f6f49c134,
+  strong fairness on the outermost release).
+- **Audit r1** (Fable 5.1, start == end): 0 P0 / 1 P1 / 0 P2 / 2 P3, clean, no round 2 (cc82c1d17). F1: the bookmark
+  waits spun while a preemptible drainer sat runnable on the same CPU under a never-preempted syscall-body waiter --
+  now `sched_yield_hint`, regression `poll.await_yields_to_a_drainer_on_its_cpu`. F3: chain/depth assertions. F2
+  (which hook the dedupe keeps is untested for two objects on one list) is `seam-poll-dedupe-direction-test`.
+- **Gates on cc82c1d17.** Kernel suite 2068/0 (green and regreen, ELF identical); 19 new tests, each shown red under a
+  sabotage aimed at it (S2/S8 hung boot before their targets and were narrowed to S2b/S8b); every poll, poll_walk,
+  poll_owed and poll_defer cfg as claimed; check-production PASS; SMP gate default-smp1/4/8 + ubsan-smp4/8 each 10/10,
+  0 corruption (main's unleased Stratum load overlapped its first minute; no row timed out).
+- **Still open, owned.** `seam-poll-dedupe-direction-test`; `dpl_lock`'s deferral has no dedicated test;
+  `notes_deliver_at_el0_return`'s three re-enqueue walks run after `q->lock` but in the IRQ-masked EL0-return tail
+  (their hooks are the Proc's own threads); `SPAWN_PERM_ALL` lacks the alias assert `PROC_FLAGS_ALL` has (corona,
+  yip 0263); corona's `sqpoll_ticket_cb` takes the table lock raw and converts at the next join.
+
+
+## Debug teardown witnesses: dap-probe asserts how its debuggee ends — 2026-10-28
+
+OPEN-BUGS "ambush-child orphan" (corona, 2026-10-06; re-measured 2026-10-28 on 851226393). Userspace only;
+the kernel is unchanged.
+
+- **The cause.** dap-probe sent DAP `disconnect(terminateDebuggee)` and killed ambush at once. Delve answers a
+  disconnect only after its kill of the launched child returns and its blocking reap collects it, so the kill raced
+  that path and the kernel's EXITKILL ended the child instead: an orphan line every boot, reaped by joey as
+  `status=1`, and nothing asserted.
+- **dap-probe steps 6 and 7.** Step 6 awaits the disconnect response and requires the debuggee's `/proc` entry gone
+  (positive control first: the pid from the `process` event is a live `ambush-child` of this ambush); ambush must
+  exit 0 by itself. Step 7 abandons a second launched session (ambush killed, no disconnect, no detach) and requires
+  the child to reach ZOMBIE with signal 9 -- EXITKILL's, since `stop` has converted the birth hold.
+- **joey's orphan sweep reads the packed wait word** (operator vote 2026-10-28; `docs/ERRORS.md` "The wait status"):
+  `signal=N` for a death by note, `status=N` for an exit. No ABI change.
+- **Verification.** Lease 09:09-10:06Z (logs `work/oct28-338/`): green suite 2116/2116 with step 6, step 7
+  and joey's `signal=9` line; red A (dap-probe with the old kill-at-once shutdown) fails step 6 on the debuggee
+  still present (ZOMBIE); red B (an ambush fork clone without its `exitkill` write) passes step 6 and fails step 7 at
+  the budget, the child still alive; SMP gate default-smp4 10/10 + ubsan-smp4 10/10, 0 corruption.
+- **Audit.** Round 1 Fable 5.1 (start == end): 0 P0 / 0 P1 / 0 P2 / 4 P3, all fixed before the commit (Go's os/exec
+  is a packed caller; `bail` never waits on a refused kill; step 7's claim qualified against the birth-hold rule;
+  the two legs scoped). Not dirty.
+- **Still open, owned.** Nora's `DapHost::shutdown` has the same kill-at-once shape (OPEN-BUGS 2026-10-28T08:35Z);
+  it needs the `dap-nora.exp` gate on a ci image.
+
+## Nora's debug sessions end through Ambush — 2026-10-28
+
+OPEN-BUGS "Nora's debug shutdown never lets ambush end its own debuggee" (corona, 2026-10-28T08:35Z) and "a failed send
+to a nora server marks it dead without reaping it" (10:17Z). Userspace only; the kernel is unchanged.
+
+- **The cause.** `Dap::shutdown`, used by `:kill`, by `:debug` over a live session and by nora's exit, sent DAP
+  `disconnect(terminateDebuggee)` and killed Ambush at once -- the shape dap-probe had before OPEN-BUGS 338. Delve answers
+  a disconnect only after it has killed and reaped the debuggee, so the kill raced that, and the kernel's EXITKILL ended
+  the debuggee and reparented it to init. A 2026-09-10 dap-nora transcript shows `proc: orphan pid=2417
+  name="ambush-child" (parent pid=2416 name="ambush" exiting)` straight after `:kill`.
+- **The end now goes through Ambush.** `:kill` and `:debug` over a live session are asynchronous (NORA-IDE-UX section 6,
+  never block the UI on a round-trip): the session is marked ending, its pipes stay polled, everything but the
+  disconnect's answer is dropped, and Ambush is reaped at its stdout EOF. The event loop's poll takes the session's
+  deadline (2 s after the disconnect) as its one timeout; past it nora kills Ambush and EXITKILL ends the debuggee.
+  `:debug` over a live session waits for the old one to be reaped, then starts. A quit waits for the same end in a
+  bounded poll of its own.
+- **A failed send reaps.** `Dap::send` and `Lsp::send` set the dead flag on a write error without a kill or a wait, and
+  `reap()` returns early on that flag, so a child that broke its stdin was never collected. Both now reap.
+- **Verification.** Mac lease 10:24-11:21Z, a `--config ci` worktree (logs `work/oct28-nora/`). Final source (dap_host sha
+  a4c55323): dap-nora PASS on attempt 1, all three teardown legs, no orphan line and no joey adopted-orphan reap after
+  nora's `:print`; suite 2116/2116. Red, each mutant putting one path back to kill-at-once: `:kill` fails leg 1, `:debug`
+  over a live session fails leg 2, quit fails leg 3, each on the `ambush-child` orphan line; with the timed gate, the
+  `:kill` mutant's orphan lands 4 ms after the send and a no-disconnect (wedged) mutant's 2002 ms after, the deadline.
+  A clock that never advances: with the timed-out-poll fallback the wedged session is still killed at 2022 ms; without
+  it, never (leg 1 times out at 30 s, no orphan). The first green run failed leg 1 on all three attempts on a split
+  token, not on the fix (see the journal). Kernel byte-unchanged; no SMP gate (nora is not on the boot path).
+- **Audit.** Round 1 Fable 5.1 (start == end): 0 P0 / 0 P1 / 1 P2 / 2 P3. F1 [P2] fixed: the quit's bounded wait
+  trusted only this process's clock reads; a poll that waited out the deadline with nothing ready now ends the grace by
+  the kernel's timer. F2 [P3] closed: the failed-send reap adds a trigger to the pre-existing kill-refused hang, which
+  cannot arise while nora has `/proc` (it reads `/proc/<pid>/kstack` every stop). F3 [P3] fixed: the dossier says the
+  deadline fallback still prints the orphan line. Not dirty.
+- **Still open, owned.** `Lsp::shutdown` kills gopls at once at exit; a nora-demo transcript shows its `go` child
+  orphaned (OPEN-BUGS 2026-10-28T10:24Z).
+
+## Nora ends gopls through its goodbye -- 2026-10-28
+
+OPEN-BUGS "Nora's LSP shutdown kills gopls at once; its `go` child is orphaned" (corona, 2026-10-28T10:24Z). Userspace
+only; the kernel is unchanged.
+
+- **The cause.** `Lsp::shutdown` sent `shutdown` and `exit` back to back, closed stdin and killed gopls at once. gopls
+  answers `shutdown` only after cancelling and reaping the go commands its snapshots run, so the kill orphaned a running
+  `go list` to init: `proc: orphan pid=2422 name="go" (parent pid=2415 name="gopls" exiting)` after a 2026-09-10 quit.
+- **The goodbye now runs (operator vote 27, "nora escalates").** nora sends `shutdown` and waits up to 5 s for the answer,
+  then `exit`. gopls handles messages in order and `initialized` holds the queue for the whole first workspace load, so
+  an early quit's answer waits for the load (13.2 s measured on TCG for a quit 0.4 s after `initialized`); an answer not
+  back in 5 s escalates to closing gopls's stdin, on which gopls shuts itself down (cancelling the load, reaping `go`)
+  and exits. On that path gopls closes its stdout BEFORE its session shutdown, so nora waits for the exit itself, never
+  the EOF alone (Fable r2 F1, measured). A server not exited 30 s after the request is killed. `parley::lsp` surfaces the
+  answer as `Action::ShutDown`. nora prints `nora: lsp end=goodbye|disconnect|eof|grace|broken|dead ms=N` beside its
+  `nora: EXIT` line and shows `ending gopls ...` while it waits.
+- **Bounds that do not trust the clock.** An empty timed poll spends a grace; so does a run of 10 000 polls across which
+  the clock reads no time (also added to `Dap::shutdown`); the exit wait counts naps. A failed poll is retried after a
+  5 ms nap (it cannot be a note's EINTR: poll does not deliver one to a native Proc).
+- **lsp-probe** (boot-fatal) runs the same goodbye: the answer must be Ok, then gopls must close stdout and exit by
+  itself with status 0 within 10 s.
+- **Verification.** Mac leases 11:45-12:06Z, 12:24-13:05Z, 14:03-14:43Z and from 14:47Z on a `--config ci`
+  worktree (logs `work/oct28-gopls/`). Final source (lsp_host sha e66d86e4): nora-demo PASS on attempt 1 -- five
+  quits ending goodbye 2412 ms, disconnect 9694, goodbye 184, 1560, 14, no gopls-parented orphan; go6 PASS; suite
+  2116/2116 with `lsp-probe: [gopls] goodbye OK ... status 0`. Reds, each for its stated reason (run.sh WITNESS lines):
+  the old kill-at-once exit orphans `go` 13 ms after `:q!`; no `exit` after the answer is killed at the grace (30013 ms);
+  the same on a clock that never advances ends on the kernel-timed poll (32459 ms); with that poll and the stall count
+  ignored it never ends (45 s timeout); without the escalation's stdin close a goodbye comes after 11084 ms; lsp-probe
+  without `exit` fails "stdout still open after exit", and `exit` with no `shutdown` fails on status 1. The escalation
+  forced at 1 ms passes 5/5, every quit `disconnect` (10-7086 ms). killnow, stuck, stucknofix, the forced escalation and
+  exitonly ran on 3826de5f, which differs from the final source only in the end label's order (an answer now outranks
+  the disconnect) and the gate's bound; noexit on round 1's source (the probe is unchanged since). A diagnostic build
+  (60 s grace, a per-step timeline) measured the 13.2 s answer. Kernel byte-unchanged; no SMP gate (userspace only).
+- **Audit.** Three Fable 5.1 rounds (start == end each). r1 0/0/1/4: the gate's PASS was satisfiable by the grace kill
+  (now the end line), shutdown queues behind the first load (vote 27), the stall bound; gopls's imports refresh enqueued.
+  r2 0/1/0/7, dirty: F1 [P1] the kill at stdout EOF raced gopls's disconnect-path shutdown and orphaned `go` (measured
+  twice), fixed by waiting for the exit; pump errors reap; per-stage witness lines; the disconnect must end in < 10 s;
+  a gopls pre-load re-run window enqueued. r3 0/0/0/4, clean: the EINTR premise behind r2's retry was false (comments
+  corrected, the retry naps), stdin closed before the exit wait, witness discipline per mutant.
+- **Enqueued.** OPEN-BUGS 11:42Z (stderr EOF spins the main loops), 11:43Z (blocking writes to a server), 12:01Z (a `go`
+  child of `go` orphaned mid-session), 12:22Z x2 (gopls's imports refresh; a disconnect during `initialized`'s `go env`),
+  13:02Z (gopls's pre-load re-run window).
+
+## env-a: a spawner names its child's environment (SPAWN_EXT_ENV) -- 2026-10-28
+
+OPEN-BUGS "A spawned child never gets the environment its spawner asked for" (P1, corona, 2026-10-28T15:19Z), found
+under 12:01Z (the `go` orphaned by a `go`: cmd/go's x/telemetry sidecar, whose `GO_TELEMETRY_CHILD=1` never arrived).
+Operator vote 28: a spawn-record tail. Scripture 7bf17edb5 (ARCH 9.7, GO-PORT-PLAN decision 1,
+dec-2026-10-28-spawn-env, the audit row "The spawn environment tail").
+
+- **The tail.** `ext_flags` bit 2, `SPAWN_EXT_ENV`: a 16-byte `sys_spawn_ext_env` { `env_va`, `env_len`, `env_flags` }
+  after the cwd (16) and thread (8) tails whose bits are set. The block is NUL-terminated `NAME=VALUE` records (the
+  argv packing, the shape exec projects) and is the child's whole environment; `env_len` 0 is an empty one. Bound
+  `SYS_SPAWN_ENV_DATA_MAX` 32768, asserted equal to `EXEC_ENV_DATA_MAX`. The record stays 104 bytes.
+- **Kernel.** The handler checks the tail before allocating and copies the records once. The new gate site
+  `sys_spawn_full_argv_env_for_proc` builds the group (`env_from_block`) after every gate and the cwd, so a refusal
+  makes no child: `T_E_INVAL` (no `=`, a name /env refuses, unterminated), `T_E_2BIG` (a value past 4096, a 65th name,
+  a block past 32 KiB), `T_E_FAULT`, `T_E_NOMEM`; a nonzero `env_flags` -1. The thunk installs it (`env_install`)
+  first, before the cwd and before exec projects /env. The install refills rfork's copy in place under its lock --
+  devproc's environ read loads `p->env` with no reference, so a swap-and-free would be a use-after-free.
+- **Userspace.** libt `T_SPAWN_EXT_ENV` / `t_sys_spawn_ext_env`; libthyla-rs `TSpawnExtEnv` and `Command::env`,
+  `env_remove`, `env_clear` (base: the live /env, listed and read). The Go fork (env-b) and pouch (env-c)
+  do not send it yet: the fork is shared, and a kernel without bit 2 refuses the bit.
+- **Witnesses.** `spawn_env.*` (kernel/test/test_spawn_env.c): the parse and each refusal one variable from an accepted
+  control; the in-place refill (same struct, same devno, fresh ids); a held child's /env AND its exec frame against the
+  block, an inheriting child as the control; an empty block; refused spawns that make no child. joey's
+  `probe_spawn_env` (boot-fatal) drives the real ABI: the block, a poison tail behind a clear bit, empty, a repeat, the
+  tail at +120/+112/+128 after each earlier tail, eight refusals. coreutil-smoke's two Beacon legs prove
+  `Command::env`, `env_remove` and `env_clear` reach only the child.
+- **Verification.** Mac lease 19:14-19:42Z (logs `work/oct28-env-a/`). Both kernel builds `-Werror`, check-decls ok
+  (4223 names, 261 TUs), production shape builds; suite 2120/2120 with `joey: probe spawn-env OK` and both
+  coreutil-smoke `env tail:` legs ok. The first frame read (`mmu_cross_proc_read`) failed its control: exec leaves
+  the stack PTE to the first fault, so the read now takes the Burrow slot under `as->lock`. Sabotage, each its own
+  build and boot, with S0 (sabotage-only: a failed kernel suite prints instead of extincting, so userspace witnesses
+  are reached): no install -> kernel, coreutil-smoke and joey red; install after exec -> only the frame leg red;
+  Command::env without the bit -> coreutil-smoke red; a repeat stored twice -> kernel and joey dup red; the tail
+  placed ignoring the thread tail -> joey offsets red.
+- **Audit.** Fable 5.1 round 1 (start == end), 0/0/0/6, clean; all six fixed: the stale exec.c #140 comment;
+  GO-PORT-PLAN's tense (env-b is owed); `T_SPAWN_EXT_FLAGS_ALL` mirrored and held to the kernel by
+  `check-spawn-args-mirrors.py` (member/mask rule + 3 self-test mutations), joey's unknown bit derived from it;
+  joey's poison control behind every tail combination; coreutil-smoke's removal control; `Command::env`'s base read
+  from `/env` itself instead of `/proc/<pid>/environ`.
+- **After the fixes.** Suite 2120/2120 (joey's line now names "behind every tail combination"); set D red as
+  predicted (env_remove of an absent name clearing all -> coreutil-smoke `other-removed=Some(false)`; the cwd bit read as
+  the env bit -> joey `poison-behind-tails=WRONG`). SMP gate 20:40-21:45Z: default-smp1, default-smp4 and ubsan-smp4 each 10/10 PASS, 0 corruption, 0 external-kill, 0 inject-miss, 0 timing, 0 other.
+- **Enqueued / next.** env-b (the Go fork sends `ProcAttr.Env`; after main, b3 and aux-3 carry this kernel half);
+  env-c (pouch `posix_spawn` sends `envp`; closes seam-pouch-spawn-envp); the telemetry boot-confirm (12:01Z);
+  OPEN-BUGS 15:19Z P3 (the sidecar is not detached on thylacine).
+
+## env-c: pouch's posix_spawn sends envp (SPAWN_EXT_ENV) -- 2026-10-28
+
+Closes seam-pouch-spawn-envp, pouch's third of OPEN-BUGS 15:19Z (P1). The kernel and libthyla-rs halves are env-a above;
+the Go fork's (env-b) waits until main, b3 and aux-3 carry bit 2. Code a2693024e; patch 0064 (landed as 0051, renamed after b3's
+0051-0063 with main's agreement, yip 0269).
+
+- **The semantic.** `envp` is the child's whole environment: 0064 packs it the way argv is packed and always announces
+  the tail (`ext_flags = POUCH_SPAWN_EXT_ENV`, a `struct pouch_spawn_ext_env` at record+104). A later record for a name
+  replaces an earlier one; nothing of the parent's `/env` carries over; a NULL `envp` is empty (Linux, and Plan 9 APE's
+  `execve`: RFCENVG, then `/env` written only `if(envp)`). A block past 32 KiB is `E2BIG` before the call; the kernel's
+  refusals (`-T_E_INVAL`/`2BIG`/`FAULT`/`NOMEM`) return as their errno; the record's flat -1 stays `ENOENT`.
+- **The one caller the semantic broke.** tyr-glquake's launcher wrote `/env/GALLIUM_DRIVER` and spawned with a NULL
+  envp, which worked only while pouch ignored envp; it now `setenv`s the driver and passes `environ`.
+- **Witness.** pouch-hello-spawn test 3 (boot-fatal through joey): `PHS_PARENT` is written into the parent's `/env` after
+  its crt read it, so only an inheriting child holds it. Legs: a block with a repeated name; `environ` after two
+  `setenv`s (exact count); a NULL envp (count 0); four refusals with their errnos and `waitpid(-1)` ECHILD after them,
+  its positive twin the block leg's `waitpid(-1)` reap. Every leg reports before the run fails.
+- **Checker.** `check-spawn-args-mirrors.py` reads pouch's tail struct from 0064 (`TAIL_SOURCES`), holds
+  `POUCH_SPAWN_EXT_ENV` to the kernel's bit, fails if any other series patch edits a pouch spawn mirror, and holds the
+  kernel's `T_E_2BIG`/`NOMEM`/`FAULT`/`INVAL` to 7/12/14/22, the musl values 0064's `_Static_assert` pins.
+- **Verification.** Mac lease 22:11-22:41Z (logs `work/oct28-envc/`): suite 2120/2120 on a2693024e with
+  `pouch-hello-spawn: ... env block/environ/empty ok, 4 refusals -- ALL SPAWN TESTS PASS`; no tail -> seven reds
+  (block and environ read 4, count, NULL, the three kernel refusals), the 32 KiB pre-check green; refusals collapsed to
+  ENOENT plus a NULL envp inheriting -> the three refusals errno=2 and the NULL leg. After the fixes, suite 2120/2120.
+  No SMP gate: no kernel change (the path was gated 30/30 at env-a); the next runs with env-b.
+- **The Warp unpace wrappers.** glq-bench's rp5, glq-decomp's rp6 and glq-wedge-probe's rp7 (C typed into the guest)
+  wrote `/env/SDL_THYLACINE_NOPACE` and spawned with a NULL envp; they now `setenv` and pass `environ`. Compiled and
+  symbol-resolved against pouch's libc on the host; their first run needs a `/clade` bake (enqueued).
+- **Audit.** Fable 5.1 round 1 (start == end), 0/0/0/3, clean; all three fixed: the ECHILD leg's positive control (F1);
+  the checker's series scan (F2); the errno wording and the kernel's T_E values held by the checker (F3).
+- **Enqueued / next.** env-b; the glquake virgl run on thyla-pi (`GALLIUM_DRIVER` reaching the game end to end); the
+  wrappers' first run on a `/clade` bake; OPEN-BUGS 21:09Z P3s (quarry's driver via `Command::env`; the stale pouch patches README).
+- **After the close (2026-10-29).** fd0692af2 renumbered the patch 0051 -> 0064 (b3 holds 0051-0063); a48a5f051 points
+  the pouch patches README at `series`; 12ef45a8c hands quarry's driver and pace flag to `Command::env`. The Pi legs ran
+  once the lsp-probe goodbye fix let a clade image boot (thyla-pi KVM, clade `--config ci`, logs
+  `work/oct29-clangd-bye/pi2-*`): glq-virgl `GLQ-VIRGL RENDERER: virgl (V3D 4.2.14.0)` + `LS-CI PASS: glq-virgl` (Mesa
+  selects virgl only on `GALLIUM_DRIVER` in the game's own environment, so the launcher's `environ` carried it);
+  quarry-bench rows hw-gl `virgl`, llvmpipe `llvmpipe`, sw software. Still owed: the rp5/rp6/rp7 wrappers' first run.
+
+## Thread-model C7: one first entry, per-thread /proc, a new thread inherits its creator's mask — 2026-10-29
+
+A chunk of the thread-model overhaul (`docs/thread-model-review.html`: F-7, decision 6); C4 and C8-C10 remain. Operator votes
+2026-10-29: no per-thread ctl (`step <tid>` on the Proc ctl), readdir in C7, `..` from a pid file to its pid
+directory, and V5 -- a new thread starts with its creator's note mask. In the reap tree on aux-3-c7, then
+aux-3-c7-probe.
+
+- **C7-0, the poll chunk's residue** (f1e4d76f7). `poll.dedupe_keeps_the_earlier_hook` and
+  `poll.dev9p_poll_lock_defers_its_walks` witness what the poll chunk argued, each shown red; `SPAWN_PERM_ALL` gains
+  its disjointness assert. Closes the poll section's three "still open" items and `seam-poll-dedupe-direction-test`.
+- **C7b, one first entry** (988472ce7 spec, 37b4dbefa, 9149924eb, d159e3024). Every first entry to EL0 -- spawned,
+  forked, exec'd, held -- builds a frame and takes `.Lel0_return`; `KERNEL_EXIT` is the only `eret` to EL0, and a
+  thread born into a stop parks before its first instruction. `debug_stop.tla` spawns a thread mid-run
+  (NoEL0BornStopped; `debug_stop_spawn` pinned at 24485 states, `debug_stop_buggy_spawn_at_el0` violates). The exec
+  test's first version could not fail -- `/hello` is demand-paged, so its first fetch faulted and the fault's own
+  tail parked it where a correct first entry would -- and now reads the entry page in first.
+- **C7c, per-thread /proc** (b8e953c5c design, 3a6ee5461, 19b2b1372 manual, 4d2c3b15e, 04e52eccb, febb30c17).
+  `/proc/<pid>/thread/<tid>/{regs,fpregs,kregs,kstack}`, `step <tid>`, and a listable `/proc` (seam-932's devproc
+  half). The in-guest gate: debug-probe's `threads` leg on a multi-thread child whose newest thread has exited. A
+  step resumes the whole Proc and only the named thread single-steps (GDB's default; the step-over is per thread) --
+  the probe first asserted peers stood still and was wrong.
+- **Audit r1** (Fable 5.1, start == end; 4d2c3b15e): 0 P0 / 1 P1 / 0 P2 / 4 P3 (d0d2ae434). F1: the clone did not
+  copy the creator's mask, which C7b made a deterministic misdelivery -> fixed, and vote V5 extended it to native
+  `SYS_THREAD_SPAWN` (4f9c067f1; pouch 0065; haul's pumps inherit; ARCH 7.6.2). F2 departed-thread and forged-ctl
+  legs; F3/F4 docs (F4's kstack-sealed half withdrawn); F5 pre-existing, `seam-dirent-type-is-qid-type`.
+- **Audit r2** (Fable 5.1, start == end; be384162f..4f9c067f1): 0/0/0/3, all fixed (e4c26c631): the note_mask
+  contract comments, two guest legs (`mask-c11`, `mask-queued`), 5h's errno.
+- **Found by the gates, fixed.** Phase f's green boot hung in the new `mask-c11` leg: a C11 `thrd_create` thread
+  never registered clear_child_tid, so `thrd_join` waited forever -- pre-existing since pouch 0004 ("patched but
+  untested"); pouch 0066 (4c5a7c57b).
+- **Gates on 86d1eccaf (phase f2).** Suite 2077/0, green and regreen (ELF identical); the probe's threads leg and
+  the three pouch mask legs pass; S18 and S17 red on their guest legs. Phase e (4f9c067f1, same kernel code bar
+  comments): S11, S15, S12, S13, S14 red on their targets, S16 red. Phase d: S1-S10 red, every debug_stop cfg as
+  claimed, debug_step re-run as claimed, check-production PASS. SMP gate default-smp1/4/8 + ubsan-smp4/8 each 10/10,
+  0 corruption.
+- **Still open, owned.** `seam-dirent-type-is-qid-type`; Ambush does not yet read the per-thread layer; the shared
+  Go fork's minit comment says native spawn does not inherit (comment only, with the fork's next move); phase f's
+  green kernel ELF hash differed from phase e's although the kernel diff was line-neutral comments (cause not
+  established; nothing rests on it).
+## lsp-probe's goodbye spends the session's budget (P1 fix) -- 2026-10-29
+
+Closes OPEN-BUGS 2026-10-29T00:33Z (P1, my own regression from 6443f1874, vote 27): every `/clade`-baked boot of this
+branch on thyla-pi extincted at joey, because lsp-probe's goodbye had a 10 s bound of its own and clangd+headers' exit
+there runs longer. Code eb8e8b807.
+
+- **Measured first.** A private instrumented probe (goodbye bound 120 s, printing when `shutdown` was answered and when
+  stdout closed): under HVF clangd+headers answered at 0 ms and exited with status 0 at 914 ms; on thyla-pi's KVM it
+  answered at 2 ms and exited at 11220 ms (clangd 9125 ms, gopls 1035 ms). Under TCG the clangd+headers session alone
+  runs 16.8-46.8 s (16 boots). Not a hang: clangd's exit costs about what its session did, more when it was short.
+- **The fix.** `GOODBYE_MS` is gone; `goodbye` takes the session's start and fails only once the session's `BUDGET_MS`
+  (240 s) is spent, so joey's 800 s bound on the whole probe ("3 x 240 + margin") still holds. A goodbye heartbeat
+  every 20 s; a budget failure says how far into the goodbye it came; the exit wait drains stderr.
+- **Rejected.** A separate 240 s goodbye budget (3 x 480 s passes joey's bound, which could then fire before the probe
+  names the hung server); nora's `END_GRACE` of 30 s (a UX bound at which nora kills a slow server; a TCG session runs up to 47 s).
+- **Verification.** Mac, the committed tree (02:01-02:05Z): clade default build + suite, `tests: 2120/2120 PASS`,
+  CL-4/CL-7b/CL-5 PASS, `lsp-probe: PASS` with clangd+headers' goodbye at 935 ms (`work/oct29-clangd-bye/f-*`); the
+  pre-audit build likewise (01:37-01:44Z, 905 ms). The
+  discriminating host is thyla-pi: the old bound red in run 2 (`work/oct28-quarry/run2/warp-quake.log:8519`), this fix
+  green in glq-virgl's boot (pre-audit build, clangd+headers 11421 ms) and in a smoke boot of the post-audit build, the
+  committed tree (11476 ms, `pi3-smoke-boot.log`). Red witness: a private no-exit mutant prints the goodbye heartbeat
+  at 21 s to 221 s, then `FAIL [gopls] -- stdout still open after exit when the session budget ran out, 241030ms into
+  the goodbye` and the boot extincts, the probe's own reason inside joey's 800 s.
+- **Audit.** Fable 5.1 round 1 (start == end), 0/0/2/5, clean. F1 the dossier's TCG range came from a census cut by
+  `head` (16.8-46.8 s measured, fixed); F2 the budget failure and heartbeat had never fired (the red run above); F3-F5
+  fixed (how far into the goodbye; the exit wait drains stderr; heartbeat cadence); F6 enqueued (OPEN-BUGS 01:53Z,
+  nora's `END_GRACE` was sized on gopls); F7 this section and the journal entry.
+- **Lesson.** A bound verified only on the servers the image carried is unverified: every gate before this ran with
+  clangd absent, and the skip read as green.
+
+## The Warp scenarios refuse an image they cannot run (P3 tooling) -- 2026-10-29
+
+Closes OPEN-BUGS 2026-10-28T23:14Z, 2026-10-29T02:30Z and 02:58Z. Code 583fc81a0 and 663f76855 (WIP), audit close
+5f85ae0f7.
+
+- **The trap.** A Warp scenario booted on the wrong image ran for its whole budget, then failed naming the wrong
+  cause. The default image (HALCYON_SESSION=y bakes `/lib/halcyon/session` into the pool) reached login and timed out
+  as "shell never came up after auth" about 20 min in. A `--config ci` image without `THYLACINE_BAKE_CLADE=1` got the
+  launcher's "not reachable (is the clade pool mounted?)" and failed 900 s later as "no composed-entry line".
+- **The guards.** `lc_require_image {needs}` (lib.exp) reads `build/pool-contents`, populate's verified record of the
+  pool, and refuses before the boot and before the per-attempt pool copy, naming the lever. Populate records
+  `SESSION`, `GLQUAKE` and `VIRGLPROVE` as verified payloads under their own arms' predicates. `lc_login` fails at
+  once on login's `session compositor (halcyond) spawned` line. The three scenarios that launch through
+  `/bin/tyr-glquake` fail on its not-reachable line. All 16 Warp scenarios declare their image, and `warp-host.sh
+  lint`, which sync runs first, refuses one that logs in without declaring `shell` before `lc_boot`. sync snapshots
+  the records at its start, fingerprints every shipped artifact before and after the pool, and ships the snapshot
+  only if nothing changed. Uncommitted `tools/` files travel by asking git. build.sh writes `.config` via
+  `.config.part`, so `--show-config` and a failed build leave the last good record.
+- **An image refusal is not a guest failure.** test-interactive.sh retried a refused scenario three times and counted
+  it as a guest regression. The refusal and `lc_login`'s session arm now write an `IMAGE:` marker; the wrapper stops
+  at it and counts it apart (663f76855).
+- **Verification.** `tools/test-warp-image-gate.py` 31/31, 18 of them red over a HEAD-tree copy; T-show-writes-nothing
+  red with HEAD's build.sh. Default build + suite `tests: 2120/2120 PASS`; the real record lists `SESSION` and is
+  refused for `shell`. The clade ci record lists `CLADE GLQUAKE VIRGLPROVE` and no `SESSION`. On thyla-pi, against a
+  doctored copy of the synced record, restored byte-equal: the record doctored to list `SESSION` refused warp-prove (`this pool boots the Halcyon
+  session`), and the one stripped of `VIRGLPROVE` refused virgl-prove (`this pool has no VIRGLPROVE payload`), each at
+  once (0 s, rc 1). Before the check moved above the copy, each
+  refusal took 46-47 s.
+- **Audit.** Fable 5.1, 0/0/1/6, all fixed. P2: sync shipped the records minutes after it chose the pool, so a bake
+  mid-sync could pair an old pool with a new record. P3s: CLADE did not imply the launcher's payloads; the checker's
+  census saw only `lc_send` literals; lint proved presence, not position; the git list ran unguarded and dropped
+  renames; a failed build rewrote `.config`; the pool copy preceded the refusal.
+
+## A dead GPU engine refuses a retirement instead of parking it (P1) -- 2026-10-29
+
+Closes OPEN-BUGS 2026-10-29T03:54Z (the latch half). Code 646d54262 (fix), 3663aa474 (witness), 3b9036180 (audit close).
+
+- **The hang.** A synchronous GPU command that missed lictor's 500 ms deadline latched `ctrl.dead`. The serve loop
+  parked a retirement until `all_work_retired()`, which a dead engine never reaches, and tapestryd's proxy reads its
+  reply with no deadline. One slow command hung the compositor for the boot, measured twice on thyla-pi
+  (p-decomp-gl.log at boot, p-wedge.log at runtime). It was first misfiled as rp6 or env-c (03:38Z): the scenario's
+  own earlier `cat /dev/tapestry/ctl` had already failed.
+- **The fix.** `gpu_api::admit` (host-tested) admits a retirement at once when quiescence is unreachable (a dead
+  engine, or a cursor queue poisoned until reset), and admits any retirement parked 30 s (`PARK_BOUND_MS`,
+  compile-time equal to the fenced abandonment bound). `Device::execute` then refuses it with every pin kept, since a
+  dead device may still DMA.
+- **Witness.** `ls-gpu-dead` with the new lever `thylacine.test-latch-dead`: lictor latches through a harmless display
+  query at the first retirement of a 97x89 resource. Green, red with the dead arm removed, then green again. The
+  post-latch wait is 15 s, so the 30 s bound cannot mask a missing unreachable arm.
+- **Audit.** Fable 5.1, 0/1/1/4, all fixed. P1: the escape was too narrow (a poisoned cursor queue is permanent
+  non-quiescence on a live engine). P2: a fenced slot the host never retires parked a retirement with no bound.
+
+## lc_boot: the serial console rides the socket on Linux too -- 2026-10-29
+
+Code 78bb82c24. Off macOS, lc_boot spawned QEMU on expect's pty, the serial's only buffer. While a scenario types long
+lines (ut redraws the whole line per keystroke), the pty fills, PL011's blocking chardev write naps under QEMU's big
+lock, and every device freezes with the console: #125's mechanism, which the socket transport already defeats on macOS.
+
+- **Measured on thyla-pi** (KVM, glq-decomp gl, one image; work/oct29-warp-image/meas/pi). pty, 4 of 4 legs: QMP
+  unanswered for 5438-5886 ms with the host 97-98% idle. An strace of the vCPU thread outside KVM_RUN shows
+  `writev(1, ["1"], 1) = -1 EAGAIN` then a 100 us nap, repeated. On one leg the frozen virtio-gpu made lictor latch the
+  engine dead, and the chain retired 1 ms later. The socket, same leg: QMP max 30.9 ms, bridge stalls=0, no latch, PASS.
+- `LS_CI_TRANSPORT=pty` keeps the direct spawn for A/B work. macOS is unchanged.
+
+## The GPU deadline stalls and revives (vote 29) -- 2026-10-29
+
+Scripture 8eb6e103f (GPU-DESIGN 4.5.15), code 194677025, audit close 47a57fe57. The guest half of the hunt: a permanent
+500 ms latch turned any host freeze into a lost display. Heritage does not latch (Linux virtio-gpu has no ctrlq
+timeout; TDR and drm_sched recover).
+
+- **The rule.** At the deadline the engine STALLS: the command's outcome is unknown, its chain stays outstanding,
+  submissions are refused and retirements park. The completion pump REVIVES it when the late chain retires through
+  the ordinary drain, and the engine is DEAD at 30 s (`settle_stall`, host-tested `stall_verdict`). The cursor lane has
+  the same two stages. Bring-up waits out the full bound. A stalled bind condemns its resource.
+- **Found in self-audit.** Every builder staged the shared request region before submit refused it, so a request
+  staged over an outstanding chain would run in place of the published one (true of the old latch too). Every builder
+  now stages through `Gpu::req`. A stalled `CtxAttachResourceProbe` now records its link.
+- **Witness.** ls-gpu-dead, two legs in one boot: revival (the late chain seen 0 ms after the deadline, the retirement
+  completed, pins released) and death (30009 ms, the retirement refused, pins kept). Mutants red: no revival
+  (revived=0), no death (dead=0, only the park bound refused). Host lictor 40/40.
+- **Audit.** Fable 5.1, 0/0/1/4, all fixed. P2: a mint during a stall reaped parked hostmem rings and consumed their
+  tokens before the refused unmap (`Gpu::takes_commands` now gates mint, reap and drop). P3s: a stalled condemned
+  drain dropped unrefs; refusals with known outcomes kept pins (`Device::left_nothing`); a lever shot refused by a real
+  stall still armed its hold; scripture said every request fails at once when retirements park.
+
+## A seat episode on a dead engine returns without its display (vote 30) -- 2026-10-29
+
+Scripture 2dfd36521 (TRUSTED-PATH 7, GPU-DESIGN 4.5.15), code 9c6b55e04, audit close 3450b72af. Closes OPEN-BUGS
+2026-10-29T04:20Z (the seat arm) and 08:39Z (a part-way takeover was never restored).
+
+- **The rule (operator vote 30).** A failed episode whose engine died can never restore normal output. lictor sends
+  RESTORED from FAILED (an episode that reached RESTORING fails first, so the grant is cancelled), so the seat returns
+  to NORMAL and the serial SAK works again. If the takeover had begun (`Seat.displaced`, set before the outputs are
+  excluded), a frozen trusted frame may be on the glass, so `Seat.withheld` keeps every later input event from the
+  compositor for the boot. Rejected: giving input back, which any client able to hang the host GPU for 30 s could use
+  to read a password typed into the frozen prompt.
+- **Also.** Restoration is owed from the moment a takeover begins until the kernel acknowledges RESTORED.
+  `Seat.active` is keyed by generation. `Device::restore` is gated on `Gpu::controlq_retired`, so a busy cursor queue
+  on a live engine no longer costs the display.
+- **Witness.** `ls-graphical-sak-dead`, four takeovers in one boot, green in 124 s: part-way (revived 0 ms late,
+  restored), cursor held (restored, the cursor revived 107 ms after release), refused RESTORED (restored again before
+  the seat recovered), dead (a fresh activation at generation 4, dead at 30005 ms, input withheld).
+  `ls-graphical-sak-recover` and the plain-ci `ls-gpu-dead` pass. Five mutants, each red 3/3 for its own reason.
+- **Audit.** Fable 5.1, 0/1/0/2, all fixed. P1, a regression of mine: phase 3 cleared `displaced` before the ack, so a
+  refused RESTORED stranded `active`, and the next episode skipped exclusion and acked VISIBLE on no scanout.
+
+## A GPU stall takes no composition verdict (29b) -- 2026-10-29
+
+Code c554af390, 9fb2511a1, e31af80f9, 0ece92257 (WIP), audit close 701bb3920. Closes OPEN-BUGS 2026-10-29T06:39Z: under
+vote 29 every request during a stall fails at once, so one stall met by a composition health step latched GPU
+composition off for the boot. Also closes 11:39Z, the same class at bring-up.
+
+- **The rule.** Every broker reply carries the engine state and a monotone stall count, an error reply included, and
+  tapestryd reads a failed health copy against them (`gpu_api::failure_cause`, host-tested). A stall begun during the
+  copy, or still standing, leaves some outcome unknown: no verdict, that present goes to the CPU, and the next tick
+  issues a fresh copy. A dead engine latches, said as the engine's death. Anything else is the context's own failure.
+- **Bring-up is read the same way.** A real 501 ms stall met the boot-time blit-convention probe on thyla-pi, which
+  settled scaled slot blits on the CPU for the boot. `Comp::stall_retried` re-runs each one-shot bring-up step a stall
+  failed: every 50 ms while the engine reads Stalled, at most 3 times after a revived stall. A step begun on a stalled
+  engine counts as stalled. The convention probe's throwaway ctx ids are bounded by a span derived from the retry
+  bound and statically asserted below the venus band.
+- **Witness.** `tools/warp-host.sh composed-stall` (GL host): the lever's three stall shots hit the compositor ctx
+  create, one scaled convention attempt and one health step, and `composed-stall-verdict.py` asks the transcript for
+  each causal chain, with no latch and no CPU class. On the clade ci image of 65e3bf9ed (thyla-pi, KVM) it verified: both bring-up stalls
+  retried, the health stall took no verdict, the engine revived 1 ms past its deadline, GPU composition never
+  latched, 9/9 pixels. Four mutants went red, each for its own reason: the old latch rule, the shot's late check
+  never firing (`stall shot LOST`), bring-up without the retry (red at the ctx create), and the convention retry
+  unwired (red at that attempt and on the CPU class).
+- **Found on the way.** composed-screen's tab-strip probes asked for the pre-Daylight colours and had been red on
+  every path since 2026-09-01; the scenario now reads them from `DAYLIGHT_THEME` (re-diagnoses OPEN-BUGS 11:08Z).
+- **Audit.** Fable 5.1, two rounds, 0/0/1/6, all fixed. Round 1: the stall shot was not bound to its command (now
+  spent and said as LOST on any other exit); the attach-time health copy's stall was not counted. Round 2's P2: the
+  convention attempt's cleanup destroy parked during a standing stall, and its revival read as the device's answer.
+
+## The corona join: aux-3 carries env-a and env-c — 2026-10-29 (landed 2026-11-02)
+
+aux-3 merged corona/async-memory at its pushed tip c38f1cb1f (corona confirmed the tip on yip 0272): the spawn
+environment tail (`SPAWN_EXT_ENV`, `SYS_SPAWN_FULL_ARGV` ext bit 2) and pouch 0064 (`posix_spawn` with a NULL envp gives
+an empty environment). On aux-3-join in the c7probe tree, built in the reap tree.
+`vault/record/changes/chg-2026-10-29-aux-corona-join.md`.
+
+- **The merge** (f7c4b5e14). Thirty conflicts, each read. `struct Proc` 504; one `SPAWN_PERM_ALL` assert; pouch series
+  0050, 0064, 0065, 0066; JOURNAL and this file interleaved by date with every header kept. Every `posix_spawn` in the
+  merged tree already passes `environ`, so 0064's NULL rule changes nothing in tree.
+- **Three seams no conflict marked.** Fourteen raw `c->lock` sites in corona's private-progress paths and four raw
+  `g_proc_table_lock` sites: all converted to the deferring helpers, and `tools/check-lock-helpers.py` (a68fc0eca, run by
+  `build.sh`) fails any raw site. The first compile found the third: Astra's protocol index embeds 64
+  `struct poll_waiter` and asserted one page, and the poll chunk's `prev` link made it 4176 bytes; it is now charged by
+  its buddy footprint, two pages, one more 4 KiB per private service Loom (842c0c908). A sweep found no other corona-side
+  fixed-size allocation holding a grown struct outside a static assert.
+- **Declarations** (69dcfcdd6). The C7 and poll test hooks follow corona's votes 19/20; `test_registry.h` gained aux's 29.
+- **Audit r1** (Fable 5.1, start == end; f7c4b5e14..a68fc0eca): 0/0/0/2, fixed (f3f5b4b7b). F1: the pts interaction woke
+  binding pollers under the table lock; the wakes now follow each holder's release (`struct pts_wakes`). F2: the
+  checker's blind spots.
+- **Audit r2** (Fable 5.1, start == end; f3f5b4b7b + 842c0c908, owed because F1 moved a wake): 0/0/0/4, fixed (009d20767,
+  tests and tooling only). The F1 test's fixture leak on an early assert; the checker's header-member, parenthesised,
+  cast and header-inline blind spots; its two exempted lock-word writes; a witness that the index charge equals
+  kmalloc's real order (`loom.metadata_charge_matches_kmalloc_order`).
+- **Gates on 842c0c908.** Suite and regreen 2150 / 0 with identical ELFs; the probe's threads leg, the three pouch mask
+  legs and corona's env witnesses pass; check-decls and check-production PASS; `specs/check-poll.sh` all as claimed; SJ1
+  and SJ2 red (`poll_deferred_await inside a deferring lock`), SJ4 red; SMP gate default-smp1/4/8 + ubsan-smp4/8 each
+  10/10, 0 corruption.
+- **Gates on 009d20767.** Suite 2151 / 0 with every marker; check-decls and check-production PASS; SJ3a, SJ3b and SJ5 red
+  on their named assertions; regreen ELF identical. Production kernel ELF byte-identical to 842c0c908's
+  (`1cba396bb13fcd39`), so the SMP result covers the production code exactly; the reworked and new tests had one suite
+  and no SMP run.
+- **Planted early failures, measured 2026-11-02 on 269ae1a69** (`chg-2026-11-02-join-planted-cleanup`, closing what
+  `fnd-aux-corona-join-r2-f1` left owed). The F1 test's cleanup ran from three early points. Each boot ended with one
+  FAIL line and only the suite's own extinction, and the interaction pool was empty after each cleanup, as predicted.
+- **Still open, owned.** corona/env-shapes (now on async-memory at 32cb9ada6) and async-memory's later commits are a
+  second join; corona takes the lock conversions, the pts wakes and 842c0c908 from aux-3. The C7 residue stands as recorded
+  above (`seam-dirent-type-is-qid-type`, Ambush, the Go fork's minit comment, the ELF hash). The overhaul itself has C4
+  and C8-C10 to go (`chg-2026-11-02-thread-overhaul-position`).
+
+## The spawn environment takes b3's audited shapes -- 2026-11-02
+
+Code 220748bd4, 050f893de, audit close 51ddd036f. Closes OPEN-BUGS 2026-10-29T09:41Z: main's b3 backport of env-a and env-c
+found two P2s in them across two audit rounds, and this tree carried both.
+
+- **Born empty.** A spawn with an environment tail forks with the kernel-internal `RFCENVG`, so the child adopts the built
+  group and `/proc/<pid>/environ` never shows the spawner's environment in between, a sealed spawner's included.
+- **Dot names.** `name_valid` refuses `.` and `..`, which no create or unlink reaches and every walk resolves.
+- **Also taken.** Pouch 0025's two skips, one read per value in `Command::env` and `env::var`, the live Env count and its
+  refusal leg (KERNEL_TESTS only, vote 19), the rfork word in check-flag-words.
+- **Not b3's words.** The tail's offset assert is pinned on `SPAWN_EXT_CWD | SPAWN_EXT_THREADS`, and
+  dec-2026-10-29-spawn-env-r2 places the tail at +104, +112, +120 or +128, since this tree serves bit 1. b3's handle
+  refcounting (bind-at-open) arrives with the integration merge.
+- **Witness.** Default suite 2120/2120, before and after the mutants, on 51ddd036f. Four mutants, each red at its own leg:
+  no `RFCENVG`, no dot rule at the kernel legs, no dot rule at joey's EL0 leg, and no discard of a refused spawn's group.
+  `test-pouch-env-init.py` 16/16, each mutant failing exactly its own 6 cases. `libthyla-rs` has no host tests, so its
+  changes rest on the guest legs.
+- **Audit.** Fable 5.1, 0/0/0/3, all in the records: the copied decision's offsets, the trigger row's dropped files, and
+  the change record's `touched:`.
+
+## A seat that fails says so (votes 36, 37) -- 2026-11-02
+
+Code ff4a7458e, ee99f3c70, 9cc84c31e, 310355dc6, e4c2dc5bc, 99e70535f, 5c325e53a; witnesses adf79f457, 65a430ec8, c3f024eaa,
+5a188d90d, dba45c3c4. Closes OPEN-BUGS 2026-10-29T17:14Z, 2026-10-29T09:33Z, and the 2026-11-02 entries 09:00Z, 09:39Z,
+11:08Z, 15:13Z and both 19:06Z.
+
+- **The rules (operator votes 36, 37).** A dead seat service fails the seat and returns it to normal. `SEAT_QUERY`'s code
+  states the episode's medium: 0 none, 1 serial, 2 graphical.
+- **Generation.** A return to normal through a failure retires the generation; a commit keeps it. Before this,
+  `EpisodeIo::finish` read normal at its generation as a commit, so a service death in restoring gave the requester OK for
+  a cancelled grant.
+- **The regression and its fix.** That change killed the session on about half of recoveries, since Lictor served the old
+  generation at normal for one pass and a refused Join was fatal. A recovery now reports phase and generation together, and
+  a joined participant re-samples a refused Join (`Refusals`, `Seat::adopt`).
+- **Two defects behind one lost boot, both hidden by the wrapper's retry.** caps-probe's witness is one console write. The
+  kernel tests' exact free-page round trips settle the magazines first (`test_free_pages_settled`). The wrapper's last
+  lines now name a scenario that passed only on a retry, with rc unchanged.
+- **Witness.** Default suite 2122/2122 at c3f024eaa. q-seat8: the soak on the pre-fix mac image failed at cycle 57 on a split
+  witness, 1 in 115; on the fix, soak x3 and ls-graphical-sak-dead x6 at one attempt each, 0 failures, 0 split in 381
+  witnesses. K1 raw count with a forced-empty magazine red, 8 short. K2b walker frees only the root red through the settled
+  count, 3 short. q-seat9 at the tip: ls-graphical-sak-states (its first run on this series), -recover and plain PASS.
+  q-seat5 at 5c325e53a: re-join reverted red 3/3; host seat-control 11, libhalcyon 174, lictor 51 mutants red;
+  interaction-seat and im1-sak-lever PASS. Not the full CI gate (none until the operator says so).
+- **Audit.** Opus reviewing Opus, Fable having refused this conversation's shape: r2 0/0/2/4, r3 (a re-audit, r2's fix
+  having regressed) 0/0/2/4. F1-F6 and r3's two P2s fixed. Open: r3's four P3s and the one-write batch on corona/seat-p3,
+  F4's Corvus half, a chord within Corvus's 10 ms poll after a commit, a peer refill during the settling drain.
+
+## Thread-model C4: a note aimed at one thread — 2026-11-02
+
+A chunk of the thread-model overhaul (`docs/thread-model-review.html`: F-3, decision 5). Operator votes 14-17
+of 2026-11-02: `SYS_POSTNOTE_TID` at 138, SIGUSR1/2 as the next chunk, item 11c as its own chunk, and the SMP
+subset below. C8, C9 and C10 remain. On aux-3-c4 in the c7probe tree, built in the reap tree.
+
+- **The mechanism** (c73f00a9f scripture, 204b44f37, 96ffd0f0f, 799dfaba0, e24460495). `Thread.note_direct`, one
+  bit per family beside the Proc's queue, read only by that thread's tail: a queued kill, then the lowest unmasked
+  direct bit, then the queue. A post holds `threads_lock` only. A fatal direct note wakes any of the target's
+  waits; a caught one unwinds an interruptible wait through `thread_caught_note_claim` and takes no claim. Pouch
+  0067 aims `pthread_kill` and `raise` through `SYS_POSTNOTE_TID`. `caught_target.tla` carries the words.
+- **Audit r1** (Fable 5.1, start == end; 47f3f8c08): 0 P0 / 0 P1 / 1 P2 / 4 P3 (ce6e929a1, 756aea276). F1: a
+  rouse that asked the target's mask was the store-buffer litmus test, latent until a served unmask-and-wait
+  syscall. It no longer asks; removing it put every pinned model count back exactly, and a new buggy cfg holds it
+  (3174542 states). F2 `NOTE_RING_SPARE` and the move; F3 unconsume's self-managing arm; F4 the rouse when a
+  handler goes; F5 the fallback's sender.
+- **Self-found applying r1.** `SA_RESETHAND` at a delivery is a third store that turns a disposition fatal, in
+  neither the finding nor the plan. `notes_handler_resets` rouses for it. Round 2 enumerated the stores
+  independently and found the same three.
+- **Audit r2** (Fable 5.1, start == end; ce6e929a1): 0/0/0/2 and two observations (84987124d, 07635ad4e). F2: the
+  move's unreachable overflow arm extincts. F1 is pre-existing and not fixed here: see below.
+- **Found by the gates, fixed.** Lease 1 stopped on a test expecting `SLEEP_*` from a `tsleep`, which answers
+  `TSLEEP_*` (47f3f8c08). Lease 2's G1 "failed" on a production-shape compile error beside another sabotage's
+  left-over log, and G7 stayed green because it mutated the deliverable check while a wait unwinds through the
+  claim. Both were reworked and K34 added.
+- **Gates on f27c9f4ea.** Suite 2169/0, green and regreen (ELF identical, facf5e46ed8407b2); the boot reaches joey;
+  guest legs threads-census, kill-worker, kill-masked, raise-masked, kill-blocked, kill-answers. K23 ended the boot
+  on `notes_move_to_queue_locked: no spare slot -- N-2 violation`, proving 84987124d's line. K34 red on
+  `rendez.direct_note_held_waits_ride_it_out` and `notes.direct_deliverable_takes_no_claim`. G1 red on kill-worker
+  (`on_worker=0 on_main=1`); G7 red on V-1b's L341 (`on_peer=1 ws=15`). On ce6e929a1: K01-K33, G2-G6, G8 and P1,
+  each red on its own line. `check-caught-target.sh` 18/18. **SMP subset** (vote 17): `default-smp4` and
+  `ubsan-smp4` each 10/10, 0 corruption.
+- **NOT RUN.** The full SMP matrix, under the operator's hold of 2026-11-02; `tools/test-fault.sh`; the interactive
+  fleet; `tools/check-production.sh`, beyond the production-shape build `tools/test.sh` does first. C4 is verified
+  on these gates and not those, and the merge to main owes them.
+- **Still open, owned.** `seam-queue-note-fatal-after-post-wakes-nobody` (r2 F1, item 11c must decide it). A
+  blocked native or Pouch worker takes `pthread_kill` when its call ends, until 11c. At the merge to main: main's
+  `rt_sigpending`, `rt_sigtimedwait` and `rt_sigsuspend` rows and the `NOTE_RING_SLOTS` modulus need reading. The
+  merge also brings ad23e3315, scripture for the SIGUSR1/2 notes whose code is the next chunk.
+
+## SIGUSR1 and SIGUSR2 become notes, and every family word outgrows its byte — 2026-11-02
+
+Vote 15: a separate chunk straight after C4, and the signoff for `docs/ERRORS.md`. In the reap tree on aux-3-usr.
+
+- **The chunk** (ad23e3315 scripture, 451a39eaf, b429cb8e6). `usr1` and `usr2` on bits 8 and 9, catchable and
+  default-terminating, each with its own latch and recorded signal. `note_caught` to u32 and `note_claim`,
+  `note_target`, `note_direct` to u16, every cast widened; `sizeof(struct Proc)` 504 and `sizeof(struct Thread)`
+  1776 unchanged, by moving fields into existing padding. `NOTE_RING_SPARE` 10. The phenotype's rows are appended.
+  Pouch 0068, libthyla-rs, utopia's `mask note`.
+- **Audit r1** (Fable 5.1, start == end; 59503aa78, before the first boot): 0 P0 / 1 P1 / 0 P2 / 2 P3, not dirty, no
+  kernel behaviour changed (9f77a7394). F1: a full-ring test expected a move to coalesce with interrupts that name a
+  sender, and would have failed on correct code. F2: `note_target`'s missing width assert, with B7 as its witness.
+  F3: stale widths.
+- **Found by the leases, fixed.** Lease 1 stopped on a stale exact pin of what block-all covers (33fbf2198). Lease 2
+  left three sabotages green (a37734c18, f5546b2be). K15: nothing at runtime asserted that a designation closes its
+  family, at any family; `rendez.caught_note_designation_closes_the_family` does, K38 its twin. K12 and K37: a hand-off
+  in an unwinding wait wins its own designation straight back, since the walk prefers the caller, so
+  `rendez.caught_note_designee_keeps` counts walks. My first account of K12 was wrong and the journal says so. G3
+  could never touch L345, since a default death has two arms; rewritten, and G7 showed L345 had never had a sleeper
+  (the kill beat the child's first entry), so L345 now settles first.
+- **Gates on f5546b2be.** Suite 2175/0, green and regreen (ELF identical, 57b66ede4b4f850c); guest legs threads-census,
+  signals-census, kill-usr, usr-apart, death-usr1, death-usr2. K12 and K37 red on "the wait walked no one"; G7 red on
+  L345 (`sig=10 ws=-1`). On a37734c18: K15 and K38 on the new test, G3 on L345 (`sig=12 ws=15`), P1 dying at kill-usr.
+  On 33fbf2198: K01-K36 bar K12 and K15, each on its own line; B1-B7 and R1 on their own guards; G1, G2, G4, G5, G6,
+  P2, P3, P4 on the right legs. **SMP subset on a37734c18:** `default-smp4` and `ubsan-smp4` each 10/10, 0 corruption.
+  Not repeated on f5546b2be: only a counter under `KERNEL_TESTS`, a test and a probe's nap change.
+- **NOT RUN.** The full SMP matrix, under the operator's hold of 2026-11-02; `tools/test-fault.sh`; the interactive
+  fleet; `tools/check-production.sh`, beyond the production-shape build `tools/test.sh` does first. The SMP subset here
+  is aux's reading of that hold as a narrow gate, not a vote: vote 17 named C4. The merge to main owes the rest.
+- **Still open, owned.** `seam-queue-note-fatal-after-post-wakes-nobody`, which item 11c decides. At the merge to main:
+  proc_flags bits 22 and 23 and the family word widths, as main was told on call 0276.
+
+## The seat at session start, and its P3s -- 2026-11-03
+
+Code fc61093a2, 659023862, 70e76dff2; witnesses and checker c263b9080, 46d65fb35, 4227bfde1. Closes OPEN-BUGS 2026-11-02T11:57Z,
+2026-11-02T23:19Z and the spanning half of 2026-11-02T19:15Z.
+
+- **A chord at session start is a wait.** A refused Reserve retries, a refused first Join samples and joins after the episode,
+  and bring-up, setup and a flight stop counting while parked, up to `PARKED_CEILING_MS`. A member that may owe a
+  cancellation dies on any failure; one the table refused leaves the session running without the service.
+- **A refused chord** clears the batch and pushes a reset, unless input is withheld.
+- **Decisions on a host.** `seat_control::Participant`; `Interaction::age`.
+- **Gates.** q-p3 at 46d65fb35: K 2122/2122, the real leak 3 short through the stable read, soak x60 0 failures, plain,
+  -refused, -recover, -dead, -states and six CI-image scenarios PASS, R1 and R2 red. q-p3b at 70e76dff2: 32 named seat-control
+  mutants red, the `age` mutant red, -unread, -refused, plain, -dead PASS, R3-deadline, R3-notice, R4, R5, R7 red, K 2122/2122.
+  q-p3c at 4227bfde1: -start PASS on three boots, R8 red at the after-join leg. Not the full CI gate (none until the
+  operator says so).
+- **tools/check-console-lines.py** runs in `build.sh` and fails a needle read across two console writes: 1838 needles, 10
+  counted as unread, 0 spanning.
+- **Audit.** Opus reviewing Opus, Fable having refused this conversation's shape: 0 P0, 1 P1, 2 P2, 2 P3, all fixed but part
+  of F5. Open: `age`'s guest wiring, `reserve`'s parked write and `Client::call` without a bound, the 69 all-variable lines.
+
+## The aux-3 join -- 2026-11-03
+
+aux-3 3407cf093 merged into corona/async-memory at 1227710c2: the deferring-lock conversions, pts wakes, the index charge in pages, check-lock-helpers, thread-model C4, usr1 and usr2.
+
+- **Gate (narrow; the full CI gate stays on the operator's hold).** Default build and suite 2176/2176 with both sides' boot markers. Host: libhalcyon 184, lictor 51, halcyond 559, libtapestry 27, seat-control 32 mutants red. Session scenarios -start, -refused, -unread, plain, -recover, -dead, -states, -soak; CI scenarios interaction-seat, im1-sak-lever, ls-imperium, im3-lex-curiata, viv-run, pty-4. One attempt each, all rc 0.
+- **Not run on this tree.** The SMP gate, the sanitizer matrix and the Pi.
+- **Vote 42.** A pass after a failed attempt stays named, rc 0, revisit after one fleet run.
+
+## Item 11c: a native note table and a kernel that restarts — 2026-11-03
+
+- **The chunk** (operator votes 18, 19, 20; `dec-2026-11-03-note-dispose-table`, `-restart-in-kernel`, `-open-ointr`).
+  `SYS_NOTE_DISPOSE` = 139 gives a native Proc the per-note table. Pouch's constructor stops registering a catch-all
+  handler, so a `SIG_DFL` program dies on ^C in its wait and stops on ^Z. The kernel re-issues a call for `SA_RESTART`, on a
+  per-thread mark set when the wait really unwound. `SYS_WALK_OPEN_OINTR` marks the one open that waits for a peer.
+- **Audits.** Rounds 1 to 3 on Fable 5.1, each on a frozen copy: 0/0/1/4, 0/0/1/2, 0/0/0/3. Details in the closed list.
+- **Runs on a2930f8bf.** The sweep red on its own lines. Lease 2: P01-P06, R01, W1-W4 and G10 red at their named witnesses;
+  final suite rc 0, census signals, sockets and net; `pty-4`, `pty-susp-pouch`, `item10-ctrlc` PASS. Lease 3, on an image
+  with the Alpine bundles: `viv-run`, `r5f9-ash`, `viv-console-ctrlc` PASS; G06, G07, G11, K60 red at their named witnesses.
+- **Void in lease 2, and why it says so.** G06, G07, G11 and K60 never booted there: the lean build stopped `tools/test.sh`, and
+  the script copied the previous boot log as theirs. md5 proved it. Across 410 boot logs of every lease the only other copy is C4's
+  first G1, which its landing lease re-ran for real. Every lease script now reports NO BOOT.
+- **SMP subset:** ran on d0afb5937, 2026-11-04 01:40-02:41Z: `default-smp4` and `ubsan-smp4`, 10 PASS each, 0 corruption, 0 other. The same lease's suite is 2192/0 with the Alpine gates live, for the first time on this chunk's clean images (L-6c PASS); git, clade and netperf still skip, for want of a bundle or a host server. Vote 17 named C4, so this is aux's reading of the
+  hold as a narrow gate, not a vote. **Did not run:** the full SMP matrix, `tools/test-fault.sh`, the interactive fleet and
+  `tools/check-production.sh` beyond what `tools/test.sh` does first. All owed at the merge to main, under the operator's hold.
+- **Still open, owned.** `seam-self-managing-handler-no-restart`; a longjmp out of a Pouch handler (OPEN-BUGS); a missing
+  bundle read as a regression by two scenarios (OPEN-BUGS). The rfork tear and clone copy have no deterministic test.
+
+## The walk errno: only a miss reads ENOENT — 2026-11-04
+
+- **The chunk** (operator vote 23, the signoff for ER-2's walk half; `dec-2026-11-03-walk-errno`). dev9p records a failed walk's
+  reason with `dev_walk_failed`, in `Thread.walk_errno`; `dev_walk` and `dev_walk_attrs` clear the slot, call the vtable and hand
+  it back. A Stratum integrity `EIO` on a lookup no longer says the file is absent. Open-or-create refuses. A union keeps Plan 9's
+  skip, but with no other member holding the name "absent" is not known. execve and `SYS_SPAWN_FULL_ARGV` say why; a Linux chdir
+  stops flattening; Pouch's `posix_spawnp` search stops on a non-miss.
+- **Audits.** Rounds 1 and 2 on Fable 5.1, each on a frozen copy: 0/0/1/4, 0/0/0/1. Details in the closed list.
+- **First boots.** Two stopped on stale pins of the flat -1: `spawn_cwd.image_joins_child_cwd` (`5d0028b85`) and joey's spawn-cwd
+  probe (`b8c8116c5`). The second cost a lease because my search after the first filtered on variable names. A boot stops at its
+  first red, so before a first boot the pin search takes no name filter, over kernel tests and joey.
+- **Runs on b8c8116c5.** Suite rc 0, 2201 tests. Pouch's spawn leg and the Linux phenotype leg pass. The watch for userspace reading a
+  failed walk as absent printed one line, `xproc-child: EACCES on the TCB service ok`, which is that probe's expected answer. 27 of
+  29 kernel sabotages red at their named lines, in a suite narrowed to 230 tests whose own control passed. G01 red at `viv-pheno-probe`
+  L351. P01, the patch mutated and baked, red at `posix_spawn(miss)`. Regreen ELF == green ELF, suite 2201/0.
+- **Green, each read.** E07: `stalk_union_child` is static and its one caller reads the reason only on a NULL, so nothing can see the
+  difference; E08, its public twin, went red. E11: a test gap, a failed run of two names re-walks through the plain wrapper, which
+  clears the slot and hid the fused one. `6ca029353` adds two one-name queries in a row. Lease 2, 10:30:54Z to 10:34:12Z, on 6ca029353: suite rc 0, 2201 tests, with the new check in; E11 red at `stalk.walk_failure_keeps_its_errno`, "the next one's miss has no reason left over".
+- **Void as a guest witness.** G02 went red in the kernel tests, E19's witnesses, so joey never reached its guest line.
+- **No test turns these red:** `SYS_WALK_OPEN`'s return, execve's return, dev9p's no-priv, bad-args, walkqid and attrs alloc, fid
+  exhaustion and new_priv alloc arms, the `: -T_E_IO` half of the fused arm, exec_resolve's stat and empty-image arms, the nrun and
+  NOENT clauses (RPC count only), lictor's Twalk, Pouch's `default: return errno`, and E07's guard.
+- **SMP subset did not run on this chunk.** Its one new piece of state is a per-thread slot. C8a carries this code and runs the subset
+  by vote 27. **Did not run:** the full SMP matrix, `tools/test-fault.sh`, the interactive fleet and `tools/check-production.sh` beyond
+  what `tools/test.sh` does first. All owed at the merge to main, under the operator's hold.
+- **At the merge.** Main's `optional_absent` already reads only `-2` as absent, so a walk that fails for another reason will fail the
+  boot instead of skipping a present program. That has not run: it needs this chunk on main's tree.
+- **Still open, owned.** `T_E_NOEXEC`, signed off by vote 26, its own chunk; a 9P server answering ENOENT past its first name poisons
+  a dentry (OPEN-BUGS); the older spawn fronts keep a flat -1, which ER-3 owns.
+
+## C8a: torpor keyed on the space, a lock per bucket, oldest first — 2026-11-04
+
+A futex is now keyed on `(AddrSpace, va)`, with a lock per bucket, oldest first, and no wake under the
+bucket's lock. The two kernel walks and the die check under the bucket's lock are gone: a death or a stop
+reaches a waiter through `rendez_blocked_on`, as any sleep (operator votes 22 and 29). A pinned thread's
+wake now goes to its home CPU rather than the waker's (`chg-2026-11-04-pinned-wake`), a bug on main since
+#864. `specs/torpor.tla` models the wake and the record's lifetime, with the rendez lock's hold as two steps.
+
+Audit: round 1 Fable 5.1, 0/1/2/2; round 2 Fable 5.1, 0/0/2/5; round 3 Fable 5.1 on the walks' removal and the `ready_on` guard, 0/0/0/3. All fixed.
+
+Tests: the full suite is green at 2211 on `3e2adf489`, twice, one ELF, with joey and the guest legs. Sabotages:
+16 on `e8b0515ee`, 10 on `9059174e3`, 3 on `3e2adf489`, each read at its target. TLC: `torpor.cfg` 533,564
+distinct states and `torpor_broadcast.cfg` 880,388 clean, seven buggy cfgs each failing on its own invariant;
+`death_wake` and `debug_stop` re-run. SMP subset (`default-smp4 ubsan-smp4`, 20 boots, votes 27 and 31): 20 of 20 boots passed, 0 corruption
+on `3e2adf489`.
+
+**Did not run:** the full SMP matrix, under the 11-02 hold. It stays owed at the merge to main, with
+`tools/test-fault.sh`, the interactive fleet and `tools/check-production.sh`.
+
+## C10: each kernel stack in a range of its own — 2026-11-04
+
+A thread's kernel stack now sits in a range of its own: 32 KiB of address, the low 16 KiB never mapped, the high 16 KiB four pages from anywhere in RAM. The guard costs no memory, so a thread costs the pool 5 pages where it cost 9. The EL1 sync vector tests the frame's address, so an overflow reaches a per-CPU stack and says so rather than spinning. The direct map keeps its blocks: the guard toggles and #808's page map are gone. ARCH now describes the thread model as built (`0da38e604`, `e8b3529af`).
+
+Audit: round 1 Fable 5.1, 0/0/1/7. F7 is deferred to OPEN-BUGS and F8 is stated; the rest are fixed.
+
+Tests: the full suite is green at 2216 on `d0a545836`, twice, one ELF, with joey and the guest legs. Fault variants 8 of 8: `kstack_overflow`, `kstack_overflow_frame`, `kstack_overflow_irq`, `kstack_overflow_peer`, `kstack_dump_at_top`, `overflow_stack_guard`, `secondary_stack_guard`, `bootcpu_idle_guard`. Sabotages, 20: 16 red on their named line or variant; K02 and K15 red, not on the line they name (below); K10 and C01 green, as each predicted.
+
+Measured on those boots, on a shared Mac: 128 threads hold 512 stack pages and 1 new table, buddy down 568 pages; create and free 1183 ns cached and 1951 ns new (1100 and 1695 on the earlier boot). C2's figures were 924-1018 and 1417-1570 on another tree, so these are not a measured change.
+
+**Not settled:** K02 skips the TLB invalidate. It went red under HVF at `thread.kstack_cache_keeps_the_guard`, as `thread_free of a thread still owing hook walks`, which reads as a stale stack mapping writing over a page reused for a thread slot; that cause is read, not shown. K15 went red at the map's own guard. So `thread.kstack_release_invalidates_a_warm_entry` and `thread.kstack_cache_is_bounded` have not been seen red on their own lines, and K10 has no witness at all. C8b's lease runs K02 and K15 alone at those tests, and adds a test for K10.
+
+**Did not run:** the full SMP matrix, under the 11-02 hold. It stays owed at the merge to main, with the rest of `tools/test-fault.sh`, the interactive fleet and `tools/check-production.sh`. C10 ran no SMP subset: votes 27 and 31 name C8a, C8b and C9, and C8b's runs on top of this.
+
+## C8b: per-CPU timer bases, and a wake takes no timer lock — 2026-11-05
+
+The one global list of timed sleepers is gone. A thread in `tsleep` links on its current CPU's sorted base, and the sleeper unlinks itself on every way out. `wakeup` and the death and note wakers take no timer lock, and a CPU's tick expires its own base's head, reading the earliest deadline with no lock until one is due. A secondary with no tick yet links on cpu0's base. Operator vote 21 chose this design; `specs/tsleep.tla` is restated to match, with `NoStaleTimerEntry` restated.
+
+Audit: round 1 Fable 5.1, 0/0/0/4, all fixed.
+
+Tests: the full suite is green at 2221 on `2d4c38abe`, twice, one ELF, with joey and the guest legs. Sabotages, 13: X01 to X04 and X06 to X11 red at their target, X05 the hang at `timerbase.wake_takes_no_timer_lock` it predicts, M01 and M02 green as predicted, since only `tsleep_buggy_clear_first.cfg` and `tsleep_buggy_unlink_early.cfg` can reach those windows. X08 goes red from the test's entry, because it strands state across earlier tests; "off the tail" fired among the rest. SMP subset (`default-smp4 ubsan-smp4`, 20 boots, vote 27): 20 of 20 boots passed, 0 corruption on `2d4c38abe`.
+
+C10's owed readings, settled here: K02 and K15 each go red alone at the line they name, K10 ends the boot at its new test, and each test passes alone with no sabotage (`chg-2026-11-05-c10-owed-readings`).
+
+**Did not run:** the full SMP matrix, under the 11-02 hold. It stays owed at the merge to main, with the rest of `tools/test-fault.sh`, the interactive fleet and `tools/check-production.sh`.
+
+## C9: the switch decides from TTBR0, and kernel threads get the real root — 2026-11-05
+
+`cpu_switch_context` reads TTBR0 and nothing else: a zero ASID field is a kernel thread, which saves and loads no V state; an equal value writes no MSR; one ISB on every path. Lazy FP restore is not built (operator vote 30), and neither is FPCR's msr skip (`chg-2026-11-05-c9-readings`).
+
+The first full boot found a bug on main since P3-Bdb (`fd400476b`, 2026-05-06): `mmu_kernel_ttbr0_pa` returned a high VA, because clang shrank `g_l0_ttbr0_pa` to a byte and recomputed the address at its caller's PC. Every kernel thread but the boot thread ran on ASID 0xffff with a root made of VA bits. `volatile`, as `kaslr.c` already has for the same reason (`chg-2026-11-05-kernel-root-pa`). Main and corona were told.
+
+Audit: round 1 Fable 5.1, 0/0/0/5; round 2 Fable 5.1 on what a real ASID 0 changes, 0/0/0/4. All fixed.
+
+Tests: the full suite is green at 2225 on `5c31d1867`, twice, one ELF, with joey and the guest legs. Sabotages, 13: S01 to S11 red at their target, G01 green with same-space up 4 ns as predicted, G02 predicted green and red, read in `chg-2026-11-05-c9-readings`. TLC: `sched_ctxsw` and `asid` clean, six buggy cfgs each failing on its own invariant. SMP subset (`default-smp4 ubsan-smp4`, 20 boots, vote 31): 20 of 20 boots passed on `5c31d1867`.
+
+**Did not run:** the full SMP matrix, under the 11-02 hold. It stays owed at the merge to main, with `tools/test-fault.sh`, the interactive fleet and `tools/check-production.sh`. No figures were taken on a real CPU.
+
+## Sigsuspend, sigtimedwait, the mask for one call — 2026-11-05
+
+Votes 24, 25 and 28. `SYS_NOTE_WAIT` = 141, with forms SUSPEND, TAKE, POLL and PENDING. One mask restore at handler return, for both phenotypes. Pouch's own copy of the mask is gone. `sa_mask`, `SA_NODEFER` and `SA_RESETHAND` are carried in the row. `ppoll`, `pselect` and `sigpending` work on the same mechanism with no new number. Pouch's SIGPIPE default is a row that ignores, not a mask bit (`dec-2026-11-03-sigpipe-row`). Two Pouch `select` bugs found on the way are fixed: every failed `select` read EIO, and a closed fd read as a timeout.
+
+Audit: round 1 Fable 5.1, 0/0/0/7; round 2 Fable 5.1, 0/1/2/2. All fixed.
+
+Tests: the full suite is green at 2257 on `982d66e93`, twice, one ELF (`0e08156c900b25de`), with joey and the guest legs, `note-wait ok: 45 legs`. 83 sabotages on `ea0d92b15` and the seven whose witnesses changed on `982d66e93`, read one by one in `chg-2026-11-05-sigsuspend-readings`. No witness: K17 and G22. `pty-4`, `pty-susp-pouch`, `item10-ctrlc`, `viv-console-ctrlc` and `r5f9-ash` passed on `ea0d92b15`; `982d66e93` changes only tests, one probe leg and a comment, so they were not run again. Specs on the final tip: `tail_order` and `caught_target`, read in the same note.
+
+**Did not run:** the full SMP matrix, under the 11-02 hold, and no SMP subset was voted for this chunk. It stays owed at the merge to main, with `tools/test-fault.sh`, the interactive fleet and `tools/check-production.sh`. Round 2 did not read `vivarium_build_sigframe`, the probe's restorer, `pouch_sock_poll_fd`'s lazy open, dosbox-x's select sites or `el0_stop_park`, and read `client_wait`, `do_reader_recv_frame`, `client_flush_wait` and `proc_note_direct_rouse` at gate level only. Its Linux semantics came from its memory, not a source.
+
+## ENOEXEC and ELIBBAD: exec says whose fault it is — 2026-11-05
+
+Votes 26, 32 and 33. `execve` and `SYS_SPAWN_FULL_ARGV` answer `T_E_NOEXEC` for a file that is no image, where they read EINVAL. `execve` answers `T_E_LIBBAD` (80) for a good program whose interpreter is no image. An image with a W+X segment or an executable stack reads `T_E_ACCES`, because a shell re-runs an ENOEXEC file as a script (`dec-2026-11-05-policy-refusal`). A refused allocation and a failed read keep their own names. The full spawn reads the header in the parent, through `exec_image_check`, so it can answer before the rfork.
+
+Audit: round 1 Fable 5.1 at `796492e86`, 0/4/1/5; round 2 Fable 5.1 at `7f7fab418`, on what round 1 never read, 0/0/1/4. All fixed.
+
+Tests: the full suite is green at 2264 on `c32114c7c`, twice, one ELF (`7099c273c971a61a`), with joey and the guest legs. 35 sabotages across four leases, read one by one in `chg-2026-11-05-noexec-readings`. Three stayed green, and each showed a leg that had not reached its code; each now goes red. No witness: `kernel/joey.c`'s printed sign, which needs an init that fails to load. `check-burrow.sh` clean; no spec models exec's answers.
+
+**Still reads a pid:** the full spawn cannot report a missing interpreter, an interpreter that is no image, or a segment refused while mapping. The child dies in its load and the parent sees exit 1. The four older spawn calls keep their flat -1 (ER-3).
+
+**Did not run:** the full SMP matrix, under the 11-02 hold, and no SMP subset was voted for this chunk. It stays owed at the merge to main, with `tools/test-fault.sh`, the interactive fleet and `tools/check-production.sh`. No interactive scenario ran on this chunk, so no shell has been watched taking any of these answers. Round 2 did not read `usr/ambush`, `usr/ut`, `usr/joey`, the Go fork's decode of 80 or devramfs on an empty file, and read busybox and dash from memory.
+
+## The aux join: aux-3 reaches main through corona's branch -- 2026-11-06
+
+Vote 34. aux-3-join2 merges aux-3 (the thread-model arc through ENOEXEC) into corona/async-memory at 9e0c6b87e (f48e20df4). The merge made the native side's waiting take interruptible, and audit found what that woke up in B-3h. A set-lock now stops at a cancelled flush of another open of the file, but only for a take. Everything after the wait loop (the re-check's unlock, the open-file twin's close) runs uninterruptible, as a close does. The mirrors of the renumbered syscalls are held to the kernel enum by a derived check.
+
+Audit: Fable 5.1 each round: r1 0/0/0/3 at f5fe6d8e4, r2 0/0/1/2 at f81f1f217, r3 0/0/0/2 at 6d8af1673 (clean). All fixed except r3 F2, tracked: a re-check unlock refused for a reason other than a cancellation keeps its entry.
+
+Tests: green 2421 plus guest legs on b441f5c35. 37 sabotages on the join (lease 1, f5fe6d8e4: 36 red, E07 the recorded equivalent) and 13 on the fixes (lease 2, 87a56ff3c: all red). test-fault 23/23; viv-run and r5f9-ash PASS. The full SMP matrix (vote 37): N=10, 0 corruption across default-smp1/4/8 and ubsan-smp4/8. The UBSan kernel first overflowed its 8 MiB L3 window; four test statics moved to the heap (b441f5c35).
+
+**Did not run:** the rest of the interactive fleet. No spec models the lock path. Record: `chg-2026-11-06-aux-join2`.
+
+## An unlock that never left is sent again: the join's round 3 F2 -- 2026-11-09
+
+Branch aux-3-unlock, off aux-3-tidy2. A Tlock UNLCK whose reply buffer or spill could not be allocated never reached the server, and on a live session the lock stayed: for the Proc's life in the post-grant re-check's case, while the call answered EBADF. `p9_client_unlock` now sends such a frame again, synchronously (43c1916d9). How long depends on who waits. A thread a kill reaches waits until the server answers. The closer waits about a second (`P9_RESEND_CLOSER`, its own rule), then sets the grant again and prints `9p: close: unlock of fid N failed rc R`, which `tools/test.sh` fails on. An exit's close sends once, then leaves the unlock to a closer or to the last reference's clunk. The identity a close's whole-file unlock learns first is resent the same way. A frame that never left reads `P9_E_UNSENT`, which no server ecode can produce, and a server's refusal is an answer everywhere. The owed-range design in OPEN-BUGS was rejected: paying an unlock later can drop a lock the program took after EBADF.
+
+Audit: Fable 5.1 r1 at 43c1916d9, 0/0/0/3 plus the author's two P2s (fixed in 25321863c); r2 at 25321863c, 0/0/0/4, clean (fixed in 54341523b).
+
+Tests: 2431. Leases: runs-1 green 2426, U01-U05 red; runs-2 green 2429 plus guest legs, U01-U11 red, regreen == green; runs-3 (54341523b, 06:49-07:02Z) green 2431 plus guest legs with the nine unlock legs, U12-U16 each red at its leg (U13 at tools/test.sh's new verdict line, its leg passing), regreen == green (c15ef522807edc30).
+
+**Did not run:** the full SMP matrix (held since 11-02), the interactive fleet, test-fault. No spec models the lock path. Record: `chg-2026-11-09-aux-unlock`.
+
+## A fatal note's unwind commits the death: vote 35 -- 2026-11-09
+
+Branch aux-3-commit, off aux-3-unlock 5f6d97e23. A wait that unwinds for a terminate latch answers as if its thread dies (poll's 0, a sleep's SLEEP_INTR), and a handler installed before the EL0 tail used to clear the latch, so the thread lived holding that answer (OPEN-BUGS 2026-11-04, the poll false-0 class; notes.h's RW-0 F4 caveat). Reading the death predicate true for a latch now commits the death by one lock-free compare-and-swap (`PROC_FLAG_TERMINATE_COMMITTED`, with only the latch acted on left armed). Every latch write is a swap refused once that is set. The tail yields to a commit before either delivery path, and its uncaught, in-handler and SIG_DFL deaths commit under `q->lock`. A committed death ends every thread's waits whatever its mask; the EL0 return and the stop park end the Proc by the named note; a stop, an exec claim and a fork are refused. tty:quit and tty:hup latch separately, so each latch names its note. `specs/death_commit.tla` models it. A synchronous consumer may still pop the committed note while its thread dies before EL0 (Linux's sigtimedwait shape), so the claim (ARCH 8.8.2) is that no note is both handed to a handler and died of.
+
+Audit: Fable 5.1 r1 at c8ca8bde5, before any boot, 0/0/1/2, not dirty (fixed in 729fe7922; F1, the in-handler arm died without committing).
+
+Tests: 2442. Leases: runs-1 (729fe7922) hung in poll_zero_is_a_death's control, a native Proc that a caught note cannot interrupt (ARCH 8.8.3; fixed in 3ffe15e8f); runs-2 (3ffe15e8f) green 2442 plus guest legs with the 15 commit legs, all 21 sabotages red, regreen == green (6fb0722bc287046c), death_commit and poll as claimed; runs-3 (204b1c82d) green 2442 again with what runs-2 taught, C01 C07 C09 C22 C23 each red at its leg and C01 no longer hanging, regreen == green (bcb4893c19052b69), tail_order and death_wake as claimed; runs-4 (b0284cd29) C24, the in-handler arm's commit dropped for the phenotype alone, red at handler_tail_death_commits_its_note's phenotype leg, regreen == green.
+
+Spec check scripts (b0284cd29, OPEN-BUGS 11-09 16:21Z): the eleven scripts with a temporal leg take TLC 2.19's unnamed "Temporal properties were violated." as a named red only from a cfg listing that one property; runs-3 ran each as committed (the seven failed on exactly their 15 temporal cfgs) and patched (all as claimed, counts unchanged).
+
+**Did not run:** the full SMP matrix (held since 11-02), the interactive fleet, test-fault. Record: `chg-2026-11-09-aux-commit-death`.
+
+## Device accesses take one instruction form; GICv3 boots under HVF -- 2026-11-10
+
+Branch aux-3-mac, off aux-3-commit f6aceb3e3, after 40d77f497 (the Mac runner's design, `docs/MAC-RUNNER.md`). The Mac runner's first measurement (M-1) booted the ci image on QEMU 11.1.3 with Apple's in-kernel GICv3 and the guest died at GIC bring-up on QEMU's `assert(isv)`, the assert the tree had blamed on QEMU's emulated distributor since Lazarus W2. Cause: `dist_init`'s loop compiled to a post-indexed store (`gic_init+0x15c`, `str wzr, [x10], #0x8`, `GICD_ICFGR`), and a hypervisor gets a valid instruction syndrome only for a load or store of one general register with no writeback. Proof: QEMU's `hvf_data_abort` trace shows one abort with `isv=0` per boot, a write at IPA `0x08000c0c`, on QEMU 11.1.3 and stock 10.0.2 alike. Fix: `arch/arm64/gic.c`, `uart.c`, `rtc.c`, `kernel/virtio.c` and `halls_peek` go through `arch/arm64/mmio.h`; `tools/check-mmio-forms.py` (fatal in `build.sh`, 22 self-test cases) refuses the old idiom in the kernel and its tests. The GICv2 `dsb` after each access stays: the one after the `GICC_IAR` read orders the barrier handler's ticket read. `handle_hw.irq_out_of_range_rejected` no longer demands that the controller leave INTIDs unimplemented (Apple's implements all 1020).
+
+Audit: Opus 5.5 max, one round, 0/0/0/4 in the change, not dirty, the four P3s applied; one P1 outside it (`/proc/<pid>/mem` on a device leaf, OPEN-BUGS 2026-11-10T13:17Z), fixed in the next commit.
+
+Tests: 2442. Leases: m2 (unfixed bcb4893c19052b69: the two trace boots, and QEMU 11.1.3 with a userspace GICv2 green; accessor build 2a314188e76a29de: stock HVF GICv2, stock HVF GICv3 with the ITS, and TCG GICv3 each 2442/0, the in-kernel GICv3 2441 plus the headroom test, four boots); m3 (final build 1abdae4194c9c021: 2442/0 six times, QEMU 11.1.3 in-kernel GICv3 four, stock HVF GICv2, stock HVF GICv3; 1,350,398 trapped accesses in a traced suite, none with `isv=0`). Scripture corrected: `docs/ARCHITECTURE.md` (two sentences, operator-approved 2026-11-10), `docs/PORTABILITY.md` section 5, `docs/TOOLING.md`.
+
+**Did not run:** `tools/test-fault.sh` (next lease, for `halls_peek`), thyla-pi, the full SMP matrix (held since 11-02), the interactive fleet.
+
+## The kernel never touches a device window on a user's behalf -- 2026-11-10
+
+Branch aux-3-mac, after 6f8ab5387 (the section above): e5e9d7b2e, f48fc214c, 5340e2713, 91c0d51af (each WIP, committed before its lease) and the commit that carries this section. Four holes of one class, a user leaf the kernel cannot safely touch for the user, each reproduced on a build without its fix before the fix was trusted. (1) `cross_proc_resolve` (`arch/arm64/mmu.c`) turned any user leaf into a direct-map pointer, so a debugger's read or write of `/proc/<pid>/mem` at a driver's device window ended the kernel; it now answers NULL for a leaf whose address is not RAM (`phys_pa_is_ram`), judged by address because a cached host-memory window is a device behind a Normal attribute. (2) `kobj_mmio_create` never refused RAM; it refuses a range that shares a byte with the DTB's memory bank (`phys_range_touches_ram`). (3) The kernel bounded device claims and user leaves at 40 bits on a CPU that implements 36 (the M2 under HVF: `ID_AA64MMFR0_EL1 = 0x000010000f100001`), so a leaf above 64 GiB took an address size fault at first use; `mmu_pa_bits()` (PARange capped at the 40 bits TCR_EL1.IPS is programmed for) bounds `kobj_mmio_create`, `mmu_install_user_pte`, the leaf replace and `mmu_map_mmio`. (4) A synchronous external abort on a data access at a uaccess PC fell to "unclassified kernel fault"; it goes to the fixup (`fault_is_user_access_bus`, `arch/arm64/exception.c`), so the copy fails with EFAULT. Alignment faults there stay fatal on purpose; the one caller that skipped the alignment check, the Linux-phenotype `accept`, now reads `addrlen` byte-wise. Also: `tools/run-vm.sh` declares `thylacine.msi` for GICv3 under HVF with `its=auto`.
+
+Audit: Opus 5.5 max, model unchanged in each round. Round 2 on e5e9d7b2e: 0/0/1/5, the P2 that the test could not tell an address test from an attribute test (fixed f48fc214c); its F2 and F3, outside that diff, are holes 2 and 4. Round 3 on 5340e2713: 0/0/0/10, applied in 91c0d51af; F8 and F9 (a device error as an SError; a parity error on the access) recorded in `sub-kernel-exception` as not handled. No round 4: nothing above P3 and the fixes were booted both ways.
+
+Tests: 2447. Leases (`aux-gate/macrunner/`): m5, witness 39dbbf6c8f92 ends in `devproc.debug_mem` with `unhandled kernel translation fault 0xffff000008000000` at `mmu_cross_proc_read+0xfc`, fix 2442/0 three times; m7, five sabotages of the resolver (two extinctions, three named assertion failures), then on chunk 3: no bus route under TCG ends at `uaccess_load_u8` with ESR 0x96000010 (HVF completes the access and stays green), no RAM refusal and 40-bit checks fail three named assertions, a leaf past 36 bits touched under HVF ends with ESR 0x96000003, and the fix (d25157b9295d6cd9) 2444/0 on stock HVF GICv2, QEMU 11.1.3 in-kernel GICv3, stock HVF GICv3 and TCG GICv3; m8, m8 (2026-11-11, on macOS 27.2.1 after the operator's update; the earlier leases ran on 26.4, and the hypervisor probe reads the same on both): round 3's three sabotages red as predicted (no bus route: ESR 0x96000010 in `uaccess.bus_abort_resumes_at_the_fixup` under HVF; every external abort taken: "a fault status other than 0x10 is not taken"; a start-only RAM predicate: "a range that starts below and ends inside touches"), and 91c0d51af (112730ff19bc2bff) 2447/0 on stock HVF GICv2, QEMU 11.1.3 in-kernel GICv3 and TCG GICv3..
+
+**Did not run:** `tools/test-fault.sh` past 3 of its 23 variants (all three passed; stopped for the three hours the set takes; the compiled `halls.c` differs in two loads and four deliberate extinctions printed whole dumps), thyla-pi (off limits since 2026-11-10T17:41Z), the full SMP matrix (held since 11-02), the interactive fleet. **Open, owned** (OPEN-BUGS 2026-11-10, bare-metal work): TCR_EL1.IPS is 40 on a 36-bit CPU; the DTB parser reads one memory bank; the direct map covers 1 to 9 GiB whatever the DTB says; SError and DFSC 0x18 at a uaccess. Record: `chg-2026-11-10-aux-device-windows`.
+
+## The Mac app's first window -- 2026-11-11
+
+Branch aux-3-mac, after 17320343d: f003526d8 (`THYLACINE_DISPLAY=dbus` and `=app` in `tools/run-vm.sh`: `-display dbus,p2p=on`, `gpu-mmio0` dropped so that gpu0 is console 0; `app` also emits `thylacine.display=gpu`) and the commit that carries this section: `macrunner/app` (crate `thylacine-mac`), a window that shows gpu0 through a private D-Bus connection to QEMU and sends keys and the pointer back (`docs/MAC-RUNNER.md` 4.2, 4.5; dossier `sub-macrunner-app`, change note `chg-2026-11-11-aux-mac-app`).
+
+Then, the same day: handoff 050 (to Astra: Lictor follows `VIRTIO_GPU_EVENT_DISPLAY`), and a commit that brings the key table to 119 keys (checked key by key against QEMU 11.1.3's generated tables: one deliberate difference, Help sends Insert), bounds the attach at 10 s, and sends adjacent pointer positions as one.
+
+Tests: the crate's 10 unit tests, and `macrunner/app/test/headless.sh` (gate note `gate-macrunner-headless`): on both pixel paths the pipeline's 1:1 output is QEMU's screendump byte for byte and 24 scripted events arrive as scripted; green on QEMU 11.1.3 and 10.0.2, macOS 27.2.1; three controls red as expected. The kernel suite is unchanged by these commits (no kernel or userspace source moved) and was not re-run.
+
+Audit: the surface has a row in `docs/AUDIT-TRIGGERS.md`; its first round has NOT run. Four defects were found by reading the source before it landed and are fixed in this commit (zero or oversized frame dimensions, a map longer than its file, a frame lost without a drawable, a wheel notch per trackpad event).
+
+**Later the same day: the guest's pointer, and audit round 1.** The first window showed no guest pointer: Halcyon's is Lictor's cursor plane, which QEMU hands to whoever shows the screen (`CursorDefine`, `MouseSet`), and the app ignored both. Found by reading, not yet seen with a guest. Now the Mac's pointer wears the guest's image over the picture. Audit round 1 (holotype-reviewer, Opus 5.5 at max) on the copy of 4f02edd44: 0 P0, 1 P1, 3 P2, 8 P3, all dispositioned in the commit that carries this paragraph (ten fixed; two closed with a reason: the unbounded launch was already bounded by 7c17bf6b6, and a frame still being drawn may show part of the next). The P1: a key released while a Mac menu is open stayed down in the guest. The P2s: a mapped scanout at an offset off a page boundary was refused, after which QEMU stops sharing its memory for the session; every button past the first two was sent as the middle one; the gate claimed more than it tried. Tests: 20 unit tests (two of them drive Metal: an upload against an unreadable page, and the picture's place read back at four sizes), and the headless test's script is 44 trace lines with a pointer check, green on QEMU 11.1.3 and 10.0.2. Round 2 is owed: the fixes, the pointer and 7c17bf6b6 have not been read by anyone but their author.
+
+**Later still: the pointer's alpha, and audit round 2 (0 P0 + 0 P1 + 2 P2 + 7 P3).** Self-found while the round read its copy: the guest's pointer has its alpha multiplied in (`usr/lib/libhalcyon/src/cursor.rs`, `raster`) and the app read it as not, after QEMU's Cocoa display; a red control had pinned the wrong reading. Round 2 (holotype-reviewer, Opus 5.5 at max, same model at start and end, on a copy of 985bbb42c) found: P2 a missed modifier release settled only at key events (now at every event); P2 a refused `ScanoutMap` ending memory sharing for the session (now all eight pixman formats a guest can choose are shown through the texture's swizzle, and a scanout that cannot be shown is taken and shown as nothing); P3 a modifier's direction read from the pair's shared bit, the pointer's unbounded size, a stale cursor rectangle, a texture installed before its scanout was re-checked, a scroll without its place, a button left down at quit, a QEMU that cannot run read as a skip; and fourteen document sentences. All fixed here, with `keymap::Held` (a key comes up as the place it went down as) and one deadline for the whole attach. Tests: 31 unit; `headless.sh` 60 trace lines, picture and pointer, green on QEMU 11.1.3 and 10.0.2; 24 red controls all red, one more recorded as unseen (the wait at quit). Closed list: `audit_mac_app_closed_list.md`. Round 3 is OWED on these fixes and is batched with the resize station's app half.
+
+**Later again: the window's size is told to the guest (the resize station's half in the app).** `Console.SetUIInfo` as the app attaches, and a quarter of a second after the view's size last changed: the view's pixels, and the millimetres of as many points at 96 to the inch, from which a guest takes the Mac's scale. A new witness needs no guest: `macrunner/app/test/as_guest.py` speaks to QEMU's virtio GPU over qtest as a driver would, and the headless test's third leg wants the device to answer with the window's size. On a paused QEMU made 1024x768 it answers 2560x1600 and 339x212 mm with its display event pending after the app attaches, and 2000x1280 and 265x169 mm after a resize in three steps, told once. The leg was red on the commit before (1024x768). 32 unit tests; clippy with all targets and rustfmt clean; the test green on QEMU 11.1.3 and 10.0.2; 34 red controls red (24 before; the eight new fixes switched off count as ten, two being seen by both the script and the unit test), and the unchanged copy green. The QEMU half of `docs/MAC-RUNNER.md` B4 is thereby measured (its M-8 has the figures). NOT audited: round 3 reads this together with round 2's fixes. The guest's half is not written: Lictor does not follow the display event. Record: `chg-2026-11-11-aux-mac-app-size`.
+
+**And then the guest run (M-3, and what of M-8 needs no follow), 2026-11-11.** Five boots of the Halcyon session image under QEMU 11.1.3 and HVF, the app at `c045b8f24`, 16 minutes of one lease. The app's picture is QEMU's screendump byte for byte at 2560x1600 on both pixel paths, in the product posture, and in a boot the app itself sized; the pointer is the guest's (64x64, hot spot 4,4); an upload averages 1.2 ms in a settled session; key to damage has a median of 11.7 ms over 18 keys. A size told before the guest starts is the size it starts at: `scale 200 (edid)`, `session up 2560x1600`, with nothing on the command line. One defect measured: a guest started at 3456x2160 has no session and no display (the first full-screen surface is 89.6 MB against 64 MiB a weave). One more read, not run: Lictor does not start under 800x720 or over 4096x2160 pixels in all. Both are the guest's to fix and are owned (the resize station's guest half; source written, not built). Numbers: `docs/MAC-RUNNER.md` M-3 and M-8; record: `chg-2026-11-11-aux-mac-guest-run`. Not audited: round 3 on the app is still out.
+
+**Audit round 3 on the app, disposed of (2026-11-11, `319e5a47d`).** Opus 5.5 at max on `c045b8f24`: 0 P0, 0 P1, 0 P2, 7 P3, a clean round; every one of the seven was a document, a comment or a test saying more than was shown. Corrected: QEMU's EDID for a large mode has whole centimetres and no detailed timing (the size leg now reads one: 4200x700 points told, `111x18 cm` answered, QEMU 10.0.2 and 11.1.3); the unit test's guest is the guest's own `usr/lib/libhalcyon/src/scale.rs`, compiled in, over a model of both encodings (exact from 22 points a side to two metres); what the guard in `UiInfo::of` is for; the size leg's blind spots and a control that was red by AppKit's doing; three controls where one had removed two settlings together; the dossier's list of what no test drives. Weighed and kept, with the reason in the dossier's Caveats: a modifier event with no bit of its own, for a key the guest does not hold, is a press even while its twin holds the pair's flag. 40 unit tests (six are the guest's), 73 trace lines on both pixel paths, clippy and rustfmt clean. With these, 34 fixes switched off give 37 red results (three are seen by the script and by a unit test) and the unchanged copy is green in both kinds (the full run, 2026-11-11 18:19Z to 18:35Z; before this change it was 34 results from 31 fixes). No round 4 is owed: nothing the app sends changed.
+
+**Did not run (as of the commit above; the guest run is the paragraph before this one):** anything with a guest (M-3 was queued for the mac), audit round 3, a look at the glass, the kernel suite, the interactive fleet, thyla-pi (off limits since 2026-11-10), the full SMP matrix (held since 2026-11-02).
+
+**The guest's half of the resize station (A3b), 2026-11-11 and 12: the guest takes a mode for any host size and follows its host's window.** At its start the compositor takes the host's size over the first whole number, up to four, at which a screen and one full-screen surface can be made (`libhalcyon::display::fit_mode`), and Lictor's trusted screen takes the size times or over a whole number that its renderer can draw; while it runs, Lictor counts the device's display events, the count rides on every reply, and tapestryd asks the host and changes mode once the count has stood for 150 ms. That is what `mode auto` means now (`docs/AURORA-CONFIG.md` 3.4, amended under the operator-away grant and not yet read by the operator); `mode W H` pins. Lictor was changed directly on the operator's word of 2026-11-11, Astra being away; `docs/handoffs/050` is the record for her. Four audit rounds (holotype-reviewer, Opus 5.5 at max, the same model at start and end each time): 0 P0 + 0 P1 + 1 P2 + 6 P3, then 0 + 1 + 2 + 5, then 0 + 0 + 1 + 4, then 0 + 0 + 0 + 5. The P1: a bind whose deadline passed may still be executed, so a mode change taken back could leave the device scanning a screen that had been given up. What the device scans is now known where every scanout command passes, Lictor's client proxy (`scanout_unsettled`), and a pass binds again (`bind_pump`). Round 4's P3 fixes (bfda0ba4c) were read by me and booted, not by a reviewer. One P3 is open and older than this work: a closed surface's last GL frame can stay shown in the off state (needs a GL host). Tests: libhalcyon 247 host tests (10 for the display), lictor 65; 35 mutations of `display.rs` and `render.rs`, all red; two gate scenarios, `ls-display-follow` and `ls-display-stall` (three binds stalled with Lictor's test lever, and a change begun from the composed state), each also run against a scripted guest with faults (2 green and 26 red, 3 green and 16 red, none the other way). Booted on bfda0ba4c (QEMU 11.1.3, HVF, 2026-11-12 01:59Z to 02:28Z): `ls-display-stall` 7 passes, `ls-display-follow` 7, `ls-gfx-mode` 9; two red controls, each its own image (the pass without `bind_pump`; the proxy's flag never set), each 2 passes and then red at the stalled switch; the bare image at 3456x2160 gives a session at 1728x1080 and follows the Mac app's window, the app's frame QEMU's dump byte for byte; the kernel suite 2447 tests, 0 failed. Booted on the two commits before it: 640x400 and 5120x2880 (each no compositor on the image from before), a told size on the scanout 214 ms and 282 ms later (one sample each), the same resize with the GPU's driver on the interrupt line, and two red controls on the follow scenario. `tools/screendump.sh` now hands out a true P6: QEMU pads each PPM row to four bytes, which the stall scenario's first guest run met at a width of 1118. **Did not run:** the full CI gate and the full SMP matrix (held since 2026-11-02), `tools/test-fault.sh`, the rest of the interactive fleet, anything on a GL host or on thyla-pi (off limits since 2026-11-10); nobody has looked at the glass. No kernel file changed. The Operator's Manual has no section on the display's mode, so none was changed. Record: `chg-2026-11-12-aux-display-follow`.
+
+**The pointer: sharp at a halved mode, sent over the monitor, and captured (2026-11-12).** Branch aux-3-mac after 3a2c85dc6. A fitted mode is drawn at its whole scale and the pointer mapped where it is drawn (284a78132, 0d276a5d0; audit round 1: 0 P0 + 0 P1 + 0 P2 + 5 P3). The pointer goes to QEMU over its monitor (`input-send-event`) and no longer over the display connection, which refused every position on a machine whose tablet is bound to nothing; a press and its place are one command only for a bound tablet; a release QEMU refused is owed and sent first (9d11ab29f scripture, a5f004cff, 3d28e71ac, 5a0d4865e, 5e54bd9a7; round 2: 1 P2 + 7 P3). The captured pointer: View > Capture Pointer, Control-Command-G; its motion goes to the guest's mouse in whole guest pixels, a button comes up on the device it went down on, and the app draws the guest's own pointer (0fc5e12a7 scripture, 23a977b28, 07c282799, 82ddfe049). In the guest, tapestryd's made-up motion for a tablet ends at motion from the mouse, at a change of mode and at a trusted-path episode (38ae68145, ec8c96e16, 71d210753). Round 3 on all of it: 0 P0 + 0 P1 + 1 P2 + 6 P3 (a882ffc47, a9bca01a6 and the closing commit): a window that moves, changes size or screen, or enters or leaves full screen ends a capture, an event made before the pointer changed hands is not read as the new state's, and a capture that cannot hold the Mac's pointer is not made. Round 3's fixes are not reviewed; they go to the next round. Tests: 70 unit tests; `macrunner/app/test/headless.sh`, ten legs, green on QEMU 10.0.2 and 11.1.3 (binary 4a9b0d13f8f3ff33); 49 controls, each with the verdict expected (`aux-gate/macrunner/scale/rel/r3mut-all.out`); tapestryd's 126 host tests; the `relturn` leg of `ls-gfx-panes` in a guest both ways (red without the line on a motion of -640,0, green with it); and by script in a live Halcyon session, once, on QEMU 10.0.2 (`aux-gate/macrunner/m9/ptrA`, `ptrB`). Not shown: nobody has pressed the chord, and the Mac's side of a capture (the hold, the jump, the give-back, the five window events, the rule for events made before a change of hands as real events meet it) has never run with a key window; tapestryd's rule for a trusted-path episode has no test and its rule for a change of mode a host test only (OPEN-BUGS 2026-11-12T14:25Z, 13:01Z). The full CI gate has not run (held since 2026-11-02). Dossiers `sub-macrunner-app`, `sub-tapestryd`, `sub-substrate-machine`; gate note `gate-macrunner-headless`; scripture `docs/MAC-RUNNER.md` 4.2; the run's reasoning is in `docs/JOURNAL.md`, 2026-11-12.
+
+**The trusted screen at its display's scale, and a declared scale through a fitted mode (2026-11-12).** Branch aux-3-mac after 9e73cf893. Lictor's secure-attention screen is laid out in layout pixels and drawn at one or two device pixels each, with its type baked at both scales (`tools/bake-lictor.py`, `usr/lictor/src/type2.bin`); the scale is the platform's `thylacine.scale` and then the EDID's millimetres, read by Lictor at its start and never a client's word, and two is taken from 150 percent where the display has 1440 device rows (f9a3944e0, e0679c93a, a7f2f4ec3; cccf54728 scripture in `docs/GRAPHICAL-SAK-OWNERSHIP.md`; d5a06cf6d dossiers and `docs/handoffs/051` for Astra, who is away). Audit round T1 (holotype-reviewer, Opus 5.5 at max, the same model at start and end): 0 P0 + 0 P1 + 0 P2 + 7 P3, fixed in 96966245a: 16:9 or 16:10 in an EDID's size fields is read as no size, the renderer's second scale is test-only, the type has its own bound and each baked set its hash, and the compositor asks the seat again after a stage that handled input. Its first finding was a defect of the display-follow work: tapestryd kept a declared scale through a mode it had fitted, so a 5120x2880 display declared at 200 came up at twice its size on a 2560x1440 mode (seen in a guest the same day). 5c5b18404: the declaration is carried by the mode's ratio to the display and brought to the nearest of the five scales (`libhalcyon::display::carried_pct`; `docs/HALCYON-SCALE.md` 3 and `docs/AURORA-CONFIG.md` 3.4, amended under the operator-away grant and not yet read by the operator). Round T2 on both: 0 P0 + 0 P1 + 2 P2 + 4 P3, fixed or recorded in 4887ccf79: the Mac app's own unit test had been red for two local commits (it compiles the guest's `scale.rs` in), and both new scenarios' session-up arm could take a partial line. Not a dirty close. Tests: Lictor 74, libhalcyon 251, the Mac app 72; 57 controls, each as predicted (`aux-gate/macrunner/tscale/tmut-run6.out`); three new scenarios, `tools/interactive/ls-graphical-sak-scale.exp`, `ls-halcyon-scale-fitted.exp` and, for the compositor's own half of the carry (a follow, a mode asked for by size, `mode auto`), `ls-display-follow-declared.exp` (a9ba55b44). In a guest: run 2 on a9ba55b44 (`aux-gate/macrunner/tscale/live/run2`, QEMU 11.1.3, HVF, `TRUST-LIVE DONE bad=0`): five boots with Lictor's line and the session's scale as expected, the 5120x2880 display declared at 200 now at `scale 100 (declared)` on 2560x1440; the empty trusted screen pixel for pixel the host renderer's picture in the four boots that log in; the three scenarios green; four control bakes, each red at the check named for it (Lictor's paint handing the renderer 1, `derive_scale` answering the declaration, `set_mode` not clearing the fit, `follow_display` not recording it); `ls-gfx-panes` green (51). **Open:** a mode asked for by size keeps the declared scale, which is wrong where the host scales the mode to its window (the operator's choice, with the trusted screen following a resize); a session's scale is never under 100, and Lictor keeps some displays the compositor halves; the `scale auto` verb, which nothing in the tree sends, and a follow whose EDID is not answered have no test. **Did not run:** the full CI gate (held since 2026-11-02), thyla-pi (off limits since 2026-11-10). Not pushed as this is written; the push follows this commit.
+
+**The display's rect kept current: every mode carries the declared scale, and the trusted screen follows its display (2026-11-13).** Branch aux-3-mac after 3e1888dd4. `thylacine.scale` declares the display's scale, and every mode carries it by the larger of its two shares of the display, to the nearest of the five scales, whoever chose the mode; a display event under a pinned mode reads the display and derives the scale again (076a34c0f scripture in `docs/HALCYON-SCALE.md` 3 and `docs/AURORA-CONFIG.md` 3.4; 7db828fdc). Lictor makes the trusted screen again for a display that changed: in the normal phase, 150 ms after the device's last display event, never on entry to SAK and never while the screen is up, in the second of two reserved resources while the first stands (09f7627ee scripture in `docs/GRAPHICAL-SAK-OWNERSHIP.md`; f282857b0, 1658f24b8; `docs/handoffs/052` for Astra, who is away). Three decisions were made under the 2026-09-01 authorization, two of them reversals: a mode by size kept the declaration, and a pinned mode rescaled nothing. Audit round R1 (holotype-reviewer, Opus 5.5 at max, the same model at start and end), run before any guest: 0 P0 + 0 P1 + 0 P2 + 6 P3, fixed in 303f0a020 and f5e8bd028. Guest run 1 on f5e8bd028 (QEMU 10.0.2, HVF): the follow scenarios green, the trusted screen pixel for pixel the host renderer's picture at 1600x1000 at one and at 3456x2160 at two, five of six controls red as wanted, and two scenarios of mine found wanting: ls-display-stall's leg B had gone stale under F1's fix, and ls-graphical-sak-follow's middle leg could not fail. Both fixed in c3cd19612 and 6165ae053. Run 2 on 6165ae053: `RECT-LIVE2 DONE bad=0`. Both scenarios green, the trusted screen after the display changed under it pixel for pixel the picture it was, and the two controls red at the checks that know them: a Lictor that follows while its screen is up says nothing and leaves a black scanout of the size before, and a compositor whose failed change reads no display says `not followed` before the standing screen is bound again. Also here: a065c9b7c, the Mac app's rule for an event made before the pointer changed hands no longer stands on two clocks being one (73 app tests, nine mutants; not reviewed, and a real event's stamp is not measured). Tests: libhalcyon 251, Lictor 75, 24 mutants of the Rust each as expected; scenarios `ls-graphical-sak-follow`, `ls-display-follow-declared`, `ls-display-stall`. Read by me alone: the round's fixes for F2, F3 and F5. Not driven by any test: a making that fails and its retries, the spare's release asked again, memory that cannot be had, a display that changes during entry or restoration. The full CI gate has not run (held since 2026-11-02). Trigger rows 408 and 409. Journal: 2026-11-12..13.
+
+**A trusted screen the device would not make (2026-11-13).** Branch aux-3-mac after 597e538cf: 1d866803e, 74c60e75a. One test and no code of the system. `ls-graphical-sak-unmade` drives a making that fails and its retries with a real device: QEMU's `max_hostmem` set between what the session holds and what it holds with a 4096x2160 trusted image (81788928 bytes, a measured number: 14.50 MB over the most the session and the trusted images held, 10.41 over the worst order, 9.74 under what the largest image needs). Guest run on 74c60e75a (QEMU 10.0.2, HVF; `RECT-LIVE3 DONE bad=0`): green; seven makings refused `resp_type=0x1201` over 18.9 s of waits; the screen that stood pixel for pixel the host renderer's 2048x1080 picture under secure attention; no eighth asking; the next display made and shown; five controls red at the checks that know them. Audit round R2 (holotype-reviewer, Opus 5.5 at max, the same model at start and end) on 1658f24b8..1d866803e, run while the Mac was a peer's: 0 P0 + 1 P1 + 0 P2 + 3 P3. F3 and F4 (the scenario's cap, and a boot check that read nothing) are fixed in 74c60e75a. F1 (P1, older than the diff: Lictor armed its test levers for any client with no check of the bootarg) and F2 (the old image's release shared the making's retries) have fixes written and not yet run in a guest; they are not in this commit. Not driven by any test: a release of the spare that is not answered, a making accepted and not backed, guest memory that cannot be had, a display that changes during entry or restoration. The full CI gate has not run (held since 2026-11-02). Trigger row 409. Journal: 2026-11-13.
+
+**Round R2's fixes: Lictor arms its levers only on a declared boot; the release has its own askings; the app's least lag is of late (2026-11-13).** Branch aux-3-mac after 9c3f0b44f: 12d96aa0d, fec9dce94. F1 (P1): `Request::TestArmLatch` is `BadField` unless Lictor itself reads `thylacine.test-latch-dead` on the kernel's command line; before, only the compositor read the word and any client could arm the latch, seat and stall shots. It was never on main: it reaches main with corona's landing, and corona gates it there with the same hunks (yip call 0312). F2 (P3): `Follow::renew` gives the release of the image that was six askings of its own, and a following given up on lets go of its spare once; the sentence in `docs/GRAPHICAL-SAK-OWNERSHIP.md` states the bound (ratified under the 2026-09-01 authorization). The round's first question: the Mac app keeps the least lag over the last two spans of five seconds in which events came, not for the view's life. Guest run on 12d96aa0d (QEMU 10.0.2, HVF; `RECT-LIVE4 DONE bad=0`): `ls-graphical-sak-unmade` green at 28 lines with both pictures the host renderer's; three faults of the following red; the lever scenarios (`ls-graphical-sak-dead`, `ls-display-stall`, `ls-gpu-dead`) still arm on boots that declare the word; a compositor made to ask undeclared is refused; with Lictor's refusal taken out it arms and the first secure attention fails. Tests: Lictor 76, libhalcyon 251, the app 74 with 15 mutants each red. Read by me alone: all three changes. Open: #880 (the levers' code in every image); `renew`'s call site has no test. The full CI gate has not run (held since 2026-11-02). Trigger rows 408 and 409. Journal: 2026-11-13, "Later the same morning".
+
+**Guest run 2 and round R3's close: the unbind drill is the client's alone (2026-11-13).** Branch aux-3-mac after 2a123658f: e11ef5b0e, 7cef80629, ab497069d, a5f56dd09, d62f032d6, 7f1143217, ce4243c64 and the commit that records this. The seat is read with the events (`InputDrain` answers with the seat's generation and phase), a session that declares itself states its scale at its start, and a declared scale is derived before an EDID that is not answered. Round R3 (holotype-reviewer, Opus 5.5 at max, the same model at start and end) over 1d866803e..d62f032d6: 0 P0 + 1 P1 + 0 P2 + 8 P3. F1 (P1): Lictor served the unbind drill (`ArmScanoutDisableRefusal`) to the compositor in every image, and it sat in `Gpu::set_scanout`, which `Device::restore` calls, so a compositor could fail the restoration and the kernel cancelled the user's grant. The drill now lives in `Device`, read only by the client's own `SetScanout` of resource 0. corona's landing on main closes the same hole in `Gpu::set_scanout_client`, and that form stands at the merge. F6: a pointer device's SYN_DROPPED lets go of the buttons it held. F7: two display scenarios check the boot's order with one pattern. F8: a display event for another host clears a pending stall aim. F2 to F5: documents. F9 (Super+Shift+Q at the login screen closes the console's pane, and aurora exits for the rest of the boot) is confirmed in a guest and goes to the operator. Guest run 2 on ce4243c64 (QEMU 10.0.2, HVF; `RESID-LIVE2 DONE bad=0`): eleven scenarios green across the session and gate images; `noforget`, `bothwalls` and `ptrwall` red at the pointer scenario's checks with their own texts; a hostile compositor failed no seat, and with the drill read in `restore` again it failed one at `normal scanout restoration`. Read by me alone: R3's fixes, the next round's first focus. Not driven by any test: F6's release, F8's clear, the order e11ef5b0e made (in a guest). The session was Opus 5.5 from about 08:36Z, and nothing was decided for the operator after that. The full CI gate has not run (held since 2026-11-02). Trigger rows: the graphical Lex curiata row and the display-follows-its-host row. Journal: 2026-11-13, "three lines carried as open".
+
+**The merge of main, the close chord kept off the console, and round R4's close (2026-11-13).** Branch aux-3-mac after f8cc8b92d: dec586896 (the merge of main e28cc34ea: corona's landing and the trusted seat's rounds 24 to 27; 23 conflicted files read on both sides with rerere off), a4810d031 (R3-F9 as the operator voted it: a close chord never closes a pane that hosts a system surface, HALCYON-INSTRUMENT 9.5 amended), 54dd5cc2e (guest run 3's two red scenarios, both lines main changed: the scanout-active line's new fields and the silent unref of an absent id), 5d674a326 (round R4, holotype-reviewer on Opus 5.5 at max, the same model at start and end, over the merge and F9: 0 P0 + 0 P1 + 0 P2 + 4 P3; the display's stall aims on main's connection-bound shot, a late trusted bind parks nothing, the proxy's scanout verdict on stalls_begun; F3, a frame main's restore gives up leaving a composed display blank with the compositor untold, OPEN and raised with corona) and the commit that records this. Guest run 3 on a4810d031 (QEMU 10.0.2, HVF; bad=1, the two scenario lines): main's ls-graphical-sak-dead, -chained, -soak, -states and ls-graphical-keys-overrun green over this branch, F9's two scenarios green and its control red at `chord close: no rail`, the noforget, allwalls, hostile and hostile-old controls as wanted, the gate image green. Guest run 4 on 5d674a326 (`RESID-LIVE4 DONE bad=0`): the two repaired scenarios, ls-graphical-sak, -pointer, -dead, -states, the unmade no-cap control red at its first line, and ls-display-stall, -follow-edid, -follow-declared, -follow and ls-gpu-dead green. lictor 126 host tests (2 new), tapestryd 132, libhalcyon 252. The full CI gate has not run (held by the operator).
+
+## An idle CPU steals before it parks: the newidle pull -- 2026-11-20
+
+Branch corona/newidle-pull, off main ee7271715. A CPU whose real thread blocks reaches its idle through `pick_next` (the in-tree idle sits in `BAND_IDLE`), so that `sched()` never calls `balance_pull`; when the idle last switched out inside `sched_idle_park`, it resumed past that `sched()` and parked over a peer's queued thread until its one-shot, a busy peer's kick or a placement onto it. Measured under HVF in q-ps5: 4 of 43 slow wakes, about 5 ms each. In the park's #363 loop, with the production flag on and a peer's work queued, one more `sched()` with the idle current now steals; an unchanged `nctxt` sends the CPU on to park (79357ca59). Linux's newidle balance. The witness's blocker yields first, or the witness cannot fail (81e11e87b). Audit close 4992e3758: doc precision, `Pull` + `RunningImpliesNotParked` in `sched_rebalance.tla`, a test leak.
+
+Audit: Opus 5.5 max r1 at 81e11e87b (same family; Fable out of credits), 0/1/0/3, the kernel change sound; F1 fixed in 81e11e87b, F2-F4 in 4992e3758 (`memory/audit_newidle_pull_closed_list.md`).
+
+Tests: 2521 by the kernel's own tally (one new: `scheduler.idle_park_steals_before_parking`). Leases: q-ni1 (old witness RED passed: the finding), q-ni1b (sabotage 7e9e51c65 RED with the park message; 81e11e87b GREEN, `tests: 2521/2521 PASS`), q-ni2 (4992e3758, 03:50:50-04:53:38Z): the SMP subset gate, default-smp4 10/10 and ubsan-smp4 10/10 PASS, 0 corruption; the last boot shows the witness PASS and no failure line. (The 2388 first written here counted only verdicts on a test's own `[test]` line; a test that prints first is missed. Corrected 2026-11-20 from the boot logs.) The UBSan image is 0x778000, 32 KiB under the 8 MiB window (default 0x713000, 436 KiB): OPEN-BUGS 2026-11-06 addendum. Specs: 17 scheduler cfgs as expected (q-ni1); `sched_rebalance` clean + both buggy re-run with `Pull`, three throwaway mutants.
+
+**Did not run:** the full SMP matrix (held since 11-02), the interactive fleet. Owed next: main.c's notify-before-secondary-preemption window (OPEN-BUGS 2026-11-20T03:47Z). Record: `chg-2026-11-20-newidle-pull`.
+
+## A secondary's first IPI after the flag arms its tick -- 2026-11-20
+
+Branch corona/notify-after-arm, off main 924e7ec23. `kernel/main.c` turned notifications on before `smp_enable_secondary_preemption()`, and a secondary armed its periodic tick only at the top of `per_cpu_main`'s loop; a push IPI's IRQ-return preemption dispatches the pushed thread before that loop top, so a thread pushed onto a secondary in the gap, or racing its first IPI, ran with no tick until it blocked (the newidle-pull prosecutor's observation, OPEN-BUGS 2026-11-20T03:47Z). The flag now goes up first, and `smp_secondary_arm_tick_once` arms on either leg, the loop top or `ipi_resched_handler` on a secondary, which runs before the IRQ-return preemption (977d74f3c). A swap alone would not close it; a timed wait for every arm would turn a host stall into a boot failure. Audit close df1a4dbe2: the witness's cleanup and settle, a per-test `SECONDARY-ARMED` harness check, stale comments.
+
+Audit: Opus 5.5 max r1 at 977d74f3c (same family; Fable out of credits), 0/0/1/5, the production claim sound; all six fixed in df1a4dbe2 (`memory/audit_notify_after_arm_closed_list.md`).
+
+Tests: 2522 by the kernel's own tally (one new: `smp.push_onto_unarmed_secondary_arms_first`). Leases: q-aa1 (sabotage 4fb935190 RED with the witness message; 977d74f3c GREEN), q-aa3 (05:35:57Z on): the double sabotage 012b7dd04 (no IPI-path arm, no newidle pull) FAILS both witnesses with their messages, with `tests: 2520/2522 FAIL` and `EXTINCTION: kernel test suite failed` as designed; df1a4dbe2 PASSES both, `tests: 2522/2522 PASS`, boot OK, no `SECONDARY-ARMED` line in either leg (05:45:39Z); then the SMP subset gate on df1a4dbe2 (05:45:39-06:48:52Z, mac released 06:49Z), each config its own invocation: default-smp4 10/10 and ubsan-smp4 10/10 PASS, 0 corruption; the last boot (UBSan) shows both witnesses PASS, `tests: 2522/2522 PASS`, no UBSan report. Headroom under the 8 MiB window: UBSan 0x779000, 28 KiB (one page less than at 924e7ec23); default 0x714000, 432 KiB (OPEN-BUGS 2026-11-06 addendum).
+
+**Did not run:** the full SMP matrix (held since 11-02), the interactive fleet. No spec models the boot transition. Record: `chg-2026-11-20-arm-on-ipi`.
+
+## Large test buffers move to runner-owned heap scratch; the link fails 256 KiB under the window -- 2026-11-20
+
+Branch corona/ubsan-headroom, off main a813bf118. The UBSan test kernel sat 28 KiB under the 8 MiB region the MMU maps at page grain (0x779000 against 0x780000, the firmware's 512 KiB in front), and every test static grows it; two of aux's branches had crossed that line unseen while the gates that build the UBSan image were held (OPEN-BUGS 2026-11-06, item 1). Sixteen probe-image buffers (12 of 32 KiB, 4 of 16 KiB: 448 KiB) were BSS statics, against ARCH 6.2's "test buffers live on the heap". `test_scratch(n)` now gives a test a zeroed, 16-byte-aligned heap buffer the runner owns, `test_probe_stage` stages a probe binary into one, and the 18 probe tests use them (2f05d9e53). The runner frees a test's buffers after the stray-child sweep, only when `wait_pid_for` says no child is left, since an exec child reads its image from the buffer; otherwise they are held for good (`SCRATCH-HELD`). A second `kernel.ld` assertion fails a link whose image plus the firmware offset comes within 256 KiB of the window, so the next creep is one red build. Audit close 1cd6e3b79: the hold branch witnessed, a heap refusal no longer reported as a missing binary, requests under 16 bytes, prose, and the exec-args structs moved into scratch (a child read them from a stack frame an early return could free; older than this change).
+
+Audit: Opus 5.5 max r1 at 2f05d9e53 (same family; Fable out of credits), 0/0/0/5, the lifetime claim sound; all five fixed in 1cd6e3b79 (`memory/audit_ubsan_headroom_closed_list.md`).
+
+Tests: 2525 by the kernel's own tally (three new: `harness.scratch_is_runner_owned`, `harness.scratch_freed_after_its_test`, `harness.scratch_held_while_a_child_may_read`). Leases: q-uh1 (07:19-07:35Z) on 2f05d9e53: the floor sabotaged to 2 MiB (d78a6747e) fails the default link with the floor's own message; the release sabotaged to never free (bdb1996f8) fails exactly `harness.scratch_freed_after_its_test`, `tests: 2523/2524 FAIL`; 2f05d9e53 passes `tests: 2524/2524 PASS` on both images, the 18 staged tests PASS, no `SCRATCH-HELD`. q-uh2 (07:42:39-08:49:47Z) on 1cd6e3b79: the sweep predicate sabotaged to read every answer as childless (c90841335) fails exactly `harness.scratch_held_while_a_child_may_read` with its predicate message, `tests: 2524/2525 FAIL`; then the SMP subset gate, each config its own invocation with every boot's log kept: default-smp4 10/10 and ubsan-smp4 10/10 PASS, 0 corruption, and all 20 boots show `tests: 2525/2525`, the three harness rows and the 18 staged tests PASS, no `SCRATCH-HELD`. Headroom under the window: default 0x6a4000, 880 KiB (was 0x714000); UBSan 0x709000, 476 KiB, 220 KiB above the floor (was 0x779000, 28 KiB).
+
+**Did not run:** the full SMP matrix (held since 11-02), the interactive fleet. The 19 fault-injection kernels and private-async-qual link the same script (default-sized) and were not built in these leases. Still open: widening the window or the slot rule (OPEN-BUGS 2026-11-06 item 2, the operator's call). Record: `chg-2026-11-20-ubsan-headroom-close` (supersedes `chg-2026-11-20-ubsan-headroom`).
+
+## The 9P suites' largest test buffers on the heap (vote M42), after a merge of main -- 2026-11-23
+
+Branch aux-3-mac-trust. 839ed5ba1 merges main dd7bdb386 (corona's arm-on-IPI, newidle pull and test scratch with its 256 KiB link floor); after it the UBSan kernel failed the floor by 76 KiB (image 0x753000 + 512 KiB firmware, measured by re-linking the build's objects with the asserts relaxed). 69f2bb2b7 moves about 282 KiB of function-local test statics to `test_scratch()`: test_9p_spoor_transport's ten tests' pipe pairs, test_dev9p's two read-alignment tests' buffers, test_9p_client's bulk-write clamp's. Each is reached only synchronously and taken on its test's first line. The nine 42 KiB p9_client fakes stay static (file-scope, shared across tests, reachable by op threads and closers). Linked with the real `kernel.ld`: UBSan 0x70e000, 200 KiB above the floor; default 0x6a7000, 612 KiB above it.
+
+Audit: round P2 of the promotion, Opus 5.5 xhigh (same family), on 839ed5ba1 and 69f2bb2b7: 0/0/0/2, clean. F1 (pass 2 of read_align_heals_partial copied with no bound) fixed with the pass-1 twin's assert; F2 (the dossier's description of the dev9p buffers) corrected. Also in the close: open_client_and_root now resets `g_tread_file_size` and `g_tread_clamp_once` with the loopback's other knobs, and `specs/SPEC-TO-CODE.md` gains the bullet `fs_cache_buggy_skip_keeps_entry.cfg` never had. Found by measuring F1's side claim: the UBSan build bounds-checks no struct's trailing array (no `-fstrict-flex-arrays`), OPEN-BUGS 2026-11-23.
+
+Tests: unchanged in number (storage only). Leases: none yet on these commits (839ed5ba1's UBSan link fails by design; bisects should skip it).
+
+**Did not run (yet):** the kernel suite on either image, the Mac scenarios, and vote M41's full gates (SMP matrix, specs, the fleet). They run after the next merge of main (corona/mmio-isv), which reworks the same device-access code as aux's 6f8ab5387.
+
+## mac-line-probe says each line in one write -- 2026-11-24
+
+Branch aux-3-mac-trust. M41's fleet pass 2 (hcon, b7e7bcd40) caught ut's prompt zone mark between the parts of a probe line (`mac-line-probe: \x1b]1936;v1;mark;k=prog;text=ut\x1b\\hold: connected`), so ls-mac-line's leg 4 passed only on attempt 2: `say()` wrote prefix, text and newline in three `write_all` calls, and `cons_output_write` keeps only one write whole against another program's. 7130da3fe builds the line in one buffer; 85fa2daf3 and the close state in sub-mac-line which writers can still land inside a line (after a short write; producers without the writer role; direct UART prints).
+
+Audit: Opus 5.5 xhigh (same family) on 7130da3fe + 85fa2daf3: 0/0/0/4, clean, closed in 0b7c5b7a9. F4 (no deterministic guard) fixed: the line's shape moves to the crate's pure half (`src/lib.rs`, `say_to` over a `Sink`; the bin behind the default `probe` feature) with two host tests that record every write call. F1 (the dossier's 512-byte bound pinned to the wrong writers) fixed in the dossier and the comment. F2 (the census missed the same three-part line at 262 `t_putstr` sites) and F3 (libthyla-rs's blanket `impl Write for &mut W` forwards only write and flush) enqueued, OPEN-BUGS 2026-11-24T03:06Z item 5; the direct UART print under the 9P client's spinlock (`9p_client.c:633-640`), item 6. The trigger row "The line to the Mac" names `usr/mac-line-probe/src/{lib,main}.rs`.
+
+Tests: the two host tests, run by `tools/test-rust.sh`'s `cargo test --lib --no-default-features`, red against the three-call body and green against this one. Leases: on 0b7c5b7a9 the M41 fleet's ci pass (81/0, no retry), sess (its own 8, all first time; votes M45, M45a) and inst (its own 28: 21 PASS, 7 SKIP, 0 FAIL, one retry, the next section).
+
+**Did not run (yet):** both, bare and hcon on this tip (held by the hunts below). Vote M49 runs the whole fleet once on the final tip, 7b86b8b14, with nothing carried over.
+
+## ls-halcyon-session-instrument reads the welcome's pane count once it settles (vote M48) -- 2026-11-24
+
+Branch aux-3-mac-trust. The M41 inst pass on 0b7c5b7a9 passed this scenario only on a retry: it took the welcome's pane count from the footer's first paint of two or more panes, which halcyond can paint midway through `halcyon layout restore default` (attempt 1: `pane count 3 (leaves [1, 3, 4, 6])`, the settled 2 only after the scenario had moved on; OPEN-BUGS 2026-11-24T13:26Z). 468b3de93 reads the count after the prompt-geometry leg, once the tour's header is a strip and the footer's last paint equals halcyond's last `pane count` line; both reads anchor on the text after the number. sub-substrate-interactive gains authoring rule 10.
+
+Audit: Opus 5.5 xhigh (same family) on 468b3de93: 0/0/2/5, closed in b285b8f30. F1 (`header_of` parsed a chrome line a read had ended inside) and F2 (the prompt leg used a header the settle loop never checked) fixed; F3 (an `EXTINCTION:` token split across reads) fixed; F4, F5 wording. Tracked in OPEN-BUGS 2026-11-24T13:26Z: F6 (rule 10 not swept over the fleet's other `running false panes 2` waiters; the post-ff guard chunk, votes M44, M45, M45a) and F7 (no oracle independent of halcyond).
+
+Tests: no lease. The scenario's legs, sliced verbatim from both files, replayed against each attempt's real serial through a pty: the old form red on attempt 1, the new green on both at N=2; the split-line and swapped-header replays red on 468b3de93 and green on b285b8f30; three controls red, each with its own message. `tools/check-expect-forms.py` passes; vault-lint 0 fails.
+
+**Did not run (yet):** inst on this tip (M48's re-run); it runs in vote M49's fleet on 7b86b8b14.
+
+## rm -r, cp -a and mv list a directory by name, not as "." -- 2026-11-25
+
+Branch aux-3-mac-trust. `rmtree.rs` and `copy.rs` (e3c77ce08, M15; not on main) read a directory's names through a reading open of "." on the directory's own handle, and the resolver asks search permission of the tip for "." (`stalk.c` 1357-1365), so an empty directory its owner had made 0600 could be neither removed nor copied. POSIX asks only the read bit to list it. The M41 extras found it: ls-libs passed only on attempt 3/3 because fontconfig's 0600 lock directory survived its owner's `rm -rf` (probe p-fclock1, OPEN-BUGS 2026-11-24T23:08Z). 6b236e352 opens the listing by name from the parent's handle (copy: from its directory's handle, or the top by path) and checks its identity against the navigation handle before it reads a name. Every child open and unlink stays relative to the navigation handle.
+
+Audit: Opus 5.5 xhigh (same family) on 6b236e352: 0/0/0/5, clean, closed in 89625dd99. F3 (an empty 0300 directory still not removable) fixed: when the listing open is refused EACCES, rm tries the unlink first, as Plan 9's rm removes before it lists. F2 (the listing open runs before its identity check, at copy's top and under rm's trailing-slash follow) accepted and stated in both headers and in sub-coreutils-lib. F1, F4 and F5 fixed (a header, the leg's hygiene, the nested and 0300 cases).
+
+Tests: `tools/interactive/ls-3b.exp` leg (p) covers an empty 0600 top, an empty 0600 child of a 0700 parent and an empty 0300 directory, with cp -a, stat, rm -r, stat. Run both ways on the device in ft2-bw1: red under the old listing, green on 121aae9c6. The identity check is race-only and has no runtime witness (coreutils is no_std on the device target).
+
+**Did not run (yet):** the fleet on this code; it runs in vote M49's fleet on 7b86b8b14.
+
+## The 9P fid table: a full-table walk waits and reads; a table of bound fids answers ENFILE (votes M49-M52) -- 2026-11-30
+
+Branch aux-3-mac-trust. One unprivileged process opening about 1018 files filled the root 9P session's fid table (`P9_SESSION_MAX_FIDS` 1024). After it exited, every open and mkdir in the system failed EIO until reboot, on the aux tip and on main dd7bdb386 alike (probes p-fclock2, p-fid3b, p-fid4; OPEN-BUGS 2026-11-24T23:24Z to 11-25T00:08Z). Each close keeps its slot reserved until its Rclunk is read, only a thread waiting for its own reply reads, and a walk on a full table was refused before send without reading. The chunk landed in stages:
+- FT-0, ff65ca3a1: ARCH 21.12 (decision `dec-2026-11-25-fid-table`), `docs/ERRORS.md` T_E_NFILE 23 (vote M52), FID-LIFECYCLE section 9.
+- FT-1, ca3c39cb6: `specs/fid_table.tla` beside tag_pool.tla, with WalkProgress. Placing it there is a stated deviation from M50's "extend 9p_client.tla".
+- FT-2, 121aae9c6: `p9_session_slot_room`, and `client_await_slot_locked` in `p9_client_walk` and `p9_client_walkgetattr`. While a slot is owed, the walk is killable, parks for a stop holding nothing, and reads replies or parks behind the reader. It answers ENFILE when every slot is bound; a Loom walk answers EAGAIN or ENFILE.
+- Round-1 fixes, 681d0f497: staged reservations. A slot whose frame is not yet on the wire parks the waiter, and a sender pushes before a pending stop parks it. ENFILE now crosses mount points.
+- 7f1431f48: the client host fixture slices the push hook.
+- Round-2 fixes, 15e1fa92d. Tests, d6fb69cdd and 1b2061e98.
+- The close and the dossier pass, 7b86b8b14.
+
+M51's shared table (growth to 4096, a per-Proc charge) is FT-3, its own design first.
+
+Audit: two rounds, Opus 5.5 xhigh (same family), read-only; the close counts both, 0/0/2/9 (`memory/audit_ft_fidtable_closed_list.md`).
+- Round 1 on 121aae9c6: 0/0/2/6. F1 the staged slot. F2 ENFILE read as EIO at crossings. F3 the Loom READY gate, with no failing test (unreachable today). F4 kernel-held fids, stated in ARCH 21.12 and ERRORS.md; their reclaim goes to FT-3. F5 the model reworked. F6-F8 fixed.
+- Round 2 on 7f1431f48: 0/0/0/3, clean. The push's wake and the push-before-stop order are tested. The witness's holder now waits in waitpid, so nothing else drains the session. WF(KClose) is dropped.
+- F8's EMFILE note, verified: OPEN-BUGS 2026-11-30T06:37Z (a bug and a vote).
+
+Tests: 2637 by the kernel's own tally (eleven new: `9p_client.full_fid_walk_reads_owed_clunks`, `_table_is_enfile`, `_async_walk_refusals`, `_walkgetattr_reads_owed_clunk`, `_staged_slot_parks`, `_push_wakes_staged_walk`, `_push_precedes_stop`, `_slot_wait_stop_parks`, `_slot_wait_session_death`, `_slot_wait_caller_death`; `stalk.cross_mount_reason`), and the device witness `tools/interactive/ls-fid-table.exp` (`usr/pouch-hello/pouch-hello-fdfull.c`). Model (`specs/check-fid-table.sh`): clean 1002 states; refuse_at_once 957, wait_no_read 957 and pump_staged 1137, each violating WalkProgress.
+
+Leases on the Mac, each both ways:
+- ft2-bw1 (121aae9c6): the as-built code red on the 3 kernel tests, on ls-fid-table (errno 5) and on ls-3b leg (p); the tip 2629/2629.
+- ft2-bw3 (7f1431f48): the round-1 mutants 2628/2632, failing exactly their 4 tests; the tip 2632/2632.
+- ft2-bw4 (15e1fa92d): the tip 2634/2634. MW failed one test more than predicted, which led to 1b2061e98.
+- ft2-bw5 (1b2061e98): MS, MD, MK and MO each failed only its own test, at 2636/2637; the tip 2637/2637.
+
+Vote M49's fleet on 7b86b8b14:
+- The SMP matrix: default-smp1/4/8 and ubsan-smp4/8 each 10/10 PASS, 0 corruption, 0 non-PASS boots, in 241 min.
+- Host checkers: 53/53.
+- Specs: 113/113, over two Mac passes and two on kora. TLC moved off the Mac under the operator's thermal rule.
+
+- Image passes (12-01): ci 82 PASS and four findings (OPEN-BUGS 2026-12-01T07:28Z): ls-mac-folders failed leg 9 three times of three, and ls-gpu-dead, ls-mac-line and ls-session-account each passed only on a retry. sess its own 8 at the first attempt (judge file, votes M45 and M45a); inst 21 PASS and 7 SKIP; both 1/1; bare 1/1; hcon 4/4 (vote M44); the seven extras families all PASS, ls-libs at the first try.
+- The union (resid/live-m49-union2.out): 134 passed on some image and 7 not run by ruling (M47); NOT GREEN for the ci four alone, ls-mac-folders passing nowhere. Vote M54 answered them: one fix batch, one audit, the device both ways, then one fleet on the final tip (the next entry).
+
+**Did not run (yet):** nothing of the fleet on this tip: it ran whole, and its four ci findings are the next sections' work, where the fleet on their final tip is recorded. In the same docs commit ARCH 21.12, sub-kernel-ninep-client and the ERRORS.md T_E_NFILE row name the image cache's up to 128 Spoors as kernel-held fids (vote M60; OPEN-BUGS 2026-11-30T10:17Z). Still open: FT-3 (vote M51), with fid-number reuse folded in (OPEN-BUGS 2026-11-30T10:17Z), and the per-Proc handle table's mixed errnos (OPEN-BUGS 2026-11-30T06:37Z).
+
+## The Mac line's relay reads a hung-up connection to its end; the fleet's harness fixes (votes M54, M55) -- 2026-12-01
+
+Branch aux-3-mac-trust, cf3b80ee1. The M49 fleet on 7b86b8b14 was green but for four ci findings (OPEN-BUGS 2026-12-01T07:28Z). [C]: virtio-serial's poll loop hung a connection up on POLLHUP|POLLERR before reading it, so a nowait Tclunk that landed with the session's teardown was dropped and the Mac app never committed the snarf write. The relay now reads an ended connection to its end (only a read of 0 hangs it up), keeps an ended connection out of the poll set while the line is full, and a failed write hangs nothing up; the driver says when the app has taken no frame for 1 s of a full line. Vote M55: the Mac app and tools/mac-app-fake.py treat a channel's end as a clunk of every fid, lowest first, with each clunk's effects (lib9p's destroyfid). [B] ls-gpu-dead and [D] ls-session-account: every multi-marker wait is one regex alternation (expect's first-listed arm ate the other marker). [A] ls-mac-folders leg 9 checks vote M21's property, not a walk count that 6b236e352 changed.
+
+Audit: R12, Opus 5.5 xhigh (same family) on cf3b80ee1: 0/0/0/6, plus one unverified hazard that proved real (the next section). F1-F6 closed in dfd09b5ef.
+
+Tests: virtio-serial host tests 26 (two red with step reverted to hang up at once); macrunner/app interop 36 (the hangup test red with Session::hangup emptied); [B]/[D]'s waits against a scripted guest, red on 7b86b8b14 with the fleet's exact signatures; leg 9 against the app's real records. ls-mac-line leg 4 (SIGSTOP, twelve 24 KiB writes in flight, then the snarf close) is the device witness.
+
+**Device, both ways:** macbw3 on 75c53b73c and macbw4 on e75c632fd, the fleet's tip (2026-12-08): the tip green in all three runs of each, each mutant red where named, at the same leg both times. **Fleet:** the M49 fleet on e75c632fd was green (2026-12-09): the SMP gate 50 of 50 boots, the six image passes each on its own set, the seven extras families 18/18, and the union 135 scenarios passed and 7 not run by ruling (vote M47), none failed or retried. Vote M72 carried it to 80892ebdf, whose one change is a host fixture's struct mirror; the host checkers (53 run, 0 not passing) and the specs (113 items over two Mac leases, every one run, none failed) ran there. Its ci pass ran [A]-[D]'s four scenarios, each a PASS at the first attempt.
+
+## virtio-serial resets the device for QEMU's kept transmit buffer (votes M56, M57) -- 2026-12-01
+
+Branch aux-3-mac-trust, dfd09b5ef. QEMU 11.1.3 detaches the transmit element a throttled port holds when the Mac app leaves a full line (virtio_serial_close -> discard_throttle_data -> virtqueue_detach_element) and never returns it, so each such departure stranded one of the driver's 16 transmit slots, and after 16 the line stayed full for good (OPEN-BUGS 2026-12-01T15:31Z). Vote M56: when a transmit buffer is still out once the used ring is read at PORT_OPEN 0, the driver resets the device and starts it again (libthyla-rs PciIrq::reset_virtio_device; virtio-serial Device::start / Device::reset); a departure with every buffer back resets nothing. Vote M57: no upstream report; the behaviour is in sub-mac-line. R12's P3s: the stall watch cleared at every drop of the line, the per-connection dispatch moved into the testable Relay, the hangup's count line, READ_CHUNK one whole frame.
+
+Audit: R13, Opus 5.5 xhigh (same family) on dfd09b5ef: 0/0/1/4; the reset re-derived against QEMU and found sound. Closed in c1e550c6c (next section).
+
+Tests: virtio-serial host tests 30, macrunner/app interop 37, each red under its own mutant; ls-mac-line leg 7 (the app killed on a full line 17 times) against a scripted guest: a driver that never resets fails at round 16's HELLO.
+
+**Device, both ways:** leg 7 in macbw3 (75c53b73c) and macbw4 (e75c632fd, the fleet's tip): no reset red at round 16's HELLO; vectors not re-chosen red at round 2 on the no-interrupt line; the tip's 17 kills each reset the device and every round filled the line.
+
+## The Mac line's cut-frame rule, a Tversion's clunks and hung-up peers drained (votes M58, M59, M62-M64) -- 2026-12-01
+
+Branch aux-3-mac-trust, c1e550c6c (R13 close), 204672d96, 4216c2760, deb8c4af6 (R14 close). R13-F1: a reset with an app already back hands the new app the first bytes of a frame; before the driver's HELLO, the app and the fake end a line whose unfinished frame gets no byte for 5 s. R14-F1 widened it: any byte followed by 5 s of silence before the HELLO ends the line, since a 19-byte remainder is completed by the 19-byte HELLO. R13: the driver goes dead after a failed reset, says "on the line" at the HELLO, counts interrupt deliveries across a reset, and takes QEMU's replayed PORT_OPEN 1 as the same connection. Vote M59: a Tversion clunks every fid with its effects. Vote M58: halcyond's placesrv and paneplace and netd read a hung-up peer's connection to its end, like lib9p; vote M62 keeps paneplace's per-request peer check (a dead peer's backlog goes with the connection), vote M63 cancels netd's held listen opens at a hang-up. Vote M64: the cut past the HELLO (a kernel reset at driver death, a machine reset) is owed with the guest's reboot (OPEN-BUGS 2026-12-01T21:39Z).
+
+Audit: R14, Opus 5.5 xhigh (same family) on c1e550c6c..4216c2760: 0/0/2/3, clean, closed in deb8c4af6 (F4: the fake's `except socket.timeout` for macOS's Python 3.9.6).
+
+Tests: macrunner/app 117 (42 interop; the HELLO-completes-a-cut test red with the old condition, its control green both ways); the fake over a socket pair, 5 cases on Python 3.9.6 and 3.15.2; halcyond host tests 586 (two servicewire tests red with the old close-on-failed-write rule); virtio-serial host tests 32. netd has no host tests (raw syscalls); the fleet's net scenarios run it.
+
+**Fleet:** on e75c632fd (carried to 80892ebdf, vote M72) the halcyond and netd scenarios passed at the first attempt on their own images: every halcyon scenario that vote M47 does not rule out (the union: none failed or retried), and netd's haul-hangup, haul-unreachable, go5 and rust-std-hello in the ci pass and haul-npxf against a real npxf server in the cilibs family.
+
+## ls-mac-folders leg 10e judges where the walks to locked fall -- 2026-12-02
+
+Branch aux-3-mac-trust, a718607c5. The device run macbw2 (deb8c4af6) failed leg 10e on a count of walks to work/locked: 6b236e352 changed copy.rs as well as rmtree.rs, one walk more. The leg now checks vote M21's property (at least one walk to locked, none after the first entry's walk, the entries walked from locked's handle). Both ways, the leg's own Tcl against the app's real record and two shapes of it: old check FAIL on the real record, new check PASS; a by-path copy FAIL under both.
+
+**Device:** ls-mac-folders 10/10 in macbw3 (75c53b73c) and macbw4 (e75c632fd, the fleet's tip), leg 10e's walk checks and everything after them included; rm re-walking by path red at leg 9.
+
+## A back-pressured 9P sender wakes on ring room; room lists (votes M65, M66) -- 2026-12-02
+
+Branch aux-3-mac-trust, 0ff77b1e6, d6ef5e6c8 (R15 close), 7dc2b29d0 (R16 close, with M67). The device run macbw2 found ls-mac-line's legs 4 and 7 never filling the line; an instrumented debug run (macdbg1, never committed) showed the guest's 9P client had stopped sending over an empty c2s ring (OPEN-BUGS 2026-12-02T07:37Z). #349's send flow control waited for a reply alone, on the false premise that a live server always answers its queued requests; a server may read requests and hold their replies. Vote M65: the transport's send_ready op (srvconn_client_send_ready; pipe_frame_fits) lets a parked sender wake on room, and the self-pump waits for a reply or room. Vote M66: the room hook moves to a room list on the SrvConn and on each pipe ring, walked only by what frees room or fails the next write at once (devsrv's three server reads of c2s and the teardown; a pipe read that drains, a close, the hang-up). struct p9_client gains send_parks; pipe_ring's header grows 96 -> 152 bytes.
+
+Audit: R15, Opus 5.5 xhigh (same family) on 0ff77b1e6: 0/0/2/3, every finding disposed of in d6ef5e6c8 (P2-1 the observe witnesses via a KERNEL_TESTS hook with c->lock dropped; P2-2 the pipe backend's witnesses; P3-2 became vote M66). Dirty close (a wait/wake change). R16, Opus 5.5 xhigh on d6ef5e6c8: 0/0/0/4, clean; P3-1..P3-3 closed in 7dc2b29d0, P3-4 (a peek past the first frame) tracked.
+
+Tests: suite 2639 -> 2648. Kernel both ways in a VM: m65bw1 green 2639/2639, both new tests red with kernel/9p_client.c reverted; m66bw2 green 2648/2648, 13 mutants in 7 pairs each red at a verdict (29 expected reds). R16 close: spoor_transport.backpressured_self_pump_ends_at_a_death, poll.pipe_room_walk_under_a_client_lock_is_owed, the srvconn close test's room list.
+
+**Device witness:** macbw3 (75c53b73c) and macbw4 (e75c632fd, the fleet's tip): legs 4 and 7 filled the line every round (18 times per run, with the fake and with the clean app). **Fleet:** the M49 fleet on e75c632fd was green (2026-12-09): the SMP gate 50 of 50 boots, the six image passes each on its own set, the seven extras families 18/18, and the union 135 scenarios passed and 7 not run by ruling (vote M47), none failed or retried. Vote M72 carried it to 80892ebdf, whose one change is a host fixture's struct mirror; the host checkers (53 run, 0 not passing) and the specs (113 items over two Mac leases, every one run, none failed) ran there. Its host checkers found test-srvconn-admission not compiling since d6ef5e6c8 (its struct SrvConn mirror lacked room_list and room_owed); fixed in 80892ebdf and run both ways.
+
+## The /srv attach takes the conn; one kernel client per conn; the handshake's wait for room ends at its deadline; a reply to an unsent op fails closed (votes M67-M70, R19) -- 2026-12-07..08
+
+Branch aux-3-mac-trust, 7dc2b29d0 (M67, with the R16 close), 538a8fd97 (R17 close: M68, M69), bd8736ae9 (R18 close: M70), 138d9baca (R19 close: the demux). devsrv refused EL0 I/O on a kernel-attached client endpoint at entry only, so an op already past the check could put bytes into the kernel session's stream or take its replies after SYS_ATTACH_9P_SRV (OPEN-BUGS 2026-12-02, then UNVERIFIED). Vote M67: the take sets kernel_attached under both ring locks and wakes the parked EL0 parties, and every EL0 ring touch re-reads the flag under its lock; no new errno. chan_role_acquire answers its own codes (tsleep's TIMEDOUT is 0 and read as the role held). Vote M68: a second attach on a taken conn is refused (a test-and-set; the bare -1, the first mount untouched). Vote M69: a stopped EL0 role holder bounds the handshake at its 5 s deadline, documented. Vote M70: the transport names its deadline, and while the session is not OPEN the 9P client's room wait ends there, so a server that answers Tversion before reading c2s and then goes quiet cannot hang the attach; an OPEN session takes none (#841). R19 found that an early Rattach could make the session OPEN under that wait: the demux now fails closed on a reply to a sync op whose frame is off the wire (`struct p9_rpc::pushed`), which keeps the gate exact.
+
+Audit: R17, Opus 5.5 xhigh (same family) on 7dc2b29d0: 0/0/1/3, closed in 538a8fd97. R18 on 538a8fd97: 0/0/0/3, clean at P2+; closed in bd8736ae9. R19 on bd8736ae9: 0/0/0/3, closed in 138d9baca. R20 on 138d9baca: 0/0/0/2, closed in cd9079e51 (the tag records its frame on the wire). R21 on cd9079e51: 0/0/0/2, clean at P2+; closed in 0a8c5b262 (one mark per push, the private handshake's too). R22 on 0a8c5b262: 0/0/0/1, clean at P2+; closed in a4e2a60b4 (each stray refusal has its witness; reserved tags stop below NOTAG). R23 on a4e2a60b4: 0/0/0/3, clean at P2+; closed in 75c53b73c (each new witness pins its premise and its bound; the FT-2 witness fails instead of parking). R24 on 75c53b73c: 0/0/0/2, clean at P2+; both its P3s (the full-table walks' waits bounded only under a lost owed mark; a stale dossier name) closed in e75c632fd, which also moved three test buffers to the heap so the UBSan image links again. R25 on that batch before its run: 0/0/1/3, all fixed in it (the runner's release now sweeps the walker, with its witness). R26 on the fixed batch: 0/0/0/2, clean at P2+ (its P3-1 mechanism and O-2 tracked for after the land). e75c632fd is byte-identical to the audited diff.
+
+Tests: suite 2648 -> 2665. devsrv.kernel_attach_* (7), srvconn.role_timeout_keeps_the_holders_role, 9p_srvconn_transport.second_attach_refused, 9p_srvconn_transport.handshake_room_wait_ends_at_the_deadline, 9p_srvconn_transport.backpressured_open_session_takes_no_deadline, 9p_srvconn_transport.handshake_early_rattach_fails_the_attach, 9p_srvconn_transport.backpressured_guessed_reply_kills_the_session, 9p_client.guessed_reply_to_an_unsent_clunk_kills, 9p_client.note_guessed_reply_to_an_unsent_flush_kills. Kernel both ways in a VM: m67bw1 + m67bw2 green 2656/2656 and 15 mutants exact; m68bw1 green 2659/2659 and 4 mutants exact; m70bw1 green 2661/2661 and 6 mutants exact; m71bw1 green 2663/2663 and 2 mutants exact; m72bw1 + m72bw2 green 2665/2665, 2 mutants exact and 2 open-set mutants each red at 6 real tests.
+
+**Device, both ways:** macbw3 on 75c53b73c and macbw4 on e75c632fd, the fleet's tip (2026-12-08): the tip green in all three runs of each, each mutant red where named, at the same leg both times. **Fleet:** the M49 fleet on e75c632fd was green (2026-12-09): the SMP gate 50 of 50 boots, the six image passes each on its own set, the seven extras families 18/18, and the union 135 scenarios passed and 7 not run by ruling (vote M47), none failed or retried. Vote M72 carried it to 80892ebdf, whose one change is a host fixture's struct mirror; the host checkers (53 run, 0 not passing) and the specs (113 items over two Mac leases, every one run, none failed) ran there. srv-connect-gate passed at the first attempt, and the SMP gate's last UBSan boot ran the suite 2667/2667.
+
+## The kernel suite sweeps a test_dying thread left unreaped, or halts (m82) -- 2026-12-10
+
+Branch aux-3-mac-trust, 3aaafca68 (local; lands with the next batch). R26 found that a 9P walker its kill does not end kept the shared client only through the runner's 9P release, and the next 9P test re-initialised the client under it (OPEN-BUGS 2026-12-08T18:44:48Z); the survey of the other 14 test_dying slots (2026-12-09T00:46:30Z) found the same class in the closer, pipe, dev9p and stalk suites. The runner now enters every slot on its list (TEST_DYING_SLOTS, 64), refuses a start over a slot whose last thread was never reaped, and after each test clears knobs, then sweeps threads (a kill, a soft wait, the claiming suite's ender, a wait for the exit, then the reap), then releases fixtures. A claimed slot that the sweep reaps reddens its test (THREAD-SWEPT). An unclaimed slot left unreaped, or a thread that outlives its kill and its suite's ender, halts the suite before any fixture release (THREAD-LEFT, SUITE-HALTED); the boot ends on the existing "kernel test suite failed" extinction, so no ABI line changes. The 12 teardown sites that could free under a live thread now skip while it is unreaped. tools/check-test-dying-slots.py, run by build.sh, checks that every slot has static storage (20 slots, 57 calls).
+
+Audit: R27, Opus 5.5 xhigh (same family), before any run, on the draft: 0/1/2/6 and one observation. R28 on its fixes: 0/0/0/6. Every finding is fixed in 3aaafca68, whose message lists each. Kernel test threads created on kproc directly (126 lines in 21 files) are outside the sweep: OPEN-BUGS 2026-12-09T02:46:09Z, vote M73, the next batch.
+
+Tests: 2669 by the kernel's tally (+2: harness.dying_start_refuses_an_unreaped_slot, 9p_client.release_ends_a_kill_deaf_walker; release_sweeps_the_walker reworked), and the checker's 13-case self-test. Lease plb1 (82a73f633 + the patch, 14:31-15:50Z): green 2669/2669; the 12 mutants N39-N53 each red as predicted, with its named markers in the boot log (resid/m82judge.py, fail-closed, 44 doctored controls); the host drivers 9/9 on both trees; the UBSan image links 68 KiB under the floor.
+
+**Did not run (yet):** the UBSan boot, the SMP gate and the fleet on this code.
+
+## ps-many reads hexdump through other programs' console lines; the serial-bridge preflight never reads a dead writer as 0 bytes -- 2026-12-10
+
+Branch aux-3-mac-trust, 2d281ac26 (local, on 3aaafca68). Two harness defects from the M49 fleet's ci passes. ps-many leg 2b read hexdump's console output as whole lines, so tapestryd's line inside a row failed a correct guest (OPEN-BUGS 2026-12-09T21:13:20Z). The leg now re-joins the bytes character by character (hexrows_parse): a foreign line is allowed at every boundary but a row's first character, a whole hexdump row or total is never foreign, and each gutter character and each row's offset is checked. The end marker is matched by its start, since echo writes it and its newline apart. The preflight's capacity arm read a dead writer's empty output as 0 bytes absorbed (OPEN-BUGS 2026-12-09T13:28:22Z). It now prints NO READING with the writer's rc and last stderr line, and its verdict is NOT MEASURED. The first version of the reader modelled a hex slot and the offset as one write each; lease plb1 showed core::fmt splitting both (the journal's 12-10 entry).
+
+Audit: R29, the batch's round (tools/interactive/ps-many.exp is on the trigger row "The process table's honest end"): leg 2b read sound, no finding.
+
+Tests: the offline reader witness, 36 checks (aux-gate resid/psmany-hexparse-test.tcl), the old reader failing exactly the 7 new ones; the real leg against a scripted guest, 20/20, the old leg red on all four foreign faults; the preflight offline with its writer normal and dying, on both trees; tools/check-expect-forms.py. Lease plb2 (82a73f633, ci image, 16:05-16:42Z): the green leg passes; the old reader FAILs at 2b in 3 of 3, each with a foreign line in the dump; the new reader PASSes in 3 of 3, stepping 3, 4 and 3 foreign lines.
+
+**Did not run (yet):** the fleet on this code. Still open: the other byte-exact console parsers of coreutils output (the OutSink design pass, OPEN-BUGS 2026-12-09T21:35:43Z).
+
+## A latched GPU client ends tapestryd's serve loop at its head (M74, vote M74 first half) -- 2026-12-10
+
+Branch aux-3-mac-trust, 0271c1d19 (local; lands with the next batch). tapestryd reaches lictor through one rpc_client::Client, which latches failed on a lost transport or a reply that does not decode, after which every call answers Err(Hardware) without reaching the broker. The serve loop asked anything that could fail only on SEAT news, so a latched client was found only when the seat next changed, and every present and fence take failed while the loop ran on (OPEN-BUGS 2026-11-19T21:27Z). The loop now checks Gpu::client_failed() at its head, after the news watch, and returns Err(Hardware), saying "tapestryd: gpu client failed"; the head follows every service pass, so the turn after the one that latched the client ends the loop. Nothing restarts the compositor: the warden starts it once, serve's error exits EXIT_SERVE, and the crash contract blanks scanout. Compositor supervision (a bounded restart with the seat's re-attach) is the vote's second half, its own design item. Lictor (Astra's; docs/handoffs/062): Gpu::client_failed() reads the latch through the proxy, and under test-mode Client::test_sever() forgets the descriptor without closing it, so the broker sees no hang-up and sends no news. No wire, Request or broker change.
+
+Audit: R29, holotype-reviewer on Opus 5.5 at xhigh (the author's family: context independence only), the batch's one round: no finding against M74. Its observation: the sever lever ships in the default image, gated by its boot token, as the other test levers are.
+
+Tests: tools/interactive/ls-gpu-sever.exp with the lever thylacine.test-gpu-sever (THYLACINE_TEST_GPU_SEVER=1): the lever armed, the client latched at a 61x53 create, the exit line with no seat-state or news failure before it, then the ctl no longer answering. With the head check removed the client still latches and the wait for the exit line times out (the lease's G1 mutant). cargo check for the test-mode and stripped builds; tools/check-expect-forms.py.
+
+**Did not run (yet):** ls-gpu-sever on the VM, green and with the head check removed (the batch's one lease).
+
+## A full handle table answers EMFILE at every installing call (M75, vote M75) -- 2026-12-10
+
+Branch aux-3-mac-trust, 2af23f4f6 (local; lands with the next batch). A call that met a full per-Proc handle table answered site by site: the flat -1 (EIO at both boundaries) at SYS_OPEN's core, the 9P attaches, the srv accept, the console and note opens, the pipe and the hardware creates; ENOMEM at SYS_WALK_OPEN, SYS_WALK_CREATE and the pty watch (the "#80 seam"); a few EMFILE (OPEN-BUGS 2026-11-30T06:37Z, after 2026-10-15T07:58Z). The installers returned -1 for a full table and for invalid arguments alike, so no caller could tell them apart. The fix is in the installers: handle_alloc, handle_alloc_cloexec, handle_reserve and handle_dup answer -T_E_MFILE for a full table, as handle_dup_common already did, and -1 is left for what only a kernel caller's bug reaches. Every installing syscall passes the installer's value up; sys_open_finish loses its per-core full_rc. allowance_handle_alloc keeps a revoke that won the race at -1 and a full table at -T_E_MFILE, so the hardware creates answer EMFILE for a full table and their gate's -1 for a revoke. The PCI IRQ create keeps ENOMEM for a revoke (whether it should answer its gate's EACCES goes to the operator, OPEN-BUGS 2026-12-10T17:25:45Z). libthyla-rs gains Error::TooManyOpenFiles (errno 24). ERRORS.md row 24 rewritten. Census: 33 non-test installer call sites in kernel/ arch/ mm/ lib/ (resid/m75-design.md).
+
+Audit: R29 (the batch's round): F6 [P3], the Linux pipe2 arm still answered EMFILE for any refusal; fixed in the R29 close (below).
+
+Tests: 3 new (handles.full_table_answers_emfile: every installer, the pipe and console cores and a broad allowance on a full table answer EMFILE, an invalid kind still -1, nothing installed, and the control frees one slot; stalk.open_full_table_is_emfile; allowance.handle_alloc_full_is_not_revoked), and 4 legs that pinned the old answers updated (handles.full_table_oom, burrow.dup_oom_rollback, sys_pipe.full_table_publishes_nothing, pts.syscall_gates' WATCH leg; CORRECTED by the batch's first lease, below: a fifth, vivarium.fcntl_dupfd_errnos' full-table precondition, still expected -1); allowance.handle_alloc_revoked_aborts now asserts -1 exactly. The lease's E1 mutant reverts the installers' answers and must redden exactly these 7 (CORRECTED: and that fifth leg's test, 8; CORRECTED again by the batch's lease, below: and R29's pipe2 witness's control, 9).
+
+**Did not run (yet):** anything on the VM; the batch's one lease runs the suite and the E1 mutant.
+
+## Kernel test threads are listed and checked after every test; a join frees only after the exit it saw (M73a, vote M73) -- 2026-12-10
+
+Branch aux-3-mac-trust (local; lands with the next batch). A kproc thread cannot be killed, and 139 kernel-test sites made one outside m82's sweep (OPEN-BUGS 2026-12-09T02:46:09Z, census 03:38:42Z). Every one now goes through test_kthread_create / _with_arg / _for, which enter it on the runner's list (TEST_KTHREADS_MAX, 256); thread_release takes a kproc thread off the list before the Thread can be recycled, whatever frees it. After every test, after the slot sweep and the dev9p readiness release (which joins its own poller), test_kthread_sweep waits softly for every listed thread to have exited or never run. One still running or asleep halts the suite (THREAD-LEFT, SUITE-HALTED); otherwise each unrun thread comes off every run tree and every listed one comes off the list unfreed, reddening its test (KTHREAD-SWEPT). It frees nothing, because a fixture may still hold the thread: the first draft freed exited threads, and the dev9p readiness poller would then have been freed a second time by its fixture's release. test_kthread_join_free now answers whether it saw the exit, and frees nothing on an expiry; its 75 callers are converted, and each frees what its thread uses only after a join that saw the exit (TEST_KTHREAD_JOIN returns otherwise). That includes the verified one-fault case, test_cons.c's epp_finish, and the pci_irq, pts and poll teardowns. tools/check-test-dying-slots.py now also fails a build on a kproc thread made around the list (150 calls; 12 new self-test cases, 25 in all). Part A of the vote, moving the 39 class-C helpers onto killable slots, is the next sub-chunk (M73b).
+
+Audit: R29, the batch's one round (M73 + M74 + M75 + ps-many.exp); its findings and their fixes are in the R29 close section below.
+
+Tests: 5 new harness witnesses (kthread_free_leaves_the_list, kthread_sweep_lets_an_exited_thread_go, kthread_sweep_lets_an_unrun_thread_go, kthread_sweep_stops_at_a_sleeping_thread, kthread_join_expiry_frees_nothing). Compile-checked only so far (31 objects with KERNEL_TESTS, thread.c without, 0 missing symbols); the checker run both ways on a scratch copy.
+
+**Did not run (yet):** anything on the VM. It runs in the batch's one lease, with mutants both ways.
+
+## The blocking test helpers run in killable slots (M73b, vote M73 part A) -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with the next batch). The census's 39 class-C kernel-test helpers -- ones an early return leaves asleep in state a later test resets -- were kproc threads, which nothing can kill; since M73a the runner halts the suite on one. 31 of them, and 10 more helpers in the same files that block the same way, now run in test_dying slots: threads of fresh Procs, whose every wait (pipe, poll, srvconn, the console's role and room waits, tsleep) returns on the death of the sleeper's own Proc (#811), so the runner's sweep kills and reaps one a failed test left and the suite goes on. pipe_blocking 12 sites (3 slots; second ender: a hang-up of the write end; release PIPE-FIXTURE closes the ends a failed test left; a stranded signal-test leg leaks them instead), poll 16 (the dedupe test's scan hook now recognises the poller by its Proc), srvconn 10 (2 slots), cons 1, tsleep 2. Each suite claims its slots in g_dying_suites; poll, srvconn, cons and tsleep have no release (what their helpers use is their own test's, or the console's, so a failed test's is leaked) and no second ender (the table now takes none: a helper its kill does not end is stranded and the suite stops). A slot thread is freed at its last switch-out, so the tests read it by tid under its Proc's threads lock: test_dying_parked, the new test_dying_view, and test_dying_is for a waiter's identity. tsleep's consumer records its own rendez backref as its tsleep returns, read after the reap. The checker's gate B now takes `&slot[i]` for a static slot array (4 self-test cases, 29 in all).
+
+Left as kernel threads, 8 of the 39, each listed and checked by M73a's sweep, which stops the suite on one still alive: the scheduler suite's 6 (they spin or yield on g_test_sched_state, so a kill would not end them, and their tests read the Thread), the timer-base consumer (its tests read the Thread raw inside the timer-base lock and with preemption off, where its Proc's threads lock cannot be taken), and the 9P closer's kc_entry (the test's subject is a kernel thread's last close, which must never wait). This narrows the vote's letter: it goes to the operator.
+
+Audit: R29, the batch's one round (M73 + M74 + M75 + ps-many.exp); its findings and their fixes are in the R29 close section below.
+
+Tests: 1 new harness witness, harness.dying_reads_name_only_its_thread (test_dying_is names the slot's thread and no other, test_dying_view sees its sleep, and a reaped slot shows none); every converted test still asserts what it did, through the slot. Planned lease mutants: a converted test returning with its helper asleep must read THREAD-SWEPT and run on (on bf203bb29 the same return halts the suite). Compile-checked only (37 objects with KERNEL_TESTS, 4 without, 0 missing symbols); the checker run both ways on a scratch copy.
+
+**Did not run (yet):** anything on the VM. It runs in the batch's one lease, with mutants both ways.
+
+## R29: the M73-M75 batch's review closed -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with the batch). R29, holotype-reviewer on Opus 5.5 at xhigh (the author's family: context independence only), read 2d281ac26's ps-many.exp, 0271c1d19 (M74), 2af23f4f6 (M75), bf203bb29 (M73a) and e49d86698 (M73b): 0 P0, 0 P1, 1 P2, 5 P3, and one self-found P3. All fixed:
+
+- F1 [P2, pre-existing since 2026-05-05, made load-bearing by M73a's sweep]: `in_run_tree(cs, t)` was `next || prev || head == t`, true for every CPU once t had a neighbour, so `sched_remove_if_runnable` could unlink a peer's thread under CPU 0's lock, and `ready_on`'s double-insert guard asked only the target CPU. Thread gains `run_tree_owner`, the CpuSched whose tree links it, written only under that CPU's lock by `insert_sorted` and `unlink` (sizeof 1792 -> 1808, still 2 per slab); the match and the guard ask it. Witness `scheduler.run_tree_match_is_exact` (two threads queued on a parked peer).
+- F2: the kernel-thread sweep read a listed Thread after dropping the list's lock, while a failed test's rfork child could free it. The walk, the second judging and the clearing now hold the list's lock, which nests outside the run-tree locks.
+- F3: a thread counted as exited at its EXITING commit, before its exit flag's store. Exited now also needs it off its CPU. Witness `harness.kthread_sweep_waits_out_an_exits_last_store` (a peer runs the thread to a hold between the commit and the store).
+- F4: no witness reached the sweep's run-tree walk. Witness `harness.kthread_sweep_takes_a_queued_thread_off_its_tree`.
+- F5: `thread_switch` did not count its switch-in, so the sweep read a thread suspended inside it as never run. `sched_note_switch_in` now counts every switch-in; `context.round_trip` asserts it and frees its thread before asserting.
+- F6: the Linux pipe2 arm answered EMFILE for any refusal. A pipe that cannot be made now answers ENFILE, Linux's answer; witness `vivarium.pipe2_full_table_and_failed_pipe_answer_apart` (a new test knob, `pipe_fail_creates_for_test`).
+- S1 (self-found): the pipe and srvconn suites' `owns_thread` compared pointers into another array with >= and <; equality now.
+
+Enqueued, not fixed here: R29's confirmation by reading of OPEN-BUGS 2026-12-10T17:54:55Z (thread_free racing a steal: its own protocol design), and its observation that devsrv_conn's early returns skip the srv registry's reset (OPEN-BUGS 2026-12-14T10:06:39Z). The close restructured the sweep's locking and added a scheduler field, so it gets its own round (R30) before the lease.
+
+Tests: 2682 by the registry (+4). Compile-checked only (40 objects with KERNEL_TESTS, 6 without, 0 missing symbols; the batch's six lease mutants rebuilt on it); the slot checker 29/29.
+
+**Did not run (yet):** anything on the VM.
+
+## R30: the R29 close's review closed -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with the batch). R30, holotype-reviewer on Opus 5.5 at xhigh (context independence only), read abc321027: 0 P0, 0 P1, 1 P2, 3 P3. It found the scheduler and sweep fixes sound (run_tree_owner's writers and readers, the ready_on guard, the walk's misses, the list-then-run-tree lock order, the F3 hold, F5's readers, F6's mapping).
+
+- F1 [P2]: the exit-store witness wakes its peer, and the next test, the run-tree witness, queued a never-run thread on that peer believing it parked. A peer still on its way to WFI picks from its tree, and the thread's entry extincts. The class was older than R29: `scheduler.ready_on_cross_cpu_enqueue` rested on the same premise, which a WFI ending with no IPI also breaks. The two R29 witnesses now queue on their own CPU with IRQs masked from placement to removal (the sweep witness now also runs at -smp 1); the enqueue test holds its peer with a pinned kernel thread spinning masked (`ph_hold`), and takes its thread off before letting go. The exit-store witness clears its hold if the placement landed on its own CPU.
+- F2 [P3]: with `thread_switch` counted (R29 F5), a red in four `thread_switch` tests (`fp.kernel_thread_holds_no_v`, `fp.user_v_survives_a_kernel_thread`, `context.ttbr0_follows_next`, `context.switch_irq_safe`) left a listed thread suspended in its switch that the sweep reads as running, halting the suite with a false reason. Each now reads what it judges, frees, then asserts.
+- F3 [P3]: R29 F6's ENFILE for a pipe2 that cannot make its pipe is not in ERRORS.md's T_E_NFILE row. ERRORS.md is ABI-bearing: the row waits for the operator's signoff.
+- F4 [P3]: `thread_switch` left its off-tree precondition ungated, resting on the links R29 F1 showed are not membership. It now extincts on a target with a `run_tree_owner`.
+
+The close is clean (no P0, one P2, no mechanism restructured), so no R31. Tests: 2682 by the registry. Compile-checked only (KERNEL_TESTS and lean, the eleven kernel lease mutants rebuilt on it). CORRECTED in the next section: that check compiled abc321027, not this close.
+
+**Did not run (yet):** anything on the VM.
+
+## M78, M79, M81: the batch's three answered votes -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with the batch). The operator's votes of 2026-12-14 on M78, M79 and M81 complete M75, M73 and R29 F6, so they ride this batch and its review round (R31).
+
+- M78: `SYS_PCI_IRQ_CREATE` answers EACCES when a revoke wins the race between its allowance gate and the handle's commit, as its gate does for the same revoked allowance; it answered ENOMEM. A full table still answers EMFILE. Witness `allowance.pci_irq_create_revoke_at_commit_is_eacces`, through a test knob that revokes the allowance at the commit (`pci_irq_revokes_at_commit_for_test`).
+- M79: a kernel test thread its test left waiting is let go before the kernel-thread sweep judges it. Each suite whose kernel threads wait on the test's own flags has an ender (`sched_test_end_kthreads`, `timerbase_test_end_kthreads`). The runner calls them, then a kick (`test_kthreads_kick`) that takes every listed thread queued and never dispatched off its run tree and sends an IPI to each peer where a woken thread that ran before is queued, since a peer has no tick in this phase. The scheduler suite's four yielders park terminally if run again, rather than halt in the trampoline still running. Witnesses `scheduler.ender_lets_a_stranded_spinner_go`, `scheduler.ender_kicks_a_woken_thread_never_an_unrun_one`, `scheduler.a_yielder_run_again_parks` and `timerbase.ender_wakes_a_stranded_consumer`. The 9P closer's kernel thread still halts the suite.
+- M81: ERRORS.md's T_E_NFILE row names the Linux phenotype's pipe2 when the pipe itself cannot be made (R29 F6, R30 F3).
+
+Correction to R30: its compile check never compiled the close. The check's `git apply` ran inside an export under `~/projects`, which is itself an empty git repository; git resolved the patch's paths against it, applied nothing and exited 0, so the objects were abc321027's. The check now runs `git apply` with the export as its ceiling, reverse-checks the patch and counts its files; a base the patch does not fit fails it. 0d196fd2c compiled here as committed: 40 objects with KERNEL_TESTS and 6 without, no diagnostics, no missing symbols; this change on it the same, with every kernel lease mutant rebuilt.
+
+Tests: 2687 by the registry. The lease gains mutants P1 and N1-N5 (N5 halts the suite at its witness; N3, with no kick, may also redden the timer-base witness, at its message, when the peer parked before the wake). CORRECTED in the R31 section below: the kick's IPI half is gone, N3 is now the end's order, and N3 could not have reddened the timer-base witness, whose consumer is unpinned.
+
+Found here and enqueued, not fixed: the other seven hardware creates (MMIO, IRQ, the three DMA paths, the PCI claim, the seat import) answer the flat -1 that ERRORS.md forbids a handler, at their capability and allowance gates.
+
+**Did not run (yet):** anything on the VM.
+
+## R31: the M78, M79, M81 commit's review closed -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with the batch). R31, holotype-reviewer on Opus 5.5 at xhigh (context independence only), read d1c1e5b6e: 0 P0, 0 P1, 1 P2, 3 P3. It found M78's error mapping exact and its knob sound, the list-then-run-tree lock order acyclic, the enders free of lost wakeups, and the kick witness deterministic.
+
+- F1 [P2, a class older than M79]: masking IRQs keeps a CPU from dispatching a thread it queued, but a peer's idle, after any wake, runs a `sched()` that steals the first unpinned thread on another CPU's tree, whatever that CPU's mask. R30's fix moved a never-run thread from a parked peer's tree to the test's own, which only turned "picked from its tree" into "stolen from ours", and the new yielder witness used the same idiom. Every thread the scheduler suite queues on its own CPU is now pinned (`sched_test_kthread`, 22 sites; two threads whose tests read an unpinned thread and never queue it stay as they were; CORRECTED in R32, below: one more was queued unpinned and freed queued), as are the harness's never-run thread and the rendez handoff's consumer; `scheduler.ready_on_cross_cpu_enqueue` pins its thread on the held peer, from which another CPU's idle could steal it at -smp > 2. Witness `scheduler.a_waking_peer_steals_only_an_unpinned_thread`: an unpinned and a pinned thread queued on this CPU with IRQs masked, and a peer woken every millisecond; the unpinned one is stolen and runs, the pinned one stays.
+- F2 [P3]: the kick's IPI repaired nothing reachable. `wakeup` places a pinned thread on its own CPU with an IPI itself, and, notify being off on a uniform topology, an unpinned one on the waking CPU; the timer-base witness never reached it, its consumer being unpinned. The IPI half is gone, and so are the claims that a woken thread on a peer needed it (the M79 section above, the dossier, the timer-base witness's header).
+- F3 [P3]: the enders ran before the removal, so an ender letting a held CPU go could have it run a never-run thread before the removal took it off. The runner's end (`test_kthreads_end`) now takes the never-run threads off first, then calls the enders. The kick's witness becomes `scheduler.end_takes_an_unrun_thread_off_before_its_enders`: the scheduler ender, given a probe, records whether the never-run thread is still queued when it runs; and the ender alone lets the held peer go and wakes the sleeper pinned there.
+- F4 [P3]: the claim that every suite whose kernel threads wait on a test's flags had an ender was false. A census of the 58 kernel test thread entries for an early return that strands one found four (CORRECTED in R32, below: it missed two): the smp suite's work-stealing workers, the rendez handoff's consumer, the timer-wait consumers (30 and 60 s deadlines against the sweep's 2 s wait), and the attach probe's responder (when `rfork` fails). Their suites now have enders (`smp_test_end_kthreads`, `rendez_test_end_kthreads`, `timerwait_test_end_kthreads`), each with a witness. The workers park at their exit signal and are joined, instead of sleeping forever on a Rendez whose waiter their test then freed; the handoff's consumer parks if run again; the attach probe closes the probe's pipe ends when `rfork` fails (no witness: nothing in the suite can make `rfork` fail). The yielder witness now covers all three of the scheduler suite's yielders. The scheduler ender's legs for the pinned blocker and the waker have no witness of their own.
+
+Enqueued, not fixed here (OPEN-BUGS 2026-12-14T12:51:08Z): the same F1 class in eight other suites (cons, rendez, torpor, smp, poll, devproc, devsrv_conn, thread_spawn), about 50 tests that queue an unpinned thread on their own CPU and then read its run-tree state or free it queued (CORRECTED after the batch's first lease, below: one); and, on a non-uniform topology, a test-phase wake that places an unpinned thread on a parked peer with no IPI, which nothing in the test phase repairs.
+
+The close restructured the runner's end and added three enders and five witnesses, so it gets its own round (R32) before the lease.
+
+Tests: 2691 by the registry (+4). Compile-checked: 40 objects with KERNEL_TESTS and 6 without, no diagnostics, no missing symbols, on d1c1e5b6e with the close's patch applied and reverse-checked; the 20 kernel lease mutants rebuilt on it (N3 and N4 now on the end's order and removal; N6 and N7 the scheduler ender's sleeper and holder legs; NE four independent reds in one boot: the steal witness's pin, and the smp, rendez and timer-wait enders); the lease judge's 71 controls (51 for the changed legs, and the R legs' 20 re-proven at 2691) all as expected; the slot checker 29/29.
+
+**Did not run (yet):** anything on the VM.
+
+## R32: the R31 close's review closed -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with the batch). R32, holotype-reviewer on Opus 5.5 at xhigh (context independence only; the same model at start and end), read 814de0e37: 0 P0, 0 P1, 1 P2, 4 P3. It re-derived the pins' placement (a fresh thread's last CPU is 0, the runner's, and no pinned thread is readied off it after it ran), the steal witness's determinism, the end's order and probe, the enders' wakeups and the attach probe's close, and found them sound. A self-audit run beside it found F4 independently.
+
+- F1 [P2]: R31's census listed one more scheduler-suite thread queued unpinned on its own CPU and freed queued, `scheduler.notify_disabled_no_ipi`'s, and the close left it out while claiming the suite done. A peer whose WFI ends with no IPI could steal it and run it, and the free would then stop the boot. It is pinned (`sched_test_kthread`, 23 sites), and the comment that said no steal was possible without an IPI is gone. Two of the suite's threads stay unpinned on purpose: in `scheduler.notify_idle_peer_smoke` and `scheduler.idle_park_steals_before_parking` a peer taking the thread is the subject, and each waits for its thread to exit before freeing it.
+- F2 [P3]: the steal witness's premise read the unpinned thread on this CPU's tree just after queuing it, and a peer awake without an IPI could take it in between. The premise now accepts it already taken (on a CPU, or dispatched).
+- F3 [P3]: pinning changed `scheduler.cpu_surplus_for_kick`'s fixture, and its "migratable surplus" claim was then false of its own thread: `cpu_has_surplus_for_kick` reads band heads only, so a pinned head counts. The claim now says what is asserted. Three comments that still said peers stay parked are corrected, and the pinning helper's says why its threads land on CPU 0. Whether the overload kick should skip a pinned head is a scheduler question, enqueued (OPEN-BUGS 2026-12-14T13:29:52Z).
+- F4 [P3]: the work-stealing smoke cleared a worker's slot after its join whether or not the join saw it park, and a worker found its slot by looking itself up, so one that parked after its join gave up found none and spun forever, halting the suite. Each worker is now given its slot as its argument and parks there however late.
+- F5 [P3]: R31's census of the kernel test threads a red can strand missed two. `devsrv.accept_blocks_then_wakes` asserted while its accept worker slept with no deadline, and `loom.wait_counts_admitting`'s control leg waited hard, leaving the waiter asleep if the wait did not return at once. Each now records what it observes, ends the wait (the service's tombstone; a CQE, the reservation released and the wait list woken, as the test's second leg already did) and joins its thread before it judges. R32's census helper also named the 9P closer's kernel thread, which halts the suite only if its clunk is still wedged 2 s after the release: the designed outcome of its join.
+
+Lease leg NS, one boot with three reds and no halt: the slot-1 worker parks 3 s after its exit signal (its join gives up at 2 s, and the sweep then finds it exited: KTHREAD-SWEPT), the accept test's client never connects, and the loom control leg's ring is left admitting.
+
+Tests: 2691 by the registry (unchanged). Compile-checked: 40 objects with KERNEL_TESTS and 6 without, no diagnostics, no missing symbols, on 814de0e37 with the close's patch applied and reverse-checked; the 21 kernel lease mutants rebuilt on it. The lease judge's controls: 64 (13 for NS, among them the old code's halt, which the judge refuses) and the R legs' 20, all as expected.
+
+**Did not run (yet):** anything on the VM.
+
+## The batch's first lease, stopped -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with the batch). The batch's first lease (abe1bb224, 28 legs) was stopped after seven of them, 16 minutes in, because every boot carried a red that was not its leg's. The three causes are deterministic, and none is a kernel defect:
+
+- `vivarium.fcntl_dupfd_errnos` failed on every boot at "B precondition: a live alloc is now refused". M75 made `handle_alloc` answer `-T_E_MFILE` on a full table, and this test, older than M75, still expected -1: M75's census looked for callers that compare an install with -1, not for tests that expect one. The test now expects EMFILE, and lease leg E1, which reverts M75's answers, must redden it too (8 tests; CORRECTED by the batch's lease, below: 9). The ls-gpu-sever leg's extinction ("kernel test suite failed") was the same red, as the CI image runs the suite at boot. The last green suite boot before this lease, on 2026-12-10, predates M75, so no boot of the batch had been green. A census of the 367 handle-installing calls in 40 files found 12 whose result a test expects to be -1; this was the only full-table refusal among them (the others are invalid arguments and refused kinds or rights, which keep -1), and no kernel caller compares an install with -1.
+- Lease leg K3 did not boot: its mutant declared a name in `kernel/thread.c` that the file does not define, which `tools/test.sh`'s preflight (`check-decls`) refuses. The declaration now sits in `thread.h`. The compile check these sections report builds every mutant but does not run that preflight; all 21 kernel mutants now pass it as well.
+- Lease leg K1, a sweep that lets every listed thread go, also reddens R29's witness `harness.kthread_sweep_waits_out_an_exits_last_store`, whose exiting thread it lets go with the rest; its judge now expects both reds.
+
+Also corrected: R31's "about 50 tests" in eight other suites was a count of the census's marks, not of defects. Classifying each of the 42 sites it marked found one that needs a pin: `proc.cpu_ns_survives_thread_free` reads its worker's run time once the worker's exit is seen, and a worker stolen by a peer, which has no tick in the test phase, is charged its time only at its switch-out, which can come after that read. At six sites a peer takes the thread on purpose, and each waits for the thread's end before freeing it; the other 35 read only what does not depend on placement (a count of zero, flags, thread state) or free only threads never readied. The pin, and four comments that still say the secondaries stay parked, go to the next batch (OPEN-BUGS 2026-12-14T13:47:04Z).
+
+Self-reviewed, with no review round: the change is one test expectation brought to M75's voted answer.
+
+Tests: 2691 by the registry (unchanged). Compile-checked: 40 objects with KERNEL_TESTS and 6 without, no diagnostics, no missing symbols, on abe1bb224 with the fix's patch applied and reverse-checked; the 21 kernel lease mutants rebuilt on it, and each passes `check-decls` on abe1bb224. The lease judge's controls: 76, all as expected (6 new: E1's judge passes the eight reds and refuses the old seven, the old message, the fixed test's red alone and a green boot; green's refuses the fixed test's red).
+
+**Did not run (yet):** the second lease.
+
+## The batch's lease, green -- 2026-12-14
+
+Branch aux-3-mac-trust (local; lands with this). The batch's second lease (run v73-r33, 736cf0f54, 14:17:49Z to 15:26:15Z, two jobs) ran all 28 legs:
+
+- The ci bake; ls-gpu-sever passes all four steps; the suite passes 2691/2691, the batch's first green boot.
+- The 21 kernel mutants, each with exactly its reds at their messages and its runner tags: K1 (2), K2, K3 (KTHREAD-SWEPT), B1 (THREAD-SWEPT), B2, E1 (9), R1, R3, R4, R5, R6, P1, N1, N2, N3, N4, N5 (THREAD-LEFT and SUITE-HALTED at the 95th test), N6, N7, NE (4) and NS (3, KTHREAD-SWEPT, no halt).
+- B1o on bf203bb29: THREAD-LEFT and SUITE-HALTED at `poll.block_then_wake_pollin` (2290/2292).
+- G1, rebaked: ls-gpu-sever fails at the exit-line wait with its first two steps held.
+- The nine host drivers pass; the UBSan kernel links.
+
+Two legs' judges were short a red. Both reds are deterministic and were read from the code; the kept boots were judged again with the corrected sets (each fails the old judge and passes the corrected one; every other boot passes both):
+
+- E1 also reddens `vivarium.pipe2_full_table_and_failed_pipe_answer_apart` at "control: a full table is EMFILE". E1 makes `handle_reserve` answer -1 on a full table; `sys_pipe_reserve` passes that up, and the Linux pipe2 arm answers ENFILE for anything but EMFILE. R29's close added the witness after E1's set was written, so the set is 9 tests, not the 8 the section above claimed (CORRECTED there). Sites that answer EMFILE themselves for any failed install do not read the installers' answer and stay green under E1.
+- B1o also reddens `vivarium.fcntl_dupfd_errnos` at its old message: bf203bb29 carries M75 and the expectation the fix above corrected.
+
+The UBSan image is 12 KiB under its floor (image and firmware 0x7bd000; 268 KiB under the hard 8 MiB line). It was 68 KiB under at the last lease, on 2026-12-10, so this batch spent 56 KiB, and the next batch that adds test code would fail the UBSan link. Moving the largest test statics to the heap comes first in the next batch (OPEN-BUGS 2026-11-06T01:08:13Z, appended 2026-12-14T15:27:04Z).
+
+**Did not run:** the SMP gate, the sanitizer boots and the interactive fleet: no full CI gate until the operator says so.

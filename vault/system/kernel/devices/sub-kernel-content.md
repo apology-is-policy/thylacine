@@ -99,7 +99,10 @@ mapping is admitted only if **both** the backing Dev carries this vouch **and**
 the mount is not `MNOEXEC`. ramfs vouches for the same reason it preserves each
 file's execute bit (Caveats) — it serves the binaries the machine executes from;
 `/env`'s Dev deliberately does not, because it serves per-process variable text,
-never code. The vouch is the allowlist entry, not the enforcement: the check
+never code. It sets `may_back_mapping = true` beside it (operator vote 113,
+2026-11-13): file mapping is opt-in too, and a Dev that backs exec must back
+mappings. Its `content_versioned` answers yes for every file (vote 114): the
+archive is baked and read-only, so an image of it is shared and cached. The vouch is the allowlist entry, not the enforcement: the check
 lives on the exec/mmap path, and a Dev that forgot to set it would simply have
 its files refused as executable backing, fail-closed.
 
@@ -153,7 +156,8 @@ flag while copying the slot, so a clone never owns what it copied and its close
 drops nothing. An environment therefore lives until its process *and* every
 variable opened in it have let go. A variable is held open by a descriptor, a
 mount entry or a Loom registration, each bounded by its holder's table, and
-never by a mapping: this Dev backs none (a map of a variable is refused with
+never by a mapping: this Dev backs none (it leaves `may_back_mapping` unset, as
+every Dev but dev9p and devramfs does; a map of a variable is refused with
 `ENODEV`, an executable one with the exec floor's `EPERM`), because a cached mapping
 would hold the environment past every descriptor and serve a changed value as
 its old bytes, a variable having no version. The id needs the same care in the other
@@ -268,11 +272,21 @@ seed**, so it is entropy someone can partially observe. It is mixed in as
 material — through a deliberately different avalanche function, so the two
 derivations do not correlate ([[inv-i16]]) — but it does not count toward
 readiness. Only the CPU's own generator, or a pull from the host, flips the gate.
+Since vote 18 (2026-10-26) the gate is also the boot's: a pool still unseeded
+after the boot's virtio-rng reseed stops the boot before any EL0 code runs
+([[sub-kernel-boot-sequence]]), so userspace never meets the refusal, and
+exec's `AT_RANDOM` draw fails the exec rather than serve zeros
+([[sub-kernel-exec]]). A target with neither source -- the bare-metal RPi 400
+until W4 lands the BCM2711 HW RNG driver -- now refuses userspace where it
+used to run with a fail-closed `/dev/random` and a zero canary.
 
 **The CPU's own generator is RNDR (FEAT_RNG), and its capture idiom is
 load-bearing.** Presence is probed once at init from `ID_AA64ISAR0_EL1`
 bits[63:60] (a value `>= 1`) into a cross-CPU-read flag, which the boot banner
-reports. A read of the RNDR register sets `PSTATE.NZCV` — `Z == 0` means it
+reports and `kern_random_rndr_available()` exports: the kernel suite's entropy
+check reads it to name the failure it saw -- on a CPU with RNDR an unseeded
+pool is a seeding bug, on one without a boot refusal that moved
+([[sub-substrate-kernel-suite]]). A read of the RNDR register sets `PSTATE.NZCV` — `Z == 0` means it
 returned fresh entropy — so the read is captured with a `cset` on `ne` and
 retried up to ten times when the source is transiently dry, and the inline
 assembly **must clobber `cc`**, because RNDR writes the flags and omitting the

@@ -60,8 +60,7 @@ void test_slub_kmem_smoke(void) {
     kmem_cache_free(c, t2);
     kmem_cache_destroy(c);
 
-    magazines_drain_all();
-    u64 after = phys_free_pages();
+    u64 after = test_free_pages_settled();
     TEST_ASSERT(after == baseline,
         "phys_free_pages drift: free count not restored after kmem smoke");
 }
@@ -131,8 +130,7 @@ void test_slub_cache_destroy_guards(void) {
                 "align 8192 (> PAGE_SIZE) must be rejected, not yield a "
                 "0-object cache");
 
-    magazines_drain_all();
-    TEST_ASSERT(phys_free_pages() == baseline,
+    TEST_ASSERT(test_free_pages_settled() == baseline,
                 "phys_free_pages drift after destroy-guard test");
 }
 
@@ -157,9 +155,8 @@ void test_slub_leak_10k(void) {
         kfree(p);
     }
 
-    magazines_drain_all();
 
-    u64 after = phys_free_pages();
+    u64 after = test_free_pages_settled();
     TEST_ASSERT(after == baseline,
         "phys_free_pages drift after 10000-iter kmalloc/kfree");
 }

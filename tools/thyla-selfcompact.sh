@@ -25,10 +25,11 @@
 # QUIET one: hit a problem, compact, come back with less context, fail the same
 # way, compact again. Each turn looks like progress and none is. A simple
 # iteration cap cannot catch that, because the pathological case sits under it.
-# So the gate is EVIDENCE OF PROGRESS: HEAD must have moved since the last
-# self-compact. Two consecutive compactions with a static HEAD belay the
-# mechanism and hand back to the operator, who is the only one who can tell
-# "stuck" from "thinking".
+# So the gate is EVIDENCE OF PROGRESS: a HEAD this session lands work in must
+# have moved since the last self-compact -- the launch tree's, or that of a
+# task worktree the session declared (see the progress gate). Two consecutive
+# compactions with every such HEAD static belay the mechanism and hand back to
+# the operator, who is the only one who can tell "stuck" from "thinking".
 #
 # DEFAULT IS REFUSE. Every precondition failure prints why and exits non-zero.
 set -uo pipefail
@@ -145,29 +146,73 @@ done
   (checked relative to $WS_REPO) -- fix them so the far side does not start on a wrong read"
 
 # --- the progress gate ----------------------------------------------------
-LAST_HEAD=""; NOPROG=0
+# Progress is a commit in any tree this session lands work in. A session that
+# works in a task worktree leaves its launch tree's HEAD still, and keying on
+# that alone belayed real progress (2026-12-08: aux landed three commits in
+# thylacine-aux-tidy while thylacine-aux sat at 2586a611). The extra trees are
+# DECLARED, one absolute path per line, in $ENC.trees; with no file the launch
+# tree is the whole set. Declared, never discovered: counting every worktree
+# of the repository would let a peer's commits mask this session's stall, the
+# one case the governor exists for. A declared tree is held to the launch
+# tree's rules: the same repository, a readable HEAD, no uncommitted tracked
+# change.
+TREES="$STATE_DIR/$ENC.trees"
+COMMON=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || deny "cannot read the repository's common dir"
+SET="${TOPLEVEL##*/}@${HEAD:0:12}"
+KEYSRC="$TOPLEVEL $HEAD"
+if [ -f "$TREES" ]; then
+    while IFS= read -r t || [ -n "$t" ]; do
+        case $t in ''|'#'*) continue ;; /*) ;; *) deny "$TREES: '$t' is not an absolute path" ;; esac
+        [ "$t" = "$TOPLEVEL" ] && continue
+        tc=$(git -C "$t" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || deny "$TREES: '$t' is not a git worktree"
+        [ "$tc" = "$COMMON" ] || deny "$TREES: '$t' is a worktree of another repository ($tc)"
+        th=$(git -C "$t" rev-parse HEAD 2>/dev/null) || deny "$TREES: cannot read the HEAD of '$t'"
+        td=$(git -C "$t" status --porcelain --untracked-files=no | wc -l | tr -d ' ')
+        [ "$td" = 0 ] || deny "$td uncommitted tracked change(s) in the declared tree $t -- commit first"
+        SET="$SET ${t##*/}@${th:0:12}"
+        KEYSRC="$KEYSRC
+$t $th"
+    done < "$TREES"
+fi
+KEY=$(printf '%s\n' "$KEYSRC" | shasum -a 256 | cut -c1-16)
+
+LAST_KEY=""; LAST_SET=""; LAST_HEAD=""; NOPROG=0
 if [ -f "$STATE" ]; then
     # shellcheck disable=SC1090
     . "$STATE" 2>/dev/null || true
-    LAST_HEAD="${last_head:-}"; NOPROG="${no_progress:-0}"
+    LAST_KEY="${last_key:-}"; LAST_SET="${last_set:-}"; LAST_HEAD="${last_head:-}"; NOPROG="${no_progress:-0}"
 fi
 
-if [ -z "$LAST_HEAD" ]; then
+# A state written before the tree set recorded the launch tree alone. Without
+# a trees file that is still the whole set, so compare it; with one, what the
+# declared trees held then is unknown, and the count restarts once.
+MOVED=""
+if [ -n "$LAST_KEY" ]; then
+    [ "$KEY" != "$LAST_KEY" ] && MOVED=1 || MOVED=0
+elif [ -n "$LAST_HEAD" ] && [ ! -f "$TREES" ]; then
+    LAST_SET="${TOPLEVEL##*/}@${LAST_HEAD:0:12}"
+    [ "$HEAD" != "$LAST_HEAD" ] && MOVED=1 || MOVED=0
+fi
+
+if [ -z "$LAST_KEY" ] && [ -z "$LAST_HEAD" ]; then
     VERDICT="allow"; WHY="first self-compaction for role '$ROLE'"; NEW_NOPROG=0
-elif [ "$HEAD" != "$LAST_HEAD" ]; then
-    VERDICT="allow"; WHY="HEAD moved ${LAST_HEAD:0:8} -> ${HEAD:0:8}"; NEW_NOPROG=0
+elif [ -z "$MOVED" ]; then
+    VERDICT="allow"; WHY="the last state recorded the launch tree alone (${LAST_HEAD:0:8}); the count restarts with the declared trees"; NEW_NOPROG=0
+elif [ "$MOVED" = 1 ]; then
+    VERDICT="allow"; WHY="moved: $LAST_SET -> $SET"; NEW_NOPROG=0
 else
     NEW_NOPROG=$((NOPROG + 1))
     if [ "$NEW_NOPROG" -ge "$BELAY_AT" ]; then
-        VERDICT="belay"; WHY="HEAD has not moved (${HEAD:0:8}) across $NEW_NOPROG consecutive self-compactions"
+        VERDICT="belay"; WHY="no HEAD has moved ($SET) across $NEW_NOPROG consecutive self-compactions"
     else
-        VERDICT="allow"; WHY="HEAD static at ${HEAD:0:8} (${NEW_NOPROG}/${BELAY_AT} -- one more without progress belays)"
+        VERDICT="allow"; WHY="static at $SET (${NEW_NOPROG}/${BELAY_AT} -- one more without progress belays)"
     fi
 fi
 
 # --- report ---------------------------------------------------------------
 say "role     : $ROLE   pane $TMUX_PANE"
 say "HEAD     : ${HEAD:0:8}   (last self-compact: ${LAST_HEAD:0:8}${LAST_HEAD:+ })"
+say "trees    : $SET${LAST_SET:+   (last: $LAST_SET)}"
 say "tree     : clean"
 say "reason   : $REASON"
 say "verdict  : $VERDICT -- $WHY"
@@ -182,7 +227,8 @@ if [ "$VERDICT" = "belay" ]; then
     say "BELAYED. Two sessions of self-compaction with nothing landing is the"
     say "signature of a loop that looks busy, and only the operator can tell"
     say "'stuck' from 'thinking'. Hand back instead: say what was attempted and"
-    say "what it needs. Clear by landing a commit, or reset with:"
+    say "what it needs. Clear by landing a commit in one of the trees above,"
+    say "or reset with:"
     say "    rm $STATE"
     exit 3
 fi
@@ -193,7 +239,7 @@ fi
 # Written first on purpose: if the compaction lands and this did not, the next
 # invocation would see no history and re-allow forever.
 mkdir -p "$STATE_DIR"
-printf 'last_head=%s\nno_progress=%s\n' "$HEAD" "$NEW_NOPROG" > "$STATE"
+printf 'last_head=%s\nlast_key=%s\nlast_set=%q\nno_progress=%s\n' "$HEAD" "$KEY" "$SET" "$NEW_NOPROG" > "$STATE"
 printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ROLE" "${HEAD:0:8}" "$VERDICT" "$REASON" >> "$LOG"
 
 # Arm the one-shot slot. mv, not cp: the note stops being available to any

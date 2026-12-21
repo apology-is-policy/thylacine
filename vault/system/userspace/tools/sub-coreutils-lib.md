@@ -19,6 +19,8 @@ code:
   - usr/coreutils/src/ui.rs
   - usr/coreutils/src/usage.rs
   - usr/coreutils/src/netpump.rs
+  - usr/coreutils/src/copy.rs
+  - usr/coreutils/src/rmtree.rs
   - usr/coreutils/Cargo.toml
 audit: none
 guarded-by: []
@@ -28,7 +30,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-10-22
+updated: 2026-11-25
 ---
 ## Purpose
 
@@ -159,8 +161,11 @@ error row into a first-class kind with its own colour and realm column.
 
 **Since LR-1 (2026-09-28) the mount list outranks that inference** (the
 operator's `la` vote, HAUL-DESIGN 4.8). `nsmount` parses the kernel's
-`/proc/<pid>/ns` text: `parse_line` gives each line's point, source and
-suffixes (` noexec`, ` pheno-linux`, ` covered`, ` remote`, and any unknown
+`/proc/<pid>/ns` text: `parse_line` gives each line's point and source,
+unescaped (`unescape`: a backslash and three octal digits below `\200` is that
+character -- the kernel writes `\040 \011 \012 \134` for space, tab, newline
+and backslash, operator vote 97 -- and anything else stays as written; a name
+with no backslash is borrowed), and its suffixes (` noexec`, ` pheno-linux`, ` covered`, ` remote`, and any unknown
 one as written), and `MountRealms::from_text` keeps each mount point's name
 and whether ANY of its member lines is remote, skipping covered entries,
 which nobody mounted. `entry_realm` / `source_realm` give the REALM `ns`
@@ -180,12 +185,14 @@ deliberate:
   table, which is not reported as cut, and every entry falls back to the
   inference, as before LR-1.
 
-Names are not quoted in the kernel's text, so a name with whitespace splits
-into the wrong fields; such a line lends no realm and nothing panics (queued
-in OPEN-BUGS as a format limit). The host tests cover every suffix, the
-covered skip, the cleaned-name compare, a broken list, the cut list and the
-space-split name; sabotaging the covered skip and the cut detection each
-turned them red.
+The kernel writes space, tab, newline and backslash in a name as octal escapes
+(vote 97), so a name with whitespace parses whole and lends its realm. The
+callers decode the listing with `from_utf8_lossy` and split it on `\n`, so a
+name that is not UTF-8 spoils only its own line and a name ending in `\r` keeps
+it. The host tests cover every suffix, the covered skip, the cleaned-name
+compare, a broken list, the cut list, the four escapes and what is not one,
+and an escaped name's realm; sabotaging the covered skip and the cut detection
+each turned them red.
 
 **`netpump` encodes one non-obvious fact about the network daemon**: its data
 write is non-blocking, so a full send window returns a zero-count write rather
@@ -193,6 +200,56 @@ than deferring. A naive write-everything loop fails the instant the first
 window fills -- which is exactly the bulk transfer these tools exist to
 perform. The pumps wait on a writability signal and retry, one in-flight
 chunk per direction.
+
+**`copy` is the engine `cp` and `mv` share** (vote M15 moved it out of `cp`, verbatim but for the tool's name
+in each diagnostic). A file copy opens the source, creates the destination truncated with the source's mode under
+the umask, streams, and closes the destination checked (`File::close`): a write the server had not taken fails
+the copy there. Identity is (dev, qid path) -- for `cp` from a stat that follows links, for `mv` (`no_deref`) from
+one that does not: a destination that is its source is refused before the truncating open could empty it, a
+directory met again below itself (a symlink cycle) or the destination tree met inside the source is not descended.
+For `mv` and `cp -P` the source is walked by descriptor, as `rmtree` walks: the top is examined through a navigation handle
+that does not follow its last name (`File::open_link`), each entry below through one opened from its listed
+directory's handle (`open_at(name, T_OPATH | T_ONOFOLLOW)`), a directory is listed from a reading open of it found
+again where it was examined (by name from its directory's handle, or the top by path, without following a link)
+and checked to be the directory examined, and a file is opened from its directory's handle without following a
+link and checked to be the entry examined. A reading open of "." through the directory's own handle would ask
+search permission of the directory, where listing it asks only read: an empty 0600 directory is its owner's to
+copy (`ls-3b` leg p). Each such open runs before its identity is checked, so a link swapped in above the top
+operand is opened (a /srv entry connected to) and then refused, as a top-level file's is. So a link put in place of a file, or of a directory already listed, is refused, not followed: a
+path walked again from the top would follow a link swapped in for any directory on it (M15 round 3, F4; round 4,
+F2). `cp` without `-P` follows links, and walks by path. Kept attributes (`cp -p`, every `mv` across devices):
+times, then owner and group (a refusal left without a word, as GNU leaves it for an unprivileged caller), then the
+mode; a directory is created owner-only (0700) and gets its mode after its entries. A directory the copy creates
+is examined through the handle its creation returned (`fs::create_dir_open`): its identity is the one compared
+with the source's, the destination root the walk will not descend into, and the top `dst_top` records (round 4,
+F3). `attrs_soft` (mv) says a
+permission-class refusal of an attribute and goes on; any other failure -- a set_times that flushed a write the
+server refused -- fails the copy. `refuse_special` (mv) asks the OPEN source what it is, because an unconnected
+`/srv` entry stats as a regular file and only its connection reports a socket; a device's or a service's stream is
+not content. A symlink source is refused when links are not followed: no native call creates one (vote M18 queues
+it). For `mv` (votes M19, M20): `excl` creates every name new (`create_new`), so the copy can never write into a
+file it did not make; `sync` syncs each copied file before closing it, and each directory after its entries;
+`attrs_only_whole` applies a directory's attributes only once its whole subtree copied, so a failed copy's
+directories stay the owner's 0700 and can be removed (round 2 F11). `copy_tracked` records what it copied
+(`Done.copied`: each file's identity with the qid version its open saw, `ver_of`; a directory's identity alone, so
+one new entry in it does not keep every file it holds), the source's identity at its open (`src_top`), and the top
+it created (`dst_top`).
+
+**`rmtree` removes a tree by descriptor** (vote M21), for `rm -r` and `mv`'s removal. Each entry is opened
+relative to its directory's handle with `T_OPATH | T_ONOFOLLOW`, its kind and identity read from that handle, a
+directory's names read whole before any goes, from a reading open of it by name from its parent that must still
+be the directory examined, and each child unlinked relative to its handle. Not from "." through its own handle:
+that asks search permission of the directory, where listing asks only read, and an empty 0600 directory is its
+owner's to remove (POSIX; `ls-3b` leg p). One it may not read (0300) is removed first, as Plan 9's rm
+removes, and the refusal is said only if that removal fails. A
+link swapped into the tree mid-walk cannot steer the walk out of it, as a path walked again from the top could;
+the unlink still names the entry (there is no unlink by identity), so an entry replaced between its check and its
+unlink is the one removed, and a directory so only if empty. `Rm.only` (mv) removes only what it copied, a file
+only at the version copied -- Stratum gives a removed file's inode number to the next file created, and (qid path,
+qid version) is unique across time where the path alone is not (M15 round 3, F1) -- and names and leaves anything
+else ("changed or appeared after the copy; left in place") with each directory above it; `expect` refuses a top that
+is no longer the file it was. Each failure is said, naming the entry, and the walk goes on, for `rm` as for `mv`, as
+POSIX, Plan 9's rm and GNU's do (round 3; `rm` stopped at the first before).
 
 **`ui` is the card renderer**, carrying both a plain and a coloured string per
 row (plain sizes the box, coloured prints) per beacon's compute-on-plain /

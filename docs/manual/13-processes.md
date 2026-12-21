@@ -1,17 +1,31 @@
 # Processes and memory
 
 Thylacine reports its processes and their memory through three text files and
-two commands. `/ctl/procs` lists every process in one snapshot, one line each.
+two commands. `/ctl/procs` lists the processes in one snapshot, one line each,
+as many as fit in 4 KiB.
 `/proc/<pid>/status` describes one process, including its memory footprint.
 `/ctl/memory` reports the machine's pages and the user pool. `ps` prints the
 process list as a table, and `prowl` shows the processes, the CPUs and the pool
-live and lets the operator act on a process.
+live and lets the operator act on a process. `/proc` can also be listed like any
+directory: it holds one directory per process, and each process's directory
+holds a `thread` directory with one directory per thread, where a single thread
+of a program that runs many can be examined.
 
 Memory is counted in pages of 4 KiB. A process's charge is the sum of the
 anonymous pages it holds, the file pages it maps, the index pages of its
 page map, and its page tables. The user pool bounds the charge of every user
 process together. A process whose charge would take the pool past its size
 receives an allocation failure, and the kernel's own memory is never at risk.
+
+Shared memory is charged to the process that created it. A Linux program's
+`MAP_SHARED` anonymous memory is shared with the children it forks, and every
+page of it that any of them touches is charged to the creator. Each other
+process sharing it is charged one page for each of those pages it maps. The
+pages stay, and stay charged, while any process maps any part of that memory:
+unmapping part of it frees nothing. A process that touches a new page when the
+creator's charge is at its limit is stopped with an allocation failure. When
+the creator exits or runs `exec`, the next process to touch a new page of that
+memory takes over the whole charge.
 
 ## In Practice
 
@@ -27,8 +41,17 @@ PID  PPID  NAME  STATE  THR  PAGES  TBL  KIDS  CPU
 `KIDS` counts its live children. `CPU` is the time it has spent on a CPU, in
 milliseconds under ten seconds and in seconds above. Another user's process
 shows `-` under `CPU`, unless the operator holds `CAP_HOSTOWNER`. `STATE` is `ALIVE`,
-`STOPPED`, `ZOMBIE` or `INVALID`. To pass the kernel's own text through for a
-script, with `CPU_NS` in nanoseconds, run `ps --color=never --beacon=never`.
+`STOPPED`, `ZOMBIE` or `INVALID`; a process stopped by job control, as after
+Ctrl-Z, is `STOPPED`. `NAME` is the last component of the path the program was
+started from, and shows `?` in place of a space or of any byte outside
+printable ASCII; a character stored as several bytes shows as several `?`.
+
+`ps` lists every process its user may see, however many there are, in
+increasing order of process ID; a user running as `none` sees only its own
+process. For a script, `ps --color=never --beacon=never` prints the
+plain table: the header and the columns of `/ctl/procs`, with `CPU_NS` in
+nanoseconds. When a process's status cannot be read, `ps` prints the error and
+exits with status 1 without printing a table.
 
 ### Watch the system live
 
@@ -63,13 +86,62 @@ Read the process's status file:
 cat /proc/<pid>/status
 ```
 
-It reports `name`, `pid`, `state`, `threads`, `cpu_ns`, `ppid`, the owning
-`principal` and `gid`, then the memory lines: `pages` (the charge), `tables`,
+It reports `name`, `pid`, `state` (the word `ps` shows under `STATE`),
+`threads`, `threadcap` (the most threads the
+process may run at once), `cpu_ns`, `ppid`, the owning `principal` and `gid`,
+then the memory lines: `pages` (the charge), `tables`,
 `file`, `children`, `peak` and `budget`. A zombie reports its final figures and
 an `exit` line with its exit status, and a process that died of a fault or a
 note adds a `signal` line with the number of the signal it died of. Every
 process's status file is readable by everyone, but `cpu_ns` reads `-` to anyone
 other than the process's owner and the holders of `CAP_HOSTOWNER`.
+
+### Browse /proc
+
+```sh
+ls /proc
+ls /proc/<pid>
+```
+
+`ls /proc` lists one directory per process, named by its process ID, in
+increasing order. An operator running as `none` sees only its own process.
+`ls /proc/<pid>` lists the process's files, `status`, `ctl`, `maps` and the
+rest, and its `thread` directory.
+
+### Look at one thread
+
+To find out where a thread of a program is waiting, list the program's threads
+and read that thread's kernel stack:
+
+```sh
+ls /proc/<pid>/thread
+cat /proc/<pid>/thread/<tid>/kstack
+```
+
+The listing names each live thread by its thread ID, in increasing order. The
+main thread's ID is the process ID. `kstack` prints where the thread is inside
+the kernel, one line per frame with the innermost first: each line names a
+function and the offset into it, such as `#0  sched+0x1c4`, so a thread blocked
+in a system call shows the path from that call down to the wait. A thread that
+is on a CPU at the moment of the read prints `#0  <running>`; read it again to
+catch it waiting. The process need not be stopped, and the read does not
+disturb it. A holder of `CAP_DEBUG` or `CAP_HOSTOWNER` also sees each frame's
+address.
+
+The thread listing is open to the process's owner, to holders of
+`CAP_HOSTOWNER`, and to a holder of `CAP_DEBUG` for any process it could debug,
+which excludes a process that has made itself untraceable. Anyone else is
+refused with `permission denied`, and a thread directory they name answers
+`no such file or namespace entry`, as a thread that does not exist answers
+everyone. Reading `kstack` needs the authority to debug the process: its owner,
+while holding every capability the process holds, or a holder of `CAP_DEBUG` or
+`CAP_HOSTOWNER`. No one may read the stack of a process that has made itself
+untraceable, such as the login session. A thread that exits leaves the listing,
+and a `kstack` opened before it exited then fails with `I/O error`.
+
+Each thread directory also holds `regs`, `fpregs` and `kregs`, the thread's
+registers. They answer only while a debugger holds the process stopped, and are
+described under Technical Details.
 
 ### Read the pool
 
@@ -82,6 +154,14 @@ now. `reserved` is the pages taken before the allocator opened, for the kernel's
 image and boot structures. `reserve` is the share kept for the kernel and its
 services. `pool` is the rest, the pages every user process may hold together.
 `charged` is what they hold now. The headroom is `pool` minus `charged`.
+
+`ledger` is the same pages as the memory accounts count them, and it reads the same as
+`charged` unless pages are being allocated or freed at that moment. `unpaired` counts the
+times an account's charges and refunds failed to match, and it should stay at 0. Accounts
+limit nothing yet, so neither figure changes what a process may hold. `overrefund` counts
+the times a process's own page, mapping or page-table count was refunded more than it
+held. Such a count stops at 0 rather than going below it, and `overrefund` should read 0
+too.
 
 ### Judge the headroom
 
@@ -109,6 +189,13 @@ Every process's budget defaults to the whole pool. Processes of the kernel's own
 principal are charged but never refused. Before refusing an allocation the pool
 reclaims the pages of cached file images that no process maps.
 
+Each thread costs the pool 9 pages (36 KiB) for its kernel stack and its record,
+charged when the thread is created and returned when it is freed. A process may
+run 4096 threads at once (its `threadcap`), or as many as the pool can hold on a
+machine where that is fewer, and a child inherits its parent's limit. A thread
+past the limit is refused with `EAGAIN`, and one the pool cannot hold with
+`ENOMEM`. Processes of the kernel's own principal have no thread limit.
+
 Page tables are charged to the address space when they are installed and
 reclaimed when they empty. A file page is charged to each process that maps it.
 The page map's index pages are charged with the pages they index. `peak` only
@@ -126,11 +213,94 @@ returned once the free space at the top of the heap passes 2 MiB. Freed small
 blocks that lie below a block still in use stay charged, and the program's later
 allocations reuse them.
 
-`/ctl/procs` is one snapshot taken under the process-table lock, and it stops
-when its buffer of 4 KiB fills, at some fifty to sixty processes; `ps` and
-`prowl` show what they received. `/ctl/procs`, `/ctl/memory` and `/proc/<pid>/status` are readable by
-every process. `/proc/<pid>/sched` is readable by the process's owner and by
-holders of `CAP_HOSTOWNER`.
+`/ctl/procs` is one snapshot taken under the process-table lock. It holds
+4 KiB, some fifty to sixty processes. When a process does not fit, the table
+stops after the last whole row and ends with this line:
+
+```text
+(cut: more processes than the table holds; /proc lists them all)
+```
+
+A table that does not end with that line holds every process the reader may
+see. The first read of each open takes the snapshot, and every later read of
+that open reads on through the same snapshot, so a program that reads a few
+bytes at a time reads one whole table, as `cat` does, and the read after its
+last byte finds the end of the file. A process handed an open `/ctl/procs`, or
+one that inherits it, reads the snapshot taken by the open's first read, with
+the rows and figures that reader was allowed, whichever process made it. `ps` and
+`prowl` take their rows from `/proc`: they list the directory, which has no
+such limit, and read each process's status file, so they show every process on
+a system of any size. Their rows are read one after another. Each row describes
+its process at one instant, a process that lives through the whole listing
+appears exactly once, and a process that starts or exits during the listing
+may be absent. When the set cannot be read, `prowl` shows an empty table and
+the error on its status line.
+
+A process's name is recorded when the program starts, from the last component
+of its path, and holds at most 31 characters. A space and every byte
+outside printable ASCII are recorded as `?`, so a file name cannot add a line
+to a status file, a column to the process table, or a control sequence to the
+terminal that prints it.
+
+`/ctl/procs`, `/ctl/memory` and `/proc/<pid>/status` are readable by
+every process. `/proc/<pid>/sched` and `/proc/<pid>/account` are readable by the process's
+owner and by holders of `CAP_HOSTOWNER`.
+
+`/ctl/kstack` is readable by holders of `CAP_HOSTOWNER`. For each process it
+shows the deepest any of its kernel stacks has ever run, in bytes, and the
+thread that ran it, and it ends with `peak:`, the deepest on the system. When
+a process does not fit the table, the rows end with
+`(cut: more processes than the table holds)` and the peak still covers the
+processes left out. The file examines a bounded amount of the system in one
+read. Past that it stops and says
+`(scan budget exhausted -- rows above are partial and peak is a LOWER BOUND)`.
+
+`/proc/<pid>/account` shows the memory account the process is charged to, in bytes: each
+class's use and limit, the room left and the class that is tightest. A login session has an
+account of its own, and the services started at boot share another, so it shows what that
+session or those services hold, and the room left before something fills.
+It is for reading: a program that needs these figures asks the kernel with `SYS_ACCOUNT`.
+
+A listing of `/proc` is generated from the process table as it is read, in
+increasing ID order, with no snapshot kept between reads: each read continues
+from the last ID it returned. A process or thread created during a long listing
+appears if its ID is above that point, and one that ends is not listed again.
+Process and thread IDs are drawn from one sequence and never reused, so a name,
+once listed, never comes to name a different process or thread. The one
+exception keeps the name with its process: when a thread other than the main
+thread runs a new program, it becomes the main thread, takes the process ID as
+its thread ID, and its old thread ID is retired.
+
+The process-level debugging files `regs`, `fpregs` and `kregs` describe one
+thread: the thread whose breakpoint or step stopped the process, else the main
+thread. The files of the same names under `/proc/<pid>/thread/<tid>/` have the
+same formats and name the thread outright, so a debugger can read every thread
+of a stopped program, such as each thread a Go program runs its goroutines on.
+`regs` holds the thread's saved user registers, `fpregs` its floating-point and
+vector registers, and `kregs` its kernel-side registers. They answer only while
+every thread of the process is stopped by its debugger, `regs` and `fpregs`
+accept writes then, and each needs the authority to debug the process. `kstack`
+needs no stop because it reads only a thread that is off the CPUs, waiting, so
+its stack is not being changed under the read.
+
+A debugger steps one thread by writing `step <tid>` to the process's `ctl`;
+`step` alone steps the thread that stopped the process, else the main thread.
+The stepped thread runs one instruction, the process stops again, and the
+process-level files then describe that thread. The process's other threads run
+as well until it stops; only the named thread is held to one instruction. A
+breakpoint at the stepped thread's position is lifted for that thread alone, so
+no other thread can run past it unseen. There is no per-thread `ctl`. The open `ctl` file of the
+debugger that attached is what owns the debugging session, and a second control
+file could not show that it belongs to the same debugger, so stopping and
+starting apply to the whole process and a single thread is chosen only by the
+`step` operand.
+
+The thread listing and the walk to a thread directory share a gate because the
+set of thread IDs is what the gate protects: a walk that answered for any ID
+would disclose the set one guess at a time. The gate is the one on
+`/proc/<pid>/sched`, which already lists every thread, widened to debuggers, so
+a holder of `CAP_DEBUG` can reach the files it is entitled to read. Passing the
+gate grants only the names; each file keeps its own check.
 
 A process's CPU time is shown only to its owner and to holders of
 `CAP_HOSTOWNER`; other readers see `-` in `/ctl/procs` and in the status file.
@@ -143,6 +313,12 @@ are withheld because each one moves with every key typed at a password prompt:
 a reader that watched them could learn a password's length and the rhythm of
 its keys. A Linux program in a vivarium that reads `/proc/stat` finds every
 CPU time as zero and no interrupt or context-switch totals.
+
+Halcyon seals each terminal host when starting a tile. The host parses terminal
+output and owns the terminal's master connection. Its seal prevents debugger
+attachment and memory extraction, including by a process with administrative
+capabilities. Programs started inside the terminal do not inherit that seal;
+their usual debugging permissions still apply. Process listings remain available.
 
 A program built with the C library can load a shared library while it runs.
 The library loader is `/lib/libc.so`, and a library named without a directory

@@ -24,15 +24,17 @@ vote 33), and its two audit rounds changed the install and the name rule:
 - Its name rule admitted `.` and `..`, which `/env` can neither reach nor
   remove: every create and unlink refuses them before devenv, and a walk
   resolves them.
-- It places the tail after "the cwd and thread tails". A tree without the
-  thread model has no thread tail and refuses bit 1.
+- It places the tail after "the cwd and thread tails". On b3, which lacks
+  the thread model, bit 1 is refused and the tail sits at +104 or +120. This
+  tree carries the thread tail on bit 1, so the statement holds here.
 
 ## Decided
 
 - **Bit 2 of `ext_flags`, a 16-byte tail** `{ env_va, env_len, env_flags }`,
-  after the tails of any lower bits that are set, in bit order: record+104, or
-  +120 after a cwd tail where bit 1 is refused. `env_flags` must be 0 (-1
-  otherwise, the unknown-bits rule).
+  after the tails of any lower bits that are set, in bit order: record+104,
+  plus 16 after a cwd tail (bit 0) and 8 after a thread tail (bit 1), so +104,
+  +112, +120 or +128. `env_flags` must be 0 (-1 otherwise, the unknown-bits
+  rule).
 - **The block is the argv packing:** NUL-terminated `NAME=VALUE` records, the
   shape `exec` projects as `envp`. `env_len` 0 is an empty environment; a
   non-empty block must end in a NUL.

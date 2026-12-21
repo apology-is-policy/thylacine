@@ -25,7 +25,41 @@
 
 #![no_std]
 
-use core::arch::{asm, global_asm};
+#[cfg(all(feature = "host-test", target_os = "none"))]
+compile_error!("host-test answers every syscall with ENOSYS; it is for a development machine");
+
+// The syscall instruction. `host-test` builds a crate's tests for a development machine,
+// where `svc` would be that machine's own syscall, so there every call answers ENOSYS and
+// a call that cannot return stops the test.
+#[cfg(not(feature = "host-test"))]
+macro_rules! svc {
+    () => {
+        "svc #0"
+    };
+}
+#[cfg(not(feature = "host-test"))]
+macro_rules! svc_noreturn {
+    () => {
+        "svc #0"
+    };
+}
+#[cfg(feature = "host-test")]
+macro_rules! svc {
+    () => {
+        "mov x0, #-38"
+    };
+}
+#[cfg(feature = "host-test")]
+macro_rules! svc_noreturn {
+    () => {
+        "brk #1"
+    };
+}
+
+use core::arch::asm;
+#[cfg(not(feature = "host-test"))]
+use core::arch::global_asm;
+#[cfg(not(feature = "host-test"))]
 use core::panic::PanicInfo;
 
 // =============================================================================
@@ -85,7 +119,14 @@ pub mod net;
 pub use ninep;
 pub mod notes;
 pub mod poll;
+pub mod account;
+pub mod pty_interaction;
+pub use pty_interaction::*;
+pub mod pty_observer;
+pub mod poll_worker;
+pub mod service_worker;
 pub mod process;
+pub mod procs;
 pub mod rand;
 pub mod sched;
 pub mod sync;
@@ -112,6 +153,7 @@ pub const T_SYS_PIPE: u64            = 8;
 pub const T_SYS_READ: u64            = 9;
 pub const T_SYS_WRITE: u64           = 10;
 pub const T_SYS_CLOSE: u64           = 11;
+pub const T_SYS_DUP: u64             = 12;
 // P5-attach-syscall: a 9P attach over a byte-pipe pair (tx, rx). Backs
 // t_attach_9p; the byte-mode /srv twin is T_SYS_ATTACH_9P_SRV (52).
 pub const T_SYS_ATTACH_9P: u64       = 13;
@@ -163,6 +205,11 @@ pub const T_SYS_NOTE_OPEN: u64        = 44;
 pub const T_SYS_NOTIFY: u64           = 45;
 pub const T_SYS_NOTED: u64            = 46;
 pub const T_SYS_POSTNOTE: u64         = 47;
+pub const T_SYS_POSTNOTE_TID: u64     = 138;
+pub const T_SYS_NOTE_DISPOSE: u64     = 139;
+// The memory account call, with `account`'s records.
+pub const T_SYS_ACCOUNT: u64          = 140;
+pub const T_SYS_NOTE_WAIT: u64        = 141;
 pub const T_SYS_NOTE_MASK: u64        = 48;
 
 // P5-mount-syscall + P5-chroot-syscall + P6-16c-pivot_root: namespace
@@ -177,7 +224,7 @@ pub const T_SYS_PIVOT_ROOT: u64       = 53;
 // P6-pouch-wait-addr (sub-chunk 8) + P6-pouch-threads (sub-chunk 9a):
 // wait-on-address + kernel-level thread spawn/exit. Futex-style
 // no-lost-wakeup primitive (the lock-acquire serializing event takes
-// the kernel `torpor_lock`); thread spawn shares pgtable_root + ASID
+// the kernel's bucket lock); thread spawn shares pgtable_root + ASID
 // + handle table with the calling Proc. Backs t::torpor + t::thread
 // (U-2g) and the pouch boundary-line patches.
 pub const T_SYS_TORPOR_WAIT: u64      = 39;
@@ -313,7 +360,7 @@ pub const T_SYS_SET_NONBLOCK: u64 = 123;
 /// readiness; a successful write can be short. No authority is added.
 pub unsafe fn t_set_nonblock(fd: i64, on: bool) -> i64 {
     let mut result = fd;
-    asm!("svc #0", inlateout("x0") result, in("x1") on as u64,
+    asm!(svc!(), inlateout("x0") result, in("x1") on as u64,
          in("x8") T_SYS_SET_NONBLOCK, options(nostack));
     result
 }
@@ -414,6 +461,9 @@ pub const T_OPATH: u32                = 0x80;
 // atomic at the server, the lockfile primitive). The other omode-taking
 // syscalls reject the bit. Mirrors SYS_WALK_OPEN_OEXCL.
 pub const T_OEXCL: u32                = 0x1000;
+// A caught note may interrupt this open's wait for a peer. SYS_OPEN only; every
+// other open refuses the bit. Mirrors SYS_WALK_OPEN_OINTR.
+pub const T_OINTR: u32                = 0x2000;
 
 // SYS_WALK_CREATE perm: low 9 bits = POSIX mode; DMDIR selects a directory.
 // Must mirror SYS_WALK_CREATE_PERM_VALID / SYS_WALK_CREATE_DMDIR in the kernel.
@@ -469,6 +519,7 @@ pub const T_S_IFCHR: u32              = 0o020000;
 // stat of a link reports the TARGET's type, so a caller that sees this asked
 // not to follow (T_ONOFOLLOW + T_OPATH, then fstat).
 pub const T_S_IFLNK: u32              = 0o120000;
+pub const T_S_IFSOCK: u32             = 0o140000;
 
 // SYS_SPAWN_FULL_ARGV bounds — must mirror SYS_SPAWN_ARGV_MAX +
 // SYS_SPAWN_ARGV_DATA_MAX in kernel/include/thylacine/syscall.h.
@@ -555,14 +606,20 @@ pub const T_SPAWN_DEBUG_HELD: u32 = 1 << 0;
 // tail is a TSpawnExtCwd naming the cwd the child is born with, resolved by the
 // spawner as chdir resolves one (STALK-DESIGN 4.3).
 pub const T_SPAWN_EXT_CWD: u32 = 1 << 0;
+// T_SPAWN_EXT_THREADS: a TSpawnExtThreads sets the child's thread budget (ARCH
+// 7.3.5), after the cwd tail when both are set.
+pub const T_SPAWN_EXT_THREADS: u32 = 1 << 1;
 // T_SPAWN_EXT_ENV: a TSpawnExtEnv names the child's whole environment as
-// NUL-terminated "NAME=VALUE" records (ARCH 9.7), after the tails of the lower
-// bits that are set.
+// NUL-terminated "NAME=VALUE" records (ARCH 9.7), after the cwd and thread tails
+// whose bits are set.
 pub const T_SPAWN_EXT_ENV: u32 = 1 << 2;
+// T_SPAWN_EXT_ACCOUNT: a TSpawnExtAccount names the memory account the child is born
+// under, by a control handle of the spawner's, after every lower tail whose bit is set.
+pub const T_SPAWN_EXT_ACCOUNT: u32 = 1 << 3;
 // Every bit the kernel knows (mirror SPAWN_EXT_FLAGS_ALL); a bit outside it is
 // refused with -1. tools/check-spawn-args-mirrors.py holds the members and this
 // mask to the kernel's.
-pub const T_SPAWN_EXT_FLAGS_ALL: u32 = T_SPAWN_EXT_CWD | T_SPAWN_EXT_ENV;
+pub const T_SPAWN_EXT_FLAGS_ALL: u32 = T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT;
 
 /// The T_SPAWN_EXT_CWD tail, directly after the record (mirror
 /// `struct sys_spawn_ext_cwd`; tools/check-spawn-args-mirrors.py compares them).
@@ -576,6 +633,16 @@ const _: () = assert!(core::mem::size_of::<TSpawnExtCwd>() == 16);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtCwd, cwd_len) == 8);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtCwd, cwd_flags) == 12);
 
+/// The T_SPAWN_EXT_THREADS tail (mirror `struct sys_spawn_ext_threads`;
+/// tools/check-spawn-args-mirrors.py compares them).
+#[repr(C)]
+pub struct TSpawnExtThreads {
+    pub thread_budget: u32, // 0 — 1..the hard max; 0 is EINVAL
+    pub threads_flags: u32, // 4 — must be 0
+}
+const _: () = assert!(core::mem::size_of::<TSpawnExtThreads>() == 8);
+const _: () = assert!(core::mem::offset_of!(TSpawnExtThreads, threads_flags) == 4);
+
 /// The T_SPAWN_EXT_ENV tail (mirror `struct sys_spawn_ext_env`;
 /// tools/check-spawn-args-mirrors.py compares them).
 #[repr(C)]
@@ -587,6 +654,18 @@ pub struct TSpawnExtEnv {
 const _: () = assert!(core::mem::size_of::<TSpawnExtEnv>() == 16);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtEnv, env_len) == 8);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtEnv, env_flags) == 12);
+
+/// The T_SPAWN_EXT_ACCOUNT tail (mirror `struct sys_spawn_ext_account`;
+/// tools/check-spawn-args-mirrors.py compares them).
+#[repr(C)]
+pub struct TSpawnExtAccount {
+    pub account_h:     u32, // 0 — the spawner's control handle
+    pub account_flags: u32, // 4 — must be 0
+    pub incarnation:   u64, // 8 — the account's
+}
+const _: () = assert!(core::mem::size_of::<TSpawnExtAccount>() == 16);
+const _: () = assert!(core::mem::offset_of!(TSpawnExtAccount, account_flags) == 4);
+const _: () = assert!(core::mem::offset_of!(TSpawnExtAccount, incarnation) == 8);
 
 // VIVARIUM V-1b: pheno_flags bits (mirror SPAWN_PHENO_* in the kernel header).
 pub const T_SPAWN_PHENO_LINUX: u32 = 1 << 0;
@@ -709,15 +788,15 @@ pub const T_SPAWN_PERM_MAY_POST_SERVICE: u64 = 1 << 0;
 pub const T_SPAWN_PERM_CONSOLE_TRUSTED: u64 = 1 << 1;
 // LS-5: records the spawned child as the console OWNER -- the Proc that receives
 // the `interrupt` note on Ctrl-C. Distinct from CONSOLE_TRUSTED (never confers
-// console-attach, I-27); gated like MAY_POST_SERVICE, so trusted /sbin/login
+// console-attach, I-27); gated on the session factory's role, so trusted /sbin/login
 // confers it on the session shell `ut`.
 pub const T_SPAWN_PERM_CONSOLE_OWNER: u64 = 1 << 2;
 // arm-6 (IDENTITY-DESIGN §9.9.1): make the child a NEW session leader + arm the
 // kernel session hangup, so when that leader exits the kernel terminates the
 // rest of its session -- how /sbin/login reclaims the user's session (and its
 // per-user encrypted home) at logout. Gated like MAY_POST_SERVICE (login holds
-// it). Bit 5 matches SPAWN_PERM_SESSION_HANGUP (bits 3/4 -- RENDERER, RAISE --
-// are unused by native callers, so they are not mirrored here).
+// it). Bit 5 matches SPAWN_PERM_SESSION_HANGUP (bits 3/4/10 -- RENDERER and the
+// two RAISEs -- are unused by native callers, so they are not mirrored here).
 pub const T_SPAWN_PERM_SESSION_HANGUP: u64 = 1 << 5;
 pub const T_SPAWN_PERM_SEAT_MANAGER: u64 = 1 << 6;
 pub const T_SPAWN_PERM_SEAT_SERVICE: u64 = 1 << 7;
@@ -783,6 +862,28 @@ pub type TPathId = u32;
 // non-printable + empty names.
 pub const T_NOTE_NAME_MAX: usize  = 16;
 
+// SYS_NOTE_DISPOSE dispositions and flags (kernel syscall.h). A caught row's
+// flags word holds the handler's sa_mask, in note bits, from T_NOTE_DISP_MASK_SHIFT.
+pub const T_NOTE_DISP_DEFAULT: u64 = 0;
+pub const T_NOTE_DISP_IGNORE: u64  = 1;
+pub const T_NOTE_DISP_CAUGHT: u64  = 2;
+pub const T_NOTE_DISP_RESTART: u64 = 1;
+pub const T_NOTE_DISP_RESETHAND: u64 = 2;
+pub const T_NOTE_DISP_NODEFER: u64 = 4;
+pub const T_NOTE_DISP_MASK_SHIFT: u32 = 16;
+
+// SYS_NOTE_WAIT's forms, and the rows of the tty family a take word can name one
+// at a time (kernel syscall.h). The other families are 1 << T_NOTE_BIT_*.
+pub const T_NOTE_WAIT_SUSPEND: u64 = 0;
+pub const T_NOTE_WAIT_TAKE: u64    = 1;
+pub const T_NOTE_WAIT_POLL: u64    = 2;
+pub const T_NOTE_WAIT_PENDING: u64 = 3;
+pub const T_NOTE_TAKE_TTY_WINCH: u64 = 1 << 16;
+pub const T_NOTE_TAKE_TTY_SUSP: u64  = 1 << 17;
+pub const T_NOTE_TAKE_TTY_CONT: u64  = 1 << 18;
+pub const T_NOTE_TAKE_TTY_QUIT: u64  = 1 << 19;
+pub const T_NOTE_TAKE_TTY_HUP: u64   = 1 << 20;
+
 // NOTE_BIT_* — bit position of each supported note in the per-Thread
 // note_mask. Bit set = defer delivery of that note. Per-Thread, NOT
 // per-fd (matches POSIX pthread_sigmask semantics).
@@ -805,6 +906,10 @@ pub const T_NOTE_BIT_SAK:        u8 = 6;
 // catchable, default terminate. Its own bit, so a program masks or catches it
 // apart from `interrupt`.
 pub const T_NOTE_BIT_TERM:       u8 = 7;
+// `usr1` and `usr2` -- SIGUSR1's and SIGUSR2's notes: a program's own to mean what
+// it likes. Catchable, default terminate, a bit each.
+pub const T_NOTE_BIT_USR1:       u8 = 8;
+pub const T_NOTE_BIT_USR2:       u8 = 9;
 
 // NOTE_MASK_SUPPORTED — the union of every NOTE_BIT_* the kernel knows
 // about today. Setting bits outside this is tolerated (no-op) so future
@@ -817,7 +922,7 @@ pub const T_NOTE_BIT_TERM:       u8 = 7;
 // ties it to the NoteClass set at compile time, which catches a variant added
 // without the bit; it CANNOT catch the kernel growing a bit this file never
 // hears about, because both sides of that check live here.
-pub const T_NOTE_MASK_SUPPORTED: u64 = 0xff;
+pub const T_NOTE_MASK_SUPPORTED: u64 = 0x3ff;
 
 // SYS_POSTNOTE sentinel for "send to my own Proc" (kernel maps pid == 0
 // to the calling Proc's pid; matches POSIX kill(0, sig) "send to my
@@ -911,7 +1016,7 @@ pub const T_PROT_EXEC: u32  = 1 << 2;
 #[inline(always)]
 pub unsafe fn t_exits(status: i64) -> ! {
     asm!(
-        "svc #0",
+        svc_noreturn!(),
         in("x0") status,
         in("x8") T_SYS_EXITS,
         options(noreturn, nostack)
@@ -928,7 +1033,7 @@ pub unsafe fn t_exits(status: i64) -> ! {
 #[inline(always)]
 pub unsafe fn t_exit_group(status: i64) -> ! {
     asm!(
-        "svc #0",
+        svc_noreturn!(),
         in("x0") status,
         in("x8") T_SYS_EXIT_GROUP,
         options(noreturn, nostack)
@@ -945,7 +1050,7 @@ pub unsafe fn t_exit_group(status: i64) -> ! {
 pub unsafe fn t_puts(buf: *const u8, len: usize) -> i64 {
     let mut x0: i64 = buf as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") len as u64,
         in("x8") T_SYS_PUTS,
@@ -974,7 +1079,7 @@ pub fn t_putstr(s: &str) -> i64 {
 pub unsafe fn t_mmio_create(pa: u64, size: u64, rights: u32) -> i64 {
     let mut x0: i64 = pa as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") size,
         in("x2") rights as u64,
@@ -995,7 +1100,7 @@ pub unsafe fn t_mmio_create(pa: u64, size: u64, rights: u32) -> i64 {
 pub unsafe fn t_mmio_map(handle: i64, vaddr: u64, prot: u32) -> i64 {
     let mut x0: i64 = handle;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") vaddr,
         in("x2") prot as u64,
@@ -1131,7 +1236,7 @@ const _: () = assert!(core::mem::size_of::<TPciIrqInfo>() == 48);
 // Private register shaper shared by the named PCI endpoint wrappers.
 unsafe fn pci_irq_call(nr: u64, h: i64, a1: u64, a2: u64) -> i64 {
     let mut x0 = h;
-    asm!("svc #0", inlateout("x0") x0, in("x1") a1, in("x2") a2,
+    asm!(svc!(), inlateout("x0") x0, in("x1") a1, in("x2") a2,
         in("x8") nr, options(nostack));
     x0
 }
@@ -1168,7 +1273,7 @@ pub const T_PCI_WINDOW_MAX: usize = 8;
 /// `out` must address `capacity` writable records.
 pub unsafe fn t_pci_windows(h: i64, out: *mut TPciWindow, capacity: u64) -> i64 {
     let mut x0 = h;
-    asm!("svc #0", inlateout("x0") x0, in("x1") out, in("x2") capacity,
+    asm!(svc!(), inlateout("x0") x0, in("x1") out, in("x2") capacity,
         in("x8") T_SYS_PCI_WINDOWS, options(nostack));
     x0
 }
@@ -1179,7 +1284,7 @@ pub unsafe fn t_pci_windows(h: i64, out: *mut TPciWindow, capacity: u64) -> i64 
 pub unsafe fn t_pci_map_window(h: i64, va: u64, bar: u64, prot: u32,
                                offset: u64, length: u64) -> i64 {
     let mut x0 = h;
-    asm!("svc #0", inlateout("x0") x0, in("x1") va, in("x2") bar,
+    asm!(svc!(), inlateout("x0") x0, in("x1") va, in("x2") bar,
         in("x3") prot as u64, in("x4") offset, in("x5") length,
         in("x8") T_SYS_PCI_MAP_WINDOW, options(nostack));
     x0
@@ -1199,7 +1304,7 @@ pub unsafe fn t_pci_map_window(h: i64, va: u64, bar: u64, prot: u32,
 pub unsafe fn t_pci_claim(virtio_device_id: u64) -> i64 {
     let mut x0: i64 = virtio_device_id as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_PCI_CLAIM,
         options(nostack)
@@ -1217,7 +1322,7 @@ pub unsafe fn t_pci_claim(virtio_device_id: u64) -> i64 {
 pub unsafe fn t_pci_map_bar(handle: i64, vaddr: u64, bar_index: u64, prot: u32) -> i64 {
     let mut x0: i64 = handle;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") vaddr,
         in("x2") bar_index,
@@ -1247,7 +1352,7 @@ pub unsafe fn t_burrow_from_hostmem(
 ) -> i64 {
     let mut x0: i64 = handle;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") shmid,
         in("x2") offset,
@@ -1274,7 +1379,7 @@ pub unsafe fn t_burrow_from_hostmem(
 pub unsafe fn t_hostmem_refcount(va: u64, len: u64) -> i64 {
     let mut x0: i64 = va as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") len,
         in("x8") T_SYS_HOSTMEM_REFCOUNT,
@@ -1292,7 +1397,7 @@ pub unsafe fn t_hostmem_refcount(va: u64, len: u64) -> i64 {
 pub unsafe fn t_pci_info(handle: i64, out: *mut TPciInfo) -> i64 {
     let mut x0: i64 = handle;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") out as u64,
         in("x8") T_SYS_PCI_INFO,
@@ -1310,7 +1415,7 @@ pub unsafe fn t_pci_info(handle: i64, out: *mut TPciInfo) -> i64 {
 pub unsafe fn t_irq_create(intid: u32, rights: u32) -> i64 {
     let mut x0: i64 = intid as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") rights as u64,
         in("x8") T_SYS_IRQ_CREATE,
@@ -1335,7 +1440,7 @@ pub unsafe fn t_irq_create(intid: u32, rights: u32) -> i64 {
 pub unsafe fn t_irq_wait(handle: i64) -> i64 {
     let mut x0: i64 = handle;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") 0u64,
         in("x8") T_SYS_IRQ_WAIT,
@@ -1354,7 +1459,7 @@ pub unsafe fn t_irq_wait(handle: i64) -> i64 {
 pub unsafe fn t_irq_wait_timeout(handle: i64, timeout_ns: u64) -> i64 {
     let mut x0: i64 = handle;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") timeout_ns,
         in("x8") T_SYS_IRQ_WAIT,
@@ -1376,7 +1481,7 @@ pub unsafe fn t_irq_wait_timeout(handle: i64, timeout_ns: u64) -> i64 {
 pub unsafe fn t_dma_create(size: u64, rights: u32) -> i64 {
     let mut x0: i64 = size as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") rights as u64,
         in("x8") T_SYS_DMA_CREATE,
@@ -1398,7 +1503,7 @@ pub unsafe fn t_dma_create(size: u64, rights: u32) -> i64 {
 pub unsafe fn t_dma_create_weave(size: u64, rights: u32) -> i64 {
     let mut x0: i64 = size as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") rights as u64,
         in("x8") T_SYS_DMA_CREATE_WEAVE,
@@ -1420,7 +1525,7 @@ pub unsafe fn t_dma_create_weave(size: u64, rights: u32) -> i64 {
 pub unsafe fn t_dma_create_gpu_bo(size: u64, rights: u32) -> i64 {
     let mut x0: i64 = size as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") rights as u64,
         in("x8") T_SYS_DMA_CREATE_GPU_BO,
@@ -1452,7 +1557,7 @@ pub unsafe fn t_dma_create_gpu_bo(size: u64, rights: u32) -> i64 {
 pub unsafe fn t_dma_map(handle: i64, vaddr: u64, prot: u32) -> i64 {
     let mut x0: i64 = handle;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") vaddr,
         in("x2") prot as u64,
@@ -1512,7 +1617,7 @@ const _: () = assert!(core::mem::offset_of!(TDmaSeg, len) == 8);
 pub unsafe fn t_dma_segments(handle: i64, out: &mut [TDmaSeg]) -> i64 {
     let mut x0: i64 = handle;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") out.as_mut_ptr() as u64,
         in("x2") out.len() as u64,
@@ -1543,13 +1648,23 @@ pub unsafe fn t_pipe() -> (i64, i64) {
     let mut x0: i64;
     let mut x1: i64;
     asm!(
-        "svc #0",
+        svc!(),
         out("x0") x0,
         out("x1") x1,
         in("x8") T_SYS_PIPE,
         options(nostack)
     );
     (x0, x1)
+}
+
+/// Duplicate a descriptor with the requested subset of its current rights.
+/// The caller must keep oldfd live through this call; success owns a new fd.
+#[inline(always)]
+pub unsafe fn t_dup(oldfd: i64, rights: u32) -> i64 {
+    let mut result = oldfd;
+    asm!(svc!(), inlateout("x0") result, in("x1") rights as u64,
+         in("x8") T_SYS_DUP, options(nostack));
+    result
 }
 
 // t_read — read up to `len` bytes from `fd` into `buf`. Returns:
@@ -1567,7 +1682,7 @@ pub unsafe fn t_pipe() -> (i64, i64) {
 pub unsafe fn t_read(fd: i64, buf: *mut u8, len: usize) -> i64 {
     let mut x0: i64 = fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") buf as u64,
         in("x2") len as u64,
@@ -1588,7 +1703,7 @@ pub unsafe fn t_read(fd: i64, buf: *mut u8, len: usize) -> i64 {
 pub unsafe fn t_write(fd: i64, buf: *const u8, len: usize) -> i64 {
     let mut x0: i64 = fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") buf as u64,
         in("x2") len as u64,
@@ -1629,7 +1744,7 @@ pub struct TPollFd {
 pub unsafe fn t_poll(fds: *mut TPollFd, nfds: usize, timeout_ms: i32) -> i64 {
     let mut x0: i64 = fds as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") nfds as u64,
         in("x2") timeout_ms as i64 as u64,
@@ -1651,7 +1766,7 @@ pub unsafe fn t_poll(fds: *mut TPollFd, nfds: usize, timeout_ms: i32) -> i64 {
 pub unsafe fn t_note_open() -> i64 {
     let mut x0: i64;
     asm!(
-        "svc #0",
+        svc!(),
         lateout("x0") x0,
         in("x8") T_SYS_NOTE_OPEN,
         options(nostack)
@@ -1678,11 +1793,86 @@ pub unsafe fn t_note_open() -> i64 {
 pub unsafe fn t_postnote(pid: i64, name_va: *const u8, name_len: usize) -> i64 {
     let mut x0: i64 = pid;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") name_va as u64,
         in("x2") name_len as u64,
         in("x8") T_SYS_POSTNOTE,
+        options(nostack)
+    );
+    x0
+}
+
+// t_postnote_tid -- post a note at one thread of the caller's own Proc; `tid` 0
+// is the caller. Only that thread takes it, and a masked note stays pending on
+// it. `kill` and a self-chosen snare death end the whole Proc.
+//
+// Returns 0 on success, else a negative errno: -T_E_SRCH the Proc holds no such
+// thread, -T_E_INVAL a name no program may post, -T_E_FAULT an unreadable name,
+// -T_E_AGAIN a Proc reading its notes from an fd with a full queue.
+//
+// Safety: `name_va` must point to `name_len` readable bytes in user-VA memory.
+#[inline(always)]
+pub unsafe fn t_postnote_tid(tid: i64, name_va: *const u8, name_len: usize) -> i64 {
+    let mut x0: i64 = tid;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") name_va as u64,
+        in("x2") name_len as u64,
+        in("x8") T_SYS_POSTNOTE_TID,
+        options(nostack)
+    );
+    x0
+}
+
+// t_note_dispose -- write the calling Proc's row for one note. The first call
+// makes the table govern the Proc until its next exec: a note whose row is
+// default gets the kernel's default and never reaches the handler.
+//
+// Returns 0, or:
+// -T_E_INVAL a name with no row (a name the kernel does not know, `kill`), an
+//            unknown disposition or flag, a flag on a row that is not caught,
+//            or a caught row with neither a handler nor a notes fd to take it.
+// -T_E_NOMEM the table could not be allocated.
+//
+// Safety: `name_va` must point to `name_len` readable bytes in user-VA memory.
+#[inline(always)]
+pub unsafe fn t_note_dispose(name_va: *const u8, name_len: usize, disposition: u64, flags: u64) -> i64 {
+    let mut x0: i64 = name_va as i64;
+    asm!(
+        "svc #0",
+        inlateout("x0") x0,
+        in("x1") name_len as u64,
+        in("x2") disposition,
+        in("x3") flags,
+        in("x8") T_SYS_NOTE_DISPOSE,
+        options(nostack)
+    );
+    x0
+}
+
+// t_note_wait — wait for a note under a mask of the call's own
+// (T_NOTE_WAIT_SUSPEND: `set` the mask, `record` null, `timeout_ns` < 0), or take
+// one with no handler (T_NOTE_WAIT_TAKE: `set` a take word, `record` a TNoteRecord
+// or null, `timeout_ns` < 0 for none and 0 to poll).
+//
+// Returns 0 on a take. -T_E_INTR when a caught note outside the wait's set ran its
+// handler or is about to; -T_E_AGAIN when the timeout passed; -T_E_INVAL for a form
+// or word it does not name; -T_E_FAULT for a bad `record`, and the note stays queued.
+//
+// Safety: `record` is either null OR points to a writable TNoteRecord in user-VA
+// memory.
+#[inline(always)]
+pub unsafe fn t_note_wait(how: u64, set: u64, record: *mut TNoteRecord, timeout_ns: i64) -> i64 {
+    let mut x0: i64 = how as i64;
+    asm!(
+        "svc #0",
+        inlateout("x0") x0,
+        in("x1") set,
+        in("x2") record as u64,
+        in("x3") timeout_ns,
+        in("x8") T_SYS_NOTE_WAIT,
         options(nostack)
     );
     x0
@@ -1702,7 +1892,7 @@ pub unsafe fn t_postnote(pid: i64, name_va: *const u8, name_len: usize) -> i64 {
 pub unsafe fn t_note_mask(new_mask: u64, old_mask_out_va: *mut u64) -> i64 {
     let mut x0: i64 = new_mask as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") old_mask_out_va as u64,
         in("x8") T_SYS_NOTE_MASK,
@@ -1743,7 +1933,7 @@ pub unsafe fn t_mount(path: *const u8, path_len: usize,
                       source_spoor_fd: i64, flags: u32) -> i64 {
     let mut x0: i64 = path as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") path_len as u64,
         in("x2") source_spoor_fd,
@@ -1763,7 +1953,7 @@ pub unsafe fn t_mount(path: *const u8, path_len: usize,
 pub unsafe fn t_unmount(path: *const u8, path_len: usize) -> i64 {
     let mut x0: i64 = path as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") path_len as u64,
         in("x8") T_SYS_UNMOUNT,
@@ -1784,7 +1974,7 @@ pub unsafe fn t_unmount(path: *const u8, path_len: usize) -> i64 {
 pub unsafe fn t_chroot(spoor_fd: i64) -> i64 {
     let mut x0: i64 = spoor_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_CHROOT,
         options(nostack)
@@ -1806,7 +1996,7 @@ pub unsafe fn t_chroot(spoor_fd: i64) -> i64 {
 pub unsafe fn t_pivot_root(new_root_fd: i64) -> i64 {
     let mut x0: i64 = new_root_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_PIVOT_ROOT,
         options(nostack)
@@ -1830,7 +2020,7 @@ pub unsafe fn t_attach_9p(tx_fd: i64, rx_fd: i64, aname: *const u8, aname_len: u
                           n_uname: u64, flags: u64) -> i64 {
     let mut x0: i64 = tx_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") rx_fd as u64,
         in("x2") aname as u64,
@@ -1885,7 +2075,7 @@ pub unsafe fn t_attach_9p_srv(srv_fd: i64, aname: *const u8, aname_len: usize,
                               n_uname: u64, flags: u64) -> i64 {
     let mut x0: i64 = srv_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") aname as u64,
         in("x2") aname_len as u64,
@@ -1899,7 +2089,7 @@ pub unsafe fn t_attach_9p_srv(srv_fd: i64, aname: *const u8, aname_len: usize,
 
 // t_torpor_wait — futex-style wait-on-address.
 //   addr_va    user-VA pointer to a 4-byte-aligned u32 (the futex word)
-//   expected   compared under the kernel `torpor_lock` -- mismatch =>
+//   expected   compared under the kernel's bucket lock -- mismatch =>
 //              return 0 immediately (value already changed)
 //   timeout_us see T_TORPOR_TIMEOUT_INDEFINITE / T_TORPOR_MAX_TIMEOUT_US
 //
@@ -1916,7 +2106,7 @@ pub unsafe fn t_attach_9p_srv(srv_fd: i64, aname: *const u8, aname_len: usize,
 pub unsafe fn t_torpor_wait(addr_va: *const u32, expected: u32, timeout_us: i64) -> i64 {
     let mut x0: i64 = addr_va as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") expected as u64,
         in("x2") timeout_us as u64,
@@ -1939,7 +2129,7 @@ pub unsafe fn t_torpor_wait(addr_va: *const u32, expected: u32, timeout_us: i64)
 pub unsafe fn t_torpor_wake(addr_va: *const u32, count: u32) -> i64 {
     let mut x0: i64 = addr_va as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") count as u64,
         in("x8") T_SYS_TORPOR_WAKE,
@@ -1976,7 +2166,7 @@ pub unsafe fn t_thread_spawn(entry_va: u64, sp_va: u64, arg: u64, tls_va: u64,
                             ptid_va: u64) -> i64 {
     let mut x0: i64 = entry_va as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") sp_va,
         in("x2") arg,
@@ -2001,7 +2191,7 @@ pub unsafe fn t_thread_spawn(entry_va: u64, sp_va: u64, arg: u64, tls_va: u64,
 pub unsafe fn t_set_tid_address(tidptr: *mut u32) -> i64 {
     let mut x0: i64 = tidptr as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_SET_TID_ADDRESS,
         options(nostack)
@@ -2017,7 +2207,7 @@ pub unsafe fn t_set_tid_address(tidptr: *mut u32) -> i64 {
 #[inline(always)]
 pub unsafe fn t_thread_exit() -> ! {
     asm!(
-        "svc #0",
+        svc_noreturn!(),
         in("x8") T_SYS_THREAD_EXIT,
         options(nostack, noreturn)
     );
@@ -2031,7 +2221,7 @@ pub unsafe fn t_thread_exit() -> ! {
 pub unsafe fn t_close(fd: i64) -> i64 {
     let mut x0: i64 = fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_CLOSE,
         options(nostack)
@@ -2059,7 +2249,7 @@ pub unsafe fn t_close(fd: i64) -> i64 {
 pub unsafe fn t_mlockall(flags: u64) -> i64 {
     let mut x0: i64 = flags as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_MLOCKALL,
         options(nostack)
@@ -2094,7 +2284,7 @@ pub unsafe fn t_mlockall(flags: u64) -> i64 {
 pub unsafe fn t_set_dumpable(dumpable: u64) -> i64 {
     let mut x0: i64 = dumpable as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_SET_DUMPABLE,
         options(nostack)
@@ -2113,7 +2303,7 @@ pub unsafe fn t_set_dumpable(dumpable: u64) -> i64 {
 pub unsafe fn t_set_traceable(traceable: u64) -> i64 {
     let mut x0: i64 = traceable as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_SET_TRACEABLE,
         options(nostack)
@@ -2137,7 +2327,7 @@ pub unsafe fn t_set_traceable(traceable: u64) -> i64 {
 pub unsafe fn t_explicit_bzero(buf: *mut u8, len: usize) -> i64 {
     let mut x0: i64 = buf as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") len as u64,
         in("x8") T_SYS_EXPLICIT_BZERO,
@@ -2167,7 +2357,7 @@ pub unsafe fn t_explicit_bzero(buf: *mut u8, len: usize) -> i64 {
 pub unsafe fn t_getrandom(buf: *mut u8, len: usize, flags: u64) -> i64 {
     let mut x0: i64 = buf as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") len as u64,
         in("x2") flags,
@@ -2243,7 +2433,7 @@ pub const T_SRV_PEER_FLAG_CONSOLE_OWNER: u32 = 1 << 1;
 pub unsafe fn t_srv_accept(service_handle: i64) -> i64 {
     let mut x0: i64 = service_handle;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_SRV_ACCEPT,
         options(nostack)
@@ -2278,13 +2468,86 @@ pub unsafe fn t_srv_accept(service_handle: i64) -> i64 {
 pub unsafe fn t_srv_peer(connection_handle: i64, out: *mut TSrvPeerInfo) -> i64 {
     let mut x0: i64 = connection_handle;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") out as u64,
         in("x8") T_SYS_SRV_PEER,
         options(nostack)
     );
     x0
+}
+
+/// The memory account call, docs/SHARED-MEMORY-ACCOUNTING.md section 13. `rec` carries
+/// the record both ways. Returns 0 or a negated errno.
+///
+/// # Safety
+/// `rec` must be valid for `rec_size` bytes of reads and writes.
+#[inline(always)]
+pub unsafe fn t_account(handle: i64, op: u64, rec: *mut u8, rec_size: u64) -> i64 {
+    let mut x0: i64 = handle;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") op,
+        in("x2") rec as u64,
+        in("x3") rec_size,
+        in("x8") T_SYS_ACCOUNT,
+        options(nostack)
+    );
+    x0
+}
+
+/// Reads the account `handle` names into `q`, with `expected` its incarnation, or the
+/// caller's own with `ACCOUNT_SELF` and 0. Returns 0 or a negated errno.
+pub fn t_account_query_of(handle: i32, expected: u64, q: &mut account::AccountQuery) -> i64 {
+    let size = core::mem::size_of::<account::AccountQuery>();
+    *q = account::AccountQuery::default();
+    q.h.version = account::ACCOUNT_VERSION;
+    q.h.size = size as u32;
+    q.h.incarnation = expected;
+    let rec = q as *mut account::AccountQuery as *mut u8;
+    // SAFETY: rec is the whole of an exclusively borrowed record of that size.
+    unsafe { t_account(handle as i64, account::ACCOUNT_QUERY as u64, rec, size as u64) }
+}
+
+/// Reads the caller's own account into `q`. Returns 0 or a negated errno.
+pub fn t_account_query(q: &mut account::AccountQuery) -> i64 {
+    t_account_query_of(account::ACCOUNT_SELF, 0, q)
+}
+
+/// Makes a child of the account `parent` names, with `expected` its incarnation, or of the
+/// caller's own with `ACCOUNT_SELF` and 0. Returns the child's control handle or a negated
+/// errno, and writes its incarnation to `created`.
+pub fn t_account_child(parent: i32, expected: u64, created: &mut u64) -> i64 {
+    let size = core::mem::size_of::<account::AccountChildRec>();
+    let mut r = account::AccountChildRec::default();
+    r.h.version = account::ACCOUNT_VERSION;
+    r.h.size = size as u32;
+    r.h.incarnation = expected;
+    let rec = &mut r as *mut account::AccountChildRec as *mut u8;
+    // SAFETY: rec is the whole of a local record of that size.
+    let h = unsafe { t_account(parent as i64, account::ACCOUNT_CHILD as u64, rec, size as u64) };
+    if h >= 0 {
+        *created = r.created;
+    }
+    h
+}
+
+/// Replaces the limit vector of the account a control handle names, whose incarnation is
+/// `expected`. Returns 0 or a negated errno.
+pub fn t_account_set_limits(
+    handle: i32,
+    expected: u64,
+    limit: &[u64; account::ACCOUNT_CLASSES],
+) -> i64 {
+    let size = core::mem::size_of::<account::AccountLimitsRec>();
+    let mut r = account::AccountLimitsRec { limit: *limit, ..Default::default() };
+    r.h.version = account::ACCOUNT_VERSION;
+    r.h.size = size as u32;
+    r.h.incarnation = expected;
+    let rec = &mut r as *mut account::AccountLimitsRec as *mut u8;
+    // SAFETY: rec is the whole of a local record of that size.
+    unsafe { t_account(handle as i64, account::ACCOUNT_SET_LIMITS as u64, rec, size as u64) }
 }
 
 // =============================================================================
@@ -2317,7 +2580,7 @@ pub unsafe fn t_spawn_with_perms(name: *const u8, name_len: usize,
                                  cap_mask: u64, perm_flags: u64) -> i64 {
     let mut x0: i64 = name as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") name_len as u64,
         in("x2") fds as u64,
@@ -2346,7 +2609,7 @@ pub unsafe fn t_spawn_with_perms(name: *const u8, name_len: usize,
 pub unsafe fn t_cap_grant(cap_mask: u64, target_stripes: u64) -> i64 {
     let mut x0: i64 = cap_mask as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") target_stripes,
         in("x8") T_SYS_CAP_GRANT,
@@ -2364,7 +2627,7 @@ pub unsafe fn t_cap_grant(cap_mask: u64, target_stripes: u64) -> i64 {
 pub unsafe fn t_cap_use(cap_mask: u64) -> i64 {
     let mut x0: i64 = cap_mask as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_CAP_USE,
         options(nostack)
@@ -2389,7 +2652,7 @@ pub unsafe fn t_cap_grant_clearance(
 ) -> i64 {
     let mut x0: i64 = cap_mask as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") target_stripes,
         in("x2") valid_for_ns,
@@ -2422,7 +2685,7 @@ pub unsafe fn t_cap_grant_imperium(
 ) -> i64 {
     let mut x0: i64 = cap_mask as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") target_stripes,
         in("x2") valid_for_ns,
@@ -2453,7 +2716,7 @@ pub unsafe fn t_cap_grant_imperium(
 pub unsafe fn t_burrow_attach(length: u64) -> i64 {
     let mut x0: i64 = length as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_BURROW_ATTACH,
         options(nostack)
@@ -2483,7 +2746,7 @@ pub unsafe fn t_burrow_attach(length: u64) -> i64 {
 pub unsafe fn t_burrow_detach(vaddr: u64, length: u64) -> i64 {
     let mut x0: i64 = vaddr as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") length,
         in("x8") T_SYS_BURROW_DETACH,
@@ -2510,7 +2773,7 @@ pub unsafe fn t_burrow_detach(vaddr: u64, length: u64) -> i64 {
 pub unsafe fn t_burrow_attach_lazy(length: u64) -> i64 {
     let mut x0: i64 = length as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         // CL-4: the dispatch also accepts the Linux 6-arg anon-mmap shape
         // (length in x1 when x0 == 0), so x1 must not be left holding whatever
@@ -2534,7 +2797,7 @@ pub unsafe fn t_burrow_attach_lazy(length: u64) -> i64 {
 pub unsafe fn t_burrow_decommit(vaddr: u64, length: u64) -> i64 {
     let mut x0: i64 = vaddr as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") length,
         in("x8") T_SYS_BURROW_DECOMMIT,
@@ -2556,7 +2819,7 @@ pub unsafe fn t_burrow_decommit(vaddr: u64, length: u64) -> i64 {
 pub unsafe fn t_burrow_reserve(length: u64, prot: u64, align_log2: u64) -> i64 {
     let mut x0: i64 = length as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") prot,
         in("x2") align_log2,
@@ -2578,7 +2841,7 @@ pub unsafe fn t_burrow_reserve(length: u64, prot: u64, align_log2: u64) -> i64 {
 pub unsafe fn t_burrow_protect(vaddr: u64, length: u64, prot: u64, flags: u64) -> i64 {
     let mut x0: i64 = vaddr as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") length,
         in("x2") prot,
@@ -2592,12 +2855,12 @@ pub unsafe fn t_burrow_protect(vaddr: u64, length: u64, prot: u64, flags: u64) -
 // t_loom_setup — create a Loom ring with `entries` SQ slots; the kernel maps the
 // SQ/CQ Burrow into this Proc and fills the `struct loom_params` at `params_va`
 // with the ring geometry (ring_va + region offsets/sizes). Returns the loom_fd
-// (>= 0) or -1. Backs t::loom::Ring::setup (Loom-6d).
+// (>= 0) or a negated errno (LOOM.md 8.2a). Backs t::loom::Ring::setup (Loom-6d).
 #[inline(always)]
 pub unsafe fn t_loom_setup(entries: u64, params_va: u64) -> i64 {
     let mut x0: i64 = entries as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") params_va,
         in("x8") T_SYS_LOOM_SETUP,
@@ -2608,12 +2871,13 @@ pub unsafe fn t_loom_setup(entries: u64, params_va: u64) -> i64 {
 
 // t_loom_register — install fixed handles (op = 0) or pin buffers (op = 1) for a
 // ring. `arg_va` points at `nargs` elements (u32 fd indices, or struct
-// loom_buf_reg). Returns 0 / -1. Backs t::loom::Ring::register_*.
+// loom_buf_reg). Returns 0 or a negated errno: -EBADF when `fd` names no ring
+// (LOOM.md 8.2a). Backs t::loom::Ring::register_*.
 #[inline(always)]
 pub unsafe fn t_loom_register(loom_fd: u64, op: u64, arg_va: u64, nargs: u64) -> i64 {
     let mut x0: i64 = loom_fd as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") op,
         in("x2") arg_va,
@@ -2626,12 +2890,14 @@ pub unsafe fn t_loom_register(loom_fd: u64, op: u64, arg_va: u64, nargs: u64) ->
 
 // t_loom_enter — consume up to `to_submit` queued SQEs, then block until at least
 // `min_complete` CQEs are available (unless LOOM_ENTER_NONBLOCK in `flags`).
-// Returns the SQEs consumed (>= 0) or -1. Backs t::loom::Ring::enter.
+// Returns the SQEs consumed (>= 0) or a negated errno: -EBADF when `fd` names
+// no ring (LOOM.md 8.2a).
+// Backs t::loom::Ring::enter.
 #[inline(always)]
 pub unsafe fn t_loom_enter(loom_fd: u64, to_submit: u64, min_complete: u64, flags: u64) -> i64 {
     let mut x0: i64 = loom_fd as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") to_submit,
         in("x2") min_complete,
@@ -2662,7 +2928,7 @@ pub unsafe fn t_loom_enter(loom_fd: u64, to_submit: u64, min_complete: u64, flag
 pub unsafe fn t_walk_open(spoor_fd: i64, name: *const u8, name_len: usize, omode: u32) -> i64 {
     let mut x0: i64 = spoor_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") name as u64,
         in("x2") name_len as u64,
@@ -2683,7 +2949,7 @@ pub unsafe fn t_walk_open(spoor_fd: i64, name: *const u8, name_len: usize, omode
 pub unsafe fn t_open(start_fd: i64, path: *const u8, path_len: usize, omode: u32) -> i64 {
     let mut x0: i64 = start_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") path as u64,
         in("x2") path_len as u64,
@@ -2700,7 +2966,7 @@ pub unsafe fn t_open(start_fd: i64, path: *const u8, path_len: usize, omode: u32
 pub unsafe fn t_chdir(path: *const u8, path_len: usize) -> i64 {
     let mut x0: i64 = path as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") path_len as u64,
         in("x8") T_SYS_CHDIR,
@@ -2716,7 +2982,7 @@ pub unsafe fn t_chdir(path: *const u8, path_len: usize) -> i64 {
 pub unsafe fn t_getcwd(buf: *mut u8, buf_len: usize) -> i64 {
     let mut x0: i64 = buf as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") buf_len as u64,
         in("x8") T_SYS_GETCWD,
@@ -2736,7 +3002,7 @@ pub unsafe fn t_getcwd(buf: *mut u8, buf_len: usize) -> i64 {
 pub unsafe fn t_fd2path(fd: i32, buf: *mut u8, buf_len: usize) -> i64 {
     let mut x0: i64 = fd as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") buf as u64,
         in("x2") buf_len as u64,
@@ -2759,7 +3025,7 @@ pub unsafe fn t_fd2path(fd: i32, buf: *mut u8, buf_len: usize) -> i64 {
 pub unsafe fn t_fd_devclass(fd: i32) -> i64 {
     let mut x0: i64 = fd as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_FD_DEVCLASS,
         options(nostack)
@@ -2785,14 +3051,14 @@ pub fn stdout_is_terminal() -> bool {
 #[inline(always)]
 pub unsafe fn t_getpid() -> i64 {
     let mut x0: i64 = 0;
-    asm!("svc #0", inlateout("x0") x0, in("x8") T_SYS_GETPID, options(nostack));
+    asm!(svc!(), inlateout("x0") x0, in("x8") T_SYS_GETPID, options(nostack));
     x0
 }
 
 #[inline(always)]
 pub unsafe fn t_getuid() -> i64 {
     let mut x0: i64 = 0;
-    asm!("svc #0", inlateout("x0") x0, in("x8") T_SYS_GETUID, options(nostack));
+    asm!(svc!(), inlateout("x0") x0, in("x8") T_SYS_GETUID, options(nostack));
     x0
 }
 
@@ -2804,14 +3070,14 @@ pub unsafe fn t_getuid() -> i64 {
 #[inline(always)]
 pub unsafe fn t_setsid() -> i64 {
     let mut x0: i64 = 0;
-    asm!("svc #0", inlateout("x0") x0, in("x8") T_SYS_SETSID, options(nostack));
+    asm!(svc!(), inlateout("x0") x0, in("x8") T_SYS_SETSID, options(nostack));
     x0
 }
 
 #[inline(always)]
 pub unsafe fn t_setpgid(pid: i64, pgid: i64) -> i64 {
     let mut x0: i64 = pid;
-    asm!("svc #0", inlateout("x0") x0, in("x1") pgid, in("x8") T_SYS_SETPGID,
+    asm!(svc!(), inlateout("x0") x0, in("x1") pgid, in("x8") T_SYS_SETPGID,
          options(nostack));
     x0
 }
@@ -2819,21 +3085,21 @@ pub unsafe fn t_setpgid(pid: i64, pgid: i64) -> i64 {
 #[inline(always)]
 pub unsafe fn t_getpgid(pid: i64) -> i64 {
     let mut x0: i64 = pid;
-    asm!("svc #0", inlateout("x0") x0, in("x8") T_SYS_GETPGID, options(nostack));
+    asm!(svc!(), inlateout("x0") x0, in("x8") T_SYS_GETPGID, options(nostack));
     x0
 }
 
 #[inline(always)]
 pub unsafe fn t_getsid(pid: i64) -> i64 {
     let mut x0: i64 = pid;
-    asm!("svc #0", inlateout("x0") x0, in("x8") T_SYS_GETSID, options(nostack));
+    asm!(svc!(), inlateout("x0") x0, in("x8") T_SYS_GETSID, options(nostack));
     x0
 }
 
 #[inline(always)]
 pub unsafe fn t_getgid() -> i64 {
     let mut x0: i64 = 0;
-    asm!("svc #0", inlateout("x0") x0, in("x8") T_SYS_GETGID, options(nostack));
+    asm!(svc!(), inlateout("x0") x0, in("x8") T_SYS_GETGID, options(nostack));
     x0
 }
 
@@ -2844,7 +3110,7 @@ pub unsafe fn t_getgid() -> i64 {
 #[inline(always)]
 pub unsafe fn t_pty_register(op: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     let mut x0: i64 = op as i64;
-    asm!("svc #0", inlateout("x0") x0, in("x1") a1, in("x2") a2, in("x3") a3,
+    asm!(svc!(), inlateout("x0") x0, in("x1") a1, in("x2") a2, in("x3") a3,
          in("x8") T_SYS_PTY_REGISTER, options(nostack));
     x0
 }
@@ -2855,7 +3121,7 @@ pub unsafe fn t_pty_register(op: u64, a1: u64, a2: u64, a3: u64) -> i64 {
 #[inline(always)]
 pub unsafe fn t_tty_signal(pts_id: u64, sig_class: u64) -> i64 {
     let mut x0: i64 = pts_id as i64;
-    asm!("svc #0", inlateout("x0") x0, in("x1") sig_class,
+    asm!(svc!(), inlateout("x0") x0, in("x1") sig_class,
          in("x8") T_SYS_TTY_SIGNAL, options(nostack));
     x0
 }
@@ -2865,7 +3131,7 @@ pub unsafe fn t_tty_signal(pts_id: u64, sig_class: u64) -> i64 {
 #[inline(always)]
 pub unsafe fn t_tty_acquire(slave_fd: i64) -> i64 {
     let mut x0: i64 = slave_fd;
-    asm!("svc #0", inlateout("x0") x0, in("x8") T_SYS_TTY_ACQUIRE,
+    asm!(svc!(), inlateout("x0") x0, in("x8") T_SYS_TTY_ACQUIRE,
          options(nostack));
     x0
 }
@@ -2874,7 +3140,7 @@ pub unsafe fn t_tty_acquire(slave_fd: i64) -> i64 {
 #[inline(always)]
 pub unsafe fn t_tty_set_fg(fd: i64, pgid: u64) -> i64 {
     let mut x0: i64 = fd;
-    asm!("svc #0", inlateout("x0") x0, in("x1") pgid,
+    asm!(svc!(), inlateout("x0") x0, in("x1") pgid,
          in("x8") T_SYS_TTY_SET_FG, options(nostack));
     x0
 }
@@ -2882,7 +3148,7 @@ pub unsafe fn t_tty_set_fg(fd: i64, pgid: u64) -> i64 {
 #[inline(always)]
 pub unsafe fn t_tty_get_fg(fd: i64) -> i64 {
     let mut x0: i64 = fd;
-    asm!("svc #0", inlateout("x0") x0, in("x8") T_SYS_TTY_GET_FG,
+    asm!(svc!(), inlateout("x0") x0, in("x8") T_SYS_TTY_GET_FG,
          options(nostack));
     x0
 }
@@ -2893,7 +3159,7 @@ pub unsafe fn t_tty_get_fg(fd: i64) -> i64 {
 #[inline(always)]
 pub unsafe fn t_tty_cont(fd: i64, pgid: u64) -> i64 {
     let mut x0: i64 = fd;
-    asm!("svc #0", inlateout("x0") x0, in("x1") pgid,
+    asm!(svc!(), inlateout("x0") x0, in("x1") pgid,
          in("x8") T_SYS_TTY_CONT, options(nostack));
     x0
 }
@@ -2906,7 +3172,7 @@ pub unsafe fn t_tty_cont(fd: i64, pgid: u64) -> i64 {
 pub unsafe fn t_clock_gettime(clk_id: u64, ts_va: u64) -> i64 {
     let mut x0: i64 = clk_id as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") ts_va,
         in("x8") T_SYS_CLOCK_GETTIME,
@@ -2924,7 +3190,7 @@ pub unsafe fn t_clock_gettime(clk_id: u64, ts_va: u64) -> i64 {
 pub unsafe fn t_clock_settime(clk_id: u64, ts_va: u64) -> i64 {
     let mut x0: i64 = clk_id as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") ts_va,
         in("x8") T_SYS_CLOCK_SETTIME,
@@ -2941,7 +3207,7 @@ pub unsafe fn t_clock_settime(clk_id: u64, ts_va: u64) -> i64 {
 pub unsafe fn t_weft_share(ring_va: u64, ring_size: u64) -> i64 {
     let mut x0: i64 = ring_va as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") ring_size,
         in("x8") T_SYS_WEFT_SHARE,
@@ -2960,7 +3226,7 @@ pub unsafe fn t_weft_share(ring_va: u64, ring_size: u64) -> i64 {
 pub unsafe fn t_weft_unshare(share_id: u64) -> i64 {
     let mut x0: i64 = share_id as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_WEFT_UNSHARE,
         options(nostack)
@@ -2981,10 +3247,9 @@ pub unsafe fn t_weft_unshare(share_id: u64) -> i64 {
 // the only way it returns is by FAILING, and then the caller is completely
 // intact and the value is a real -errno.
 //
-// Notable errors: -T_E_NOENT / -T_E_ACCES (the path did not resolve),
-// -T_E_INVAL (not a loadable static ELF -- POSIX would say ENOEXEC; see the
-// SYS_EXECVE ABI note), -T_E_AGAIN (this Proc has more than one live thread,
-// which v1.0 refuses rather than half-serves).
+// Notable errors: -T_E_NOENT / -T_E_ACCES (the path did not resolve, or I-12 or the NX rule
+// refuses the image),
+// -T_E_NOEXEC (not a runnable image), -T_E_LIBBAD (its interpreter is not).
 //
 // The environment is NOT passed: it is the per-Proc /env device, which survives
 // exec on its own.
@@ -2992,7 +3257,7 @@ pub unsafe fn t_weft_unshare(share_id: u64) -> i64 {
 pub unsafe fn t_execve(path: &[u8], argv_data: &[u8], argc: u64) -> i64 {
     let mut x0: i64 = path.as_ptr() as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") path.len() as u64,
         in("x2") argv_data.as_ptr() as u64,
@@ -3013,7 +3278,7 @@ pub unsafe fn t_execve(path: &[u8], argv_data: &[u8], argc: u64) -> i64 {
 pub unsafe fn t_weft_map(data_fd: u64, hint_va: u64) -> i64 {
     let mut x0: i64 = data_fd as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") hint_va,
         in("x8") T_SYS_WEFT_MAP,
@@ -3034,7 +3299,7 @@ pub unsafe fn t_walk_create(parent_fd: i64, name: *const u8, name_len: usize,
                             omode: u32, perm: u32) -> i64 {
     let mut x0: i64 = parent_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") name as u64,
         in("x2") name_len as u64,
@@ -3060,7 +3325,7 @@ pub unsafe fn t_open_create(start_fd: i64, path: *const u8, path_len: usize,
                             omode: u32, perm: u32) -> i64 {
     let mut x0: i64 = start_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") path as u64,
         in("x2") path_len as u64,
@@ -3082,7 +3347,7 @@ pub unsafe fn t_open_create(start_fd: i64, path: *const u8, path_len: usize,
 pub unsafe fn t_console_open() -> i64 {
     let mut x0: i64;
     asm!(
-        "svc #0",
+        svc!(),
         lateout("x0") x0,
         in("x8") T_SYS_CONSOLE_OPEN,
         options(nostack)
@@ -3097,7 +3362,7 @@ pub unsafe fn t_console_open() -> i64 {
 pub unsafe fn t_console_episode(op: u64) -> i64 {
     let mut x0: i64 = op as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_CONSOLE_EPISODE,
         options(nostack)
@@ -3105,13 +3370,14 @@ pub unsafe fn t_console_episode(op: u64) -> i64 {
     x0
 }
 
-// t_fsync — durability barrier on `fd` (KOBJ_SPOOR, RIGHT_WRITE). datasync 0 =
+// t_fsync — durability barrier on `fd` (KOBJ_SPOOR, RIGHT_READ or RIGHT_WRITE;
+// a navigation handle syncs too). datasync 0 =
 // full, non-zero = data only. Returns 0 / -1. FS-mutation foundation (§9.2).
 #[inline(always)]
 pub unsafe fn t_fsync(fd: i64, datasync: u32) -> i64 {
     let mut x0: i64 = fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") datasync as u64,
         in("x8") T_SYS_FSYNC,
@@ -3129,7 +3395,7 @@ pub unsafe fn t_fsync(fd: i64, datasync: u32) -> i64 {
 pub unsafe fn t_readdir(fd: i64, buf: *mut u8, buf_len: usize) -> i64 {
     let mut x0: i64 = fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") buf as u64,
         in("x2") buf_len as u64,
@@ -3149,7 +3415,7 @@ pub unsafe fn t_rename(olddir_fd: i64, oldname: *const u8, oldname_len: usize,
                        newdir_fd: i64, newname: *const u8, newname_len: usize) -> i64 {
     let mut x0: i64 = olddir_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") oldname as u64,
         in("x2") oldname_len as u64,
@@ -3170,7 +3436,7 @@ pub unsafe fn t_rename(olddir_fd: i64, oldname: *const u8, oldname_len: usize,
 pub unsafe fn t_unlink(parent_fd: i64, name: *const u8, name_len: usize, flags: u32) -> i64 {
     let mut x0: i64 = parent_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") name as u64,
         in("x2") name_len as u64,
@@ -3190,7 +3456,7 @@ pub unsafe fn t_unlink(parent_fd: i64, name: *const u8, name_len: usize, flags: 
 pub unsafe fn t_lseek(spoor_fd: i64, offset: i64, whence: u32) -> i64 {
     let mut x0: i64 = spoor_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") offset,
         in("x2") whence as u64,
@@ -3209,7 +3475,7 @@ pub unsafe fn t_lseek(spoor_fd: i64, offset: i64, whence: u32) -> i64 {
 pub unsafe fn t_pread(spoor_fd: i64, buf: *mut u8, len: usize, off: i64) -> i64 {
     let mut x0: i64 = spoor_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") buf as u64,
         in("x2") len as u64,
@@ -3227,7 +3493,7 @@ pub unsafe fn t_pread(spoor_fd: i64, buf: *mut u8, len: usize, off: i64) -> i64 
 pub unsafe fn t_pwrite(spoor_fd: i64, buf: *const u8, len: usize, off: i64) -> i64 {
     let mut x0: i64 = spoor_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") buf as u64,
         in("x2") len as u64,
@@ -3250,7 +3516,7 @@ pub unsafe fn t_pwrite(spoor_fd: i64, buf: *const u8, len: usize, off: i64) -> i
 pub unsafe fn t_jit_create(length: u64, out_va: u64) -> i64 {
     let mut x0: i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") length => x0,
         in("x1") out_va,
         in("x8") T_SYS_JIT_CREATE,
@@ -3273,7 +3539,7 @@ pub unsafe fn t_jit_create(length: u64, out_va: u64) -> i64 {
 pub unsafe fn t_jit_create_sealed(src_va: u64, length: u64, out_va: u64) -> i64 {
     let mut x0: i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") src_va => x0,
         in("x1") length,
         in("x2") out_va,
@@ -3293,7 +3559,7 @@ pub unsafe fn t_jit_create_sealed(src_va: u64, length: u64, out_va: u64) -> i64 
 pub unsafe fn t_jit_destroy(writer_va: u64) -> i64 {
     let mut x0: i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") writer_va => x0,
         in("x8") T_SYS_JIT_DESTROY,
         options(nostack)
@@ -3312,7 +3578,7 @@ pub unsafe fn t_jit_destroy(writer_va: u64) -> i64 {
 pub unsafe fn t_icache_sync(vaddr: u64, length: u64) -> i64 {
     let mut x0: i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") vaddr => x0,
         in("x1") length,
         in("x8") T_SYS_ICACHE_SYNC,
@@ -3330,7 +3596,7 @@ pub fn t_icache_sync_space() -> i64 {
     let mut x0: i64;
     unsafe {
         asm!(
-            "svc #0",
+            svc!(),
             lateout("x0") x0,
             in("x8") T_SYS_ICACHE_SYNC_SPACE,
             options(nostack)
@@ -3347,7 +3613,7 @@ pub fn t_yield() -> i64 {
     let mut x0: i64;
     unsafe {
         asm!(
-            "svc #0",
+            svc!(),
             lateout("x0") x0,
             in("x8") T_SYS_YIELD,
             options(nostack)
@@ -3368,7 +3634,7 @@ pub fn t_yield() -> i64 {
 pub unsafe fn t_stat_path(path: *const u8, path_len: usize, stat_va: *mut u8) -> i64 {
     let mut x0: i64 = path as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") path_len as u64,
         in("x2") stat_va as u64,
@@ -3389,7 +3655,7 @@ pub unsafe fn t_stat_path(path: *const u8, path_len: usize, stat_va: *mut u8) ->
 pub unsafe fn t_fstat(spoor_fd: i64, stat_va: *mut u8) -> i64 {
     let mut x0: i64 = spoor_fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") stat_va as u64,
         in("x8") T_SYS_FSTAT,
@@ -3409,7 +3675,7 @@ pub unsafe fn t_fstat(spoor_fd: i64, stat_va: *mut u8) -> i64 {
 pub unsafe fn t_wstat(fd: i64, valid: u32, mode: u32, uid: u32, gid: u32) -> i64 {
     let mut x0: i64 = fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") valid as u64,
         in("x2") mode as u64,
@@ -3432,7 +3698,7 @@ pub unsafe fn t_wstat(fd: i64, valid: u32, mode: u32, uid: u32, gid: u32) -> i64
 pub unsafe fn t_wstat_times(fd: i64, valid: u32, times_va: u64) -> i64 {
     let mut x0: i64 = fd;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") valid as u64,
         in("x2") 0u64,
@@ -3449,7 +3715,7 @@ pub unsafe fn t_wstat_times(fd: i64, valid: u32, times_va: u64) -> i64 {
 // t_spawn_full_argv — combined-spawn primitive with argv pass-through.
 // Subsumes every earlier SYS_SPAWN_* surface. Reads the calling Proc's
 // 80-byte `TSpawnArgs` struct at `req_va` and rfork-execs a fresh child.
-// Returns the child's pid (positive) on success, -1 on any rejection
+// Returns the child's pid (positive) on success, a -T_E_* on any rejection
 // (see SYS_SPAWN_FULL_ARGV kernel header for the full list).
 //
 // Backs t::process::Command::spawn (U-2d).
@@ -3457,7 +3723,7 @@ pub unsafe fn t_wstat_times(fd: i64, valid: u32, times_va: u64) -> i64 {
 pub unsafe fn t_spawn_full_argv(req_va: *const TSpawnArgs) -> i64 {
     let mut x0: i64 = req_va as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x8") T_SYS_SPAWN_FULL_ARGV,
         options(nostack)
@@ -3501,7 +3767,7 @@ pub const T_WAIT_STATUS_CONTINUED: i32 = 0xffff;
 pub unsafe fn t_wait_pid_for(want_pid: i32, flags: i32, status_out: *mut i32) -> i64 {
     let mut x0: i64 = want_pid as i64;
     asm!(
-        "svc #0",
+        svc!(),
         inlateout("x0") x0,
         in("x1") flags as i64,
         in("x2") status_out as i64,
@@ -3577,6 +3843,7 @@ pub fn virtio_rmb() {
 // ENTRY(_start) in usr/scripts/aarch64-userspace.ld keeps _start as a
 // liveness root, so the linker pulls this symbol from libthyla-rs.rlib
 // even though no Rust code references it directly.
+#[cfg(not(feature = "host-test"))]
 global_asm!(
     ".section .text._start, \"ax\"",
     ".globl _start",
@@ -3632,6 +3899,7 @@ global_asm!(
 //
 // Returns the child's pid to the parent, or a negative errno. Never returns
 // in the child.
+#[cfg(not(feature = "host-test"))]
 global_asm!(
     ".section .text.__thyla_rfork_spawn, \"ax\"",
     ".globl __thyla_rfork_spawn",
@@ -3705,6 +3973,19 @@ extern "C" {
     fn rs_main() -> i64;
 }
 
+// What the program and the assembly above provide in a real image.
+#[cfg(feature = "host-test")]
+mod host_test_symbols {
+    #[no_mangle]
+    extern "C" fn rs_main() -> i64 {
+        -38
+    }
+    #[no_mangle]
+    extern "C" fn __thyla_rfork_spawn() -> i64 {
+        -38
+    }
+}
+
 #[no_mangle]
 unsafe extern "C" fn __libthyla_rt_start(argc: usize, argv: *const *const u8) -> i64 {
     RT_ARGC.store(argc, Ordering::Release);
@@ -3716,14 +3997,10 @@ unsafe extern "C" fn __libthyla_rt_start(argc: usize, argv: *const *const u8) ->
     // A native Proc resets note_mask to 0 at exec, so a plain SET is correct. The
     // libt (C) _start carries the identical mask for C-native bins.
     //
-    // SCOPE: the MAIN thread only. note_mask is per-thread and native thread-spawn
-    // does NOT inherit it (the kernel rfork rule), so a thread started via
-    // thread::spawn_raw begins PIPE-unmasked and would take the proc-wide pipe
-    // latch on a closed-pipe write. A spawned thread that writes pipes (or
-    // stderr, which a shell may hand over as a pipe nobody reads) masks
-    // NOTE_BIT_PIPE itself: haul does at each relay pump's entry, and the Go
-    // runtime per-M in minit. The other spawners are benchmarks and torture
-    // tests over sockets or CPU/memory.
+    // SCOPE: note_mask is per-thread, and a thread started via thread::spawn_raw
+    // starts with its creator's mask (ARCH 7.6.2), so every thread main makes, and
+    // every thread they make, inherits this mask too. A thread that wants
+    // pipe-death unmasks NOTE_BIT_PIPE itself.
     let _ = t_note_mask(1u64 << T_NOTE_BIT_PIPE, core::ptr::null_mut());
     rs_main()
 }
@@ -3751,6 +4028,7 @@ pub(crate) fn rt_raw_args() -> (usize, *const *const u8) {
 const AT_NULL_TAG: usize = 0;
 const AT_HWCAP_TAG: usize = 16; // standard SysV AT_HWCAP (CF-4 A)
 const AT_VDSO_CLOCK_TAG: usize = 0x5654;
+const AT_STACK_BASE_TAG: usize = 0x5342;
 const VDSO_CLOCK_MAGIC: u64 = 0x5644534f4c4b3031; // "VDSOLK01"
 const VDSO_CLOCK_VERSION: u64 = 1;
 
@@ -3769,10 +4047,18 @@ struct VdsoClock {
 // thread sharing the address space observes it).
 static RT_VDSO_CLOCK: AtomicPtr<VdsoClock> = AtomicPtr::new(core::ptr::null_mut());
 
+static RT_STACK_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// The lowest usable address of the initial thread's stack, as exec mapped it, or 0 where
+/// no exec said so (a host test). A peer thread runs on another stack.
+pub fn stack_base() -> usize {
+    RT_STACK_BASE.load(Ordering::Acquire)
+}
+
 // Walk the auxv (after argv + envp on the initial stack -- the _start frame
 // gives argc + &argv[0]) once, servicing every tag we care about: AT_VDSO_CLOCK
-// (validate magic/version/freq and cache the page) and AT_HWCAP (publish
-// FEAT_LSE to the outline-atomics helpers). One walk, because the auxv is short
+// (validate magic/version/freq and cache the page), AT_HWCAP (publish
+// FEAT_LSE to the outline-atomics helpers) and AT_STACK_BASE. One walk, because the auxv is short
 // and a second pass would cost another cache-cold stride for no benefit.
 unsafe fn capture_auxv(argc: usize, argv: *const *const u8) {
     if argv.is_null() {
@@ -3803,6 +4089,7 @@ unsafe fn capture_auxv(argc: usize, argv: *const *const u8) {
                 }
             }
             AT_HWCAP_TAG => publish_have_lse_atomics(*a.add(1)),
+            AT_STACK_BASE_TAG => RT_STACK_BASE.store(*a.add(1), Ordering::Release),
             _ => {}
         }
         a = a.add(2);
@@ -3955,6 +4242,7 @@ pub(crate) fn vdso_now_pair_ns() -> Option<(u64, u64)> {
 // Required by no_std. v1.0 P4-Ic4 response: SYS_EXITS(1). Phase 5+ can
 // add a richer panic path (panic message → t_puts) via a Cargo feature
 // flag once the runtime crate matures.
+#[cfg(not(feature = "host-test"))]
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     unsafe { t_exits(1) }
@@ -4019,6 +4307,21 @@ macro_rules! eprintln {
     }};
 }
 
+// D7: explicit login-only factory role; never a fork-grantable capability.
+pub const T_SPAWN_PERM_SESSION_REGISTRY: u64 = 1 << 11;
+pub const T_SYS_SRV_REGISTRY_NEW: u64 = 134;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SrvRoute { pub name_len: u32, pub reserved: u32, pub name: [u8; 32] }
+const _: () = assert!(core::mem::size_of::<SrvRoute>() == 40);
+#[inline(always)]
+pub unsafe fn t_srv_registry_new(source: i64, routes: *const SrvRoute, count: usize, flags: u64) -> i64 {
+    let mut x0 = source;
+    asm!(svc!(), inlateout("x0") x0, in("x1") routes, in("x2") count,
+         in("x3") flags, in("x8") T_SYS_SRV_REGISTRY_NEW, options(nostack));
+    x0
+}
+
 /// Native descriptor metadata, not a lifetime pin. Returns -EBADF if absent.
 pub const T_SYS_HANDLE_FLAGS_GET: u64 = 129;
 pub const T_HANDLE_CLOSE_ON_EXEC: u64 = 1;
@@ -4031,7 +4334,7 @@ pub const T_HANDLE_STATUS_NONBLOCK: u64 = 0x400;
 pub const T_HANDLE_STATUS_APPEND: u64 = 0x800;
 pub unsafe fn t_handle_flags_get(fd: i64) -> i64 {
     let mut x0 = fd;
-    asm!("svc #0", inout("x0") x0, in("x8") T_SYS_HANDLE_FLAGS_GET,
+    asm!(svc!(), inout("x0") x0, in("x8") T_SYS_HANDLE_FLAGS_GET,
          options(nostack));
     x0
 }
@@ -4040,14 +4343,14 @@ pub const T_SYS_HANDLE_DUP_TO: u64 = 131;
 /// Set caller-local descriptor flags. Returns raw native negative errno.
 pub unsafe fn t_handle_flags_set(fd: i64, flags: u64) -> i64 {
     let mut x0 = fd as u64;
-    asm!("svc #0", inout("x0") x0, in("x1") flags,
+    asm!(svc!(), inout("x0") x0, in("x1") flags,
          in("x8") T_SYS_HANDLE_FLAGS_SET, options(nostack));
     x0 as i64
 }
 /// Atomically replace a distinct caller-local target; preserve source rights.
 pub unsafe fn t_handle_dup_to(source: i64, target: i64, flags: u64) -> i64 {
     let mut x0 = source as u64;
-    asm!("svc #0", inout("x0") x0, in("x1") target as u64, in("x2") flags,
+    asm!(svc!(), inout("x0") x0, in("x1") target as u64, in("x2") flags,
          in("x8") T_SYS_HANDLE_DUP_TO, options(nostack));
     x0 as i64
 }
@@ -4057,7 +4360,7 @@ pub const T_SYS_GETPPID: u64 = 132;
 #[inline(always)]
 pub unsafe fn t_getppid() -> i64 {
     let mut x0: i64 = 0;
-    asm!("svc #0", inlateout("x0") x0, in("x8") T_SYS_GETPPID, options(nostack));
+    asm!(svc!(), inlateout("x0") x0, in("x8") T_SYS_GETPPID, options(nostack));
     x0
 }
 pub const T_SYS_UMASK: u64 = 133;
@@ -4066,7 +4369,7 @@ pub const T_SYS_UMASK: u64 = 133;
 #[inline(always)]
 pub unsafe fn t_umask(mask: u64) -> i64 {
     let mut x0 = mask;
-    asm!("svc #0", inout("x0") x0, in("x8") T_SYS_UMASK, options(nostack));
+    asm!(svc!(), inout("x0") x0, in("x8") T_SYS_UMASK, options(nostack));
     x0 as i64
 }
 pub const T_SYS_FILE_LOCK: u64 = 137;
@@ -4101,7 +4404,7 @@ const _: () = assert!(core::mem::offset_of!(TFileLock, pid) == 24);
 pub unsafe fn t_file_lock(fd: i64, op: u64, start: u64, len: u64,
                           out: *mut TFileLock) -> i64 {
     let mut x0 = fd as u64;
-    asm!("svc #0", inout("x0") x0, in("x1") op, in("x2") start, in("x3") len,
+    asm!(svc!(), inout("x0") x0, in("x1") op, in("x2") start, in("x3") len,
          in("x4") out, in("x8") T_SYS_FILE_LOCK, options(nostack));
     x0 as i64
 }

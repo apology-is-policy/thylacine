@@ -42,18 +42,6 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
-void test_pgrp_defaults_and_inherit(void);
-void test_pgrp_setsid_semantics(void);
-void test_pgrp_setpgid_rule_matrix(void);
-void test_pgrp_zombie_reads_alive_mutations(void);
-void test_tty_note_post_gate(void);
-void test_tty_pgrp_fanout_exactly_once(void);
-void test_tty_terminate_class_gate(void);
-
-// Test-harness hooks (the test_proc.c pattern).
-extern void proc_test_link(struct Proc *p);
-extern void proc_test_unlink(struct Proc *p);
-
 static volatile u32 g_child_sid;
 static volatile u32 g_child_pgid;
 static volatile int g_child_setsid_rv;
@@ -226,7 +214,7 @@ static u32 tty_count_named(struct Proc *p, const char *name) {
     u32 idx = q->head;
     for (u32 n = 0; n < q->count; n++) {
         if (tty_streq(q->ring[idx].name, name)) found++;
-        idx = (idx + 1) % NOTE_QUEUE_DEPTH;
+        idx = (idx + 1) % NOTE_RING_SLOTS;
     }
     spin_unlock(&q->lock);
     return found;
@@ -315,7 +303,7 @@ void test_tty_terminate_class_gate(void) {
 
     // The TTY latch armed; the INTERRUPT latch untouched (per-class).
     u32 flags = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE);
-    TEST_ASSERT((flags & PROC_FLAG_TTY_TERMINATE_PENDING) != 0,
+    TEST_ASSERT((flags & PROC_FLAG_QUIT_TERMINATE_PENDING) != 0,
                 "tty terminate latch not armed");
     TEST_ASSERT((flags & PROC_FLAG_INTR_TERMINATE_PENDING) == 0,
                 "interrupt latch spuriously armed");
@@ -329,26 +317,24 @@ void test_tty_terminate_class_gate(void) {
     t->note_mask = saved_mask;
 
     // Registering a handler flips the disposition to CATCH: no terminate,
-    // both latches cleared. Unregistering does NOT re-arm (LS-5 contract).
+    // both latches cleared. Unregistering flips it back, and arms again.
     notes_set_handler(p, 0x100000u);
     spin_lock(&p->notes->lock);
     tname = notes_terminate_note_name_locked(p, NULL);
     spin_unlock(&p->notes->lock);
     TEST_ASSERT(tname == NULL, "handler-bearing Proc still terminate-pending");
     flags = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE);
-    TEST_ASSERT((flags & (PROC_FLAG_TTY_TERMINATE_PENDING |
+    TEST_ASSERT((flags & (PROC_FLAG_QUIT_TERMINATE_PENDING | PROC_FLAG_HUP_TERMINATE_PENDING |
                           PROC_FLAG_INTR_TERMINATE_PENDING)) == 0,
                 "handler registration did not clear the latches");
-    // Unregistering splits the two surfaces (the LS-5 contract): the LATCH
-    // (the lock-free wake hint) is NOT re-armed -- but the TRUTH function
-    // reports the still-queued note again, because the unregistering thread
-    // reaches its own EL0-return tail right after the syscall, where the
-    // re-evaluation legitimately terminates it (nothing drained the note).
+    // ARCH 8.8.3: the write re-reads what is pending, so the latch says what the
+    // queue says, for its own family alone, and a peer riding the note out is woken.
     notes_set_handler(p, 0u);
     flags = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE);
-    TEST_ASSERT((flags & (PROC_FLAG_TTY_TERMINATE_PENDING |
-                          PROC_FLAG_INTR_TERMINATE_PENDING)) == 0,
-                "unregister re-armed the latch");
+    TEST_ASSERT((flags & PROC_FLAG_QUIT_TERMINATE_PENDING) != 0,
+                "unregister left the queued note's latch unarmed");
+    TEST_ASSERT((flags & PROC_FLAG_INTR_TERMINATE_PENDING) == 0,
+                "unregister armed another family's latch");
     spin_lock(&p->notes->lock);
     tname = notes_terminate_note_name_locked(p, NULL);
     spin_unlock(&p->notes->lock);
@@ -367,7 +353,7 @@ void test_tty_terminate_class_gate(void) {
     spin_unlock(&w->notes->lock);
     TEST_ASSERT(tname == NULL, "tty:winch wrongly terminate-class");
     TEST_ASSERT((__atomic_load_n(&w->proc_flags, __ATOMIC_ACQUIRE) &
-                 PROC_FLAG_TTY_TERMINATE_PENDING) == 0,
+                 (PROC_FLAG_QUIT_TERMINATE_PENDING | PROC_FLAG_HUP_TERMINATE_PENDING)) == 0,
                 "winch armed the terminate latch");
 
     // `interrupt` still terminates + arms ITS latch only (regression +
@@ -382,7 +368,7 @@ void test_tty_terminate_class_gate(void) {
     flags = __atomic_load_n(&w->proc_flags, __ATOMIC_ACQUIRE);
     TEST_ASSERT((flags & PROC_FLAG_INTR_TERMINATE_PENDING) != 0,
                 "interrupt latch not armed");
-    TEST_ASSERT((flags & PROC_FLAG_TTY_TERMINATE_PENDING) == 0,
+    TEST_ASSERT((flags & (PROC_FLAG_QUIT_TERMINATE_PENDING | PROC_FLAG_HUP_TERMINATE_PENDING)) == 0,
                 "interrupt armed the tty latch");
 
     pgrp_drop_linked(w);

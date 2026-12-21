@@ -49,6 +49,7 @@
 #include <thylacine/spoor.h>
 #include <thylacine/territory.h>
 #include <thylacine/types.h>
+#include <thylacine/visibility.h>
 
 #include "../mm/slub.h"
 
@@ -147,9 +148,11 @@ static void *mount_node_alloc(struct kmem_cache *c) {
     return kmem_cache_alloc(c, KP_ZERO);
 }
 
+#ifdef KERNEL_TESTS
 u32 territory_mount_fail_nodes_for_test(u32 n) {
     return __atomic_exchange_n(&g_mount_fail_nodes, n, __ATOMIC_RELAXED);
 }
+#endif // KERNEL_TESTS
 
 static u32 mhash_of(int dc, u64 devno, u64 qid_path) {
     u64 h = (qid_path ^ ((u64)(u32)dc << 40)) + devno * 0x9E3779B97F4A7C15ull;
@@ -361,12 +364,12 @@ void territory_init(void) {
     g_pgrp_cache = kmem_cache_create("territory",
                                      sizeof(struct Territory),
                                      8,
-                                     KMEM_CACHE_PANIC_ON_FAIL);
+                                     0);
     if (!g_pgrp_cache) {
         extinction("kmem_cache_create(territory) returned NULL");
     }
-    // No KMEM_CACHE_PANIC_ON_FAIL: a mount whose entry cannot be allocated is
-    // refused (ENOMEM), and a spawn whose copy cannot be is too.
+    // A mount whose entry cannot be allocated is refused (ENOMEM), and a spawn
+    // whose copy cannot be is too.
     g_mount_cache = kmem_cache_create("territory_mount", sizeof(struct PgrpMount), 8, 0);
     g_mhead_cache = kmem_cache_create("territory_mhead", sizeof(struct PgrpMhead), 8, 0);
     if (!g_mount_cache || !g_mhead_cache) {
@@ -383,6 +386,7 @@ struct Territory *kpgrp(void) {
     return g_kpgrp;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 struct Territory *territory_alloc(void) {
     if (!g_pgrp_cache) extinction("territory_alloc before territory_init");
     struct Territory *p = kmem_cache_alloc(g_pgrp_cache, KP_ZERO);
@@ -543,13 +547,6 @@ oom:
     mount_pools_free(epool, ppool);
     territory_unref(child);
     return NULL;
-}
-
-void territory_ref(struct Territory *p) {
-    if (!p) return;
-    if (p->magic != PGRP_MAGIC)   extinction("territory_ref of corrupted Territory");
-    int pre = __atomic_fetch_add(&p->ref, 1, __ATOMIC_RELAXED);
-    if (pre <= 0)                 extinction("territory_ref of a released Territory");
 }
 
 // The last strong ref's release of the contents. Models the spec's
@@ -773,6 +770,7 @@ int territory_setdot(struct Territory *p, const char *cleaned) {
     return 0;
 }
 
+#ifdef KERNEL_TESTS
 int territory_nbinds(struct Territory *p) {
     if (!p) return 0;
     return p->nbinds;
@@ -865,6 +863,7 @@ out:
 
 u64 territory_total_created(void)   { return __atomic_load_n(&g_pgrp_created, __ATOMIC_RELAXED); }
 u64 territory_total_destroyed(void) { return __atomic_load_n(&g_pgrp_destroyed, __ATOMIC_RELAXED); }
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // /proc/<pid>/ns rendering (#66). The listing is rendered from its start at every
@@ -903,6 +902,23 @@ static void ns_emit_str(struct ns_window *w, const char *s) {
     ns_emit(w, s, n);
 }
 
+// A name in a mount line, with space, tab, newline and backslash written as
+// \040 \011 \012 \134 (operator vote 97, the escapes of Linux's mountinfo). The
+// line's fields are split on spaces and the listing on newlines, so a raw one
+// would move a name's tail into the next field or forge a line of its own.
+static void ns_emit_path(struct ns_window *w, const char *s, u64 n) {
+    u64 run = 0;
+    for (u64 i = 0; i < n; i++) {
+        const char *esc = s[i] == ' '  ? "\\040" : s[i] == '\t' ? "\\011"
+                        : s[i] == '\n' ? "\\012" : s[i] == '\\' ? "\\134" : NULL;
+        if (!esc) continue;
+        ns_emit(w, s + run, i - run);
+        ns_emit(w, esc, 4);
+        run = i + 1;
+    }
+    ns_emit(w, s + run, n - run);
+}
+
 static void ns_emit_udec(struct ns_window *w, u64 v) {
     char tmp[24], out[24];
     int n = 0;
@@ -933,7 +949,7 @@ u64 territory_format_ns(struct Territory *p, u64 off, char *buf, u64 cap) {
 
         // Mount-point name (the Plan 9 Chan.path of the dir mounted onto). NULL
         // mp_path -> "?" (a kernel-internal mountpoint with no retained name).
-        if (m->mp_path && m->mp_path->len) ns_emit(&w, m->mp_path->s, m->mp_path->len);
+        if (m->mp_path && m->mp_path->len) ns_emit_path(&w, m->mp_path->s, m->mp_path->len);
         else                               ns_emit_str(&w, "?");
         ns_emit_str(&w, " ");
 
@@ -949,13 +965,13 @@ u64 territory_format_ns(struct Territory *p, u64 off, char *buf, u64 cap) {
         char odc = 0;
         if (!(m->flags & MCOVERED) && dev9p_spoor_origin(src, &origin, &odc)) {
             if (origin) {
-                ns_emit(&w, origin->s, origin->len);
+                ns_emit_path(&w, origin->s, origin->len);
             } else {
                 char dev[3] = { '#', odc, '\0' };
                 ns_emit_str(&w, dev);
             }
         } else if (src && src->path && src->path->len) {
-            ns_emit(&w, src->path->s, src->path->len);
+            ns_emit_path(&w, src->path->s, src->path->len);
         } else {
             char dev[3];
             dev[0] = '#';
@@ -1015,6 +1031,7 @@ u64 territory_format_ns(struct Territory *p, u64 off, char *buf, u64 cap) {
 // bind / unbind.
 // =============================================================================
 
+#ifdef KERNEL_TESTS
 // Path-in-set helper. Linear scan; PGRP_MAX_BINDS+1 is the worst-case
 // `reachable[]` size, so this is at most ~33 comparisons.
 static bool path_in(const path_id_t *arr, int n, path_id_t p) {
@@ -1106,6 +1123,7 @@ int unbind(struct Territory *territory, path_id_t src, path_id_t dst) {
     spin_unlock(&territory->ns_lock);
     return -1;
 }
+#endif // KERNEL_TESTS
 
 // =============================================================================
 // mount / unmount.

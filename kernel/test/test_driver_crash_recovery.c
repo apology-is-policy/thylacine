@@ -47,9 +47,10 @@
 //     Real hardware behavior would need a per-device reset hook on
 //     release, Phase 5+.
 //
-// SKIP path: if `virtio-blk-probe` binary is missing from devramfs OR
-// no virtio-mmio slot has DeviceID=2, prints a SKIP notice + returns
-// PASS (same gating shape as test_virtio_blk_probe.c).
+// A missing `virtio-blk-probe` FAILS the test when the image carries
+// userspace (bin/joey), and a missing DeviceID=2 slot FAILS it when the
+// launcher declared one; otherwise each is a counted skip (the gates of
+// test_virtio_blk_probe.c).
 
 #include "test.h"
 
@@ -67,8 +68,6 @@
 
 #include "../../arch/arm64/uart.h"
 
-void test_driver_crash_recovery(void);
-
 // QEMU virt's virtio-mmio bank constants — mirror the userspace driver.
 // SPI base = 32 + 16 = 48; slot stride = 0x200; slot index derives from
 // (pa - VIRTIO_MMIO_BASE_PA) / VIRTIO_MMIO_SLOT_STRIDE.
@@ -76,18 +75,14 @@ void test_driver_crash_recovery(void);
 #define VIRTIO_MMIO_SLOT_STRIDE  0x200ull
 #define VIRTIO_MMIO_GIC_INTID_BASE  (32u + 16u)  // = 48
 
-// Same 16-KiB convention as test_virtio_blk_probe.c (P4-image-shrink).
-#define VIRTIO_BLK_PROBE_BLOB_MAX 32768
-static _Alignas(16) u8 g_blk_probe_blob[VIRTIO_BLK_PROBE_BLOB_MAX];
-
-struct exec_args {
+struct crash_exec_args {
     const void *blob;
     size_t      size;
 };
 
 __attribute__((noreturn))
 static void blk_probe_thunk(void *arg) {
-    struct exec_args *ea = (struct exec_args *)arg;
+    struct crash_exec_args *ea = (struct crash_exec_args *)arg;
     struct Thread *t = current_thread();
     if (!t) extinction("blk_probe_thunk: no current_thread");
     struct Proc *p = t->proc;
@@ -111,7 +106,7 @@ static void blk_probe_thunk(void *arg) {
 
 // Spawn one virtio-blk-probe child + wait for it to terminate. Returns
 // child's exit status (or -1 if reap mismatched).
-static int spawn_blk_probe_and_reap(struct exec_args *args, const char *label) {
+static int spawn_blk_probe_and_reap(struct crash_exec_args *args, const char *label) {
     uart_puts("    crash-recovery: spawning ");
     uart_puts(label);
     uart_puts(" child\n");
@@ -146,26 +141,17 @@ static int spawn_blk_probe_and_reap(struct exec_args *args, const char *label) {
 }
 
 void test_driver_crash_recovery(void) {
-    const void *cpio_blob = NULL;
+    const void *staged = NULL;
     size_t size = 0;
 
-    int rc = devramfs_lookup("bin/virtio-blk-probe", &cpio_blob, &size);
-    if (rc != 0) {
-        uart_puts("    [skip] /bin/virtio-blk-probe not in ramfs (build with: tools/build.sh all)\n");
-        return;
-    }
+    int rc = test_probe_stage("bin/virtio-blk-probe", &staged, &size);
+    if (rc != 0) return;
+    struct crash_exec_args *args = test_scratch(sizeof *args);   // the child reads it after rfork returns
+    if (!args) return;
 
     struct virtio_mmio_dev *blk_dev =
-        virtio_mmio_find_by_device_id(VIRTIO_DEVICE_ID_BLOCK);
-    if (!blk_dev) {
-        uart_puts("    [skip] no virtio-mmio slot with DeviceID=2 (run-vm.sh missing -device virtio-blk-device?)\n");
-        return;
-    }
-
-    TEST_ASSERT(size <= VIRTIO_BLK_PROBE_BLOB_MAX,
-                "virtio-blk-probe binary too large for crash-recovery buffer");
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_blk_probe_blob[i] = src[i];
+        test_virtio_device(VIRTIO_DEVICE_ID_BLOCK, "thylacine.virtio-blk");
+    if (!blk_dev) return;
 
     // Derive the INTID the userspace driver subscribes to. Mirrors
     // usr/virtio-blk-probe/src/main.rs: intid = 48 + slot, where
@@ -191,12 +177,12 @@ void test_driver_crash_recovery(void) {
     TEST_ASSERT(!kobj_irq_intid_claimed(blk_intid),
                 "virtio-blk INTID already claimed before first spawn");
 
-    struct exec_args args = {
-        .blob = g_blk_probe_blob, .size = size
+    *args = (struct crash_exec_args){
+        .blob = staged, .size = size
     };
 
     // --- Round 1: spawn child A, run, reap, verify release. ---
-    int status_a = spawn_blk_probe_and_reap(&args, "A");
+    int status_a = spawn_blk_probe_and_reap(args, "A");
     TEST_EXPECT_EQ(status_a, 0, "child A exit status (expected: 0 = block 0 verified)");
 
     // After A reaped, the release path must have cleared every claim
@@ -224,7 +210,7 @@ void test_driver_crash_recovery(void) {
     // returns -1 inside the probe, and B exits with status 1. The
     // preceding TEST_ASSERTs catch the leak before we get here, but
     // the round-2 spawn is the end-to-end proof that recovery works.
-    int status_b = spawn_blk_probe_and_reap(&args, "B");
+    int status_b = spawn_blk_probe_and_reap(args, "B");
     TEST_EXPECT_EQ(status_b, 0,
                    "child B exit status (expected: 0 = same hardware re-claimed after A exit)");
 

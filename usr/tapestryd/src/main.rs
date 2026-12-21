@@ -51,6 +51,7 @@ macro_rules! say {
 mod gpu;
 mod input;
 mod server;
+mod seat_coordinator;
 
 use alloc::vec::Vec;
 
@@ -70,6 +71,18 @@ use crate::input::{
     REL_X, REL_Y,
 };
 use crate::server::{Comp, Conn, MAX_CONNS, MAX_WARP_CONNS, ROOT_TAPESTRY, ROOT_WARP};
+// The listeners, the conns, one watch per pane, and the broker's news.
+const _: () = assert!(MAX_CONNS + 2 + libhalcyon::layout::MAX_PANES + 1 <= 64);
+use lictor::proxy::news::{self, Watch};
+use tapestryd::epoch::{Reading, SeatEpoch};
+use tapestryd::frame_clock;
+use tapestryd::pointer::{self, Ptr, Tablet};
+const _: () = assert!(
+    pointer::EV_SYN == EV_SYN && pointer::EV_KEY == EV_KEY && pointer::EV_REL == EV_REL
+        && pointer::EV_ABS == EV_ABS && pointer::ABS_X == ABS_X && pointer::ABS_Y == ABS_Y
+        && pointer::REL_X == REL_X && pointer::REL_Y == REL_Y && pointer::REL_WHEEL == REL_WHEEL
+        && pointer::BTN_LEFT == BTN_LEFT
+);
 use tapestryd::keymap::{self, Mods};
 
 // =============================================================================
@@ -131,7 +144,7 @@ const IDLE_HZ: u32 = 15;
 const IDLE_AFTER_MS: u64 = 1000;
 // I-6: a serve pass longer than this is said under test-mode. At IDLE_HZ the
 // poll is bounded to ~67 ms, so anything past 250 ms means the loop was held
-// somewhere -- the only condition under which the 16-deep input eventq can
+// somewhere -- the only condition under which the input eventq can
 // run out of descriptors between drains.
 #[cfg(feature = "test-mode")]
 const SLOW_PASS_MS: u64 = 250;
@@ -288,6 +301,58 @@ fn declared_scale() -> Option<u16> {
     }
 }
 
+/// Test lever: `thylacine.test-latch-dead` on the kernel command line arms
+/// lictor to stall the engine when a 97x89 surface retires, at trusted
+/// takeovers, and at one composition health step -- the state a GPU command
+/// missing its synchronous deadline leaves -- so a gate can watch the
+/// compositor ride it out. Per boot, and set by whoever boots the machine.
+#[cfg(feature = "test-mode")]
+fn latch_dead_declared() -> bool {
+    bootarg_declared(lictor::gpu_api::TEST_LEVERS_WORD)
+}
+/// Test lever: `thylacine.test-latch-chained` has lictor make each of the next two
+/// trusted takeovers wait twice in series, the second wait outlasting the takeover's
+/// bound from the chord (vote 80).
+#[cfg(feature = "test-mode")]
+fn latch_chained_declared() -> bool {
+    bootarg_declared(lictor::gpu_api::TEST_CHAINED_WORD)
+}
+/// Test lever: `thylacine.test-latch-restore` has lictor refuse the next trusted
+/// episode's rebind of this compositor's frame, so the seat returns to a blank output.
+#[cfg(feature = "test-mode")]
+fn latch_restore_declared() -> bool {
+    bootarg_declared(lictor::gpu_api::TEST_RESTORE_WORD)
+}
+/// Test lever: `thylacine.test-gpu-sever` has the create of a 61x53 surface lose
+/// this compositor's transport to the broker, so its Gpu client latches failed
+/// with no news from the broker. Nothing in the broker is armed.
+#[cfg(feature = "test-mode")]
+fn gpu_sever_declared() -> bool {
+    bootarg_declared(b"thylacine.test-gpu-sever")
+}
+/// Test lever: `thylacine.test-seat-start`, which halcyond also reads, refuses the
+/// boot's first seat reservation, so the client's retry is reached on every run.
+#[cfg(feature = "test-mode")]
+pub(crate) fn test_refuse_first_reserve() -> bool {
+    static REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    bootarg_declared(b"thylacine.test-seat-start")
+        && !REFUSED.swap(true, core::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(feature = "test-mode")]
+fn bootarg_declared(word: &[u8]) -> bool {
+    // SAFETY: SVC wrappers over a path literal and an owned buffer.
+    let fd = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/hw/chosen/bootargs".as_ptr(), 19, T_OREAD) };
+    if fd < 0 {
+        return false;
+    }
+    let mut buf = [0u8; 1024];
+    let n = unsafe { t_read(fd, buf.as_mut_ptr(), buf.len()) };
+    unsafe { t_close(fd) };
+    // The broker's own rule for a word: it refuses an arming this one would ask for
+    // on a line it reads otherwise.
+    n > 0 && (n as usize) < buf.len() && lictor::gpu_api::bootarg_declared(&buf[..n as usize], word)
+}
+
 struct Tapestryd {
     comp: Comp,
     kbd: Option<InputDev>,
@@ -297,12 +362,42 @@ struct Tapestryd {
     /// deltas accumulate into the pointer position AND reach the focused
     /// surface as exact TEV_PTR_REL (mouse-look).
     mouse: Option<InputDev>,
-    /// The tablet's raw absolute position + per-axis inclusive max
-    /// (ABS_INFO); scaled to display px at the SYN commit.
-    tab_ax: u32,
-    tab_ay: u32,
+    /// The tablet's axes as the device last gave each, and each one's
+    /// inclusive max (ABS_INFO); scaled to display px at the SYN commit.
+    tab: Tablet,
     tab_max: (u32, u32),
     mods: Mods,
+}
+
+/// A drain the broker does not answer is input that is gone, and nothing
+/// else would say so: the compositor goes on without it. Said once.
+fn unanswered(said: &mut bool, device: &str) {
+    if !core::mem::replace(said, true) {
+        say!("tapestryd: the broker did not answer the {}'s drain; its input is not read", device);
+    }
+}
+
+impl Tapestryd {
+    /// Deal with a reading of the seat -- asked on news, or the seat a
+    /// drain's events are of -- before anything it covers is handed on.
+    /// `false` when an episode is on: what was drained is no program's, and
+    /// the pass starts again. A seat that has come back re-pends input and
+    /// the GPU: neither queue was news while it was away.
+    fn seat_read(&mut self, epoch: &mut SeatEpoch, seat: (u64, u32), pending: &mut u32) -> bool {
+        match epoch.read(seat.0, seat.1) {
+            Reading::Standing => true,
+            Reading::Resumed => {
+                self.comp.interaction_suspend();
+                self.mods = Mods::default();
+                self.comp.seat_resumed();
+                *pending |= news::INPUT | news::GPU;
+                #[cfg(feature = "test-mode")]
+                say!("tapestryd: seat back generation={}", seat.0);
+                true
+            }
+            Reading::Episode => false,
+        }
+    }
 }
 
 impl Driver for Tapestryd {
@@ -381,8 +476,7 @@ impl Driver for Tapestryd {
             kbd,
             tablet,
             mouse,
-            tab_ax: 0,
-            tab_ay: 0,
+            tab: Tablet::new(),
             tab_max,
             mods: Mods::default(),
         })
@@ -403,6 +497,40 @@ impl Driver for Tapestryd {
                 return Err(Error::Hardware);
             }
         };
+
+        // Armed before any bring-up GPU step, so two of its stall shots can
+        // be aimed at bring-up (the compositor ctx create, a blit-convention
+        // attempt) and the third at a composition health step.
+        #[cfg(feature = "test-mode")]
+        if latch_dead_declared() {
+            if self.comp.gpu.test_arm_latch() {
+                self.comp.test_latch_armed = true;
+                say!("tapestryd: test-latch-dead armed (the engine stalls when a 97x89 surface retires, at the compositor ctx create, at one blit-convention attempt, at one health step once GPU composition runs, at a bind of the display's for a host 797 or 787 pixels high, and at the display's EDID for a host 1277 high)");
+            } else {
+                say!("tapestryd: test-latch-dead arm REFUSED by the broker");
+            }
+        }
+        #[cfg(feature = "test-mode")]
+        if latch_chained_declared() {
+            if self.comp.gpu.test_arm_chained() {
+                say!("tapestryd: test-latch-chained armed (the next two trusted takeovers each wait twice in series)");
+            } else {
+                say!("tapestryd: test-latch-chained arm REFUSED by the broker");
+            }
+        }
+        #[cfg(feature = "test-mode")]
+        if latch_restore_declared() {
+            if self.comp.gpu.test_arm_restore() {
+                say!("tapestryd: test-latch-restore armed (the next trusted episode's restore has its rebind of this compositor's frame refused)");
+            } else {
+                say!("tapestryd: test-latch-restore arm REFUSED by the broker");
+            }
+        }
+        #[cfg(feature = "test-mode")]
+        if gpu_sever_declared() {
+            self.comp.test_sever_armed = true;
+            say!("tapestryd: test-gpu-sever armed (a 61x53 surface's create loses the compositor's transport to the broker)");
+        }
 
         // V-3b-1c-2a: prove the server host3d-ring path (venus-gated,
         // self-skipping) as bring-up evidence, before READY like the gpu probes.
@@ -431,6 +559,8 @@ impl Driver for Tapestryd {
         // probe above this is a WITNESS, not a measurement: its arms assert.
         self.comp.warp_img_selftest();
 
+        self.comp.start_seat_coordinator()?;
+
         // READY last: all bring-up console output precedes it; the warden's
         // readiness pipe waits on exactly this line.
         let mut out = libthyla_rs::io::stdout();
@@ -441,13 +571,22 @@ impl Driver for Tapestryd {
             self.comp.gpu.width,
             self.comp.gpu.height
         );
-
+        // build.sh's TEST_LEVERS verdict greps the built binary for this
+        // line's text: present here, absent from a production build.
+        #[cfg(feature = "test-mode")]
+        say!("tapestryd: test levers compiled in (the test-mode feature; never in a production build)");
         let mut conns: Vec<Conn> = Vec::new();
+        // Connections refused because the pool was full, and whether the warp
+        // listener's budget being spent has been said since it last had room.
+        let mut refused_conns: u32 = 0;
+        let mut warp_budget_said = false;
+        let mut warp_budget_spells: u32 = 0;
         let mut raw_events: Vec<RawInputEvent> = Vec::new();
 
         // The FRAME clock (section 18.4): a synthesized fixed-rate tick
         // riding the poll timeout (base virtio-gpu 2D has no guest vblank).
-        // Re-anchored when the ctl changes clock-rate.
+        // Re-anchored when the effective rate changes (the clock-rate ctl or
+        // the idle throttle) and on unfreeze.
         let mut anchor = Instant::now();
         let mut ticks_done: u64 = 0;
         let mut cur_hz = self.comp.clock_hz;
@@ -455,27 +594,69 @@ impl Driver for Tapestryd {
         // Residual-2 idle throttle: the last time real INPUT arrived. Init to
         // now so bring-up runs at the ctl rate until the console settles.
         let mut last_input = Instant::now();
-        // I-6: the pass clock. The input devices are poll-mode and are NOT in
-        // the pollfd set, so nothing about an arriving event wakes this loop
-        // -- the drain interval IS the pass period, and a held pass is the
-        // only way the 16-deep eventq can fill. This names such a pass.
+        // I-6: a slow pass. Input reaches this loop as news, so a held pass
+        // delays it and loses nothing (Lictor's input thread keeps the rings
+        // drained). This names such a pass.
         #[cfg(feature = "test-mode")]
         let mut pass_mark = Instant::now();
 
-        let mut seat_generation = 0;
+        // Vote 147: Lictor says when one of its answers changed -- the seat,
+        // an input queue, a fence list, the engine's state or the display's
+        // counts (vote M37) -- and this loop asks only then. The watch is one
+        // more descriptor in the poll below. Every reading of the seat, asked
+        // alone on news or carried by a drain's reply, goes through the epoch
+        // before anything it covers is handed on.
+        let watch = match Watch::start(news::ALL) {
+            Ok(w) => w,
+            Err(error) => { say!("tapestryd: lictor news failed {:?}", error); return Err(error); }
+        };
+        let mut pending = 0u32;
+        let mut epoch = SeatEpoch::new();
+        // Per device: one device's unanswered drain is no word on another's.
+        let mut unanswered_said = [false; 3];
         loop {
-            let (generation, phase) = match self.comp.gpu.seat_state() {
-                Ok(state) => state,
-                Err(error) => { say!("tapestryd: seat state failed {:?}", error); return Err(error); }
-            };
-            if phase != 0 {
-                let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(10));
+            pending |= watch.take();
+            if watch.failed() {
+                say!("tapestryd: lictor news failed");
+                return Err(Error::Hardware);
+            }
+            // A latched client answers every call Err(Hardware) without asking
+            // the broker, so no turn from here on could present, take a fence or
+            // read the seat. Only SEAT news would otherwise find it, and the
+            // broker has no reason to send any.
+            if self.comp.gpu.client_failed() {
+                say!("tapestryd: gpu client failed");
+                return Err(Error::Hardware);
+            }
+            if pending & news::SEAT != 0 {
+                pending &= !news::SEAT;
+                let seat = match self.comp.gpu.seat_state() {
+                    Ok(state) => state,
+                    Err(error) => { say!("tapestryd: seat state failed {:?}", error); return Err(error); }
+                };
+                self.seat_read(&mut epoch, seat, &mut pending);
+            }
+            if epoch.away() {
+                self.comp.interaction_suspend();
+                // Nothing below runs until the seat returns, and its return is
+                // news; whatever else arrives meanwhile stays pending.
+                watch.wait();
                 continue;
             }
-            if generation != seat_generation {
-                seat_generation = generation;
-                self.mods = Mods::default();
-                self.comp.seat_resumed();
+            let drain_input = pending & news::INPUT != 0;
+            pending &= !news::INPUT;
+            // The keyboard's events come with the seat they are of. With no
+            // keyboard, no input news, or a drain the broker did not answer,
+            // the seat stands as last read.
+            raw_events.clear();
+            if drain_input {
+                let read = self.kbd.as_mut().map(|kbd| kbd.drain(|ev| raw_events.push(ev)));
+                if read == Some(None) {
+                    unanswered(&mut unanswered_said[0], "keyboard");
+                }
+                if read.flatten().is_some_and(|seat| !self.seat_read(&mut epoch, seat, &mut pending)) {
+                    continue;
+                }
             }
 
             #[cfg(feature = "test-mode")]
@@ -487,39 +668,43 @@ impl Driver for Tapestryd {
                 pass_mark = Instant::now();
             }
             // Residual-2: did any input device drain a raw event this pass?
-            // Set after each of the three drains below; bumps last_input.
-            let mut input_seen = false;
+            // Set after each of the three drains; bumps last_input.
+            let mut input_seen = !raw_events.is_empty();
             // (1) Input drain -> keymap -> the Super chord layer (G-6c:
             // the compositor's reserved plane, intercepted ABOVE the
             // event stream -- a consumed key never reaches a surface) ->
             // the focused surface's events. Modifier keys always flow
             // (clients see mods; Mods::update identifies them).
-            if let Some(kbd) = self.kbd.as_mut() {
-                raw_events.clear();
-                kbd.drain(|ev| raw_events.push(ev));
-                input_seen |= !raw_events.is_empty();
-                for ev in &raw_events {
-                    if ev.etype == EV_SYN && ev.code == 3 {
-                        self.mods = Mods::default(); self.comp.seat_resumed(); continue;
-                    }
-                    if ev.etype != EV_KEY {
-                        continue; // EV_SYN separators etc.
-                    }
-                    let pressed = ev.value != 0;
-                    let was_mod = self.mods.update(ev.code, pressed);
-                    let mask = self.mods.mask();
-                    if !was_mod && self.comp.chord_key(ev.code, ev.value, mask) {
-                        continue;
-                    }
-                    let rune = if pressed {
-                        keymap::resolve(ev.code, mask)
-                    } else {
-                        0
-                    };
-                    self.comp.key_event(ev.code, ev.value, rune, mask);
+            for ev in &raw_events {
+                if ev.etype == EV_SYN && ev.code == pointer::SYN_DROPPED {
+                    #[cfg(feature = "test-mode")]
+                    say!("tapestryd: input reset (SYN_DROPPED)");
+                    self.mods = Mods::default(); self.comp.seat_resumed(); continue;
                 }
+                if ev.etype != EV_KEY {
+                    continue; // EV_SYN separators etc.
+                }
+                let pressed = ev.value != 0;
+                let was_mod = self.mods.update(ev.code, pressed);
+                let mask = self.mods.mask();
+                if !was_mod && self.comp.chord_key(ev.code, ev.value, mask) {
+                    continue;
+                }
+                let rune = if pressed {
+                    keymap::resolve(ev.code, mask)
+                } else {
+                    0
+                };
+                self.comp.key_event(ev.code, ev.value, rune, mask);
             }
 
+            // An event handled above can have waited out a whole trusted-path
+            // episode inside a request the seat's owner parks until it ends
+            // (a chord's reconcile, a retirement). What the pointer did
+            // across an episode is no program's, and each pointer drain below
+            // is answered with the seat its events are of: a seat that has
+            // come back is dealt with before the first of them is handed on.
+            //
             // (1b) Tablet drain (G-7c) -> the under-pointer surface. ABS
             // records update the raw position; the EV_SYN frame boundary
             // commits ONE coalesced MOVE (scaled to display px); BTN_*
@@ -528,54 +713,35 @@ impl Driver for Tapestryd {
             // events flow regardless of held modifiers (clients see mods).
             if let Some(tab) = self.tablet.as_mut() {
                 raw_events.clear();
-                tab.drain(|ev| raw_events.push(ev));
+                if drain_input {
+                    let seat = tab.drain(|ev| raw_events.push(ev));
+                    if seat.is_none() {
+                        unanswered(&mut unanswered_said[1], "tablet");
+                    }
+                    if seat.is_some_and(|seat| !self.seat_read(&mut epoch, seat, &mut pending)) {
+                        if input_seen {
+                            last_input = Instant::now();
+                        }
+                        continue;
+                    }
+                }
                 input_seen |= !raw_events.is_empty();
                 let mask = self.mods.mask();
                 let (dw, dh) = (self.comp.gpu.width, self.comp.gpu.height);
-                let mut moved = false;
-                let commit = |c: &mut Comp, ax: u32, ay: u32, moved: &mut bool| {
-                    if !*moved {
-                        return;
+                let (mx, my) = self.tab_max;
+                let comp = &mut self.comp;
+                self.tab.read(raw_events.iter().map(|e| (e.etype, e.code, e.value)), |p| match p {
+                    Ptr::At(ax, ay) => comp.ptr_move(pointer::place(ax, mx, dw), pointer::place(ay, my, dh), mask),
+                    Ptr::Button(code, down) => comp.ptr_btn(code, down, mask),
+                    Ptr::Scroll(delta) => comp.ptr_scroll(delta, mask),
+                    Ptr::Dropped => {
+                        #[cfg(feature = "test-mode")]
+                        say!("tapestryd: pointer reset (SYN_DROPPED)");
+                        comp.buttons_dropped();
                     }
-                    *moved = false;
-                    let (mx, my) = self.tab_max;
-                    let px =
-                        (ax.min(mx) as u64 * dw.saturating_sub(1) as u64 / mx.max(1) as u64) as u32;
-                    let py =
-                        (ay.min(my) as u64 * dh.saturating_sub(1) as u64 / my.max(1) as u64) as u32;
-                    c.ptr_move(px, py, mask);
-                };
-                for ev in &raw_events {
-                    match ev.etype {
-                        EV_ABS if ev.code == ABS_X => {
-                            self.tab_ax = ev.value;
-                            moved = true;
-                        }
-                        EV_ABS if ev.code == ABS_Y => {
-                            self.tab_ay = ev.value;
-                            moved = true;
-                        }
-                        EV_SYN => {
-                            commit(&mut self.comp, self.tab_ax, self.tab_ay, &mut moved);
-                        }
-                        EV_KEY if ev.code >= BTN_LEFT => {
-                            // A button click must land AT its position even
-                            // if the device batched MOVE+BTN in one frame.
-                            commit(&mut self.comp, self.tab_ax, self.tab_ay, &mut moved);
-                            self.comp.ptr_btn(ev.code, ev.value != 0, mask);
-                        }
-                        EV_REL if ev.code == REL_WHEEL => {
-                            commit(&mut self.comp, self.tab_ax, self.tab_ay, &mut moved);
-                            self.comp.ptr_scroll(ev.value as i32, mask);
-                        }
-                        _ => {}
-                    }
-                }
-                // A trailing ABS run without its SYN (ring-boundary split):
-                // commit anyway -- the next drain's SYN is a no-op then.
-                commit(&mut self.comp, self.tab_ax, self.tab_ay, &mut moved);
+                    Ptr::By(..) => {}
+                });
             }
-
             // (1c) The mouse drain: REL_X/REL_Y deltas accumulate per SYN
             // frame then commit as ONE ptr_move_rel (exact deltas to the
             // focused surface + pointer accumulation); BTN_* and the
@@ -584,34 +750,32 @@ impl Driver for Tapestryd {
             // on the wire (i32 as u32).
             if let Some(m) = self.mouse.as_mut() {
                 raw_events.clear();
-                m.drain(|ev| raw_events.push(ev));
-                input_seen |= !raw_events.is_empty();
-                let mask = self.mods.mask();
-                let (mut dx, mut dy) = (0i32, 0i32);
-                let commit = |c: &mut Comp, dx: &mut i32, dy: &mut i32| {
-                    if *dx != 0 || *dy != 0 {
-                        c.ptr_move_rel(*dx, *dy, mask);
-                        *dx = 0;
-                        *dy = 0;
+                if drain_input {
+                    let seat = m.drain(|ev| raw_events.push(ev));
+                    if seat.is_none() {
+                        unanswered(&mut unanswered_said[2], "mouse");
                     }
-                };
-                for ev in &raw_events {
-                    match ev.etype {
-                        EV_REL if ev.code == REL_X => dx = dx.saturating_add(ev.value as i32),
-                        EV_REL if ev.code == REL_Y => dy = dy.saturating_add(ev.value as i32),
-                        EV_SYN => commit(&mut self.comp, &mut dx, &mut dy),
-                        EV_KEY if ev.code >= BTN_LEFT => {
-                            commit(&mut self.comp, &mut dx, &mut dy);
-                            self.comp.ptr_btn(ev.code, ev.value != 0, mask);
+                    if seat.is_some_and(|seat| !self.seat_read(&mut epoch, seat, &mut pending)) {
+                        if input_seen {
+                            last_input = Instant::now();
                         }
-                        EV_REL if ev.code == REL_WHEEL => {
-                            commit(&mut self.comp, &mut dx, &mut dy);
-                            self.comp.ptr_scroll(ev.value as i32, mask);
-                        }
-                        _ => {}
+                        continue;
                     }
                 }
-                commit(&mut self.comp, &mut dx, &mut dy);
+                input_seen |= !raw_events.is_empty();
+                let mask = self.mods.mask();
+                let comp = &mut self.comp;
+                pointer::mouse(raw_events.iter().map(|e| (e.etype, e.code, e.value)), |p| match p {
+                    Ptr::By(dx, dy) => comp.ptr_move_rel(dx, dy, mask),
+                    Ptr::Button(code, down) => comp.ptr_btn(code, down, mask),
+                    Ptr::Scroll(delta) => comp.ptr_scroll(delta, mask),
+                    Ptr::Dropped => {
+                        #[cfg(feature = "test-mode")]
+                        say!("tapestryd: pointer reset (SYN_DROPPED)");
+                        comp.buttons_dropped();
+                    }
+                    Ptr::At(..) => {}
+                });
             }
 
             // (2) The FRAME tick (catch-up bounded to one tick per pass --
@@ -673,20 +837,30 @@ impl Driver for Tapestryd {
                 ticks_done = 0;
             }
             was_frozen = frozen;
-            let period_ms = (1000 / cur_hz.max(1)) as u64;
-            let elapsed_ms = anchor.elapsed().as_millis() as u64;
+            let elapsed_ns = anchor.elapsed().as_nanos() as u64;
             if !frozen {
-                let due = elapsed_ms / period_ms.max(1);
+                let due = frame_clock::ticks_due(elapsed_ns, cur_hz);
                 if due > ticks_done {
+                    self.comp.ticks_coalesced += due - ticks_done - 1;
                     ticks_done = due;
                     self.comp.frame_tick();
                 }
             }
 
-            // (3) The fence pump (W2d): drain retired fenced chains off the
-            // device and post each on its owning ctx -- then the deferred
-            // event-read + fence-read deliveries (backward, remove-safe).
-            self.comp.warp_service_fences();
+            // (3) The fence pump (W2d): on GPU news, drain retired fenced
+            // chains off the device and post each on its owning ctx; every
+            // pass, the pumps they feed, then the deferred event-read +
+            // fence-read deliveries (backward, remove-safe).
+            let gpu_news = pending & news::GPU != 0;
+            pending &= !news::GPU;
+            self.comp.warp_service_fences(gpu_news);
+            // The engine's state and the broker's count of display events are
+            // those of its last reply of any kind; a change to either is GPU
+            // news (vote M37), on which the fence pump's take has just asked.
+            // Bind the screen if that is owed, then follow the host's display
+            // if it changed and has stood.
+            self.comp.bind_pump();
+            self.comp.display_pump();
             let mut i = conns.len();
             while i > 0 {
                 i -= 1;
@@ -758,6 +932,18 @@ impl Driver for Tapestryd {
             // (audit F7: it must never starve the tapestry listener).
             let arm_tapestry = true;
             let arm_warp = warp_conns < MAX_WARP_CONNS;
+            // Unarmed, a warp connect waits on the kernel's handshake deadline
+            // with nothing said here.
+            if arm_warp {
+                warp_budget_said = false;
+            } else if !core::mem::replace(&mut warp_budget_said, true) {
+                // A client can open and close a spell at will: said at powers
+                // of two, like the refusals.
+                warp_budget_spells = warp_budget_spells.wrapping_add(1);
+                if warp_budget_spells.is_power_of_two() {
+                    say!("tapestryd: warp connections at their budget ({}): a new warp connect waits (spell {})", MAX_WARP_CONNS, warp_budget_spells);
+                }
+            }
             let mut pollfds: Vec<TPollFd> = Vec::new();
             if arm_tapestry {
                 pollfds.push(TPollFd {
@@ -773,6 +959,7 @@ impl Driver for Tapestryd {
                     revents: 0,
                 });
             }
+            self.comp.interaction_sweep();
             let conn_base = pollfds.len();
             for c in &conns {
                 pollfds.push(TPollFd {
@@ -781,67 +968,45 @@ impl Driver for Tapestryd {
                     revents: 0,
                 });
             }
-            let remain = period_ms.saturating_sub(elapsed_ms % period_ms.max(1));
+            let interaction_base = pollfds.len();
+            self.comp.interaction_poll(&mut pollfds);
+            // Last: interaction_ready finds its own by descriptor.
+            pollfds.push(TPollFd {
+                fd: watch.fd(),
+                events: T_POLLIN,
+                revents: 0,
+            });
             let timeout = if frozen {
                 30 // no tick scheduled; a short pace keeps input drained
             } else {
-                remain.clamp(1, period_ms.max(1)) as i32
+                // A fresh read: this pass's work (the tick itself, the fence
+                // pump) must not push the next tick back.
+                frame_clock::ms_until_tick(anchor.elapsed().as_nanos() as u64, cur_hz, ticks_done)
             };
-            // W2d: the GPU IRQ is not pollable (the G-5 engine owns it;
-            // irq.wait only inside a sync submit), so while fenced chains
-            // are in flight the pass pace IS the fence-completion latency
-            // -- clamp to 1 ms (the input-drain precedent).
-            let timeout = if self.comp.warp_fences_pending() {
-                timeout.min(1)
-            } else {
-                timeout
-            };
+            // A retired fenced chain arrives as GPU news: the GPU interrupt is
+            // not pollable, so Lictor's loop keeps a 1 ms pace while chains are out.
             let rc = unsafe { t_poll(pollfds.as_mut_ptr(), pollfds.len(), timeout) };
+            if rc >= 0 { self.comp.interaction_ready(&pollfds[interaction_base..]); }
             if rc < 0 {
                 continue;
             }
 
-            // (5) Accept (one per listener per pass).
-            // Accept from each ARMED listener. The arming above already
-            // encodes both budgets, and `conn_base` is derived from how
-            // many were pushed -- never a hardcoded 2 (round-2 F2). The
-            // tapestry accept runs first and may fill the last slot, so
-            // the warp arm re-tests (round-1 F9's overshoot guard, kept).
-            let mut idx = 0usize;
-            if arm_tapestry {
-                if pollfds[idx].revents & T_POLLIN != 0 {
-                    let h = unsafe { t_srv_accept(listener) };
-                    if h >= 0 {
-                        if conns.len() < MAX_CONNS {
-                            let id = self.comp.next_conn_id();
-                            conns.push(Conn::new(h, id, ROOT_TAPESTRY));
-                        } else {
-                            // Refuse fast: the pool is full.
-                            unsafe { t_close(h) };
-                        }
-                    }
-                }
-                idx += 1;
-            }
-            if arm_warp && pollfds[idx].revents & T_POLLIN != 0 {
-                let h = unsafe { t_srv_accept(warp_listener) };
-                if h >= 0 {
-                    if conns.len() < MAX_CONNS {
-                        let id = self.comp.next_conn_id();
-                        conns.push(Conn::new(h, id, ROOT_WARP));
-                    } else {
-                        unsafe { t_close(h) };
-                    }
-                }
-            }
-
-            // (6) Service ready conns (backward, remove-safe).
-            let nc = conns.len().min(pollfds.len().saturating_sub(conn_base));
+            // (5) Service ready conns (backward, remove-safe), before the
+            // accept: a conn that hung up gives its slot back first, so a
+            // client that closes one connection and opens another is not
+            // refused at a full pool for the slot it just left. The poll
+            // results cover exactly the conns that stand here. A conn that
+            // hung up goes this pass whatever its last bytes held (a partial
+            // frame, a read that parks): both directions closed together, so
+            // no request can follow and no reply be read.
+            let nc = interaction_base - conn_base;
             let mut i = nc;
             while i > 0 {
                 i -= 1;
                 let re = pollfds[conn_base + i].revents;
-                if re & (T_POLLIN | T_POLLHUP) != 0 && !conns[i].service(&mut self.comp) {
+                if re & (T_POLLIN | T_POLLHUP) != 0
+                    && (!conns[i].service(&mut self.comp) || re & T_POLLHUP != 0)
+                {
                     let mut c = conns.remove(i);
                     c.teardown(&mut self.comp);
                     // H-4b-2: on the LAST conn of a real user principal, reap
@@ -854,6 +1019,52 @@ impl Driver for Tapestryd {
                         self.comp.reap_session_empties(gone_principal);
                     }
                     unsafe { t_close(c.raw_fd()) };
+                }
+            }
+
+            // (6) Accept (one per listener per pass).
+            // Accept from each ARMED listener. The arming above already
+            // encodes both budgets, and `conn_base` is derived from how
+            // many were pushed -- never a hardcoded 2 (round-2 F2). The
+            // tapestry accept runs first and may fill the last slot, so
+            // the warp arm re-tests (round-1 F9's overshoot guard, kept).
+            let mut idx = 0usize;
+            if arm_tapestry {
+                if pollfds[idx].revents & T_POLLIN != 0 {
+                    let h = unsafe { t_srv_accept(listener) };
+                    if h >= 0 {
+                        if conns.len() < MAX_CONNS {
+                            if let Some(id) = self.comp.next_conn_id() {
+                                conns.push(Conn::new(h, id, ROOT_TAPESTRY));
+                            } else { unsafe { t_close(h) }; }
+                        } else {
+                            // Refuse fast: the pool is full.
+                            unsafe { t_close(h) };
+                            refused_conns = refused_conns.wrapping_add(1);
+                            if refused_conns.is_power_of_two() {
+                                let warp_now = conns.iter().filter(|c| c.root() == ROOT_WARP).count();
+                                say!("tapestryd: tapestry connect refused -- the pool is full ({} of {}, {} warp; {} refused so far)", conns.len(), MAX_CONNS, warp_now, refused_conns);
+                            }
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            if arm_warp && pollfds[idx].revents & T_POLLIN != 0 {
+                let h = unsafe { t_srv_accept(warp_listener) };
+                if h >= 0 {
+                    if conns.len() < MAX_CONNS {
+                        if let Some(id) = self.comp.next_conn_id() {
+                            conns.push(Conn::new(h, id, ROOT_WARP));
+                        } else { unsafe { t_close(h) }; }
+                    } else {
+                        unsafe { t_close(h) };
+                        refused_conns = refused_conns.wrapping_add(1);
+                        if refused_conns.is_power_of_two() {
+                            let warp_now = conns.iter().filter(|c| c.root() == ROOT_WARP).count();
+                            say!("tapestryd: warp connect refused -- the pool is full ({} of {}, {} warp; {} refused so far)", conns.len(), MAX_CONNS, warp_now, refused_conns);
+                        }
+                    }
                 }
             }
         }

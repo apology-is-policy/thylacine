@@ -24,7 +24,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-09-25
+updated: 2026-11-03
 ---
 ## Purpose
 
@@ -67,6 +67,10 @@ category that is never silent is a server-initiated *request*: silence would
 hang a server blocking on the reply, so an unrecognized method gets the
 protocol-correct refusal (`-32601` for LSP, a `success:false` response for
 DAP).
+
+The answer to `shutdown` is `Action::ShutDown`, carrying the server's message
+if it refused, rather than `Ignored`: a host ending a server waits for that
+answer before it sends `exit`.
 
 ## Mechanism
 
@@ -122,6 +126,17 @@ None. Every type here is single-threaded by construction and holds no lock, no
 atomic and no interior mutability; `Client` methods take `&mut self` and the
 borrow checker serializes them. The host owns the event loop.
 
+**Stdin never blocks the caller.** A pipe holds 4 KiB, so a full-document `didChange`
+needs many of them, and a server that stops reading would stop the editor. `Server`
+sets stdin non-blocking and queues what does not fit in an outbox. `send` means queued,
+not delivered. While bytes wait, `stdin_pending_fd` names the fd a host asks
+`Mux::poll_rw` about, and `flush` moves them on. The outbox refuses at 8 MiB with
+`NoSpace`, unless nothing waits ahead of the message, so one large document always
+goes; a host treats the refusal as a dead server. `close_stdin` with bytes queued waits
+for `flush` to finish them. `wait` drops them, since nothing can flush during a blocking
+wait. A hard write error drops stdin and the outbox together, so a dead pipe cannot keep
+waking the poll. `parley-probe` runs a server that never reads and a 64 KiB round trip.
+
 `transport::Mux` is the only thing that blocks: it rebuilds its `PollSet` on
 every `poll` call from the caller-supplied `(fd, tag)` set, so a restarted or
 closed server can never leave a stale fd registered. The set is a handful of
@@ -155,6 +170,13 @@ Parse recursion is bounded at `MAX_DEPTH` = 128 via an explicit `enter()`
 counter, so an endlessly-nested array or object cannot exhaust the stack. The
 depth is not decremented on error paths, which is correct because an error
 aborts the whole parse.
+
+A server may close stderr and keep serving. A pipe's read end with no bytes and no
+writer polls `POLLHUP` alone, and stays ready for as long as it is polled, so
+`Server::drain_stderr` closes its handle at EOF: `stderr_fd` then reads `-1` and
+`Mux::poll` skips it. A host calls it on `hup` as well as on `readable`, because a
+hangup's read is the only thing that finds that EOF. A read error leaves the handle
+open; only EOF is final.
 
 ## Performance
 
@@ -200,7 +222,8 @@ probes exist to close that gap against a real peer.
   tests; the probe spawns `parley-echo` as a persistent child, frame-sends a
   request, polls, pumps, decodes, and asserts the round-trip. This proves the
   *pipe machinery*, not any protocol — `parley-echo` returns bytes and speaks
-  neither LSP nor DAP.
+  neither LSP nor DAP. A second run of the echo closes fd 2 first: stderr has to
+  leave the poll set, the next 50 ms poll has to sleep, and the echo has to answer.
 
 - **`lsp-probe` — the live gopls round-trip.** It spawns the real
   `/goroot/bin/gopls` over piped stdio **exactly as `lsp_host` does** (bare
@@ -213,7 +236,21 @@ probes exist to close that gap against a real peer.
   commonly publishes `[]` before the type-check finishes). The PASS line's
   `auto-replies=0` is a *measured* fact, not a gap: the client declares no
   `workspace.configuration` and no dynamic registration, so gopls has nothing to
-  ask and the `Action::Send` arm is wired-but-unexercised on purpose.
+  ask and the `Action::Send` arm is wired-but-unexercised on purpose. It then
+  ends the session the way nora's exit does: `shutdown`, its answer, `exit`.
+  Each server must close its stdout and then exit by itself with status 0
+  before the session's own 240 s budget runs out; gopls exits 1 on an `exit`
+  that arrives before `shutdown` completed. The goodbye has no bound of its
+  own because clangd's exit costs about what its session did, or more when the
+  session was short (with headers: 1.1 s then 0.9 s under HVF, 10.2 s then
+  11.2 s on thyla-pi's KVM; without: 0.23 s then 0.84 s under HVF, 7.9 s then
+  9.1 s on the Pi), and the session alone runs 17-47 s under TCG (16 boots,
+  August 2026, `-smp 4`). A fixed bound measures the host, not a hang: the
+  10 s one it had from 2026-10-28 extincted every clade boot on the Pi. The
+  goodbye prints a heartbeat every 20 s, and a budget failure says how far
+  into the goodbye it came, so a session that spent the budget first does not
+  read as the server's fault. Until 2026-10-28 the probe sent the two back to back and killed gopls
+  at once, the shape that orphaned nora's `go list` (see [[sub-nora-host]]).
 
 - **`dap-probe` — the live Ambush round-trip.** The only prior end-to-end DAP
   proof (`ambush dap-selftest`) ran *in-process* over a Go `net.Pipe`, never
@@ -226,6 +263,19 @@ probes exist to close that gap against a real peer.
   memory (`0x0AABB00DCAFE0001` = `768901734683508737`). That single assertion
   proves `dapc` classifies real Ambush frames, sequences the handshake against a
   real backend, and that the stdio transport carries DAP as faithfully as LSP.
+  It then checks how the debuggee ends, both ways. `disconnect(terminateDebuggee)`
+  must be answered with the child already reaped: Delve replies only after its
+  kill and its blocking reap, and pids are never reused, so the pid from the
+  `process` event must have no `/proc` entry. The probe checks that pid as a
+  live `ambush-child` of this ambush first, so an absent entry cannot be a wrong
+  pid. ambush must then exit 0 by itself. A second session launches and then
+  kills ambush with no disconnect, the way a crashed debugger dies, and the
+  child must reach ZOMBIE with signal 9 in `/proc/<pid>/status`. Only the
+  kernel's EXITKILL can end it there: the `stop` ambush sent at launch already
+  converted the birth hold, whose orphan rule would otherwise kill it with the
+  same signal. Until 2026-10-28 the probe killed ambush
+  straight after sending the disconnect, so EXITKILL ended every debuggee
+  unasserted, and a broken teardown read exactly like a working one.
 
 **Each probe's exit code is the gate, and that is load-bearing rather than
 hygiene.** joey gates the boot on exit 0, so a probe failure reddens the build;
@@ -243,9 +293,6 @@ boot) is what caught it.
 - Only integer request ids are minted. JSON-RPC permits string ids; a *server*
   request's id is echoed back verbatim (`Incoming::Request` keeps it as a raw
   `Value`), so string ids work in the direction they occur.
-- `Pending::Shutdown`'s response maps to `Action::Ignored`, so a host cannot
-  distinguish "shutdown acknowledged" from "unmatched id". Harmless today —
-  the documented sequence is to send `exit` after it either way.
 - v1.0 resolution of a definition result takes the first `Location` of an array
   and ignores the rest.
 

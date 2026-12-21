@@ -10,17 +10,59 @@ pinned-by:
   - "kernel/cons.c (cons_kernel_writer_begin/end -- the DELIVERY half)"
   - "docs/TOOLING.md §10"
 mirrors:
+  - "tools/interactive/ls-halcyon-modes.exp (EXTINCTION: only — modal status and focus witness)"
+  - "tools/interactive/ls-halcyon-hidden-storage.exp"
+  - "tools/interactive/ls-halcyon-storage-output.exp"
+  - "tools/interactive/ls-halcyon-clipboard-pty-capacity.exp"
+  - "tools/interactive/ls-halcyon-clipboard.exp"
+  - "tools/interactive/ls-halcyon-clipboard-async.exp"
+  - "tools/interactive/ls-nora-stopped-copy.exp"
+  - "tools/interactive/ls-ut-paste.exp"
+  - "tools/interactive/ls-session-account.exp"
+  - "tools/interactive/ls-halcyon-paste-flow.exp"
+  - "tools/interactive/ls-halcyon-paste-latency.exp"
+  - "tools/interactive/ls-halcyon-pointer.exp"
+  - "tools/interactive/ls-display-follow.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-display-follow-declared.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-display-follow-edid.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-display-stall.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-session-media.exp"
   - "tools/interactive/ls-graphical-sak.exp"
   - "tools/interactive/ls-graphical-sak-states.exp"
   - "tools/interactive/ls-graphical-sak-recover.exp"
+  - "tools/interactive/ls-graphical-sak-poison.exp"
+  - "tools/interactive/ls-graphical-sak-chain.exp"
+  - "tools/interactive/ls-graphical-sak-backlog.exp"
+  - "tools/interactive/ls-graphical-keys-overrun.exp"
+  - "tools/interactive/ls-graphical-keys-behind.exp"
+  - "tools/interactive/ls-graphical-sak-start.exp"
+  - "tools/interactive/ls-graphical-sak-refused.exp"
+  - "tools/interactive/ls-graphical-sak-unread.exp"
+  - "tools/interactive/ls-graphical-sak-scale.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-graphical-sak-follow.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-graphical-sak-unmade.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-graphical-sak-pointer.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-halcyon-scale-session.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-halcyon-scale-fitted.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-halcyon-login-close.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-gfx-console-close.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-gpu-dead.exp (EXTINCTION: only -- the dead-engine witness)"
+  - "tools/interactive/ls-graphical-sak-dead.exp (EXTINCTION: only -- the dead-engine seat witness)"
+  - "tools/interactive/ls-graphical-sak-chained.exp (EXTINCTION: only -- two takeover waits in series, ended by the bound from the chord)"
+  - "tools/interactive/ls-graphical-sak-blank.exp (EXTINCTION: only -- a restore that gives the compositor's frame up, told to the compositor)"
+  - "tools/interactive/ls-gpu-sever.exp (EXTINCTION: only -- a latched gpu client ends the compositor's loop)"
+  - "tools/interactive/ls-mac-line.exp (EXTINCTION: only -- the line to the Mac, /srv/mac, against a fake app)"
+  - "tools/interactive/ls-mac-folders.exp (EXTINCTION: only -- the shared folders through the guest's kernel, against the Mac app)"
+  - "tools/interactive/ls-graphical-sak-soak.exp (EXTINCTION: only -- the seat's return, cycled)"
   - "tools/interactive/git-shell.exp"
   - "tools/interactive/ls-halcyon-session-dosbox.exp"
+  - "tools/interactive/ls-halcyon-session-route.exp (EXTINCTION: only -- a session pane has no console place route)"
   - tools/interactive/pci-net-load.exp
   - "tools/interactive/im1-sak-lever.exp"
   - "tools/interactive/im3-lex-curiata.exp"
   - "tools/interactive/ls-bghome-stall.exp"
   - "tools/interactive/ls-imperium.exp"
+  - "tools/interactive/viv-run.exp"
   - "tools/interactive/haul-post.exp"
   - "tools/interactive/haul-cape.exp"
   - "tools/interactive/haul-links.exp"
@@ -35,6 +77,7 @@ mirrors:
   - "tools/warp/boot-probe.sh"
   - "tools/interactive/lib.exp"
   - "tools/interactive/dap-nora.exp"
+  - "tools/interactive/nora-demo.exp (EXTINCTION: only — the gopls goodbye legs at each quit)"
   - "tools/interactive/rust-std-hello.exp (EXTINCTION: only — track R's std-on-device gate)"
   - "tools/interactive/lantern.exp (EXTINCTION: only — the deck presenter's gate)"
   - "tools/interactive/ls-3b.exp (EXTINCTION: only — the bare-touch capture)"
@@ -44,9 +87,11 @@ mirrors:
   - "tools/interactive/ls-jsc.exp (EXTINCTION: only — the JIT write thunk's out-of-bounds legs)"
   - "tools/interactive/ls-libs.exp (EXTINCTION: only — the browser library tests' gate)"
   - "tools/interactive/ls-descriptors.exp (EXTINCTION: only — the native descriptor witnesses' gate)"
+  - "tools/interactive/ls-fid-table.exp (EXTINCTION: only — the 9P fid table's ENFILE and recovery witness)"
   - "tools/interactive/flood-174.exp"
   - "tools/interactive/freeze-172.exp"
   - "tools/interactive/ls-gfx-font.exp"
+  - "tools/interactive/ls-gfx.exp (EXTINCTION: only -- its bring-up wait for aurora's selftest line)"
   - "tools/warp/quarry-wedge.exp"
   - "tools/stall-watch.py (`kernel base:` — see below)"
   - "tools/check-arc-gates.sh"
@@ -63,11 +108,13 @@ mirrors:
   - "tools/interactive/ls-halcyon-session-instrument.exp"
   - "tools/interactive/ls-gfx-session-image.exp"
   - "tools/interactive/ls-halcyon.exp"
+  - "tools/interactive/pty-4.exp"
   - "tools/interactive/pty-susp-pouch.exp"
   - "tools/interactive/r5f9-ash.exp"
   - "tools/test-smp-classify.sh (the classifier's own fixtures — both literals)"
   - "tools/testdata/smp-classify/real-pass-harness.log (a classifier input fixture)"
   - "tools/warp/composed-screen.exp"
+  - "tools/warp/warp-poison-retire.exp (EXTINCTION: only)"
   - "tools/interactive/ls-gfx-dosbox.exp"
   - "tools/interactive/ls-gfx-dosbox-conf.exp"
   - "tools/interactive/ls-gfx-dosbox-duke3d.exp"
@@ -77,11 +124,13 @@ mirrors:
   - "tools/interactive/ls-gfx-throttle.exp"
   - "tools/interactive/im1-sak-lever.exp"
   - "tools/interactive/im3-lex-curiata.exp"
+  - "tools/interactive/ls-serial-sak-typeahead.exp"
   - "tools/interactive/ls-imperium.exp"
   - "tools/interactive/ls-bghome-stall.exp"
   - "tools/interactive/s7-nora-probe.exp"
   - "tools/interactive/manual.exp"
   - "tools/interactive/pts-probe.exp"
+  - "tools/interactive/ps-many.exp"
 literals:
   - "Thylacine boot OK"
   - "EXTINCTION:"
@@ -91,8 +140,9 @@ literal-scan:
 literal-mentions:
   - "tools/warp-host.sh (a usage comment)"
   - "tools/interactive/go8d.exp (a prose note)"
+  - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-10-15
+updated: 2026-12-10
 ---
 ## The surface
 
@@ -121,12 +171,26 @@ stalled). And `verify-kaslr.sh` is the ROADMAP §4.2 exit-criterion gate for
 take an invariant's only runtime witness with it.
 
 **The `EXTINCTION:` prefix is ABI; the message body after it is not — except
-that one gate depends on six of them.** `tools/test-fault.sh` runs eight
-variants (`ALL_VARIANTS`), and its `expected_for` case matches six bodies:
-`EXTINCTION: stack canary mismatch`, `... PTE violates W^X`, `... BTI fault`,
-`... kernel stack overflow` (three provokers), `... recursive kernel fault`,
-and `... el1-sync recursion` (printed by `arch/arm64/exception.c`'s recursion
-guard, not by `extinction()`). The comment directly above it says "Keep the
+that one gate depends on thirteen of them.** `tools/test-fault.sh` runs twenty-three
+variants (`ALL_VARIANTS`), and its `expected_for` case matches thirteen bodies:
+`EXTINCTION: stack canary mismatch`, `... PTE violates W^X`, and since
+2026-10-27 `... PTE violates W^X at install (kernel page)`, `... (kernel L2
+block)`, `... (kernel L1 block)` and `... (user page)` (the
+four `wxe_install_*` variants, printed by `arch/arm64/mmu.c`'s leaf encoders;
+operator vote 22; `extinction_mmu_off`, since 2026-10-27, expects the `(kernel
+page)` body too, printed before the MMU is on), `... BTI fault`,
+`... kernel stack overflow` (eight provokers; where the path is the claim, `require_for` also names `(thread stack, caught at the vector)`, `(overflow-stack guard)` or `(current-thread kstack guard)`, so those three parentheticals are tool-matched too), `... recursive kernel fault`,
+`... el1-sync recursion` (printed by `arch/arm64/exception.c`'s recursion
+guard, not by `extinction()`), and, since 2026-10-14, `EXTINCTION: peer chatter:
+this banner must reach the wire whole` (`extinction_peer_chatter`, which
+`whole_line_for` matches as an entire line, so a banner torn by a peer's
+console byte fails it), and, since 2026-10-26, `EXTINCTION: CSPRNG unseeded:
+neither RNDR nor a virtio-mmio virtio-rng gave the boot reseed entropy;
+refusing to start userspace` (`no_entropy`, printed by `kernel/main.c`'s vote-18 refusal
+on a launch with no strong entropy source), and, since 2026-10-27, `EXTINCTION:
+unhandled kernel alignment fault` (`vbar_pre_reloc` and `vbar_pre_mmu`, printed by
+`arch/arm64/fault.c`'s alignment arm for a fault taken with the MMU off;
+`vbar_boot_main` expects the `PTE violates W^X` body). The comment directly above it says "Keep the
 case below in sync with this" — an instruction to a person, inside the file,
 which is the weakest form of the guarantee ([[dec-2026-08-15-cutover]]).
 Reword one of those messages for clarity and the corresponding
@@ -463,7 +527,7 @@ That is the implementation track's call.
   that this note called it informational for two weeks. `verify-kaslr.sh` is
   I-16's runtime witness.
 - A reworded extinction **message** is an ABI break for `test-fault.sh`'s
-  eight matched variants (six bodies), which is not what "the prefix is the
+  twenty-three matched variants (thirteen bodies), which is not what "the prefix is the
   ABI" leads a reader to expect.
 - **Settled 2026-09-25** (the item the 2026-09 recount left open): the
   `el1_sync_runaway` body is already in the pinned set. `test-fault.sh` lists
@@ -495,3 +559,47 @@ That is the implementation track's call.
 [[sub-substrate-gates]] · [[sub-substrate-machine]] ·
 [[sub-substrate-interactive]] · [[moc-substrate]] · [[sub-kernel-cons]] (the
 delivery half).
+
+### Native clipboard qualification consumer (October 3)
+
+The opt-in `ls-halcyon-clipboard` scenario fails on `EXTINCTION:` during boot
+and session work. It is a new mirror of the unchanged prefix, not a new banner
+or message-body contract. Its native byte/SAK workflow is recorded in the
+Halcyon interaction status and substrate interactive dossier.
+
+### Private-ring clipboard consumer (November 3)
+
+The opt-in `ls-halcyon-clipboard-async` scenario fails on `EXTINCTION:` during boot
+and at each of its probe runs. It is a new mirror of the unchanged prefix.
+
+### Stopped-server consumer (November 3)
+
+The opt-in `ls-nora-stopped-copy` scenario fails on `EXTINCTION:` during its probe's
+run. It is a new mirror of the unchanged prefix.
+
+### Paste-flow consumer (November 4)
+
+The opt-in `ls-halcyon-paste-flow` scenario fails on `EXTINCTION:` at every step of its
+session. It is a new mirror of the unchanged prefix.
+
+### Paste-latency consumer (November 17)
+
+The opt-in `ls-halcyon-paste-latency` scenario fails on `EXTINCTION:` at every wait of its
+session. It is a new mirror of the unchanged prefix.
+
+### Paste-key consumer (November 3)
+
+The opt-in `ls-ut-paste` scenario fails on `EXTINCTION:` during its probe's run. It is a
+new mirror of the unchanged prefix.
+
+### Session-account consumer (November 4)
+
+The `ls-session-account` scenario fails on `EXTINCTION:` while it reads an account. It
+is a new mirror of the unchanged prefix.
+
+### Existing PTY-envelope consumer (October 4)
+
+The opt-in `ls-halcyon-clipboard-pty-capacity` scenario also fails on
+`EXTINCTION:` during boot/session setup. Its executable matcher is an ABI mirror,
+not merely a literal mention. The runner keeps the failed larger-workspace
+witness separate from this sixteen-PTY/fourteen-controller qualification.

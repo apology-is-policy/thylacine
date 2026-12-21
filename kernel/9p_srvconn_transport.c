@@ -62,8 +62,8 @@ static int srvconn_transport_recv(void *ctx, u8 *buf, size_t cap) {
     // runs the elected reader's recv with NO per-op timeout for steady-state
     // ops -- the deadline is caller-set (srvconn_attach_dev9p_root arms
     // HANDSHAKE_DEADLINE for the serial handshake, then resets it to 0 = "block
-    // until reply / EOF / death" for everything after). Auto-arming OP_DEADLINE
-    // here would re-impose a per-op timeout whose expiry abandons one in-flight
+    // until reply / EOF / death" for everything after). Arming a per-op deadline
+    // here would re-impose a timeout whose expiry abandons one in-flight
     // op and DESYNCS the shared byte stream -- the stalk-3c bug §21.10 restores
     // §21 to fix. A genuinely-hung server now blocks the caller (death-
     // interruptible via #811), as Plan 9 / local Linux-9p do, rather than
@@ -89,6 +89,26 @@ static bool srvconn_transport_recv_ready(void *ctx, struct poll_waiter *pw) {
     if (!st || st->magic != P9_SRVCONN_TRANSPORT_MAGIC || !st->cn) return true;
     short rev = srvconn_poll(st->cn, /*client=*/true, POLLIN, pw);
     return (rev & (POLLIN | POLLHUP | POLLERR)) != 0;
+}
+
+// Room in c2s for the whole frame, or a send that fails at once. The hook goes
+// on the conn's room list, which every c2s drain walks (devsrv's three server
+// reads: srvconn_server_recv, its blocking twin, srvconn_io_nonblock) and the
+// teardown, so room freed after the sample finds it.
+static bool srvconn_transport_send_ready(void *ctx, size_t need,
+                                         struct poll_waiter *pw) {
+    struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;
+    if (!st || st->magic != P9_SRVCONN_TRANSPORT_MAGIC || !st->cn) return true;
+    return srvconn_client_send_ready(st->cn, (long)need, pw);
+}
+
+// The conn's client deadline, the one its recv reads: the handshake's room wait
+// ends with it (vote M70). A bad adapter answers a past instant, which ends the
+// wait at once.
+static u64 srvconn_transport_deadline(void *ctx) {
+    struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;
+    if (!st || st->magic != P9_SRVCONN_TRANSPORT_MAGIC || !st->cn) return 1;
+    return srvconn_client_deadline(st->cn);
 }
 
 static int srvconn_transport_recv_now(void *ctx, u8 *buf, size_t cap) {
@@ -183,16 +203,20 @@ struct p9_transport_ops p9_srvconn_transport_ops(struct p9_srvconn_transport *st
     ops.close             = srvconn_transport_close;
     ops.recv_ready        = srvconn_transport_recv_ready;
     ops.recv_now          = srvconn_transport_recv_now;
+    ops.send_ready        = srvconn_transport_send_ready;
     ops.hangup            = srvconn_transport_hangup;
+    ops.deadline          = srvconn_transport_deadline;
     ops.ctx               = (void *)st;
     return ops;
 }
 
+#ifdef KERNEL_TESTS
 bool p9_srvconn_transport_is_open(const struct p9_srvconn_transport *st) {
     if (!st)                                     return false;
     if (st->magic != P9_SRVCONN_TRANSPORT_MAGIC) return false;
     return st->cn != NULL;
 }
+#endif // KERNEL_TESTS
 
 struct SrvConn *p9_srvconn_transport_conn(const struct p9_client *c) {
     if (!c) return NULL;
@@ -204,4 +228,25 @@ struct SrvConn *p9_srvconn_transport_conn(const struct p9_client *c) {
         (struct p9_srvconn_transport *)c->transport.ops.ctx;
     if (!st || st->magic != P9_SRVCONN_TRANSPORT_MAGIC) return NULL;
     return st->cn;
+}
+
+// Private progress uses the existing role-aware nonblocking channel primitive.
+// The owner provides exclusivity and the lifetime reference (header contract).
+static int srvconn_progress_send(void *ctx, const u8 *buf, size_t len) {
+    return (int)srvconn_io_nonblock(ctx, false, true, (void *)buf, (long)len);
+}
+
+static int srvconn_progress_recv(void *ctx, u8 *buf, size_t cap) {
+    return (int)srvconn_io_nonblock(ctx, false, false, buf, (long)cap);
+}
+
+static void srvconn_progress_abort(void *ctx) {
+    srvconn_teardown(ctx);
+}
+
+struct p9_transport_try_ops p9_srvconn_progress_ops(struct SrvConn *cn) {
+    return (struct p9_transport_try_ops){
+        .send = srvconn_progress_send, .recv = srvconn_progress_recv,
+        .abort = srvconn_progress_abort, .ctx = cn,
+    };
 }

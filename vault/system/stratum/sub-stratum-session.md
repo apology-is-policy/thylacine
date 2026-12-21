@@ -15,8 +15,97 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 9.9", "docs/CORVUS-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-09-24
+updated: 2026-11-16
 ---
+## Route to the console renderer's place channel
+
+login routes `halcyon`, the console renderer's inline-media place channel
+(HALCYON.md 14.7.2), beside the thirteen resident names unless it would start
+the session compositor on a successful authentication, that is unless the
+image has the session lever and login was not passed `--no-session`
+(`private_service_registry(console_place)`). The lever and the flag are read
+before the view is made and before anyone authenticates, so a login that
+would start the compositor routes the thirteen only whatever happens next: when
+authentication fails, when it serves `!recover`, and when the compositor
+fails and it runs its fallback shell. Among the routed logins are the console
+getty's on an image without the session lever and joey's seeded boot logins
+(`--no-session`), whose shells run a fixed script on pipes: login does not
+know whether it sits on the console. The renderer's posting is a trusted one (joey spawns
+it with MAY_POST_SERVICE), which a route may resolve; a capability-posted
+`halcyon` would be refused. The route is not authority and adds no gate: the
+place channel has no peer gate and serves one connection at a time, so any
+process of a login that routes it can hold its slot, fill its accept backlog or
+place into the console transcript, and a process that outlives its login keeps
+that reach against the next console user. A session compositor's panes use
+the session's own `halcyon-<user>`, a local posting and never a route, and
+`view` without that address finds no console channel there, also when the
+image runs halcyond as the console renderer; the fallback shell of a session
+whose compositor failed has no inline media. In a login that routes the name,
+the route is offline where no console halcyond posts it, and the reservation
+means that login's processes cannot post `halcyon` themselves; a session
+compositor's login reserves nothing. The console shell's side is witnessed by the two gates that
+show a picture on the console renderer (ls-gfx-jpeg, ls-gfx-inline-view); the
+session's by `tools/interactive/ls-halcyon-session-route.exp`, on an image
+that runs both the console renderer and the session compositor, so that the
+name is posted while the pane asks: the scenario runs `stat` in a pane and
+reads the exit status off the Instrument bar's log line, and a posted
+resident route stats where the posted `/srv/halcyon` does not. On a session
+image whose console is aurora's nobody posts the name and the scenario runs
+reduced: the failing stat shows only that the session's view does not route
+the name (a routed name stats while its service is offline), and the pass
+line says so. On any other image it SKIPs and names its bake;
+docs/agent/GATES.md lists the images a whole-fleet run needs. This is a login-policy
+update the operator ratified on November 13
+(docs/SRV-SESSION-REGISTRY-DESIGN.md, the November 12 paragraphs).
+
+## The session starter and the line to the Mac (November 14)
+
+login starts every session's program, ut or `halcyond --session`, through newns
+([[sub-newns]], vote M13). The spawn is unchanged but for its program: newns is born with the
+user's identity, the shell's cap mask, the session's perms and descriptors (consctl at fd 3 on
+the ut path). It mounts `/srv/mac` at `/mnt/mac` as the user, then execs the program in place,
+and the exec keeps all of that. Before the spawn login makes the empty directory `/mnt/mac`,
+since it owns the pool root and newns cannot create there. `mac` is the thirteenth resident
+name, so the session's open reaches the driver's post ([[sub-mac-line]]) and no session program
+can shadow it.
+
+## Resident cancellation route (October 2)
+
+Login's fixed resident service map now includes `tapestry-interaction`, so a
+session cannot shadow the cancellation coordinator with a locally posted name.
+The route is not authority: Tapestry requires an exact normal-renderer
+reservation and fresh kernel peer stripes. It charges one session connection;
+D7's 16 per-session / 48 combined / 64 global limits remain unchanged.
+
+## D7 concurrent sessions (October 1)
+
+Before AUTH, login replaces `/srv` with a private factory-created view and
+closes the boot source descriptor. Its shell, proxy and Halcyon inherit the
+view but never the factory role. Each login has its own home service name,
+including two simultaneous logins for the same principal.
+
+The coordinator now holds one proven DEK lease per (ctl connection, dataset),
+bounded to 64 pairs. A second connection must successfully UNWRAP and match
+the existing key; an unlocked dataset is not evidence of its authority.
+Only the last lease release removes the key. Provisioning reserves lease
+capacity before creating a dataset; table exhaustion cannot publish an
+unleased key. These fixes are in Astra's isolated Stratum checkout/branch,
+`stratum-astra`, `codex/astra-session-dek`, not yet in shared Stratum main.
+
+A real logout regression exposed dirty data left behind after key eviction:
+the next whole-pool fsync failed ELOCKED, including unrelated Corvus writes.
+Eviction now drains buffered writes under the filesystem's exclusive lock
+before removing the key. Explicit failure preserves the key and lease for
+retry. Connection destruction retains the existing best-effort eviction
+policy: failed final eviction can leave a key resident; this is not claimed
+as qualified storage-failure recovery; see [[seam-stratum-final-eviction-failure]].
+Successful drain is not a commit barrier.
+
+Real CPU1 checks now cover three overlapping users, two simultaneous logins
+for one user, surviving-home access after one logout, and twenty distinct
+login/logout cycles. Haul posting and encrypted reading also pass with three
+users held live. Evidence: `work/oct1-srv-sessions/`.
+
 ## Purpose
 
 Give each logged-in user an encrypted home that only their session can
@@ -95,8 +184,9 @@ At login, in order:
    **The lease is conn-bound**, so login's `/ctl` attach must stay open for
    the whole session.
 4. spawn the per-user proxy, attach `ds:<user>`, mount at `/home/<user>`.
-5. … session …
-6. `evict-dek` — zero and remove. Conn-destroy auto-evicts too; explicit
+5. make `/mnt/mac` and start the session's program through newns (above).
+6. … session …
+7. `evict-dek` — zero and remove. Conn-destroy auto-evicts too; explicit
    eviction zeroes promptly.
 
 Each `/ctl` verb is **one Twrite of an exact-length payload**. A partial
@@ -289,6 +379,12 @@ any fork). The session shell `ut` is
 deliberately left unsealed -- see the census at `CAP_TCB_DIAL` in `caps.h`.
 
 ## login degrades to the console shell when the compositor cannot start (2026-09-07)
+
+**The session has a memory account of its own (MM-1c, vote 58).** Login makes it with
+`t_account_child` before it binds the home, and a failure refuses the login. Login holds its
+control and stays alive for the session. The home proxy, `aurora-push`, the shell and
+`halcyond` are born under it with `Command::account`, so a session's memory is counted
+separately from the machine's and from the next login's ([[sub-kernel-accounts]]).
 
 [[seam-login-halcyond-fallback]] is now **closed**. A session-lever image
 (`/lib/halcyon/session == "on"`) booted console-mode was a real lock-out:

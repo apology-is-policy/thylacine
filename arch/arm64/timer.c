@@ -29,6 +29,7 @@
 #include <thylacine/smp.h>
 #include <thylacine/types.h>
 #include <thylacine/vdso.h>     // vdso_publish_wall (mirror the wall offset)
+#include <thylacine/visibility.h>
 
 // Compile-time sanity: PPI 11 → INTID 27 (architectural per ARMv8 ARM
 // D11.2.4). Catches a regression to GIC_PPI_TO_INTID's offset.
@@ -119,7 +120,8 @@ bool timer_init(u32 hz) {
     g_ticks  = 0;
 
     // Arm the boot CPU's timer. Each secondary arms its own (per-CPU
-    // banked) timer via timer_arm_this_cpu() from per_cpu_main.
+    // banked) timer once the production flag is up, from
+    // smp_secondary_arm_tick_once (its idle loop's top or its first IPI).
     timer_arm_this_cpu();
 
     return true;
@@ -140,6 +142,18 @@ void timer_arm_this_cpu(void) {
     write_cntv_ctl_el0(CNTV_CTL_ENABLE);
 }
 
+#ifdef KERNEL_TESTS
+void timer_disarm_this_cpu(void) {
+    write_cntv_ctl_el0(0);
+}
+
+bool timer_enabled_this_cpu(void) {
+    u64 v;
+    __asm__ __volatile__("mrs %0, cntv_ctl_el0" : "=r"(v));
+    return (v & CNTV_CTL_ENABLE) != 0;
+}
+#endif // KERNEL_TESTS
+
 // ---------------------------------------------------------------------------
 // Tickless idle one-shot (NO_HZ_IDLE; docs/TICKLESS-IDLE.md, #299).
 //
@@ -152,6 +166,7 @@ void timer_arm_this_cpu(void) {
 // TI-2, so nothing here changes behavior yet.
 // ---------------------------------------------------------------------------
 
+VISIBLE_IF_KERNEL_TESTS
 u32 timer_oneshot_tval(u64 target_cnt, u64 now_cnt) {
     u64 delta = (target_cnt > now_cnt) ? (target_cnt - now_cnt) : 0;
     if (delta < TIMER_MIN_RELOAD) delta = TIMER_MIN_RELOAD;
@@ -217,6 +232,7 @@ u64 timer_now_ns(void) {
          + (cnt % g_freq) * 1000000000ull / g_freq;
 }
 
+VISIBLE_IF_KERNEL_TESTS
 u64 timer_ns_to_counter_at(u64 ns, u64 freq_hz) {
     if (freq_hz == 0) return 0;
     u64 sec = ns / 1000000000ull;
@@ -243,6 +259,7 @@ u64 timer_ns_to_counter(u64 ns) {
 // ---------------------------------------------------------------------------
 static u64 g_wallclock_offset_ns;   // CLOCK_REALTIME = timer_now_ns() + this
 
+#ifdef KERNEL_TESTS
 u64 timer_wallclock_offset_ns(u64 epoch_seconds, u64 mono_now_ns) {
     u64 epoch_ns = epoch_seconds * 1000000000ull;
     // Fail-soft on a 0 epoch (no RTC), AND on the implausible case epoch_ns <
@@ -254,6 +271,7 @@ u64 timer_wallclock_offset_ns(u64 epoch_seconds, u64 mono_now_ns) {
         return 0;
     return epoch_ns - mono_now_ns;
 }
+#endif // KERNEL_TESTS
 
 // Publish a fresh wall-clock offset from a full-nanosecond epoch. The boot
 // anchor (write-once before smp_init) and the runtime re-anchor
@@ -320,6 +338,10 @@ u64 timer_wallclock_offset_ns_now(void) {
 }
 
 void timer_busy_wait_ticks(u64 n) {
+    // g_ticks is cpu0's, and before smp_enable_secondary_preemption a secondary has
+    // no tick of its own to end its WFI, so off cpu0 this waits for ever.
+    if (smp_cpu_idx_self() != 0)
+        extinction("timer_busy_wait_ticks off the boot CPU");
     u64 target = g_ticks + n;
     while (g_ticks < target) {
         __asm__ __volatile__("wfi" ::: "memory");

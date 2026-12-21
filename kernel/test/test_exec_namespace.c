@@ -48,29 +48,6 @@
 #include <thylacine/vivarium.h>    // #217: VIV_PROT_* (the MAP_FIXED prot word)
 #include <thylacine/vma.h>         // #217: vma_drain
 
-extern struct Spoor *exec_resolve_from_namespace(struct Proc *p, const char *name,
-                                                 size_t name_len, size_t *size_out);
-// Non-static in syscall.c but header-less, like the resolver above.
-extern s64 sys_mmap_file_for_proc(struct Proc *p, u64 fd_raw, u64 length_raw,
-                                  bool exec, u64 offset);
-extern s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
-                                        u64 length_raw, u32 pr, u64 offset);
-extern s64 sys_burrow_map_file_for_proc(struct Proc *p, u64 fd_raw, u64 offset,
-                                        u64 length_raw, u64 prot_raw, u64 flags_raw,
-                                        u64 addr_raw);
-
-void test_exec_ns_resolve_absolute_ok(void);
-void test_exec_ns_resolve_relative_ok(void);
-void test_exec_ns_miss_returns_null(void);
-void test_exec_ns_non_executable_denied(void);
-void test_exec_ns_noexec_mount_denied(void);      // #217
-void test_mmap_file_noexec_mount_denied(void);    // #217
-void test_mmap_file_devenv_never_exec_backs(void); // #217 F1
-void test_map_file_native_arms(void);              // B-1d
-void test_map_file_native_refusals(void);          // B-1d
-void test_map_file_native_noexec_denied(void);     // B-1d
-void test_exec_ns_pheno_mount_crossing(void);      // VIVARIUM section 13
-
 void test_exec_ns_resolve_absolute_ok(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
@@ -161,6 +138,12 @@ void test_exec_ns_noexec_mount_denied(void) {
     struct Spoor *during = (mrc == 0)
         ? exec_resolve_from_namespace(t->proc, "/bin/hello", 10, &denied_size)
         : NULL;
+    // A spawn refused there says why.
+    int spawn_rc = (mrc == 0 && !during)
+        ? sys_spawn_full_argv_debug_for_proc(t->proc, "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u,
+                                             CAP_NONE, 0u, false, 0u, 0u, NULL, 0u,
+                                             NULL, 0u, 0u, 0u)
+        : -T_E_ACCES;
     if (mrc == 0) (void)unmount(t->proc->territory, mp);
     size_t after_size = 0;
     struct Spoor *after = exec_resolve_from_namespace(t->proc, "/bin/hello", 10, &after_size);
@@ -170,6 +153,7 @@ void test_exec_ns_noexec_mount_denied(void) {
         "DENY: exec resolution refuses a binary on an MNOEXEC device instance "
         "-- a noexec mount that still permits exec is not noexec");
     TEST_ASSERT(denied_size == 0, "size_out stays 0 on the noexec deny");
+    TEST_EXPECT_EQ(spawn_rc, -T_E_ACCES, "a spawn from a noexec mount reads EACCES");
     TEST_ASSERT(after != NULL,
         "CONTROL: the SAME resolve succeeds again once the mount is gone "
         "(so the deny came from MNOEXEC, not from a broken /bin/hello)");
@@ -211,7 +195,7 @@ void test_exec_ns_pheno_mount_crossing(void) {
     int mrc1 = mount(t->proc->territory, src, mp, MPHENO_LINUX);
     struct Spoor *out1 = NULL;
     bool pheno_on = false;
-    if (mrc1 == 0) (void)stalk_cross_mounts(t->proc, probe, &out1, &pheno_on);
+    if (mrc1 == 0) (void)stalk_cross_mounts(t->proc, probe, &out1, &pheno_on, NULL);
     if (out1) spoor_clunk(out1);
     if (mrc1 == 0) (void)unmount(t->proc->territory, mp);
 
@@ -219,7 +203,7 @@ void test_exec_ns_pheno_mount_crossing(void) {
     int mrc2 = mount(t->proc->territory, src, mp, 0);
     struct Spoor *out2 = NULL;
     bool pheno_off = false;
-    if (mrc2 == 0) (void)stalk_cross_mounts(t->proc, probe, &out2, &pheno_off);
+    if (mrc2 == 0) (void)stalk_cross_mounts(t->proc, probe, &out2, &pheno_off, NULL);
     if (out2) spoor_clunk(out2);
     if (mrc2 == 0) (void)unmount(t->proc->territory, mp);
 

@@ -86,7 +86,7 @@ key "meta_l+f"
 capture workspace
 lc_raw_send "\001b" "serial BREAK must not authorize in graphical-only posture"
 witness baseline
-key "ctrl+alt+delete"
+key "ctrl+alt+f10"
 after 1000
 capture empty
 key "ret"
@@ -95,7 +95,7 @@ after 1200
 type "imperium chown dac\n"
 after 1200
 capture request
-key "ctrl+alt+delete"
+key "ctrl+alt+f10"
 after 1000
 capture prompt
 type "imperium-key-michael-v1"
@@ -125,7 +125,7 @@ witness restored
 # Wrong key: the requesting tool must return and the original shell stay plain.
 type "imperium kill\n"
 after 1200
-# The second reserved chord: keyboards without Delete (this leg proves F10).
+# The primary physical attention chord is also exercised on denial.
 key "ctrl+alt+f10"
 capture axe
 type "deliberately-wrong-key"
@@ -138,7 +138,7 @@ witness denied
 # Escape cancels without KDF/authority; input must not leak into the workspace.
 type "imperium chown\n"
 after 1200
-key "ctrl+alt+delete"
+key "ctrl+alt+f10"
 key "esc"
 capture cancelled
 key "ret"
@@ -146,6 +146,18 @@ lc_expect "corvus: imperium: DECLINED at the prompt" "operator cancellation"
 after 1000
 witness cancelled
 capture final
+# Each of the four episodes above must have closed through its restore. A seat
+# that fails at the restore cancels the episode's grant and then recovers by
+# itself, and the chords after it work, so nothing above would notice it.
+log_file
+set fh [open $transcript r]
+fconfigure $fh -translation binary
+set seen [read $fh]
+close $fh
+if {[regexp {lictor: seat failed: [^\r\n]*} $seen hit]} { lc_fail "a trusted episode failed: $hit" }
+set closed [regexp -all {lictor: episode closed: frame rebound generation=[0-9]+} $seen]
+if {$closed != 4} { lc_fail "$closed of the 4 trusted episodes closed with the compositor's frame rebound" }
+lc_pass "all four trusted episodes closed through their restore, the compositor's frame rebound, and the seat never failed"
 # Test builds start the GPU wire fence sequence just short of its rewind point
 # (usr/lictor/src/fence.rs), so a session that reached the desktop has crossed
 # a REAL rewind against the real device, and every present, takeover and

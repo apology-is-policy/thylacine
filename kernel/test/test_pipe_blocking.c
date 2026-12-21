@@ -7,12 +7,10 @@
 //   - writes to a full pipe (registers a write poll-hook and sleeps; boot reads or
 //     closes the read end to wake it).
 //
-// The pattern mirrors `kernel/test/test_rendez.c::test_rendez_basic_
-// handoff`: spawn consumer + ready + sched (yield to consumer). After
-// the yield returns, consumer has reached its first sleep. Boot does
-// the wake-triggering action. Boot sched()s again; consumer runs to
-// completion + calls sched() at the end (parks; never returns from
-// entry).
+// The consumer runs in a test_dying slot (a thread of a fresh Proc): the test
+// starts it, yields until it sleeps in the pipe, does the wake-triggering
+// action, waits for its result, and reaps it (pb_reap). A failed test's
+// consumer is the runner's sweep's to kill and reap.
 //
 // Coverage:
 //
@@ -65,8 +63,30 @@
 static struct Spoor *g_rd;
 static struct Spoor *g_wr;
 static volatile long g_consumer_result;
-static volatile bool g_consumer_exited;
 static u8            g_consumer_buf[PIPE_BUF_SIZE];
+
+// The consumers run in test_dying slots: each in a fresh Proc, so a kill ends one
+// asleep in the pipe (the wait returns on death, #811), and the runner's sweep
+// ends and reaps one a failed test left. This suite claims them, and its release
+// closes the ends that test left open (test_pipe_blocking_release).
+static struct test_dying g_pb_slot[3];
+
+// Once done is seen the consumer's fn has returned and uses no end, so the
+// caller may close them; false (and the slot left to the sweep) otherwise.
+static bool pb_reap(u32 i) {
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_pb_slot[i]));
+    if (!test_dying_done(&g_pb_slot[i])) {
+        test_fail("a pipe consumer never returned: its ends stay open");
+        return false;
+    }
+    test_dying_reap(&g_pb_slot[i]);
+    return true;
+}
+
+static void pb_close(struct Spoor **end) {
+    if (*end) spoor_clunk(*end);
+    *end = NULL;
+}
 
 static long dev_write(struct Spoor *c, const void *buf, long n) {
     return c->dev->write(c, buf, n, 0);
@@ -77,74 +97,59 @@ static long dev_read(struct Spoor *c, void *buf, long n) {
 }
 
 // =============================================================================
-// Forward decls.
-// =============================================================================
-
-void test_pipe_blocking_write_wakes_sleeping_reader(void);
-void test_pipe_blocking_read_wakes_sleeping_writer(void);
-void test_pipe_blocking_close_write_end_wakes_reader_with_eof(void);
-void test_pipe_blocking_close_read_end_wakes_writer_with_epipe(void);
-void test_pipe_blocking_hangup_wakes_reader_with_eof(void);
-void test_pipe_blocking_hangup_wakes_writer_with_epipe(void);
-
-// =============================================================================
 // Consumer entries. Each: do one blocking op; publish the result (RELEASE, after
-// the buffer it describes); park TERMINALLY. A trailing bare sched() was a
-// yield: the helper stayed RUNNABLE, an idle peer could steal and run it, and
-// the thread_free that reaped it raced a running thread (the B-0 poll audit
-// round 5 F2 class). The waiters acquire-load the result.
+// the buffer it describes); return, and the slot's entry parks it terminally.
+// The waiters acquire-load the result.
 // =============================================================================
 
-static void consumer_read_entry(void) {
+static void consumer_read_entry(void *arg) {
+    (void)arg;
     long r = dev_read(g_rd, g_consumer_buf, (long)sizeof(g_consumer_buf));
     __atomic_store_n(&g_consumer_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_consumer_exited);
 }
 
-static void consumer_write_one_byte_entry(void) {
+static void consumer_write_one_byte_entry(void *arg) {
+    (void)arg;
     static const u8 byte = 0x42;
     long r = dev_write(g_wr, &byte, 1L);
     __atomic_store_n(&g_consumer_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_consumer_exited);
 }
 
 // The SECOND consumer of the two-waiter tests: its own result slot + buffer,
 // so the test can tell which of the two waiters an edge released.
 static volatile long g_consumer2_result;
-static volatile bool g_consumer2_exited;
 static u8            g_consumer2_buf[PIPE_BUF_SIZE];
 
-static void consumer2_read_entry(void) {
+static void consumer2_read_entry(void *arg) {
+    (void)arg;
     long r = dev_read(g_rd, g_consumer2_buf, (long)sizeof(g_consumer2_buf));
     __atomic_store_n(&g_consumer2_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_consumer2_exited);
 }
 
-static void consumer2_write_one_byte_entry(void) {
+static void consumer2_write_one_byte_entry(void *arg) {
+    (void)arg;
     static const u8 byte = 0x43;
     long r = dev_write(g_wr, &byte, 1L);
     __atomic_store_n(&g_consumer2_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_consumer2_exited);
 }
 
 // A third consumer, so a single edge can be shown to release MORE THAN ONE
 // blocked waiter (the wake-ALL property specs/pipe.tla now pins) AND a woken
 // waiter can be shown to re-sample and re-sleep when a peer took the bytes.
 static volatile long g_consumer3_result;
-static volatile bool g_consumer3_exited;
 static u8            g_consumer3_buf[PIPE_BUF_SIZE];
 
-static void consumer3_read_entry(void) {
+static void consumer3_read_entry(void *arg) {
+    (void)arg;
     long r = dev_read(g_rd, g_consumer3_buf, (long)sizeof(g_consumer3_buf));
     __atomic_store_n(&g_consumer3_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_consumer3_exited);
 }
 
-static void consumer3_write_one_byte_entry(void) {
+static void consumer3_write_one_byte_entry(void *arg) {
+    (void)arg;
     static const u8 byte = 0x44;
     long r = dev_write(g_wr, &byte, 1L);
     __atomic_store_n(&g_consumer3_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_consumer3_exited);
 }
 
 // =============================================================================
@@ -154,16 +159,15 @@ static void consumer3_write_one_byte_entry(void) {
 void test_pipe_blocking_write_wakes_sleeping_reader(void) {
     g_rd = NULL;
     g_wr = NULL;
-    g_consumer_result = -999; g_consumer_exited = false;
+    g_consumer_result = -999;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
-    struct Thread *consumer = thread_create(kproc(), consumer_read_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_pb_slot[0], consumer_read_entry, NULL, /*dead_now=*/false),
+                "start the consumer");
     // Yield to consumer. It enters dev_read; pipe is empty, !write_eof
     // → registers a read poll-hook and sleeps. Scheduler picks boot again; we resume.
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_YIELD_UNTIL(test_dying_parked(&g_pb_slot[0]));
+    TEST_ASSERT(test_dying_parked(&g_pb_slot[0]),
         "consumer should be SLEEPING after reaching dev_read on empty");
 
     // Boot side: write 5 bytes. devpipe_write appends + wakes
@@ -172,7 +176,7 @@ void test_pipe_blocking_write_wakes_sleeping_reader(void) {
     TEST_EXPECT_EQ(dev_write(g_wr, payload, (long)sizeof(payload)),
                    (long)sizeof(payload),
         "boot writes payload");
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_pb_slot[0]),
         "consumer left the rendez after write");
 
     // Yield. Consumer resumes inside sleep's loop; the ring readable
@@ -187,19 +191,16 @@ void test_pipe_blocking_write_wakes_sleeping_reader(void) {
             "consumer's bytes match what boot wrote");
     }
 
-    // Reap the consumer: it ran its op then parked in a trailing sched()
-    // (RUNNABLE, never returns from its entry). Without this it leaks as a
-    // runnable thread for the rest of the boot -- the band-NORMAL half of the
-    // #857 quiescence pollution. Matches test_cons / test_sched hygiene.
-    test_kthread_join_free(consumer, &g_consumer_exited);
-    spoor_clunk(g_rd);
-    spoor_clunk(g_wr);
+    // Reap the consumer: once its fn returned, the ends may close.
+    if (!pb_reap(0)) return;
+    pb_close(&g_rd);
+    pb_close(&g_wr);
 }
 
 void test_pipe_blocking_read_wakes_sleeping_writer(void) {
     g_rd = NULL;
     g_wr = NULL;
-    g_consumer_result = -999; g_consumer_exited = false;
+    g_consumer_result = -999;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
     // Boot fills the buffer completely so consumer's write blocks.
@@ -209,59 +210,57 @@ void test_pipe_blocking_read_wakes_sleeping_writer(void) {
                    (long)PIPE_BUF_SIZE,
         "boot fills the buffer");
 
-    struct Thread *consumer = thread_create(kproc(), consumer_write_one_byte_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_pb_slot[0], consumer_write_one_byte_entry, NULL, /*dead_now=*/false),
+                "start the consumer");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_pb_slot[0]));
+    TEST_ASSERT(test_dying_parked(&g_pb_slot[0]),
         "consumer should be SLEEPING after reaching dev_write on full");
 
     // Boot drains 10 bytes — makes space — walks the poll_list.
     u8 drain[10];
     TEST_EXPECT_EQ(dev_read(g_rd, drain, 10L), 10L, "boot drains 10 bytes");
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_pb_slot[0]),
         "consumer left the rendez after read");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE) != -999);
     TEST_EXPECT_EQ(g_consumer_result, 1L,
         "consumer wrote 1 byte after wake");
 
-    test_kthread_join_free(consumer, &g_consumer_exited);          // reap the parked helper (see write_wakes)
-    spoor_clunk(g_rd);
-    spoor_clunk(g_wr);
+    if (!pb_reap(0)) return;
+    pb_close(&g_rd);
+    pb_close(&g_wr);
 }
 
 void test_pipe_blocking_close_write_end_wakes_reader_with_eof(void) {
     g_rd = NULL;
     g_wr = NULL;
-    g_consumer_result = -999; g_consumer_exited = false;
+    g_consumer_result = -999;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
-    struct Thread *consumer = thread_create(kproc(), consumer_read_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_pb_slot[0], consumer_read_entry, NULL, /*dead_now=*/false),
+                "start the consumer");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_pb_slot[0]));
+    TEST_ASSERT(test_dying_parked(&g_pb_slot[0]),
         "consumer SLEEPING on empty read");
 
     // Boot closes the write end. devpipe_close sets write_eof + wakes
     // the poll_list. Consumer wakes; sees write_eof; returns 0 (EOF).
-    spoor_clunk(g_wr);
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    pb_close(&g_wr);
+    TEST_ASSERT(!test_dying_parked(&g_pb_slot[0]),
         "consumer left the rendez after close");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE) != -999);
     TEST_EXPECT_EQ(g_consumer_result, 0L,
         "consumer read returns 0 (EOF) after write end closed");
 
-    test_kthread_join_free(consumer, &g_consumer_exited);          // reap the parked helper (see write_wakes)
-    spoor_clunk(g_rd);
+    if (!pb_reap(0)) return;
+    pb_close(&g_rd);
 }
 
 void test_pipe_blocking_close_read_end_wakes_writer_with_epipe(void) {
     g_rd = NULL;
     g_wr = NULL;
-    g_consumer_result = -999; g_consumer_exited = false;
+    g_consumer_result = -999;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
     // Boot fills the buffer so consumer's write blocks.
@@ -271,17 +270,16 @@ void test_pipe_blocking_close_read_end_wakes_writer_with_epipe(void) {
                    (long)PIPE_BUF_SIZE,
         "boot fills the buffer");
 
-    struct Thread *consumer = thread_create(kproc(), consumer_write_one_byte_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_pb_slot[0], consumer_write_one_byte_entry, NULL, /*dead_now=*/false),
+                "start the consumer");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_pb_slot[0]));
+    TEST_ASSERT(test_dying_parked(&g_pb_slot[0]),
         "consumer SLEEPING on full write");
 
     // Boot closes the read end. devpipe_close sets read_eof + wakes
     // the poll_list. Consumer wakes; sees read_eof; returns -T_E_PIPE.
-    spoor_clunk(g_rd);
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    pb_close(&g_rd);
+    TEST_ASSERT(!test_dying_parked(&g_pb_slot[0]),
         "consumer left the rendez after close");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE) != -999);
@@ -293,8 +291,8 @@ void test_pipe_blocking_close_read_end_wakes_writer_with_epipe(void) {
     TEST_EXPECT_EQ(g_consumer_result, (long)(-T_E_PIPE),
         "consumer write returns -T_E_PIPE after read end closed");
 
-    test_kthread_join_free(consumer, &g_consumer_exited);          // reap the parked helper (see write_wakes)
-    spoor_clunk(g_wr);
+    if (!pb_reap(0)) return;
+    pb_close(&g_wr);
 }
 
 // The hangup (ARCH 21.10) wakes what the close of the write end wakes: a reader
@@ -306,22 +304,21 @@ void test_pipe_blocking_close_read_end_wakes_writer_with_epipe(void) {
 void test_pipe_blocking_hangup_wakes_reader_with_eof(void) {
     g_rd = NULL;
     g_wr = NULL;
-    g_consumer_result = -999; g_consumer_exited = false;
+    g_consumer_result = -999;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
-    struct Thread *consumer = thread_create(kproc(), consumer_read_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_pb_slot[0], consumer_read_entry, NULL, /*dead_now=*/false),
+                "start the consumer");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_pb_slot[0]));
 
     bool hung = pipe_hangup_write(g_wr);
-    bool woke = consumer->state != THREAD_SLEEPING;
+    bool woke = !test_dying_parked(&g_pb_slot[0]);
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE) != -999);
     long rc = __atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE);
-    spoor_clunk(g_wr);
+    pb_close(&g_wr);
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE) != -999);
-    test_kthread_join_free(consumer, &g_consumer_exited);
-    spoor_clunk(g_rd);
+    if (!pb_reap(0)) return;
+    pb_close(&g_rd);
 
     TEST_ASSERT(hung, "the write end hung up");
     TEST_ASSERT(woke, "the hangup woke the reader blocked on the empty ring");
@@ -331,25 +328,24 @@ void test_pipe_blocking_hangup_wakes_reader_with_eof(void) {
 void test_pipe_blocking_hangup_wakes_writer_with_epipe(void) {
     g_rd = NULL;
     g_wr = NULL;
-    g_consumer_result = -999; g_consumer_exited = false;
+    g_consumer_result = -999;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
     static u8 fill[PIPE_BUF_SIZE];
     TEST_EXPECT_EQ(dev_write(g_wr, fill, (long)PIPE_BUF_SIZE), (long)PIPE_BUF_SIZE,
         "fill the ring");
-    struct Thread *consumer = thread_create(kproc(), consumer_write_one_byte_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_pb_slot[0], consumer_write_one_byte_entry, NULL, /*dead_now=*/false),
+                "start the consumer");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_pb_slot[0]));
 
     bool hung = pipe_hangup_write(g_wr);
-    bool woke = consumer->state != THREAD_SLEEPING;
+    bool woke = !test_dying_parked(&g_pb_slot[0]);
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE) != -999);
     long rc = __atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE);
-    spoor_clunk(g_rd);
+    pb_close(&g_rd);
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_consumer_result, __ATOMIC_ACQUIRE) != -999);
-    test_kthread_join_free(consumer, &g_consumer_exited);
-    spoor_clunk(g_wr);
+    if (!pb_reap(0)) return;
+    pb_close(&g_wr);
 
     TEST_ASSERT(hung, "the write end hung up");
     TEST_ASSERT(woke, "the hangup woke the writer blocked on the full ring");
@@ -372,28 +368,23 @@ void test_pipe_blocking_hangup_wakes_writer_with_epipe(void) {
 //     drain re-walks the list, so under wake-one the drain re-wakes the next,
 //     and the bug hides behind the cascade. Only the no-cascade EOF edge with
 //     two waiters distinguishes it.)
-void test_pipe_blocking_multi_readers_share_one_empty_pipe(void);
 void test_pipe_blocking_multi_readers_share_one_empty_pipe(void) {
     g_rd = NULL;
     g_wr = NULL;
-    g_consumer_result  = -999; g_consumer_exited = false;
-    g_consumer2_result = -999; g_consumer2_exited = false;
-    g_consumer3_result = -999; g_consumer3_exited = false;
+    g_consumer_result  = -999;
+    g_consumer2_result = -999;
+    g_consumer3_result = -999;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
-    struct Thread *cs[3];
     volatile long *rs[3] = { &g_consumer_result, &g_consumer2_result, &g_consumer3_result };
-    volatile bool *es[3] = { &g_consumer_exited, &g_consumer2_exited, &g_consumer3_exited };
-    cs[0] = thread_create(kproc(), consumer_read_entry);
-    cs[1] = thread_create(kproc(), consumer2_read_entry);
-    cs[2] = thread_create(kproc(), consumer3_read_entry);
-    TEST_ASSERT(cs[0] && cs[1] && cs[2], "thread_create x3");
+    void (*fn[3])(void *) = { consumer_read_entry, consumer2_read_entry, consumer3_read_entry };
     for (int i = 0; i < 3; i++) {
-        ready(cs[i]);
-        TEST_YIELD_UNTIL(cs[i]->state == THREAD_SLEEPING);   // the 2nd/3rd sleeper
+        TEST_ASSERT(test_dying_start(&g_pb_slot[i], fn[i], NULL, /*dead_now=*/false),
+                    "start a consumer");
+        TEST_YIELD_UNTIL(test_dying_parked(&g_pb_slot[i]));   // the 2nd/3rd sleeper
     }
-    TEST_ASSERT(cs[0]->state == THREAD_SLEEPING && cs[1]->state == THREAD_SLEEPING
-                && cs[2]->state == THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_pb_slot[0]) && test_dying_parked(&g_pb_slot[1])
+                && test_dying_parked(&g_pb_slot[2]),
         "all three readers SLEEPING on one empty pipe (no second-sleeper extinction)");
 
     // ONE 2-byte edge: exactly one reader drains it, two re-sample + re-sleep.
@@ -402,24 +393,27 @@ void test_pipe_blocking_multi_readers_share_one_empty_pipe(void) {
     TEST_YIELD_UNTIL(__atomic_load_n(rs[0], __ATOMIC_ACQUIRE) != -999 || __atomic_load_n(rs[1], __ATOMIC_ACQUIRE) != -999 || __atomic_load_n(rs[2], __ATOMIC_ACQUIRE) != -999);
     // Let the two that did not win settle back to SLEEPING.
     for (int i = 0; i < 3; i++)
-        if (__atomic_load_n(rs[i], __ATOMIC_ACQUIRE) == -999) TEST_YIELD_UNTIL(cs[i]->state == THREAD_SLEEPING);
+        if (__atomic_load_n(rs[i], __ATOMIC_ACQUIRE) == -999) TEST_YIELD_UNTIL(test_dying_parked(&g_pb_slot[i]));
     int drained_idx = -1, asleep = 0, got_count = 0;
     for (int i = 0; i < 3; i++) {
         if (__atomic_load_n(rs[i], __ATOMIC_ACQUIRE) != -999) { drained_idx = i; got_count++; }
-        else if (cs[i]->state == THREAD_SLEEPING) asleep++;
+        else if (test_dying_parked(&g_pb_slot[i])) asleep++;
     }
     long drained_val = (drained_idx >= 0) ? *rs[drained_idx] : -1;
 
     // The wake-all edge: close with TWO readers still asleep -> both get EOF.
-    spoor_clunk(g_wr);
+    pb_close(&g_wr);
     for (int i = 0; i < 3; i++)
         if (i != drained_idx) TEST_YIELD_UNTIL(__atomic_load_n(rs[i], __ATOMIC_ACQUIRE) != -999);
     int eof_count = 0;
     for (int i = 0; i < 3; i++)
         if (i != drained_idx && *rs[i] == 0) eof_count++;
 
-    for (int i = 0; i < 3; i++) test_kthread_join_free(cs[i], es[i]);
-    spoor_clunk(g_rd);
+    bool joined = true;
+    for (int i = 0; i < 3; i++)
+        if (!pb_reap((u32)i)) joined = false;
+    if (!joined) return;
+    pb_close(&g_rd);
 
     TEST_EXPECT_EQ(got_count, 1, "exactly one reader drained the write");
     TEST_EXPECT_EQ(drained_val, 2L, "...and it got both bytes");
@@ -435,13 +429,12 @@ void test_pipe_blocking_multi_readers_share_one_empty_pipe(void) {
 // re-sample full + re-sleep), and wake-all (closing the READ end is one edge
 // with two writers still asleep -> both return -T_E_PIPE; a wake-one bug
 // strands one on the full ring forever).
-void test_pipe_blocking_multi_writers_share_one_full_pipe(void);
 void test_pipe_blocking_multi_writers_share_one_full_pipe(void) {
     g_rd = NULL;
     g_wr = NULL;
-    g_consumer_result  = -999; g_consumer_exited = false;
-    g_consumer2_result = -999; g_consumer2_exited = false;
-    g_consumer3_result = -999; g_consumer3_exited = false;
+    g_consumer_result  = -999;
+    g_consumer2_result = -999;
+    g_consumer3_result = -999;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
     static u8 fill[PIPE_BUF_SIZE];
@@ -449,19 +442,15 @@ void test_pipe_blocking_multi_writers_share_one_full_pipe(void) {
     TEST_EXPECT_EQ(dev_write(g_wr, fill, (long)PIPE_BUF_SIZE),
                    (long)PIPE_BUF_SIZE, "boot fills the buffer");
 
-    struct Thread *cs[3];
     volatile long *rs[3] = { &g_consumer_result, &g_consumer2_result, &g_consumer3_result };
-    volatile bool *es[3] = { &g_consumer_exited, &g_consumer2_exited, &g_consumer3_exited };
-    cs[0] = thread_create(kproc(), consumer_write_one_byte_entry);
-    cs[1] = thread_create(kproc(), consumer2_write_one_byte_entry);
-    cs[2] = thread_create(kproc(), consumer3_write_one_byte_entry);
-    TEST_ASSERT(cs[0] && cs[1] && cs[2], "thread_create x3");
+    void (*fn[3])(void *) = { consumer_write_one_byte_entry, consumer2_write_one_byte_entry, consumer3_write_one_byte_entry };
     for (int i = 0; i < 3; i++) {
-        ready(cs[i]);
-        TEST_YIELD_UNTIL(cs[i]->state == THREAD_SLEEPING);
+        TEST_ASSERT(test_dying_start(&g_pb_slot[i], fn[i], NULL, /*dead_now=*/false),
+                    "start a consumer");
+        TEST_YIELD_UNTIL(test_dying_parked(&g_pb_slot[i]));
     }
-    TEST_ASSERT(cs[0]->state == THREAD_SLEEPING && cs[1]->state == THREAD_SLEEPING
-                && cs[2]->state == THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_pb_slot[0]) && test_dying_parked(&g_pb_slot[1])
+                && test_dying_parked(&g_pb_slot[2]),
         "all three writers SLEEPING on one full pipe (no second-sleeper extinction)");
 
     // ONE 1-byte drain: exactly one writer appends, two re-sample full + re-sleep.
@@ -469,25 +458,28 @@ void test_pipe_blocking_multi_writers_share_one_full_pipe(void) {
     TEST_EXPECT_EQ(dev_read(g_rd, one_drain, 1L), 1L, "boot drains 1 byte");
     TEST_YIELD_UNTIL(__atomic_load_n(rs[0], __ATOMIC_ACQUIRE) != -999 || __atomic_load_n(rs[1], __ATOMIC_ACQUIRE) != -999 || __atomic_load_n(rs[2], __ATOMIC_ACQUIRE) != -999);
     for (int i = 0; i < 3; i++)
-        if (__atomic_load_n(rs[i], __ATOMIC_ACQUIRE) == -999) TEST_YIELD_UNTIL(cs[i]->state == THREAD_SLEEPING);
+        if (__atomic_load_n(rs[i], __ATOMIC_ACQUIRE) == -999) TEST_YIELD_UNTIL(test_dying_parked(&g_pb_slot[i]));
     int wrote_idx = -1, asleep = 0, wrote_count = 0;
     for (int i = 0; i < 3; i++) {
         if (__atomic_load_n(rs[i], __ATOMIC_ACQUIRE) != -999) { wrote_idx = i; wrote_count++; }
-        else if (cs[i]->state == THREAD_SLEEPING) asleep++;
+        else if (test_dying_parked(&g_pb_slot[i])) asleep++;
     }
     long wrote_val = (wrote_idx >= 0) ? *rs[wrote_idx] : -1;
 
     // The wake-all edge: close the READ end with TWO writers still asleep ->
     // both return -T_E_PIPE.
-    spoor_clunk(g_rd);
+    pb_close(&g_rd);
     for (int i = 0; i < 3; i++)
         if (i != wrote_idx) TEST_YIELD_UNTIL(__atomic_load_n(rs[i], __ATOMIC_ACQUIRE) != -999);
     int epipe_count = 0;
     for (int i = 0; i < 3; i++)
         if (i != wrote_idx && *rs[i] == (long)(-T_E_PIPE)) epipe_count++;
 
-    for (int i = 0; i < 3; i++) test_kthread_join_free(cs[i], es[i]);
-    spoor_clunk(g_wr);
+    bool joined = true;
+    for (int i = 0; i < 3; i++)
+        if (!pb_reap((u32)i)) joined = false;
+    if (!joined) return;
+    pb_close(&g_wr);
 
     TEST_EXPECT_EQ(wrote_count, 1, "exactly one writer appended after the drain");
     TEST_EXPECT_EQ(wrote_val, 1L, "...and it wrote its byte");
@@ -495,6 +487,29 @@ void test_pipe_blocking_multi_writers_share_one_full_pipe(void) {
     TEST_EXPECT_EQ(epipe_count, 2,
         "WAKE-ALL: one close edge released BOTH remaining writers with EPIPE "
         "(a wake-one bug strands one on the full ring forever)");
+}
+
+// The runner's: the sweep's claim on this suite's slots, its second ender, and
+// the release after it. By the release every claimed slot is reaped, so nothing
+// reads the ends it closes.
+bool test_pipe_blocking_owns_thread(const struct test_dying *d) {
+    for (u32 i = 0; i < sizeof(g_pb_slot) / sizeof(g_pb_slot[0]); i++)
+        if (d == &g_pb_slot[i]) return true;
+    return false;
+}
+
+// A consumer its kill did not end: the hangup wakes a reader with EOF and
+// refuses a writer (pipe_blocking.hangup_wakes_*).
+void test_pipe_blocking_end_waits(const struct test_dying *d) {
+    (void)d;
+    if (g_wr) (void)pipe_hangup_write(g_wr);
+}
+
+bool test_pipe_blocking_release(void) {
+    bool left = g_rd || g_wr;
+    pb_close(&g_rd);
+    pb_close(&g_wr);
+    return left;
 }
 
 // =============================================================================
@@ -517,7 +532,6 @@ static void caught_pipe_feed(void *arg) {
     (void)dev_write(g_wr, &byte, 1L);
 }
 
-void test_pipe_blocking_caught_note_ends_read(void);
 void test_pipe_blocking_caught_note_ends_read(void) {
     g_rd = NULL;
     g_wr = NULL;
@@ -531,8 +545,10 @@ void test_pipe_blocking_caught_note_ends_read(void) {
     test_caught_proc_free(lin, &leg);
     test_caught_proc_free(nat, &ctl);
     if (!leg.stranded && !ctl.stranded) {
-        spoor_clunk(g_rd);
-        spoor_clunk(g_wr);
+        pb_close(&g_rd);
+        pb_close(&g_wr);
+    } else {
+        g_rd = g_wr = NULL;     // leaked: a stranded leg may still use them
     }
 
     TEST_ASSERT(lin != NULL && nat != NULL, "the Linux and the native Proc");
@@ -559,7 +575,6 @@ static void caught_pipe_take_one(void *arg) {
     (void)dev_read(g_rd, &b, 1L);
 }
 
-void test_pipe_blocking_caught_note_ends_write(void);
 void test_pipe_blocking_caught_note_ends_write(void) {
     g_rd = NULL;
     g_wr = NULL;
@@ -576,8 +591,10 @@ void test_pipe_blocking_caught_note_ends_write(void) {
     u8 last = held > 0 ? g_consumer_buf[held - 1] : 0;
     test_caught_proc_free(lin, &leg);
     if (!leg.stranded) {
-        spoor_clunk(g_rd);
-        spoor_clunk(g_wr);
+        pb_close(&g_rd);
+        pb_close(&g_wr);
+    } else {
+        g_rd = g_wr = NULL;     // leaked: a stranded leg may still use them
     }
 
     TEST_ASSERT(lin != NULL, "the Linux Proc");
@@ -616,7 +633,6 @@ static long caught_pipe_recv(void *arg) {
     return r;
 }
 
-void test_pipe_blocking_caught_note_scoped_to_reader_recv(void);
 void test_pipe_blocking_caught_note_scoped_to_reader_recv(void) {
     g_rd = NULL;
     g_wr = NULL;
@@ -632,8 +648,10 @@ void test_pipe_blocking_caught_note_scoped_to_reader_recv(void) {
     test_caught_proc_free(p1, &a);
     test_caught_proc_free(p2, &b);
     if (!a.stranded && !b.stranded) {
-        spoor_clunk(g_rd);
-        spoor_clunk(g_wr);
+        pb_close(&g_rd);
+        pb_close(&g_wr);
+    } else {
+        g_rd = g_wr = NULL;     // leaked: a stranded leg may still use them
     }
 
     TEST_ASSERT(p1 != NULL && p2 != NULL, "the two Linux Procs");

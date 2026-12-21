@@ -323,17 +323,19 @@ is PTY-2b.
 assembly line + the collected-signal set folded into `Pts` (`tio`/`line`/
 `sigs`); the input cook (`master_write`: ICRNL → ISIG [the standard
 VINTR/VQUIT/VSUSP trio → `SYS_TTY_SIGNAL` INT/QUIT/TSTP, consumed, never a
-byte, never echoed] → ICANON [erase `\b \b`, NL flushes the line WITH its
-newline; overflow past `LINE_MAX`=256 drops un-echoed] → raw); the output cook
+byte, never echoed] → ICANON [erase `\b \b` per column, NL flushes the line WITH
+its newline; a control byte echoes as `^X`; overflow past `LINE_MAX`=4095 (N_TTY's)
+drops un-echoed; a read ends at its line] → raw); the output cook
 (`slave_write`: ONLCR, pair-atomic back-pressure); the single `echo()`
 chokepoint (echo rides the output transform toward the master; ECHO-off is the
 hard no-leak guarantee, per-pts). **A fresh pts is FULL COOKED**
 (`TIO_DEFAULT` = ICANON|ECHO|ISIG|ICRNL|ONLCR — the Linux fresh-pts posture;
 the "CONS_ICANON-default" above realized as the cooked set; the kernel
 console's ISIG-only boot word is a console posture, not the pts one). Ring-full
-policy: the cooked flush + the echo DROP on full (tty input overrun / the
-best-effort echo — the cons reference posture); the raw input + the output
-path back-pressure via a short count (the 2a contract). `h_write` raises the
+policy: the echo DROPS on full (the best-effort echo — the cons reference
+posture); the raw input, the output path and a cooked flush back-pressure via a
+short count (the 2a contract), a flush whole or not at all, its newline
+re-offered (the console's #129). `h_write` raises the
 collected classes AFTER the ring work (the syscall stays out of the pure cook,
 so the selftest asserts classes directly). The selftest carries the full
 cooked truth table (ICRNL+flush+echo+ONLCR, assembly-holds, erase + empty-line
@@ -410,6 +412,23 @@ behaves like `TCSANOW`; a program that needs a real input flush has no spelling
 for it, which is a fidelity gap of the previous posture too (it flushed
 unasked) and is recorded rather than built.
 
+**The terminal is the command's from the accepted line (2026-11-03).** A
+raw→canonical write delivers nothing and reinterprets nothing, on Linux as here,
+so a key that lands under `PROMPT_MODE` stays as it was typed: an Enter is a bare
+CR in the ring, and a line reader goes on waiting. So the length of the window
+between Enter and `CHILD_MODE` is a behaviour. Readline makes it almost nothing by
+giving the tty back at accept, before it parses or spawns; ut used to write
+`CHILD_MODE` after the spawn, and `PROMPT_MODE` after each job, so the window was a
+whole spawn and came back between the commands of a line. `ut` now writes
+`CHILD_MODE` as the first act of an accepted line and `PROMPT_MODE` just before the
+next prompt, and a job writes no mode of its own, because it can already be running
+and have set some. Under job control it also reads one byte per read, as readline
+does, because bytes a shell has read cannot go back to the command they were typed
+for. `ls-ut-paste` is the witness: it presses a line's `go` after the fetch ends, and
+the shell ends the fetch after the write, so the ordering is by construction and not
+by a pause. What is already in the ring when the write lands keeps its bare CR, on
+Linux as here.
+
 **ISIG characters DISCARD the pending line (2026-08-17, operator-voted; the
 ccb597b8 round's F5).** POSIX termios (NOFLSH clear, the default) performs "the
 normal flush of the input and output queues associated with the INTR, QUIT and
@@ -432,8 +451,18 @@ discarded (the kernel console's TX ring carries kernel diagnostics no signal
 character may eat; a pts's s2m carries the job's last output the shell is
 about to read). Plan 9's `devcons` has no such flush — this is a POSIX-shape
 choice, made because both ldiscs already model termios and every consumer of
-a pts is a POSIX program. Tests: `cons.cook_isig_discards_pending_line` (kernel)
-and ptyfs selftest leg (e4) pin it in each ldisc.
+a pts is a POSIX program. Behind a terminator the ring refused, in one write, the
+signal does not wait for a reader that may never come: that line is still the
+pending assembly, and what the write held between them was never committed, so
+they share the disposition (ptyfs, and the console's feed). Raw mode has no
+assembly and no such disposition: a signal behind a byte the ring cannot take
+waits its turn, because counting past that byte would leave a hole in the stream
+the reader cannot see (`CookData`, `SignalXorByte`; Linux's `n_tty` keeps it in
+order too). Alone, it goes. Operator vote 74 (2026-11-06) kept this order over POSIX's
+counted discard: a raw-mode program that stops reading is left by closing its terminal
+(the hangup) or by the SAK, never by skipping the bytes ahead of the signal. Tests: `cons.cook_isig_discards_pending_line` and
+`cons.feed_intr_behind_refused_line` (kernel) and ptyfs selftest leg (e4) and
+step 12 pin it in each ldisc.
 
 *As-built (PTY-2d)*: the teardown legs. Drain-then-EOF was structural since 2a
 (`ring_drain` serves Data while non-empty regardless of the peer's closure;
@@ -473,6 +502,14 @@ action map is as-built in `specs/SPEC-TO-CODE.md`.
   + a per-pts `termios` word, `CONS_ICANON`-default), its winsize, and return the
   MASTER endpoint (the opened fid rebinds onto the master, qid-encoding N). The
   slave appears at `/dev/pts/<n>`.
+- **Implementation admission bounds (October 4 correction):** ptyfs retains
+  the existing sixteen-pair limit. Its shared-mount connection budgets seven
+  fids per pts as the code opens them (master, three stdio slaves, the shell's
+  control and readiness, the readiness file of the kaua program it runs), plus
+  sixteen root/transient entries: 128 fids. The old four-per-pair assumption
+  exhausted the 80-entry table at thirteen terminals.
+  This repairs bookkeeping capacity, without expanding terminal authority or
+  the pair limit. Independent additional opens remain bounded by the table.
 - **The master/slave data path** (two rings; I-20):
   - master write → the **input ldisc** cooks (ICANON line-assembly, ICRNL, ISIG
     → a `SYS_TTY_SIGNAL` + NO byte when ISIG set, ECHO → write the echo into
@@ -1031,7 +1068,8 @@ returned Done + restored the terminal, and the second `^Z` -- correctly --
 found no foreground job (the KDBG chain: `set_fg(job)` -> `cont` -> instant
 `set_fg(own)` restore -> `tstp fg=own would=0`). The fix is two-layer:
 **(a) kernel** -- the stop cascade now calls the non-completing
-`torpor_stop_wake_all_for_proc` (wakes the rendez, leaves `awoken` clear),
+`torpor_stop_wake_all_for_proc` (wakes the rendez, leaves `awoken` clear;
+thread-model C8a removed that walk, and the per-peer rendez wake does the same),
 so the woken waiter's tsleep re-loop takes the 8c-2 stop detour, parks with
 the wait PRESERVED, and on resume re-registers with its original deadline
 (the parks-and-reparks contract made total over torpor -- the Linux

@@ -18,24 +18,23 @@
 #include "magazines.h"
 
 #include "../arch/arm64/kaslr.h"
-#include "../arch/arm64/mmu.h"          // mmu_pagemap_directmap (#808)
+#include "../arch/arm64/sections.h"     // _saved_dtb_ptr
 #include "../arch/arm64/uart.h"
 
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/types.h>
-
-extern volatile u64 _saved_dtb_ptr;
 
 // Snapshot of the layout for diagnostic queries (banner).
 static u64 g_total_pages;
 static u64 g_initial_free_pages;
-// #808: page-table pages the boot-time direct-map page-map consumed.
-static u64 g_directmap_table_pages;
-// Buddy zone bounds (post-cap), retained for diagnostics + the #808 sweep test.
+// Buddy zone bounds (post-cap): what phys_pa_is_ram answers from.
 static paddr_t g_zone_base;
 static paddr_t g_zone_end;
+// The memory bank as the DTB gave it, before the cap.
+static paddr_t g_ram_end;
 
 // F3 (audit-r-memory-model): The kernel direct map (arch/arm64/mmu.c
 // build_page_tables) covers PA [1 GiB, 9 GiB) via l1_directmap[1..8].
@@ -51,12 +50,10 @@ static paddr_t g_zone_end;
 // ABSOLUTE: l1_directmap[1..8] = PA [1 GiB, 9 GiB). They coincide only when
 // mem_base == 1 GiB (QEMU virt). If a future board reports mem_base != 1 GiB,
 // this relative cap would permit PAs above the absolute 9 GiB ceiling, which
-// the direct map cannot reach (the original F3 fault). mmu_pagemap_directmap's
-// own gib>8 skip is already absolute-correct, so the boot pass stays safe;
-// only this cap is the loose end. At Lazarus board bringup, express the cap as
+// the direct map cannot reach (the original F3 fault). At Lazarus board
+// bringup, express the cap as
 // the absolute ceiling -- min(mem_base + 8 GiB, 9 GiB) -- or widen the direct
 // map. (Pre-existing; surfaced by the #808 audit F2.)
-#define DIRECTMAP_USABLE_RAM_MAX (8ull << 30)   /* 8 GiB */
 
 // ---------------------------------------------------------------------------
 // Layout helpers.
@@ -237,20 +234,7 @@ bool phys_init(void) {
     g_initial_free_pages = g_zone0.total_free_pages;
     g_zone_base          = zone_base;
     g_zone_end           = zone_end;
-
-    // 8. #808: page-map the buddy direct map to L3 granularity now. We are
-    //    single-CPU and IRQ-masked (boot_main has not yet run `msr daifclr,
-    //    #2`), the buddy is live (it allocates the L2/L3 tables), and the
-    //    first thread_create is still ahead -- the exact window where the
-    //    block->table demotes are safe by construction. Afterwards the
-    //    runtime kstack-guard path (mmu_set_no_access_range) only flips
-    //    already-present L3 leaves, so it never does a break-before-make:
-    //    the #806 same-CPU IRQ-during-BBM race AND its cross-CPU sibling are
-    //    eliminated for the buddy zone. The table cost is the free-page
-    //    delta (boot-banner diagnostic via phys_directmap_table_pages).
-    u64 free_before_pagemap = g_zone0.total_free_pages;
-    mmu_pagemap_directmap(zone_base, zone_end);
-    g_directmap_table_pages = free_before_pagemap - g_zone0.total_free_pages;
+    g_ram_end            = zone_end_dtb;
 
     return true;
 }
@@ -271,14 +255,24 @@ u64 phys_reserved_pages(void) {
     return g_total_pages - g_initial_free_pages;
 }
 
-u64 phys_directmap_table_pages(void) {
-    return g_directmap_table_pages;
+bool phys_pa_is_ram(paddr_t pa) {
+    return pa >= g_zone_base && pa < g_zone_end;
 }
 
+bool phys_range_touches_ram(paddr_t pa, u64 size) {
+    return size != 0 && pa < g_ram_end && pa + size > g_zone_base;
+}
+
+#ifdef KERNEL_TESTS
 void phys_zone_bounds(paddr_t *base, paddr_t *end) {
     if (base) *base = g_zone_base;
     if (end)  *end  = g_zone_end;
 }
+
+paddr_t phys_ram_end(void) {
+    return g_ram_end;
+}
+#endif // KERNEL_TESTS
 
 // ---------------------------------------------------------------------------
 // B-1a': the user pool (phys.h). Sized once at capacity_init; charged by every
@@ -337,10 +331,21 @@ static void pool_uncharge(u32 npages) {
     }
 }
 
+#ifdef KERNEL_TESTS
 // What the tests have parked and not yet given back. The runner releases it
 // after every test: a parking test unparks on its last line, and a failing
 // assertion returns before that line with the pool full for every test after.
 static u32 g_pool_parked;
+// Walks every frame: slow, and for a test that wants the blocks themselves.
+u64 phys_block_pages_for_test(u32 flag) {
+    u64 total = 0;
+    for (u64 i = 0; i < g_zone0.num_pages; i++) {
+        const struct page *p = pa_to_page(g_zone0.base_pa + i * PAGE_SIZE);
+        if (p->flags & flag) total += 1ull << p->order;
+    }
+    return total;
+}
+
 void capacity_pool_park_for_test(u32 npages) {
     if (pool_charge(npages, true))
         __atomic_add_fetch(&g_pool_parked, npages, __ATOMIC_RELAXED);
@@ -361,6 +366,7 @@ u32 capacity_pool_unpark_all_for_test(void) {
         pool_uncharge(n);
     return n;
 }
+#endif // KERNEL_TESTS
 
 static capacity_reclaim_fn g_capacity_reclaim;
 void capacity_set_reclaim(capacity_reclaim_fn fn) { g_capacity_reclaim = fn; }
@@ -414,21 +420,36 @@ static u32 pool_shortfall(u32 n) {
     return over > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)over;
 }
 
+// A refusal is first an offer to reclaim what the machine can spare (an idle
+// image's pages), asked for the whole shortfall at once; the charge is asked
+// again until it lands or nothing is left to reclaim. An exempt charge never
+// refuses, so the TCB never reclaims and never waits on it.
+bool capacity_charge(u32 npages, bool exempt) {
+    while (!pool_charge(npages, exempt)) {
+        if (!g_capacity_reclaim || g_capacity_reclaim(pool_shortfall(npages)) == 0) return false;
+    }
+    return true;
+}
+
+void capacity_uncharge(u32 npages) {
+    pool_uncharge(npages);
+}
+
 struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
+    return alloc_user_pages_for(account_current(), order, flags, exempt);
+}
+
+struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
+                                  unsigned flags, bool exempt) {
     if (order > MAX_ORDER) return NULL;
     u32 n = 1u << order;
-    // A refusal is first an offer to reclaim what the machine can spare (an
-    // idle image's pages), asked for the whole shortfall at once; the charge
-    // is asked again until it lands or nothing is left to reclaim. An exempt
-    // charge never refuses, so the TCB never reclaims and never waits on it.
-    while (!pool_charge(n, exempt)) {
-        if (!g_capacity_reclaim || g_capacity_reclaim(pool_shortfall(n)) == 0) return NULL;
-    }
+    if (!capacity_charge(n, exempt)) return NULL;
     struct page *p = alloc_pages(order, flags);
     if (!p) { pool_uncharge(n); return NULL; }
     // The tag rides the block's HEAD page: the descriptor the buddy keys
     // everything on (flags, order, refcount) and the one free_pages is given.
     p->flags |= PG_USER;
+    account_sponsor_block(p, sponsor);
     return p;
 }
 
@@ -438,17 +459,14 @@ void free_pages(struct page *p, unsigned order) {
     // detach, a decommit, a COW put, a pagemap take, a table reclaim,
     // proc_pgtable_destroy, a failed install's unwind -- returns its charge
     // here, so the pool cannot drift from the pages that exist.
+    // The ledger first: it reads PG_USER to tell pool pages from raw ones.
+    if (p->flags & PG_SPONSORED) account_release_block(p, order);
     if (p->flags & PG_USER) {
         p->flags &= ~PG_USER;
         pool_uncharge(1u << order);
     }
     if (mag_free(p, order)) return;
     buddy_free(&g_zone0, p, order);
-}
-
-struct page *alloc_pages_node(int node, unsigned order, unsigned flags) {
-    (void)node;     // single zone at v1.0
-    return alloc_pages(order, flags);
 }
 
 // kpage_alloc returns a void * that's a kernel direct-map VA (P3-Bb).

@@ -3,7 +3,7 @@ id: sub-kernel-mmu
 type: sub
 parent: moc-kernel-memory
 title: "The MMU — page tables, the PTE encoders, and the aliases that keep W^X true"
-code: [arch/arm64/mmu.c, arch/arm64/mmu.h]
+code: [arch/arm64/mmu.c, arch/arm64/mmu.h, kernel/test/test_mmu.c]
 audit: hard
 guarded-by: [inv-i12, inv-i13, inv-i16, inv-i31, inv-i32, inv-i39]
 validated-by: [prose, gate-smp]
@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/PORTABILITY.md"]
 created: 2026-08-03
-updated: 2026-10-07
+updated: 2026-11-10
 ---
 ## Purpose
 
@@ -32,11 +32,11 @@ Grouped by what they are for, since the file is long:
 |---|---|
 | bring-up | `mmu_enable`, `mmu_program_this_cpu`, `mmu_retire_ttbr0_identity` |
 | kernel views | `mmu_map_mmio`, `pa_to_kva` / `kva_to_pa` (in `page.h`) |
-| guard pages | `mmu_set_no_access[_range]`, `mmu_restore_normal[_range]`, `mmu_pagemap_directmap` |
-| per-Proc tables | `proc_pgtable_create` / `_destroy`, `mmu_install_user_pte[_attr](as, exempt, ..)` (1 on an identical leaf), `mmu_replace_user_pte_attr` (the COW break's in-place leaf replace), `mmu_user_pte_admits` (the fault path's resolved-by-a-peer probe), `mmu_uninstall_user_pte(as, ..)`, `mmu_uninstall_user_range(as, ..)` (returns the leaves cleared) and `_keep_tables` (the fork's clear) -- the tables charged and reclaimed since B-1a' (below) |
+| kernel stack range | `mmu_kstack_map`, `mmu_kstack_unmap` |
+| per-Proc tables | `proc_pgtable_create` / `_destroy`, `mmu_install_user_pte[_attr](as, exempt, ..)` (1 on an identical leaf), `mmu_replace_user_pte_attr` (the COW break's in-place leaf replace), `mmu_user_pte_admits` (the fault path's resolved-by-a-peer probe), `mmu_uninstall_user_range(as, ..)` (returns the leaves cleared) and `_keep_tables` (the fork's clear) -- the tables charged and reclaimed since B-1a' (below) |
 | self-modification | `mmu_patch_text`, `arch_icache_sync_range` |
 | cross-Proc | `mmu_cross_proc_read` / `_write` |
-| W^X | `pte_violates_wxe` — **and see Caveats: it has no callers** |
+| W^X | none: the leaf encoders check every value through `pte_violates_wxe` (static in production; the tests' declaration is under `KERNEL_TESTS`) |
 
 ## Mechanism
 
@@ -54,11 +54,38 @@ direct map. Retiring it means a stray "use a physical address as a virtual one"
 bug faults loudly instead of quietly working. The root tables stay valid with
 their second level emptied, so the register never points at physical zero.
 
+A kernel thread runs on that emptied root, on ASID 0, and the switch reads ASID 0
+as "this thread holds no V state". The root's address was captured before the MMU
+came on, and it is `volatile` for the reason `kaslr.c`'s image bounds are: clang
+sees one store of one link-time constant, shrinks it to a was-it-set byte, and
+answers a read by computing the address again at the reader's PC, which by then is
+a high VA.
+
 **The permission encoding is the invariant.** Composite constants —
 `PTE_KERN_TEXT` (read-only, executable at EL1), `PTE_KERN_RO` and `PTE_KERN_RW`
 (both execute-never) — make the forbidden combination unconstructible, and
-seven `_Static_assert`s pin the bits so a refactor that made kernel text
-writable fails the build rather than the boot.
+fifteen `_Static_assert`s pin the bits of all seven composites, the EL1 leg
+(read-only or `PXN` on each) and the EL0 leg (`UXN` on all seven: EL0
+instruction fetch ignores AP), so a refactor that made kernel text writable, or
+any kernel memory executable at EL0, fails the build rather than the boot.
+
+**And every leaf is checked as it is built** (operator vote 22, 2026-10-27).
+Four encoders build every leaf descriptor in the file -- `make_block_pte_l1`
+and `make_block_pte_l2` (kernel blocks), `make_page_pte_l3` (kernel pages) and
+`make_user_pte_l3` -- and each returns its value through `pte_wxe_checked`,
+which asks `pte_violates_wxe` (writable, AP bit 7 clear, with `PXN` or `UXN`
+clear) and extincts with `PTE violates W^X at install (kernel L1 block)`,
+`(kernel L2 block)`, `(kernel page)` or `(user page)` before any table can hold
+the value. For a kernel leaf the compiler does the checking: every kernel caller
+passes a constant composite, so a clean one folds the check away (neither shipped
+kernel contains the kernel bodies) and one edited past its asserts folds to an
+unconditional extinction at its first use, in `build_page_tables` with the MMU
+off (Caveats). For a user leaf, whose prot is a run-time value, the check runs
+every time. It is the backstop, not the gate:
+the composites are clean by the asserts, and a user `WRITE|EXEC` never reaches
+the encoder (`vma_alloc` refuses the VMA, and both install entries refuse the
+prot). What it catches is a regression in either -- a composite edited past its
+asserts, or a caller that bypassed the VMA layer.
 
 `make_user_pte_l3` derives user permissions from a VMA's prot: writable →
 read-write for both levels; readable → read-only for both; neither → no EL0
@@ -103,29 +130,18 @@ physical line, since the caches are physically tagged.
 read or write its memory without a fault-in. The write refuses a read-only leaf,
 so a debugger writes data and never text.
 
-**The guard-page path and the race it does not have.** Making a kernel stack's
-lower pages inaccessible requires demoting a large block mapping down to page
-granularity — a break-before-make sequence, and doing that at runtime while
-another CPU walks the same tables is the kind of race that produces impossible
-symptoms. It is closed **by construction**: at boot, the entire allocator zone
-is pre-demoted to page granularity in one single-CPU pass. Every runtime call
-then finds page-grain tables already present and does nothing but flip one leaf
-entry. Concurrent flips of distinct entries are single-copy-atomic and each
-carries its own broadcast invalidate, so no lock is needed and none exists.
-That invalidate is by address -- one `tlbi vaae1is` per flipped page, its
-operand masked to VA[55:12] so a kernel address puts nothing in the FEAT_TTL
-level hint -- never a whole-TLB flush: only the direct-map leaf changed, and
-every other address space's cached entries stay. Flips are rare as well: the
-thread layer keeps freed stacks with their guard in place and reuses them
-([[sub-kernel-thread]]), so a guard is set when a block leaves the buddy and
-restored when it goes back.
-
-That is worth stating as a pattern: **the race was removed by making the
-dangerous transition impossible at runtime, not by locking it.**
+**Nothing writes a direct-map leaf at runtime.** A kernel stack's guard once had to be
+whole pages of the direct map, which meant demoting large blocks, a break-before-make
+while a peer walks the same tables. #808 closed that by page-mapping the whole allocator
+zone at boot, at a cost of 0.2% of RAM and all of the direct map's TLB reach. Stacks now
+live in a range of their own, so neither the toggles nor the page map has a reason to
+exist. Since 2026-11-03 the zone keeps the blocks `build_page_tables` gave it, and only
+the image's 8 MiB, which carries the image's own permissions, is page-mapped
+(`directmap.stays_in_blocks`). The race went with the transition it needed.
 
 **Unmapping and the invalidate.** Clearing a user PTE is not enough; the stale
-translation must be flushed. `mmu_uninstall_user_pte` clears the leaf, then
-broadcasts an invalidate by address and waits for it. Skipping this was a real
+translation must be flushed. The range clear (`mmu_uninstall_user_range`)
+clears each leaf, then broadcasts an invalidate by address and waits for it. Skipping this was a real
 bug: detached memory kept working through cached translations, and when the
 allocator returned a *different* physical page for the same address on
 re-attach, writes went to the recycled page — content-dependent corruption that
@@ -191,8 +207,8 @@ exists. Full masking rather than interrupt-only is deliberate: it also closes
 the window between asking the hardware for a translation and reading the result.
 
 Per-Proc table *teardown at death* is safe against a concurrent walk because
-the Proc is provably not running anywhere by then — its last thread has exited
-and the reaper spun until it was off-CPU — and its leaf mappings were already
+the Proc is provably not running anywhere by then — its last thread has exited,
+switched out for the last time and been freed ([[inv-i48]]) — and its leaf mappings were already
 invalidated. The freed tables can therefore be recycled immediately. A table
 reclaimed while the space is LIVE (B-1a' audit F1, below) has no such argument
 available -- a sibling thread may be running on another CPU -- so it is a
@@ -204,10 +220,11 @@ which the reclaim holds.
 
 ## Invariants enforced
 
-[[inv-i12]] — the composites, the seven asserts, the user encoder, and both
-transient aliases. The **gate** is not here: it is `vma_alloc`'s rejection
-([[sub-kernel-vma]]). This file makes the invariant *representable* and
-unbreakable-by-refactor; one `if` a layer up makes it *true*.
+[[inv-i12]] — the composites, the fifteen asserts, the encoders' check of every
+leaf, the user encoder, and both transient aliases. The **gate** is not here: it
+is `vma_alloc`'s rejection ([[sub-kernel-vma]]). This file makes the invariant
+*representable*, unbreakable-by-refactor and fail-closed at the leaf; one `if` a
+layer up makes it *true*.
 
 [[inv-i13]] — the address-space split itself. Kernel and user live in different
 translation roots.
@@ -226,6 +243,41 @@ never faulting anything in, and refusing to write a read-only page. Since B-2b
 debug reader resolves the leaf to its page and copies through the direct map,
 where no permission bit of the leaf applies, so without the check
 `/proc/<pid>/mem` would read back a sealed region's bytes.
+
+It refuses a leaf whose physical address is not RAM, too (`phys_pa_is_ram`: the
+allocator's zone, which is the RAM the direct map covers). A driver's MMIO
+window, a PCI BAR window and a host-memory window are leaves like any other,
+but nothing in the direct map stands for them: on the emulated machine their
+addresses lie below the first mapped gigabyte, or far above the last one (a BAR
+too large for the 32-bit window is placed at 512 GiB), and the copy took a
+kernel translation fault and ended the world; on a board whose devices sit inside the
+mapped range it would have been a byte-wise, cacheable access to device
+registers. The test is on the address and not on the leaf's memory attribute,
+because a cached host-memory window is a device behind a Normal attribute. To
+the debugger a device window reads as a hole. `devproc.debug_mem` maps the
+interrupt distributor's address into a target three times, behind the Device
+attribute and behind both Normal ones, and maps a RAM page behind the Device
+attribute: the three are refused and the RAM page is served, so a resolver that
+judged by the attribute fails the test. A copy that starts in RAM and runs into
+a device window or a hole is short at the page boundary.
+
+The test leans on a device window never being RAM, and that is enforced where
+windows are made: `kobj_mmio_create` refuses a claim that shares a byte with
+the machine's memory bank ([[sub-kernel-hwcap]]). Before 2026-11-10 it refused only the ranges
+the kernel reserved for its own devices, so a holder of the broad hardware
+allowance could claim a window over the kernel image; that leaf was in the
+zone, and a copy through the image's read-only alias took a permission fault.
+
+**`mmu_pa_bits`** is the number of physical address bits a translation may
+output: the CPU's implemented size (`ID_AA64MMFR0_EL1.PARange`), capped at the
+40 that `TCR_EL1.IPS` is programmed for (a static assertion ties the cap to
+that setting). `mmu_install_user_pte` and the leaf replace refuse an address
+past it, and `mmu_map_mmio`, whose callers are the kernel's own, extincts on
+one; all three used to compare against 40 whatever the CPU had. An Apple core
+under its hypervisor reports 36, and a leaf above that takes an address size
+fault on first use. From EL0 the pager answers that with `snare:bus`; a kernel
+copy through such a leaf had no answer and ended the kernel (measured:
+`unclassified kernel fault (ESR) 0x96000003` at `uaccess_load_u8`).
 
 **I-42** — the JIT's outward generalization of the self-modification alias
 (the [[sub-kernel-burrow]] `BURROW_TYPE_CODE` dual mapping), and its two I-cache
@@ -274,10 +326,11 @@ found mid-walk. Allocation failure during table growth returns `-1` and the
 fault becomes a per-Proc termination.
 
 The extinctions are for conditions that mean an assumption has already failed:
-a translation fault while patching text, an executable mapping on a non-cacheable
-index or an out-of-range MAIR index at the encoder, vmalloc exhaustion, and the
-allocation failure during boot page-mapping — that last one extincts because the
-invariant it establishes cannot be established later.
+a translation fault while patching text, a writable and executable leaf at any
+encoder, an executable mapping on a non-cacheable
+index or an out-of-range MAIR index at the user encoder, vmalloc exhaustion, and the
+a kernel stack range address outside its range, and a kernel stack unmap of a page
+not mapped.
 
 Unmapping is idempotent by design: an already-clear entry, or a missing
 sub-table, both return success. There is nothing to undo.
@@ -295,11 +348,12 @@ returns, and that holds either way.
 ## Prosecution
 
 On any change here: that no PTE constructor can produce writable-and-executable
-(add an assert with each new composite — three of the seven currently have
-none); that the patcher's scratch stays execute-never and the canonical stays
+(add an assert with each new composite, and build every leaf through an
+encoder -- a leaf composed by hand skips the W^X check); that the patcher's scratch stays execute-never and the canonical stays
 read-only, with instruction-cache maintenance between the write and any fetch;
-that the boot pre-demote still covers the whole allocator zone, since the
-lock-free guard path depends on it entirely; that every user-PTE clear keeps its
+that nothing starts writing a direct-map leaf at runtime, which would need the
+break-before-make safety #808 once gave, and that a kernel stack unmap's invalidate
+completes before its pages or slot go back; that every user-PTE clear keeps its
 broadcast invalidate; that table teardown continues to free only table pages and
 to zero them; and that cross-Proc write keeps refusing read-only leaves.
 
@@ -318,9 +372,12 @@ Two more, both about arguments rather than code:
 
 ## Seams
 
-- Three of the seven W^X-bearing composites carry no `_Static_assert` — the
-  block-form kernel mappings and the page-grain device mapping. All are correct
-  today; none is pinned. The device one is used for every driver's registers.
+- The leaf check holds by convention: a descriptor composed by hand
+  (`pa | attrs` stored straight into a table) does not pass through it. Three
+  did until vote 22 -- the direct map's 1 GiB blocks and the kernel GiB's 2 MiB
+  blocks, from clean composites -- and now
+  call `make_block_pte_l1` / `make_block_pte_l2`. Nothing but review stops a
+  fourth.
 - The direct map reaches 8 GiB. More physical memory than that needs the map
   extended first; the allocator is capped to match, and the cap is enforced
   where the coupling lives rather than assumed.
@@ -328,20 +385,39 @@ Two more, both about arguments rather than code:
 
 ## Caveats
 
-**`pte_violates_wxe` has no callers.** It is a correct W^X predicate that
-nothing invokes — not the install path, not a test, not a tool. Five documents
-name it as enforcement, including the invariant table in the architecture
-scripture and an error-path table describing what "callers" do. An audit round
-once fixed a real bug *inside* it (it checked only the kernel-execute bit, so a
-writable user-executable page read as clean) and recorded "dormant; 0 callers"
-as a parenthetical without asking why. Full chain in [[inv-i12]]; task #59.
+**`pte_violates_wxe` had no callers until 2026-10-27.** It was a correct W^X
+predicate that nothing invoked -- not the install path, not a test, not a tool --
+while five documents named it as enforcement, including the invariant table in
+the architecture scripture and an error-path table describing what "callers" do.
+An audit round once fixed a real bug *inside* it (it checked only the
+kernel-execute bit, so a writable user-executable page read as clean) and
+recorded "dormant; 0 callers" as a parenthetical without asking why. Its task
+number was later reused, so for twelve weeks it had no owner. Operator vote 22
+wired it into the encoders (Mechanism), which made those documents true. Full
+chain in [[inv-i12]].
+
+**An extinction with the MMU off executes no exclusive (2026-10-27).** With
+stage 1 translation off every data access is Device-nGnRnE, and an exclusive
+pair to Device memory is IMPLEMENTATION DEFINED. `extinction()` used to claim
+the console with one (`ldaxr`/`stlxr` on `.bss`), and every console byte passed
+another, so `build_page_tables`' own extinctions, and a composite edited past
+its asserts (whose folded extinction runs there first), hung with no
+`EXTINCTION:` line. Measured: the `extinction_mmu_off` fault variant printed
+nothing under HVF on Apple silicon and under KVM on thyla-pi's Cortex-A72, where
+the boot CPU spun at the claim's `stlxr` forever. With the MMU off,
+`extinction()` now takes the console without an atomic ([[sub-kernel-halls]]),
+and the variant prints the banner and the dump on both. A second provoker sits at
+the same place for `vbar_pre_mmu`: an unaligned load (an Alignment fault, since
+every access is to Device memory) that only the boot CPU's PA vectors, installed
+before the first C call, turn into a line ([[sub-kernel-boot-sequence]]).
 
 **The ASID argument is vestigial** on the install and uninstall paths and is
 documented as such at each — the invalidates are all-ASID. It is retained for a
 future address-targeted optimization.
 
-**Three headers in this subsystem still describe `Proc.vma_lock` as future
-work.** It has existed since #713 and is taken at 116 sites. Task #60.
+**The space's lock (`AddrSpace.lock`, `Proc.vma_lock` until L-1) has existed since
+#713.** Headers once described it as future work; none of the kernel or arm64
+headers does now (searched 2026-11-15). Task #60.
 
 ## The range uninstall walks by subtree (2026-09-23; B-1a audit F2)
 
@@ -354,7 +430,7 @@ reservation is the producer the chunk exists for, and the burrow window is
 malformed) L0 / L1 / L2 entry skips 512 GiB / 1 GiB / 2 MiB at once
 (`uninstall_next_block`, clamped to the range end; `v < 2^47` and the shift is
 at most 39, so the arithmetic cannot wrap), and only inside a PRESENT L3 table
-does each page go through `mmu_uninstall_user_pte`. So every valid leaf is
+is each page cleared and invalidated one by one. So every valid leaf is
 cleared with exactly the TLBI + DSB ISH it always got -- the load-bearing
 invariant (no stale cached translation observable when the call returns) is
 untouched, only the no-op iterations are gone -- and the per-leaf cost is
@@ -416,7 +492,7 @@ permission fault on it -- a user load, or the kernel's `LDTR` copy
 retry forever (B-1a' audit F13 -- the read
 arm's read-only install over the writable leaf a sibling's break had left was
 exactly such a mismatch, and it terminated the Proc; [[sub-kernel-fault]]). Each uninstall
-(`mmu_uninstall_user_pte`; the range form per page inside a present L3) drops
+(the range clear, per page inside a present L3) drops
 the L3's count for each valid leaf it clears (`table_occupancy_drop`: 0 -> -1
 is a miscount and extincts) and, when the L3 reaches 0, calls
 `user_tables_reclaim(as, va)` -- leaf upward, stopping at the first occupied
@@ -511,19 +587,43 @@ tables stay across the fork; the pool pays the child only its node mirror),
 `protect.uninstall_range_skips_absent_subtrees` (the range form answers 1 for
 its one leaf).
 
+## The kernel stack range (2026-11-03; thread-model C10)
+
+`l0_ttbr1[288]` holds a range of its own at `0xFFFF_9000_0000_0000`: `l1_kstack` and
+sixteen `l2_kstack` tables, all wired at boot, 16 GiB of address space. The only tables
+that come later are L3s: `kstack_l3_make` allocates one when the first stack in its
+2 MiB does, zeroes it, `dsb`s, and publishes under a leaf lock, freeing its page if a
+peer's creator got there first. No table is ever freed. A stack is 1/64 of one, so the
+most a burst of threads can leave behind is 1/256 of the pages those stacks held, and
+freeing one would mean invalidating walk caches for a table a peer may be about to fill.
+Linux's vmalloc keeps its page tables for the same reason.
+
+`mmu_kstack_map` writes `PTE_KERN_RW` leaves, invalid to valid, and invalidates nothing:
+a faulting translation is never cached. A valid leaf under it is a double map and extincts;
+it takes a caller's double free, so nothing tests it. `mmu_kstack_unmap` reads the pages back from the
+leaves, clears them, and sends one `tlbi vaae1is` per page before it returns; the caller
+frees the pages and the slot only then. The operand masks the TTL hint as the direct-map
+path does. The range's addresses are fixed, as the direct map's are, and its low slots
+are predictable; KASLR moves only the image (I-16).
+
 ## Provenance
 
 P1-C built the tables and the W^X encoding; P1-H added the branch-target
 guarding on kernel text; P3-Bb added the direct map and vmalloc; P3-Bca the
 guard pages; P3-Bda the identity retirement; P3-Bcb/Db the per-Proc trees;
 P3-Dc the user install; P6 hardening #2 the unmap-plus-invalidate that closed
-the corruption bug; #808 the boot pre-demote; W1.5 the patcher; the debug
+the corruption bug; #808 the boot pre-demote, retired by thread-model C10; W1.5 the patcher; the debug
 surface added cross-Proc access; I-42 the JIT's outward generalization of the
 alias trick.
 
 Re-read 2026-08-16: the real-silicon bring-up corrected a table-walk coherence
 claim that named a maintenance operation the tree does not perform.
 [[chg-2026-08-16-mmu-fictional-clean]].
+
+Vote 22 (2026-10-27): the W^X check at every leaf encoder (`pte_wxe_checked`),
+the L1 block encoder, the three hand-built block leaves routed through the
+encoders, and asserts for the three composites that had none plus the `UXN` leg
+of every writable one. The predicate became static in production.
 
 B-2b (2026-10-07): the execute-only row of the user encoder, `AP[1]` in
 `mmu_user_pte_admits`, and the debug reader's refusal of an execute-only leaf.
@@ -545,11 +645,15 @@ is its control, a pair's exec alias (`AP=11`) that both readers take.
 figures read the data view, `page_count - pgtable_pages`, since B-1a');
 `capacity.page_tables_charged_and_reclaimed` and
 `capacity.memory_bomb_leaves_the_reserve` the table charge and reclaim.
-`alternatives.*` covers the patcher (every patchable site applied, and the
-patched instructions computing correctly). The guard pages and the direct map
-are proven by boot: a stack overflow is caught and named, and the boot
-page-map's diagnostic accessor is asserted. The multi-boot SMP gate is the
-durable witness for the lock-free leaf-flip argument.
+`mmu.wxe_predicate` tables the predicate over all sixteen AP x PXN x UXN
+combinations (written out, not computed from the rule it checks), an invalid
+descriptor, and every composite with and without its execute-never bits.
+`tools/test-fault.sh`'s four `wxe_install_*` variants, one per encoder
+(`kernel`, `block`, `gib`, `user`), have that encoder build a writable and
+executable leaf, and pass only on its extinction body. `alternatives.*` covers the patcher (every patchable site applied, and the
+patched instructions computing correctly). The guards and the direct map are
+proven by boot: a stack overflow is caught and named, and the zone is asserted to
+stay in blocks. `test_kstack.c` covers the kernel stack range.
 
 ## Referenced by
 
