@@ -45,8 +45,8 @@ error. Found by asking why no model had seen it: both leave that state out. The 
 correction under the entry.
 
 **Open.** The code change is committed and unproven (`d370a64d`, Stratum private): no test has run on
-it, and the loss is a replay's, not yet the code's. The controls and small models finished on the Pi were
-as expected (eleven), four had no verdict in their cap, and the batch was stopped when the rule changed.
+it, and the loss is a replay's, not yet the code's. Fifteen controls and small models finished on the Pi
+as expected, three had no verdict in their cap, and the batch was stopped when the rule changed.
 
 **The SQLite port** has a build recipe (`a9ddbd14b`, never run) and today's `main` under it
 (`86a2bed74`; this branch was 1593 commits behind). The port needed that: a directory opened read-only
