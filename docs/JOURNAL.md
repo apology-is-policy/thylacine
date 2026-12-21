@@ -23,6 +23,29 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 18:49Z-19:29Z): reading ordinary kernel style instead of refusing it
+
+- **The reviewer's second set of idiom files showed a second refusal class.** The first set (28 files) passes since 32o and 32q. Of the second (27) the
+  draft refused 13, eight for attribute macros where every kernel puts them: `static u32 nr __ro_after_init = 4;`, `u8 buf[64] __aligned(16);`,
+  `u32 a __maybe_unused`. The installed gate takes all 55 files. So the draft would have been a step back in use, S29-256.
+- **The fix removes the question instead of answering it in more places.** (32r) Where every definition of a macro is empty or attributes alone, a use of
+  it is blank to every reader, as the written attribute already was. Where no definition is sure to be in force the file is read both ways. A
+  branch only C++ compiles is blank too (S29-257). Three files of the 55 are still refused: an `&` handed to `(u64)(uintptr_t)p`, a brace opened in an `#if` branch
+  and an `#include` inside braces.
+- **Names by place, for `.c` files.** (32s) The readers know a macro by its name alone. Where no definition can be in force, over every
+  configuration of the file's own defines, undefs and includes, the name is an ordinary word, and a stand-in takes its place. That closes a gap the
+  docstring listed: a word that a header the file never includes has as a macro (S29-259); and a macro's parameter named like another macro (S29-260).
+- **The mutation oracle earned its keep.** `meta2.py` adds `#define`s that change nothing in C and looks for a count that falls. It found five faults in
+  32s while I wrote it: a header's body that names the word, a library name the readers know (`bzero`), a body in the first of two `#if`
+  branches (`use_sites()` stops at the second), a body no one uses, and the parameter case. Each is a rule now.
+- **Checked:** 4,138 self-test cases, 368 of them different from before 32m. The 367 of the version one step earlier were each put to clang: 3 not
+  reported, all the listed gap of a parenthesized or double-pointer declarator, now behind a macro; 6 false alarms, 5 of them known. The whole tree gave 0 errors
+  with 32r; with 32s that run is still going, and so is the wide mutation run.
+- **Two slips.** The self-test's own order check caught 32r reading two tables before they were refreshed. And the comparison script died in its first second on
+  that line; its count line made it plain that nothing had been compared.
+- **Still open from round 32:** S29-261 (a compound-literal macro taken for the end of a list, a false alarm) and S29-263 (a declaration spelled with a macro's
+  name, older). Nothing is installed. The draft is `build63.sh`, md5 e3677729. I gave my workstation turn to `aux`, as the draft was not ready.
+
 ## 2026-12-21 (corona, 18:17Z-18:48Z): the review before the long check, and a refusal that was too broad
 
 - **The order changed, and it paid within minutes.** Two candidates had been withdrawn because a review found faults after or during their
