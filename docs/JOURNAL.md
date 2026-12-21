@@ -22,6 +22,52 @@ needed the operator.
 
 
 ---
+## 2026-12-21 16:52Z to 17:10Z: my cure broke in two places, and a reviewer said so first
+
+**Review round 3** of the Stratum pool fix came back 0/1/0/7
+(`iw/review-eq-r3.md`). Its P1 is (ew), which it had found on its own, with one
+correction to my account: the disk that dies must be one whose loss leaves a
+holder of the generation beside the torn slot. I had asked it to attack the cure
+I had decided on, before I wrote it, and it found three breaks:
+
+1. A roster change's final must stay in halves whatever the count. My draft
+   kept that, by luck of not touching it.
+2. The class of slots that may hide a vote, which I had been pleased to delete,
+   is needed when a pool of two takes a third disk: the add's final stands on the
+   new disk, which the old roster's open never writes. It stays, and an open now
+   stops once the disks left cannot make a quorum.
+3. "A copy that holds the bytes goes alone" lets the second round put three
+   copies in flight. Dropped: always two and two.
+
+My searches could see neither 2 nor 3's reason: one roster, one lap. "The cure
+makes the change smaller", the entry below says; it does not.
+
+**Coded** as WIP 22 (95aa559e): the above; one lock a device over a flush and
+the account of it, and a count of failed flushes that a commit's barrier and its
+uberblock writes compare, because an allocator opened to be attached flushes the
+same disk under no lock of the pool's (P3-1); an evacuation of a FAULTED disk
+answers for what it lost, as a rejoin does (P3-2); a lost tree's undo that fails
+half way leaves the tree marked to be written anew (P3-3). A test for each, and
+86 planted faults, each checked to apply once.
+
+**In the real code.** The cut test now takes away one disk after every state. A
+plain commit on three disks: the old rule leaves 32 of 1461 without an answer, the
+new one 0 of 1605. The other legs are running. My first version mounted every
+state and ran for minutes on one leg; it now mounts the first cut's states and
+scans the rest.
+
+**A second gap, filed as (ex).** Five disks, a crash in a commit, a crash in the
+next open's claim, then two disks gone at once: two contents with one holder each
+and two votes unknown. I got there by hand, and the search confirms it (14328
+states). No order of writes cures it. A claim does prove that the commit's content
+was never acknowledged, so a pick that could tell them apart would answer; that may
+need a mark in the uberblock, which is a format question.
+
+**Race detector (dq).** The measurement is complete: of the reader loops, only the
+bootstrap's stats reader loses reports without a pause.
+
+**Not run yet:** WIP 22's suites, the planted faults, the documents' text.
+
 ## 2026-12-21 16:28Z to 16:49Z: a question nobody had asked, one disk gone for good
 
 **What the review found, and what asking it properly found.** Round 3 of the
