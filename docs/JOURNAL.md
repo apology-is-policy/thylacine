@@ -22,6 +22,38 @@ needed the operator.
 
 
 ---
+## 2026-12-21 10:01Z to 10:14Z: round 3 fixed, and a listing on main that loses snapshots
+
+**A reviewer's "so a binary search fits" was false, and checking why found
+a live bug.** (dj) round 1 F8 asked for a binary search over the dataset
+slots because they "ascend by id". They do until the first mount: both
+the dataset and the snapshot index are keyed by little-endian ids, so the
+tree yields 256 before 1 and the loaders appended in that order. The
+search would have lost datasets. Worse, Stratum main already relies on
+the order: the `.snapshots` directory lists from a cursor, the smallest
+id not shown, so after a mount of a pool that had made 256 snapshots it
+shows those from 256 on and ends, with no error. OPEN-BUGS (er); both
+loaders now sort (Stratum er 4357bdf2). Read in code, not run yet.
+
+**(ej), round 3's seven findings are written** (c4bae6a5, 22f196de,
+258f3623). The four variants that no longer failed turn the level off
+again. Vote 213's rule skips a pool that tolerates no slot unread: on two
+devices it could never help and one damaged slot refused every open. An
+open's level no longer rewrites a copy that already holds the content,
+only the missing ones, and still flushes, since a copy read back may be a
+dead process's unflushed write. The review asked for less (skip a device
+whose four copies are good); filling copy by copy covers the half-good
+one too. Its F3 is only told honestly for now: a power loss that tears
+three or four copies of one slot still leaves a healthy device looking
+like one that may have confirmed. That is OPEN-BUGS (eq), with a fix that
+costs a flush per uberblock write, to be measured first.
+
+**Open:** nothing above has finished running. test_sb is green (70 of
+70); test_sync_multi, nine broken variants and eleven model
+configurations are queued on thyla-pi and GitHub. I cancelled (ej)'s CI
+run 50766045441, which these fixes made outdated.
+
+---
 ## 2026-12-21 09:46Z to 10:00Z: two reviews in, two more tidy items built, one suite red
 
 **The full suite found what the targeted ones could not.** (dj)'s own
