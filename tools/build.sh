@@ -4763,7 +4763,10 @@ FTFONT /var/lib_tests/freetype/src/freetype-$FT_VER/tests/data/As.I.Lay.Dying.tt
 HBTESTS /var/lib_tests/harfbuzz.manifest
 HBFONTS /var/lib_tests/harfbuzz/src/harfbuzz-$HB_VER/perf/fonts/Roboto-Regular.ttf
 FCTESTS /var/lib_tests/fontconfig.manifest
-FCDATA /var/lib_tests/fontconfig/src/fontconfig-$FC_VER/test/4x6.pcf"
+FCDATA /var/lib_tests/fontconfig/src/fontconfig-$FC_VER/test/4x6.pcf
+SQLTESTS /var/lib_tests/sqlite.manifest
+SQLDATA /var/lib_tests/sqlite/src/sqlite-src-$SQLITE_VNUM/test/fuzzdata8.db
+SQLSUBS /var/lib_tests/sqlite/src/sqlite-src-$SQLITE_VNUM/mptest/crash02.subtest"
     fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/usr/bin/fc-match" ]]; then
         bake_want="$bake_want
@@ -6962,6 +6965,12 @@ FC_SHA256="4f7b554a38cdf78c033f666c8871f3749e14a094f65a07f630c91ed0b43d35e3"
 DEJAVU_VER="2.37"
 DEJAVU_TARBALL="dejavu-fonts-ttf-2.37.tar.bz2"
 DEJAVU_SHA256="fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7"
+# --- Boosty B-3i: SQLite. The source zip, not the amalgamation: only it has the
+# test programs and their data. Pins mirror [cache.sqlite]. ---
+SQLITE_VER="3.55.0"
+SQLITE_VNUM="3550000"
+SQLITE_ZIP="sqlite-src-3550000.zip"
+SQLITE_SHA256="253298b330bb5c78035db3334610b7aad3f03f92f6079a667ab22d58e3c91a8f"
 
 webkit_jobs() {
     # JSC's unified sources peak well over 1 GiB per job; this host has 8 GiB.
@@ -7460,6 +7469,95 @@ build_fontconfig() {
         -Ddefault-fonts-dirs=/lib/font -Dadditional-fonts-dirs=no
 }
 
+# SQLite, for WebKit (dec-2026-10-14-b3-sqlite-9p-locks), by upstream's own
+# configure and Makefile: it has neither CMake nor meson. One patched tree,
+# two build directories, because the library and its tests want opposite
+# locking modes:
+#   lib    what the browser links, installed into the stage: EXCLUSIVE by
+#          default, no extension loading.
+#   build  upstream's test programs with upstream's default, NORMAL. mptester
+#          is several processes on one database, which EXCLUSIVE would answer
+#          SQLITE_BUSY, and speedtest1 opens a second connection.
+# Neither maps a file (Pouch has no MAP_SHARED, and 3.55.0's default is to map).
+# The port's own test is linked against each (modes-exclusive, modes-normal).
+# The generated sqlite3.c is the same for both, so it is made once.
+build_sqlite() {
+    build_zlib
+    local name=sqlite top="sqlite-src-$SQLITE_VNUM"
+    local sysroot="$BUILD_DIR/sysroot"
+    local base="$BUILD_DIR/pouch/$name"
+    local src="$base/src/$top" stage="$base/stage"
+    local file="$BUILD_DIR/cache/$SQLITE_ZIP"
+    local cc="$REPO_ROOT/tools/pouch-clang"
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
+    local modes="$REPO_ROOT/usr/ports/sqlite/tests/sqlite-modes.c"
+    local jobs; jobs="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+    local -a patches=( "$REPO_ROOT/usr/ports/sqlite/patches"/*.patch )
+
+    [[ -x "$fork/build/bin/clang" ]] \
+        || { echo "==> $name: fork clang not found at $fork/build/bin/clang (build the LLVM fork)" >&2; exit 1; }
+    [[ -f "$file" ]] \
+        || { echo "==> $name: $file is absent -- run 'tools/forage.sh cache.$name'" >&2; exit 1; }
+    local have; have="$(shasum -a 256 "$file" | awk '{print $1}')"
+    [[ "$have" == "$SQLITE_SHA256" ]] \
+        || { echo "==> $name: $SQLITE_ZIP sha256 mismatch (got $have, want $SQLITE_SHA256)" >&2; exit 1; }
+
+    local -a common=( --host=aarch64-unknown-linux-musl --disable-tcl --disable-readline --disable-shared --disable-rpath )
+    local test_opts="-DSQLITE_MAX_MMAP_SIZE=0"
+    local lib_opts="-DSQLITE_DEFAULT_LOCKING_MODE=1 -DSQLITE_MAX_MMAP_SIZE=0"
+    local cflags="-O2 -fno-pie" ldflags="-static"
+    # Every input by content: the pin, the patches, the port's test, the
+    # compiler wrapper, and the archives linked.
+    local in_sums; in_sums="$(shasum -a 256 "${patches[@]}" "$modes" "$cc" "$sysroot/lib/libc.a" "$sysroot/lib/libz.a" | awk '{print $1}' | tr '\n' ' ')"
+    local want_stamp="$SQLITE_SHA256 | $in_sums| ${common[*]} | $cflags | $ldflags | build $test_opts | lib --disable-load-extension $lib_opts"
+    local stamp="$stage/.thylacine-config"
+    if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
+        ledger "$name: REUSED (cached + up-to-date)"
+        return 0
+    fi
+
+    echo "==> building $name $SQLITE_VER (static, with upstream's test programs, -j$jobs)"
+    rm -rf "$base"; mkdir -p "$base/src" "$base/build" "$base/lib"
+    unzip -q "$file" -d "$base/src" \
+        || { echo "==> $name: $SQLITE_ZIP does not unpack" >&2; exit 1; }
+    [[ -f "$src/main.mk" && -f "$src/configure" ]] \
+        || { echo "==> $name: unexpected zip layout (no $top/main.mk)" >&2; exit 1; }
+    local p
+    for p in "${patches[@]}"; do apply_patch_exact "$src" "$p" "$name"; done
+
+    # autosetup looks for <host>-ar and falls back to the host's own, which
+    # writes no index for ELF members: AR names LLVM's.
+    local d; local -a more
+    for d in build lib; do
+        more=(); [[ "$d" == lib ]] && more=( --disable-load-extension --prefix="$stage" )
+        ( cd "$base/$d" && env CC="$cc" CC_FOR_BUILD=cc AR="$LLVM_PREFIX/bin/llvm-ar" \
+            CFLAGS="$cflags" LDFLAGS="$ldflags" \
+            "$src/configure" "${common[@]}" ${more[@]+"${more[@]}"} ) > "$base/$d-configure.log" 2>&1 \
+            || { echo "==> $name: configure ($d) failed -- see $base/$d-configure.log" >&2; tail -20 "$base/$d-configure.log" >&2; exit 1; }
+    done
+    make -C "$base/build" -j"$jobs" sqlite3.c sqlite3.h > "$base/generate.log" 2>&1 \
+        || { echo "==> $name: sqlite3.c was not generated -- see $base/generate.log" >&2; tail -20 "$base/generate.log" >&2; exit 1; }
+    make -C "$base/build" -j"$jobs" OPTIONS="$test_opts" libsqlite3.a fuzzcheck sessionfuzz mptester speedtest1 \
+        > "$base/build.log" 2>&1 \
+        || { echo "==> $name: the test programs did not build -- see $base/build.log" >&2; tail -30 "$base/build.log" >&2; exit 1; }
+    make -C "$base/lib" -j"$jobs" OPTIONS="$lib_opts" install-lib install-headers install-pc \
+        > "$base/lib.log" 2>&1 \
+        || { echo "==> $name: the library did not build -- see $base/lib.log" >&2; tail -30 "$base/lib.log" >&2; exit 1; }
+    [[ -f "$stage/lib/libsqlite3.a" && -f "$stage/include/sqlite3.h" && -f "$stage/lib/pkgconfig/sqlite3.pc" ]] \
+        || { echo "==> $name: the install left no library, header or .pc under $stage" >&2; exit 1; }
+    cmp -s "$base/build/sqlite3.c" "$base/lib/sqlite3.c" \
+        || { echo "==> $name: the two build directories generated different sqlite3.c" >&2; exit 1; }
+    local m from
+    for m in exclusive normal; do
+        from="$base/build"; [[ "$m" == exclusive ]] && from="$base/lib"
+        "$cc" $cflags $ldflags -I"$from" -o "$base/build/modes-$m" "$modes" "$from/libsqlite3.a" -lm \
+            > "$base/modes-$m.log" 2>&1 \
+            || { echo "==> $name: modes-$m did not link -- see $base/modes-$m.log" >&2; tail -20 "$base/modes-$m.log" >&2; exit 1; }
+    done
+    printf '%s' "$want_stamp" > "$stamp"
+    ledger "$name $SQLITE_VER: BUILT (static, $(du -sh "$stage/lib" | cut -f1) of libs at $stage)"
+}
+
 build_lib_tests() {
     # Boosty B-3 (dec-2026-10-14-b3-test-bar): each browser library's compiled
     # upstream test programs, cross-built against the same static archives the
@@ -7526,6 +7624,7 @@ lib_tests_muster() {
     build_libwebp           # libpng and libjpeg-turbo first
     build_libxml2
     build_fontconfig        # FreeType, HarfBuzz and FreeType's first pass first
+    build_sqlite
     local meson; meson="$(meson_tool)" || exit 1
     local out="$BUILD_DIR/pouch/lib-tests"
     local stage="$out/stage"
@@ -7540,10 +7639,12 @@ lib_tests_muster() {
     # checked before it is trusted.
     python3 "$REPO_ROOT/tools/test-libtests-manifest.py" > /dev/null \
         || { echo "==> lib tests: tools/test-libtests-manifest.py failed" >&2; exit 1; }
+    python3 "$REPO_ROOT/tools/test-sqlite-testlist.py" > /dev/null \
+        || { echo "==> lib tests: tools/test-sqlite-testlist.py failed" >&2; exit 1; }
     local lib lbase top dev json kind host devp d
     local -a extra skips
     : > "$out/writable"
-    for lib in libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig; do
+    for lib in libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite; do
         lbase="$BUILD_DIR/pouch/$lib"
         top="$(basename "$(find "$lbase/src" -mindepth 1 -maxdepth 1 -type d)")"
         dev="/var/lib_tests/$lib"
@@ -7581,6 +7682,15 @@ lib_tests_muster() {
         elif [[ "$lib" == libwebp ]]; then
             sed -e "s|@BUILD@|$lbase/build|g" -e "s|@SRC@|$lbase/src/$top|g" \
                 "$REPO_ROOT/tools/libtests-webp.json" > "$json"
+        elif [[ "$lib" == sqlite ]]; then
+            python3 "$REPO_ROOT/tools/sqlite-testlist.py" --src "$lbase/src/$top" \
+                --build "$lbase/build" --out "$json" > "$out/$lib.list.log" 2>&1 \
+                || { cat "$out/$lib.list.log" >&2; echo "==> lib tests: $lib's recipes could not be read" >&2; exit 1; }
+            # A database in WAL mode that several processes open needs the -shm
+            # file mapped shared by all of them.
+            for d in crash01 multiwrite01; do
+                skips+=( --not-run "mptest-$d-wal=several processes in WAL mode need a shared mapping of the -shm file, which this system has not (dec-2026-10-14-b3-sqlite-9p-locks)" )
+            done
         else
             ( cd "$lbase/build" && ctest --show-only=json-v1 ) > "$json" \
                 || { echo "==> lib tests: ctest could not list $lib's tests" >&2; exit 1; }
@@ -7636,6 +7746,13 @@ lib_tests_muster() {
             cp "$lbase/src/$top/test/4x6.pcf" "$stage$dev/src/$top/test/4x6.pcf" \
                 || { echo "==> lib tests: $lib's test/4x6.pcf did not stage" >&2; exit 1; }
         fi
+        if [[ "$lib" == sqlite ]]; then
+            # mptester's scripts --source others beside them, which the test
+            # list does not carry.
+            mkdir -p "$stage$dev/src/$top"
+            ( cd "$lbase/src/$top" && tar -cf - mptest ) | ( cd "$stage$dev/src/$top" && tar -xf - ) \
+                || { echo "==> lib tests: $lib's mptest/ did not stage" >&2; exit 1; }
+        fi
         if [[ "$lib" == harfbuzz ]]; then
             # The thread tests read fonts and texts their source names
             # (test/threads/*.cc default_tests), run from the source top.
@@ -7647,7 +7764,7 @@ lib_tests_muster() {
         fi
         grep -c '^test ' "$lt/$lib.manifest" > "$out/$lib.count"
     done
-    ledger "lib tests: muster lists STAGED (libpng $(cat "$out/libpng.count"), libjpeg-turbo $(cat "$out/libjpeg-turbo.count"), libwebp $(cat "$out/libwebp.count"), libxml2 $(cat "$out/libxml2.count"), freetype $(cat "$out/freetype.count"), harfbuzz $(cat "$out/harfbuzz.count"), fontconfig $(cat "$out/fontconfig.count") tests)"
+    ledger "lib tests: muster lists STAGED (libpng $(cat "$out/libpng.count"), libjpeg-turbo $(cat "$out/libjpeg-turbo.count"), libwebp $(cat "$out/libwebp.count"), libxml2 $(cat "$out/libxml2.count"), freetype $(cat "$out/freetype.count"), harfbuzz $(cat "$out/harfbuzz.count"), fontconfig $(cat "$out/fontconfig.count"), sqlite $(cat "$out/sqlite.count") tests)"
     stage_font_runtime
 }
 
@@ -8709,6 +8826,7 @@ case "$target" in
     codecs)      build_libwebp     ;;
     libxml2)     build_libxml2     ;;
     fonts)       build_fontconfig  ;;
+    sqlite)      build_sqlite      ;;
     jsc)         build_jsc         ;;
     quake-host)  build_quake_host  ;;
     clade)       build_clade       ;;
@@ -8734,7 +8852,7 @@ case "$target" in
     clean)       clean             ;;
     *)
         echo "Unknown target: $target" >&2
-        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, jsc, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
+        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, jsc, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
         exit 1
         ;;
 esac

@@ -23,7 +23,7 @@
 #           Data errors count: intltest runs without -w, so a test that cannot
 #           find its data fails rather than warns.
 #   libpng, libjpeg-turbo, libwebp (B-3d), libxml2 (B-3e), freetype and
-#   harfbuzz (B-3f), fontconfig (B-3g):
+#   harfbuzz (B-3f), fontconfig (B-3g), sqlite (B-3i):
 #           /var/lib_tests/bin/muster runs each library's CTest or meson list
 #           (tools/libtests-manifest.py wrote it from upstream's registration;
 #           libwebp's from tools/libtests-webp.json),
@@ -69,7 +69,8 @@ if {![lc_pool_has ICUTEST]} {
     exit 77
 }
 foreach need {ICUDATA MF2DATA MUSTER PNGTESTS JPEGTESTS WEBPTESTS XMLTESTS XMLCONF FTTESTS FTFONT HBTESTS HBFONTS
-              FCTESTS FCDATA FCCONF FCAVAIL FCDTD FCMATCH FONTSANS FONTSERIF FONTMONO FONTPLEX} {
+              FCTESTS FCDATA FCCONF FCAVAIL FCDTD FCMATCH FONTSANS FONTSERIF FONTMONO FONTPLEX
+              SQLTESTS SQLDATA SQLSUBS} {
     if {![lc_pool_has $need]} {
         puts "LS-CI FAIL: this pool holds ICU's tests but not their $need payload\
               (a partial bake; rebake with THYLACINE_BAKE_LIBS=1)"
@@ -192,7 +193,7 @@ proc lib_build_count {name} {
     }
     return $n
 }
-foreach lib {libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig} tag {png jpg webp xml ft hb fc} {
+foreach lib {libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite} tag {png jpg webp xml ft hb fc sql} {
     set n [lib_build_count $lib.count]
     if {[lib_leg $tag "/var/lib_tests/bin/muster /var/lib_tests/$lib.manifest" /tmp/muster-$lib.log "$lib: $n of $n passed" "muster: FAIL"]} {
         lc_pass "ls-libs($lib): muster exit 0, $n of $n passed"
