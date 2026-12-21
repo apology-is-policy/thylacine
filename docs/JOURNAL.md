@@ -23,6 +23,34 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 12:15Z-13:11Z): cand61's rows, mutants and close texts; three more masks, two of them found by asking my own guards for a row
+
+- **The draft's whole self-test, sorted by what each row gained** (`wit38/stdiff.py`): 537 older rows differ; 533 gain only refusals
+  beside what they wanted, four differ for a reason of their own, each judged by clang: a listed gap now red, two uses of a header's
+  macro that were refused and are now read too, and one count. Two identical definitions of a macro count two dereferences; the rule
+  behind it ("a use counts once for each `*` in a definition it may expand to") is consistent (kx117s) and hides nothing, so it is
+  documented, not merged away. `rows34.py` applies the new wants by syntax tree, old items asserted.
+- **S29-200, in my own rule of this morning.** The refusal of an argument's `&` "the macro may put after an operand" asked what stands
+  before the call. Where the call begins a #define's body that is what precedes the macro's USE; the code read the line above, so the
+  answer hung on an unrelated #define. Seen because one older row gained the refusal for no visible reason. Rewritten as one walk:
+  out through each call the place begins, down each macro the argument is handed to (`patch31v`, 25 probes).
+- **S29-201 (P2): round 30's first finding was half fixed.** `(u32)(EN * p[0])` and `for (; EN * p[0] < 8; )`, EN an enumerator, still
+  read as declarations. The check asked the narrow set of bindings (no enumerators) and took any `)` before a group for a callback's
+  declarator. It errs toward a product now, because a product missed is a mask and a false one a red; 142 products and declarators,
+  then 82 with the operand in a group (one more face: a variable named like a type) agree with clang, bar the listed forms.
+- **S29-202, open.** A mutant of a guard survived; the row written to kill it passed on the UNMUTATED checker: the group after an
+  object-like empty macro is read as its call, so `#define V E (void)` counts as attributes alone. Enqueued, not fixed.
+- **Mutants:** 154 arms for this change, 24 of them older ones whose lines it replaced (the driver skips an arm whose anchor is gone,
+  so a lost arm is silent). My first quick pass ran on the wrong rows: "the newest 240 cases" are not the new ones, which sit 142 to
+  373 from the end. Nearly everything survived, which is what gave it away; rows are chosen by name now.
+- **Close texts** for rounds 29 and 30 together are written (`close30/`), figures still placeholders. Seven arguments of the kill check
+  were refuted over the two rounds, not eight: two of round 30's were round 29's again.
+- **NOT done:** S29-202; the arms still without a row; the final cand61; chain54 under the workstation bay (aux holds it to 15:15Z);
+  round 29 and 30's close; round 31. The installed checker is still fin39g. The kernel tree reads the same: 0 errors, no slowdown
+  (100.7 s and 100.9 s of CPU side by side on a loaded machine).
+
+---
+
 ## 2026-12-21 (corona, 11:37Z-12:14Z): round 30 read; two ordinary-C masks, one of them in every leg; an oracle that is no AST query; round 29 not closed
 
 - Round 30 (Opus 5.5 xhigh on Opus 5.5's work, MODEL start == end) came back at 11:47Z: 0 P0, 0 P1, 2 P2, 9 P3
