@@ -108,8 +108,10 @@ empty leaves it left.
 A tile no copy places, or whose pane could not be made, is created plainly on
 the workspace that was on screen, restored last, where the compositor puts any
 new window; refused there, on the workspaces of `relayout::spill_order`, unused
-ones first. The focus then goes back to the pane that had it on the workspace shown,
-because a pane made for such a tile takes it. When no tile has a pane yet and the
+ones first. The focus then goes back to the tile that had it on the workspace shown
+(`relayout::focused_tile`: a plan's other focus steps only bring a stack's own tile to its
+front), because a pane made for such a tile takes it. If the one that had it is such a
+tile, its new pane gets the focus. When no tile has a pane yet and the
 session's first surface is on another workspace than the one shown, that surface stays
 until a tile has one: a session that hosts nothing may not switch workspaces. One that no workspace takes keeps its program and its route under a
 key no pane has (`relayout::waiting_key`), and `place_waiting` offers it again
@@ -156,13 +158,14 @@ loop asks the ring again after it.
 
 Host tests: `each_workspace_keeps_the_dump_it_last_showed`,
 `the_fold_keeps_the_tiles_their_order_weights_and_focus`,
+`one_tile_of_a_copy_has_the_focus_whatever_a_stack_beside_it_shows`,
 `a_tile_that_ended_off_screen_is_not_rebuilt`,
 `under_instrument_a_stacks_container_member_is_laid_flat`,
 `a_rekey_keeps_each_token_on_its_new_pane_with_a_new_lifetime`,
 `a_tile_without_room_goes_to_a_free_workspace_first_and_never_to_the_one_shown`,
 `a_waiting_tiles_key_is_no_panes`,
 `a_tile_that_found_its_pane_late_takes_its_route_along_and_no_other`, with
-libhalcyon's six executor tests; eleven mutants, each red. The loop and the rebuild against a live compositor are
+libhalcyon's six executor tests; twelve mutants, each red. The loop and the rebuild against a live compositor are
 guest code with two runtime witnesses. `ls-halcyon-session-restart` kills
 the compositor under two tiles, at a scale chosen in the session, and then two
 compositors in a row under three. `ls-halcyon-session-rebuild` kills it at
@@ -171,8 +174,11 @@ terminals on another, and compares `halcyon layout save` before and after: the
 stack's to the byte, and on the first workspace the session's own tiles, since
 the console's pane takes its place again by itself. A second restart, after a terminal
 was sent to a workspace nobody visited, places that one anew and must leave the focus
-where it was. No scenario reaches a tile that waits for a pane, nor a first surface that
-stays on another workspace.
+where it was: the scenario reads the focused terminal's own variable before and after, and
+counts workspace 1's tiles both times. That terminal is one opened since the first restart,
+since only such a one can ask the next compositor for the second. No scenario reaches a tile that waits for a pane,
+a first surface that stays on another workspace, nor a focused tile that is itself placed
+anew.
 
 ## The seat lane outlives a compositor restart (December 15, vote M100)
 

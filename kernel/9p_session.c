@@ -74,7 +74,8 @@ static const u8 P9_DEFAULT_VERSION[] = {'9', 'P', '2', '0', '0', '0', '.', 'L'};
 // =============================================================================
 // The fid table (ARCH 21.12 parts 3 and 4): one state per fid number, in
 // chunks; a fid's number is its slot's index. Every slot not FREE lies in an
-// allocated chunk and is counted once, in n_bound_fids or n_reserved_slots.
+// allocated chunk and is counted once: n_bound_fids, n_reserved_slots or
+// n_held_slots.
 // =============================================================================
 
 static struct p9_fid_chunk *fid_chunk(struct p9_session *s, u32 k) {
@@ -193,6 +194,7 @@ static void fid_table_clear(struct p9_session *s) {
     s->n_reserved_slots     = 0;
     s->n_unsent_slots       = 0;
     s->n_reserved_nonexempt = 0;
+    s->n_held_slots         = 0;
     s->n_parked_fids        = 0;
     s->n_queued_fids        = 0;
     s->n_queued_nonexempt   = 0;
@@ -282,13 +284,17 @@ static enum p9_slot_room slot_wait(const struct p9_session *s, size_t reserved,
                                                                    : P9_SLOT_STAGED;
 }
 
+static size_t slots_used(const struct p9_session *s) {
+    return s->n_bound_fids + s->n_reserved_slots + s->n_held_slots;
+}
+
 // ARCH 21.12 parts 3 and 6. The limit is the cap for an exempt walker and the
 // reserve boundary for the others. At the cap the walk waits while any slot
 // is reserved; at the boundary only while one is reserved for a request of a
 // Proc that is not exempt, since the TCB's overlapping walks could keep some
 // reply owed forever (vote M95; fid_table.tla's wait_on_tcb cfg).
 static enum p9_slot_room slot_room(const struct p9_session *s, bool exempt) {
-    size_t used  = s->n_bound_fids + s->n_reserved_slots;
+    size_t used  = slots_used(s);
     size_t limit = exempt ? P9_SESSION_FIDS_MAX
                           : P9_SESSION_FIDS_MAX - P9_FID_RESERVE;
     if (used < limit)
@@ -614,23 +620,19 @@ u32 p9_session_hold_slot(struct p9_session *s, bool exempt) {
     if (f == P9_NOFID) return P9_NOFID;
     fid_set(s, f, P9_FID_RESERVED);
     fid_chunk(s, f / P9_FID_CHUNK)->held |= 1ull << (f % P9_FID_CHUNK);
-    s->n_reserved_slots++;
-    s->n_unsent_slots++;
-    if (!exempt) s->n_reserved_nonexempt++;
+    s->n_held_slots++;
     return f;
 }
 
 // End the hold, leaving the slot RESERVED for the caller to pass on or free.
-static void hold_end(struct p9_session *s, u32 fid, bool exempt) {
+static void hold_end(struct p9_session *s, u32 fid) {
     fid_chunk(s, fid / P9_FID_CHUNK)->held &= ~(1ull << (fid % P9_FID_CHUNK));
-    s->n_reserved_slots--;
-    s->n_unsent_slots--;
-    if (!exempt) s->n_reserved_nonexempt--;
+    s->n_held_slots--;
 }
 
-int p9_session_drop_held(struct p9_session *s, u32 fid, bool exempt) {
+int p9_session_drop_held(struct p9_session *s, u32 fid) {
     if (!s || s->magic != P9_SESSION_MAGIC || !slot_held(s, fid)) return -1;
-    hold_end(s, fid, exempt);
+    hold_end(s, fid);
     fid_charge_drop(s, fid);
     fid_set(s, fid, P9_FID_FREE);
     return 0;
@@ -666,7 +668,7 @@ static int walk_build(struct p9_session *s,
     if (rc < 0) return -1;
     mark_outstanding(s, (u16)t, P9_TWALK, src_fid, nf);
     entry(s, (u32)t)->walk_nwname = nwname;
-    if (held != P9_NOFID) hold_end(s, nf, exempt);   // the walk's entry holds it now
+    if (held != P9_NOFID) hold_end(s, nf);           // the walk's entry holds it now
     else                  fid_set(s, nf, P9_FID_RESERVED);
     slot_reserve(s, (u16)t, exempt);
     *new_fid = nf;
@@ -2112,7 +2114,7 @@ u64 p9_session_park_events(const struct p9_session *s) {
 
 bool p9_session_at_reserve(const struct p9_session *s, bool exempt) {
     if (!s || s->magic != P9_SESSION_MAGIC || exempt) return false;
-    return s->n_bound_fids + s->n_reserved_slots >= P9_SESSION_FIDS_MAX - P9_FID_RESERVE;
+    return slots_used(s) >= P9_SESSION_FIDS_MAX - P9_FID_RESERVE;
 }
 
 #ifdef KERNEL_TESTS
@@ -2150,6 +2152,11 @@ size_t p9_session_n_reserved_nonexempt(const struct p9_session *s) {
     return s->n_reserved_nonexempt;
 }
 
+size_t p9_session_n_held_slots(const struct p9_session *s) {
+    if (!s || s->magic != P9_SESSION_MAGIC) return 0;
+    return s->n_held_slots;
+}
+
 u32 p9_session_fid_slots(const struct p9_session *s) {
     if (!s) return 0;
     if (s->magic != P9_SESSION_MAGIC) return 0;
@@ -2158,7 +2165,7 @@ u32 p9_session_fid_slots(const struct p9_session *s) {
 
 size_t p9_session_fill_fids_for_test(struct p9_session *s, size_t used) {
     if (!s || s->magic != P9_SESSION_MAGIC) return 0;
-    while (s->n_bound_fids + s->n_reserved_slots < used) {
+    while (slots_used(s) < used) {
         u32 f = fid_lowest_free(s);
         if (f == P9_NOFID) {
             if (fid_grow(s) < 0) break;
@@ -2167,7 +2174,7 @@ size_t p9_session_fill_fids_for_test(struct p9_session *s, size_t used) {
         fid_set(s, f, P9_FID_BOUND);
         s->n_bound_fids++;
     }
-    return s->n_bound_fids + s->n_reserved_slots;
+    return slots_used(s);
 }
 
 int p9_session_free_fid_for_test(struct p9_session *s, u32 fid) {

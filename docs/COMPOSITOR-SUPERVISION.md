@@ -143,10 +143,12 @@ the compositor itself, and stays alive to do so.
   is not asked again, and keeps its id until the machine restarts.
 - **What still keeps the next compositor out.** Two things may keep it out for good:
   a dead engine, and a display that may still show the dead one's frame. Two only
-  delay it. A chain on the device ends or is abandoned within 30 s, and a readback
-  parked behind it can take as long again. A device that answers late is waited for,
-  but its late answer counts, so no command is asked again and again; and after 30 s
-  the retire sets aside whatever it has not got to yet.
+  delay it. A chain on the device ends or is abandoned within 30 s; what was parked
+  behind it the device never saw, and is let go when the gap begins. A device that
+  answers late is waited for, but its late answer counts, so nothing the gap needs is
+  asked again and again; and after 30 s the retire sets aside whatever it has not got
+  to yet. Only a free is sent again after a late answer: it becomes a debt, paid beside
+  the retire and not by it.
 - **The next compositor is told where to start its ids.** It would otherwise count
   from the same numbers as the last one and ask for one that is set aside. It is
   told at its first request, for resources, for device contexts and for the public
@@ -277,6 +279,13 @@ Each witness runs both ways (with its fix removed it must fail).
   (`tools/warp/warp-set-aside-late.exp`, on a GL host): the next compositor's first
   client counts only the fences it issued. Without a seam context to start from it
   counts one more, and each of its waits returns a fence early.
+- A ring a program still maps is set aside at once and given back later
+  (`tools/warp/warp-ring-late.exp`, on a Venus host): Lictor's own look at what is set
+  aside says so, with no new Vulkan client asking for a ring.
+- A device that answers every command of the gap late (`ls-gpu-gap-late`, and
+  `tools/warp/warp-gap-late.exp` on a GL host, where the retire has contexts and links):
+  each late answer is counted once, nothing is asked twice, and the next compositor
+  comes up. With no late answer kept, the field is uploaded again and again.
 - After the retire, Lictor's object tables hold nothing of the old owner: it
   says `retired the gone compositor's N objects` on the console once they are
   empty. Without the retire the line never comes and no compositor is admitted.
@@ -294,7 +303,11 @@ Each witness runs both ways (with its fix removed it must fail).
   deaths, the neutral field, then a request granted on the trusted screen).
 - A compositor that dies under joey's boot check: the check passes on its
   successor and the console renderer comes up. A check made once skips the
-  renderer, or gives the boot up.
+  renderer, or gives the boot up. With no check made and no compositor there, the
+  renderer says that it waits, and comes up on the next one (`ls-gpu-sever-away`).
+- A layout comes back whole after a restart (`ls-halcyon-session-rebuild`), and a
+  terminal no copy names is placed on the workspace shown without taking the focus from
+  the one that had it.
 - A client that keeps its old surface mapping past the grace takes
   `snare:segv`; halcyond and the console renderer never do. A Vulkan client's
   mapped device memory reads zeroes after the grace instead, and a client at

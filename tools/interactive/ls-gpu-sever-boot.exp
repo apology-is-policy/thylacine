@@ -11,7 +11,9 @@
 # console is gone until the next boot, or gives the boot up.
 #
 # ls-gpu-sever-away is this scenario with joey told not to check, so the renderer is
-# started while no compositor is there and has to wait for the next one itself.
+# started while no compositor is there and has to wait for the next one itself. It says so
+# when its first connect finds nobody, and the run needs that line: a renderer that met the
+# next compositor at once would have waited for nothing.
 #
 # joey, tapestryd, warden and aurora say the lines below in any order, so one
 # alternation is asked until each has been seen.
@@ -27,12 +29,12 @@ source [file join [file dirname [info script]] lib.exp]
 lc_boot
 
 set away [expr {$sever_mode eq "away"}]
-set want [expr {$away ? {asked away spawned severed restart ready painted} : {asked severed restart checked spawned painted}}]
+set want [expr {$away ? {asked away spawned severed restart waits ready painted} : {asked severed restart checked spawned painted}}]
 set seen {}
 while {[llength $seen] < [llength $want]} {
     # The first line comes late in joey's boot, so the wait is the boot's budget.
     lc_within $lc_boot_timeout {
-        -re {joey: test-boot-sever: [^\r\n]*[\r\n]|test-gpu-sever: the transport [^\r\n]*[\r\n]|warden: compositor (-> restart|gave up)[^\r\n]*[\r\n]|warden: Tapestry pid=[0-9]+ READY|joey: G-3 PROBE [^\r\n]*[\r\n]|joey: [^\r\n]*/dev/tapestry[^\r\n]*FAILED[^\r\n]*[\r\n]|joey: /srv/tapestry absent[^\r\n]*[\r\n]|joey: the compositor is away[^\r\n]*[\r\n]|joey: aurora spawned[^\r\n]*[\r\n]|aurora: (console up|FAIL)[^\r\n]*[\r\n]|EXTINCTION:} {
+        -re {joey: test-boot-sever: [^\r\n]*[\r\n]|test-gpu-sever: the transport [^\r\n]*[\r\n]|warden: compositor (-> restart|gave up)[^\r\n]*[\r\n]|warden: Tapestry pid=[0-9]+ READY|joey: G-3 PROBE [^\r\n]*[\r\n]|joey: [^\r\n]*/dev/tapestry[^\r\n]*FAILED[^\r\n]*[\r\n]|joey: /srv/tapestry absent[^\r\n]*[\r\n]|joey: the compositor is away[^\r\n]*[\r\n]|joey: aurora spawned[^\r\n]*[\r\n]|aurora: (console up|no compositor answers yet|FAIL)[^\r\n]*[\r\n]|EXTINCTION:} {
             set m [string trim $expect_out(0,string)]
             set k ""
             switch -glob -- $m {
@@ -56,7 +58,11 @@ while {[llength $seen] < [llength $want]} {
                     set k checked
                 }
                 "*aurora spawned*"             { set k spawned }
-                "*console up*"                 { set k painted }
+                "*no compositor answers yet*"  { set k waits }
+                "*console up*"                 {
+                    if {$away && "waits" ni $seen} { lc_fail "inconclusive: the renderer's first connect found the next compositor, so it waited for nothing" }
+                    set k painted
+                }
                 default                        { lc_fail "the boot went wrong (seen so far: $seen): $m" }
             }
             if {$k eq "checked" && "severed" ni $seen} { lc_fail "the check passed before the sever: the premise failed" }

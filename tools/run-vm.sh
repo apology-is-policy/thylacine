@@ -794,10 +794,13 @@ fi
 # =boot (ls-gpu-sever-boot) also has a probes build's joey make that create just
 # before its boot check of the compositor; =away (ls-gpu-sever-away) also has it skip
 # that check, so the console renderer starts while the compositor is away.
+# =late (ls-gpu-gap-late) also has a test-mode Lictor meet a device that answers every
+# command of the gap past its deadline.
 case "${THYLACINE_TEST_GPU_SEVER:-0}" in
     1)    append_tokens+=("thylacine.test-gpu-sever") ;;
     boot) append_tokens+=("thylacine.test-gpu-sever" "thylacine.test-boot-sever") ;;
     away) append_tokens+=("thylacine.test-gpu-sever" "thylacine.test-boot-sever" "thylacine.test-boot-away") ;;
+    late) append_tokens+=("thylacine.test-gpu-sever" "thylacine.test-gap-late") ;;
 esac
 # Test lever (ls-gpu-set-aside): a test-mode Lictor takes one free of its first retire of a
 # gone compositor's objects as refused by the device. Gated off by default.

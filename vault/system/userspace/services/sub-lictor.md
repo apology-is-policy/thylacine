@@ -92,14 +92,24 @@ give the field up on a device that never answered.
 A command that missed its deadline is answered all the same once its chain retires.
 `Controlq::settle_stall` checks the chain's fence and keeps the response under the
 stall's number (`gpu_api::LateAnswers`, the last four), and `Gpu::late_answer` tells
-it once. The gap and the retire take that answer as if it had come in time, so a
-device that is late every time still gets to the end; asked again instead, each
-command would be late again. The gap drops a late answer from before an episode,
-since the episode took the image and scanout 0 for itself. In order:
+it once. The gap takes that answer for each of its commands, and the retire for a
+detach and a destroy, as if it had come in time, so a device that is late every time
+still gets to the end; asked again instead, each command would be late again. A free
+that meets a stall is owed instead, and the owed-free pass sends it again: that
+costs the retire nothing. The gap drops a late answer from before an episode,
+since the episode took the image and scanout 0 for itself.
 
-- Scanout 0 is taken off the dead incarnation's frame onto the neutral field, in two
+When the gap begins, every chain still parked is released unpublished
+(`Gpu::release_parked_chains`). All are the dead compositor's, or an earlier one's. The
+device never saw them, no one waits for them, and published run by run they would keep
+the retire waiting 30 s for each readback among them. Then, in order:
+
+- Scanout 0 is taken off the dead incarnation's frame onto the neutral field, in three
   commands: the trusted screen's background (`render::BG`) is uploaded to the
-  screen's image (`Screen::upload_field`), then the image is bound (`bind_field`). A
+  screen's image (`Screen::upload_field`), the image is bound (`bind_field`), and the
+  display is flushed (`flush_field`), since some show a new scanout only then. The flush
+  is a pass of its own because an accepted bind also frees what waited for it
+  (`drain_condemned`): a stall there would take a flush sent in the same pass. A
   bind whose answer was lost is asked again, though the display may already name the
   image. After three answered refusals of either, together, scanout 0 is disabled
   instead; if that is refused too, the retire goes no further, because scanout still
@@ -107,7 +117,9 @@ since the episode took the image and scanout 0 for itself. In order:
 - The pointer the dead compositor left is hidden (`cursor_hide_output`): its
   plane lies over every scanout, and only a compositor's request moves or hides
   it. `Plane::maybe_shown` is set before the command that shows it and cleared by
-  a proven hide alone. The plane's image is Lictor's own, so a busy cursor lane
+  a proven hide alone. Its clear pixels go up by the control queue first, so their
+  answer can come late like the field's, and then only the lane's two commands are left
+  (`cursor_upload_taken`). The plane's image is Lictor's own, so a busy cursor lane
   is passed over and asked when it is idle, and a refused hide is not asked
   again. Neither holds the retire back. A successor's pointer is left alone.
 - One step of the retire runs (`Device::retire_step`). The owner's links are
@@ -197,12 +209,14 @@ Tests: lictor host `what_is_left_of_an_owner_is_its_live_links_contexts_and_reso
 each of seven mutants of that logic (a retiring entry listed, a retiring entry
 forgotten, a ring freed by a plain unref, contexts before resources, no debt
 taken, a refused step asked again, a stuck step before a wait) turns one of
-them red. `gap.rs` has twelve tests of its own, and with
+them red. `gap.rs` has sixteen tests of its own, and with
 `a_retire_past_its_time_asks_only_beside_a_wait`,
 `what_was_set_aside_is_asked_again_once_nothing_can_reach_it` and
-`a_late_answer_is_one_commands_and_is_told_once` they turn red under each of eleven
+`a_late_answer_is_one_commands_and_is_told_once` they turn red under each of sixteen
 more mutants: a late answer never taken, taken over an episode, taken as a yes, told
-twice or to any stall; a start held to the end; the retire's time ignored, or ending
+twice or to any stall; the pointer's late pixels not counted, or the answer of another
+command counted for its lane; the flush left out, asked once for the whole gap, or asked
+again after a refusal; a start held to the end; the retire's time ignored, or ending
 it beside a wait; and of what is set aside, a refused step asked again, a free taken as
 a debt, and contexts not first. The runtime witness is `ls-gpu-sever`: the pointer hidden, the objects
 retired and the successor admitted, while `caps-probe --stranger`, an ordinary
@@ -222,7 +236,15 @@ context set aside; the next compositor's first client context lets it end
 context is then destroyed, and the ledger says that nothing is left of it.
 `tools/warp/warp-ring-late.exp` (a Venus host) has a program map a host ring over the
 restart: the ring is set aside, the next compositor comes at once, and the ring is freed
-when the program lets go of it.
+once nothing maps it. The program never lets go; the kernel takes the mapping of a dead
+compositor's client 2 s after the death. `retire_leftover` must say that it gave the ring
+back, because the next compositor's own bring-up makes a ring and frees the others first.
+`ls-gpu-gap-late` (`thylacine.test-gap-late`, read by a test-mode Lictor from the
+kernel's command line; no request arms it) has every command of the gap answered past
+its deadline: each late answer must be counted once and nothing asked twice.
+`tools/warp/warp-gap-late.exp` is the same on a GL host, where the retire also detaches
+links and destroys contexts. No device witness reaches the release of parked chains when
+the gap begins.
 
 ## A refused connect is named (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
 

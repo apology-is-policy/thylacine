@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/AURORA-CONFIG.md", "docs/HALCYON.md section 14.3"]
 created: 2026-08-04
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## Compositor gone: the console re-attaches (December 15, M86 d)
 
@@ -47,7 +47,8 @@ and pushed once more; after a second death the console starts at the compositor'
 default for this boot. Only a refusal by a living compositor resets the saved mode
 to auto. The runtime witness of a compositor lost during the boot is
 `ls-gpu-sever-boot`, and of a first connect made while no compositor is there
-`ls-gpu-sever-away`; an absence longer than joey's own 10 s has host tests of the
+`ls-gpu-sever-away`, which needs the line aurora says when its first try finds nobody
+("no compositor answers yet"); an absence longer than joey's own 10 s has host tests of the
 pace only.
 
 ## Purpose

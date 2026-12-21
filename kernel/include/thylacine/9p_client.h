@@ -330,10 +330,16 @@ struct p9_client {
     // ARCH 21.12 part 7: the attach path's reclaim, set with the orphan sink;
     // NULL on a session nothing parks on. reclaim_passes counts the passes that
     // gave a fid back: at the reserve boundary a walk needs one while it waits,
-    // its own or another walk's (part 6). Under c->lock.
+    // its own or another walk's (part 6). One pass runs at a time: `reclaiming`,
+    // from the unlock that starts it to the lock that ends it; reclaims numbers
+    // the passes begun, and reclaim_parks is park_events as the last one began.
+    // Under c->lock.
     p9_reclaim_fn        reclaim;
     void                *reclaim_arg;
     u64                  reclaim_passes;
+    bool                 reclaiming;
+    u64                  reclaims;
+    u64                  reclaim_parks;
     // #349 send flow control. A send whose c2s ring is transiently FULL (under
     // #841 pipelining + concurrent large frames) is back-pressure, NOT a death:
     // the sender waits, then retries from its spill (client_send_flow). What
@@ -670,9 +676,10 @@ void p9_client_fid_unqueue(struct p9_client *c, u32 fid);
 
 // The table of parked directory fids (FID-LIFECYCLE section 4; ARCH 21.12 part
 // 7). A fid is marked parked exactly while an entry names it, and one that leaves
-// for its Tclunk is marked queued in the same hold of the client's lock: a walk
-// at its limit finds it by a reclaim or waits for its Tclunk, never neither. The
-// caller sends that Tclunk at once, before it walks or waits for anything.
+// for its Tclunk is marked queued in the same hold of the client's lock, in the
+// caller's class: a walk at its limit finds it by a reclaim or, if it may wait for
+// that class (part 6), waits for its Tclunk. The caller sends that Tclunk at once,
+// before it walks or waits for anything.
 //   take  -- the fid parked for `qid_path` at `epoch`, no longer parked and
 //            charged to the calling Proc as its walk's would be; else -1. *clunk
 //            is then a fid to clunk, or -1: one parked at another epoch, or one
@@ -693,7 +700,8 @@ u32  p9_client_dirfid_drain(struct p9_client *c, u32 *fids, bool exempt);
 // refuses as p9_client_walk does (-P9_E_MFILE at the share, -P9_E_NFILE at the
 // table's limit), and sends nothing. walk_held then makes the walk and cannot be
 // refused for room; unhold gives back a slot no walk took, and does nothing for
-// one a walk did. The caller unholds on every path.
+// one a walk did. The caller unholds on every path. No walk waits for a hold: its
+// holder may be stopped before it walks, with no reply owed until it does.
 struct p9_walk_hold {
     u32  fid;       // P9_NOFID: nothing held
     bool exempt;    // the class it was taken in

@@ -19,9 +19,10 @@
 #            saves the session's own tiles alike, order and weights, and the terminal that
 #            had the focus has it. The console's pane is there too (`env`): it is not the
 #            session's, and takes its place again when the console re-attaches.
-#   anew:    a third terminal of workspace 1 is sent to workspace 2, which nobody visits, so
-#            no copy of a layout names it. A second restart places it like a new window, on
-#            the workspace shown, and the focus stays with the terminal that had it.
+#   anew:    a third terminal is opened on workspace 1 and the first is sent to workspace 2,
+#            which nobody visits, so no copy of a layout names it. A second restart places it
+#            like a new window, on the workspace shown, and the focus stays with the third.
+#            All three tiles are on workspace 1 then, and nothing went to another.
 #
 # THYLACINE_TEST_GPU_SEVER=1 arms the lever ls-gpu-sever describes: the create of a 61x53
 # surface loses the compositor's transport, and its loop then ends.
@@ -102,6 +103,12 @@ proc same_layout {n compare} {
     set out $repo/build/session-rebuild-workspace-$n.png
     catch {exec $repo/tools/screendump.sh -s $qmp $out}
     lc_fail "workspace $n came back with another layout (both saves are on screen in $out)"
+}
+
+# The command that succeeds if the workspace shown has `n` tiles of the session's: the
+# console's pane, `env` in a save, is not one.
+proc has_tiles {name n} {
+    return "halcyon layout save $name; grep leaf [saved $name] > /tmp/all; grep -v env /tmp/all > /tmp/own; grep -c leaf /tmp/own > /tmp/n; grep $n /tmp/n"
 }
 
 lc_boot
@@ -256,20 +263,34 @@ type "echo \$mark > /tmp/mark; grep the-shell /tmp/mark\n"
 bar_ended Ok "workspace 1: the focus is not on the terminal that had it"
 lc_step "workspace 1: the same two tiles in order and weight, the same terminal focused"
 
+# The third terminal joins the first one's stack. It is the one that stays, and that asks for
+# the second restart: `/dev/tapestry` reaches the compositor only in a terminal opened since
+# the first.
 key "meta_l+n"
 new_shell "a third terminal on workspace 1"
+type "mark2=it-stays\n"
+key "meta_l+tab"
+after 1000
+type "false\n"
+bar_ended Err "no terminal has the focus after Super+Tab"
+type "echo \$mark > /tmp/mark; grep the-shell /tmp/mark\n"
+bar_ended Ok "Super+Tab did not reach the first terminal"
 key "meta_l+shift+2"
 after 1500
 type "false\n"
-bar_ended Err "the terminal left on workspace 1 did not take the focus back"
-type "mark2=it-stays\n"
-bar_ended Ok "the terminal left on workspace 1 sets no variable"
+bar_ended Err "no terminal of workspace 1 has the focus after Super+Shift+2"
+type "echo \$mark2 > /tmp/mark2; grep it-stays /tmp/mark2\n"
+bar_ended Ok "Super+Shift+2 did not send the first terminal away: the focus is not on the third one"
+type "false\n"
+bar_ended Err "the third terminal stopped running commands after Super+Shift+2"
+type "[has_tiles two 2]\n"
+bar_ended Ok "workspace 1 is not back to two tiles after Super+Shift+2"
 type "echo 'create 61 53' > /dev/tapestry/surface/new\n"
 set want {severed session mounted bound}
 set seen {}
 while {[llength $seen] < [llength $want]} {
     lc_within 60 {
-        -re {test-gpu-sever: the transport [^\r\n]*[\r\n]|warden: compositor gave up[^\r\n]*[\r\n]|halcyond: (workspace [0-9]+ not rebuilt|workspace [0-9]+ rebuild stopped|tile [0-9]+ (waits for a pane|killed|resize refused|storage refused)|terminal [0-9]+ did not bind afresh|the compositor did not come back|session logout)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ waiting for a pane\)|halcyond: [0-9]+ terminals to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: /dev/tapestry mounted again|snare:|EXTINCTION:} {
+        -re {test-gpu-sever: the transport [^\r\n]*[\r\n]|warden: compositor gave up[^\r\n]*[\r\n]|halcyond: (workspace [0-9]+ not rebuilt|workspace [0-9]+ rebuild stopped|tile [0-9]+ (waits for a pane|moved to workspace|killed|resize refused|storage refused)|[^\r\n]*placed anew|terminal [0-9]+ did not bind afresh|the compositor did not come back|session logout)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ waiting for a pane\)|halcyond: [0-9]+ terminals to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: /dev/tapestry mounted again|snare:|EXTINCTION:} {
             set m [string trim $expect_out(0,string)]
             set k ""
             switch -glob -- $m {
@@ -291,8 +312,12 @@ while {[llength $seen] < [llength $want]} {
 after 1500
 type "false\n"
 bar_ended Err "no terminal answers after the second restart"
-type "echo \$mark2 > /tmp/mark2; grep it-stays /tmp/mark2\n"
+type "echo \$mark2 > /tmp/mark3; grep it-stays /tmp/mark3\n"
 bar_ended Ok "the terminal placed anew took the focus from the one that had it"
-lc_step "a terminal no layout named was placed anew, and the focus stayed"
+type "false\n"
+bar_ended Err "workspace 1: its terminal stopped running commands after the second restart"
+type "[has_tiles three 3]\n"
+bar_ended Ok "the terminal placed anew is not on workspace 1 beside its two tiles"
+lc_step "a terminal no layout named was placed anew on the workspace shown, and the focus stayed"
 lc_pass "session rebuild: a weighted split and a stack of six full-screen terminals came back on two workspaces, every terminal asked runs, and one placed anew left the focus alone"
 lc_quit

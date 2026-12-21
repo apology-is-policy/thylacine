@@ -14,8 +14,10 @@
 # there ends the hold, so the old chain ends beside it: warp-prove late-check. It must see the
 # chain end (the control), count no fence it did not issue, and then draw and read back.
 #
-# Two more things show only here. A start that comes in the 30 s is refused, not held, or
-# the secure attention key would wait for a compositor that cannot answer. And with the
+# Two more things show only here. A start that comes in the 30 s is held for 2 s and then
+# refused by Lictor, or the secure attention key would wait for a compositor that cannot
+# answer. Held on, it would end at the kernel's own 5 s bound for a connection nobody
+# accepted: its exit is the same, but Lictor refuses nobody then. And with the
 # chain ended Lictor destroys the old context: nothing set aside is left, not before.
 #
 # Runs ON a GL host: a context needs a virgl device. env: WARP_REPO (default
@@ -61,17 +63,23 @@ lc_within 60 {
 # `want` has been seen. 90 s without a line covers the 30 s abandonment.
 lc_send "echo 'create 61 53' > /dev/tapestry/surface/new; echo create-late"
 set t0 [clock seconds]
-set want {death refused aside admitted told console}
+set want {death turned refused aside admitted told console}
 set seen {}
 set seam 0
+set died 0
 while {[llength $seen] < [llength $want]} {
     lc_within 90 {
-        -re {tapestryd: gpu client failed[^\r\n]*[\r\n]|warden: compositor (gave up|refused by the seat)[^\r\n]*[\r\n]|lictor: all that was set aside[^\r\n]*[\r\n]|lictor: set aside [^\r\n]*[\r\n]|lictor: retired the gone compositor's [^\r\n]*[\r\n]|lictor: [0-9]+ objects of the gone compositor's cannot[^\r\n]*[\r\n]|lictor: accepted compositor peer|tapestryd: ids of an earlier compositor are in use: [^\r\n]*[\r\n]|aurora: (console re-attached [0-9]+x[0-9]+ cells|FAIL[^\r\n]*[\r\n])|EXTINCTION:} {
+        -re {tapestryd: gpu client failed[^\r\n]*[\r\n]|warden: compositor (gave up|refused by the seat)[^\r\n]*[\r\n]|lictor: all that was set aside[^\r\n]*[\r\n]|lictor: set aside [^\r\n]*[\r\n]|lictor: retired the gone compositor's [^\r\n]*[\r\n]|lictor: [0-9]+ objects of the gone compositor's cannot[^\r\n]*[\r\n]|lictor: accepted compositor peer|lictor: peer refused pid=[^\r\n]*[\r\n]|tapestryd: ids of an earlier compositor are in use: [^\r\n]*[\r\n]|aurora: (console re-attached [0-9]+x[0-9]+ cells|FAIL[^\r\n]*[\r\n])|EXTINCTION:} {
             set m [string trim $expect_out(0,string)]
             set k ""
             switch -glob -- $m {
                 "*EXTINCTION:*"           { lc_extinction_fail "kernel extinction during the restart" }
-                "*gpu client failed*"     { set k death }
+                "*gpu client failed*"     { set k death; set died [clock milliseconds] }
+                "*lictor: peer refused*" {
+                    set k turned
+                    set ms [expr {[clock milliseconds] - $died}]
+                    if {$k ni $seen && ($died == 0 || $ms > 4000)} { lc_fail "the first start was turned away $ms ms after the death, not in the 2 s it is held for: $m" }
+                }
                 "*all that was set aside*" { lc_fail "the old context went while its chain was still out: $m" }
                 "*set aside*"             { set k aside }
                 "*refused by the seat*"   { set k refused }

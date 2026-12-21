@@ -98,6 +98,10 @@ pub struct Device {
     /// The first retire takes one free as refused (`TEST_SET_ASIDE_WORD`).
     #[cfg(feature = "test-mode")]
     test_set_aside: bool,
+    /// Every command of a gap, the field's, the pointer's and the retire's, is
+    /// answered past its deadline (`TEST_GAP_LATE_WORD`).
+    #[cfg(feature = "test-mode")]
+    pub test_gap_late: bool,
     /// The fence hold (`Request::TestHoldCtx`) outlived its compositor: the next
     /// one's first client context ends it, so what was held retires beside it.
     #[cfg(feature = "test-mode")]
@@ -225,6 +229,7 @@ impl Device {
             #[cfg(feature = "test-mode")] test_chained_declared: false,
             #[cfg(feature = "test-mode")] test_restore_declared: false,
             #[cfg(feature = "test-mode")] test_set_aside: false,
+            #[cfg(feature = "test-mode")] test_gap_late: false,
             #[cfg(feature = "test-mode")] test_hold_orphaned: false,
             #[cfg(feature = "test-mode")] test_refusal_said: [false; 3],
             #[cfg(feature = "test-mode")] test_latch_shots: 0,
@@ -249,6 +254,21 @@ impl Device {
     pub fn test_declare_restore(&mut self, declared: bool) { self.test_restore_declared = declared; }
     #[cfg(feature = "test-mode")]
     pub fn test_declare_set_aside(&mut self, declared: bool) { self.test_set_aside = declared; }
+    #[cfg(feature = "test-mode")]
+    pub fn test_declare_gap_late(&mut self, declared: bool) { self.test_gap_late = declared; }
+    /// The next synchronous command, one of the gap's, is answered late.
+    #[cfg(feature = "test-mode")]
+    pub fn test_gap_late_next(&mut self) { if self.test_gap_late { self.gpu.test_stall_next(); } }
+    /// It asked for none: the pointer's lane, or a free taken as a debt.
+    #[cfg(feature = "test-mode")]
+    pub fn test_gap_late_over(&mut self) { if self.test_gap_late { let _ = self.gpu.test_stall_set_aside(); } }
+    /// A late answer was taken for what the gap asked: said once for each.
+    #[cfg(feature = "test-mode")]
+    pub fn test_gap_late_said(&self, asked: impl core::fmt::Debug, accepted: bool) {
+        if self.test_gap_late {
+            super::diagnostic(&alloc::format!("lictor: test-gap-late: {:?} answered late, accepted={}\n", asked, accepted));
+        }
+    }
     #[cfg(feature = "test-mode")]
     fn test_undeclared(&mut self, lever: usize, word: &[u8]) -> Error {
         if !core::mem::replace(&mut self.test_refusal_said[lever], true) {
@@ -302,7 +322,11 @@ impl Device {
         let spent = began.elapsed().as_millis() as u64 >= RETIRE_MS;
         match retire_pick(&order, &self.refused_of(owner), spent, |step| self.retirement_hold(&step.request())) {
             RetirePick::Ask(step) => {
+                #[cfg(feature = "test-mode")]
+                self.test_gap_late_next();
                 self.ask_step(owner, step, order.len());
+                #[cfg(feature = "test-mode")]
+                self.test_gap_late_over();
                 Retire::Going
             }
             RetirePick::Wait => Retire::Going,
@@ -359,7 +383,13 @@ impl Device {
             || !self.gpu.takes_commands() { return; }
         self.leftover_rests = None;
         self.take_late_step();
-        if self.gpu.reap_hostmem_parked() > 0 { return; }
+        let rings = self.gpu.reap_hostmem_parked();
+        if rings > 0 {
+            if self.leftover > 0 {
+                super::diagnostic(&alloc::format!("lictor: {} host ring(s) that no program maps now are given back\n", rings));
+            }
+            return;
+        }
         let mut owners = self.objects.owners();
         owners.retain(|&o| o != self.owner);
         if owners.len() < self.leftover {
@@ -404,7 +434,10 @@ impl Device {
     /// it could come late every time.
     fn take_late_step(&mut self) {
         let Some((owner, step, stall)) = self.retire_late.take() else { return };
-        match (self.gpu.late_answer(stall), step) {
+        let answer = self.gpu.late_answer(stall);
+        #[cfg(feature = "test-mode")]
+        if let Some(accepted) = answer { self.test_gap_late_said(step, accepted); }
+        match (answer, step) {
             (Some(true), RetireStep::Detach { ctx_id, resource_id }) => {
                 let _ = self.objects.detached(owner, ctx_id, resource_id);
             }

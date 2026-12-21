@@ -128,6 +128,7 @@ static u32  g_tlopen_last_seq, g_tread_last_seq, g_wga_last_seq, g_tsetattr_last
 static u64  g_twalk_path_ov, g_tlopen_path_ov;   // 0: the canonical paths
 static u32  g_twrite_fail_ecode;     // != 0: the NEXT Twrite answers Rlerror(ecode), then clears
 static u32  g_tlopen_fail_ecode; // one-shot Tlopen errno control
+static u32  g_mkdir_fail_ecode;      // != 0: the NEXT Tmkdir answers Rlerror(ecode), then clears
 static u32  g_tlcreate_fail_ecode;   // #99: != 0: the NEXT Tlcreate answers Rlerror(ecode), then clears
 static u64  g_ga_valid = 0x7ffu;     // the Rgetattr valid mask (default BASIC)
 static u32  g_create_gid;            // the gid the last Tlcreate / Tmkdir carried
@@ -563,6 +564,11 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
             size_t go = (size_t)P9_HDR_LEN + 6 + ((u32)req[11] | ((u32)req[12] << 8)) + 4;
             if (req_len >= go + 4) g_create_gid = le32_at(req + go);
             if (req_len >= go)     g_create_mode = le32_at(req + go - 4);
+        }
+        if (g_mkdir_fail_ecode) {
+            u32 ec = g_mkdir_fail_ecode;
+            g_mkdir_fail_ecode = 0;
+            return lock_rlerror(resp, resp_cap, tag, ec);
         }
         // Rmkdir = qid(13). path 0x55 distinguishes a mkdir'd dir.
         size_t total = P9_HDR_LEN + P9_QID_LEN;
@@ -1845,6 +1851,7 @@ static struct share_leg {
     bool          ran;       // the leg reached its call, at the count it asked for
     bool          ok;
     s64           err;
+    s32           grew;      // the caller's charged fids after the call, less before it
 } g_share;
 
 static u32 share_fill(struct FidPayer *fp, u32 leave) {
@@ -1871,9 +1878,11 @@ static void share_mkdir(void *arg) {
     if (!w) { nc->aux = NULL; spoor_unref(nc); return; }
     walkqid_free(w);
     u32 n = share_fill(fp, g_share.leave);
-    g_share.ran = __atomic_load_n(&fp->count, __ATOMIC_RELAXED) == PROC_FID_SHARE - g_share.leave;
+    u32 c0 = __atomic_load_n(&fp->count, __ATOMIC_RELAXED);
+    g_share.ran = c0 == PROC_FID_SHARE - g_share.leave;
     g_share.ok  = dev9p.create(nc, "newdir", 0 /*OREAD*/, 0x80000000u | 0755u, 1000u) == nc;
     g_share.err = g_share.ok ? 0 : dev9p_create_errno(nc);
+    g_share.grew = (s32)(__atomic_load_n(&fp->count, __ATOMIC_RELAXED) - c0);
     for (u32 i = 0; i < n; i++) fid_payer_uncharge(fp, true);
     spoor_clunk(nc);
 }
@@ -1903,6 +1912,36 @@ void test_dev9p_create_dir_at_the_share_makes_nothing(void) {
     TEST_ASSERT(!full.ok, "at the share it is refused");
     TEST_EXPECT_EQ((u64)full.err, (u64)(s64)-T_E_MFILE, "EMFILE, the caller's own limit");
     TEST_EXPECT_EQ((u64)made2, (u64)made, "and no Tmkdir was sent");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// A mkdir the server refuses gives back the slot it held for the new directory, and
+// its charge: a name that exists is the everyday case, and a slot lost to each would
+// end as EMFILE for good. The control makes the directory.
+void test_dev9p_create_dir_refused_gives_the_slot_back(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct p9_session *s = &fx_client()->session;
+    g_mkdir_seen = 0;
+    share_run(share_mkdir, 4, root);
+    struct share_leg made = g_share;
+    u64 held0 = (u64)p9_session_n_held_slots(s);
+    g_mkdir_fail_ecode = 17;    // EEXIST
+    share_run(share_mkdir, 4, root);
+    g_mkdir_fail_ecode = 0;
+    struct share_leg refused = g_share;
+    u64 held1 = (u64)p9_session_n_held_slots(s);
+    u32 seen = g_mkdir_seen;
+    bool live = !fx_client()->dead;
+    if (!g_share_thread.proc) teardown(root);
+
+    TEST_ASSERT(made.ran && refused.ran, "both callers ran");
+    TEST_EXPECT_EQ((u64)seen, 2ull, "each sent a Tmkdir");
+    TEST_ASSERT(made.ok && held0 == 0, "control: the directory is made, and nothing is held after");
+    TEST_ASSERT(!refused.ok, "the refused one");
+    TEST_EXPECT_EQ((u64)refused.err, (u64)(s64)-T_E_EXIST, "says why");
+    TEST_EXPECT_EQ(held1, 0ull, "and holds no slot");
+    TEST_EXPECT_EQ((u64)(s64)refused.grew, 0ull, "nor a charge");
     TEST_ASSERT(live, "the session lives");
 }
 

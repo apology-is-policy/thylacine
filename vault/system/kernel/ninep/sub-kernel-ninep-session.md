@@ -34,10 +34,10 @@ reserve boundary only users' reservations and users' queued fids count (`p9_sess
 Witness: `9p_fid_table.handover`.
 
 A fourth mask, `held`, is a reservation with no request yet: `p9_session_hold_slot(s, exempt)` takes
-the lowest free slot for a walk to come, counted reserved and unsent as any reservation, and
-`p9_session_send_walk_held` builds that walk into it, or `p9_session_drop_held` gives it back. A
-walk that waits treats it as one whose sender is between its build and its push: it parks, and does
-not read. Witness: `9p_fid_table.hold_slot`.
+the lowest free slot for a walk to come, and `p9_session_send_walk_held` builds that walk into it, or
+`p9_session_drop_held` gives it back. It is counted apart (`n_held_slots`): in use, as a bound slot
+is, and waited for by nobody, because its holder may be stopped with its Tmkdir unanswered and no
+reply is owed for the slot until it walks. Witness: `9p_fid_table.hold_slot`.
 
 ## The slot's payer (FT-3a2, 2026-12-15; ARCH 21.12 part 5)
 

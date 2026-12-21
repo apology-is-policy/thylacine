@@ -2858,9 +2858,10 @@ block the serve loop, and seat input with it. Neither was taken.
   was. The late response lands in a buffer no command has reused. For a single
   command it is read then, once its fence is found right, and kept under the
   stall's number (`Gpu::late_answer`, 2026-12-21). Only what the broker asks for on
-  its own account uses it: the neutral field, and the retire of a gone compositor's
-  objects (COMPOSITOR-SUPERVISION section 4). They would otherwise ask again, and on
-  a device that is late every time they would never end. A compositor's own command
+  its own account uses it: the neutral field, the pixels that clear a gone compositor's
+  pointer, and the links and contexts its retire ends (COMPOSITOR-SUPERVISION section
+  4). They would otherwise ask again, and on a device that is late every time they
+  would never end. A free is owed instead and sent again. A compositor's own command
   was already answered as failed with its outcome unknown, and stays so.
 - **DEAD at `FENCE_ABANDON_MS` without a retirement.** A stall that lasts the
   fenced lane's own abandonment bound (30 s) means a dead device. The latch is

@@ -63,3 +63,15 @@ in and after the gap.
 
 Scenarios: `ls-gpu-sever-away` (ci image); `tools/warp/warp-ring-late.exp` and the
 end of `warp-set-aside-late.exp` (GL host).
+
+## The short round on that (R35)
+
+- `Gap::pass` reads the late answer of every synchronous command before the retire.
+  Hiding the pointer begins with an upload on the control queue, and that one was
+  left out (`Gpu::cursor_upload_taken`).
+- The field's flush is a step of its own (`Next::Flush`), and `flush_field` answers.
+- `gap_begins` releases every parked chain (`Gpu::release_parked_chains`).
+- `retire_leftover` says when it gives a host ring back.
+- Lever: `thylacine.test-gap-late` (test-mode builds, read from the kernel's command
+  line) has each command of the gap answered past its deadline. Scenarios:
+  `ls-gpu-gap-late`, and `tools/warp/warp-gap-late.exp` on a GL host.

@@ -398,6 +398,15 @@ impl Gpu {
         }
     }
 
+    /// The device accepted, late, the clear pixels `cursor_hide_output` sent: a
+    /// repeat goes on to the lane's two commands.
+    pub fn cursor_upload_taken(&mut self) {
+        // A picture sent since then is not what was answered.
+        if self.cursor.image.is_none() {
+            self.cursor.uploaded = true;
+        }
+    }
+
     pub fn cursor_hide_output(&mut self, output: u32) -> Result<(), Error> {
         self.cursor_prepare()?;
         // Some display listeners (notably QEMU VNC) ignore mouse visibility

@@ -53,19 +53,27 @@ impl Glass for Hands<'_> {
     fn stalls(&self) -> u32 { self.device.gpu.stalls() }
     fn late_answer(&mut self, stall: u32) -> Option<bool> { self.device.gpu.late_answer(stall) }
     fn ask(&mut self, next: Next) -> Result<(), Met> {
+        #[cfg(feature = "test-mode")]
+        self.device.test_gap_late_next();
         let gpu = &mut self.device.gpu;
         let stalls = gpu.stalls();
         let asked = match next {
             Next::Upload => self.screen.upload_field(gpu),
             Next::Bind => self.screen.bind_field(gpu),
+            Next::Flush => self.screen.flush_field(gpu),
             Next::Off => gpu.set_scanout(0, 0, 0),
             Next::Pointer => gpu.cursor_hide_output(0),
             Next::Wait | Next::Retire => return Ok(()),
         };
-        asked.map_err(|_| if next == Next::Pointer && gpu.cursor_stalled() { Met::Stalled }
-            else { met(gpu.engine_dead(), stalls, gpu.stalls()) })
+        let asked = asked.map_err(|_| if next == Next::Pointer && gpu.cursor_stalled() { Met::Stalled }
+            else { met(gpu.engine_dead(), stalls, gpu.stalls()) });
+        #[cfg(feature = "test-mode")]
+        self.device.test_gap_late_over();
+        asked
     }
     fn answered(&mut self, asked: Next, failed: Option<Met>, late: bool) {
+        #[cfg(feature = "test-mode")]
+        if late { self.device.test_gap_late_said(asked, failed.is_none()); }
         match (asked, failed) {
             (Next::Upload, None) => self.screen.field_uploaded(true),
             (Next::Upload, Some(Met::Refused)) => self.screen.field_uploaded(false),
@@ -73,13 +81,12 @@ impl Glass for Hands<'_> {
             (Next::Bind | Next::Off, None) => {
                 self.device.presentation = Presentation::None;
                 if late { self.device.gpu.scanout_taken(); }
-                if asked == Next::Bind {
-                    self.screen.flush_field(&mut self.device.gpu);
-                } else {
+                if asked == Next::Off {
                     lictor::backend::diagnostic(
                         "lictor: the neutral field was refused; scanout 0 is disabled until a compositor presents\n");
                 }
             }
+            (Next::Pointer, None) if late => self.device.gpu.cursor_upload_taken(),
             (Next::Pointer, None) => lictor::backend::diagnostic("lictor: the gone compositor's pointer is off the screen\n"),
             _ => {}
         }
@@ -123,6 +130,7 @@ impl Driver for Lictor {
             device.test_declare_chained(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_CHAINED_WORD));
             device.test_declare_restore(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_RESTORE_WORD));
             device.test_declare_set_aside(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_SET_ASIDE_WORD));
+            device.test_declare_gap_late(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_GAP_LATE_WORD));
         }
         // The input devices go to their own thread, so a GPU wait here never leaves a
         // ring undrained. Last: nothing after it can fail the probe.
@@ -366,7 +374,8 @@ impl Driver for Lictor {
 }
 fn now_ms() -> u64 { libthyla_rs::time::monotonic_ns() / 1_000_000 }
 impl Lictor {
-    fn gap_begins(&self) -> Gap {
+    fn gap_begins(&mut self) -> Gap {
+        self.device.gpu.release_parked_chains();
         let objects = self.device.owner_objects();
         lictor::backend::diagnostic(&alloc::format!(
             "lictor: the compositor is gone (the kernel no longer names it): retiring its {} objects before another is admitted\n",

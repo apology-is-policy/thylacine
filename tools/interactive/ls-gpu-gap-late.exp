@@ -1,0 +1,91 @@
+#!/usr/bin/env expect
+# ls-gpu-gap-late -- a graphics device that answers every command late does not keep the
+# next compositor out (docs/COMPOSITOR-SUPERVISION.md section 4).
+#
+# Lictor waits 500 ms for the answer to a command, and refuses every other one until the
+# answer comes. A device can be that slow for as long as a dead compositor's client keeps it
+# busy, which ends only with the retire. So an answer that comes late has to count: asked
+# again, the same command could come late each time, and the display would stay dark.
+#
+# THYLACINE_TEST_GPU_SEVER=late has a test-mode Lictor see every command of the gap answered
+# past its deadline: the neutral field's upload, bind and flush, the pixels that clear the
+# pointer, and each step of the retire. The command itself runs. As in ls-gpu-sever, the
+# compositor dies at the create of a 61x53 surface.
+#
+# Needs: each of those said once, as answered late and accepted, and none twice; the
+# pointer gone; every object retired; the next compositor admitted, the console back on it,
+# and a new login's ctl answering.
+#
+# Without a kept answer Lictor asks for the field's upload again and again, and the retire
+# never begins.
+#
+# Runs under HVF on the ci image. tools/warp/warp-gap-late.exp is this on a GL host, where
+# the retire has contexts to destroy and links to detach, whose late answers count too.
+
+set gl [info exists gap_late_gl]
+if {!$gl} { set ::env(THYLACINE_ACCEL) hvf }
+set ::env(THYLACINE_TEST_GPU_SEVER) late
+
+if {!$gl} { source [file join [file dirname [info script]] lib.exp] }
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_send "cat /dev/tapestry/ctl; echo ctl-before"
+lc_within 30 {
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*test-gpu-sever armed[^\n]*\n(.|\n)*\nctl-before} { lc_step "the first compositor answers, with the lever armed" }
+    -re {\nctl-before} { lc_fail "the compositor's ctl carries no display line or no armed lever" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction before the sever" }
+    timeout { lc_fail "the compositor's ctl never answered (30s)" }
+    eof { lc_fail "unexpected EOF before the sever" }
+}
+
+# The lines of four processes tell the restart, in any order: one alternation is asked
+# until each of `want` has been seen.
+lc_send "echo 'create 61 53' > /dev/tapestry/surface/new; echo create-late"
+set want {death Upload Bind Flush Pointer pointer retired admitted console}
+if {$gl} { lappend want Destroy Detach }
+set seen {}
+set asked {}
+while {[llength $seen] < [llength $want]} {
+    lc_within 60 {
+        -re {tapestryd: gpu client failed[^\r\n]*[\r\n]|warden: compositor gave up[^\r\n]*[\r\n]|lictor: test-gap-late: [^\r\n]*[\r\n]|lictor: stall shot LOST[^\r\n]*[\r\n]|lictor: the neutral field was refused[^\r\n]*[\r\n]|lictor: the gone compositor's pointer is off the screen|lictor: set aside [^\r\n]*[\r\n]|lictor: retired the gone compositor's [^\r\n]*[\r\n]|lictor: [0-9]+ objects of the gone compositor's cannot[^\r\n]*[\r\n]|lictor: accepted compositor peer|aurora: (console re-attached [0-9]+x[0-9]+ cells|FAIL[^\r\n]*[\r\n])|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*"           { lc_extinction_fail "kernel extinction during the restart" }
+                "*gpu client failed*"     { set k death }
+                "*test-gap-late:*" {
+                    if {![regexp {test-gap-late: (([A-Za-z]+).*) answered late, accepted=true$} $m -> step k]} { lc_fail "a late answer was no acceptance: $m" }
+                    if {$step in $asked} { lc_fail "asked again though its late answer was an acceptance: $m" }
+                    lappend asked $step
+                }
+                "*pointer is off*"        { set k pointer }
+                "*retired the gone*" {
+                    if {![regexp {gone compositor's ([0-9]+) objects} $m -> had] || $had < 2} { lc_fail "too few objects to show a retire: $m" }
+                    set k retired
+                }
+                "*accepted compositor*"   { set k admitted }
+                "*console re-attached*"   { set k console }
+                default                   { lc_fail "the restart went wrong (seen so far: $seen): $m" }
+            }
+            if {$k ni $want} { lc_fail "not expected here: $m" }
+            if {$k ni $seen} { lappend seen $k; lc_step $m }
+        }
+        timeout { lc_fail "the restart stopped short: saw {$seen} of {$want} (60s without another line)" }
+        eof { lc_fail "unexpected EOF during the restart" }
+    }
+}
+
+# This shell's mount names the compositor that died; a new login's reaches the next one.
+lc_send "exit"
+lc_login michael correct-horse-battery-staple-v1
+lc_send "cat /dev/tapestry/ctl; echo ctl-new"
+lc_within 30 {
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*\nctl-new} { lc_step "a new login's mount reaches the next compositor" }
+    -re {\nctl-new} { lc_fail "a new login's /dev/tapestry does not answer after the restart" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the new login" }
+    timeout { lc_fail "the new login's ctl read never returned (30s)" }
+    eof { lc_fail "unexpected EOF at the new login" }
+}
+lc_pass "[expr {$gl ? "warp" : "gpu"}]-gap-late: with every command of the gap answered late, [llength $asked] late answers counted, none was asked for twice, and the next compositor came up"
+lc_quit

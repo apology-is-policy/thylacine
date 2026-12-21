@@ -3948,7 +3948,7 @@ fn rebuild(
     let mut moved: Vec<(u32, u32)> = Vec::new();
     // The tiles off screen at the end, which owe the compositor their pixels.
     let mut away: Vec<u32> = Vec::new();
-    // The pane with the focus on the workspace shown at the end.
+    // The tile with the focus on the workspace shown at the end.
     let mut focused: Option<u32> = None;
     let mut fresh = Copies::new();
     let shown = if declared { copies.active().unwrap_or(w0) } else { w0 };
@@ -3967,6 +3967,9 @@ fn rebuild(
         let Some(tree) = relayout::fold(saved, live, instrument) else {
             continue;
         };
+        if n == shown {
+            focused = relayout::focused_tile(&tree);
+        }
         let Some(root) = (if n == w0 { Some(at) } else { fresh_root(troot, n) }) else {
             say!("halcyond: workspace {} not rebuilt (no pane to grow it from)", n);
             continue;
@@ -4021,9 +4024,6 @@ fn rebuild(
             if let Some(Some(leaf)) = ids.get(f).copied() {
                 if moved.iter().any(|&(_, l)| l == leaf) {
                     let _ = verb_rc(troot, &format!("focus {}", leaf));
-                    if n == shown {
-                        focused = Some(leaf);
-                    }
                 }
             }
         }
@@ -4093,8 +4093,10 @@ fn rebuild(
         let _ = verb_rc(troot, &format!("workspace {}", shown));
     }
     drop(anchor);
-    // A pane made for a tile placed anew takes the focus.
-    if let Some(leaf) = focused.filter(|_| anew) {
+    // A pane made for a tile placed anew takes the focus. It goes back to the tile
+    // that had it, which may be one of those, unless that one is off screen now.
+    let had = focused.filter(|t| anew && !away.contains(t));
+    if let Some(&(_, leaf)) = had.and_then(|t| moved.iter().find(|m| m.0 == t)) {
         let _ = verb_rc(troot, &format!("focus {}", leaf));
     }
     if let Some(text) = read_file(troot, "layout") {

@@ -4570,6 +4570,7 @@ void test_9p_client_async_clunk_burst_no_fid_leak(void) {
 // thread not done after the kill leaves the client up for the runner's sweep,
 // which ends it (test_9p_client_end_waits) or stops the suite.
 static struct test_dying g_fw;
+static struct test_dying g_jn;      // reclaim_under_way_is_waited_for's first walker
 static int               g_fw_rc;
 static u16               g_fw_nwqid;
 static u32               g_fw_fid = P9_NOFID;   // the number the walker's walk bound
@@ -8484,7 +8485,7 @@ void test_9p_client_loom_sqpoll_parks_on_a_held_role(void) {
 // which this suite's release frees after the sweep has reaped it
 // (test_dying_sweep).
 bool test_9p_client_owns_thread(const struct test_dying *d) {
-    return d == &g_dy || d == &g_dyx || d == &g_dle || d == &g_dle2 || d == &g_fw;
+    return d == &g_dy || d == &g_dyx || d == &g_dle || d == &g_dle2 || d == &g_fw || d == &g_jn;
 }
 
 // Whether an op thread is still unreaped: what it sleeps in -- a client, its
@@ -8903,7 +8904,8 @@ void test_9p_client_dev9p_reclaim_clunks_parked(void) {
 // The table and the marks are one fact (part 7): a fid is parked exactly while an
 // entry names it, and one that leaves for its Tclunk is queued in the same step.
 // Between the two a walk at its limit would find it neither to give back nor to
-// wait for. Every way out of the table is asked.
+// wait for. The two ways out that need a full table or a full share are
+// 9p_client.dirfid_pushed_out_or_refused_is_queued's.
 void test_9p_client_dirfid_marks_follow_the_table(void) {
     int up = full_fid_up();
     struct p9_client *c = fx_client();
@@ -8963,6 +8965,68 @@ void test_9p_client_dirfid_marks_follow_the_table(void) {
     TEST_EXPECT_EQ(left, 0ull, "none left queued");
 }
 
+// One leg of a take by a Proc whose fid share is used.
+static struct { bool ran; s64 ans, gone; u64 queued; } g_dfs;
+static void dirfid_take_at_share(void *arg) {
+    (void)arg;
+    struct FidPayer *fp = proc_fid_payer(current_thread()->proc);
+    if (!fp) return;
+    u32 n = 0;
+    while (__atomic_load_n(&fp->count, __ATOMIC_RELAXED) < PROC_FID_SHARE &&
+           fid_payer_charge(fp, true) == 0) n++;
+    g_dfs.ran = __atomic_load_n(&fp->count, __ATOMIC_RELAXED) == PROC_FID_SHARE;
+    g_dfs.ans = p9_client_dirfid_take(fx_client(), 0xE000, 7, &g_dfs.gone);
+    g_dfs.queued = (u64)p9_session_n_queued_fids(&fx_client()->session, true);
+    for (u32 i = 0; i < n; i++) fid_payer_uncharge(fp, true);
+}
+
+// The other two ways out of the table: pushed out by one directory more than it
+// holds, and taken by a Proc whose share has no room for it. Each leaves queued.
+void test_9p_client_dirfid_pushed_out_or_refused_is_queued(void) {
+    int up = full_fid_up();
+    struct p9_client *c = fx_client();
+    struct p9_session *s = &c->session;
+    const u8 nm[] = {'o'};
+    struct p9_qid q;
+    static u32 f[P9_DIRFID_ENTRIES + 1u];
+    u32 got = 0, clean = 0;
+    for (u32 i = 0; up == 0 && i <= P9_DIRFID_ENTRIES; i++)
+        if (p9_client_walk_one(c, 0, &f[i], nm, sizeof(nm), &q) == 0) got++;
+    const bool all = got == P9_DIRFID_ENTRIES + 1u;
+    for (u32 i = 0; all && i < P9_DIRFID_ENTRIES; i++)
+        if (p9_client_dirfid_put(c, 0xE000 + i, f[i], 7) == -1) clean++;
+    u64 queued0 = (u64)p9_session_n_queued_fids(s, false);
+    u64 parked0 = (u64)p9_session_n_parked_fids(s);
+    s64 out = all ? p9_client_dirfid_put(c, 0xF000, f[P9_DIRFID_ENTRIES], 7) : -2;
+    u64 queued1 = (u64)p9_session_n_queued_fids(s, false);
+    u64 parked1 = (u64)p9_session_n_parked_fids(s);
+    // The entry pushed out is the first; put its directory back, so the leg below
+    // asks for one that is there.
+    s64 out2 = out >= 0 ? p9_client_dirfid_drop(c, 0xF000) : -2;
+    if (out >= 0) p9_client_fid_unqueue(c, (u32)out);
+    s64 back = out >= 0 ? p9_client_dirfid_put(c, 0xE000, (u32)out, 7) : -2;
+    if (out2 >= 0) p9_client_fid_unqueue(c, (u32)out2);
+
+    g_dfs.ran = false; g_dfs.ans = g_dfs.gone = -2; g_dfs.queued = 99;
+    bool quiet = true, started = false;
+    bool ended = back == -1 && fw_bounded(dirfid_take_at_share, &started, &quiet);
+    u64 parked2 = (u64)p9_session_n_parked_fids(s);
+    if (quiet) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(all, "premise: one fid more than the table holds");
+    TEST_EXPECT_EQ((u64)clean, (u64)P9_DIRFID_ENTRIES, "premise: the table filled, nothing to clunk");
+    TEST_ASSERT(parked0 == P9_DIRFID_ENTRIES && queued0 == 0, "premise: every entry parked, none queued");
+    TEST_EXPECT_EQ((u64)out, (u64)f[0], "one more pushes the oldest out");
+    TEST_ASSERT(parked1 == P9_DIRFID_ENTRIES && queued1 == 1, "which is queued already");
+    TEST_ASSERT(out2 == (s64)f[P9_DIRFID_ENTRIES] && back == -1, "the first directory is parked again");
+    TEST_ASSERT(started && ended && g_dfs.ran, "a taker at its fid share ran");
+    TEST_EXPECT_EQ((u64)g_dfs.ans, (u64)-1ll, "it gets nothing");
+    TEST_EXPECT_EQ((u64)g_dfs.gone, (u64)f[0], "and is told which fid to clunk");
+    TEST_EXPECT_EQ(g_dfs.queued, 1ull, "queued already, in the taker's class");
+    TEST_EXPECT_EQ(parked2, (u64)P9_DIRFID_ENTRIES - 1ull, "and parked no more");
+}
+
 // A parked fid is the kernel's: its walk's charge is dropped at the put and taken
 // again, by the Proc the Dev re-issues it to, at the take (parts 5, 7).
 void test_9p_client_dirfid_take_recharges(void) {
@@ -9010,11 +9074,11 @@ void test_9p_client_walk_hold(void) {
     struct p9_walk_hold h = { .fid = P9_NOFID };
     int hrc = up == 0 ? p9_client_walk_hold(c, &h) : -1;
     u32 held = h.fid;
-    u64 res1 = (u64)p9_session_n_reserved_slots(s);
+    u64 res1 = (u64)p9_session_n_held_slots(s);
     u32 n1 = own ? __atomic_load_n(&own->refs, __ATOMIC_RELAXED) : 0;
     if (up == 0) p9_client_walk_unhold(c, &h);
     u32 after = h.fid;
-    u64 res2 = (u64)p9_session_n_reserved_slots(s);
+    u64 res2 = (u64)p9_session_n_held_slots(s);
     u32 n2 = own ? __atomic_load_n(&own->refs, __ATOMIC_RELAXED) : 0;
 
     int hrc2 = up == 0 ? p9_client_walk_hold(c, &h) : -1;
@@ -9024,22 +9088,26 @@ void test_9p_client_walk_hold(void) {
     struct p9_qid q;
     u16 nw = 0;
     u32 held2 = h.fid, f = P9_NOFID;
+    // Its source is bound to nothing, so this walk is never built.
+    int brc = hrc2 == 0 ? p9_client_walk_held(c, &h, P9_SESSION_FIDS_MAX - 1u, &f, 1, names, lens, &nw, &q) : 0;
+    u32 unsent = h.fid;
     int wrc = hrc2 == 0 ? p9_client_walk_held(c, &h, 0, &f, 1, names, lens, &nw, &q) : -1;
     u32 spent = h.fid;
     if (up == 0) p9_client_walk_unhold(c, &h);       // of a hold the walk used up
     bool bound = wrc == 0 && p9_session_fid_bound(s, f);
     bool share = false;
     void *payer = wrc == 0 ? p9_session_fid_payer_for_test(s, f, &share) : NULL;
-    u64 res3 = (u64)p9_session_n_reserved_slots(s);
+    u64 res3 = (u64)p9_session_n_reserved_slots(s) + (u64)p9_session_n_held_slots(s);
     full_fid_down(up);
 
     TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
     TEST_ASSERT(own != NULL, "premise: the test's Proc has a payer");
     TEST_ASSERT(hrc == 0 && held != P9_NOFID, "held");
-    TEST_EXPECT_EQ(res1, 1ull, "one slot reserved");
+    TEST_EXPECT_EQ(res1, 1ull, "one slot");
     TEST_EXPECT_EQ((u64)n1, (u64)n0 + 1ull, "and charged to the caller");
-    TEST_ASSERT(after == P9_NOFID && res2 == 0, "given back: nothing reserved");
+    TEST_ASSERT(after == P9_NOFID && res2 == 0, "given back: nothing held");
     TEST_EXPECT_EQ((u64)n2, (u64)n0, "and nothing charged");
+    TEST_ASSERT(brc != 0 && unsent == held2 && held2 != P9_NOFID, "a walk that was never sent leaves the hold");
     TEST_ASSERT(hrc2 == 0 && wrc == 0 && nw == 1, "a walk into a second hold");
     TEST_ASSERT(f == held2 && bound, "binds the number held");
     TEST_ASSERT(payer == own, "still charged to the caller");
@@ -9083,14 +9151,15 @@ static bool fw_bounded_step(u32 fid, struct p9_walk_hold *held, bool other_pass,
     return returned;
 }
 
-// A walk at its limit waits for a slot a peer holds for a walk to come, and is
-// woken when the hold is given back unused (a mkdir the server refused).
+// A walk at its limit is refused while a peer holds the last slot for a walk to
+// come: that peer may be stopped with its Tmkdir unanswered, and would hold every
+// walk with it. One that waits for something else, here a fid queued to the closer,
+// is woken when the hold is given back unused, and takes the slot.
 void test_9p_client_walk_unhold_wakes_a_waiter(void) {
     int up = full_fid_up();
     u32 walked = up == 0 ? full_fid_fill(FULL_FID_USER - 1u) : 0;
     struct p9_client *c = fx_client();
     struct p9_session *s = &c->session;
-    // Of a user's class: one this thread took as the TCB no user's walk waits for.
     struct p9_walk_hold h = { .fid = P9_NOFID, .exempt = false };
     if (walked == FULL_FID_USER - 2u) {
         spin_lock(&c->lock);
@@ -9098,21 +9167,114 @@ void test_9p_client_walk_unhold_wakes_a_waiter(void) {
         spin_unlock(&c->lock);
     }
     const u32 held = h.fid;
-    enum p9_slot_room room = held != P9_NOFID ? p9_session_fid_room(s, false) : P9_SLOT_FREE;
+    bool started0 = false, quiet0 = true, waited0 = true;
+    bool returned0 = held != P9_NOFID &&
+                     fw_bounded_step(P9_NOFID, &h, false, &started0, &quiet0, &waited0);
+    int rc0 = returned0 ? g_fw_rc : 0x7fffffff;
+
+    int qrc = rc0 == -P9_E_NFILE ? p9_client_fid_queue(c, g_ff_fid[0], /*exempt=*/false) : -1;
+    enum p9_slot_room room = qrc == 0 ? p9_session_fid_room(s, false) : P9_SLOT_FREE;
     bool started = false, quiet = true, waited = false;
-    bool returned = room == P9_SLOT_STAGED &&
+    bool returned = room == P9_SLOT_STAGED && quiet0 &&
                     fw_bounded_step(P9_NOFID, &h, false, &started, &quiet, &waited);
     int rc = returned ? g_fw_rc : 0x7fffffff;
     u32 got = g_fw_fid;
-    if (quiet) full_fid_down(up);
+    if (qrc == 0) p9_client_fid_unqueue(c, g_ff_fid[0]);
+    if (quiet0 && quiet) full_fid_down(up);
 
     TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
     TEST_ASSERT(held != P9_NOFID, "premise: the last slot below the boundary is held");
-    TEST_EXPECT_EQ((u64)room, (u64)P9_SLOT_STAGED, "premise: a user's walk is to wait for it");
+    TEST_ASSERT(started0 && returned0 && !waited0, "a walk beside the hold does not wait");
+    TEST_EXPECT_EQ((u64)(s64)rc0, (u64)(s64)-P9_E_NFILE, "it is refused");
+    TEST_EXPECT_EQ((u64)room, (u64)P9_SLOT_STAGED, "premise: with a fid queued to the closer a walk is to wait");
     TEST_ASSERT(started && waited, "the walk waits");
     TEST_ASSERT(returned, "and returns once the hold is given back");
     TEST_EXPECT_EQ((u64)(s64)rc, 0ull, "with a fid");
     TEST_EXPECT_EQ((u64)got, (u64)held, "in the slot that was held");
+}
+
+// Two walkers at the boundary, the second asked while the first one's reclaim pass
+// runs. The pass gives `give` fids back once the test lets it end; a second pass
+// would give back nothing.
+static u32 g_jn_calls, g_jn_give;
+static bool g_jn_go;
+static int g_jn_rc;
+static int joined_reclaim(void *arg, bool exempt) {
+    struct p9_client *c = (struct p9_client *)arg;
+    if (__atomic_add_fetch(&g_jn_calls, 1u, __ATOMIC_ACQ_REL) != 1) return 0;
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_jn_go, __ATOMIC_ACQUIRE));
+    int n = 0;
+    for (u32 i = 0; i < g_jn_give; i++)
+        if (p9_client_clunk_async_for(c, g_ff_fid[i], exempt) == 0) n++;
+    return n;
+}
+static void joined_walker(void *arg) {
+    (void)arg;
+    const u8 nm[] = {'j'};
+    struct p9_qid q;
+    u32 f = P9_NOFID;
+    __atomic_store_n(&g_jn_rc, p9_client_walk_one(fx_client(), 0, &f, nm, sizeof(nm), &q), __ATOMIC_RELEASE);
+}
+
+// A walk that wants a reclaim pass while another walk's runs waits for that one
+// (part 7). What the pass has let go is in no count until its Tclunks are built: a
+// pass of the second walk's own would find nothing, and the walk would be refused
+// beside fids that are on their way out. When the pass gave nothing back its end
+// is all that wakes the second walk, which is then refused.
+void test_9p_client_reclaim_under_way_is_waited_for(void) {
+    const u32 give[2] = { 2, 0 };
+    int up[2], rc1[2], rc2[2];
+    u32 walked[2], calls_mid[2], calls[2];
+    bool mid[2], waited[2], done1[2], done2[2];
+    bool quiet = true;
+    for (u32 i = 0; i < 2; i++) {
+        up[i] = -1; rc1[i] = rc2[i] = 0x7fffffff; walked[i] = 0; calls_mid[i] = calls[i] = 99;
+        mid[i] = waited[i] = done1[i] = done2[i] = false;
+        if (!quiet || g_jn.proc || g_fw.proc) continue;
+        up[i] = full_fid_up();
+        walked[i] = up[i] == 0 ? full_fid_fill(FULL_FID_USER) : 0;
+        struct p9_client *c = fx_client();
+        if (up[i] == 0) p9_client_set_reclaim(c, joined_reclaim, c);
+        g_jn_calls = 0; g_jn_give = give[i]; g_jn_go = false; g_jn_rc = 0x7fffffff;
+        g_fw_rc = 0x7fffffff; g_fw_fid = P9_NOFID;
+        bool s1 = walked[i] == FULL_FID_USER - 1 &&
+                  test_dying_start(&g_jn, joined_walker, NULL, /*dead_now=*/false);
+        if (s1) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_jn_calls, __ATOMIC_ACQUIRE) != 0);
+        mid[i] = s1 && __atomic_load_n(&g_jn_calls, __ATOMIC_ACQUIRE) == 1 && !test_dying_done(&g_jn);
+        const u64 parks0 = c->send_parks;
+        bool s2 = mid[i] && test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false);
+        if (s2) TEST_YIELD_UNTIL_SOFT(c->send_parks != parks0 || test_dying_done(&g_fw));
+        waited[i] = s2 && c->send_parks != parks0 && !test_dying_done(&g_fw);
+        calls_mid[i] = __atomic_load_n(&g_jn_calls, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_jn_go, true, __ATOMIC_RELEASE);
+        if (s1) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_jn));
+        if (s2) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+        done1[i] = s1 && test_dying_done(&g_jn);
+        done2[i] = s2 && test_dying_done(&g_fw);
+        if (s1 && !done1[i]) test_dying_kill(&g_jn);
+        if (s2 && !done2[i]) test_dying_kill(&g_fw);
+        if (s1) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_jn));
+        if (s2) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+        quiet = (!s1 || test_dying_done(&g_jn)) && (!s2 || test_dying_done(&g_fw));
+        if (s1 && test_dying_done(&g_jn)) test_dying_reap(&g_jn);
+        if (s2 && test_dying_done(&g_fw)) test_dying_reap(&g_fw);
+        rc1[i] = done1[i] ? g_jn_rc : 0x7fffffff;
+        rc2[i] = done2[i] ? g_fw_rc : 0x7fffffff;
+        calls[i] = g_jn_calls;
+        if (quiet) full_fid_down(up[i]);
+    }
+    for (u32 i = 0; i < 2; i++) {
+        TEST_EXPECT_EQ((u64)(s64)up[i], 0ull, "mq client up + handshake");
+        TEST_EXPECT_EQ((u64)walked[i], (u64)(FULL_FID_USER - 1), "the table filled to the reserve boundary");
+        TEST_ASSERT(mid[i], "premise: the first walk's pass is under way");
+        TEST_ASSERT(waited[i], "the second walk waits for it");
+        TEST_EXPECT_EQ((u64)calls_mid[i], 1ull, "with no pass of its own");
+        TEST_ASSERT(done1[i], "the first walk returns");
+        TEST_ASSERT(done2[i], "and the second, once the pass has ended");
+    }
+    TEST_ASSERT(rc1[0] == 0 && rc2[0] == 0, "a pass that gave two fids back finds both walks a slot");
+    TEST_ASSERT(rc1[1] == -P9_E_NFILE && rc2[1] == -P9_E_NFILE, "one that gave nothing back refuses both");
+    TEST_ASSERT(calls[0] == 1 && calls[1] == 1, "one pass for the two of them");
 }
 
 static int g_dr_n;

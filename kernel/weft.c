@@ -598,6 +598,7 @@ static bool weft_reap_link(struct weft_binding *wb, const struct p9_attached *at
     wb->sess_att = att;
     wb->sess_cl = cl;
     wb->orphan_since_ns = 0;
+    wb->reap_pass = 0;
 #ifdef KERNEL_TESTS
     wb->reap_test_only = test_only;
 #else

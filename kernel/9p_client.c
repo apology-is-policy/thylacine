@@ -1337,7 +1337,10 @@ static int client_await_tag_locked(struct p9_client *c) {
 // (part 6). A fid queued to the closer is waited for as a staged reservation is.
 // Before any wait or refusal the kernel's fids on the session are given back
 // (part 7): the reclaim's Tclunks are then owed, and the wait reads the Rclunks
-// that free their slots. With nothing to wait for: -P9_E_NFILE at the limit,
+// that free their slots. A session runs one such pass at a time, and a walk that
+// wants one while it runs waits for it and counts it as its own: what that pass
+// has let go is for a moment in no count, and a second would find nothing and the
+// walk be refused for it. With nothing to wait for: -P9_E_NFILE at the limit,
 // -P9_E_NOMEM for want of a chunk. Killable, and a stop parks it holding
 // nothing. Returns 0 (a slot is free), -P9_E_NFILE, -P9_E_NOMEM, or -P9_E_IO
 // (the session died or the caller is dying; nothing built, nothing sent).
@@ -1360,25 +1363,38 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
         if (client_self_dying()) return -P9_E_IO;
         enum p9_slot_room room = p9_session_fid_room(&c->session, exempt);
         if (room == P9_SLOT_FREE) return 0;
-        if (c->reclaim &&
-            !(swept && p9_session_park_events(&c->session) == swept_parks) &&
-            !(p9_session_at_reserve(&c->session, exempt) && c->reclaim_passes != passes0)) {
-            p9_reclaim_fn fn  = c->reclaim;
-            void         *arg = c->reclaim_arg;
-            swept       = true;
-            swept_parks = p9_session_park_events(&c->session);
-            client_unlock(c);
-            int n = fn(arg, exempt);
-            client_lock(c);
-            if (n > 0) c->reclaim_passes++;
-            continue;
-        }
-        if (room == P9_SLOT_FULL) return -P9_E_NFILE;
-        if (room == P9_SLOT_NOMEM) return -P9_E_NOMEM;
         if (!zeroed) {
             for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
             zeroed = true;
         }
+        if (c->reclaim &&
+            !(swept && p9_session_park_events(&c->session) == swept_parks) &&
+            !(p9_session_at_reserve(&c->session, exempt) && c->reclaim_passes != passes0)) {
+            swept = true;
+            if (c->reclaiming) {
+                const u64 pass = c->reclaims;
+                swept_parks = c->reclaim_parks;
+                while (c->reclaiming && c->reclaims == pass && !c->dead && !client_self_dying()) {
+                    if (client_stop_pending(self)) (void)client_debug_stop_park(c, &token);
+                    else                           client_park_for_progress_locked(c, 0);
+                }
+                continue;
+            }
+            p9_reclaim_fn fn  = c->reclaim;
+            void         *arg = c->reclaim_arg;
+            swept_parks = c->reclaim_parks = p9_session_park_events(&c->session);
+            c->reclaims++;
+            c->reclaiming = true;
+            client_unlock(c);
+            int n = fn(arg, exempt);
+            client_lock(c);
+            c->reclaiming = false;
+            if (n > 0) c->reclaim_passes++;
+            client_send_progress_signal(c);
+            continue;
+        }
+        if (room == P9_SLOT_FULL) return -P9_E_NFILE;
+        if (room == P9_SLOT_NOMEM) return -P9_E_NOMEM;
         if (client_stop_pending(self))      (void)client_debug_stop_park(c, &token);
         else if (room == P9_SLOT_STAGED)    client_park_for_progress_locked(c, 0);
         else                                client_pump_or_park_locked(c, &token, 0);
@@ -2212,6 +2228,9 @@ static int p9_client_init_storage(struct p9_client *c,
     c->reclaim         = NULL;
     c->reclaim_arg     = NULL;
     c->reclaim_passes  = 0;
+    c->reclaiming      = false;
+    c->reclaims        = 0;
+    c->reclaim_parks   = 0;
     c->orphan_sink_arg = NULL;
     c->orphan_handed   = 0;
     c->orphan_kept     = 0;
@@ -2439,8 +2458,8 @@ int p9_client_walk_hold(struct p9_client *c, struct p9_walk_hold *h) {
 void p9_client_walk_unhold(struct p9_client *c, struct p9_walk_hold *h) {
     if (!c || c->magic != P9_CLIENT_MAGIC || h->fid == P9_NOFID) return;
     client_lock(c);
-    if (p9_session_drop_held(&c->session, h->fid, h->exempt) == 0)
-        client_send_progress_signal(c);      // a walk waits for a slot like any other
+    if (p9_session_drop_held(&c->session, h->fid) == 0)
+        client_send_progress_signal(c);      // a walk waiting for another may take it
     client_unlock(c);
     h->fid = P9_NOFID;
 }

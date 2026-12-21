@@ -627,8 +627,9 @@ as it fails on `poll: FAILSAFE`.
 **Invariants.** I-10: a take-back frees a tag the server never saw. I-11: a
 take-back restores exactly the binding the build removed, and `9p_client.tla`
 has no step for a send that never happened, so a take-back is a stutter. The
-slot a walk reserves is that model's walk itself (a number is taken at the send),
-and a flush is its abandon and its Rflush; the capacity is `fid_table.tla`'s
+slot a walk reserves is that model's walk itself (a number is taken at the send;
+mkdir's is taken before its Tmkdir, for the walk that follows, and nobody else is
+handed it meanwhile), and a flush is its abandon and its Rflush; the capacity is `fid_table.tla`'s
 (ARCH 21.12). A late reply that binds is its ordinary Rwalk step. I-24: the
 dying thread's hand-off never blocks. The closer adds one liveness assumption,
 that a closer runs, which `net_poll_teardown.tla` states as a `CloserSend`

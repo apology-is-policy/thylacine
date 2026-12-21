@@ -1605,10 +1605,11 @@ impl Controlq {
         self.release_parked(why);
     }
 
-    /// A dead engine publishes nothing again, so every parked chain is released
-    /// (`released`), not abandoned: the device never saw it, so its slot is free
-    /// and nothing it names is at risk. The seam ends its context's fence
-    /// stream rather than count a fence that never signals (vote 81).
+    /// A dead engine publishes nothing again, and a gone compositor's clients wait
+    /// for nothing, so every parked chain is released (`released`), not abandoned:
+    /// the device never saw it, so its slot is free and nothing it names is at
+    /// risk. The seam ends its context's fence stream rather than count a fence
+    /// that never signals (vote 81).
     fn release_parked(&mut self, why: &str) {
         for p in core::mem::take(&mut self.parked) {
             self.fslot_parked[p.slot] = false;
@@ -4306,7 +4307,7 @@ impl Gpu {
     /// Whether the device accepted the command that began `stall`, once its chain
     /// has retired. For a command the broker asks for itself, one at a time, and
     /// answered with no data; what a timely acceptance also does is the caller's
-    /// (`scanout_taken`, `context_ended`).
+    /// (`scanout_taken`, `cursor_upload_taken`, `context_ended`).
     pub fn late_answer(&mut self, stall: u32) -> Option<bool> {
         self.ctrl.late.take(stall)
     }
@@ -4315,6 +4316,13 @@ impl Gpu {
     /// waited for the display to let go is freed, as after a timely one.
     pub fn scanout_taken(&mut self) {
         self.drain_condemned(0);
+    }
+
+    /// Release every parked chain: the compositor whose clients made them is gone,
+    /// so no one waits for one, and the device never saw it. Published run by run as
+    /// they were queued, they would hold its retire for as long as their work takes.
+    pub fn release_parked_chains(&mut self) {
+        self.ctrl.release_parked("its compositor is gone");
     }
 
     /// Attach a device-global resource to a context: virgl scopes command

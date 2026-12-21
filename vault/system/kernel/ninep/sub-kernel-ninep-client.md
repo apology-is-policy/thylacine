@@ -47,8 +47,13 @@ fid that leaves for a Tclunk, an evicted or refused one too, is marked queued in
 it, so a walk in the gap before the Tclunk's build waits for it instead of answering ENFILE.
 `p9_client_walk_hold` takes the slot of a walk to come, by the share and the tag and slot waits of a
 sync walk; `_held` sends the walk into it and `_unhold` gives it back: for an op that changes the
-server before its own walk ([[sub-kernel-ninep-dev9p]]'s mkdir). An orphan the sink takes is queued in its walk's class. An image's idleness is not
-under `c->lock`: one that goes idle between a pass and the refusal is given back to the next walk.
+server before its own walk ([[sub-kernel-ninep-dev9p]]'s mkdir); a walk at its limit is refused
+beside a hold and does not wait for it. One pass runs at a time (`reclaiming`; `reclaims` numbers
+them): a walk that wants one while another walk's runs parks until that one ends, by its progress
+signal, and counts it as its own, since an image's fid is in no count between the entry's end and
+its Tclunk's build. An orphan the sink takes is queued in its walk's class. An image's idleness is not
+under `c->lock`: one that goes idle between a pass and the refusal is given back to the next walk,
+and one pushed out by an install closes with no pass around it.
 Witnesses: `9p_client.full_fid_reclaim_rescues_walk` (one pass at the boundary rescues the walk; the
 control, with no reclaim, is refused at once), `9p_client.full_fid_reclaim_one_pass_at_boundary`
 (after a pass that gave a fid back, the walk's own or one counted for another walk while it waited
@@ -57,7 +62,9 @@ after the wait), `9p_client.full_fid_reclaim_no_repeat` (a pass that gave nothin
 repeated without a wait or a park; the control, a fid parked as the pass ran, earns a second that
 gives it back), `9p_client.dev9p_reclaim_clunks_parked`, `9p_client.dirfid_marks_follow_the_table`,
 `9p_client.dirfid_take_recharges`, `9p_client.walk_hold`,
-`9p_client.walk_unhold_wakes_a_waiter`, `9p_client.unsent_clunk_is_not_waited_for`, and
+`9p_client.walk_unhold_wakes_a_waiter` (and a walk beside the hold is refused at once),
+`9p_client.reclaim_under_way_is_waited_for`, `9p_client.dirfid_pushed_out_or_refused_is_queued`,
+`dev9p.create_dir_refused_gives_the_slot_back`, `9p_client.unsent_clunk_is_not_waited_for`, and
 `dev9p.dirfid_reissue_at_the_share` (a walker one slot below its share is re-issued the parked
 fid with nothing on the wire; at the share it reads `EMFILE`, its own walk is refused before the
 wire too, and the fid taken for it is clunked).

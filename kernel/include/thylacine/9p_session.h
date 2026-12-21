@@ -299,6 +299,9 @@ struct p9_session {
     // stopped, or back-pressured, between its build and its push. No reply is
     // owed for them until the push, and a take-back frees them with no frame.
     size_t                n_unsent_slots;
+    // Slots held for walks not built yet (p9_session_hold_slot): in use, and
+    // waited for by nobody, as a hold is owed no reply.
+    size_t                n_held_slots;
     // The kernel's hand-overs (ARCH 21.12 part 7): fids the 9P Dev parks, fids
     // queued to the closer, and those of them a Proc that is not exempt queued.
     // park_events counts parks, so a walk can tell one made after its reclaim.
@@ -413,13 +416,15 @@ int p9_session_send_walkgetattr(struct p9_session *s,
 
 // A walk's slot, taken before its Twalk can be built: mkdir names its new
 // directory only once the Tmkdir is answered, and must not make it if that walk
-// would find no room (ARCH 21.12 part 4). The slot is RESERVED, counted as a
-// request not on the wire yet, and charged by p9_session_charge_slot as a walk's
-// is. Its number, or P9_NOFID when a walk of this class would find no slot now.
+// would find no room (ARCH 21.12 part 4). The slot is RESERVED and charged by
+// p9_session_charge_slot as a walk's is, but counted apart (n_held_slots): no
+// reply is owed for it, and its holder may be stopped while the server makes the
+// directory, so a walk at its limit is refused beside it as beside a bound fid.
+// Its number, or P9_NOFID when a walk of this class would find no slot now.
 // p9_session_send_walk_held builds the walk into it; p9_session_drop_held gives
 // it back, 0, or -1 for a slot not held.
 u32 p9_session_hold_slot(struct p9_session *s, bool exempt);
-int p9_session_drop_held(struct p9_session *s, u32 fid, bool exempt);
+int p9_session_drop_held(struct p9_session *s, u32 fid);
 int p9_session_send_walk_held(struct p9_session *s,
                               u8 *out, size_t cap,
                               u32 src_fid, bool exempt, u32 held,
@@ -907,11 +912,12 @@ size_t p9_session_n_queued_fids(const struct p9_session *s, bool nonexempt);
 size_t p9_session_n_reserved_slots(const struct p9_session *s);
 size_t p9_session_n_unsent_slots(const struct p9_session *s);
 size_t p9_session_n_reserved_nonexempt(const struct p9_session *s);
+size_t p9_session_n_held_slots(const struct p9_session *s);
 // The slots the table has allocated (whole chunks).
 u32    p9_session_fid_slots(const struct p9_session *s);
 // Bind FREE slots, lowest first, growing the table as a walk would, until
-// bound + reserved reaches `used`: a table filled by walks, for a test that is
-// not about those walks (no server holds these fids). Returns bound + reserved
+// the slots in use reach `used`: a table filled by walks, for a test that is
+// not about those walks (no server holds these fids). Returns the slots in use
 // after, below `used` when the cap or fid_alloc_limit stopped it.
 size_t p9_session_fill_fids_for_test(struct p9_session *s, size_t used);
 // Free the bound fid `fid` (not the root) as its Rclunk would: for a table

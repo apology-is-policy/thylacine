@@ -312,9 +312,9 @@ void test_9p_fid_table_handover(void) {
 }
 
 // A slot held for a walk to come is nobody else's (mkdir's second fid; part 4): a
-// peer at the boundary waits for it as for a request still off the wire, the walk
-// built into it binds that number, and given back it is free at once. A user's
-// walk does not wait for one the TCB holds (part 6).
+// peer at the boundary is refused beside it as beside a bound fid, since the hold is
+// owed no reply and its holder may be stopped; the walk built into it binds that
+// number, and given back it is free at once.
 void test_9p_fid_table_hold_slot(void) {
     struct p9_session s;
     TEST_EXPECT_EQ(ft_open(&s, 0), 0, "open");
@@ -324,9 +324,9 @@ void test_9p_fid_table_hold_slot(void) {
 
     u32 h = p9_session_hold_slot(&s, false);
     TEST_ASSERT(h != P9_NOFID && !p9_session_fid_bound(&s, h), "held, and bound to nothing");
-    TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 1ull, "one slot reserved");
-    TEST_EXPECT_EQ((u64)p9_session_n_unsent_slots(&s), 1ull, "for a request not on the wire");
-    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_STAGED, "a peer's walk waits for it");
+    TEST_EXPECT_EQ((u64)p9_session_n_held_slots(&s), 1ull, "one slot held");
+    TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 0ull, "for no request");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL, "it is in use, and no peer's walk waits for it");
     u32 x;
     TEST_EXPECT_EQ(p9_session_send_walk(&s, g_ft_buf, sizeof(g_ft_buf), 0, false, &x,
                                         1, g_ft_names, g_ft_lens), -1, "and cannot take it");
@@ -335,9 +335,11 @@ void test_9p_fid_table_hold_slot(void) {
                                         1, g_ft_names, g_ft_lens);
     u32 sz; u8 ty; u16 t = P9_NOTAG;
     TEST_ASSERT(len > 0 && p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, &t) >= 0, "the walk is built into it");
-    TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 1ull, "counted once: the walk's now");
+    TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 1ull, "reserved: the walk's now");
+    TEST_EXPECT_EQ((u64)p9_session_n_held_slots(&s), 0ull, "and counted once");
     TEST_EXPECT_EQ((u64)p9_session_n_unsent_slots(&s), 1ull, "and unsent until its push");
-    TEST_EXPECT_EQ(p9_session_drop_held(&s, h, false), -1, "no hold is left to give back");
+    TEST_EXPECT_EQ(p9_session_drop_held(&s, h), -1, "no hold is left to give back");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_STAGED, "a peer's walk waits for the walk's push");
     (void)p9_session_mark_sent(&s, t);
     TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_OWED, "sent: a reply is owed");
     const u8 rw[2 + P9_QID_LEN] = { 1, 0, P9_QTDIR };
@@ -350,10 +352,12 @@ void test_9p_fid_table_hold_slot(void) {
     u32 tcb = p9_session_hold_slot(&s, true);
     TEST_ASSERT(tcb != P9_NOFID, "and holds a slot there");
     TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL, "which no user's walk waits for");
-    TEST_EXPECT_EQ(p9_session_drop_held(&s, tcb, true), 0, "given back");
+    TEST_EXPECT_EQ((u64)p9_session_fill_fids_for_test(&s, P9_SESSION_FIDS_MAX), (u64)P9_SESSION_FIDS_MAX,
+                   "every other slot bound: the hold is in use at the cap too");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, true), P9_SLOT_FULL, "and the TCB's walk does not wait for it either");
+    TEST_EXPECT_EQ(p9_session_drop_held(&s, tcb), 0, "given back");
     TEST_ASSERT(!p9_session_fid_bound(&s, tcb), "free");
-    TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 0ull, "nothing reserved again");
-    TEST_EXPECT_EQ((u64)p9_session_n_unsent_slots(&s), 0ull, "nor counted unsent");
+    TEST_EXPECT_EQ((u64)p9_session_n_held_slots(&s), 0ull, "nothing held");
     TEST_EXPECT_EQ(p9_session_hold_slot(&s, true), tcb, "and the next is handed the same number");
     p9_session_destroy(&s);
 }

@@ -82,6 +82,17 @@ const FEED_PENDING_MAX: usize = 4096;
 // (see `feed_drain`), this paces the PASS RATE.
 const FEED_RETRY_MS: u64 = 50;
 
+/// A try at the first connect failed: the pause before the next one, or `None` to
+/// give up. Says once that no compositor is there.
+fn wait_first(patience: &mut FirstConnect, said: &mut bool, e: &TapError) -> Option<()> {
+    let ms = patience.failed(monotonic_ns(), e)?;
+    if matches!(e, TapError::Connect | TapError::Gone) && !core::mem::replace(said, true) {
+        say!("aurora: no compositor answers yet; the console waits for one");
+    }
+    let _ = sleep(Duration::from_millis(ms));
+    Some(())
+}
+
 fn open_path(path: &str, omode: u32) -> i64 {
     unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), omode) }
 }
@@ -388,6 +399,7 @@ pub extern "C" fn rs_main() -> i64 {
     let mut settings = osd::Settings::new();
     config::load(&mut settings);
     let mut patience = FirstConnect::begin(monotonic_ns());
+    let mut said = false;
     if let osd::Mode::Fixed(mw, mh) = settings.mode {
         // Push-on-start (AURORA-CONFIG.md section 3.1): the gated `mode`
         // verb on aurora's OWN throwaway conn (the gate's peer identity is
@@ -411,9 +423,8 @@ pub extern "C" fn rs_main() -> i64 {
                 }
                 Err(e @ (TapError::Connect | TapError::Gone)) => {
                     died |= matches!(e, TapError::Gone);
-                    match patience.failed(monotonic_ns(), &e) {
-                        Some(ms) => { let _ = sleep(Duration::from_millis(ms)); }
-                        None => break,
+                    if wait_first(&mut patience, &mut said, &e).is_none() {
+                        break;
                     }
                 }
                 Err(e) => {
@@ -457,13 +468,12 @@ pub extern "C" fn rs_main() -> i64 {
     let mut surf = loop {
         match Surface::fullscreen() {
             Ok(s) => break s,
-            Err(e) => match patience.failed(monotonic_ns(), &e) {
-                Some(ms) => { let _ = sleep(Duration::from_millis(ms)); }
-                None => {
+            Err(e) => {
+                if wait_first(&mut patience, &mut said, &e).is_none() {
                     say!("aurora: FAIL connect/create {:?}", e);
                     return 1;
                 }
-            },
+            }
         }
     };
     let (mut w, mut h) = (surf.w as usize, surf.h as usize);

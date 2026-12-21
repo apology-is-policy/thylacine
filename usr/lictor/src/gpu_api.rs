@@ -730,6 +730,9 @@ pub const TEST_RESTORE_WORD: &[u8] = b"thylacine.test-latch-restore";
 /// Declares a boot whose first retire of a gone compositor's objects meets a
 /// device that refuses one free (`Device::retire_step`). No request arms it.
 pub const TEST_SET_ASIDE_WORD: &[u8] = b"thylacine.test-set-aside";
+/// Declares a boot whose device answers each command of the gap after a dead
+/// compositor past its deadline. No request arms it.
+pub const TEST_GAP_LATE_WORD: &[u8] = b"thylacine.test-gap-late";
 /// Whether a kernel command line holds `word`, whole: ended by white space,
 /// a NUL (the FDT property carries one) or the line's end. The empty word is
 /// on no line: a split leaves empty pieces, and they declare nothing.

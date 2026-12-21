@@ -343,8 +343,10 @@ impl Screen {
         self.field = true;
         gpu.set_scanout(RESOURCES[self.image], self.width, self.height)
     }
-    pub fn flush_field(&mut self, gpu: &mut Gpu) {
-        let _ = gpu.flush(RESOURCES[self.image], 0, 0, self.width, self.height);
+    /// Have the display show the bound field: one command. Some displays show a new
+    /// scanout only at a flush.
+    pub fn flush_field(&mut self, gpu: &mut Gpu) -> Result<(), Error> {
+        gpu.flush(RESOURCES[self.image], 0, 0, self.width, self.height)
     }
     /// A later accepted bind, queued behind the field's, took scanout 0, or the
     /// field's was refused.

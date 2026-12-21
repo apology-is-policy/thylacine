@@ -144,8 +144,10 @@ one variable away. It was written red, before the broker's retirement rule was s
 ([[sub-lictor]]); a red now is a finding. `set-aside-late`: a chain that outlives its
 compositor must not be counted by the next one's first client. `ring-late`: a program
 that maps its Venus command ring over the compositor's death must not keep the next one
-out, and the ring must be freed once it is unmapped. The first two need virgl and the
-third Venus, so all three run on a GL host only.
+out, and the ring must be freed once it is unmapped. `gap-late`: a device that answers
+every command between two compositors late must not keep the next one out, contexts and
+links included. `ring-late` needs Venus and the others virgl, so all four run on a GL
+host only.
 
 ## Seams
 

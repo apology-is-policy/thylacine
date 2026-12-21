@@ -65,6 +65,14 @@ pub fn tile_of(tag: &str) -> Option<u32> {
     tag.parse().ok()
 }
 
+/// The tile with the focus in a folded tree: the one its active path ends at.
+pub fn focused_tile(tree: &LayoutNode) -> Option<u32> {
+    match tree {
+        LayoutNode::Leaf { tag, .. } => tile_of(tag),
+        LayoutNode::Container { active, children, .. } => focused_tile(children.get(*active as usize)?),
+    }
+}
+
 /// The keys of tiles that no pane took at a rebuild and that wait for one. The
 /// compositor numbers its panes up from 1 and never reaches them.
 const WAITING: u32 = 1 << 31;
@@ -149,6 +157,21 @@ mod tests {
             LayoutNode::Container { children, .. } => assert_eq!(children[1].weight(), 700),
             _ => panic!("the split survives the console's pruning"),
         }
+    }
+
+    /// A stack showing 5 beside 6, which has the focus: replaying the tree focuses
+    /// both, and only the last is the user's.
+    #[test]
+    fn one_tile_of_a_copy_has_the_focus_whatever_a_stack_beside_it_shows() {
+        let d = "epoch 4 focused 6 workspaces 1 active 1\n2 splith n=2 active=1 [0,0,800,600]\n  \
+3 stacked n=2 active=0 [0,0,400,600]\n    5 leaf surface=3 [0,0,400,600]\n    7 leaf surface=5 [0,0,0,0]\n  \
+6* leaf surface=4 [400,0,400,600]\n";
+        let t = fold(d, |_| true, false).unwrap();
+        let p = skeleton::plan(&t, None);
+        assert_eq!(p.focus.len(), 2);
+        assert_eq!(focused_tile(&t), Some(6));
+        let t = fold(d, |id| id != 6, false).unwrap();
+        assert_eq!(focused_tile(&t), Some(5), "it ended while its workspace was off screen");
     }
 
     #[test]

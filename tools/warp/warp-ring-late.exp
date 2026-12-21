@@ -6,8 +6,9 @@
 # while anything maps it. warp-prove ring-late maps one and goes on reading it while the
 # compositor dies at the create of a 61x53 surface (THYLACINE_TEST_GPU_SEVER=1, as in
 # ls-gpu-sever). Lictor must set that one object aside at once and admit the next
-# compositor, and free the ring by itself when the mapping is gone: no later Vulkan client
-# asks for one. The kernel takes the ring out from under a dead compositor's client about
+# compositor, and free the ring by itself when the mapping is gone. The next compositor's
+# own start makes a ring too, and making one frees those let go of: if that comes first
+# the run proves nothing, and says so. The kernel takes the ring out from under a dead compositor's client about
 # 2 s after the death and leaves plain memory there, so the reads must stay safe.
 #
 # Runs ON a Venus host. env: WARP_REPO (default ~/projects/thylacine), WARP_WORK (default
@@ -51,11 +52,11 @@ lc_within 60 {
 }
 lc_send "echo 'create 61 53' > /dev/tapestry/surface/new; echo create-late"
 set t0 [clock seconds]
-set want {death aside admitted console freed done}
+set want {death aside admitted console given freed done}
 set seen {}
 while {[llength $seen] < [llength $want]} {
     lc_within 60 {
-        -re {tapestryd: gpu client failed[^\r\n]*[\r\n]|warden: compositor gave up[^\r\n]*[\r\n]|lictor: set aside [^\r\n]*[\r\n]|lictor: all that was set aside [^\r\n]*[\r\n]|lictor: retired the gone compositor's [^\r\n]*[\r\n]|lictor: [0-9]+ objects of the gone compositor's cannot[^\r\n]*[\r\n]|lictor: accepted compositor peer|aurora: (console re-attached [0-9]+x[0-9]+ cells|FAIL[^\r\n]*[\r\n])|warp-prove: (RING-LATE DONE|FAIL --)[^\r\n]*[\r\n]|snare:[^\r\n]*[\r\n]|EXTINCTION:} {
+        -re {tapestryd: gpu client failed[^\r\n]*[\r\n]|warden: compositor gave up[^\r\n]*[\r\n]|lictor: set aside [^\r\n]*[\r\n]|lictor: all that was set aside [^\r\n]*[\r\n]|lictor: [0-9]+ host ring[^\r\n]*[\r\n]|lictor: retired the gone compositor's [^\r\n]*[\r\n]|lictor: [0-9]+ objects of the gone compositor's cannot[^\r\n]*[\r\n]|lictor: accepted compositor peer|aurora: (console re-attached [0-9]+x[0-9]+ cells|FAIL[^\r\n]*[\r\n])|warp-prove: (RING-LATE DONE|FAIL --)[^\r\n]*[\r\n]|snare:[^\r\n]*[\r\n]|EXTINCTION:} {
             set m [string trim $expect_out(0,string)]
             set k ""
             switch -glob -- $m {
@@ -64,9 +65,11 @@ while {[llength $seen] < [llength $want]} {
                 "*retired the gone*"      { lc_fail "nothing was set aside, though a program maps a ring: $m" }
                 "*all that was set aside*" {
                     if {"aside" ni $seen} { lc_fail "freed before it was set aside: $m" }
+                    if {"given" ni $seen} { lc_fail "inconclusive: the next compositor's own ring gave this one back, not Lictor's look at what is set aside: $m" }
                     set k freed
                 }
                 "*lictor: set aside 1 of*" { set k aside }
+                "*host ring(s) that no*"  { set k given }
                 "*accepted compositor*"   {
                     set k admitted
                     if {[clock seconds] - $t0 > 10} { lc_fail "the next compositor waited [expr {[clock seconds] - $t0}] s for a mapped ring" }
