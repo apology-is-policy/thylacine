@@ -23,6 +23,30 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 14:40Z-15:18Z): round 31 beside the chain; the candidate missed what the installed gate catches, so it was not installed
+
+- **The chain ran 33 minutes and was stopped on purpose.** chain54 on cand61 (md5 88389c21) passed its self-test (3632 cases), read the
+  kernel tree with 0 errors and differed from the old legs in 0 lines. Beside it round 31's reviewer (Opus 5.5) read the pinned file and
+  found, within half an hour, accesses cand61 misses and the installed checker (fin39g) reports. I reproduced the first at 15:08Z
+  (`s33/k35/kx141s`), stopped the chain at 15:09Z and gave the workstation back. Nothing was installed.
+- **All of them sit in one day's newest code, the walk over a declaration's list (31z).** The walk ended where a macro "ends a statement",
+  and that set was wrong for this use in four ways: a brace macro in an initializer (`volatile u32 a[1] = A_INIT, *hp = gp;`, S29-214), a
+  body headed by a struct-building macro (S29-215), a function-like macro's bare name (S29-216), and an open `(` in an earlier `#define`
+  (S29-217). Every self-test case and every breakage I had written passed: they were written by the author of the walk.
+- **The rewrite (draft patch32b) changes which way a mistake falls.** No macro ends the walk now; one that could makes what follows
+  doubtful, and a doubtful name still counts at its use. A wrong guess about a macro costs a false red, not a miss. 51 new shapes against
+  clang (`kx143s`): two still passed and were fixed, two false reds remain (a function returning volatile whose head or body is a macro's).
+- **Two of my own results were hollow, and I had already reported them.** "82 macro idioms, no miss": my shared header held a volatile
+  member, so every shape was red whatever the text legs did; without it four listed gaps showed (`kx140s`). And the IR oracle's first run
+  over the older modules never planted the harness's `t.h`: 2274 of 4824 shapes had not compiled. Rerun: no blind spot in what compiles.
+- **The class table reads units, not accesses.** `cls.py`'s OK-RED says the text and clang both report something in the unit. `wit38/nodes.py`
+  runs the checker with leg F and names each access no report stands for; the part that ran found no new miss, some places the two legs
+  name apart (S29-220).
+- Self-audit beside the review: 84 macro idioms and 67 file-level habits read as a contributor would write them. One wrong refusal, a table
+  built from an X-macro (`#define X_NAME(n, v) [v] = #n,`, S29-210; draft patch32a). One breakage no case told any more (S29-211, four
+  rows, cand62).
+- **Open:** round 31 is still being read; rounds 29, 30 and 31 will close together on the next candidate, after one full chain.
+
 ## 2026-12-21 (corona, 13:50Z-14:35Z): the list fix named shapes and missed the next ones; a declaration is read from its own volatile now
 
 - **r3, the first full build with 31x and 31y, passed its self-test** (3567 cases), and the self-audit of 31y beside its kill check
