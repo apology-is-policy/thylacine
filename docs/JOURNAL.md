@@ -29,12 +29,12 @@ Three control configs of the slot model (`ubcopies_claim_whole`, `_res_whole`, `
 switch off one half of the fix each and must fail. They ran clean. The code is right and the
 model is right: each fails another property, `OneGone`, in 22 to 6,422 states. Their expected
 line still said `NeverStuck`, from before the open wrote its devices in an order that covers
-that property alone, and the runner asks a control only the property it expects. The review of
-18:00Z had said so, and the reference table already said `OneGone`; the configs were the copy
+that property alone, and the runner asks a control only the property it expects. The third
+review had said so, and the reference table already said `OneGone`; the configs were the copy
 nobody changed. Corrected; the whole CI runs again on the new tree (ci/eq-4, d3d217ba, run
 50889173685).
 
-**The five-disk rule, closed a second time.** Yesterday's hole had one cause in both failing
+**The five-disk rule, closed a second time.** The hole of 19:38Z had one cause in both failing
 traces: a claim and a level (or a reservation) of one tree counted apart. They count as one
 now, always, and a final still gives way only in a tie (branch ex, 141651be). The slot search
 shows the loss with the old rule (7,272 states) and none with the new one: all ten pairs of five
