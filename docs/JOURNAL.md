@@ -23,6 +23,34 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 17:24Z-18:16Z): a comparison read by class hid a miss, and a rule instead of a chase
+
+- **The miss had been in a list I had already "read".** Two comparisons with the installed gate listed shapes the draft no longer reports. 63 of
+  them were variants with an `#undef` after a macro, and I had written the whole class off: the macro is gone, so nothing is read. One of them
+  (`kx47u U493`) declares a pointer of the macro's name as well, and there C reads an access. Asking clang's IR about each of the 110 shapes took
+  seven seconds (`mask_ir.py`) and named it at once. S29-241 (P2, in the drafts only since patch 31q; the installed gate counts it): `bound()`
+  answered "nothing" where no definition of the name is in force, never the variable. **A list is read shape by shape, by an oracle, not by class.**
+- **Then an oracle for the family.** A `#define N ..` followed by `#undef N` changes nothing in C, so adding such pairs to every older case may not
+  lower a count (`wit38/meta2.py`, 23 bodies, the names cut down to the fewest). It found more of the same each time it was widened: a function
+  named like a macro of a type loses its parameters, a typedef's name that is also a macro of `struct` casts nothing, a loop macro redefined
+  is no `for` (S29-242, 243; older, in the installed gate too).
+- **The turn: stop patching readers.** Some forty readers know macros by name alone. I measured the tree instead (415 files): no use of a macro's
+  name where none of its definitions can be in force, and no function-like macro's name without a call. So the gate refuses both now
+  (`no_uses()`), by file and line, and a macro that names `for` in one definition and not in another. One tree line tripped the first
+  version: a fixture header that defines a macro and removes it at its end, which is right; the rule asks a header's body past the header's
+  end only where the macro lives on. A third form, a name another header has as a macro, is NOT refused: the tree has 142 real uses of that
+  kind. The same oracle over about 3,700 cases with the macros in a header nobody includes found one drop (`get(x)->reg` beside `#define get ;`), listed.
+- **411 older cases change, each a pure gain**: `stdiff.py` shows no case that lost a report. Two text gaps on the list are gone, refused now
+  (a macro handed by name, `APPLY(CHK, 0)`; a body that ends in a function-like macro's name).
+- One more behind the first shape: a parameter of a function whose name a macro makes (`u32 NAME(w)(u32 W1)`) was no variable to the
+  product reader (S29-244; older). A guard I had put into that fix told nothing on eleven tries, so it is gone; another I had removed as
+  needless was told by six older cases, so it is back.
+- **State:** draft cand63-o9 (`zsh wit38/mk63.sh`, md5 c6e9fbca), 4138 of 4138 cases (five shards), kernel tree 0 errors, no shape of 6,601 where
+  clang's IR sees an access the installed gate counted and the draft does not, fuzzers 0 new misses. 178 planted faults in the round's own set, the 30 new
+  ones told. Nothing installed. Still to come: one full run on the workstation, then rounds 29, 30 and 31 close together.
+
+---
+
 ## 2026-12-21 (corona, 16:47Z-17:22Z): the last 19 guards, and a real gap behind one of them
 
 - **A guard's shape would not go red, and that was the finding.** Three of the 19 untold faults (`r50:d1`, `q2`, `q3`) make a declarator
