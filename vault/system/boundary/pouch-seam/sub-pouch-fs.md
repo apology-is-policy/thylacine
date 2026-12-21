@@ -33,7 +33,7 @@ locks: []
 abis: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-11-19
+updated: 2026-12-21
 ---
 ## fcntl locks and flock (2026-11-02, B-3h4, 0065)
 
@@ -521,9 +521,11 @@ FS-mutation work; SQLite's commit path fails on exactly that. A file that
 does not support synchronization answers `EINVAL`, as POSIX and Linux say: a
 pouch socket number (answered before the trap; a vacant slot `EBADF`), and a
 kernel handle whose Dev has no fsync slot (a pipe, the console), which the
-kernel answers `EOPNOTSUPP` (`kernel/syscall.c`, `sys_fsync_handler`) and
-pouch maps. A handle without `RIGHT_WRITE` is the kernel's `EBADF`, and a
-server error arrives as its own errno.
+kernel answers `EOPNOTSUPP` (`kernel/syscall.c`, `sys_fsync_for_proc`) and
+pouch maps. A handle syncs with either the read or the write right (vote M22),
+so a directory opened read-only does: SQLite syncs one so after it deletes a
+journal, and `unixDelete` fails on a refusal. A handle with neither is the
+kernel's `EBADF`, and a server error arrives as its own errno.
 
 `readv`, `writev`, `preadv` and `pwritev` have no kernel call behind them.
 One `read`/`write` per iovec would split a record the caller hands over
@@ -709,16 +711,6 @@ in-place translation pass.
 - The 0009 patch header still describes the per-component walk loop and
   "absolute paths only", both retired — read it as history, and
   `openat.c`'s current text as truth.
-- **`fsync` on a read-only handle fails where POSIX succeeds.** The kernel's
-  `SYS_FSYNC` requires `RIGHT_WRITE` ("the write-side durability barrier")
-  and answers `EBADF`. SQLite opens a directory read-only to fsync it. Its
-  sync path ignores the result, but `unixDelete` with `dirSync` set does not:
-  a multi-database commit deleting its super-journal, and a rollback
-  journal's delete under `SYNCHRONOUS=EXTRA`, fail `SQLITE_IOERR_DIR_FSYNC`
-  (read from `os_unix.c`; B-3i runs it). An operator vote precedes B-3i: the
-  kernel drops `RIGHT_WRITE` for `fsync`, or SQLite builds with
-  `SQLITE_DISABLE_DIRSYNC` (OPEN-BUGS, 2026-10-15). A program that fsyncs a
-  file through a read-only descriptor fails either way until the first.
 - **The vectored calls fault where musl answers `EFAULT`, and lose
   async-signal safety past 4096 gathered bytes.** A bad iov array faults on
   every path; a bad `iov_base` faults whenever the vector is gathered (more
