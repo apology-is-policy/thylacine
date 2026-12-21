@@ -22,6 +22,50 @@ needed the operator.
 
 
 ---
+## 2026-12-21 15:32Z to 16:01Z: one rule about order for two special cases
+
+**What the second review broke.** Stratum branch `eq` (OPEN-BUGS (eq), (eu),
+(ev)), review round 2: 0/0/2/6. A remove of a FAULTED device missed the rule
+that sends a reservation to one device after another, so one bad disk and two
+power losses still left a pool no open answers. And a rejoin forgot a lost
+flush although an acknowledged commit named that device's new allocator tree,
+of which there is one copy.
+
+**The first was a patch on a patch.** Going one after another, and finals in
+halves behind a failed device, were two special cases, each found by a review.
+The reviewer's aside named the better rule: an open writes first where another
+content of its generation already stands. I put it through the search before
+taking it (`iw/eq/explore.cc`): with it, and without either special case, no
+stuck pool on two and three devices, at every position of the bad disk, with
+one fault and two and with writes that tear a copy they rewrite (up to 97650476
+states); without it 216, and 5448 where the claim is written whole. The search
+also said what the aside did not: a slot that may hide a vote has to come before
+an empty one. In slot order that is so by luck; with the others written
+backwards 1162 pools are stuck. So an open now asks each device what its slot
+holds and orders by that. A commit beside a failed device costs no flush more
+than a healthy one again.
+
+**The second.** The allocator keeps the nodes of the last tree a flush
+confirmed; a commit that leaves the device out, or finds that it lost writes
+since, goes back to that one and writes the content anew. The test undoes the
+device's unflushed writes, so for the first time in these tests a lost flush
+loses something.
+
+**A wrong turn, caught.** The search called a two-device pool stuck under rules
+the model holds. It was the search: it dropped a generation that a slot of two
+contents can fall back to. One more generation kept, none.
+
+**Open.** Not green, not reviewed: 469922ed has five suites run on the Pi, not
+the rest, and no planted fault yet shows that the new tests can fail. The model,
+its cfgs and the documents still describe the two special cases. Searches of
+four and five devices are running on GitHub.
+
+**Thylacine on the new Stratum.** Bake, boot suite and seven of nine interactive
+scenarios green so far. One host checker of 53 failed for want of a library an
+earlier run is supposed to leave in `build/`: it builds that itself now (branch
+eh-tmp, e36cdf412), and passes.
+
+---
 ## 2026-12-21 15:00Z to 15:30Z: a failed flush is never made good; a detector that looks away
 
 **Found while writing the block layer's text.** The sentence "a flush that
