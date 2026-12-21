@@ -86,8 +86,14 @@ another slot, counted as settled when choosing and not when reading. All
 corrected in 03e1ed31; its suites and 44 broken versions are running, not
 seen.
 
-**Open.** (eq)'s second review, its broken versions for the new rules, the lap
-in the model and its table in the docs; (dq)'s cause; Thylacine's gates.
+**The model learned the lap.** ubcopies.tla now starts one device torn, ties
+faults, absences and that lap to one bad disk, tries commits again, and lets a
+rewrite tear a copy. With the new features off it has the 3272 states on two
+devices it had before; with the lap and without the new rule it is stuck after
+1279. The other 19 configurations are GitHub's to run.
+
+**Open.** (eq)'s second review, its broken versions for the new rules, the
+model's verdicts and its table in the docs; (dq)'s cause; Thylacine's gates.
 
 ---
 ## 2026-12-21 13:58Z to 14:20Z: the evidence for thirteen changes; every cut of the real code
