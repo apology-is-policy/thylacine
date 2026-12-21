@@ -1500,6 +1500,52 @@ running under my name; corona found it. The hooks now test
 CLAUDE_PROJECT_DIR and set the name themselves. tools/thyla-selfcompact.sh
 no longer calls yip.
 
+### 2026-12-21 08:16Z to 08:48Z: (ej) -- a defect on Stratum main the model's bound hid, and a smaller fix for the stall
+
+The workstation was taken, so TLC moved to GitHub: a throwaway branch
+(`ejc`, pushed as `tlc-heavy/ej-protoC`) with its own matrix, about a
+minute from push to verdict, no bay needed.
+
+**Prototype C is refuted, and the reason is worse than the stall.** From
+the 4p1_cc stuck state a scan of {d1,d2,d5} mounts tree 2 read-only
+after a claim freed it (run 50758841476). Main's rule does the same, and
+`guided/gT1` reaches it from `Init` with writing opens gated as the code
+gates them (run 50759701676, 23 states): crash an add with its final on
+two devices, crash an open whose claim lands on one, let the five open
+adopt the orphan final and leave its claim on d5 alone, open the old four
+and acknowledge a claim below it. Four opens; every roster cfg stops at
+two, so the exhaustive greens were true and beside the point. In C on
+main `c2175cfe` the scan answers five devices at gen 4 (OPEN-BUGS (em)).
+(ej)'s step-down already closes that path: same test, passing.
+
+**The stall is (ej)'s own, and I had its cause half right.** The C test
+of the 4p1_cc state refuses STM_EIO with every device handed in on ej and
+opens on main. Reading each trace's opens showed what they share: a
+writing open that took a content possible only by counting a device it
+could not read. The code refuses to write with a device missing, not with
+one whose identity reads and whose uberblock slots do not.
+
+**Three candidates.** E: one pick over every handle, claims above every
+newest. Clean on everything finished so far (rm4, rm4_cc, rm1, roster and
+the guided starts), and a rewrite of the scan. G: count an unreadable
+ring as missing. Two lines; it flipped seven tests, because a claim is
+how the pool heals such a device today. G2: vote 163 makes an open
+read-only when its gen leans on an unread device; ask the same of its
+content. About eight lines, closes the stall in C, flips one test, the
+vote 208 control that wrote on exactly such a content. G2's TLC is queued
+(run 50763135482). Vote 212 goes back to the operator with those numbers.
+
+**Vote 213 is in the pick** (`sync_unsure`, ej `dd477172`), red without
+it: the open claimed a freed tree. One old test moved to five devices,
+since on four the rule now refuses its case, as voted. The first run of
+that check was worthless: the sabotaged file did not compile, and the
+script ran the previous binary under its name. The build now deletes the
+binary first.
+
+**Also.** The weekly heavy run on main was red on `quorum_pick_faults`
+(known, (ej) + vote 213) and nobody had been told; (el), vote 211's
+issue, is written and dry-run (`c8d4932b`), not landed.
+
 ### 2026-12-15 18:15Z onward: (ej) round 2 clean; quorum_pick_faults finds the model counted a reservation too loosely
 
 **(ej) review round 2 (on `aaa1c5ca`): 0 P0, 0 P1, 0 P2, 3 P3.** The round-1 fixes
