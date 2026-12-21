@@ -70,7 +70,22 @@ seen), the engine's reader beside a commit (0 of 20 with clang, 1 with gcc, on
 Linux) and the lock-free reader under heavy stress (19 of 20 with gcc). With it,
 every loop sees every one.
 
-**Not run yet:** WIP 22's suites, the planted faults, the documents' text.
+**Every leg, three trees** (one process a leg, four at a time on the Pi): both
+breaks are real in the code. My draft order leaves 9 states without an answer when
+a third disk is added beside a hidden slot; without the early stop, 9 more when
+that disk then fails the claim; with both kept, none. With one disk gone, the old
+rule leaves 4 to 32 unanswered cases in each leg of three and four disks that
+loses one, the new rule none.
+
+**Two questions I asked wrongly.** I expected a pool of two with one disk gone to
+mount read-only, and wrote a test case and a clause for it. It does not: its quorum
+is both votes, for a read-only open too, so the whole final on two disks costs
+nothing, and the clause was unreachable (removed). And I had asked a remove from
+three to two to survive the loss of one of the two that stay: 42 and 218 cases
+"without an answer" were a pool that cannot spare a disk, not a defect.
+
+**Not run yet:** the suites on the final tree, the planted faults. The documents
+and the model are in the branch (WIP 25, 2d006f17), state counts open.
 
 ## 2026-12-21 16:28Z to 16:49Z: a question nobody had asked, one disk gone for good
 
