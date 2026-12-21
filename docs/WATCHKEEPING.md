@@ -683,6 +683,11 @@ must be refused *visibly*.
 
 ### 4.9 The bridge telephone — `yip`
 
+> **Superseded 2026-12-21 (operator):** the agents moved from yip to Yap (the
+> `yap` MCP server, room `#thylacine`). 4.9 to 4.11 and 5.7 describe yip as it
+> was used until then; the rules in force are in `CLAUDE.md`, "Neighbouring
+> trees and tracks".
+
 A single stdlib-only Go binary with two faces: `yip serve` (an MCP server over
 stdio, what the agents call) and the CLI (what the hooks use and what a human
 uses). Hooks are deliberately CLI: a hook has to work when the MCP server is
