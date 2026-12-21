@@ -22,6 +22,38 @@ needed the operator.
 
 
 ---
+## 2026-12-21 21:39Z to 22:11Z: the review's second finding was older than the change it reviewed
+
+**(ex), review round 3.** Two P2s. The first was mine: the scan's pick reads a device outside the
+roster it picks, and I let it read one whose ring does not scan, which as a slot is an unknown vote. Two
+picks then counted one device two ways and no roster answered. The model had it right (`Rd`) and the code
+did not. The second was not mine and not about rosters. The pick looks above the quorum's gen only as
+high as devices it cannot read could reach; a device that reads, but whose slot of that gen is damaged,
+raises nothing.
+
+**What the reviewer's replay showed when it was let past its brief.** The reviewer offered a direction
+with a price, read-only opens. I ran four rules through the reviewer's program (Stratum private,
+`iw/ex-r4/r4.cc`). With devices impaired by turns, today's rule loses acknowledged commits and mounts
+freed trees, in a plain pool of three whose roster never changes as well. Looking from the newest gen
+any device shows loses none in any run. The price goes too: the open writes the content it took to a
+quorum before its claim, so a damaged slot is written over and only a missing DEVICE needs the open
+read-only.
+
+**A claim I wrote down too wide.** I entered it as "a slot that does not read". The scan already treats
+a slot with read errors as an unknown vote; the hole needs four copies that read back wrong without an
+error. Found by asking why no model had seen it: both leave that state out. The bug list carries the
+correction under the entry.
+
+**Open.** The code change is committed and unproven (`d370a64d`, Stratum private): no test has run on
+it, and the loss is a replay's, not yet the code's. The controls and small models finished on the Pi were
+as expected (eleven), four had no verdict in their cap, and the batch was stopped when the rule changed.
+
+**The SQLite port** has a build recipe (`a9ddbd14b`, never run) and today's `main` under it
+(`86a2bed74`; this branch was 1593 commits behind). The port needed that: a directory opened read-only
+syncs only since vote M22, and SQLite's journal delete fails without it. The dossier still said the vote
+was owed. The merge was refused once, by a vault check that compared it with its first parent alone;
+the check now accepts a record taken whole from the other side, with a test red without it.
+
 ## 2026-12-21 20:41Z to 21:37Z: the order was the model's, and the hole was somewhere else
 
 **The entry below is wrong in its title.** The five-disk tolerance does not hang on the order an open
