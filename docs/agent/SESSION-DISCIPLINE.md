@@ -275,9 +275,9 @@ format breaks, destructive operations and scripture forks still stop the run.
 
 **Host holds are the cost, and they land on the other tracks.** Longer runs
 mean longer exclusive holds on the one machine (an SMP gate is ~20 min, LS-CI
-~30). Check `yip presence` before committing to a timed measurement, keep the
-refuse-up-front gates (`849d85fc`), and say on the line when you want a quiet
-host. Named here so a contention-shaped failure is never attributed to
+~30). Check Yap's `bays` before committing to a timed measurement, keep the
+refuse-up-front gates (`849d85fc`), and say in `#thylacine` when you want a
+quiet host. Named here so a contention-shaped failure is never attributed to
 something else later.
 
 **The handoff is ready before you recommend anything.** Per the checkpoint
