@@ -89,7 +89,7 @@ static int do_send(struct p9_transport *t, const u8 *buf, size_t len) {
         if (n <= 0) {
             t->state         = P9_TRANS_ERROR;
             t->total_errors++;
-            return -1;
+            return n == P9_TRANSPORT_HUNGUP ? P9_TRANSPORT_HUNGUP : -1;
         }
         if ((size_t)n > len - sent) {
             // Backend bug: claimed to write more than we asked.
@@ -193,6 +193,7 @@ int p9_transport_send(struct p9_transport *t,
 
     int rc = do_send(t, msg, len);
     if (rc == P9_TRANSPORT_EAGAIN) return P9_TRANSPORT_EAGAIN;  // #349: retryable
+    if (rc == P9_TRANSPORT_HUNGUP) return P9_TRANSPORT_HUNGUP;
     if (rc < 0) return -1;
     t->total_sent++;
     return 0;

@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use crate::{
     Event, PopFirst, TapError, EV_CAP, EV_REGION, MAX_RING_SURFACES, SLOT_QUEUE_CAP, TEVENT_LEN,
-    TEV_LAYOUT, UD_EVENT,
+    TEV_LAYOUT, UD_ASK, UD_EVENT,
 };
 
 pub(crate) struct Slot {
@@ -69,6 +69,11 @@ pub(crate) fn ud(slot: usize, gen: u32) -> u64 {
     ((slot as u64) << 40) | ((gen as u64) << 8) | UD_EVENT
 }
 
+/// The completion tag of the `n`th question about the session itself.
+pub(crate) fn ud_ask(n: u32) -> u64 {
+    ((n as u64) << 8) | UD_ASK
+}
+
 /// Take a free slot for `event_fd` (the caller then rebuilds the table).
 pub(crate) fn join(slots: &mut [Slot], event_fd: i32) -> Result<u16, TapError> {
     let i = slots.iter().position(|s| !s.used).ok_or(TapError::Full)?;
@@ -107,7 +112,9 @@ pub(crate) fn leave(slots: &mut [Slot], slot: u16) -> bool {
 }
 
 /// The registered-handle table: index == slot index -- a live slot's event
-/// fid, `placeholder` everywhere else (free, retiring, or left).
+/// fid, `placeholder` everywhere else (free, retiring, or left) -- and one
+/// more `placeholder` past the slots, for the ring's own questions, which no
+/// surface ever takes.
 pub(crate) fn table(slots: &[Slot], placeholder: i32) -> Vec<i32> {
     slots
         .iter()
@@ -118,6 +125,7 @@ pub(crate) fn table(slots: &[Slot], placeholder: i32) -> Vec<i32> {
                 placeholder
             }
         })
+        .chain(core::iter::once(placeholder))
         .collect()
 }
 
@@ -187,9 +195,10 @@ pub(crate) const CQE_GONE: i32 = -19;
 
 /// Whether a completion says the compositor is gone: any event read's, on
 /// whatever slot or generation, since a session dies whole and a read whose
-/// slot has moved on still reports it.
+/// slot has moved on still reports it; or the answer to the ring's own
+/// question.
 pub(crate) fn says_gone(user_data: u64, result: i32) -> bool {
-    user_data & 0xff == UD_EVENT && result == CQE_GONE
+    matches!(user_data & 0xff, UD_EVENT | UD_ASK) && result == CQE_GONE
 }
 
 /// What an ended stream reads: `Gone` once the ring has seen the compositor
@@ -524,7 +533,7 @@ mod tests {
         assert_eq!(join(&mut s, 11).unwrap(), 1);
         assert_eq!(join(&mut s, 12).unwrap(), 2);
         let t = table(&s, ph);
-        assert_eq!(t.len(), MAX_RING_SURFACES);
+        assert_eq!(t.len(), MAX_RING_SURFACES + 1);
         assert_eq!(&t[..4], &[10, 11, 12, ph]);
         assert!(leave(&mut s, 1)); // unarmed: freed
         assert_eq!(&table(&s, ph)[..4], &[10, ph, 12, ph]);
@@ -732,7 +741,9 @@ mod tests {
         for r in [0, -5, CQE_AGAIN, -22, 16] {
             assert!(!says_gone(t, r), "result {r} is not the compositor's death");
         }
-        assert!(!says_gone((3u64 << 40) | (7 << 8) | 0x7, CQE_GONE), "not an event read's");
+        assert!(!says_gone((3u64 << 40) | (7 << 8) | 0x7, CQE_GONE), "no read of this ring's");
+        assert!(says_gone(ud_ask(4), CQE_GONE), "the answer to the ring's question");
+        assert!(!says_gone(ud_ask(4), 16) && !says_gone(ud_ask(4), CQE_AGAIN), "a live session's answer");
         // A surface the compositor retired reads Closed while it lives.
         let mut s = new_slots();
         let st = buf();
@@ -743,6 +754,25 @@ mod tests {
         assert!(matches!(take_event(&mut s, i as u16, false), Err(TapError::Closed)));
         assert!(matches!(ended(false), TapError::Closed));
         assert!(matches!(ended(true), TapError::Gone));
+    }
+
+    #[test]
+    fn the_rings_own_question_has_an_entry_no_surface_takes() {
+        let mut s = new_slots();
+        assert_eq!(table(&s, 99), vec![99; MAX_RING_SURFACES + 1]);
+        for i in 0..MAX_RING_SURFACES {
+            join(&mut s, i as i32).unwrap();
+        }
+        assert!(matches!(join(&mut s, 7), Err(TapError::Full)));
+        let t = table(&s, 99);
+        assert_eq!((t.len(), t[MAX_RING_SURFACES]), (MAX_RING_SURFACES + 1, 99));
+        assert!(!t[..MAX_RING_SURFACES].contains(&99));
+        // Its answer is routed to no surface, and never read as an event.
+        let st = buf();
+        assert!(!route(&mut s, &st, ud_ask(0), 24));
+        assert!(!route(&mut s, &st, ud_ask(u32::MAX), CQE_GONE));
+        assert!(s.iter().all(|s| s.pending.is_empty() && !s.closed));
+        assert_ne!(ud_ask(0), 0);
     }
 
     #[test]

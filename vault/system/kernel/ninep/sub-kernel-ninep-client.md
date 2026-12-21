@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -666,12 +666,26 @@ then the dead session's close reaches the transport and is not counted as a
 hangup).
 
 **The device-gone death reason ([[inv-i29]] device-gone extension, Menagerie
-step 4).** `client_mark_dead_locked(c, bool devgone)` takes a reason, and the
-three reader sites (`client_wait`'s elected-reader loop, the self-pump and
-`p9_client_reader_pump_ready`) pass `rr == 0`: a **clean EOF** (`recv` returned
-0 — the server/driver endpoint torn down) maps a dying session's async ops to
-the device-gone `-T_E_NODEV` (ENODEV), while a `recv` error / malformed frame
-(`-1`) keeps the transport `-T_E_IO`. Before step 4 both
+step 4).** `client_mark_dead_locked(c, bool devgone)` takes a reason. A server's
+going reaches a client two ways, and which it meets first is a race: the
+reader's **clean EOF** (`recv` returned 0; the three reader sites,
+`client_wait`'s elected-reader loop, the self-pump and
+`p9_client_reader_pump_ready`, pass `rr == 0`), and a send the closed end
+refuses (`P9_TRANSPORT_HUNGUP`, [[sub-kernel-ninep-transport]]; every send
+site passes it: `client_send_flow`'s callers as its `-P9_E_NODEV`, the async
+submit and the two Tflush sends directly). Both map the session's async ops to
+the device-gone `-T_E_NODEV` (ENODEV), while a `recv` error, a malformed frame
+or any other send failure keeps the transport `-T_E_IO`. `c->devgone` keeps the
+FIRST death's reason for the session's life
+(`client_death_status_locked`), and an op submitted after the death completes
+with it too (vote M107): a ring that had nothing in flight learns the reason
+from its next op. Until 2026-12-21 the send sites passed no reason and a late
+submit always answered `-EIO`, so a compositor's death could read as a broken
+stream, by who took `c->lock` first. Witnesses
+`9p_srvconn_transport.sender_meets_the_gone_server_async`, `..._sync` (nothing
+pumps the reader: the send is the first to meet the death) and
+`..._late_submit_answers_the_reason`, whose control is a broken stream. Before
+step 4 both
 collapsed to `-1`. So a driver group-terminated by a `DeviceRemoved` tears down
 its served endpoint → the consumer's rings EOF → its reader sees `recv 0` → its
 in-flight Loom ops complete `-ENODEV`, the whole chain automatic with **no
@@ -686,7 +700,9 @@ by the demux dropping the registration **before** completing, so a reply and a
 death never both terminate one op — a late reply on a death-completed op
 dispatches ownerless (the `demux_orphan_late` taxonomy below) and is
 discarded, never a second terminal CQE. Spec: `loom_devgone.tla`
-(`NoDoubleTerminal` / `DeathResultFaithful` / `SessionDeathCompletes`).
+(`NoDoubleTerminal` / `DeathResultFaithful` / `DeathReasonFaithful`, which
+binds the reason to the peer's going and not to who saw it /
+`SessionDeathCompletes`).
 
 **Buffers.** Tmsgs build in the two-tier `out_buf` (inline 32 KiB, or an
 msize-sized kmalloc for a `DMSRVBULK` 128-KiB session; OOM degrades to

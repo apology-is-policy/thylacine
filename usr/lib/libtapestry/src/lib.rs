@@ -304,7 +304,8 @@ fn errno_to_taperror(rc: i64) -> TapError {
 }
 
 // The ring's ONE registered buffer: an EV_REGION-byte event landing zone per
-// slot (a delivery is up to 4 tevent records).
+// slot (a delivery is up to 4 tevent records), and one for the answer to the
+// ring's own question.
 const EV_REGION: u64 = 128;
 const EV_CAP: usize = 4 * TEVENT_LEN;
 /// Surfaces one EventRing carries. The bound is the compositor SESSION's,
@@ -339,6 +340,7 @@ pub const MAX_SLOTS: usize = 8;
 const SLOT_UNSEEN: u64 = u64::MAX;
 
 const UD_EVENT: u64 = 2;
+const UD_ASK: u64 = 3;
 
 /// Standard pointer shapes; preferences apply only over the owning surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,12 +479,12 @@ impl Surface {
         let mut pace = Reattach::within(start, within_ms);
         loop {
             let now = libthyla_rs::time::monotonic_ns();
-            let ring = EventRing::connect_within(end.saturating_sub(now) / 1_000_000, 0)?;
-            match Self::fullscreen_on(&ring) {
+            let made = EventRing::connect_within(end.saturating_sub(now) / 1_000_000, 0)
+                .and_then(|ring| Self::fullscreen_on(&ring));
+            match made {
                 Err(TapError::Gone) => {}
                 other => return other,
             }
-            drop(ring);
             let now = libthyla_rs::time::monotonic_ns();
             if !pace.failed(now) {
                 return Err(TapError::Connect);
@@ -1356,6 +1358,8 @@ struct RingCore {
     /// is gone, and every surface on this ring with it. Never cleared; a
     /// client re-attaches on a new ring.
     gone: bool,
+    /// Questions asked about the session itself (`RingCore::ask_gone`).
+    asks: u32,
 }
 
 /// ONE 9P session to the compositor + ONE Loom ring, shared by every
@@ -1398,7 +1402,8 @@ impl EventRing {
     /// `connect_sqpoll`), retrying while no live compositor has posted
     /// `/srv/tapestry`, for at most `within_ms`; a client re-attaching after
     /// `Gone` passes `COMPOSITOR_RETURN_MS`. Only that absence is waited
-    /// out: a failure past the open is this client's and returns at once.
+    /// out: a failure past the open returns at once, `Gone` if the compositor
+    /// died under it and this client's own otherwise.
     pub fn connect_within(within_ms: u64, flags: u32) -> Result<EventRing, TapError> {
         let mut pace = Reattach::within(libthyla_rs::time::monotonic_ns(), within_ms);
         loop {
@@ -1457,7 +1462,7 @@ impl EventRing {
                 return Err(TapError::Loom);
             }
         };
-        let mut staging = match RegisteredBuffer::new(MAX_RING_SURFACES * EV_REGION as usize) {
+        let mut staging = match RegisteredBuffer::new((MAX_RING_SURFACES + 1) * EV_REGION as usize) {
             Ok(b) => b,
             Err(_) => {
                 unsafe { t_close(root) };
@@ -1472,23 +1477,23 @@ impl EventRing {
             return Err(TapError::Loom);
         }
         let placeholder = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OREAD) };
-        if placeholder < 0 {
-            unsafe { t_close(root) };
-            return Err(TapError::Protocol);
-        }
         let slots = ring::new_slots();
-        Ok(EventRing {
-            core: Rc::new(RefCell::new(RingCore {
-                ring,
-                staging,
-                slots,
-                placeholder: OwnedFd(placeholder),
-                root: OwnedFd(root),
-                layout_hint: false,
-                refusals: 0,
-                gone: false,
-            })),
-        })
+        let mut core = RingCore {
+            ring,
+            staging,
+            slots,
+            placeholder: OwnedFd(placeholder),
+            root: OwnedFd(root),
+            layout_hint: false,
+            refusals: 0,
+            gone: false,
+            asks: 0,
+        };
+        core.reregister()?;
+        if placeholder < 0 {
+            return Err(if core.ask_gone() { TapError::Gone } else { TapError::Protocol });
+        }
+        Ok(EventRing { core: Rc::new(RefCell::new(core)) })
     }
 
     /// The session root fd (for the pane-tree files, `ctl`, ...). Owned by
@@ -1504,13 +1509,23 @@ impl EventRing {
     }
 
     /// `e`, or `Gone` if the compositor is. Reaps first, so a death that
-    /// failed the call is seen at that failure, not at a later poll.
+    /// failed the call is seen at that failure, not at a later poll; then asks,
+    /// since a death no read was in flight to see has told the ring nothing.
     pub(crate) fn verdict(&self, e: TapError) -> TapError {
         ring::verdict(e, || {
             let mut core = self.core.borrow_mut();
             let _ = core.pump(false);
-            core.gone
+            core.gone || core.ask_gone()
         })
+    }
+
+    /// `Err(Gone)` if the compositor is gone. One round trip, for a client
+    /// about to act on the failure of a call it made on the session root itself.
+    pub fn alive(&self) -> Result<(), TapError> {
+        match self.verdict(TapError::Protocol) {
+            TapError::Gone => Err(TapError::Gone),
+            _ => Ok(()),
+        }
     }
 
     fn global_ctl_once(&self, cmd: &str) -> Result<(), TapError> {
@@ -1666,7 +1681,8 @@ impl RingCore {
     /// which names the placeholder once its slot left. A failed replace
     /// leaves the kernel's table as it was, which every index still matches.
     fn reregister(&mut self) -> Result<(), TapError> {
-        let fds = ring::table(&self.slots, self.placeholder.0 as i32);
+        let own = if self.placeholder.0 < 0 { self.root.0 } else { self.placeholder.0 };
+        let fds = ring::table(&self.slots, own as i32);
         self.ring.register_handles(&fds).map_err(|_| TapError::Loom)
     }
 
@@ -1715,8 +1731,16 @@ impl RingCore {
             Ok(0)
         };
         rc.map_err(|_| TapError::Loom)?;
+        self.settle(0).map(|_| ())
+    }
+
+    /// Reap everything posted, then ask the refused reads again. True when the
+    /// completion tagged `ask` was among it (0 tags none).
+    fn settle(&mut self, ask: u64) -> Result<bool, TapError> {
+        let mut answered = false;
         let (mut routed, mut refused) = (0u32, 0u32);
         while let Some(cqe) = self.ring.reap() {
+            answered |= cqe.user_data == ask;
             routed += 1;
             if cqe.result == ring::CQE_AGAIN {
                 refused += 1;
@@ -1732,7 +1756,36 @@ impl RingCore {
             }
         }
         self.refusals = ring::refusal_streak(self.refusals, routed, refused);
-        self.ask_refused_again()
+        self.ask_refused_again()?;
+        Ok(answered)
+    }
+
+    /// Ask the session whether its compositor is gone: a read of its own `ctl`.
+    /// The kernel answers a read on a dead session at once, with the reason it
+    /// died; a live compositor answers it as it does any other. The answer ends
+    /// the wait, and whatever else completes meanwhile is routed as ever.
+    fn ask_gone(&mut self) -> bool {
+        self.asks = self.asks.wrapping_add(1);
+        let ask = ring::ud_ask(self.asks);
+        let zone = MAX_RING_SURFACES as u64 * EV_REGION;
+        let sqe = Sqe::read(MAX_RING_SURFACES as u32, 0, EV_CAP as u32, 0, zone, ask);
+        if self.ring.try_submit(&sqe).is_err() {
+            return self.gone;
+        }
+        let mut queued = 1;
+        loop {
+            if self.ring.enter(queued, 1, ENTER_GETEVENTS).is_err() {
+                return self.gone;
+            }
+            queued = 0;
+            match self.settle(ask) {
+                Ok(false) if !self.gone => {}
+                _ => return self.gone,
+            }
+            // A poll-thread ring's wait returns at once until the thread has
+            // taken the read.
+            let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(1));
+        }
     }
 
     /// Ask the refused reads again after the back-off. No pump returns with

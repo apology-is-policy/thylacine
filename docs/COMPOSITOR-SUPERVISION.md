@@ -298,11 +298,12 @@ Each witness runs both ways (with its fix removed it must fail).
    rebuilds each workspace on its own connection with the libhalcyon skeleton
    plan, returns every tile to its pane, and restores the active workspace and
    the focus. A workspace that changed while off screen comes back as last
-   seen, less the tiles that are gone. A tile with no pane is ended only on a
-   living compositor's answer: if that one dies too, the tile waits for the
-   next. Not chosen: a tapestryd file listing
-   every workspace's tree (exact, but an addition to the tapestry protocol),
-   and rebuilding only the workspace on screen.
+   seen, less the tiles that are gone. A rebuild is kept only on a living
+   compositor's answer: if that one dies too, a tile that found no pane is not
+   ended, the copies stay as they were, and both wait for the next. Not
+   chosen: a tapestryd file listing every workspace's tree (exact, but an
+   addition to the tapestry protocol), and rebuilding only the workspace on
+   screen.
 
 3. **The seat lane re-joins (vote M100, 2026-12-15).** halcyond's seat
    control lane (its reservation and join, through which it owes the
@@ -348,11 +349,13 @@ Each witness runs both ways (with its fix removed it must fail).
    (KAUA-TERM.md). The host revokes its retired binding, binds its pts afresh
    against the new compositor, and announces the new binding as it did at
    spawn. halcyond accepts one announcement for each `Rebind` it sent, besides
-   the one at spawn; any other announcement still ends the terminal. A host
-   that cannot bind again stays an ordinary terminal and says so. Not chosen:
-   the host watching its own binding and binding again by itself (a poll and a
-   retry loop in every host, which cannot tell an observer's death from the
-   kernel's other reasons to retire a binding), and accepting the loss.
+   the one at spawn, and the newest stands, since a second death can come
+   before the answer to the first `Rebind`; any other announcement still ends
+   the terminal. A host that cannot bind again stays an ordinary terminal and
+   says so. Not chosen: the host watching its own binding and binding again by
+   itself (a poll and a retry loop in every host, which cannot tell an
+   observer's death from the kernel's other reasons to retire a binding), and
+   accepting the loss.
 
 5. **A Vulkan client's mappings outlive its device (vote M102,
    2026-12-16).** tapestryd also serves `/srv/warp`, so its death orphans a

@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-21
 ---
 ## Purpose
 
@@ -172,7 +172,9 @@ is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests buil
   `room_owed` is REF-owned like `poll_owed`. Witnesses (the 9P client's
   back-pressure over two pipes): `spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, `spoor_transport.backpressured_send_fails_once_the_server_stops_reading` and
   `spoor_transport.backpressured_self_pump_ends_at_a_death` (the hang-up's walk
-  is the only wake a self-pumping sender gets at a death), and
+  is the only wake a self-pumping sender gets at a death),
+  `pipe.tx_with_no_reader_is_a_gone_peer` (the write's `-EPIPE` tells the
+  client its server went, not that the stream broke), and
   `poll.pipe_room_walk_under_a_client_lock_is_owed` (the hang-up's and the
   write end's close's room walks owed under `c->lock`, each holding a ring
   reference); test accessors `pipe_room_hooks_for_test`,

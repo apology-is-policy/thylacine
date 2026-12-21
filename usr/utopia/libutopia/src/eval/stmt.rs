@@ -3372,4 +3372,20 @@ mod tests {
         assert_eq!(env.get("c").as_scalar(), "2");
         assert_eq!(env.get("d").as_scalar(), "one:one two:2");
     }
+
+    /// The wait loop `while (1) { try { ask; break } catch { pause } }`: a command that
+    /// fails before the `break` runs the catch and the loop goes round, and the first
+    /// one that succeeds leaves it, all on one typed line.
+    #[test]
+    fn a_wait_loop_goes_round_until_its_question_succeeds() {
+        let mut env = Env::new();
+        env.interactive = true;
+        let s = crate::parser::parse(
+            "n = (); while (1) { try { (( $#n == 3 )); break } catch { n = ($n x) } }; after = yes\n",
+        )
+        .expect("parses");
+        eval_block(&mut env, &s.statements).expect("runs");
+        assert_eq!(env.get("n").0.len(), 3);
+        assert_eq!(env.get("after").as_scalar(), "yes");
+    }
 }

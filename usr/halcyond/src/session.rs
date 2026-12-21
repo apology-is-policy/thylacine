@@ -3799,6 +3799,11 @@ fn rebuild(
     if let Some(t) = read_file(troot, "layout") {
         fresh.note(&t);
     }
+    // Only a living compositor's answers are kept: a tile without a pane is
+    // ended, its program with it, and `fresh` replaces the copies the next
+    // rebuild grows from, which a death part way through leaves short. One
+    // that died again gives both back at the next try.
+    ring.alive()?;
     Ok((moved, fresh))
 }
 

@@ -520,7 +520,9 @@ Only the pixels belonged to the display server. While the server is gone, the
 session compositor continues to read its terminals, so that no program stops on
 a full terminal, and it draws nothing. Once the new server accepts it, it builds
 each workspace again from its copy, gives every tile a new surface, and draws
-the tiles from their transcripts.
+the tiles from their transcripts. If that server also fails before the work is
+finished, the session compositor discards the work and repeats it on the next
+one.
 
 A mount belongs to the namespace in which it was made and names the server that
 answered at that time. The session compositor mounts the new server at

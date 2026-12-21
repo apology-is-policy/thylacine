@@ -787,6 +787,34 @@ void test_pipe_pump_treats_a_closed_transport_as_dead(void) {
         "and refuses a hook rather than report a frame waiting");
 }
 
+// A 9P server over two pipes that goes away leaves the client's tx pipe with no
+// reader, and the send says that rather than a plain failure.
+void test_pipe_tx_with_no_reader_is_a_gone_peer(void) {
+    struct Spoor *rd1 = NULL, *wr1 = NULL, *rd2 = NULL, *wr2 = NULL;
+    TEST_EXPECT_EQ(pipe_create(&rd1, &wr1), 0, "client->server pipe");
+    TEST_EXPECT_EQ(pipe_create(&rd2, &wr2), 0, "server->client pipe");
+    struct p9_spoor_transport st;
+    int init = p9_spoor_transport_init(&st, wr1, rd2, false);
+    static const u8 frame[P9_HDR_LEN] = { P9_HDR_LEN, 0, 0, 0, 0, 0, 0 };
+    int live = -1, gone = 0;
+    if (init == 0) {
+        struct p9_transport_ops ops = p9_spoor_transport_ops(&st);
+        live = ops.send(ops.ctx, frame, sizeof(frame));
+        spoor_clunk(rd1);
+        rd1  = NULL;
+        gone = ops.send(ops.ctx, frame, sizeof(frame));
+        p9_spoor_transport_destroy(&st);
+    }
+    if (rd1) spoor_clunk(rd1);
+    spoor_clunk(wr1);
+    spoor_clunk(rd2);
+    spoor_clunk(wr2);
+
+    TEST_EXPECT_EQ(init, 0, "adapter init: tx=wr1, rx=rd2, owns=false");
+    TEST_EXPECT_EQ((u64)(s64)live, (u64)sizeof(frame), "control: with a reader the frame goes in");
+    TEST_EXPECT_EQ((u64)(s64)gone, (u64)(s64)P9_TRANSPORT_HUNGUP, "with none the peer is gone");
+}
+
 void test_pipe_client_death_hangs_up_the_tx_pipe(void) {
     struct Spoor *rd1 = NULL, *wr1 = NULL, *rd2 = NULL, *wr2 = NULL;
     TEST_EXPECT_EQ(pipe_create(&rd1, &wr1), 0, "client->server pipe");

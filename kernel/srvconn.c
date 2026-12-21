@@ -899,7 +899,7 @@ long srvconn_client_send_frame(struct SrvConn *cn, const u8 *buf, long n) {
     spin_lock(&ch->lock);
     if (ch->eof) {
         spin_unlock(&ch->lock);
-        return -1;
+        return -(long)T_E_PIPE;
     }
     // #841 ALL-OR-NOTHING. The pipelined kernel 9P client can have several
     // frames in flight, so c2s may transiently hold a prior undrained frame; a

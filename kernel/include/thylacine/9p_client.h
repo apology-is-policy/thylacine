@@ -278,6 +278,10 @@ struct p9_client {
     // transport EOF/error (every op then returns -P9_E_IO). All under c->lock.
     bool                 reader_active;
     bool                 dead;
+    // Why, set by the death that set `dead`: the server's end is gone, not a
+    // broken transport. Every async op the death ends, and every one submitted
+    // after it, completes with this reason (I-29).
+    bool                 devgone;
     // Bytes of the frame being read already in transport.recv_buf. They stay
     // across readers: a pump that finds the rest not yet sent returns and the
     // next reader resumes (LOOM.md 8.6). Written only by the role holder.

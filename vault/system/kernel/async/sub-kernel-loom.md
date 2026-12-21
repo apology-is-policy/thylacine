@@ -85,7 +85,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -777,7 +777,9 @@ With nothing to read it hooks every client -- a held role on the role-waiter
 list, a free one on the transport's readiness list, never both -- then the
 completion list, and sleeps on one rendezvous over all of them. A dead client
 ends nothing: its death already posted an error completion for each of its
-operations. Only the waiter's own death or stop unwinds it. The ENTER and the
+operations, with the reason it died, and an operation submitted to it later
+completes at once with the same reason (`-ENODEV` when its server went;
+[[sub-kernel-ninep-client]]). Only the waiter's own death or stop unwinds it. The ENTER and the
 poll thread share this set; the dev9p poll pump runs the same shape
 ([[sub-kernel-ninep-dev9p-poll]]).
 

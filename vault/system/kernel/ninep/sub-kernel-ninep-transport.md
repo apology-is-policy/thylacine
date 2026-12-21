@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-08
+updated: 2026-12-21
 ---
 ## Purpose
 
@@ -48,7 +48,11 @@ struct p9_transport_ops {
   exception: `P9_TRANSPORT_EAGAIN` (**-11**) means *transient all-or-nothing
   back-pressure, zero bytes pushed* (#349). The core's `do_send` accepts
   EAGAIN only at `sent == 0`; a mid-frame EAGAIN latches ERROR (a stranded
-  fragment would desync the shared stream).
+  fragment would desync the shared stream). A failure has two names:
+  `P9_TRANSPORT_HUNGUP` (**-32**, 2026-12-21) when the other end closed (a torn
+  srvconn, a pipe with no reader), `-1` for the rest. It latches ERROR as `-1`
+  does and only names the reason, which the client's death carries on
+  ([[sub-kernel-ninep-client]], [[inv-i29]]).
 - `recv` contract: read(2)-like — partial reads allowed; `0` = EOF; `-1` =
   error (srvconn: also its handshake deadline, the one caller-set deadline).
 - `recv_ready` (LOOM.md 8.6, 2026-10-06): whether a recv now would not block
@@ -133,8 +137,8 @@ c2s/s2c rings):
 - `send` → `srvconn_client_send_frame`: ALL-OR-NOTHING (whole frame or
   nothing — with #841 pipelining the c2s ring can transiently hold an
   undrained prior frame, and a partial write would strand a fragment).
-  `0` (full-but-alive ring) maps to `P9_TRANSPORT_EAGAIN`; `< 0`
-  (EOF/framing) is fatal.
+  `0` (full-but-alive ring) maps to `P9_TRANSPORT_EAGAIN`; `-T_E_PIPE` (the
+  conn is torn) to `P9_TRANSPORT_HUNGUP`; any other `< 0` (framing) to `-1`.
 - `recv` → `srvconn_client_recv`: BLOCKING; `0` = EOF (conn torn, no
   residual bytes), `-1` = deadline lapse or bad args. **Deliberately NO
   auto-arm of a per-op deadline** — the 16c R1-F2 auto-arm was REMOVED at
@@ -290,7 +294,8 @@ validated; the spec models neither (below the abstraction —
 
 ## Error paths
 
-Core: `-1` + ERROR latch on backend failure, header.size mismatch (send),
+Core: `-1` + ERROR latch on backend failure (`P9_TRANSPORT_HUNGUP` when the
+backend named it so), header.size mismatch (send),
 short/oversize frames (recv), mid-frame EAGAIN, backend over-claiming
 (`n > requested` — a backend bug check on both directions). EAGAIN
 propagates ONLY from `p9_transport_send` at zero-bytes-pushed. Close is
@@ -398,7 +403,10 @@ client suites
 mq consumers). The death hangup has one witness per backend that has one:
 `9p_client.death_hangs_up_once` (loopback),
 `9p_srvconn_transport.death_tears_down_the_conn` (srvconn) and
-`pipe.client_death_hangs_up_the_tx_pipe` (spoor over a real pipe).
+`pipe.client_death_hangs_up_the_tx_pipe` (spoor over a real pipe). A send that
+meets a closed end: `pipe.tx_with_no_reader_is_a_gone_peer` (spoor, `-EPIPE`
+from the pipe, a frame accepted before as its control) and
+`9p_srvconn_transport.sender_meets_the_gone_server_async` / `..._sync`.
 mq consumers).
 
 

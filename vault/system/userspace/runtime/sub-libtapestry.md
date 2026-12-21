@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-12-16
+updated: 2026-12-21
 ---
 ## The re-attach's pace (December 15, M86 d)
 
@@ -52,14 +52,24 @@ slot's own read has ended; a blocking `wait` with nothing in flight answers
 surface and global ctl verbs, `interaction_control`, a surface creation. A
 non-blocking pump reaps what the kernel posted, so a death that failed the
 call is seen at that failure, and the error becomes `Gone` if the ring has
-seen one (`ring::verdict`). `Busy`, the compositor's own answer, and `Full`,
-this library's refusal, stay as they are and reap nothing. The seat,
-admission and ordered channels keep their own errors.
+seen one (`ring::verdict`). A death that no read was in flight to see has told
+the ring nothing, so `verdict` then asks (`RingCore::ask_gone`, 2026-12-21):
+one Loom read of the session's own `ctl`, tagged `UD_ASK`, on a table entry
+past the 48 slots that no surface takes, into a landing zone of its own. The
+kernel answers a read on a dead session at once with the reason it died; a
+live compositor answers it as any other. Whatever completes meanwhile is
+routed as ever (`settle`, the pump's reaping half). `EventRing::alive()` is
+the same question for a client about to act on the failure of a call it made
+on the session root itself (halcyond's rebuild). `Busy`, the compositor's own
+answer, and `Full`, this library's refusal, stay as they are and reap nothing.
+The seat, admission and ordered channels keep their own errors.
 
 `EventRing::connect_within(within_ms, flags)` re-attaches: it opens
 `/srv/tapestry` and retries while the open fails, pausing 50 ms and doubling
 to 500 ms (the keeper's own back-off bounds, `Reattach`'s pace above), for at
-most `within_ms`; a failure past the open returns at once. `COMPOSITOR_RETURN_MS` (159 s) is the
+most `within_ms`; a failure past the open returns at once, `Gone` when the
+compositor died under it (`adopt_flags` asks before it blames the protocol).
+`COMPOSITOR_RETURN_MS` (159 s) is the
 keeper's horizon ([[sub-libdriver-discovery]]), pinned to libdriver's
 `KEEPER_HORIZON_MS` by a host test through a host-only dev-dependency; the
 guest build does not link libdriver. Dropping every `Surface` of the old ring
@@ -69,16 +79,19 @@ one-surface client (gallery, tapestry-demo): a fresh private ring by
 `connect_within` and a fullscreen surface on it, a ring that dies before the
 surface is up tried again on the same pace, all within the one bound.
 
-A death the kernel reports as a transport error (`-EIO`) rather than a
-vanished server end, or one that no read was in flight to see (every
-surface's queue full), reads as `Closed`. Host tests
-`a_device_gone_completion_ends_every_stream_as_gone_after_its_backlog`,
+Only a stream that broke while the compositor lived (`-EIO`, a malformed
+frame) reads as `Closed`: the kernel names a vanished server end the same way
+whether the reader or a send met it first ([[sub-kernel-ninep-client]]). Host
+tests `a_device_gone_completion_ends_every_stream_as_gone_after_its_backlog`,
 `only_the_device_gone_completion_says_gone`,
+`the_rings_own_question_has_an_entry_no_surface_takes`,
 `a_failure_on_a_gone_ring_reads_gone_unless_the_compositor_answered_it`,
 `the_re_attach_waits_out_the_keepers_whole_horizon` and
 `the_re_attach_backs_off_to_its_cap`; eight mutants, each red on its test.
-The wrappers, `connect_within` and `fullscreen_within` are guest code with no
-host test; the runtime witness comes with the clients' re-attach.
+The wrappers, `ask_gone`, `connect_within` and `fullscreen_within` are guest
+code with no host test; the runtime witnesses are `ls-gpu-sever` (the console
+and an SDL program re-attach) and `ls-halcyon-session-restart` (a session,
+once and then across two deaths in a row).
 
 ## A refused event read is asked again (December 15)
 

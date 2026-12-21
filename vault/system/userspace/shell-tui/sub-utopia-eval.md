@@ -28,7 +28,7 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-11-04
+updated: 2026-12-21
 ---
 ## October 1 spawn and foreground recheck
 
@@ -233,6 +233,10 @@ register before expanding, and what a statement reports is settled afterwards:
   empty `try` body, which therefore never runs its `catch`. `if`, `while`,
   `for` and `case` already reported 0 when they ran nothing. The REPL calls the
   plain `eval_source`, so an empty line leaves `$status` alone.
+- **A `try` is judged by the `$status` its body left**, whatever flow left it:
+  in `while (1) { try { ask; break } catch { pause } }` a failed `ask` reaches
+  the `break`, the catch runs in its place and the loop goes round; the first
+  success leaves it (`a_wait_loop_goes_round_until_its_question_succeeds`).
 
 From 2026-06-08 (`e9e0aa92`, command substitution) to 2026-09-16 the order was
 the other way round in `eval_command`, `eval_let` and `eval_assign`: each reset

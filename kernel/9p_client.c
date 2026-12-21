@@ -219,6 +219,11 @@ static void client_unregister(struct p9_client *c, u32 tag, struct p9_rpc *rpc) 
     if (client_owner(c, tag) == rpc) p9_session_set_owner(&c->session, tag, NULL);
 }
 
+// What the session's death answers its async ops with.
+static int client_death_status_locked(const struct p9_client *c) {
+    return c->devgone ? -P9_E_NODEV : -P9_E_IO;
+}
+
 // Mark the whole session dead: latch c->dead, fail every in-flight rpc, wake
 // its waiter. Transport EOF / recv error / send failure. c->lock HELD.
 //
@@ -229,10 +234,15 @@ static void client_unregister(struct p9_client *c, u32 tag, struct p9_rpc *rpc) 
 // Only the async (POST_CQE) path carries the reason: the sync (WAKE_RENDEZ)
 // front-end keeps its audited -P9_E_IO return (client_run's CLIENT_WAIT_DEAD),
 // so this change does not touch the #841 synchronous surface or the boot path.
+//
+// The peer's going reaches a client two ways, and which comes first is a race:
+// the reader's EOF, and a send the torn stream refuses (P9_TRANSPORT_HUNGUP).
+// Both are device-gone. The first death's reason stands for the session's life.
 static void client_mark_dead_locked(struct p9_client *c, bool devgone) {
-    int async_status = devgone ? -P9_E_NODEV : -P9_E_IO;
     bool was_dead = c->dead;
     c->dead = true;
+    if (!was_dead) c->devgone = devgone;
+    int async_status = client_death_status_locked(c);
     // No Tclunk is built on a dead session, so its fids' charges end here.
     p9_session_drop_charges(&c->session);
     // ARCH 21.10, "A death hangs up": tell the server now, not at the mount's
@@ -1233,7 +1243,10 @@ static int client_send_flow(struct p9_client *c, size_t built_len,
             rc = 0;
             break;
         }
-        if (src != P9_TRANSPORT_EAGAIN) { rc = -P9_E_IO; break; }   // genuine break
+        if (src != P9_TRANSPORT_EAGAIN) {                           // genuine break
+            rc = src == P9_TRANSPORT_HUNGUP ? -P9_E_NODEV : -P9_E_IO;
+            break;
+        }
         if (rpc->no_wait)               { rc = CLIENT_SEND_NEVER; break; }  // never sent
 
         // Both waits below drop c->lock, opening the #375 out_buf-clobber
@@ -1462,7 +1475,7 @@ static int client_flush_wait(struct p9_client *c, struct p9_rpc *rpc) {
         }
         return client_wait(c, rpc);
     }
-    if (sfr < 0) client_mark_dead_locked(c, false);  // part of it may be on the wire
+    if (sfr < 0) client_mark_dead_locked(c, sfr == -P9_E_NODEV);  // part of it may be on the wire
     else         rpc->flushing = true;
     // No reply of mine is stored: the send loop re-checked under this lock hold.
     // From here the demux applies my reply on arrival.
@@ -1600,7 +1613,7 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
         // latch the session dead (every op then fails closed). The tag slot is
         // moot on a dead session (teardown reclaims).
         if (!c->dead)
-            client_mark_dead_locked(c, false);
+            client_mark_dead_locked(c, sfr == -P9_E_NODEV);
         return -P9_E_IO;
     }
 
@@ -1699,7 +1712,7 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
                 client_send_progress_signal(c);   // the flush's tag is free again
             } else if (fsr < 0) {
                 flush_note = ", flush send failed)\n";
-                client_mark_dead_locked(c, false);
+                client_mark_dead_locked(c, fsr == P9_TRANSPORT_HUNGUP);
             } else {
                 client_frame_pushed_locked(c, c->out_buf, (size_t)flen);
             }
@@ -1761,9 +1774,12 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
 
     client_lock(c);
     if (c->dead || !p9_session_is_open(&c->session)) {
+        // A dead session answers with the reason it died, as it answered the
+        // ops in flight: a ring with none learns it from its next one.
+        int e = c->dead ? client_death_status_locked(c) : -P9_E_IO;
         client_unlock(c);
-        rpc->on_complete(rpc, -P9_E_IO, NULL);   // own it: complete + bail
-        return -P9_E_IO;
+        rpc->on_complete(rpc, e, NULL);   // own it: complete + bail
+        return e;
     }
     if (c->progress && c->progress->io.tx) {
         // The shared out_buf is immutable until the partial frame is sent.
@@ -1861,7 +1877,7 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
     if (src < 0) {
         // The byte stream is broken: latch dead + complete every in-flight op.
         // `rpc` is registered, so mark_dead fires its on_complete (error CQE).
-        client_mark_dead_locked(c, false);
+        client_mark_dead_locked(c, src == P9_TRANSPORT_HUNGUP);
         client_unlock(c);
         return -P9_E_IO;
     }
@@ -2112,7 +2128,7 @@ void p9_client_abandon_async(struct p9_client *c, struct p9_rpc *rpc) {
                     p9_session_flush_rollback(&c->session, tag);
                     client_send_progress_signal(c);   // the flush's tag is free again
                 } else if (fsr < 0) {
-                    client_mark_dead_locked(c, false);
+                    client_mark_dead_locked(c, fsr == P9_TRANSPORT_HUNGUP);
                 } else {
                     client_frame_pushed_locked(c, c->out_buf, (size_t)flen);
                 }
@@ -2213,6 +2229,7 @@ static int p9_client_init_storage(struct p9_client *c,
     c->recv_cap       = recv_cap;
     c->reader_active  = false;
     c->dead           = false;
+    c->devgone        = false;
     c->rx_got         = 0;
     c->done_reply_buf = NULL;
     c->frames_rx          = 0;     // #210 demux counters (explicit for the
@@ -2640,7 +2657,7 @@ static int client_clunk_async(struct p9_client *c, u32 fid, bool no_wait,
     }
     if (sfr < 0) {
         if (!c->dead)
-            client_mark_dead_locked(c, false);
+            client_mark_dead_locked(c, sfr == -P9_E_NODEV);
         CLIENT_UNLOCK_RET(c, -P9_E_IO);
     }
     c->total_ops++;

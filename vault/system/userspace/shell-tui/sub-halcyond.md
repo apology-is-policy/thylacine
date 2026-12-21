@@ -97,7 +97,11 @@ back, `open_storage_claim_on`) and the plan's focus replayed before the next
 workspace, so the vanish rule never takes one half built; a build that stops
 closes the empty leaves it left. A tile no copy places (moved to a workspace
 not shown since) is created plainly on the workspace that was on screen,
-restored last, where the compositor puts any new window; a tile with no pane
+restored last, where the compositor puts any new window. The rebuild is kept
+only on a living compositor's answer (`EventRing::alive`, [[sub-libtapestry]]):
+one that died part way fails it whole, every tile runs on for the next try, and
+the copies stay as they were, since the ones it read back may be short. With
+that answer a tile with no pane
 at the end is ended, said, and the status bar says so. Then the placeholder
 goes, the tiles take the new pane ids, `PanePlaceServer::rekey` moves every
 route (same token, new incarnation: `Routes::rekeyed`) and drops every
@@ -120,8 +124,8 @@ Host tests: `each_workspace_keeps_the_dump_it_last_showed`,
 `under_instrument_a_stacks_container_member_is_laid_flat`,
 `a_rekey_keeps_each_token_on_its_new_pane_with_a_new_lifetime`, with
 libhalcyon's six executor tests; six mutants, each red. The loop and the rebuild against a live compositor are
-guest code; the runtime witness is `ls-gpu-sever` with the keeper's restart
-leg (M86 e).
+guest code; the runtime witness is `ls-halcyon-session-restart`, which kills
+the compositor under two tiles, and then two compositors in a row under three.
 
 ## The seat lane outlives a compositor restart (December 15, vote M100)
 
@@ -144,7 +148,9 @@ did before, because the coordinator keeps a live member's debt until its
 process dies. A setup goes in only when no lane is live, none awaits a
 verdict and it was reserved on the current epoch; one that arrives during a
 verdict waits for it, and one from an older epoch is dropped. A fresh `Link`
-joins; until joined it admits nothing. kaua-term-probe compiles `relink.rs`
+joins; until joined it admits nothing. One that cannot be made owes what a
+failed lane owes and waits for the same verdict, since its compositor may have
+died too. kaua-term-probe compiles `relink.rs`
 by path beside `paneplace.rs`. Host tests
 `a_lane_of_a_dead_compositor_is_abandoned_and_owes_nothing`,
 `a_failed_lane_is_released_when_the_epoch_moves_within_the_grace`,
@@ -167,8 +173,9 @@ s): a new SQPOLL ring and the fullscreen console surface. On success the sets
 are made on the new ring, the theme is pushed again, the size is adopted (the
 layout cache dropped, the window size written) and a relayout and a repaint
 are due. Past the horizon it exits 1; any other stream error exits as before.
-The session's own re-attach is the section above. No host test reaches the loop; the
-runtime witness is `ls-gpu-sever` with the keeper's restart leg (M86 e).
+The session's own re-attach is the section above. No host test reaches the loop, and no
+scenario runs this renderer across a restart: `ls-gpu-sever`'s console is aurora
+([[sub-aurora]]), which shares the pace but not the code.
 
 ## No tick re-runs a pass: the pre-block check (November 18, vote 144, round 48)
 
@@ -470,7 +477,10 @@ binding, and each tile's host is sent a `Rebind` down record
 (`DownQueue::push_rebind`: never dropped, ahead of keys, a waiting one absorbs
 a second). The host binds afresh against the new compositor and announces as
 at spawn. `hostbindings::Announces` counts what a host may still announce:
-one at spawn and one per `Rebind` queued; any other announcement retires the
+one at spawn and one per `Rebind` queued. The newest of a route's own host stands
+(`Desired::announce`), because a second compositor death can come before the answer to
+the first `Rebind`; the lane unbinds the one it replaces first. Another process never
+replaces it, and any other announcement retires the
 terminal. Host tests `a_rebind_waits_once_and_goes_ahead_of_later_keys` and
 `a_host_announces_once_at_spawn_and_once_per_rebind`, the latter also a
 `tools/test-host-bindings.py` counterexample (`unowed-announcement`). Refusal leaves ordinary input

@@ -1,0 +1,289 @@
+#!/usr/bin/expect -f
+# ls-halcyon-session-restart -- a Halcyon session outlives its compositor.
+#
+# docs/COMPOSITOR-SUPERVISION.md sections 6 and 10. ls-gpu-sever shows the restart from a
+# text login. This is the graphical half: the compositor dies under a session, the keeper
+# starts another, and halcyond re-attaches with every tile, asks each terminal to bind
+# afresh, and mounts the new compositor at /dev/tapestry for the terminals it opens next.
+#
+# The pane's shell is typed at over QMP, and its answers are read from the Instrument bar's
+# log line, which carries the exit status of the focused tile's last command.
+#
+# THYLACINE_TEST_GPU_SEVER=1 arms the lever ls-gpu-sever describes: the create of a 61x53
+# surface loses the compositor's transport, and its loop then ends.
+#
+# Needs, in one boot:
+#   before:  both tiles' terminals bound; the bar reports a failing command (`false`); the
+#            pane's /dev/tapestry/ctl reads.
+#   restart: the keeper's restart, the session's re-attach with its two tiles and none lost,
+#            both terminals bound again, and the mount, in any order.
+#   after:   the same terminal still runs commands (`stat`) and `halcyon layout save` works
+#            in it, while its /dev/tapestry/ctl fails, because its mount names the compositor
+#            that died. A terminal opened now reads the same file: one variable away.
+#   twice:   the compositor dies again, and the next one as soon as its layout shows a
+#            split, which a rebuild makes first. The session comes back whole on the one
+#            after: three tiles, none lost, and the terminal that did it runs commands.
+#   end:     every tile closes, the session logs out with code 0, and the login prompt
+#            returns on a console that re-attached behind the session.
+#
+# Image: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_TEST_GPU_SEVER) 1
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+set bake "THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+
+proc type {text} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp $text} e]} { lc_fail $e }
+}
+proc key {chord} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} { lc_fail $e }
+}
+# The bar's line for a command that has ended: `want` is Ok or Err.
+proc bar_ended {want what} {
+    set status [expr {$want eq "Ok" ? "0" : "\[1-9\]\[0-9\]*"}]
+    lc_within 30 {
+        -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*condition $want \[^\\r\\n\]*exit $status \[^\\r\\n\]*running false" {}
+        -re {snare:|EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail $what }
+        eof { lc_fail "EOF: $what" }
+    }
+}
+
+lc_boot
+set timeout $lc_boot_timeout
+expect {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "boot" }
+    timeout { lc_fail "no login prompt" }
+    eof { lc_fail "EOF before the login prompt" }
+}
+lc_raw_send "michael\r" "login user"
+lc_within 30 {
+    -ex "password: " {}
+    timeout { lc_fail "no password prompt" }
+    eof { lc_fail "EOF before the password prompt" }
+}
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+lc_within 60 {
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" {
+        # A lever the image lacks is a SKIP, never a FAIL.
+        puts "\nLS-CI SKIP: console (ut) login -- this scenario drives a session. Bake with: $bake"
+        lc_quit
+        exit 77
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "login" }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at the session's start" }
+}
+lc_within 60 {
+    -re {halcyond: theme [^\r\n]*inherited\); profile (instrument|legacy) } {
+        if {$expect_out(1,string) ne "instrument"} {
+            puts "\nLS-CI SKIP: legacy status bar -- this scenario reads exit statuses from the\
+ Instrument bar's log line. Bake with: $bake"
+            lc_quit
+            exit 77
+        }
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "the session's start" }
+    timeout { lc_fail "the session did not report its profile" }
+    eof { lc_fail "EOF before the session's profile" }
+}
+# Ready: the shell and the tour are up and idle, and both terminals are bound. The two
+# lines come from different work, in either order.
+set ready {}
+while {[llength $ready] < 2} {
+    lc_within 60 {
+        -re {halcyond: status bar [^\r\n]*running false panes 2|halcyond: service-owner terminal bindings=2[\r\n]|EXTINCTION:} {
+            set m $expect_out(0,string)
+            if {[string match "*EXTINCTION:*" $m]} { lc_extinction_fail "the session" }
+            set k [expr {[string match "*bindings=*" $m] ? "bound" : "idle"}]
+            if {$k ni $ready} { lappend ready $k }
+        }
+        timeout { lc_fail "the session's two tiles did not come up bound and idle (saw: $ready)" }
+        eof { lc_fail "EOF before the session was ready" }
+    }
+}
+lc_step "a session with two tiles, both terminals bound"
+
+type "false\n"
+bar_ended Err "the bar did not report a failing command (`false`): nothing below could be read"
+type "cat /dev/tapestry/ctl\n"
+bar_ended Ok "the pane's /dev/tapestry/ctl did not read before the restart"
+lc_step "the bar reports a failure, and the pane's /dev/tapestry/ctl reads"
+
+type "echo 'create 61 53' > /dev/tapestry/surface/new\n"
+lc_within 30 {
+    -re {test-gpu-sever: the transport to the broker is lost and the gpu client latched|test-gpu-sever: the transport is lost but the gpu client did NOT latch|halcyond: compositor gone|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction at the sever"
+        } elseif {![string match "*and the gpu client latched*" $m]} {
+            lc_fail "the compositor did not stop by the lever: $m"
+        }
+        lc_step "the 61x53 create lost the compositor's transport"
+    }
+    timeout { lc_fail "no sever line within 30s of the 61x53 create (was the lever armed?)" }
+    eof { lc_fail "EOF at the sever" }
+}
+
+# Told by four processes, so one alternation is asked until each line has been seen. The
+# binding count is the seat lane's, and the re-attach makes a new lane, so it counts from
+# nothing again. The bar's line is the session's first paint on the new compositor.
+set want {gone restart session asked bound mounted console bar}
+set shown ""
+set seen {}
+while {[llength $seen] < [llength $want]} {
+    lc_within 60 {
+        -re {halcyond: compositor gone; session re-attaching|warden: compositor -> restart 1/3 after [0-9]+ms|warden: compositor (-> restart [2-9]|gave up)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ lost\)|halcyond: the compositor did not come back|halcyond: [0-9]+ terminals asked to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: seat lane not rejoined[^\r\n]*[\r\n]|halcyond: /dev/tapestry (mounted again|not mounted again[^\r\n]*[\r\n])|aurora: console re-attached [0-9]+x[0-9]+ cells|halcyond: status bar [^\r\n]*running false panes [0-9]+|halcyond: session logout|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*"                 { lc_extinction_fail "kernel extinction during the compositor's restart" }
+                "*compositor gone*"             { set k gone }
+                "*restart 1/3*"                 { set k restart }
+                "*re-attached (2 tile(s), 0 l*" { set k session }
+                "*: 2 terminals asked*"         { set k asked }
+                "*bindings=2"                   { if {"asked" in $seen} { set k bound } }
+                "*bindings=*"                   { }
+                "*tapestry mounted again"       { set k mounted }
+                "*console re-attached*"         { set k console }
+                "*status bar *"                 {
+                    if {"session" in $seen && [string match "*panes 2" $m]} {
+                        set k bar
+                        regexp { condition (\w+) } $m -> shown
+                    }
+                }
+                default                         { lc_fail "the restart went wrong (seen so far: $seen): $m" }
+            }
+            if {$k ne "" && $k ni $seen} {
+                lappend seen $k
+                lc_step "restart: [expr {$k eq "bar" ? "the status bar is painted again ($shown)" : $m}]"
+            }
+        }
+        timeout { lc_fail "the restart stopped short: saw {$seen} of {$want} (60s without another line)" }
+        eof { lc_fail "unexpected EOF during the restart" }
+    }
+}
+
+# The terminal from before the restart: alive, and its mount is the dead compositor's. Each
+# answer below must differ from the one before it, or a line the bar said earlier could
+# stand for it; the create's own exit status is not known, so a failure goes first over an Ok.
+if {$shown eq "Ok"} {
+    type "false\n"
+    bar_ended Err "the terminal from before the restart runs no command"
+}
+type "stat /srv/tapestry\n"
+bar_ended Ok "the terminal from before the restart runs no command, or /srv/tapestry is not posted again"
+type "cat /dev/tapestry/ctl\n"
+bar_ended Err "a mount made before the restart answers: it should name the dead compositor"
+type "halcyon layout save session-restart\n"
+bar_ended Ok "halcyon layout save failed in a terminal from before the restart"
+lc_step "the terminal from before the restart runs commands and saves the layout; its own mount is dead"
+
+# A terminal opened now, the same read.
+key "meta_l+h"
+set new ""
+lc_within 30 {
+    -re {halcyond: session tile leaf=(\d+) spawned pid=} { set new $expect_out(1,string) }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the split" }
+    timeout { lc_fail "Super+H opened no terminal after the restart" }
+    eof { lc_fail "EOF at the split" }
+}
+lc_within 30 {
+    -re {halcyond: status bar [^\r\n]*exit - [^\r\n]*running false panes 3} {}
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the new terminal" }
+    timeout { lc_fail "the new terminal (leaf $new) did not take the focus with its shell idle" }
+    eof { lc_fail "EOF before the new terminal was ready" }
+}
+type "cat /dev/tapestry/ctl\n"
+bar_ended Ok "a terminal opened after the restart cannot read /dev/tapestry/ctl: it has the dead mount"
+lc_step "a terminal opened after the restart reads the new compositor's /dev/tapestry/ctl"
+
+# Two deaths in a row. The first goes through this terminal's own mount, which dies with
+# that compositor, so each later command gets a fresh one from newns, as a login does (a
+# path cannot go through /srv/tapestry itself). The loop waits for the next compositor's
+# layout to show a container (its line says n=, for its panes), which the rebuild's first
+# split makes and which then stays, so the loop always ends. The keeper allows three restarts a minute, and the
+# first death used one. Where the second death falls against the rebuild is the two
+# programs' race; the session owes the same end wherever it falls, and the step below says
+# where it fell.
+type "newns /bin/grep leaf /dev/tapestry/nothing\n"
+bar_ended Err "newns reports success for a file the compositor does not have"
+type "echo 'create 61 53' > /tmp/sever; newns /bin/grep ' n=' /dev/tapestry/layout > /dev/null\n"
+bar_ended Ok "newns gives no live /dev/tapestry, or its layout shows no container"
+type "tee /dev/tapestry/surface/new < /tmp/sever; while (1) { try { newns /bin/grep ' n=' /dev/tapestry/layout > /dev/null; break } catch { sleep 0.02 } }; newns /bin/tee /dev/tapestry/surface/new < /tmp/sever\n"
+# Lines from the dying compositors, the keeper, the console and the session. Only what
+# follows the last death counts: a lost transport and a keeper's restart each empty the
+# set, and the session's own `gone` takes back what the session had said.
+set want {session asked bound mounted console bar}
+set severs 0
+set restarts 0
+set back 0
+set seen {}
+while {$severs < 2 || $restarts < 2 || [llength $seen] < [llength $want]} {
+    lc_within 60 {
+        -re {test-gpu-sever: the transport [^\r\n]*[\r\n]|halcyond: compositor gone; session re-attaching|warden: compositor (-> restart [0-9]+/[0-9]+|gave up)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ lost\)|halcyond: the compositor did not come back|halcyond: [0-9]+ terminals asked to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: /dev/tapestry mounted again|halcyond: tile [0-9]+ has no pane[^\r\n]*[\r\n]|aurora: console re-attached [0-9]+x[0-9]+ cells|halcyond: status bar [^\r\n]*running false panes [0-9]+|halcyond: session logout|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*"                 { lc_extinction_fail "kernel extinction while the compositor died twice" }
+                "*and the gpu client latched*"  { incr severs; set seen {} }
+                "*compositor gone*"             { set seen [lsearch -all -inline -exact $seen console] }
+                "*compositor -> restart *"      { incr restarts; set seen {} }
+                "*re-attached (3 tile(s), 0 l*" { set k session; if {$severs < 2} { incr back } }
+                "*: 3 terminals asked*"         { set k asked }
+                "*bindings=3"                   { if {"asked" in $seen} { set k bound } }
+                "*bindings=*"                   { }
+                "*tapestry mounted again"       { set k mounted }
+                "*console re-attached*"         { set k console }
+                "*status bar *"                 {
+                    if {"session" in $seen && [string match "*panes 3" $m]} {
+                        set k bar
+                        regexp { condition (\w+) } $m -> shown
+                    }
+                }
+                default                         { lc_fail "the second restart went wrong ($severs deaths, seen since: $seen): $m" }
+            }
+            if {$k ne "" && $k ni $seen} { lappend seen $k }
+        }
+        timeout { lc_fail "two deaths in a row: the restart stopped short after $severs deaths and $restarts restarts: saw {$seen} of {$want} (60s without another line)" }
+        eof { lc_fail "unexpected EOF while the compositor died twice" }
+    }
+}
+if {$severs != 2} { lc_fail "the compositor died $severs times, not twice" }
+if {$shown eq "Ok"} {
+    type "false\n"
+    bar_ended Err "the terminal that outlived two deaths runs no command"
+}
+type "stat /srv/tapestry\n"
+bar_ended Ok "the terminal that outlived two deaths runs no command, or /srv/tapestry is not posted again"
+lc_step "two deaths in a row, the second [expr {$back ? "after the session had re-attached" : "before the session's rebuild was done"}]: three tiles came back, none lost"
+
+set out ""
+for {set press 1} {$press <= 6 && $out eq ""} {incr press} {
+    after 1500
+    key "meta_l+shift+q"
+    lc_within 8 {
+        -re {halcyond: session logout \(code (\d+)\)} { set out $expect_out(1,string) }
+        -re {EXTINCTION:} { lc_extinction_fail "the session's logout" }
+        timeout {}
+        eof { lc_fail "EOF at the session's logout" }
+    }
+}
+if {$out eq ""} { lc_fail "six Super+Shift+Q and the session did not log out" }
+if {$out ne "0"} { lc_fail "the session logged out with code $out" }
+lc_within 90 {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "after the logout" }
+    timeout { lc_fail "the login prompt did not return after the logout" }
+    eof { lc_fail "EOF after the logout" }
+}
+lc_pass "session restart: two tiles and their terminals outlived the compositor, a terminal opened after it reads the new one's /dev/tapestry, three tiles outlived two deaths in a row, and the logout returned to the login prompt"
+lc_quit

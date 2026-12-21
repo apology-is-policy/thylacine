@@ -1469,12 +1469,20 @@ fn serve_owner(
             let pending = shared.seat.lock().take();
             if let Some((e, setup)) = pending {
                 if relink.may_install(e, epoch) {
-                    // Reserved on a live coordinator: a lane that cannot
-                    // join owes it, so this error ends the process.
-                    let link = crate::session_seat::Link::new(setup, shared.principal)?;
-                    shared.may_owe.store(link.may_owe(), core::sync::atomic::Ordering::Release);
-                    seat = Some(link);
                     relink.installed(e);
+                    match crate::session_seat::Link::new(setup, shared.principal) {
+                        Ok(link) => {
+                            shared.may_owe.store(link.may_owe(), core::sync::atomic::Ordering::Release);
+                            seat = Some(link);
+                        }
+                        // Reserved on its coordinator, so a lane that cannot
+                        // join owes it, as one that failed: the verdict says
+                        // whether that coordinator died too.
+                        Err(_) => {
+                            shared.may_owe.store(true, core::sync::atomic::Ordering::Release);
+                            relink.failed(libthyla_rs::time::monotonic_ns());
+                        }
+                    }
                 } else if e == epoch {
                     // A verdict is owed first; keep the setup for after it.
                     *shared.seat.lock() = Some((e, setup));

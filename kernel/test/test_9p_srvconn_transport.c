@@ -868,6 +868,124 @@ void test_9p_srvconn_transport_transport_err_posts_eio_cqe(void) {
     cleanup_byte_mode_pair(server, client, conn_h);
 }
 
+// I-29: the death's reason does not depend on who meets it. A server's going
+// tears both rings at once, so a send can take the client's lock before the
+// reader reads the EOF; whichever does, every op in flight completes with
+// -ENODEV. Nothing here pumps the reader after the teardown: the send is the
+// first to meet the death.
+struct sc_met {
+    bool first_done;        // the op in flight before the death completed
+    s32  first, second;     // its result, and the later async op's
+    int  send_rc;           // what the meeting call itself returned
+    u32  cqes;
+};
+
+static struct sc_async_op g_sc_async2;
+
+static int sc_submit_fsync(struct sc_async_op *op, struct Loom *l, u64 user_data) {
+    static u32 root_fid;    // 0, the attach-bound fid
+    op->loom        = l;
+    op->user_data   = user_data;
+    op->last_result = 0x7fffffff;
+    op->completed   = false;
+    op->rpc.on_complete = sc_async_on_complete;
+    return p9_client_submit_async(fx_sc_client(), &op->rpc, sc_build_fsync, &root_fid);
+}
+
+// -1 when the rig did not come up. Everything is released before it returns.
+static int sc_meet_a_torn_conn(bool async, struct sc_met *m) {
+    srv_registry_reset();
+    struct Proc *server = NULL, *client = NULL;
+    int svc_h = -1, conn_h = -1;
+    struct SrvConn *cn = open_byte_mode_pair(&server, &client, &svc_h, &conn_h);
+    if (!cn) return -1;
+    struct p9_srvconn_transport st;
+    struct p9_transport_ops ops;
+    int up = sc_open_handshaked(cn, &st, &ops);
+    struct Loom *l = loom_create(8, 16, false);
+    if (up == 0 && l) {
+        struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+        up = sc_submit_fsync(&g_sc_async, l, 0xF1F1ULL);
+        srvconn_teardown(cn);
+        g_sc_async2.last_result = 0x7fffffff;
+        m->send_rc = async ? sc_submit_fsync(&g_sc_async2, l, 0xF2F2ULL)
+                           : p9_client_fsync(fx_sc_client(), 0, 0);
+        m->first_done = g_sc_async.completed;
+        m->first      = g_sc_async.last_result;
+        m->second     = g_sc_async2.last_result;
+        m->cqes       = h->cq_tail;
+    }
+    p9_client_destroy(fx_sc_client());
+    (void)ops.close(ops.ctx);
+    p9_srvconn_transport_destroy(&st);
+    if (l) loom_unref(l); else up = -1;
+    cleanup_byte_mode_pair(server, client, conn_h);
+    return up;
+}
+
+void test_9p_srvconn_transport_sender_meets_the_gone_server_async(void) {
+    struct sc_met m = { 0 };
+    TEST_EXPECT_EQ(sc_meet_a_torn_conn(true, &m), 0, "a session with an op in flight, then torn");
+    TEST_ASSERT(m.first_done, "the send that met the death ended the op in flight");
+    TEST_EXPECT_EQ((u64)(s64)m.first, (u64)(s64)(-P9_E_NODEV),
+        "a death an async send meets first is device-gone");
+    TEST_EXPECT_EQ((u64)(s64)m.second, (u64)(s64)(-P9_E_NODEV), "and the send's own op says so too");
+    TEST_EXPECT_EQ((u64)m.cqes, 2ULL, "one completion each");
+}
+
+void test_9p_srvconn_transport_sender_meets_the_gone_server_sync(void) {
+    struct sc_met m = { 0 };
+    TEST_EXPECT_EQ(sc_meet_a_torn_conn(false, &m), 0, "a session with an op in flight, then torn");
+    TEST_ASSERT(m.first_done, "the call that met the death ended the op in flight");
+    TEST_EXPECT_EQ((u64)(s64)m.first, (u64)(s64)(-P9_E_NODEV),
+        "a death a synchronous call meets first is device-gone");
+    TEST_EXPECT_EQ((u64)(s64)m.send_rc, (u64)(s64)(-P9_E_IO), "the call itself returns -EIO, as ever");
+    TEST_EXPECT_EQ((u64)m.cqes, 1ULL, "one completion");
+}
+
+// An op submitted after the death answers with the death's reason, so a ring
+// that had nothing in flight still learns it. The stream's own fault is the
+// control, and a second death does not rename the first.
+void test_9p_srvconn_transport_late_submit_answers_the_reason(void) {
+    s32 late[2] = { 0, 0 }, renamed = 0;
+    int up[2] = { -1, -1 };
+    for (int broke = 0; broke < 2; broke++) {
+        srv_registry_reset();
+        struct Proc *server = NULL, *client = NULL;
+        int svc_h = -1, conn_h = -1;
+        struct SrvConn *cn = open_byte_mode_pair(&server, &client, &svc_h, &conn_h);
+        if (!cn) break;
+        struct p9_srvconn_transport st;
+        struct p9_transport_ops ops;
+        int rc = sc_open_handshaked(cn, &st, &ops);
+        struct Loom *l = loom_create(8, 16, false);
+        if (rc == 0 && l) {
+            const u8 bad[P9_HDR_LEN] = { 3, 0, 0, 0, P9_RFSYNC, 0, 0 };   // size 3 < header
+            if (broke) (void)srvconn_server_send(cn, bad, (long)sizeof(bad));
+            else       srvconn_teardown(cn);
+            rc = p9_client_reader_pump_ready(fx_sc_client()) == (int)P9_PUMP_DEAD ? 0 : -1;
+            (void)sc_submit_fsync(&g_sc_async, l, 0xF3F3ULL);
+            late[broke] = g_sc_async.last_result;
+            if (broke) {
+                p9_client_mark_devgone(fx_sc_client());
+                (void)sc_submit_fsync(&g_sc_async, l, 0xF4F4ULL);
+                renamed = g_sc_async.last_result;
+            }
+        }
+        up[broke] = l ? rc : -1;
+        p9_client_destroy(fx_sc_client());
+        (void)ops.close(ops.ctx);
+        p9_srvconn_transport_destroy(&st);
+        if (l) loom_unref(l);
+        cleanup_byte_mode_pair(server, client, conn_h);
+    }
+    TEST_EXPECT_EQ(up[0], 0, "a session whose server went, with nothing in flight");
+    TEST_EXPECT_EQ(up[1], 0, "a session whose stream broke");
+    TEST_EXPECT_EQ((u64)(s64)late[0], (u64)(s64)(-P9_E_NODEV), "an op after the server went is device-gone");
+    TEST_EXPECT_EQ((u64)(s64)late[1], (u64)(s64)(-P9_E_IO), "control: an op after a broken stream is -EIO");
+    TEST_EXPECT_EQ((u64)(s64)renamed, (u64)(s64)(-P9_E_IO), "a second death leaves the first's reason");
+}
+
 // ARCH 21.10, "A death hangs up": over a /srv connection the hangup is the
 // conn's teardown, so the server learns of the death now, not at the mount's
 // last close. The death is the explicit one -- no transport traffic decides
