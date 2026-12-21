@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 15:20Z-16:01Z): round 31's report in, every finding fixed in a draft, nothing installed
+
+- **The round is dirty: 7 P2 and 10 P3 (Opus 5.5 throughout), and the newest code is where it broke.** Beside the four misses that stopped
+  the chain it found the widest one last: a pointer to a struct, union or enum body in a parameter or a macro's argument
+  (`u32 w(volatile struct ra { u32 a; } *hp)`), named nowhere since I deleted the pattern that read it as told by no row. A guard no test
+  tells is not a dead guard; it was the test that was missing (S29-229).
+- **The draft (patches 32a to 32f, `work/nov03-mm1/r19-live/wit38/build63.sh`) answers S29-210 to S29-235.** Three older misses went with
+  them: a star after a macro that ends in a cast (`HI *(p - 1)`, S29-230), a cast to a pointer to volatile given to a yielding macro
+  (S29-231) and an `&` handed to a call an expansion forms (S29-225). Measured on the draft before the last cleanup: 3633 of 3636
+  self-test cases as expected (one false red accepted under the walk's new rule, one listed gap now caught, one refused shape that no longer
+  counts twice), the kernel tree at 0 errors, and the reviewer's own fuzzers at 0 new misses and 0 new false reds over about 600 units.
+- **Half of the gate's run time was one function.** `joined()` ran 32 million times over the tree, every file reading every header's macros
+  again; read once per body the text legs take 81 s of processor time against 101 s.
+- **My comparison harness was slow for a reason of its own:** each probe re-read the checker's whole source for the refresh-order check.
+  Without it 301 shapes on four checkers take 16 s, and 5,800 shapes a few minutes, so a candidate can now be compared with the installed
+  gate shape by shape before a review instead of after one.
+- **Open:** rows and arms for the batch (131 new arms running), the docstring's sentences, the full chain, the close of rounds 29 to 31.
+
 ## 2026-12-21 (corona, 14:40Z-15:18Z): round 31 beside the chain; the candidate missed what the installed gate catches, so it was not installed
 
 - **The chain ran 33 minutes and was stopped on purpose.** chain54 on cand61 (md5 88389c21) passed its self-test (3632 cases), read the
