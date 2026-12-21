@@ -22,6 +22,35 @@ needed the operator.
 
 
 ---
+## 2026-12-21 20:19Z to 20:39Z: a tolerance that hung on an order nobody had modelled
+
+**The five-disk fix holds only because of the order the open writes in, and the model did not say
+so.** TLC broke the no-stuck property with one fixed pair of failing disks (run 50889297771,
+`quorum_ex5_dead_cross`): an open levelled the older tree onto the disks that held nothing of the
+gen, left the rival final its two holders, and the next open, one disk short, took that final. Two
+claims of two trees followed, which nothing tells apart. The code never writes in that order:
+`write_ub_to_all_devices` goes first over the disks that hold another content
+(`stm_sb_ub_slot_class`), which the pool fix before this one introduced for a reason of its own. The
+slot search had the order in it and found nothing; the model let any disk come next. The cut start
+was wrong in the same way: a claim beside two finals, where the code's claim goes over one of them.
+The order is in the model now (`RivalsFirst`), the start is the state two crashes leave, and each
+kind of failing pair has a config (ex, 2d07ef4c). Not proven yet: the pairs are running.
+
+**Two more controls stopped controlling, for a reason that can be written down.** With the settled
+tie, `roster_nopoison_buggy` has no verdict in 900 s and `quorum_unseen_buggy` ends clean in 105,801
+states. In the first, the roster whose refusal the poison acts on no longer refuses. In the second,
+the model hides no disk's newest slot, so the disks that moved on hold one tree and keep the open at
+their gen. Each refutes a pick from before the rule and now says so (61bc18e8, 4db17de5). Both came
+from running every control again after the rule changed, not from reading them.
+
+**SQLite, read ahead while the CI queues.** 3.55.0 replaces the pin of November. Its own configure
+and Makefile cross-build against our libc, so the port need not copy upstream's option lists. Read
+in WebKit at the pin: the core API only, and the one place that opens a database on the side skips
+those already open, so the voted EXCLUSIVE mode costs it nothing. The first half is committed
+(cae94049a): the test list read from `main.mk`, the patch that starts `mptester`'s clients without a
+shell, and the test the decision owes, which fails against the wrong library.
+
+---
 ## 2026-12-21 19:40Z to 20:15Z: three controls that no longer controlled
 
 **The pool fix did not land: its last CI job came back red** (61 of 62 green, run 50872657230).
