@@ -62,7 +62,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-16
+updated: 2026-12-21
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -104,7 +104,11 @@ route (same token, new incarnation: `Routes::rekeyed`) and drops every
 terminal host's binding, the lane re-joins (`rejoin`, before the first
 present), each tile's host is asked to bind afresh (vote M101, below), and
 scale, motion, theme and each tile's last status are said again. `closed` and `opened` are cleared: the old pane ids mean nothing to the
-new compositor. halcyond holds no key state (`map_key` drops a release), so no
+new compositor. Last, with a tile left to serve, `mount_tapestry` mounts `/srv/tapestry` at
+`/dev/tapestry` again in halcyond's own namespace (vote M106, COMPOSITOR-SUPERVISION section
+10 item 7), which every terminal spawned from then on copies; the mount [[sub-newns]] made at
+login names the dead compositor, and terminals already running keep it. It says `halcyond:
+/dev/tapestry mounted again`, or why not, and a failure ends nothing. halcyond holds no key state (`map_key` drops a release), so no
 key is held across the gap. An undeclared session cannot switch workspaces and
 rebuilds only the one it lands on. Two readings of the votes, flagged for the
 audit: a pane holding no tile is not rebuilt, and a tile moved to a workspace

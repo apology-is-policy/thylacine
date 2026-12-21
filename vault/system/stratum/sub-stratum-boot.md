@@ -12,7 +12,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-11-16
+updated: 2026-12-21
 ---
 ## Session factory handoff
 
@@ -434,12 +434,11 @@ flags 0 for the same reason.
 authority lives.** This is the newest rule in the sequence and it arrived as a
 P1, so it is worth stating before the carry list rather than after.
 
-The compositor daemon posts two services. joey mounts one of them globally and
-deliberately does not mount the other:
+The compositor daemon posts two services, and joey leaves neither mounted:
 
 | service | mounted at boot | why |
 |---|---|---|
-| the compositor tree | **yes**, onto `/dev/tapestry` | a shared tree is what it is for |
+| the compositor tree | **only for joey's check**, at `/dev/tapestry`, then unmounted | a mount is one of the compositor's eight connections and names the compositor of its day, so each login makes its own ([[sub-newns]], votes M104 and M105) |
 | the GPU seam | **no** — posted only | its authority is *per-connection* |
 
 The GPU seam's entire authority model keys on the connection: the owning
@@ -461,6 +460,10 @@ holds no standing connection to the seam afterwards, because a second listener
 sharing the daemon's connection pool had already starved the compositor's own
 listener once (eight opens against an eight-slot pool), which is now bounded by
 a per-root budget.
+
+The unmount comes before the first program joey starts after the check, because a child copies
+the namespace and would keep the mount's connection. Until 2026-12-21 the mount stayed, every
+login inherited it, and after a compositor restart it named the dead one everywhere.
 
 So the init program's mount question is not "carry it or lose it" but **"should
 this tree be global at all?"** — and the answer is no whenever the served tree's

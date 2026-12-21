@@ -870,13 +870,14 @@ impl Driver for Tapestryd {
                 if !ok {
                     let mut c = conns.remove(i);
                     c.teardown(&mut self.comp);
-                    // H-4b-2: on the LAST conn of a real user principal, reap
+                    // H-4b-2: once no conn of a real user principal that has
+                    // acted is left (a login's mount alone has not), reap
                     // its empty layout scaffolding (occupied tiles are already
                     // gone via teardown's retire_conn). `conns` no longer holds
                     // `c`, so this scans only the survivors; reap_session_empties
                     // itself no-ops for the environment / system / unknown.
                     let gone_principal = c.peer_principal();
-                    if conns.iter().all(|o| o.peer_principal() != gone_principal) {
+                    if !conns.iter().any(|o| o.holds_layout_of(gone_principal)) {
                         self.comp.reap_session_empties(gone_principal);
                     }
                     unsafe { t_close(c.raw_fd()) };
@@ -1009,13 +1010,14 @@ impl Driver for Tapestryd {
                 {
                     let mut c = conns.remove(i);
                     c.teardown(&mut self.comp);
-                    // H-4b-2: on the LAST conn of a real user principal, reap
+                    // H-4b-2: once no conn of a real user principal that has
+                    // acted is left (a login's mount alone has not), reap
                     // its empty layout scaffolding (occupied tiles are already
                     // gone via teardown's retire_conn). `conns` no longer holds
                     // `c`, so this scans only the survivors; reap_session_empties
                     // itself no-ops for the environment / system / unknown.
                     let gone_principal = c.peer_principal();
-                    if conns.iter().all(|o| o.peer_principal() != gone_principal) {
+                    if !conns.iter().any(|o| o.holds_layout_of(gone_principal)) {
                         self.comp.reap_session_empties(gone_principal);
                     }
                     unsafe { t_close(c.raw_fd()) };

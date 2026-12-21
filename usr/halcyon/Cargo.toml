@@ -5,7 +5,7 @@
 # the D decision): the save/restore authority is the user's own -- no CAP, no
 # SPAWN_PERM, no server verb. Split like nora: a pure LIB (arg dispatch +
 # name validation + session-path building, host-tested) plus a thin BIN
-# (src/main.rs: the /dev/tapestry walk + the durable write, behind `backend`).
+# (src/main.rs: the /srv/tapestry walk + the durable write, behind `backend`).
 #
 # Build (device):  cargo build -p halcyon         (backend on -> bin compiles)
 # Host-test (lib): cargo test -p halcyon --no-default-features --lib \
@@ -36,7 +36,7 @@ default = ["backend"]
 backend = ["dep:libthyla-rs"]
 
 [dependencies]
-# libthyla-rs gates behind `backend`: only the bin (the /dev/tapestry walk +
+# libthyla-rs gates behind `backend`: only the bin (the /srv/tapestry walk +
 # the durable write) needs it; the pure lib compiles clean on the host
 # without it. libhalcyon is pure no_std (host-tested itself) and carries the
 # tag helpers the lib re-exports, so it is unconditional.

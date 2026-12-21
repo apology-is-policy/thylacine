@@ -141,6 +141,36 @@ shown, in any profile, whether or not a session is running. Nothing changes on
 the screen, and `tapestryd` reports `chord close refused` on the serial
 console. The login prompt stays, and the next login starts a session as usual.
 
+### When the display server restarts
+
+The display is owned by `tapestryd`, the system's display server. If it stops
+because of a fault, the system starts it again and the session continues. The
+screen shows a plain field for a moment, and then the tiles return to their
+places with their programs still running, their history kept, and the output
+produced in the meantime added to it. No action is needed. The tiles of the
+other workspaces return as they were when their workspace was last shown. A
+tile for which no pane can be made is ended together with its program, and the
+bottom rail then reports `TILES LOST IN THE COMPOSITOR RESTART`.
+
+A graphical program such as `gallery` or DOSBox-X opens its window again on the
+new server, which may put it in a different pane. A program that draws through
+Vulkan loses its graphics device instead; `vkquake` then exits and has to be
+started again.
+
+The display server also presents itself as files, which each login mounts at
+`/dev/tapestry`. A shell that was running before the restart keeps the mount of
+the server that stopped, so `cat /dev/tapestry/ctl` fails there; open a new tile
+or, on a console login, log in again to have a working one. `halcyon layout
+save` and `halcyon layout restore` make a connection of their own and work in
+every shell.
+
+A display server that keeps failing is started again three times, and a run of
+60 seconds clears the count. After the last failure the display keeps showing
+the plain field, and the serial console reports `warden: compositor gave up`.
+The session waits for the server for at most 159 seconds and then ends. The
+serial console still accepts logins, and restarting the machine brings the
+display back.
+
 ### Use workspaces
 
 A workspace is a separate arrangement of tiles, of which the display shows one
@@ -474,6 +504,29 @@ When the session ends, `tapestryd` closes the marked panes and displays
 workspace 1, and the other workspaces, now empty, are removed. The
 login prompt is therefore shown, and receives the keys, whichever workspace the
 session ended on.
+
+### Restarting the display server
+
+`warden`, the program that starts the device drivers, also starts `tapestryd`
+and waits for it. When `tapestryd` fails, `warden` starts another after a short
+delay, which grows with each failure. `lictor`, which owns the graphics device
+itself, releases everything the failed server held on the device, shows the
+plain field, and admits the new server once the kernel names it as the
+display's compositor.
+
+The session compositor keeps what a restart must not lose: the terminals, their
+transcripts and a copy of each workspace's arrangement as it was last shown.
+Only the pixels belonged to the display server. While the server is gone, the
+session compositor continues to read its terminals, so that no program stops on
+a full terminal, and it draws nothing. Once the new server accepts it, it builds
+each workspace again from its copy, gives every tile a new surface, and draws
+the tiles from their transcripts.
+
+A mount belongs to the namespace in which it was made and names the server that
+answered at that time. The session compositor mounts the new server at
+`/dev/tapestry` in its own namespace, which each terminal started afterwards
+copies. A program that is already running has its own copy, which nothing
+outside the program changes, and therefore keeps the mount of the old server.
 
 ### Profiles
 

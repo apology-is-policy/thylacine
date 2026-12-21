@@ -1078,7 +1078,7 @@ impl Surface {
     /// cfg-3: write one global-ctl command on THIS connection. The
     /// apply-authority gate checks the CONN's kernel-stamped peer, so an
     /// authority verb (`mode ...`) must ride the caller's own conn --
-    /// never the shared /dev/tapestry mount, whose peer is the mounter.
+    /// never a /dev/tapestry mount, whose peer is the mounter.
     /// Opens ctl per write (authority writes are rare).
     pub fn global_ctl(&self, cmd: &str) -> Result<(), TapError> {
         self.global_ctl_once(cmd).map_err(|e| self.ring.verdict(e))

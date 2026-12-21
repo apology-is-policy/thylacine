@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-10
+updated: 2026-12-21
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -821,7 +821,7 @@ slice reference would be redundant indirection.
 connection that minted it. Every client attaches its own session — open=
 connect on `/srv/tapestry` mints a fresh SrvConn and dev9p session per
 opener — so connection *is* client session. Procs that deliberately
-*share* a session (fd inheritance, or ops through the shared boot mount)
+*share* a session (fd inheritance, or ops through a login's `/dev/tapestry` mount)
 share its surfaces: the Plan 9 shared-mount semantic, capability-coherent
 because the session **is** the capability.
 
@@ -1435,7 +1435,8 @@ page budget does not bound it), 8 connections, 32 fids, a 128-entry
 per-surface event queue, 64 rects per present.
 
 The 8 connections are one pool over both roots (`MAX_CONNS`), of which at most
-4 are warp (`MAX_WARP_CONNS`). A connect at a full pool is accepted and closed
+4 are warp (`MAX_WARP_CONNS`). Each login's `/dev/tapestry` mount ([[sub-newns]])
+holds one until the last process with its namespace ends. A connect at a full pool is accepted and closed
 at once, so the client sees EOF instead of waiting on the kernel's handshake
 deadline; a warp connect at a spent warp budget waits, because that listener is
 not polled. Both are said on the console in every build, each at powers of two
@@ -2104,14 +2105,21 @@ side (docs/reference/150/151); the tapestryd half is the reservation + the menu
 authority checks' `Session(p)` arms admitting the declared session.
 
 **The reap.** `reap_session_empties(principal)` closes a departed session's
-empty scaffolding when the principal's LAST live conn is gone. `retire_conn`
+empty scaffolding when the principal's last live conn that has acted is gone:
+one that has created a surface or landed a layout or pane write (`Conn.acted`,
+asked through `holds_layout_of`). A login's `/dev/tapestry` mount is a conn of its
+user until logout and usually only reads, so counting it would put the reap off
+until then (vote M104). A program that has connected but created nothing does not
+count either: if the restore tool gives up on it and exits, its leaf closes, its
+claim goes unmatched and its surface takes the focus placement, as one that
+connects after the tool exits always has. `retire_conn`
 (at teardown) already closed the dying conn's OCCUPIED leaves (`retire` closes
 each retired surface's hosting leaf), so the reap only touches leftover empty
 leaves stamped with that principal -- never another principal's tiles, never
 the environment's (owner 0). The root never leaves; a reaped root-leaf is
 handed back to the environment. Main's TWO conn-removal sites do the last-conn
 check: `conns.remove(i)` first (so `conns` holds only the survivors), then
-`conns.iter().all(|o| o.peer_principal() != gone)` -> reap. The guard rejects
+`!conns.iter().any(|o| o.holds_layout_of(gone))` -> reap. The guard rejects
 the sentinels, so a system/renderer/unknown death no-ops.
 
 REGRESSION-SAFE by construction: a single-process user is unchanged (stripes

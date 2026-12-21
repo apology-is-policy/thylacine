@@ -13808,13 +13808,16 @@ static int joey_main(void) {
 #endif /* THYLA_BOOT_PROBES (the PTY-2a-2 round-trip + the 2e openpty E2E + the PTY-3 pouch probe + the PTY-4 jc E2E) */
     }
 
-    // === G-3: mount /dev/tapestry + spawn the compositor's first client ===
+    // === G-3: check the /dev/tapestry mount + spawn the compositor's first client ===
     // tapestryd is WARDEN-spawned (persistent, gather-bound to the GPU +
     // keyboard PCI functions) long before this point; joey's job is the V4
     // mount (the /net idiom: /srv/tapestry absence is environment-dependent
     // -- THYLACINE_NO_GPU boots have no GPU function -- so absent is SOFT;
     // a mount error on a present service is FATAL) and the demo client.
     // The mount point is devdev's synthetic tapestry child (the pts shape).
+    // joey's mount is for this check only: each login makes its own (newns,
+    // votes M104 and M105), because a mount holds one of the compositor's
+    // few connections and names the compositor of its day.
     // tapestry-demo is spawn-and-leave: it must OUTLIVE the probe ladder --
     // its presented surface is what the host-side per-boot pattern gate
     // (tools/screendump.sh -v in tools/test.sh) verifies, and the RW-7
@@ -13862,6 +13865,12 @@ static int joey_main(void) {
                 t_putstr(")\n");
             }
 #endif
+            // Before the first spawn below: a child would keep its own copy of
+            // the mount, and the connection with it.
+            if (t_unmount("/dev/tapestry", 13) != 0) {
+                t_putstr("joey: t_unmount(/dev/tapestry) FAILED\n");
+                return 1;
+            }
 
             // G-4: the resident boot presenter -- the console renderer
             // (the fbcon). Spawned WITH T_SPAWN_PERM_CONSOLE_RENDERER

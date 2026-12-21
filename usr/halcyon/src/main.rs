@@ -1,8 +1,8 @@
 // halcyon (the binary) -- the syscalling half of the session tool (H-4a-2
 // save; H-4b-3b restore).
 //
-// `halcyon layout save <name>` reads the live compositor tree from
-// /dev/tapestry (the `layout` dump + each leaf's `pane/<id>/tag` +
+// `halcyon layout save <name>` reads the live compositor tree on its own
+// /srv/tapestry session (the `layout` dump + each leaf's `pane/<id>/tag` +
 // `pane/<id>/owner`), folds it into a libhalcyon::layout tree -- marking every
 // tile that is not this session's as `env` -- serializes it to
 // `halcyon-layout v1`, and writes it durably into the SESSION tier
@@ -23,10 +23,11 @@
 // opaque cookie). The tool then waits for the programs to host and replays
 // the saved focus.
 //
-// The restore drives /srv/tapestry directly, never the shared /dev/tapestry
-// mount: the mount's peer is the mounter (joey), so a mutation through it
-// would be judged as joey's, not this session's. Reads are ungated, so the
-// save side may use either.
+// Both sides open /srv/tapestry themselves, never the /dev/tapestry mount.
+// The mount is one connection the whole login shares, and the leaves a restore
+// splits are reserved to the connection that split them; and a shell that was
+// running when the compositor restarted has a mount naming the dead one
+// (docs/COMPOSITOR-SUPERVISION.md 10).
 //
 // All decision logic (dispatch, name validation, path building, the restore
 // plan) lives in pure, host-tested libs; this file is I/O only.
@@ -55,6 +56,7 @@ use libhalcyon::instrument;
 use libhalcyon::theme;
 use libthyla_rs::err::{Error, Result};
 use libthyla_rs::fs::{self, File};
+use libthyla_rs::handle::Rights;
 use libthyla_rs::io::{self, Write};
 use libthyla_rs::process::Command;
 use libthyla_rs::time::{sleep, Duration};
@@ -63,7 +65,6 @@ use libthyla_rs::{
     T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 
-const TAPESTRY_LAYOUT: &str = "/dev/tapestry/layout";
 const TAPESTRY_SRV: &str = "/srv/tapestry";
 /// The compositor tree dump is a few KB; cap generously against a runaway file.
 const LAYOUT_READ_CAP: usize = 128 * 1024;
@@ -446,18 +447,22 @@ fn layout_save(name: &str) -> i64 {
         None => return 1,
     };
 
+    let Some(tap) = Tap::open() else {
+        eprintln!("halcyon: no compositor at {}", TAPESTRY_SRV);
+        return 1;
+    };
     // The compositor tree dump. The offset-0 read snaps a consistent tree
     // (server-side), so a mutation cannot straddle the read.
-    let render = match read_capped(TAPESTRY_LAYOUT, LAYOUT_READ_CAP) {
+    let render = match tap.read_capped("layout", LAYOUT_READ_CAP) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(s) => s,
             Err(_) => {
-                eprintln!("halcyon: {}: not valid UTF-8", TAPESTRY_LAYOUT);
+                eprintln!("halcyon: {}/layout: not valid UTF-8", TAPESTRY_SRV);
                 return 1;
             }
         },
         Err(e) => {
-            eprintln!("halcyon: {}: {}", TAPESTRY_LAYOUT, e);
+            eprintln!("halcyon: {}/layout: {}", TAPESTRY_SRV, e);
             return 1;
         }
     };
@@ -465,7 +470,8 @@ fn layout_save(name: &str) -> i64 {
     // Fold it into a layout tree: each leaf's tag from pane/<id>/tag, and
     // its env marker from pane/<id>/owner against this process's principal.
     let me = identity::uid();
-    let tree = match layout::from_render_text(&render, |id| (read_tag(id), is_env_tile(id, me))) {
+    let leaf = |id| (read_tag(&tap, id), is_env_tile(&tap, id, me));
+    let tree = match layout::from_render_text(&render, leaf) {
         Ok(t) => t,
         Err(_) => {
             eprintln!("halcyon: could not parse the compositor layout");
@@ -490,9 +496,8 @@ fn layout_save(name: &str) -> i64 {
 /// Resolve a leaf pane's tag (its command line) from `pane/<id>/tag`.
 /// Fail-soft: any read/UTF-8 failure yields an empty tag, so a save never
 /// aborts on one unreadable leaf -- it becomes an empty placeholder.
-fn read_tag(id: u32) -> String {
-    let path = format!("/dev/tapestry/pane/{}/tag", id);
-    match read_capped(&path, TAG_READ_CAP) {
+fn read_tag(tap: &Tap, id: u32) -> String {
+    match tap.read_capped(&format!("pane/{}/tag", id), TAG_READ_CAP) {
         // The tag file appends exactly one '\n'; strip only the trailing
         // newline(s), never internal/leading bytes (a tag is a command line
         // whose spaces are meaningful).
@@ -509,9 +514,9 @@ fn read_tag(id: u32) -> String {
 /// the owner is not the caller (a real other principal -- the console = SYSTEM,
 /// another user -- OR the unowned principal 0 -- OR unreadable, fail-CLOSED).
 /// Only the caller's OWN tiles are respawned.
-fn is_env_tile(id: u32, me: u32) -> bool {
-    let path = format!("/dev/tapestry/pane/{}/owner", id);
-    let owner = read_capped(&path, 32).ok().and_then(|bytes| {
+fn is_env_tile(tap: &Tap, id: u32, me: u32) -> bool {
+    let owner = tap.read_capped(&format!("pane/{}/owner", id), 32);
+    let owner = owner.ok().and_then(|bytes| {
         core::str::from_utf8(&bytes)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -597,6 +602,17 @@ impl Tap {
     /// negated errno.
     fn open_rel(&self, rel: &str, omode: u32) -> i64 {
         unsafe { t_open(self.root, rel.as_ptr(), rel.len(), omode) }
+    }
+
+    /// Read `rel` to EOF; past `cap` bytes, or on any read error, an error.
+    fn read_capped(&self, rel: &str, cap: usize) -> Result<Vec<u8>> {
+        let fd = self.open_rel(rel, T_OREAD);
+        if fd < 0 {
+            return Err(Error::from(-(fd as i32)));
+        }
+        // SAFETY: a descriptor this call opened for reading; the File owns it.
+        let mut f = unsafe { File::from_raw_fd(fd as i32, Rights::READ) };
+        io::slurp_capped(&mut f, cap)
     }
 
     /// Read `rel` to EOF (capped).

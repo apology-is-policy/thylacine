@@ -2,7 +2,7 @@
 //
 // Argument dispatch, layout-name validation, and session-tier path building --
 // no I/O, no libthyla-rs, no libhalcyon. The binary (src/main.rs) wires these
-// to the /dev/tapestry walk and the durable write. Split off so the decision
+// to the /srv/tapestry walk and the durable write. Split off so the decision
 // logic is host-testable (the bin can only run on aarch64-unknown-none).
 //
 // `#![cfg_attr(not(test), no_std)]`: no_std for the device build, std under

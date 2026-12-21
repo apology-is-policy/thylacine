@@ -39,7 +39,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## The layout dump and the skeleton's executor (December 15, M86 d2)
 
@@ -378,17 +378,18 @@ at and how many systems it listed. `ls-gfx-session` reads both and fails on
   temp file and the list filter share). The session path is
   `<home>/lib/halcyon/layouts/<name>` -- with the leaf constrained this way, no
   `..` or absolute name can escape it.
-- **Save is the aurora durability discipline verbatim.** Read `/dev/tapestry/layout`
-  + each `pane/<id>/tag`, fold through `from_render_text` then `serialize`, and write
+- **Save is the aurora durability discipline verbatim.** Read `layout` + each
+  `pane/<id>/tag` on the tool's own `/srv/tapestry` session (vote M104: a shell's
+  `/dev/tapestry` may name a compositor that died), fold through `from_render_text` then `serialize`, and write
   the SESSION tier with write-tmp, content fsync, atomic rename, then a STRICT
   metadata fsync on the same OWRITE fd (the [[sub-aurora]] `config::save` pattern).
   The device tier (`/lib/halcyon/layouts/`) is halcyond's / the bake's, never the
   tool's.
 - **Restore verifies the plan against the live tree and aborts rather than
   misplace.** The tool runs on its OWN `/srv/tapestry` session -- a
-  `Session(principal)` peer whose splits/tags/claims are judged as the user's (the
-  shared `/dev/tapestry` mount, whose peer is the mounter joey, is used only for
-  reads). It `prune_env`s the tree, drives the build with `skeleton::plan`, binds
+  `Session(principal)` peer whose splits/tags/claims are judged as the user's, and
+  whose split leaves are reserved to its own connection, never the login's shared
+  `/dev/tapestry` mount. It `prune_env`s the tree, drives the build with `skeleton::plan`, binds
   each symbolic ref to a real pane id by diffing the live `layout` dump, and
   **verifies each split's predicted nest/flatten against what the compositor
   actually did** -- a divergence aborts rather than placing a program into the wrong

@@ -44,7 +44,7 @@ use libthyla_rs::io::Write;
 use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    t_getrandom, t_poll, t_read, t_write, TPollFd, T_POLLHUP, T_POLLIN, T_POLLOUT,
+    t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
 };
 use tapestry::{
     DisplayInfo, EventRing, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FOCUS,
@@ -2130,6 +2130,7 @@ pub fn run(home: Option<String>) -> i64 {
                         logout = Some(1);
                         break;
                     }
+                    mount_tapestry();
                 }
                 Err(e) => {
                     if !down.as_mut().is_some_and(|p| p.failed(now)) {
@@ -3480,6 +3481,37 @@ fn attach_once() -> Result<(EventRing, Surface, bool), TapError> {
     let s = Surface::fullscreen_on(&r)?;
     let declared = declared && r.global_ctl("session on").is_ok();
     Ok((r, s, declared))
+}
+
+/// Mount the compositor's tree at /dev/tapestry in this namespace, which each
+/// terminal spawned from now on copies (vote M106). The mount newns made at
+/// login named the compositor that died; terminals already running keep it.
+/// A failure is said and ends nothing.
+fn mount_tapestry() {
+    const SERVICE: &str = "/srv/tapestry";
+    const POINT: &str = "/dev/tapestry";
+    // SAFETY: SVC wrappers over static paths; the mount holds its own
+    // reference to the root, so the descriptor is closed either way.
+    let rc = unsafe {
+        let root = libthyla_rs::t_open(
+            libthyla_rs::T_WALK_OPEN_FROM_ROOT,
+            SERVICE.as_ptr(),
+            SERVICE.len(),
+            libthyla_rs::T_OREAD,
+        );
+        if root < 0 {
+            root
+        } else {
+            let rc = libthyla_rs::t_mount(POINT.as_ptr(), POINT.len(), root, T_MREPL);
+            let _ = libthyla_rs::t_close(root);
+            rc
+        }
+    };
+    if rc < 0 {
+        say!("halcyond: {} not mounted again: {}", POINT, libthyla_rs::err::Error::from(-(rc as i32)));
+    } else {
+        say!("halcyond: {} mounted again", POINT);
+    }
 }
 
 /// What a re-attach made: the new ring and the session's state on it.

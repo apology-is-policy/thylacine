@@ -83,8 +83,8 @@
 // /srv/tapestry mints a fresh SrvConn + dev9p session per opener), so
 // conn == client session; walk/readdir/open/ops all gate on owner_conn +
 // the per-slot generation (the netd net-3d slot-reuse discipline). Procs
-// that deliberately SHARE one session (fd inheritance, or ops through the
-// shared /dev/tapestry boot mount) share its surfaces -- the Plan 9
+// that deliberately SHARE one session (fd inheritance, or ops through a
+// login's /dev/tapestry mount) share its surfaces -- the Plan 9
 // shared-mount semantic, capability-coherent (the session IS the
 // capability).
 //
@@ -9977,7 +9977,8 @@ impl Comp {
     /// leaves -- `retire` closes the leaf that hosted each retired surface.
     /// What survives is the empty leaves the session built (via `split`) but
     /// never hosted -- the restore skeleton. When the principal's LAST live
-    /// conn is gone (main confirms no sibling shares it), those are closed:
+    /// conn that has acted is gone (main asks `holds_layout_of` of the
+    /// survivors), those are closed:
     /// a logged-out user's layout should not persist as dead empty tiles.
     /// Only a real user principal reaches here; the environment's leaves
     /// (owner_principal 0) and other principals' tiles are untouched. The
@@ -16799,6 +16800,10 @@ pub struct Conn {
     peer_principal: u32,
     /// Layout mutations landed in the current service pass.
     layout_verbs: u32,
+    /// Has this conn created a surface or changed the layout? A login's
+    /// /dev/tapestry mount is a conn of its user that lives until logout, so
+    /// the departed-session reap counts only conns that have.
+    acted: bool,
     /// Which tree this conn serves: P_ROOT (/srv/tapestry) or W_ROOT
     /// (/srv/warp) -- set by which listener accepted it (Warp-2c). One Conn
     /// type for both; the qid spaces are disjoint, so a warp conn simply
@@ -16912,6 +16917,7 @@ impl Conn {
             peer_stripes,
             peer_principal,
             layout_verbs: 0,
+            acted: false,
             root,
             version_done: false,
             msize: SRV_MSIZE,
@@ -17562,6 +17568,7 @@ impl Conn {
                 Some(n) => n,
                 None => return self.err(tag, p9::E_NOMEM),
             };
+            self.acted = true;
             let gen = comp.surf(n).unwrap().gen;
             let path = make_surf(n, FK_CTL);
             self.fids[i] = Some(Fid {
@@ -19056,13 +19063,19 @@ impl Conn {
                 .and_then(|s| self.layout_verb_budget().map(|_| s))
                 .and_then(|s| comp.layout_cmd(actor, (self.conn_id, self.peer_stripes), s))
             {
-                Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
+                Ok(()) => {
+                    self.acted = true;
+                    p9::build_rwrite(&mut self.out_buf, tag, a.count)
+                }
                 Err(e) => self.err(tag, e),
             };
         }
         if is_pane(f.path) {
             return match self.pane_write(comp, f.path, a.data) {
-                Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
+                Ok(()) => {
+                    self.acted = true;
+                    p9::build_rwrite(&mut self.out_buf, tag, a.count)
+                }
                 Err(e) => self.err(tag, e),
             };
         }
@@ -19972,11 +19985,16 @@ impl Conn {
         }
     }
 
-    /// This conn's kernel principal (for main's session reap on the last
-    /// conn of a principal). Cached at Conn::new; see the `peer_principal`
-    /// field.
+    /// This conn's kernel principal (for main's session reap). Cached at
+    /// Conn::new; see the `peer_principal` field.
     pub fn peer_principal(&self) -> u32 {
         self.peer_principal
+    }
+
+    /// Does this conn hold off the reap of `principal`'s empty panes? See
+    /// the `acted` field.
+    pub fn holds_layout_of(&self, principal: u32) -> bool {
+        self.acted && self.peer_principal == principal
     }
 
     /// One layout mutation's per-pass budget (see LAYOUT_VERBS_PER_PASS).
