@@ -22,6 +22,44 @@ needed the operator.
 
 
 ---
+## 2026-12-21 20:41Z to 21:37Z: the order was the model's, and the hole was somewhere else
+
+**The entry below is wrong in its title.** The five-disk tolerance does not hang on the order an open
+writes in. Review round 2 of (ex) read what I had not: `write_ub_to_all_devices` writes every device it
+reaches before the next phase starts (Stratum `src/sync/sync.c:1932-1964`), and the model let a phase end
+at a quorum. TLC's trace was a run of the model alone. Checked rather than agreed with: the C++ search
+with devices in slot order, rivals not first, all ten failing pairs of five, none stuck. The model now
+ends an open's phases when every device it reaches took the write, and my order rule is gone.
+
+**The same review found a real hole, one roster change away.** A remove cut by a crash, the old roster's
+claim cut over its final, two more disks gone. Six disks: the old roster's pick takes the final, the new
+one's the claim, each hands the open to the other, and every open refuses for good. Five: the old roster
+answers and the new one's refusal poisons the scan. Not a regression, but the change claimed that
+tolerance. No configuration had shown it because the one that asked the question counted votes as the
+design did, not as the code did.
+
+**The reviewer's fix was a direction, and it was not enough.** I wrote a search that follows the code's
+opens across adds, removes and dead opens (`iw/ex-r3/rosters.cc`), reproduced both forms in a second
+each, and put their rule in: with seven disks and three failing it gave two answers where the old code gave one. The rule that
+came out clean in all 79 fixed failing sets makes every roster's pick judge a content by all the disks
+handed in, and passes over a final short of its quorum where a disk holds a non-final of another roster
+at its gen. Applying it within one roster too was tempting (one rule instead of two) and left twice the
+stuck states when disks fail by turns, so the tie rule stays there.
+
+**Tests that had stopped asking their question.** Three setups needed an open that the new rule rightly
+refuses; two now reach the same state by a dead open, and one asserts the refusal. A fourth printed its
+premise and never asserted it: it had been checking nothing since the step-down. Seven faults planted,
+each caught by the test meant for it, one only after I noticed my own runner printed RED for passes.
+
+**Landed:** Stratum main 37ad1f69, two copies of an uberblock slot in flight at most (eq, eu, ev, ew),
+62 of 62 jobs. **In CI:** the race detector's readers (dq, run 50902058321). **Not landed:** (ex), branch
+d06fc11e: 302 of 305 sync tests passed before the three setups were changed and the changed ones pass; the
+full set has not been run since, and most of its models have no verdict yet. Codeberg is behind.
+
+**The operator's decisions:** pause for the move to Opus 5.6, and delete build output and the worktrees of
+landed fixes from the private Stratum folder (13.7 GB to 3.2 GB; no branch deleted).
+
+---
 ## 2026-12-21 20:19Z to 20:39Z: a tolerance that hung on an order nobody had modelled
 
 **The five-disk fix holds only because of the order the open writes in, and the model did not say
