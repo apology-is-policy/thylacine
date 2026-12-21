@@ -22,6 +22,48 @@ needed the operator.
 
 
 ---
+## 2026-12-21 13:22Z to 13:56Z: a third review; every state of a slot instead of a sample
+
+**The third round found nothing blocking: 0/0/0/5.** Answered in the combined
+tree (Stratum branch `nx`, 0ac93aee; CI run 50813209840). Two were in the test
+runner: with `STM_TEST_NOFORK=1` a process that failed after its test had its
+verdict was printed and not counted, and the run ended 0; and a test of the
+runner's took any inherited descriptor for its own pipe. Both have a test and
+a broken version that fails it.
+
+**A variant that survived.** Of (dp)'s 15 broken versions one passed: the count
+of allocated ranges kept when a reservation goes back. No test read that figure
+after an unreserve; one does now. Its rerun on the Pi is queued, not seen.
+
+**Random walks replaced by all states.** (eq) is the pool that refuses every
+later open after nothing worse than power cuts. Its simulator had made 1.19
+million opens a setting and could only say "none found". `iw/eq/explore.cc`
+names contents and generations canonically, so the space is finite: three
+devices are 91,931 states. Today's order leaves stuck pools (the control);
+writing a claim in two flushed halves, and a reservation half before and half
+after the data barrier, leaves none, at no flush more a commit.
+
+**What it found that the argument had not.** Three cases, each by one fault or
+one absent device: pages a failed fsync leaves read as written and no later
+fsync writes them (the review found this one too); a commit tried again wrote
+the *other* half first; and a device that missed the final let the next be torn
+whole beside older content. The answers: an open flushes and drops the cache
+before it reads; a retry writes the same half; a final goes in halves behind a
+gap. With all three, one device absent, 15,635,633 states: none stuck, none
+mounts a freed tree or an older commit.
+
+**A wrong turn.** The first runs of the explorer reported stuck pools that were
+its own: it dropped generations a cached copy still hid. And "hidden slots
+change nothing" was the same state count with the option on and off, which an
+option never taken gives too: a counter showed 136,478 such opens, none taking
+something else.
+
+**Open.** The code of (eq) is written and has only been type-checked (branch
+`eq`, f4453a5b); its model `specs/ubcopies.tla` is clean on its smallest cfg.
+A pool with a missing device pays one flush a device a commit more. Nothing
+new has landed on Stratum main (c2175cfe).
+
+---
 ## 2026-12-21 13:01Z to 13:20Z: two reviews answered; the page cache again
 
 **Nothing blocking came back.** The test runner and the node lists: 0/0/0/11.
