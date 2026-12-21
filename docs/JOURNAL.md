@@ -1546,6 +1546,44 @@ binary first.
 (known, (ej) + vote 213) and nobody had been told; (el), vote 211's
 issue, is written and dry-run (`c8d4932b`), not landed.
 
+### 2026-12-21 08:49Z to 09:07Z: (ej) -- the fix is to finish what the open leans on; a second defect on Stratum main
+
+**Asking what the candidate did not cover replaced it.** G2 opens
+read-only where the content counts on an unread device, and still writes
+where it counts on one unread slot, which `roster.tla` had no way to
+say. Two C tests and a model with unread slots (`MaxHid`, guided starts
+from the crashed add) showed the slot sticks a pool the same way. The
+rule that covers both was already in the tree for one case: a dead open
+whose gen leans on a lost vote first writes that content to a quorum at
+its own gen, then claims (`DeadLevels`). It is the consensus rule:
+propose again what may have been chosen before going past it. Applied to
+every open that writes (`LevelLeans`), it changes no existing test and
+needs no read-only window, so the choice I was going to put to the
+operator (vote 212) has no losing side left.
+
+**A second defect on main, from two rules that disagree.** The device
+scan takes one copy that settles blank as proof the write never landed;
+the slot read under the pick wanted every copy to settle. So one copy of
+four torn by a power loss made its device a possible vote for two
+contents at one gen. Four devices add a fifth, power lost; the old
+roster's open claims, power lost again with that one copy torn: every
+open refuses, every disk healthy (OPEN-BUGS (en), red in C on
+`c2175cfe`; TLC finds the same crash from the state after the first).
+Now two settled copies are proof, which keeps the case an earlier review
+raised (one blank beside three unreadable on a device that did confirm).
+
+**A test that never went red.** My first test of the freed tree through
+a torn slot passed on every tree, main included: the slot stayed torn,
+so the old roster refused and the dangerous claim was never made. The
+slot has to read again. Rewritten; its red control is running.
+
+With both rules `test_sync_multi` is 137 of 137 on Linux (run
+50764794194, variant g4). Not done: the full-size model runs, CI on
+`914b5a00`, the review, the land. Also done: vote 213 in the docs, vote
+209's five-device search written (`quorum_five.cfg`), `quorum.tla`
+levels too, and (ek), the thirteen models missing from the spec index
+(branch `ek`, not landed).
+
 ### 2026-12-15 18:15Z onward: (ej) round 2 clean; quorum_pick_faults finds the model counted a reservation too loosely
 
 **(ej) review round 2 (on `aaa1c5ca`): 0 P0, 0 P1, 0 P2, 3 P3.** The round-1 fixes
