@@ -70,7 +70,21 @@ machines, 80 runs each: gcc 13 to 17 and 30 to 22, macOS 10 to 13 and 11 to 15,
 clang 39 to 53 and 37 to 51, with more between two machines than between the
 settings. Not landed. The cause is still unknown.
 
-**State of the tree.** On the tree before the last corrections five of the eight suites passed on the Pi (test_bdev 30, test_pool 57, test_bootstrap 53, test_sync 50, test_fs_damage 20; test_fs not finished); test_sb had 2 failures and test_sync_multi at least 1, all three understood and corrected (two pinned the old order or a wrong count, one was real: a copy whose gen belongs in another slot counted as settled); the rerun and 43 broken versions were started, their results not seen.
+**A bug of my own, caught by a count.** A retry that leaves its confirmed half
+alone no longer asked that disk for the data barrier, so file data written
+between the two attempts could have gone down in one flush with the uberblock
+that names it. The new test counted one flush where it wanted two. Fixed; a
+broken version for it is on the list.
+
+**State of the tree.** On the first tree with the new rules all eight suites
+ran: six green (test_fs 297, test_fs_damage 20, test_pool 57,
+test_bootstrap 53, test_sync 50, test_bdev 30), and every power-cut case, the
+three with a slot torn a lap ago among them, had no pool without an answer.
+test_sb failed 2 and test_sync_multi 6: five pinned the old order or a wrong
+count, the retry above was one, and one was a copy whose generation belongs in
+another slot, counted as settled when choosing and not when reading. All
+corrected in 03e1ed31; its suites and 44 broken versions are running, not
+seen.
 
 **Open.** (eq)'s second review, its broken versions for the new rules, the lap
 in the model and its table in the docs; (dq)'s cause; Thylacine's gates.
