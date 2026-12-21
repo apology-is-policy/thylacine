@@ -23,6 +23,40 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 10:47Z-11:34Z): round 30 before the chain; what stands beside a pointer; S29-175..182, a cand61 draft; round 29 not closed
+
+- The workstation is still not mine (Astra's hold ran out at 11:10Z; aux holds it now, to 15:15Z at the latest). `kora`
+  shows FREE on Yap, but neither its LAN address nor its tunnel answers: a free bay is nobody's claim, not a machine that
+  is up.
+- So I turned the order round. Every round so far has found something, and a find makes a new candidate and a new chain.
+  Round 30's reviewer (Opus 5.5 xhigh, same family, background priority, two processes) now reviews cand60 as a file
+  pinned by its md5, before the chain and before any commit; the chain runs once, on what survives. The brief says what has
+  not run, instead of citing legs that do not exist yet.
+- The timing I owed is settled. cand60's text legs over the tree take 80 and 83 s of user CPU, cand59's 85 s in the matching
+  pair. The 220 s of wall time was the machine's load. The first pair misled too: cand59 read 120 s while two probe
+  batteries ran beside it, so only the pair taken alone counts.
+- Beside the review I stated premises again, this time about what may stand next to a pointer. The checker is a text reader
+  that asks "what is before this `*`" and "what follows this name", and it assumed the answer is always a token C sees.
+  Eight answers were wrong, all but the first of them older than this round, and the tree holds none of the shapes:
+  - S29-175 is mine, from this morning: 30o refused `#define DEBUG 1` before a header's `#ifndef DEBUG` / `#define DEBUG 0`.
+    I asked it of my newest refusal first, and the most ordinary idiom I could think of broke it.
+  - S29-179 is the plainest C of the lot. `#define E` and then `E *gp = 1;` was read as declaring a local gp of type E:
+    the store went unreported, and so did every later use in the block. The checker had read it so in every version.
+  - S29-180: `#define FLD ->n` and `sv FLD`. S29-181: `#define DISCARD (void)` and `DISCARD *gp;`. S29-182: `*E gp`.
+    S29-176 and 177: a `_Pragma` and a GNU statement attribute. S29-178: a header included in the middle of a function,
+    refused now, as the checker reads each file at its own file scope.
+- Wrong turns, each caught by a run. The attribute fix did nothing at first: I had patched `prefix_op()`, and the gate for a
+  pointer is `star_on_pointer()`; tracing both forms side by side showed it in one step. My first list of "macros of
+  attributes" was an existing set that also holds a macro of any `__` word, so a type could have passed. The first
+  self-test of the draft lost four older reports, one of them a store: a word empty in one definition and `;` in another
+  was skipped before the `;` was asked. And a set I reused for casts held `__typeof__` for another reason, which made a type
+  macro a dereference.
+- The mutants found dead code again. `mid_declaration()` counted parentheses, and no arm on the counter could be killed: the
+  one question it needs is whether what stands before the #include ends a declaration outside every block. The counter is
+  deleted. Five other survivors got a row in valid C.
+- Open: the draft (wit38/drafts/cand61-draft-k5d.py) has not had a whole self-test, the tree or the chain. Round 30's findings go
+  in first.
+
 ## 2026-12-21 (corona, 09:37Z-10:42Z): the premises stated, seven broken; S29-169..174, cand60; round 29 not closed
 
 - Still queued for the workstation bay. The round 30 brief I was drafting asks its reviewer to "state the premises that
