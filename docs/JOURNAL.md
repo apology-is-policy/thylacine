@@ -22,6 +22,51 @@ needed the operator.
 
 
 ---
+## 2026-12-21 16:28Z to 16:49Z: a question nobody had asked, one disk gone for good
+
+**What the review found, and what asking it properly found.** Round 3 of the
+Stratum pool fix (branch `eq`, a0556d6c) drafted a case on pools of four and
+five: a commit's final torn on the third disk, a second power cut inside the
+next open's claim, then the one disk without the generation dies, and two
+contents can each still be completed. My model and my search had both asked "does
+an open answer" only with every disk there. I gave the search the missing
+question (`iw/eq/explore8.cc`, `DEAD=1`: after every state, does the pick answer
+with one disk gone, read-only at least) and ran it on power cuts alone:
+
+| rule | three disks | four disks |
+|---|---|---|
+| the branch | 80 states refuse every open | 30 |
+| torn slots before two rivals (the cheap cure) | 80 | 0 |
+| finals in halves until a quorum has one | 12 | 0 |
+| every final in halves | 0 | 0 |
+
+The three-disk case is simpler than the four-disk one and worse: one power cut
+while the second disk has its final, then the first disk dies. The torn slot and
+the missing disk together are a quorum, so vote 208's rule refuses, read-only
+opens too. It is on Stratum main as well (OPEN-BUGS (ew)). The documents said that
+one failing disk of three cannot leave such a pool; that sentence was false.
+
+**The cure makes the change smaller.** Finals in halves on a roster that can do
+without a disk; then no cut hides any slot, and the open's order needs "disks
+holding another content first" and no second class. Cost: one flush more a disk a
+commit, on pools of three or more. One and two disks keep the whole final.
+Searches of the new rules with a lap, a fault and an absence run on GitHub
+(50850054528), the model with the same question in 50850379838. NOT YET CODED.
+
+**Also.** The planted-fault rerun on WIP 20 had 7 of 13 parts in, all red and
+"0 to look at", when I cancelled it with the model runs of the old rules. The
+per-leg check on the Pi: devices in slot order leave stuck pools in 8 of the 10
+legs of the cuts test, a claim written whole goes wrong in 6. Benchmark: 35.4 to
+35.8 ms a commit before and after. Self-audit: `stm_bdev_flush_loss_known`
+answered for a write still being made (no reachable loss found; fix in
+`iw/r4-1.py`). My measuring branch `ci/dqm-3` started the full CI by its name and
+held the runners for 20 minutes; it needed another prefix.
+
+**Thylacine.** main is b21eef8f1 on GitHub (four host tools' temp files, a host
+checker that builds its library, the Yap instructions, and ENFILE's second source),
+gate green on Stratum 3cd5fdd2; Codeberg refused the login and is behind.
+
+---
 ## 2026-12-21 16:03Z to 16:26Z: the planted faults had been catching nothing
 
 **A checker that read a typo as a catch.** Stratum branch `eq`. My list of
