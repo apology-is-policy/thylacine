@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-12-21 10:46Z to 11:01Z: a hung test explained, two of my tests wrong, and commits that no longer read what they free
+
+**The hang was a test holding a freed pool.** One of (dj)'s mutants had
+answered with a 300 s timeout instead of a failure. Its processes were still
+alive on the Pi, so gdb could say why: the test was waiting for a mutex whose
+bytes were heap leftovers. The mutant had the mount refused, as it should;
+the test's helper reported that and returned, a failed assertion here not
+ending its test, and the test went on with the pool it had closed before.
+The helper now clears its handles (Stratum 03b4744a). The harness half, that
+a failed assertion lets the test run on, is queued as (es).
+
+**The first CI job of the stack: 99 of 101 suites green, two red, both my
+new tests.** One claimed room for 2400 snapshots in a pool too small for it;
+the other answered a dialog below the top one, which slate refuses. A middle
+dialog can leave, when the program cancels it, so the fault the test is for
+is real and the test now does that.
+
+**A model config that stops one step too early.** With the levelling rule
+on, quorum_unseen_buggy trips a different invariant than the one it is there
+to show: the open rewrites the published uberblocks with another stamp of the
+same tree, and no data is lost yet. Three forms went to GitHub; one commit
+with that invariant left out reaches the loss itself in 49 s, and that form
+goes in after round 4.
+
+**(ep), first half written: a commit no longer reads the tree it frees.**
+The item began as "scrub reads no metadata". Reading for it turned up the
+worse half: the allocator, allocator-roots, dataset, snapshot and CAS commits
+read their previous root back from the device only to learn which nodes to
+free. One bad 128 KiB block there, and every commit from then on fails with
+all the content in RAM. (dj) had already ended that for the key schema; the
+six now share one small module that remembers the nodes (Stratum 8b9ea540,
+139 lines for 747). With it: a failed allocator commit left its new tree
+claimed, one more at each retry. The other half of the item, the scrub
+itself, already has its row (T4.1): nothing in the product runs a scrub
+today.
+
+Models since the last entry, all as wanted: quorum_two, roster_rm2_hid,
+roster_2p1_hid, roster_cut and roster_cut_faults clean; seven mutants red.
+**Not run yet:** (ep); (dn) and (dk) on the Pi; the repaired tests. (dj)'s
+mutants are at 20 of 42, all red. Round 4 of (ej) is still out.
 ## 2026-12-21 10:30Z to 10:45Z: two more listing faults fixed; the four fixes stacked for one CI run
 
 **A test gcc would not build, and why the Mac said it was fine.** (dj) WIP 6
