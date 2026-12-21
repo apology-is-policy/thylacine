@@ -22,6 +22,37 @@ needed the operator.
 
 
 ---
+## 2026-12-21 19:40Z to 20:15Z: three controls that no longer controlled
+
+**The pool fix did not land: its last CI job came back red** (61 of 62 green, run 50872657230).
+Three control configs of the slot model (`ubcopies_claim_whole`, `_res_whole`, `_same_half`)
+switch off one half of the fix each and must fail. They ran clean. The code is right and the
+model is right: each fails another property, `OneGone`, in 22 to 6,422 states. Their expected
+line still said `NeverStuck`, from before the open wrote its devices in an order that covers
+that property alone, and the runner asks a control only the property it expects. The review of
+18:00Z had said so, and the reference table already said `OneGone`; the configs were the copy
+nobody changed. Corrected; the whole CI runs again on the new tree (ci/eq-4, d3d217ba, run
+50889173685).
+
+**The five-disk rule, closed a second time.** Yesterday's hole had one cause in both failing
+traces: a claim and a level (or a reservation) of one tree counted apart. They count as one
+now, always, and a final still gives way only in a tie (branch ex, 141651be). The slot search
+shows the loss with the old rule (7,272 states) and none with the new one: all ten pairs of five
+disks over two commits, three sets of seven and any one of four, each to its end; with any disks
+failing, 50 million states with nothing lost. Two new tests, one on a claim and a reservation,
+one on a claim and a level, both refused by the old rule.
+
+**What I had not run.** The suite itself. Four older tests had been failing since the first
+version of the tie rule, and I had been running the two new ones only. Three asked for a refusal
+where the open now mounts the acknowledged claim: on three disks, one damaged slot beside an
+orphan final refused every open for good, which is a plainer case than the five-disk one that
+started this. The fourth found a cost: two contents that count as one can lean on a disk that
+does not read, and then a plain open is read-only.
+
+**Two mistakes in how I asked.** The no-stuck property is true of one fixed set of failing
+disks; asked of any two at a time it is false, whatever the rule. And a TLC `CONSTRAINT` does not
+spare a state its invariants: it only goes no further from it. The tolerance is in the property now.
+
 ## 2026-12-21 19:17Z to 19:40Z: a rule that did too much
 
 The review of the five-disk fix (P0 0, P1 1, P2 0, P3 5; same model family, fresh context)
@@ -68,7 +99,8 @@ to its end: 557,102 states, none stuck; without the rule 14,328 are.
   one gen past the gen taken. That bound is a week older than the oldest format this
   build opens, so pools of older builds are covered as well. The mutant is now a clean
   config (`quorum_ex3_nolevel`, 59,251 states).
-- *What counting by tree is for.* I had written that it keeps an acknowledged commit. With
+- *What counting by tree is for.* (Wrong in its turn, see 19:40Z: three disks are too few to
+  show it; on five it does keep one.) I had written that it keeps an acknowledged commit. With
   it off, the model ran to its end with nothing lost (620,212 states). It is there so that
   an open can choose at all; off, `MountNotStuckGone` fails in 678 states.
 - *A relaxation nobody needed.* The first form also let a claim be mounted beside slots no
