@@ -23,6 +23,27 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 08:54Z-09:35Z): the argued mutants attacked while queued; S29-163..168, cand59; round 29 not closed
+
+- While chain50 waited for the workstation bay I took the mutants the kill checks call "argued equivalent" and tried to
+  kill each on valid C. Three died: r39:k1 (a macro's argument exactly as long as the file), r40:j3 (a typedef's name an
+  enumerator hides only in a branch no build compiles) and r38:c2 (`volatile u32 a SEP u32 *p`). Round 29's reviewer had
+  already killed three others. An argument that survives a round is still only an argument; the rows now pin all three.
+- r39:b4's argument rested on a false premise, "C expands a macro in force at each use", and following it found real
+  masks. C does not expand a word inside its own macro's expansion (S29-163), as a parameter of the #define it stands in,
+  or as an operand of `##` (S29-165). `#define X 0;` with `#define J(X) y = X & *gp` is ordinary C, and the checker read
+  its device access as an address.
+- The same question asked of each reader that clears a word by its spelling gave S29-166 (`&sp->b[1]`, b a parameter), and
+  asked of the lexer gave S29-167 and S29-168: trigraphs, which the kernel's -std=c99 turns on, tokens and comment marks a
+  line splice divides, `$` in names. Those are refused by a whitelist, not read. S29-164, a header's macro calling one only
+  the .c defines, is listed: the class was listed before in a narrower form, and clang refuses it in every unit built.
+- None of the six has an instance in the tree (415 files, 289 splices, 55789 header-macro pairs), and the text legs still
+  report nothing on it.
+- cand59 = cand58 + patch30d-h and 63 rows (16836c7e): 2915 self-test cases as expected on the first run, 365 through
+  clang. 33 new mutants, each killed by a row. chain51 replaces chain50; it has not run. This time the self-test came first.
+- I gave main my place in the bay's queue: its run was under six minutes and mine is one to three hours.
+- Open: chain51 on cand59, the round 29 close, round 30.
+
 ## 2026-12-21 (corona, 08:06Z-08:51Z): Yap replaces Yip; chain49 read; S29-159..162 self-found, cand58; round 29 not closed
 
 - The operator moved the agents from Yip to Yap and approved the wake script. Main wrote the CLAUDE.md change and aux the
