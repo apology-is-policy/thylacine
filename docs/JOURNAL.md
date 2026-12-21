@@ -23,6 +23,25 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 19:31Z-20:07Z): a class called "refused" hid seven misses
+
+- **Two faults of the last step, found by going through what had been sorted.** 32s gives a name a stand-in where no definition of it can be in force.
+  It lost `*hp` after `#ifdef NEVER` / `#define hp (q)` / `#endif`: the declaration above had the stand-in, the use kept the macro's name (S29-265). It
+  lost `return reg;` with `#define reg (*reg)` too: C expands no macro inside itself, so the body's `reg` is the variable (S29-266). The installed gate reads both. Neither was
+  ever installed.
+- **The self-test had shown both, and I had filed them.** Eight pinned rows answered "allowance of 1 but 0 found" beside clang's own report. `rowsclang.py` sorts each changed row
+  against clang, and it took any line that is no count for a refusal, so those rows stood under REFUSED. This is the second time in a day that a class name
+  hid a miss. The rule now, in all four comparison tools: a pin with fewer found is an access lost.
+- **The mutation oracle had no such case.** It put `#define`s at a file's top or end, never in an untaken branch between two declarations. With that mode it finds the old
+  fault five times in 283 cases and the new code has none there; the wide run is under way.
+- **Round 32's findings up to N19 are fixed in the draft** (S29-258, 261, 263, 264, 267 to 271): among them a compound literal's braces taken for a statement's, a declaration spelled
+  with a macro's name, a block after `case (enum e)1:` read as an enum's body, a macro called in its own argument, and the square of a file's `#define`s in time
+  (2,000 register names: 16.2 s, now 1.1 s; 100 local macros defined and undefined: 13.8 s, now 0.8 s).
+- **Three fixes were taken back the same hour.** Treating every stand-in as "no macro" lost 17 readings, because one kind of stand-in is only a name with no call at that
+  place. Two others removed a rare false alarm and lost a real access each. Where the two trade, the false alarm stays and is listed.
+- **Open.** Nothing is installed. The new code has had no review of its own: round 33 reads it before the full check. The wants of 370 test cases, the planted faults and the docstring
+  are still to be brought up to it.
+
 ## 2026-12-21 (corona, 18:49Z-19:29Z): reading ordinary kernel style instead of refusing it
 
 - **The reviewer's second set of idiom files showed a second refusal class.** The first set (28 files) passes since 32o and 32q. Of the second (27) the
