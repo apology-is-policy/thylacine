@@ -22,6 +22,35 @@ needed the operator.
 
 
 ---
+## 2026-12-21 12:03Z to 12:25Z: a review's advice taken, a check that found an old fault, a harness that hung its own driver
+
+**All that is left of the Stratum tidy is one tree.** Twelve changes merge into
+one branch (nx `5e2b065c`); a script (`iw/chain.sh`) builds the twelve landing
+commits and proves the last tree is the branch's. Nothing has landed.
+
+**The level could tear what it wrote.** Round 5 of the open's review found one
+fault to fix (0/0/1/3): a device that held none of the content had all four
+copies written before one flush, and a power loss there left a pool no open
+would mount. It now writes two copies and a flush, twice, at no extra cost
+(`8ff6a9e2`, not yet run).
+
+**A question I was about to close was open.** I had leaned towards leaving the
+other uberblock writes alone, since ZFS writes its copies at once too. The
+reviewer's simulator, extended, says otherwise for us: over 1.19 million opens
+at three and at five devices, only staging the *reservation* leaves no pool
+refused for good. ZFS needs one whole copy; here an unreadable slot is a vote.
+
+**The new counter check paid for itself.** CI aborted two tests: an allocator
+handle attached a second time counted its device's content twice, on main too,
+so the pool read fuller than it was. A load now replaces what the handle held
+(`db92bac9`, not yet run). No caller in the daemon was found.
+
+**My harness change hung my own driver.** A test in a process group of its own
+outlives a runner killed outright. The reviewer read that from the code and
+named the run that would hang; it had hung, 25 minutes before. The signal
+handlers go, and a small guard process that notices the runner's death takes
+their place. Designed, not written.
+
 ## 2026-12-21 11:27Z to 11:50Z: three red results that were not the code's
 
 **The stack builds, and its suites pass.** All five Stratum fixes on one tree
