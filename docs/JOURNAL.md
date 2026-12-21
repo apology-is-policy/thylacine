@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-12-21 11:02Z to 11:26Z: an open that trusted the page cache, and a fix of mine that wedged a pool
+
+**What a read proves.** The fourth review of Stratum's multi-device open found
+a chain nobody had modelled. A commit writes its reservation to every disk and
+flushes later; killed in between, the process leaves those bytes readable on
+every disk and on no medium. The next open read them on a quorum, claimed one
+generation up, and flushed that claim on the first disk. Lose power there and
+that disk is two generations past all the others, and every open refuses, with
+no disk at fault. Found by reading; not reproduced on hardware. The daemon
+opens one-disk pools only today, so no user can meet it yet.
+The open already rewrote its content first in some cases. Now it always does,
+on any pool of more than one disk, and counts a disk only for what this open
+wrote and flushed itself, missing copies before the ones that read back
+(Stratum ej4 `fe38ca71`, `12b3f271`). `quorum.tla` can lose a cache now, so
+the chain is a mutant (`quorum_power_buggy`). Its verdict is not in yet.
+
+**Wrong turn, caught by a run.** I wrote a small start state so that two rules
+for old pools could be checked in seconds. One of the two mutants then passed:
+the state was one step too early, and today's open repairs it. The reviewer's
+own trace showed the missing step, an older build's claim. A mutant that does
+not fail had said something true about the start, not about the rule.
+
+**A fix that was worse than its bug.** The review of my three listing fixes
+found a P1 in the third. A create no longer takes the last three hash slots, a
+listing cannot name them. But renaming over a name an older build had put
+there freed the old file first, was then refused the slot, and could undo
+nothing: the pool wedged, and would again after every remount. The reviewer
+proposed refusing such a rename early. I let the name keep the slot it has
+instead, so nothing that works today is refused (dk `2d283343`).
+
+**Also.** The three survivors of (dj)'s 42 mutants: one missing test, two that
+change nothing a retry reads. The timeout was a fill running to its own cap of
+10 000. (ep)'s new suite failed 6 of 10 on its first run; at least the retry
+checks are the test's mistake, a counter that never resets.
+
+**Open.** Nothing of this round has passed a full run: the Pi has the top of
+the stack (18 suites, 39 mutants, every test), GitHub the changed models. One
+more review of the open and of the rename fix, then CI, then landing.
+
+---
 ## 2026-12-21 10:46Z to 11:01Z: a hung test explained, two of my tests wrong, and commits that no longer read what they free
 
 **The hang was a test holding a freed pool.** One of (dj)'s mutants had
