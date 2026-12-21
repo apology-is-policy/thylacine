@@ -23,6 +23,23 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 16:47Z-17:22Z): the last 19 guards, and a real gap behind one of them
+
+- **A guard's shape would not go red, and that was the finding.** Three of the 19 untold faults (`r50:d1`, `q2`, `q3`) make a declarator
+  "doubtful"; their shapes stayed clean with the fault in. Reading why: `declared_at()` took the declarator back as certain. So where C does
+  not declare there, the text had a miss: `u32 a = 1 E6(2), *gp = 1;` with `#define E6(x) ; f2(1, x)` counted nothing, in the installed gate
+  too. `declarator_list()` asked for the object-like macros that end a statement, never the called ones (S29-239, P2; clang refuses it where built).
+- **One such gap asks for its family.** `work/nov03-mm1/r19-live/wit38/meta1.py` rewrites every older case's object-like macros as function-like
+  ones, which C reads the same, and lists what counts less: 48 of 1,053 pairs. They were one defect with many faces (S29-240): a call was not read
+  as its name is, before `*(p - 1)`, before `(p)[1]`, in a cast's type, after a star, or named with a reserved word. One reader,
+  `expansions()`, now puts the arguments in and each place asks that. 24 pairs are left: invalid rewrites and listed gaps.
+- **The checker's own refresh-order check caught my first version**, which read three tables before they were built. All cases passed; only that
+  check failed. It is the reason to keep a check that looks at the program and not at its answers.
+- **The 19:** three told by older rows, one guarded nothing (its code is gone), the rest told by directed shapes. Four of those first shapes were
+  wrong, each because it declared again the name it asked about.
+- **Measured** on the draft `cand63-m4` (md5 4f10d59f): self-test 4,065 of 4,065, 370 through clang; kernel tree 0 errors. **Not yet run on it:** the
+  node check, the fuzzers, the comparison with the installed gate, the whole mutant set. Nothing is installed.
+
 ## 2026-12-21 (corona, 16:03Z-16:46Z): a fault for every new guard, 282 new cases, two gaps found by asking what each guard is for
 
 - **Half the new guards were untold.** 131 planted faults over the 480 newest shapes: 64 survived. Two lessons met here: a guard no test tells is
