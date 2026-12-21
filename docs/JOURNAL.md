@@ -22,6 +22,60 @@ needed the operator.
 
 
 ---
+## 2026-12-21 14:21Z to 14:50Z: thirteen changes on main; a disk's old wound
+
+**Landed.** Stratum main went from c2175cfe to 3cd5fdd2: thirteen commits, one
+push, no force, after 61 of 61 CI jobs on that very tree. The dry run was worth
+reading: the chain had given (et) the title of its last work-in-progress
+commit. Message rewritten, and the script now refuses such a title. Codeberg
+took nothing (no credentials) and stays at 7dd103dd. Thylacine's own gates have
+not run on this Stratum; the workstation is queued for.
+
+**(eq), as far as last time's rules went.** All 25 broken versions that built
+fail a test (the 26th did not compile), the cut test sees each one it should,
+and the 13 model runs say what they must. Four reads a device a commit cost
+nothing measurable: 35.55 to 35.74 ms a metadata commit against 35.61 to 35.85
+without, three runs each, one file on the Pi's card.
+
+**The claim was still too wide.** "One bad disk cannot leave a pool that never
+opens" was in the docs, the model agreed, the search agreed. Both start every
+new slot blank. The ring has 63 slots: a slot torn by one failed flush comes
+round again some 31 commits later, still torn, and then hides a vote from the
+start. The reviewer found it by reading; I had come to half of it (the page
+cache lying about that slot) by the same road. The search, given a disk whose
+slots a lap left torn, finds 14 and 15 stuck states under the old rules at two
+of three positions, none under the new one: where a slot could hide, the
+reservation goes to one disk after another, as finals do.
+
+**Harsher than before.** Let a rewrite of the same bytes tear a copy, and a
+two-disk pool with one fault gets stuck in 370 states. Two small rules end it,
+and each is needed: a retry leaves alone the half its barrier confirmed (352
+without it), and good copies are not rewritten in the round that replaces bad
+ones (18 without it).
+
+**A mount read before it flushed.** The allocator's bitmap was read, and one of
+its two copies taken for the live one, before the flush and the cache drop that
+the rule asks for "before anything is read". After a failed commit, a remount
+and a power loss that could cost a one-disk pool. Older than this work; the
+review found it. Now one call, first in every opening path.
+
+**(eu), new, not reachable today.** Linux tells of a lost write once, to the
+first flush. A flush outside a commit can take that answer, and the commit's
+own flush then says all is well. Only the disk replacement path does it, and
+nothing calls that yet. A failed flush now fails the next barrier.
+
+**(dq): a remedy that did not travel.** ThreadSanitizer's longest history made
+gcc and clang on the Pi report both planted races 20 times in 20. On GitHub's
+machines, 80 runs each: gcc 13 to 17 and 30 to 22, macOS 10 to 13 and 11 to 15,
+clang 39 to 53 and 37 to 51, with more between two machines than between the
+settings. Not landed. The cause is still unknown.
+
+**State of the tree.** On the tree before the last corrections five of the eight suites passed on the Pi (test_bdev 30, test_pool 57, test_bootstrap 53, test_sync 50, test_fs_damage 20; test_fs not finished); test_sb had 2 failures and test_sync_multi at least 1, all three understood and corrected (two pinned the old order or a wrong count, one was real: a copy whose gen belongs in another slot counted as settled); the rerun and 43 broken versions were started, their results not seen.
+
+**Open.** (eq)'s second review, its broken versions for the new rules, the lap
+in the model and its table in the docs; (dq)'s cause; Thylacine's gates.
+
+---
 ## 2026-12-21 13:58Z to 14:20Z: the evidence for thirteen changes; every cut of the real code
 
 **The thirteen.** One tree of thirteen changes to Stratum (branch nx, 0ac93aee) has 60 of its 61 CI jobs green and one running (macOS, thread sanitizer); a script lands it only if all 61 are green on that very tree (iw/land-nx.sh).
