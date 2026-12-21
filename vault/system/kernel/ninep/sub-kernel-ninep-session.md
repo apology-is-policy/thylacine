@@ -12,14 +12,16 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## The kernel's hand-overs (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
 Each chunk also holds three masks over BOUND slots: `parked` (a directory fid the 9P Dev keeps),
 `queued` (a fid queued to the closer) and `queued_ne` (queued by a close for a Proc that is not
-exempt), counted in `n_parked_fids`, `n_queued_fids` and `n_queued_nonexempt`; `park_events`
-counts parks. `p9_session_fid_handover(s, fid, how, exempt)` drops the slot's charge and sets the
+exempt), counted in `n_parked_fids`, `n_queued_fids` and `n_queued_nonexempt`. `park_events`
+counts the parks a reclaim can find: the Dev calls `p9_session_park_findable` once its table
+holds the fid, not at the mark, so a walk that swept between the two sees the count move and
+sweeps again, instead of answering ENFILE beside a fid the kernel holds. `p9_session_fid_handover(s, fid, how, exempt)` drops the slot's charge and sets the
 mark (PARK or QUEUE; KEEP, the image cache's, marks nothing). It refuses the root, a slot not
 BOUND, one already queued, and a parked one unless it is now queued: a reclaimed or evicted fid
 whose Tclunk could not be sent goes to the closer. `send_clunk` clears the marks at the build and

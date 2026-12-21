@@ -241,6 +241,7 @@ struct dev9p_priv {
     // first need. co_kfid is the fid that walk bound: P9_NOFID until then,
     // installed once. The budget's charge is co_size + co_names_len.
     struct Spoor             *co_start;
+    bool                      co_start_kept;   // held by a keep, since the handover
     u8                       *co_names;
     u32                       co_names_len;
     u8                        co_nname;

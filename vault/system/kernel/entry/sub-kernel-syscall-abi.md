@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -35,7 +35,10 @@ argument or an inadmissible kind, -16 EBUSY for a resource another owner holds,
 window, -5 EIO for a PCI function that fails its setup, -12 ENOMEM, and for
 the seat import -13 EACCES (not the seat service), -9 EBADF (not its
 connection) and -2 ENOENT (one answer for an unregistered, dead or other
-peer's share). No caller changes behaviour: each tests `< 0`. libthyla-rs reads
+peer's share). An MMIO range of no bytes, or one past the top of the address
+space, is EINVAL whatever the caller's allowance, and a BAR whose size or
+address no claim can hold is EIO, the function's fault (2026-12-21). No caller changes behaviour:
+each tests `< 0`. libthyla-rs reads
 ENODEV as `Error::Other(19)`; it has no variant for it. The kernel `syscall.h`,
 libt and libthyla-rs doc comments and ERRORS.md's rows say the answers. The
 mechanism: [[sub-kernel-syscall-dispatch]].

@@ -18,6 +18,9 @@
 //   - LOST RACE (two Procs create the same image concurrently): the loser's
 //     fresh Burrow is burrow_unref'd to {0,0} -> frees -> clunks ITS adopted
 //     spoor. The winner is burrow_ref'd for the caller. One clunk per spoor.
+// A registered Burrow holds its Spoor by a keep (spoor_keep), so the Dev learns
+// when the cache is all that holds the file. A Burrow the cache did not register
+// (private, a bypass, a lost race) holds a plain reference.
 //
 // EVICTION SAFETY (the SMP proof). Eviction picks only an IDLE victim
 // (handle_count==1 [cache-only] && mapping_count==0 [unmapped]). Under
@@ -263,9 +266,11 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
     g_image[slot].lru         = ++g_image_clock;
     g_image_creates++;
     spin_unlock(&g_image_lock);
-    // The cache keeps the file past every mapper (ARCH 21.12 part 7). `fresh`
-    // holds the Spoor, and the caller's reference keeps it from being evicted.
-    if (spoor->dev && spoor->dev->handover) spoor->dev->handover(spoor);
+    // The entry's hold on the file is a keep (ARCH 21.12 part 7): the file stays
+    // charged to whoever opened it until only entries hold it. Outside the lock,
+    // because with no other holder it hands the file over here; the caller's
+    // reference keeps `fresh` from being evicted meanwhile.
+    burrow_keep_spoor(fresh);
 
     if (victim)
         burrow_unref(victim);                 // drop the cache's ref: {1,0} -> {0,0} -> free + clunk spoor
@@ -333,9 +338,12 @@ int image_cache_reclaim_dev(int dc, u64 devno) {
             }
         }
         spin_unlock(&g_image_lock);
-        for (int i = 0; i < nv; i++)
+        for (int i = 0; i < nv; i++) {
+            // An open file, or another window of the same one, holds on to the
+            // Spoor, and then this entry gives nothing back.
+            if (spoor_keep_is_last(victims[i]->spoor)) total++;
             burrow_unref(victims[i]);
-        total += nv;
+        }
         if (nv < IMAGE_RECLAIM_BATCH) return total;
     }
 }

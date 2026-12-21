@@ -563,6 +563,40 @@ void test_allowance_mmio_create_refusals_are_eacces(void) {
     TEST_EXPECT_EQ(kobj_mmio_live_count(), live, "every leg released its range");
 }
 
+// A range that is none is the argument's fault, not the allowance's: a narrowed
+// caller hears what a broad one does. The control is a real range outside the
+// allowance, which the same narrowed caller is refused with EACCES.
+void test_allowance_mmio_create_empty_range_is_einval(void) {
+    struct Proc *me = kproc();
+    u64 rw = RIGHT_READ | RIGHT_WRITE;
+    u64 top = ~0ull - PAGE_SIZE + 1u;
+    struct hw_window own[1] = { { .base = HW_TEST_MMIO_PA, .size = PAGE_SIZE } };
+    struct hw_grant g = { .mmio = own, .mmio_count = 1 };
+    bool was_broad = me->allowance == NULL;
+    s64 broad_empty = hw_create_call(SYS_MMIO_CREATE, HW_TEST_MMIO_PA, 0, rw);
+    s64 broad_wrap  = hw_create_call(SYS_MMIO_CREATE, top, 2u * PAGE_SIZE, rw);
+    hw_close(me, broad_empty);
+    hw_close(me, broad_wrap);
+    s64 empty = -1, wrap = -1, outside = -1;
+    int narrowed = hw_narrow(me, &g);
+    if (narrowed == 0) {
+        empty   = hw_create_call(SYS_MMIO_CREATE, HW_TEST_MMIO_PA, 0, rw);
+        wrap    = hw_create_call(SYS_MMIO_CREATE, top, 2u * PAGE_SIZE, rw);
+        outside = hw_create_call(SYS_MMIO_CREATE, HW_TEST_MMIO_PA + 0x10000ull, PAGE_SIZE, rw);
+    }
+    hw_close(me, empty);
+    hw_close(me, wrap);
+    hw_close(me, outside);
+    hw_broaden(me);
+    TEST_ASSERT(was_broad && me->allowance == NULL, "kproc broad before and after");
+    TEST_EXPECT_EQ(broad_empty, -(s64)T_E_INVAL, "broad, no bytes: EINVAL");
+    TEST_EXPECT_EQ(broad_wrap, -(s64)T_E_INVAL, "broad, past the top: EINVAL");
+    TEST_EXPECT_EQ(narrowed, 0, "premise: narrowed to one page");
+    TEST_EXPECT_EQ(empty, -(s64)T_E_INVAL, "narrowed, no bytes: EINVAL");
+    TEST_EXPECT_EQ(wrap, -(s64)T_E_INVAL, "narrowed, past the top: EINVAL");
+    TEST_EXPECT_EQ(outside, -(s64)T_E_ACCES, "control: a real range outside: EACCES");
+}
+
 void test_allowance_irq_create_refusals_are_eacces(void) {
     u32 intid = test_irq_choose_spi();
     TEST_ASSERT(intid != 0xffffffffu, "topology needs a synthetic test SPI");

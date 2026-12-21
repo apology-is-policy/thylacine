@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## ENFILE crosses the walk by value (FT-2, 2026-11-30)
 
@@ -33,13 +33,18 @@ the same way as `EMFILE` (24); `_Static_assert(P9_E_MFILE == T_E_MFILE)` pins it
 
 The directory fids this Dev parks are the kernel's (FT-3a3, ARCH 21.12 part 7): `dev9p_close`
 marks the fid parked (`p9_client_fid_park`, which uncharges its walker) before `dirfid_put`, so a
-take after the put finds it marked; a bind-form resolve that re-issues one adopts it
+take after the put finds it marked, and reports it after (`p9_client_park_findable`), so a walk
+counts it only once a reclaim can find it; a bind-form resolve that re-issues one adopts it
 (`p9_client_fid_adopt`: charged to the resolving Proc, or, at its share, clunked so the RPC below
 answers `EMFILE`). `dev9p_reclaim(cl, owner, exempt)` empties the table, sends each Tclunk in the
 walk's class (one that cannot be sent goes to the closer), then evicts this session's idle images
 (`image_cache_reclaim_dev('9', cl->spoor_devno)`; `dev9p_attach_client` records the session's
-devno on the client). `Dev.handover` is `dev9p_handover`: the image cache keeping a file hands its
-fid to the kernel (`p9_client_fid_keep`).
+devno on the client). `Dev.handover` is `dev9p_handover`: once only the image cache holds an open
+([[sub-kernel-spoor]]'s keep, vote M110), every fid it holds is the kernel's (`p9_client_fid_keep`):
+its own, `co_rfid` and `co_kfid`, neither of which can be bound any more since binding takes a
+reference, and the run's base, `co_start`, whose reference becomes a keep (`co_start_kept`), so the
+directory's own fid is handed over when nothing else holds it either. Witnesses:
+`dev9p.image_keeps_charge_while_open`, `dev9p.image_hands_over_every_fid`.
 
 ## The fid a cached open keeps, and locks on it (B-3h3, 2026-11-02)
 
@@ -93,7 +98,7 @@ until then). Any other open answers its own fid.
   while reads still serve the snapshot, so a reader sized by fstat reads what is
   there; the rest is the file's own, so a wstat through the open shows in it.
 - **Close** clunks `co_rfid` and `co_kfid` asynchronously, frees the names, lets
-  go of `co_start` and gives back the budget. A strict open's `p->fid` clunks as
+  go of `co_start` (a reference, or a keep after a handover) and gives back the budget. A strict open's `p->fid` clunks as
   any walked fid does.
 
 The residual, on the loose mount only: a read-only small cached file renamed,
@@ -158,8 +163,9 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   sends a whole-file unlock and waits for it. `dev9p_close`, the last reference,
   clunks. The clunk would release the locks too, but it never waits (ARCH 7.9.1
   part A) and Stratum's pool may serve the next request first. A close that may not
-  wait (`close_may_wait`) queues the flush and the unlock to a closer when another
-  reference holds the Spoor (`dev9p_lock_flush_queue` with `release_locks`), and
+  wait (`close_may_wait`) queues the flush and the unlock to a closer when something
+  else holds the Spoor, a reference or the image cache's keep (`spoor_others_hold`;
+  `dev9p_lock_flush_queue` with `release_locks`), and
   otherwise leaves them to the last reference, which follows at once and hands the
   run to a closer with its clunk. An unlock the server never applied (`-P9_E_UNSENT`:
   never sent; `-P9_E_INTR` with the call's mark, `wb_note_cancelled`: flushed) on a
@@ -490,7 +496,10 @@ arms write-behind eligibility (end known = 0) on a loose+cacheable client.
 EEXIST for a name that exists, which a server honouring the flags would otherwise open; Stratum keys only the access
 mode and O_APPEND, and the Mac app adds O_EXCL itself, so neither answers differently today (M15 round 3, F11; test
 `dev9p.create_file` reads the flags); dir: Tmkdir → walk to
-the child → swap fids → lopen OREAD): on ANY failure arm it records
+the child → swap fids → lopen OREAD, with that walk's refusal asked for first
+(`p9_client_walk_room`: at the caller's fid share, or with the table full, nothing is made,
+where it had made the directory and answered EMFILE, so the retry read EEXIST; test
+`dev9p.create_dir_at_the_share_makes_nothing`)): on ANY failure arm it records
 `p->create_errno = rc` (#99 — read once by the create handler via
 `dev9p_create_errno`, clamped to the [-4095,-2] passthrough window) and
 latches `fid_suspect`; on `-T_E_EXIST` it ALSO drops the (parent,name)
@@ -1366,7 +1375,8 @@ fsync_flush_and_error,nonappend_writethrough,fstat_staged_size,cap_flush,
 budget_fallback,populate_readback,append_chain,failed_flush,
 writethrough_range}`), the G2 dirfid battery
 (`dev9p.dirfid_{consume_and_recycle,perm_only_leaf_consume,
-create_reuse_drop,rmdir_drop_and_no_stale_repark,suspect_not_reparked}`),
+create_reuse_drop,rmdir_drop_and_no_stale_repark,suspect_not_reparked,
+reissue_at_the_share}`; `consume_and_recycle` also reads one more findable park),
 cached-open (`dev9p.cached_open_*`), the remote-readiness battery (ten
 `dev9p.poll_*` cases on a message-queue loopback with a scripted server and
 the live poll kthread: `regular_file_always_ready`,

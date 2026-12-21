@@ -1049,6 +1049,14 @@ DOSBOXCONF
         || { echo "==> expect form check FAILED -- see tools/check-expect-forms.py" >&2
              exit 1; }
 
+    # The scenarios that read the glass take the trusted screen's ground colour
+    # from the renderer's source; a reworded declaration fails them minutes in.
+    echo "==> trusted ground check (the glass scenarios can read lictor's colour)"
+    python3 "$REPO_ROOT/tools/interactive/sak_glass.py" "$REPO_ROOT/usr/lictor/src/render.rs" \
+        || { echo "==> trusted ground check FAILED -- tools/interactive/sak_glass.py" \
+                  "finds no BG in usr/lictor/src/render.rs" >&2
+             exit 1; }
+
     # libthyla-rs runs on no host, so its errno tables are checked here: each
     # variant's errno decodes back to it, and each has a text.
     echo "==> libthyla-rs errno tables (err.rs encode, decode and text agree)"

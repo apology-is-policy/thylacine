@@ -1279,8 +1279,8 @@ static int client_send_flow(struct p9_client *c, size_t built_len,
 // Drain replies until the op share has a tag: every sync op's wait for a tag
 // (ARCH 21.11 part 3, client_await_tag_locked) and the clunks'. FID-LIFECYCLE
 // async-clunk F1 is where it began: a clunk that found no tag would leak its
-// fid BOUND (send_clunk returns before its fid_unbind) -> eventual
-// bound_fids[] exhaustion -> a system-wide FS partial DoS on the shared mount.
+// fid BOUND (send_clunk returns before its fid_unbind), and enough of those
+// fill the fid table every Proc on the shared mount uses.
 // Draining ANY reply frees its tag, and a reader parked here wakes on every
 // freed one. The wait ends because the share's holders are ops the server owes
 // a reply and at most P9_ASYNC_MAX async ops (ARCH 21.11, "Why the wait
@@ -1764,6 +1764,14 @@ static int client_run(struct p9_client *c, size_t built_len,
 // elected-reader / demux machinery is unchanged; only the completion ACTION is
 // pluggable (one engine, two front-ends -- LOOM.md §8.4).
 // =============================================================================
+
+int p9_client_async_error(struct p9_client *c, int rc) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return rc;
+    client_lock(c);
+    if (c->dead) rc = client_death_status_locked(c);
+    client_unlock(c);
+    return rc;
+}
 
 int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
                            p9_session_build_fn build, void *build_ctx) {
@@ -2407,6 +2415,22 @@ int p9_client_handshake(struct p9_client *c,
 // Path operations.
 // =============================================================================
 
+int p9_client_walk_room(struct p9_client *c) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
+    bool exempt = p9_client_caller_exempt();
+    struct FidPayer *payer;
+    int pe = client_caller_payer(&payer);
+    if (pe != 0) return pe;
+    client_lock(c);
+    if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
+    if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
+    if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
+    if (payer && fid_payer_at_share(payer, !exempt)) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
+    int e = client_await_walk_locked(c, exempt);
+    client_unlock(c);
+    return e;
+}
+
 int p9_client_walk(struct p9_client *c,
                     u32 src_fid, u32 *new_fid,
                     u16 nwname,
@@ -2579,10 +2603,9 @@ int p9_client_clunk(struct p9_client *c, u32 fid) {
 // F1/F2), both via the SAME audited pump/park machinery the sync send uses:
 //   - F1 op share full: with the op share held (undrained ownerless Rclunks
 //     among the holders), alloc_tag fails and, without a drain, the fid leaks
-//     BOUND (send_clunk returns before fid_unbind) -> bound_fids[] exhaustion
-//     -> a shared-mount FS DoS. FIX: client_drain_until_free_tag pumps a reply
-//     (freeing a tag) before send_clunk. (A close burst alone no longer fills
-//     the share: the table grows past the 1024 fids a session can bind.)
+//     BOUND (send_clunk returns before fid_unbind), and enough of those fill
+//     the shared mount's fid table. FIX: client_drain_until_free_tag pumps a
+//     reply (freeing a tag) before send_clunk.
 //   - F2 c2s back-pressure: a transiently-full c2s ring returns EAGAIN; the send
 //     goes through client_send_flow (self-pump s2c + retry), NEVER a session
 //     death (the pre-fix raw send treated EAGAIN as fatal -- the #349 collapse).
@@ -3300,6 +3323,13 @@ static int client_fid_handover(struct p9_client *c, u32 fid, enum p9_handover ho
 
 int p9_client_fid_park(struct p9_client *c, u32 fid) {
     return client_fid_handover(c, fid, P9_HANDOVER_PARK, false);
+}
+
+void p9_client_park_findable(struct p9_client *c) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return;
+    client_lock(c);
+    p9_session_park_findable(&c->session);
+    client_unlock(c);
 }
 
 int p9_client_fid_keep(struct p9_client *c, u32 fid) {

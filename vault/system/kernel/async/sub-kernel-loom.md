@@ -170,7 +170,12 @@ submitter's, so a create from a principal at neither end would be recorded as
 an end's. `MKDIR`'s and `MKNOD`'s rwx are then `perm_create_mode(mode, is_dir,
 proc_umask(who), bound_by)` ([[sub-kernel-perm]]); `bound_by` is the parent
 stat `loom_dir_writable` took, and NULL on a Dev that enforces no rwx, so there
-the umask alone applies. The op's snapshot carries those bits, and `MKNOD`
+the umask alone applies. That stat is a sync call made for an async op, so on a
+session whose server died it answers the death's reason, as the submit itself
+would (`p9_client_async_error(cl, rc)`: `T_E_NODEV` for a device-gone session,
+else `rc`; vote M107): the six gated ops had answered EIO beside an FSYNC's
+ENODEV. Test: `9p_client.loom_dirmut_dead_server_reason` (all six, each with the
+control of a session dead for another reason). The op's snapshot carries those bits, and `MKNOD`
 keeps its type; an `MKNOD` whose type is a directory takes a directory's bound
 (the round-1 F3 close: the opcode alone had chosen the file bound, so its x
 bits passed). `SYMLINK` carries no mode. `UNLINKAT`, `RENAMEAT` and `LINK`

@@ -66,6 +66,22 @@ void test_pci_bar_decode_size(void) {
                    "full-width 64-bit mask (2^64) must decode to 0");
 }
 
+// A hostile size mask (bits 5..12 read-only zero) decodes to 0x1ff0, a size no
+// claim holds: the create says EINVAL, and the claim's caller, who gave a device
+// id and no range, hears EIO. The claim's other refusals keep their names.
+void test_pci_bar_claim_errno(void) {
+    u64 size = pci_bar_decode_size(0xffffe010u, 0u, false);
+    TEST_EXPECT_EQ(size, 0x1ff0ull, "premise: the mask decodes to no whole page");
+    int merr = 0;
+    struct KObj_MMIO *m = kobj_mmio_create(0xF00050000ull, (size_t)size, &merr);
+    TEST_ASSERT(m == NULL, "premise: the create refuses that size");
+    TEST_EXPECT_EQ(merr, -T_E_INVAL, "premise: and names the argument");
+    TEST_EXPECT_EQ(pci_bar_claim_errno(merr), -T_E_IO, "the claim names the device");
+    TEST_EXPECT_EQ(pci_bar_claim_errno(-T_E_BUSY), -T_E_BUSY, "a range held stays EBUSY");
+    TEST_EXPECT_EQ(pci_bar_claim_errno(-T_E_NOMEM), -T_E_NOMEM, "no memory stays ENOMEM");
+    TEST_EXPECT_EQ(pci_bar_claim_errno(0), -T_E_IO, "a refusal without a reason is EIO");
+}
+
 // --- pci_walk_caps hostile-layout rejection (deterministic, no hardware) -----
 //
 // Drives pci_walk_caps over a synthetic in-RAM config-space buffer (the cfg

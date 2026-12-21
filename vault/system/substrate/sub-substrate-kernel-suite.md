@@ -9,7 +9,7 @@ code:
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
-updated: 2026-12-14
+updated: 2026-12-21
 ---
 
 ## Purpose

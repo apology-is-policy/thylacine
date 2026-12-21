@@ -33,7 +33,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## The fid cap check (2026-12-15)
 
@@ -1158,4 +1158,6 @@ create through a parameter or a return value is past it; the one such site (`tes
 `pouch_bins` and the Pouch install loop carry `pouch-hello-fdfull`, the driver of
 `tools/interactive/ls-fid-table.exp` (ARCH 21.12). `<file> census` opens one file until an
 open is refused and reports the errno, then closes 8 and opens once more;
-`<file> duo <n>` opens n close-on-exec, runs the census as its child and waits for it.
+`<file> hold <n> <ranks>` opens n close-on-exec, runs `hold <n> <ranks - 1>` as its child, or
+the census at rank 1, and waits for it; `<file> share <n>` opens n through the cache and asks
+for one lock, which wants a second fid for each of them, so that one process meets its share.

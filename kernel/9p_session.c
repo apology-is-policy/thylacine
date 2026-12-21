@@ -697,11 +697,14 @@ int p9_session_fid_handover(struct p9_session *s, u32 fid, enum p9_handover how,
     if (how == P9_HANDOVER_PARK) {
         ch->parked |= bit;
         s->n_parked_fids++;
-        s->park_events++;
     } else if (how == P9_HANDOVER_QUEUE) {
         fid_queue_set(s, fid, exempt);
     }
     return 0;
+}
+
+void p9_session_park_findable(struct p9_session *s) {
+    if (s && s->magic == P9_SESSION_MAGIC) s->park_events++;
 }
 
 int p9_session_fid_unpark(struct p9_session *s, u32 fid) {

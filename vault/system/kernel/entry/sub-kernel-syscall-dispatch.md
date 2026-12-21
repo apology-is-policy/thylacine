@@ -23,7 +23,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -73,7 +73,9 @@ all eight creates pass it up unchanged and a full table stays EMFILE;
 SYS_PCI_IRQ_CREATE's per-site mapping is gone. SYS_SEAT_IMPORT's kind check
 and allowance check were one condition and are two: only the allowance
 answers EACCES. Every other refusal of the seven answers its own errno since
-votes M84, M89, M90 and M91 (above).
+votes M84, M89, M90 and M91 (above). SYS_MMIO_CREATE judges its range first: a
+size of 0 or one that wraps is -T_E_INVAL whatever the allowance, which such a
+range could never be inside (`allowance.mmio_create_empty_range_is_einval`).
 
 `allowance.<create>_refusals_are_eacces` (MMIO, IRQ, the three DMA mints, PCI
 claim) drives all three refusals: no capability from an rforked child, outside

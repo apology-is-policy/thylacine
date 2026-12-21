@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-16
+updated: 2026-12-21
 ---
 ## Purpose
 
@@ -233,7 +233,10 @@ touch. The binding is re-armed on the zero Burrow and holds its construction
 ref, so the close unmaps the zero pages exactly as it would have unmapped the
 buffer, and the identity guard cannot meet a recycled Burrow. A slab shortfall
 changes nothing: the orphan stays mapped and registered, and the next sweep
-tries again. `weft.reap_refills_a_gpu_buffer` and
+tries again. The pass leaves the other refills for that sweep too and goes on to
+the framebuffers, whose unmap needs no slab and gives memory back; it had ended
+at the first shortfall, so while memory stayed short nothing behind it was
+reclaimed (`weft.reap_short_refills_pass_a_weave`). `weft.reap_refills_a_gpu_buffer` and
 `weft.reap_refills_a_hostmem_range` check the refill, the freed buffer, the
 re-armed binding and the close; `weft.reap_refill_at_cap_faults` the cap at the
 touch; `weft.reap_refill_retries_when_short` the shortfall (the VMA slab refused

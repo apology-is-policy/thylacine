@@ -668,14 +668,15 @@ void test_p9_closer_kthread_close_hands_off_staged_run(void) {
 }
 
 // A dying thread's last close, with a holder that may never let go (a read-only
-// map's): it can send nothing, and no last reference is coming to hand the work
-// on. So a closer lands the run and releases the lock now, with the holder alive.
+// map's reference, or the image cache's keep): it can send nothing, and no last
+// reference is coming to hand the work on. So a closer lands the run and releases
+// the lock now, with the holder alive.
 static void hc_close(void *arg) {
     (void)arg;
     g_wbc_crc = dev9p.fd_close(g_t1_spoor, true);
 }
 
-void test_p9_closer_dying_last_close_with_holder(void) {
+static void dying_last_close_held(bool keep) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     struct wbc w = {0};
@@ -697,6 +698,7 @@ void test_p9_closer_dying_last_close_with_holder(void) {
                                     sizeof(pg), 0, pg, NULL);
         own0    = w.a->client->larder.page_own_installs;
         spoor_ref(w.f);            // the holder
+        if (keep) spoor_keep(w.f);
         g_t1_spoor = w.f;
         g_wbc_crc  = 1;
         started = test_dying_start(&g_wbc_thread, hc_close, NULL, /*dead_now=*/true);
@@ -714,8 +716,9 @@ void test_p9_closer_dying_last_close_with_holder(void) {
         own1 = w.a->client->larder.page_own_installs;
         past = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
                                  sizeof(pg), 0, pg, NULL);
-        spoor_clunk(w.f);          // the holder's
         spoor_clunk(w.f);          // the slot's
+        if (keep) spoor_unkeep(w.f);
+        else      spoor_clunk(w.f);
         TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
@@ -743,6 +746,9 @@ void test_p9_closer_dying_last_close_with_holder(void) {
     TEST_EXPECT_EQ(budget, w.budget0, "the run's budget charge came back");
     TEST_ASSERT(clunked, "the holder's drop clunked the fid");
 }
+
+void test_p9_closer_dying_last_close_with_holder(void)     { dying_last_close_held(false); }
+void test_p9_closer_dying_last_close_with_cache_keep(void) { dying_last_close_held(true); }
 
 // That close's job fails: write() said those bytes were written and nobody reads
 // the latch from here on, so the job says so. The lock and the buffer still go.

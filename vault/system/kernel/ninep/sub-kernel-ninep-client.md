@@ -38,10 +38,13 @@ that gave a fid back bumps `c->reclaim_passes`. At the reserve boundary one pass
 waits is enough, its own or another walk's (`reclaim_passes` moved since the walk began), so no walk
 is kept from its refusal by racing others for the same fids; elsewhere it passes again after each
 wait or a new park (`park_events`), never twice in a row for nothing. The hand-over entry points
-take `c->lock`: `p9_client_fid_park`, `_keep`, `_queue(fid, exempt)`, `_unqueue` (with a progress
+take `c->lock`: `p9_client_fid_park` (then `p9_client_park_findable` once the Dev's table holds the
+fid, which is what `park_events` counts), `_keep`, `_queue(fid, exempt)`, `_unqueue` (with a progress
 signal, so a walk parked on the closer looks again) and `_adopt` (a parked fid re-issued to the
 calling Proc: unparked and charged as its walk's would be; `-P9_E_MFILE` at its share, and the Dev
-then clunks it). An orphan the sink takes is queued in its walk's class. An image's idleness is not
+then clunks it). `p9_client_walk_room` asks what a sync walk by the caller would be answered now
+(the share, then the tag and slot waits) and binds nothing: for an op that changes the server before
+its own walk ([[sub-kernel-ninep-dev9p]]'s mkdir). An orphan the sink takes is queued in its walk's class. An image's idleness is not
 under `c->lock`: one that goes idle between a pass and the refusal is given back to the next walk.
 Witnesses: `9p_client.full_fid_reclaim_rescues_walk` (one pass at the boundary rescues the walk; the
 control, with no reclaim, is refused at once), `9p_client.full_fid_reclaim_one_pass_at_boundary`
@@ -49,7 +52,10 @@ control, with no reclaim, is refused at once), `9p_client.full_fid_reclaim_one_p
 for the closer's push, no second pass; the control, a pass that gave nothing back, passes again
 after the wait), `9p_client.full_fid_reclaim_no_repeat` (a pass that gave nothing back is not
 repeated without a wait or a park; the control, a fid parked as the pass ran, earns a second that
-gives it back), `9p_client.dev9p_reclaim_clunks_parked`, `9p_client.fid_park_adopt_recharges`.
+gives it back), `9p_client.dev9p_reclaim_clunks_parked`, `9p_client.fid_park_adopt_recharges`, and
+`dev9p.dirfid_reissue_at_the_share` (a walker one slot below its share is re-issued the parked
+fid with nothing on the wire; at the share it reads `EMFILE`, its own walk is refused before the
+wire too, and the fid taken for it is clunked).
 
 ## The share (FT-3a2, 2026-12-15; ARCH 21.12 part 5; votes M76, M77, M96)
 
@@ -71,8 +77,10 @@ completes the op as the other shortages do. Witnesses: `fid_payer.made_once_per_
 `fid_payer.share_refuses_at_the_share` (`kernel/test/test_fid_payer.c`),
 `9p_client.fid_share_walk_past_share_is_emfile` (with the table also at the walker's limit:
 EMFILE, not ENFILE; a partial walk and a close's build give the charge back; the destroy
-drops the rest) and `9p_client.fid_share_ends_with_the_session` (an exempt slot outside the
-share; the death drops the charges).
+drops the rest), `9p_client.fid_share_ends_with_the_session` (an exempt slot outside the
+share; the death drops the charges) and `9p_client.async_walk_charges_its_payer` (a Loom
+walk's slot is the wire's payer's, not the building thread's: taken at the build, given back
+by a build that fails after it and by the Tclunk, `EMFILE` at the share with nothing built).
 
 ## The walk takes its number; the class (FT-3a1, 2026-12-15; ARCH 21.12 parts 3, 4, 6)
 
@@ -149,17 +157,18 @@ kill does not end, the suite's ender marks both shared clients device-gone
 covers those two waits only: the tables are filled, and the full-pool burst sent, by the
 suite's own thread through the shared pump and drain, so a regression there still parks the
 suite, which test.sh's timeout reports. The device witness
-`tools/interactive/ls-fid-table.exp` drives `usr/pouch-hello/pouch-hello-fdfull.c`: a holder
-opens 512 files and runs the filler as its child, waiting in `waitpid`, which sends nothing
-on the session; the filler opens to the limit and must read errno 23, closes 8 and reopens
-at once with errno 0, so only its own walk can have read the owed replies; after both exit
-the session recovers. The model is
-[[spec-fid-table]] (`specs/fid_table.tla`, three buggy cfgs). Caveats: the bound fids
-include those the kernel holds (up to 64 parked directory fids, fids queued to the
-closer, and the Spoors of the up to 128 images the image cache keeps, idle ones
-included), so `ENFILE` can answer while the kernel could release some; a sender stopped
-forever holds its slot, and the waiter waits for it, killably; the table is shared by
-every Proc on the session until FT-3 (vote M51).
+`tools/interactive/ls-fid-table.exp` drives `usr/pouch-hello/pouch-hello-fdfull.c` in two
+legs. The share: one process holds 700 cached opens of a file, one fid each, and asks for a
+lock, before which each of them binds a second; that passes 1024, so the lock reads errno 37,
+an open for writing 24, and one just after 8 closes 0, since a close gives its share back
+when it is sent. (A lock for each open would never get there: a granted lock drops the file
+from the cache, and every later open holds one fid.) The table: three holders
+open 950 files each and run the filler as the last one's child, waiting in `waitpid`, which
+sends nothing on the session; the filler meets the limit of a Proc that is not exempt (3840)
+before its own, must read errno 23, closes 8 and reopens at once with errno 0, so only its own
+walk can have read the owed replies; after all exit the session recovers. The models are
+[[spec-fid-table]] (the slots and the wait) and [[spec-9p-client]] (the recycled numbers).
+Caveat: a sender stopped forever holds its slot, and the waiter waits for it, killably.
 
 ## Tlock and Tgetlock (B-3h, 2026-10-29)
 

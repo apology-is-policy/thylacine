@@ -262,6 +262,14 @@ u64 pci_bar_decode_size(u32 lo_mask, u32 hi_rb, bool is64) {
     return (u64)(~lo_mask + 1u);            // 32-bit-width invert
 }
 
+// What a refused BAR claim answers. The caller named a device, not a range: a
+// BAR whose size or address no claim can hold is the function's fault, never a
+// bad argument.
+VISIBLE_IF_KERNEL_TESTS
+int pci_bar_claim_errno(int merr) {
+    return merr < 0 && merr != -T_E_INVAL ? merr : -T_E_IO;
+}
+
 // Probe + assign BAR slot `i`. On a present, assignable memory BAR: sizes it,
 // bump-allocates a PA, programs the BAR registers, and creates the exclusive
 // KObj_MMIO claim. Returns 1 (assigned; *out_is64 set), 0 (slot empty /
@@ -327,7 +335,7 @@ static int pci_assign_one_bar(struct KObj_PCI *k, struct virtio_pci_dev *d,
     // The exclusive PA-range claim (also the I-30/I-5 anchor for the mapping).
     int merr = 0;
     struct KObj_MMIO *m = kobj_mmio_create(pa, (size_t)claim_size, &merr);
-    if (!m) return merr < 0 ? merr : -T_E_IO;   // PA overlap / OOM / table full
+    if (!m) return pci_bar_claim_errno(merr);
 
     k->bars[i].pa      = pa;
     k->bars[i].size    = size;          // the DECODED size; regions validate vs this

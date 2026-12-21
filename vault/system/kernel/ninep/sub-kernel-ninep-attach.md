@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -38,7 +38,10 @@ it wrote for: the run is dropped and the error latches for that open's next
 write, fsync or close. A flush a death cancelled keeps its run for the close that
 follows. Test: `p9_closer.dying_lock_release_flushes_shared_run`.
 It asserts one write, the Tclunk after it, the shared fid left open,
-`jobs` +1, `sent` +1, and `dropped` and `refused` unchanged.
+`jobs` +1, `sent` +1, and `dropped` and `refused` unchanged. A dying last close of
+an open that something else still holds queues the same job, whether the holder is
+a reference or the image cache's keep: `p9_closer.dying_last_close_with_holder`
+and `p9_closer.dying_last_close_with_cache_keep`.
 
 ## The create ends are the conn's (2026-10-19, B-3e M7)
 

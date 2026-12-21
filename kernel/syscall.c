@@ -335,6 +335,8 @@ static s64 sys_mmio_create_handler(u64 pa, u64 size, u64 rights) {
     // Validate rights early so a buggy caller doesn't allocate a KObj
     // we'll have to immediately free.
     if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
+    // A range that is none is EINVAL whatever the caller's allowance.
+    if (size == 0 || pa + size < pa)                 return -T_E_INVAL;
 
     // I-34 CreateBegin (specs/allowance.tla): if the caller carries a NARROWED
     // hardware allowance, [pa, pa+size) must lie within it. A broad (NULL)

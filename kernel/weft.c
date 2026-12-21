@@ -746,6 +746,7 @@ static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
     int nunpin = 0;
     int nreplaced = 0;
     int reclaimed = 0;
+    bool slab_short = false;
 
 #ifndef KERNEL_TESTS
     (void)test_only;
@@ -778,6 +779,13 @@ static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
             continue;
         }
         if (now_ns - wb->orphan_since_ns < WEFT_REAP_GRACE_NS) {
+            pp = &wb->reap_next;
+            continue;
+        }
+        // One refill of this pass found no slab: the rest wait for the next,
+        // and the pass goes on to the weaves, whose unmap needs none and gives
+        // memory back.
+        if (slab_short && weft_kind_refills((int)wb->kind)) {
             pp = &wb->reap_next;
             continue;
         }
@@ -826,6 +834,7 @@ static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
         if (short_of_slab) {
             // Nothing changed: the orphan stays mapped and registered, its
             // clock past the grace, and the next sweep tries again.
+            slab_short = true;
             pp = &wb->reap_next;
             continue;
         }

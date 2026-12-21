@@ -1493,6 +1493,58 @@ void test_weft_reap_refill_retries_when_short(void) {
     drop_proc(client);
 }
 
+// Refills short of slab, however many, do not keep a sweep from a weave behind
+// them: its unmap needs no slab and gives memory back. The registry is newest
+// first, so the weave registers first, and eight buffers fill the pass's bound
+// on pinned spaces.
+#define REAP_SHORT_N 8
+void test_weft_reap_short_refills_pass_a_weave(void) {
+    struct Proc *server = make_proc();
+    TEST_ASSERT(server != NULL, "proc_alloc failed");
+    struct Proc *client[REAP_SHORT_N + 1];
+    struct Burrow *v[REAP_SHORT_N + 1];
+    struct weft_binding *b[REAP_SHORT_N + 1];
+    reap_fake_session_init(true);
+    for (int i = 0; i <= REAP_SHORT_N; i++) {
+        client[i] = make_proc();
+        TEST_ASSERT(client[i] != NULL, "proc_alloc failed");
+        reap_fixture_kind(server, client[i], i > 0, &v[i], &b[i]);   // [0] is the weave
+        TEST_ASSERT(b[i] != NULL, "fixture built");
+        vma_drain(server);
+        proc_test_link(client[i]);
+        weft_reap_register_for_test(b[i], fx_reap_fake_client());
+    }
+    u64 now = 8000ull * 1000 * 1000;
+    reap_fake_session_kill();
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now), 0, "dead sweep 1: stamps, no reclaim");
+
+    u64 live = kobj_dma_live_count();
+    vma_refuse_alloc_for_test(true);
+    int short_sweep = weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1);
+    vma_refuse_alloc_for_test(false);
+    TEST_EXPECT_EQ(short_sweep, 1, "short of slab: the weave is reclaimed, no buffer is");
+    TEST_ASSERT(vma_lookup(client[0], WEFT_TEST_VA) == NULL, "the weave is unmapped");
+    TEST_EXPECT_EQ(kobj_dma_live_count(), live - 1, "and its memory came back");
+    for (int i = 1; i <= REAP_SHORT_N; i++) {
+        struct Vma *ov = vma_lookup(client[i], WEFT_TEST_VA);
+        TEST_ASSERT(ov != NULL && ov->burrow == v[i], "each buffer is still mapped");
+    }
+
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 2), REAP_SHORT_N,
+        "with slab again the next sweep refills them all");
+    TEST_EXPECT_EQ(kobj_dma_live_count(), live - 1 - REAP_SHORT_N, "every buffer came back too");
+
+    for (int i = 0; i <= REAP_SHORT_N; i++) {
+        weft_reap_unregister(b[i]);
+        TEST_EXPECT_EQ(weft_binding_clunk_unmap(b[i], client[i]), i > 0 ? 0 : -1,
+            "the clunk unmaps a buffer's zero pages, and nothing for the weave");
+        weft_binding_release(b[i]);
+        proc_test_unlink(client[i]);
+        drop_proc(client[i]);
+    }
+    drop_proc(server);
+}
+
 // ---------------------------------------------------------------------------
 // weft.sharer_charge_released_at_detach (#131)
 //

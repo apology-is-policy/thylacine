@@ -664,6 +664,13 @@ void p9_client_set_reclaim(struct p9_client *c, p9_reclaim_fn fn, void *arg);
 // that is (`exempt`) or is not exempt; a walk at its limit waits for that push.
 // 0, or -1 for a fid not bound, the root, or one already parked or queued.
 int  p9_client_fid_park(struct p9_client *c, u32 fid);
+// The reclaim can find a parked fid from here on: a walk whose pass came before
+// makes another. Called once the Dev's table holds the fid.
+void p9_client_park_findable(struct p9_client *c);
+// Whether the caller's next walk for a new fid would be let in now: waits for a
+// tag and a slot as that walk does and takes neither. 0, or that walk's refusal
+// (-P9_E_MFILE at its share, -P9_E_NFILE at the table's limit).
+int  p9_client_walk_room(struct p9_client *c);
 int  p9_client_fid_keep(struct p9_client *c, u32 fid);
 int  p9_client_fid_queue(struct p9_client *c, u32 fid, bool exempt);
 // The closer could not send a queued fid's Tclunk: a walk waiting for it looks
@@ -914,6 +921,11 @@ void p9_client_reader_unhook(struct p9_client *c, struct p9_reader_hook *h);
 // Tflush build/send latches the session dead (no regression vs the pre-#845
 // reclaim). The caller must NOT touch the engine for `rpc` afterward.
 void p9_client_abandon_async(struct p9_client *c, struct p9_rpc *rpc);
+
+// What an async op answers when a synchronous call made for it, before its own
+// submit, failed with `rc`: the reason the session died, as submit_async answers
+// (I-29: one reason for every op of a dead session), or `rc` while it lives.
+int p9_client_async_error(struct p9_client *c, int rc);
 
 #ifdef KERNEL_TESTS
 // Mark the whole session DEVICE-GONE (MENAGERIE.md section 10): latch it dead

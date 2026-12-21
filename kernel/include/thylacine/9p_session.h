@@ -299,7 +299,8 @@ struct p9_session {
     size_t                n_unsent_slots;
     // The kernel's hand-overs (ARCH 21.12 part 7): fids the 9P Dev parks, fids
     // queued to the closer, and those of them a Proc that is not exempt queued.
-    // park_events counts parks, so a walk can tell one made after its reclaim.
+    // park_events counts the parks a reclaim can find, so a walk can tell one made
+    // after its own.
     size_t                n_parked_fids;
     size_t                n_queued_fids;
     size_t                n_queued_nonexempt;
@@ -409,15 +410,6 @@ int p9_session_send_walkgetattr(struct p9_session *s,
                                 const u8 *const *names,
                                 const size_t *name_lens);
 
-// Build a Tclunk on `fid`. Only valid in state OPEN. Preconditions:
-//   - fid is bound.
-//   - fid is NOT the root fid (root released only at session close).
-//   - No other in-flight op targets fid.
-// Send-time unbinds fid (the spec's canonical client-discipline shape),
-// and keeps its slot reserved until the Rclunk, so a take-back of a
-// never-sent Tclunk can always re-bind it, and the number is not handed out
-// until the server has let the fid go. `exempt`: whether the Proc the Tclunk
-// is for is exempt (ARCH 21.12 part 6).
 // Name the payer of the slot a walk just reserved under number `fid`, which
 // holds the reference p9_client's charge took: the session drops that charge
 // through fid_uncharge when the slot ends without binding, at its Tclunk's
@@ -439,6 +431,10 @@ void p9_session_drop_charges(struct p9_session *s);
 enum p9_handover { P9_HANDOVER_PARK, P9_HANDOVER_QUEUE, P9_HANDOVER_KEEP };
 int  p9_session_fid_handover(struct p9_session *s, u32 fid, enum p9_handover how,
                              bool exempt);
+// The Dev's table holds a parked fid now. The park is counted here and not at the
+// hand-over: a walk that looked in between would hold the event for seen, and be
+// refused over a fid its next pass could give back.
+void p9_session_park_findable(struct p9_session *s);
 // A parked fid goes back to use. -1 unless it was parked.
 int  p9_session_fid_unpark(struct p9_session *s, u32 fid);
 // The closer could not send a queued fid's Tclunk. -1 unless it was queued.
@@ -451,6 +447,15 @@ u64    p9_session_park_events(const struct p9_session *s);
 // (ARCH 21.12 part 6).
 bool   p9_session_at_reserve(const struct p9_session *s, bool exempt);
 
+// Build a Tclunk on `fid`. Only valid in state OPEN. Preconditions:
+//   - fid is bound.
+//   - fid is NOT the root fid (root released only at session close).
+//   - No other in-flight op targets fid.
+// Send-time unbinds fid (the spec's canonical client-discipline shape),
+// and keeps its slot reserved until the Rclunk, so a take-back of a
+// never-sent Tclunk can always re-bind it, and the number is not handed out
+// until the server has let the fid go. `exempt`: whether the Proc the Tclunk
+// is for is exempt (ARCH 21.12 part 6).
 int p9_session_send_clunk(struct p9_session *s,
                           u8 *out, size_t cap,
                           u32 fid, bool exempt);

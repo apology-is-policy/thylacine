@@ -137,10 +137,23 @@ static bool dev9p_content_versioned(struct Spoor *c) {
            __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
 }
 
-// The image cache keeps the file (ARCH 21.12 part 7): its fid is the kernel's.
+// Only the image cache holds the open now (ARCH 21.12 part 7), so every fid it
+// holds is the kernel's: its own, those a lock or a Loom registration bound,
+// and, once nothing else holds the run's base, the base's. Neither co_ fid can
+// be bound after this: binding one takes a reference.
 static void dev9p_handover(struct Spoor *c) {
     struct dev9p_priv *p = priv_of(c);
-    if (p && p->client && p->fid_owned) (void)p9_client_fid_keep(p->client, p->fid);
+    if (!p || !p->client) return;
+    if (p->fid_owned) (void)p9_client_fid_keep(p->client, p->fid);
+    if (!p->cached_open) return;
+    u32 rfid = __atomic_load_n(&p->co_rfid, __ATOMIC_ACQUIRE);
+    u32 kfid = __atomic_load_n(&p->co_kfid, __ATOMIC_ACQUIRE);
+    if (rfid != P9_NOFID) (void)p9_client_fid_keep(p->client, rfid);
+    if (kfid != P9_NOFID) (void)p9_client_fid_keep(p->client, kfid);
+    if (p->co_start) {
+        p->co_start_kept = true;
+        spoor_keep(p->co_start);
+    }
 }
 
 void dev9p_stamp_origin(struct Spoor *root, const struct Spoor *transport) {
@@ -2611,8 +2624,12 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
         // Directory: Tmkdir leaves p->fid at the PARENT, so after creating
         // the dir we walk parent->name into a fresh fid, swap it in, and
         // lopen it OREAD (you readdir a directory, never write it).
-        int rc = p9_client_mkdir(p->client, p->fid, (const u8 *)name, name_len,
-                                  mode, gid, &qid);
+        // That walk's refusal is asked for first: at the caller's share, or with
+        // the table full, the directory would be made and its open refused.
+        int rc = p9_client_walk_room(p->client);
+        if (rc != 0) { p->create_errno = rc; return NULL; }   // nothing made
+        rc = p9_client_mkdir(p->client, p->fid, (const u8 *)name, name_len,
+                             mode, gid, &qid);
         if (rc != 0) {                            // p->fid still parent; caller clunks
             p->create_errno = rc;                 // #99: record the real Rlerror errno (e.g. -EEXIST)
             p->fid_suspect = true;                // #99 F2: G2-symmetric with the lcreate arm
@@ -2632,7 +2649,8 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
         if (rc != 0 || nwqid != 1) {
             p->create_errno = (rc != 0) ? rc : -T_E_IO;  // #99 F3: dir created; walk-to-child failed
             p->fid_suspect = true;
-            dev9p_clunk_fid(p->client, p->attached_owner, dir_fid);
+            if (dir_fid != P9_NOFID)
+                dev9p_clunk_fid(p->client, p->attached_owner, dir_fid);
             return NULL;                          // p->fid still parent; caller clunks
         }
         // Swap: clunk the parent clone, adopt the new-dir fid. From here a
@@ -2992,7 +3010,8 @@ static int dev9p_close(struct Spoor *c) {
             dev9p_close_clunk(p->client, p->attached_owner, p->co_kfid);
         if (p->co_names) kfree(p->co_names);
         p->co_names = NULL;
-        if (p->co_start) spoor_clunk(p->co_start);
+        if (p->co_start_kept) spoor_unkeep(p->co_start);
+        else                  spoor_clunk(p->co_start);     // NULL-safe
         p->co_start = NULL;
     }
 
@@ -3078,6 +3097,7 @@ static int dev9p_close(struct Spoor *c) {
                 // Parked first, so a take after the put finds it so (part 7).
                 (void)p9_client_fid_park(p->client, p->fid);
                 s64 vic = dirfid_put(p->client, c->qid.path, p->fid, epoch);
+                p9_client_park_findable(p->client);
                 parked = true;
                 if (vic >= 0)
                     dev9p_close_clunk(p->client, p->attached_owner, (u32)vic);
@@ -3809,8 +3829,9 @@ static int dev9p_lock_sync(struct Spoor *c, u32 how) {
 // A thread that may not wait (a death reached it, or reaches it here) cannot
 // send, and an exit's close cannot wait for memory. With nothing else holding
 // c, its last reference follows at once and hands the run to a closer with the
-// clunk, which releases the locks. With a holder that might never let go, a
-// closer does the flush and the unlock now. Either way the run stays in the
+// clunk, which releases the locks. With a holder that might never let go (a
+// map's reference, the image cache's keep), a closer does the flush and the
+// unlock now. Either way the run stays in the
 // holder registry until it lands (LARDER-DESIGN 12.6): c stays registered
 // while staged, and the clunk's job takes c's place.
 //
@@ -3862,8 +3883,7 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
     if (granted) __atomic_store_n(&p->lock_granted, true, __ATOMIC_SEQ_CST);
     // An attach root's clunk never comes: the session owns its fid. A job that
     // cannot be had for memory leaves the locks until the last reference.
-    if (__atomic_load_n(&c->ref, __ATOMIC_ACQUIRE) > 1 ||
-        (!p->fid_owned && !p->cached_open)) {
+    if (spoor_others_hold(c) || (!p->fid_owned && !p->cached_open)) {
         int qr = dev9p_lock_flush_queue(p, c, /*release_locks=*/true, staged);
         if (qr == -T_E_NOMEM && granted &&
             p9_client_fid_held(p->client, lock_fid(p)))

@@ -3573,6 +3573,73 @@ static struct Spoor *loom_walk_sub(struct Spoor *root, u32 *out_fid) {
     return nc;
 }
 
+static s32 loom_dm_submit(struct Loom *l, u8 opcode, u32 len, u64 offset,
+                          u64 r1, u64 r2, u64 r3);
+
+// The six ops ask the parent's stat before their own submit. On a session whose
+// server went, that stat's failure is the server's going too, so each answers what
+// an op past the gate answers: device-gone. The control turns the recorded reason
+// and nothing else: the same ops then answer -EIO.
+void test_9p_client_loom_dirmut_dead_server_reason(void) {
+    static const struct { u8 op; u32 len; u64 r1, r3; } ops[6] = {
+        { LOOM_OP_MKDIR, 3, 0755u, 0 },     { LOOM_OP_MKNOD, 3, 0010644u, 0 },
+        { LOOM_OP_SYMLINK, 6, 3, 0 },       { LOOM_OP_UNLINKAT, 3, 0, 0 },
+        { LOOM_OP_RENAMEAT, 6, 3, 1 },      { LOOM_OP_LINK, 3, 0, 1 },
+    };
+    loom_ga_reset();
+    loom_ga_dir(0755u, 0x1234u, 0x5678u);
+    struct Spoor *root = loom_mut_open();
+    TEST_ASSERT(root != NULL, "capture client + root");
+    u32 sub_fid = P9_NOFID;
+    struct Spoor *sub = loom_walk_sub(root, &sub_fid);
+    TEST_ASSERT(sub != NULL, "a second directory Spoor");
+    struct Loom *l = loom_create(8, 16, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    loom_install_test_handle(l, 0, root, RIGHT_READ | RIGHT_WRITE);
+    loom_install_test_handle(l, 1, sub,  RIGHT_READ | RIGHT_WRITE);
+    struct Burrow *b; u8 *bkva;
+    loom_install_test_buf(l, 0, PAGE_SIZE, &b, &bkva);
+    for (u32 i = 0; i < 6; i++) bkva[i] = (u8)("abcdef"[i]);
+    struct Proc *who = loom_test_ident(l, 0x1234u, 0x5678u, 0);
+
+    s32 live = loom_dm_submit(l, LOOM_OP_UNLINKAT, 3, 0, 0, 0, 0);
+    p9_client_mark_devgone(fx_client());
+    s32 gone[6], broke[6];
+    for (u32 i = 0; i < 6; i++) gone[i] = loom_dm_submit(l, ops[i].op, ops[i].len, 0, ops[i].r1, 0, ops[i].r3);
+    // Where the Dev enforces no rwx only the create group's stat is taken.
+    struct Dev d9;
+    volatile u8 *dst = (volatile u8 *)&d9;
+    const u8 *src = (const u8 *)&dev9p;
+    for (u64 i = 0; i < sizeof d9; i++) dst[i] = src[i];
+    d9.perm_enforced = false;
+    struct Dev *real = root->dev;
+    root->dev = &d9;
+    s32 group = loom_dm_submit(l, LOOM_OP_MKDIR, 3, 0, 0755u, 0, 0);
+    root->dev = real;
+    fx_client()->devgone = false;
+    for (u32 i = 0; i < 6; i++) broke[i] = loom_dm_submit(l, ops[i].op, ops[i].len, 0, ops[i].r1, 0, ops[i].r3);
+
+    u64 left = (u64)l->async_inflight;
+    burrow_unref(b);
+    loom_unref(l);
+    spoor_clunk(sub);
+    spoor_clunk(root);
+    bool bound = who != NULL;
+    loom_test_ident_drop(who);
+    loom_ga_reset();
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+
+    TEST_ASSERT(bound, "premise: the creator's identity was bound");
+    TEST_EXPECT_EQ((u64)(s64)live, 0ull, "control: on the live session the op reaches the wire");
+    for (u32 i = 0; i < 6; i++) {
+        TEST_EXPECT_EQ((u64)(s64)gone[i], (u64)(s64)(-(s32)T_E_NODEV), "the server went: device-gone");
+        TEST_EXPECT_EQ((u64)(s64)broke[i], (u64)(s64)(-(s32)T_E_IO), "control: a broken stream: -EIO");
+    }
+    TEST_EXPECT_EQ((u64)(s64)group, (u64)(s64)(-(s32)T_E_NODEV), "the create group's stat: device-gone");
+    TEST_EXPECT_EQ(left, 0ull, "every op reaped");
+}
+
 // Submit ONE mutation SQE at the ring's next slot (handle 0 = the directory; r3 =
 // the second handle), wait for it, reap its CQE, and return the result -- so a
 // long leg table never fills the CQ and each leg reads exactly its own CQE.
@@ -5068,6 +5135,91 @@ void test_9p_client_full_fid_async_walk_refusals(void) {
     TEST_EXPECT_EQ((u64)(s64)ast, (u64)(s64)-P9_E_AGAIN, "its completion carries -EAGAIN");
     TEST_ASSERT(again, "the wire marks it a local refusal (retryable)");
     TEST_EXPECT_EQ(inflight, 1ull, "only the clunk is in flight");
+    TEST_ASSERT(live, "the session lives");
+}
+
+static u32 payer_count(const struct FidPayer *fp) {
+    return fp ? __atomic_load_n(&fp->count, __ATOMIC_RELAXED) : 0xffffffffu;
+}
+
+// A Loom walk's slot is charged to the payer the wire carries, not to the thread
+// that builds it (ARCH 21.12 part 5): taken with the slot, given back by a build
+// that fails after it and by the fid's Tclunk, and refused EMFILE at the share
+// before anything is built.
+void test_9p_client_async_walk_charges_its_payer(void) {
+    int up = full_fid_up();
+    struct p9_session *s = &fx_client()->session;
+    struct Proc *p = proc_alloc();
+    struct FidPayer *fp = p ? proc_fid_payer(p) : NULL;
+    struct loom_service_wire w;
+    for (size_t i = 0; i < sizeof(w); i++) ((u8 *)&w)[i] = 0;
+    w.kind = P9_TWALK;
+    w.payer = fp;
+    w.component_len = 1;
+    w.component[0] = 'f';
+    struct p9_rpc rpc;
+    for (size_t i = 0; i < sizeof(rpc); i++) ((u8 *)&rpc)[i] = 0;
+    rpc.on_complete = full_fid_async_done;
+    bool ready = up == 0 && fp != NULL;
+
+    // A source the session never bound: the build fails with the charge taken.
+    w.fid = 77;
+    int brc = ready ? loom_private_wire_submit(fx_client(), &rpc, &w) : 0x7fffffff;
+    u32 after_failed = payer_count(fp);
+    u32 refs_failed = fp ? __atomic_load_n(&fp->refs, __ATOMIC_RELAXED) : 0;
+
+    // Accepted: the slot is the payer's from the build.
+    w.fid = 0;
+    g_full_fid_async_status = 0x7fffffff;
+    int orc = ready ? loom_private_wire_submit(fx_client(), &rpc, &w) : 0x7fffffff;
+    u32 in_flight = payer_count(fp);
+    // A sync op reads the Rwalk before its own reply.
+    u32 other = P9_NOFID;
+    struct p9_qid q;
+    const u8 nm[] = {'g'};
+    int src = orc == 0 ? p9_client_walk_one(fx_client(), 0, &other, nm, sizeof(nm), &q) : 0x7fffffff;
+    int ost = g_full_fid_async_status;
+    bool share = false;
+    void *who = src == 0 ? p9_session_fid_payer_for_test(s, w.new_fid, &share) : NULL;
+    u32 bound = payer_count(fp);
+    int crc = src == 0 ? p9_client_clunk_async_for(fx_client(), w.new_fid, false) : 0x7fffffff;
+    u32 clunked = payer_count(fp);
+
+    // At the share.
+    u32 filled = 0;
+    while (ready && payer_count(fp) < PROC_FID_SHARE && fid_payer_charge(fp, true) == 0) filled++;
+    size_t used0 = p9_session_n_bound_fids(s) + p9_session_n_reserved_slots(s);
+    g_full_fid_async_status = 0x7fffffff;
+    int mrc = crc == 0 ? loom_private_wire_submit(fx_client(), &rpc, &w) : 0x7fffffff;
+    int mst = g_full_fid_async_status;
+    bool mbuilt = w.built;
+    bool again = w.local_again;
+    size_t used1 = p9_session_n_bound_fids(s) + p9_session_n_reserved_slots(s);
+    u32 at = payer_count(fp);
+    for (u32 i = 0; i < filled; i++) fid_payer_uncharge(fp, true);
+    bool live = up == 0 && !fx_client()->dead;
+    full_fid_down(up);
+    if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(fp != NULL, "premise: another Proc's payer");
+    TEST_ASSERT(brc < 0 && brc != -P9_E_MFILE, "a walk from a fid never bound is not built");
+    TEST_EXPECT_EQ((u64)after_failed, 0ull, "the failed build gives its charge back");
+    TEST_EXPECT_EQ((u64)refs_failed, 1ull, "and the slot's reference with it");
+    TEST_EXPECT_EQ((u64)(s64)orc, 0ull, "a walk is accepted");
+    TEST_EXPECT_EQ((u64)in_flight, 1ull, "charged once at its build");
+    TEST_EXPECT_EQ((u64)(s64)src, 0ull, "control: a sync walk reads its reply");
+    TEST_EXPECT_EQ((u64)(s64)ost, 0ull, "it completes");
+    TEST_ASSERT(who == fp && share, "the bound slot names the wire's payer, counted in its share");
+    TEST_EXPECT_EQ((u64)bound, 1ull, "and is still one charge: the sync walk's is this thread's Proc's");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "its Tclunk is built");
+    TEST_EXPECT_EQ((u64)clunked, 0ull, "and gives the charge back");
+    TEST_EXPECT_EQ((u64)filled, (u64)PROC_FID_SHARE, "control: the share filled");
+    TEST_EXPECT_EQ((u64)(s64)mrc, (u64)(s64)-P9_E_MFILE, "at the share the walk is refused EMFILE");
+    TEST_EXPECT_EQ((u64)(s64)mst, (u64)(s64)-P9_E_MFILE, "its completion carries EMFILE");
+    TEST_ASSERT(!mbuilt && !again, "nothing is built, and nothing says to try again");
+    TEST_EXPECT_EQ((u64)used1, (u64)used0, "no slot is taken");
+    TEST_EXPECT_EQ((u64)at, (u64)PROC_FID_SHARE, "and the count stands at the share");
     TEST_ASSERT(live, "the session lives");
 }
 
@@ -8912,7 +9064,10 @@ static int test_reclaim_nothing_new(void *arg, bool exempt) {
     struct p9_client *c = (struct p9_client *)arg;
     u32 call = ++g_rn_calls;
     if (call == 1) {
-        if (g_rn_park != P9_NOFID) g_rn_pk = p9_client_fid_park(c, g_rn_park);
+        if (g_rn_park != P9_NOFID) {
+            g_rn_pk = p9_client_fid_park(c, g_rn_park);
+            p9_client_park_findable(c);
+        }
         return 0;
     }
     u32 f = P9_NOFID;

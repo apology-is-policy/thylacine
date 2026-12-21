@@ -2089,7 +2089,7 @@ The FT-3 code sites (FT-3a1 to FT-3a3, 2026-12-15):
 | `NoMem(s)` | `p9_session_fid_room`'s `P9_SLOT_NOMEM` (no chunk, and `slot_wait` finds nothing reserved or queued) -> `-P9_E_NOMEM` |
 | `Limit(s)` / `AtReserve(s)` | `slot_room`'s limit (`P9_SESSION_FIDS_MAX - P9_FID_RESERVE` for a Proc that is not exempt) / `p9_session_at_reserve` |
 | `ReservedNE` / `QueuedNE` | `p9_session.n_reserved_nonexempt` (each reservation's `slot_exempt`) / `n_queued_nonexempt` (the slot's `queued_ne` bit) |
-| `Park(s)` | `dev9p_close` -> `p9_client_fid_park` (handover PARK: the slot's `parked` bit, the binder uncharged) before `dirfid_put`; the image cache's install -> `Dev.handover` -> `p9_client_fid_keep` (KEEP) |
+| `Park(s)` | `dev9p_close` -> `p9_client_fid_park` (handover PARK: the slot's `parked` bit, the binder uncharged) before `dirfid_put`; the last reference of a file only the image cache still keeps (`spoor_keep`, vote M110) -> `Dev.handover` -> `p9_client_fid_keep` (KEEP; the fid is given back once the image is idle) |
 | `Reclaim(s)` | `client_await_slot_locked`'s pass -> the client's `reclaim` hook (`attached_reclaim` -> `dev9p_reclaim`: every parked dir fid, then `image_cache_reclaim_dev`), Tclunks in the walk's class; `swept` = `c->reclaim_passes` moved since the walk began |
 | `CTakeBack(s)` -> `kbound` | `p9_attached_defer_close` / the orphan sink -> handover QUEUE (the `queued` bit); a take-back of the closer's own Tclunk queues it again (`clunk_queued`) |
 | `KClose(s)` | the closer's `p9_client_clunk_async_for`: its build clears the bit; a Tclunk never sent -> `p9_client_fid_unqueue` + a progress signal |
@@ -2099,7 +2099,8 @@ Witnesses: `9p_fid_table.handover`, `9p_client.full_fid_reclaim_rescues_walk` (o
 the control is refused at once), `9p_client.full_fid_reclaim_one_pass_at_boundary` (no second pass at the
 boundary once one gave a fid back, the walk's own or another's), `9p_client.full_fid_reclaim_no_repeat`
 (a pass that gave nothing back is not repeated without a wait or a park),
-`9p_client.dev9p_reclaim_clunks_parked`, `image.reclaim_dev_takes_only_its_idle`.
+`9p_client.dev9p_reclaim_clunks_parked`, `image.reclaim_dev_takes_only_its_idle`,
+`image.reclaim_counts_what_it_closes`, `dev9p.image_keeps_charge_while_open`.
 
 TLC 2026-11-25, `-workers 1 -lncheck final`; the FT-3 remodel 2026-12-15 on thyla-pi (Raspberry Pi 5), the same flags. Checker: `specs/check-fid-table.sh`
 (verdicts by name, counts pinned; negative control: a wrong clean pin and the

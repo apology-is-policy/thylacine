@@ -19,6 +19,7 @@
 #include <thylacine/sched.h>
 #include <thylacine/thread.h>
 #include <thylacine/9p_wire.h>
+#include <thylacine/burrow.h>
 #include <thylacine/dev.h>
 #include <thylacine/dev9p.h>
 #include <thylacine/poll.h>
@@ -34,6 +35,8 @@
 #include <thylacine/path.h>
 #include <thylacine/territory.h>
 #include <thylacine/9p_attach.h>
+#include <thylacine/errno.h>
+#include <thylacine/fid_payer.h>
 #include <thylacine/image.h>
 #include <thylacine/vma.h>
 
@@ -130,6 +133,7 @@ static u64  g_ga_valid = 0x7ffu;     // the Rgetattr valid mask (default BASIC)
 static u32  g_create_gid;            // the gid the last Tlcreate / Tmkdir carried
 static u32  g_create_mode;           // M8: the mode the last Tlcreate / Tmkdir carried
 static u32  g_create_flags;          // the open flags the last Tlcreate carried
+static u32  g_mkdir_seen;            // Tmkdirs on the wire
 static u32  g_ga_mode = 0100644u;    // M8: the mode every attribute reply reports
 static u32  g_ga_gid = 0x5678u;      // F-5: the gid every Rgetattr reports
 static u32  g_ga_fail_ecode;         // != 0: every Tgetattr answers Rlerror(ecode)
@@ -549,6 +553,7 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         return (int)total;
     }
     if (type == P9_TMKDIR) {
+        g_mkdir_seen++;
         // Tmkdir body: dfid[4] name[s] mode[4] gid[4].
         if (req_len >= (size_t)P9_HDR_LEN + 6) {
             size_t go = (size_t)P9_HDR_LEN + 6 + ((u32)req[11] | ((u32)req[12] << 8)) + 4;
@@ -1522,8 +1527,11 @@ void test_dev9p_dirfid_consume_and_recycle(void) {
     TEST_ASSERT(w1 != NULL && w1->spoor == nc1, "bind walk 1");
     TEST_EXPECT_EQ((u64)g_wga_seen, 1ull, "walk 1 wired");
     walkqid_free(w1);
+    u64 parks0 = p9_session_park_events(&fx_client()->session);
     spoor_clunk(nc1);   // unopened dir fid -> PARKED, not clunked
     TEST_EXPECT_EQ((u64)g_clunk_seen, 0ull, "donate elides the clunk");
+    TEST_EXPECT_EQ(p9_session_park_events(&fx_client()->session) - parks0, 1ull,
+                   "a walk refused a slot can tell that a reclaim would find one more");
 
     // Walk 2: consumed from the cache -- zero wire ops.
     struct Spoor *nc2 = spoor_clone(root);
@@ -1822,6 +1830,140 @@ void test_dev9p_create_dir(void) {
 
     spoor_clunk(nc);
     teardown(root);
+}
+
+// A Proc near its share of fids (ARCH 21.12 part 5), on a thread of a fresh Proc,
+// which is not exempt as this one's is. `leave` slots of the share are left free.
+static struct test_dying g_share_thread;
+static struct share_leg {
+    struct Spoor *root;
+    u32           leave;
+    bool          ran;       // the leg reached its call, at the count it asked for
+    bool          ok;
+    s64           err;
+} g_share;
+
+static u32 share_fill(struct FidPayer *fp, u32 leave) {
+    u32 n = 0;
+    while (__atomic_load_n(&fp->count, __ATOMIC_RELAXED) < PROC_FID_SHARE - leave &&
+           fid_payer_charge(fp, true) == 0) n++;
+    return n;
+}
+
+static void share_run(void (*fn)(void *arg), u32 leave, struct Spoor *root) {
+    g_share = (struct share_leg){ .root = root, .leave = leave };
+    if (!test_dying_start(&g_share_thread, fn, NULL, /*dead_now=*/false)) return;
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_share_thread));
+    if (!test_dying_done(&g_share_thread)) { g_share.ran = false; return; }
+    test_dying_reap(&g_share_thread);
+}
+
+static void share_mkdir(void *arg) {
+    (void)arg;
+    struct FidPayer *fp = proc_fid_payer(current_thread()->proc);
+    struct Spoor *nc = fp ? spoor_clone(g_share.root) : NULL;
+    if (!nc) return;
+    struct Walkqid *w = dev9p.walk(g_share.root, nc, NULL, 0);
+    if (!w) { nc->aux = NULL; spoor_unref(nc); return; }
+    walkqid_free(w);
+    u32 n = share_fill(fp, g_share.leave);
+    g_share.ran = __atomic_load_n(&fp->count, __ATOMIC_RELAXED) == PROC_FID_SHARE - g_share.leave;
+    g_share.ok  = dev9p.create(nc, "newdir", 0 /*OREAD*/, 0x80000000u | 0755u, 1000u) == nc;
+    g_share.err = g_share.ok ? 0 : dev9p_create_errno(nc);
+    for (u32 i = 0; i < n; i++) fid_payer_uncharge(fp, true);
+    spoor_clunk(nc);
+}
+
+// mkdir needs a second fid, for the new directory, and at the caller's share it is
+// refused before the directory is made: a caller told EMFILE may close a file and
+// retry, and must not then be told EEXIST. The control has one slot free.
+void test_dev9p_create_dir_at_the_share_makes_nothing(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    g_mkdir_seen = 0;
+    share_run(share_mkdir, 1, root);
+    struct share_leg roomy = g_share;
+    u32 made = g_mkdir_seen;
+    share_run(share_mkdir, 0, root);
+    struct share_leg full = g_share;
+    u32 made2 = g_mkdir_seen;
+    bool live = !fx_client()->dead;
+    if (!g_share_thread.proc) teardown(root);
+
+    TEST_ASSERT(roomy.ran && full.ran, "both callers ran, one slot below their share and at it");
+    TEST_ASSERT(roomy.ok, "control: with one slot free the directory is made and opened");
+    TEST_EXPECT_EQ((u64)made, 1ull, "control: by one Tmkdir");
+    TEST_ASSERT(!full.ok, "at the share it is refused");
+    TEST_EXPECT_EQ((u64)full.err, (u64)(s64)-T_E_MFILE, "EMFILE, the caller's own limit");
+    TEST_EXPECT_EQ((u64)made2, (u64)made, "and no Tmkdir was sent");
+    TEST_ASSERT(live, "the session lives");
+}
+
+static void share_reissue(void *arg) {
+    (void)arg;
+    struct FidPayer *fp = proc_fid_payer(current_thread()->proc);
+    struct Spoor *nc = fp ? spoor_clone(g_share.root) : NULL;
+    if (!nc) return;
+    const char  *names[1] = { "d" };
+    const size_t lens[1]  = { 1 };
+    struct t_stat sts[1];
+    int why = 0;
+    u32 n = share_fill(fp, g_share.leave);
+    g_share.ran = __atomic_load_n(&fp->count, __ATOMIC_RELAXED) == PROC_FID_SHARE - g_share.leave;
+    struct Walkqid *w = dev_walk_attrs(g_share.root, nc, names, lens, 1, sts, &why);
+    g_share.ok  = w && w->spoor == nc;
+    g_share.err = why;
+    // The re-issued fid is one more slot of this Proc's share.
+    if (g_share.ok) g_share.ran = g_share.ran && fid_payer_at_share(fp, true);
+    if (w) walkqid_free(w);
+    if (g_share.ok) spoor_clunk(nc);
+    else            { nc->aux = NULL; spoor_unref(nc); }
+    for (u32 i = 0; i < n; i++) fid_payer_uncharge(fp, true);
+}
+
+// A directory's parked fid is re-issued to a walker with room in its share, with
+// nothing on the wire, and charged to it. At its share the walker is refused
+// EMFILE as its own walk would be, and the parked fid, taken for it, is clunked.
+void test_dev9p_dirfid_reissue_at_the_share(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    g_wga_seen = 0; g_clunk_seen = 0;
+    g_wga_type_ov = P9_QTDIR; g_wga_path_base = 0x20;
+    const char  *names[1] = { "d" };
+    const size_t lens[1]  = { 1 };
+    struct t_stat sts[1];
+    struct Spoor *nc = spoor_clone(root);
+    struct Walkqid *w = nc ? dev9p.walk_attrs(root, nc, names, lens, 1, sts) : NULL;
+    bool parked = w && w->spoor == nc;
+    if (w) walkqid_free(w);
+    if (parked) spoor_clunk(nc);                       // parks the fid
+    else if (nc) { nc->aux = NULL; spoor_unref(nc); }
+    u32 wga0 = g_wga_seen, cl0 = g_clunk_seen;
+
+    share_run(share_reissue, 1, root);
+    struct share_leg roomy = g_share;
+    u32 wga1 = g_wga_seen, cl1 = g_clunk_seen;
+    u64 kept = (u64)p9_session_n_parked_fids(&fx_client()->session);
+    share_run(share_reissue, 0, root);
+    struct share_leg full = g_share;
+    u32 wga2 = g_wga_seen, cl2 = g_clunk_seen;
+    u64 left = (u64)p9_session_n_parked_fids(&fx_client()->session);
+    bool live = !fx_client()->dead;
+    g_wga_type_ov = 0; g_wga_path_base = 0x20;
+    if (!g_share_thread.proc) teardown(root);
+
+    TEST_ASSERT(parked && wga0 == 1u && cl0 == 0u, "premise: one walk on the wire, its fid parked");
+    TEST_ASSERT(roomy.ran && full.ran, "both walkers ran, one slot below their share and at it");
+    TEST_ASSERT(roomy.ok, "control: with one slot free the parked fid is re-issued");
+    TEST_EXPECT_EQ((u64)wga1, (u64)wga0, "control: with nothing on the wire");
+    TEST_EXPECT_EQ((u64)cl1, 0ull, "control: and its close parks it again");
+    TEST_EXPECT_EQ(kept, 1ull, "control: one fid parked");
+    TEST_ASSERT(!full.ok, "at the share the walk is refused");
+    TEST_EXPECT_EQ((u64)full.err, (u64)T_E_MFILE, "EMFILE, the walker's own limit");
+    TEST_EXPECT_EQ((u64)wga2, (u64)wga0, "its own walk is refused before the wire too");
+    TEST_EXPECT_EQ((u64)cl2, 1ull, "the fid taken for it is clunked");
+    TEST_EXPECT_EQ(left, 0ull, "and no longer parked");
+    TEST_ASSERT(live, "the session lives");
 }
 
 // dev9p.fsync routes through p9_client_fsync -> Tsync; the responder Rfsync
@@ -9170,18 +9312,20 @@ void test_dev9p_origin_format_ns(void) {
 // lock. The owner table and the call are test_filelock.c's.
 // =============================================================================
 
-// `fileA` walked and opened ORDWR on the fixture's client, or NULL.
-static struct Spoor *lk_open_file(struct Spoor *root) {
+// `fileA` walked and opened on the fixture's client, or NULL.
+static struct Spoor *lk_open_mode(struct Spoor *root, int omode) {
     struct Spoor *nc = spoor_clone(root);
     if (!nc) return NULL;
     const char *names[1] = { "fileA" };
     struct Walkqid *w = dev9p.walk(root, nc, names, 1);
     if (!w) { nc->aux = NULL; spoor_unref(nc); return NULL; }
     walkqid_free(w);
-    struct Spoor *o = dev9p.open(nc, 2 /*ORDWR*/);
+    struct Spoor *o = dev9p.open(nc, omode);
     if (!o) { spoor_clunk(nc); return NULL; }
     return o;
 }
+static struct Spoor *lk_open_file(struct Spoor *root) { return lk_open_mode(root, 2 /*ORDWR*/); }
+static struct Spoor *lk_open_read(struct Spoor *root) { return lk_open_mode(root, 0 /*OREAD*/); }
 
 // A reference goes. The async Rclunk a last one left unread: the loopback holds
 // one reply.
@@ -9810,6 +9954,150 @@ void test_dev9p_cached_open_loose_lock(void) {
     larder_destroy(&fx_client()->larder);
     __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
+}
+
+// Who a fid's slot is charged to, or NULL.
+static void *fid_payer_of(u32 fid) {
+    bool share;
+    return p9_session_fid_payer_for_test(&fx_client()->session, fid, &share);
+}
+
+static bool fid_is_bound(u32 fid) {
+    return p9_session_fid_bound(&fx_client()->session, fid);
+}
+
+// Map one page of the open file `f` through the image cache and unmap it, on a
+// session that has proven its content versioned (vote 114).
+static bool image_map_once(struct Spoor *f) {
+    struct p9_client *cl = fx_client();
+    bool was = __atomic_load_n(&cl->cacheable, __ATOMIC_RELAXED);
+    __atomic_store_n(&cl->cacheable, true, __ATOMIC_RELAXED);
+    int live = image_cache_live_count_for_test();
+    spoor_ref(f);
+    struct Burrow *b = image_lookup_or_create(f, 0, PAGE_SIZE, /*exec=*/false,
+                                              BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    __atomic_store_n(&cl->cacheable, was, __ATOMIC_RELAXED);
+    if (!b) { spoor_clunk(f); return false; }
+    bool cached = image_cache_live_count_for_test() == live + 1;
+    burrow_unref(b);
+    return cached;
+}
+
+// ARCH 21.12 parts 5 and 7 (vote M110): a mapped file's fid stays charged to the
+// Proc that opened it until nothing but the image cache holds the open.
+void test_dev9p_image_keeps_charge_while_open(void) {
+    image_cache_evict_idle_for_test();
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct Thread *t = current_thread();
+    void *own = t && t->proc ? proc_fid_payer(t->proc) : NULL;
+    u64 devno = fx_client()->spoor_devno;
+
+    // The map goes first, then the descriptor, then the entry.
+    struct Spoor *f = lk_open_read(root);
+    TEST_ASSERT(own != NULL && f != NULL, "a payer, and an open file");
+    u32 fid = dev9p_priv_of(f)->fid;
+    void *p_open = fid_payer_of(fid);
+    bool cached = image_map_once(f);
+    void *p_unmapped = fid_payer_of(fid);
+    g_clunk_seen = 0;
+    spoor_clunk(f);
+    void *p_closed = fid_payer_of(fid);
+    bool bound = fid_is_bound(fid);
+    u64 clunks = g_clunk_seen;
+    int n = image_cache_reclaim_dev(dev9p.dc, devno);
+    u64 clunks2 = g_clunk_seen;
+    bool bound2 = fid_is_bound(fid);
+    (void)p9_client_reader_pump_ready(fx_client());
+
+    // The entry goes first, while the descriptor is open.
+    struct Spoor *g = lk_open_read(root);
+    u32 gfid = g ? dev9p_priv_of(g)->fid : P9_NOFID;
+    bool cached2 = g && image_map_once(g);
+    g_clunk_seen = 0;
+    int n2 = image_cache_reclaim_dev(dev9p.dc, devno);
+    void *p_evicted = g ? fid_payer_of(gfid) : NULL;
+    u64 clunks3 = g_clunk_seen;
+    if (g) lk_drop(g);
+    u64 clunks4 = g_clunk_seen;
+    teardown(root);
+
+    TEST_ASSERT(p_open == own, "control: the open charges its Proc");
+    TEST_ASSERT(cached, "a map of it is cached");
+    TEST_ASSERT(p_unmapped == own, "mapped and unmapped, the file still open: still charged");
+    TEST_ASSERT(p_closed == NULL, "closed: only the cache is left, charged to nobody");
+    TEST_ASSERT(bound, "with the fid still bound");
+    TEST_EXPECT_EQ(clunks, 0ull, "and no Tclunk sent");
+    TEST_EXPECT_EQ(n, 1, "the reclaim gives it back");
+    TEST_EXPECT_EQ(clunks2, 1ull, "with one Tclunk");
+    TEST_ASSERT(!bound2, "which lets the fid go");
+    TEST_ASSERT(g != NULL && cached2, "a second file, mapped and cached");
+    TEST_EXPECT_EQ(n2, 0, "a reclaim under an open file gives nothing back");
+    TEST_ASSERT(p_evicted == own, "and leaves the charge where it was");
+    TEST_EXPECT_EQ(clunks3, 0ull, "and the fid alone");
+    TEST_EXPECT_EQ(clunks4, 1ull, "which the file's own close clunks");
+}
+
+// A cached open holds more fids than its own: the one a lock bound, the read
+// fid beside it, and the directory it was opened from. All go to the kernel
+// together, the directory's only once nothing else holds that either.
+static void image_every_fid_body(struct Spoor *root, bool other) {
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 11 + 3);
+    struct Thread *t = current_thread();
+    void *own = t && t->proc ? proc_fid_payer(t->proc) : NULL;
+    struct Spoor *dir = spoor_clone(root);
+    TEST_ASSERT(own != NULL && dir != NULL, "a payer, and a directory handle");
+    struct Walkqid *w = dev9p.walk(root, dir, NULL, 0);
+    if (!w) { dir->aux = NULL; spoor_unref(dir); }
+    TEST_ASSERT(w != NULL, "walked");
+    walkqid_free(w);
+    u32 dfid = dev9p_priv_of(dir)->fid;
+    struct Spoor *co = co_loose_mint(dir, data, (u32)sizeof(data), 0x77);
+    TEST_ASSERT(co != NULL, "a loose cached open from it");
+    g_ga_gen = 0x77;
+    TEST_EXPECT_EQ((s64)dev9p.lock_sync(co, DEV_LOCK_SYNC_ACQUIRE), 0ll, "a lock's ACQUIRE");
+    struct dev9p_priv *cp = dev9p_priv_of(co);
+    u32 kfid = cp->co_kfid, rfid = cp->co_rfid;
+    TEST_ASSERT(kfid != P9_NOFID && rfid != P9_NOFID && kfid != rfid, "binds two fids");
+    TEST_ASSERT(cp->co_start == dir, "and the open holds its directory");
+    TEST_ASSERT(image_map_once(co), "mapped, cached and unmapped");
+
+    // The directory's own handle closes; `other` says something else holds it.
+    if (!other) spoor_clunk(dir);
+    TEST_ASSERT(fid_payer_of(kfid) == own && fid_payer_of(rfid) == own &&
+                fid_payer_of(dfid) == own, "all three are charged while the file is open");
+    g_clunk_seen = 0;
+    u64 freed0 = spoor_total_freed();
+    spoor_clunk(co);
+    TEST_ASSERT(fid_payer_of(kfid) == NULL, "closed: the lock's fid is the kernel's");
+    TEST_ASSERT(fid_payer_of(rfid) == NULL, "and the read fid");
+    if (other) {
+        TEST_ASSERT(fid_payer_of(dfid) == own, "but not a directory something else still holds");
+        spoor_clunk(dir);
+    }
+    TEST_ASSERT(fid_payer_of(dfid) == NULL, "and the directory's, once only the file holds it");
+    TEST_ASSERT(fid_is_bound(kfid) && fid_is_bound(rfid) && fid_is_bound(dfid), "all still bound");
+    TEST_EXPECT_EQ((u64)g_clunk_seen, 0ull, "with nothing on the wire");
+    TEST_EXPECT_EQ(spoor_total_freed() - freed0, 0ull, "and both opens kept");
+    TEST_EXPECT_EQ(image_cache_reclaim_dev(dev9p.dc, fx_client()->spoor_devno), 1, "the reclaim closes the file");
+    TEST_ASSERT(!fid_is_bound(kfid) && !fid_is_bound(rfid), "and clunks its fids");
+    TEST_EXPECT_EQ(spoor_total_freed() - freed0, 2ull, "and lets go of the directory");
+    (void)p9_client_reader_pump_ready(fx_client());
+}
+
+void test_dev9p_image_hands_over_every_fid(void) {
+    for (int i = 0; i < 2; i++) {
+        image_cache_evict_idle_for_test();
+        struct Spoor *root = make_open_client_and_root();
+        TEST_ASSERT(root != NULL, "root");
+        image_every_fid_body(root, i == 1);
+        image_cache_evict_idle_for_test();
+        lock_wire_reset();
+        larder_destroy(&fx_client()->larder);
+        __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
+        teardown(root);
+    }
 }
 
 // The walk is a hint, checked: it binds only the same file. A name that no longer

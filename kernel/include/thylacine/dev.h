@@ -426,9 +426,11 @@ struct Dev {
     // false to true, never back.
     bool           (*content_versioned)(struct Spoor *c);
 
-    // handover(c) -- the kernel keeps c past every holder's use (the image
-    // cache's entry): whatever c holds stops counting against whoever opened
-    // it (ARCH 21.12 part 7). NULL-permitted. May take a leaf lock; never sleeps.
+    // handover(c) -- c's last reference has gone and only the kernel keeps it
+    // open (the image cache; spoor_keep): whatever c holds stops counting
+    // against whoever opened it (ARCH 21.12 part 7). At most once for a Spoor,
+    // on the thread that dropped the reference, and before c's close.
+    // NULL-permitted. May take a leaf lock; never sleeps.
     void           (*handover)(struct Spoor *c);
 
     // File locks (B-3h; ARCH 9.6.11). The lock state lives in the file's

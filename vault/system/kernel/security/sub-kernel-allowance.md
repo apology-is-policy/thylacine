@@ -14,7 +14,7 @@ locks: []
 abis: []
 design: ["docs/MENAGERIE.md section 4", "specs/allowance.tla"]
 created: 2026-08-02
-updated: 2026-12-14
+updated: 2026-12-21
 ---
 ## Purpose
 
@@ -93,7 +93,10 @@ allowance permits it — so a broad parent may confer any narrowed set, a
 narrowed parent only a subset, and a revoked parent nothing at all (because
 `allowance_permits` is false while revoked). Empty axes confer nothing and
 are trivially within; `dma_max == 0` is special-cased because
-`allowance_permits` rejects size 0 outright.
+`allowance_permits` rejects size 0 outright. For the same reason
+`SYS_MMIO_CREATE` judges the range before it asks the allowance: no bytes, or a
+range past the top, is EINVAL to a narrowed caller as to a broad one
+(`allowance.mmio_create_empty_range_is_einval`).
 
 **Drivers are leaves, and the gate that makes them leaves lives here.**
 `rfork_internal` refuses outright if `allowance_is_narrowed(parent)`. The

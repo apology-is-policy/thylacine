@@ -276,7 +276,9 @@ void test_9p_fid_table_handover(void) {
     TEST_EXPECT_EQ(p9_session_fid_handover(&s, 0, P9_HANDOVER_PARK, false), -1,
                    "the root is never handed over");
     TEST_EXPECT_EQ((u64)p9_session_n_parked_fids(&s), 1ull, "one parked");
-    TEST_EXPECT_EQ(p9_session_park_events(&s), 1ull, "one park seen");
+    TEST_EXPECT_EQ(p9_session_park_events(&s), 0ull, "not counted before the Dev's table holds it");
+    p9_session_park_findable(&s);
+    TEST_EXPECT_EQ(p9_session_park_events(&s), 1ull, "one park a reclaim can find");
     TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL,
                    "a parked fid is bound: the reclaim gives it back, not the wait");
 

@@ -877,7 +877,9 @@ void test_sched_test_phase_placement_stays_home(void) {
         "the test phase runs with the notify gate off");
     unsigned n = smp_cpu_count();
     if (n > DTB_MAX_CPUS) n = DTB_MAX_CPUS;
-    TEST_ASSERT(n >= 2, "the placement needs a second CPU to move to");
+    // The placement needs a second CPU to move to.
+    if (!test_requires(n >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
 
     // cpu0 LITTLE, every other CPU big.
     u32 caps[DTB_MAX_CPUS];

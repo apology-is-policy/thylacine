@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## Purpose
 
@@ -272,13 +272,24 @@ to say so.
 
 ## The cache holds 9P sessions' fids (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
-An install calls the Spoor's `Dev.handover` after dropping `g_image_lock` (the caller's reference
-keeps the entry from eviction meanwhile): for dev9p the file's fid becomes the kernel's and stops
-counting against the Proc that opened it. A hit hands nothing over. `image_cache_reclaim_dev(dc,
-devno)` evicts every idle entry of one device, a few at a time (victims detached under the lock and
-freed outside it, as the install's eviction does); a 9P walk at its limit uses it to give back the
-fids of its session's idle images. Witnesses: `image.handover_at_install_only`,
-`image.reclaim_dev_takes_only_its_idle`.
+A registered Burrow holds its Spoor by a keep, not a reference (`burrow_keep_spoor`, called after
+`g_image_lock` is dropped, the caller's handle reference keeping the entry from eviction meanwhile;
+[[sub-kernel-spoor]]). So the Dev hears when nothing but entries holds the file: for dev9p its fids
+become the kernel's and stop counting against the Proc that opened it. A mapped file whose descriptor
+is still open stays that Proc's (vote M110, 2026-12-21; until then the install handed it over at
+once, and a program that mapped a file and kept it open held a fid nobody was charged for, as many
+as it had descriptors and maps). Exec holds nothing but the image, so its file is handed over at the
+install. A hit hands nothing over, and a Burrow the cache did not register (private, a bypass, a lost
+race) holds a plain reference, so at most 128 opens, each with its base directory, are ever held
+uncharged.
+
+`image_cache_reclaim_dev(dc, devno)` evicts every idle entry of one device, a few at a time (victims
+detached under the lock and freed outside it, as the install's eviction does); a 9P walk at its limit
+uses it to give back the fids of its session's idle images. It answers how many files that closed: an
+entry whose file a descriptor or another window still holds goes too, and counts for nothing.
+Witnesses: `image.handover_when_only_the_cache_is_left`, `image.reclaim_counts_what_it_closes`,
+`image.reclaim_dev_takes_only_its_idle`, `image.bypass_takes_a_payer`,
+`dev9p.image_keeps_charge_while_open`.
 
 ## The cache is the pool's reserve under pressure (2026-09-23; B-1a' audit F8)
 

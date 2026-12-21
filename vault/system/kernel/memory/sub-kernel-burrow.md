@@ -100,7 +100,7 @@ is.
 
 **The deferred-free pair** — `burrow_release_mapping_settled_deferred` and
 `burrow_free_deferred` — exists because a FILE-backed Burrow's free reaches
-`spoor_clunk`, which may **sleep**, while every VMA mutator holds `as->lock`, a
+`spoor_clunk` (or `spoor_unkeep`), which may **sleep**, while every VMA mutator holds `as->lock`, a
 spinlock. `burrow_release_mapping_settled_deferred` drops the mapping ref under
 the lock but does **not** free, and takes the I-32 charge decision inside that
 same hold (below; a NULL `payer` settles nothing). It hands the caller the
@@ -617,7 +617,9 @@ backings, a hardware-object pointer and PA for the foreign ones, a Spoor plus
 file offset plus, for file-backed, the file's identity, which the maps listing
 reads (`file_devno`, the whole 64-bit devno, and `file_qid_path`; the Image
 cache's key is read from the Spoor, [[sub-kernel-image]]; round 6 F10 retired
-`file_qid_vers` and `file_dc`, written at create and read by nothing), the pagemap `pm` (32
+`file_qid_vers` and `file_dc`, written at create and read by nothing) and `spoor_kept` (the Image
+cache registered it, `burrow_keep_spoor`: its hold on the Spoor is a keep, which the free drops with
+`spoor_unkeep` instead of `spoor_clunk`; [[sub-kernel-spoor]]), the pagemap `pm` (32
 bytes, embedded) shared between file-backed and lazy-anon
 ([[sub-kernel-pagemap]]).
 

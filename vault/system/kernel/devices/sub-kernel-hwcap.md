@@ -23,7 +23,7 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-12-14
+updated: 2026-12-21
 ---
 ## A refused create says why (2026-12-14, operator votes M84, M89, M90)
 
@@ -38,7 +38,9 @@ answers -T_E_NODEV for no such function, -T_E_BUSY for a claimed one,
 -T_E_NOSPC for a full claim table or a used-up BAR window, -T_E_NOMEM for OOM
 or a control mapping that fails, and -T_E_IO for a function that fails its
 setup: `pci_assign_one_bar` returns the cause (its 0 still means an absent
-BAR), and the capability walk, the control map's geometry, the transport reset
+BAR; a claim of the BAR's range that answers -T_E_INVAL is -T_E_IO here, through
+`pci_bar_claim_errno`, since the caller named a function and not a range; test
+`pci.bar_claim_errno`), and the capability walk, the control map's geometry, the transport reset
 and the MSI-X readback answer EIO. Before init each answers -T_E_NODEV. Every
 refusal rolls back as before. Under KERNEL_TESTS an armed
 `hw_create_fault_arm_for_test` fails the struct allocation (MMIO, PCI), the
