@@ -22,6 +22,31 @@ needed the operator.
 
 
 ---
+## 2026-12-21 09:14Z to 09:27Z: (ej)'s test is a witness; (dj) built, not yet run
+
+**The control I owed.** The rewritten (ej) test for a freed tree that a
+slot brings back had only ever passed. GitHub's queue held its control
+behind 32 long model jobs, so I ran it on thyla-pi: red at its own
+assertion on Stratum main c2175cfe and on (ej) before the fix, and
+137 of 137 on the fixed tree (ARM64, gcc 14).
+
+**A mutant lost its failure again.** roster_dead_nolevel_buggy turns off
+the older levelling rule, and the new, broader one covers the same
+content: no verdict in 900 s, 2574518 states. It needs the new rule off,
+as quorum_unseen_buggy did. Not changed yet: the review in progress reads
+that tree.
+
+**(dj), votes 203 and 204.** The key schema was one 128-KiB leaf, about
+105 datasets a pool. It is now the shared store's tree in an explicit
+plaintext form, two levels, about 160 000 keys, and the header's version
+is 2 only while the root is internal (branch dj, 81d125d4 and 72cb71eb).
+Reading for it found three things. The in-RAM key map was scanned from
+the start by every read and write ((eo), new; fixed there). A store too
+big for two levels leaked every leaf it had reserved, and a failed write
+its own node, until the next mount. ARCHITECTURE 7.7.3 described sealed
+nodes, a magic and a field that no code had. Nothing of (dj) has run
+yet; it is type-checked only, and its first build waits on the Pi.
+
 ## 2026-12-02 08:27Z onward: after the land -- what vote 168 must ask, two defects found, the (bi)/(bh) models, (ba)
 
 **The resilver, read before it is designed.** Vote 167 chose a resilver
