@@ -22,6 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-12-21 09:29Z to 09:44Z: (dj) runs; a resilience I had thrown away; two more tidy items
+
+**(dj) ran for the first time and passed**: test_btree_store 17, the new
+test_keyschema_tree 8, test_keyschema_rotate 18 on thyla-pi (ARM64, gcc
+14). The whole suite and 21 planted defects were still running at the end
+of this entry.
+
+**What the green run did not show.** Reading my own commit path for the
+mutant list, I found it re-read the old key tree to free it. Stratum main
+never reads the old copy: it writes the schema anew from RAM, so a copy
+gone bad on the device is mended by the next change. Mine would have
+failed that commit, wedged the filesystem with every key still in memory,
+and lost all of them at the next mount. The schema now keeps the list of
+its own nodes (WIP 3), and a test zeroes the whole tree on the device and
+commits over it. From the same look: scrub reads no metadata tree at all
+((ep), new, open).
+
+**(eb), built**: the reclamation code kept a record for every thread that
+ever ran, and stratumd starts one per connection. A new thread now takes
+over a record left behind. The old order of its two stores would have let
+a leaving thread write on the next owner's record, so there is one word
+now, not two. 12/12, also under TSan; main fails both new tests; five
+mutants each fail a named one. ASan cannot start on thyla-pi (39-bit
+addresses), so that check is CI's.
+
+**T1.1, triaged, written, not run**: main's thread-sanitizer reds are two
+tests on every platform. One wrote with the engine's serial insert, which
+moves entries in place, under concurrent readers; nothing outside tests
+calls it. The other is nine one-shot failure knobs in fs.c, read and then
+cleared by ops that run at once. With both fixed, Stratum's CI should have
+no accepted red left.
+
+**Still open**: the (ej) review, its model runs, and everything above
+until CI has seen it. Nothing landed on Stratum main in this stretch.
+
+---
 ## 2026-12-21 09:14Z to 09:27Z: (ej)'s test is a witness; (dj) built, not yet run
 
 **The control I owed.** The rewritten (ej) test for a freed tree that a
