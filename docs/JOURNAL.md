@@ -22,6 +22,50 @@ needed the operator.
 
 
 ---
+## 2026-12-21 11:27Z to 11:50Z: three red results that were not the code's
+
+**The stack builds, and its suites pass.** All five Stratum fixes on one tree
+(dk `ebe12d0c`) on thyla-pi: 16 of 18 suites green, one still running. The
+other, `test_sync_multi`, had 142 of 144. macOS on GitHub agreed: 100 of 101,
+the same two cases red. Both are fixed (`61dfc83b`) and pass alone; the whole
+suite has not run again, and 39 broken variants are only starting. Not landed.
+
+**A fixture that never reached its danger.** The test for a freed tree across
+two rosters failed on the wrong error code. My first thought was a wrong guess
+of the code. It was worse: the fixture made every copy of a slot unreadable,
+so the whole device counted as missing and the open refused before the rule
+under test was asked; and its cut removal had freed no tree at all. An
+assertion on the two trees caught it. With both put right, both opens refuse
+with the error I had predicted, and write nothing.
+
+**A variant left behind.** (ep)'s new suite failed 6 of 10: a counter that
+never resets, and two blocks where I had counted one, both the test's. Fixed,
+it failed three OTHER cases that had passed before. I had killed its variants
+midway an hour earlier, and the killed script left its broken line in the
+Pi's copy. A comparison of every file with the commit found it in one step.
+The scripts now put the file back when told to stop. 10 of 10 since, twice.
+
+**A red baseline makes every variant look caught.** With two cases red on the
+clean tree, each variant judged by that suite would have read as red. The run
+was stopped before that stage, and the driver now proves its targeted tests
+green on the clean tree first. It also runs those first and a whole suite only
+for a survivor, which saves most of the time and no check.
+
+**My local check was weaker than the build.** gcc's truncation warnings need a
+real compile, not a parse, so a path buffer broke the build on the Pi after a
+clean check here. The check compiles now.
+
+**The models.** All of `quorum`, `quorum_stale`, `roster` and `roster_two`
+came out as named on GitHub: `quorum_power_buggy`, the page-cache chain, is
+red after 115 states and `quorum_power` is clean. `quorum_cut` has no verdict
+in 900 s and needs a smaller twin; two are running.
+
+**Also.** The threads' race fixes (T1.1) ran clean under gcc's and clang's
+race detectors where main is red, but for one suite gcc's cut at its time
+limit. A failed assertion now ends its test ((es), 24 of 24, not reviewed).
+Two reviews are running: round 5 of the open, and round 1 of four small fixes.
+
+---
 ## 2026-12-21 11:02Z to 11:26Z: an open that trusted the page cache, and a fix of mine that wedged a pool
 
 **What a read proves.** The fourth review of Stratum's multi-device open found
