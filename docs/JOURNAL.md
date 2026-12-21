@@ -22,6 +22,53 @@ needed the operator.
 
 
 ---
+## 2026-12-21 16:03Z to 16:26Z: the planted faults had been catching nothing
+
+**A checker that read a typo as a catch.** Stratum branch `eq`. My list of
+planted faults named its tests by a part of the name; `STM_TEST_ONLY` takes a
+whole one and ends in an error where none matches, and the script counted that
+error as "red". So all 43 "red" of `~/main-eq/mut.log` and 25 of `mut-r1.log`
+were hollow, and so was every sentence I based on them. What found it was a line I
+added to the new list out of habit: run each named test on the clean tree first
+and stop if one is red. The harness had done its part (its comment says "a typo
+cannot pass"); my reader threw the message away. Now the shared driver
+(`iw/mdrive.py`) stops on an unknown name and the list resolves its short names
+against the sources. The landed change (ep) used the same driver, by whole
+names: I checked them all against the sources.
+
+**The first honest run.** 76 variants in 13 parallel jobs on GitHub (run
+50844563456), baseline green in each: 74 red, two survivors, and the two were one
+real hole. Where a commit is undone and the pool named with the allocator tree
+before it, nothing checked that the old tree's nodes were taken back from the
+free list; left there, the next commit's sweep gives them away while the pool
+still names them. Test tree_home_alloc1_undone_commit now does. (It has not yet
+been seen red against the two.)
+
+**Written before the run, for lines no test reached:** a device whose flush was
+never asked for, two failed commits in a row, a tree an open loaded, a pool's very
+first commit, a half chosen anew for each reservation, a leaving device's final,
+and the removal of one device of five while the first takes no write, which the
+search could not decide (two runners out of memory). All green on the Pi (157 of
+157; the power-cut test's ten legs, 0 states without an answer). One line went
+instead: the reservation marked a leaving device's half as confirmed, which
+nothing reads, since a change that wrote never retries.
+
+**Searches:** four devices, none stuck in 261138084 states; three devices with
+every claim its own content, none at each bad position. Five devices and three
+with a lap at the first position under rewriting writes: NO verdict, the runner
+died.
+
+**Model and documents** follow the one rule now: `ubcopies.tla` has the order as
+a constant, and slot order alone, or the rivals first without the torn slots
+second, each leaves a stuck pool in TLC.
+
+**Thylacine on Stratum 3cd5fdd2:** nine interactive scenarios and the cross reboot
+green, so with the bake, the boot suite and the host checkers that gate is done.
+
+**Open:** the second planted-fault run (50845828049), whether the removal legs go
+red without the order, eleven model counts, review round 3, CI, landing.
+
+---
 ## 2026-12-21 15:32Z to 16:01Z: one rule about order for two special cases
 
 **What the second review broke.** Stratum branch `eq` (OPEN-BUGS (eq), (eu),
