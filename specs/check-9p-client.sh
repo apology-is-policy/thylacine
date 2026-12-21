@@ -32,7 +32,8 @@ SAFETY="9p_client_buggy_tag_collision:TagAndOpAccounting:14
 9p_client_buggy_fid_after_clunk:FidStability:9
 9p_client_buggy_unbounded:BoundedOutstanding:41
 9p_client_buggy_free_at_tclunk:NumberExclusive:346
-9p_client_buggy_free_at_abandon:NumberExclusive:87"
+9p_client_buggy_free_at_abandon:NumberExclusive:87
+9p_client_buggy_bind_any_answer:BoundAtServer:86"
 
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"

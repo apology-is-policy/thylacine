@@ -13,6 +13,7 @@ cfgs:
   - "9p_client_buggy_async_clunk_tag_leak.cfg -- buggy: counterexample of TagAndOpAccounting (ownerless Rclunk consumed without freeing the tag -- a permanently burned outstanding slot)"
   - "9p_client_buggy_free_at_tclunk.cfg -- buggy: counterexample of NumberExclusive / I-11 (a number free once its Tclunk is sent)"
   - "9p_client_buggy_free_at_abandon.cfg -- buggy: counterexample of NumberExclusive / I-11 (an abandoned walk's number free at once)"
+  - "9p_client_buggy_bind_any_answer.cfg -- buggy: counterexample of BoundAtServer (a walk's fid bound whatever the answer was)"
 gate: "Run specs/check-9p-client.sh (each cfg's verdict by name, the counts pinned). Pre-commit buggy-cfg re-run for ANY change to tag/fid/outstanding semantics on the 9P surfaces (the standing spec-suspension terms keep existing-spec buggy cfgs as gates)."
 created: 2026-07-31
 updated: 2026-12-21

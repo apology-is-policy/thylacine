@@ -212,6 +212,10 @@
 (*                                          walk is free at once; the      *)
 (*                                          server may still bind it, and  *)
 (*                                          a second walk names it.        *)
+(*   9p_client_buggy_bind_any_answer.cfg    BUGGY_BIND_ANY_ANSWER = TRUE;  *)
+(*                                          the client binds a walk's fid  *)
+(*                                          whatever the answer was, so it *)
+(*                                          holds one the server refused.  *)
 (*                                                                         *)
 (* Invariants enforced (TLC-checked):                                      *)
 (*                                                                         *)
@@ -240,7 +244,8 @@ CONSTANTS
     BUGGY_UNBOUNDED,              \* BOOLEAN
     BUGGY_ASYNC_CLUNK_TAG_LEAK,   \* BOOLEAN
     BUGGY_FREE_AT_TCLUNK,         \* BOOLEAN
-    BUGGY_FREE_AT_ABANDON         \* BOOLEAN
+    BUGGY_FREE_AT_ABANDON,        \* BOOLEAN
+    BUGGY_BIND_ANY_ANSWER         \* BOOLEAN
 
 ASSUME Cardinality(TagIds) >= 2
 ASSUME Cardinality(FidIds) >= 2
@@ -254,6 +259,7 @@ ASSUME BUGGY_UNBOUNDED \in BOOLEAN
 ASSUME BUGGY_ASYNC_CLUNK_TAG_LEAK \in BOOLEAN
 ASSUME BUGGY_FREE_AT_TCLUNK \in BOOLEAN
 ASSUME BUGGY_FREE_AT_ABANDON \in BOOLEAN
+ASSUME BUGGY_BIND_ANY_ANSWER \in BOOLEAN
 
 \* Op kinds. "walk" allocates a new fid bound to src; "clunk" releases a fid;
 \* "io" uses a fid for any of Tread/Twrite/Tgetattr/Tsetattr/Tlock/Tstatfs/
@@ -448,7 +454,7 @@ SendClunk(t, fid) ==
 (* OutOfOrderCorrectness at the action level.                              *)
 (*                                                                         *)
 (* State mutation by kind:                                                 *)
-(*   "walk"  — bind new_fid into bound_fids.                               *)
+(*   "walk"  — bind new_fid into bound_fids, if the server walked.         *)
 (*   "clunk" — no-op (Send already unbound).                               *)
 (*   "io"    — no fid-table mutation.                                      *)
 (*                                                                         *)
@@ -459,7 +465,7 @@ ReceiveOp(t) ==
     /\ outstanding[t] # NONE
     /\ srv[t] \in {"done", "refused", "cancelled"}
     /\ LET op == outstanding[t] IN
-         /\ bound_fids' = IF op.kind = "walk" /\ srv[t] = "done"
+         /\ bound_fids' = IF op.kind = "walk" /\ (srv[t] = "done" \/ BUGGY_BIND_ANY_ANSWER)
                           THEN bound_fids \cup {op.new_fid}
                           ELSE bound_fids
          /\ completed_ops' = completed_ops \cup {op.op_id}

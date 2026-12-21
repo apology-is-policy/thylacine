@@ -634,6 +634,7 @@ Plus two composition-layer properties from ROADMAP §7 + Stratum's
 | `9p_client_buggy_unbounded.cfg` | Send fires past `MaxWindow` (no back-pressure) | `BoundedOutstanding` |
 | `9p_client_buggy_free_at_tclunk.cfg` | A number is free once its Tclunk is sent, so the next walk names it while the server still has it bound | `NumberExclusive` (I-11) |
 | `9p_client_buggy_free_at_abandon.cfg` | The number of a walk its caller abandoned is free at once, so a second walk names it while the server may still bind it | `NumberExclusive` (I-11) |
+| `9p_client_buggy_bind_any_answer.cfg` | The client binds a walk's fid whatever the answer was, so it holds a fid the server refused | `BoundAtServer` |
 
 ### TLC posture
 
@@ -650,6 +651,7 @@ pins the distinct states (`-workers 1`; TLC 2026-12-21):
 | `9p_client_buggy_unbounded.cfg` | `BoundedOutstanding` violated | 41 |
 | `9p_client_buggy_free_at_tclunk.cfg` | `NumberExclusive` violated | 346 |
 | `9p_client_buggy_free_at_abandon.cfg` | `NumberExclusive` violated | 87 |
+| `9p_client_buggy_bind_any_answer.cfg` | `BoundAtServer` violated | 86 |
 
 The clean cfg has 3 tags, 3 fids (the root and two), `MaxWindow = 2` and
 `MaxOps = 5`; the buggy ones 2 fids and `MaxOps = 3`, which is enough for each
@@ -713,6 +715,7 @@ states, clean).
 | Buggy: ownerless Rclunk leaks its tag | `specs/9p_client_buggy_async_clunk_tag_leak.cfg` |
 | Buggy: number free at the Tclunk | `specs/9p_client_buggy_free_at_tclunk.cfg` |
 | Buggy: number free at the abandon | `specs/9p_client_buggy_free_at_abandon.cfg` |
+| Buggy: a refused walk binds | `specs/9p_client_buggy_bind_any_answer.cfg` |
 | Checker | `specs/check-9p-client.sh` |
 
 ### Phase 5 impl progress
