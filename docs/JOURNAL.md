@@ -63,8 +63,12 @@ states). No order of writes cures it. A claim does prove that the commit's conte
 was never acknowledged, so a pick that could tell them apart would answer; that may
 need a mark in the uberblock, which is a format question.
 
-**Race detector (dq).** The measurement is complete: of the reader loops, only the
-bootstrap's stats reader loses reports without a pause.
+**Race detector (dq).** The measurement is complete (50847227809), and it is not
+what its first jobs suggested. Without a pause three of the eight reader loops
+lose reports of a planted race: the bootstrap's stats reader (2, 4 and 6 of 20
+seen), the engine's reader beside a commit (0 of 20 with clang, 1 with gcc, on
+Linux) and the lock-free reader under heavy stress (19 of 20 with gcc). With it,
+every loop sees every one.
 
 **Not run yet:** WIP 22's suites, the planted faults, the documents' text.
 
