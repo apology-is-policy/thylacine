@@ -22,6 +22,37 @@ needed the operator.
 
 
 ---
+## 2026-12-21 10:16Z to 10:28Z: (dj)'s eight findings fixed, and a mount check with no test
+
+**The checks a mount makes of the dataset forest had no test.** (dj) round
+1 F8 asked for a faster lookup; the same file's load checks (every parent
+there, no cycle, no two siblings of one name) were quadratic, so they were
+rewritten with it. Looking for the test that would catch a mistake in the
+rewrite found none: on Stratum main c2175cfe nothing loads a malformed
+index. Stratum dj 0820fae7 adds `dataset_load_takes_a_forest_and_nothing_else`
+(nine hand-made trees, and a chain 400 deep). It has not run yet.
+
+**One order now carries three things.** The binary search, the listings that
+resume by id, and the old promise of every iterator all need the slots
+ascending by id. `stm_dataset_index_set_next_id` could break that: it
+refused only an id at or below a PRESENT dataset's, so a next id under a
+destroyed one's slot was allowed. It now refuses any id the index holds.
+The mount never asked for one; a test could.
+
+**A listing by position is one fault in three places.** /ctl's (dataset and
+snapshot listings) is fixed in dj; host-fs and slate are designed (branch dn,
+nothing written). Until then a file removed from a host directory while a
+client is between two replies can hide a file that is there.
+
+**State, not success.** (ej)'s two suites are green on thyla-pi (70 and 141),
+four of its nine broken variants are red as they must be and five were still
+to run; the model says a two-device pool under the old rule gets stuck
+(quorum_two with the old rule: 86 states, MountNotStuckHidden), and `roster`
+and `roster_cc` are clean (5702049 states each). (dj)'s fixes were still
+compiling when this was written: nothing in them has run. Round 4 of (ej)
+with (er) is with a reviewer.
+
+
 ## 2026-12-21 10:01Z to 10:14Z: round 3 fixed, and a listing on main that loses snapshots
 
 **A reviewer's "so a binary search fits" was false, and checking why found
