@@ -22,6 +22,44 @@ needed the operator.
 
 
 ---
+## 2026-12-21 09:46Z to 10:00Z: two reviews in, two more tidy items built, one suite red
+
+**The full suite found what the targeted ones could not.** (dj)'s own
+three suites and test_fs_admission (27/27) were green, and I had already
+pushed ci/dj-1, when test_fs went red on thyla-pi: three cases aborted
+with "stores grew past their claims: ... keyschema 3672 > 2448". The
+admission check now counts the key schema, and those tests rotate a key
+through the sync, behind the fs, claiming nothing. The check was right.
+Eight sites in two suites now claim their keys first (Stratum b25685b6,
+fixtures only). The order was wrong, not the code: CI should have waited
+for the suite, and the first CI run had to be cancelled.
+
+**(ej), round 3: 0 P0, 0 P1, 1 P2, 6 P3.** The P2 is mine and is about
+evidence, not code: when I gave the level its own switch in the models I
+left it on in four broken variants, and with it on they no longer fail.
+Two of them were the only proof of votes 207 and 213. A fifth finding
+matters to a user: vote 213's rule makes a two-device pool with one
+damaged slot refuse every open for good, where the rule cannot help.
+
+**(dj), round 1: 0 P0, 0 P1, 1 P2, 7 P3.** The P2 is a limit the old cap
+had hidden: /ctl/datasets stops at 1024 names and says nothing. Neither
+round's findings are fixed yet.
+
+**(dr) built** (Stratum b2e06cb9, not run): a snapshot whose root is zero
+is an empty capture to a send too, as it already was to a rollback and a
+clone; the send had streamed the live tree instead.
+
+**(dp) built** (Stratum 8ef7f42c, not run): statfs and the ctl stats
+called themselves wait-free and waited out a commit's whole I/O, on three
+locks and with a scan of the allocator's tree under one of them. They
+read published copies now. Copying at every release of the allocator's
+lock, instead of at each place a counter changes, leaves no site to
+forget.
+
+**Model checks**: C1cf (5 838 945 states) and C2h (1 437 913) came back
+clean with the level on.
+
+---
 ## 2026-12-21 09:29Z to 09:44Z: (dj) runs; a resilience I had thrown away; two more tidy items
 
 **(dj) ran for the first time and passed**: test_btree_store 17, the new
