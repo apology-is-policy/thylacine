@@ -54,7 +54,8 @@ deny() { printf 'thyla-selfcompact: REFUSED -- %s\n' "$*" >&2; exit 1; }
 # exists for, silently defeated. The gate keys on the git TOPLEVEL instead,
 # which the process owns intrinsically and no tmux option can misroute -- the
 # SAME stable key the note slot below already uses.
-ROLE=$(tmux show-options -pv @thyla-role 2>/dev/null || true)
+# Without -t, tmux answers for the pane the operator is looking at.
+ROLE=$(tmux show-options -pv ${TMUX_PANE:+-t "$TMUX_PANE"} @thyla-role 2>/dev/null || true)
 [ -n "$ROLE" ] || ROLE=$(basename "$(git rev-parse --show-toplevel 2>/dev/null || echo unknown)")
 TOPLEVEL=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
 ENC=$(printf '%s' "$TOPLEVEL" | sed 's|/|-|g')
