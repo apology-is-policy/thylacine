@@ -22,6 +22,40 @@ needed the operator.
 
 
 ---
+## 2026-12-21 22:13Z to 22:33Z: a sentence in the fix was false one gen higher
+
+**(dq) landed** on Stratum's `main` as `314e502f`: three readers pause each turn under ThreadSanitizer, so
+planted races are seen. CI run 50902058321, 62 of 62.
+
+**(ex) and (ez), the search for an acknowledged commit.** The new rule looks from the newest gen any
+device shows, and its comment said no acknowledged commit can lie above the gen it takes. Writing that
+into the model I asked what shows such a commit when no device does. Three devices, a commit on two of
+them, one of the two gone and the other's slot damaged: the third shows the gen before, and the open goes
+on from there in silence. Votes 208 and 213 already say refuse. Looking one gen higher does it, because a
+session had a quorum confirm each gen before it wrote the next. In the replay (Stratum private,
+`iw/ex-r4/m8.cc`) three devices impaired two at a time went from 17,555 states that lose a commit to
+none. The refusal check of the scan had the same bound and needed the same step.
+
+**An old test found what the replay had printed and I had not weighed.** The replay said "PLAIN
+poisoned" for a remove from three devices to two, and I read it as past the tolerance, which it is. The
+power-loss walk on the real code then showed the price: every device there, one damaged slot, and a pool
+that never opens again. The scan reads three devices and answers the two that stay; the open is handed
+those two alone and cannot rule out a commit on the damaged one and the one it cannot see. The old code
+opened here, at the risk of dropping an acknowledged remove, for the two histories leave the same bytes.
+Now the scan's answer carries the devices it left out and the open reads them, so an open judges by what
+its scan judged by. Suite on the Pi: 312 of 313, the last a count of refused opens that is now right.
+
+**Two of my own checks were wrong.** The first version of the "no device shows it" test lost device 0,
+which can never be absent, so it would have refused for another reason; and three new tests expected a
+damaged slot to stay damaged, where the open's level had healed it. I also rebased (ex) onto `main`
+over history that had landed squashed, and shipped the half-done tree to the Pi before I looked; aborted,
+nothing lost.
+
+**Open.** The models have the new state but no verdict yet, and every quorum and roster configuration
+has a new state graph. Five lines of the rule change nothing in thirty replay sets; whether a test
+needs them is being measured by planting each fault.
+
+---
 ## 2026-12-21 21:39Z to 22:11Z: the review's second finding was older than the change it reviewed
 
 **(ex), review round 3.** Two P2s. The first was mine: the scan's pick reads a device outside the
