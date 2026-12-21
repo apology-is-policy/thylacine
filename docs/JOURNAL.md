@@ -22,6 +22,56 @@ needed the operator.
 
 
 ---
+## 2026-12-21 17:21Z to 17:36Z: six tests that were wrong, four because an open now stops
+
+**The first suites on the final tree** of the Stratum pool fix (branch eq). Six
+reds in all, none a defect in the code:
+
+- `test_sb` still counted one copy in a half; a half is always two since WIP 22.
+- One leg of `..._named_with_a_tree_its_medium_has` asked for a two-way mirror on a
+  pool that mirrors three ways, and was refused as it should be. I had written the
+  leg and committed it without running it. GitHub's planted-fault run refused to
+  start on that baseline, which is how I saw it before the Pi got there.
+- Four older tests of a crashed add (OPEN-BUGS (ej), (em)) make a crash by failing
+  a claim's writes on chosen disks, and want the claim on the last disk alone. An
+  open now stops once the disks left cannot make a quorum, so it never gets there.
+  The states cannot be made any more by this code, but pools of earlier builds can
+  hold them, so the tests stay: the claim is let through and what a crash would
+  have taken is put back. They print what they printed before.
+- An assertion I put into that helper, red once: one of the four opens refuses, and
+  has no claim to take back.
+
+**The sanitizer timing run had measured nothing**: my script set the test filter to
+an empty string, which names no test and exits 1, four jobs, 80 seconds. The same
+mistake in kind as the planted faults of this morning, a script nobody checked;
+this one at least failed loudly.
+
+**Slow tests split.** The cut test was one test with fifteen independent legs, so
+nothing could run two of them at once. Each is a test now, and a runner starts
+every test of the ten changed programs as its own process, four at a time: 835
+tests in 3 min 21 s on the Pi, where the programs whole had taken over twelve
+minutes without finishing. It also checks that each name ran and passed exactly
+once.
+
+**The final code in the cut tests**: fifteen legs, 5901 states, every one
+answered; a disk taken away 2328 times, every one answered.
+
+**(ex), five disks and two gone at once**: a claim can be told from a commit without
+a change of format. Every commit's final stamps `ub_repair_log_root_gen` with its own
+generation, whether or not that log changed; a claim, a level and a reservation
+carry the one they copied. What is left is a rule in the pick, and a model of it
+first: a stale claim of an older build beside a later commit at the same generation
+is where it could go wrong. Recorded in OPEN-BUGS.
+
+**(dq)** is cut to the three loops the measurement names. My first comment gave a
+reason (the other five take a lock or walk a tree) that two of the three refute; it
+now says what was counted and that the cause is not known.
+
+**Open**: the fourth review, 86 planted faults (the first ten caught, none missed)
+and the sanitizer timings are running; then full CI, then one commit on Stratum's
+main.
+
+---
 ## 2026-12-21 16:52Z to 17:10Z: my cure broke in two places, and a reviewer said so first
 
 **Review round 3** of the Stratum pool fix came back 0/1/0/7
