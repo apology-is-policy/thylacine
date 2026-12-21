@@ -2,7 +2,7 @@
 use alloc::{format, string::String, vec::Vec};
 use crate::{model::{Model, State}, typography::{self, Font}};
 /// The trusted screen's field: also what the glass shows between two
-/// compositors (`Screen::show_field`).
+/// compositors (`Screen::upload_field`).
 pub const BG: u32 = 0xff080b0c;
 const PANEL: u32 = 0xff111616;
 const INK: u32 = 0xffdce0dc;

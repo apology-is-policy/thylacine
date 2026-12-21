@@ -381,6 +381,10 @@ pub extern "C" fn rs_main() -> i64 {
     if libthyla_rs::env::args().get_str(1) == Some("late-check") {
         return late_check();
     }
+    // A ring this process maps while its compositor dies (tools/warp/warp-ring-late.exp).
+    if libthyla_rs::env::args().get_str(1) == Some("ring-late") {
+        return ring_late();
+    }
 
     // A client rendering without pause, with a backlog on the device at any moment
     // (tools/interactive/ls-graphical-sak-chain.exp).
@@ -3190,6 +3194,45 @@ fn late_hold() -> i64 {
         let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(200));
     }
     fail("late-hold: the compositor outlived the hold (120 s)")
+}
+
+/// Keep a HOST3D ring mapped over its compositor's death. The memory is Lictor's to
+/// free only once nothing maps it, and reading the mapping must stay safe throughout.
+/// Venus only: a skip on any other device.
+fn ring_late() -> i64 {
+    let root = warp_connect("ring-late");
+    let Some(ctx) = xproc_mint_ring_ctx(root) else {
+        t_putstr("warp-prove: RING-LATE SKIP -- no venus device\n");
+        unsafe { t_exits(2) }
+    };
+    let path = format!("ctx/{}/ring/0/map", ctx);
+    let map_fd = unsafe { t_open(root, path.as_ptr(), path.len(), T_OREAD) };
+    if map_fd < 0 {
+        fail("ring-late: ring/0/map open");
+    }
+    let va = unsafe { t_weft_map(map_fd as u64, 0) };
+    if va <= 0 {
+        fail("ring-late: t_weft_map");
+    }
+    t_putstr(&format!("warp-prove: RING-LATE READY ctx {}\n", ctx));
+    let mut gone = false;
+    for _ in 0..600 {
+        if try_open_read(root, "ctl").is_none() {
+            gone = true;
+            break;
+        }
+        xproc_sleep_ms(200);
+    }
+    if !gone {
+        fail("ring-late: the compositor outlived the wait (120 s)");
+    }
+    t_putstr("warp-prove: RING-LATE the compositor is gone\n");
+    for _ in 0..80 {
+        let _ = unsafe { core::ptr::read_volatile(va as *const u32) };
+        xproc_sleep_ms(100);
+    }
+    t_putstr("warp-prove: RING-LATE DONE the mapping was read for 8 s\n");
+    0
 }
 
 /// The first client of the compositor after `late_hold`'s. Its context ends the

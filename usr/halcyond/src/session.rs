@@ -3948,6 +3948,8 @@ fn rebuild(
     let mut moved: Vec<(u32, u32)> = Vec::new();
     // The tiles off screen at the end, which owe the compositor their pixels.
     let mut away: Vec<u32> = Vec::new();
+    // The pane with the focus on the workspace shown at the end.
+    let mut focused: Option<u32> = None;
     let mut fresh = Copies::new();
     let shown = if declared { copies.active().unwrap_or(w0) } else { w0 };
     let order = copies
@@ -4019,6 +4021,9 @@ fn rebuild(
             if let Some(Some(leaf)) = ids.get(f).copied() {
                 if moved.iter().any(|&(_, l)| l == leaf) {
                     let _ = verb_rc(troot, &format!("focus {}", leaf));
+                    if n == shown {
+                        focused = Some(leaf);
+                    }
                 }
             }
         }
@@ -4029,15 +4034,17 @@ fn rebuild(
     if declared {
         let _ = verb_rc(troot, &format!("workspace {}", shown));
     }
-    // The first surface, if no tile took it: one placed anew may, unless it
-    // is on a workspace the user was not on.
-    let mut spare = first.filter(|_| w0 == shown || moved.is_empty());
+    // The first surface, if no tile took it. One placed anew may, on the
+    // workspace shown. On another it stays until a tile of the session's has a
+    // pane, because who hosts none may not switch workspaces.
+    let (mut spare, mut anchor) = if w0 == shown { (first, None) } else { (None, first.filter(|_| moved.is_empty())) };
     let live = read_file(troot, "layout")
         .and_then(|t| halcyond::chrome::parse_workspaces(&t))
         .map_or(Vec::new(), |(live, _)| live);
     let mut elsewhere = relayout::spill_order(shown, &live).filter(|_| declared);
     let mut here = shown;
     let strays: Vec<u32> = tiles.iter().filter(|(_, t)| t.surf.is_none()).map(|(&k, _)| k).collect();
+    let anew = !strays.is_empty();
     'strays: for old in strays {
         let Some(t) = tiles.get_mut(&old) else { continue };
         loop {
@@ -4051,6 +4058,7 @@ fn rebuild(
                         tag_pane(troot, leaf, &t.tag);
                         t.surf = Some(surf);
                         moved.push((old, leaf));
+                        anchor = None;
                         if here != shown {
                             say!("halcyond: tile {} moved to workspace {}: no room on {}", old, here, shown);
                             away.push(old);
@@ -4083,6 +4091,11 @@ fn rebuild(
             fresh.note(&t);
         }
         let _ = verb_rc(troot, &format!("workspace {}", shown));
+    }
+    drop(anchor);
+    // A pane made for a tile placed anew takes the focus.
+    if let Some(leaf) = focused.filter(|_| anew) {
+        let _ = verb_rc(troot, &format!("focus {}", leaf));
     }
     if let Some(text) = read_file(troot, "layout") {
         fresh.note(&text);

@@ -9208,7 +9208,7 @@ impl Comp {
     }
 
     /// The `layout` file grammar (G-6): `<verb> <pane-id> [args]` --
-    /// `split <id> h|v`, `close <id>`, `focus <id>`, `mode <id> <mode>`,
+    /// `split <id> h|v|stacked|tabbed`, `close <id>`, `focus <id>`, `mode <id> <mode>`,
     /// `move <id> <dir>`, `zoom <id>`, `weight <id> <1..65535>` (I-2) --
     /// plus the id-less verbs acting on the focused leaf (G-6c):
     /// `focusdir <dir>`, `tab next|prev`.

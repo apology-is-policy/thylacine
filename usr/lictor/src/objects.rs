@@ -17,7 +17,7 @@ pub const TRUSTED_CURSOR: u32 = TRUSTED_ID_START + 2;
 /// bind, or a dead engine; the neutral field shown between two compositors
 /// stands from its bind's first command until a later accepted bind queued
 /// behind it, and the screen remakes and lets go of nothing meanwhile
-/// (`Screen::show_field`). Parked, one would only hold a client's slot (and
+/// (`Screen::bind_field`). Parked, one would only hold a client's slot (and
 /// its count) until the next drain.
 pub fn parks_on_late_bind(id: u32) -> bool { id < TRUSTED_ID_START }
 const _: () = assert!(TRUSTED_IMAGES[0] != TRUSTED_IMAGES[1]
@@ -184,6 +184,13 @@ impl Objects {
                 && resources.binary_search(&a.res).is_ok())
             .map(|a| (a.ctx, a.res)).collect();
         Left { links, contexts, resources }
+    }
+    /// Everyone with an entry here, each once.
+    pub fn owners(&self) -> Vec<u64> {
+        let mut owners: Vec<u64> = self.entries.iter().map(|o| o.owner).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        owners
     }
     /// Where the next compositor starts its ids of `kind` (`free_run`), 0 with no
     /// entry of that kind. After a retire what is here was set aside (vote M108),

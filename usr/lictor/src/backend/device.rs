@@ -42,8 +42,10 @@ pub enum Retire {
     /// ids and pins under its stripes, which no later compositor has.
     Done(usize),
 }
-/// The connection a retire step is asked for: none. No step claims client memory.
-const RETIRE_CONNECTION: i64 = -1;
+/// A retire's step that left its object in place. `answered`: the device was
+/// asked, so the answer stays the same; else a debt was full, which can change.
+#[derive(Clone, Copy)]
+struct Refused { owner: u64, step: RetireStep, answered: bool }
 struct Backing { resource: u32, _pin: Pin }
 /// The latch lever's size (`create 97 89`, tools/interactive/ls-gpu-dead.exp):
 /// only resources created at it can fire the lever, so a boot probe's
@@ -68,12 +70,20 @@ pub struct Device {
     taken_frees: u64,
     /// A client's scanout bind was accepted since `take_bound` last looked.
     bound: bool,
-    /// The retire's steps the device refused: asked again, the answer is the same.
-    retire_refused: Vec<RetireStep>,
+    /// Steps not asked again, of the gone compositor's and of those set aside.
+    retire_refused: Vec<Refused>,
+    /// The step whose answer a stall took, and that stall (`Gpu::late_answer`).
+    retire_late: Option<(u64, RetireStep, u32)>,
+    /// When the retire under way asked its first step (`RETIRE_MS`).
+    retire_began: Option<libthyla_rs::time::Instant>,
     /// What was left at the last pass of the retire's end, and since when.
     retire_still: Option<(usize, libthyla_rs::time::Instant)>,
     /// Where the next compositor starts its ids, as the last retire left it.
     first: First,
+    /// The earlier compositors with something set aside, at the last look, and
+    /// when that look found nothing to ask (`retire_leftover`).
+    leftover: usize,
+    leftover_rests: Option<libthyla_rs::time::Instant>,
     /// The kernel's command line declared this boot one whose levers may be
     /// armed (`TEST_LEVERS_WORD`). The compositor asks for the arming and is
     /// not trusted to: every shot below breaks a trusted takeover.
@@ -205,8 +215,12 @@ impl Device {
             taken_frees: 0,
             bound: false,
             retire_refused: Vec::new(),
+            retire_late: None,
+            retire_began: None,
             retire_still: None,
             first: First::default(),
+            leftover: 0,
+            leftover_rests: None,
             #[cfg(feature = "test-mode")] test_declared: false,
             #[cfg(feature = "test-mode")] test_chained_declared: false,
             #[cfg(feature = "test-mode")] test_restore_declared: false,
@@ -261,9 +275,10 @@ impl Device {
     /// One step of the retire of a gone compositor's objects
     /// (COMPOSITOR-SUPERVISION.md section 4), at seat phase 0 with no
     /// connection served: its links, resources, contexts and host rings, in
-    /// that order, each through the request the compositor would have sent, so
-    /// each waits for the chains that can reach its object as that request
-    /// does, and its pins go only with the device's proven retirement (`reap`).
+    /// that order, each as the compositor's own request would have run
+    /// (`run_step`), so each waits for the chains that can reach its object as
+    /// that request does, and its pins go only with the device's proven
+    /// retirement (`reap`). What it does not get to in `RETIRE_MS` is set aside.
     /// At most one device command per call. Scanout 0 must already be off the
     /// compositor's frame: a free of a resource the display names waits for a
     /// later accepted bind, and none comes before the next compositor is
@@ -271,25 +286,23 @@ impl Device {
     pub fn retire_step(&mut self) -> Retire {
         if self.owner == 0 { return Retire::Done(0); }
         if self.gpu.engine_dead() || !matches!(self.presentation, Presentation::None) { return Retire::Stuck; }
-        let order = self.retire_steps();
+        self.take_late_step();
+        let owner = self.owner;
+        let order = self.retire_steps(owner);
         #[cfg(feature = "test-mode")]
         if self.test_set_aside {
             // The lowest: a compositor that starts its ids afresh would ask for it.
             if let Some(&step) = order.iter().find(|s| matches!(s, RetireStep::Unref(_))) {
                 self.test_set_aside = false;
                 super::diagnostic(&alloc::format!("lictor: test-set-aside: {:?} taken as refused\n", step));
-                self.retire_refused.push(step);
+                self.retire_refused.push(Refused { owner, step, answered: true });
             }
         }
-        match retire_pick(&order, &self.retire_refused, |step| self.retirement_hold(&step.request())) {
+        let began = *self.retire_began.get_or_insert_with(libthyla_rs::time::Instant::now);
+        let spent = began.elapsed().as_millis() as u64 >= RETIRE_MS;
+        match retire_pick(&order, &self.refused_of(owner), spent, |step| self.retirement_hold(&step.request())) {
             RetirePick::Ask(step) => {
-                let stalls = self.gpu.stalls();
-                let _ = self.execute(RETIRE_CONNECTION, step.request());
-                // An answer that left its object in place.
-                if self.retire_steps().len() >= order.len() && self.gpu.stalls() == stalls
-                    && !self.gpu.engine_dead() {
-                    self.retire_refused.push(step);
-                }
+                self.ask_step(owner, step, order.len());
                 Retire::Going
             }
             RetirePick::Wait => Retire::Going,
@@ -309,7 +322,10 @@ impl Device {
                     Settle::Done | Settle::SetAside => {}
                 }
                 self.owner = 0;
-                self.retire_refused.clear();
+                let owners = self.objects.owners();
+                self.retire_refused.retain(|r| r.answered && owners.binary_search(&r.owner).is_ok());
+                self.leftover = owners.len();
+                self.retire_began = None;
                 self.retire_still = None;
                 // What the device said of the compositor's chains is for no one
                 // now. What it says later of one that has not ended names a seam
@@ -333,17 +349,146 @@ impl Device {
             }
         }
     }
-    fn retire_steps(&self) -> Vec<RetireStep> {
-        // A ring set aside with an earlier compositor is not this one's.
+    /// One step for what the compositors before this one left (vote M108), at seat
+    /// phase 0, outside any request and with no retire under way: the chain that
+    /// held a context or a ring back may have ended since, a retire may have run
+    /// out of time, and a program may have let go of a parked ring, whoever it was
+    /// made under. Rests a second once there is nothing to ask, and after a stall.
+    pub fn retire_leftover(&mut self) {
+        if self.leftover_rests.is_some_and(|t| (t.elapsed().as_millis() as u64) < LEFTOVER_LOOK_MS)
+            || !self.gpu.takes_commands() { return; }
+        self.leftover_rests = None;
+        self.take_late_step();
+        if self.gpu.reap_hostmem_parked() > 0 { return; }
+        let mut owners = self.objects.owners();
+        owners.retain(|&o| o != self.owner);
+        if owners.len() < self.leftover {
+            super::diagnostic(&alloc::format!(
+                "lictor: all that was set aside of an earlier compositor's is gone ({} others still have some)\n", owners.len()));
+        }
+        self.leftover = owners.len();
+        for owner in owners {
+            let order = self.retire_steps(owner);
+            let step = leftover_pick(&order, &self.refused_of(owner), |step| self.retirement_hold(&step.request()));
+            if let Some(step) = step {
+                let stalls = self.gpu.stalls();
+                self.ask_step(owner, step, order.len());
+                if self.gpu.stalls() == stalls { return; }
+                break;
+            }
+        }
+        self.leftover_rests = Some(libthyla_rs::time::Instant::now());
+    }
+    fn refused_of(&self, owner: u64) -> Vec<RetireStep> {
+        self.retire_refused.iter().filter(|r| r.owner == owner).map(|r| r.step).collect()
+    }
+    /// Ask one step of `owner`'s retire, of the `left` it has, and keep what its
+    /// answer means for the next: refused, or taken by a stall.
+    fn ask_step(&mut self, owner: u64, step: RetireStep, left: usize) {
+        let stalls = self.gpu.stalls();
+        let answered = self.retirement_hold(&step.request()) == Hold::Clear;
+        if answered {
+            let _ = self.run_step(owner, step);
+        } else if let RetireStep::Unref(resource_id) = step {
+            self.take_unref(owner, resource_id);
+        }
+        if self.gpu.engine_dead() || self.retire_steps(owner).len() < left { return; }
+        if self.gpu.stalls() != stalls {
+            self.retire_late = Some((owner, step, self.gpu.stalls()));
+        } else {
+            self.retire_refused.push(Refused { owner, step, answered });
+        }
+    }
+    /// The answer a stall took from a step, now that its chain has retired: the
+    /// step is finished or refused as if it had come in time. Asked again instead,
+    /// it could come late every time.
+    fn take_late_step(&mut self) {
+        let Some((owner, step, stall)) = self.retire_late.take() else { return };
+        match (self.gpu.late_answer(stall), step) {
+            (Some(true), RetireStep::Detach { ctx_id, resource_id }) => {
+                let _ = self.objects.detached(owner, ctx_id, resource_id);
+            }
+            (Some(true), RetireStep::Destroy(ctx_id)) => {
+                self.gpu.context_ended(ctx_id);
+                if let Ok(ticket) = self.objects.retire(owner, ctx_id, Kind::Context) {
+                    let _ = self.context_gone(owner, ctx_id, ticket);
+                }
+            }
+            (Some(false), step) => self.retire_refused.push(Refused { owner, step, answered: true }),
+            _ => {}
+        }
+    }
+    fn retire_steps(&self, owner: u64) -> Vec<RetireStep> {
         let rings: Vec<u32> = self.rings.iter().map(|r| r.res_id)
-            .filter(|&id| self.objects.check(self.owner, id, Kind::Resource).is_ok()).collect();
-        retire_order(&self.objects.left_of(self.owner), &rings)
+            .filter(|&id| self.objects.check(owner, id, Kind::Resource).is_ok()).collect();
+        retire_order(&self.objects.left_of(owner), &rings)
+    }
+    /// A request that retires one of `owner`'s objects, once no chain can reach it:
+    /// the present compositor's own, or a step of a gone one's retire. The outer
+    /// error is the broker's, made before the device was asked.
+    fn run_step(&mut self, owner: u64, step: RetireStep) -> Result<Result<(), Error>, Error> {
+        match step {
+            RetireStep::Unref(resource_id) => {
+                self.ordinary_resource(owner, resource_id)?;
+                if matches!(self.presentation, Presentation::Image { resource, .. } | Presentation::Blob { resource, .. } if resource == resource_id) {
+                    self.gpu.condemn(resource_id);
+                    // The ledger refuses a retiring id, so a takeover that ends
+                    // before the compositor binds a successor must restore to a
+                    // blank output, not fail the seat on a resource that is gone.
+                    self.presentation = Presentation::None;
+                }
+                let ticket = self.objects.retire(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
+                self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
+                Ok(self.gpu.resource_unref(resource_id))
+            }
+            RetireStep::Ring(resource_id) => {
+                self.objects.check(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
+                let i = self.rings.iter().position(|r| r.res_id == resource_id).ok_or(Error::BadField)?;
+                let ticket = self.objects.retire(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
+                self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
+                let ring = self.rings.swap_remove(i);
+                self.gpu.retire_host3d_ring(ring);
+                Ok(Ok(()))
+            }
+            RetireStep::Destroy(ctx_id) => {
+                let ticket = self.objects.retire(owner, ctx_id, Kind::Context).map_err(|_| Error::BadField)?;
+                #[cfg(feature = "test-mode")]
+                if self.test_owed_defer.is_some_and(|(c, _)| c == ctx_id) {
+                    self.test_owed_defer = None;
+                }
+                let result = self.gpu.ctx_destroy(ctx_id);
+                if result.is_ok() {
+                    self.context_gone(owner, ctx_id, ticket)?;
+                } else if !self.gpu.engine_dead() {
+                    // Refused before staging, answered, or met by a stall: the id
+                    // stays named and may be destroyed again. A repeat of one that
+                    // ran is harmless: QEMU's CTX_DESTROY only drops the handle
+                    // from virglrenderer's table (QEMU v10.0
+                    // virgl_cmd_context_destroy, virglrenderer 1.1.0
+                    // virgl_context_remove), and no create can take the id meanwhile.
+                    let _ = self.objects.unretire(ticket);
+                }
+                Ok(result)
+            }
+            RetireStep::Detach { ctx_id, resource_id } => {
+                self.objects.check(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
+                self.objects.check(owner, ctx_id, Kind::Context).map_err(|_| Error::BadField)?;
+                let result = self.gpu.ctx_detach_resource(ctx_id, resource_id);
+                if result.is_ok() { self.objects.detached(owner, ctx_id, resource_id).map_err(|_| Error::BadField)?; }
+                Ok(result)
+            }
+        }
+    }
+    /// The device destroyed `owner`'s context: its links end, and its entry.
+    fn context_gone(&mut self, owner: u64, ctx_id: u32, ticket: Retirement) -> Result<(), Error> {
+        self.objects.context_destroyed(owner, ctx_id).map_err(|_| Error::Hardware)?;
+        self.objects.retired(ticket).map_err(|_| Error::Hardware)
     }
     fn check(&self, id: u32, kind: Kind) -> Result<(), Error> {
         self.objects.check(self.owner, id, kind).map_err(|_| Error::BadField)
     }
-    fn ordinary_resource(&self, id: u32) -> Result<(), Error> {
-        self.check(id, Kind::Resource)?;
+    fn ordinary_resource(&self, owner: u64, id: u32) -> Result<(), Error> {
+        self.objects.check(owner, id, Kind::Resource).map_err(|_| Error::BadField)?;
         // Host-ring mappings have their own reference-counted retirement path.
         // Neither a generic unref nor scanout may bypass that ownership.
         if self.rings.iter().any(|r| r.res_id == id) { return Err(Error::BadField); }
@@ -424,13 +569,13 @@ impl Device {
     /// entry and its pins would stay for the boot, since no client asks
     /// again. A resource on the display, a dead engine or a full debt is
     /// refused as before, its pins kept.
-    fn take_unref(&mut self, resource_id: u32) -> bool {
-        if self.gpu.engine_dead() || self.ordinary_resource(resource_id).is_err()
+    fn take_unref(&mut self, owner: u64, resource_id: u32) -> bool {
+        if self.gpu.engine_dead() || self.ordinary_resource(owner, resource_id).is_err()
             || matches!(self.presentation, Presentation::Image { resource, .. } | Presentation::Blob { resource, .. } if resource == resource_id)
         {
             return false;
         }
-        let Ok(ticket) = self.objects.retire(self.owner, resource_id, Kind::Resource) else { return false };
+        let Ok(ticket) = self.objects.retire(owner, resource_id, Kind::Resource) else { return false };
         if !self.gpu.owe_unsent_free(resource_id) {
             let _ = self.objects.unretire(ticket);
             return false;
@@ -698,7 +843,7 @@ impl Device {
         if hold != Hold::Clear {
             // Answered as a refusal either way: the free has not happened.
             if let Request::ResourceUnref { resource_id } = request {
-                if self.take_unref(resource_id) { return Err(Error::Hardware); }
+                if self.take_unref(self.owner, resource_id) { return Err(Error::Hardware); }
             }
             self.refused_retirements += 1;
             if self.refused_retirements.is_power_of_two() {
@@ -757,17 +902,7 @@ impl Device {
                 result.put(&mut out);
             }
             Request::ResourceUnref { resource_id } => {
-                self.ordinary_resource(resource_id)?;
-                if matches!(self.presentation, Presentation::Image { resource, .. } | Presentation::Blob { resource, .. } if resource == resource_id) {
-                    self.gpu.condemn(resource_id);
-                    // The ledger refuses a retiring id, so a takeover that ends
-                    // before the compositor binds a successor must restore to a
-                    // blank output, not fail the seat on a resource that is gone.
-                    self.presentation = Presentation::None;
-                }
-                let ticket = self.objects.retire(self.owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
-                self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
-                self.gpu.resource_unref(resource_id).put(&mut out);
+                self.run_step(self.owner, RetireStep::Unref(resource_id))?.put(&mut out);
             }
             Request::Condemn { res_id } => {
                 self.check(res_id, Kind::Resource)?;
@@ -831,14 +966,8 @@ impl Device {
                 });
                 result.put(&mut out);
             }
-            Request::RetireHost3dRing { resource_id } => {
-                self.check(resource_id, Kind::Resource)?;
-                let i = self.rings.iter().position(|r| r.res_id == resource_id).ok_or(Error::BadField)?;
-                let ticket = self.objects.retire(self.owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
-                self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
-                let ring = self.rings.swap_remove(i);
-                self.gpu.retire_host3d_ring(ring);
-                ().put(&mut out);
+            Request::RetireHost3dRing { resource_id } | Request::DropHost3dRing { resource_id } => {
+                self.run_step(self.owner, RetireStep::Ring(resource_id))?.put(&mut out);
             }
             Request::HostmemParkCount => {
                 let result = self.gpu.hostmem_park_count();
@@ -847,15 +976,6 @@ impl Device {
             Request::HostmemReapCount => {
                 let result = self.gpu.hostmem_reap_count();
                 result.put(&mut out);
-            }
-            Request::DropHost3dRing { resource_id } => {
-                self.check(resource_id, Kind::Resource)?;
-                let i = self.rings.iter().position(|r| r.res_id == resource_id).ok_or(Error::BadField)?;
-                let ticket = self.objects.retire(self.owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
-                self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
-                let ring = self.rings.swap_remove(i);
-                self.gpu.retire_host3d_ring(ring);
-                ().put(&mut out);
             }
             Request::CtxCreate { ctx_id, debug_name } => {
                 if debug_name.len() > 64 { return Err(Error::BadField); }
@@ -885,26 +1005,7 @@ impl Device {
                 result.put(&mut out);
             }
             Request::CtxDestroy { ctx_id } => {
-                self.check(ctx_id, Kind::Context)?;
-                #[cfg(feature = "test-mode")]
-                if self.test_owed_defer.is_some_and(|(c, _)| c == ctx_id) {
-                    self.test_owed_defer = None;
-                }
-                let ticket = self.objects.retire(self.owner, ctx_id, Kind::Context).map_err(|_| Error::BadField)?;
-                let result = self.gpu.ctx_destroy(ctx_id);
-                if result.is_ok() {
-                    self.objects.context_destroyed(self.owner, ctx_id).map_err(|_| Error::Hardware)?;
-                    self.objects.retired(ticket).map_err(|_| Error::Hardware)?;
-                } else if !self.gpu.engine_dead() {
-                    // Refused before staging, answered, or met by a stall: the id
-                    // stays named and may be destroyed again. A repeat of one that
-                    // ran is harmless: QEMU's CTX_DESTROY only drops the handle
-                    // from virglrenderer's table (QEMU v10.0
-                    // virgl_cmd_context_destroy, virglrenderer 1.1.0
-                    // virgl_context_remove), and no create can take the id meanwhile.
-                    let _ = self.objects.unretire(ticket);
-                }
-                result.put(&mut out);
+                self.run_step(self.owner, RetireStep::Destroy(ctx_id))?.put(&mut out);
             }
             Request::CtxAttachResource { ctx_id, resource_id } => {
                 self.check(resource_id, Kind::Resource)?;
@@ -920,11 +1021,7 @@ impl Device {
                 result.put(&mut out);
             }
             Request::CtxDetachResource { ctx_id, resource_id } => {
-                self.check(resource_id, Kind::Resource)?;
-                self.check(ctx_id, Kind::Context)?;
-                let result = self.gpu.ctx_detach_resource(ctx_id, resource_id);
-                if result.is_ok() { self.objects.detached(self.owner, ctx_id, resource_id).map_err(|_| Error::BadField)?; }
-                result.put(&mut out);
+                self.run_step(self.owner, RetireStep::Detach { ctx_id, resource_id })?.put(&mut out);
             }
             Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags } => {
                 self.reserve(resource_id, Kind::Resource)?;
@@ -934,25 +1031,25 @@ impl Device {
                 result.put(&mut out);
             }
             Request::SetScanout { resource_id, w, h } => {
-                if resource_id != 0 { self.ordinary_resource(resource_id)?; }
+                if resource_id != 0 { self.ordinary_resource(self.owner, resource_id)?; }
                 let result = self.gpu.set_scanout_client(resource_id, w, h);
                 if result.is_ok() { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Image { resource: resource_id, width: w, height: h } }); }
                 result.put(&mut out);
             }
             Request::SetScanoutBlobProbe { resource_id, w, h, format, stride } => {
-                if resource_id != 0 { self.ordinary_resource(resource_id)?; }
+                if resource_id != 0 { self.ordinary_resource(self.owner, resource_id)?; }
                 let result = self.gpu.set_scanout_blob_probe(resource_id, w, h, format, stride);
                 if matches!(result, Ok(0x1100)) { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }); }
                 result.put(&mut out);
             }
             Request::SetScanoutBlob { resource_id, w, h, format, stride } => {
-                if resource_id != 0 { self.ordinary_resource(resource_id)?; }
+                if resource_id != 0 { self.ordinary_resource(self.owner, resource_id)?; }
                 let result = self.gpu.set_scanout_blob(resource_id, w, h, format, stride);
                 if result.is_ok() { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }); }
                 result.put(&mut out);
             }
             Request::SetScanoutBlobThenFlush { resource_id, w, h, format, stride } => {
-                if resource_id != 0 { self.ordinary_resource(resource_id)?; }
+                if resource_id != 0 { self.ordinary_resource(self.owner, resource_id)?; }
                 let result = self.gpu.set_scanout_blob_then_flush(resource_id, w, h, format, stride);
                 if result.is_ok() { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }); }
                 result.put(&mut out);

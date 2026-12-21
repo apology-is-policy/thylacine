@@ -195,15 +195,11 @@ enum tap_check {
 #define TAP_CHECK_SEC     10
 #define TAP_CHECK_PACE_US 200000L
 
-// One check of /srv/tapestry through a mount at /dev/tapestry. The mount never
-// outlives the check: a child spawned later would keep its own copy, and one of
-// the compositor's few connections with it. `*why` is a broken check's line.
-static enum tap_check joey_tapestry_check(const char **why) {
-    long root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/tapestry", 13, T_OREAD);
-    if (root < 0) return TAP_CHECK_ABSENT;
-    long mounted = t_mount("/dev/tapestry", 13, root, T_MREPL);
-    (void)t_close(root);
-    if (mounted != 0) {
+// The tree at `root` through a mount at /dev/tapestry. The mount never outlives
+// the check: a child spawned later would keep its own copy, and one of the
+// compositor's few connections with it. `*why` is a broken check's line.
+static enum tap_check joey_tapestry_tree(long root, const char **why) {
+    if (t_mount("/dev/tapestry", 13, root, T_MREPL) != 0) {
         *why = "joey: t_mount(/dev/tapestry) FAILED\n";
         return TAP_CHECK_BROKEN;
     }
@@ -243,6 +239,18 @@ static enum tap_check joey_tapestry_check(const char **why) {
     joey_put_line(ok_line, sizeof(ok_line) / sizeof(ok_line[0]));
 #endif
     return TAP_CHECK_OK;
+}
+
+// One check of /srv/tapestry. A compositor that died under it is away, not
+// broken: its connection answers no request any more, and a living one's does.
+static enum tap_check joey_tapestry_check(const char **why) {
+    long root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/tapestry", 13, T_OREAD);
+    if (root < 0) return TAP_CHECK_ABSENT;
+    enum tap_check found = joey_tapestry_tree(root, why);
+    struct t_stat st;
+    if (found == TAP_CHECK_BROKEN && t_fstat(root, &st) != 0) found = TAP_CHECK_ABSENT;
+    (void)t_close(root);
+    return found;
 }
 
 #if THYLA_BOOT_PROBES
@@ -13907,18 +13915,23 @@ static int joey_main(void) {
     // present -> virtio-gpu -- the G-2-audit F2 round-trip E2E residue).
     {
         const char *why = "";
+        int tap_look = 1;
 #if THYLA_BOOT_PROBES
         joey_test_sever_compositor();
+        // Test lever (ls-gpu-sever-away): no check at all, so the renderer is
+        // started while the compositor is away.
+        static const char away[] = "thylacine.test-boot-away";
+        if (bootarg_has(away, sizeof(away) - 1)) tap_look = 0;
 #endif
-        enum tap_check tap = joey_tapestry_check(&why);
+        enum tap_check tap = tap_look ? joey_tapestry_check(&why) : TAP_CHECK_ABSENT;
         // A kept compositor may be between two incarnations just now, or die
-        // under the check: tried again within a bound. A tree that still fails
-        // then is a living compositor's, and fatal.
+        // under the check: tried again within a bound. Only a tree that still
+        // fails then with its compositor alive is fatal.
         struct t_timespec tap_t0 = { 0, 0 }, tap_now = { 0, 0 };
         (void)t_clock_gettime(T_CLOCK_MONOTONIC, &tap_t0);
         tap_now = tap_t0;
         unsigned int tap_pacer = 0;
-        for (long i = 0; compositor_kept && tap != TAP_CHECK_OK &&
+        for (long i = 0; tap_look && compositor_kept && tap != TAP_CHECK_OK &&
                          i < TAP_CHECK_SEC * 1000000L / TAP_CHECK_PACE_US &&
                          tap_now.tv_sec - tap_t0.tv_sec < TAP_CHECK_SEC; i++) {
             (void)t_torpor_wait(&tap_pacer, 0u, TAP_CHECK_PACE_US);

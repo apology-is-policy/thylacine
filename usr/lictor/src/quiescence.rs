@@ -1,7 +1,8 @@
 //! Aggregate userspace cancellation is an additional condition, never a
 //! replacement for GPU/key quiescence. Only the designated compositor may
 //! supply an acknowledgement; the native dispatcher authenticates that peer.
-//! With none alive there is nothing left to cancel (vote M109; `absent`).
+//! With none alive no one collects what each session's clipboard broker answers,
+//! so the brokers are not waited for (vote M109; `absent`).
 #[derive(Default)]
 pub struct Gate {
     generation: u64,

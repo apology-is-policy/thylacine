@@ -975,6 +975,10 @@ struct Controlq {
     stalls: u32,
     /// When the engine last revived from a stall (`gpu_api::owed_stands_down`).
     revived_at: Option<Instant>,
+    /// The fence of the synchronous command last sent, for a single one's.
+    sync_fence: Option<u64>,
+    /// What late chains answered, for whoever asked (`Gpu::late_answer`).
+    late: crate::gpu_api::LateAnswers,
     /// The serve loop exists. Before it (bring-up) nothing needs to stay
     /// live, so a synchronous command waits out FENCE_ABANDON_MS instead of
     /// stalling at SUBMIT_DEADLINE_MS.
@@ -1553,6 +1557,14 @@ impl Controlq {
         match crate::gpu_api::stall_verdict(self.sync_pending || self.sync2_pending, ms, chord_ms) {
             crate::gpu_api::Stall::Revived => {
                 self.stalled = None;
+                // Nothing was sent since the stall, so the response is the chain's own.
+                if let Some(fence) = self.sync_fence.take() {
+                    virtio_rmb();
+                    if self.verify_sync_fence(RESP_OFF, fence).is_err() {
+                        return;
+                    }
+                    self.late.keep(self.stalls, unsafe { r32(self.ring_va + RESP_OFF) });
+                }
                 self.revived_at = Some(Instant::now());
                 say!("lictor: gpu synchronous chain retired {} ms after its deadline -- engine revived", ms);
             }
@@ -2038,6 +2050,7 @@ impl Controlq {
         };
         let idle = self.device_idle();
         let fence = self.fence_sync(REQ_OFF, idle)?;
+        self.sync_fence = Some(fence);
         self.sync_pending = true;
         self.publish(0);
         self.wait_sync_done(false)?;
@@ -2116,6 +2129,8 @@ impl Controlq {
         let idle = self.device_idle();
         let fence1 = self.fence_sync(REQ_OFF, idle)?;
         let fence2 = self.fence_sync(REQ2_OFF, false)?;
+        // Two answers, and no one asks for a pair's late.
+        self.sync_fence = None;
         self.sync_pending = true;
         self.sync2_pending = true;
         // The engagement witness (once): the W-4 C measurement run could not
@@ -2537,6 +2552,8 @@ impl Gpu {
                 stalled: None,
                 takeover_from: None,
                 stalls: 0,
+                sync_fence: None,
+                late: crate::gpu_api::LateAnswers::default(),
                 revived_at: None,
                 serving: false,
                 #[cfg(feature = "test-mode")]
@@ -3595,7 +3612,7 @@ impl Gpu {
     /// accepted restore bind (the client's resource or a disable) queued
     /// behind its trusted bind, or a dead engine; the screen remakes nothing
     /// while the neutral field between two compositors may name its image
-    /// (`Screen::show_field`); and a late trusted bind parks nothing
+    /// (`Screen::bind_field`); and a late trusted bind parks nothing
     /// (`objects::parks_on_late_bind`). So nothing is put off: the command is
     /// always sent, and Ok or a refusal is the device's own answer. It is no
     /// client's command, so it is in neither the ticks a reply carries nor
@@ -4113,14 +4130,13 @@ impl Gpu {
     /// V-3b-1c-2b F2: re-check parked HOST3D rings and reclaim those whose only
     /// remaining reference is lictor's own map (total ref count back to 1 --
     /// the claiming client released BOTH its mapping and its transferred pin).
-    /// Runs at MINT-time (reclaim-before-alloc), NOT the completion pump: reclaim
-    /// issues controlq teardown (`drop_host3d_ring`), which is only established
-    /// safe from the serve-loop request context mint runs in; moving it into the
-    /// pump would need a re-entrancy re-examination (audit F2). Mint is also where
-    /// offset pressure arises, so the reclaim happens exactly when the space is
-    /// needed. A parked ring whose client never unmaps stays parked, bounded by
-    /// that client's own I-32 budget; Proc death drops the mapping (address-space
-    /// teardown) so a crashed client's ring is reclaimed at the next mint. Bounded
+    /// Runs before a mint's allocation, where offset pressure arises, and between
+    /// requests: at a retire's end and once a second (`Device::retire_leftover`),
+    /// or a ring let go of while no one mints would never come back. NOT from the
+    /// completion pump: reclaim issues controlq teardown (`drop_host3d_ring`),
+    /// and a synchronous wait runs the pump itself. A parked ring whose client
+    /// never unmaps stays parked, bounded by that client's own I-32 budget; Proc
+    /// death drops the mapping (address-space teardown). Bounded
     /// per PASS (`HOSTMEM_REAP_PER_PASS`) so no single pass issues an unbounded
     /// burst of controlq teardowns; a mint under offset pressure may run several
     /// passes (the reap+alloc loop in mint_host3d_ring), draining up to the whole
@@ -4276,10 +4292,29 @@ impl Gpu {
             GPU_CTRL_HDR_LEN,
             VIRTIO_GPU_RESP_OK_NODATA,
         )?;
-        // Only a destroy that completed ends the device context the record
-        // names; one whose outcome is unknown keeps it, failing closed.
-        self.ctrl.released.forget(ctx_id);
+        self.context_ended(ctx_id);
         Ok(())
+    }
+
+    /// The device destroyed `ctx_id`. Only a destroy that completed ends the
+    /// device context the record names; one whose outcome is unknown keeps it,
+    /// failing closed.
+    pub fn context_ended(&mut self, ctx_id: u32) {
+        self.ctrl.released.forget(ctx_id);
+    }
+
+    /// Whether the device accepted the command that began `stall`, once its chain
+    /// has retired. For a command the broker asks for itself, one at a time, and
+    /// answered with no data; what a timely acceptance also does is the caller's
+    /// (`scanout_taken`, `context_ended`).
+    pub fn late_answer(&mut self, stall: u32) -> Option<bool> {
+        self.ctrl.late.take(stall)
+    }
+
+    /// The device accepted, late, a bind of the service's own or a disable: what
+    /// waited for the display to let go is freed, as after a timely one.
+    pub fn scanout_taken(&mut self) {
+        self.drain_condemned(0);
     }
 
     /// Attach a device-global resource to a context: virgl scopes command

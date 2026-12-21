@@ -240,7 +240,9 @@ broker refuse the next trusted episode's rebind of the compositor's frame
 the broker at the create of a 61x53 surface, so its GPU client latches failed
 (`tools/interactive/ls-gpu-sever.exp`); `=boot` also appends `thylacine.test-boot-sever`, which
 has a probes build's joey make that create just before its boot check of the compositor
-(`tools/interactive/ls-gpu-sever-boot.exp`).
+(`tools/interactive/ls-gpu-sever-boot.exp`); `=away` appends `thylacine.test-boot-away` as well,
+which has joey then make no check, so the console renderer starts with no compositor there
+(`tools/interactive/ls-gpu-sever-away.exp`).
 `THYLACINE_TEST_SET_ASIDE=1` appends `thylacine.test-set-aside`, which has a test-mode
 Lictor take one free of its first retire as refused
 (`tools/interactive/ls-gpu-set-aside.exp`).

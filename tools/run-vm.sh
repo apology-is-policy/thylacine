@@ -792,13 +792,13 @@ fi
 # lictor at the create of a 61x53 surface, so its GPU client latches failed with
 # no news from the broker. Gated off by default.
 # =boot (ls-gpu-sever-boot) also has a probes build's joey make that create just
-# before its boot check of the compositor.
-if [[ "${THYLACINE_TEST_GPU_SEVER:-0}" == "1" || "${THYLACINE_TEST_GPU_SEVER:-0}" == "boot" ]]; then
-    append_tokens+=("thylacine.test-gpu-sever")
-fi
-if [[ "${THYLACINE_TEST_GPU_SEVER:-0}" == "boot" ]]; then
-    append_tokens+=("thylacine.test-boot-sever")
-fi
+# before its boot check of the compositor; =away (ls-gpu-sever-away) also has it skip
+# that check, so the console renderer starts while the compositor is away.
+case "${THYLACINE_TEST_GPU_SEVER:-0}" in
+    1)    append_tokens+=("thylacine.test-gpu-sever") ;;
+    boot) append_tokens+=("thylacine.test-gpu-sever" "thylacine.test-boot-sever") ;;
+    away) append_tokens+=("thylacine.test-gpu-sever" "thylacine.test-boot-sever" "thylacine.test-boot-away") ;;
+esac
 # Test lever (ls-gpu-set-aside): a test-mode Lictor takes one free of its first retire of a
 # gone compositor's objects as refused by the device. Gated off by default.
 if [[ "${THYLACINE_TEST_SET_ASIDE:-0}" == "1" ]]; then

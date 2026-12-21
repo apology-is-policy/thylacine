@@ -40,3 +40,26 @@ Scenarios on the ci image: `ls-gpu-set-aside`, `ls-gpu-sever-boot`,
 `ls-graphical-sak-client-death`, `ls-graphical-sak-no-compositor`, and a leg of
 `ls-gpu-sever` in which a program that is not the compositor is refused before,
 in and after the gap.
+
+## The review of the above (2026-12-21)
+
+- `gap.rs`: `Gap::pass` drives a trait `Glass` (the device, the screen and the
+  seat), so a scripted device runs the same code on the host. The neutral field is
+  two commands now, `Screen::upload_field` and `bind_field`; `show_field` is gone.
+- Late answers. A synchronous command that missed its deadline is answered once
+  its chain retires: `Controlq::settle_stall` keeps the response under the stall's
+  number and `Gpu::late_answer` gives it once. Only the gap and the retire use it.
+  On a device that is late every time they asked again for good. The answer a
+  compositor got for its own command does not change.
+- `Device::run_step(owner, step)` is the one place that detaches, frees, destroys
+  or releases a ring, for a compositor's own request and for the retire.
+- `Device::retire_leftover`, on the serve pass at phase 0: what was set aside is
+  asked for again under its own dead owner once no chain can reach it. What the
+  device refused is not.
+- A retire that has asked for 30 s sets the rest aside (`RETIRE_MS`).
+- A peer is held in the first 2 s of the gap only (`gap::HOLD_MS`), and refused
+  after. A held compositor cannot answer the secure attention key.
+- Log: `lictor: all that was set aside of an earlier compositor's is gone`.
+
+Scenarios: `ls-gpu-sever-away` (ci image); `tools/warp/warp-ring-late.exp` and the
+end of `warp-set-aside-late.exp` (GL host).

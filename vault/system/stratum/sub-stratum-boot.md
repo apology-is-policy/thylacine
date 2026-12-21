@@ -444,13 +444,17 @@ The compositor daemon posts two services, and joey leaves neither mounted:
 joey's check (`joey_tapestry_check`) opens the compositor's service, mounts it,
 reads `ctl` in a probes build and unmounts it. While warden is resident it keeps a
 compositor, which may be between two incarnations at that moment or die under the
-check, so the check is made again every 200 ms for up to 10 s. A tree that still
-fails then belongs to a living compositor and is fatal. If nothing answers, joey
-says so and starts the console renderer all the same, since the renderer waits for
-the keeper's horizon itself ([[sub-aurora]]). An absent service with no resident
-warden is a machine with no display, and the renderer is skipped. Witness:
+check, so the check is made again every 200 ms for up to 10 s. A failed tree counts
+against the compositor only if its root still answers a stat; one that does not is a
+compositor that died under the check, which is an absence. A tree that still
+fails at the end therefore belongs to a living compositor and is fatal. If nothing
+answers, joey says so and starts the console renderer all the same, since the renderer
+waits for the keeper's horizon itself ([[sub-aurora]]). An absent service with no resident
+warden is a machine with no display, and the renderer is skipped. Witnesses:
 `ls-gpu-sever-boot`, whose lever has joey sever the compositor just before the
-check.
+check, and `ls-gpu-sever-away`, whose lever (`thylacine.test-boot-away`, a probes build
+only) has joey sever it and make no check, so that the renderer always starts with no
+compositor there.
 
 The GPU seam's entire authority model keys on the connection: the owning
 connection gates every context and buffer resolve, and one context per

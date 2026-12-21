@@ -102,7 +102,8 @@ an older obligation. A new normal generation requires fresh registration/state
 before clipboard operations resume. With no living compositor there is no
 acknowledgement to wait for: Lictor counts the cancellation as done when the kernel
 names none and no connection of one is open (operator vote M109, 2026-12-21;
-COMPOSITOR-SUPERVISION.md section 4). Committed clipboard contents survive;
+COMPOSITOR-SUPERVISION.md section 4). The brokers live on then, and are not waited
+for: a copy one had already taken from its ring is still published. Committed clipboard contents survive;
 uncompleted transfers do not.
 
 Tapestry's independent coordinator continues the bounded cancellation/control

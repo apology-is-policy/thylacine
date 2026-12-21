@@ -791,8 +791,8 @@ pub enum RetirePick {
     Ask(RetireStep),
     /// A step left waits on chains that end within `PARK_BOUND_MS` either way.
     Wait,
-    /// No step left can be asked: the device refused it, or only what may
-    /// never end stands in its way.
+    /// No step left is asked: the device refused it, only what may never end
+    /// stands in its way, or the retire's time is spent.
     Stuck,
     /// No step is left: what remains is the device's retirements to finish.
     Settle,
@@ -802,19 +802,42 @@ pub enum RetirePick {
 /// would be the same. A free that only what may never end can reach is still
 /// asked, because the broker takes it as a debt (`Device::execute`), as it
 /// does a client's. A wait outranks a stuck step: what it waits on can end,
-/// and with it what holds the rest.
-pub fn retire_pick(order: &[RetireStep], refused: &[RetireStep], hold: impl Fn(RetireStep) -> Hold) -> RetirePick {
-    let (mut waits, mut blocked) = (false, false);
+/// and with it what holds the rest. Past its time (`spent`, `RETIRE_MS`) a
+/// retire asks only while a wait keeps the next compositor out anyway.
+pub fn retire_pick(order: &[RetireStep], refused: &[RetireStep], spent: bool, hold: impl Fn(RetireStep) -> Hold) -> RetirePick {
+    let (mut waits, mut blocked, mut ask) = (false, false, None);
     for &step in order {
         if refused.contains(&step) { blocked = true; continue; }
         match hold(step) {
             Hold::Parks => waits = true,
             Hold::Refused if !matches!(step, RetireStep::Unref(_)) => blocked = true,
-            _ => return RetirePick::Ask(step),
+            _ if !spent => return RetirePick::Ask(step),
+            _ => { ask.get_or_insert(step); }
         }
     }
-    if waits { RetirePick::Wait } else if blocked { RetirePick::Stuck } else { RetirePick::Settle }
+    match ask {
+        Some(step) if waits => RetirePick::Ask(step),
+        _ if waits => RetirePick::Wait,
+        None if !blocked => RetirePick::Settle,
+        _ => RetirePick::Stuck,
+    }
 }
+/// How long a retire asks before what it did not get to is set aside, for
+/// `leftover_pick` to go on with: on a device that answers every command late, a
+/// step a pass could keep the next compositor out for minutes.
+pub const RETIRE_MS: u64 = PARK_BOUND_MS;
+/// The next step for what an earlier compositor left (`Device::retire_leftover`):
+/// one no chain can reach, and nothing taken as a debt, as no one waits for it. A
+/// context first: its destroy ends all its links at once, and whatever its program
+/// still has the device do.
+pub fn leftover_pick(order: &[RetireStep], refused: &[RetireStep], hold: impl Fn(RetireStep) -> Hold) -> Option<RetireStep> {
+    let asks = |step: &RetireStep| !refused.contains(step) && hold(*step) == Hold::Clear;
+    let context = |step: &&RetireStep| matches!(step, RetireStep::Destroy(_));
+    order.iter().filter(context).chain(order.iter().filter(|s| !context(s))).copied().find(asks)
+}
+/// How long the pass over what is set aside rests once it finds nothing to ask, or
+/// meets a stall.
+pub const LEFTOVER_LOOK_MS: u64 = 1000;
 /// What a retire with no step left to ask does (`settle`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Settle {
@@ -864,21 +887,54 @@ mod retire_tests {
     #[test]
     fn a_retire_asks_the_first_step_nothing_stands_in_the_way_of() {
         let order = retire_order(&left(), &[20]);
-        assert_eq!(retire_pick(&order, &[], |_| Hold::Clear), RetirePick::Ask(Detach { ctx_id: 3, resource_id: 7 }));
+        assert_eq!(retire_pick(&order, &[], false, |_| Hold::Clear), RetirePick::Ask(Detach { ctx_id: 3, resource_id: 7 }));
         // A step that waits on a chain is passed over, not waited on alone.
         let parks = |s| if s == (Detach { ctx_id: 3, resource_id: 7 }) { Hold::Parks } else { Hold::Clear };
-        assert_eq!(retire_pick(&order, &[], parks), RetirePick::Ask(Unref(7)));
-        assert_eq!(retire_pick(&order, &[], |_| Hold::Parks), RetirePick::Wait);
-        assert_eq!(retire_pick(&[], &[], |_| Hold::Clear), RetirePick::Settle);
+        assert_eq!(retire_pick(&order, &[], false, parks), RetirePick::Ask(Unref(7)));
+        assert_eq!(retire_pick(&order, &[], false, |_| Hold::Parks), RetirePick::Wait);
+        assert_eq!(retire_pick(&[], &[], false, |_| Hold::Clear), RetirePick::Settle);
+    }
+    #[test]
+    fn a_retire_past_its_time_asks_only_beside_a_wait() {
+        let order = retire_order(&left(), &[20]);
+        assert_eq!(retire_pick(&order, &[], true, |_| Hold::Clear), RetirePick::Stuck, "what is left is set aside");
+        let parks = |s| if s == Destroy(4) { Hold::Parks } else { Hold::Clear };
+        assert_eq!(retire_pick(&order, &[], true, parks), RetirePick::Ask(Detach { ctx_id: 3, resource_id: 7 }));
+        assert_eq!(retire_pick(&order, &[], true, |_| Hold::Parks), RetirePick::Wait);
+        assert_eq!(retire_pick(&[], &[], true, |_| Hold::Clear), RetirePick::Settle);
+    }
+    #[test]
+    fn what_was_set_aside_is_asked_again_once_nothing_can_reach_it() {
+        let order = retire_order(&left(), &[20]);
+        assert_eq!(leftover_pick(&order, &[], |_| Hold::Refused), None, "a free is no debt here");
+        assert_eq!(leftover_pick(&order, &[], |_| Hold::Parks), None);
+        assert_eq!(leftover_pick(&order, &[], |_| Hold::Clear), Some(Destroy(3)), "a context first");
+        let hung = |s| if matches!(s, Destroy(3) | Ring(20)) { Hold::Refused } else { Hold::Clear };
+        assert_eq!(leftover_pick(&order, &[], hung), Some(Destroy(4)));
+        assert_eq!(leftover_pick(&order, &[Destroy(4)], hung), Some(Detach { ctx_id: 3, resource_id: 7 }));
+        assert_eq!(leftover_pick(&[Destroy(3)], &[Destroy(3)], |_| Hold::Clear), None, "what the device refused is not asked again");
+    }
+    #[test]
+    fn a_late_answer_is_one_commands_and_is_told_once() {
+        let mut l = LateAnswers::default();
+        l.keep(7, RESP_OK_NODATA);
+        l.keep(8, 0x1200);
+        assert_eq!(l.take(6), None);
+        assert_eq!(l.take(8), Some(false));
+        assert_eq!(l.take(7), Some(true));
+        assert_eq!(l.take(7), None);
+        for stall in 9..9 + LATE_KEPT as u32 + 1 { l.keep(stall, RESP_OK_NODATA); }
+        assert_eq!(l.take(9), None, "the oldest goes");
+        assert_eq!(l.take(10), Some(true));
     }
     #[test]
     fn a_refused_step_is_not_asked_again_and_only_a_free_goes_past_what_may_never_end() {
         let order = [Destroy(3), Unref(7)];
-        assert_eq!(retire_pick(&order, &[Destroy(3)], |_| Hold::Clear), RetirePick::Ask(Unref(7)));
-        assert_eq!(retire_pick(&order, &[Destroy(3), Unref(7)], |_| Hold::Clear), RetirePick::Stuck);
-        assert_eq!(retire_pick(&order, &[], |_| Hold::Refused), RetirePick::Ask(Unref(7)), "a free is taken as a debt");
-        assert_eq!(retire_pick(&[Destroy(3), Ring(20)], &[], |_| Hold::Refused), RetirePick::Stuck);
-        assert_eq!(retire_pick(&[Destroy(3), Ring(20)], &[Destroy(3)], |_| Hold::Parks), RetirePick::Wait);
+        assert_eq!(retire_pick(&order, &[Destroy(3)], false, |_| Hold::Clear), RetirePick::Ask(Unref(7)));
+        assert_eq!(retire_pick(&order, &[Destroy(3), Unref(7)], false, |_| Hold::Clear), RetirePick::Stuck);
+        assert_eq!(retire_pick(&order, &[], false, |_| Hold::Refused), RetirePick::Ask(Unref(7)), "a free is taken as a debt");
+        assert_eq!(retire_pick(&[Destroy(3), Ring(20)], &[], false, |_| Hold::Refused), RetirePick::Stuck);
+        assert_eq!(retire_pick(&[Destroy(3), Ring(20)], &[Destroy(3)], false, |_| Hold::Parks), RetirePick::Wait);
     }
 }
 /// A free the broker owes the device (GPU-DESIGN 4.5.15): one it could not
@@ -1000,6 +1056,26 @@ pub enum Met { Refused, Stalled, Dead }
 /// after: one begun across it leaves the command, or one behind it, unanswered.
 pub fn met(dead: bool, stalls_before: u32, stalls_after: u32) -> Met {
     if dead { Met::Dead } else if stalls_before != stalls_after { Met::Stalled } else { Met::Refused }
+}
+/// What the device answered commands whose deadline passed, by the number of the
+/// stall each began: a chain that retires late still says whether its command ran.
+#[derive(Default)]
+pub struct LateAnswers(Vec<(u32, u32)>);
+/// Kept unasked. A stall refuses every command until its chain retires, so stalls
+/// begin a deadline apart at least, and an asker looks again within
+/// `LEFTOVER_LOOK_MS`. An answer lost here is only asked for again.
+const LATE_KEPT: usize = 4;
+impl LateAnswers {
+    pub fn keep(&mut self, stall: u32, resp_type: u32) {
+        if self.0.len() == LATE_KEPT { self.0.remove(0); }
+        self.0.push((stall, resp_type));
+    }
+    /// Whether the command that began `stall`, one answered with no data, was
+    /// accepted. Once: `None` after, and for an answer that was not kept.
+    pub fn take(&mut self, stall: u32) -> Option<bool> {
+        let i = self.0.iter().position(|l| l.0 == stall)?;
+        Some(self.0.remove(i).1 == RESP_OK_NODATA)
+    }
 }
 /// How often a takeover held up by the device renews the kernel's deadline (vote 71).
 pub const RENEW_EVERY_MS: u64 = 1000;

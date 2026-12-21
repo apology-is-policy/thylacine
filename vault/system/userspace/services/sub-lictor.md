@@ -83,18 +83,27 @@ while its compositor lives is only a closed connection.
 
 From the death to the successor's first accepted bind is the gap. Each pass of
 it runs at seat phase 0 and outside any request, and asks the device for one
-thing. `Gap::next` (`gap.rs`, pure, host-tested against a scripted device)
-chooses it from what the pass finds, and `Gap::answered` reads the outcome.
-While a command is outstanding nothing is asked: a refusal met then is no answer
-of the device's, and counting it would give the field up on a device that never
-answered. In order:
+thing. `Gap::pass` (`gap.rs`) chooses it from what it finds and reads the outcome.
+The device, the screen and the seat are behind the trait `Glass`, so the same code
+runs on the host against a scripted device. While a command is outstanding nothing
+is asked: a refusal met then is no answer of the device's, and counting it would
+give the field up on a device that never answered.
 
-- Scanout 0 is taken off the dead incarnation's frame onto the neutral field
-  (`Screen::show_field`): the trusted screen's background (`render::BG`) is
-  uploaded to the screen's image, then the image is bound. A bind that stalled is
-  asked again, though the display may already name the image. After three answered
-  refusals of that bind scanout 0 is disabled instead; if that is refused too,
-  the retire goes no further, because scanout still names the frame.
+A command that missed its deadline is answered all the same once its chain retires.
+`Controlq::settle_stall` checks the chain's fence and keeps the response under the
+stall's number (`gpu_api::LateAnswers`, the last four), and `Gpu::late_answer` tells
+it once. The gap and the retire take that answer as if it had come in time, so a
+device that is late every time still gets to the end; asked again instead, each
+command would be late again. The gap drops a late answer from before an episode,
+since the episode took the image and scanout 0 for itself. In order:
+
+- Scanout 0 is taken off the dead incarnation's frame onto the neutral field, in two
+  commands: the trusted screen's background (`render::BG`) is uploaded to the
+  screen's image (`Screen::upload_field`), then the image is bound (`bind_field`). A
+  bind whose answer was lost is asked again, though the display may already name the
+  image. After three answered refusals of either, together, scanout 0 is disabled
+  instead; if that is refused too, the retire goes no further, because scanout still
+  names the frame.
 - The pointer the dead compositor left is hidden (`cursor_hide_output`): its
   plane lies over every scanout, and only a compositor's request moves or hides
   it. `Plane::maybe_shown` is set before the command that shows it and cleared by
@@ -109,7 +118,8 @@ answered. In order:
   parks is passed over for the next, a free that only what may never end can
   reach is taken as a debt, and a step the device refused is not asked again.
   Pins go only with the device's proven retirement in `reap`; a dead engine
-  keeps them all.
+  keeps them all. After 30 s (`RETIRE_MS`) a retire asks only while a chain keeps
+  the next compositor out anyway; what it did not get to is set aside.
 - When no step is left to ask, `gpu_api::settle` decides. With nothing of the
   owner's left the retire is done. While the device has retirements to finish it
   waits, for as long as something changes and one second more (`SETTLE_MS`; no
@@ -124,9 +134,15 @@ stays under the dead compositor's stripes, which the kernel never gives another,
 `Busy` for its id. The owed-free pass and the reap of parked rings run under any
 owner, so a leftover still ends when what held it does: the free detaches the links
 the ledger has for the resource whoever owns them (`Objects::links`, `unlinked`; a
-link left behind would keep `retired` from ever releasing the pins). A context, or a
-ring, that only a hung chain held is not asked for again and stays until the machine
-restarts. So does the chain's fenced slot, unless the chain retires late.
+link left behind would keep `retired` from ever releasing the pins). The rest is asked
+for again by `Device::retire_leftover`, on the serve pass at phase 0 while no retire is
+under way: one step a pass, and a look a second once there is nothing to ask. It takes
+a context first, whose destroy ends all its links at once, and asks only for what no
+chain can reach (`gpu_api::leftover_pick`), so nothing is taken as a debt there. When
+an owner's last entry goes it says "all that was set aside of an earlier compositor's
+is gone". What the device refused stays refused (`retire_refused`, by owner) and keeps
+its id until the machine restarts. So does a context whose chain never ends, and that
+chain's fenced slot.
 
 The next compositor is told where to start (`gpu_api::First`, in the reply to its
 `Info`): per kind, the start of the widest run of ids no entry has
@@ -138,15 +154,17 @@ streams (`Gpu::seams_named`). A new context with a left chain's id would be cred
 with its late retirement, would have its readbacks parked behind it (`ctx_on_device`)
 and, after a released stream, would run nothing at all.
 
-A peer the kernel designates while the retire runs is held: accepted, set
-nonblocking and not served, so its connect's handshake waits. A held peer that
-dies is closed; at the retire's end each one is admitted if the kernel still
-designates it. A peer the kernel does not designate is refused, as before. A
-hold ends at the kernel's 5 s bound on an attach's handshake
-(`SRVCONN_HANDSHAKE_DEADLINE_NS`): the held compositor's connect fails with EIO,
-`rpc_client::open` reads that as a refusal, and it exits `EXIT_REFUSED`, which
-the keeper starts again without counting it for up to 30 s ([[sub-warden]]). A
-retire waits that long only on chains the device may still run. With a dead engine,
+A peer the kernel designates in the first 2 s of the gap (`gap::HOLD_MS`) is held:
+accepted, set nonblocking and not served, so its connect's handshake waits. A held
+peer that dies is closed; at the retire's end each one is admitted if the kernel
+still designates it. Past the 2 s a held or a new peer is refused: `rpc_client::open`
+reads the closed connect as a refusal, and the compositor exits `EXIT_REFUSED`, which
+the keeper starts again without counting it for up to 30 s ([[sub-warden]]). The hold
+is short because of the secure attention key. While a peer is held the kernel names a
+living compositor, and that one cannot acknowledge an episode, so the key would fail.
+Refusing the held peers at the chord instead would fail it too: the kernel ends an
+episode whose designated client dies in it. A
+retire waits longer only on chains the device may still run. With a dead engine,
 or scanout 0 still on the dead compositor's frame, it cannot begin
 (`Retire::Stuck`): that is said once, with the count of objects left, no compositor
 is admitted, the field stays, and the secure attention key still works.
@@ -179,7 +197,14 @@ Tests: lictor host `what_is_left_of_an_owner_is_its_live_links_contexts_and_reso
 each of seven mutants of that logic (a retiring entry listed, a retiring entry
 forgotten, a ring freed by a plain unref, contexts before resources, no debt
 taken, a refused step asked again, a stuck step before a wait) turns one of
-them red. The runtime witness is `ls-gpu-sever`: the pointer hidden, the objects
+them red. `gap.rs` has twelve tests of its own, and with
+`a_retire_past_its_time_asks_only_beside_a_wait`,
+`what_was_set_aside_is_asked_again_once_nothing_can_reach_it` and
+`a_late_answer_is_one_commands_and_is_told_once` they turn red under each of eleven
+more mutants: a late answer never taken, taken over an episode, taken as a yes, told
+twice or to any stall; a start held to the end; the retire's time ignored, or ending
+it beside a wait; and of what is set aside, a refused step asked again, a free taken as
+a debt, and contexts not first. The runtime witness is `ls-gpu-sever`: the pointer hidden, the objects
 retired and the successor admitted, while `caps-probe --stranger`, an ordinary
 program of the user's, is refused with the old compositor named, with none named and
 with the new one named. A stranger that Lictor held for a while before it refused it
@@ -193,7 +218,11 @@ past it and serves a login and a window, and at its own death nothing is set asi
 `tools/warp/warp-set-aside-late.exp` (GL host) is the witness of `First::seam`: a chain
 Lictor is made not to see end (`warp-prove late-hold`) is abandoned at 30 s and its
 context set aside; the next compositor's first client context lets it end
-(`test_hold_orphaned`), and that client must count no fence it did not issue.
+(`test_hold_orphaned`), and that client must count no fence it did not issue. The old
+context is then destroyed, and the ledger says that nothing is left of it.
+`tools/warp/warp-ring-late.exp` (a Venus host) has a program map a host ring over the
+restart: the ring is set aside, the next compositor comes at once, and the ring is freed
+when the program lets go of it.
 
 ## A refused connect is named (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
 

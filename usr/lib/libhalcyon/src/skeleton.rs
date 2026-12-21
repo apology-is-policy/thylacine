@@ -1,13 +1,16 @@
 // skeleton -- the pure RESTORE planner (HALCYON.md 13.7, H-4b-3b).
 //
 // A saved tree comes back as a sequence of compositor verbs. The compositor
-// offers exactly two structural primitives -- `split <leaf> h|v` (which NESTS
-// a new container when the leaf's parent has a different mode and FLATTENS
-// into the parent when the modes agree, always inserting the new empty leaf
-// right after the split one) and `mode <container> <m>` -- so a tree is built
-// leaf-first: for each container, split its first leaf N-1 times (the first
-// split nests, the rest flatten into that container), fix a tabbed/stacked
-// mode afterwards, then recurse into each child's leaf. Alternating modes
+// offers exactly two structural primitives -- `split <leaf>
+// h|v|stacked|tabbed` (which NESTS a new container when the leaf's parent has
+// a different mode and FLATTENS into the parent when the modes agree, always
+// inserting the new empty leaf right after the split one) and `mode
+// <container> <m>` -- so a tree is built leaf-first: for each container, split
+// its first leaf N-1 times (the first split nests, the rest flatten into that
+// container), then recurse into each child's leaf. A stack is split as one,
+// because grown as a row its panes would need a row's room; only a stack
+// directly under one of its own mode is split across, and given its mode
+// afterwards. Alternating modes
 // (what the compositor itself produces) nest at every level by construction;
 // a hand-written same-mode nesting flattens into its parent, which is the
 // shape the compositor would give a user splitting by hand.

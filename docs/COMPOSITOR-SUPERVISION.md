@@ -136,11 +136,17 @@ the compositor itself, and stays alive to do so.
   mapped rings are left, or nothing has changed for a second, Lictor says `set
   aside M of the gone compositor's N objects` and resets the owner. What is set
   aside keeps its ids and its pins under the dead compositor's name: no later one
-  can name it, and none takes its ids. It goes on ending by itself: a ring is
-  released once its program lets go, and an owed free is paid once no chain can
-  reach its resource. What never ends keeps its id until the machine restarts.
-  Two things still keep the next compositor out: a dead engine, and a display that
-  may still show the dead one's frame.
+  can name it, and none takes its ids. It goes on ending by itself. Once a second
+  the serve loop looks at what is set aside: a ring is released once no program
+  maps it, a context is destroyed once the chain that held it has ended, and an owed
+  free is paid once no chain can reach its resource. What the device itself refused
+  is not asked again, and keeps its id until the machine restarts.
+- **What still keeps the next compositor out.** Two things may keep it out for good:
+  a dead engine, and a display that may still show the dead one's frame. Two only
+  delay it. A chain on the device ends or is abandoned within 30 s, and a readback
+  parked behind it can take as long again. A device that answers late is waited for,
+  but its late answer counts, so no command is asked again and again; and after 30 s
+  the retire sets aside whatever it has not got to yet.
 - **The next compositor is told where to start its ids.** It would otherwise count
   from the same numbers as the last one and ask for one that is set aside. It is
   told at its first request, for resources, for device contexts and for the public
@@ -153,8 +159,11 @@ the compositor itself, and stays alive to do so.
   pointer goes too: its plane lies over the field, and only a compositor moves
   it.
 - **Admission while a retire is in progress.** A peer the kernel names as the
-  designated client is held, not refused, until the retire completes, then
-  admitted. A peer the kernel does not name is refused as today.
+  designated client is held in the first 2 s of the gap and admitted when the retire
+  completes. A retire that takes longer refuses it, and warden tries again without
+  counting it (section 3). A held compositor could not answer the secure attention
+  key, and the kernel would name it all that while. A peer the kernel does not name
+  is refused as today.
 - **Episodes.** A compositor that dies during an episode fails the seat in the
   kernel. Lictor's existing failure path (notice, keys up, restore) runs before
   the retire, and the new incarnation can be designated only after RESTORED.
@@ -162,11 +171,17 @@ the compositor itself, and stays alive to do so.
   once the compositor acknowledges that the clipboard's work is cancelled
   (HALCYON-INTERACTION-SEAT-REVIEW option A). While none lives, Lictor counts the
   cancellation as done when the kernel names no living compositor and Lictor holds
-  no connection of one. A dead compositor runs nothing, and the kernel designates
-  another only once the seat is normal again, so none can come before the episode
-  is over. While one lives the strict rule stands: a compositor that does not
-  answer fails the episode at the kernel's five seconds. The episode returns to a
-  blank output, and the next pass shows the neutral field again.
+  no connection of one. The kernel designates another only once the seat is normal
+  again, so none can come before the episode is over. This gives up one thing. The
+  clipboard's work is done by each session's broker, in halcyond, which lives on, and
+  with the compositor dead no one collects its acknowledgement. A copy the broker
+  had taken from its ring at that moment is still published; no key and no secret
+  passes there. While a compositor lives the strict rule stands: one that does not
+  answer fails the episode at the kernel's five seconds. So does a chord that meets a
+  new compositor before Lictor has admitted it, or one whose start Lictor refuses
+  just then, and the key works again once that start has ended. The episode returns
+  to a blank output, or to the dead compositor's last frame if the gap had not yet
+  taken it off; the next passes show the neutral field.
 - These changes are Lictor code. They carry a docs/handoffs note for Astra.
 
 ## 5. tapestryd

@@ -142,8 +142,10 @@ consumer read.
 scenario times a surface destroy from another client, with an unpoisoned control leg
 one variable away. It was written red, before the broker's retirement rule was scoped
 ([[sub-lictor]]); a red now is a finding. `set-aside-late`: a chain that outlives its
-compositor must not be counted by the next one's first client. A ctx needs virgl, so
-both run on a GL host only.
+compositor must not be counted by the next one's first client. `ring-late`: a program
+that maps its Venus command ring over the compositor's death must not keep the next one
+out, and the ring must be freed once it is unmapped. The first two need virgl and the
+third Venus, so all three run on a GL host only.
 
 ## Seams
 

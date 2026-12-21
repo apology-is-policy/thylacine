@@ -122,6 +122,7 @@ mirrors:
   - "tools/warp/composed-screen.exp"
   - "tools/warp/warp-poison-retire.exp (EXTINCTION: only)"
   - "tools/warp/warp-set-aside-late.exp (EXTINCTION: only -- a chain that ends after its compositor died)"
+  - "tools/warp/warp-ring-late.exp (EXTINCTION: only -- a ring a program maps while its compositor dies)"
   - "tools/interactive/ls-gfx-dosbox.exp"
   - "tools/interactive/ls-gfx-dosbox-conf.exp"
   - "tools/interactive/ls-gfx-dosbox-duke3d.exp"

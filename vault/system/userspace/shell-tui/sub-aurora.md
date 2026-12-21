@@ -46,7 +46,8 @@ that dies under the mode push has refused nothing, so the configured mode is kep
 and pushed once more; after a second death the console starts at the compositor's
 default for this boot. Only a refusal by a living compositor resets the saved mode
 to auto. The runtime witness of a compositor lost during the boot is
-`ls-gpu-sever-boot`; an absence longer than joey's own 10 s has host tests of the
+`ls-gpu-sever-boot`, and of a first connect made while no compositor is there
+`ls-gpu-sever-away`; an absence longer than joey's own 10 s has host tests of the
 pace only.
 
 ## Purpose

@@ -18,6 +18,7 @@
 #   tools/warp-host.sh reject    # #240: is a REJECTED command stream observable in-guest?
 #   tools/warp-host.sh poison-retire  # does a poisoned slot stop the compositor when another client's surface retires?
 #   tools/warp-host.sh set-aside-late  # is a chain that ends after its compositor died counted by the next one?
+#   tools/warp-host.sh ring-late  # does a ring a program maps keep the next compositor out? (venus)
 #   tools/warp-host.sh readback  # Warp-C C-6 gate: the compositor readback arm is fenced + deferred under a deep queue (+ the F2b measurement)
 #   tools/warp-host.sh p1b       # GPU-DESIGN 4.5.4: does ctx_attach permit a cross-context blit? (host-side, no guest)
 #   tools/warp-host.sh p2        # GPU-DESIGN 4.5.4: does the blit observe the client's FINISHED frame? (host-side)
@@ -1259,6 +1260,18 @@ set-aside-late)
         echo "SET-ASIDE-LATE: VERIFIED"
     else
         echo "SET-ASIDE-LATE: UNVERIFIED (the scenario's own pass line is missing -- read $out)"
+        exit 1
+    fi
+    ;;
+ring-late)
+    out="$REPO_ROOT/build/warp-ring-late.log"
+    ssh "$HOST" "cd $RREPO && ${RENV}expect tools/warp/warp-ring-late.exp" | tee "$out" || true
+    echo "== ring-late verdict =="
+    grep -aE 'RING-LATE|set aside' "$out" || true
+    if grep -aq "LS-CI PASS: warp-ring-late" "$out"; then
+        echo "RING-LATE: VERIFIED"
+    else
+        echo "RING-LATE: UNVERIFIED (the scenario's own pass line is missing -- read $out)"
         exit 1
     fi
     ;;

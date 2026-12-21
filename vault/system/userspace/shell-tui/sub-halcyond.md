@@ -108,7 +108,10 @@ empty leaves it left.
 A tile no copy places, or whose pane could not be made, is created plainly on
 the workspace that was on screen, restored last, where the compositor puts any
 new window; refused there, on the workspaces of `relayout::spill_order`, unused
-ones first. One that no workspace takes keeps its program and its route under a
+ones first. The focus then goes back to the pane that had it on the workspace shown,
+because a pane made for such a tile takes it. When no tile has a pane yet and the
+session's first surface is on another workspace than the one shown, that surface stays
+until a tile has one: a session that hosts nothing may not switch workspaces. One that no workspace takes keeps its program and its route under a
 key no pane has (`relayout::waiting_key`), and `place_waiting` offers it again
 every second. Nothing in a rebuild ends a program.
 
@@ -166,8 +169,10 @@ compositors in a row under three. `ls-halcyon-session-rebuild` kills it at
 1920x1080 under a weighted split on one workspace and six stacked full-screen
 terminals on another, and compares `halcyon layout save` before and after: the
 stack's to the byte, and on the first workspace the session's own tiles, since
-the console's pane takes its place again by itself. No scenario reaches a tile
-that waits for a pane.
+the console's pane takes its place again by itself. A second restart, after a terminal
+was sent to a workspace nobody visited, places that one anew and must leave the focus
+where it was. No scenario reaches a tile that waits for a pane, nor a first surface that
+stays on another workspace.
 
 ## The seat lane outlives a compositor restart (December 15, vote M100)
 

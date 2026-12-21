@@ -14,6 +14,10 @@
 # there ends the hold, so the old chain ends beside it: warp-prove late-check. It must see the
 # chain end (the control), count no fence it did not issue, and then draw and read back.
 #
+# Two more things show only here. A start that comes in the 30 s is refused, not held, or
+# the secure attention key would wait for a compositor that cannot answer. And with the
+# chain ended Lictor destroys the old context: nothing set aside is left, not before.
+#
 # Runs ON a GL host: a context needs a virgl device. env: WARP_REPO (default
 # ~/projects/thylacine), WARP_WORK (default ~/warp).
 
@@ -57,18 +61,20 @@ lc_within 60 {
 # `want` has been seen. 90 s without a line covers the 30 s abandonment.
 lc_send "echo 'create 61 53' > /dev/tapestry/surface/new; echo create-late"
 set t0 [clock seconds]
-set want {death aside admitted told console}
+set want {death refused aside admitted told console}
 set seen {}
 set seam 0
 while {[llength $seen] < [llength $want]} {
     lc_within 90 {
-        -re {tapestryd: gpu client failed[^\r\n]*[\r\n]|warden: compositor gave up[^\r\n]*[\r\n]|lictor: set aside [^\r\n]*[\r\n]|lictor: retired the gone compositor's [^\r\n]*[\r\n]|lictor: [0-9]+ objects of the gone compositor's cannot[^\r\n]*[\r\n]|lictor: accepted compositor peer|tapestryd: ids of an earlier compositor are in use: [^\r\n]*[\r\n]|aurora: (console re-attached [0-9]+x[0-9]+ cells|FAIL[^\r\n]*[\r\n])|EXTINCTION:} {
+        -re {tapestryd: gpu client failed[^\r\n]*[\r\n]|warden: compositor (gave up|refused by the seat)[^\r\n]*[\r\n]|lictor: all that was set aside[^\r\n]*[\r\n]|lictor: set aside [^\r\n]*[\r\n]|lictor: retired the gone compositor's [^\r\n]*[\r\n]|lictor: [0-9]+ objects of the gone compositor's cannot[^\r\n]*[\r\n]|lictor: accepted compositor peer|tapestryd: ids of an earlier compositor are in use: [^\r\n]*[\r\n]|aurora: (console re-attached [0-9]+x[0-9]+ cells|FAIL[^\r\n]*[\r\n])|EXTINCTION:} {
             set m [string trim $expect_out(0,string)]
             set k ""
             switch -glob -- $m {
                 "*EXTINCTION:*"           { lc_extinction_fail "kernel extinction during the restart" }
                 "*gpu client failed*"     { set k death }
+                "*all that was set aside*" { lc_fail "the old context went while its chain was still out: $m" }
                 "*set aside*"             { set k aside }
+                "*refused by the seat*"   { set k refused }
                 "*accepted compositor*"   { set k admitted }
                 "*ids of an earlier*" {
                     if {![regexp {seam contexts past ([0-9]+)} $m -> seam]} { lc_fail "no seam start in: $m" }
@@ -89,13 +95,25 @@ if {$seam < $old} { lc_fail "seam contexts start past $seam, but the old chain i
 lc_send "exit"
 lc_login michael correct-horse-battery-staple-v1
 lc_send "warp-prove late-check"
-lc_within 120 {
-    -re {warp-prove: LATE-CHECK PASS ctx ([0-9]+) res ([0-9]+)[\r\n]} { set new $expect_out(1,string) }
-    -re {warp-prove: FAIL --[^\r\n]*[\r\n]} { lc_fail "LATE-CHECK RED: [string trim $expect_out(0,string)]" }
-    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the late end" }
-    timeout { lc_fail "late-check never answered (120s)" }
-    eof { lc_fail "unexpected EOF at the late end" }
+# Two processes answer, in either order.
+set new ""
+set gone 0
+while {$new eq "" || !$gone} {
+    lc_within 120 {
+        -re {warp-prove: (LATE-CHECK PASS ctx [0-9]+ res|FAIL --)[^\r\n]*[\r\n]|lictor: all that was set aside [^\r\n]*[\r\n]|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            switch -glob -- $m {
+                "*EXTINCTION:*"       { lc_extinction_fail "kernel extinction at the late end" }
+                "*FAIL --*"           { lc_fail "LATE-CHECK RED: $m" }
+                "*is gone (0 others*" { set gone 1; lc_step $m }
+                "*set aside*"         { lc_fail "an earlier compositor still has objects: $m" }
+                default               { regexp {PASS ctx ([0-9]+)} $m -> new }
+            }
+        }
+        timeout { lc_fail "the late end stopped short (120s): late-check passed [expr {$new ne ""}], the old context gone $gone" }
+        eof { lc_fail "unexpected EOF at the late end" }
+    }
 }
-lc_pass "warp-set-aside-late: ctx $old's chain ended under the next compositor, whose first ctx $new counted only its own two fences and read back what it drew"
+lc_pass "warp-set-aside-late: ctx $old's chain ended under the next compositor, whose first ctx $new counted only its own two fences and read back what it drew, and the old context was destroyed then"
 lc_quit
 exit 0

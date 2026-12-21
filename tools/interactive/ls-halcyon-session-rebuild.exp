@@ -19,6 +19,9 @@
 #            saves the session's own tiles alike, order and weights, and the terminal that
 #            had the focus has it. The console's pane is there too (`env`): it is not the
 #            session's, and takes its place again when the console re-attaches.
+#   anew:    a third terminal of workspace 1 is sent to workspace 2, which nobody visits, so
+#            no copy of a layout names it. A second restart places it like a new window, on
+#            the workspace shown, and the focus stays with the terminal that had it.
 #
 # THYLACINE_TEST_GPU_SEVER=1 arms the lever ls-gpu-sever describes: the create of a 61x53
 # surface loses the compositor's transport, and its loop then ends.
@@ -252,5 +255,44 @@ bar_ended Err "workspace 1: its terminal stopped running commands"
 type "echo \$mark > /tmp/mark; grep the-shell /tmp/mark\n"
 bar_ended Ok "workspace 1: the focus is not on the terminal that had it"
 lc_step "workspace 1: the same two tiles in order and weight, the same terminal focused"
-lc_pass "session rebuild: a weighted split and a stack of six full-screen terminals came back on two workspaces, and every terminal asked runs"
+
+key "meta_l+n"
+new_shell "a third terminal on workspace 1"
+key "meta_l+shift+2"
+after 1500
+type "false\n"
+bar_ended Err "the terminal left on workspace 1 did not take the focus back"
+type "mark2=it-stays\n"
+bar_ended Ok "the terminal left on workspace 1 sets no variable"
+type "echo 'create 61 53' > /dev/tapestry/surface/new\n"
+set want {severed session mounted bound}
+set seen {}
+while {[llength $seen] < [llength $want]} {
+    lc_within 60 {
+        -re {test-gpu-sever: the transport [^\r\n]*[\r\n]|warden: compositor gave up[^\r\n]*[\r\n]|halcyond: (workspace [0-9]+ not rebuilt|workspace [0-9]+ rebuild stopped|tile [0-9]+ (waits for a pane|killed|resize refused|storage refused)|terminal [0-9]+ did not bind afresh|the compositor did not come back|session logout)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ waiting for a pane\)|halcyond: [0-9]+ terminals to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: /dev/tapestry mounted again|snare:|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*" - "snare:*"     { lc_extinction_fail "the second restart" }
+                "*and the gpu client latched*"  { set k severed }
+                "*re-attached (9 tile(s), 0 w*" { set k session }
+                "*: 9 terminals to bind*"       { set asked 1 }
+                "*bindings=9"                   { if {[info exists asked]} { set k bound } }
+                "*bindings=*"                   { }
+                "*tapestry mounted again"       { set k mounted }
+                default                         { lc_fail "the second restart went wrong (seen so far: $seen): $m" }
+            }
+            if {$k ne "" && $k ni $seen} { lappend seen $k }
+        }
+        timeout { lc_fail "the second restart stopped short: saw {$seen} of {$want} (60s without another line)" }
+        eof { lc_fail "unexpected EOF during the second restart" }
+    }
+}
+after 1500
+type "false\n"
+bar_ended Err "no terminal answers after the second restart"
+type "echo \$mark2 > /tmp/mark2; grep it-stays /tmp/mark2\n"
+bar_ended Ok "the terminal placed anew took the focus from the one that had it"
+lc_step "a terminal no layout named was placed anew, and the focus stayed"
+lc_pass "session rebuild: a weighted split and a stack of six full-screen terminals came back on two workspaces, every terminal asked runs, and one placed anew left the focus alone"
 lc_quit
