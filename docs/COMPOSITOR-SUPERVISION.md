@@ -130,15 +130,43 @@ the compositor itself, and stays alive to do so.
   host-ring mappings and drop its `Pin`s. A `Pin` is dropped only after the
   device can no longer touch the pages, as it is today for a single retire.
   Then reset `owner` to 0.
+- **What will not end is set aside (vote M108, 2026-12-21).** A program may still
+  map a host ring, the device may refuse a free, and a chain that hangs keeps what
+  it can reach. None of that keeps the display from the next compositor. When only
+  mapped rings are left, or nothing has changed for a second, Lictor says `set
+  aside M of the gone compositor's N objects` and resets the owner. What is set
+  aside keeps its ids and its pins under the dead compositor's name: no later one
+  can name it, and none takes its ids. It goes on ending by itself: a ring is
+  released once its program lets go, and an owed free is paid once no chain can
+  reach its resource. What never ends keeps its id until the machine restarts.
+  Two things still keep the next compositor out: a dead engine, and a display that
+  may still show the dead one's frame.
+- **The next compositor is told where to start its ids.** It would otherwise count
+  from the same numbers as the last one and ask for one that is set aside. It is
+  told at its first request, for resources, for device contexts and for the public
+  context ids its clients know. The last matter most: Lictor knows a chain by that
+  id, so a new context with the id of a hung chain would take the chain's late end
+  for its own, and its readbacks would wait for a chain that is not its.
 - **What the glass shows in the gap.** Lictor paints the same neutral field
   its trusted screen uses until the next incarnation presents. It does not keep
-  showing the dead compositor's last frame, which would look like a hang.
+  showing the dead compositor's last frame, which would look like a hang. The
+  pointer goes too: its plane lies over the field, and only a compositor moves
+  it.
 - **Admission while a retire is in progress.** A peer the kernel names as the
   designated client is held, not refused, until the retire completes, then
   admitted. A peer the kernel does not name is refused as today.
 - **Episodes.** A compositor that dies during an episode fails the seat in the
   kernel. Lictor's existing failure path (notice, keys up, restore) runs before
   the retire, and the new incarnation can be designated only after RESTORED.
+- **An episode with no compositor (vote M109, 2026-12-21).** An episode begins only
+  once the compositor acknowledges that the clipboard's work is cancelled
+  (HALCYON-INTERACTION-SEAT-REVIEW option A). While none lives, Lictor counts the
+  cancellation as done when the kernel names no living compositor and Lictor holds
+  no connection of one. A dead compositor runs nothing, and the kernel designates
+  another only once the seat is normal again, so none can come before the episode
+  is over. While one lives the strict rule stands: a compositor that does not
+  answer fails the episode at the kernel's five seconds. The episode returns to a
+  blank output, and the next pass shows the neutral field again.
 - These changes are Lictor code. They carry a docs/handoffs note for Astra.
 
 ## 5. tapestryd
@@ -147,6 +175,11 @@ tapestryd needs no new mechanism. The new incarnation posts `/srv/tapestry` and
 `/srv/warp` again; a name whose poster has exited can be posted again
 (kernel/devsrv.c:387). It gains the distinguished exit status of section 3 for
 a refused admission.
+
+It starts its ids where Lictor says (section 4). With nothing set aside they are
+the usual ones. Otherwise its resource and public context ids start past what is
+set aside, and its device contexts, which have fixed ids, all move up by the same
+multiple of 0x1000; it says so in one line.
 
 ## 6. Clients: "compositor gone", then reconnect
 
@@ -164,7 +197,7 @@ document. The client contract is kept.
   the compositor retired one surface. The retry waits out the keeper's
   horizon (section 10). The old weave mappings must
   be gone before the kernel's orphan reaper reclaims them, 2 s after the
-  compositor's death (`WEFT_REAP_GRACE_NS`, kernel/include/thylacine/weft.h:575);
+  compositor's death (`WEFT_REAP_GRACE_NS`, kernel/include/thylacine/weft.h);
   a client that touches one after that takes `snare:segv`, as the R2-F3 contract
   says.
 - **halcyond's session** keeps running. Its tiles' programs, transcripts,
@@ -178,7 +211,12 @@ document. The client contract is kept.
   afresh to the new compositor (vote M101, section 10). It logs out only if
   the compositor does not come back within the supervisor's give-up bound.
 - **The console renderer** (aurora, or halcyond in renderer mode) re-attaches
-  the same way, so the login screen comes back.
+  the same way, so the login screen comes back. Its first connect waits as long,
+  because joey may start it while the keeper brings a compositor back.
+- **joey's boot check** of the compositor's tree is made again for up to 10 s
+  while warden is resident. If no compositor has answered by then, joey says so
+  and starts the renderer all the same. Without a resident warden an absent
+  service still means a machine with no display, and the renderer is skipped.
 - **Other applications** (gallery, the demos, the media viewers) re-attach
   through the same libtapestry path. A Vulkan client on `/srv/warp` loses its
   device (`VK_ERROR_DEVICE_LOST`) and must create a new one; its mapped device
@@ -215,14 +253,33 @@ Each witness runs both ways (with its fix removed it must fail).
   incarnation, a halcyond session survives, and a tile's program and its
   transcript are intact after the repaint. Without the keeper the screen stays
   dark; without the owner reset Lictor refuses the new peer.
-- After the retire, Lictor's object tables hold nothing of the old owner (a
-  count in its stats). Without the retire the count stays.
+- An object the device will not free is set aside, and the next compositor is
+  admitted with ids past it (`ls-gpu-set-aside`: one free taken as refused, a login
+  and a window under the second compositor, and nothing of the second one's set
+  aside at its own death). A compositor that is not told its first ids asks for the
+  one in use, and never shows a screen.
+- A chain that ends after its compositor died is nobody's
+  (`tools/warp/warp-set-aside-late.exp`, on a GL host): the next compositor's first
+  client counts only the fences it issued. Without a seam context to start from it
+  counts one more, and each of its waits returns a fence early.
+- After the retire, Lictor's object tables hold nothing of the old owner: it
+  says `retired the gone compositor's N objects` on the console once they are
+  empty. Without the retire the line never comes and no compositor is admitted.
 - A peer that is not the designated client is still refused during and after a
-  restart.
+  restart (`ls-gpu-sever`: an ordinary program knocks at `/srv/lictor` before,
+  between and after, and Lictor says each refusal with the compositor the kernel
+  names at that moment).
 - A compositor killed during a trusted episode: the seat fails, Lictor restores
-  it, and the next incarnation is designated only after RESTORED.
+  it, and the next incarnation is designated only after RESTORED
+  (`ls-graphical-sak-client-death`: the starts tried while the seat is failed are
+  refused and not counted, the waiting request is granted nothing, and a second
+  episode then opens and closes with the new compositor).
 - A compositor that crashes in a loop: the keeper gives up within the budget,
-  and the secure attention key still works.
+  and the secure attention key still works (`ls-graphical-sak-no-compositor`: four
+  deaths, the neutral field, then a request granted on the trusted screen).
+- A compositor that dies under joey's boot check: the check passes on its
+  successor and the console renderer comes up. A check made once skips the
+  renderer, or gives the boot up.
 - A client that keeps its old surface mapping past the grace takes
   `snare:segv`; halcyond and the console renderer never do. A Vulkan client's
   mapped device memory reads zeroes after the grace instead, and a client at
@@ -303,6 +360,9 @@ Each witness runs both ways (with its fix removed it must fail).
    the next. The rebuild starts from the pane of the session's first surface on
    the new compositor, which becomes the surface of the tile planned there, and
    a tree that another client's returning window disturbed is grown once more.
+   A stack's tiles join it one by one (`split <id> stacked`, vote M111), so a
+   stack that fits by hand fits a rebuild: grown as a row first, five tiles
+   already failed the minimum width at 1280x800 and came back as panes.
 
    Every surface is created one pixel in size, and each tile takes its size
    when the compositor shows it. The pixels a program maps are bounded

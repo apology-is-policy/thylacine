@@ -330,6 +330,19 @@ fn latch_restore_declared() -> bool {
 fn gpu_sever_declared() -> bool {
     bootarg_declared(b"thylacine.test-gpu-sever")
 }
+/// Test lever: `thylacine.test-episode-death` has this compositor die in the boot's first
+/// trusted episode, a while after the seat went exclusive, so the trusted panel is up. It
+/// says nothing: the console is frozen for it until the episode ends, and a line would keep
+/// it alive across that. The successor reads the same word at a later generation.
+#[cfg(feature = "test-mode")]
+fn test_die_in_episode(generation: u64, phase: u32) {
+    const EXCLUSIVE: u32 = 2;
+    if (generation, phase) == (1, EXCLUSIVE) && bootarg_declared(b"thylacine.test-episode-death") {
+        let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(1500));
+        // SAFETY: SVC wrapper; ends the whole Proc.
+        unsafe { libthyla_rs::t_exit_group(1) }
+    }
+}
 /// Test lever: `thylacine.test-seat-start`, which halcyond also reads, refuses the
 /// boot's first seat reservation, so the client's retry is reached on every run.
 #[cfg(feature = "test-mode")]
@@ -395,7 +408,11 @@ impl Tapestryd {
                 say!("tapestryd: seat back generation={}", seat.0);
                 true
             }
-            Reading::Episode => false,
+            Reading::Episode => {
+                #[cfg(feature = "test-mode")]
+                test_die_in_episode(seat.0, seat.1);
+                false
+            }
         }
     }
 }

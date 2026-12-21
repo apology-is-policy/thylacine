@@ -65,13 +65,13 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**760 owned · 36 unowned · 796 files (95% owned) · ~12022 unswept lines.**
+**761 owned · 36 unowned · 797 files (95% owned) · ~12111 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **101 files, ~51989 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **101 files, ~52051 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
-| usr/warp-prove | 0 | 1 | 6348 |
+| usr/warp-prove | 0 | 1 | 6437 |
 | usr/pouch-hello | 26 | 13 | 2005 |
 | usr/ports | 19 | 5 | 1691 |
 | kernel | 198 | 10 | 1237 |
@@ -97,7 +97,7 @@ Excluded as harness and counted here rather than dropped: **101 files, ~51989 li
 | usr/joey | 1 | 0 | 0 |
 | usr/kaua-term | 4 | 0 | 0 |
 | usr/lantern | 4 | 0 | 0 |
-| usr/lictor | 35 | 0 | 0 |
+| usr/lictor | 36 | 0 | 0 |
 | usr/login | 1 | 0 | 0 |
 | usr/loom-fixture | 1 | 0 | 0 |
 | usr/loom-stress | 1 | 0 | 0 |
@@ -133,7 +133,7 @@ Excluded as harness and counted here rather than dropped: **101 files, ~51989 li
 
 | file | lines |
 |---|---:|
-| usr/warp-prove/src/main.rs | 6348 |
+| usr/warp-prove/src/main.rs | 6437 |
 | usr/ports/gnumake/config.h | 1357 |
 | usr/pouch-hello/pouch-hello-net.c | 618 |
 | kernel/include/thylacine/spinlock.h | 287 |

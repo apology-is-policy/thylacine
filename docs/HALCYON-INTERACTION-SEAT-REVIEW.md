@@ -99,7 +99,10 @@ broker cancelled: it leaves quiescence unsatisfied. An orderly broker removal
 cancels first; confirmed process death removes its future execution. Stale
 acknowledgements, reconnects and replacement renderer instances cannot discharge
 an older obligation. A new normal generation requires fresh registration/state
-before clipboard operations resume. Committed clipboard contents survive;
+before clipboard operations resume. With no living compositor there is no
+acknowledgement to wait for: Lictor counts the cancellation as done when the kernel
+names none and no connection of one is open (operator vote M109, 2026-12-21;
+COMPOSITOR-SUPERVISION.md section 4). Committed clipboard contents survive;
 uncompleted transfers do not.
 
 Tapestry's independent coordinator continues the bounded cancellation/control

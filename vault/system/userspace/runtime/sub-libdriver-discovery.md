@@ -19,7 +19,7 @@ design:
   - "docs/MENAGERIE.md section 5 (the warden's supervision loop)"
   - "docs/MENAGERIE.md section 7 (the discovery sources)"
 created: 2026-08-03
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## The compositor keeper's policy (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
 
@@ -339,11 +339,11 @@ attempt and in total.
   is the one seam the code actively guards.
 - **MSI.** Message-signalled vectors are a PCIe-source concern; the grant
   carries the count from the manifest and nothing intersects it here.
-- **Finer restart policy.** The kernel collapses every non-clean exit to a
-  single status, so the supervisor can distinguish crashed from clean but not
-  *which* failure. The pure state machine already accepts arbitrary codes, so
-  when structured exit status arrives only the warden's mapping changes — the
-  seam is pre-fitted.
+- **Finer restart policy.** The kernel hands the parent the low byte of the exit
+  status, so a driver's own code (`EXIT_BIND` 71, `EXIT_PROBE` 72, `EXIT_SERVE`
+  73, `EXIT_REFUSED` 74) reaches `next_step` whole. The driver policy still tells
+  only crashed from clean; the compositor's keeper is the one that reads a code,
+  `EXIT_REFUSED`.
 
 ## Caveats
 

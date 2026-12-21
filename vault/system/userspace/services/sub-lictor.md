@@ -55,6 +55,7 @@ code:
   - tools/interactive/ls-graphical-sak-refused.exp
   - tools/interactive/ls-graphical-sak-unread.exp
   - tools/interactive/ls-graphical-sak-scale.exp
+  - usr/lictor/src/gap.rs
   - usr/lictor/src/rpc_client.rs
   - usr/lictor/src/skein.rs
   - usr/lictor/src/wire.rs
@@ -67,7 +68,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-15
+updated: 2026-12-21
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -80,14 +81,26 @@ whose stripes are not the owner's says the same at its accept, since the kernel
 designates no other compositor while the owner lives. A connection that closes
 while its compositor lives is only a closed connection.
 
-From the death to the successor's first accepted bind is the gap (`Gap` in
-`main.rs`). Each pass of it, at seat phase 0 and outside any request:
+From the death to the successor's first accepted bind is the gap. Each pass of
+it runs at seat phase 0 and outside any request, and asks the device for one
+thing. `Gap::next` (`gap.rs`, pure, host-tested against a scripted device)
+chooses it from what the pass finds, and `Gap::answered` reads the outcome.
+While a command is outstanding nothing is asked: a refusal met then is no answer
+of the device's, and counting it would give the field up on a device that never
+answered. In order:
 
 - Scanout 0 is taken off the dead incarnation's frame onto the neutral field
   (`Screen::show_field`): the trusted screen's background (`render::BG`) is
-  uploaded to the screen's image, then the image is bound. After three answered
+  uploaded to the screen's image, then the image is bound. A bind that stalled is
+  asked again, though the display may already name the image. After three answered
   refusals of that bind scanout 0 is disabled instead; if that is refused too,
   the retire goes no further, because scanout still names the frame.
+- The pointer the dead compositor left is hidden (`cursor_hide_output`): its
+  plane lies over every scanout, and only a compositor's request moves or hides
+  it. `Plane::maybe_shown` is set before the command that shows it and cleared by
+  a proven hide alone. The plane's image is Lictor's own, so a busy cursor lane
+  is passed over and asked when it is idle, and a refused hide is not asked
+  again. Neither holds the retire back. A successor's pointer is left alone.
 - One step of the retire runs (`Device::retire_step`). The owner's links are
   detached, its resources freed, its contexts destroyed and its host rings
   released, in that order (`gpu_api::retire_order`), each through the request
@@ -97,19 +110,46 @@ From the death to the successor's first accepted bind is the gap (`Gap` in
   reach is taken as a debt, and a step the device refused is not asked again.
   Pins go only with the device's proven retirement in `reap`; a dead engine
   keeps them all.
-- When no step is left and every retirement is finished (`Objects::holds_any`
-  false, nothing retiring), the owner is reset to 0, the fence completions and
-  vindications nobody can take now are dropped, and the held peers are
-  admitted.
+- When no step is left to ask, `gpu_api::settle` decides. With nothing of the
+  owner's left the retire is done. While the device has retirements to finish it
+  waits, for as long as something changes and one second more (`SETTLE_MS`; no
+  safety rests on it). A host ring that a client's program still maps is parked and
+  is waited for by nobody. Then the owner is reset to 0, the fence completions and
+  vindications nobody can take now are dropped, and the held peers are admitted.
+
+What is left at that point is set aside (vote M108; `Retire::Done(left)`, said as
+"set aside M of the gone compositor's N objects"). The ledger is the list: an entry
+stays under the dead compositor's stripes, which the kernel never gives another, so
+`Objects::check` answers `WrongOwner` to every later compositor and `reserve` answers
+`Busy` for its id. The owed-free pass and the reap of parked rings run under any
+owner, so a leftover still ends when what held it does: the free detaches the links
+the ledger has for the resource whoever owns them (`Objects::links`, `unlinked`; a
+link left behind would keep `retired` from ever releasing the pins). A context, or a
+ring, that only a hung chain held is not asked for again and stays until the machine
+restarts. So does the chain's fenced slot, unless the chain retires late.
+
+The next compositor is told where to start (`gpu_api::First`, in the reply to its
+`Info`): per kind, the start of the widest run of ids no entry has
+(`objects::free_run`), or 0 when nothing of that kind is left. The widest run and not
+one past the highest, because an id a compositor chose near the end of the range
+would leave its successors none. `First::seam` covers the public context ids, taken
+from what Lictor keys by one: chains in flight, abandoned or parked, and released
+streams (`Gpu::seams_named`). A new context with a left chain's id would be credited
+with its late retirement, would have its readbacks parked behind it (`ctx_on_device`)
+and, after a released stream, would run nothing at all.
 
 A peer the kernel designates while the retire runs is held: accepted, set
 nonblocking and not served, so its connect's handshake waits. A held peer that
 dies is closed; at the retire's end each one is admitted if the kernel still
 designates it. A peer the kernel does not designate is refused, as before. A
-hold is bounded by the warden's readiness wait (10 s), after which the keeper
-counts the start as a crash ([[sub-warden]]). A retire that cannot finish is
-said once, with the count of objects left; no compositor is admitted, the field
-stays, and the secure attention key still works.
+hold ends at the kernel's 5 s bound on an attach's handshake
+(`SRVCONN_HANDSHAKE_DEADLINE_NS`): the held compositor's connect fails with EIO,
+`rpc_client::open` reads that as a refusal, and it exits `EXIT_REFUSED`, which
+the keeper starts again without counting it for up to 30 s ([[sub-warden]]). A
+retire waits that long only on chains the device may still run. With a dead engine,
+or scanout 0 still on the dead compositor's frame, it cannot begin
+(`Retire::Stuck`): that is said once, with the count of objects left, no compositor
+is admitted, the field stays, and the secure attention key still works.
 
 The field and the trusted screen share the screen's image, so that image may be
 displayed outside an episode. `Screen::field` records that, from the field
@@ -130,13 +170,30 @@ record is the compositor's wire, so the count is said on the console instead
 Tests: lictor host `what_is_left_of_an_owner_is_its_live_links_contexts_and_resources`,
 `an_owner_is_held_until_its_last_retirement_and_link_are_gone`,
 `a_retire_runs_in_device_order_and_frees_a_ring_only_by_its_release`,
-`a_retire_asks_the_first_step_nothing_stands_in_the_way_of` and
-`a_refused_step_is_not_asked_again_and_only_a_free_goes_past_what_may_never_end`;
+`a_retire_asks_the_first_step_nothing_stands_in_the_way_of`,
+`a_refused_step_is_not_asked_again_and_only_a_free_goes_past_what_may_never_end`,
+`a_retire_settles_clean_waits_for_the_device_and_sets_the_rest_aside`,
+`what_is_set_aside_keeps_its_id_from_the_next_compositor`,
+`the_free_run_is_the_widest_one_and_not_only_what_follows_the_highest_id` and
+`a_leftovers_owed_free_is_unlinked_under_a_later_owner`;
 each of seven mutants of that logic (a retiring entry listed, a retiring entry
 forgotten, a ring freed by a plain unref, contexts before resources, no debt
 taken, a refused step asked again, a stuck step before a wait) turns one of
-them red. The runtime witness, `ls-gpu-sever` with the keeper's restart leg,
-is owed with sub-chunk (d).
+them red. The runtime witness is `ls-gpu-sever`: the pointer hidden, the objects
+retired and the successor admitted, while `caps-probe --stranger`, an ordinary
+program of the user's, is refused with the old compositor named, with none named and
+with the new one named. A stranger that Lictor held for a while before it refused it
+would pass there. `ls-graphical-sak-client-death` has the compositor die inside a
+trusted episode: the starts tried while the seat is failed are refused with no
+compositor named, and the retire and the admission come only after RESTORED.
+`ls-gpu-set-aside` (`thylacine.test-set-aside`, read by a test-mode Lictor from the
+kernel's command line; no request arms it) has the first retire take the free of the
+lowest resource as refused: the object is set aside, the next compositor is told ids
+past it and serves a login and a window, and at its own death nothing is set aside.
+`tools/warp/warp-set-aside-late.exp` (GL host) is the witness of `First::seam`: a chain
+Lictor is made not to see end (`warp-prove late-hold`) is abandoned at 30 s and its
+context set aside; the next compositor's first client context lets it end
+(`test_hold_orphaned`), and that client must count no fence it did not issue.
 
 ## A refused connect is named (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
 
@@ -158,7 +215,14 @@ and stripes. Typed opcode 66 is SeatQuiesced; 65 remains Cursor. SeatState and
 SeatQuiesced progress even while ordinary GPU requests are parked. A wrong
 phase/generation cannot authorize the episode; hardware retirement and released
 physical keys must also pass. Missing cancellation reaches the existing bounded
-failure/restoration path. No clipboard payload, new kernel role or syscall enters
+failure/restoration path. With no compositor alive nobody could acknowledge, so
+`Gate::absent` counts the cancellation as done when the kernel names no living
+compositor (`SEAT_CLIENT`, asked after the generation was observed) and Lictor holds
+no connection, served or held (vote M109). It cannot be overtaken: the kernel
+designates a compositor only while the seat is normal. A refused or failed
+`SEAT_CLIENT` is no word, and a living compositor that is silent still fails the
+episode (`ls-graphical-sak-no-compositor`; the host test
+`an_absent_compositor_is_the_kernels_word_with_nothing_connected`). No clipboard payload, new kernel role or syscall enters
 Lictor. Native healthy/stalled physical F10 probes and graphical regressions
 are pinned in HALCYON-INTERACTION-STATUS; no Pi/minimum-mode qualification is
 claimed. The test-mode parked-RPC marker is emitted only in QUIESCING, before

@@ -226,12 +226,16 @@ active index. This is what lets a restored layout omit the throwaway env
 panes without leaving a degenerate tree.
 
 **`skeleton::plan` is a MODEL of the compositor's split rule.** The compositor
-offers two structural primitives -- `split <leaf> h|v` (which NESTS a new
-container when the leaf's parent has a different mode, and FLATTENS into the
-parent when the modes agree, always inserting the new empty leaf right after
-the split one) and `mode <container> <m>` -- so the planner builds a tree
-leaf-first: for each container, split its first leaf N-1 times (the first
-nests, the rest flatten), fix a tabbed/stacked mode afterwards, then recurse.
+offers two structural primitives -- `split <leaf> h|v|stacked|tabbed` (which
+NESTS a new container when the leaf's parent has a different mode, and FLATTENS
+into the parent when the modes agree, always inserting the new empty leaf right
+after the split one) and `mode <container> <m>` -- so the planner builds a tree
+leaf-first: for each container, split its first leaf N-1 times in the
+container's own mode (the first nests, the rest flatten), then recurse. A stack
+is therefore never a row on the way, which would need its tiles' widths side by
+side (vote M111). The one use of `mode` is a stack inside a stack of its own
+mode, which would flatten: its first split goes in a direction and the new
+container takes the mode before the rest join.
 Alternating modes (what the compositor itself produces) nest at every level by
 construction; a hand-written same-mode nesting flattens into its parent, which
 is exactly the shape a user splitting by hand would get. The planner names
@@ -974,7 +978,7 @@ The compositor stopped building containers inside stacks under the Instrument
 profile ([[sub-tapestryd]], "a stack's members are tiles"): a split on a
 stacked tile now splits BESIDE the whole stack. That broke an assumption
 `skeleton::plan` depends on. For a stacked container the planner emits its
-splits, then `SetMode`, then grows each child IN PLACE -- so a child that is
+splits, then grows each child IN PLACE -- so a child that is
 itself a container issues `split <stacked leaf> <dir>` and expects a nest.
 The compositor now answers by splitting the stack instead, the executor's
 per-op verification sees the wrong shape, and the restore diverges and

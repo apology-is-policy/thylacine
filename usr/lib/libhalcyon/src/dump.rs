@@ -14,7 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::layout::LayoutMode;
-use crate::skeleton::{NodeRef, Op, Plan};
+use crate::skeleton::{split_arg, NodeRef, Op, Plan};
 
 /// One row of the `layout` dump, with its pane id kept (the libhalcyon fold
 /// drops ids; the executor lives on them).
@@ -208,12 +208,12 @@ pub fn build(
         match op {
             Op::Split {
                 at,
-                dir,
+                into,
                 new_leaf,
                 nests,
             } => {
                 let id = leaf_ids.get(*at).copied().flatten().ok_or(BuildError::UnbuiltLeaf)?;
-                let cmd = format!("split {} {}", id, dir.verb());
+                let cmd = format!("split {} {}", id, split_arg(*into));
                 let rc = verb(&cmd);
                 if rc < 0 {
                     return Err(BuildError::Refused { verb: cmd, rc });
@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(got, Ok(vec![Some(5), Some(6)]));
         assert_eq!(
             said,
-            vec!["split 5 h".to_string(), "mode 7 tabbed".to_string(), "weight 6 300".to_string()]
+            vec!["split 5 tabbed".to_string(), "weight 6 300".to_string()]
         );
     }
 

@@ -976,7 +976,7 @@ flight is marked `retiring` — **instantly unresolvable to every client**
 — and a per-pass pump finishes it once quiesced. Termination is the
 driver's: an unretired fence is abandoned within the bound, which
 decrements the counter, so the count always reaches zero. A wedged
-context does not free its slot either, because `dev_ctx = slot + 1`:
+context does not free its slot either, because `dev_ctx = ctx_base + slot + 1`:
 handing the slot on would hand a live device context id to the next
 client, and a stale stream would execute against a stranger's context.
 
@@ -1265,7 +1265,18 @@ the slot (and a vindicated slot's parked backings). A slot is minted again only
 once no destroy of it is owed, the venus one included, and `wctx_mint` never
 reissues a pub a slot still carries (live, condemned or owing a destroy;
 `warp_ctx_slot_pub`, `warp_ids::next_ctx_pub`), because Lictor's
-released-stream record names the pub. The warp ctl reports the gauges
+released-stream record names the pub.
+
+An earlier compositor may have left objects in use (vote M108; [[sub-lictor]]).
+`Comp::new` reads where to start from the proxy (`Gpu::first`): the resource and
+public context sequences start past the leftovers (`warp_ids::seq_base`), and every
+fixed device-context id (a slot's, its venus one, `COMPOSITOR_CTX`, the probes') is an
+offset from `Comp::ctx_base`, the next multiple of `CTX_BAND` (0x1000), so an offset
+reads the same in every id. With nothing left all three are the usual ones and nothing
+is said. Host tests: `a_compositor_with_nothing_left_behind_starts_where_the_first_one_does`,
+`every_id_a_compositor_uses_lies_past_what_an_earlier_one_left`.
+
+The warp ctl reports the gauges
 `ctx-owed`, `venus-owed` and `slots-condemned`, and the monotone `gpu-stalls`,
 `owed-incurred` (each debt once), `owed-ran` and `destroy-failed`, which a
 recovery inside one serve pass cannot hide, and Lictor's owed frees as
@@ -1851,8 +1862,14 @@ lose its transport (`Client::test_sever`, which keeps the descriptor open, so th
 broker sees no hang-up and sends no news) and make one call over it, so the
 client latches through its own transport-error path. tapestryd says
 `test-gpu-sever armed`, and its global ctl lists the lever until it fires
-(`tools/interactive/ls-gpu-sever.exp`: the loop's exit line, with no seat or news
-failure before it, then the ctl no longer answering). The battery and its expect
+(`tools/interactive/ls-gpu-sever.exp`, and `ls-gpu-set-aside.exp`, which needs two
+deaths of one boot: the loop's exit line, with no seat or news
+failure before it, then the ctl no longer answering). `thylacine.test-episode-death`
+arms nothing in the broker either: at the first reading of the boot's first seat
+generation as exclusive, tapestryd waits 1.5 s and ends its whole process. It says
+nothing, before or as it dies: an episode freezes the console for every process but
+the attached one, so a line would hold the dying compositor until the episode ended
+(`tools/interactive/ls-graphical-sak-client-death.exp`). The battery and its expect
 scenario (`usr/tapestry-battery/src`, `tools/interactive/ls-gfx-panes.exp`)
 are UNOWNED -- their reference lives in `docs/reference/139-tapestryd.md`
 (the gate paragraph); the coverage sweep is
@@ -3640,7 +3657,10 @@ one-variable control):
   `splitFocused` replaces the whole pane the same way. The stack's own mode
   joins it. The OTHER stack-like mode has no target (`None`). The walk climbs
   while the parent is stack-like, so even a pre-rule tree splits beside its
-  outermost stack.
+  outermost stack. The pane verb takes all four modes (`split <id>
+  h|v|stacked|tabbed`, vote M111; `Mode::of_split_arg`) and answers `E_INVAL`
+  where there is no target; the last two are how a restore grows a stack at a
+  size where its tiles' row does not fit.
 - **`host_for`** joins a stacked tile's stack (`stack_parent_mode`) before it
   considers an aspect split, and refuses the host like a full pane table when
   the join does not fit the minima.

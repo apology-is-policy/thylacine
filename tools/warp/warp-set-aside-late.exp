@@ -1,0 +1,101 @@
+#!/usr/bin/expect -f
+# warp-set-aside-late -- a chain that ends after its compositor died is nobody's (vote M108,
+# docs/COMPOSITOR-SUPERVISION.md section 4).
+#
+# A chain is known by its context's seam id, which every compositor used to count from 1. So
+# when a dead compositor's chain ended late, the next compositor took it for its own first
+# client's, and that client's every fence wait then returned one fence early. The next
+# compositor is now told where to start its seam ids.
+#
+# warp-prove late-hold submits one fenced chain that a test-mode Lictor does not see end, and
+# stays until the compositor is gone. The compositor dies at the create of a 61x53 surface
+# (THYLACINE_TEST_GPU_SEVER=1, as in ls-gpu-sever). Lictor abandons the chain at its 30 s
+# bound, sets its context aside, and admits the next compositor. The first client context
+# there ends the hold, so the old chain ends beside it: warp-prove late-check. It must see the
+# chain end (the control), count no fence it did not issue, and then draw and read back.
+#
+# Runs ON a GL host: a context needs a virgl device. env: WARP_REPO (default
+# ~/projects/thylacine), WARP_WORK (default ~/warp).
+
+set repo [expr {[info exists ::env(WARP_REPO)] ? $::env(WARP_REPO) : "$::env(HOME)/projects/thylacine"}]
+set work [expr {[info exists ::env(WARP_WORK)] ? $::env(WARP_WORK) : "$::env(HOME)/warp"}]
+
+if {![info exists ::env(THYLACINE_ACCEL)]} { set ::env(THYLACINE_ACCEL) tcg }
+set ::env(THYLACINE_NOSTORM) 1
+set ::env(THYLACINE_NO_QMP) 1
+set ::env(THYLACINE_NO_SHARE) 1
+set ::env(THYLACINE_GPU_DEV) virtio-gpu-gl-pci
+set ::env(THYLACINE_DISPLAY) egl-headless
+set ::env(THYLACINE_TEST_GPU_SEVER) 1
+if {![info exists ::env(LS_CI_BOOT_TIMEOUT)] || $::env(LS_CI_BOOT_TIMEOUT) < 900} {
+    set ::env(LS_CI_BOOT_TIMEOUT) 900
+}
+
+source $repo/tools/interactive/lib.exp
+lc_require_image {shell}
+
+file mkdir $work
+file delete -force $work/pool-late.img $work/disk-late.img
+exec cp --sparse=always $repo/build/fixtures/pool.img $work/pool-late.img
+exec cp $repo/build/disk.img $work/disk-late.img
+set ::env(THYLACINE_POOL_IMG) $work/pool-late.img
+set ::env(THYLACINE_DISK_IMG) $work/disk-late.img
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+lc_send "warp-prove late-hold &"
+lc_within 60 {
+    -re {warp-prove: LATE-HOLD READY ctx ([0-9]+)[\r\n]} { set old $expect_out(1,string); lc_step "ctx $old holds one chain on the device" }
+    -re {warp-prove: FAIL --[^\r\n]*[\r\n]} { lc_fail "late-hold: [string trim $expect_out(0,string)]" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction arming the hold" }
+    timeout { lc_fail "late-hold never said READY (60s)" }
+    eof { lc_fail "unexpected EOF arming the hold" }
+}
+
+# Several processes tell the restart, in any order: one alternation is asked until each of
+# `want` has been seen. 90 s without a line covers the 30 s abandonment.
+lc_send "echo 'create 61 53' > /dev/tapestry/surface/new; echo create-late"
+set t0 [clock seconds]
+set want {death aside admitted told console}
+set seen {}
+set seam 0
+while {[llength $seen] < [llength $want]} {
+    lc_within 90 {
+        -re {tapestryd: gpu client failed[^\r\n]*[\r\n]|warden: compositor gave up[^\r\n]*[\r\n]|lictor: set aside [^\r\n]*[\r\n]|lictor: retired the gone compositor's [^\r\n]*[\r\n]|lictor: [0-9]+ objects of the gone compositor's cannot[^\r\n]*[\r\n]|lictor: accepted compositor peer|tapestryd: ids of an earlier compositor are in use: [^\r\n]*[\r\n]|aurora: (console re-attached [0-9]+x[0-9]+ cells|FAIL[^\r\n]*[\r\n])|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*"           { lc_extinction_fail "kernel extinction during the restart" }
+                "*gpu client failed*"     { set k death }
+                "*set aside*"             { set k aside }
+                "*accepted compositor*"   { set k admitted }
+                "*ids of an earlier*" {
+                    if {![regexp {seam contexts past ([0-9]+)} $m -> seam]} { lc_fail "no seam start in: $m" }
+                    set k told
+                }
+                "*console re-attached*"   { set k console }
+                default                   { lc_fail "the restart went wrong (seen so far: $seen): $m" }
+            }
+            if {$k ni $seen} { lappend seen $k; lc_step "[expr {[clock seconds] - $t0}] s: $m" }
+        }
+        timeout { lc_fail "the restart stopped short: saw {$seen} of {$want} (90s without another line)" }
+        eof { lc_fail "unexpected EOF during the restart" }
+    }
+}
+if {$seam < $old} { lc_fail "seam contexts start past $seam, but the old chain is known by $old" }
+
+# A new login's mounts reach the next compositor.
+lc_send "exit"
+lc_login michael correct-horse-battery-staple-v1
+lc_send "warp-prove late-check"
+lc_within 120 {
+    -re {warp-prove: LATE-CHECK PASS ctx ([0-9]+) res ([0-9]+)[\r\n]} { set new $expect_out(1,string) }
+    -re {warp-prove: FAIL --[^\r\n]*[\r\n]} { lc_fail "LATE-CHECK RED: [string trim $expect_out(0,string)]" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the late end" }
+    timeout { lc_fail "late-check never answered (120s)" }
+    eof { lc_fail "unexpected EOF at the late end" }
+}
+lc_pass "warp-set-aside-late: ctx $old's chain ended under the next compositor, whose first ctx $new counted only its own two fences and read back what it drew"
+lc_quit
+exit 0

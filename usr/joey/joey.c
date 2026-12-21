@@ -184,7 +184,85 @@ static int joey_read_ready_line(long fd) {
     return 1;
 }
 
+// What the boot check of the compositor's tree found.
+enum tap_check {
+    TAP_CHECK_ABSENT,   // no live compositor has posted /srv/tapestry
+    TAP_CHECK_BROKEN,   // one answered the open, and its tree failed the check
+    TAP_CHECK_OK,
+};
+
+// While warden keeps a compositor, how long the check is tried again.
+#define TAP_CHECK_SEC     10
+#define TAP_CHECK_PACE_US 200000L
+
+// One check of /srv/tapestry through a mount at /dev/tapestry. The mount never
+// outlives the check: a child spawned later would keep its own copy, and one of
+// the compositor's few connections with it. `*why` is a broken check's line.
+static enum tap_check joey_tapestry_check(const char **why) {
+    long root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/tapestry", 13, T_OREAD);
+    if (root < 0) return TAP_CHECK_ABSENT;
+    long mounted = t_mount("/dev/tapestry", 13, root, T_MREPL);
+    (void)t_close(root);
+    if (mounted != 0) {
+        *why = "joey: t_mount(/dev/tapestry) FAILED\n";
+        return TAP_CHECK_BROKEN;
+    }
+    enum tap_check found = TAP_CHECK_OK;
 #if THYLA_BOOT_PROBES
+    // G-3 PROBE: the shared-mount read path -- /dev/tapestry/ctl must yield the
+    // display geometry line.
+    char cbuf[128];
+    long cn = -1;
+    long ctl = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/tapestry/ctl", 17, T_OREAD);
+    if (ctl >= 0) {
+        cn = t_read(ctl, cbuf, sizeof(cbuf) - 1);
+        (void)t_close(ctl);
+    }
+    static const char disp_pfx[] = "display ";
+    int pfx_ok = (cn >= 10);
+    for (int i = 0; pfx_ok && disp_pfx[i] != '\0'; i++)
+        if (cbuf[i] != disp_pfx[i])
+            pfx_ok = 0;
+    if (!pfx_ok) {
+        *why = ctl < 0 ? "joey: G-3 PROBE open(/dev/tapestry/ctl) FAILED\n"
+                       : "joey: G-3 PROBE /dev/tapestry/ctl malformed\n";
+        found = TAP_CHECK_BROKEN;
+    }
+#endif
+    if (t_unmount("/dev/tapestry", 13) != 0) {
+        *why = "joey: t_unmount(/dev/tapestry) FAILED\n";
+        return TAP_CHECK_BROKEN;
+    }
+    if (found != TAP_CHECK_OK) return found;
+    t_putstr("joey: /dev/tapestry mounted (tapestryd tree)\n");
+#if THYLA_BOOT_PROBES
+    cbuf[cn] = '\0';
+    for (long i = 0; i < cn; i++)
+        if (cbuf[i] == '\n') { cbuf[i] = '\0'; break; }
+    const char *ok_line[] = { "joey: G-3 PROBE OK (/dev/tapestry/ctl: ", cbuf, ")\n" };
+    joey_put_line(ok_line, sizeof(ok_line) / sizeof(ok_line[0]));
+#endif
+    return TAP_CHECK_OK;
+}
+
+#if THYLA_BOOT_PROBES
+static int bootarg_has(const char *needle, long nlen);
+
+// Test lever (ls-gpu-sever-boot): just before the check, the compositor is made
+// to lose its broker, by the create that `thylacine.test-gpu-sever` arms in it.
+static void joey_test_sever_compositor(void) {
+    static const char lever[] = "thylacine.test-boot-sever";
+    if (!bootarg_has(lever, sizeof(lever) - 1)) return;
+    static const char create[] = "create 61 53";
+    long root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/tapestry", 13, T_OREAD);
+    long ctl = root < 0 ? root : t_open(root, "surface/new", 11, T_ORDWR);
+    if (ctl >= 0) (void)t_write(ctl, create, sizeof(create) - 1);
+    t_putstr(ctl >= 0 ? "joey: test-boot-sever: the compositor was asked to lose its broker\n"
+                      : "joey: test-boot-sever: no compositor to sever\n");
+    if (ctl >= 0) (void)t_close(ctl);
+    if (root >= 0) (void)t_close(root);
+}
+
 // joey_daemon_registry_selftest -- #80. No daemon dies in a healthy boot, so
 // the reaper's DAEMON-EXITED branch and the overflow latch would both ship
 // having NEVER executed. Drive the decision logic on synthetic pids here, then
@@ -8598,6 +8676,7 @@ static int joey_main(void) {
     // (the 5c grant proof, which binds a pl061 QEMU-virt really provides) and
     // crash-probe (the 5e-2 restart loop). Those stay opt-in: only a probes
     // build passes --with-fixtures, so a shipped box binds real hardware only.
+    int compositor_kept = 0;   // warden is resident, keeping one
     {
         static const char wd_name[] = "warden";
 #if THYLA_BOOT_PROBES
@@ -8611,7 +8690,7 @@ static int joey_main(void) {
         // on a persistent driver that serves a namespace (netd posts /srv/net).
         // joey is console-attached here (pre-relinquish) AND holds the bit, so
         // the kernel grant gate passes; the warden then re-confers it one hop to
-        // netd (the #827b delegation). No fds (the warden runs with none).
+        // netd (the #827b delegation).
         // H-4b-1: CAP_CSPRNG_READ rides the same one-hop shape -- the warden
         // never draws entropy itself; it confers the bit on the one driver
         // whose manifest declares `caps = ["csprng"]` (tapestryd, which mints
@@ -8666,6 +8745,7 @@ static int joey_main(void) {
         int wd_status = -1;
         long wd_reaped = wd_ready > 0 ? wd_pid : t_wait_pid_for((int)wd_pid, 0, &wd_status);
         if (wd_ready > 0) {
+            compositor_kept = 1;
             joey_daemon_record(wd_pid, "warden");   // #80
             wd_status = 0;
             t_putstr("joey: warden resident (keeps the compositor)\n");
@@ -13826,51 +13906,36 @@ static int joey_main(void) {
     // end-to-end verifier (client -> 9P -> tapestryd -> weave share ->
     // present -> virtio-gpu -- the G-2-audit F2 round-trip E2E residue).
     {
-        long tap_root = t_open(T_WALK_OPEN_FROM_ROOT, "/srv/tapestry", 13, T_OREAD);
-        if (tap_root >= 0) {
-            if (t_mount("/dev/tapestry", 13, tap_root, T_MREPL) != 0) {
-                t_putstr("joey: t_mount(/dev/tapestry) FAILED\n");
-                return 1;
-            }
-            (void)t_close(tap_root);
-            t_putstr("joey: /dev/tapestry mounted (tapestryd tree)\n");
-
+        const char *why = "";
 #if THYLA_BOOT_PROBES
-            // G-3 PROBE: the shared-mount read path -- /dev/tapestry/ctl must
-            // yield the display geometry line. Boot-fatal once the mount is up.
-            {
-                long ctl = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/tapestry/ctl",
-                                  17, T_OREAD);
-                if (ctl < 0) {
-                    t_putstr("joey: G-3 PROBE open(/dev/tapestry/ctl) FAILED\n");
-                    return 1;
-                }
-                char cbuf[128];
-                long cn = t_read(ctl, cbuf, sizeof(cbuf) - 1);
-                (void)t_close(ctl);
-                static const char disp_pfx[] = "display ";
-                int pfx_ok = (cn >= 10);
-                for (int i = 0; pfx_ok && disp_pfx[i] != '\0'; i++)
-                    if (cbuf[i] != disp_pfx[i])
-                        pfx_ok = 0;
-                if (!pfx_ok) {
-                    t_putstr("joey: G-3 PROBE /dev/tapestry/ctl malformed\n");
-                    return 1;
-                }
-                cbuf[cn] = '\0';
-                t_putstr("joey: G-3 PROBE OK (/dev/tapestry/ctl: ");
-                for (long i = 0; i < cn; i++)
-                    if (cbuf[i] == '\n') { cbuf[i] = '\0'; break; }
-                t_putstr(cbuf);
-                t_putstr(")\n");
-            }
+        joey_test_sever_compositor();
 #endif
-            // Before the first spawn below: a child would keep its own copy of
-            // the mount, and the connection with it.
-            if (t_unmount("/dev/tapestry", 13) != 0) {
-                t_putstr("joey: t_unmount(/dev/tapestry) FAILED\n");
-                return 1;
-            }
+        enum tap_check tap = joey_tapestry_check(&why);
+        // A kept compositor may be between two incarnations just now, or die
+        // under the check: tried again within a bound. A tree that still fails
+        // then is a living compositor's, and fatal.
+        struct t_timespec tap_t0 = { 0, 0 }, tap_now = { 0, 0 };
+        (void)t_clock_gettime(T_CLOCK_MONOTONIC, &tap_t0);
+        tap_now = tap_t0;
+        unsigned int tap_pacer = 0;
+        for (long i = 0; compositor_kept && tap != TAP_CHECK_OK &&
+                         i < TAP_CHECK_SEC * 1000000L / TAP_CHECK_PACE_US &&
+                         tap_now.tv_sec - tap_t0.tv_sec < TAP_CHECK_SEC; i++) {
+            (void)t_torpor_wait(&tap_pacer, 0u, TAP_CHECK_PACE_US);
+            tap = joey_tapestry_check(&why);
+            (void)t_clock_gettime(T_CLOCK_MONOTONIC, &tap_now);
+        }
+        if (tap == TAP_CHECK_BROKEN) {
+            t_putstr(why);
+            return 1;
+        }
+        if (tap == TAP_CHECK_ABSENT && !compositor_kept) {
+            t_putstr("joey: /srv/tapestry absent (no GPU environment); skipping\n");
+        } else {
+            // The renderer waits for a kept compositor itself, for as long as
+            // warden may still bring one back, so the boot goes on without it.
+            if (tap == TAP_CHECK_ABSENT)
+                t_putstr("joey: the compositor is away; its check is skipped and the console renderer waits for it\n");
 
             // G-4: the resident boot presenter -- the console renderer
             // (the fbcon). Spawned WITH T_SPAWN_PERM_CONSOLE_RENDERER
@@ -13943,8 +14008,6 @@ static int joey_main(void) {
                 };
                 joey_put_line(spawned, sizeof(spawned) / sizeof(spawned[0]));
             }
-        } else {
-            t_putstr("joey: /srv/tapestry absent (no GPU environment); skipping\n");
         }
     }
 

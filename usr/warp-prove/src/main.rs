@@ -373,6 +373,15 @@ pub extern "C" fn rs_main() -> i64 {
         return poison_hold();
     }
 
+    // A chain that ends after its compositor died, and what the next compositor's
+    // first client sees of it (tools/warp/warp-set-aside-late.exp).
+    if libthyla_rs::env::args().get_str(1) == Some("late-hold") {
+        return late_hold();
+    }
+    if libthyla_rs::env::args().get_str(1) == Some("late-check") {
+        return late_check();
+    }
+
     // A client rendering without pause, with a backlog on the device at any moment
     // (tools/interactive/ls-graphical-sak-chain.exp).
     if libthyla_rs::env::args().get_str(1) == Some("chain-hold") {
@@ -3155,6 +3164,86 @@ fn poison_hold() -> i64 {
         }
     }
     fail("poison-hold: the poison never cleared after the hold released")
+}
+
+/// One fenced chain the broker does not see end, held until the compositor is
+/// gone. Lictor then abandons it at its own bound, sets its context aside, and
+/// lets it end when the next compositor makes its first client context.
+fn late_hold() -> i64 {
+    let root = warp_connect("late-hold");
+    let ctx = mint_ctx(root, "late-hold");
+    if !write_ctl(root, "ctl", "warp-hold on") {
+        fail("late-hold: warp-hold on (is tapestryd built with test-mode?)");
+    }
+    let free = fenced_free(root);
+    submit_stream(root, ctx, &[cmd0(VIRGL_CCMD_CLEAR, 0, 0)], "late-hold");
+    let c = open_read_string(root, &format!("ctx/{}/ctl", ctx));
+    if parse_field(&c, "fences-in-flight") != Some(1) || fenced_free(root) + 1 != free {
+        fail("late-hold: the chain is not out, so nothing would end late");
+    }
+    t_putstr(&format!("warp-prove: LATE-HOLD READY ctx {}\n", ctx));
+    for _ in 0..600 {
+        if try_open_read(root, "ctl").is_none() {
+            t_putstr("warp-prove: LATE-HOLD the compositor is gone\n");
+            return 0;
+        }
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(200));
+    }
+    fail("late-hold: the compositor outlived the hold (120 s)")
+}
+
+/// The first client of the compositor after `late_hold`'s. Its context ends the
+/// hold, so the old chain ends now. None of that may reach this context: a fence
+/// it never issued would make its every wait return one fence early.
+fn late_check() -> i64 {
+    let root = warp_connect("late-check");
+    let free = fenced_free(root);
+    let ctx = mint_ctx(root, "late-check");
+    let mut now = fenced_free(root);
+    for _ in 0..100 {
+        if now != free {
+            break;
+        }
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
+        now = fenced_free(root);
+    }
+    // Without this the check below would pass on a chain that never ended.
+    if now != free + 1 {
+        fail(&format!("late-check: the old chain did not end (fenced-free {} before this ctx, {} after)", free, now));
+    }
+    let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(500));
+    let signaled = ctx_field(root, ctx, "fence-signaled");
+    t_putstr(&format!("warp-prove: LATE-CHECK ctx {} fence-signaled {} with nothing submitted\n", ctx, signaled));
+    if signaled != 0 {
+        fail("late-check: an earlier compositor's chain was counted as this context's fence");
+    }
+    let (bo, res, va) = mint_sized_bo(root, ctx, "late-check");
+    let mut st = Vec::new();
+    subctx_preamble(&mut st);
+    clear_stream(&mut st, res, 1, 0.0, 1.0, 0.0);
+    unsafe { core::ptr::write_volatile(va as *mut u32, SENTINEL) };
+    submit_stream(root, ctx, &st, "late-check");
+    let xfer = format!("transfer_from 0 0 0 0 {} {} 1 0 0 0", W, H);
+    if !write_ctl(root, &format!("ctx/{}/bo/{}/ctl", ctx, bo), &xfer) {
+        fail("late-check: the readback was refused");
+    }
+    // Two fences issued here, so two is when both have ended, and never more.
+    let mut signaled = ctx_field(root, ctx, "fence-signaled");
+    for _ in 0..200 {
+        if signaled >= 2 {
+            break;
+        }
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(25));
+        signaled = ctx_field(root, ctx, "fence-signaled");
+    }
+    let px = unsafe { core::ptr::read_volatile(va as *const u32) };
+    if signaled != 2 || px != BLIT_GREEN {
+        fail(&format!("late-check: fence-signaled {} after a draw and a readback (want 2), the pixel {:#010x} ({}), want green",
+            signaled, px, color_name(px)));
+    }
+    t_putstr(&format!("warp-prove: LATE-CHECK PASS ctx {} res {}\n", ctx, res));
+    warp_close(root);
+    0
 }
 
 fn prove_poisoned_path(root: i64) {

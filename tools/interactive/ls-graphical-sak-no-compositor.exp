@@ -1,0 +1,161 @@
+#!/usr/bin/env expect
+# ls-graphical-sak-no-compositor -- a compositor that keeps crashing, and the secure
+# attention key without one (COMPOSITOR-SUPERVISION.md sections 3, 4 and 8, vote M109).
+#
+# THYLACINE_TEST_GPU_SEVER=1 arms the lever ls-gpu-sever describes in every compositor of
+# the boot: the create of a 61x53 surface ends it. This scenario makes that create four
+# times, each as soon as the last compositor's successor is ready. The keeper allows three
+# restarts a minute, so the fourth death must be its last: it gives up, and the display
+# stays Lictor's neutral field.
+#
+# Then a request for authority, the chord, the key and Enter, with no compositor alive.
+# Nobody can acknowledge that the clipboard's work is cancelled, so Lictor must count it
+# as done by the kernel's word. The request must be granted, the shell must hold the
+# authority until it gives it up, and the field must come back.
+#
+# With that rule removed the kernel fails the seat 5 s after the chord. A compositor that
+# lives and does not answer still fails its episode: the interaction scenarios show that.
+#
+# Runs under HVF on the ci image.
+
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_SERIAL_SAK) 0
+set ::env(THYLACINE_TEST_GPU_SEVER) 1
+
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+lc_require_image {shell}
+
+proc key {chord} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} { lc_fail $e }
+}
+proc type {text} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp $text} e]} { lc_fail $e }
+}
+# The neutral field is the trusted screen's ground and nothing else.
+proc field {stage} {
+    global repo qmp
+    set out [file join $repo build sak-no-compositor-$stage.png]
+    for {set n 0} {$n < 10} {incr n} {
+        if {[catch {exec $repo/tools/screendump.sh -s $qmp $out} e]} { lc_fail $e }
+        if {[catch {exec python3 $repo/tools/interactive/sak_glass.py $repo/usr/lictor/src/render.rs $out} r]} { lc_fail $r }
+        if {![regexp {^ground ([0-9]+)\n(.*)$} $r -> pct top]} { lc_fail "an unread capture: $r" }
+        if {$pct >= 99} { lc_step "the glass shows the neutral field ($stage)"; return }
+        after 500
+    }
+    lc_fail "the glass is not the neutral field $stage: ground=$pct% $top"
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+# The first death goes through this login's own mount, which dies with that compositor; a
+# fresh mount for each later one comes from newns, as a login's does.
+lc_send "echo 'create 61 53' > /tmp/sever"
+for {set death 1} {$death <= 4} {incr death} {
+    if {$death == 1} { lc_send "tee /dev/tapestry/surface/new < /tmp/sever" } \
+    else { lc_send "newns /bin/tee /dev/tapestry/surface/new < /tmp/sever" }
+    set want [expr {$death < 4 ? {lost restart ready} : {lost gaveup retired}}]
+    set seen {}
+    while {[llength $seen] < [llength $want]} {
+        lc_within 40 {
+            -re {test-gpu-sever: the transport [^\r\n]*[\r\n]|warden: compositor (-> restart|refused|gave up|stopped)[^\r\n]*[\r\n]|warden: Tapestry pid=[0-9]+ READY|lictor: retired the gone compositor's [0-9]+ objects|newns: (?!/mnt/mac )[^\r\n]*[\r\n]|EXTINCTION:} {
+                set m [string trim $expect_out(0,string)]
+                set k ""
+                switch -glob -- $m {
+                    "*EXTINCTION:*"          { lc_extinction_fail "kernel extinction at death $death" }
+                    "*gpu client latched*"   { set k lost }
+                    "*-> restart*"           { if {[string match "*restart $death/3 *" $m]} { set k restart } }
+                    "*gave up after 3 *"     { set k gaveup }
+                    "*READY*"                { set k ready }
+                    "*retired the gone*"     { set k retired }
+                }
+                if {$k eq ""} { lc_fail "death $death went wrong (seen so far: $seen): $m" }
+                if {$k in $want && $k ni $seen} { lappend seen $k }
+                if {$k in {gaveup ready} && $k ni $want} { lc_fail "death $death: $m" }
+            }
+            timeout { lc_fail "death $death stopped short: saw {$seen} of {$want}" }
+            eof { lc_fail "unexpected EOF at death $death" }
+        }
+    }
+    lc_step "death $death: $m"
+}
+field "after the keeper gave up"
+
+lc_send "imperium chown dac"
+set asked {}
+while {[llength $asked] < 2} {
+    lc_within 30 {
+        -re {press the SAK|corvus: imperium: request from michael} { if {$expect_out(0,string) ni $asked} { lappend asked $expect_out(0,string) } }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the request" }
+        timeout { lc_fail "the request never waited for the operator: saw {$asked}" }
+        eof { lc_fail "unexpected EOF at the request" }
+    }
+}
+key "ctrl+alt+f10"
+set seen {}
+while {[llength $seen] < 2} {
+    lc_within 20 {
+        -re {lictor: no compositor lives to acknowledge the cancellation generation=[0-9]+|lictor: trusted scanout active generation=[0-9]+|lictor: kernel closed trusted seat[^\r\n]*[\r\n]|lictor: accepted compositor peer|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            switch -glob -- $m {
+                "*EXTINCTION:*"        { lc_extinction_fail "kernel extinction at the chord" }
+                "*closed trusted*"     { lc_fail "with no compositor the chord opened no episode: $m" }
+                "*accepted*"           { lc_fail "a compositor came back after the keeper gave up: the premise failed" }
+            }
+            if {$m ni $seen} { lappend seen $m }
+        }
+        timeout { lc_fail "with no compositor the chord opened no episode within 20s: saw {$seen}" }
+        eof { lc_fail "unexpected EOF at the chord" }
+    }
+}
+lc_step "the chord opened an episode with no compositor"
+
+# Keys count once the panel is visible, and no line says when it is.
+after 1500
+type "imperium-key-michael-v1"
+set said ""
+for {set n 0} {$n < 20 && $said eq ""} {incr n} {
+    key "ret"
+    lc_within 1 {
+        -re {corvus: imperium: ([^\r\n]*)[\r\n]|lictor: (seat failed|kernel closed trusted seat)[^\r\n]*[\r\n]} { set said [string trim $expect_out(0,string)] }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction in the episode" }
+        timeout {}
+        eof { lc_fail "unexpected EOF in the episode" }
+    }
+}
+if {![string match "*CONFERRED to michael*" $said]} { lc_fail "the request was not granted: '$said'" }
+lc_step "$said"
+set want {closed shell}
+set seen {}
+while {[llength $seen] < 2} {
+    lc_within 20 {
+        -re {lictor: episode closed: [^\r\n]*[\r\n]|lictor: (seat failed|kernel closed trusted seat)[^\r\n]*[\r\n]|imperium: conferred|imperium: could not|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            switch -glob -- $m {
+                "*EXTINCTION:*"        { lc_extinction_fail "kernel extinction at the episode's end" }
+                "*episode closed*"     { lappend seen closed }
+                "*imperium: conferred" { lappend seen shell }
+                default                { lc_fail "the granted episode ended wrong: $m" }
+            }
+        }
+        timeout { lc_fail "the granted episode stopped short: saw {$seen} of {$want}" }
+        eof { lc_fail "unexpected EOF at the episode's end" }
+    }
+}
+lc_send "imperium --list; echo list-one"
+lc_within 30 {
+    -re {imperium: elevated -- scope(.|\n)*\nlist-one} { lc_step "the shell holds the authority" }
+    -re {\nlist-one} { lc_fail "the granted shell is not elevated" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction in the elevated shell" }
+    timeout { lc_fail "the elevated shell never answered (30s)" }
+    eof { lc_fail "unexpected EOF in the elevated shell" }
+}
+lc_send "abdicate"
+lc_expect "imperium: relinquished" "the authority is given up"
+field "after the episode"
+lc_pass "after four deaths the keeper gave up, and with no compositor the secure attention key still granted a request on the trusted screen"

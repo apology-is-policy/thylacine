@@ -224,7 +224,10 @@ layout cache dropped, the window size written) and a relayout and a repaint
 are due. Past the horizon it exits 1; any other stream error exits as before.
 The session's own re-attach is the section above. No host test reaches the loop, and no
 scenario runs this renderer across a restart: `ls-gpu-sever`'s console is aurora
-([[sub-aurora]]), which shares the pace but not the code.
+([[sub-aurora]]), which shares the pace but not the code. The boot's first connect
+is the same step (`connect_console`) on libtapestry's `FirstConnect`, which waits
+out an absence to the same horizon, because joey may start the renderer while the
+keeper brings a compositor back.
 
 ## No tick re-runs a pass: the pre-block check (November 18, vote 144, round 48)
 

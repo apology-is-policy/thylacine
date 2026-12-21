@@ -30,14 +30,10 @@ pub enum RunOutcome {
     /// no code, e.g. a hung driver the warden had to terminate -- treated as a
     /// crash). The supervisor reads crash-vs-clean as `code != Some(0)`.
     ///
-    /// v1.0 SEAM: the kernel collapses every non-"ok" exit to status `1`
-    /// (`sys_exits_handler`; the structured 64-bit exit_status is a v1.x lift per
-    /// docs/ERRORS.md), so the warden only ever feeds `Some(0)` or `Some(1)` here
-    /// -- the supervisor distinguishes clean-vs-crashed, NOT specific codes. A
-    /// finer policy (e.g. do-not-restart `EXIT_BIND` since it is a warden bug, vs
-    /// restart `EXIT_PROBE`) needs the structured status and lands with it.
-    /// `next_step` already handles arbitrary codes, so no change is owed here when
-    /// it arrives -- only the warden's `RunOutcome` mapping.
+    /// The kernel hands the parent the low byte of the exit status, so a driver's
+    /// own code (`EXIT_PROBE`, `EXIT_REFUSED`) arrives here whole. This policy
+    /// tells clean from crashed only; the compositor's keeper below reads
+    /// `EXIT_REFUSED` apart from a crash.
     Exited(Option<i32>),
     /// The warden could not spawn or track the driver (a missing binary, an OOM,
     /// a descriptor-encode bug) -- structural, never a restart candidate.

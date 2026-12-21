@@ -17,6 +17,7 @@
 #   tools/warp-host.sh composed-stall-verdict <log>  # just the verdict (no boot)
 #   tools/warp-host.sh reject    # #240: is a REJECTED command stream observable in-guest?
 #   tools/warp-host.sh poison-retire  # does a poisoned slot stop the compositor when another client's surface retires?
+#   tools/warp-host.sh set-aside-late  # is a chain that ends after its compositor died counted by the next one?
 #   tools/warp-host.sh readback  # Warp-C C-6 gate: the compositor readback arm is fenced + deferred under a deep queue (+ the F2b measurement)
 #   tools/warp-host.sh p1b       # GPU-DESIGN 4.5.4: does ctx_attach permit a cross-context blit? (host-side, no guest)
 #   tools/warp-host.sh p2        # GPU-DESIGN 4.5.4: does the blit observe the client's FINISHED frame? (host-side)
@@ -1246,6 +1247,18 @@ poison-retire)
         echo "POISON-RETIRE: VERIFIED"
     else
         echo "POISON-RETIRE: UNVERIFIED (the scenario's own pass line is missing -- read $out)"
+        exit 1
+    fi
+    ;;
+set-aside-late)
+    out="$REPO_ROOT/build/warp-set-aside-late.log"
+    ssh "$HOST" "cd $RREPO && ${RENV}expect tools/warp/warp-set-aside-late.exp" | tee "$out" || true
+    echo "== set-aside-late verdict =="
+    grep -aE 'LATE-HOLD|LATE-CHECK|set aside|earlier compositor' "$out" || true
+    if grep -aq "LS-CI PASS: warp-set-aside-late" "$out"; then
+        echo "SET-ASIDE-LATE: VERIFIED"
+    else
+        echo "SET-ASIDE-LATE: UNVERIFIED (the scenario's own pass line is missing -- read $out)"
         exit 1
     fi
     ;;

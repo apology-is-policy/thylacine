@@ -36,6 +36,18 @@ same pace with a sleep between tries. Host tests
 `a_poll_for_wait_ms_never_wakes_before_the_try` and
 `the_keepers_horizon_bounds_the_default_re_attach`.
 
+`FirstConnect` is the patience of a console renderer's first connect, which may
+come while the keeper is between two incarnations. `failed(now, &e)` gives the
+pause before the next try, or `None` to give up: `Connect` and `Gone` run on a
+`Reattach` to the keeper's horizon, and any other error, which only a living
+compositor gives, gets 25 tries 200 ms apart. Host tests:
+`a_first_connect_waits_out_an_absence_to_the_keepers_horizon` and
+`a_living_compositors_refusals_are_few_whatever_absence_came_before`.
+`global_ctl_once`, the one-shot ctl write before any surface exists, answers
+`Gone` when the compositor died under it: after a failure it opens the same
+tree's `ctl` to read, which a dead session fails and a living one that refused
+the verb does not.
+
 ## Compositor gone, and the re-attach (December 15, vote M98)
 
 `TapError::Gone` says the compositor is gone; `Closed` keeps saying that the

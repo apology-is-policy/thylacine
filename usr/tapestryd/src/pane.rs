@@ -103,6 +103,16 @@ impl Mode {
             Mode::Stacked => "stacked",
         }
     }
+    /// The argument of the pane verb `split <h|v|stacked|tabbed>`.
+    pub fn of_split_arg(s: &str) -> Option<Mode> {
+        match s {
+            "h" => Some(Mode::SplitH),
+            "v" => Some(Mode::SplitV),
+            "stacked" => Some(Mode::Stacked),
+            "tabbed" => Some(Mode::Tabbed),
+            _ => None,
+        }
+    }
     pub fn parse(s: &str) -> Option<Mode> {
         match s {
             "splith" => Some(Mode::SplitH),
@@ -5535,6 +5545,31 @@ mod tests {
         assert!(l.set_mode(e, Mode::Tabbed));
         assert!(l.new_tile_mode(e) == Mode::Tabbed, "a tabbed parent joins with ITS mode");
         assert!(stack_members_are_leaves(&l));
+    }
+
+    /// Why a restore grows a stack by joining it (vote M111): at 1280x800 a
+    /// stack takes tiles whose row the minima refuse.
+    #[test]
+    fn a_stack_takes_tiles_whose_row_does_not_fit() {
+        let area = r(0, 36, 1280, 740);
+        let grown = |mode: Mode| {
+            let mut l = Layout::new();
+            l.recompute(area, 1, inst100(), Profile::Instrument);
+            let mut at = l.root();
+            for n in 1..6 {
+                if !l.split_fits(at, mode) { return n; }
+                at = l.split(at, mode).unwrap();
+                l.recompute(area, 1, inst100(), Profile::Instrument);
+            }
+            6
+        };
+        assert_eq!(grown(Mode::SplitH), 4, "a fifth column passes the width");
+        assert_eq!(grown(Mode::Stacked), 6);
+        assert_eq!(grown(Mode::Tabbed), 6);
+        for (arg, mode) in [("h", Mode::SplitH), ("v", Mode::SplitV), ("stacked", Mode::Stacked), ("tabbed", Mode::Tabbed)] {
+            assert!(Mode::of_split_arg(arg) == Some(mode));
+        }
+        for no in ["", "splith", "Stacked", "h v"] { assert!(Mode::of_split_arg(no).is_none(), "{}", no); }
     }
 
     /// Section 6.2 invariant 9, ATTEMPTED: every way the tree grows at a

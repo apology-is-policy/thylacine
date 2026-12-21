@@ -1,0 +1,11 @@
+#!/usr/bin/expect -f
+# ls-halcyon-session-rebuild-small -- ls-halcyon-session-rebuild at 1280x800.
+#
+# Six stacked terminals fit there by hand, one header each, but not as a row: six minimum
+# widths and their tracks pass the display's. The rebuild must therefore join each tile to
+# its stack (`split <id> stacked`, vote M111). With the stack grown as a row the build is
+# refused and the terminals come back as separate panes ("not rebuilt whole").
+#
+# Image: as ls-halcyon-session-rebuild.
+set rebuild_res 1280x800
+source [file join [file dirname [info script]] ls-halcyon-session-rebuild.exp]

@@ -42,8 +42,8 @@ use libthyla_rs::{
     t_open, t_poll, t_read, t_write, TPollFd, T_OREAD, T_OWRITE, T_POLLIN, T_WALK_OPEN_FROM_ROOT,
 };
 use tapestry::{
-    DisplayInfo, EventRing, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FOCUS, TEV_KEY,
-    TEV_PTR_BTN, TEV_PTR_MOVE,
+    DisplayInfo, EventRing, FirstConnect, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
+    TEV_FOCUS, TEV_KEY, TEV_PTR_BTN, TEV_PTR_MOVE,
 };
 
 // The per-user SESSION compositor (the `--session` body) lives in `session.rs`
@@ -70,9 +70,6 @@ mod statusset;
 
 /// evdev BTN_LEFT (the tapestry PTR_BTN `code`).
 const BTN_LEFT: u16 = 0x110;
-
-const CONNECT_TRIES: u32 = 25;
-const CONNECT_DELAY_MS: u64 = 200;
 
 fn open_path(path: &str, omode: u32) -> i64 {
     unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), omode) }
@@ -313,39 +310,22 @@ pub extern "C" fn rs_main() -> i64 {
     // blocks in ONE poll(2) over { ring.poll_fd() | /dev/consdrain } instead
     // of the ring alone, so shell output wakes the renderer at once rather
     // than at the next compositor frame tick (the frame-coupled console
-    // latency). The console surface + the ring (bounded connect retry;
-    // aurora keeps the non-SQPOLL connect()).
-    let mut ring: Option<EventRing> = None;
-    let mut surf: Option<Surface> = None;
-    for i in 0..CONNECT_TRIES {
-        let r = match EventRing::connect_sqpoll() {
-            Ok(r) => r,
-            Err(e) => {
-                if i == CONNECT_TRIES - 1 {
-                    say!("halcyond: FAIL connect {:?}", e);
-                    return 1;
-                }
-                let _ = sleep(Duration::from_millis(CONNECT_DELAY_MS));
-                continue;
-            }
-        };
-        match Surface::fullscreen_on(&r) {
-            Ok(s) => {
-                surf = Some(s);
-                ring = Some(r);
-                break;
-            }
-            Err(e) => {
-                if i == CONNECT_TRIES - 1 {
+    // latency; aurora keeps the non-SQPOLL connect()). The compositor may be
+    // between two incarnations (COMPOSITOR-SUPERVISION 6): console output waits
+    // in the drain ring, which keeps the newest.
+    let mut patience = FirstConnect::begin(monotonic_ns());
+    let (mut ring, surf) = loop {
+        match connect_console() {
+            Ok(up) => break up,
+            Err(e) => match patience.failed(monotonic_ns(), &e) {
+                Some(ms) => { let _ = sleep(Duration::from_millis(ms)); }
+                None => {
                     say!("halcyond: FAIL connect/create {:?}", e);
                     return 1;
                 }
-                let _ = sleep(Duration::from_millis(CONNECT_DELAY_MS));
-            }
+            },
         }
-    }
-    let mut ring = ring.unwrap();
-    let surf = surf.unwrap();
+    };
     let (mut w, mut h) = (surf.w as usize, surf.h as usize);
 
     // H-3b-3: the per-leaf chrome, on the same session (its root serves the
@@ -620,7 +600,7 @@ pub extern "C" fn rs_main() -> i64 {
                 }
                 let now = monotonic_ns();
                 if pace.due(now) {
-                    match reattach_console() {
+                    match connect_console() {
                         Ok((r, s)) => {
                             ring = r;
                             troot = ring.root();
@@ -2046,9 +2026,9 @@ fn console_gone(
     Console::Down(Reattach::begin(monotonic_ns()))
 }
 
-/// One try at a compositor that came back: a new SQPOLL ring and the
-/// console's fullscreen surface on it. `Connect`: none is posted yet.
-fn reattach_console() -> Result<(EventRing, Surface), TapError> {
+/// One try at a compositor, the first or one that came back: a new SQPOLL ring
+/// and the console's fullscreen surface on it. `Connect`: none is posted yet.
+fn connect_console() -> Result<(EventRing, Surface), TapError> {
     let ring = EventRing::connect_sqpoll()?;
     let surf = Surface::fullscreen_on(&ring)?;
     Ok((ring, surf))

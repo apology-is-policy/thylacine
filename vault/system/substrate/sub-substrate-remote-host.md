@@ -13,7 +13,7 @@ hazards: []
 abis: []
 design: ["docs/GPU-HOST-SETUP.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-21
-updated: 2026-11-03
+updated: 2026-12-21
 ---
 ## Purpose
 
@@ -138,11 +138,12 @@ Not an audit surface. The 09-21 failure is the one to keep in mind: the sync
 VERIFIED everything it shipped, and what broke was a file it did not know the
 consumer read.
 
-`poison-retire` is red by design until the broker's retirement rule is scoped
-(OPEN-BUGS 2026-11-03T11:53Z): `warp-prove poison-hold` keeps one fenced slot
-poisoned while the scenario times a surface destroy from another client, with an
-unpoisoned control leg one variable away. A ctx needs virgl, so it runs on a GL
-host only.
+`poison-retire`: `warp-prove poison-hold` keeps one fenced slot poisoned while the
+scenario times a surface destroy from another client, with an unpoisoned control leg
+one variable away. It was written red, before the broker's retirement rule was scoped
+([[sub-lictor]]); a red now is a finding. `set-aside-late`: a chain that outlives its
+compositor must not be counted by the next one's first client. A ctx needs virgl, so
+both run on a GL host only.
 
 ## Seams
 

@@ -136,6 +136,10 @@ impl Released {
     pub fn holds(&self, ctx_pub: u32) -> bool {
         self.0.iter().any(|&(_, p)| p == ctx_pub)
     }
+    /// Every seam context it holds.
+    pub fn seams(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().map(|&(_, p)| p)
+    }
 }
 /// The tag of a parked chain released unpublished (device context `dev`):
 /// refused, not abandoned, since the device never saw it; its context is
@@ -254,6 +258,18 @@ impl Wire for Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferRef { pub share: u64, pub offset: u64, pub length: u64 }
 record!(BufferRef { share: u64, offset: u64, length: u64 });
+/// Where a compositor starts its ids, so that none is one an earlier compositor
+/// left in use (vote M108): each 0 when nothing of its kind was left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct First {
+    pub resource: u32,
+    pub context: u32,
+    /// The seam's public context ids. A chain left on the device is known by its
+    /// one, so a new context with the same would take that chain's late
+    /// retirement for its own, and have its readbacks wait for it.
+    pub seam: u32,
+}
+record!(First { resource: u32, context: u32, seam: u32 });
 #[derive(Clone, Debug, Default)]
 pub struct Info {
     pub width: u32,
@@ -272,8 +288,9 @@ pub struct Info {
     pub capset_id: u32,
     pub capset_ver: u32,
     pub venus_capset_blob: alloc::vec::Vec<u8>,
+    pub first: First,
 }
-record!(Info { width: u32, height: u32, virgl: bool, edid: bool, edid_mm: Option<(u32, u32)>, ctxinit: bool, blob: bool, cmd_seq: u64, last_scanout_seq: u64, last_unref_seq: u64, condemned_lost: u32, num_capsets: u32, capset_blob: alloc::vec::Vec<u8>, capset_id: u32, capset_ver: u32, venus_capset_blob: alloc::vec::Vec<u8> });
+record!(Info { width: u32, height: u32, virgl: bool, edid: bool, edid_mm: Option<(u32, u32)>, ctxinit: bool, blob: bool, cmd_seq: u64, last_scanout_seq: u64, last_unref_seq: u64, condemned_lost: u32, num_capsets: u32, capset_blob: alloc::vec::Vec<u8>, capset_id: u32, capset_ver: u32, venus_capset_blob: alloc::vec::Vec<u8>, first: First });
 #[cfg(feature = "backend")]
 impl From<&crate::backend::gpu::Gpu> for Info {
     fn from(gpu: &crate::backend::gpu::Gpu) -> Self { Self {
@@ -293,6 +310,7 @@ impl From<&crate::backend::gpu::Gpu> for Info {
         capset_id: gpu.capset_id.clone(),
         capset_ver: gpu.capset_ver.clone(),
         venus_capset_blob: gpu.venus_capset_blob.clone(),
+        first: First::default(),
     } }
 }
 
@@ -709,6 +727,9 @@ pub const TEST_LEVERS_WORD: &[u8] = b"thylacine.test-latch-dead";
 pub const TEST_CHAINED_WORD: &[u8] = b"thylacine.test-latch-chained";
 /// The same for the restore shot, which is armed by a request of its own.
 pub const TEST_RESTORE_WORD: &[u8] = b"thylacine.test-latch-restore";
+/// Declares a boot whose first retire of a gone compositor's objects meets a
+/// device that refuses one free (`Device::retire_step`). No request arms it.
+pub const TEST_SET_ASIDE_WORD: &[u8] = b"thylacine.test-set-aside";
 /// Whether a kernel command line holds `word`, whole: ended by white space,
 /// a NUL (the FDT property carries one) or the line's end. The empty word is
 /// on no line: a split leaves empty pieces, and they declare nothing.
@@ -794,10 +815,42 @@ pub fn retire_pick(order: &[RetireStep], refused: &[RetireStep], hold: impl Fn(R
     }
     if waits { RetirePick::Wait } else if blocked { RetirePick::Stuck } else { RetirePick::Settle }
 }
+/// What a retire with no step left to ask does (`settle`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// Nothing of the owner's is left.
+    Done,
+    /// The device has retirements to finish.
+    Wait,
+    /// What is left stays in the ledger under its dead owner, and the next
+    /// compositor may be admitted (vote M108).
+    SetAside,
+}
+/// How long a retire waits, with nothing changing, for the device to finish what
+/// was asked of it. No safety rests on it: what is set aside keeps its id and its
+/// pins, and leaves the ledger if the device finishes later.
+pub const SETTLE_MS: u64 = 1000;
+/// `left` counts the owner's entries and links, `working` those of its retirements
+/// that wait on the device and not on a program's mapping, `still_ms` how long
+/// `left` has not changed.
+pub fn settle(left: usize, working: usize, still_ms: u64) -> Settle {
+    if left == 0 && working == 0 { Settle::Done }
+    else if working > 0 && still_ms < SETTLE_MS { Settle::Wait }
+    else { Settle::SetAside }
+}
 #[cfg(test)]
 mod retire_tests {
     use super::*;
     use crate::objects::Left;
+    #[test]
+    fn a_retire_settles_clean_waits_for_the_device_and_sets_the_rest_aside() {
+        assert_eq!(settle(0, 0, 0), Settle::Done);
+        assert_eq!(settle(0, 0, u64::MAX), Settle::Done, "a clean retire sets nothing aside");
+        assert_eq!(settle(3, 1, 0), Settle::Wait);
+        assert_eq!(settle(3, 1, SETTLE_MS - 1), Settle::Wait);
+        assert_eq!(settle(3, 1, SETTLE_MS), Settle::SetAside, "a free the device never finishes");
+        assert_eq!(settle(1, 0, 0), Settle::SetAside, "only a program can let go of what is left: no wait");
+    }
     use RetireStep::*;
     fn left() -> Left {
         Left { links: Vec::from([(3, 7)]), contexts: Vec::from([3, 4]), resources: Vec::from([7, 8, 20]) }

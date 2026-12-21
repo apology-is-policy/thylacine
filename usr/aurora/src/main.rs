@@ -54,7 +54,9 @@ use libthyla_rs::{
     T_WALK_OPEN_FROM_ROOT,
 };
 use render::{render_rows, Metrics};
-use tapestry::{Reattach, Rect, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FRAME, TEV_KEY};
+use tapestry::{
+    FirstConnect, Reattach, Rect, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FRAME, TEV_KEY,
+};
 use vt::Vt;
 
 macro_rules! say {
@@ -65,8 +67,6 @@ macro_rules! say {
     }};
 }
 
-const CONNECT_TRIES: u32 = 25;
-const CONNECT_DELAY_MS: u64 = 200;
 const BLINK_FRAMES: u64 = 30; // cursor phase flip every half second at 60 Hz
 // #129: bound the held-input queue -- a console that never drains must cost
 // bounded memory, and the honest failure is a reported drop of the NEWEST held
@@ -387,21 +387,34 @@ pub extern "C" fn rs_main() -> i64 {
     // theme (the monitor-OSD semantic).
     let mut settings = osd::Settings::new();
     config::load(&mut settings);
+    let mut patience = FirstConnect::begin(monotonic_ns());
     if let osd::Mode::Fixed(mw, mh) = settings.mode {
         // Push-on-start (AURORA-CONFIG.md section 3.1): the gated `mode`
         // verb on aurora's OWN throwaway conn (the gate's peer identity is
-        // per-conn; aurora holds the renderer role). Bounded retry only
-        // while tapestryd is not yet accepting; best-effort -- a refused
-        // or failed push leaves the default mode and the OSD still works.
+        // per-conn; aurora holds the renderer role). Retried only while no
+        // compositor answers; best-effort -- a refused or failed push leaves
+        // the default mode and the OSD still works.
         let mut pushed = false;
-        for _ in 0..CONNECT_TRIES {
+        let mut died = false;
+        loop {
             match tapestry::global_ctl_once(&alloc::format!("mode {} {}", mw, mh)) {
                 Ok(()) => {
                     pushed = true;
                     break;
                 }
-                Err(TapError::Connect) => {
-                    let _ = sleep(Duration::from_millis(CONNECT_DELAY_MS));
+                // One death under the push may be chance; after a second the
+                // mode is left alone for this boot, and stays configured.
+                Err(TapError::Gone) if died => {
+                    say!("aurora: the compositor died under the mode push ({}x{}) twice; starting at its default", mw, mh);
+                    pushed = true;
+                    break;
+                }
+                Err(e @ (TapError::Connect | TapError::Gone)) => {
+                    died |= matches!(e, TapError::Gone);
+                    match patience.failed(monotonic_ns(), &e) {
+                        Some(ms) => { let _ = sleep(Duration::from_millis(ms)); }
+                        None => break,
+                    }
                 }
                 Err(e) => {
                     // A non-Connect error = the compositor REFUSED the mode
@@ -439,25 +452,20 @@ pub extern "C" fn rs_main() -> i64 {
         }
     }
 
-    // Bounded connect retry (the demo discipline): tapestryd is
-    // warden-spawned long before this, but a slow bring-up must not flake.
-    let mut surf: Option<Surface> = None;
-    for i in 0..CONNECT_TRIES {
+    // The compositor may be between two incarnations (COMPOSITOR-SUPERVISION 6).
+    // Console output waits in the drain ring, which keeps the newest.
+    let mut surf = loop {
         match Surface::fullscreen() {
-            Ok(s) => {
-                surf = Some(s);
-                break;
-            }
-            Err(e) => {
-                if i == CONNECT_TRIES - 1 {
+            Ok(s) => break s,
+            Err(e) => match patience.failed(monotonic_ns(), &e) {
+                Some(ms) => { let _ = sleep(Duration::from_millis(ms)); }
+                None => {
                     say!("aurora: FAIL connect/create {:?}", e);
                     return 1;
                 }
-                let _ = sleep(Duration::from_millis(CONNECT_DELAY_MS));
-            }
+            },
         }
-    }
-    let mut surf = surf.unwrap();
+    };
     let (mut w, mut h) = (surf.w as usize, surf.h as usize);
     // TAPESTRY 18.4: FRAME is opt-in, and it is this loop's heartbeat (the
     // drain rides it, the blink counts it). Unarmed, output would render
@@ -1273,7 +1281,7 @@ fn reattach(settings: &osd::Settings) -> Result<Surface, TapError> {
     if let osd::Mode::Fixed(mw, mh) = settings.mode {
         match tapestry::global_ctl_once(&alloc::format!("mode {} {}", mw, mh)) {
             Ok(()) => {}
-            Err(TapError::Connect) => return Err(TapError::Connect),
+            Err(e @ (TapError::Connect | TapError::Gone)) => return Err(e),
             Err(e) => say!("aurora: re-attach mode push ({}x{}) refused {:?}", mw, mh, e),
         }
     }

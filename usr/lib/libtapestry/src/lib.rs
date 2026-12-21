@@ -291,6 +291,37 @@ impl Reattach {
     }
 }
 
+/// The tries a living compositor's refusals get at a first connect, and the
+/// pause between them.
+const FIRST_REFUSALS: u32 = 25;
+const FIRST_REFUSAL_MS: u64 = 200;
+
+/// The patience of a console renderer's first connect. init starts one while
+/// warden keeps a compositor, which may be between two incarnations just then:
+/// an absence is waited out on a re-attach's pace, up to the keeper's horizon.
+/// What a living compositor refuses gets `FIRST_REFUSALS` tries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstConnect {
+    absent: Reattach,
+    refusals: u32,
+}
+
+impl FirstConnect {
+    pub fn begin(now_ns: u64) -> FirstConnect {
+        FirstConnect { absent: Reattach::begin(now_ns), refusals: 0 }
+    }
+
+    /// A try made at `now_ns` failed with `e`: the milliseconds to pause before
+    /// the next one, or `None` to give up.
+    pub fn failed(&mut self, now_ns: u64, e: &TapError) -> Option<u64> {
+        if matches!(e, TapError::Connect | TapError::Gone) {
+            return self.absent.failed(now_ns).then(|| self.absent.wait_ms(now_ns));
+        }
+        self.refusals += 1;
+        (self.refusals < FIRST_REFUSALS).then_some(FIRST_REFUSAL_MS)
+    }
+}
+
 /// A negative syscall return as a `TapError`, PRESERVING E_AGAIN as `Busy`.
 ///
 /// Every write path that can be budgeted must go through this. Flattening
@@ -1335,7 +1366,8 @@ pub fn display_dims() -> Option<(u32, u32)> {
 /// aurora startup mode push runs BEFORE any Surface exists (so the
 /// console surface is born at the pushed geometry), and the gate's
 /// peer identity is per-conn, so the throwaway conn still carries the
-/// CALLER's identity. Connect + write + close; fail-soft to the caller.
+/// CALLER's identity. Connect + write + close; fail-soft to the caller. `Gone`:
+/// the compositor died under the call, so nobody refused the verb.
 #[cfg(feature = "guest")]
 pub fn global_ctl_once(cmd: &str) -> Result<(), TapError> {
     let root = unsafe {
@@ -1350,13 +1382,26 @@ pub fn global_ctl_once(cmd: &str) -> Result<(), TapError> {
         return Err(TapError::Connect);
     }
     let ctl = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OWRITE) };
+    let rc = if ctl < 0 { ctl } else { unsafe { t_write(ctl, cmd.as_ptr(), cmd.len()) } };
+    // A dead session fails every call alike, so the failed one does not say who
+    // answered it: a read of the same tree does.
+    let gone = rc < 0 && {
+        let probe = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OREAD) };
+        if probe >= 0 {
+            unsafe { t_close(probe) };
+        }
+        probe < 0
+    };
+    if ctl >= 0 {
+        unsafe { t_close(ctl) };
+    }
+    unsafe { t_close(root) };
+    if gone {
+        return Err(TapError::Gone);
+    }
     if ctl < 0 {
-        unsafe { t_close(root) };
         return Err(TapError::Protocol);
     }
-    let rc = unsafe { t_write(ctl, cmd.as_ptr(), cmd.len()) };
-    unsafe { t_close(ctl) };
-    unsafe { t_close(root) };
     if rc < 0 {
         // Through the helper like every other ctl write, even though no verb
         // this function carries today can return E_AGAIN: the rule is "every
@@ -1990,6 +2035,33 @@ mod error_tests {
         let mut p = Reattach::begin(0);
         assert!(p.failed(COMPOSITOR_RETURN_MS * MS - 1));
         assert!(!p.failed(COMPOSITOR_RETURN_MS * MS));
+    }
+
+    #[test]
+    fn a_first_connect_waits_out_an_absence_to_the_keepers_horizon() {
+        for away in [TapError::Connect, TapError::Gone] {
+            let mut p = FirstConnect::begin(0);
+            let mut now = 0;
+            let mut tries = 0;
+            while let Some(ms) = p.failed(now, &away) {
+                now += ms * MS;
+                tries += 1;
+            }
+            assert_eq!(now, COMPOSITOR_RETURN_MS * MS, "the last try is not on the horizon");
+            assert!(tries > FIRST_REFUSALS, "an absence was counted as a refusal");
+        }
+    }
+
+    #[test]
+    fn a_living_compositors_refusals_are_few_whatever_absence_came_before() {
+        let mut p = FirstConnect::begin(0);
+        for _ in 0..40 {
+            assert!(p.failed(0, &TapError::Connect).is_some());
+        }
+        for n in 1..FIRST_REFUSALS {
+            assert_eq!(p.failed(0, &TapError::Create), Some(FIRST_REFUSAL_MS), "refusal {n}");
+        }
+        assert_eq!(p.failed(0, &TapError::Create), None);
     }
 
     #[test]

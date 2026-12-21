@@ -3,7 +3,7 @@
 //! layer resolves them into device resources and pinned backing addresses.
 use alloc::vec::Vec;
 use libdriver::Error;
-use crate::{objects::{Objects, Kind, Retirement}, gpu_api::*, wire::Wire};
+use crate::{objects::{free_run, Objects, Kind, Retirement, TRUSTED_ID_START}, gpu_api::*, wire::Wire};
 use super::{gpu::Gpu, import::Pin};
 #[derive(Clone, Copy)]
 pub enum Presentation {
@@ -34,13 +34,13 @@ pub enum Retire {
     /// A step went to the device, a step waits on chains that end either
     /// way, or the device has retirements to finish.
     Going,
-    /// Nothing left can be retired now: the engine is dead, scanout 0 may
-    /// still name the compositor's frame, the device refused a step, or only
-    /// what may never end can reach what is left. Every pin is kept.
+    /// No compositor can use the display: the engine is dead, or scanout 0 may
+    /// still name the gone one's frame. Every pin is kept.
     Stuck,
-    /// Nothing of the gone compositor's is left: the owner is reset, and the
-    /// next compositor may bind.
-    Done,
+    /// The owner is reset, and the next compositor may bind. This many of the
+    /// gone one's objects and links are set aside (vote M108): they keep their
+    /// ids and pins under its stripes, which no later compositor has.
+    Done(usize),
 }
 /// The connection a retire step is asked for: none. No step claims client memory.
 const RETIRE_CONNECTION: i64 = -1;
@@ -70,6 +70,10 @@ pub struct Device {
     bound: bool,
     /// The retire's steps the device refused: asked again, the answer is the same.
     retire_refused: Vec<RetireStep>,
+    /// What was left at the last pass of the retire's end, and since when.
+    retire_still: Option<(usize, libthyla_rs::time::Instant)>,
+    /// Where the next compositor starts its ids, as the last retire left it.
+    first: First,
     /// The kernel's command line declared this boot one whose levers may be
     /// armed (`TEST_LEVERS_WORD`). The compositor asks for the arming and is
     /// not trusted to: every shot below breaks a trusted takeover.
@@ -81,6 +85,13 @@ pub struct Device {
     /// The same for the restore shot (`TEST_RESTORE_WORD`).
     #[cfg(feature = "test-mode")]
     test_restore_declared: bool,
+    /// The first retire takes one free as refused (`TEST_SET_ASIDE_WORD`).
+    #[cfg(feature = "test-mode")]
+    test_set_aside: bool,
+    /// The fence hold (`Request::TestHoldCtx`) outlived its compositor: the next
+    /// one's first client context ends it, so what was held retires beside it.
+    #[cfg(feature = "test-mode")]
+    test_hold_orphaned: bool,
     /// A refused arming has been said, per lever: a client that repeats the
     /// request gets the refusal and no second line.
     #[cfg(feature = "test-mode")]
@@ -194,9 +205,13 @@ impl Device {
             taken_frees: 0,
             bound: false,
             retire_refused: Vec::new(),
+            retire_still: None,
+            first: First::default(),
             #[cfg(feature = "test-mode")] test_declared: false,
             #[cfg(feature = "test-mode")] test_chained_declared: false,
             #[cfg(feature = "test-mode")] test_restore_declared: false,
+            #[cfg(feature = "test-mode")] test_set_aside: false,
+            #[cfg(feature = "test-mode")] test_hold_orphaned: false,
             #[cfg(feature = "test-mode")] test_refusal_said: [false; 3],
             #[cfg(feature = "test-mode")] test_latch_shots: 0,
             #[cfg(feature = "test-mode")] test_seat_shots: 0,
@@ -218,6 +233,8 @@ impl Device {
     pub fn test_declare_chained(&mut self, declared: bool) { self.test_chained_declared = declared; }
     #[cfg(feature = "test-mode")]
     pub fn test_declare_restore(&mut self, declared: bool) { self.test_restore_declared = declared; }
+    #[cfg(feature = "test-mode")]
+    pub fn test_declare_set_aside(&mut self, declared: bool) { self.test_set_aside = declared; }
     #[cfg(feature = "test-mode")]
     fn test_undeclared(&mut self, lever: usize, word: &[u8]) -> Error {
         if !core::mem::replace(&mut self.test_refusal_said[lever], true) {
@@ -252,9 +269,18 @@ impl Device {
     /// later accepted bind, and none comes before the next compositor is
     /// admitted.
     pub fn retire_step(&mut self) -> Retire {
-        if self.owner == 0 { return Retire::Done; }
+        if self.owner == 0 { return Retire::Done(0); }
         if self.gpu.engine_dead() || !matches!(self.presentation, Presentation::None) { return Retire::Stuck; }
         let order = self.retire_steps();
+        #[cfg(feature = "test-mode")]
+        if self.test_set_aside {
+            // The lowest: a compositor that starts its ids afresh would ask for it.
+            if let Some(&step) = order.iter().find(|s| matches!(s, RetireStep::Unref(_))) {
+                self.test_set_aside = false;
+                super::diagnostic(&alloc::format!("lictor: test-set-aside: {:?} taken as refused\n", step));
+                self.retire_refused.push(step);
+            }
+        }
         match retire_pick(&order, &self.retire_refused, |step| self.retirement_hold(&step.request())) {
             RetirePick::Ask(step) => {
                 let stalls = self.gpu.stalls();
@@ -267,29 +293,50 @@ impl Device {
                 Retire::Going
             }
             RetirePick::Wait => Retire::Going,
-            RetirePick::Stuck => Retire::Stuck,
-            RetirePick::Settle if self.objects.holds_any(self.owner) || !self.retiring.is_empty() => Retire::Going,
-            RetirePick::Settle => {
+            RetirePick::Settle | RetirePick::Stuck => {
+                // A program may have let go of a parked ring since.
+                if self.gpu.reap_hostmem_parked() > 0 { return Retire::Going; }
+                let left = self.objects.count_of(self.owner);
+                let working = self.retiring.iter()
+                    .filter(|r| r.ticket.owner() == self.owner && !self.gpu.ring_parked(r.resource)).count();
+                let since = match self.retire_still {
+                    Some((n, since)) if n == left => since,
+                    _ => libthyla_rs::time::Instant::now(),
+                };
+                self.retire_still = Some((left, since));
+                match settle(left, working, since.elapsed().as_millis() as u64) {
+                    Settle::Wait => return Retire::Going,
+                    Settle::Done | Settle::SetAside => {}
+                }
                 self.owner = 0;
                 self.retire_refused.clear();
-                // No context of the compositor's was destroyed past a chain on
-                // it, so all its chains have ended. What the device said of
-                // them is for no one now, and its fence and context ids are the
-                // next compositor's to use.
+                self.retire_still = None;
+                // What the device said of the compositor's chains is for no one
+                // now. What it says later of one that has not ended names a seam
+                // context the next compositor never makes (`first`).
                 let _ = self.gpu.take_completions();
                 let _ = self.gpu.take_vindications();
+                let mut seams = self.gpu.seams_named();
+                self.first = First {
+                    resource: self.objects.free_from(Kind::Resource),
+                    context: self.objects.free_from(Kind::Context),
+                    seam: if seams.is_empty() { 0 } else { free_run(&mut seams, TRUSTED_ID_START) },
+                };
                 #[cfg(feature = "test-mode")]
                 {
                     self.test_latch_targets.clear();
                     self.test_owed_defer = None;
                     self.test_owed_stall = None;
+                    self.test_hold_orphaned = self.gpu.test_hold_ctx_current().is_some();
                 }
-                Retire::Done
+                Retire::Done(left)
             }
         }
     }
     fn retire_steps(&self) -> Vec<RetireStep> {
-        let rings: Vec<u32> = self.rings.iter().map(|r| r.res_id).collect();
+        // A ring set aside with an earlier compositor is not this one's.
+        let rings: Vec<u32> = self.rings.iter().map(|r| r.res_id)
+            .filter(|&id| self.objects.check(self.owner, id, Kind::Resource).is_ok()).collect();
         retire_order(&self.objects.left_of(self.owner), &rings)
     }
     fn check(&self, id: u32, kind: Kind) -> Result<(), Error> {
@@ -349,12 +396,12 @@ impl Device {
         let deferred = self.test_owed_deferred();
         let aimed = self.test_owed_stall_aimed();
         let mut fired = false;
-        let (objects, owner) = (&self.objects, self.owner);
+        let objects = &self.objects;
         let unlinked = self.gpu.pay_owed_frees(
             |ctx, res| objects.holds(ctx, res),
             |ctx| objects.held_by(ctx),
             |res| deferred.is_some_and(|ctx| objects.holds(ctx, res)),
-            |res| objects.links(owner, res),
+            |res| objects.links(res),
             |res| {
                 let hit = !fired && aimed == Some(res);
                 fired |= hit;
@@ -366,7 +413,7 @@ impl Device {
             self.test_owed_stall = None;
         }
         for (ctx, res) in unlinked {
-            let _ = self.objects.detached(self.owner, ctx, res);
+            let _ = self.objects.unlinked(ctx, res);
         }
         self.reap();
     }
@@ -672,7 +719,7 @@ impl Device {
                 self.gpu.cursor(shape, scale, x, y, visible).put(&mut out);
             }
             Request::Info => {
-                Info::from(&self.gpu).put(&mut out);
+                Info { first: self.first, ..Info::from(&self.gpu) }.put(&mut out);
             }
             Request::PairProtocolSelftest => {
                 // A test lever: a production service carries no selftest and
@@ -816,6 +863,10 @@ impl Device {
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.ctx_create(ctx_id, &debug_name);
                 if result.is_err() { self.unreserve(ctx_id, Kind::Context, stalls); }
+                #[cfg(feature = "test-mode")]
+                if result.is_ok() && debug_name == b"warp" && core::mem::take(&mut self.test_hold_orphaned) {
+                    self.gpu.test_hold_ctx(None);
+                }
                 result.put(&mut out);
             }
             Request::CtxCreateVenus { ctx_id } => {

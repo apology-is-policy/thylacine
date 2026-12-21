@@ -5,7 +5,7 @@ use core::cell::RefCell;
 use libdriver::Error;
 use libthyla_rs::{t_open, t_close, t_weft_map, t_burrow_detach, t_weft_share,
     t_weft_unshare, T_WALK_OPEN_FROM_ROOT, T_OREAD};
-use crate::{rpc_client::Client, gpu_api::{Info, Stats, Frees, Request, BufferRef, RingInfo}, wire::Wire};
+use crate::{rpc_client::Client, gpu_api::{Info, First, Stats, Frees, Request, BufferRef, RingInfo}, wire::Wire};
 pub use crate::gpu_api::{HostRing, FenceTag, FenceVindication, FencedErr, Engine, FailureCause, failure_cause};
 pub const PAGE_SIZE: u64 = 4096;
 pub const RING_DMA_SIZE: usize = 8192;
@@ -56,6 +56,8 @@ pub struct Gpu {
     pub capset_id: u32,
     pub capset_ver: u32,
     pub venus_capset_blob: alloc::vec::Vec<u8>,
+    /// Where this compositor starts its ids (`First`).
+    pub first: First,
     #[cfg(feature = "test-mode")]
     test_shot_at_unref: bool,
 }
@@ -87,6 +89,7 @@ impl Gpu {
             capset_id: info.capset_id,
             capset_ver: info.capset_ver,
             venus_capset_blob: info.venus_capset_blob,
+            first: info.first,
             #[cfg(feature = "test-mode")]
             test_shot_at_unref: false,
         })

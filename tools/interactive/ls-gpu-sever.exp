@@ -26,13 +26,21 @@
 # extinction before it. With the head check removed the client still latches and
 # the loop runs on: the wait for the exit line times out.
 #
-# After the exit: the keeper's restart, Lictor's retire and its admission of the
-# new peer, the console's re-attach and the SDL program's, in any order; the SDL
+# After the exit: the keeper's restart, Lictor's hide of the pointer the dead
+# compositor left (it shows one from its first frame), its retire and its
+# admission of the new peer, the console's re-attach and the SDL program's, in any order; the SDL
 # program ending in PASS. /dev/tapestry is each login's own mount (section 10
 # item 7), so in the shell that was running its ctl stays dead while `halcyon
 # layout save`, which opens /srv/tapestry itself, works; and a new login's ctl
 # answers. Before the sever, a restore tool's empty panes close when it exits,
 # though the login's mount still holds a connection of the same user.
+#
+# A stranger knocks at Lictor's door all the while: caps-probe, an ordinary program of
+# the user's. Lictor says each refusal with the compositor the kernel names as it
+# refuses, so the leg needs one under the old compositor, one with none named and one
+# under the new, all of the stranger's pid. The stranger fails if a knock is admitted, or
+# is answered by anything but Lictor's hang-up. It cannot see a knock Lictor held for a
+# while before refusing it.
 #
 # Runs under HVF on the ci image.
 
@@ -98,6 +106,21 @@ lc_within 40 {
     eof { lc_fail "unexpected EOF at the SDL program" }
 }
 
+lc_send "/bin/caps-probe --stranger &"
+lc_within 20 {
+    -re {lictor: peer refused pid=([0-9]+) designated=([1-9][0-9]*) known=true alive=1[\r\n](.|\n)*stranger: pid=([0-9]+) refused before the restart[\r\n]} {
+        set stranger $expect_out(4,string)
+        set old $expect_out(2,string)
+        if {$expect_out(1,string) != $stranger || $old == $stranger} { lc_fail "Lictor's refusal is not the stranger's: [string trim $expect_out(0,string)]" }
+        lc_step "a stranger (pid $stranger) is refused while the kernel names pid $old"
+    }
+    -re {stranger: FAIL[^\r\n]*[\r\n]} { lc_fail "before the sever, [string trim $expect_out(0,string)]" }
+    -re {stranger: pid=[^\r\n]*[\r\n]} { lc_fail "the stranger was refused, but not by Lictor's word" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the stranger's first knock" }
+    timeout { lc_fail "the stranger never knocked (20s)" }
+    eof { lc_fail "unexpected EOF at the stranger's first knock" }
+}
+
 # tapestryd says each line below in one write, so a line is never split; the
 # shell's echo is, so no wait anchors on it. Each wait is ONE alternation,
 # dispatched on the text: separate arms are tried in list order, and the one
@@ -137,26 +160,39 @@ expect {
     eof { lc_fail "unexpected EOF waiting for the loop's exit" }
 }
 
-# The restart, told by five processes: their lines come in any order, so one
+# The restart, told by six processes: their lines come in any order, so one
 # alternation is asked until each has been seen.
-set want {keeper restart retired admitted console sdl}
+set want {keeper restart pointer retired admitted console sdl refused-between refused-after stranger}
 set seen {}
 while {[llength $seen] < [llength $want]} {
     lc_within 60 {
-        -re {warden: compositor pid=[0-9]+ exited code=[^\r\n]*[\r\n]|warden: compositor -> restart 1/3 after [0-9]+ms|warden: compositor (-> restart [2-9]|gave up)[^\r\n]*[\r\n]|lictor: retired the gone compositor's [0-9]+ objects|lictor: accepted compositor peer|aurora: console re-attached [0-9]+x[0-9]+ cells|thylacine-sdl: re-attached \([0-9]+x[0-9]+\)|thylacine-sdl: no compositor came back|sdl-probe: (FAIL|PASS)[^\r\n]*[\r\n]|EXTINCTION:} {
+        -re {warden: compositor pid=[0-9]+ exited code=[^\r\n]*[\r\n]|warden: compositor -> restart 1/3 after [0-9]+ms|warden: compositor (-> restart [2-9]|gave up)[^\r\n]*[\r\n]|lictor: the gone compositor's pointer is off the screen|lictor: retired the gone compositor's [0-9]+ objects|lictor: accepted compositor peer|lictor: peer refused [^\r\n]*[\r\n]|stranger: [^\r\n]*[\r\n]|aurora: console re-attached [0-9]+x[0-9]+ cells|thylacine-sdl: re-attached \([0-9]+x[0-9]+\)|thylacine-sdl: no compositor came back|sdl-probe: (FAIL|PASS)[^\r\n]*[\r\n]|EXTINCTION:} {
             set m $expect_out(0,string)
             set k ""
             switch -glob -- $m {
                 "*EXTINCTION:*"            { lc_extinction_fail "kernel extinction during the compositor's restart" }
                 "*restart 1/3*"            { set k restart }
                 "*exited code=*"           { set k keeper }
+                "*pointer is off*"         { set k pointer }
                 "*retired the gone*"       { set k retired }
                 "*accepted compositor*"    { set k admitted }
                 "*console re-attached*"    { set k console }
                 "*thylacine-sdl: re-att*"  { set k sdl }
+                "*stranger: FAIL*"         { lc_fail $m }
+                "*stranger: PASS*" {
+                    if {![string match "*pid=$stranger *" $m]} { lc_fail "another stranger's verdict: $m" }
+                    set k stranger
+                }
+                "*peer refused*" {
+                    if {![regexp {pid=([0-9]+) designated=([0-9]+) known=true alive=1} $m -> who named] || $who != $stranger} {
+                        lc_fail "Lictor refused someone else, or without the kernel's word: $m"
+                    }
+                    if {$named == 0} { set k refused-between } elseif {$named != $old} { set k refused-after }
+                }
                 default                    { lc_fail "the restart went wrong (seen so far: $seen): $m" }
             }
-            if {$k ni $seen} { lappend seen $k; lc_step "restart: $m" }
+            # A refusal while the kernel still names the old compositor carries no key.
+            if {$k ne "" && $k ni $seen} { lappend seen $k; lc_step "restart: [string trim $m]" }
         }
         timeout { lc_fail "the restart stopped short: saw {$seen} of {$want} (60s without another line)" }
         eof { lc_fail "unexpected EOF during the restart" }
@@ -202,4 +238,4 @@ expect {
     timeout { lc_fail "the new login's ctl read never returned (30s)" }
     eof { lc_fail "unexpected EOF at the new login" }
 }
-lc_pass "gpu-sever: the compositor stopped at its loop's head, another took its place, the console and an SDL program re-attached, and a new login's /dev/tapestry answers"
+lc_pass "gpu-sever: the compositor stopped at its loop's head, another took its place, a stranger was refused throughout, the console and an SDL program re-attached, and a new login's /dev/tapestry answers"

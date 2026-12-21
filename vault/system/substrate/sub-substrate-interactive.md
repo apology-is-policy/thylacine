@@ -168,6 +168,9 @@ qualify a thirty-two-controller/multiple-session allocation guarantee.
   passes an argument on to expect, or through a variable set to a literal, and its
   last line counts the ones it cannot read. It does not see a line whose text is all
   variable with its newline written separately, nor a writer helper it does not name.
+- `sak_glass.py` takes the trusted screen's ground colour from Lictor's `render.rs`, by
+  the text of `BG`'s declaration. `build.sh` runs it without a capture, so a declaration
+  it cannot find fails the build and not the four scenarios that read the glass.
 - Scenario exit 77 = SKIP (a missing optional host artifact).
 
 ## Mechanism

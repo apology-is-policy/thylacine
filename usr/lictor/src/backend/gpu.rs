@@ -4129,7 +4129,7 @@ impl Gpu {
     /// Returns the number reclaimed THIS pass (0 = none eligible in the scanned
     /// prefix) so a caller under offset pressure (mint) can loop while progress is
     /// made rather than fail an alloc that a second pass would satisfy (round-2 F2).
-    fn reap_hostmem_parked(&mut self) -> u32 {
+    pub fn reap_hostmem_parked(&mut self) -> u32 {
         if self.hostmem_parked.is_empty() || !self.takes_commands() {
             return 0;
         }
@@ -4150,6 +4150,9 @@ impl Gpu {
         }
         reclaimed
     }
+
+    /// Whether `res_id` is a ring a program still maps.
+    pub fn ring_parked(&self, res_id: u32) -> bool { self.hostmem_parked.iter().any(|r| r.res_id == res_id) }
 
     /// V-3b-2 xproc-E2E: the host3d-ring reap ledger, surfaced to the warp ctl
     /// so the cross-Proc lifecycle E2E can witness park-on-retire and
@@ -5165,6 +5168,16 @@ impl Gpu {
     /// Take the contexts a late retire vindicated (round-3 F2).
     pub fn take_vindications(&mut self) -> alloc::vec::Vec<FenceVindication> {
         core::mem::take(&mut self.ctrl.vindicated)
+    }
+
+    /// The seam contexts a chain here, or a released stream, is known by.
+    pub fn seams_named(&self) -> alloc::vec::Vec<u32> {
+        let c = &self.ctrl;
+        c.fslots.iter().flatten().map(|t| t.ctx_pub)
+            .chain((0..FENCED_SLOTS).filter(|&i| c.fslot_poisoned[i]).map(|i| c.fslot_poison_ctx[i]))
+            .chain(c.parked.iter().map(|p| p.tag.ctx_pub))
+            .chain(c.released.seams())
+            .collect()
     }
 
     /// Whether each take above would return something now (the broker's news).

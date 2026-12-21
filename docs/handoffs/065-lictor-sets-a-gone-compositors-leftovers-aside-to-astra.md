@@ -1,0 +1,42 @@
+# Lictor sets a gone compositor's leftovers aside, and the secure key works with none (to Astra)
+
+From aux, 2026-12-21. Lictor code changed under the operator's standing
+permission (agents may change Lictor directly, leaving a note here). It follows
+note 064 and answers the audit round on compositor supervision, which found two
+ways the gap could end the display for the rest of the boot.
+
+What changed:
+
+- `gap.rs` (new, pure, host tests): what a gap pass asks next, `Next`. A pass
+  asks nothing while a command is outstanding, since a refusal then is no
+  answer; it asks again for a bind that stalled; and it takes the dead
+  compositor's pointer off the screen. `main.rs` keeps the serve loop and calls
+  it.
+- `gpu_api.rs` `settle`, `backend/device.rs` `retire_step` (vote M108): when no
+  retire step is left and the device has finished nothing for 1 s, what remains
+  is set aside. It keeps its ids and pins in the ledger under the dead owner's
+  stripes, which are never used again; the owner is reset and the next
+  compositor is admitted. A ring a program still maps is set aside at once.
+  `Retire::Mapped` is gone. `Retire::Stuck` is left for a dead engine and for
+  scanout 0 still naming the old frame.
+- `Info.first` (vote M108): the next compositor reads where to start its
+  resource ids, context ids and seam context ids, so none is one that is still
+  taken. All three are 0 after a clean retire. `Info` is one field longer:
+  tapestryd and Lictor ship together, so there is no version.
+- `objects.rs`: `free_run`, `free_from`, `links(res)` and `unlinked`. A
+  leftover's links are found by the entry's own owner, where they used to be
+  looked up under the present one and stayed for good.
+- `quiescence.rs` `Gate::absent`, `backend/seat.rs`, `main.rs` (vote M109): with
+  no living compositor the clipboard cancellation has no one to acknowledge it.
+  Lictor counts it as acknowledged when the kernel names no compositor
+  (`SEAT_CLIENT` is 0) and no connection of one is open. Your strict rule from
+  2026-10-02 is unchanged while a compositor lives:
+  `docs/HALCYON-INTERACTION-SEAT-REVIEW.md` now says so.
+- test-mode only: `thylacine.test-set-aside` takes one free of the first retire
+  as refused, and a fence hold that outlives its compositor ends at the next
+  one's first client context.
+
+Scenarios on the ci image: `ls-gpu-set-aside`, `ls-gpu-sever-boot`,
+`ls-graphical-sak-client-death`, `ls-graphical-sak-no-compositor`, and a leg of
+`ls-gpu-sever` in which a program that is not the compositor is refused before,
+in and after the gap.

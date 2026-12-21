@@ -37,6 +37,9 @@ struct Attachment { owner: u64, ctx: u32, res: u32 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retirement { owner: u64, id: u32, kind: Kind, serial: u64 }
+impl Retirement {
+    pub fn owner(&self) -> u64 { self.owner }
+}
 
 /// An owner's links, contexts and resources a request can still retire
 /// (`Objects::left_of`).
@@ -45,6 +48,18 @@ pub struct Left { pub links: Vec<(u32, u32)>, pub contexts: Vec<u32>, pub resour
 impl Left {
     pub fn len(&self) -> usize { self.links.len() + self.contexts.len() + self.resources.len() }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
+}
+
+/// The start of the widest run of ids from 1 to `end` that `taken` leaves free.
+/// Not one past the highest: an id near `end` would leave its successors none.
+pub fn free_run(taken: &mut Vec<u32>, end: u32) -> u32 {
+    taken.sort_unstable();
+    let (mut from, mut best, mut len) = (1u32, 1u32, 0u32);
+    for id in taken.iter().map(|&id| id.min(end)).chain([end]) {
+        if id > from && id - from > len { (best, len) = (from, id - from); }
+        from = from.max(id.saturating_add(1));
+    }
+    best
 }
 
 #[derive(Default)]
@@ -118,9 +133,15 @@ impl Objects {
         res.dedup();
         res
     }
-    /// The contexts the ledger links `res` to.
-    pub fn links(&self, owner: u64, res: u32) -> Vec<u32> {
-        self.attachments.iter().filter(|a| a.owner == owner && a.res == res).map(|a| a.ctx).collect()
+    /// The contexts the ledger links `res` to, whoever owns it: an owed free is
+    /// paid under any later owner, and a link it left would keep its pins.
+    pub fn links(&self, res: u32) -> Vec<u32> {
+        self.attachments.iter().filter(|a| a.res == res).map(|a| a.ctx).collect()
+    }
+    /// `detached` for a link of an owed free (`links`).
+    pub fn unlinked(&mut self, ctx: u32, res: u32) -> Result<(), Error> {
+        let owner = self.attachments.iter().find(|a| a.ctx == ctx && a.res == res).ok_or(Error::Missing)?.owner;
+        self.detached(owner, ctx, res)
     }
     /// Call only after backend detach completion. A failed detach retains the
     /// relationship, preventing premature reuse or backing release.
@@ -164,9 +185,12 @@ impl Objects {
             .map(|a| (a.ctx, a.res)).collect();
         Left { links, contexts, resources }
     }
-    /// Whether anything of `owner`'s is here: an entry, retiring or not, or a link.
-    pub fn holds_any(&self, owner: u64) -> bool {
-        self.entries.iter().any(|o| o.owner == owner) || self.attachments.iter().any(|a| a.owner == owner)
+    /// Where the next compositor starts its ids of `kind` (`free_run`), 0 with no
+    /// entry of that kind. After a retire what is here was set aside (vote M108),
+    /// and an id from there on is one nothing here has.
+    pub fn free_from(&self, kind: Kind) -> u32 {
+        let mut ids: Vec<u32> = self.entries.iter().filter(|o| o.kind == kind).map(|o| o.id).collect();
+        if ids.is_empty() { 0 } else { free_run(&mut ids, TRUSTED_ID_START) }
     }
     /// `owner`'s entries, retiring or not, and links.
     pub fn count_of(&self, owner: u64) -> usize {
@@ -331,6 +355,50 @@ mod tests {
         assert!(o.held_by(3).is_empty());
     }
     #[test]
+    fn what_is_set_aside_keeps_its_id_from_the_next_compositor() {
+        let mut o = Objects::default();
+        assert_eq!((o.free_from(Kind::Resource), o.free_from(Kind::Context)), (0, 0), "nothing was left");
+        o.reserve(1, 70, Kind::Resource).unwrap();
+        o.reserve(1, 65, Kind::Resource).unwrap();
+        o.reserve(1, 3, Kind::Context).unwrap();
+        let ticket = o.retire(1, 70, Kind::Resource).unwrap();
+        assert_eq!((o.free_from(Kind::Resource), o.free_from(Kind::Context)), (71, 4));
+        // Its successor can neither take the id nor name the object.
+        assert_eq!(o.reserve(2, 70, Kind::Resource), Err(Error::Busy));
+        assert_eq!(o.check(2, 65, Kind::Resource), Err(Error::WrongOwner));
+        assert_eq!(o.count_of(2), 0, "and answers for none of it at its own death");
+        o.reserve(2, 71, Kind::Resource).unwrap();
+        // The device finishes a leftover under any later owner, and its id is free.
+        o.retired(ticket).unwrap();
+        assert_eq!(o.reserve(2, 70, Kind::Resource), Ok(()));
+    }
+    #[test]
+    fn the_free_run_is_the_widest_one_and_not_only_what_follows_the_highest_id() {
+        let run = |ids: &[u32], end| free_run(&mut Vec::from(ids), end);
+        assert_eq!(run(&[], 100), 1);
+        assert_eq!(run(&[70, 65, 70], 1000), 71, "in any order, one twice");
+        assert_eq!(run(&[1, 2, 3], 1000), 4);
+        assert_eq!(run(&[99], 100), 1, "nothing follows the last id");
+        assert_eq!(run(&[40, 99], 100), 41);
+        assert_eq!(run(&[5, u32::MAX], 100), 6, "an id past the end bounds nothing below it");
+        assert_eq!(run(&[TRUSTED_ID_START - 1], TRUSTED_ID_START), 1);
+    }
+    #[test]
+    fn a_leftovers_owed_free_is_unlinked_under_a_later_owner() {
+        let mut o = Objects::default();
+        o.reserve(1, 3, Kind::Context).unwrap();
+        o.reserve(1, 70, Kind::Resource).unwrap();
+        o.attach(1, 3, 70).unwrap();
+        let ticket = o.retire(1, 70, Kind::Resource).unwrap();
+        // Owner 2 is here when the device can take the free.
+        assert_eq!(o.links(70), [3]);
+        assert_eq!(o.detached(2, 3, 70), Err(Error::Missing), "a request of its own names no link of owner 1's");
+        o.unlinked(3, 70).unwrap();
+        assert_eq!(o.unlinked(3, 70), Err(Error::Missing));
+        o.retired(ticket).unwrap();
+        assert_eq!(o.check(1, 70, Kind::Resource), Err(Error::Missing), "its pins can go");
+    }
+    #[test]
     fn no_chain_with_no_context_holds_anything() {
         let mut o = Objects::default();
         o.reserve(1, 7, Kind::Resource).unwrap();
@@ -408,7 +476,7 @@ mod tests {
     #[test]
     fn an_owner_is_held_until_its_last_retirement_and_link_are_gone() {
         let mut o = Objects::default();
-        assert!(!o.holds_any(1));
+        assert!(o.count_of(1) == 0);
         o.reserve(1, 3, Kind::Context).unwrap();
         o.reserve(1, 7, Kind::Resource).unwrap();
         o.attach(1, 3, 7).unwrap();
@@ -416,15 +484,15 @@ mod tests {
         let res = o.retire(1, 7, Kind::Resource).unwrap();
         let ctx = o.retire(1, 3, Kind::Context).unwrap();
         assert!(o.left_of(1).is_empty(), "nothing a request can retire");
-        assert!(o.holds_any(1), "but its retirements are out");
+        assert!(o.count_of(1) > 0, "but its retirements are out");
         assert_eq!(o.retired(res), Err(Error::Busy), "the link holds the resource");
         o.context_destroyed(1, 3).unwrap();
         o.retired(ctx).unwrap();
-        assert!(o.holds_any(1), "the resource still retires");
+        assert!(o.count_of(1) > 0, "the resource still retires");
         o.retired(res).unwrap();
-        assert!(!o.holds_any(1));
+        assert!(o.count_of(1) == 0);
         assert_eq!(o.count_of(1), 0);
-        assert!(o.holds_any(2), "another owner's entry is its own");
+        assert!(o.count_of(2) > 0, "another owner's entry is its own");
         // The ids are the next owner's to reserve.
         o.reserve(3, 7, Kind::Resource).unwrap();
         o.reserve(3, 3, Kind::Context).unwrap();

@@ -2975,7 +2975,9 @@ block the serve loop, and seat input with it. Neither was taken.
     readback host runs virgl without venus);
   - a stalled CREATE consumes its id, because the reservation precedes the
     command and is never undone. A warp context's id is its slot's
-    (`slot + 1`, and `WARP_VENUS_CTX_BASE + slot` for its venus one). A GL
+    (`slot + 1`, and `WARP_VENUS_CTX_BASE + slot` for its venus one, both past
+    `Comp::ctx_base`, which is 0 unless an earlier compositor's contexts are
+    still in use: COMPOSITOR-SUPERVISION.md section 4). A GL
     create a stall met condemns that slot and owes the id a destroy; a venus
     create a stall met owes the venus id a destroy and fails that slot's
     venus mints until it runs, without condemning a slot whose GL context

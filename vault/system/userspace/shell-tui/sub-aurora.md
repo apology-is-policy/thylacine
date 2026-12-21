@@ -37,6 +37,18 @@ present is a full frame. Past the horizon aurora exits 1. Any other error on
 the stream still exits as before. No host test reaches the loop; the runtime
 witness is `ls-gpu-sever` with the keeper's restart leg (M86 e).
 
+The first connect waits as long. joey may start aurora while the keeper brings a
+compositor back ([[sub-stratum-boot]]), so the startup mode push and the console
+surface share one `FirstConnect` ([[sub-libtapestry]]): an absence is waited out
+to the horizon, a living compositor's refusals get 25 tries. Console output waits
+meanwhile in the kernel's drain ring, which keeps the newest 8 KiB. A compositor
+that dies under the mode push has refused nothing, so the configured mode is kept
+and pushed once more; after a second death the console starts at the compositor's
+default for this boot. Only a refusal by a living compositor resets the saved mode
+to auto. The runtime witness of a compositor lost during the boot is
+`ls-gpu-sever-boot`; an absence longer than joey's own 10 s has host tests of the
+pace only.
+
 ## Purpose
 
 The console on a screen. Everything else in this area paints *into* a

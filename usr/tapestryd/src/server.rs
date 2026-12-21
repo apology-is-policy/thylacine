@@ -1198,13 +1198,18 @@ struct Screen {
 }
 
 /// The res_seq base: per-generation resource ids (surface weaves + the
-/// screen since cfg-3) mint strictly above this -- no id ever aliases.
+/// screen since cfg-3) mint strictly above this -- no id ever aliases. It is
+/// higher after a compositor that left resources in use (`Comp::new`).
 pub(crate) const SCREEN_RES: u32 = lictor::limits::SCREEN_RES;
 
 /// Warp-C C-2: the COMPOSITOR's own virgl context. Client warp ctxs take ids
 /// `slot + 1` over `0..MAX_WARP_CTXS`, so this sits far above that range and
 /// can never alias one -- a compositor ctx colliding with a client's would let
 /// a client's stream author commands against the screen.
+///
+/// This, the client contexts' ids and the probes' below are offsets from
+/// `Comp::ctx_base`, which is 0 unless an earlier compositor left contexts in
+/// use (COMPOSITOR-SUPERVISION.md section 4).
 ///
 /// CAPABILITY-GATED (GPU-DESIGN 4.5.9). It exists only where VIRTIO_GPU_F_VIRGL
 /// negotiated. Measured: the dev loop reports `virgl=0` on the default
@@ -1259,8 +1264,9 @@ const _: () = assert!(
 /// under this.
 const COMPOSE_PROBE_CTX: u32 = CONV_PROBE_CTX_BASE + 900;
 const _: () = assert!(
-    COMPOSE_PROBE_CTX >= WARP_VENUS_CTX_BASE + MAX_WARP_CTXS as u32,
-    "the compose probe ctx must clear the venus band"
+    COMPOSE_PROBE_CTX >= WARP_VENUS_CTX_BASE + MAX_WARP_CTXS as u32
+        && COMPOSE_PROBE_CTX < tapestryd::warp_ids::CTX_BAND,
+    "the compose probe ctx must clear the venus band and end this compositor's"
 );
 /// Stall shots a boot's `warp-stall-create` / `-destroy` / `-free` lever has. A
 /// stall is engine-wide, so the lever cannot act on its caller's ctx alone the way
@@ -1773,8 +1779,11 @@ pub struct Comp {
     /// invisible (audit F3, the #210 two-ledgers shape).
     warp_create_refused_noctx: u64,
     /// GPU resource ids are PER-GENERATION (a reweave mints a fresh one);
-    /// pre-incremented, so the first id is SCREEN_RES + 1.
+    /// pre-incremented, so the first id is SCREEN_RES + 1, or past the last
+    /// one an earlier compositor left in use.
     res_seq: u32,
+    /// What every device-context id here is offset by (`warp_ids::ctx_base`).
+    ctx_base: u32,
     /// Warp-C C-2: is COMPOSITOR_CTX live? False on a non-GL host, where the
     /// composed path stays the CPU one. Never torn down -- like `screen`, it is
     /// held for the process lifetime and reclaimed by the RW-7 crash contract.
@@ -2788,6 +2797,14 @@ impl Comp {
             scale::SCALE_MIN
         };
         say!("tapestryd: scale {} ({})", scale, src);
+        let first = gpu.first;
+        let ctx_base = tapestryd::warp_ids::ctx_base(first.context);
+        let res_seq = tapestryd::warp_ids::seq_base(SCREEN_RES, first.resource);
+        let warp_ctx_seq = tapestryd::warp_ids::seq_base(0, first.seam);
+        if first != Default::default() {
+            say!("tapestryd: ids of an earlier compositor are in use: resources start past {}, contexts past {}, seam contexts past {}",
+                res_seq, ctx_base, warp_ctx_seq);
+        }
         Comp {
             gpu,
             // Not seeded with the broker's count as it is now: an event it
@@ -2806,7 +2823,8 @@ impl Comp {
             conn_seq: 0,
             warp_diag_noctx_arms: 0,
             warp_create_refused_noctx: 0,
-            res_seq: SCREEN_RES,
+            res_seq,
+            ctx_base,
             comp_ctx: false,
             real_compose_probed: false,
             real_compose_skip_said: false,
@@ -2924,7 +2942,7 @@ impl Comp {
             warp_owed_incurred: 0,
             warp_owed_ran: 0,
             warp_destroy_failed: 0,
-            warp_ctx_seq: 0,
+            warp_ctx_seq,
             warp_bo_seq: 0,
             warp_ring_seq: 0,
             warp_mem_seq: 0,
@@ -3048,6 +3066,18 @@ impl Comp {
             presents: 0,
         });
         Some(n)
+    }
+
+    fn comp_ctx_id(&self) -> u32 {
+        self.ctx_base + COMPOSITOR_CTX
+    }
+    /// The device context of warp slot `slot`.
+    fn warp_ctx_id(&self, slot: usize) -> u32 {
+        self.ctx_base + slot as u32 + 1
+    }
+    /// The venus device context of warp slot `slot`.
+    fn venus_ctx_id(&self, slot: usize) -> u32 {
+        self.ctx_base + WARP_VENUS_CTX_BASE + slot as u32
     }
 
     fn next_res_id(&mut self) -> u32 {
@@ -3502,7 +3532,7 @@ impl Comp {
     /// context, where the CTX commands are not even valid on the device.
     fn comp_detach_res(&mut self, res: u32) {
         if self.comp_ctx && res != 0 {
-            let _ = self.gpu.ctx_detach_resource(COMPOSITOR_CTX, res);
+            let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), res);
         }
     }
 
@@ -3533,9 +3563,9 @@ impl Comp {
     ) -> bool {
         let (r0, rl) = (res_ids[0], res_ids[WEAVE_SLOTS as usize - 1]);
         for (i, &res) in res_ids.iter().enumerate() {
-            if self.gpu.ctx_attach_resource(COMPOSITOR_CTX, res).is_err() {
+            if self.gpu.ctx_attach_resource(self.comp_ctx_id(), res).is_err() {
                 for &prev in &res_ids[..i] {
-                    let _ = self.gpu.ctx_detach_resource(COMPOSITOR_CTX, prev);
+                    let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), prev);
                 }
                 self.comp_attach_refused += 1;
                 say!(
@@ -3698,7 +3728,7 @@ impl Comp {
         }
         // A buffer copy names BYTES: 4 of them (the texture form's 1x1
         // texel is the same 4 bytes) -- `probe_copy_region` keys the width.
-        self.probe_copy_region(COMPOSITOR_CTX, buf, mark_res, sent_res)
+        self.probe_copy_region(self.comp_ctx_id(), buf, mark_res, sent_res)
             .is_ok()
     }
 
@@ -3722,7 +3752,7 @@ impl Comp {
 
     /// Read the first 4 bytes of a health resource back into its backing.
     fn health_readback(&mut self, buf: bool, res: u32) -> Result<(), Error> {
-        self.probe_readback(COMPOSITOR_CTX, buf, res)
+        self.probe_readback(self.comp_ctx_id(), buf, res)
     }
 
     /// The probe transfer + copy forms, keyed on the pair's kind and issued
@@ -3791,7 +3821,7 @@ impl Comp {
     /// Upload the first 4 bytes of a health resource's backing to the host:
     /// a 4-byte box on a buffer, the 1x1 texel on a texture.
     fn health_upload(&mut self, buf: bool, res: u32) -> Result<(), Error> {
-        self.probe_upload(COMPOSITOR_CTX, buf, res)
+        self.probe_upload(self.comp_ctx_id(), buf, res)
     }
 
     /// One VIRGL_CCMD_RESOURCE_COPY_REGION of pixel (0,0) `src` -> (0,0)
@@ -3801,7 +3831,7 @@ impl Comp {
     /// sync transfer and before every later one by construction: one
     /// controlq, one slot, each `.step` waits its response.
     fn comp_copy_px(&mut self, src: u32, dst: u32) -> Result<(), Error> {
-        self.probe_copy_region(COMPOSITOR_CTX, false, src, dst)
+        self.probe_copy_region(self.comp_ctx_id(), false, src, dst)
     }
 
     /// Witness one slot resource's import (C-2c's gate, 4.5.10, in the
@@ -3863,7 +3893,7 @@ impl Comp {
         unsafe { core::ptr::write_volatile(sent_va as *mut u32, poison) };
         if self
             .gpu
-            .transfer_to_3d_sync(COMPOSITOR_CTX, sent_res, 1, 1, 4)
+            .transfer_to_3d_sync(self.comp_ctx_id(), sent_res, 1, 1, 4)
             .is_err()
         {
             return None;
@@ -3873,7 +3903,7 @@ impl Comp {
         }
         if self
             .gpu
-            .transfer_from_3d_sync(COMPOSITOR_CTX, sent_res, 1, 1, 4)
+            .transfer_from_3d_sync(self.comp_ctx_id(), sent_res, 1, 1, 4)
             .is_err()
         {
             return None;
@@ -3972,7 +4002,7 @@ impl Comp {
         }
         if self
             .gpu
-            .ctx_attach_resource(COMPOSITOR_CTX, res_id)
+            .ctx_attach_resource(self.comp_ctx_id(), res_id)
             .is_err()
         {
             self.comp_attach_refused += 1;
@@ -4044,7 +4074,7 @@ impl Comp {
             unsafe { core::ptr::write_volatile(sent_va as *mut u32, poison) };
             if self
                 .gpu
-                .transfer_to_3d_sync(COMPOSITOR_CTX, sent_res, 1, 1, 4)
+                .transfer_to_3d_sync(self.comp_ctx_id(), sent_res, 1, 1, 4)
                 .is_err()
             {
                 return false;
@@ -4054,7 +4084,7 @@ impl Comp {
             }
             if self
                 .gpu
-                .transfer_from_3d_sync(COMPOSITOR_CTX, sent_res, 1, 1, 4)
+                .transfer_from_3d_sync(self.comp_ctx_id(), sent_res, 1, 1, 4)
                 .is_err()
             {
                 return false;
@@ -4632,9 +4662,9 @@ impl Comp {
         if *seq >= CONV_PROBE_CTX_SPAN {
             return None;
         }
-        let ctx = CONV_PROBE_CTX_BASE + *seq;
+        let ctx = self.ctx_base + CONV_PROBE_CTX_BASE + *seq;
         debug_assert!(
-            ctx < WARP_VENUS_CTX_BASE,
+            ctx < self.venus_ctx_id(0),
             "conv probe ctx climbed into the venus band"
         );
         let stalls = self.gpu.stalls;
@@ -5362,7 +5392,7 @@ impl Comp {
         let via = if is3d && self.comp_ctx {
             if self
                 .gpu
-                .transfer_from_3d_box_sync(COMPOSITOR_CTX, res, x, y, 1, 1, off, dw * 4)
+                .transfer_from_3d_box_sync(self.comp_ctx_id(), res, x, y, 1, 1, off, dw * 4)
                 .is_ok()
             {
                 "readback"
@@ -6028,7 +6058,7 @@ impl Comp {
         if self.ensure_comp_ctx() {
             say!(
                 "tapestryd: composed path = GPU (compositor ctx {})",
-                COMPOSITOR_CTX
+                self.comp_ctx_id()
             );
             // C-2c: the context's own mark/sentinel pair -- the instrument
             // every import verdict is read through. Built once, held for the
@@ -6044,7 +6074,7 @@ impl Comp {
             // had; the armed line is a record, and a witnessed import
             // implies it anyway.
             self.comp_probe =
-                self.stall_retried("comp-attach witness build", |c| c.warp_probe_build(COMPOSITOR_CTX));
+                self.stall_retried("comp-attach witness build", |c| c.warp_probe_build(c.comp_ctx_id()));
             match self.comp_probe.as_ref() {
                 Some(p) => say!(
                     "tapestryd: comp-attach witness armed (probe res {},{})",
@@ -6090,7 +6120,7 @@ impl Comp {
             // that costs round trips.
             if self.comp_conv.is_some() {
                 self.comp_hprobe =
-                    self.stall_retried("comp-health pair build", |c| c.warp_hprobe_build(COMPOSITOR_CTX));
+                    self.stall_retried("comp-health pair build", |c| c.warp_hprobe_build(c.comp_ctx_id()));
                 match self.comp_hprobe.as_ref() {
                     Some(p) => say!(
                         "tapestryd: comp-health verify on buffer pair (res {},{}), period {} ticks",
@@ -6126,16 +6156,16 @@ impl Comp {
             #[cfg(feature = "test-mode")]
             c.test_stall_bringup(false);
             if core::mem::replace(&mut again, true) {
-                let _ = c.gpu.ctx_destroy(COMPOSITOR_CTX);
+                let _ = c.gpu.ctx_destroy(c.comp_ctx_id());
             }
-            c.gpu.ctx_create(COMPOSITOR_CTX, b"tapestry").ok()
+            c.gpu.ctx_create(c.comp_ctx_id(), b"tapestry").ok()
         });
         if made.is_none() {
             say!("tapestryd: compositor ctx create failed -- staying on the CPU composed path");
             return false;
         }
         self.comp_ctx = true;
-        say!("tapestryd: compositor ctx {} up (virgl)", COMPOSITOR_CTX);
+        say!("tapestryd: compositor ctx {} up (virgl)", self.comp_ctx_id());
         true
     }
 
@@ -6239,7 +6269,7 @@ impl Comp {
                     VIRGL_RESOURCE_Y_0_TOP,
                 )
                 .is_ok();
-            let attached = created && self.gpu.ctx_attach_resource(COMPOSITOR_CTX, res).is_ok();
+            let attached = created && self.gpu.ctx_attach_resource(self.comp_ctx_id(), res).is_ok();
             let backed = attached && self.gpu.attach_backing(res, va, size, 0, size).is_ok();
             if backed && self.screen_3d_roundtrip(res, va, dw) {
                 is3d = true;
@@ -6261,7 +6291,7 @@ impl Comp {
                     let _ = self.gpu.detach_backing(res);
                 }
                 if attached {
-                    let _ = self.gpu.ctx_detach_resource(COMPOSITOR_CTX, res);
+                    let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), res);
                 }
                 let _ = self.gpu.resource_unref(res);
             }
@@ -6315,7 +6345,7 @@ impl Comp {
         }
         let up = self
             .gpu
-            .transfer_to_3d_sync(COMPOSITOR_CTX, res, N as u32, 1, stride)
+            .transfer_to_3d_sync(self.comp_ctx_id(), res, N as u32, 1, stride)
             .is_ok();
         for i in 0..N {
             unsafe { px.add(i).write_volatile(!seed(i)) };
@@ -6323,7 +6353,7 @@ impl Comp {
         let down = up
             && self
                 .gpu
-                .transfer_from_3d_sync(COMPOSITOR_CTX, res, N as u32, 1, stride)
+                .transfer_from_3d_sync(self.comp_ctx_id(), res, N as u32, 1, stride)
                 .is_ok();
         let ok = down && (0..N).all(|i| unsafe { px.add(i).read_volatile() } == seed(i));
         for i in 0..N {
@@ -6340,7 +6370,7 @@ impl Comp {
     /// referenced it).
     fn free_screen(&mut self, s: Screen) {
         if s.is3d {
-            let _ = self.gpu.ctx_detach_resource(COMPOSITOR_CTX, s.res);
+            let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), s.res);
         }
         let _ = self.gpu.detach_backing(s.res);
         let _ = self.gpu.resource_unref(s.res);
@@ -9459,16 +9489,17 @@ impl Comp {
         // subtree mutation needs the subtree; taking focus (focus, zoom)
         // needs the tile itself.
         if let Some(rest) = cmd.strip_prefix("split ") {
-            let mode = match rest.trim() {
-                "h" => Mode::SplitH,
-                "v" => Mode::SplitV,
-                _ => return Err(p9::E_INVAL),
-            };
+            let mode = Mode::of_split_arg(rest.trim()).ok_or(p9::E_INVAL)?;
             if !self.layout.is_leaf(slot) {
                 return Err(p9::E_INVAL);
             }
             if !self.actor_owns_subtree(actor, slot) {
                 return Err(p9::E_PERM);
+            }
+            // A stack holds tiles, never a stack of the other kind: not a shape
+            // the tree admits, as at `mode`.
+            if self.layout.split_target(slot, mode).is_none() {
+                return Err(p9::E_INVAL);
             }
             // HALCYON-INSTRUMENT 5.2: a split that cannot satisfy every
             // minimum is refused ATOMICALLY -- judged before the tree
@@ -12006,7 +12037,7 @@ impl Comp {
         {
             return None;
         }
-        let dev_ctx = (slot as u32) + 1;
+        let dev_ctx = self.warp_ctx_id(slot);
         #[cfg(feature = "test-mode")]
         self.test_stall_take(conn, StallAim::Create);
         if self.gpu.ctx_create(dev_ctx, b"warp").is_err() {
@@ -13333,7 +13364,7 @@ impl Comp {
         if self.warp_ctx_venus_destroy_owed[slot] {
             return Err(E_IO);
         }
-        let v = WARP_VENUS_CTX_BASE + slot as u32;
+        let v = self.venus_ctx_id(slot);
         if self.gpu.ctx_create_venus(v).is_err() {
             // As in `wctx_mint`: the id is owed a destroy before it is tried again.
             if self.gpu.stalls != self.gpu.stalls_begun || self.gpu.engine == Engine::Dead {
@@ -14415,7 +14446,7 @@ impl Comp {
             Some(t) => t,
             None => return "noscaffold",
         };
-        let ctx = COMPOSE_PROBE_CTX;
+        let ctx = self.ctx_base + COMPOSE_PROBE_CTX;
         let mut verdict = "noscaffold";
         if self.gpu.ctx_create(ctx, b"tapestry-cmp").is_ok() {
             // The presentable must attach at all. W-3a measured this layer
@@ -14672,7 +14703,7 @@ impl Comp {
     /// the Proc's life (handle + mapping kept: leak-on-wedge, never UAF).
     /// Returns the byte count LEAKED (0 when the backing was freed) so the
     /// caller can keep charging it against the ctx cap (round-2 F3).
-    fn wbo_retire(gpu: &mut Gpu, win: &mut VaWindow, dev_ctx: u32, b: &mut WarpBo, leak: bool) -> u64 {
+    fn wbo_retire(gpu: &mut Gpu, win: &mut VaWindow, comp_ctx: u32, dev_ctx: u32, b: &mut WarpBo, leak: bool) -> u64 {
         if let Some(id) = b.share_id.take() {
             let _ = unsafe { t_weft_unshare(id) };
         }
@@ -14681,7 +14712,7 @@ impl Comp {
             // unref (4.5.10's ordering); it exists only where the compositor
             // ctx does, so the flag alone gates the CTX command.
             if b.comp_imported {
-                let _ = gpu.ctx_detach_resource(COMPOSITOR_CTX, b.res_id);
+                let _ = gpu.ctx_detach_resource(comp_ctx, b.res_id);
                 b.comp_imported = false;
             }
             let _ = gpu.detach_backing(b.res_id);
@@ -14772,6 +14803,7 @@ impl Comp {
     }
 
     fn wctx_finish(&mut self, slot: usize, leak: bool) {
+        let comp_ctx = self.comp_ctx_id();
         if let Some(mut c) = self.warp_ctxs[slot].take() {
             // Take each backing by VALUE: a leak-parked record must outlive
             // this ctx (round-5 F1). Borrowing them, as this loop did, meant
@@ -14784,7 +14816,7 @@ impl Comp {
                     Some(b) => b,
                     None => continue,
                 };
-                if Self::wbo_retire(&mut self.gpu, &mut self.va, c.dev_ctx, &mut b, leak) > 0 {
+                if Self::wbo_retire(&mut self.gpu, &mut self.va, comp_ctx, c.dev_ctx, &mut b, leak) > 0 {
                     self.warp_park_leaked(slot, b);
                 }
             }
@@ -14954,7 +14986,7 @@ impl Comp {
             // exactly as dev_ctx does.
             let venus_r = match c.venus_ctx {
                 Some(v) => {
-                    debug_assert_eq!(v, WARP_VENUS_CTX_BASE + slot as u32);
+                    debug_assert_eq!(v, self.venus_ctx_id(slot));
                     self.warp_ctx_destroy_id(slot, true)
                 }
                 None => WarpDestroy::Done,
@@ -14980,7 +15012,7 @@ impl Comp {
             // slot rather than mint into a live id. No `warp_ctx_vindicate`
             // stamp: nothing can prove this one safe later, and a permanent
             // condemnation that `warp_poisoned_slots` reports is honest.
-            debug_assert_eq!(c.dev_ctx, slot as u32 + 1);
+            debug_assert_eq!(c.dev_ctx, self.warp_ctx_id(slot));
             #[cfg(feature = "test-mode")]
             self.test_stall_take(c.owner_conn, StallAim::Destroy);
             match self.warp_ctx_destroy_id(slot, false) {
@@ -15011,7 +15043,7 @@ impl Comp {
     /// stall refused or met is owed: lictor leaves the id destroyable, and a
     /// repeat of a destroy that ran is harmless. An answered refusal is final.
     fn warp_ctx_destroy_id(&mut self, slot: usize, venus: bool) -> WarpDestroy {
-        let id = if venus { WARP_VENUS_CTX_BASE + slot as u32 } else { slot as u32 + 1 };
+        let id = if venus { self.venus_ctx_id(slot) } else { self.warp_ctx_id(slot) };
         let r = if self.gpu.ctx_destroy(id).is_ok() {
             WarpDestroy::Done
         } else if failure_cause(self.gpu.stalls_begun, self.gpu.stalls, self.gpu.engine) == FailureCause::Stall {
@@ -15446,7 +15478,7 @@ impl Comp {
         // COMPOSITOR ctx attach a resource created under a different device
         // ctx? Detach on acceptance so the probe leaves no residue; the
         // bogus-id negative proves this leg too can see a refusal.
-        let att = match self.gpu.ctx_attach_resource_probe(COMPOSITOR_CTX, res_id) {
+        let att = match self.gpu.ctx_attach_resource_probe(self.comp_ctx_id(), res_id) {
             Ok(code) => code,
             Err(()) => {
                 self.wctx_finish(slot, false);
@@ -15455,11 +15487,11 @@ impl Comp {
             }
         };
         if att == crate::gpu::GPU_RESP_OK_NODATA {
-            let _ = self.gpu.ctx_detach_resource(COMPOSITOR_CTX, res_id);
+            let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), res_id);
         }
         let att_neg = match self
             .gpu
-            .ctx_attach_resource_probe(COMPOSITOR_CTX, BOGUS_RES)
+            .ctx_attach_resource_probe(self.comp_ctx_id(), BOGUS_RES)
         {
             Ok(code) => code,
             Err(()) => {
@@ -15902,7 +15934,7 @@ impl Comp {
                 self.wctx_finish(i, poisoned);
                 continue;
             }
-            let dev_ctx = self.warp_ctxs[i].as_ref().unwrap().dev_ctx;
+            let (comp_ctx, dev_ctx) = (self.comp_ctx_id(), self.warp_ctxs[i].as_ref().unwrap().dev_ctx);
             for j in 0..MAX_WARP_BOS_PER_CTX {
                 let is_retiring = self.warp_ctxs[i].as_ref().unwrap().bos[j]
                     .as_ref()
@@ -15911,7 +15943,7 @@ impl Comp {
                     continue;
                 }
                 let mut b = self.warp_ctxs[i].as_mut().unwrap().bos[j].take().unwrap();
-                let leaked = Self::wbo_retire(&mut self.gpu, &mut self.va, dev_ctx, &mut b, poisoned);
+                let leaked = Self::wbo_retire(&mut self.gpu, &mut self.va, comp_ctx, dev_ctx, &mut b, poisoned);
                 if leaked > 0 {
                     // Park it too (round-5 F1): `leaked_bytes` bounds this
                     // ctx's remaining life, but the ctx dies at wctx_finish
@@ -15972,7 +16004,7 @@ impl Comp {
         if let Some(r) = evict_res {
             self.gl_evict_res(r);
         }
-        let dev_ctx = self.warp_ctxs[slot].as_ref().unwrap().dev_ctx;
+        let (comp_ctx, dev_ctx) = (self.comp_ctx_id(), self.warp_ctxs[slot].as_ref().unwrap().dev_ctx);
         for j in 0..MAX_WARP_BOS_PER_CTX {
             let matches = self.warp_ctxs[slot].as_ref().unwrap().bos[j]
                 .as_ref()
@@ -15986,7 +16018,7 @@ impl Comp {
                     .unwrap();
                 #[cfg(feature = "test-mode")]
                 self.test_stall_take(conn, StallAim::Free);
-                let leaked = Self::wbo_retire(&mut self.gpu, &mut self.va, dev_ctx, &mut b, poisoned);
+                let leaked = Self::wbo_retire(&mut self.gpu, &mut self.va, comp_ctx, dev_ctx, &mut b, poisoned);
                 #[cfg(feature = "test-mode")]
                 if self.gpu.test_stall_unref_unspent() {
                     say!("tapestryd: warp-stall: stall shot at the BO's free LOST -- the retire sent none");
@@ -21337,7 +21369,7 @@ impl Conn {
                             if let Some(b) =
                                 comp.compose_gpu_bo_words(op, g.res_id, g.format, g.h, scr_res)
                             {
-                                if comp.submit_blits(COMPOSITOR_CTX, &[b]).is_err() {
+                                if comp.submit_blits(comp.comp_ctx_id(), &[b]).is_err() {
                                     return Err(E_IO);
                                 }
                                 if comp.comp_health_tick() {
@@ -21465,7 +21497,7 @@ impl Conn {
                     }
                 }
                 if !blits.is_empty() {
-                    if comp.submit_blits(COMPOSITOR_CTX, &blits).is_err() {
+                    if comp.submit_blits(comp.comp_ctx_id(), &blits).is_err() {
                         // C-5 F2: the slot's host copy now holds only this
                         // present's partial damage and the flag would say
                         // otherwise; a failed compose leaves it undefined.

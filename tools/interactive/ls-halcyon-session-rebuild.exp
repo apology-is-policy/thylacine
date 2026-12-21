@@ -6,6 +6,9 @@
 # layout itself, at the size where a session's hidden pixels no longer fit one program's
 # budget: a full-screen tile maps 3 x 1920 x 1080 x 4 bytes, and five of them pass 128 MiB.
 #
+# ls-halcyon-session-rebuild-small is this scenario at 1280x800, where six tiles side by
+# side do not fit: a stack grown as a row comes back there as separate panes.
+#
 # Needs, in one boot at 1920x1080:
 #   before:  workspace 1, two tiles side by side in weights 1 and 3; workspace 2, six
 #            terminals stacked over the whole display. `halcyon layout save` writes each.
@@ -23,7 +26,8 @@
 # Image: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci
 set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
 set ::env(THYLACINE_TEST_GPU_SEVER) 1
-set ::env(THYLACINE_GPU_RES) 1920x1080
+if {![info exists rebuild_res]} { set rebuild_res 1920x1080 }
+set ::env(THYLACINE_GPU_RES) $rebuild_res
 set ::env(THYLACINE_SCALE) 100
 source [file join [file dirname [info script]] lib.exp]
 set repo $lc_repo
@@ -175,7 +179,7 @@ for {set i 1} {$i <= 6} {incr i} {
 }
 type "halcyon layout save before2; grep 'stacked n=6' [saved before2]\n"
 bar_ended Ok "workspace 2 is not one stack of six, or did not save"
-lc_step "workspace 2: six terminals stacked over 1920x1080, saved"
+lc_step "workspace 2: six terminals stacked over $rebuild_res, saved"
 
 type "echo 'create 61 53' > /dev/tapestry/surface/new\n"
 set want {severed session asked bound mounted bar}
