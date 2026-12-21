@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-12-21 15:00Z to 15:30Z: a failed flush is never made good; a detector that looks away
+
+**Found while writing the block layer's text.** The sentence "a flush that
+failed fails the next barrier" was true, and wrong: the barrier after that one
+passed. So a commit tried again after its own data barrier failed was
+acknowledged, naming file data the first flush had lost, because Linux tells of
+a lost write once. That is OPEN-BUGS (ev). The filesystem wedges on a failed
+commit, so only a library caller reached it, but `sync.h` invited the retry,
+three tests required it to succeed and one document called that "the fsyncgate
+axis". Now every barrier of that device fails until the pool is opened again,
+or the device has been out and back (Stratum branch `eq`, WIP 12 to 15,
+ef08845d; not landed, review round 2 running).
+
+**A second one, mine, never landed.** The same reading showed that a device
+whose half of a reservation failed was no longer asked for its data barrier.
+File extents have no other flush. It had the shape of the bug a flush count
+caught yesterday in the neighbouring branch, and I had fixed only that branch.
+
+**A mutant that did not fail was the model's fault.** `ubcopies_holders_buggy`
+ended clean at 88002 states: its cuts treat a slot's copies alike, and the
+fault needs them to differ. The other finished cfgs of that run said what they
+must; `ubcopies_retry` was still running. The widened cfg is being run on GitHub.
+
+**No verdict.** The search with three disks, a fault and rewrites that tear was
+killed on the Pi, out of memory at 1957 s and 3.0 GB. It is not evidence; it
+runs again on GitHub's bigger machines.
+
+**(dq), why the race detector misses planted races.** Not history_size, and not
+an ordering in the test as I had suspected. In 30 lines outside Stratum, one
+plain write beside a reader that spins is reported 2 to 8 times of 20; the same
+reader with a one-microsecond sleep or a yield each turn, 20 of 20. My first
+version read 0 of 20 everywhere, because the compiler had removed the read: the
+control caught it. Why the detector drops them is a reading, not confirmed in
+its source. The remedy is being measured on Stratum's own test on GitHub.
+
+**Thylacine on Stratum 3cd5fdd2.** The gate image builds (938 s, main plus one
+commit). The boot suite and the host checkers were running at the time of
+writing; no result yet.
+
+---
 ## 2026-12-21 14:21Z to 14:50Z: thirteen changes on main; a disk's old wound
 
 **Landed.** Stratum main went from c2175cfe to 3cd5fdd2: thirteen commits, one
