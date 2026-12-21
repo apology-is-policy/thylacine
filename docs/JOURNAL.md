@@ -23,6 +23,32 @@ needed the operator.
 
 ---
 
+## 2026-12-21 (corona, 13:50Z-14:35Z): the list fix named shapes and missed the next ones; a declaration is read from its own volatile now
+
+- **r3, the first full build with 31x and 31y, passed its self-test** (3567 cases), and the self-audit of 31y beside its kill check
+  found what 31y had missed (`s33/k35/kx134s`, 164 shapes against clang). 31y had fixed S29-207 by NAMING more kinds of first declarator:
+  a function, a group, an attribute. A bound that holds an index (`static volatile u32 a[sizeof(q[0])], *hp;`), a body before a group
+  and a body nested four deep were three more (S29-208). A macro that ends a statement inside a list was a second hole (S29-209:
+  `volatile u32 a = 1 SEP cnt, *gp;` read `*gp` as a declarator). The installed checker has all of them; F refuses each where built.
+- **The fix asks no shape (patch31z).** The walk starts at the declaration's own `volatile` and names a pointer where a declarator may
+  begin: after the type's words, or after a comma. It steps over an aggregate's body, stops at a function's body, at a `#define`'s end
+  and at a macro that always ends a statement; one that may makes what follows doubtful. Three patterns (DECL_BODY, DECL_LAST,
+  NEXT_DECL) went.
+- **Two forms of it lost reds the older rows hold, and only the whole self-test showed it.** The first read `*h` in
+  `WITH(volatile u32 *h, o, (T)*h)` as a new declarator (21 rows): after a comma only a star may begin one. A later one let the
+  macro-argument reader run on ordinary lists again, where it took `SEP` for a name (2 rows). kx134s was clean on both.
+- **Guards no breakage could reach:** seven went (the star outside the name's group, a parameter's name in the carried-line check, a
+  clause of stray_empties(), a name's second report, the words after a body, the attribute after a name, the head flag's condition).
+  An eighth looked dead to the new rows and was not: `#include` on a line an object-like `#define` carries on is an older row's, so a
+  guard is dead only when ALL rows say so.
+- **A tool of mine skipped a case.** stshard.py counts shards from 0; I had been giving it 1/2 and 2/2, which left the first case out.
+  It passed when run; the tool refuses such an index now.
+- **The workstation.** My turn came at 14:17Z with no final candidate, so I gave it to astra as promised (not claimed), then to aux's
+  short compile, and hold it from 14:27Z.
+- **State.** The candidate is `wit38/drafts/cand61-r7.py` (md5 88389c21): 3632 cases as expected, 368 through clang, 527 of them new
+  since round 30's first half; the kernel read 0 errors one small edit earlier (r6). The kill check's changed arms all die (32 of 32);
+  the older arms the new rows do not reach are dying on the older ones. The full chain has not run yet. Nothing is in the tree.
+
 ## 2026-12-21 (corona, 13:12Z-13:47Z): an empty macro is refused, not stepped past; my own fix hid reads the installed checker catches; a list's later pointer was tracked nowhere
 
 - **S29-202 was one face of a family.** The open mask was a cast after an empty macro (`#define V E (void)`, `V cnt, *p;`). 297 shapes
