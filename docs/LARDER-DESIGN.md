@@ -958,8 +958,9 @@ entry is the priv's own, or, past its last reference, its closer job's (below). 
 `wb_lock`. Nothing takes a bucket lock under `wb_lock`, and no wire I/O happens
 under either. A leg looks the holder up. When the holder holds bytes or has a
 flush in the air, the leg takes a reference on the holder's Spoor -- only while
-it has one: a Spoor whose last reference has gone is closing, and leaves the
-registry before its memory goes (`spoor_tryref`) -- then flushes outside every
+it has one: a Spoor whose last reference has gone is closing, or is kept by the
+image cache alone (which holds no unwritten data), and leaves the registry before
+its memory goes (`spoor_tryref`) -- then flushes outside every
 lock through `wb_flush_locked`, which waits out a flush already in flight
 (12.2's single-flight). A changing leg on a holder with nothing held drops the
 anchor in place. The holder leaves the registry at its last close once its run

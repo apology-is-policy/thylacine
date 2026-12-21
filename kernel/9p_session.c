@@ -187,6 +187,7 @@ static void fid_table_clear(struct p9_session *s) {
         ch->parked    = 0;
         ch->queued    = 0;
         ch->queued_ne = 0;
+        ch->held      = 0;
     }
     s->n_bound_fids         = 0;
     s->n_reserved_slots     = 0;
@@ -602,12 +603,47 @@ static u32 walk_slot(const struct p9_session *s, bool exempt) {
     return fid_lowest_free(s);
 }
 
-int p9_session_send_walk(struct p9_session *s,
-                         u8 *out, size_t cap,
-                         u32 src_fid, bool exempt, u32 *new_fid,
-                         u16 nwname,
-                         const u8 *const *names,
-                         const size_t *name_lens) {
+static bool slot_held(const struct p9_session *s, u32 fid) {
+    return fid_state(s, fid) == P9_FID_RESERVED &&
+           ((fid_chunk_c(s, fid / P9_FID_CHUNK)->held >> (fid % P9_FID_CHUNK)) & 1u);
+}
+
+u32 p9_session_hold_slot(struct p9_session *s, bool exempt) {
+    if (!s || s->magic != P9_SESSION_MAGIC || s->state != P9_SESS_OPEN) return P9_NOFID;
+    u32 f = walk_slot(s, exempt);
+    if (f == P9_NOFID) return P9_NOFID;
+    fid_set(s, f, P9_FID_RESERVED);
+    fid_chunk(s, f / P9_FID_CHUNK)->held |= 1ull << (f % P9_FID_CHUNK);
+    s->n_reserved_slots++;
+    s->n_unsent_slots++;
+    if (!exempt) s->n_reserved_nonexempt++;
+    return f;
+}
+
+// End the hold, leaving the slot RESERVED for the caller to pass on or free.
+static void hold_end(struct p9_session *s, u32 fid, bool exempt) {
+    fid_chunk(s, fid / P9_FID_CHUNK)->held &= ~(1ull << (fid % P9_FID_CHUNK));
+    s->n_reserved_slots--;
+    s->n_unsent_slots--;
+    if (!exempt) s->n_reserved_nonexempt--;
+}
+
+int p9_session_drop_held(struct p9_session *s, u32 fid, bool exempt) {
+    if (!s || s->magic != P9_SESSION_MAGIC || !slot_held(s, fid)) return -1;
+    hold_end(s, fid, exempt);
+    fid_charge_drop(s, fid);
+    fid_set(s, fid, P9_FID_FREE);
+    return 0;
+}
+
+// Build a Twalk into slot `held`, or with P9_NOFID into one taken here. A failure
+// leaves a held slot held.
+static int walk_build(struct p9_session *s,
+                      u8 *out, size_t cap,
+                      u32 src_fid, bool exempt, u32 held, u32 *new_fid,
+                      u16 nwname,
+                      const u8 *const *names,
+                      const size_t *name_lens) {
     if (!s) return -1;
     if (s->magic != P9_SESSION_MAGIC) return -1;
     if (s->state != P9_SESS_OPEN) return -1;
@@ -619,7 +655,8 @@ int p9_session_send_walk(struct p9_session *s,
     // first and waited or refused (ARCH 21.12). The walk then reserves the
     // slot its fid will bind, so no peer can take it while the walk waits for
     // its Rwalk (FID-LIFECYCLE section 9).
-    u32 nf = walk_slot(s, exempt);
+    if (held != P9_NOFID && !slot_held(s, held)) return -1;
+    u32 nf = held != P9_NOFID ? held : walk_slot(s, exempt);
     if (nf == P9_NOFID) return -1;
     int t = alloc_tag(s, false);
     if (t < 0) return -1;
@@ -629,10 +666,33 @@ int p9_session_send_walk(struct p9_session *s,
     if (rc < 0) return -1;
     mark_outstanding(s, (u16)t, P9_TWALK, src_fid, nf);
     entry(s, (u32)t)->walk_nwname = nwname;
-    fid_set(s, nf, P9_FID_RESERVED);
+    if (held != P9_NOFID) hold_end(s, nf, exempt);   // the walk's entry holds it now
+    else                  fid_set(s, nf, P9_FID_RESERVED);
     slot_reserve(s, (u16)t, exempt);
     *new_fid = nf;
     return rc;
+}
+
+int p9_session_send_walk(struct p9_session *s,
+                         u8 *out, size_t cap,
+                         u32 src_fid, bool exempt, u32 *new_fid,
+                         u16 nwname,
+                         const u8 *const *names,
+                         const size_t *name_lens) {
+    return walk_build(s, out, cap, src_fid, exempt, P9_NOFID, new_fid,
+                      nwname, names, name_lens);
+}
+
+int p9_session_send_walk_held(struct p9_session *s,
+                              u8 *out, size_t cap,
+                              u32 src_fid, bool exempt, u32 held,
+                              u16 nwname,
+                              const u8 *const *names,
+                              const size_t *name_lens) {
+    u32 nf;
+    if (held == P9_NOFID) return -1;
+    return walk_build(s, out, cap, src_fid, exempt, held, &nf,
+                      nwname, names, name_lens);
 }
 
 // =============================================================================
@@ -697,14 +757,11 @@ int p9_session_fid_handover(struct p9_session *s, u32 fid, enum p9_handover how,
     if (how == P9_HANDOVER_PARK) {
         ch->parked |= bit;
         s->n_parked_fids++;
+        s->park_events++;
     } else if (how == P9_HANDOVER_QUEUE) {
         fid_queue_set(s, fid, exempt);
     }
     return 0;
-}
-
-void p9_session_park_findable(struct p9_session *s) {
-    if (s && s->magic == P9_SESSION_MAGIC) s->park_events++;
 }
 
 int p9_session_fid_unpark(struct p9_session *s, u32 fid) {

@@ -390,7 +390,8 @@ struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t l
     v->order         = 0;
     // Adopt the caller's ref (loom_register_handles "adopt the caller's ref"
     // discipline) — stored directly, no spoor_ref bump. burrow_free_internal
-    // spoor_clunks it on the last unref (the I-30 pin held for the Burrow's life).
+    // drops it on the last unref (the I-30 pin held for the Burrow's life):
+    // spoor_clunk, or spoor_unkeep once burrow_keep_spoor made it the cache's.
     v->spoor         = spoor;
     v->file_offset   = file_offset;
     v->file_exec     = exec;

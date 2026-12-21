@@ -134,6 +134,7 @@ static u32  g_create_gid;            // the gid the last Tlcreate / Tmkdir carri
 static u32  g_create_mode;           // M8: the mode the last Tlcreate / Tmkdir carried
 static u32  g_create_flags;          // the open flags the last Tlcreate carried
 static u32  g_mkdir_seen;            // Tmkdirs on the wire
+static u32  g_mkdir_fids;            // fids charged to the caller as the last Tmkdir went out
 static u32  g_ga_mode = 0100644u;    // M8: the mode every attribute reply reports
 static u32  g_ga_gid = 0x5678u;      // F-5: the gid every Rgetattr reports
 static u32  g_ga_fail_ecode;         // != 0: every Tgetattr answers Rlerror(ecode)
@@ -554,6 +555,9 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
     }
     if (type == P9_TMKDIR) {
         g_mkdir_seen++;
+        struct Thread *mt = current_thread();
+        struct FidPayer *mp = mt && mt->proc ? proc_fid_payer(mt->proc) : NULL;
+        g_mkdir_fids = mp ? __atomic_load_n(&mp->count, __ATOMIC_RELAXED) : 0;
         // Tmkdir body: dfid[4] name[s] mode[4] gid[4].
         if (req_len >= (size_t)P9_HDR_LEN + 6) {
             size_t go = (size_t)P9_HDR_LEN + 6 + ((u32)req[11] | ((u32)req[12] << 8)) + 4;
@@ -1876,14 +1880,16 @@ static void share_mkdir(void *arg) {
 
 // mkdir needs a second fid, for the new directory, and at the caller's share it is
 // refused before the directory is made: a caller told EMFILE may close a file and
-// retry, and must not then be told EEXIST. The control has one slot free.
+// retry, and must not then be told EEXIST. The control has one slot free, which is
+// the directory's before the Tmkdir goes out: another thread cannot take it while
+// the server makes the directory.
 void test_dev9p_create_dir_at_the_share_makes_nothing(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
     g_mkdir_seen = 0;
     share_run(share_mkdir, 1, root);
     struct share_leg roomy = g_share;
-    u32 made = g_mkdir_seen;
+    u32 made = g_mkdir_seen, fids = g_mkdir_fids;
     share_run(share_mkdir, 0, root);
     struct share_leg full = g_share;
     u32 made2 = g_mkdir_seen;
@@ -1893,6 +1899,7 @@ void test_dev9p_create_dir_at_the_share_makes_nothing(void) {
     TEST_ASSERT(roomy.ran && full.ran, "both callers ran, one slot below their share and at it");
     TEST_ASSERT(roomy.ok, "control: with one slot free the directory is made and opened");
     TEST_EXPECT_EQ((u64)made, 1ull, "control: by one Tmkdir");
+    TEST_EXPECT_EQ((u64)fids, (u64)PROC_FID_SHARE, "with the last slot of its share taken before it went out");
     TEST_ASSERT(!full.ok, "at the share it is refused");
     TEST_EXPECT_EQ((u64)full.err, (u64)(s64)-T_E_MFILE, "EMFILE, the caller's own limit");
     TEST_EXPECT_EQ((u64)made2, (u64)made, "and no Tmkdir was sent");
@@ -10098,6 +10105,60 @@ void test_dev9p_image_hands_over_every_fid(void) {
         __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
         teardown(root);
     }
+}
+
+// A loose cached open owns no fid and holds the directory it was opened from: when
+// a reclaim closes the last hold on it, that directory's close parks a fid. The
+// same reclaim gives it back, so a walk that is allowed one pass is not refused
+// over a fid its own pass parked.
+static void reclaim_dir_body(struct Spoor *root) {
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 7 + 1);
+    const char  *names[1] = { "d" };
+    const size_t lens[1]  = { 1 };
+    struct t_stat sts[1];
+    g_wga_type_ov = P9_QTDIR; g_wga_path_base = 0x60;
+    struct Spoor *dir = spoor_clone(root);
+    struct Walkqid *w = dir ? dev9p.walk_attrs(root, dir, names, lens, 1, sts) : NULL;
+    bool walked = w && w->spoor == dir;
+    g_wga_type_ov = 0; g_wga_path_base = 0x20;
+    if (w) walkqid_free(w);
+    if (dir && !walked) { dir->aux = NULL; spoor_unref(dir); }
+    TEST_ASSERT(walked, "a directory, walked and not opened");
+    u32 dfid = dev9p_priv_of(dir)->fid;
+    struct Spoor *co = co_loose_mint(dir, data, (u32)sizeof(data), 0x77);
+    if (!co) spoor_clunk(dir);
+    TEST_ASSERT(co != NULL, "a loose cached open from it");
+    bool cached = image_map_once(co);
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+    spoor_clunk(co);
+    spoor_clunk(dir);
+    struct p9_session *s = &fx_client()->session;
+    u64 parked0 = (u64)p9_session_n_parked_fids(s);
+    bool bound0 = fid_is_bound(dfid);
+    g_clunk_seen = 0;
+    int n = dev9p_reclaim(fx_client(), NULL, /*exempt=*/false);
+    u64 parked1 = (u64)p9_session_n_parked_fids(s);
+    bool bound1 = fid_is_bound(dfid);
+    (void)p9_client_reader_pump_ready(fx_client());
+    TEST_ASSERT(cached, "mapped, cached and unmapped");
+    TEST_ASSERT(parked0 == 0 && bound0, "premise: only the entry holds the directory: bound, not parked");
+    TEST_EXPECT_EQ(n, 2, "the reclaim closes the file and gives back the directory's fid");
+    TEST_EXPECT_EQ(parked1, 0ull, "and leaves nothing parked");
+    TEST_ASSERT(!bound1, "the directory's fid is on its way out");
+    TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "with one Tclunk");
+}
+
+void test_dev9p_reclaim_gives_back_a_kept_opens_directory(void) {
+    image_cache_evict_idle_for_test();
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    reclaim_dir_body(root);
+    image_cache_evict_idle_for_test();
+    lock_wire_reset();
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
+    teardown(root);
 }
 
 // The walk is a hint, checked: it binds only the same file. A name that no longer

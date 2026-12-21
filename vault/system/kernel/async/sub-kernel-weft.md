@@ -233,10 +233,11 @@ touch. The binding is re-armed on the zero Burrow and holds its construction
 ref, so the close unmaps the zero pages exactly as it would have unmapped the
 buffer, and the identity guard cannot meet a recycled Burrow. A slab shortfall
 changes nothing: the orphan stays mapped and registered, and the next sweep
-tries again. The pass leaves the other refills for that sweep too and goes on to
-the framebuffers, whose unmap needs no slab and gives memory back; it had ended
-at the first shortfall, so while memory stayed short nothing behind it was
-reclaimed (`weft.reap_short_refills_pass_a_weave`). `weft.reap_refills_a_gpu_buffer` and
+tries again. The sweep goes on past it. A pass takes a batch of due bindings at a
+time, and a binding is looked at once a sweep (`reap_pass`), so however many
+refills fall short, those behind them are still reached: a buffer nothing maps any
+more and a framebuffer, neither of which needs the slab and both of which give
+memory back (`weft.reap_short_refills_pass_a_weave`). `weft.reap_refills_a_gpu_buffer` and
 `weft.reap_refills_a_hostmem_range` check the refill, the freed buffer, the
 re-armed binding and the close; `weft.reap_refill_at_cap_faults` the cap at the
 touch; `weft.reap_refill_retries_when_short` the shortfall (the VMA slab refused

@@ -428,6 +428,7 @@ struct weft_binding {
     // bindings never register (their audited vma_drain lifetime stands).
     struct weft_binding      *reap_next;
     u64                       orphan_since_ns;
+    u64                       reap_pass;    // the last sweep that looked at it
     const struct p9_attached *sess_att;
     const struct p9_client   *sess_cl;
 #ifdef KERNEL_TESTS

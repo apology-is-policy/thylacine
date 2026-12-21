@@ -38,13 +38,16 @@ that gave a fid back bumps `c->reclaim_passes`. At the reserve boundary one pass
 waits is enough, its own or another walk's (`reclaim_passes` moved since the walk began), so no walk
 is kept from its refusal by racing others for the same fids; elsewhere it passes again after each
 wait or a new park (`park_events`), never twice in a row for nothing. The hand-over entry points
-take `c->lock`: `p9_client_fid_park` (then `p9_client_park_findable` once the Dev's table holds the
-fid, which is what `park_events` counts), `_keep`, `_queue(fid, exempt)`, `_unqueue` (with a progress
-signal, so a walk parked on the closer looks again) and `_adopt` (a parked fid re-issued to the
-calling Proc: unparked and charged as its walk's would be; `-P9_E_MFILE` at its share, and the Dev
-then clunks it). `p9_client_walk_room` asks what a sync walk by the caller would be answered now
-(the share, then the tag and slot waits) and binds nothing: for an op that changes the server before
-its own walk ([[sub-kernel-ninep-dev9p]]'s mkdir). An orphan the sink takes is queued in its walk's class. An image's idleness is not
+take `c->lock`: `p9_client_fid_keep`, `_queue(fid, exempt)` and `_unqueue` (with a progress signal,
+so a walk parked on the closer looks again). The parked directory fids' table (`dirfid`) is under
+that lock too, so a fid's mark and its entry are one fact: `p9_client_dirfid_put` enters and parks
+it, `_take` removes it, unparks it and charges it to the calling Proc as its walk's would be
+(`-P9_E_MFILE` at its share), and `_drop` and `_drain` remove what a mutation or a reclaim lets go. A
+fid that leaves for a Tclunk, an evicted or refused one too, is marked queued in the hold that removes
+it, so a walk in the gap before the Tclunk's build waits for it instead of answering ENFILE.
+`p9_client_walk_hold` takes the slot of a walk to come, by the share and the tag and slot waits of a
+sync walk; `_held` sends the walk into it and `_unhold` gives it back: for an op that changes the
+server before its own walk ([[sub-kernel-ninep-dev9p]]'s mkdir). An orphan the sink takes is queued in its walk's class. An image's idleness is not
 under `c->lock`: one that goes idle between a pass and the refusal is given back to the next walk.
 Witnesses: `9p_client.full_fid_reclaim_rescues_walk` (one pass at the boundary rescues the walk; the
 control, with no reclaim, is refused at once), `9p_client.full_fid_reclaim_one_pass_at_boundary`
@@ -52,7 +55,9 @@ control, with no reclaim, is refused at once), `9p_client.full_fid_reclaim_one_p
 for the closer's push, no second pass; the control, a pass that gave nothing back, passes again
 after the wait), `9p_client.full_fid_reclaim_no_repeat` (a pass that gave nothing back is not
 repeated without a wait or a park; the control, a fid parked as the pass ran, earns a second that
-gives it back), `9p_client.dev9p_reclaim_clunks_parked`, `9p_client.fid_park_adopt_recharges`, and
+gives it back), `9p_client.dev9p_reclaim_clunks_parked`, `9p_client.dirfid_marks_follow_the_table`,
+`9p_client.dirfid_take_recharges`, `9p_client.walk_hold`,
+`9p_client.walk_unhold_wakes_a_waiter`, `9p_client.unsent_clunk_is_not_waited_for`, and
 `dev9p.dirfid_reissue_at_the_share` (a walker one slot below its share is re-issued the parked
 fid with nothing on the wire; at the share it reads `EMFILE`, its own walk is refused before the
 wire too, and the fid taken for it is clunked).

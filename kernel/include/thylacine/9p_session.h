@@ -260,6 +260,8 @@ struct p9_fid_chunk {
     u64 parked;
     u64 queued;
     u64 queued_ne;
+    // A RESERVED slot kept for a walk not built yet (p9_session_hold_slot).
+    u64 held;
 };
 
 // =============================================================================
@@ -299,8 +301,7 @@ struct p9_session {
     size_t                n_unsent_slots;
     // The kernel's hand-overs (ARCH 21.12 part 7): fids the 9P Dev parks, fids
     // queued to the closer, and those of them a Proc that is not exempt queued.
-    // park_events counts the parks a reclaim can find, so a walk can tell one made
-    // after its own.
+    // park_events counts parks, so a walk can tell one made after its reclaim.
     size_t                n_parked_fids;
     size_t                n_queued_fids;
     size_t                n_queued_nonexempt;
@@ -410,6 +411,22 @@ int p9_session_send_walkgetattr(struct p9_session *s,
                                 const u8 *const *names,
                                 const size_t *name_lens);
 
+// A walk's slot, taken before its Twalk can be built: mkdir names its new
+// directory only once the Tmkdir is answered, and must not make it if that walk
+// would find no room (ARCH 21.12 part 4). The slot is RESERVED, counted as a
+// request not on the wire yet, and charged by p9_session_charge_slot as a walk's
+// is. Its number, or P9_NOFID when a walk of this class would find no slot now.
+// p9_session_send_walk_held builds the walk into it; p9_session_drop_held gives
+// it back, 0, or -1 for a slot not held.
+u32 p9_session_hold_slot(struct p9_session *s, bool exempt);
+int p9_session_drop_held(struct p9_session *s, u32 fid, bool exempt);
+int p9_session_send_walk_held(struct p9_session *s,
+                              u8 *out, size_t cap,
+                              u32 src_fid, bool exempt, u32 held,
+                              u16 nwname,
+                              const u8 *const *names,
+                              const size_t *name_lens);
+
 // Name the payer of the slot a walk just reserved under number `fid`, which
 // holds the reference p9_client's charge took: the session drops that charge
 // through fid_uncharge when the slot ends without binding, at its Tclunk's
@@ -422,7 +439,8 @@ int p9_session_charge_slot(struct p9_session *s, u32 fid, void *payer, bool shar
 void p9_session_drop_charges(struct p9_session *s);
 
 // The kernel takes over the clunk of a BOUND fid (ARCH 21.12 part 7), and the
-// slot's charge is dropped: PARK, the 9P Dev keeps a directory fid for reuse;
+// slot's charge is dropped: PARK, the client's table keeps a directory fid for
+// reuse, counted in park_events;
 // QUEUE, the closer will send its Tclunk, queued by a close for a Proc that is
 // (`exempt`) or is not exempt, which a walk at the cap or the reserve boundary
 // waits for as it waits for a staged reservation; KEEP, the image cache keeps
@@ -431,10 +449,6 @@ void p9_session_drop_charges(struct p9_session *s);
 enum p9_handover { P9_HANDOVER_PARK, P9_HANDOVER_QUEUE, P9_HANDOVER_KEEP };
 int  p9_session_fid_handover(struct p9_session *s, u32 fid, enum p9_handover how,
                              bool exempt);
-// The Dev's table holds a parked fid now. The park is counted here and not at the
-// hand-over: a walk that looked in between would hold the event for seen, and be
-// refused over a fid its next pass could give back.
-void p9_session_park_findable(struct p9_session *s);
 // A parked fid goes back to use. -1 unless it was parked.
 int  p9_session_fid_unpark(struct p9_session *s, u32 fid);
 // The closer could not send a queued fid's Tclunk. -1 unless it was queued.

@@ -276,9 +276,7 @@ void test_9p_fid_table_handover(void) {
     TEST_EXPECT_EQ(p9_session_fid_handover(&s, 0, P9_HANDOVER_PARK, false), -1,
                    "the root is never handed over");
     TEST_EXPECT_EQ((u64)p9_session_n_parked_fids(&s), 1ull, "one parked");
-    TEST_EXPECT_EQ(p9_session_park_events(&s), 0ull, "not counted before the Dev's table holds it");
-    p9_session_park_findable(&s);
-    TEST_EXPECT_EQ(p9_session_park_events(&s), 1ull, "one park a reclaim can find");
+    TEST_EXPECT_EQ(p9_session_park_events(&s), 1ull, "one park, for a walk that passed before it");
     TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL,
                    "a parked fid is bound: the reclaim gives it back, not the wait");
 
@@ -310,5 +308,52 @@ void test_9p_fid_table_handover(void) {
     TEST_EXPECT_EQ(p9_session_fid_unqueue(&s, 1), 0, "unqueue 1");
     TEST_EXPECT_EQ(p9_session_fid_unqueue(&s, 2), 0, "unqueue 2");
     TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL, "nothing to wait for again");
+    p9_session_destroy(&s);
+}
+
+// A slot held for a walk to come is nobody else's (mkdir's second fid; part 4): a
+// peer at the boundary waits for it as for a request still off the wire, the walk
+// built into it binds that number, and given back it is free at once. A user's
+// walk does not wait for one the TCB holds (part 6).
+void test_9p_fid_table_hold_slot(void) {
+    struct p9_session s;
+    TEST_EXPECT_EQ(ft_open(&s, 0), 0, "open");
+    const size_t last = P9_SESSION_FIDS_MAX - P9_FID_RESERVE - 1u;
+    TEST_EXPECT_EQ((u64)p9_session_fill_fids_for_test(&s, last), (u64)last, "one slot left below the boundary");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FREE, "control: a walk would find it");
+
+    u32 h = p9_session_hold_slot(&s, false);
+    TEST_ASSERT(h != P9_NOFID && !p9_session_fid_bound(&s, h), "held, and bound to nothing");
+    TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 1ull, "one slot reserved");
+    TEST_EXPECT_EQ((u64)p9_session_n_unsent_slots(&s), 1ull, "for a request not on the wire");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_STAGED, "a peer's walk waits for it");
+    u32 x;
+    TEST_EXPECT_EQ(p9_session_send_walk(&s, g_ft_buf, sizeof(g_ft_buf), 0, false, &x,
+                                        1, g_ft_names, g_ft_lens), -1, "and cannot take it");
+
+    int len = p9_session_send_walk_held(&s, g_ft_buf, sizeof(g_ft_buf), 0, false, h,
+                                        1, g_ft_names, g_ft_lens);
+    u32 sz; u8 ty; u16 t = P9_NOTAG;
+    TEST_ASSERT(len > 0 && p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, &t) >= 0, "the walk is built into it");
+    TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 1ull, "counted once: the walk's now");
+    TEST_EXPECT_EQ((u64)p9_session_n_unsent_slots(&s), 1ull, "and unsent until its push");
+    TEST_EXPECT_EQ(p9_session_drop_held(&s, h, false), -1, "no hold is left to give back");
+    (void)p9_session_mark_sent(&s, t);
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_OWED, "sent: a reply is owed");
+    const u8 rw[2 + P9_QID_LEN] = { 1, 0, P9_QTDIR };
+    struct p9_dispatch_result r;
+    TEST_EXPECT_EQ(ft_dispatch(&s, ft_rmsg(P9_RWALK, t, rw, sizeof(rw)), &r), 0, "Rwalk");
+    TEST_ASSERT(r.bound_new_fid == h && p9_session_fid_bound(&s, h), "it binds the number held");
+    TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 0ull, "nothing reserved");
+
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, true), P9_SLOT_FREE, "the TCB finds room past the boundary");
+    u32 tcb = p9_session_hold_slot(&s, true);
+    TEST_ASSERT(tcb != P9_NOFID, "and holds a slot there");
+    TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL, "which no user's walk waits for");
+    TEST_EXPECT_EQ(p9_session_drop_held(&s, tcb, true), 0, "given back");
+    TEST_ASSERT(!p9_session_fid_bound(&s, tcb), "free");
+    TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 0ull, "nothing reserved again");
+    TEST_EXPECT_EQ((u64)p9_session_n_unsent_slots(&s), 0ull, "nor counted unsent");
+    TEST_EXPECT_EQ(p9_session_hold_slot(&s, true), tcb, "and the next is handed the same number");
     p9_session_destroy(&s);
 }

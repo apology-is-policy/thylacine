@@ -708,8 +708,8 @@ static inline void weft_reap_test_window(void) {
 static inline void weft_reap_test_window(void) {}
 #endif
 
-// Bounded per-sweep reclaim batch (the deferred pin drops live on the stack;
-// leftovers reclaim next sweep -- a 1 s slip, not a leak).
+// How many a batch reclaims or pins: what it takes off is dropped past the lock,
+// from the stack. A sweep runs batches until it has looked at every entry once.
 #define WEFT_REAP_MAX_DROP 8
 
 // The refill (weft.h): a fresh demand-zero Burrow over the orphaned mapping
@@ -738,7 +738,9 @@ static struct Burrow *weft_reap_refill_in(struct AddrSpace *as, bool exempt,
     return z;
 }
 
-static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
+// One batch of sweep `pass`. *more when it stopped with its arrays full: entries
+// the sweep has not looked at may follow.
+static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
     struct Burrow *drop[WEFT_REAP_MAX_DROP];
     struct AddrSpace *unpin[WEFT_REAP_MAX_DROP];
     struct Burrow *replaced[WEFT_REAP_MAX_DROP];
@@ -746,7 +748,6 @@ static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
     int nunpin = 0;
     int nreplaced = 0;
     int reclaimed = 0;
-    bool slab_short = false;
 
 #ifndef KERNEL_TESTS
     (void)test_only;
@@ -757,12 +758,18 @@ static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
     // unpin), so bounding the two that can lead bounds all three.
     while (*pp && ndrop < WEFT_REAP_MAX_DROP && nunpin < WEFT_REAP_MAX_DROP) {
         struct weft_binding *wb = *pp;
+        // Looked at by this sweep, or by a later one that ran beside it.
+        if (wb->reap_pass >= pass) {
+            pp = &wb->reap_next;
+            continue;
+        }
 #ifdef KERNEL_TESTS
         if (wb->reap_test_only != test_only) {
             pp = &wb->reap_next;
             continue;
         }
 #endif
+        wb->reap_pass = pass;
         bool dead = wb->sess_att ? !p9_attached_is_open(wb->sess_att)
                                  : !p9_client_is_open(wb->sess_cl);
         if (!dead) {
@@ -779,13 +786,6 @@ static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
             continue;
         }
         if (now_ns - wb->orphan_since_ns < WEFT_REAP_GRACE_NS) {
-            pp = &wb->reap_next;
-            continue;
-        }
-        // One refill of this pass found no slab: the rest wait for the next,
-        // and the pass goes on to the weaves, whose unmap needs none and gives
-        // memory back.
-        if (slab_short && weft_kind_refills((int)wb->kind)) {
             pp = &wb->reap_next;
             continue;
         }
@@ -833,8 +833,8 @@ static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
         }
         if (short_of_slab) {
             // Nothing changed: the orphan stays mapped and registered, its
-            // clock past the grace, and the next sweep tries again.
-            slab_short = true;
+            // clock past the grace, and the next sweep tries again. This one
+            // goes on: what follows may need no slab, and gives memory back.
             pp = &wb->reap_next;
             continue;
         }
@@ -844,6 +844,7 @@ static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
         wb->reap_next = NULL;
         reclaimed++;
     }
+    *more = *pp != NULL;
     spin_unlock(&g_weft_reap_lock);
 
     for (int i = 0; i < nreplaced; i++)
@@ -852,6 +853,18 @@ static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
         if (drop[i]) burrow_unref(drop[i]);
     for (int i = 0; i < nunpin; i++)
         addrspace_unpin(unpin[i]);
+    return reclaimed;
+}
+
+// A sweep looks at every registered entry once, however many of them cannot be
+// refilled for want of slab. It ends: a batch that stops early marked what it
+// looked at, and no mark is ever lowered.
+static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
+    static u64 passes;
+    u64 pass = __atomic_add_fetch(&passes, 1u, __ATOMIC_RELAXED);
+    int reclaimed = 0;
+    bool more = true;
+    while (more) reclaimed += weft_reap_batch(now_ns, test_only, pass, &more);
     return reclaimed;
 }
 

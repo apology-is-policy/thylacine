@@ -72,8 +72,7 @@ struct p9_dirfid_ent {
     u32  fid;
     bool valid;
 };
-struct p9_dirfid_cache {
-    spin_lock_t          lock;    // leaf; never held across a wire op
+struct p9_dirfid_cache {          // every field under the client's lock
     struct p9_dirfid_ent e[P9_DIRFID_ENTRIES];
     u32                  hand;    // round-robin eviction cursor
     // Diagnostics (the T4-G A/B counters; not load-bearing).
@@ -459,12 +458,12 @@ struct p9_client {
     // with a bind-form walk whose ONLY wire purpose is minting the fid once the
     // Larder chain fully serves; parking the fid at close and re-issuing it at
     // the next bind-form resolve makes the repeat resolution ZERO wire ops.
-    // Ownership is exclusive: take() REMOVES the entry (one Spoor per fid,
-    // I-11), put() re-parks it (dedup: a second fid for a parked qid is clunked
+    // Ownership is exclusive: a take REMOVES the entry (one Spoor per fid,
+    // I-11), a put re-parks it (dedup: a second fid for a parked qid is clunked
     // by the caller). The POLICY (donate/consume/drop hooks) lives in dev9p.c;
-    // this is only the table. The lock is a pure leaf (never held across a wire
-    // op -- evict/dedup clunks run outside it). Fids die with the session, so
-    // destroy needs no wire teardown.
+    // p9_client_dirfid_* are only the table, each one hold of `lock` (evict and
+    // dedup clunks run outside it). Fids die with the session, so destroy needs
+    // no wire teardown.
     struct p9_dirfid_cache dirfid;
     // The devno dev9p gave this session's Spoors (dev9p_attach_client, before
     // the root publishes): the reclaim's key for the image cache's entries.
@@ -659,29 +658,53 @@ void p9_client_set_orphan_sink(struct p9_client *c, p9_orphan_sink_fn fn,
 void p9_client_set_reclaim(struct p9_client *c, p9_reclaim_fn fn, void *arg);
 
 // The kernel's hand-overs of a bound fid (ARCH 21.12 parts 5 and 7): each drops
-// the slot's charge. park: the 9P Dev keeps a directory fid for reuse. keep: the
-// image cache keeps the file. queue: the closer will send its Tclunk, for a Proc
-// that is (`exempt`) or is not exempt; a walk at its limit waits for that push.
-// 0, or -1 for a fid not bound, the root, or one already parked or queued.
-int  p9_client_fid_park(struct p9_client *c, u32 fid);
-// The reclaim can find a parked fid from here on: a walk whose pass came before
-// makes another. Called once the Dev's table holds the fid.
-void p9_client_park_findable(struct p9_client *c);
-// Whether the caller's next walk for a new fid would be let in now: waits for a
-// tag and a slot as that walk does and takes neither. 0, or that walk's refusal
-// (-P9_E_MFILE at its share, -P9_E_NFILE at the table's limit).
-int  p9_client_walk_room(struct p9_client *c);
+// the slot's charge. keep: the image cache keeps the file. queue: the closer will
+// send its Tclunk, for a Proc that is (`exempt`) or is not exempt; a walk at its
+// limit waits for that push. 0, or -1 for a fid not bound, the root, or one
+// already parked or queued.
 int  p9_client_fid_keep(struct p9_client *c, u32 fid);
 int  p9_client_fid_queue(struct p9_client *c, u32 fid, bool exempt);
-// The closer could not send a queued fid's Tclunk: a walk waiting for it looks
+// A queued fid's Tclunk will not be sent after all: a walk waiting for it looks
 // again. A fid not queued is left alone.
 void p9_client_fid_unqueue(struct p9_client *c, u32 fid);
-// A parked fid re-issued to the calling thread's Proc: no longer parked, and
-// charged as its walk's would be. -P9_E_MFILE at the Proc's share, -P9_E_NOMEM
-// when its record cannot be made, -P9_E_IO on a dead session, -P9_E_INVAL for a
-// fid not parked; on any of them the fid is no longer parked and nobody's, for
-// the caller to clunk.
-int  p9_client_fid_adopt(struct p9_client *c, u32 fid);
+
+// The table of parked directory fids (FID-LIFECYCLE section 4; ARCH 21.12 part
+// 7). A fid is marked parked exactly while an entry names it, and one that leaves
+// for its Tclunk is marked queued in the same hold of the client's lock: a walk
+// at its limit finds it by a reclaim or waits for its Tclunk, never neither. The
+// caller sends that Tclunk at once, before it walks or waits for anything.
+//   take  -- the fid parked for `qid_path` at `epoch`, no longer parked and
+//            charged to the calling Proc as its walk's would be; else -1. *clunk
+//            is then a fid to clunk, or -1: one parked at another epoch, or one
+//            the Proc's share has no room for.
+//   put   -- parks `fid`, which the caller owned. Returns a fid to clunk, or -1:
+//            `fid` itself when its directory has one parked already, the entry it
+//            replaced, or the one it pushed out.
+//   drop  -- removes the entry for `qid_path`. Returns its fid to clunk, or -1.
+//   drain -- removes every entry; `fids` has room for P9_DIRFID_ENTRIES. Returns
+//            how many; the Tclunks go out in the walk's class, `exempt`.
+s64  p9_client_dirfid_take(struct p9_client *c, u64 qid_path, u64 epoch, s64 *clunk);
+s64  p9_client_dirfid_put(struct p9_client *c, u64 qid_path, u32 fid, u64 epoch);
+s64  p9_client_dirfid_drop(struct p9_client *c, u64 qid_path);
+u32  p9_client_dirfid_drain(struct p9_client *c, u32 *fids, bool exempt);
+
+// The slot of a walk the caller will make later, for an op that changes the
+// server first and needs a second fid after it (mkdir): waits, charges and
+// refuses as p9_client_walk does (-P9_E_MFILE at the share, -P9_E_NFILE at the
+// table's limit), and sends nothing. walk_held then makes the walk and cannot be
+// refused for room; unhold gives back a slot no walk took, and does nothing for
+// one a walk did. The caller unholds on every path.
+struct p9_walk_hold {
+    u32  fid;       // P9_NOFID: nothing held
+    bool exempt;    // the class it was taken in
+};
+int  p9_client_walk_hold(struct p9_client *c, struct p9_walk_hold *h);
+void p9_client_walk_unhold(struct p9_client *c, struct p9_walk_hold *h);
+int  p9_client_walk_held(struct p9_client *c, struct p9_walk_hold *h,
+                         u32 src_fid, u32 *new_fid,
+                         u16 nwname,
+                         const u8 *const *names, const size_t *name_lens,
+                         u16 *out_nwqid, struct p9_qid *out_qids);
 
 // =============================================================================
 // IO operations.

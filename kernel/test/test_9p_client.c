@@ -10,6 +10,7 @@
 
 #include "test.h"
 
+#include <thylacine/9p_attach.h>
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_session.h>
 #include <thylacine/9p_transport.h>
@@ -8785,6 +8786,15 @@ void test_9p_client_loom_two_sessions_exdev(void) {
 #define RC_PARKED 4u
 static u32 g_rc_calls;
 static u32 g_rc_parked[RC_PARKED];
+// Marks a fid parked and leaves it to the test's own reclaim: the directory table
+// does not name it.
+static int park_mark(struct p9_client *c, u32 fid) {
+    spin_lock(&c->lock);
+    int r = p9_session_fid_handover(&c->session, fid, P9_HANDOVER_PARK, false);
+    spin_unlock(&c->lock);
+    return r;
+}
+
 static int test_reclaim_parked(void *arg, bool exempt) {
     struct p9_client *c = (struct p9_client *)arg;
     g_rc_calls++;
@@ -8808,7 +8818,7 @@ void test_9p_client_full_fid_reclaim_rescues_walk(void) {
     u32 parked = 0;
     for (u32 i = 0; i < RC_PARKED; i++) {
         g_rc_parked[i] = P9_NOFID;
-        if (walked == FULL_FID_USER - 1 && p9_client_fid_park(fx_client(), g_ff_fid[i]) == 0) {
+        if (walked == FULL_FID_USER - 1 && park_mark(fx_client(), g_ff_fid[i]) == 0) {
             g_rc_parked[i] = g_ff_fid[i];
             parked++;
         }
@@ -8858,17 +8868,9 @@ void test_9p_client_dev9p_reclaim_clunks_parked(void) {
     u32 got = 0;
     for (u32 i = 0; up == 0 && i < 3; i++)
         if (p9_client_walk_one(c, 0, &f[i], nm, sizeof(nm), &q) == 0) got++;
-    // Parked as dev9p_close parks: marked first, then in the table.
     u32 marked = 0;
-    for (u32 i = 0; got == 3 && i < 2; i++) {
-        if (p9_client_fid_park(c, f[i]) == 0) marked++;
-        spin_lock(&c->dirfid.lock);
-        c->dirfid.e[i].qid_path = 0xD100u + i;
-        c->dirfid.e[i].epoch    = 0;
-        c->dirfid.e[i].fid      = f[i];
-        c->dirfid.e[i].valid    = true;
-        spin_unlock(&c->dirfid.lock);
-    }
+    for (u32 i = 0; got == 3 && i < 2; i++)
+        if (p9_client_dirfid_put(c, 0xD100u + i, f[i], /*epoch=*/0) == -1) marked++;
     if (up == 0) c->spoor_devno = ~0ull;   // a devno no Spoor carries: no image is this session's
     u64 bound0 = (u64)p9_session_n_bound_fids(s);
     u64 parked0 = (u64)p9_session_n_parked_fids(s);
@@ -8898,9 +8900,72 @@ void test_9p_client_dev9p_reclaim_clunks_parked(void) {
     TEST_ASSERT(live, "the session lives");
 }
 
-// A parked fid is the kernel's: its walk's charge is dropped at the park and
-// taken again, by the Proc the Dev re-issues it to, at the adopt (parts 5, 7).
-void test_9p_client_fid_park_adopt_recharges(void) {
+// The table and the marks are one fact (part 7): a fid is parked exactly while an
+// entry names it, and one that leaves for its Tclunk is queued in the same step.
+// Between the two a walk at its limit would find it neither to give back nor to
+// wait for. Every way out of the table is asked.
+void test_9p_client_dirfid_marks_follow_the_table(void) {
+    int up = full_fid_up();
+    struct p9_client *c = fx_client();
+    struct p9_session *s = &c->session;
+    const u8 nm[] = {'m'};
+    struct p9_qid q;
+    u32 f[5];
+    u32 got = 0;
+    for (u32 i = 0; up == 0 && i < 5; i++)
+        if (p9_client_walk_one(c, 0, &f[i], nm, sizeof(nm), &q) == 0) got++;
+    const u32 legs = 7;
+    s64 ans[7]; u64 parked[7], queued[7], want_f[7] = { 0 };
+    u32 drained[P9_DIRFID_ENTRIES];
+    s64 gone1 = -2, gone2 = -2;
+    for (u32 i = 0; i < legs; i++) {
+        ans[i] = -3; parked[i] = queued[i] = 99;
+        if (got != 5) continue;
+        switch (i) {
+        case 0: ans[i] = p9_client_dirfid_put(c, 0xD200, f[0], 5); break;
+        case 1: ans[i] = p9_client_dirfid_put(c, 0xD200, f[1], 5); want_f[i] = f[1]; break;
+        case 2: ans[i] = p9_client_dirfid_put(c, 0xD200, f[2], 6); want_f[i] = f[0]; break;
+        case 3: ans[i] = p9_client_dirfid_take(c, 0xD200, 5, &gone1); want_f[i] = f[2]; break;
+        case 4: (void)p9_client_dirfid_put(c, 0xD201, f[3], 6);
+                ans[i] = p9_client_dirfid_take(c, 0xD201, 6, &gone2); want_f[i] = f[3]; break;
+        case 5: (void)p9_client_dirfid_put(c, 0xD201, f[3], 6);
+                ans[i] = p9_client_dirfid_drop(c, 0xD201); want_f[i] = f[3]; break;
+        default: (void)p9_client_dirfid_put(c, 0xD202, f[4], 6);
+                 ans[i] = (s64)p9_client_dirfid_drain(c, drained, false); break;
+        }
+        parked[i] = (u64)p9_session_n_parked_fids(s);
+        queued[i] = (u64)p9_session_n_queued_fids(s, false);
+    }
+    u64 parks = (u64)p9_session_park_events(s);
+    for (u32 i = 0; got == 5 && i < 5; i++) p9_client_fid_unqueue(c, f[i]);
+    u64 left = (u64)p9_session_n_queued_fids(s, false);
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)got, 5ull, "five fids walked");
+    TEST_EXPECT_EQ((u64)ans[0], (u64)-1ll, "a put with nothing to clunk");
+    TEST_ASSERT(parked[0] == 1 && queued[0] == 0, "parked, none queued");
+    TEST_EXPECT_EQ((u64)ans[1], want_f[1], "the directory has one parked: the incoming fid is to clunk");
+    TEST_ASSERT(parked[1] == 1 && queued[1] == 1, "and queued already");
+    TEST_EXPECT_EQ((u64)ans[2], want_f[2], "one from another epoch gives way to the incoming");
+    TEST_ASSERT(parked[2] == 1 && queued[2] == 2, "and is queued already");
+    TEST_EXPECT_EQ((u64)ans[3], (u64)-1ll, "a take at another epoch finds nothing");
+    TEST_EXPECT_EQ((u64)gone1, want_f[3], "and says which fid is to clunk");
+    TEST_ASSERT(parked[3] == 0 && queued[3] == 3, "queued already");
+    TEST_EXPECT_EQ((u64)ans[4], want_f[4], "control: a take at its epoch");
+    TEST_EXPECT_EQ((u64)gone2, (u64)-1ll, "control: with nothing to clunk");
+    TEST_ASSERT(parked[4] == 0 && queued[4] == 3, "control: is neither parked nor queued: it is in use");
+    TEST_EXPECT_EQ((u64)ans[5], want_f[5], "a drop");
+    TEST_ASSERT(parked[5] == 0 && queued[5] == 4, "is queued already");
+    TEST_ASSERT(ans[6] == 1 && drained[0] == f[4], "a drain");
+    TEST_ASSERT(parked[6] == 0 && queued[6] == 5, "leaves every fid queued, none unaccounted for");
+    TEST_EXPECT_EQ(parks, 5ull, "each park counted once");
+    TEST_EXPECT_EQ(left, 0ull, "none left queued");
+}
+
+// A parked fid is the kernel's: its walk's charge is dropped at the put and taken
+// again, by the Proc the Dev re-issues it to, at the take (parts 5, 7).
+void test_9p_client_dirfid_take_recharges(void) {
     int up = full_fid_up();
     struct p9_client *c = fx_client();
     struct p9_session *s = &c->session;
@@ -8912,33 +8977,81 @@ void test_9p_client_fid_park_adopt_recharges(void) {
     int wrc = up == 0 ? p9_client_walk_one(c, 0, &f, nm, sizeof(nm), &q) : -1;
     bool share = false;
     void *p0 = wrc == 0 ? p9_session_fid_payer_for_test(s, f, &share) : NULL;
-    int pk  = wrc == 0 ? p9_client_fid_park(c, f) : 0x7fff;
+    s64 pk  = wrc == 0 ? p9_client_dirfid_put(c, 0xD300, f, 0) : 0x7fff;
     void *p1 = wrc == 0 ? p9_session_fid_payer_for_test(s, f, &share) : (void *)1;
-    int pk2 = wrc == 0 ? p9_client_fid_park(c, f) : 0x7fff;
-    int ad  = wrc == 0 ? p9_client_fid_adopt(c, f) : 0x7fff;
+    s64 gone = -2, gone2 = -2;
+    s64 tk  = wrc == 0 ? p9_client_dirfid_take(c, 0xD300, 0, &gone) : -2;
     void *p2 = wrc == 0 ? p9_session_fid_payer_for_test(s, f, &share) : NULL;
     u64 parked = (u64)p9_session_n_parked_fids(s);
-    int ad2 = wrc == 0 ? p9_client_fid_adopt(c, f) : 0x7fff;
+    s64 tk2 = wrc == 0 ? p9_client_dirfid_take(c, 0xD300, 0, &gone2) : -2;
     full_fid_down(up);
 
     TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
     TEST_ASSERT(own != NULL, "premise: the test's Proc has a payer");
     TEST_EXPECT_EQ((u64)(s64)wrc, 0ull, "a walk");
     TEST_ASSERT(p0 == own, "control: the walk's slot is charged to the walker");
-    TEST_EXPECT_EQ((u64)(s64)pk, 0ull, "parked");
+    TEST_EXPECT_EQ((u64)pk, (u64)-1ll, "parked, nothing to clunk");
     TEST_ASSERT(p1 == NULL, "the park drops the charge");
-    TEST_EXPECT_EQ((u64)(s64)pk2, (u64)(s64)-1, "parked twice is refused");
-    TEST_EXPECT_EQ((u64)(s64)ad, 0ull, "adopted");
-    TEST_ASSERT(p2 == own, "the adopt charges the Proc it is re-issued to");
+    TEST_ASSERT(tk == (s64)f && gone == -1, "taken");
+    TEST_ASSERT(p2 == own, "the take charges the Proc it is re-issued to");
     TEST_EXPECT_EQ(parked, 0ull, "no longer parked");
-    TEST_EXPECT_EQ((u64)(s64)ad2, (u64)(s64)-P9_E_INVAL, "a fid not parked is not adopted");
+    TEST_ASSERT(tk2 == -1 && gone2 == -1, "a second take finds nothing");
+}
+
+// A slot held for a later walk is charged and counted like that walk's, and is
+// given back whole; the walk that uses it is refused for no want of room.
+void test_9p_client_walk_hold(void) {
+    int up = full_fid_up();
+    struct p9_client *c = fx_client();
+    struct p9_session *s = &c->session;
+    struct Thread *t = current_thread();
+    struct FidPayer *own = t && t->proc ? proc_fid_payer(t->proc) : NULL;
+    u32 n0 = own ? __atomic_load_n(&own->refs, __ATOMIC_RELAXED) : 0;
+    struct p9_walk_hold h = { .fid = P9_NOFID };
+    int hrc = up == 0 ? p9_client_walk_hold(c, &h) : -1;
+    u32 held = h.fid;
+    u64 res1 = (u64)p9_session_n_reserved_slots(s);
+    u32 n1 = own ? __atomic_load_n(&own->refs, __ATOMIC_RELAXED) : 0;
+    if (up == 0) p9_client_walk_unhold(c, &h);
+    u32 after = h.fid;
+    u64 res2 = (u64)p9_session_n_reserved_slots(s);
+    u32 n2 = own ? __atomic_load_n(&own->refs, __ATOMIC_RELAXED) : 0;
+
+    int hrc2 = up == 0 ? p9_client_walk_hold(c, &h) : -1;
+    const u8 nm[] = {'h'};
+    const u8 *names[1] = { nm };
+    size_t lens[1] = { sizeof(nm) };
+    struct p9_qid q;
+    u16 nw = 0;
+    u32 held2 = h.fid, f = P9_NOFID;
+    int wrc = hrc2 == 0 ? p9_client_walk_held(c, &h, 0, &f, 1, names, lens, &nw, &q) : -1;
+    u32 spent = h.fid;
+    if (up == 0) p9_client_walk_unhold(c, &h);       // of a hold the walk used up
+    bool bound = wrc == 0 && p9_session_fid_bound(s, f);
+    bool share = false;
+    void *payer = wrc == 0 ? p9_session_fid_payer_for_test(s, f, &share) : NULL;
+    u64 res3 = (u64)p9_session_n_reserved_slots(s);
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(own != NULL, "premise: the test's Proc has a payer");
+    TEST_ASSERT(hrc == 0 && held != P9_NOFID, "held");
+    TEST_EXPECT_EQ(res1, 1ull, "one slot reserved");
+    TEST_EXPECT_EQ((u64)n1, (u64)n0 + 1ull, "and charged to the caller");
+    TEST_ASSERT(after == P9_NOFID && res2 == 0, "given back: nothing reserved");
+    TEST_EXPECT_EQ((u64)n2, (u64)n0, "and nothing charged");
+    TEST_ASSERT(hrc2 == 0 && wrc == 0 && nw == 1, "a walk into a second hold");
+    TEST_ASSERT(f == held2 && bound, "binds the number held");
+    TEST_ASSERT(payer == own, "still charged to the caller");
+    TEST_ASSERT(spent == P9_NOFID && res3 == 0, "and the hold is used up");
 }
 
 // fw_bounded, with a step while the walker waits: once it parks for progress,
-// another walk's reclaim pass is counted if `other_pass`, then `fid` is taken
-// back from the closer, whose signal wakes it. *waited: it parked.
-static bool fw_bounded_closer(u32 fid, bool other_pass, bool *started, bool *quiet,
-                              bool *waited) {
+// another walk's reclaim pass is counted if `other_pass`, then the slot in `held`
+// is given back, or with none `fid` is taken back from the closer. That step's
+// signal is all that wakes the walker. *waited: it parked.
+static bool fw_bounded_step(u32 fid, struct p9_walk_hold *held, bool other_pass,
+                            bool *started, bool *quiet, bool *waited) {
     struct p9_client *c = fx_client();
     g_fw_rc = 0x7fffffff;
     g_fw_fid = P9_NOFID;
@@ -8958,7 +9071,8 @@ static bool fw_bounded_closer(u32 fid, bool other_pass, bool *started, bool *qui
             c->reclaim_passes++;
             spin_unlock(&c->lock);
         }
-        p9_client_fid_unqueue(c, fid);
+        if (held) p9_client_walk_unhold(c, held);
+        else      p9_client_fid_unqueue(c, fid);
     }
     TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
     bool returned = test_dying_done(&g_fw);
@@ -8967,6 +9081,86 @@ static bool fw_bounded_closer(u32 fid, bool other_pass, bool *started, bool *qui
     *quiet = test_dying_done(&g_fw);
     if (*quiet) test_dying_reap(&g_fw);
     return returned;
+}
+
+// A walk at its limit waits for a slot a peer holds for a walk to come, and is
+// woken when the hold is given back unused (a mkdir the server refused).
+void test_9p_client_walk_unhold_wakes_a_waiter(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill(FULL_FID_USER - 1u) : 0;
+    struct p9_client *c = fx_client();
+    struct p9_session *s = &c->session;
+    // Of a user's class: one this thread took as the TCB no user's walk waits for.
+    struct p9_walk_hold h = { .fid = P9_NOFID, .exempt = false };
+    if (walked == FULL_FID_USER - 2u) {
+        spin_lock(&c->lock);
+        h.fid = p9_session_hold_slot(s, h.exempt);
+        spin_unlock(&c->lock);
+    }
+    const u32 held = h.fid;
+    enum p9_slot_room room = held != P9_NOFID ? p9_session_fid_room(s, false) : P9_SLOT_FREE;
+    bool started = false, quiet = true, waited = false;
+    bool returned = room == P9_SLOT_STAGED &&
+                    fw_bounded_step(P9_NOFID, &h, false, &started, &quiet, &waited);
+    int rc = returned ? g_fw_rc : 0x7fffffff;
+    u32 got = g_fw_fid;
+    if (quiet) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(held != P9_NOFID, "premise: the last slot below the boundary is held");
+    TEST_EXPECT_EQ((u64)room, (u64)P9_SLOT_STAGED, "premise: a user's walk is to wait for it");
+    TEST_ASSERT(started && waited, "the walk waits");
+    TEST_ASSERT(returned, "and returns once the hold is given back");
+    TEST_EXPECT_EQ((u64)(s64)rc, 0ull, "with a fid");
+    TEST_EXPECT_EQ((u64)got, (u64)held, "in the slot that was held");
+}
+
+static int g_dr_n;
+static void dying_reclaim(void *arg) {
+    (void)arg;
+    g_dr_n = dev9p_reclaim(fx_client(), NULL, /*exempt=*/false);
+}
+
+// A fid that leaves the table for its Tclunk is waited for by a walk at its limit.
+// One whose Tclunk was never sent, with no closer to take it, is waited for no
+// more: a dying caller's, on this bare client.
+void test_9p_client_unsent_clunk_is_not_waited_for(void) {
+    int up = full_fid_up();
+    struct p9_client *c = fx_client();
+    struct p9_session *s = &c->session;
+    const u8 nm[] = {'u'};
+    struct p9_qid q;
+    u32 f = P9_NOFID;
+    int wrc = up == 0 ? p9_client_walk_one(c, 0, &f, nm, sizeof(nm), &q) : -1;
+    s64 pk = wrc == 0 ? p9_client_dirfid_put(c, 0xD400, f, /*epoch=*/0) : 0x7fff;
+    if (up == 0) c->spoor_devno = ~0ull;   // a devno no Spoor carries: no image is this session's
+    struct p9_closer_stats st0, st1;
+    p9_closer_stats(&st0);
+    g_dr_n = -1;
+    p9_clunk_refused_quiet_for_test(true);
+    bool started = pk == -1 && !g_fw.proc &&
+                   test_dying_start(&g_fw, dying_reclaim, NULL, /*dead_now=*/true);
+    bool done = !started;
+    if (started) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+        done = test_dying_done(&g_fw);
+        if (done) test_dying_reap(&g_fw);
+    }
+    p9_clunk_refused_quiet_for_test(false);
+    p9_closer_stats(&st1);
+    u64 parked = (u64)p9_session_n_parked_fids(s);
+    u64 queued = (u64)p9_session_n_queued_fids(s, false);
+    bool bound = wrc == 0 && p9_session_fid_bound(s, f);
+    if (done) full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_EXPECT_EQ((u64)pk, (u64)-1ll, "premise: a fid parked");
+    TEST_ASSERT(started && done, "a dying thread's reclaim runs and ends");
+    TEST_EXPECT_EQ((u64)(s64)g_dr_n, 1ull, "it takes the fid out of the table");
+    TEST_EXPECT_EQ(parked, 0ull, "parked no more");
+    TEST_EXPECT_EQ(st1.live_refusals - st0.live_refusals, 1ull, "its Tclunk could not be sent");
+    TEST_ASSERT(bound, "so the fid is still bound");
+    TEST_EXPECT_EQ(queued, 0ull, "and no walk waits for it");
 }
 
 // A reclaim whose first pass hands a parked fid to the closer, as a close of a
@@ -9008,11 +9202,11 @@ void test_9p_client_full_fid_reclaim_one_pass_at_boundary(void) {
         started[i] = waited[i] = returned[i] = false;
         calls[i] = 0; passes[i] = 0;
         if (!quiet || walked != FULL_FID_USER - 1) continue;
-        pk[i] = p9_client_fid_park(c, x);
+        pk[i] = park_mark(c, x);
         g_rq_calls = 0; g_rq_fid = x; g_rq_report = report[i]; g_rq_qrc = 0x7fff;
         const u64 p0 = c->reclaim_passes;
         bool q = true;
-        returned[i] = pk[i] == 0 && fw_bounded_closer(x, other[i], &started[i], &q, &waited[i]);
+        returned[i] = pk[i] == 0 && fw_bounded_step(x, NULL, other[i], &started[i], &q, &waited[i]);
         quiet = q;
         rc[i] = returned[i] ? g_fw_rc : 0x7fffffff;
         calls[i] = g_rq_calls;
@@ -9065,8 +9259,7 @@ static int test_reclaim_nothing_new(void *arg, bool exempt) {
     u32 call = ++g_rn_calls;
     if (call == 1) {
         if (g_rn_park != P9_NOFID) {
-            g_rn_pk = p9_client_fid_park(c, g_rn_park);
-            p9_client_park_findable(c);
+            g_rn_pk = park_mark(c, g_rn_park);
         }
         return 0;
     }

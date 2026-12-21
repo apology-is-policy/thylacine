@@ -2267,7 +2267,6 @@ static int p9_client_init_storage(struct p9_client *c,
     // may run on non-zeroed storage -- the loopback tests stack/reuse clients).
     // Parked fids die with the session, so destroy has no wire teardown for it.
     for (size_t di = 0; di < sizeof(c->dirfid); di++) ((u8 *)&c->dirfid)[di] = 0;
-    spin_lock_init(&c->dirfid.lock);
     // No loss recorded yet (dev9p, vote M27); the same non-zeroed-storage rule.
     for (size_t li = 0; li < sizeof(c->wb_loss); li++) ((u8 *)&c->wb_loss)[li] = 0;
     spin_lock_init(&c->wb_loss.lock);
@@ -2415,9 +2414,10 @@ int p9_client_handshake(struct p9_client *c,
 // Path operations.
 // =============================================================================
 
-int p9_client_walk_room(struct p9_client *c) {
+int p9_client_walk_hold(struct p9_client *c, struct p9_walk_hold *h) {
+    h->fid = P9_NOFID;
     if (!c || c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
-    bool exempt = p9_client_caller_exempt();
+    const bool exempt = h->exempt = p9_client_caller_exempt();
     struct FidPayer *payer;
     int pe = client_caller_payer(&payer);
     if (pe != 0) return pe;
@@ -2427,21 +2427,37 @@ int p9_client_walk_room(struct p9_client *c) {
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
     if (payer && fid_payer_at_share(payer, !exempt)) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
     int e = client_await_walk_locked(c, exempt);
+    if (e != 0) CLIENT_UNLOCK_RET(c, e);
+    if (payer && fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
+    h->fid = p9_session_hold_slot(&c->session, exempt);
+    client_charge_settle_locked(c, h->fid, payer, !exempt);
+    e = h->fid == P9_NOFID ? -P9_E_IO : 0;
     client_unlock(c);
     return e;
 }
 
-int p9_client_walk(struct p9_client *c,
-                    u32 src_fid, u32 *new_fid,
-                    u16 nwname,
-                    const u8 *const *names, const size_t *name_lens,
-                    u16 *out_nwqid, struct p9_qid *out_qids) {
+void p9_client_walk_unhold(struct p9_client *c, struct p9_walk_hold *h) {
+    if (!c || c->magic != P9_CLIENT_MAGIC || h->fid == P9_NOFID) return;
+    client_lock(c);
+    if (p9_session_drop_held(&c->session, h->fid, h->exempt) == 0)
+        client_send_progress_signal(c);      // a walk waits for a slot like any other
+    client_unlock(c);
+    h->fid = P9_NOFID;
+}
+
+// A walk, into the slot `h` holds when there is one: that slot was waited for and
+// charged when it was taken.
+static int client_walk(struct p9_client *c, struct p9_walk_hold *h,
+                       u32 src_fid, u32 *new_fid,
+                       u16 nwname,
+                       const u8 *const *names, const size_t *name_lens,
+                       u16 *out_nwqid, struct p9_qid *out_qids) {
     if (!c || !new_fid) return -P9_E_INVAL;
     if (c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
     *new_fid = P9_NOFID;
-    bool exempt = p9_client_caller_exempt();
-    struct FidPayer *payer;
-    int pe = client_caller_payer(&payer);
+    bool exempt = h ? h->exempt : p9_client_caller_exempt();
+    struct FidPayer *payer = NULL;
+    int pe = h ? 0 : client_caller_payer(&payer);
     if (pe != 0) return pe;
     client_lock(c);
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
@@ -2449,16 +2465,19 @@ int p9_client_walk(struct p9_client *c,
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
     // The share first, before the table is read: it never waits (part 5).
     if (payer && fid_payer_at_share(payer, !exempt)) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
-    int te = client_await_walk_locked(c, exempt);
+    int te = h ? client_await_tag_locked(c) : client_await_walk_locked(c, exempt);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     if (payer && fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
     u32 nf = P9_NOFID;
-    int len = p9_session_send_walk(&c->session, c->out_buf,
-                                    c->out_buf_cap,
-                                    src_fid, exempt, &nf,
-                                    nwname, names, name_lens);
+    int len = h ? p9_session_send_walk_held(&c->session, c->out_buf, c->out_buf_cap,
+                                            src_fid, exempt, h->fid,
+                                            nwname, names, name_lens)
+                : p9_session_send_walk(&c->session, c->out_buf, c->out_buf_cap,
+                                       src_fid, exempt, &nf,
+                                       nwname, names, name_lens);
     client_charge_settle_locked(c, len < 0 ? P9_NOFID : nf, payer, !exempt);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
+    if (h) h->fid = P9_NOFID;       // the walk's slot from here on
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)len, &r);
     c->total_ops++;
@@ -2473,6 +2492,24 @@ int p9_client_walk(struct p9_client *c,
     }
     client_unlock(c);
     return 0;
+}
+
+int p9_client_walk(struct p9_client *c,
+                    u32 src_fid, u32 *new_fid,
+                    u16 nwname,
+                    const u8 *const *names, const size_t *name_lens,
+                    u16 *out_nwqid, struct p9_qid *out_qids) {
+    return client_walk(c, NULL, src_fid, new_fid, nwname, names, name_lens,
+                       out_nwqid, out_qids);
+}
+
+int p9_client_walk_held(struct p9_client *c, struct p9_walk_hold *h,
+                         u32 src_fid, u32 *new_fid,
+                         u16 nwname,
+                         const u8 *const *names, const size_t *name_lens,
+                         u16 *out_nwqid, struct p9_qid *out_qids) {
+    return client_walk(c, h, src_fid, new_fid, nwname, names, name_lens,
+                       out_nwqid, out_qids);
 }
 
 #ifdef KERNEL_TESTS
@@ -3321,17 +3358,6 @@ static int client_fid_handover(struct p9_client *c, u32 fid, enum p9_handover ho
     return r;
 }
 
-int p9_client_fid_park(struct p9_client *c, u32 fid) {
-    return client_fid_handover(c, fid, P9_HANDOVER_PARK, false);
-}
-
-void p9_client_park_findable(struct p9_client *c) {
-    if (!c || c->magic != P9_CLIENT_MAGIC) return;
-    client_lock(c);
-    p9_session_park_findable(&c->session);
-    client_unlock(c);
-}
-
 int p9_client_fid_keep(struct p9_client *c, u32 fid) {
     return client_fid_handover(c, fid, P9_HANDOVER_KEEP, false);
 }
@@ -3347,22 +3373,108 @@ void p9_client_fid_unqueue(struct p9_client *c, u32 fid) {
     client_unlock(c);
 }
 
-int p9_client_fid_adopt(struct p9_client *c, u32 fid) {
-    if (!c || c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
+// The parked directory fids (9p_client.h). P9_DIRFID_ENTRIES: no entry.
+static u32 dirfid_find_locked(const struct p9_client *c, u64 qid_path) {
+    u32 i = 0;
+    while (i < P9_DIRFID_ENTRIES &&
+           !(c->dirfid.e[i].valid && c->dirfid.e[i].qid_path == qid_path)) i++;
+    return i;
+}
+
+// Entry `i` leaves for its Tclunk, which a walk at its limit waits for from now.
+static u32 dirfid_out_locked(struct p9_client *c, u32 i, bool exempt) {
+    struct p9_dirfid_ent *e = &c->dirfid.e[i];
+    e->valid = false;
+    (void)p9_session_fid_handover(&c->session, e->fid, P9_HANDOVER_QUEUE, exempt);
+    return e->fid;
+}
+
+s64 p9_client_dirfid_take(struct p9_client *c, u64 qid_path, u64 epoch, s64 *clunk) {
+    *clunk = -1;
+    if (!c || c->magic != P9_CLIENT_MAGIC) return -1;
     struct FidPayer *payer = NULL;
     int pe = client_caller_payer(&payer);
     bool exempt = p9_client_caller_exempt();
+    s64 fid = -1;
     client_lock(c);
-    if (p9_session_fid_unpark(&c->session, fid) != 0) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
-    if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
-    if (pe != 0) CLIENT_UNLOCK_RET(c, pe);
-    if (payer) {
-        if (fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
-        if (p9_session_charge_bound(&c->session, fid, payer, !exempt) != 0)
+    u32 i = dirfid_find_locked(c, qid_path);
+    if (i == P9_DIRFID_ENTRIES) CLIENT_UNLOCK_RET(c, -1);
+    struct p9_dirfid_ent *e = &c->dirfid.e[i];
+    if (e->epoch != epoch) {
+        c->dirfid.drops++;
+        *clunk = (s64)dirfid_out_locked(c, i, exempt);
+    } else if (c->dead || pe != 0 || (payer && fid_payer_charge(payer, !exempt) != 0)) {
+        *clunk = (s64)dirfid_out_locked(c, i, exempt);
+    } else {
+        e->valid = false;
+        c->dirfid.takes++;
+        fid = (s64)e->fid;
+        (void)p9_session_fid_unpark(&c->session, e->fid);
+        if (payer && p9_session_charge_bound(&c->session, e->fid, payer, !exempt) != 0)
             fid_payer_uncharge(payer, !exempt);
     }
     client_unlock(c);
-    return 0;
+    return fid;
+}
+
+s64 p9_client_dirfid_put(struct p9_client *c, u64 qid_path, u32 fid, u64 epoch) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return (s64)fid;
+    bool exempt = p9_client_caller_exempt();
+    s64 clunk = -1;
+    client_lock(c);
+    struct p9_dirfid_cache *dc = &c->dirfid;
+    u32 i = dirfid_find_locked(c, qid_path);
+    if (i < P9_DIRFID_ENTRIES && dc->e[i].epoch == epoch) {
+        // Keep the resident (fids do not age), clunk the incoming.
+        dc->dedup_clunks++;
+        (void)p9_session_fid_handover(&c->session, fid, P9_HANDOVER_QUEUE, exempt);
+        CLIENT_UNLOCK_RET(c, (s64)fid);
+    }
+    if (p9_session_fid_handover(&c->session, fid, P9_HANDOVER_PARK, false) != 0)
+        CLIENT_UNLOCK_RET(c, (s64)fid);      // no bound fid of this session's
+    if (i < P9_DIRFID_ENTRIES) {
+        dc->drops++;                         // from before a forget: it gives way
+        clunk = (s64)dirfid_out_locked(c, i, exempt);
+    } else {
+        i = 0;
+        while (i < P9_DIRFID_ENTRIES && dc->e[i].valid) i++;
+        if (i == P9_DIRFID_ENTRIES) {
+            i = dc->hand;
+            dc->hand = (i + 1u) % P9_DIRFID_ENTRIES;
+            dc->evict_clunks++;
+            clunk = (s64)dirfid_out_locked(c, i, exempt);
+        }
+    }
+    dc->e[i] = (struct p9_dirfid_ent){
+        .qid_path = qid_path, .epoch = epoch, .fid = fid, .valid = true };
+    dc->donates++;
+    client_unlock(c);
+    return clunk;
+}
+
+s64 p9_client_dirfid_drop(struct p9_client *c, u64 qid_path) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return -1;
+    bool exempt = p9_client_caller_exempt();
+    s64 fid = -1;
+    client_lock(c);
+    u32 i = dirfid_find_locked(c, qid_path);
+    if (i < P9_DIRFID_ENTRIES) {
+        c->dirfid.drops++;
+        fid = (s64)dirfid_out_locked(c, i, exempt);
+    }
+    client_unlock(c);
+    return fid;
+}
+
+u32 p9_client_dirfid_drain(struct p9_client *c, u32 *fids, bool exempt) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return 0;
+    u32 n = 0;
+    client_lock(c);
+    for (u32 i = 0; i < P9_DIRFID_ENTRIES; i++)
+        if (c->dirfid.e[i].valid) fids[n++] = dirfid_out_locked(c, i, exempt);
+    c->dirfid.reclaims += n;
+    client_unlock(c);
+    return n;
 }
 
 void p9_client_set_orphan_sink(struct p9_client *c, p9_orphan_sink_fn fn,

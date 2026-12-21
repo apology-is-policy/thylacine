@@ -32,14 +32,14 @@ A walk past its Proc's fid share (FT-3a2, ARCH 21.12 part 5) is `-P9_E_MFILE` an
 the same way as `EMFILE` (24); `_Static_assert(P9_E_MFILE == T_E_MFILE)` pins it.
 
 The directory fids this Dev parks are the kernel's (FT-3a3, ARCH 21.12 part 7): `dev9p_close`
-marks the fid parked (`p9_client_fid_park`, which uncharges its walker) before `dirfid_put`, so a
-take after the put finds it marked, and reports it after (`p9_client_park_findable`), so a walk
-counts it only once a reclaim can find it; a bind-form resolve that re-issues one adopts it
-(`p9_client_fid_adopt`: charged to the resolving Proc, or, at its share, clunked so the RPC below
-answers `EMFILE`). `dev9p_reclaim(cl, owner, exempt)` empties the table, sends each Tclunk in the
-walk's class (one that cannot be sent goes to the closer), then evicts this session's idle images
-(`image_cache_reclaim_dev('9', cl->spoor_devno)`; `dev9p_attach_client` records the session's
-devno on the client). `Dev.handover` is `dev9p_handover`: once only the image cache holds an open
+enters and parks the fid in one step (`p9_client_dirfid_put`, which uncharges its walker); a
+bind-form resolve that re-issues one takes it (`p9_client_dirfid_take`: charged to the resolving
+Proc, or, at its share, clunked so the RPC below answers `EMFILE`). `dev9p_reclaim(cl, owner,
+exempt)` evicts this session's idle images first (`image_cache_reclaim_dev('9', cl->spoor_devno)`;
+`dev9p_attach_client` records the session's devno on the client), because closing one can park its
+base directory's fid, then empties the table and sends each Tclunk in the walk's class (one that
+cannot be sent goes to the closer; `dev9p_clunk_settle` takes back the mark of one that never will).
+Witness: `dev9p.reclaim_gives_back_a_kept_opens_directory`. `Dev.handover` is `dev9p_handover`: once only the image cache holds an open
 ([[sub-kernel-spoor]]'s keep, vote M110), every fid it holds is the kernel's (`p9_client_fid_keep`):
 its own, `co_rfid` and `co_kfid`, neither of which can be bound any more since binding takes a
 reference, and the run's base, `co_start`, whose reference becomes a keep (`co_start_kept`), so the
@@ -130,8 +130,7 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   `.job_waits_out_a_peer_flush`, `.job_drops_a_flush_that_retired_first`,
   `.job_reports_a_first_jobs_loss`, `.dying_last_close_of_a_root`.
 - A parked directory fid carries the Larder's epoch: a forget says an op with no owner
-  may have removed any directory, so `dirfid_take` clunks one from before it, and
-  `dirfid_put` lets a fresh fid replace it. Leg: `dev9p.dirfid_forget_outdates_parked`.
+  may have removed any directory, so a take clunks one from before it, and a put lets a fresh fid replace it. Leg: `dev9p.dirfid_forget_outdates_parked`.
 - A take names the taking Proc's principal, in decimal, in Tlock's `client_id`
   (`lock_client_id`; operator vote 38), so a limit on the server can count what one
   identity holds. The kernel composes it, so a Proc cannot spend another identity's
@@ -496,9 +495,10 @@ arms write-behind eligibility (end known = 0) on a loose+cacheable client.
 EEXIST for a name that exists, which a server honouring the flags would otherwise open; Stratum keys only the access
 mode and O_APPEND, and the Mac app adds O_EXCL itself, so neither answers differently today (M15 round 3, F11; test
 `dev9p.create_file` reads the flags); dir: Tmkdir → walk to
-the child → swap fids → lopen OREAD, with that walk's refusal asked for first
-(`p9_client_walk_room`: at the caller's fid share, or with the table full, nothing is made,
-where it had made the directory and answered EMFILE, so the retry read EEXIST; test
+the child → swap fids → lopen OREAD, with that walk's slot held first
+(`p9_client_walk_hold`: at the caller's fid share, or with the table full, nothing is made,
+where it had made the directory and answered EMFILE, so the retry read EEXIST; and no other
+walk can take the slot meanwhile; test
 `dev9p.create_dir_at_the_share_makes_nothing`)): on ANY failure arm it records
 `p->create_errno = rc` (#99 — read once by the create handler via
 `dev9p_create_errno`, clamped to the [-4095,-2] passthrough window) and
@@ -1064,9 +1064,9 @@ The binding lifetime rests on: every reader holds a Spoor ref, and
 
 ### The dir-fid cache mechanics (G2, table on the client)
 
-`dirfid_take` (exclusive: entry removed — one Spoor per live fid, I-11),
-`dirfid_put` (dedup keeps the resident, returns the incoming for the
-caller to clunk; overflow evicts round-robin via `hand`), `dirfid_drop`
+`p9_client_dirfid_take` (exclusive: entry removed — one Spoor per live fid, I-11),
+`p9_client_dirfid_put` (dedup keeps the resident, returns the incoming for the
+caller to clunk; overflow evicts round-robin via `hand`), `p9_client_dirfid_drop`
 (the reuse-hazard kill: create-at-reused-ino / rmdir / rename-replace
 victims MUST be clunked — a fresh walk re-resolving a reused qid.path must
 never be served a fid for the dead object). All returns are clunked by the

@@ -668,15 +668,15 @@ void test_p9_closer_kthread_close_hands_off_staged_run(void) {
 }
 
 // A dying thread's last close, with a holder that may never let go (a read-only
-// map's reference, or the image cache's keep): it can send nothing, and no last
-// reference is coming to hand the work on. So a closer lands the run and releases
-// the lock now, with the holder alive.
+// map's reference): it can send nothing, and no last reference is coming to hand
+// the work on. So a closer lands the run and releases the lock now, with the
+// holder alive.
 static void hc_close(void *arg) {
     (void)arg;
     g_wbc_crc = dev9p.fd_close(g_t1_spoor, true);
 }
 
-static void dying_last_close_held(bool keep) {
+void test_p9_closer_dying_last_close_with_holder(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     struct wbc w = {0};
@@ -698,7 +698,6 @@ static void dying_last_close_held(bool keep) {
                                     sizeof(pg), 0, pg, NULL);
         own0    = w.a->client->larder.page_own_installs;
         spoor_ref(w.f);            // the holder
-        if (keep) spoor_keep(w.f);
         g_t1_spoor = w.f;
         g_wbc_crc  = 1;
         started = test_dying_start(&g_wbc_thread, hc_close, NULL, /*dead_now=*/true);
@@ -717,8 +716,7 @@ static void dying_last_close_held(bool keep) {
         past = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
                                  sizeof(pg), 0, pg, NULL);
         spoor_clunk(w.f);          // the slot's
-        if (keep) spoor_unkeep(w.f);
-        else      spoor_clunk(w.f);
+        spoor_clunk(w.f);
         TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
@@ -747,8 +745,69 @@ static void dying_last_close_held(bool keep) {
     TEST_ASSERT(clunked, "the holder's drop clunked the fid");
 }
 
-void test_p9_closer_dying_last_close_with_holder(void)     { dying_last_close_held(false); }
-void test_p9_closer_dying_last_close_with_cache_keep(void) { dying_last_close_held(true); }
+// The same with the image cache's keep, which is no reference and counts as a
+// holder all the same. The cache takes no open that can stage (its keep would
+// outlive the holder's entry in the registry), so only a lock is owed.
+void test_p9_closer_dying_last_close_with_cache_keep(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), staging = true, plain = false, took = false, started = false;
+    struct Spoor *g = NULL;
+    u32 gfid = P9_NOFID, nlock0 = 0;
+    if (opened) {
+        staging = dev9p.content_versioned(w.f);
+        struct Spoor *nc = spoor_clone(w.root);
+        struct Walkqid *wq = nc ? dev9p.walk(w.root, nc, NULL, 0) : NULL;
+        if (wq)      { walkqid_free(wq); g = nc; }
+        else if (nc) { nc->aux = NULL; spoor_unref(nc); }
+    }
+    if (g) {
+        gfid   = ((struct dev9p_priv *)g->aux)->fid;
+        plain  = dev9p.content_versioned(g);
+        took   = dev9p.lock(g, SYS_FILE_LOCK_WR, 0, 0, NULL) == 0;
+        nlock0 = __atomic_load_n(&g_rec_a.nlock, __ATOMIC_ACQUIRE);
+        spoor_ref(g);              // the cache's
+        spoor_keep(g);
+        g_t1_spoor = g;
+        g_wbc_crc  = 1;
+        started = test_dying_start(&g_wbc_thread, hc_close, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+            test_dying_reap(&g_wbc_thread);
+        }
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rec_a.nlock, __ATOMIC_ACQUIRE) > nlock0);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct p9_closer_stats st = closer_now();
+    struct srv_rec rec = g_rec_a;   // with the keep alive
+    bool kept = false;
+    if (g) {
+        spoor_clunk(g);            // the slot's: the keep is the last hold
+        kept = p9_session_fid_bound(&w.a->client->session, gfid);
+        spoor_unkeep(g);
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, gfid));
+    }
+    bool clunked = g && srv_clunked(&g_rec_a, gfid);
+    if (opened) {
+        spoor_clunk(w.f);          // the file wbc_open staged: its own hand-off
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    wbc_end(&w);
+
+    TEST_ASSERT(opened, "a session");
+    TEST_ASSERT(!staging, "the cache takes no open that can stage");
+    TEST_ASSERT(plain, "it takes one that cannot");
+    TEST_ASSERT(took, "which has a lock");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_EXPECT_EQ((u64)(s64)g_wbc_crc, 0ull, "the close reports nothing lost");
+    TEST_EXPECT_EQ((u64)rec.nlock, (u64)nlock0 + 1, "a closer released the lock beside the keep");
+    TEST_EXPECT_EQ((u64)rec.lock_type, (u64)P9_LOCK_TYPE_UNLCK, "with an unlock");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "by a job");
+    TEST_ASSERT(!srv_clunked(&rec, gfid) && kept, "the keep keeps the fid");
+    TEST_ASSERT(clunked, "and its drop clunked it");
+}
 
 // That close's job fails: write() said those bytes were written and nobody reads
 // the latch from here on, so the job says so. The lock and the buffer still go.

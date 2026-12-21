@@ -427,8 +427,8 @@ walk-fresh (never-opened) DIRECTORY fids keyed by qid.path; ALL policy lives
 in dev9p.c:
 
 - **Consume** (`dev9p_walk_attrs`, bind form): when the Larder chain fully
-  serves and the leaf is a dir with a parked fid, `dirfid_take` REMOVES the
-  entry and the walked Spoor is minted from it -- no RPC. A perm_only leaf
+  serves and the leaf is a dir with a parked fid, `p9_client_dirfid_take` REMOVES
+  the entry, charges the fid to the walker and the walked Spoor is minted from it -- no RPC. A perm_only leaf
   serves this path (the new `leaf_perm_only` out-param on
   `larder_walk_serve`): the bind consumer reads only mode/uid/gid + the
   immutable qid fields, all fresh under a G3 downgrade; every other caller
@@ -627,8 +627,9 @@ as it fails on `poll: FAILSAFE`.
 **Invariants.** I-10: a take-back frees a tag the server never saw. I-11: a
 take-back restores exactly the binding the build removed, and `9p_client.tla`
 has no step for a send that never happened, so a take-back is a stutter. The
-slot reservation and flush are outside that model, which has no fid capacity
-and no Tflush; a late reply that binds is its ordinary Rwalk step. I-24: the
+slot a walk reserves is that model's walk itself (a number is taken at the send),
+and a flush is its abandon and its Rflush; the capacity is `fid_table.tla`'s
+(ARCH 21.12). A late reply that binds is its ordinary Rwalk step. I-24: the
 dying thread's hand-off never blocks. The closer adds one liveness assumption,
 that a closer runs, which `net_poll_teardown.tla` states as a `CloserSend`
 step under weak fairness.

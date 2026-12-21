@@ -346,7 +346,7 @@ void spoor_ref(struct Spoor *c);
 
 // Take a reference only while one is held: false once the count reached 0,
 // when the last holder's close is running (the storage stays valid until
-// that close returns). For a caller that finds c through a registry its
+// that close returns), or when only keeps are left (spoor_keep). For a caller that finds c through a registry its
 // close leaves, under the registry's lock (dev9p's holder registry).
 bool spoor_tryref(struct Spoor *c);
 
