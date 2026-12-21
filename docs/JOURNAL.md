@@ -22,6 +22,46 @@ needed the operator.
 
 
 ---
+## 2026-12-21 18:47Z to 19:17Z: the argument stood on the wrong leg
+
+The Stratum pool fix is still in full CI (d5ef992f, ci/eq-3, run 50872657230): 31 of 62
+jobs green, none red, at 19:15Z. Not landed. In the meantime (ex), branch ex, d67363f3.
+
+**The fix.** Five disks, two crashes, two disks gone: a commit's final and a later claim
+have one holder each, and two unread votes make a quorum for either. The pick now rules
+out a final beside a claim, a level or a reservation of its gen, and counts those that
+are no final by the tree they name. No format change: a final alone stamps its own gen in
+`ub_repair_log_root_gen`, and `sb/mount.c` already relied on it. Test
+`five_devices_two_crashes_and_two_gone_still_open`, four legs; two planted faults, each
+caught in the leg it was aimed at. An exhaustive search of five disks with two gone runs
+to its end: 557,102 states, none stuck; without the rule 14,328 are.
+
+**Three things I had written down were wrong, and a control caught each.**
+- *Why it is safe.* I had it rest on the level (the open puts the gen it takes on a
+  quorum before it claims), and meant to show that with a mutant without the level. The
+  mutant would not fail, and it cannot: a claim is written at g only while a quorum
+  holds g - 1, and a later open reads one of those disks and refuses if it is more than
+  one gen past the gen taken. That bound is a week older than the oldest format this
+  build opens, so pools of older builds are covered as well. The mutant is now a clean
+  config (`quorum_ex3_nolevel`, 59,251 states).
+- *What counting by tree is for.* I had written that it keeps an acknowledged commit. With
+  it off, the model ran to its end with nothing lost (620,212 states). It is there so that
+  an open can choose at all; off, `MountNotStuckGone` fails in 678 states.
+- *A relaxation nobody needed.* The first form also let a claim be mounted beside slots no
+  one can read, which vote 208 refuses. Within a pool's tolerance the case cannot come up.
+  Taken out of the code and both models.
+
+So nothing showed yet that the check for a lost commit could fail under a wrong rule.
+`quorum_ex3_claim_buggy` rules out the claim instead of the final and fails it at 6,195
+states.
+
+**A rule of mine I broke.** I stopped a run on the Pi with `kill $(pgrep -f ...)`. It
+matched only my own processes, and also the shell that ran it, so the old run lived on
+beside the new one until I stopped it by PID. By PID only.
+
+**Open.** (ex): the roster models with the rule, the review (running), its own CI. (ey):
+12 heavy configs timed and two without a verdict so far, 22 jobs of the old run to come.
+
 ## 2026-12-21 17:53Z to 18:33Z: a mutant of a program that no longer exists
 
 The Stratum pool fix is one commit, eb0a3ce5, in full CI (ci/eq-1, run 50870182674).
