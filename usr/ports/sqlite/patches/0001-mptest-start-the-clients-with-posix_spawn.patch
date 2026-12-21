@@ -1,0 +1,74 @@
+From: Michal Frdlik <noreply@example.invalid>
+Subject: [PATCH] mptest: start the clients with posix_spawn, not a shell
+
+mptester starts each client with system("<itself> ... &"). The device has no
+/bin/sh, so every client would fail to start and each script would wait for
+it until its timeout. The same argument list goes to posix_spawn instead.
+With no shell in between, the clients are mptester's own children, so it reaps
+those that have exited before it starts another.
+
+---
+diff -ruN a/mptest/mptest.c b/mptest/mptest.c
+--- a/mptest/mptest.c
++++ b/mptest/mptest.c
+@@ -40,6 +40,8 @@
+ # include <windows.h>
+ #else
+ # include <unistd.h>
++# include <spawn.h>
++# include <sys/wait.h>
+ #endif
+ #include <errno.h>
+ #include <stdlib.h>
+@@ -630,7 +632,39 @@
+   return SQLITE_OK;
+ }
+ 
++#if !defined(_WIN32)
+ /*
++** Start the client's command line, the one system("... &") would give a shell.
++** The clients are this process's own children, with no shell between: those
++** that have exited are reaped before another starts.
++*/
++static int spawnClient(int iClient){
++  extern char **environ;
++  char zClient[20], zTrace[20];
++  char *azArg[12];
++  int n = 0;
++  pid_t pid;
++  while( waitpid(-1, 0, WNOHANG)>0 ){}
++  sqlite3_snprintf(sizeof(zClient), zClient, "%d", iClient);
++  sqlite3_snprintf(sizeof(zTrace), zTrace, "%d", g.iTrace);
++  azArg[n++] = g.argv0;
++  azArg[n++] = (char*)g.zDbFile;
++  azArg[n++] = "--client";
++  azArg[n++] = zClient;
++  azArg[n++] = "--trace";
++  azArg[n++] = zTrace;
++  if( g.bSqlTrace ) azArg[n++] = "--sqltrace";
++  if( g.bSync ) azArg[n++] = "--sync";
++  if( g.zVfs ){
++    azArg[n++] = "--vfs";
++    azArg[n++] = (char*)g.zVfs;
++  }
++  azArg[n] = 0;
++  return posix_spawn(&pid, g.argv0, 0, 0, azArg, environ);
++}
++#endif
++
++/*
+ ** Start up a client process for iClient, if it is not already
+ ** running.  If the client is already running, then this routine
+ ** is a no-op.
+@@ -653,9 +687,8 @@
+     }
+     if( g.iTrace>=2 ) logMessage("system('%q')", zSys);
+ #if !defined(_WIN32)
+-    zSys = sqlite3_mprintf("%z &", zSys);
+-    rc = system(zSys);
+-    if( rc ) errorMessage("system() fails with error code %d", rc);
++    rc = spawnClient(iClient);
++    if( rc ) errorMessage("posix_spawn() fails with error code %d", rc);
+ #else
+     {
+       STARTUPINFOA startupInfo;

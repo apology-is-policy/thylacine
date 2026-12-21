@@ -19,8 +19,8 @@ device needs.
                 is a Python script (by its name, or by a #! line naming
                 Python), and every such test must be named, so an
                 interpreter-driven test upstream adds is refused, not dropped
-  --not-run NAME=REASON  a compiled meson test not translated (repeat), by
-                an operator decision the REASON names; the manifest records
+  --not-run NAME=REASON  a compiled test not translated (repeat), by an
+                operator decision the REASON names; the manifest records
                 both. An interpreter-driven test takes --skip instead.
   --lib NAME    the library's name, for the verdict line
   --map H=D     a host directory and where it sits on the device (repeat;
@@ -459,6 +459,19 @@ def depends_staged(name, depends, outputs, stage, mapper):
                     " it by a name its command and env do not carry)")
 
 
+def not_run_of(args):
+    """--not-run, as {name: reason}."""
+    not_run = {}
+    for nr in args.not_run:
+        nname, sep, reason = nr.partition("=")
+        if not sep or not nname or not reason.strip() or "\n" in reason:
+            die(f"--not-run {nr!r}: give NAME=REASON, the reason on one line")
+        if nname in not_run or nname in args.skip:
+            die(f"--not-run {nname!r} is named twice")
+        not_run[nname] = reason.strip()
+    return not_run
+
+
 def meson_list(args, mapper):
     """The meson test list as device tests and their stage entries; and the skipped names."""
     if not args.meson_build or not args.meson_source:
@@ -472,14 +485,7 @@ def meson_list(args, mapper):
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
         die(f"test names {dup} repeat (meson tells them apart by suite; the manifest cannot)")
-    not_run = {}
-    for nr in args.not_run:
-        nname, sep, reason = nr.partition("=")
-        if not sep or not nname or not reason.strip() or "\n" in reason:
-            die(f"--not-run {nr!r}: give NAME=REASON, the reason on one line")
-        if nname in not_run or nname in args.skip:
-            die(f"--not-run {nname!r} is named twice")
-        not_run[nname] = reason.strip()
+    not_run = not_run_of(args)
     unknown = sorted((set(args.skip) | set(not_run)) - set(names))
     if unknown:
         die(f"--skip/--not-run {unknown}: no such test")
@@ -579,12 +585,19 @@ def main():
     mapper = Mapper(args.map)
     skipped, not_ran = [], []
     if args.json:
-        if args.skip or args.not_run:
-            die("--skip and --not-run are for a meson list")
+        if args.skip:
+            die("--skip is for a meson list")
         dump = json.load(open(args.json))
         if not dump.get("tests"):
             die(f"{args.json} lists no tests")
-        translated = [translate(t, args, mapper) for t in dump["tests"]]
+        not_run = not_run_of(args)
+        unknown = sorted(set(not_run) - {t["name"] for t in dump["tests"]})
+        if unknown:
+            die(f"--not-run {unknown}: no such test")
+        translated = [translate(t, args, mapper) for t in dump["tests"]
+                      if t["name"] not in not_run]
+        not_ran = [(t["name"], not_run[t["name"]]) for t in dump["tests"]
+                   if t["name"] in not_run]
     else:
         translated, skipped, not_ran = meson_list(args, mapper)
     tests, stage = [], {}
