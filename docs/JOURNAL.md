@@ -22,6 +22,37 @@ needed the operator.
 
 
 ---
+## 2026-12-21 22:36Z to 22:59Z: a proof that a line was redundant, and the replay that refuted it
+
+**Six planted faults that no test saw.** Fourteen faults went into Stratum's (ex) fix one at a time; eight
+turned a test red. One of the other six was the scan's refusal check looking two generations above its
+answer. I wrote down why the second step was redundant: a commit there needs a quorum that confirmed the
+generation below, and those slots already make the scan refuse. Before deleting the line I had the replay
+(`iw/ex-r4/m10.cc`, Stratum private) say what each extra refusal would have answered instead. In three sets
+it was a pool below an acknowledged claim. What the proof left out was the fix's own other rule: a final cut
+by another roster's claim counts for nothing, also when a dead open has since put it on a quorum and claimed
+above it. The line stays, and that history is a test
+(`sync_multi_a_claim_made_on_a_cut_final_is_never_passed_over`, red without the line).
+
+The other five: four were two conditions written twice, now one predicate (`sync_ub_cuts`) with a test for
+each half that matters; the last, which skips a content none of the pool's own devices holds, changes no
+answer in the replay but also keeps a 64-entry array in bounds. Its comment says that now.
+
+**Writing the reference found a defect.** The new field that names the devices beside a pool is read by every
+open on that pool handle. A session that adds such a device makes it a slot, and the next open handed its scan
+the same device twice, which it refuses: that pool handle never opened again. Fixed and tested
+(`sync_multi_a_device_beside_the_pool_is_a_slot_once_added`). Nothing outside the tests calls the scan yet.
+
+**Two mistakes of mine in the checking.** A shorter list of tests for a second round of faults left out the
+tests that catch two of them, which read as two holes; one was the list, the other was real and got a test.
+And a time limit cut a run off with a fault still in the Pi's copy of `sync.c`; it was put back before the
+next build, and the script for single faults now restores the file however it ends.
+
+State: `deac6e79` on the private branch; test_sync_multi, test_sync and test_sb 316 of 316 at `ba8c865b`, the
+test added since run alone. Open: review round 4, 97 short model configurations (six verdicts so far, all
+as expected), the 31 long ones, CI, landing.
+
+---
 ## 2026-12-21 22:13Z to 22:33Z: a sentence in the fix was false one gen higher
 
 **(dq) landed** on Stratum's `main` as `314e502f`: three readers pause each turn under ThreadSanitizer, so
