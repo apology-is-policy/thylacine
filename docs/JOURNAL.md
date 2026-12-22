@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 09:38Z-10:33Z): two of the draft's new readings had four more faults; the slow tests were waiting for the disk
+
+- **The self-test had not been slow, it had been waiting.** Four workers got 4% of a processor each on a machine half idle. A sample of one showed it in `open`, `write` and `unlink`: each case plants a small tree, and
+  the disk was busy with another agent's storage tests and Spotlight. A 64 MB RAM disk for `TMPDIR` took one slice from 85 s to 6 s with the same answers; the whole self-test is two minutes now, four processes wide.
+- **This morning's patch, read again.** S29-288's reading (a cast that an argument completes, `RD(volatile u32, q)`) was read once more and then attacked with 226 shapes, each asked of clang. It had:
+  - **S29-290:** its limit of 200 expansions was shared by the whole file, so the 201st harmless call of a file counted as an access. One call each now.
+  - **S29-291:** it laid the whole statement out again for each call in it: a table of 800 took 8 s. It reads the element of the list the call stands in: 2.5 s, the rest an older walk back over the list.
+  - **S29-292:** one access counted twice where a cast, a call or an atomic stood in an argument of such a call. My first fix covered one form of it; 18 of 53 further shapes still counted twice. The rule that covers all: each
+    character of an expansion remembers which text it came from, and what stands whole in one text is read there.
+- **S29-294, in the patch of 09:15:** `#define BT AT` over `#define AT [0]->a` hid the access that `AT` itself shows. The function answered "is there more after the indices"; the question was "does an arrow follow". Asking
+  that also ended two false alarms (`ga[0] != 0` and `ga[0]++` through a macro) and put `*ga[0] + 1` where clang puts it.
+- **S29-293 is listed, not fixed.** `#define UART base[0]`, `UART[6]`, base an array of pointers to volatile: no text leg reads it, in the installed gate either; the clang leg refuses it where a build compiles it. Reading it
+  means a new kind of dependency in the oldest part of the reader, for a form the tree does not hold, on a day on which two new readings brought four faults. The docstring says so, and names three more limits found today.
+- **A runner of mine reported nothing and exited 0.** `xargs -I` on macOS refuses a long command, so no shard started; the summary was all blanks. It fails now unless every case ran.
+- **Planted faults:** 983 by rule on this draft. 666 told (468 of 968 this morning), 140 run and told by nothing yet, 177 still to run or to run again on changed lines. 70 shapes that alone told one were owed rows: 67 have them, three are not C and need twins.
+- **Where it stands (10:33Z).** Nothing installed (gate fin39g), nothing pushed. Draft: whole md5 206e3e15, code f5907044. Self-test on the same code: 4,353 cases, 0 failed; 67 more rows were added after it and pass on their own. Against the draft of 09:42 over some 4,880 shapes 36 answers changed, all in shapes written
+  today, all wanted. The kernel tree had 0 errors on the draft of 09:42; it has not been run on this one.
+
 ## 2026-12-22 (corona, 09:03Z-09:30Z): giving a test a valid shape found an everyday register macro the gate cannot read
 
 - **The comparison that had hung came back.** 4,541 shapes, the draft of 08:25 against the fixed one: 23 answers changed, all 23 wanted (ten of them shapes that never ended before).
