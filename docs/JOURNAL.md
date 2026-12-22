@@ -22,6 +22,31 @@ needed the operator.
 
 
 ---
+## 2026-12-22 03:27Z to 03:53Z: the orphan at the head of the queue
+
+**Stratum's (fb), an open file that outlives its last name, has its review fixes written (branch fb, 4b612de1, not
+landed).** The review had found that one leftover file whose free fails hides every leftover past the first 64, so a
+nearly full pool says "no space" with space there to take.
+
+- **The cause was one list doing two jobs.** It held what a scan of the records met and also what a failed free put
+  back, and the scan went on only once the list was empty. One entry that never goes keeps it from ever being empty.
+  Now there are two parts: what a scan met comes first, what stayed comes after, and a sweep tries each once. A small
+  model, `specs/left_list.tla`, says what a sweep that frees nothing may claim.
+- **A bound had to stay, and it counts something else.** The first plan let a full sweep go on until nothing was left.
+  But every free the pool refuses costs a commit first, so a thousand that cannot go would cost a thousand commits for
+  one create. It now ends after 64 that stayed, and the next op goes on past them.
+- **A fix that would have made a slow pool slower.** The small sweep after each create also retried the one that stays,
+  with a commit each time. It may now commit for an orphan once. My first version allowed it none at all.
+- **A wrong reading, caught by looking at the test.** With that first version a new test still found 53 of 100 orphans,
+  and I took the missing commit for the reason. The files the test itself had made had taken the freed numbers. The
+  code was right in both versions; the check now asks whether the number is still an orphan.
+- **Tests ran on the Pi.** The Mac was aux's, so libsodium went into a directory of its own there and the suites run in
+  seconds. 632 of 633 tests of the five suites it touches passed; the last one gave a name to an anonymous file after a
+  remount, which the review's F5 now refuses, and it says so now.
+
+Open: a test with a really full pool and a file too big to free, the model's mutants, the planted faults, the
+sanitizers and a second review.
+
 ## 2026-12-22 03:00Z to 03:25Z: one missing vote, and then the other one
 
 **Stratum's (fa) has its review fixes (branch fa, ce5b5a94, not landed), and they closed two older wrong mounts.** The
