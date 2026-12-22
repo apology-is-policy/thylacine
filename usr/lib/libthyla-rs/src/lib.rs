@@ -623,10 +623,17 @@ pub const T_SPAWN_EXT_ENV: u32 = 1 << 2;
 // T_SPAWN_EXT_ACCOUNT: a TSpawnExtAccount names the memory account the child is born
 // under, by a control handle of the spawner's, after every lower tail whose bit is set.
 pub const T_SPAWN_EXT_ACCOUNT: u32 = 1 << 3;
+// T_SPAWN_EXT_ROOT: a TSpawnExtRoot names the child's root, a directory the spawner holds
+// open for reading, or none, after every lower tail whose bit is set. Not with
+// T_SPAWN_EXT_CWD: the child starts at its own "/".
+pub const T_SPAWN_EXT_ROOT: u32 = 1 << 4;
 // Every bit the kernel knows (mirror SPAWN_EXT_FLAGS_ALL); a bit outside it is
 // refused with -1. tools/check-spawn-args-mirrors.py holds the members and this
 // mask to the kernel's.
-pub const T_SPAWN_EXT_FLAGS_ALL: u32 = T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT;
+pub const T_SPAWN_EXT_FLAGS_ALL: u32 = T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT | T_SPAWN_EXT_ROOT;
+// No root: the child finds nothing by path, and no file can become code in it or in what
+// descends from it.
+pub const T_SPAWN_ROOT_NONE: u32 = 1 << 0;
 
 /// The T_SPAWN_EXT_CWD tail, directly after the record (mirror
 /// `struct sys_spawn_ext_cwd`; tools/check-spawn-args-mirrors.py compares them).
@@ -673,6 +680,16 @@ pub struct TSpawnExtAccount {
 const _: () = assert!(core::mem::size_of::<TSpawnExtAccount>() == 16);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtAccount, account_flags) == 4);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtAccount, incarnation) == 8);
+
+/// The T_SPAWN_EXT_ROOT tail (mirror `struct sys_spawn_ext_root`;
+/// tools/check-spawn-args-mirrors.py compares the two).
+#[repr(C)]
+pub struct TSpawnExtRoot {
+    pub root_fd: u32,       // 0 with T_SPAWN_ROOT_NONE
+    pub root_flags: u32,    // T_SPAWN_ROOT_NONE or 0
+}
+const _: () = assert!(core::mem::size_of::<TSpawnExtRoot>() == 8);
+const _: () = assert!(core::mem::offset_of!(TSpawnExtRoot, root_flags) == 4);
 
 // VIVARIUM V-1b: pheno_flags bits (mirror SPAWN_PHENO_* in the kernel header).
 pub const T_SPAWN_PHENO_LINUX: u32 = 1 << 0;

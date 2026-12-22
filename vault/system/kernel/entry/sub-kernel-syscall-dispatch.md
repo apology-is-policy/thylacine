@@ -11,6 +11,7 @@ code:
   - tools/check-arg-width.py
   - kernel/test/test_spawn_cwd.c
   - kernel/test/test_spawn_env.c
+  - kernel/test/test_spawn_root.c
   - kernel/test/test_sys_spawn_full_argv.c
   - kernel/test/test_exec_namespace.c
 audit: hard
@@ -918,6 +919,20 @@ just before the entry, as `T_E_BADF` when it is absent or another kind, and hold
 the entry, so the child is born under that account and receives no handle to it. The tail
 carries the account and no authority beyond naming one the caller already controls
 ([[sub-kernel-accounts]]).
+
+**The spawn's root tail (`SPAWN_EXT_ROOT`; `docs/BROWSER-IPC-DESIGN.md` 10).** The handler reads it
+after every lower tail and resolves the directory last, holding it across the entry: `T_E_BADF`
+for no handle or no read right, `T_E_NOTDIR` for a file, `T_E_INVAL` for a `root_fd` beside
+`SPAWN_ROOT_NONE`. The entry refuses it together with a cwd (`T_E_INVAL`), because a cwd is
+resolved in the spawner's namespace. The program is resolved there too, before the child
+exists. The thunk then sets the child's own clone: `territory_chroot` and "/" as the cwd for
+a directory, `territory_drop_root` for none ([[sub-kernel-territory]]), both before exec, so an
+interpreter is looked up in the child's namespace.
+
+**A lookup by path without a root is `T_E_NOENT`** in every native call and in the
+phenotype's unlink; a `FROM_ROOT` directory argument of rename and unlink gets it from
+`sys_no_dir`. The older spawn calls answer -1 to every refusal, this one included. Tests:
+`spawn_root.*`, whose `no_path_resolves` runs each call with a root and then without.
 
 ### The identity cape: one admission rule per word, a stamp before publication, two inners (2026-09-23)
 
@@ -2079,7 +2094,7 @@ cores, with a readable descriptor reaching the `may_back_mapping` floor as the
 control), the window check
 (`mmap_fixed_window`: `[EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP]`), the
 vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a mount not marked
-`MNOEXEC`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
+`MNOEXEC` AND a namespace that was not born without a root, `territory_no_code`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
 B-1a' range detach, whose refusal set is the munmap gate's). The prot word
 passes straight through: a `_Static_assert` pins `BURROW_PROT_*` equal to
 `VIV_PROT_*`. One answer does not: the cores refuse an unvouched exec map with

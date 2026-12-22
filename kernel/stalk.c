@@ -810,7 +810,7 @@ static int stalk_expand_link(struct Proc *p, struct stalk_expand **exp,
             // for the rest of the resolution (later absolute targets reuse
             // it), released at stalk_expand_free.
             ex->owned_base = territory_root_ref(p->territory);
-            if (!ex->owned_base) { *errp = T_E_IO; return -1; }
+            if (!ex->owned_base) { *errp = T_E_NOENT; return -1; }
         }
         *basep = ex->owned_base;
         if (nm) nm->base = 0;          // the Territory root names itself ""

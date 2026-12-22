@@ -3569,7 +3569,20 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 // descendant of the spawner's account, so the child's budget can only be narrower.
 // docs/SHARED-MEMORY-ACCOUNTING.md section 13.
 #define SPAWN_EXT_ACCOUNT            (1u << 3)
-#define SPAWN_EXT_FLAGS_ALL          (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT)
+// SPAWN_EXT_ROOT: a struct sys_spawn_ext_root names the child's root: a directory the
+// spawner holds open for reading, or none. The child is born with the mounts that can be
+// reached from there and with "/" as its cwd. The program is looked up in the spawner's
+// namespace, its interpreter, if it names one, in the child's. Refused before any child
+// exists: -T_E_BADF for no such handle, -T_E_NOTDIR, -T_E_INVAL together with
+// SPAWN_EXT_CWD or for a root_fd beside SPAWN_ROOT_NONE. Ungated: the child can only end
+// up with less than the spawner has. docs/BROWSER-IPC-DESIGN.md section 10.
+#define SPAWN_EXT_ROOT               (1u << 4)
+#define SPAWN_EXT_FLAGS_ALL          (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT | SPAWN_EXT_ROOT)
+
+// sys_spawn_ext_root.root_flags: no root. Every lookup by path is ENOENT, and neither the
+// child nor what descends from it can turn a file into code, whatever it opens later.
+#define SPAWN_ROOT_NONE              (1u << 0)
+#define SPAWN_ROOT_FLAGS_ALL         (SPAWN_ROOT_NONE)
 
 // SYS_SPAWN_FULL_ARGV hardware-allowance descriptor (Menagerie build-arc step
 // 5). The warden fills this in user memory and points sys_spawn_args.
@@ -4515,6 +4528,21 @@ _Static_assert(__builtin_offsetof(struct sys_spawn_ext_account, account_h) == 0,
 _Static_assert(__builtin_offsetof(struct sys_spawn_ext_account, account_flags) == 4,
                "sys_spawn_ext_account.account_flags at ABI offset 4");
 
+// The SPAWN_EXT_ROOT tail, after every lower tail whose bit is set, else directly after
+// the record.
+struct sys_spawn_ext_root {
+    u32 root_fd;        // the spawner's handle; 0 with SPAWN_ROOT_NONE
+    u32 root_flags;     // SPAWN_ROOT_*; another bit -> -1, the unknown-bits rule
+};
+_Static_assert(sizeof(struct sys_spawn_ext_root) == 8,
+               "struct sys_spawn_ext_root is a SYS_SPAWN_FULL_ARGV ABI type -- "
+               "8 bytes, no implicit padding; tools/check-spawn-args-mirrors.py "
+               "compares its mirrors with it.");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_root, root_fd) == 0,
+               "sys_spawn_ext_root.root_fd at ABI offset 0");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_root, root_flags) == 4,
+               "sys_spawn_ext_root.root_flags at ABI offset 4");
+
 struct exception_context;
 
 // Dispatch entry called from arch/arm64/exception.c::exception_sync_lower_el
@@ -4688,7 +4716,7 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account);
+        struct MemoryAccount *account, bool root_set, struct Spoor *root);
 int sys_spawn_full_argv_debug_for_proc(struct Proc *p,
         const char *name, size_t name_len,
         const char *argv_data, u32 argv_data_len, u32 argc,

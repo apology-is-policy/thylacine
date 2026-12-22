@@ -214,6 +214,7 @@ set(KERNEL_TEST_SRCS
     test/test_birth_hold.c
     test/test_spawn_cwd.c
     test/test_spawn_env.c
+    test/test_spawn_root.c
     test/test_cons.c
     test/test_devctl.c
     test/test_devdev.c

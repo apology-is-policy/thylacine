@@ -1427,49 +1427,12 @@ void handle_put(struct Handle *h) {
     h->obj    = NULL;
 }
 
-// A spawn's endowment: the slot's Spoor, with its reference and a descriptor's
-// count taken in one hold, so no peer's close between them can be the last. The
-// count stands until the child's table holds the file (ARCH 9.6.11). A slot of
-// any other kind answers -1, as a bad index does.
-int handle_endow_spoor(struct Proc *p, hidx_t h, struct Spoor **out,
-                       rights_t *rights_out) {
-    if (!p || p->magic != PROC_MAGIC || !p->handles) return -1;
-    if (h < 0 || h >= PROC_HANDLE_MAX) return -1;
-    struct HandleTable *t = p->handles;
-    table_lock(t);
-    struct Handle *slot = &t->slots[h];
-    if (slot->magic != HANDLE_MAGIC || slot->kind != KOBJ_SPOOR) {
-        spin_unlock(&t->lock);
-        return -1;
-    }
-    handle_acquire_obj(KOBJ_SPOOR, slot->obj);
-    handle_fd_count(KOBJ_SPOOR, slot->obj);
-    *out        = (struct Spoor *)slot->obj;
-    *rights_out = slot->rights;
-    spin_unlock(&t->lock);
-    return 0;
-}
-
-// An endowment no table took: a descriptor's close, then its reference.
-void handle_endow_drop(struct Proc *p, struct Spoor *c) {
-    (void)handle_fd_drop(p->handles, KOBJ_SPOOR, c, /*heard=*/false);
-    spoor_clunk(c);
-}
-
-void handle_snapshot_spoor(struct Handle *out, struct Spoor *sp) {
-    handle_acquire_obj(KOBJ_SPOOR, sp);
-    out->magic  = HANDLE_MAGIC;
-    out->kind   = KOBJ_SPOOR;
-    out->rights = RIGHT_READ;
-    out->obj    = sp;
-}
-
-// May a SECOND handle be made to name this slot's object? Both callers create
+// May a SECOND handle be made to name this slot's object? Every caller creates
 // exactly that -- `handle_dup` a second slot in the SAME table, the LINEAGE
-// L-3c fork copy a slot in ANOTHER Proc's table -- so both ask the identical
-// question and must not answer it differently. That is why this is one
-// predicate rather than two lists: a kind admitted here is admitted to both,
-// and a kind added to `enum kobj_kind` is refused by both until someone
+// L-3c fork copy and a spawn's endowment a slot in ANOTHER Proc's table -- so all
+// ask the identical question and must not answer it differently. That is why this
+// is one predicate rather than three lists: a kind admitted here is admitted to
+// all, and a kind added to `enum kobj_kind` is refused by all until someone
 // deliberately classifies it.
 //
 // Caller holds the slot's table lock (the fields are read, not copied first).
@@ -1496,6 +1459,48 @@ static bool handle_slot_may_alias(const struct Handle *s) {
         return false;
 
     return true;
+}
+
+// A spawn's endowment: the slot's Spoor, with its reference and a descriptor's
+// count taken in one hold, so no peer's close between them can be the last. The
+// count stands until the child's table holds the file (ARCH 9.6.11). A slot of
+// any other kind answers -1, as a bad index does. The child's slot is a second one for
+// the file, so what dup and fork refuse is refused here: -T_E_OPNOTSUPP.
+int handle_endow_spoor(struct Proc *p, hidx_t h, struct Spoor **out,
+                       rights_t *rights_out) {
+    if (!p || p->magic != PROC_MAGIC || !p->handles) return -1;
+    if (h < 0 || h >= PROC_HANDLE_MAX) return -1;
+    struct HandleTable *t = p->handles;
+    table_lock(t);
+    struct Handle *slot = &t->slots[h];
+    if (slot->magic != HANDLE_MAGIC || slot->kind != KOBJ_SPOOR) {
+        spin_unlock(&t->lock);
+        return -1;
+    }
+    if (!handle_slot_may_alias(slot)) {
+        spin_unlock(&t->lock);
+        return -T_E_OPNOTSUPP;
+    }
+    handle_acquire_obj(KOBJ_SPOOR, slot->obj);
+    handle_fd_count(KOBJ_SPOOR, slot->obj);
+    *out        = (struct Spoor *)slot->obj;
+    *rights_out = slot->rights;
+    spin_unlock(&t->lock);
+    return 0;
+}
+
+// An endowment no table took: a descriptor's close, then its reference.
+void handle_endow_drop(struct Proc *p, struct Spoor *c) {
+    (void)handle_fd_drop(p->handles, KOBJ_SPOOR, c, /*heard=*/false);
+    spoor_clunk(c);
+}
+
+void handle_snapshot_spoor(struct Handle *out, struct Spoor *sp) {
+    handle_acquire_obj(KOBJ_SPOOR, sp);
+    out->magic  = HANDLE_MAGIC;
+    out->kind   = KOBJ_SPOOR;
+    out->rights = RIGHT_READ;
+    out->obj    = sp;
 }
 
 #ifdef KERNEL_TESTS

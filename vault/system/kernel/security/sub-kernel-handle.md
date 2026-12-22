@@ -441,7 +441,9 @@ invalid / not-found, and -T_E_MFILE where an installer finds the table full.
 `handle_endow_spoor` takes the slot's reference and a count in one table-lock hold, so no
 peer's close between them can be the last. The count stands until the child's slot takes
 over, and `handle_endow_drop` closes one no table took. Leg:
-`filelock.endowment_is_a_descriptor`.
+`filelock.endowment_is_a_descriptor`. It asks `handle_slot_may_alias`, as dup and fork do,
+so a `/srv` file is not passed on: `T_E_OPNOTSUPP` (`handles.tla` `SrvHandlesAtOrigin`; leg
+`spawn_root.a_service_file_stays`).
 
 ## Concurrency
 
@@ -532,9 +534,9 @@ is deferred.
 - **I-6** (rights monotonic reduction) — `(new_rights & parent->rights) !=
   new_rights` rejects, the runtime form of `RightsCeiling`.
 - **I-4** (a handle crosses only at birth, or by offer and claim) — the birth
-  half is spawn's endowment and fork's table copy. The other half is voted
-  (2026-12-22, `docs/BROWSER-IPC-DESIGN.md`) and not built, so it is enforced by
-  *absence*: no syscall offers, claims or places a handle.
+  half is spawn's endowment and fork's table copy. The other half is
+  [[sub-kernel-mycelium]]'s, which installs a claimed group here
+  (`handle_install_group_locked`) in the claimer's own table.
 
 None of the three has a registry note yet; the sweep this dossier belongs to
 is what unblocks minting them.

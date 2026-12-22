@@ -493,8 +493,11 @@ the spawner holds open, or none.
 - The child is born with that directory as its root. Mounts that cannot be reached
   from it are dropped, by the rule `SYS_CHROOT` already has (ARCH 9.6.10).
 - With "none", the child has no root and every lookup by path fails. The callers of
-  `territory_root_ref` that resolve a path already refuse a missing root, but with
-  three different answers (-1, `EINVAL`, `ENOENT`); they become `ENOENT`.
+  `territory_root_ref` that resolve a path already refused a missing root, but with
+  four different answers (-1, `EINVAL`, `EBADF`, `EIO`); they are all `ENOENT` now.
+- Either way it stands at "/". The spawner's working directory is a name in the
+  spawner's tree and means nothing in another.
+- With "none", no file can become code either (10.1).
 - The program itself is looked up in the spawner's namespace, before the child exists.
 - It needs no permission: the child can only end up with less than the spawner has.
 
@@ -512,7 +515,51 @@ kernel change and would be enough for a decoder we wrote. But the parent cannot 
 happened, and `docs/BROWSER-DESIGN.md` 8.3 promises confinement by construction and not
 by the child's good behaviour.
 
-### 10.1 The decoder
+### 10.1 No code but its own
+
+*Not voted yet. It is the strict choice, and it can be loosened later without breaking a
+program; the other direction could not.*
+
+A file may be mapped as code, or run, when its device serves real files and no mount in
+the caller's namespace marks it `noexec` (ARCH 6.5). A child without a root has no mounts,
+so nothing marks anything for it. The decoder is handed exactly the file an attacker chose:
+once taken over, it could map that picture as code and run it, though the user's
+namespace may forbid it. A later mount or root would not help, because the child
+makes those itself. It can even serve itself a file system over two pipes.
+
+So a namespace that lost its root this way refuses every file as code, for good, and
+whatever is started from it refuses too. The program it was given runs, and `CAP_JIT` still
+means what it meant. A program that needs an interpreter or a loadable library does not start
+without a root; give it a directory that has them.
+
+Unmounting still lifts a `noexec` mark for a process that has a root. That is
+documented (`territory.h`) and unchanged: there the mark is a default and not a lock.
+
+### 10.2 The tail
+
+`SPAWN_EXT_ROOT` is bit 4 of `ext_flags`. Its tail is 8 bytes, after the lower ones:
+
+| Field | Meaning |
+|---|---|
+| `root_fd` (32 bits) | A directory of the spawner's, open for reading; 0 with `SPAWN_ROOT_NONE` |
+| `root_flags` (32 bits) | `SPAWN_ROOT_NONE` (bit 0), or 0 |
+
+All refusals come before a child exists:
+
+| Error | When |
+|---|---|
+| `EBADF` | No such handle, no read right, or not a file |
+| `ENOTDIR` | It is not a directory |
+| `EINVAL` | A `root_fd` together with `SPAWN_ROOT_NONE`, or `SPAWN_EXT_CWD` as well |
+| -1 | An unknown flag, as for every tail |
+
+A working directory in the new tree could be allowed later. Today `SPAWN_EXT_CWD` is resolved
+in the spawner's namespace, so with another root it would name the wrong place.
+
+A spawn also refuses, with `EOPNOTSUPP`, to pass on a `/srv` connection, as `dup` and
+`fork` do: the service would see the parent while the child speaks.
+
+### 10.3 The decoder
 
 `view` today opens the picture, decodes it, connects to Halcyon and places the result,
 all in one process with the user's whole namespace. It becomes two:

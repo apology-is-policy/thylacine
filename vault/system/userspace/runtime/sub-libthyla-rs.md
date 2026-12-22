@@ -585,6 +585,9 @@ None crossing a boundary; every ABI record belongs to
 - `Command::account(handle)` -- the memory account the child is born under, a handle from
   `t_account_child`, sent as the `T_SPAWN_EXT_ACCOUNT` tail. `spawn` packs every tail with one
   `SpawnRecord`, in bit order. Without the call, the child is on the caller's account.
+- `Command::root(dir)` and `Command::no_root()` -- the child's root, an open directory of the
+  caller's or none, sent as the `T_SPAWN_EXT_ROOT` tail. Not with `current_dir`. Without a root
+  the child finds nothing by path and turns no file into code.
   `t_account_child` and `t_account_set_limits` are the two control calls, and `t_account_query_of`
   reads an account through its handle ([[abi-memory-account]]).
 

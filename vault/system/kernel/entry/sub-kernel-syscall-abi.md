@@ -330,6 +330,13 @@ t_sys_spawn_ext_account`, libthyla-rs `T_SPAWN_EXT_ACCOUNT` + `TSpawnExtAccount`
 `Command::account`; joey builds the record by hand. What the tail does is
 [[sub-kernel-syscall-dispatch]]'s.
 
+`SPAWN_EXT_ROOT` (bit 4, B-4 vote 7, `docs/BROWSER-IPC-DESIGN.md` 10.2) announces a `struct
+sys_spawn_ext_root` after every lower tail whose bit is set: `root_fd` and `root_flags` (u32
+each; `SPAWN_ROOT_NONE` is bit 0), 8 bytes. Mirrors: libt `T_SPAWN_EXT_ROOT`,
+`T_SPAWN_ROOT_NONE` + `struct t_sys_spawn_ext_root`, libthyla-rs the same two constants +
+`TSpawnExtRoot`, sent by `Command::root` and `Command::no_root`. The go fork and pouch do not
+send it.
+
 **`T_CAP_TCB_DIAL` (U, 2026-09-23).** Bit 14 joins the `T_CAP_*` mirror set in
 both userspace copies -- `usr/lib/libthyla-rs/src/lib.rs` and
 `usr/lib/libt/include/thyla/syscall.h` -- alongside the kernel's `CAP_TCB_DIAL`

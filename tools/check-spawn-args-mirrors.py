@@ -85,6 +85,8 @@ EXT_TAILS = [
                            ("pouch-env", "pouch_spawn_ext_env", "patch")]),
     ("sys_spawn_ext_account", [("libt", "t_sys_spawn_ext_account", "c"),
                                ("libthyla-rs", "TSpawnExtAccount", "rust")]),
+    ("sys_spawn_ext_root", [("libt", "t_sys_spawn_ext_root", "c"),
+                            ("libthyla-rs", "TSpawnExtRoot", "rust")]),
 ]
 # Tail mirrors that live outside the MIRRORS files: pouch's env tail comes in its
 # own patch, after the one that mirrors the record.

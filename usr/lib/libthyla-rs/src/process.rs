@@ -57,7 +57,7 @@ use crate::io::{Read, Write};
 use crate::{
     t_pipe, t_spawn_full_argv, t_wait_pid_for, TAllowanceDesc, TSpawnArgs, TSpawnExtAccount,
     TSpawnExtCwd, TSpawnExtEnv, T_SPAWN_ALLOWANCE_SET, T_SPAWN_DEBUG_HELD, T_SPAWN_EXT_ACCOUNT,
-    T_SPAWN_EXT_CWD, T_SPAWN_EXT_ENV,
+    T_SPAWN_EXT_CWD, T_SPAWN_EXT_ENV, T_SPAWN_EXT_ROOT, T_SPAWN_ROOT_NONE, TSpawnExtRoot,
     T_SPAWN_IDENTITY_SET, T_SPAWN_MAX_FDS, T_SPAWN_NAME_MAX, T_SYS_SPAWN_ARGV_DATA_MAX,
     T_SYS_SPAWN_ARGV_MAX, T_WAIT_WNOHANG,
 };
@@ -297,6 +297,14 @@ pub struct Command {
     // The memory account the child is born under (the T_SPAWN_EXT_ACCOUNT tail): a
     // control handle of this Proc's; None is this Proc's own account.
     account: Option<(u32, u64)>,
+    // The child's root (the T_SPAWN_EXT_ROOT tail): a directory this Proc holds open, or
+    // none; not asked for, it is this Proc's own.
+    root: Option<ChildRoot>,
+}
+
+enum ChildRoot {
+    At(u32),
+    Nowhere,
 }
 
 // What the caller asked of the child's environment: start from nothing (after
@@ -314,7 +322,7 @@ struct EnvPlan {
 #[repr(C)]
 struct SpawnRecord {
     base:  TSpawnArgs,
-    tails: [u64; 6],
+    tails: [u64; 7],
     used:  usize,
 }
 const _: () = assert!(core::mem::offset_of!(SpawnRecord, tails) == 104);
@@ -322,7 +330,8 @@ const _: () = assert!(
     core::mem::size_of::<TSpawnExtCwd>()
         + core::mem::size_of::<TSpawnExtEnv>()
         + core::mem::size_of::<TSpawnExtAccount>()
-        <= 6 * 8
+        + core::mem::size_of::<TSpawnExtRoot>()
+        <= 7 * 8
 );
 
 impl SpawnRecord {
@@ -360,6 +369,7 @@ impl Command {
             cwd: None,       // inherit the caller's working directory
             env: None,       // inherit the caller's environment
             account: None,   // this Proc's own account
+            root: None,      // this Proc's own root
         }
     }
 
@@ -500,6 +510,27 @@ impl Command {
     #[inline]
     pub fn account(&mut self, handle: u32, incarnation: u64) -> &mut Command {
         self.account = Some((handle, incarnation));
+        self
+    }
+
+    /// Start the child with the directory `dir` as its root: every path it uses starts
+    /// there, and it stands there too. `dir` is an fd of this process, open for reading and
+    /// still open when `spawn` is called. The program itself is looked up as always, by
+    /// this process; a program that names an interpreter finds that in its own root. Not
+    /// together with `current_dir` (`InvalidArgument`).
+    #[inline]
+    pub fn root(&mut self, dir: i32) -> &mut Command {
+        self.root = Some(ChildRoot::At(dir as u32));
+        self
+    }
+
+    /// Start the child without a root. It finds nothing by path, so it has what it was
+    /// given and no more: its fds, its capabilities, and memory within its budget. Neither
+    /// it nor its children can turn a file into code, so a program that names an
+    /// interpreter does not start. Not together with `current_dir`.
+    #[inline]
+    pub fn no_root(&mut self) -> &mut Command {
+        self.root = Some(ChildRoot::Nowhere);
         self
     }
 
@@ -646,6 +677,9 @@ impl Command {
         if self.account.is_some() {
             ext_flags |= T_SPAWN_EXT_ACCOUNT;
         }
+        if self.root.is_some() {
+            ext_flags |= T_SPAWN_EXT_ROOT;
+        }
 
         let args_record = TSpawnArgs {
             name_va: self.name.as_ptr() as u64,
@@ -683,7 +717,7 @@ impl Command {
         // The record travels with its tails: `record` owns them, and `dir`
         // (borrowed from self.cwd) and env_buf outlive the call; the kernel
         // copies both before it returns.
-        let mut record = SpawnRecord { base: args_record, tails: [0; 6], used: 0 };
+        let mut record = SpawnRecord { base: args_record, tails: [0; 7], used: 0 };
         if let Some(dir) = self.cwd.as_ref() {
             record.push(TSpawnExtCwd {
                 cwd_va: dir.as_ptr() as u64,
@@ -700,6 +734,13 @@ impl Command {
         }
         if let Some((h, incarnation)) = self.account {
             record.push(TSpawnExtAccount { account_h: h, account_flags: 0, incarnation });
+        }
+        match self.root {
+            Some(ChildRoot::At(fd)) => record.push(TSpawnExtRoot { root_fd: fd, root_flags: 0 }),
+            Some(ChildRoot::Nowhere) => {
+                record.push(TSpawnExtRoot { root_fd: 0, root_flags: T_SPAWN_ROOT_NONE })
+            }
+            None => {}
         }
         // The pointer is the whole record's, so it covers the tails the kernel
         // reads past the base.

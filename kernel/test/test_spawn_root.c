@@ -1,0 +1,475 @@
+// A child whose root the spawner chose: SPAWN_EXT_ROOT and territory_drop_root
+// (docs/BROWSER-IPC-DESIGN.md section 10). A directory, or none: then no lookup by path
+// answers anything but ENOENT, and no file becomes code. Also what a spawn may not pass
+// on: a /srv file, which dup and fork refuse too (handle_slot_may_alias).
+
+#include "test.h"
+
+#include <thylacine/burrow.h>
+#include <thylacine/caps.h>
+#include <thylacine/devsrv.h>
+#include <thylacine/errno.h>
+#include <thylacine/exec.h>
+#include <thylacine/handle.h>
+#include <thylacine/memaccount.h>
+#include <thylacine/notes.h>
+#include <thylacine/page.h>
+#include <thylacine/proc.h>
+#include <thylacine/sched.h>
+#include <thylacine/spoor.h>
+#include <thylacine/stalk.h>
+#include <thylacine/syscall.h>
+#include <thylacine/territory.h>
+#include <thylacine/thread.h>
+#include <thylacine/types.h>
+#include <thylacine/vma.h>
+
+#include "../../arch/arm64/exception.h"
+#include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uaccess.h"
+
+#define SR_BUDGET_NS (6ull * 1000ull * 1000ull * 1000ull)
+
+static bool sr_eq(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+// The spawner's /bin, held open.
+static struct Spoor *sr_bin(struct Proc *p) {
+    struct Spoor *root = territory_root_ref(p->territory);
+    if (!root) return NULL;
+    struct Spoor *d = stalk(p, root, "/bin", 4, STALK_OPEN, 0);
+    spoor_clunk(root);
+    return d;
+}
+
+// /bin/hello, held before its first instruction; `root` NULL with root_set: none.
+static int sr_spawn(const char *cwd, u32 cwd_len, bool root_set, struct Spoor *root) {
+    return sys_spawn_full_argv_env_for_proc(current_thread()->proc,
+            "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u, CAP_NONE, 0u,
+            false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
+            cwd, cwd_len, 0u, false, NULL, 0u, NULL, root_set, root);
+}
+
+// Lets a held child run and reaps it. Its exit status, or -1; one that does not end
+// within the budget is killed.
+static int sr_finish(int pid) {
+    if (pid <= 0) return -1;
+    struct Proc *c = proc_find_by_pid(pid);
+    if (c) {
+        irq_state_t s = proc_table_lock_acquire();
+        proc_birth_hold_release_locked(c);
+        proc_debug_resume(c);
+        proc_table_lock_release(s);
+    }
+    u64 deadline = timer_now_ns() + SR_BUDGET_NS;
+    for (bool killed = false;;) {
+        int st = -1;
+        int r = wait_pid_for(pid, WAIT_WNOHANG, &st);
+        if (r != 0) return r == pid && !killed ? st : -1;
+        if (timer_now_ns() >= deadline) {
+            if (killed) return -1;
+            killed = true;
+            c = proc_find_by_pid(pid);
+            irq_state_t s = proc_table_lock_acquire();
+            if (c && c->state == PROC_STATE_ALIVE) proc_group_terminate(c, NOTE_SIG_KILL, "killed");
+            proc_table_lock_release(s);
+            deadline = timer_now_ns() + SR_BUDGET_NS;
+        }
+        sched();
+    }
+}
+
+static s64 sr_stat(struct Proc *p, const char *path) {
+    struct t_stat st;
+    u64 n = 0;
+    while (path[n]) n++;
+    return p ? sys_stat_for_proc(p, path, n, 0, &st) : -7777;
+}
+
+struct sr_ns {
+    struct Spoor *root;                 // compared, never followed
+    int           mounts;
+    char          dot[SYS_OPEN_PATH_MAX + 1];
+};
+static void sr_look(struct Proc *p, struct sr_ns *n) {
+    *n = (struct sr_ns){ .mounts = -1 };
+    if (!p || !p->territory) return;
+    n->root = territory_root_ref(p->territory);
+    if (n->root) spoor_clunk(n->root);
+    n->mounts = territory_nmounts(p->territory);
+    if (territory_getdot(p->territory, n->dot, sizeof(n->dot)) < 0) n->dot[0] = '\0';
+}
+
+// =============================================================================
+// The two kinds of child.
+// =============================================================================
+
+void test_spawn_root_a_directory(void) {
+    struct Proc *self = current_thread()->proc;
+    static struct sr_ns was, now, with, without;
+    static char saved[SYS_OPEN_PATH_MAX + 1];
+    struct Spoor *bin = sr_bin(self);
+    TEST_ASSERT(bin != NULL, "/bin opens");
+    int gd   = territory_getdot(self->territory, saved, sizeof(saved));
+    int sd   = territory_setdot(self->territory, "/bin");
+    int refs = __atomic_load_n(&bin->ref, __ATOMIC_ACQUIRE);
+    sr_look(self, &was);
+
+    int pid = sr_spawn(NULL, 0u, true, bin);
+    struct Proc *c = pid > 0 ? proc_find_by_pid(pid) : NULL;
+    sr_look(c, &with);
+    s64  in   = sr_stat(c, "/hello"), rel = sr_stat(c, "hello"), up = sr_stat(c, "/../hello");
+    s64  out  = sr_stat(c, "/bin/hello");
+    bool code = c && !territory_no_code(c->territory);
+    int  st   = sr_finish(pid);
+
+    int plain = sr_spawn(NULL, 0u, false, NULL);
+    c = plain > 0 ? proc_find_by_pid(plain) : NULL;
+    sr_look(c, &without);
+    s64  same = sr_stat(c, "/bin/hello");
+    int  st2  = sr_finish(plain);
+
+    sr_look(self, &now);
+    int refs_now = __atomic_load_n(&bin->ref, __ATOMIC_ACQUIRE);
+    if (gd >= 0) (void)territory_setdot(self->territory, saved);
+    spoor_clunk(bin);
+
+    TEST_ASSERT(sd == 0 && sr_eq(was.dot, "/bin"), "premise: the spawner stands in /bin");
+    TEST_ASSERT(pid > 0 && with.root == bin, "the child's root is that directory");
+    TEST_ASSERT(sr_eq(with.dot, "/"), "and it stands at it, not where its spawner does");
+    TEST_ASSERT(in == 0 && rel == 0 && up == 0, "names resolve from there");
+    TEST_EXPECT_EQ(out, (s64)-T_E_NOENT, "and the spawner's do not");
+    TEST_ASSERT(code, "it may run what it finds there");
+    TEST_EXPECT_EQ(st, 0, "the program came from the spawner's namespace, and ran");
+    TEST_ASSERT(plain > 0 && without.root == was.root && without.mounts == was.mounts &&
+                sr_eq(without.dot, "/bin") && same == 0 && st2 == 0,
+                "control: without the tail it is all inherited");
+    TEST_ASSERT(now.root == was.root && now.mounts == was.mounts && sr_eq(now.dot, was.dot),
+                "the spawner keeps its own");
+    TEST_EXPECT_EQ(refs_now, refs, "and nothing holds the directory any more");
+}
+
+void test_spawn_root_none(void) {
+    struct Proc *self = current_thread()->proc;
+    static struct sr_ns was, now, with;
+    sr_look(self, &was);
+    u64 entries = territory_mount_entries_live(), points = territory_mount_points_live();
+    int pid = sr_spawn(NULL, 0u, true, NULL);
+    struct Proc *c = pid > 0 ? proc_find_by_pid(pid) : NULL;
+    sr_look(c, &with);
+    int  npoints = c ? territory_npoints(c->territory) : -1;
+    u64  held    = territory_mount_entries_live();
+    bool code    = !c || !territory_no_code(c->territory);
+    s64  r = sr_stat(c, "/"), abs = sr_stat(c, "/bin/hello"), rel = sr_stat(c, "hello");
+    size_t size = 0;
+    struct Spoor *exe = c ? exec_resolve_from_namespace(c, "/bin/hello", 10, &size) : NULL;
+    bool runs    = exe != NULL;
+    if (exe) spoor_clunk(exe);
+    int  st      = sr_finish(pid);
+    u64  entries_now = territory_mount_entries_live(), points_now = territory_mount_points_live();
+    sr_look(self, &now);
+
+    TEST_ASSERT(was.root != NULL && was.mounts > 0, "premise: the spawner has a root and mounts");
+    TEST_ASSERT(pid > 0 && with.root == NULL && with.mounts == 0 && npoints == 0,
+                "the child has neither");
+    TEST_EXPECT_EQ(held, entries, "not even hidden in its table");
+    TEST_ASSERT(sr_eq(with.dot, "/"), "and no place in the spawner's tree");
+    TEST_ASSERT(r == -T_E_NOENT && abs == -T_E_NOENT && rel == -T_E_NOENT, "no name is there");
+    TEST_ASSERT(!runs && !code, "no program, and no file that could become one");
+    TEST_EXPECT_EQ(st, 0, "yet the program it was given runs to its end");
+    TEST_ASSERT(entries_now == entries && points_now == points, "every mount entry is back");
+    TEST_ASSERT(now.root == was.root && now.mounts == was.mounts && sr_eq(now.dot, was.dot),
+                "the spawner keeps its own");
+}
+
+// =============================================================================
+// Every call that takes a path, from a Proc with memory of its own: first with a root,
+// then without.
+// =============================================================================
+
+static s64 sr_call(u64 nr, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    x.regs[0] = a;
+    x.regs[1] = b;
+    x.regs[2] = c;
+    x.regs[3] = d;
+    x.regs[4] = e;
+    x.regs[5] = f;
+    x.regs[8] = nr;
+    TEST_SYSCALL_DISPATCH(&x);
+    return (s64)x.regs[0];
+}
+static bool sr_put(u64 va, const char *s) {
+    u64 n = 0;
+    while (s[n]) n++;
+    return uaccess_copy_out(va, s, n) == 0;
+}
+
+enum {
+    SR_STAT, SR_LSTAT, SR_READLINK, SR_OPEN, SR_OPEN_REL, SR_WALK_OPEN, SR_WALK_CREATE,
+    SR_OPEN_CREATE, SR_CHDIR, SR_RENAME, SR_UNLINK, SR_MOUNT, SR_UNMOUNT, SR_SPAWN,
+    SR_LINUX_UNLINK, SR_NPATHS
+};
+static volatile s64 g_sr_rooted[SR_NPATHS], g_sr_bare[SR_NPATHS];
+static volatile s64 g_sr_leg[8];
+
+static void sr_all_paths(struct Proc *self, u64 u, hidx_t dir, volatile s64 *r) {
+    const u64 root = SYS_WALK_OPEN_FROM_ROOT, path = u, rel = u + 5, bin = u + 1, scratch = u + 512;
+    r[SR_STAT]        = sr_call(SYS_STAT, path, 10, scratch, 0, 0, 0);
+    r[SR_LSTAT]       = sr_call(SYS_LSTAT, path, 10, scratch, 0, 0, 0);
+    r[SR_READLINK]    = sr_call(SYS_READLINK, path, 10, scratch, 64, 0, 0);
+    r[SR_OPEN]        = sr_call(SYS_OPEN, root, path, 10, 0, 0, 0);
+    r[SR_OPEN_REL]    = sr_call(SYS_OPEN, root, rel, 5, 0, 0, 0);
+    r[SR_WALK_OPEN]   = sr_call(SYS_WALK_OPEN, root, bin, 3, SYS_WALK_OPEN_OPATH, 0, 0);
+    // devramfs takes no change, so with a root these are refused for that.
+    r[SR_WALK_CREATE] = sr_call(SYS_WALK_CREATE, root, rel, 4, 1, 0644, 0);
+    r[SR_OPEN_CREATE] = sr_call(SYS_OPEN_CREATE, root, path, 9, 1, 0644, 0);
+    r[SR_CHDIR]       = sr_call(SYS_CHDIR, path, 4, 0, 0, 0, 0);
+    r[SR_RENAME]      = sr_call(SYS_RENAME, root, bin, 3, root, rel, 4);
+    r[SR_UNLINK]      = sr_call(SYS_UNLINK, root, bin, 3, 0, 0, 0);
+    r[SR_MOUNT]       = sr_call(SYS_MOUNT, path, 4, (u64)dir, MREPL, 0, 0);
+    r[SR_UNMOUNT]     = sr_call(SYS_UNMOUNT, path, 4, 0, 0, 0, 0);
+    struct sys_spawn_args a = { .name_va = path, .name_len = 10 };
+    r[SR_SPAWN] = uaccess_copy_out(scratch, &a, sizeof(a)) != 0 ? -7777
+                : sr_call(SYS_SPAWN_FULL_ARGV, scratch, 0, 0, 0, 0, 0);
+    if (r[SR_SPAWN] > 0) {
+        int st = -1;
+        if (wait_pid_for((int)r[SR_SPAWN], 0, &st) != (int)r[SR_SPAWN] || st != 0) r[SR_SPAWN] = -7777;
+    }
+    self->phenotype = PHENO_LINUX;
+    r[SR_LINUX_UNLINK] = sr_call(35 /*unlinkat*/, (u64)-100, path, 0, 0, 0, 0);
+    self->phenotype = PHENO_NATIVE;
+}
+
+static void sr_pathless(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    s64 u = sys_burrow_attach_for_proc(self, PAGE_SIZE);
+    struct Spoor *bin = sr_bin(self);
+    if (u <= 0 || !bin || !sr_put((u64)u, "/bin/hello") ||
+        territory_setdot(self->territory, "/bin") != 0) exits("fixture");
+    hidx_t dir = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, bin);
+    if (dir < 0) exits("fixture");
+    sr_all_paths(self, (u64)u, dir, g_sr_rooted);
+    (void)territory_setdot(self->territory, "/bin");
+    territory_drop_root(self->territory);
+    sr_all_paths(self, (u64)u, dir, g_sr_bare);
+
+    // A directory it was given is still one: from there, by its handle.
+    g_sr_leg[0] = sr_call(SYS_OPEN, (u64)dir, (u64)u + 5, 5, 0, 0, 0);
+    hidx_t f    = (hidx_t)g_sr_leg[0];
+    const u64 rx = BURROW_PROT_READ | BURROW_PROT_EXEC;
+    g_sr_leg[1] = sr_call(SYS_BURROW_MAP_FILE, (u64)f, 0, PAGE_SIZE, BURROW_PROT_READ, 0, 0);
+    g_sr_leg[2] = sr_call(SYS_BURROW_MAP_FILE, (u64)f, 0, PAGE_SIZE, rx, 0, 0);
+    // It may make that its root, and has names again, but no code.
+    g_sr_leg[3] = sr_call(SYS_CHROOT, (u64)dir, 0, 0, 0, 0, 0);
+    g_sr_leg[4] = sr_call(SYS_STAT, (u64)u + 4, 6, (u64)u + 512, 0, 0, 0);
+    g_sr_leg[5] = sr_call(SYS_BURROW_MAP_FILE, (u64)f, 0, PAGE_SIZE, rx, 0, 0);
+    struct sys_spawn_args a = { .name_va = (u64)u + 4, .name_len = 6 };
+    g_sr_leg[6] = uaccess_copy_out((u64)u + 512, &a, sizeof(a)) != 0 ? -7777
+                : sr_call(SYS_SPAWN_FULL_ARGV, (u64)u + 512, 0, 0, 0, 0, 0);
+    exits("ok");
+}
+
+void test_spawn_root_no_path_resolves(void) {
+    for (int i = 0; i < SR_NPATHS; i++) g_sr_rooted[i] = g_sr_bare[i] = -7777;
+    for (int i = 0; i < 8; i++) g_sr_leg[i] = -7777;
+    int pid = rfork(RFPROC, sr_pathless, NULL);
+    int status = -1;
+    int got = pid > 0 ? wait_pid(&status) : -1;
+    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
+    static const int works[] = { SR_STAT, SR_LSTAT, SR_OPEN, SR_OPEN_REL, SR_WALK_OPEN,
+                                 SR_CHDIR, SR_MOUNT, SR_UNMOUNT, SR_SPAWN };
+    for (u32 i = 0; i < sizeof(works) / sizeof(works[0]); i++)
+        TEST_ASSERT(g_sr_rooted[works[i]] >= 0, "control: with a root the call works");
+    for (int i = 0; i < SR_NPATHS; i++) {
+        TEST_ASSERT(g_sr_rooted[i] != -T_E_NOENT && g_sr_rooted[i] != -7777,
+                    "control: with a root no call says there is no such name");
+        TEST_EXPECT_EQ(g_sr_bare[i], (s64)-T_E_NOENT, "without one every call does");
+    }
+    TEST_ASSERT(g_sr_leg[0] >= 0 && g_sr_leg[1] > 0, "a directory it holds still opens, and a file maps");
+    TEST_EXPECT_EQ(g_sr_leg[2], (s64)-T_E_ACCES, "but not as code");
+    TEST_ASSERT(g_sr_leg[3] == 0 && g_sr_leg[4] == 0, "it may take that directory as its root");
+    TEST_ASSERT(g_sr_leg[5] == -T_E_ACCES && g_sr_leg[6] == -T_E_ACCES,
+                "and still gets no code from it, mapped or run");
+}
+
+// The two arms that map a file as code, one variable apart; and what a child inherits.
+void test_spawn_root_no_code(void) {
+    struct Proc *self = current_thread()->proc;
+    size_t size = 0;
+    struct Spoor *exe = exec_resolve_from_namespace(self, "/bin/hello", 10, &size);
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(exe && p && size > 2 * PAGE_SIZE, "fixture");
+    p->territory = territory_alloc();
+    hidx_t f = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, exe);
+    const u64 rx = BURROW_PROT_READ | BURROW_PROT_EXEC;
+    s64 base = -1, x[4] = { -1, -1, -1, -1 }, r = -1;
+    bool inherits = false, before = true;
+    if (p->territory && f >= 0) {
+        before = territory_no_code(p->territory);
+        base = sys_burrow_map_file_for_proc(p, (u64)f, 0, 4 * PAGE_SIZE, BURROW_PROT_READ, 0, 0);
+        x[0] = sys_burrow_map_file_for_proc(p, (u64)f, 0, PAGE_SIZE, rx, 0, 0);
+        x[1] = sys_burrow_map_file_for_proc(p, (u64)f, PAGE_SIZE, PAGE_SIZE, rx,
+                                            BURROW_MAP_FIXED, (u64)base + PAGE_SIZE);
+        territory_drop_root(p->territory);
+        r    = sys_burrow_map_file_for_proc(p, (u64)f, 0, PAGE_SIZE, BURROW_PROT_READ, 0, 0);
+        x[2] = sys_burrow_map_file_for_proc(p, (u64)f, 0, PAGE_SIZE, rx, 0, 0);
+        x[3] = sys_burrow_map_file_for_proc(p, (u64)f, PAGE_SIZE, PAGE_SIZE, rx,
+                                            BURROW_MAP_FIXED, (u64)base + PAGE_SIZE);
+        struct Territory *kid = territory_clone(p->territory);
+        inherits = kid && territory_no_code(kid);
+        if (kid) territory_unref(kid);
+    }
+    vma_drain(p);
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    TEST_ASSERT(!before && base > 0 && x[0] > 0 && x[1] > 0, "control: both arms map code");
+    TEST_ASSERT(r > 0, "without a root a file can still be read");
+    TEST_ASSERT(x[2] == -T_E_ACCES && x[3] == -T_E_ACCES, "but not run, in either arm");
+    TEST_ASSERT(inherits, "nor by what descends from it");
+}
+
+// =============================================================================
+// The record's tail.
+// =============================================================================
+
+#define SR_TAILS 13
+static volatile s64 g_sr_tail[SR_TAILS];
+static volatile bool g_sr_all_ok, g_sr_none_ok, g_sr_childless;
+
+// Writes the record and `n` words of tails so that the record starts at `at`.
+static s64 sr_record(u64 at, u64 name, u32 ext, const u64 *tails, u32 n, u32 debug) {
+    struct sys_spawn_args a = { .name_va = name, .name_len = 10, .ext_flags = ext,
+                                .debug_flags = debug };
+    if (uaccess_copy_out(at, &a, sizeof(a)) != 0) return -7777;
+    if (n && uaccess_copy_out(at + sizeof(a), tails, n * sizeof(u64)) != 0) return -7777;
+    return sr_call(SYS_SPAWN_FULL_ARGV, at, 0, 0, 0, 0, 0);
+}
+static u64 sr_root_tail(u32 fd, u32 flags) { return (u64)flags << 32 | fd; }
+
+static void sr_tails(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    s64 u = sys_burrow_attach_for_proc(self, PAGE_SIZE);
+    struct Spoor *bin = sr_bin(self);
+    size_t size = 0;
+    struct Spoor *exe = exec_resolve_from_namespace(self, "/bin/hello", 10, &size);
+    struct MemoryAccount *acct = account_child(self->account);
+    if (u <= 0 || !bin || !exe || !acct || !sr_put((u64)u, "/bin/hello") ||
+        !sr_put((u64)u + 16, "A=1")) exits("fixture");
+    spoor_ref(bin);
+    const u64 inc = acct->incarnation;
+    hidx_t dir  = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, bin);
+    hidx_t dirW = handle_alloc(self, KOBJ_SPOOR, RIGHT_WRITE, bin);
+    hidx_t file = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, exe);
+    hidx_t ah   = handle_alloc(self, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, acct);
+    if (dir < 0 || dirW < 0 || file < 0 || ah < 0) exits("fixture");
+    const u64 name = (u64)u, at = (u64)u + 512;
+    u64 t[8];
+    volatile s64 *r = g_sr_tail;
+
+    t[0] = sr_root_tail(0, 2);
+    r[0] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
+    t[0] = sr_root_tail((u32)dir, SPAWN_ROOT_NONE);
+    r[1] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
+    t[0] = sr_root_tail(900, 0);
+    r[2] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
+    t[0] = sr_root_tail((u32)-1, 0);
+    r[3] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
+    t[0] = sr_root_tail((u32)file, 0);
+    r[4] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
+    t[0] = sr_root_tail((u32)dirW, 0);
+    r[5] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
+    t[0] = sr_root_tail((u32)ah, 0);
+    r[6] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
+    // The tail starts where the memory ends.
+    r[7] = sr_record((u64)u + PAGE_SIZE - sizeof(struct sys_spawn_args), name, SPAWN_EXT_ROOT, NULL, 0, 0);
+    t[0] = name;                                // cwd "/bin"
+    t[1] = 4;
+    t[2] = sr_root_tail((u32)dir, 0);
+    r[8] = sr_record(at, name, SPAWN_EXT_CWD | SPAWN_EXT_ROOT, t, 3, 0);
+    r[9] = sr_record(at, name, 1u << 5, t, 3, 0);
+    int st;
+    g_sr_childless = wait_pid_for(-1, WAIT_WNOHANG, &st) < 0;
+
+    // Every tail that can go with it, each read at its place.
+    t[0] = 7;                                   // seven threads
+    t[1] = name + 16;                           // "A=1" and its NUL
+    t[2] = 4;
+    t[3] = (u32)ah;
+    t[4] = inc;
+    t[5] = sr_root_tail((u32)dir, 0);
+    r[10] = sr_record(at, name, SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT | SPAWN_EXT_ROOT,
+                      t, 6, SPAWN_DEBUG_HELD);
+    struct Proc *c = r[10] > 0 ? proc_find_by_pid((int)r[10]) : NULL;
+    static struct sr_ns n;
+    sr_look(c, &n);
+    g_sr_all_ok = c && n.root == bin && c->account == acct && c->thread_budget == 7;
+    r[11] = sr_finish((int)r[10]);
+    t[0] = sr_root_tail(0, SPAWN_ROOT_NONE);
+    r[12] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, SPAWN_DEBUG_HELD);
+    c = r[12] > 0 ? proc_find_by_pid((int)r[12]) : NULL;
+    sr_look(c, &n);
+    g_sr_none_ok = c && n.root == NULL && n.mounts == 0 && sr_finish((int)r[12]) == 0;
+    exits("ok");
+}
+
+void test_spawn_root_the_tail(void) {
+    for (int i = 0; i < SR_TAILS; i++) g_sr_tail[i] = -7777;
+    g_sr_all_ok = g_sr_none_ok = g_sr_childless = false;
+    int pid = rfork(RFPROC, sr_tails, NULL);
+    int status = -1;
+    int got = pid > 0 ? wait_pid(&status) : -1;
+    volatile s64 *r = g_sr_tail;
+    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
+    TEST_ASSERT(r[0] == -1 && r[9] == -1, "a flag, or a tail, that nobody knows");
+    TEST_EXPECT_EQ(r[1], (s64)-T_E_INVAL, "a directory together with none");
+    TEST_ASSERT(r[2] == -T_E_BADF && r[3] == -T_E_BADF, "no such handle");
+    TEST_EXPECT_EQ(r[4], (s64)-T_E_NOTDIR, "a file is no root");
+    TEST_ASSERT(r[5] == -T_E_BADF && r[6] == -T_E_BADF, "nor a directory it may not read, nor an account");
+    TEST_EXPECT_EQ(r[7], (s64)-T_E_FAULT, "a tail that is not there");
+    TEST_EXPECT_EQ(r[8], (s64)-T_E_INVAL, "a cwd in the spawner's tree, and another tree");
+    TEST_ASSERT(g_sr_childless, "no refusal left a child");
+    TEST_ASSERT(r[10] > 0 && g_sr_all_ok && r[11] == 0, "after the other tails it is read at its place");
+    TEST_ASSERT(r[12] > 0 && g_sr_none_ok, "and none is none");
+}
+
+// =============================================================================
+// What a spawn may not pass on.
+// =============================================================================
+
+void test_spawn_root_a_service_file_stays(void) {
+    struct Proc *self = current_thread()->proc;
+    hidx_t rd = -1, wr = -1;
+    int mk = sys_pipe_for_proc(self, &rd, &wr);
+    struct Spoor *srv = devsrv.attach("");
+    hidx_t h = srv ? handle_alloc(self, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER, srv) : -1;
+    struct Handle s;
+    int fd_refs = -1, after = -1, pid = -1, ok = -1, st = -1, dup = 0;
+    if (mk == 0 && h >= 0 && handle_get(self, wr, &s) == 0) {
+        struct Spoor *w = s.obj;
+        fd_refs = __atomic_load_n(&w->fd_refs, __ATOMIC_ACQUIRE);
+        u32 fds[2] = { (u32)wr, (u32)h };
+        dup = handle_dup(self, h, RIGHT_READ);
+        pid = sys_spawn_full_argv_for_proc(self, "/bin/hello", 10, NULL, 0u, 0u, fds, 2u, CAP_NONE, 0u);
+        after = __atomic_load_n(&w->fd_refs, __ATOMIC_ACQUIRE);
+        ok  = sys_spawn_full_argv_for_proc(self, "/bin/hello", 10, NULL, 0u, 0u, fds, 1u, CAP_NONE, 0u);
+        if (ok > 0) (void)wait_pid_for(ok, 0, &st);
+        if (pid > 0) { int x; (void)wait_pid_for(pid, 0, &x); }
+        handle_put(&s);
+    }
+    if (h >= 0) (void)handle_close(self, h);
+    if (mk == 0) {
+        (void)handle_close(self, rd);
+        (void)handle_close(self, wr);
+    }
+    TEST_ASSERT(mk == 0 && h >= 0 && fd_refs == 1, "fixture");
+    TEST_ASSERT(dup < 0, "control: dup refuses a /srv file");
+    TEST_EXPECT_EQ(pid, -(int)T_E_OPNOTSUPP, "and so does a spawn");
+    TEST_EXPECT_EQ(after, fd_refs, "giving back what it had taken for the child");
+    TEST_ASSERT(ok > 0, "control: the pipe alone is passed on");
+}

@@ -151,6 +151,16 @@ long-running init exercises chroot only through short-lived child probes
 that release it on exit, never in its own persistent context, where the
 pin would wedge a teardown that waits for the session's EOF.
 
+**`territory_drop_root` is the third way, and only a spawn takes it**
+(`SPAWN_EXT_ROOT` with `SPAWN_ROOT_NONE`, on the child's own clone before
+EL0). In one `ns_lock` hold it clears `root_spoor`, unlinks every mount
+entry (`shed_unmarked_locked` with nothing marked, the second half of the
+shed) and sets `TERRITORY_NO_CODE`; then it releases outside the lock and
+resets the cwd to "/". The flag is never cleared and `territory_clone` copies
+it with the others: no file becomes code for its holders, because what
+vouches for a file is a mount and such a Proc could only make its own
+(`docs/BROWSER-IPC-DESIGN.md` 10.1). Tests: `spawn_root.none`, `.no_code`.
+
 **`territory_clone` copies four things and takes three ref classes.**
 Under the parent's `ns_lock`: the bind array, the mount table (one
 `spoor_ref` per entry's source AND one `path_ref` per entry's

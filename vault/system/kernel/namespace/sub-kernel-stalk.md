@@ -475,6 +475,8 @@ link's **anchor**:
   other members first. With no crossing on the trail the anchor is the base (a
   dirfd inside the served tree); a union handle's base anchors at its walkable
   form (`clone_walk_zero`), never with its union.
+- **A Proc without a root** has nothing to re-anchor at: an absolute target answers
+  `T_E_NOENT`, from a directory it holds as well (`stalk.symlink_follow`).
 - **The rebuild** is the components walked below the anchor, then the target
   (an absolute one drops those components), then the rest, and the restart
   begins FROM the anchor — so its `..` stops there, the target's and the

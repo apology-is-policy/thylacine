@@ -2675,7 +2675,7 @@ s64 sys_stat_for_proc(struct Proc *p, const char *path, u64 path_len,
     // RW-4 SA-F1: atomic root read+ref under ns_lock (races a concurrent
     // pivot_root otherwise).
     struct Spoor *start = territory_root_ref(p->territory);
-    if (!start)                                      return -1;
+    if (!start)                                      return -(s64)T_E_NOENT;
 
     // LS-4: a relative path resolves against the Territory cwd — the same
     // join SYS_OPEN's FROM_ROOT arm performs (stalk re-clamps '..' at
@@ -2714,7 +2714,7 @@ s64 sys_readlink_target_for_proc(struct Proc *p, const char *path, u64 path_len,
     if (!p->territory)                               return -1;
 
     struct Spoor *start = territory_root_ref(p->territory);
-    if (!start)                                      return -1;
+    if (!start)                                      return -(s64)T_E_NOENT;
     char joined[SYS_OPEN_PATH_MAX + 1];
     const char *rpath = path;
     u64 rlen = path_len;
@@ -3475,8 +3475,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     //       SYS_WALK_OPEN_FROM_ROOT means "walk from my territory's
     //       pivoted root_spoor". No handle lookup; the territory's
     //       own ref keeps the Spoor alive across the syscall. Failure
-    //       mode: caller has not called SYS_CHROOT yet (root_spoor ==
-    //       NULL) → -1.
+    //       mode: the caller has no root, so there is no such name:
+    //       -T_E_NOENT, as for every lookup by path without one.
     //
     // Both paths return a REF-HELD src: the handle arm via sys_lookup_spoor's
     // #844 by-value snapshot, the FROM_ROOT arm via RW-4 SA-F1's
@@ -3485,16 +3485,13 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     // the result fd.
     struct Spoor *src;
     if (spoor_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
-        // #80: "the caller has no root to walk from" is a state error, not a bad
-        // fd -- no fd was named. A Proc reaches this only before its first
-        // SYS_CHROOT.
         if (!p->territory)                            return -T_E_INVAL;
         // RW-4 SA-F1: atomic read+ref under the Territory ns_lock. The prior
         // read-then-spoor_ref left a UAF window: a concurrent pivot_root could
         // swap root_spoor + clunk the old one to zero between the read and the
         // ref. territory_root_ref closes it.
         src = territory_root_ref(p->territory);
-        if (!src)                                     return -T_E_INVAL;
+        if (!src)                                     return -T_E_NOENT;
     } else {
         // #80: covers both "no such handle" and "the handle lacks RIGHT_READ" --
         // EBADF either way, which is what POSIX says about an fd that cannot
@@ -4506,7 +4503,7 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
         // RW-4 SA-F1: atomic read+ref under ns_lock (the prior read-then-ref
         // raced a concurrent pivot_root that frees the old root mid-window).
         start = territory_root_ref(p->territory);
-        if (!start)                                  return -1;
+        if (!start)                                  return -(s64)T_E_NOENT;
     } else {
         start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);   // ref-held
         if (!start)                                  return -1;
@@ -4770,7 +4767,7 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
         // RW-4 SA-F1: atomic read+ref under ns_lock (closes the read-then-ref
         // UAF window vs a concurrent pivot_root).
         src = territory_root_ref(p->territory);
-        if (!src)                                     return -T_E_INVAL;
+        if (!src)                                     return -T_E_NOENT;
     } else {
         src = sys_lookup_spoor(p, sys_hidx_arg(parent_fd_raw), RIGHT_WRITE);   // ref-held
         if (!src)                                     return -T_E_BADF;
@@ -5216,7 +5213,7 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     if (start_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
         if (!p->territory)                          return -T_E_INVAL;
         start = territory_root_ref(p->territory);
-        if (!start)                                 return -T_E_INVAL;
+        if (!start)                                 return -T_E_NOENT;
     } else {
         start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);
         if (!start)                                 return -T_E_BADF;
@@ -5584,7 +5581,7 @@ static s64 sys_readdir_handler(u64 fd_raw, u64 buf_va, u64 buf_len_raw) {
 // =============================================================================
 
 // Resolve a directory fd argument for a mutation op: the FROM_ROOT sentinel ->
-// the caller's Territory root_spoor (may be NULL -> caller rejects); otherwise
+// the caller's Territory root_spoor (NULL without one: sys_no_dir); otherwise
 // a KOBJ_SPOOR handle gated on RIGHT_WRITE (the directory is mutated).
 // #844: returns a REF-HELD dir Spoor (caller MUST spoor_clunk). The handle
 // branch gets sys_lookup_spoor's transferred ref; the FROM_ROOT branch takes an
@@ -5597,6 +5594,9 @@ static struct Spoor *sys_resolve_dir_wr(struct Proc *p, u64 fd_raw) {
         return territory_root_ref(p->territory);
     }
     return sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_WRITE);
+}
+static s64 sys_no_dir(u64 fd_raw) {
+    return fd_raw == SYS_WALK_OPEN_FROM_ROOT ? -(s64)T_E_NOENT : -(s64)T_E_BADF;
 }
 
 // Copy + validate a single-component name from user-VA into `scratch` (NUL-
@@ -5711,9 +5711,9 @@ static s64 sys_rename_handler(u64 olddir_fd_raw, u64 oldname_va, u64 oldname_len
     // (same dir fd / both FROM_ROOT) means each resolve took a ref -> two clunks
     // balance. Held across the (possibly blocking) stat + rename 9P ops.
     struct Spoor *od = sys_resolve_dir_wr(p, olddir_fd_raw);
-    if (!od)                                          return -T_E_BADF;
+    if (!od)                                          return sys_no_dir(olddir_fd_raw);
     struct Spoor *nd = sys_resolve_dir_wr(p, newdir_fd_raw);
-    if (!nd)                                        { spoor_clunk(od); return -T_E_BADF; }
+    if (!nd)                                        { spoor_clunk(od); return sys_no_dir(newdir_fd_raw); }
 
     // UM-8c F5: a union dirfd holds member[0]. A rename reaches the member that
     // HOLDS the source (od) and lands the destination in the SAME member when
@@ -5800,7 +5800,7 @@ static s64 sys_unlink_handler(u64 parent_fd_raw, u64 name_va, u64 name_len_raw,
     // #844: c is a REF-HELD borrow; spoor_clunk on every exit (held across the
     // possibly-blocking stat + unlink 9P ops).
     struct Spoor *c = sys_resolve_dir_wr(p, parent_fd_raw);
-    if (!c)                                          return -T_E_BADF;
+    if (!c)                                          return sys_no_dir(parent_fd_raw);
 
     // UM-8c F5: a union dirfd holds member[0]; unlink acts on the member that
     // HOLDS the leaf, not member[0].
@@ -7432,6 +7432,8 @@ static bool exec_map_vouched(struct Proc *p, const struct Spoor *sp) {
     // installed, and no MNOEXEC flag can ever cover them. An environment
     // variable is not code; nor is a /proc field, a /srv endpoint or a console.
     if (!sp->dev->may_back_exec) return false;
+    // A Proc born without a root runs the program it was given and no other code.
+    if (territory_no_code(p->territory)) return false;
     // THE REFINEMENT. Among Devs that may, a specific mount can still be marked
     // MNOEXEC by whoever composed the namespace.
     return !mount_noexec_covers(p->territory, sp->dc, sp->devno);
@@ -9742,7 +9744,7 @@ static struct Spoor *sys_resolve_mountpoint(struct Proc *p,
     // could free `start` while stalk walks it -> UAF). Clunked after stalk below
     // (and on every early-return path that follows).
     struct Spoor *start = territory_root_ref(p->territory);
-    if (!start)                                       return NULL;
+    if (!start)                                     { *rc_out = -(s64)T_E_NOENT; return NULL; }
 
     // Copy + validate the path (reject embedded NUL -- truncation / wire-leak
     // vector). '/' is allowed (multi-component); stalk tokenizes it. One byte
@@ -10046,7 +10048,8 @@ static void sys_spawn_thunk(void *arg) {
 // look up each fd, verify KOBJ_SPOOR, bump spoor_ref, and CAPTURE the
 // parent slot's rights for the child-side install. Returns 0 on
 // success with bumped[] + bumped_rights[] populated (bumped_count = fd_count);
-// on any failure returns -1, or -T_E_NOMEM, with all in-flight bumps dropped.
+// on any failure returns -1, -T_E_OPNOTSUPP (a /srv file, which has one holder:
+// handle_endow_spoor) or -T_E_NOMEM, with all in-flight bumps dropped.
 //
 // -T_E_NOMEM: a child of that identity and page budget may not hold the files'
 // memory (proc_held_limit). It is asked here because past the rfork a refusal
@@ -10075,10 +10078,11 @@ static int sys_bump_inherit_fds(struct Proc *p, const u32 *fds, u32 fd_count,
         // The child's long-lived reference, which counts as a descriptor until
         // its table holds the file: the parent's close is not the last, however
         // soon it comes (ARCH 9.6.11). The thunk or an unwind gives it back.
-        if (handle_endow_spoor(p, (hidx_t)fds[i], &bumped[bumped_count],
-                               &bumped_rights[bumped_count]) < 0) {
+        int rc = handle_endow_spoor(p, (hidx_t)fds[i], &bumped[bumped_count],
+                                    &bumped_rights[bumped_count]);
+        if (rc < 0) {
             sys_spawn_unbump_fds(p, bumped, bumped_count);
-            return -1;
+            return rc;
         }
         bumped_count++;
     }
@@ -11068,6 +11072,10 @@ struct spawn_full_argv_args {
     // and owned by the child once rfork succeeds: the thunk installs it before
     // anything else. NULL: the child keeps rfork's copy of the spawner's.
     struct Env    *env;
+    // The SPAWN_EXT_ROOT tail: the child's root, a reference of the child's own, or NULL
+    // for none.
+    bool           root_set;
+    struct Spoor  *root;
 };
 
 // The tail admits only environments exec can project onto a new image's stack.
@@ -11083,6 +11091,10 @@ _Static_assert((SPAWN_EXT_FLAGS_ALL & (SPAWN_EXT_ENV - 1u)) ==
 _Static_assert((SPAWN_EXT_FLAGS_ALL & (SPAWN_EXT_ACCOUNT - 1u)) ==
                    (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV),
                "a tail below SPAWN_EXT_ACCOUNT: add its size to the account tail's offset "
+               "in sys_spawn_full_argv_handler");
+_Static_assert((SPAWN_EXT_FLAGS_ALL & (SPAWN_EXT_ROOT - 1u)) ==
+                   (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT),
+               "a tail below SPAWN_EXT_ROOT: add its size to the root tail's offset "
                "in sys_spawn_full_argv_handler");
 
 __attribute__((noreturn))
@@ -11130,6 +11142,15 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     // Only an allocation can fail here, and it is handled below, with the
     // thunk's other pre-EL0 failures.
     bool cwd_ok = !sa->cwd_set || territory_setdot(p->territory, sa->cwd) == 0;
+    // The root tail, before anything here is resolved in the child's namespace. The
+    // inherited cwd is a name in the spawner's tree and means nothing in another.
+    if (sa->root_set && sa->root) {
+        (void)territory_chroot(p->territory, sa->root);     // refuses only NULL
+        (void)territory_setdot(p->territory, "/");
+        spoor_clunk(sa->root);
+    } else if (sa->root_set) {
+        territory_drop_root(p->territory);
+    }
     kfree(sa);
     if (!cwd_ok) {
         sys_spawn_unbump_fds(p, spoors_local, fd_count);
@@ -11294,7 +11315,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         const struct spawn_identity *id,
         const struct spawn_allowance *want_allowance,
         u32 pheno_flags, u32 debug_flags, const char *cwd, struct Env *env,
-        struct MemoryAccount *account) {
+        struct MemoryAccount *account, bool root_set, struct Spoor *root) {
     if (!p)                                            return -1;
     if (!name)                                         return -1;
     if (name_len == 0 || name_len > SYS_SPAWN_NAME_MAX) return -1;
@@ -11436,6 +11457,9 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         sa->cwd_set = true;
     }
     sa->env = env;
+    sa->root_set = root_set;
+    sa->root     = root;
+    if (root) spoor_ref(root);
     for (u32 i = 0; i < fd_count; i++) {
         sa->spoors[i] = bumped[i];
         sa->rights[i] = bumped_rights[i];
@@ -11446,6 +11470,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     unsigned rf = RFPROC | (env ? (unsigned)RFCENVG : 0u);
     int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, held, account);
     if (pid < 0) {
+        if (root) spoor_clunk(root);
         kfree(sa);
         if (argv_data_copy) kfree(argv_data_copy);
         spoor_clunk(exe);
@@ -11480,7 +11505,9 @@ static int sys_spawn_full_argv_with_perms_for_proc(
 // the cwd, and a malformed or oversized block answers env_from_block's errno and
 // leaves nothing to reap. `env_set` false: the child keeps rfork's copy. `account`
 // is what the SPAWN_EXT_ACCOUNT tail named, held by the caller across this call;
-// NULL: the spawner's. Every other refusal is -1.
+// NULL: the spawner's. `root_set` is the SPAWN_EXT_ROOT tail: the child's root is
+// `root`, a directory the caller holds across this call, or NULL for none. Every other
+// refusal is -1.
 VISIBLE_IF_KERNEL_TESTS
 int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         const char *name, size_t name_len,
@@ -11493,8 +11520,10 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account) {
+        struct MemoryAccount *account, bool root_set, struct Spoor *root) {
     if (!p)                                             return -1;
+    // A cwd is resolved in the spawner's namespace, so it says nothing about the child's.
+    if (root_set && cwd)                                return -(int)T_E_INVAL;
     if (spawn_perm_grant_check(p, perm_flags) != 0)     return -1;
     // V-1b: unknown pheno bits reject (forward-compat); the known bit needs
     // NO grant gate -- a phenotype confers ABI shape, never authority (I-43),
@@ -11588,7 +11617,8 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
                                                       eff_threads,
                                                       eff_id, want_allowance,
                                                       pheno_flags, debug_flags,
-                                                      landed, env, account);
+                                                      landed, env, account,
+                                                      root_set, root);
     if (pid < 0) env_discard(env);  // a refused spawn never reached the child
     if (cwd_buf) kfree(cwd_buf);
     return pid;
@@ -11616,7 +11646,8 @@ int sys_spawn_full_argv_cwd_for_proc(struct Proc *p,
                                             supp_gid_count, want_allowance,
                                             req_budget, pheno_flags, debug_flags,
                                             cwd, cwd_len, req_threads,
-                                            /*env_set=*/false, NULL, 0u, NULL);
+                                            /*env_set=*/false, NULL, 0u, NULL,
+                                            /*root_set=*/false, NULL);
 }
 
 // No cwd tail (the child inherits the spawner's cwd).
@@ -11964,6 +11995,24 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         if (acct_ext.account_flags != 0)               return -1;   // the unknown-bits rule
     }
 
+    // SPAWN_EXT_ROOT: likewise.
+    struct sys_spawn_ext_root root_ext = { 0 };
+    const bool root_set = (req.ext_flags & SPAWN_EXT_ROOT) != 0;
+    if (root_set) {
+        u64 tail_va = req_va + sizeof(struct sys_spawn_args) +
+            ((req.ext_flags & SPAWN_EXT_CWD) ? sizeof(struct sys_spawn_ext_cwd) : 0u) +
+            ((req.ext_flags & SPAWN_EXT_THREADS) ? sizeof(struct sys_spawn_ext_threads) : 0u) +
+            ((req.ext_flags & SPAWN_EXT_ENV) ? sizeof(struct sys_spawn_ext_env) : 0u) +
+            (acct_set ? sizeof(struct sys_spawn_ext_account) : 0u);
+        if (!sys_validate_user_buf(tail_va, sizeof(root_ext)))
+            return -(s64)T_E_FAULT;
+        if (uaccess_copy_in(&root_ext, tail_va, sizeof(root_ext)) != 0)
+            return -(s64)T_E_FAULT;
+        if (root_ext.root_flags & ~SPAWN_ROOT_FLAGS_ALL) return -1; // the unknown-bits rule
+        if ((root_ext.root_flags & SPAWN_ROOT_NONE) && root_ext.root_fd != 0)
+            return -(s64)T_E_INVAL;
+    }
+
     // SPAWN_EXT_CWD: the tail directly after the record, read only when the
     // record announces it -- a caller that does not set the bit is never read
     // past its 104 bytes. Copied into a kmalloc'd buffer (the frame already
@@ -12070,7 +12119,14 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
             return acct_err;
         }
     }
-    s64 rc = (s64)sys_spawn_full_argv_env_for_proc(
+    struct Spoor *root = NULL;
+    s64 rc = 0;
+    if (root_set && !(root_ext.root_flags & SPAWN_ROOT_NONE)) {
+        root = sys_lookup_spoor(p, sys_hidx_arg(root_ext.root_fd), RIGHT_READ);
+        if (!root)                             rc = -(s64)T_E_BADF;
+        else if (!(root->qid.type & QTDIR))    rc = -(s64)T_E_NOTDIR;
+    }
+    if (rc == 0) rc = (s64)sys_spawn_full_argv_env_for_proc(
         p, name, (size_t)req.name_len,
         argv_kbuf, req.argv_data_len, req.argc,
         fds_kbuf, req.fd_count,
@@ -12084,7 +12140,9 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         cwd_kbuf, cwd_len,                // SPAWN_EXT_CWD: NULL == inherit
         req_threads,                      // SPAWN_EXT_THREADS: 0 == inherit
         env_set, env_kbuf, env_ext.env_len, // SPAWN_EXT_ENV: false == inherit
-        account);                         // SPAWN_EXT_ACCOUNT: NULL == the spawner's
+        account,                          // SPAWN_EXT_ACCOUNT: NULL == the spawner's
+        root_set, root);                  // SPAWN_EXT_ROOT: false == inherit
+    if (root) spoor_clunk(root);
     if (acct_set) handle_put(&acct_hh);
     if (argv_kbuf) kfree(argv_kbuf);
     if (env_kbuf) kfree(env_kbuf);
@@ -15792,7 +15850,7 @@ static struct Spoor *viv_mutation_parent(struct Proc *p, u64 path_va,
     leaf_scratch[leaf_len] = '\0';
 
     struct Spoor *root = territory_root_ref(p->territory);
-    if (!root)                   { *err_out = -(s64)T_E_INVAL;  return NULL; }
+    if (!root)                   { *err_out = -(s64)T_E_NOENT;  return NULL; }
     // STALK_REMOVE (UM-7 F3): a union parent resolves to the mount point
     // UNCROSSED; *is_union_out then tells the caller to select the member that
     // HOLDS the leaf (viv_union_member), not member 0 / the MCREATE member. The
