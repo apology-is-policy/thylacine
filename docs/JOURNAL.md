@@ -22,6 +22,36 @@ needed the operator.
 
 
 ---
+## 2026-12-22 00:10Z to 00:35Z: three patches to one rule, and a yardstick that should have come first
+
+**The rule I had written to answer round 5 was wrong in both directions, and the reviewer found both.** WIP 43 let a
+roster count where some device still holds an uberblock of it just below the answer. (1) It looked only at rosters the
+scan was already trying. A device that had missed one more remove shows an older roster, so the one written under the
+cut final was never asked, and a pair mounted a freed tree that the rule before had refused. (2) It counted the roster
+under any final, also one that every disk of the pool holds: a pair closed right after its second remove refused for a
+damaged slot nobody had ever written to.
+
+**That was the third patch in a row made from an example**, so the next step was not a fourth. `P/iw/ex-r7/q4.cc` makes
+histories (sessions of opens, commits, adds and removes, with devices failing by turns), groups them by everything a
+scan can read, and asks of each reading whether any history makes the answer wrong there. That scores a rule without an
+example: what it mounts wrongly, and what it refuses for nothing. Its first two versions misled me, once because a
+device whose ring does not scan can still be read slot by slot, and once because the last session's states had no
+successors, so their dangerous twins were missing and needed refusals looked needless.
+
+What it showed: of 1.2 million readings of three devices, 40 are dangerous. WIP 42 refuses all 40 and 1494 others for
+nothing, WIP 43 486 others, the reviewer's two fixes together 382, and those with one thing more, 106. The one thing: a
+claim of the answer's own roster one generation up proves that a quorum held the answer. None of the refusals is within
+a pool's tolerance. What no rule catches is a commit only one device ever held, whose slots are all damaged since.
+
+**`72c44bdb` (WIP 45)**: slots name a roster only under a final that no quorum is known to have held, and a roster they
+name is tried like the others. Both findings were reproduced in the real program: with the trying taken out, or the
+quorum condition, the new tests fail (7 planted faults, all red; none without a fault). The full suite on this version
+is running as I write. Its models and texts are not written yet.
+
+Also: the five minor findings of round 5 (`162d0b79`), and the model of (fa), a pool at rest (`6aaa3656`), whose control
+with one claim has not been seen to fail yet. Stratum's sync tests now build and run on the Mac in a few minutes, which
+beats waiting for GitHub: 32 of main's own 62 CI jobs still had no runner at 00:28Z.
+
 ## 2026-12-21 23:46Z to 2026-12-22 00:09Z: a guess about a damaged slot, and the evidence that was there all along
 
 **One of round 4's three fixes for Stratum's (ex) was too wide, and the next review round and I met it from two
