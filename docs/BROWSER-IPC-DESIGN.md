@@ -167,9 +167,14 @@ There is no semaphore object. A signal is a one-byte message on a small hypha:
 - If the other side dies, the waiter wakes and reads 0. An `eventfd` cannot do that,
   and WebKit has an open note asking for it.
 
-WebKit's `Semaphore` maps onto this: each side keeps one end, signals by writing and
-waits by reading. In the stream connections each semaphore has one signalling side
-and one waiting side, which is what a pair gives.
+WebKit's `Semaphore` maps onto this: each side has an end, signals by writing and
+waits by reading. The side that made the semaphore keeps both ends. It hands the other
+one to each new client, and in some places it also signals its own waiting thread (a
+stream's work queue and the audio proxy do), which only a write at the other end can do.
+So the maker signals through both. The signal that nobody waits for stays in its queue
+until that is full, and is then dropped. A waiter at the other side still sees the maker
+die. For WebKit's `Event` and `Signal` the ends are split, so that a wait ends when the
+signal is destroyed.
 
 A count kept in shared memory was rejected for this use. Any holder can write any
 value into it, so a compromised page could make the chrome miss a wake-up.
@@ -672,6 +677,11 @@ memory, hyphae and semaphores.
 **WebKit**: `Connection`, `SharedMemory` and `Semaphore` go straight to the native calls,
 under WebKit's platform layer, without the Pouch header. Unlike WebKit's Unix port,
 ours really makes a read-only handle read-only.
+
+A connection reads and writes without waiting, on its own queue's thread, and that queue's
+run loop waits with `poll` until the end is ready. It has no thread that sleeps in a read.
+Closing its descriptor would not end such a read as long as somebody else holds the same
+end, and a hostile sender can keep a duplicate of the end that it gave away.
 
 **9P over a hypha** is not part of B-4. The kernel's 9P client accepts only pipes
 today, and uses four pipe-specific hooks that the hypha would have to provide. It
