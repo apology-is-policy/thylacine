@@ -4962,7 +4962,9 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
                                      const char *kpath, u64 klen,
                                      u64 omode_raw, u64 perm_raw,
                                      const struct sys_open_finish *how) {
-    if (!p || !kpath || !p->territory)                  return -T_E_INVAL;
+    if (!p || !kpath)                                   return -T_E_INVAL;
+    // Asked before the cwd join, which needs it too.
+    if (start_fd_raw == SYS_WALK_OPEN_FROM_ROOT && !p->territory) return -T_E_INVAL;
     if (klen == 0)                                      return -(s64)T_E_NOENT;
     if (klen > SYS_OPEN_PATH_MAX)                       return -(s64)T_E_NAMETOOLONG;
     if (omode_raw & ~(u64)SYS_OPEN_CREATE_OMODE_VALID)  return -T_E_INVAL;

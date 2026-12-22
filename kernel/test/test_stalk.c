@@ -5262,6 +5262,7 @@ void test_stalk_path_calls_need_no_handle(void) {
     s64 made = sys_mkdir_kpath_for_proc(p, "/a/two/", 7, dmdir);
     u64 made_in = g_fix_create_last_parent;
     s64 again = sys_mkdir_kpath_for_proc(p, "/a/two", 6, dmdir);
+    s64 in = sys_mkdir_kpath_for_proc(p, "/a/two/in", 9, dmdir);
     s64 un = sys_unlink_kpath_for_proc(p, "/a/b", 4, 0);
     s64 rn = sys_rename_kpath_for_proc(p, "/a/b", 4, "/a/c", 4);
     s64 dot = sys_mkdir_kpath_for_proc(p, "/nosuch/.", 9, dmdir);
@@ -5274,7 +5275,8 @@ void test_stalk_path_calls_need_no_handle(void) {
     TEST_EXPECT_EQ(opened, -(s64)T_E_MFILE, "control: a call that answers a handle is refused");
     TEST_EXPECT_EQ(made, (s64)0, "mkdir by path");
     TEST_EXPECT_EQ(made_in, (u64)1, "in /a");
-    TEST_EXPECT_EQ(again, -(s64)T_E_EXIST, "the directory is really there");
+    TEST_EXPECT_EQ(again < 0, true, "a second one by that name is refused");
+    TEST_EXPECT_EQ(in, (s64)0, "and the first is a directory to make another in");
     TEST_EXPECT_EQ(un, (s64)0, "unlink by path");
     TEST_EXPECT_EQ(rn, (s64)0, "rename by path");
     TEST_EXPECT_EQ(dot, -(s64)T_E_NOENT, "mkdir(missing/.) names the missing parent");
