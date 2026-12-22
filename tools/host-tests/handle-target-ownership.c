@@ -33,13 +33,18 @@ static void handle_acquire_obj(enum kobj_kind k,void *o){assert(locked && k==KOB
 static int handle_release_obj(enum kobj_kind k,void *o){assert(!locked && k==KOBJ_PROCESS);assert(atomic_fetch_sub(&((struct Object*)o)->refs,1)>0);return 0;}
 static void cloexec_set_locked(struct HandleTable *t,int fd,bool v){assert(locked);t->flags[fd]=v;}
 static atomic_int g_lock_hook_calls;
-static void lock_owners_on_close(struct HandleTable *t,enum kobj_kind k,void *o){assert(!locked && t==&proc.table && k==KOBJ_PROCESS);assert(atomic_load(&((struct Object*)o)->refs)>0);atomic_fetch_add(&g_lock_hook_calls,1);} /* outside the lock, before the release */
+/* What a close does, in order: 1 the locks, 2 the offers the slot had kept alive, 3 the last close. */
+static _Thread_local int step;
+struct offer {int unused;};static struct offer ended;static atomic_int g_ended;
+struct held_out {u32 pages;struct offer *ended;};
+__attribute__((unused)) static void mycelium_release(struct offer *o){assert(!locked && o==&ended && step==1);step=2;atomic_fetch_add(&g_ended,1);}
+static void lock_owners_on_close(struct HandleTable *t,enum kobj_kind k,void *o){assert(!locked && t==&proc.table && k==KOBJ_PROCESS);assert(atomic_load(&((struct Object*)o)->refs)>0);atomic_fetch_add(&g_lock_hook_calls,1);step=1;} /* outside the lock, before the release */
 static void handle_fd_count(enum kobj_kind k,void *o){assert(locked && k==KOBJ_PROCESS && o);}
-static int handle_fd_drop(struct HandleTable *t,enum kobj_kind k,void *o,bool heard){assert(!locked && t==&proc.table && k==KOBJ_PROCESS && o && !heard);return 0;} /* a replace hands the answer to no program */
+static int handle_fd_drop(struct HandleTable *t,enum kobj_kind k,void *o,bool heard){assert(!locked && t==&proc.table && k==KOBJ_PROCESS && o && !heard && step==2);step=3;return 0;} /* a replace hands the answer to no program */
 /* Every file here costs one page, taken as its slot goes and given back only after the release. */
 static _Thread_local int released;
 static void ring_join_locked(struct HandleTable *t,hidx_t h,hidx_t peer){assert(locked && t->slots[h].obj==t->slots[peer].obj);t->joins++;}
-static u32 held_leave_locked(struct HandleTable *t,hidx_t h){assert(locked && t->slots[h].magic==HANDLE_MAGIC);t->held_pages++;t->held_loose++;released=0;return 1;}
+static struct held_out held_leave_locked(struct HandleTable *t,hidx_t h){assert(locked && t->slots[h].magic==HANDLE_MAGIC);t->held_pages++;t->held_loose++;released=0;return (struct held_out){1,&ended};}
 __attribute__((unused)) static void held_uncharge_locked(struct HandleTable *t,u32 n){assert(locked && released && n==1 && t->held_pages>=n);t->held_pages-=n;}
 static void table_lock(struct HandleTable *t){spin_lock(&t->lock);}
 static int handle_release_owner(enum kobj_kind k,void *o){released=1;return handle_release_obj(k,o);}
@@ -76,5 +81,6 @@ int main(void){
  for(int i=0;i<1024;i++)remove_slot(i);
  assert(atomic_load(&objects[0].refs)==0 && atomic_load(&objects[1].refs)==0);
  assert(proc.table.held_pages==0 && proc.table.held_loose==0 && proc.table.joins>0);
+ assert(atomic_load(&g_ended)==atomic_load(&g_lock_hook_calls));
  puts("PASS actual target replacement: rights, flags, errors, references, full table, 20000 concurrent close/reuse iterations");
 }

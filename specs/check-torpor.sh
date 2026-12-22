@@ -26,8 +26,8 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states, expected generated states ("-" = do not pin)
-CLEAN="torpor:-:-
-torpor_broadcast:-:-
+CLEAN="torpor:533564:1613491
+torpor_broadcast:880388:2654485
 torpor_key:1817366:16561837"
 
 # red: cfg, kind as TLC reports it, the property that must be the one reported

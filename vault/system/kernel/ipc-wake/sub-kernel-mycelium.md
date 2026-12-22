@@ -3,7 +3,7 @@ id: sub-kernel-mycelium
 type: sub
 parent: moc-kernel-ipc-wake
 title: "mycelium — offer and claim, how an open file crosses between processes"
-code: ["kernel/mycelium.c", "kernel/include/thylacine/mycelium.h", "kernel/test/test_mycelium.c"]
+code: ["kernel/mycelium.c", "kernel/include/thylacine/mycelium.h", "kernel/test/test_mycelium.c", "usr/mycelium-probe/src/main.rs", "usr/mycelium-probe/Cargo.toml"]
 audit: hard
 guarded-by: [inv-i5, inv-i32]
 validated-by: [spec-mycelium, spec-handles, gate-smp]
@@ -111,7 +111,11 @@ held. Finding a number walks the queue, oldest first.
 - A claim that fails must leave the array alone unless `told`.
 - `handle_table_put` stays the only `kfree` of a table.
 
-Tests: `mycelium.*`.
+Tests: `mycelium.*`. On the device, `/mycelium-probe`, which joey runs at every boot: two native
+programs over a hypha, with messages, a claim that is refused in three ways and then taken, an
+offer that ended with its maker, and a child that is ended. It starts the child plain and
+confined (no root, no capabilities, no environment, one thread, a page budget) and has it report
+what it could reach: everything, and nothing.
 
 ## Seams
 
