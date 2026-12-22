@@ -69,6 +69,10 @@ fn the_header_is_plan_9s() {
     b[0] = 0x20;
     assert_eq!(Header::get(&b), Err(E_AFNOSUPPORT));
     assert_eq!(Header::get(&[0; 52]).unwrap(), to(Addr::NONE));
+    // 0.0.0.0 is a name for this machine, and port 0 on it is nowhere.
+    let mut b = [0; 52];
+    to(Addr::NONE).put(&mut b);
+    assert_eq!(Header::get(&b), Err(E_INVAL));
 }
 
 #[test]

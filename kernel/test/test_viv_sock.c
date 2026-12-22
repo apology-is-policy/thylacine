@@ -61,6 +61,9 @@ static struct {
     u32  status_reads;
     char verb[48];
     u32  verb_len;
+    u32  data_writes, data_len;    // the writes of data, and the last one
+    u64  data_at;                  // its offset
+    u8   data_head[P9_DATA_ADDR_LEN];
     // != NULL: the NEXT data Tlopen stands in for a peer thread that closes
     // swap_fd and opens swap_in, landing on the same number while connect
     // sleeps in that open; swap_got is the number it landed on.
@@ -158,7 +161,8 @@ static int ns_lerror(u8 *resp, size_t cap, u16 tag, u32 ecode) {
 }
 
 static void ns_qid(u8 *b, u8 kind, u64 qpath) {
-    b[0] = (kind == NS_DIR) ? P9_QTDIR : P9_QTFILE;
+    // netd answers for the readiness of its data, and reads the marks in an offset.
+    b[0] = (kind == NS_DIR) ? P9_QTDIR : (kind == NS_DATA) ? P9_QTPOLL : P9_QTFILE;
     ns_put64(b + 5, qpath);
 }
 
@@ -332,6 +336,13 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
         if (!f) return ns_lerror(resp, resp_cap, tag, 9);
         u32 count = ns_get32(req + 19);
         if (f->kind == NS_FILE) g_ns.file_writes++;
+        if (f->kind == NS_DATA) {
+            g_ns.data_writes++;
+            g_ns.data_at  = (u64)ns_get32(req + 11) | ((u64)ns_get32(req + 15) << 32);
+            g_ns.data_len = count;
+            for (u32 i = 0; i < sizeof(g_ns.data_head); i++)
+                g_ns.data_head[i] = (i < count && (size_t)23 + i < req_len) ? req[23 + i] : 0;
+        }
         if (f->kind == NS_CTL) {
             g_ns.ctl_writes++;
             g_ns.dial_intr = intr;
@@ -1211,13 +1222,14 @@ static int ns_ref(const struct Spoor *s) {
 
 // A peer thread's dup3(file, sockfd) installs the file BEFORE it drops the
 // socket's row, so for a moment the number's row says "socket" while its slot
-// holds the file. An arm that read the row in that moment pins the file; each
-// ctl-verb arm -- connect's dial, listen's announce, the datagram sendto's
-// re-dial -- must refuse it (ENOTSOCK: the number is a file now) before
-// writing a byte, and connect must not swap the file out for a connection. The
-// control, one variable away: the same arms on unswapped sockets write their
-// verbs to ctl -- and a socket()-made row holds its ctl with a reference of its
-// own, which a connect gives up once the fd is data.
+// holds the file. An arm that read the row in that moment pins the file; each arm
+// that needs the ctl -- connect's dial, listen's announce, the datagram sendto,
+// which holds its conversation by it -- must refuse it (ENOTSOCK: the number is a
+// file now) before writing a byte, and connect must not swap the file out for a
+// connection. The control, one variable away: the same arms on unswapped sockets
+// write their verbs to ctl, the datagram its destination to data -- and a
+// socket()-made row holds its ctl with a reference of its own, which a connect
+// gives up once the fd is data.
 void test_vivsock_ctl_verbs_need_their_ctl(void) {
     struct Proc *p = ns_proc();
     TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
@@ -1244,10 +1256,14 @@ void test_vivsock_ctl_verbs_need_their_ctl(void) {
     bool clverb = ns_verb_is("announce *!8080");
 
     s64  cdfd   = ns_socket(p, VIV_NET_UDP, 33, VIV_SOCK_FRESH);
-    u32  m2 = g_ns.ctl_writes, o2 = g_ns.data_opens;
+    u32  m2 = g_ns.ctl_writes, o2 = g_ns.data_opens, d2 = g_ns.data_writes;
     s64  cdrc   = (cdfd >= 0) ? viv_sock_dgram_send_for_test(p, (u64)cdfd, g_ns_peer, 53) : -1;
     u32  cdw = g_ns.ctl_writes - m2, cdo = g_ns.data_opens - o2;
-    bool cdverb = ns_verb_is("connect 10.0.0.2!53");
+    u32  cdd = g_ns.data_writes - d2, cdlen = g_ns.data_len;
+    u64  cdat = g_ns.data_at;
+    u8   cdip[4] = { 0 };
+    u16  cdport  = 0;
+    bool cdname  = vivarium_dgram_header_get(g_ns.data_head, cdip, &cdport);
 
     s64  sc  = ns_socket(p, VIV_NET_TCP, 34, VIV_SOCK_FRESH);
     s64  sl  = ns_socket(p, VIV_NET_TCP, 35, VIV_SOCK_FRESH);
@@ -1280,9 +1296,13 @@ void test_vivsock_ctl_verbs_need_their_ctl(void) {
     TEST_EXPECT_EQ(clw, 1u, "control: its announce is written to ctl");
     TEST_ASSERT(clverb, "control: for the bound port");
     TEST_EXPECT_EQ(cdrc, 0, "control: a datagram sendto on an unraced socket succeeds");
-    TEST_EXPECT_EQ(cdw, 1u, "control: its re-dial is written to ctl");
-    TEST_ASSERT(cdverb, "control: naming the destination");
-    TEST_EXPECT_EQ(cdo, 1u, "control: and the datagram rides a data fid");
+    TEST_EXPECT_EQ(cdw, 0u, "control: and commands nothing, so the socket has no peer");
+    TEST_EXPECT_EQ(cdo, 1u, "control: the datagram rides a data fid of its own");
+    TEST_EXPECT_EQ(cdd, 1u, "control: in one write");
+    TEST_EXPECT_EQ(cdat, (u64)P9_DATA_ADDR, "control: that says an address goes ahead");
+    TEST_EXPECT_EQ(cdlen, P9_DATA_ADDR_LEN, "control: of no payload here");
+    TEST_ASSERT(cdname && cdport == 53 && cdip[0] == g_ns_peer[0] && cdip[3] == g_ns_peer[3],
+                "control: naming the destination");
 
     TEST_ASSERT(held, "fixture: three numbers held at dup3's window");
     TEST_EXPECT_EQ(src, -(s64)T_E_NOTSOCK, "connect refuses a number whose slot is not its ctl");

@@ -150,6 +150,8 @@ driver "netd" {
     serves    = "/net"
     restart   = on-crash
     lifecycle = persistent
+    # Sequence numbers, transaction ids and local ports nobody can guess.
+    caps      = ["csprng"]
 }
 "#,
     r#"

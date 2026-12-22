@@ -193,6 +193,18 @@ static void test_bind(void)
 	one = socket(AF_INET, SOCK_DGRAM, 0);
 	OK(bind(one, SA(&a), sizeof a) == 0, "a closed socket's port is free at once");
 	OK(close(one) == 0 && close(two) == 0, "close both");
+
+	/* A port that can be guessed is half of a forged answer. */
+	unsigned short last = 0;
+	int near = 0;
+	for (int i = 0; i < 6; i++) {
+		one = bound(&a);
+		int step = ntohs(a.sin_port) - ntohs(last);
+		near += step >= -1 && step <= 1;
+		last = a.sin_port;
+		close(one);
+	}
+	OK(near < 5, "the next port is not the last one's neighbour");
 }
 
 /* One socket, two peers, neither connected: what a resolver with two name servers does. */
@@ -469,9 +481,9 @@ static void test_errors(void)
 {
 	struct sockaddr_in gone;
 	char c;
-	int p[2], cli = bound(&gone);
-	OK(close(cli) == 0, "a port nobody has");
-	cli = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in me;
+	int p[2], was = bound(&gone), cli = bound(&me);
+	OK(close(was) == 0, "a port nobody has");
 	OK(connect(cli, SA(&gone), sizeof gone) == 0 && send(cli, "x", 1, 0) == 1, "send to it");
 	struct pollfd pf = { cli, 0, 0 };
 	OK(poll(&pf, 1, WAIT_MS) == 1 && pf.revents & POLLERR, "poll says POLLERR");

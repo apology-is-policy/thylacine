@@ -118,14 +118,19 @@ impl Header {
         out[50..52].copy_from_slice(&self.local.port.to_be_bytes());
     }
 
-    /// What a writer named: the destination and the source address. The rest is
-    /// ignored, as in Plan 9. `EINVAL` for less than a header.
+    /// What a writer named: the destination, sixteen zero bytes for none, and the
+    /// source address. The rest is ignored, as in Plan 9. `EINVAL` for less than a
+    /// header, and for a destination on port 0.
     pub fn get(b: &[u8]) -> Result<Header, u32> {
         if b.len() < Header::LEN {
             return Err(E_INVAL);
         }
+        let remote = Addr::new(get_ip(&b[0..16])?, u16::from_be_bytes([b[48], b[49]]));
+        if remote.port == 0 && b[0..16] != [0; 16] {
+            return Err(E_INVAL);
+        }
         Ok(Header {
-            remote: Addr::new(get_ip(&b[0..16])?, u16::from_be_bytes([b[48], b[49]])),
+            remote,
             local: Addr::new(get_ip(&b[16..32])?, 0),
             iface: ANY,
         })
