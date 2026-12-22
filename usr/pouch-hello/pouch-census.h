@@ -35,6 +35,8 @@
     "pouch-hello-tz: legs=tz-file,tz-map,tz-unmap,tz-reload,tz-posix: exit 0"
 #define POUCH_CENSUS_LOCKS \
     "pouch-hello-locks: legs=own,split,posix-close,ofd,ofd-vs-proc,flock,wait,sqlite,cached-ro,cached-inherited,downgrade,whence,mapped,mapped-write,spawned,errors: exit 0"
+#define POUCH_CENSUS_PAIR \
+    "pouch-hello-pair: legs=create,inherited,packets,vectors,one-call,closed,refused,memfd,shared: exit 0"
 // go-fs prints its own copy (main.go's census): Go cannot include this header,
 // and a disagreement fails the boot rather than passing it.
 #define GO_CENSUS_FS \

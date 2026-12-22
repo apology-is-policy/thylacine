@@ -1,0 +1,942 @@
+pouch boundary-line patch 0073 - socketpair, memfd_create and shared mappings.
+
+docs/BROWSER-IPC-DESIGN.md section 11 (B-4). The kernel's hypha and waterhole, as the
+descriptors that ported programs know.
+
+  src/network/socketpair.c      One SYS_HYPHA. Both ends are plain descriptors and not slots
+      of _pouch_socket.c, so read, write, poll, dup, fcntl and a child's inheriting one need
+      nothing here. SOCK_STREAM and SOCK_SEQPACKET; the type is the size of the queues, which
+      fstat shows to every holder.
+  src/internal/_pouch_pair.h, src/network/_pouch_pair.c, src/network/_pouch_pair_msg.c
+      What a socket has beyond a file: a stream's write longer than one message, a packet
+      whose rest is dropped with MSG_TRUNC, MSG_DONTWAIT for one call through a second
+      descriptor, MSG_WAITALL, MSG_NOSIGNAL for a program that catches SIGPIPE.
+  src/network/{sendto,recvfrom,sendmsg,recvmsg}.c  A plain descriptor goes there. They
+      answered ENOSYS; one that is no socket is ENOTSOCK now. SCM_RIGHTS is EOPNOTSUPP.
+  src/network/{getsockopt,setsockopt,getsockname,getpeername,shutdown}.c, src/misc/ioctl.c
+      The same for the calls that ask. shutdown is refused: an end closes whole.
+  src/unistd/write.c            EMSGSIZE from a stream pair is a long write, sent in pieces.
+  src/unistd/_pouch_iov.c, src/internal/_pouch_fd.h  Two helpers get a name for it.
+  src/linux/memfd_create.c      SYS_WATERHOLE without a size; the first ftruncate gives it.
+  src/mman/mmap.c, src/internal/_pouch_mman.h  MAP_SHARED of such a descriptor. For any other
+      file the kernel answers ENODEV, where this file answered ENOSYS.
+
+Process-shared mutexes and semaphores work in such a mapping with no change here: the
+kernel's futex key is the memory and not the address.
+
+Witness: pouch-hello-pair.
+
+diff --color -ruN a/src/internal/_pouch_fd.h b/src/internal/_pouch_fd.h
+--- a/src/internal/_pouch_fd.h
++++ b/src/internal/_pouch_fd.h
+@@ -29,6 +29,11 @@
+ #define POUCH_IOV_WRITE 1   /* writev / pwritev, else readv / preadv */
+ #define POUCH_IOV_AT    2   /* positional: preadv / pwritev at `off` */
+ 
++/* The vector's length, or -1 with EINVAL; and its first n bytes, from src. */
++hidden ssize_t __pouch_iov_total(const struct iovec *iov, int cnt);
++hidden void __pouch_iov_scatter(const struct iovec *iov, int cnt, const char *src,
++                                size_t n);
++
+ hidden ssize_t __pouch_iov_rw(int fd, const struct iovec *iov, int cnt,
+                               off_t off, int flags);
+ 
+diff --color -ruN a/src/internal/_pouch_mman.h b/src/internal/_pouch_mman.h
+--- a/src/internal/_pouch_mman.h
++++ b/src/internal/_pouch_mman.h
+@@ -27,6 +27,7 @@
+ #define POUCH_BURROW_PROTECT_SEAL   1u
+ /* SYS_thyla_burrow_map_file's flags: `addr` is read only under FIXED. */
+ #define POUCH_BURROW_MAP_FIXED      1u
++#define POUCH_BURROW_MAP_SHARED     2u   /* the file's own memory */
+ 
+ /* The auxiliary-vector tags the kernel writes for the initial thread's stack
+  * (elf.h AT_STACK_BASE / AT_STACK_SIZE; private tags above musl's AUX_CNT). */
+diff --color -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
+--- a/src/internal/_pouch_pair.h
++++ b/src/internal/_pouch_pair.h
+@@ -0,0 +1,45 @@
++#ifndef _POUCH_PAIR_H
++#define _POUCH_PAIR_H
++
++/* pouch -- the two ends of a socketpair(2).
++ *
++ * Each is an end of a hypha (kernel SYS_HYPHA; docs/BROWSER-IPC-DESIGN.md sections 4
++ * and 11) and a plain descriptor. Nothing about it is kept here: read, write, poll,
++ * dup, close-on-exec and handing it to a child are the kernel's. What a socket has
++ * beyond a file is in _pouch_pair.c and _pouch_pair_msg.c.
++ *
++ * A hypha keeps message boundaries, and a short read leaves the rest for the next one.
++ * That is a byte stream already, but for a write longer than one message. For
++ * SOCK_SEQPACKET it is the short read that has to be dealt with.
++ *
++ * The including .c file must #include "syscall.h" first, for `hidden`. */
++
++#include <stddef.h>
++#include <sys/types.h>
++#include <sys/uio.h>
++
++#define SYS_thyla_hypha      142  /* (flags, queue bytes) -> fds in x0 and x1 | -errno */
++#define SYS_thyla_waterhole  143  /* (size, flags) -> fd | -errno */
++
++/* The type of a pair is the size of its queues. fstat shows every holder the largest
++ * message, half a queue of up to 64 KiB, so a child that inherited an end can tell. */
++#define POUCH_PAIR_STREAM_QUEUE  (32u << 10)
++#define POUCH_PAIR_PACKET_QUEUE  (64u << 10)
++
++struct pouch_pair {
++	int    type;      /* SOCK_STREAM or SOCK_SEQPACKET */
++	size_t largest;   /* message */
++};
++
++/* 0 and *p, or -1 with EBADF, or ENOTSOCK for a descriptor that is none. */
++hidden int __pouch_pair_of(int fd, struct pouch_pair *p);
++
++hidden ssize_t __pouch_pair_send(int fd, const struct iovec *iov, int cnt, int flags);
++/* *cut: the message was longer than the vector, and the rest of it is gone. */
++hidden ssize_t __pouch_pair_recv(int fd, const struct iovec *iov, int cnt, int flags,
++                                 int *cut);
++
++/* write(2) after EMSGSIZE: all of it, a message at a time, if fd is a stream. */
++hidden ssize_t __pouch_pair_write_long(int fd, const void *buf, size_t len);
++
++#endif
+diff --color -ruN a/src/linux/memfd_create.c b/src/linux/memfd_create.c
+--- a/src/linux/memfd_create.c
++++ b/src/linux/memfd_create.c
+@@ -1,8 +1,26 @@
++/* pouch -- memfd_create(2): a waterhole (kernel SYS_WATERHOLE; docs/BROWSER-IPC-DESIGN.md
++ * section 5). It takes its size from one ftruncate and keeps it: every page exists from
++ * then on, so touching a shared mapping of it cannot fail and no holder can shrink it
++ * under another. There is nothing to seal, so MFD_ALLOW_SEALING is EINVAL, as on a kernel
++ * without it. */
+ #define _GNU_SOURCE 1
++#include <errno.h>
++#include <string.h>
+ #include <sys/mman.h>
+ #include "syscall.h"
++#include "_pouch_descriptor.h"
++#include "_pouch_pair.h"
+ 
+ int memfd_create(const char *name, unsigned flags)
+ {
+-	return syscall(SYS_memfd_create, name, flags);
++	if (!name) {
++		errno = EFAULT;
++		return -1;
++	}
++	if ((flags & ~MFD_CLOEXEC) || strnlen(name, 250) == 250) {
++		errno = EINVAL;
++		return -1;
++	}
++	return syscall(SYS_thyla_waterhole, 0,
++	               flags & MFD_CLOEXEC ? POUCH_HANDLE_CLOSE_ON_EXEC : 0);
+ }
+diff --color -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
+--- a/src/misc/ioctl.c
++++ b/src/misc/ioctl.c
+@@ -69,6 +69,8 @@
+  */
+ 
+ #include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
+ #include <termios.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -78,6 +80,7 @@
+ #include <errno.h>
+ #include "syscall.h"
+ #include "_pouch_socket.h"
++#include "_pouch_pair.h"
+ 
+ /* Mirror of the kernel struct t_stat (kernel/include/thylacine/syscall.h,
+  * 88 bytes; only its own size assert below checks this copy; the same local-mirror
+@@ -309,6 +312,9 @@
+ 		 * bridge (no session tag churn). Only a FAM_INET slot with a live
+ 		 * ctl fd; any other fd -> ENOTTY (no kernel ioctl surface). */
+ 		struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
++		struct pouch_pair p;
++		if (!(fd & POUCH_SOCK_TAG) && arg && __pouch_pair_of(fd, &p) == 0)
++			return syscall(SYS_thyla_set_nonblock, fd, *(int *)arg != 0);
+ 		if (!slot || slot->family != POUCH_SOCK_FAM_INET)
+ 			return refuse_fd(fd);
+ 		if (!arg) { errno = EFAULT; return -1; }
+@@ -335,6 +341,11 @@
+ 		 * netd round trip per call; documented in
+ 		 * _pouch_socket.h). */
+ 		struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
++		struct stat st;   /* a socketpair(2) end: what is left of its first message */
++		if (!(fd & POUCH_SOCK_TAG) && arg && fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
++			*(int *)arg = (int)st.st_size;
++			return 0;
++		}
+ 		if (!slot || slot->family != POUCH_SOCK_FAM_INET)
+ 			return refuse_fd(fd);
+ 		if (!arg) { errno = EFAULT; return -1; }
+diff --color -ruN a/src/mman/mmap.c b/src/mman/mmap.c
+--- a/src/mman/mmap.c
++++ b/src/mman/mmap.c
+@@ -51,10 +51,27 @@
+    executable window shares the file's pages, a writable one is a private
+    copy made now, and no write ever reaches the file. Executable bytes need
+    a mount that may back them, EACCES otherwise, as W with X is. Not
+-   served, ENOSYS: MAP_SHARED, whose coherence with the file no private page
+-   gives; a writable map without MAP_FIXED; a map without read. A negative
++   served, ENOSYS: a writable map without MAP_FIXED; a map without read;
++   MAP_SHARED_VALIDATE. A negative
+    descriptor is EBADF here, where the kernel would read it as the
+    anonymous window. */
++/* MAP_SHARED is served for one kind of file, whose memory it is: a memfd_create
++   descriptor that has its size (kernel SYS_WATERHOLE). Any other file is the
++   kernel's ENODEV, since no private page is coherent with it. Read, or read and
++   write if the descriptor may; the mapping keeps that prot and is unmapped
++   whole. A length past the size is EINVAL, where Linux maps it and faults. */
++static void *map_shared(size_t len, int prot, int flags, int fd, off_t off)
++{
++	unsigned pr = (unsigned)prot & (PROT_READ|PROT_WRITE|PROT_EXEC);
++	if (pr & PROT_WRITE) pr |= PROT_READ;
++	if (flags & (MAP_FIXED|MAP_FIXED_NOREPLACE)) {
++		errno = ENOSYS;
++		return MAP_FAILED;
++	}
++	return (void *)__syscall_ret(__syscall(SYS_thyla_burrow_map_file, fd, off, len,
++	                                       pr, POUCH_BURROW_MAP_SHARED, 0));
++}
++
+ static void *map_file(void *start, size_t len, int prot, int flags, int fd,
+                       off_t off)
+ {
+@@ -62,6 +79,8 @@
+ 		errno = EBADF;
+ 		return MAP_FAILED;
+ 	}
++	if ((flags & MAP_TYPE) == MAP_SHARED)
++		return map_shared(len, prot, flags, fd, off);
+ 	unsigned pr = (unsigned)prot & (PROT_READ|PROT_WRITE|PROT_EXEC);
+ 	if (pr & PROT_WRITE) pr |= PROT_READ;
+ 	if ((flags & MAP_TYPE) != MAP_PRIVATE || (flags & MAP_FIXED_NOREPLACE)
+diff --color -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
+--- a/src/network/_pouch_pair.c
++++ b/src/network/_pouch_pair.c
+@@ -0,0 +1,37 @@
++/* pouch -- a socketpair(2) end: which type, and a long write. See _pouch_pair.h. Apart
++ * from _pouch_pair_msg.c because every program links write(2). */
++#include <errno.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include "syscall.h"
++#include "_pouch_pair.h"
++
++hidden int __pouch_pair_of(int fd, struct pouch_pair *p)
++{
++	struct stat st;
++	if (fstat(fd, &st) < 0) return -1;
++	if (!S_ISSOCK(st.st_mode)) {
++		errno = ENOTSOCK;
++		return -1;
++	}
++	p->largest = (size_t)st.st_blksize;
++	p->type = p->largest == POUCH_PAIR_STREAM_QUEUE / 2 ? SOCK_STREAM : SOCK_SEQPACKET;
++	return 0;
++}
++
++hidden ssize_t __pouch_pair_write_long(int fd, const void *buf, size_t len)
++{
++	struct pouch_pair p;
++	size_t done = 0;
++	if (__pouch_pair_of(fd, &p) < 0 || p.type != SOCK_STREAM) {
++		errno = EMSGSIZE;
++		return -1;
++	}
++	while (done < len) {
++		size_t n = len - done < p.largest ? len - done : p.largest;
++		ssize_t r = syscall_cp(SYS_write, fd, (const char *)buf + done, n);
++		if (r < 0) return done ? (ssize_t)done : -1;
++		done += (size_t)r;
++	}
++	return (ssize_t)done;
++}
+diff --color -ruN a/src/network/_pouch_pair_msg.c b/src/network/_pouch_pair_msg.c
+--- a/src/network/_pouch_pair_msg.c
++++ b/src/network/_pouch_pair_msg.c
+@@ -0,0 +1,157 @@
++/* pouch -- send and receive on a socketpair(2) end. See _pouch_pair.h. */
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdlib.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#include "syscall.h"
++#include "_pouch_descriptor.h"
++#include "_pouch_fd.h"
++#include "_pouch_pair.h"
++#include "_pouch_signal.h"
++
++/* MSG_DONTWAIT is one call's. "Do not wait" is a descriptor's, on a hypha each
++ * descriptor's own, so the call goes through a second one and no other thread's call
++ * changes. The descriptor to use, or -errno. */
++static int undelayed(int fd)
++{
++	long f = pouch_descriptor_result(__syscall(SYS_thyla_handle_flags_get, fd));
++	if (f < 0) return (int)f;
++	if (f & POUCH_HANDLE_NONBLOCK) return fd;
++	int own = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++	if (own < 0) return -errno;
++	long r = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, own, 1));
++	if (r < 0) {
++		__syscall(SYS_close, own);
++		return (int)r;
++	}
++	return own;
++}
++
++/* Does the program want to hear of a closed pipe, and is the other end closed? The
++ * kernel's note goes to the process and cannot be held back for one call. An end that
++ * closes between this look and the write is heard of all the same. */
++static int silent_epipe(int fd)
++{
++	void (*h)(int) = __pouch_sigtab[SIGPIPE].sa_handler;
++	if (h == SIG_DFL || h == SIG_IGN) return 0;
++	struct pollfd pfd = { .fd = fd };
++	return poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLHUP);
++}
++
++hidden ssize_t __pouch_pair_send(int fd, const struct iovec *iov, int cnt, int flags)
++{
++	struct pouch_pair p;
++	if (__pouch_pair_of(fd, &p) < 0) return -1;
++	if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR)) {
++		errno = EOPNOTSUPP;
++		return -1;
++	}
++	if ((flags & MSG_NOSIGNAL) && silent_epipe(fd)) {
++		errno = EPIPE;
++		return -1;
++	}
++	if (!(flags & MSG_DONTWAIT)) return writev(fd, iov, cnt);
++
++	int cs;
++	pthread_testcancel();
++	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
++	ssize_t r = -1;
++	int own = undelayed(fd);
++	if (own < 0) {
++		errno = own == -EMFILE ? ENOBUFS : -own;
++	} else {
++		r = writev(own, iov, cnt);
++		if (own != fd) __syscall(SYS_close, own);
++	}
++	pthread_setcancelstate(cs, 0);
++	return r;
++}
++
++/* Until the vector is full, the other end is closed, or a read fails. */
++static ssize_t stream_all(int fd, const struct iovec *iov, int cnt)
++{
++	size_t got = 0;
++	for (int i = 0; i < cnt; i++) {
++		for (size_t at = 0; at < iov[i].iov_len; ) {
++			ssize_t r = read(fd, (char *)iov[i].iov_base + at, iov[i].iov_len - at);
++			if (r < 0) return got ? (ssize_t)got : -1;
++			if (r == 0) return (ssize_t)got;
++			at += (size_t)r;
++			got += (size_t)r;
++		}
++	}
++	return (ssize_t)got;
++}
++
++static void free_message(void *m)
++{
++	free(m);
++}
++
++/* One whole message, however little of it the caller takes. */
++static ssize_t packet(int fd, const struct iovec *iov, int cnt, size_t want,
++                      size_t largest, int flags, int *cut)
++{
++	if (want >= largest) return readv(fd, iov, cnt);
++	char *m = malloc(largest);
++	if (!m) {
++		errno = ENOMEM;
++		return -1;
++	}
++	ssize_t r;
++	int e;
++	pthread_cleanup_push(free_message, m);
++	r = read(fd, m, largest);
++	e = errno;
++	if (r > 0) {
++		__pouch_iov_scatter(iov, cnt, m, (size_t)r < want ? (size_t)r : want);
++		if ((size_t)r > want) {
++			*cut = 1;
++			if (!(flags & MSG_TRUNC)) r = (ssize_t)want;
++		}
++	}
++	pthread_cleanup_pop(1);
++	errno = e;
++	return r;
++}
++
++hidden ssize_t __pouch_pair_recv(int fd, const struct iovec *iov, int cnt, int flags,
++                                 int *cut)
++{
++	struct pouch_pair p;
++	*cut = 0;
++	if (__pouch_pair_of(fd, &p) < 0) return -1;
++	int known = MSG_NOSIGNAL | MSG_DONTWAIT | MSG_CMSG_CLOEXEC |
++	            (p.type == SOCK_STREAM ? MSG_WAITALL : MSG_TRUNC | MSG_WAITALL);
++	if (flags & ~known) {
++		errno = EOPNOTSUPP;
++		return -1;
++	}
++	ssize_t want = __pouch_iov_total(iov, cnt);
++	if (want < 0) return -1;
++
++	int cs, own = fd;
++	if (flags & MSG_DONTWAIT) {
++		pthread_testcancel();
++		pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
++		own = undelayed(fd);
++	}
++	ssize_t r = -1;
++	if (own < 0)
++		errno = own == -EMFILE ? ENOMEM : -own;
++	else if (p.type == SOCK_SEQPACKET)
++		r = packet(own, iov, cnt, (size_t)want, p.largest, flags, cut);
++	else if (flags & MSG_WAITALL)
++		r = stream_all(own, iov, cnt);
++	else
++		r = readv(own, iov, cnt);
++	if (flags & MSG_DONTWAIT) {
++		if (own >= 0 && own != fd) __syscall(SYS_close, own);
++		pthread_setcancelstate(cs, 0);
++	}
++	return r;
++}
+diff --color -ruN a/src/network/getpeername.c b/src/network/getpeername.c
+--- a/src/network/getpeername.c
++++ b/src/network/getpeername.c
+@@ -9,6 +9,7 @@
+ #include <string.h>
+ #include "_pouch_socket.h"
+ #include "syscall.h"
++#include "_pouch_pair.h"
+ 
+ int getpeername(int fd, struct sockaddr *restrict addr, socklen_t *restrict len)
+ {
+@@ -47,5 +48,15 @@
+ 		errno = EOPNOTSUPP;
+ 		return -1;
+ 	}
+-	return socketcall(getpeername, fd, addr, len, 0, 0, 0);
++	/* A socketpair(2) end: the family, and no name. */
++	struct pouch_pair p;
++	if (__pouch_pair_of(fd, &p) < 0) return -1;
++	if (!addr || !len) {
++		errno = EFAULT;
++		return -1;
++	}
++	sa_family_t family = AF_UNIX;
++	memcpy(addr, &family, *len < sizeof family ? *len : sizeof family);
++	*len = sizeof family;
++	return 0;
+ }
+diff --color -ruN a/src/network/getsockname.c b/src/network/getsockname.c
+--- a/src/network/getsockname.c
++++ b/src/network/getsockname.c
+@@ -9,6 +9,7 @@
+ #include <string.h>
+ #include "_pouch_socket.h"
+ #include "syscall.h"
++#include "_pouch_pair.h"
+ 
+ int getsockname(int fd, struct sockaddr *restrict addr, socklen_t *restrict len)
+ {
+@@ -49,5 +50,15 @@
+ 		errno = EOPNOTSUPP;
+ 		return -1;
+ 	}
+-	return socketcall(getsockname, fd, addr, len, 0, 0, 0);
++	/* A socketpair(2) end: the family, and no name. */
++	struct pouch_pair p;
++	if (__pouch_pair_of(fd, &p) < 0) return -1;
++	if (!addr || !len) {
++		errno = EFAULT;
++		return -1;
++	}
++	sa_family_t family = AF_UNIX;
++	memcpy(addr, &family, *len < sizeof family ? *len : sizeof family);
++	*len = sizeof family;
++	return 0;
+ }
+diff --color -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
+--- a/src/network/getsockopt.c
++++ b/src/network/getsockopt.c
+@@ -24,6 +24,7 @@
+ #include <string.h>
+ #include "_pouch_socket.h"
+ #include "syscall.h"
++#include "_pouch_pair.h"
+ 
+ /* Mirrors kernel/include/thylacine/syscall.h::srv_peer_info — 40-byte
+  * record (A-1a appended identity after `alive`). A-3: the uid/gid marshal
+@@ -84,8 +85,34 @@
+ 		return -1;
+ 	}
+ 	if (optname != SO_PEERCRED) {
+-		errno = ENOPROTOOPT;
+-		return -1;
++		/* A socketpair(2) end. It never has a pending error; and SO_PEERCRED below is
++		 * refused on it, because a hypha does not say who holds the other end. */
++		struct pouch_pair p;
++		int val;
++		if (__pouch_pair_of(fd, &p) < 0) return -1;
++		switch (optname) {
++		case SO_TYPE:       val = p.type; break;
++		case SO_DOMAIN:     val = AF_UNIX; break;
++		case SO_PROTOCOL:
++		case SO_ACCEPTCONN:
++		case SO_ERROR:      val = 0; break;
++		case SO_SNDBUF:
++		case SO_RCVBUF:
++			val = p.type == SOCK_STREAM ? POUCH_PAIR_STREAM_QUEUE
++			                            : POUCH_PAIR_PACKET_QUEUE;
++			break;
++		default:
++			errno = ENOPROTOOPT;
++			return -1;
++		}
++		if (!optval || !optlen) {
++			errno = EFAULT;
++			return -1;
++		}
++		socklen_t give = *optlen < sizeof val ? *optlen : (socklen_t)sizeof val;
++		memcpy(optval, &val, give);
++		*optlen = give;
++		return 0;
+ 	}
+ 	if (!optval || !optlen) {
+ 		errno = EFAULT;
+diff --color -ruN a/src/network/recvfrom.c b/src/network/recvfrom.c
+--- a/src/network/recvfrom.c
++++ b/src/network/recvfrom.c
+@@ -16,12 +16,17 @@
+ #include <string.h>
+ #include "_pouch_socket.h"
+ #include "syscall.h"
++#include "_pouch_pair.h"
+ 
+ ssize_t recvfrom(int fd, void *restrict buf, size_t len, int flags,
+                  struct sockaddr *restrict addr, socklen_t *restrict alen)
+ {
+ 	if ((fd & POUCH_SOCK_TAG) == 0) {
+-		return socketcall_cp(recvfrom, fd, buf, len, flags, addr, alen);
++		struct iovec one = { .iov_base = buf, .iov_len = len };
++		int cut;
++		ssize_t n = __pouch_pair_recv(fd, &one, 1, flags, &cut);
++		if (n >= 0 && alen) *alen = 0;   /* the other end has no name */
++		return n;
+ 	}
+ 	if ((flags & ~MSG_NOSIGNAL) != 0) {
+ 		errno = EOPNOTSUPP;
+diff --color -ruN a/src/network/recvmsg.c b/src/network/recvmsg.c
+--- a/src/network/recvmsg.c
++++ b/src/network/recvmsg.c
+@@ -1,68 +1,23 @@
++/* pouch -- recvmsg(2) on a socketpair(2) end. The other side has no name, and no control
++ * data comes with a message. A slot socket has no recvmsg yet. */
++#include <errno.h>
+ #include <sys/socket.h>
+-#include <limits.h>
+-#include <time.h>
+-#include <sys/time.h>
+-#include <string.h>
+ #include "syscall.h"
++#include "_pouch_fd.h"
++#include "_pouch_pair.h"
+ 
+-hidden void __convert_scm_timestamps(struct msghdr *, socklen_t);
+-
+-void __convert_scm_timestamps(struct msghdr *msg, socklen_t csize)
+-{
+-	if (SCM_TIMESTAMP == SCM_TIMESTAMP_OLD) return;
+-	if (!msg->msg_control || !msg->msg_controllen) return;
+-
+-	struct cmsghdr *cmsg, *last=0;
+-	long tmp;
+-	long long tvts[2];
+-	int type = 0;
+-
+-	for (cmsg=CMSG_FIRSTHDR(msg); cmsg; cmsg=CMSG_NXTHDR(msg, cmsg)) {
+-		if (cmsg->cmsg_level==SOL_SOCKET) switch (cmsg->cmsg_type) {
+-		case SCM_TIMESTAMP_OLD:
+-			if (type) break;
+-			type = SCM_TIMESTAMP;
+-			goto common;
+-		case SCM_TIMESTAMPNS_OLD:
+-			type = SCM_TIMESTAMPNS;
+-		common:
+-			memcpy(&tmp, CMSG_DATA(cmsg), sizeof tmp);
+-			tvts[0] = tmp;
+-			memcpy(&tmp, CMSG_DATA(cmsg) + sizeof tmp, sizeof tmp);
+-			tvts[1] = tmp;
+-			break;
+-		}
+-		last = cmsg;
+-	}
+-	if (!last || !type) return;
+-	if (CMSG_SPACE(sizeof tvts) > csize-msg->msg_controllen) {
+-		msg->msg_flags |= MSG_CTRUNC;
+-		return;
+-	}
+-	msg->msg_controllen += CMSG_SPACE(sizeof tvts);
+-	cmsg = CMSG_NXTHDR(msg, last);
+-	cmsg->cmsg_level = SOL_SOCKET;
+-	cmsg->cmsg_type = type;
+-	cmsg->cmsg_len = CMSG_LEN(sizeof tvts);
+-	memcpy(CMSG_DATA(cmsg), &tvts, sizeof tvts);
+-}
+-
+ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
+ {
+-	ssize_t r;
+-	socklen_t orig_controllen = msg->msg_controllen;
+-#if LONG_MAX > INT_MAX
+-	struct msghdr h, *orig = msg;
+-	if (msg) {
+-		h = *msg;
+-		h.__pad1 = h.__pad2 = 0;
+-		msg = &h;
++	int cut;
++	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, ENOSYS);
++	if (!msg) {
++		errno = EFAULT;
++		return -1;
+ 	}
+-#endif
+-	r = socketcall_cp(recvmsg, fd, msg, flags, 0, 0, 0);
+-	if (r >= 0) __convert_scm_timestamps(msg, orig_controllen);
+-#if LONG_MAX > INT_MAX
+-	if (orig) *orig = h;
+-#endif
++	ssize_t r = __pouch_pair_recv(fd, msg->msg_iov, msg->msg_iovlen, flags, &cut);
++	if (r < 0) return -1;
++	msg->msg_namelen = 0;
++	msg->msg_controllen = 0;
++	msg->msg_flags = cut ? MSG_TRUNC : 0;
+ 	return r;
+ }
+diff --color -ruN a/src/network/sendmsg.c b/src/network/sendmsg.c
+--- a/src/network/sendmsg.c
++++ b/src/network/sendmsg.c
+@@ -1,32 +1,26 @@
+-#include <sys/socket.h>
+-#include <limits.h>
+-#include <string.h>
++/* pouch -- sendmsg(2) on a socketpair(2) end: one message, or bytes of a stream. No
++ * descriptor can go with it (SCM_RIGHTS): EOPNOTSUPP. A slot socket has no sendmsg yet. */
+ #include <errno.h>
++#include <sys/socket.h>
+ #include "syscall.h"
++#include "_pouch_fd.h"
++#include "_pouch_pair.h"
+ 
+ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
+ {
+-#if LONG_MAX > INT_MAX
+-	struct msghdr h;
+-	/* Kernels before 2.6.38 set SCM_MAX_FD to 255, allocate enough
+-	 * space to support an SCM_RIGHTS ancillary message with 255 fds.
+-	 * Kernels since 2.6.38 set SCM_MAX_FD to 253. */
+-	struct cmsghdr chbuf[CMSG_SPACE(255*sizeof(int))/sizeof(struct cmsghdr)+1], *c;
+-	if (msg) {
+-		h = *msg;
+-		h.__pad1 = h.__pad2 = 0;
+-		msg = &h;
+-		if (h.msg_controllen) {
+-			if (h.msg_controllen > sizeof chbuf) {
+-				errno = ENOMEM;
+-				return -1;
+-			}
+-			memcpy(chbuf, h.msg_control, h.msg_controllen);
+-			h.msg_control = chbuf;
+-			for (c=CMSG_FIRSTHDR(&h); c; c=CMSG_NXTHDR(&h,c))
+-				c->__pad1 = 0;
+-		}
++	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, ENOSYS);
++	if (!msg) {
++		errno = EFAULT;
++		return -1;
+ 	}
+-#endif
+-	return socketcall_cp(sendmsg, fd, msg, flags, 0, 0, 0);
++	if (msg->msg_controllen) {
++		errno = EOPNOTSUPP;
++		return -1;
++	}
++	if (msg->msg_name && msg->msg_namelen) {
++		struct pouch_pair p;
++		if (__pouch_pair_of(fd, &p) == 0) errno = EISCONN;
++		return -1;
++	}
++	return __pouch_pair_send(fd, msg->msg_iov, msg->msg_iovlen, flags);
+ }
+diff --color -ruN a/src/network/sendto.c b/src/network/sendto.c
+--- a/src/network/sendto.c
++++ b/src/network/sendto.c
+@@ -21,12 +21,19 @@
+ #include <errno.h>
+ #include "_pouch_socket.h"
+ #include "syscall.h"
++#include "_pouch_pair.h"
+ 
+ ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+                const struct sockaddr *addr, socklen_t alen)
+ {
+ 	if ((fd & POUCH_SOCK_TAG) == 0) {
+-		return socketcall_cp(sendto, fd, buf, len, flags, addr, alen);
++		struct iovec one = { .iov_base = (void *)buf, .iov_len = len };
++		if (addr && alen) {
++			struct pouch_pair p;
++			if (__pouch_pair_of(fd, &p) == 0) errno = EISCONN;
++			return -1;
++		}
++		return __pouch_pair_send(fd, &one, 1, flags);
+ 	}
+ 	if ((flags & ~MSG_NOSIGNAL) != 0) {
+ 		errno = EOPNOTSUPP;
+diff --color -ruN a/src/network/setsockopt.c b/src/network/setsockopt.c
+--- a/src/network/setsockopt.c
++++ b/src/network/setsockopt.c
+@@ -1,20 +1,13 @@
+ #include <sys/socket.h>
+-#include <sys/time.h>
+ #include <netinet/in.h>
+ #include <netinet/tcp.h>
+ #include <errno.h>
+ #include "_pouch_socket.h"
+ #include "syscall.h"
++#include "_pouch_pair.h"
+ 
+-#define IS32BIT(x) !((x)+0x80000000ULL>>32)
+-#define CLAMP(x) (int)(IS32BIT(x) ? (x) : 0x7fffffffU+((0ULL+(x))>>63))
+-
+ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen)
+ {
+-	const struct timeval *tv;
+-	time_t s;
+-	suseconds_t us;
+-
+ 	/* net-5: a pouch-tagged fd is not a kernel fd -- it must never reach
+ 	 * __socketcall. For AF_INET, accept the options whose semantics
+ 	 * smoltcp/netd already satisfy (SO_REUSEADDR/SO_REUSEPORT -- no
+@@ -57,35 +50,16 @@
+ 		return -1;
+ 	}
+ 
+-	int r = __socketcall(setsockopt, fd, level, optname, optval, optlen, 0);
+-
+-	if (r==-ENOPROTOOPT) switch (level) {
+-	case SOL_SOCKET:
+-		switch (optname) {
+-		case SO_RCVTIMEO:
+-		case SO_SNDTIMEO:
+-			if (SO_RCVTIMEO == SO_RCVTIMEO_OLD) break;
+-			if (optlen < sizeof *tv) return __syscall_ret(-EINVAL);
+-			tv = optval;
+-			s = tv->tv_sec;
+-			us = tv->tv_usec;
+-			if (!IS32BIT(s)) return __syscall_ret(-ENOTSUP);
+-
+-			if (optname==SO_RCVTIMEO) optname=SO_RCVTIMEO_OLD;
+-			if (optname==SO_SNDTIMEO) optname=SO_SNDTIMEO_OLD;
+-
+-			r = __socketcall(setsockopt, fd, level, optname,
+-				((long[]){s, CLAMP(us)}), 2*sizeof(long), 0);
+-			break;
+-		case SO_TIMESTAMP:
+-		case SO_TIMESTAMPNS:
+-			if (SO_TIMESTAMP == SO_TIMESTAMP_OLD) break;
+-			if (optname==SO_TIMESTAMP) optname=SO_TIMESTAMP_OLD;
+-			if (optname==SO_TIMESTAMPNS) optname=SO_TIMESTAMPNS_OLD;
+-			r = __socketcall(setsockopt, fd, level,
+-				optname, optval, optlen, 0);
+-			break;
+-		}
++	/* A socketpair(2) end. The buffer sizes are advice, and a hypha's are fixed. */
++	struct pouch_pair p;
++	if (__pouch_pair_of(fd, &p) < 0) return -1;
++	if (level != SOL_SOCKET || (optname != SO_SNDBUF && optname != SO_RCVBUF)) {
++		errno = ENOPROTOOPT;
++		return -1;
+ 	}
+-	return __syscall_ret(r);
++	if (!optval || optlen < sizeof(int)) {
++		errno = EINVAL;
++		return -1;
++	}
++	return 0;
+ }
+diff --color -ruN a/src/network/shutdown.c b/src/network/shutdown.c
+--- a/src/network/shutdown.c
++++ b/src/network/shutdown.c
+@@ -15,6 +15,7 @@
+ #include <errno.h>
+ #include "_pouch_socket.h"
+ #include "syscall.h"
++#include "_pouch_pair.h"
+ 
+ int shutdown(int fd, int how)
+ {
+@@ -46,5 +47,9 @@
+ 		}
+ 		return 0;
+ 	}
+-	return socketcall(shutdown, fd, how, 0, 0, 0, 0);
++	/* An end of a socketpair(2) closes whole, with its last descriptor. Said aloud: a
++	 * program that believed in a half-close would wait for the other side for ever. */
++	struct pouch_pair p;
++	if (__pouch_pair_of(fd, &p) == 0) errno = EOPNOTSUPP;
++	return -1;
+ }
+diff --color -ruN a/src/network/socketpair.c b/src/network/socketpair.c
+--- a/src/network/socketpair.c
++++ b/src/network/socketpair.c
+@@ -1,25 +1,55 @@
+-#include <sys/socket.h>
+-#include <fcntl.h>
++/* pouch -- socketpair(2): one hypha, whose two ends are plain descriptors
++ * (_pouch_pair.h). SOCK_DGRAM is refused: a datagram socket never reads the end of the
++ * other side, and a hypha's end always does. */
+ #include <errno.h>
++#include <sys/socket.h>
+ #include "syscall.h"
++#include "_pouch_descriptor.h"
++#include "_pouch_pair.h"
+ 
++/* Two results, as __pouch_pipe has. */
++static long hypha(long flags, long queue, int fd[2])
++{
++	register long x8 __asm__("x8") = SYS_thyla_hypha;
++	register long x0 __asm__("x0") = flags;
++	register long x1 __asm__("x1") = queue;
++	__asm__ __volatile__ ("svc 0" : "+r"(x0), "+r"(x1) : "r"(x8) : "memory");
++	if (x0 < 0) return x0;
++	fd[0] = (int)x0;
++	fd[1] = (int)x1;
++	return 0;
++}
++
+ int socketpair(int domain, int type, int protocol, int fd[2])
+ {
+-	int r = socketcall(socketpair, domain, type, protocol, fd, 0, 0);
+-	if (r<0 && (errno==EINVAL || errno==EPROTONOSUPPORT)
+-	    && (type&(SOCK_CLOEXEC|SOCK_NONBLOCK))) {
+-		r = socketcall(socketpair, domain,
+-			type & ~(SOCK_CLOEXEC|SOCK_NONBLOCK),
+-			protocol, fd, 0, 0);
+-		if (r < 0) return r;
+-		if (type & SOCK_CLOEXEC) {
+-			__syscall(SYS_fcntl, fd[0], F_SETFD, FD_CLOEXEC);
+-			__syscall(SYS_fcntl, fd[1], F_SETFD, FD_CLOEXEC);
++	int wait = !(type & SOCK_NONBLOCK), cloexec = type & SOCK_CLOEXEC;
++	type &= ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
++	if (domain != AF_UNIX) {
++		errno = domain == AF_INET || domain == AF_INET6 ? EOPNOTSUPP : EAFNOSUPPORT;
++		return -1;
++	}
++	if (type != SOCK_STREAM && type != SOCK_SEQPACKET) {
++		errno = ESOCKTNOSUPPORT;
++		return -1;
++	}
++	if (protocol != 0 && protocol != PF_UNIX) {
++		errno = EPROTONOSUPPORT;
++		return -1;
++	}
++	int p[2];
++	long r = hypha(cloexec ? POUCH_HANDLE_CLOSE_ON_EXEC : 0,
++	               type == SOCK_STREAM ? POUCH_PAIR_STREAM_QUEUE : POUCH_PAIR_PACKET_QUEUE,
++	               p);
++	if (r < 0) return __syscall_ret(r);
++	for (int i = 0; i < 2 && !wait; i++) {
++		r = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, p[i], 1));
++		if (r < 0) {
++			if (r != -EBADF || i != 0) __syscall(SYS_close, p[0]);
++			if (r != -EBADF || i != 1) __syscall(SYS_close, p[1]);
++			return __syscall_ret(r);
+ 		}
+-		if (type & SOCK_NONBLOCK) {
+-			__syscall(SYS_fcntl, fd[0], F_SETFL, O_NONBLOCK);
+-			__syscall(SYS_fcntl, fd[1], F_SETFL, O_NONBLOCK);
+-		}
+ 	}
+-	return r;
++	fd[0] = p[0];
++	fd[1] = p[1];
++	return 0;
+ }
+diff --color -ruN a/src/unistd/_pouch_iov.c b/src/unistd/_pouch_iov.c
+--- a/src/unistd/_pouch_iov.c
++++ b/src/unistd/_pouch_iov.c
+@@ -40,7 +40,7 @@
+ /* POSIX's rules: cnt in [0, IOV_MAX], and the lengths summed within
+  * SSIZE_MAX, else EINVAL (Linux instead caps the sum). Answers the total, or
+  * -1 with EINVAL. */
+-static ssize_t iov_total(const struct iovec *iov, int cnt)
++hidden ssize_t __pouch_iov_total(const struct iovec *iov, int cnt)
+ {
+ 	size_t total = 0;
+ 	if (cnt < 0 || cnt > IOV_MAX) { errno = EINVAL; return -1; }
+@@ -76,7 +76,7 @@
+ 	}
+ }
+ 
+-static void scatter(const struct iovec *iov, int cnt, const char *src, size_t n)
++hidden void __pouch_iov_scatter(const struct iovec *iov, int cnt, const char *src, size_t n)
+ {
+ 	for (int i = 0; i < cnt && n; i++) {
+ 		size_t take = iov[i].iov_len < n ? iov[i].iov_len : n;
+@@ -101,7 +101,7 @@
+ 		return xfer(fd, buf, cap, off, flags);
+ 	}
+ 	ssize_t ret = xfer(fd, buf, cap, off, flags);
+-	if (ret > 0) scatter(iov, cnt, buf, (size_t)ret);
++	if (ret > 0) __pouch_iov_scatter(iov, cnt, buf, (size_t)ret);
+ 	return ret;
+ }
+ 
+@@ -136,7 +136,7 @@
+ ssize_t __pouch_iov_rw(int fd, const struct iovec *iov, int cnt, off_t off,
+                        int flags)
+ {
+-	ssize_t total = iov_total(iov, cnt);
++	ssize_t total = __pouch_iov_total(iov, cnt);
+ 	if (total < 0) return -1;
+ 	if ((flags & POUCH_IOV_AT) && (off < 0 || total > LLONG_MAX - off)) {
+ 		errno = EINVAL;
+diff --color -ruN a/src/unistd/write.c b/src/unistd/write.c
+--- a/src/unistd/write.c
++++ b/src/unistd/write.c
+@@ -4,6 +4,7 @@
+ #include <errno.h>
+ #include "syscall.h"
+ #include "_pouch_socket.h"
++#include "_pouch_pair.h"
+ 
+ ssize_t write(int fd, const void *buf, size_t count)
+ {
+@@ -12,5 +13,8 @@
+ 		if (kfd < 0) return -1;
+ 		return syscall_cp(SYS_write, kfd, buf, count);
+ 	}
+-	return syscall_cp(SYS_write, fd, buf, count);
++	ssize_t r = syscall_cp(SYS_write, fd, buf, count);
++	/* Longer than one message of a socketpair(2) stream, which has no such limit. */
++	if (r < 0 && errno == EMSGSIZE) return __pouch_pair_write_long(fd, buf, count);
++	return r;
+ }

@@ -17,15 +17,17 @@ code:
   - usr/lib/pouch/patches/0039-pouch-fdset-guard-ppoll-tag.patch
   - usr/lib/pouch/patches/0041-pouch-poll-stream-socket-shape.patch
   - usr/lib/pouch/patches/0042-pouch-timeout-clamp.patch
+  - usr/lib/pouch/patches/0073-pouch-pair-memfd.patch
   - usr/pouch-hello/pouch-hello-sockets.c
   - usr/pouch-hello/pouch-hello-poll.c
+  - usr/pouch-hello/pouch-hello-pair.c
 audit: hard
 guarded-by: [inv-i1, inv-i28]
 validated-by: [prose, gate-smp]
 locks: [lock-pouch-sock-table]
 design: ["docs/POUCH-DESIGN.md", "docs/NET-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-10-12
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -132,6 +134,40 @@ entirely rather than passing -1 — because the kernel answers `POLLNVAL`
 for `fd < 0`, which counts as ready, defeats the timeout, and busy-spins
 the caller.
 
+## socketpair (0073)
+
+`socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` is one hypha
+([[sub-kernel-hypha]]), and both its ends are **plain descriptors**: no tag, no slot, no
+lock. read, write, readv, writev, poll, dup, fcntl, close-on-exec and a child's inheriting
+an end are the kernel's. What a socket has beyond a file is in `_pouch_pair.c` and
+`_pouch_pair_msg.c`, and works from the descriptor alone:
+
+- **The type is the size of the queues**: 32 KiB for a stream and 64 KiB for packets, which
+  `fstat` shows every holder as the largest message, 16 or 32 KiB. A table in the process
+  that made the pair would leave a child ignorant of it.
+- **A stream's long write.** A hypha answers `EMSGSIZE` for more than one message. Only on
+  that error does `write` ask what the descriptor is, and sends the rest in pieces. Nothing
+  else pays for it. (`_pouch_pair.c` is apart from the rest because every program links
+  `write`.)
+- **A packet's short read.** The kernel keeps the rest of a message for the next read, and
+  a packet socket drops it. `recv` and `recvmsg` read the whole message and give a part,
+  with `MSG_TRUNC`. A plain `read` still finds the rest: the kernel's rule.
+- **`MSG_DONTWAIT` through a second descriptor.** "Do not wait" is each descriptor's own on
+  a hypha (operator vote 17), so the call is made through a dup that has it, and no other
+  thread's call changes. It needs a free number: `ENOBUFS` or `ENOMEM` without one.
+- **`MSG_NOSIGNAL`.** The `pipe` note goes to the process and cannot be held back for one
+  call. Pouch's default ignores it. If the program catches SIGPIPE, a look with `poll` finds
+  an end that is closed already; one that closes between the look and the write is heard.
+
+Refused aloud: `SOCK_DGRAM` (a datagram socket never reads an end), `SCM_RIGHTS`,
+`MSG_PEEK` and `shutdown` (an end closes whole) with `EOPNOTSUPP`, `SO_PEERCRED` (a hypha does
+not say who holds the other side), a destination with `EISCONN`. send and recv on a plain
+descriptor that is no socket are `ENOTSOCK`; they were `ENOSYS`. That includes an accepted
+AF_UNIX connection, which reads as `S_IFREG`.
+
+Tests: `tools/test-pouch-pair.py`, the files against a model of a hypha on the host, with 28
+planted faults; `/bin/pouch-hello-pair` at every boot, between processes.
+
 ## Data structures
 
 `struct pouch_sock_slot[8]` — `in_use` / `state` / `kernel_fd`, plus the
@@ -234,7 +270,7 @@ kernel-attached mount negotiates a 128 KiB msize (CF-3 B).
 [[seam-pouch-sock-single-user]] (the multi-thread bind/connect race and
 every direct slot write built on it) · [[seam-pouch-select-fd-bound]]
 (select/pselect reject valid fds ≥ 64) · [[seam-pouch-sendmsg]]
-(scatter-gather + cmsg stay `ENOSYS`) · [[seam-pouch-readyfd-aba]] (the
+(on a slot socket still `ENOSYS`; no descriptor goes with a message) · [[seam-pouch-readyfd-aba]] (the
 lazy ready-fd slot-reuse ABA, task #222 — pre-registered by the net-6b
 round against this surface before it had a node).
 

@@ -13886,6 +13886,23 @@ static int joey_main(void) {
                      "file as owners, flock, F_SETLKW, the SQLite sequence)\n");
         }
 
+        // B-4 stage 7: the prover of socketpair and memfd_create (0073). Spawn
+        // /bin/pouch-hello-pair -- it and the children it spawns, each of which
+        // knows one descriptor by its number, exchange a stream and messages
+        // over a hypha, then count together in a shared mapping under a
+        // process-shared mutex and semaphore. Boot-fatal.
+        {
+            const char pr_name[]   = "/bin/pouch-hello-pair";
+            const char pr_expect[] = POUCH_CENSUS_PAIR;
+            if (pouch_smoke_one(pr_name, sizeof(pr_name) - 1,
+                                pr_expect, sizeof(pr_expect) - 1) != 0) {
+                t_putstr("joey: B-4 PROBE pouch-hello-pair FAILED\n");
+                return 1;
+            }
+            t_putstr("joey: B-4 PROBE OK (socketpair: streams and packets between "
+                     "processes; memfd_create: shared memory, its mutex)\n");
+        }
+
         // PTY-4: the job-control E2E. The driver (/bin/jc-probe) hosts a
         // REAL /bin/ut on a freshly-minted pts (the ptyhost shape) and
         // scripts the ladder against the master: the session dance + prompt;

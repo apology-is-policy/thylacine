@@ -33,7 +33,7 @@ locks: []
 abis: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-11-19
+updated: 2026-12-22
 ---
 ## fcntl locks and flock (2026-11-02, B-3h4, 0065)
 
@@ -281,7 +281,8 @@ the most: `openat.c` alone has three generations.
   append descriptor keeps appending, where Linux would stop) and "a" on a
   descriptor without O_APPEND is EINVAL, closing the stream. The
   rest are unreachable and stay: `fchdir` / `fchown` (their own calls are
-  sentinels and answer first), `socketpair` and `signalfd` (the same).
+  sentinels and answer first) and `signalfd` (the same); `socketpair` has its own
+  body since 0073 and never reaches one.
 - `fstat` → `SYS_FSTAT` (50); `stat`/`fstatat(path)` → `SYS_STAT` (88),
   the POUNCE walk-query; `lstat`/`fstatat(AT_SYMLINK_NOFOLLOW)` → native
   `SYS_LSTAT` (136, [[dec-2026-10-20-native-lstat-readlink]]), which reports

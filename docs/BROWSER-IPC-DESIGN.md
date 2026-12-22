@@ -655,10 +655,15 @@ message cannot be sent.
 
 | Call | How |
 |---|---|
-| `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A hypha. Each message carries a small header with the offer's number |
+| `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A hypha, whose ends are plain descriptors: `read`, `write` and `poll` need nothing, and a child that inherits one can use it. The type is the size of the queues, 32 or 64 KiB, which `fstat` shows to every holder. `shutdown` is refused, because an end closes whole |
 | `sendmsg`, `recvmsg`, `SCM_RIGHTS` | On such a pair. A descriptor of another kind is refused at send. A program that sends one and closes the socket at once can lose it (6.1), unlike on Linux |
 | `memfd_create`, one `ftruncate`, `mmap(MAP_SHARED)` | A waterhole. A second size change fails |
 | Process-shared mutexes and semaphores | Work in a waterhole, on section 4.2's key |
+
+**`SCM_RIGHTS` is not built, and what this section said about it does not work.** The offer's
+number was to travel in a small header in each message. With one, a plain `read` returns the header, a short
+read leaves a rest without one, and a child that inherited the end does not know it is there. The operator
+has to decide what takes its place; until then such a `sendmsg` answers `EOPNOTSUPP`.
 
 A descriptor for an ordinary file cannot be passed at first (6.3). That will surprise
 some programs. WebKit is not one of them: outside Apple's systems it passes only
