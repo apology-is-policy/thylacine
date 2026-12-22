@@ -12,7 +12,8 @@
 //                    <test>.<k>.out / .err, unless the step redirects them
 //                    (created if absent)
 //   test <name>      opens a test
-//   cwd <dir>        its working directory (each child inherits it)
+//   cwd <dir>        its working directory (each child inherits it); made with
+//                    its parents when it is missing
 //   env <NAME>=<val> set for the test's steps through /env/NAME, which each
 //                    child inherits (meson's per-test env); restored after
 //   step             opens one of the test's steps, which run in order; the
@@ -438,7 +439,10 @@ fn run(t: &Test, base: &str, empty: &str) -> bool {
 
 fn steps(t: &Test, base: &str, empty: &str) -> bool {
     // Before a builtin too: its paths may be relative to the test's directory.
-    if let Err(e) = env::set_current_dir(&t.cwd) {
+    // A run directory that upstream's harness makes for each test is not staged.
+    let went = env::set_current_dir(&t.cwd)
+        .or_else(|_| mkdir_p(&t.cwd).and_then(|()| env::set_current_dir(&t.cwd)));
+    if let Err(e) = went {
         say(&format!("muster: FAIL {}: chdir {}: {}\n", t.name, t.cwd, e));
         return false;
     }

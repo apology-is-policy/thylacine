@@ -317,6 +317,11 @@ is refused by the words it uses, so a release that adds such a check stops the
 build instead of losing it. `tools/test-openssl-testlist.py` holds these rules'
 cases, and the build runs it first.
 
+Upstream's harness makes a run directory for each recipe
+(`test-runs/<recipe>`) and starts its programs there. The stage has none:
+muster makes a test's `cwd` when it is missing, so the directory lands in the
+layer the scenario binds over the build tree, where the test's user can write.
+
 The programs are links to one ([[sub-substrate-build]]), so a manifest's `link`
 entries are what puts them on the device, and muster passes each its own name as
 `argv[0]`, spelled as upstream spells it, because some tests print it.
@@ -341,7 +346,8 @@ None: muster runs one test at a time, as CTest does by default.
 
 ## Error paths
 
-A test that cannot be spawned, a working directory that cannot be entered,
+A test that cannot be spawned, a working directory that cannot be made or
+entered,
 a builtin's unreadable file: that test fails with the reason, and the run
 continues. A malformed or miscounted manifest: exit 2 before any test runs.
 
