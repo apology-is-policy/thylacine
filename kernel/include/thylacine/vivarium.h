@@ -2013,11 +2013,10 @@ enum { VIV_MSG_NOSIGNAL = 0x4000 };
 // identically to the native call.
 //
 // SERVED (N-2a): the with-address UDP datagram shape -- sendto(fd, q, ql,
-// MSG_NOSIGNAL, dest, sl) on a FRESH udp socket. The shell dials `dest` on the
-// ctl fd (netd re-points conn N per call) and moves the bytes on a transient
-// data fid; recvmsg (212) reads the reply and synthesizes msg_name from the
-// recorded destination. This is the DNS path -- res_msend.c sends a query per
-// nameserver this way. (recvfrom with a non-NULL addr stays declined -- musl's
+// MSG_NOSIGNAL, dest, sl) on a FRESH udp socket. The shell writes the datagram
+// with its address header in front (NET-DESIGN 3.5) on a transient data fid;
+// recvmsg (212) reads the reply the same way and takes msg_name from its header.
+// This is the DNS path -- res_msend.c sends a query per nameserver this way. (recvfrom with a non-NULL addr stays declined -- musl's
 // resolver receives via recvmsg, not recvfrom; the recvfrom addr writeback is
 // still unbuilt and honestly ENOSYS.)
 //
@@ -2067,6 +2066,12 @@ u32 vivarium_sockaddr_in_build(u8 *buf, u32 buflen, const u8 ip4[4], u16 port);
 // Build a netd ctl command line: "<verb> a.b.c.d!port". PURE. Returns the
 // length written, or 0 if it would not fit (which the caller must treat as a
 // refusal, never as a zero-length write).
+// The address header of a datagram (9p_wire.h P9_DATA_ADDR_LEN): _put names a
+// destination, _get reads a sender. _get is false for an address that is not
+// IPv4, which netd never sends.
+void vivarium_dgram_header_put(u8 out[52], const u8 ip4[4], u16 port);
+bool vivarium_dgram_header_get(const u8 hdr[52], u8 out_ip4[4], u16 *out_port);
+
 u32 vivarium_net_cmd_ipport(char *buf, u32 buflen, const char *verb,
                             const u8 ip4[4], u16 port);
 

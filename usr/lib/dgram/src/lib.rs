@@ -369,6 +369,16 @@ impl Table {
         }
     }
 
+    /// What became of a datagram the network took: told once, to a connected
+    /// conversation, by its next read or write.
+    pub fn fail(&mut self, n: u32, e: u32) {
+        if let Some(c) = self.conv_mut(n) {
+            if c.peer.is_some() {
+                c.failed = Some(e);
+            }
+        }
+    }
+
     /// The `hangup` verb: give up the port and what waits.
     pub fn hangup(&mut self, n: u32) {
         if let Some(c) = self.conv_mut(n) {
@@ -421,11 +431,7 @@ impl Table {
             return Ok(Way::Out { from, to });
         }
         if !self.deliver(from, to, to.ip, data) {
-            if let Some(c) = self.conv_mut(n) {
-                if c.peer.is_some() {
-                    c.failed = Some(E_CONNREFUSED);
-                }
-            }
+            self.fail(n, E_CONNREFUSED);
         }
         Ok(Way::Done)
     }

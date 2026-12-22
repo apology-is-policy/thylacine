@@ -3122,6 +3122,23 @@ void test_vivarium_net_cmd(void) {
     TEST_ASSERT(vivarium_net_cmd_ipport(buf, 8, "connect", ip, 80) == 0,
                 "no room -> 0, never a truncated verb");
     TEST_ASSERT(vivarium_net_cmd_ipport(NULL, 48, "connect", ip, 80) == 0, "NULL -> 0");
+
+    // The address header a datagram goes out under, byte for byte (NET-DESIGN
+    // 3.5: what netd's own codec reads).
+    u8  hdr[52], back[4] = { 0 };
+    u16 port = 0;
+    for (u32 i = 0; i < sizeof(hdr); i++) hdr[i] = 0xaa;
+    vivarium_dgram_header_put(hdr, ip, 0x1234);
+    for (u32 i = 0; i < sizeof(hdr); i++) {
+        u8 b = (i == 10 || i == 11) ? 0xff : (i >= 12 && i < 16) ? ip[i - 12]
+             : i == 48 ? 0x12 : i == 49 ? 0x34 : 0;
+        TEST_ASSERT(hdr[i] == b, "header byte");
+    }
+    TEST_ASSERT(vivarium_dgram_header_get(hdr, back, &port), "its own form reads back");
+    TEST_ASSERT(port == 0x1234 && back[0] == 10 && back[1] == 0 && back[2] == 2 &&
+                back[3] == 2, "the sender it named");
+    hdr[0] = 0x20;
+    TEST_ASSERT(!vivarium_dgram_header_get(hdr, back, &port), "an IPv6 sender is refused");
 }
 
 void test_vivarium_conn_n(void) {

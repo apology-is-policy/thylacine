@@ -13884,18 +13884,19 @@ static s64 viv_sock_getsockopt(struct Proc *p, u64 fd_raw, u64 level,
     return 0;
 }
 
-// The datagram send past the destination's parse, given it as a kernel address.
-// Re-dial: `connect ip!port` to the socket's own ctl (the guest fd, still ctl
-// for a FRESH socket), proved to be the one this row was claimed with.
-// All-or-nothing, like connect's own verb write. The pin is held through the
-// send: it is a fid on connection N, so netd cannot hand N to another socket
-// while the data file is opened by path below.
+// The datagram send past the destination's parse, given it as a kernel address:
+// one write of the header that names it and the payload behind (NET-DESIGN 3.5).
+// The pin on the socket's own ctl -- the guest fd, still ctl for a FRESH socket,
+// proved to be the one this row was claimed with -- is held through the send: it
+// is a fid on connection N, so netd cannot hand N to another socket while the
+// data file is opened by path below.
 static s64 viv_sock_dgram_send(struct Proc *p, struct viv_socktab *tab,
                                const struct viv_sock *e, u64 fd_raw,
                                u64 buf_va, u64 len, const u8 ip4[4], u16 port) {
-    char cmd[48];
-    u32  clen = vivarium_net_cmd_ipport(cmd, sizeof(cmd), "connect", ip4, port);
-    if (clen == 0) return -(s64)T_E_INVAL;
+    // One byte over the limit is enough for netd to refuse it with EMSGSIZE.
+    if (len > (u64)P9_DATAGRAM_MAX + 1) len = (u64)P9_DATAGRAM_MAX + 1;
+    if (len != 0 && !sys_validate_user_buf(buf_va, len)) return -(s64)T_E_FAULT;
+
     bool connected;
     s64  rc;
     struct Spoor *ctl = viv_sock_pin_ctl(p, tab, fd_raw, e, RIGHT_WRITE, &connected, &rc);
@@ -13904,55 +13905,48 @@ static s64 viv_sock_dgram_send(struct Proc *p, struct viv_socktab *tab,
         // vivarium_sendto_decide answers a destination on a socket past FRESH.
         return connected ? -(s64)T_E_ISCONN : rc;
     }
-    s64 w = spoor_write_on(ctl, (const u8 *)cmd, clen, false, 0);
-    if (w != (s64)clen) {
-        spoor_clunk(ctl);
-        if (w == -(s64)T_E_INTR) return w;   // a caught signal, not a refusal
-        return -(s64)T_E_CONNREFUSED;
-    }
 
-    // Move the payload on a data Spoor opened for exactly this datagram; a UDP
-    // write is one datagram. The staging is the native write's own
-    // (sys_write_staged), with the gates SYS_WRITE applies ahead of it: the range
-    // check, a zero length writing nothing, and the SYS_RW_MAX cap. (No weft
-    // fast path: a freshly opened data fid is never weft-bound.)
-    struct Spoor *dsp;
-    s64 drc = viv_sock_resolve(p, (enum viv_net_proto)e->proto, e->n, "data", &dsp);
-    if (drc < 0) {
-        spoor_clunk(ctl);
-        return drc;
+    // Staged whole or not at all: a datagram is never cut to the memory at hand.
+    u64 total = P9_DATA_ADDR_LEN + len;
+    u8 *msg   = (u8 *)kmalloc(total, 0);
+    struct Spoor *dsp = NULL;
+    if (!msg) {
+        rc = -(s64)T_E_NOMEM;
+        goto out;
     }
-    s64 sent;
-    if (!sys_validate_user_buf(buf_va, len)) sent = -(s64)T_E_FAULT;
-    else if (len == 0)                       sent = 0;
-    else sent = sys_write_staged(p, (hidx_t)-1, dsp, buf_va,
-                                 (len > SYS_RW_MAX) ? (u64)SYS_RW_MAX : len);
+    vivarium_dgram_header_put(msg, ip4, port);
+    if (len != 0 && uaccess_copy_in(msg + P9_DATA_ADDR_LEN, buf_va, len) != 0) {
+        rc = -(s64)T_E_FAULT;
+        goto out;
+    }
+    rc = viv_sock_resolve(p, (enum viv_net_proto)e->proto, e->n, "data", &dsp);
+    if (rc < 0) goto out;
+    rc = spoor_write_on(dsp, msg, total, true, (s64)P9_DATA_ADDR);
+    if (rc >= 0) rc = (rc == (s64)total) ? (s64)len : -(s64)T_E_IO;
+out:
     spoor_clunk(dsp);
+    kfree(msg);
     spoor_clunk(ctl);
-    if (sent < 0) return sent;
+    if (rc < 0) return rc;
 
-    // Record the destination AFTER the send succeeds -- a failed dial must not
-    // overwrite a working remote (recvmsg would then report the wrong peer, which
-    // musl's res_msend rejects via memcmp). Keyed on the snapshot (e->epoch): a
-    // datagram that raced a peer close+reuse of this fd records nowhere.
+    // recvmsg reads an unconnected socket only once it has sent, for only then
+    // has it a port. Keyed on the snapshot (e->epoch): a datagram that raced a
+    // peer close+reuse of this fd records nowhere.
     u32 raddr = ((u32)ip4[0] << 24) | ((u32)ip4[1] << 16)
               | ((u32)ip4[2] << 8)  |  (u32)ip4[3];
     (void)viv_socktab_record_remote(tab, (s32)(s64)fd_raw, e->epoch, raddr, port);
-    return sent;
+    return rc;
 }
 
-// The connectionless UDP datagram send (N-2a): dial `addr` on the ctl fd (netd
-// re-points conn N per call, server.rs), then move the payload on a transient
-// data fid. The guest fd stays `ctl`, so a subsequent sendto to a DIFFERENT peer
-// re-dials the same connection -- which is how res_msend queries several
-// nameservers on one socket. The recorded destination feeds recvmsg's msg_name.
+// The connectionless UDP datagram send (N-2a). The guest fd stays `ctl` and the
+// conversation has no peer, so res_msend can query several nameservers on one
+// socket and hear every one of them.
 static s64 viv_sock_dgram_sendto(struct Proc *p, struct viv_socktab *tab,
                                  const struct viv_sock *e, u64 fd_raw,
                                  u64 buf_va, u64 len, u64 addr_va, u64 addrlen) {
-    // A CONSTRAINED bind cannot be honoured -- netd's connect verb takes only the
-    // remote and silently ignores any local endpoint, so a socket bound to a
-    // specific source port would get an ephemeral one. Refuse it, exactly as
-    // connect() does (the same OPNOTSUPP). An UNCONSTRAINED bind (0.0.0.0:0 --
+    // A CONSTRAINED bind is only recorded (viv_sock_bind), never announced, so a
+    // socket bound to a specific source port would send from another one. Refuse
+    // it, exactly as connect() does (the same OPNOTSUPP). An UNCONSTRAINED bind (0.0.0.0:0 --
     // what musl's resolver does) leaves both fields 0 and proceeds.
     if (e->bound_port != 0 || e->bound_addr != 0) return -(s64)T_E_OPNOTSUPP;
 
@@ -14015,7 +14009,8 @@ static s64 viv_sock_recvfrom(struct Proc *p, u64 fd_raw, u64 buf_va, u64 len,
 }
 
 // recvmsg(fd, msghdr, flags) (N-2b). Reads ONE datagram and, when msg_name is
-// non-NULL, writes back the recorded remote as a byte-exact sockaddr_in -- the
+// non-NULL, writes back its sender as a byte-exact sockaddr_in -- the recorded
+// remote of a CONNECTED socket, the datagram's own header otherwise -- the
 // shape musl's res_msend memcmp's against the nameserver it queried
 // (res_msend.c:216), so any deviation makes DNS silently drop the reply. This is
 // the audit-critical copy-out surface (the getdents64 P0 class): EVERY user
@@ -14089,6 +14084,9 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
         if (drc < 0) return drc;
     }
 
+    // An unconnected socket hears anybody: its datagram brings its sender.
+    u32 hdr = dsp ? P9_DATA_ADDR_LEN : 0;
+
     // Read ONE datagram into a zeroed kernel bounce (cap up to 4 KiB is too big
     // for the kernel stack; zeroed so no uninitialised kernel byte can ever reach
     // the guest). One netd read == one UDP datagram, so all scatter comes from
@@ -14096,23 +14094,38 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
     s64 got     = 0;
     u8 *bounce  = NULL;
     if (cap > 0) {
-        bounce = (u8 *)kzalloc(cap, 0);
+        bounce = (u8 *)kzalloc(hdr + cap, 0);
         if (!bounce) {
             spoor_clunk(dsp);
             return -(s64)T_E_NOMEM;
         }
-        got = dsp ? spoor_read_on(dsp, bounce, cap, false, 0)
+        got = dsp ? spoor_read_on(dsp, bounce, hdr + cap, true, (s64)P9_DATA_ADDR)
                   : spoor_read_common(p, (hidx_t)fd_raw, bounce, cap, false, 0);
     }
     spoor_clunk(dsp);
     if (got < 0) { if (bounce) kfree(bounce); return got; }
+
+    u32 name_addr = e.remote_addr;
+    u16 name_port = e.remote_port;
+    bool named    = false;                     // an empty datagram has a sender
+    if (hdr != 0 && got > 0) {
+        u8 from[4];
+        if (got < (s64)hdr || !vivarium_dgram_header_get(bounce, from, &name_port)) {
+            kfree(bounce);
+            return -(s64)T_E_IO;               // not netd's own form
+        }
+        name_addr = ((u32)from[0] << 24) | ((u32)from[1] << 16)
+                  | ((u32)from[2] << 8)  |  (u32)from[3];
+        got  -= (s64)hdr;
+        named = true;
+    }
 
     // A nonblocking socket's empty read already came back as netd's own EAGAIN
     // (got < 0, above): its connection is in netd's nonblocking mode (NP-5c), and
     // a blocking one parked at netd until a datagram arrived. So 0 bytes is the
     // end of the stream or an empty datagram, whatever the socket's mode -- never
     // EAGAIN, which on a closed peer would read as "try again" forever.
-    if (got == 0) {
+    if (got == 0 && !named) {
         if (bounce) kfree(bounce);
         return 0;
     }
@@ -14130,21 +14143,21 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
         u64 take = (u64)got - off;
         if (take > kiov.len) take = kiov.len;
         if (!sys_validate_user_buf(kiov.base, take)) { kfree(bounce); return -(s64)T_E_FAULT; }
-        if (uaccess_copy_out(kiov.base, bounce + off, take) != 0) { kfree(bounce); return -(s64)T_E_FAULT; }
+        if (uaccess_copy_out(kiov.base, bounce + hdr + off, take) != 0) { kfree(bounce); return -(s64)T_E_FAULT; }
         off += take;
     }
     kfree(bounce);
 
-    // msg_name writeback: the recorded remote as a byte-exact sockaddr_in, but
+    // msg_name writeback: the sender as a byte-exact sockaddr_in, but
     // only when the guest supplied a buffer. A CONNECTED socket with no recorded
     // remote (remote_port == 0) reports a zero-length name, which is Linux's
     // shape for a connected recvmsg the caller did not need the peer from.
     u32 out_namelen = 0;
-    if (mh.msg_name != 0 && mh.msg_namelen > 0 && e.remote_port != 0) {
-        u8  ip4[4] = { (u8)(e.remote_addr >> 24), (u8)(e.remote_addr >> 16),
-                       (u8)(e.remote_addr >> 8),  (u8)(e.remote_addr) };
+    if (mh.msg_name != 0 && mh.msg_namelen > 0 && name_port != 0) {
+        u8  ip4[4] = { (u8)(name_addr >> 24), (u8)(name_addr >> 16),
+                       (u8)(name_addr >> 8),  (u8)(name_addr) };
         u8  sabuf[16];
-        u32 salen = vivarium_sockaddr_in_build(sabuf, sizeof(sabuf), ip4, e.remote_port);
+        u32 salen = vivarium_sockaddr_in_build(sabuf, sizeof(sabuf), ip4, name_port);
         if (salen == 0) return -(s64)T_E_INVAL;           // unreachable (16-byte buf)
         u32 copy = (mh.msg_namelen < salen) ? mh.msg_namelen : salen;
         if (!sys_validate_user_buf(mh.msg_name, copy)) return -(s64)T_E_FAULT;

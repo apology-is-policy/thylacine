@@ -903,14 +903,16 @@ nameserver it queried. Four kernel pieces close it:
   for a non-blocking socket and got a blocking one hangs the drain loop below.
 - **N-2a** — the **unconnected UDP `sendto(dest)`**. `vivarium_sendto_decide`
   gained the `proto` argument and admits the datagram shape for a `FRESH` udp
-  socket; the shell dials `connect ip!port` on the `ctl` fd (netd re-points the
-  connection **per datagram**, `server.rs`) and moves the payload on a **`data`
-  Spoor opened for exactly that datagram** (a private Spoor since NP-5b, never a
-  guest fd). The destination is recorded in
+  socket; the shell writes the payload with its destination in front, one request
+  (NET-DESIGN 3.5; until B-3k it wrote `connect` before every datagram, which now
+  means "hear this peer only" and would lose the first of two nameservers), on a
+  **`data` Spoor opened for exactly that datagram** (a private Spoor since NP-5b,
+  never a guest fd). The destination is recorded in
   the socktab (`remote_addr`/`remote_port`, growing `viv_sock` 16→24).
 - **N-2b** — `recvmsg` (nr 212, previously blanket ENOSYS). Reads one datagram
-  into a kernel bounce, scatters it across the guest iovecs, and synthesizes
-  `msg_name` = the recorded remote as a **byte-exact `sockaddr_in`** (musl
+  into a kernel bounce, scatters it across the guest iovecs, and writes
+  `msg_name` = the datagram's own sender (a connected socket's recorded remote)
+  as a **byte-exact `sockaddr_in`** (musl
   `memcmp`s it, so any deviation silently drops the reply). Every copy-out is
   bounded by `sys_validate_user_buf` — the same guard the native `getdents64` arm
   carries, because this is the identical variable-length-copy-to-a-guest-pointer

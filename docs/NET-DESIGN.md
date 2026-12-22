@@ -213,6 +213,8 @@ port.
   waiting are dropped. A second `connect` changes the peer.
 - `disconnect` — no peer again; the port stays.
 - `hangup` — give up the port; reads answer end of file.
+- `headers` — Plan 9's own: every read and write of `data` carries the address
+  header described below. For programs written to Plan 9's `/net`, Go's among them.
 
 | Refusal | errno |
 |---|---|
@@ -249,8 +251,8 @@ read fills all of it. A write names the destination in `raddr` and `rport`, all
 zero for the peer, and may name the source address in `laddr`; the rest is
 ignored, as in Plan 9.
 
-Plan 9 sets this per conversation, with the ctl message `headers`. Here it is per
-request, because one descriptor has to serve both a BSD `read()`, which takes the
+Plan 9 has only the mode for the whole conversation. The offset asks per request,
+because one descriptor has to serve both a BSD `read()`, which takes the
 bare datagram, and `recvfrom()`, which wants its sender: a mode would leave the C
 library to know which descriptors are sockets, and that knowledge does not
 survive `dup`, `fork` or `exec`.

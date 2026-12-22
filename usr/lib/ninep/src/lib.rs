@@ -169,6 +169,7 @@ pub const E_ADDRNOTAVAIL: u32 = 99;
 pub const E_NETUNREACH: u32 = 101;
 pub const E_NOBUFS: u32 = 105;
 pub const E_ISCONN: u32 = 106;
+pub const E_HOSTUNREACH: u32 = 113;
 /// ESTALE: the file a fid named has died. A client reads this one by value: the kernel reads a
 /// server's `E_BADF` as EIO, which a client cannot tell from a lost link (docs/ERRORS.md).
 pub const E_STALE: u32 = 116;

@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+dgram = { path = "../lib/dgram" }
 libdriver = { path = "../lib/libdriver" }
 libthyla-rs = { path = "../lib/libthyla-rs" }
 netdev = { path = "../lib/netdev" }
