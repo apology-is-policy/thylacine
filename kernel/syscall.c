@@ -5256,6 +5256,7 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
 static s64 sys_open_create_from(struct Proc *p, struct Spoor *start, u64 start_fd_raw,
                                 const char *kpath, u64 klen, u64 omode_raw, u64 perm_raw,
                                 const struct sys_open_finish *how) {
+    // width: sys_open_create_kpath_how refused every bit outside the valid set
     u32  perm  = (u32)perm_raw;
     bool excl  = (omode_raw & SYS_WALK_OPEN_OEXCL) != 0;
     bool isdir = (perm & SYS_WALK_CREATE_DMDIR) != 0;

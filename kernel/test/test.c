@@ -2153,6 +2153,7 @@ struct test_case g_tests[] = {
     { "loom.held_ops_need_room",         test_loom_held_ops_need_room,         false, NULL },
     { "loom.admission_counts_admitting",  test_loom_admission_counts_admitting, false, NULL },
     { "loom.wait_counts_admitting",       test_loom_wait_counts_admitting,      false, NULL },
+    { "loom.wait_takes_what_it_owes",     test_loom_wait_takes_what_it_owes,    false, NULL },
     { "loom.drain_waits_for_admitting",   test_loom_drain_waits_for_admitting,  false, NULL },
     { "loom.cq_waiter_wake",             test_loom_cq_waiter_wake,             false, NULL },
     { "loom.poll",                       test_loom_poll,                       false, NULL },

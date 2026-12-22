@@ -46,6 +46,7 @@
 #include <thylacine/vma.h>
 #include <thylacine/cons.h>          // C2-k1b: CONS_* flags + the cons test hooks
 #include <thylacine/spoor.h>         // C2-k1b F1: struct Spoor for the identity test
+#include <thylacine/territory.h>
 #include <thylacine/dev.h>           // C2-k1b F1: devcons/devramfs + spoor_is_console
 
 #include "../../mm/slub.h"          // #127: a real sigtab, so proc_free frees it
@@ -6488,7 +6489,8 @@ void test_vivarium_ioctl_cons_identity_and_gate(void) {
     struct Proc *was = proc_test_console_owner();
     proc_set_console_owner(p);
     s64 r_own = viv_ioctl_for_test(p, (u64)fd, VIV_TCSETS, user_ok);
-    proc_confine(p);
+    p->territory = territory_alloc();
+    if (p->territory) proc_confine(p);   // without one the leg is red below
     s64 r_conf = viv_ioctl_for_test(p, (u64)fd, VIV_TCSETS, user_ok);
     proc_set_console_owner(was);
     TEST_EXPECT_EQ(r_own, -(s64)T_E_FAULT, "control: TCSETS from the owner reaches copy_in");

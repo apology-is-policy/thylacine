@@ -2471,9 +2471,11 @@ void test_loom_regbuf_foreign_charge_not_refunded(void) {
 // waiter.
 static struct Loom *g_lwa_ring;
 static bool g_lwa_done, g_lwa_exited;
+static u32  g_lwa_submit;
+static int  g_lwa_took;
 
 static void lwa_waiter_entry(void) {
-    (void)loom_enter(g_lwa_ring, 0, 1, 0);
+    g_lwa_took = loom_enter(g_lwa_ring, g_lwa_submit, 1, 0);
     __atomic_store_n(&g_lwa_done, true, __ATOMIC_RELEASE);
     // The terminal EXITING handshake (the loom_sqpoll_main idiom).
     (void)spin_lock_irqsave(NULL);
@@ -2549,6 +2551,43 @@ void test_loom_wait_counts_admitting(void) {
     TEST_ASSERT(parked, "the waiter parked in the wait's sleep");
     TEST_EXPECT_EQ((u64)(h->cq_tail - h->cq_head), (u64)1, "the phantom's CQE ended the wait");
     loom_unref(l);
+}
+
+// An ENTER whose SQE had no room takes it as soon as there is some, in its own wait. Siblings
+// hold every slot, and give them back without a completion, as an SQE that goes to the chain does.
+void test_loom_wait_takes_what_it_owes(void) {
+    struct Loom *l = loom_create(4, 4, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+    loom_stage_sqe(l, 0, LOOM_OP_NOP, 0, 0, 0, 0x0DEDu);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    spin_lock(&l->lock);
+    l->admitting = 4;
+    spin_unlock(&l->lock);
+    g_lwa_ring   = l;
+    g_lwa_submit = 1;
+    struct Thread *t = lwa_spawn();
+    if (!t) g_lwa_submit = 0;
+    TEST_ASSERT(t != NULL, "spawn the waiter");
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE) ||
+                          (!poll_waiter_list_empty(&l->cq_waiters) && t->state == THREAD_SLEEPING));
+    bool parked = !poll_waiter_list_empty(&l->cq_waiters) && t->state == THREAD_SLEEPING;
+    u32  head   = l->sq_head;
+    spin_lock(&l->lock);
+    l->admitting = 0;
+    spin_unlock(&l->lock);
+    poll_waiter_list_wake(&l->cq_waiters);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE));
+    g_lwa_submit = 0;
+    TEST_ASSERT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE), "the wait ended");
+    thread_free(t);
+    int took = g_lwa_took;
+    u32 tail = l->cq_tail;
+    u64 what = cqes[0].user_data;
+    loom_unref(l);
+    TEST_ASSERT(parked && head == 0, "no room: the SQE stays in the ring and the wait sleeps");
+    TEST_ASSERT(took == 1 && tail == 1 && what == 0x0DEDu, "with room the wait takes it and counts it");
 }
 
 // Actual native registry + navigation handle + private owner, without a peer

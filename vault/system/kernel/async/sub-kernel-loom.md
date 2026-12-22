@@ -530,7 +530,14 @@ unless streams hold ops between shots. A ring of 4096 costs 931 pages in all, on
 
 `loom_reap_terminal` puts an op on `op_free` in the hold that unlinks it, and releases its pins after
 that. The other order loses a wake: the poll thread finds none free and none finished, parks on what is
-in flight, and the op that another thread is still releasing comes back without an event. A mutation
+in flight, and the op that another thread is still releasing comes back without an event. It answers
+whether an op is free, and not whether it reaped one: a sibling may have reaped between the caller's look
+and this one, and an answer of "nothing finished" left the entry in the ring with an op free (round 5,
+R5-4). Everything that comes back and an admission check counts moves `drive_gen`, and an ENTER takes the
+entries it still owes inside its wait (`loom.wait_takes_what_it_owes`), since a completion it waits for may
+depend on one. The completion callback posts and records in one hold (R5-5), and owes the waiters' wake
+inside it: once the op is terminal another thread can reap it, close the ring and free it, and
+`loom_free` waits only for a walk that is owed already. A mutation
 op's names are the submitter's `kmalloc` and end with its submit, because the frame is built by then.
 Witnesses: `9p_client.loom_streams_keep_their_ops`, `9p_client.loom_held_op_reaps_for_its_own`,
 `loom.held_ops_need_room`, and `loom_idle_for_test`, which counts both free lists.

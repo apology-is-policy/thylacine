@@ -487,12 +487,12 @@ struct Loom {
     // Bumped under `lock` (loom_drive_moved_locked) by every CQE post on a
     // public ring (a private ring has no drive_gen waiter), every
     // completion's state update (a re-arm flagged, a chain result, an op
-    // terminal) and every op that goes in flight (a submit's link, a re-arm
-    // claimed). A waiter that read it before driving the ring and finds it
-    // moved when it would sleep re-drives instead: a completion read by another
-    // thread posts its CQE before it records the re-arm or the chain result,
-    // and a sibling's submit can put an op on a client the waiter has not
-    // hooked (LOOM.md 8.6). Read lock-free (acquire) at a waiter's loop top.
+    // terminal), every op that goes in flight (a submit's link, a re-arm
+    // claimed), and everything that comes back and an admission check counts (a
+    // reservation, an op, a held-op entry). A waiter that read it before driving
+    // the ring and finds it moved when it would sleep re-drives instead: a
+    // sibling's submit can put an op on a client the waiter has not hooked, and
+    // what this one was refused for may be there now (LOOM.md 8.6). Read lock-free (acquire) at a waiter's loop top.
     u32 drive_gen;
     // Loom-3. Kernel-PRIVATE authoritative submission-queue head (under `lock`):
     // the SQ-index ring slot the kernel consumes next. The shared
@@ -629,6 +629,8 @@ u32 loom_chain_pages(const struct Loom *l);
 u32 loom_op_pages(const struct Loom *l);
 #ifdef KERNEL_TESTS
 bool loom_idle_for_test(struct Loom *l);
+void loom_no_op_hook_for_test(void (*hook)(struct Loom *));
+void loom_reap_for_test(struct Loom *l);
 #endif
 #ifdef KERNEL_TESTS
 // Internal layout constructor for the private service owner. Geometry only:

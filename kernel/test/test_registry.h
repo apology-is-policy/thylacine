@@ -827,6 +827,7 @@ void test_loom_held_ops_are_the_rings(void);
 void test_loom_held_ops_need_room(void);
 void test_loom_admission_counts_admitting(void);
 void test_loom_wait_counts_admitting(void);
+void test_loom_wait_takes_what_it_owes(void);
 void test_loom_drain_waits_for_admitting(void);
 void test_loom_cq_waiter_wake(void);
 void test_loom_poll(void);

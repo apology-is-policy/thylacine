@@ -10,7 +10,7 @@ import argparse,json,os,shlex,subprocess,tempfile,importlib.util
 ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('progress_fixture',ROOT/'tools/test-9p-client-progress.py');helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
 spec=importlib.util.spec_from_file_location('host_sanitizer_cc',ROOT/'tools/host-sanitizer-cc.py');sanitizer_cc=importlib.util.module_from_spec(spec);spec.loader.exec_module(sanitizer_cc)
-NAMES=['align_up_u32','is_pow2_u32','loom_measure','loom_create_layout','chain_order','with_chain','loom_create','loom_create_with_receipts','loom_drive_moved_locked','loom_post_cqe']
+NAMES=['align_up_u32','is_pow2_u32','loom_measure','loom_create_layout','chain_order','with_chain','loom_create','loom_create_with_receipts','loom_drive_moved_locked','loom_post_cqe_locked','loom_post_cqe']
 PROVIDED=['provided_same','provided_pool','provided_cell','loom_provided_deliver']
 LEDGERS=['kernel/loom_service_pool.c','kernel/loom_service_pool_table.c','kernel/loom_service_slots.c','kernel/loom_service_requests.c']
 OBSERVED='publication pairs payload receipt and lease before tail'

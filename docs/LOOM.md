@@ -305,7 +305,9 @@ structured client API the design rests on):
 - `SYS_LOOM_ENTER(loom_fd, u32 to_submit, u32 min_complete, u32 flags) -> n`
   — consume up to `to_submit` SQEs from the SQ (in SQ-index order), dispatch
   each, then block until at least `min_complete` CQEs are available (or return
-  per `LOOM_ENTER_NONBLOCK`; the wait is death-interruptible, #811). With SQPOLL,
+  per `LOOM_ENTER_NONBLOCK`; the wait is death-interruptible, #811). SQEs there was no
+  room for are taken while it waits, as room comes, and counted in `n`: asleep over them
+  it could wait for a completion that depends on one. With SQPOLL,
   submission is automatic; `ENTER` is used only to wake an idled poll-thread or
   to wait for completions (the zero-syscall steady state).
 
@@ -634,25 +636,27 @@ completion another thread read), an SQE produced or a CQE reaped since the
 loop top, or stop. Each is somebody's event, so a ring whose CQ cannot admit
 does not spin.
 
-**`drive_gen` (as built 2026-10-06).** A completion that another thread reads
-posts its CQE before it records what the completion changes for the ring's
-driver: a multishot op's re-arm, a chain successor's gate. A waiter woken by
-that CQE can re-check before the record, find nothing to re-arm or admit, and
-sleep with nothing left to wake it. A sibling thread's submit can likewise put
-an op on a client the waiter collected before it, between the waiter's client
-hooks and its CQ hook. Each ring keeps a generation, `drive_gen`, bumped under
-`l->lock` by the CQE post, by the completion's state update, and by every op
-that goes in flight (a submit's link, a re-arm claimed). Two CQE posters skip
+**`drive_gen` (as built 2026-10-06, widened 2026-12-23).** A sibling thread's submit can
+put an op on a client the waiter collected before it, between the waiter's client
+hooks and its CQ hook. And a waiter that was refused something, a CQ slot, an op, a held-op
+entry, can find that it came back between its look and its sleep. Each ring keeps a
+generation, `drive_gen`, bumped under `l->lock` by the CQE post, by the completion's state
+update, by every op that goes in flight (a submit's link, a re-arm claimed), and by
+everything that comes back (a reservation, an op, a held-op entry). Two CQE posters skip
 it, both private-ring only (`loom_private_post_terminal`,
 `loom_provided_deliver`): no `drive_gen` waiter runs on a private ring, whose
 `ENTER` is `loom_private_enter` and whose kthread parks on its own engine
 wait. The `ENTER`'s sleep and the kthread's in-flight park sample it at the
 loop top and sleep only if it has not moved, re-reading it under `l->lock`
-after the CQ hook is filed: a completion after that read flags the hook. The
-completion half predates the fan-in (OPEN-BUGS 2026-10-06 16:20Z); its window
-needs a completer on another CPU between its post and its record, and no test
-reproduces it deterministically. The submit half is the fan-in's own, and a
-test stalls the waiter in that window (`9p_client.loom_enter_sees_a_sibling_submit`).
+after the CQ hook is filed: a completion after that read flags the hook.
+
+A completion posts its CQE and records what it changes for the ring (its reservation, a
+re-arm, a chain result) in one hold. Until 2026-12-23 there were two, and a program that
+polled `cq_tail`, took the CQE and entered again between them was refused for a slot
+that was already free, and slept over its own SQE. No test reproduces that window; it is gone.
+The submit half has one that stalls the waiter in it
+(`9p_client.loom_enter_sees_a_sibling_submit`), and so has an op that a sibling reaps between a
+driver's look and its own reap (`9p_client.loom_held_op_reaps_for_its_own`).
 
 **Lifetime.** The Loom owns the kthread; `loom_free` sets `stopping`, wakes the
 park Rendez, and **joins** the kthread before freeing the ring (the kthread only

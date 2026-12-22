@@ -1232,7 +1232,7 @@ static void loom_free(struct Loom *l) {
     while (op) {
         struct loom_async_op *next = op->next;
         p9_client_abandon_async(op->client, &op->rpc);
-        if (op->pinned_buf) burrow_unref(op->pinned_buf);   // Loom-6: release the buffer pin
+        if (op->pinned_buf) loom_drop_pin_settling(l, op->pinned_buf);   // Loom-6: the buffer pin
         if (op->pinned2)    spoor_clunk(op->pinned2);        // Loom-6b-2: second fid pin
         spoor_clunk(op->pinned);
         op = next;
@@ -1896,20 +1896,21 @@ int loom_register_buffers(struct Loom *l, struct Proc *p,
 }
 
 // Something a public ring's driver must act on moved: a CQE, a completion's
-// re-arm or chain result, an op gone in flight. Under l->lock (struct Loom,
-// drive_gen). Two CQE posters skip it, both private-ring only
+// re-arm or chain result, an op gone in flight, or something an admission check
+// counts that came back (a reservation, an op, a held-op entry). Under l->lock
+// (struct Loom, drive_gen). Two CQE posters skip it, both private-ring only
 // (loom_private_post_terminal, loom_provided_deliver): no drive_gen waiter
 // runs on a private ring.
 static void loom_drive_moved_locked(struct Loom *l) {
     __atomic_store_n(&l->drive_gen, l->drive_gen + 1u, __ATOMIC_RELEASE);
 }
 
-VISIBLE_IF_KERNEL_TESTS
-int loom_post_cqe(struct Loom *l, u64 user_data, s32 result, u32 flags) {
-    if (!l || l->magic != LOOM_MAGIC) return -1;
+// The post, in the caller's hold of l->lock, so that what the completion changes for
+// the ring can be recorded in the same one. On 0 the caller owes the CQ waiters their
+// wake (poll_wake_deferred(&l->cq_owed)): after the hold when it keeps the ring alive,
+// inside it when only the op does.
+static int loom_post_cqe_locked(struct Loom *l, u64 user_data, s32 result, u32 flags) {
     if (flags & LOOM_CQE_SERVICE_BUFFER) return -1;
-
-    spin_lock(&l->lock);
     struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
     // The write position comes ONLY from kernel-private state -- never from the
     // shared header, which userspace can corrupt. Reading `h->cq_tail` / `h->cq_mask`
@@ -1930,7 +1931,6 @@ int loom_post_cqe(struct Loom *l, u64 user_data, s32 result, u32 flags) {
         // Count the dropped post; Loom-3's submit-time admission makes this
         // unreachable in production (then `overflow` is a pure diagnostic).
         __atomic_store_n(&h->overflow, h->overflow + 1u, __ATOMIC_RELEASE);
-        spin_unlock(&l->lock);
         return -1;
     }
 
@@ -1952,7 +1952,16 @@ int loom_post_cqe(struct Loom *l, u64 user_data, s32 result, u32 flags) {
     l->cq_tail = tail + 1u;
     __atomic_store_n(&h->cq_tail, l->cq_tail, __ATOMIC_RELEASE);
     loom_drive_moved_locked(l);
+    return 0;
+}
+
+VISIBLE_IF_KERNEL_TESTS
+int loom_post_cqe(struct Loom *l, u64 user_data, s32 result, u32 flags) {
+    if (!l || l->magic != LOOM_MAGIC) return -1;
+    spin_lock(&l->lock);
+    int rc = loom_post_cqe_locked(l, user_data, result, flags);
     spin_unlock(&l->lock);
+    if (rc != 0) return rc;
 
     // Loom-4 (specs/loom.tla PostCqe-wake): the CQ is now non-empty -- wake any
     // SYS_LOOM_ENTER thread sleeping for min_complete on the CQ wait-list. Wake
@@ -2204,16 +2213,15 @@ static void loom_async_complete(struct p9_rpc *rpc, int status,
     else                                       term = false;  // a MORE shot -> re-arm
 
     u32 cqe_flags = term ? 0u : LOOM_CQE_MORE;
-    int posted = loom_post_cqe(l, op->user_data, result, cqe_flags);
-
-    // Update op state under l->lock so the reap / re-arm sweeps observe a
-    // consistent (terminal | rearm, async_inflight) pair. The CQE was already
-    // posted above. This op's reservation is resolved EITHER WAY: a MORE shot
-    // re-acquires its next slot in loom_rearm_pending; a terminal needs none.
+    // The CQE and the op's state in ONE hold: whoever sees the completion, a
+    // program polling cq_tail too, finds its reservation given back, its re-arm
+    // flagged and its chain result set. In two, a program that took the CQE and
+    // entered again in between was refused for a slot that was already free, and
+    // slept over its own SQE. This op's reservation is resolved EITHER WAY: a MORE
+    // shot re-acquires its next slot in loom_rearm_pending; a terminal needs none.
     spin_lock(&l->lock);
-    // The CQE above already woke the CQ wait-list: a waiter it woke may re-drive
-    // before this section runs, so this moves drive_gen too (LOOM.md 8.6).
-    loom_drive_moved_locked(l);
+    int posted = loom_post_cqe_locked(l, op->user_data, result, cqe_flags);
+    loom_drive_moved_locked(l);        // the state below, also when nothing was posted
     if (l->async_inflight > 0) l->async_inflight--;
     if (!term && posted == 0) {
         op->shots++;
@@ -2231,6 +2239,11 @@ static void loom_async_complete(struct p9_rpc *rpc, int status,
             op->chain->state = failed ? LOOM_CHAIN_DONE_FAIL : LOOM_CHAIN_DONE_OK;
         }
     }
+    // INSIDE the hold (object -> list -> rendez, poll.h's order), the last use of the
+    // ring here: once it ends a sibling may reap a terminal op, and with no op left to
+    // abandon loom_free takes no lock of this client. Its await sees a walk that is owed
+    // already, and could not see one about to be.
+    if (posted == 0) poll_wake_deferred(&l->cq_owed);
     spin_unlock(&l->lock);
 }
 
@@ -2385,7 +2398,22 @@ static struct loom_async_op *loom_op_take_locked(struct Loom *l) {
 static void loom_op_put_locked(struct Loom *l, struct loom_async_op *op) {
     op->next   = l->op_free;
     l->op_free = op;
+    loom_drive_moved_locked(l);
 }
+
+#ifdef KERNEL_TESTS
+// Where a driver has found no op free and has let the lock go: a sibling's turn.
+static void (*loom_no_op_hook)(struct Loom *);
+void loom_no_op_hook_for_test(void (*hook)(struct Loom *)) {
+    __atomic_store_n(&loom_no_op_hook, hook, __ATOMIC_RELEASE);
+}
+static void loom_no_op_point(struct Loom *l) {
+    void (*hook)(struct Loom *) = __atomic_load_n(&loom_no_op_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook(l);
+}
+#else
+static void loom_no_op_point(struct Loom *l) { (void)l; }
+#endif
 
 // The driver's op becomes this submit's, as new.
 static struct loom_async_op *loom_op_adopt(struct loom_async_op **free_op) {
@@ -2859,7 +2887,7 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
 
 fail:
     kfree(names);
-    if (buf) burrow_unref(buf);
+    if (buf) loom_drop_pin_settling(l, buf);
     if (sp2) spoor_clunk(sp2);
     if (sp)  spoor_clunk(sp);
     loom_chain_done(l, chain, false);
@@ -3071,6 +3099,7 @@ static void loom_admitted(struct Loom *l, struct loom_async_op *spare) {
     spin_lock(&l->lock);
     if (spare) loom_op_put_locked(l, spare);
     if (l->admitting > 0) l->admitting--;
+    loom_drive_moved_locked(l);
     spin_unlock(&l->lock);
     // A waiter asleep only because this op could still post re-samples: the op
     // posted (it was woken then too), went in flight (it may need to pump), or
@@ -3110,14 +3139,15 @@ short loom_poll(struct Loom *l, short events, struct poll_waiter *pw) {
 
 // Reclaim terminal async ops: each goes from inflight_ops to op_free in one hold, and its
 // pins are released after it, OUTSIDE the lock (spoor_clunk may sleep, on a server that may
-// never answer). In that order, so that a driver that finds no op free and none terminal
-// knows that all are in flight, between shots, or in a sibling's hand, each of which wakes
-// it when it moves; an op on its way back would wake nobody. False = nothing was terminal.
-// Idempotent; safe to call when nothing is.
+// never answer). Answers whether an op is free, as the last hold saw it, whoever freed it:
+// false says that at ONE moment none was free and none terminal, so all were in flight,
+// between shots, or in a sibling's hand, and each of these wakes a waiter when it moves.
+// ("None was terminal" would not say it: a sibling may have reaped since the caller looked.)
+// Idempotent; safe to call when nothing is terminal.
 #define LOOM_REAP_BATCH 16
 static bool loom_reap_terminal(struct Loom *l) {
     struct { struct Spoor *fid, *fid2; struct Burrow *buf; } pins[LOOM_REAP_BATCH];
-    bool any = false;
+    bool room;
     u32 n;
     do {
         n = 0;
@@ -3132,16 +3162,20 @@ static bool loom_reap_terminal(struct Loom *l) {
             n++;
             loom_op_put_locked(l, op);
         }
+        room = l->op_free != NULL;
         spin_unlock(&l->lock);
         for (u32 i = 0; i < n; i++) {
-            if (pins[i].buf)  burrow_unref(pins[i].buf);
+            if (pins[i].buf)  loom_drop_pin_settling(l, pins[i].buf);
             if (pins[i].fid2) spoor_clunk(pins[i].fid2);
             spoor_clunk(pins[i].fid);
         }
-        if (n) any = true;
     } while (n == LOOM_REAP_BATCH);
-    return any;
+    return room;
 }
+
+#ifdef KERNEL_TESTS
+void loom_reap_for_test(struct Loom *l) { (void)loom_reap_terminal(l); }
+#endif
 
 // Re-arm (re-issue) every MORE-pending multishot op the CQ can admit (Loom-5;
 // specs/loom_multishot.tla PostShot -> re-arm). Runs in the drive loop OUTSIDE
@@ -3266,6 +3300,7 @@ static void loom_reclaim_chain(struct Loom *l) {
                 if (l->chain_len > 0) l->chain_len--;
                 e->chain_next = l->chain_free;
                 l->chain_free = e;
+                loom_drive_moved_locked(l);
             } else {
                 l->chain_tail = e;            // last surviving (INFLIGHT) entry
                 pp = &e->chain_next;
@@ -3351,6 +3386,7 @@ static void loom_admit_chain(struct Loom *l) {
         if (to_cancel || to_dispatch) l->admitting++;   // reserve until disposition
         spin_unlock(&l->lock);
         if (no_op) {
+            loom_no_op_point(l);
             if (loom_reap_terminal(l)) continue;
             break;                      // every op is out -> hold (back-pressure)
         }
@@ -3554,6 +3590,8 @@ static int loom_fanin_cond(void *arg) {
     return (w->cq->ready || loom_fanin_flagged(w->fs)) ? 1 : 0;
 }
 
+static u32 loom_drain_sq(struct Loom *l, u32 budget);
+
 // Loom-4 wait/reap phase. Block until min_complete CQEs are available, no async
 // op remains in flight, or the caller's Proc is dying. The caller either DRIVES
 // the elected reader itself (the Loom-3 behavior) or -- when a sibling thread of
@@ -3576,20 +3614,24 @@ static int loom_fanin_cond(void *arg) {
 // The reader role, though, belongs to the 9P CLIENT, and a dev9p client is shared
 // with other Procs' sync ops, which hand the role on only to a sync op: an async
 // reply has no reader of its own. So on a non-SQPOLL ring this waiter reads for
-// every client the ring has an op in flight on (the fan-in above). A completion
-// another thread reads posts its CQE before it records a re-arm or a chain
-// result, and a sibling's submit can put an op on a client this waiter has not
-// hooked, so the sleep also holds only while drive_gen has not moved since the
-// loop top -- else the loop re-drives what moved.
+// every client the ring has an op in flight on (the fan-in above). A sibling's
+// submit can put an op on a client this waiter has not hooked, and a sibling or a
+// completion can give back what this one was refused for, so the sleep also holds
+// only while drive_gen has not moved since the loop top -- else the loop re-drives
+// what moved.
+//
+// `owed` SQEs of the caller's to_submit had no room yet. The wait takes them as room
+// comes and counts them in *taken: asleep over them it could wait for a completion that
+// depends on one.
 static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
-                                      u32 submitted) {
+                                      u32 *taken, u32 owed) {
     // Bound the active reader's recv spin so a hostile/buggy server flooding
     // ownerless frames cannot burn a CPU unbounded inside one syscall (Loom-3
     // audit F4). A trusted v1.0 server (stratumd / dev9p) completes within a
     // frame per in-flight op, and the ownerless frames ahead of ours answer
     // tags in flight (at most P9_TAG_LIMIT), so the budget is never the
     // limiter.
-    u32 pump_budget = submitted + (u32)P9_TAG_LIMIT + 1u;
+    u32 pump_budget = *taken + owed + (u32)P9_TAG_LIMIT + 1u;
     u32 pumps = 0;
 
     struct Rendez r;
@@ -3652,8 +3694,16 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
         // require cancelling the chain (predecessor failed). Like the re-arm, this
         // runs BEFORE the give-up sample so a freshly-admitted op is counted as
         // in-flight + the inflight==0 arm does not abandon a chain mid-dispatch.
-        // Dispatch is outside l->lock (the seam contract).
-        loom_admit_chain(l);
+        // Dispatch is outside l->lock (the seam contract). Then what is still owed
+        // from the SQ, after the pass that gives held-op entries back; what it takes
+        // may be for the chain, so round again.
+        for (;;) {
+            loom_admit_chain(l);
+            u32 more = owed ? loom_drain_sq(l, owed) : 0;
+            if (!more) break;
+            owed   -= more;
+            *taken += more;
+        }
 
         // CqWaitCommitOrSleep (the give-up arms): enough completions, or nothing
         // more can ever complete -- in flight, or consumed by a sibling driver
@@ -3845,6 +3895,7 @@ static u32 loom_drain_sq(struct Loom *l, u32 budget) {
         // is taken when it is admitted.
         if (!l->op_free) {
             spin_unlock(&l->lock);
+            loom_no_op_point(l);
             if (loom_reap_terminal(l)) goto again;
             break;
         }
@@ -3879,6 +3930,7 @@ static u32 loom_drain_sq(struct Loom *l, u32 budget) {
             l->chain_tail = ce;
             l->chain_len++;
             if (l->admitting > 0) l->admitting--;           // HELD: re-reserved at admit
+            loom_drive_moved_locked(l);
             spin_unlock(&l->lock);
             poll_wake_deferred(&l->cq_owed);          // as loom_admitted
             submitted++;
@@ -3930,7 +3982,8 @@ int loom_enter(struct Loom *l, u32 to_submit, u32 min_complete, u32 flags) {
     // pumps, it sleeps on the CQ wait-list until the kthread's reads post CQEs.
     // The wait is death-interruptible (#811) and flood-bounded. ---
     if (min_complete > 0 && !(flags & LOOM_ENTER_NONBLOCK)) {
-        loom_wait_for_completions(l, min_complete, submitted);
+        u32 most = to_submit < l->sq_entries ? to_submit : l->sq_entries;
+        loom_wait_for_completions(l, min_complete, &submitted, l->sqpoll ? 0 : most - submitted);
     }
 
     (void)loom_reap_terminal(l);

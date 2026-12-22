@@ -34,6 +34,7 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>    // T_S_IFDIR (the 8.5.1 directory Rgetattr)
+#include <thylacine/territory.h>
 #include <thylacine/notes.h>      // flush(5) legs: a direct note
 #include <thylacine/thread.h>     // flush(5) legs: current_thread()->note_interruptible
 #include <thylacine/types.h>
@@ -2218,67 +2219,92 @@ void test_9p_client_loom_streams_keep_their_ops(void) {
     TEST_ASSERT(idle, "every op is free again");
 }
 
-// With no op free, a new SQE and a held op whose turn has come each take the op of one that
-// is done but not reaped, in the same ENTER.
-void test_9p_client_loom_held_op_reaps_for_its_own(void) {
-    drive_client_open(fx_client(), &g_loopback);
-    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
-    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
-    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+// A sibling's ENTER, in the moment between this driver's look at the free ops and its own reap.
+static u32 g_loom_sibling_reaps;
+static void loom_sibling_reap(struct Loom *l) {
+    loom_no_op_hook_for_test(NULL);
+    g_loom_sibling_reaps++;
+    loom_reap_for_test(l);          // the end of its ENTER, and nothing else of it
+}
 
-    // A ring of one, whose reply another caller reads.
+static const char *loom_reap_for_its_own(struct Spoor *sp, bool sibling) {
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    void (*hook)(struct Loom *) = sibling ? loom_sibling_reap : NULL;
+    const char *error = NULL;
+    #define RO(cond, msg) do { if (!error && !(cond)) error = msg; } while (0)
+    g_loom_sibling_reaps = 0;
+
+    // A ring of one, whose reply another caller reads. A new SQE takes the op of what is done.
     struct Loom *l = loom_create(1, 1, false);
-    TEST_ASSERT(l != NULL && loom_register_handles(l, &sp, &rt, 1) == 0, "a ring of one");
+    if (!l) return "a ring of one";
+    spoor_ref(sp);                          // the table adopts it
+    if (loom_register_handles(l, &sp, &rt, 1) != 0) { spoor_clunk(sp); loom_unref(l); return "register in the first"; }
     struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
     cl_stage_sqe_flags(l, 0, LOOM_OP_FSYNC, 0, 0, 0x4E1Bu);
     __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
-    int one = loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
-    int ro  = p9_client_reader_pump_ready(fx_client());
+    RO(loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK) == 1, "an FSYNC");
+    RO(p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS, "whose reply is read elsewhere");
     __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
     cl_stage_sqe_flags(l, 0, LOOM_OP_NOP, 0, 0, 0x4E1Cu);
     __atomic_store_n(&h->sq_tail, 2u, __ATOMIC_RELEASE);
+    RO(l->op_free == NULL, "no op is free");
+    loom_no_op_hook_for_test(hook);
     int two = loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
-    bool idle1 = loom_idle_for_test(l);
+    loom_no_op_hook_for_test(NULL);
+    RO(two == 1 && l->cq_tail == 2, "a new SQE runs on the op of what is done");
+    RO(loom_idle_for_test(l), "every op of the first ring is free again");
     loom_unref(l);
 
     l = loom_create(2, 2, false);
-    TEST_ASSERT(l != NULL && loom_register_handles(l, &sp, &rt, 1) == 0, "a ring of two");
+    if (!l) return "a ring of two";
+    spoor_ref(sp);
+    if (loom_register_handles(l, &sp, &rt, 1) != 0) { spoor_clunk(sp); loom_unref(l); return "register in the second"; }
     h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
     struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
-
     // A stream between shots keeps one op.
     cl_stage_multishot_fsync(l, 0, 0, 2, 0x4E1Du);
     __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
-    int n0 = loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
-    int r0 = p9_client_reader_pump_ready(fx_client());
+    RO(loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK) == 1, "a stream");
+    RO(p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS, "after its first shot");
     // An FSYNC takes the other, and its linked successor is held; the reply is read elsewhere.
     cl_stage_sqe_flags(l, 1, LOOM_OP_FSYNC, LOOM_SQE_LINK, 0, 0x4E1Eu);
     cl_stage_sqe_flags(l, 0, LOOM_OP_NOP, 0, 0, 0x4E1Fu);
     __atomic_store_n(&h->sq_tail, 3u, __ATOMIC_RELEASE);
-    int n1 = loom_enter(l, 2, 0, LOOM_ENTER_NONBLOCK);
-    bool held = l->chain != NULL;
-    int r1 = p9_client_reader_pump_ready(fx_client());
-    bool out = l->op_free == NULL;
+    RO(loom_enter(l, 2, 0, LOOM_ENTER_NONBLOCK) == 2 && l->chain != NULL, "an FSYNC with a held successor");
+    RO(p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS, "and its reply");
+    RO(l->op_free == NULL, "no op of the second ring is free");
     __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
+    loom_no_op_hook_for_test(hook);
     (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    loom_no_op_hook_for_test(NULL);
     u32 tail = l->cq_tail;
-    u64 last = cqes[(tail - 1u) & 1u].user_data;
-    s32 res  = cqes[(tail - 1u) & 1u].result;
+    const struct loom_cqe *c = &cqes[(tail - 1u) & 1u];
+    RO(tail == 3 && c->user_data == 0x4E1Fu && c->result == 0, "the held op runs on the op of what is done");
     // The stream ends too.
     __atomic_store_n(&h->cq_head, tail - 1u, __ATOMIC_RELEASE);
     (void)loom_enter(l, 0, 2, 0);
-    bool idle = loom_idle_for_test(l);
+    RO(loom_idle_for_test(l), "every op of the second ring is free again");
     loom_unref(l);
+    RO(g_loom_sibling_reaps == (sibling ? 2u : 0u), "the sibling had both its turns");
+    #undef RO
+    return error;
+}
+
+// With no op free, a new SQE and a held op whose turn has come each take the op of one that is
+// done but not reaped, in the same ENTER; and so they do when a sibling reaps it first, between
+// the look at the free ops and the reap. Then nothing is terminal and the op is free: left where
+// it was, the SQE would have waited for a completion that owes it nothing.
+void test_9p_client_loom_held_op_reaps_for_its_own(void) {
+    drive_client_open(fx_client(), &g_loopback);
+    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    const char *alone = loom_reap_for_its_own(sp, false);
+    const char *beside = alone ? NULL : loom_reap_for_its_own(sp, true);
+    spoor_clunk(sp);
     p9_client_destroy(fx_client());
     p9_loopback_destroy(&g_loopback);
-
-    TEST_ASSERT(one == 1 && ro == (int)P9_PUMP_PROGRESS && two == 1 && idle1,
-                "a new SQE runs on the op of what is done");
-    TEST_ASSERT(n0 == 1 && r0 == (int)P9_PUMP_PROGRESS && n1 == 2 && r1 == (int)P9_PUMP_PROGRESS,
-                "a stream, and an FSYNC with a successor");
-    TEST_ASSERT(held && out, "the successor is held, and no op is free");
-    TEST_ASSERT(tail == 3 && last == 0x4E1Fu && res == 0, "it runs on the op of what is done");
-    TEST_ASSERT(idle, "every op is free again");
+    TEST_ASSERT(alone == NULL, alone);
+    TEST_ASSERT(beside == NULL, beside);
 }
 
 // =============================================================================
@@ -3898,6 +3924,8 @@ void test_9p_client_loom_dirmut_dac(void) {
     // confined one, which would open it for writing by that name.
     loom_set_test_rights(l, 1, RIGHT_READ);
     DM_LINK(l, 0, "LINK of a file held for reading -> reaches the wire");
+    who->territory = territory_alloc();
+    TEST_ASSERT(who->territory != NULL, "territory_alloc");
     proc_confine(who);
     DM_LINK(l, -(s32)T_E_ACCES, "the same from a confined Proc -> -EACCES");
     DM_MKDIR(l, 0, "whose other ops go on");
