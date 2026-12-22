@@ -7,7 +7,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sched.h>
-typedef uint64_t u64;typedef int hidx_t;typedef unsigned rights_t;
+typedef uint64_t u64;typedef uint32_t u32;typedef int hidx_t;typedef unsigned rights_t;
 #define PROC_HANDLE_MAX 1024
 #define HANDLE_MAGIC 77
 #define T_E_BADF 9
@@ -19,7 +19,7 @@ typedef uint64_t u64;typedef int hidx_t;typedef unsigned rights_t;
 enum kobj_kind {KOBJ_INVALID,KOBJ_PROCESS,KOBJ_SRV};
 struct Object {atomic_int refs;};
 struct Handle {int magic;enum kobj_kind kind;rights_t rights;void *obj;};
-struct HandleTable {pthread_mutex_t lock;struct Handle slots[1024];bool flags[1024];unsigned installs;};
+struct HandleTable {pthread_mutex_t lock;struct Handle slots[1024];bool flags[1024];unsigned installs,joins;u32 held_pages,held_loose;};
 struct Proc {struct HandleTable table;};
 static struct Proc proc;static struct Object objects[2];
 static u64 g_handle_allocated,g_handle_freed;
@@ -36,8 +36,13 @@ static atomic_int g_lock_hook_calls;
 static void lock_owners_on_close(struct HandleTable *t,enum kobj_kind k,void *o){assert(!locked && t==&proc.table && k==KOBJ_PROCESS);assert(atomic_load(&((struct Object*)o)->refs)>0);atomic_fetch_add(&g_lock_hook_calls,1);} /* outside the lock, before the release */
 static void handle_fd_count(enum kobj_kind k,void *o){assert(locked && k==KOBJ_PROCESS && o);}
 static int handle_fd_drop(struct HandleTable *t,enum kobj_kind k,void *o,bool heard){assert(!locked && t==&proc.table && k==KOBJ_PROCESS && o && !heard);return 0;} /* a replace hands the answer to no program */
+/* Every file here costs one page, taken as its slot goes and given back only after the release. */
+static _Thread_local int released;
+static void ring_join_locked(struct HandleTable *t,hidx_t h,hidx_t peer){assert(locked && t->slots[h].obj==t->slots[peer].obj);t->joins++;}
+static u32 held_leave_locked(struct HandleTable *t,hidx_t h){assert(locked && t->slots[h].magic==HANDLE_MAGIC);t->held_pages++;t->held_loose++;released=0;return 1;}
+__attribute__((unused)) static void held_uncharge_locked(struct HandleTable *t,u32 n){assert(locked && released && n==1 && t->held_pages>=n);t->held_pages-=n;}
 static void table_lock(struct HandleTable *t){spin_lock(&t->lock);}
-static int handle_release_owner(enum kobj_kind k,void *o){return handle_release_obj(k,o);}
+static int handle_release_owner(enum kobj_kind k,void *o){released=1;return handle_release_obj(k,o);}
 #include "target-under-test.c"
 static void install(int fd,int object){spin_lock(&proc.table.lock);assert(!proc.table.slots[fd].magic);proc.table.slots[fd]=(struct Handle){HANDLE_MAGIC,KOBJ_PROCESS,4,&objects[object]};handle_acquire_obj(KOBJ_PROCESS,&objects[object]);spin_unlock(&proc.table.lock);}
 static void remove_slot(int fd){spin_lock(&proc.table.lock);struct Handle h=proc.table.slots[fd];proc.table.slots[fd].magic=0;spin_unlock(&proc.table.lock);if(h.magic)handle_release_obj(h.kind,h.obj);}
@@ -70,5 +75,6 @@ int main(void){
  assert(handle_dup_to_checked(&proc,1,2,true)==2); // no free slots required
  for(int i=0;i<1024;i++)remove_slot(i);
  assert(atomic_load(&objects[0].refs)==0 && atomic_load(&objects[1].refs)==0);
+ assert(proc.table.held_pages==0 && proc.table.held_loose==0 && proc.table.joins>0);
  puts("PASS actual target replacement: rights, flags, errors, references, full table, 20000 concurrent close/reuse iterations");
 }
