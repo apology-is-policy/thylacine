@@ -448,32 +448,35 @@ key's name under it).
 > table internals (per-Proc table lock; `handle_get` returns a BY-VALUE
 > snapshot with the obj refcount held, paired with `handle_put`) — the spec's
 > abstract alloc/dup/transfer actions still map, but line numbers drifted;
-> (c) any mention of a `handle_transfer_via_9p` `-ENOTSUP` stub is wrong —
-> **no transfer codepath was ever built** (I-4 holds vacuously; the positive
-> 9P-transfer path remains future work).
+> (c) no transfer codepath was ever built. Since 2026-12-22 (B-4) the model no
+> longer has one over 9P either: a handle crosses at birth, or by **offer and
+> claim** (I-4 as voted that day). The code for that is owed; the rows below say
+> so. The connection, the end of an offer and who pays are `mycelium.tla`'s.
 
-Status: **rights ceiling proven; hardware-handle non-transferability proven; transfer-only-via-9P proven; capability monotonicity proven; hw-handle non-duplicability proven; hw-resource exclusivity proven; hw-handle-implies-cap proven; rfork-capability-grant ceiling proven; elevation-only-cap axis + rfork-strip discipline proven (P5-hostowner); KObj_Srv non-transferability + walk-derivation proven (P5-corvus-srv); impl landed at P2-Fc + P4-Ib + P4-Ic3 + P4-Ic5b1b + P5-corvus-srv-impl-a1 (the `KObj_Srv` kind + its non-transferable partition; the `devsrv` walk-derivation lands in -impl-a3).** Models the kernel handle table with typed kobjs partitioned into transferable + hardware sets, per-handle provenance tags, abstract 9P sessions, per-Proc coarse capabilities, and dynamic per-Proc capability ceilings (rfork-time inheritance). ARCH §28 invariants pinned: I-2 (capability monotonic reduction), I-4 (transfer only via 9P), I-5 (hardware handles non-transferable — covers MMIO + IRQ + DMA), I-6 (rights monotonic on transfer). I-7 (BURROW refcount + mapping lifecycle) is OUT OF SCOPE — covered by `burrow.tla`.
+Status: **rights ceiling proven; hardware-handle non-transferability proven; no-handle-placed-by-a-call and offers-only-of-opted-in-devices proven; capability monotonicity proven; hw-handle non-duplicability proven; hw-resource exclusivity proven; hw-handle-implies-cap proven; rfork-capability-grant ceiling proven; elevation-only-cap axis + rfork-strip discipline proven (P5-hostowner); KObj_Srv non-transferability + walk-derivation proven (P5-corvus-srv); impl landed at P2-Fc + P4-Ib + P4-Ic3 + P4-Ic5b1b + P5-corvus-srv-impl-a1 (the `KObj_Srv` kind + its non-transferable partition; the `devsrv` walk-derivation lands in -impl-a3).** Models the kernel handle table with typed kobjs partitioned into transferable + hardware sets, per-handle provenance tags, waiting offers, per-Proc coarse capabilities, and dynamic per-Proc capability ceilings (rfork-time inheritance). ARCH §28 invariants pinned: I-2 (capability monotonic reduction), I-4 (birth, or offer and claim), I-5 (hardware handles non-transferable — covers MMIO + IRQ + DMA), I-6 (rights monotonic on transfer). I-7 (BURROW refcount + mapping lifecycle) is OUT OF SCOPE — covered by `burrow.tla`.
 
 P4-Ic5b1b adds no new spec state, actions, or invariants — the existing `HwKObjs` partition + the 5 hw-kobj invariants (HwHandlesAtOrigin, NoHwDup, HwResourceExclusive, HwHandleImpliesCap, RightsCeiling) apply uniformly to KObj_DMA. PA stability is a structural impl property (no kernel code path mutates KObj_DMA's `pa` after `kobj_dma_create`). The kernel-allocates-PA discipline (vs MMIO's user-specifies-PA) is a syscall-surface design choice that doesn't surface in the abstract handle-table model. See the `HandleAlloc` row below for the DMA-side impl cross-reference.
 
-The main `handles.cfg` keeps `SrvKObjs = {}`, so the P5-corvus-srv additions (the `WalkDerive` / `BuggySrvWalkTx` actions never fire) leave its reachable state graph — and TLC verdict — unchanged: TLC-clean at `Procs = {p1, p2}, TxKObjs = {kx}, HwKObjs = {kh}, SrvKObjs = {}, Rights = {R, T}, Caps = {C, HW}, CapHwCreate = HW, CapHostowner = C` — **51,744,096 distinct states / depth 28; ~56 min on 8 cores**. P5-corvus-srv's `KObj_Srv` walk-derivation mechanism is proven in a focused clean cfg `handles_srv.cfg` (`SrvKObjs = {ks1, ks2}`, Tx/Hw partitions empty) — clean, **26,784 distinct / depth 12 / 2s**. Buggy configs:
+The main `handles.cfg` keeps `SrvKObjs`, `AccountKObjs` and `OfferKObjs` empty: `Procs = {p1, p2}, TxKObjs = {kx}, HwKObjs = {kh}, Rights = {R, T}, Caps = {C, HW}, CapHwCreate = HW, CapHostowner = C` — **1,214,055 distinct states**. Each other partition has a small clean cfg of its own: `handles_srv.cfg` (`SrvKObjs = {ks1, ks2}`, the walk) 6,696, `handles_account.cfg` 5,400, and `handles_offer.cfg` (one kobj whose device opted in) 679,182. `specs/check-handles.sh` runs all 21 cfgs, pins the clean counts and judges each red one by the NAME of its invariant. The counts before 2026-12-22 were larger (51,744,096 for `handles.cfg`), because every clean cfg also carried the sessions and the handles that had crossed over them. Control, run the same day: the old model with only its session and transfer steps taken out of `Next` gives the new counts exactly, for `handles.cfg` and `handles_descriptor_tx.cfg`. Offers are explored in `handles_offer.cfg` alone, so no clean cfg has an offer and a hardware kobj together; the laws speak of one kobj at a time. Buggy configs:
 
-| Config | Flag | Invariant violated | Depth | Distinct states |
-|---|---|---|---|---|
-| `handles_buggy_elevate.cfg`        | `BUGGY_ELEVATE = TRUE`           | `RightsCeiling`        | 4 | 75 |
-| `handles_buggy_hw.cfg`             | `BUGGY_HW_TRANSFER = TRUE`       | `HwHandlesAtOrigin`    | 5 | 523 |
-| `handles_buggy_direct.cfg`         | `BUGGY_DIRECT_TRANSFER = TRUE`   | `OnlyTransferVia9P`    | 5 | 73 |
-| `handles_buggy_caps.cfg`           | `BUGGY_CAPS_ELEVATE = TRUE`      | `CapsCeiling`          | 4 | 80 |
-| `handles_buggy_hw_dup.cfg`         | `BUGGY_HW_DUP = TRUE`            | `NoHwDup`              | 4 | 131 |
-| `handles_buggy_hw_overlap.cfg`     | `BUGGY_HW_OVERLAP = TRUE`        | `HwResourceExclusive`  | 4 | 124 |
-| `handles_buggy_hw_nocap.cfg`       | `BUGGY_HW_CREATE_NO_CAP = TRUE`  | `HwHandleImpliesCap`   | 4 | 169 |
-| `handles_buggy_rfork_elevate.cfg`  | `BUGGY_RFORK_ELEVATE = TRUE`     | `CapsCeiling` (dynamic ceiling) | 5 | 534 |
-| `handles_buggy_spawn_fds_elevate.cfg` | `BUGGY_SPAWN_FDS_ELEVATE = TRUE` | `SpawnFdsRightsMonotonic` | 3 | 133 |
-| `handles_buggy_rfork_hostowner.cfg` | `BUGGY_RFORK_HOSTOWNER = TRUE` | `CapsCeiling` (elevation-only strip) | 5 | 553 |
-| `handles_buggy_srv_walk_tx.cfg`     | `BUGGY_SRV_WALK_TX = TRUE`       | `WalkChildIsSrv`       | 3 | 330 |
-| `handles_buggy_account.cfg`         | `BUGGY_ACCOUNT_TRANSFER = TRUE`  | `AccountHandlesAtOrigin` | 4 | 351 |
+| Config | Flag | Invariant violated |
+|---|---|---|
+| `handles_buggy_elevate.cfg` | `BUGGY_ELEVATE = TRUE` | `RightsCeiling` |
+| `handles_buggy_hw.cfg` | `BUGGY_HW_TRANSFER = TRUE` | `HwHandlesAtOrigin` |
+| `handles_buggy_direct.cfg` | `BUGGY_DIRECT_TRANSFER = TRUE` | `CrossesOnlyByRule` |
+| `handles_buggy_caps.cfg` | `BUGGY_CAPS_ELEVATE = TRUE` | `CapsCeiling` |
+| `handles_buggy_hw_dup.cfg` | `BUGGY_HW_DUP = TRUE` | `NoHwDup` |
+| `handles_buggy_hw_overlap.cfg` | `BUGGY_HW_OVERLAP = TRUE` | `HwResourceExclusive` |
+| `handles_buggy_hw_nocap.cfg` | `BUGGY_HW_CREATE_NO_CAP = TRUE` | `HwHandleImpliesCap` |
+| `handles_buggy_rfork_elevate.cfg` | `BUGGY_RFORK_ELEVATE = TRUE` | `CapsCeiling` (dynamic ceiling) |
+| `handles_buggy_spawn_fds_elevate.cfg` | `BUGGY_SPAWN_FDS_ELEVATE = TRUE` | `SpawnFdsRightsMonotonic` |
+| `handles_buggy_rfork_hostowner.cfg` | `BUGGY_RFORK_HOSTOWNER = TRUE` | `CapsCeiling` (elevation-only strip) |
+| `handles_buggy_srv_walk_tx.cfg` | `BUGGY_SRV_WALK_TX = TRUE` | `WalkChildIsSrv` |
+| `handles_buggy_account.cfg` | `BUGGY_ACCOUNT_TRANSFER = TRUE` | `AccountHandlesAtOrigin` |
+| `handles_buggy_offer_any_device.cfg` | `BUGGY_OFFER_ANY_DEVICE = TRUE` | `OffersOptIn` |
+| `handles_buggy_spawn_srv.cfg` | `BUGGY_SPAWN_SRV = TRUE` | `SrvHandlesAtOrigin` |
 
-MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandlesAtOrigin`. `handles_account.cfg` is the clean proof with the partition non-empty and sessions open: 21,600 distinct states, depth 12. The main `handles.cfg` and the three descriptor cfgs keep `AccountKObjs = {}`, so their graphs do not change. With the conjunct removed, `handles_buggy_account.cfg` runs clean through 1,520,640 distinct states, which is the control that the invariant is what catches it.
+MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandlesAtOrigin`. `handles_account.cfg` is the clean proof with the partition non-empty. With the conjunct removed, `handles_buggy_account.cfg` ran clean through 1,520,640 distinct states (measured 2026-11-04, on the model with sessions), which is the control that the invariant is what catches it.
 
 | Spec action | Source location | Notes |
 |---|---|---|
@@ -482,12 +485,13 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 | `HandleClose(p, h)` | `kernel/handle.c::handle_close(struct Proc *, hidx_t)` (P2-Fc) | Releases h from p's table. Decrements kobj's refcount; cascades to burrow_unref / kobj_mmio_unref / kobj_irq_unref / kobj_dma_unref (P4-Ic5b1b) if last handle. |
 | `HandleDup(p, h, new_rights)` | `kernel/handle.c::handle_dup(struct Proc *, hidx_t, rights_t new_rights)` (P2-Fc + P4-Ib hw reject) | Creates a fresh handle in p's table sharing h's kobj with rights ⊆ h.rights. Rejects elevated rights with -EINVAL; **rejects hw-kobj kinds entirely** (NoHwDup, P4-Ib). |
 | `BuggyDupElevate(p, h, new_rights)` | (none — bug class statically prevented) | The impl's `handle_dup` checks `(new_rights & h->rights) == new_rights` (subset test) before insert. A future caller that bypasses this check would re-introduce the bug. |
-| `OpenSession / CloseSession` | (Phase 4: `kernel/9p_client.c::9p_attach / 9p_clunk`) | At v1.0 P2-Fc the spec models sessions abstractly; no impl callers. Phase 4's 9P client wires actual session lifecycle. |
-| `HandleTransferVia9P(src, dst, h, new_rights)` | (Phase 4: `kernel/handle.c::handle_transfer_via_9p`) | The transfer codepath is **defined** at P2-Fc as a stub (returns -ENOTSUP at v1.0); the policy gates (TxKObjs ∈ TransferableTypes, RightTransfer ∈ rights, session open, new_rights ⊆ rights) are coded against the spec actions. Phase 4 wires the actual 9P payload extraction. |
-| `BuggyHwTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | The transfer switch in §18.3 has NO case for KObj_MMIO/IRQ/DMA/Interrupt. `_Static_assert` over the kobj_kind enum ensures every kind is accounted for; a future addition that's transferable must be added explicitly. |
+| `Offer(src, dst, h, new_rights)` | OWED, B-4 stage 5: `SYS_OFFER` | The Dev opt-in test and `RIGHT_TRANSFER` before anything waits. |
+| `Claim(dst, o, new_rights)`, `Drop(o)` | OWED, B-4 stage 5: `SYS_CLAIM` | The claimer installs into its own table. |
+| `BuggyHwTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | No path that crosses a Proc boundary has a case for KObj_MMIO/IRQ/DMA/Interrupt. `_Static_assert` over the kobj_kind enum ensures every kind is accounted for; a future addition that's transferable must be added explicitly. |
 | (NO spec action -- a declared MODEL GAP, 2026-09-21) | `kernel/syscall.c::sys_seat_import_handler` (`SYS_SEAT_IMPORT` = 122) | The ONE kernel-mediated exception to I-5 (ARCH section 28 I-5 row; `docs/GRAPHICAL-SAK-OWNERSHIP.md`). It mints a SECOND `KObj_DMA` handle, in a Proc that is not the creator, on a buffer the creator still holds -- so `HwHandlesAtOrigin`, read literally, does not describe the tree any more, and `handles.tla` has no action for it (the model's hw partition has exactly one holder per kobj). It is NOT `BuggyHwTransfer`: nothing moves (the creator keeps its handle, the import is a refcount pin via `kobj_dma_ref`), nothing is caller-named (the buffer is resolved by `weft_share_claim_from(share_id, peer.stripes)` -- a share the ACCEPTED CONNECTION PEER's live incarnation registered, never a PA or a handle index from the caller), and the admissible set is two kinds only (`dma->weave` / `dma->gpu_bo`; MMIO, IRQ, PCI, plain DMA, ANON and hostmem are refused). The caller must be the boot-designated seat service (`proc_is_seat_service`), hold `CAP_HW_CREATE`, and pass its own I-34 allowance (`allowance_permits` + `allowance_handle_alloc`, the revoke-raced two-step). Validated by PROSE + the in-session review (spec-first is suspended for new surfaces); if spec-first is re-enabled here, the owed change is an `ImportPin(svc, peer, k)` action plus `HwHandlesAtOrigin` weakened to "origin, OR the designated seat service through a live peer share", with a buggy cfg for the caller-named-buffer form. Runtime witness: `ls-graphical-sak*.exp` (the positive path); the refusal arms have NO kernel test yet -- owed. |
 | `BuggyAccountTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | The five-way partition's static asserts in `handle.h` and the same absent cases as `BuggyHwTransfer`. |
-| `BuggyDirectTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | No syscall exists in the impl that transfers a handle directly between procs. The only cross-proc handle path is via 9P (Phase 4). |
+| `BuggyDirectTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | No syscall places a handle in another Proc's table. |
+| `BuggySpawnSrv(parent, child, h)` | **the tree HAS this bug** (read, not run; OPEN-BUGS 2026-12-22): `handle_endow_spoor` checks only `KOBJ_SPOOR` and does not ask `handle_slot_may_alias` | Fixed with `SPAWN_EXT_ROOT`, B-4 stage 5. |
 | `ReduceCaps(p, lost)` | (Phase 5+: future cap-drop syscall) | At v1.0 there is no in-kernel caller of capability reduction. The spec's precondition `CapHwCreate \in lost => no hw handles in p` (P4-Ib refinement) is forward-looking — the future syscall must enumerate `p->handles` and reject if any has `kobj_kind_is_hw(kind)` (R9 F150 implementer note in caps.h). |
 | `BuggyCapsElevate(p, gained)` | (none — bug class statically prevented) | No impl syscall ever ORs in elevated bits to `p->caps`. Catch surface narrowed at P4-Ic3 to "bits beyond ceiling" (not "bits not currently held") — see F162 commentary in `handles.tla` near `BuggyCapsElevate`. |
 | `BuggyHwDup(p, h, new_rights)` | (none — bug class statically prevented at P4-Ib) | `handle_dup` rejects when `h->obj->kind` is hw via the new `handle_kind_is_hw_kobj()` check. A future case that misses the hw kinds would re-introduce the bug. |
@@ -502,9 +506,10 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 
 | Spec invariant | Source enforcement |
 |---|---|
-| `RightsCeiling` (every handle's rights ⊆ origin_rights of its kobj) | `handle_dup`'s subset check before insert; `handle_transfer_via_9p`'s subset check (Phase 4 wire-up). The kobj's origin_rights is set once at `handle_alloc` and never modified. |
-| `HwHandlesAtOrigin` (every hw-typed handle held by origin proc) | `handle_transfer_via_9p`'s switch statement omits the hw kinds entirely. `_Static_assert(KIND_COUNT == ...)` ensures every kind is enumerated; missing case is a compile error. |
-| `OnlyTransferVia9P` (no handle has via="direct") | The impl has no direct-transfer syscall. The only public handle-cross-proc API is `handle_transfer_via_9p`. |
+| `RightsCeiling` (every handle's rights ⊆ origin_rights of its kobj) | `handle_dup`'s subset check before insert; the same check in offer and claim (OWED). The kobj's origin_rights is set once at `handle_alloc` and never modified. |
+| `HwHandlesAtOrigin` (every hw-typed handle held by origin proc) | No crossing path accepts a hw kind. `_Static_assert(KIND_COUNT == ...)` ensures every kind is enumerated. |
+| `CrossesOnlyByRule` (no handle has via="direct") | No syscall writes another Proc's table. Today a handle crosses only at birth. |
+| `OffersOptIn` (only an opted-in device's kobj is offered) | OWED, B-4 stage 5: a Dev flag, off by default. |
 | `CapsCeiling` (every proc's caps ⊆ proc_ceiling[p]) | **At P4-Ic3 this is dynamic**: ProcRoot's ceiling is `Caps` at Init; non-root Procs start with ceiling `{}` (via `KP_ZERO`) and have their ceiling set by `RforkWithCaps` to `proc_caps[parent]` at fork time. Impl-side, `rfork_internal`'s AND-with-parent_caps clamps the child's caps to its newly-established ceiling. P5-hostowner adds one sanctioned post-fork growth — `HostownerGrant` (the `cap` device) — which raises `proc_caps[p]` AND `proc_ceiling[p]` together for the same Proc, so `CapsCeiling` still holds. `CapsCeiling` now also catches `BuggyRforkNoStrip`: an rfork that fails to strip the elevation-only cap leaves the child holding `CapHostowner` in its caps while its (correctly stripped) ceiling does not. |
 | `NoHwDup` (no hw-kobj handle has via="dup") | `handle_dup` rejects when `h->obj->kind` is hw-kobj-kind via `handle_kind_is_hw_kobj()`. P4-Ib. |
 | `HwResourceExclusive` (at most one alive handle per hw kobj across all procs) | `kobj_mmio_create`'s `g_mmio_claims` overlap scan + `kobj_irq_create`'s `g_intid_claimed` bitmap. P4-Ib + P4-Ic2 kernel-MMIO-reservation. **DMA case (P4-Ic5b1b)**: `kobj_dma_create` calls `alloc_pages` which returns a fresh contiguous page chunk per allocation; the buddy allocator's free-list partitioning structurally prevents two live `KObj_DMA` from sharing PA. No explicit claim table is needed because the page allocator IS the claim layer. |
@@ -521,8 +526,8 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 - Per-handle `origin_proc` field tracks where a handle was first granted; preserved by all transfer paths.
 - Per-kobj `origin_rights` ceiling set at `HandleAlloc` and never modified.
 - Per-Proc `proc_caps` modeled with ProcRoot ceiling = Caps and other Procs' ceiling = {}; `BuggyCapsElevate` violates only on non-root procs.
-- Abstract 9P session set; OpenSession/CloseSession lifecycle.
-- Five state invariants: `TypeOk`, `RightsCeiling`, `HwHandlesAtOrigin`, `OnlyTransferVia9P`, `CapsCeiling`.
+- Abstract 9P session set; OpenSession/CloseSession lifecycle (replaced by offers, 2026-12-22).
+- Five state invariants: `TypeOk`, `RightsCeiling`, `HwHandlesAtOrigin`, `OnlyTransferVia9P` (now `CrossesOnlyByRule`), `CapsCeiling`.
 
 ### P2-Fc impl targets (next chunk)
 
@@ -534,10 +539,10 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 
 ### Deferred
 
-- **9P session lifecycle (Phase 4)**: spec's OpenSession/CloseSession actions abstract the actual `9p_attach` / `9p_clunk` impl. P2-Fc's `handle_transfer_via_9p` is a stub returning -ENOTSUP; Phase 4 wires the wire-format payload.
+- **Offers**: the model lets one offer wait at a time and does not say which connection it waits on. `mycelium.tla` does.
 - **rfork capability mask (Phase 5+)**: `proc_caps` and ReduceCaps actions are forward-looking. v1.0 rfork only supports RFPROC; capability mask via syscall surface in Phase 5+.
 - **Per-Proc handle-table growth (Phase 5+)**: v1.0 P2-Fc has a fixed-size table (PROC_HANDLE_MAX); Phase 5+ refactors to growable. The spec is agnostic to the table representation — handles[p] is just a set.
-- **Cross-Proc handle accounting under transfer (Phase 4)**: the spec's HandleTransferVia9P creates a fresh dst handle without affecting src; impl-side, the kobj's refcount is incremented per fresh handle. Phase 4 audit verifies the refcount math.
+- **What a crossing costs**: `Offer` leaves the sender's handle where it is, and an offer holds a reference of its own. Counting both is `mycelium.tla`'s `Paid` and `WithinLimit`.
 
 ## burrow.tla — P2-Fb spec (impl at P2-Fd; finalized at P4-N)
 
@@ -4163,6 +4168,8 @@ pty_stop, reader_frame, ...) are recorded per-row in
 
 **RE-ENABLED for the caught-note target (user-directed, 2026-10-12; ARCH 8.8.3, I-9 / I-19).** The tenth instance. The operator voted that a process-directed caught note goes to a running thread, then main, and that a sleeper is woken only when none can take it; the walk therefore designates one thread, and that designation must be handed back when its thread blocks in a wait that will not unwind, exits, or reaches its tail. That hand-off is a no-lost-wake protocol among five parties (the poster, the designee, its peers, the tail, the exit), and the item-11 claim race it replaces was found by an audit, not a test; the operator chose "Model it". `specs/caught_target.tla` was written before the code, with one buggy cfg per defect the design must not have. The map, the gate (`specs/check-caught-target.sh`) and what the model does not cover are in the `caught_target.tla` section above.
 
+**RE-ENABLED for offer and claim (B-4, 2026-12-22; ARCH 18.6, I-4 / I-9 / I-32).** The eleventh instance. The operator voted the design with its models as stage 2, before any kernel code: `specs/mycelium.tla` (what a crossing is, what ends an offer, who is counted), `specs/hypha.tla` (one direction of the channel and its wake-ups) and offer, claim and drop in `specs/handles.tla`. The bindings are owed by the kernel commits.
+
 ---
 
 ## syscall_irqs.tla — ARCH 8.12 (model-first; the impl binding lands WITH the code)
@@ -4319,3 +4326,66 @@ are outside the model entirely: the order is held by the leaf guard
 (`spin_leaf_refuse` in every handle-table acquire, `socktab_lock` marking the
 socket table's holds), which extincts on the first inverted acquire.
 
+## mycelium.tla -- offer and claim (B-4, model-first, 2026-12-22)
+
+Written before the code, for `docs/BROWSER-IPC-DESIGN.md` section 6 and ARCH
+18.6. There is no action-to-source mapping yet; the implementation commit fills
+the table.
+
+| action | binds to (OWED, B-4 stages 3 to 5) |
+|---|---|
+| `MakeHypha`, `MakeWater` | `SYS_HYPHA`, `SYS_WATERHOLE`; the count against the maker's limit |
+| `Dup`, `Close`, `Spawn`, `Exit` | the handle table's own paths, with the count kept beside the table. `Close` and `Exit` also end the offers the process made |
+| `Offer` | `SYS_OFFER` |
+| `Claim`, `Drop` | `SYS_CLAIM`. A claim is ONE step here: the code allocates first and then checks, counts, installs and removes the offer in one hold of the hypha's lock |
+| `Settle` | the release work list: ending an offer can close an end, which ends the offers waiting there |
+
+| property | what it says |
+|---|---|
+| `CrossesOnlyByRule` | I-4: a file enters a table because its owner made it, at birth, or from an offer at an end its new owner holds |
+| `RightsOnlyShrink`, `OffersCarryTransfer` | I-6, and the transfer right |
+| `NoLeak`, `NothingOutlives` | I-4's last sentence: nothing exists that no living process can reach, and nothing is left when all are gone |
+| `OffersHaveReceiver` | the receiving end's close ends what waits there |
+| `Paid`, `WithinLimit` | section 9: some living process holds every object; nobody holds more than the limit |
+| `GroupsStayWhole` | a group is claimed whole |
+
+**What the model decided.** The design's first version also refused an offer that
+would close a loop of hyphae. `SENDER_RULE` and `LOOP_RULE` are switches here.
+With the first alone every law holds (`mycelium.cfg`), in a state space where two
+processes do offer two hyphae into each other (`mycelium_loops_form.cfg`). With
+neither there is a leak (`mycelium_buggy_no_rules.cfg`). With the second alone
+nothing leaks (`mycelium_loop_rule_only.cfg`), but nobody living pays
+(`mycelium_buggy_loop_rule_only_unpaid.cfg`). The operator removed the refusal
+(vote 13, 2026-12-22). It has to come back if offers may ever outlive their maker.
+
+**What it does not show.** `Settle` is a recursion in the model. In the kernel a
+release must work from a list, because a program chooses how long a chain of
+hyphae inside hyphae is.
+
+Gate: `specs/check-mycelium.sh`. Clean counts (distinct / generated):
+- `mycelium`: 406,955 / 11,749,551
+- `mycelium_limit`: 17,530 / 359,606
+- `mycelium_rights`: 377,169 / 13,882,061
+- `mycelium_group`: 108,206 / 2,169,920
+- `mycelium_loop_rule_only`: 80,629 / 1,686,797
+
+## hypha.tla -- one direction of a hypha (B-4, model-first, 2026-12-22)
+
+`docs/BROWSER-IPC-DESIGN.md` section 4, I-9. What is new against `pipe.tla`:
+sleeping writers wait for different amounts of room, so a wake given to one
+waiter can be lost while another could have gone on. The rule stays wake-all,
+look again.
+
+| action | binds to (OWED, B-4 stage 3) |
+|---|---|
+| `Write`, `WriteSleep`, `WriteRefused` | the hypha Dev's write: whole message or nothing, sleep, `EPIPE` |
+| `Read`, `ReadSleep`, `ReadEnd` | its read: one message at most, a short read leaves the rest, 0 at the end |
+| `PollWritable` | its poll: writable means the largest message would fit |
+| `Leave` | its close, reached from a close or a death |
+
+Gate: `specs/check-hypha.sh`. Clean counts (distinct / generated):
+- `hypha`: 7,429 / 63,356
+- `hypha_wide`: 606,053 / 5,808,370
+
+`hypha_mixed` and `mycelium_loops_form` are red on purpose and are no bugs: each
+proves that the clean cfgs reach the state their model exists for.

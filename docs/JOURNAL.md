@@ -48,6 +48,42 @@ Run on the Mac runner arc, aux-3-mac-trust, on 367cf69ba. Opus 5.6. The batch co
 **Open.** M117's numbers are the starting ones: what GLQuake and vk-sdl use is still to be measured, and on the Pi, with 3.8 GB in all, a whole of 3 GiB protects nothing. `glq-virgl.exp` reports a number cut short when it arrives in two pieces (4054 for 40546304). M116, a handle table that grows, is coded on a branch of its own and not booted: two callers make a handle while they hold a lock, which the first design had missed.
 
 ---
+
+## 2026-12-22, later (leda): B-4 modelled before its code -- the model removed a rule the design had, and could not have found what a reviewer then added
+
+Second run of the day, on Opus 5.6, branch thylacine-leda. Models and scripture only: nothing was built or booted. TLC ran on kora beside main's jobs, with main's consent each time.
+
+**What landed.** `specs/mycelium.tla` (offer and claim: what crosses, what ends an offer, who pays), `specs/hypha.tla` (one direction of the channel and its wake-ups), and offer, claim and drop in `specs/handles.tla` in place of the copy over a 9P session, which was never built. Each has a gate script that pins the clean counts and judges every planted bug by the name of the law it breaks. `handles.tla` had no such script, and its red configs reported only the conjunction.
+
+**The model removed a rule.** The ratified design refused to offer hyphae into each other, with a chain limit of 8 and one lock for all hyphae. Both rules were switches in the model. The votes that tie an offer to its maker are enough by themselves; the loop rule alone leaves objects that nobody living pays for; without either there is a leak. The operator voted the refusal out (vote 13). It has to come back if offers may ever outlive their maker.
+
+**What the model could not show.** Corona's reply (Yap 149): the chain limit had also protected the kernel's stack, because closing one end can release a chain as long as a program likes. The design now demands a work list and two tests for it.
+
+**Wrong turns, and what caught them.** The first control proved only that an end can wait inside itself, not the case in question; it now demands two processes and two hyphae. The first draft of the model let its laws use the count that a planted bug falsifies, so that bug would have agreed with the law. `handles.cfg` came out at 1,214,055 states where I had predicted a quarter of 51.7 million; the old model without its session and transfer steps gives exactly the same count, so my prediction was wrong and the edit had lost nothing. A config with two objects grew past any use and was cut to one.
+
+**Found by reading, for the next stage.** `SYS_WRITE` cuts a large write to 4 KiB when a process has used up its buffer allowance. A pipe does not mind; a hypha message would arrive torn. The design now says such a call fails and moves nothing.
+
+**Open.** The kernel, from the hypha on. `kernel/hypha.c` is drafted and has never been compiled.
+
+---
+## 2026-12-22 (leda): B-4 designed in four rounds with the operator -- three of its rules were wrong when first written, and reading code or a peer's review caught each
+
+First run of the fourth agent, on Opus 5.6, branch thylacine-leda. Design and scripture only: nothing was built, booted, tested or modelled.
+
+**What was decided.** Boosty's confined processes talk over hyphae (messages between two ends) and share waterholes (memory as an open file); either crosses by offer and claim. Twelve operator votes, `dec-2026-12-22-b4-hypha-waterhole`; design `docs/BROWSER-IPC-DESIGN.md`. I-4 no longer says "only via 9P sessions", a path that was promised in Phase 0 and never built. This departs from the operator's leaning of 2026-09-29 (widen Weft), and the document says why: Weft carries memory only.
+
+**The loop rule was too simple.** The first rule against channels queued inside each other refused to send an end toward an end still in flight. Checked against WebKit's fork (7cf380d5ea) before the session opened: `WebProcess.cpp` sends one end of a new connection by way of the UI process and `RemoteRenderingBackendProxy.cpp` at once sends another end over it. Replaced by a walk up the chain with a depth of 8. Not modelled yet.
+
+**The accounting was wrong three ways.** Corona's review (Yap 120), each point then confirmed in the code: a shared anonymous page charges whoever touches it first (`arch/arm64/fault.c`), so a receiver could crash; counting every handle made an object over half the limit impossible to offer; `exec` replaces the address space the count lived on. Following the first one further showed that a first touch can also need a page table (`user_table_alloc`), so a shared mapping builds its tables before it returns.
+
+**An offer's life was reversed.** The first draft let offers outlive the sender. Nobody living would then pay for the memory. Corona proposed the account; `usr/login` makes no child account, so all sessions share one and a single program could block the rest. Offers now end with their sender. Corona's second review (Yap 123) found the case this left open, an offer whose sender had closed its end, and main's (Yap 130) that I-4's text named only two of the four ways an offer ends. Both went back to the operator, because the text had already been approved.
+
+**Found on the way, not fixed.** Three defects, all by reading, none seen failing, all in OPEN-BUGS: a Linux futex in memory shared across a fork cannot wake the other process; `SYS_WEFT_SHARE`'s comment says no capability is needed; spawn passes a `/srv` connection to a child, which `dup` and fork refuse and `specs/handles.tla` says cannot happen. The last turned up while checking a sentence in this commit that claimed the opposite.
+
+**Open.** Everything after the design: the models, the kernel, the audit, Pouch, the decoder, WebKit's backend. `handles.tla`, `SPEC-TO-CODE.md` and `spec-handles` still describe the old path and change with the model.
+
+---
+
 ## 2026-12-22 (aux): a compositor restart the desktop survives, one fid table for everyone, Vulkan back after three months, and a lean kernel that had not built for two days
 
 Run on the Mac runner arc, aux-3-mac-trust in the tidy tree, 2026-12-14 to 2026-12-22, 56 commits from 4732396da to 481f3e279. Opus 5.5, and Opus 5.6 from 21:19Z on 12-21. The batch answers the last lease's open list (the UBSan headroom, OutSink, the overload kick, the seven hardware creates' flat -1, FT-3, compositor supervision, the thread_free/steal design). It carries thirty-three votes, M82 to M114; each is named where it was used. Five more, M115 to M119, were given at the end for the next batch.

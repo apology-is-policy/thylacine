@@ -1,0 +1,560 @@
+# How confined processes talk: hyphae, waterholes, and handing them over
+
+Status: RATIFIED by the operator on 2026-12-22, in thirteen votes (section 1). Nothing here is
+built yet.
+Owner: leda. Work item: Boosty B-4 (`docs/browser-status.md`), handoff 067.
+Base: `main` at `b21eef8f1`, 2026-12-22.
+
+Boosty is WebKit split into confined processes. They must send each other
+messages, share memory, and hand each other further channels. No ordinary
+Thylacine program can do the last two today. This document designs one small
+mechanism for all three, for any program and not only the browser.
+
+## 1. Decisions
+
+Voted by the operator on 2026-12-22:
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | O-3: generalise Weft's sharing, or build Mycelium | The **first piece of Mycelium**: channels, memory objects and one way to hand them over. Weft is not touched. Naming, and moving existing services over, come later |
+| 2 | How a handle travels | It is **offered** on a channel, then **claimed** by the receiver. The number that names the offer travels in an ordinary message |
+| 3 | I-4 and ARCH section 18 | A handle crosses between processes **only at birth, or by offer and claim**. No call can put a handle into another process. 9P stays the way to publish a service |
+| 4 | A second user in this arc | A **confined image decoder**: `view`'s decoding, with only its input and one channel |
+| 5 | System calls | Four, one number each, and one flag on `SYS_BURROW_MAP_FILE` |
+| 13 | Hyphae sent into each other | Allowed. They cannot leak, because an offer ends with its maker (6.2). The first version refused them |
+| 6, 11 | The text of I-4 | As written in section 7, as one invariant. Vote 11 corrected the first text after review |
+| 7 | How a confined child gets an empty namespace | It is **born** with it: a new tail on the spawn record |
+| 8 | Names | A channel is a **hypha** and a memory object is a **waterhole**, in the kernel and the architecture. In the library they are `Channel` and `Memory` |
+| 9, 11 | When an unclaimed offer ends | When it is claimed or dropped, when the process that made it closes its end or exits, or when the receiving end closes (6.1) |
+| 10, 12 | The interim limit | A process pays in full for what it holds, up to 128 MiB or its own page budget, whichever is less (section 9) |
+
+
+A hypha is one thread of a mycelium, and connects two ends. A waterhole is where
+different animals share the same water. "Channel" was already taken several times over
+here: an open 9P file, a pane's channel, a kill channel. The plural is hyphae.
+
+## 2. The shape
+
+**A hypha** is a pair of open files, its two ends. Each end can be read and
+written. Message boundaries are kept, and each end learns when the other is
+gone. It has no name anywhere: whoever holds an end can use it, nobody else can
+find it.
+
+**A waterhole** is an open file that is a block of memory. Its size is set
+once and never changes. It can never be executed. Whether a holder may write is
+a right of the handle, so one process can hold it read-write and another
+read-only.
+
+**Offer and claim** move them. The sender offers up to 256 open files on its end
+of a hypha and gets one number for the group. It puts the number in a message.
+The receiver claims the number from its own end, saying what it is willing to
+accept, and gets the files. If anything is not as the receiver said, the claim
+fails and nothing has changed.
+
+Because all of these are open files (Spoors), everything that works on open files
+works on them: `read`, `write`, `poll`, `close`, `dup`, close-on-exec, and passing
+them to a child at spawn. ARCH 10.1 already says shared memory is a file backed by
+anonymous memory; this builds it.
+
+### Which one to use
+
+- If others should be able to **find** it, serve it over 9P under a name.
+- If two parties are **already connected**, use a hypha.
+
+This keeps 9P the one way to publish something. Mycelium's later pieces put a
+hypha under a name; nothing here has to be undone for that.
+
+## 3. Why this shape
+
+### 3.1 The heritage
+
+Plan 9's `pipe` is two-way and keeps write boundaries, and a read ends at the end
+of a write [pipe(2)]. Our `SYS_PIPE` is one-way with no boundaries, so the hypha
+is closer to the original than what we have.
+
+Plan 9 passes open files through `/srv`: one process posts a descriptor under a
+name, another opens the name [srv(3)]. That is offer and claim, with a global name
+in place of a private number. It has two properties we do not want: the opener
+gets the poster's own access mode, so rights cannot be narrowed, and the name is
+visible to everyone who can see `/srv`.
+
+### 3.2 Current systems
+
+| System | What it does | What we take | What we avoid |
+|---|---|---|---|
+| Fuchsia (Zircon) | Messages carry up to 64 handles; rights live on the handle; memory is a VMO | Rights on the handle, fixed size by default | A full queue raises an exception in the *writer*, which its documentation does not expect the program to handle |
+| Mach | Port rights inside messages | Nothing directly; it refuses loops when the message is sent, which 6.2 shows we need not | Unclear ownership after a failed send |
+| Linux | `SCM_RIGHTS`, `memfd` | Nothing directly; Pouch presents this shape to ported code | A garbage collector for sockets sent into each other; descriptors silently dropped; descriptors nobody asked for |
+| seL4 | Nothing is queued; the receiver names where a capability lands | The receiver decides | Partial delivery without an error |
+| Genode | The client pays for memory the server allocates | The payer is explicit | Destroying memory under the process that mapped it |
+
+### 3.3 Why the receiver claims
+
+Linux added `SO_PASSRIGHTS` because a process could be sent a descriptor it did not
+want, and closing it could block. It also closes descriptors that do not
+fit the receiver's buffer and only sets a flag. Neither can happen when the receiver
+asks.
+
+It also keeps a hypha an ordinary file. Handles inside messages need their own
+send and receive calls, which `cat`, a language runtime or a 9P library would not
+use.
+
+The price is two more system calls for each message that hands something over, and
+one new state: a message has arrived but its claim fails. The receiver handles it
+as it would any bad message, and drops the offer.
+
+### 3.4 Why not Weft's gate
+
+Weft shares memory between a driver and its client for a network flow. Opening
+its gate to every program was the earlier leaning. Three things speak against it:
+
+- It carries memory only. A hypha's end would need a second mechanism, and that
+  second mechanism would carry memory too.
+- Its gate is there because its table has 64 slots for the whole machine
+  (audit finding Weft-7 F1). An offer lives in the hypha it was made on, so there is
+  no table for anyone to fill, and no gate is needed.
+- It is audited network code with a model of its own. Leaving it alone costs
+  nothing.
+
+On 2026-06-20 the operator rejected handing a Burrow handle to a Weft client
+(`docs/NET-THROUGHPUT.md`, "grant is the share"). That stands. A flow's ring must die
+with the flow, and a handle would outlive it. A waterhole is the opposite case:
+data that one process gives another, with no flow to outlive.
+
+## 4. The hypha
+
+`SYS_HYPHA(flags, queue_bytes)` returns two ends, as `SYS_PIPE` does.
+
+| Property | Rule |
+|---|---|
+| Largest message | 32 KiB, or half the queue when the queue is smaller than 64 KiB. `fstat` reports it as the block size. A longer write fails with `EMSGSIZE` and sends nothing |
+| Queue | Fixed at creation, for each direction: 4 KiB to 256 KiB, 64 KiB if 0 is asked. All its memory exists from the start, so the queue itself never runs out |
+| Write | The whole message or nothing. A full queue blocks, or answers `EAGAIN` on a non-blocking end. A message over 4 KiB passes through a kernel buffer that is counted per process (512 KiB in use at once, as for every read and write); if there is none, the call fails with `ENOMEM` and nothing is sent |
+| Read | At most one message. If the buffer is smaller, the next read continues with the rest: nothing is cut off and two messages are never joined. Without a kernel buffer the read fails with `ENOMEM` and takes nothing: other files answer with a short read there, which a reader would take for the end of a message. `fstat`'s length is what is left of the first message, so a reader can size its buffer |
+| Empty message | Not sent; the write returns 0. A read of 0 bytes therefore always means the other end is gone |
+| Other end closed | The reader first gets every message already sent, then 0. A writer gets `EPIPE` and the `pipe` note, as on a pipe |
+| Poll | Readable: a message or the end. Writable: the largest message would fit. Hang-up: the other end is closed |
+| Death | A process that dies closes its ends. A blocked call in a dying process returns (I-9), and a caught note ends a wait as it does on a pipe |
+| Identity | None. An end can be handed on, so the kernel does not say who is at the other side. Whoever made the hypha knows what it is for |
+
+Two processes that both block in a write and never read will wait for each other.
+No limit avoids that. Code that sends in both directions uses non-blocking ends,
+as WebKit does.
+
+The missing identity is intended. The chrome makes a hypha for one tab and gives
+one end to the network process, saying which tab it is. From then on the hypha
+is the identity, as with seL4's badges. A program that needs the kernel to say who
+is connecting uses a `/srv` service, which does that and forbids handing the
+connection on for the same reason (section 12 names the one gap in that).
+
+### 4.1 Signals and semaphores
+
+There is no semaphore object. A signal is a one-byte message on a small hypha:
+
+- Signals sent before anyone waits are kept and counted, as with `eventfd`.
+- If the queue is full, thousands of signals are waiting, and the sender may
+  ignore `EAGAIN`.
+- If the other side dies, the waiter wakes and reads 0. An `eventfd` cannot do that,
+  and WebKit has an open note asking for it.
+
+WebKit's `Semaphore` maps onto this: each side keeps one end, signals by writing and
+waits by reading. In the stream connections each semaphore has one signalling side
+and one waiting side, which is what a pair gives.
+
+A count kept in shared memory was rejected for this use. Any holder can write any
+value into it, so a compromised page could make the chrome miss a wake-up.
+
+### 4.2 The shared futex
+
+Waiting on a word in shared memory (`torpor`) is keyed by address space and address,
+so two processes that map the same page cannot wake each other. This is a real bug
+today for Linux programs that fork with shared memory (OPEN-BUGS, confirmed by
+reading), and waterholes would give native programs the same trap.
+
+It is fixed in the same stage as the waterhole. The key for a shared page becomes
+the Burrow and the offset inside it. A sleeping waiter holds its own reference to the
+Burrow, so the key cannot be reused while it sleeps. Private memory and copied pages
+keep today's key.
+
+## 5. The waterhole
+
+`SYS_WATERHOLE(size, flags)` returns a read-write file.
+
+- **Size is set once**: at creation, or by the first truncate if created with 0.
+  After that it cannot change, so a peer can never make memory disappear under a
+  reader. At most 128 MiB, which is what one process may hold (section 9).
+- **All pages exist from the start**, zeroed. A page that is missing would have to be
+  found when the *receiver* touches it. A hostile sender could use up its own limit
+  first, and the receiver would be the one to crash.
+- **Mapping does all the work.** It counts the object, and builds the page tables for
+  the whole range, before it returns. Creating and mapping can fail; touching cannot.
+  Our other shared memory does not promise this: it charges whoever touches a page
+  first, and can need a page table at that moment (`arch/arm64/fault.c`,
+  `user_table_alloc`).
+- **Its own Burrow type.** `ANON` is one contiguous block, rounded up to a power of two,
+  so a 1920x1200 picture of 8.8 MiB would take 16. `ANON_SHARED` charges on touch. The new type has
+  scattered pages, all present, and no payer record.
+- **Never executable.** The device is not on the `may_back_exec` list, and mapping
+  with X is refused (I-12).
+- **Read-only is a right of the handle** (I-6). A handle without the write right
+  cannot write the file, cannot map it writable, and cannot raise a mapping to
+  writable later: the mapping's ceiling (ARCH 6.5) is taken from the handle. The
+  object has no name, so there is nothing to reopen.
+- **Mapping** uses `SYS_BURROW_MAP_FILE` with a new flag, `BURROW_MAP_SHARED`. The flag
+  is required for a waterhole and refused for every other file.
+- `read` and `write` at an offset also work, for programs that do not want to map it.
+- It is data, not part of a program's image. Mapping one does not join the holders'
+  debug authority and does not block elevation (I-39), as a Weft ring does not today.
+- `fork` in a process that has one mapped is refused, as it is for a Weft ring today.
+  Pouch has no `fork`, so this affects no ported program.
+
+Read-only does not mean unchanging. A receiver with a read-only view can still see
+the sender write. The rule for hostile peers is in section 8. A one-way "freeze" can
+be added later without changing anything here.
+
+## 6. Offer and claim
+
+`SYS_OFFER(end, record)` returns a number. The record lists up to 256 handles, each
+with the rights to pass on. The sender keeps its own handles.
+
+`SYS_CLAIM(end, number, record)` takes a group, or drops it.
+
+| Rule | Detail |
+|---|---|
+| Who may offer | A holder of the end, for handles that have `RIGHT_TRANSFER` |
+| What may be offered | Only files whose device allows it. At first: hypha ends and waterholes. Every other device is refused by default |
+| Who may claim | A holder of the **other** end. The number means nothing anywhere else, so it is no secret |
+| Rights | Offered at most what the sender holds, claimed at most what was offered (I-6) |
+| Accepting | For each file the receiver states the kinds, the largest size and the least rights it accepts. On a mismatch the claim fails, reports what is there, and nothing has changed |
+| All or nothing | A group is claimed whole. Table slots and limits are reserved first; if one fails, nothing has moved |
+| Dropping | Either side can drop an unclaimed offer: the sender if its message could not be sent, the receiver if it does not want it. Closing your end drops everything you offered on it |
+| Once | A number is claimed once and never used again on that hypha. An end can have several holders, in one process or more; if two claim at once, one gets the group and the other an error |
+| Limit | 1024 files unclaimed for each direction. Beyond it the offer fails with `EAGAIN`. Their size is bounded by what the sender may hold (section 9) |
+| Order | An offer is claimable from the moment `SYS_OFFER` returns, so a number in a message is good unless the offer has ended |
+
+### 6.1 When an offer ends
+
+A waiting offer ends in exactly one of these ways:
+
+- a holder of the other end claims it;
+- either side drops it;
+- the process that made it closes its last handle to its end, or exits;
+- the receiving end closes for the last time.
+
+So closing an end takes back whatever was offered on it and not yet claimed. Without that,
+a chrome that closed its end to a bad tab would go on paying for offers it could no longer
+reach. At exit, a process's offers end before its parent can see that it has exited, so a
+parent that waits for a child never finds one still waiting.
+
+Messages already sent stay readable, so a receiver can meet a message whose claim fails.
+It has to handle a failed claim in any case. A sender keeps its end open until its offer
+was taken. The usual way is to read that end until the other side answers or closes.
+
+The other answer, letting offers outlive the sender, is friendlier: write and exit. It
+was the first draft's choice, and it fails on the question of who pays. After the exit
+no living process holds the memory. One process can keep a thousand receiving ends,
+have short-lived children fill each and exit, and only the machine's own reserve would
+stop it (corona's review). Two ways to pay for it were considered:
+
+- **Count it on the sender's account**, and refuse new offers when the account is full.
+  Accounts are shared. Today every login session shares one, so a single program could stop
+  all others from offering anything. With an account for each session, a compromised tab
+  could still do it to its own chrome.
+- **Count it on the receiver.** It would be charged for something it did not ask for,
+  which claiming exists to prevent.
+
+Starting strict keeps the choice open. When accounts enforce limits (MM-2), offers can
+be allowed to outlive their sender, and no program that waits will notice. The other
+direction would break programs. Weft's shares already end with their owner.
+
+### 6.2 Hyphae sent into each other
+
+If end A waits inside hypha B, and an end of B waits inside A, nobody can claim
+either. Linux keeps such loops alive and collects them with a garbage collector,
+which has been exploited in the wild (CVE-2021-0920).
+
+Here a loop is allowed and cannot last. Every waiting offer belongs to a living
+process that holds its own end (6.1). When that process closes the end or exits, its
+offers end, and whatever they held is released. Until then the process pays for them
+and can drop them.
+
+`specs/mycelium.tla` checks this: with that rule alone nothing is ever left behind, in
+states where two processes have offered two hyphae into each other. The first version of
+this design also refused loops when the offer was made: an end could wait in one
+place only, a chain could not be longer than 8, and one lock guarded all of it. The
+operator removed that (vote 13), because the model shows it adds nothing.
+
+**It has to come back if offers may ever outlive their maker** (6.1, with MM-2). The same
+model shows both halves: without either rule a loop leaks, and with the loop rule alone
+nothing leaks but nobody living pays.
+
+What the limit of 8 did protect was the kernel's stack (corona's review). Releasing an end
+drops the offers waiting at it, and one of those can hold the last reference to another
+end. A program can build such a chain as long as its limit allows. Therefore:
+
+- Release works from a **list, never by recursion**: the offers are unhooked under the
+  hypha's lock and released one by one outside it.
+- The maker's **count, and later its account, stays until the last of those releases** has
+  given its pages back. If another thread finishes the list, it holds its own reference.
+
+### 6.3 Which devices may ever be allowed
+
+A device may opt in only if **both** of these hold:
+
+1. **Its last close never waits for another process.** Whoever drops the last reference
+   runs the close, and that can be an innocent receiver.
+2. **The open file reaches nothing but itself.** After it has crossed, it must not lead to
+   anything the receiver could not otherwise reach, or outlive an authority it was
+   opened under.
+
+Hypha ends and waterholes pass both. A file served over 9P fails both. Closing one sends
+a message to its server. A directory would let a confined receiver walk from it, outside
+its own root (I-28), and a file opened under a legate would outlive the legate's scope in
+another process (I-25). Moving the 9P close off the closing process would therefore not be
+enough to admit them.
+
+Letting another device opt in is a change to an audit-trigger surface.
+
+## 7. The rule in the architecture
+
+The new text of I-4 (vote 11), replacing "Handles transfer between processes only via 9P
+sessions":
+
+> A handle crosses between processes only (a) at birth, when spawn or fork gives it to a
+> child, or (b) by offer and claim: a process offers it on a connection it holds, and a
+> holder of the other end claims it. No call places a handle in another process's table.
+> Only devices that opt in may be offered; hardware, Loom and account handles never are
+> (I-5). A waiting offer holds exactly one reference, released exactly once: by a claim, by
+> a drop, when the process that made it closes its end or exits, or when the receiving end
+> closes. No set of waiting offers keeps itself alive.
+
+Changes that follow:
+
+- The same rule stood in VISION (its own I-4), NOVEL (angle 2, which called it
+  "non-negotiable", and the Mycelium entry) and COMPARISON. They change with it.
+- ARCH 18.1's "subordination invariant" becomes the rule in section 2: 9P publishes,
+  hyphae connect parties that already met. 18.6 (a handle on a `Twrite`), never
+  built, is replaced by offer and claim. The table in 18.2 says a waterhole is a
+  Spoor; `KObj_Burrow` handles stay internal to the kernel.
+- ARCH 6.5 and 11.3, "Tier 2" memory: the waterhole is what Tier 2 becomes.
+- ARCH 10.1's "no separate IPC mechanism" is reworded to match.
+- `specs/handles.tla`: `HandleTransferVia9P`, a direct copy with nothing in between, is
+  replaced by offer, claim and drop with a waiting state.
+
+## 8. A hostile peer
+
+The content process is assumed to be compromised. What it can do through a hypha:
+
+| Attempt | Result |
+|---|---|
+| Fill the queue | Its own writes stop. The queue belongs to this hypha alone, so no other tab is affected |
+| Never read | The chrome's writes answer `EAGAIN`. The chrome decides when to give up on the tab |
+| Send wrong lengths or nonsense | The kernel keeps message boundaries; the content is the receiver's to check, as today |
+| Offer things nobody wants | They count against the sender until dropped. The receiver holds and pays for nothing it did not claim |
+| Use up what the chrome may hold (section 9) | Only as far as the chrome claims. It states the largest size it accepts, and keeps its own allowance for each tab |
+| Offer something else than it says | The claim fails, because the receiver states kind, size and rights |
+| Write to memory given read-only | Refused in every path: write, map, raising a mapping |
+| Change shared memory after it was checked | **Possible.** A receiver copies what it is going to interpret before checking it, as WebKit's decoder does. Pixels that are only shown need no copy |
+| Shrink memory being read | Impossible, the size is fixed |
+| Hand over memory that faults when touched | Impossible: all pages exist, and mapping builds the page tables |
+| Keep the chrome's memory for ever | It can keep what it was given until it exits or is killed. Killing it releases everything |
+| Send hyphae into each other | Allowed and harmless: they end when the sender closes or exits, and count against it until then |
+| Build a long chain of them, to exhaust the kernel's stack when it is released | Release works from a list (6.2) |
+| Die halfway | The messages already sent are readable, then 0. A message is never half there. Offers not yet claimed have ended, and claiming one fails |
+
+### Taking authority back
+
+Closing an end stops the hypha at once in both directions: nothing more can be sent,
+offered or claimed by the other side, and what this side had offered is withdrawn. It
+does not take back what was already claimed.
+Memory that a process has mapped stays mapped until it unmaps it or exits (I-7).
+Tearing it away would crash an honest process that is reading it, which is Genode's
+weakness here. To be sure, kill the process; the chrome is its parent and can.
+
+## 9. Who pays
+
+The long-term model is `docs/SHARED-MEMORY-ACCOUNTING.md`: allocation (A) and retention
+(R) are charged apart, on accounts. Accounts exist but only observe (MM-1); limits come
+with MM-2. Until then a limit per process does the work (I-32).
+
+**The rule: a process pays for the whole of an object for as long as it holds it. It
+holds an object while it has a handle to it or an unclaimed offer of it.**
+
+| Point | Detail |
+|---|---|
+| What counts | A waterhole: its size. An end of a hypha: the queue that end reads from |
+| How often | Once for each object and process, however many handles and offers it has |
+| Limit | 128 MiB held by one process, or its own `page_budget` if that is smaller. The default budget is the whole memory pool, so ordinary programs see 128 MiB; without this rule a helper given 16 MiB could hold 128, and so could each of its children. Trusted system processes are exempt, as from the other limits |
+| Where the count lives | On the process, beside its handle table. Not on the address space, because `exec` replaces that and keeps the handles |
+| Offering | Costs nothing extra while the sender keeps its handle. If it closes the handle, the offer keeps the object counted |
+| Claiming | The receiver is counted first, then the sender is released. If the receiver has no room the claim fails and nothing has moved |
+| A child at birth | Is counted for what it is given. If that does not fit, the spawn fails |
+| Mapping | Counts the whole object against the existing shared-in limit, also 128 MiB, for each mapping. It is separate, because that limit also covers display surfaces: held handles must not be able to stop a program from showing its windows |
+| Closing an end | Withdraws what the process offered on it (6.1), so nobody pays for an offer they can no longer take back |
+| Exit | Everything the process holds or has offered is released |
+
+So every byte is counted against at least one living process at every moment: a holder,
+an offerer, or one that has it mapped. There is no payer who can die and leave memory
+behind, and no payer record. The creator is not special: once it has let go, it stops
+paying and the holders go on.
+
+The price is that shared memory is counted several times. Two processes that share one
+4K picture of 32 MiB each pay 32. That is deliberate, and it is what R means in the accounting
+document.
+
+**What 128 MiB is enough for.** A 1280x800 picture is about 4 MiB. A 4K picture is just under
+32 MiB, so a chrome can hold four of them. That is enough for B-5, which draws
+without a screen. A 4K browser with several tabs needs MM-2, or a larger number here.
+
+**With MM-2** the count moves from the process to its account: the same rule, with R in
+place of the limit. The memory of a queue is `CLASS_META`. One function adds and one
+removes, so nothing else changes. Programs are promised only this: "refused, and nothing
+changed".
+
+This follows corona's review of the first draft (2026-12-22), which found that charging
+on touch would crash a receiver, that counting every handle made large objects
+impossible to offer, and that a count on the address space is lost at `exec`. A second
+review found the offer nobody could take back and the budget nobody counted. Each was
+checked in the code.
+
+## 10. A child that can name nothing
+
+Vote 4 needs a process with only its input and a hypha, and the browser needs the
+same. Today every child is born with a copy of its parent's namespace. `viv` works
+around it by moving *itself* into a new root before it spawns.
+
+The spawn record gets a new optional tail, `SPAWN_EXT_ROOT` (vote 7). It names a directory
+the spawner holds open, or none.
+
+- The child is born with that directory as its root. Mounts that cannot be reached
+  from it are dropped, by the rule `SYS_CHROOT` already has (ARCH 9.6.10).
+- With "none", the child has no root and every lookup by path fails. The callers of
+  `territory_root_ref` that resolve a path already refuse a missing root, but with
+  three different answers (-1, `EINVAL`, `ENOENT`); they become `ENOENT`.
+- The program itself is looked up in the spawner's namespace, before the child exists.
+- It needs no permission: the child can only end up with less than the spawner has.
+
+A process with no root can still reach what needs no name. That list is short, and
+each entry gets a test that was seen failing: it can signal only its own children
+(`SYS_POSTNOTE` asks for the parent), make hyphae and memory within its limits, and
+use the capabilities it was given.
+
+Plan 9 has this as `rfork(RFCNAMEG)`: the child starts with a clean name space, and
+builds a new one by mounting an open file it was given. Fuchsia gives a new
+process only the names its creator lists.
+
+The alternative was that the child drops its own root as its first act. That needs no
+kernel change and would be enough for a decoder we wrote. But the parent cannot be sure it
+happened, and `docs/BROWSER-DESIGN.md` 8.3 promises confinement by construction and not
+by the child's good behaviour.
+
+### 10.1 The decoder
+
+`view` today opens the picture, decodes it, connects to Halcyon and places the result,
+all in one process with the user's whole namespace. It becomes two:
+
+- **`view`** opens the picture, starts the decoder, checks what comes back, and places
+  it. It no longer interprets a byte of the picture itself.
+- **`view-decode`** is born with no root and no capabilities. Input: the picture, open
+  for reading. Output: one hypha. It sends the size, and offers a waterhole with
+  the pixels. Then it reads its end until `view` closes the other, and exits (6.1).
+
+`view` starts it with a page budget that covers the decoder's own work and the largest
+picture allowed. It checks the size *before* it claims, by stating the largest size it
+accepts. Its commands and what they print do not change, so `lantern` and the
+shell notice nothing. This is an amendment to HALCYON 14.7 (I-47): the decode moves
+one process further from the user's files.
+
+## 11. The layers above
+
+**Native** (`libthyla-rs`): `Channel` and `Memory` types; `send` and `recv` with a list of
+handles, which do the offer, the message and the claim, and drop the offer if the
+message cannot be sent.
+
+**Pouch**, so that ported programs find what they expect:
+
+| Call | How |
+|---|---|
+| `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A hypha. Each message carries a small header with the offer's number |
+| `sendmsg`, `recvmsg`, `SCM_RIGHTS` | On such a pair. A descriptor of another kind is refused at send. A program that sends one and closes the socket at once can lose it (6.1), unlike on Linux |
+| `memfd_create`, one `ftruncate`, `mmap(MAP_SHARED)` | A waterhole. A second size change fails |
+| Process-shared mutexes and semaphores | Work in a waterhole, on section 4.2's key |
+
+A descriptor for an ordinary file cannot be passed at first (6.3). That will surprise
+some programs. WebKit is not one of them: outside Apple's systems it passes only
+memory, hyphae and semaphores.
+
+**WebKit**: `Connection`, `SharedMemory` and `Semaphore` go straight to the native calls,
+under WebKit's platform layer, without the Pouch header. Unlike WebKit's Unix port,
+ours really makes a read-only handle read-only.
+
+**9P over a hypha** is not part of B-4. The kernel's 9P client accepts only pipes
+today, and uses four pipe-specific hooks that the hypha would have to provide. It
+is the natural next step, because it would let a parent give a confined child a file
+tree with no `/srv`.
+
+## 12. Order of work and proof
+
+| Stage | What | Proof |
+|---|---|---|
+| 1 | Scripture commit: this document, I-4, ARCH 6.5, 10.1 and 18, HALCYON 14.7 | the votes |
+| 2 | Models: `handles.tla` with offers; `mycelium.tla` for offers, their end and their cost; `hypha.tla` for the queue and its wake-ups | each rule has a broken variant that fails |
+| 3 | Kernel: the hypha | suite; the wake-up model |
+| 4 | Kernel: the waterhole, shared mapping, shared futex key | suite; `burrow.tla`, `torpor.tla` and their broken variants |
+| 5 | Kernel: offer and claim; spawn with a root | suite |
+| 6 | Audit of 3 to 5, before any merge | no P0, P1 or P2 open |
+| 7 | `view` split; Pouch; the device witness | below |
+| 8 | WebKit's backend | its own API tests for connections, shared memory and events; what must wait for B-5 is listed with the reason |
+
+**The witness on the device, as a gate leg:** two processes with no root exchange
+messages and a bitmap in shared memory, and one hands the other a hypha which then
+works.
+
+**Every refusal has a test that was seen failing once:** offering without the transfer
+right; offering a device that has not opted in; claiming from the wrong end, twice, or
+after a drop; claiming with the wrong kind, too large, or too few rights; writing, mapping
+or raising a read-only object; mapping one executable; changing the size twice; using an
+end after the other is closed; a peer that dies while the other waits; a loop of one and
+of two, each ended by a close and by an exit; a chain of hyphae as long as the limit allows,
+closed from one end and ended by its maker's exit; an offer whose sender closes its end, and one whose sender exits, seen by a
+parent that waited; two holders claiming one number at once; a map that runs out of memory
+partway, with the count, the mapping and the tables all given back; holding across `exec`; touching every page of a
+waterhole in a process whose own page limit is used up; each limit, at the limit and one
+past it.
+
+One defect in the same code is fixed on the way: spawn lets a parent pass a `/srv` connection
+to a child, which `dup` and fork refuse and `specs/handles.tla` says cannot happen (OPEN-BUGS
+2026-12-22). Spawn will ask the same predicate.
+
+Files touched and their audit rows: `kernel/handle.c`, `kernel/syscall.c`,
+`kernel/burrow.c`, `kernel/torpor.c`, `kernel/territory.c`, and two new devices.
+`kernel/weft.c` and `kernel/srvconn.c` are not touched. Corona is told before
+`burrow.c` is.
+
+## 13. What was considered and left out
+
+- **Handles inside messages**: voted against, section 3.3.
+- **All of Mycelium now**: the browser would wait for a naming design and for five
+  services to move. Nothing here closes that road.
+- **A 9P extension carrying handles** (ARCH 18.6): one side of every connection would
+  have to be a 9P server, and every message a request and a reply.
+- **Taking memory back from a process that mapped it**: section 8.
+- **Freezing a waterhole**, growing one, and offering `/srv` connections or 9P files:
+  possible later, not needed by any user in this arc.
+
+## Sources
+
+The Plan 9, Fuchsia (messages, limits, mapping) and Linux pages were read again for this
+document on 2026-12-22. Mach, seL4 and Genode are cited from the survey of the same day.
+
+Heritage: [pipe(2)](https://9p.io/magic/man2html/2/pipe), [srv(3)](https://9p.io/magic/man2html/3/srv),
+[fork(2)](https://9p.io/magic/man2html/2/fork).
+Fuchsia: [channel_write](https://fuchsia.dev/reference/syscalls/channel_write),
+[IPC limits](https://fuchsia.dev/fuchsia-src/concepts/kernel/ipc_limits),
+[vmar_map](https://fuchsia.dev/reference/syscalls/vmar_map).
+Linux: [unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html),
+[SO_PASSRIGHTS](https://github.com/torvalds/linux/commit/77cbe1a6d8730a07f99f9263c2d5f2304cf5e830),
+[CVE-2021-0920](https://projectzero.google/2022/08/the-quantum-state-of-linux-kernel.html).
+Mach: [mach_msg](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/man/mach_msg.html).
+seL4: [manual, IPC](https://github.com/seL4/seL4/blob/master/manual/parts/ipc.tex).
+Genode: [inter-component communication](https://genode.org/documentation/genode-foundations/26.05/architecture/Inter-component_communication.html).
