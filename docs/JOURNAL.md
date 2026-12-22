@@ -23,6 +23,17 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 13:06Z-13:21Z): the draft's running time doubled with every level of a macro tower; the timing check had shown it and I had passed it
+
+- **What this was.** Checks on the frozen draft of the device-access form gate before its review (nothing installed). Clang agreed with the 18 new or corrected rows, one listed false positive apart.
+- **S29-304, the draft's own, open.** Two timing shapes took 4.5 s and 3.9 s. Both were under the script's 12 s cap, and I had accepted such figures before. Their series grow by 1.65 a level. The cause is a recursion that asks every definition of a macro again at
+  every level, with no memory of what it asked.
+- **The class, measured.** I listed the 19 recursive functions the draft adds and wrote a generator of macro towers for the roles they have (`o56/tower.py`). Where only one of two definitions is ever compiled, a build expands a tower in linear time; 25 of 92 such
+  towers grow exponentially in the draft and none in the installed gate. A question answered yes stops early, so I added towers whose answer is no: 24 of 76 grow, the worst past 10 s at 14 levels. Five functions are to blame: `bound()`, `takes_operand()`,
+  `maybe_type_group()`, `may_be_called()`, `drawn()`. The kernel holds no such tower; the tree check takes 255 s with 0 errors.
+- **Not fixed yet.** The design is in `o56/fix33w.md`: a memo for each question, a bound past which the answer errs toward the access, and a 40-deep tower for each function in the self-test. Review round 33 waits for it.
+- **The lesson.** Judge a time by how it grows, not by whether it stays under a cap.
+
 ## 2026-12-22 (corona, 12:37Z-13:03Z): fourteen planted faults had been called harmless for reasons that were wrong; a shape told each
 
 - **What this was.** The same draft of the device-access form gate (nothing installed). I went to close the list of planted faults that no test tells, each with a written reason why it changes nothing. The code had one more dead condition
