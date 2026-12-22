@@ -172,7 +172,9 @@ descriptor, which stats as a socket like a hypha's. `__pouch_pair_of` asks `SYS_
 which it is. A connection is a stream of bytes: none of the rules for messages apply, and the
 block size says nothing about it. (The first form of 0073 took it for a packet end, so a
 `recv` of a header threw the rest of the stream away: audit round 2, C2-2. The leg `recv-parts`
-of `/bin/pouch-hello-sockets` asks for a header and then the body, on the device.) `MSG_DONTWAIT` is
+of `/bin/pouch-hello-sockets` asks for a header and then the body, on the device. It posts the
+round trip's name again, as `note-intr` does: the boot registry holds sixteen names and keeps
+those of a prover that exited, and a new one here was the sixteenth: audit round 3, B3-2.) `MSG_DONTWAIT` is
 `EOPNOTSUPP` on it unless the descriptor does not wait anyway, because the kernel lets nobody
 double a connection and the flag is the file's. `FIONREAD` stays `ENOTTY`.
 

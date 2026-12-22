@@ -58,6 +58,8 @@ extern char **environ;
  * its bin/. */
 static const char SELF[] = "/bin/pouch-hello-sockets";
 
+/* The boot's registry has sixteen names, and one that this program posted stays taken
+ * when it exits. A later leg that needs a service posts this one again. */
 static const char SOCK_PATH[]    = "/srv/pouch-sock-demo";
 static const char XPROC_PATH[]   = "/srv/pouch-sock-xproc";
 static const char NONEXIST_PATH[] = "/srv/pouch-sock-nonex";
@@ -736,7 +738,6 @@ static int test_round_trip(void)
 
 /* ---------- a caught note in accept and in a byte-stream read ---------- */
 
-#define INTR_PATH "/srv/pouch-hello-intr"
 #define INTR_DEADLINE_MS 20000LL
 
 static volatile sig_atomic_t g_intr_caught;
@@ -868,7 +869,7 @@ static int test_note_intr(void)
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, INTR_PATH, sizeof(INTR_PATH));
+    memcpy(addr.sun_path, SOCK_PATH, sizeof(SOCK_PATH));
     if (s < 0 || bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 1) != 0) {
         printf("test: note-intr: listener errno=%d\n", errno);
         return 1;
@@ -965,8 +966,6 @@ static int test_note_intr(void)
 
 /* ---------- recv on an accepted connection ---------- */
 
-#define PARTS_PATH "/srv/pouch-hello-parts"
-
 /* A short header first, and the body after it, as every length-prefixed protocol reads.
  * A connection is bytes with no messages, so what the first recv does not take waits for
  * the second. The accepted end is the kernel's own descriptor and stats as a socket, as
@@ -981,7 +980,7 @@ static int test_recv_in_parts(void)
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, PARTS_PATH, sizeof(PARTS_PATH));
+    memcpy(addr.sun_path, SOCK_PATH, sizeof(SOCK_PATH));
     if (s < 0 || c < 0 || bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
         listen(s, 1) != 0 || connect(c, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         printf("test: recv-parts: setup errno=%d\n", errno);
