@@ -475,8 +475,10 @@ is deferred.
   no per-kind code exists in `handle_dup` or the transfer path.
 - **I-6** (rights monotonic reduction) — `(new_rights & parent->rights) !=
   new_rights` rejects, the runtime form of `RightsCeiling`.
-- **I-4** (transfer only via 9P) — enforced by *absence*: no direct
-  cross-Proc transfer syscall exists.
+- **I-4** (a handle crosses only at birth, or by offer and claim) — the birth
+  half is spawn's endowment and fork's table copy. The other half is voted
+  (2026-12-22, `docs/BROWSER-IPC-DESIGN.md`) and not built, so it is enforced by
+  *absence*: no syscall offers, claims or places a handle.
 
 None of the three has a registry note yet; the sweep this dossier belongs to
 is what unblocks minting them.

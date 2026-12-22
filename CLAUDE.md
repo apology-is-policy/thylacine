@@ -111,7 +111,7 @@ One line each. The authoritative text, with the full enforcement cells, is `ARCH
 | I-1 | Territory operations in Proc A don't affect Proc B | `territory.tla` |
 | I-2 | Fork-grantable caps only shrink; `CAP_ELEVATION_ONLY` stripped at every fork; growth only via the `cap` device. Re-derive the elevation set from `caps.h`, never from a prose list | `handles.tla` |
 | I-3 | Mount points form a DAG, never a cycle | `territory.tla` |
-| I-4 | Handles transfer between Procs only via 9P sessions | `handles.tla` |
+| I-4 | A handle crosses between Procs only at birth, or by offer and claim on a connection (voted 2026-12-22; offer/claim not built yet); no call places one in another Proc's table; a Dev opts in | `handles.tla` (offers owed) |
 | I-5 | `KObj_MMIO`/`IRQ`/`DMA`/`Loom`/`Account` non-transferable; one kernel-mediated exception: `SYS_SEAT_IMPORT` | `handles.tla` + static_asserts + `seat` tests |
 | I-6 | Handle rights only shrink on transfer/dup/endow | `handles.tla` |
 | I-7 | BURROW pages live until last handle closed AND last mapping unmapped | `burrow.tla` |

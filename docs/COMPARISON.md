@@ -164,7 +164,7 @@ Numbers in the matrix don't tell the whole story. This section narrates the *why
 
 **Where Thylacine leads**:
 - **Userspace drivers via typed handles + BURROW zero-copy**. Drivers hold `KObj_MMIO` / `KObj_IRQ` / `KObj_DMA` handles for hardware access (hot path bypasses the kernel) and expose results via 9P with BURROW-handle attachments for bulk data (zero-copy). The 9P interface is the public contract; the handles are the private mechanism.
-- **Subordination invariant**: handles transfer between processes only via 9P sessions. Hardware handles are non-transferable by type — the transfer syscall has no code path for them. This is stronger than Fuchsia's runtime check; at the syscall site, the invariant is unfalsifiable.
+- **A handle reaches only a process that asked for it**: it is offered on a connection and claimed by a holder of the other end, or given to a child at birth (designed 2026-12-22, not yet built). Fuchsia, Mach and Linux put handles inside the message, so a receiver gets whatever was attached. Hardware handles are non-transferable by type.
 - **Driver update without reboot is not just supported — it's the default**. Unmount the 9P server, restart the driver process, remount. Linux module reload is comparable for narrow cases; for most drivers (network, GPU) it is not actually possible.
 
 **Where Thylacine pays the cost**: IPC overhead for non-hot-path operations is real. The 9P round-trip for "give me one byte" is more expensive than a kernel function call. We accept this trade because (a) hot paths use direct hardware access via handles, not 9P, and (b) the 9P round-trip latency budget (sub-500µs) is enforced as a regression-test target.
@@ -310,7 +310,7 @@ We do *not* lead on raw throughput. We trade throughput for the architectural in
 
 - **9P-as-universal-composition, totalized**. Plan 9 had 9P everywhere except graphics, auth, some devices. Thylacine totalizes the model.
 - **Halcyon: shell as the graphical environment**. Inline graphics in scroll buffer, video as 9P server, no compositor, no windowing system. Unique design point.
-- **Userspace drivers via 9P + handles, totalized**. Hardware handles are non-transferable by type; transfer-via-9P is enforced at the syscall site as an invariant.
+- **Userspace drivers via 9P + handles, totalized**. Hardware handles are non-transferable by type, and drivers publish through 9P.
 - **POSIX surfaces as 9P servers, native**. `/proc`, `/dev`, `/sys`, `/dev/pts`, `/run`, `/tmp` are all 9P servers. No special compat machinery.
 - **Per-process territory = per-connection Stratum territory**. Cleanest possible OS-FS coupling.
 - **MTE enabled by default where hardware supports**. Catches UAF / heap overflow at hardware speed.

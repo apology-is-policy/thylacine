@@ -22,6 +22,23 @@ needed the operator.
 
 
 ---
+## 2026-12-22 (leda): B-4 designed in four rounds with the operator -- three of its rules were wrong when first written, and reading code or a peer's review caught each
+
+First run of the fourth agent, on Opus 5.6, branch thylacine-leda. Design and scripture only: nothing was built, booted, tested or modelled.
+
+**What was decided.** Boosty's confined processes talk over hyphae (messages between two ends) and share waterholes (memory as an open file); either crosses by offer and claim. Twelve operator votes, `dec-2026-12-22-b4-hypha-waterhole`; design `docs/BROWSER-IPC-DESIGN.md`. I-4 no longer says "only via 9P sessions", a path that was promised in Phase 0 and never built. This departs from the operator's leaning of 2026-09-29 (widen Weft), and the document says why: Weft carries memory only.
+
+**The loop rule was too simple.** The first rule against channels queued inside each other refused to send an end toward an end still in flight. Checked against WebKit's fork (7cf380d5ea) before the session opened: `WebProcess.cpp` sends one end of a new connection by way of the UI process and `RemoteRenderingBackendProxy.cpp` at once sends another end over it. Replaced by a walk up the chain with a depth of 8. Not modelled yet.
+
+**The accounting was wrong three ways.** Corona's review (Yap 120), each point then confirmed in the code: a shared anonymous page charges whoever touches it first (`arch/arm64/fault.c`), so a receiver could crash; counting every handle made an object over half the limit impossible to offer; `exec` replaces the address space the count lived on. Following the first one further showed that a first touch can also need a page table (`user_table_alloc`), so a shared mapping builds its tables before it returns.
+
+**An offer's life was reversed.** The first draft let offers outlive the sender. Nobody living would then pay for the memory. Corona proposed the account; `usr/login` makes no child account, so all sessions share one and a single program could block the rest. Offers now end with their sender. Corona's second review (Yap 123) found the case this left open, an offer whose sender had closed its end, and main's (Yap 130) that I-4's text named only two of the four ways an offer ends. Both went back to the operator, because the text had already been approved.
+
+**Found on the way, not fixed.** Three defects, all by reading, none seen failing, all in OPEN-BUGS: a Linux futex in memory shared across a fork cannot wake the other process; `SYS_WEFT_SHARE`'s comment says no capability is needed; spawn passes a `/srv` connection to a child, which `dup` and fork refuse and `specs/handles.tla` says cannot happen. The last turned up while checking a sentence in this commit that claimed the opposite.
+
+**Open.** Everything after the design: the models, the kernel, the audit, Pouch, the decoder, WebKit's backend. `handles.tla`, `SPEC-TO-CODE.md` and `spec-handles` still describe the old path and change with the model.
+
+---
 
 ## 2026-12-22 -- one CI for three landings, and the jobs that only waited (main, Stratum)
 

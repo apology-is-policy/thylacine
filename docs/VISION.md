@@ -284,7 +284,7 @@ These are the invariants that, if violated, constitute correctness or security f
 - I-3. **Territory acyclicity**: mount points form a DAG, never a cycle.
 
 **Handle and capability invariants**:
-- I-4. **Handle subordination**: handles transfer between processes only via 9P sessions. No syscall exists for direct handle transfer.
+- I-4. **How a handle crosses**: only at birth, from parent to child, or by offer and claim on a connection both sides hold. No syscall places a handle in another process's table. 9P remains the only way to publish something. (Reworded 2026-12-22; it was "only via 9P sessions".)
 - I-5. **Hardware-handle non-transferability**: `KObj_MMIO`, `KObj_IRQ`, `KObj_DMA` handles cannot be transferred — the transfer syscall has no code path for them. Enforced at the syscall site.
 - I-6. **Right monotonicity**: handle rights can only be reduced when transferring, never elevated.
 - I-7. **BURROW lifecycle**: a BURROW's pages remain live until the last handle is closed *and* the last mapping is unmapped. No reader-after-free at the kernel level.
