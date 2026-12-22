@@ -583,26 +583,9 @@ venus-verdict)
             vfail=1
         fi
     done
-    # vkQuake-arc W-3a: the WSI host-capability probe must have REPORTED on
-    # the test leg (a MEASUREMENT, so any verdict -- dispatch=present/absent/
-    # BLIND/unknown -- is a valid boot; a MISSING line means the probe
-    # silently vanished, the #245 rot). The control leg (no blob) must have
-    # taken the positive skip, and must carry no verdict line.
-    grep -qE "warp scanout-blob probe: dispatch=|warp scanout-blob probe FAIL" "$tst" || {
-        echo "TEST leg: the scanout-blob probe never reported -- the W-3a capability measurement silently vanished"
-        vfail=1
-    }
-    grep -qF "warp scanout-blob probe skipped" "$ctl" || {
-        echo "CONTROL leg: no 'scanout-blob probe skipped' -- the probe did not take the intended no-feature skip"
-        vfail=1
-    }
-    if grep -qF "warp scanout-blob probe: dispatch=" "$ctl"; then
-        echo "CONTROL leg: a scanout-blob verdict WITHOUT the blob feature -- impossible, the gate is wrong"
-        vfail=1
-    fi
-    # W-3c-1: the presentable self-test is a WITNESS, not a measurement, so
-    # unlike the probe above its arms have required VALUES: shape/mint/bind
-    # must each be 1 and unbind must be ok. Keying on the bare token would
+    # W-3c-1: the presentable self-test's arms have required VALUES:
+    # shape/mint/bind must each be 1 and unbind must be ok (bind=1 is the
+    # host's SET_SCANOUT_BLOB). Keying on the bare token would
     # accept the SKIP-shaped line (the #240 hollow shape), so the arm demands
     # the passing verdict itself; a skip on the test leg is a FAILURE there,
     # because the test leg is precisely the device that can run it.
@@ -965,7 +948,7 @@ readback)
     # quotes; #186). F2B is a MEASUREMENT: printed, not required.
     grep -E "C6-RB|C6-READBACK" "$out" || true
     ok=1
-    for pat in "C6-RB ARM PASS" "C6-RB GUARD PASS" "C6-RB DEEP PASS" "C6-RB LIVE PASS" "C6-RB DEADLINE PASS" "C6-RB ABANDON PASS" "C6-RB CREATE PASS" "C6-RB DESTROY PASS" "C6-RB FREE PASS" "C6-RB TAKEN PASS" "C6-RB BUSY PASS" "C6-RB YIELD PASS" "C6-RB APART PASS" "C6-RB LIFT PASS" "C6-RB REOPEN PASS" "C6-RB CLEAN PASS" "LS-CI PASS: warp-prove readback"; do
+    for pat in "C6-RB ARM PASS" "C6-RB GUARD PASS" "C6-RB DEEP PASS" "C6-RB LIVE PASS" "C6-RB DEADLINE PASS" "C6-RB ABANDON PASS" "C6-RB CREATE PASS" "C6-RB DESTROY PASS" "C6-RB FREE PASS" "C6-RB MINT PASS" "C6-RB TAKEN PASS" "C6-RB BUSY PASS" "C6-RB YIELD PASS" "C6-RB APART PASS" "C6-RB LIFT PASS" "C6-RB REOPEN PASS" "C6-RB CLEAN PASS" "LS-CI PASS: warp-prove readback"; do
         if ! grep -q "$pat" "$out"; then
             echo "C-6 GATE FAIL -- missing: $pat"
             ok=0

@@ -168,7 +168,8 @@ static bool fp_context_untouched(const struct Thread *t) {
 // The second thread of a round trip: what it saw on arrival, then a clobber. Masked for
 // good, here and in the two kernel threads below: as a kernel thread, a preempting
 // thread on a space would load its own V, and this would read that. The trampoline
-// unmasks before this runs, so a few instructions stay open, and only to a false red.
+// unmasks before this runs, but the thread is held from preemption since before its
+// first switch (test_thread_direct).
 static void fp_other_entry(void) {
     (void)spin_lock_irqsave(NULL);
     for (;;) {
@@ -276,8 +277,7 @@ void test_fp_kernel_thread_holds_no_v(void) {
     TEST_ASSERT(g_fp_owner != NULL, "thread_create returned NULL");
     g_fp_other = test_kthread_create(fp_kernel_second);
     TEST_ASSERT(g_fp_other != NULL, "thread_create returned NULL");
-    // Pinned: their V state is this CPU's registers, and a steal after a tick would
-    // read another CPU's.
+    // Pinned, and held from preemption: their V state is this CPU's registers.
     g_fp_owner->cpu_pinned = true;
     g_fp_other->cpu_pinned = true;
     test_thread_direct(g_fp_owner);

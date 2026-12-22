@@ -1337,10 +1337,11 @@ static int client_await_tag_locked(struct p9_client *c) {
 // (part 6). A fid queued to the closer is waited for as a staged reservation is.
 // Before any wait or refusal the kernel's fids on the session are given back
 // (part 7): the reclaim's Tclunks are then owed, and the wait reads the Rclunks
-// that free their slots. A session runs one such pass at a time, and a walk that
-// wants one while it runs waits for it and counts it as its own: what that pass
-// has let go is for a moment in no count, and a second would find nothing and the
-// walk be refused for it. With nothing to wait for: -P9_E_NFILE at the limit,
+// that free their slots. A session runs one such pass at a time. What it has let
+// go is for a moment in no count, so while another walk's pass runs a walk is not
+// refused before a pass begun since it asked has ended: it takes a slot that comes
+// free and reads a reply that is owed as ever, and with neither parks for progress,
+// which the pass's end signals. With nothing to wait for: -P9_E_NFILE at the limit,
 // -P9_E_NOMEM for want of a chunk. Killable, and a stop parks it holding
 // nothing. Returns 0 (a slot is free), -P9_E_NFILE, -P9_E_NOMEM, or -P9_E_IO
 // (the session died or the caller is dying; nothing built, nothing sent).
@@ -1353,11 +1354,12 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
     // walk's included, since a pass gives back the same fids: insisting on its
     // own, the walk could lose that race forever (part 6).
     const u64 passes0 = c->reclaim_passes;
-    // This walk's last pass since it last waited, and the parks before it: the
-    // next pass waits for a wait or a new park, so a pass that gave back
-    // nothing is not repeated in a loop.
-    bool swept = false;
-    u64  swept_parks = 0;
+    // The passes begun before the walk asked, or before it last waited for a slot.
+    // One begun since, whoever began it, looked at all the walk could have found:
+    // once it has ended the next one waits for a wait or a new park, so a pass that
+    // gave back nothing is not repeated in a loop. One begun earlier may have
+    // looked too soon.
+    u64 asked = c->reclaims;
     for (;;) {
         if (c->dead) return -P9_E_IO;
         if (client_self_dying()) return -P9_E_IO;
@@ -1367,38 +1369,34 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
             for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
             zeroed = true;
         }
-        if (c->reclaim &&
-            !(swept && p9_session_park_events(&c->session) == swept_parks) &&
-            !(p9_session_at_reserve(&c->session, exempt) && c->reclaim_passes != passes0)) {
-            swept = true;
-            if (c->reclaiming) {
-                const u64 pass = c->reclaims;
-                swept_parks = c->reclaim_parks;
-                while (c->reclaiming && c->reclaims == pass && !c->dead && !client_self_dying()) {
-                    if (client_stop_pending(self)) (void)client_debug_stop_park(c, &token);
-                    else                           client_park_for_progress_locked(c, 0);
-                }
-                continue;
-            }
-            p9_reclaim_fn fn  = c->reclaim;
-            void         *arg = c->reclaim_arg;
-            swept_parks = c->reclaim_parks = p9_session_park_events(&c->session);
+        const u64  ended = c->reclaims - (c->reclaiming ? 1u : 0u);
+        const bool swept =
+            !c->reclaim ||
+            (ended > asked && p9_session_park_events(&c->session) == c->reclaim_parks) ||
+            (p9_session_at_reserve(&c->session, exempt) && c->reclaim_passes != passes0);
+        if (!swept && !c->reclaiming) {
+            p9_reclaim_fn fn    = c->reclaim;
+            void         *arg   = c->reclaim_arg;
+            const u64     parks = p9_session_park_events(&c->session);
             c->reclaims++;
             c->reclaiming = true;
             client_unlock(c);
             int n = fn(arg, exempt);
             client_lock(c);
-            c->reclaiming = false;
+            c->reclaiming    = false;
+            c->reclaim_parks = parks;
             if (n > 0) c->reclaim_passes++;
             client_send_progress_signal(c);
             continue;
         }
-        if (room == P9_SLOT_FULL) return -P9_E_NFILE;
-        if (room == P9_SLOT_NOMEM) return -P9_E_NOMEM;
-        if (client_stop_pending(self))      (void)client_debug_stop_park(c, &token);
-        else if (room == P9_SLOT_STAGED)    client_park_for_progress_locked(c, 0);
-        else                                client_pump_or_park_locked(c, &token, 0);
-        swept = false;
+        const bool none = room == P9_SLOT_FULL || room == P9_SLOT_NOMEM;
+        if (none && swept) return room == P9_SLOT_FULL ? -P9_E_NFILE : -P9_E_NOMEM;
+        if (client_stop_pending(self))              (void)client_debug_stop_park(c, &token);
+        else if (none || room == P9_SLOT_STAGED)    client_park_for_progress_locked(c, 0);
+        else                                        client_pump_or_park_locked(c, &token, 0);
+        // A wait for a pass alone earns no pass past the one it waits for: a walk
+        // racing others' passes would otherwise never be refused.
+        if (!none) asked = c->reclaims;
     }
 }
 
@@ -2527,8 +2525,10 @@ int p9_client_walk_held(struct p9_client *c, struct p9_walk_hold *h,
                          u16 nwname,
                          const u8 *const *names, const size_t *name_lens,
                          u16 *out_nwqid, struct p9_qid *out_qids) {
-    return client_walk(c, h, src_fid, new_fid, nwname, names, name_lens,
-                       out_nwqid, out_qids);
+    int e = client_walk(c, h, src_fid, new_fid, nwname, names, name_lens,
+                        out_nwqid, out_qids);
+    p9_client_walk_unhold(c, h);        // of a walk that was never built
+    return e;
 }
 
 #ifdef KERNEL_TESTS

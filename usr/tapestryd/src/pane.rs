@@ -1369,8 +1369,9 @@ impl Layout {
         self.workspaces[k].focused = self.id_of(leaf).unwrap_or(0);
         // Focus stays HERE, on what is left behind -- the tile went away,
         // the eye did not follow it (i3's move, not its move-and-follow):
-        // on the fresh pane that took its place, else on the first pane the
-        // session can use -- never the backgrounded console leaf.
+        // on the fresh pane that took its place, else on the tile its
+        // container opens next, as after a close -- never the backgrounded
+        // console leaf.
         let r = self.root();
         self.focused = match pre_fresh {
             Some(f) => f,
@@ -1465,15 +1466,18 @@ impl Layout {
             .collect()
     }
 
-    /// The first leaf under `slot`, in child order, that is not backgrounded:
-    /// a pane the session can use, where `first_leaf` may answer the console
-    /// renderer's leaf.
+    /// The first leaf under `slot`, each container's open child first, that is
+    /// not backgrounded: a pane the session can use, where `first_leaf` may
+    /// answer the console renderer's leaf. In plain child order it could answer
+    /// a stack's closed tile, and the keys would go to a tile nobody sees.
     pub fn first_unbackgrounded_leaf(&self, slot: usize) -> Option<usize> {
         let p = self.get(slot)?;
         match &p.kind {
             Kind::Leaf { .. } => (!p.backgrounded).then_some(slot),
-            Kind::Container { children, .. } => children
-                .iter()
+            Kind::Container { children, active, .. } => children
+                .get(*active)
+                .into_iter()
+                .chain(children)
                 .find_map(|&c| self.first_unbackgrounded_leaf(c)),
         }
     }
@@ -6696,6 +6700,43 @@ mod tests {
         assert_eq!(l.root(), console, "[console] alone: what the keep prevents");
     }
 
+    /// A tile sent away hands the focus to the tile its stack opens in its
+    /// place, as a close does: not to the workspace's first pane, and never to
+    /// a tile the stack keeps closed, where the keys would go unseen.
+    ///
+    /// SABOTAGE: walk the children in plain order in
+    /// `first_unbackgrounded_leaf` and both legs fail.
+    #[test]
+    fn a_move_out_of_a_stack_focuses_the_tile_the_stack_opens() {
+        let legacy = |l: &mut Layout| {
+            let m = theme::builtin().metrics.at(100);
+            l.recompute(r(0, 0, 1440, 900), 1, m, Profile::Legacy);
+        };
+        // [first, [second*, third]]: the second goes, the third is open.
+        let mut l = Layout::new();
+        let first = l.host_for(1, 0, 0).expect("the first tile");
+        let second = l.split(first, Mode::SplitH).expect("beside it");
+        let _ = l.host_into(2, second).expect("the second tile");
+        let third = l.split(second, Mode::Stacked).expect("under the second");
+        let _ = l.host_into(3, third).expect("the third tile");
+        assert!(l.focus(second), "the premise: the stack shows the second");
+        assert!(l.move_focused_to_workspace(2, 0, false));
+        assert_eq!(l.focused, third, "the stack's tile, not the first pane");
+        // [[a, b, c*]]: the stack is the whole workspace, and closed is a.
+        let mut l = Layout::new();
+        let a = l.host_for(1, 0, 0).expect("a");
+        let b = l.split(a, Mode::Stacked).expect("b's leaf");
+        let _ = l.host_into(2, b).expect("b");
+        let c = l.split(b, Mode::Stacked).expect("c's leaf");
+        let _ = l.host_into(3, c).expect("c");
+        assert_eq!(l.focused, c, "the premise: the stack shows its last");
+        assert!(l.move_focused_to_workspace(2, 0, false));
+        legacy(&mut l);
+        assert!(!l.get(a).unwrap().visible, "the premise: a is closed");
+        assert!(l.get(b).unwrap().visible, "and b is what the stack shows");
+        assert_eq!(l.focused, b, "the keys go to the tile on the screen");
+    }
+
     /// A backgrounded leaf -- the console renderer's beside a session -- is
     /// not moved: the logout would never show the login prompt it carried off.
     ///
@@ -6888,6 +6929,12 @@ mod tests {
         assert!(!l.keeps_place(s, seat, system), "a tile sibling is usable");
         assert_eq!(l.leaves_beside(s), vec![console, b]);
         assert_eq!(l.workspace_number_of(b), Some(1));
+        assert_eq!(
+            l.first_unbackgrounded_leaf(l.root()),
+            Some(b),
+            "the open tile"
+        );
+        assert!(l.focus(console), "the premise: the console leaf is the open child");
         assert_eq!(
             l.first_unbackgrounded_leaf(l.root()),
             Some(s),

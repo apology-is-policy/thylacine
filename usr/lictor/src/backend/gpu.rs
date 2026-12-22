@@ -172,8 +172,7 @@ const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = crate::fence::CMD_RESOURCE_UNMAP
 // W-3a (WARP-WSI-DESIGN section 4.2): the 2D-group command that binds a
 // scanout to a BLOB resource, carrying the shape a blob does not have
 // (format + width/height + strides/offsets -- VIRTIO 1.2 section 5.7.6.7,
-// struct virtio_gpu_set_scanout_blob). Contiguous after CREATE_BLOB. Probe-
-// only until the presentable object (W-3c) makes it a present-path command.
+// struct virtio_gpu_set_scanout_blob). Contiguous after CREATE_BLOB.
 const VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: u32 = 0x010d;
 
 // virtio-gpu capset ids: 1 = VIRGL, 2 = VIRGL2, 4 = VENUS. Named so the V-0b
@@ -264,85 +263,6 @@ const _: () = assert!(
         && HOSTMEM_PROBE_CTX_ID != HOST3D_PROBE_CTX_ID,
     "hostmem probe ids must sit below SCREEN_RES / within the ctx window and be distinct"
 );
-
-/// V-3b-1b: a page-aligned allocator over the hostmem BAR's shm region, handing
-/// out non-overlapping byte offsets (relative to the region window base -- the
-/// frame `map_blob` and `burrow_from_hostmem` both use) for HOST3D ring blobs.
-/// V-3b-1c makes it persistent (a Gpu field) and adds a first-fit free-list so a
-/// retired ring's offset is reclaimed: a persistent daemon mints and tears down
-/// rings across client sessions, so bump-only would exhaust the region.
-struct HostmemAllocator {
-    next: u64,
-    len: u64,
-    /// Freed (offset, page-rounded size) extents, first-fit reuse. No coalescing
-    /// at v1.0: ring blobs are uniform-ish (page-rounded, <= WARP_RING_MAX), so
-    /// same-size frees exact-match without splitting and the list stays flat; a
-    /// split extent's remainder is retained. A push that cannot grow the Vec
-    /// leaks the extent (bump-only fallback) rather than aborting -- the offset
-    /// is lost, never double-handed.
-    free: alloc::vec::Vec<(u64, u64)>,
-}
-
-impl HostmemAllocator {
-    fn new(region_len: u64) -> Self {
-        Self {
-            next: 0,
-            len: region_len,
-            free: alloc::vec::Vec::new(),
-        }
-    }
-
-    /// Reserve `size` bytes (rounded up to a page); returns the offset, or None
-    /// when the region cannot fit it. Reuses a freed extent (first fit) before
-    /// growing the region. Overflow-safe on every arithmetic step.
-    fn alloc(&mut self, size: u64) -> Option<u64> {
-        if size == 0 {
-            // A zero-size reservation would not advance `next`, so it would alias
-            // the next allocation -- refuse it rather than hand out a non-region.
-            return None;
-        }
-        let size = size.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
-        if let Some(i) = self.free.iter().position(|&(_, sz)| sz >= size) {
-            let (off, sz) = self.free[i];
-            if sz == size {
-                self.free.swap_remove(i);
-            } else {
-                self.free[i] = (off + size, sz - size); // split: retain the remainder
-            }
-            return Some(off);
-        }
-        let off = self.next;
-        let end = off.checked_add(size)?;
-        if end > self.len {
-            return None;
-        }
-        self.next = end;
-        Some(off)
-    }
-
-    /// Return a page-aligned extent to the free-list. `size` MUST be the value
-    /// passed to the `alloc` that returned `offset` (the caller carries it in the
-    /// HostRing). Rejects (and logs) an extent that runs past the bump watermark
-    /// or overlaps an already-freed extent: a double-free would else sit twice in
-    /// the list and hand one offset to two live rings (holotype F1 defense-in-depth,
-    /// behind the non-Copy handle). A legitimate free is always within `[0,next)`
-    /// and disjoint from the list, so the guard never rejects one. A reserve
-    /// failure leaks the extent rather than aborting.
-    fn free(&mut self, offset: u64, size: u64) {
-        let size = (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let end = offset.saturating_add(size);
-        if end > self.next || self.free.iter().any(|&(o, s)| offset < o + s && o < end) {
-            say!(
-                "tapestryd: hostmem free rejected (offset={:#x} size={:#x}) -- oob/overlap, double-free?",
-                offset, size
-            );
-            return;
-        }
-        if self.free.try_reserve(1).is_ok() {
-            self.free.push((offset, size));
-        }
-    }
-}
 
 // V-3b-1b: virtio_gpu map_info cache types (VIRTIO_GPU_MAP_CACHE_*, section 5.7).
 // map_blob returns one; the guest PTE must map at the MATCHING attribute
@@ -436,13 +356,8 @@ const GPU_RESP_EDID_LEN: u32 = GPU_CTRL_HDR_LEN + 8 + 1024;
 /// no image size the base does not).
 const EDID_BLOCK_LEN: usize = 128;
 const VIRTIO_GPU_RESP_OK_MAP_INFO: u32 = 0x1106;
-// The W-3a probe's discriminator set, pub so the server-side probe can read
-// a raw resp_type verdict: INVALID_RESOURCE_ID on a bogus id proves the
-// command was DISPATCHED and resolved (the vocabulary exists host-side);
-// ERR_UNSPEC on the same leg is QEMU's unknown-command shape. Exported as
-// GPU_RESP_* to keep the private VIRTIO_ set's visibility unchanged.
-pub const GPU_RESP_OK_NODATA: u32 = VIRTIO_GPU_RESP_OK_NODATA;
-pub const GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
+// The host knows the command and not the resource. (To a command it does not
+// know, QEMU answers ERR_UNSPEC, 0x1200.)
 pub const GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 const _: () = assert!(GPU_RESP_ERR_INVALID_RESOURCE_ID == crate::gpu_api::RESP_ERR_INVALID_RESOURCE_ID);
 
@@ -2415,7 +2330,7 @@ pub struct Gpu {
     /// V-3b-1c: the persistent hostmem-BAR ring-offset allocator (None on a
     /// device with no hostmem shm region). Outlives any single ring so the
     /// Model B ring path can mint + retire across a client's session.
-    hostmem: Option<HostmemAllocator>,
+    hostmem: Option<crate::extents::Extents>,
     /// V-3b-1c-2b F2: HOST3D rings retired while a client still references the
     /// GPA. The host bytes (the QEMU subregion) live OUTSIDE the kernel #847
     /// count, so reclaiming the offset here while a client's weft map -- or a
@@ -2531,7 +2446,7 @@ impl Gpu {
         let flane_pa = flane.as_ref().map_or(0, |f| f.paddr());
         // V-3b-1c: the persistent hostmem ring-offset allocator, sized to the
         // hostmem BAR's shm region (shm id 1). None on a device without it.
-        let hostmem = pci.shm_region(1).map(|(_, len)| HostmemAllocator::new(len));
+        let hostmem = pci.shm_region(1).map(|(_, len)| crate::extents::Extents::new(len));
 
         if irq.mode() == PciIrqMode::Intx { unsafe { let _ = r8(isr_va); } }
         dsb_sy();
@@ -4223,8 +4138,8 @@ impl Gpu {
     /// Return a hostmem extent to the persistent allocator (no-op when there is no
     /// allocator -- only when the device had no hostmem region to allocate from).
     fn hostmem_free(&mut self, offset: u64, size: u64) {
-        if let Some(a) = self.hostmem.as_mut() {
-            a.free(offset, size);
+        if self.hostmem.as_mut().is_some_and(|a| !a.free(offset, size)) {
+            say!("lictor: hostmem free of {:#x}+{:#x} rejected -- free already, or outside the window", offset, size);
         }
     }
 
@@ -4478,13 +4393,7 @@ impl Gpu {
     /// resource_id + width + height + format + padding + strides[4] +
     /// offsets[4] = 96 bytes. Err(()) = the submission itself died (device
     /// wedged), distinct from any refusal code.
-    ///
-    /// ONE wire implementation for both callers (the #230 mirror-by-meaning
-    /// rule): the W-3a capability probe needs the raw code (reading WHICH
-    /// refusal this host gives IS its measurement), while the W-3c Direct
-    /// bind needs a verdict -- so the verdict arm is a thin wrapper below,
-    /// never a second copy of the 96-byte layout.
-    pub fn set_scanout_blob_probe(
+    fn scanout_blob_answer(
         &mut self,
         resource_id: u32,
         w: u32,
@@ -4505,10 +4414,10 @@ impl Gpu {
     }
 
     /// W-3c: the Direct arm's bind -- scanout 0 shows the presentable's blob
-    /// resource at its DECLARED shape (WARP-WSI-DESIGN 4.2). The verdict form
-    /// of the probe above; `OK_NODATA` is the only acceptance (the W-3a
-    /// measurement: this host answers `INVALID_RESOURCE_ID` for a resource it
-    /// cannot fetch, so a refusal is legible). Acceptance is NOT a pixel
+    /// resource at its DECLARED shape (WARP-WSI-DESIGN 4.2). `OK_NODATA` is
+    /// the only acceptance (measured, section 7: QEMU answers
+    /// `INVALID_RESOURCE_ID` for a resource it cannot fetch, so a refusal is
+    /// legible). Acceptance is NOT a pixel
     /// claim -- what it establishes is that the display now REFERENCES this
     /// resource, which is precisely what makes the unbind-before-unref
     /// ordering load-bearing.
@@ -4520,7 +4429,7 @@ impl Gpu {
         format: u32,
         stride: u32,
     ) -> Result<(), Error> {
-        match self.set_scanout_blob_probe(resource_id, w, h, format, stride) {
+        match self.scanout_blob_answer(resource_id, w, h, format, stride) {
             Ok(VIRTIO_GPU_RESP_OK_NODATA) => {
                 // Drain here too (round-3 F2). A blob bind changes what the
                 // display names exactly as a plain bind does, and this was
@@ -4658,21 +4567,6 @@ impl Gpu {
             len,
             blob_id,
         )
-    }
-
-    /// W-3a probe: CTX_ATTACH_RESOURCE with the raw resp_type returned -- the
-    /// cross-ctx import acceptance leg (can the compositor's virgl ctx attach
-    /// a resource created under a DIFFERENT device ctx?). Same Err(()) split
-    /// as set_scanout_blob_probe.
-    pub fn ctx_attach_resource_probe(&mut self, ctx_id: u32, resource_id: u32) -> Result<u32, ()> {
-        let Ok(req_va) = self.req(REQ_OFF) else { return Err(()) };
-        unsafe {
-            write_ctrl_hdr_ctx(req_va, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, ctx_id);
-            w32(req_va + 24, resource_id);
-            w32(req_va + 28, 0);
-        };
-        self.ctrl
-            .submit_and_wait(GPU_CTRL_HDR_LEN + 8, GPU_CTRL_HDR_LEN)
     }
 
     /// TRANSFER_TO_HOST_2D: host-DMA-read the backing at `offset` into the

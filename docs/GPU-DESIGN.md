@@ -2963,13 +2963,17 @@ block the serve loop, and seat input with it. Neither was taken.
     up, its id, pins and extent kept. A stall or a death is never an
     answer. A mapped HOST3D blob's unmap is owed the same way (a repeat of
     one that ran is answered OK), and its extent returns only once both are
-    acknowledged. A create whose unwind left a free owed keeps its id
-    retiring until it is paid. Only frees made while serving are owed; a
+    acknowledged. A resource's create that failed across a stall may have run
+    or may run yet, and its owner was told there is none, so lictor owes its
+    free itself, a backing it named pinned until then; a create whose unwind
+    left a free owed keeps its id retiring until it is paid. Only frees made while serving are owed; a
     bring-up probe's refused free, a ring's teardown included, is said and
     leaked as before. The state machine (`gpu_api::OwedFree`) and the
     answer each response reads as (`gpu_api::unref_frees`) are host-tested.
-    The readback leg witnesses three paths: FREE, a guest-backed free a stall
+    The readback leg witnesses four paths: FREE, a guest-backed free a stall
     meets (`warp-stall-free`), repaid once the engine lives, its id retired;
+    MINT, a buffer's create a stall meets (`warp-stall-mint`), its free owed
+    and paid the same way;
     TAKEN, a free a poisoned chain holds, left unpaid while the poison
     stands and paid once the vindication retires the chain, its link
     detached and its id retired; and BUSY, the same free still owed once
@@ -2980,7 +2984,8 @@ block the serve loop, and seat input with it. Neither was taken.
     unwind, the display drain's owing and the give-up have no leg (the
     readback host runs virgl without venus);
   - a stalled CREATE consumes its id, because the reservation precedes the
-    command and is never undone. A warp context's id is its slot's
+    command. A resource's ends with the free owed for it (above); its number is
+    never used again. A context's is never undone. A warp context's id is its slot's
     (`slot + 1`, and `WARP_VENUS_CTX_BASE + slot` for its venus one, both past
     `Comp::ctx_base`, which is 0 unless an earlier compositor's contexts are
     still in use: COMPOSITOR-SUPERVISION.md section 4). A GL
@@ -3006,8 +3011,8 @@ block the serve loop, and seat input with it. Neither was taken.
     between two requests never has tapestryd owe a destroy for an id lictor
     released. The readback leg's CREATE and DESTROY arms witness the GL
     band, aiming one stall shot at their own next create or their own ctx's
-    destroy (`warp-stall-create`, `warp-stall-destroy`; twenty shots per
-    boot across these, FREE, YIELD and APART). The venus band runs the same code, but no
+    destroy (`warp-stall-create`, `warp-stall-destroy`; twenty-four shots
+    per boot across these, FREE, MINT, YIELD and APART). The venus band runs the same code, but no
     leg drives it: the readback host runs virgl without venus;
   - a refused detach of a HOST3D ring's guest mapping leaks its extent until
     restart (`drop_host3d_ring`); nothing has been asked of the device.
@@ -3397,7 +3402,9 @@ uses for its memory:
   compositor passes the id on. The kernel claims an id only when it arrives on
   its own `Tweft`, once, so the relay gives the compositor nothing it could not
   do before. Lictor takes an unclaimed share back at the retire, before it reads
-  the count that decides between freeing and parking.
+  the count that decides between freeing and parking. A retire asked for while a
+  chain can still reach the object is taken as a debt: the share goes at once, and
+  the object is retired once no chain can reach it.
 
 So a host object costs the compositor no handle, no fid and no address space, and
 the 256 blobs and 64 rings a context may own need no bound of their own against
@@ -3409,7 +3416,10 @@ thread that answers the secure key.
 **One object may be as large as a context's whole budget.** Lictor refuses a
 larger one (`limits::CTX_HOSTMEM_MAX`, 192 MiB, which is the compositor's
 per-context budget too), and the window's allocator bounds what is mapped at
-once. The broker's first bound for a ring, 1 MiB, also met device memory, which
+once. It joins a freed extent to its neighbours (`extents.rs`), so a window that
+holds nothing is one piece again, whatever sizes it held. What one program may map
+is bounded lower, by the shared-in pages a Proc may hold
+(`PROC_SHARED_MAP_MAX_PAGES`, 128 MiB). The broker's first bound for a ring, 1 MiB, also met device memory, which
 is minted the same way, and refused every allocation above it.
 
 **The host requirement chain, MEASURED on thyla-pi 2026-08-18 (Warp-6 V-0), not

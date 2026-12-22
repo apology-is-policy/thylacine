@@ -3708,6 +3708,9 @@ fn prove_corpse_reclaim(root: i64) {
 //             which repeats it once the engine lives; the repeat is
 //             acknowledged (the device answers a free that ran with no such
 //             resource), the debt paid and the id retired.
+//   MINT      a BO's device create a stall meets is refused to the client, and
+//             the broker owes the free of what it may have made: paid once the
+//             engine lives, the id retired.
 //   TAKEN     a BO's free a poisoned chain can reach is taken by the broker as
 //             a debt, left unpaid while the chain is poisoned, and paid once
 //             the vindication retires it: links detached, freed, id retired.
@@ -3938,8 +3941,8 @@ fn rb_abandoned_prefix(tap: i64) -> bool {
     false
 }
 
-/// The stall shots CREATE, DESTROY, FREE, YIELD and APART may spend each: a
-/// fifth of tapestryd's TEST_STALL_SHOTS.
+/// The stall shots CREATE, DESTROY, FREE, MINT, YIELD and APART may spend each: a
+/// sixth of tapestryd's TEST_STALL_SHOTS.
 const RB_STALL_ATTEMPTS: u32 = 4;
 /// How soon the broker repeats a free after a stall its pass did not meet: at
 /// the pass's next turn. A pass that stood down after every stall would wait
@@ -4226,6 +4229,91 @@ fn rb_free_attempt(k: u32) -> Option<bool> {
         n.paid.wrapping_sub(b.paid),
         ms,
         RB_FREE_PROMPT_MS,
+        n.leaked.wrapping_sub(b.leaked),
+        n.owed,
+        b.owed,
+        n.retiring,
+        b.retiring
+    ));
+    Some(ok)
+}
+
+/// A stall meeting a BO's device create used to leave the broker holding the id,
+/// and the resource if the create ran late, for the compositor's life: the client
+/// was told there is no BO, so nobody freed one. Its own connection: the lever aims
+/// at the caller's next BO build.
+fn rb_stalled_mint() -> bool {
+    for k in 1..=RB_STALL_ATTEMPTS {
+        if let Some(ok) = rb_mint_attempt(k) {
+            return ok;
+        }
+    }
+    t_putstr(&format!(
+        "warp-prove: C6-RB MINT UNCONSTRUCTED -- in {} attempts the stall shot never met the BO's create\n",
+        RB_STALL_ATTEMPTS
+    ));
+    false
+}
+
+/// One attempt: Some(verdict), or None when the shot did not meet the create.
+fn rb_mint_attempt(k: u32) -> Option<bool> {
+    let w = warp_connect("mint");
+    let ctx = mint_ctx(w, "mint");
+    let bo = match parse_u32_prefix(&open_read_string(w, &format!("ctx/{}/bo/new", ctx))) {
+        Some(v) => v,
+        None => rb_incomplete("instrument:mint-bo-new"),
+    };
+    let b = frees_settled(w).unwrap_or_else(|_| rb_incomplete("instrument:frees-owed-at-baseline"));
+    if !write_ctl(w, "ctl", "warp-stall-mint") {
+        rb_incomplete("instrument:stall-mint-refused");
+    }
+    let create = format!(
+        "create3d {} {} {} {} {} 1 1 0 0 0 {}",
+        PIPE_TEXTURE_2D, VIRGL_FORMAT_B8G8R8A8_UNORM, VIRGL_BIND_RENDER_TARGET, RB_W, RB_H, RB_W * RB_H * 4
+    );
+    let made = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, bo), &create);
+    let a = frees_census(w);
+    if made || a.stalls == b.stalls {
+        let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+        warp_close(w);
+        t_putstr(&format!(
+            "warp-prove: C6-RB MINT attempt {} not constructed -- the BO's create {}, the engine's stalls moved by {}\n",
+            k,
+            if made { "succeeded" } else { "failed" },
+            a.stalls.wrapping_sub(b.stalls)
+        ));
+        return None;
+    }
+    let t = libthyla_rs::time::Instant::now();
+    let mut n = a;
+    while !(n.paid == b.paid + 1 && n.owed == b.owed && n.retiring == b.retiring)
+        && (t.elapsed().as_millis() as u64) < RB_CREATE_RECOVER_MS
+    {
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
+        n = frees_census(w);
+    }
+    let ms = t.elapsed().as_millis() as u64;
+    let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+    warp_close(w);
+    if n.stalls != a.stalls {
+        t_putstr(&format!(
+            "warp-prove: C6-RB MINT attempt {} not constructed -- the engine stalled {} more times before the repay\n",
+            k,
+            n.stalls.wrapping_sub(a.stalls)
+        ));
+        return None;
+    }
+    let ok = n.incurred == b.incurred + 1
+        && n.paid == b.paid + 1
+        && n.owed == b.owed
+        && n.leaked == b.leaked
+        && n.retiring == b.retiring;
+    t_putstr(&format!(
+        "warp-prove: C6-RB MINT {} -- the BO's create met the stall shot and was refused; frees owed +{} (want +1), paid +{} (want +1) within {} ms, given up +{} (want 0); frees-owed {} after (want {}); frees-retiring {} after (want {}, the id retired)\n",
+        if ok { "PASS" } else { "FAIL" },
+        n.incurred.wrapping_sub(b.incurred),
+        n.paid.wrapping_sub(b.paid),
+        ms,
         n.leaked.wrapping_sub(b.leaked),
         n.owed,
         b.owed,
@@ -6413,6 +6501,8 @@ fn observe_readback() {
     record(rb_stalled_create(), "create");
     record(rb_stalled_destroy(), "destroy");
     record(rb_stalled_free(), "free");
+    // ---- MINT: a BO's create a stall met owes the free of what it may have made.
+    record(rb_stalled_mint(), "mint");
     // ---- TAKEN: a free a poisoned chain stands in the way of is taken as a
     // debt and paid once the chain has retired.
     record(rb_taken_free(), "taken");

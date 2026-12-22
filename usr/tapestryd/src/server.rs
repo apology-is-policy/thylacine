@@ -1268,14 +1268,15 @@ const _: () = assert!(
         && COMPOSE_PROBE_CTX < tapestryd::warp_ids::CTX_BAND,
     "the compose probe ctx must clear the venus band and end this compositor's"
 );
-/// Stall shots a boot's `warp-stall-create` / `-destroy` / `-free` lever has. A
-/// stall is engine-wide, so the lever cannot act on its caller's ctx alone the way
-/// `warp-hold` does (#178); it aims at the caller's own next device-context create,
-/// its own ctx's destroy, or the free of the next BO it destroys, and is bounded in
-/// count instead, and a client spending the shots denies only the lever. Five
-/// readback arms of four attempts each: CREATE, DESTROY, FREE, YIELD, APART.
+/// Stall shots a boot's `warp-stall-create` / `-destroy` / `-free` / `-mint` lever
+/// has. A stall is engine-wide, so the lever cannot act on its caller's ctx alone the
+/// way `warp-hold` does (#178); it aims at the caller's own next device-context
+/// create, its own ctx's destroy, the free of the next BO it destroys, or the device
+/// create of the next BO it builds, and is bounded in count instead, and a client
+/// spending the shots denies only the lever. Six readback arms of four attempts each:
+/// CREATE, DESTROY, FREE, MINT, YIELD, APART.
 #[cfg(feature = "test-mode")]
-const TEST_STALL_SHOTS: u8 = 20;
+const TEST_STALL_SHOTS: u8 = 24;
 /// What an armed stall shot meets.
 #[cfg(feature = "test-mode")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1283,6 +1284,7 @@ enum StallAim {
     Create,
     Destroy,
     Free,
+    Mint,
 }
 
 /// The renderer's MEASURED blit-box conventions (Warp-C C-3, GPU-DESIGN
@@ -1619,10 +1621,9 @@ enum Followed {
 
 /// What scanout 0 references (G-6). `Boot` = untouched since startup (the
 /// kernel test pattern stays until a first present -- the stage-0 look);
-/// `Off` = explicitly disabled after content went away. NOTE (W-3a, sharpened
-/// at W-3c-1): on a blob-capable host `Boot` DOES mean "disabled placeholder",
-/// not the retained kernel pattern -- the W-3a probe may bind-then-disable
-/// scanout 0, and the W-3c-1 presentable self-test disables it
+/// `Off` = explicitly disabled after content went away. NOTE (W-3c-1): on a
+/// blob-capable host `Boot` DOES mean "disabled placeholder", not the retained
+/// kernel pattern -- the presentable self-test disables scanout 0
 /// UNCONDITIONALLY on every blob+venus boot (twice: once inside its
 /// teardown's unbind, once on its own exit path). The tracking is restored to
 /// `Boot` afterwards while the device is disabled, which is the honest state:
@@ -3567,8 +3568,10 @@ impl Comp {
         let (r0, rl) = (res_ids[0], res_ids[WEAVE_SLOTS as usize - 1]);
         for (i, &res) in res_ids.iter().enumerate() {
             if self.gpu.ctx_attach_resource(self.comp_ctx_id(), res).is_err() {
-                for &prev in &res_ids[..i] {
-                    let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), prev);
+                // This slot too: an attach a stall met may have linked it, and a
+                // resource still linked to this context never retires.
+                for &res in &res_ids[..=i] {
+                    let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), res);
                 }
                 self.comp_attach_refused += 1;
                 say!(
@@ -4008,6 +4011,9 @@ impl Comp {
             .ctx_attach_resource(self.comp_ctx_id(), res_id)
             .is_err()
         {
+            // An attach a stall met may have linked it, and a resource still
+            // linked to this context never retires.
+            let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), res_id);
             self.comp_attach_refused += 1;
             say!(
                 "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: attach failed (device)",
@@ -4780,7 +4786,6 @@ impl Comp {
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, size as usize) };
         let res = self.next_res_id();
         let h = if kind == 2 { CONV_ROWS as u32 } else { 4 };
-        let stalls = self.gpu.stalls;
         let created = if kind == 0 {
             self.gpu.resource_create_2d(res, 1, h).is_ok()
         } else {
@@ -4802,11 +4807,6 @@ impl Comp {
                 .is_ok()
         };
         if !created {
-            // A create a stall failed may exist host-side (lictor keeps its
-            // reservation): unref it like a made one.
-            if self.gpu.stalls != stalls {
-                let _ = self.gpu.resource_unref(res);
-            }
             Self::window_unmap(&mut self.va, va, size, "conv probe");
             unsafe { t_close(fd) };
             return None;
@@ -6217,7 +6217,7 @@ impl Comp {
         // Zero: the buffer scans out before the first chrome paint on a
         // mode change -- never a prior occupant's bytes.
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, size as usize) };
-        let res = self.next_res_id();
+        let mut res = self.next_res_id();
         // Warp-C C-2b: where the host has GL, the screen becomes a 3D resource
         // owned by the compositor's own context -- the object C-3's per-frame
         // VIRGL_CCMD_BLITs will compose INTO. Same shape as the audited
@@ -6286,17 +6286,19 @@ impl Comp {
                 } else {
                     " -- 3D refused: renderer round trip"
                 };
-                // Unwind whatever the device accepted, in reverse, then
-                // fall back. A create the device accepted and a later step
+                // Unwind whatever the device may have accepted, in reverse,
+                // then fall back. A create the device accepted and a later step
                 // it did not would leave a resource behind; an unref of a
-                // never-created id is a harmless error on the device.
+                // never-created id is a harmless error on the device. The fall
+                // back takes an id of its own: this one's free may be owed.
                 if backed {
                     let _ = self.gpu.detach_backing(res);
                 }
-                if attached {
+                if created {
                     let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), res);
                 }
                 let _ = self.gpu.resource_unref(res);
+                res = self.next_res_id();
             }
         }
         if !is3d {
@@ -12224,7 +12226,6 @@ impl Comp {
             Self::window_unmap(win, va, size, "warp probe");
             unsafe { t_close(fd) };
         };
-        let stalls = self.gpu.stalls;
         let created = if buffer {
             self.gpu.resource_create_3d(
                 res_id,
@@ -12255,10 +12256,7 @@ impl Comp {
             )
         };
         if created.is_err() {
-            // A create a stall failed may exist host-side, and lictor keeps
-            // its reservation: unref it like a made one.
-            let stage = if self.gpu.stalls != stalls { 1 } else { 0 };
-            undo(&mut self.gpu, &mut self.va, stage, res_id);
+            undo(&mut self.gpu, &mut self.va, 0, res_id);
             return None;
         }
         if self.gpu.ctx_attach_resource(dev_ctx, res_id).is_err() {
@@ -13038,6 +13036,8 @@ impl Comp {
 
         self.res_seq = self.res_seq.wrapping_add(1);
         let res_id = self.res_seq;
+        #[cfg(feature = "test-mode")]
+        self.test_stall_take(conn, StallAim::Mint);
         if self
             .gpu
             .resource_create_3d(
@@ -13061,7 +13061,8 @@ impl Comp {
             return false;
         }
         if self.gpu.ctx_attach_resource(dev_ctx, res_id).is_err() {
-            unwind(&mut self.gpu, &mut self.va, 1, res_id);
+            // A stalled attach may have linked host-side: detach too.
+            unwind(&mut self.gpu, &mut self.va, 2, res_id);
             self.wbo_diag_once(
                 ctx_pub,
                 conn,
@@ -13423,9 +13424,9 @@ impl Comp {
             self.warp_ring_seq = 1;
         }
         let pub_id = self.warp_ring_seq;
-        // V-3b-1c-2 F2: the hostmem free-list reclaims a retired ring's offset
-        // and hands it back VERBATIM, so a fresh ring could carry a prior
-        // client's leftover command stream. The mint cleared it, so the client
+        // V-3b-1c-2 F2: nothing says the host cleared the memory behind a fresh
+        // ring, so it could carry a prior client's leftover command stream. The
+        // mint cleared it, so the client
         // that maps it (1c-2b) sees a defined, disclosure-free ring, the way the
         // guest-blob path gets from kernel-zeroed DMA pages.
         let (hsize, hres) = (hr.size, hr.res_id);
@@ -13983,9 +13984,9 @@ impl Comp {
             Ok(hr) => hr,
             Err(_) => return Err(E_IO),
         };
-        // Disclosure floor (the alloc_weave rule): the hostmem free-list hands a
-        // reclaimed offset back VERBATIM, so a fresh blob could carry a prior
-        // client's bytes; the mint cleared it. That clearing bakes a client-
+        // Disclosure floor (the alloc_weave rule): nothing says the host cleared
+        // the memory behind a fresh blob, so it could carry a prior client's
+        // bytes; the mint cleared it. That clearing bakes a client-
         // ordering contract (audit F4) -- see this function's doc: mint at
         // vkAllocateMemory time, before any device use of mem_id, or it clears
         // GPU-written results.
@@ -15126,7 +15127,7 @@ impl Comp {
         Ok(())
     }
 
-    /// Aim the armed shot at `conn`'s create, destroy or BO free. The broker
+    /// Aim the armed shot at `conn`'s create, destroy, BO free or BO build. The broker
     /// binds a shot to this connection's next request and spends it there,
     /// so none is left for another command.
     #[cfg(feature = "test-mode")]
@@ -15142,7 +15143,11 @@ impl Comp {
             say!("tapestryd: warp-stall: the BO's free retires past its deadline");
             return;
         }
-        let what = if aim == StallAim::Create { "the next device ctx create" } else { "the ctx's destroy" };
+        let what = match aim {
+            StallAim::Create => "the next device ctx create",
+            StallAim::Mint => "the BO's create",
+            _ => "the ctx's destroy",
+        };
         if self.gpu.test_stall_shot() {
             say!("tapestryd: warp-stall: {} retires past its deadline", what);
         } else {
@@ -15388,152 +15393,6 @@ impl Comp {
         }
     }
 
-    /// W-3a (WARP-WSI-DESIGN section 7): the host-capability probe for the
-    /// ratified WSI Direct arm. Measures -- never assumes -- whether THIS
-    /// host chain dispatches SET_SCANOUT_BLOB and accepts a cross-ctx
-    /// attach: the two capabilities the presentable's zero-copy scanout
-    /// (section 4.2) and GPU-blit compose (section 4.3) rest on.
-    ///
-    /// CLASS-SCOPED ON PURPOSE (the #212/#247 class-vs-property lesson): a
-    /// self-test can only mint a blob_id=0 vkr-SHMEM blob, so the positive
-    /// legs here are the SHMEM-class verdicts; the venus-IMAGE class (a blob
-    /// bound to a real VkDeviceMemory) needs a mesa client and its verdict
-    /// lands with W-3e's first present witness. What the NEGATIVE leg
-    /// answers unconditionally is VOCABULARY: a bogus resource id draws
-    /// INVALID_RESOURCE_ID from a host that dispatches the command, and
-    /// ERR_UNSPEC from one that does not know it. A host that ACCEPTS the
-    /// bogus id makes the probe BLIND -- reported as such, never as
-    /// supported (a probe that cannot see a refusal proves nothing by
-    /// succeeding).
-    pub fn warp_scanout_blob_probe(&mut self) {
-        if !self.gpu.blob {
-            say!("tapestryd: warp scanout-blob probe skipped (blob feature not offered)");
-            return;
-        }
-        const SELFTEST_CONN: u64 = u64::MAX;
-        const BOGUS_RES: u32 = 0x7fff_ffff;
-        let (dw, dh) = (self.gpu.width, self.gpu.height);
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
-            Some(p) => p,
-            None => {
-                say!("tapestryd: warp scanout-blob probe skipped (no virgl ctx -- 2D device)");
-                return;
-            }
-        };
-        let slot = match self.wctx_slot(ctx_pub) {
-            Some(s) => s,
-            None => return, // just minted -> unreachable
-        };
-        // A 64x64 BGRA8-sized backing (16 KiB, page-multiple): the probe blob.
-        if let Err(e) = self.wring_mint(ctx_pub, SELFTEST_CONN, 4 * PAGE, 0, true) {
-            self.wctx_finish(slot, false);
-            say!(
-                "tapestryd: warp scanout-blob probe skipped (host3d mint refused e={}) -- non-venus device",
-                e
-            );
-            return;
-        }
-        let res_id = {
-            let c = self.wctx(ctx_pub, SELFTEST_CONN).unwrap();
-            c.ring_slots[0].as_ref().unwrap().res_id
-        };
-        let fmt = crate::gpu::VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
-        // Negative FIRST: the vocabulary discriminator needs no valid blob,
-        // and a device that dies here gets reported as dead rather than as
-        // any capability verdict.
-        let neg = match self.gpu.set_scanout_blob_probe(BOGUS_RES, 64, 64, fmt, 256) {
-            Ok(code) => code,
-            Err(()) => {
-                self.wctx_finish(slot, false);
-                say!("tapestryd: warp scanout-blob probe FAIL (negative-leg submission died -- device wedged)");
-                return;
-            }
-        };
-        let dispatch = if neg == crate::gpu::GPU_RESP_ERR_INVALID_RESOURCE_ID {
-            "present"
-        } else if neg == crate::gpu::GPU_RESP_OK_NODATA {
-            "BLIND"
-        } else if neg == crate::gpu::GPU_RESP_ERR_UNSPEC {
-            "absent" // QEMU's unknown-command shape
-        } else {
-            "unknown"
-        };
-        // The positive (shmem-class) leg, recorded verbatim, then an
-        // unconditional unbind -- an accepted probe bound scanout 0 to the
-        // probe blob, and the boot flow's reconcile expects to find the
-        // scanout its own state machine last set.
-        let pos = match self.gpu.set_scanout_blob_probe(res_id, 64, 64, fmt, 256) {
-            Ok(code) => code,
-            Err(()) => {
-                self.wctx_finish(slot, false);
-                say!("tapestryd: warp scanout-blob probe FAIL (positive-leg submission died -- device wedged)");
-                return;
-            }
-        };
-        // F2 (W-3a audit; widened r2-F1): a host that ACCEPTED either
-        // scanout-blob leg -- the POSITIVE, or the NEGATIVE on a BLIND host
-        // (accepting a bogus id may still bind) -- and then REFUSES the
-        // restore leaves scanout 0 in probe residue; for the positive case
-        // that residue is a blob this probe is about to unref, the order
-        // bound_res's own contract names as display-fatal. Bounded (needs a
-        // doubly-broken host; no client exists pre-READY; the first content
-        // reconcile rebinds unconditionally) but it must be LOUD, not a
-        // generic step line.
-        let restore_ok = self.gpu.set_scanout(0, dw, dh).is_ok();
-        if (pos == crate::gpu::GPU_RESP_OK_NODATA || neg == crate::gpu::GPU_RESP_OK_NODATA)
-            && !restore_ok
-        {
-            say!("tapestryd: warp scanout-blob probe: RESTORE REFUSED with probe state still bound -- scanout residue until the first reconcile rebind");
-        }
-        // F1 (W-3a audit, P1): COMPOSITOR_CTX does not exist yet at probe
-        // time -- its only bring-up creator is report_composed_posture,
-        // which runs AFTER READY. An attach probed against an ABSENT ctx
-        // measures the response's indifference to a nonexistent context,
-        // not attach semantics (the unconstructed-state class, applied to
-        // the instrument itself). Create it here -- idempotent;
-        // report_composed_posture finds comp_ctx already true -- and skip
-        // the attach legs (reported, not silent) when creation refuses.
-        if !self.ensure_comp_ctx() {
-            self.wctx_finish(slot, false);
-            say!(
-                "tapestryd: warp scanout-blob probe: dispatch={} neg={:#x} pos={:#x} attach=skipped (compositor ctx refused) (shmem-class; the venus-image-class verdict lands at W-3e)",
-                dispatch, neg, pos
-            );
-            return;
-        }
-        // The cross-ctx attach legs (the compose-arm capability): can the
-        // COMPOSITOR ctx attach a resource created under a different device
-        // ctx? Detach on acceptance so the probe leaves no residue; the
-        // bogus-id negative proves this leg too can see a refusal.
-        let att = match self.gpu.ctx_attach_resource_probe(self.comp_ctx_id(), res_id) {
-            Ok(code) => code,
-            Err(()) => {
-                self.wctx_finish(slot, false);
-                say!("tapestryd: warp scanout-blob probe FAIL (attach-leg submission died -- device wedged)");
-                return;
-            }
-        };
-        if att == crate::gpu::GPU_RESP_OK_NODATA {
-            let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), res_id);
-        }
-        let att_neg = match self
-            .gpu
-            .ctx_attach_resource_probe(self.comp_ctx_id(), BOGUS_RES)
-        {
-            Ok(code) => code,
-            Err(()) => {
-                self.wctx_finish(slot, false);
-                say!("tapestryd: warp scanout-blob probe FAIL (attach-negative submission died -- device wedged)");
-                return;
-            }
-        };
-        self.wctx_finish(slot, false);
-        say!(
-            "tapestryd: warp scanout-blob probe: dispatch={} neg={:#x} pos={:#x} attach={:#x} attach-neg={:#x} (shmem-class; the venus-image-class verdict lands at W-3e)",
-            dispatch, neg, pos, att, att_neg
-        );
-    }
-
     /// W-3c-1: the PRESENTABLE self-test -- the object's whole lifecycle
     /// driven server-side at boot, on the real device, with no client.
     ///
@@ -15586,8 +15445,7 @@ impl Comp {
         let fmt = crate::gpu::VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
         let stride = IW * 4;
         let (dw, dh) = (self.gpu.width, self.gpu.height);
-        // SELF-AUDIT: unlike the W-3a probe -- which only ever issues raw
-        // device commands -- this self-test drives the REAL teardown, and
+        // SELF-AUDIT: this self-test drives the REAL teardown, and
         // `gl_evict_res` mutates the compositor's own scanout state machine
         // (Boot -> Off) on its way through. Both resting states are stable
         // (reconcile's no-surface arm is a no-op under either), so nothing
@@ -19198,13 +19056,14 @@ impl Conn {
                     Err(e) => self.err(tag, e),
                 };
             }
-            if s == "warp-stall-create" || s == "warp-stall-destroy" || s == "warp-stall-free" {
+            if matches!(s, "warp-stall-create" | "warp-stall-destroy" | "warp-stall-free" | "warp-stall-mint") {
                 // The caller's own next create, which a conn with its one ctx
-                // has none of; its own ctx's destroy; or the free of the next
-                // BO it destroys.
+                // has none of; its own ctx's destroy; the free of the next BO it
+                // destroys; or the device create of the next BO it builds.
                 let aim = match s {
                     "warp-stall-create" => StallAim::Create,
                     "warp-stall-destroy" => StallAim::Destroy,
+                    "warp-stall-mint" => StallAim::Mint,
                     _ => StallAim::Free,
                 };
                 if comp.wctx_of_conn(self.conn_id).is_some() != (aim != StallAim::Create) {

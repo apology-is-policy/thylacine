@@ -29,8 +29,7 @@ pub struct HostMap { fd: i64, va: u64, size: u64 }
 impl HostMap {
     pub fn va(&self) -> u64 { self.va }
     pub fn size(&self) -> u64 { self.size }
-    /// The object may lie where another client's lay, and the host hands the
-    /// memory back as it was left.
+    /// Nothing says the host cleared the memory it put behind the object.
     pub fn clear(&mut self) {
         unsafe { core::ptr::write_bytes(self.va as *mut u8, 0, self.size as usize) };
     }

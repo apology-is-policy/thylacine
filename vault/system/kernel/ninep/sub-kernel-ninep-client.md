@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -46,12 +46,16 @@ it, `_take` removes it, unparks it and charges it to the calling Proc as its wal
 fid that leaves for a Tclunk, an evicted or refused one too, is marked queued in the hold that removes
 it, so a walk in the gap before the Tclunk's build waits for it instead of answering ENFILE.
 `p9_client_walk_hold` takes the slot of a walk to come, by the share and the tag and slot waits of a
-sync walk; `_held` sends the walk into it and `_unhold` gives it back: for an op that changes the
+sync walk; `_held` sends the walk into it and ends the hold whatever comes of the walk, and `_unhold`
+gives back the slot of a walk that will not be made: for an op that changes the
 server before its own walk ([[sub-kernel-ninep-dev9p]]'s mkdir); a walk at its limit is refused
-beside a hold and does not wait for it. One pass runs at a time (`reclaiming`; `reclaims` numbers
-them): a walk that wants one while another walk's runs parks until that one ends, by its progress
-signal, and counts it as its own, since an image's fid is in no count between the entry's end and
-its Tclunk's build. An orphan the sink takes is queued in its walk's class. An image's idleness is not
+beside a hold and does not wait for it. One pass runs at a time (`reclaiming`; `reclaims` counts the
+passes begun), since an image's fid is in no count between the entry's end and its Tclunk's build. A
+walk is therefore refused only once a pass begun after it asked has ended, its own or another walk's;
+the one it found running may have looked too soon and does not serve. The loop looks at the table on
+every turn, a running pass or not: a free slot is taken, an owed reply read, and only with nothing to
+wait for does the walk park for the pass, whose Tclunks and whose end each signal progress. An orphan
+the sink takes is queued in its walk's class. An image's idleness is not
 under `c->lock`: one that goes idle between a pass and the refusal is given back to the next walk,
 and one pushed out by an install closes with no pass around it.
 Witnesses: `9p_client.full_fid_reclaim_rescues_walk` (one pass at the boundary rescues the walk; the
@@ -63,7 +67,10 @@ repeated without a wait or a park; the control, a fid parked as the pass ran, ea
 gives it back), `9p_client.dev9p_reclaim_clunks_parked`, `9p_client.dirfid_marks_follow_the_table`,
 `9p_client.dirfid_take_recharges`, `9p_client.walk_hold`,
 `9p_client.walk_unhold_wakes_a_waiter` (and a walk beside the hold is refused at once),
-`9p_client.reclaim_under_way_is_waited_for`, `9p_client.dirfid_pushed_out_or_refused_is_queued`,
+`9p_client.reclaim_under_way_is_waited_for` (beside a running pass a walk is not refused, is given the
+slot of the pass's first Tclunk with the pass still running, ends at a kill, runs a pass of its own
+after one that began before it asked, and none after one begun since),
+`9p_client.dirfid_pushed_out_or_refused_is_queued`,
 `dev9p.create_dir_refused_gives_the_slot_back`, `9p_client.unsent_clunk_is_not_waited_for`, and
 `dev9p.dirfid_reissue_at_the_share` (a walker one slot below its share is re-issued the parked
 fid with nothing on the wire; at the share it reads `EMFILE`, its own walk is refused before the

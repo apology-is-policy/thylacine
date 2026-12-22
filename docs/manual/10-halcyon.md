@@ -181,7 +181,8 @@ at a time. Super+1 to Super+9 switches to the workspace with that number and
 creates it if it does not exist; a new workspace starts with an empty pane, in
 which Super+N or the pane's Open shell control starts a shell. Super+Shift+1 to
 Super+Shift+9 moves the focused tile to the workspace with that number,
-creating it if necessary; the display stays on the current workspace.
+creating it if necessary. The display stays on the current workspace, and the
+focus goes to the tile that would have it if the moved tile had been closed.
 
 Tiles on other workspaces keep running while they are not displayed. When the
 last tile on a workspace closes, or moves to another workspace, while another

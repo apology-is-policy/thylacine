@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -1188,13 +1188,13 @@ libthyla-rs — V-2 built the syscall but left the wrapper to V-3.
 
 V-3b-1b's guest-map was a one-shot probe. V-3b-1c-1 makes it a reusable ENGINE —
 the substrate the client-claimable Model B ring (V-3b-1c-2) and the venus-stream
-forward (V-3b-2) build on. `HostmemAllocator` is hoisted into a persistent
-`Gpu.hostmem: Option<HostmemAllocator>` (sized once from `shm_region(1)`) and gains
-a **first-fit free-list**: `drop_host3d_ring` reclaims a retired ring's offset, so
-a persistent daemon minting/retiring rings across client sessions does not exhaust
-the 256 MiB region (bump-only would). No coalescing at v1.0 — ring blobs are
-uniform-ish (page-rounded, `<= WARP_RING_MAX`), so same-size frees exact-match
-without splitting and the list stays flat.
+forward (V-3b-2) build on. The window's offsets come from a persistent
+`Gpu.hostmem: Option<Extents>` (sized once from `shm_region(1)`; lictor's
+`extents.rs`), **first fit over a sorted list of free extents**: `drop_host3d_ring`
+gives a retired ring's offset back, and a freed extent joins its neighbours, so a
+persistent daemon that mints and retires rings and device memory of every size ends
+with one free extent again. The list's room for a free is taken at the mint, so a
+free never needs memory; an extent that is free already is refused.
 
 The engine is Lictor's since the device moved there ([[sub-lictor]]); what follows
 describes it at its source. The compositor holds a `HostObject`, a resource id and a
@@ -1299,11 +1299,14 @@ own GL device ctx can reach (the broker bounds the arms), which the BUSY, APART
 and LIFT arms use. The test-mode bo ctl verb `stall-repay` aims one stall shot at
 the broker's next repeat of that BO's free, should it be owed (the broker bounds
 the shots, twelve a boot, each gone in two seconds), which the YIELD, APART and
-LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy` and
-`warp-stall-free` verbs arm one stall shot at the caller's own next create
-(of its GL ctx; the venus create is not aimed), its own ctx's destroy, or the
-free of the next BO it destroys (`TEST_STALL_SHOTS` per boot, one connection
-at a time), which the readback leg's CREATE, DESTROY, FREE, YIELD and APART arms use. The
+LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy`,
+`warp-stall-free` and `warp-stall-mint` verbs arm one stall shot at the caller's own
+next create (of its GL ctx; the venus create is not aimed), its own ctx's destroy, the
+free of the next BO it destroys, or the device create of the next BO it builds
+(`TEST_STALL_SHOTS` per boot, one connection at a time), which the readback leg's CREATE,
+DESTROY, FREE, MINT, YIELD and APART arms use. A resource create that a stall failed is the
+broker's to free, not tapestryd's; an attach that a stall failed is detached by tapestryd,
+since it may have linked. The
 free is the last command a BO's retire sends, so the proxy sends the shot
 just before it (`Gpu::test_stall_at_next_unref`). A client that mints
 only V-3a guest-blob rings pays no venus ctx. Section 0.6 ratifies one venus ctx
@@ -2515,8 +2518,7 @@ against the compositor's accept set (stage 0: B8G8R8A8 only), and registers a
 AMENDED by measurement at W-3c-1 round 2: virglrenderer REFUSES
 `USE_SHAREABLE` on a HOST3D blob, so the mint is `USE_MAPPABLE` and the
 guest-invisibility comes from the server NEVER MAPPING it, not from a share
-flag. `set_scanout_blob` (gpu.rs, the verdict wrapper over the W-3a raw-resp
-probe fn -- one wire implementation, the #230 by-meaning rule) binds it.
+flag. `set_scanout_blob` (gpu.rs) binds it.
 
 **The class is defined as much by what it LACKS.** No guest mapping, hence no
 weft share, no hostmem offset, no reclaim park, no #847 dual count. Its I-7
@@ -4145,8 +4147,11 @@ and share: `keep_as_fresh` resets `role`, `focusable` and `backgrounded`
 `focusable` and the stale tag (round 5, F2). The seat's last tile of all still closes outright, and the
 session ends. The chord move passes `keep_place` from the same
 `rest_unusable`, and `move_focused_to_workspace` refuses a backgrounded leaf.
-The reconcile's re-home falls back to the first leaf of the active root that
-is not backgrounded (`first_unbackgrounded_leaf`).
+The move hands the focus on as a close does: to the tile the container it left
+opens next, so a stack's own tile and never one the stack keeps closed. The
+reconcile's re-home falls back to the first leaf of the active root that is not
+backgrounded. Both ask `first_unbackgrounded_leaf`, which takes each container's
+open child first.
 
 Super+N under a session on a fresh pane asks (`ask_fresh`): the mark clears
 and nothing splits. No geometry changed, so the compositor fans the

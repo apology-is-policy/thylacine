@@ -4570,7 +4570,7 @@ void test_9p_client_async_clunk_burst_no_fid_leak(void) {
 // thread not done after the kill leaves the client up for the runner's sweep,
 // which ends it (test_9p_client_end_waits) or stops the suite.
 static struct test_dying g_fw;
-static struct test_dying g_jn;      // reclaim_under_way_is_waited_for's first walker
+static struct test_dying g_jn;      // joined_leg's first walker
 static int               g_fw_rc;
 static u16               g_fw_nwqid;
 static u32               g_fw_fid = P9_NOFID;   // the number the walker's walk bound
@@ -8492,7 +8492,7 @@ bool test_9p_client_owns_thread(const struct test_dying *d) {
 // transport, a Loom ring -- stays up until the runner's sweep has reaped it,
 // and this suite's release frees them then.
 static bool p9_ops_live(void) {
-    return g_dy.proc || g_dyx.proc || g_dle.proc || g_dle2.proc || g_fw.proc;
+    return g_dy.proc || g_dyx.proc || g_dle.proc || g_dle2.proc || g_fw.proc || g_jn.proc;
 }
 
 // The sweep's second ender for those threads, whichever one: both clients
@@ -9091,7 +9091,11 @@ void test_9p_client_walk_hold(void) {
     // Its source is bound to nothing, so this walk is never built.
     int brc = hrc2 == 0 ? p9_client_walk_held(c, &h, P9_SESSION_FIDS_MAX - 1u, &f, 1, names, lens, &nw, &q) : 0;
     u32 unsent = h.fid;
-    int wrc = hrc2 == 0 ? p9_client_walk_held(c, &h, 0, &f, 1, names, lens, &nw, &q) : -1;
+    u64 res4 = (u64)p9_session_n_held_slots(s);
+    u32 n4 = own ? __atomic_load_n(&own->refs, __ATOMIC_RELAXED) : 0;
+    int hrc3 = hrc2 == 0 ? p9_client_walk_hold(c, &h) : -1;
+    u32 held3 = h.fid;
+    int wrc = hrc3 == 0 ? p9_client_walk_held(c, &h, 0, &f, 1, names, lens, &nw, &q) : -1;
     u32 spent = h.fid;
     if (up == 0) p9_client_walk_unhold(c, &h);       // of a hold the walk used up
     bool bound = wrc == 0 && p9_session_fid_bound(s, f);
@@ -9107,9 +9111,11 @@ void test_9p_client_walk_hold(void) {
     TEST_EXPECT_EQ((u64)n1, (u64)n0 + 1ull, "and charged to the caller");
     TEST_ASSERT(after == P9_NOFID && res2 == 0, "given back: nothing held");
     TEST_EXPECT_EQ((u64)n2, (u64)n0, "and nothing charged");
-    TEST_ASSERT(brc != 0 && unsent == held2 && held2 != P9_NOFID, "a walk that was never sent leaves the hold");
-    TEST_ASSERT(hrc2 == 0 && wrc == 0 && nw == 1, "a walk into a second hold");
-    TEST_ASSERT(f == held2 && bound, "binds the number held");
+    TEST_ASSERT(hrc2 == 0 && held2 != P9_NOFID && brc != 0, "premise: a walk into a second hold is never built");
+    TEST_ASSERT(unsent == P9_NOFID && res4 == 0, "it ends the hold all the same");
+    TEST_EXPECT_EQ((u64)n4, (u64)n0, "and its charge");
+    TEST_ASSERT(hrc3 == 0 && wrc == 0 && nw == 1, "a walk into a third hold");
+    TEST_ASSERT(f == held3 && bound, "binds the number held");
     TEST_ASSERT(payer == own, "still charged to the caller");
     TEST_ASSERT(spent == P9_NOFID && res3 == 0, "and the hold is used up");
 }
@@ -9193,17 +9199,21 @@ void test_9p_client_walk_unhold_wakes_a_waiter(void) {
     TEST_EXPECT_EQ((u64)got, (u64)held, "in the slot that was held");
 }
 
-// Two walkers at the boundary, the second asked while the first one's reclaim pass
-// runs. The pass gives `give` fids back once the test lets it end; a second pass
-// would give back nothing.
+// Two walkers at the boundary, the second asking while the first one's reclaim pass
+// runs. The pass sends one Tclunk early if it is asked to, gives `give` fids back
+// once the test lets it end, and any later pass gives back nothing.
 static u32 g_jn_calls, g_jn_give;
-static bool g_jn_go;
+static bool g_jn_early, g_jn_go;
 static int g_jn_rc;
 static int joined_reclaim(void *arg, bool exempt) {
     struct p9_client *c = (struct p9_client *)arg;
     if (__atomic_add_fetch(&g_jn_calls, 1u, __ATOMIC_ACQ_REL) != 1) return 0;
-    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_jn_go, __ATOMIC_ACQUIRE));
     int n = 0;
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_jn_early, __ATOMIC_ACQUIRE) ||
+                          __atomic_load_n(&g_jn_go, __ATOMIC_ACQUIRE));
+    if (__atomic_load_n(&g_jn_early, __ATOMIC_ACQUIRE) &&
+        p9_client_clunk_async_for(c, g_ff_fid[2], exempt) == 0) n++;
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_jn_go, __ATOMIC_ACQUIRE));
     for (u32 i = 0; i < g_jn_give; i++)
         if (p9_client_clunk_async_for(c, g_ff_fid[i], exempt) == 0) n++;
     return n;
@@ -9216,65 +9226,96 @@ static void joined_walker(void *arg) {
     __atomic_store_n(&g_jn_rc, p9_client_walk_one(fx_client(), 0, &f, nm, sizeof(nm), &q), __ATOMIC_RELEASE);
 }
 
-// A walk that wants a reclaim pass while another walk's runs waits for that one
-// (part 7). What the pass has let go is in no count until its Tclunks are built: a
-// pass of the second walk's own would find nothing, and the walk would be refused
-// beside fids that are on their way out. When the pass gave nothing back its end
-// is all that wakes the second walk, which is then refused.
+// What happens while the second walk waits: nothing, a Tclunk of the pass, the
+// walk's death, or the pass it found ending and another walk's beginning.
+enum jn_step { JN_NOTHING, JN_CLUNK, JN_KILL, JN_NEXT };
+struct jn_leg {
+    int  up, rc1, rc2;
+    u32  walked, calls_mid, calls;
+    bool mid, waited, early, done1, done2;
+};
+static void joined_leg(struct jn_leg *l, u32 give, enum jn_step step) {
+    l->up = -1; l->rc1 = l->rc2 = 0x7fffffff;
+    l->walked = 0; l->calls_mid = l->calls = 99;
+    l->mid = l->waited = l->early = l->done1 = l->done2 = false;
+    if (g_jn.proc || g_fw.proc) return;              // an earlier leg's, still up
+    l->up = full_fid_up();
+    l->walked = l->up == 0 ? full_fid_fill(FULL_FID_USER) : 0;
+    struct p9_client *c = fx_client();
+    if (l->up == 0) p9_client_set_reclaim(c, joined_reclaim, c);
+    g_jn_calls = 0; g_jn_give = give; g_jn_early = g_jn_go = false; g_jn_rc = 0x7fffffff;
+    g_fw_rc = 0x7fffffff; g_fw_fid = P9_NOFID;
+    bool s1 = l->walked == FULL_FID_USER - 1 &&
+              test_dying_start(&g_jn, joined_walker, NULL, /*dead_now=*/false);
+    if (s1) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_jn_calls, __ATOMIC_ACQUIRE) != 0);
+    l->mid = s1 && __atomic_load_n(&g_jn_calls, __ATOMIC_ACQUIRE) == 1 && !test_dying_done(&g_jn);
+    const u64 parks0 = c->send_parks;
+    bool s2 = l->mid && test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false);
+    if (s2) TEST_YIELD_UNTIL_SOFT(c->send_parks != parks0 || test_dying_done(&g_fw));
+    l->waited = s2 && c->send_parks != parks0 && !test_dying_done(&g_fw);
+    l->calls_mid = __atomic_load_n(&g_jn_calls, __ATOMIC_ACQUIRE);
+    if (l->waited && step == JN_NEXT) {
+        spin_lock(&c->lock);
+        c->reclaims++;
+        spin_unlock(&c->lock);
+    }
+    if (l->waited && step == JN_CLUNK) __atomic_store_n(&g_jn_early, true, __ATOMIC_RELEASE);
+    if (l->waited && step == JN_KILL)  test_dying_kill(&g_fw);
+    if (l->waited && (step == JN_CLUNK || step == JN_KILL)) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+        l->early = test_dying_done(&g_fw) && !test_dying_done(&g_jn);
+    }
+    __atomic_store_n(&g_jn_go, true, __ATOMIC_RELEASE);
+    if (s1) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_jn));
+    if (s2) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    l->done1 = s1 && test_dying_done(&g_jn);
+    l->done2 = s2 && test_dying_done(&g_fw);
+    if (s1 && !l->done1) test_dying_kill(&g_jn);
+    if (s2 && !l->done2) test_dying_kill(&g_fw);
+    if (s1) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_jn));
+    if (s2) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+    if (s1 && test_dying_done(&g_jn)) test_dying_reap(&g_jn);
+    if (s2 && test_dying_done(&g_fw)) test_dying_reap(&g_fw);
+    if (l->done1) l->rc1 = g_jn_rc;
+    if (l->done2) l->rc2 = g_fw_rc;
+    l->calls = g_jn_calls;
+    if (!g_jn.proc && !g_fw.proc) full_fid_down(l->up);
+}
+
+// A walk that finds nothing to wait for while another walk's reclaim pass runs is
+// not refused before a pass begun since it asked has ended (part 7). What a pass
+// has let go is in no count until its Tclunks are built, so a refusal beside a
+// running pass could stand next to fids that are on their way out; and the pass it
+// found running may have looked before the walk asked, so that one ending earns
+// the walk one of its own, while another walk's begun in the meantime serves.
+// Meanwhile it waits as any walk on a full table does: a Rclunk of the pass's
+// first Tclunk gives it a slot with the pass still running, and its death ends it.
 void test_9p_client_reclaim_under_way_is_waited_for(void) {
-    const u32 give[2] = { 2, 0 };
-    int up[2], rc1[2], rc2[2];
-    u32 walked[2], calls_mid[2], calls[2];
-    bool mid[2], waited[2], done1[2], done2[2];
-    bool quiet = true;
-    for (u32 i = 0; i < 2; i++) {
-        up[i] = -1; rc1[i] = rc2[i] = 0x7fffffff; walked[i] = 0; calls_mid[i] = calls[i] = 99;
-        mid[i] = waited[i] = done1[i] = done2[i] = false;
-        if (!quiet || g_jn.proc || g_fw.proc) continue;
-        up[i] = full_fid_up();
-        walked[i] = up[i] == 0 ? full_fid_fill(FULL_FID_USER) : 0;
-        struct p9_client *c = fx_client();
-        if (up[i] == 0) p9_client_set_reclaim(c, joined_reclaim, c);
-        g_jn_calls = 0; g_jn_give = give[i]; g_jn_go = false; g_jn_rc = 0x7fffffff;
-        g_fw_rc = 0x7fffffff; g_fw_fid = P9_NOFID;
-        bool s1 = walked[i] == FULL_FID_USER - 1 &&
-                  test_dying_start(&g_jn, joined_walker, NULL, /*dead_now=*/false);
-        if (s1) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_jn_calls, __ATOMIC_ACQUIRE) != 0);
-        mid[i] = s1 && __atomic_load_n(&g_jn_calls, __ATOMIC_ACQUIRE) == 1 && !test_dying_done(&g_jn);
-        const u64 parks0 = c->send_parks;
-        bool s2 = mid[i] && test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false);
-        if (s2) TEST_YIELD_UNTIL_SOFT(c->send_parks != parks0 || test_dying_done(&g_fw));
-        waited[i] = s2 && c->send_parks != parks0 && !test_dying_done(&g_fw);
-        calls_mid[i] = __atomic_load_n(&g_jn_calls, __ATOMIC_ACQUIRE);
-        __atomic_store_n(&g_jn_go, true, __ATOMIC_RELEASE);
-        if (s1) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_jn));
-        if (s2) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
-        done1[i] = s1 && test_dying_done(&g_jn);
-        done2[i] = s2 && test_dying_done(&g_fw);
-        if (s1 && !done1[i]) test_dying_kill(&g_jn);
-        if (s2 && !done2[i]) test_dying_kill(&g_fw);
-        if (s1) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_jn));
-        if (s2) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
-        quiet = (!s1 || test_dying_done(&g_jn)) && (!s2 || test_dying_done(&g_fw));
-        if (s1 && test_dying_done(&g_jn)) test_dying_reap(&g_jn);
-        if (s2 && test_dying_done(&g_fw)) test_dying_reap(&g_fw);
-        rc1[i] = done1[i] ? g_jn_rc : 0x7fffffff;
-        rc2[i] = done2[i] ? g_fw_rc : 0x7fffffff;
-        calls[i] = g_jn_calls;
-        if (quiet) full_fid_down(up[i]);
+    static struct jn_leg l[5];
+    joined_leg(&l[0], 2, JN_NOTHING);
+    joined_leg(&l[1], 0, JN_NOTHING);
+    joined_leg(&l[2], 0, JN_CLUNK);
+    joined_leg(&l[3], 0, JN_KILL);
+    joined_leg(&l[4], 0, JN_NEXT);
+    for (u32 i = 0; i < 5; i++) {
+        TEST_EXPECT_EQ((u64)(s64)l[i].up, 0ull, "mq client up + handshake");
+        TEST_EXPECT_EQ((u64)l[i].walked, (u64)(FULL_FID_USER - 1), "the table filled to the reserve boundary");
+        TEST_ASSERT(l[i].mid, "premise: the first walk's pass is under way");
+        TEST_ASSERT(l[i].waited, "the second walk waits");
+        TEST_EXPECT_EQ((u64)l[i].calls_mid, 1ull, "and runs no pass beside the first one's");
+        TEST_ASSERT(l[i].done1, "the first walk returns");
+        TEST_ASSERT(l[i].done2, "and the second");
     }
-    for (u32 i = 0; i < 2; i++) {
-        TEST_EXPECT_EQ((u64)(s64)up[i], 0ull, "mq client up + handshake");
-        TEST_EXPECT_EQ((u64)walked[i], (u64)(FULL_FID_USER - 1), "the table filled to the reserve boundary");
-        TEST_ASSERT(mid[i], "premise: the first walk's pass is under way");
-        TEST_ASSERT(waited[i], "the second walk waits for it");
-        TEST_EXPECT_EQ((u64)calls_mid[i], 1ull, "with no pass of its own");
-        TEST_ASSERT(done1[i], "the first walk returns");
-        TEST_ASSERT(done2[i], "and the second, once the pass has ended");
-    }
-    TEST_ASSERT(rc1[0] == 0 && rc2[0] == 0, "a pass that gave two fids back finds both walks a slot");
-    TEST_ASSERT(rc1[1] == -P9_E_NFILE && rc2[1] == -P9_E_NFILE, "one that gave nothing back refuses both");
-    TEST_ASSERT(calls[0] == 1 && calls[1] == 1, "one pass for the two of them");
+    TEST_ASSERT(l[0].rc1 == 0 && l[0].rc2 == 0, "a pass that gave two fids back finds both walks a slot");
+    TEST_ASSERT(l[1].rc1 == -P9_E_NFILE && l[1].rc2 == -P9_E_NFILE, "one that gave nothing back refuses both");
+    TEST_EXPECT_EQ((u64)l[1].calls, 2ull, "the second after a pass of its own: the first began before it asked");
+    TEST_ASSERT(l[2].early, "the pass's first Tclunk ends the second walk's wait, the pass still running");
+    TEST_ASSERT(l[2].rc2 == 0 && l[2].rc1 == -P9_E_NFILE, "with the one slot it freed");
+    TEST_EXPECT_EQ((u64)l[2].calls, 1ull, "and no pass more");
+    TEST_ASSERT(l[3].early, "a kill ends the wait, the pass still running");
+    TEST_EXPECT_EQ((u64)(s64)l[3].rc2, (u64)(s64)-P9_E_IO, "the dead walk answers -EIO");
+    TEST_ASSERT(l[4].rc1 == -P9_E_NFILE && l[4].rc2 == -P9_E_NFILE, "a pass begun since it asked refuses the second walk");
+    TEST_EXPECT_EQ((u64)l[4].calls, 1ull, "with none of its own");
 }
 
 static int g_dr_n;

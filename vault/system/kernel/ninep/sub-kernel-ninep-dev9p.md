@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## ENFILE crosses the walk by value (FT-2, 2026-11-30)
 
@@ -498,8 +498,9 @@ mode and O_APPEND, and the Mac app adds O_EXCL itself, so neither answers differ
 the child → swap fids → lopen OREAD, with that walk's slot held first
 (`p9_client_walk_hold`: at the caller's fid share, or with the table full, nothing is made,
 where it had made the directory and answered EMFILE, so the retry read EEXIST; and no other
-walk can take the slot meanwhile; test
-`dev9p.create_dir_at_the_share_makes_nothing`)): on ANY failure arm it records
+walk can take the slot meanwhile; the walk ends the hold whatever comes of it, and a refused
+Tmkdir gives it back; tests `dev9p.create_dir_at_the_share_makes_nothing`,
+`dev9p.create_dir_refused_gives_the_slot_back`)): on ANY failure arm it records
 `p->create_errno = rc` (#99 — read once by the create handler via
 `dev9p_create_errno`, clamped to the [-4095,-2] passthrough window) and
 latches `fid_suspect`; on `-T_E_EXIST` it ALSO drops the (parent,name)

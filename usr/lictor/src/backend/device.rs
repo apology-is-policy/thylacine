@@ -57,8 +57,10 @@ const TEST_LATCH_TARGETS: usize = 16;
 #[cfg(feature = "test-mode")]
 const TEST_BLIND_MS: u64 = 5000;
 struct Retiring { resource: u32, ticket: Retirement, done: bool }
-/// A host object and the share given out for it, 0 before one is asked for.
-struct Shared { host: HostRing, share: u64 }
+/// A host object and the share given out for it, 0 before one is asked for. One
+/// whose retire was asked for while a chain could reach it names the owner that
+/// asked: the retire is owed, and nobody may share it any more.
+struct Shared { host: HostRing, share: u64, owed: Option<u64> }
 impl Shared {
     fn unshare(&mut self) {
         let share = core::mem::take(&mut self.share);
@@ -551,11 +553,15 @@ impl Device {
     fn left_nothing(&self, stalls: u32) -> bool {
         self.gpu.stalls() == stalls && !self.gpu.engine_dead()
     }
-    /// Release the reservation a create made, when its failure left nothing.
-    /// One whose unwind left a free owed retires once that free is paid,
-    /// whichever way the create went: the paid free proves the id gone.
+    /// Release the reservation a failed create made. One that left nothing goes
+    /// at once. A resource's that a stall met may be made yet, and its owner was
+    /// told it is not, so nobody would free it: its free is owed here, as an
+    /// unwind's that failed is, and the id retires once that free is paid,
+    /// whichever way the create went. A context's id stays named, for its owner's
+    /// destroy.
     fn unreserve(&mut self, id: u32, kind: Kind, stalls: u32) {
-        let owed = kind == Kind::Resource && self.gpu.owes_free(id);
+        let owed = kind == Kind::Resource
+            && (self.gpu.owes_free(id) || !self.left_nothing(stalls) && self.gpu.owe_unsent_free(id));
         if owed || self.left_nothing(stalls) {
             if let Ok(ticket) = self.objects.retire(self.owner, id, kind) {
                 if owed {
@@ -583,6 +589,7 @@ impl Device {
     /// then finish the ledger entries they paid. Never inside a request: a
     /// stall one meets would read as that request's.
     pub fn pay_owed_frees(&mut self) {
+        self.pay_owed_ring();
         let deferred = self.test_owed_deferred();
         let aimed = self.test_owed_stall_aimed();
         let mut fired = false;
@@ -633,6 +640,31 @@ impl Device {
                 resource_id, self.taken_frees));
         }
         true
+    }
+    /// Take a host object's retire that a chain which may still reach the object
+    /// stands in the way of, as a debt: its share goes now, and `pay_owed_ring`
+    /// retires it once no chain can reach it. Its owner is done with it and does
+    /// not ask again, so refused it would hold its part of the window until the
+    /// compositor died.
+    fn take_ring(&mut self, owner: u64, resource_id: u32) -> bool {
+        if self.gpu.engine_dead() || self.check(resource_id, Kind::Resource).is_err() { return false; }
+        let Some(ring) = self.rings.iter_mut().find(|r| r.host.res_id == resource_id) else { return false };
+        ring.unshare();
+        ring.owed = Some(owner);
+        crate::backend::diagnostic(&alloc::format!(
+            "lictor: host object {} retire taken while a chain can reach it -- owed until none can\n", resource_id));
+        true
+    }
+    /// One owed host object's retire, if no chain can reach it now. Never inside a
+    /// request, as `pay_owed_frees`.
+    fn pay_owed_ring(&mut self) {
+        if !self.gpu.takes_commands() { return; }
+        let clear = |id| self.retirement_hold(&Request::RetireHost3dRing { resource_id: id }) == Hold::Clear;
+        let next = self.rings.iter().filter_map(|r| r.owed.map(|owner| (owner, r.host.res_id))).find(|&(_, id)| clear(id));
+        let Some((owner, id)) = next else { return };
+        if self.run_step(owner, RetireStep::Ring(id)).is_ok() {
+            crate::backend::diagnostic(&alloc::format!("lictor: host object {} owed retire paid\n", id));
+        }
     }
     /// Before every completion pump, what a new chain may not go to the device
     /// past (`OwedReach`). Every serve pass begins with a pump, so a chain
@@ -890,6 +922,13 @@ impl Device {
             if let Request::ResourceUnref { resource_id } = request {
                 if self.take_unref(self.owner, resource_id) { return Err(Error::Hardware); }
             }
+            if let Request::RetireHost3dRing { resource_id } = request {
+                if self.take_ring(self.owner, resource_id) {
+                    let mut out = Vec::new();
+                    Ok::<(), Error>(()).put(&mut out);
+                    return Ok(out);
+                }
+            }
             self.refused_retirements += 1;
             if self.refused_retirements.is_power_of_two() {
                 let why = if hold == Hold::Parks || self.gpu.engine_dead() {
@@ -978,9 +1017,8 @@ impl Device {
                 let result = self.gpu.create_ring_blob(resource_id, pin.segments[0].pa, len);
                 if result.is_ok() || !self.left_nothing(stalls) {
                     self.backings.push(Backing { resource: resource_id, _pin: pin });
-                } else {
-                    self.unreserve(resource_id, Kind::Resource, stalls);
                 }
+                if result.is_err() { self.unreserve(resource_id, Kind::Resource, stalls); }
                 result.put(&mut out);
             }
             Request::CreateHost3dBlob { resource_id, ctx_id, blob_flags, len, blob_id } => {
@@ -1007,13 +1045,14 @@ impl Device {
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
                 let result = result.map(|ring| {
                     let info = RingInfo { res_id: ring.res_id, size: ring.size, cache: ring.cache };
-                    self.rings.push(Shared { host: ring, share: 0 }); info
+                    self.rings.push(Shared { host: ring, share: 0, owed: None }); info
                 });
                 result.put(&mut out);
             }
             Request::ShareHost3dRing { resource_id } => {
                 self.check(resource_id, Kind::Resource)?;
-                let ring = self.rings.iter_mut().find(|r| r.host.res_id == resource_id).ok_or(Error::BadField)?;
+                let ring = self.rings.iter_mut().find(|r| r.host.res_id == resource_id && r.owed.is_none())
+                    .ok_or(Error::BadField)?;
                 ring.unshare();
                 let share = unsafe { libthyla_rs::t_weft_share(ring.host.va, ring.host.size) };
                 let result = u64::try_from(share).ok().filter(|&id| id != 0).ok_or(Error::Hardware);
@@ -1090,12 +1129,6 @@ impl Device {
                 if result.is_ok() { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Image { resource: resource_id, width: w, height: h } }); }
                 result.put(&mut out);
             }
-            Request::SetScanoutBlobProbe { resource_id, w, h, format, stride } => {
-                if resource_id != 0 { self.ordinary_resource(self.owner, resource_id)?; }
-                let result = self.gpu.set_scanout_blob_probe(resource_id, w, h, format, stride);
-                if matches!(result, Ok(0x1100)) { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }); }
-                result.put(&mut out);
-            }
             Request::SetScanoutBlob { resource_id, w, h, format, stride } => {
                 if resource_id != 0 { self.ordinary_resource(self.owner, resource_id)?; }
                 let result = self.gpu.set_scanout_blob(resource_id, w, h, format, stride);
@@ -1115,20 +1148,6 @@ impl Device {
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_presentable(res_id, ctx_id, len, blob_id);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
-                result.put(&mut out);
-            }
-            Request::CtxAttachResourceProbe { ctx_id, resource_id } => {
-                self.check(resource_id, Kind::Resource)?;
-                self.check(ctx_id, Kind::Context)?;
-                // Linked before the device answers, as CtxAttachResource is:
-                // a retirement reads this ledger for what a chain can reach,
-                // so a link the device holds must never be missing from it.
-                self.objects.attach(self.owner, ctx_id, resource_id).map_err(|_| Error::BadField)?;
-                let stalls = self.gpu.stalls();
-                let result = self.gpu.ctx_attach_resource_probe(ctx_id, resource_id);
-                if !matches!(result, Ok(0x1100)) && self.left_nothing(stalls) {
-                    let _ = self.objects.detached(self.owner, ctx_id, resource_id);
-                }
                 result.put(&mut out);
             }
             Request::Transfer { resource_id, offset, x, y, w, h } => {

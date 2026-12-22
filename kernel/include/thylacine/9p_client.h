@@ -331,9 +331,9 @@ struct p9_client {
     // NULL on a session nothing parks on. reclaim_passes counts the passes that
     // gave a fid back: at the reserve boundary a walk needs one while it waits,
     // its own or another walk's (part 6). One pass runs at a time: `reclaiming`,
-    // from the unlock that starts it to the lock that ends it; reclaims numbers
-    // the passes begun, and reclaim_parks is park_events as the last one began.
-    // Under c->lock.
+    // from the unlock that starts it to the lock that ends it; reclaims counts
+    // the passes begun, and reclaim_parks is park_events as it stood when the last
+    // one that has ended began. Under c->lock.
     p9_reclaim_fn        reclaim;
     void                *reclaim_arg;
     u64                  reclaim_passes;
@@ -698,10 +698,11 @@ u32  p9_client_dirfid_drain(struct p9_client *c, u32 *fids, bool exempt);
 // The slot of a walk the caller will make later, for an op that changes the
 // server first and needs a second fid after it (mkdir): waits, charges and
 // refuses as p9_client_walk does (-P9_E_MFILE at the share, -P9_E_NFILE at the
-// table's limit), and sends nothing. walk_held then makes the walk and cannot be
-// refused for room; unhold gives back a slot no walk took, and does nothing for
-// one a walk did. The caller unholds on every path. No walk waits for a hold: its
-// holder may be stopped before it walks, with no reply owed until it does.
+// table's limit), and sends nothing. walk_held then makes the walk, cannot be
+// refused for room, and ends the hold whatever comes of it; unhold gives back the
+// slot of a walk that will not be made, and does nothing once the hold has ended.
+// No walk waits for a hold: its holder may be stopped before it walks, with no
+// reply owed until it does.
 struct p9_walk_hold {
     u32  fid;       // P9_NOFID: nothing held
     bool exempt;    // the class it was taken in

@@ -14,6 +14,7 @@ code:
   - usr/lictor/src/backend/gpu/cursor.rs
   - usr/lictor/src/cursor_queue.rs
   - usr/lictor/src/eventq.rs
+  - usr/lictor/src/extents.rs
   - usr/lictor/src/backend/import.rs
   - usr/lictor/src/backend/input.rs
   - usr/lictor/src/backend/intake.rs
@@ -99,6 +100,13 @@ still gets to the end; asked again instead, each command would be late again. A 
 that meets a stall is owed instead, and the owed-free pass sends it again: that
 costs the retire nothing. The gap drops a late answer from before an episode,
 since the episode took the image and scanout 0 for itself.
+
+A resource's create that a stall met is owed a free by lictor itself
+(`Device::unreserve`): it may be made yet, and its owner was told it is not. A host
+object's retire that a chain stands in the way of is owed too (`Device::take_ring`):
+its share goes at once, it is given out no more, and the owed-free pass retires it
+once no chain can reach it (`pay_owed_ring`), one a pass. The window its offsets come
+from is `extents.rs`, first fit over free extents that join when freed.
 
 When the gap begins, every chain still parked is released unpublished
 (`Gpu::release_parked_chains`). All are the dead compositor's, or an earlier one's. The
@@ -350,9 +358,9 @@ a display event: a stall at that step must not set the scale to 100
 **What the device scans, as the proxy knows it.** A scanout command whose
 deadline passes may still be executed, and the broker parks its resource for
 that reason (`condemn_if_stalled`). The proxy keeps the other half of the same
-fact for its client: `Gpu::scanout_unsettled`. Each of the four scanout
-commands (`set_scanout`, `set_scanout_blob`, `set_scanout_blob_then_flush`,
-`set_scanout_blob_probe`) is read against its own request: every reply carries
+fact for its client: `Gpu::scanout_unsettled`. Each of the three scanout
+commands (`set_scanout`, `set_scanout_blob`, `set_scanout_blob_then_flush`)
+is read against its own request: every reply carries
 the broker's stall count as the request began (`Stats::stalls_begun`) beside
 the count at its end, and `gpu_api::scanout_unsettled_after` decides (round R4
 F4). Accepted, it clears the flag: the device
@@ -878,10 +886,11 @@ connection that asked: it rides that connection's next request, whatever it is, 
 loop spends it at that request's end if no synchronous command took it
 (`Device::test_stall_ride`, `test_stall_settle`; forgotten with the
 connection), so neither a seat takeover nor another client can take it.
-tapestryd's test-mode `warp-stall-create`, `warp-stall-destroy` and
-`warp-stall-free` verbs aim it at a client's own next device-context create,
-its own ctx's destroy, or the free of the next BO it destroys, and bound it to
-twenty per boot. Within a request a shot rides exactly the next synchronous
+tapestryd's test-mode `warp-stall-create`, `warp-stall-destroy`,
+`warp-stall-free` and `warp-stall-mint` verbs aim it at a client's own next
+device-context create, its own ctx's destroy, the free of the next BO it
+destroys, or the device create of the next BO it builds, and bound it to
+twenty-four per boot. Within a request a shot rides exactly the next synchronous
 submission (`Controlq::stall_shot_bound`): one refused, unfenced, or ended
 before its chain retired spends it and says `stall shot LOST`, rather than
 leaving it armed for whoever sends next. So does a command refused at staging

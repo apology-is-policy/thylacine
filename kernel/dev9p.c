@@ -2556,7 +2556,6 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
         struct p9_qid wq[1];
         rc = p9_client_walk_held(p->client, &hold, p->fid, &dir_fid, 1,
                                   (const u8 *const *)names, lens, &nwqid, wq);
-        p9_client_walk_unhold(p->client, &hold);     // of a walk that never went out
         if (rc != 0 || nwqid != 1) {
             p->create_errno = (rc != 0) ? rc : -T_E_IO;  // #99 F3: dir created; walk-to-child failed
             p->fid_suspect = true;
