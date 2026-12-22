@@ -254,6 +254,18 @@ struct p9_qid {
 _Static_assert((P9_POLL_SNAPSHOT & P9_POLL_MASK) == 0,
                "the snapshot bit lies above the event mask");
 
+// The offset of a Tread or Twrite on a conversation's `data` file (netd;
+// NET-DESIGN section 3.5) says what the request is. Below P9_DATA_NOWAIT it is
+// the reader's cursor, which a conversation ignores. A server refuses a
+// combination it does not know. They lie under bit 63 so that a positioned read
+// or write can carry them: an offset is signed there.
+#define P9_DATA_NOWAIT      (1ull << 59)  // EAGAIN where it would wait
+#define P9_DATA_PEEK        (1ull << 60)  // a read that takes nothing
+#define P9_DATA_ADDR        (1ull << 61)  // the address header stands in front
+#define P9_DATA_READY       (1ull << 62)  // a readiness request (P9_POLL_* below it)
+_Static_assert((P9_POLL_MASK | P9_POLL_SNAPSHOT) < P9_DATA_NOWAIT,
+               "a readiness request's own bits lie below the marks");
+
 // =============================================================================
 // Primitive packers — write a value at `out`, return bytes written, or
 // -1 if cap is insufficient. Each is a thin shift-and-byte-store.

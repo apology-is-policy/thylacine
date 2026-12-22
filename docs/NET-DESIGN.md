@@ -155,6 +155,9 @@ The Plan 9 `ip(3)` set, parsed by netd's `ctl`-write handler:
 - `hangup` — active close.
 - `keepalive [ms]`, `ttl n`, `tos n` — per-connection options.
 
+A `udp` conversation takes `announce`, `connect`, `disconnect` and `hangup` with
+the meaning section 3.5 gives them; `bind` is TCP's.
+
 ### 3.4 The netd-internal fid state machine
 
 This is the part W4-F7 named as undesigned, and the part that is **distinct
@@ -192,6 +195,76 @@ Invariants the impl must uphold (the audit prosecutes these):
 - **A connection fid is per-session state**; multi-thread-Proc sharing of a
   `/net` fd is governed by the existing handle-table lock (#844) — netd sees
   one 9P session per attach and serializes its own connection table.
+
+### 3.5 Datagram conversations (`/net/udp/N`, B-3k)
+
+The model is Plan 9 `ip(3)`'s UDP. The as-built of net-3b had only its
+`connect` half: no port could be asked for, the sender of a datagram was thrown
+away, and a connected conversation took datagrams from any host that hit its
+port.
+
+**Verbs.**
+
+- `announce [ip!]port` — take a local port; datagrams from any sender arrive
+  from then on. No `ip`, `*` or `0.0.0.0` means every local address, loopback
+  included. Port `0` or `*` asks netd to pick a free one, and `local` says which.
+- `connect ip!port` — fix the peer. A conversation with no port gets a free one.
+  From here on only the peer's datagrams are taken, and those of others already
+  waiting are dropped. A second `connect` changes the peer.
+- `disconnect` — no peer again; the port stays.
+- `hangup` — give up the port; reads answer end of file.
+
+| Refusal | errno |
+|---|---|
+| the port is taken on that address, or on every address | `EADDRINUSE` |
+| the address is not one of this machine's | `EADDRNOTAVAIL` |
+| `announce` on a conversation that has a port | `EINVAL` |
+| a write with no peer and no address | `EDESTADDRREQ` |
+| a write to another address on a connected conversation | `EISCONN` |
+| a datagram larger than the way there carries | `EMSGSIZE` |
+| no address leased, or no route | `ENETUNREACH` |
+| the peer's port on this machine is closed (told once, on the next request) | `ECONNREFUSED` |
+
+One write is one datagram and one read takes one datagram: what does not fit the
+reader's buffer is dropped, and the reader gets the first part. The limit is
+32,512 bytes on this machine, so that a write the 9P frame had to cut is still
+over it and is refused, and what one Ethernet frame carries (1,472) on the
+network, since netd does not fragment.
+
+**The offset of a request on `data` (operator vote 218, 2026-12-22).** A conversation has no
+position, so the offset of a `Tread` or `Twrite` on `data` is free to say what
+the request is. Below bit 59 it is the cursor of whoever reads, and ignored.
+
+| Bit | Name | Meaning |
+|---|---|---|
+| 61 | `P9_DATA_ADDR` | the 52-byte address header stands before the datagram |
+| 60 | `P9_DATA_PEEK` | a read that leaves the datagram, or the bytes, in place |
+| 59 | `P9_DATA_NOWAIT` | `EAGAIN` where the request would wait |
+| 62 | `P9_DATA_READY` | a readiness request (section 12.2): nothing is taken |
+
+With any of them set, every bit that has no meaning must be 0, or the request is
+refused with `EINVAL`. The header is Plan 9's `Udphdr`, in network order:
+`raddr[16] laddr[16] ifcaddr[16] rport[2] lport[2]`, IPv4 as `::ffff:a.b.c.d`. A
+read fills all of it. A write names the destination in `raddr` and `rport`, all
+zero for the peer, and may name the source address in `laddr`; the rest is
+ignored, as in Plan 9.
+
+Plan 9 sets this per conversation, with the ctl message `headers`. Here it is per
+request, because one descriptor has to serve both a BSD `read()`, which takes the
+bare datagram, and `recvfrom()`, which wants its sender: a mode would leave the C
+library to know which descriptors are sockets, and that knowledge does not
+survive `dup`, `fork` or `exec`.
+
+**Authority.** A `data` fid that somebody inherited must not become the right to
+talk to anyone (section 8). A connected conversation writes to its peer only, and
+no offset reaches `ctl`: verbs go through the name.
+
+**Local datagrams never enter smoltcp.** A datagram for one of this machine's own
+addresses goes from netd's send straight into the receiving conversation's queue.
+So a conversation on every address serves both worlds from one queue, a program
+reaches this machine by its leased address too, and a closed port is known at
+once. Conversations keep their own queues, bounded by 212,992 bytes counted with
+their overhead; a full queue drops the newcomer, and `stats` counts it.
 
 ---
 

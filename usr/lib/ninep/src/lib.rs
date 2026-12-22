@@ -160,6 +160,15 @@ pub const E_PROTO: u32 = 71;
 pub const E_NOSYS: u32 = 38;
 pub const E_TIMEDOUT: u32 = 110; // POSIX ETIMEDOUT (a connect that got no SYN-ACK)
 pub const E_CONNREFUSED: u32 = 111; // POSIX ECONNREFUSED (a connect RST/reset)
+pub const E_PIPE: u32 = 32;
+pub const E_DESTADDRREQ: u32 = 89;
+pub const E_MSGSIZE: u32 = 90;
+pub const E_AFNOSUPPORT: u32 = 97;
+pub const E_ADDRINUSE: u32 = 98;
+pub const E_ADDRNOTAVAIL: u32 = 99;
+pub const E_NETUNREACH: u32 = 101;
+pub const E_NOBUFS: u32 = 105;
+pub const E_ISCONN: u32 = 106;
 /// ESTALE: the file a fid named has died. A client reads this one by value: the kernel reads a
 /// server's `E_BADF` as EIO, which a client cannot tell from a lost link (docs/ERRORS.md).
 pub const E_STALE: u32 = 116;
@@ -1429,9 +1438,58 @@ pub fn ready_answer(
     }
 }
 
+/// What the offset of a Tread or Twrite on a conversation's `data` file asks for
+/// (NET-DESIGN 3.5). Below these bits it is the cursor of whoever reads, which a
+/// conversation has no use for.
+pub const P9_DATA_NOWAIT: u64 = 1 << 59;
+pub const P9_DATA_PEEK: u64 = 1 << 60;
+pub const P9_DATA_ADDR: u64 = 1 << 61;
+pub const P9_DATA_READY: u64 = 1 << 62;
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub struct DataAsk {
+    /// The address header stands before the datagram.
+    pub addr: bool,
+    /// A read that takes nothing.
+    pub peek: bool,
+    /// `EAGAIN` where the request would wait.
+    pub nowait: bool,
+}
+
+/// `None` for an offset that asks for something this server does not know, which
+/// is refused: a bit of a later version must never pass for a cursor.
+pub fn data_ask(offset: u64) -> Option<DataAsk> {
+    const KNOWN: u64 = P9_DATA_NOWAIT | P9_DATA_PEEK | P9_DATA_ADDR;
+    if offset < P9_DATA_NOWAIT {
+        return Some(DataAsk::default());
+    }
+    (offset & !KNOWN == 0).then_some(DataAsk {
+        addr: offset & P9_DATA_ADDR != 0,
+        peek: offset & P9_DATA_PEEK != 0,
+        nowait: offset & P9_DATA_NOWAIT != 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_data_offset_is_a_cursor_or_a_known_question() {
+        let plain = DataAsk::default();
+        assert_eq!(data_ask(0), Some(plain));
+        assert_eq!(data_ask(P9_DATA_NOWAIT - 1), Some(plain));
+        assert_eq!(
+            data_ask(P9_DATA_ADDR | P9_DATA_PEEK | P9_DATA_NOWAIT),
+            Some(DataAsk { addr: true, peek: true, nowait: true })
+        );
+        assert_eq!(data_ask(P9_DATA_ADDR), Some(DataAsk { addr: true, ..plain }));
+        assert_eq!(data_ask(P9_DATA_PEEK), Some(DataAsk { peek: true, ..plain }));
+        assert_eq!(data_ask(P9_DATA_NOWAIT), Some(DataAsk { nowait: true, ..plain }));
+        for bad in [P9_DATA_ADDR | 1, P9_DATA_READY, P9_DATA_READY | P9_DATA_ADDR, 1 << 63] {
+            assert_eq!(data_ask(bad), None, "{bad:#x}");
+        }
+    }
 
     // A framed message: the common header, `body`, the size back-patched.
     fn frame(mtype: u8, tag: u16, body: &[u8], out: &mut [u8]) -> usize {
@@ -1865,6 +1923,25 @@ mod tests {
         assert_eq!(build_rgetattr_attr(&mut full, 3, &a), Ok(n));
         assert_eq!(plain[..n], full[..n]);
         assert_eq!(n, P9_HDR_LEN + P9_RGETATTR_BODY_LEN);
+    }
+
+    // The offset marks are the kernel's too, bit for bit.
+    #[test]
+    fn the_data_offset_marks_are_the_kernels() {
+        let h = include_str!("../../../../kernel/include/thylacine/9p_wire.h");
+        for (name, ours) in [
+            ("P9_DATA_NOWAIT", P9_DATA_NOWAIT),
+            ("P9_DATA_PEEK", P9_DATA_PEEK),
+            ("P9_DATA_ADDR", P9_DATA_ADDR),
+            ("P9_DATA_READY", P9_DATA_READY),
+        ] {
+            let bit: Option<u32> = h.lines().find_map(|l| {
+                let rest = l.strip_prefix("#define ")?.strip_prefix(name)?;
+                let shift = rest.trim_start().strip_prefix("(1ull << ")?;
+                shift.split(')').next()?.parse().ok()
+            });
+            assert_eq!(bit.map(|b| 1u64 << b), Some(ours), "{name}");
+        }
     }
 
     // Every message number this crate names is the kernel's: read against the wire enum the
