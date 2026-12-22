@@ -35,14 +35,15 @@ static bool sr_eq(const char *a, const char *b) {
     return *a == *b;
 }
 
-// The spawner's /bin, held open.
-static struct Spoor *sr_bin(struct Proc *p) {
+// A directory at the spawner's root, held open or as a mount point.
+static struct Spoor *sr_dir(struct Proc *p, const char *path4, int how) {
     struct Spoor *root = territory_root_ref(p->territory);
     if (!root) return NULL;
-    struct Spoor *d = stalk(p, root, "/bin", 4, STALK_OPEN, 0);
+    struct Spoor *d = stalk(p, root, path4, 4, how, 0);
     spoor_clunk(root);
     return d;
 }
+static struct Spoor *sr_bin(struct Proc *p) { return sr_dir(p, "/bin", STALK_OPEN); }
 
 // /bin/hello, held before its first instruction; `root` NULL with root_set: none.
 static int sr_spawn(const char *cwd, u32 cwd_len, bool root_set, struct Spoor *root) {
@@ -154,6 +155,12 @@ void test_spawn_root_a_directory(void) {
 void test_spawn_root_none(void) {
     struct Proc *self = current_thread()->proc;
     static struct sr_ns was, now, with;
+    // A mount for the child not to have, and a place for it not to stand in.
+    static char saved[SYS_OPEN_PATH_MAX + 1];
+    struct Spoor *bin = sr_bin(self), *point = sr_dir(self, "/lib", STALK_MOUNT);
+    int  mounted = bin && point ? mount(self->territory, bin, point, MREPL) : -1;
+    int  gd = territory_getdot(self->territory, saved, sizeof(saved));
+    (void)territory_setdot(self->territory, "/bin");
     sr_look(self, &was);
     u64 entries = territory_mount_entries_live(), points = territory_mount_points_live();
     int pid = sr_spawn(NULL, 0u, true, NULL);
@@ -170,8 +177,13 @@ void test_spawn_root_none(void) {
     int  st      = sr_finish(pid);
     u64  entries_now = territory_mount_entries_live(), points_now = territory_mount_points_live();
     sr_look(self, &now);
+    if (gd >= 0) (void)territory_setdot(self->territory, saved);
+    int  undone = mounted == 0 ? unmount(self->territory, point) : -1;
+    if (point) spoor_clunk(point);
+    if (bin) spoor_clunk(bin);
 
-    TEST_ASSERT(was.root != NULL && was.mounts > 0, "premise: the spawner has a root and mounts");
+    TEST_ASSERT(mounted == 0 && undone == 0 && was.root != NULL && was.mounts > 0 &&
+                sr_eq(was.dot, "/bin"), "premise: the spawner has a root, a mount and a place");
     TEST_ASSERT(pid > 0 && with.root == NULL && with.mounts == 0 && npoints == 0,
                 "the child has neither");
     TEST_EXPECT_EQ(held, entries, "not even hidden in its table");
@@ -216,7 +228,7 @@ enum {
 static volatile s64 g_sr_rooted[SR_NPATHS], g_sr_bare[SR_NPATHS];
 static volatile s64 g_sr_leg[8];
 
-static void sr_all_paths(struct Proc *self, u64 u, hidx_t dir, volatile s64 *r) {
+static void sr_all_paths(struct Proc *self, u64 u, hidx_t lib, volatile s64 *r) {
     const u64 root = SYS_WALK_OPEN_FROM_ROOT, path = u, rel = u + 5, bin = u + 1, scratch = u + 512;
     r[SR_STAT]        = sr_call(SYS_STAT, path, 10, scratch, 0, 0, 0);
     r[SR_LSTAT]       = sr_call(SYS_LSTAT, path, 10, scratch, 0, 0, 0);
@@ -230,7 +242,7 @@ static void sr_all_paths(struct Proc *self, u64 u, hidx_t dir, volatile s64 *r) 
     r[SR_CHDIR]       = sr_call(SYS_CHDIR, path, 4, 0, 0, 0, 0);
     r[SR_RENAME]      = sr_call(SYS_RENAME, root, bin, 3, root, rel, 4);
     r[SR_UNLINK]      = sr_call(SYS_UNLINK, root, bin, 3, 0, 0, 0);
-    r[SR_MOUNT]       = sr_call(SYS_MOUNT, path, 4, (u64)dir, MREPL, 0, 0);
+    r[SR_MOUNT]       = sr_call(SYS_MOUNT, path, 4, (u64)lib, MREPL, 0, 0);
     r[SR_UNMOUNT]     = sr_call(SYS_UNMOUNT, path, 4, 0, 0, 0, 0);
     struct sys_spawn_args a = { .name_va = path, .name_len = 10 };
     r[SR_SPAWN] = uaccess_copy_out(scratch, &a, sizeof(a)) != 0 ? -7777
@@ -248,15 +260,16 @@ static void sr_pathless(void *arg) {
     (void)arg;
     struct Proc *self = current_thread()->proc;
     s64 u = sys_burrow_attach_for_proc(self, PAGE_SIZE);
-    struct Spoor *bin = sr_bin(self);
-    if (u <= 0 || !bin || !sr_put((u64)u, "/bin/hello") ||
+    struct Spoor *bin = sr_bin(self), *slib = sr_dir(self, "/lib", STALK_OPEN);
+    if (u <= 0 || !bin || !slib || !sr_put((u64)u, "/bin/hello") ||
         territory_setdot(self->territory, "/bin") != 0) exits("fixture");
     hidx_t dir = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, bin);
-    if (dir < 0) exits("fixture");
-    sr_all_paths(self, (u64)u, dir, g_sr_rooted);
+    hidx_t lib = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, slib);
+    if (dir < 0 || lib < 0) exits("fixture");
+    sr_all_paths(self, (u64)u, lib, g_sr_rooted);
     (void)territory_setdot(self->territory, "/bin");
     territory_drop_root(self->territory);
-    sr_all_paths(self, (u64)u, dir, g_sr_bare);
+    sr_all_paths(self, (u64)u, lib, g_sr_bare);
 
     // A directory it was given is still one: from there, by its handle.
     g_sr_leg[0] = sr_call(SYS_OPEN, (u64)dir, (u64)u + 5, 5, 0, 0, 0);

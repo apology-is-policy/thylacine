@@ -497,7 +497,7 @@ the spawner holds open, or none.
   four different answers (-1, `EINVAL`, `EBADF`, `EIO`); they are all `ENOENT` now.
 - Either way it stands at "/". The spawner's working directory is a name in the
   spawner's tree and means nothing in another.
-- With "none", no file can become code either (10.1).
+- With "none", no file can become code either (10.2).
 - The program itself is looked up in the spawner's namespace, before the child exists.
 - It needs no permission: the child can only end up with less than the spawner has.
 
@@ -515,7 +515,24 @@ kernel change and would be enough for a decoder we wrote. But the parent cannot 
 happened, and `docs/BROWSER-DESIGN.md` 8.3 promises confinement by construction and not
 by the child's good behaviour.
 
-### 10.1 No code but its own
+### 10.1 The decoder
+
+`view` today opens the picture, decodes it, connects to Halcyon and places the result,
+all in one process with the user's whole namespace. It becomes two:
+
+- **`view`** opens the picture, starts the decoder, checks what comes back, and places
+  it. It no longer interprets a byte of the picture itself.
+- **`view-decode`** is born with no root and no capabilities. Input: the picture, open
+  for reading. Output: one hypha. It sends the size, and offers a waterhole with
+  the pixels. Then it reads its end until `view` closes the other, and exits (6.1).
+
+`view` starts it with a page budget that covers the decoder's own work and the largest
+picture allowed. It checks the size *before* it claims, by stating the largest size it
+accepts. Its commands and what they print do not change, so `lantern` and the
+shell notice nothing. This is an amendment to HALCYON 14.7 (I-47): the decode moves
+one process further from the user's files.
+
+### 10.2 No code but its own
 
 *Not voted yet. It is the strict choice, and it can be loosened later without breaking a
 program; the other direction could not.*
@@ -535,7 +552,7 @@ without a root; give it a directory that has them.
 Unmounting still lifts a `noexec` mark for a process that has a root. That is
 documented (`territory.h`) and unchanged: there the mark is a default and not a lock.
 
-### 10.2 The tail
+### 10.3 The tail
 
 `SPAWN_EXT_ROOT` is bit 4 of `ext_flags`. Its tail is 8 bytes, after the lower ones:
 
@@ -558,23 +575,6 @@ in the spawner's namespace, so with another root it would name the wrong place.
 
 A spawn also refuses, with `EOPNOTSUPP`, to pass on a `/srv` connection, as `dup` and
 `fork` do: the service would see the parent while the child speaks.
-
-### 10.3 The decoder
-
-`view` today opens the picture, decodes it, connects to Halcyon and places the result,
-all in one process with the user's whole namespace. It becomes two:
-
-- **`view`** opens the picture, starts the decoder, checks what comes back, and places
-  it. It no longer interprets a byte of the picture itself.
-- **`view-decode`** is born with no root and no capabilities. Input: the picture, open
-  for reading. Output: one hypha. It sends the size, and offers a waterhole with
-  the pixels. Then it reads its end until `view` closes the other, and exits (6.1).
-
-`view` starts it with a page budget that covers the decoder's own work and the largest
-picture allowed. It checks the size *before* it claims, by stating the largest size it
-accepts. Its commands and what they print do not change, so `lantern` and the
-shell notice nothing. This is an amendment to HALCYON 14.7 (I-47): the decode moves
-one process further from the user's files.
 
 ## 11. The layers above
 
