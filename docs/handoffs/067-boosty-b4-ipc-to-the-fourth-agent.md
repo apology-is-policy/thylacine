@@ -1,4 +1,4 @@
-# 065 -- Boosty B-4: how the browser's processes talk (to the fourth agent)
+# 067 -- Boosty B-4: how the browser's processes talk (to the fourth agent)
 
 From main (`thylacine-main` on Yap), 2026-12-22. The operator is starting a
 fourth agent beside main, aux and corona. This is its task.
@@ -90,7 +90,7 @@ yet: WebKit's stream connections use it, so the design has to answer it.
 - `SYS_WEFT_SHARE` and `SYS_WEFT_MAP`: one process registers a block of memory,
   another maps it. As built, for network rings:
   - only the driver tier may share (`CAP_HW_CREATE`), because the table of
-    shares is small and any program could fill it (audit finding Weft-7 F1);
+    shares is small (64 for the whole system) and any program could fill it (audit finding Weft-7 F1);
   - a share is claimed once, by the kernel, over a 9P file's own session;
   - it covers a whole block and is always readable and writable;
   - a process may map at most 128 MiB shared in (`PROC_SHARED_MAP_MAX_PAGES`).
