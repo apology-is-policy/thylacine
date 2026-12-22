@@ -372,7 +372,7 @@ enum {
 
 // SYS_LOOM_REGISTER ops.
 enum {
-    LOOM_REGISTER_HANDLES = 0,   // install KObj_Spoor handles into the fixed table
+    LOOM_REGISTER_HANDLES = 0,   // install 9P files into the fixed table
     LOOM_REGISTER_BUFFERS = 1,   // pin Burrow regions for zero-copy payload (Loom-6)
 };
 

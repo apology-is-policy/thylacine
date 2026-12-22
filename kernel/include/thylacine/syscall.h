@@ -157,6 +157,7 @@ enum {
     //   - an unknown flags bit
     //   - kmalloc OOM for adapter / p9_attached_create handshake failure
     //   - handle table full
+    // -EACCES in a process started with no root, here and in SYS_ATTACH_9P_SRV.
     SYS_ATTACH_9P   = 13,   // arg: tx_fd, rx_fd, aname_va, aname_len, n_uname, flags
 
     // P5-mount-syscall: graft a Spoor's tree at a target path in the
@@ -1533,7 +1534,7 @@ enum {
     //   x1 = op      : LOOM_REGISTER_HANDLES (install the fixed-handle table)
     //                  or LOOM_REGISTER_BUFFERS (pin the buffer table, Loom-6).
     //   x2 = arg_va  : LOOM_REGISTER_HANDLES -> user-VA of a u32[nargs] of fds
-    //                  (each must be a KOBJ_SPOOR handle in the caller). The
+    //                  (each must name a file of a 9P server). The
     //                  call REPLACES the whole table (IORING_REGISTER_FILES
     //                  semantics); each registered handle is resolved + its
     //                  rights snapshotted (the I-30 submit-time-pin substrate).
@@ -1544,7 +1545,7 @@ enum {
     // Spoor's write-behind flush failing, or an error an earlier flush latched,
     // returns that errno (-ENOSPC, the server's -EIO, a caught note's -EINTR;
     // operator vote 2026-10-07). -EINVAL otherwise: an unknown op, nargs out of
-    // range, a buffer range that is not one writable anon VMA. loom_fd, op and
+    // range, a listed file that is not a 9P server's, a buffer range that is not one writable anon VMA. loom_fd, op and
     // nargs are refused, never truncated, when they do not fit 32 bits.
     SYS_LOOM_REGISTER = 67,  // arg: loom_fd (x0), op (x1), arg_va (x2), nargs (x3)
 

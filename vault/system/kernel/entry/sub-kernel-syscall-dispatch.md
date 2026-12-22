@@ -935,7 +935,10 @@ is so looked up in the child's namespace.
 
 **What a confined Proc is refused here** ([[dec-2026-12-22-b4-confinement]]). `SYS_PUTS` answers
 `-T_E_ACCES` before it looks at its arguments: it needs no name, so nothing else stands between
-such a Proc and the terminal a password is typed at. `exec_map_vouched` answers no for every file.
+such a Proc and the terminal a password is typed at. `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV`
+answer it too ([[dec-2026-12-22-b4-sessions-and-rings]]): such a Proc could be the server itself,
+over two pipes, and what a client keeps of a server's files is kernel memory in no budget
+([[sub-kernel-ninep-client]]; witness `spawn_root.no_server_of_its_own`). `exec_map_vouched` answers no for every file.
 `SYS_RFORK` and the spawn calls pass up `rfork_internal`'s `-T_E_ACCES`; every other failure of
 SYS_RFORK is still -EAGAIN. SYS_WSTAT asks it for `RIGHT_WRITE` on every axis (below). A new
 system call that reaches a console, a name or another process without a handle has to ask

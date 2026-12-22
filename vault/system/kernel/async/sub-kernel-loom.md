@@ -222,8 +222,13 @@ A ring is created with a power-of-two submission depth; the kernel allocates one
 anonymous region holding a header, a submission index array, the entry array and
 the completion array, maps it into the caller read-write, and reports the
 geometry. Two more calls register the objects operations may name: a fixed table
-of open file handles, and a fixed table of pinned buffer regions. Registering a
-dev9p handle first flushes its staged write-behind run and stops it staging
+of open file handles, and a fixed table of pinned buffer regions. The first takes
+only files of a 9P server (`dev9p_client_fid`; `-EINVAL` otherwise, asked of the
+whole list before the first is flushed): an operation reaches its file by a 9P fid
+and by nothing else, and the table would keep any other file open where no budget
+counts it, 64 for each ring (operator vote 2026-12-22, [[dec-2026-12-22-b4-sessions-and-rings]];
+B-4's audit round 2, B2-1). The same check inside each operation stays as a backstop.
+Registering a dev9p handle first flushes its staged write-behind run and stops it staging
 (`dev9p_loom_register`, 2026-10-07): operations drive the fid straight to the
 wire, so none may meet bytes still staged. The flush may wait on the
 registering thread; a failure fails the registration and keeps the old table,
@@ -912,7 +917,8 @@ its completion. The kernel tests `loom.register_rejects` and
 `loom.register_buffers_rejects` pin each descriptor check against a dead slot
 and a pipe, and each argument refusal's errno; `loom.register_rejects` also
 pins that a refused REGISTER releases the descriptors it had already resolved
-(the first Spoor's count is unchanged after the second entry fails);
+(the first Spoor's count is unchanged after the second entry fails), and that a pipe,
+alone or behind a 9P file, is refused, held by nobody, and leaves the old table;
 `loom.setup_rejects`, `loom.setup_resource_refusals` (-ENOMEM at the page cap,
 -EMFILE for a full handle table) and `loom.sqpoll_charges_thread_budget`
 (-EAGAIN) pin SETUP's. REGISTER no longer refuses a 9P handle on an SQPOLL

@@ -20,6 +20,9 @@
 
 #include "test.h"
 
+#include <thylacine/9p_client.h>
+#include <thylacine/9p_transport_loopback.h>
+#include <thylacine/dev9p.h>
 #include <thylacine/loom.h>
 #include <thylacine/loom_service_targets.h>
 #include <thylacine/loom_service_nodes.h>
@@ -875,7 +878,41 @@ void test_loom_setup_resource_refusals(void) {
 }
 
 // ---------------------------------------------------------------------------
-// SYS_LOOM_REGISTER: install pipe Spoors into the fixed-handle table; the ring
+// A 9P session over the loopback, and a Proc with two handles on its root: f[0] to read
+// and write, f[1] to read. A ring takes only such files.
+// ---------------------------------------------------------------------------
+struct ring_files {
+    struct p9_client   client;
+    struct p9_loopback lo;
+    u8                 recv[8192], resp[8192];
+};
+static void *g_ring_files_slot;
+
+static bool ring_files_open(struct Proc *p, hidx_t f[2]) {
+    struct ring_files *r = test_fixture(&g_ring_files_slot, sizeof(*r));
+    static const u8 uname[] = { 'r' }, aname[] = { '/' };
+    f[0] = f[1] = -1;
+    if (p9_loopback_init(&r->lo, r->resp, sizeof(r->resp), canonical_responder, NULL) != 0 ||
+        p9_client_init(&r->client, 0, sizeof(r->recv), p9_loopback_ops_for(&r->lo), r->recv,
+                       sizeof(r->recv)) != 0 ||
+        p9_client_handshake(&r->client, uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
+        return false;
+    struct Spoor *c = dev9p_attach_client(&r->client, 0);
+    if (!c) return false;
+    f[0] = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, c);
+    if (f[0] < 0) spoor_clunk(c);
+    else          f[1] = handle_dup(p, f[0], RIGHT_READ);
+    return f[1] >= 0;
+}
+// After the Proc, whose handles and rings name files of the session.
+static void ring_files_close(void) {
+    struct ring_files *r = g_ring_files_slot;
+    p9_client_destroy(&r->client);
+    p9_loopback_destroy(&r->lo);
+}
+
+// ---------------------------------------------------------------------------
+// SYS_LOOM_REGISTER: install 9P Spoors into the fixed-handle table; the ring
 // holds its own ref (the I-30 pin substrate); the rights snapshot is captured.
 // ---------------------------------------------------------------------------
 void test_loom_register_handles(void) {
@@ -886,10 +923,8 @@ void test_loom_register_handles(void) {
     hidx_t loom_fd = -1;
     TEST_ASSERT(sys_loom_setup_for_proc(p, 8, 0, &kp, &loom_fd) == 0, "setup");
 
-    hidx_t rd = -1, wr = -1;
-    TEST_ASSERT(sys_pipe_for_proc(p, &rd, &wr) == 0, "pipe pair");
-
-    hidx_t fds[2] = { rd, wr };
+    hidx_t fds[2];
+    TEST_ASSERT(ring_files_open(p, fds), "a 9P file, twice");
     int rc = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, fds, 2);
     TEST_EXPECT_EQ(rc, 0, "register 2 handles succeeds");
 
@@ -900,10 +935,12 @@ void test_loom_register_handles(void) {
     TEST_ASSERT(l->reg[0].spoor != NULL, "reg[0] populated");
     TEST_ASSERT(l->reg[1].spoor != NULL, "reg[1] populated");
     TEST_ASSERT(l->reg[2].spoor == NULL, "reg[2] empty");
-    TEST_ASSERT(l->reg[0].rights != 0, "reg[0] rights snapshot non-empty");
+    TEST_ASSERT(l->reg[0].rights == (RIGHT_READ | RIGHT_WRITE) && l->reg[1].rights == RIGHT_READ,
+                "each with the rights of its own handle");
     handle_put(&h);
 
     test_proc_drop(p);
+    ring_files_close();
 }
 
 // Spoor.ref behind descriptor fd, or -1 when fd names no handle. The reading
@@ -927,10 +964,11 @@ void test_loom_register_rejects(void) {
     struct loom_params kp;
     hidx_t loom_fd = -1;
     int setup_rc = sys_loom_setup_for_proc(p, 8, 0, &kp, &loom_fd);
-    hidx_t rd = -1, wr = -1;
+    hidx_t f[2], rd = -1, wr = -1;
+    bool files = ring_files_open(p, f);
     int pipe_rc = sys_pipe_for_proc(p, &rd, &wr);
 
-    hidx_t one[1] = { rd };
+    hidx_t one[1] = { f[0] };
     // Unsupported op (BUFFERS reserved for Loom-6).
     int wrong_op = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_BUFFERS, one, 1);
     // nargs over the table cap.
@@ -942,10 +980,18 @@ void test_loom_register_rejects(void) {
     int listed_kind = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, bad, 1);
     // The first entry is resolved before the second fails, so its ref must be
     // rolled back: the Spoor's count is what it was.
-    hidx_t dead[2] = { rd, (hidx_t)999 };
-    int ref_before = spoor_ref_of(p, rd);
+    hidx_t dead[2] = { f[0], (hidx_t)999 };
+    int ref_before = spoor_ref_of(p, f[0]);
     int listed_dead = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, dead, 2);
-    int ref_after = spoor_ref_of(p, rd);
+    int ref_after = spoor_ref_of(p, f[0]);
+    // No op reaches a pipe, so the ring takes none, alone or behind a file it could take,
+    // keeps no reference of either, and has the table it had.
+    int first_rc = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, one, 1);
+    int file_held = spoor_ref_of(p, f[0]), pipe_before = spoor_ref_of(p, rd);
+    hidx_t behind[2] = { f[0], rd };
+    int listed_pipe = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, &behind[1], 1);
+    int listed_both = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, behind, 2);
+    int file_after = spoor_ref_of(p, f[0]), pipe_after = spoor_ref_of(p, rd);
     int enter_flag = sys_loom_enter_for_proc(p, loom_fd, 0, 0, 0x80000000u);
     // A bogus loom_fd is rejected.
     int ring_dead = sys_loom_register_for_proc(p, (hidx_t)999, LOOM_REGISTER_HANDLES, one, 1);
@@ -955,16 +1001,22 @@ void test_loom_register_rejects(void) {
     int enter_dead = sys_loom_enter_for_proc(p, (hidx_t)999, 0, 0, 0);
     int enter_kind = sys_loom_enter_for_proc(p, rd, 0, 0, 0);
     test_proc_drop(p);
+    ring_files_close();
 
     TEST_EXPECT_EQ(setup_rc, 0, "setup");
-    TEST_EXPECT_EQ(pipe_rc, 0, "pipe pair");
+    TEST_ASSERT(files && pipe_rc == 0, "a 9P file and a pipe pair");
     TEST_EXPECT_EQ(wrong_op, -T_E_INVAL,
                    "LOOM_REGISTER_BUFFERS through the HANDLES entry answers -EINVAL");
     TEST_EXPECT_EQ(over_cap, -T_E_INVAL, "nargs over cap answers -EINVAL");
     TEST_EXPECT_EQ(listed_kind, -T_E_BADF, "a listed non-Spoor answers -EBADF");
     TEST_EXPECT_EQ(listed_dead, -T_E_BADF, "a listed descriptor naming nothing answers -EBADF");
-    TEST_ASSERT(ref_before > 0, "the pipe's read end names a Spoor before the register");
+    TEST_ASSERT(ref_before > 0, "the file's handle names a Spoor before the register");
     TEST_EXPECT_EQ(ref_after, ref_before, "and the resolved fd's ref was rolled back");
+    TEST_ASSERT(first_rc == 0 && file_held == ref_before + 1, "control: the file is taken");
+    TEST_EXPECT_EQ(listed_pipe, -T_E_INVAL, "a file that no op reaches answers -EINVAL");
+    TEST_EXPECT_EQ(listed_both, -T_E_INVAL, "and so does a list with one");
+    TEST_ASSERT(pipe_before > 0 && pipe_after == pipe_before && file_after == file_held,
+                "neither is held for it, and the old table stands");
     TEST_EXPECT_EQ(enter_flag, -T_E_INVAL, "ENTER with an unknown flag bit answers -EINVAL");
     TEST_EXPECT_EQ(ring_dead, -T_E_BADF, "bad loom_fd answers -EBADF");
     TEST_EXPECT_EQ(ring_kind, -T_E_BADF, "non-Loom loom_fd answers -EBADF");
@@ -980,18 +1032,15 @@ void test_loom_register_replaces(void) {
     hidx_t loom_fd = -1;
     TEST_ASSERT(sys_loom_setup_for_proc(p, 8, 0, &kp, &loom_fd) == 0, "setup");
 
-    hidx_t rd = -1, wr = -1;
-    TEST_ASSERT(sys_pipe_for_proc(p, &rd, &wr) == 0, "pipe pair");
-
-    hidx_t two[2] = { rd, wr };
+    hidx_t two[2];
+    TEST_ASSERT(ring_files_open(p, two), "a 9P file, twice");
     TEST_ASSERT(sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, two, 2) == 0,
                 "register 2");
 
     // Re-register a single handle -- the whole table is replaced
     // (IORING_REGISTER_FILES semantics); slot 1 is cleared (its old Spoor
     // clunked).
-    hidx_t one[1] = { rd };
-    TEST_ASSERT(sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, one, 1) == 0,
+    TEST_ASSERT(sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, two, 1) == 0,
                 "re-register 1");
 
     struct Handle h;
@@ -1010,6 +1059,7 @@ void test_loom_register_replaces(void) {
     handle_put(&h);
 
     test_proc_drop(p);
+    ring_files_close();
 }
 
 // ---------------------------------------------------------------------------

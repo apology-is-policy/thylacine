@@ -171,7 +171,8 @@ on a plain descriptor that is no socket are `ENOTSOCK`; they were `ENOSYS`.
 descriptor, which stats as a socket like a hypha's. `__pouch_pair_of` asks `SYS_FD_DEVCLASS`
 which it is. A connection is a stream of bytes: none of the rules for messages apply, and the
 block size says nothing about it. (The first form of 0073 took it for a packet end, so a
-`recv` of a header threw the rest of the stream away: audit round 2, C2-2.) `MSG_DONTWAIT` is
+`recv` of a header threw the rest of the stream away: audit round 2, C2-2. The leg `recv-parts`
+of `/bin/pouch-hello-sockets` asks for a header and then the body, on the device.) `MSG_DONTWAIT` is
 `EOPNOTSUPP` on it unless the descriptor does not wait anyway, because the kernel lets nobody
 double a connection and the flag is the file's. `FIONREAD` stays `ENOTTY`.
 

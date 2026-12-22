@@ -1142,6 +1142,7 @@ void test_spawn_root_an_open_directory(void);
 void test_spawn_root_the_directory_itself(void);
 void test_spawn_root_a_union(void);
 void test_spawn_root_goes_when_ended(void);
+void test_spawn_root_no_server_of_its_own(void);
 void test_spawn_root_a_service_file_stays(void);
 void test_devproc_debug_stop_start_resume(void);
 void test_devproc_debug_mem(void);

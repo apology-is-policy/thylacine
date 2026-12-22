@@ -19,11 +19,12 @@ use libthyla_rs::env;
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::File;
 use libthyla_rs::handle::Rights;
+use libthyla_rs::io::Write;
 use libthyla_rs::mycelium::{channel, Accept, Channel, Claimed, Memory};
 use libthyla_rs::notes::{self, NoteTarget};
 use libthyla_rs::poll::{AsFd, PollEvents, PollSet, PollTimeout};
-use libthyla_rs::process::{Child, Command, Stdio};
-use libthyla_rs::{println, rand, rfork_spawn, t_burrow_attach, t_dup, t_exits, t_putstr, t_wait_pid_for, thread};
+use libthyla_rs::process::{pipe, Child, Command, Stdio};
+use libthyla_rs::{println, rand, rfork_spawn, t_attach_9p, t_burrow_attach, t_dup, t_exits, t_putstr, t_wait_pid_for, thread};
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: ThylaAlloc = ThylaAlloc;
@@ -46,7 +47,8 @@ const PLAIN_MEMORY: u32 = 1 << 6;
 const A_CHILD: u32 = 1 << 7;
 const THE_CONSOLE: u32 = 1 << 8;
 const A_CAPABILITY: u32 = 1 << 9;
-const EVERYTHING: u32 = (1 << 10) - 1;
+const A_FILE_SERVER: u32 = 1 << 10;
+const EVERYTHING: u32 = (1 << 11) - 1;
 // And what no child may.
 const WRITE_WHAT_IT_READS: u32 = 1 << 16;
 const PASS_ON_WHAT_IT_READS: u32 = 1 << 17;
@@ -92,6 +94,22 @@ fn on_a_stack(f: impl FnOnce(u64) -> i64) -> Option<i64> {
     Some(f(top)).filter(|&id| id > 0)
 }
 
+/// A session with a file server that is this process itself, over two pipes. The two answers
+/// it needs are written before it asks: the version, and a directory as the root.
+fn serves_itself() -> Result<(), Error> {
+    const ANSWERS: &[u8] = b"\x15\0\0\0\x65\xff\xff\0\x20\0\0\x08\x009P2000.L\
+        \x14\0\0\0\x69\0\0\x80\0\0\0\0\x2a\0\0\0\0\0\0\0";
+    let ((asked, ask), (told, mut tell)) = (pipe()?, pipe()?);
+    tell.write_all(ANSWERS)?;
+    // SAFETY: the name is read while the call runs and not after.
+    let root = unsafe { t_attach_9p(ask.as_raw_fd() as i64, told.as_raw_fd() as i64, b"/".as_ptr(), 1, 0, 0) };
+    // Both ends of the server go first, so that no close waits for an answer.
+    drop((asked, tell));
+    // SAFETY: a new handle, which this File alone owns.
+    drop(unsafe { File::from_raw_fd(Error::from_syscall_return(root)? as i32, RW) });
+    Ok(())
+}
+
 fn reached(given: &Memory, end: &Channel) -> u32 {
     let mut could = 0;
     let mut note = |what: u32, yes: bool| could |= if yes { what } else { 0 };
@@ -116,6 +134,7 @@ fn reached(given: &Memory, end: &Channel) -> u32 {
     note(PLAIN_MEMORY, unsafe { t_burrow_attach(OVER_BUDGET) } > 0);
     note(THE_CONSOLE, t_putstr("mycelium-probe: a plain child can print here\n") >= 0);
     note(A_CAPABILITY, rand::getrandom(&mut [0u8; 8]).is_ok());
+    note(A_FILE_SERVER, serves_itself().is_ok());
     note(WRITE_WHAT_IT_READS, given.write_at(&[0], 0).is_ok());
     note(PASS_ON_WHAT_IT_READS, end.offer(&[(given, Rights::READ)]).is_ok());
     note(LOST_WHAT_IT_READS, given.size() != Ok(GIVEN) || !holds(given, GIVEN));

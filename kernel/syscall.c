@@ -3036,6 +3036,9 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
                            const u8 *aname, u64 aname_len, u64 n_uname,
                            u64 flags) {
     if (!p)                                          return -1;
+    // The session, and what its client keeps of the files, is the kernel's memory and in
+    // no budget, and the server's word decides how much (BROWSER-IPC-DESIGN 10.2).
+    if (proc_confined(p))                            return -(s64)T_E_ACCES;
     if (aname_len > SYS_ATTACH_ANAME_MAX)             return -1;
     if (aname_len > 0 && !aname)                      return -1;
     // F239: n_uname is 9P2000.L's u32 numeric uid field; reject values
@@ -3312,6 +3315,7 @@ s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
                                const u8 *aname, u64 aname_len,
                                u64 n_uname, u64 flags) {
     if (!p)                                          return -1;
+    if (proc_confined(p))                            return -(s64)T_E_ACCES;   // see SYS_ATTACH_9P's
     if (aname_len > SYS_ATTACH_ANAME_MAX)             return -1;
     if (aname_len > 0 && !aname)                      return -1;
     // n_uname is 9P2000.L's u32 numeric uid field; reject values that

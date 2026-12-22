@@ -342,6 +342,9 @@ send it.
 
 - A Proc started with `SPAWN_ROOT_NONE` gets `-T_E_ACCES` from `SYS_RFORK` and `SYS_PUTS`, and
   from a spawn whose program it can look up at all. `SYS_RFORK`'s other failures are `-T_E_AGAIN` as before.
+- The same Proc gets `-T_E_ACCES` from `SYS_ATTACH_9P` (13) and `SYS_ATTACH_9P_SRV` (52), and
+  `SYS_LOOM_REGISTER` (67) answers `-T_E_INVAL` for a file that is not a 9P server's, to every
+  program (votes 18 and 19, [[dec-2026-12-22-b4-sessions-and-rings]]).
 - `SYS_SET_NONBLOCK` (123) on an end of a hypha sets the mode of that handle alone. Every other
   file keeps it for the open file, and bit 10 of `SYS_HANDLE_FLAGS_GET` answers whichever holds.
 - The spawn calls look the program up before the files they are to hand over, so with both wrong

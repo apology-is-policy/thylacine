@@ -4432,6 +4432,7 @@ struct test_case g_tests[] = {
     { "spawn_root.no_code",                    test_spawn_root_no_code,                    false, NULL },
     { "spawn_root.ends_with_its_parent",       test_spawn_root_ends_with_its_parent,       false, NULL },
     { "spawn_root.goes_when_ended",            test_spawn_root_goes_when_ended,            false, NULL },
+    { "spawn_root.no_server_of_its_own",       test_spawn_root_no_server_of_its_own,       false, NULL },
     { "spawn_root.confined_from_birth",        test_spawn_root_confined_from_birth,        false, NULL },
     { "spawn_root.the_tail",                   test_spawn_root_the_tail,                   false, NULL },
     { "spawn_root.an_open_directory",          test_spawn_root_an_open_directory,          false, NULL },

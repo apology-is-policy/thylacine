@@ -1247,6 +1247,12 @@ int loom_register_handles(struct Loom *l, struct Spoor **spoors,
     if (n > LOOM_MAX_REG_HANDLES)      return -T_E_INVAL;
     if (n > 0 && (!spoors || !rights)) return -T_E_INVAL;
 
+    // An op reaches its file by a 9P fid and by nothing else. Any other file would only be
+    // kept alive here, in no budget. All are asked before the first is flushed.
+    for (u32 i = 0; i < n; i++) {
+        if (dev9p_client_fid(spoors[i], NULL, NULL) != 0) return -T_E_INVAL;
+    }
+
     // A Loom op bypasses dev9p's write-behind, so every new dev9p Spoor first
     // flushes its staged run and stops staging. It may wait for the server,
     // which the registering thread may (a syscall; a kill ends the wait).

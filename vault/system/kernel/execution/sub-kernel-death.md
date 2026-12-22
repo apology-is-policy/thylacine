@@ -330,8 +330,9 @@ goes to the closer ([[sub-kernel-ninep-dev9p]], part C). A plain Proc's first ki
 never forces, so an orderly exit close still has its flush reply before the parent's
 `wait` returns (I-38). A confined Proc's always does: `group_terminate` forces the
 close of a `proc_confined` Proc on every `NOTE_SIG_KILL`, the launcher rule's
-included, because the server it would wait for can be itself and nobody would kill
-it twice (audit round 2, A2-1: `view` hung in its `wait`). Its own exit, and a
+included, because the server it would wait for may never answer and nobody would kill
+it twice (audit round 2, A2-1: with a server of its own, which vote 18 has refused it
+since, it hung `view` in its `wait`). Its own exit, and a
 hangup, leave it orderly. Witnesses: `spawn_root.goes_when_ended` (a Proc that
 serves itself a file over two pipes, holds a lock on it and answers no more, ended
 by one kill and by its parent's end; a plain one waits for the second) and

@@ -963,6 +963,71 @@ static int test_note_intr(void)
     return 0;
 }
 
+/* ---------- recv on an accepted connection ---------- */
+
+#define PARTS_PATH "/srv/pouch-hello-parts"
+
+/* A short header first, and the body after it, as every length-prefixed protocol reads.
+ * A connection is bytes with no messages, so what the first recv does not take waits for
+ * the second. The accepted end is the kernel's own descriptor and stats as a socket, as
+ * an end of a pair does, and only a pair of packets may drop the rest. Everything has
+ * arrived before the first recv: a rest that came later would hide a dropped one. */
+static int test_recv_in_parts(void)
+{
+    static const char sent[] = "HDR4the body after it";
+    enum { ALL = sizeof(sent) - 1, HEAD = 4 };
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    int c = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, PARTS_PATH, sizeof(PARTS_PATH));
+    if (s < 0 || c < 0 || bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        listen(s, 1) != 0 || connect(c, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        printf("test: recv-parts: setup errno=%d\n", errno);
+        return 1;
+    }
+    int conn = accept(s, NULL, NULL);
+    if (conn < 0 || write(c, sent, ALL) != ALL) {
+        printf("test: recv-parts: accept or write errno=%d\n", errno);
+        return 1;
+    }
+    int type = -1;
+    socklen_t len = sizeof(type);
+    if (getsockopt(conn, SOL_SOCKET, SO_TYPE, &type, &len) != 0 || type != SOCK_STREAM) {
+        printf("test: recv-parts: the accepted end reads as type %d errno=%d\n", type, errno);
+        return 1;
+    }
+    char got[64];
+    ssize_t n = recv(conn, got, HEAD, 0);
+    if (n != HEAD || memcmp(got, sent, HEAD) != 0) {
+        printf("test: recv-parts: the header gave %zd errno=%d\n", n, errno);
+        return 1;
+    }
+    /* Asked before it is read: a recv for a rest that was dropped would wait for ever. */
+    struct pollfd pf = { conn, POLLIN, 0 };
+    int ready = poll(&pf, 1, 5000);
+    if (ready != 1 || !(pf.revents & POLLIN)) {
+        printf("test: recv-parts: nothing is left after the header (poll %d)\n", ready);
+        return 1;
+    }
+    n = recv(conn, got, sizeof(got), 0);
+    if (n != ALL - HEAD || memcmp(got, sent + HEAD, ALL - HEAD) != 0) {
+        printf("test: recv-parts: the body gave %zd want %d errno=%d\n", n, ALL - HEAD, errno);
+        return 1;
+    }
+    if (send(conn, "ok", 2, 0) != 2 || recv(c, got, sizeof(got), 0) != 2 ||
+        memcmp(got, "ok", 2) != 0) {
+        printf("test: recv-parts: the answer errno=%d\n", errno);
+        return 1;
+    }
+    close(conn);
+    close(c);
+    close(s);
+    printf("test: an accepted connection gives a header, and then the body\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     /* CHILD (self-respawn, the fd_set guard leg). */
@@ -985,6 +1050,7 @@ int main(int argc, char **argv)
     if (test_round_trip() != 0)          return 1;
     if (test_cross_proc_gate() != 0)     return 1;
     if (test_fdset_guard() != 0)         return 1;
+    if (test_recv_in_parts() != 0)       return 1;
     if (test_note_intr() != 0)           return 1;
     fflush(stdout);
 

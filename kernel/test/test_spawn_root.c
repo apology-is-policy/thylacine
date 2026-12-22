@@ -494,6 +494,41 @@ void test_spawn_root_goes_when_ended(void) {
     TEST_ASSERT(plain.forced, "until a second kill");
 }
 
+// A session with a server of its own, over two pipes, the answers waiting; and one over a
+// connection, which it does not have.
+static volatile s64 g_sr_attach[2][2];
+static void sr_attach_both(void *arg) {
+    bool confined = (uintptr_t)arg != 0;
+    struct Proc *self = current_thread()->proc;
+    hidx_t ask[2], tell[2];
+    if (sys_pipe_for_proc(self, &ask[0], &ask[1]) != 0 ||
+        sys_pipe_for_proc(self, &tell[0], &tell[1]) != 0 ||
+        !sr_reply(self, tell[1], P9_TVERSION, P9_NOTAG) ||
+        !sr_reply(self, tell[1], P9_TATTACH, 0)) exits("fixture");
+    if (confined) proc_confine(self);
+    s64 own = sys_attach_9p_for_proc(self, (u64)ask[1], (u64)tell[0], (const u8 *)"/", 1, 0, 0);
+    g_sr_attach[confined][0] = own;
+    g_sr_attach[confined][1] = sys_attach_9p_srv_for_proc(self, (u64)ask[1], (const u8 *)"/", 1, 0, 0);
+    // The server's ends go first, so that no close waits for an answer.
+    (void)handle_close(self, ask[0]);
+    (void)handle_close(self, tell[1]);
+    if (own >= 0) (void)handle_close(self, (hidx_t)own);
+    exits("ok");
+}
+void test_spawn_root_no_server_of_its_own(void) {
+    bool ran[2];
+    for (u32 i = 0; i < 2; i++) {
+        g_sr_attach[i][0] = g_sr_attach[i][1] = -7777;
+        int st = -1, pid = rfork(RFPROC, sr_attach_both, (void *)(uintptr_t)i);
+        ran[i] = pid > 0 && wait_pid_for(pid, 0, &st) == pid && st == 0;
+    }
+    TEST_ASSERT(ran[0] && ran[1], "both ran");
+    TEST_ASSERT(g_sr_attach[0][0] >= 0, "control: a plain one gets a session with its own server");
+    TEST_EXPECT_EQ(g_sr_attach[0][1], (s64)-1, "control: and is told it has no connection");
+    TEST_EXPECT_EQ(g_sr_attach[1][0], (s64)-T_E_ACCES, "a confined one gets none over pipes");
+    TEST_EXPECT_EQ(g_sr_attach[1][1], (s64)-T_E_ACCES, "nor over a connection");
+}
+
 static volatile bool g_sr_go;
 static void sr_wait_go(void *arg) {
     (void)arg;
