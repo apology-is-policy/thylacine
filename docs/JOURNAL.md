@@ -22,6 +22,40 @@ needed the operator.
 
 
 ---
+## 2026-12-22 03:00Z to 03:25Z: one missing vote, and then the other one
+
+**Stratum's (fa) has its review fixes (branch fa, ce5b5a94, not landed), and they closed two older wrong mounts.** The
+review of (fa) had found that after a disk is added to a pool of two, damage to one old disk and the new one could make an
+open mount a tree the add had already freed. The new code had the hole, and so did the code before it (OPEN-BUGS (fc)).
+
+**The first version of the fix was right and too narrow.** It counted the added disk's unread slot as a vote. The random
+replay then had no wrong answer left from an add with every disk handed in, once a disk whose whole ring fails its reads
+counted too (the review's case had torn slots only). But it still showed wrong answers from the other direction: a *remove* that a
+crash cut, on four disks or more. Nobody had reported that one ((fd)).
+
+**The second hole looked too dear to close, and was not.** Refusing whenever half of an even pool is unread at a gen turned
+away 103,203 good opens of 4.2 million to stop 2 bad ones, and I had written it down as a question for the operator. The freed
+tree needs more than that, though: the change's final on one quorum *and* the claim after it on another. Asked at both
+gens the rule still stops every bad one, at 26,916, all of them pools damaged past what they tolerate. That is what vote 213
+already says ("refuse when it could matter"), so nobody has to be asked. For four disks or more the two
+directions are one condition; only a pair needs to see the added disk.
+
+**What caught my mistakes.** The model refused my first start state: a claim whose final only the new disk held, which no
+open leaves. A planted fault that had been red went green when the rule began to look at two gens, because its test damaged
+one gen too few. The reworked test for the second claim could not be cut at "the first write that is no uberblock": a
+removal writes its reservation first. It is cut by role now, and fails by the tree that was mounted, not by a count of writes.
+
+Evidence: 684 of 684 tests of the five sync programs, 15 planted faults red, `roster_far` clean over 6,144 damage patterns
+and `roster_less` over 16,384, two mutants each red. Every other roster model has to run again on the changed pick (light ones
+on the Pi now, heavy ones on GitHub before it lands).
+
+**(fb)'s first review came back: no P0, no P1, two P2s, five P3s.** No path frees a file somebody has open. The two: one
+leftover that cannot be freed hides every leftover past the first 64, so a full pool says "no space" with space to take; and the
+creator's hold on a nameless file outlives a rollback that puts a named file back at its number (only the library can reach that).
+The plan is in `stratum-private/iw/fb/R1-PLAN.md`. TSan and ASan are green on it; UBSan and the plain build are running.
+
+---
+
 ## 2026-12-22 02:30Z to 02:54Z: the tests that would not go red
 
 **Stratum's (fb) is built, tested and documented; its first review and the Linux sanitizers are running** (Stratum branch
