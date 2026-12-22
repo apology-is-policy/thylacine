@@ -152,22 +152,25 @@ diff --color -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
  
  /* Mirror of the kernel struct t_stat (kernel/include/thylacine/syscall.h,
   * 88 bytes; only its own size assert below checks this copy; the same local-mirror
-@@ -309,6 +312,9 @@
+@@ -309,6 +312,11 @@
  		 * bridge (no session tag churn). Only a FAM_INET slot with a live
  		 * ctl fd; any other fd -> ENOTTY (no kernel ioctl surface). */
  		struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
 +		struct pouch_pair p;
-+		if (!(fd & POUCH_SOCK_TAG) && arg && __pouch_pair_of(fd, &p) == 0)
++		if (!(fd & POUCH_SOCK_TAG) && __pouch_pair_of(fd, &p) == 0) {
++			if (!arg) { errno = EFAULT; return -1; }
 +			return syscall(SYS_thyla_set_nonblock, fd, *(int *)arg != 0);
++		}
  		if (!slot || slot->family != POUCH_SOCK_FAM_INET)
  			return refuse_fd(fd);
  		if (!arg) { errno = EFAULT; return -1; }
-@@ -335,6 +341,11 @@
+@@ -335,6 +343,12 @@
  		 * netd round trip per call; documented in
  		 * _pouch_socket.h). */
  		struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
 +		struct stat st;   /* a socketpair(2) end: what is left of its first message */
-+		if (!(fd & POUCH_SOCK_TAG) && arg && fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
++		if (!(fd & POUCH_SOCK_TAG) && fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
++			if (!arg) { errno = EFAULT; return -1; }
 +			*(int *)arg = (int)st.st_size;
 +			return 0;
 +		}

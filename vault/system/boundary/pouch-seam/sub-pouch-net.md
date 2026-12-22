@@ -158,6 +158,9 @@ an end are the kernel's. What a socket has beyond a file is in `_pouch_pair.c` a
 - **`MSG_NOSIGNAL`.** The `pipe` note goes to the process and cannot be held back for one
   call. Pouch's default ignores it. If the program catches SIGPIPE, a look with `poll` finds
   an end that is closed already; one that closes between the look and the write is heard.
+- **`ioctl`.** `FIONBIO` sets the descriptor's own "do not wait"; `FIONREAD` answers what is
+  left of the first message, a count here and not the yes or no of a `/net` socket. The
+  descriptor is judged before the pointer: a null argument is `EFAULT` on an end.
 
 Refused aloud: `SOCK_DGRAM` (a datagram socket never reads an end), `SCM_RIGHTS`,
 `MSG_PEEK` and `shutdown` (an end closes whole) with `EOPNOTSUPP`, `SO_PEERCRED` (a hypha does
@@ -166,7 +169,8 @@ descriptor that is no socket are `ENOTSOCK`; they were `ENOSYS`. That includes a
 AF_UNIX connection, which reads as `S_IFREG`.
 
 Tests: `tools/test-pouch-pair.py`, the files against a model of a hypha on the host, with 28
-planted faults; `/bin/pouch-hello-pair` at every boot, between processes.
+planted faults; `/bin/pouch-hello-pair` at every boot, between processes. The `ioctl` half is
+in `tools/test-pouch-fstat-ebadf.py`, which runs the real `ioctl.c`.
 
 ## Data structures
 

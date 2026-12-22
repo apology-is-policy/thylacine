@@ -19,6 +19,12 @@ MUTANTS = {
     'null-before-fd': [('ioctl.c', '\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (!tio) { errno = EFAULT; return -1; }\n\t\tif (pts_ctl_read',
                         '\t\tif (!tio) { errno = EINVAL; return -1; }\n\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (pts_ctl_read')],
     'cons-null-eperm': [('ioctl.c', 'errno = ws ? EPERM : EFAULT;', 'errno = EPERM;')],
+    'pair-null-enotty': [('ioctl.c', '__pouch_pair_of(fd, &p) == 0) {\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n',
+                          'arg && __pouch_pair_of(fd, &p) == 0) {\n')],
+    'pair-any-file': [('_pouch_pair.c', '\tif (!S_ISSOCK(st.st_mode)) {\n', '\tif (0) {\n')],
+    'pair-inverted': [('ioctl.c', 'fd, *(int *)arg != 0);\n\t\t}\n', 'fd, *(int *)arg == 0);\n\t\t}\n')],
+    'pair-unread-truth': [('ioctl.c', '\t\t\t*(int *)arg = (int)st.st_size;\n', '\t\t\t*(int *)arg = st.st_size != 0;\n')],
+    'pair-tag-asks-kernel': [('ioctl.c', 'if (!(fd & POUCH_SOCK_TAG) && fstat(fd, &st) == 0', 'if (__syscall(SYS_fstat, fd, &st) == 0')],
     'fstat-flat': [('fstat.c', '\tif (rc < 0)    return __syscall_ret(rc);\n', '\tif (rc < 0)    return __syscall_ret(-1);\n')],
 }
 p = argparse.ArgumentParser(description=__doc__)
@@ -60,20 +66,22 @@ final = dict(re.findall(r'(?m)^#define __NR_(\w+) (\S+)$', macros))
 unimpl = re.findall(r'(?m)^#define POUCH_SYSCALL_UNIMPL\s+(\S+)$', read('arch/aarch64/syscall_arch.h'))
 assert len(unimpl) == 1, unimpl
 nums = ['#define POUCH_SYSCALL_UNIMPL %s' % unimpl[0]]
-for name in ('fstat', 'write', 'io_setup', 'tty_acquire', 'tty_set_fg', 'tty_get_fg'):
+for name in ('fstat', 'write', 'io_setup', 'tty_acquire', 'tty_set_fg', 'tty_get_fg', 'thyla_set_nonblock'):
     assert name in final, name
     nums.append('#define SYS_%s %s' % (name, final[name]))
 assert int(final['fstat'], 0) != int(unimpl[0], 0), 'SYS_fstat is still the unimplemented sentinel'
 (a.output/'sysnums.h').write_text('\n'.join(nums)+'\n')
 
 sh = read('src/internal/syscall.h')
-disp = re.findall(r'(?m)^#define (?:__SYSCALL_(?:NARGS_X|NARGS|CONCAT_X|CONCAT|DISP)\b|__syscall\(\.\.\.\)).*$', sh)
-assert len(disp) == 6, disp
+disp = re.findall(r'(?m)^#define (?:__SYSCALL_(?:NARGS_X|NARGS|CONCAT_X|CONCAT|DISP)\b|(?:__)?syscall\(\.\.\.\)).*$', sh)
+assert len(disp) == 7, disp
 (a.output/'dispatch-under-test.h').write_text('\n'.join(disp)+'\n')
 
 # musl's aarch64 struct stat over the host's member types; macOS spells __unused as a macro.
 stat = re.sub(r'\b__unused\b', '__unused_pad', bits('stat.h'))
-(a.output/'linux-stat.h').write_text('#ifndef LINUX_STAT_H\n#define LINUX_STAT_H\n'+stat+'#endif\n')
+modes = re.findall(r'(?m)^#define S_IS?F?(?:MT|SOCK)\b.*$', read('include/sys/stat.h'))
+assert len(modes) == 3, modes
+(a.output/'linux-stat.h').write_text('#ifndef LINUX_STAT_H\n#define LINUX_STAT_H\n'+stat+'\n'.join(modes)+'\n#endif\n')
 termios = read('include/termios.h')
 types = re.findall(r'(?m)^typedef unsigned (?:char|int) (?:cc_t|speed_t|tcflag_t);$|^#define NCCS \d+$', termios)
 assert len(types) == 4, types
@@ -86,9 +94,9 @@ ioctl = ioctl.replace('#include <bits/ioctl_fix.h>\n', bits('ioctl_fix.h'))
                                     ioctl+winsize[0].replace('STRUCT', 'struct', 1)+'\n#endif\n')
 
 for rel, dest in [('src/stat/fstat.c', 'fstat-under-test.c'), ('src/misc/ioctl.c', 'ioctl-under-test.c'),
-                  ('src/unistd/isatty.c', 'isatty-under-test.c'), ('src/internal/syscall_ret.c', 'syscall-ret-under-test.c')]:
+                  ('src/unistd/isatty.c', 'isatty-under-test.c'), ('src/network/_pouch_pair.c', 'pair-under-test.c'), ('src/internal/syscall_ret.c', 'syscall-ret-under-test.c')]:
     under_test(rel, dest)
-for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_socket.h'):
+for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_socket.h', 'src/internal/_pouch_pair.h'):
     (a.output/Path(rel).name).write_text(read(rel))
 
 (a.output/'inputs.json').write_text(json.dumps({str(x): hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}, indent=2)+'\n')

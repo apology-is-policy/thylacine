@@ -32,9 +32,11 @@ _Static_assert(EPERM == 1 && EIO == 5 && EBADF == 9 && EACCES == 13 &&
 struct kfd { int fd; long reply; unsigned mode; unsigned long qid; };
 static struct kfd g_kfds[16];
 static int g_nkfds, g_fstat_calls, g_fstat_tagged, g_other_calls;
+static int g_nowait_calls, g_nowait_fd, g_nowait_on;
 
 static long harness_sys(long n, long a, long b, long c) {
     (void)c;
+    if (n == SYS_thyla_set_nonblock) { ++g_nowait_calls; g_nowait_fd = (int)a; g_nowait_on = (int)b; return 0; }
     if (n != SYS_fstat) { ++g_other_calls; return -EINVAL; }
     ++g_fstat_calls;
     if (a >= 0 && (a & POUCH_SOCK_TAG)) ++g_fstat_tagged;
@@ -47,6 +49,8 @@ static long harness_sys(long n, long a, long b, long c) {
             memcpy(t + 0, &size, 8);
             memcpy(t + 8, &g_kfds[i].qid, 8);
             memcpy(t + 40, &g_kfds[i].mode, 4);
+            unsigned largest = 16u << 10;
+            memcpy(t + 56, &largest, 4);
         }
         return g_kfds[i].reply;
     }
@@ -55,6 +59,7 @@ static long harness_sys(long n, long a, long b, long c) {
 #define __syscall1(n, a) harness_sys((n), (long)(a), 0, 0)
 #define __syscall2(n, a, b) harness_sys((n), (long)(a), (long)(b), 0)
 #define __syscall3(n, a, b, c) harness_sys((n), (long)(a), (long)(b), (long)(c))
+#define syscall_cp syscall
 long __syscall_ret(unsigned long r);
 
 /* libc's socket table: two live slots, everything else no slot. */
@@ -81,10 +86,12 @@ static int mock_close(int fd) { (void)fd; return 0; }
 #define write mock_write
 #define close mock_close
 #define __fstat tested_fstat
+#define fstat tested_fstat
 #define ioctl tested_ioctl
 #define isatty tested_isatty
 #include "syscall-ret-under-test.c"
 #include "fstat-under-test.c"
+#include "pair-under-test.c"
 #include "ioctl-under-test.c"
 #include "isatty-under-test.c"
 #undef open
@@ -92,9 +99,10 @@ static int mock_close(int fd) { (void)fd; return 0; }
 #undef write
 #undef close
 
-enum { FD_DEAD = 7, FD_FILE, FD_OLD, FD_MASTER, FD_SLAVE, FD_CONS, FD_EACCES, FD_EFAULT, FD_EIO };
+enum { FD_DEAD = 7, FD_FILE, FD_OLD, FD_MASTER, FD_SLAVE, FD_CONS, FD_EACCES, FD_EFAULT, FD_EIO, FD_PAIR };
 #define S_CHR 0020000u
 #define S_REG 0100000u
+#define S_SOCK 0140000u
 
 static int failures, tests;
 
@@ -105,7 +113,7 @@ static void verdict(const char *name, int ok, int rc, int err) {
            ok ? "PASS" : "FAIL", name, rc, err, g_fstat_calls, g_fstat_tagged, g_resolves);
 }
 
-static void reset(void) { g_fstat_calls = g_fstat_tagged = g_resolves = g_other_calls = 0; errno = EDOM; }
+static void reset(void) { g_fstat_calls = g_fstat_tagged = g_resolves = g_other_calls = g_nowait_calls = 0; errno = EDOM; }
 
 static void fstat_case(const char *name, int fd, int want_rc, int want_errno, int want_calls) {
     struct stat st;
@@ -129,7 +137,7 @@ static void ioctl_case(const char *name, int fd, int req, int want_rc, int want_
     int rc = tested_ioctl(fd, req, &arg);
     int err = errno;
     int ok = rc == want_rc && err == want_errno && g_fstat_calls == want_calls &&
-             !g_fstat_tagged && !g_other_calls;
+             !g_fstat_tagged && !g_other_calls && !g_nowait_calls;
     if (ok && req == (int)TIOCGPTN && rc == 0) ok = arg.n == 3;
     verdict(name, ok, rc, err);
 }
@@ -140,7 +148,19 @@ static void ioctl_null_case(const char *name, int fd, int req, int want_errno, i
     int rc = tested_ioctl(fd, req, (void *)0);
     int err = errno;
     verdict(name, rc == -1 && err == want_errno && g_fstat_calls == want_calls &&
-            !g_fstat_tagged && !g_other_calls, rc, err);
+            !g_fstat_tagged && !g_other_calls && !g_nowait_calls, rc, err);
+}
+
+/* An end of a socketpair(2): a plain descriptor the kernel stats as a socket. */
+static void pair_case(const char *name, int req, int value, int want_value, int want_nowait) {
+    int arg = value;
+    reset();
+    int rc = tested_ioctl(FD_PAIR, req, &arg);
+    int err = errno;
+    int ok = rc == 0 && err == EDOM && arg == want_value && g_fstat_calls == 1 && !g_other_calls &&
+             g_nowait_calls == (want_nowait >= 0) &&
+             (want_nowait < 0 || (g_nowait_fd == FD_PAIR && g_nowait_on == want_nowait));
+    verdict(name, ok, rc, err);
 }
 
 static void isatty_case(const char *name, int fd, int want_rc, int want_errno) {
@@ -164,6 +184,7 @@ int main(void) {
     kfd(FD_EACCES, -EACCES, 0, 0);
     kfd(FD_EFAULT, -EFAULT, 0, 0);
     kfd(FD_EIO, -EIO, 0, 0);       /* a live fd whose Dev failed, a server EBADF included */
+    kfd(FD_PAIR, 0, S_SOCK | 0600, 0x77);
     g_unix_slot.in_use = 1; g_unix_slot.family = POUCH_SOCK_FAM_UNIX; g_unix_slot.ctl_fd = -1;
     g_inet_slot.in_use = 1; g_inet_slot.family = POUCH_SOCK_FAM_INET; g_inet_slot.ctl_fd = -1;
 
@@ -192,10 +213,23 @@ int main(void) {
     ioctl_case("tcgets-dev-eio", FD_EIO, TCGETS, -1, ENOTTY, 2);
     ioctl_case("unknown-dead", FD_DEAD, 0x7fff, -1, EBADF, 1);
     ioctl_case("unknown-file", FD_FILE, 0x7fff, -1, ENOTTY, 1);
-    ioctl_case("fionbio-dead", FD_DEAD, FIONBIO, -1, EBADF, 1);
+    ioctl_case("fionbio-dead", FD_DEAD, FIONBIO, -1, EBADF, 2);
+    ioctl_case("fionbio-file", FD_FILE, FIONBIO, -1, ENOTTY, 2);
+    ioctl_case("fionbio-negative", -1, FIONBIO, -1, EBADF, 0);
+    ioctl_case("fionread-dead", FD_DEAD, FIONREAD, -1, EBADF, 2);
+    ioctl_case("fionread-file", FD_FILE, FIONREAD, -1, ENOTTY, 2);
+    ioctl_case("fionread-socket-dead", TAG_DEAD, FIONREAD, -1, EBADF, 0);
     ioctl_case("fionbio-socket-dead", TAG_DEAD, FIONBIO, -1, EBADF, 0);
     ioctl_case("fionbio-socket-unix", TAG_UNIX, FIONBIO, -1, ENOTTY, 0);
     ioctl_case("fionread-socket-unix", TAG_UNIX, FIONREAD, -1, ENOTTY, 0);
+    pair_case("fionbio-pair-on", FIONBIO, 7, 7, 1);
+    pair_case("fionbio-pair-off", FIONBIO, 0, 0, 0);
+    pair_case("fionread-pair", FIONREAD, -1, 42, -1);
+    ioctl_null_case("fionbio-null-pair", FD_PAIR, FIONBIO, EFAULT, 1);
+    ioctl_null_case("fionread-null-pair", FD_PAIR, FIONREAD, EFAULT, 1);
+    ioctl_null_case("fionbio-null-dead", FD_DEAD, FIONBIO, EBADF, 2);
+    ioctl_null_case("fionread-null-file", FD_FILE, FIONREAD, ENOTTY, 2);
+    ioctl_case("tcgets-pair", FD_PAIR, TCGETS, -1, ENOTTY, 2);
     ioctl_case("ptn-master", FD_MASTER, TIOCGPTN, 0, EDOM, 1);
     ioctl_case("ptn-slave", FD_SLAVE, TIOCGPTN, -1, ENOTTY, 2);
     ioctl_case("ptn-dead", FD_DEAD, TIOCGPTN, -1, EBADF, 2);
