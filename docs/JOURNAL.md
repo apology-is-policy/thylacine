@@ -22,6 +22,38 @@ needed the operator.
 
 
 ---
+## 2026-12-22 00:38Z to 01:04Z: a control that would not fail, and a red that meant nothing
+
+**SQLite 3.55.0 cross-built for Pouch at the first try**, and its 19 upstream tests are staged beside the other seven
+libraries' (two mptest runs are listed as not run: several processes in WAL mode need a shared mapping this system has
+not). The two stops on the way were pinned downloads missing from this checkout's cache. Its first run on the device is
+under way as I write; nothing is known of it yet.
+
+**Stratum (ex), WIP 46 (208fa80d): the scan's naming rule is in the model as it is in the code**, with two new starts
+and a control for each half of it. The whole suite is green on the Mac (679) and on GitHub. The reviewer has round 6.
+
+**A red that meant nothing.** I ran two tests with a prefix the script adds itself, so neither existed, and the script
+answered `rc=1 seen=1`: its check for "the test was there" matched the line that says no such test is. Harmless here.
+But the planted-fault job had the same check, and there a red is what it hopes for: a mistyped name would have passed
+as a fault caught. Both now ask for the RUN line. Every name in the list was a real test.
+
+**(fa)'s code ran for the first time** (a pool at rest opens whatever its slots of the next generation say): 681 tests,
+no older one disagreeing. The red I met first was the test's own crash mask.
+
+**Then a question about its rule, and a control that would not fail.** The rule rests on a final of the picking
+roster's own. The argument for it never used "own". Put into the yardstick, resting on any roster's final cut needless
+refusals from 518 to 90 with nothing mounted wrongly. But the control, an open that claims once instead of twice, showed no
+harm either, so those sets could not tell a safe rule from an unsafe one. It took four changes of the start to see it:
+the harm needs two commits in one session, the second cut, and the disk that holds it gone, declared dead, then back.
+From a start that has them the control mounts 88 freed trees and two claims none. With the control red, the wider rule
+was scored again over seven sets with roster changes, went into the code (test leg REMOVED, red with the narrow rule)
+and into `quorum_rest.tla` and `roster_rest.tla`. The model's one-claim control had the same illness: nine minutes with no
+verdict from every start, 21 seconds from the one that matters.
+
+**Open**: the device run of SQLite; round 6; the 17 long roster models, which wait for it; `roster_rest_three` has no
+verdict; `ubcopies.tla` has no rest rule yet; (ex) has not landed.
+
+---
 ## 2026-12-22 00:10Z to 00:35Z: three patches to one rule, and a yardstick that should have come first
 
 **The rule I had written to answer round 5 was wrong in both directions, and the reviewer found both.** WIP 43 let a
