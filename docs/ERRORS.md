@@ -718,7 +718,8 @@ duplicated" answer).
 dup, dup2, dup3, F_DUPFD and F_DUPFD_CLOEXEC answer the DUP_TO errnos above.
 F_GETFL returns O_RDONLY / O_WRONLY / O_RDWR from the access mode (Plan 9's
 OEXEC reads as O_RDONLY) with O_NONBLOCK and O_APPEND. F_SETFL changes
-O_NONBLOCK only (through SYS_SET_NONBLOCK); restating the current O_APPEND is
+O_NONBLOCK only (through SYS_SET_NONBLOCK, which sets it for the open file, or on
+an end of a hypha for that descriptor alone); restating the current O_APPEND is
 accepted, flipping it is EINVAL (the append lives in the server's open of the
 file), O_ASYNC, O_DIRECT and O_NOATIME are EINVAL, and every other bit is
 ignored, as Linux ignores it. A tagged Pouch socket answers these commands

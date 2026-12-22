@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/PORTABILITY.md"]
 created: 2026-08-03
-updated: 2026-11-10
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -430,17 +430,37 @@ reservation is the producer the chunk exists for, and the burrow window is
 malformed) L0 / L1 / L2 entry skips 512 GiB / 1 GiB / 2 MiB at once
 (`uninstall_next_block`, clamped to the range end; `v < 2^47` and the shift is
 at most 39, so the arithmetic cannot wrap), and only inside a PRESENT L3 table
-is each page cleared and invalidated one by one. So every valid leaf is
-cleared with exactly the TLBI + DSB ISH it always got -- the load-bearing
-invariant (no stale cached translation observable when the call returns) is
-untouched, only the no-op iterations are gone -- and the per-leaf cost is
-bounded by the pages the address space has faulted in, which I-32 bounds. A
+is each page visited. Its valid leaves are cleared, and then invalidated together
+(`user_tlbi_set`, below). The load-bearing invariant is that no stale cached translation is
+observable when the call returns, and no caller frees a page before that. The per-leaf cost is
+bounded by the pages the address space has faulted in, which I-32 bounds, and by those of its
+shared mappings. A
 malformed intermediate entry is skipped like an absent one; the per-page walk
 answered -1 for it and the range loop ignored that, so nothing changed there
 either. `mmu_uninstall_pte_calls()` counts the per-page calls and
 `protect.uninstall_range_skips_absent_subtrees` pins the walk: a GiB with one
 resident page costs exactly 512 calls (its present 2 MiB table), an empty GiB
 zero, where the per-page loop cost 262144 each.
+
+## One wait for a run of leaves (2026-12-22; B-4 audit round 1, B6)
+
+A waterhole's mapping and its unmap write up to 32768 leaves under `as->lock`, and each used to
+pay a `dsb ish`, which waits for every other CPU. The leaves of one L3 table that a call changed
+are now a set (`struct l3_set`, a bit each), and `user_tlbi_set` drains the descriptor writes
+once, issues one `tlbi vaae1is` for each leaf of the set, and waits once. The architecture asks
+for no more: a TLBI needs its descriptor write observed, and is complete at the DSB after it.
+Each leaf keeps its own invalidate, so no other program loses a translation, which a TLBI of a
+whole ASID would not promise for the kernel's `vaae1` forms.
+
+- `mmu_install_user_run(as, exempt, va, pa[], n, prot, mair)` installs consecutive leaves, one
+  wait for each table it touches. It checks every argument before the first leaf. A refusal in
+  the middle leaves the ones before it installed and invalidated, and the caller clears the range.
+- `uninstall_range` waits once for each present table, before the table is reclaimed.
+- The single-leaf paths (`mmu_install_user_pte_attr`, `mmu_uninstall_user_pte`, the replace)
+  are as they were. `user_l3_grow` and `user_leaf_put` are their halves, shared with the run.
+
+Tests: `waterhole.no_stale_page`, `waterhole.map_waits_by_the_run`, which counts the waits made
+on one thread.
 
 ## User page tables are charged and reclaimed (2026-09-23; B-1a' audit F1)
 

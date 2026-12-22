@@ -139,7 +139,7 @@ enum {
     T_SYS_PCI_IRQ_INFO = 120,
     T_SYS_TRUSTED_SEAT = 121,
     T_SYS_SEAT_IMPORT = 122,
-    T_SYS_SET_NONBLOCK = 123,
+    T_SYS_SET_NONBLOCK = 123,   // the open file's; on a hypha's end, this fd's alone
     T_SYS_PCI_MAP_WINDOW    = 113,
     T_SYS_PCI_WINDOWS       = 114,
     T_SYS_TTY_CONT          = 98,  // PTY-1f: fg/bg resume of a job-stopped pgrp
@@ -1434,7 +1434,9 @@ static inline long t_close(long fd) {
 }
 
 // Set nonblocking I/O on the shared open-file description. Duplicated handles
-// see the same mode; this changes no rights. `on` must be 0 or 1.
+// see the same mode; this changes no rights. `on` must be 0 or 1. An end of a
+// hypha keeps the mode for each handle: a duplicate starts with a copy, and no
+// other holder can change it.
 __attribute__((always_inline))
 static inline long t_set_nonblock(long fd, long on) {
     register long x0 __asm__("x0") = fd;

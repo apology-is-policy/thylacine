@@ -33,8 +33,8 @@ tearing it down.
 into an address space's sorted list or rejects an overlap (-1) or the VMA cap (`-T_E_NOMEM`, B-1a'
 round 4, F18); `vma_remove_in` unlinks, and extincts on a VMA its list does not
 hold (`vma_linked_in`, exact for a VMA in that list or in none); `vma_insert_in`
-and `vma_remove_in` keep the space's `keyed_maps` (mappings whose Burrow has a `futex_id`,
-[[sub-kernel-torpor]]) and its `shared_maps` count of shared anonymous
+and `vma_remove_in` keep the space's list `keyed` (mappings whose Burrow has a `futex_id`,
+[[sub-kernel-torpor]]; `vma_keyed_at_in` searches it alone) and its `shared_maps` count of shared anonymous
 mappings (votes 120 + 122; the only two places a mapping is linked or unlinked,
 and a linked VMA's Burrow never changes, so the count is exact), and before the
 count drops `vma_remove_in` folds the share family's taint into the space's
@@ -360,6 +360,12 @@ the rest of `flags`, since the piece's leaves were installed under it.
 payer. It is one of the `VMA_FLAG_STATE_MASK` bits.
 
 ## Data structures
+
+A mapping whose Burrow has a `futex_id` has a larger descriptor, `struct KeyedVma`: a `struct
+Vma` first, then the two links of the space's `keyed` list, from a cache of its own. `vma_alloc`
+chooses by the Burrow, whose `futex_id` is set before anything can map it and never changes, so
+a free finds the cache the same way (and asks before it drops the Burrow). The links are in the
+descriptor because such a mapping can be cut in two where nothing may fail.
 
 `struct Vma` is 64 bytes, pinned by `_Static_assert`, with `magic` at offset 0
 — the SLUB freelist-clobber defence every long-lived kernel struct in this tree

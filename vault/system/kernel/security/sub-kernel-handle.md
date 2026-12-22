@@ -26,8 +26,9 @@ the descriptor that can reach it stands. A release still lands what it can.
 
 ## Descriptor counts and the last close (B-3h audit round 3, 2026-11-02)
 
-`handle_fd_count` bumps `Spoor.fd_refs` at the four sites that put a Spoor in a
-slot: `handle_install_locked`, `handle_replace`, the table copy and `handle_dup_to`.
+`handle_fd_count` bumps `Spoor.fd_refs` at the sites that put a Spoor in a
+slot: `handle_fill_locked` (every install, a spawn's files and a claim included),
+`handle_replace_hooked`, the table copy and `handle_dup_to`.
 `handle_get`'s snapshot is no slot and does not count, and neither does `dup`'s
 rollback. `handle_fd_left` is the path out of a slot: `lock_owners_on_close`, then
 `handle_fd_drop`, then the release, reporting `fd_close`'s error before the
@@ -40,7 +41,7 @@ before its clunk. Leg: `filelock.last_descriptor_closes`.
 
 A caller tells `fd_close` whether it hands the answer to a program (`heard`). Only
 `handle_close_report`, which is close(2)'s, does. A teardown, a replace, a dup2's victim,
-`handle_close` and an endowment no table took do not, so a last close reports its own
+and `handle_close` do not, so a last close reports its own
 loss on those paths ([[sub-kernel-ninep-dev9p]]).
 
 ## The Proc lock owners (B-3h2, 2026-10-29)
@@ -123,8 +124,10 @@ system principal.
   every descriptor of it is a slot of this table, for nobody else would have been counted
   ([[sub-kernel-waterhole]]). It walks the table once, joins the slots into a ring and is the
   one change a file's `held_pages` may see. `handle_table_free` does no arithmetic: the count goes with the table.
-- **A child at birth.** `sys_bump_inherit_fds` asks `handle_files_pages` against the child's
-  own identity and budget, in the parent: past the fork the refusal would be an exit status.
+- **A child at birth.** `handle_table_endow` judges a spawn's files against the child's own
+  identity and budget and installs them, in one hold of both tables, inside `rfork_internal`:
+  the refusal is the spawn's answer and not an exit status, and from the first look at a file
+  to its slot in the child nothing waits.
 - **Offers.** `HandleTable.offered` has one record for each file that the table's own waiting
   offers name ([[sub-kernel-mycelium]]). While a slot names the file as well, the slot pays;
   when the last one goes (`held_leave_locked`) the pages move to `held_loose` and the record
@@ -133,9 +136,8 @@ system principal.
   vacates the slot, so no peer thread can offer in between.
 - **A claim's group.** `handle_install_group_locked` takes the lowest free numbers, charges and
   installs up to 256 files in one walk of the table, all or none, under the caller's hold.
-- **What is not counted.** A spawn's endowment, if the parent closes its handle before the
-  child's thunk installs it: 16 files for each spawn, for that long. No other reference that
-  is no slot keeps the memory, because `fd_close` frees it.
+- **What is not counted.** Nothing. No reference that is neither a slot nor an offer keeps the
+  memory, because `fd_close` frees it.
 
 **The rings.** The slots that name one counted file form a ring (`Handle.next`, `prev`, two
 16-bit links beside a 32-bit magic, so a slot stays 24 bytes). A slot alone in its ring is the
@@ -189,7 +191,8 @@ watches a pipe Spoor's refcount across an EMFILE). HANDLE_DUP_TO's
 DUP_LOWEST flag is this call with the target as the floor.
 
 `handle_get_status(p, h, &st)` reads the cloexec bit, the Spoor's open-time
-omode (unmasked: access mode, OTRUNC, OAPPEND) and CNONBLOCK in ONE lock hold,
+omode (unmasked: access mode, OTRUNC, OAPPEND) and whether its calls wait
+(`nonblock_locked`) in ONE lock hold,
 so F_GETFD and F_GETFL describe the same occupant of the slot; a non-Spoor
 reports omode 0 and blocking. HANDLE_FLAGS_GET packs it (access mode at bits
 8-9, NONBLOCK bit 10, APPEND bit 11); the Linux phenotype's F_GETFL reads it
@@ -241,7 +244,21 @@ domains (fork shares the Spoor across tables; CDEBUGOWNER is written under
 `g_proc_table_lock`); the table lock pins the slot's Spoor for the mutation's
 lifetime and serializes nothing. A non-Spoor handle is a no-op success, as
 Linux permits F_SETFL on any fd. `get_status_flags` reports the access mode
-(`s->mode & 3`) and the CNONBLOCK bit. Which reads honour the bit is each
+(`s->mode & 3`) and the CNONBLOCK bit.
+
+**A file whose Dev has `read_now` keeps it for each handle instead** (a hypha's end; operator
+vote 17, 2026-12-22, [[dec-2026-12-22-b4-confinement]]). Its holders can be processes that need
+not trust each other, and with one flag for the open file the process that handed an end over
+could make the claimer's read wait for ever. The bit is `HandleTable.nowait[]`, beside the
+close-on-exec bitmap and under the same lock; it is clear for every other file. `dup`,
+`handle_dup_to` and the fork copy take the source's bit, because the copies are the same
+holder's or start as its were. A spawn's files, a claimed group, an accepted or opened file and
+a swap (`handle_replace_hooked`) start clear. `handle_get_nowait` answers the bit in the hold
+that takes the snapshot, so it is the flag of the handle that was read. Tests:
+`sys_hypha.each_holder_waits_or_not`, `no_call_waits_when_told`,
+`mycelium.a_claimed_end_is_its_holders`.
+
+Which reads honour CNONBLOCK is each
 Dev's business: devpipe and devsrv do; dev9p does not, so a `/net` socket's
 mode lives at netd, which the vivarium sets with netd's `nonblock` verb
 ([[sub-kernel-vivarium]], NP-5c).
@@ -385,17 +402,18 @@ underflowing close.
 
 ## Data structures
 
-`struct Handle` is 24 bytes — magic, kind, rights, obj — with `_Static_assert`s
-on both the size and the `magic` offset at 0. A slot is free iff
+`struct Handle` is 24 bytes — magic, the ring's two links, kind, rights, obj — with
+`_Static_assert`s on both the size and the `magic` offset at 0. A slot is free iff
 `magic == 0`, which is why the `KP_ZERO` table allocation is meaningful and
 not merely tidy.
 
-`struct HandleTable` is a lock, a **close-on-exec bitmap**, and
-`PROC_HANDLE_MAX` (**1024**) inline slots — about 24.7 KiB. It far exceeds
+`struct HandleTable` is a lock and the counts, the buckets of its own offers (128), two
+bitmaps (**close-on-exec** and `nowait`), the lock owners, and `PROC_HANDLE_MAX` (**1024**)
+inline slots — 27936 bytes. It far exceeds
 `SLUB_MAX_OBJECT_SIZE`, so it is kmalloc-backed through `alloc_pages`
 rather than getting a dedicated slab cache — which is why `handle_init` has
-nothing to do. A `_Static_assert` pins the total against
-`8 + 8*HANDLE_CLOEXEC_WORDS + 24*PROC_HANDLE_MAX`.
+nothing to do. One `_Static_assert` pins the total, field by field, and another that it stays
+one order-3 allocation (32 KiB).
 
 **1024 is a measured number, not a round one.** A GL client holds one
 handle per live BO mapping plus its files, so a Quake-class texture set
@@ -426,10 +444,10 @@ bitmap beside `fd[]` for this reason and the shape is not a coincidence.
 exactly the 24 its own assert pins. A `u32` there grows it to 32, taking
 the table from 24712 to 32904 bytes: **across the order-3 `alloc_pages`
 boundary into order-4, doubling the physical allocation to carry one bit
-per slot.** The bitmap costs 128 bytes total. The size assert on `struct
+per slot.** (Those were the sizes when it was decided.) A bitmap costs 128 bytes. The size assert on `struct
 Handle` is what forced the better design rather than merely recording it.
 
-A second assert requires the bitmap to cover every slot, because a short
+Another assert requires a bitmap to cover every slot, because a short
 one "would silently drop the flag on the high slots" — the failure that
 would otherwise appear only above whatever index the words happened to
 reach.
@@ -437,11 +455,15 @@ reach.
 `hidx_t` is the handle index type: signed, with -1 for
 invalid / not-found, and -T_E_MFILE where an installer finds the table full.
 
-**A spawn's endowment counts as a descriptor** (B-3h audit round 4, ARCH 9.6.11).
-`handle_endow_spoor` takes the slot's reference and a count in one table-lock hold, so no
-peer's close between them can be the last. The count stands until the child's slot takes
-over, and `handle_endow_drop` closes one no table took. Leg:
-`filelock.endowment_is_a_descriptor`. It asks `handle_slot_may_alias`, as dup and fork do,
+**A spawn's files are the child's before the child can be reached** (ARCH 9.6.11; B-4 audit
+round 1, A-2). `handle_table_endow(child, e)` runs in `rfork_internal` on the empty table of an
+unpublished Proc and installs file `fds[i]` of the spawner as number `i`, with the rights the
+spawner has and without its close-on-exec. All of them are asked about and installed in one hold of
+both tables, all or none, so no peer's close can come in between. It replaced references the
+spawner carried to the child's first thread, which nobody was counted for while the program was
+still being looked up on a server that need not answer. A child that is never started closes
+them with its table. Legs: `filelock.endowment_is_a_descriptor`, `sys_hypha.no_file_is_on_its_way`,
+`sys_hypha.held_by_a_child`. It asks `handle_slot_may_alias`, as dup and fork do,
 so a `/srv` file is not passed on: `T_E_OPNOTSUPP` (`handles.tla` `SrvHandlesAtOrigin`; leg
 `spawn_root.a_service_file_stays`).
 
@@ -534,7 +556,8 @@ is deferred.
 - **I-6** (rights monotonic reduction) — `(new_rights & parent->rights) !=
   new_rights` rejects, the runtime form of `RightsCeiling`.
 - **I-4** (a handle crosses only at birth, or by offer and claim) — the birth
-  half is spawn's endowment and fork's table copy. The other half is
+  half is spawn's `handle_table_endow` and fork's table copy, both into the table of a Proc
+  that nobody can reach yet. The other half is
   [[sub-kernel-mycelium]]'s, which installs a claimed group here
   (`handle_install_group_locked`) in the claimer's own table.
 
@@ -687,9 +710,10 @@ atomics for diagnostics only.
 - Anything that lifts `PROC_HANDLE_MAX` must re-run every proof that named
   it. The lift to 1024 voided one (a kthread bounded "by the 64-slot
   table"), and left `poll.h` and `syscall.h` still quoting 64 (#184, #166).
-- The close-on-exec bitmap must stay sized off `PROC_HANDLE_MAX`; its
-  coverage assert is what stops a short bitmap silently dropping the flag
-  on high slots.
+- The two bitmaps must stay sized off `PROC_HANDLE_MAX`; the coverage
+  assert is what stops a short bitmap silently dropping a flag on high slots.
+- Every path that fills or refills a slot decides both bits. A slot that keeps the last
+  occupant's `nowait` makes a new file's reads answer `-T_E_AGAIN` for nobody's reason.
 - Release may sleep; acquire may not. Anything called under the table lock
   must be non-blocking.
 - The lockless `handle_table_free` rests on "no cross-Proc access to a slot

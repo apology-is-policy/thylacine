@@ -297,7 +297,7 @@ have a buggy cfg in [[spec-cow]].
 
 ## Data structures
 
-`struct AddrSpace` — 80 bytes, asserted (a drift alarm, not an ABI).
+`struct AddrSpace` — 120 bytes, asserted (a drift alarm, not an ABI).
 `ref` / `lock` / `pgtable_root` / `context_id` / `vmas` / `page_count` /
 `vma_count` / `shared_map_pages` / `page_budget` / `page_peak` /
 `pgtable_pages` (B-1a' audit F1: the hardware tables inside `page_count`,
@@ -332,7 +332,9 @@ weft reaper, which reads it under `lock`, unmaps nothing more here;
 `paid_burrows` (the record-paid Burrows whose payer record names this space --
 private images since vote 118, shared anonymous memory since vote 119 -- under
 `g_payer_lock`, never `as->lock`; [[sub-kernel-burrow]]).
-The struct is 112 bytes (`quiesced` sits in the tail padding after `shared_maps`). `addrspace_destroy` calls
+`keyed` is the head of the list of mappings whose futexes are named by their Burrow, kept under
+`lock` in the same two places and tested against NULL without it ([[sub-kernel-vma]],
+[[sub-kernel-torpor]]). The struct is 120 bytes. `addrspace_destroy` calls
 `burrow_payers_lapse` after `vma_drain_in`: the record-paid Burrows only this
 space held were freed by the drain (refunding a count that dies with the
 space), and every record left -- an image or a shared region surviving in a
@@ -604,7 +606,10 @@ What a change must re-establish:
 - **The three counter axes are not three per-space caps.** `page_count` is
   bounded by the per-space `page_budget`; `vma_count` and
   `shared_map_pages` are bounded by the *global* `PROC_VMA_MAX` and
-  `PROC_SHARED_MAP_MAX_PAGES` constants. Only the page axis got shape (A),
+  `PROC_SHARED_MAP_MAX_PAGES` constants. Only the page axis got shape (A), and
+  on the shared-in axis a waterhole's mapping alone, which must also fit the
+  space's `page_budget` (`addrspace_charge_waterhole_map`, B-4 audit round 1:
+  a Proc can make that memory itself, map it and close it),
   so a reader who generalises "the cap lives beside the count" to all
   three will not find the other two.
 - **`addrspace_ref_count` is answerable only by a caller that can argue no

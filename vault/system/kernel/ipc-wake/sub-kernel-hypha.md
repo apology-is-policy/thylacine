@@ -23,9 +23,12 @@ are connected already and need no name for it. It backs `SYS_HYPHA` (142).
 
 ## Contract
 
-- `hypha_create(queue_bytes, &a, &b)` makes both ends or nothing. `queue_bytes` is
+- `hypha_create(queue_bytes, exempt, &a, &b)` makes both ends or nothing. `queue_bytes` is
   4 KiB to 256 KiB for each direction, rounded up to a power of two; 0 is 64 KiB. All
-  memory exists on return, so a queue never runs out of it later.
+  memory exists on return, so a queue never runs out of it later. The queues are user memory:
+  they come from the pool, which refuses them when it is used up unless the maker is `exempt`.
+  `hypha_queue_pages` says their size first, so that `SYS_HYPHA` counts both before one page
+  is allocated.
 - **write** sends the whole message or nothing. It blocks while the message does not
   fit. `-T_E_MSGSIZE`: longer than the largest message, which is 32 KiB or half the
   queue if that is less. `-T_E_PIPE`, with the `pipe` note: the other end is closed.
@@ -33,13 +36,16 @@ are connected already and need no name for it. It backs `SYS_HYPHA` (142).
 - **read** returns bytes of the first message only, and a short read leaves the rest
   for the next. 0 means that the other end is closed and everything was read; nothing
   else answers 0 but a read that asked for 0 bytes.
-- A `CNONBLOCK` end answers `-T_E_AGAIN` where it would wait. A dying Proc's call
+- A call through a handle that does not wait answers `-T_E_AGAIN` where it would. That is each
+  handle's own setting and not the end's: `.read_now` and `.write_now` are the calls such a
+  handle makes, and `CNONBLOCK` is not read here. An end can have several holders, and none of
+  them decides how another's calls behave ([[dec-2026-12-22-b4-confinement]]). A dying Proc's call
   answers -1 (#811). A caught note ends a Linux caller's wait with `-T_E_INTR`,
   nothing moved (ARCH 8.8.3); fstat says `T_S_IFSOCK`, which is what makes the file a
   slow one there.
-- **poll**: readable is a message, or the end. Writable is room for the LARGEST
-  message, so a program that asks first is never refused. `POLLHUP` is the other end
-  closed, reported beside `POLLIN` while messages are left.
+- **poll**: readable is that a read answers at once, with a message or with the end. Writable
+  is room for the LARGEST message, so a program that asks first is never refused. The other end
+  closed is `POLLIN` and `POLLHUP`, messages left or not.
 - **fstat**: size is what is left of the first message, blksize the largest message.
   Each end has its own `qid.path`, because each is its own file.
 - **close**: an end closes with its last descriptor (`Dev.fd_close`), at once and in every
@@ -74,7 +80,7 @@ variants in [[spec-hypha]].
 
 ## Data structures
 
-`struct hypha`: magic, `ref` (one per Spoor), the lock, the two rings `in[i]` (what
+`struct hypha`: magic, `ref` (one per Spoor), the size of a queue, the lock, the two rings `in[i]` (what
 end `i` reads), `closed[2]`, the two lists, and the box where offered files wait
 ([[sub-kernel-mycelium]], under its own lock). `struct hypha_end` is each Spoor's `aux`:
 which side, which hypha. Test builds count hyphae made and freed.
@@ -103,7 +109,9 @@ budget (document 9).
 `SYS_READ` and `SYS_WRITE` shorten a call past 4 KiB when the Proc's bounce budget or the
 heap has no buffer. Here that would send half a message, or answer a short read that
 looks like a message's end. `Dev.whole_messages` ([[sub-kernel-dev]]) makes such a call
-fail with `-T_E_NOMEM`, nothing moved. A Linux `readv` or `writev` is one transfer.
+fail with `-T_E_NOMEM`, nothing moved. Its value is the largest message, and a longer read is
+staged as one of that size: the buffer is the caller's budget for as long as the read waits. A
+Linux `readv` or `writev` is one transfer.
 
 ## Error paths
 
@@ -127,6 +135,9 @@ from its first moment, used or not.
 - fstat must not take the length word.
 - Nothing may free the queue later than `fd_close`, and nothing may touch it after.
 - `.seekable` and `.may_back_mapping` stay unset.
+- Every road to a read or write goes through the syscall layer's `rw_file_read` and
+  `rw_file_write`, which choose between the two pairs. A direct `dev->read` waits.
+- The pages go back with the order they were taken with (`queue_order`).
 - `end_shut` releases what was offered to the end before anyone can see the close, so a
   sender that sees it is not still paying.
 
@@ -144,4 +155,5 @@ pipe. Two processes that both block in a write and never read wait for each othe
 
 ## Provenance
 
-`docs/BROWSER-IPC-DESIGN.md`, thirteen votes on 2026-12-22 (handoff 067, B-4).
+`docs/BROWSER-IPC-DESIGN.md`, seventeen votes on 2026-12-22 (handoff 067, B-4):
+[[dec-2026-12-22-b4-hypha-waterhole]], [[dec-2026-12-22-b4-confinement]].

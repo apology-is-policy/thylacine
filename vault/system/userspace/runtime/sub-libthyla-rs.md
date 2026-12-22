@@ -588,7 +588,8 @@ None crossing a boundary; every ABI record belongs to
   `SpawnRecord`, in bit order. Without the call, the child is on the caller's account.
 - `Command::root(dir)` and `Command::no_root()` -- the child's root, an open directory of the
   caller's or none, sent as the `T_SPAWN_EXT_ROOT` tail. Not with `current_dir`. Without a root
-  the child finds nothing by path and turns no file into code.
+  the child finds nothing by path, turns no file into code, starts no child, cannot use
+  `SYS_PUTS`, and is killed when its parent ends.
 - `Command::page_budget(pages)` and `Command::thread_budget(n)` -- the record's `page_budget`
   and the `T_SPAWN_EXT_THREADS` tail; 0 is the caller's own. A page budget over the caller's
   comes back as the kernel's -1, `Error::Io`.
@@ -598,7 +599,9 @@ None crossing a boundary; every ABI record belongs to
   whole message and refuses an empty one, which would read as the end; `receive` answers 0
   at the end and refuses an empty buffer for the same reason. `send_with` and `receive_with`
   do offer, message and claim: the offer's number is 8 bytes, little-endian, in front of the
-  message, and a side that fails drops the offer, since nobody else knows its number. `claim` allocates its result before the call, so that a claim that succeeded
+  message, and a side that fails drops the offer, since nobody else knows its number. Whether an
+  end's calls wait (`t_set_nonblock`) is the handle's own, so a `Channel` that came from a claim
+  or a spawn waits, whatever its sender had set. `claim` allocates its result before the call, so that a claim that succeeded
   cannot lose its handles, and builds each file from the kind the kernel wrote back.
   `share` is `t_dup` with fewer rights. `Memory` reads and writes at an offset; it has no
   mapping, because a slice over memory that another process can write is not a `&[u8]`.

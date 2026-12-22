@@ -475,7 +475,7 @@ impl Command {
     ///
     /// `fd` MUST refer to a `KOBJ_SPOOR` handle: the I-5 non-transferable kinds
     /// (`KObj_MMIO` / `KObj_IRQ` / `KObj_DMA` / `KObj_Loom`) are NOT inheritable.
-    /// The kernel is the authoritative gate (`sys_bump_inherit_fds` rejects a
+    /// The kernel is the authoritative gate (`handle_table_endow` rejects a
     /// non-`KOBJ_SPOOR` or a stale fd -> the spawn fails `InvalidArgument`,
     /// fail-safe), so a wrong `fd` cannot leak -- but pass only Spoor handles.
     #[inline]

@@ -18,6 +18,6 @@ mapped in by `burrow_share_into` (a Weft ring, a weave or seat share) still has 
 
 ## The lift
 
-Give those Burrows a `futex_id` (`burrow_futex_id_set`) when they are shared, and count their mappings
-in `keyed_maps`. Weft's rings are waited on through their readiness, not through a word in them, so
+Give those Burrows a `futex_id` (`burrow_futex_id_set`) before anything maps them: a mapping's
+descriptor is chosen by it (`struct KeyedVma`) and joins its space's list of such mappings. Weft's rings are waited on through their readiness, not through a word in them, so
 nothing wants this yet.

@@ -10,7 +10,7 @@ validated-by: [spec-death-wake, gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-11-14
+updated: 2026-12-22
 ---
 ## Session registry retirement
 
@@ -146,9 +146,10 @@ exit and a kill alike:
   consumed there) — [[sub-kernel-jobctl]] owns it, and the ordering is the
   whole trick: it asks "orphaned once I am gone" while the answer is still
   computable;
-- the birth-hold orphan rule, also **before** the reparent and for the same
-  reason: every ALIVE child whose birth hold is still set, neither converted by
-  a debugger's `stop` nor released, is group-terminated with "launcher exited"
+- the launcher rule (`proc_launcher_rule_locked`), also **before** the reparent and for
+  the same reason: every ALIVE child whose birth hold is still set, neither converted by
+  a debugger's `stop` nor released, and every confined child ([[sub-kernel-proc]];
+  operator vote 15 of B-4, 2026-12-22) is group-terminated with "launcher exited"
   ([[sub-kernel-birth-hold]]; operator vote 2026-09-29). A held child whose
   launcher died would otherwise sit parked, adopted by init, forever;
 - reparenting orphans to init, else `kproc` — and NAMING each one on the

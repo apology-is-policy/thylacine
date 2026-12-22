@@ -364,8 +364,10 @@ pub const T_SYS_PCI_IRQ_INFO: u64 = 120;
 pub const T_SYS_TRUSTED_SEAT: u64 = 121;
 pub const T_SYS_SEAT_IMPORT: u64 = 122;
 pub const T_SYS_SET_NONBLOCK: u64 = 123;
-/// Set open-file nonblocking mode (shared by aliases). EAGAIN means retry after
-/// readiness; a successful write can be short. No authority is added.
+/// Set whether calls on a file wait. It is the open file's, so every handle to it
+/// shares it, except on an end of a hypha, where it is this handle's alone. EAGAIN means
+/// retry after readiness; a successful write can be short, though never on a hypha. No
+/// authority is added.
 pub unsafe fn t_set_nonblock(fd: i64, on: bool) -> i64 {
     let mut result = fd;
     asm!(svc!(), inlateout("x0") result, in("x1") on as u64,

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9", "docs/STALK-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -229,8 +229,8 @@ fork shares the Spoor, and `spoor_clone` strips them with `COPEN` and
 `CWALKONLY`: a clone may walk to a different file, and a directory's "known, not
 slow" inherited by a pts below it would make the pts read uninterruptible.
 
-`fd_refs` counts handle-table slots and a spawn's endowments on their way to a child's
-table. Every other reference is no descriptor.
+`fd_refs` counts handle-table slots and waiting offers ([[sub-kernel-mycelium]]). Every other
+reference is no descriptor.
 
 ## Concurrency
 
@@ -263,9 +263,9 @@ lock, so the storage is still valid when it looks (dev9p's holder registry,
 [[sub-kernel-ninep-dev9p]]; a refused leg waits for the close to hand the run
 on).
 
-`fd_refs` counts handle slots and a spawn's endowments in flight (`handle_endow_spoor`,
-`handle_endow_drop`), where `ref` counts every holder (B-3h audit round
-3, 2026-11-02; ARCH 7.9.1). Its last drop is the file's last close and `ref`'s is
+`fd_refs` counts handle slots and waiting offers, where `ref` counts every holder (B-3h
+audit round 3, 2026-11-02; ARCH 7.9.1). A spawn's files go from slot to slot in one hold
+(`handle_table_endow`), so none is ever between the two. Its last drop is the file's last close and `ref`'s is
 its last reference. `spoor_fd_drop` extincts on a drop below zero, and
 the last reference's drop on finding `fd_refs` non-zero, so a slot site
 missing its count shows in either direction. The fence in `spoor_fd_drop` pairs

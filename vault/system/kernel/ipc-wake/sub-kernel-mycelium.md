@@ -33,7 +33,8 @@ carries the number is an ordinary one: [[sub-kernel-hypha]] knows nothing of wha
   maker's end, or the last close of the end it waits at. The third covers a close, a dup
   over it, a swap, close-on-exec and an exit alike.
 - 1024 files may wait at one end, and 65536 in all the offers of one table. The second bounds
-  the records, which no limit counts: at most 64 bytes a file, 4 MiB for a process.
+  the records, which no limit counts: at most 64 bytes a file, 4 MiB for a process. A table
+  finds a record through 128 buckets.
 
 ## Mechanism
 
@@ -47,7 +48,8 @@ and the offer's go as they do when it is dropped.
 
 **Release is a loop over a list.** The last descriptor of a file may close there. When the file
 is an end, what waited at it joins the list BEFORE its `fd_close` runs, so the close finds an
-empty box and nothing nests. A program chooses how long a chain of ends inside ends is.
+empty box and nothing nests. A program chooses how long a chain of ends inside ends is, and it
+chooses it for whoever closes the end the chain waits at, so the loop yields every 64 files.
 
 **The maker's last handle.** Every file that can carry or be an offer has `held_pages`, so its
 slots form a complete ring ([[sub-kernel-handle]]), and the slot that leaves a ring of one is
@@ -75,6 +77,9 @@ row of numbers for both. `struct handle_group` is a claim's room for one walk of
 Lock order: a handle table's, then a box's, which is a leaf (`spin_leaf_enter`). Never two
 tables' at once: a claim installs under its own table's lock, and the maker's books are
 settled after it drops. Between the two the maker pays for a moment longer, never less.
+An offer's own records are added after the box is unlocked, still under the table's lock, so
+that a peer's claims do not wait for up to 256 lookups. The offer can be claimed by then but not
+released: the release needs that lock for the first record.
 `offered_drop` runs before the clunk, because another file may take the Spoor's address after it.
 
 ## Invariants enforced
@@ -85,6 +90,10 @@ check. [[inv-i5]]: only a Spoor whose Dev has `offer_kind` passes that check, so
 Loom or account handle does. [[inv-i32]]: a table pays for what its offers keep.
 
 ## Error paths
+
+An end that is offered on itself closes when its last handle goes: `handle_fd_left` closes the
+file first and releases the offers its table made there after, so the queue is freed while its
+pages are still counted, and not the other way round.
 
 The errnos are in `docs/BROWSER-IPC-DESIGN.md` 6.4. No `pipe` note goes with `-T_E_PIPE`. When the
 answer cannot be copied out after a claim, the handler closes the new handles, by number and
@@ -107,15 +116,19 @@ held. Finding a number walks the queue, oldest first.
 - Every place where a slot starts naming one goes through `ring_join_locked`, or the pages of a
   loose record are counted in both places.
 - The offer's descriptor count goes only after the claimer's slots have theirs.
-- After `box_unlock` in an offer, the record may be claimed and freed.
+- After `box_unlock` in an offer, the offer may be claimed, and once the table's lock drops, freed.
+- Nothing may be held across `mycelium_release`: it yields.
 - A claim that fails must leave the array alone unless `told`.
 - `handle_table_put` stays the only `kfree` of a table.
 
 Tests: `mycelium.*`. On the device, `/mycelium-probe`, which joey runs at every boot: two native
 programs over a hypha, with messages, a claim that is refused in three ways and then taken, an
 offer that ended with its maker, and a child that is ended. It starts the child plain and
-confined (no root, no capabilities, no environment, one thread, a page budget) and has it report
-what it could reach: everything, and nothing.
+confined (no root, no capabilities, no environment, one thread, a page budget) and asks each for
+ten things: a path, a relative path, the environment, a program, a child, a second thread, shared
+and private memory over its budget, the system console and a capability. The plain one must reach
+all ten and the confined one none. A third leg kills a parent and waits for its confined child to
+be gone.
 The probe starts itself once with a variable in its environment, so that the confined
 child has something to be without, and also sends files with the library's combined calls,
 where a refusal on either side must leave no offer behind.

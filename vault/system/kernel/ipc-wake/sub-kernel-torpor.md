@@ -62,9 +62,10 @@ the key, of doubly-linked **stack-allocated** waiters, oldest first. The key is 
 and not who maps it: `(AddrSpace*, VA)`, so that Procs sharing a space wake each other, but in
 memory that spaces share for good (a waterhole, an ANON_SHARED Burrow) it is that memory's
 `futex_id` and the offset in it, wherever each has mapped it (`torpor_key_of`,
-`burrow_futex_key`). A space with no such mapping pays one load (`as->keyed_maps`), and kproc, which has no space, none; one that
-has some pays a mapping lookup under `as->lock` for each call that gets as far as a key,
-and a lookup walks the mapping list. Each waiter carries its own private
+`burrow_futex_key`). A space with no such mapping pays one load (`as->keyed`), and kproc, which has
+no space, none; one that has some takes `as->lock` for each call that gets as far as a key, and
+searches those mappings alone (`vma_keyed_at_in`, [[sub-kernel-vma]]), so a program with many
+private mappings does not pay for them in every futex call. Each waiter carries its own private
 `Rendez`; `tsleep` does the actual parking with `awoken` as the cond.
 
 WAIT, in order (`kernel/torpor.c::sys_torpor_wait_for_proc`):

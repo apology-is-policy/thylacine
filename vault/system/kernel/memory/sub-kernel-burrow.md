@@ -436,7 +436,8 @@ survivor by the private images and shared anonymous Burrows it maps.
 `BURROW_TYPE_WATERHOLE` is the memory behind an open file ([[sub-kernel-waterhole]]): the
 sparse pagemap with every page installed at creation, nodes charged to the pool alone, no
 payer. `burrow_map_waterhole` is its only way into a space. It installs every leaf in the
-hold that inserts the VMA, marks it `VMA_FLAG_SHARED_IN` and charges the whole object, so
+hold that inserts the VMA, 128 at a time (`mmu_install_user_run`, [[sub-kernel-mmu]]), marks it
+`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_waterhole_map`), so
 nothing is charged or allocated at a touch. `futex_id` names it and an ANON_SHARED Burrow to a
 futex ([[sub-kernel-torpor]]): a counter's next value, set while the creator's reference is
 the only one, never used again. It is not `shared_out`'s, which is set on a Burrow in use.

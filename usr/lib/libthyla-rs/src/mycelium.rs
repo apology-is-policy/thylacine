@@ -34,7 +34,9 @@ fn narrowed(from: &Handle, rights: Rights) -> Result<Handle> {
     owned(unsafe { t_dup(from.raw() as i64, rights.bits()) }, rights)
 }
 
-/// One end of a channel.
+/// One end of a channel. Whether its calls wait (`t_set_nonblock`) is this handle's own:
+/// a copy starts with the same answer, an end that was handed over starts waiting, and
+/// no other holder of the end can change it.
 pub struct Channel {
     handle: Handle,
 }

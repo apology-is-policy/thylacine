@@ -282,7 +282,10 @@ entries now go through one staging buffer around one read or write. Past the buf
 goes round again after each full round, as Linux's blocks until all is sent, and a read does
 so only on a seekable file. The array is walked twice: once to judge it all before anything
 moves, once to move, with every address checked again. A fault while gathering sends nothing
-of that round. Test: `sys_hypha.vectored_call_is_one_transfer`.
+of that round. Entries may overlap, so the total says nothing about the memory behind it, and a
+syscall is not preempted: the total is cut at 128 MiB (`VIV_IOV_TOTAL_MAX`; Linux cuts at
+`MAX_RW_COUNT`), and between rounds the call yields and stops for a death. A call of one round
+yields nowhere. Tests: `sys_hypha.vectored_call_is_one_transfer`, `long_vectored_call_ends`.
 
 `F_DUPFD_CLOEXEC(fd, min)` is the third and the sharpest on authority:
 SYS_DUP's second argument is a **rights mask**, so a renumber would read
