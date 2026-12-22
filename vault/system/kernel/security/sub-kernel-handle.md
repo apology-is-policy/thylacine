@@ -532,6 +532,11 @@ fail after it knows its number: a copy-out of the number (pipe2), a peer
 address copy-out (accept), a socket-table row keyed on the number (socket,
 accept, the dup alias).
 
+Every open and create takes its number the same way, before a server is asked
+(`sys_open_number`, B-3k): POSIX has a refused open make and truncate nothing, and
+a full table is a refusal. Until then the file was created or emptied first and
+EMFILE answered after. Witness: `stalk.open_full_table_is_emfile`.
+
 - `handle_reserve(p, from)` takes the lowest free index at or above `from`.
 - `handle_install_reserved` fills it and cannot fail. A bad argument, or a
   slot that is not reserved, is a kernel bug and extincts: no other path

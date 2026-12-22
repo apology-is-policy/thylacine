@@ -3498,6 +3498,7 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
         return -T_E_LOOP;
     }
 
+    hidx_t fd = -1;
     if (!(omode_raw & SYS_WALK_OPEN_OPATH)) {
         // A-2d: R and/or W permission on the walked target per the open mode
         // (OREAD->R, OWRITE->W, ORDWR->R|W, OEXEC->X; OTRUNC adds W). O_PATH is
@@ -3515,6 +3516,9 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
                 return -T_E_ACCES;   // #80: the target denies this access mode
             }
         }
+        // The number first: a refused open truncates nothing (sys_open_number).
+        fd = handle_reserve(p, 0);
+        if (fd < 0)                                  { spoor_clunk(nc); return fd; }
         // Issue the open. Dev.open returns EITHER nc opened in place (dev9p /
         // devramfs: state mutated -- COPEN, mode/offset reset, qid refreshed)
         // OR a DIFFERENT owned Spoor that REPLACES nc (devsrv open=connect on a
@@ -3533,6 +3537,7 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
         u32 omode_dev = (u32)(omode_raw & ~(u64)SYS_WALK_OPEN_NOFOLLOW);
         struct Spoor *opened = nc->dev->open(nc, (int)omode_dev);
         if (!opened) {
+            handle_unreserve(p, fd);
             // Read before clunk frees the private error. dev9p carries the
             // server's ecode, devsrv a refused connect (T_E_ACCES); every other
             // Dev has no channel and retains EIO.
@@ -3580,7 +3585,11 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     } else {
         r = rights_for_omode((u32)omode_raw) | RIGHT_TRANSFER;
     }
-    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, r, nc);
+    if (fd >= 0) {
+        handle_install_reserved(p, fd, KOBJ_SPOOR, r, nc, false);
+        return (s64)fd;
+    }
+    fd = handle_alloc(p, KOBJ_SPOOR, r, nc);
     if (fd < 0) {
         spoor_clunk(nc);
         return fd;
@@ -4351,7 +4360,31 @@ struct sys_open_finish {
     bool           cloexec;
     bool           dir_required;
     struct Spoor **keep;
+    bool           reserved;     // `fd` holds the number to install at
+    hidx_t         fd;
 };
+
+// The number the call will answer, taken before any server is asked: a refused open
+// makes and truncates nothing (POSIX), and a full table is a refusal. `mine` becomes
+// `how` with the number in it. 1 when the caller owns the number now and ends with
+// sys_open_number_end, 0 when there is none of its own (kept Spoor, or an outer core
+// took it), else -T_E_MFILE.
+static s64 sys_open_number(struct Proc *p, const struct sys_open_finish *how,
+                           struct sys_open_finish *mine) {
+    *mine = how ? *how : (struct sys_open_finish){ .fd = -1 };
+    if (mine->keep || mine->reserved)                return 0;
+    hidx_t fd = handle_reserve(p, 0);
+    if (fd < 0)                                      return fd;
+    mine->reserved = true;
+    mine->fd       = fd;
+    return 1;
+}
+
+static s64 sys_open_number_end(struct Proc *p, const struct sys_open_finish *mine,
+                               s64 own, s64 rc) {
+    if (own > 0 && rc < 0) handle_unreserve(p, mine->fd);
+    return rc;
+}
 
 // Consumes `sp`. Returns the descriptor, 0 when kept, else the refusal.
 static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
@@ -4364,6 +4397,10 @@ static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
         *how->keep = sp;
         return 0;
     }
+    if (how && how->reserved) {
+        handle_install_reserved(p, how->fd, KOBJ_SPOOR, r, sp, how->cloexec);
+        return (s64)how->fd;
+    }
     hidx_t fd = handle_alloc_cloexec(p, KOBJ_SPOOR, r, sp, how && how->cloexec);
     if (fd < 0) {
         spoor_clunk(sp);
@@ -4375,12 +4412,15 @@ static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
 static s64 sys_open_kpath_how(struct Proc *p, u64 start_fd_raw,
                               const char *kpath, u64 klen, u64 omode_raw,
                               const struct sys_open_finish *how) {
+    struct sys_open_finish mine;
+    s64 own = sys_open_number(p, how, &mine);
+    if (own < 0) return own;
     struct Spoor *quarry;
     rights_t r;
     s64 rc = sys_resolve_kpath_for_proc(p, start_fd_raw, kpath, klen, omode_raw,
                                         &quarry, &r);
-    if (rc < 0) return rc;
-    return sys_open_finish(p, quarry, r, how);
+    if (rc >= 0) rc = sys_open_finish(p, quarry, r, &mine);
+    return sys_open_number_end(p, &mine, own, rc);
 }
 
 static s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
@@ -4538,6 +4578,10 @@ static s64 sys_walk_create_handler(u64 parent_fd_raw, u64 name_va,
                                           name_len_raw, omode_raw, perm_raw);
 }
 
+static bool spoor_is_srv_registry(const struct Spoor *c) {
+    return c->dc == 's' && c->aux && *(const u64 *)c->aux == SRV_REGISTRY_MAGIC;
+}
+
 // Inner -- testable without a live EL0 thread (a kernel name, no user buffer);
 // the handler thins to the name copy + this, as sys_open_create_kpath_for_proc.
 // `kname` is NUL-terminated at klen (dev9p's create scans for the NUL). The
@@ -4592,8 +4636,16 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
         src = cm;
     }
 
-    return spoor_create_install(p, src, kname, klen,
-                                omode_raw, perm, /*srv_post_ok=*/true, NULL);
+    // A service post answers a listener, whose number devsrv takes.
+    struct sys_open_finish mine = { .fd = -1 };
+    s64 own = 0;
+    if (!spoor_is_srv_registry(src)) {
+        own = sys_open_number(p, NULL, &mine);
+        if (own < 0)                                { spoor_clunk(src); return own; }
+    }
+    s64 rc = spoor_create_install(p, src, kname, klen,
+                                  omode_raw, perm, /*srv_post_ok=*/true, &mine);
+    return sys_open_number_end(p, &mine, own, rc);
 }
 
 // DMSRVCAPE only beside DMSRVBYTE: a byte-mode attacher holds the raw
@@ -4680,8 +4732,7 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
     // 9P-mode; DMSRVBULK selects the ring class, DMSRVCAPE the identity cape and
     // DMSRVREMOTE the remote declaration. No other perm bit is meaningful for a
     // service post.
-    if (src->dc == 's' && src->aux &&
-        *(const u64 *)src->aux == SRV_REGISTRY_MAGIC) {
+    if (spoor_is_srv_registry(src)) {
         // #50: only the fd-based SYS_WALK_CREATE may post a service. A
         // path-based create whose parent resolved to a /srv registry answers
         // OPNOTSUPP loudly -- the KObj_Srv listener is a different handle
@@ -5035,6 +5086,10 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
         return leaf_err;
     }
 
+    struct sys_open_finish mine;
+    s64 own = sys_open_number(p, how, &mine);
+    if (own < 0)                                  { spoor_clunk(start); return own; }
+
     s64 rc;
     if (excl || isdir) {
         // Exclusive create (and mkdir, which IS the exclusive arm with
@@ -5045,9 +5100,9 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
                                     leaf_scratch, leaf_len,
                                     omode_raw & ~(u64)(SYS_WALK_OPEN_OEXCL |
                                                        SYS_WALK_OPEN_OTRUNC),
-                                    perm, how);
+                                    perm, &mine);
         spoor_clunk(start);
-        return rc;
+        return sys_open_number_end(p, &mine, own, rc);
     }
 
     // Plain create: open-first (the common existing-file case pays one RPC;
@@ -5056,14 +5111,14 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     // error — the Plan 9 namec(Acreate) / Linux v9fs idiom.
     for (int attempt = 0; ; attempt++) {
         rc = sys_open_kpath_how(p, start_fd_raw, rpath, rlen,
-                                omode_raw & ~(u64)SYS_WALK_OPEN_OEXCL, how);
+                                omode_raw & ~(u64)SYS_WALK_OPEN_OEXCL, &mine);
         if (rc >= 0 || rc != -(s64)T_E_NOENT) break;
 
         rc = open_create_try_create(p, start, rpath, leaf_start,
                                     leaf_scratch, leaf_len,
                                     omode_raw & ~(u64)(SYS_WALK_OPEN_OEXCL |
                                                        SYS_WALK_OPEN_OTRUNC),
-                                    perm, how);
+                                    perm, &mine);
         if (rc >= 0 || rc != -(s64)T_E_EXIST) break;
         // Twice "not there" from the open and "exists" from the create: the
         // name is a link to nothing (a create never follows one). A plain
@@ -5071,7 +5126,7 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
         if (attempt >= 1) { rc = -(s64)T_E_NOENT; break; }
     }
     spoor_clunk(start);
-    return rc;
+    return sys_open_number_end(p, &mine, own, rc);
 }
 
 static s64 sys_open_create_handler(u64 start_fd_raw, u64 path_va,

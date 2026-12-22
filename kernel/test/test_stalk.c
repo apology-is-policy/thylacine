@@ -463,7 +463,9 @@ static struct Walkqid *fix_walk_attrs(struct Spoor *c, struct Spoor *nc,
     return wq;
 }
 
+static int g_fix_open_calls;
 static struct Spoor *fix_open(struct Spoor *c, int omode) {
+    g_fix_open_calls++;
     g_fix_open_intr = current_thread()->note_interruptible;
     if (!c) return NULL;
     c->flag |= COPEN;
@@ -5659,10 +5661,12 @@ void test_stalk_open_full_table_is_emfile(void) {
         filled++;
     }
     u64 i0   = handle_table_installs(p);
+    int o0   = g_fix_open_calls;
     s64 op   = sys_open_finish_for_test(p, "/a", 2, 0, false, 0, false, false, NULL);
     s64 cr   = sys_open_finish_for_test(p, "/a/full", 7, 1 /*OWRITE*/, true,
                                         0644, false, false, NULL);
     u64 i_no = handle_table_installs(p) - i0;
+    int opens = g_fix_open_calls - o0, creates = g_fix_create_calls;
     int freed = handle_close(p, g_stalk_full_last);
     s64 again = freed == 0 ? sys_open_finish_for_test(p, "/a", 2, 0, false, 0, false, false, NULL)
                            : -1;
@@ -5673,6 +5677,8 @@ void test_stalk_open_full_table_is_emfile(void) {
     TEST_EXPECT_EQ(op, -(s64)T_E_MFILE, "an open on a full table answers EMFILE");
     TEST_EXPECT_EQ(cr, -(s64)T_E_MFILE, "a create on a full table answers EMFILE");
     TEST_EXPECT_EQ(i_no, (u64)0, "and neither installed anything");
+    TEST_EXPECT_EQ(opens, 0, "nor was the device asked to open, which could truncate");
+    TEST_EXPECT_EQ(creates, 0, "nor to create");
     TEST_EXPECT_EQ(freed, 0, "control: one slot freed");
     TEST_EXPECT_EQ(again, (s64)g_stalk_full_last, "control: the open installs there");
 }
