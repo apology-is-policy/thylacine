@@ -23,6 +23,18 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 23:16Z-23:42Z): what the planted faults had to say, and a comma inside braces
+
+- **252 of 1,869 planted faults changed nothing any test saw.** Each was read. Many stood in conditions that no valid C can tell apart, and those are gone: a pointer beside a comparison or a minus reads nothing whatever else stands
+  there, by precedence, so two tables went with them. The others were real conditions with no test, 65 new rows. One of those guarded `&sv->n->a`, which loads a pointer from the device: refused all along, with nothing to say so if it stopped.
+- **Two families passed in silence (S29-339, S29-340, four forms).** The preprocessor splits a macro's arguments at commas inside braces, not only outside: with `#define M(a, b) a[1], b`, `M((struct t){ gp, 1 })` reads `gp[1]`. The reader stopped
+  its search for a macro at the brace. And GNU's `#define V(args...) args` hides a comma, so a list could declare a pointer unseen. The kernel has no such macro; it is refused.
+- **A fuzzer for that family, and a mistake with it.** It wraps slices of valid C in macros that split at commas. I started a second run on kora before the first had ended: they mixed two drafts and broke the one-at-a-time rule there. The
+  numbers are thrown away, and a run now starts through a script that refuses while another of mine is going. Its control on the older draft has not yet found the hole it was written for, so it proves nothing so far.
+- **Ready for the machine's turn:** a script that builds the kernel once with the eight edited files, boots the suite under both interrupt controllers, and plants seven faults, one for each new or rewritten check. The gate's documents are redrafted
+  too: the audit row falls from 61,573 characters to 3,869, the gate's section from 240 lines to 22.
+- **Where it stands:** 781 lines without the self-test, 975 with it. On kora clang agrees with its 482 texts and 39 trees. The faults over this version are running. No review has read it, nothing is installed, and the kernel edits have not run.
+
 ## 2026-12-22 (corona, 22:47Z-23:15Z): fourteen more silent forms, all by rereading, and the macro rules replaced by one
 
 - **The planted faults pointed, and reading found.** Of the first 1,080 faults 336 stayed alive. Going through them line by line made me ask of each arm that says "reads nothing" how its answer could be wrong, and five families were (S29-334 to
