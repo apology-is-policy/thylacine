@@ -3021,6 +3021,13 @@ is a bounded client loop.** There is no third idiom.
    - `renameat`(38) + `renameat2`(276, flags==0 only): two parent splits →
      the native rename mechanics (Linux replace-existing atomicity IS
      `SYS_RENAME`'s documented contract — 1:1).
+   - **(2026-12-22, vote 216)** The three shells share the native whole-path
+     form (`SYS_NAME_IS_PATH`, IDENTITY-DESIGN 9.3.1): one parent resolver, one
+     table of answers for the last component. They answered `EINVAL` for every
+     `.`, `..` and root, and `ENOTDIR` for every rename with an ending `/`,
+     where Linux has `EISDIR` / `EBUSY` / `ENOTEMPTY` and allows a directory's
+     `rename("d/", "e")`; now they answer as Linux does, but for `rmdir("..")`
+     (`EEXIST`).
 
 **Documented degradations (loud or cosmetic, none silent-wrong):**
 - A **dangling** final symlink + `O_CREAT` answers EEXIST where Linux creates
