@@ -1,6 +1,7 @@
 # How confined processes talk: hyphae, waterholes, and handing them over
 
-Status: DRAFT for the operator's third round of votes. Nothing here is built.
+Status: RATIFIED by the operator on 2026-12-22, in twelve votes (section 1). Nothing here is
+built yet.
 Owner: leda. Work item: Boosty B-4 (`docs/browser-status.md`), handoff 067.
 Base: `main` at `b21eef8f1`, 2026-12-22.
 
@@ -20,11 +21,12 @@ Voted by the operator on 2026-12-22:
 | 3 | I-4 and ARCH section 18 | A handle crosses between processes **only at birth, or by offer and claim**. No call can put a handle into another process. 9P stays the way to publish a service |
 | 4 | A second user in this arc | A **confined image decoder**: `view`'s decoding, with only its input and one channel |
 | 5 | System calls | Four, one number each, and one flag on `SYS_BURROW_MAP_FILE` |
-| 6 | The text of I-4 | As written in section 7, as one invariant |
+| 6, 11 | The text of I-4 | As written in section 7, as one invariant. Vote 11 corrected the first text after review |
 | 7 | How a confined child gets an empty namespace | It is **born** with it: a new tail on the spawn record |
 | 8 | Names | A channel is a **hypha** and a memory object is a **waterhole**, in the kernel and the architecture. In the library they are `Channel` and `Memory` |
+| 9, 11 | When an unclaimed offer ends | When it is claimed or dropped, when the process that made it closes its end or exits, or when the receiving end closes (6.1) |
+| 10, 12 | The interim limit | A process pays in full for what it holds, up to 128 MiB or its own page budget, whichever is less (section 9) |
 
-Section 13 lists what is still to vote.
 
 A hypha is one thread of a mycelium, and connects two ends. A waterhole is where
 different animals share the same water. "Channel" was already taken several times over
@@ -142,7 +144,7 @@ The missing identity is intended. The chrome makes a hypha for one tab and gives
 one end to the network process, saying which tab it is. From then on the hypha
 is the identity, as with seL4's badges. A program that needs the kernel to say who
 is connecting uses a `/srv` service, which does that and forbids handing the
-connection on for the same reason.
+connection on for the same reason (section 12 names the one gap in that).
 
 ### 4.1 Signals and semaphores
 
@@ -224,19 +226,28 @@ with the rights to pass on. The sender keeps its own handles.
 | Rights | Offered at most what the sender holds, claimed at most what was offered (I-6) |
 | Accepting | For each file the receiver states the kinds, the largest size and the least rights it accepts. On a mismatch the claim fails, reports what is there, and nothing has changed |
 | All or nothing | A group is claimed whole. Table slots and limits are reserved first; if one fails, nothing has moved |
-| Dropping | Either side can drop an unclaimed offer: the sender if its message could not be sent, the receiver if it does not want it |
-| Once | A number is claimed once and never used again on that hypha |
+| Dropping | Either side can drop an unclaimed offer: the sender if its message could not be sent, the receiver if it does not want it. Closing your end drops everything you offered on it |
+| Once | A number is claimed once and never used again on that hypha. An end can have several holders, in one process or more; if two claim at once, one gets the group and the other an error |
 | Limit | 1024 files unclaimed for each direction. Beyond it the offer fails with `EAGAIN`. Their size is bounded by what the sender may hold (section 9) |
-| Order | An offer is claimable from the moment `SYS_OFFER` returns, so a number in a message is good unless the offer was dropped or its sender has exited |
+| Order | An offer is claimable from the moment `SYS_OFFER` returns, so a number in a message is good unless the offer has ended |
 
-### 6.1 When the sender has gone
+### 6.1 When an offer ends
 
-**An offer ends when the process that made it exits.** Closing the end does not end it,
-only exit does. Messages already sent stay readable, so a receiver can meet a message
-whose claim fails. It has to handle a failed claim in any case.
+A waiting offer ends in exactly one of these ways:
 
-A process that sends something and then wants to exit waits until it was taken. The
-usual way is to read its own end until the other side closes it or answers.
+- a holder of the other end claims it;
+- either side drops it;
+- the process that made it closes its last handle to its end, or exits;
+- the receiving end closes for the last time.
+
+So closing an end takes back whatever was offered on it and not yet claimed. Without that,
+a chrome that closed its end to a bad tab would go on paying for offers it could no longer
+reach. At exit, a process's offers end before its parent can see that it has exited, so a
+parent that waits for a child never finds one still waiting.
+
+Messages already sent stay readable, so a receiver can meet a message whose claim fails.
+It has to handle a failed claim in any case. A sender keeps its end open until its offer
+was taken. The usual way is to read that end until the other side answers or closes.
 
 The other answer, letting offers outlive the sender, is friendlier: write and exit. It
 was the first draft's choice, and it fails on the question of who pays. After the exit
@@ -254,9 +265,6 @@ stop it (corona's review). Two ways to pay for it were considered:
 Starting strict keeps the choice open. When accounts enforce limits (MM-2), offers can
 be allowed to outlive their sender, and no program that waits will notice. The other
 direction would break programs. Weft's shares already end with their owner.
-
-When the receiving end closes for the last time, everything still offered to it is
-released.
 
 ### 6.2 Hyphae sent into each other
 
@@ -285,26 +293,39 @@ hypha end. Memory cannot. Loom rings can, and never cross (I-5).
 
 ### 6.3 Which devices may ever be allowed
 
-A device may opt in only if **its last close never waits for another process**.
-Whoever drops the last reference runs the close, and that can be an innocent
-receiver. Hypha ends and waterholes pass. Files served over 9P do not, because
-closing one sends a message to its server; they can be admitted only once that close
-is moved off the closing process. A 9P file whose session runs over a hypha would also break 6.2.
+A device may opt in only if **both** of these hold:
+
+1. **Its last close never waits for another process.** Whoever drops the last reference
+   runs the close, and that can be an innocent receiver.
+2. **The open file reaches nothing but itself.** After it has crossed, it must not lead to
+   anything the receiver could not otherwise reach, or outlive an authority it was
+   opened under.
+
+Hypha ends and waterholes pass both. A file served over 9P fails both. Closing one sends
+a message to its server. A directory would let a confined receiver walk from it, outside
+its own root (I-28), and a file opened under a legate would outlive the legate's scope in
+another process (I-25). Moving the 9P close off the closing process would therefore not be
+enough to admit them. A 9P file whose session runs over a hypha would also break 6.2.
+
+Letting another device opt in is a change to an audit-trigger surface.
 
 ## 7. The rule in the architecture
 
-The new text of I-4 (vote 6), replacing "Handles transfer between processes only via 9P
+The new text of I-4 (vote 11), replacing "Handles transfer between processes only via 9P
 sessions":
 
-> A handle crosses between processes only (a) at birth, when spawn or fork gives it
-> to a child, or (b) by offer and claim: one side offers it on a connection it holds,
-> and the process at the other side claims it. No call places a handle in another
-> process's table. Only devices that opt in may be offered; hardware, Loom and account
-> handles never are (I-5). A waiting offer holds exactly one reference, released
-> exactly once by a claim or a drop, and no set of waiting offers keeps itself alive.
+> A handle crosses between processes only (a) at birth, when spawn or fork gives it to a
+> child, or (b) by offer and claim: a process offers it on a connection it holds, and a
+> holder of the other end claims it. No call places a handle in another process's table.
+> Only devices that opt in may be offered; hardware, Loom and account handles never are
+> (I-5). A waiting offer holds exactly one reference, released exactly once: by a claim, by
+> a drop, when the process that made it closes its end or exits, or when the receiving end
+> closes. No set of waiting offers keeps itself alive.
 
 Changes that follow:
 
+- The same rule stood in VISION (its own I-4), NOVEL (angle 2, which called it
+  "non-negotiable", and the Mycelium entry) and COMPARISON. They change with it.
 - ARCH 18.1's "subordination invariant" becomes the rule in section 2: 9P publishes,
   hyphae connect parties that already met. 18.6 (a handle on a `Twrite`), never
   built, is replaced by offer and claim. The table in 18.2 says a waterhole is a
@@ -332,12 +353,13 @@ The content process is assumed to be compromised. What it can do through a hypha
 | Hand over memory that faults when touched | Impossible: all pages exist, and mapping builds the page tables |
 | Keep the chrome's memory for ever | It can keep what it was given until it exits or is killed. Killing it releases everything |
 | Send hyphae into each other | Refused with `ELOOP` |
-| Die halfway | The messages already sent are readable, then 0. A message is never half there. Offers not yet claimed are gone, and claiming one fails |
+| Die halfway | The messages already sent are readable, then 0. A message is never half there. Offers not yet claimed have ended, and claiming one fails |
 
 ### Taking authority back
 
 Closing an end stops the hypha at once in both directions: nothing more can be sent,
-offered or claimed by the other side. It does not take back what was already claimed.
+offered or claimed by the other side, and what this side had offered is withdrawn. It
+does not take back what was already claimed.
 Memory that a process has mapped stays mapped until it unmaps it or exits (I-7).
 Tearing it away would crash an honest process that is reading it, which is Genode's
 weakness here. To be sure, kill the process; the chrome is its parent and can.
@@ -355,12 +377,13 @@ holds an object while it has a handle to it or an unclaimed offer of it.**
 |---|---|
 | What counts | A waterhole: its size. An end of a hypha: the queue that end reads from |
 | How often | Once for each object and process, however many handles and offers it has |
-| Limit | 128 MiB held by one process. Trusted system processes are exempt, as from the other limits |
+| Limit | 128 MiB held by one process, or its own `page_budget` if that is smaller. The default budget is the whole memory pool, so ordinary programs see 128 MiB; without this rule a helper given 16 MiB could hold 128, and so could each of its children. Trusted system processes are exempt, as from the other limits |
 | Where the count lives | On the process, beside its handle table. Not on the address space, because `exec` replaces that and keeps the handles |
 | Offering | Costs nothing extra while the sender keeps its handle. If it closes the handle, the offer keeps the object counted |
 | Claiming | The receiver is counted first, then the sender is released. If the receiver has no room the claim fails and nothing has moved |
 | A child at birth | Is counted for what it is given. If that does not fit, the spawn fails |
 | Mapping | Counts the whole object against the existing shared-in limit, also 128 MiB, for each mapping. It is separate, because that limit also covers display surfaces: held handles must not be able to stop a program from showing its windows |
+| Closing an end | Withdraws what the process offered on it (6.1), so nobody pays for an offer they can no longer take back |
 | Exit | Everything the process holds or has offered is released |
 
 So every byte is counted against at least one living process at every moment: a holder,
@@ -383,7 +406,8 @@ changed".
 
 This follows corona's review of the first draft (2026-12-22), which found that charging
 on touch would crash a receiver, that counting every handle made large objects
-impossible to offer, and that a count on the address space is lost at `exec`. Each was
+impossible to offer, and that a count on the address space is lost at `exec`. A second
+review found the offer nobody could take back and the budget nobody counted. Each was
 checked in the code.
 
 ## 10. A child that can name nothing
@@ -428,8 +452,9 @@ all in one process with the user's whole namespace. It becomes two:
   for reading. Output: one hypha. It sends the size, and offers a waterhole with
   the pixels. Then it reads its end until `view` closes the other, and exits (6.1).
 
-`view` checks the size against its budget *before* it claims, by stating the largest
-size it accepts. Its commands and what they print do not change, so `lantern` and the
+`view` starts it with a page budget that covers the decoder's own work and the largest
+picture allowed. It checks the size *before* it claims, by stating the largest size it
+accepts. Its commands and what they print do not change, so `lantern` and the
 shell notice nothing. This is an amendment to HALCYON 14.7 (I-47): the decode moves
 one process further from the user's files.
 
@@ -444,7 +469,7 @@ message cannot be sent.
 | Call | How |
 |---|---|
 | `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A hypha. Each message carries a small header with the offer's number |
-| `sendmsg`, `recvmsg`, `SCM_RIGHTS` | On such a pair. A descriptor of another kind is refused at send |
+| `sendmsg`, `recvmsg`, `SCM_RIGHTS` | On such a pair. A descriptor of another kind is refused at send. A program that sends one and closes the socket at once can lose it (6.1), unlike on Linux |
 | `memfd_create`, one `ftruncate`, `mmap(MAP_SHARED)` | A waterhole. A second size change fails |
 | Process-shared mutexes and semaphores | Work in a waterhole, on section 4.2's key |
 
@@ -483,23 +508,22 @@ right; offering a device that has not opted in; claiming from the wrong end, twi
 after a drop; claiming with the wrong kind, too large, or too few rights; writing, mapping
 or raising a read-only object; mapping one executable; changing the size twice; using an
 end after the other is closed; a peer that dies while the other waits; a loop of one, two
-and nine; an offer whose sender exits; holding across `exec`; touching every page of a
+and nine; an offer whose sender closes its end, and one whose sender exits, seen by a
+parent that waited; two holders claiming one number at once; a map that runs out of memory
+partway, with the count, the mapping and the tables all given back; holding across `exec`; touching every page of a
 waterhole in a process whose own page limit is used up; each limit, at the limit and one
 past it.
+
+One defect in the same code is fixed on the way: spawn lets a parent pass a `/srv` connection
+to a child, which `dup` and fork refuse and `specs/handles.tla` says cannot happen (OPEN-BUGS
+2026-12-22). Spawn will ask the same predicate.
 
 Files touched and their audit rows: `kernel/handle.c`, `kernel/syscall.c`,
 `kernel/burrow.c`, `kernel/torpor.c`, `kernel/territory.c`, and two new devices.
 `kernel/weft.c` and `kernel/srvconn.c` are not touched. Corona is told before
 `burrow.c` is.
 
-## 13. Still to vote
-
-| # | Question | Recommendation |
-|---|---|---|
-| 9 | Does an unclaimed offer end when its sender exits (6.1)? | Yes, until MM-2 can pay for it |
-| 10 | The interim limit: each process pays in full for what it holds, up to 128 MiB, beside the existing 128 MiB for mappings (9) | As described. It adds one line to I-32 |
-
-## 14. What was considered and left out
+## 13. What was considered and left out
 
 - **Handles inside messages**: voted against, section 3.3.
 - **All of Mycelium now**: the browser would wait for a naming design and for five

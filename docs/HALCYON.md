@@ -1544,6 +1544,15 @@ both from the ratifying dialogue:
   lives on the (B) side, where the app MAPS a compositor-shared buffer exactly like
   DOSBox (map is uncapped).
 
+**Amended 2026-12-22 (operator vote, `dec-2026-12-22-b4-hypha-waterhole`; lands with
+B-4, not yet built).** The decode moves one process further from the user's files.
+`view` opens the picture and starts **`view-decode`**, which is born with no root and no
+capabilities and holds only the open picture and one hypha. It returns the raster in a
+waterhole. `view` states the largest size it accepts before it claims, then places the
+raster as below; it no longer interprets a byte of the picture. The commands, what they
+print and halcyond's side do not change. Today `view` still decodes in its own process,
+with the user's whole namespace. Design: `docs/BROWSER-IPC-DESIGN.md` 10.1.
+
 **14.7.1 Data flow.**
 
 ```

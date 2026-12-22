@@ -114,7 +114,8 @@ and shared memory. Neither is a porting detail; both are kernel design.
 `docs/NOVEL.md` already names the second one. **Mycelium** -- a native
 channel with handle passing, the positive path of I-4 -- was parked on
 2026-08-31 because "neither Mycelium nor AF_UNIX has a forcing near-term
-driver." A multi-process browser is that driver.
+driver." A multi-process browser is that driver. (Its first piece was designed and
+voted on 2026-12-22: `docs/BROWSER-IPC-DESIGN.md`.)
 
 ---
 
@@ -426,6 +427,10 @@ audit that added the gate, and it is scripture. Both engines isolate the
 platform half cleanly (`Platform/IPC` + `SharedMemory` in WebKit; a fourth
 `Transport` beside the Mach one in Ladybird), so we implement *our* primitive
 and not an emulation of `SCM_RIGHTS`.
+
+Decided 2026-12-22: (ii), its first piece, for every program and not only the browser. The
+channel is called a hypha and the shared memory a waterhole; either crosses by offer and
+claim. `docs/BROWSER-IPC-DESIGN.md` is the design; Weft is not touched.
 
 **P3. The C libraries.** ICU, FreeType, HarfBuzz, sqlite, libxml2, libpng,
 libjpeg-turbo, libwebp, libpsl, and for WebKit and Ladybird **curl and
@@ -794,7 +799,7 @@ What remains is still a reachable network stack, a reachable filesystem root
 and a syscall table to probe. Thylacine is **constructive**: a Proc can name
 only what was bound into its namespace (I-1, I-28), holds only the
 capabilities it was spawned with (I-2), and cannot receive a handle except
-over a session someone gave it (I-4).
+at birth, or by claiming one offered on a connection someone gave it (I-4).
 
 So the browser is a set of Procs whose namespaces are built, not filtered:
 
@@ -963,8 +968,9 @@ it after B-5.
 - **O-2** Which WebKit line to track: `main` (where the PlayStation port
   lives) or Igalia's stable branches (which carry the security backports but
   are only tested for GTK and WPE). To be measured at B-5.
-- **O-3** P2: generalise the Weft share gate, or build Mycelium. Its own
-  design document.
+- **O-3** P2: generalise the Weft share gate, or build Mycelium. **RESOLVED
+  2026-12-22: the first piece of Mycelium** (operator vote,
+  `dec-2026-12-22-b4-hypha-waterhole`; `docs/BROWSER-IPC-DESIGN.md`).
 - **O-4** fontconfig: port, or a static-configuration shim. **RESOLVED
   2026-10-14: port it (2.18, libxml2 as its XML parser); fonts live in
   `/lib/font`** (operator vote, `dec-2026-10-14-b3-fontconfig-port`).
