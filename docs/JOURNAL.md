@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 10:37Z-11:14Z): faults that nothing tells, read one by one, led to an old miss and a new false alarm; a control voided sixteen results
+
+- **The old way ran out.** The planted-fault run told few of its last 317 arms: 133 of the first 166 answered came back "nothing tells it". I read those lines and wrote a unit for each I could see a use for: 147 units, each compiled, each compared
+  with the volatile accesses in LLVM's IR. 33 arms fell to them.
+- **S29-296, a real miss, in the installed gate too.** `#define RD reg_t[0]` in a header, `extern volatile u32 *reg_t;` in the file that uses it: no text leg read it, because a word that ends in `_t` was taken for a type. The
+  arm that drops this test changed no answer in 5,263 cases, which is how I came to ask what it was for. Both tests are out; ten forms that read nothing are read now. The clang leg reports it where a build compiles it.
+- **S29-297, mine and new in the draft.** A header's `#define r2 regs`, `#undef r2` in the file, then a plain member of that name: reported, where the installed gate is clean. The stand-in for `r2` had taken over what the
+  macro stood for.
+- **Three conditions were not useless but wrong.** In a macro's compound literal, a test for `;` and one for emptiness made `(struct s){}` and `{ ({ x; }) }` end a statement, and a later local of the list read as the global it
+  hides. A fourth I took out and put back within minutes: without `got`, `__atomic_load_n(&2[p], 0)` would have gone unseen. It has a row.
+- **S29-295 is listed:** a declaration that a macro's body makes whole hides no name. A false alarm, on the safe side, and no kernel file does it.
+- **A search did worse than reading.** A program that changed known cases a token at a time told one arm of 14 in 14 minutes. Stopped.
+- **A control voided sixteen results.** Faults that only move a report's place need clang's rows. My runner said rows told all 16; then I ran it with no fault planted and it said the same. It had replaced a
+  function whose own test then failed, and named whichever row came last. Repaired, the control passes all 376 rows eight times over, and the sixteen are being run again.
+- **kora (24 cores) is back**, shared with main's model runs by main's word: 8 processes at the lowest priority. The whole self-test takes 40 s there, clang's rows included.
+- **Where it stands.** Nothing installed (gate fin39g), nothing pushed. Draft: whole md5 49651994, code bfb7acd7. Self-test 4,465 cases, 0 failed. Kernel tree 0 errors, 141 s. 4,892 older shapes answer as before; of today's 142 fifteen changed, each
+  as clang says. Planted faults, by rule on the new code: 966, 716 told, 250 to run or to judge, running on kora now.
+
 ## 2026-12-22 (corona, 09:38Z-10:33Z): two of the draft's new readings had four more faults; the slow tests were waiting for the disk
 
 - **The self-test had not been slow, it had been waiting.** Four workers got 4% of a processor each on a machine half idle. A sample of one showed it in `open`, `write` and `unlink`: each case plants a small tree, and
