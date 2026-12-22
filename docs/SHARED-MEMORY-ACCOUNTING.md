@@ -587,9 +587,12 @@ pool, whatever the query showed. This is cgroup v2's model, where `memory.max` a
 `memory.current` report no machine figure. The counter behind account incarnations stays a
 small machine-wide channel either way.
 
-Not settled here: whether `ALLOCATE_FUNDED` returns a `KOBJ_DMA`, a Burrow or either by
-class; and whether a map needs its own operation or `burrow_share_into`'s callers charge
-inside it, section 4's MAP_ACCOUNTED (MM-2).
+**What a funded allocation returns, and where a map is charged.** Operator vote 77,
+November 6. `ALLOCATE_FUNDED` returns a `KOBJ_DMA` only, since every allocation a session
+induces in a service is one; the record's version and size leave room for a Burrow class
+later. Retention is charged inside `burrow_share_into`'s callers. Section 4's
+MAP_ACCOUNTED is not built: a legacy map would pass around an optional operation, and
+section 10 allows no bypass.
 
 ## 14. MM-1 as built
 
