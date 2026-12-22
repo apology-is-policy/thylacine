@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 21:39Z-22:10Z): the new gate gets its self-test, and rereading it found what 15,469 shapes had not
+
+- **What was left unread is read.** 221 shapes held an access on a line with no report, and each goes back to a declaration the gate refuses. About 947 more, which differed in column only, came down to one by the same filter. With
+  the rules that refuse a whole file switched off, 241 shapes would slip through; for every group of them the rule that refuses is the cause, so none of those rules is there by accident.
+- **Two holes the shapes did not hold**, found by reading use_of() arm by arm and asking what could stand beside each "reads nothing": `(reg_t) & p[1]` where a variable hides the type's name, and `SZ(u32) & p[1]` with
+  `#define SZ(t) sizeof(t)`. Both read as a cast of an address, both silent. An `&` after a `)` is refused now; the kernel never writes one before such a pointer, and `(u64)(&p[1])` is still read. The lesson: a corpus made of
+  an old checker's failures knows nothing of a new one's.
+- **A rule taken out, not patched.** The gate followed arrays of volatile objects, but only the first name of a list, only the file that declares them, no array of arrays, no member. Four patches, or none: a census said that following
+  them had never found an access in either tree (5 uses, 0 accesses), and an array declared volatile is ordinary memory. The rule is gone; clang's leg still tells `*(array + 1)`.
+  So 4 of the 15,469 shapes count as silent now: three of that kind, and the one where clang's query is wrong.
+- **Clang's leg lost 53 lines.** It compared chains of macro steps; the gate refuses the macros that needed that. It now counts the source ranges clang prints, which also ends an old false alarm: an access in a `{ .. }` initializer, which clang
+  matches twice. Over the kernel's 271 units, on kora: 73 accesses and 22 declarations, all reported; the 22 are the 22 pinned ones.
+- **The self-test** (wit38/selftest49.py): 296 texts and 34 trees, 6.5 s; the whole checker with it is 1,129 lines, where draft 48 had 8,674. 199 of the texts go through clang, and what clang sees there must be what the gate reports, both
+  ways. It passed at the first full run, which says little, so 2,667 faults are being planted in the checker (o56/mk53.py) on kora, three workers under the memory cap. Not finished at this entry.
+- **Found by the way, S29-329:** kora's clang 23 refuses the kernel for three variables that are written and never read. Two were values a test records and never checks (the mode of a Tsetattr, the type of a lock request), the third a counter
+  with no reader. All three have a check now, in the working tree with the other test edits: compiled, not run.
+- **Nothing is installed.** No review has read this file yet; round 33 comes after the planted faults and a new fuzzer (o56/fz49.py, written, not run against clang yet).
+
 ## 2026-12-22 (corona, 21:33Z-21:37Z): clang has judged every old shape, and that run nearly filled the Mac
 
 - **15,469 shapes, no access the gate misses** (wit38/ck49.py, md5 3a043a4f, 1,047 lines, untracked): 12,648 old ones and 2,821 with their lists of pointers split up. The last real misses were three, of two kinds:
