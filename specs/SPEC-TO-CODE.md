@@ -184,6 +184,8 @@ TLC verdicts at `Procs = {p1, p2}, Paths = {a, b, c}, Spoors = {s1, s2}`:
 | `Mount(p, s, path)` | `kernel/territory.c::mount` (P5-attach-mount) | Idempotent on `(target, source)` equality; bumps `spoor_ref(source)` per new entry. MREPL replaces an existing entry at the same target. |
 | `Unmount(p, s, path)` | `kernel/territory.c::unmount` (P5-attach-mount) | Removes ONE entry per call; drops `spoor_unref(source)`. The impl looks up by `target_path` (first match); the spec quantifies over `s` because at the spec level the entry is a `(path, s)` pair. |
 | `ForkClone(parent, child)` | `kernel/territory.c::territory_clone` (called by `kernel/proc.c::rfork`) | Deep-copies bindings AND mounts; for each cloned mount entry, calls `spoor_ref(source)`. Precondition (spec): child's territory must be in Init state — mirrors the impl's "alloc-then-clone" sequence. |
+| `DropRoot(p)` | `kernel/territory.c::territory_drop_root`, from `proc_confine` (`kernel/proc.c`) on a child nobody can reach yet | The root and every mount go, covered members included, with one reference each. `shed_unmarked_locked` with nothing marked. |
+| `BuggyDropKeepsMounts(p)` | the same function without its shed | The root goes and the mounts stay, so a root the child makes later finds them again. `DropShedsAll`. Test: `spawn_root.no_path_resolves`. |
 | `BuggyBind` / `BuggyMountNoRefbump` / `BuggyUnmountNoRefdrop` / `BuggyDestroyLeak` | (none — bug classes statically prevented by impl discipline) | Each clean action's refcount update is mechanical and inseparable from the table mutation; a caller that bypasses `mount()` / `unmount()` / `territory_clone()` / `territory_unref()` would re-introduce the bug. |
 
 | Spec invariant | Source enforcement |
@@ -401,6 +403,15 @@ been given (audit round 2). The whole set was re-run on 2026-09-28 (thyla-keep,
 about 33 minutes): all twenty-two came out as claimed, the four clean counts
 unchanged, and `territory_buggy_emount` violated `NoMemberAtFile` as claimed
 with no reduction.
+
+**A spawn with no root (2026-12-22, B-4).** `DropRoot` is `territory_drop_root`: the root and every
+mount go, with their references. `territory_buggy_drop_keeps_mounts` lets the mounts stay and fails
+`DropShedsAll`, which every cfg now lists. It is a property of the step and not of a state, because a
+Territory that never had a root may hold mounts, so the script accepts "Action property X is violated"
+beside "Invariant X is violated". Twenty-three cfgs. `DropRoot` reaches no state that an unmount
+and a fresh Territory do not, so the clean counts should stay. *(pending: the whole set runs on
+kora since 17:13Z; so far the new cfg fails as claimed and `territory_cov_alias` is clean with its
+202,800 states.)*
 
 Impl mapping: `EmountOK` -> `sys_mount_for_proc`'s check (`source_dir !=
 point_dir || (!point_dir && !(flags & MREPL))`, `-T_E_NOTDIR`, the lookup's

@@ -45,11 +45,12 @@ territory_buggy_covered_last:CoveredPlacement
 territory_buggy_unmount_orphans_covered:NoOrphanCovered
 territory_buggy_self_mount:NoSelfMount
 territory_buggy_cover_file:NoCoveredFile
-territory_buggy_emount:NoMemberAtFile"
+territory_buggy_emount:NoMemberAtFile
+territory_buggy_drop_keeps_mounts:DropShedsAll"
 
 run() {  # $1 = cfg basename, $2 = workers -> sets RC and LOG
     LOG="$TMP/$1.log"
-    java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers "$2" -deadlock \
+    java ${JAVA_OPTS:-} -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers "$2" -deadlock \
         -metadir "$TMP/$1.meta" -config "$1.cfg" territory.tla > "$LOG" 2>&1
     RC=$?
 }
@@ -67,7 +68,7 @@ done
 
 echo "== clean (must run to completion) =="
 echo "$CLEAN" | while IFS=: read -r cfg want; do
-    run "$cfg" auto
+    run "$cfg" "${WORKERS:-auto}"
     got=$(grep -o '[0-9]* distinct states found' "$LOG" | tail -1 | awk '{print $1}')
     if [ "$RC" -ne 0 ]; then
         echo "FAIL $cfg: rc=$RC (expected 0)"; sed -n '/Error/,+4p' "$LOG" | head -8
@@ -86,8 +87,8 @@ echo "$BUGGY" | while IFS=: read -r cfg want; do
     if [ "$RC" -eq 0 ]; then
         echo "FAIL $cfg: rc=0 -- the counterexample did NOT fire; $want is unguarded"
         : > "$TMP/failed"
-    elif ! grep -q "Invariant $want is violated" "$LOG"; then
-        echo "FAIL $cfg: rc=$RC but not via $want -- got: $(grep -o 'Invariant [A-Za-z]* is violated' "$LOG" | head -1)"
+    elif ! grep -Eq "(Invariant|Action property) $want is violated" "$LOG"; then
+        echo "FAIL $cfg: rc=$RC but not via $want -- got: $(grep -Eo '(Invariant|Action property) [A-Za-z]* is violated' "$LOG" | head -1)"
         : > "$TMP/failed"
     else
         echo "ok   $cfg: rc=$RC, $want violated as claimed"
