@@ -279,7 +279,7 @@ expect {
 lib_check "nothing is cached in ~/.fontconfig" [lib_value fcdot "ls --color=never \$home^/.fontconfig | grep -c cache-"] 0
 # Upstream's thread test exits 0 whatever its lookups found, so the number that
 # found no font is printed here and judged by nobody.
-lib_value fcthr "cat /tmp/muster-fontconfig/test_crbug1004254 | grep -c 'ERROR: No matches found'"
+lib_value fcthr "cat /tmp/muster-fontconfig/test_crbug1004254.1.err | grep -c 'ERROR: No matches found'"
 lib_fc_list fccold /tmp/fc-cold.log
 lib_check "the first lookup scans /lib/font" [lib_atleast [lib_value fcscan1 "grep -c 'Scanning dir /lib/font' /tmp/fc-cold.log"] 1] yes
 lib_check "the first lookup writes one cache file" [lib_value fccf "ls --color=never $fccache | grep -c cache-"] 1
