@@ -1,0 +1,80 @@
+From: Michal Frdlik <noreply@example.invalid>
+Subject: [PATCH] rio_notifier: wake QUIC through a pipe on Thylacine
+
+QUIC wakes a thread that waits in poll() by making a descriptor readable, and
+on Unix that descriptor is one end of a socketpair(). Pouch has none, so a
+QUIC connection used by several blocking threads, or by OpenSSL's own
+assisting thread, could not be made at all. The wakeup is a byte written with
+write() and drained with read(), which a pipe carries as well, and poll()
+takes a pipe here. The loopback TCP pair OpenSSL makes on Windows would need
+the network, which a confined process may not have.
+
+--- a/include/internal/rio_notifier.h
++++ b/include/internal/rio_notifier.h
+@@ -22,10 +22,13 @@
+  */
+ #define RIO_NOTIFIER_METHOD_SOCKET 1
+ #define RIO_NOTIFIER_METHOD_SOCKETPAIR 2
++#define RIO_NOTIFIER_METHOD_PIPE 3
+ 
+ #if !defined(RIO_NOTIFIER_METHOD)
+ #if defined(OPENSSL_SYS_WINDOWS)
+ #define RIO_NOTIFIER_METHOD RIO_NOTIFIER_METHOD_SOCKET
++#elif defined(__thylacine__)
++#define RIO_NOTIFIER_METHOD RIO_NOTIFIER_METHOD_PIPE
+ #elif defined(OPENSSL_SYS_UNIX)
+ #define RIO_NOTIFIER_METHOD RIO_NOTIFIER_METHOD_SOCKETPAIR
+ #else
+--- a/ssl/rio/rio_notifier.c
++++ b/ssl/rio/rio_notifier.c
+@@ -11,7 +11,13 @@
+ #include <openssl/bio.h>
+ #include <openssl/err.h>
+ #include "internal/rio_notifier.h"
++#if RIO_NOTIFIER_METHOD == RIO_NOTIFIER_METHOD_PIPE
++#include <fcntl.h>
++#include <unistd.h>
++#endif
+ 
++#if RIO_NOTIFIER_METHOD != RIO_NOTIFIER_METHOD_PIPE
++
+ /*
+  * Sets a socket as close-on-exec, except that this is a no-op if we are certain
+  * we do not need to do this or the OS does not support the concept.
+@@ -24,6 +30,8 @@
+     return 1;
+ #endif
+ }
++
++#endif
+ 
+ #if defined(OPENSSL_SYS_WINDOWS)
+ 
+@@ -326,6 +334,27 @@
+     return 0;
+ }
+ 
++#elif RIO_NOTIFIER_METHOD == RIO_NOTIFIER_METHOD_PIPE
++
++/*
++ * The wakeup is a byte written with write() and drained with read(), so a pipe
++ * does where poll(2) takes one.
++ */
++int ossl_rio_notifier_init(RIO_NOTIFIER *nfy)
++{
++    int fds[2];
++
++    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) < 0) {
++        ERR_raise_data(ERR_LIB_SYS, get_last_sys_error(),
++            "calling pipe2()");
++        return 0;
++    }
++
++    nfy->rfd = fds[0];
++    nfy->wfd = fds[1];
++    return 1;
++}
++
+ #endif
+ 
+ void ossl_rio_notifier_cleanup(RIO_NOTIFIER *nfy)

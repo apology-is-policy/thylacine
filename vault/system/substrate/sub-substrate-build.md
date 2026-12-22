@@ -32,6 +32,8 @@ code:
   - tools/openssl-onebin.py
   - usr/ports/openssl/patches/0001-armcap-read-the-cpu-features-from-getauxval.patch
   - usr/ports/openssl/patches/0002-rand-unix-seed-from-getrandom.patch
+  - usr/ports/openssl/patches/0003-rio-notifier-wake-quic-through-a-pipe.patch
+  - usr/ports/openssl/patches/0004-test-drbgtest-has-no-fork-on-thylacine.patch
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -953,18 +955,22 @@ builds it alone and `tools/forage.sh sqlite` gathers the zip.
 **OpenSSL (B-3j).** `build_openssl` builds OpenSSL 3.5.10, the long-term
 release line (`[cache.openssl]`, whose sha256 is the one published beside the
 release), by upstream's own `Configure` and Makefile, for the target
-`linux-aarch64` with `no-shared no-module no-dso no-async no-afalgeng`. Two
+`linux-aarch64` with `no-shared no-module no-dso no-async no-afalgeng`. Four
 patches in `usr/ports/openssl` cover what upstream does only on the systems it
-knows. `0001` reads the CPU's features from `getauxval`: elsewhere a
+knows, and what this one lacks. `0001` reads the CPU's features from `getauxval`: elsewhere a
 constructor runs one instruction of each extension and catches the SIGILL,
 which Thylacine delivers to nobody, so on a CPU without one of them every
 program that links libcrypto would die before `main`. `0002` calls
 `getrandom` by an ordinary reference: upstream's weak reference to
 `getentropy` takes nothing out of a static `libc.a`, so OpenSSL would go to
 `/dev/urandom` unasked, and a process that holds `CAP_CSPRNG_READ` but has no
-`/dev` could not be seeded. `/dev/urandom` stays the second source. Both
-patches would be missed by nothing on the build host, so the recipe looks for
-the two references in `libcrypto.a`. The device's paths are compiled in
+`/dev` could not be seeded. `/dev/urandom` stays the second source. `0003`
+wakes QUIC's `poll` through a pipe where upstream takes a `socketpair`
+([[seam-pouch-sendmsg]]): without it a QUIC connection that several blocking
+threads use, or OpenSSL's own assisting thread, cannot be made. `0004` leaves
+the fork test out of `drbgtest`, as no program forks here. Nothing on the build
+host would miss the first three, so the recipe looks for their references
+(`getauxval`, `getrandom`, `pipe2`) in the two archives. The device's paths are compiled in
 (`/etc/ssl`, `/usr/lib`), so the install goes to `build/pouch/openssl/stage/usr`
 through `DESTDIR`.
 

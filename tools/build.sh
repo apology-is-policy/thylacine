@@ -7980,10 +7980,10 @@ build_openssl() {
     [[ -f "$lib/libcrypto.a" && -f "$lib/libssl.a" && -f "$stage/usr/include/openssl/ssl.h" ]] \
         || { echo "==> $name: the install left no libraries or headers under $stage/usr" >&2; exit 1; }
     require_pic "$name" "$lib/libcrypto.a" "$lib/libssl.a"
-    "$LLVM_PREFIX/bin/llvm-nm" "$lib/libcrypto.a" > "$base/symbols" 2>/dev/null
-    for fn in getauxval getrandom; do
+    "$LLVM_PREFIX/bin/llvm-nm" "$lib/libcrypto.a" "$lib/libssl.a" > "$base/symbols" 2>/dev/null
+    for fn in getauxval getrandom pipe2; do
         grep -Eq "^ +U $fn\$" "$base/symbols" \
-            || { echo "==> $name: libcrypto.a does not call $fn: a patch of the port has no effect" >&2; exit 1; }
+            || { echo "==> $name: the libraries do not call $fn: a patch of the port has no effect" >&2; exit 1; }
     done
     "$onebin" --build "$base/build" --recording "$rec" --cc "$cc" --lld "$LLD_PREFIX/bin/ld.lld" \
         --objcopy "$LLVM_PREFIX/bin/llvm-objcopy" --jobs "$jobs" --log "$base/tests.log" \
