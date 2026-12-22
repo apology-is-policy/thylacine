@@ -23,6 +23,21 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 18:37Z-19:11Z): the draft refused the kernel's own macro, and a fuzzer that writes only what is still read
+
+- **A wrong turn, caught by the tree.** Draft 42 of the device-access gate refused `WEFT_SETUP` (kernel/test/test_weft_ring.c:84), a macro the kernel has. My patch 34e wanted a macro of statements to end in
+  its `;`; this one ends in a call, and the use writes the `;`. The last full run over the tree was of draft 38, so four drafts had been stacked on a rule nobody had tried on the kernel. S29-324. The rule is
+  now: such a macro may end in one call, and every use of it stands as a statement with a `;` after it, which all eight uses in the tree already do. The tree run takes 78 s, and every draft gets one now.
+- **The old fuzzers had gone blind.** They write macros in the forms the draft refuses since this afternoon, and a refused net proves nothing. The new one (o56/fzn.py, untracked) writes only forms that are
+  still read: 98 of 100 nets are. The judge is clang's IR, a volatile load or store in a function's code under either configuration.
+- **It found one miss at once, the installed gate's too (S29-325).** `#define S ((gp + 3) + 3)` and then `*S`: the reader of a macro's body took one offset off and stopped. The same sum in the text, or
+  through a second macro, was read. Fixed in one line (patch 34i): what is left after an offset is asked again.
+- **Its control.** On the installed gate the same fuzzer finds 47 misses in 40 s; on draft 44 none in about 3700 nets. Two of its own reports were its own faults: it judged one configuration of two when
+  the `#if` was spelled another way, and it let a macro's local take a name of its argument.
+- **Measured on draft 44** (o56/xb44r.py, md5 9ddbfff9): self-test 4443 of 4443, kernel tree 0 errors, and the draft before it against draft 34 on 9673 older shapes loses no access. 1754 older rows
+  want a refusal now where they wanted a count or nothing; the 88 whose counts changed were read by hand.
+- **Open.** 522 planted faults run on kora. Not frozen, not reviewed (round 33), not installed. About 25 older functions are reached by refused forms alone: they go after the close, as a change of their own.
+
 ## 2026-12-22 (corona, 18:12Z-18:35Z): four holes in the new rules, found by hand before the reviewer
 
 - **What this was.** Draft 38 of the device-access gate refuses the forms the kernel never writes. Before giving it to a reviewer I wrote accesses against the new rules themselves.
