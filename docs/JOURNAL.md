@@ -36,8 +36,13 @@ needed the operator.
     pinned access would have been refused for that. 73 of 76 shapes agree with clang on place and count; the other three are listed gaps.
 - **149 new rows and 6 for the clang leg** (rows39.py): every shape that alone told a fault, and at least one for each finding since S29-273. Nine older faults had lost their line to this round's patches; each has a successor.
 - **The other machine was off.** kora (24 cores) was free on the board and answered on neither address; the lease went back after 18 seconds.
-- **Where it stands.** Nothing installed (gate fin39g), nothing pushed. Draft: whole md5 7884afd3, code ebda8c1c. Its self-test, the comparison over every shape and a run over the kernel tree were running when this was
-  written. None is a result yet. About 500 planted faults are still to be asked of the new lines.
+- **The first whole self-test since 08:25 failed ten rows, and I had written "fixed" before it ran.** Three patches had gone by with only their own shapes asked. The causes: the new reader took a function's
+  prototype (`u32 HA(volatile u32 *);`, before the header that makes HA a macro) for a macro's call; it redefined a name the checker already had; the fix of S29-284 refused a macro named like a plain function; two new
+  rows had lost their header. The whole self-test takes two minutes on a quiet machine. It runs after each patch from now on.
+- **The tenth failure changed from run to run (S29-289).** Two reports came in either order. The stand-ins the draft gives to names are handed out by walking a set, and Python orders a set differently in each run; in a
+  file that uses up the free names, which one is refused would have changed too. The text's order decides now, and the new rows pass under four hash seeds.
+- **Where it stands (09:35Z).** Nothing installed (gate fin39g), nothing pushed. Draft: whole md5 6718ec81, code 8d800248. The draft one patch older ran 4,293 cases with one failure, the order above. On this one the whole
+  self-test, the comparison over every shape and a run over the kernel tree were running when this was written: no result yet. About 500 planted faults are still to be asked of the new lines.
 
 ## 2026-12-22 (corona, 08:27Z-09:01): reading 280 untold faults; a condition that looked dead was not; the draft could hang
 
