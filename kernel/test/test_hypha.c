@@ -1144,6 +1144,21 @@ static s64 hv_call(u64 linux_nr, hidx_t fd, u64 u, u32 count) {
     return hs_call(linux_nr, (u64)fd, u + HV_ARRAY, count);
 }
 
+// A read that always fills what it is given. With `seekable` unset it stands for a
+// file that can make its reader wait, and a second read of it might never return.
+static u32 g_hv_reads;
+static long hv_dev_read(struct Spoor *c, void *buf, long n, s64 off) {
+    (void)c; (void)off;
+    g_hv_reads++;
+    for (long i = 0; i < n; i++) ((u8 *)buf)[i] = (u8)g_hv_reads;
+    return n;
+}
+static int hv_dev_close(struct Spoor *c) { (void)c; return 0; }
+static struct Dev g_hv_dev[2] = {
+    { .dc = 'h', .name = "waits", .read = hv_dev_read, .close = hv_dev_close },
+    { .dc = 'h', .name = "seeks", .read = hv_dev_read, .close = hv_dev_close, .seekable = true },
+};
+
 static void hv_child(void *arg) {
     (void)arg;
     struct Proc *self = current_thread()->proc;
@@ -1214,6 +1229,39 @@ static void hv_child(void *arg) {
     hs_note(hv_call(VIV_LINUX_WRITEV, wr, u, 1));               // 22
     hs_note(hs_call(VIV_LINUX_READV, (u64)rd, u, VIV_UIO_MAXIOV + 1)); // 23
 
+    // No kernel buffer for more than 4 KiB: a message is refused, never cut.
+    hs_note(sys_write_for_proc(self, e[0], g_out, 150));        // 24
+    self->principal_id = 0x1234u;
+    __atomic_store_n(&self->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
+    hv_entry(0, d, 5000);
+    hv_entry(1, d, 3000);
+    hs_note(hv_call(VIV_LINUX_WRITEV, e[0], u, 2));             // 25
+    hs_note(hv_call(VIV_LINUX_READV, e[1], u, 2));              // 26
+    hs_note(hv_call(VIV_LINUX_WRITEV, wr, u, 2));               // 27
+    hs_note((s64)__atomic_load_n(&self->bounce_bytes, __ATOMIC_RELAXED)); // 28
+    // A read that filled the 4 KiB there are, on a file that can wait and one that cannot.
+    s64 full[2];
+    u32 reads[2];
+    for (u32 i = 0; i < 2; i++) {
+        struct Spoor *c = spoor_alloc(&g_hv_dev[i]);
+        hidx_t h = c ? handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, c) : -1;
+        if (h < 0) exits("fixture");
+        g_hv_reads = 0;
+        full[i]  = hv_call(VIV_LINUX_READV, h, u, 2);
+        reads[i] = g_hv_reads;
+        (void)handle_close(self, h);
+    }
+    __atomic_store_n(&self->bounce_bytes, 0, __ATOMIC_RELAXED);
+    hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 29
+    hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 30
+    hs_note(hv_call(VIV_LINUX_WRITEV, e[0], u, 2));             // 31
+    hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 32
+    for (u32 i = 0; i < 2; i++) {
+        hs_note(full[i]);                                       // 33, 35
+        hs_note(reads[i]);                                      // 34, 36
+    }
+    self->principal_id = PRINCIPAL_SYSTEM;
+
     self->phenotype = PHENO_NATIVE;
     exits("ok");
 }
@@ -1243,4 +1291,15 @@ void test_sys_hypha_vectored_call_is_one_transfer(void) {
     TEST_EXPECT_EQ(g_hs[21], (s64)-T_E_BADF, "an empty call too");
     TEST_EXPECT_EQ(g_hs[22], (s64)0, "which on a live file answers 0");
     TEST_EXPECT_EQ(g_hs[23], (s64)-T_E_INVAL, "too many entries: EINVAL");
+    TEST_EXPECT_EQ(g_hs[24], (s64)150, "fixture: one message");
+    TEST_EXPECT_EQ(g_hs[25], (s64)-T_E_NOMEM, "with no kernel buffer a writev of 8000 fails");
+    TEST_EXPECT_EQ(g_hs[26], (s64)-T_E_NOMEM, "and so does a readv that would need one");
+    TEST_EXPECT_EQ(g_hs[27], (s64)4096, "control: a pipe's writev is shortened");
+    TEST_EXPECT_EQ(g_hs[28], (s64)PROC_BOUNCE_MAX, "the budget is as it was");
+    TEST_EXPECT_EQ(g_hs[29], (s64)150, "the readv took nothing");
+    TEST_EXPECT_EQ(g_hs[30], (s64)-T_E_AGAIN, "and the writev sent no part of itself");
+    TEST_EXPECT_EQ(g_hs[31], (s64)8000, "control: with a buffer it goes");
+    TEST_EXPECT_EQ(g_hs[32], (s64)8000, "as one message");
+    TEST_ASSERT(g_hs[33] == 4096 && g_hs[34] == 1, "a file that can wait is read once, though its read was full");
+    TEST_ASSERT(g_hs[35] == 8000 && g_hs[36] == 2, "control: one that cannot is read to the end");
 }
