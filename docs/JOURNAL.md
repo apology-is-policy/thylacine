@@ -22,6 +22,28 @@ needed the operator.
 
 
 ---
+## 2026-12-22 03:55Z to 04:21Z: a small model finds the gap, and a full pool finds a file nobody can delete
+
+**The review fixes of Stratum's (fb), an open file that outlives its last name, are tested, their faults planted and
+their list modelled (branch fb, WIP 10 e348f213, not landed); a second review is reading them.**
+
+- **The model of the list was right to be checked at a small size.** At three orphans and one place it broke at once:
+  a sweep whose own scan had just met nothing ended although a close had pushed an untried orphan off the list, so its
+  op would have said "no space" too early. The code had the same step in the same order (inode.c, `stm_inode_left_next`)
+  and is a loop now. Two later counterexamples are a race I left in and wrote down: a close whose own free fails, beside
+  a refused op's sweep, may take the place of one that sweep has yet to try. The next op gets it.
+- **A test on a really full pool found an older defect, (fe).** A file with 1000 attributes of 2000 bytes cannot be
+  deleted on a pool with 8 MiB of metadata, however empty the rest is: the delete claims the rewrite of all its records
+  in one step. On main the user can remove attributes first; once such a file is unlinked while open it has no name, so
+  nothing can. Written down as a known limit, enqueued: free an orphan in steps.
+- **ThreadSanitizer went red on WIP 8 in a test that had not changed, (ff).** Its helper thread held an inode's lock
+  and called rmdir, against every op's order. I proved it older before calling it that: 400 repeats on GitHub, 7 red on
+  main's code, 0 of 400 with the helper fixed (run 50969462471, whose four sanitizer legs are green too).
+- **116 planted faults, all red** (64 before). Six survived at first. Each was a test that could not see its fault: a
+  hold counted after the free that also releases it, a list added to once where the rule is about twice.
+- My own expectation was wrong once more in the full-pool test: I asserted that creates beside the stuck orphan commit
+  nothing. They commit for themselves at a wall; the check is now against the same creates with the orphan held.
+
 ## 2026-12-22 03:27Z to 03:53Z: the orphan at the head of the queue
 
 **Stratum's (fb), an open file that outlives its last name, has its review fixes written (branch fb, 4b612de1, not
