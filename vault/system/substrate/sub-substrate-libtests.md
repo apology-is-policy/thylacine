@@ -8,9 +8,12 @@ code:
   - usr/muster/src/tap.rs
   - tools/libtests-manifest.py
   - tools/libtests-webp.json
+  - tools/sqlite-testlist.py
+  - tools/test-sqlite-testlist.py
   - usr/ports/libpng/patches/0001-tests-link-the-static-library.patch
   - usr/ports/libxml2/patches/0001-tests-restore-the-cmake-test-scripts.patch
   - usr/ports/fontconfig/patches/0001-tests-name-the-test-data-relative-to-the-build-root.patch
+  - usr/ports/sqlite/tests/sqlite-modes.c
 audit: none
 guarded-by: []
 validated-by: [prose, gate-interactive]
@@ -18,7 +21,7 @@ locks: []
 abis: []
 design: ["docs/BROWSER-DESIGN.md"]
 created: 2026-10-15
-updated: 2026-10-21
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -27,7 +30,9 @@ data, as the B-3 exit bar asks (`dec-2026-10-14-b3-test-bar`), without writing
 a second copy of upstream's test list. A CMake library registers its tests
 with CTest, and a meson one (FreeType, HarfBuzz, fontconfig) with meson; the build dumps
 that registration, `tools/libtests-manifest.py` rewrites it for the device,
-and `muster`, a native program, runs it there.
+and `muster`, a native program, runs it there. SQLite registers nothing: its
+tests are recipes in its makefile, which `tools/sqlite-testlist.py` reads into
+CTest's shape first.
 ICU is not here: its test programs carry their own drivers (B-3c, run
 directly by `tools/interactive/ls-libs.exp`).
 
@@ -47,7 +52,8 @@ directly by `tools/interactive/ls-libs.exp`).
 - `--meson <dump> --meson-build <dir> --meson-source <dir> [--skip <name>]...
   [--not-run <name>=<reason>]...`
   takes meson's list instead (`meson introspect --tests`, B-3f). `--not-run`
-  leaves out a compiled test by an operator decision its reason names, and
+  leaves out a compiled test, of a CTest list too, by an operator decision its
+  reason names, and
   writes `# not run, compiled: <name> -- <reason>` into the manifest; it
   refuses an interpreter-driven test (that takes `--skip`), an empty reason,
   a name given twice, and, like `--skip`, a name the list does not hold. It also
@@ -249,6 +255,37 @@ read the device's own `/etc/fonts` and `/lib/font`
 reinitializing, stops at the first refused create, and exits 0 whatever
 happens; its errors are only printed.
 
+**SQLite (B-3i).** `main.mk`'s `fuzztest` and `mptest` targets are command
+lines, so `tools/sqlite-testlist.py` expands them and prints each as a CTest
+test. Every line must be one of the shapes it knows: a recipe upstream adds or
+changes stops the build. `tools/test-sqlite-testlist.py` holds that rule's
+cases (the recipes as they stand and nine changed ones, each refused by the
+tool's own message), and the build runs it before it uses the tool. The list
+has 21 tests, 19 of them run: `fuzzcheck` on each of its eight databases (one
+test a database, as upstream's testrunner splits it), `sessionfuzz`,
+`mptester`'s `crash01` and `multiwrite01` under the DELETE, PERSIST and
+TRUNCATE journals, and what this port adds. The two WAL runs of `mptester` are
+listed as not run: several processes on one database in WAL mode need its
+`-shm` file mapped shared by all of them, which Pouch has not.
+
+The port adds four. `speedtest1 --size 5 --verify` is built by `main.mk` and
+never run by it; its SQL output is the same for every build of a release, so
+`speedtest1-sha256` holds it to a native build's digest, which a new pin
+recomputes. `modes-exclusive` and `modes-normal` are one program,
+`sqlite-modes.c`, linked against the library the browser gets and against the
+tests' own. Exclusive: a new connection is in that mode and maps no file;
+another process's read and write are both refused with `SQLITE_BUSY` and what
+the holder wrote stands; WAL takes with a `-wal` file and no `-shm`, a
+truncating checkpoint empties it, and the next open after a process died
+inside a transaction reads what was committed and nothing more. Normal is the
+control, with the opposite answer where the two differ: the other process's
+read and write both succeed.
+
+Upstream runs unpatched. `mptester` starts its clients with
+`system("... &")`, so the suite needs a `/bin/sh`, as fontconfig's
+`test-bz106632` does: here busybox's, under the Linux phenotype, from the
+compat shim an image with the Alpine tree carries.
+
 ## Data structures
 
 The manifest (above) and the stage list: `<kind> <host path> <device path>`
@@ -316,6 +353,11 @@ are not timed one by one.
   independent oracle: they prove the Pouch build decodes and encodes exactly
   as libwebp 1.6.0 does natively, and upstream's own reference image agrees
   with that decode to within 1 per sample.
+
+- SQLite's `speedtest1` and its digest fail on the device (17 of 19 pass,
+  first run 2026-12-22): it unlinks a temporary file it holds open, and
+  Stratum frees an inode with its last name (OPEN-BUGS (fb); Stratum's plan
+  T0.28, vote 69).
 
 ## Provenance
 

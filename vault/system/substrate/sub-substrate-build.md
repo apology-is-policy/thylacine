@@ -33,7 +33,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -910,6 +910,30 @@ blocks that make `/etc` and `/lib`, makes `/usr`, `/usr/share` and
 `FCTESTS`, `FCDATA`, `FCCONF`, `FCAVAIL`, `FCDTD`, `FCMATCH`, `FONTSANS`,
 `FONTSERIF`, `FONTMONO` and `FONTPLEX`. All of it is baked only with the
 library tests (`CHUNK_LIBTESTS`), their one consumer until the browser.
+
+**SQLite (B-3i).** `build_sqlite` builds SQLite 3.55.0 from the source zip
+(`[cache.sqlite]`, whose sha256 was taken from a download checked against the
+SHA3-256 sqlite.org lists), not the amalgamation: only the zip holds the test
+programs and their data. SQLite has neither CMake nor meson, so upstream's
+own configure and Makefile build it, with `AR` naming LLVM's (autosetup would
+fall back to the host's `ar`, which writes no index for ELF members). One
+tree, unpatched, feeds two build directories, because the library and its tests
+want opposite locking modes. `lib` is what the browser links, installed into
+`build/pouch/sqlite/stage`: `SQLITE_DEFAULT_LOCKING_MODE=1` (EXCLUSIVE,
+`dec-2026-10-14-b3-sqlite-9p-locks`) and no extension loading. `build` holds
+upstream's test programs with upstream's default, NORMAL: `mptester` is
+several processes on one database, which EXCLUSIVE answers with
+`SQLITE_BUSY`, and `speedtest1` opens a second connection. Both set
+`SQLITE_MAX_MMAP_SIZE=0`, since Pouch has no `MAP_SHARED` and 3.55.0 maps by
+default. The two directories must generate the same `sqlite3.c` or the build
+stops. The port's own test, `usr/ports/sqlite/tests/sqlite-modes.c`, is linked
+against each library (`modes-exclusive`, `modes-normal`), so the mode the
+browser gets is asked of the archive it links. The reuse stamp names the pin,
+that test, the compiler wrapper, `libc.a`, `libz.a` and every
+option. The muster half adds the list ([[sub-substrate-libtests]]) and stages
+the source's `mptest/` directory, whose scripts `--source` each other;
+bake-verify adds `SQLTESTS`, `SQLDATA` and `SQLSUBS`. `tools/build.sh sqlite`
+builds it alone and `tools/forage.sh sqlite` gathers the zip.
 
 ## Data structures
 

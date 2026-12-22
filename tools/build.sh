@@ -7783,9 +7783,9 @@ build_fontconfig() {
 }
 
 # SQLite, for WebKit (dec-2026-10-14-b3-sqlite-9p-locks), by upstream's own
-# configure and Makefile: it has neither CMake nor meson. One patched tree,
-# two build directories, because the library and its tests want opposite
-# locking modes:
+# configure and Makefile: it has neither CMake nor meson. One source tree,
+# unpatched, and two build directories, because the library and its tests want
+# opposite locking modes:
 #   lib    what the browser links, installed into the stage: EXCLUSIVE by
 #          default, no extension loading.
 #   build  upstream's test programs with upstream's default, NORMAL. mptester
@@ -7805,7 +7805,6 @@ build_sqlite() {
     local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
     local modes="$REPO_ROOT/usr/ports/sqlite/tests/sqlite-modes.c"
     local jobs; jobs="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-    local -a patches=( "$REPO_ROOT/usr/ports/sqlite/patches"/*.patch )
 
     [[ -x "$fork/build/bin/clang" ]] \
         || { echo "==> $name: fork clang not found at $fork/build/bin/clang (build the LLVM fork)" >&2; exit 1; }
@@ -7819,9 +7818,9 @@ build_sqlite() {
     local test_opts="-DSQLITE_MAX_MMAP_SIZE=0"
     local lib_opts="-DSQLITE_DEFAULT_LOCKING_MODE=1 -DSQLITE_MAX_MMAP_SIZE=0"
     local cflags="-O2 -fno-pie" ldflags="-static"
-    # Every input by content: the pin, the patches, the port's test, the
-    # compiler wrapper, and the archives linked.
-    local in_sums; in_sums="$(shasum -a 256 "${patches[@]}" "$modes" "$cc" "$sysroot/lib/libc.a" "$sysroot/lib/libz.a" | awk '{print $1}' | tr '\n' ' ')"
+    # Every input by content: the pin, the port's test, the compiler wrapper,
+    # and the archives linked.
+    local in_sums; in_sums="$(shasum -a 256 "$modes" "$cc" "$sysroot/lib/libc.a" "$sysroot/lib/libz.a" | awk '{print $1}' | tr '\n' ' ')"
     local want_stamp="$SQLITE_SHA256 | $in_sums| ${common[*]} | $cflags | $ldflags | build $test_opts | lib --disable-load-extension $lib_opts"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
@@ -7835,8 +7834,6 @@ build_sqlite() {
         || { echo "==> $name: $SQLITE_ZIP does not unpack" >&2; exit 1; }
     [[ -f "$src/main.mk" && -f "$src/configure" ]] \
         || { echo "==> $name: unexpected zip layout (no $top/main.mk)" >&2; exit 1; }
-    local p
-    for p in "${patches[@]}"; do apply_patch_exact "$src" "$p" "$name"; done
 
     # autosetup looks for <host>-ar and falls back to the host's own, which
     # writes no index for ELF members: AR names LLVM's.

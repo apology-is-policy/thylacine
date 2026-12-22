@@ -22,6 +22,39 @@ needed the operator.
 
 
 ---
+## 2026-12-22 01:36Z to 02:08Z: a shell I said was not there, and a file that dies with its name
+
+**SQLite's tests ran on the device for the first time: 17 of 19.** All eight `fuzzcheck` databases, `sessionfuzz`, both
+locking modes (EXCLUSIVE is the one the browser gets) and `mptester`'s six runs pass, beside the other libraries' lists,
+all green. `speedtest1` stops with `disk I/O error` in an ordinary transaction, and its digest differs only because its
+output is cut there.
+
+**Traced, not guessed.** `speedtest1` relinked with every file call wrapped (`ld --wrap`) and booted on the same image
+from a copy of the pool: `open(/tmp/etilqs_...) = 7`, `unlink = 0`, `pwrite(7, 61504, @0) = ENOENT`, the same in three
+runs of three. SQLite unlinks its temporary file while it holds it open. Stratum frees the inode with its last name. That
+is no new find: it is Stratum's plan item T0.28, and the operator decided it on 2026-11-05 (vote 69: keep the inode to
+the last clunk). It waited behind the tidy; SQLite depends on it, so it comes forward (OPEN-BUGS (fb), design in
+stratum-private/iw/fb/DESIGN.md). Reading for it gave one good thing: no scan at mount is needed for what a crash leaves,
+because the first create or free in a dataset walks all its inode records already. The first traced boot said nothing:
+`ut` has no `2>`, the program never ran, and four legs of "rc=1" would have read as four reproductions.
+
+**The patch that solved nothing.** I had `mptester` start its clients with `posix_spawn`, since "the device has no
+/bin/sh". The note I took that from said to look again when building; I did not. The image has one (busybox under the
+Linux phenotype, a compat shim), fontconfig's own test uses it, and upstream's `mptester`, unpatched, passed both its
+scripts. The patch is gone.
+
+**(ex): two models owed a verdict, I had said. It was over twenty.** Collecting every time measured on ex's own models
+showed one light model that needs 3109 s where a push stops each at 900 (the landing run would have failed on it), seven
+between 300 and 600 s with no marker, and several heavy ones never run on its final rules. All 24 are on GitHub now.
+The weekly heavy run ended: 47 of 50, the three others the known ones that outran its cap.
+
+**(fa)'s first review: no P0, no P1, one P2 in the rule and an older one beside it.** After an add, a pool of an even
+number of disks has a new roster whose quorum is not one of the old roster's. The rule looked two generations up with the
+old roster's count alone and dropped what the disk just added cannot read there, though that disk is in hand: with two of
+three disks damaged it mounts a freed tree where it refused. The pick has the same gap one generation lower, on main too
+(OPEN-BUGS (fc)). One count closes both. The review also found that my "needless refusals" figures cannot count what the
+rule itself refuses; they stand as refusals removed, not as refusals left. The plan is written; the fixes are not.
+
 ## 2026-12-22 01:06Z to 01:34Z: a rule that let the ones it happened to ask decide
 
 **The reviewer's sixth round of Stratum (ex): no P0, no P1, one P2.** The scan has a rule for a commit's final that no
