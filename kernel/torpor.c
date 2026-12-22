@@ -29,7 +29,7 @@
 // bucket lock before entering `tsleep`, so it never holds both. Bucket locks
 // never nest.
 //
-// specs/torpor.tla models the wake and the record's lifetime.
+// specs/torpor.tla models the wake and the record's lifetime, specs/torpor_key.tla the key.
 
 #include <thylacine/torpor.h>
 
@@ -48,7 +48,7 @@
 
 // What a futex word is. `in` is the AddrSpace's address and `at` the word's own; in
 // memory that spaces share, `in` is that memory's futex_id and `at` the offset in it,
-// so that each space may map it where it likes (specs/torpor.tla). An id counts up
+// so that each space may map it where it likes (specs/torpor_key.tla). An id counts up
 // from 1 and a kernel address is in the upper half, so the two kinds never meet.
 struct torpor_key {
     u64 in;
@@ -59,12 +59,13 @@ struct torpor_key {
 // used again. A waiter that held the memory instead would keep all of it from being
 // freed after the process that is counted for it had closed and unmapped it.
 //
-// The mapping is looked up only in a space that has one of that kind; everybody else
-// pays one load. A word is keyed by what is mapped at it now, so a program that puts
-// another mapping there while a thread waits has lost that wait, as on Linux.
+// The mapping is looked up only in a space that has one of that kind. Everybody else
+// pays one load, and kproc, which has no space, none. A word is keyed by what is mapped
+// at it now, so a program that puts another mapping there while a thread waits has lost
+// that wait, as on Linux.
 static struct torpor_key torpor_key_of(struct AddrSpace *as, u64 va) {
     struct torpor_key k = { (u64)(uintptr_t)as, va };
-    if (__atomic_load_n(&as->keyed_maps, __ATOMIC_RELAXED) == 0) return k;
+    if (!as || __atomic_load_n(&as->keyed_maps, __ATOMIC_RELAXED) == 0) return k;
     spin_lock(&as->lock);
     (void)burrow_futex_key(vma_lookup_in(as, va), va, &k.in, &k.at);
     spin_unlock(&as->lock);

@@ -6,7 +6,7 @@ title: "torpor — the wait-on-address primitive (the futex)"
 code: ["kernel/torpor.c", "kernel/include/thylacine/torpor.h"]
 audit: hard
 guarded-by: [inv-i9, inv-i24]
-validated-by: [spec-torpor, spec-tsleep, gate-smp]
+validated-by: [spec-torpor, spec-torpor-key, spec-tsleep, gate-smp]
 locks: [lock-torpor, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
 updated: 2026-12-22
@@ -62,7 +62,7 @@ the key, of doubly-linked **stack-allocated** waiters, oldest first. The key is 
 and not who maps it: `(AddrSpace*, VA)`, so that Procs sharing a space wake each other, but in
 memory that spaces share for good (a waterhole, an ANON_SHARED Burrow) it is that memory's
 `futex_id` and the offset in it, wherever each has mapped it (`torpor_key_of`,
-`burrow_futex_key`). A space with no such mapping pays one load (`as->keyed_maps`); one that
+`burrow_futex_key`). A space with no such mapping pays one load (`as->keyed_maps`), and kproc, which has no space, none; one that
 has some pays a mapping lookup under `as->lock` for each call that gets as far as a key,
 and a lookup walks the mapping list. Each waiter carries its own private
 `Rendez`; `tsleep` does the actual parking with `awoken` as the cond.

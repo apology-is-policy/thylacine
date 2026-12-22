@@ -1,0 +1,551 @@
+// The waterhole (kernel/waterhole.c; ARCH 18.6; docs/BROWSER-IPC-DESIGN.md section 5):
+// its bytes, the one time its size is set, who pays for it and until when, and its
+// mappings, each through the system calls' own cores. The futex that spaces share in
+// it is test_torpor.c's.
+//
+// A mapping is read where a program reads it: in the leaves of the space's own tree.
+
+#include "test.h"
+
+#include <thylacine/addrspace.h>
+#include <thylacine/burrow.h>
+#include <thylacine/dev.h>
+#include <thylacine/devproc.h>
+#include <thylacine/errno.h>
+#include <thylacine/handle.h>
+#include <thylacine/page.h>
+#include <thylacine/proc.h>
+#include <thylacine/spoor.h>
+#include <thylacine/syscall.h>
+#include <thylacine/types.h>
+#include <thylacine/vma.h>
+#include <thylacine/waterhole.h>
+
+#include "../../arch/arm64/mmu.h"
+
+#define WH_R   BURROW_PROT_READ
+#define WH_RW  (BURROW_PROT_READ | BURROW_PROT_WRITE)
+
+static u8 g_wh_out[3 * PAGE_SIZE];
+static u8 g_wh_in[3 * PAGE_SIZE];
+
+static struct Proc *wh_proc(u32 budget) {
+    struct Proc *p = proc_alloc();
+    if (!p) return NULL;
+    p->principal_id = 0x1234u;
+    p->page_budget  = budget;
+    return p;
+}
+static void wh_drop(struct Proc *p) {
+    if (!p) return;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+}
+static bool wh_held(struct Proc *p, u32 pages) {
+    return handle_held_pages(p) == pages && handle_held_recount(p) == pages;
+}
+static s64 wh_size(struct Proc *p, hidx_t h, u64 size) {
+    return sys_wstat_for_proc(p, h, T_WSTAT_SIZE, 0, 0, 0, size, NULL);
+}
+static s64 wh_map(struct Proc *p, hidx_t h, u64 off, u64 len, u64 prot) {
+    return sys_burrow_map_file_for_proc(p, (u64)h, off, len, prot, BURROW_MAP_SHARED, 0);
+}
+static bool wh_all(const u8 *b, u32 n, u8 v) {
+    for (u32 i = 0; i < n; i++) if (b[i] != v) return false;
+    return true;
+}
+// Every leaf of [va, va + pages) is there and lets EL0 in, for a write if `write`.
+static bool wh_leaves(struct AddrSpace *as, u64 va, u32 pages, bool write) {
+    for (u32 i = 0; i < pages; i++)
+        if (!mmu_user_pte_admits(as, va + (u64)i * PAGE_SIZE, write, false)) return false;
+    return true;
+}
+static bool wh_no_leaf(struct AddrSpace *as, u64 va, u32 pages) {
+    for (u32 i = 0; i < pages; i++)
+        if (mmu_user_pte_admits(as, va + (u64)i * PAGE_SIZE, false, false)) return false;
+    return true;
+}
+
+// What a refused or finished call must leave as it was.
+struct wh_books {
+    u64 holes, burrows, spoors;
+    u32 held, shared, keyed, vmas, pages, tables;
+};
+static struct wh_books wh_read(struct Proc *p) {
+    return (struct wh_books){
+        .holes   = waterhole_total_allocated() - waterhole_total_freed(),
+        .burrows = burrow_total_created() - burrow_total_destroyed(),
+        .spoors  = spoor_total_allocated() - spoor_total_freed(),
+        .held    = handle_held_pages(p),
+        .shared  = p->as->shared_map_pages,
+        .keyed   = p->as->keyed_maps,
+        .vmas    = p->as->vma_count,
+        .pages   = p->as->page_count,
+        .tables  = p->as->pgtable_pages,
+    };
+}
+static bool wh_books_are(struct Proc *p, const struct wh_books *b) {
+    struct wh_books n = wh_read(p);
+    return n.holes == b->holes && n.burrows == b->burrows && n.spoors == b->spoors &&
+           n.held == b->held && n.shared == b->shared && n.keyed == b->keyed &&
+           n.vmas == b->vmas && n.pages == b->pages && n.tables == b->tables &&
+           handle_held_recount(p) == b->held;
+}
+
+// =============================================================================
+// Bytes and size.
+// =============================================================================
+
+void test_waterhole_bytes_at_offsets(void) {
+    struct Proc *p = wh_proc(100);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const u32 size = 3u * PAGE_SIZE - 100u, from = PAGE_SIZE - 7u, n = PAGE_SIZE + 20u;
+    for (u32 i = 0; i < sizeof(g_wh_out); i++) g_wh_out[i] = (u8)(i * 7u + (i >> 8) + 1u);
+    s64  h     = sys_waterhole_for_proc(p, size, 0);
+    bool cost  = wh_held(p, 3);
+    s64  zlen  = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, size, 0);
+    bool zero  = zlen == (s64)size && wh_all(g_wh_in, size, 0);
+
+    // Over both page edges, neither end aligned.
+    s64  wr    = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, n, from);
+    s64  rd    = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, sizeof(g_wh_in), 0);
+    bool same  = true;
+    for (u32 i = 0; i < n; i++) same = g_wh_in[from + i] == g_wh_out[i] && same;
+    bool round = wh_all(g_wh_in, from, 0) && wh_all(g_wh_in + from + n, size - from - n, 0);
+
+    s64  last  = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 50, (s64)size - 10);
+    s64  past  = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 1, (s64)size);
+    s64  far   = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 1, (s64)1 << 40);
+    s64  eof   = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, 8, (s64)size);
+    s64  tail  = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, 50, (s64)size - 10);
+    bool tails = true;
+    for (u32 i = 0; i < 10; i++) tails = g_wh_in[i] == g_wh_out[i] && tails;
+    hidx_t ro  = handle_dup(p, (hidx_t)h, RIGHT_READ);
+    s64  row   = sys_pwrite_for_proc(p, ro, g_wh_out, 1, 0);
+    s64  ror   = sys_pread_for_proc(p, ro, g_wh_in, 1, 0);
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && cost, "three pages, paid for");
+    TEST_ASSERT(zero, "all of it reads as zeros, and a read ends at the size");
+    TEST_EXPECT_EQ(wr, (s64)n, "a write over two page edges");
+    TEST_ASSERT(rd == (s64)size && same, "reads back byte for byte");
+    TEST_ASSERT(round, "and nothing beside it changed");
+    TEST_EXPECT_EQ(last, (s64)10, "a write that reaches the end is short");
+    TEST_ASSERT(tail == 10 && tails, "with its first bytes there");
+    TEST_EXPECT_EQ(past, (s64)-T_E_NOSPC, "one at the end finds no room");
+    TEST_EXPECT_EQ(far, (s64)-T_E_NOSPC, "nor does one far past it");
+    TEST_EXPECT_EQ(eof, (s64)0, "a read there is the end of the file");
+    TEST_ASSERT(ro >= 0 && row == -T_E_BADF && ror == 1, "a read-only handle reads and does not write");
+}
+
+void test_waterhole_size_is_set_once(void) {
+    struct Proc *p = wh_proc(100), *kid = wh_proc(100);
+    if (!p || !kid) { wh_drop(p); wh_drop(kid); TEST_ASSERT(false, "proc_alloc"); return; }
+    s64    h     = sys_waterhole_for_proc(p, 0, 0);
+    bool   none  = wh_held(p, 0);
+    s64    rd    = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, 8, 0);
+    s64    wr    = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 8, 0);
+    s64    map   = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_R);
+    s64    big   = wh_size(p, (hidx_t)h, (u64)WATERHOLE_PAGES_MAX * PAGE_SIZE + 1);
+    s64    over  = wh_size(p, (hidx_t)h, 101ull * PAGE_SIZE);
+    bool   still = wh_held(p, 0);
+    hidx_t ro    = handle_dup(p, (hidx_t)h, RIGHT_READ);
+    s64    rosz  = wh_size(p, ro, PAGE_SIZE);
+
+    // Another table names it: that Proc would hold pages it was never counted for.
+    int  copied  = handle_table_copy_into(kid, p);
+    s64  busy    = wh_size(p, (hidx_t)h, 5000);
+    s64  busyk   = wh_size(kid, (hidx_t)h, 5000);
+    bool clean   = wh_held(p, 0) && wh_held(kid, 0);
+    (void)handle_close(kid, (hidx_t)h);
+    (void)handle_close(kid, ro);
+
+    s64  set     = wh_size(p, (hidx_t)h, 5000);
+    bool two     = wh_held(p, 2);
+    s64  again   = wh_size(p, (hidx_t)h, 5000);
+    s64  other   = wh_size(p, (hidx_t)h, 5001);
+    s64  zero    = wh_size(p, (hidx_t)h, 0);
+    bool two2    = wh_held(p, 2);
+    s64  full    = sys_pread_for_proc(p, ro, g_wh_in, sizeof(g_wh_in), 0);
+    // Both numbers joined one ring when it got its size.
+    (void)handle_close(p, (hidx_t)h);
+    bool one     = wh_held(p, 2);
+    (void)handle_close(p, ro);
+    bool gone    = wh_held(p, 0);
+
+    s64  born    = sys_waterhole_for_proc(p, 5000, 0);
+    s64  same    = wh_size(p, (hidx_t)born, 5000);
+    s64  diff    = wh_size(p, (hidx_t)born, 4096);
+    wh_drop(kid);
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && none, "one without a size costs nothing");
+    TEST_ASSERT(rd == 0 && wr == -T_E_NOSPC, "holds nothing");
+    TEST_EXPECT_EQ(map, (s64)-T_E_INVAL, "and has nothing to map");
+    TEST_EXPECT_EQ(big, (s64)-T_E_INVAL, "a size past the largest");
+    TEST_EXPECT_EQ(over, (s64)-T_E_NOMEM, "a size past what the Proc may hold");
+    TEST_ASSERT(still, "each refused, and nothing counted");
+    TEST_EXPECT_EQ(rosz, (s64)-T_E_BADF, "a read-only handle sets no size");
+    TEST_ASSERT(copied == 2 && busy == -T_E_BUSY && busyk == -T_E_BUSY, "nor does anyone while two Procs hold it");
+    TEST_ASSERT(clean, "and neither pays");
+    TEST_ASSERT(set == 0 && two, "alone again, the Proc sets it and pays, once for two numbers");
+    TEST_EXPECT_EQ(again, (s64)0, "the same size again is no change");
+    TEST_ASSERT(other == -T_E_INVAL && zero == -T_E_INVAL && two2, "another is refused");
+    TEST_EXPECT_EQ(full, (s64)5000, "the other number sees the size");
+    TEST_ASSERT(one && gone, "and pays until the last of the two closes");
+    TEST_ASSERT(born >= 0 && same == 0 && diff == -T_E_INVAL, "a size given at birth is as final");
+}
+
+// =============================================================================
+// Who pays, and until when.
+// =============================================================================
+
+void test_waterhole_refusals_publish_nothing(void) {
+    struct Proc *p = wh_proc(10);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64  keep = sys_waterhole_for_proc(p, 4ull * PAGE_SIZE, 0);
+    struct wh_books was = wh_read(p);
+    u64  free0 = test_free_pages_settled();
+    u64  inst  = handle_table_installs(p);
+    s64  flag = sys_waterhole_for_proc(p, PAGE_SIZE, 1ull << 40);
+    s64  big  = sys_waterhole_for_proc(p, (u64)WATERHOLE_PAGES_MAX * PAGE_SIZE + 1, 0);
+    s64  wrap = sys_waterhole_for_proc(p, ~0ull, 0);
+    s64  over = sys_waterhole_for_proc(p, 7ull * PAGE_SIZE, 0);
+    bool same = wh_books_are(p, &was) && handle_table_installs(p) == inst;
+    u64  free1 = test_free_pages_settled();
+    s64  fits = sys_waterhole_for_proc(p, 6ull * PAGE_SIZE, SYS_HANDLE_CLOSE_ON_EXEC);
+    bool ten  = wh_held(p, 10) && handle_get_cloexec(p, (hidx_t)fits) == 1 &&
+                handle_get_cloexec(p, (hidx_t)keep) == 0;
+    (void)handle_close(p, (hidx_t)fits);
+    while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) { }
+    s64  full = sys_waterhole_for_proc(p, PAGE_SIZE, 0);
+    bool four = wh_held(p, 4);
+    wh_drop(p);
+
+    TEST_ASSERT(keep >= 0, "four pages of ten");
+    TEST_EXPECT_EQ(flag, (s64)-T_E_INVAL, "an unknown flag");
+    TEST_ASSERT(big == -T_E_INVAL && wrap == -T_E_INVAL, "a size past the largest");
+    TEST_EXPECT_EQ(over, (s64)-T_E_NOMEM, "a size past the limit");
+    TEST_ASSERT(same, "no refusal made, counted or installed anything");
+    TEST_EXPECT_EQ(free1, free0, "or kept a page");
+    TEST_ASSERT(fits >= 0 && ten, "control: one that just fits, close-on-exec as asked");
+    TEST_ASSERT(full == -T_E_MFILE && four, "into a full table: EMFILE, nothing counted");
+}
+
+// The file's memory goes with its last handle, whoever still has the Spoor.
+void test_waterhole_goes_with_the_last_handle(void) {
+    struct Proc *p = wh_proc(1000);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64    h  = sys_waterhole_for_proc(p, 64ull * PAGE_SIZE, 0);
+    hidx_t d  = handle_dup(p, (hidx_t)h, RIGHT_READ);
+    struct Handle in_call = { 0 };
+    bool got  = handle_get(p, (hidx_t)h, &in_call) == 0;
+    (void)handle_close(p, (hidx_t)h);
+    struct Burrow *m = got ? waterhole_memory(in_call.obj) : NULL;
+    bool held = m != NULL && wh_held(p, 64);
+    if (m) burrow_unref(m);
+    u64  free0 = test_free_pages_settled();
+    u64  dead0 = burrow_total_destroyed();
+    (void)handle_close(p, d);
+    u64  back  = test_free_pages_settled() - free0;
+    u64  dead  = burrow_total_destroyed() - dead0;
+    bool none  = wh_held(p, 0);
+    u8   b[4];
+    long rd   = got ? devwaterhole.read(in_call.obj, b, sizeof(b), 0) : 0;
+    long wr   = got ? devwaterhole.write(in_call.obj, b, sizeof(b), 0) : 0;
+    struct Burrow *after = got ? waterhole_memory(in_call.obj) : NULL;
+    if (after) burrow_unref(after);
+    if (got) handle_put(&in_call);
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && d >= 0 && got && held, "with a handle left the memory is there");
+    TEST_ASSERT(none, "with none the Proc stops paying");
+    TEST_EXPECT_EQ(dead, (u64)1, "because the memory is gone");
+    TEST_ASSERT(back >= 64u, "and its pages are free, though a call has the file");
+    TEST_ASSERT(rd == -T_E_BADF && wr == -T_E_BADF && !after, "which finds its descriptor closed");
+}
+
+// =============================================================================
+// Mappings.
+// =============================================================================
+
+// A map of three MiB crosses a page table. Every leaf is there before the call returns,
+// so no touch faults, and none can fail.
+void test_waterhole_map_installs_every_page(void) {
+    struct Proc *p = wh_proc(2000);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const u32 n = 769;
+    s64  h   = sys_waterhole_for_proc(p, (u64)n * PAGE_SIZE - 5, 0);
+    struct wh_books was = wh_read(p);
+    s64  w   = wh_map(p, (hidx_t)h, 0, (u64)n * PAGE_SIZE - 5, WH_RW);
+    bool all = w > 0 && wh_leaves(p->as, (u64)w, n, true);
+    bool cnt = p->as->shared_map_pages == n && p->as->keyed_maps == 1u;
+    bool own = p->as->page_count - p->as->pgtable_pages == was.pages - was.tables;
+    s64  r   = wh_map(p, (hidx_t)h, 0, (u64)n * PAGE_SIZE, WH_R);
+    bool ror = r > 0 && wh_leaves(p->as, (u64)r, n, false) &&
+               !mmu_user_pte_admits(p->as, (u64)r, true, false) &&
+               !mmu_user_pte_admits(p->as, (u64)r, false, true);
+
+    // Page i of the mapping is page i of the file, on both sides of the table's edge.
+    bool put = true, see = true;
+    for (u32 i = 0; w > 0 && r > 0 && i < n; i += 64) {
+        u32 v = 0xC0DE0000u + i, a = 0, b = 0;
+        put = mmu_cross_proc_write(p->as->pgtable_root, (u64)w + (u64)i * PAGE_SIZE, &v, 4) == 4 && put;
+        see = mmu_cross_proc_read(p->as->pgtable_root, (u64)r + (u64)i * PAGE_SIZE, &a, 4) == 4 &&
+              sys_pread_for_proc(p, (hidx_t)h, (u8 *)&b, 4, (s64)i * PAGE_SIZE) == 4 &&
+              a == v && b == v && see;
+    }
+    s64  ur  = r > 0 ? sys_burrow_detach_for_proc(p, (u64)r, (u64)n * PAGE_SIZE) : -1;
+    s64  uw  = w > 0 ? sys_burrow_detach_for_proc(p, (u64)w, (u64)n * PAGE_SIZE) : -1;
+    bool off = w > 0 && wh_no_leaf(p->as, (u64)w, n) && wh_books_are(p, &was);
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && w > 0 && all, "every page of the mapping is there, writable");
+    TEST_ASSERT(cnt, "counted as shared-in memory, and as a mapping with a shared futex key");
+    TEST_ASSERT(own, "and not as the space's own pages, but for its tables");
+    TEST_ASSERT(ror, "a read-only mapping admits reads alone");
+    TEST_ASSERT(put && see, "a store through one mapping is seen in the other and in the file");
+    TEST_ASSERT(ur == 0 && uw == 0 && off, "unmapping gives everything back");
+}
+
+void test_waterhole_map_rights(void) {
+    struct Proc *p = wh_proc(100);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64    h   = sys_waterhole_for_proc(p, 2ull * PAGE_SIZE, 0);
+    hidx_t ro  = handle_dup(p, (hidx_t)h, RIGHT_READ);
+    hidx_t wo  = handle_dup(p, (hidx_t)h, RIGHT_WRITE);
+    struct wh_books was = wh_read(p);
+    s64  rw    = wh_map(p, ro, 0, PAGE_SIZE, WH_RW);
+    s64  w1    = wh_map(p, wo, 0, PAGE_SIZE, WH_R);
+    s64  w2    = wh_map(p, wo, 0, PAGE_SIZE, WH_RW);
+    s64  x1    = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, BURROW_PROT_READ | BURROW_PROT_EXEC);
+    s64  x2    = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, BURROW_PROT_EXEC);
+    s64  wx    = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_RW | BURROW_PROT_EXEC);
+    bool same  = wh_books_are(p, &was);
+    s64  r     = wh_map(p, ro, 0, 2ull * PAGE_SIZE, WH_R);
+    s64  up    = r > 0 ? sys_burrow_protect_for_proc(p, (u64)r, 2ull * PAGE_SIZE, WH_RW, 0) : 0;
+    s64  upx   = r > 0 ? sys_burrow_protect_for_proc(p, (u64)r, 2ull * PAGE_SIZE,
+                                                      BURROW_PROT_READ | BURROW_PROT_EXEC, 0) : 0;
+    s64  down  = r > 0 ? sys_burrow_protect_for_proc(p, (u64)r, 2ull * PAGE_SIZE, 0, 0) : 0;
+    s64  drop  = r > 0 ? sys_burrow_decommit_for_proc(p, (u64)r, 2ull * PAGE_SIZE) : 0;
+    bool stay  = r > 0 && wh_leaves(p->as, (u64)r, 2, false) &&
+                 !mmu_user_pte_admits(p->as, (u64)r, true, false);
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && ro >= 0 && wo >= 0, "fixture");
+    TEST_EXPECT_EQ(rw, (s64)-T_E_ACCES, "no writable map through a read-only handle");
+    TEST_ASSERT(w1 == -T_E_ACCES && w2 == -T_E_ACCES, "no map at all through a write-only one");
+    TEST_ASSERT(x1 == -T_E_ACCES && x2 == -T_E_ACCES && wx == -T_E_ACCES, "never an executable one");
+    TEST_ASSERT(same, "and no refusal left anything");
+    TEST_ASSERT(r > 0 && up == -T_E_ACCES && upx < 0, "a mapping gains no right later");
+    TEST_ASSERT(down == -T_E_ACCES && drop < 0, "nor loses one, nor its pages");
+    TEST_ASSERT(stay, "it stays as it was made");
+}
+
+void test_waterhole_map_words(void) {
+    struct Proc *p = wh_proc(100);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64    h    = sys_waterhole_for_proc(p, 3ull * PAGE_SIZE - 9, 0);
+    hidx_t e[2] = { -1, -1 };
+    s64    hy   = sys_hypha_for_proc(p, 0, 0, e);
+    struct wh_books was = wh_read(p);
+    const u64 at = 0x0000000010000000ull, sh = BURROW_MAP_SHARED, fd = (u64)h, P = PAGE_SIZE;
+    s64 r[] = {
+        sys_burrow_map_file_for_proc(p, fd, 0, P, WH_R, sh | BURROW_MAP_FIXED, at),
+        sys_burrow_map_file_for_proc(p, fd, 0, P, WH_R, sh | BURROW_MAP_FIXED, 0),
+        sys_burrow_map_file_for_proc(p, fd, 0, P, WH_R, sh, at),
+        sys_burrow_map_file_for_proc(p, fd, 0, P, WH_R, sh | 4u, 0),
+        wh_map(p, (hidx_t)h, 0, P, BURROW_PROT_WRITE),
+        wh_map(p, (hidx_t)h, 0, P, 0),
+        wh_map(p, (hidx_t)h, 0, P, 1ull << 40),
+        wh_map(p, (hidx_t)h, 0, 0, WH_R),
+        wh_map(p, (hidx_t)h, 1, P, WH_R),
+        wh_map(p, (hidx_t)h, 0, 3 * P + 1, WH_R),
+        wh_map(p, (hidx_t)h, P, 2 * P + 1, WH_R),
+        wh_map(p, (hidx_t)h, 3 * P, 1, WH_R),
+        wh_map(p, (hidx_t)h, 0, ~0ull, WH_R),
+        wh_map(p, (hidx_t)h, ~0ull - P + 1, P, WH_R),
+    };
+    s64  other = wh_map(p, e[0], 0, P, WH_R);
+    s64  plain = sys_burrow_map_file_for_proc(p, fd, 0, P, WH_R, 0, 0);
+    s64  none  = wh_map(p, 77, 0, P, WH_R);
+    s64  anon  = sys_burrow_map_file_for_proc(p, (u64)-1, 0, P, WH_R, sh, 0);
+    bool same  = wh_books_are(p, &was);
+    s64  last  = wh_map(p, (hidx_t)h, 2 * P, 1, WH_R);
+    bool lastl = last > 0 && wh_leaves(p->as, (u64)last, 1, false);
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && hy == 0, "fixture");
+    for (u32 i = 0; i < sizeof(r) / sizeof(r[0]); i++)
+        TEST_EXPECT_EQ(r[i], (s64)-T_E_INVAL, "a word that means nothing: EINVAL");
+    TEST_EXPECT_EQ(other, (s64)-T_E_NODEV, "a file that has no memory of its own");
+    TEST_EXPECT_EQ(plain, (s64)-T_E_NODEV, "a waterhole without the flag");
+    TEST_ASSERT(none == -T_E_BADF && anon == -T_E_BADF, "no file at all");
+    TEST_ASSERT(same, "and nothing was mapped or counted");
+    TEST_ASSERT(last > 0 && lastl, "control: the last page, for one byte of it");
+}
+
+// A part of a waterhole keeps all of it alive, so it counts as all of it, and goes whole.
+void test_waterhole_part_counts_the_whole(void) {
+    struct Proc *p = wh_proc(100);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64  h    = sys_waterhole_for_proc(p, 8ull * PAGE_SIZE, 0);
+    u32  mark = 0xFEED0003u;
+    (void)sys_pwrite_for_proc(p, (hidx_t)h, (const u8 *)&mark, 4, 3 * (s64)PAGE_SIZE);
+    s64  a    = wh_map(p, (hidx_t)h, 3ull * PAGE_SIZE, 2ull * PAGE_SIZE, WH_RW);
+    u32  one  = p->as->shared_map_pages, seen = 0;
+    long rd   = a > 0 ? mmu_cross_proc_read(p->as->pgtable_root, (u64)a, &seen, 4) : 0;
+    s64  b    = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_R);
+    u32  two  = p->as->shared_map_pages, keyed = p->as->keyed_maps;
+    s64  half = a > 0 ? sys_burrow_detach_for_proc(p, (u64)a, PAGE_SIZE) : 0;
+    s64  hal2 = a > 0 ? sys_munmap_range_for_proc(p, (u64)a + PAGE_SIZE, PAGE_SIZE) : 0;
+    bool kept = a > 0 && wh_leaves(p->as, (u64)a, 2, true) && p->as->shared_map_pages == two;
+    s64  ua   = a > 0 ? sys_munmap_range_for_proc(p, (u64)a, 2ull * PAGE_SIZE) : -1;
+    u32  left = p->as->shared_map_pages, kleft = p->as->keyed_maps;
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && a > 0 && b > 0, "two parts mapped");
+    TEST_ASSERT(rd == 4 && seen == mark, "a part starts at its offset");
+    TEST_ASSERT(one == 8u && two == 16u && keyed == 2u, "each counts eight pages");
+    TEST_ASSERT(half < 0 && hal2 == -T_E_ACCES && kept, "half a mapping cannot go");
+    TEST_ASSERT(ua == 0 && left == 8u && kleft == 1u, "a whole one gives its eight back");
+}
+
+void test_waterhole_map_outlives_the_handle(void) {
+    struct Proc *p = wh_proc(1000);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const u32 n = 32;
+    s64  h    = sys_waterhole_for_proc(p, (u64)n * PAGE_SIZE, 0);
+    s64  va   = wh_map(p, (hidx_t)h, 0, (u64)n * PAGE_SIZE, WH_RW);
+    u64  dead0 = burrow_total_destroyed();
+    (void)handle_close(p, (hidx_t)h);
+    bool paid = wh_held(p, 0) && p->as->shared_map_pages == n;
+    u32  v = 0xA11CEu, got = 0;
+    long wr = va > 0 ? mmu_cross_proc_write(p->as->pgtable_root, (u64)va + 5 * PAGE_SIZE, &v, 4) : 0;
+    long rd = va > 0 ? mmu_cross_proc_read(p->as->pgtable_root, (u64)va + 5 * PAGE_SIZE, &got, 4) : 0;
+    u64  live = burrow_total_destroyed() - dead0;
+    u64  free0 = test_free_pages_settled();
+    s64  un   = va > 0 ? sys_burrow_detach_for_proc(p, (u64)va, (u64)n * PAGE_SIZE) : -1;
+    u64  back = test_free_pages_settled() - free0;
+    u64  dead = burrow_total_destroyed() - dead0;
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && va > 0 && paid, "without a handle the mapping is still counted");
+    TEST_ASSERT(live == 0 && wr == 4 && rd == 4 && got == v, "and still works");
+    TEST_ASSERT(un == 0 && dead == 1, "the last mapping takes the memory with it");
+    TEST_ASSERT(back >= n, "and its pages are free");
+}
+
+// The second page table is refused: the leaves so far, the first tables, the count and
+// the mapping go, and with room the same call works.
+void test_waterhole_map_unwinds(void) {
+    struct Proc *p = wh_proc(2000);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const u32 n = 1024;                           // more than one table holds
+    s64  h = sys_waterhole_for_proc(p, (u64)n * PAGE_SIZE, 0);
+    struct Handle hd = { 0 };
+    struct Burrow *v = handle_get(p, (hidx_t)h, &hd) == 0 ? waterhole_memory(hd.obj) : NULL;
+    if (hd.obj) handle_put(&hd);
+    int  refs = v ? burrow_total_refs(v) : -1;
+    struct wh_books was = wh_read(p);
+    u32  budget = p->as->page_budget;
+    bool clean = true, nomem = true;
+    u32  refused = 0;
+    s64  va = -1;
+    for (u32 room = 0; room < 8 && va < 0; room++) {
+        p->as->page_budget = p->as->page_count + room;
+        va = wh_map(p, (hidx_t)h, 0, (u64)n * PAGE_SIZE, WH_RW);
+        if (va > 0) break;
+        refused++;
+        nomem = va == -T_E_NOMEM && nomem;
+        clean = wh_books_are(p, &was) && v && burrow_total_refs(v) == refs && clean;
+    }
+    p->as->page_budget = budget;
+    bool all = va > 0 && wh_leaves(p->as, (u64)va, n, true);
+    if (v) burrow_unref(v);
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && v != NULL, "fixture");
+    TEST_ASSERT(refused >= 4u, "refused at each table it needs, the second leaf table too");
+    TEST_ASSERT(nomem, "each time ENOMEM");
+    TEST_ASSERT(clean, "with everything given back");
+    TEST_ASSERT(all, "and with room for its tables it is mapped whole");
+}
+
+void test_waterhole_map_limit(void) {
+    struct Proc *p = wh_proc(100);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64  h  = sys_waterhole_for_proc(p, 4ull * PAGE_SIZE, 0);
+    s64  h1 = sys_waterhole_for_proc(p, PAGE_SIZE, 0);
+    const u32 other = PROC_SHARED_MAP_MAX_PAGES - 4u;
+    bool ch = addrspace_charge_shared_map(p->as, other, false);
+    s64  at = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_R);
+    struct wh_books was = wh_read(p);
+    s64  past = wh_map(p, (hidx_t)h1, 0, PAGE_SIZE, WH_R);
+    bool same = wh_books_are(p, &was);
+    s64  un   = at > 0 ? sys_burrow_detach_for_proc(p, (u64)at, PAGE_SIZE) : -1;
+    s64  now  = wh_map(p, (hidx_t)h1, 0, PAGE_SIZE, WH_R);
+    if (ch) addrspace_uncharge_shared_map(p->as, other);
+    u32  left = p->as->shared_map_pages;
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && h1 >= 0 && ch, "fixture: four pages short of the limit");
+    TEST_ASSERT(at > 0, "a page of a four-page waterhole reaches it");
+    TEST_ASSERT(past == -T_E_NOMEM && same, "one page more is refused, and nothing changed");
+    TEST_ASSERT(un == 0 && now > 0 && left == 1u, "and fits when the first has gone");
+}
+
+// A child would map memory nobody counted for it.
+void test_waterhole_fork_refused_while_mapped(void) {
+    struct Proc *p = wh_proc(100);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64  h   = sys_waterhole_for_proc(p, 2ull * PAGE_SIZE, 0);
+    struct AddrSpace *open = addrspace_clone(p->as, false);
+    bool can = open != NULL;
+    if (open) addrspace_unref(open);
+    s64  va  = wh_map(p, (hidx_t)h, 0, 2ull * PAGE_SIZE, WH_RW);
+    struct wh_books was = wh_read(p);
+    struct AddrSpace *kid = addrspace_clone(p->as, false);
+    bool no  = kid == NULL;
+    if (kid) addrspace_unref(kid);
+    bool same = wh_books_are(p, &was) && va > 0 && wh_leaves(p->as, (u64)va, 2, true);
+    s64  un  = va > 0 ? sys_burrow_detach_for_proc(p, (u64)va, 2ull * PAGE_SIZE) : -1;
+    struct AddrSpace *then = addrspace_clone(p->as, false);
+    bool can2 = then != NULL;
+    if (then) addrspace_unref(then);
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && can, "a handle alone does not stop a fork");
+    TEST_ASSERT(va > 0 && no, "a mapping does");
+    TEST_ASSERT(same, "and the parent's is untouched");
+    TEST_ASSERT(un == 0 && can2, "without it the space can be copied again");
+}
+
+// Two Procs, two addresses, one memory; and what an operator is shown of it.
+void test_waterhole_two_spaces_one_memory(void) {
+    struct Proc *p = wh_proc(100), *q = wh_proc(100);
+    if (!p || !q) { wh_drop(p); wh_drop(q); TEST_ASSERT(false, "proc_alloc"); return; }
+    s64  h   = sys_waterhole_for_proc(p, 2ull * PAGE_SIZE, 0);
+    int  cp  = handle_table_copy_into(q, p);
+    bool pay = wh_held(p, 2) && wh_held(q, 2);
+    s64  pad = sys_burrow_attach_for_proc(q, 16ull * PAGE_SIZE);
+    s64  a   = wh_map(p, (hidx_t)h, 0, 2ull * PAGE_SIZE, WH_RW);
+    s64  b   = wh_map(q, (hidx_t)h, 0, 2ull * PAGE_SIZE, WH_RW);
+    u32  x = 0x1111AAAAu, y = 0x2222BBBBu, gx = 0, gy = 0;
+    bool io  = a > 0 && b > 0 &&
+               mmu_cross_proc_write(p->as->pgtable_root, (u64)a + 8, &x, 4) == 4 &&
+               mmu_cross_proc_write(q->as->pgtable_root, (u64)b + PAGE_SIZE, &y, 4) == 4 &&
+               mmu_cross_proc_read(q->as->pgtable_root, (u64)b + 8, &gx, 4) == 4 &&
+               mmu_cross_proc_read(p->as->pgtable_root, (u64)a + PAGE_SIZE, &gy, 4) == 4;
+    // The maker leaves; the other goes on.
+    wh_drop(p);
+    u32  gz = 0, gw = 0;
+    bool on  = b > 0 && mmu_cross_proc_read(q->as->pgtable_root, (u64)b + 8, &gz, 4) == 4 &&
+               sys_pread_for_proc(q, (hidx_t)h, (u8 *)&gw, 4, PAGE_SIZE) == 4;
+    wh_drop(q);
+
+    TEST_ASSERT(h >= 0 && cp == 1 && pay, "each holder pays for the whole");
+    TEST_ASSERT(pad > 0 && a > 0 && b > 0 && a != b, "mapped at two addresses");
+    TEST_ASSERT(io && gx == x && gy == y, "each sees what the other wrote");
+    TEST_ASSERT(on && gz == x && gw == y, "and goes on when the maker has gone");
+}

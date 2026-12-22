@@ -1321,6 +1321,20 @@ changes nothing a single bucket's order depends on; and the hash. A stop or a ca
 wakes a waiter before a mark reaches it lands in the code as an uncounted OK, which the model
 reaches only through `Deadline`: the same state and the same count.
 
+## torpor_key.tla — what a futex word is, in memory that spaces share (B-4)
+
+| Spec | Code |
+|---|---|
+| `Key` with KEY = "id" | `torpor_key_of`, `burrow_futex_key` |
+| `mem[a]`, `nextId` | `Burrow.futex_id`, from a counter in `burrow_futex_id_set` |
+| `open` | the waterhole's one handle reference, dropped by `devwaterhole_fd_close`; the payer's for `BURROW_TYPE_ANON_SHARED` |
+| `Map`, `Unmap` | `burrow_map_waterhole`, a fork's `clone_one_vma`; `burrow_unmap_in`, `vma_detach_range_in` |
+| `Swept` | the dual count (I-7) |
+| `KeyIsTheWord` | `torpor.key_is_the_shared_memory`, `torpor.key_across_a_fork`, `torpor.key_is_the_address_space` |
+| `Counted` | no reference in `struct torpor_waiter`; `torpor.sleeper_keeps_no_memory` |
+
+`specs/check-torpor.sh` runs both modules.
+
 ## notes.tla — DROPPED (2026-05-23 spec-to-code suspension)
 
 Never written. The kernel notes substrate (Phase 6, sub-chunk 13a) is

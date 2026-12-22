@@ -3,10 +3,10 @@ id: sub-kernel-waterhole
 type: sub
 parent: moc-kernel-ipc-wake
 title: "waterhole — a block of memory that is an open file"
-code: ["kernel/waterhole.c", "kernel/include/thylacine/waterhole.h"]
+code: ["kernel/waterhole.c", "kernel/include/thylacine/waterhole.h", "kernel/test/test_waterhole.c"]
 audit: hard
 guarded-by: [inv-i7, inv-i32, inv-i12]
-validated-by: [spec-burrow, gate-smp]
+validated-by: [spec-burrow, spec-torpor-key, gate-smp]
 locks: []
 created: 2026-12-22
 updated: 2026-12-22
@@ -73,6 +73,11 @@ that must check what it reads copies first (document 8).
 (the held count); a mapper for the whole, for each mapping (`vma_shared_in_pages`); page
 tables are the space's own pages. The pagemap's nodes, one page in 512, are the pool's alone.
 [[inv-i12]]: no path maps it X; `.may_back_mapping` and `.may_back_exec` stay unset.
+
+## Tests
+
+`waterhole.*` (13) drive the system calls' cores and read the mappings in the space's own page
+tables; `torpor.key_is_the_shared_memory` and `torpor.sleeper_keeps_no_memory` are the futex's.
 
 ## Error paths
 

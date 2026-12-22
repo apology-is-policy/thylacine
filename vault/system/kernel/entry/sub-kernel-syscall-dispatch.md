@@ -2053,6 +2053,11 @@ length-first order.) It decides the native word and dispatches:
 - FIXED with a file -> `sys_mmap_fixed_file_for_proc` (arm 2: R or R|X
   through the Image cache, RW as `mmap_eager_copy`'s private copy).
 
+`BURROW_MAP_SHARED` (B-4) goes to none of the three: `map_shared_for_proc` maps the
+memory of a [[sub-kernel-waterhole]] itself, at an address the kernel picks. Its word is
+decided first, before any lookup: X is `-EACCES`; no R, FIXED or a nonzero `addr` is
+`-EINVAL`. Without the flag a waterhole is refused by the cores (`-ENODEV`).
+
 Both Image-cache arms pass `image_lookup_or_create_at` the mapper's space and
 its I-32 verdict (vote 118): a private image's every minted page is charged
 to the space that created the mapping ([[sub-kernel-image]],
