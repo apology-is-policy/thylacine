@@ -38,6 +38,13 @@ impl NicDevice {
         self.rx.borrow().len()
     }
 
+    /// Bring each of them twice.
+    pub fn repeat(&self) {
+        let mut rx = self.rx.borrow_mut();
+        let twice = rx.iter().flat_map(|f| [f.clone(), f.clone()]).collect();
+        *rx = twice;
+    }
+
     /// Lose them.
     pub fn lose(&self) -> usize {
         let n = self.waiting();

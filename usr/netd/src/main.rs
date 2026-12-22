@@ -574,11 +574,6 @@ impl Driver for NetD {
                 server::DhcpDelta::None => {}
             }
 
-            // #293: abort any TCP connect stuck SynSent past CONNECT_TIMEOUT_MS, so
-            // an abandoned dial to an UNREACHABLE host stops re-ARPing forever
-            // (which starves DNS via smoltcp's global ARP rate-limit). Cheap scan.
-            net.sweep_stale_connects();
-
             // Deliver any deferred accepts whose inbound call has landed: rebind
             // the blocked listen fid onto the accepted connection's ctl and send
             // the held Rlopen (NET-DESIGN 3.4 server side). A reply that cannot be

@@ -40,6 +40,8 @@ pub fn machine(ip: [u8; 4], mut nic: NicDevice, base: Instant) -> Box9 {
     let (server_end, end) = UnixStream::pair().unwrap();
     end.set_nonblocking(true).unwrap();
     use std::os::fd::AsRawFd;
+    // netd writes an answer to its end, and only this thread would make room there.
+    roomy(server_end.as_raw_fd());
     let mut m = Box9 {
         net,
         nic,
@@ -63,6 +65,22 @@ pub fn machine(ip: [u8; 4], mut nic: NicDevice, base: Instant) -> Box9 {
     let t = m.start(p9::P9_TATTACH, &a);
     m.wait(t).unwrap();
     m
+}
+
+/// Buffers that hold a few of the largest frames.
+fn roomy(fd: i32) {
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
+    }
+    let (level, names) = if cfg!(target_os = "macos") {
+        (0xffff, [0x1001, 0x1002])
+    } else {
+        (1, [7, 8])
+    };
+    for name in names {
+        let r = unsafe { setsockopt(fd, level, name, &(256 * 1024), 4) };
+        assert_eq!(r, 0);
+    }
 }
 
 /// A machine whose cable ends nowhere.
@@ -96,7 +114,6 @@ impl Box9 {
     /// One pass of netd's serve loop.
     pub fn turn(&mut self) {
         self.net.poll(&mut self.nic);
-        self.net.sweep_stale_connects();
         for d in self.net.poll_accepts() {
             assert!(self.conn.complete_accept(&mut self.net, d));
         }

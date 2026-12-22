@@ -13,6 +13,11 @@ pub mod time {
     pub struct Instant(std::time::Instant);
 
     impl Instant {
+        /// The same moment as seen from `secs` later, for a test of a deadline.
+        pub fn earlier(self, secs: u64) -> Instant {
+            Instant(self.0 - std::time::Duration::from_secs(secs))
+        }
+
         pub fn now() -> Instant {
             Instant(std::time::Instant::now())
         }

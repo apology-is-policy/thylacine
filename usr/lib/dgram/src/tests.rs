@@ -161,7 +161,8 @@ fn a_reader_learns_who_sent_it_and_can_answer() {
 fn one_conversation_on_every_address_hears_both_worlds() {
     let mut t = table(2);
     on(&mut t, 0, ANY, 9000);
-    t.send(1, Some(&to(Addr::new(NIC, 9000))), b"own", &HOST).unwrap();
+    t.send(1, Some(&to(Addr::new(NIC, 9000))), b"own", &HOST)
+        .unwrap();
     t.arrive(FAR, Addr::new(NIC, 9000), b"far", &HOST);
     let (h, d) = read(&mut t, 0);
     assert_eq!((h.remote.ip, h.local.ip, &d[..]), (NIC, NIC, &b"own"[..]));
@@ -272,7 +273,10 @@ fn where_a_write_may_go() {
     let other = to(Addr::new(FAR.ip, 54));
     assert_eq!(t.send(0, Some(&other), b"x", &HOST), Err(E_ISCONN));
     t.disconnect(0);
-    assert_eq!((t.peer(0), t.local(0)), (None, Some(Addr::new(ANY, PICK_FIRST))));
+    assert_eq!(
+        (t.peer(0), t.local(0)),
+        (None, Some(Addr::new(ANY, PICK_FIRST)))
+    );
     assert!(t.send(0, Some(&other), b"x", &HOST).is_ok());
     assert_eq!(t.connect(1, Addr::new(FAR.ip, 0), &HOST), Err(E_INVAL));
 }
@@ -314,10 +318,7 @@ fn the_source_address_fits_the_way() {
         Err(E_ADDRNOTAVAIL),
         "not inside this machine either"
     );
-    assert_eq!(
-        t.send(0, Some(&as_(NIC)), b"x", &HOST),
-        Err(E_ADDRNOTAVAIL)
-    );
+    assert_eq!(t.send(0, Some(&as_(NIC)), b"x", &HOST), Err(E_ADDRNOTAVAIL));
 }
 
 #[test]
@@ -329,7 +330,10 @@ fn too_large_is_refused_not_cut() {
     assert!(t.send(1, Some(&to(b)), &big[1..], &HOST).is_ok());
     let mut out = vec![0u8; MAX_PAYLOAD + 9];
     assert_eq!(t.recv(0, &mut out, false, false), Recv::Data(MAX_PAYLOAD));
-    assert_eq!(t.send(1, Some(&to(FAR)), &big[..1473], &HOST), Err(E_MSGSIZE));
+    assert_eq!(
+        t.send(1, Some(&to(FAR)), &big[..1473], &HOST),
+        Err(E_MSGSIZE)
+    );
     assert!(t.send(1, Some(&to(FAR)), &big[..1472], &HOST).is_ok());
 }
 
@@ -391,7 +395,10 @@ fn the_network_delivers_only_where_it_can_be_heard() {
     on(&mut t, 1, ANY, 701);
     on(&mut t, 2, NIC, 702);
     t.connect(3, Addr::new(LOCALHOST, 700), &HOST).unwrap();
-    assert_eq!([0, 1, 2, 3].map(|n| t.nic_port(n)), [None, Some(701), Some(702), None]);
+    assert_eq!(
+        [0, 1, 2, 3].map(|n| t.nic_port(n)),
+        [None, Some(701), Some(702), None]
+    );
     t.disconnect(3);
     assert_eq!(t.nic_port(3), Some(PICK_FIRST));
     t.hangup(1);
@@ -402,12 +409,14 @@ fn the_network_delivers_only_where_it_can_be_heard() {
 fn zeros_as_a_destination_are_this_machine() {
     let mut t = table(2);
     on(&mut t, 0, LOCALHOST, 700);
-    t.send(1, Some(&to(Addr::new(ANY, 700))), b"x", &HOST).unwrap();
+    t.send(1, Some(&to(Addr::new(ANY, 700))), b"x", &HOST)
+        .unwrap();
     assert_eq!(read(&mut t, 0).1, b"x");
     t.connect(1, Addr::new(ANY, 700), &HOST).unwrap();
     assert_eq!(t.peer(1), Some(Addr::new(LOCALHOST, 700)));
     assert_eq!(t.local(1).unwrap().ip, LOCALHOST);
-    t.send(1, Some(&to(Addr::new(ANY, 700))), b"y", &HOST).unwrap();
+    t.send(1, Some(&to(Addr::new(ANY, 700))), b"y", &HOST)
+        .unwrap();
     assert_eq!(read(&mut t, 0).1, b"y");
 }
 

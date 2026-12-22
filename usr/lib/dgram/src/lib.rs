@@ -67,17 +67,22 @@ pub struct Host {
     pub random: u16,
 }
 
+/// The ports a conversation may get that names none, from a random start.
+pub fn ports(random: u16) -> impl Iterator<Item = u16> {
+    (0..PICK_COUNT).map(move |k| PICK_FIRST + (random % PICK_COUNT + k) % PICK_COUNT)
+}
+
 pub fn is_loopback(ip: Ip4) -> bool {
     ip[0] == 127
 }
 
 impl Host {
-    fn is_local(&self, ip: Ip4) -> bool {
+    pub fn is_local(&self, ip: Ip4) -> bool {
         is_loopback(ip) || self.nic == Some(ip)
     }
 
-    /// The source address of a datagram for `to` from a conversation on `bound`.
-    fn source(&self, bound: Ip4, to: Ip4) -> Result<Ip4, u32> {
+    /// The source address of what goes to `to` from a conversation on `bound`.
+    pub fn source(&self, bound: Ip4, to: Ip4) -> Result<Ip4, u32> {
         if self.is_local(to) {
             return Ok(if bound != ANY {
                 bound
@@ -305,8 +310,7 @@ impl Table {
     }
 
     fn pick(&self, ip: Ip4, random: u16) -> Result<u16, u32> {
-        (0..PICK_COUNT)
-            .map(|k| PICK_FIRST + (random % PICK_COUNT + k) % PICK_COUNT)
+        ports(random)
             .find(|&port| self.free(Addr::new(ip, port)))
             .ok_or(E_ADDRINUSE)
     }
@@ -463,6 +467,11 @@ impl Table {
         c.queued += packet.cost();
         c.queue.push_back(packet);
         true
+    }
+
+    /// The error a send met and that no request was told yet: this one is.
+    pub fn take_error(&mut self, n: u32) -> Option<u32> {
+        self.conv_mut(n)?.failed.take()
     }
 
     /// One read, one datagram, cut to `out`. With `header` the addresses stand
