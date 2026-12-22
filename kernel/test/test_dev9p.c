@@ -127,6 +127,8 @@ static u32  g_twrite_last_seq, g_clunk_last_seq, g_tfsync_last_seq;
 static u32  g_tlopen_last_seq, g_tread_last_seq, g_wga_last_seq, g_tsetattr_last_seq;
 static u64  g_twalk_path_ov, g_tlopen_path_ov;   // 0: the canonical paths
 static u32  g_twrite_fail_ecode;     // != 0: the NEXT Twrite answers Rlerror(ecode), then clears
+static u32  g_twrite_piece;          // != 0: a Twrite takes no more than this
+static u32  g_twrite_fail_at;        // != 0: g_twrite_fail_ecode waits for this Twrite of the log
 static u32  g_tlopen_fail_ecode; // one-shot Tlopen errno control
 static u32  g_mkdir_fail_ecode;      // != 0: the NEXT Tmkdir answers Rlerror(ecode), then clears
 static u32  g_tlcreate_fail_ecode;   // #99: != 0: the NEXT Tlcreate answers Rlerror(ecode), then clears
@@ -485,7 +487,7 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         g_twrite_seen++;
         g_twrite_last_seq = g_wire_seq;
         if (g_twrite_log_n < 8) g_twrite_off_log[g_twrite_log_n++] = g_twrite_req_offset;
-        if (g_twrite_fail_ecode) {
+        if (g_twrite_fail_ecode && (!g_twrite_fail_at || g_twrite_fail_at == g_twrite_log_n)) {
             u32 ec = g_twrite_fail_ecode;
             g_twrite_fail_ecode = 0;
             size_t etotal = P9_HDR_LEN + 4;
@@ -508,6 +510,7 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
                 if (req[23 + i] != wb_pat(g_twrite_req_offset + i))
                     g_twrite_pat_ok = false;
         }
+        if (g_twrite_piece && count > g_twrite_piece) count = g_twrite_piece;
         g_twrite_total += count;
         size_t total = P9_HDR_LEN + 4;
         if (resp_cap < total) return -1;
@@ -3249,6 +3252,103 @@ void test_dev9p_prw_conversation_marks(void) {
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);        // releases the handle -> clunks nc's fid
     teardown(root);
+}
+
+// A stream takes part of a write. One that may wait goes on until all is taken, each
+// further request marked as the rest of one; one that may not wait, and a write to
+// any other file, gives the count of the first.
+void test_dev9p_write_goes_on(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "client+root");
+    struct Spoor *nc = spoor_clone(root);
+    const char *name = "file";
+    struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
+    TEST_ASSERT(w != NULL, "walk");
+    walkqid_free(w);
+    TEST_ASSERT(dev9p.open(nc, 2) != NULL, "open ORDWR");
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, nc);
+    TEST_ASSERT(fd >= 0, "handle_alloc");   // adopts nc's ref
+
+    static const u8 payload[7] = {'a','b','c','d','e','f','g'};
+    static u8 last[8];
+    const u64 rest = P9_DATA_ASK | P9_DATA_REST;
+    u8 *capture = g_twrite_cap_buf;
+    g_twrite_cap_buf = last;
+    g_twrite_piece = 3;
+
+    g_twrite_log_n = 0;
+    s64 plain = sys_write_for_proc(p, fd, payload, 7);
+    u32 plain_n = g_twrite_log_n;
+
+    nc->qid.type |= QTPOLL;
+    g_twrite_log_n = 0;
+    s64 whole = sys_write_for_proc(p, fd, payload, 7);
+    u32 whole_n = g_twrite_log_n;
+    u64 off0 = g_twrite_off_log[0], off1 = g_twrite_off_log[1], off2 = g_twrite_off_log[2];
+    u32 last_len = g_twrite_cap_len;
+    u8  last_byte = last[0];
+
+    g_twrite_log_n = 0;
+    s64 marked = sys_pwrite_for_proc(p, fd, payload, 7, (s64)P9_DATA_ASK);
+    u64 moff1 = g_twrite_off_log[1];
+
+    // What stops the rest is not this writer's to hear.
+    g_twrite_log_n = 0;
+    g_twrite_fail_ecode = T_E_IO;
+    g_twrite_fail_at = 3;
+    s64 stopped = sys_write_for_proc(p, fd, payload, 7);
+    u32 stopped_n = g_twrite_log_n;
+
+    TEST_EXPECT_EQ(handle_set_nonblock(p, fd, true), 0, "O_NONBLOCK on");
+    g_twrite_log_n = 0;
+    s64 now = sys_write_for_proc(p, fd, payload, 7);
+    u32 now_n = g_twrite_log_n;
+    TEST_EXPECT_EQ(handle_set_nonblock(p, fd, false), 0, "O_NONBLOCK off");
+    g_twrite_log_n = 0;
+    s64 asked = sys_pwrite_for_proc(p, fd, payload, 7, (s64)P9_DATA_NOWAIT);
+    u32 asked_n = g_twrite_log_n;
+
+    // A read of no bytes: with a mark a question, without one nothing.
+    u8 none[1];
+    g_tread_req_offset = 0xdeadbeefull;
+    s64 quiet = sys_pread_for_proc(p, fd, none, 0, 0);
+    u64 quiet_off = g_tread_req_offset;
+    s64 cursor = sys_read_for_proc(p, fd, none, 0);
+    g_tread_file_size = 1;      // a server that honours the count
+    s64 told = sys_pread_for_proc(p, fd, none, 0, (s64)P9_DATA_ASK);
+    u64 told_off = g_tread_req_offset;
+    g_tread_file_size = 0;
+
+    g_twrite_cap_buf = capture;
+    g_twrite_piece = g_twrite_fail_at = g_twrite_fail_ecode = 0;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);        // releases the handle -> clunks nc's fid
+    teardown(root);
+
+    TEST_EXPECT_EQ(plain, 3L, "a plain file: what the server took");
+    TEST_EXPECT_EQ(plain_n, 1u, "in one Twrite");
+    TEST_EXPECT_EQ(whole, 7L, "a stream: all of it");
+    TEST_EXPECT_EQ(whole_n, 3u, "in three");
+    TEST_ASSERT(off0 < P9_DATA_ASK, "the first is as the caller asked");
+    TEST_EXPECT_EQ(off1, rest, "the second says it is the rest");
+    TEST_EXPECT_EQ(off2, rest, "and the third");
+    TEST_EXPECT_EQ(last_len, 1u, "the last carries the last byte");
+    TEST_EXPECT_EQ(last_byte, 'g', "that one");
+    TEST_EXPECT_EQ(marked, 7L, "a marked write too");
+    TEST_EXPECT_EQ(moff1, rest, "keeps its mark");
+    TEST_EXPECT_EQ(stopped, 6L, "an error after some bytes gives their count");
+    TEST_EXPECT_EQ(stopped_n, 3u, "and ends the write");
+    TEST_EXPECT_EQ(now, 3L, "O_NONBLOCK: what fits now");
+    TEST_EXPECT_EQ(now_n, 1u, "and no more is asked");
+    TEST_EXPECT_EQ(asked, 3L, "the same for the mark");
+    TEST_EXPECT_EQ(asked_n, 1u, "alone");
+    TEST_EXPECT_EQ(quiet, 0L, "a read of nothing is nothing");
+    TEST_EXPECT_EQ(cursor, 0L, "at the cursor too");
+    TEST_EXPECT_EQ(quiet_off, 0xdeadbeefull, "and no server hears of it");
+    TEST_EXPECT_EQ(told, 0L, "with a mark it is asked");
+    TEST_EXPECT_EQ(told_off, P9_DATA_ASK, "of the server");
 }
 
 // #47: SYS_WSTAT is kind-gated only. POSIX fchmod(2) works on an fd opened

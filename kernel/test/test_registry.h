@@ -2174,6 +2174,7 @@ void test_dev9p_stat_native_maps_getattr(void);
 void test_dev9p_wstat_native_drives_setattr(void);
 void test_dev9p_prw_wire_offset_and_cursor(void);
 void test_dev9p_prw_conversation_marks(void);
+void test_dev9p_write_goes_on(void);
 void test_dev9p_wstat_readonly_fd(void);
 void test_dev9p_wstat_size(void);
 void test_dev9p_cape(void);

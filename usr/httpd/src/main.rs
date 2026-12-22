@@ -26,7 +26,7 @@ use alloc::string::String;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::{netpump, palette};
+use coreutils::palette;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::{self, OpenOptions};
 use libthyla_rs::io::Read;
@@ -134,12 +134,6 @@ fn run(args: Args) -> i64 {
 /// Serve one connection: read the request line, dispatch GET/HEAD, log the
 /// result. Best-effort -- any read/write error just drops the connection.
 fn handle(stream: &mut TcpStream, dir: &str, peer: &str, on: bool) {
-    let ready = match stream.ready_fd() {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    let rfd = ready.as_raw_fd();
-
     // Read up to the request line terminator (CRLF) or the cap.
     let mut buf = [0u8; REQ_CAP];
     let mut got = 0usize;
@@ -148,7 +142,7 @@ fn handle(stream: &mut TcpStream, dir: &str, peer: &str, on: bool) {
             break p;
         }
         if got == buf.len() {
-            respond_error(stream, rfd, 400, "Bad Request");
+            respond_error(stream, 400, "Bad Request");
             log(stream_log("?", "?", 400, 0, peer, on));
             return;
         }
@@ -165,10 +159,10 @@ fn handle(stream: &mut TcpStream, dir: &str, peer: &str, on: bool) {
     let path = parts.next().unwrap_or("/");
 
     let (code, sent) = match method {
-        "GET" => serve(stream, rfd, dir, path, false),
-        "HEAD" => serve(stream, rfd, dir, path, true),
+        "GET" => serve(stream, dir, path, false),
+        "HEAD" => serve(stream, dir, path, true),
         _ => {
-            respond_error(stream, rfd, 405, "Method Not Allowed");
+            respond_error(stream, 405, "Method Not Allowed");
             (405, 0)
         }
     };
@@ -179,25 +173,25 @@ fn handle(stream: &mut TcpStream, dir: &str, peer: &str, on: bool) {
 /// Streams the body in CHUNK-sized reads so an arbitrarily large file never has
 /// to be resident. The status line is committed before the body, so a mid-stream
 /// error cannot change the status (best-effort, like any HTTP/1.0 server).
-fn serve(stream: &mut TcpStream, rfd: i32, dir: &str, path: &str, head_only: bool) -> (u16, u64) {
+fn serve(stream: &mut TcpStream, dir: &str, path: &str, head_only: bool) -> (u16, u64) {
     let full = match sanitize(dir, path) {
         Some(f) => f,
         None => {
-            respond_error(stream, rfd, 400, "Bad Request");
+            respond_error(stream, 400, "Bad Request");
             return (400, 0);
         }
     };
     let md = match fs::metadata(&full) {
         Ok(m) => m,
         Err(_) => {
-            respond_error(stream, rfd, 404, "Not Found");
+            respond_error(stream, 404, "Not Found");
             return (404, 0);
         }
     };
     if md.is_dir() {
         // No directory listing at v1.0; a directory is a 404 unless it has an
         // index (sanitize already mapped "/" -> "/index.html").
-        respond_error(stream, rfd, 404, "Not Found");
+        respond_error(stream, 404, "Not Found");
         return (404, 0);
     }
 
@@ -207,7 +201,7 @@ fn serve(stream: &mut TcpStream, rfd: i32, dir: &str, path: &str, head_only: boo
         len,
         content_type(&full)
     );
-    if !netpump::send_all(stream, hdr.as_bytes(), rfd) {
+    if stream.write_all(hdr.as_bytes()).is_err() {
         return (200, 0);
     }
     if head_only {
@@ -224,7 +218,7 @@ fn serve(stream: &mut TcpStream, rfd: i32, dir: &str, path: &str, head_only: boo
         match file.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                if !netpump::send_all(stream, &chunk[..n], rfd) {
+                if stream.write_all(&chunk[..n]).is_err() {
                     break;
                 }
                 sent += n as u64;
@@ -236,7 +230,7 @@ fn serve(stream: &mut TcpStream, rfd: i32, dir: &str, path: &str, head_only: boo
 }
 
 /// Send a minimal `text/plain` error response.
-fn respond_error(stream: &mut TcpStream, rfd: i32, code: u16, reason: &str) {
+fn respond_error(stream: &mut TcpStream, code: u16, reason: &str) {
     let body = format!("{} {}\n", code, reason);
     let hdr = format!(
         "HTTP/1.0 {} {}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
@@ -244,8 +238,8 @@ fn respond_error(stream: &mut TcpStream, rfd: i32, code: u16, reason: &str) {
         reason,
         body.len()
     );
-    let _ = netpump::send_all(stream, hdr.as_bytes(), rfd);
-    let _ = netpump::send_all(stream, body.as_bytes(), rfd);
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
 }
 
 /// Map a request path under `dir` to a namespace path, rejecting traversal.

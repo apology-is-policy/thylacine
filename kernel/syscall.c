@@ -1794,7 +1794,8 @@ static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
     if (positioned && len > (u64)INT64_MAX - (u64)off) return -T_E_INVAL;
     if (positioned && off_asks_a_stranger(c, off))   return -T_E_NOTSOCK;
     if (positioned && (!c->dev || !c->dev->seekable)) return -1;
-    if (len == 0)                                    return 0;
+    // With a mark, a read of no bytes is a question (dev9p_read).
+    if (len == 0 && !(positioned && (u64)off >= P9_DATA_ASK)) return 0;
     if (!c->dev || !c->dev->read)                    return -T_E_INVAL;
     // The cursor is read with acquire and advanced with release, so what a Dev
     // published beside it before returning (devctl's /ctl/procs snapshot in
@@ -13582,7 +13583,9 @@ static s64 viv_sock_connect_dial_on(struct Proc *p, struct viv_socktab *tab,
         // slow one. Unreachable today (clen <= 48, far under any negotiated
         // msize) and checked anyway, because "wrote some of a command" must
         // never read as success.
+        // A refusal carries netd's reason (NET-DESIGN 3.6).
         s64 w = spoor_write_on(ctl, (const u8 *)cmd, clen, false, 0);
+        if (w < -1)               return w;
         if (w != (s64)clen)       return -(s64)T_E_CONNREFUSED;
         raddr = ((u32)ip4[0] << 24) | ((u32)ip4[1] << 16)
               | ((u32)ip4[2] << 8)  |  (u32)ip4[3];

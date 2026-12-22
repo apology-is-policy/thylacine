@@ -114,15 +114,20 @@ impl Box9 {
     /// One pass of netd's serve loop.
     pub fn turn(&mut self) {
         self.net.poll(&mut self.nic);
-        for d in self.net.poll_accepts() {
-            assert!(self.conn.complete_accept(&mut self.net, d));
-        }
+        self.accepts();
         assert!(self.conn.poll_data(&mut self.net));
         assert!(self.conn.poll_writes(&mut self.net));
         assert!(self.conn.poll_ready(&mut self.net));
         assert!(self.conn.poll_connects(&mut self.net));
         self.net.poll(&mut self.nic);
         self.collect();
+    }
+
+    /// The part of a pass that hands out the calls.
+    pub fn accepts(&mut self) {
+        for d in self.net.poll_accepts() {
+            assert!(self.conn.complete_accept(&mut self.net, d));
+        }
     }
 
     fn collect(&mut self) {

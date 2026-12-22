@@ -73,9 +73,22 @@ pub unsafe fn t_write(fd: i64, buf: *const u8, len: usize) -> i64 {
     c::write(fd as i32, buf, len) as i64
 }
 
+thread_local! {
+    static ALWAYS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// From now on every random byte of this thread is `b`: two random picks then meet.
+pub fn random_is(b: u8) {
+    ALWAYS.set(Some(b));
+}
+
 pub unsafe fn t_getrandom(buf: *mut u8, len: usize, _flags: u32) -> i64 {
     use std::hash::{BuildHasher, Hasher};
     for i in 0..len {
+        if let Some(b) = ALWAYS.get() {
+            *buf.add(i) = b;
+            continue;
+        }
         let h = std::collections::hash_map::RandomState::new();
         *buf.add(i) = h.build_hasher().finish() as u8;
     }

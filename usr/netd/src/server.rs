@@ -497,6 +497,7 @@ struct PendingWrite {
     tag: u16,
     /// A datagram's two ends.
     ends: Option<(dgram::Addr, dgram::Addr)>,
+    ask: p9::DataAsk,
     body: Vec<u8>,
     count: u32,
 }
@@ -2159,17 +2160,17 @@ impl Net {
 
     /// One write to `data`. A stream takes what fits, or with `wait` nothing before
     /// enough fits; a datagram goes whole or not at all.
-    fn data_put(&mut self, n: u32, data: &[u8], header: bool, wait: bool) -> Put {
+    fn data_put(&mut self, n: u32, data: &[u8], ask: p9::DataAsk, wait: bool) -> Put {
         let proto = self.slot_proto(n);
         let headers = proto == Some(PROTO_UDP) && self.slots[n as usize].headers;
         if proto == Some(PROTO_UDP) {
-            return self.udp_put(n, data, header || headers);
+            return self.udp_put(n, data, ask.addr || headers);
         }
-        if header {
+        if ask.addr {
             return Put::Fail(p9::E_OPNOTSUPP);
         }
         if proto == Some(PROTO_TCP) {
-            return self.tcp_put(n, data, wait);
+            return self.tcp_put(n, data, ask.rest, wait);
         }
         let h = match self.slot_socket(n) {
             Some(h) => h,
@@ -2207,7 +2208,7 @@ impl Net {
 
     /// The bytes [`Net::data_put`] took, for a caller with no error to give.
     fn data_send(&mut self, n: u32, data: &[u8]) -> usize {
-        match self.data_put(n, data, false, false) {
+        match self.data_put(n, data, p9::DataAsk::default(), false) {
             Put::Taken(k) => k,
             Put::Full(_) | Put::Fail(_) => 0,
         }
@@ -4024,7 +4025,7 @@ fn lo_udp_talk(
     (k == dgram::Header::LEN + 16).then_some(())?;
     // Send it back under the header it came with, first as a stranger.
     for n in [other, server] {
-        let sent = lo.data_put(n, &buf[..k], true, false);
+        let sent = lo.data_put(n, &buf[..k], ask, false);
         matches!(sent, Put::Taken(j) if j == k).then_some(())?;
     }
     let mut back = [0u8; 64];
@@ -4975,7 +4976,7 @@ impl Conn {
             let put = match w.ends {
                 Some((from, to)) => net.udp_out(w.slot_n, from, to, &w.body),
                 None if before.any(|b| b.slot_n == w.slot_n) => Put::Full(None),
-                None => net.data_put(w.slot_n, &w.body, false, true),
+                None => net.data_put(w.slot_n, &w.body, w.ask, true),
             };
             let r = match put {
                 Put::Full(_) => {
@@ -5686,7 +5687,7 @@ impl Conn {
         let asks_ready = kind == FK_READY || a.offset & p9::P9_DATA_READY != 0;
         if kind == FK_DATA && !asks_ready {
             let n = conn_n(f.path);
-            let Some(ask) = p9::data_ask(a.offset) else {
+            let Some(ask) = p9::data_ask(a.offset).filter(|q| !q.rest) else {
                 return self.err(tag, p9::E_INVAL);
             };
             let cap = (self.msize as usize)
@@ -6044,7 +6045,7 @@ impl Conn {
             let put = if behind {
                 Put::Full(None)
             } else {
-                net.data_put(n, payload, false, false)
+                net.data_put(n, payload, p9::DataAsk::default(), false)
             };
             return match put {
                 Put::Taken(k) => p9::build_rweftio(&mut self.out_buf, tag, k as u32),
@@ -6136,7 +6137,7 @@ impl Conn {
                 let put = if behind {
                     Put::Full(None)
                 } else {
-                    net.data_put(n, a.data, ask.addr, wait)
+                    net.data_put(n, a.data, ask, wait)
                 };
                 match put {
                     Put::Taken(k) => p9::build_rwrite(&mut self.out_buf, tag, k as u32),
@@ -6153,6 +6154,7 @@ impl Conn {
                             slot_n: n,
                             tag,
                             ends,
+                            ask,
                             body: a.data[skip..].to_vec(),
                             count: a.count,
                         });

@@ -1453,6 +1453,8 @@ pub const P9_DATA_NOWAIT: u64 = 1 << 59;
 pub const P9_DATA_PEEK: u64 = 1 << 60;
 pub const P9_DATA_ADDR: u64 = 1 << 61;
 pub const P9_DATA_READY: u64 = 1 << 62;
+/// Beside `P9_DATA_ASK`: see [`DataAsk::rest`].
+pub const P9_DATA_REST: u64 = 1 << 57;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub struct DataAsk {
@@ -1462,12 +1464,15 @@ pub struct DataAsk {
     pub peek: bool,
     /// `EAGAIN` where the request would wait.
     pub nowait: bool,
+    /// A write whose first bytes were taken already: its writer is told of those and not
+    /// of what stops the rest, so the error that stands goes on standing.
+    pub rest: bool,
 }
 
 /// `None` for an offset that asks for something this server does not know, which
 /// is refused: a bit of a later version must never pass for a cursor.
 pub fn data_ask(offset: u64) -> Option<DataAsk> {
-    const KNOWN: u64 = P9_DATA_ASK | P9_DATA_NOWAIT | P9_DATA_PEEK | P9_DATA_ADDR;
+    const KNOWN: u64 = P9_DATA_ASK | P9_DATA_NOWAIT | P9_DATA_PEEK | P9_DATA_ADDR | P9_DATA_REST;
     if offset < P9_DATA_ASK {
         return Some(DataAsk::default());
     }
@@ -1475,6 +1480,7 @@ pub fn data_ask(offset: u64) -> Option<DataAsk> {
         addr: offset & P9_DATA_ADDR != 0,
         peek: offset & P9_DATA_PEEK != 0,
         nowait: offset & P9_DATA_NOWAIT != 0,
+        rest: offset & P9_DATA_REST != 0,
     })
 }
 
@@ -1500,7 +1506,8 @@ mod tests {
             Some(DataAsk {
                 addr: true,
                 peek: true,
-                nowait: true
+                nowait: true,
+                ..plain
             })
         );
         assert_eq!(
@@ -1524,6 +1531,15 @@ mod tests {
                 ..plain
             })
         );
+        assert_eq!(
+            data_ask(P9_DATA_ASK | P9_DATA_REST),
+            Some(DataAsk {
+                rest: true,
+                ..plain
+            })
+        );
+        // Alone it lies among the cursors.
+        assert_eq!(data_ask(P9_DATA_REST), Some(plain));
         for bad in [
             P9_DATA_ADDR | 1,
             P9_DATA_ASK | 1,
@@ -1979,6 +1995,7 @@ mod tests {
             ("P9_DATA_PEEK", P9_DATA_PEEK),
             ("P9_DATA_ADDR", P9_DATA_ADDR),
             ("P9_DATA_READY", P9_DATA_READY),
+            ("P9_DATA_REST", P9_DATA_REST),
         ] {
             let bit: Option<u32> = h.lines().find_map(|l| {
                 let rest = l.strip_prefix("#define ")?.strip_prefix(name)?;

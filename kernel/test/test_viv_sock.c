@@ -56,6 +56,7 @@ static struct {
     u32  listen_opens, data_opens, ctl_reads, ctl_writes, ctl_clunks;
     u32  clone_n;         // the conversation a clone walk lands on
     u32  data_fail;       // != 0: the NEXT data Tlopen answers Rlerror(this)
+    u32  verb_fail;       // != 0: the NEXT ctl Twrite answers Rlerror(this)
     u32  accept_n;        // the conversation a listen open hands back
     const char *status;   // a status file's content; NULL: there is no status file
     u32  status_reads;
@@ -340,6 +341,11 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
                             (size_t)23 + i < req_len; i++)
                 g_ns.verb[g_ns.verb_len++] = (char)req[23 + i];
             g_ns.verb[g_ns.verb_len] = '\0';
+            if (g_ns.verb_fail) {
+                u32 ec = g_ns.verb_fail;
+                g_ns.verb_fail = 0;
+                return ns_lerror(resp, resp_cap, tag, ec);
+            }
         }
         int t = ns_hdr(resp, resp_cap, P9_HDR_LEN + 4, P9_RWRITE, tag);
         if (t < 0) return -1;
@@ -764,6 +770,16 @@ void test_vivsock_connect_failure_verdicts(void) {
     TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
     s64 tfd = ns_socket(p, VIV_NET_TCP, 13, VIV_SOCK_FRESH);
     s64 rfd = ns_socket(p, VIV_NET_TCP, 14, VIV_SOCK_FRESH);
+    s64 vfd = ns_socket(p, VIV_NET_TCP, 15, VIV_SOCK_FRESH);
+    g_ns.verb_fail = 101;   // ENETUNREACH: there is no way to the peer
+    u32 opens_before = g_ns.data_opens;
+    current_thread()->note_interruptible = true;
+    s64 rc_v = (vfd >= 0) ? viv_sock_connect_for_test(p, (u64)vfd, g_ns_peer, 80) : -1;
+    current_thread()->note_interruptible = false;
+    u32 opens_after = g_ns.data_opens;
+    struct viv_sock ev;
+    bool vrow = ns_row(p, vfd, &ev);
+
     g_ns.data_fail = 110;   // ETIMEDOUT: netd's connect deadline
     current_thread()->note_interruptible = true;
     s64 rc_t = (tfd >= 0) ? viv_sock_connect_for_test(p, (u64)tfd, g_ns_peer, 80) : -1;
@@ -787,7 +803,10 @@ void test_vivsock_connect_failure_verdicts(void) {
     u32  writes_after = g_ns.ctl_writes;
     ns_free(p);
 
-    TEST_ASSERT(tfd >= 0 && rfd >= 0, "both sockets' ctl opened");
+    TEST_ASSERT(tfd >= 0 && rfd >= 0 && vfd >= 0, "the sockets' ctl opened");
+    TEST_EXPECT_EQ(rc_v, -101L, "a dial that never left is refused as netd says");
+    TEST_EXPECT_EQ(opens_after - opens_before, 0u, "and nothing waits for it");
+    TEST_ASSERT(vrow && ev.state == VIV_SOCK_FRESH, "the row is FRESH");
     TEST_EXPECT_EQ(rc_t, -(s64)T_E_TIMEDOUT, "a timed-out dial is ETIMEDOUT, as netd says");
     TEST_ASSERT(trow && et.state == VIV_SOCK_FRESH && et.remote_port == 0,
                 "the timed-out row is FRESH with its peer forgotten");

@@ -265,6 +265,10 @@ _Static_assert((P9_POLL_SNAPSHOT & P9_POLL_MASK) == 0,
 #define P9_DATA_PEEK        (1ull << 60)  // a read that takes nothing
 #define P9_DATA_ADDR        (1ull << 61)  // the address header stands in front
 #define P9_DATA_READY       (1ull << 62)  // a readiness request (P9_POLL_* below it)
+// Beside P9_DATA_ASK, on a write whose first bytes a stream took already: the
+// writer is told of those and not of what stops the rest, so the error that
+// stands goes on standing.
+#define P9_DATA_REST        (1ull << 57)
 // Plan 9's Udphdr: raddr[16] laddr[16] ifcaddr[16] rport[2] lport[2], network
 // order, IPv4 as ::ffff:a.b.c.d. A write names its destination in raddr and
 // rport (all zero: the peer); a read is told the sender there.
@@ -272,7 +276,7 @@ _Static_assert((P9_POLL_SNAPSHOT & P9_POLL_MASK) == 0,
 // The largest datagram a server takes. One byte more still fits a frame, so a
 // larger one is refused by the server and never cut on the way to it.
 #define P9_DATAGRAM_MAX     32512u
-_Static_assert((P9_POLL_MASK | P9_POLL_SNAPSHOT) < P9_DATA_ASK,
+_Static_assert((P9_POLL_MASK | P9_POLL_SNAPSHOT) < P9_DATA_REST,
                "a readiness request's own bits lie below the marks");
 
 // =============================================================================

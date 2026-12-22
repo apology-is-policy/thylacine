@@ -10,6 +10,7 @@ const ASK: u64 = p9::P9_DATA_ASK;
 const NOWAIT: u64 = p9::P9_DATA_NOWAIT;
 const PEEK: u64 = p9::P9_DATA_PEEK;
 const ADDR: u64 = p9::P9_DATA_ADDR;
+const REST: u64 = p9::P9_DATA_REST;
 
 #[test]
 fn self_tests() {
@@ -179,9 +180,12 @@ fn a_call_crosses_the_cable_and_ends() {
     // The answer is written after the question's end, and read after everything ended.
     a.verb("tcp", an, "hangup").unwrap();
     assert_eq!(a.write(ad, 0, b"x"), Err(p9::E_PIPE));
+    assert_eq!(a.ready(ad), POLLOUT);
     assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), b"");
+    assert_eq!(b.ready(bd), POLLIN | POLLOUT);
     assert_eq!(b.write(bd, 0, b"answer"), Ok(6));
     b.verb("tcp", bn, "hangup").unwrap();
+    assert_eq!(b.ready(bd), POLLIN | POLLOUT | POLLHUP);
     until(&mut [&mut a, &mut b], |m| {
         m[0].end("tcp", an, "status") == "Closed"
     });
@@ -214,7 +218,83 @@ fn a_listener_keeps_the_calls_in_their_order() {
         assert_eq!(a.write(d, 0, &[k as u8]), Ok(1), "conversation {n}");
         assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), [k as u8]);
     }
+    for _ in 0..stream::BACKLOG {
+        dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    }
+    // The next call is on its way while one of these is taken: there is room for it.
+    let (n, _) = a.socket("tcp").unwrap();
+    a.verb("tcp", n, "connect 10.0.0.2!80").unwrap();
+    a.turn();
+    b.start_open(&format!("tcp/{ln}/listen"), 2).unwrap();
+    b.accepts();
+    until(&mut [&mut b, &mut a], |m| {
+        m[1].end("tcp", n, "status") == "Established"
+    });
+}
+
+#[test]
+fn calls_that_come_together_are_all_heard() {
+    let (mut a, mut b) = two();
+    listen(&mut b, "*!80");
+    // The first call settles who has which hardware address.
     dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let calls: Vec<u32> = (0..3).map(|_| a.socket("tcp").unwrap().0).collect();
+    for n in &calls {
+        a.verb("tcp", *n, "connect 10.0.0.2!80").unwrap();
+    }
+    until(&mut [&mut a, &mut b], |m| {
+        let mut all = calls.iter();
+        all.all(|&n| m[0].end("tcp", n, "status") == "Established")
+    });
+    let calls: Vec<u32> = (0..3).map(|_| b.socket("tcp").unwrap().0).collect();
+    for n in &calls {
+        b.verb("tcp", *n, "connect 127.0.0.1!80").unwrap();
+    }
+    until(&mut [&mut b], |m| {
+        let mut all = calls.iter();
+        all.all(|&n| m[0].end("tcp", n, "status") == "Established")
+    });
+}
+
+#[test]
+fn a_late_syn_is_still_the_same_call() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "10.0.0.2!80");
+    let mut old = Vec::new();
+    for _ in 0..2 {
+        let (_, d) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+        old.push((d, accept(&mut b, ln, &mut [&mut a]).unwrap().1));
+    }
+    let (n, d) = a.socket("tcp").unwrap();
+    a.verb("tcp", n, "connect 10.0.0.2!80").unwrap();
+    a.turn();
+    b.turn();
+    assert!(a.nic.lose() > 0);
+    // The old ones end, and their places in the set, before that call's, are free.
+    for (d, bd) in old {
+        a.close(d);
+        assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), b"");
+        b.close(bd);
+    }
+    until(&mut [&mut a, &mut b], |m| m[1].net.retired.is_empty());
+    let (_, d2) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    later(&mut a, 2);
+    a.turn();
+    b.turn();
+    assert_eq!(
+        b.net.listeners[0].ears.len(),
+        2 + 2,
+        "two calls and the idle ear of each stack"
+    );
+    later(&mut b, 2);
+    until(&mut [&mut a, &mut b], |m| {
+        m[0].end("tcp", n, "status") == "Established"
+    });
+    for d in [d, d2] {
+        let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+        assert_eq!(a.write(d, 0, &[d as u8]), Ok(1));
+        assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), [d as u8]);
+    }
 }
 
 #[test]
@@ -272,6 +352,27 @@ fn a_caller_that_falls_silent_is_given_up() {
     b.turn();
     b.turn();
     assert_eq!(b.net.listeners[0].ears.len(), ears);
+    // A caller that thinks better of it resets its call.
+    let (n, _) = a.socket("tcp").unwrap();
+    a.verb("tcp", n, "connect 10.0.0.2!80").unwrap();
+    a.turn();
+    b.turn();
+    a.verb("tcp", n, "hangup").unwrap();
+    assert_eq!(b.net.listeners[0].ears.len(), ears + 1);
+    a.turn();
+    b.turn();
+    assert_eq!(b.net.listeners[0].ears.len(), ears);
+    // Once the handshake is done, a call waits as long as it takes.
+    let (_, d) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    b.turn();
+    later(&mut b, 100);
+    for _ in 0..5 {
+        turn(&mut [&mut a, &mut b]);
+    }
+    let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    assert_eq!(a.write(d, 0, b"still here"), Ok(10));
+    let got = read_from(&mut b, bd, 99, &mut [&mut a]);
+    assert_eq!(got.unwrap(), b"still here");
 }
 
 #[test]
@@ -331,6 +432,8 @@ fn a_verb_says_what_is_wrong() {
     assert_eq!(m.read(d, ASK, 9), Err(p9::E_NOTCONN));
     assert_eq!(m.write(d, ASK, b"x"), Err(p9::E_NOTCONN));
     assert_eq!(m.read(d, ADDR, 99), Err(p9::E_OPNOTSUPP));
+    assert_eq!(m.write(d, ADDR, &[0; 60]), Err(p9::E_OPNOTSUPP));
+    assert_eq!(m.read(d, ASK | REST, 9), Err(p9::E_INVAL));
     assert_eq!(m.verb("tcp", n, "bind"), Err(p9::E_INVAL));
     assert_eq!(
         m.verb("tcp", n, "bind 10.0.0.7!80"),
@@ -351,6 +454,9 @@ fn a_verb_says_what_is_wrong() {
     assert_eq!(m.verb("tcp", n, "connect 127.0.0.1!80"), Err(p9::E_ISCONN));
     m.verb("tcp", n, "hangup").unwrap();
     m.verb("tcp", other, &taken).unwrap();
+    let (third, _) = m.socket("tcp").unwrap();
+    m.verb("tcp", third, &format!("bind 10.0.0.1!{port}"))
+        .unwrap();
     assert_eq!(
         m.verb("tcp", other, "connect 10.0.0.9!80"),
         Err(p9::E_INVAL)
@@ -359,6 +465,11 @@ fn a_verb_says_what_is_wrong() {
         m.verb("tcp", n, "connect 192.168.7.7!80"),
         Err(p9::E_NETUNREACH)
     );
+    assert_eq!(
+        m.verb("tcp", n, "connect 224.0.0.1!80"),
+        Err(p9::E_NETUNREACH)
+    );
+    assert_eq!(m.verb("tcp", n, "connect 10.0.0.9!0"), Err(p9::E_INVAL));
     m.verb("tcp", n, "connect 10.0.0.9!80").unwrap();
     assert_eq!(m.verb("tcp", n, "connect 10.0.0.9!80"), Err(p9::E_ALREADY));
     assert_eq!(m.verb("tcp", n, "announce"), Err(p9::E_INVAL));
@@ -375,8 +486,11 @@ fn a_verb_says_what_is_wrong() {
 fn a_dial_that_fails_is_told_once_and_may_be_repeated() {
     let mut m = alone();
     let (n, d) = m.socket("tcp").unwrap();
+    let ends = |m: &mut Box9| (m.end("tcp", n, "local"), m.end("tcp", n, "remote"));
+    let before = ends(&mut m);
     let refused = dial_on(&mut m, n, "127.0.0.1!80", &mut []);
     assert_eq!(refused, Err(p9::E_CONNREFUSED));
+    assert_eq!(ends(&mut m), before);
     assert_eq!(m.read(d, ASK, 9), Err(p9::E_NOTCONN));
     // Without the open that waits: whoever asks first hears it.
     for ask in 0..3 {
@@ -398,9 +512,97 @@ fn a_dial_that_fails_is_told_once_and_may_be_repeated() {
     m.turn();
     later(&mut m, 16);
     assert_eq!(m.wait(held), Err(p9::E_TIMEDOUT));
+    // A dial that comes to something: the failure before it is forgotten, told or not.
+    m.verb("tcp", n, "connect 127.0.0.1!80").unwrap();
+    until(&mut [&mut m], |m| m[0].ready(d) & POLLERR != 0);
     let (ln, _) = listen(&mut m, "*!80");
     dial_on(&mut m, n, "127.0.0.1!80", &mut []).unwrap();
     accept(&mut m, ln, &mut []).unwrap();
+    assert_eq!(m.ready(d), POLLOUT);
+    assert_eq!(m.read(d, ASK | NOWAIT, 9), Err(p9::E_AGAIN));
+    // The end that `bind` took stays through a failure.
+    let (n, _) = m.socket("tcp").unwrap();
+    m.verb("tcp", n, "bind 127.0.0.1!0").unwrap();
+    let mine = m.end("tcp", n, "local");
+    let refused = dial_on(&mut m, n, "127.0.0.1!81", &mut []);
+    assert_eq!(refused, Err(p9::E_CONNREFUSED));
+    assert_eq!(m.end("tcp", n, "local"), mine);
+    let (other, _) = m.socket("tcp").unwrap();
+    assert_eq!(
+        m.verb("tcp", other, &format!("bind {mine}")),
+        Err(p9::E_ADDRINUSE)
+    );
+    dial_on(&mut m, n, "127.0.0.1!80", &mut []).unwrap();
+    assert_eq!(m.end("tcp", n, "local"), mine);
+}
+
+#[test]
+fn a_port_is_picked_that_nobody_has() {
+    let (mut a, mut b) = two();
+    libthyla_rs::random_is(0);
+    let (ln, _) = listen(&mut b, "*!80");
+    let mut calls = Vec::new();
+    for port in 49152..49155 {
+        let (n, d) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+        assert_eq!(port_of(&a.end("tcp", n, "local")), port);
+        calls.push((d, accept(&mut b, ln, &mut [&mut a]).unwrap()));
+        if port == 49153 {
+            // Its transport still waits for the other end's FIN.
+            a.close(calls[0].0);
+        }
+    }
+}
+
+#[test]
+fn two_ends_have_one_connection() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let (n, d) = a.socket("tcp").unwrap();
+    a.verb("tcp", n, "bind *!5000").unwrap();
+    dial_on(&mut a, n, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    a.close(d);
+    let (n, d) = a.socket("tcp").unwrap();
+    a.verb("tcp", n, "bind *!5000").unwrap();
+    let state = |m: &Box9| {
+        let r = m.net.retired[0];
+        m.net.stack(r.lo).get::<tcp::Socket>(r.handle).state()
+    };
+    until(&mut [&mut a, &mut b], |m| {
+        state(m[0]) == tcp::State::FinWait2
+    });
+    let again = a.verb("tcp", n, "connect 10.0.0.2!80");
+    assert_eq!(again, Err(p9::E_ADDRINUSE));
+    b.close(bd);
+    until(&mut [&mut a, &mut b], |m| {
+        state(m[0]) == tcp::State::TimeWait
+    });
+    dial_on(&mut a, n, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    assert_eq!(a.write(d, 0, b"the new one"), Ok(11));
+    let got = read_from(&mut b, bd, 99, &mut [&mut a]);
+    assert_eq!(got.unwrap(), b"the new one");
+}
+
+#[test]
+fn a_box_without_a_transport_says_so() {
+    let mut m = alone();
+    let (bound, _) = m.socket("tcp").unwrap();
+    m.verb("tcp", bound, "bind *!80").unwrap();
+    let (plain, _) = m.socket("tcp").unwrap();
+    let before = m.end("tcp", plain, "local");
+    fill_transports(&mut m.net, u64::MAX);
+    assert_eq!(m.verb("tcp", bound, "announce"), Err(p9::E_NOBUFS));
+    assert_eq!(m.end("tcp", bound, "local"), "0.0.0.0!80");
+    assert_eq!(m.verb("tcp", plain, "announce *!81"), Err(p9::E_NOBUFS));
+    assert_eq!(m.end("tcp", plain, "local"), before);
+    let dialed = m.verb("tcp", plain, "connect 127.0.0.1!80");
+    assert_eq!(dialed, Err(p9::E_NOBUFS));
+    assert_eq!(m.net.tcp_transports(), MAX_TCP_TRANSPORTS);
+    // It passes.
+    m.turn();
+    m.verb("tcp", bound, "announce").unwrap();
+    m.verb("tcp", plain, "announce *!81").unwrap();
 }
 
 #[test]
@@ -416,6 +618,9 @@ fn a_reset_is_told_once_after_what_came_before_it() {
         b.net.set_mut(bn).get_mut::<tcp::Socket>(h).abort();
         until(&mut [&mut a, &mut b], |m| m[0].ready(ad) & POLLERR != 0);
         assert_eq!(a.ready(ad), POLLIN | POLLOUT | POLLERR | POLLHUP);
+        // The rest of a write that was partly taken fails, but its writer never hears
+        // why: the error stands for the next request.
+        assert_eq!(a.write(ad, ASK | REST, b"x"), Err(p9::E_CONNRESET));
         if reads {
             assert_eq!(a.read(ad, ASK, 99).unwrap(), b"last words");
             assert_eq!(a.read(ad, ASK, 99), Err(p9::E_CONNRESET));
@@ -427,6 +632,19 @@ fn a_reset_is_told_once_after_what_came_before_it() {
         assert_eq!(a.write(ad, ASK, b"x"), Err(p9::E_PIPE));
         assert_eq!(a.ready(ad), POLLIN | POLLOUT | POLLHUP);
     }
+    // The same for the rest of a write that waits when the reset comes.
+    let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (bn, _) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    fill(&mut a, ad, &mut b);
+    let held = a.start_write(ad, ASK | REST, b"x");
+    a.turn();
+    assert!(a.answer(held).is_none());
+    let h = b.net.slot_socket(bn).unwrap();
+    b.net.set_mut(bn).get_mut::<tcp::Socket>(h).abort();
+    let r = wait_with(&mut a, held, &mut [&mut b]);
+    assert_eq!(r, Err(p9::E_CONNRESET));
+    assert_eq!(a.read(ad, ASK, 99), Err(p9::E_CONNRESET));
+    assert_eq!(a.read(ad, ASK, 99).unwrap(), b"");
 }
 
 #[test]
@@ -434,10 +652,21 @@ fn a_peer_that_falls_silent_is_given_up() {
     let (mut a, mut b) = two();
     let (ln, _) = listen(&mut b, "*!80");
     let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
-    accept(&mut b, ln, &mut [&mut a]).unwrap();
+    let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    assert_eq!(a.write(ad, 0, b"hello"), Ok(5));
+    assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), b"hello");
+    let owes = |m: &Box9| {
+        let n = (0..m.net.slots.len() as u32).find(|&n| m.net.slot_socket(n).is_some());
+        let h = m.net.slot_socket(n.unwrap()).unwrap();
+        m.net.stack(false).get::<tcp::Socket>(h).send_queue()
+    };
+    until(&mut [&mut a, &mut b], |m| owes(m[0]) == 0);
+    a.turn();
     // Nothing is owed: silence is no fault.
     later(&mut a, 2000);
-    until(&mut [&mut a, &mut b], |m| m[0].nic.waiting() == 0);
+    for _ in 0..5 {
+        turn(&mut [&mut a, &mut b]);
+    }
     assert_eq!(a.ready(ad), POLLOUT);
     assert_eq!(a.write(ad, 0, b"anyone?"), Ok(7));
     a.turn();
@@ -449,6 +678,77 @@ fn a_peer_that_falls_silent_is_given_up() {
     assert_eq!(a.read(ad, ASK, 9), Err(p9::E_TIMEDOUT));
 }
 
+/// Write until neither end has room, and say how much that was.
+fn fill(a: &mut Box9, ad: u32, b: &mut Box9) -> usize {
+    let piece = [7u8; 30_000];
+    let mut sent = 0;
+    loop {
+        let r = a.write(ad, NOWAIT, &piece);
+        if let Ok(k) = r {
+            sent += k;
+            continue;
+        }
+        assert_eq!(r, Err(p9::E_AGAIN));
+        for _ in 0..50 {
+            turn(&mut [&mut *a, &mut *b]);
+        }
+        match a.write(ad, NOWAIT, &piece) {
+            Ok(k) => sent += k,
+            Err(_) => return sent,
+        }
+    }
+}
+
+#[test]
+fn a_little_room_is_no_room() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let (_, idle) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    accept(&mut b, ln, &mut [&mut a]).unwrap();
+    let (n, d) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    fill(&mut a, idle, &mut b);
+    fill(&mut a, d, &mut b);
+    let piece = [7u8; 30_000];
+    // A connection nobody reads holds up nobody but itself.
+    let stuck = a.start_write(idle, 0, &piece);
+    let held = a.start_write(d, 0, &piece);
+    let behind = a.start_write(d, 0, b"behind it");
+    let mut little = false;
+    let taken = loop {
+        read_from(&mut b, bd, 2_000, &mut [&mut a]).unwrap();
+        for _ in 0..5 {
+            turn(&mut [&mut a, &mut b]);
+        }
+        if let Some(r) = a.answer(held) {
+            break count(&r.unwrap());
+        }
+        let h = a.net.slot_socket(n).unwrap();
+        let s = a.net.stack(false).get::<tcp::Socket>(h);
+        little |= s.send_queue() < s.send_capacity();
+        assert_eq!(a.ready(d), 0);
+        assert!(a.answer(behind).is_none(), "the second write went first");
+    };
+    assert!(little);
+    let small = loop {
+        if let Some(r) = a.answer(behind) {
+            break count(&r.unwrap());
+        }
+        read_from(&mut b, bd, 2_000, &mut [&mut a]).unwrap();
+    };
+    assert_eq!(small, 9);
+    assert!((stream::ROOM..piece.len()).contains(&taken), "{taken}");
+    assert!(a.answer(stuck).is_none());
+    // Hung up while it is full: nothing waits for room any more.
+    fill(&mut a, d, &mut b);
+    let held = a.start_write(d, 0, b"x");
+    a.verb("tcp", n, "hangup").unwrap();
+    a.turn();
+    assert_eq!(a.answer(held), Some(Err(p9::E_PIPE)));
+    assert_eq!(a.write(d, NOWAIT, b"x"), Err(p9::E_PIPE));
+    assert_eq!(a.ready(d), POLLOUT);
+}
+
 #[test]
 fn a_write_waits_for_room() {
     let (mut a, mut b) = two();
@@ -456,26 +756,7 @@ fn a_write_waits_for_room() {
     let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
     let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
     let piece = [7u8; 30_000];
-    let mut sent = 0;
-    // As much as both ends hold while nobody reads.
-    loop {
-        match a.write(ad, NOWAIT, &piece) {
-            Ok(k) => sent += k,
-            Err(e) => {
-                assert_eq!(e, p9::E_AGAIN);
-                let before = sent;
-                for _ in 0..50 {
-                    turn(&mut [&mut a, &mut b]);
-                }
-                if let Ok(k) = a.write(ad, NOWAIT, &piece) {
-                    sent += k;
-                }
-                if before == sent {
-                    break;
-                }
-            }
-        }
-    }
+    let sent = fill(&mut a, ad, &mut b);
     // Both buffers, but for a last piece of the window too short for a segment.
     assert!(sent > 2 * 65_536 - 1_460, "{sent}");
     assert_eq!(a.ready(ad), 0);
@@ -553,9 +834,17 @@ fn a_box_has_room_for_many() {
         assert_eq!(m.write(d, 0, &[k as u8]), Ok(1));
         assert_eq!(read_from(&mut m, sd, 9, &mut []).unwrap(), [k as u8]);
     }
-    let mut more = 0;
-    while m.socket("tcp").is_ok() {
-        more += 1;
+    let mut more = Vec::new();
+    while let Ok((_, d)) = m.socket("tcp") {
+        more.push(d);
     }
-    assert_eq!(more, MAX_SLOTS - 201);
+    assert_eq!(more.len(), MAX_SLOTS - 201);
+    // The place they took goes with them.
+    for d in more
+        .into_iter()
+        .chain(pairs.iter().flat_map(|p| [p.0, p.1]))
+    {
+        m.close(d);
+    }
+    assert_eq!(m.net.slots.len(), 1);
 }

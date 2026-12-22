@@ -247,6 +247,7 @@ the request is. Below bit 58 it is the cursor of whoever reads, and ignored.
 | 59 | `P9_DATA_NOWAIT` | `EAGAIN` where the request would wait |
 | 62 | `P9_DATA_READY` | a readiness request (section 12.2): nothing is taken |
 | 58 | `P9_DATA_ASK` | nothing by itself: the file has to be a conversation |
+| 57 | `P9_DATA_REST` | beside bit 58, on a write: the rest of one that was partly taken (section 3.6) |
 
 With any of them set, every bit that has no meaning must be 0, or the request is
 refused with `EINVAL`. The header is Plan 9's `Udphdr`, in network order:
@@ -361,7 +362,10 @@ the `nonblock` verb was said to, gets `EAGAIN`.
 waits. It is answered when 16 KiB of it fit, or all of it if it is shorter, with the
 count that was taken; the kernel sends the rest of a blocking `write()` until all is
 taken. With `P9_DATA_NOWAIT` it takes what fits now. Writes of one conversation are
-served in the order they came. The as-built answered 0 bytes for "no room", "closed" and
+served in the order they came. If the rest fails, `write()` gives the count of what
+went, so nobody is told why: those requests carry `P9_DATA_REST`, and the error stands
+for the next one. Without it a program that wrote into a reset would read a clean end
+of file. The as-built answered 0 bytes for "no room", "closed" and
 "never connected" alike, so a program could only try again for ever. `Tweftio`
 (section 11) still answers 0 for no room: its caller polls the ring.
 

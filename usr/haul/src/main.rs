@@ -214,11 +214,22 @@ const WRITE_STALL_MS: i32 = 30_000;
 /// For a pipe it is the pipe itself, whose POLLOUT is real (`kernel/pipe.c` sets it on
 /// `count < PIPE_BUF_SIZE`).
 #[derive(Copy, Clone)]
-struct Ready(i64);
+struct Ready {
+    fd: i64,
+    /// The channel is a conversation of netd's: a write can ask not to wait.
+    conversation: bool,
+}
+
+impl Ready {
+    /// A channel that is polled itself.
+    fn own(fd: i64) -> Ready {
+        Ready { fd, conversation: false }
+    }
+}
 
 /// Wait for `events` on a readiness fd, up to `ms`. False on timeout or error.
 fn wait_ready(r: Ready, events: i16, ms: i32) -> bool {
-    let mut pfd = libthyla_rs::TPollFd { fd: r.0 as i32, events, revents: 0 };
+    let mut pfd = libthyla_rs::TPollFd { fd: r.fd as i32, events, revents: 0 };
     let n = unsafe { libthyla_rs::t_poll(&mut pfd, 1, ms) };
     n > 0 && pfd.revents & events != 0
 }
@@ -253,42 +264,36 @@ fn read_exact_before(fd: i64, r: Ready, buf: &mut [u8], ms: i32) -> bool {
     true
 }
 
-/// Write all of `buf`, treating a zero-byte write as back-pressure rather than
-/// as failure.
+/// Write all of `buf`, and give the channel up after WRITE_STALL_MS without progress.
 ///
-/// A /net data fd does NOT block. netd's TCP send is
-/// `send_slice(data).unwrap_or(0)` (usr/netd/src/server.rs), and dev9p hands
-/// that count straight back to EL0 (`dev9p_write` returns `accepted`,
-/// kernel/dev9p.c), so a full transmit buffer makes `t_write` return 0 with the
-/// connection perfectly healthy. The obvious `n <= 0` idiom reads that as the
-/// end of the channel and tears the mount down under nothing worse than a busy
-/// link -- and can do it MID-RECORD, leaving a truncated AEAD frame on the wire
-/// for the peer to reject.
-///
-/// The zero is ambiguous on its own: `unwrap_or(0)` swallows the error a dead
-/// socket returns too, so the count alone cannot separate "full" from "gone".
-/// Readiness can: POLLOUT is netd's `can_send()`, which is false for a dead
-/// socket and true once the send window has room. See `Ready`.
+/// A write to a connection waits while its send buffer is full, for as long as the far
+/// side likes. Told not to wait it says so, and the wait is this function's: `Ready`.
 fn write_exact(fd: i64, r: Ready, buf: &[u8]) -> bool {
+    let now = libthyla_rs::ninep::P9_DATA_NOWAIT as i64;
+    let full = -(libthyla_rs::ninep::E_AGAIN as i64);
     let mut off = 0usize;
-    // Bounds the CUMULATIVE time spent making no progress, reset by any byte
-    // written. A per-wait bound would not terminate if readiness kept firing
-    // while the write kept returning 0 -- POLLOUT is netd's `can_send()`
-    // sampled at poll time, and a window that opens and closes again between
-    // the poll and the write is a spurious wakeup, not a contract violation.
-    // Without this the loop would be bounded only by the peer's good behaviour.
+    // Bounds the CUMULATIVE time spent making no progress, reset by any byte written.
+    // A per-wait bound would not end if the room that woke the wait were always gone
+    // again before the write.
     let mut stalled_since: Option<libthyla_rs::time::Instant> = None;
     while off < buf.len() {
-        let n = unsafe { libthyla_rs::t_write(fd, buf[off..].as_ptr(), buf.len() - off) };
-        if n < 0 {
+        let rest = &buf[off..];
+        let n = unsafe {
+            if r.conversation {
+                libthyla_rs::t_pwrite(fd, rest.as_ptr(), rest.len(), now)
+            } else {
+                libthyla_rs::t_write(fd, rest.as_ptr(), rest.len())
+            }
+        };
+        if n < 0 && n != full {
             return false;
         }
-        if n == 0 {
+        if n <= 0 {
             let since = *stalled_since.get_or_insert_with(libthyla_rs::time::Instant::now);
             let spent = since.elapsed().as_millis() as i64;
             let left = WRITE_STALL_MS as i64 - spent;
             if left <= 0 || !wait_ready(r, libthyla_rs::T_POLLOUT, left as i32) {
-                say!("haul: write stalled with {} bytes left", buf.len() - off);
+                say!("haul: write stalled with {} bytes left", rest.len());
                 return false;
             }
             continue;
@@ -1004,9 +1009,9 @@ fn run(argv: Args) -> Result<(), String> {
     let stream = dial(addr, &args.addr)?;
     step!("connected");
     // `/net/tcp/N/ready`, opened while the stream still exists to name it: a bulk
-    // sender polls POLLOUT on it before it retries a write that returned 0.
+    // sender polls POLLOUT on it before it retries a write that found no room.
     let ready_file = stream.ready_fd().map_err(|_| "cannot open the connection's ready file")?;
-    let tcp_ready = Ready(ready_file.as_raw_fd() as i64);
+    let tcp_ready = Ready { fd: ready_file.as_raw_fd() as i64, conversation: true };
     core::mem::forget(ready_file);
 
     // The pumps outlive this scope and address the connection by fd, so the
@@ -1044,7 +1049,7 @@ fn run(argv: Args) -> Result<(), String> {
              if encrypted { "npxf encrypted" } else { "PLAIN 9P" });
         let conn = accept_owner(listener)?;
         spawn_pump(UpCtx { src: conn, dst: tcp_fd, dst_ready: tcp_ready, sealer })?;
-        spawn_pump(DownCtx { src: tcp_fd, dst: conn, dst_ready: Ready(conn),
+        spawn_pump(DownCtx { src: tcp_fd, dst: conn, dst_ready: Ready::own(conn),
                              opener, close_on_finish: false, peer: args.addr.clone() })?;
         say!("haul: /srv/{} serving one mount", args.mountpoint);
         step!("watching the posted connection and listener");
@@ -1063,7 +1068,7 @@ fn run(argv: Args) -> Result<(), String> {
             }
             // The remote 9P session belongs to the first client. Never splice
             // a second client's tags/fids into it; close queued clients promptly.
-            if wait_ready(Ready(listener), libthyla_rs::T_POLLIN, 50) {
+            if wait_ready(Ready::own(listener), libthyla_rs::T_POLLIN, 50) {
                 step!("refusing an additional mount");
                 let extra = unsafe { libthyla_rs::t_srv_accept(listener) };
                 if extra >= 0 { let _ = unsafe { t_close(extra) }; step!("additional mount closed"); }
@@ -1091,7 +1096,7 @@ fn run(argv: Args) -> Result<(), String> {
         src: tcp_fd,
         dst: s2c_wr,
         // A pipe's own fd carries real POLLOUT, so it is its own readiness.
-        dst_ready: Ready(s2c_wr),
+        dst_ready: Ready::own(s2c_wr),
         opener,
         close_on_finish: true,
         peer: args.addr.clone(),

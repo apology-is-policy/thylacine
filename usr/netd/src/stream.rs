@@ -209,9 +209,6 @@ impl Net {
             _ => return Err(p9::E_ISCONN),
         }
         let to = Addr::new(if ip == ANY { LOCALHOST } else { ip }, port);
-        if port == 0 {
-            return Err(p9::E_ADDRNOTAVAIL);
-        }
         let bound = self.stream(n).bound;
         let here = self.here();
         let mut from = Addr::new(here.source(bound.map_or(ANY, |b| b.ip), to.ip)?, 0);
@@ -592,12 +589,15 @@ impl Net {
         self.stream(n).tell.take()
     }
 
-    pub(super) fn tcp_put(&mut self, n: u32, data: &[u8], wait: bool) -> Put {
-        match self.stream(n).stage {
+    /// With `rest` nobody is told why this one fails: the error stands on.
+    pub(super) fn tcp_put(&mut self, n: u32, data: &[u8], rest: bool, wait: bool) -> Put {
+        let t = self.stream(n);
+        let mut why = |e| if rest { t.tell } else { t.tell.take() }.unwrap_or(e);
+        match t.stage {
             Stage::Open => {}
             Stage::Dialing(_) => return Put::Full(None),
-            Stage::Over(..) => return Put::Fail(self.tcp_tell(n).unwrap_or(p9::E_PIPE)),
-            _ => return Put::Fail(self.tcp_tell(n).unwrap_or(p9::E_NOTCONN)),
+            Stage::Over(..) => return Put::Fail(why(p9::E_PIPE)),
+            _ => return Put::Fail(why(p9::E_NOTCONN)),
         }
         let Some(h) = self.slot_socket(n) else {
             return Put::Fail(p9::E_PIPE);

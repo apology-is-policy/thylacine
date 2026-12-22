@@ -3041,7 +3041,8 @@ static u64 dev9p_conv_offset(struct Spoor *c, u64 offset) {
 static long dev9p_read(struct Spoor *c, void *buf, long n, s64 off) {
     struct dev9p_priv *p = priv_of(c);
     if (!p) return -1;
-    if (n <= 0) return 0;
+    // A marked read of no bytes asks a conversation for the error that stands.
+    if (n < 0 || (n == 0 && (off < 0 || (u64)off < P9_DATA_ASK))) return 0;
     // u32 cap on the read count + s64-to-u64 cast on offset.
     u32 count = (n > 0x7fffffffL) ? 0x7fffffffu : (u32)n;
     u64 offset = dev9p_conv_offset(c, (off < 0) ? 0 : (u64)off);
@@ -3232,6 +3233,17 @@ static long dev9p_write(struct Spoor *c, const void *buf, long n, s64 off) {
         if (lr < 0) return (long)lr;
     }
     long r = dev9p_write_on(p, c, buf, count, offset);
+    // A stream takes what it has room for, and one message carries only so much. A
+    // write that may wait goes on until all is taken, as send(2) does; a datagram
+    // goes whole or not at all.
+    if ((c->qid.type & QTPOLL) && !(offset & P9_DATA_NOWAIT)) {
+        u64 rest = (offset < P9_DATA_ASK ? 0 : offset) | P9_DATA_ASK | P9_DATA_REST;
+        while (r > 0 && (u32)r < count) {
+            long k = dev9p_write_on(p, c, (const u8 *)buf + r, count - (u32)r, rest);
+            if (k <= 0) break;
+            r += k;
+        }
+    }
     wb_unpin(&pin);
     return r;
 }

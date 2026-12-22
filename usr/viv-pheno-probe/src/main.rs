@@ -3666,13 +3666,9 @@ unsafe fn run_linux() -> ! {
     // socket polled by its own fd reads as always ready (it names an ordinary
     // /net file). An idle listener behind a -1 must wait out the timeout (L297),
     // and once a call is pending it must answer at ITS index (L298). Then the
-    // listener's dups: a socket has one readiness file at netd however many
-    // numbers name it, so 62 dups polled at once hold one netd fid -- one each
-    // would overflow netd's fid table, which the whole box shares, and the
-    // entries past it would come back POLLNVAL (L300). L299 checks the premise
-    // that makes L300 bite: the table held only the listener and its client.
-    // The other premise is netd's: L300 overflows its fid table only while
-    // MAX_FIDS (usr/netd/src/server.rs) is below 66.
+    // listener's dups, a full table of them polled at once: each answers (L300).
+    // L299 checks that the table is full. That they share one readiness file at
+    // netd is the kernel test vivarium's to show: netd has room for one each.
     const EMFILE: i64 = 24;
     let lsn4 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
     let lsn4_sa: [u8; 16] = [
