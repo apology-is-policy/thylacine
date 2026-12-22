@@ -23,6 +23,41 @@ needed the operator.
 
 ---
 
+## 2026-12-22 -- one CI for three landings, and the jobs that only waited (main, Stratum)
+
+**Two landings that would each have queued for hours now share a tree.** (fa)
+and the four small fixes looked as if they met in 33 files. They do not: the
+merge base git found was an old one, because the branch under (fa) had taken
+(fb) as a landing commit and not as a merge. With (fb) itself as the base one
+line met, the model inventory in 10-specs.md. The hunks git placed by itself in
+sync.c and sync.h are in the functions they were written for. The joint tree is
+bdd09f40. It is type-checked in part and not built.
+
+**Why the landing CI took so long: most of what it waited for was tiny.** Two
+hours and a quarter after its push (fb)'s run still had 14 jobs without a
+runner. Twelve were models that take seconds. A push started a job for every
+module, 64 of them, and in the last green run 38 of 50 ended within a minute,
+most of it setup. The slow thirteen keep a job each and the others share five
+now, 18 in all (23cb2e2e). A module missing from the list of slow ones still
+runs. It was tried both ways: one of two modules made wrong, and the second
+still ran and the call failed.
+
+**Six heavy models of (ex) ended clean**, the last two after 9,590 s
+(33,511,847 states) and 14,016 s (36,294,324).
+
+**Reading ahead: OpenSSL (B-3j).** Its test list is 350 Perl recipes, and the
+vote rules out a Perl port. Upstream starts every compiled test through
+`EXE_SHELL`, meant for cross-built tests, so a recorder there can write down
+what the recipes run, and the device can run that. The recorder's first trial
+showed that it changed what it recorded: Python sets `LC_CTYPE` in its own
+environment, and it went into the record and into the program under test. It
+reads the block it was started with now.
+
+**Open.** (fb) stands at 53 of 66 jobs and (ex) at 6 of 71, none red. Nothing
+of this has landed.
+
+---
+
 ## 2026-12-22 -- the tests that did not hold, and an area that takes twice the files (main, Stratum)
 
 **Eight planted faults had survived, and each now has a test that fails.** Five
