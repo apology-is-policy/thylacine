@@ -659,6 +659,46 @@ fn a_reset_is_told_once_after_what_came_before_it() {
 }
 
 #[test]
+fn who_writes_to_nobody_is_told() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    // What nobody read before the close is thrown away without a word. What was written
+    // before it arrives, also where the other end has no room yet and sends meanwhile.
+    assert_eq!(a.write(ad, 0, b"unread"), Ok(6));
+    until(&mut [&mut a, &mut b], |m| m[1].size(bd) == 6);
+    let last = fill(&mut b, bd, &mut a);
+    b.close(bd);
+    assert_eq!(a.write(ad, 0, b"on the way"), Ok(10));
+    for _ in 0..5 {
+        turn(&mut [&mut a, &mut b]);
+    }
+    let mut got = 0;
+    while got < last {
+        got += read_from(&mut a, ad, 9000, &mut [&mut b]).unwrap().len();
+    }
+    assert_eq!(got, last);
+    until(&mut [&mut a, &mut b], |m| m[0].ready(ad) & POLLHUP != 0);
+    // Its end was told before the reset, so reading is no error.
+    assert_eq!(a.read(ad, ASK, 9).unwrap(), b"");
+    assert_eq!(a.write(ad, ASK, b"x"), Err(p9::E_PIPE));
+    until(&mut [&mut a, &mut b], |m| m[1].net.retired.is_empty());
+    // Who sends nothing more sees a clean end.
+    let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    assert_eq!(a.write(ad, 0, b"unread"), Ok(6));
+    until(&mut [&mut a, &mut b], |m| m[1].size(bd) == 6);
+    b.close(bd);
+    assert_eq!(read_from(&mut a, ad, 9, &mut [&mut b]).unwrap(), b"");
+    for _ in 0..5 {
+        turn(&mut [&mut a, &mut b]);
+    }
+    assert_eq!(a.ready(ad), POLLIN | POLLOUT);
+    assert_eq!(b.net.retired.len(), 1);
+}
+
+#[test]
 fn a_peer_that_falls_silent_is_given_up() {
     let (mut a, mut b) = two();
     let (ln, _) = listen(&mut b, "*!80");

@@ -361,6 +361,7 @@ datagrams; that stack answers for `127.0.0.0/8` and for the leased address.
 | the peer sent FIN | what is left, then end of file | goes on |
 | hung up here | goes on until the peer's FIN | `EPIPE` |
 | the peer reset it | what is left, `ECONNRESET` once, then end of file | `ECONNRESET` once, then `EPIPE` |
+| the peer sent FIN, then reset it: its program closed, and we wrote on | what is left, then end of file | `EPIPE` |
 | the peer is silent for 924 seconds with bytes of ours unanswered | as reset, with `ETIMEDOUT` | the same |
 
 Where the table says *waits*, a request with `P9_DATA_NOWAIT`, or on a conversation

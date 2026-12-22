@@ -86,6 +86,17 @@ struct RetiredTcp {
     handle: SocketHandle,
     lo: bool,
     deadline_ms: u64,
+    /// Bytes came that nobody will read: their sender is to hear of it.
+    lost: bool,
+}
+
+/// Throw away what came, and say whether anything had.
+fn discard_rx(socket: &mut tcp::Socket) -> bool {
+    let any = socket.can_recv();
+    while socket.can_recv() {
+        let _ = socket.recv(|bytes| (bytes.len(), ()));
+    }
+    any
 }
 
 /// Max deferred accepts in flight (one held listen Rlopen per entry). Bounds the
@@ -1218,6 +1229,7 @@ impl Net {
     fn retire_tcp(&mut self, handle: SocketHandle, lo: bool) {
         let socket = self.stack_mut(lo).get_mut::<tcp::Socket>(handle);
         socket.close();
+        discard_rx(socket);
         let owes = socket.local_endpoint().is_some();
         match socket.state() {
             tcp::State::Closed if owes => self.retire(handle, lo, TCP_RESET_MS),
@@ -1234,21 +1246,26 @@ impl Net {
             handle,
             lo,
             deadline_ms: self.now_ms().saturating_add(ms),
+            lost: false,
         });
     }
 
-    /// Drain abandoned RX so its window cannot pin FIN, then reap Closed or
+    /// Drain abandoned RX so its window cannot pin FIN, reset a peer that writes to
+    /// nobody (RFC 1122, 4.2.2.13) once it has all of ours, then reap Closed or
     /// expired transports. The explicit time argument permits deterministic
     /// deadline controls without sleeping through the 30-second policy.
     fn reap_retired(&mut self, now_ms: u64) {
         let mut i = 0;
         while i < self.retired.len() {
-            let retired = self.retired[i];
+            let mut retired = self.retired[i];
             let socket = self
                 .stack_mut(retired.lo)
                 .get_mut::<tcp::Socket>(retired.handle);
-            while socket.can_recv() {
-                let _ = socket.recv(|bytes| (bytes.len(), ()));
+            retired.lost |= discard_rx(socket);
+            // FIN-WAIT-2: every byte of ours and our FIN are acknowledged.
+            if retired.lost && socket.state() == tcp::State::FinWait2 {
+                socket.abort();
+                retired.deadline_ms = now_ms.saturating_add(TCP_RESET_MS);
             }
             // A socket that has a reset to send still knows its ends.
             let closed = socket.state() == tcp::State::Closed && socket.local_endpoint().is_none();
@@ -1263,6 +1280,7 @@ impl Net {
                     self.tcp_retire_expired = self.tcp_retire_expired.saturating_add(1);
                 }
             } else {
+                self.retired[i] = retired;
                 i += 1;
             }
         }
@@ -3167,6 +3185,7 @@ fn fill_transports(net: &mut Net, deadline_ms: u64) {
             handle,
             lo: false,
             deadline_ms,
+            lost: false,
         });
     }
 }

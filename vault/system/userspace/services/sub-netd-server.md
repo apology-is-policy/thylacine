@@ -63,6 +63,13 @@ only. Metadata is preallocated; public slot reuse cannot reach an old transport.
 `stats` distinguishes `active`, `transports`, `retiring`, `close-timeouts` and
 `timewait-yielded`.
 
+**A retiree's peer that writes on is reset** (`reap_retired`, `RetiredTcp.lost`):
+bytes that come after the last owner left are thrown away, and once the retiree is in
+FIN-WAIT-2 (all of ours and our FIN acknowledged) the socket is aborted, so the writer
+learns that nobody reads. Not earlier: a reset would cost the peer what is still on its
+way to it. `retire_tcp` discards what had arrived before the close; that alone resets
+nobody. Test: `who_writes_to_nobody_is_told`.
+
 **A TIME-WAIT retiree yields to admission; nothing else does**
 ([[dec-2026-09-21-timewait-yields-to-admission]]). Both admission paths go
 through `tcp_admit`: below the bound it is a plain yes; AT the bound it releases

@@ -167,3 +167,13 @@ NET-DESIGN 3.6 changed three facts this document states above.
 - A conversation whose both FINs are exchanged hands its transport over at once, before
   its last clunk, and keeps the bytes nobody has read. smoltcp clears a socket's receive
   buffer when TIME-WAIT ends, so a reader ten seconds behind lost them.
+
+**Who writes to nobody is told.** A retiree threw away whatever its peer still sent, for
+up to the 30 seconds of its deadline, and the peer's writes all succeeded. RFC 1122
+(4.2.2.13) asks for a reset there, and Linux and the BSDs send one. Now a retiree to which
+bytes came after its last owner left is reset, but not before it is in FIN-WAIT-2: then
+the peer has acknowledged every byte of ours and our FIN, so the reset costs it nothing
+that was accepted from our side (Linux resets at once, and an answer sent just before the
+close can be lost with it). Bytes that had arrived before the close are still discarded
+without a word, as the contract above says; a peer that sends nothing more sees a clean
+end of file. A peer that has sent its own FIN writes no more, and is not reset.

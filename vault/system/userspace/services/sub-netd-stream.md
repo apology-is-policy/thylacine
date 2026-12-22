@@ -67,7 +67,8 @@ every call. `HALF_OPEN` = 20 s bounds a caller that goes silent in the handshake
 reset: what nobody has read moves into `Over`, and the transport goes to the private
 owner of NET-CLOSE-DESIGN. It must not wait for the reader: smoltcp drops unread
 bytes when TIME-WAIT ends. A reset leaves its errno in `tell`, `ETIMEDOUT` when the
-clock ended it (`late`), `ECONNRESET` when a packet did.
+clock ended it (`late`), `ECONNRESET` when a packet did. A reset after the peer's FIN
+leaves none: the end was told already, reads stay at end of file and writes get `EPIPE`.
 
 **`tell` is told once** (`tcp_tell`), by whichever request asks first, `SO_ERROR`
 included. A request marked `P9_DATA_REST` is refused with it and leaves it standing:
