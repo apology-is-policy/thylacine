@@ -22,6 +22,37 @@ needed the operator.
 
 
 ---
+## 2026-12-22 02:30Z to 02:54Z: the tests that would not go red
+
+**Stratum's (fb) is built, tested and documented; its first review and the Linux sanitizers are running** (Stratum branch
+fb, 9df04edf code and tests, 4111aae1 texts). It built without a warning, and 40 of the first 45 new tests passed at once.
+
+**What the tests found in the code: one thing.** An op that a full pool refuses freed up to 64 leftover files and tried
+once more. Files that small give back no whole metadata node, so a pool a crash had left full could still answer "no
+space" with hundreds of leftovers in it. It now goes on until the op fits or nothing is left that goes.
+
+**A simplification that was wrong.** I took out the sweep's "once round the list" check, since the loop is bounded without
+it, and a test failed: a free that had just failed was tried again in the same sweep. The check is back. The early "is
+anybody holding it?" look in the free went out in the same edit and stayed out: the free asks again under the lock, and no
+test could tell the difference.
+
+**The old tests that failed were right to.** 21 of `test_9p`'s "the file was replaced under your fid" tests did the
+replacing by unlinking a file the other session had open, which no longer frees it. A rollback is what can still take an
+open file away, so the fixture uses one now, and a planted fault (a write that takes the current generation) is still
+caught by it.
+
+**Planted faults: 62, all red in every test named for them** (15 s for the lot). Six were not at first, and five of those
+were the tests: a duplicate put on a list that was full, where nothing is added anyway; a rename whose two names were
+simply deleted, two records short of the worst case it admits; a file with too few records for an unclaimed free to show.
+The suite's admission check then named the numbers exactly: 8 records written, 7 claimed.
+
+**A red that was only slow.** `test_sb`, `test_fs_phase8` and `test_host_fs` hit their time limits in a full run six
+programs wide. Run test by test all 406 pass in 38 s, and `test_fs_phase8` alone takes 43.7 s on main and 41.2 s with the
+change, so it costs nothing.
+
+Open: the review, the sanitizers (run 50958076426), Stratum's own full CI, then the landing and SQLite's rerun.
+
+---
 ## 2026-12-22 02:10Z to 02:29Z: an open that waits for nobody
 
 **Stratum's (fb), the fix SQLite waits for, is modelled and written; it is not built yet** (Stratum branch fb, 12373499
