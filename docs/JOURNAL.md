@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 09:03Z-09:30Z): giving a test a valid shape found an everyday register macro the gate cannot read
+
+- **The comparison that had hung came back.** 4,541 shapes, the draft of 08:25 against the fixed one: 23 answers changed, all 23 wanted (ten of them shapes that never ended before).
+- **Reading my own fix again found its twin (S29-286).** The walk past indices a macro holds asked each macro again at every use. `#define I1 I0 I0`, `#define I2 I1 I1`, .. seven deep in a header cost 30 s, ten deep did
+  not end. Each macro is asked once now, and a table that searched a list is keyed: 32,768 indices in 1.8 s. The previous entry's lesson was "a walk must end"; the next question, "in what time", I had not asked.
+- **Six shapes that told planted faults were not C.** I was naming rows for them when clang refused to parse them. A row nobody can compile proves only that the checker agrees with itself, so each needed a valid twin.
+  Looking for the twins found two real misses, both in the installed gate too, both reported by the clang leg where a build compiles the file:
+  - **S29-287:** `#define ALIGNED __aligned`, then `static volatile u32 *ALIGNED(16) hp;`: hp was tracked nowhere. Refused by file and line now, as the same alias already was in other places.
+  - **S29-288:** `#define RD(t, p) (*(t *)(p))` with `RD(volatile u32, q)`. The cast is in the macro, the volatile in the argument, and no text leg put them together. This is how a driver would write a register read;
+    the kernel has none today (searched). It is read now, through nested macros, headers, atomics and pastes. My first version saw every access but placed it at the call; clang places it inside the macro's body, and a
+    pinned access would have been refused for that. 73 of 76 shapes agree with clang on place and count; the other three are listed gaps.
+- **149 new rows and 6 for the clang leg** (rows39.py): every shape that alone told a fault, and at least one for each finding since S29-273. Nine older faults had lost their line to this round's patches; each has a successor.
+- **The other machine was off.** kora (24 cores) was free on the board and answered on neither address; the lease went back after 18 seconds.
+- **Where it stands.** Nothing installed (gate fin39g), nothing pushed. Draft: whole md5 7884afd3, code ebda8c1c. Its self-test, the comparison over every shape and a run over the kernel tree were running when this was
+  written. None is a result yet. About 500 planted faults are still to be asked of the new lines.
+
 ## 2026-12-22 (corona, 08:27Z-09:01): reading 280 untold faults; a condition that looked dead was not; the draft could hang
 
 - **A planted fault no case tells is a question, and I answered most by reading.** 888 of the 948 faults had an answer; 277 were told by nothing. I went through them by function: a case, a
