@@ -23,6 +23,23 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 19:12Z-19:30Z): the gate reports what it refuses and stops, and what read refused forms goes
+
+- **What changed the plan.** A coverage run over every case (11,180 shapes, 4,059 self-test rows) showed 667 statements of the draft that no accepted file reaches, about 450 of them in the text
+  legs. They had been put off to a change of their own after the close. That would have cost a review round of its own, and round 33 would have read code already condemned. So the gate's `check()` now does
+  what a compiler does at a syntax error: one pass over every file collects the refusals, and with any it reports those alone. What nothing else reaches is dead, and it goes now.
+- **Counted in the tree first** (415 files, 2,219 #defines). Four macros hold several statements (`BP_SLOT`, `WP_SLOT`, `QUARTERROUND`, `WEFT_SETUP`), and each of their uses begins a statement of its block. Two macros end in a
+  function's body and two are an initializer's list, all used as such. One body is a bare keyword (`static`). So the rest is refused: a macro of statements as the bare body of a loop, an `if` or an
+  `else`, a braced list elsewhere than after `=`, a body that is `struct` or `return`.
+- **A miss found by writing the rule** (S29-326, the installed gate's too). `for (u32 *gp = q; cnt--; ) TWO;` with `#define TWO cnt = 1; *gp = 2;`: C gives the loop the first statement alone, so the
+  second writes through the outer `gp`, a pointer to volatile. The gate took both for the loop's body, where the plain `gp` hides it. The same through an argument, `ID(cnt = 1; *gp = 2)`. Both refused now.
+- **A wrong turn, small.** My RAM disk (64 MB) was full of folders that runs I had stopped left behind, and two shards of a self-test died of it. A run whose disk is full says nothing: thrown away, run
+  again on a larger one.
+- **Open.** Draft 46 (o56/m46.py) has not had its whole self-test yet: the rows with a refused form want new expectations (refusals alone), then the shapes, the planted faults, the freeze and round 33. The
+  kernel tree gave 0 errors before the last three rules went in; the run over the final text is under way. Nothing is installed.
+
+---
+
 ## 2026-12-22 (corona, 18:37Z-19:11Z): the draft refused the kernel's own macro, and a fuzzer that writes only what is still read
 
 - **A wrong turn, caught by the tree.** Draft 42 of the device-access gate refused `WEFT_SETUP` (kernel/test/test_weft_ring.c:84), a macro the kernel has. My patch 34e wanted a macro of statements to end in
