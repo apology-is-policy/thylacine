@@ -23,7 +23,7 @@ needed the operator.
 
 ---
 
-## 2026-12-22 (corona, 11:52Z-12:35Z): the last untold conditions read one by one: a macro after a cast macro's name read nothing, and 70 rows were owed
+## 2026-12-22 (corona, 11:52Z-12:35Z): the last untold conditions read one by one: a macro after a cast macro's name read nothing, and 71 rows were owed
 
 - **What this was.** The draft of the device-access form gate (`tools/check-mmio-forms.py`, nothing installed) had 197 of 952 planted faults that no case told. Kora asked all 197 of the newest shapes and 131 stayed untold; I read those in the code,
   asking of each condition what it is for, and wrote a shape where there was an answer.
@@ -35,7 +35,7 @@ needed the operator.
 - **A hole in the self-test, not in the gate.** With the table of the headers' macros emptied, every row passed: none handed a header's macro by name to another. The draft was right on all 14 shapes I wrote; seven are rows now.
 - **Rows: 71 new** (422 of this round's in all): 16 older shapes that alone told a fault, 55 from this run's 277.
 - **Checked:** the self-test, 4,584 cases, 0 failed (949ffcd4); the draft of patch 33o against 33t over 5,400 older shapes: 84 changed, each read, none lost a report it should have; the kernel tree, 0 errors on the build with that helper
-  still in it (269 s beside the other runs), not yet done on this one
+  still in it (269 s beside the other runs), not yet done on this one.
 - **A slip:** I stamped a note in the bug list with a time I had not measured (three minutes ahead); corrected at once.
 - **Open:** the fault run on the new draft (kora, beside main's work) is under way: 142 of 954 were left when it began, and three stay without a reason or a row after its first pass. Then round 33, the full chain, and the close of rounds 29 to 33 together. Nothing is installed, nothing is pushed.
 
