@@ -23,6 +23,23 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 11:52Z-12:35Z): the last untold conditions read one by one: a macro after a cast macro's name read nothing, and 70 rows were owed
+
+- **What this was.** The draft of the device-access form gate (`tools/check-mmio-forms.py`, nothing installed) had 197 of 952 planted faults that no case told. Kora asked all 197 of the newest shapes and 131 stayed untold; I read those in the code,
+  asking of each condition what it is for, and wrote a shape where there was an answer.
+- **S29-303, older, the installed gate too.** `#define HI (u64)`, `#define LP(x) HI (x)`, `LP(gp)[1]` read nothing: a word before a body's last operand was taken for a type's unless it was `return`, `else` or `do`. A macro whose expansion ends
+  where an operand is to come is read as that now (`ends_operand()`). The condition that led there was one I had meant to take out as useless.
+  Kora's faults then showed half of my fix to be useless itself: a helper for the grouped form, which the group reader already knew. It is out, and the family's 78 shapes read the same.
+- **The other half is listed, not fixed:** another parameter in that place (`#define LQ(x, h) h x`, `LQ(gp, )[1]`). It is the class the docstring lists already for a cast handed apart from its operand; reading it would make `DECL(u32, gp)[4]` an access.
+- **One table was dead code** (`HEAD_MAYBE`: what a header's macros yield if every unknown word were a pointer): a later path answers the same where the macro is used. Out: 5,489 shapes, 0 changed.
+- **A hole in the self-test, not in the gate.** With the table of the headers' macros emptied, every row passed: none handed a header's macro by name to another. The draft was right on all 14 shapes I wrote; seven are rows now.
+- **Rows: 71 new** (422 of this round's in all): 16 older shapes that alone told a fault, 55 from this run's 277.
+- **Checked:** the self-test, 4,584 cases, 0 failed (949ffcd4); the draft of patch 33o against 33t over 5,400 older shapes: 84 changed, each read, none lost a report it should have; the kernel tree, 0 errors on the build with that helper
+  still in it (269 s beside the other runs), not yet done on this one
+- **A slip:** I stamped a note in the bug list with a time I had not measured (three minutes ahead); corrected at once.
+- **Open:** the fault run on the new draft (kora, beside main's work) is under way: 142 of 954 were left when it began, and three stay without a reason or a row after its first pass. Then round 33, the full chain, and the close of rounds 29 to 33 together. Nothing is installed, nothing is pushed.
+
+
 ## 2026-12-22 (corona, 11:16Z-11:50Z): eight faults that move a report's place, and five more flaws behind conditions no test told; one miss was the draft's own
 
 - **The eight place faults are settled.** Four now have a clang case each that fails with the fault in (`RD(volatile u32, gp)` through a header's macro and through two). The other four concerned one helper, which guessed where a
