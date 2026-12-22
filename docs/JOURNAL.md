@@ -23,6 +23,25 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 19:37Z-20:13Z): draft 46 is whole, two more misses of the installed gate, and an argument nobody writes
+
+- **Draft 46 of the device-access gate passes** (o56/xb46r.py, md5 837a6da9, untracked): self-test 4496 of 4496, kernel tree 0 errors. 2,076 older rows hold a refused form; each now wants its refusals
+  alone, and none of them needed another answer when they were read. Not frozen, not reviewed, not installed.
+- **Seven rows showed a cut that went too far.** A reader of declarations an `#if` splits (`extern volatile u32`, `#ifdef`, `*ga;`, `#else`, `*gb, *gc;`) had gone out as dead. The rule meant to refuse the
+  form let any run of words stand before a directive. The rows fell silent, and the script that rewrites them prints whatever is no plain refusal: that is how they were seen.
+- **S29-327, found by asking what else that rule let through; the installed gate has it too.** `for (volatile u32 *p = gp; ..)` whose body an `#if` splits: the loop was read to the first branch's `;`, so
+  the other branch's `*p = 1` was no access of anything. Refused now. The kernel has one head before an `#endif` (`if (..)`, mm/slub.c:273) and one storage word before a directive (kernel/exec.c:1217);
+  both stay legal, and the first was found by the tree run, not by my census, which had walked two of the gate's four roots.
+- **S29-328, the installed gate's too.** A branch that holds `} else if (b) {` balances its braces and still ends the block a pointer is declared in; the configuration without it goes on in that block. The
+  rule counted braces and not their order. None among the kernel's 1,478 branches; refused.
+- **Time.** The new pass over the refusals ran the per-file tables twice. They are kept for each file now: 78 s of CPU for the tree against 144 beside it, and at all 558 repeats a second computation gave
+  the same state.
+- **What comes next, and why.** 222 statements of the text legs are reached by no accepted row and no kernel file. Most read a declaration in the argument of a macro's call, some 600 lines I had kept because
+  such a declaration is legal. Counted: 69,796 arguments in the tree and not one declaration. It is refused next, and those lines go (o56/plan47.txt).
+- **Open.** The comparison of draft 46 with draft 44 over the older shapes runs on kora: 9,280 answered, none lost. The planted faults, the freeze and round 33 wait for the cut above.
+
+---
+
 ## 2026-12-22 (corona, 19:12Z-19:30Z): the gate reports what it refuses and stops, and what read refused forms goes
 
 - **What changed the plan.** A coverage run over every case (11,180 shapes, 4,059 self-test rows) showed 667 statements of the draft that no accepted file reaches, about 450 of them in the text
