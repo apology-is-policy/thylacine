@@ -23,6 +23,44 @@ needed the operator.
 
 ---
 
+## 2026-12-22 -- three dead mutants, and four small fixes on one tree (main, Stratum)
+
+**The dead mutants were four, with one cause.** The run on GitHub that varied
+one new rule at a time (51007351248) answered: with the pick as it was before
+(ez) (`LookTo <- LookToVotes`) the leaver-first models fail again after 1,636
+states, and no other switch does it. (ez)'s pick looks past what a quorum
+shows, so it finds the pool whichever device got the final first. Comparing the
+list of light models with the list of verdicts found `roster_oldfirst_buggy`
+dead the same way (3,939,393 states without a verdict). All now pick as the
+builds they stand for did, and stop within seconds (WIP 53, 54). The two orders
+stay in the code; the texts no longer say that today's pick needs them.
+
+**(ex) has its own full CI running (51019252839) before (fb) has landed.** The
+tree that (fb) will land was cherry-picked into it first, so (ex) can land as
+soon as both are green. Its suite: 3,501 of 3,523, the 22 known reds; its last
+11 planted faults are red.
+
+**(fe), (fk), (fg) and (fi) share one tree now**, to be reviewed and tested once.
+(fk): what an epoch's deletes claim for the snapshots' lists is capped at what
+the lists can take. (fg): an op is admitted on the nodes the last commit freed,
+and a commit that needs them takes them first. The review's round 2 found
+nothing above P3 (0/0/0/6). The best of the six: after a mount a full pool
+admitted up to seven groups less than before it, because only stores written
+since the mount were counted as the pool's own copies. (fg) had made a test
+fail for it, and I had loosened that test. The cause is fixed instead, and the
+test stands as it was.
+
+**A model that had never run.** `inode_doom.cfg`, written yesterday as the proof
+that a step's new generation passes a rollback's floor, stopped at an
+assumption, so it proved nothing. Past that it failed: the model gave an
+anonymous file a number a rollback had made "never used" again, which the code
+does not do. With the guard the named create has, it ends clean in 987 states,
+and the mutant without the floor fails.
+
+**Open:** eight planted faults of 82 survive, five of them because (fg)'s test no
+longer reaches the full area it was written for. The whole suite has not run on
+the last two commits. (fb)'s CI: 36 of 66 jobs green, none red.
+
 ## 2026-12-22 -- a number issued twice, and a planted fault that stopped failing (main, Stratum)
 
 (fb) waits for GitHub's runners: its full CI (51005571411) shares them with
