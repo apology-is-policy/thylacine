@@ -203,7 +203,12 @@ proc lib_build_count {name} {
 }
 foreach lib {libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl} tag {png jpg webp xml ft hb fc sql ssl} {
     set n [lib_build_count $lib.count]
-    if {[lib_leg $tag "/var/lib_tests/bin/muster /var/lib_tests/$lib.manifest" /tmp/muster-$lib.log "$lib: $n of $n passed" "muster: FAIL"]} {
+    # fontconfig's tests get a home of their own. test_crbug1004254 reloads
+    # the fonts from 3,000 threads at once; a load that cannot open a face
+    # leaves the face out, and one that cannot use ~/.cache writes its short
+    # list to ~/.fontconfig, which every later lookup of this user would read.
+    set home [expr {$lib eq "fontconfig" ? "mkdir -p /tmp/ls-libs/fc-home; env HOME=/tmp/ls-libs/fc-home " : ""}]
+    if {[lib_leg $tag "${home}/var/lib_tests/bin/muster /var/lib_tests/$lib.manifest" /tmp/muster-$lib.log "$lib: $n of $n passed" "muster: FAIL"]} {
         # The times, for the transcript: no verdict rests on them.
         lc_send "grep 'longest:' /tmp/muster-$lib.log"
         expect -timeout 5 timeout {}
@@ -211,9 +216,8 @@ foreach lib {libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig s
     }
 }
 
-# fontconfig on the device's own config and faces (the header). The muster
-# tests above have already written a cache as this user, so the leg removes
-# it first. `env FC_DEBUG=144` sets the variable in env's own /env, which the
+# fontconfig on the device's own config and faces (the header). The leg starts
+# without a cache. `env FC_DEBUG=144` sets the variable in env's own /env, which the
 # exec into fc-list keeps, and it dies with that command (a `> /env/FC_DEBUG`
 # redirect from ut would set it in ut's own environment, since an open /env file
 # acts on its opener's, and every later leg would carry it). 128 prints each
@@ -270,6 +274,12 @@ expect {
     timeout          { lc_fail "timeout removing $fccache" }
     eof              { lc_fail "unexpected EOF removing $fccache" }
 }
+# The last of the config's cache directories: used only when the one above
+# cannot be, so a file in it says that a lookup went wrong.
+lib_check "nothing is cached in ~/.fontconfig" [lib_value fcdot "ls --color=never \$home^/.fontconfig | grep -c cache-"] 0
+# Upstream's thread test exits 0 whatever its lookups found, so the number that
+# found no font is printed here and judged by nobody.
+lib_value fcthr "cat /tmp/muster-fontconfig/test_crbug1004254 | grep -c 'ERROR: No matches found'"
 lib_fc_list fccold /tmp/fc-cold.log
 lib_check "the first lookup scans /lib/font" [lib_atleast [lib_value fcscan1 "grep -c 'Scanning dir /lib/font' /tmp/fc-cold.log"] 1] yes
 lib_check "the first lookup writes one cache file" [lib_value fccf "ls --color=never $fccache | grep -c cache-"] 1
@@ -286,6 +296,7 @@ expect {
 lib_fc_list fcwarm /tmp/fc-warm.log
 lib_check "the second lookup checks the cache" [lib_atleast [lib_value fcvalid "grep -c 'FcCacheTimeValid dir' /tmp/fc-warm.log"] 1] yes
 lib_check "the second lookup scans nothing" [lib_value fcscan2 "grep -c 'Scanning dir /lib/font' /tmp/fc-warm.log"] 0
+lib_check "still nothing is cached in ~/.fontconfig" [lib_value fcdot2 "ls --color=never \$home^/.fontconfig | grep -c cache-"] 0
 lib_check "fc-list lists the $fcfaces faces" [lib_value fcfaces "/usr/bin/fc-list -f '%{file}\\n' | grep -c /lib/font/"] $fcfaces
 lib_check "fc-conflist loads the $fcconfd conf.d configs" [lib_value fcconf "/usr/bin/fc-conflist | grep -c '+ /etc/fonts/conf.d/'"] $fcconfd
 foreach {tag family face} {fcsans sans-serif DejaVuSans.ttf fcserif serif DejaVuSerif.ttf fcmono monospace DejaVuSansMono.ttf} {
