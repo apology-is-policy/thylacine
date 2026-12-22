@@ -23,6 +23,40 @@ needed the operator.
 
 ---
 
+## 2026-12-22 -- the retry that found its own room (main, Stratum)
+
+Review round 4 of (fb) came back 0/0/1/5, and its one P2 is mine from the
+night before. WIP 19 made an op that is refused for metadata room commit and
+ask again. An anonymous create whose reused inode number keeps more old records
+than an empty epoch can delete is refused both times, lists its unnamed child
+for the sweep, and the sweep that follows is its own: it frees that child,
+counts it as room gained, and the op starts again. The reviewer let it run 5
+seconds and counted 798 commits. No 9P request reaches it today. The decision
+for each finding is written down (`iw/fb/r4/PLAN.md`); none is fixed yet.
+
+Everything else on (fb) is green: 3466 of 3488 tests with the 22 known reds, all
+190 planted faults, the Linux sanitizers 4 of 4 (run 50988047178), and the
+list's model at its new size, 6,464,037 states.
+
+**A limit removed.** (fe): an inode whose records take about a third of the
+metadata area could not be freed, and `rm` of it answered "no space". On its own
+branch (7cddb83c, over fb) it now goes a few records at a time with a commit
+between, and `rm` succeeds. Between two steps nobody may open the file by the
+number it had, so the first thing a step does is raise the inode's generation,
+under the same lock that says nobody holds it. 32 of 33 planted faults are
+caught; the one that is not (the store growth claimed for dropped pieces) is
+written down. Model, texts and a review are owed.
+
+**A guess measured wrong, then right.** (fg): creates stay refused on a small
+full area depending on how earlier frees were batched. I expected scattered free
+groups; the groups were equal (17 and 17). Printing every term of the refused
+sum showed the one that differed: free nodes in partly used groups, 2 against
+16, because nodes freed but not yet swept are not counted. By nodes the op fits
+(138 of 156); by groups it is one short. Same code on main. Cause and a fix are
+in the bug list.
+
+---
+
 ## 2026-12-22 -- the close nobody waits for (main, Stratum)
 
 Review round 3 of (fb) had one finding above P3, and it was about our own
