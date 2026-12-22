@@ -22,6 +22,34 @@ needed the operator.
 
 
 ---
+## 2026-12-22 13:51Z to 14:52Z: why the library tests got slower, three wrong theories, and a cause of my own
+
+The question (OPEN-BUGS (fo)): the library tests took about twice October's time, and SQLite ran out of its 30 minutes. The operator made no decision in this stretch.
+
+**It is two things.** This morning's run was slow because other work ran on the Mac without the bay. On a quiet Mac the same image takes ICU 45 s, libpng 50, libjpeg-turbo 161 (161.0 again in a second guest), libxml2 54, the small ones about 11: about 400 s with the boot, against about 590 this morning and 336 to 348 in October. The guest does not get slower as libraries pass (a fixed piece of work took 16.2 s first, 18.2 s last). Eight busy loops on the host cost fixed work 1.6 times, small files 2.0, 200 starts of a pool program 3.8.
+
+What is left is ours: small-file work costs twice what it did. The boot's own probe has logged it all along: 3,950 to 5,080 files/s in October and early November, 2,112 to 2,130 today when quiet.
+
+**Three theories, each refuted by a measurement.**
+- The QEMU upgrade of 11-19. Register samples showed 75 % of the kernel's time in three functions that touch the interrupt controller, which QEMU emulates, and the date fitted. Corona's saved logs of that day have one image on both versions: 4,287 to 5,134 files/s on the new one, 4,555 to 5,731 on the old. Not it.
+- The idle CPU that steals before it parks (79357ca59). A kernel without it is about 15 % slower. Not it; it helps.
+- The extra attribute request of votes M33 and M36. A kernel that invents the answer makes 2,421 files/s against 2,130: 14 %, a small part.
+
+**The cause: Stratum a4dddc0f, mine, of 12-03.** Its create benchmark at 24 commits on Kora: every one up to a4b6f90c makes 27,000 to 51,000 empty files/s, a4dddc0f and all after it 4,100 to 7,650. It is the rule that no commit may fail for space. Before each operation it adds up what the next commit might write, and commits early when that no longer fits. It claims far too much: 3,108 bytes for a create that adds about 400, so 5,000 creates force 112 commits, 284 with 4 KiB files. The rule holds; its prices are wrong. Tracked as (fp), to be fixed after the joint tree has landed; design_fp_admission_price.md has the figures and what must be proved.
+
+Side finding: with GICv3 (Apple's in-kernel controller) every small-file time halves on the same image (1,000 creates 0.27 s against 0.60). Told to the others; the default is not changed, its test fleet has not run.
+
+**My mistakes.**
+- I called libjpeg-turbo's leg "under a minute" from a time stamp that marks a round's end; it was 160 s.
+- The scripted guest had accepted two lines the real shell refuses (a redirect on a builtin, a list after `^`): about 10 minutes of the Mac.
+- A scan of every saved log ran beside the timing guest and spoiled two of its rounds (24 s instead of 18). It was stopped, and the rounds after it are clean.
+- The variant kernels died at boot at first, because I had skipped the symbol table a boot probe checks.
+- A benchmark script printed "rc 0" for a build that had failed (`$?` after `$(...)`, for the second time). That build's failure is real: main does not build with gcc -O3, (fq).
+
+**OpenSSL's list is recorded** (b3j 77f92d19c): upstream's suite passed on the Pi, 199 recipes with 464 commands run on compiled test programs alone, and all 464 passed again from the staged files in a clean directory. `muster` with its new times compiles. Nothing of OpenSSL has run on the device.
+
+**Not done:** SQLite's 19 of 19 in a full run on a quiet Mac; `quorum_rest`, the model that decides whether the joint Stratum tree may go to CI: 2.3 million states at 14:51Z on Kora, no violation, still growing.
+
 ## 2026-12-22 12:50Z to 13:48Z: what a rehearsal on Kora caught, and an old log that widened a question
 
 **The joint Stratum tree would have gone red twice in its one CI run.** Every per-push model of the tree ran on Kora
