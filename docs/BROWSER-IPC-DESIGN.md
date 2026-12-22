@@ -1,0 +1,480 @@
+# How confined processes talk: channels, memory objects, and handing them over
+
+Status: DRAFT for the operator's second round of votes. Nothing here is built.
+Owner: leda. Work item: Boosty B-4 (`docs/browser-status.md`), handoff 067.
+Base: `main` at `b21eef8f1`, 2026-12-22.
+
+Boosty is WebKit split into confined processes. They must send each other
+messages, share memory, and hand each other further channels. No ordinary
+Thylacine program can do the last two today. This document designs one small
+mechanism for all three, for any program and not only the browser.
+
+## 1. Decisions
+
+Voted by the operator on 2026-12-22 (round 1):
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | O-3: generalise Weft's sharing, or build Mycelium | The **first piece of Mycelium**: channels, memory objects and one way to hand them over. Weft is not touched. Naming, and moving existing services over, come later |
+| 2 | How a handle travels | It is **offered** on a channel, then **claimed** by the receiver. The number that names the offer travels in an ordinary message |
+| 3 | I-4 and ARCH section 18 | A handle crosses between processes **only at birth, or by offer and claim**. No call can put a handle into another process. 9P stays the way to publish a service |
+| 4 | A second user in this arc | A **confined image decoder**: `view`'s decoding, with only its input and one channel |
+
+Section 13 lists what is still to vote.
+
+## 2. The shape
+
+**A channel** is a pair of open files, its two ends. Each end can be read and
+written. Message boundaries are kept, and each end learns when the other is
+gone. It has no name anywhere: whoever holds an end can use it, nobody else can
+find it.
+
+**A memory object** is an open file that is a block of memory. Its size is set
+once and never changes. It can never be executed. Whether a holder may write is
+a right of the handle, so one process can hold it read-write and another
+read-only.
+
+**Offer and claim** move them. The sender offers up to 256 open files on its end
+of a channel and gets one number for the group. It puts the number in a message.
+The receiver claims the number from its own end, saying what it is willing to
+accept, and gets the files. If anything is not as the receiver said, the claim
+fails and nothing has changed.
+
+Because all of these are open files (Spoors), everything that works on open files
+works on them: `read`, `write`, `poll`, `close`, `dup`, close-on-exec, and passing
+them to a child at spawn. ARCH 10.1 already says shared memory is a file backed by
+anonymous memory; this builds it.
+
+### Which one to use
+
+- If others should be able to **find** it, serve it over 9P under a name.
+- If two parties are **already connected**, use a channel.
+
+This keeps 9P the one way to publish something. Mycelium's later pieces put a
+channel under a name; nothing here has to be undone for that.
+
+## 3. Why this shape
+
+### 3.1 The heritage
+
+Plan 9's `pipe` is two-way and keeps write boundaries, and a read ends at the end
+of a write [pipe(2)]. Our `SYS_PIPE` is one-way with no boundaries, so the channel
+is closer to the original than what we have.
+
+Plan 9 passes open files through `/srv`: one process posts a descriptor under a
+name, another opens the name [srv(3)]. That is offer and claim, with a global name
+in place of a private number. It has two properties we do not want: the opener
+gets the poster's own access mode, so rights cannot be narrowed, and the name is
+visible to everyone who can see `/srv`.
+
+### 3.2 Current systems
+
+| System | What it does | What we take | What we avoid |
+|---|---|---|---|
+| Fuchsia (Zircon) | Messages carry up to 64 handles; rights live on the handle; memory is a VMO | Rights on the handle, fixed size by default | A full queue raises an exception in the *writer*, which its documentation does not expect the program to handle |
+| Mach | Port rights inside messages | Refusing loops when the message is sent | Unclear ownership after a failed send |
+| Linux | `SCM_RIGHTS`, `memfd` | Nothing directly; Pouch presents this shape to ported code | A garbage collector for sockets sent into each other; descriptors silently dropped; descriptors nobody asked for |
+| seL4 | Nothing is queued; the receiver names where a capability lands | The receiver decides | Partial delivery without an error |
+| Genode | The client pays for memory the server allocates | The payer is explicit | Destroying a memory object under the process that mapped it |
+
+### 3.3 Why the receiver claims
+
+Linux added `SO_PASSRIGHTS` because a process could be sent a descriptor it did not
+want, and closing it could block. It also closes descriptors that do
+not fit the receiver's buffer and only sets a flag. Neither can happen when the receiver asks.
+
+It also keeps a channel an ordinary file. Handles inside messages need their own
+send and receive calls, which `cat`, a language runtime or a 9P library would not
+use.
+
+The price is two more system calls for each message that hands something over, and
+one new state: a message has arrived but its claim fails. The receiver handles it
+as it would any bad message, and drops the offer.
+
+### 3.4 Why not Weft's gate
+
+Weft shares memory between a driver and its client for a network flow. Opening
+its gate to every program was the earlier leaning. Three things speak against it:
+
+- It carries memory only. A channel's end would need a second mechanism, and that
+  second mechanism would carry memory too.
+- Its gate is there because its table has 64 slots for the whole machine
+  (audit finding Weft-7 F1). An offer lives in the channel it was made on, so there is
+  no table for anyone to fill, and no gate is needed.
+- It is audited network code with a model of its own. Leaving it alone costs
+  nothing.
+
+On 2026-06-20 the operator rejected handing a Burrow handle to a Weft client
+(`docs/NET-THROUGHPUT.md`, "grant is the share"). That stands. A flow's ring must die
+with the flow, and a handle would outlive it. A memory object is the opposite case:
+data that one process gives another, with no flow to outlive.
+
+## 4. The channel
+
+`SYS_CHANNEL(flags, queue_bytes)` returns two ends, as `SYS_PIPE` does.
+
+| Property | Rule |
+|---|---|
+| Largest message | 32 KiB, or half the queue when the queue is smaller than 64 KiB. `fstat` reports it as the block size. A longer write fails with `EMSGSIZE` and sends nothing |
+| Queue | Fixed at creation, for each direction: 4 KiB to 256 KiB, 64 KiB if 0 is asked. All its memory exists from the start, so a write never fails for lack of memory |
+| Write | The whole message or nothing. A full queue blocks, or answers `EAGAIN` on a non-blocking end |
+| Read | At most one message. If the buffer is smaller, the next read continues with the rest: nothing is cut off and two messages are never joined. `fstat`'s length is what is left of the first message, so a reader can size its buffer |
+| Empty message | Not sent; the write returns 0. A read of 0 bytes therefore always means the other end is gone |
+| Other end closed | The reader first gets every message already sent, then 0. A writer gets `EPIPE` and the `pipe` note, as on a pipe |
+| Poll | Readable: a message or the end. Writable: the largest message would fit. Hang-up: the other end is closed |
+| Death | A process that dies closes its ends. A blocked call in a dying process returns (I-9), and a caught note ends a wait as it does on a pipe |
+| Identity | None. An end can be handed on, so the kernel does not say who is at the other side. Whoever made the channel knows what it is for |
+
+Two processes that both block in a write and never read will wait for each other.
+No limit avoids that. Code that sends in both directions uses non-blocking ends,
+as WebKit does.
+
+The missing identity is intended. The chrome makes a channel for one tab and gives
+one end to the network process, saying which tab it is. From then on the channel
+is the identity, as with seL4's badges. A program that needs the kernel to say who
+is connecting uses a `/srv` service, which does that and forbids handing the
+connection on for the same reason.
+
+### 4.1 Signals and semaphores
+
+There is no semaphore object. A signal is a one-byte message on a small channel:
+
+- Signals sent before anyone waits are kept and counted, as with `eventfd`.
+- If the queue is full, thousands of signals are waiting, and the sender may
+  ignore `EAGAIN`.
+- If the other side dies, the waiter wakes and reads 0. An `eventfd` cannot do that,
+  and WebKit has an open note asking for it.
+
+WebKit's `Semaphore` maps onto this: each side keeps one end, signals by writing and
+waits by reading. In the stream connections each semaphore has one signalling side
+and one waiting side, which is what a pair gives.
+
+A count kept in shared memory was rejected for this use. Any holder can write any
+value into it, so a compromised page could make the chrome miss a wake-up.
+
+### 4.2 The shared futex
+
+Waiting on a word in shared memory (`torpor`) is keyed by address space and address,
+so two processes that map the same page cannot wake each other. This is a real bug
+today for Linux programs that fork with shared memory (OPEN-BUGS, confirmed by
+reading), and memory objects would give native programs the same trap.
+
+It is fixed in the same stage as the memory object. The key for a shared page becomes
+the Burrow and the offset inside it. A sleeping waiter holds its own reference to the
+Burrow, so the key cannot be reused while it sleeps. Private memory and copied pages
+keep today's key.
+
+## 5. The memory object
+
+`SYS_MEMORY(size, flags)` returns a read-write file.
+
+- **Size is set once**: at creation, or by the first truncate if created with 0.
+  After that it cannot change. A peer can never make memory disappear under a
+  reader. At most 256 MiB for each object.
+- **All pages exist from the start**, zeroed. A page that is missing would have to be
+  found when the *receiver* touches it. A hostile sender could use up its own limit
+  first, and the receiver would be the one to crash. So creation can fail; use
+  cannot.
+- **Never executable.** The device is not on the `may_back_exec` list, and mapping
+  with X is refused (I-12).
+- **Read-only is a right of the handle** (I-6). A handle without the write right
+  cannot write the file, cannot map it writable, and cannot raise a mapping to
+  writable later: the mapping's ceiling (ARCH 6.5) is taken from the handle. The
+  object has no name, so there is nothing to reopen.
+- **Mapping** uses `SYS_BURROW_MAP_FILE` with a new flag, `BURROW_MAP_SHARED`. The flag
+  is required for a memory object and refused for every other file.
+- `read` and `write` at an offset also work, for programs that do not want to map it.
+- It is data, not part of a program's image. Mapping one does not join the holders'
+  debug authority and does not block elevation (I-39), as a Weft ring does not today.
+- `fork` in a process that has one mapped is refused, as it is for a Weft ring today.
+  Pouch has no `fork`, so this affects no ported program.
+
+Read-only does not mean unchanging. A receiver with a read-only view can still see
+the sender write. The rule for hostile peers is in section 8. A one-way "freeze" can
+be added later without changing anything here.
+
+## 6. Offer and claim
+
+`SYS_OFFER(end, record)` returns a number. The record lists up to 256 handles, each
+with the rights to pass on. The sender keeps its own handles.
+
+`SYS_CLAIM(end, number, record)` takes a group, or drops it.
+
+| Rule | Detail |
+|---|---|
+| Who may offer | A holder of the end, for handles that have `RIGHT_TRANSFER` |
+| What may be offered | Only files whose device allows it. At first: channel ends and memory objects. Every other device is refused by default |
+| Who may claim | A holder of the **other** end. The number means nothing anywhere else, so it is no secret |
+| Rights | Offered at most what the sender holds, claimed at most what was offered (I-6) |
+| Accepting | For each file the receiver states the kinds, the largest size and the least rights it accepts. On a mismatch the claim fails, reports what is there, and nothing has changed |
+| All or nothing | A group is claimed whole. Table slots and limits are reserved first; if one fails, nothing has moved |
+| Dropping | Either side can drop an unclaimed offer: the sender if its message could not be sent, the receiver if it does not want it |
+| Once | A number is claimed once and never used again on that channel |
+| Limit | 1024 files and 128 MiB unclaimed for each direction. Beyond it the offer fails with `EAGAIN` |
+| Order | An offer is claimable from the moment `SYS_OFFER` returns, so a number in a message is always good unless it was dropped |
+
+### 6.1 When the sender has gone
+
+An unclaimed offer stays claimable after the sender closes its end or dies, as long
+as the receiving end exists. Messages already sent stay readable, and a message
+whose number no longer works would be a message half lost. A decoder can then write
+its answer and exit without waiting.
+
+When the receiving end closes for the last time, everything still offered to it is
+released.
+
+### 6.2 Channels sent into each other
+
+If end A waits inside channel B, and an end of B waits inside A, nobody can claim
+either and the kernel would keep both for ever. Linux collects such loops with a
+garbage collector, which has been exploited in the wild (CVE-2021-0920).
+
+We refuse the loop when the offer is made:
+
+- An end can wait in **at most one** place at a time. A second offer of it is `EBUSY`.
+- To offer end X toward end D, the kernel walks from D to the end D is itself waiting
+  at, and so on. If it meets X, or the chain is longer than 8, the offer is `ELOOP`.
+
+Every waiting end then has one parent and there is no loop, so closing the last
+usable end always releases everything under it. One lock guards the parent links. It is
+taken only when an end is offered, claimed or dropped, and when an end with offers
+waiting closes. Release goes through a list and not by recursion.
+
+A simpler rule, "an end that is waiting may have no end sent toward it", was
+rejected. WebKit's web process sends the GPU process one end of a new channel by way
+of the UI process, and at once sends another end over that channel
+(`WebProcess.cpp`, `RemoteRenderingBackendProxy.cpp`).
+
+This argument holds only while nothing else that can be offered can itself hold a
+channel end. Memory cannot. Loom rings can, and never cross (I-5).
+
+### 6.3 Which devices may ever be allowed
+
+A device may opt in only if **its last close never waits for another process**.
+Whoever drops the last reference runs the close, and that can be an innocent
+receiver. Channel ends and memory objects pass. Files served over 9P do not, because
+closing one sends a message to its server; they can be admitted only once that close
+is moved off the closing process. A 9P file whose session runs over a channel would also break 6.2.
+
+## 7. The rule in the architecture
+
+Proposed text for I-4, replacing "Handles transfer between processes only via 9P
+sessions":
+
+> A handle crosses between processes only (a) at birth, when spawn or fork gives it
+> to a child, or (b) by offer and claim: one side offers it on a connection it holds,
+> and the process at the other side claims it. No call places a handle in another
+> process's table. Only devices that opt in may be offered; hardware, Loom and account
+> handles never are (I-5). A waiting offer holds exactly one reference, released
+> exactly once by a claim or a drop, and no set of waiting offers keeps itself alive.
+
+Changes that follow:
+
+- ARCH 18.1's "subordination invariant" becomes the rule in section 2: 9P publishes,
+  channels connect parties that already met. 18.6 (a handle on a `Twrite`), never
+  built, is replaced by offer and claim. The table in 18.2 says a memory object is a
+  Spoor; `KObj_Burrow` handles stay internal to the kernel.
+- ARCH 6.5 and 11.3, "Tier 2" memory: the memory object is what Tier 2 becomes.
+- ARCH 10.1's "no separate IPC mechanism" is reworded to match.
+- `specs/handles.tla`: `HandleTransferVia9P`, a direct copy with nothing in between, is
+  replaced by offer, claim and drop with a waiting state.
+
+## 8. A hostile peer
+
+The content process is assumed to be compromised. What it can do through a channel:
+
+| Attempt | Result |
+|---|---|
+| Fill the queue | Its own writes stop. The queue belongs to this channel alone, so no other tab is affected |
+| Never read | The chrome's writes answer `EAGAIN`. The chrome decides when to give up on the tab |
+| Send wrong lengths or nonsense | The kernel keeps message boundaries; the content is the receiver's to check, as today |
+| Offer things nobody wants | They stay on the sender's side of the limits until dropped. The receiver holds nothing it did not claim |
+| Offer something else than it says | The claim fails, because the receiver states kind, size and rights |
+| Write to memory given read-only | Refused in every path: write, map, raising a mapping |
+| Change shared memory after it was checked | **Possible.** A receiver copies what it is going to interpret before checking it, as WebKit's decoder does. Pixels that are only shown need no copy |
+| Shrink memory being read | Impossible, the size is fixed |
+| Hand over memory with missing pages | Impossible, all pages exist |
+| Keep the chrome's memory for ever | It can keep what it was given until it exits or is killed. Killing it releases everything |
+| Send channels into each other | Refused with `ELOOP` |
+| Die halfway | The messages already sent are readable, then 0. A message is never half there |
+
+### Taking authority back
+
+Closing an end stops the channel at once in both directions: nothing more can be sent,
+offered or claimed by the other side. It does not take back what was already claimed.
+Memory that a process has mapped stays mapped until it unmaps it or exits (I-7).
+Tearing it away would crash an honest process that is reading it, which is Genode's
+weakness here. To be sure, kill the process; the chrome is its parent and can.
+
+## 9. Who pays
+
+**For corona's review before the vote.** The model is
+`docs/SHARED-MEMORY-ACCOUNTING.md`: allocation (A) and retention (R) are charged apart.
+Accounts exist but only observe (MM-1); limits come with MM-2. Until then the
+per-process limits (I-32) decide.
+
+| Moment | Until MM-2 | With MM-2 |
+|---|---|---|
+| Create a memory object | All its pages are charged to the creator's address space by the existing payer record, and to its account | A on the creator's account |
+| Create a channel | The same, for the pages of both queues | The same |
+| Hold a handle | The whole object counts toward a new limit per address space, 128 MiB. A duplicate counts again | R on the holder's account, once for each object |
+| Map it | The existing shared-in limit, 128 MiB per address space | Covered by the holder's R |
+| Offer it | One more hold for the sender, until it is claimed or dropped | R stays with the sender's account |
+| Claim it | The receiver is charged first, then the sender is released. If the receiver is over its limit the claim fails and nothing moves | The same |
+| Sender exits, offer waiting | The sender's charge ends with its address space. What is left is bounded for each direction by section 6's limit, and is released when the receiving end closes | R stays with the sender's **account**, which outlives the process |
+| Creator exits, others hold it | The payer record lapses as it does for shared memory after a fork; the account still carries A | A stays with the sponsor's account |
+
+One function charges and one refunds, so MM-2 replaces two functions and nothing
+else. Programs are promised only this: "refused, and nothing changed".
+
+Questions to corona:
+
+1. Is a new per-space count for held objects right, or should holding and mapping
+   share the existing 128 MiB?
+2. Until MM-2, is the bounded remainder after a sender's exit acceptable? Killing the
+   holder of the receiving end always frees it, and a tree of live processes can hold
+   more than that today.
+3. Queue pages through the payer record: any objection to a kernel-held object using it?
+
+## 10. A child that can name nothing
+
+Vote 4 needs a process with only its input and a channel, and the browser needs the
+same. Today every child is born with a copy of its parent's namespace. `viv` works
+around it by moving *itself* into a new root before it spawns.
+
+Proposed: a new optional tail on the spawn record, `SPAWN_EXT_ROOT`. It names a directory
+the spawner holds open, or none.
+
+- The child is born with that directory as its root. Mounts that cannot be reached
+  from it are dropped, by the rule `SYS_CHROOT` already has (ARCH 9.6.10).
+- With "none", the child has no root and every lookup by path fails. The callers of
+  `territory_root_ref` that resolve a path already refuse a missing root, but with
+  three different answers (-1, `EINVAL`, `ENOENT`); they become `ENOENT`.
+- The program itself is looked up in the spawner's namespace, before the child exists.
+- It needs no permission: the child can only end up with less than the spawner has.
+
+A process with no root can still reach what needs no name. That list is short, and
+each entry gets a test that was seen failing: it can signal only its own children
+(`SYS_POSTNOTE` asks for the parent), make channels and memory within its limits, and
+use the capabilities it was given.
+
+Plan 9 has this as `rfork(RFCNAMEG)`: the child starts with a clean name space, and
+builds a new one by mounting an open file it was given. Fuchsia gives a new
+process only the names its creator lists.
+
+The alternative is that the child drops its own root as its first act. That needs no
+kernel change and is enough for a decoder we wrote. But the parent cannot be sure it
+happened, and `docs/BROWSER-DESIGN.md` 8.3 promises confinement by construction and not
+by the child's good behaviour.
+
+### 10.1 The decoder
+
+`view` today opens the picture, decodes it, connects to Halcyon and places the result,
+all in one process with the user's whole namespace. It becomes two:
+
+- **`view`** opens the picture, starts the decoder, checks what comes back, and places
+  it. It no longer interprets a byte of the picture itself.
+- **`view-decode`** is born with no root and no capabilities. Input: the picture, open
+  for reading. Output: one channel. It sends the size, and offers a memory object with
+  the pixels.
+
+`view` checks the size against its budget *before* it claims, by stating the largest
+size it accepts. Its commands and what they print do not change, so `lantern` and the
+shell notice nothing. This is an amendment to HALCYON 14.7 (I-47): the decode moves
+one process further from the user's files.
+
+## 11. The layers above
+
+**Native** (`libthyla-rs`): `Channel` and `Memory` types; `send` and `recv` with a list of
+handles, which do the offer, the message and the claim, and drop the offer if the
+message cannot be sent.
+
+**Pouch**, so that ported programs find what they expect:
+
+| Call | How |
+|---|---|
+| `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A channel. Each message carries a small header with the offer's number |
+| `sendmsg`, `recvmsg`, `SCM_RIGHTS` | On such a pair. A descriptor of another kind is refused at send |
+| `memfd_create`, one `ftruncate`, `mmap(MAP_SHARED)` | A memory object. A second size change fails |
+| Process-shared mutexes and semaphores | Work in a memory object, on section 4.2's key |
+
+A descriptor for an ordinary file cannot be passed at first (6.3). That will surprise
+some programs. WebKit is not one of them: outside Apple's systems it passes only
+memory, channels and semaphores.
+
+**WebKit**: `Connection`, `SharedMemory` and `Semaphore` go straight to the native calls,
+under WebKit's platform layer, without the Pouch header. Unlike WebKit's Unix port,
+ours really makes a read-only handle read-only.
+
+**9P over a channel** is not part of B-4. The kernel's 9P client accepts only pipes
+today, and uses four pipe-specific hooks that the channel would have to provide. It
+is the natural next step, because it would let a parent give a confined child a file
+tree with no `/srv`.
+
+## 12. Order of work and proof
+
+| Stage | What | Proof |
+|---|---|---|
+| 1 | Scripture commit: this document, I-4, ARCH 6.5, 10.1 and 18, HALCYON 14.7 | the votes |
+| 2 | Models: `handles.tla` with waiting offers; a new model for ends, loops, release and wake-ups | each rule has a broken variant that fails |
+| 3 | Kernel: the channel | suite; the wake-up model |
+| 4 | Kernel: the memory object, shared mapping, shared futex key | suite; `burrow.tla`, `torpor.tla` and their broken variants |
+| 5 | Kernel: offer and claim; spawn with a root | suite |
+| 6 | Audit of 3 to 5, before any merge | no P0, P1 or P2 open |
+| 7 | `view` split; Pouch; the device witness | below |
+| 8 | WebKit's backend | its own API tests for connections, shared memory and events; what must wait for B-5 is listed with the reason |
+
+**The witness on the device, as a gate leg:** two processes with no root exchange
+messages and a bitmap in shared memory, and one hands the other a channel which then
+works.
+
+**Every refusal has a test that was seen failing once:** offering without the transfer
+right; offering a device that has not opted in; claiming from the wrong end, twice, or
+after a drop; claiming with the wrong kind, too large, or too few rights; writing, mapping
+or raising a read-only object; mapping one executable; changing the size twice; using an
+end after the other is closed; a peer that dies while the other waits; a loop of one, two
+and nine; each limit, at the limit and one past it.
+
+Files touched and their audit rows: `kernel/handle.c`, `kernel/syscall.c`,
+`kernel/burrow.c`, `kernel/torpor.c`, `kernel/territory.c`, and two new devices.
+`kernel/weft.c` and `kernel/srvconn.c` are not touched. Corona is told before
+`burrow.c` is.
+
+## 13. Still to vote
+
+| # | Question | Recommendation |
+|---|---|---|
+| 5 | Four system calls: `SYS_CHANNEL`, `SYS_MEMORY`, `SYS_OFFER`, `SYS_CLAIM`; one flag on `SYS_BURROW_MAP_FILE` | As described |
+| 6 | The text of I-4 (section 7) | As written there |
+| 7 | An offer outlives its sender (6.1), and what that costs until MM-2 (9) | Yes |
+| 8 | `SPAWN_EXT_ROOT` (10), or the child drops its own root | The spawn tail |
+| 9 | The interim limits: 128 MiB of held objects per process, 128 MiB and 1024 files unclaimed per direction | As described, after corona's review |
+| 10 | Names: plain "channel" and "memory object", or names from the bush | The operator's to choose |
+
+## 14. What was considered and left out
+
+- **Handles inside messages**: voted against, section 3.3.
+- **All of Mycelium now**: the browser would wait for a naming design and for five
+  services to move. Nothing here closes that road.
+- **A 9P extension carrying handles** (ARCH 18.6): one side of every connection would
+  have to be a 9P server, and every message a request and a reply.
+- **Taking memory back from a process that mapped it**: section 8.
+- **Freezing a memory object**, growing one, and offering `/srv` connections or 9P files:
+  possible later, not needed by any user in this arc.
+
+## Sources
+
+The Plan 9, Fuchsia (messages, limits, mapping) and Linux pages were read again for this
+document on 2026-12-22. Mach, seL4 and Genode are cited from the survey of the same day.
+
+Heritage: [pipe(2)](https://9p.io/magic/man2html/2/pipe), [srv(3)](https://9p.io/magic/man2html/3/srv),
+[fork(2)](https://9p.io/magic/man2html/2/fork).
+Fuchsia: [channel_write](https://fuchsia.dev/reference/syscalls/channel_write),
+[IPC limits](https://fuchsia.dev/fuchsia-src/concepts/kernel/ipc_limits),
+[vmar_map](https://fuchsia.dev/reference/syscalls/vmar_map).
+Linux: [unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html),
+[SO_PASSRIGHTS](https://github.com/torvalds/linux/commit/77cbe1a6d8730a07f99f9263c2d5f2304cf5e830),
+[CVE-2021-0920](https://projectzero.google/2022/08/the-quantum-state-of-linux-kernel.html).
+Mach: [mach_msg](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/man/mach_msg.html).
+seL4: [manual, IPC](https://github.com/seL4/seL4/blob/master/manual/parts/ipc.tex).
+Genode: [inter-component communication](https://genode.org/documentation/genode-foundations/26.05/architecture/Inter-component_communication.html).
