@@ -22,6 +22,41 @@ needed the operator.
 
 
 ---
+## 2026-12-22 12:50Z to 13:48Z: what a rehearsal on Kora caught, and an old log that widened a question
+
+**The joint Stratum tree would have gone red twice in its one CI run.** Every per-push model of the tree ran on Kora
+first, with the CI's own tool. (1) `roster_far` and `roster_less` only ask about their starting states and took no step
+(`[][FALSE]_vars`), which TLC calls a deadlock at every start. I had recorded both as clean, from hand runs that did not
+ask for deadlocks. They stop in `Terminating` now: 10,240 and 16,384 states, five mutants red (Stratum fa bec062e7).
+(2) `quorum_rest.cfg`, the three-disk model of the rule (fa) adds, stood for every push under a cap of 900 s. It has
+never ended anywhere: no verdict in 6000 s on the Pi, two GitHub runs with it were cancelled, 2316 s on four cores of
+Kora were not enough. **My landing text counted it among eight clean ones.** It is HEAVY now, the text cannot be used
+until it has its verdict, and it runs on Kora and on GitHub. The other long models are in, with the counts of the
+documents (`ubcopies_retry` 2,982,818, `ubcopies_fails_twice` 2,253,489).
+
+**A time limit is a property of the machine, too.** `roster_rmadd` and `roster_rmadd_noj` ended at GitHub's limit with
+17.2 and 17.0 million states, no error; an earlier run had finished both, near the limit. The same model took 9,590 s
+on one runner and 17,956 s on another. Both are RELEASE now: simulated weekly, run to the end before a release.
+
+**Why SQLite's tests were slow is older than SQLite.** The saved logs have a clock after all: the compositor prints how
+long the screen was still. In today's slow run libjpeg-turbo and libwebp took 272 s; in October those two and libpng
+took 144 s together. ICU, one long program, takes 50 s as ever. Aux's log of 2026-12-09 shows today's pace. So work made
+of many short programs or small files got at least twice as slow between 2026-10-20 and 2026-12-09. Aux named a
+candidate from the design: since votes M33 and M36 a create, and an open at a union member, cost one more request, and
+this scenario layers every directory it writes to. NOT measured; the experiment that asks (CPU, process starts from
+`/bin` and from the pool, small files, plain against layered) waits for the Mac. `muster` now times every test, so the
+next log says it by itself (b3j efe7675de, not compiled).
+
+**OpenSSL: a list of the libc calls it makes found what reading had not.** QUIC wakes its threads through a
+`socketpair`, and datagram sockets send with `sendmmsg`; Pouch has neither, so no DTLS or QUIC packet could have left a
+socket. A pipe and `sendto` do it (patches 0003, 0005), tried on Linux under upstream's own tests, with a control whose
+wakeup writes nothing. `drbgtest` goes without its fork test (0004). Nothing is built for the device yet.
+
+**Mine to own:** a relative path made a script fail, and the push after it, chained with `;`, sent the plain branch and
+queued the whole weekly set on GitHub. Cancelled before a job ran; the script refuses a relative path now. And
+`make test` on the Pi began to rebuild OpenSSL, because I had deleted its objects; `run_tests` only runs the tests.
+
+---
 ## 2026-12-22 12:02Z to 12:49Z: a test that ran out of time, and a theory about it that a table refuted
 
 **SQLite's step hit its limit on the device (1800 s); nothing in it failed.** The image is b3i 281e5df04 with Stratum
