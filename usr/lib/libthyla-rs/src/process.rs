@@ -532,9 +532,10 @@ impl Command {
     }
 
     /// Start the child without a root. It finds nothing by path, so it has what it was
-    /// given and no more: its fds, its capabilities, and memory within its budget. Neither
-    /// it nor its children can turn a file into code, so a program that names an
-    /// interpreter does not start. Not together with `current_dir`.
+    /// given and no more: its fds, its capabilities, and memory within its budget. It cannot
+    /// turn a file into code, so a program that names an interpreter does not start; it
+    /// cannot start children or print on the system console (`t_putstr`); and it is killed
+    /// when this process ends. Not together with `current_dir`.
     #[inline]
     pub fn no_root(&mut self) -> &mut Command {
         self.root = Some(ChildRoot::Nowhere);

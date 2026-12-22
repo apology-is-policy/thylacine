@@ -1557,7 +1557,8 @@ static int do_fork_probe(void) {
 // do_mycelium_probe -- two programs over a hypha, one of them confined
 // (docs/BROWSER-IPC-DESIGN.md sections 4 to 6 and 10). The kernel tests have the calls;
 // only this has a program that was born without a root, and says what it could reach. It
-// runs as a user, because the limits it reports on do not bind the system identity.
+// runs as a user, because the limits it reports on do not bind the system identity, and
+// with one capability, so that a child without it can be told from one that has it.
 static int do_mycelium_probe(void) {
     static const char mp_name[] = "mycelium-probe";
     static const char mp_m0[]   = "mycelium-probe: PASS";
@@ -1569,7 +1570,7 @@ static int do_mycelium_probe(void) {
                                 /*argc=*/1u,
                                 mp_markers,
                                 sizeof(mp_markers) / sizeof(mp_markers[0]),
-                                /*cap_mask=*/0ul, /*perm_flags=*/0ul) != 0)
+                                T_CAP_CSPRNG_READ, /*perm_flags=*/0ul) != 0)
         return -1;
     t_putstr("joey: mycelium-probe ok (a confined child reached nothing it was not given)\n");
     return 0;

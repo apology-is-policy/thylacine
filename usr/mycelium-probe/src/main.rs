@@ -21,9 +21,9 @@ use libthyla_rs::fs::File;
 use libthyla_rs::handle::Rights;
 use libthyla_rs::mycelium::{channel, Accept, Channel, Claimed, Memory};
 use libthyla_rs::notes::{self, NoteTarget};
-use libthyla_rs::poll::AsFd;
+use libthyla_rs::poll::{AsFd, PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::{Child, Command, Stdio};
-use libthyla_rs::{println, t_exits, thread};
+use libthyla_rs::{println, rand, rfork_spawn, t_burrow_attach, t_exits, t_putstr, t_wait_pid_for, thread};
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: ThylaAlloc = ThylaAlloc;
@@ -42,11 +42,18 @@ const THE_ENVIRONMENT: u32 = 1 << 2;
 const A_PROGRAM: u32 = 1 << 3;
 const A_THREAD: u32 = 1 << 4;
 const MEMORY: u32 = 1 << 5;
-const EVERYTHING: u32 = (1 << 6) - 1;
+const PLAIN_MEMORY: u32 = 1 << 6;
+const A_CHILD: u32 = 1 << 7;
+const THE_CONSOLE: u32 = 1 << 8;
+const A_CAPABILITY: u32 = 1 << 9;
+const EVERYTHING: u32 = (1 << 10) - 1;
 // And what no child may.
-const WRITE_WHAT_IT_READS: u32 = 1 << 8;
-const PASS_ON_WHAT_IT_READS: u32 = 1 << 9;
-const LOST_WHAT_IT_READS: u32 = 1 << 10;
+const WRITE_WHAT_IT_READS: u32 = 1 << 16;
+const PASS_ON_WHAT_IT_READS: u32 = 1 << 17;
+const LOST_WHAT_IT_READS: u32 = 1 << 18;
+
+/// How long the end of a child is waited for that should have come at once.
+const SOON_MS: u32 = 20_000;
 
 fn byte(at: u64) -> u8 {
     (at * 7 + (at >> 8)) as u8
@@ -70,6 +77,21 @@ extern "C" fn second_thread(_: u64) -> ! {
     }
 }
 
+extern "C" fn first_child(_: u64) -> ! {
+    // SAFETY: it ends this process, which is what it is for.
+    unsafe { t_exits(0) }
+}
+
+/// A stack for `f` to start something on; `None` if nothing was started. It is never
+/// freed: what was started may still stand on it.
+fn on_a_stack(f: impl FnOnce(u64) -> i64) -> Option<i64> {
+    let mut stack = vec![0u128; 1024];
+    // SAFETY: one past the end of the allocation.
+    let top = unsafe { stack.as_mut_ptr().add(stack.len()) } as u64;
+    core::mem::forget(stack);
+    Some(f(top)).filter(|&id| id > 0)
+}
+
 fn reached(given: &Memory, end: &Channel) -> u32 {
     let mut could = 0;
     let mut note = |what: u32, yes: bool| could |= if yes { what } else { 0 };
@@ -77,12 +99,23 @@ fn reached(given: &Memory, end: &Channel) -> u32 {
     note(A_RELATIVE_PATH, env::set_current_dir(".").is_ok());
     note(THE_ENVIRONMENT, env::vars().next().is_some() || env::var("MYCELIUM").is_some());
     note(A_PROGRAM, Command::new("/bin/true").spawn().and_then(|mut c| c.wait()).is_ok());
-    let mut stack = vec![0u128; 1024];
-    let top = unsafe { stack.as_mut_ptr().add(stack.len()) } as u64;
-    // SAFETY: the stack is this thread's alone and is never freed; it only sleeps.
-    note(A_THREAD, unsafe { thread::spawn_raw(second_thread as *const () as u64, top, 0, 0) }.is_ok());
-    core::mem::forget(stack);
+    // SAFETY: the stack is the child's alone, and it returns from nothing.
+    let pid = on_a_stack(|top| unsafe { rfork_spawn(top, 0, first_child, 0) });
+    note(A_CHILD, pid.is_some_and(|pid| {
+        let mut status = 0;
+        // SAFETY: `status` is written while the call runs and not after.
+        unsafe { t_wait_pid_for(pid as i32, 0, &mut status) == pid && status == 0 }
+    }));
+    // SAFETY: the stack is this thread's alone; it only sleeps.
+    let thread = on_a_stack(|top| unsafe {
+        thread::spawn_raw(second_thread as *const () as u64, top, 0, 0).map_or(-1, |_| 1)
+    });
+    note(A_THREAD, thread.is_some());
     note(MEMORY, Memory::new(OVER_BUDGET).is_ok());
+    // SAFETY: memory that nothing uses.
+    note(PLAIN_MEMORY, unsafe { t_burrow_attach(OVER_BUDGET) } > 0);
+    note(THE_CONSOLE, t_putstr("mycelium-probe: a plain child can print here\n") >= 0);
+    note(A_CAPABILITY, rand::getrandom(&mut [0u8; 8]).is_ok());
     note(WRITE_WHAT_IT_READS, given.write_at(&[0], 0).is_ok());
     note(PASS_ON_WHAT_IT_READS, end.offer(&[(given, Rights::READ)]).is_ok());
     note(LOST_WHAT_IT_READS, given.size() != Ok(GIVEN) || !holds(given, GIVEN));
@@ -104,6 +137,17 @@ fn answer(given: &Memory, end: &Channel) -> Result<(), Error> {
 fn child(mode: &str) -> i64 {
     // SAFETY: `start` gives these two, and nothing else here closes them.
     let (given, end) = unsafe { (Memory::from_raw_fd(0, Rights::READ), Channel::from_raw_fd(3, RW)) };
+    if mode == "between" {
+        // Its own child answers for it, and has the only other handle to this end.
+        let started = Memory::new(GIVEN)
+            .and_then(|w| fill(&w, GIVEN).map(|()| w))
+            .and_then(|w| launch("stay", true, &w, &end));
+        drop(end);
+        while started.is_ok() {
+            let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(1000));
+        }
+        return 1;
+    }
     if answer(&given, &end).is_err() {
         return 1;
     }
@@ -121,17 +165,21 @@ fn child(mode: &str) -> i64 {
 
 // ---- the parent ----
 
-fn start(mode: &str, confined: bool) -> Result<(Child, Channel), Error> {
-    let given = Memory::new(GIVEN)?;
-    fill(&given, GIVEN)?;
-    let (mine, its) = channel(4096)?;
+fn launch(mode: &str, confined: bool, given: &Memory, its: &Channel) -> Result<Child, Error> {
     let its = its.share(RW)?;
     let mut c = Command::new(PROBE);
     c.arg(mode).stdin(Stdio::File(given.share(Rights::READ)?.into_file())).inherit_fd(its.as_raw_fd());
     if confined {
         c.no_root().caps(0).env_clear().thread_budget(1).page_budget(BUDGET_PAGES);
     }
-    Ok((c.spawn()?, mine))
+    c.spawn()
+}
+
+fn start(mode: &str, confined: bool) -> Result<(Child, Channel), Error> {
+    let given = Memory::new(GIVEN)?;
+    fill(&given, GIVEN)?;
+    let (mine, its) = channel(4096)?;
+    Ok((launch(mode, confined, &given, &its)?, mine))
 }
 
 fn listen(end: &Channel) -> Option<(u32, u64)> {
@@ -238,6 +286,18 @@ fn run() -> Result<(), &'static str> {
     notes::send(NoteTarget::Pid(c.pid()), "kill").map_err(|_| "a child cannot be ended")?;
     if c.wait().map_err(|_| "a child was lost")?.success() || end.receive(&mut [0u8; 1]) != Ok(0) {
         return Err("a child that was ended is still there");
+    }
+
+    // And one whose parent is ended: nothing told it, and it goes too.
+    let (mut c, end) = start("between", false).map_err(|_| "a child does not start")?;
+    listen(&end).ok_or("a child's child does not answer")?;
+    notes::send(NoteTarget::Pid(c.pid()), "kill").map_err(|_| "a child cannot be ended")?;
+    let _ = c.wait();
+    let mut set = PollSet::new();
+    set.add(&end, PollEvents::READ);
+    let gone = set.poll(PollTimeout::Millis(SOON_MS)).is_ok_and(|ready| ready.count() == 1);
+    if !gone || end.receive(&mut [0u8; 1]) != Ok(0) {
+        return Err("a confined child outlived its parent");
     }
     Ok(())
 }

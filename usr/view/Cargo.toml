@@ -30,8 +30,8 @@ name = "view"
 path = "src/main.rs"
 required-features = ["backend"]
 
-# Started by `view` with no root and no capabilities: the only program that parses a
-# picture's bytes for it (docs/BROWSER-IPC-DESIGN.md 10.1).
+# Started by `view` and `gallery` with no root and no capabilities: the only program that
+# parses a picture's bytes for them (docs/BROWSER-IPC-DESIGN.md 10.1).
 [[bin]]
 name = "view-decode"
 path = "src/decoder.rs"

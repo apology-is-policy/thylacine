@@ -2295,7 +2295,8 @@ any thread of a multi-threaded spawner can consume).
    whose hold is still set is `proc_group_terminate`d, with the message
    "launcher exited". The trigger is a hold not yet converted or released. A
    debugger that attached but did not stop has not taken the hold over, so that
-   child dies with its spawner too.
+   child dies with its spawner too. The same rule ends a child that was started
+   with no root (`docs/BROWSER-IPC-DESIGN.md` 10.2), held or not.
 
 10. **A latched interrupt at the birth park.** The park ignores it, as every stop
     park does since §5g: the held child stays held, and meets the note as it

@@ -14,7 +14,6 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 #[global_allocator]
@@ -24,15 +23,12 @@ use libthyla_rs::eprintln;
 use libthyla_rs::env;
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::File;
-use libthyla_rs::handle::Rights;
 use libthyla_rs::io;
-use libthyla_rs::mycelium::{channel, Accept, Channel, Claimed, Memory};
-use libthyla_rs::notes::{self, NoteTarget};
-use libthyla_rs::poll::{AsFd, PollEvents, PollSet, PollTimeout};
-use libthyla_rs::process::{Child, Command, Stdio};
+use libthyla_rs::process::Command;
 use libthyla_rs::{t_close, t_open, t_read, t_write, T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT};
 
-use view::{fit, sniff, Answer, Kind, Raster, ANSWER_MAX, DECODER_PAGES, DECODER_PAGES_LEAST, NOT_A_PICTURE, READ_CAP};
+use view::confined::decode;
+use view::{fit, sniff, Kind, Raster, NOT_A_PICTURE, READ_CAP, TOO_LONG, VIEW_MAX_PIXELS};
 
 const USAGE: &str = "usage: view [--check | --embed] <file | ->\n";
 
@@ -129,7 +125,7 @@ fn write_all(fd: i64, buf: &[u8]) -> bool {
 
 fn read_error(e: Error) -> String {
     match e {
-        Error::NoMemory => String::from("larger than the 16 MiB view reads"),
+        Error::NoMemory => String::from(TOO_LONG),
         e => format!("cannot read: {}", e),
     }
 }
@@ -143,107 +139,6 @@ fn read_input(path: &str) -> Result<Vec<u8>, String> {
     }
     let mut f = File::open(path).map_err(|e| format!("cannot open: {}", e))?;
     io::slurp_capped(&mut f, READ_CAP).map_err(read_error)
-}
-
-/// The decoder, by its absolute path, as `CAT` is.
-const DECODER: &str = "/bin/view-decode";
-
-/// How long the decoder may take. A decode within the budget takes well under a second;
-/// lantern gives up on `view` itself after 30, and would leave the decoder running.
-const DECODER_LIMIT_MS: u32 = 20_000;
-
-/// Start the decoder with the picture, to read, and its end of the channel: no root, no
-/// capabilities, one thread, and none of the environment, which holds the pane's address.
-/// The picture is also its output and its errors, so that anything it prints goes nowhere.
-fn start_decoder(picture: &Memory, end: &Channel) -> Result<Child, Error> {
-    let input = || -> Result<Stdio, Error> { Ok(Stdio::File(picture.share(Rights::READ)?.into_file())) };
-    let start = |pages: u32| -> Result<Child, Error> {
-        let end = end.share(Rights::READ | Rights::WRITE)?;
-        Command::new(DECODER)
-            .no_root()
-            .caps(0)
-            .env_clear()
-            .thread_budget(1)
-            .page_budget(pages)
-            .stdin(input()?)
-            .stdout(input()?)
-            .stderr(input()?)
-            .inherit_fd(end.as_raw_fd())
-            .spawn()
-    };
-    // A `view` that may use less than that cannot give it, and is told so in no other way
-    // than by a spawn that fails. Never without a budget: a failure can also mean that
-    // memory is short.
-    let mut pages = DECODER_PAGES;
-    loop {
-        match start(pages) {
-            Err(Error::Io) if pages / 2 >= DECODER_PAGES_LEAST => pages /= 2,
-            r => return r,
-        }
-    }
-}
-
-/// Wait for the decoder's answer and copy the raster out. The picture may have taken the
-/// decoder over, so everything it says is checked, and the pixels are copied because it
-/// can still write them.
-fn take_raster(end: &Channel) -> Result<Raster, String> {
-    let mut set = PollSet::new();
-    set.add(end, PollEvents::READ);
-    let ready = set
-        .poll(PollTimeout::Millis(DECODER_LIMIT_MS))
-        .map_err(|e| format!("cannot wait for the decoder: {}", e))?
-        .count();
-    if ready == 0 {
-        return Err(format!("not decoded within {} seconds", DECODER_LIMIT_MS / 1000));
-    }
-    let mut buf = [0u8; ANSWER_MAX + 1];
-    let n = end.receive(&mut buf).map_err(|e| format!("cannot hear the decoder: {}", e))?;
-    if n == 0 {
-        return Err(String::from("the decoder stopped without an answer"));
-    }
-    let (w, h, offer) = match Answer::parse(&buf[..n]) {
-        Some(Answer::Raster { w, h, offer }) => (w, h, offer),
-        Some(Answer::Refused(why)) => return Err(why),
-        None => return Err(String::from("the decoder gave no usable answer")),
-    };
-    let size = w as u64 * h as u64 * 4;
-    let claimed = end
-        .claim(offer, &[Accept::memory(Rights::READ, size)])
-        .map_err(|e| format!("the decoder's pixels were not to be had: {}", e))?;
-    let [Claimed::Memory(pixels, there)] = &claimed[..] else {
-        return Err(String::from("the decoder gave no pixels"));
-    };
-    if *there != size {
-        return Err(String::from("the decoder gave too few pixels"));
-    }
-    let mut argb = Vec::with_capacity((size / 4) as usize);
-    let mut chunk = vec![0u8; 64 * 1024];
-    let mut at = 0;
-    while at < size {
-        let n = (size - at).min(chunk.len() as u64) as usize;
-        pixels.read_at(&mut chunk[..n], at).map_err(|e| format!("cannot read the pixels: {}", e))?;
-        argb.extend(chunk[..n].chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])));
-        at += n as u64;
-    }
-    Ok(Raster { w, h, argb })
-}
-
-/// Decode a picture, in a process of its own.
-fn decode(bytes: Vec<u8>) -> Result<Raster, String> {
-    let failed = |e: Error| format!("cannot start the decoder: {}", e);
-    let picture = Memory::new(bytes.len() as u64).map_err(failed)?;
-    picture.write_at(&bytes, 0).map_err(failed)?;
-    drop(bytes);
-    let (mine, its) = channel(4096).map_err(failed)?;
-    let mut child = start_decoder(&picture, &its).map_err(failed)?;
-    // So that a decoder that dies is heard to.
-    drop(its);
-    drop(picture);
-    let r = take_raster(&mine);
-    // It has nothing more to say, and one that a picture took over may not want to go.
-    let _ = notes::send(NoteTarget::Pid(child.pid()), "kill");
-    let _ = child.wait();
-    r
 }
 
 /// True when `/env/HALCYON_PLACE` names this pane's session channel (14.7.2).
@@ -482,7 +377,7 @@ pub extern "C" fn rs_main() -> i64 {
     if kind == Kind::Other {
         return fail(mode, &path, NOT_A_PICTURE);
     }
-    let r = match decode(bytes) {
+    let r = match decode(bytes, VIEW_MAX_PIXELS) {
         Ok(r) => r,
         Err(why) => return fail(mode, &path, &why),
     };

@@ -105,8 +105,9 @@ creates a fresh one.
 holds a copy of the image and a connection to `view`, and nothing else: no
 files, no capabilities and no environment. An image made to attack the decoder
 therefore reaches none of your data. `view` ends the decoder when it has
-answered, or after 20 seconds without an answer. `view-decode` is not a command
-to run by hand.
+answered, or after 20 seconds without an answer. If `view` itself is ended, the
+decoder ends with it. Gallery uses the same decoder. `view-decode` is not a
+command to run by hand.
 
 Halcyon receives dimensions and pixel data rather than compressed image syntax. The transcript retains
 that raster within its scrollback budget. Evicting old transcript content can

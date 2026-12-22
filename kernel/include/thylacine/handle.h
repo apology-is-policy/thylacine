@@ -2,31 +2,23 @@
 //
 // Per ARCHITECTURE.md §18 + specs/handles.tla. A Handle is a per-Proc
 // integer index naming a kernel object the process is allowed to access.
-// Handles cannot be forged; they can only be received from the kernel
-// (e.g., as the return of `burrow_create`) or transferred via 9P (Phase 4).
+// Handles cannot be forged. A process has the ones the kernel made for it, the
+// ones it was given at birth, and the ones it claimed from an offer that another
+// process made to it (<thylacine/mycelium.h>; I-4).
 //
-// At v1.0 P2-Fc:
-//   - Nine kobj kinds (per §18.2): Process / Thread / BURROW / Spoor
-//     (transferable) + MMIO / IRQ / DMA / Interrupt (hardware, non-
-//     transferable) + Srv (a /srv service or connection object, non-
-//     transferable; P5-corvus-srv).
 //   - Six rights (per §18.2): READ / WRITE / MAP / TRANSFER / DMA / SIGNAL.
 //   - Per-Proc HandleTable is a fixed-size array (PROC_HANDLE_MAX below).
-//     Phase 5+ refactors to growable RB-tree when the syscall surface
-//     lands.
-//   - Underlying-kobj refcount integration: not yet. handle_close just
-//     zeros the slot. P2-Fd integrates `burrow_unref` for KOBJ_BURROW; future
-//     phases add refs for other kinds (struct Proc / Spoor / etc.).
-//   - Cross-Proc transfer (handle_transfer_via_9p): not yet. Phase 4
-//     wires the 9P out-of-band metadata path per §18.6.
+//   - Each slot holds a reference to its object; most kinds release it at close
+//     (handle_release_obj).
 //   - Type partitioning (transferable vs hw) is enforced at compile time
 //     via _Static_assert on KOBJ_KIND_COUNT — adding a new kind requires
 //     bumping the count + extending the masks + reviewing every switch
 //     over kobj_kind in the kernel.
 //
-// State invariants pinned by specs/handles.tla (TLC-checked at P2-Fa):
+// State invariants pinned by specs/handles.tla:
 //   I-2 (CapsCeiling)        — proc capabilities only reduce.
-//   I-4 (OnlyTransferVia9P)  — no direct cross-Proc transfer syscall.
+//   I-4 (CrossesOnlyByRule, OffersOptIn) — a handle crosses only at birth, or by
+//                              offer and claim, and a Dev opts in to the latter.
 //   I-5 (HwHandlesAtOrigin)  — hw handles never transfer.
 //   I-6 (RightsCeiling)      — handle rights only reduce on dup/transfer.
 //   SrvHandlesAtOrigin       — KObj_Srv handles never transfer — the
@@ -84,9 +76,10 @@ _Static_assert(KOBJ_KIND_COUNT == 13,
                "KOBJ_KIND_ACCOUNT_MASK + every switch over "
                "kobj_kind (handle_release_obj, handle_acquire_obj).");
 
-// Per ARCH §28 I-4 + I-5 + §18.2: handles are partitioned into three
+// Per ARCH §28 I-4 + I-5 + §18.2: handles are partitioned into
 // disjoint sets — transferable (Process / Thread / BURROW / Spoor —
-// pass-able via 9P), hardware (MMIO / IRQ / DMA / Interrupt — pinned to
+// what a child may be given at its birth; of these only a Spoor is ever offered,
+// and only one whose Dev opts in), hardware (MMIO / IRQ / DMA / Interrupt — pinned to
 // the origin Proc), and srv (Srv — a /srv connection Spoor, likewise
 // pinned to its origin Proc). KOBJ_INVALID is in none.
 //

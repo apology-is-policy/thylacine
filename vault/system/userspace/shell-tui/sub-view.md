@@ -6,6 +6,7 @@ parent: moc-userspace-shell-tui
 code:
   - usr/view/src/lib.rs
   - usr/view/src/main.rs
+  - usr/view/src/confined.rs
   - usr/view/src/decoder.rs
   - usr/view/Cargo.toml
   - usr/lib/inlinewire/src/lib.rs
@@ -39,8 +40,8 @@ scrollback (letterboxed to the pane width, at native size when it fits); if they
 are not, it falls back to `cat`. This is the writer half of inline media (I-47,
 `docs/HALCYON.md` 14.7); the reader half -- the `/srv/halcyon` place channel and
 the transcript injection -- lives in [[sub-halcyond]]. The separate graphical sibling
-`gallery <path>` is [[sub-gallery]], which reuses this crate's decode and
-blits to its own tapestryd surface instead of the transcript.
+`gallery <path>` is [[sub-gallery]], which decodes through this crate's
+`confined::decode` and blits to its own tapestryd surface instead of the transcript.
 
 Two modes serve programs (2026-09-29, HALCYON 14.7's refinement of that date):
 `--check` decodes and shows nothing, and `--embed` places the picture and
@@ -87,12 +88,16 @@ line and whose capture costs nothing. `view` itself looks at the first eight byt
 
 ## Mechanism
 
-### The two processes (`view` bin's `decode`, `view-decode`)
+### The two processes (`confined::decode`, `view-decode`)
 
-`view` reads the file, puts the bytes in a waterhole of that size, makes a hypha and
+`confined.rs` is the half of the lib that runs in the program that wants the pixels
+(feature `backend`, because it makes system calls): `decode(bytes, max_pixels)`, for `view`
+with `VIEW_MAX_PIXELS` and for [[sub-gallery]] with its 12 Mpx (vote 16). "`view`" below is
+either. `view` reads the file, puts the bytes in a waterhole of that size, makes a hypha and
 starts `/bin/view-decode` (`start_decoder`) with `no_root`, no capabilities, a cleared
 environment (`HALCYON_PLACE` is the pane's address, and a child has its environment on its
-stack), one thread and `DECODER_PAGES` (the largest draw below, 144 MiB). Its fds are the
+stack), one thread and `decoder_pages(max_pixels)` (the largest draw below: 144 MiB for
+`view`). Its one argument is `max_pixels`. Its fds are the
 picture to read as 0, 1 and 2, so that what it prints goes nowhere, and its end of the hypha
 as 3, without the transfer right. The waterhole rather than the user's file, because
 an open file of a 9P server would let the decoder send that server requests. A `view` whose
@@ -105,14 +110,13 @@ pixels into a waterhole of its own, offers it for reading, and sends one `Answer
 `rast` with w, h and the offer's number, all little-endian, 20 bytes in all, or the tag `none` and a
 reason of 1 to 200 bytes. It then blocks in `receive`, because its offer ends with it.
 
-`take_raster` waits 20 seconds at most (`lantern` gives up on `view` after 30, and would
-leave the decoder running). `Answer::parse` accepts exact lengths only, a size that is not
-0 and within `VIEW_MAX_PIXELS`, and turns everything but printable ASCII in a reason into
+`take_raster` waits 20 seconds at most (`lantern` gives up on `view` after 30). `Answer::parse` accepts exact lengths only, a size that is not
+0 and within `max_pixels`, and turns everything but printable ASCII in a reason into
 `?`. The claim states `w * h * 4` as the largest size, the waterhole must have exactly it, and
 the pixels are copied out, since the decoder could still write them. Whatever came
 back, `view` then sends the decoder `kill` and reaps it: one that a picture took over
-need not leave by itself. If `view` is killed first, an honest decoder exits at the closed
-hypha; a captured one stays, connected to nothing.
+need not leave by itself. If `view` is killed first, the kernel kills the decoder with it
+([[sub-kernel-proc]], a confined child ends with its parent; vote 15).
 
 ### The decoder (`view` lib, pure, host-tested)
 
@@ -291,7 +295,7 @@ where the server refuses an over-cap upload.
   ...`, `the decoder stopped without an answer` (it died, for one of memory), `not decoded within 20
   seconds`, `the decoder gave no usable answer`, `the decoder gave no pixels`, `... too few pixels`.
 - `--check` and `--embed`: every failure is ONE bare reason line on stderr and
-  exit 1 -- `cannot open: ...`, `larger than the 16 MiB view reads`, `not a PNG
+  exit 1 -- `cannot open: ...`, `larger than 16 MiB`, `not a PNG
   or JPEG picture`, `image too large (WxH; over the 3 Mpx budget)`, a decoder's
   reason, `NO_CHANNEL`, a channel failure, `cannot write the reference`.
 

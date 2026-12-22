@@ -7,25 +7,19 @@
 // State invariants (from specs/handles.tla, TLC-checked):
 //   RightsCeiling     — handle.rights subset of origin_rights[handle.kobj].
 //                       Enforced by handle_dup's subset check before insert.
-//   HwHandlesAtOrigin — hw-typed handles non-transferable. Enforced by
-//                       handle_transfer_via_9p's omitted switch cases
-//                       (Phase 4); structurally pinned by the
+//   HwHandlesAtOrigin — hw-typed handles non-transferable. A fork copies and a
+//                       spawn gives only what handle_slot_may_alias admits, and
+//                       only files are offered; pinned by the
 //                       _Static_assert on KOBJ_KIND_COUNT.
-//   OnlyTransferVia9P — no direct cross-Proc transfer syscall exists.
-//                       Enforced by absence (no impl).
-//   CapsCeiling       — proc-level capability mask reduces only
-//                       monotonically. Forward-looking; rfork mask is
-//                       AND-only at Phase 5+ syscall surface.
+//   CrossesOnlyByRule — a handle enters another Proc's table only at that Proc's
+//                       birth (handle_table_copy_into, handle_table_endow) or by
+//                       its own claim (mycelium_claim, through
+//                       handle_install_group_locked). No system call names the
+//                       table of another Proc.
+//   OffersOptIn       — only files whose Dev says so wait in an offer
+//                       (Dev.offer_kind).
 //
-// At v1.0 P2-Fc:
-//   - Per-Proc table is fixed-size (PROC_HANDLE_MAX = 1024 slots).
-//   - No underlying-kobj refcount integration.
-//   - No transfer-via-9P codepath; Phase 4 wires it.
-//   - No syscall surface; in-kernel callers only.
-//
-// Phase 5+ refinement:
-//   - Growable table via RB-tree keyed by hidx_t.
-//   - Capability-handle elevation via factotum (per ARCH §15.4).
+// The table is fixed-size (PROC_HANDLE_MAX slots).
 //
 // #844 (handle-lifetime pass): the per-Proc handle-table lock for SMP safety
 // is now LANDED -- struct HandleTable::lock serializes alloc / close / get /

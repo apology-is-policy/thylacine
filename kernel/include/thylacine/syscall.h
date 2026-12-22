@@ -3575,7 +3575,7 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 // docs/SHARED-MEMORY-ACCOUNTING.md section 13.
 #define SPAWN_EXT_ACCOUNT            (1u << 3)
 // SPAWN_EXT_ROOT: a struct sys_spawn_ext_root names the child's root: a directory the
-// spawner holds open for reading, or none. The child is born with the mounts that can be
+// spawner holds open for reading or to walk from (O_PATH), or none. The child is born with the mounts that can be
 // reached from there and with "/" as its cwd. The program is looked up in the spawner's
 // namespace, its interpreter, if it names one, in the child's. Refused before any child
 // exists: -T_E_BADF for no such handle, -T_E_NOTDIR, -T_E_INVAL together with
@@ -3584,8 +3584,10 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 #define SPAWN_EXT_ROOT               (1u << 4)
 #define SPAWN_EXT_FLAGS_ALL          (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT | SPAWN_EXT_ROOT)
 
-// sys_spawn_ext_root.root_flags: no root. Every lookup by path is ENOENT, and neither the
-// child nor what descends from it can turn a file into code, whatever it opens later.
+// sys_spawn_ext_root.root_flags: no root. Every lookup by path is ENOENT, and the child is
+// confined for its whole life: it cannot turn a file into code, whatever it opens later;
+// SYS_RFORK, a spawn and SYS_PUTS answer it -T_E_ACCES; and it is killed when its parent
+// ends. The threads inside it are its own affair.
 #define SPAWN_ROOT_NONE              (1u << 0)
 #define SPAWN_ROOT_FLAGS_ALL         (SPAWN_ROOT_NONE)
 
