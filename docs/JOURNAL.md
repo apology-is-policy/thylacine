@@ -23,6 +23,25 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 17:33Z-18:06Z): the gate's draft refuses what nobody writes, and 586 lines go
+
+- **What this was.** Tests for the planted faults of the device-access gate's draft 34. Twenty of 23 got one. Reading `whole_use()` for the next then showed that it compared the numbers of `(` and `)` in a
+  macro's body, which are equal in `) + XF(` too.
+- **The class behind it.** Any macro that opens or closes a group outside itself makes the text's groups other than C's: of 77 accesses written by hand draft 34 missed 38 and the installed gate 58
+  (S29-314); draft 38 misses none of them. The kernel has no such macro in 415 files.
+- **The question I had not asked in four rounds.** How often do the forms occur that the draft learnt to read since round 29? A function-like macro's name with no call, a macro's name where it is not
+  defined, a parameter named like a macro, a used macro that is empty: none, in 2,219 #defines. The control fired on 127 of 152 of my own shapes. The four passes that read them change no file of the tree, and
+  nearly all of S29-277..313 was in them.
+- **The change.** Those forms are refused with the reason, and 28 functions are deleted. Four more classes, found while looking and missed by the installed gate too, are refused the same way: any
+  directive inside a statement (S29-315: 25 of 25 forms), a header that uses its includer's macro (S29-317), a name a `##` makes (S29-318), and a body that is not one whole phrase (S29-319; all 2,219 of
+  the kernel's are).
+- **Evidence so far.** On 834 older shapes draft 36 lost one refusal, and there clang makes no access. Over 2,247 shapes clang's own answer stands beside draft 37's silence: 31 silent accesses, each of
+  a kind the docstring lists, about 20 of which the last rule refuses. Draft 38 (code md5 92c82df7) has all the rules and none fires on the kernel tree.
+- **Wrong turns.** I first meant to repair the two counts; five more probes showed that would not do. A narrower rule, for bodies that close a group, was dropped when nine accesses through macros that open
+  a call were missed too. About sixty older tests expected such macros to be read: they will expect the refusal.
+- **Open.** Draft 38 has no tests of its own in the file yet, is not frozen and not installed. The comparison over every older shape runs on kora. It narrows what kernel C may say, though nothing written
+  today changes. The operator made no decision in this stretch.
+
 ## 2026-12-22 (corona, 17:04Z-17:31Z): sixty ordinary idioms and seventy odd ones found seven defects the fuzzer could not
 
 - **What this was.** The device-access gate's draft 33 was green: 4,668 self-test cases, 1,715 pairs, 2,169 fuzzed nets with no missed call. Seven planted faults had no test. Settling them led to reading the
