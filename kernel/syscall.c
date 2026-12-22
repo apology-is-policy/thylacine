@@ -5705,8 +5705,8 @@ static s64 sys_rename_in(struct Proc *p, u64 olddir_raw, u64 old_va, u64 old_len
     return rc;
 }
 
+#ifdef KERNEL_TESTS
 // SYS_RENAME with both sides whole paths, testable without a live EL0 thread.
-VISIBLE_IF_KERNEL_TESTS
 s64 sys_rename_kpath_for_proc(struct Proc *p, const char *old, u64 old_len,
                               const char *new, u64 new_len) {
     struct dir_entry from, to;
@@ -5720,6 +5720,7 @@ s64 sys_rename_kpath_for_proc(struct Proc *p, const char *old, u64 old_len,
     spoor_clunk(from.dir);
     return rc;
 }
+#endif
 
 static s64 sys_rename_handler(u64 olddir_fd_raw, u64 oldname_va, u64 oldname_len_raw,
                                u64 newdir_fd_raw, u64 newname_va, u64 newname_len_raw) {
@@ -5793,8 +5794,8 @@ static s64 sys_unlink_in(struct Proc *p, u64 dir_raw, u64 name_va, u64 name_len,
     return rc;
 }
 
+#ifdef KERNEL_TESTS
 // SYS_UNLINK with a whole path, testable without a live EL0 thread.
-VISIBLE_IF_KERNEL_TESTS
 s64 sys_unlink_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u32 flags) {
     struct dir_entry e;
     s64 rc = dir_entry_of_kpath(p, kpath, klen, &e);
@@ -5803,6 +5804,7 @@ s64 sys_unlink_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u32 f
     spoor_clunk(e.dir);
     return rc;
 }
+#endif
 
 static s64 sys_unlink_handler(u64 parent_fd_raw, u64 name_va, u64 name_len_raw,
                                u64 flags_raw) {
