@@ -976,7 +976,11 @@ or QUIC packet would leave a UDP socket. Nothing on the build host would miss
 these, so the recipe looks in the two archives for a reference to `getauxval`,
 `getrandom` and `pipe2`, and for none to `sendmmsg` or `sendmsg`. The device's paths are compiled in
 (`/etc/ssl`, `/usr/lib`), so the install goes to `build/pouch/openssl/stage/usr`
-through `DESTDIR`.
+through `DESTDIR`. The recipe passes no `LDFLAGS=-static`: upstream's Configure
+answers that flag by dropping threads and `-fPIC`, and a libcrypto without
+threads takes no lock. It refuses an installed `configuration.h` that does not
+define `OPENSSL_THREADS`; the fork's driver links statically by default, and
+`openssl-onebin.py` asks for it on its own link line.
 
 Each of upstream's test programs links libcrypto whole, which staged one by one
 is over a gigabyte. `tools/openssl-onebin.py` makes them one program: a

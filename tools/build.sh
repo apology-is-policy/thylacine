@@ -7968,7 +7968,9 @@ build_openssl() {
     for p in "${patches[@]}"; do
         apply_patch_exact "$src" "$p" "$name"
     done
-    ( cd "$base/build" && env CC="$cc" AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" LDFLAGS=-static \
+    # No LDFLAGS=-static here: Configure answers it by leaving out threads and
+    # -fPIC, that is by a library without locks.
+    ( cd "$base/build" && env -u LDFLAGS CC="$cc" AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" \
         perl "../src/$top/Configure" "${OPENSSL_OPTIONS[@]}" --prefix=/usr --openssldir=/etc/ssl --libdir=lib ) \
         > "$base/configure.log" 2>&1 \
         || { echo "==> $name: Configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
@@ -7979,6 +7981,8 @@ build_openssl() {
     local lib="$stage/usr/lib" fn
     [[ -f "$lib/libcrypto.a" && -f "$lib/libssl.a" && -f "$stage/usr/include/openssl/ssl.h" ]] \
         || { echo "==> $name: the install left no libraries or headers under $stage/usr" >&2; exit 1; }
+    grep -Eq '^# *define OPENSSL_THREADS$' "$stage/usr/include/openssl/configuration.h" \
+        || { echo "==> $name: configured without threads: its locks would do nothing" >&2; exit 1; }
     require_pic "$name" "$lib/libcrypto.a" "$lib/libssl.a"
     "$LLVM_PREFIX/bin/llvm-nm" "$lib/libcrypto.a" "$lib/libssl.a" > "$base/symbols" 2>/dev/null
     for fn in getauxval getrandom pipe2; do
