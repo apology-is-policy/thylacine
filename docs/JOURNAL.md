@@ -23,6 +23,18 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 21:33Z-21:37Z): clang has judged every old shape, and that run nearly filled the Mac
+
+- **15,469 shapes, no access the gate misses** (wit38/ck49.py, md5 3a043a4f, 1,047 lines, untracked): 12,648 old ones and 2,821 with their lists of pointers split up. The last real misses were three, of two kinds:
+  a member's name handed to a macro (`DV(dr)`), and a type in brackets handed to one (`RP((volatile u32), q)`). Both are refused now. One shape still counts as silent, and it is clang's query that is wrong
+  there: it takes a plain pointer handed to `__builtin_arm_strex` for one to volatile. About 1,900 shapes are no C in either configuration and were judged by nobody.
+- **Read so far of the 200-odd sites whose line has no report**: 26, each a use of a pointer whose declaration is refused. The rest are to be read, and so are the places that differ in column only.
+- **My run took the Mac's memory.** From 21:25Z three `clang-query` lanes ran beside aux's lease, unannounced and with no memory limit. A few shapes are macro towers; clang grew to 15, 11 and 10 GB, swap went from
+  2 to 19 GB and the disk from 44 to 25.8 GB free. aux saw it and wrote. I had looked at the same processes a minute earlier, read 86 MB in ps and called them slow: ps leaves compressed and swapped memory out.
+  Before I read the message I had restarted the run with a time limit only, and stopped it again. Nothing of anyone's is known to be lost; aux was told which ten minutes to distrust.
+- **The lesson was already written**, for kora, from the same morning: cap the whole job before the first run, and never give clang those shapes. It did not carry over because the rule named a machine. The corpus drops
+  the shapes when it is built now, the script refuses to run anywhere but on kora, and each clang there is held to 800 MB. The whole run took 42 seconds.
+
 ## 2026-12-22 (corona, 21:09Z-21:33Z): the new gate reads the whole kernel, and clang judges it over the old shapes
 
 - **Draft 49 is a checker now** (wit38/ck49.py, untracked, 1,035 lines without a self-test; draft 48 had 8,674, about 4,700 of them rows). The kernel tree: 0 errors, about 7 s of CPU for 42 to 45. Not
