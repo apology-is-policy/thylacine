@@ -23,7 +23,7 @@ needed the operator.
 
 ---
 
-## 2026-12-22 (corona, 08:27Z-08:51): reading 280 untold faults; a condition that looked dead was not; a neighbour's bug was mine
+## 2026-12-22 (corona, 08:27Z-09:01): reading 280 untold faults; a condition that looked dead was not; the draft could hang
 
 - **A planted fault no case tells is a question, and I answered most by reading.** 888 of the 948 faults had an answer; 277 were told by nothing. I went through them by function: a case, a
   simplification, or a reason. 128 cases came out of it (kx156s), and 47 edits took redundant conditions out of the draft (wit38/patch33c.py).
@@ -37,9 +37,16 @@ needed the operator.
   votes 76 and 77 had settled three on November 6, and scripture section 13 still said open. Corrected in both places (99b61c8b4).
 - **leda found a fault in what I built (votes 117 to 119).** A Linux futex in memory shared across a fork never wakes the other process: the wait and the wake are keyed by address space, and the code's own comment gives the
   reason that my chunk made untrue. Read on both sides, not run; in OPEN-BUGS with what the fix must respect.
-- **Where it stands.** Nothing installed (gate fin39g), nothing pushed. The draft (whole md5 79105761, code 4d8a85e8): the recent shape files (1,103 shapes) were compared
-  with the draft before it on an earlier form of the patch, and only the two intended answers and one already refused changed. The same over every shape, on the final form, and the whole self-test
-  were still running when this was written (08:51Z): neither is a result yet.
+- **The comparison over every shape did not come back, and that was the finding (S29-285).** The array walk I wrote this morning (S29-282) steps from a name to its element. An index that a macro holds (`#define AT0 [0]`,
+  `gp AT0`) did not move it on, so it stood still for good. In a .c file a bound hid that until I took the bound out as one that "only saves time". In a header nothing had bounded it, so every draft since this morning
+  hangs on x.h `#define AT0 [0]`, `#define RD (hp AT0)`; installed, it would have hung the build. The self-test's 4,138 cases hold no such header, and passed. One old shape did, once the bound was out.
+- **What showed it was CPU time, not the missing answer.** Four workers, six minutes: three at 27 seconds, waiting on a busy disk, and one at five minutes. I had read "nothing printed yet" as "no answer changed" once
+  before that. The comparison tools now stop a shape at 10 seconds of CPU, as the fault runner has since this morning; the lesson had been applied to one tool of three.
+- **Fixed in patch33d.py:** the walk counts the indices a macro holds (`[0][1]`, `AT(i)`, one macro in another) and ends when a step does not move. 48 shapes; 45 agree with clang, 3 are gaps or false alarms already listed.
+- **leda's draft for messages and shared memory, reviewed (section 9, who pays).** Three findings, each read in the code: a receiver's first touch of a page that exists is still charged (fault.c:918), so "use cannot fail" fails;
+  the limits as written allow no object over 64 MiB to be offered; a count kept on the address space is lost at `exec`. Not run.
+- **Where it stands.** Nothing installed (gate fin39g), nothing pushed. The draft (whole md5 ca56d785, code ac717a44): the comparison over every shape and the whole self-test on it were running when
+  this was written (09:01Z). Neither is a result yet.
 
 ## 2026-12-22 (corona, 07:35Z-08:25): the regression was one corner of a wider gap; the fault runner had two faults of its own
 
