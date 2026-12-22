@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -317,6 +317,14 @@ privately, its own Burrow, never cached, freed with its last mapping. `dev_regis
 phenotype maps executables through the mapping cores. `dev.mapping_is_opt_in`
 holds the registered set to exactly dev9p and devramfs, holds that no Dev
 outside it answers `content_versioned`, and that devramfs files answer yes.
+
+`whole_messages` (2026-12-22) says that a write to this Dev's files is one message and a
+read returns bytes of one, so a call's length is part of its meaning. The syscall layer
+shortens a byte stream's call when it has no kernel buffer; on such a file it answers
+`-T_E_NOMEM` instead and moves nothing. Opt-in, and only [[sub-kernel-hypha]] sets it
+(`hypha.whole_messages_is_opt_in`). `dev_register` refuses it beside `seekable`, which is
+what lets the positioned calls shorten without asking. The Dev's largest message must be
+under `SYS_RW_MAX`: a longer write is clamped to that and must still be refused.
 
 `bestiary[]` is `BESTIARY_MAX + 1` (33) pointers with a NULL sentinel
 at `dev_count`. `g_dev_count` and `g_dev_init_done` are plain statics.

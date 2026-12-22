@@ -56,6 +56,7 @@ anywhere.
 | 40 | `T_E_LOOP` | ELOOP | a symlink chain past `STALK_MAX_FOLLOWS` (40), `O_NOFOLLOW` on a final symlink (DISTRO D-1), or a mount that would close a cycle in the mount graph (`SYS_MOUNT`, I-3) |
 | 80 | `T_E_LIBBAD` | ELIBBAD | a good program whose interpreter is not a runnable image; `execve` answers it so a shell reports it instead of running a binary as a script (Linux's value; POSIX has none; operator vote 32) |
 | 88 | `T_E_NOTSOCK` | ENOTSOCK | a socket call names an fd with no socktab entry |
+| 90 | `T_E_MSGSIZE` | EMSGSIZE | a write to a hypha of more than its largest message; nothing was sent |
 | 93 | `T_E_PROTONOSUPPORT` | EPROTONOSUPPORT | a `SOCK_*`/`IPPROTO_*` the `/net` tree has no directory for |
 | 95 | `T_E_OPNOTSUPP` | EOPNOTSUPP | appended at PTY-1d; emitted by `SYS_TTY_SIGNAL`'s stop class (PTY-1f) and `SYS_WSTAT` (a Dev with no metadata slot, dev9p's fidless cached open; G12) |
 | 97 | `T_E_AFNOSUPPORT` | EAFNOSUPPORT | AF_INET6 and everything that is not AF_INET |

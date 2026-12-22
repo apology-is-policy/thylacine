@@ -62,6 +62,7 @@
 #include <thylacine/dev.h>
 #include <thylacine/9p_attach.h>  // p9_closer_start (FID-LIFECYCLE section 9)
 #include <thylacine/dev9p.h>
+#include <thylacine/hypha.h>
 #include <thylacine/pipe.h>
 #include <thylacine/random.h>  // random_seed_from_virtio (Lazarus W3b), kern_random_seeded
 #include <thylacine/types.h>
@@ -580,6 +581,7 @@ void boot_main(void) {
     // 9P-adjacent registrations; both are post-dev_init since they
     // need spoor_init to have run.
     pipe_init();
+    hypha_init();
 
     // P4-F: VirtIO MMIO transport probe. Walks DTB for "virtio,mmio"
     // nodes; maps each MMIO range; reads transport identity. Order:

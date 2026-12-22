@@ -1729,7 +1729,7 @@ hangup's two (`hangup_no_wake_writer`, `hangup_takes_bytes`).
 
 | Spec action | Code site | Invariant pinned |
 |---|---|---|
-| `ReadDrain` / `ReadEof` / `ReadSleep` | `kernel/pipe.c::pipe_read` (drain under the pipe lock; EOF when write end closed or hung up + ring empty; sleep on the ring's poll list otherwise, `pipe_block_locked`) | a reader sleeps only when the ring is empty AND the write end is open |
+| `ReadDrain` / `ReadEof` / `ReadSleep` | `kernel/pipe.c::pipe_read` (drain under the pipe lock; EOF when write end closed or hung up + ring empty; sleep on the ring's poll list otherwise, `poll_block_locked`) | a reader sleeps only when the ring is empty AND the write end is open |
 | `WriteAppend` / `WriteEpipe` / `WriteSleep` | `kernel/pipe.c::pipe_write` (append under the lock; `-T_E_PIPE` when the read end is closed or the write end hung up, with the synthetic `pipe` note except on the CNBFRAME arm; sleep when full) | a writer sleeps only when the ring is full AND the read end is open |
 | `CloseRead` / `CloseWrite` | `kernel/pipe.c` close paths (wake the OPPOSITE side's sleepers on every close) | the buggy cfgs prove dropping any close-wake edge strands a sleeper |
 | `HangupWrite` (P3b; `writeOpen` tracks the held end) | `kernel/pipe.c::pipe_hangup_write` (write_eof under the lock, then the one wake; no ref drop) + both write arms refusing on `write_eof` | `NoStuckWriter` (`hangup_no_wake_writer`: a hangup that wakes readers only strands a writer) + the action property `NoByteAfterEof` (`hangup_takes_bytes`) |
@@ -4376,12 +4376,13 @@ sleeping writers wait for different amounts of room, so a wake given to one
 waiter can be lost while another could have gone on. The rule stays wake-all,
 look again.
 
-| action | binds to (OWED, B-4 stage 3) |
+| action | binds to |
 |---|---|
-| `Write`, `WriteSleep`, `WriteRefused` | the hypha Dev's write: whole message or nothing, sleep, `EPIPE` |
-| `Read`, `ReadSleep`, `ReadEnd` | its read: one message at most, a short read leaves the rest, 0 at the end |
-| `PollWritable` | its poll: writable means the largest message would fit |
-| `Leave` | its close, reached from a close or a death |
+| `Write`, `WriteSleep`, `WriteRefused` | `kernel/hypha.c::devhypha_write`: `queue_fits` then `queue_put` under the lock, `poll_block_locked` on the end's own list, `-T_E_PIPE` |
+| `Read`, `ReadSleep`, `ReadEnd` | `devhypha_read`: `queue_take` (one message at most, a short read leaves `left`), the same wait, 0 at the end |
+| `PollWritable` | `devhypha_poll`: `queue_fits` for `msg_max` |
+| `Leave` | `devhypha_close`, reached from a close or a death: `closed`, the queue it read dropped |
+| `WakeAll` | `poll_waiter_list_wake` of the OTHER end's list, in each of the three after the lock drops |
 
 Gate: `specs/check-hypha.sh`. Clean counts (distinct / generated):
 - `hypha`: 7,429 / 63,356

@@ -68,6 +68,10 @@ int dev_register(struct Dev *d) {
     if (d->may_back_exec && !d->may_back_mapping)
         extinction("dev_register: .may_back_exec without .may_back_mapping");
 
+    // The positioned calls may shorten any seekable Dev's op without asking.
+    if (d->whole_messages && d->seekable)
+        extinction("dev_register: .whole_messages beside .seekable");
+
     // #98: readiness that lives in a server is all three remote slots or none,
     // and never beside .poll. The poll core calls the release and the arm of any
     // Dev whose snapshot slot it used, so a partial set is a NULL call at the

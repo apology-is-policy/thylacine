@@ -23,7 +23,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -2533,6 +2533,8 @@ The pattern is reserve, do the work that can fail, install last.
   SYS_PIPE is reserve plus install. A table with one free number now refuses
   before anything is published, where it used to install the read end and
   close it.
+- **hypha** (2026-12-22): `sys_hypha_for_proc` has the same order, both numbers
+  reserved before the hypha is made, and passes each refusal's errno up.
 
 - **connect**: `viv_sock_connect_dial` takes the socket's ctl Spoor once and
   runs `viv_sock_connect_dial_on` on it. The dial is written to it, and
@@ -2548,6 +2550,16 @@ The pattern is reserve, do the work that can fail, install last.
 `sys_open_kpath_for_proc` still answers -1 for a full table, and
 `spoor_create_install` still answers -ENOMEM; `sys_open_finish` takes each
 core's answer as `full_rc`. The phenotype sites are in [[sub-kernel-vivarium]].
+
+## A shortened call, and the file that refuses one (2026-12-22)
+
+SYS_READ and SYS_WRITE stage a call past `SYS_RW_STACK` in a heap buffer charged to the Proc
+(`sys_bounce_take`, `sys_bounce_give`). With none to be had they go on with 4 KiB of stack, a
+short op. `sys_pin_shortened` looks the file up first: one whose Dev keeps whole messages
+([[sub-kernel-dev]]) answers `-T_E_NOMEM`, and any other goes on with THAT Spoor rather than
+the number, which a peer thread may have pointed at a message file since. Only the shortened
+path pays for the extra lookup. SYS_PREAD and SYS_PWRITE do not ask: no seekable Dev keeps
+whole messages. Test: `sys_hypha.calls_are_never_shortened`.
 
 ## The socket verb arms prove their ctl (2026-10-19, 17:09Z)
 

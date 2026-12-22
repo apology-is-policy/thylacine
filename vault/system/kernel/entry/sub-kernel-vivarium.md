@@ -10,12 +10,13 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
-updated: 2026-12-14
+updated: 2026-12-22
 ---
-## Native ceiling 141
+## Native ceiling 142
 
-The native ceiling is SYS_NOTE_WAIT, at 141 since vote 24 (2026-11-03); Linux's 141 is
-getpriority, which has no row. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
+The native ceiling is SYS_HYPHA, at 142 since 2026-12-22 ([[sub-kernel-hypha]]); Linux's 142
+is reboot, which has no row. SYS_NOTE_WAIT holds 141 since vote 24 (2026-11-03); Linux's 141 is
+getpriority, which has no row either. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
 rt_sigreturn's number, which viv_linux_dispatch intercepts before the table.
 
 SYS_ACCOUNT holds 140 under votes 47 and 48 (2026-11-03). It raised the ceiling over
@@ -268,6 +269,16 @@ they are the best short statement of what this layer is for:
   arguments each — and arg 1 is a **pointer to an array of pointers**, arg
   2 an **entry count**. The renumber would write `iovcnt` bytes of the
   guest's own iovec array to the fd.
+
+**`readv` and `writev` are one transfer** (2026-12-22, `viv_iov_transfer`). Until then each
+entry was its own call on the file, which was wrong three ways: a readv whose first entry
+took all a pipe held blocked on the second with bytes in hand; another writer's bytes could
+land inside a `writev` under PIPE_BUF; and on a UDP socket every entry was a datagram. The
+entries now go through one staging buffer around one read or write. Past the buffer, a write
+goes round again after each full round, as Linux's blocks until all is sent, and a read does
+so only on a seekable file. The array is walked twice: once to judge it all before anything
+moves, once to move, with every address checked again. A fault while gathering sends nothing
+of that round. Test: `sys_hypha.vectored_call_is_one_transfer`.
 
 `F_DUPFD_CLOEXEC(fd, min)` is the third and the sharpest on authority:
 SYS_DUP's second argument is a **rights mask**, so a renumber would read

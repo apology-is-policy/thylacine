@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -93,8 +93,8 @@ byte-transport under the 9P spoor-transport adapter.
 
 Read and write are lock→check→act-or-sleep loops. The sleeping arm
 registers a `poll_waiter` on `poll_list` under `r->lock`
-(`pipe_block_locked`), then sleeps on a private Rendez with
-`pipe_waiter_ready` as the cond, which drops the lock and blocks; on wake
+(`poll_block_locked`, [[sub-kernel-poll]], which the hypha shares since
+2026-12-22), then drops the lock and sleeps on a private Rendez; on wake
 it unregisters and reads the verdict — `SLEEP_OK` means re-sample
 (another waiter may have taken the edge, so the loop re-checks under the
 lock), `SLEEP_INTR` means a death-interrupt and the op returns -1,
@@ -103,7 +103,7 @@ without sleeping again (the note's claim lasts until the EL0-return
 tail, so a second sleep would unwind at once and spin). The acting arm
 drops `r->lock` BEFORE
 `poll_waiter_list_wake`, which walks every hook — pollers and blocked I/O
-alike — under the list lock. The sleep's cond, `pipe_waiter_ready`, is the
+alike — under the list lock. The sleep's cond, `poll_waiter_ready`, is the
 hook's `ready` flag, which the walk sets under the list lock that orders
 the producer's mutation before it; the loop then re-samples the ring under
 `r->lock` (a reader proceeds on `count > 0 || write_eof`, a writer on room,
@@ -112,7 +112,7 @@ in each close, and in the hangup -- each map onto a buggy config of
 [[spec-pipe]]: delete one and its NoStuck invariant produces the
 counterexample.
 
-**Which waits a caught note may end** (ARCH 8.8.3). `pipe_block_locked`
+**Which waits a caught note may end** (ARCH 8.8.3). `poll_block_locked`
 sleeps with `sleep_noteintr` unless the caller is an elected 9P reader
 (`stop_no_park`) whose receive its client did not opt in
 (`recv_caught_ok` false): the byte-pipe transport

@@ -139,6 +139,7 @@ set(KERNEL_SRCS
     9p_spoor_transport.c
     9p_srvconn_transport.c
     pipe.c
+    hypha.c
     poll.c
     srvconn.c
     torpor.c
@@ -266,6 +267,7 @@ set(KERNEL_TEST_SRCS
     test/test_territory_pivot_root.c
     test/test_pipe.c
     test/test_pipe_blocking.c
+    test/test_hypha.c
     test/test_poll.c
     test/test_srvconn.c
     test/test_pts.c

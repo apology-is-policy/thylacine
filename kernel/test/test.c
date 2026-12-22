@@ -472,6 +472,7 @@ static const struct {
 } g_dying_suites[] = {
     { test_9p_client_owns_thread,     test_9p_client_end_waits },
     { test_pipe_blocking_owns_thread, test_pipe_blocking_end_waits },
+    { test_hypha_owns_thread,         test_hypha_end_waits },
     { test_poll_owns_thread,          NULL },
     { test_srvconn_owns_thread,       NULL },
     { test_cons_owns_thread,          NULL },
@@ -4130,6 +4131,28 @@ struct test_case g_tests[] = {
     { "pipe_blocking.caught_note_ends_read",              test_pipe_blocking_caught_note_ends_read,              false, NULL },
     { "pipe_blocking.caught_note_ends_write",             test_pipe_blocking_caught_note_ends_write,             false, NULL },
     { "pipe_blocking.caught_note_scoped_to_reader_recv",  test_pipe_blocking_caught_note_scoped_to_reader_recv,  false, NULL },
+    { "hypha.keeps_message_boundaries",                      test_hypha_keeps_message_boundaries,                false, NULL },
+    { "hypha.short_read_leaves_the_rest",                    test_hypha_short_read_leaves_the_rest,              false, NULL },
+    { "hypha.empty_message_is_not_sent",                     test_hypha_empty_message_is_not_sent,               false, NULL },
+    { "hypha.ring_wraps_anywhere",                           test_hypha_ring_wraps_anywhere,                     false, NULL },
+    { "hypha.queue_sizes",                                   test_hypha_queue_sizes,                             false, NULL },
+    { "hypha.full_queue_refuses_whole_messages",             test_hypha_full_queue_refuses_whole_messages,       false, NULL },
+    { "hypha.poll_states",                                   test_hypha_poll_states,                             false, NULL },
+    { "hypha.close_delivers_what_was_sent",                  test_hypha_close_delivers_what_was_sent,            false, NULL },
+    { "hypha.create_unwinds",                                test_hypha_create_unwinds,                          false, NULL },
+    { "hypha.end_bytes",                                     test_hypha_end_bytes,                               false, NULL },
+    { "hypha.whole_messages_is_opt_in",                      test_hypha_whole_messages_is_opt_in,                false, NULL },
+    { "hypha_blocking.message_wakes_reader",                 test_hypha_blocking_message_wakes_reader,           false, NULL },
+    { "hypha_blocking.short_read_wakes_writer",              test_hypha_blocking_short_read_wakes_writer,        false, NULL },
+    { "hypha_blocking.wakes_the_writer_that_fits",           test_hypha_blocking_wakes_the_writer_that_fits,     false, NULL },
+    { "hypha_blocking.close_wakes_everyone",                 test_hypha_blocking_close_wakes_everyone,           false, NULL },
+    { "hypha_blocking.kill_ends_the_wait",                   test_hypha_blocking_kill_ends_the_wait,             false, NULL },
+    { "hypha_blocking.stream",                               test_hypha_blocking_stream,                         false, NULL },
+    { "hypha_blocking.caught_note_ends_the_wait",            test_hypha_blocking_caught_note_ends_the_wait,      false, NULL },
+    { "sys_hypha.installs_two_ends",                         test_sys_hypha_installs_two_ends,                   false, NULL },
+    { "sys_hypha.refusals_publish_nothing",                  test_sys_hypha_refusals_publish_nothing,            false, NULL },
+    { "sys_hypha.calls_are_never_shortened",                 test_sys_hypha_calls_are_never_shortened,           false, NULL },
+    { "sys_hypha.vectored_call_is_one_transfer",             test_sys_hypha_vectored_call_is_one_transfer,       false, NULL },
     { "poll.ready_immediately_pollin",          test_poll_ready_immediately_pollin,          false, NULL },
     { "poll.ready_immediately_pollout",         test_poll_ready_immediately_pollout,         false, NULL },
     { "poll.timeout_zero_not_ready",            test_poll_timeout_zero_not_ready,            false, NULL },
@@ -5234,6 +5257,13 @@ void test_run_all(void) {
             uart_puts("PIPE-FIXTURE ");
             if (!current_test->failed)
                 test_fail("test left the blocking-pipe fixture up (see PIPE-FIXTURE)");
+        }
+
+        // And the hypha suite's, the same way.
+        if (test_hypha_release()) {
+            uart_puts("HYPHA-FIXTURE ");
+            if (!current_test->failed)
+                test_fail("test left a hypha open (see HYPHA-FIXTURE)");
         }
 
         // And a fixture Proc a test linked: one that fails before its unlink

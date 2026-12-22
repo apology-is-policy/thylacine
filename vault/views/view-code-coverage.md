@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**763 owned · 38 unowned · 801 files (95% owned) · ~13115 unswept lines.**
+**765 owned · 36 unowned · 801 files (95% owned) · ~12604 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **101 files, ~52051 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -73,8 +73,8 @@ Excluded as harness and counted here rather than dropped: **101 files, ~52051 li
 |---|---:|---:|---:|
 | usr/warp-prove | 0 | 1 | 6930 |
 | usr/pouch-hello | 26 | 13 | 2005 |
-| kernel | 198 | 12 | 1748 |
 | usr/ports | 19 | 5 | 1691 |
+| kernel | 200 | 10 | 1237 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
 | usr/libthyla-rs | 37 | 1 | 196 |
 | arch | 41 | 2 | 146 |
@@ -136,7 +136,6 @@ Excluded as harness and counted here rather than dropped: **101 files, ~52051 li
 | usr/warp-prove/src/main.rs | 6930 |
 | usr/ports/gnumake/config.h | 1357 |
 | usr/pouch-hello/pouch-hello-net.c | 618 |
-| kernel/hypha.c | 447 |
 | kernel/include/thylacine/spinlock.h | 287 |
 | usr/pouch-hello/pouch-hello.c | 277 |
 | kernel/include/thylacine/smp.h | 274 |
@@ -158,7 +157,6 @@ Excluded as harness and counted here rather than dropped: **101 files, ~52051 li
 | usr/lib/pouch/compiler-rt/aarch64-thylacine.c | 72 |
 | arch/arm64/psci.h | 68 |
 | kernel/vdso.c | 68 |
-| kernel/include/thylacine/hypha.h | 64 |
 | usr/ports/gnumake/generated/fnmatch.h | 64 |
 | usr/pouch-hello/pouch-hello-printf.c | 64 |
 | kernel/include/thylacine/cpio.h | 63 |

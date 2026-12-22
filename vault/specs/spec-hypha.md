@@ -2,7 +2,7 @@
 id: spec-hypha
 type: spec
 title: "hypha.tla"
-models: [sub-kernel-handle]
+models: [sub-kernel-hypha]
 pins: [inv-i9]
 cfgs:
   - "hypha.cfg -- clean, 7,429 distinct states and 63,356 generated, both pinned (2026-12-22). The design: every change wakes everybody it could help, and everybody looks again. Two threads on each side, a queue of two of the largest messages."

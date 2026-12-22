@@ -10,7 +10,7 @@
 // Wait/wake: ONE mechanism for pollers and blockers alike. The ring's
 // `poll_list` is the multi-waiter callback set (specs/poll.tla): devpipe_poll
 // registers a poller's hook on it, and a blocking read/write registers a
-// per-call hook of its own (pipe_block_locked below), each hook carrying the
+// per-call hook of its own (poll_block_locked), each hook carrying the
 // waiting thread's private stack Rendez. Every readiness mutation (data
 // arrival, drain, either EOF) walks the list and wakes EVERY hook; a woken
 // blocker re-samples the ring and sleeps again if another waiter got there
@@ -282,53 +282,6 @@ static struct Spoor *devpipe_create(struct Spoor *c, const char *name, int omode
     return NULL;
 }
 
-// The blocker's sleep condition: its own hook was walked by a wake. `ready`
-// is written under poll_list->lock by poll_waiter_list_wake, which then calls
-// wakeup() on the hook's Rendez -- the release/acquire pair on that Rendez
-// lock is what orders the store before this read, which sleep() evaluates
-// under the same lock (the devnotes_read discipline). Plain load.
-static int pipe_waiter_ready(void *arg) {
-    const struct poll_waiter *pw = (const struct poll_waiter *)arg;
-    return pw->ready ? 1 : 0;
-}
-
-// Block until the ring's poll_list is walked. ENTERED WITH r->lock HELD, and
-// that is the whole protocol: the caller sampled the ring under the lock and
-// found it not ready, so registering the hook in the SAME hold makes the
-// sample + the registration one atomic step (register-then-observe,
-// specs/poll.tla) -- a mutation cannot land between them, and every mutation
-// walks the list after it lands, so the hook is either registered before the
-// walk (woken) or registered after a sample that already saw the mutation.
-// Drops r->lock, sleeps on a stack Rendez private to this call (one sleeper
-// per Rendez by construction, however many threads share the pipe),
-// unregisters on every exit, and returns sleep()'s verdict: SLEEP_OK means
-// "re-sample" (another waiter may have consumed the edge), SLEEP_INTR means
-// the Proc is group-terminating and the caller unwinds (#811), SLEEP_NOTEINTR
-// means a caught note interrupted the wait (ARCH 8.8.3) and the caller returns
-// -T_E_INTR, nothing moved. The list lock nests inside the ring lock (poll.h:
-// object -> list), the Rendez lock inside neither; a hook never outlives the
-// call (NoStaleHook).
-//
-// The wait opts in to the caught-note unwind (ARCH 8.8.3) unless the caller is
-// an elected 9P reader (stop_no_park) whose receive its client did not opt in:
-// the byte-pipe transport (9p_spoor_transport.c) receives through this wait,
-// and a send-path pump that unwound would drain nothing and spin its retry.
-// That is srvconn_client_recv's rule, for the same reader.
-static int pipe_block_locked(struct pipe_ring *r) {
-    struct Thread *t = current_thread();
-    bool caught_ok = !(t && t->stop_no_park) || t->recv_caught_ok;
-    struct Rendez      priv;
-    struct poll_waiter pw;
-    rendez_init(&priv);
-    poll_waiter_init(&pw, &priv);
-    poll_waiter_list_register(&r->poll_list, &pw);
-    spin_unlock(&r->lock);
-    int rc = caught_ok ? sleep_noteintr(&priv, pipe_waiter_ready, &pw)
-                       : sleep(&priv, pipe_waiter_ready, &pw);
-    poll_waiter_list_unregister(&pw);
-    return rc;
-}
-
 // R15 F234 close: atomic decrement under ACQ_REL ordering. Without atomics,
 // concurrent close of two endpoints on two CPUs would race on r->ref →
 // lost-update or both-see-zero hazards. fetch_sub returns PRE; pre == 1 means
@@ -480,7 +433,7 @@ static long pipe_read_common(struct Spoor *c, void *buf, long n, bool now) {
         // livelock). A caught note (ARCH §8.8.3) returns EINTR, and only to a
         // Linux reader: a native one's wait stays death-only (the ut shell's
         // `$(cmd)` capture read would break on an EINTR it does not retry).
-        int rc = pipe_block_locked(r);
+        int rc = poll_block_locked(&r->poll_list, &r->lock);
         if (rc == SLEEP_INTR)     return -1;
         if (rc == SLEEP_NOTEINTR) return -T_E_INTR;
         // Loop: re-sample with the lock held.
@@ -628,7 +581,7 @@ static long devpipe_write(struct Spoor *c, const void *buf, long n, s64 off) {
         // die-check. A caught note returns EINTR having written nothing: a
         // write blocks only before it moves a byte. Registered under the lock
         // we still hold.
-        int rc = pipe_block_locked(r);
+        int rc = poll_block_locked(&r->poll_list, &r->lock);
         if (rc == SLEEP_INTR)     return -1;
         if (rc == SLEEP_NOTEINTR) return -T_E_INTR;
     }

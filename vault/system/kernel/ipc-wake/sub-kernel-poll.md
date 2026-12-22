@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-poll, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
 locks: [lock-poll-list, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
-updated: 2026-12-07
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -124,6 +124,14 @@ client's lock are deferred past it (Concurrency below).
   and returns 0 when a shortage left the fd uncovered.
 
 ## Mechanism
+
+**`poll_block_locked(list, lock)`** (2026-12-22; it was the pipe's own) is the blocking
+half of a Dev whose blocked readers and writers wait beside its pollers: the pipe and
+the hypha. Entered with the object's lock held after a sample that found it not ready,
+it puts a hook on in the same hold, drops the lock, sleeps on a Rendez private to the
+call, takes the hook off and returns `sleep()`'s verdict. The rule for which waits a
+caught note may end is [[sub-kernel-pipe]]'s.
+
 
 1. **Register scan**: `dev->poll(c, events, &waiters[i])` per fd —
    [[spec-poll]]'s `Register`. Install-then-sample under the object

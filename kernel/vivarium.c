@@ -72,6 +72,11 @@ _Static_assert(VIV_LINUX_RT_SIGRETURN == SYS_NOTE_DISPOSE,
 // caller's own Proc, so nothing is exposed either way. Nothing can be asserted against a
 // row that does not exist; a row added at 141 is a per-number argument.
 _Static_assert(SYS_NOTE_WAIT == 141, "revisit Linux getpriority's row on renumber");
+// SYS_HYPHA at 142 lifted the ceiling over 142. Linux reboot (142) has no row, so a
+// Linux Proc takes ENOSYS before the native switch. A native program mis-declared as
+// Linux loses its channel and reads ENOSYS; the native call makes two files for the
+// caller alone, so nothing is exposed either way.
+_Static_assert(SYS_HYPHA == 142, "revisit Linux reboot's row on renumber");
 // SYS_POSTNOTE_TID at 138 (vote 2026-11-02) lifted the ceiling over 135..138.
 // Linux rt_sigqueueinfo (138) collides with it. The row is VIV_ENOSYS, so a Linux
 // Proc never reaches the post (tgkill is how it names a thread). A native program

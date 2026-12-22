@@ -67,6 +67,7 @@ static u64                g_hypha_next_id = 1;
 // An emptied queue always takes the largest message, header included, so a
 // writer that waits for room never waits for ever while the reader reads.
 _Static_assert(HYPHA_QUEUE_MIN / 2 + HYPHA_HDR <= HYPHA_QUEUE_MIN, "the largest message fits");
+_Static_assert(HYPHA_MSG_MAX < SYS_RW_MAX, "a clamped write is still too long to be a message");
 _Static_assert((HYPHA_QUEUE_MIN & (HYPHA_QUEUE_MIN - 1)) == 0 &&
                (HYPHA_QUEUE_MAX & (HYPHA_QUEUE_MAX - 1)) == 0, "ring sizes are powers of two");
 
@@ -74,17 +75,36 @@ _Static_assert((HYPHA_QUEUE_MIN & (HYPHA_QUEUE_MIN - 1)) == 0 &&
 // The ring. All of it under h->lock.
 // =============================================================================
 
+// Eight bytes at a time: a message is copied under the lock. The ring's offsets
+// have any alignment, so the wide type says so.
+typedef u64 __attribute__((aligned(1), may_alias)) u64_unaligned;
+static void bytes_copy(u8 *dst, const u8 *src, u32 n) {
+    u32 i = 0;
+    for (; n - i >= 8u; i += 8u)
+        *(u64_unaligned *)(dst + i) = *(const u64_unaligned *)(src + i);
+    for (; i < n; i++) dst[i] = src[i];
+}
+
+static u32 upto(u32 n, u32 most) {
+    return n < most ? n : most;
+}
+
 static void ring_copy_in(struct hypha *h, struct hypha_queue *q, const void *src, u32 n) {
-    const u8 *s = src;
-    for (u32 i = 0; i < n; i++)
-        q->buf[(q->tail + q->used + i) & (h->cap - 1)] = s[i];
+    u32 at = (q->tail + q->used) & (h->cap - 1);
+    u32 first = upto(n, h->cap - at);
+    bytes_copy(q->buf + at, src, first);
+    bytes_copy(q->buf, (const u8 *)src + first, n - first);
     q->used += n;
 }
 
+static void ring_peek(const struct hypha *h, const struct hypha_queue *q, void *dst, u32 n) {
+    u32 first = upto(n, h->cap - q->tail);
+    bytes_copy(dst, q->buf + q->tail, first);
+    bytes_copy((u8 *)dst + first, q->buf, n - first);
+}
+
 static void ring_copy_out(struct hypha *h, struct hypha_queue *q, void *dst, u32 n) {
-    u8 *d = dst;
-    for (u32 i = 0; i < n; i++)
-        d[i] = q->buf[(q->tail + i) & (h->cap - 1)];
+    ring_peek(h, q, dst, n);
     q->tail = (q->tail + n) & (h->cap - 1);
     q->used -= n;
 }
@@ -101,9 +121,8 @@ static bool queue_fits(const struct hypha *h, const struct hypha_queue *q, u32 m
 // stat that took the header would free room and owe the writers a wake.
 static u32 queue_first(const struct hypha *h, const struct hypha_queue *q) {
     if (q->left || !q->used) return q->left;
-    u32 len = 0;
-    for (u32 i = 0; i < HYPHA_HDR; i++)
-        ((u8 *)&len)[i] = q->buf[(q->tail + i) & (h->cap - 1)];
+    u32 len;
+    ring_peek(h, q, &len, HYPHA_HDR);
     return len;
 }
 
@@ -114,7 +133,7 @@ static void queue_put(struct hypha *h, struct hypha_queue *q, const void *msg, u
 
 static u32 queue_take(struct hypha *h, struct hypha_queue *q, void *buf, u32 n) {
     if (!q->left) ring_copy_out(h, q, &q->left, HYPHA_HDR);
-    if (n > q->left) n = q->left;
+    n = upto(n, q->left);
     ring_copy_out(h, q, buf, n);
     q->left -= n;
     return n;
@@ -167,20 +186,17 @@ static int devhypha_close(struct Spoor *c) {
 }
 
 #ifdef KERNEL_TESTS
-static u32 g_hypha_fail_creates;
+static u32 g_hypha_fail_nth;    // 1: the next allocation fails; 0: none does
 
-u32 hypha_fail_creates_for_test(u32 n) {
-    return __atomic_exchange_n(&g_hypha_fail_creates, n, __ATOMIC_RELAXED);
+u32 hypha_fail_alloc_for_test(u32 nth) {
+    return __atomic_exchange_n(&g_hypha_fail_nth, nth, __ATOMIC_RELAXED);
 }
 
-static bool hypha_fail_create_now(void) {
-    u32 n = __atomic_load_n(&g_hypha_fail_creates, __ATOMIC_RELAXED);
-    while (n) {
-        if (__atomic_compare_exchange_n(&g_hypha_fail_creates, &n, n - 1, false,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            return true;
-    }
-    return false;
+static bool alloc_refused(void) {
+    u32 n = __atomic_load_n(&g_hypha_fail_nth, __ATOMIC_RELAXED);
+    while (n && !__atomic_compare_exchange_n(&g_hypha_fail_nth, &n, n - 1, false,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+    return n == 1;
 }
 
 u64 hypha_total_allocated(void) {
@@ -195,6 +211,8 @@ u32 hypha_hooks_for_test(struct Spoor *end) {
     struct hypha_end *e = end_of(end);
     return e ? poll_waiter_list_count_for_test(&e->h->waiters[e->side]) : 0u;
 }
+#else
+static bool alloc_refused(void) { return false; }
 #endif
 
 int hypha_create(u64 queue_bytes, struct Spoor **out_a, struct Spoor **out_b) {
@@ -203,18 +221,15 @@ int hypha_create(u64 queue_bytes, struct Spoor **out_a, struct Spoor **out_b) {
     *out_b = NULL;
     if (queue_bytes == 0) queue_bytes = HYPHA_QUEUE_DEFAULT;
     if (queue_bytes < HYPHA_QUEUE_MIN || queue_bytes > HYPHA_QUEUE_MAX) return -T_E_INVAL;
-#ifdef KERNEL_TESTS
-    if (hypha_fail_create_now()) return -T_E_NOMEM;
-#endif
     u32 cap = HYPHA_QUEUE_MIN;
     while (cap < queue_bytes) cap <<= 1;
 
-    struct hypha *h = kmalloc(sizeof(*h), KP_ZERO);
+    struct hypha *h = alloc_refused() ? NULL : kmalloc(sizeof(*h), KP_ZERO);
     if (!h) return -T_E_NOMEM;
     h->magic = HYPHA_MAGIC;
     h->ref = 2;
     h->cap = cap;
-    h->msg_max = cap / 2 < HYPHA_MSG_MAX ? cap / 2 : HYPHA_MSG_MAX;
+    h->msg_max = upto(cap / 2, HYPHA_MSG_MAX);
     spin_lock_init(&h->lock);
 
     struct hypha_end *e[2] = { NULL, NULL };
@@ -222,9 +237,9 @@ int hypha_create(u64 queue_bytes, struct Spoor **out_a, struct Spoor **out_b) {
     bool ok = true;
     for (u32 i = 0; i < 2; i++) {
         poll_waiter_list_init(&h->waiters[i]);
-        h->in[i].buf = kmalloc(cap, 0);
-        e[i] = kmem_cache_alloc(g_end_cache, KP_ZERO);
-        c[i] = spoor_alloc(&devhypha);
+        h->in[i].buf = alloc_refused() ? NULL : kmalloc(cap, 0);
+        e[i] = alloc_refused() ? NULL : kmem_cache_alloc(g_end_cache, KP_ZERO);
+        c[i] = alloc_refused() ? NULL : spoor_alloc(&devhypha);
         ok = ok && h->in[i].buf && e[i] && c[i];
     }
     if (!ok) {

@@ -2783,6 +2783,45 @@ enum {
     // getpriority, which has no row (vivarium.c).
     SYS_NOTE_WAIT = 141,
 
+    // SYS_HYPHA(flags, queue_bytes): a two-way channel that keeps message
+    // boundaries (ARCH 18.6; docs/BROWSER-IPC-DESIGN.md section 4). Answers its
+    // two ends in x0 and x1, the lowest free numbers, as SYS_PIPE does; what one
+    // end writes the other reads.
+    //   x0 = flags         SYS_HANDLE_CLOSE_ON_EXEC on both ends, or 0
+    //   x1 = queue_bytes   what each direction queues: 4 KiB to 256 KiB, rounded
+    //                      up to a power of two, or 0 for 64 KiB. Fixed for ever,
+    //                      and all of it exists before the call returns
+    //
+    // An end is an ordinary file for SYS_READ, SYS_WRITE, SYS_POLL, SYS_FSTAT,
+    // SYS_DUP and SYS_CLOSE:
+    //   SYS_WRITE  sends the whole message or nothing. It blocks while the queue
+    //              has no room. -T_E_MSGSIZE: longer than the largest message, 32
+    //              KiB or half the queue if that is less (fstat's blksize).
+    //              -T_E_PIPE with the `pipe` note: the other end is closed. An
+    //              empty message is not sent: 0
+    //   SYS_READ   answers bytes of the first message only; a short read leaves
+    //              the rest for the next. 0 means the other end is closed and all
+    //              it sent has been read
+    //   SYS_POLL   readable: a message, or the end. Writable: the largest message
+    //              would fit. POLLHUP: the other end is closed
+    //   SYS_FSTAT  size: what is left of the first message
+    // -T_E_AGAIN stands for a wait on a non-blocking end (SYS_SET_NONBLOCK).
+    // -T_E_NOMEM: a call past 4 KiB that found no kernel buffer. It moved nothing,
+    // where a byte stream's call would have been shortened.
+    //
+    // The kernel does not say who holds the other end. Two processes that both
+    // block in a write and never read wait for each other: code that sends both
+    // ways uses non-blocking ends.
+    //
+    // Returns a negative errno otherwise, with nothing made:
+    //   -T_E_INVAL  another flag, or queue_bytes out of range
+    //   -T_E_MFILE  no two free handle numbers
+    //   -T_E_NOMEM  no memory for the queues
+    //
+    // Linux's 142 is reboot, which has no row, so a Linux Proc takes ENOSYS before
+    // the native switch (vivarium.c).
+    SYS_HYPHA = 142,
+
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
     // rather than to a symbol a person must remember to re-point.
@@ -4465,6 +4504,7 @@ s64 sys_open_finish_for_test(struct Proc *p, const char *kpath, u64 klen,
 s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1);
 s64 sys_pci_info_handler(u64 hraw, u64 info_va);
 s64 sys_pci_map_bar_handler(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw);
+s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]);
 int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr);
 s64 sys_postnote_cross_for_test(struct Proc *caller, int target_pid,
                                 const char *name);

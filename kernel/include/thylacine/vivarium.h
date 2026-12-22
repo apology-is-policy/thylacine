@@ -654,7 +654,10 @@ enum {
 // Votes 24 and 28 make rt_sigsuspend (133), rt_sigpending (136) and rt_sigtimedwait
 // (137) VIV_TIER2 rows, which viv_linux_dispatch also consumes before the native
 // switch; vivarium.c argues UMASK's, LSTAT's and FILE_LOCK's collisions again for them.
-#define VIV_NATIVE_CEILING 141
+//
+// SYS_HYPHA lands at 142 (operator votes 2026-12-22), over reboot, which has no row;
+// its argument is in vivarium.c.
+#define VIV_NATIVE_CEILING 142
 
 // -----------------------------------------------------------------------------
 // TIER 2 — translators (V-2b).

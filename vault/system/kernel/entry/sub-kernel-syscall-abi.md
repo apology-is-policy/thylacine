@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -518,6 +518,14 @@ an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and i
 before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
 file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
 
+**The hypha (2026-12-22, B-4 vote 5).** `SYS_HYPHA` = 142: `flags` (`SYS_HANDLE_CLOSE_ON_EXEC`
+or 0), `queue_bytes`; answers its two ends in x0 and x1, as `SYS_PIPE` does, but a refusal
+keeps its errno. The contract is [[sub-kernel-hypha]]'s. `SYS__NATIVE_TOP` is 143 and
+`VIV_NATIVE_CEILING` 142. The same vote gives 143 to the waterhole and 144 and 145 to offer
+and claim: 144 is Linux's `setgid`, which has a row argued by the ceiling, so stage 5 owes
+that row an argument of its own. libt and libthyla-rs have `t_hypha`; Pouch has nothing yet.
+`T_E_MSGSIZE` = 90 came with it ([[abi-errno]]).
+
 **The note waits (2026-11-03, operator vote 24; 2026-11-04, vote 28).** `SYS_NOTE_WAIT` = 141:
 `how` (`NOTE_WAIT_SUSPEND` 0, `NOTE_WAIT_TAKE` 1, `NOTE_WAIT_POLL` 2, `NOTE_WAIT_PENDING` 3),
 `set`, `rec_va`, `timeout_ns`, and `x4` = `nfds`, read by the poll form alone. The poll form's
@@ -530,9 +538,9 @@ NOTE_BIT_*` for a family, `NOTE_TAKE_TTY_WINCH`, `_SUSP`, `_CONT`, `_QUIT`, `_HU
 `-EAGAIN`, `-EINVAL`, `-EFAULT` (the note stays queued). `SYS_NOTE_DISPOSE`'s flags word
 gained `NOTE_DISP_RESETHAND` 2, `NOTE_DISP_NODEFER` 4 and `NOTE_DISP_MASK(m)` in bits 16..31,
 without a fifth register, since the refusal of unknown bits already made the word
-extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` is 142 and
-`VIV_NATIVE_CEILING` 141. 140 is `SYS_ACCOUNT` since the aux join brought corona/async-memory
-(2026-11-05); 142 and 143 are the last below the ceiling assert on `setgid` (144). libt and
+extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` was 142 and
+`VIV_NATIVE_CEILING` 141 then. 140 is `SYS_ACCOUNT` since the aux join brought corona/async-memory
+(2026-11-05). libt and
 libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`.
 
 **Merge of main (2026-10-21).** corona/async-memory merged main `cba52ec9f`, so

@@ -1024,6 +1024,28 @@ static inline long t_pipe(long *out_rd_fd, long *out_wr_fd) {
     return 0;
 }
 
+// t_hypha — a two-way channel that keeps message boundaries: what one end
+// writes the other reads, one message at a time (SYS_HYPHA). `queue_bytes`: 4 to
+// 256 KiB for each direction, 0 for 64 KiB. `flags`: T_HANDLE_CLOSE_ON_EXEC or
+// 0. Returns 0 with both ends in end[], or a negative errno with nothing made.
+#define T_SYS_HYPHA 142
+__attribute__((always_inline))
+static inline long t_hypha(unsigned long flags, size_t queue_bytes, long end[2]) {
+    register long x0 __asm__("x0") = (long)flags;
+    register long x1 __asm__("x1") = (long)queue_bytes;
+    register long x8 __asm__("x8") = T_SYS_HYPHA;
+    __asm__ volatile (
+        "svc #0"
+        : "+r"(x0), "+r"(x1)
+        : "r"(x8)
+        : "memory", "cc"
+    );
+    if (x0 < 0) return x0;
+    end[0] = x0;
+    end[1] = x1;
+    return 0;
+}
+
 // t_read — read up to `len` bytes from `fd` into `buf`. Returns bytes
 // read (>0), 0 on EOF, or a negative errno on error (#100/ER-3: the
 // local rejects are -T_E_BADF / -T_E_INVAL / -T_E_FAULT; a Dev error

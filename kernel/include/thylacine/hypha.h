@@ -56,9 +56,10 @@ u64 hypha_total_allocated(void);
 u64 hypha_total_freed(void);
 // The hooks of threads waiting through this end.
 u32 hypha_hooks_for_test(struct Spoor *end);
-// Refuse the next `n` hypha_create calls as a failed allocation would; returns
-// the count it replaces.
-u32 hypha_fail_creates_for_test(u32 n);
+// Refuse hypha_create's `nth` allocation from now (it makes HYPHA_ALLOCS); 0
+// refuses none. Returns what was left of the count it replaces.
+#define HYPHA_ALLOCS 7u
+u32 hypha_fail_alloc_for_test(u32 nth);
 #endif
 
 #endif  // THYLACINE_HYPHA_H

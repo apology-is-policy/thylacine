@@ -210,6 +210,7 @@ pub const T_SYS_NOTE_DISPOSE: u64     = 139;
 // The memory account call, with `account`'s records.
 pub const T_SYS_ACCOUNT: u64          = 140;
 pub const T_SYS_NOTE_WAIT: u64        = 141;
+pub const T_SYS_HYPHA: u64            = 142;
 pub const T_SYS_NOTE_MASK: u64        = 48;
 
 // P5-mount-syscall + P5-chroot-syscall + P6-16c-pivot_root: namespace
@@ -1664,6 +1665,19 @@ pub unsafe fn t_pipe() -> (i64, i64) {
         in("x8") T_SYS_PIPE,
         options(nostack)
     );
+    (x0, x1)
+}
+
+/// A two-way channel that keeps message boundaries: what one end writes the
+/// other reads, one message at a time. `queue_bytes`: 4 to 256 KiB for each
+/// direction, 0 for 64 KiB. `flags`: T_HANDLE_CLOSE_ON_EXEC or 0. Answers both
+/// ends, or a negative errno in the first with nothing made.
+#[inline(always)]
+pub unsafe fn t_hypha(flags: u64, queue_bytes: u64) -> (i64, i64) {
+    let mut x0 = flags as i64;
+    let mut x1 = queue_bytes as i64;
+    asm!(svc!(), inlateout("x0") x0, inlateout("x1") x1,
+         in("x8") T_SYS_HYPHA, options(nostack));
     (x0, x1)
 }
 
