@@ -10,7 +10,7 @@ mirrors:
   - "usr/lib/libthyla-rs/src/err.rs: enum Error + From<i32> + as_errno + Display"
   - "usr/lib/pouch/patches/0001-pouch-syscall-seam.patch: __syscall_ret (range contract, not a value list)"
 created: 2026-08-02
-updated: 2026-11-30
+updated: 2026-12-22
 ---
 ## The surface
 
@@ -42,7 +42,7 @@ anywhere.
 | 20 | `T_E_NOTDIR` | ENOTDIR | X-search on a non-directory component — precedes the X-check, so 0755 and 0644 answer alike; distinct from `NOENT` ("safe to create") |
 | 21 | `T_E_ISDIR` | EISDIR | write/create names a directory — the 9P server, or `SYS_OPEN_CREATE`'s lexical leaf rows |
 | 22 | `T_E_INVAL` | EINVAL | structurally malformed argument |
-| 23 | `T_E_NFILE` | ENFILE | a 9P session's fid table holds only bound fids: a walk naming a new fid finds no slot and no reply owed that would free one (ARCH 21.12); the table is shared by every Proc on the session, and until FT-3 it counts the fids the kernel holds |
+| 23 | `T_E_NFILE` | ENFILE | a 9P session's fid table is at its cap (4096), or at the reserve boundary for a Proc that is not exempt, every slot bound or held for a `mkdir` in progress, and nothing owed would free one (ARCH 21.12; the kernel's own fids are given back first); the table is shared by every Proc on the session; also Stratum's answer, by value, to an attach past the 16,384 datasets numbered 0x8000 or above that one connection can hold |
 | 24 | `T_E_MFILE` | EMFILE | a per-Proc table is full (the socket table `VIV_SOCK_MAX`); no free handle at or above a dup floor (HANDLE_DUP_TO's DUP_LOWEST, F_DUPFD); no slot for SYS_ACCOUNT CHILD's handle |
 | 25 | `T_E_NOTTY` | ENOTTY | a `TC*`/`TIOC*` op on a non-tty fd; `isatty()` reads it via a failed `TIOCGWINSZ` |
 | 27 | `T_E_FBIG` | EFBIG | file too large: a server's answer (the Mac app's `snarf` past 16 MiB), named at vote M15 |

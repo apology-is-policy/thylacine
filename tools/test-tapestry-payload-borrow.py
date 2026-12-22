@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile actual Tapestry source with controlled ownership-rule mutations.
-Requires current host libhalcyon dependency (cargo host gate first), Yip lease.
+Builds the host libhalcyon it links; hold the workstation bay.
 """
 from pathlib import Path
 import argparse,shutil,subprocess,tempfile
@@ -13,6 +13,7 @@ CASES=[
 ]
 def main():
  p=argparse.ArgumentParser();p.add_argument('--logs',type=Path,required=True);a=p.parse_args();a.logs.mkdir(parents=True,exist_ok=True)
+ subprocess.run(['cargo','build','-q','-p','libhalcyon','--target','aarch64-apple-darwin'],cwd=ROOT/'usr',check=True,timeout=300)
  deps=ROOT/'build/usr-rs/aarch64-apple-darwin/debug/deps';libs=list(deps.glob('liblibhalcyon-*.rlib'));assert libs
  lib=max(libs,key=lambda p:p.stat().st_mtime_ns)
  with tempfile.TemporaryDirectory(prefix='tapestry-borrow-') as tmp:

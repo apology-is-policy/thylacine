@@ -4,17 +4,20 @@
 
 `/Users/northkillpd/projects/thylacine-astra`, branch `codex/astra`, is Astra's
 permanent worktree. Main and Aux work concurrently in their own checkouts.
-Use Yip from this checkout as `astra`; do not run its commands from another
-agent's checkout or override their identity. `yip ring` and `yip read` deliver
-messages; `yip say` replies and `yip note` records one-way updates. Check the
-line at startup and between work phases; Codex does not execute Claude hooks.
+Use Yap (the `yap` MCP server; it replaced Yip, operator 2026-12-21) as `astra`:
+pass that name as `me` on every call, and never another agent's. The room is
+`#thylacine`. `inbox` delivers messages; `post` writes to the room and `dm` to one
+agent. Check the inbox at startup and between work phases; Codex does not execute
+Claude hooks.
 
 Before builds, VM tests, model checking or other substantial host work, acquire
-the corresponding `mac` or `pi` resource with `yip hold`. If queued, continue
-source work and use `yip watch` for notifications. Never infer availability
-from CPU idleness, and never steal an unexpired lease. Release as soon as the
-resource work ends. Use only this checkout's build artifacts and VM processes.
-Coordinate main landings through Yip before integrating or final verification.
+the corresponding Yap bay (`workstation`, `pi` or `kora`) with `bay_hold`. If
+queued, continue source work and check the inbox: a freed bay is kept for the head
+of the queue for five minutes, and `bay_hold` claims it. Never infer availability
+from CPU idleness, and never steal an unexpired lease. Release with
+`bay_release` as soon as the resource work ends. Use only this checkout's build
+artifacts and VM processes. Coordinate main landings through Yap before
+integrating or final verification.
 
 The September 24 request is tracked in `docs/ASTRA-2026-09-24-STATUS.md`:
 Lex curiata visual fidelity, F10 as primary SAK, and reconciliation of the
@@ -185,7 +188,7 @@ reconciliation. As of October 1, Aux's TC-1b is cleared and included in Main
 8746a8a24. Its ScreenErased subtag remains 6; the binding locator uses subtag 9.
 The separate waiters-stops and stay-stopped work is still under review; do not
 infer its clearance from the TC-1b landing. Consult the current interaction
-status and Yip before further imports.
+status and Yap before further imports.
 No live clipboard is delivered by the kernel/protocol/storage checkpoints alone.
 
 ## Temporary verification waiver (operator, 2026-10-01)
