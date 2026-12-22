@@ -3586,8 +3586,9 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 
 // sys_spawn_ext_root.root_flags: no root. Every lookup by path is ENOENT, and the child is
 // confined for its whole life: it cannot turn a file into code, whatever it opens later;
-// SYS_RFORK, a spawn and SYS_PUTS answer it -T_E_ACCES; and it is killed when its parent
-// ends. The threads inside it are its own affair.
+// SYS_RFORK and SYS_PUTS answer it -T_E_ACCES, and so does a spawn whose program it can
+// look up at all; and it is killed when its parent ends. The threads inside it are its own
+// affair.
 #define SPAWN_ROOT_NONE              (1u << 0)
 #define SPAWN_ROOT_FLAGS_ALL         (SPAWN_ROOT_NONE)
 

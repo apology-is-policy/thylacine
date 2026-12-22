@@ -598,7 +598,7 @@ direction could not.
 | Rule | Without it |
 |---|---|
 | It cannot run code from a file | See below |
-| It cannot start child processes: `rfork` and spawn answer `EACCES` | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
+| It cannot start child processes: `rfork` answers `EACCES`. A spawn looks its program up first, so that is `ENOENT`, and `EACCES` once the child has made a directory it holds its root | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
 | It cannot print with `SYS_PUTS`, which answers `EACCES` | That call needs no handle and writes on the system console, which can be the user's terminal: escape sequences, or a false password prompt. The program that started the decoder checks its messages for that very reason |
 | It is killed when its parent ends, by the rule that already ends a held child (`docs/DEBUG-FS-DESIGN.md`, "The orphan rule") | A decoder that a picture took over would stay, connected to nothing, with its memory and its share of the processor |
 

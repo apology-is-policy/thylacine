@@ -340,8 +340,8 @@ send it.
 **Behaviour changes on existing numbers (B-4, 2026-12-22, votes 14, 15 and 17;
 [[dec-2026-12-22-b4-confinement]]).** No number and no record changed.
 
-- A Proc started with `SPAWN_ROOT_NONE` gets `-T_E_ACCES` from `SYS_RFORK`, every spawn and
-  `SYS_PUTS`. `SYS_RFORK`'s other failures are `-T_E_AGAIN` as before.
+- A Proc started with `SPAWN_ROOT_NONE` gets `-T_E_ACCES` from `SYS_RFORK` and `SYS_PUTS`, and
+  from a spawn whose program it can look up at all. `SYS_RFORK`'s other failures are `-T_E_AGAIN` as before.
 - `SYS_SET_NONBLOCK` (123) on an end of a hypha sets the mode of that handle alone. Every other
   file keeps it for the open file, and bit 10 of `SYS_HANDLE_FLAGS_GET` answers whichever holds.
 - The spawn calls look the program up before the files they are to hand over, so with both wrong
