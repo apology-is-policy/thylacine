@@ -2,9 +2,12 @@
 // split; NET-DESIGN section 12.2, ARCH 23.3, specs/net_poll.tla +
 // specs/net_poll_teardown.tla).
 //
-// A netd readiness file (/net/<proto>/N/ready) or a ptyfs `<n>ready` file carries
-// QTPOLL on its qid: its server answers reads whose OFFSET carries the poll event
+// A netd conversation (/net/<proto>/N/data, or its `ready`) or a ptyfs `<n>ready`
+// file carries QTPOLL on its qid: its server answers reads whose OFFSET carries the poll event
 // mask (9p_wire.h P9_POLL_*). Two reads, two jobs, never one read for both:
+//
+// P9_DATA_READY is in both offsets: a conversation's `data` answers reads of its
+// bytes too, and tells the two apart by it.
 //
 //   SNAPSHOT  offset = mask | P9_POLL_SNAPSHOT. The server answers at once with
 //             the revents now, 0 included. The poll core's SAMPLE
@@ -268,12 +271,12 @@ static bool dev9p_poll_unlink_op_locked(struct dev9p_poll_op *op) {
 static int dev9p_poll_snap_build(struct p9_session *s, u8 *out, size_t cap, void *ctx) {
     struct dev9p_poll_snap *sn = (struct dev9p_poll_snap *)ctx;
     return p9_session_send_read(s, out, cap, sn->fid,
-                                (u64)sn->mask | P9_POLL_SNAPSHOT, 4u);
+                                P9_DATA_READY | P9_POLL_SNAPSHOT | (u64)sn->mask, 4u);
 }
 
 static int dev9p_poll_arm_build(struct p9_session *s, u8 *out, size_t cap, void *ctx) {
     struct dev9p_poll_op *op = (struct dev9p_poll_op *)ctx;
-    return p9_session_send_read(s, out, cap, op->fid, (u64)op->mask, 4u);
+    return p9_session_send_read(s, out, cap, op->fid, P9_DATA_READY | (u64)op->mask, 4u);
 }
 
 // A readiness reply as revents: the server's u32 LE (ninep::ready_answer, 4

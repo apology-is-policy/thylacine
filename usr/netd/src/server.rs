@@ -6269,15 +6269,15 @@ impl Conn {
     }
 
     fn qid_of(&self, net: &Net, path: u64) -> p9::Qid {
-        // net-6b-2b: mark the per-connection `ready` file QTPOLL so the kernel
-        // dev9p.poll probes it (a regular file is POSIX always-ready; only a
-        // readiness file is probed). This is the central qid builder -- h_walk
+        // net-6b-2b: mark the per-connection `data` and `ready` files QTPOLL so the
+        // kernel's dev9p.poll asks them (a regular file is POSIX always-ready) and
+        // sends them the marks of NET-DESIGN 3.5. This is the central qid builder -- h_walk
         // (Rwalk qids), h_lopen (non-clone Rlopen qid), and h_getattr all route
         // through it, so the kernel's CACHED qid (set on walk + open) carries the
         // bit. P9_QTPOLL == 0x01 (additive; unmarked files unaffected).
         let kind = if net.is_dir(path) {
             p9::P9_QTDIR
-        } else if is_conn(path) && conn_filekind(path) == FK_READY {
+        } else if is_conn(path) && matches!(conn_filekind(path), FK_DATA | FK_READY) {
             p9::P9_QTFILE | p9::P9_QTPOLL
         } else {
             p9::P9_QTFILE
@@ -6563,7 +6563,9 @@ impl Conn {
         // an empty-but-open socket DEFERS (park a PendingRead, poll_data sends
         // the held Rread when data arrives); EOF returns 0. A stream has no
         // seekable offset: the Tread's says what the read is for (NET-DESIGN 3.5).
-        if is_conn(f.path) && conn_filekind(f.path) == FK_DATA {
+        let kind = if is_conn(f.path) { conn_filekind(f.path) } else { FK_DIR };
+        let asks_ready = kind == FK_READY || a.offset & p9::P9_DATA_READY != 0;
+        if kind == FK_DATA && !asks_ready {
             let n = conn_n(f.path);
             let Some(ask) = p9::data_ask(a.offset) else {
                 return self.err(tag, p9::E_INVAL);
@@ -6614,7 +6616,8 @@ impl Conn {
                 }
             }
         }
-        // The `ready` file (NET-DESIGN 12.2): the satisfied poll revents for the
+        // A readiness request, on `data` or on the `ready` file (NET-DESIGN 12.2):
+        // the satisfied poll revents for the
         // events in the Tread OFFSET, read WITHOUT consuming socket data, decided
         // by p9::ready_answer. A SNAPSHOT is answered at once, 0 included: it is
         // the kernel's only sample of the socket, so holding one would leave a
@@ -6622,7 +6625,7 @@ impl Conn {
         // if the socket is already ready, else held as a PendingReady until
         // poll_ready sees it ready -- a parked poller's wake, so a poll(POLLIN)
         // on a writable-but-empty socket waits for data, never busy-loops.
-        if is_conn(f.path) && conn_filekind(f.path) == FK_READY {
+        if asks_ready && matches!(kind, FK_DATA | FK_READY) {
             let n = conn_n(f.path);
             let level = |mask| net.check_ready(n, mask);
             return match p9::ready_answer(a.offset, a.count, self.msize, level) {

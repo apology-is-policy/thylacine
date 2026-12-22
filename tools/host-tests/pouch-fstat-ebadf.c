@@ -26,6 +26,7 @@ _Static_assert(EPERM == 1 && EIO == 5 && EBADF == 9 && EACCES == 13 &&
 #include "sysnums.h"
 #include "dispatch-under-test.h"
 #include "_pouch_socket.h"
+#include "_pouch_net.h"
 
 /* The kernel's handle table: each listed fd answers `reply` to SYS_fstat and,
  * when that is 0, the record given; any other fd names nothing (-EBADF). */
@@ -76,6 +77,34 @@ static int mock_open(const char *path, int flags, ...) { (void)path; (void)flags
 static ssize_t mock_read(int fd, void *buf, size_t n) { (void)fd; (void)buf; (void)n; return -1; }
 static ssize_t mock_write(int fd, const void *buf, size_t n) { (void)fd; (void)buf; (void)n; return -1; }
 static int mock_close(int fd) { (void)fd; return 0; }
+/* The descriptor's status flags, and a datagram socket's queue. */
+static int g_fl;
+static int kfd_live(int fd) {
+    for (int i = 0; i < g_nkfds; i++)
+        if (g_kfds[i].fd == fd) return 1;
+    return 0;
+}
+static int mock_fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    if (!kfd_live(fd)) { errno = EBADF; return -1; }
+    if (cmd == F_GETFL) return g_fl;
+    assert(cmd == F_SETFL);
+    va_start(ap, cmd);
+    g_fl = va_arg(ap, int);
+    va_end(ap);
+    return 0;
+}
+#define FD_DGRAM       40   /* one of 7 bytes waits */
+#define FD_DGRAM_EMPTY 41
+ssize_t __pouch_dgram_recv(int fd, const struct iovec *iov, int cnt, int flags,
+                           struct pouch_dgram_info *info) {
+    (void)iov;
+    assert(cnt == 0 && !info && flags == (MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT));
+    if (fd == FD_DGRAM) return 7;
+    errno = fd == FD_DGRAM_EMPTY ? EAGAIN : kfd_live(fd) ? ENOTSOCK : EBADF;
+    return -1;
+}
+#define fcntl mock_fcntl
 #define open mock_open
 #define read mock_read
 #define write mock_write
@@ -131,6 +160,7 @@ static void ioctl_case(const char *name, int fd, int req, int want_rc, int want_
     int ok = rc == want_rc && err == want_errno && g_fstat_calls == want_calls &&
              !g_fstat_tagged && !g_other_calls;
     if (ok && req == (int)TIOCGPTN && rc == 0) ok = arg.n == 3;
+    if (ok && req == (int)FIONREAD && rc == 0) ok = arg.n == (fd == FD_DGRAM ? 7 : 0);
     verdict(name, ok, rc, err);
 }
 
@@ -192,7 +222,20 @@ int main(void) {
     ioctl_case("tcgets-dev-eio", FD_EIO, TCGETS, -1, ENOTTY, 2);
     ioctl_case("unknown-dead", FD_DEAD, 0x7fff, -1, EBADF, 1);
     ioctl_case("unknown-file", FD_FILE, 0x7fff, -1, ENOTTY, 1);
-    ioctl_case("fionbio-dead", FD_DEAD, FIONBIO, -1, EBADF, 1);
+    ioctl_case("fionbio-dead", FD_DEAD, FIONBIO, -1, EBADF, 0);
+    ioctl_null_case("fionbio-null", FD_FILE, FIONBIO, EFAULT, 0);
+    {
+        int on = 1, off = 0;
+        g_fl = O_APPEND;
+        int rc = tested_ioctl(FD_FILE, FIONBIO, &on);
+        verdict("fionbio-file-on", rc == 0 && g_fl == (O_APPEND | O_NONBLOCK), rc, errno);
+        rc = tested_ioctl(FD_FILE, FIONBIO, &off);
+        verdict("fionbio-file-off", rc == 0 && g_fl == O_APPEND, rc, errno);
+    }
+    ioctl_case("fionread-dead", FD_DEAD, FIONREAD, -1, EBADF, 0);
+    ioctl_case("fionread-file", FD_FILE, FIONREAD, -1, ENOTTY, 1);
+    ioctl_case("fionread-dgram", FD_DGRAM, FIONREAD, 0, EDOM, 0);
+    ioctl_case("fionread-dgram-empty", FD_DGRAM_EMPTY, FIONREAD, 0, EAGAIN, 0);
     ioctl_case("fionbio-socket-dead", TAG_DEAD, FIONBIO, -1, EBADF, 0);
     ioctl_case("fionbio-socket-unix", TAG_UNIX, FIONBIO, -1, ENOTTY, 0);
     ioctl_case("fionread-socket-unix", TAG_UNIX, FIONREAD, -1, ENOTTY, 0);

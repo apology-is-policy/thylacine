@@ -584,6 +584,11 @@ void test_sys_prw_pipe_not_seekable(void) {
     // zero-length probe reports the ESPIPE-shaped reject.
     TEST_EXPECT_EQ(sys_pwrite_for_proc(p, fd_wr, NULL, 0, 0), -1L,
         "zero-length pwrite on a pipe still rejected");
+    // A request to a conversation: a pipe is none, and says so rather than ESPIPE.
+    TEST_EXPECT_EQ(sys_pwrite_for_proc(p, fd_wr, buf, 8, (s64)P9_DATA_ASK), (s64)(-T_E_NOTSOCK),
+        "a marked pwrite on a pipe");
+    TEST_EXPECT_EQ(sys_pread_for_proc(p, fd_rd, buf, 8, (s64)P9_DATA_ASK), (s64)(-T_E_NOTSOCK),
+        "a marked pread on a pipe");
 
     // The rejects perturbed nothing: the cursor path round-trips.
     const u8 payload[4] = { 1, 2, 3, 4 };
@@ -650,6 +655,8 @@ void test_sys_pread_devramfs_offset_and_cursor(void) {
     TEST_EXPECT_EQ(sys_pread_for_proc(p, fd, buf, 8,
                                       (s64)0x7FFFFFFFFFFFFFFCLL), (s64)(-T_E_INVAL),
         "off+len past INT64_MAX rejected with -T_E_INVAL");
+    TEST_EXPECT_EQ(sys_pread_for_proc(p, fd, buf, 8, (s64)P9_DATA_ASK), (s64)(-T_E_NOTSOCK),
+        "a request to a conversation finds none here");
 
     // The cursor is untouched by everything above: a cursor read still
     // starts at byte 0, and a pread BETWEEN cursor reads does not move it.

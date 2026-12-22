@@ -2477,7 +2477,7 @@ static int np_responder(void *ctx, const u8 *req, size_t req_len,
         if (req_len < P9_HDR_LEN + 4 + 8 + 4) return -1;
         g_np_ready_fid = le32_at(req + 7);
         u64 off = le64_at(req + 11);
-        if (off & ~(P9_POLL_MASK | P9_POLL_SNAPSHOT)) g_np_bad_offsets++;
+        if ((off & ~(P9_POLL_MASK | P9_POLL_SNAPSHOT)) != P9_DATA_READY) g_np_bad_offsets++;
         u16 rv = (u16)(np_level_now() & ((off & P9_POLL_MASK) | POLLERR | POLLHUP));
         if (off & P9_POLL_SNAPSHOT) {
             g_np_snaps++;
@@ -3190,6 +3190,61 @@ void test_dev9p_prw_wire_offset_and_cursor(void) {
     TEST_EXPECT_EQ(sys_write_for_proc(p, fd, payload, 5), 5L, "cursor write 2");
     TEST_EXPECT_EQ(g_twrite_req_offset, 5ull,
                    "second cursor write continued at 5");
+
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);        // releases the handle -> clunks nc's fid
+    teardown(root);
+}
+
+// What a request to a conversation carries in its offset (9p_wire.h P9_DATA_*)
+// reaches only a file whose server reads it there, and an open file with
+// O_NONBLOCK asks that server not to wait. One fid, told marked and unmarked, so
+// that the qid bit is all that differs.
+void test_dev9p_prw_conversation_marks(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "client+root");
+    struct Spoor *nc = spoor_clone(root);
+    const char *name = "file";
+    struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
+    TEST_ASSERT(w != NULL, "walk");
+    walkqid_free(w);
+    TEST_ASSERT(dev9p.open(nc, 2) != NULL, "open ORDWR");
+    TEST_ASSERT(!(nc->qid.type & QTPOLL), "a file like any other");
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, nc);
+    TEST_ASSERT(fd >= 0, "handle_alloc");   // adopts nc's ref
+
+    const u8 payload[5] = {'w','r','i','t','e'};
+    u8 buf[8];
+    const u64 none = 0xdeadbeefull;
+
+    // Not a conversation: refused before the server hears of it.
+    g_twrite_req_offset = g_tread_req_offset = none;
+    TEST_EXPECT_EQ(sys_pwrite_for_proc(p, fd, payload, 5, (s64)P9_DATA_ASK),
+                   (s64)(-T_E_NOTSOCK), "a marked write to a plain file");
+    TEST_EXPECT_EQ(sys_pread_for_proc(p, fd, buf, 5, (s64)(P9_DATA_ADDR | P9_DATA_PEEK)),
+                   (s64)(-T_E_NOTSOCK), "a marked read of a plain file");
+    TEST_EXPECT_EQ(g_twrite_req_offset, none, "no Twrite went out");
+    TEST_EXPECT_EQ(g_tread_req_offset, none, "no Tread went out");
+    TEST_EXPECT_EQ(sys_pread_for_proc(p, fd, buf, 5, (s64)(P9_DATA_ASK - 1)), 5L,
+                   "one below is a position");
+    TEST_EXPECT_EQ(g_tread_req_offset, P9_DATA_ASK - 1, "and goes out as one");
+    TEST_EXPECT_EQ(handle_set_nonblock(p, fd, true), 0, "O_NONBLOCK on");
+    TEST_EXPECT_EQ(sys_write_for_proc(p, fd, payload, 5), 5L, "cursor write");
+    TEST_EXPECT_EQ(g_twrite_req_offset, 0ull, "a plain file is told nothing of it");
+
+    // The same file, once its server says it reads marks. The cursor stands at 5.
+    nc->qid.type |= QTPOLL;
+    TEST_EXPECT_EQ(sys_write_for_proc(p, fd, payload, 5), 5L, "write, not waiting");
+    TEST_EXPECT_EQ(g_twrite_req_offset, P9_DATA_NOWAIT, "the mark, and no cursor beside it");
+    TEST_EXPECT_EQ(sys_read_for_proc(p, fd, buf, 5), 5L, "read, not waiting");
+    TEST_EXPECT_EQ(g_tread_req_offset, P9_DATA_NOWAIT, "the same for a read");
+    TEST_EXPECT_EQ(sys_pread_for_proc(p, fd, buf, 5, (s64)P9_DATA_ADDR), 5L, "marked read");
+    TEST_EXPECT_EQ(g_tread_req_offset, P9_DATA_ADDR | P9_DATA_NOWAIT, "both marks");
+    TEST_EXPECT_EQ(handle_set_nonblock(p, fd, false), 0, "O_NONBLOCK off");
+    TEST_EXPECT_EQ(sys_pwrite_for_proc(p, fd, payload, 5, (s64)P9_DATA_ADDR), 5L, "marked write");
+    TEST_EXPECT_EQ(g_twrite_req_offset, P9_DATA_ADDR, "the caller's mark alone");
 
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);        // releases the handle -> clunks nc's fid

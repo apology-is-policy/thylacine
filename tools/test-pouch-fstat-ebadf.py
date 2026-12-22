@@ -18,6 +18,9 @@ MUTANTS = {
                            '\t\t\t\treturn 0;\n\t\t\t}\n\t\t\terrno = ENOTTY; return -1;\n')],
     'null-before-fd': [('ioctl.c', '\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (!tio) { errno = EFAULT; return -1; }\n\t\tif (pts_ctl_read',
                         '\t\tif (!tio) { errno = EINVAL; return -1; }\n\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (pts_ctl_read')],
+    'fionbio-lost': [('ioctl.c', '\t\t\treturn fcntl(fd, F_SETFL, *(int *)arg ?', '\t\t\treturn fcntl(fd, F_SETFL, 0 ?')],
+    'fionread-dgram-enotty': [('ioctl.c', 'if (r < 0 && errno == ENOTSOCK) return refuse_fd(fd);', 'if (r < 0) return refuse_fd(fd);')],
+    'fionread-not-a-socket': [('ioctl.c', 'if (r < 0 && errno == ENOTSOCK) return refuse_fd(fd);', '')],
     'cons-null-eperm': [('ioctl.c', 'errno = ws ? EPERM : EFAULT;', 'errno = EPERM;')],
     'fstat-flat': [('fstat.c', '\tif (rc < 0)    return __syscall_ret(rc);\n', '\tif (rc < 0)    return __syscall_ret(-1);\n')],
 }
@@ -88,7 +91,7 @@ ioctl = ioctl.replace('#include <bits/ioctl_fix.h>\n', bits('ioctl_fix.h'))
 for rel, dest in [('src/stat/fstat.c', 'fstat-under-test.c'), ('src/misc/ioctl.c', 'ioctl-under-test.c'),
                   ('src/unistd/isatty.c', 'isatty-under-test.c'), ('src/internal/syscall_ret.c', 'syscall-ret-under-test.c')]:
     under_test(rel, dest)
-for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_socket.h'):
+for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_socket.h', 'src/internal/_pouch_net.h'):
     (a.output/Path(rel).name).write_text(read(rel))
 
 (a.output/'inputs.json').write_text(json.dumps({str(x): hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}, indent=2)+'\n')

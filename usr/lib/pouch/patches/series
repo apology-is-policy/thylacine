@@ -220,3 +220,6 @@
 0071-pouch-spawn-errno.patch
 # 0072 (operator vote 24): the kernel owns the mask; sigsuspend, sigtimedwait, sa_mask and SA_RESETHAND.
 0072-pouch-note-wait.patch
+# 0079 (operator vote 218, B-3k): a datagram socket is its conversation's data descriptor. 0073..0078 are
+# other branches' (thylacine-leda, aux-3).
+0079-pouch-datagram-sockets.patch

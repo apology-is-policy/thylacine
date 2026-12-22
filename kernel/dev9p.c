@@ -3030,13 +3030,21 @@ static int dev9p_close(struct Spoor *c) {
     return crc;
 }
 
+// O_NONBLOCK is the open file's, and the wait is the server's: say it in the
+// request. Only a server that marked the file reads it there (P9_QTPOLL). A cursor
+// means nothing to such a file and must not stand beside a mark.
+static u64 dev9p_conv_offset(struct Spoor *c, u64 offset) {
+    if (!(c->qid.type & QTPOLL) || !(spoor_flag_get(c) & CNONBLOCK)) return offset;
+    return (offset < P9_DATA_ASK ? 0 : offset) | P9_DATA_NOWAIT;
+}
+
 static long dev9p_read(struct Spoor *c, void *buf, long n, s64 off) {
     struct dev9p_priv *p = priv_of(c);
     if (!p) return -1;
     if (n <= 0) return 0;
     // u32 cap on the read count + s64-to-u64 cast on offset.
     u32 count = (n > 0x7fffffffL) ? 0x7fffffffu : (u32)n;
-    u64 offset = (off < 0) ? 0 : (u64)off;
+    u64 offset = dev9p_conv_offset(c, (off < 0) ? 0 : (u64)off);
     // FID-LIFECYCLE cached-open serve: the immutable open-time snapshot
     // (section 3.3) -- every read of this open sees the open-time content
     // (close-to-open). No lock, no RPC: the buffer never mutates post-mint.
@@ -3212,7 +3220,7 @@ static long dev9p_write(struct Spoor *c, const void *buf, long n, s64 off) {
                                      // the omode-derived handle rights already deny)
     if (n <= 0) return 0;
     u32 count = (n > 0x7fffffffL) ? 0x7fffffffu : (u32)n;
-    u64 offset = (off < 0) ? 0 : (u64)off;
+    u64 offset = dev9p_conv_offset(c, (off < 0) ? 0 : (u64)off);
     // LARDER-DESIGN 12.6: a write through an open that is not the file's holder
     // lands the holder's older bytes first and stops it staging. Every write
     // pins the file until it has landed and its drops are done, the holder's own

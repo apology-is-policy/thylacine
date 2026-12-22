@@ -1687,6 +1687,13 @@ static bool sys_validate_user_buf(u64 buf_va, u64 len) {
     return uaccess_user_range_ok(buf_va, len);
 }
 
+// Is `off` a request to a conversation (9p_wire.h P9_DATA_*) on a file that is
+// none? A server that reads such marks says so on the file's qid. For any other
+// file the number is a position, and a write there would extend it.
+static bool off_asks_a_stranger(const struct Spoor *c, s64 off) {
+    return (u64)off >= P9_DATA_ASK && !(c->qid.type & QTPOLL);
+}
+
 // The Spoor half of spoor_write_common: every gate a write passes once the
 // Spoor is in hand, on a Spoor the caller holds (borrowed; the caller releases
 // it). The vivarium's private /net Spoors (NP-5) write through it directly, so
@@ -1702,10 +1709,11 @@ static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
     // registry and appending one is signoff-bearing (CLAUDE.md: ERRORS.md is
     // ABI-bearing). Left at the flat -1 rather than answering a plausible-but-
     // wrong EINVAL -- status quo, not a new wrongness. See #100's residual note.
+    if (positioned && len > (u64)INT64_MAX - (u64)off) return -T_E_INVAL;
+    if (positioned && off_asks_a_stranger(c, off))   return -T_E_NOTSOCK;
     if (positioned && (!c->dev || !c->dev->seekable)) return -1;
     if (len == 0)                                    return 0;
     if (!c->dev || !c->dev->write)                   return -T_E_INVAL;
-    if (positioned && len > (u64)INT64_MAX - (u64)off) return -T_E_INVAL;
     long n = c->dev->write(c, kbuf, (long)len, positioned ? off : c->offset);
     // #3 (Area F errno-rollout): propagate a Dev's real -errno (dev9p now
     // returns -T_E_* for an ecode in 2..4095) instead of collapsing to -1.
@@ -1783,10 +1791,11 @@ static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
     // read (the perm_check-exempt O_PATH open would otherwise be a read-bypass,
     // e.g. the 0400 /system.key via /bin/system.key). IDENTITY-DESIGN 9.4 #81.
     if (c->flag & CWALKONLY)                         return -T_E_BADF;
+    if (positioned && len > (u64)INT64_MAX - (u64)off) return -T_E_INVAL;
+    if (positioned && off_asks_a_stranger(c, off))   return -T_E_NOTSOCK;
     if (positioned && (!c->dev || !c->dev->seekable)) return -1;
     if (len == 0)                                    return 0;
     if (!c->dev || !c->dev->read)                    return -T_E_INVAL;
-    if (positioned && len > (u64)INT64_MAX - (u64)off) return -T_E_INVAL;
     // The cursor is read with acquire and advanced with release, so what a Dev
     // published beside it before returning (devctl's /ctl/procs snapshot in
     // Spoor.aux) is seen by the next read at the advanced cursor on any CPU.

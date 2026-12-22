@@ -235,7 +235,7 @@ network, since netd does not fragment.
 
 **The offset of a request on `data` (operator vote 218, 2026-12-22).** A conversation has no
 position, so the offset of a `Tread` or `Twrite` on `data` is free to say what
-the request is. Below bit 59 it is the cursor of whoever reads, and ignored.
+the request is. Below bit 58 it is the cursor of whoever reads, and ignored.
 
 | Bit | Name | Meaning |
 |---|---|---|
@@ -243,6 +243,7 @@ the request is. Below bit 59 it is the cursor of whoever reads, and ignored.
 | 60 | `P9_DATA_PEEK` | a read that leaves the datagram, or the bytes, in place |
 | 59 | `P9_DATA_NOWAIT` | `EAGAIN` where the request would wait |
 | 62 | `P9_DATA_READY` | a readiness request (section 12.2): nothing is taken |
+| 58 | `P9_DATA_ASK` | nothing by itself: the file has to be a conversation |
 
 With any of them set, every bit that has no meaning must be 0, or the request is
 refused with `EINVAL`. The header is Plan 9's `Udphdr`, in network order:
@@ -256,6 +257,25 @@ because one descriptor has to serve both a BSD `read()`, which takes the
 bare datagram, and `recvfrom()`, which wants its sender: a mode would leave the C
 library to know which descriptors are sockets, and that knowledge does not
 survive `dup`, `fork` or `exec`.
+
+**What the kernel adds.** `data` carries `P9_QTPOLL`, which says that its server
+reads the top bits of an offset. The kernel uses that for two things.
+
+- *A mark on any other file is `ENOTSOCK`*, decided before a server hears of it.
+  Elsewhere the same number is a position 2^58 bytes in, where a write would
+  extend the file. So a C library sends `send()` and `recv()` as marked requests
+  with `P9_DATA_ASK`, and a descriptor that is no socket answers as it should
+  without a question before each call.
+- *`O_NONBLOCK` belongs to the open file.* On one that has it, dev9p sets
+  `P9_DATA_NOWAIT` in every request. `dup` and `fork` share it and `F_GETFL`
+  reports it, as POSIX has it, and there is no second copy in netd to keep in
+  step. The `nonblock` verb stays for whoever has only `ctl`.
+
+**The number of `data` names the conversation.** Its qid path, which `fstat`
+reports as the inode, is `1 << 40 | protocol << 32 | N << 8 | 2`, with TCP 0, UDP 1
+and ICMP 2. A holder of the descriptor alone finds `/net/<proto>/N` by it, and
+compares the device of what it opened there with the descriptor's own: a process
+whose `/net` is another one must not reach a stranger's conversation N.
 
 **Authority.** A `data` fid that somebody inherited must not become the right to
 talk to anyone (section 8). A connected conversation writes to its peer only, and
@@ -388,6 +408,10 @@ Genode `socket_fs`-in-libc model:
 | `accept(fd)` | `open` `listen` (blocking) or Loom-multishot (non-blocking); return the new conn's `data` fd. |
 | `send`/`recv` | `write`/`read` on `data`. |
 | `getsockname`/`getpeername` | read `local`/`remote`. |
+| `socket(AF_INET, SOCK_DGRAM)` | `open` `clone`, read `N`, `open` `data`, close `clone`: the socket *is* the `data` descriptor (3.5). |
+| `bind`, `connect`, `connect(AF_UNSPEC)` on a datagram socket | `announce`, `connect`, `disconnect` to `ctl`, opened by name for the one write. |
+| `sendto`/`recvfrom`/`sendmsg`/`recvmsg` on a datagram socket | one marked `pwrite`/`pread` of `data`, with the address header where an address is given or wanted. |
+| `poll`/`select`, `O_NONBLOCK`, `dup`, `fork` on a datagram socket | the kernel's, as for any descriptor (12.2, 3.5). |
 | `setsockopt(SO_*, TCP_*)` | write the matching `ctl` verb (`keepalive`, `ttl`, …); unsupported options return a documented errno (P-3 "no silently-wrong surface"). |
 
 **This reconciles W4-F2** (ARCH §11.5/§16 vs ROADMAP §9.1): the socket calls
@@ -399,6 +423,12 @@ discipline (a new `usr/lib/pouch/patches/00NN-pouch-net-sockets.patch`).
 **Native libthyla-rs** programs do **not** go through this — they use `/net`
 directly via `net::TcpStream`/`net::TcpListener` (§4). The split is the
 standard native-vs-ported boundary (CLAUDE.md "Native vs ported userspace").
+
+**A socket is its descriptor (B-3k).** The first form of this patch gave a socket a
+number of its own above every descriptor, and kept eight slots of state behind such
+numbers. `dup`, `select`, `fork` and close-on-exec stop at a number the kernel does
+not know. A datagram socket has no such state: what it is, `fstat` says; where it is
+bound and to whom it is connected, netd says. TCP and `AF_UNIX` follow.
 
 **`AF_UNIX` is unaffected**: the existing `/srv` SrvConn path (the
 `0006-pouch-sockets.patch`) already serves Unix-domain sockets and is a
@@ -737,6 +767,14 @@ poll-state-lock → (submit) `c->lock`; `on_complete` is `c->lock` → atomics-o
 poll-state-lock (walk/reap) **separately**, never nested. The spec
 action↔impl map (`PollerRegister` / `NetdReplyDemux` / `KthreadWalk`) is in
 `specs/SPEC-TO-CODE.md`.
+
+**Amendment (2026-12-22, operator vote 218): `data` answers for itself.** `data`
+carries `QTPOLL` too, and a readiness request says that it is one: `P9_DATA_READY`
+(3.5) is set in the offset of every sample and every arm the kernel sends, on
+whatever file. A server whose file has no other reading of an offset ignores the
+bit. So `poll()` takes the descriptor a program reads and writes, and nobody has to
+open a second file and keep it beside the first. `ready` stays while there are
+programs that use it.
 
 **Amendment (2026-10-06, operator vote "waiters fan in"; OPEN-BUGS 2026-10-05
 18:56Z): the pump reads only over a ready stream and sleeps on every client.**

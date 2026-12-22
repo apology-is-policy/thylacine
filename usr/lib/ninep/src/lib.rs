@@ -1416,14 +1416,15 @@ pub enum ReadyAnswer {
 /// so an arm sent after the file became ready is answered at once: the kernel's
 /// snapshot may predate the rise, and an arm that waited for a later one would
 /// park its poller on readiness that already happened. A refused offset is not
-/// evaluated at all.
+/// evaluated at all. `P9_DATA_READY` only says that this is a readiness Tread,
+/// which the caller knows by now.
 pub fn ready_answer(
     offset: u64,
     count: u32,
     msize: u32,
     level: impl FnOnce(u16) -> u16,
 ) -> ReadyAnswer {
-    if offset & !(P9_POLL_MASK | P9_POLL_SNAPSHOT) != 0 {
+    if offset & !(P9_POLL_MASK | P9_POLL_SNAPSHOT | P9_DATA_READY) != 0 {
         return ReadyAnswer::Refuse(E_INVAL);
     }
     let mask = (offset & P9_POLL_MASK) as u16;
@@ -1441,7 +1442,9 @@ pub fn ready_answer(
 
 /// What the offset of a Tread or Twrite on a conversation's `data` file asks for
 /// (NET-DESIGN 3.5). Below these bits it is the cursor of whoever reads, which a
-/// conversation has no use for.
+/// conversation has no use for. `P9_DATA_ASK` alone asks for nothing: the kernel
+/// refuses a file that is no conversation for any of them.
+pub const P9_DATA_ASK: u64 = 1 << 58;
 pub const P9_DATA_NOWAIT: u64 = 1 << 59;
 pub const P9_DATA_PEEK: u64 = 1 << 60;
 pub const P9_DATA_ADDR: u64 = 1 << 61;
@@ -1460,8 +1463,8 @@ pub struct DataAsk {
 /// `None` for an offset that asks for something this server does not know, which
 /// is refused: a bit of a later version must never pass for a cursor.
 pub fn data_ask(offset: u64) -> Option<DataAsk> {
-    const KNOWN: u64 = P9_DATA_NOWAIT | P9_DATA_PEEK | P9_DATA_ADDR;
-    if offset < P9_DATA_NOWAIT {
+    const KNOWN: u64 = P9_DATA_ASK | P9_DATA_NOWAIT | P9_DATA_PEEK | P9_DATA_ADDR;
+    if offset < P9_DATA_ASK {
         return Some(DataAsk::default());
     }
     (offset & !KNOWN == 0).then_some(DataAsk {
@@ -1479,7 +1482,12 @@ mod tests {
     fn a_data_offset_is_a_cursor_or_a_known_question() {
         let plain = DataAsk::default();
         assert_eq!(data_ask(0), Some(plain));
-        assert_eq!(data_ask(P9_DATA_NOWAIT - 1), Some(plain));
+        assert_eq!(data_ask(P9_DATA_ASK - 1), Some(plain));
+        assert_eq!(data_ask(P9_DATA_ASK), Some(plain));
+        assert_eq!(
+            data_ask(P9_DATA_ASK | P9_DATA_NOWAIT),
+            Some(DataAsk { nowait: true, ..plain })
+        );
         assert_eq!(
             data_ask(P9_DATA_ADDR | P9_DATA_PEEK | P9_DATA_NOWAIT),
             Some(DataAsk { addr: true, peek: true, nowait: true })
@@ -1487,7 +1495,7 @@ mod tests {
         assert_eq!(data_ask(P9_DATA_ADDR), Some(DataAsk { addr: true, ..plain }));
         assert_eq!(data_ask(P9_DATA_PEEK), Some(DataAsk { peek: true, ..plain }));
         assert_eq!(data_ask(P9_DATA_NOWAIT), Some(DataAsk { nowait: true, ..plain }));
-        for bad in [P9_DATA_ADDR | 1, P9_DATA_READY, P9_DATA_READY | P9_DATA_ADDR, 1 << 63] {
+        for bad in [P9_DATA_ADDR | 1, P9_DATA_ASK | 1, P9_DATA_READY, P9_DATA_READY | P9_DATA_ADDR, 1 << 63] {
             assert_eq!(data_ask(bad), None, "{bad:#x}");
         }
     }
@@ -1931,6 +1939,7 @@ mod tests {
     fn the_data_offset_marks_are_the_kernels() {
         let h = include_str!("../../../../kernel/include/thylacine/9p_wire.h");
         for (name, ours) in [
+            ("P9_DATA_ASK", P9_DATA_ASK),
             ("P9_DATA_NOWAIT", P9_DATA_NOWAIT),
             ("P9_DATA_PEEK", P9_DATA_PEEK),
             ("P9_DATA_ADDR", P9_DATA_ADDR),

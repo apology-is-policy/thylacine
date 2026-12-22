@@ -3718,6 +3718,8 @@ struct test_case g_tests[] = {
                                        test_dev9p_wstat_native_drives_setattr, false, NULL },
     { "dev9p.prw_wire_offset_and_cursor",
                                        test_dev9p_prw_wire_offset_and_cursor, false, NULL },
+    { "dev9p.prw_conversation_marks",
+                                       test_dev9p_prw_conversation_marks, false, NULL },
     { "dev9p.wstat_readonly_fd",       test_dev9p_wstat_readonly_fd,          false, NULL },
     { "dev9p.wstat_size",              test_dev9p_wstat_size,                 false, NULL },
     { "dev9p.wstat_times_wire",        test_dev9p_wstat_times_wire,           false, NULL },
