@@ -44,7 +44,7 @@ struct Proc;
 // HANDLE_MAGIC — sentinel set at handle_alloc; checked at handle_get /
 // handle_close. Slot is FREE iff magic == 0 (KP_ZERO clears table to
 // all-free at alloc; handle_close zeros the slot on release).
-#define HANDLE_MAGIC 0x48414e444c45BAD2ULL    // 'HANDLE' | 0xBAD2
+#define HANDLE_MAGIC 0x4844BAD2u    // 'HD' | 0xBAD2
 
 // HANDLE_RESERVED -- a number a call holds and has not filled yet (Linux's
 // get_unused_fd_flags). Not free: no scan and no dup3 takes it. Not live: get,
@@ -52,7 +52,7 @@ struct Proc;
 // pass it by. Only the reserving call fills it or returns it, so a failed call
 // never publishes a descriptor and never unwinds another thread's
 // (vault dec-2026-10-14-descriptor-slot-reservation).
-#define HANDLE_RESERVED 0x5245534552564544ULL // 'RESERVED'
+#define HANDLE_RESERVED 0x52535644u // 'RSVD'
 
 // Per ARCH §18.2. Eight kinds. Order matters — _Static_asserts pin the
 // enum values to specific bits in the transferable + hw masks below.
@@ -165,14 +165,21 @@ typedef u32 rights_t;
 #define RIGHT_ALL       0x3fu
 
 struct Handle {
-    u64               magic;       // HANDLE_MAGIC; 0 means free slot
+    u32               magic;       // HANDLE_MAGIC; 0 means free slot
+    // A live slot's ring: the slots of its table that name the same object. It
+    // holds every such slot when obj is a file with memory to count
+    // (Dev.held_pages), so one alone in its ring is the last that pays for it;
+    // for any other object, only the slots duplicated from each other. Means
+    // nothing in a snapshot.
+    u16               next;
+    u16               prev;
     enum kobj_kind    kind;
     rights_t          rights;
     void             *obj;         // pointer to underlying kernel object
 };
 
 _Static_assert(sizeof(struct Handle) == 24,
-               "struct Handle pinned at 24 bytes (8 magic + 4 kind + 4 "
+               "struct Handle pinned at 24 bytes (4 magic + 4 ring + 4 kind + 4 "
                "rights + 8 obj). Adding a field grows the per-Proc table "
                "by PROC_HANDLE_MAX * delta bytes.");
 _Static_assert(__builtin_offsetof(struct Handle, magic) == 0,
@@ -267,20 +274,22 @@ struct HandleTable {
     // file once however many slots name it (I-32). It is here and not on the
     // address space because exec replaces that and keeps the table. A file's
     // pages stay in the count until the release that gives them back is over, so
-    // it can run high for a moment and never low.
+    // it can run high for a moment and never low; held_leaving is that part of
+    // it, whose files no slot names any more.
     u32           held_pages;
-    u32           _pad;
+    u32           held_leaving;
     u64           cloexec[HANDLE_CLOEXEC_WORDS];
     struct lock_owner_ent lockowners[PROC_LOCK_OWNER_MAX];
     struct Handle slots[PROC_HANDLE_MAX];
 };
 
+_Static_assert(PROC_HANDLE_MAX <= 65536, "a slot's ring links are 16 bits");
 _Static_assert(sizeof(struct lock_owner_ent) == 16, "lock_owner_ent: 16 bytes");
 _Static_assert(sizeof(struct HandleTable) ==
                    24 + 8 * HANDLE_CLOEXEC_WORDS + 16 * PROC_LOCK_OWNER_MAX +
                    24 * PROC_HANDLE_MAX,
                "HandleTable size pinned at 8 (lock + count) + the install count "
-               "+ the held pages (padded to 8) + the cloexec bitmap + the lock owners + PROC_HANDLE_MAX * "
+               "+ the held pages + the cloexec bitmap + the lock owners + PROC_HANDLE_MAX * "
                "sizeof(Handle)");
 _Static_assert(sizeof(struct HandleTable) <= 32768,
                "the table stays one order-3 allocation");
@@ -358,7 +367,8 @@ void   handle_unreserve(struct Proc *p, hidx_t h);
 u32    handle_files_pages(struct Spoor *const *c, u32 n);
 #ifdef KERNEL_TESTS
 bool   handle_is_reserved(struct Proc *p, hidx_t h);
-// The table's count, and the same sum taken afresh from its slots.
+// The table's count, and the same sum taken afresh from its slots; UINT32_MAX
+// when a ring is not what struct Handle says.
 u32    handle_held_pages(struct Proc *p);
 u32    handle_held_recount(struct Proc *p);
 #endif // KERNEL_TESTS

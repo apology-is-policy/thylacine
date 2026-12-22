@@ -104,18 +104,24 @@ system principal.
   answer `-T_E_NOMEM` or -1 with nothing changed. `handle_install_reserved_files` installs a
   group in one hold, or none of it. `handle_install_reserved` cannot fail, so such a file
   extincts there. A dup charges nothing: its source names the file already. The fork copy
-  counts without asking, since the child has the parent's limit and a subset of its files.
+  takes the parent's count without asking, since the child has the parent's limit and files.
 - **Out.** The slot that was the last to name a file takes its pages along to
   `handle_fd_left`, which gives them back after the release. The count can run high for a
-  moment and never low. `handle_table_free` does no arithmetic: the count goes with the table.
+  moment and never low. `held_leaving` is what is being released, so that a fork taken
+  meanwhile leaves it out. `handle_table_free` does no arithmetic: the count goes with the table.
 - **A child at birth.** `sys_bump_inherit_fds` asks `handle_files_pages` against the child's
   own identity and budget, in the parent: past the fork the refusal would be an exit status.
 - **What is not counted.** A spawn's endowment, if the parent closes its handle before the
   child's thunk installs it: 16 files for each spawn, for that long. No other reference that
   is no slot keeps the memory, because `fd_close` frees it.
 
-Whether another slot names the file is a walk of the table, and only for a file that has
-pages to count. A group of n files costs n walks in one hold.
+**The rings.** The slots that name one counted file form a ring (`Handle.next`, `prev`, two
+16-bit links beside a 32-bit magic, so a slot stays 24 bytes). A slot alone in its ring is the
+last that pays. Dup, dup-over, close and the fork copy take constant time each; the copy
+carries the links over as they are, because the same numbers name the same objects. Only an
+install of a file that somebody names already walks the table to find its ring
+(`held_in_locked`). A newly made file has no descriptor anywhere (`fd_refs` is 0) and needs
+no walk: a slot's count is dropped after the slot is vacated, never before.
 
 ## Native descriptor mutation (October11)
 

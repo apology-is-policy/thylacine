@@ -4156,6 +4156,7 @@ struct test_case g_tests[] = {
     { "sys_hypha.held_memory_is_limited",                    test_sys_hypha_held_memory_is_limited,              false, NULL },
     { "sys_hypha.held_once_for_each_file",                   test_sys_hypha_held_once_for_each_file,             false, NULL },
     { "sys_hypha.held_by_every_install",                     test_sys_hypha_held_by_every_install,               false, NULL },
+    { "sys_hypha.held_until_released",                       test_sys_hypha_held_until_released,                 false, NULL },
     { "sys_hypha.held_ends_with_the_last_handle",            test_sys_hypha_held_ends_with_the_last_handle,      false, NULL },
     { "sys_hypha.held_by_a_child",                           test_sys_hypha_held_by_a_child,                     false, NULL },
     { "sys_hypha.calls_are_never_shortened",                 test_sys_hypha_calls_are_never_shortened,           false, NULL },

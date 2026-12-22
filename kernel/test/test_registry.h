@@ -2449,6 +2449,7 @@ void test_sys_hypha_refusals_publish_nothing(void);
 void test_sys_hypha_held_memory_is_limited(void);
 void test_sys_hypha_held_once_for_each_file(void);
 void test_sys_hypha_held_by_every_install(void);
+void test_sys_hypha_held_until_released(void);
 void test_sys_hypha_held_ends_with_the_last_handle(void);
 void test_sys_hypha_held_by_a_child(void);
 void test_sys_hypha_calls_are_never_shortened(void);

@@ -841,6 +841,17 @@ void test_sys_hypha_held_once_for_each_file(void) {
     int  go  = handle_replace(p, e[1], was.obj, KOBJ_SPOOR, RIGHT_READ, in[1]);
     bool goc = held_is(p, 5);                   // and that was its last name
     if (got) handle_put(&was);
+    // For a file another number names, and for the one the number names already.
+    got = handle_get(p, s[0], &was) == 0;
+    spoor_ref(in[0]);
+    int  sh  = handle_replace(p, s[0], was.obj, KOBJ_SPOOR, RIGHT_READ, in[0]);
+    bool shc = held_is(p, 4);
+    if (got) handle_put(&was);
+    if (sh != 0) spoor_clunk(in[0]);
+    spoor_ref(in[1]);
+    int  me  = handle_replace(p, e[1], in[1], KOBJ_SPOOR, RIGHT_READ, in[1]);
+    bool mec = held_is(p, 4);
+    if (me != 0) spoor_clunk(in[1]);
     if (go != 0) spoor_clunk(in[1]);
     held_proc_free(p);
 
@@ -853,6 +864,8 @@ void test_sys_hypha_held_once_for_each_file(void) {
     TEST_ASSERT(mk && sw == 0 && swc, "a swap pays for the newcomer");
     TEST_ASSERT(no == -1 && noc, "or is refused, and nothing has changed");
     TEST_ASSERT(go == 0 && goc, "and gives back what only the old file cost");
+    TEST_ASSERT(sh == 0 && shc, "a swap for a file held already costs nothing");
+    TEST_ASSERT(me == 0 && mec, "nor does one for the same file");
 }
 
 // The two installs of a file that is made elsewhere: one at a time, as a spawn's
@@ -887,6 +900,11 @@ void test_sys_hypha_held_by_every_install(void) {
     hidx_t fits  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
     bool   fitsc = held_is(p, 4);
     if (fits < 0) spoor_clunk(in[1]);
+    (void)handle_close(p, 11);
+    spoor_ref(in[1]);
+    hidx_t again  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
+    bool   againc = held_is(p, 4);
+    if (again < 0) spoor_clunk(in[1]);
     held_proc_free(p);
 
     TEST_ASSERT(grp == 0 && one, "one file at two numbers of a group costs once");
@@ -895,6 +913,62 @@ void test_sys_hypha_held_by_every_install(void) {
     TEST_ASSERT(lim == -T_E_NOMEM && limc, "a single install past the limit: ENOMEM");
     TEST_ASSERT(full == -T_E_MFILE && fullc, "into a full table: EMFILE, and nothing stays counted");
     TEST_ASSERT(fits == 9 && fitsc, "control: with a number and room it goes in");
+    TEST_ASSERT(again == 11 && againc, "and once more for nothing, at the limit");
+}
+
+// A file whose last close takes a fork while it runs: the pages are the closing
+// Proc's until the close is over, and no child's.
+static struct Proc *g_held_kid;
+static struct Proc *g_held_parent;
+static bool         g_held_in_close;
+static u32 held_dev_pages(struct Spoor *c) { (void)c; return 3; }
+static int held_dev_close(struct Spoor *c) { (void)c; return 0; }
+static int held_dev_fd_close(struct Spoor *c, bool heard) {
+    (void)c; (void)heard;
+    (void)handle_table_copy_into(g_held_kid, g_held_parent);
+    g_held_in_close = handle_held_pages(g_held_parent) == 5 &&
+                      handle_held_recount(g_held_parent) == 2 && held_is(g_held_kid, 2);
+    return 0;
+}
+static struct Dev g_held_dev = {
+    .dc         = 'h',
+    .name       = "held",
+    .close      = held_dev_close,
+    .fd_close   = held_dev_fd_close,
+    .held_pages = held_dev_pages,
+};
+
+void test_sys_hypha_held_until_released(void) {
+    struct Proc  *p = held_proc(5), *kid = held_proc(5), *kid2 = held_proc(5);
+    struct Spoor *c = spoor_alloc(&g_held_dev);
+    if (!p || !kid || !kid2 || !c) {
+        if (p) held_proc_free(p);
+        if (kid) held_proc_free(kid);
+        if (kid2) held_proc_free(kid2);
+        if (c) spoor_clunk(c);
+        TEST_ASSERT(false, "fixture");
+        return;
+    }
+    hidx_t e[2];
+    s64    rc = sys_hypha_for_proc(p, 0, 4096, e);
+    hidx_t h  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, c);
+    if (h < 0) spoor_clunk(c);
+    bool   all = held_is(p, 5);
+    g_held_kid      = kid;
+    g_held_parent   = p;
+    g_held_in_close = false;
+    (void)handle_close(p, h);
+    bool   gone = held_is(p, 2);
+    (void)handle_table_copy_into(kid2, p);
+    bool   next = held_is(kid2, 2);
+    held_proc_free(kid);
+    held_proc_free(kid2);
+    held_proc_free(p);
+
+    TEST_ASSERT(rc == 0 && h >= 0 && all, "a hypha and a file of three pages");
+    TEST_ASSERT(g_held_in_close, "while it closes the parent still pays, and a child born then does not");
+    TEST_ASSERT(gone, "then nobody does");
+    TEST_ASSERT(next, "and the next child's count is right too");
 }
 
 // The count is the handles' and not the references': a call in flight, or anything
