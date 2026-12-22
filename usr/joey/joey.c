@@ -10651,10 +10651,16 @@ static int joey_main(void) {
                             return 1;
                         }
 
-                        // (e) net-2c-2: drive the live `connect` verb on ctl (cl).
-                        //     smoltcp accepts the active-open synchronously (sets
-                        //     the tuple + SynSent before any wire reply), so the
-                        //     write returns the full count regardless of slirp.
+                        // (e) net-2c-2: `bind` takes a local end, which is then the
+                        //     conversation's whatever becomes of the dial, and
+                        //     `connect` dials from it. The write of a dial is answered
+                        //     at once, before any reply from the wire.
+                        static const char bind[] = "bind 10.0.2.15!0";
+                        if (t_write(cl, bind, sizeof(bind) - 1) !=
+                            (long)(sizeof(bind) - 1)) {
+                            t_putstr("joey: net-2c-2 PROBE ctl bind write FAILED\n");
+                            return 1;
+                        }
                         static const char dial[] = "connect 10.0.2.2!9";
                         long wl = t_write(cl, dial, sizeof(dial) - 1);
                         if (wl != (long)(sizeof(dial) - 1)) {
@@ -10662,27 +10668,27 @@ static int joey_main(void) {
                             return 1;
                         }
 
-                        // (f) `remote` reports the dialed target -- netd records
-                        //     it at connect, so this is deterministic and peer-
-                        //     independent (it does not depend on slirp replying).
+                        // (f) `remote` is empty until the connection stands, which
+                        //     nobody at port 9 makes it do; were somebody there, it
+                        //     would name the target (NET-DESIGN 3.6).
                         unsigned char eb[64];
                         long rf = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/0/remote",
                                          17, T_OREAD);
                         long rl = (rf >= 0) ? t_read(rf, eb, sizeof(eb)) : -1;
                         if (rf >= 0) (void)t_close(rf);
-                        if (rl <= 0 || !mem_contains(eb, (size_t)rl, "10.0.2.2!9", 10)) {
-                            t_putstr("joey: net-2c-2 PROBE remote != 10.0.2.2!9 FAILED\n");
+                        if (rl < 0 || (rl > 0 && !mem_contains(eb, (size_t)rl, "10.0.2.2!9", 10))) {
+                            t_putstr("joey: net-2c-2 PROBE remote of a dial FAILED\n");
                             return 1;
                         }
 
-                        // (g) `local` reports the source address + ephemeral port
-                        //     connect() assigned via the live iface -- proving the
-                        //     smoltcp stack folded into the connection table.
+                        // (g) `local` reports the leased address and the port that
+                        //     bind found.
                         long lf = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/0/local",
                                          16, T_OREAD);
                         long ll = (lf >= 0) ? t_read(lf, eb, sizeof(eb)) : -1;
                         if (lf >= 0) (void)t_close(lf);
-                        if (ll <= 0 || !mem_contains(eb, (size_t)ll, "10.0.2.15!", 10)) {
+                        if (ll <= 10 || !mem_contains(eb, (size_t)ll, "10.0.2.15!", 10) ||
+                            mem_contains(eb, (size_t)ll, "!0", 2)) {
                             t_putstr("joey: net-2c-2 PROBE local != 10.0.2.15! FAILED\n");
                             return 1;
                         }
