@@ -103,7 +103,9 @@ object, and answers `-T_E_FAULT`: the group is gone.
 
 ## Performance
 
-Not measured. An offer allocates its record and one entry for each file, most of which go back
+One close that ends the offers of 31,775 files took 9.2 ms (2026-12-22, once, a guest of four CPUs
+on the Mac under HVF with a second guest beside it). It yields on the way. Offer and claim are not
+measured. An offer allocates its record and one entry for each file, most of which go back
 at once. A claim walks the claimer's table once, whatever the size of the group, with both locks
 held. Finding a number walks the queue, oldest first.
 
