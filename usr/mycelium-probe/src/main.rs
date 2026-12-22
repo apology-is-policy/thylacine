@@ -1,4 +1,4 @@
-// /mycelium-probe -- a parent and a confined child over a hypha, from EL0
+// /mycelium-probe -- a parent and a confined child over a channel, from EL0
 // (docs/BROWSER-IPC-DESIGN.md sections 4 to 6 and 10). The kernel's own tests cover the
 // calls one by one; here two real programs use them through libthyla-rs, as `view` and
 // its decoder do. joey runs it at boot.
@@ -19,7 +19,7 @@ use libthyla_rs::env;
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::File;
 use libthyla_rs::handle::Rights;
-use libthyla_rs::mycelium::{hypha, Accept, Claimed, Hypha, Waterhole};
+use libthyla_rs::mycelium::{channel, Accept, Channel, Claimed, Memory};
 use libthyla_rs::notes::{self, NoteTarget};
 use libthyla_rs::poll::AsFd;
 use libthyla_rs::process::{Child, Command, Stdio};
@@ -52,12 +52,12 @@ fn byte(at: u64) -> u8 {
     (at * 7 + (at >> 8)) as u8
 }
 
-fn fill(w: &Waterhole, size: u64) -> Result<(), Error> {
+fn fill(w: &Memory, size: u64) -> Result<(), Error> {
     let all: vec::Vec<u8> = (0..size).map(byte).collect();
     w.write_at(&all, 0)
 }
 
-fn holds(w: &Waterhole, size: u64) -> bool {
+fn holds(w: &Memory, size: u64) -> bool {
     let mut all = vec![0u8; size as usize];
     w.read_at(&mut all, 0).is_ok() && (0..size).zip(&all).all(|(at, b)| byte(at) == *b)
 }
@@ -70,7 +70,7 @@ extern "C" fn second_thread(_: u64) -> ! {
     }
 }
 
-fn reached(given: &Waterhole, end: &Hypha) -> u32 {
+fn reached(given: &Memory, end: &Channel) -> u32 {
     let mut could = 0;
     let mut note = |what: u32, yes: bool| could |= if yes { what } else { 0 };
     note(A_PATH, File::open("/bin/hello").is_ok());
@@ -82,16 +82,16 @@ fn reached(given: &Waterhole, end: &Hypha) -> u32 {
     // SAFETY: the stack is this thread's alone and is never freed; it only sleeps.
     note(A_THREAD, unsafe { thread::spawn_raw(second_thread as *const () as u64, top, 0, 0) }.is_ok());
     core::mem::forget(stack);
-    note(MEMORY, Waterhole::new(OVER_BUDGET).is_ok());
+    note(MEMORY, Memory::new(OVER_BUDGET).is_ok());
     note(WRITE_WHAT_IT_READS, given.write_at(&[0], 0).is_ok());
     note(PASS_ON_WHAT_IT_READS, end.offer(&[(given, Rights::READ)]).is_ok());
     note(LOST_WHAT_IT_READS, given.size() != Ok(GIVEN) || !holds(given, GIVEN));
     could
 }
 
-/// Offer a waterhole and say so: what could be reached, then the offer's number.
-fn answer(given: &Waterhole, end: &Hypha) -> Result<(), Error> {
-    let made = Waterhole::new(MADE)?;
+/// Offer some memory and say so: what could be reached, then the offer's number.
+fn answer(given: &Memory, end: &Channel) -> Result<(), Error> {
+    let made = Memory::new(MADE)?;
     fill(&made, MADE)?;
     let could = reached(given, end);
     let number = end.offer(&[(&made, Rights::READ)])?;
@@ -103,7 +103,7 @@ fn answer(given: &Waterhole, end: &Hypha) -> Result<(), Error> {
 
 fn child(mode: &str) -> i64 {
     // SAFETY: `start` gives these two, and nothing else here closes them.
-    let (given, end) = unsafe { (Waterhole::from_raw_fd(0, Rights::READ), Hypha::from_raw_fd(3, RW)) };
+    let (given, end) = unsafe { (Memory::from_raw_fd(0, Rights::READ), Channel::from_raw_fd(3, RW)) };
     if answer(&given, &end).is_err() {
         return 1;
     }
@@ -121,22 +121,20 @@ fn child(mode: &str) -> i64 {
 
 // ---- the parent ----
 
-fn start(mode: &str, confined: bool) -> Result<(Child, Hypha), Error> {
-    let given = Waterhole::new(GIVEN)?;
+fn start(mode: &str, confined: bool) -> Result<(Child, Channel), Error> {
+    let given = Memory::new(GIVEN)?;
     fill(&given, GIVEN)?;
-    let (mine, its) = hypha(4096)?;
+    let (mine, its) = channel(4096)?;
     let its = its.share(RW)?;
     let mut c = Command::new(PROBE);
     c.arg(mode).stdin(Stdio::File(given.share(Rights::READ)?.into_file())).inherit_fd(its.as_raw_fd());
     if confined {
         c.no_root().caps(0).env_clear().thread_budget(1).page_budget(BUDGET_PAGES);
-    } else {
-        c.env("MYCELIUM", "1");
     }
     Ok((c.spawn()?, mine))
 }
 
-fn listen(end: &Hypha) -> Option<(u32, u64)> {
+fn listen(end: &Channel) -> Option<(u32, u64)> {
     let mut m = [0u8; 64];
     if end.receive(&mut m) != Ok(12) {
         return None;
@@ -151,15 +149,15 @@ fn reaches(confined: bool, expected: u32) -> Result<(), &'static str> {
         println!("mycelium-probe: confined={} reached {:#x}, not {:#x}", confined, could, expected);
         return Err("a child reached what it should not, or not what it should");
     }
-    let claim = |rights, size| end.claim(number, &[Accept::waterhole(rights, size)]);
+    let claim = |rights, size| end.claim(number, &[Accept::memory(rights, size)]);
     if claim(Rights::READ, MADE - 1).err() != Some(Error::InvalidArgument)
         || claim(RW, MADE).err() != Some(Error::InvalidArgument)
-        || end.claim(number, &[Accept::hypha(Rights::READ, MADE)]).err() != Some(Error::InvalidArgument)
+        || end.claim(number, &[Accept::channel(Rights::READ, MADE)]).err() != Some(Error::InvalidArgument)
     {
         return Err("a claim took what it did not accept");
     }
     let got = claim(Rights::READ, MADE).map_err(|_| "a good claim failed")?;
-    let [Claimed::Waterhole(w, size)] = &got[..] else {
+    let [Claimed::Memory(w, size)] = &got[..] else {
         return Err("the claim gave something else");
     };
     if *size != MADE || !holds(w, MADE) || w.write_at(&[0], 0).is_ok() {
@@ -179,22 +177,46 @@ fn reaches(confined: bool, expected: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A message and its files in one call each way, and what is left when either is refused.
+fn with_files(a: &Channel, b: &Channel) -> Result<bool, Error> {
+    let w = Memory::new(GIVEN)?;
+    fill(&w, GIVEN)?;
+    let read = [Accept::memory(Rights::READ, GIVEN)];
+    a.send_with(b"have this", &[(&w, Rights::READ)])?;
+    let Some((message, files)) = b.receive_with(&read)? else { return Ok(false) };
+    let good = message == b"have this"
+        && matches!(&files[..], [Claimed::Memory(m, GIVEN)] if holds(m, GIVEN));
+    // Too long to send, then not what is accepted, then no number: the offer of each is gone.
+    let first = a.offer(&[(&w, RW)])?;
+    let long = a.send_with(&[0; 2041], &[(&w, RW)]).is_err();
+    a.send_with(b"more", &[(&w, Rights::READ)])?;
+    let more = matches!(b.receive_with(&[Accept::memory(RW, GIVEN)]), Err(Error::InvalidArgument));
+    a.send(b"short")?;
+    let short = matches!(b.receive_with(&read), Err(Error::OutOfRange));
+    let gone = (first + 1..first + 3).all(|n| b.drop_offer(n) == Err(Error::NotFound));
+    a.drop_offer(first)?;
+    Ok(good && long && more && short && gone)
+}
+
 fn messages() -> Result<(), Error> {
-    let (a, b) = hypha(4096)?;
+    let (a, b) = channel(4096)?;
     a.send(b"first")?;
     a.send(b"second")?;
     let mut buf = [0u8; 16];
     let parts = [b.receive(&mut buf[..3])?, b.receive(&mut buf[3..])?];
     let whole = &buf[..5] == b"first" && parts == [3, 2] && b.receive(&mut buf)? == 6;
-    let empty = a.send(b"") == Err(Error::InvalidArgument) && a.send(&[0; 2049]).is_err();
+    let empty = a.send(b"") == Err(Error::InvalidArgument)
+        && a.send(&[0; 2049]).is_err()
+        && b.receive(&mut []) == Err(Error::InvalidArgument);
+    let together = with_files(&a, &b)?;
     // An offer that its maker drops, and one that ends with the receiving end.
-    let w = Waterhole::new(1)?;
+    let w = Memory::new(1)?;
     let n = a.offer(&[(&w, RW), (&b, RW)])?;
     a.drop_offer(n)?;
     let gone = b.drop_offer(n) == Err(Error::NotFound);
     drop(b);
     let closed = a.receive(&mut buf)? == 0 && a.offer(&[(&w, RW)]) == Err(Error::BrokenPipe);
-    if whole && empty && gone && closed { Ok(()) } else { Err(Error::Io) }
+    if whole && empty && together && gone && closed { Ok(()) } else { Err(Error::Io) }
 }
 
 fn run() -> Result<(), &'static str> {
@@ -206,7 +228,7 @@ fn run() -> Result<(), &'static str> {
     let (mut c, end) = start("leave", true).map_err(|_| "a child does not start")?;
     let _ = c.wait();
     let (_, number) = listen(&end).ok_or("the last message is gone")?;
-    if end.claim(number, &[Accept::waterhole(Rights::READ, MADE)]).err() != Some(Error::NotFound) {
+    if end.claim(number, &[Accept::memory(Rights::READ, MADE)]).err() != Some(Error::NotFound) {
         return Err("an offer outlived its maker");
     }
 
@@ -220,9 +242,25 @@ fn run() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The children inherit this process's environment, so it has to have one: joey's is empty.
+fn with_an_environment() -> i64 {
+    let again = Command::new(PROBE).arg("run").env("MYCELIUM", "1").spawn();
+    match again.and_then(|mut c| c.wait()) {
+        Ok(status) => status.code().unwrap_or(1) as i64,
+        Err(_) => {
+            println!("mycelium-probe: FAIL: it cannot start itself");
+            1
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    if let Some(mode) = env::args().get_str(1) {
+    let mode = env::args().get_str(1);
+    if mode.is_none() {
+        return with_an_environment();
+    }
+    if let Some(mode) = mode.filter(|m| *m != "run") {
         let status = child(mode);
         // The second thread of the plain child sleeps on.
         unsafe { t_exits(status) }

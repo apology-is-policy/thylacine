@@ -26,13 +26,13 @@ use libthyla_rs::err::Error;
 use libthyla_rs::fs::File;
 use libthyla_rs::handle::Rights;
 use libthyla_rs::io;
-use libthyla_rs::mycelium::{hypha, Accept, Claimed, Hypha, Waterhole};
+use libthyla_rs::mycelium::{channel, Accept, Channel, Claimed, Memory};
 use libthyla_rs::notes::{self, NoteTarget};
 use libthyla_rs::poll::{AsFd, PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::{t_close, t_open, t_read, t_write, T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT};
 
-use view::{fit, sniff, Answer, Kind, Raster, ANSWER_MAX, DECODER_PAGES, NOT_A_PICTURE, READ_CAP};
+use view::{fit, sniff, Answer, Kind, Raster, ANSWER_MAX, DECODER_PAGES, DECODER_PAGES_LEAST, NOT_A_PICTURE, READ_CAP};
 
 const USAGE: &str = "usage: view [--check | --embed] <file | ->\n";
 
@@ -152,10 +152,10 @@ const DECODER: &str = "/bin/view-decode";
 /// lantern gives up on `view` itself after 30, and would leave the decoder running.
 const DECODER_LIMIT_MS: u32 = 20_000;
 
-/// Start the decoder with the picture, to read, and its end of the hypha: no root, no
+/// Start the decoder with the picture, to read, and its end of the channel: no root, no
 /// capabilities, one thread, and none of the environment, which holds the pane's address.
 /// The picture is also its output and its errors, so that anything it prints goes nowhere.
-fn start_decoder(picture: &Waterhole, end: &Hypha) -> Result<Child, Error> {
+fn start_decoder(picture: &Memory, end: &Channel) -> Result<Child, Error> {
     let input = || -> Result<Stdio, Error> { Ok(Stdio::File(picture.share(Rights::READ)?.into_file())) };
     let start = |pages: u32| -> Result<Child, Error> {
         let end = end.share(Rights::READ | Rights::WRITE)?;
@@ -171,17 +171,22 @@ fn start_decoder(picture: &Waterhole, end: &Hypha) -> Result<Child, Error> {
             .inherit_fd(end.as_raw_fd())
             .spawn()
     };
-    match start(DECODER_PAGES) {
-        // A `view` that may use less than that cannot give it: then as much as `view`.
-        Err(Error::Io) => start(0),
-        r => r,
+    // A `view` that may use less than that cannot give it, and is told so in no other way
+    // than by a spawn that fails. Never without a budget: a failure can also mean that
+    // memory is short.
+    let mut pages = DECODER_PAGES;
+    loop {
+        match start(pages) {
+            Err(Error::Io) if pages / 2 >= DECODER_PAGES_LEAST => pages /= 2,
+            r => return r,
+        }
     }
 }
 
 /// Wait for the decoder's answer and copy the raster out. The picture may have taken the
 /// decoder over, so everything it says is checked, and the pixels are copied because it
 /// can still write them.
-fn take_raster(end: &Hypha) -> Result<Raster, String> {
+fn take_raster(end: &Channel) -> Result<Raster, String> {
     let mut set = PollSet::new();
     set.add(end, PollEvents::READ);
     let ready = set
@@ -203,9 +208,9 @@ fn take_raster(end: &Hypha) -> Result<Raster, String> {
     };
     let size = w as u64 * h as u64 * 4;
     let claimed = end
-        .claim(offer, &[Accept::waterhole(Rights::READ, size)])
+        .claim(offer, &[Accept::memory(Rights::READ, size)])
         .map_err(|e| format!("the decoder's pixels were not to be had: {}", e))?;
-    let [Claimed::Waterhole(pixels, there)] = &claimed[..] else {
+    let [Claimed::Memory(pixels, there)] = &claimed[..] else {
         return Err(String::from("the decoder gave no pixels"));
     };
     if *there != size {
@@ -226,10 +231,10 @@ fn take_raster(end: &Hypha) -> Result<Raster, String> {
 /// Decode a picture, in a process of its own.
 fn decode(bytes: Vec<u8>) -> Result<Raster, String> {
     let failed = |e: Error| format!("cannot start the decoder: {}", e);
-    let picture = Waterhole::new(bytes.len() as u64).map_err(failed)?;
+    let picture = Memory::new(bytes.len() as u64).map_err(failed)?;
     picture.write_at(&bytes, 0).map_err(failed)?;
     drop(bytes);
-    let (mine, its) = hypha(4096).map_err(failed)?;
+    let (mine, its) = channel(4096).map_err(failed)?;
     let mut child = start_decoder(&picture, &its).map_err(failed)?;
     // So that a decoder that dies is heard to.
     drop(its);

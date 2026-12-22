@@ -116,6 +116,9 @@ programs over a hypha, with messages, a claim that is refused in three ways and 
 offer that ended with its maker, and a child that is ended. It starts the child plain and
 confined (no root, no capabilities, no environment, one thread, a page budget) and has it report
 what it could reach: everything, and nothing.
+The probe starts itself once with a variable in its environment, so that the confined
+child has something to be without, and also sends files with the library's combined calls,
+where a refusal on either side must leave no offer behind.
 
 ## Seams
 

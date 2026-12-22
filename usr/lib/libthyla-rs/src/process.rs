@@ -542,7 +542,7 @@ impl Command {
     }
 
     /// Let the child have at most `pages` pages of its own memory, 4 KiB each, and hold
-    /// no more than that in waterholes and hyphae; 0, the default, is as much as this
+    /// no more than that in shared memory and channels; 0, the default, is as much as this
     /// process. Its children cannot have more either. Asking for more than this process
     /// has takes an authority few programs hold; without it `spawn` fails with `Io`.
     #[inline]

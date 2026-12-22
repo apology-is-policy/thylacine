@@ -80,6 +80,10 @@ pub const VIEW_MAX_PIXELS: u64 = 3 * 1024 * 1024;
 /// rest of the program.
 pub const DECODER_PAGES: u32 = ((32 * VIEW_MAX_PIXELS + 2 * READ_CAP as u64 + (16 << 20)) >> 12) as u32;
 
+/// The least it is started with, when `view` itself may use less than twice this: enough
+/// for the pictures a small pane shows.
+pub const DECODER_PAGES_LEAST: u32 = DECODER_PAGES / 8;
+
 /// Decode a picture within `view`'s budget, which is checked from the headers first.
 pub fn decode(bytes: &[u8]) -> Result<Raster, String> {
     match sniff(bytes) {
@@ -165,17 +169,47 @@ impl Answer {
     }
 }
 
-/// Read a PNG's pixel dimensions from its headers WITHOUT decoding the image.
+/// A PNG chunk is its length, its type, the data and a checksum.
+const CHUNK_HEAD: usize = 8;
+const CHUNK_REST: usize = 12;
+
+/// Read a PNG's pixel dimensions from its first chunk, WITHOUT decoding the image.
 /// Callers use this to reject an over-budget image (a clean error) BEFORE the
 /// full decode, whose peak working set (samples + argb + the compressed input)
 /// is several times the pixel count, and the heap grows to hold it: the
-/// caller's budget is the only bound. Cheap: parses only the IHDR.
+/// caller's budget is the only bound. The decoder's own header pass will not do: it
+/// goes through every chunk up to the pixels, and unpacks the compressed ones.
 pub fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
-    use zune_png::PngDecoder;
-    let mut dec = PngDecoder::new(bytes);
-    dec.decode_headers().map_err(|_| "png: malformed headers")?;
-    let (w, h) = dec.get_dimensions().ok_or("png: no dimensions")?;
-    Ok((w as u32, h as u32))
+    const HEAD: &[u8; CHUNK_HEAD] = b"\0\0\0\x0dIHDR";
+    let bad = "png: malformed headers";
+    let head = bytes.strip_prefix(&PNG_MAGIC).and_then(|b| b.strip_prefix(HEAD)).ok_or(bad)?;
+    let (w, rest) = head.split_first_chunk::<4>().ok_or(bad)?;
+    let (h, _) = rest.split_first_chunk::<4>().ok_or(bad)?;
+    match (u32::from_be_bytes(*w), u32::from_be_bytes(*h)) {
+        (0, _) | (_, 0) => Err(bad),
+        size => Ok(size),
+    }
+}
+
+/// The PNG without its compressed side data (a colour profile, compressed text), which
+/// the decoder would unpack, to a gigabyte if it says so, and nothing here uses. None
+/// when it has none.
+fn without_compressed_extras(png: &[u8]) -> Option<Vec<u8>> {
+    let extra = |kind: &[u8]| matches!(kind, b"iCCP" | b"zTXt" | b"iTXt");
+    let mut kept: Option<Vec<u8>> = None;
+    let mut at = PNG_MAGIC.len();
+    while let Some(head) = png.get(at..).and_then(|b| b.first_chunk::<CHUNK_HEAD>()) {
+        let data = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        // A length past the end is the decoder's to refuse.
+        let end = at.saturating_add(CHUNK_REST).saturating_add(data).min(png.len());
+        if extra(&head[4..]) {
+            kept.get_or_insert_with(|| png[..at].to_vec());
+        } else if let Some(k) = &mut kept {
+            k.extend_from_slice(&png[at..end]);
+        }
+        at = end;
+    }
+    kept
 }
 
 /// Does an image of `w x h` fit a decode budget of `max` pixels? The budget is
@@ -283,7 +317,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<Raster, &'static str> {
     // no 16-bit copy reaches this function. The decode's peak is zune's; the
     // callers' pixel budgets bound it (view's main.rs states it per format).
     let opts = DecoderOptions::default().png_set_strip_to_8bit(true);
-    let mut dec = PngDecoder::new_with_options(bytes, opts);
+    let kept = without_compressed_extras(bytes);
+    let mut dec = PngDecoder::new_with_options(kept.as_deref().unwrap_or(bytes), opts);
     dec.decode_headers().map_err(|_| "png: malformed headers")?;
     let (w, h) = dec.get_dimensions().ok_or("png: no dimensions")?;
     let cs = dec.get_colorspace().ok_or("png: unknown colorspace")?;
@@ -547,6 +582,55 @@ mod tests {
         assert_eq!(png_dimensions(include_bytes!("testdata/2x2.png")).unwrap(), (2, 2));
         assert_eq!(png_dimensions(include_bytes!("../testdata/test.png")).unwrap(), (640, 400));
         assert!(png_dimensions(b"not a png").is_err());
+        let png = include_bytes!("testdata/2x2.png");
+        for cut in 0..24 {
+            assert!(png_dimensions(&png[..cut]).is_err(), "cut at {}", cut);
+        }
+        let mut flat = png.to_vec();
+        flat[23] = 0;
+        assert!(png_dimensions(&flat).is_err(), "no height");
+    }
+
+    // A chunk as the decoder wants it, with its checksum.
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut c = (data.len() as u32).to_be_bytes().to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(data);
+        let crc = c[4..].iter().fold(!0u32, |mut r, &b| {
+            r ^= b as u32;
+            for _ in 0..8 {
+                r = if r & 1 != 0 { r >> 1 ^ 0xEDB8_8320 } else { r >> 1 };
+            }
+            r
+        });
+        c.extend_from_slice(&(!crc).to_be_bytes());
+        c
+    }
+
+    #[test]
+    fn compressed_side_data_never_reaches_the_decoder() {
+        let png = include_bytes!("testdata/2x2.png");
+        assert_eq!(without_compressed_extras(png), None, "nothing to take out, nothing copied");
+        // After the first chunk, and again before the last one.
+        let (first, last) = (8 + 25, png.len() - 12);
+        let mut fat = png[..first].to_vec();
+        fat.extend(chunk(b"iCCP", b"p\0\0not a stream"));
+        fat.extend(chunk(b"tEXt", b"kept\0as it is"));
+        fat.extend(chunk(b"zTXt", b"k\0\0nor this"));
+        fat.extend_from_slice(&png[first..last]);
+        fat.extend(chunk(b"iTXt", b"k\0\x01\0\0\0nor this"));
+        fat.extend_from_slice(&png[last..]);
+        let thin = without_compressed_extras(&fat).expect("three to take out");
+        let mut wanted = png[..first].to_vec();
+        wanted.extend(chunk(b"tEXt", b"kept\0as it is"));
+        wanted.extend_from_slice(&png[first..]);
+        assert_eq!(thin, wanted);
+        assert_eq!(decode_png(&fat).expect("decode").argb, decode_png(png).expect("decode").argb);
+        // A chunk that says it is longer than the file.
+        let mut long = png[..first].to_vec();
+        long.extend_from_slice(b"\xff\xff\xff\xffiCCPx");
+        assert_eq!(without_compressed_extras(&long).as_deref(), Some(&png[..first]));
+        assert!(decode_png(&long).is_err());
     }
 
     #[test]

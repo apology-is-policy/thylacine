@@ -1,15 +1,16 @@
 // libthyla-rs::mycelium -- how processes that were given a connection talk
 // (docs/BROWSER-IPC-DESIGN.md, ARCH 18.6).
 //
-// A hypha carries whole messages both ways between its two ends. A waterhole is a
-// block of memory that is an open file. Both cross to the holder of the other end by
-// offer and claim: the offer answers a number, a message carries it, and the claim
-// says what is accepted before anything is taken.
+// A channel carries whole messages both ways between its two ends; the kernel calls it a
+// hypha. A `Memory` is a block of memory that is an open file, a waterhole there. Both
+// cross to the holder of a channel's other end by offer and claim: the offer answers a
+// number, a message carries it, and the claim says what is accepted before anything is
+// taken. `send_with` and `receive_with` are the three steps in one call each.
 //
 // What an end's holder must expect from a hostile one is section 8 of the design. In
 // short: check what a message says, claim with the largest size you can afford, and
-// copy out of a waterhole whatever you are going to interpret, because the other
-// side may still be writing it.
+// copy out of a `Memory` whatever you are going to interpret, because the other side may
+// still be writing it.
 
 use crate::err::{Error, Result};
 use crate::fs::File;
@@ -33,34 +34,37 @@ fn narrowed(from: &Handle, rights: Rights) -> Result<Handle> {
     owned(unsafe { t_dup(from.raw() as i64, rights.bits()) }, rights)
 }
 
-/// One end of a hypha.
-pub struct Hypha {
+/// One end of a channel.
+pub struct Channel {
     handle: Handle,
 }
 
-/// A new hypha's two ends. `queue_bytes` is what waits in each direction, 4 to 256 KiB,
+/// The number of an offer, in front of a message that `send_with` sent.
+const OFFER_BYTES: usize = 8;
+
+/// A new channel's two ends. `queue_bytes` is what waits in each direction, 4 to 256 KiB,
 /// or 0 for 64 KiB; the largest message is half of it, at most 32 KiB. A child
 /// has an end only if `Command` gives it one.
-pub fn hypha(queue_bytes: u64) -> Result<(Hypha, Hypha)> {
+pub fn channel(queue_bytes: u64) -> Result<(Channel, Channel)> {
     // SAFETY: no memory is passed.
     let (a, b) = unsafe { t_hypha(0, queue_bytes) };
-    let a = Hypha { handle: owned(a, NEW_RIGHTS)? };
-    Ok((a, Hypha { handle: owned(b, NEW_RIGHTS)? }))
+    let a = Channel { handle: owned(a, NEW_RIGHTS)? };
+    Ok((a, Channel { handle: owned(b, NEW_RIGHTS)? }))
 }
 
-impl Hypha {
+impl Channel {
     /// Adopt an end this process was started with.
     ///
     /// # Safety
     /// `fd` must be a handle index that nothing else in this process closes.
-    pub unsafe fn from_raw_fd(fd: i32, rights: Rights) -> Hypha {
-        Hypha { handle: Handle::from_raw(fd, rights) }
+    pub unsafe fn from_raw_fd(fd: i32, rights: Rights) -> Channel {
+        Channel { handle: Handle::from_raw(fd, rights) }
     }
 
     /// Another handle to this end, with `rights` out of the ones this has. The end
     /// closes when the last handle to it does.
-    pub fn share(&self, rights: Rights) -> Result<Hypha> {
-        Ok(Hypha { handle: narrowed(&self.handle, rights)? })
+    pub fn share(&self, rights: Rights) -> Result<Channel> {
+        Ok(Channel { handle: narrowed(&self.handle, rights)? })
     }
 
     /// Send one message, whole or not at all. An empty one cannot be sent
@@ -78,8 +82,12 @@ impl Hypha {
     }
 
     /// Wait for one message, or the part of it that `buf` holds; the next call continues
-    /// with the rest. 0: the other end is closed and everything it sent has been read.
+    /// with the rest. 0: the other end is closed and everything it sent has been read. An
+    /// empty `buf` is `InvalidArgument`: its 0 would read as the end.
     pub fn receive(&self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
         // SAFETY: `buf` is writable for its length.
         let rc = unsafe { t_read(self.handle.raw() as i64, buf.as_mut_ptr(), buf.len()) };
         Error::from_syscall_return(rc).map(|n| n as usize)
@@ -114,8 +122,8 @@ impl Hypha {
         for (f, a) in list.iter().zip(accept) {
             let handle = Handle::from_raw(f.fd, Rights::from_bits(a.0.rights));
             got.push(match f.kinds {
-                T_OFFER_HYPHA => Claimed::Hypha(Hypha { handle }),
-                _ => Claimed::Waterhole(Waterhole { handle }, f.size),
+                T_OFFER_HYPHA => Claimed::Channel(Channel { handle }),
+                _ => Claimed::Memory(Memory { handle }, f.size),
             });
         }
         Ok(got)
@@ -130,55 +138,93 @@ impl Hypha {
         };
         Error::from_syscall_return(rc).map(|_| ())
     }
+
+    /// Offer `files` and send `message` with the number in front, which `receive_with`
+    /// expects there, so `message` has to be 8 bytes shorter than the largest. One that
+    /// cannot be sent takes its offer back.
+    pub fn send_with(&self, message: &[u8], files: &[(&dyn AsFd, Rights)]) -> Result<()> {
+        let mut m = Vec::new();
+        m.try_reserve_exact(OFFER_BYTES + message.len()).map_err(|_| Error::NoMemory)?;
+        let number = self.offer(files)?;
+        m.extend_from_slice(&number.to_le_bytes());
+        m.extend_from_slice(message);
+        self.send(&m).inspect_err(|_| {
+            let _ = self.drop_offer(number);
+        })
+    }
+
+    /// Wait for one message of `send_with`, whole, and claim what came with it. None: the
+    /// other end is closed. When the files are not what `accept` says they are dropped,
+    /// because nobody else knows their number, and the message is lost with them.
+    /// `OutOfRange`: there are more files or fewer, or the message has no number at all.
+    pub fn receive_with(&self, accept: &[Accept]) -> Result<Option<(Vec<u8>, Vec<Claimed>)>> {
+        // The block size of an end is its largest message.
+        let most = crate::fs::metadata::fstat_fd(self.handle.raw())?.blksize() as usize;
+        let mut m = Vec::new();
+        m.try_reserve_exact(most).map_err(|_| Error::NoMemory)?;
+        m.resize(most, 0);
+        let n = self.receive(&mut m)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        m.truncate(n);
+        let number = m.first_chunk::<OFFER_BYTES>().ok_or(Error::OutOfRange)?;
+        let number = u64::from_le_bytes(*number);
+        let files = self.claim(number, accept).inspect_err(|_| {
+            let _ = self.drop_offer(number);
+        })?;
+        m.drain(..OFFER_BYTES);
+        Ok(Some((m, files)))
+    }
 }
 
-/// What one file of an offer may be, for `Hypha::claim`.
+/// What one file of an offer may be, for `Channel::claim`.
 #[derive(Clone, Copy)]
 pub struct Accept(TClaimFile);
 
 impl Accept {
-    /// A waterhole of at most `size` bytes.
-    pub fn waterhole(rights: Rights, size: u64) -> Accept {
+    /// Memory of at most `size` bytes.
+    pub fn memory(rights: Rights, size: u64) -> Accept {
         Accept(TClaimFile { kinds: T_OFFER_WATERHOLE, rights: rights.bits(), size, ..Default::default() })
     }
 
     /// An end whose queue, the one it reads from, is at most `queue_bytes`.
-    pub fn hypha(rights: Rights, queue_bytes: u64) -> Accept {
+    pub fn channel(rights: Rights, queue_bytes: u64) -> Accept {
         Accept(TClaimFile { kinds: T_OFFER_HYPHA, rights: rights.bits(), size: queue_bytes, ..Default::default() })
     }
 }
 
 /// A claimed file.
 pub enum Claimed {
-    Hypha(Hypha),
+    Channel(Channel),
     /// With its size in bytes.
-    Waterhole(Waterhole, u64),
+    Memory(Memory, u64),
 }
 
 /// A block of memory that is an open file. Its size never changes once it has one.
-pub struct Waterhole {
+pub struct Memory {
     handle: Handle,
 }
 
-impl Waterhole {
+impl Memory {
     /// `size` bytes, all there and zeroed; at most 128 MiB, and what this process may hold.
-    pub fn new(size: u64) -> Result<Waterhole> {
+    pub fn new(size: u64) -> Result<Memory> {
         // SAFETY: no memory is passed.
         let rc = unsafe { t_waterhole(size, 0) };
-        Ok(Waterhole { handle: owned(rc, NEW_RIGHTS)? })
+        Ok(Memory { handle: owned(rc, NEW_RIGHTS)? })
     }
 
-    /// Adopt a waterhole this process was started with.
+    /// Adopt a memory this process was started with.
     ///
     /// # Safety
     /// `fd` must be a handle index that nothing else in this process closes.
-    pub unsafe fn from_raw_fd(fd: i32, rights: Rights) -> Waterhole {
-        Waterhole { handle: Handle::from_raw(fd, rights) }
+    pub unsafe fn from_raw_fd(fd: i32, rights: Rights) -> Memory {
+        Memory { handle: Handle::from_raw(fd, rights) }
     }
 
     /// Another handle to the same memory, with `rights` out of the ones this has.
-    pub fn share(&self, rights: Rights) -> Result<Waterhole> {
-        Ok(Waterhole { handle: narrowed(&self.handle, rights)? })
+    pub fn share(&self, rights: Rights) -> Result<Memory> {
+        Ok(Memory { handle: narrowed(&self.handle, rights)? })
     }
 
     pub fn size(&self) -> Result<u64> {
@@ -225,13 +271,13 @@ impl Waterhole {
     }
 }
 
-impl AsFd for Hypha {
+impl AsFd for Channel {
     fn as_raw_fd(&self) -> i32 {
         self.handle.raw()
     }
 }
 
-impl AsFd for Waterhole {
+impl AsFd for Memory {
     fn as_raw_fd(&self) -> i32 {
         self.handle.raw()
     }

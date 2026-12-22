@@ -1,7 +1,7 @@
 // view-decode -- turns one picture into pixels for `view` (docs/BROWSER-IPC-DESIGN.md
 // 10.1). A picture can come from anywhere, and a decoder it takes over can do what its
 // process can. So this one is born with no root, no capabilities and an empty
-// environment, and holds the picture, to read, and one end of a hypha. It answers with one
+// environment, and holds the picture, to read, and one end of a channel. It answers with one
 // message, offers the pixels there, and stays until `view` has taken them.
 
 #![no_std]
@@ -18,11 +18,11 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use libthyla_rs::eprintln;
 use libthyla_rs::handle::Rights;
-use libthyla_rs::mycelium::{Hypha, Waterhole};
+use libthyla_rs::mycelium::{Channel, Memory};
 
 use view::{decode, Answer, Raster, READ_CAP};
 
-fn picture_raster(picture: &Waterhole) -> Result<Raster, String> {
+fn picture_raster(picture: &Memory) -> Result<Raster, String> {
     let unread = |e| format!("cannot read: {}", e);
     let size = picture.size().map_err(unread)?;
     if size > READ_CAP as u64 {
@@ -33,9 +33,9 @@ fn picture_raster(picture: &Waterhole) -> Result<Raster, String> {
     decode(&bytes)
 }
 
-/// The raster in a waterhole of its own, offered to `view` for reading.
-fn offer(end: &Hypha, r: &Raster) -> libthyla_rs::err::Result<Answer> {
-    let pixels = Waterhole::new(r.argb.len() as u64 * 4)?;
+/// The raster in memory of its own, offered to `view` for reading.
+fn offer(end: &Channel, r: &Raster) -> libthyla_rs::err::Result<Answer> {
+    let pixels = Memory::new(r.argb.len() as u64 * 4)?;
     let mut chunk = vec![0u8; 64 * 1024];
     let mut at = 0;
     for run in r.argb.chunks(chunk.len() / 4) {
@@ -54,9 +54,9 @@ fn offer(end: &Hypha, r: &Raster) -> libthyla_rs::err::Result<Answer> {
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
     // SAFETY: `view` starts this program with the picture as 0, 1 and 2, and its end of the
-    // hypha as 3 (`start_decoder`); nothing else here closes 0 or 3.
+    // channel as 3 (`start_decoder`); nothing else here closes 0 or 3.
     let (picture, end) = unsafe {
-        (Waterhole::from_raw_fd(0, Rights::READ), Hypha::from_raw_fd(3, Rights::READ | Rights::WRITE))
+        (Memory::from_raw_fd(0, Rights::READ), Channel::from_raw_fd(3, Rights::READ | Rights::WRITE))
     };
     let answer = match picture_raster(&picture) {
         Ok(r) => offer(&end, &r).unwrap_or_else(|e| Answer::Refused(format!("cannot hand it over: {}", e))),

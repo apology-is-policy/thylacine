@@ -96,8 +96,9 @@ stack), one thread and `DECODER_PAGES` (the largest draw below, 144 MiB). Its fd
 picture to read as 0, 1 and 2, so that what it prints goes nowhere, and its end of the hypha
 as 3, without the transfer right. The waterhole rather than the user's file, because
 an open file of a 9P server would let the decoder send that server requests. A `view` whose
-own page budget is smaller cannot give 144 MiB (`Error::Io`): the decoder then has as
-much as `view`.
+own page budget is smaller cannot give 144 MiB (`Error::Io`): it asks for half, down to
+an eighth (`DECODER_PAGES_LEAST`), and never starts the decoder without a budget, because
+the same error also means that memory is short.
 
 `view-decode` (`decoder.rs`) reads the picture, runs the library's `decode`, writes the
 pixels into a waterhole of its own, offers it for reading, and sends one `Answer`: the tag
@@ -125,7 +126,9 @@ replicated across RGB; a missing alpha opaque). `cartoon::Op::Image` composites
 the alpha over the pane ground, so a transparent PNG shows the pane through.
 `MAX_PIXELS` (64 Mpx) is the absolute ceiling; the REAL bound is the caller's
 pixel budget, since the heap grows to hold the decode. `png_dimensions` reads
-the IHDR WITHOUT decoding and `within_pixel_budget`
+the first chunk itself (zune's header pass goes through every chunk up to the pixels and
+unpacks compressed ones, up to 1 GiB; for the same reason `decode_png` takes iCCP, zTXt and
+iTXt out before the decoder sees them) and `within_pixel_budget`
 compares `w*h` (in u64, no overflow) to a caller budget, so a viewer rejects an
 over-budget image from the headers alone -- BEFORE the heap-hungry decode
 (the peak is zune's: the whole inflated stream beside its output buffer, ~8*npx
