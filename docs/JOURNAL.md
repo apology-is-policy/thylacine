@@ -22,6 +22,23 @@ needed the operator.
 
 
 ---
+## 2026-12-22, later (leda): B-4 modelled before its code -- the model removed a rule the design had, and could not have found what a reviewer then added
+
+Second run of the day, on Opus 5.6, branch thylacine-leda. Models and scripture only: nothing was built or booted. TLC ran on kora beside main's jobs, with main's consent each time.
+
+**What landed.** `specs/mycelium.tla` (offer and claim: what crosses, what ends an offer, who pays), `specs/hypha.tla` (one direction of the channel and its wake-ups), and offer, claim and drop in `specs/handles.tla` in place of the copy over a 9P session, which was never built. Each has a gate script that pins the clean counts and judges every planted bug by the name of the law it breaks. `handles.tla` had no such script, and its red configs reported only the conjunction.
+
+**The model removed a rule.** The ratified design refused to offer hyphae into each other, with a chain limit of 8 and one lock for all hyphae. Both rules were switches in the model. The votes that tie an offer to its maker are enough by themselves; the loop rule alone leaves objects that nobody living pays for; without either there is a leak. The operator voted the refusal out (vote 13). It has to come back if offers may ever outlive their maker.
+
+**What the model could not show.** Corona's reply (Yap 149): the chain limit had also protected the kernel's stack, because closing one end can release a chain as long as a program likes. The design now demands a work list and two tests for it.
+
+**Wrong turns, and what caught them.** The first control proved only that an end can wait inside itself, not the case in question; it now demands two processes and two hyphae. The first draft of the model let its laws use the count that a planted bug falsifies, so that bug would have agreed with the law. `handles.cfg` came out at 1,214,055 states where I had predicted a quarter of 51.7 million; the old model without its session and transfer steps gives exactly the same count, so my prediction was wrong and the edit had lost nothing. A config with two objects grew past any use and was cut to one.
+
+**Found by reading, for the next stage.** `SYS_WRITE` cuts a large write to 4 KiB when a process has used up its buffer allowance. A pipe does not mind; a hypha message would arrive torn. The design now says such a call fails and moves nothing.
+
+**Open.** The kernel, from the hypha on. `kernel/hypha.c` is drafted and has never been compiled.
+
+---
 ## 2026-12-22 (leda): B-4 designed in four rounds with the operator -- three of its rules were wrong when first written, and reading code or a peer's review caught each
 
 First run of the fourth agent, on Opus 5.6, branch thylacine-leda. Design and scripture only: nothing was built, booted, tested or modelled.
