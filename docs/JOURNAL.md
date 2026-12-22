@@ -22,6 +22,28 @@ needed the operator.
 
 
 ---
+## 2026-12-22 02:10Z to 02:29Z: an open that waits for nobody
+
+**Stratum's (fb), the fix SQLite waits for, is modelled and written; it is not built yet** (Stratum branch fb, 12373499
+models, c138f9b3 code, type-checked only). An inode that is open anywhere outlives its last name: the unlink marks its
+record an orphan, a state the disk format already has, and the last close frees it.
+
+**The model changed the design.** The first plan had an open take the inode's shared pin, so that it could not slip in
+between an unlink's look at the count and its write. That would have made every open wait for whoever is writing the file.
+The count and the record can change under one lock instead, if the unlink chooses between "free" and "orphan" as it writes
+the record and not before. `fid.tla` now has the two steps and nine faults, each red on the invariant named for it. The one
+that earned its place: an unlink sees an open and decides to keep the inode; the last close comes before the orphan mark is
+written, finds an ordinary linked file and leaves it; now nobody will ever free it. So the unlink looks again after writing.
+The old configuration still has its 1,350,787 states: the new part is off there.
+
+**Found while reading:** a walk that rebinds its own fid cleared the fid's open flag, which was harmless while nothing
+counted opens and would have lost a count now. And a rename or link into a directory removed at that moment looped sixteen
+times and answered "try again" instead of "no such directory".
+
+**A red that was mine:** one of nine model runs failed to parse. The runs shared a temp directory and TLC unpacks its own
+modules there. Each run has its own now.
+
+---
 ## 2026-12-22 01:36Z to 02:08Z: a shell I said was not there, and a file that dies with its name
 
 **SQLite's tests ran on the device for the first time: 17 of 19.** All eight `fuzzcheck` databases, `sessionfuzz`, both
