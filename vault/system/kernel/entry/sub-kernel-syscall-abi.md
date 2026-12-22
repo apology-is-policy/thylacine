@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -117,6 +117,14 @@ is -EFAULT, checked before the handle. Otherwise the Dev's refusal crosses: its
 A Dev's -EBADF reads -EIO too, since the handle is live, so -EBADF from
 SYS_FSTAT always means the handle names nothing. No number, record or layout
 changes.
+
+`SYS_NAME_IS_PATH` (`(u64)-2`, beside `SYS_WALK_OPEN_FROM_ROOT`'s `-1`) in the
+directory argument of 54, 57 and 58 makes the name a whole path (vote 216,
+2026-12-22; IDENTITY-DESIGN 9.3.1); 54 is then mkdir and answers 0, no handle.
+Mirrors: `T_NAME_IS_PATH` in libt and libthyla-rs, `POUCH_NAME_IS_PATH` in
+Pouch's `_pouch_fs.h` (0082). An older kernel answers `EINVAL` or `EBADF`. No
+number, record or layout changes. SYS_OPEN_CREATE answers `ENOENT` for an empty
+path and `ENAMETOOLONG` for one too long, where it said `EINVAL`.
 
 A 9P server's EBADF reads -EIO on every call that reaches a server (operator
 vote 2026-10-21 #16; `docs/ERRORS.md`: only the kernel's handle gate answers

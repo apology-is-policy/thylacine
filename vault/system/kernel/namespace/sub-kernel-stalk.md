@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-11-30
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -395,6 +395,8 @@ obligations:
    session gone) still yields member[0] for `"."`, probing the table for a
    member before giving up. A `STALK_REMOVE` parent that is a union point is
    reported by the resolver itself (`stalk_remove_parent`'s `union_point`),
+   whose one caller is `dir_entry_of_kpath` ([[sub-kernel-syscall-dispatch]]: every
+   unlink, rmdir and rename by path, native and phenotype),
    because the consumer's old re-probe of the table after `stalk` returned read
    a dissolve to ZERO members as "an ordinary directory" -- the covered one (r3
    F3). And the syscall consumers of a union dirfd (fd-relative unlink / rename

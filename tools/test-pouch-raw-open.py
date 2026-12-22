@@ -27,6 +27,8 @@ MUTANTS={
  'odir-public-fstat':[('openat.c','\t\t\te = __fstat((int)r, &st) ? -errno','\t\t\te = fstat((int)r, &st) ? -errno')],
  'raw-refusal-sets-errno':[('openat.c','\tdefault:       return -EINVAL;\n','\tdefault:       errno = EINVAL; return -EINVAL;\n')],
  'wrapper-raw':[('openat.c','\treturn __syscall_ret(__pouch_sys_open(filename, flags, mode));\n','\treturn __pouch_sys_open(filename, flags, mode);\n')],
+ 'create-no-excl':[('openat.c','((flags & O_EXCL) ? POUCH_OEXCL : 0u)','0u')],
+ 'create-no-trunc':[('openat.c','\t\tunsigned long om = omode | ((flags & O_TRUNC) ? POUCH_OTRUNC : 0u)\n','\t\tunsigned long om = omode\n')],
  'map-shared':[('__map_file.c','PROT_READ, MAP_PRIVATE, fd, 0);','PROT_READ, MAP_SHARED, fd, 0);')],
  'map-no-close':[('__map_file.c','\t__syscall(SYS_close, fd);\n','')],
  'fopen-open':[('fopen.c','\tfd = sys_open(filename, flags, 0666);\n','\tfd = open(filename, flags, 0666);\n')],

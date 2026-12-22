@@ -23,7 +23,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -111,6 +111,24 @@ the Dev's recorded walk refusal (`ENFILE` for a full fid table, ARCH 21.12), els
 `T_E_IO`, where it returned `-T_E_IO` for every refusal.
 `kernel/test/test_exec_namespace.c`, which tests `exec_resolve_from_namespace`, passes NULL
 for the reason.
+
+## Unlink, rename and mkdir by a whole path (2026-12-22, vote 216; not yet run on a device)
+
+`SYS_NAME_IS_PATH` (`(u64)-2`) in the directory argument of SYS_UNLINK, SYS_RENAME (either side) and SYS_WALK_CREATE
+says that the name beside it is a whole path (IDENTITY-DESIGN 9.3.1), so the call needs no free handle. Both forms
+fill one `struct dir_entry` (`dir_entry_at`): the directory, the name, whether the path ended in `/`, and whether the
+last component was the root, `.` or `..`. For a path that is `dir_entry_of_kpath`: the cwd join, the lexical split,
+`stalk_remove_parent` for the parent, and only then what is wrong with the last component. `entry_dir` picks the
+member in a union, for a path as for a directory handle; `rename_entry` and `unlink_entry` hold Linux's answers;
+`entry_is_dir` settles an ending `/` by an lstat of the entry in its directory, which asks for search permission
+there first. mkdir (`sys_mkdir_path`) is SYS_OPEN_CREATE's exclusive arm with the Spoor kept and dropped instead of
+installed. The phenotype's unlinkat, renameat and mkdirat are the same functions, after their decide.
+
+A path has no handle, so no RIGHT_WRITE is asked; W|X on the parent is, in `spoor_unlink_in_dir`,
+`spoor_rename_in_dirs` and `spoor_create_install`, as for a handle. The functions that hold a path buffer are out of
+line: a rename resolves two paths, one after the other, with no buffer of the first left on the stack.
+Tests: `stalk.path_unlink`, `path_rename`, `path_names_in_unions_and_mounts`, `path_calls_need_no_handle`,
+`path_too_long`; on the device pouch-hello-fs and fs-mut-smoke.
 
 ## SYS_RENAME answers EXDEV across devices; a readdir run's names are checked; fsync takes either right (2026-11-14, votes M15, M22, M22a)
 

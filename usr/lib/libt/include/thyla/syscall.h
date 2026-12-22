@@ -312,6 +312,12 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 // P5-stratumd-stub-bringup-e2. Matches SYS_WALK_OPEN_FROM_ROOT.
 #define T_WALK_OPEN_FROM_ROOT  ((long)(-1))
 
+// For t_unlink, t_rename (either side) and t_walk_create in place of the directory:
+// the name beside it is a whole path, absolute or relative to the current directory
+// (SYS_NAME_IS_PATH; IDENTITY-DESIGN.md 9.3.1). t_walk_create is then mkdir: omode
+// 0, perm with T_WALK_CREATE_DMDIR, and it answers 0 instead of a handle.
+#define T_NAME_IS_PATH         ((long)(-2))
+
 // SYS_WALK_OPEN omode bits — must mirror SYS_WALK_OPEN_OMODE_VALID in
 // kernel/include/thylacine/syscall.h. Plan-9 modes: OREAD=0, OWRITE=1,
 // ORDWR=2, OEXEC=3 in the low 2 bits, optional OTRUNC=0x10 modifier.

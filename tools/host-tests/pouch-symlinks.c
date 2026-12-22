@@ -35,7 +35,7 @@ _Static_assert(!(AT_BOGUS & (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PA
 #define NCALL 16
 static long nums[NCALL], args[NCALL][6];
 static char paths[NCALL][POUCH_PATH_MAX + 8];
-static int calls, failures, checks, parent_calls, fstat_calls, fstat_fd, fstat_errno;
+static int calls, failures, checks, fstat_calls, fstat_fd, fstat_errno;
 static long r_open, r_create, r_stat, r_wstat, r_readlink;
 static unsigned fstat_mode, t_mode;
 static unsigned long t_size;
@@ -49,7 +49,7 @@ static long sys(long n, long a, long b, long c, long d, long e, long f) {
  int i = calls++;
  if (i < NCALL) { nums[i] = n; args[i][0] = a; args[i][1] = b; args[i][2] = c; args[i][3] = d; args[i][4] = e; args[i][5] = f; }
  if (n == SYS_thyla_open) { note_path(i, b, c); return r_open; }
- if (n == SYS_thyla_walk_create) return r_create;
+ if (n == SYS_thyla_open_create) return r_create;
  if (n == SYS_thyla_stat || n == SYS_thyla_lstat) {
   note_path(i, a, b);
   /* struct t_stat at the kernel's offsets: size at 0, mode at 40. */
@@ -86,9 +86,6 @@ static long sys(long n, long a, long b, long c, long d, long e, long f) {
 #define __syscall2(n,a,b) sc2(n,a,b)
 /* The series' own decoder (src/internal/syscall_ret.c): a -1 reads EIO, as on the device. */
 #include "syscall-ret-under-test.c"
-int __pouch_open_parent(int atfd, const char *path, const char **leaf, size_t *llen, int *dirreq) {
- (void)atfd; parent_calls++; *leaf = path; *llen = strlen(path); *dirreq = 0; return 3;
-}
 /* The host's mode_t is promotable; the guest's is not. */
 #define mode_t unsigned
 /* musl's aarch64 struct stat field names, for the fstatat translation. */
@@ -120,7 +117,7 @@ static int count(long n) { int k = 0; for (int i = 0; i < calls && i < NCALL; i+
 static int closed(long fd) { int i = at(SYS_close); return count(SYS_close) == 1 && args[i][0] == fd; }
 #define CASE(name, expr) do { ++checks; int ok = (expr); printf("%s %s\n", ok ? "PASS" : "FAIL", name); failures += !ok; } while (0)
 static void reset(void) {
- calls = parent_calls = fstat_calls = fstat_errno = 0; fstat_fd = -1; fstat_mode = t_mode = 0; t_size = 0;
+ calls = fstat_calls = fstat_errno = 0; fstat_fd = -1; fstat_mode = t_mode = 0; t_size = 0;
  r_open = 7; r_create = r_stat = r_wstat = r_readlink = 0; rl_target = ""; memset(paths, 0, sizeof paths); errno = EDOM;
 }
 int main(void) {
@@ -143,9 +140,9 @@ int main(void) {
  reset(); CASE("open-opath", tested_openat(AT_FDCWD, "f", O_PATH) == 7 && args[0][3] == (long)POUCH_OPATH);
  reset(); CASE("open-opath-nofollow", tested_openat(AT_FDCWD, "l", O_PATH | O_NOFOLLOW) == 7 && args[0][3] == (long)(POUCH_OPATH | POUCH_ONOFOLLOW));
  /* O_PATH beats every other flag, before any of them is looked at. */
- reset(); CASE("open-opath-beats-creat", tested_openat(AT_FDCWD, "f", O_PATH | O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644) == 7 && parent_calls == 0 && count(SYS_thyla_walk_create) == 0 && args[0][3] == (long)POUCH_OPATH && count(SYS_lseek) == 0);
+ reset(); CASE("open-opath-beats-creat", tested_openat(AT_FDCWD, "f", O_PATH | O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644) == 7 && calls == 1 && nums[0] == SYS_thyla_open && args[0][3] == (long)POUCH_OPATH && count(SYS_lseek) == 0);
  reset(); fstat_mode = S_IFDIR; CASE("open-opath-beats-creat-directory", tested_openat(AT_FDCWD, "d", O_PATH | O_CREAT | O_DIRECTORY, 0644) == 7 && args[0][3] == (long)POUCH_OPATH);
- reset(); CASE("open-creat-directory-einval", tested_openat(AT_FDCWD, "d", O_RDWR | O_CREAT | O_DIRECTORY, 0644) == -1 && errno == EINVAL && calls == 0 && parent_calls == 0);
+ reset(); CASE("open-creat-directory-einval", tested_openat(AT_FDCWD, "d", O_RDWR | O_CREAT | O_DIRECTORY, 0644) == -1 && errno == EINVAL && calls == 0);
  /* O_DIRECTORY without O_NOFOLLOW: the kernel's trailing-slash gate. */
  reset(); fstat_mode = S_IFDIR; CASE("open-directory-slash", tested_openat(AT_FDCWD, "d", O_RDONLY | O_DIRECTORY) == 7 && strcmp(paths[0], "d/") == 0 && args[0][2] == 2 && fstat_calls == 0);
  reset(); fstat_mode = S_IFDIR; CASE("open-directory-slash-once", tested_openat(AT_FDCWD, "d/", O_RDONLY | O_DIRECTORY) == 7 && strcmp(paths[0], "d/") == 0 && args[0][2] == 2 && fstat_calls == 0);
@@ -169,8 +166,8 @@ int main(void) {
  reset(); fstat_mode = S_IFREG; CASE("open-directory-before-cloexec", tested_openat(AT_FDCWD, "f", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) == -1 && errno == ENOTDIR && count(SYS_thyla_handle_flags_set) == 0);
  reset(); fstat_mode = S_IFDIR; CASE("open-directory-cloexec", tested_openat(AT_FDCWD, "d", O_RDONLY | O_DIRECTORY | O_CLOEXEC) == 7 && count(SYS_thyla_handle_flags_set) == 1);
  /* The create arms carry O_NOFOLLOW too: an existing final link is ELOOP. */
- reset(); r_create = 7; CASE("open-creat-nofollow", tested_openat(AT_FDCWD, "f", O_WRONLY | O_CREAT | O_NOFOLLOW, 0644) == 7 && nums[0] == SYS_thyla_walk_create && args[0][3] == (long)(POUCH_OWRITE | POUCH_ONOFOLLOW));
- reset(); r_create = -EEXIST; r_open = -ELOOP; CASE("open-creat-nofollow-link", tested_openat(AT_FDCWD, "l", O_WRONLY | O_CREAT | O_NOFOLLOW, 0644) == -1 && errno == ELOOP && (i = at(SYS_thyla_open)) >= 0 && (args[i][3] & POUCH_ONOFOLLOW));
+ reset(); r_create = 7; CASE("open-creat-nofollow", tested_openat(AT_FDCWD, "f", O_WRONLY | O_CREAT | O_NOFOLLOW, 0644) == 7 && calls == 1 && nums[0] == SYS_thyla_open_create && args[0][3] == (long)(POUCH_OWRITE | POUCH_ONOFOLLOW));
+ reset(); r_create = -ELOOP; CASE("open-creat-nofollow-link", tested_openat(AT_FDCWD, "l", O_WRONLY | O_CREAT | O_NOFOLLOW, 0644) == -1 && errno == ELOOP && calls == 1);
 
  /* fstatat: AT_SYMLINK_NOFOLLOW is SYS_LSTAT, which reports the link itself. */
  reset(); t_mode = S_IFLNK | 0777; t_size = 3; CASE("lstat-nofollow", __fstatat(AT_FDCWD, "/l", &st, AT_SYMLINK_NOFOLLOW) == 0 && calls == 1 && nums[0] == SYS_thyla_lstat && S_ISLNK(st.st_mode) && st.st_size == 3 && strcmp(paths[0], "/l") == 0);

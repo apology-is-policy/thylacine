@@ -2800,5 +2800,10 @@ void test_stalk_walk_attrs_unknown_mount_split(void);
 void test_stalk_union_past_the_inline_snapshot(void);
 void test_sys_lstat_readlink_for_proc(void);
 void test_stalk_open_create_exists_before_access(void);
+void test_stalk_path_unlink(void);
+void test_stalk_path_rename(void);
+void test_stalk_path_names_in_unions_and_mounts(void);
+void test_stalk_path_calls_need_no_handle(void);
+void test_stalk_path_too_long(void);
 
 #endif // THYLACINE_KERNEL_TEST_REGISTRY_H

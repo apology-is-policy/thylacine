@@ -13,6 +13,7 @@ code:
   - usr/lib/pouch/patches/0030-pouch-fopen-append.patch
   - usr/lib/pouch/patches/0031-pouch-readlink.patch
   - usr/lib/pouch/patches/0040-pouch-o-append-omode.patch
+  - usr/lib/pouch/patches/0082-pouch-whole-path-calls.patch
   - usr/lib/pouch/patches/0051-pouch-fd-sync-vectored.patch
   - usr/lib/pouch/patches/0059-pouch-symlinks.patch
   - usr/lib/pouch/patches/0060-pouch-raw-open.patch
@@ -33,7 +34,7 @@ locks: []
 abis: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## fcntl locks and flock (2026-11-02, B-3h4, 0065)
 
@@ -298,8 +299,9 @@ the most: `openat.c` alone has three generations.
   leg reads it on the fixture (`DT_LNK`, `DT_DIR`, `DT_REG`, written by
   Stratum: the control) and on `/hw`, a kernel Dev (`DT_DIR` and `DT_REG`
   only, at least one of each).
-- The mutation family maps onto the parent-fd+leaf kernel primitives
-  through one shared split (`__pouch_open_parent`).
+- The mutation family hands the kernel the caller's whole path
+  (`SYS_NAME_IS_PATH`) and takes no descriptor; `open(O_CREAT)` is one
+  `SYS_OPEN_CREATE`.
 - `readlink(path)` → native `SYS_READLINK` (135): a link's target, at most
   `bufsiz` bytes and never NUL-terminated; `EINVAL` for an existing
   non-link, else the path's own resolution errno. `/proc/{self,<pid>}/
@@ -332,64 +334,49 @@ opened with the caller's omode, and the real `-errno` comes back. CL-1a
 (0024) then lifted the absolute-path-only restriction, because by then
 `chdir`/`getcwd` were wired and `SYS_open`'s FROM_ROOT arm cwd-joins.
 
-**The mutation primitives are parent-fd + leaf, not paths.** So every
-`*at` function splits its path at the last `/` and opens the parent
-`O_PATH` — born R|W (the A-1.7 navigation base the primitives accept),
-resolved through the full stalk walk. `__pouch_open_parent` is that one
-shared split: no `/` means the cwd (`"."`); a leading-`/`-only prefix
-means the root; ~~a trailing slash is `EINVAL` (no leaf)~~ — see below.
-`renameat` opens BOTH parents and closes both.
+**The mutation calls take a whole path** (0082, vote 216; IDENTITY-DESIGN
+9.3.1). `unlinkat`, `renameat` and `mkdirat` pass `SYS_NAME_IS_PATH` where the
+kernel's calls take a directory, and the path as the caller gave it. The kernel
+joins the cwd, finds the parent and answers for the last component; the library
+checks only that there is a path, that it is not empty or past 1024 bytes, and
+that the directory descriptor is `AT_FDCWD`. Until 0082 it split the path itself
+and opened the parent `O_PATH`, so a process with no descriptor left could not
+remove its own temporary files, and `renameat` needed two.
 
-### The trailing slash: strip, report, and let the kernel decide
+### The trailing slash is the kernel's to judge
 
-The blanket `EINVAL` was wrong in **both** directions. POSIX 4.13 makes a
-trailing `/` assert *the leaf names a directory*, so `unlink("f/")` wants
-`ENOTDIR` — and `rmdir("dir/")` must **succeed**, which is the row that
-actually bites: `rm -r dir/` and every script that builds `"$DIR/"` paths.
+POSIX 4.13 makes a trailing `/` assert *the leaf names a directory*, so
+`unlink("f/")` wants `ENOTDIR` and `rmdir("dir/")` must **succeed**: `rm -r dir/`
+and every script that builds `"$DIR/"` paths need it. The slash goes to the
+kernel with the path (`entry_is_dir`, [[sub-kernel-syscall-dispatch]]); a library
+that strips it and passes the rest would delete the very file it protects.
 
-The splitter now **strips** the separator run and **reports** the assertion
-through a `dir_required` out-parameter, with the leaf becoming a
-length-bounded slice — every caller passes that length rather than a `strlen`
-of the leaf, which would run into the stripped separators. A shared probe
-then does **one `SYS_STAT` of the still-slash-terminated path**, which runs
-the kernel's own audited trailing-slash gate: zero only for an existing
-directory, otherwise the real `ENOTDIR` / `ENOENT` / `EACCES`.
-
-**The POSIX rule is enforced where it is audited, never re-derived here.**
-That sentence is the whole design, and it is what makes this layer's fix
-different from the other two in the same family — see below.
-
-Each caller then applies its own **Linux** row, chosen deliberately: the rows
+The answers are **Linux's**, chosen deliberately: the rows
 were measured on a POSIX host first, and where macOS and Linux diverge the
 Linux answer wins, because musl's target ABI is Linux.
 
 | call | answer |
 |---|---|
 | `mkdir("d/")` | creates `d` — strip alone; `file/` stays `EEXIST` |
-| `rmdir("d/")` | removes `d`; `f/` is `ENOTDIR` — strip alone, because the remove-directory primitive already enforces dir-ness |
-| `unlink("x/")` | `ENOENT` / `EISDIR` / `ENOTDIR`, and it must **never reach the unlink syscall** |
+| `rmdir("d/")` | removes `d`; `f/` is `ENOTDIR` |
+| `rmdir("d/..")` | `ENOTEMPTY`: the kernel says `EEXIST`, POSIX's other name for it, and `unlinkat` translates |
+| a leaf that is `.`, `..` or `/` | IDENTITY-DESIGN 9.3.1's table (`EISDIR`, `EINVAL`, `EBUSY`, `EEXIST`) |
+| `unlink("x/")` | `ENOENT` / `EISDIR` / `ENOTDIR`, and nothing is removed |
 | `open("x/", O_CREAT)` | `EISDIR`, existing or not (macOS says `ENOENT` when absent) |
-| `rename` (either name `x/`) | the Linux rule verbatim — unless the source is a directory, trailing slashes give `ENOTDIR` — answered by one probe of the slash-terminated **source** |
-| all-slashes (`"/"`) | `EISDIR` from the splitter |
+| `rename` (either name `x/`) | the Linux rule verbatim — unless the source is a directory, trailing slashes give `ENOTDIR` — the source itself is asked, so a link to a directory is `ENOTDIR` too |
 
 The `unlink` row carries the sharpest reasoning: **stripped and passed
 through, a plain unlink would delete the very file the slash says must not be
 touched.** That is byte-for-byte the defect the native runtime had, arrived at
 from the opposite direction.
 
-The splitter serves exactly **four** callers — the `O_CREAT` arm, `mkdirat`,
-`renameat` (both names), and `unlinkat` (which is also `rmdir` via
-`AT_REMOVEDIR`). Smaller than the task's "every leaf-name syscall" framing:
-the rest pass full paths and were already kernel-gated.
-
 ### Where this layer differs, and the principle that covers all three
 
 Three layers independently normalised paths and all three were repaired in the
-same window — the kernel's cwd join, this splitter, and the native runtime's
+same window — the kernel's cwd join, the splitter this library had, and the native runtime's
 `Path`. The other two were fixed by **deleting** the normalisation. This one
-could not be: splitting `(parent, leaf)` is structurally required, because the
-kernel's mutation primitives take a parent fd and a leaf name rather than a
-path. The separator genuinely has to come off.
+stayed until 0082, because the kernel's mutation calls took a directory and a
+leaf name; with whole paths it is gone too.
 
 So the rule is not *never transform*. It is **never DECIDE**:
 
@@ -458,7 +445,7 @@ open, honoured by Stratum positioning EVERY write at EOF server-side —
 and nobody told Pouch: raw Linux binaries got correct appends while ports
 stayed on the one-time seek, so `fopen("a+")`, a read or an `fseek`, then
 a write landed MID-FILE, over existing bytes (audit B-0 r2 F9). 0040
-passes the bit on all three opens and KEEPS the seek, because for an
+passes the bit on every open and KEEPS the seek, because for an
 append fd the kernel cursor is advisory and the seek is what makes
 `ftell()` and the first read of an `"a+"` stream start at EOF as they have
 since 0030. On a Dev with no append notion the bit is inert — NOT because
@@ -601,11 +588,9 @@ pouch files** (0010 `fstat.c`, 0019 `fstatat.c`, 0021 `ioctl.c`) plus
 
 ## Concurrency
 
-None of pouch's own. The parent-fd+leaf split is not atomic with the
-mutation (a rename between the parent open and the `SYS_RENAME` targets
-the new parent) — inherent to a path-based API over fd-based primitives,
-and the same window Linux's `*at` functions have when a caller passes
-`AT_FDCWD`.
+None of pouch's own. A mutation is one kernel call, so no window is left
+between finding the parent and acting in it that this library opens; the
+kernel resolves the path as Linux does for `AT_FDCWD`.
 
 ## Invariants enforced
 
@@ -641,11 +626,11 @@ in-place translation pass.
 ## Prosecution
 
 - Every successful-open exit must route through `pouch_open_ret`, and the
-  `OAPPEND` bit must be OR-ed into `omode` BEFORE the first of the three
-  opens, or `O_APPEND` silently degrades on that path (the reason both
+  `OAPPEND` bit must be OR-ed into `omode` BEFORE either
+  open, or `O_APPEND` silently degrades on that path (the reason both
   halves sit at one place each and not at three call sites).
-- `__pouch_open_parent`'s parent fd must be closed on EVERY arm,
-  including the EEXIST fallback and both `renameat` endpoints.
+- The path goes to the kernel as it came, its trailing `/` included; `rmdir`'s
+  `EEXIST` alone is translated (`tools/test-pouch-path-calls.py`).
 - `O_PATH`'s mask must run before every other flag check; the
   `O_DIRECTORY` slash is appended only without `O_NOFOLLOW` and only when it
   fits, and only an unslashed open is fstat'd; `O_TRUNC` never reaches the
@@ -667,11 +652,6 @@ in-place translation pass.
   program — would otherwise overflow it.
 - Any `struct t_stat` mirror added or edited must be checked against the
   KERNEL's size, not against itself.
-- **A stripped separator must never be silently forgotten.** Every caller of
-  the splitter takes the reported `dir_required` and the leaf *length*, not a
-  `strlen` of the leaf. The `unlink` row is the one that shows why: stripped
-  and passed through, a plain unlink deletes the very file the slash asserts
-  must be a directory.
 - **The trailing-slash verdict comes from the kernel, never from here.** The
   shared probe exists so the audited gate answers; re-deriving "is this a
   directory" in the boundary-line would put a second, unaudited copy of a

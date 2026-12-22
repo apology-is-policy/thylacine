@@ -498,6 +498,13 @@ pub const T_WALK_CREATE_DMSRVREMOTE: u32 = 0x0040_0000;
 // root_spoor.
 pub const T_WALK_OPEN_FROM_ROOT: i64  = -1;
 
+// For t_unlink, t_rename (either side) and t_walk_create in place of the
+// directory: the name beside it is a whole path, absolute or relative to the
+// current directory (SYS_NAME_IS_PATH; IDENTITY-DESIGN.md 9.3.1).
+// t_walk_create is then mkdir: omode 0, perm with T_WALK_CREATE_DMDIR, and it
+// answers 0 instead of a handle.
+pub const T_NAME_IS_PATH: i64         = -2;
+
 // Maximum single-component name length for SYS_WALK_OPEN. Multi-
 // component paths split at '/' and call SYS_WALK_OPEN per component.
 pub const T_WALK_OPEN_NAME_MAX: usize = 255;

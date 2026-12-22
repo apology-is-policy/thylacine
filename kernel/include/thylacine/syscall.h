@@ -1233,7 +1233,9 @@ enum {
     //   opened KOBJ_SPOOR fd referring to the created object (file OR dir).
     //   x0 = parent_fd  (hidx_t; KOBJ_SPOOR with RIGHT_WRITE -- create mutates
     //                    the directory -- OR the SYS_WALK_OPEN_FROM_ROOT
-    //                    sentinel (u64)-1 for the caller's Territory root.)
+    //                    sentinel (u64)-1 for the caller's Territory root --
+    //                    OR SYS_NAME_IS_PATH: mkdir of a whole path, which
+    //                    answers 0 and installs no handle.)
     //   x1 = name_va    (user-VA of the single component name.)
     //   x2 = name_len   (bytes; > 0, <= SYS_WALK_OPEN_NAME_MAX; reject '/' '\0'
     //                    + the "." / ".." entries, same shape as SYS_WALK_OPEN.)
@@ -1309,12 +1311,14 @@ enum {
     //   DB-swap relies on).
     //   x0 = olddir_fd  (hidx_t; KOBJ_SPOOR directory with RIGHT_WRITE -- OR the
     //                    SYS_WALK_OPEN_FROM_ROOT sentinel (u64)-1 for the
-    //                    Territory root. Both directories are mutated.)
+    //                    Territory root -- OR SYS_NAME_IS_PATH: x1 and x2 are
+    //                    a whole path. Both directories are mutated.)
     //   x1 = oldname_va (user-VA of the source single-component name.)
     //   x2 = oldname_len(1 .. SYS_WALK_OPEN_NAME_MAX; reject '/' '\0' "." "..".)
     //   x3 = newdir_fd  (hidx_t; KOBJ_SPOOR directory with RIGHT_WRITE -- OR
-    //                    FROM_ROOT. Must be the SAME Dev as olddir_fd -- a 9P
-    //                    renameat is within one server; cross-Dev -> -1.)
+    //                    FROM_ROOT, OR SYS_NAME_IS_PATH for x4 and x5. Must
+    //                    be the SAME device as olddir_fd -- a 9P renameat is
+    //                    within one server; else -T_E_XDEV.)
     //   x4 = newname_va (user-VA of the destination single-component name.)
     //   x5 = newname_len(1 .. SYS_WALK_OPEN_NAME_MAX; reject '/' '\0' "." "..".)
     //   Returns 0 on success, -1 on: either fd not KOBJ_SPOOR / missing
@@ -1329,7 +1333,8 @@ enum {
     //   non-directory, or (with SYS_UNLINK_REMOVEDIR) an EMPTY directory. 9P
     //   Tunlinkat.
     //   x0 = parent_fd  (hidx_t; KOBJ_SPOOR directory with RIGHT_WRITE -- OR
-    //                    FROM_ROOT.)
+    //                    FROM_ROOT -- OR SYS_NAME_IS_PATH: x1 and x2 are a
+    //                    whole path.)
     //   x1 = name_va    (user-VA of the single-component name to remove.)
     //   x2 = name_len   (1 .. SYS_WALK_OPEN_NAME_MAX; reject '/' '\0' "." "..".)
     //   x3 = flags      (u32; 0 = unlink a non-directory; SYS_UNLINK_REMOVEDIR
@@ -2348,9 +2353,10 @@ enum {
     //
     //   Returns: opened KOBJ_SPOOR fd (rights_for_omode + RIGHT_TRANSFER; a
     //   DMDIR create returns the dir opened OREAD per the SYS_WALK_CREATE
-    //   contract) or -errno: -T_E_INVAL (bad omode/perm/path shape),
-    //   -T_E_FAULT (path_va), -T_E_ISDIR (the leaf rows), -T_E_NOENT (parent
-    //   prefix missing), -T_E_NOTDIR (prefix component not a dir), -T_E_ACCES
+    //   contract) or -errno: -T_E_INVAL (bad omode/perm, a NUL in the path),
+    //   -T_E_FAULT (path_va), -T_E_NAMETOOLONG (the path, or its last
+    //   component), -T_E_ISDIR (the leaf rows), -T_E_NOENT (an empty path, or a
+    //   parent prefix missing), -T_E_NOTDIR (prefix component not a dir), -T_E_ACCES
     //   (per-component X / parent W|X denial), -T_E_EEXIST (OEXCL/DMDIR loser,
     //   or the bounded-loop exit), -T_E_LOOP (NOFOLLOW final symlink),
     //   -T_E_OPNOTSUPP (parent Dev cannot create / /srv registry parent),
@@ -3121,6 +3127,18 @@ _Static_assert(__builtin_offsetof(struct t_pci_info, shm)         == 208, "t_pci
 // instead of looking up a handle. (u64)-1 chosen because hidx_t fds are
 // non-negative; the cast is unambiguous.
 #define SYS_WALK_OPEN_FROM_ROOT  ((u64)(-1))
+
+// The directory argument of SYS_UNLINK, SYS_RENAME (either side) and SYS_WALK_CREATE
+// that says: the name beside it is a WHOLE PATH, 1 .. SYS_OPEN_PATH_MAX bytes,
+// absolute or relative to the caller's current directory. The kernel finds the
+// directory itself, so the call needs no free handle (IDENTITY-DESIGN 9.3.1, vote
+// 216, with the answers for a last component that is the root, "." or "..", or ends
+// in '/'). SYS_WALK_CREATE is then mkdir: `omode` 0, `perm` with DMDIR, and it
+// answers 0 instead of a handle.
+#define SYS_NAME_IS_PATH         ((u64)(-2))
+_Static_assert(SYS_NAME_IS_PATH != SYS_WALK_OPEN_FROM_ROOT &&
+               SYS_NAME_IS_PATH > 0xFFFFFFFFull,
+               "SYS_NAME_IS_PATH is neither the root sentinel nor any handle number");
 
 // SYS_SPAWN_WITH_PERMS perm_flags bits — must mirror the libt / libthyla-rs
 // constants. New bits add atomically without an ABI break (a Proc spawned
@@ -4407,6 +4425,10 @@ struct Burrow *mmap_eager_copy_for_test(struct AddrSpace *as, bool exempt,
                                         struct Spoor *sp, u64 offset, u64 length);
 int spawn_perm_grant_check(struct Proc *p, u32 perm_flags);
 int spoor_devclass(struct Spoor *c);
+s64 sys_unlink_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u32 flags);
+s64 sys_rename_kpath_for_proc(struct Proc *p, const char *old, u64 old_len,
+                              const char *new, u64 new_len);
+s64 sys_mkdir_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u64 perm_raw);
 s64 spoor_rename_in_dirs(struct Proc *p, struct Spoor *od, struct Spoor *nd,
                          const char *old_name, const char *new_name);
 s64 spoor_readdir_run(struct Spoor *c, u8 *scratch, long want,

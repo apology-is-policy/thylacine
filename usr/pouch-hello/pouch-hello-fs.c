@@ -32,9 +32,9 @@
 //                      directories they are, and a /proc entry's S_IFMT lets
 //                      S_ISDIR/S_ISREG classify it (V-4b-5)
 //   trailing slash  -> the #86 rows (POSIX 4.13, Linux-shaped): a trailing
-//                      '/' asserts the leaf names a directory; the splitter
-//                      strips + reports it and each caller applies its row
-//                      (pre-#86 the whole class was a blanket EINVAL)
+//                      '/' asserts the leaf names a directory. The kernel
+//                      answers them, and the "." / ".." / root rows
+//   no descriptor   -> unlink, rename, mkdir and rmdir work when none is left
 //
 // On success: "pouch-hello-fs: ALL WIRES PASS" + exit 0. Any wire failing
 // prints "pouch-hello-fs: <wire> FAIL ..." and exits non-zero so joey's
@@ -338,6 +338,36 @@ int main(void) {
 	// The other splitter branch (a parent component before the leaf):
 	if (mkdir("d86/sub/", 0755) != 0) return fail("mkdir(d/sub/)", "nested trailing slash must create");
 	if (rmdir("d86/sub/") != 0) return fail("rmdir(d/sub/)", "nested trailing slash must remove");
+	// A last component that is ".", ".." or the root, and an empty path.
+	static const struct { char op; const char *a, *b; int want; } dots[] = {
+		{ 'u', "d86/.",    0,        EISDIR },
+		{ 'u', "d86/..",   0,        EISDIR },
+		{ 'u', "/",        0,        EISDIR },
+		{ 'u', "",         0,        ENOENT },
+		{ 'r', "d86/.",    0,        EINVAL },
+		{ 'r', "d86/..",   0,        ENOTEMPTY },
+		{ 'r', "/",        0,        EBUSY },
+		{ 'm', "d86/.",    0,        EEXIST },
+		{ 'm', "/",        0,        EEXIST },
+		{ 'm', "nope86/.", 0,        ENOENT },
+		{ 'm', "",         0,        ENOENT },
+		{ 'n', "d86/.",    "x86",    EBUSY },
+		{ 'n', "b.txt",    "d86/..", EBUSY },
+		{ 'n', "/",        "x86",    EBUSY },
+		{ 'n', "b.txt",    "",       ENOENT },
+	};
+	for (unsigned i = 0; i < sizeof dots / sizeof dots[0]; i++) {
+		errno = 0;
+		int r = dots[i].op == 'u' ? unlink(dots[i].a)
+		      : dots[i].op == 'r' ? rmdir(dots[i].a)
+		      : dots[i].op == 'm' ? mkdir(dots[i].a, 0755)
+		                          : rename(dots[i].a, dots[i].b);
+		if (r == 0 || errno != dots[i].want) {
+			printf("pouch-hello-fs: row %u: %c '%s' wants errno %d\n", i,
+			       dots[i].op, dots[i].a, dots[i].want);
+			return fail("last component", "wrong answer");
+		}
+	}
 	if (rmdir("d86/") != 0) return fail("rmdir(dir/)", "trailing slash must remove");
 	if (access("d86", F_OK) == 0) return fail("rmdir(dir/)", "d86 still present");
 
@@ -360,6 +390,31 @@ int main(void) {
 			return fail("posix_spawn(noimg)", "must answer ENOEXEC");
 		}
 	}
+
+	// --- no descriptor left: a name can still be made, renamed and removed, and one
+	//     free descriptor is enough to create a file ---
+	static int full[8192];
+	int nfull = 0, last = open("u216", O_WRONLY | O_CREAT, 0644);
+	if (last < 0 || close(last) != 0) return fail("full", "create u216");
+	while (nfull < 8192 && (last = dup(1)) >= 0) full[nfull++] = last;
+	int full_errno = errno;
+	int ctl = open("b.txt", O_RDONLY), ctl_errno = errno;
+	int mk = mkdir("n216", 0755), mk_errno = errno;
+	int rn = rename("n216", "m216"), rn_errno = errno;
+	int rd = rmdir("m216"), rd_errno = errno;
+	int un = unlink("u216"), un_errno = errno;
+	if (nfull > 0) close(full[--nfull]);
+	int one = open("o216", O_WRONLY | O_CREAT | O_EXCL, 0644), one_errno = errno;
+	if (one >= 0) close(one);
+	while (nfull > 0) close(full[--nfull]);
+	if (last >= 0 || full_errno != EMFILE) return fail("full", "the table did not fill");
+	if (ctl >= 0 || ctl_errno != EMFILE) return fail("full", "control: an open must answer EMFILE");
+	if ((errno = mk_errno, mk) != 0) return fail("full", "mkdir");
+	if ((errno = rn_errno, rn) != 0) return fail("full", "rename");
+	if ((errno = rd_errno, rd) != 0) return fail("full", "rmdir");
+	if ((errno = un_errno, un) != 0) return fail("full", "unlink");
+	if ((errno = one_errno, one) < 0) return fail("full", "open(O_CREAT) with one descriptor free");
+	if (unlink("o216") != 0) return fail("full", "unlink o216");
 
 	// --- unlink ---
 	if (unlink("b.txt") != 0) return fail("unlink", "b.txt");

@@ -4412,6 +4412,22 @@ static s64 sys_copy_open_path(u64 path_va, u64 path_len_raw, char *scratch) {
     return 0;
 }
 
+// The same copy for the calls that answer an errno: 0 with `kpath` (SYS_OPEN_PATH_MAX
+// + 1 bytes) filled and terminated.
+static s64 sys_copy_kpath(u64 path_va, u64 path_len_raw, char *kpath) {
+    if (path_len_raw == 0)                           return -(s64)T_E_NOENT;
+    if (path_len_raw > SYS_OPEN_PATH_MAX)            return -(s64)T_E_NAMETOOLONG;
+    if (!sys_validate_user_buf(path_va, path_len_raw)) return -(s64)T_E_FAULT;
+    for (u64 i = 0; i < path_len_raw; i++) {
+        u8 b;
+        if (uaccess_load_u8(path_va + i, &b) != 0)   return -(s64)T_E_FAULT;
+        if (b == '\0')                               return -(s64)T_E_INVAL;
+        kpath[i] = (char)b;
+    }
+    kpath[path_len_raw] = '\0';
+    return 0;
+}
+
 static s64 sys_open_handler(u64 start_fd_raw, u64 path_va,
                             u64 path_len_raw, u64 omode_raw) {
     struct Thread *t = current_thread();
@@ -4471,6 +4487,9 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
                                    const char *kname, u64 klen,
                                    u64 omode_raw, u64 perm_raw);
 
+static s64 sys_mkdir_path(struct Proc *p, u64 path_va, u64 path_len_raw,
+                          u64 omode_raw, u64 perm_raw);
+
 static s64 sys_walk_create_handler(u64 parent_fd_raw, u64 name_va,
                                      u64 name_len_raw, u64 omode_raw,
                                      u64 perm_raw) {
@@ -4478,6 +4497,9 @@ static s64 sys_walk_create_handler(u64 parent_fd_raw, u64 name_va,
     if (!t)                                          return -1;
     struct Proc *p = t->proc;
     if (!p)                                          return -1;
+
+    if (parent_fd_raw == SYS_NAME_IS_PATH)
+        return sys_mkdir_path(p, name_va, name_len_raw, omode_raw, perm_raw);
 
     // Name length cap (same shape as SYS_WALK_OPEN; single-component only).
     if (name_len_raw == 0)                            return -T_E_INVAL;
@@ -4940,8 +4962,9 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
                                      const char *kpath, u64 klen,
                                      u64 omode_raw, u64 perm_raw,
                                      const struct sys_open_finish *how) {
-    if (!p || !kpath)                                   return -T_E_INVAL;
-    if (klen == 0 || klen > SYS_OPEN_PATH_MAX)          return -T_E_INVAL;
+    if (!p || !kpath || !p->territory)                  return -T_E_INVAL;
+    if (klen == 0)                                      return -(s64)T_E_NOENT;
+    if (klen > SYS_OPEN_PATH_MAX)                       return -(s64)T_E_NAMETOOLONG;
     if (omode_raw & ~(u64)SYS_OPEN_CREATE_OMODE_VALID)  return -T_E_INVAL;
     if (perm_raw & ~(u64)SYS_WALK_CREATE_PERM_VALID)    return -T_E_INVAL;
     // The DMSRV* service-post bits are the fd-based SYS_WALK_CREATE's shape
@@ -4961,7 +4984,7 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     u64 rlen;
     if (sys_join_cwd_if_relative(p, start_fd_raw, kpath, klen,
                                  joined, sizeof(joined), &rpath, &rlen) != 0)
-        return -T_E_INVAL;
+        return -(s64)T_E_NAMETOOLONG;
 
     // Classify the leaf LEXICALLY (kpath_split_leaf). The create rows:
     // - root / "." / ".." leaves name an existing directory by definition —
@@ -4970,20 +4993,22 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     // - a trailing separator run asserts a directory (POSIX 4.13): EISDIR
     //   for a FILE create existing-or-not; for DMDIR it is consistent and
     //   simply strips — mkdir("d/") is legal everywhere.
+    // The parent answers first, as on Linux: mkdir("nosuch/.") is ENOENT.
     u64 leaf_start, leaf_len;
     bool trailing;
     enum kpath_leaf_class lc = kpath_split_leaf(rpath, rlen,
                                                 &leaf_start, &leaf_len,
                                                 &trailing);
-    if (lc != KPATH_LEAF_NAME)
-        return isdir ? -T_E_EXIST : -T_E_ISDIR;
-    if (trailing && !isdir)                         return -T_E_ISDIR;
-    const char *leaf = rpath + leaf_start;
-    if (leaf_len > SYS_WALK_OPEN_NAME_MAX)          return -T_E_INVAL;
+    s64 leaf_err = 0;
+    if (lc != KPATH_LEAF_NAME || (trailing && !isdir))
+        leaf_err = isdir ? -T_E_EXIST : -T_E_ISDIR;
+    else if (leaf_len > SYS_WALK_OPEN_NAME_MAX)
+        leaf_err = -(s64)T_E_NAMETOOLONG;
 
     // NUL-terminated leaf copy (dev->create scans by strlen).
     char leaf_scratch[SYS_WALK_OPEN_NAME_MAX + 1];
-    for (u64 i = 0; i < leaf_len; i++) leaf_scratch[i] = leaf[i];
+    if (leaf_err != 0) leaf_len = 0;
+    for (u64 i = 0; i < leaf_len; i++) leaf_scratch[i] = rpath[leaf_start + i];
     leaf_scratch[leaf_len] = '\0';
 
     // Resolve the navigation base exactly as SYS_OPEN's core does (FROM_ROOT
@@ -4991,12 +5016,21 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     // see open_create_try_create's envelope note for why READ is the gate).
     struct Spoor *start;
     if (start_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
-        if (!p->territory)                          return -T_E_INVAL;
         start = territory_root_ref(p->territory);
         if (!start)                                 return -T_E_INVAL;
     } else {
         start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);
         if (!start)                                 return -T_E_BADF;
+    }
+
+    if (leaf_err != 0) {
+        int serr = 0;
+        struct Spoor *parent = sys_stalk_parent(p, start, rpath, leaf_start,
+                                                STALK_WALK, &serr);
+        spoor_clunk(start);
+        if (!parent)                                return -(s64)serr;
+        spoor_clunk(parent);
+        return leaf_err;
     }
 
     s64 rc;
@@ -5046,23 +5080,41 @@ static s64 sys_open_create_handler(u64 start_fd_raw, u64 path_va,
     struct Proc *p = t->proc;
     if (!p)                                          return -1;
 
-    if (path_len_raw == 0)                           return -T_E_INVAL;
-    if (path_len_raw > SYS_OPEN_PATH_MAX)            return -T_E_INVAL;
-    if (!sys_validate_user_buf(path_va, path_len_raw)) return -T_E_FAULT;
-
-    // Copy + reject embedded NUL; '/' is allowed (multi-component), exactly
-    // the SYS_OPEN front.
     char path_scratch[SYS_OPEN_PATH_MAX + 1];
-    for (u64 i = 0; i < path_len_raw; i++) {
-        u8 b;
-        if (uaccess_load_u8(path_va + i, &b) != 0)   return -T_E_FAULT;
-        if (b == '\0')                               return -T_E_INVAL;
-        path_scratch[i] = (char)b;
-    }
-    path_scratch[path_len_raw] = '\0';
+    s64 c = sys_copy_kpath(path_va, path_len_raw, path_scratch);
+    if (c != 0)                                      return c;
 
     return sys_open_create_kpath_for_proc(p, start_fd_raw, path_scratch,
                                           path_len_raw, omode_raw, perm_raw);
+}
+
+// mkdir by a whole path: SYS_WALK_CREATE's SYS_NAME_IS_PATH form and the
+// phenotype's mkdirat (IDENTITY-DESIGN 9.3.1). The create keeps its Spoor instead
+// of installing one, so a caller with no free handle can still make a directory,
+// and no number is published that a peer thread could reuse before it is closed.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_mkdir_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen,
+                             u64 perm_raw) {
+    if (!(perm_raw & SYS_WALK_CREATE_DMDIR))         return -T_E_INVAL;
+    struct Spoor *made = NULL;
+    const struct sys_open_finish how = { .keep = &made };
+    s64 rc = sys_open_create_kpath_how(p, SYS_WALK_OPEN_FROM_ROOT, kpath, klen,
+                                       0 /*OREAD*/, perm_raw, &how);
+    if (rc < 0)                                      return rc;
+    spoor_clunk(made);
+    return 0;
+}
+
+// Out of line, as every whole-path front here: its buffer must not join the frame
+// of a dispatcher that calls it.
+__attribute__((noinline))
+static s64 sys_mkdir_path(struct Proc *p, u64 path_va, u64 path_len_raw,
+                          u64 omode_raw, u64 perm_raw) {
+    if (omode_raw != 0)                              return -T_E_INVAL;
+    char kpath[SYS_OPEN_PATH_MAX + 1];
+    s64 c = sys_copy_kpath(path_va, path_len_raw, kpath);
+    if (c != 0)                                      return c;
+    return sys_mkdir_kpath_for_proc(p, kpath, path_len_raw, perm_raw);
 }
 
 // =============================================================================
@@ -5437,9 +5489,13 @@ s64 spoor_rename_in_dirs(struct Proc *p, struct Spoor *od, struct Spoor *nd,
     return od->dev->rename(od, old_name, nd, new_name);
 }
 
-// UM-8c F5: forward decl (defined in the vivarium section) -- two Spoors name
-// the same mount-point identity, used to detect a within-union rename.
-static bool spoor_same_mount_identity(const struct Spoor *a, const struct Spoor *b);
+// Two Spoors name the SAME mount-point identity (Plan 9 type+dev+qid == dc / devno /
+// qid.path): how a rename sees that both its sides stand in one union.
+static bool spoor_same_mount_identity(const struct Spoor *a,
+                                      const struct Spoor *b) {
+    return a && b && a->dc == b->dc && a->devno == b->devno &&
+           a->qid.path == b->qid.path;
+}
 
 // UM-8c F5: if `c` is a union dirfd (its union_snap carries the point), return
 // the member the mutation should act on -- the holder of `leaf` (remove) or the
@@ -5470,67 +5526,207 @@ static struct Spoor *sys_union_dirfd_member(struct Proc *p, struct Spoor *c,
     return m;
 }
 
-static s64 sys_rename_handler(u64 olddir_fd_raw, u64 oldname_va, u64 oldname_len_raw,
-                               u64 newdir_fd_raw, u64 newname_va, u64 newname_len_raw) {
-    struct Thread *t = current_thread();
-    if (!t)                                          return -1;
-    struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+// The entry a removal or a rename names: a directory, and a name in it. Filled by
+// dir_entry_at; `dir` is ref-held and the caller clunks it.
+struct dir_entry {
+    struct Spoor         *dir;
+    bool                  point;  // `dir` is a union's mount point, uncrossed: entry_dir picks the member
+    bool                  slash;  // the path ended in '/', which says the entry is a directory
+    enum kpath_leaf_class leaf;   // KPATH_LEAF_NAME unless a path ended in the root, "." or ".."
+    u32                   name_len;
+    char                  name[SYS_WALK_OPEN_NAME_MAX + 1];
+};
 
-    // Validate + copy both names BEFORE resolving fds (cheap rejects first;
-    // matches SYS_WALK_CREATE's name-validate-then-resolve order).
-    char old_scratch[SYS_WALK_OPEN_NAME_MAX + 1];
-    char new_scratch[SYS_WALK_OPEN_NAME_MAX + 1];
-    if (sys_copy_component(oldname_va, oldname_len_raw, old_scratch) != 0) return -T_E_INVAL;
-    if (sys_copy_component(newname_va, newname_len_raw, new_scratch) != 0) return -T_E_INVAL;
+// A whole path as an entry (IDENTITY-DESIGN 9.3.1): the path form of SYS_UNLINK and
+// SYS_RENAME, and the phenotype's unlinkat and renameat. The parent is stalk's, so
+// containment, X-search, mounts and links in the prefix are an open's. The last
+// component is only classified, and only once the parent resolved: what is wrong
+// with the parent is reported first, as Linux does.
+//
+// A union parent stays UNCROSSED and `point` says so (stalk_remove_parent), so that
+// entry_dir picks the member that HOLDS the name, not member 0 or the MCREATE one.
+// The resolver says it itself: a probe of the mount table afterwards could be
+// answered wrongly by a peer's unmount, in both directions (shed audit round 3, F3).
+// A union that dissolves later has no member left to find: ENOENT, never the point.
+static s64 dir_entry_of_kpath(struct Proc *p, const char *kpath, u64 klen,
+                              struct dir_entry *e) {
+    if (!p || !kpath || !p->territory)               return -(s64)T_E_INVAL;
+    if (klen == 0)                                   return -(s64)T_E_NOENT;
+    if (klen > SYS_OPEN_PATH_MAX)                    return -(s64)T_E_NAMETOOLONG;
 
-    // #844: od + nd are REF-HELD borrows; spoor_clunk BOTH on every exit. od==nd
-    // (same dir fd / both FROM_ROOT) means each resolve took a ref -> two clunks
-    // balance. Held across the (possibly blocking) stat + rename 9P ops.
-    struct Spoor *od = sys_resolve_dir_wr(p, olddir_fd_raw);
-    if (!od)                                          return -T_E_BADF;
-    struct Spoor *nd = sys_resolve_dir_wr(p, newdir_fd_raw);
-    if (!nd)                                        { spoor_clunk(od); return -T_E_BADF; }
+    char joined[SYS_OPEN_PATH_MAX + 1];
+    const char *rpath;
+    u64 rlen;
+    if (sys_join_cwd_if_relative(p, SYS_WALK_OPEN_FROM_ROOT, kpath, klen,
+                                 joined, sizeof(joined), &rpath, &rlen) != 0)
+        return -(s64)T_E_NAMETOOLONG;
 
-    // UM-8c F5: a union dirfd holds member[0]. A rename reaches the member that
-    // HOLDS the source (od) and lands the destination in the SAME member when
-    // both fds name one LIVE union (Plan 9 within-member rename), else the
-    // MCREATE member (nd). Non-union dirfds act on od/nd directly; a
-    // cross-member move then falls to spoor_rename_in_dirs's one-device guard
-    // (EXDEV). Once the union has DISSOLVED each handle means its own member[0]
-    // -- two handles on one point may hold different ones (shed r4 F2: taken
-    // while dissolved, the shortcut renamed into od's member[0] a directory the
+    u64 leaf_start, leaf_len;
+    e->leaf = kpath_split_leaf(rpath, rlen, &leaf_start, &leaf_len, &e->slash);
+
+    struct Spoor *root = territory_root_ref(p->territory);
+    if (!root)                                       return -(s64)T_E_INVAL;
+    int serr = T_E_NOENT;
+    e->point = false;
+    e->dir = stalk_remove_parent(p, root, leaf_start ? rpath : ".",
+                                 leaf_start ? leaf_start : 1, &serr, &e->point);
+    spoor_clunk(root);
+    if (!e->dir)                                     return -(s64)serr;
+
+    if (e->leaf != KPATH_LEAF_NAME) leaf_len = 0;
+    if (leaf_len > SYS_WALK_OPEN_NAME_MAX) {
+        spoor_clunk(e->dir);
+        return -(s64)T_E_NAMETOOLONG;
+    }
+    for (u64 i = 0; i < leaf_len; i++) e->name[i] = rpath[leaf_start + i];
+    e->name[leaf_len] = '\0';
+    e->name_len = (u32)leaf_len;
+    return 0;
+}
+
+// Out of line: a rename resolves two paths, and neither buffer may still be on the
+// stack while the other is resolved.
+__attribute__((noinline))
+static s64 dir_entry_of_path(struct Proc *p, u64 path_va, u64 path_len_raw,
+                             struct dir_entry *e) {
+    char kpath[SYS_OPEN_PATH_MAX + 1];
+    s64 c = sys_copy_kpath(path_va, path_len_raw, kpath);
+    if (c != 0)                                      return c;
+    return dir_entry_of_kpath(p, kpath, path_len_raw, e);
+}
+
+// The entry two or three argument registers name: (SYS_NAME_IS_PATH, path), or a
+// directory handle and one component. The name is checked before the handle.
+static s64 dir_entry_at(struct Proc *p, u64 dir_raw, u64 name_va, u64 name_len_raw,
+                        struct dir_entry *e) {
+    if (dir_raw == SYS_NAME_IS_PATH)
+        return dir_entry_of_path(p, name_va, name_len_raw, e);
+    if (sys_copy_component(name_va, name_len_raw, e->name) != 0)
+        return -(s64)T_E_INVAL;
+    // width: sys_copy_component refused a name past SYS_WALK_OPEN_NAME_MAX
+    e->name_len = (u32)name_len_raw;
+    e->leaf  = KPATH_LEAF_NAME;
+    e->slash = false;
+    e->point = false;
+    e->dir   = sys_resolve_dir_wr(p, dir_raw);
+    return e->dir ? 0 : -(s64)T_E_BADF;
+}
+
+// The union a side stands in, or NULL: a path's own mount point, or the one a
+// directory handle was opened on.
+static const struct Spoor *entry_union(const struct dir_entry *e) {
+    if (e->point)                                    return e->dir;
+    return e->dir->union_snap ? e->dir->union_snap->point : NULL;
+}
+
+// The directory an operation on `e` acts on, ref-held (the caller clunks), or NULL
+// with *err a negative -T_E_*. In a union it is the member that HOLDS the name or,
+// with want_create, the first MCREATE member. `*dissolved`: `e` is a handle whose
+// union has dissolved, so it means its own member[0] (sys_union_dirfd_member).
+static struct Spoor *entry_dir(struct Proc *p, const struct dir_entry *e,
+                               bool want_create, s64 *err, bool *dissolved) {
+    *dissolved = false;
+    *err = 0;
+    if (e->point) {
+        int why = 0;
+        struct Spoor *m = want_create
+            ? stalk_union_create_member(p, e->dir, &why)
+            : stalk_union_member_holding(p, e->dir, e->name, &why);
+        if (!m) *err = why ? -(s64)why : -(s64)(want_create ? T_E_ACCES : T_E_NOENT);
+        return m;
+    }
+    struct Spoor *m = sys_union_dirfd_member(p, e->dir, e->name, want_create, err,
+                                             dissolved);
+    if (m || *err != 0)                              return m;
+    spoor_ref(e->dir);
+    return e->dir;
+}
+
+// 0 when `dir` holds a directory by `e`'s name; else -T_E_NOTDIR, -T_E_NOENT, or
+// what the lookup met. The entry itself is asked, not what it points at: a link to
+// a directory is no directory here, as for Linux's rename and unlink.
+static s64 entry_is_dir(struct Proc *p, struct Spoor *dir, const struct dir_entry *e) {
+    struct t_stat st;
+    int why = T_E_NOENT;
+    if (stalk_stat(p, dir, e->name, e->name_len, STALK_NOFOLLOW, &st, &why) != 0)
+        return -(s64)why;
+    return (st.mode & T_S_IFMT) == T_S_IFDIR ? 0 : -(s64)T_E_NOTDIR;
+}
+
+static s64 rename_entry(struct Proc *p, const struct dir_entry *from,
+                        const struct dir_entry *to) {
+    if (from->leaf != KPATH_LEAF_NAME || to->leaf != KPATH_LEAF_NAME)
+        return -(s64)T_E_BUSY;
+
+    // UM-8c F5 / UM-7 F3: a rename reaches the member that HOLDS the source and
+    // lands the destination in the SAME member when both sides name one LIVE union
+    // (Plan 9's within-member rename), else in the destination's own create member.
+    // A cross-member move then falls to spoor_rename_in_dirs's one-device guard
+    // (EXDEV). Once a handle's union has DISSOLVED it means its own member[0] --
+    // two handles on one point may hold different ones (shed r4 F2: taken while
+    // dissolved, the shortcut renamed into the source's member[0] a directory the
     // caller never named for the destination).
-    bool same_union = od->union_snap && od->union_snap->point &&
-                      nd->union_snap && nd->union_snap->point &&
-                      spoor_same_mount_identity(od->union_snap->point,
-                                                nd->union_snap->point);
-    s64 uerr = 0;
-    bool od_dissolved = false;
-    struct Spoor *od_m = sys_union_dirfd_member(p, od, old_scratch, false, &uerr,
-                                                &od_dissolved);
-    if (!od_m && uerr) { spoor_clunk(od); spoor_clunk(nd); return uerr; }
-    struct Spoor *od_target = od_m ? od_m : od;
-    struct Spoor *nd_m = NULL;
-    struct Spoor *nd_target;
-    if (same_union && !od_dissolved) {
-        nd_target = od_target;   // within-member: borrow od_m (clunked once below)
+    bool same_union = spoor_same_mount_identity(entry_union(from), entry_union(to));
+    s64 err = 0;
+    bool from_dissolved = false, to_dissolved = false;
+    struct Spoor *od = entry_dir(p, from, false, &err, &from_dissolved);
+    if (!od)                                         return err;
+    struct Spoor *nd = od;
+    if (same_union && !from_dissolved) {
+        spoor_ref(nd);
     } else {
-        nd_m = sys_union_dirfd_member(p, nd, new_scratch, true, &uerr, NULL);
-        if (!nd_m && uerr) {
-            if (od_m) spoor_clunk(od_m);
-            spoor_clunk(od); spoor_clunk(nd);
-            return uerr;
-        }
-        nd_target = nd_m ? nd_m : nd;
+        nd = entry_dir(p, to, true, &err, &to_dissolved);
+        if (!nd)                                   { spoor_clunk(od); return err; }
     }
 
-    s64 rc = spoor_rename_in_dirs(p, od_target, nd_target, old_scratch, new_scratch);
-    if (od_m) spoor_clunk(od_m);
-    if (nd_m) spoor_clunk(nd_m);
+    // An ending '/' on either path says the source is a directory. Two devices
+    // answer EXDEV first (spoor_rename_in_dirs), so it is not asked there.
+    s64 rc = 0;
+    if ((from->slash || to->slash) && od->dev == nd->dev && od->devno == nd->devno)
+        rc = entry_is_dir(p, od, from);
+    if (rc == 0) rc = spoor_rename_in_dirs(p, od, nd, from->name, to->name);
     spoor_clunk(od);
     spoor_clunk(nd);
     return rc;
+}
+
+// The directories are held (#844) across the 9P ops, which may block.
+static s64 sys_rename_in(struct Proc *p, u64 olddir_raw, u64 old_va, u64 old_len,
+                         u64 newdir_raw, u64 new_va, u64 new_len) {
+    struct dir_entry from, to;
+    s64 rc = dir_entry_at(p, olddir_raw, old_va, old_len, &from);
+    if (rc != 0)                                     return rc;
+    rc = dir_entry_at(p, newdir_raw, new_va, new_len, &to);
+    if (rc == 0) {
+        rc = rename_entry(p, &from, &to);
+        spoor_clunk(to.dir);
+    }
+    spoor_clunk(from.dir);
+    return rc;
+}
+
+// SYS_RENAME with both sides whole paths, testable without a live EL0 thread.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_rename_kpath_for_proc(struct Proc *p, const char *old, u64 old_len,
+                              const char *new, u64 new_len) {
+    struct dir_entry from, to;
+    s64 rc = dir_entry_of_kpath(p, old, old_len, &from);
+    if (rc != 0)                                     return rc;
+    rc = dir_entry_of_kpath(p, new, new_len, &to);
+    if (rc == 0) {
+        rc = rename_entry(p, &from, &to);
+        spoor_clunk(to.dir);
+    }
+    spoor_clunk(from.dir);
+    return rc;
+}
+
+static s64 sys_rename_handler(u64 olddir_fd_raw, u64 oldname_va, u64 oldname_len_raw,
+                               u64 newdir_fd_raw, u64 newname_va, u64 newname_len_raw) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                              return -1;
+    return sys_rename_in(t->proc, olddir_fd_raw, oldname_va, oldname_len_raw,
+                         newdir_fd_raw, newname_va, newname_len_raw);
 }
 
 // #50: the unlink MECHANICS, extracted so the fd-based SYS_UNLINK and the
@@ -5559,37 +5755,64 @@ static s64 spoor_unlink_in_dir(struct Proc *p, struct Spoor *c,
     return c->dev->unlink(c, name, flags);
 }
 
+static s64 unlink_entry(struct Proc *p, const struct dir_entry *e, u32 flags) {
+    bool rmdir = (flags & SYS_UNLINK_REMOVEDIR) != 0;
+    switch (e->leaf) {
+    case KPATH_LEAF_NAME:   break;
+    case KPATH_LEAF_ROOT:   return rmdir ? -(s64)T_E_BUSY  : -(s64)T_E_ISDIR;
+    case KPATH_LEAF_DOT:    return rmdir ? -(s64)T_E_INVAL : -(s64)T_E_ISDIR;
+    // POSIX allows EEXIST for a directory that is not empty; ENOTEMPTY, which Linux
+    // answers, has no name in the registry (ERRORS.md).
+    case KPATH_LEAF_DOTDOT: return rmdir ? -(s64)T_E_EXIST : -(s64)T_E_ISDIR;
+    }
+
+    s64 err = 0;
+    bool dissolved = false;
+    struct Spoor *dir = entry_dir(p, e, false, &err, &dissolved);
+    if (!dir)                                        return err;
+    s64 rc;
+    if (e->slash && !rmdir) {
+        // unlink("x/") removes nothing: the slash says x is a directory, and a
+        // directory is not unlink's. Without the slash the server would remove a file.
+        rc = entry_is_dir(p, dir, e);
+        if (rc == 0) rc = -(s64)T_E_ISDIR;
+    } else {
+        rc = spoor_unlink_in_dir(p, dir, e->name, flags);
+    }
+    spoor_clunk(dir);
+    return rc;
+}
+
+static s64 sys_unlink_in(struct Proc *p, u64 dir_raw, u64 name_va, u64 name_len,
+                         u32 flags) {
+    struct dir_entry e;
+    s64 rc = dir_entry_at(p, dir_raw, name_va, name_len, &e);
+    if (rc != 0)                                     return rc;
+    rc = unlink_entry(p, &e, flags);
+    spoor_clunk(e.dir);
+    return rc;
+}
+
+// SYS_UNLINK with a whole path, testable without a live EL0 thread.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_unlink_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u32 flags) {
+    struct dir_entry e;
+    s64 rc = dir_entry_of_kpath(p, kpath, klen, &e);
+    if (rc != 0)                                     return rc;
+    rc = unlink_entry(p, &e, flags);
+    spoor_clunk(e.dir);
+    return rc;
+}
+
 static s64 sys_unlink_handler(u64 parent_fd_raw, u64 name_va, u64 name_len_raw,
                                u64 flags_raw) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
-    struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!t || !t->proc)                              return -1;
 
-    // Only 0 or SYS_UNLINK_REMOVEDIR permitted; any other bit -> EINVAL (so a
-    // future flag cannot be silently dropped, same discipline as
-    // SYS_WALK_CREATE perm).
-    if (flags_raw & ~(u64)SYS_UNLINK_REMOVEDIR)       return -T_E_INVAL;
-
-    char scratch[SYS_WALK_OPEN_NAME_MAX + 1];
-    if (sys_copy_component(name_va, name_len_raw, scratch) != 0) return -T_E_INVAL;
-
-    // #844: c is a REF-HELD borrow; spoor_clunk on every exit (held across the
-    // possibly-blocking stat + unlink 9P ops).
-    struct Spoor *c = sys_resolve_dir_wr(p, parent_fd_raw);
-    if (!c)                                          return -T_E_BADF;
-
-    // UM-8c F5: a union dirfd holds member[0]; unlink acts on the member that
-    // HOLDS the leaf, not member[0].
-    s64 uerr = 0;
-    struct Spoor *um = sys_union_dirfd_member(p, c, scratch, false, &uerr, NULL);
-    if (!um && uerr) { spoor_clunk(c); return uerr; }
-    struct Spoor *target = um ? um : c;
-
-    s64 rc = spoor_unlink_in_dir(p, target, scratch, (u32)flags_raw);
-    if (um) spoor_clunk(um);
-    spoor_clunk(c);
-    return rc;
+    // Only 0 or SYS_UNLINK_REMOVEDIR; any other bit -> EINVAL, so that a future
+    // flag cannot be silently dropped (SYS_WALK_CREATE's rule for perm).
+    if (flags_raw & ~(u64)SYS_UNLINK_REMOVEDIR)      return -T_E_INVAL;
+    return sys_unlink_in(t->proc, parent_fd_raw, name_va, name_len_raw, (u32)flags_raw);
 }
 
 // =============================================================================
@@ -13097,14 +13320,7 @@ static s64 viv_measure_user_path(u64 path_va, u32 *len_out) {
             return 0;
         }
     }
-    // Linux answers ENAMETOOLONG here. That code is NOT in the errno registry
-    // (docs/ERRORS.md is ABI-bearing and its additions need signoff), and the
-    // native surface answers a bare -1 for the same input -- which a Linux
-    // guest would read as EPERM, a wrong answer. -EINVAL is the honest
-    // available one: an error, correctly attributed to the argument. The
-    // ENAMETOOLONG registration is a named ER-x seam, shared with #83's
-    // observation that SYS_OPEN has the same gap.
-    return -(s64)T_E_INVAL;
+    return -(s64)T_E_NAMETOOLONG;
 }
 
 // A guest path into kernel memory: measured, then read once more under fault
@@ -15488,107 +15704,6 @@ u64 viv_dirent64_encode_run(const u8 *src, u64 src_len,
     return dpos;
 }
 
-// #50: the shared front of the phenotype unlinkat/renameat shells (the
-// create arm has its own richer rows inside sys_open_create_kpath_for_proc):
-// copy the user path, cwd-join (FROM_ROOT -- the decides admit AT_FDCWD
-// only), split the leaf lexically (kpath_split_leaf), apply the mutation
-// rows, and stalk the parent. The rows: a dot/root leaf answers EINVAL
-// (Linux's rmdir(".") row; its unlink/rename shapes are the same EINVAL/
-// EBUSY class); a trailing separator run answers ENOTDIR unless the caller
-// is a directory op (Linux: unlink("f/") and rename("f/", ..) are ENOTDIR;
-// rmdir("d/") is legal). Returns a REF-HELD parent Spoor with the leaf
-// copied NUL-terminated into leaf_scratch (SYS_WALK_OPEN_NAME_MAX + 1), or
-// NULL with *err_out set to the full -T_E_* return value.
-static struct Spoor *viv_mutation_parent(struct Proc *p, u64 path_va,
-                                         bool allow_trailing, char *leaf_scratch,
-                                         bool *is_union_out, s64 *err_out) {
-    *is_union_out = false;
-    u32 plen = 0;
-    s64 m = viv_measure_user_path(path_va, &plen);
-    if (m != 0) { *err_out = m; return NULL; }
-    char kpath[SYS_OPEN_PATH_MAX + 1];
-    for (u32 i = 0; i < plen; i++) {
-        u8 b;
-        if (uaccess_load_u8(path_va + i, &b) != 0)
-            { *err_out = -(s64)T_E_FAULT; return NULL; }
-        kpath[i] = (char)b;
-    }
-    kpath[plen] = '\0';
-
-    char joined[SYS_OPEN_PATH_MAX + 1];
-    const char *rpath;
-    u64 rlen;
-    if (sys_join_cwd_if_relative(p, SYS_WALK_OPEN_FROM_ROOT, kpath, plen,
-                                 joined, sizeof(joined), &rpath, &rlen) != 0)
-        { *err_out = -(s64)T_E_INVAL; return NULL; }
-
-    u64 leaf_start, leaf_len;
-    bool trailing;
-    enum kpath_leaf_class lc = kpath_split_leaf(rpath, rlen,
-                                                &leaf_start, &leaf_len,
-                                                &trailing);
-    if (lc != KPATH_LEAF_NAME)   { *err_out = -(s64)T_E_INVAL;  return NULL; }
-    if (trailing && !allow_trailing)
-                                 { *err_out = -(s64)T_E_NOTDIR; return NULL; }
-    if (leaf_len > SYS_WALK_OPEN_NAME_MAX)
-                                 { *err_out = -(s64)T_E_INVAL;  return NULL; }
-    for (u64 i = 0; i < leaf_len; i++) leaf_scratch[i] = rpath[leaf_start + i];
-    leaf_scratch[leaf_len] = '\0';
-
-    struct Spoor *root = territory_root_ref(p->territory);
-    if (!root)                   { *err_out = -(s64)T_E_INVAL;  return NULL; }
-    // STALK_REMOVE (UM-7 F3): a union parent resolves to the mount point
-    // UNCROSSED; *is_union_out then tells the caller to select the member that
-    // HOLDS the leaf (viv_union_member), not member 0 / the MCREATE member. The
-    // resolver says so itself (stalk_remove_parent). This used to be a probe of
-    // the table AFTER stalk returned, which a peer's unmount could answer
-    // wrongly in both directions -- R2-F4 fixed the shrink to one member by
-    // probing index 0, and a shrink to ZERO still read as "not a union" and
-    // handed the COVERED directory to the mutation (shed audit round 3, F3).
-    // Now the answer is fixed when the resolver chooses: a union that dissolves
-    // afterwards makes stalk_union_member_holding find no member -> ENOENT,
-    // never the point.
-    const char *pp = (leaf_start == 0) ? "." : rpath;
-    u64 pl         = (leaf_start == 0) ? 1   : leaf_start;
-    int serr = T_E_NOENT;
-    bool upoint = false;
-    struct Spoor *parent = stalk_remove_parent(p, root, pp, pl, &serr, &upoint);
-    spoor_clunk(root);
-    if (!parent)                 { *err_out = -(s64)serr;       return NULL; }
-    *is_union_out = upoint;
-    return parent;
-}
-
-// UM-7 F3: two Spoors name the SAME mount-point identity (Plan 9 type+dev+qid
-// == dc / devno / qid.path). The union rename uses it to detect that old and new
-// resolve to the same union point -- the destination then lands in the source
-// member (a within-member rename), not the union's MCREATE member.
-static bool spoor_same_mount_identity(const struct Spoor *a,
-                                      const struct Spoor *b) {
-    return a && b && a->dc == b->dc && a->devno == b->devno &&
-           a->qid.path == b->qid.path;
-}
-
-// UM-7 F3: select the union member a mutation acts on, CONSUMING `resolved`
-// (the uncrossed union point when is_union, else the crossed parent). Returns a
-// ref-held member (caller clunks) or NULL with *err set to a negative -T_E_*:
-//   - not a union            -> `resolved` itself (ownership passes through).
-//   - remove (want_create 0) -> the member that HOLDS `leaf` (first-hit), else
-//                               -T_E_NOENT (no member has the entry).
-//   - create (want_create 1) -> the first MCREATE member, else -T_E_ACCES.
-static struct Spoor *viv_union_member(struct Proc *p, struct Spoor *resolved,
-                                      bool is_union, const char *leaf,
-                                      bool want_create, s64 *err) {
-    if (!is_union) return resolved;
-    int e = 0;
-    struct Spoor *m = want_create
-        ? stalk_union_create_member(p, resolved, &e)
-        : stalk_union_member_holding(p, resolved, leaf, &e);
-    spoor_clunk(resolved);
-    if (!m) *err = e ? -(s64)e : -(s64)(want_create ? T_E_ACCES : T_E_NOENT);
-    return m;
-}
-
 // The TIER-2 shells. Each pairs a PURE translator from kernel/vivarium.c with
 // the uaccess + native-core work that translator deliberately refuses to do.
 // `ctx` is used by exactly one case (clone, LINEAGE L-3d) and ignored by the
@@ -16206,103 +16321,43 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         u32 perm = 0;
         if (vivarium_mkdirat_decide(args[0], args[2], &perm) != VIV_TRANSLATED)
             return -(s64)T_E_NOSYS;
+        // Linux mkdirat returns 0, not a descriptor: the native whole-path mkdir.
         u32 path_len = 0;
         s64 m = viv_measure_user_path(args[1], &path_len);
         if (m != 0)                                  return m;
-        char kpath[SYS_OPEN_PATH_MAX + 1];
-        for (u32 i = 0; i < path_len; i++) {
-            u8 b;
-            if (uaccess_load_u8(args[1] + i, &b) != 0) return -(s64)T_E_FAULT;
-            kpath[i] = (char)b;
-        }
-        kpath[path_len] = '\0';
-        // Linux mkdirat returns 0, not a descriptor, so the create keeps its
-        // Spoor rather than installing one: a number published and closed
-        // again is a window in which a peer thread could reuse it and have
-        // its own file closed.
-        struct Spoor *made = NULL;
-        const struct sys_open_finish how = { .keep = &made };
-        s64 rc = sys_open_create_kpath_how(p, SYS_WALK_OPEN_FROM_ROOT,
-                                           kpath, path_len,
-                                           0 /*OREAD*/, (u64)perm, &how);
-        if (rc < 0) return rc;
-        spoor_clunk(made);
-        return 0;
+        return sys_mkdir_path(p, args[1], path_len, 0, (u64)perm);
     }
 
     case VIV_LINUX_UNLINKAT: {
         // unlinkat(dirfd, path, flags): x0 dirfd, x1 path, x2 flags. The
         // decide maps flags onto SYS_UNLINK's (0 <-> file, AT_REMOVEDIR <->
-        // REMOVEDIR); the shell splits the path and runs the SAME extracted
-        // mechanics (spoor_unlink_in_dir) the fd-based SYS_UNLINK runs.
+        // REMOVEDIR); the rest is SYS_UNLINK with a whole path.
         u32 tflags = 0;
         if (vivarium_unlinkat_decide(args[0], args[2], &tflags)
                 != VIV_TRANSLATED)
             return -(s64)T_E_NOSYS;
-        char leaf[SYS_WALK_OPEN_NAME_MAX + 1];
-        s64 err = 0;
-        bool is_union = false;
-        struct Spoor *resolved = viv_mutation_parent(
-            p, args[1], /*allow_trailing=*/tflags != 0, leaf, &is_union, &err);
-        if (!resolved) return err;
-        // UM-7 F3: a union parent resolves to the mount POINT; act on the member
-        // that HOLDS the leaf, not member 0 / the MCREATE member.
-        struct Spoor *parent = viv_union_member(p, resolved, is_union, leaf,
-                                                /*want_create=*/false, &err);
-        if (!parent) return err;   // resolved already consumed
-        s64 rc = spoor_unlink_in_dir(p, parent, leaf, tflags);
-        spoor_clunk(parent);
-        return rc;
+        u32 path_len = 0;
+        s64 m = viv_measure_user_path(args[1], &path_len);
+        if (m != 0)                                  return m;
+        return sys_unlink_in(p, SYS_NAME_IS_PATH, args[1], path_len, tflags);
     }
 
     case VIV_LINUX_RENAMEAT:
     case VIV_LINUX_RENAMEAT2: {
         // renameat(olddirfd, oldpath, newdirfd, newpath): x0..x3;
-        // renameat2 adds flags in x4 (admitted: exactly 0). One decide, one
-        // shell -- the 1:1 map onto the extracted spoor_rename_in_dirs
-        // (Linux's replace-existing atomicity IS SYS_RENAME's contract).
+        // renameat2 adds flags in x4 (admitted: exactly 0). One decide, then
+        // SYS_RENAME with two whole paths (Linux's replace-existing atomicity IS
+        // its contract).
         u64 rflags = (linux_nr == VIV_LINUX_RENAMEAT2) ? args[4] : 0;
         if (vivarium_renameat_decide(args[0], args[2], rflags)
                 != VIV_TRANSLATED)
             return -(s64)T_E_NOSYS;
-        char oldleaf[SYS_WALK_OPEN_NAME_MAX + 1];
-        char newleaf[SYS_WALK_OPEN_NAME_MAX + 1];
-        s64 err = 0;
-        bool od_union = false, nd_union = false;
-        struct Spoor *od_res = viv_mutation_parent(p, args[1],
-                                                   /*allow_trailing=*/false,
-                                                   oldleaf, &od_union, &err);
-        if (!od_res) return err;
-        struct Spoor *nd_res = viv_mutation_parent(p, args[3],
-                                                   /*allow_trailing=*/false,
-                                                   newleaf, &nd_union, &err);
-        if (!nd_res) { spoor_clunk(od_res); return err; }
-        // UM-7 F3: a union rename is WITHIN the source member (Plan 9 -- a 9P
-        // Trenameat is one server). When old and new name the SAME union point,
-        // the destination lands in the member holding the source, not the
-        // union's MCREATE member. Otherwise the source parent selects the member
-        // holding oldleaf and a different-union / non-union dest selects its
-        // create target; spoor_rename_in_dirs's one-device guard then answers a
-        // genuine cross-member move EXDEV.
-        bool same_union = od_union && nd_union &&
-                          spoor_same_mount_identity(od_res, nd_res);
-        struct Spoor *od = viv_union_member(p, od_res, od_union, oldleaf,
-                                            /*want_create=*/false, &err);
-        if (!od) { spoor_clunk(nd_res); return err; }
-        struct Spoor *nd;
-        if (same_union) {
-            spoor_clunk(nd_res);
-            nd = od;
-            spoor_ref(nd);
-        } else {
-            nd = viv_union_member(p, nd_res, nd_union, newleaf,
-                                  /*want_create=*/true, &err);
-            if (!nd) { spoor_clunk(od); return err; }
-        }
-        s64 rc = spoor_rename_in_dirs(p, od, nd, oldleaf, newleaf);
-        spoor_clunk(od);
-        spoor_clunk(nd);
-        return rc;
+        u32 old_len = 0, new_len = 0;
+        s64 m = viv_measure_user_path(args[1], &old_len);
+        if (m == 0) m = viv_measure_user_path(args[3], &new_len);
+        if (m != 0)                                  return m;
+        return sys_rename_in(p, SYS_NAME_IS_PATH, args[1], old_len,
+                             SYS_NAME_IS_PATH, args[3], new_len);
     }
 
     case VIV_LINUX_GETDENTS64:

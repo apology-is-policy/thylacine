@@ -27,8 +27,8 @@
 #define NCALL 16
 static long nums[NCALL], args[NCALL][6];
 static char paths[NCALL][POUCH_PATH_MAX + 8];
-static int calls, failures, checks, parent_calls, fstat_calls, fstat_errno, fstat_fd;
-static long r_open, r_create, r_flags, parent_ret;
+static int calls, failures, checks, fstat_calls, fstat_errno, fstat_fd;
+static long r_open, r_create, r_flags;
 static unsigned fstat_mode;
 static void *pouch_sock_resolve(int fd) { (void)fd; return 0; }
 static void note_path(int i, long ptr, long len) {
@@ -40,7 +40,7 @@ static long sys(long n, long a, long b, long c, long d, long e, long f) {
  int i = calls++;
  if (i < NCALL) { nums[i] = n; args[i][0] = a; args[i][1] = b; args[i][2] = c; args[i][3] = d; args[i][4] = e; args[i][5] = f; }
  if (n == SYS_thyla_open) { if (a == POUCH_FROM_ROOT || (a >= 0 && a < 64)) note_path(i, b, c); return r_open; }
- if (n == SYS_thyla_walk_create) { note_path(i, b, c); return r_create; }
+ if (n == SYS_thyla_open_create) { note_path(i, b, c); return r_create; }
  if (n == SYS_thyla_handle_flags_set) return r_flags;
  return 0;
 }
@@ -64,10 +64,6 @@ static long sys(long n, long a, long b, long c, long d, long e, long f) {
 #define __syscall_cp4(n,a,b,c,d) sc4(n,a,b,c,d)
 /* The series' own decoder (src/internal/syscall_ret.c): a -1 reads EIO, as on the device. */
 #include "syscall-ret-under-test.c"
-int __pouch_open_parent(int atfd, const char *path, const char **leaf, size_t *llen, int *dirreq) {
- size_t n = strlen(path);
- (void)atfd; parent_calls++; *dirreq = n && path[n - 1] == '/'; *leaf = path; *llen = n - (size_t)*dirreq; return (int)parent_ret;
-}
 /* The host's mode_t is promotable; the guest's is not. */
 #define mode_t unsigned
 /* musl's aarch64 struct stat field names. */
@@ -132,8 +128,8 @@ static int at(long n) { for (int i = 0; i < calls && i < NCALL; i++) if (nums[i]
 static int closed(long fd) { int i = at(SYS_close); return count(SYS_close) == 1 && args[i][0] == fd; }
 #define CASE(name, expr) do { ++checks; int ok = (expr); printf("%s %s\n", ok ? "PASS" : "FAIL", name); failures += !ok; } while (0)
 static void reset(void) {
- calls = parent_calls = fstat_calls = fstat_errno = so_calls = so_flags = public_fstat_calls = 0; so_mode = 0; fstat_fd = -1; fstat_mode = 0;
- r_open = 7; r_create = r_flags = 0; parent_ret = 3; so_ret = 9; memset(paths, 0, sizeof paths); so_path[0] = 0;
+ calls = fstat_calls = fstat_errno = so_calls = so_flags = public_fstat_calls = 0; so_mode = 0; fstat_fd = -1; fstat_mode = 0;
+ r_open = 7; r_create = r_flags = 0; so_ret = 9; memset(paths, 0, sizeof paths); so_path[0] = 0;
  mm_calls = fst_calls = fst_fail = fd_calls = 0; mm_ret = mapped; map_size_out = 166; fd_ret = stdin; fd_fd = -1;
  errno = EDOM;
 }
@@ -159,14 +155,17 @@ int main(void) {
  reset(); r_open = -ENOENT; CASE("raw-kernel-errno", tested_pouch_sys_open("/nope", O_RDONLY, 0) == -ENOENT && errno == EDOM);
  reset(); CASE("raw-null", tested_pouch_sys_open(NULL, O_RDONLY, 0) == -EFAULT && errno == EDOM && calls == 0);
  reset(); CASE("raw-accmode", tested_pouch_sys_open("/f", O_ACCMODE, 0) == -EINVAL && errno == EDOM && calls == 0);
- reset(); CASE("raw-creat-directory", tested_pouch_sys_open("/d", O_RDWR | O_CREAT | O_DIRECTORY, 0644) == -EINVAL && errno == EDOM && calls == 0 && parent_calls == 0);
+ reset(); CASE("raw-creat-directory", tested_pouch_sys_open("/d", O_RDWR | O_CREAT | O_DIRECTORY, 0644) == -EINVAL && errno == EDOM && calls == 0);
  reset(); CASE("raw-tmpfile", tested_pouch_sys_open("/d", O_RDWR | O_TMPFILE, 0600) == -ENOTSUP && errno == EDOM && calls == 0);
  reset(); CASE("raw-empty", tested_pouch_sys_open("", O_RDONLY, 0) == -ENOENT && errno == EDOM && calls == 0);
  reset(); CASE("raw-too-long", tested_pouch_sys_open(over, O_RDONLY, 0) == -ENAMETOOLONG && errno == EDOM && calls == 0);
- reset(); parent_ret = -ENOENT; CASE("raw-parent-errno", tested_pouch_sys_open("/no/f", O_WRONLY | O_CREAT, 0600) == -ENOENT && errno == EDOM && calls == 0);
- reset(); CASE("raw-dirreq", tested_pouch_sys_open("/d/", O_WRONLY | O_CREAT, 0600) == -EISDIR && errno == EDOM && closed(3) && count(SYS_thyla_walk_create) == 0);
- reset(); r_create = -EACCES; CASE("raw-create-errno", tested_pouch_sys_open("/f", O_WRONLY | O_CREAT | O_EXCL, 0600) == -EACCES && errno == EDOM && closed(3));
- reset(); r_create = 8; CASE("raw-create-ok", tested_pouch_sys_open("/f", O_WRONLY | O_CREAT | O_EXCL, 0640) == 8 && errno == EDOM && (i = at(SYS_thyla_walk_create)) >= 0 && args[i][4] == 0640 && closed(3));
+ /* A create is one call with the whole path, its slash included, and its answer is the answer. */
+ reset(); r_create = -ENOENT; CASE("raw-create-no-parent", tested_pouch_sys_open("/no/f", O_WRONLY | O_CREAT, 0600) == -ENOENT && errno == EDOM && calls == 1 && args[0][0] == POUCH_FROM_ROOT && strcmp(paths[0], "/no/f") == 0);
+ reset(); r_create = -EISDIR; CASE("raw-create-slash", tested_pouch_sys_open("/d/", O_WRONLY | O_CREAT, 0600) == -EISDIR && errno == EDOM && calls == 1 && strcmp(paths[0], "/d/") == 0 && args[0][3] == (long)POUCH_OWRITE);
+ reset(); r_create = -EACCES; CASE("raw-create-errno", tested_pouch_sys_open("/f", O_WRONLY | O_CREAT | O_EXCL, 0600) == -EACCES && errno == EDOM && calls == 1);
+ reset(); r_create = 8; CASE("raw-create-excl", tested_pouch_sys_open("/f", O_WRONLY | O_CREAT | O_EXCL, 0640) == 8 && errno == EDOM && calls == 1 && nums[0] == SYS_thyla_open_create && args[0][3] == (long)(POUCH_OWRITE | POUCH_OEXCL) && args[0][4] == 0640);
+ reset(); r_create = 8; CASE("raw-create-trunc", tested_pouch_sys_open("/f", O_RDWR | O_CREAT | O_TRUNC, 07640) == 8 && calls == 1 && args[0][3] == (long)(POUCH_ORDWR | POUCH_OTRUNC) && args[0][4] == 0640);
+ reset(); CASE("raw-create-too-long", tested_pouch_sys_open(over, O_WRONLY | O_CREAT, 0600) == -ENAMETOOLONG && calls == 0);
  reset(); fstat_errno = EACCES; CASE("raw-fstat-errno-kept", tested_pouch_sys_open("/d", O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0) == -EACCES && errno == EDOM && fstat_fd == 7 && closed(7));
  reset(); fstat_mode = S_IFREG; CASE("raw-notdir", tested_pouch_sys_open("/f", O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0) == -ENOTDIR && errno == EDOM && closed(7));
  /* The tripwire counts a public fstat (the control), and the helper never makes one. */
@@ -178,7 +177,7 @@ int main(void) {
  reset(); r_open = -ENOENT; CASE("wrapper-errno", tested_openat(AT_FDCWD, "/nope", O_RDONLY) == -1 && errno == ENOENT);
  reset(); CASE("wrapper-ok", tested_openat(AT_FDCWD, "/f", O_RDONLY) == 7 && errno == EDOM);
  reset(); CASE("wrapper-dirfd", tested_openat(3, "f", O_RDONLY) == -1 && errno == ENOTSUP && calls == 0);
- reset(); r_create = 8; CASE("wrapper-mode", tested_openat(AT_FDCWD, "/f", O_WRONLY | O_CREAT, 0640) == 8 && (i = at(SYS_thyla_walk_create)) >= 0 && args[i][4] == 0640);
+ reset(); r_create = 8; CASE("wrapper-mode", tested_openat(AT_FDCWD, "/f", O_WRONLY | O_CREAT, 0640) == 8 && (i = at(SYS_thyla_open_create)) >= 0 && args[i][4] == 0640);
 
  /* __map_file: one raw open, then a private read-only map of the whole file; the descriptor is closed either way. */
  reset(); CASE("map-ok", __map_file("/zone", &size) == (const unsigned char *)mapped && size == 166 && so_calls == 1 && strcmp(so_path, "/zone") == 0 && so_flags == (O_RDONLY | O_CLOEXEC | O_NONBLOCK) && mm_calls == 1 && mm_len == 166 && mm_prot == PROT_READ && mm_flags == MAP_PRIVATE && mm_fd == 9 && mm_off == 0 && closed(9));

@@ -506,6 +506,47 @@ static struct Spoor *fix_create(struct Spoor *nc, const char *name, int omode,
     return nc;
 }
 
+// The fixture's removal and rename: the server's checks and errnos over the static
+// tree, and a record of what was asked. Nothing leaves the tree, so each row of a
+// table meets the same one.
+struct fix_mut {
+    int  calls;
+    u64  dir, dir2;                          // the parents' qid paths
+    char name[SYS_WALK_OPEN_NAME_MAX + 1];
+    char name2[SYS_WALK_OPEN_NAME_MAX + 1];
+    u32  flags;
+};
+static struct fix_mut g_fix_mut;
+
+static void fix_mut_name(char *dst, const char *src) {
+    size_t l = 0;
+    for (; src[l] != '\0' && l < SYS_WALK_OPEN_NAME_MAX; l++) dst[l] = src[l];
+    dst[l] = '\0';
+}
+
+static int fix_unlink(struct Spoor *parent, const char *name, u32 flags) {
+    g_fix_mut.calls++;
+    g_fix_mut.dir   = parent->qid.path;
+    g_fix_mut.flags = flags;
+    fix_mut_name(g_fix_mut.name, name);
+    struct Qid q;
+    if (!fix_walk_one(parent->qid.path, name, &q)) return -T_E_NOENT;
+    bool isdir = (q.type & QTDIR) != 0;
+    if (flags & SYS_UNLINK_REMOVEDIR)              return isdir ? 0 : -T_E_NOTDIR;
+    return isdir ? -T_E_ISDIR : 0;
+}
+
+static int fix_rename(struct Spoor *od, const char *old, struct Spoor *nd,
+                      const char *new) {
+    g_fix_mut.calls++;
+    g_fix_mut.dir  = od->qid.path;
+    g_fix_mut.dir2 = nd->qid.path;
+    fix_mut_name(g_fix_mut.name, old);
+    fix_mut_name(g_fix_mut.name2, new);
+    struct Qid q;
+    return fix_walk_one(od->qid.path, old, &q) ? 0 : -T_E_NOENT;
+}
+
 static int fix_close(struct Spoor *c) {
     (void)c;                                     // qid-based: no heap aux
     g_fix_intr_closes++;
@@ -660,6 +701,8 @@ static struct Dev stalkfix = {
     .readlink      = fix_readlink,   // D-1: the expansion RPC
     .remote        = fix_remote,     // DISTRO 4.6: served links
     .create        = fix_create,     // #50: the SYS_OPEN_CREATE battery
+    .rename        = fix_rename,
+    .unlink        = fix_unlink,
     .readdir       = fix_readdir,    // UM: the union readdir merge tests
 };
 
@@ -2304,7 +2347,7 @@ void test_stalk_union_create_no_target(void) {
 // several mounts), so its create target is that member, MCREATE or not -- on
 // BOTH routes (shed audit r4 F5). The resolver's STALK_CREATE has always crossed
 // a one-member point plainly; stalk_union_create_member, which the dirfd routes
-// use (SYS_WALK_CREATE, rename's destination, viv's mutation parent), answered
+// use (SYS_WALK_CREATE, rename's destination, a whole path's parent), answered
 // NULL -> EACCES for the same point, so openat(O_CREAT) created what a create
 // through the union dirfd refused. um2 is member[0] and the only MCREATE member;
 // unmount drops member[0], leaving um1 (qid 22), which has no MCREATE. um2 is
@@ -4991,6 +5034,9 @@ void test_stalk_open_create_leaf_rows(void) {
           "mkdir(.) answers EEXIST (Linux filename_create)" },
         { "/",      1, 0, (u64)SYS_WALK_CREATE_DMDIR | 0755, -(s64)T_E_EXIST,
           "mkdir(/) answers EEXIST" },
+        { "/nosuch/.", 9, 0, (u64)SYS_WALK_CREATE_DMDIR | 0755, -(s64)T_E_NOENT,
+          "a missing parent is reported before the dot leaf" },
+        { "",       0, 1, 0644, -(s64)T_E_NOENT, "an empty path" },
         { "/a/x",   4, 1 | 0x80 /*OPATH*/, 0644, -(s64)T_E_INVAL,
           "OPATH is rejected (a navigation handle cannot want creation)" },
         { "/a/x",   4, 1 | 0x8 /*stray bit*/, 0644, -(s64)T_E_INVAL,
@@ -5051,6 +5097,204 @@ void test_stalk_open_create_containment_and_denials(void) {
     TEST_EXPECT_EQ((u64)g_fixmade_n, (u64)made_before,
                    "neither symlink row created anything");
     ocp_teardown(p);
+}
+
+// A whole path in place of a directory handle and a name (IDENTITY-DESIGN 9.3.1).
+// `dir` is the qid of the directory the server is asked in, or NOT_ASKED.
+#define NOT_ASKED ((u64)-1)
+#define RMDIR     SYS_UNLINK_REMOVEDIR
+
+static u64 mut_len(const char *z) {
+    u64 n = 0;
+    while (z[n] != '\0') n++;
+    return n;
+}
+
+void test_stalk_path_unlink(void) {
+    struct Proc *p = ocp_proc("/a");
+    TEST_ASSERT(p != NULL, "proc + cwd=/a");
+    struct { const char *path; u32 flags; s64 want; u64 dir; const char *name; const char *why; } rows[] = {
+        { "b",            0, 0, 1, "b",    "a relative path starts at the cwd" },
+        { "/a/deep/leaf", 0, 0, 3, "leaf", "an absolute path of three components" },
+        { "/lndir/leaf",  0, 0, 3, "leaf", "a link in the prefix is followed" },
+        { "/lnb",         0, 0, 0, "lnb",  "a final link is removed, not followed" },
+        { "../../xfile",  0, 0, 0, "xfile", "'..' stops at the root (I-28)" },
+        { "/a/deep",      0, -(s64)T_E_ISDIR,  1, "deep", "unlink of a directory: the server's answer" },
+        { "/a/deep",  RMDIR, 0, 1, "deep", "rmdir" },
+        { "/a/deep/", RMDIR, 0, 1, "deep", "rmdir with an ending slash" },
+        { "/a/b/",    RMDIR, -(s64)T_E_NOTDIR, 1, "b", "rmdir of a file: the server's answer" },
+        { "/a/deep/",     0, -(s64)T_E_ISDIR,  NOT_ASKED, "", "unlink(dir/)" },
+        { "/a/b/",        0, -(s64)T_E_NOTDIR, NOT_ASKED, "", "unlink(file/) removes nothing" },
+        { "/a/nosuch/",   0, -(s64)T_E_NOENT,  NOT_ASKED, "", "unlink(nothing/)" },
+        { "/lndir/",      0, -(s64)T_E_NOTDIR, NOT_ASKED, "", "unlink(link to a directory/): the link is no directory" },
+        { "/",            0, -(s64)T_E_ISDIR,  NOT_ASKED, "", "unlink(/)" },
+        { "/",        RMDIR, -(s64)T_E_BUSY,   NOT_ASKED, "", "rmdir(/)" },
+        { "/a/.",         0, -(s64)T_E_ISDIR,  NOT_ASKED, "", "unlink(.)" },
+        { ".",        RMDIR, -(s64)T_E_INVAL,  NOT_ASKED, "", "rmdir(.)" },
+        { "/a/..",        0, -(s64)T_E_ISDIR,  NOT_ASKED, "", "unlink(..)" },
+        { "/a/..",    RMDIR, -(s64)T_E_EXIST,  NOT_ASKED, "", "rmdir(..)" },
+        { "/nosuch/.", RMDIR, -(s64)T_E_NOENT, NOT_ASKED, "", "a missing parent comes before the dot" },
+        { "/nosuch/x",    0, -(s64)T_E_NOENT,  NOT_ASKED, "", "a missing parent" },
+        { "/a/b/x",       0, -(s64)T_E_NOTDIR, NOT_ASKED, "", "a file as the parent" },
+        { "/nox/sekret",  0, -(s64)T_E_ACCES,  NOT_ASKED, "", "a parent the caller cannot search" },
+        { "/nox/sekret/", 0, -(s64)T_E_ACCES,  NOT_ASKED, "", "the ending slash tells nothing about it either" },
+        { "",             0, -(s64)T_E_NOENT,  NOT_ASKED, "", "an empty path" },
+    };
+    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+        s64 rc = sys_unlink_kpath_for_proc(p, rows[i].path, mut_len(rows[i].path),
+                                           rows[i].flags);
+        TEST_EXPECT_EQ(rc, rows[i].want, rows[i].why);
+        TEST_EXPECT_EQ(g_fix_mut.dir, rows[i].dir, rows[i].why);
+        TEST_EXPECT_EQ(g_fix_mut.flags, rows[i].dir == NOT_ASKED ? 0u : rows[i].flags, rows[i].why);
+        TEST_EXPECT_EQ(fix_streq(g_fix_mut.name, rows[i].name), true, rows[i].why);
+    }
+    ocp_teardown(p);
+}
+
+void test_stalk_path_rename(void) {
+    struct Proc *p = ocp_proc("/a");
+    TEST_ASSERT(p != NULL, "proc + cwd=/a");
+    struct { const char *old, *new; s64 want; u64 dir, dir2; const char *n1, *n2, *why; } rows[] = {
+        { "b", "deep/c",         0, 1, 3, "b", "c", "two relative paths, two parents" },
+        { "/lnb", "/a/x",        0, 0, 1, "lnb", "x", "a final link is renamed, not followed" },
+        { "/a/deep/", "/moved/", 0, 1, 0, "deep", "moved", "a directory may carry the slash on both sides" },
+        { "/a/b/", "/x",  -(s64)T_E_NOTDIR, NOT_ASKED, 0, "", "", "a file may not, as the source" },
+        { "/a/b", "/x/",  -(s64)T_E_NOTDIR, NOT_ASKED, 0, "", "", "nor on the destination" },
+        { "/lndir/", "/x", -(s64)T_E_NOTDIR, NOT_ASKED, 0, "", "", "nor a link to a directory" },
+        { "/nosuch/", "/x", -(s64)T_E_NOENT, NOT_ASKED, 0, "", "", "nothing there comes before the slash" },
+        { "/a/.", "/x",   -(s64)T_E_BUSY,   NOT_ASKED, 0, "", "", "a dot source" },
+        { "/a/b", "/a/..", -(s64)T_E_BUSY,  NOT_ASKED, 0, "", "", "a dotdot destination" },
+        { "/", "/x",      -(s64)T_E_BUSY,   NOT_ASKED, 0, "", "", "the root" },
+        { "/a/.", "/nosuch/y", -(s64)T_E_NOENT, NOT_ASKED, 0, "", "", "a missing parent comes before the dot" },
+        { "/nosuch/y", "/x", -(s64)T_E_NOENT, NOT_ASKED, 0, "", "", "a missing source parent" },
+        { "/a/b", "/nox/x", -(s64)T_E_ACCES, NOT_ASKED, 0, "", "", "a destination the caller cannot write" },
+        { "/a/b", "",     -(s64)T_E_NOENT,  NOT_ASKED, 0, "", "", "an empty destination" },
+    };
+    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+        s64 rc = sys_rename_kpath_for_proc(p, rows[i].old, mut_len(rows[i].old),
+                                           rows[i].new, mut_len(rows[i].new));
+        TEST_EXPECT_EQ(rc, rows[i].want, rows[i].why);
+        TEST_EXPECT_EQ(g_fix_mut.dir, rows[i].dir, rows[i].why);
+        TEST_EXPECT_EQ(g_fix_mut.dir2, rows[i].dir2, rows[i].why);
+        TEST_EXPECT_EQ(fix_streq(g_fix_mut.name, rows[i].n1), true, rows[i].why);
+        TEST_EXPECT_EQ(fix_streq(g_fix_mut.name2, rows[i].n2), true, rows[i].why);
+    }
+    ocp_teardown(p);
+}
+
+// In a union a removal acts on the member that HOLDS the name; a rename whose two
+// paths name one union stays in the source's member, and one that comes from
+// elsewhere lands in the MCREATE member. Then another device over a directory: the
+// answer is EXDEV, before the rule about the ending slash.
+void test_stalk_path_names_in_unions_and_mounts(void) {
+    struct Proc *p = ocp_proc("/");
+    TEST_ASSERT(p != NULL, "proc");
+    struct Spoor *root = p->territory->root_spoor;
+    struct Spoor *um1 = stalk(p, root, "um1",  3, STALK_WALK,  0);
+    struct Spoor *um2 = stalk(p, root, "um2",  3, STALK_WALK,  0);
+    struct Spoor *pt  = stalk(p, root, "umpt", 4, STALK_MOUNT, 0);
+    struct Spoor *mp  = stalk(p, root, "loop", 4, STALK_MOUNT, 0);
+    struct Spoor *other = fix_root_nowa();
+    if (other) other->devno = spoor_next_devno();
+    int m1 = um1 && pt ? mount(p->territory, um1, pt, MBEFORE | MCREATE) : -1;
+    int m2 = um2 && pt ? mount(p->territory, um2, pt, MAFTER) : -1;
+    int m3 = mp && other ? mount(p->territory, other, mp, MREPL) : -1;
+    if (um1) spoor_clunk(um1);
+    if (um2) spoor_clunk(um2);
+    if (pt) spoor_clunk(pt);
+    if (mp) spoor_clunk(mp);
+    if (other) spoor_clunk(other);
+
+    g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+    s64 un = sys_unlink_kpath_for_proc(p, "/umpt/only2", 11, 0);
+    u64 un_dir = g_fix_mut.dir;
+    s64 gone = sys_unlink_kpath_for_proc(p, "/umpt/nosuch", 12, 0);
+    g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+    s64 in = sys_rename_kpath_for_proc(p, "/umpt/only2", 11, "/umpt/z", 7);
+    struct fix_mut in_m = g_fix_mut;
+    g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+    s64 into = sys_rename_kpath_for_proc(p, "/a/b", 4, "/umpt/z", 7);
+    struct fix_mut into_m = g_fix_mut;
+    g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+    s64 x  = sys_rename_kpath_for_proc(p, "/a/b", 4, "/loop/z", 7);
+    s64 xs = sys_rename_kpath_for_proc(p, "/a/b/", 5, "/loop/z", 7);
+    int x_calls = g_fix_mut.calls;
+    ocp_teardown(p);
+
+    TEST_EXPECT_EQ(m1 | m2 | m3, 0, "the union and the second device are mounted");
+    TEST_EXPECT_EQ(un, (s64)0, "unlink in the union");
+    TEST_EXPECT_EQ(un_dir, (u64)25, "in the member that holds the name (um2)");
+    TEST_EXPECT_EQ(gone, -(s64)T_E_NOENT, "a name no member holds");
+    TEST_EXPECT_EQ(in, (s64)0, "rename inside the union");
+    TEST_EXPECT_EQ(in_m.dir, (u64)25, "from um2");
+    TEST_EXPECT_EQ(in_m.dir2, (u64)25, "to um2, not to the MCREATE member");
+    TEST_EXPECT_EQ(into, (s64)0, "rename into the union");
+    TEST_EXPECT_EQ(into_m.dir, (u64)1, "from /a");
+    TEST_EXPECT_EQ(into_m.dir2, (u64)22, "to the MCREATE member (um1)");
+    TEST_EXPECT_EQ(x, -(s64)T_E_XDEV, "another device");
+    TEST_EXPECT_EQ(xs, -(s64)T_E_XDEV, "another device, before the slash");
+    TEST_EXPECT_EQ(x_calls, 0, "and no server was asked");
+}
+
+// The reason for the path form: with every handle in use a Proc can still remove,
+// rename and make a directory. The control is the call that answers a handle.
+void test_stalk_path_calls_need_no_handle(void) {
+    fixmade_reset();
+    struct Proc *p = ocp_proc("/");
+    TEST_ASSERT(p != NULL, "proc");
+    int filled = 0;
+    while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) filled++;
+    u64 i0 = handle_table_installs(p);
+    u64 dmdir = (u64)SYS_WALK_CREATE_DMDIR | 0755;
+    s64 opened = sys_open_create_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT,
+                                                "/a/one", 6, 0, dmdir);
+    s64 made = sys_mkdir_kpath_for_proc(p, "/a/two/", 7, dmdir);
+    u64 made_in = g_fix_create_last_parent;
+    s64 again = sys_mkdir_kpath_for_proc(p, "/a/two", 6, dmdir);
+    s64 un = sys_unlink_kpath_for_proc(p, "/a/b", 4, 0);
+    s64 rn = sys_rename_kpath_for_proc(p, "/a/b", 4, "/a/c", 4);
+    s64 dot = sys_mkdir_kpath_for_proc(p, "/nosuch/.", 9, dmdir);
+    s64 file = sys_mkdir_kpath_for_proc(p, "/a/three", 8, 0755);
+    u64 installs = handle_table_installs(p) - i0;
+    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    ocp_teardown(p);
+
+    TEST_EXPECT_EQ(filled > 0, true, "the fill took every free slot");
+    TEST_EXPECT_EQ(opened, -(s64)T_E_MFILE, "control: a call that answers a handle is refused");
+    TEST_EXPECT_EQ(made, (s64)0, "mkdir by path");
+    TEST_EXPECT_EQ(made_in, (u64)1, "in /a");
+    TEST_EXPECT_EQ(again, -(s64)T_E_EXIST, "the directory is really there");
+    TEST_EXPECT_EQ(un, (s64)0, "unlink by path");
+    TEST_EXPECT_EQ(rn, (s64)0, "rename by path");
+    TEST_EXPECT_EQ(dot, -(s64)T_E_NOENT, "mkdir(missing/.) names the missing parent");
+    TEST_EXPECT_EQ(file, -(s64)T_E_INVAL, "without DMDIR it is not mkdir");
+    TEST_EXPECT_EQ(installs, (u64)0, "nothing was installed");
+}
+
+// Too long, by the path and by its last component; one byte less is looked up.
+void test_stalk_path_too_long(void) {
+    struct Proc *p = ocp_proc("/a");
+    TEST_ASSERT(p != NULL, "proc");
+    static char buf[SYS_OPEN_PATH_MAX + 2];
+    for (u64 i = 0; i < sizeof(buf); i++) buf[i] = 'n';
+    buf[0] = '/';
+    s64 path  = sys_unlink_kpath_for_proc(p, buf, SYS_OPEN_PATH_MAX + 1, 0);
+    s64 name  = sys_unlink_kpath_for_proc(p, buf, SYS_WALK_OPEN_NAME_MAX + 2, 0);
+    s64 fits  = sys_unlink_kpath_for_proc(p, buf, SYS_WALK_OPEN_NAME_MAX + 1, 0);
+    s64 join  = sys_unlink_kpath_for_proc(p, buf + 1, SYS_OPEN_PATH_MAX, 0);
+    s64 to    = sys_rename_kpath_for_proc(p, "b", 1, buf, SYS_WALK_OPEN_NAME_MAX + 2);
+    s64 mk    = sys_mkdir_kpath_for_proc(p, buf, SYS_WALK_OPEN_NAME_MAX + 2,
+                                         (u64)SYS_WALK_CREATE_DMDIR | 0755);
+    ocp_teardown(p);
+
+    TEST_EXPECT_EQ(path, -(s64)T_E_NAMETOOLONG, "a path over the bound");
+    TEST_EXPECT_EQ(name, -(s64)T_E_NAMETOOLONG, "a name over the bound");
+    TEST_EXPECT_EQ(fits, -(s64)T_E_NOENT, "the longest name is looked up");
+    TEST_EXPECT_EQ(join, -(s64)T_E_NAMETOOLONG, "a relative path the cwd makes too long");
+    TEST_EXPECT_EQ(to, -(s64)T_E_NAMETOOLONG, "a rename's destination");
+    TEST_EXPECT_EQ(mk, -(s64)T_E_NAMETOOLONG, "mkdir");
 }
 
 // An existing name in a directory the caller may search but not write answers

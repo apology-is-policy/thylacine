@@ -4621,6 +4621,11 @@ struct test_case g_tests[] = {
     { "stalk.open_create_leaf_rows",   test_stalk_open_create_leaf_rows,   false, NULL },
     { "stalk.open_create_containment_and_denials", test_stalk_open_create_containment_and_denials, false, NULL },
     { "stalk.open_create_exists_before_access", test_stalk_open_create_exists_before_access, false, NULL },
+    { "stalk.path_unlink", test_stalk_path_unlink, false, NULL },
+    { "stalk.path_rename", test_stalk_path_rename, false, NULL },
+    { "stalk.path_names_in_unions_and_mounts", test_stalk_path_names_in_unions_and_mounts, false, NULL },
+    { "stalk.path_calls_need_no_handle", test_stalk_path_calls_need_no_handle, false, NULL },
+    { "stalk.path_too_long", test_stalk_path_too_long, false, NULL },
     { NULL, NULL, false, NULL },          // sentinel
 };
 

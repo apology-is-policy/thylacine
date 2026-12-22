@@ -51,7 +51,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-14
+updated: 2026-12-22
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -899,7 +899,8 @@ failure latched since the last write as EIO, and a copy that ignored it would re
 never took. `fs::create_dir_open(path, mode)` creates a directory with `mode & 0o777` (the umask applies) and keeps
 the reading open `SYS_OPEN_CREATE` returns, so a caller examines the directory it made through that handle, not by a
 stat of its path, which a rename in between could point at another directory (M15 round 4, F3).
-`fs::create_dir_mode(path, mode)` is that create with the handle closed, and `create_dir` is
+`fs::create_dir_mode(path, mode)` makes the directory and takes no handle (as `remove_file`, `remove_dir` and
+`rename` do since vote 216: each hands the kernel the whole path, `T_NAME_IS_PATH`), and `create_dir` is
 `create_dir_mode(path, 0o755)`, unchanged for its callers. For votes M19-M21, the calls a walk by descriptor needs:
 `File::open_at(name, omode)` (SYS_OPENAT relative to the handle; `T_OPATH | T_ONOFOLLOW` examines an entry without
 following it), `unlink_at(name, dir)`, `rename_at(old, &to, new)`, `File::sync_all()` (SYS_FSYNC) and

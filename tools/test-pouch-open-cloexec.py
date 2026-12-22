@@ -10,8 +10,7 @@ MUTANTS={
  'no-close':[('if (s != -EBADF) __syscall(SYS_close, r);','(void)s;')],
  'seek-first':[('\tif (r >= 0 && (flags & O_APPEND))\n\t\t__syscall(SYS_lseek, r, 0, SEEK_END);\n',''),
                ('\tif (r >= 0 && (flags & O_CLOEXEC)) {','\tif (r >= 0 && (flags & O_APPEND))\n\t\t__syscall(SYS_lseek, r, 0, SEEK_END);\n\tif (r >= 0 && (flags & O_CLOEXEC)) {')],
- 'create-bypass':[('if (r >= 0) { __syscall(SYS_close, p); return pouch_open_ret(r, flags); }','if (r >= 0) { __syscall(SYS_close, p); return __syscall_ret(r); }')],
- 'eexist-bypass':[('\t\t\treturn pouch_open_ret(o, flags);','\t\t\treturn __syscall_ret(o);')],
+ 'create-bypass':[('\t\treturn pouch_open_ret(__syscall(SYS_thyla_open_create','\t\treturn (__syscall(SYS_thyla_open_create'),('(unsigned)mode & 0777u), flags);','(unsigned)mode & 0777u));')],
 }
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('musl',type=Path);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=sorted(MUTANTS));a=p.parse_args();r=Path(__file__).resolve().parent.parent
 a.output.mkdir(parents=True,exist_ok=False);inputs=[Path(__file__),r/'tools/host-tests/pouch-open-cloexec.c']

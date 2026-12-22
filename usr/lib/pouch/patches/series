@@ -227,3 +227,5 @@
 0080-pouch-stream-sockets.patch
 # 0081 (OPEN-BUGS (ge), B-3k): poll and select take 1024 descriptors, as the kernel now does; select counts bits.
 0081-pouch-poll-every-descriptor.patch
+# 0082 (operator vote 216, OPEN-BUGS (fv)): unlink, mkdir, rename and open(O_CREAT) hand the kernel a whole path and take no descriptor of their own.
+0082-pouch-whole-path-calls.patch

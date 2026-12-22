@@ -3,8 +3,7 @@
 // post-pivot, and gates the boot on a 0 exit.
 //
 // What it proves (the first runtime exercise of these libthyla-rs APIs):
-//   - fs::create_dir at depth (a 2-level mkdir exercises with_parent_dir's
-//     T_OPATH intermediate walk + create-under-an-owned-parent),
+//   - fs::create_dir at depth (the kernel finds the parent of a whole path),
 //   - File::create at depth >= 2 (the OREAD->T_OPATH parent-walk fix: a
 //     RIGHT_WRITE parent is required by SYS_WALK_CREATE) + write + read-back,
 //   - fs::rename (POSIX atomic-replace; same-Dev),
@@ -103,8 +102,7 @@ pub extern "C" fn rs_main() -> i64 {
 
     // mkdir /fs-mut-smoke (1-level, under the pivot root via FROM_ROOT).
     c.ok("create_dir root", fs::create_dir(ROOT).is_ok());
-    // mkdir /fs-mut-smoke/sub (2-level: with_parent_dir walks ROOT as T_OPATH,
-    // then creates under the RIGHT_WRITE-bearing parent).
+    // mkdir /fs-mut-smoke/sub (2-level).
     c.ok("create_dir sub (depth 2)", fs::create_dir(SUB).is_ok());
 
     // --- LS-4: per-Proc cwd (relative paths resolve against dot) ---
@@ -115,7 +113,7 @@ pub extern "C" fn rs_main() -> i64 {
         "current_dir == ROOT",
         libthyla_rs::env::current_dir().ok().as_deref() == Some(ROOT),
     );
-    // relative create -> /fs-mut-smoke/rel.txt (the with_parent_dir absolutize).
+    // relative create -> /fs-mut-smoke/rel.txt (the kernel joins the cwd).
     let rel_wrote = match File::create("rel.txt") {
         Ok(mut f) => f.write_all(PAYLOAD).is_ok(),
         Err(_) => false,
