@@ -1300,15 +1300,17 @@ which the BUSY, APART and LIFT arms and `ring-xproc`'s second owed retire use. T
 the broker's next repeat of that BO's free, should it be owed (the broker bounds
 the shots, twelve a boot, each gone in two seconds), which the YIELD, APART and
 LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy`,
-`warp-stall-free`, `warp-stall-mint` and `warp-stall-import` verbs arm one stall shot at
+`warp-stall-free`, `warp-stall-mint` and `warp-stall-release` verbs arm one stall shot at
 the caller's own next create (of its GL ctx; the venus create is not aimed), its own
 ctx's destroy, the free of the next BO it destroys, the device create of the next BO it
-builds, or the witness of the next BO it consents to
+builds, or the detach of the next import it withdraws
 (`TEST_STALL_SHOTS` per boot, one connection at a time), which the readback leg's CREATE,
-DESTROY, FREE, MINT, LINK, YIELD and APART arms use. A resource create that a stall failed is the
-broker's to free, not tapestryd's; an attach that a stall failed, or whose witness
-failed, is detached by tapestryd, and a detach the device refused is the broker's to
-make up once the resource is freed ([[sub-lictor]]). The
+DESTROY, FREE, MINT, LINK, AGAIN, YIELD and APART arms use. A resource create that a stall failed is the
+broker's to free, not tapestryd's; an attach that a stall failed
+is detached by tapestryd, and a detach whose answer was lost is the broker's to
+make up once the resource is freed ([[sub-lictor]]). Until then the broker holds the pair
+linked and refuses to link it again, so a consent's refused attach is detached and asked
+once more (`link_res`). The
 free is the last command a BO's retire sends, so the proxy sends the shot
 just before it (`Gpu::test_stall_at_next_unref`). A client that mints
 only V-3a guest-blob rings pays no venus ctx. Section 0.6 ratifies one venus ctx
@@ -1934,6 +1936,29 @@ every gate: the staging arm depended on a virglrenderer capset bit nothing in
 this tree measures, and the MSAA arm refused every multisampled BGRA target
 above 32x32 outright. A gate proves what the system DOES; an over-refusal
 shows up only as something a client can no longer do.
+
+## The trial context: where a buffer is first named (`on_trial`)
+
+The device answers every resource create with OK, including one the renderer refused and
+one it found no memory for, so a buffer that was built may name no resource, or one
+without storage. A command that names such a buffer ends the context it runs in. In the
+compositor's own context that is every client's GPU composition, for the compositor's
+life. So a surface's slot and a consented buffer are first named in `TRIAL_CTX`: linked
+there, copied from into the texture sentinel, and unlinked. A new screen makes its round
+trip there. `COMPOSITOR_CTX` links each only when the pixels came back. A look that failed
+ends the trial context at most. `trial_ready` destroys that context, makes it again and
+has it copy the compositor's own mark, because the device's OK does not say that a context
+was made; then `on_trial` asks the resource once more, and only a second failure is a
+refusal. A buffer refused so is passed over from then on (`WarpBo.comp_refused`), because
+a `create3d` is once per buffer.
+
+The link in `COMPOSITOR_CTX` is not witnessed itself; the device's OK stands for it, and
+the health verify catches a context that ended. The shape rule (`WarpBo.composable`)
+stays, because it is about what the blit was measured for and not about what exists. The
+census counts refusals as `trials-refused`, and the readback leg's SHAPE arm builds four
+buffers the renderer refuses, has each meet the trial, consents to one again, and then
+imports a sound one.
+GPU-DESIGN 4.5.10b.
 
 ## `import_skip_said` -- the one-shot half of the import rate limit
 

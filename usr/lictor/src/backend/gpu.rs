@@ -2350,8 +2350,8 @@ pub struct Gpu {
     hostmem_parked: alloc::vec::Vec<ParkedRing>,
     /// V-3b-2 xproc-E2E: the host3d-ring reap ledger. `park` counts retires that
     /// PARKED (a client ref beyond lictor's own map kept the offset live);
-    /// `reap` counts parked rings later RECLAIMED (the client released, so the
-    /// total ref count dropped to 1). The cross-Proc lifecycle E2E reads both via
+    /// `reap` counts parked rings later let go of (the client released, so the
+    /// total ref count dropped to 1): freed then, or owed (`ParkedRing::clear`). The cross-Proc lifecycle E2E reads both via
     /// the warp ctl to witness park-on-mapped-retire -> reclaim-on-release with a
     /// REAL client refcount. A real leak-shape ledger like `warp_probe_parked`
     /// (readable on production, not test-mode): a park that never reaps is the

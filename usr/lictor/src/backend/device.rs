@@ -413,7 +413,7 @@ impl Device {
         let rings = self.gpu.reap_hostmem_parked();
         if rings > 0 {
             if self.leftover > 0 {
-                super::diagnostic(&alloc::format!("lictor: {} host ring(s) that no program maps now are given back\n", rings));
+                super::diagnostic(&alloc::format!("lictor: {} host ring(s) that no program maps now are freed or owed\n", rings));
             }
             return;
         }

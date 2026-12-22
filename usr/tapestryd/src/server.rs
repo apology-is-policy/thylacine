@@ -1263,21 +1263,23 @@ const _: () = assert!(
 /// above every band here: the conv range ends under the venus band, which ends
 /// under this.
 const COMPOSE_PROBE_CTX: u32 = CONV_PROBE_CTX_BASE + 900;
+/// The context a slot or a client's buffer is first named in (`on_trial`).
+const TRIAL_CTX: u32 = COMPOSE_PROBE_CTX + 1;
 const _: () = assert!(
     COMPOSE_PROBE_CTX >= WARP_VENUS_CTX_BASE + MAX_WARP_CTXS as u32
-        && COMPOSE_PROBE_CTX < tapestryd::warp_ids::CTX_BAND,
-    "the compose probe ctx must clear the venus band and end this compositor's"
+        && TRIAL_CTX < tapestryd::warp_ids::CTX_BAND,
+    "the compose probe and trial ctxs must clear the venus band and end this compositor's"
 );
-/// Stall shots a boot's `warp-stall-create` / `-destroy` / `-free` / `-mint` / `-import`
+/// Stall shots a boot's `warp-stall-create` / `-destroy` / `-free` / `-mint` / `-release`
 /// lever has. A stall is engine-wide, so the lever cannot act on its caller's ctx alone the
 /// way `warp-hold` does (#178); it aims at the caller's own next device-context
 /// create, its own ctx's destroy, the free of the next BO it destroys, the device
-/// create of the next BO it builds, or the witness of the next BO it consents to, and
+/// create of the next BO it builds, or the detach of the next import it withdraws, and
 /// is bounded in count instead, and a client spending the shots denies only the lever.
-/// Seven readback arms of four attempts each: CREATE, DESTROY, FREE, MINT, LINK, YIELD,
-/// APART.
+/// Eight readback arms of four attempts each: CREATE, DESTROY, FREE, MINT, LINK, AGAIN,
+/// YIELD, APART.
 #[cfg(feature = "test-mode")]
-const TEST_STALL_SHOTS: u8 = 28;
+const TEST_STALL_SHOTS: u8 = 32;
 /// What an armed stall shot meets.
 #[cfg(feature = "test-mode")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1286,7 +1288,7 @@ enum StallAim {
     Destroy,
     Free,
     Mint,
-    Import,
+    Release,
 }
 
 /// The renderer's MEASURED blit-box conventions (Warp-C C-3, GPU-DESIGN
@@ -1802,7 +1804,8 @@ pub struct Comp {
     /// minted with the context. It is the instrument behind every
     /// `comp-attach` verdict: the health check copies mark -> sentinel to
     /// prove the context still executes commands, and each import witness
-    /// copies the imported resource -> sentinel and reads the sentinel back.
+    /// copies the resource -> sentinel in the trial context (`on_trial`) and
+    /// reads the sentinel back.
     /// A device's OK to CTX_ATTACH_RESOURCE attests nothing about the
     /// renderer (4.5.4c), so without this pair the import would be a claim
     /// with no witness. `None` = the pair could not be built; every import
@@ -1819,6 +1822,10 @@ pub struct Comp {
     /// refused/skipped, so a silent degradation to the CPU path is visible.
     comp_attach_witnessed: u64,
     comp_attach_refused: u64,
+    /// The trial context stands, and no copy in it has failed (`trial_ready`).
+    comp_trial: bool,
+    /// Trials the renderer refused, readable in the global warp ctl.
+    comp_trials_refused: u64,
     /// W-4 section-8.2 discriminator: per-step latency histograms for the
     /// poke path's two display roundtrips. Buckets (ms): <2, <5, <8, <11,
     /// <14, <20, <30, >=30. Quantized mass at ~10 ms multiples = pacing;
@@ -2557,14 +2564,17 @@ struct WarpBo {
     /// C-5 F1/F3: the BO has the ONE shape the compositor ever composes by
     /// GPU and the bring-up probe measured -- a flags-0 `PIPE_TEXTURE_2D`
     /// `B8G8R8A8_UNORM`, one layer, one level, unsampled. Only such a BO is
-    /// imported into COMPOSITOR_CTX (a witness copy from any other shape is
-    /// a command the renderer may refuse, and a refusal latches the SHARED
+    /// imported into COMPOSITOR_CTX and blitted (a blit from any other shape
+    /// is a command the renderer may refuse, and a refusal latches the SHARED
     /// compositor context for the process lifetime -- a client-reachable
-    /// all-client degradation to the CPU path) or blitted (a `Y_0_TOP` BO
-    /// would compose mirrored under the flags-0 convention). Everything
-    /// else takes the readback arm, which was already the destination of
-    /// every non-`B8G8R8A8` BO.
+    /// all-client degradation to the CPU path; a `Y_0_TOP` BO would compose
+    /// mirrored under the flags-0 convention). Everything else takes the
+    /// readback arm, which was already the destination of every
+    /// non-`B8G8R8A8` BO.
     composable: bool,
+    /// A trial showed that the renderer does not hold the BO (`on_trial`). A
+    /// create3d is once per BO, so no later consent tries it again.
+    comp_refused: bool,
     /// The declared target + flags, kept so a refused import names its
     /// shape (the SKIPPED say line) instead of leaving it to be guessed.
     target: u32,
@@ -2839,6 +2849,8 @@ impl Comp {
             comp_probe_seq: 0,
             comp_attach_witnessed: 0,
             comp_attach_refused: 0,
+            comp_trial: false,
+            comp_trials_refused: 0,
             #[cfg(feature = "test-mode")]
             poke_hist_bind: [0; 8],
             #[cfg(feature = "test-mode")]
@@ -3076,6 +3088,9 @@ impl Comp {
 
     fn comp_ctx_id(&self) -> u32 {
         self.ctx_base + COMPOSITOR_CTX
+    }
+    fn trial_ctx_id(&self) -> u32 {
+        self.ctx_base + TRIAL_CTX
     }
     /// The device context of warp slot `slot`.
     fn warp_ctx_id(&self, slot: usize) -> u32 {
@@ -3543,21 +3558,16 @@ impl Comp {
     }
 
     /// The C-2c import of one generation's slot resources into
-    /// COMPOSITOR_CTX, witnessed. Attach every slot; prove the compositor
-    /// context still executes commands (the mark -> sentinel health copy);
-    /// then, per slot, prove the renderer holds THAT resource in the
-    /// compositor's context by copying a pixel out of it into the sentinel
-    /// and reading the sentinel back. One say line per generation carries
-    /// the verdict. Returns the `comp_attached` value for the generation:
-    /// true only when every step held. Attaches that the device accepted are
-    /// left in place on a witness failure (revoked with the generation as
-    /// usual); an unwitnessed import simply never becomes a blit source.
+    /// COMPOSITOR_CTX, witnessed. Prove the compositor context still executes
+    /// commands (the mark -> sentinel health copy); per slot, prove that the
+    /// renderer holds THAT resource by copying a pixel out of it into the
+    /// sentinel, in the trial context (`on_trial`), and reading the sentinel
+    /// back; then attach every slot. One say line per generation carries the
+    /// verdict. Returns the `comp_attached` value for the generation: true
+    /// only when every step held, and nothing is left attached otherwise.
     ///
-    /// The health check runs FIRST so a slot's REFUSED is attributable to
-    /// that slot's import and not to a context an earlier refusal already
-    /// latched -- after the first genuine refusal every later generation
-    /// reads `SKIPPED (compositor ctx unhealthy)`, which is the measured
-    /// state, not an inference from the first line.
+    /// The health check runs FIRST because the sentinel is seeded and read
+    /// back through the compositor's context.
     fn comp_import_slots(
         &mut self,
         n: usize,
@@ -3568,24 +3578,6 @@ impl Comp {
         h: u32,
     ) -> bool {
         let (r0, rl) = (res_ids[0], res_ids[WEAVE_SLOTS as usize - 1]);
-        for (i, &res) in res_ids.iter().enumerate() {
-            if self.gpu.ctx_attach_resource(self.comp_ctx_id(), res).is_err() {
-                // This slot too: an attach a stall met may have linked it, and a
-                // resource still linked to this context never retires.
-                for &res in &res_ids[..=i] {
-                    let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), res);
-                }
-                self.comp_attach_refused += 1;
-                say!(
-                    "tapestryd: comp-attach surface {} res {}..{}: attach failed (device, slot {})",
-                    n,
-                    r0,
-                    rl,
-                    i
-                );
-                return false;
-            }
-        }
         if self.comp_probe.is_none() {
             self.comp_attach_refused += 1;
             say!(
@@ -3610,16 +3602,34 @@ impl Comp {
         let mut rows = [0u32; WEAVE_SLOTS as usize];
         for (i, &res) in res_ids.iter().enumerate() {
             let slot_va = va + (i as u64) * slot_stride;
-            match self.comp_witness_slot(res, slot_va, w, h) {
-                Some(row) => rows[i] = row,
-                None => {
-                    self.comp_attach_refused += 1;
-                    say!(
-                        "tapestryd: comp-attach surface {} res {}..{}: REFUSED (slot {} copy did not land)",
-                        n, r0, rl, i
-                    );
-                    return false;
+            let why = match self.on_trial(res, |c| c.comp_witness_slot(res, slot_va, w, h)) {
+                Ok(Some(row)) => {
+                    rows[i] = row;
+                    continue;
                 }
+                Ok(None) => "REFUSED (copy did not land)",
+                Err(why) => why,
+            };
+            self.comp_attach_refused += 1;
+            say!("tapestryd: comp-attach surface {} res {}..{}: {}, slot {}", n, r0, rl, why, i);
+            return false;
+        }
+        for (i, &res) in res_ids.iter().enumerate() {
+            if self.gpu.ctx_attach_resource(self.comp_ctx_id(), res).is_err() {
+                // This slot too: an attach a stall met may have linked it, and a
+                // resource still linked to this context never retires.
+                for &res in &res_ids[..=i] {
+                    let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), res);
+                }
+                self.comp_attach_refused += 1;
+                say!(
+                    "tapestryd: comp-attach surface {} res {}..{}: attach failed (device, slot {})",
+                    n,
+                    r0,
+                    rl,
+                    i
+                );
+                return false;
             }
         }
         self.comp_attach_witnessed += 1;
@@ -3833,22 +3843,93 @@ impl Comp {
     }
 
     /// One VIRGL_CCMD_RESOURCE_COPY_REGION of pixel (0,0) `src` -> (0,0)
-    /// `dst` (texture form), submitted on the compositor context's
+    /// `dst` (texture form), submitted on the trial context's
     /// synchronous slot -- the import witnesses' copy of a slot / BO texel
     /// into the compositor's texture sentinel. Ordered after every earlier
     /// sync transfer and before every later one by construction: one
     /// controlq, one slot, each `.step` waits its response.
-    fn comp_copy_px(&mut self, src: u32, dst: u32) -> Result<(), Error> {
-        self.probe_copy_region(self.comp_ctx_id(), false, src, dst)
+    fn trial_copy_px(&mut self, src: u32, dst: u32) -> Result<(), Error> {
+        self.probe_copy_region(self.trial_ctx_id(), false, src, dst)
     }
 
-    /// Witness one slot resource's import (C-2c's gate, 4.5.10, in the
+    /// Attach `res` to `ctx`. A detach whose answer came too late leaves the
+    /// broker holding the pair linked, and it refuses a linked pair without
+    /// asking the device: a refused attach is detached and asked once more.
+    fn link_res(&mut self, ctx: u32, res: u32) -> bool {
+        if self.gpu.ctx_attach_resource(ctx, res).is_ok() {
+            return true;
+        }
+        let _ = self.gpu.ctx_detach_resource(ctx, res);
+        self.gpu.ctx_attach_resource(ctx, res).is_ok()
+    }
+
+    /// The trial context stands, holding the texture pair: made at the first
+    /// trial, and again after one that failed. The device's OK attests none of
+    /// it (4.5.4c), so a copy of the compositor's own mark has to land first: a
+    /// context that the host could not make would be read as every buffer's fault.
+    fn trial_ready(&mut self) -> bool {
+        if !self.comp_trial {
+            let Some((mark, sent)) = self.comp_probe.as_ref().map(|p| (p.mark_res, p.sent_res)) else {
+                return false;
+            };
+            let ctx = self.trial_ctx_id();
+            // One that a refusal ended, or whose create a stall met. The first
+            // time there is none, and the broker refuses, harmlessly.
+            let _ = self.gpu.ctx_destroy(ctx);
+            self.comp_trial = self.gpu.ctx_create(ctx, b"tapestry-trial").is_ok()
+                && self.gpu.ctx_attach_resource(ctx, mark).is_ok()
+                && self.gpu.ctx_attach_resource(ctx, sent).is_ok()
+                && self.comp_witness_bo(mark);
+        }
+        self.comp_trial
+    }
+
+    /// Run `look`, which moves pixels of `res`, in the trial context
+    /// (GPU-DESIGN 4.5.10b). The device answers OK for a resource that the
+    /// renderer refused to make or found no memory for, and a stream or a
+    /// transfer that names one ends its context; so COMPOSITOR_CTX, which every
+    /// client's composition runs in, links only what has passed here. A `look`
+    /// that fails is asked once more, in a context made and proven anew, so that
+    /// it is the resource that failed. `Ok(None)`: it did, and always will, since
+    /// a resource is made once. `Err` is the say line's reason for no verdict.
+    fn on_trial<T>(
+        &mut self,
+        res: u32,
+        mut look: impl FnMut(&mut Self) -> Option<T>,
+    ) -> Result<Option<T>, &'static str> {
+        let stalls = self.gpu.stalls;
+        let ctx = self.trial_ctx_id();
+        let mut again = true;
+        loop {
+            let linked = self.trial_ready() && self.link_res(ctx, res);
+            let seen = if linked { look(self) } else { None };
+            // Before a remake destroys the context, and harmless if nothing linked.
+            let _ = self.gpu.ctx_detach_resource(ctx, res);
+            if seen.is_some() {
+                return Ok(seen);
+            }
+            self.comp_trial = false;
+            match failure_cause(stalls, self.gpu.stalls, self.gpu.engine) {
+                FailureCause::Stall => return Err("SKIPPED (a GPU stall met the witness copy)"),
+                FailureCause::EngineDead => return Err("SKIPPED (GPU engine dead)"),
+                FailureCause::Answer if !linked => return Err("SKIPPED (no trial context to copy it in)"),
+                FailureCause::Answer if core::mem::replace(&mut again, false) => {}
+                FailureCause::Answer => {
+                    self.comp_trials_refused += 1;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    /// Witness one slot resource, attached to the trial context (`on_trial`;
+    /// C-2c's gate, 4.5.10, in the
     /// direction C-3 will use it -- the slot as a copy SOURCE): seed tokens
     /// into the slot's own host copy through the 2D transfer the present
     /// path uses, poison the compositor's sentinel resource, copy slot (0,0)
-    /// -> sentinel inside COMPOSITOR_CTX, read the sentinel back. The copy
-    /// lands only if the renderer holds the slot resource in the
-    /// compositor's context; without the import it is `Illegal resource`
+    /// -> sentinel inside the trial context, read the sentinel back. The copy
+    /// lands only if the renderer holds the slot resource, with storage;
+    /// otherwise it is `Illegal resource` or a GL error
     /// and the poison survives (P1b, measured; the device answers OK to
     /// every step either way, which is why the pixel is the witness).
     /// Returns the texel row the copy read (0 or h-1), None if it did not
@@ -3906,7 +3987,7 @@ impl Comp {
         {
             return None;
         }
-        if self.comp_copy_px(res, sent_res).is_err() {
+        if self.trial_copy_px(res, sent_res).is_err() {
             return None;
         }
         if self
@@ -3937,13 +4018,14 @@ impl Comp {
         if !self.comp_ctx {
             return;
         }
-        let (res_id, already, composable, shape) = match self
+        let (res_id, already, refused, composable, shape) = match self
             .wctx(ctx_pub, conn)
             .and_then(|c| c.bos.iter().flatten().find(|b| b.pub_id == bo_pub))
         {
             Some(b) => (
                 b.res_id,
                 b.comp_imported,
+                b.comp_refused,
                 b.composable,
                 (b.target, b.format, b.flags),
             ),
@@ -3952,20 +4034,17 @@ impl Comp {
         if already || res_id == 0 {
             return;
         }
-        // C-5 F1: only the shape the compositor composes is imported. The
-        // witness copies texel (0,0) of the BO into the compositor's
-        // B8G8R8A8 texture sentinel; from a buffer, a depth/compressed/other
-        // format, a mip level or an array the renderer may REFUSE that copy,
-        // and a refused command latches the shared context for the process
-        // lifetime (4.5.4a) -- a client-reachable degradation of EVERY
-        // client's composition to the CPU path. Such a BO was never going
-        // to be blitted (`compose_gpu_bo_words` refuses it), so skipping the
-        // import loses nothing: it composes through the readback arm.
+        // C-5 F1: only the shape the compositor composes is imported. From a
+        // buffer, a depth/compressed/other format, a mip level or an array the
+        // renderer may REFUSE the composed blit, and a refused command latches
+        // the shared context for the process lifetime (4.5.4a) -- a
+        // client-reachable degradation of EVERY client's composition to the
+        // CPU path. Such a BO composes through the readback arm.
         // One import witness per ctx per compositor tick (C-0d Fable round
         // F5; the `verify_tick` shape): everything below is synchronous
-        // device work on the SHARED compositor context -- the attach, the
-        // health copy, up to two witness rounds with texture-sentinel
-        // readbacks -- and `present-to N bo` / `present-to off` in a loop
+        // device work on the slot the display shares -- the health copy, up to
+        // two trials of two witness rounds each with texture-sentinel
+        // readbacks, the attach -- and `present-to N bo` / `present-to off` in a loop
         // drove all of it at 9P-write rate. A second consent in the same
         // tick is DEFERRED, not dropped: `frame_tick` replays the import of
         // whatever `present_to` names by then. Pinned BEFORE the device
@@ -3997,6 +4076,11 @@ impl Comp {
             }
             None => return,
         }
+        if refused {
+            // Its REFUSED line named it.
+            self.comp_attach_refused += 1;
+            return;
+        }
         if !composable {
             self.comp_attach_refused += 1;
             if !say_skip {
@@ -4026,61 +4110,64 @@ impl Comp {
             );
             return;
         }
-        if self
-            .gpu
-            .ctx_attach_resource(self.comp_ctx_id(), res_id)
-            .is_err()
-        {
-            // An attach a stall met may have linked it. A detach the same stall
-            // refuses is the broker's to make up, once the BO is freed.
-            self.comp_detach_res(res_id);
+        let no = match self.on_trial(res_id, |c| c.comp_witness_bo(res_id).then_some(())) {
+            Ok(Some(())) => None,
+            Ok(None) => {
+                if let Some(b) = self
+                    .wctx_mut(ctx_pub, conn)
+                    .and_then(|c| c.bos.iter_mut().flatten().find(|b| b.pub_id == bo_pub))
+                {
+                    b.comp_refused = true;
+                }
+                Some("REFUSED (copy did not land)")
+            }
+            Err(why) => Some(why),
+        };
+        if let Some(why) = no {
             self.comp_attach_refused += 1;
             say!(
-                "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: attach failed (device)",
-                ctx_pub,
-                bo_pub,
-                res_id,
-                sn
+                "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: {}",
+                ctx_pub, bo_pub, res_id, sn, why
             );
             return;
         }
-        #[cfg(feature = "test-mode")]
-        self.test_stall_take(conn, StallAim::Import);
         let stalls = self.gpu.stalls;
-        let ok = self.comp_witness_bo(res_id);
-        if ok {
-            if let Some(b) = self
-                .wctx_mut(ctx_pub, conn)
-                .and_then(|c| c.bos.iter_mut().flatten().find(|b| b.pub_id == bo_pub))
-            {
-                b.comp_imported = true;
-            }
-            self.comp_attach_witnessed += 1;
-            say!(
-                "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: witnessed",
-                ctx_pub,
-                bo_pub,
-                res_id,
-                sn
-            );
-        } else {
+        if !self.link_res(self.comp_ctx_id(), res_id) {
             let why = match failure_cause(stalls, self.gpu.stalls, self.gpu.engine) {
-                FailureCause::Stall => "SKIPPED (a GPU stall met the witness copy)",
+                FailureCause::Stall => "SKIPPED (a GPU stall met the attach)",
                 FailureCause::EngineDead => "SKIPPED (GPU engine dead)",
-                FailureCause::Answer => "REFUSED (copy did not land)",
+                FailureCause::Answer => "attach failed (device)",
             };
+            // An attach a stall met may have linked it. A detach that is lost too is
+            // the broker's to make up, once the BO is freed.
             self.comp_detach_res(res_id);
             self.comp_attach_refused += 1;
             say!(
                 "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: {}",
                 ctx_pub, bo_pub, res_id, sn, why
             );
+            return;
         }
+        if let Some(b) = self
+            .wctx_mut(ctx_pub, conn)
+            .and_then(|c| c.bos.iter_mut().flatten().find(|b| b.pub_id == bo_pub))
+        {
+            b.comp_imported = true;
+        }
+        self.comp_attach_witnessed += 1;
+        say!(
+            "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: witnessed",
+            ctx_pub,
+            bo_pub,
+            res_id,
+            sn
+        );
     }
 
-    /// Witness a BO import. The BO's host texel (0,0) is the client's own
+    /// Witness a BO, attached to the trial context (`on_trial`). Its host
+    /// texel (0,0) is the client's own
     /// rendering -- unknown to us, so the test is CHANGE, not equality:
-    /// poison the sentinel, copy BO (0,0) -> sentinel in COMPOSITOR_CTX,
+    /// poison the sentinel, copy BO (0,0) -> sentinel in the trial context,
     /// read back; a value other than the poison means the copy landed. Two
     /// rounds with two distinct poisons make it exact: the client's texel
     /// can equal at most one of them, so an unattached BO (both reads still
@@ -4101,7 +4188,7 @@ impl Comp {
             {
                 return false;
             }
-            if self.comp_copy_px(res, sent_res).is_err() {
+            if self.trial_copy_px(res, sent_res).is_err() {
                 return false;
             }
             if self
@@ -4133,6 +4220,8 @@ impl Comp {
             }
             _ => return,
         };
+        #[cfg(feature = "test-mode")]
+        self.test_stall_take(conn, StallAim::Release);
         self.comp_detach_res(res_id);
     }
 
@@ -6258,7 +6347,7 @@ impl Comp {
         // same technique as the #240 detector: the only witness a virtio-gpu
         // response cannot fake.
         let mut is3d = false;
-        let mut why = "";
+        let mut why = ("", "");
         if self.comp_ctx {
             // Y_0_TOP (Warp-C C-3, 4.5.11): the screen is filled top-down --
             // by the CPU chrome upload on every path and by same-convention
@@ -6285,20 +6374,26 @@ impl Comp {
                     VIRGL_RESOURCE_Y_0_TOP,
                 )
                 .is_ok();
-            let attached = created && self.gpu.ctx_attach_resource(self.comp_ctx_id(), res).is_ok();
-            let backed = attached && self.gpu.attach_backing(res, va, size, 0, size).is_ok();
-            if backed && self.screen_3d_roundtrip(res, va, dw) {
-                is3d = true;
+            let backed = created && self.gpu.attach_backing(res, va, size, 0, size).is_ok();
+            // On trial like a client's buffer: a screen the host has no memory
+            // for would end the compositor's context at its first transfer.
+            let tried = if !created {
+                Err("create")
+            } else if !backed {
+                Err("attach backing")
             } else {
-                why = if !created {
-                    " -- 3D refused: create"
-                } else if !attached {
-                    " -- 3D refused: ctx attach"
-                } else if !backed {
-                    " -- 3D refused: attach backing"
-                } else {
-                    " -- 3D refused: renderer round trip"
-                };
+                self.comp_ctx_health()
+                    .and_then(|()| self.on_trial(res, |c| c.screen_3d_roundtrip(res, va, dw).then_some(())))
+            };
+            let no = match tried {
+                Ok(Some(())) if self.link_res(self.comp_ctx_id(), res) => None,
+                Ok(Some(())) => Some("ctx attach"),
+                Ok(None) => Some("renderer round trip"),
+                Err(why) => Some(why),
+            };
+            is3d = no.is_none();
+            if let Some(no) = no {
+                why = (" -- 3D refused: ", no);
                 // Unwind whatever the device may have accepted, in reverse,
                 // then fall back. A create the device accepted and a later step
                 // it did not would leave a resource behind; an unref of a
@@ -6328,12 +6423,13 @@ impl Comp {
             }
         }
         say!(
-            "tapestryd: screen res {} {} ({}x{}){}",
+            "tapestryd: screen res {} {} ({}x{}){}{}",
             res,
             if is3d { "3D (compositor ctx)" } else { "2D" },
             dw,
             dh,
-            why
+            why.0,
+            why.1
         );
         Some(Screen {
             handle,
@@ -6346,13 +6442,15 @@ impl Comp {
 
     /// The witness behind the screen's "3D" word: a sentinel written into
     /// the first pixels of the guest backing, TRANSFER_TO_HOST_3D'd through
-    /// the compositor context, clobbered in the backing, TRANSFER_FROM_HOST_
-    /// 3D'd back, and compared. It succeeds only if virglrenderer really
-    /// holds the resource, has it attached to COMPOSITOR_CTX, and moves
+    /// the trial context (`on_trial`), clobbered in the backing,
+    /// TRANSFER_FROM_HOST_3D'd back, and compared. It succeeds only if
+    /// virglrenderer really holds the resource, with storage, and moves
     /// pixels through it -- none of which the device's OK responses attest.
     /// A refused create or attach makes both transfers no-ops at the
     /// renderer (their returns are ignored by QEMU too), so the clobber
-    /// survives and the compare fails. Restores the zeroed backing after.
+    /// survives and the compare fails. A resource without storage makes the
+    /// first a GL error, which ends the context it ran in. Restores the
+    /// zeroed backing after.
     fn screen_3d_roundtrip(&mut self, res: u32, va: u64, dw: u32) -> bool {
         const N: usize = 16;
         let stride = dw * 4;
@@ -6363,7 +6461,7 @@ impl Comp {
         }
         let up = self
             .gpu
-            .transfer_to_3d_sync(self.comp_ctx_id(), res, N as u32, 1, stride)
+            .transfer_to_3d_sync(self.trial_ctx_id(), res, N as u32, 1, stride)
             .is_ok();
         for i in 0..N {
             unsafe { px.add(i).write_volatile(!seed(i)) };
@@ -6371,7 +6469,7 @@ impl Comp {
         let down = up
             && self
                 .gpu
-                .transfer_from_3d_sync(self.comp_ctx_id(), res, N as u32, 1, stride)
+                .transfer_from_3d_sync(self.trial_ctx_id(), res, N as u32, 1, stride)
                 .is_ok();
         let ok = down && (0..N).all(|i| unsafe { px.add(i).read_volatile() } == seed(i));
         for i in 0..N {
@@ -12667,6 +12765,7 @@ impl Comp {
             comp_imported: false,
             format: 0,
             composable: false,
+            comp_refused: false,
             target: 0,
             flags: 0,
         });
@@ -13507,11 +13606,13 @@ impl Comp {
                 ctx_hostmem_room(c, 0),
             )
         };
-        if over {
-            return Err(p9::E_NOMEM);
-        }
+        // `taken` first, as `wmem_mint` has it: E_NOMEM says that nothing is
+        // installed at this index.
         if taken {
             return Err(p9::E_INVAL); // ring_idx already minted for this ctx
+        }
+        if over {
+            return Err(p9::E_NOMEM);
         }
         // Model B (V-3b-1c-2): a host3d-flavored ring is hostmem-backed under
         // the client's venus ctx via the persistent engine -- a different
@@ -15146,7 +15247,7 @@ impl Comp {
         Ok(())
     }
 
-    /// Aim the armed shot at `conn`'s create, destroy, BO free, BO build or import. The broker
+    /// Aim the armed shot at `conn`'s create, destroy, BO free, BO build or withdrawal. The broker
     /// binds a shot to this connection's next request and spends it there,
     /// so none is left for another command.
     #[cfg(feature = "test-mode")]
@@ -15165,7 +15266,7 @@ impl Comp {
         let what = match aim {
             StallAim::Create => "the next device ctx create",
             StallAim::Mint => "the BO's create",
-            StallAim::Import => "the import's witness",
+            StallAim::Release => "the import's detach",
             _ => "the ctx's destroy",
         };
         if self.gpu.test_stall_shot() {
@@ -18012,8 +18113,8 @@ impl Conn {
             let _ = core::fmt::write(
                 &mut s,
                 format_args!(
-                    "comp-attach witnessed {} refused {}\n",
-                    comp.comp_attach_witnessed, comp.comp_attach_refused
+                    "comp-attach witnessed {} refused {} trials-refused {}\n",
+                    comp.comp_attach_witnessed, comp.comp_attach_refused, comp.comp_trials_refused
                 ),
             );
             // Every line above is FIXED size, so this is where the guarded
@@ -19084,16 +19185,16 @@ impl Conn {
                     Err(e) => self.err(tag, e),
                 };
             }
-            if matches!(s, "warp-stall-create" | "warp-stall-destroy" | "warp-stall-free" | "warp-stall-mint" | "warp-stall-import") {
+            if matches!(s, "warp-stall-create" | "warp-stall-destroy" | "warp-stall-free" | "warp-stall-mint" | "warp-stall-release") {
                 // The caller's own next create, which a conn with its one ctx
                 // has none of; its own ctx's destroy; the free of the next BO it
                 // destroys; the device create of the next BO it builds; or the
-                // witness of the next BO it consents to.
+                // detach of the next import it withdraws.
                 let aim = match s {
                     "warp-stall-create" => StallAim::Create,
                     "warp-stall-destroy" => StallAim::Destroy,
                     "warp-stall-mint" => StallAim::Mint,
-                    "warp-stall-import" => StallAim::Import,
+                    "warp-stall-release" => StallAim::Release,
                     _ => StallAim::Free,
                 };
                 if comp.wctx_of_conn(self.conn_id).is_some() != (aim != StallAim::Create) {

@@ -894,10 +894,10 @@ loop spends it at that request's end if no synchronous command took it
 (`Device::test_stall_ride`, `test_stall_settle`; forgotten with the
 connection), so neither a seat takeover nor another client can take it.
 tapestryd's test-mode `warp-stall-create`, `warp-stall-destroy`,
-`warp-stall-free`, `warp-stall-mint` and `warp-stall-import` verbs aim it at a client's
+`warp-stall-free`, `warp-stall-mint` and `warp-stall-release` verbs aim it at a client's
 own next device-context create, its own ctx's destroy, the free of the next BO it
-destroys, the device create of the next BO it builds, or the witness of the next BO it
-consents to, and bound it to twenty-eight per boot. Within a request a shot rides exactly the next synchronous
+destroys, the device create of the next BO it builds, or the detach of the next import it
+withdraws, and bound it to thirty-two per boot. Within a request a shot rides exactly the next synchronous
 submission (`Controlq::stall_shot_bound`): one refused, unfenced, or ended
 before its chain retired spends it and says `stall shot LOST`, rather than
 leaving it armed for whoever sends next. So does a command refused at staging
@@ -983,8 +983,9 @@ free is paid. A free the device ran while the ledger still has a context link of
 resource's is followed by an owed free of the same id (`Device::reap`, once per
 retirement: `Retiring::unlinking`): the pass detaches the links and repeats the free,
 which the device answers as no such resource, and the id retires. The compositor asks
-for a detach once, and one that a stall refused would otherwise keep the entry for as
-long as that context lived. Only frees made while serving are owed, so a bring-up probe
+for a detach once, and one whose own answer missed the deadline would otherwise keep the
+entry for as long as that context lived. (A detach behind another command's stall is not
+lost: it parks until the engine lives.) Only frees made while serving are owed, so a bring-up probe
 keeps its own posture, and a ring teardown at bring-up says its extent is
 leaked rather than owed. `Request::FreesOwed` (opcode 71) reports `Frees`:
 owed now, then monotone incurred, paid and given up, then `retiring`, the

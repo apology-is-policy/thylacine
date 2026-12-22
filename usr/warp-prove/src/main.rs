@@ -4059,8 +4059,8 @@ fn rb_abandoned_prefix(tap: i64) -> bool {
     false
 }
 
-/// The stall shots CREATE, DESTROY, FREE, MINT, LINK, YIELD and APART may spend each: a
-/// seventh of tapestryd's TEST_STALL_SHOTS.
+/// The stall shots CREATE, DESTROY, FREE, MINT, LINK, AGAIN, YIELD and APART may spend
+/// each: an eighth of tapestryd's TEST_STALL_SHOTS.
 const RB_STALL_ATTEMPTS: u32 = 4;
 /// How soon the broker repeats a free after a stall its pass did not meet: at
 /// the pass's next turn. A pass that stood down after every stall would wait
@@ -4441,39 +4441,52 @@ fn rb_mint_attempt(k: u32) -> Option<bool> {
     Some(ok)
 }
 
-/// A link the compositor's own context kept to a BO outlived the BO: the import was
-/// accepted, the stall that met its witness refused the detach too, and the BO's free
-/// then went through. The broker's ledger kept the id, retiring, for the compositor's
-/// life. `sn`: any surface, which need not name this ctx for the import to run.
-fn rb_linked_free(sn: u32) -> bool {
-    for k in 1..=RB_STALL_ATTEMPTS {
-        if let Some(ok) = rb_link_attempt(k, sn) {
-            return ok;
-        }
-    }
-    t_putstr(&format!(
-        "warp-prove: C6-RB LINK UNCONSTRUCTED -- in {} attempts no BO was freed with the import's link standing\n",
-        RB_STALL_ATTEMPTS
-    ));
-    false
+/// The compositor's imports, of every client's: those whose copy it saw land, and those
+/// refused or passed over.
+fn attach_census(w: i64) -> (u64, u64) {
+    let s = open_read_all(w, "ctl");
+    let line = s.split_once("comp-attach ").map_or("", |(_, l)| l);
+    let f = |k: &str| parse_field(line, k).unwrap_or_else(|| rb_incomplete("instrument:attach-census"));
+    (f("witnessed"), f("refused"))
 }
 
-/// One attempt: Some(verdict), or None when no link outlived the BO.
-fn rb_link_attempt(k: u32, sn: u32) -> Option<bool> {
-    let w = warp_connect("link");
-    let ctx = mint_ctx(w, "link");
-    // The one shape the compositor imports (`composable`).
-    let (bo, _res, _va) = mint_bo_wh(w, ctx, RB_W, RB_H, 0, "link");
-    let b = frees_settled(w).unwrap_or_else(|_| rb_incomplete("instrument:frees-owed-at-baseline"));
-    if !write_ctl(w, "ctl", "warp-stall-import") {
-        rb_incomplete("instrument:stall-import-refused");
-    }
+/// Consent to `bo` on `sn` and wait for the import's verdict: one import runs a ctx a
+/// tick, so a second waits for the next. How far the two counts moved.
+fn attach_judged(w: i64, ctx: u32, sn: u32, bo: u32) -> (u64, u64) {
+    let b = attach_census(w);
     if !write_ctl(w, &format!("ctx/{}/ctl", ctx), &format!("present-to {} {}", sn, bo)) {
-        rb_incomplete("instrument:link-present-to");
+        rb_incomplete("instrument:present-to");
+    }
+    let t = libthyla_rs::time::Instant::now();
+    let mut n = attach_census(w);
+    while n == b && (t.elapsed().as_millis() as u64) < RB_CREATE_RECOVER_MS {
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
+        n = attach_census(w);
+    }
+    (n.0.wrapping_sub(b.0), n.1.wrapping_sub(b.1))
+}
+
+/// A BO the compositor imported and let go of, the detach's answer lost to a stall: the
+/// device took the link away and the broker's ledger kept it. The connection, the ctx,
+/// the BO and the census since the engine takes commands again; None when attempt `k`
+/// left no such link. `sn`: any surface, which need not name this ctx.
+fn rb_lost_detach(arm: &str, k: u32, sn: u32) -> Option<(i64, u32, u32, Frees)> {
+    let w = warp_connect(arm);
+    let ctx = mint_ctx(w, arm);
+    // The one shape the compositor imports (`composable`).
+    let (bo, _res, _va) = mint_bo_wh(w, ctx, RB_W, RB_H, 0, arm);
+    let (seen, refused) = attach_judged(w, ctx, sn, bo);
+    let b = frees_settled(w).unwrap_or_else(|_| rb_incomplete("instrument:frees-owed-at-baseline"));
+    if !write_ctl(w, "ctl", "warp-stall-release") {
+        rb_incomplete("instrument:stall-release-refused");
+    }
+    if !write_ctl(w, &format!("ctx/{}/ctl", ctx), "present-to off") {
+        rb_incomplete("instrument:present-to-off");
     }
     let a = frees_census(w);
-    // Until the engine lives again a free would be refused, and owed with its links,
-    // which is FREE's path. A create the stall refuses leaves nothing behind.
+    // A real stall can outlast the reply. Until the engine lives again a free would be
+    // refused, and owed with its links, which is FREE's path. A create the stall
+    // refuses leaves nothing behind.
     let t = libthyla_rs::time::Instant::now();
     let create = format!(
         "create3d {} {} {} {} {} 1 1 0 0 0 {}",
@@ -4483,35 +4496,53 @@ fn rb_link_attempt(k: u32, sn: u32) -> Option<bool> {
     while !lives && (t.elapsed().as_millis() as u64) < RB_CREATE_RECOVER_MS {
         let next = match parse_u32_prefix(&open_read_string(w, &format!("ctx/{}/bo/new", ctx))) {
             Some(v) => v,
-            None => rb_incomplete("instrument:link-bo-new"),
+            None => rb_incomplete("instrument:lost-detach-bo-new"),
         };
         lives = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, next), &create);
         if !lives {
             let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
         }
     }
-    let c = frees_settled(w).unwrap_or_else(|_| rb_incomplete("instrument:link-frees-owed"));
-    let destroyed = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, bo), "destroy");
-    let d = frees_census(w);
-    // The free is answered inside the destroy: a link that stood left the id
-    // retiring, or a debt for it.
-    let stood = d.incurred != c.incurred || d.retiring != c.retiring;
-    if a.stalls != b.stalls + 1 || !lives || !destroyed || d.stalls != a.stalls || !stood {
+    let c = frees_settled(w).unwrap_or_else(|_| rb_incomplete("instrument:lost-detach-frees-owed"));
+    if seen == 0 || refused != 0 || a.stalls != b.stalls + 1 || !lives || c.stalls != a.stalls {
         let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
         warp_close(w);
         t_putstr(&format!(
-            "warp-prove: C6-RB LINK attempt {} not constructed -- the consent moved the engine's stalls by {} (want 1), the engine {}, the BO destroy {}, the stalls moved by {} more, the link {}\n",
+            "warp-prove: C6-RB {} attempt {} not constructed -- imports witnessed +{} refused +{} (want at least 1 and 0), the withdrawal moved the engine's stalls by {} (want 1), the engine {}, the stalls moved by {} more\n",
+            arm,
             k,
+            seen,
+            refused,
             a.stalls.wrapping_sub(b.stalls),
-            if lives { "lived again" } else { "never took a create" },
-            if destroyed { "was taken" } else { "was refused" },
-            d.stalls.wrapping_sub(a.stalls),
-            if stood { "stood" } else { "was gone" }
+            if lives { "lives" } else { "never took a create" },
+            c.stalls.wrapping_sub(a.stalls)
         ));
         return None;
     }
+    Some((w, ctx, bo, c))
+}
+
+/// `attempt` until one is constructed. It says why one was not.
+fn rb_link_arm(arm: &str, sn: u32, attempt: fn(u32, u32) -> Option<bool>) -> bool {
+    for k in 1..=RB_STALL_ATTEMPTS {
+        if let Some(ok) = attempt(k, sn) {
+            return ok;
+        }
+    }
+    t_putstr(&format!(
+        "warp-prove: C6-RB {} UNCONSTRUCTED -- in {} attempts no withdrawn import left its link behind\n",
+        arm, RB_STALL_ATTEMPTS
+    ));
+    false
+}
+
+/// A link the compositor's own context kept to a BO outlived the BO: the free ran, and
+/// the broker's ledger kept the id, retiring, for the compositor's life.
+fn rb_link_attempt(k: u32, sn: u32) -> Option<bool> {
+    let (w, ctx, bo, c) = rb_lost_detach("LINK", k, sn)?;
+    let destroyed = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, bo), "destroy");
     let t = libthyla_rs::time::Instant::now();
-    let mut n = d;
+    let mut n = frees_census(w);
     while !(n.paid == c.paid + 1 && n.owed == c.owed && n.retiring == c.retiring)
         && (t.elapsed().as_millis() as u64) < RB_CREATE_RECOVER_MS
     {
@@ -4521,11 +4552,15 @@ fn rb_link_attempt(k: u32, sn: u32) -> Option<bool> {
     let ms = t.elapsed().as_millis() as u64;
     let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
     warp_close(w);
-    if n.stalls != d.stalls {
+    // A link that stood left a debt, or the id retiring.
+    let stood = n.incurred != c.incurred || n.retiring != c.retiring;
+    if !destroyed || n.stalls != c.stalls || !stood {
         t_putstr(&format!(
-            "warp-prove: C6-RB LINK attempt {} not constructed -- the engine stalled {} more times before the detach\n",
+            "warp-prove: C6-RB LINK attempt {} not constructed -- the BO destroy {}, the engine stalled {} more times, the link {}\n",
             k,
-            n.stalls.wrapping_sub(d.stalls)
+            if destroyed { "was taken" } else { "was refused" },
+            n.stalls.wrapping_sub(c.stalls),
+            if stood { "stood" } else { "was gone" }
         ));
         return None;
     }
@@ -4547,6 +4582,99 @@ fn rb_link_attempt(k: u32, sn: u32) -> Option<bool> {
         c.retiring
     ));
     Some(ok)
+}
+
+/// The same link while the BO lives: the broker refused the next consent's attach as a
+/// pair already linked, so the BO was composed through the readback for as long as that
+/// consent stood. Withdrawn again, the import leaves no link and the free no debt.
+fn rb_again_attempt(k: u32, sn: u32) -> Option<bool> {
+    let (w, ctx, bo, c) = rb_lost_detach("AGAIN", k, sn)?;
+    let (seen, refused) = attach_judged(w, ctx, sn, bo);
+    let off = write_ctl(w, &format!("ctx/{}/ctl", ctx), "present-to off");
+    let destroyed = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, bo), "destroy");
+    let n = frees_census(w);
+    let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+    warp_close(w);
+    if !off || !destroyed || n.stalls != c.stalls {
+        t_putstr(&format!(
+            "warp-prove: C6-RB AGAIN attempt {} not constructed -- the withdrawal {}, the BO destroy {}, the engine stalled {} more times\n",
+            k,
+            if off { "was taken" } else { "was refused" },
+            if destroyed { "was taken" } else { "was refused" },
+            n.stalls.wrapping_sub(c.stalls)
+        ));
+        return None;
+    }
+    let ok = seen >= 1 && refused == 0 && n.incurred == c.incurred && n.retiring == c.retiring;
+    t_putstr(&format!(
+        "warp-prove: C6-RB AGAIN {} -- a BO whose last import left its link behind was consented to again; imports witnessed +{} (want at least 1), refused +{} (want 0); after its withdrawal and free, frees owed +{} (want 0), frees-retiring {} (want {})\n",
+        if ok { "PASS" } else { "FAIL" },
+        seen,
+        refused,
+        n.incurred.wrapping_sub(c.incurred),
+        n.retiring,
+        c.retiring
+    ));
+    Some(ok)
+}
+
+/// The device answers every create with OK, one the renderer refused as well, so a BO
+/// may name no resource. A consent to one had the compositor name it in its own context,
+/// which latches at that and composes nothing by GPU again, for any client. Each shape
+/// here is one the renderer refuses, so the trial context meets it first and is ended by
+/// it; a sound BO's import after them needs a trial context made anew and the
+/// compositor's alive.
+fn rb_shape(sn: u32) -> bool {
+    let w = warp_connect("SHAPE");
+    let ctx = mint_ctx(w, "SHAPE");
+    let (mut built, mut passed_over, mut last) = (0u32, 0u32, 0u32);
+    let trials = |w: i64| parse_field(&open_read_all(w, "ctl"), "trials-refused")
+        .unwrap_or_else(|| rb_incomplete("instrument:trials-refused"));
+    let before = trials(w);
+    let shapes = [
+        ("no bind", 0, RB_W, 0),
+        ("a vertex buffer's bind", 1 << 4, RB_W, 0),
+        ("an unknown flag", VIRGL_BIND_RENDER_TARGET, RB_W, 1 << 5),
+        ("wider than any renderer's limit", VIRGL_BIND_RENDER_TARGET, 1 << 20, 0),
+    ];
+    for (what, bind, wide, flags) in shapes {
+        let bo = parse_u32_prefix(&open_read_string(w, &format!("ctx/{}/bo/new", ctx)))
+            .unwrap_or_else(|| rb_incomplete("instrument:shape-bo-new"));
+        let create = format!("create3d {} {} {} {} 1 1 1 0 0 {} 4096", PIPE_TEXTURE_2D, VIRGL_FORMAT_B8G8R8A8_UNORM, bind, wide, flags);
+        if !write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, bo), &create) {
+            t_putstr(&format!("warp-prove: C6-RB SHAPE: {}: the create was refused\n", what));
+            continue;
+        }
+        built += 1;
+        last = bo;
+        let (seen, refused) = attach_judged(w, ctx, sn, bo);
+        if seen == 0 && refused >= 1 {
+            passed_over += 1;
+        }
+    }
+    let tried = trials(w).wrapping_sub(before);
+    // The last of them once more: it is passed over without another trial.
+    let (again_seen, again_refused) = attach_judged(w, ctx, sn, last);
+    let retried = trials(w).wrapping_sub(before).wrapping_sub(tried);
+    let (bo, _res, _va) = mint_bo_wh(w, ctx, RB_W, RB_H, 0, "SHAPE");
+    let (seen, refused) = attach_judged(w, ctx, sn, bo);
+    let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+    warp_close(w);
+    let ok = built == shapes.len() as u32 && passed_over == built && tried >= u64::from(built)
+        && again_seen == 0 && again_refused >= 1 && retried == 0 && seen >= 1 && refused == 0;
+    t_putstr(&format!(
+        "warp-prove: C6-RB SHAPE {} -- {} BOs of a shape the renderer refuses were built (want {}) and {} of them refused at the consent (want all), trials refused +{} (want at least as many); the last consented to again: refused +{} (want at least 1), trials refused +{} (want 0); then a sound BO: imports witnessed +{} (want at least 1), refused +{} (want 0)\n",
+        if ok { "PASS" } else { "FAIL" },
+        built,
+        shapes.len(),
+        passed_over,
+        tried,
+        again_refused,
+        retried,
+        seen,
+        refused
+    ));
+    ok
 }
 
 /// The census once no free is owed, so an earlier arm's debt paid inside a
@@ -6730,7 +6858,11 @@ fn observe_readback() {
     // ---- MINT: a BO's create a stall met owes the free of what it may have made.
     record(rb_stalled_mint(), "mint");
     // ---- LINK: a link the compositor's context kept to a freed BO is owed its detach.
-    record(rb_linked_free(b.id), "link");
+    // AGAIN: one it kept to a live BO does not cost the BO its next import.
+    record(rb_link_arm("LINK", b.id, rb_link_attempt), "link");
+    record(rb_link_arm("AGAIN", b.id, rb_again_attempt), "again");
+    // ---- SHAPE: a BO the renderer never made cannot end the compositor's context.
+    record(rb_shape(b.id), "shape");
     // ---- TAKEN: a free a poisoned chain stands in the way of is taken as a
     // debt and paid once the chain has retired.
     record(rb_taken_free(), "taken");
