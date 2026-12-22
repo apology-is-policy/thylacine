@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 15:09Z-16:05Z): I ran kora out of memory a second time and it cost the operator their desktop session there
+
+- **What happened.** At 15:10:31Z six `clang-query` runs of mine on kora read shapes whose macros expand to 2^24 arguments. The machine ran out of memory; by 15:11:42Z the kernel had killed about 16 small processes, among them
+  `kwin_wayland` and `plasmashell`: the operator's desktop session. The tunnel was cut for about two minutes. Main's model checker lived. I stopped my processes at 15:12:02Z. The machine did not restart. I have not restarted anything there.
+- **The entry below is wrong in one sentence.** It says every clang has a hard limit now. Only the fuzzer's had one; the script that asks clang for a shape's class starts the same program and had none. The danger was written down already:
+  the module's own syntax check skips these shapes. After the first time I limited the program that had failed and did not list what else starts it.
+- **The fix.** `wit38/o56/cap.sh`: everything of mine on kora runs in one group which the kernel holds to 2.5 GB, without swap, with temporary files on the disk. A 200 MB cap was tried first and ended only the test. `/tmp` there is memory: my old files in it
+  held 5.3 GB; they are on the disk now.
+- **Told.** Main and leda at once (Yap 197, 200), the operator in the next message.
+- **A void measurement, repeated.** Ten macro towers had been called growing in that window. Timed again under the cap: 168 towers, none grows.
+- **The planted faults of the new code.** 263 of them: rows told 179, shapes alone 63, nothing 21. Each of the 21 was traced to the line it changes. Seventeen were real and have a shape now, one guarded nothing and is out of the code, three only save time and
+  have a derived reason. Two of my first shapes passed for a reason of their own; printing what the function was asked (`o56/dbg4.py`) showed it, not another guess.
+- **S29-306, found by a fault that no shape met.** The guard `if qs` asked whether a macro has parameters, and nothing ever failed it: `defines()` gives `()` as one parameter with an empty name. "No word stands here" is the empty word too, so a name in the body of
+  such a macro counted as standing after a parameter: `#define PC() (1 + (RD))` was refused though nothing calls `RD`. My first fix was in the one function I was reading. A check of the class (`o56/emptyp.py`: every object-like macro of the shapes once as `w()`, once as
+  `w(z)` called `w(0)`; the answers must be equal) found a second place at once, so the fix is in `defines()` now: 1,715 pairs, 0 differ. The fuzzer never wrote such a macro; it does now.
+- **State.** Draft 33, md5 cc8f927d: self-test 4,668 cases, 0 failed (kora; 68 rows are new); against draft 31 only the five `()` shapes changed of 6,049. Fuzz of draft 31 with four more seeds: no missed call. Running: the kernel tree, the fuzzer with `()` macros, every planted
+  fault afresh. Then the freeze and review round 33. Nothing is installed or pushed.
+
 ## 2026-12-22 (corona, 14:12Z-15:07Z): the fix of the missed calls was itself wrong in seven ways, and a fuzzer judged by clang
 
 - **What this was.** S29-305 again, in the draft of the device-access form gate (patch 33w; nothing installed, nothing pushed). The gate must refuse a function-like macro's name where another macro may call it.
