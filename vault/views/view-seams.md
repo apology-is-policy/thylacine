@@ -12,8 +12,10 @@ Generated from note fields — do not edit between the markers
 <!-- generated:begin -->
 | seam | status | surface | opened by | tracker |
 |---|---|---|---|---|
+| [[seam-220-netd-listener-poll]] | closed | sub-netd-server | chg-2026-06-18-net6b-poll-bridge | task #220 |
 | [[seam-221-idle-pump-wake]] | closed | sub-kernel-ninep-dev9p-poll | fnd-net6b-r1-f3 | task #221 |
 | [[seam-223-pump-tail-starvation]] | closed | sub-kernel-ninep-dev9p-poll | fnd-net6b-r2-f1 | task #223 |
+| [[seam-240-lo-redial]] | closed | sub-netd-server | adt-net8d-r1 | task #240 |
 | [[seam-80-pivot-orphan-mounts]] | closed | sub-kernel-territory | chg-2026-05-26-16c-attach-srv | task #80 |
 | [[seam-848-pivot-walk-race]] | closed | sub-kernel-ninep-attach | fnd-16c-r1-f6 | task #848 |
 | [[seam-90-death-half]] | closed | sub-kernel-ninep-client | fnd-8c3-r1-f1 | task #90 |
@@ -29,6 +31,7 @@ Generated from note fields — do not edit between the markers
 | [[seam-fstat-errno-flattened-above-the-leaf]] | closed | sub-kernel-ninep-dev9p | chg-2026-08-16-dev9p-errno-class | unfiled -- yip to main 2026-08-16 |
 | [[seam-login-halcyond-fallback]] | closed | sub-stratum-session | fnd-kt1-r1-c12 | the KT-1 audit round 1 (C-F12); the d-1a deferral |
 | [[seam-loom-sqpoll-owner-unbackstopped]] | closed | sub-kernel-loom | chg-2026-08-16-loom-charge-ledger | unfiled -- yip to main 2026-08-16 |
+| [[seam-netd-host-tests]] | closed | sub-netd-server, sub-netd-nic | adt-net2d-r1 |  |
 | [[seam-poll-dedupe-direction-test]] | closed | sub-kernel-poll | fnd-pollwalk-r1-f2 | aux follow-up after the poll chunk |
 | [[seam-poll-heap-waiters]] | closed | sub-kernel-poll | chg-2026-06-24-355-poll-decouple | #355 companion |
 | [[seam-poll-hooks-per-list]] | closed | sub-kernel-poll | fnd-b0poll-r7-f1 | v1.x |
@@ -45,8 +48,6 @@ Generated from note fields — do not edit between the markers
 | [[seam-torpor-reclaim-uaccess]] | closed | sub-kernel-torpor | chg-2026-07-04-torpor-lockfree | REVENANT R-5 F1 close; REVENANT section 9 |
 | [[seam-union-mount-walk]] | closed | sub-kernel-territory, sub-kernel-stalk | chg-2026-05-13-p5-attach-mount | unfiled |
 | [[seam-wb-close-flush-slot]] | closed | sub-kernel-ninep-dev9p | chg-2026-07-11-wb-staging |  |
-| [[seam-220-netd-listener-poll]] | open | sub-netd-server | chg-2026-06-18-net6b-poll-bridge | task #220 |
-| [[seam-240-lo-redial]] | open | sub-netd-server | adt-net8d-r1 | task #240 |
 | [[seam-242-selftest-nonfatal]] | open | sub-netd-nic | adt-net8d-r1 | task #242 |
 | [[seam-350-async-eagain]] | open | sub-kernel-ninep-client | chg-2026-06-24-349-flow-control | task #350 |
 | [[seam-372-latched-double-xcheck]] | open | sub-kernel-stalk | fnd-pounce-p5-f1 | task #372 |
@@ -91,7 +92,6 @@ Generated from note fields — do not edit between the markers
 | [[seam-mm-directmap-cap-absolute]] | open | sub-kernel-mm-phys | chg-2026-05-31-808-directmap-pagemap | #808 audit F2; Lazarus board bringup |
 | [[seam-mount-graph-unmodeled]] | open | sub-kernel-territory | fnd-stalk2-r1-f1 | unfiled |
 | [[seam-native-exec-drops-sig-ign]] | open | sub-kernel-notes, sub-pouch-signal | chg-2026-11-03-item-11c | ARCH 8.8.3, item 11c |
-| [[seam-netd-host-tests]] | open | sub-netd-server, sub-netd-nic | adt-net2d-r1 |  |
 | [[seam-nuname-trust-stamp]] | open | sub-kernel-syscall-dispatch, sub-kernel-ninep-attach | chg-2026-09-06-9p-identity-absorb | v1.x (the n_uname trust-stamp seam family) |
 | [[seam-pouch-dirfd]] | open | sub-pouch-fs | chg-2026-07-23-cl1a-fs-wires | CL-1a |
 | [[seam-pouch-dup2-target]] | open | sub-pouch-process | chg-2026-07-23-cl1b-process | CL-1b |

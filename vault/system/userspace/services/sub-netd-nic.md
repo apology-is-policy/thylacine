@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-01
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -78,8 +78,13 @@ polls): `iface.poll` + drain the `dhcpv4::Socket` for
 `Event::Configured`, then install the address + default route and fold
 the lease into the `IfConfig` snapshot (address/prefix/gateway/primary
 resolver + `dynamic=true`) — the net-4c "lease into ipifc/ndb" path. The
-interface seed (`config.random_seed`, the DHCP xid + TCP ISN source)
-comes from the kernel CSPRNG.
+interface seed (`config.random_seed`, the source of the DHCP and DNS transaction
+ids and of TCP's initial sequence numbers) comes from the kernel CSPRNG, and
+netd does not start without it. The call needs `CAP_CSPRNG_READ`, which the
+warden confers on a driver whose manifest says `caps = ["csprng"]`. Until
+2026-12-22 the manifest did not say it and the refusal was dropped, so the seed was
+0 on every boot of every device; host tests could not see it, since their stand-in
+for the call always answers.
 
 **DHCP re-apply (the resident twin — #293-adjacent, landed with it).**
 The DHCP socket stays in the set, and smoltcp drives the RENEW/REBIND
@@ -102,16 +107,15 @@ no-lost-wakeup argument, see Concurrency):
 1. `net.poll(device)` — TX flush + RX drain on BOTH stacks (NIC + the
    net-8a resident loopback).
 2. `net.poll_dhcp()` — the lease re-apply above (delta logged).
-3. `net.sweep_stale_connects()` — the #293 ARP-storm bound: any TCP slot
-   still handshaking past its connect deadline is DROPPED (socket
-   REMOVED, not aborted — [[sub-netd-server]] owns the mechanism).
+3. (Until B-3k a sweep of dials past their deadline. `net.poll` sees to them,
+   [[sub-netd-stream]].)
 4. `net.poll_accepts()` — completed deferred accepts, routed to the
    issuing `Conn` by handle; a vanished issuer's mint is discarded
    (`discard_accept`); a delivery write failure marks that Conn's peer
    gone ([[sub-netd-server]]), and its read then finds the end.
 5. Per-Conn delivery passes, iterated BACKWARD so a teardown-remove
    cannot shift an unvisited index, with `||` short-circuit so no pass
-   runs on a condemned Conn: `poll_dns` → `poll_data` → `poll_weftio` →
+   runs on a condemned Conn: `poll_dns` → `poll_data` → `poll_writes` → `poll_weftio` →
    `poll_ready` → `poll_connects` (each delivers held replies whose
    condition landed this tick; a reply that cannot be built condemns the
    Conn).

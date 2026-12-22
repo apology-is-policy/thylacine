@@ -10,7 +10,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
-updated: 2026-12-14
+updated: 2026-12-23
 ---
 ## Native ceiling 141
 
@@ -1132,9 +1132,11 @@ made instead of writing the verb again, which netd refuses for a slot that has
 dialed. The retry's own address is ignored, as Linux ignores it in
 `SS_CONNECTING`. A failed `data` open resets the row to `FRESH`
 (`viv_socktab_abort_connect`) and reports netd's verdict -- `ETIMEDOUT` for a
-timed-out dial, `ECONNREFUSED` for the rest. A datagram `sendto` passes
-`-T_E_INTR` through from its destination write, whose re-point is idempotent on
-the retry, and a `CONNECTING` row refuses a `sendto` with an address (`EISCONN`).
+timed-out dial, `ECONNREFUSED` for the rest. A datagram `sendto` with an address
+is one write of the datagram with its address header in front
+(`vivarium_dgram_header_put`, NET-DESIGN 3.5) on a transient data fid, so one
+socket talks to two name servers without either's answers being lost;
+`recvmsg` takes the sender from the same header (`_get`). A `CONNECTING` row refuses a `sendto` with an address (`EISCONN`).
 Witnesses: the `vivsock.*` kernel tests (`kernel/test/test_viv_sock.c`) drive the
 real shells through dev9p and stalk against a loopback `/net` whose responder
 records the caller's flag at each 9P op and fails a `data` open with a chosen
@@ -1439,8 +1441,9 @@ number first ([[sub-kernel-handle]]).
 
 ## The verb arms write only to the socket's own ctl (2026-10-19, 17:09Z)
 
-**The window.** connect's dial, listen's announce and the connectionless
-datagram sendto's re-dial each write netd a ctl verb. Each found the socket's
+**The window.** connect's dial and listen's announce each write netd a ctl verb,
+and the connectionless datagram sendto needs the same ctl for its hold on
+connection N (until B-3k it wrote a verb too, a `connect` per datagram). Each found the socket's
 row by fd number and then reached the fd's Spoor by number in a second lookup.
 `dup3` installs the new object before it drops the old row (the alias rule's
 order, operator-voted), so a peer thread's `dup3(file, sockfd)` between the two
@@ -1509,8 +1512,9 @@ dup3's window (the slot swapped to a writable /net file, the row untouched) and
 requires ENOTSOCK with no byte written to the file, no verb to any ctl, no data
 file opened and the file left at the number -- beside the control one variable
 away: the same arms on unraced sockets write their verbs to ctl, a
-socket()-made row holds ctl with a reference of its own, and a connect gives it
-up and releases the ctl fid. `vivsock.ctl_verbs_meet_a_racing_peer` runs a peer
+socket()-made row holds ctl with a reference of its own, a connect gives it
+up and releases the ctl fid, and the datagram sendto writes no verb but one
+marked write of header and datagram. `vivsock.ctl_verbs_meet_a_racing_peer` runs a peer
 thread's connect or close between the row read and the pin (a KERNEL_TESTS hook
 at the top of `viv_sock_pin_ctl`) and derives the expected errnos from the
 decides. `vivsock.ctl_identity_travels_with_the_fd` drives dup and fork with
