@@ -228,6 +228,10 @@ whole list before the first is flushed): an operation reaches its file by a 9P f
 and by nothing else, and the table would keep any other file open where no budget
 counts it, 64 for each ring (operator vote 2026-12-22, [[dec-2026-12-22-b4-sessions-and-rings]];
 B-4's audit round 2, B2-1). The same check inside each operation stays as a backstop.
+The vote's record says that no program in the tree registers another file. One did:
+`loom-smoke`, the boot's self-test, registered a file of the ramfs to see an operation on it
+fail, and expects the registration's refusal now. The other nine users register files of the
+disk, `/net` and Tapestry, all behind a 9P server.
 Registering a dev9p handle first flushes its staged write-behind run and stops it staging
 (`dev9p_loom_register`, 2026-10-07): operations drive the fid straight to the
 wire, so none may meet bytes still staged. The flush may wait on the
