@@ -22,6 +22,50 @@ needed the operator.
 
 
 ---
+## 2026-12-22 -- an open file outlives its name, and a planted fault that had stopped failing (main, Stratum)
+
+**(fb) is on Stratum's main** as b4d5301a, 66 of 66 jobs green on that tree. A
+file whose last name goes while somebody has it open lives until the last
+close. SQLite's two red tests on the device rest on it; that run is under way
+and is not claimed here.
+
+**(ex) did not follow it.** Its landing CI went red in one place: the planted
+fault ubcopies_order_buggy (an open that takes the devices in slot order) ended
+clean. The pick written in (ex)'s WIP 40 opens where slot order alone used to
+get stuck. Two readings were possible: the ordering rule had become redundant,
+or the scenario had become too small. Slot order was run through the harder
+ones before the test was touched. With one failed write it breaks OneGone in 19
+seconds, and with the right order the same scenario is clean (294,438 states).
+The rule stands and the fault runs there now (61a9d9b2).
+
+**How it got through:** the notes said that every light model of (ex) had a
+verdict. This one had none. Every light model of the joint tree now runs on
+Kora before its CI, and (ex) lands with the joint tree, five commits from one
+run.
+
+**Four counts in (fa)'s table were old**, not one. They are written from the
+verdict lines by a script now.
+
+**Kora repeated work.** Two of its three lanes ran models GitHub was hours into:
+53 minutes for 1.8 million of 23 million states. Stopped, and the queue turned
+round so that the two hosts meet last on the same model.
+
+**Reading ahead: OpenSSL's tests (B-3j).** The recorder wrote down upstream's
+suite on Kora (x86-64, 349 recipes, all passed), and a new tool turned it into
+a list for the device: 199 recipes, 464 commands. Run from the staged files
+alone in an empty directory, 456 passed the first time. The eight others were
+the translation's: the harness's variables shape an output a recipe compares, a
+program prints the name it was started by, and a name meant to be joined to a
+directory had been made a path. Then 464 of 464. Linked one by one the programs
+take 1.2 GB, for each holds libcrypto. All 241 are linked into one of 25 MiB
+that runs the test its name says, and the list passes through it again, 464 of
+464. All of this ran on Linux. Nothing of it has run on the device, and the
+device's own list is still to be recorded on the Pi.
+
+**Open.** The joint tree's CI, (fa)'s last long models, SQLite on the device,
+and the operator's vote on (fj).
+
+---
 ## 2026-12-22 (leda): B-4 designed in four rounds with the operator -- three of its rules were wrong when first written, and reading code or a peer's review caught each
 
 First run of the fourth agent, on Opus 5.6, branch thylacine-leda. Design and scripture only: nothing was built, booted, tested or modelled.
