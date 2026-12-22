@@ -11593,14 +11593,14 @@ impl Comp {
             .map(|c| c.pub_id)
     }
 
-    /// The GL device ctx of this conn's ctx, if it has one (#178).
+    /// The device ctx this conn's streams go to, if it has a ctx (#178).
     #[cfg(feature = "test-mode")]
     fn wctx_dev_of_conn(&self, conn: u64) -> Option<u32> {
         self.warp_ctxs
             .iter()
             .flatten()
             .find(|c| c.owner_conn == conn)
-            .map(|c| c.dev_ctx)
+            .map(|c| c.venus_ctx.unwrap_or(c.dev_ctx))
     }
 
     /// Warp-4: the ACTIVE GL adoption for surface `n`, or None. Active =
@@ -15353,16 +15353,19 @@ impl Comp {
             .wctx(ctx_pub, SELFTEST_CONN)
             .and_then(|c| c.mems[0].as_ref())
             .map_or(0, |m| m.pub_id);
-        // Sentinel round-trip through two mappings of the hostmem backing (the
-        // first finds it zeroed by the mint): proves it is mapped + writable, so
-        // a pass is a real backing, not bookkeeping-only.
+        // Sentinel round-trip through two mappings of the hostmem backing: proves
+        // it is mapped + writable, so a pass is a real backing, not
+        // bookkeeping-only. The first also reads both ends: a test-mode Lictor
+        // leaves a pattern there in every new object, so zeroes are the mint's
+        // clearing and not the host's habit.
         const SENTINEL: u64 = 0x00C0_FFEE_5EED_5EED;
+        let mut cleared = false;
         let sentinel_ok = Self::mem_among(&mut self.warp_ctxs, mem_pub, SELFTEST_CONN)
             .is_some_and(|m| {
                 let wrote = self.gpu.map_host3d_ring(&m.host3d).is_ok_and(|map| {
-                    let zeroed = ring_load(map.va(), 0) == 0;
+                    cleared = ring_load(map.va(), 0) == 0 && ring_load(map.va(), map.size() - 8) == 0;
                     ring_store(map.va(), 0, SENTINEL);
-                    zeroed
+                    true
                 });
                 wrote
                     && self
@@ -15383,12 +15386,12 @@ impl Comp {
             .wmem_mint(ctx_pub, SELFTEST_CONN, 4 * WARP_RING_MAX, 1, 0)
             .is_ok();
         self.wctx_finish(slot, false);
-        if sentinel_ok && destroyed && slot_freed && remint_ok && past_a_ring {
+        if cleared && sentinel_ok && destroyed && slot_freed && remint_ok && past_a_ring {
             say!("tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0)");
         } else {
             say!(
-                "tapestryd: warp mem-recreate FAIL (sentinel={} destroyed={} slot_freed={} remint_ok={} past_a_ring={})",
-                sentinel_ok, destroyed, slot_freed, remint_ok, past_a_ring
+                "tapestryd: warp mem-recreate FAIL (cleared={} sentinel={} destroyed={} slot_freed={} remint_ok={} past_a_ring={})",
+                cleared, sentinel_ok, destroyed, slot_freed, remint_ok, past_a_ring
             );
         }
     }
@@ -19075,8 +19078,8 @@ impl Conn {
                 };
             }
             if s == "warp-defer-frees on" || s == "warp-defer-frees off" {
-                // The broker passes over the owed frees the caller's own GL
-                // device ctx can reach, so a chain of it submitted meanwhile
+                // The broker passes over the owed frees the caller's own
+                // device ctx can reach (the one its streams go to), so a chain of it submitted meanwhile
                 // meets one (#178: its own ctx only; the broker bounds the
                 // arms, sixteen a boot of two seconds at most). It only delays
                 // frees that ctx can reach.

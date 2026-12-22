@@ -37,6 +37,7 @@
 #include <thylacine/9p_wire.h>
 #include <thylacine/caps.h>
 #include <thylacine/dev.h>
+#include <thylacine/burrow.h>
 #include <thylacine/devsrv.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
@@ -49,11 +50,13 @@
 #include <thylacine/pts.h>
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>
+#include <thylacine/seat.h>
 #include <thylacine/spoor.h>
 #include <thylacine/srvconn.h>
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
+#include <thylacine/weft.h>
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/timer.h"
 #include "../../mm/slub.h"             // kzalloc (the back-pressure buffers)
@@ -2240,6 +2243,109 @@ void test_9p_srvconn_transport_pts_slave_spoor_classifies_t(void) {
     (void)ops.close(ops.ctx);            // teardown (idempotent) + drop adapter ref
     p9_srvconn_transport_destroy(&st);
     cleanup_byte_mode_pair(server, client, conn_h);
+}
+
+// =============================================================================
+// 9p_srvconn_transport.weft_maps_the_servers_share -- SYS_WEFT_MAP claims a share
+// only for the Proc that made it, or for the seat's compositor what the seat
+// service made. Through the real attach, a real Rweft and the syscall's body.
+// In every leg the session's server names a live share's id; the legs differ in
+// who registered the share and in who holds the seat, and in nothing else.
+// =============================================================================
+
+enum wc_seat {
+    WC_NO_SEAT,
+    WC_SERVER_RELAYS,        // the server is the compositor, the sharer the service
+    WC_SERVER_IS_SERVICE,    // the server is the service, the sharer the compositor
+    WC_SHARER_UNSEATED,      // the server is the compositor of another service
+    WC_SERVER_UNSEATED,      // the sharer is the service, of another compositor
+};
+
+struct wc_seen {
+    bool ready;              // a live share's id was in the session's Rweft
+    s64  va, again;          // SYS_WEFT_MAP, and again if it mapped
+    int  pins;               // the share's Burrow after the first
+    bool kept;               // the sharer's own claim still finds it
+    bool freed;
+};
+
+static struct wc_seen wc_map(bool server_shares, enum wc_seat seat) {
+    struct wc_seen r = { false, 0, 0, 0, false, false };
+    srv_registry_reset();
+    proc_test_seat_reset();
+    struct Proc *server = NULL, *client = NULL;
+    struct Proc *other = make_test_proc(), *third = make_test_proc();
+    int svc_h = -1, conn_h = -1;
+    struct SrvConn *cn = open_byte_mode_pair(&server, &client, &svc_h, &conn_h);
+    struct Burrow *v = burrow_create_anon(PAGE_SIZE, false);
+    u64 freed0 = burrow_total_destroyed();
+    if (cn && other && third && v) {
+        struct Proc *sharer  = server_shares ? server : other;
+        struct Proc *service = seat == WC_SERVER_IS_SERVICE ? server
+                             : seat == WC_SHARER_UNSEATED ? third : other;
+        struct Proc *compositor = seat == WC_SERVER_IS_SERVICE ? other
+                                : seat == WC_SERVER_UNSEATED ? third : server;
+        bool seated = seat == WC_NO_SEAT ||
+                      (proc_set_seat_service(service) == 0 && proc_set_seat_client(compositor) == 0);
+        struct p9_weft_geom geom = { weft_share_register(sharer, v), (u32)PAGE_SIZE, 8 };
+        struct Spoor *root = NULL;
+        int err = 0;
+        if (seated && geom.share_id != 0 &&
+            sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
+            sc_stage_reply(cn, P9_TATTACH, 0) == 0)
+            root = srvconn_attach_dev9p_root(cn, NULL, 0, client, 0, &err);
+        int root_h = root ? handle_alloc(client, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, root) : -1;
+        u8 rweft[64];
+        int n = p9_build_rweft(rweft, sizeof(rweft), 0, &geom);   // tag 0: the only op
+        r.ready = root_h >= 0 && n > 0 && srvconn_server_send(cn, rweft, n) == (long)n;
+        if (r.ready) {
+            r.va = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
+            r.pins = burrow_handle_count(v);
+            if (r.va > 0) r.again = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
+        }
+        struct Burrow *left = weft_share_claim_from(geom.share_id, proc_stripes(sharer));
+        r.kept = left == v;
+        if (left) burrow_unref(left);
+        srvconn_teardown(cn);          // the root's Tclunk then fails fast
+        if (root_h >= 0) handle_close(client, (hidx_t)root_h);
+        else if (root) spoor_clunk(root);
+    }
+    proc_test_seat_reset();
+    if (cn) cleanup_byte_mode_pair(server, client, conn_h);
+    drop_test_proc(other);
+    drop_test_proc(third);
+    if (v) burrow_unref(v);
+    r.freed = burrow_total_destroyed() == freed0 + 1;
+    return r;
+}
+
+// Two references while it is mapped, the test's and the binding's; two while it
+// is refused, the test's and the registry's.
+#define WC_MAPS(leg, what) do {                                                  \
+    struct wc_seen w_ = (leg);                                                   \
+    TEST_ASSERT(w_.ready, "premise, a live share is offered: " what);            \
+    TEST_ASSERT(w_.va > 0, "maps: " what);                                       \
+    TEST_EXPECT_EQ(w_.again, w_.va, "a second call answers the same address: " what); \
+    TEST_EXPECT_EQ(w_.pins, 2, "the binding holds the share's pin: " what);      \
+    TEST_ASSERT(!w_.kept, "the claim consumed the share: " what);                \
+    TEST_ASSERT(w_.freed, "nothing is left of it: " what);                       \
+} while (0)
+#define WC_REFUSED(leg, what) do {                                               \
+    struct wc_seen w_ = (leg);                                                   \
+    TEST_ASSERT(w_.ready, "premise, a live share is offered: " what);            \
+    TEST_EXPECT_EQ(w_.va, -1, "refused: " what);                                 \
+    TEST_EXPECT_EQ(w_.pins, 2, "the registry still holds the pin: " what);       \
+    TEST_ASSERT(w_.kept, "the share is still its sharer's: " what);              \
+    TEST_ASSERT(w_.freed, "nothing is left of it: " what);                       \
+} while (0)
+
+void test_9p_srvconn_transport_weft_maps_the_servers_share(void) {
+    WC_MAPS(wc_map(true, WC_NO_SEAT), "the server's own share");
+    WC_REFUSED(wc_map(false, WC_NO_SEAT), "another program's share");
+    WC_MAPS(wc_map(false, WC_SERVER_RELAYS), "the seat service's, through its compositor");
+    WC_REFUSED(wc_map(false, WC_SERVER_IS_SERVICE), "the compositor's, through the seat service");
+    WC_REFUSED(wc_map(false, WC_SHARER_UNSEATED), "a third program's, through the compositor");
+    WC_REFUSED(wc_map(false, WC_SERVER_UNSEATED), "the seat service's, through any other server");
 }
 
 // =============================================================================

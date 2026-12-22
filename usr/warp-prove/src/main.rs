@@ -1547,11 +1547,124 @@ fn ring_xproc_prove() -> i64 {
         ring_xproc_fail("ISOLATION BREACH: conn B OPENED conn A's submit file (ownership gate did not refuse)");
     }
     unsafe { t_close(conn_b) };
+
+    // === Phase 3: a retire that a poisoned chain stands in the way of ===
+    let [back, busy] = xproc_owed_retire();
     unsafe { t_close(root) };
-    t_putstr(
-        "WARP-RING-XPROC PASS (park-on-mapped-retire + park-held-under-refcount + reclaim-on-release + cross-conn ring isolation)\n",
-    );
+    t_putstr(&format!(
+        "WARP-RING-XPROC PASS (park-on-mapped-retire + park-held-under-refcount + reclaim-on-release + cross-conn ring isolation + owed retire paid after {} ms, and beside a live context after {} ms)\n",
+        back, busy
+    ));
     0
+}
+
+/// A host object's retire that a poisoned chain stands in the way of is a debt of the
+/// broker's (GPU-DESIGN 4.5.15). Read from outside: the holder's object and the asker's
+/// do not fit the window together, so the asker gets its own only once the holder's is
+/// gone, and nobody asks for that again. The second time the holder's context is live
+/// again and submits before the debt is paid: its chain waits behind the debt, or the
+/// debt would wait for as long as the holder rendered. Returns how long the asker
+/// waited each time, in ms.
+fn xproc_owed_retire() -> [u64; 2] {
+    const MIB: u64 = 1 << 20;
+    // vkEnumerateInstanceVersion with no reply asked for: the command, its flags, and
+    // a pointer that is not null.
+    const NOTHING: [u32; 4] = [137, 0, 1, 0];
+    const WAIT_MS: u64 = 5000;
+    let ctx_on = |conn: i64| {
+        try_open_read(conn, "ctx/new")
+            .and_then(|s| parse_u32_prefix(&s))
+            .unwrap_or_else(|| ring_xproc_fail("owed retire: no context"))
+    };
+    let holder = warp_connect("owed-retire holder");
+    let asker = warp_connect("owed-retire asker");
+    let (h, a) = (ctx_on(holder), ctx_on(asker));
+    let mint = |conn: i64, ctx: u32, handle: u32, mib: u64| {
+        write_ctl(conn, &format!("ctx/{}/mem/new", ctx), &format!("{} {} 0", mib * MIB, handle))
+    };
+    let destroy = |conn: i64, ctx: u32, handle: u32| write_ctl(conn, &format!("ctx/{}/mem/{}/ctl", ctx, handle), "destroy");
+    let lever = |verb: &str| {
+        if !write_ctl(holder, "ctl", verb) {
+            ring_xproc_fail(&format!("owed retire: `{}` refused", verb));
+        }
+    };
+    let submit = || {
+        let bytes: Vec<u8> = NOTHING.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let p = format!("ctx/{}/submit", h);
+        let fd = unsafe { t_open(holder, p.as_ptr(), p.len(), T_OWRITE) };
+        let n = if fd < 0 { fd } else { unsafe { t_write(fd, bytes.as_ptr(), bytes.len()) } };
+        if fd >= 0 {
+            unsafe { t_close(fd) };
+        }
+        if n != bytes.len() as i64 {
+            ring_xproc_fail(&format!("owed retire: the holder's submit was refused ({})", n));
+        }
+    };
+    let poisoned = || {
+        try_open_read(holder, &format!("ctx/{}/ctl", h))
+            .and_then(|s| parse_field(&s, "poisoned"))
+            .unwrap_or_else(|| ring_xproc_fail("owed retire: the holder's ctl does not say `poisoned`"))
+    };
+    let mut waited = [0u64; 2];
+    for (leg, ms) in waited.iter_mut().enumerate() {
+        let live = leg == 1;
+        if !mint(holder, h, 0, 160) {
+            ring_xproc_fail("owed retire: the holder's object was refused");
+        }
+        lever("warp-hold on");
+        submit();
+        lever("warp-abandon");
+        if poisoned() != 1 {
+            ring_xproc_fail("owed retire: the held chain did not poison the holder's context");
+        }
+        if !destroy(holder, h, 0) {
+            ring_xproc_fail("owed retire: the holder's destroy was refused");
+        }
+        if live {
+            lever("warp-defer-frees on");
+        }
+        // Another client's small object is made: only room is short.
+        if !mint(asker, a, 1, 1) {
+            ring_xproc_fail("owed retire: control: beside the held chain no object of any size is made");
+        }
+        if mint(asker, a, 0, 128) {
+            ring_xproc_fail("owed retire: the object went while a chain could reach it, or the window holds both");
+        }
+        lever("warp-hold off");
+        let t = libthyla_rs::time::Instant::now();
+        while poisoned() != 0 {
+            if t.elapsed().as_millis() as u64 >= WAIT_MS {
+                ring_xproc_fail("owed retire: the holder's context never came back");
+            }
+            xproc_sleep_ms(10);
+        }
+        if live {
+            lever("warp-hold on");
+            submit();
+            lever("warp-defer-frees off");
+        }
+        let t = libthyla_rs::time::Instant::now();
+        while !mint(asker, a, 0, 128) {
+            if t.elapsed().as_millis() as u64 >= WAIT_MS {
+                ring_xproc_fail(if live {
+                    "owed retire: a context that goes on submitting kept the debt from being paid"
+                } else {
+                    "owed retire: the window's bytes never came back"
+                });
+            }
+            xproc_sleep_ms(20);
+        }
+        *ms = t.elapsed().as_millis() as u64;
+        if live {
+            lever("warp-hold off");
+        }
+        if !destroy(asker, a, 0) || !destroy(asker, a, 1) {
+            ring_xproc_fail("owed retire: the asker's destroy was refused");
+        }
+    }
+    warp_close(asker);
+    warp_close(holder);
+    waited
 }
 
 /// The map fds minted under each warp connection: (root, fd). A BO's mapping

@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -49,16 +49,40 @@ Three calls, and none of them hands a shared object to anyone:
   share's registration pin (`weft_share_release_owner`, from
   `proc_exit_last_out`) after the handle close has quiesced its devices, since
   a pin can be a DMA Burrow's last reference ([[sub-kernel-death]]).
-- **Claim from a named owner** (`weft_share_claim_from`, Lictor's seat import,
-  2026-09-22) — a trusted broker claims an identifier only if its registrant's
-  stripes match the peer the broker's accepted connection names, so a mismatch
-  never consumes another peer's share. The seat-import syscall checks the seat
-  service and its hardware-creation capability before it claims.
+- **Import** (Lictor's seat import, 2026-09-22) — a trusted broker claims an
+  identifier only if its registrant's stripes match the peer the broker's accepted
+  connection names. The seat-import syscall checks the seat service and its
+  hardware-creation capability before it claims.
 
-The identifier never reaches the client. It travels server-to-kernel inside a
-round-trip the kernel initiated, so a client cannot forge one, and a claim
-consumes it exactly once. That is the remote-memory-key shape: possession of the
-key is the authority, so the key never leaves the trusted path.
+**The identifier is a name, not a key, and every claim says who may have made the
+share (2026-12-22).** `weft_share_claim_from(id, stripes)` is the registry's one
+claim: it consumes the entry once, and only if the Proc with those stripes
+registered it. A mismatch answers nothing and leaves the entry for its own claim.
+The stripes are always the kernel's stamp on a connection. The import passes its
+accepted peer's. The map passes the session's server's
+(`weft_share_claim_offered`, `p9_client.server_stripes`, [[sub-kernel-ninep-client]]):
+the `/srv` service's poster, which is the Proc that registers, for the network
+daemon, the compositor, Lictor and the audio daemon alike.
+
+A session over a transport the caller supplied has no stamp and claims nothing.
+That is the case the rule is for. Until 2026-12-22 the map claimed any live
+identifier, on the argument that one never reaches a client and so cannot be
+forged. But identifiers count up from 1, and `SYS_ATTACH_9P` lets a program be the
+server that answers its own Tweft: it could name each number in turn and map
+whatever share was between its registration and its claim, another program's
+buffer, window or flow ring. A wrong guess cost it one round-trip.
+
+One relay is allowed, and named by the kernel. The compositor offers clients the
+host objects Lictor holds and shares for them (GPU-DESIGN 6.2.1), so through a
+session the seat's designated compositor serves, the claim also takes what the seat
+service made (`proc_seat_relayed_stripes`, under the process-table lock, read before
+the registry's). It does not run the other way, and a third Proc's share is not
+relayed. `9p_srvconn_transport.weft_maps_the_servers_share` drives the six cases
+through a real attach and the syscall's own body, one variable apart;
+`sys_attach_9p.claims_no_share` drives the self-served session, whose control is the
+same session with the owner stamped in. There the owner is the seat service with no
+compositor, because nobody's stripes read 0 as the session's do, and the relay must not
+take the one for the other.
 
 Nothing transfers a region *handle* between Procs. The kernel maps both sides;
 the capability is holding the namespace-gated fid. That was the deliberate choice

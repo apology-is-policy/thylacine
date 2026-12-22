@@ -4017,7 +4017,7 @@ impl Gpu {
     /// subregion now would re-hand the offset under the client's live-or-pending
     /// PTEs (a cross-client alias).
     ///
-    /// Why the TOTAL ref count, not mapping_count (audit F1): weft_share_claim
+    /// Why the TOTAL ref count, not mapping_count (audit F1): the kernel's claim
     /// consumes the share and TRANSFERS the registration pin (a handle_count ref)
     /// to the claiming client BEFORE burrow_share_into bumps mapping_count later
     /// in the same SYS_WEFT_MAP -- so a mapping_count==1 read would miss a client
@@ -5425,6 +5425,12 @@ impl Gpu {
     pub fn retirement_hold(&self, object: Retired, holds: impl Fn(u32, u32) -> bool) -> Hold {
         // A parked chain reaches its objects the moment it publishes.
         self.ctrl.hold(object, holds, true)
+    }
+
+    /// Whether an owed retire of host object `res` may run now: it waits for what
+    /// an owed free's repeat waits for (`Controlq::owed_free_hold`).
+    pub fn owed_retire_clear(&self, res: u32, holds: impl Fn(u32, u32) -> bool) -> bool {
+        self.ctrl.owed_free_hold(res, holds) == Hold::Clear
     }
 
     /// What each poisoned chain can reach (`OwedReach::of`).

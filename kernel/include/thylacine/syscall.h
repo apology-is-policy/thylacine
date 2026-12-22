@@ -1703,8 +1703,9 @@ enum {
     //   whole-ring, RW / no-exec) as a flow ring. Takes the I-30 registration
     //   pin (burrow_ref) + mints a kernel-scoped share_id (never 0) the kernel
     //   echoes in Rweft and claims at SYS_WEFT_MAP. The share_id is inert in any
-    //   other hand (it only maps a ring when the kernel's own Tweft round-trip
-    //   returns it), so no capability is required to mint one. -1 on: NULL Proc /
+    //   other hand: it maps a ring only when it comes back in the Rweft of a
+    //   session this Proc serves, or that relays it (SYS_WEFT_MAP). Needs CAP_HW_CREATE, because the registry is
+    //   small and global. -1 on: NULL Proc / no CAP_HW_CREATE /
     //   ring_va not an ANON-Burrow VMA start / ring_size != the Burrow size /
     //   an exec mapping / a full registry.
     SYS_WEFT_SHARE = 81,   // arg: ring_va (x0), ring_size (x1)
@@ -1713,12 +1714,15 @@ enum {
     //   NET-THROUGHPUT.md section 6). The guest side: lazily map a /net data
     //   fd's per-flow ring into the caller. Resolves data_fd -> (client, fid F)
     //   via dev9p_client_fid, issues Tweft(F) -> Rweft(share_id) on the first
-    //   zero-copy use, claims the share_id (consume-once), burrow_share_into's
+    //   zero-copy use, claims the share_id (consume-once, and only if the Proc
+    //   that serves the session made the share or, as the seat's compositor,
+    //   passes on the seat service's), burrow_share_into's
     //   the ring, and records the binding in the data Spoor's dev9p_priv.
     //   Idempotent (a second call returns the cached ring_va without a second
     //   Tweft). hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
     //   the burrow-attach window). -1 on: bad fd / not a dev9p file / Tweft
-    //   failure (e.g. a server with no Tweft handler) / a bad share_id / OOM.
+    //   failure (e.g. a server with no Tweft handler) / a bad share_id / a share
+    //   that is not the server's to offer / OOM.
     SYS_WEFT_MAP = 82,     // arg: data_fd (x0), hint_va (x1)
 
     // Overcommit / I-32 (ARCH section 6.5 "The overcommit model"). A DEDICATED
@@ -2278,7 +2282,7 @@ enum {
     //   weft share -- and reclaim only at count==1 (its own sole map, no client
     //   ref of ANY kind). The SUM, not mapping_count alone, is what excludes a
     //   client that has CLAIMED (holds the transferred pin) but not yet mapped
-    //   (audit F1): weft_share_claim transfers the pin BEFORE burrow_share_into
+    //   (audit F1): the claim transfers the pin BEFORE burrow_share_into
     //   bumps mapping_count. image.c's handle_count==1 && mapping_count==0
     //   eviction gate, folded to one value. NOT general introspection: no other
     //   burrow type, no other Proc, no per-kind breakdown, no kernel address (the
@@ -4551,6 +4555,7 @@ int sys_unmount_for_proc(struct Proc *p, struct Spoor *mountpoint);
 s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
                                    const char *kname, u64 klen,
                                    u64 omode_raw, u64 perm_raw);
+s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va);
 s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw);
 s64 sys_write_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len);
 s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,

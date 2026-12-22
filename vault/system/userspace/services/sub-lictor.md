@@ -105,7 +105,10 @@ A resource's create that a stall met is owed a free by lictor itself
 (`Device::unreserve`): it may be made yet, and its owner was told it is not. A host
 object's retire that a chain stands in the way of is owed too (`Device::take_ring`):
 its share goes at once, it is given out no more, and the owed-free pass retires it
-once no chain can reach it (`pay_owed_ring`), one a pass. The window its offsets come
+once no chain on the device can reach it (`pay_owed_ring`), one a pass. A new chain that
+could reach it parks behind the debt, as behind an owed free (`refresh_owed_reach`), so a
+context that renders without pause cannot hold it off. `warp-prove ring-xproc` witnesses
+the debt paid, and paid beside such a context, on a Venus host. The window its offsets come
 from is `extents.rs`, first fit over free extents that join when freed.
 
 When the gap begins, every chain still parked is released unpublished
@@ -250,7 +253,7 @@ compositor's client 2 s after the death. `retire_leftover` must say that it gave
 back, because the next compositor's own bring-up makes a ring and frees the others first.
 `ls-gpu-gap-late` (`thylacine.test-gap-late`, read by a test-mode Lictor from the
 kernel's command line; no request arms it) has every command of the gap answered past
-its deadline: each late answer must be counted once and nothing asked twice.
+its deadline: no command's late answer may be taken twice, and the gap must end.
 `tools/warp/warp-gap-late.exp` is the same on a GL host, where the retire also detaches
 links and destroys contexts. No device witness reaches the release of parked chains when
 the gap begins.
@@ -740,7 +743,9 @@ A host object (a ring, or a Vulkan device-memory blob) is mapped by Lictor for i
 whole life and by the compositor only while it clears it, through `rings/<id>`
 (`proxy/hostmem.rs`; GPU-DESIGN 6.2.1). `ShareHost3dRing` answers with a share of
 Lictor's own mapping, for the compositor to pass on in the `Rweft` of the client that
-maps the object. `Device::rings` keeps the share beside the mapping. The ring's retire
+maps the object. The kernel claims a share only for the Proc that made it, and allows
+this one relay by name: the seat's compositor may offer what the seat service made
+([[sub-kernel-weft]]). `Device::rings` keeps the share beside the mapping. The ring's retire
 disarms it first and then reads the reference count: an unclaimed share holds the
 object as a mapping does, and none may be claimed once the count is read. One object
 may be as large as `limits::CTX_HOSTMEM_MAX`, the compositor's budget for a context.

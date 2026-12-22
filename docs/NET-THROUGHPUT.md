@@ -603,10 +603,16 @@ dataplane arc the user committed.
     `dev9p_client_fid`; if unbound, issue `Tweft(F)` → `Rweft(share_id, geom)`; join
     `share_id → the pinned Burrow`; `burrow_share_into(guest, burrow, hint_va, RW)`; record
     the binding in the data Spoor's `dev9p_priv`; return `ring_va` (idempotent — a second call
-    returns the cached VA). **The `share_id` is kernel-internal (netd→kernel via `Rweft`),
-    never handed to the guest** — so a guest cannot forge one, and the kernel honors a
-    `share_id` only when it arrived on the kernel's own `Tweft` to that netd (the RDMA-`rkey`
-    shape, §4.6).
+    returns the cached VA). **The `share_id` is a name, not a secret, and the claim asks who
+    offered it (2026-12-22).** Ids are small and sequential, and any program can be the 9P
+    server that answers a `Tweft`, over two pipes of its own (`SYS_ATTACH_9P`). So the kernel
+    claims a share only for the Proc that made it: a `/srv` session carries its poster's
+    kernel-stamped `stripes` (`p9_client.server_stripes`), a session over the caller's own
+    transport carries none and claims nothing, and a mismatch leaves the share in place for
+    its own claim. One relay is allowed, the compositor passing on what Lictor shared
+    (GPU-DESIGN 6.2.1). Until then the kernel honored any live id that arrived on its own
+    `Tweft`, which was held to be unforgeable because no id reaches a guest; a guest that
+    serves itself needs none, it can count.
   - **Teardown / lifetime:** `share_id` is a transient kernel token, consumed exactly once at
     the kernel's `SYS_WEFT_MAP` completion, GC'd (netd-pin released) if the guest dies before
     mapping. The binding lives in `dev9p_priv`; the data-fid clunk (`dev9p_close`) drops
@@ -758,7 +764,8 @@ laziness materializes a ring *only* when a flow actually goes zero-copy. B keeps
 grant-is-the-share spirit (holding the data fid is what *authorizes* the ring) while deferring
 the *materialization* to first use. **Why B over C:** B keys on the fid — the identity both
 sides already share — so there is no new token capability to mint, leak, or forge; the
-`share_id` is a kernel-internal join key (netd→kernel via `Rweft`, never handed to the guest),
+`share_id` is a join key between the server and the kernel (carried in `Rweft`, honored only
+from the Proc that made the share),
 whereas C's ctl token is a softer, more-surface-to-police variant of the same idea.
 
 ### 6.2 The Weft-6b-2 data-drive decision (resolved 2026-06-20)

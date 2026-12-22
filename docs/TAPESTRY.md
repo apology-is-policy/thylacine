@@ -656,7 +656,7 @@ create-surface ──> WOVEN (weave allocated, mapped by client via Tweft)
 - **Map (the V2 realization)**: the client opens `surface/<id>/weave` and calls
   the generalized map syscall on that fd; the kernel issues `Tweft(F)` to
   tapestryd over the mounted session, joins the returned `share_id` to the
-  registered Burrow, and `burrow_share_into`s it RW (never X — W^X). Teardown
+  Burrow that tapestryd, the session's server, registered, and `burrow_share_into`s it RW (never X — W^X). Teardown
   inherits `ShareBoundedByFlow`: the weave fid's clunk drops the client
   mapping; T-1 handles the server side (§18.8).
 - **The backing decision (the ONE kernel delta beyond syscall genericity).**
@@ -1408,7 +1408,7 @@ recorded as the compositor's I-32/#65 composition point.
 **F10 [P2] — the framebuffer map path is its own branch** (not a reuse of the
 netd Tweftio path). `weft_binding_alloc` rejects `pages == NULL` (a DMA weave)
 and builds a Tweftio ring view irrelevant to a passive framebuffer. The
-framebuffer-weave map claims (`weft_share_claim`) + `burrow_share_into`s WITHOUT
+framebuffer-weave map claims (`weft_share_claim_offered`) + `burrow_share_into`s WITHOUT
 the Tweftio binding/ring-view, and reports stride/offsets from the KObj_DMA
 geometry (not `burrow->pages`). Scoped into G-2; part of the "real machinery"
 F3 corrects.

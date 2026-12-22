@@ -17,7 +17,7 @@ mirrors:
   - usr/lib/libt/include/thyla/syscall.h
   - kernel/include/thylacine/vivarium.h
 created: 2026-09-18
-updated: 2026-12-14
+updated: 2026-12-22
 ---
 ## Contract
 
@@ -68,4 +68,6 @@ that is unregistered, already imported, a dead peer's or another peer's -2
 Spawn permission bits 6/7/8 are seat manager, service and normal client.
 The manager is boot-console designated; only boot console or that manager can
 stamp service/client roles. They are not inherited. The normal client role
-confers no trusted-seat operations; it only identifies the normal broker peer.
+confers no trusted-seat operations; it identifies the normal broker peer, and
+on a session that peer serves the kernel also takes a share the service made
+([[sub-kernel-weft]]).

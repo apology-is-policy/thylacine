@@ -220,6 +220,16 @@ pub enum SeatShot {
     /// restore gives the frame up and the seat returns to a blank output.
     RefuseRestore,
 }
+/// A test build leaves a pattern at both ends of each new host object, because the
+/// host may hand its memory out zeroed: what the compositor's self-test then reads
+/// as zero is the compositor's own clearing.
+#[cfg(feature = "test-mode")]
+fn soil(va: u64, size: u64) {
+    for at in [0, size - 8] {
+        unsafe { core::ptr::write_volatile((va + at) as *mut u64, 0xA5A5_A5A5_A5A5_A5A5) };
+    }
+}
+
 impl Device {
     pub fn new(mut gpu: Gpu, owner: u64) -> Result<Self, Error> {
         gpu.enable_retirement_journal();
@@ -589,8 +599,8 @@ impl Device {
     /// then finish the ledger entries they paid. Never inside a request: a
     /// stall one meets would read as that request's.
     pub fn pay_owed_frees(&mut self) {
-        self.pay_owed_ring();
         let deferred = self.test_owed_deferred();
+        self.pay_owed_ring(deferred);
         let aimed = self.test_owed_stall_aimed();
         let mut fired = false;
         let objects = &self.objects;
@@ -655,12 +665,16 @@ impl Device {
             "lictor: host object {} retire taken while a chain can reach it -- owed until none can\n", resource_id));
         true
     }
-    /// One owed host object's retire, if no chain can reach it now. Never inside a
-    /// request, as `pay_owed_frees`.
-    fn pay_owed_ring(&mut self) {
+    /// One owed host object's retire, if no chain on the device can reach it now.
+    /// Never inside a request, as `pay_owed_frees`. A parked chain does not count:
+    /// one that can reach the object waits for this (`refresh_owed_reach`).
+    /// `deferred`: the defer lever's context.
+    fn pay_owed_ring(&mut self, deferred: Option<u32>) {
         if !self.gpu.takes_commands() { return; }
-        let clear = |id| self.retirement_hold(&Request::RetireHost3dRing { resource_id: id }) == Hold::Clear;
-        let next = self.rings.iter().filter_map(|r| r.owed.map(|owner| (owner, r.host.res_id))).find(|&(_, id)| clear(id));
+        let objects = &self.objects;
+        let due = |id| !deferred.is_some_and(|ctx| objects.holds(ctx, id))
+            && self.gpu.owed_retire_clear(id, |ctx, res| objects.holds(ctx, res));
+        let next = self.rings.iter().filter_map(|r| r.owed.map(|owner| (owner, r.host.res_id))).find(|&(_, id)| due(id));
         let Some((owner, id)) = next else { return };
         if self.run_step(owner, RetireStep::Ring(id)).is_ok() {
             crate::backend::diagnostic(&alloc::format!("lictor: host object {} owed retire paid\n", id));
@@ -670,10 +684,13 @@ impl Device {
     /// past (`OwedReach`). Every serve pass begins with a pump, so a chain
     /// commits against a reach at most a pass old; a stale reach only lets a
     /// chain go to the device, where the free waits for it as for any, or
-    /// keeps one parked until the next pump.
+    /// keeps one parked until the next pump. A host object's owed retire holds
+    /// chains back too. Its barrier never stands down: it is asked once, and what
+    /// a stall leaves of it is an owed free.
     fn refresh_owed_reach(&mut self) {
         let objects = &self.objects;
-        let (holding, standing_down) = self.gpu.owed_barrier();
+        let (mut holding, standing_down) = self.gpu.owed_barrier();
+        holding.extend(self.rings.iter().filter(|r| r.owed.is_some()).map(|r| r.host.res_id));
         let reach = OwedReach::of(
             holding,
             &standing_down,
@@ -1044,6 +1061,8 @@ impl Device {
                 let result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
                 let result = result.map(|ring| {
+                    #[cfg(feature = "test-mode")]
+                    soil(ring.va, ring.size);
                     let info = RingInfo { res_id: ring.res_id, size: ring.size, cache: ring.cache };
                     self.rings.push(Shared { host: ring, share: 0, owed: None }); info
                 });

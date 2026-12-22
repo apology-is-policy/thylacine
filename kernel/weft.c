@@ -30,6 +30,7 @@
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>       // G-3: the reaper kthread's park/tick
+#include <thylacine/seat.h>         // proc_seat_relayed_stripes (the claim)
 #include <thylacine/spinlock.h>
 #include "../arch/arm64/timer.h"    // G-3: timer_now_ns for the grace clock
 #include <thylacine/vma.h>          // G-2: vma_lookup for the clunk-unmap F1 guard
@@ -331,13 +332,14 @@ u64 weft_share_register(struct Proc *owner, struct Burrow *v) {
     return id;
 }
 
-static struct Burrow *weft_share_claim_owner(u64 share_id, u64 owner_stripes) {
-    if (share_id == 0u) return NULL;     // 0 is never a valid id
+struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes) {
+    // 0 is never a valid id, nor the tag of a live Proc.
+    if (share_id == 0u || owner_stripes == 0u) return NULL;
 
     spin_lock(&g_weft_lock);
     for (u32 i = 0; i < WEFT_MAX_SHARES; i++) {
         if (g_weft_shares[i].share_id == share_id) {
-            if (owner_stripes && proc_stripes(g_weft_shares[i].owner) != owner_stripes) {
+            if (proc_stripes(g_weft_shares[i].owner) != owner_stripes) {
                 spin_unlock(&g_weft_lock);
                 return NULL;
             }
@@ -356,12 +358,9 @@ static struct Burrow *weft_share_claim_owner(u64 share_id, u64 owner_stripes) {
     return NULL;
 }
 
-struct Burrow *weft_share_claim(u64 share_id) {
-    return weft_share_claim_owner(share_id, 0);
-}
-struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes) {
-    if (!owner_stripes) return NULL;
-    return weft_share_claim_owner(share_id, owner_stripes);
+struct Burrow *weft_share_claim_offered(u64 share_id, u64 server_stripes) {
+    struct Burrow *v = weft_share_claim_from(share_id, server_stripes);
+    return v ? v : weft_share_claim_from(share_id, proc_seat_relayed_stripes(server_stripes));
 }
 
 int weft_share_unregister(struct Proc *owner, u64 share_id) {
@@ -371,7 +370,7 @@ int weft_share_unregister(struct Proc *owner, u64 share_id) {
     // release_owner discipline -- burrow_unref takes v->lock + may free, which
     // takes the buddy lock, never under the registry leaf). The owner gate:
     // only the registrant may disarm its own share -- a stranger's guess of a
-    // live id (kernel-minted monotonic u64, never guest-visible) cannot yank
+    // live id (they count up from 1) cannot yank
     // another server's in-flight grant.
     struct Burrow *victim = NULL;
     spin_lock(&g_weft_lock);

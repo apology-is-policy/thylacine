@@ -328,15 +328,16 @@ struct p9_client {
     u64                  orphan_handed;
     u64                  orphan_kept;
     // ARCH 21.12 part 7: the attach path's reclaim, set with the orphan sink;
-    // NULL on a session nothing parks on. reclaim_passes counts the passes that
-    // gave a fid back: at the reserve boundary a walk needs one while it waits,
-    // its own or another walk's (part 6). One pass runs at a time: `reclaiming`,
-    // from the unlock that starts it to the lock that ends it; reclaims counts
-    // the passes begun, and reclaim_parks is park_events as it stood when the last
+    // NULL on a session nothing parks on. One pass runs at a time:
+    // `reclaiming`, from the unlock that starts it to the lock that ends it.
+    // reclaims counts the passes begun, so it numbers the one that runs;
+    // reclaim_gave is the number of the last one that gave a fid back (at the
+    // reserve boundary a walk needs one begun since it asked, its own or another
+    // walk's: part 6), and reclaim_parks is park_events as it stood when the last
     // one that has ended began. Under c->lock.
     p9_reclaim_fn        reclaim;
     void                *reclaim_arg;
-    u64                  reclaim_passes;
+    u64                  reclaim_gave;
     bool                 reclaiming;
     u64                  reclaims;
     u64                  reclaim_parks;
@@ -452,6 +453,12 @@ struct p9_client {
     // PRINCIPAL_INVALID in both and admits no create.
     u32                  client_end;
     u32                  server_end;
+    // The Proc that serves the session, by its stripes: the /srv service's
+    // poster, as the conn recorded it. 0 for a caller-supplied transport, whose
+    // server the kernel does not know. SYS_WEFT_MAP claims only a share this
+    // Proc made, or one it relays (weft_share_claim_offered). Stamped once by
+    // the attach path before the root Spoor publishes, like `cape`.
+    u64                  server_stripes;
     // The Larder -- the guest-side FS cache (L1c; docs/LARDER-DESIGN.md, I-38).
     // Shared by every Proc/thread resolving through this mount; protected by its
     // OWN near-leaf lock, below c->lock (a forget nests it, and nothing takes them
@@ -499,6 +506,11 @@ static inline void p9_client_set_ends(struct p9_client *c, u32 client_end,
                                       u32 server_end) {
     c->client_end = client_end;
     c->server_end = server_end;
+}
+
+// Stamp the serving Proc, under the same rule as the cape.
+static inline void p9_client_set_server(struct p9_client *c, u64 stripes) {
+    c->server_stripes = stripes;
 }
 
 // =============================================================================
@@ -801,8 +813,8 @@ int  p9_client_getlock(struct p9_client *c, u32 fid, u8 type,
 // Tweft: request the per-flow zero-copy ring for the flow bound to `fid`. On
 // success `*out` holds the netd-minted share_id + ring geometry. The kernel
 // dev9p / weft layer joins the share_id to the pinned ring Burrow + maps it
-// into the guest (SYS_WEFT_MAP). The share_id is kernel-internal and never
-// crosses to the guest -- the RDMA-rkey shape.
+// into the guest (SYS_WEFT_MAP), if the session's server made it
+// (weft_share_claim_offered).
 int  p9_client_weft(struct p9_client *c, u32 fid,
                      struct p9_weft_geom *out);
 

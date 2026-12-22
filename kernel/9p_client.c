@@ -1350,16 +1350,16 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
     struct p9_rpc token;
     bool zeroed = false;
     struct Thread *self = current_thread();
-    // At the reserve boundary one pass while the walk waits is enough, another
-    // walk's included, since a pass gives back the same fids: insisting on its
-    // own, the walk could lose that race forever (part 6).
-    const u64 passes0 = c->reclaim_passes;
+    // At the reserve boundary one pass that gave a fid back is enough, another
+    // walk's included, if it was begun since the walk asked: insisting on its own
+    // after each wait, the walk could lose that race forever (part 6).
+    const u64 asked0 = c->reclaims;
     // The passes begun before the walk asked, or before it last waited for a slot.
     // One begun since, whoever began it, looked at all the walk could have found:
     // once it has ended the next one waits for a wait or a new park, so a pass that
     // gave back nothing is not repeated in a loop. One begun earlier may have
     // looked too soon.
-    u64 asked = c->reclaims;
+    u64 asked = asked0;
     for (;;) {
         if (c->dead) return -P9_E_IO;
         if (client_self_dying()) return -P9_E_IO;
@@ -1373,7 +1373,7 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
         const bool swept =
             !c->reclaim ||
             (ended > asked && p9_session_park_events(&c->session) == c->reclaim_parks) ||
-            (p9_session_at_reserve(&c->session, exempt) && c->reclaim_passes != passes0);
+            (p9_session_at_reserve(&c->session, exempt) && c->reclaim_gave > asked0);
         if (!swept && !c->reclaiming) {
             p9_reclaim_fn fn    = c->reclaim;
             void         *arg   = c->reclaim_arg;
@@ -1385,7 +1385,7 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
             client_lock(c);
             c->reclaiming    = false;
             c->reclaim_parks = parks;
-            if (n > 0) c->reclaim_passes++;
+            if (n > 0) c->reclaim_gave = c->reclaims;
             client_send_progress_signal(c);
             continue;
         }
@@ -2220,12 +2220,13 @@ static int p9_client_init_storage(struct p9_client *c,
     c->remote          = false;
     c->client_end      = PRINCIPAL_INVALID;
     c->server_end      = PRINCIPAL_INVALID;
+    c->server_stripes  = 0;
     c->cacheable       = false;
     c->wga_unsupported = false;
     c->orphan_sink     = NULL;
     c->reclaim         = NULL;
     c->reclaim_arg     = NULL;
-    c->reclaim_passes  = 0;
+    c->reclaim_gave    = 0;
     c->reclaiming      = false;
     c->reclaims        = 0;
     c->reclaim_parks   = 0;

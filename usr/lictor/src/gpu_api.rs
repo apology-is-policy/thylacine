@@ -387,7 +387,7 @@ pub enum Request {
     /// its own, riding its connection's next request; the caller bounds how often.
     TestStallShot,
     /// Test lever: for a bounded time the owed-free pass passes over the
-    /// frees a stream on `ctx_id` can reach (`on`), or no longer (`!on`, its
+    /// frees and retires a stream on `ctx_id` can reach (`on`), or no longer (`!on`, its
     /// own only); the broker bounds how often.
     TestOwedDefer { ctx_id: u32, on: bool },
     /// Test lever: one stall shot on the owed-free pass's next command for

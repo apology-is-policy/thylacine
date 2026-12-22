@@ -866,7 +866,7 @@ ring-xproc)
     echo "== ring-xproc verdict =="
     # The V-3b-2 cross-Proc E2E gate: the prover's OWN pass line (park-on-mapped-
     # retire + park-held-under-refcount + reclaim-on-release + cross-conn ring
-    # isolation, all asserted in-guest via the hostmem-ring ctl ledger) AND the
+    # isolation + owed retires, all asserted in-guest via the hostmem-ring ctl ledger) AND the
     # scenario pass. Needs a VENUS device; a SKIP fails this gate loud.
     # F3: anchor on the "PASS (" paren -- present only in the guest's genuine
     # pass line, never in the harness timeout diagnostic's "[WARP-RING-XPROC PASS]".

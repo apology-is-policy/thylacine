@@ -323,10 +323,13 @@ u32 weft_notif_result_flags(const struct weft_notif *n);
 // registers a per-flow ring Burrow it allocated in its own AS) and the kernel's
 // SYS_WEFT_MAP (which, on a guest's first zero-copy use of a flow, issues
 // Tweft(F) -> netd returns the share_id in Rweft -> the kernel claims it here +
-// maps the ring into the guest via burrow_share_into). The share_id NEVER
-// reaches the guest: it travels netd->kernel inside the kernel's OWN Tweft
-// round-trip (the RDMA-rkey shape, NET-THROUGHPUT.md section 4.6), so a guest
-// cannot forge one, and a claim consumes it exactly once.
+// maps the ring into the guest via burrow_share_into). The share_id travels
+// netd->kernel inside the kernel's OWN Tweft round-trip, and a claim consumes it
+// exactly once. It is a NAME, not a secret: ids are small and sequential, and any
+// program can be the 9P server that answers a Tweft, over two pipes of its own.
+// So a claim also asks who offered the id, by the kernel's own stamp on the
+// session, and takes the share only from the Proc that made it
+// (weft_share_claim_offered).
 //
 // The registry struct (struct weft_share) is private to kernel/weft.c. The
 // lifetime authority is the I-30 REGISTRATION PIN (a burrow_ref / handle_count):
@@ -446,16 +449,23 @@ struct weft_binding {
 // liveness across the claim window.
 u64 weft_share_register(struct Proc *owner, struct Burrow *v);
 
-// Claim a registered share by id (consume-EXACTLY-once). On success removes the
-// registry entry, TRANSFERS the registration pin to the caller (who must
-// burrow_unref it or hand it to a weft_binding), and returns the Burrow. Returns
-// NULL if no live entry has `share_id` (a replay / forged / already-claimed id).
-// Because the pin is transferred, the caller owns exactly one burrow_ref after a
-// non-NULL return -- no extra ref/unref.
-// Reverse data import by a trusted broker. A mismatch must not consume another
-// peer's share. owner_stripes comes from a kernel-stamped accepted connection.
+// Claim a registered share by its id and the Proc that registered it
+// (consume-EXACTLY-once). On success removes the registry entry, TRANSFERS the
+// registration pin to the caller (who must burrow_unref it or hand it to a
+// weft_binding), and returns the Burrow. Because the pin is transferred, the
+// caller owns exactly one burrow_ref after a non-NULL return -- no extra
+// ref/unref. NULL if no live entry has `share_id` (a replay / forged /
+// already-claimed id), or if another Proc registered it: that share stays, for
+// its own claim. owner_stripes is always the kernel's own stamp on a connection,
+// never a caller's word. There is no claim by the id alone.
 struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes);
-struct Burrow *weft_share_claim(u64 share_id);
+
+// SYS_WEFT_MAP's claim: the share that a session's server named in its Rweft.
+// server_stripes is the session's stamp (p9_client.server_stripes), and 0, a
+// server the kernel does not know, claims nothing. The share is the server's own,
+// or the seat service's when the server is the seat's compositor
+// (proc_seat_relayed_stripes). Takes the process-table lock: hold none above it.
+struct Burrow *weft_share_claim_offered(u64 share_id, u64 server_stripes);
 
 // GC every UN-claimed share owned by `owner` (drops each registration pin). The
 // share_outlives_flow backstop: a netd that registered a ring but died before

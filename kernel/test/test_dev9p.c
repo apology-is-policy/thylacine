@@ -9005,6 +9005,7 @@ void test_dev9p_client_init_clears_ends(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "client+root");
     p9_client_set_ends(fx_client(), M7_CREATOR, M7_OTHER_A);
+    p9_client_set_server(fx_client(), 0x57A1u);
     bool stamped = dev9p_create_admits(root, M7_CREATOR) &&
                    dev9p_create_admits(root, M7_OTHER_A) &&
                    !dev9p_create_admits(root, M7_OTHER_B);
@@ -9012,12 +9013,14 @@ void test_dev9p_client_init_clears_ends(void) {
     root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "the same client, re-initialized");
     u32 ce = fx_client()->client_end, se = fx_client()->server_end;
+    u64 server = fx_client()->server_stripes;
     bool readmits = dev9p_create_admits(root, M7_CREATOR) ||
                     dev9p_create_admits(root, M7_OTHER_A);
     teardown(root);
     TEST_ASSERT(stamped, "control: a stamped session admits its two ends and no other");
     TEST_EXPECT_EQ((u64)ce, (u64)PRINCIPAL_INVALID, "re-init clears the client end");
     TEST_EXPECT_EQ((u64)se, (u64)PRINCIPAL_INVALID, "re-init clears the server end");
+    TEST_EXPECT_EQ(server, 0ull, "re-init clears the serving Proc");
     TEST_ASSERT(!readmits, "so the next life admits no create");
 
     struct Spoor *bare = spoor_alloc(&dev9p);   // a dev9p Spoor with no priv

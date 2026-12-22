@@ -72,8 +72,8 @@ void test_weft_share_register_claim(void) {
         "register takes the registration pin (handle_count + 1)");
 
     // A bad / never-minted id claims nothing.
-    TEST_ASSERT(weft_share_claim(0) == NULL, "share_id 0 is never valid");
-    TEST_ASSERT(weft_share_claim(id + 1) == NULL, "an un-minted id claims nothing");
+    TEST_ASSERT(weft_share_claim_from(0, proc_stripes(netd)) == NULL, "share_id 0 is never valid");
+    TEST_ASSERT(weft_share_claim_from(id + 1, proc_stripes(netd)) == NULL, "an un-minted id claims nothing");
 
     // Reverse broker import must match the registering peer, and a forged
     // peer claim must leave the real share consumable (no theft or DoS).
@@ -89,7 +89,7 @@ void test_weft_share_register_claim(void) {
         "claim transfers the pin -- handle_count unchanged");
 
     // Consume-once: a replay of a claimed id finds nothing.
-    TEST_ASSERT(weft_share_claim(id) == NULL, "consume-once: replay claims nothing");
+    TEST_ASSERT(weft_share_claim_from(id, proc_stripes(netd)) == NULL, "consume-once: replay claims nothing");
 
     // We own the transferred pin now; drop it + the construction handle -> free.
     u64 destroyed_before = burrow_total_destroyed();
@@ -197,7 +197,7 @@ void test_weft_syscall_share(void) {
     TEST_ASSERT(id > 0, "share mints a positive share_id");
     TEST_EXPECT_EQ(burrow_handle_count(v), h_before + 1,
         "the share holds the registration pin");
-    struct Burrow *claimed = weft_share_claim((u64)id);
+    struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(netd));
     TEST_EXPECT_EQ(claimed, v, "claim returns the ring's Burrow");
 
     // Drop the claimed pin; vma_drain drops the mapping -> the ring frees.
@@ -228,7 +228,7 @@ void test_weft_map_binding_lifetime(void) {
     // netd registers it (the registration pin) + the kernel claims it.
     u64 id = weft_share_register(netd, v);              // {h:1, m:1}
     TEST_ASSERT(id != 0, "register");
-    struct Burrow *claimed = weft_share_claim(id);       // pin transferred to us
+    struct Burrow *claimed = weft_share_claim_from(id, proc_stripes(netd));   // pin transferred to us
     TEST_EXPECT_EQ(claimed, v, "claim");
     TEST_EXPECT_EQ(burrow_handle_count(v), 1, "the registration pin (now ours)");
 
@@ -270,8 +270,7 @@ void test_weft_map_binding_lifetime(void) {
 
 // Weft-7 F1: SYS_WEFT_SHARE is gated to the NIC-owning driver tier
 // (CAP_HW_CREATE). Ungated, any EL0 Proc could squat the fixed WEFT_MAX_SHARES
-// registry (its minted share_id is never claimable -- only netd's Rweft hands
-// the kernel an id to claim) and starve netd's weft_ensure -> every flow
+// registry and starve netd's weft_ensure -> every flow
 // system-wide degrades to byte-copy (a cross-Proc availability DoS). A Proc
 // WITHOUT the cap is refused before it touches a registry slot; the cap lets it
 // through. Fails on pre-fix code (the cap-less share returned a positive id).
@@ -302,7 +301,7 @@ void test_weft_share_cap_gate(void) {
         "the granted share holds the registration pin");
 
     // Tidy up: claim the id (transfers the pin), drop it + the mapping -> free.
-    struct Burrow *claimed = weft_share_claim((u64)id);
+    struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(p));
     TEST_EXPECT_EQ(claimed, v, "claim returns the ring");
     u64 destroyed_before = burrow_total_destroyed();
     burrow_unref(v);                 // the claimed pin
@@ -407,7 +406,7 @@ void test_weft_weave_share_and_claim(void) {
 
     // Claim + the kind decision: the kernel-minted type is the authority; the
     // server's declaration must AGREE (weave => ring_entries == 0).
-    struct Burrow *claimed = weft_share_claim((u64)id);
+    struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(server));
     TEST_EXPECT_EQ(claimed, v, "claim returns the weave");
     TEST_EXPECT_EQ(weft_claimed_kind(v, 0), (int)WEFT_BIND_WEAVE,
         "weave + entries==0 -> the weave kind");
@@ -498,7 +497,7 @@ void test_weft_gpu_bo_share_and_claim(void) {
     TEST_EXPECT_EQ(burrow_handle_count(v), 1, "the registration pin held");
 
     // Claim + the kind decision: GPU_BO, and ONLY with entries == 0.
-    struct Burrow *claimed = weft_share_claim((u64)id);
+    struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(server));
     TEST_EXPECT_EQ(claimed, v, "claim returns the GPU BO");
     TEST_EXPECT_EQ(weft_claimed_kind(v, 0), (int)WEFT_BIND_GPU_BO,
         "gpu_bo + entries==0 -> the GPU-BO kind (not WEAVE, not RING)");
@@ -573,7 +572,7 @@ void test_weft_unshare_disarm(void) {
     // closed (the NoStaleMap realization).
     TEST_EXPECT_EQ(weft_share_unregister(a, id), 0, "the owner disarms");
     TEST_EXPECT_EQ(burrow_handle_count(v), h0, "the disarm drops the pin");
-    TEST_ASSERT(weft_share_claim(id) == NULL,
+    TEST_ASSERT(weft_share_claim_from(id, proc_stripes(a)) == NULL,
         "a claim after the disarm fails closed");
 
     // Idempotence-adjacent: a second unregister of the same id is -1 (gone);
@@ -582,7 +581,7 @@ void test_weft_unshare_disarm(void) {
     TEST_EXPECT_EQ(weft_share_unregister(a, id), -1, "double-disarm is -1");
     u64 id2 = weft_share_register(a, v);
     TEST_ASSERT(id2 != 0, "re-register");
-    struct Burrow *c = weft_share_claim(id2);
+    struct Burrow *c = weft_share_claim_from(id2, proc_stripes(a));
     TEST_EXPECT_EQ(c, v, "claim consumes");
     TEST_EXPECT_EQ(weft_share_unregister(a, id2), -1,
         "an unregister after the claim is -1 (already consumed)");
@@ -766,7 +765,7 @@ static void reap_fixture_kind(struct Proc *server,
 
     s64 id = sys_weft_share_for_proc(server, WEFT_TEST_VA, 2u * PAGE_SIZE);
     TEST_ASSERT(id > 0, "share registered");
-    struct Burrow *claimed = weft_share_claim((u64)id);
+    struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(server));
     TEST_EXPECT_EQ(claimed, v, "claimed");
 
     spin_lock(&client->as->lock);
@@ -1678,7 +1677,7 @@ void test_weft_hostmem_share(void) {
     // code (b == NULL).
     //
     // weft_binding_alloc_maponly is ref-NEUTRAL (it inherits the registration
-    // pin weft_share_claim holds in the real map path); weft_binding_release
+    // pin the claim holds in the real map path); weft_binding_release
     // DROPS that pin. Take an explicit handle ref to stand in for the claim's
     // pin, so the release balances it and leaves the construction handle for the
     // burrow_unref below -- the gpu_bo sibling gets this pin from
@@ -1763,7 +1762,7 @@ void test_weft_hostmem_refcount(void) {
 
     // The audit-F1 window: a client has CLAIMED (holds the transferred pin) but
     // not yet mapped. mapping_count is STILL 1, but the pin makes the total 2 --
-    // the reap MUST park, not reclaim. burrow_ref stands in for weft_share_claim's
+    // the reap MUST park, not reclaim. burrow_ref stands in for the claim's
     // pin transfer.
     burrow_ref(v);                                    // the transferred claim pin -> {h:1, m:1}
     TEST_EXPECT_EQ((int)burrow_mapping_count(v), 1, "mapping_count alone is still 1 -- the trap");

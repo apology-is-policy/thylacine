@@ -284,7 +284,7 @@ Each witness runs both ways (with its fix removed it must fail).
   aside says so, with no new Vulkan client asking for a ring.
 - A device that answers every command of the gap late (`ls-gpu-gap-late`, and
   `tools/warp/warp-gap-late.exp` on a GL host, where the retire has contexts and links):
-  each late answer is counted once, nothing is asked twice, and the next compositor
+  no command's late answer is taken twice, the gap ends, and the next compositor
   comes up. With no late answer kept, the field is uploaded again and again.
 - After the retire, Lictor's object tables hold nothing of the old owner: it
   says `retired the gone compositor's N objects` on the console once they are

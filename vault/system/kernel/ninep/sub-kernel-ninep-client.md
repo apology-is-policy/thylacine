@@ -34,8 +34,8 @@ updated: 2026-12-22
 `client_await_slot_locked` gives the kernel's fids back before it waits or refuses: with no free
 slot it calls the client's `reclaim` hook (`p9_client_set_reclaim`, installed with the orphan sink
 by `p9_attached_root_spoor`) with `c->lock` dropped, in the walk's class, then decides again. A pass
-that gave a fid back bumps `c->reclaim_passes`. At the reserve boundary one pass while the walk
-waits is enough, its own or another walk's (`reclaim_passes` moved since the walk began), so no walk
+that gave a fid back leaves its number in `c->reclaim_gave`. At the reserve boundary one pass while the walk
+waits is enough, its own or another walk's (`reclaim_gave` is past the number the walk began at, so the pass was begun since), so no walk
 is kept from its refusal by racing others for the same fids; elsewhere it passes again after each
 wait or a new park (`park_events`), never twice in a row for nothing. The hand-over entry points
 take `c->lock`: `p9_client_fid_keep`, `_queue(fid, exempt)` and `_unqueue` (with a progress signal,
@@ -861,7 +861,9 @@ the principals at its two ends, the system principal and a hostowner
   serves beneath its mount (DISTRO 4.6, [[sub-kernel-stalk]]); nothing that
   checks permission, caches or vouches for exec consults it. The create ends
   `client_end` / `server_end` (M7) follow the same rule with their own stamp,
-  `p9_client_set_ends`, and the same reset (the 2026-10-19 section).
+  `p9_client_set_ends`, and the same reset (the 2026-10-19 section). So does
+  `server_stripes`, the serving Proc (`p9_client_set_server`; 0 when the kernel
+  does not know it), which SYS_WEFT_MAP's claim reads ([[sub-kernel-weft]]).
 - `struct p9_rpc` (stack-allocated per op): tag, `done`/`dead`/`be_reader`
   flags, `sending` (registered, not yet waiting in `client_wait`: the
   handoff skips it), its OWN single-waiter rendez, `reply_buf`, `on_complete` (the

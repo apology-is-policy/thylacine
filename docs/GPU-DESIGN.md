@@ -3070,6 +3070,7 @@ empties, so a late one misses. That thread is the trusted host half (8 and 9.2),
 and no chain gate could cover it, since it is not a chain.
 
 Admitted with a holder still there, a retirement is refused, its pins kept, except
+a host object's, which is owed whole (6.2.1), and
 a resource's free: lictor takes that as a debt. The ledger entry retires and the free
 is owed unsent; the owed-free pass sends it once no chain on the device can reach
 the resource,
@@ -3090,7 +3091,8 @@ kept one there, while tapestryd had already uncharged it. So a chain that can re
 an owed free does not go to the device: it parks, as a readback does (4.5.13), with
 its context's later chains behind it, until the free is paid (`gpu_api::OwedReach`,
 which lictor builds before every completion pump, the only place a parked chain
-publishes). The free then waits only on the chains already on the device, and those
+publishes). A host object's owed retire holds chains back the same way, until it is
+asked. The free then waits only on the chains already on the device, and those
 end. Its repeat does not wait on a parked chain: none is on the device, none
 publishes while the pass runs, and one that can reach the free waits for it, so
 counting it would hold each on the other for good. Only frees no poisoned chain
@@ -3399,12 +3401,19 @@ uses for its memory:
   first ring on every Venus host from the move until then.
 - **It hands the object to one client**, in the `Rweft` of that client's own
   file. The share is Lictor's (`ShareHost3dRing`), made from its mapping; the
-  compositor passes the id on. The kernel claims an id only when it arrives on
-  its own `Tweft`, once, so the relay gives the compositor nothing it could not
-  do before. Lictor takes an unclaimed share back at the retire, before it reads
+  compositor passes the id on. The kernel claims a share only for the Proc that
+  made it (NET-THROUGHPUT 6): the server of the session the `Rweft` came over, as
+  the kernel stamped it. The compositor is the one server that offers shares it did
+  not make, so the kernel has one more rule, for this relay alone: through a
+  session served by the seat's designated compositor it also claims what the seat
+  service, Lictor, made. Nothing else is relayed. Until 2026-12-22 the kernel
+  claimed any live id that came back on a `Tweft`, and a program can answer its own
+  `Tweft` over two pipes: one that counted ids upward could have mapped another
+  program's object in the time between its share and its claim. Lictor takes an unclaimed share back at the retire, before it reads
   the count that decides between freeing and parking. A retire asked for while a
   chain can still reach the object is taken as a debt: the share goes at once, and
-  the object is retired once no chain can reach it.
+  the object is retired once no chain on the device can reach it; a chain that could
+  waits behind the debt (4.5.15). `warp-prove ring-xproc` witnesses both.
 
 So a host object costs the compositor no handle, no fid and no address space, and
 the 256 blobs and 64 rings a context may own need no bound of their own against

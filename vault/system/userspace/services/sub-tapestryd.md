@@ -1294,9 +1294,9 @@ it parks until the free is paid, except for one window after the device was too
 slow to answer the repeat of a free that ctx holds), so the uncharge there is
 honest within that delay, however busy the ctx is kept; the readback leg's
 TAKEN, BUSY, APART and LIFT arms witness it. The test-mode
-`warp-defer-frees on|off` has the broker pass over the owed frees the caller's
-own GL device ctx can reach (the broker bounds the arms), which the BUSY, APART
-and LIFT arms use. The test-mode bo ctl verb `stall-repay` aims one stall shot at
+`warp-defer-frees on|off` has the broker pass over the owed frees and retires that
+the device ctx the caller's streams go to can reach (the broker bounds the arms),
+which the BUSY, APART and LIFT arms and `ring-xproc`'s second owed retire use. The test-mode bo ctl verb `stall-repay` aims one stall shot at
 the broker's next repeat of that BO's free, should it be owed (the broker bounds
 the shots, twelve a boot, each gone in two seconds), which the YIELD, APART and
 LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy`,
@@ -1418,7 +1418,7 @@ ring.
 **Two audit rounds, both dirty, both on the reap predicate — the surface's whole
 difficulty is that predicate.** Round-1: the reap first keyed on `mapping_count==1`
 alone, which misses a client that has **claimed** but not yet mapped —
-`weft_share_claim` transfers the registration pin (a *handle* ref) before
+the kernel's claim transfers the registration pin (a *handle* ref) before
 `burrow_share_into` bumps `mapping_count` in the same `SYS_WEFT_MAP`, so a
 mapping-only read frees the offset under a pending map (a cross-client alias). The
 citation named `image.c`'s gate but dropped its handle half — *the* half that
@@ -4152,6 +4152,14 @@ opens next, so a stack's own tile and never one the stack keeps closed. The
 reconcile's re-home falls back to the first leaf of the active root that is not
 backgrounded. Both ask `first_unbackgrounded_leaf`, which takes each container's
 open child first.
+
+Every change of the focus now goes through one function, `set_focus`, which opens each
+container above the tile on it. Two more ways to a closed tile ended with that: a
+workspace entered at the tile that was moved there, and then stacked (Super+S), opened
+on the other tile; and a `split` of a tile its tab keeps closed left the tab as it was.
+A tile pulled out of a stack from before the open one also moved what the stack was
+open on. A host test runs random verbs under both profiles and asks, after each,
+whether every container above the focused tile is open on it.
 
 Super+N under a session on a fresh pane asks (`ask_fresh`): the mark clears
 and nothing splits. No geometry changed, so the compositor fans the

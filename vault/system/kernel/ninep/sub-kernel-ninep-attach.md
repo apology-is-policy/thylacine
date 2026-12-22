@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -61,6 +61,12 @@ client. `SYS_ATTACH_9P` stamps (the attacher, PRINCIPAL_INVALID) in
 attaches through a conn whose opener, poster and attaching Proc are three
 different principals: the opener and the poster may create, the attacher may
 not.
+
+Beside the ends it stamps the serving Proc, `p9_client_set_server(client,
+srvconn_server_stripes(cn))`: the poster by its `stripes`, not its principal, which
+other Procs share. SYS_WEFT_MAP claims a share only for that Proc
+([[sub-kernel-weft]]). `SYS_ATTACH_9P` stamps none, because the kernel does not know
+who serves a caller-supplied transport.
 
 ## Purpose
 

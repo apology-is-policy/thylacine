@@ -843,7 +843,7 @@ static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
 // side, where the caller holds the mapping instead of the handle.
 //
 // Why the SUM, not mapping_count alone (the audit F1 correction): a client's map
-// is COMMITTED at weft_share_claim (weft.c), which consumes the share and
+// is COMMITTED at the claim (weft_share_claim_from), which consumes the share and
 // TRANSFERS the registration pin to the client -- a handle_count ref -- and
 // returns BEFORE burrow_share_into bumps mapping_count later in the same
 // SYS_WEFT_MAP. In that window a client is irrevocably going to map GPA(off) yet
@@ -2868,7 +2868,9 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
 
     // The server behind a caller-supplied transport is not known to the kernel:
     // the attacher is the session's one recorded end (/ctl/9p-sessions), and the
-    // one principal its creates are admitted to (M7).
+    // one principal its creates are admitted to (M7). No serving Proc is stamped
+    // either, so nothing the far side answers claims a Weft share: it may be the
+    // attacher itself, naming another program's.
     u32 attacher = __atomic_load_n(&p->principal_id, __ATOMIC_ACQUIRE);
     p9_attached_set_ctl_owners(att, attacher, PRINCIPAL_INVALID);
     p9_client_set_ends(att->client, attacher, PRINCIPAL_INVALID);
@@ -8507,9 +8509,10 @@ static s64 sys_icache_sync_space_handler(void) {
 // Weft -- the per-flow capability network dataplane EL0 delivery (Weft-6a-2;
 // NET-THROUGHPUT.md section 6). kernel/weft.c owns the share_id registry + the
 // binding lifecycle; these two syscalls wire a /net flow's shared ring into a
-// guest. grant-is-the-share: holding the flow's data fd is the capability; the
-// share_id is a kernel-internal join key (netd->kernel via Rweft, never to the
-// guest -- the RDMA-rkey shape, section 4.6), so a guest cannot forge a mapping.
+// guest. grant-is-the-share: holding the flow's data fd is the capability. The
+// share_id is a join key, not a secret: any program can answer a Tweft on a session
+// it serves itself, so the claim asks who serves the session and takes only what
+// that Proc made (weft_share_claim_offered).
 // =============================================================================
 
 // SYS_WEFT_SHARE: register the caller's ANON ring Burrow (mapped whole at
@@ -8518,10 +8521,8 @@ VISIBLE_IF_KERNEL_TESTS
 s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     if (!p)                                          return -1;
     // Weft-7 F1: gate the share to the NIC-owning driver tier (CAP_HW_CREATE).
-    // SYS_WEFT_SHARE registers a per-flow ring + mints a share_id that ONLY netd's
-    // Rweft ever hands the kernel to claim -- a non-driver caller's share_id is
-    // never returned in any Rweft, so it is unclaimable and the call has NO
-    // legitimate non-driver use. Ungated, any EL0 Proc could loop SYS_BURROW_ATTACH
+    // the registry is small and global, and only the services that offer shares
+    // have a use for it. Ungated, any EL0 Proc could loop SYS_BURROW_ATTACH
     // + SYS_WEFT_SHARE to squat the fixed WEFT_MAX_SHARES registry (each entry held
     // until the squatter exits), starving the trusted netd's weft_ensure -> every
     // flow system-wide silently falls back to byte-copy (a cross-Proc availability
@@ -8620,9 +8621,10 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
                             u64 share_id, u32 ring_entries, u64 hint_va) {
     (void)hint_va;   // v1.0: the kernel picks the VA (hint reserved for v1.x)
 
-    struct Burrow *v = weft_share_claim(share_id);
+    struct Burrow *v = weft_share_claim_offered(share_id, priv->client->server_stripes);
     if (!v) {
-        // The id was already consumed. If a concurrent SYS_WEFT_MAP on this SAME
+        // The id was already consumed, or is not this session's server's to
+        // offer. If a concurrent SYS_WEFT_MAP on this SAME
         // data fd won the race (netd returned the same share_id idempotently for
         // the two Tweft(F)), return its cached VA; else it is a genuinely bad /
         // replayed / forged / UNREGISTERED id (SYS_WEFT_UNSHARE disarmed it --
@@ -8711,7 +8713,8 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
 
 // SYS_WEFT_MAP: lazily map a /net data fd's per-flow ring into the caller. The
 // guest side.
-static s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
     if (!p) return -1;
 
     struct Handle dh;

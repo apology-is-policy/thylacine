@@ -174,7 +174,8 @@ impl Gpu {
     pub fn share_host3d_ring(&mut self, object: &HostObject) -> Result<u64, Error> {
         self.invoke(Request::ShareHost3dRing { resource_id: object.res_id })?
     }
-    /// Gives the object back: at once, or once the last program lets go of it.
+    /// Gives the object back: at once, or once no chain can reach it and the last
+    /// program has let go of it. The broker keeps the debt; it is not asked again.
     pub fn retire_host3d_ring(&mut self, object: HostObject) {
         let retired: Result<Result<(), Error>, Error> =
             self.invoke(Request::RetireHost3dRing { resource_id: object.res_id });

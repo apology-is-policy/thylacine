@@ -12,7 +12,9 @@
 # pointer, and each step of the retire. The command itself runs. As in ls-gpu-sever, the
 # compositor dies at the create of a 61x53 surface.
 #
-# Needs: each of those said once, as answered late and accepted, and none twice; the
+# Needs: each of those said, as answered late and accepted, and no command's late
+# acceptance taken a second time (Lictor says a late answer when it takes it, not each ask
+# of a command, so an ask whose answer was lost leaves no line here); the
 # pointer gone; every object retired; the next compositor admitted, the console back on it,
 # and a new login's ctl answering.
 #
@@ -87,5 +89,5 @@ lc_within 30 {
     timeout { lc_fail "the new login's ctl read never returned (30s)" }
     eof { lc_fail "unexpected EOF at the new login" }
 }
-lc_pass "[expr {$gl ? "warp" : "gpu"}]-gap-late: with every command of the gap answered late, [llength $asked] late answers counted, none was asked for twice, and the next compositor came up"
+lc_pass "[expr {$gl ? "warp" : "gpu"}]-gap-late: with every command of the gap answered late, [llength $asked] late answers counted, none of them taken twice, and the next compositor came up"
 lc_quit

@@ -1155,10 +1155,11 @@ impl Layout {
         // leaf. A dead id resolves to nothing, which is the fallback we want.
         let want = self.workspaces[k].focused;
         let r = self.root();
-        self.focused = match self.slot_of_id(want) {
+        let to = match self.slot_of_id(want) {
             Some(s) if self.is_leaf(s) && self.in_active_root(s) => s,
             _ => self.first_leaf(r).unwrap_or(r),
         };
+        self.set_focus(to);
         // A zoom belongs to the tree it was made in, and `zoomed_id` is one
         // global field: carrying it across would put an id in the `layout`
         // header that the carve (guarded by `in_active_root`) refuses to
@@ -1373,13 +1374,14 @@ impl Layout {
         // container opens next, as after a close -- never the backgrounded
         // console leaf.
         let r = self.root();
-        self.focused = match pre_fresh {
+        let to = match pre_fresh {
             Some(f) => f,
             None => self
                 .first_unbackgrounded_leaf(r)
                 .or_else(|| self.first_leaf(r))
                 .unwrap_or(r),
         };
+        self.set_focus(to);
         self.zoomed_id = None;
         self.epoch = self.epoch.saturating_add(1);
         true
@@ -1431,7 +1433,7 @@ impl Layout {
         let top = self.top_of(slot);
         if let Some(wi) = self.workspace_of_root(top) {
             if wi == self.active {
-                self.focused = slot;
+                self.set_focus(slot);
             } else {
                 self.workspaces[wi].focused = id;
             }
@@ -1775,7 +1777,7 @@ impl Layout {
                 // shipped. Same reason as the nest branch: `host_for` places
                 // the next surface at `self.focused`.
                 if self.in_active_root(new_leaf) {
-                    self.focused = new_leaf;
+                    self.set_focus(new_leaf);
                 }
                 self.epoch = self.epoch.saturating_add(1);
                 return Some(new_leaf);
@@ -1826,7 +1828,7 @@ impl Layout {
         // at `self.focused`, so the next client would be hosted into an
         // invisible workspace and never seen.
         if self.in_active_root(new_leaf) {
-            self.focused = new_leaf;
+            self.set_focus(new_leaf);
         }
         self.epoch = self.epoch.saturating_add(1);
         Some(new_leaf)
@@ -2163,7 +2165,7 @@ impl Layout {
             // reused (first-free), so the next client's surface surfaced
             // inside another principal's pane.
             if wi == self.active {
-                self.focused = slot;
+                self.set_focus(slot);
             } else if let Some(id) = self.id_of(slot) {
                 self.workspaces[wi].focused = id;
             }
@@ -2174,19 +2176,27 @@ impl Layout {
             None => return,
         };
         self.free_subtree(slot);
+        self.drop_child(parent, slot);
+        // Fix focus if it pointed into the closed subtree.
+        if self.get(self.focused).is_none() {
+            let f = self.first_leaf(parent).unwrap_or(self.root());
+            self.set_focus(f);
+        }
+        self.dissolve_if_single(parent);
+    }
+
+    /// Take `slot` out of `parent`'s children. HALCYON-INSTRUMENT 6.5, the
+    /// successor rule: the open child is then the one at the removed index, else
+    /// the previous one. Removing a child BEFORE the open one shifts the open one
+    /// down by a slot, so the index follows it -- without this the open tile of
+    /// [A, B, C*, D] became D when A went (the index stayed 2 and now named D).
+    fn drop_child(&mut self, parent: usize, slot: usize) {
         if let Some(Kind::Container {
             children, active, ..
         }) = self.get_mut(parent).map(|p| &mut p.kind)
         {
             if let Some(at) = children.iter().position(|&c| c == slot) {
                 children.remove(at);
-                // HALCYON-INSTRUMENT 6.5, the successor rule: the tile at the
-                // removed index, else the previous one. Removing a child
-                // BEFORE the active one shifts the active one down by a
-                // slot, so the index follows it -- without this the open
-                // tile of [A, B, C*, D] became D when A closed (the index
-                // stayed 2 and now named D), reachable from the UI the
-                // moment a collapsed header carries its own close.
                 if at < *active {
                     *active -= 1;
                 } else if *active >= children.len() && !children.is_empty() {
@@ -2194,12 +2204,6 @@ impl Layout {
                 }
             }
         }
-        // Fix focus if it pointed into the closed subtree.
-        if self.get(self.focused).is_none() {
-            let f = self.first_leaf(parent).unwrap_or(self.root());
-            self.focused = f;
-        }
-        self.dissolve_if_single(parent);
     }
 
     /// Every hosted surface in the subtree at `slot` (the pane-tree trust
@@ -2288,7 +2292,8 @@ impl Layout {
         }
         self.panes[slot] = None;
         if self.focused == slot {
-            self.focused = self.first_leaf(only).unwrap_or(self.root());
+            let f = self.first_leaf(only).unwrap_or(self.root());
+            self.set_focus(f);
         }
     }
 
@@ -2335,30 +2340,37 @@ impl Layout {
         }
         match self.first_leaf(slot) {
             Some(l) => {
-                if self.focused != l {
-                    self.focused = l;
-                    self.epoch = self.epoch.saturating_add(1);
-                }
-                // Walking up, make the path the active child of each
-                // tab/stack ancestor (revealing the focused leaf).
-                let mut cur = l;
-                while let Some(pi) = self.get(cur).and_then(|p| p.parent) {
-                    if let Some(Kind::Container {
-                        children, active, ..
-                    }) = self.get_mut(pi).map(|p| &mut p.kind)
-                    {
-                        if let Some(at) = children.iter().position(|&c| c == cur) {
-                            if *active != at {
-                                *active = at;
-                                self.epoch = self.epoch.saturating_add(1);
-                            }
-                        }
-                    }
-                    cur = pi;
-                }
+                self.set_focus(l);
                 true
             }
             None => false,
+        }
+    }
+
+    /// The one place that moves the focus: `leaf`, of the active workspace,
+    /// takes it and becomes the open child of every container above it. In a tab
+    /// or a stack that puts it on the screen, so the keys never go to a tile
+    /// nobody sees; in a split it is what the container opens on if it is made a
+    /// stack later.
+    fn set_focus(&mut self, leaf: usize) {
+        if self.focused != leaf {
+            self.focused = leaf;
+            self.epoch = self.epoch.saturating_add(1);
+        }
+        let mut cur = leaf;
+        while let Some(pi) = self.get(cur).and_then(|p| p.parent) {
+            if let Some(Kind::Container {
+                children, active, ..
+            }) = self.get_mut(pi).map(|p| &mut p.kind)
+            {
+                if let Some(at) = children.iter().position(|&c| c == cur) {
+                    if *active != at {
+                        *active = at;
+                        self.epoch = self.epoch.saturating_add(1);
+                    }
+                }
+            }
+            cur = pi;
         }
     }
 
@@ -2533,17 +2545,7 @@ impl Layout {
             Some(p) => p,
             None => return,
         };
-        if let Some(Kind::Container {
-            children, active, ..
-        }) = self.get_mut(parent).map(|p| &mut p.kind)
-        {
-            if let Some(at) = children.iter().position(|&c| c == slot) {
-                children.remove(at);
-                if *active >= children.len() && !children.is_empty() {
-                    *active = children.len() - 1;
-                }
-            }
-        }
+        self.drop_child(parent, slot);
         self.get_mut(slot).unwrap().parent = None;
         self.dissolve_if_single(parent);
     }
@@ -6137,7 +6139,7 @@ mod tests {
     /// focus into a dormant workspace hosted the NEXT CLIENT there, where it
     /// was never seen.
     ///
-    /// SABOTAGE: restore the bare `self.focused = new_leaf;` in `split` and
+    /// SABOTAGE: drop `split`'s `in_active_root` tests and
     /// the new surface lands in workspace 1.
     #[test]
     fn a_split_in_a_dormant_workspace_does_not_capture_focus() {
@@ -6735,6 +6737,123 @@ mod tests {
         assert!(!l.get(a).unwrap().visible, "the premise: a is closed");
         assert!(l.get(b).unwrap().visible, "and b is what the stack shows");
         assert_eq!(l.focused, b, "the keys go to the tile on the screen");
+    }
+
+    /// Two sequences that left the keys on a closed tile: a workspace entered at
+    /// the tile that was moved there, and made a stack; and a split of a tile its
+    /// tab keeps closed.
+    ///
+    /// SABOTAGE: assign `focused` alone in `switch_workspace`, or in `split`, and
+    /// the leg of that name fails.
+    #[test]
+    fn a_focus_that_moves_opens_what_holds_it() {
+        let shown = |l: &mut Layout| {
+            let m = theme::builtin().metrics.at(100);
+            l.recompute(r(0, 0, 1440, 900), 1, m, Profile::Legacy);
+            l.get(l.focused).unwrap().visible
+        };
+        // Workspace 2 shows a. b is moved there from workspace 1.
+        let mut l = Layout::new();
+        let _ = l.host_for(1, 0, 0).expect("b");
+        let b = l.focused;
+        assert!(l.switch_workspace(2, 0));
+        let a = l.host_for(2, 0, 0).expect("a");
+        assert!(l.switch_workspace(1, 0));
+        assert!(l.move_focused_to_workspace(2, 0, false));
+        assert!(l.switch_workspace(2, 0));
+        assert_eq!(l.focused, b, "the premise: the moved tile has the focus");
+        assert!(l.set_mode(b, Mode::Stacked), "Super+S");
+        assert!(shown(&mut l), "the stack opens on it");
+        assert!(!l.get(a).unwrap().visible, "and not on the other");
+        // [c, d*] in tabs; the closed c is split.
+        let mut l = Layout::new();
+        let c = l.host_for(1, 0, 0).expect("c");
+        let d = l.split(c, Mode::Tabbed).expect("d's leaf");
+        let _ = l.host_into(2, d).expect("d");
+        assert!(shown(&mut l) && !l.get(c).unwrap().visible, "the premise: c is closed");
+        let e = l.split(c, Mode::SplitH).expect("beside c");
+        assert_eq!(l.focused, e, "the new pane has the focus");
+        assert!(shown(&mut l), "and its tab is open");
+    }
+
+    /// A tile pulled out from before the open one leaves the open one open.
+    ///
+    /// SABOTAGE: only clamp the index in `drop_child` and the stack opens on c.
+    #[test]
+    fn a_tile_pulled_out_of_a_stack_leaves_it_open_where_it_was() {
+        let mut l = Layout::new();
+        let first = l.host_for(9, 0, 0).expect("a tile beside the stack");
+        let a = l.split(first, Mode::SplitH).expect("a");
+        let b = l.split(a, Mode::Stacked).expect("b");
+        let c = l.split(b, Mode::Stacked).expect("c");
+        assert!(l.focus(b), "the premise: the stack is open on b");
+        let stack = l.get(b).unwrap().parent.unwrap();
+        assert!(l.move_dir(a, Dir::Left), "a leaves the stack");
+        assert_eq!(l.get(b).unwrap().parent, Some(stack));
+        match &l.get(stack).unwrap().kind {
+            Kind::Container { children, active, .. } => {
+                assert_eq!((children.as_slice(), *active), (&[b, c][..], 0), "still open on b");
+            }
+            _ => panic!("the stack dissolved"),
+        }
+    }
+
+    /// Whatever verbs run, in whatever order, the focus is a live tile of the
+    /// workspace on the screen and every container above it is open on it.
+    ///
+    /// SABOTAGE: write `focused` alone in `switch_workspace`, in `host_for`, in either
+    /// arm of `split` or in `focus`. The other callers' leaf is open already whenever
+    /// this run reaches them, so a bare write there passes.
+    #[test]
+    fn no_run_of_verbs_hides_the_focused_tile() {
+        const MODES: [Mode; 4] = [Mode::SplitH, Mode::SplitV, Mode::Tabbed, Mode::Stacked];
+        const DIRS: [Dir; 4] = [Dir::Left, Dir::Right, Dir::Up, Dir::Down];
+        let m = theme::builtin().metrics.at(100);
+        for profile in [Profile::Legacy, Profile::Instrument] {
+            for seed in 1..=300u64 {
+                let mut x = seed;
+                let mut l = Layout::new();
+                l.recompute(r(0, 0, 3840, 2160), 1, m, profile);
+                let mut done: Vec<(u64, usize, usize)> = Vec::new();
+                for step in 0..80usize {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let v = (x >> 33) as usize;
+                    let (verb, arg) = ((v % 12) as u64, v / 12);
+                    let ids = l.live_ids();
+                    let any = ids[arg % ids.len()].0;
+                    let (mode, dir) = (MODES[arg / 64 % 4], DIRS[arg / 64 % 4]);
+                    let n = (arg / 64 % 3 + 1) as u8;
+                    match verb {
+                        0 | 1 => { let _ = l.host_for(step, 0, 0); }
+                        2 => { let _ = l.split(any, mode); }
+                        3 => { let _ = l.close(any); }
+                        4 => { let _ = l.set_mode(any, mode); }
+                        5 => { let _ = l.focus(any); }
+                        6 => { let _ = l.move_dir(any, dir); }
+                        7 => { let _ = l.focus_dir(dir); }
+                        8 => { let _ = l.tab_cycle(arg % 2 == 0); }
+                        9 => { let _ = l.switch_workspace(n, 0); }
+                        10 => { let _ = l.move_focused_to_workspace(n, 0, arg % 2 == 0); }
+                        _ => { let _ = l.keep_as_fresh(any, 0); }
+                    }
+                    done.push((verb, any, arg / 64 % 4));
+                    l.reap_empty_workspaces();
+                    l.recompute(r(0, 0, 3840, 2160), 1, m, profile);
+                    let f = l.focused;
+                    assert!(l.is_leaf(f) && l.in_active_root(f), "{profile:?} seed {seed}: {done:?}");
+                    let mut cur = f;
+                    while let Some(p) = l.get(cur).unwrap().parent {
+                        if let Kind::Container { children, active, .. } = &l.get(p).unwrap().kind {
+                            assert_eq!(children.get(*active), Some(&cur), "{profile:?} seed {seed}: {done:?}");
+                        }
+                        cur = p;
+                    }
+                    if profile == Profile::Legacy {
+                        assert!(l.get(f).unwrap().visible, "seed {seed}: {done:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// A backgrounded leaf -- the console renderer's beside a session -- is

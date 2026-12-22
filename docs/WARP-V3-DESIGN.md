@@ -455,7 +455,7 @@ because the image cache lives in the kernel. F2 needs the SAME check tapestryd-s
 
    **The SUM, not `mapping_count` alone (audit F1 correction).** The design was
    ratified with `mapping_count`; the V-3b-1c-2b holotype proved that UNSOUND. A
-   client's map is committed at `weft_share_claim` (`weft.c`), which consumes the
+   client's map is committed at the claim (`weft.c`), which consumes the
    share and TRANSFERS the registration pin -- a `handle_count` ref -- to the
    client, and returns BEFORE `burrow_share_into` bumps `mapping_count` later in
    the same `SYS_WEFT_MAP`. In that window a client is irrevocably going to map

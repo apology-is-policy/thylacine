@@ -460,8 +460,10 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     // The create ends (M7) are the conn's: the server stamps a create with what
     // SO_PEERCRED reports, the opener, who differs from `who` when a conn
     // handle was passed on.
-    if (att->client)
+    if (att->client) {
         p9_client_set_ends(att->client, cn->peer_principal, cn->server_principal);
+        p9_client_set_server(att->client, srvconn_server_stripes(cn));
+    }
 
     // B1 per-attach loose mode (I-38 opt-in), the identity cape and the remote
     // declaration: stamped on the still-private client BEFORE the root Spoor
