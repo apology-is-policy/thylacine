@@ -508,6 +508,12 @@ struct Loom {
     // any still in flight (the #898 abandon-before-free).
     struct loom_async_op *inflight_ops;
     u32                   async_inflight;
+    // The ops themselves: cq_entries of them in single pages, made with the ring and
+    // charged with it (loom_op_pages). With none free nothing is dispatched and the
+    // drain leaves the SQE where it is. `op_free` under `lock`; `op_pages` immutable,
+    // NULL for a private ring.
+    struct loom_op_page  *op_pages;
+    struct loom_async_op *op_free;
     // Exact concurrent admission (the Loom-5 audit F2 residual, closed with
     // LOOM.md 8.5.1): SQEs a driver has CONSUMED (or a chain entry it has
     // CLAIMED) whose CQE slot is reserved but not yet counted by cq_ready (posted)
@@ -619,6 +625,11 @@ _Static_assert(__builtin_offsetof(struct Loom, magic) == 0,
 struct Loom *loom_create(u32 sq_entries, u32 cq_entries, bool exempt);
 // The pages of the ring's held-op entries, which its creator is charged beside the ring's.
 u32 loom_chain_pages(const struct Loom *l);
+// The same of its ops.
+u32 loom_op_pages(const struct Loom *l);
+#ifdef KERNEL_TESTS
+bool loom_idle_for_test(struct Loom *l);
+#endif
 #ifdef KERNEL_TESTS
 // Internal layout constructor for the private service owner. Geometry only:
 // no identity, charge, mapping, authority or public setup-feature activation.

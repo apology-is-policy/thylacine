@@ -1978,6 +1978,8 @@ void test_9p_client_loom_link_success_ordering(void);
 void test_9p_client_loom_drain_barrier(void);
 void test_9p_client_loom_independent_past_held(void);
 void test_9p_client_loom_drain_waits_for_rearm_pending(void);
+void test_9p_client_loom_streams_keep_their_ops(void);
+void test_9p_client_loom_held_op_reaps_for_its_own(void);
 void test_9p_client_loom_read_e2e(void);
 void test_9p_client_loom_write_e2e(void);
 void test_9p_client_loom_weft_read_e2e(void);

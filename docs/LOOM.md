@@ -273,9 +273,12 @@ structured client API the design rests on):
   for each. `params` reports the Burrow handle + the byte offsets/sizes of each
   region so userspace maps it (the ring memory is the shared Burrow; both sides
   see the same pages). Returns a new `KObj_Loom` handle. Beside the ring it makes the
-  entries that hold LINK and DRAIN ops back, as many as the CQ has, in a block of pages
-  that user space never sees. They come from the user pool and are charged with the ring,
-  so a held burst takes no memory; when no entry is free, `ENTER` leaves the SQE in the ring.
+  entries that hold LINK and DRAIN ops back, and the operations themselves, of each as many
+  as the CQ has entries, in pages that user space never sees. They come from the user pool
+  and are charged with the ring, so no burst takes memory. When none is free, `ENTER` leaves
+  the SQE in the ring. A multishot op keeps its operation from its first shot to its last,
+  also between two shots, when it has no CQ slot: a ring has at most as many streams as its
+  CQ has entries.
   `flags`:
   `LOOM_SETUP_SQPOLL` (start a `cpu_pinned`-able kernel poll-thread),
   `LOOM_SETUP_CQSIZE`, …
@@ -319,7 +322,7 @@ handler, already gives for the same condition:
 | a HANDLES entry that is not a file of a 9P server (a pipe, a hypha, the console, a `/srv` connection). No operation can use one, and the ring would keep it open, 64 for each ring, where no budget counts it (operator vote 2026-12-22) | `-T_E_INVAL` |
 | an unknown flag bit (SETUP, ENTER); entries 0, past `LOOM_MAX_ENTRIES` or not a power of two; nargs past the op's cap; an unknown op | `-T_E_INVAL` |
 | a buffer that does not resolve: length 0 or past 4 GiB, a wrapping range, an unmapped VA, memory that is not anonymous or not writable, a range across two VMAs | `-T_E_INVAL` |
-| the ring's own allocation (kernel heap or the user page pool), its held-op entries included, no VA gap for the ring, the per-address-space page cap, a mapping failure, the SQPOLL thread failing to start | `-T_E_NOMEM` |
+| the ring's own allocation (kernel heap or the user page pool), its held-op entries and its operations included, no VA gap for the ring, the per-address-space page cap, a mapping failure, the SQPOLL thread failing to start | `-T_E_NOMEM` |
 | the SQPOLL thread over the Proc's thread cap | `-T_E_AGAIN` |
 | a full handle table | `-T_E_MFILE` |
 | any argument with bits above its declared width (ERRORS.md principle 6) | `-T_E_BADF` for a descriptor, `-T_E_INVAL` otherwise |

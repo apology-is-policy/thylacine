@@ -9185,8 +9185,10 @@ int sys_loom_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
     // carries, and the record -- never a size recomputed at a detach -- is what
     // the drop that frees the ring claims back: loom_free's, or the detach of a
     // mapping that outlived the Loom.
-    // The entries for its held ops are charged in the same record, and freed no later.
-    u32 ring_pages = (u32)burrow_backing_pages((size_t)l->ring_size) + loom_chain_pages(l);
+    // The entries for its held ops and its ops are charged in the same record, and freed
+    // no later.
+    u32 ring_pages = (u32)burrow_backing_pages((size_t)l->ring_size) +
+                     loom_chain_pages(l) + loom_op_pages(l);
     u32 ring_size  = l->ring_size;
 
     // Map the ring RW into the burrow-attach window. burrow_map takes its OWN

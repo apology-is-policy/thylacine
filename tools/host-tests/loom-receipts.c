@@ -27,6 +27,8 @@ static void kfree(void *p) {if(p){if(!heap_live)abort();heap_live--;free(p);}}
 static struct page *alloc_user_pages(unsigned order,unsigned flags,bool exempt) {
     (void)exempt;return kmalloc((size_t)PAGE_SIZE<<order,flags);
 }
+// The ring's ops, which nothing here submits.
+static struct Loom *with_ops(struct Loom *l,bool exempt) {(void)exempt;return l;}
 static struct Burrow *burrow_create_anon(size_t n,bool exempt) {
     (void)exempt;struct Burrow *b=calloc(1,sizeof(*b));if(!b)return NULL;
     b->pages=calloc(1,n+64);if(!b->pages){free(b);return NULL;}

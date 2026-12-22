@@ -501,8 +501,10 @@ three, so its parent has to reckon with three times the budget it gave.
 
 Some kernel memory is in none of the three, under limits of its own. The 1024 handles of a
 process bound its pipes, 8 KiB each from the user pool, and the kernel's record of a Loom ring, one or
-two pages: together at most 8 MiB. Each thread has a kernel stack of 16 KiB. What a ring needs
-to hold operations back is made with the ring and counted with it.
+two pages: together at most 8 MiB. Each thread has a kernel stack of 16 KiB. A ring's operations, held
+back or under way, are made with the ring and counted with it. That count is on the address
+space, so a ring kept across `exec` is no longer counted (an open bug; a confined child cannot
+`exec`).
 
 The price is that shared memory is counted several times. Two processes that share one
 4K picture of 32 MiB each pay 32. That is deliberate, and it is what R means in the accounting

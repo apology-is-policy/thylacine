@@ -85,7 +85,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -514,6 +514,27 @@ predecessor's result. A ring of 4096 costs 384 pages and not 128. The drain gate
 walk (`chain_pass`), where each held entry used to walk the chain again. A private ring has no
 chain.
 
+**So do the operations** (audit round 4 of B-4, B4-3). `with_ops` gives a ring `cq_entries` of them,
+fifteen to a page, in single pages of the user pool that `loom_op_pages` adds to the same charge. An
+op is on `op_free`, on `inflight_ops`, or in the hand of the driver that took it together with its
+`admitting` reservation: `loom_submit_one` adopts it when it goes to the engine, and `loom_admitted`
+gives it back when it did not. With none free, what has finished is reaped first; then a new SQE stays
+in the ring and a held op stays held.
+
+Each op used to be a `kmalloc` of 512 bytes that no budget counted, and the completion queue did not
+bound them. It counts an op until its completion is read, but the op stays until a reap, and a
+multishot op between two shots has no slot at all. A program that submitted streams without waiting
+never re-armed them, let another call on the session read the replies, and could go on until the
+kernel's memory was gone. The number is `cq_entries` so that a batch meets the queue's own limit first,
+unless streams hold ops between shots. A ring of 4096 costs 931 pages in all, one of 128 costs 30.
+
+`loom_reap_terminal` puts an op on `op_free` in the hold that unlinks it, and releases its pins after
+that. The other order loses a wake: the poll thread finds none free and none finished, parks on what is
+in flight, and the op that another thread is still releasing comes back without an event. A mutation
+op's names are the submitter's `kmalloc` and end with its submit, because the frame is built by then.
+Witnesses: `9p_client.loom_streams_keep_their_ops`, `9p_client.loom_held_op_reaps_for_its_own`,
+`loom.held_ops_need_room`, and `loom_idle_for_test`, which counts both free lists.
+
 An entry that is done can go back to the list at any moment, by another thread's pass, and be taken
 again at once. So nobody touches an entry after marking it done: `loom_submit_one`, whose `sqe` may be
 the entry's own, reads what it needs first, and a cancelled entry is CANCELLING until its completion is
@@ -729,7 +750,7 @@ object is caught rather than acted on.
 so the completion callback recovers the container with a cast. Plus the pinned
 handle, the optional second handle, the pinned buffer and its kernel address,
 the resolved fids, the copied entry, the multishot state and the chain
-back-pointer.
+back-pointer. It is one of the ring's own, and zeroed when it is adopted.
 
 **A chain entry** — the copied entry, its link and drain flags, its state, and
 the submission-order successor. Deliberately *layered on* the operation
@@ -1050,12 +1071,6 @@ an exec never refunds against the successor's space (the audit's F4;
 
 ## Seams
 
-- **Concurrent admitters can over-reserve.** The room check and the in-flight
-  bump are not atomic with each other, so two threads entering the same ring can
-  admit slightly past the reservation. The chain's cancellation leg is hardened
-  against it (revert and retry); the dispatch leg's residual is a dropped
-  terminal completion under exact concurrency. It rests on the single-producer
-  submission contract, and the exact coordination is owed work.
 - **The fid-lifecycle opcodes are unimplemented**, pending a registered-slot
   install and release surface.
 - **Suppressing a success completion is rejected**, because it would break the

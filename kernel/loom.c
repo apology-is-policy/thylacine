@@ -140,17 +140,30 @@ struct loom_async_op {
     // chain op is never multishot (the combo is rejected), so its terminal is its
     // lone completion.
     struct loom_chain_op  *chain;
-    struct loom_async_op  *next;        // l->inflight_ops chain (under l->lock)
+    struct loom_async_op  *next;        // l->inflight_ops or l->op_free chain (under l->lock)
     // LOOM.md 8.5.1: a child-mutation op's name bytes, copied out of the
     // registered buffer and validated at submit. Its build thunk sends THIS
     // copy, never the shared buffer, so the name on the wire is the one checked
-    // (the sync twins' sys_copy_component). Allocated only for those six ops.
-    u8                     names[];
+    // (the sync twins' sys_copy_component). The submitter's own, and gone when its
+    // submit returns: the frame is built by then, and these ops never re-arm.
+    const u8              *names;
 };
 
 _Static_assert(__builtin_offsetof(struct loom_async_op, rpc) == 0,
                "p9_rpc must be at offset 0 -- loom_async_complete recovers the "
                "container by casting the struct p9_rpc * the engine hands it");
+
+// A ring's ops are its own: cq_entries of them, in single pages made with the ring and
+// charged with it. An op is on op_free, on inflight_ops until it is reaped, or in the hand
+// of the one driver that took it (an `admitting` reservation). So no program makes the
+// kernel hold more of them than it was charged for, a multishot op between two shots
+// included, which has no CQ slot.
+#define LOOM_OPS_PER_PAGE ((PAGE_SIZE - sizeof(void *)) / sizeof(struct loom_async_op))
+struct loom_op_page {
+    struct loom_op_page  *next;
+    struct loom_async_op  ops[LOOM_OPS_PER_PAGE];
+};
+_Static_assert(sizeof(struct loom_op_page) <= PAGE_SIZE, "a page of ops is one page");
 
 // =============================================================================
 // One LINK/DRAIN chain entry (Loom-5b; specs/loom_order.tla), one per ordering-
@@ -370,13 +383,46 @@ static struct Loom *with_chain(struct Loom *l, bool exempt) {
     return l;
 }
 
+u32 loom_op_pages(const struct Loom *l) {
+    return l->op_pages ? (l->cq_entries + (u32)LOOM_OPS_PER_PAGE - 1u) / (u32)LOOM_OPS_PER_PAGE : 0;
+}
+
+// As many ops as the CQ has entries, so that only a multishot stream that keeps its op
+// between shots can use them up before the CQ's own admission stops a batch.
+static struct Loom *with_ops(struct Loom *l, bool exempt) {
+    if (!l) return NULL;
+    for (u32 left = l->cq_entries; left; ) {
+        struct page *pg = alloc_user_pages(0, KP_ZERO, exempt);
+        if (!pg) { loom_unref(l); return NULL; }
+        struct loom_op_page *mine = pa_to_kva(page_to_pa(pg));
+        mine->next  = l->op_pages;
+        l->op_pages = mine;
+        for (u32 i = 0; i < LOOM_OPS_PER_PAGE && left; i++, left--) {
+            mine->ops[i].next = l->op_free;
+            l->op_free = &mine->ops[i];
+        }
+    }
+    return l;
+}
+
 struct Loom *loom_create(u32 sq_entries, u32 cq_entries, bool exempt) {
-    return with_chain(loom_create_layout(sq_entries, cq_entries, exempt, false), exempt);
+    return with_ops(with_chain(loom_create_layout(sq_entries, cq_entries, exempt, false), exempt), exempt);
 }
 
 #ifdef KERNEL_TESTS
 struct Loom *loom_create_with_receipts(u32 sq_entries, u32 cq_entries, bool exempt) {
-    return with_chain(loom_create_layout(sq_entries, cq_entries, exempt, true), exempt);
+    return with_ops(with_chain(loom_create_layout(sq_entries, cq_entries, exempt, true), exempt), exempt);
+}
+
+// Whether every held-op entry and every op is back on its free list, once each.
+bool loom_idle_for_test(struct Loom *l) {
+    u32 entries = 0, ops = 0;
+    spin_lock(&l->lock);
+    for (struct loom_chain_op *e = l->chain_free; e && entries <= l->cq_entries; e = e->chain_next) entries++;
+    for (struct loom_async_op *o = l->op_free; o && ops <= l->cq_entries; o = o->next) ops++;
+    bool idle = !l->chain && !l->inflight_ops && entries == l->cq_entries && ops == l->cq_entries;
+    spin_unlock(&l->lock);
+    return idle;
 }
 #endif // KERNEL_TESTS
 
@@ -1189,7 +1235,6 @@ static void loom_free(struct Loom *l) {
         if (op->pinned_buf) burrow_unref(op->pinned_buf);   // Loom-6: release the buffer pin
         if (op->pinned2)    spoor_clunk(op->pinned2);        // Loom-6b-2: second fid pin
         spoor_clunk(op->pinned);
-        kfree(op);
         op = next;
     }
     // Every op is abandoned under its client's lock, so no completion can
@@ -1200,13 +1245,20 @@ static void loom_free(struct Loom *l) {
     // joined; no ENTER runs), so nothing mutates l->chain here. A HELD entry never
     // started -- it holds no pin, no tag, no async op -- so it is abandoned
     // silently (the ring is dying; userspace will not read its CQE). An INFLIGHT
-    // entry's backing loom_async_op was already abandoned + freed above; the chain
+    // entry's backing loom_async_op was already abandoned above; the chain
     // entry never references it (only op->chain points the other way), so freeing
-    // the block they are all in is safe now. The ring's charge covers it, and is
-    // settled with the ring below, or later by a mapping that outlives this.
+    // the block they are all in is safe now, and the ops' pages after it. The ring's
+    // charge covers both, and is settled with the ring below, or later by a mapping
+    // that outlives this.
     if (l->chain_pool) free_pages(pa_to_page(kva_to_pa(l->chain_pool)), chain_order(l->cq_entries));
     l->chain = l->chain_tail = l->chain_pool = l->chain_free = NULL;
     l->chain_len = 0;
+    l->op_free = NULL;
+    while (l->op_pages) {
+        struct loom_op_page *pg = l->op_pages;
+        l->op_pages = pg->next;
+        free_pages(pa_to_page(kva_to_pa(pg)), 0);
+    }
 
     for (u32 i = 0; i < LOOM_MAX_REG_HANDLES; i++) {
         if (l->reg[i].spoor) {
@@ -2324,6 +2376,25 @@ static void loom_chain_done(struct Loom *l, struct loom_chain_op *chain, bool ok
     spin_unlock(&l->lock);
 }
 
+// Take a free op, or NULL; give one back. `lock` held.
+static struct loom_async_op *loom_op_take_locked(struct Loom *l) {
+    struct loom_async_op *op = l->op_free;
+    if (op) l->op_free = op->next;
+    return op;
+}
+static void loom_op_put_locked(struct Loom *l, struct loom_async_op *op) {
+    op->next   = l->op_free;
+    l->op_free = op;
+}
+
+// The driver's op becomes this submit's, as new.
+static struct loom_async_op *loom_op_adopt(struct loom_async_op **free_op) {
+    struct loom_async_op *op = *free_op;
+    *free_op = NULL;
+    for (size_t i = 0; i < sizeof(*op); i++) ((u8 *)op)[i] = 0;
+    return op;
+}
+
 // Dispatch a buffer-backed payload op (READ / WRITE / READDIR / READLINK /
 // GETATTR / STATFS -- Loom-6a + 6b-1; SETATTR / MKDIR / MKNOD / SYMLINK /
 // UNLINKAT / RENAMEAT / LINK -- Loom-6b-2). Resolves + PINS the registered file
@@ -2503,7 +2574,7 @@ static s32 loom_dir_mutation_gate(const struct Loom *l, const struct loom_sqe *s
 }
 
 static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
-                                struct loom_chain_op *chain) {
+                                struct loom_chain_op *chain, struct loom_async_op **free_op) {
     u64 ud = sqe->user_data;
 
     // All resolve locals declared before the first `goto fail` (no
@@ -2520,7 +2591,7 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
     struct Spoor  *sp  = NULL, *sp2 = NULL; rights_t rt = 0, rt2 = 0;
     struct Burrow *buf = NULL; u8 *buf_kva = NULL;
     struct p9_client *cl = NULL; u32 fid = 0, fid2 = 0;
-    struct loom_async_op *op = NULL;
+    u8 *names = NULL;
     bool buf_bad = false;
     s32  err = 0;
     u32  idx2    = LOOM_SQE_FID2(sqe);
@@ -2702,10 +2773,10 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
         if (l->sqpoll)                                  { err = -(s32)T_E_OPNOTSUPP; goto fail; }
         u32 nlen = loom_names_len(sqe, count);
         if (nlen == 0)                                  { err = -(s32)T_E_INVAL;     goto fail; }
-        op = kmalloc(sizeof(*op) + nlen, KP_ZERO);
-        if (!op)                                        { err = -(s32)T_E_NOMEM;     goto fail; }
-        loom_bufcopy(op->names, buf_kva, nlen);
-        if (!loom_names_ok(sqe, op->names, count))      { err = -(s32)T_E_INVAL;     goto fail; }
+        names = kmalloc(nlen, 0);
+        if (!names)                                     { err = -(s32)T_E_NOMEM;     goto fail; }
+        loom_bufcopy(names, buf_kva, nlen);
+        if (!loom_names_ok(sqe, names, count))          { err = -(s32)T_E_INVAL;     goto fail; }
         err = loom_dir_mutation_gate(l, sqe, cl, sp, sp2, rt2, &cgid, &cgid_set, &cmode);
         if (err != 0) goto fail;
     }
@@ -2737,8 +2808,8 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
             is_weft = true;
         }
     }
-    if (!op) op = kmalloc(sizeof(*op), KP_ZERO);   // the six ops allocated theirs above
-    if (!op) { err = -(s32)T_E_NOMEM; goto fail; }
+    struct loom_async_op *op = loom_op_adopt(free_op);
+    op->names       = names;
     op->loom        = l;
     op->client      = cl;
     op->pinned      = sp;                 // adopt the primary pin
@@ -2783,10 +2854,11 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
     loom_drive_moved_locked(l);           // a client a waiter may not have hooked
     spin_unlock(&l->lock);
     (void)p9_client_submit_async(cl, &op->rpc, op->build, op);
+    kfree(names);                         // by the local: the op may be another's by now
     return;
 
 fail:
-    if (op)  kfree(op);                   // only a mutation op's name copy: nothing adopted yet
+    kfree(names);
     if (buf) burrow_unref(buf);
     if (sp2) spoor_clunk(sp2);
     if (sp)  spoor_clunk(sp);
@@ -2804,8 +2876,12 @@ fail:
 // state on an inline completion (loom_chain_done) or wires the async back-pointer
 // + leaves it INFLIGHT (loom_async_complete records the eventual reply). The fast
 // path passes chain == NULL and behaves exactly as the Loom-3 dispatch.
+//
+// `*free_op` is the op the caller took for this SQE. An op that goes to the engine is
+// adopted (*free_op becomes NULL); an inline completion leaves it for the caller to
+// give back with its reservation (loom_admitted).
 static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe,
-                            struct loom_chain_op *chain) {
+                            struct loom_chain_op *chain, struct loom_async_op **free_op) {
     u64 ud = sqe->user_data;
     s32 why;
 
@@ -2883,13 +2959,7 @@ static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe,
             loom_complete_inline(l, ud, -(s32)T_E_INVAL);
             return;
         }
-        struct loom_async_op *op = kmalloc(sizeof(*op), KP_ZERO);
-        if (!op) {
-            spoor_clunk(sp);
-            loom_chain_done(l, chain, false);
-            loom_complete_inline(l, ud, -(s32)T_E_NOMEM);
-            return;
-        }
+        struct loom_async_op *op = loom_op_adopt(free_op);
         op->loom        = l;
         op->client      = cl;
         op->pinned      = sp;               // adopt the pin ref
@@ -2955,7 +3025,7 @@ static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe,
             loom_complete_inline(l, ud, -(s32)T_E_INVAL);
             return;
         }
-        loom_submit_payload(l, sqe, chain);
+        loom_submit_payload(l, sqe, chain, free_op);
         return;
 
     default:
@@ -2995,9 +3065,11 @@ static u32 loom_cq_reserved(struct Loom *l) {
 
 // Release one `admitting` reservation once the op's disposition landed: a posted
 // CQE (now in cq_ready), an in-flight op (now in async_inflight), or a HELD chain
-// entry (whose slot is re-reserved at admit).
-static void loom_admitted(struct Loom *l) {
+// entry (whose slot is re-reserved at admit). `spare` is the op the disposition did
+// not need, or NULL.
+static void loom_admitted(struct Loom *l, struct loom_async_op *spare) {
     spin_lock(&l->lock);
+    if (spare) loom_op_put_locked(l, spare);
     if (l->admitting > 0) l->admitting--;
     spin_unlock(&l->lock);
     // A waiter asleep only because this op could still post re-samples: the op
@@ -3036,32 +3108,39 @@ short loom_poll(struct Loom *l, short events, struct poll_waiter *pw) {
     return revents;
 }
 
-// Reclaim terminal async ops: unlink each under l->lock, then release the pin +
-// free the container OUTSIDE the lock (spoor_clunk may sleep). Idempotent; safe
-// to call when nothing is terminal.
-static void loom_reap_terminal(struct Loom *l) {
-    struct loom_async_op *done = NULL;
-    spin_lock(&l->lock);
-    struct loom_async_op **pp = &l->inflight_ops;
-    while (*pp) {
-        struct loom_async_op *op = *pp;
-        if (op->terminal) {
-            *pp = op->next;          // unlink
-            op->next = done;
-            done = op;
-        } else {
-            pp = &op->next;
+// Reclaim terminal async ops: each goes from inflight_ops to op_free in one hold, and its
+// pins are released after it, OUTSIDE the lock (spoor_clunk may sleep, on a server that may
+// never answer). In that order, so that a driver that finds no op free and none terminal
+// knows that all are in flight, between shots, or in a sibling's hand, each of which wakes
+// it when it moves; an op on its way back would wake nobody. False = nothing was terminal.
+// Idempotent; safe to call when nothing is.
+#define LOOM_REAP_BATCH 16
+static bool loom_reap_terminal(struct Loom *l) {
+    struct { struct Spoor *fid, *fid2; struct Burrow *buf; } pins[LOOM_REAP_BATCH];
+    bool any = false;
+    u32 n;
+    do {
+        n = 0;
+        spin_lock(&l->lock);
+        for (struct loom_async_op **pp = &l->inflight_ops; *pp && n < LOOM_REAP_BATCH; ) {
+            struct loom_async_op *op = *pp;
+            if (!op->terminal) { pp = &op->next; continue; }
+            *pp = op->next;
+            pins[n].fid  = op->pinned;        // the I-30 pin
+            pins[n].fid2 = op->pinned2;       // Loom-6b-2: second fid pin
+            pins[n].buf  = op->pinned_buf;    // Loom-6: buffer pin
+            n++;
+            loom_op_put_locked(l, op);
         }
-    }
-    spin_unlock(&l->lock);
-    while (done) {
-        struct loom_async_op *next = done->next;
-        if (done->pinned_buf) burrow_unref(done->pinned_buf);   // Loom-6: buffer pin
-        if (done->pinned2)    spoor_clunk(done->pinned2);        // Loom-6b-2: second fid pin
-        spoor_clunk(done->pinned);   // release the I-30 pin (may sleep)
-        kfree(done);
-        done = next;
-    }
+        spin_unlock(&l->lock);
+        for (u32 i = 0; i < n; i++) {
+            if (pins[i].buf)  burrow_unref(pins[i].buf);
+            if (pins[i].fid2) spoor_clunk(pins[i].fid2);
+            spoor_clunk(pins[i].fid);
+        }
+        if (n) any = true;
+    } while (n == LOOM_REAP_BATCH);
+    return any;
 }
 
 // Re-arm (re-issue) every MORE-pending multishot op the CQ can admit (Loom-5;
@@ -3109,16 +3188,6 @@ static void loom_rearm_pending(struct Loom *l) {
 // Loom-5b: the LINK/DRAIN held-submission chain scheduler (specs/loom_order.tla).
 // =============================================================================
 
-// True if chain entry `e` is past its DRAIN ordering gates. Called UNDER l->lock
-// (reads chain states + async_inflight). Two gates (loom_order.tla DrainAdmits):
-//   - after-drain: every EARLIER chain entry that is a drain must be done, so a
-//     post-drain op waits for the barrier;
-//   - drain-self: if `e` is itself a drain, EVERY earlier chain entry must be done
-//     AND async_inflight must be 0. The async_inflight==0 catches the prior FAST
-//     async ops (not in the chain) -- once the chain is non-empty all subsequent
-//     ops route to it, so async_inflight, when every chain-before-e is done,
-//     counts only ops submitted BEFORE the chain started. Together: a drain
-//     executes only after ALL prior submitted ops are done (the full barrier).
 static bool chain_entry_done(const struct loom_chain_op *e) {
     return e->state == LOOM_CHAIN_DONE_OK || e->state == LOOM_CHAIN_DONE_FAIL ||
            e->state == LOOM_CHAIN_CANCELLED;
@@ -3132,6 +3201,16 @@ static void chain_pass(struct chain_prior *before, const struct loom_chain_op *e
     if (e->drain) before->barrier = true;
 }
 
+// True if chain entry `e` is past its DRAIN ordering gates. Called UNDER l->lock
+// (reads chain states + async_inflight). Two gates (loom_order.tla DrainAdmits):
+//   - after-drain: every EARLIER chain entry that is a drain must be done, so a
+//     post-drain op waits for the barrier;
+//   - drain-self: if `e` is itself a drain, EVERY earlier chain entry must be done
+//     AND async_inflight must be 0. The async_inflight==0 catches the prior FAST
+//     async ops (not in the chain) -- once the chain is non-empty all subsequent
+//     ops route to it, so async_inflight, when every chain-before-e is done,
+//     counts only ops submitted BEFORE the chain started. Together: a drain
+//     executes only after ALL prior submitted ops are done (the full barrier).
 static bool loom_chain_drain_admits(struct Loom *l, const struct loom_chain_op *e,
                                     const struct chain_prior *before) {
     bool e_is_drain = e->drain;
@@ -3228,6 +3307,8 @@ static void loom_admit_chain(struct Loom *l) {
     for (;;) {
         struct loom_chain_op *to_dispatch = NULL;
         struct loom_chain_op *to_cancel = NULL;
+        struct loom_async_op *op = NULL;
+        bool no_op = false;
         u64 cancel_ud = 0;
 
         spin_lock(&l->lock);
@@ -3259,13 +3340,20 @@ static void loom_admit_chain(struct Loom *l) {
             // Drain gates (loom_order.tla DrainAdmits).
             if (!loom_chain_drain_admits(l, e, &before)) continue;
             // Gates open -> claim INFLIGHT (so a concurrent admit never double-
-            // dispatches); loom_submit_one overwrites with the real state.
+            // dispatches); loom_submit_one overwrites with the real state. It
+            // needs an op: with none free the entry stays HELD.
+            op = loom_op_take_locked(l);
+            if (!op) { no_op = true; break; }
             e->state    = LOOM_CHAIN_INFLIGHT;
             to_dispatch = e;
             break;
         }
         if (to_cancel || to_dispatch) l->admitting++;   // reserve until disposition
         spin_unlock(&l->lock);
+        if (no_op) {
+            if (loom_reap_terminal(l)) continue;
+            break;                      // every op is out -> hold (back-pressure)
+        }
 
         if (to_cancel) {
             int pr = loom_post_cqe(l, cancel_ud, -(s32)T_E_CANCELED, 0);
@@ -3276,13 +3364,13 @@ static void loom_admit_chain(struct Loom *l) {
             spin_lock(&l->lock);
             to_cancel->state = pr == 0 ? LOOM_CHAIN_CANCELLED : LOOM_CHAIN_HELD;
             spin_unlock(&l->lock);
-            loom_admitted(l);
+            loom_admitted(l, NULL);
             if (pr != 0) break;
             continue;
         }
         if (to_dispatch) {
-            loom_submit_one(l, &to_dispatch->sqe, to_dispatch);
-            loom_admitted(l);
+            loom_submit_one(l, &to_dispatch->sqe, to_dispatch, &op);
+            loom_admitted(l, op);
             continue;
         }
         break;                          // nothing actionable
@@ -3721,6 +3809,7 @@ static u32 loom_drain_sq(struct Loom *l, u32 budget) {
         struct loom_sqe ksqe;
         bool have;
         bool to_chain;
+    again:
         spin_lock(&l->lock);
         // Loom-5b chain back-pressure: with no entry free nothing more is consumed
         // until the chain drains (admit + reclaim give entries back between drain
@@ -3750,6 +3839,15 @@ static u32 loom_drain_sq(struct Loom *l, u32 budget) {
             spin_unlock(&l->lock);
             break;
         }
+        // An op for it, too, or it stays in the ring: every op is out only while
+        // multishot streams keep theirs between shots (which hold no CQ slot), or
+        // until what has finished is reaped. Asked for a chain SQE as well, whose op
+        // is taken when it is admitted.
+        if (!l->op_free) {
+            spin_unlock(&l->lock);
+            if (loom_reap_terminal(l)) goto again;
+            break;
+        }
         u32 ring_pos = l->sq_head & (l->sq_entries - 1u);   // kernel-private mask
         u32 sqe_idx = __atomic_load_n(&sq_array[ring_pos], __ATOMIC_ACQUIRE);
         have = (sqe_idx < l->sq_entries);
@@ -3763,6 +3861,7 @@ static u32 loom_drain_sq(struct Loom *l, u32 budget) {
         if (have) l->admitting++;                           // reserve until disposition
         struct loom_chain_op *ce = to_chain ? l->chain_free : NULL;
         if (ce) l->chain_free = ce->chain_next;
+        struct loom_async_op *op = have && !to_chain ? loom_op_take_locked(l) : NULL;
         spin_unlock(&l->lock);
         if (!have) continue;                                // bad indirection -> dropped
 
@@ -3784,8 +3883,8 @@ static u32 loom_drain_sq(struct Loom *l, u32 budget) {
             poll_wake_deferred(&l->cq_owed);          // as loom_admitted
             submitted++;
         } else {
-            loom_submit_one(l, &ksqe, NULL);                // fast path (Loom-3)
-            loom_admitted(l);
+            loom_submit_one(l, &ksqe, NULL, &op);           // fast path (Loom-3)
+            loom_admitted(l, op);
             submitted++;
         }
     }
@@ -3834,7 +3933,7 @@ int loom_enter(struct Loom *l, u32 to_submit, u32 min_complete, u32 flags) {
         loom_wait_for_completions(l, min_complete, submitted);
     }
 
-    loom_reap_terminal(l);
+    (void)loom_reap_terminal(l);
     return (int)submitted;
 }
 
@@ -4047,7 +4146,7 @@ static void loom_sqpoll_main(void *arg) {
         }
 
         // Reclaim terminal ops so async_inflight + the container list stay bounded.
-        loom_reap_terminal(l);
+        (void)loom_reap_terminal(l);
     }
 
     // Terminal: the ring is being torn down (loom_free set sqpoll_stopping).
@@ -4063,7 +4162,7 @@ static void loom_sqpoll_main(void *arg) {
     // reap terminal minus the Proc-zombie bookkeeping a kproc thread cannot run
     // (thread_exit_self extincts from kproc).
     while (__atomic_load_n(&g_loom_sqpoll_exit_hold, __ATOMIC_ACQUIRE)) sched();
-    loom_reap_terminal(l);
+    (void)loom_reap_terminal(l);
 
 executor_exiting:
     (void)spin_lock_irqsave(NULL);           // mask preempt for the terminal window
